@@ -347,7 +347,7 @@ pub(crate) fn query_check(s: &Session, p: &Value) -> Result<Value, String> {
             continue;
         }
         for (name, want) in &r.values {
-            let Some(c) = position(name).and_then(|i| cols.get(i)) else {
+            let Some((at, c)) = position(name).and_then(|i| Some((i, cols.get(i)?))) else {
                 differences.push(diff(
                     "column_missing",
                     json!({"row": r.index, "column": name}),
@@ -356,11 +356,13 @@ pub(crate) fn query_check(s: &Session, p: &Value) -> Result<Value, String> {
                 ));
                 continue;
             };
-            let got = c
+            let got = crate::query_preview::shown_cell(&ev.data, at, r.index);
+            // an offset, or that a time has no date, may be left unsaid
+            let plain = c
                 .values
                 .get(r.index)
                 .map_or(Value::Null, crate::preview::cell_json);
-            if !same(want, &got) {
+            if !same(want, &got) && !same(want, &plain) {
                 differences.push(diff(
                     "value",
                     json!({"row": r.index, "column": name}),

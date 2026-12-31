@@ -217,7 +217,12 @@ impl<'t> TextEdit<'t> {
             return self.show_ordered(ui);
         }
         let layouter = self.layouter.take();
-        let out = self.egui(layouter).show(ui);
+        let one_line = !self.multiline;
+        let mut edit = self.egui(layouter);
+        if one_line && crate::widgets::thumb(ui) {
+            edit = edit.align(egui::Align2::LEFT_CENTER);
+        }
+        let out = edit.show(ui);
         if bidi::reorders(out.galley.text()) {
             // the first letter written from right to left: in order from the next frame
             ui.ctx().request_repaint();

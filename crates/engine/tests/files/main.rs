@@ -41,6 +41,7 @@ mod save_tests;
 mod saves_refused_tests;
 mod take_changes_tests;
 mod undo_saved_tests;
+mod while_saving_tests;
 
 #[path = "../corpus.rs"]
 mod corpus;

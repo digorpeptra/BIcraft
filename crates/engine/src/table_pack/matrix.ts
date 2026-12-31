@@ -12,7 +12,8 @@ import { GRID_STYLES, MS_PER_DAY, PAD, langOf, cellNum, circle, dressed, est, fi
 import { TextOpts } from "./spec";
 import { inked } from "./runtime/contrast";
 import { dateLabel } from "./runtime/format";
-import { bold, color, mix, onColor, pushCard, textW } from "./runtime/style";
+import { bold, color, mix, onColor, pushCard, seen, textW } from "./runtime/style";
+import { based } from "./runtime/marks";
 import { BAR, Drawn, anchored, firstOf, heading, lineOf, namesIn, optsOf, scrollBar, valueText, whole, zone } from "./parts";
 
 /** Most rows, columns, levels and values read. */
@@ -351,7 +352,7 @@ export function layoutMatrix(input: any, w: number, h: number): Drawn {
     };
     const totalFill = optColor(o, "totalFill", "");
     const barFill = optColor(o, "barsColor", color(k, 0));
-    const lowFill = optColor(o, "barsNegative", NEGATIVE);
+    const lowFill = optColor(o, "barsNegative", seen(k, NEGATIVE));
     const lineFill = optColor(o, "lineColor", color(k, 0));
     const drawRow = (r: Row, at: number, y: number) => {
         const strong = r.total || r.state === "open";
@@ -409,7 +410,7 @@ export function layoutMatrix(input: any, w: number, h: number): Drawn {
                     const xOf = (q: number) => xs[i] + 8 + ((q - lo) / (hi - lo)) * wide;
                     const a = Math.min(xOf(0), xOf(v));
                     const high = Math.min(Math.max(rowH - 8, 4), 16);
-                    const b = rect(a, cy - high / 2, Math.max(xOf(0), xOf(v)) - a, high, v < 0 ? lowFill : barFill, 1);
+                    const b = based(rect(a, cy - high / 2, Math.max(xOf(0), xOf(v)) - a, high, v < 0 ? lowFill : barFill, 1), v < 0 ? "r" : "l");
                     if (k.rounded) {
                         b.rx = 2;
                     }

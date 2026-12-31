@@ -1,0 +1,460 @@
+//! Zones coloured by thresholds in BIcraft Scatter+, and between two values or dates in BIcraft Line /
+//! Area+ (G1301, docs/formats/chart-pack.md "Threshold
+//! zones"): the golden cases of both drawers, and what holds on random points.
+
+use bicraft_render::{chart_pack, look};
+use serde_json::{Value, json};
+
+use crate::chart_pack_tests::{same, scatter_rows, ts_layouts};
+
+type Case = (&'static str, &'static str, Value, f64, f64);
+
+const NAMES: [&str; 5] = ["Product", "Segment", "Price", "Margin", "Units"];
+
+fn input(options: Value) -> Value {
+    json!({"rows": scatter_rows(40), "names": NAMES, "options": options})
+}
+
+fn with(mut v: Value, more: Value) -> Value {
+    for (k, x) in more.as_object().unwrap() {
+        v[k] = x.clone();
+    }
+    v
+}
+
+/// Bands of Y at 0 and 40, three names.
+fn bands() -> Value {
+    json!({"zones": true, "yAt1": "value", "yValue1": 0, "yAt2": "value", "yValue2": 40,
+           "zoneName1": "Losing", "zoneName2": "Fair", "zoneName3": "Strong"})
+}
+
+pub(crate) fn cases() -> Vec<Case> {
+    let grid = json!({"zones": true, "xAt1": "percentile", "xValue1": 25, "xAt2": "percentile", "xValue2": 75,
+                      "yAt1": "median", "yAt2": "average", "xLowGood": true});
+    let limit = |v: f64| (0..40).map(|_| json!(v)).collect::<Vec<_>>();
+    let varied: Vec<Value> = (0..40).map(|i| json!(i)).collect();
+    let more = |a: &Value, b: Value| with(a.clone(), b);
+    let night = json!({"colors": [], "background": "#1B1A19"});
+    vec![
+        ("zones_bands", "scatter", input(bands()), 520.0, 340.0),
+        (
+            "zones_grid_legend",
+            "scatter",
+            input(more(
+                &grid,
+                json!({"zoneNames": "legend", "zoneName9": "Best of all", "zoneCount": "count"}),
+            )),
+            520.0,
+            400.0,
+        ),
+        (
+            "zones_points_night_fr",
+            "scatter",
+            with(
+                input(more(
+                    &bands(),
+                    json!({"zonePoints": true, "zoneOpacity": 45, "zoneLine": "#ffffff"}),
+                )),
+                json!({"lang": "fr", "theme": night}),
+            ),
+            520.0,
+            340.0,
+        ),
+        // the quadrants are a threshold on each axis, and keep their names
+        (
+            "zones_of_quadrants",
+            "scatter",
+            input(
+                json!({"zones": true, "quadrants": true, "labelTopRight": "Stars", "labelBottomLeft": "Laggards",
+                         "zoneName2": "Volume", "zoneColors": "one"}),
+            ),
+            520.0,
+            340.0,
+        ),
+        // thresholds out of order, two equal, one past the axis; a measure's, and one that changes
+        (
+            "zones_measures",
+            "scatter",
+            with(
+                input(
+                    json!({"zones": true, "yAt1": "value", "yValue1": 40, "yAt3": "value", "yValue3": 40,
+                             "yAt4": "value", "yValue4": 900, "yEnd": 100, "yStart": -20, "zoneColors": "tone",
+                             "zoneColor": "#1C8FCC", "zoneColor2": "#c00000", "zoneOpacity2": 60}),
+                ),
+                json!({"limits": {"x": [limit(60.0), varied], "y": [limit(10.0)]}}),
+            ),
+            520.0,
+            340.0,
+        ),
+        (
+            "zones_density_histograms",
+            "scatter",
+            with(
+                input(more(
+                    &bands(),
+                    json!({"density": "on", "marginals": "histogram", "trendLine": true}),
+                )),
+                json!({"rows": scatter_rows(600)}),
+            ),
+            520.0,
+            360.0,
+        ),
+        (
+            "zones_rtl_no_edges",
+            "scatter",
+            input(more(
+                &grid,
+                json!({"styleDirection": "rtl", "markerBorder": false, "zoneCount": "none",
+                                     "zoneNames": "none", "legendPosition": "Left"}),
+            )),
+            520.0,
+            340.0,
+        ),
+        ("zones_small", "scatter", input(bands()), 120.0, 80.0),
+        (
+            "zones_many_names",
+            "scatter",
+            input(json!({"zones": true, "zoneNames": "legend",
+                         "xAt1": "value", "xValue1": 10, "xAt2": "value", "xValue2": 30, "xAt3": "value", "xValue3": 50,
+                         "xAt4": "value", "xValue4": 70, "yAt1": "value", "yValue1": -10, "yAt2": "value", "yValue2": 10,
+                         "yAt3": "value", "yValue3": 30, "yAt4": "value", "yValue4": 50,
+                         "zoneName1": "A first zone with a rather long name to be cut in the end"})),
+            420.0,
+            280.0,
+        ),
+        // the Line / Area+: between two values, between two dates, with an open end, and two that say nothing
+        (
+            "zones_line_values",
+            "linearea",
+            line(
+                json!({"zoneOn1": "values", "zoneFrom1": "60", "zoneName1": "Goal", "zoneOn2": "values", "zoneFrom2": "40",
+                        "zoneTo2": "20,5", "zoneName2": "Watch", "zoneOn3": "values", "zoneTo3": "many"}),
+            ),
+            520.0,
+            320.0,
+        ),
+        (
+            "zones_line_dates_night_fr",
+            "linearea",
+            with(
+                line(
+                    json!({"zoneOn1": "axis", "zoneFrom1": "2024-03-01", "zoneTo1": "2024-06-01", "zoneName1": "Travaux",
+                            "zoneOn2": "axis", "zoneFrom2": "2024-10-01", "zoneName2": "Nouvelle offre", "zoneColor2": "#7030A0",
+                            "zoneOpacity2": 40, "zoneOn3": "axis", "zoneFrom3": "2031-01-01", "area": true,
+                            "zoneOn4": "values", "zoneTo4": "25"}),
+                ),
+                json!({"lang": "fr", "theme": night}),
+            ),
+            520.0,
+            320.0,
+        ),
+        (
+            "zones_line_categories_rtl",
+            "linearea",
+            json!({"rows": [["a", null, 3], ["b", null, 5], ["c", null, 4], ["d", null, 7]],
+                   "options": {"styleDirection": "rtl", "zoneOn1": "axis", "zoneFrom1": "B", "zoneTo1": "c", "zoneName1": "Trial"}}),
+            300.0,
+            200.0,
+        ),
+    ]
+}
+
+/// Two series over twelve months of 2024, the second under the first.
+fn line(options: Value) -> Value {
+    let rows: Vec<Value> = (1..=12)
+        .flat_map(|m| {
+            let date = format!("2024-{m:02}-01");
+            let v = f64::from(30 + m * 3 + (m * 7) % 11);
+            [json!([date, "Shops", v]), json!([date, "Online", v * 0.6])]
+        })
+        .collect();
+    json!({"rows": rows, "formats": ["yyyy-mm-dd", "", "0"], "names": ["Month", "Channel", "Sales"], "options": options})
+}
+
+/// Whole numbers from 0 to `n` - 1, always the same.
+struct Dice(u64);
+
+impl Dice {
+    fn next(&mut self, n: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) % n
+    }
+}
+
+/// Points on a small lattice, so that many stand on a threshold, under random settings.
+fn random(dice: &mut Dice) -> Value {
+    let n = 1 + dice.next(120);
+    let rows: Vec<Value> = (0..n)
+        .map(|i| {
+            let y = if dice.next(12) == 0 {
+                Value::Null
+            } else {
+                json!(dice.next(11) as f64 - 5.0)
+            };
+            json!([
+                format!("p{i}"),
+                dice.next(3).to_string(),
+                dice.next(11),
+                y,
+                dice.next(9)
+            ])
+        })
+        .collect();
+    let mut o = json!({"zones": true, "zoneNames": *pick::<&str>(dice, &["inside", "legend"]),
+        "zoneCount": *pick::<&str>(dice, &["share", "count", "none"]), "zoneColors": *pick::<&str>(dice, &["scale", "tone", "one"]),
+        "zonePoints": dice.next(2) == 0, "markerBorder": dice.next(3) > 0, "zoneOpacity": dice.next(101),
+        "density": *pick::<&str>(dice, &["off", "off", "on"]), "xLowGood": dice.next(2) == 0});
+    for axis in ["x", "y"] {
+        for i in 1..=4 {
+            let kind = *pick::<&str>(
+                dice,
+                &["none", "none", "value", "average", "median", "percentile"],
+            );
+            o[format!("{axis}At{i}")] = json!(kind);
+            let v = if kind == "percentile" {
+                dice.next(101) as f64
+            } else {
+                dice.next(13) as f64 - 5.0
+            };
+            o[format!("{axis}Value{i}")] = json!(v);
+        }
+    }
+    o["xAt1"] = json!("value");
+    json!({"rows": rows, "names": NAMES, "options": o})
+}
+
+fn pick<'a, T>(dice: &mut Dice, l: &'a [T]) -> &'a T {
+    &l[dice.next(l.len() as u64) as usize]
+}
+
+/// The zones' names among the hits of a drawing.
+fn names_of(out: &Value) -> Vec<&Value> {
+    let hits = out["hits"].as_array().unwrap().iter();
+    hits.filter(|h| h["more"].is_array()).collect()
+}
+
+/// On random points, many of them on a threshold: every point is in one zone and the zones count them all, a
+/// point on a threshold with those after it, the fills cover the plot once, and both drawers agree.
+#[test]
+fn zones_share_out_every_point_in_both_drawers() {
+    let mut dice = Dice(7);
+    let mut all = Vec::new();
+    for case in 0..60 {
+        let input = random(&mut dice);
+        let (w, h) = (900.0, 700.0);
+        let out = chart_pack::layout("scatter", &input, w, h).json();
+        let o = &input["options"];
+        let points: Vec<(usize, f64, f64)> = input["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| Some((i, r[2].as_f64()?, r[3].as_f64()?)))
+            .collect();
+        if points.is_empty() {
+            continue;
+        }
+        let names = names_of(&out);
+        let mut rows: Vec<u64> = names
+            .iter()
+            .flat_map(|h| h["rows"].as_array().unwrap().iter().filter_map(Value::as_u64))
+            .collect();
+        rows.sort_unstable();
+        // (a zone narrower than its figure, or empty of words, has no name to click)
+        let legend = o["zoneNames"] == "legend";
+        if legend && !out["prims"].to_string().contains("\"text\":\"+") {
+            let want: Vec<u64> = points.iter().map(|p| p.0 as u64).collect();
+            assert_eq!(rows, want, "case {case}: every point in one zone");
+        }
+        for h in &names {
+            assert_eq!(h["n"], h["rows"].as_array().unwrap().len(), "case {case}");
+            // the values of one zone are all on the same side of the first threshold
+            let t = o["xValue1"].as_f64().unwrap();
+            let sides: Vec<bool> = h["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| input["rows"][r.as_u64().unwrap() as usize][2].as_f64().unwrap() >= t)
+                .collect();
+            assert!(sides.windows(2).all(|s| s[0] == s[1]), "case {case}: {h}");
+        }
+        if o["zoneOpacity"].as_f64() > Some(0.0) {
+            let fills = out["prims"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|p| p["role"] == "plot");
+            let area: f64 = fills
+                .map(|p| p["w"].as_f64().unwrap() * p["h"].as_f64().unwrap())
+                .sum();
+            // the axes' lines are the plot's left and foot
+            let side = |a: &str, b: &str| {
+                let l = out["prims"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| p["t"] == "line");
+                l.filter(|p| p[a] == p[b])
+                    .map(|p| {
+                        let (c, d) = if a == "x1" { ("y1", "y2") } else { ("x1", "x2") };
+                        (p[c].as_f64().unwrap() - p[d].as_f64().unwrap()).abs()
+                    })
+                    .fold(0.0, f64::max)
+            };
+            let plot = side("x1", "x2") * side("y1", "y2");
+            assert!((area / plot - 1.0).abs() < 1e-3, "case {case}: {area} of {plot}");
+        }
+        all.push((case.to_string(), "scatter", input, w, h, out));
+    }
+    let given = all
+        .iter()
+        .map(|(n, k, i, w, h, _)| (n.clone(), *k, i.clone(), *w, *h))
+        .collect();
+    let Some(ts) = ts_layouts(given) else {
+        eprintln!("note: node is not on the PATH; the two drawers are not compared");
+        return;
+    };
+    for (name, _, input, _, _, want) in &all {
+        same(&ts[name], want, name).unwrap_or_else(|e| panic!("{e}: {}", input["options"]));
+    }
+}
+
+/// The colour under (`x`, `y`) of the drawing before primitive `at`, on `ground`.
+fn under(prims: &[Value], at: usize, (x, y): (f64, f64), ground: &str) -> String {
+    let n = |p: &Value, k: &str| p[k].as_f64().unwrap();
+    prims[..at]
+        .iter()
+        .filter(|p| p["t"] == "rect")
+        .filter(|p| {
+            x >= n(p, "x") && x <= n(p, "x") + n(p, "w") && y >= n(p, "y") && y <= n(p, "y") + n(p, "h")
+        })
+        .fold(ground.to_string(), |c, p| {
+            look::mix(&c, p["fill"].as_str().unwrap(), n(p, "opacity"))
+        })
+}
+
+/// Over zones of any opacity, light, dark and on an identity's ground, a point's fill or its edge keeps 3:1
+/// and a zone's name 4.5:1.
+#[test]
+fn points_and_names_read_over_the_zones() {
+    let themes = [
+        ("#FFFFFF", json!({"colors": []})),
+        ("#1B1A19", json!({"colors": [], "background": "#1B1A19"})),
+        (
+            "#F4E8D0",
+            json!({"colors": [], "identity": {"ground": {"color": "#F4E8D0"}}}),
+        ),
+        (
+            "#10243E",
+            json!({"colors": [], "identity": {"ground": {"color": "#10243E"}}}),
+        ),
+    ];
+    let mut seen = 0;
+    for (ground, theme) in themes {
+        for (colors, opacity, points) in [
+            ("scale", 20, false),
+            ("scale", 60, true),
+            ("tone", 100, true),
+            ("one", 80, false),
+            ("tone", 45, false),
+        ] {
+            for border in [true, false] {
+                let more = json!({"zoneColors": colors, "zoneOpacity": opacity, "zonePoints": points, "markerBorder": border});
+                let input = with(input(with(bands(), more)), json!({"theme": theme}));
+                let out = chart_pack::layout("scatter", &input, 520.0, 340.0).json();
+                let prims = out["prims"].as_array().unwrap();
+                for h in out["hits"].as_array().unwrap() {
+                    let at = h["prim"].as_u64().unwrap() as usize;
+                    let p = &prims[at];
+                    let n = |k: &str| p[k].as_f64().unwrap();
+                    let who = format!("{ground} {colors} {opacity} {border}: {p}");
+                    if p["t"] == "circle" {
+                        let below = under(prims, at, (n("cx"), n("cy")), ground);
+                        let fill = look::mix(&below, p["fill"].as_str().unwrap(), n("opacity"));
+                        let edge = p["stroke"].as_str().map_or(0.0, |c| look::contrast(c, &below));
+                        assert!(look::contrast(&fill, &below).max(edge) >= 3.0, "{who} on {below}");
+                    } else if p["t"] == "text" {
+                        let below = under(prims, at, (n("x"), n("y")), ground);
+                        assert!(
+                            look::contrast(p["fill"].as_str().unwrap(), &below) >= 4.5,
+                            "{who} on {below}"
+                        );
+                    }
+                    seen += 1;
+                }
+            }
+        }
+    }
+    assert!(seen > 1000);
+}
+
+/// Thresholds given in any order draw the same; a visual with thresholds but without the setting, or with
+/// the setting and nothing to cut the plot, draws as one without.
+#[test]
+fn the_order_of_the_thresholds_does_not_matter() {
+    let draw = |o: Value| chart_pack::layout("scatter", &input(o), 520.0, 340.0).json();
+    let at =
+        |a: i32, b: i32| json!({"zones": true, "xAt1": "value", "xValue1": a, "xAt3": "value", "xValue3": b});
+    assert_eq!(draw(at(20, 60)), draw(at(60, 20)));
+    assert_ne!(draw(at(20, 60)), draw(at(20, 50)));
+    let mut off = bands();
+    off["zones"] = json!(false);
+    assert_eq!(draw(off), draw(json!({})));
+    assert_eq!(draw(json!({"zones": true})), draw(json!({})));
+}
+
+/// A zone of the Line / Area+ is the band between its two ends, in either order and within the plot; an end
+/// left empty is the plot's; one that says nothing, or is outside, is counted under the drawing.
+#[test]
+fn a_line_has_zones_between_values_and_dates() {
+    let draw = |o: Value| chart_pack::layout("linearea", &line(o), 520.0, 320.0).json();
+    let fills = |out: &Value| -> Vec<[f64; 4]> {
+        let l = out["prims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["role"] == "plot");
+        l.map(|p| ["x", "y", "w", "h"].map(|k| p[k].as_f64().unwrap()))
+            .collect()
+    };
+    let one = |on: &str, from: &str, to: &str| draw(json!({"zoneOn1": on, "zoneFrom1": from, "zoneTo1": to}));
+    let all = fills(&one("axis", "", ""))[0];
+    let months = fills(&one("axis", "2024-04-01", "2024-07-01"))[0];
+    assert!(months[0] > all[0] && months[0] + months[2] < all[0] + all[2]);
+    assert_eq!(
+        (months[1], months[3]),
+        (all[1], all[3]),
+        "dates: the whole height"
+    );
+    assert_eq!(
+        one("axis", "2024-07-01", "2024-04-01"),
+        one("axis", "2024-04-01", "2024-07-01")
+    );
+    let values = fills(&one("values", "30", "50"))[0];
+    assert_eq!(
+        (values[0], values[2]),
+        (all[0], all[2]),
+        "values: the whole width"
+    );
+    assert!(values[3] < all[3]);
+    assert!(
+        fills(&one("values", "50", ""))[0][1] < values[1] + 0.01,
+        "above: up to the top"
+    );
+    for (on, from) in [("axis", "2031-01-01"), ("axis", "someday"), ("values", "high")] {
+        let out = one(on, from, "");
+        assert!(fills(&out).is_empty(), "{on} {from}");
+        assert!(
+            out["prims"].to_string().contains("Zones not drawn: 1"),
+            "{on} {from}"
+        );
+    }
+    assert_eq!(
+        draw(json!({"zoneFrom1": "30", "zoneName1": "Kept"})),
+        draw(json!({})),
+        "not switched on"
+    );
+}

@@ -18,7 +18,7 @@ fn run(s: &mut Session, id: &str, params: Value) -> Value {
 }
 
 /// One table whose columns feed every visual: five rows, each a distinct K.
-fn session() -> Session {
+pub(crate) fn session() -> Session {
     let mut s = Session::new();
     run(&mut s, "model.new", json!({"name": "Shop"}));
     let m = "#table(type table [K = text, G = text, Src = text, Dst = text, Set = text, Id = Int64.Type, \
@@ -54,7 +54,7 @@ fn page(s: &Session) -> String {
     s.report.as_ref().unwrap().pages[0].name.clone()
 }
 
-fn add(s: &mut Session, visual_type: &str, fields: Value, x: i64, y: i64) -> String {
+pub(crate) fn add(s: &mut Session, visual_type: &str, fields: Value, x: i64, y: i64) -> String {
     let p = page(s);
     run(
         s,
@@ -67,7 +67,7 @@ fn add(s: &mut Session, visual_type: &str, fields: Value, x: i64, y: i64) -> Str
 }
 
 /// The fourteen visuals, each with its fields: (name, kind, fields).
-fn visuals() -> Vec<(&'static str, Value)> {
+pub(crate) fn visuals() -> Vec<(&'static str, Value)> {
     vec![
         (
             "bicraftHistogram",
@@ -808,5 +808,68 @@ fn the_viewer_gets_a_drawing_and_hits_for_each_bicraft_visual() {
     assert!(
         visual_json(&snap, &all).get("drawing").is_none(),
         "built-in visuals are the page's own"
+    );
+}
+
+/// The zones of a Scatter+ between the thresholds of a measure (G1301), set by the format pane's command: a
+/// click on a zone's name selects its points and filters the page, and a point's tooltip says its zone. A
+/// measure that changes from point to point is no threshold, and the visual says so.
+#[test]
+fn a_zones_name_selects_its_points() {
+    let mut s = session();
+    let p = page(&s);
+    let fields = |threshold: &str| {
+        json!([{"role": "details", "field": "T[K]"}, {"role": "x", "field": "[Total]"}, {"role": "y", "field": "[Total]"},
+               {"role": "yThresholds", "field": threshold}])
+    };
+    let guid = bicraft_engine::chart_pack::find("scatter").unwrap().guid;
+    let zones = json!([{"object": "zones", "property": "show", "value": true},
+                       {"object": "zoneList", "property": "name1", "value": "Small"}]);
+    let mut made = |threshold: &str, x: i64| {
+        let v = add(&mut s, guid, fields(threshold), x, 0);
+        let format = json!({"page": p, "visual": v, "objects": zones});
+        run(&mut s, "visual.format", format);
+        v
+    };
+    let (v, varied) = (made("[Target]", 0), made("[Rows]", 500));
+    let moving = made("[Total]", 1000);
+    let all = add(
+        &mut s,
+        "tableEx",
+        json!([{"role": "Values", "field": "T[K]"}, {"role": "Values", "field": "T[V]"}]),
+        0,
+        500,
+    );
+    let of_zone = |acts: &[(Value, Vec<(String, String)>)], name: &str| {
+        let zone = ("Zone".to_string(), name.to_string());
+        acts.iter()
+            .filter(|a| a.1.contains(&zone))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let acts = selects(&s, &v);
+    let small = of_zone(&acts, "Small");
+    assert_eq!(
+        small.len(),
+        4 + 1,
+        "four points under 100 and their zone's name: {small:?}"
+    );
+    assert_eq!(
+        of_zone(&acts, "2").len(),
+        1,
+        "one point, and a name that selects the same"
+    );
+    let (name, tip) = small.iter().max_by_key(|a| points_of(&a.0).len()).unwrap();
+    assert!(tip.contains(&("Points".to_string(), "4".to_string())), "{tip:?}");
+    run(&mut s, "view.interact", name.clone());
+    assert_eq!(selected_points(&s, &v).len(), 4);
+    assert_eq!(rows(&s, &all).len(), 4);
+    all_rows_match(&s, &v, &all, &points_of(name));
+    // one row for each point: a threshold at 1 for all; the totals differ
+    assert!(!of_zone(&selects(&s, &varied), "2").is_empty());
+    assert!(
+        selects(&s, &moving)
+            .iter()
+            .all(|a| a.1.iter().all(|t| t.0 != "Zone"))
     );
 }

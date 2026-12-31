@@ -156,7 +156,7 @@ the shared `base.ts` that now draws its ribbons.
 Added to part B on 2026-11-24 at the user's request, as richer versions of two built-in types:
 **BIcraft Scatter+** (details, legend, x, y, size: every point up to 10,000 with none sampled, a
 hexagonal density view above a threshold, marginal histograms or box strips, filled and bordered
-markers, a trend line, quadrants with labels, labels on the top or the selected points) and
+markers, a trend line, quadrants with labels, zones coloured by thresholds, labels on the top or the selected points) and
 **BIcraft Line / Area+** (axis, series, value, value2: a band between two measures coloured by
 which is above, shading beyond a threshold, an area formatted apart from its line, labels on all,
 the last or the extreme points, line colours by series or by rule, a continuous date axis, a
@@ -495,10 +495,10 @@ BIcraft's visuals are listed in one registry, `crates/engine/src/builtin_visuals
 report), display name, version, data roles (name, kind, most fields), a function that builds its
 package once per process (`build_once` over its `visual_project::Project`) and its icon
 (`builtin_visuals::icon_png`).
-Registered today, seventeen visuals: the Spec visual (`spec_visual::SPEC`); the first pack's part A
+Registered today, nineteen visuals: the Spec visual (`spec_visual::SPEC`); the first pack's part A
 (`bicraftHistogram`, `bicraftBullet`, `bicraftBoxPlot`, `bicraftDumbbell`), each through
 `chart(bvis::DEFS[i])`; its part B (`bicraftOrgChart`, `bicraftVenn`, `bicraftMarimekko`,
-`bicraftCalendarHeatmap`, `bicraftSankey`, `bicraftScatterPlus`, `bicraftLineAreaPlus`, `bicraftWaterfallPlus`, `bicraftGaugeKpi`), each through `pack(&chart_pack::VISUALS[i])`; the table pack (`bicraftCard`, `bicraftListSlicer`, `bicraftMatrix`,
+`bicraftCalendarHeatmap`, `bicraftSankey`, `bicraftScatterPlus`, `bicraftLineAreaPlus`, `bicraftWaterfallPlus`, `bicraftGaugeKpi`, `bicraftMap`), each through `pack(&chart_pack::VISUALS[i])`; the table pack (`bicraftCard`, `bicraftListSlicer`, `bicraftMatrix`,
 [formats/table-pack.md](formats/table-pack.md)), registered with it. Every package is still
 built by its own module (`spec_visual`, `bvis`, `chart_pack`); `visual.set_spec`,
 `visual.set_bicraft_visual` and `chart_pack::install` embed it through the registry's `ensure`,
@@ -515,7 +515,7 @@ so they all follow the same version rule. A new visual adds one line to `VISUALS
   Sankey crossing flows between two pairs of nodes; Scatter+ dots of several sizes, filled or ringed,
   along a trend line under a marginal histogram; Line / Area+ a band shaded between two lines, the
   first ending in a dot; the card two cards of a value over its label; the list slicer three check boxes,
-  one ticked; the matrix a grid under an inked header. The pane paints that drawing in the theme's
+  one ticked; the matrix a grid under an inked header; the map a globe with a bubble on it; the ring three parts of one. The pane paints that drawing in the theme's
   ink (light, dark, disabled, with the cells' hover and selected fills); each package carries the
   same drawing as its `assets/icon.png`, rasterized at 20 × 20 (the size Power BI shows) on a
   transparent background (`builtin_visuals::icon_png`). Since 2026-11-25 (G111) the PNG is

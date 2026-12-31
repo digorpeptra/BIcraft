@@ -2,7 +2,7 @@
 //! point up to [`MAX_POINTS`] (none sampled), switches to a hexagonal density view above a
 //! threshold, can add marginal histograms or box strips on both axes, a least-squares trend
 //! line, quadrant lines at averages or given values with their labels, and labels on the top N
-//! or the selected points. Markers can be filled, bordered or both, sized by a measure and
+//! or the selected points, and zones coloured by thresholds ([`super::bands`]). Markers can be filled, bordered or both, sized by a measure and
 //! coloured by a legend. The Rust twin of `crates/engine/src/chart_pack/scatter.ts`.
 
 use std::cmp::Ordering;
@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
+use super::bands::{self, Bands, quantile};
 use super::{
     Out, PAD, axis_ink, cell_label, cell_num, cell_text, compact, dashes, est, fit, grid_line, highlighted,
     hl_num, lang_of, legend, legend_aside, legend_foot, legend_place, legend_row, legend_title, line,
@@ -89,23 +90,6 @@ fn tick_text(t: f64, d: &Domain, lang: &str) -> String {
 
 fn cmp(a: f64, b: f64) -> Ordering {
     a.partial_cmp(&b).unwrap_or(Ordering::Equal)
-}
-
-/// The linear interpolation quantile `q` of sorted values.
-fn quantile(s: &[f64], q: f64) -> f64 {
-    let n = s.len();
-    if n == 0 {
-        return 0.0;
-    }
-    let pos = q * (n - 1) as f64;
-    let lo = pos.floor();
-    let li = (lo as usize).min(n - 1);
-    let hi = (li + 1).min(n - 1);
-    let (a, b) = (
-        s.get(li).copied().unwrap_or(0.0),
-        s.get(hi).copied().unwrap_or(0.0),
-    );
-    a + (b - a) * (pos - lo)
 }
 
 /// The five numbers of a box strip: whisker ends (the extreme values within 1.5 IQR),
@@ -212,7 +196,7 @@ fn laid(input: &Value, w: f64, h: f64, row: bool, full: &mut bool) -> Out {
         input,
         "labels",
         opt_num(o, "fontSize", 8.0, 20.0, k.tick),
-        k.label,
+        &k.label,
     );
     let mode_set = opt_enum(o, "labelMode", &["none", "top", "selected"], "none");
     // the Data labels switch: off draws none, on draws the top points when no mode is set
@@ -224,16 +208,16 @@ fn laid(input: &Value, w: f64, h: f64, row: bool, full: &mut bool) -> Out {
         mode_set
     };
     let label_count = opt_num(o, "labelCount", 1.0, MAX_LABELS as f64, 5.0).floor() as usize;
-    let tg = text_in(input, "legend", k.name, k.label);
+    let tg = text_in(input, "legend", k.name, &k.label);
     let show_legend = tg.shown(opt_bool(o, "showLegend", true));
     let place = legend_place(input, "Top", w, h);
     let legend_top = place != "Bottom";
     let lg_title = legend_title(input, 1);
     let font_size = tl.set.size;
-    let tx = text_in(input, "x", k.tick, k.text);
-    let ty = text_in(input, "y", k.tick, k.text);
-    let txt = text_in(input, "xTitle", k.tick, k.text);
-    let tyt = text_in(input, "yTitle", k.tick, k.text);
+    let tx = text_in(input, "x", k.tick, &k.text);
+    let ty = text_in(input, "y", k.tick, &k.text);
+    let txt = text_in(input, "xTitle", k.tick, &k.text);
+    let tyt = text_in(input, "yTitle", k.tick, &k.text);
     let (show_x, show_y) = (tx.shown(true), ty.shown(true));
     let (mut mx, mut my) = (0.0, 0.0);
     for q in &pts {
@@ -252,9 +236,24 @@ fn laid(input: &Value, w: f64, h: f64, row: bool, full: &mut bool) -> Out {
     };
     let mut xs: Vec<f64> = pts.iter().map(|q| q.x).collect();
     let mut ys: Vec<f64> = pts.iter().map(|q| q.y).collect();
+    let cuts = zone_cuts(
+        &mut out,
+        input,
+        o,
+        &pts,
+        (&xs, &ys),
+        quadrants.then_some((qx, qy)),
+    );
+    // the zones take the quadrants' place
+    let corners = quadrants && cuts.is_some();
+    let quadrants = quadrants && !corners;
     if quadrants {
         xs.push(qx);
         ys.push(qy);
+    }
+    if let Some((tx, ty)) = &cuts {
+        xs.extend(tx);
+        ys.extend(ty);
     }
     let xd = domain(
         &xs,
@@ -281,9 +280,23 @@ fn laid(input: &Value, w: f64, h: f64, row: bool, full: &mut bool) -> Out {
             }
         })
         .collect();
+    let mut zones = cuts.map(|cuts| {
+        let names = [
+            "labelBottomLeft",
+            "labelBottomRight",
+            "labelTopLeft",
+            "labelTopRight",
+        ];
+        let corners = corners.then(|| names.map(|n| opt_text(o, n, 60)));
+        let at = pts.iter().map(|q| (q.row, q.x, q.y));
+        Bands::of(o, &k, lang, cuts, at, corners)
+    });
     let use_density = density == "on" || (density == "auto" && pts.len() as f64 > threshold);
     k.push_card(&mut out.prims, w, h);
+    // (points in their zone's colour have none of their group)
+    let zoned = zones.as_ref().is_some_and(|z| z.points) && !use_density;
     let named = show_legend
+        && !zoned
         && !place.is_empty()
         && !(groups.len() == 1 && groups.first().is_some_and(String::is_empty));
     // the legend at the left or right takes its column from the plot
@@ -331,6 +344,13 @@ fn laid(input: &Value, w: f64, h: f64, row: bool, full: &mut bool) -> Out {
         top = PAD + legend_row;
     }
     let bottom = if legend_top { 0.0 } else { legend_row };
+    // the zones' names, in rows of their own
+    let mut parts: Vec<Vec<usize>> = Vec::new();
+    if let Some(z) = &zones {
+        let (high, l) = z.rows(&mut out.prims, &k, (PAD, top, w - PAD, h), &tg, lang);
+        top += high;
+        parts = l;
+    }
     let y_max = yd.lo.abs().max(yd.hi.abs());
     let y_labels: Vec<String> = yd
         .ticks
@@ -357,7 +377,7 @@ fn laid(input: &Value, w: f64, h: f64, row: bool, full: &mut bool) -> Out {
         let s = fit(&y_title, tyt.set.size, w - 2.0 * PAD);
         if !s.is_empty() {
             out.prims.push(dressed(
-                text(PAD, top + 6.0 + grow / 2.0, s, tyt.set.size, k.text, "start"),
+                text(PAD, top + 6.0 + grow / 2.0, s, tyt.set.size, &k.text, "start"),
                 &tyt,
             ));
         }
@@ -407,14 +427,20 @@ fn laid(input: &Value, w: f64, h: f64, row: bool, full: &mut bool) -> Out {
         y1,
         lang,
     };
+    out.chart = Some([x0, y0, x1 - x0, y1 - y0]);
     plot_back(&mut out.prims, o, x0, y0, x1 - x0, y1 - y0);
+    let at = |across: bool, v: f64| if across { f.sx(v) } else { f.sy(v) };
+    let boxes = zones
+        .as_ref()
+        .map(|z| z.fill(&mut out.prims, [x0, y0, x1, y1], &at))
+        .unwrap_or_default();
     let every_y = room::ticks(&f.yd, y1 - y0, ty.set.size);
     for (i, (t, l)) in f.yd.ticks.iter().zip(&y_labels).enumerate() {
         let yy = f.sy(*t);
         grid_line(&mut out.prims, o, &k, x0, yy, x1, yy);
         if show_y && i % every_y == 0 {
             out.prims.push(dressed(
-                text(x0 - 4.0, yy, l.clone(), ty.set.size, k.text, "end"),
+                text(x0 - 4.0, yy, l.clone(), ty.set.size, &k.text, "end"),
                 &ty,
             ));
         }
@@ -441,7 +467,7 @@ fn laid(input: &Value, w: f64, h: f64, row: bool, full: &mut bool) -> Out {
                     y1 + 9.0 + (tx.set.size - k.tick) / 2.0,
                     l.clone(),
                     tx.set.size,
-                    k.text,
+                    &k.text,
                     "middle",
                 ),
                 &tx,
@@ -490,7 +516,7 @@ fn laid(input: &Value, w: f64, h: f64, row: bool, full: &mut bool) -> Out {
         let s = fit(&notes.join(" · "), k.tick, room);
         if !s.is_empty() {
             out.prims
-                .push(text(x0, h - PAD - 5.0 - bottom, s, k.tick, k.text, "start"));
+                .push(text(x0, h - PAD - 5.0 - bottom, s, k.tick, &k.text, "start"));
         }
     }
     if !x_title.is_empty() {
@@ -503,11 +529,15 @@ fn laid(input: &Value, w: f64, h: f64, row: bool, full: &mut bool) -> Out {
         if !s.is_empty() {
             let y = h - PAD - 5.0 - bottom - (txt.set.size - k.tick).max(0.0) / 2.0;
             out.prims
-                .push(dressed(text(x1, y, s, txt.set.size, k.text, "end"), &txt));
+                .push(dressed(text(x1, y, s, txt.set.size, &k.text, "end"), &txt));
         }
     }
     if quadrants {
         quadrant_lines(&mut out.prims, &k, o, qx, qy, &f);
+    }
+    if let Some(z) = &zones {
+        let axes = ([f.xd.lo, f.xd.hi], [f.yd.lo, f.yd.hi]);
+        z.lines(&mut out.prims, [x0, y0, x1, y1], &at, axes);
     }
     // an earlier version wrote the names in the corners, under the points
     let nothing = Clear::default();
@@ -529,7 +559,7 @@ fn laid(input: &Value, w: f64, h: f64, row: bool, full: &mut bool) -> Out {
     // the marks: points (largest behind) or density cells
     let mut radius: Vec<f64> = Vec::new();
     if use_density {
-        let most = density_cells(&mut out, &k, o, &pts, hex_size, &f);
+        let most = density_cells(&mut out, &k, o, &pts, hex_size, &f, zones.as_ref());
         if with_legend && scaled {
             let y = if legend_top {
                 PAD + 4.0
@@ -575,6 +605,22 @@ fn laid(input: &Value, w: f64, h: f64, row: bool, full: &mut bool) -> Out {
             let c = super::fill_at(input, "markers.color", q.row as i64)
                 .or_else(|| colors.get(q.g).cloned())
                 .unwrap_or_else(|| k.color(q.g));
+            let zone = zones.as_ref().map(|z| z.zone(q.x, q.y));
+            let c = match (&zones, zone) {
+                (Some(z), Some(i)) => z.ink(i, c),
+                _ => c,
+            };
+            let mut edge = if border {
+                opt_color(o, "markerBorderColor", &mix(&c, "#000000", 0.3))
+            } else {
+                String::new()
+            };
+            // (an edge the reader chose stays theirs)
+            if let (Some(z), Some(i)) = (&mut zones, zone)
+                && (!border || opt_color(o, "markerBorderColor", "").is_empty())
+            {
+                edge = z.edge(&k, i, &c, if fill { fill_opacity } else { 0.0 }, edge);
+            }
             let m = Prim::Circle {
                 cx: r2(f.sx(q.x)),
                 cy: r2(f.sy(q.y)),
@@ -582,16 +628,16 @@ fn laid(input: &Value, w: f64, h: f64, row: bool, full: &mut bool) -> Out {
                 fill: c.clone(),
                 opacity: if fill { fill_opacity } else { 0.0 },
                 deco: Deco {
-                    stroke: if border {
-                        opt_color(o, "markerBorderColor", &mix(&c, "#000000", 0.3))
-                    } else {
-                        String::new()
-                    },
+                    stroke: edge,
                     sw: 1.25,
+                    mark: crate::identity::Mark::Dot,
                     ..Deco::default()
                 },
             };
             let mut extra = json!({"group": q.g});
+            if let Some(z) = zone.and_then(|i| zones.as_ref()?.zones.get(i)) {
+                extra["zone"] = json!(z.label);
+            }
             if !q.lit {
                 extra["fade"] = json!(true);
             }
@@ -605,7 +651,7 @@ fn laid(input: &Value, w: f64, h: f64, row: bool, full: &mut bool) -> Out {
     }
     // what a word keeps clear of: the points (or the cells) and the trend's line
     let mut clear = Clear::default();
-    if (quadrants || trend) && !k.earlier {
+    if (quadrants || trend || zones.is_some()) && !k.earlier {
         for (q, r) in pts.iter().zip(&radius) {
             let (x, y) = (f.sx(q.x), f.sy(q.y));
             // (a cell's middle may be as far as its radius from a point in it)
@@ -618,7 +664,11 @@ fn laid(input: &Value, w: f64, h: f64, row: bool, full: &mut bool) -> Out {
         }
     }
     // the quadrants' names keep their place: no label lies over them
-    let held = if k.earlier {
+    let held = if let Some(z) = &zones {
+        let held = z.names(&mut out.prims, &k, &boxes, &clear, &mut parts, lang);
+        z.hits(&mut out, &parts);
+        held
+    } else if k.earlier {
         under
     } else if quadrants {
         let (over, found) = (row.then_some(names_at), &mut *full);
@@ -753,11 +803,44 @@ fn laid(input: &Value, w: f64, h: f64, row: bool, full: &mut bool) -> Out {
             out.prims.push(plate(t.boxed));
         }
         out.prims.push(dressed(
-            text_w(t.x, t.y, t.s, font_size, k.label, t.anchor, 0.0, k.value_weight()),
+            text_w(
+                t.x,
+                t.y,
+                t.s,
+                font_size,
+                &k.label,
+                t.anchor,
+                0.0,
+                k.value_weight(),
+            ),
             &tl,
         ));
     }
     out
+}
+
+/// The thresholds of the zones on each axis (`None`: no zones): those set, else the quadrants' (`corners`).
+/// Those left out are said.
+fn zone_cuts(
+    out: &mut Out,
+    input: &Value,
+    o: &Value,
+    pts: &[Pt],
+    (xs, ys): (&[f64], &[f64]),
+    corners: Option<(f64, f64)>,
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    if !opt_bool(o, "zones", false) {
+        return None;
+    }
+    let rows: Vec<usize> = pts.iter().map(|q| q.row).collect();
+    let (tx, left) = bands::thresholds(input, o, &bands::X, &rows, xs);
+    let (ty, more) = bands::thresholds(input, o, &bands::Y, &rows, ys);
+    out.cuts.add("Thresholds not drawn: {0}", left + more);
+    match (tx.is_empty() && ty.is_empty(), corners) {
+        (false, _) => Some((tx, ty)),
+        (true, Some((x, y))) => Some((vec![x], vec![y])),
+        (true, None) => None,
+    }
 }
 
 /// A point's label: its anchor point, text, anchor and box (`[x0, y0, x1, y1]`).
@@ -777,7 +860,7 @@ pub(crate) fn meets(a: &[f64; 4], b: &[f64; 4]) -> bool {
 }
 
 /// A plate of the surface's colour behind a text that lies over points.
-fn plate_of(k: &Look, [a, b, c, d]: [f64; 4]) -> Prim {
+pub(super) fn plate_of(k: &Look, [a, b, c, d]: [f64; 4]) -> Prim {
     let mut plate = super::rect(a - 2.0, b - 1.0, c - a + 4.0, d - b + 2.0, &k.surface, 0.9);
     if let Prim::Rect { deco, .. } = &mut plate {
         deco.rx = 3.0;
@@ -811,7 +894,7 @@ fn density_scale(
         return;
     }
     let word =
-        |x: f64, s: String, weight: u16| dressed(text_w(x, cy, s, size, k.label, "start", 0.0, weight), t);
+        |x: f64, s: String, weight: u16| dressed(text_w(x, cy, s, size, &k.label, "start", 0.0, weight), t);
     p.push(word(PAD, title, 600));
     p.push(word(a, one, 400));
     let low = (1.0 / most.max(1) as f64).sqrt();
@@ -830,7 +913,7 @@ fn density_tone(k: &Look, o: &Value, t: f64) -> String {
 }
 
 fn quadrant_lines(p: &mut Vec<Prim>, k: &Look, o: &Value, qx: f64, qy: f64, f: &Frame) {
-    let ink = opt_color(o, "quadrantColor", k.axis);
+    let ink = opt_color(o, "quadrantColor", &k.axis);
     if qx >= f.xd.lo && qx <= f.xd.hi {
         dashes(p, &[(f.sx(qx), f.y0), (f.sx(qx), f.y1)], &ink, 1.0, 4.0, 3.0);
     }
@@ -937,7 +1020,7 @@ fn quadrant_names(
             *crowded = *crowded || (upper && over.is_none() && f.y1 - f.y0 >= 100.0);
             p.push(plate_of(k, b));
         }
-        p.push(text_w(tx, ty, s, k.tick, k.text, anchor, 0.0, 600));
+        p.push(text_w(tx, ty, s, k.tick, &k.text, anchor, 0.0, 600));
         held.push(b);
     }
     held
@@ -949,10 +1032,20 @@ struct Cell {
     rows: Vec<usize>,
     n: usize,
     lit: bool,
+    /// The zones its points are in.
+    zones: Vec<usize>,
 }
 
 /// Draws the cells; returns the points of the fullest.
-fn density_cells(out: &mut Out, k: &Look, o: &Value, pts: &[Pt], r: f64, f: &Frame) -> usize {
+fn density_cells(
+    out: &mut Out,
+    k: &Look,
+    o: &Value,
+    pts: &[Pt],
+    r: f64,
+    f: &Frame,
+    zones: Option<&Bands>,
+) -> usize {
     let dx = r * 3f64.sqrt();
     let dy = r * 1.5;
     let mut ix: HashMap<String, usize> = HashMap::new();
@@ -987,6 +1080,7 @@ fn density_cells(out: &mut Out, k: &Look, o: &Value, pts: &[Pt], r: f64, f: &Fra
                     rows: Vec::new(),
                     n: 0,
                     lit: false,
+                    zones: Vec::new(),
                 });
                 cells.len() - 1
             }
@@ -997,6 +1091,11 @@ fn density_cells(out: &mut Out, k: &Look, o: &Value, pts: &[Pt], r: f64, f: &Fra
             cell.rows.push(q.row);
         }
         cell.lit = cell.lit || q.lit;
+        if let Some(i) = zones.map(|z| z.zone(q.x, q.y))
+            && !cell.zones.contains(&i)
+        {
+            cell.zones.push(i);
+        }
     }
     let most = cells.iter().map(|c| c.n).max().unwrap_or(1).max(1);
     let rr = r * 0.95;
@@ -1020,6 +1119,15 @@ fn density_cells(out: &mut Out, k: &Look, o: &Value, pts: &[Pt], r: f64, f: &Fra
         .inked(Ink::Size((c.n as f64 / most as f64).sqrt()));
         let first = c.rows.first().map_or(-1, |r| *r as i64);
         let mut extra = json!({"cell": b, "n": c.n, "rows": c.rows});
+        if let Some(z) = zones {
+            let mut l = c.zones.clone();
+            l.sort_unstable();
+            let names: Vec<&str> = l
+                .iter()
+                .filter_map(|i| Some(z.zones.get(*i)?.label.as_str()))
+                .collect();
+            extra["zone"] = json!(names.join(", "));
+        }
         if !c.lit {
             extra["fade"] = json!(true);
         }
@@ -1153,7 +1261,7 @@ fn trend_marks(
     let ay = f.sy(ya + dyv * t0);
     let bx = f.sx(xa + (xb - xa) * t1);
     let by = f.sy(ya + dyv * t1);
-    let ink = opt_color(o, "trendColor", k.label);
+    let ink = opt_color(o, "trendColor", &k.label);
     p.push(line(ax, ay, bx, by, &ink, 1.5));
     let r2v = if syy > 0.0 { (sxy * sxy) / (sxx * syy) } else { 1.0 };
     let s = format!("R² = {}", local_num(&fmt_fixed(r2v, 2), f.lang));

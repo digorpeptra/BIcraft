@@ -3043,9 +3043,19 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
     // the row headers are grid column 0; a value field's width goes to each of its columns
     let first_row = r_i.first().copied();
     let mut lay = Layout::of(f, &|c| (Some(c) == first_row).then_some(0));
-    let by_data = Layout::of(f, &|c| (c < cols.len()).then_some(c)).widths;
+    let by_data = Layout::of(f, &|c| (c < cols.len()).then_some(c));
+    // (its alignment too)
+    for (dc, al) in by_data.align {
+        let columns = slots
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, sj))| v_i.get(*sj) == Some(&dc));
+        for (g, _) in columns {
+            lay.align.insert(g.saturating_add(1), al);
+        }
+    }
     lay.widths.clear();
-    for (dc, w) in by_data {
+    for (dc, w) in by_data.widths {
         if Some(dc) == first_row {
             lay.widths.insert(0, w);
         } else if let Some(j) = v_i.iter().position(|x| *x == dc) {

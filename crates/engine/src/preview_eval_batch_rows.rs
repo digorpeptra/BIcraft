@@ -894,11 +894,10 @@ impl Run<'_, '_, '_> {
                 continue;
             }
             let led = self.led_once(&ctx.base, t, l.col, &None)?;
-            let (_, place) = self.ordered(l.col)?;
             let held = |i: &usize| {
                 let k = cell.get(*i).and_then(|c| of.get(*c as usize)).copied();
                 let code = rows.get(*i).and_then(|r| led.get(*r as usize)).copied();
-                l.holds(k, code, &place)
+                l.holds(k, code)
             };
             let kept: Vec<usize> = (0..rows.len()).filter(held).collect();
             (rows, cell) = picked(&rows, &cell, &kept);

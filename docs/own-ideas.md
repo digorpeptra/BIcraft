@@ -28,16 +28,6 @@ done and what is left; a finished one moves, whole, to the end of this file.
 
 ## Numbered when they were gaps (2026-12-02)
 
-### G120. Live M preview (2026-12-02)
-
-- **Status.** Open; BIcraft's own feature, not a Desktop behaviour. Opened when the Power Query
-  gaps were reclassified by the interoperability rule ([gaps.md](gaps.md), "Interoperability
-  first").
-- **Left.** The editor's preview runs when a step is committed. Run `query.preview {step}` on the
-  draft text while the formula bar is edited (debounced, on the top rows, the previous result
-  kept until the new one arrives, a parse error shown under the bar instead of the grid).
-- **Effort.** S.
-
 ### G124. Clearer M errors (2026-12-02)
 
 - **Status.** Mostly done 2026-12-03 on `feat/g124-m-errors`, and for `model.refresh`, a PBIP
@@ -84,3 +74,14 @@ done and what is left; a finished one moves, whole, to the end of this file.
   query each time; database sources have no stamp (no cheap, reliable one is used), so they
   always run; a PBIX's entries do not outlast the session.
 - **Effort.** S for what is left.
+
+### G120. Live M preview (2026-12-02, done 2026-12-31)
+
+- **Done.** While the Power Query editor's formula bar is edited, the preview follows the text as typed
+  (`crates/ui/src/pq_live.rs`, [desktop.md](desktop.md#power-query-editor)): 400 ms after the last change, the
+  query with that formula (`query.edit_step`, which changes nothing) and its first rows (`query.preview`), the steps
+  before it read from the tables the session keeps. A newer text stops what is being read. The rows shown stay until
+  the new ones arrive; a formula that does not parse, or fails, says why under the bar. The query changes with Apply
+  formula only. Tests: `crates/ui/src/tests/pq_live_ui_tests.rs`.
+- **On purpose.** A query that reads a connector is not run as it is typed: each pause would ask a database or a
+  service, some of which bill each question. The line under the bar says to apply the formula.

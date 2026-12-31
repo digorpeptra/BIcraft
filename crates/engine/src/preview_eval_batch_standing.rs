@@ -1466,13 +1466,24 @@ impl Run<'_, '_, '_> {
 
     /// The rows of `TOPNSKIP` for each row of `f`: those of its table between two places.
     pub(super) fn paged(&mut self, p: &Paged, f: &Rc<Frame>) -> Out<Tables> {
+        // (rows that the keys do not all tell apart are told by their place; those of a grouping are by its columns)
+        let own = |x: &X| matches!(x, X::Row(r, _) if *r == p.rows);
+        let told = match &p.table {
+            T::Cells(c) => (0..c.groups.len())
+                .all(|g| (p.keys.iter()).any(|(x, _)| own(x) && matches!(x, X::Row(_, i) if *i == g))),
+            _ => false,
+        };
+        let around = std::mem::replace(&mut self.in_turn, !told);
         // (more rows like the last one than are found with a page are all found the second time)
+        let mut made = Ok(None);
         for cut in [true, false] {
-            if let Some(made) = self.paged_so(p, cut, f)? {
-                return Ok(made);
+            made = self.paged_so(p, cut, f);
+            if !matches!(made, Ok(None)) {
+                break;
             }
         }
-        refuse("a page whose rows are not found")
+        self.in_turn = around;
+        made?.map_or_else(|| refuse("a page whose rows are not found"), Ok)
     }
 
     /// [`Run::paged`], the rows that tie with the last one being, where `cut`, those alone that the store finds with the page. `None`:

@@ -696,7 +696,51 @@ pub(crate) const ACTION_PARAMS: &[&str] = &[
     "relative",
     "top",
     "by",
+    "after",
+    "bound",
 ];
+
+/// The choices a read may be asked under before they are made (`after` of `visual.rows`): a reader's slicers
+/// and filter cards.
+const AHEAD: [&str; 12] = [
+    "slicer_toggle",
+    "slicer_select_all",
+    "slicer_set",
+    "slicer_clear",
+    "slicer_range",
+    "slicer_text",
+    "slicer_relative",
+    "slicer_apply",
+    "apply_slicers",
+    "clear_slicers",
+    "filter",
+    "filter_clear",
+];
+/// Most choices of one read.
+const MAX_AHEAD: usize = 200;
+
+/// `view` as the reader actions `list` would leave it, each held to the rules it has when it is made; `view`
+/// itself does not change.
+pub(crate) fn ahead(s: &Session, view: &Interactions, list: &Value) -> Result<Interactions, String> {
+    let all = list
+        .as_array()
+        .filter(|a| a.len() <= MAX_AHEAD)
+        .ok_or_else(|| format!("`after` must be an array of at most {MAX_AHEAD} view.interact actions"))?;
+    let mut next = view.clone();
+    for a in all {
+        let name = a.get("action").and_then(Value::as_str).unwrap_or("");
+        if !AHEAD.contains(&name) {
+            return Err(format!(
+                "`after` takes a reader's slicers and filters ({}), not `{}`",
+                AHEAD.join(", "),
+                name.chars().take(80).collect::<String>()
+            ));
+        }
+        let given = s.given_back(a);
+        interact_on(s, &mut next, given.as_ref().unwrap_or(a))?;
+    }
+    Ok(next)
+}
 
 fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Value, String> {
     let action = p

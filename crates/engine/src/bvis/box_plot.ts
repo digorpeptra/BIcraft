@@ -8,6 +8,7 @@ import { ranges, values } from "./box_spread";
 import { cut, nothing } from "./runtime/cuts";
 import { bandNames } from "./runtime/room";
 import { Look, bold, boxPlain, boxed, clipTo, color, dot, lookOf, minimal, mix, pushCard } from "./runtime/style";
+import { marked } from "./runtime/marks";
 import { LEFT, SEEN, SIDE, View } from "./runtime/scroll";
 
 /** Most boxes in view: the others scroll. */
@@ -220,6 +221,9 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         return line(a[0], a[1], b[0], b[1], fill, width);
     };
     pushCard(prims, k, w, h);
+    if (out) {
+        out.chart = [left, top, right - left, bottom - top];
+    }
     plotBack(prims, ln, left, right, top, bottom);
     if (ax.gridlines) {
         (horizontal ? xGrid : yGrid)(prims, ln, dom, left, right, top, bottom);
@@ -250,7 +254,7 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
                     for (let i = ds.length - 1; i >= 0; i--) {
                         pts.push(pt(at(i), c + half(ds[i])));
                     }
-                    prims.push(poly(pts, fill, minimal(k) ? 0.2 : 0.16));
+                    prims.push(marked(poly(pts, fill, minimal(k) ? 0.2 : 0.16), "area"));
                     prims.push(path(pts.concat([pts[0]]), fill, lineW));
                 }
             }
@@ -273,7 +277,7 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
             const na = c - bw / 4;
             const nb = c + bw / 4;
             const pts = [pt(s.q1, a), pt(nLo, a), pt(s.median, na), pt(nHi, a), pt(s.q3, a), pt(s.q3, b), pt(nHi, b), pt(s.median, nb), pt(nLo, b), pt(s.q1, b)];
-            prims.push(poly(pts, fill, plain ? 0.3 : 0.22));
+            prims.push(marked(poly(pts, fill, plain ? 0.3 : 0.22), "area"));
             prims.push(path(pts.concat([pt(s.q1, a)]), fill, lineW));
         } else {
             prims.push(boxed(k, Math.min(q1[0], q3[0]), Math.min(q1[1], q3[1]), Math.abs(q3[0] - q1[0]), Math.abs(q3[1] - q1[1]), fill));

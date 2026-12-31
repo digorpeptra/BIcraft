@@ -53,6 +53,16 @@ warnings); CI runs it in its own job, and `cargo xtask deny` runs it locally onc
 requests weekly for crates and GitHub Actions; actions are pinned by commit SHA with the tag in a
 comment.
 
+## Issues and pull requests
+
+- **Say that you take it.** A comment such as "Working on this" on the issue reserves it for 24 hours; a draft pull request that names
+  it (`Fixes #N`) reserves it as long as it is open. Look for one before you start, so that two people do not build the same thing.
+  For an idea of [docs/own-ideas.md](docs/own-ideas.md) or a row of [docs/gaps.md](docs/gaps.md), open an issue first.
+- **Follow it.** One comment on your pull request says where it stands: received, being read, being tested, accepted and for which version,
+  shipped. The checks of a first contribution start once a maintainer has read it.
+- **You stay its author.** A pull request accepted is merged with your commits, and named in the [changelog](CHANGELOG.md). The maintainers
+  may add what the project needs beside it, such as the translations.
+
 ## Translations
 
 The interface's languages are files under `crates/ui/lang/`, edited on GitHub without building

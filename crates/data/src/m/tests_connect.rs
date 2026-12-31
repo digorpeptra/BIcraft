@@ -94,6 +94,14 @@ fn holds(p: &Pred, cols: &[RemoteColumn], row: &[RemoteValue]) -> bool {
         Pred::IsNull(c) => cell(c) == RemoteValue::Null,
         // the fake compares text exactly, as the source does under the binary collation
         Pred::Collated { pred, .. } => holds(pred, cols, row),
+        Pred::Not(p) => !holds(p, cols, row),
+        Pred::AnyCase { column, values, .. } => match cell(column) {
+            RemoteValue::Text(t) => {
+                let same = |v: &String| v.eq_ignore_ascii_case(t.trim_end_matches(' '));
+                values.iter().any(same) || t.chars().any(|c| !(' '..='~').contains(&c))
+            }
+            _ => false,
+        },
         Pred::In { column, values } => values.iter().any(|v| {
             holds(
                 &Pred::Compare {
@@ -425,6 +433,12 @@ impl Source for FakeSource {
         true
     }
     fn folds_upper_key(&self) -> bool {
+        true
+    }
+    fn folds_any_case(&self) -> bool {
+        true
+    }
+    fn folds_not(&self) -> bool {
         true
     }
     fn folds_union(&self) -> bool {
@@ -1540,6 +1554,48 @@ fn collated_text_groups_and_filters_only_for_stored_text() {
         table_queries("labels", sort, true)
             .iter()
             .all(|q| q.sort.is_empty())
+    );
+}
+
+/// A list of texts in any case goes to the source only for a caller that filters the rows again
+/// ([`crate::SourceOptions::wider_text`]): the source sends more of them than M keeps.
+#[test]
+fn texts_in_any_case_fold_only_where_more_may_come() {
+    let steps = "Result = Table.SelectRows(TableSource, each List.Contains({\"X \", \"é\"}, \
+                 Text.TrimEnd([code], \" \"), Comparer.OrdinalIgnoreCase))";
+    let sent = |wider: bool| {
+        let (mut opts, log) = fake(None);
+        opts.stored_text = true;
+        opts.wider_text = wider;
+        load_m_with(&template("labels", steps), &opts).unwrap();
+        let queries = log.lock().unwrap().queries.clone();
+        queries.into_iter().flat_map(|q| q.filter).collect::<Vec<_>>()
+    };
+    assert_eq!(sent(false), Vec::new());
+    // (a text beyond ASCII comes with the others beyond it)
+    let any = Pred::AnyCase {
+        column: "code".into(),
+        values: vec!["X".into()],
+        collation: Some("BIN"),
+    };
+    assert_eq!(sent(true), vec![any]);
+}
+
+/// `p <> true` keeps the rows `p` is null for, as M does; `not p` is left to the evaluator, which refuses
+/// a null there.
+#[test]
+fn a_contrary_folds_with_the_rows_of_no_value() {
+    let steps = |f: &str| format!("Result = Table.SelectRows(TableSource, each {f})");
+    let not = |q: &RemoteQuery| q.filter.iter().any(|p| matches!(p, Pred::Not(_)));
+    assert!(
+        table_queries("codes", &steps("([n] > 1) <> true"), true)
+            .iter()
+            .any(not)
+    );
+    assert!(
+        !table_queries("codes", &steps("([n] > 1) <> true"), false)
+            .iter()
+            .any(not)
     );
 }
 

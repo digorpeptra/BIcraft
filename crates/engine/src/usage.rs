@@ -1138,14 +1138,15 @@ fn read_report(s: &Session, path: &std::path::Path) -> Result<Report, String> {
             crate::turn::read_package(&package).map_err(|e| e.to_string())
         }
         _ if path.is_dir() || ext.as_deref() == Some("pbip") => {
-            let project = bicraft_pbip::locate(path).map_err(|e| e.to_string())?;
+            let reading = bicraft_pbip::locate_to_read(path).map_err(|e| e.to_string())?;
+            let project = &reading.project;
             if let Some(server) = s.server_config() {
-                server.check_project(&project)?;
+                server.check_project(project)?;
             }
             if project.report.is_none() {
                 return Err("no report found (expected a <Name>.Report folder)".into());
             }
-            crate::turn::read_project(&project).map_err(|e| e.to_string())
+            crate::turn::read_project(project).map_err(|e| e.to_string())
         }
         _ => Err("expected a .pbix, .pbit, .pbip, project folder or <Name>.Report folder".into()),
     }

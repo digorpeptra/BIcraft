@@ -438,8 +438,8 @@ pub const ITEMS: &[Item] = &[
             "Évaluations simultanées et mémoire par évaluation",
         ),
         (
-            "each file's parallel loading is set in Current file › Data load; BIcraft sizes its memory itself.",
-            "le chargement parallèle de chaque fichier se règle dans Fichier actuel › Chargement des données ; BIcraft dimensionne lui-même sa mémoire.",
+            "each file's parallel loading is set in Current file › Data load; BIcraft follows the memory that the other programs leave.",
+            "le chargement parallèle de chaque fichier se règle dans Fichier actuel › Chargement des données ; BIcraft suit la mémoire que les autres programmes laissent.",
         ),
     ),
     note(
