@@ -38,9 +38,17 @@ fn mobile_path(page: &str, visual: &str) -> String {
 }
 
 fn mobile_index(r: &Report, path: &str) -> Option<usize> {
-    r.resources
-        .iter()
-        .position(|x| x.path.replace('\\', "/").eq_ignore_ascii_case(path))
+    r.resources.iter().position(|x| same_path(&x.path, path))
+}
+
+/// Whether `a` names the file `b` (`/` between folders): either separator, any case. Without a copy, as
+/// every command of a phone layout looks through every file of the report.
+fn same_path(a: &str, b: &str) -> bool {
+    let slash = |c: u8| if c == b'\\' { b'/' } else { c };
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .all(|(x, y)| slash(x).eq_ignore_ascii_case(&y))
 }
 
 /// The phone layout a legacy layout's visual carries (see the module documentation).

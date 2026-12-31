@@ -39,9 +39,9 @@ cargo xtask deny      # cargo deny check (deny.toml): licences, sources, advisor
 cargo xtask bench     # performance benchmarks (docs/benchmarks.md); not part of the gate
 ```
 
-A change is done when `cargo xtask ci` passes on **both** Windows and Linux. GitHub Actions runs
-the same gate on `windows-latest` and `ubuntu-latest` in parallel jobs, and it also builds and
-tests on the MSRV (`.github/workflows/ci.yml`); `.github/workflows/nightly.yml` runs the heavy
+A change is done when `cargo xtask ci` passes on **both** Windows and Linux. On a pull
+request GitHub Actions runs the gate on `ubuntu-latest`; `windows-latest`, macOS and the MSRV run
+before each version (`.github/workflows/ci.yml`); `.github/workflows/nightly.yml` runs the heavy
 path. Install [cargo-nextest](https://nexte.st) for a much faster test step (`cargo install
 cargo-nextest --version 0.9.150 --locked`); without it the gate falls back to `cargo test`.
 [docs/ci.md](docs/ci.md) explains the jobs, the caches, the build profiles and the nightly path.
@@ -52,6 +52,17 @@ warnings); CI runs it in its own job, and `cargo xtask deny` runs it locally onc
 (`cargo install cargo-deny --version 0.20.2 --locked`). Dependabot opens grouped update pull
 requests weekly for crates and GitHub Actions; actions are pinned by commit SHA with the tag in a
 comment.
+
+## Issues and pull requests
+
+- **Say that you take it.** A comment such as "Working on this" on the issue reserves it for 24 hours; a draft pull request that names
+  it (`Fixes #N`) reserves it as long as it is open. Look for one before you start, so that two people do not build the same thing.
+  For an idea of [docs/own-ideas.md](docs/own-ideas.md) or a row of [docs/gaps.md](docs/gaps.md), open an issue first.
+- **Follow it.** One comment on your pull request says where it stands: received, being read, being tested, accepted and for which version,
+  shipped. The checks of a first contribution start once a maintainer has read it. They run on Linux;
+  the maintainers run Windows and macOS before the version that holds your change.
+- **You stay its author.** A pull request accepted is merged with your commits, and named in the [changelog](CHANGELOG.md). The maintainers
+  may add what the project needs beside it, such as the translations.
 
 ## Translations
 

@@ -152,6 +152,22 @@ impl Run<'_, '_, '_> {
         }
     }
 
+    /// Keeps the one table `t` that `c` filters the rows of `f` by, which is made already.
+    pub(super) fn give(&mut self, c: &Calc, f: &Rc<Frame>, t: Tables) {
+        let rows = lists(&t.cell, t.rel.n, t.count);
+        let of = self.table_of_rows(&t, f.n);
+        self.given.push(Given {
+            of: std::ptr::from_ref(c),
+            at: Rc::clone(f),
+            tables: vec![(t, rows, of)],
+        });
+    }
+
+    /// Whether the tables that `c` filters by are made already, for all the rows that are asked one by one.
+    pub(super) fn is_given(&self, c: &Calc) -> bool {
+        self.given.iter().any(|g| std::ptr::eq(g.of, c))
+    }
+
     fn given_table(&mut self, c: &Calc, i: usize, f: &Rc<Frame>) -> Out<Option<Tables>> {
         let comes_from = |at: &Rc<Frame>| {
             let mut next = Some(f);

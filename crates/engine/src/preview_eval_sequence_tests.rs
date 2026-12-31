@@ -108,6 +108,7 @@ fn fewer(d: &Data, asked: Vec<Asked>) -> String {
 
 #[test]
 fn queries_that_follow_others_answer_as_each_alone() {
+    let _own = crate::preview::general::batch::own_types();
     let cases = var("BICRAFT_FUZZ_CASES", 120);
     let start = var("BICRAFT_FUZZ_SEED", 0x0731_0001);
     let most = var("BICRAFT_FUZZ_FAILURES", 3) as usize;

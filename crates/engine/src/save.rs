@@ -409,7 +409,9 @@ fn save_package(
     let now = parts_of_the_file_now(package, path)?;
     let (m, r) = pending(s, now.is_some());
     let mut built = crate::server_limits::stoppable(|| {
-        build_package_with(now.as_ref().unwrap_or(package), m, r.as_deref(), &sources(s))
+        crate::history::numbered(s, || {
+            build_package_with(now.as_ref().unwrap_or(package), m, r.as_deref(), &sources(s))
+        })
     })?;
     crate::diagram_layout::put_in_package(s, &mut built.package);
     crate::editor_settings::put_in_package(s, &mut built.package)?;
@@ -496,7 +498,9 @@ fn save_package_as(s: &mut Session, path: PathBuf, ext: &str, overwrite: bool) -
     let now = parts_of_the_file_now(package, from)?;
     let (m, r) = pending(s, now.is_some());
     let mut built = crate::server_limits::stoppable(|| {
-        build_package_with(now.as_ref().unwrap_or(package), m, r.as_deref(), &sources(s))
+        crate::history::numbered(s, || {
+            build_package_with(now.as_ref().unwrap_or(package), m, r.as_deref(), &sources(s))
+        })
     })?;
     crate::diagram_layout::put_in_package(s, &mut built.package);
     crate::editor_settings::put_in_package(s, &mut built.package)?;
@@ -780,7 +784,7 @@ fn file_save_noted(s: &mut Session, p: &Value, journal: &RefCell<Recovery>) -> R
         && !overwrite
     {
         // checked again when all is written, just before the file is replaced
-        disk::check(s.disk.as_ref(), source)?;
+        disk::check_between_saves(s.disk.as_ref(), source)?;
     }
     if matches!(s.source, Some(Source::Package { .. })) {
         return save_package(s, backup, journal, overwrite);
@@ -832,8 +836,16 @@ fn file_save_noted(s: &mut Session, p: &Value, journal: &RefCell<Recovery>) -> R
                 Ok(())
             })
             .map_err(|e| match e {
-                bicraft_pbip::Error::Write(CommitError::Io(..)) => format!("{e}; nothing was saved"),
-                e => e.to_string(),
+                bicraft_pbip::Error::Write(
+                    CommitError::Refused(_) | CommitError::Partly(..) | CommitError::Unfinished(..),
+                ) => e.to_string(),
+                // a file taken away by a program that waits for nobody (Git, Power BI Desktop) while its folder
+                // was read here: what is told is that the project changed
+                e => match disk::check_between_saves(s.disk.as_ref().filter(|_| !overwrite), source) {
+                    Err(changed) => changed,
+                    Ok(_) if matches!(e, bicraft_pbip::Error::Write(_)) => format!("{e}; nothing was saved"),
+                    Ok(_) => e.to_string(),
+                },
             })?;
             bicraft_env::deadline::placed();
             match project.model_format {

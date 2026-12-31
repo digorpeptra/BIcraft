@@ -48,6 +48,18 @@ impl Types {
         self.0.get(&place(e))?.kind
     }
 
+    /// The type of `e`, that of an `IF` or a `SWITCH` of numbers of two types being the one they are given as.
+    pub(in super::super) fn number(&self, e: &Expr) -> Option<DataType> {
+        self.of(e).or_else(|| {
+            Some(match self.kind(e)? {
+                Kind::Int => DataType::Int64,
+                Kind::Currency => DataType::Decimal,
+                Kind::Real => DataType::Double,
+                Kind::Date => DataType::DateTime,
+            })
+        })
+    }
+
     /// [`Types::kind`] of what stands before the operator `op` of a chain.
     pub(in super::super) fn before(&self, op: &&'static str) -> Option<Kind> {
         self.0.get(&place(op))?.kind

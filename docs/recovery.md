@@ -242,13 +242,14 @@ off, a full disk, a file in use, a folder that became read-only.
   A new project is built whole in the same folder and moved into place, the `.pbip` last. A merge of
   projects (`file.merge`) is written the same way.
 - **Two programs.** Writers of one path on one machine wait for each other (a lock file in the
-  temporary folder, `bicraft-locks`). `file.save` and `model.refresh` compare the file with what the
+  temporary folder, `bicraft-locks`): a save holds the project from the moment it lists the files to replace, an
+  opening until everything it reads of the project is read. `file.save` and `model.refresh` compare the file with what the
   session read or wrote last (size and time, as the journal's `base`) and refuse to write over a
   file that changed since; `overwrite: true` on `file.save` does it anyway, and `file.take_changes` brings
   the other program's changes in beside the unsaved edits, so that both are saved
   ([several-programs.md](several-programs.md)). A PBIX or a `model.bim`
   that is not there any more is written again, with a warning; a project that is not there is not.
-- **Limits.** A program that reads the project while the files are put in place (some
+- **Limits.** Another program than BIcraft that reads the project while the files are put in place (some
   milliseconds), or after a crash in that moment and before BIcraft opens it again, sees both saves.
   Items that are links, and a project folder that takes no new file, are written file by file: each
   is whole, not all together, and a failure then says that other files have been saved. A project's

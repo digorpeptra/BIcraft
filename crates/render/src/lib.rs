@@ -44,6 +44,7 @@ pub mod geo;
 pub mod hits;
 pub mod hover;
 mod icc;
+pub mod identity;
 mod imgs;
 pub mod inks;
 mod item_scroll;
@@ -83,6 +84,7 @@ mod ttf_subset;
 pub mod visual_words;
 pub mod without;
 pub mod words;
+pub mod zones;
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -260,6 +262,8 @@ pub struct RenderOptions {
     /// Leave the page's wallpaper, colour and image out: the picture is transparent where no visual
     /// draws (a visual's picture laid over a page drawn by others, the HTML viewer's).
     pub clear: bool,
+    /// The visuals of ours, by name, whose zones are told ([`PageImage::zones`]).
+    pub zones_of: Vec<String>,
 }
 
 /// The dots of the author's grid ([`RenderOptions::grid`]), in report pixels.
@@ -302,6 +306,7 @@ impl Default for RenderOptions {
             grid: None,
             still: false,
             clear: false,
+            zones_of: Vec::new(),
         }
     }
 }
@@ -392,6 +397,8 @@ pub struct PageImage {
     pub hits: Vec<hits::Hit>,
     /// The line charts' plot areas, with their categories' tooltips ([`hover`]).
     pub plots: Vec<hover::Plot>,
+    /// Where the zones of the visuals asked for ([`RenderOptions::zones_of`]) stand on the page.
+    pub zones: Vec<zones::Zones>,
     /// Where the hits are, for a lookup at each move of the pointer ([`PageImage::hover`]).
     pub index: hover::Index,
     /// The tables' and matrices' body rows, drawn or scrolled out, when [`RenderOptions::hits`]
@@ -989,6 +996,7 @@ fn render_inner(
         index: hover::Index::new(&cv.hits, cv.w, cv.h),
         hits: std::mem::take(&mut cv.hits),
         plots: std::mem::take(&mut cv.plots),
+        zones: std::mem::take(&mut cv.told_zones),
         grids,
         rgba,
     })
@@ -1070,9 +1078,11 @@ fn draw_page(
     let mut cv = Canvas::new(pw, ph, scale).ok_or(RenderError::TooLarge)?;
     cv.set_lcd_text(opts.lcd_text);
     let mut ctx = Ctx::new(snap, fonts, opts.culture.as_deref());
+    ctx.styled = get(get(get(snap, "report"), "identity"), "current").is_string();
     ctx.pointer = opts.pointer.clone();
     ctx.gantt = opts.gantt.clone();
     ctx.scroll = opts.scroll.clone();
+    ctx.zones_of.clone_from(&opts.zones_of);
     ctx.whole_trees = opts.whole_trees;
     ctx.read_further = opts.read_further.clone();
     ctx.still = opts.still;
@@ -1373,8 +1383,25 @@ fn draw_visual(
         // Desktop draws no title over a key influencers visual unless it has one
         f.title.show = false;
     }
-    // background, border
+    // shadow, background, border
     let radius = f.border.2;
+    if let Some((dx, dy, blur, ink, opacity)) = f.shadow
+        && !canvas::high_contrast_on()
+    {
+        let steps = if blur > 0.0 { 8 } else { 1 };
+        for k in 1..=steps {
+            let grow = if blur > 0.0 { blur * k as f32 / 8.0 } else { 0.0 };
+            page.round_rect(
+                x + dx - grow,
+                y + dy - grow,
+                w + 2.0 * grow,
+                h + 2.0 * grow,
+                radius + grow,
+                Some((ink, opacity / steps as f32)),
+                None,
+            );
+        }
+    }
     if f.bg_show {
         cv.round_rect(0.0, 0.0, w, h, radius, Some((f.bg, f.bg_alpha)), None);
         if let Some(r) = &f.bg_img
@@ -1384,14 +1411,15 @@ fn draw_visual(
         }
     }
     if f.border.0 {
+        let line = f.border_width;
         cv.round_rect(
-            0.5,
-            0.5,
-            w - 1.0,
-            h - 1.0,
+            line / 2.0,
+            line / 2.0,
+            w - line,
+            h - line,
             radius,
             None,
-            Some((f.border.1, 1.0, None)),
+            Some((f.border.1, line, None)),
         );
     }
     // container padding: the report's (or theme's), else the viewer's defaults
@@ -1626,7 +1654,8 @@ fn draw_visual(
             // Power BI (docs/formats/spec-visual.md)
             None if get(v, "spec").is_object() => {
                 let ds = data::dataset(v, ctx);
-                match spec::spec_body(&mut body, v, &ds, b, ctx) {
+                let draw = |cv: &mut Canvas, b: Bx| spec::spec_body(cv, v, &ds, b, ctx);
+                match identity::within(&mut body, v, b, ctx, draw) {
                     // what it leaves out past its limits, as it says itself
                     Ok(left) => note.note = left,
                     Err(e) => {
@@ -1640,7 +1669,8 @@ fn draw_visual(
             // as their TypeScript draws them in Power BI (docs/formats/chart-pack.md)
             None if get(v, "chart_pack").is_object() => {
                 let ds = data::dataset(v, ctx);
-                match chart_pack::body(&mut body, v, &ds, b, ctx) {
+                let draw = |cv: &mut Canvas, b: Bx| chart_pack::body(cv, v, &ds, b, ctx);
+                match identity::within(&mut body, v, b, ctx, draw) {
                     // what it leaves out past its limits, as it says itself
                     Ok(left) => note.note = left,
                     Err(e) => {
@@ -1654,7 +1684,8 @@ fn draw_visual(
             // docs/formats/bicraft-visuals.md), laid out as their TypeScript lays them out
             None if get(v, "bicraft_visual").is_object() => {
                 let ds = data::dataset(v, ctx);
-                match bvis::body(&mut body, v, &ds, b, ctx) {
+                let draw = |cv: &mut Canvas, b: Bx| bvis::body(cv, v, &ds, b, ctx);
+                match identity::within(&mut body, v, b, ctx, draw) {
                     // what it leaves out past its limits, as it says itself
                     Ok(left) => note.note = left,
                     Err(e) => {

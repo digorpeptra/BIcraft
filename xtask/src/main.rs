@@ -32,6 +32,7 @@ mod geo_places;
 mod geo_regions;
 mod heavy;
 mod idp_check;
+mod inspiration;
 mod lang;
 mod layers;
 mod load;
@@ -127,7 +128,7 @@ commands:
                   history/gaps-done.md, every relative Markdown link and anchor, ROADMAP.md's
                   open-gap counts (--write rewrites them), a new progress-log line when gaps.md changed
                   since the merge base with main (docs/ci.md)
-  templates import --from DIR [--from DIR]... | thumbs | gallery | check
+  templates import --from DIR [--from DIR]... | inspiration | thumbs | gallery | visuals | check
                   the built-in report templates (crates/templates/templates/; docs/templates.md): import
                   the design batches, render the thumbnails or every English page for the docs
                   gallery, replay and validate every template

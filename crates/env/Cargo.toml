@@ -17,6 +17,8 @@ drawn-seams = []
 # A save need not wait for the disk (`files::sync`): for the tests, which write thousands of projects that no power
 # cut concerns. It does so only where BICRAFT_TEST_UNSYNCED is set too, as `cargo xtask ci` does.
 unsynced-tests = []
+# What a test lets happen between two steps (`pause`): the tests of the crates above alone turn it on.
+test-pauses = []
 
 [dependencies]
 # The checksum of what is set aside (`aside`); already in the build (MIT/Apache-2.0).

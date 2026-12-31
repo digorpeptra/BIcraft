@@ -118,6 +118,8 @@ pub(super) struct Views {
     /// through a session of this server, so a session that read an older revision cannot save
     /// over it (`file_conflict`, docs/mcp.md, "Document views") and is not what readers see.
     files: Mutex<HashMap<String, Revision>>,
+    /// The reports looked at for the lists readers ask for ([`super::reports`]).
+    pub(super) looks: super::reports::Looks,
     /// The UI control channel's relay to this workspace's app pages (`--viewer-control`,
     /// [`super::viewer`]), made on first use.
     pub(super) control: std::sync::OnceLock<bicraft_view::control::Relay>,
@@ -139,6 +141,7 @@ impl Views {
             downloads: Mutex::new(Vec::new()),
             drawn: Mutex::new(Vec::new()),
             files: Mutex::new(HashMap::new()),
+            looks: super::reports::Looks::default(),
         }
     }
 

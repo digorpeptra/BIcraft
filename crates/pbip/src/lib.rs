@@ -24,6 +24,8 @@ mod save;
 
 use std::path::{Path, PathBuf};
 
+use bicraft_env::changes::{self, Recovered};
+use bicraft_env::files::{Lock, WAIT, lock_shared};
 use bicraft_model::SemanticModel;
 use serde::Serialize;
 
@@ -156,6 +158,42 @@ pub struct Project {
 /// what is read is a whole project.
 pub fn locate(path: &Path) -> Result<Project, Error> {
     finish_interrupted_save(path)?;
+    find(path)
+}
+
+/// A project held while it is read, so that no other BIcraft process saves in the middle of the reading.
+#[derive(Debug)]
+pub struct Reading {
+    pub project: Project,
+    /// What became of a save that was interrupted there.
+    pub finished: Option<Recovered>,
+    _held: Option<Lock>,
+}
+
+/// [`locate`], and the project held until the answer is dropped: its items and formats are those of the save
+/// that is read. Not for a thread that saves it meanwhile.
+pub fn locate_to_read(path: &Path) -> Result<Reading, Error> {
+    let mut finished = None;
+    let mut tries = 0u8;
+    loop {
+        finished = finish_interrupted_save(path)?.or(finished);
+        let root = root_of(path);
+        // (one that cannot be held is read all the same)
+        let held = lock_shared(&root, WAIT).ok();
+        // the process waited for was stopped in the middle of its save
+        if tries < 3 && changes::is_unfinished(&root) {
+            tries = tries.saturating_add(1);
+            continue;
+        }
+        return Ok(Reading {
+            project: find(path)?,
+            finished,
+            _held: held,
+        });
+    }
+}
+
+fn find(path: &Path) -> Result<Project, Error> {
     let root = root_of(path);
     let stem = if root == path { None } else { project_stem(path) };
     let entries = std::fs::read_dir(&root).map_err(|e| Error::Io(root.clone(), e))?;

@@ -235,7 +235,11 @@ fn own_visuals_draw_their_data_and_readable_texts_at_every_size() {
                 errors.push(format!("{name}: `{}` lies over `{}`", t.s, u.s));
             }
             for k in [0.1, 0.5, 0.9] {
-                let under = seen(&o.prims[..t.at], page, l + (r - l) * k, (top + foot) / 2.0);
+                // (a word over a map has the colour of its halo around it)
+                let under = match &o.prims[t.at] {
+                    Prim::Text { font, .. } if !font.halo.is_empty() => font.halo.clone(),
+                    _ => seen(&o.prims[..t.at], page, l + (r - l) * k, (top + foot) / 2.0),
+                };
                 if look::contrast(t.fill, &under) < 4.5 {
                     errors.push(format!("{name}: `{}` in {} on {under}", t.s, t.fill));
                     break;
@@ -493,7 +497,7 @@ fn along(p: &Prim, across: bool) -> Vec<f64> {
         Prim::Path { points, .. } | Prim::Poly { points, .. } => {
             points.iter().map(|(x, y)| if across { *y } else { *x }).collect()
         }
-        Prim::Text { .. } => Vec::new(),
+        Prim::Text { .. } | Prim::Bands { .. } => Vec::new(),
     }
 }
 
@@ -631,7 +635,7 @@ fn a_specs_small_multiples_without_room_are_counted() {
             for [w, h] in SIZES {
                 let name = format!("{count} ({way}) {w}x{h}");
                 let d = spec::SpecData::from_json(&data);
-                let ((prims, hits), _, left) = spec::laid_out(&s, &d, w, h, &json!({}));
+                let ((prims, hits), _, _, left) = spec::laid_out(&s, &d, w, h, &json!({}));
                 let drawn: BTreeSet<usize> = hits.iter().map(|h| h.row / 2).collect();
                 let left = if left == 0 {
                     count - count.min(spec::MAX_PANELS)

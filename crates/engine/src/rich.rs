@@ -1828,7 +1828,9 @@ pub(crate) fn page_format(s: &mut Session, p: &Value) -> Result<Value, String> {
     }
     let (_, r) = parts(s)?;
     let pi = page_index(r, key)?;
-    let before = r.clone();
+    // (only a new or dropped image reaches further than the page: its file and its registration)
+    let whole = layers.iter().any(|l| l.image.is_some()).then(|| r.clone());
+    let page_before = r.pages.get(pi).cloned();
     let mut old_items = Vec::new();
     let mut registered = Vec::new();
     for l in layers {
@@ -1923,7 +1925,10 @@ pub(crate) fn page_format(s: &mut Session, p: &Value) -> Result<Value, String> {
     tidy_objects(page);
     let (pw, ph, name) = (page.width, page.height, page.name.clone());
     drop_unreferenced(r, &old_items);
-    let changed = *r != before;
+    let changed = match whole {
+        Some(before) => *r != before,
+        None => r.pages.get(pi) != page_before.as_ref(),
+    };
     if changed {
         s.report_dirty = true;
     }

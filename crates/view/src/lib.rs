@@ -184,6 +184,17 @@ pub fn draw_page(
     contrast::draw(snapshot, assets, seq, page, high_contrast, scroll)
 }
 
+/// Page `page` of `snapshot` drawn small, `width` pixels wide at most, as a PNG: the picture of a report in a
+/// list. `None` when it cannot be drawn.
+pub fn page_picture(
+    snapshot: &Value,
+    assets: &HashMap<String, Arc<[u8]>>,
+    page: usize,
+    width: u32,
+) -> Option<Vec<u8>> {
+    contrast::picture(snapshot, assets, page, width)
+}
+
 /// The page's `Content-Security-Policy` (also in server mode).
 pub const PAGE_CONTENT_SECURITY_POLICY: &str = PAGE_CSP;
 /// The headers of an asset response: inert as a document, same-origin only.

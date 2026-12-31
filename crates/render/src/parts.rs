@@ -773,7 +773,8 @@ pub fn gauge_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
     if ang(value) > pi + 1e-3
         && let Some(p) = annulus(cx, cy, inner, r, pi, ang(value))
     {
-        cv.fill_path(&p, ctx.color(0), 1.0);
+        let fill = Rgb::from_value(get(g, "fill_color")).unwrap_or(ctx.color(0));
+        cv.fill_path(&p, fill, 1.0);
     }
     let lcolor = Rgb::from_value(get(lab, "color")).unwrap_or(ctx.muted);
     // the target label's box: an end's label under it is left out
@@ -1470,11 +1471,23 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
     // its group, the groups in descending order of their totals and the legend listing them
     // (Power BI Desktop 2.161.732.0, docs/render.md "Second reading")
     let groups = treemap_groups(ds, &cd, &items, ctx);
+    // a group's colour: the one the report gives it, else the theme's
+    let group_colors: Vec<Rgb> = groups
+        .iter()
+        .flatten()
+        .enumerate()
+        .map(|(gi, g)| {
+            let own = g.2.first().and_then(|k| items.get(*k));
+            own.and_then(|it| se.pts.get(it.4).copied().flatten())
+                .unwrap_or_else(|| ctx.color(gi))
+        })
+        .collect();
+    let group_color = |gi: usize| group_colors.get(gi).copied().unwrap_or_else(|| ctx.color(gi));
     if let Some(gs) = &groups {
         for (gi, g) in gs.iter().enumerate() {
             for k in &g.2 {
                 if let Some(it) = items.get_mut(*k) {
-                    it.2 = ctx.color(gi);
+                    it.2 = group_color(gi);
                 }
             }
         }
@@ -1484,7 +1497,7 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
         Some(gs) => gs
             .iter()
             .enumerate()
-            .map(|(gi, g)| (g.0.clone(), ctx.color(gi)))
+            .map(|(gi, g)| (g.0.clone(), group_color(gi)))
             .collect(),
         None => items.iter().map(|it| (it.0.clone(), it.2)).collect(),
     };
@@ -1541,9 +1554,13 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
         }
     }
     let fluent2 = crate::charts::fluent2_bars(ctx);
-    let px = if fluent2 { TREEMAP_FLUENT2_PX } else { 12.0 };
-    let dpx = if fluent2 { TREEMAP_DETAIL_FLUENT2_PX } else { px };
     let lab = get(&f.raw, "labels");
+    let size = |of: &Value| fin(get(of, "font_size")).map(|s| s.clamp(5.0, 72.0) as f32 * PT);
+    // the names' size and the values', each the report's own when it sets one
+    let own = size(get(&f.raw, "category_labels"));
+    let px = own.unwrap_or(if fluent2 { TREEMAP_FLUENT2_PX } else { 12.0 });
+    let dpx = own.unwrap_or(if fluent2 { TREEMAP_DETAIL_FLUENT2_PX } else { px });
+    let vsize = size(lab);
     let vcolor = Rgb::from_value(get(lab, "color"));
     // the theme's background colour, as the inside labels of bars (`axes::inside_color`)
     let fg = ctx.bg;
@@ -1590,7 +1607,7 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
                 let base = ry + rh - dpx * 0.9;
                 tx(cv, ctx, rx + px * 0.55, base, &t, dpx, fg, Anchor::Start);
                 if room > dpx * 4.0 && f.labels == Some(true) {
-                    let vpx = dpx * 0.85;
+                    let vpx = vsize.unwrap_or(dpx * 0.85);
                     let t = fit(ctx, &lbl(it.1, Some(&se.cf(it.4)), f, ctx), rw - dpx * 1.1, vpx);
                     tx(
                         cv,
@@ -1620,13 +1637,14 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
                 lw,
             );
             if rh > px * 3.0 && f.labels == Some(true) {
-                let vpx = px * 0.85;
+                let vpx = vsize.unwrap_or(px * 0.85);
                 let t = fit(ctx, &lbl(it.1, Some(&se.cf(it.4)), f, ctx), rw - px * 1.1, vpx);
                 tx(
                     cv,
                     ctx,
                     rx + px * 0.55,
-                    ry + rh - 9.0,
+                    // whole over the tile's foot, whatever its size
+                    ry + rh - (vpx * 0.7).max(9.0),
                     &t,
                     vpx,
                     vcolor.unwrap_or(fg),

@@ -33,6 +33,11 @@ impl Seen {
         (self.key == key_path(source)).then_some(&self.identity)
     }
 
+    /// Whether the two have the same files.
+    pub(crate) fn same_files(&self, other: &Seen) -> bool {
+        self.identity == other.identity
+    }
+
     /// `source` as it is now; `None` when it cannot be read.
     pub(crate) fn now(source: &Source) -> Option<Seen> {
         let (identity, files) = identity_and_files(source).ok()?;
@@ -125,11 +130,29 @@ pub(crate) fn check(seen: Option<&Seen>, source: &Source) -> Result<State, Strin
     }
 }
 
+/// A project's files stay as they are for the lock's lifetime, if every program that saves them waits for its
+/// turn. (A file is replaced whole: nothing to hold.)
+fn held(source: &Source) -> Option<bicraft_env::files::Lock> {
+    use bicraft_env::files::{WAIT, lock_shared};
+    match source {
+        Source::Project { project, .. } => lock_shared(&project.root, WAIT).ok(),
+        _ => None,
+    }
+}
+
+/// [`check`] outside of a save, never in the middle of another process's. Not for a thread that holds the
+/// project.
+pub(crate) fn check_between_saves(seen: Option<&Seen>, source: &Source) -> Result<State, String> {
+    let _held = held(source);
+    check(seen, source)
+}
+
 /// Whether the file is another one than the session read or wrote last; `Err`: it is not there.
 pub(crate) fn differs(seen: Option<&Seen>, source: &Source) -> Result<bool, String> {
     let Some(before) = seen.and_then(|seen| seen.identity_of(source)) else {
         return Ok(false);
     };
+    let _held = held(source);
     match identity(source) {
         Ok(now) => Ok(now != *before),
         Err(_) => Err(format!(

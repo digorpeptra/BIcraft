@@ -213,6 +213,28 @@ pub(crate) fn draw(
     Ok((body, img.png))
 }
 
+/// Page `page` of `snap` in its own colours, at most `width` pixels wide ([`crate::page_picture`]).
+pub(crate) fn picture(
+    snap: &Value,
+    assets: &HashMap<String, Arc<[u8]>>,
+    page: usize,
+    width: u32,
+) -> Option<Vec<u8>> {
+    let own = snap
+        .pointer(&format!("/report/pages/{page}/width"))
+        .and_then(Value::as_f64)
+        .filter(|w| *w >= 1.0)?;
+    let opts = RenderOptions {
+        scale: (f64::from(width) / own).min(1.0) as f32,
+        system_fonts: true,
+        still: true,
+        ..RenderOptions::default()
+    };
+    let fonts = FontBook::with(Vec::new(), true);
+    let img = bicraft_render::render_page(snap, page, assets, &fonts, &opts).ok()?;
+    (!img.png.is_empty()).then_some(img.png)
+}
+
 /// `region` (a hit or a plot) with the name of its visual, by which the page shows one visual of the
 /// drawing.
 fn of_visual(mut region: Value, visual: &str) -> Value {

@@ -2347,7 +2347,10 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
                     bands.shown(),
                     bands.step,
                     ccolor,
-                    &|i| l + bands.mid(i),
+                    &|i| {
+                        let name = cd.cats.get(i).map_or("", String::as_str);
+                        cl.apart(ctx, i, name, l + bands.mid(i), b.w)
+                    },
                     bb,
                 );
             }
@@ -3245,7 +3248,12 @@ fn lines_in(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o: Lin
     let ytitle = axis_title(&f.y, &yfb);
     let x_th = if ctitle.is_empty() { 0.0 } else { px * 1.5 };
     let y_tw = if ytitle.is_empty() { 0.0 } else { px * 1.5 };
-    let lpx = px;
+    // each series' labels at the size it is given
+    let lpx_of = |j: usize| styles.get(j).and_then(|s| s.px).unwrap_or(px);
+    let lpx = (0..styles.len())
+        .filter(|j| styles.get(*j).is_some_and(|s| s.show))
+        .map(lpx_of)
+        .fold(px, f32::max);
     let lh = line_h(lpx);
     let t0 = lt
         + if f.y.show { line_h(vpx) / 2.0 + 2.5 } else { 4.0 }
@@ -3497,6 +3505,8 @@ fn lines_in(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o: Lin
                     part,
                 );
                 if let Some(st) = styles.get(*j).filter(|s| s.show) {
+                    let lpx = lpx_of(*j);
+                    let lh = line_h(lpx);
                     let t = axes::label_text(x, &se.cf(i), st, unit_l, ctx);
                     let (top_y, base_y) = (ya.min(yb), ya.max(yb));
                     let pos = st.pos.unwrap_or(if o.stacked {
@@ -3522,10 +3532,10 @@ fn lines_in(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o: Lin
                         continue;
                     }
                     let ly = match pos {
-                        LabelPos::OutsideEnd => top_y - 9.0,
+                        LabelPos::OutsideEnd => top_y - 9.0 - (lpx - px) / 2.0,
                         LabelPos::InsideEnd => top_y + lh / 2.0 + 5.4,
                         LabelPos::InsideCenter => (top_y + base_y) / 2.0,
-                        LabelPos::InsideBase => base_y - 12.5,
+                        LabelPos::InsideBase => base_y - 12.5 - (lpx - px) / 2.0,
                     };
                     let color = if let Some(c) = se.lpts.get(i).copied().flatten() {
                         c
@@ -3779,14 +3789,17 @@ fn lines_in(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o: Lin
             if pass == 1
                 && let Some(st) = styles.get(*j).filter(|s| s.show)
                 && !o.stacked
-                && band > lpx * 2.0
+                && band > lpx_of(*j) * 2.0
             {
+                // a point's label keeps its distance whatever its size
+                let lpx = lpx_of(*j);
+                let (lh, off) = (line_h(lpx), 9.0 + (lpx - px) / 2.0);
                 let unit = if dual { unit_r } else { unit_l };
                 for i in shown.clone() {
                     if let Some(x) = se.vals.get(i).copied().flatten() {
                         labels.push(Label {
                             x: xi(i),
-                            y: y(x) - 9.0 - ls.marker.unwrap_or(0.0) * 0.5,
+                            y: y(x) - off - ls.marker.unwrap_or(0.0) * 0.5,
                             text: axes::label_text(x, &se.cf(i), st, unit, ctx),
                             color: se
                                 .lpts
@@ -3800,7 +3813,7 @@ fn lines_in(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o: Lin
                             px: lpx,
                             // under its point when another label is above it (a combo's columns
                             // are there)
-                            other: Some(y(x) + 9.0 + ls.marker.unwrap_or(0.0) * 0.5)
+                            other: Some(y(x) + off + ls.marker.unwrap_or(0.0) * 0.5)
                                 .filter(|y| col_s.is_empty() && y + lh / 2.0 <= bb),
                         });
                     }
@@ -3906,7 +3919,10 @@ fn lines_in(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o: Lin
                 shown,
                 band,
                 f.x.color.unwrap_or(ctx.muted),
-                &xi,
+                &|i| {
+                    let name = cd.cats.get(i).map_or("", String::as_str);
+                    cl.apart(ctx, i, name, xi(i), b.w)
+                },
                 bb,
             );
         }
@@ -4335,20 +4351,26 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
         }
         None => (0, steps.len(), None),
     };
+    // the steps' own colours, else the theme's
+    let own = |k: &str| Rgb::from_value(crate::data::get(crate::data::get(&f.raw, "waterfall"), k));
+    let up = own("increase_color").unwrap_or_else(|| ctx.good());
+    let down = own("decrease_color").unwrap_or_else(|| ctx.bad(BAD));
+    let whole = own("total_color").unwrap_or_else(|| ctx.color(0));
+    let rest = own("other_color").unwrap_or(WATERFALL_OTHER);
     // Desktop's waterfall legend: increase, decrease, total
     let legend = (f.legend_show != Some(false)).then(|| {
         let mut items = vec![
-            (ctx.t("increase", "Increase"), ctx.good()),
-            (ctx.t("decrease", "Decrease"), ctx.bad(BAD)),
-            (ctx.t("total", "Total"), ctx.color(0)),
+            (ctx.t("increase", "Increase"), up),
+            (ctx.t("decrease", "Decrease"), down),
+            (ctx.t("total", "Total"), whole),
         ];
         // a breakdown's legend also lists Other, with or without an Other step
         if broken {
-            items.push((ctx.t("other", "Other"), WATERFALL_OTHER));
+            items.push((ctx.t("other", "Other"), rest));
         }
         items
     });
-    let four = [ctx.good(), ctx.bad(BAD), ctx.color(0), WATERFALL_OTHER];
+    let four = [up, down, whole, rest];
     tell_apart(four, Kind::Fill);
     if let Some(items) = &legend
         && side_legend(cv, ctx, f, items, "", b, false, |cv, b, f| {
@@ -4523,10 +4545,10 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
         let (ya, yb) = (clip(y(*a)), clip(y(*e)));
         let total = *kind == WaterfallStep::Total;
         let c = match kind {
-            WaterfallStep::Total | WaterfallStep::Column => ctx.color(0),
-            WaterfallStep::Other => WATERFALL_OTHER,
-            WaterfallStep::Change if *x >= 0.0 => ctx.good(),
-            WaterfallStep::Change => ctx.bad(BAD),
+            WaterfallStep::Total | WaterfallStep::Column => whole,
+            WaterfallStep::Other => rest,
+            WaterfallStep::Change if *x >= 0.0 => up,
+            WaterfallStep::Change => down,
         };
         let x0 = l + bands.x(i);
         let (top, hh) = (ya.min(yb), (ya - yb).abs().max(0.5));
@@ -4644,7 +4666,10 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
             );
         } else {
             // each category's label centred under its steps
-            let mid = |g: usize| groups.get(g).map_or(0.0, |g| l + centre(&bands, g));
+            let mid = |g: usize| {
+                let x = groups.get(g).map_or(0.0, |g| l + centre(&bands, g));
+                cl.apart(ctx, g, names.get(g).map_or("", String::as_str), x, b.w)
+            };
             axes::draw_cat_labels(
                 cv,
                 ctx,
@@ -4853,7 +4878,8 @@ pub fn scatter_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
             cv.line(l, yf(*t), r, yf(*t), gc, gw, gd);
         }
         if let Some(s) = tly.get(k) {
-            tx(cv, ctx, l - ypx * 0.4, yf(*t), s, ypx, ctx.muted, Anchor::End);
+            let c = f.y.color.unwrap_or(ctx.muted);
+            tx(cv, ctx, l - ypx * 0.4, yf(*t), s, ypx, c, Anchor::End);
         }
     }
     let widest = tkx
@@ -4881,7 +4907,7 @@ pub fn scatter_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
                 bb + xpx * 0.85,
                 &fx(*t),
                 xpx,
-                ctx.muted,
+                f.x.color.unwrap_or(ctx.muted),
                 Anchor::Middle,
             );
         }

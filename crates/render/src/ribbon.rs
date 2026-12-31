@@ -226,7 +226,10 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
         return crate::nothing::draw(cv, ctx, b, "ribbon", crate::nothing::Why::of(m));
     }
     let px = ctx.chart_px;
-    let lpx = px * 0.92;
+    let labels_at = |k: &str| fin(get(get(&f.raw, "labels"), k));
+    let lpx = labels_at("font_size").map_or(px * 0.92, |s| s.clamp(5.0, 72.0) as f32 * crate::data::PT);
+    // the names under the columns
+    let cpx = f.x.px.unwrap_or(px);
     crate::charts::tell_series_apart(ds, ser);
     if want_legend(f, &cd)
         && side_legend(cv, ctx, f, &items(ser), &cd.legend_name, b, false, |cv, b, f| {
@@ -332,7 +335,7 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
         let band = if n > 1 { centre_span / (n - 1) as f32 } else { step };
         let ax =
             f.x.show
-                .then(|| cat_axis(ctx, &cd.cats, band, px, span * 0.35, continuous));
+                .then(|| cat_axis(ctx, &cd.cats, band, cpx, span * 0.35, continuous));
         (cw, l + first, centre_span, band, ax)
     };
     let (mut cw, mut first, mut centre_span, mut band, mut ax) = lay(l);
@@ -341,7 +344,7 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
         let name = cd.cats.first().map_or("", String::as_str);
         let over = ax
             .as_ref()
-            .map_or(0.0, |a| first_name_over(ctx, a, name, px, first));
+            .map_or(0.0, |a| first_name_over(ctx, a, name, cpx, first));
         if over <= 0.0 {
             break;
         }
@@ -474,7 +477,13 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
             if show_lab && hgt > lpx * 1.2 {
                 // the segment's own value (negative below the axis)
                 let x = if *e <= 0.0 { a - e } else { e - a };
-                let t = crate::fmt::fmt_val(x, s.map(|s| s.cf(i)).as_ref(), &ctx.loc, true);
+                let cf = s.map(|s| s.cf(i));
+                // in the units and decimals the report asks for, else shortened by itself
+                let t = if labels_at("display_units").is_some() || labels_at("precision").is_some() {
+                    crate::charts::lbl(x, cf.as_ref(), f, ctx)
+                } else {
+                    crate::fmt::fmt_val(x, cf.as_ref(), &ctx.loc, true)
+                };
                 // the label is in the segment's contrast colour: it must lie on it whole
                 if tw(ctx, &t, lpx) <= cw {
                     labels.push((cx(i), (ya + ye) / 2.0, t, col.on()));
@@ -511,7 +520,7 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
         }
     }
     if let Some(ax) = &ax {
-        draw_cat_axis(cv, ctx, ax, &cd.cats, band, px, &cx, bb);
+        draw_cat_axis(cv, ctx, ax, &cd.cats, band, cpx, &cx, bb);
     }
     if x_th > 0.0 {
         let t = fit(ctx, &ctitle, r - l, px);

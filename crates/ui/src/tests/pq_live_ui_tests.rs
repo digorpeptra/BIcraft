@@ -8,7 +8,7 @@ use bicraft_engine::Session;
 use egui::accesskit::Role;
 use egui::{Key, Modifiers};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 
 use super::backstage_tests::{engine_shell, steps};
@@ -166,4 +166,45 @@ fn a_query_over_a_connector_is_not_run_as_it_is_typed() {
     });
     h.get_by_label("This query reads a connector: apply the formula to see its rows.");
     assert_eq!(sent(&h, "query.preview"), read);
+}
+
+fn click_format(h: &mut Harness<'_, App>, label: &str) {
+    h.get_all_by(|n| n.role() == Role::Button && n.label().as_deref() == Some(label))
+        .last()
+        .expect("a Format button")
+        .click();
+    steps(h, 3);
+}
+
+#[test]
+fn the_ribbon_waits_for_a_formula_not_applied() {
+    let mut h = opened(sales);
+    let greyed = |h: &Harness<'_, App>| h.get_by_label("Refresh preview").accesskit_node().is_disabled();
+    assert!(!greyed(&h));
+    type_formula(&mut h, "Table.SelectRows(Source, each [Qty] > 5)");
+    until(&mut h, "the live rows", |a| {
+        a.cmd.pq.as_ref().is_some_and(|e| e.live.shown)
+    });
+    assert!(greyed(&h));
+    type_formula(&mut h, "Table.SelectRows(Source, each [Qty] > 0)");
+    until(&mut h, "the step's rows", |a| {
+        a.cmd.pq.as_ref().is_some_and(|e| !e.live.shown && !e.busy)
+    });
+    assert!(!greyed(&h));
+}
+
+/// Format gives back the step's own text while the window is busy: its own rows come back too.
+#[test]
+fn format_back_to_the_steps_text_shows_the_steps_rows() {
+    let mut h = opened(sales);
+    type_formula(&mut h, "Table.SelectRows(Source,each [Qty]>0)");
+    until(&mut h, "the live rows", |a| {
+        a.cmd.pq.as_ref().is_some_and(|e| e.live.shown)
+    });
+    click_format(&mut h, "Format");
+    until(&mut h, "the step's rows", |a| {
+        a.cmd.pq.as_ref().is_some_and(|e| !e.live.shown && !e.busy)
+    });
+    assert!(h.query_by_label(TYPED).is_none());
+    assert_eq!(rows(&h), 3);
 }

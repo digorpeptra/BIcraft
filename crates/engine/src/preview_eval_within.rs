@@ -541,6 +541,7 @@ impl Engine<'_, '_> {
             let held = match &rows.acc {
                 Acc::Rows(v) => v.get(g).is_some_and(|k| *k > 0),
                 Acc::Cur(s) | Acc::Int(s) | Acc::Real(_, s) => s.get(g).1 > 0,
+                Acc::Moments(_, v) => v.get(g).is_some_and(|m| m.count() > 0),
                 Acc::Ranks { seen, .. } => seen.get(g).copied().unwrap_or(false),
                 _ => true,
             };

@@ -410,91 +410,173 @@ fn cells(values: &ColumnValues, ty: ColumnType) -> Option<Builder> {
     Some(out)
 }
 
-/// The first `max` rows of a file without nested columns, its row groups read one after the other
-/// straight into columns; `None` when the row form reads it, which gives the error if there is one.
-fn columnar(interp: &mut Interp, file: &Value, max: Option<usize>) -> Res<Option<Value>> {
-    if interp.by_rows {
-        return Ok(None);
-    }
-    // a cell takes nine bytes here: the memory a load may take is the limit
-    let most = interp.limits.max_load_bytes / 9;
-    let caps = bicraft_parquet::Caps {
-        max_cells: most as u64,
-        ..caps(&interp.limits)
-    };
-    let Ok(mut reader) = bicraft_parquet::Reader::open_some(source(file)?, &caps, &|_| true) else {
-        return Ok(None);
-    };
-    let kinds = reader.columns();
-    let rows = max.map_or(reader.rows(), |m| m.min(reader.rows()));
-    if rows < MANY_RECORDS
-        || rows > interp.limits.max_rows
-        || rows.saturating_mul(kinds.len()) > most
-        || reader.order().iter().any(std::result::Result::is_err)
-    {
-        return Ok(None);
-    }
-    interp.check_room(rows.saturating_mul(kinds.len()).saturating_mul(9))?;
-    let mut budget = bicraft_parquet::Budget::new(caps.max_value_bytes, caps.max_value_total);
-    let mut parts: Vec<Vec<Builder>> = kinds.iter().map(|_| Vec::new()).collect();
-    // the columns with a value that has no cell (a date with a time zone, an error), made here
-    let mut odd: Vec<Option<Joined>> = kinds.iter().map(|_| None).collect();
-    let mut left = rows;
-    for (i, n) in reader.groups().to_vec().into_iter().enumerate() {
-        if left == 0 {
-            break;
+/// A file without nested columns, its row groups read one after the other straight into columns.
+pub(crate) struct Columnar {
+    reader: bicraft_parquet::Reader<Source>,
+    kinds: Vec<(String, ColumnType)>,
+    caps: bicraft_parquet::Caps,
+    /// The row group read next.
+    next: usize,
+}
+
+impl Columnar {
+    /// The file of a binary value, of which `most` rows at a time are held; `None` when the row form reads it,
+    /// which gives the error if there is one.
+    pub(crate) fn of(interp: &Interp, file: &Value, most: Option<usize>) -> Res<Option<Self>> {
+        if interp.by_rows {
+            return Ok(None);
         }
-        interp.check_stop()?;
-        let Ok(group) = reader.read_group_typed(i, left, &mut budget) else {
+        // a cell takes nine bytes here: the memory a load may take is the limit
+        let cells = interp.limits.max_load_bytes / 9;
+        let caps = bicraft_parquet::Caps {
+            max_cells: cells as u64,
+            ..caps(&interp.limits)
+        };
+        // (only the rows held count)
+        let given = match most {
+            Some(_) => bicraft_parquet::Caps {
+                max_rows: usize::MAX,
+                max_cells: u64::MAX,
+                ..caps.clone()
+            },
+            None => caps.clone(),
+        };
+        let Ok(reader) = bicraft_parquet::Reader::open_some(source(file)?, &given, &|_| true) else {
             return Ok(None);
         };
-        let made = on_pool(group.len(), |c| {
-            group
-                .get(c)
-                .zip(kinds.get(c))
-                .and_then(|(v, (_, ty))| cells(v, *ty))
-        });
-        let columns = parts.iter_mut().zip(&mut odd).zip(group.iter().zip(&kinds));
-        for (((before, odd), (values, (_, ty))), part) in columns.zip(made) {
-            match (part, odd.as_mut()) {
-                (Some(part), None) => before.push(part),
-                (Some(part), Some(out)) => out.append(part, &mut std::iter::empty()),
-                (None, _) => {
-                    let out = odd.get_or_insert_with(|| {
-                        let mut out = Joined::with_capacity(rows);
-                        for part in std::mem::take(before) {
-                            out.append(part, &mut std::iter::empty());
-                        }
-                        out
-                    });
-                    for v in values.to_values() {
-                        match m_value(v, *ty) {
-                            Ok(v) => out.push(&v),
-                            // an error of the whole read
-                            Err(_) => return Ok(None),
+        let kinds = reader.columns();
+        let rows = most.map_or(reader.rows(), |m| m.min(reader.rows()));
+        if reader.rows().min(rows) < MANY_RECORDS
+            || rows > interp.limits.max_rows
+            || rows.saturating_mul(kinds.len()) > cells
+            || reader.order().iter().any(std::result::Result::is_err)
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            reader,
+            kinds,
+            caps,
+            next: 0,
+        }))
+    }
+
+    pub(crate) fn rows(&self) -> usize {
+        self.reader.rows()
+    }
+
+    /// The names of the file's columns.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.kinds.iter().map(|(n, _)| n.as_str())
+    }
+
+    /// The bytes the cells of the file take, about, before their texts.
+    pub(crate) fn bytes(&self) -> usize {
+        self.rows().saturating_mul(self.kinds.len()).saturating_mul(9)
+    }
+
+    /// Reads the columns at these places alone.
+    pub(crate) fn select(&mut self, places: &[usize]) {
+        self.reader.select(places);
+        self.kinds = self.reader.columns();
+    }
+
+    /// The next row groups, of `rows` rows or some more, or fewer at the end; at most `rows` when it is `exact`.
+    /// `Some(None)`: there is none left. `None`: the row form reads the file.
+    pub(crate) fn read(
+        &mut self,
+        interp: &mut Interp,
+        rows: usize,
+        exact: bool,
+    ) -> Res<Option<Option<Value>>> {
+        let sizes = self.reader.groups().to_vec();
+        let mut count = 0usize;
+        for n in sizes.iter().skip(self.next) {
+            if count >= rows {
+                break;
+            }
+            count = count.saturating_add(*n);
+        }
+        if self.next > 0 && self.next >= sizes.len() {
+            return Ok(Some(None));
+        }
+        let rows = if exact { count.min(rows) } else { count };
+        let kinds = &self.kinds;
+        interp.check_room(rows.saturating_mul(kinds.len()).saturating_mul(9))?;
+        let mut budget = bicraft_parquet::Budget::new(self.caps.max_value_bytes, self.caps.max_value_total);
+        let mut parts: Vec<Vec<Builder>> = kinds.iter().map(|_| Vec::new()).collect();
+        // the columns with a value that has no cell (a date with a time zone, an error), made here
+        let mut odd: Vec<Option<Joined>> = kinds.iter().map(|_| None).collect();
+        let mut left = rows;
+        // (a file without a row group is read once)
+        self.next = self.next.max(usize::from(sizes.is_empty()));
+        while left > 0 {
+            let Some(n) = sizes.get(self.next) else { break };
+            interp.check_stop()?;
+            let Ok(group) = self.reader.read_group_typed(self.next, left, &mut budget) else {
+                return Ok(None);
+            };
+            self.next = self.next.saturating_add(1);
+            let made = on_pool(group.len(), |c| {
+                group
+                    .get(c)
+                    .zip(kinds.get(c))
+                    .and_then(|(v, (_, ty))| cells(v, *ty))
+            });
+            let columns = parts.iter_mut().zip(&mut odd).zip(group.iter().zip(kinds));
+            for (((before, odd), (values, (_, ty))), part) in columns.zip(made) {
+                match (part, odd.as_mut()) {
+                    (Some(part), None) => before.push(part),
+                    (Some(part), Some(out)) => out.append(part, &mut std::iter::empty()),
+                    (None, _) => {
+                        let out = odd.get_or_insert_with(|| {
+                            let mut out = Joined::with_capacity(rows);
+                            for part in std::mem::take(before) {
+                                out.append(part, &mut std::iter::empty());
+                            }
+                            out
+                        });
+                        for v in values.to_values() {
+                            match m_value(v, *ty) {
+                                Ok(v) => out.push(&v),
+                                // an error of the whole read
+                                Err(_) => return Ok(None),
+                            }
                         }
                     }
                 }
             }
+            left = left.saturating_sub(*n);
         }
-        left = left.saturating_sub(n);
+        let kept = (0..)
+            .zip(parts)
+            .filter(|(c, _)| odd.get(*c).is_some_and(Option::is_none));
+        let Some(made) = put_together(kept.map(|(_, p)| p).collect(), rows) else {
+            return Ok(None);
+        };
+        let mut made = made.into_iter();
+        let cols: Vec<Rc<Col>> = odd
+            .into_iter()
+            .filter_map(|odd| match odd {
+                Some(out) => Some(Rc::new(Col::Cells(out.finish()))),
+                None => made.next(),
+            })
+            .collect();
+        interp.tick((rows as u64).saturating_mul(kinds.len() as u64))?;
+        make_rows(interp, m_columns(kinds), Rows::of_cols(rows, cols)).map(|t| Some(Some(t)))
     }
-    let kept = (0..)
-        .zip(parts)
-        .filter(|(c, _)| odd.get(*c).is_some_and(Option::is_none));
-    let Some(made) = put_together(kept.map(|(_, p)| p).collect(), rows) else {
+}
+
+/// The first `max` rows of a file without nested columns; `None` when the row form reads it.
+fn columnar(interp: &mut Interp, file: &Value, max: Option<usize>) -> Res<Option<Value>> {
+    let Some(mut reader) = Columnar::of(interp, file, None)? else {
         return Ok(None);
     };
-    let mut made = made.into_iter();
-    let cols: Vec<Rc<Col>> = odd
-        .into_iter()
-        .filter_map(|odd| match odd {
-            Some(out) => Some(Rc::new(Col::Cells(out.finish()))),
-            None => made.next(),
-        })
-        .collect();
-    interp.tick((rows as u64).saturating_mul(kinds.len() as u64))?;
-    make_rows(interp, m_columns(&kinds), Rows::of_cols(rows, cols)).map(Some)
+    let rows = max.map_or(reader.rows(), |m| m.min(reader.rows()));
+    if rows < MANY_RECORDS {
+        return Ok(None);
+    }
+    Ok(reader.read(interp, rows, true)?.flatten())
 }
 
 fn parquet_document(interp: &mut Interp, a: &[Value]) -> Res<Value> {
