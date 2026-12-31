@@ -1557,3 +1557,122 @@ fn a_french_editor_names_each_step_as_desktops_french_editor_does() {
         wrong.join("\n")
     );
 }
+
+/// A table all of whose partitions are ranges of its refresh policy has its query in the policy alone: the editor
+/// lists it, previews it, groups it and writes it there, and its ranges run what was written.
+#[test]
+fn a_table_of_ranges_alone_is_a_query_of_the_editor() {
+    let (mut s, q) = ranged();
+    let sales = |s: &Session| {
+        let m = s.model.as_ref().unwrap();
+        m.tables.iter().find(|t| t.name == "Sales").unwrap().clone()
+    };
+    let t = s
+        .model
+        .as_mut()
+        .unwrap()
+        .tables
+        .iter_mut()
+        .find(|t| t.name == "Sales")
+        .unwrap();
+    t.partitions.retain(|p| p.source_type == "policyRange");
+    let listed = |s: &mut Session| {
+        let v = run(s, "query.list", json!({}));
+        let all = v["queries"].as_array().unwrap().clone();
+        all.into_iter()
+            .find(|x| x["name"] == "Sales")
+            .expect("Sales is listed")
+    };
+    let v = listed(&mut s);
+    assert_eq!(
+        (&v["expression"], &v["partitions"], &v["load"]),
+        (&json!(q), &json!(2), &json!(true))
+    );
+    let v = run(&mut s, "query.preview", json!({"name": "Sales"}));
+    assert!(!v["rows"].as_array().unwrap().is_empty(), "{v}");
+    let v = run(&mut s, "query.dependencies", json!({}));
+    assert!(v.to_string().contains("Sales"), "{v}");
+    let v = run(
+        &mut s,
+        "model.lineage",
+        json!({"table": "Sales", "column": "Qty"}),
+    );
+    assert_eq!(v["tree"]["children"][0]["kind"], "query_column", "{v}");
+
+    run(&mut s, "query_group.add", json!({"folder": "Facts"}));
+    run(
+        &mut s,
+        "query.set_group",
+        json!({"name": "Sales", "group": "Facts"}),
+    );
+    assert_eq!(listed(&mut s)["group"], "Facts");
+    run(
+        &mut s,
+        "query.set_refresh",
+        json!({"name": "Sales", "include": false}),
+    );
+
+    // written without running it, then run over its ranges
+    let edited = q.replace("each [D] >=", "each [Qty] > 0 and [D] >=");
+    run(
+        &mut s,
+        "query.apply",
+        json!({"queries": [{"name": "Sales", "expression": edited}], "refresh": false}),
+    );
+    assert_eq!(
+        sales(&s).extra["refreshPolicy"]["sourceExpression"],
+        json!(edited)
+    );
+    let v = run(
+        &mut s,
+        "query.apply",
+        json!({"queries": [{"name": "Sales", "expression": q}]}),
+    );
+    assert_eq!(
+        (&v["queries"][0]["reloaded"], &v["queries"][0]["rows"]),
+        (&json!(true), &json!(2)),
+        "{v}"
+    );
+    let t = sales(&s);
+    assert_eq!(t.extra["refreshPolicy"]["sourceExpression"], json!(q));
+    assert!(t.partitions.len() == 2 && t.partitions.iter().all(|p| p.source_type == "policyRange"));
+}
+
+/// `source.load {expand_records}`: a column for each field of the records, those inside them too; without it such a
+/// table does not load, and a column that holds other values beside records is never expanded.
+#[test]
+fn a_load_makes_columns_of_the_records_fields() {
+    let query = |mixed: &str| {
+        format!(
+            "let\n    Source = #table({{\"Id\", \"Doc\"}}, {{{{1, [a = 1, b = [c = \"x\"]]}}, {{2, null}}, {{3, [b = null, d = 2]}}{mixed}}})\nin\n    Source"
+        )
+    };
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "M"}));
+    let load = |s: &mut Session, m: String, expand: bool| {
+        let tables = json!([{"name": "T", "m": m}]);
+        s.execute(
+            "source.load",
+            &json!({"tables": tables, "expand_records": expand}),
+        )
+    };
+    assert!(load(&mut s, query(""), false).is_err());
+    assert!(load(&mut s, query(", {4, 5}"), true).is_err());
+    load(&mut s, query(""), true).unwrap();
+    let v = run(&mut s, "table.rows", json!({"table": "T"}));
+    let names: Vec<&str> = v["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    let cell = |row: usize, name: &str| {
+        let at = names
+            .iter()
+            .position(|n| *n == name)
+            .unwrap_or_else(|| panic!("{name}: {v}"));
+        v["rows"][row][at].clone()
+    };
+    assert_eq!((cell(0, "Doc.b.c"), cell(2, "Doc.d")), (json!("x"), json!(2)));
+    assert_eq!((cell(1, "Doc.a"), cell(0, "Doc.a")), (Value::Null, json!(1)));
+}

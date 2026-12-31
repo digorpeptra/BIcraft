@@ -1,4 +1,4 @@
-//! What a report last showed, kept for its next opening (`docs/storage-engine.md`, "The last state of a
+//! What a report last showed, kept for its next opening (`docs/dev/memory-and-files.md`, "The last state of a
 //! report"): the page, the slicers and the filters of the reader ([`Session::kept_state`]) and the answers of
 //! the visuals of the pages seen, in one file per report of a cache folder of this user. The next session draws
 //! them at once, then evaluates each visual and replaces what was kept.
@@ -223,7 +223,7 @@ fn source_path(s: &Session) -> Option<&Path> {
 
 /// What tells that the file at `p` is the one it was, besides its size and the time it was written, which a
 /// program may set: the system's own mark of it.
-fn mark(p: &Path) -> Option<Vec<u8>> {
+pub(super) fn mark(p: &Path) -> Option<Vec<u8>> {
     let m = std::fs::metadata(p).ok()?;
     #[cfg(unix)]
     let own = {
@@ -239,13 +239,7 @@ fn mark(p: &Path) -> Option<Vec<u8>> {
 fn data_now(s: &Session, st: &mut State) -> Option<(u64, Digest)> {
     let id = super::data_identity(s, st)?;
     let fp = st.source_fp?;
-    let files: Vec<PathBuf> = match &s.source {
-        Some(Source::Project { project, .. }) => super::cache_abf(s)
-            .into_iter()
-            .chain(crate::refresh::readable_snapshot_path(project))
-            .collect(),
-        _ => Vec::new(),
-    };
+    let files = super::project_files(s);
     // a file written again since the rows were read, under the size and the time it had
     if !files.is_empty() && super::source_fingerprint(s) != fp {
         return None;
@@ -796,7 +790,7 @@ impl Session {
             on: false,
             main: false,
             only: &HashSet::new(),
-            shown_page: false,
+            pages: super::PagesAsked::Every,
             last: Some(Use::Take(&taken)),
         };
         let (pages, visuals) = (shown.pages, shown.visuals_per_page);

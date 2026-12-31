@@ -270,7 +270,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         if is_landing {
                             a11y.push_str(&format!(" ({})", l.t("landing page", "page d'arrivée")));
                         }
-                        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &a11y));
+                        widgets::is_tab(&resp, on, &a11y);
                         let painter = ui.painter();
                         if on {
                             painter.rect_filled(rect, CornerRadius::same(4), t.card);

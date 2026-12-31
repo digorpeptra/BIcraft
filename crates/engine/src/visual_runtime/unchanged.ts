@@ -1,4 +1,4 @@
-// BIcraft's visual runtime (docs/community-visuals.md "Runtime"): telling an update that draws the
+// BIcraft's visual runtime (docs/dev/community-visuals.md "Runtime"): telling an update that draws the
 // same picture. Power BI updates a visual after a selection too (seen in Power BI Desktop
 // 2.159.1231.0), with the same data, size, options and colours: its marks then only have to be
 // shown selected or dimmed, not laid out and drawn again.

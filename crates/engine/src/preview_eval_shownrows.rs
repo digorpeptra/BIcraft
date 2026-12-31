@@ -1,4 +1,4 @@
-//! The columns a list shows, read in its rows alone (`docs/storage-engine.md`, "Lists of rows"): a file just opened has
+//! The columns a list shows, read in its rows alone (`docs/dev/engine.md`, "Lists of rows"): a file just opened has
 //! its columns compressed, and `TOPN(100, SELECTCOLUMNS(Sales, …), [Amount], DESC)` needs every row of the one that
 //! orders the list, but a hundred of the others. Those are not made ready with the first ([`Engine::shown_alone`]); a
 //! later key of the order reads the rows that tie, and what is shown the rows kept, from the blocks they are in

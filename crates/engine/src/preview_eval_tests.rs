@@ -762,7 +762,7 @@ fn type_name(t: Option<bicraft_model::DataType>, values: &[bicraft_vertipaq::Cel
 /// Every table function of `preview_eval_tables.rs` on a synthetic model (calculated tables
 /// only, `tests/table_functions/model.bim`), compared with what the Analysis Services engine of
 /// Power BI Desktop 2.158 returned for `EVALUATE <expression>` on the same model
-/// (`expected.json`, recorded with the development oracles, docs/dax-oracle.md): the same rows (in
+/// (`expected.json`, recorded with the development oracles, docs/dev/dax-oracle.md): the same rows (in
 /// any order), column names and data types. Entries the engine refused carry `"error": true`;
 /// bicraft must refuse them too.
 #[test]

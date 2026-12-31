@@ -17,7 +17,7 @@ const LOOKED: &str = "Looked at";
 /// The form to fill in: a heading for each thing to paste, a line for each thing to look at.
 pub fn form(all: &[Question]) -> String {
     let mut out = String::from(
-        "# The answers of the Desktop session (docs/desktop-session.md).\n\
+        "# The answers of the Desktop session (docs/dev/desktop-session.md).\n\
          # Under each == heading, paste what Copy gives: the grid with its headers, or the error.\n\
          # Lines that start with # are not read.\n\nDesktop version =\n",
     );

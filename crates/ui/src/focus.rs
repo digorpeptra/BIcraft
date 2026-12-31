@@ -1,5 +1,5 @@
-//! The visual header's reader tools, as Power BI Desktop offers them (docs/desktop.md, "Focus
-//! mode, Show as a table, Sort and Spotlight"): **focus mode** shows one visual alone, filling the canvas,
+//! The visual header's reader tools, as Power BI Desktop offers them (docs/dev/interface.md, "The visual header,
+//! focus mode and drill"): **focus mode** shows one visual alone, filling the canvas,
 //! with a Back to report button; **Show as a table** shows it in focus with its data as a table
 //! under it or beside it, as the reader chooses; **Spotlight** dims the page's other visuals (`view.interact` `spotlight`; Escape
 //! or a click outside the visual ends it); the **Sort axis** menu sorts it by one of its fields
@@ -74,7 +74,25 @@ impl Focus {
 /// The derived snapshot last built: (snapshot seq, focus) and the snapshot to draw.
 #[derive(Default)]
 pub struct FocusCache {
-    built: Option<((u64, Focus), Loaded)>,
+    built: Option<((u64, Focus, Room), Loaded)>,
+}
+
+/// The room of the drawing (report pixels) where it is not the page's own: a phone's screen.
+type Room = Option<(u64, u64)>;
+
+fn room(app: &App) -> Room {
+    crate::phone_visual::room(app).map(|(w, h)| (w as u64, h as u64))
+}
+
+/// The render cache's view key of the visual shown in focus mode, in the room it has.
+pub(crate) fn view_key(app: &App) -> Option<u64> {
+    let f = current(app)?;
+    let Some(room) = room(app) else {
+        return Some(f.view_key());
+    };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (&f, room).hash(&mut h);
+    Some(h.finish() | 1)
 }
 
 /// Shows visual `visual` of page `page` in focus mode (with its data table when `table`):
@@ -158,18 +176,30 @@ pub fn active(app: &App) -> bool {
 pub fn loaded(app: &mut App) -> Option<Loaded> {
     let f = current(app)?;
     let l = app.loaded.as_ref()?;
-    let key = (l.seq, f.clone());
+    let room = room(app);
+    let key = (l.seq, f.clone(), room);
     if let Some((k, built)) = &app.focus_view.built
         && *k == key
     {
         return Some(built.clone());
     }
     // another visual's table starts at its first row
-    if (app.focus_view.built.as_ref()).is_some_and(|((_, was), _)| was.visual != f.visual) {
+    if (app.focus_view.built.as_ref()).is_some_and(|((_, was, _), _)| was.visual != f.visual) {
         app.scroll.remove(TABLE_VISUAL);
     }
-    match snapshot(&l.snap, app.active_page(), &f) {
-        Some(s) => {
+    match snapshot_in(&l.snap, app.active_page(), &f, room) {
+        Some(mut s) => {
+            // (on the colour it stood on, which a picture may have drawn)
+            if room.is_some()
+                && let Some(p) = s.pointer_mut(&format!("/report/pages/{}", app.active_page()))
+                && let Some(p) = p.as_object_mut()
+            {
+                p.insert(
+                    "background".into(),
+                    json!(crate::phone_visual::ground(app).0.to_hex()),
+                );
+                p.insert("background_transparency".into(), json!(0));
+            }
             let built = Loaded {
                 snap: Arc::new(s),
                 assets: Arc::clone(&l.assets),
@@ -196,12 +226,24 @@ fn num(v: &Value, k: &str, d: f64) -> f64 {
 /// margin), and for Show as a table a table of its data under it or beside it. `None` when page `page` is
 /// not `f.page` or has no such visual (a group or a hidden visual is not focused).
 pub fn snapshot(snap: &Value, page: usize, f: &Focus) -> Option<Value> {
+    snapshot_in(snap, page, f, None)
+}
+
+/// [`snapshot`] in a room other than the page's: a phone's screen, whose texts are large enough to be read
+/// there and whose table is under the visual upright, beside it on its side.
+fn snapshot_in(snap: &Value, page: usize, f: &Focus, room: Room) -> Option<Value> {
     let p = snap.pointer(&format!("/report/pages/{page}"))?;
     if p.get("name")?.as_str()? != f.page {
         return None;
     }
-    let pw = num(p, "width", 1280.0).min(20_000.0);
-    let ph = num(p, "height", 720.0).min(20_000.0);
+    let (pw, ph) = match room {
+        Some((w, h)) => (w as f64, h as f64),
+        None => (
+            num(p, "width", 1280.0).min(20_000.0),
+            num(p, "height", 720.0).min(20_000.0),
+        ),
+    };
+    let beside = room.map_or(f.beside, |_| pw > ph);
     let v = p
         .get("visuals")?
         .as_array()?
@@ -214,7 +256,7 @@ pub fn snapshot(snap: &Value, page: usize, f: &Focus) -> Option<Value> {
     }
     let (w, h) = ((pw - 2.0 * PAD).max(1.0), (ph - 2.0 * PAD).max(1.0));
     let share = |all: f64| ((all - GAP) * VISUAL_SHARE).floor().max(1.0);
-    let (vw, vh) = match (f.table, f.beside) {
+    let (vw, vh) = match (f.table, beside) {
         (false, _) => (w, h),
         (true, true) => (share(w), h),
         (true, false) => (w, share(h)),
@@ -227,7 +269,7 @@ pub fn snapshot(snap: &Value, page: usize, f: &Focus) -> Option<Value> {
     let mut list = vec![focused];
     if f.table {
         let mut t = data_table(v);
-        if f.beside {
+        if beside {
             place(&mut t, PAD + vw + GAP, PAD, (w - vw - GAP).max(1.0), h, 1.0);
         } else {
             place(&mut t, PAD, PAD + vh + GAP, w, (h - vh - GAP).max(1.0), 1.0);
@@ -235,8 +277,27 @@ pub fn snapshot(snap: &Value, page: usize, f: &Focus) -> Option<Value> {
         list.push(t);
     }
     let mut out = snap.clone();
-    let slot = out.pointer_mut(&format!("/report/pages/{page}/visuals"))?;
-    *slot = Value::Array(list);
+    let slot = out
+        .pointer_mut(&format!("/report/pages/{page}"))?
+        .as_object_mut()?;
+    if room.is_some() {
+        list.iter_mut().for_each(crate::recompose::legible);
+        let culture = crate::recompose::culture(snap);
+        list.iter_mut()
+            .for_each(|v| crate::recompose::flat_names(v, &culture));
+        // (the bar over it has its title)
+        list.iter_mut().for_each(crate::recompose::untitled);
+        for v in &mut list {
+            crate::recompose::whole(v, vw);
+        }
+        // the page's own ground is all around the drawing, without its picture
+        slot.insert("width".into(), json!(pw));
+        slot.insert("height".into(), json!(ph));
+        for k in ["background_image", "wallpaper", "vertical_alignment"] {
+            slot.remove(k);
+        }
+    }
+    slot.insert("visuals".into(), Value::Array(list));
     Some(out)
 }
 

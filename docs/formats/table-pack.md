@@ -7,14 +7,14 @@ G274, second step, 2026-12-23.
 Power BI's built-in card, slicers and matrix cannot be read from the right
 ([G274](../gaps-open.md#g274-bicrafts-visuals-read-from-right-to-left-2026-12-23)). These are BIcraft's own, for
 the readers of Arabic, Hebrew, Persian and Urdu, and for any reader who prefers them. Each has the
-Style card's reading direction ([community-visuals.md](../community-visuals.md#reading-direction)): Left to
+Style card's reading direction ([community-visuals.md](../dev/community-visuals.md#reading-direction)): Left to
 right by default, Right to left, or Follow the language.
 
 They are built as the chart pack is ([chart-pack.md](chart-pack.md)) and registered with it
 (`crate::chart_pack::VISUALS`); their sources are in `crates/engine/src/table_pack/`: each layout
 (`<kind>.ts`) with its `IVisual` class (`<kind>_visual.ts`), what they share (`parts.ts`, `host.ts`), their
 texts in the seven languages of the visuals' one catalogue
-([community-visuals.md](../community-visuals.md#languages)). The renderer's twins are `crates/render/src/chart_pack/<kind>.rs` and
+([community-visuals.md](../dev/community-visuals.md#languages)). The renderer's twins are `crates/render/src/chart_pack/<kind>.rs` and
 `table.rs`.
 
 | | Card | List slicer | Matrix |
@@ -114,7 +114,7 @@ rows of a ranking by the first field of Values, the highest first (`ranking.firs
 - **Items**: the distinct values of the field in the order the data gives, as a list of check boxes, or as buttons
   in columns (`items.mode`; as many columns as fit at 110 px, or `items.columns`). A whole number without a format
   string has no thousands separators (a year). At most 30,000 items, the most a data view may ask for.
-- **Choice**, as the built-in slicer's ([view-snapshot.md](../view-snapshot.md), Interactions): a click chooses that
+- **Choice**, as the built-in slicer's ([interface.md](../dev/interface.md#slicers-and-the-apply-button), Interactions): a click chooses that
   item alone, or clears the choice when it was the only one; Ctrl adds or takes away;
   with `selection.singleSelect` off a plain click does. `selection.strictSingleSelect` allows one item only: radio
   buttons, no Select all, and one item stays chosen once there is one. Select all, over every value, clears the choice;
@@ -153,7 +153,8 @@ rows of a ranking by the first field of Values, the highest first (`ranking.firs
   narrow columns, and its total on a grey ground: in this build the total stands under a 2 px stroke, and has a ground
   only when `subTotals.background` is set.
 - **Bars in the cells** (`bars`: `show`, `value`, `color`, `negative`; off by default, since G1214): the value named
-  `value` (the first one when empty) has a bar beside its figures, on one scale down all its columns, the totals'
+  `value` (the first one when empty; since 2026-12-31 the Format pane lists the matrix's values, in BIcraft and in Power
+  BI, where the name was typed) has a bar beside its figures, on one scale down all its columns, the totals'
   columns on their own; a bar under zero starts on the other side of the zero, in `negative` (`#D64545`), hatched in
   high contrast, and its figures keep their sign. The grand total has no bar. The scale is that of every row, in view or
   not. A name that is no value of the matrix is said under the drawing.
@@ -181,7 +182,7 @@ rows of a ranking by the first field of Values, the highest first (`ranking.firs
 - A click selects: a row's name its members, a column header its own, a cell both. The arrows go from cell to cell
   (past blank ones); on a row's name the arrow that goes on expands it, the other collapses it.
 - At most 30,000 rows, 1,000 columns, 8 levels a side and 32 values. Rows and columns past them are counted under the
-  drawing since 1.0.3.0 ([drawing-limits.md](../drawing-limits.md)); levels and values are not
+  drawing since 1.0.3.0 ([render.md](../dev/render.md#limits-of-bicrafts-own-visuals)); levels and values are not
   ([G546](../gaps-open.md#g546-limits-still-without-a-word-2026-12-24)).
 
 ## Checks

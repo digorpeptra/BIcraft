@@ -53,7 +53,7 @@ your computer without your agreement, so it shows the folder it needs: click **A
 asks once each time you open the report.
 
 The project keeps the rows it read, for you only: they stay out of git. Someone who gets your project without
-them sees pale visuals marked `no data` until they refresh: the figures in those are examples, not yours.
+them sees empty visuals that say so, and **Data not loaded** at the bottom of the window: a click there reads the rows.
 
 ## The same with commands
 
@@ -62,6 +62,9 @@ makes the project and the `.pbix`:
 
 ```sh
 bicraft-cli run --file first-report.json
+bicraft-cli refresh Shop.pbip --data-root .
 ```
+
+The `.pbix` holds its rows. The project gets them from the second command, which may read the files of this folder only.
 
 Next: [join the sheets of a workbook](workbook.md).

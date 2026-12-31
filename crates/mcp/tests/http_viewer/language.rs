@@ -1,4 +1,4 @@
-//! The reader's language on a server (docs/server-mode.md, "The reader's language"): two readers of one
+//! The reader's language on a server (docs/dev/server-mode.md, "The reader's language"): two readers of one
 //! report side by side, each in their own; which of the token, the page, the browser and the server
 //! decides; and nothing kept for one language given in another.
 

@@ -1,4 +1,4 @@
-//! The native client of a BIcraft server (`bicraft-cli serve`, `docs/web-deployment.md`): the
+//! The native client of a BIcraft server (`bicraft-cli serve`, `docs/dev/web-deployment.md`): the
 //! workspace's viewer endpoints compute the snapshots and run the interactions; the app only
 //! draws them. The pure half (URLs, the reading of answers, [`Failure`]) is shared with the
 //! browser shell in [`bicraft_ui::remote`].
@@ -12,7 +12,7 @@
 //! ```
 //!
 //! The view is private to this window (its slicers and selections never reach anyone else),
-//! readers see saved files, editors the editor session (`docs/auth.md`, "Roles"). The token is
+//! readers see saved files, editors the editor session (`docs/dev/auth.md`, "Roles"). The token is
 //! sent in `Authorization` only, never logged, never written to disk. HTTPS through rustls with
 //! the bundled Mozilla roots. A view the server forgot (a restart, an idle eviction) is replaced
 //! by a new one transparently.
@@ -210,13 +210,13 @@ impl Client {
     }
 
     /// Runs an engine command on the workspace's session through its MCP endpoint
-    /// (`run_command`): editors only, under the server's policy (docs/server-mode.md).
+    /// (`run_command`): editors only, under the server's policy (docs/dev/server-mode.md).
     pub fn command(&self, id: &str, params: &Value) -> Result<Value, String> {
         self.command_on(&self.agent, id, params)
     }
 
     /// [`Client::command`], stopped when `stop` is raised: its connection, its own, is closed, the
-    /// server stops that command (docs/web-deployment.md, "Cancellation") and the answer is
+    /// server stops that command (docs/dev/web-deployment.md, "Cancelling and progress") and the answer is
     /// [`bicraft_engine::CANCELLED`].
     pub fn command_until(&self, id: &str, params: &Value, stop: &AtomicBool) -> Result<Value, String> {
         let stopped = || Err(bicraft_engine::CANCELLED.to_string());
@@ -277,7 +277,7 @@ impl Client {
         read_files(&body)
     }
 
-    /// An owner's embed tokens call (docs/embedding.md, "The owner's screen"), with this view.
+    /// An owner's embed tokens call (docs/dev/embedding.md, "The owner's screen"), with this view.
     pub fn embed(&mut self, call: &EmbedCall) -> Result<Value, String> {
         if self.view.is_none() {
             self.open_view().map_err(|e| e.to_string())?;

@@ -1,5 +1,5 @@
-//! The members of the cells of a grouping, counted in place of being listed (`docs/storage-engine.md`,
-//! "Members counted in the cells"): the average sale of each customer, the new customers of a month.
+//! The members of the cells of a grouping, counted in place of being listed (`docs/dev/engine.md`,
+//! "Measures computed for all the cells"): the average sale of each customer, the new customers of a month.
 //! Role: evaluate measure row (fast-path)
 //!
 //! [`super::over`] lists the rows of the table iterated in each cell, and computes the expression for

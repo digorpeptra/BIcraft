@@ -1,5 +1,5 @@
 //! `TOPN` over a grouping in the order of its own columns: the first groups are read from the rows
-//! that can hold them (`docs/storage-engine.md`, "The first rows of many groups").
+//! that can hold them (`docs/dev/engine.md`, "Lists of rows").
 //! Role: group table row (fast-path)
 //!
 //! A table visual by two columns of many values asks for its first 502 rows, and its grouping has a
@@ -620,7 +620,7 @@ impl Engine<'_, '_> {
             }
             let n = n.min(rows);
             groups = groups.saturating_mul(n);
-            let own = fc.on_table(t);
+            let own = self.on_its_own(fc, t);
             if (cols.len() > 1 || !own.filters.is_empty()) && rows <= SMALL_TABLE {
                 small.push((own, t, cols, n));
             }
@@ -895,7 +895,8 @@ impl Engine<'_, '_> {
                 }
                 continue;
             }
-            let list = self.listing(true, |eng| eng.combos_storage(&fc.on_table(*t), *t, cols))?;
+            let own = self.on_its_own(fc, *t);
+            let list = self.listing(true, |eng| eng.combos_storage(&own, *t, cols))?;
             let Some(list) = list else {
                 return Ok(None);
             };

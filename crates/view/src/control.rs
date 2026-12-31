@@ -1,5 +1,5 @@
-//! The UI control channel's relay to the browser app (ROADMAP M11.6, docs/webui.md "Control
-//! channel"): a page cannot listen, so the server takes an agent's request and hands it to an app
+//! The UI control channel's relay to the browser app (ROADMAP M11.6, docs/dev/interface.md "Control channel in the
+//! browser"): a page cannot listen, so the server takes an agent's request and hands it to an app
 //! page, which runs it as the desktop does (`bicraft_ui::control`) and posts the reply back.
 //! `bicraft-cli view --control` uses it ([`crate::ViewOptions::control`]; off, the three routes
 //! answer 404), and so does `bicraft-cli serve --viewer-control` (`crates/mcp`, one relay per

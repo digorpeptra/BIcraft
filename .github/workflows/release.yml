@@ -1,4 +1,4 @@
-# Release: on a `v*` tag, build the release archives with `cargo xtask dist` (docs/releasing.md),
+# Release: on a `v*` tag, build the release archives with `cargo xtask dist` (docs/dev/releasing.md),
 # the same packaging as a local release, and attach them and their SHA-256 sums to a draft GitHub
 # release for that tag.
 #
@@ -12,7 +12,7 @@
 # visuals, the licences and the notices. bicraft-<version>-windows-x64-portable.zip is the Windows
 # archive plus an empty `portable` file next to the programs (portable mode, docs/desktop.md).
 # bicraft-<version>-x86_64.AppImage, from the Linux job, is the Linux archive's files as an AppImage
-# (docs/desktop.md, "The AppImage"), smoke-tested by `dist` with --appimage-extract-and-run and in a
+# (docs/dev/interface.md, "Linux and the AppImage"), smoke-tested by `dist` with --appimage-extract-and-run and in a
 # window under Xvfb.
 # bicraft-<version>.cdx.json is the CycloneDX bill of materials of the two programs (`cargo xtask
 # sbom`). SHA256SUMS lists every archive and the bill of materials.
@@ -73,7 +73,7 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }},wasm32-unknown-unknown
 
-      # Every release bicraft-cli embeds the browser app (docs/webui.md): the wasm-bindgen CLI of
+      # Every release bicraft-cli embeds the browser app (docs/dev/interface.md): the wasm-bindgen CLI of
       # the version in Cargo.lock, which `cargo xtask dist` finds through BICRAFT_WEBUI_TOOLS.
       - name: wasm-bindgen CLI
         run: |
@@ -92,7 +92,7 @@ jobs:
       # Builds both programs, packages them and smoke-tests the archive from its extracted copy
       # (both --version lines against the workspace version, the desktop app's offscreen render,
       # the MCP handshake, the install script; on macOS the desktop app in a real window, driven
-      # through its control channel, docs/ci.md "The desktop app in a real window").
+      # through its control channel, docs/dev/checks.md "The desktop app in a real window").
       - name: cargo xtask dist
         env:
           BICRAFT_SMOKE_WINDOW: ${{ matrix.only == 'macos' && '1' || '' }}
@@ -162,7 +162,7 @@ jobs:
           path: dist
           merge-multiple: true
 
-      # CycloneDX bill of materials of the shipped binaries (docs/ci.md), dated by the tagged commit
+      # CycloneDX bill of materials of the shipped binaries (docs/dev/checks.md), dated by the tagged commit
       - name: SBOM
         run: |
           SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) \

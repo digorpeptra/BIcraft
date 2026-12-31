@@ -578,3 +578,38 @@ fn data_virtuality_from_navigator_to_refresh() {
     assert_eq!(c["cleared"], true, "{c}");
     assert!(s.datavirtuality_credentials.get(&server).is_none());
 }
+
+/// G1239: a preview evaluates its query several times, and sends each statement once.
+#[test]
+fn one_preview_sends_each_statement_once() {
+    let srv = fake_server();
+    let table = format!(
+        "let Source = PostgreSQL.Database(\"{}\", \"shop\"), \
+         T = Source{{[Schema=\"public\",Item=\"orders\"]}}[Data]",
+        srv.server()
+    );
+    let mut sent = Vec::new();
+    for rest in [
+        " in T",
+        // a column of records does not load as it is
+        ", R = Table.AddColumn(T, \"r\", each [a = 1]) in R",
+        ", R = Table.RenameColumns(T, {{\"nobody\", \"x\"}}) in R",
+    ] {
+        let mut s = session();
+        credentials(&mut s, &srv);
+        let before = srv.seen();
+        let p = json!({"expression": format!("{table}{rest}"), "allow_connectors": ["postgresql"], "explain": true});
+        let answer = s.execute("query.preview", &p).unwrap();
+        let after = srv.seen();
+        let mut all = after.queries[before.queries.len()..].to_vec();
+        all.extend_from_slice(&after.prepared[before.prepared.len()..]);
+        // (what a new connection sets up is not a statement of the query)
+        all.retain(|q| q.trim_start().to_ascii_uppercase().starts_with("SELECT"));
+        let mut once = all.clone();
+        once.sort();
+        once.dedup();
+        assert_eq!(all.len(), once.len(), "{rest}: {all:#?} {answer}");
+        sent.push(all.len());
+    }
+    eprintln!("statements sent: {sent:?}");
+}

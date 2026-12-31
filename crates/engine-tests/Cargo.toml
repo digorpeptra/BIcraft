@@ -9,9 +9,9 @@ repository.workspace = true
 rust-version.workspace = true
 # The files are in `crates/engine/tests/`. A profile sets one optimisation level for a whole package:
 # in `bicraft-engine`, which the tests need optimised, the code of the tests themselves was too, for
-# three times the processor time (docs/ci.md, "The engine's tests, a package of their own").
+# three times the processor time (docs/dev/checks.md, "The engine's tests are a package of their own").
 # Every binary links the whole engine again (130 MB each), so the small files of `tests/` are
-# modules of the binaries below (docs/ci.md, "Where engine tests go"). A file no binary holds fails
+# modules of the binaries below (docs/dev/checks.md, "Where engine tests go"). A file no binary holds fails
 # `every_test_file_is_in_a_binary` (tests/commands/binaries_tests.rs).
 autotests = false
 
@@ -38,6 +38,7 @@ name = "work_counts"
 path = "../engine/tests/work_counts/main.rs"
 
 [dev-dependencies]
+bicraft-lucide.workspace = true
 # The bytes a question allocates (tests/work_counts/): MIT/Apache-2.0, no dependency of its own. A
 # binary has its allocator only when it names the crate.
 allocation-counter = "0.8"
@@ -56,7 +57,7 @@ bicraft-deltasharing = { workspace = true, features = ["fake-server"] }
 bicraft-diff.workspace = true
 bicraft-engine.workspace = true
 # a save does not wait for the disk where BICRAFT_TEST_UNSYNCED is set
-bicraft-env = { workspace = true, features = ["unsynced-tests"] }
+bicraft-env = { workspace = true, features = ["test-pauses", "unsynced-tests"] }
 bicraft-exasol = { workspace = true, features = ["fake-server"] }
 bicraft-fhir = { workspace = true, features = ["fake-server"] }
 bicraft-hana = { workspace = true, features = ["fake-server"] }

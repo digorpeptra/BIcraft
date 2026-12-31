@@ -8,6 +8,7 @@
 import { Hit, Out, PAD, Prim, cellLabel, dressed, drawSaid, fit, fmtAuto, langOf, localNum, optBool, r2, rect, textOpts, turnedInput, unitText } from "./kit";
 import { TextOpts } from "./spec";
 import { mirror } from "./runtime/direction";
+import { mirrorZones } from "./runtime/zones";
 import { formatNumber } from "./runtime/format";
 import { Look, textW, widthUnits } from "./runtime/style";
 import { word } from "./runtime/strings";
@@ -175,6 +176,7 @@ export function turnTable(input: any, out: Drawn, w: number): Drawn {
     return {
         prims: mirror(out.prims, w, out.kept),
         hits: out.hits,
+        zones: out.zones ? mirrorZones(out.zones, w) : undefined,
         scroll: out.scroll.map((s) => Object.assign({}, s, { area: flip(s.area), bar: flip(s.bar), thumb: s.across ? [r2(s.bar[2] - s.thumb[0] - s.thumb[1]), s.thumb[1]] : s.thumb })),
     };
 }

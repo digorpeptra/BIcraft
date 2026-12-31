@@ -1,4 +1,4 @@
-//! The live viewer commands (M8, `docs/view-snapshot.md`):
+//! The live viewer commands (M8, `docs/dev/interface.md`, "The viewer server"):
 //!
 //! - `bicraft-cli mcp --view [--view-port N] [--open]`: the MCP server on stdio, publishing a session
 //!   snapshot to the viewer after every tool call, and between calls until every bound visual
@@ -7,7 +7,7 @@
 //!   re-reads it whenever it changes on disk (whatever tool wrote it), publishing each new state.
 //!   `--data-root` lets the tables' Power Query sources read files under DIR (none by default).
 //!
-//! `view` makes the page a report reader (M8.3, `docs/view-snapshot.md`, "Interactions"):
+//! `view` makes the page a report reader (M8.3, `docs/dev/interface.md`, "What a reader does on a page"):
 //! slicer clicks, cross-filtering on data points, page navigation and the slicer buttons go to
 //! `POST /api/interact`, are run as `view.interact` on the session and republished; nothing is
 //! written to the files. `--read-only` turns it off. (`mcp --view` stays read-only.)
@@ -20,12 +20,13 @@
 //! and selections apply; `Session::export_view`), which return the file instead of writing it,
 //! and the viewer offers it to the page at `/api/download/<id>` ([`export`]).
 //!
-//! The page is the browser app (`/app/`, docs/webui.md); `--ui html` gives the HTML page it
+//! The page is the browser app (`/app/`, docs/dev/interface.md); `--ui html` gives the HTML page it
 //! replaced ([`Ui`]).
 //!
 //! The page has an "Open in Power BI Desktop" button (`--no-open-button` removes it): it asks the
 //! viewer to open the session's saved file with the OS default application
-//! (`bicraft_engine::open_with_default_app`, `docs/view-snapshot.md`). It runs on an explicit
+//! (`bicraft_engine::open_with_default_app`, `docs/dev/interface.md`, "Open in Power BI Desktop"). It runs on an
+//! explicit
 //! click only; bicraft itself never needs Desktop.
 //!
 //! The viewer listens on 127.0.0.1 only. Its URL goes to stderr (stdout is the MCP channel).
@@ -86,6 +87,14 @@ fn parse_port(text: &str, flag: &str) -> Result<u16, Failure> {
         .map_err(|_| usage(format!("{flag} needs a port number (0-65535), got `{text}`")))
 }
 
+/// The time of `--play`, as the page's address takes it (`bicraft_ui::play::duration`).
+fn play_time(text: &str) -> Result<&str, Failure> {
+    let number = text.strip_suffix(['s', 'm', 'h']).unwrap_or(text);
+    let ok = (1..=9).contains(&number.len()) && number.bytes().all(|b| b.is_ascii_digit());
+    ok.then_some(text)
+        .ok_or_else(|| usage(format!("--play needs a time (20s, 2m, 1h), got `{text}`")))
+}
+
 fn next<'a>(it: &mut impl Iterator<Item = &'a String>, flag: &str) -> Result<&'a str, Failure> {
     it.next()
         .map(String::as_str)
@@ -108,7 +117,7 @@ pub(crate) fn faces(mut dirs: Vec<PathBuf>) -> Arc<bicraft_render::face_server::
     )
 }
 
-/// The page a viewer opens (`--ui`, docs/webui.md).
+/// The page a viewer opens (`--ui`, docs/dev/interface.md, "Serving").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Ui {
     /// Not asked: the browser app, or the HTML page in a build without it.
@@ -137,18 +146,18 @@ impl Ui {
             (Ui::Html, _) => Ok((
                 true,
                 Some(
-                    "--ui html: this page will be removed in a later version; the browser app replaces it (docs/webui.md)",
+                    "--ui html: this page will be removed in 0.17.0; the browser app replaces it (docs/dev/interface.md)",
                 ),
             )),
             (Ui::Default | Ui::App, true) => Ok((false, None)),
             (Ui::App, false) => Err((
                 USAGE_ERROR,
-                "--ui egui: this bicraft was built without the browser app (docs/webui.md)".into(),
+                "--ui egui: this bicraft was built without the browser app (docs/dev/interface.md)".into(),
             )),
             (Ui::Default, false) => Ok((
                 true,
                 Some(
-                    "this bicraft was built without the browser app: the HTML page is served (docs/webui.md)",
+                    "this bicraft was built without the browser app: the HTML page is served (docs/dev/interface.md)",
                 ),
             )),
         }
@@ -157,7 +166,7 @@ impl Ui {
 
 /// Starts the viewer and announces it on stderr; `open` also launches the browser.
 /// `open_button`: the page's "Open in Power BI Desktop" button (`--no-open-button` turns it off).
-/// `ui`: the page announced and opened.
+/// `ui`: the page announced and opened; `play`: with its pages turning by themselves (`--play`).
 /// `control`: the UI control channel's relay to the app page (`--control`), its token written to
 /// that file. `font_dirs`: `--font-dir`.
 fn start_viewer(
@@ -165,7 +174,7 @@ fn start_viewer(
     open: bool,
     open_button: bool,
     interactions: bool,
-    ui: Ui,
+    (ui, play): (Ui, Option<&str>),
     control: Option<&Path>,
     font_dirs: Vec<PathBuf>,
 ) -> Result<ViewHandle, Failure> {
@@ -174,6 +183,13 @@ fn start_viewer(
         Arc::new(|path: &Path| bicraft_engine::open_with_default_app(path))
     });
     let (html, note) = ui.html(bicraft_view::webui::available())?;
+    if play.is_some() && html {
+        return Err((
+            USAGE_ERROR,
+            "--play: only the browser app turns the pages by itself, not the HTML page (docs/dev/interface.md)"
+                .into(),
+        ));
+    }
     let options = bicraft_view::ViewOptions {
         opener,
         interactions,
@@ -190,7 +206,10 @@ fn start_viewer(
     if let Some(note) = note {
         errln!("bicraft: {note}");
     }
-    let url = handle.page_url();
+    let mut url = handle.page_url();
+    if let Some(time) = play {
+        url.push_str(&format!("?play={time}"));
+    }
     errln!("bicraft: live viewer at {url}");
     if let (Some(file), Some(token)) = (control, handle.control_token()) {
         let text = json!({
@@ -323,7 +342,7 @@ pub(crate) fn mcp(args: &[String]) -> Result<u8, Failure> {
         open,
         open_button,
         interactions,
-        ui,
+        (ui, None),
         None,
         Vec::new(),
     )?);
@@ -369,7 +388,7 @@ fn republishing_server(handle: Arc<ViewHandle>) -> bicraft_mcp::Server {
 
 /// `bicraft-cli view PATH [--port N] [--open] [--data-root DIR] [--lang TAG] [--culture NAME]
 /// [--as-of YYYY-MM-DD] [--cache-abf CACHE.abf] [--no-open-button] [--read-only] [--ui html|egui]
-/// [--control [--control-file F]]`.
+/// [--control [--control-file F]] [--play TIME]`.
 pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
     let mut path = None;
     let mut port = 0;
@@ -384,6 +403,7 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
     let mut as_of = None;
     let mut control = false;
     let mut control_file = None;
+    let mut play = None;
     let mut font_dirs = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -395,6 +415,7 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
             "--font-dir" => font_dirs.push(PathBuf::from(next(&mut it, "--font-dir")?)),
             "--control" => control = true,
             "--control-file" => control_file = Some(PathBuf::from(next(&mut it, "--control-file")?)),
+            "--play" => play = Some(play_time(next(&mut it, "--play")?)?),
             "--ui" => ui = Ui::parse(next(&mut it, "--ui")?)?,
             "--lang" => lang = parse_lang(next(&mut it, "--lang")?)?,
             "--culture" => culture = Some(next(&mut it, "--culture")?.to_string()),
@@ -432,7 +453,8 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
     // what is being evaluated stops too
     let stop = asked_to_stop();
     session.set_cancel(Some(Arc::clone(&stop)));
-    // the page opens on what the report last showed, while its data loads (docs/webui.md)
+    // the page opens on what the report last showed, while its data loads (docs/dev/interface.md, "The last state of
+    // a report")
     session.set_last_state();
     // `--culture`: captions in that model culture (M10.4); kept across re-reads.
     session.display_culture = culture;
@@ -461,7 +483,7 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
             if !bicraft_view::webui::available() {
                 return Err((
                     USAGE_ERROR,
-                    "--control: this bicraft was built without the browser app that takes the requests (docs/webui.md)".into(),
+                    "--control: this bicraft was built without the browser app that takes the requests (docs/dev/interface.md)".into(),
                 ));
             }
             Some(
@@ -476,7 +498,7 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
         open,
         open_button,
         interactions,
-        ui,
+        (ui, play),
         control_file.as_deref(),
         font_dirs,
     )?;
@@ -556,8 +578,8 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
     std::process::exit(STOPPED)
 }
 
-/// How `view` follows a reader's cross-report drillthrough (docs/view-snapshot.md, "Cross-report
-/// drillthrough"): the engine answers a handoff (`cross_report`) and leaves the session as it is;
+/// How `view` follows a reader's cross-report drillthrough (docs/dev/interface.md, "Drillthrough to another
+/// report"): the engine answers a handoff (`cross_report`) and leaves the session as it is;
 /// `view` then opens the other report in its session and applies the handoff there, and the
 /// watcher moves to that file. The target's Back answers `cross_back`, which `view` follows only
 /// to a report it came from by a drillthrough.
@@ -734,6 +756,17 @@ mod tests {
     use std::time::Instant;
 
     #[test]
+    fn the_time_of_play_goes_to_the_address_as_it_is_or_not_at_all() {
+        assert_eq!(play_time("20s"), Ok("20s"));
+        assert_eq!(play_time("2m"), Ok("2m"));
+        for odd in ["", "s", "-5s", "20s&embed=1", "20 s", "soon"] {
+            assert!(play_time(odd).is_err(), "{odd}");
+        }
+        // the HTML page turns nothing
+        assert!(start_viewer(0, false, false, true, (Ui::Html, Some("20s")), None, Vec::new()).is_err());
+    }
+
+    #[test]
     fn ports_are_checked() {
         assert_eq!(parse_port("8080", "--port").unwrap(), 8080);
         assert!(parse_port("70000", "--port").is_err());
@@ -745,7 +778,7 @@ mod tests {
         assert_eq!(Ui::Default.html(true).unwrap(), (false, None));
         assert_eq!(Ui::App.html(true).unwrap(), (false, None));
         let (html, note) = Ui::Html.html(true).unwrap();
-        assert!(html && note.unwrap().contains("later version"), "{note:?}");
+        assert!(html && note.unwrap().contains("0.17.0"), "{note:?}");
         // without the app: the page, and why; asked for the app, an error
         let (html, note) = Ui::Default.html(false).unwrap();
         assert!(
@@ -977,7 +1010,7 @@ mod tests {
         let (mut s, page, slicer, card) = slicer_and_card();
         let stored = s.report.clone();
 
-        let handle = start_viewer(0, false, false, true, Ui::default(), None, Vec::new()).unwrap();
+        let handle = start_viewer(0, false, false, true, (Ui::default(), None), None, Vec::new()).unwrap();
         let addr = handle.addr();
         publish(&handle, &s);
         assert_eq!(card_value(addr, &card), json!(155));
@@ -1075,7 +1108,8 @@ mod tests {
         // page's clicks on the agent's session, which the agent's next call sees
         let (s, page, slicer, card) = slicer_and_card();
         let stored = s.report.clone();
-        let handle = Arc::new(start_viewer(0, false, false, true, Ui::default(), None, Vec::new()).unwrap());
+        let handle =
+            Arc::new(start_viewer(0, false, false, true, (Ui::default(), None), None, Vec::new()).unwrap());
         let addr = handle.addr();
         let mut server = republishing_server(Arc::clone(&handle));
         *server.session() = s;
@@ -1100,7 +1134,7 @@ mod tests {
         let reply = server.handle_line(&call.to_string()).unwrap();
         assert!(reply.contains("Toys"), "{reply}");
         // read-only: the hook stops once the data are in
-        let quiet = start_viewer(0, false, false, false, Ui::default(), None, Vec::new()).unwrap();
+        let quiet = start_viewer(0, false, false, false, (Ui::default(), None), None, Vec::new()).unwrap();
         let mut ro = republishing_server(Arc::new(quiet));
         ro.run_idle();
         assert!(!ro.idle_pending());

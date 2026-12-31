@@ -17,7 +17,7 @@ pub const MAX_PART_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Default cap on the decompressed bytes of all parts of one package read into memory: 8 GiB.
 /// Many parts that each stay under [`MAX_PART_BYTES`] (or entries that share compressed data)
-/// must not add up to more (docs/fuzzing.md, F4). Deferred parts do not count.
+/// must not add up to more (docs/dev/checks.md, "What the readers cap", F4). Deferred parts do not count.
 pub const MAX_PACKAGE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 /// Decompression caps for [`Package::read_with`].
@@ -249,7 +249,7 @@ impl Package {
     /// [`Package::open_with`], also leaving in the file the parts named in `defer` (compared
     /// case-insensitively, stored or deflated) whatever their size: their bytes are read when
     /// needed ([`Part::reader`], [`Part::bytes`]) and copied from the file on write. For a large
-    /// `DataModel` under a memory budget (`docs/beyond-ram.md`).
+    /// `DataModel` under a memory budget (`docs/dev/memory-and-files.md`, "The backup under a limit").
     pub fn open_deferring(path: &std::path::Path, limits: &ReadLimits, defer: &[&str]) -> Result<Self> {
         let source: Arc<dyn ArchiveSource> = Arc::new(FileSource::new(path)?);
         let reader = source.open()?;
@@ -603,7 +603,7 @@ mod tests {
         assert!(pkg.require("Missing").is_err());
     }
 
-    /// F4 (docs/fuzzing.md): the decompressed size of all parts together is capped, part by
+    /// F4 (docs/dev/checks.md, "What the readers cap"): the decompressed size of all parts together is capped, part by
     /// part, on top of the per-part cap.
     #[test]
     fn total_decompressed_size_is_capped() {

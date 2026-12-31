@@ -1,4 +1,4 @@
-// BIcraft's visual runtime (docs/community-visuals.md "Runtime"): what a key does on a focused
+// BIcraft's visual runtime (docs/dev/community-visuals.md "Runtime"): what a key does on a focused
 // data point (the visual declares `supportsKeyboardFocus`, so the report's keyboard navigation
 // enters it; Tab moves between points).
 "use strict";

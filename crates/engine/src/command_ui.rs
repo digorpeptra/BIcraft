@@ -7,7 +7,7 @@
 //! - `place`: a ribbon tab and group ([`Place::ribbon`]), the title row ([`Place::title_row`]), a
 //!   context menu ([`Place::menu`]), a pane or a view that does it ([`Place::pane`]) or the
 //!   command palette only ([`Place::palette`]), with a short UI label and an icon name (the
-//!   kebab-case names of the UI's code-drawn icons; `docs/design.md` §6);
+//!   kebab-case names of the UI's code-drawn icons; `docs/dev/interface.md`, "Icons");
 //! - `shortcut`: an optional key chord (`Ctrl+S`, `F5`, `Delete`), unique across the table;
 //! - `enabled`: what the session needs before the button is enabled ([`Need`]), checked without
 //!   side effects by [`Session::command_enabled`], which adds the server policy and the caller's
@@ -15,7 +15,7 @@
 //! - `form`: the parameters as a small schema ([`Param`]) the palette builds its form from (M11.2).
 //!
 //! `list_commands` / `describe` / MCP show them (`place`, `shortcut`, `form`, and with a session
-//! `enabled` / `disabled_reason`); `docs/commands-ui.md` is the placement table, written by
+//! `enabled` / `disabled_reason`); `docs/agents/commands-ui.md` is the placement table, written by
 //! `cargo xtask commands-ui` from this table and checked by `cargo xtask docs`.
 
 use serde::Serialize;
@@ -342,7 +342,7 @@ impl Need {
 }
 
 /// Who asks: an editor, or a read-only caller (a `reader` grant of `bicraft-cli serve`,
-/// `docs/auth.md` "Roles").
+/// `docs/dev/auth.md` "Roles").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Caller {
     Editor,

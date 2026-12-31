@@ -1,5 +1,5 @@
 //! Measures analysts write every day against the answers another engine gives to the same questions
-//! asked in SQL (`tests/everyday`, made by `oracles/everyday-measures`; docs/dax-oracle.md,
+//! asked in SQL (`tests/everyday`, made by `oracles/everyday-measures`; docs/dev/dax-oracle.md,
 //! "Everyday measures"). The other random comparisons check BIcraft against itself.
 
 use serde_json::{Value, json};

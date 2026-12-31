@@ -1,4 +1,4 @@
-//! The members ahead of each cell (`docs/storage-engine.md`, "Members ahead of the cell's"; G805): a rank and the
+//! The members ahead of each cell (`docs/dev/engine.md`, "Ranks and places in a group"; G805): a rank and the
 //! sum of the best written by hand, `VAR me = [Sales] RETURN COUNTROWS(FILTER(ALL(Product[Name]), [Sales] > me)) + 1`,
 //! `SUMX(FILTER(ALL(Product[Name]), [Sales] >= me), [Sales])`.
 //! Role: rank measure cell (fast-path)

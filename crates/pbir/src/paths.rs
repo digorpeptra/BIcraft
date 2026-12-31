@@ -200,7 +200,7 @@ impl<'a> Names<'a> {
             Some(first) if first.to_lowercase() == name.to_lowercase() => Err(format!("duplicate {what}")),
             Some(first) => Err(format!(
                 "duplicate {what}: macOS keeps one file for `{first}` and `{name}`, so one of the two needs \
-                 another name"
+                 another name (report.repair gives it one)"
             )),
         }
     }

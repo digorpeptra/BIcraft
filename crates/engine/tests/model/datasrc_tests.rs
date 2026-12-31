@@ -328,3 +328,80 @@ fn import_m_reads_a_parameter_in_a_record_initializer() {
         assert_eq!(single(&d), json!(expected), "{body}: {d}");
     }
 }
+
+/// A PBIX whose CSV file moved is told the new folder (G510): its rows are read there, the file saved has them and
+/// the new path, and a folder without the file changes nothing.
+#[test]
+fn a_pbix_is_told_where_its_files_are_now() {
+    let dir = TempDir::new("datasrc-moved");
+    let place = |name: &str, rows: &str| {
+        let folder = dir.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("orders.csv"), format!("Product,Amount\n{rows}")).unwrap();
+        folder
+    };
+    let old = place("old", "Mug,20\nLamp,30\n");
+    let new = place("new", "Mug,20\nLamp,30\nVase,5\n");
+    let mut s = Session::new();
+    let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    run(&mut s, "model.new", json!({"name": "Shop"}));
+    let nav = run(&mut s, "source.navigate", json!({"path": old.join("orders.csv")}));
+    let load =
+        json!({"tables": [{"name": "orders", "m": nav["items"][0]["m"]}], "data_root": nav["data_root"]});
+    run(&mut s, "source.load", load);
+    let pbix = dir.join("Shop.pbix");
+    run(&mut s, "file.save_as", json!({"path": pbix}));
+
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": pbix}));
+    std::fs::remove_dir_all(&old).unwrap();
+    let rows = |s: &mut Session| {
+        let v = run(
+            s,
+            "dax.evaluate",
+            json!({"query": "EVALUATE ROW(\"n\", COUNTROWS(orders))"}),
+        );
+        v["results"][0]["rows"][0]["[n]"].clone()
+    };
+    let model = s.model.clone();
+    let nowhere = json!({"from": old, "to": dir.join("nowhere")});
+    let e = s.execute("sources.rebase", &nowhere).unwrap_err();
+    assert!(e.contains("nothing was changed"), "{e}");
+    assert_eq!(s.model, model);
+    assert_eq!(rows(&mut s), 2);
+
+    let out = run(&mut s, "sources.rebase", json!({"from": old, "to": new}));
+    assert_eq!(out["reloaded"][0]["name"], "orders", "{out}");
+    assert_eq!(rows(&mut s), 3);
+    run(&mut s, "file.save", json!({}));
+    let mut other = Session::new();
+    run(&mut other, "file.open", json!({"path": pbix}));
+    assert_eq!(rows(&mut other), 3);
+    let m = other.model.as_ref().unwrap().tables[0].partitions[0]
+        .expression
+        .clone();
+    assert!(m.unwrap().contains("new"), "the path followed");
+    // one step back is the whole of it
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(rows(&mut s), 2);
+}
+
+/// A file renamed in its folder: the refusal names the one of a near name there, and nothing of a folder the report
+/// may not read (G602).
+#[test]
+fn a_missing_file_names_the_near_one_of_its_folder() {
+    let dir = temp("near");
+    std::fs::write(dir.join("orders-2026.csv"), "Product\nMug\n").unwrap();
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Shop"}));
+    let missing = dir.join("orders-2025.csv").display().to_string();
+    let m = format!("let\n    Source = Csv.Document(File.Contents(\"{missing}\"))\nin\n    Source");
+    let preview = json!({"expression": m, "data_root": dir.path()});
+    let e = s.execute("query.preview", &preview).unwrap_err();
+    let near = dir.join("orders-2026.csv").display().to_string();
+    assert!(e.contains(&format!("Did you mean `{near}`?")), "{e}");
+    let elsewhere = temp("near-elsewhere");
+    let preview = json!({"expression": m, "data_root": elsewhere.path()});
+    let e = s.execute("query.preview", &preview).unwrap_err();
+    assert!(!e.contains("orders-2026"), "{e}");
+}
