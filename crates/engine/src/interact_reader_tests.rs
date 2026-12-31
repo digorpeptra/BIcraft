@@ -388,3 +388,33 @@ fn spotlight_and_sort_bookmarks_round_trip_through_pbip_and_pbix() {
         check_applied(&mut again, &page, &chart);
     }
 }
+
+/// A wall screen goes back to the report's own state under the roles it shows (`keep_roles`): nothing
+/// they hide comes with it.
+#[test]
+fn a_reset_that_keeps_the_roles_shows_nothing_more() {
+    let (mut s, page, _, _, card) = session();
+    run(&mut s, "role.add", json!({"name": "Bikes"}));
+    run(
+        &mut s,
+        "role.set_filter",
+        json!({"role": "Bikes", "table": "Sales", "filter_expression": "Sales[Category] = \"Bikes\""}),
+    );
+    let total = |s: &Session| {
+        let snap = s.snapshot();
+        let visuals = snap["report"]["pages"][0]["visuals"].as_array().unwrap().clone();
+        visuals.iter().find(|v| v["name"] == *card).unwrap()["data"]["rows"][0][0].clone()
+    };
+    let act = |s: &mut Session, a: Value| run(s, "view.interact", a);
+    act(&mut s, json!({"action": "view_as", "roles": ["Bikes"]}));
+    act(
+        &mut s,
+        json!({"action": "spotlight", "page": page, "visual": card}),
+    );
+    assert_eq!(total(&s), json!(40));
+    let r = act(&mut s, json!({"action": "reset", "keep_roles": true}));
+    assert_eq!(r["changed"], true, "{r}");
+    assert_eq!(total(&s), json!(40));
+    act(&mut s, json!({"action": "reset"}));
+    assert_eq!(total(&s), json!(145));
+}

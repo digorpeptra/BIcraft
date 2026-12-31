@@ -917,7 +917,7 @@ fn a_type_step_says_which_columns_lose_decimals() {
             trace: Some(trace.clone()),
             ..r.opts.clone()
         };
-        super::load_m_chunks(&m, &opts, &mut |_| Ok(())).unwrap();
+        super::fast_chunks(&m, &opts, &mut |_| Ok(())).unwrap();
         assert_eq!(trace.rounded_columns(), [("n".to_string(), -0.25)], "{m}");
     }
 }
@@ -972,6 +972,68 @@ fn the_archives_of_a_folder_are_listed_after_its_files() {
     );
 }
 
+/// A folder of archives, one a month: their files in one table, with those of an archive put there later; not
+/// when one of them has other headers, or is damaged.
+#[test]
+fn the_archives_of_a_folder_are_appended() {
+    let r = Read::new();
+    let folder = r.dir.join("months");
+    std::fs::create_dir_all(&folder).unwrap();
+    let month = |n: usize| {
+        let rows = format!("day,units\n2026-{n:02}-01,{n}\n2026-{n:02}-02,{}\n", 10 * n);
+        zip(
+            &[
+                file(&format!("m{n}.csv"), rows.as_bytes()),
+                file("read me.txt", b"notes"),
+            ],
+            b"",
+        )
+    };
+    let listed = || {
+        let l = list(
+            NavKind::Folder,
+            folder.to_str().unwrap(),
+            &r.opts,
+            &NavOptions::default(),
+        )
+        .unwrap();
+        l.items
+            .into_iter()
+            .find(|i| i.name == "months archives (combined)")
+    };
+    r.put("months/1.zip", &month(1));
+    assert!(listed().is_none());
+    // (more than are opened to list their files)
+    for n in 2..=24 {
+        r.put(&format!("months/{n}.zip"), &month(n));
+    }
+    let all = listed().expect("the files appended");
+    assert!(all.error.is_none(), "{:?}", all.error);
+    let sum = |t: &TableData| -> f64 {
+        let units = t.column("units").unwrap().values.iter();
+        units
+            .map(|v| {
+                if let CellValue::Int(n) = v {
+                    *n as f64
+                } else {
+                    panic!("{v:?}")
+                }
+            })
+            .sum()
+    };
+    let t = r.load(&all.m);
+    assert_eq!((t.row_count(), sum(&t)), (48, 11.0 * 300.0));
+    r.put("months/25.zip", &month(25));
+    assert_eq!(r.load(&all.m).row_count(), 50);
+    r.put(
+        "months/26.zip",
+        &zip(&[file("other.csv", b"day,price\n2026-01-01,3\n")], b""),
+    );
+    assert!(listed().is_none());
+    r.put("months/26.zip", b"PK");
+    assert!(listed().is_none());
+}
+
 #[test]
 fn the_archives_of_a_sharepoint_folder_are_read_once_each() {
     let (opts, asked) = service(vec![("pair.zip", pair()), ("notes.txt", b"x".to_vec())]);
@@ -988,4 +1050,72 @@ fn the_archives_of_a_sharepoint_folder_are_read_once_each() {
             i.m
         );
     }
+}
+
+/// G905: however far the first time of day of a column of dates is, its type is not the one that drops it.
+#[test]
+fn a_time_far_down_a_column_of_dates_is_kept() {
+    let of = |at: usize, rows: usize, line: &dyn Fn(&str) -> String| -> Vec<String> {
+        let text = |r: usize| match r == at {
+            true => "2024-01-05 13:45:00".into(),
+            false => format!("2024-01-{:02}", 1 + r % 28),
+        };
+        (0..rows).map(|r| line(&text(r))).collect()
+    };
+    let csv = |at, rows| format!("d,k\n{}\n", of(at, rows, &|d| format!("{d},1")).join("\n")).into_bytes();
+    let json = |at, rows| {
+        format!(
+            "[{}]",
+            of(at, rows, &|d| format!("{{\"d\":\"{d}\",\"k\":1}}")).join(",")
+        )
+    };
+    let kept = |m: &str, opts: &SourceOptions, at: usize| {
+        let t = super::load_m_with(m, opts).unwrap();
+        // 5 January 2024, a quarter to two
+        let want = CellValue::DateTime(45_296.0 + 13.75 / 24.0);
+        assert_eq!(t.columns()[0].values[at], want, "{m}");
+    };
+    let (near, far) = (5_000, 25_000);
+    let (opts, _) = service(vec![
+        ("near.csv", csv(near, 6_000)),
+        ("far.csv", csv(far, 25_100)),
+        ("far.json", json(far, 25_100).into_bytes()),
+    ]);
+    for (f, at) in [("near.csv", near), ("far.csv", far), ("far.json", far)] {
+        let l = navigate::web_list(&format!("https://w.example/{f}"), &opts, &NavOptions::default()).unwrap();
+        kept(&l.items[0].m, &opts, at);
+    }
+    // a workbook, whose dates are numbers: read from a file and from an address
+    let cells = |r: usize| {
+        let time = if r == far { ".5729166666666666" } else { "" };
+        let day = if r == far { 45_296 } else { 45_000 + r % 28 };
+        format!(
+            "<row r=\"{0}\"><c r=\"A{0}\" s=\"1\"><v>{day}{time}</v></c></row>",
+            r + 2
+        )
+    };
+    let head = "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>d</t></is></c></row>";
+    let rows: String = (0..25_100).map(cells).collect();
+    let mut book = bicraft_opc::Package::read_bytes(&super::tests_navigate::workbook(&[(
+        "S",
+        format!("{head}{rows}"),
+    )]))
+    .unwrap();
+    let styles = "<styleSheet><cellXfs><xf numFmtId=\"0\"/><xf numFmtId=\"14\"/></cellXfs></styleSheet>";
+    book.put("xl/styles.xml", styles.as_bytes().to_vec(), false);
+    let book = book.to_bytes().unwrap();
+    let r = Read::new();
+    r.put("far.xlsx", &book);
+    let path = r.dir.join("far.xlsx");
+    let l = list(
+        NavKind::Excel,
+        path.to_str().unwrap(),
+        &r.opts,
+        &NavOptions::default(),
+    )
+    .unwrap();
+    kept(&l.items[0].m, &r.opts, far);
+    let (opts, _) = service(vec![("far.xlsx", book)]);
+    let l = navigate::web_list("https://w.example/far.xlsx", &opts, &NavOptions::default()).unwrap();
+    kept(&l.items[0].m, &opts, far);
 }

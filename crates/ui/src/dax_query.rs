@@ -1368,13 +1368,22 @@ fn results_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
     );
     widgets::switches(&r, on);
     let tip = l.t(
-        "Also measure where the query spends its time: BIcraft's column-store requests and the rest of its evaluation",
-        "Mesurer aussi où la requête passe son temps : les requêtes de BIcraft au stockage en colonnes et le reste de son évaluation",
+        "Also measure where the query spends its time: the column-store requests and the rest of the evaluation",
+        "Mesurer aussi où la requête passe son temps : les requêtes au stockage en colonnes et le reste de son évaluation",
     );
     if r.on_hover_text(tip).clicked() {
         app.cmd.dax_query.detail = !on;
     }
     ui.add_space(4.0);
+    // rows nobody allowed yet: the way to them, not the engine's refusal
+    let refused = app.cmd.dax_query.active_tab().and_then(|x| match &x.outcome {
+        Some(Outcome::Error(e)) => Some(e.clone()),
+        _ => None,
+    });
+    if let Some(way) = refused.and_then(|e| crate::data_age::unread(app, &e)) {
+        crate::data_age::unread_note(app, ui, way);
+        return;
+    }
     let v = &mut app.cmd.dax_query;
     let Some(tab) = v.tabs.get_mut(v.active) else {
         return;

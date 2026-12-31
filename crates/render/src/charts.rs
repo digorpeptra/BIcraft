@@ -64,7 +64,7 @@ const PCT_LABEL_PX: f32 = 10.8;
 
 /// The gap between two segments of a stacked column or bar under a Fluent 2 base theme, in the
 /// visual's background colour: Power BI Desktop 2.161.732.0 drew 1 px of white between them
-/// (docs/render.md, "Desktop capture of the render test report").
+/// (docs/dev/render.md, "Desktop capture of the render test report").
 const STACK_GAP: f32 = 1.0;
 
 /// The gap between stacked segments in this look ([`STACK_GAP`] under Fluent 2, else none).
@@ -80,7 +80,7 @@ pub(crate) fn fluent2_bars(ctx: &Ctx<'_>) -> bool {
 /// The gap between two clustered bars of a category under Fluent 2, in distances from one bar to the
 /// next: Power BI Desktop 2.161 drew two series 6.18 px apart for bars 55.6 px wide (G334), and
 /// 2.161.732.0 two and three series 2.23 and 0.92 px apart for bars 20.5 and 8.84 px wide
-/// (docs/render.md "Bar width and category gap").
+/// (docs/dev/render.md "Bar width and category gap").
 const CLUSTER_GAP: f32 = 0.1;
 
 /// One bar's width and the distance from one bar to the next when `m` series share a category's
@@ -740,7 +740,7 @@ fn left_out(items: &[(String, Rgb)], first: usize, count: usize) -> Vec<&(String
 /// The gradient bar of a chart's gradient legend: its width and height (BIcraft's choice for the
 /// classic look, not measured).
 const GRADIENT_BAR: (f32, f32) = (48.0, 8.0);
-/// Under the Fluent 2 base theme, as Power BI Desktop 2.161.732.0 drew it (docs/render.md "Third
+/// Under the Fluent 2 base theme, as Power BI Desktop 2.161.732.0 drew it (docs/dev/render.md "Third
 /// reading"): a 72 x 18 px bar 3 px from each value, the values 12 px.
 const FLUENT2_GRADIENT_BAR: (f32, f32) = (72.0, 18.0);
 const FLUENT2_GRADIENT_GAP: f32 = 3.0;
@@ -819,7 +819,7 @@ pub(crate) fn gradient_legend(
 /// edge (right), and the space added to a line between two items: Power BI Desktop 2.161.732.0
 /// drew 12 px items 24 px apart and 14 px ones 26 px apart, the plot 10.3 px after a left
 /// legend's widest label and a right legend's widest label 10.7 px before the edge
-/// (docs/render.md "Donut total and legends").
+/// (docs/dev/render.md "Donut total and legends").
 const COLUMN_LEGEND_GAP: f32 = 10.5;
 const COLUMN_LEGEND_LEAD: f32 = 8.0;
 
@@ -2347,7 +2347,10 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
                     bands.shown(),
                     bands.step,
                     ccolor,
-                    &|i| l + bands.mid(i),
+                    &|i| {
+                        let name = cd.cats.get(i).map_or("", String::as_str);
+                        cl.apart(ctx, i, name, l + bands.mid(i), b.w)
+                    },
                     bb,
                 );
             }
@@ -2987,7 +2990,7 @@ fn lines_in(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o: Lin
     let (lt, lb) = if legend { legend_room(ctx, f) } else { (0.0, 0.0) };
     // A combo highlighted by another visual draws its lines through the highlighted values only,
     // on an axis of those values, passing over the blank ones; the full lines are not drawn
-    // (Power BI Desktop 2.161.851.0, 2026-12-18, docs/render.md "Highlights in ribbon charts,
+    // (Power BI Desktop 2.161.851.0, 2026-12-18, docs/dev/render.md "Highlights in ribbon charts,
     // combo lines and pies").
     let mut joined = vec![false; cd.series.len()];
     if o.combo {
@@ -3245,7 +3248,12 @@ fn lines_in(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o: Lin
     let ytitle = axis_title(&f.y, &yfb);
     let x_th = if ctitle.is_empty() { 0.0 } else { px * 1.5 };
     let y_tw = if ytitle.is_empty() { 0.0 } else { px * 1.5 };
-    let lpx = px;
+    // each series' labels at the size it is given
+    let lpx_of = |j: usize| styles.get(j).and_then(|s| s.px).unwrap_or(px);
+    let lpx = (0..styles.len())
+        .filter(|j| styles.get(*j).is_some_and(|s| s.show))
+        .map(lpx_of)
+        .fold(px, f32::max);
     let lh = line_h(lpx);
     let t0 = lt
         + if f.y.show { line_h(vpx) / 2.0 + 2.5 } else { 4.0 }
@@ -3321,7 +3329,7 @@ fn lines_in(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o: Lin
             } - if end_left { 0.0 } else { end_w };
         // the categories from the reader's first one (#35); lines and areas scroll past the
         // least category width as columns do (Power BI Desktop 2.161.851.0: a 300 px line chart
-        // of 100 to 1,000 text categories showed 10 or 11 and a scroll bar, docs/render.md
+        // of 100 to 1,000 text categories showed 10 or 11 and a scroll bar, docs/dev/render.md
         // "Categories past the plot's width")
         bands = match &ta {
             Some(_) if cont => Bands::new(n, 1.0, ip, 0.0),
@@ -3497,6 +3505,8 @@ fn lines_in(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o: Lin
                     part,
                 );
                 if let Some(st) = styles.get(*j).filter(|s| s.show) {
+                    let lpx = lpx_of(*j);
+                    let lh = line_h(lpx);
                     let t = axes::label_text(x, &se.cf(i), st, unit_l, ctx);
                     let (top_y, base_y) = (ya.min(yb), ya.max(yb));
                     let pos = st.pos.unwrap_or(if o.stacked {
@@ -3522,10 +3532,10 @@ fn lines_in(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o: Lin
                         continue;
                     }
                     let ly = match pos {
-                        LabelPos::OutsideEnd => top_y - 9.0,
+                        LabelPos::OutsideEnd => top_y - 9.0 - (lpx - px) / 2.0,
                         LabelPos::InsideEnd => top_y + lh / 2.0 + 5.4,
                         LabelPos::InsideCenter => (top_y + base_y) / 2.0,
-                        LabelPos::InsideBase => base_y - 12.5,
+                        LabelPos::InsideBase => base_y - 12.5 - (lpx - px) / 2.0,
                     };
                     let color = if let Some(c) = se.lpts.get(i).copied().flatten() {
                         c
@@ -3702,7 +3712,7 @@ fn lines_in(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o: Lin
                                 poly_pts.push((first.0, base_y));
                             }
                             // a lone area: Desktop 2.161.732.0 fills it at 40 % under Fluent 2,
-                            // as it fills stacked areas (docs/render.md *Fluent 2 details*)
+                            // as it fills stacked areas (docs/dev/render.md *Fluent 2 details*)
                             let a = if fluent2_bars(ctx) { 0.4 } else { 0.3 };
                             cv.polygon(&poly_pts, se.color, a);
                         }
@@ -3779,14 +3789,17 @@ fn lines_in(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o: Lin
             if pass == 1
                 && let Some(st) = styles.get(*j).filter(|s| s.show)
                 && !o.stacked
-                && band > lpx * 2.0
+                && band > lpx_of(*j) * 2.0
             {
+                // a point's label keeps its distance whatever its size
+                let lpx = lpx_of(*j);
+                let (lh, off) = (line_h(lpx), 9.0 + (lpx - px) / 2.0);
                 let unit = if dual { unit_r } else { unit_l };
                 for i in shown.clone() {
                     if let Some(x) = se.vals.get(i).copied().flatten() {
                         labels.push(Label {
                             x: xi(i),
-                            y: y(x) - 9.0 - ls.marker.unwrap_or(0.0) * 0.5,
+                            y: y(x) - off - ls.marker.unwrap_or(0.0) * 0.5,
                             text: axes::label_text(x, &se.cf(i), st, unit, ctx),
                             color: se
                                 .lpts
@@ -3800,7 +3813,7 @@ fn lines_in(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o: Lin
                             px: lpx,
                             // under its point when another label is above it (a combo's columns
                             // are there)
-                            other: Some(y(x) + 9.0 + ls.marker.unwrap_or(0.0) * 0.5)
+                            other: Some(y(x) + off + ls.marker.unwrap_or(0.0) * 0.5)
                                 .filter(|y| col_s.is_empty() && y + lh / 2.0 <= bb),
                         });
                     }
@@ -3906,7 +3919,10 @@ fn lines_in(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o: Lin
                 shown,
                 band,
                 f.x.color.unwrap_or(ctx.muted),
-                &xi,
+                &|i| {
+                    let name = cd.cats.get(i).map_or("", String::as_str);
+                    cl.apart(ctx, i, name, xi(i), b.w)
+                },
                 bb,
             );
         }
@@ -3948,7 +3964,7 @@ fn lines_in(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o: Lin
 
 /// Breakdown items a waterfall shows for each category before it sums the rest into one "Other"
 /// step when `breakdown.maxBreakdowns` is not set: the five largest, as Desktop 2.161.732.0 drew
-/// them (docs/render.md, *Third reading*).
+/// them (docs/dev/render.md, *Third reading*).
 const WATERFALL_BREAKDOWNS: usize = 5;
 /// Most distinct breakdown items read per category (the rest join "Other").
 const MAX_BREAKDOWN_ITEMS: usize = 1000;
@@ -4210,7 +4226,7 @@ const PLOT_BOX: f32 = 0.23;
 /// How far right of its bar's centre a waterfall's first 35° label keeps the plot box's left
 /// edge (page px): Desktop 2.161.732.0 cut "Central metropolitan area" so that its run across
 /// (its width times cos 35°) stayed within its bar's centre less 9.06 px (16.0 to 16.2 px past
-/// its text's anchor, on 20 cut labels of waterfalls 480 to 720 px wide; docs/render.md
+/// its text's anchor, on 20 cut labels of waterfalls 480 to 720 px wide; docs/dev/render.md
 /// "Waterfall breakdown labels").
 const TURN_KEEP: f32 = 9.06;
 /// Where a waterfall's plot starts when its first 35° label does not fit, from the plot box's
@@ -4335,20 +4351,26 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
         }
         None => (0, steps.len(), None),
     };
+    // the steps' own colours, else the theme's
+    let own = |k: &str| Rgb::from_value(crate::data::get(crate::data::get(&f.raw, "waterfall"), k));
+    let up = own("increase_color").unwrap_or_else(|| ctx.good());
+    let down = own("decrease_color").unwrap_or_else(|| ctx.bad(BAD));
+    let whole = own("total_color").unwrap_or_else(|| ctx.color(0));
+    let rest = own("other_color").unwrap_or(WATERFALL_OTHER);
     // Desktop's waterfall legend: increase, decrease, total
     let legend = (f.legend_show != Some(false)).then(|| {
         let mut items = vec![
-            (ctx.t("increase", "Increase"), ctx.good()),
-            (ctx.t("decrease", "Decrease"), ctx.bad(BAD)),
-            (ctx.t("total", "Total"), ctx.color(0)),
+            (ctx.t("increase", "Increase"), up),
+            (ctx.t("decrease", "Decrease"), down),
+            (ctx.t("total", "Total"), whole),
         ];
         // a breakdown's legend also lists Other, with or without an Other step
         if broken {
-            items.push((ctx.t("other", "Other"), WATERFALL_OTHER));
+            items.push((ctx.t("other", "Other"), rest));
         }
         items
     });
-    let four = [ctx.good(), ctx.bad(BAD), ctx.color(0), WATERFALL_OTHER];
+    let four = [up, down, whole, rest];
     tell_apart(four, Kind::Fill);
     if let Some(items) = &legend
         && side_legend(cv, ctx, f, items, "", b, false, |cv, b, f| {
@@ -4523,10 +4545,10 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
         let (ya, yb) = (clip(y(*a)), clip(y(*e)));
         let total = *kind == WaterfallStep::Total;
         let c = match kind {
-            WaterfallStep::Total | WaterfallStep::Column => ctx.color(0),
-            WaterfallStep::Other => WATERFALL_OTHER,
-            WaterfallStep::Change if *x >= 0.0 => ctx.good(),
-            WaterfallStep::Change => ctx.bad(BAD),
+            WaterfallStep::Total | WaterfallStep::Column => whole,
+            WaterfallStep::Other => rest,
+            WaterfallStep::Change if *x >= 0.0 => up,
+            WaterfallStep::Change => down,
         };
         let x0 = l + bands.x(i);
         let (top, hh) = (ya.min(yb), (ya - yb).abs().max(0.5));
@@ -4644,7 +4666,10 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
             );
         } else {
             // each category's label centred under its steps
-            let mid = |g: usize| groups.get(g).map_or(0.0, |g| l + centre(&bands, g));
+            let mid = |g: usize| {
+                let x = groups.get(g).map_or(0.0, |g| l + centre(&bands, g));
+                cl.apart(ctx, g, names.get(g).map_or("", String::as_str), x, b.w)
+            };
             axes::draw_cat_labels(
                 cv,
                 ctx,
@@ -4853,7 +4878,8 @@ pub fn scatter_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
             cv.line(l, yf(*t), r, yf(*t), gc, gw, gd);
         }
         if let Some(s) = tly.get(k) {
-            tx(cv, ctx, l - ypx * 0.4, yf(*t), s, ypx, ctx.muted, Anchor::End);
+            let c = f.y.color.unwrap_or(ctx.muted);
+            tx(cv, ctx, l - ypx * 0.4, yf(*t), s, ypx, c, Anchor::End);
         }
     }
     let widest = tkx
@@ -4881,7 +4907,7 @@ pub fn scatter_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
                 bb + xpx * 0.85,
                 &fx(*t),
                 xpx,
-                ctx.muted,
+                f.x.color.unwrap_or(ctx.muted),
                 Anchor::Middle,
             );
         }
@@ -5013,8 +5039,13 @@ pub fn scatter_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
                     })
                     .collect()
             });
+            // (its records are those of its height, when that is a measure)
+            let measure = cols
+                .get(yi)
+                .is_some_and(|c| matches!(c.kind.as_str(), "measure" | "aggregation"))
+                .then_some(yi);
             let shape = crate::hits::HitShape::Circle { cx, cy, r: rad };
-            cv.hit(ctx.ix.hit(shape, ctx.ix.select(&pt), tip));
+            cv.hit(ctx.ix.hit(shape, ctx.ix.select_value(&pt, measure), tip));
         }
     }
     // the category labels over the dots, none over another nor out of the plot: right of its dot,

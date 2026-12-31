@@ -573,6 +573,8 @@ fn a_ranking_tells_ties_blanks_and_moves() {
     let first = texts(&low).into_iter().find(|x| ["Kyoto", "Gand"].contains(x));
     assert_eq!(first, Some("Gand"));
     assert!(texts(&low).iter().any(|x| x.starts_with('+')));
+    // the last column's title is whole while the names leave it the room
+    text(&low, "Écart avec le premier");
 }
 
 #[test]

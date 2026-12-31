@@ -98,7 +98,7 @@ sent history or a log. Learn's kinds:
 | `anonymous` | nothing |
 | `basic` (`user`, `password`) | `Authorization: Basic …` |
 | `key` (`key`, `header?`) | Web API: the key as the query parameter named by `Web.Contents`'s `ApiKeyName`, or in the header `header` |
-| `bearer` / `organizational` (`token`) | `Authorization: Bearer <token>` (an access token obtained elsewhere; or sign in with `source.sign_in`, [sign-in.md](../sign-in.md)) |
+| `bearer` / `organizational` (`token`) | `Authorization: Bearer <token>` (an access token obtained elsewhere; or sign in with `source.sign_in`, [sign-in.md](../dev/sign-in.md)) |
 
 `windows` is refused. As Learn describes the level a credential applies to, the URL given is a
 prefix: a request uses the credential of the longest stored prefix that covers its URL (same

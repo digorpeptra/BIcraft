@@ -1,4 +1,4 @@
-//! `visual.analyze`: analyze a data point of a visual (docs/analyze-point.md). Two analyses,
+//! `visual.analyze`: analyze a data point of a visual (docs/dev/analyze-point.md). Two analyses,
 //! both BIcraft's own method, never presented as Power BI's result:
 //!
 //! - **change** (a point on a date or number axis): the point is compared with the previous
@@ -711,6 +711,13 @@ impl Ctx<'_> {
     }
 }
 
+/// How the score `a` compares with `b`: two fields that explain as much, but for the last digits that the order of a sum leaves
+/// (a source adds its numbers in an order of its own), come by their names.
+fn better(a: f64, b: f64) -> Ordering {
+    let place = |x: f64| (x * 1e9).round() + 0.0;
+    place(a).total_cmp(&place(b))
+}
+
 /// `visual.analyze`; see the module docs.
 pub(crate) fn visual_analyze(s: &Session, p: &Value) -> Result<Value, String> {
     allow(
@@ -871,7 +878,7 @@ pub(crate) fn visual_analyze(s: &Session, p: &Value) -> Result<Value, String> {
     if pairs {
         // the pairs of the best columns scored as categories
         let mut best: Vec<&Scored> = scored.iter().filter(|x| x.pairable.is_some()).collect();
-        best.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.field.cmp(&b.field)));
+        best.sort_by(|a, b| better(b.score, a.score).then_with(|| a.field.cmp(&b.field)));
         let cols: Vec<FieldRef> = best
             .iter()
             .take(PAIR_FIELDS)
@@ -885,7 +892,7 @@ pub(crate) fn visual_analyze(s: &Session, p: &Value) -> Result<Value, String> {
         }
         run(&list, &mut scored, &mut skipped, &mut considered);
     }
-    scored.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.field.cmp(&b.field)));
+    scored.sort_by(|a, b| better(b.score, a.score).then_with(|| a.field.cmp(&b.field)));
     let found = scored.len();
     let list: Vec<Value> = scored
         .into_iter()
@@ -944,7 +951,7 @@ fn opt_num(p: &Value, key: &str) -> Result<Option<f64>, String> {
 }
 
 /// `visual.add_analysis`: runs [`visual_analyze`] and adds the explanation ranked `rank` to the
-/// page as a new visual, in one edit (docs/analyze-point.md "Add the explanation as a visual").
+/// page as a new visual, in one edit (docs/dev/analyze-point.md "Add the explanation as a visual").
 /// BIcraft's own choice of chart: a change shows the field's members at the previous point and
 /// at the point (clustered columns, the axis as the legend, filtered to the two points); a
 /// distribution shows the field's share under every point (100% stacked columns, the field as
@@ -1178,7 +1185,7 @@ enum Compare {
 }
 
 /// `visual.explain_anomaly`: why a point the line chart's anomaly detection flags differs from
-/// what was expected (docs/analyze-point.md "Explain an anomaly"). BIcraft's own method: with
+/// what was expected (docs/dev/analyze-point.md "Explain an anomaly"). BIcraft's own method: with
 /// `compare: "expected"` (the default), each candidate field's members are run through the same
 /// detection as the line ([`bicraft_render::anomaly::detect`]), and the field is scored as a
 /// change is, with the member's expected value in place of the previous point's; with `compare:
@@ -1426,7 +1433,7 @@ pub(crate) fn visual_explain_anomaly(s: &Session, p: &Value) -> Result<Value, St
             Err(reason) => skipped.push(json!({"field": name, "reason": reason})),
         }
     }
-    scored.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.field.cmp(&b.field)));
+    scored.sort_by(|a, b| better(b.score, a.score).then_with(|| a.field.cmp(&b.field)));
     let found = scored.len();
     let list: Vec<Value> = scored
         .into_iter()
@@ -1585,4 +1592,19 @@ fn score_distribution(
 /// A score or a share to 4 decimals.
 fn round(x: f64) -> f64 {
     (x * 10_000.0).round() / 10_000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The last digits of a sum are those of the order its numbers were added in, which nobody chose.
+    #[test]
+    fn fields_that_explain_as_much_come_by_name() {
+        let (one, other) = (0.1 + 0.2 + 0.3, 0.3 + 0.2 + 0.1);
+        assert!(one != other);
+        assert_eq!(better(one, other), Ordering::Equal);
+        assert_eq!(better(one + 0.0001, other), Ordering::Greater);
+        assert_eq!(better(-0.0, 0.0), Ordering::Equal);
+    }
 }

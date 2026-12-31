@@ -11,7 +11,7 @@ import { LEGACY_PALETTE, Look, bold, color, dim, minimal, mix, onColor, part, pu
 import { inked } from "./runtime/contrast";
 import { shift } from "./runtime/direction";
 import { aside, sideHolds, sideLeft, sideTitle, sideWidth, settleSide, sideRoom } from "./runtime/side_legend";
-import { Cut, MAX_ROWS, cut, nothing } from "./runtime/cuts";
+import { Cut, MAX_ROWS, cut, nothing, sums } from "./runtime/cuts";
 import { cultureOf, word } from "./runtime/strings";
 
 /** Most years drawn (the latest ones), as cells and as stripes. */
@@ -73,7 +73,7 @@ function yearLabel(y: number, fm: number, lang: string): string {
     return fm > 1 ? word(lang, "FY{0}", y) : String(y);
 }
 
-function dayOf(v: any): number | null {
+export function dayOf(v: any): number | null {
     let ms: number | null = null;
     if (typeof v === "string") {
         ms = parseIso(v);
@@ -670,6 +670,7 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     const partOf = new Map<number, number>();
     const rows = rowsOf(input, MAX_ROWS);
     let maxDay = -Infinity;
+    let several = false;
     for (let i = 0; i < rows.length; i++) {
         const z = dayOf(rows[i][0]);
         const v = cellNum(rows[i][1]);
@@ -679,6 +680,7 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
         const d = days.get(z);
         if (d) {
             d[0] += v;
+            several = true;
             // a sum of several rows has no format of its own
             own.set(z, null);
         } else {
@@ -693,6 +695,7 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
         maxDay = Math.max(maxDay, z);
     }
     const parts = highlighted(input) ? partOf : null;
+    sums(cuts, input, several);
     if (days.size === 0) {
         nothing(cuts, false);
         return out;

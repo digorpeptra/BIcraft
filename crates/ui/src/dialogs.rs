@@ -1,4 +1,4 @@
-//! The shell's file dialogs as the window waits on them (docs/desktop.md, "Dialogs"): a dialog
+//! The shell's file dialogs as the window waits on them (docs/dev/desktop.md, "Dialogs"): a dialog
 //! answers in a slot ([`crate::shell::Slot`]), at once or on a later frame, so no dialog's modal
 //! loop runs inside the window's event handler (on macOS that loop re-entered winit and aborted
 //! the app, public issue #29). One dialog at a time: a second ask while one is up starts nothing.
@@ -105,6 +105,16 @@ fn get_path(a: &Answer) -> Option<&PathSlot> {
     }
 }
 
+/// The path chosen with the type of the name proposed when none was typed: a dialog that shows PBIX and `Sales` makes
+/// `Sales.pbix`. Not over a file of that name, which the dialog did not ask about.
+fn with_type(p: PathBuf, proposed: &str) -> PathBuf {
+    let ext = std::path::Path::new(proposed).extension();
+    match (p.extension(), ext) {
+        (None, Some(e)) => Some(p.with_extension(e)).filter(|t| !t.exists()).unwrap_or(p),
+        _ => p,
+    }
+}
+
 impl App {
     /// Whether a shell dialog is up: the window keeps drawing, and no other dialog starts.
     pub fn dialog_open(&self) -> bool {
@@ -151,10 +161,10 @@ impl App {
     /// started when `go`, its file on the frame it is chosen.
     pub fn pick_save_at(&self, key: Id, go: bool, title: &str, name: &str, exts: &[&str]) -> Option<PathBuf> {
         let pick = self.shell.pick_save.as_ref()?;
-        ask(self, key, go, path, get_path, |s| {
+        let picked = ask(self, key, go, path, get_path, |s| {
             pick(self.lang, title, name, exts, s)
-        })
-        .flatten()
+        });
+        picked.flatten().map(|p| with_type(p, name))
     }
 
     /// The folder dialog under `key`: started when `go`, its folder on the frame it is picked.

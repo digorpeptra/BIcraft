@@ -29,22 +29,22 @@ cargo test -p bicraft-dax some_test_name     # one test
 ```bash
 cargo xtask ci        # fmt --check, layers, docs, temp-dirs, assets, lang, profiles, clippy -D warnings, tests, doctests, wasm check
 cargo xtask ci lint   # one group: lint, test or webui (the GitHub jobs run them side by side)
-cargo xtask heavy     # the nightly path: heavy tests and long fuzz loops (docs/ci.md)
+cargo xtask heavy     # the nightly path: heavy tests and long fuzz loops (docs/dev/ci.md)
 cargo xtask layers    # the layering check alone
 cargo xtask temp-dirs # tests take their temporary folders from testsupport/tempdir.rs, which removes them
 cargo xtask docs      # no Desktop timing in committed Markdown; licenses/ up to date
 cargo xtask lang      # the interface's phrases in crates/ui/lang/ (after changing one); --check in the gate
 cargo xtask assets    # every file under assets/, the bundled fonts and the UI's icons in ATTRIBUTION.md; no stray script
 cargo xtask deny      # cargo deny check (deny.toml): licences, sources, advisories; skipped if not installed
-cargo xtask bench     # performance benchmarks (docs/benchmarks.md); not part of the gate
+cargo xtask bench     # performance benchmarks (docs/dev/benches.md); not part of the gate
 ```
 
-A change is done when `cargo xtask ci` passes on **both** Windows and Linux. GitHub Actions runs
-the same gate on `windows-latest` and `ubuntu-latest` in parallel jobs, and it also builds and
-tests on the MSRV (`.github/workflows/ci.yml`); `.github/workflows/nightly.yml` runs the heavy
+A change is done when `cargo xtask ci` passes on **both** Windows and Linux. On a pull
+request GitHub Actions runs the gate on `ubuntu-latest`; `windows-latest`, macOS and the MSRV run
+before each version (`.github/workflows/ci.yml`); `.github/workflows/nightly.yml` runs the heavy
 path. Install [cargo-nextest](https://nexte.st) for a much faster test step (`cargo install
 cargo-nextest --version 0.9.150 --locked`); without it the gate falls back to `cargo test`.
-[docs/ci.md](docs/ci.md) explains the jobs, the caches, the build profiles and the nightly path.
+[docs/dev/ci.md](docs/dev/ci.md) explains the jobs, the caches, the build profiles and the nightly path.
 
 Dependencies are checked by [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) (`deny.toml`:
 permissive licences only, crates.io only, RustSec advisories, duplicate major versions as
@@ -53,10 +53,21 @@ warnings); CI runs it in its own job, and `cargo xtask deny` runs it locally onc
 requests weekly for crates and GitHub Actions; actions are pinned by commit SHA with the tag in a
 comment.
 
+## Issues and pull requests
+
+- **Say that you take it.** A comment such as "Working on this" on the issue reserves it for 24 hours; a draft pull request that names
+  it (`Fixes #N`) reserves it as long as it is open. Look for one before you start, so that two people do not build the same thing.
+  For an idea of [docs/own-ideas.md](docs/own-ideas.md) or a row of [docs/gaps.md](docs/gaps.md), open an issue first.
+- **Follow it.** One comment on your pull request says where it stands: received, being read, being tested, accepted and for which version,
+  shipped. The checks of a first contribution start once a maintainer has read it. They run on Linux;
+  the maintainers run Windows and macOS before the version that holds your change.
+- **You stay its author.** A pull request accepted is merged with your commits, and named in the [changelog](CHANGELOG.md). The maintainers
+  may add what the project needs beside it, such as the translations.
+
 ## Translations
 
 The interface's languages are files under `crates/ui/lang/`, edited on GitHub without building
-anything: [docs/translating.md](docs/translating.md) says how, and how a file becomes reviewed by a
+anything: [docs/dev/translating.md](docs/dev/translating.md) says how, and how a file becomes reviewed by a
 native speaker. In the code a phrase is written whole, in English and French, with `l.t`, `tr!` or
 `trn!`; run `cargo xtask lang` afterwards and commit the files it changes.
 
@@ -85,14 +96,14 @@ Every input file is treated as hostile.
 - Index with `get()`. Use checked arithmetic. Cap every allocation sized from input, and bound
   every recursion.
 - Every crash fix lands with a regression test.
-- Readers are fuzzed in two layers ([docs/fuzzing.md](docs/fuzzing.md)): stable-Rust smoke
+- Readers are fuzzed in two layers ([docs/dev/fuzzing.md](docs/dev/fuzzing.md)): stable-Rust smoke
   tests (`crates/<crate>/tests/fuzz_smoke.rs`) run with every `cargo test`, and cargo-fuzz
   targets under `fuzz/` run on demand (nightly, Linux). A new reader gets both.
 
 ## Test data
 
 - **Committed fixtures are files we generate ourselves**, with our own code or with the
-  maintainers' scripts ([docs/interoperability.md](docs/interoperability.md#black-box-testing)).
+  maintainers' scripts ([docs/dev/interoperability.md](docs/dev/interoperability.md#black-box-testing)).
   Do not commit Microsoft assets, or `.pbix` / `.pbit` / `.abf` files authored by anyone else.
 - **Real Power BI files stay local.** Keep them outside the repository and point the tests at
   them with the `BICRAFT_TESTDATA` environment variable. Tests that need them print a note and
@@ -108,7 +119,7 @@ Every input file is treated as hostile.
 
 BIcraft implements file formats for interoperability. The rules, in brief (details in
 [AGENTS.md](AGENTS.md#1-sources-and-provenance-absolute) and
-[docs/interoperability.md](docs/interoperability.md)):
+[docs/dev/interoperability.md](docs/dev/interoperability.md)):
 
 - Use public specifications and documentation (`[MS-XLDM]`, the PBIR/PBIP JSON schemas, the
   TMDL and TMSL docs), open-source code under its licence, and black-box tests against Power BI

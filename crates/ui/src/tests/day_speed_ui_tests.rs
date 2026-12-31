@@ -1,5 +1,5 @@
 //! What a user waits for in a day's work and [`super::speed_ui_tests`] does not time
-//! (docs/ui-perf.md): opening each built-in template, a report of twenty visuals opened and its
+//! (docs/dev/ui-perf.md): opening each built-in template, a report of twenty visuals opened and its
 //! pages turned, a visual of a full page dragged and the move undone, a large table turned by the
 //! wheel notch by notch, and the searches of the fields and of the commands, letter by letter.
 //!

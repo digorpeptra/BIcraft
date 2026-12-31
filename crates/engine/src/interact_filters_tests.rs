@@ -264,3 +264,101 @@ fn a_reader_filter_is_not_saved() {
     assert_eq!(total(&again, &card), all);
     assert_eq!(page_card(&again)["type"], json!("none"));
 }
+
+/// What a figure would be once a reader had made their choices, asked before they are made: the very figure the
+/// page then shows, of a card and of a measure written in a text; nothing changes meanwhile, and what the
+/// author locked or hid is refused there too.
+#[test]
+fn a_figure_is_read_under_choices_not_made_yet() {
+    let (mut s, page, chart, card) = session();
+    let r = run(
+        &mut s,
+        "visual.add",
+        json!({"page": page, "visual_type": "slicer", "x": 700, "y": 20, "width": 200, "height": 120,
+               "fields": [{"role": "Values", "field": "Sales[Category]"}]}),
+    );
+    let slicer = r["visual"].as_str().unwrap().to_string();
+    let r = run(
+        &mut s,
+        "visual.add",
+        json!({"page": page, "visual_type": "textbox", "x": 20, "y": 300, "width": 300, "height": 80, "fields": []}),
+    );
+    let text = r["visual"].as_str().unwrap().to_string();
+    run(
+        &mut s,
+        "textbox.set",
+        json!({"page": page, "visual": text, "paragraphs": [{"runs": [{"value": "[Total]"}]}]}),
+    );
+    let set =
+        |values: &[&str]| json!({"action": "slicer_set", "page": page, "visual": slicer, "values": values});
+    let filter = json!({"action": "filter", "page": page, "field": "Sales[Category]", "not_in": ["Wheels"]});
+    let written = |v: &Value| v["text"]["paragraphs"][0]["runs"][0].clone();
+    let before = (visual(&s, &card)["data"].clone(), written(&visual(&s, &text)));
+    for after in [
+        json!([set(&["Toys", "Bikes"])]),
+        json!([filter]),
+        json!([filter, set(&["Bikes"])]),
+        json!([]),
+    ] {
+        let mut ask = |visual: &str, how: Value| {
+            let mut p = json!({"action": "rows", "page": page, "visual": visual, "after": after});
+            p.as_object_mut()
+                .unwrap()
+                .extend(how.as_object().unwrap().clone());
+            run(&mut s, "view.interact", p)
+        };
+        let figure = ask(&card, json!({}));
+        assert_eq!(figure["changed"], json!(false));
+        let said = ask(&text, json!({"bound": true}));
+        // (nothing of it is on the page yet)
+        assert_eq!(
+            (visual(&s, &card)["data"].clone(), written(&visual(&s, &text))),
+            before
+        );
+        for a in after.as_array().unwrap() {
+            run(&mut s, "view.interact", a.clone());
+        }
+        assert_eq!(
+            figure["rows"]["data"]["rows"],
+            visual(&s, &card)["data"]["rows"],
+            "{after}"
+        );
+        assert_eq!(
+            written(&said["rows"]["bound"]),
+            written(&visual(&s, &text)),
+            "{after}"
+        );
+        run(&mut s, "view.interact", json!({"action": "reset"}));
+    }
+    // the rules of a choice made: a locked card, a hidden one, and nothing but slicers and filters
+    for refused in [
+        json!({"action": "filter", "field": "Sales[Amount]", "op": ">", "value": 50}),
+        json!({"action": "filter", "page": page, "visual": chart, "field": "[Total]", "op": ">", "value": 50}),
+        json!({"action": "view_as", "roles": []}),
+        json!({"action": "rows", "page": page, "visual": card, "after": []}),
+        json!(3),
+    ] {
+        let p = json!({"action": "rows", "page": page, "visual": card, "after": [refused]});
+        assert!(s.execute("view.interact", &p).is_err(), "{refused}");
+    }
+}
+
+/// A point selected in a chart goes on filtering the page after a filter took its category away: the chart says
+/// that its point is gone, since none of its marks can (gap G618).
+#[test]
+fn a_selected_point_that_a_filter_takes_away_is_said() {
+    let (mut s, page, chart, _) = session();
+    let select =
+        json!({"action": "select", "page": page, "visual": chart, "point": [{"c": 0, "v": "Wheels"}]});
+    run(&mut s, "view.interact", select);
+    let gone = |s: &Session| visual(s, &chart)["interaction"]["selected"]["gone"].clone();
+    assert_eq!(gone(&s), json!(null), "it is on the chart");
+    let filter = |s: &mut Session, only: &str| {
+        let p = json!({"action": "filter", "page": page, "field": "Sales[Category]", "in": [only]});
+        run(s, "view.interact", p);
+    };
+    filter(&mut s, "Bikes");
+    assert_eq!(gone(&s), json!(true));
+    filter(&mut s, "Wheels");
+    assert_eq!(gone(&s), json!(null), "back with its category");
+}

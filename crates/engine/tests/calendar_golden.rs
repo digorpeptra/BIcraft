@@ -1,4 +1,4 @@
-//! Differential test of BIcraft's calendar math (ROADMAP M11.9, docs/method.md decision 3).
+//! Differential test of BIcraft's calendar math (ROADMAP M11.9, docs/dev/method.md decision 3).
 //!
 //! A generated corpus of dates (leap years, the 1899-12-30 serial epoch and the days around it,
 //! month ends, ISO week edges, negative serials, years 100 and 9999 and beyond, fractions of a

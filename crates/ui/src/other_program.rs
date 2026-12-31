@@ -1,4 +1,4 @@
-//! The open file changed by another program (docs/several-programs.md): what the window says once the
+//! The open file changed by another program (docs/dev/several-programs.md): what the window says once the
 //! changes came in beside the unsaved edits, and the dialog that asks when they could not, or when a save
 //! is refused because of them. Its buttons run `file.take_changes` and `file.save`, and open Save As.
 //!
@@ -34,6 +34,9 @@ pub struct Ask {
 /// How the engine's refusal of a save over a changed file begins after the file's name, and the server's.
 pub const CHANGED: &str = "changed on the disk since it was opened";
 pub const CONFLICT: &str = "file conflict: ";
+
+/// How the engine's reason begins when both sides changed the same thing: one can be chosen.
+const BOTH: &str = "both changed the ";
 
 /// The question a failed `file.save` leads to, if it is one of a changed file.
 pub fn refused(error: &str) -> Option<Ask> {
@@ -112,6 +115,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let path = app.source_path();
     let name = path.rsplit(['/', '\\']).next().unwrap_or_default().to_string();
     let (mut primary, mut save_as, mut over) = (false, false, false);
+    // whose version of what both changed stays
+    let mut keep = None;
     let mut later = crate::keyboard::escape(ctx);
     egui::Window::new(l.t(
         "The file was changed by another program",
@@ -144,6 +149,21 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         "Elles ne peuvent pas être réunies, pour cette raison :",
                     ));
                     ui.label(RichText::new(clip(&crate::engine_words::said(l, reason(why)), 600)).color(t.text_dim));
+                    if reason(why).starts_with(BOTH) {
+                        ui.add_space(6.0);
+                        ui.label(l.t("Of what both changed, whose version stays?", "De ce que les deux ont modifié, quelle version reste ?"));
+                        ui.horizontal_wrapped(|ui| {
+                            let mine = ui.button(l.t("Keep mine", "Garder les miennes")).on_hover_text(l.t(
+                                "Bring in its other changes, and keep your version of what both changed",
+                                "Intégrer ses autres modifications et garder votre version de ce que les deux ont modifié",
+                            ));
+                            let theirs = ui.button(l.t("Take theirs", "Prendre les siennes")).on_hover_text(l.t(
+                                "Bring in all its changes, and lose your version of what both changed",
+                                "Intégrer toutes ses modifications et perdre votre version de ce que les deux ont modifié",
+                            ));
+                            keep = mine.clicked().then_some("mine").or(theirs.clicked().then_some("theirs"));
+                        });
+                    }
                 }
             }
         });
@@ -176,7 +196,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         later |= footer.cancel.clicked();
     });
     save_as |= primary && ask.clash.is_some();
-    if save_as {
+    if let Some(keep) = keep {
+        let call = Call {
+            id: "file.take_changes",
+            params: json!({"keep": keep}),
+        };
+        app.run(call, Then::Outside { over: ask.over });
+    } else if save_as {
         let mut b = Backstage::new(Page::Export);
         b.task = Task::SaveAs;
         app.backstage = Some(b);

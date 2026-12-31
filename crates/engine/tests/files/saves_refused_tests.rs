@@ -234,6 +234,12 @@ fn saved(path: &Path, bytes: &[u8], name: &str, edit: fn(&mut Session)) -> Sessi
         serde_json::to_value(&edited).unwrap(),
         serde_json::to_value(&back.model).unwrap(),
     );
+    // (what the save adds: which tables' rows are older than the model, for who opens the file, G978)
+    for t in b["tables"].as_array_mut().into_iter().flatten() {
+        if let Some(l) = t["annotations"].as_array_mut() {
+            l.retain(|x| x["name"] != "BIcraft_RowsReadBy");
+        }
+    }
     sorted(&mut a);
     sorted(&mut b);
     let mut differ = Vec::new();

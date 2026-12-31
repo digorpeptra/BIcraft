@@ -381,7 +381,7 @@ fn stored_data_of_a_pbix_and_a_pbip_cache() {
 }
 
 /// The query corpus of `tests/dax_queries` against the results Analysis Services gave
-/// (`expected.json`, recorded with the development oracles; see docs/dax-oracle.md).
+/// (`expected.json`, recorded with the development oracles; see docs/dev/dax-oracle.md).
 #[test]
 fn query_oracle_matches_the_engine() {
     let doc: Value = serde_json::from_str(include_str!("../dax_queries/expected.json")).unwrap();
@@ -1400,7 +1400,7 @@ fn a_raised_cancel_flag_stops_the_evaluation() {
 }
 
 /// Row-level security under View as against the engine (`tests/dax_rls`, Power BI Desktop
-/// 2.160.1151.0 connected with the role names, docs/dax-oracle.md "Row-level security"): the
+/// 2.160.1151.0 connected with the role names, docs/dev/dax-oracle.md "Row-level security"): the
 /// queries of each role (and of no role) give the engine's rows, or fail where it refuses.
 #[test]
 fn rls_oracle_matches_the_engine() {
@@ -1503,7 +1503,7 @@ fn rls_on_the_one_side_of_a_both_direction_security_filter_is_refused() {
 
 /// Several roles on `rls_sr.bim` (Region narrowed from Sales both ways), with values the engine
 /// returned for the same roles and queries (Power BI Desktop 2.160.1151.0, 2026-12-02,
-/// docs/dax-oracle.md "Row-level security"): the union lists Region's blank row only for a sale
+/// docs/dev/dax-oracle.md "Row-level security"): the union lists Region's blank row only for a sale
 /// whose key is blank, even when each role alone keeps it (same filter twice included), the
 /// one-to-one partner's unmatched row going with it; the unmatched sales still group and filter
 /// under blank; a `none` role chosen with another reads like a role without filters.
