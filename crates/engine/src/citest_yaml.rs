@@ -1,4 +1,4 @@
-//! The YAML reader of `bicraft.tests.yaml` (`project.test`, `docs/ci-tests.md`): YAML text to a
+//! The YAML reader of `bicraft.tests.yaml` (`project.test`, `docs/dev/ci-tests.md`): YAML text to a
 //! JSON value, over `yaml-rust2`'s event parser so that the tree is built here, under limits.
 //!
 //! Test files are input like any other, so the reader never trusts them:

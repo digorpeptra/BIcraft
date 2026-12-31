@@ -1,5 +1,4 @@
-//! Groupings of far more combinations than rows (`docs/storage-engine.md`, "Groupings by the
-//! combinations the rows hold").
+//! Groupings of far more combinations than rows (`docs/dev/engine.md`, "Combinations that rows hold").
 //! Role: group column row (fast-path)
 //!
 //! A grouped scan has a group for every combination its columns could make, numbered from their
@@ -12,7 +11,7 @@
 //!   make: known from its dictionary, without reading a row.
 //! - **The combinations of keys** that the rows of the scan hold are listed
 //!   ([`scan::Combined`]), and each row gets the number of its own. They follow the order of the
-//!   keys, and there are at most as many as rows.
+//!   first rows that hold them, and there are at most as many as rows.
 //!
 //! The groups hold the same rows either way, so every aggregation gives the same value.
 
@@ -122,15 +121,12 @@ impl Numbered {
         }))
     }
 
-    /// The first row of each group among those of `sel`, the rows they were numbered for, with the groups.
-    /// `None`: they number no rows, or a worker failed.
-    pub(super) fn first_of_each(&self, sel: &scan::Selection<'_>) -> Option<(Vec<u32>, Vec<u32>)> {
-        self.steps.last()?.1.first_rows(sel)
-    }
-
     /// The code of each column in group `g`, into `out`, for groups that are the combinations of the columns
     /// themselves ([`Numbered::of_rows`], [`Numbered::of_combinations`]).
     pub(super) fn codes_into(&self, g: usize, out: &mut [u32]) {
+        if let [(_, held)] = self.steps.as_slice() {
+            return held.codes_into(g, out);
+        }
         let (mut id, mut end) = (g, out.len());
         for (take, held) in self.steps.iter().rev() {
             let start = end.saturating_sub(*take);
@@ -258,21 +254,15 @@ impl Numbered {
         }
     }
 
-    /// The groups in the order of their first rows, among the `n` rows they number, those `p`
-    /// selects. `None`: they number no rows, or a worker failed.
-    pub(in crate::preview::general) fn first_rows(&self, n: usize, p: Option<&PredSet>) -> Option<Vec<u32>> {
-        let (_, held) = self.steps.last()?;
-        let all = PredSet::all(n);
-        let (rows, groups) = held.first_rows(&p.unwrap_or(&all).selection())?;
-        // (a group has one first row)
-        let mut at = vec![u32::MAX; n];
-        for (row, g) in rows.iter().zip(&groups) {
-            if let Some(slot) = at.get_mut(*row as usize) {
-                *slot = *g;
-            }
-        }
-        at.retain(|g| *g != u32::MAX);
-        Some(at)
+    /// The rows of each group, where they were counted as the groups were told apart.
+    pub(super) fn counts(&self) -> Option<&[u32]> {
+        self.steps.last().and_then(|(_, held)| held.counts())
+    }
+
+    /// Whether its groups are the combinations of the columns themselves, in their order.
+    fn of_columns(&self) -> bool {
+        let own = |(k, (at, held)): (usize, &(Vec<usize>, Option<Combined>))| held.is_none() && *at == [k];
+        self.holds_met() && self.takes.iter().enumerate().all(own)
     }
 
     /// Grouping columns.
@@ -316,6 +306,48 @@ pub(super) fn holds(groups: usize, bytes: usize) -> bool {
 }
 
 impl Engine<'_, '_> {
+    /// Every group `by` numbers, in the order of the first rows that hold them among those `p` selects of `n`, with the numbers.
+    pub(in crate::preview::general) fn combos_numbered(
+        &mut self,
+        by: &Arc<Numbered>,
+        (n, p): (usize, Option<&PredSet>),
+    ) -> Result<Combos, Fail> {
+        // (the numbers follow the first rows, or the codes)
+        let mut order = None;
+        if let Some((_, held)) = by.steps.last().filter(|(_, held)| held.by_codes()) {
+            let groups = held.len();
+            let _rows = self.charge_bytes(
+                &move || format!("the first rows of {groups} combinations"),
+                groups.saturating_mul(12),
+            )?;
+            self.tick_scan(n)?;
+            let all = PredSet::all(n);
+            let Some(first) = held.first_rows(&p.unwrap_or(&all).selection()) else {
+                return internal();
+            };
+            order = Some(first.into_iter().map(|(_, g)| g).collect::<Vec<u32>>());
+        }
+        let (count, width) = (order.as_ref().map_or(by.groups(), Vec::len), by.columns());
+        let charge = self.charge_bytes(
+            &|| format!("the {count} combinations of {width} grouping columns"),
+            Combos::bytes_for(width.saturating_add(1), count),
+        )?;
+        let own = by.of_columns();
+        let group = |at: usize| match &order {
+            Some(order) => order.get(at).map_or(usize::MAX, |g| *g as usize),
+            None => at,
+        };
+        let mut out = Combos::filled(width, count, |at, codes| match own {
+            true => by.codes_into(group(at), codes),
+            false => by.codes(group(at), &mut Work::default(), codes),
+        })
+        .charged(charge);
+        let every =
+            order.unwrap_or_else(|| scan::pool::table(count, |g| u32::try_from(g).unwrap_or(u32::MAX)));
+        out.numbers = Some((Arc::clone(by), Arc::new(every)));
+        Ok(out)
+    }
+
     /// What the numbers of a scan of `t` under `base` grouped by `keys` are kept under.
     fn numbered_key(
         &mut self,
@@ -562,7 +594,6 @@ impl Engine<'_, '_> {
             }
         }
         self.tick(codes)?;
-        let kept = held.iter().filter(|h| **h).count();
         let mut left = scan::Selection::all(codes);
         left.masks = vec![&held];
         let own: Vec<u32> = (0..u32::try_from(codes).unwrap_or(u32::MAX)).collect();
@@ -572,7 +603,7 @@ impl Engine<'_, '_> {
             card: l.card,
         });
         let parts: Vec<scan::KeyPart<'_>> = parts.collect();
-        let Some(made) = Combined::of(&left, &parts, kept) else {
+        let Some(made) = Combined::of(&left, &parts) else {
             return Ok(None);
         };
         let mut fp = std::collections::hash_map::DefaultHasher::new();
@@ -695,9 +726,7 @@ impl Engine<'_, '_> {
                 self.tick(codes)?;
                 let mut left = scan::Selection::all(codes);
                 left.masks = p.map_or_else(Vec::new, |p| p.allowed_of(&read));
-                let mut kept = codes;
                 if !left.masks.is_empty() {
-                    kept = self.count_left(&left)?;
                     for f in &base.filters {
                         left_by.push(self.filter_fp(f)?);
                     }
@@ -715,7 +744,7 @@ impl Engine<'_, '_> {
                         card: l.card,
                     })
                     .collect();
-                held = Combined::of(&left, &parts, kept);
+                held = Combined::of(&left, &parts);
                 #[cfg(test)]
                 if !left.masks.is_empty() {
                     AS_ONE.with(|n| n.set(n.get().max(held.as_ref().map_or(0, Combined::len))));
@@ -804,7 +833,7 @@ impl Engine<'_, '_> {
         let all = PredSet::all(n);
         let mut first = p.unwrap_or(&all).selection();
         first.rows = read;
-        Ok(Combined::of(&first, &parts, read).is_some_and(|c| c.len() > most))
+        Ok(Combined::of(&first, &parts).is_some_and(|c| c.len() > most))
     }
 
     /// How many combinations of `keys` the rows `p` selects among the first `read` of `n` hold; `None`: they are not numbered at once.
@@ -830,7 +859,7 @@ impl Engine<'_, '_> {
         let every = PredSet::all(n);
         let mut first = p.unwrap_or(&every).selection();
         first.rows = read;
-        Ok(Combined::of(&first, &parts, read).map(|c| c.len()))
+        Ok(Combined::of(&first, &parts).map(|c| c.len()))
     }
 
     /// The combinations of `keys` that the rows `p` selects hold ([`Numbered::steps`]); `None`: the
@@ -897,7 +926,7 @@ fn in_steps(
             of.push(*k);
             at = at.saturating_add(1);
         }
-        let Some(held) = Combined::of(sel, &of, kept).filter(|_| at > from) else {
+        let Some(held) = Combined::numbered(sel, &of, kept).filter(|_| at > from) else {
             return Ok(None);
         };
         if let Some((take, h)) = last.replace((at.saturating_sub(from), held)) {

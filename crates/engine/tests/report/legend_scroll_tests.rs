@@ -1,4 +1,4 @@
-//! The legends of BIcraft's visuals that scroll (docs/render.md "When room or data run short",
+//! The legends of BIcraft's visuals that scroll (docs/dev/render.md "Legends",
 //! G315), as Power BI runs them: a chart pack visual, the dumbbell and the Spec visual, packaged and
 //! run under Node with a stand-in host and document, scrolled by the wheel, the keys and the bar.
 //! And the legend each layout says is out of view, in the TypeScript as in the Rust. Both print a

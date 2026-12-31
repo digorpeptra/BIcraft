@@ -1,4 +1,5 @@
-//! The BIcraft app in the browser (docs/webui.md): the shared UI ([`bicraft_ui::App`], the same
+//! The BIcraft app in the browser (docs/dev/interface.md, "One interface, two shells"): the shared UI
+//! ([`bicraft_ui::App`], the same
 //! as `bicraft`'s), compiled to WebAssembly and started by eframe's web runner (wgpu:
 //! WebGPU, else WebGL2). One UI, two shells: this crate only supplies the browser's shell and data
 //! source, which reaches the viewer API of the server that served the page (`bicraft-cli view` at
@@ -24,5 +25,7 @@
 
 pub mod protocol;
 
+#[cfg(target_arch = "wasm32")]
+mod first;
 #[cfg(target_arch = "wasm32")]
 pub mod web;

@@ -12,7 +12,8 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::quota;
+use crate::placed::{self, Placed, Stamp};
+use crate::quota::{self, Permit};
 
 /// Suffix of the temporary sibling a file is written to before it takes its place.
 pub const TMP_SUFFIX: &str = ".bicraft-tmp";
@@ -23,7 +24,7 @@ pub const WAIT: Duration = Duration::from_secs(30);
 
 /// A path held while it is written (or read whole). Let go when dropped, or with the process.
 #[derive(Debug)]
-pub struct Lock(Option<File>);
+pub struct Lock(pub(crate) Option<File>);
 
 impl Lock {
     /// Whether the path is really held: `false` where the lock file cannot be made (a temporary
@@ -109,15 +110,109 @@ fn take(path: &Path, wait: Duration, shared: bool) -> io::Result<Lock> {
             Ok(()) => return Ok(Lock(Some(file))),
             Err(TryLockError::Error(_)) => return Ok(Lock(None)),
             Err(TryLockError::WouldBlock) if start.elapsed() >= wait => {
-                return Err(io::Error::new(
-                    io::ErrorKind::ResourceBusy,
-                    "another BIcraft process is writing it; try again once it is done",
-                ));
+                return Err(busy());
             }
             Err(TryLockError::WouldBlock) => {
                 crate::deadline::check()?;
                 std::thread::sleep(Duration::from_millis(10));
             }
+        }
+    }
+}
+
+/// Marks `file`, just made at `path` and to be written there, as being written: until every handle of it is
+/// closed, or its process ends, whoever finds it there waits ([`let_go`]). It is for those whose temporary folder,
+/// and so whose [`lock`], is another one: two containers on one volume, two users of one folder. `false`: one of
+/// them took it for a left one before it was marked, and it is to be made again. Windows removes no folder with an
+/// open file in it, and refuses by itself to replace one: nothing is marked there.
+pub(crate) fn mark(file: &File, path: &Path) -> bool {
+    if !cfg!(unix) {
+        return true;
+    }
+    match file.try_lock() {
+        Ok(()) => same_file(file, path),
+        Err(TryLockError::WouldBlock) => false,
+        // (a file system without locks: as if there were no mark)
+        Err(TryLockError::Error(_)) => true,
+    }
+}
+
+/// Whether `path` is `file` still.
+#[cfg(unix)]
+fn same_file(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    matches!((file.metadata(), path.symlink_metadata()), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
+#[cfg(not(unix))]
+fn same_file(_: &File, _: &Path) -> bool {
+    true
+}
+
+/// How many times a file another process takes meanwhile is made again.
+pub(crate) const TRIES: usize = 100;
+
+pub(crate) fn busy() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ResourceBusy,
+        "another BIcraft process is writing it; try again once it is done",
+    )
+}
+
+/// Whether the file at `path` is one this user may not open, so that nothing says who writes it.
+fn unreadable(path: &Path) -> bool {
+    File::open(path).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+}
+
+/// Waits until nobody writes the file at `path` any more ([`mark`]), up to `wait`. The answer keeps it from being
+/// marked while it is removed.
+pub(crate) fn let_go(path: &Path, wait: Duration) -> io::Result<Option<File>> {
+    let start = Instant::now();
+    loop {
+        // (a link may lead to a file that another program holds)
+        if !cfg!(unix) || !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            return Ok(None);
+        }
+        let Ok(file) = File::open(path) else {
+            return Ok(None);
+        };
+        match file.try_lock() {
+            Err(TryLockError::WouldBlock) => {}
+            // (it may have its place by now, and `path` be the next one's)
+            _ if same_file(&file, path) => return Ok(Some(file)),
+            _ => continue,
+        }
+        if start.elapsed() >= wait {
+            return Err(busy());
+        }
+        crate::deadline::check()?;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A file that is there, marked, while something beside it is changed ([`mark`]); removed when dropped.
+#[derive(Debug)]
+pub(crate) struct Held(Option<(PathBuf, File)>);
+
+impl Held {
+    /// Waits for whoever has it. Nothing is held where it cannot be made (a folder nobody may write to, Windows).
+    pub(crate) fn beside(path: PathBuf) -> io::Result<Held> {
+        if !cfg!(unix) {
+            return Ok(Held(None));
+        }
+        match Replacement::made(&path) {
+            Ok(file) => Ok(Held(Some((path, file)))),
+            Err(e) if e.kind() == io::ErrorKind::ResourceBusy => Err(e),
+            Err(_) => crate::deadline::check().map(|()| Held(None)),
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some((path, _marked)) = self.0.take() {
+            // (let go once it is no longer there)
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -199,39 +294,65 @@ fn sibling(path: &Path, suffix: &str) -> io::Result<PathBuf> {
     Ok(path.with_file_name(name))
 }
 
+/// Why a file marked read-only is not replaced.
+#[derive(Debug)]
+struct ReadOnly;
+
+impl std::fmt::Display for ReadOnly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "the file is marked read-only: save under another name (Save As), or remove the mark in the \
+             file's properties",
+        )
+    }
+}
+
+impl std::error::Error for ReadOnly {}
+
+/// Refuses a file nobody may write to. Linux and macOS would let it be replaced, since only the
+/// rights on its folder count there; Windows refuses it, and a mark somebody put is meant.
+pub(crate) fn not_read_only(path: &Path) -> io::Result<()> {
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() && m.permissions().readonly() => {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, ReadOnly))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// A file being replaced: write to [`Replacement::file`], then [`Replacement::commit`]. Dropped
 /// before that, the temporary sibling goes and the file stays as it was.
 #[derive(Debug)]
 pub struct Replacement {
+    /// The path as it was asked for, a link maybe.
+    asked: PathBuf,
     target: PathBuf,
     tmp: PathBuf,
     file: Option<File>,
+    /// Keeps the temporary file marked until it has its place ([`mark`]).
+    marked: Option<File>,
     _lock: Lock,
 }
 
 impl Replacement {
-    /// Starts replacing (or creating) `path`; the target of a symbolic link when it is one.
+    /// Starts replacing (or creating) `path`; the target of a symbolic link when it is one. A file
+    /// marked read-only is refused ([`not_read_only`]).
     pub fn begin(path: &Path) -> io::Result<Replacement> {
         let target = match std::fs::symlink_metadata(path) {
             Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(path)?,
             _ => path.to_path_buf(),
         };
+        not_read_only(&target)?;
         let lock = lock(&target, WAIT)?;
         let tmp = sibling(&target, TMP_SUFFIX)?;
-        // what a killed process left; never written through, it could be a link
-        match std::fs::remove_file(&tmp) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
+        let file = Self::made(&tmp)?;
+        let marked = if cfg!(unix) { file.try_clone().ok() } else { None };
         let r = Replacement {
+            asked: path.to_path_buf(),
             target,
             tmp,
             file: Some(file),
+            marked,
             _lock: lock,
         };
         // the owner's access to the file stays what it was
@@ -240,6 +361,37 @@ impl Replacement {
             let _ = f.set_permissions(m.permissions());
         }
         Ok(r)
+    }
+
+    /// The temporary file, new and this process's own.
+    fn made(tmp: &Path) -> io::Result<File> {
+        for _ in 0..TRIES {
+            if let Ok(m) = tmp.symlink_metadata() {
+                let left = let_go(tmp, WAIT)?;
+                // gone meanwhile, or another one by now: looked at again, never removed unheld
+                let of_another = left.is_none() && cfg!(unix) && m.is_file();
+                if of_another && !unreadable(tmp) {
+                    continue;
+                }
+                // what a killed process left; never written through, it could be a link
+                match std::fs::remove_file(tmp) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                }
+            }
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(tmp)
+            {
+                Ok(file) if mark(&file, tmp) => return Ok(file),
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(busy())
     }
 
     /// The file to write to.
@@ -254,23 +406,78 @@ impl Replacement {
         &self.tmp
     }
 
+    /// A handle that keeps the file locked, now and once it has its place: nobody sees it free in between.
+    pub fn hold(&mut self) -> io::Result<File> {
+        let file = match self.marked.take() {
+            // (locked already, by the same handle)
+            Some(marked) => marked,
+            None => OpenOptions::new().read(true).write(true).open(&self.tmp)?,
+        };
+        file.try_lock().map_err(io::Error::from)?;
+        Ok(file)
+    }
+
     /// Puts the written file in place, once it is on the disk. With `backup`, the file replaced
     /// is kept there (it costs no room: the old file gets that name).
-    pub fn commit(mut self, backup: Option<&Path>) -> io::Result<()> {
+    pub fn commit(self, backup: Option<&Path>) -> io::Result<()> {
+        self.ready(backup)?.put()
+    }
+
+    /// All that takes a while of [`Replacement::commit`]: the written file is on the disk and closed, and the
+    /// one it replaces has its second name. What the caller looks at next, it sees just before
+    /// [`Ready::put`].
+    pub fn ready(mut self, backup: Option<&Path>) -> io::Result<Ready> {
         let len = |p: &Path| p.symlink_metadata().map_or(0, |m| quota::size(m.len()));
         // the file replaced goes, or takes the place of the backup before it
         let gone = len(backup.filter(|_| self.target.exists()).unwrap_or(&self.target));
         crate::deadline::check()?;
-        let _permit = quota::permit(&[&self.target], len(&self.tmp), gone, &self.tmp)?;
+        let permit = quota::permit(&[&self.target], len(&self.tmp), gone, &self.tmp)?;
         sync(self.file()?)?;
         // (the disk may have taken a while)
         crate::deadline::check()?;
         self.file = None;
-        if let Some(bak) = backup.filter(|_| self.target.exists()) {
-            keep_backup(&self.target, bak)?;
+        let backup = backup.filter(|_| self.target.exists());
+        let backup = backup.map(|bak| Backup::of(&self.target, bak)).transpose()?;
+        let stamp = placed::wanted().then(|| Stamp::of(&self.tmp)).transpose()?;
+        Ok(Ready {
+            backup,
+            stamp,
+            file: self,
+            _permit: permit,
+        })
+    }
+}
+
+/// A file about to be replaced: two renames are left ([`Replacement::ready`]). Dropped before, nothing
+/// changed.
+#[derive(Debug)]
+pub struct Ready {
+    backup: Option<Backup>,
+    stamp: Option<Stamp>,
+    file: Replacement,
+    _permit: Permit,
+}
+
+impl Ready {
+    /// Where the new content is until [`Ready::put`].
+    pub fn temp_path(&self) -> &Path {
+        self.file.temp_path()
+    }
+
+    pub fn put(self) -> io::Result<()> {
+        // (the caller may have looked for a while)
+        crate::deadline::check()?;
+        crate::pause::here("a step of a save");
+        let r = &self.file;
+        if let Some(backup) = &self.backup {
+            rename(&backup.tmp, &backup.bak)?;
         }
-        rename(&self.tmp, &self.target)?;
-        if let Some(dir) = self.target.parent() {
+        rename(&r.tmp, &r.target)?;
+        placed::note(self.stamp.map(|now| Placed {
+            path: r.asked.clone(),
+            now: Some(now),
+        }));
+        if let Some(dir) = r.target.parent() {
             sync_dir(dir);
         }
         Ok(())
@@ -283,23 +490,38 @@ impl Drop for Replacement {
         self.file = None;
         // gone already after a commit
         let _ = std::fs::remove_file(&self.tmp);
+        self.marked = None;
     }
 }
 
-/// Gives the file at `path` the second name `bak`, whole at every moment: a link to it, or a copy
-/// where the file system has none.
-fn keep_backup(path: &Path, bak: &Path) -> io::Result<()> {
-    let tmp = sibling(bak, TMP_SUFFIX)?;
-    let _ = std::fs::remove_file(&tmp);
-    let r = std::fs::hard_link(path, &tmp)
-        .or_else(|_| {
-            std::fs::copy(path, &tmp)?;
-            sync(&File::options().write(true).open(&tmp)?)
-        })
-        .and_then(|()| rename(&tmp, bak));
-    // a rename between two names of one file does nothing, and leaves the first
-    let _ = std::fs::remove_file(&tmp);
-    r
+/// The file being replaced under a second name, `tmp`, about to be the backup `bak`.
+#[derive(Debug)]
+struct Backup {
+    tmp: PathBuf,
+    bak: PathBuf,
+}
+
+impl Backup {
+    /// The file at `path`, whole: a link to it, or a copy where the file system has none.
+    fn of(path: &Path, bak: &Path) -> io::Result<Backup> {
+        let backup = Backup {
+            tmp: sibling(bak, TMP_SUFFIX)?,
+            bak: bak.to_path_buf(),
+        };
+        let _ = std::fs::remove_file(&backup.tmp);
+        std::fs::hard_link(path, &backup.tmp).or_else(|_| {
+            std::fs::copy(path, &backup.tmp)?;
+            sync(&File::options().write(true).open(&backup.tmp)?)
+        })?;
+        Ok(backup)
+    }
+}
+
+impl Drop for Backup {
+    fn drop(&mut self) {
+        // a rename between two names of one file does nothing, and leaves the first
+        let _ = std::fs::remove_file(&self.tmp);
+    }
 }
 
 /// The folders [`create_dirs`] made, the deepest first. Dropped, those that nothing was put in go again: what
@@ -399,6 +621,7 @@ pub fn remove_left(path: &Path) -> bool {
     if left.is_empty() || !lock(path, wait).is_ok_and(|l| l.held()) {
         return false;
     }
+    left.retain(|p| let_go(p, Duration::ZERO).is_ok());
     let mut any = false;
     for p in left {
         any |= when_let_go(|| std::fs::remove_file(&p)).is_ok();
@@ -410,6 +633,7 @@ pub fn remove_left(path: &Path) -> bool {
 pub fn explain(e: &io::Error) -> String {
     match e.kind() {
         io::ErrorKind::QuotaExceeded if quota::is_full(e) => e.to_string(),
+        _ if e.get_ref().is_some_and(|e| e.is::<ReadOnly>()) => e.to_string(),
         io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => FULL.into(),
         io::ErrorKind::ReadOnlyFilesystem | io::ErrorKind::PermissionDenied => {
             "it cannot be written, the file or its folder is read-only or in use: choose another folder, or \
@@ -669,6 +893,54 @@ mod tests {
         assert_eq!(names(&dir), ["a.txt"]);
     }
 
+    /// Two containers on one volume have not the same temporary folder, nor so the same locks: the second one took
+    /// the first one's file away while it was written, and its own half-written one could take the place.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_being_written_is_left_to_who_shares_no_lock() {
+        let dir = TempDir::new("env-marked");
+        let path = dir.join("a.txt");
+        let r = Replacement::begin(&path).unwrap();
+        write_whole(r.file().unwrap(), b"new").unwrap();
+        let tmp = r.temp_path().to_path_buf();
+        let busy = |r: io::Result<Option<File>>| r.is_err_and(|e| e.kind() == io::ErrorKind::ResourceBusy);
+        assert!(busy(let_go(&tmp, Duration::from_millis(30))));
+        let ready = r.ready(None).unwrap();
+        assert!(busy(let_go(&tmp, Duration::ZERO)), "until it has its place");
+        ready.put().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        // what a killed one left is marked by nobody
+        std::fs::write(&tmp, b"half").unwrap();
+        assert!(let_go(&tmp, Duration::ZERO).unwrap().is_some());
+        replace(&path, b"newer").unwrap();
+        assert_eq!(names(&dir), ["a.txt"]);
+    }
+
+    /// Writers who share no lock, on one path at once: the file is always one of theirs, whole.
+    #[cfg(unix)]
+    #[test]
+    fn writers_who_share_no_lock_never_mix() {
+        let dir = TempDir::new("env-apart");
+        let tmp = dir.join("a.bicraft-tmp");
+        let path = dir.join("a.txt");
+        std::thread::scope(|scope| {
+            for who in 0..4u8 {
+                let (tmp, path) = (&tmp, &path);
+                scope.spawn(move || {
+                    for _ in 0..150 {
+                        let file = Replacement::made(tmp).unwrap();
+                        for _ in 0..3 {
+                            write_whole(&file, &[b'a' + who; 40]).unwrap();
+                        }
+                        std::fs::rename(tmp, path).unwrap();
+                        let now = std::fs::read(path).unwrap();
+                        assert!(now.len() == 120 && now.iter().all(|b| *b == now[0]), "{now:?}");
+                    }
+                });
+            }
+        });
+    }
+
     #[cfg(windows)]
     #[test]
     fn what_a_stopped_save_left_goes_once_a_scanner_lets_it_go() {
@@ -719,6 +991,28 @@ mod tests {
         assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
         assert_eq!(std::fs::read(&f).unwrap(), b"new");
         assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, 0o640);
+    }
+
+    #[test]
+    fn a_file_marked_read_only_is_not_replaced() {
+        let dir = TempDir::new("env-read-only");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "old").unwrap();
+        let mark = |on: bool| {
+            let mut p = f.metadata().unwrap().permissions();
+            // (the test's own file)
+            #[allow(clippy::permissions_set_readonly_false)]
+            p.set_readonly(on);
+            std::fs::set_permissions(&f, p).unwrap();
+        };
+        mark(true);
+        let e = replace(&f, b"new").unwrap_err();
+        assert!(explain(&e).contains("Save As"), "{}", explain(&e));
+        assert_eq!(std::fs::read(&f).unwrap(), b"old");
+        assert_eq!(names(&dir), ["a.txt"]);
+        mark(false);
+        replace(&f, b"new").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"new");
     }
 
     #[test]

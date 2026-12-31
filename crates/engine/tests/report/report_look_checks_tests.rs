@@ -298,7 +298,8 @@ fn the_built_in_themes_have_enough_contrast_alone_and_drawn() {
                 .map(|(_, part, color)| format!("{id} {part} {color}")),
         );
     }
-    // The page navigator's current page takes Desktop's own look (docs/render.md): the theme's
+    // The page navigator's current page takes Desktop's own look (docs/dev/render.md, "Text boxes, shapes, buttons
+    // and navigators"): the theme's
     // background as text on its first data colour, darkened. Under Dusk that is too dark, and no
     // colour of the theme sets it (gap G343).
     assert_eq!(failing, ["dusk button #1E2130"]);

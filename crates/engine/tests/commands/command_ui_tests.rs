@@ -408,7 +408,7 @@ fn listings_show_place_shortcut_form_and_enabled() {
     assert!(!readers.iter().any(|c| c.id == "table.add"));
 }
 
-// ---- docs/commands-ui.md ---------------------------------------------------------------------
+// ---- docs/agents/commands-ui.md ---------------------------------------------------------------------
 
 /// The placement table rows as `cargo xtask commands-ui` writes them (`xtask/src/commands_ui.rs`):
 /// ribbon tabs in tab order, groups in the order they first appear, then the context menus, then
@@ -469,7 +469,7 @@ fn rows() -> Vec<String> {
 
 #[test]
 fn the_placement_doc_matches_the_registry() {
-    let path = std::path::Path::new(crate::ENGINE).join("../../docs/commands-ui.md");
+    let path = std::path::Path::new(crate::ENGINE).join("../../docs/agents/commands-ui.md");
     let text = std::fs::read_to_string(&path).unwrap();
     let got: Vec<String> = text
         .lines()
@@ -482,7 +482,7 @@ fn the_placement_doc_matches_the_registry() {
     assert_eq!(
         got.len(),
         want.len(),
-        "docs/commands-ui.md: one row per command (`cargo xtask commands-ui`)"
+        "docs/agents/commands-ui.md: one row per command (`cargo xtask commands-ui`)"
     );
     let diff: BTreeMap<usize, (&String, Option<&String>)> = want
         .iter()
@@ -493,7 +493,7 @@ fn the_placement_doc_matches_the_registry() {
         .collect();
     assert!(
         diff.is_empty(),
-        "docs/commands-ui.md is stale (run `cargo xtask commands-ui`): {diff:#?}"
+        "docs/agents/commands-ui.md is stale (run `cargo xtask commands-ui`): {diff:#?}"
     );
 }
 

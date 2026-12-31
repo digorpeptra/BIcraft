@@ -36,7 +36,7 @@ use crate::refs::{field_text, resolve_field};
 /// twenty columns may have sixty.
 const MAX_RULES: usize = 500;
 /// Most cases per rule.
-const MAX_CASES: usize = 500;
+const MAX_CASES: usize = 5_000;
 
 /// What a rule styles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

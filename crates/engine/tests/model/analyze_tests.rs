@@ -107,3 +107,30 @@ fn analyze_needs_a_model() {
     let mut s = Session::new();
     assert!(s.execute("model.analyze", &json!({})).is_err());
 }
+
+/// `by_rule` says of a rule what it says of itself once, and loses nothing of its findings (G602).
+#[test]
+fn findings_can_be_told_under_their_rule() {
+    let mut s = Session::new();
+    s.execute("model.new", &json!({"name": "M"})).unwrap();
+    let m = "#table(type table [a = number, b = number, c = number], {{1, 2, 3}})";
+    s.execute("table.import", &json!({"name": "T", "m": m})).unwrap();
+    let flat = s.execute("model.analyze", &json!({})).unwrap();
+    let told = s.execute("model.analyze", &json!({"by_rule": true})).unwrap();
+    assert_eq!(flat["summary"], told["summary"]);
+    let mut again = Vec::new();
+    for rule in told["findings"].as_array().unwrap() {
+        for o in rule["objects"].as_array().unwrap() {
+            let mut f = rule.clone();
+            f.as_object_mut().unwrap().remove("objects");
+            f.as_object_mut().unwrap().extend(o.as_object().unwrap().clone());
+            again.push(f);
+        }
+    }
+    let all = flat["findings"].as_array().unwrap();
+    assert_eq!(again.len(), all.len());
+    for f in all {
+        assert!(again.contains(f), "{f} is lost");
+    }
+    assert!(told["findings"].to_string().len() < flat["findings"].to_string().len());
+}

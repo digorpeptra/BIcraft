@@ -22,6 +22,7 @@
 //! - `SUM` of a whole-number column is `bigint` already; the `CAST` the shared writer adds is
 //!   kept, harmless;
 //! - function names are case-insensitive; they are written in upper case as elsewhere;
+//! - a `timestamp with time zone` is selected at its own offset, not under its zone's name;
 //! - an empty `IN` list is not allowed: `1 = 0` stands for it.
 //!
 //! Role: write sql
@@ -66,7 +67,7 @@ fn literal(v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(b) => if *b { "true" } else { "false" }.to_string(),
         Literal::Int(n) => n.to_string(),
-        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) => {
+        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) | Literal::Fraction { .. } => {
             return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into());
         }
         Literal::Text(t) => text_literal(t)?,
@@ -86,6 +87,8 @@ fn literal(v: &Literal) -> Result<String, String> {
 struct Trino {
     /// The columns in scope that may hold `NaN` (`double`).
     may_be_nan: Vec<String>,
+    /// The columns in scope whose values have a time zone each.
+    zoned: Vec<String>,
 }
 
 impl Dialect for Trino {
@@ -104,6 +107,20 @@ impl Dialect for Trino {
     fn scope(&mut self, columns: &[RemoteColumn]) {
         let may = |c: &&RemoteColumn| c.ty == RemoteType::Double;
         self.may_be_nan = columns.iter().filter(may).map(|c| c.name.clone()).collect();
+        let zoned = |c: &&RemoteColumn| c.ty == RemoteType::DateTimeZone;
+        self.zoned = columns.iter().filter(zoned).map(|c| c.name.clone()).collect();
+    }
+
+    /// A moment is sent with its zone's name when it has one (`Europe/Paris`), which does not say
+    /// which of the two hours of a clock turned back it is: it is asked with its offset. The offset is
+    /// cut to its minutes (`+00:09:21` in Paris before 1911): the moment stays the same.
+    fn selected(&self, column: &str) -> String {
+        let c = ident(column);
+        if self.zoned.iter().any(|x| x == column) {
+            format!("at_timezone({c}, substr(format_datetime({c}, 'ZZ'), 1, 6)) AS {c}")
+        } else {
+            c
+        }
     }
 
     fn sort_key(&self, column: &str, _descending: bool, word: &str) -> String {
@@ -204,6 +221,8 @@ fn grouped(
                     function: &|f| f,
                     text: &text_literal,
                     text_column: &|c: &RemoteColumn| ident(&c.name),
+                    nan: "",
+                    wide_int: "",
                 };
                 let e = format!("{}({})", f.sql(), e.sql_typed(kind, columns, &w, &int)?);
                 if kind == RowKind::Whole && *f == ListFn::Sum {
@@ -279,6 +298,17 @@ mod tests {
             col("amount", RemoteType::Decimal),
             col("price", RemoteType::Double),
         ]
+    }
+
+    /// A moment is asked with its offset; what sorts by it reads the same moment.
+    #[test]
+    fn a_moment_is_selected_with_its_offset() {
+        let q = RemoteQuery::default();
+        let columns = [col("id", RemoteType::Int32), col("at", RemoteType::DateTimeZone)];
+        assert_eq!(
+            select(&q, "\"t\"", &columns, &[]).unwrap(),
+            "SELECT \"id\", at_timezone(\"at\", substr(format_datetime(\"at\", 'ZZ'), 1, 6)) AS \"at\" FROM \"t\""
+        );
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! BIcraft's own visuals and the maps in the live viewer's HTML page (`bicraft-cli view`,
-//! docs/view-snapshot.md "BIcraft visuals"): the page draws none of them itself (a map's countries,
+//! docs/dev/interface.md "The older HTML page"): the page draws none of them itself (a map's countries,
 //! regions and towns alone are more bytes than its picture), so the publisher adds to each one
 //! of the snapshot a `drawing`: the renderer's image of the visual (a PNG served at
 //! `/api/asset/<id>`, drawn as `report.render` and the app draw it, with its selection dimmed)
@@ -10,7 +10,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use bicraft_render::hits::Hit;
 use bicraft_render::{FontBook, RenderOptions};
 use serde_json::{Value, json};
 
@@ -129,10 +128,8 @@ pub fn add_drawings(snap: &mut Value, assets: &HashMap<String, Arc<[u8]>>) -> Ve
             continue;
         }
         let id = crate::images::asset_id(&img.png);
-        let hits: Vec<Value> = img
-            .hits
-            .iter()
-            .filter_map(Hit::to_json)
+        let hits: Vec<Value> = bicraft_render::hits::list_json(&img.hits)
+            .map(|(j, _)| j)
             .take(MAX_VISUAL_HITS)
             .collect();
         let mut drawing = json!({

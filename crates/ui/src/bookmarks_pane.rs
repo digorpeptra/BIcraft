@@ -469,7 +469,12 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         let resp = ui.add(
                             egui::Button::new(text)
                                 .frame(false)
-                                .min_size(vec2(0.0, 20.0))
+                                .min_size(if widgets::thumb(ui) {
+                                    // (the notes at its right keep their room)
+                                    vec2((ui.available_width() - 90.0).max(0.0), crate::phone::THUMB)
+                                } else {
+                                    vec2(0.0, 20.0)
+                                })
                                 .sense(Sense::click()),
                         );
                         if resp.clicked() {

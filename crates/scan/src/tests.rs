@@ -1,4 +1,4 @@
-//! Kernel tests against naive loops, and the kernels' micro-bench (`docs/storage-engine.md`):
+//! Kernel tests against naive loops, and the kernels' micro-bench (`docs/dev/engine.md`, "Micro-benches"):
 //! `cargo test --release -p bicraft-scan micro -- --ignored --nocapture`.
 
 #![allow(clippy::indexing_slicing, clippy::needless_range_loop)]
@@ -289,7 +289,8 @@ fn grouped(n: usize, packed: bool) {
     }
 }
 
-/// Groupings by ranges (`docs/beyond-ram.md`): the groups of a key scanned a range at a time
+/// Groupings by ranges (`docs/dev/memory-and-files.md`, "Groupings by ranges"): the groups of a key scanned a range
+/// at a time
 /// give each group the state of the whole scan, for every range size (one range, many, ranges
 /// of one group, empty ranges past the end), filtered or not, on 1 and 4 threads, radix or not,
 /// with the workers' states held to a few bytes; double sums are the same bits.

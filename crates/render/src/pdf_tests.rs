@@ -1219,3 +1219,225 @@ fn high_contrast_reaches_the_pdf() {
     // the option is scoped to that render: the next one is plain again
     assert_eq!(page(false).fills, plain.fills);
 }
+
+/// The figure's text and the rows of the table after it, of a page with visual `v` alone.
+fn told_of(v: Value) -> (String, Vec<Vec<String>>, String) {
+    let s =
+        report(json!([{"name": "p1", "display_name": "P", "width": 1000, "height": 600, "visuals": [v]}]));
+    let info = pdf_read::inspect(&pdf(&s, &[0]).bytes).unwrap();
+    assert!(info.ua_issues().is_empty(), "{:?}", info.ua_issues());
+    let of = |role: &str| info.structure.iter().find(|n| n.role == role);
+    let alt = of("Figure").and_then(|n| n.alt.clone()).unwrap_or_default();
+    let summary = of("Table").and_then(|n| n.summary.clone()).unwrap_or_default();
+    let rows = table_rows(&info).into_iter();
+    let rows = rows.map(|r| r.into_iter().map(str::to_string).collect());
+    (alt, rows.collect(), summary)
+}
+
+#[test]
+fn a_chart_with_a_legend_gives_a_column_for_each_series() {
+    let chart = |rows: Value, second: bool| {
+        let mut v = chart("c", "Total by Region and Year");
+        let mut columns = json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+            {"name": "Year", "role": "Series", "kind": "column", "data_type": "int64"},
+            {"name": "Total", "role": "Y", "kind": "measure"}]);
+        if second {
+            let units = json!({"name": "Units", "role": "Tooltips", "kind": "measure"});
+            columns.as_array_mut().unwrap().push(units);
+        }
+        v["data"] = json!({"status": "ok", "columns": columns, "rows": rows});
+        told_of(v)
+    };
+    let rows = json!([["North", 2024, 10], ["North", 2025, 20], ["South", 2025, 40]]);
+    let (_, got, _) = chart(rows, false);
+    assert_eq!(
+        got,
+        [
+            ["Region", "2024", "2025"],
+            ["North", "10", "20"],
+            ["South", "", "40"]
+        ]
+    );
+    let rows = json!([["North", 2024, 10, 1], ["North", 2025, 20, 2]]);
+    let (_, got, _) = chart(rows, true);
+    assert_eq!(
+        got[0],
+        [
+            "Region",
+            "2024, Total",
+            "2024, Units",
+            "2025, Total",
+            "2025, Units"
+        ]
+    );
+    assert_eq!(got[1], ["North", "10", "1", "20", "2"]);
+    // more series than a table has columns: a line for each, as before
+    let many: Vec<Value> = (0..30).map(|y| json!(["North", 2000 + y, y])).collect();
+    let (_, got, _) = chart(json!(many), false);
+    assert_eq!((got[0].len(), got.len()), (3, 31));
+    // lines past those given are counted as lines, not as rows of the result
+    let long: Vec<Value> = (0..300)
+        .map(|i| json!([format!("R{:03}", i / 2), 2024 + i % 2, i]))
+        .collect();
+    let (_, got, summary) = chart(json!(long), false);
+    assert_eq!(got.len(), 101);
+    assert!(summary.contains("Rows 1 to 100 of 150"), "{summary}");
+}
+
+#[test]
+fn a_tree_key_influencers_and_a_gantt_chart_are_told() {
+    let tree = json!({"name": "dt", "type": "decompositionTreeVisual", "x": 0, "y": 0, "width": 640, "height": 400, "title": "Tree",
+        "fields": [{"role": "Analyze", "kind": "measure", "table": "Sales", "name": "Total"},
+                   {"role": "ExplainBy", "kind": "column", "table": "Sales", "name": "Region"}],
+        "data": {"status": "ok", "rows": [],
+            "columns": [{"name": "Total", "role": "Analyze", "kind": "measure"},
+                        {"name": "Region", "role": "ExplainBy", "kind": "column", "data_type": "string"}],
+            "decomp": {"analyze": 0, "root": 300.0, "options": {}, "levels": [
+                {"column": 1, "nodes": [["North", 200.0], ["South", 100.0]], "total": 5, "selected": 0}]}}});
+    let (alt, rows, _) = told_of(tree);
+    for want in ["Total: 300", "Region: North (200)", "Rows 1 to 2 of 5"] {
+        assert!(alt.contains(want), "`{want}` not in {alt}");
+    }
+    assert_eq!(
+        rows,
+        [
+            ["Field", "Category", "Total"],
+            ["Region", "North", "200"],
+            ["Region", "South", "100"]
+        ]
+    );
+
+    let influencers = |analysis: &str| {
+        json!({"name": "k", "type": "keyDriversVisual", "x": 0, "y": 0, "width": 900, "height": 500, "title": "Why",
+            "data": {"status": "unsupported"},
+            "fields": [{"role": "Target", "kind": "column", "table": "T", "name": "Score", "label": "Score"},
+                       {"role": "ExplainBy", "kind": "column", "table": "T", "name": "Region", "label": "Region"}],
+            "key_influencers": {"analysis": analysis, "target": 0, "explain_by": [1], "goal": "increase", "estimate":
+                {"status": "ok", "influencers": [{"field": 1, "kind": "is", "value": "North", "effect": 20.1, "count": 300, "share": 0.25}],
+                 "segments": [{"conditions": [{"field": 1, "op": "is_not", "value": "West"}], "mean": 99.0, "count": 150, "share": 0.125}]}}})
+    };
+    let (alt, rows, _) = told_of(influencers("key_influencers"));
+    assert!(
+        alt.contains("estimate") && alt.contains("higher when Region is North"),
+        "{alt}"
+    );
+    assert_eq!(rows[1], ["Region is North", "20.1", "300 (25%)"]);
+    let (alt, rows, _) = told_of(influencers("top_segments"));
+    assert!(alt.contains("Region is not West (Score: 99)"), "{alt}");
+    assert_eq!(rows[1], ["Segment 1", "Region is not West", "99", "150 (12.5%)"]);
+
+    let gantt = json!({"name": "g", "type": "ganttChart", "x": 0, "y": 0, "width": 900, "height": 300, "title": "Plan",
+        "fields": [{"role": "Task", "kind": "column", "table": "T", "name": "Task"},
+                   {"role": "StartDate", "kind": "aggregation", "table": "T", "name": "Start", "function": "Min"},
+                   {"role": "EndDate", "kind": "aggregation", "table": "T", "name": "End", "function": "Max"}],
+        "data": {"status": "ok", "columns": [
+                {"name": "Task", "role": "Task", "kind": "column", "data_type": "string"},
+                {"name": "Start", "role": "StartDate", "kind": "aggregation", "function": "Min", "data_type": "dateTime"},
+                {"name": "End", "role": "EndDate", "kind": "aggregation", "function": "Max", "data_type": "dateTime"}],
+            "rows": [["Ship", "2025-04-07", "2025-04-30"], ["Design", "2025-01-06", "2025-01-31"], ["Review", "2025-05-01", null]]}});
+    let (alt, rows, _) = told_of(gantt);
+    assert!(alt.contains("3 tasks, from") && alt.contains("2025"), "{alt}");
+    assert_eq!((rows.len(), rows[2][0].as_str()), (4, "Design"));
+}
+
+/// The lines, the trend, the forecast and the anomalies of a chart are in its description (G315).
+#[test]
+fn a_chart_says_its_lines_and_its_forecast() {
+    let mut v = json!({"name": "l", "type": "lineChart", "x": 0, "y": 0, "width": 800, "height": 400, "title": "Sales",
+        "fields": [{"role": "Category", "kind": "column", "table": "S", "name": "Day"},
+                   {"role": "Y", "kind": "measure", "table": "S", "name": "Total"}],
+        "format": {"reference_lines": [
+            {"kind": "constant", "axis": "y", "value": 25}, {"kind": "average", "axis": "y", "column": 1},
+            {"kind": "percentile", "axis": "y", "column": 1, "percentile": 90}, {"kind": "trend", "axis": "y"},
+            {"kind": "forecast", "axis": "y"}]},
+        "data": {"status": "ok",
+            "columns": [{"name": "Day", "role": "Category", "kind": "column", "data_type": "dateTime"},
+                        {"name": "Total", "role": "Y", "kind": "measure"}],
+            "rows": [["2025-01-01", 10], ["2025-01-02", 20], ["2025-01-04", 40]],
+            "forecast": {"column": 1, "series": [{"legend": null, "from": {"at": "2025-01-04", "value": 40},
+                "steps": [{"at": "2025-01-05", "value": 50, "low": 45, "high": 55}]}]}}});
+    let (alt, _, _) = told_of(v.clone());
+    let average = "Average line of Total: 23.33";
+    for want in [
+        "Constant line: 25",
+        average,
+        "Percentile 90 of Total: 36",
+        // against the days, the third point being two days after the second
+        "Trend line of Total: from 10 to 40",
+        "Forecast of Total: 50 at",
+        "between 45 and 55",
+    ] {
+        assert!(alt.contains(want), "`{want}` not in {alt}");
+    }
+    // the value from every row of the result, where the data gives it
+    v["data"]["lines"] = json!([{"column": 1, "average": 99}]);
+    let (alt, _, _) = told_of(v.clone());
+    assert!(alt.contains("Average line of Total: 99"), "{alt}");
+    // a 100 % chart draws no such line: none is told
+    v["type"] = json!("hundredPercentStackedAreaChart");
+    let (alt, _, _) = told_of(v);
+    assert!(!alt.contains("line of") && !alt.contains("Forecast"), "{alt}");
+}
+
+/// A button or a navigator that applies a bookmark goes to its page, a drillthrough button to its details; the page a reader is on
+/// already is no link, nor a bookmark without a page (G532).
+#[test]
+fn bookmarks_and_details_are_links_to_their_pages() {
+    let button = |name: &str, x: i32, b: Value| {
+        json!({"name": name, "type": "actionButton", "x": x, "y": 400, "width": 100, "height": 40,
+               "text": {"content": name}, "interaction": {"button": b}})
+    };
+    let nav = json!({"name": "n", "type": "bookmarkNavigator", "x": 20, "y": 20, "width": 600, "height": 40});
+    let mut s = report(json!([
+        {"name": "p1", "display_name": "First", "width": 1280, "height": 720, "visuals": [nav,
+            button("there", 20, json!({"kind": "Bookmark", "bookmark": "b2", "enabled": true})),
+            button("here", 200, json!({"kind": "Bookmark", "bookmark": "b1", "enabled": true})),
+            button("details", 400, json!({"kind": "Drillthrough", "page": "p2", "enabled": true})),
+            button("greyed", 600, json!({"kind": "Drillthrough", "page": "p2", "enabled": false}))]},
+        {"name": "p2", "display_name": "Second", "width": 800, "height": 600, "visuals": []}
+    ]));
+    s["bookmarks"] = json!({"bookmarks": [
+        {"name": "b1", "display_name": "Start", "page": "p1"},
+        {"name": "b2", "display_name": "Story", "page": "p2"},
+        {"name": "b3", "display_name": "Anywhere"}]});
+    let info = pdf_read::inspect(&pdf(&s, &[0, 1]).bytes).unwrap();
+    let links = &info.pages[0].links;
+    let mut names: Vec<&str> = links.iter().map(|l| l.contents.as_str()).collect();
+    names.sort_unstable();
+    // (a button of this test draws no words: its link is named by the page)
+    assert_eq!(names, ["Second", "Second", "Story"], "{links:?}");
+    assert!(links.iter().all(|l| l.page == Some(1)), "{links:?}");
+    assert!(info.ua_issues().is_empty(), "{:?}", info.ua_issues());
+}
+
+/// What is too large to be drawn as vectors is placed as an image, with the links of what it shows where they were (G532).
+#[test]
+fn a_part_placed_as_an_image_keeps_its_links() {
+    let table = json!({"name": "tb", "type": "tableEx", "x": 20, "y": 100, "width": 400, "height": 200,
+        "fields": [{"role": "Values", "name": "Site"}],
+        "data": {"status": "ok", "columns": [{"name": "Site", "kind": "column", "data_type": "string"}],
+            "rows": [["here"], ["there"]],
+            "cell_styles": [{"r": 0, "c": 0, "url": "https://example.com/here"}]}});
+    let s =
+        report(json!([{"name": "p1", "display_name": "P", "width": 640, "height": 360, "visuals": [table]}]));
+    let fonts = FontBook::bundled_only();
+    let links = |cap: usize| {
+        let _vector = canvas::VectorScope::with_cap(cap);
+        let (_, body) = record_page(&s, 0, &HashMap::<String, Vec<u8>>::new(), &fonts, &opts()).unwrap();
+        let (body, _) = body.unwrap();
+        fn placed(body: &canvas::LayerBody) -> bool {
+            match body {
+                canvas::LayerBody::Raster(..) => true,
+                canvas::LayerBody::Vector(ops) => {
+                    (ops.iter()).any(|op| matches!(op, canvas::Op::Layer { body, .. } if placed(body)))
+                }
+            }
+        }
+        (placed(&body), canvas::links_in(body))
+    };
+    let (image, kept) = links(4);
+    let (vectors, drawn) = links(canvas::MAX_VECTOR_OPS);
+    assert!(image && !vectors);
+    assert_eq!(drawn.len(), 1);
+    assert_eq!(kept, drawn);
+}

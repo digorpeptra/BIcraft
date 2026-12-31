@@ -204,6 +204,8 @@ pub(crate) fn source_options(
         clock_local_offset_minutes: Some(crate::clock::offset_at_serial_ms(now)),
         local_zone: crate::clock::local_clock().zone(),
         stored_text: false,
+        currencies: Vec::new(),
+        wider_text: false,
         // the privacy firewall, with the user's levels; the file's option to ignore them only
         // once the user confirmed it
         privacy: crate::source_settings::privacy_of(model, privacy, table),
@@ -211,8 +213,10 @@ pub(crate) fn source_options(
         reuse: None,
         cancel: None,
         requests: None,
+        rows_read: None,
         by_rows: false,
         later: false,
+        moments: false,
     }
 }
 
@@ -227,6 +231,15 @@ fn moved_drive(text: &str) -> &'static str {
     } else {
         ""
     }
+}
+
+/// The source columns that a table of `columns` holds as a currency ([`SourceOptions::currencies`]).
+pub(crate) fn currencies(columns: &[bicraft_model::Column]) -> Vec<String> {
+    columns
+        .iter()
+        .filter(|c| c.expression.is_none() && c.data_type == bicraft_model::DataType::Decimal)
+        .map(|c| c.source_column.clone().unwrap_or_else(|| c.name.clone()))
+        .collect()
 }
 
 /// A load error, with what to do when the query needs files and no data root was given.
