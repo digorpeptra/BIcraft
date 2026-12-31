@@ -1,7 +1,7 @@
 {
   "title": "BIcraft serve",
   "uid": "bicraft-serve",
-  "description": "bicraft serve: requests, command latency, queue, memory against the limit, evictions, spill, aggregation builds, drain (docs/kubernetes.md, Observability). No model data is exported.",
+  "description": "bicraft serve: requests, command latency, queue, memory against the limit, evictions, spill, aggregation builds, drain (docs/server/kubernetes.md, Observability). No model data is exported.",
   "tags": ["bicraft", "mcp"],
   "timezone": "browser",
   "schemaVersion": 39,

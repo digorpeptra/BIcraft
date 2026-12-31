@@ -13,7 +13,7 @@ This shows what would be written in the settings of the agents found on your com
 bicraft-cli setup --dry-run
 ```
 
-Run it again without `--dry-run` to write it, then restart the agent. [Setup](../mcp.md#setup) lists the
+Run it again without `--dry-run` to write it, then restart the agent. [Setup](../agents/mcp.md#setup) lists the
 agents it knows and what to write for another one.
 
 ## Ask

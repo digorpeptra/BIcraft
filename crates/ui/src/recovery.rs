@@ -1,4 +1,4 @@
-//! Auto-recovery and autosave in the window (docs/recovery.md): the prompt shown when the open
+//! Auto-recovery and autosave in the window (docs/dev/recovery.md): the prompt shown when the open
 //! file has unsaved edits a crash, a closed tab or a dropped server view left (`recovery.apply`
 //! or `recovery.discard`), the File view's list of recoverable files, the status bar's hint, and
 //! "Save automatically" for PBIP projects. Everything runs through the engine's `recovery.*` and
@@ -102,13 +102,17 @@ fn offer_note(l: Lang, o: &Value) -> Option<&'static str> {
     let copy = o.get("copy").and_then(Value::as_bool) == Some(true);
     match o.get("base").and_then(Value::as_str) {
         Some("same") => None,
+        Some("changed") if copy && o.get("merges").and_then(Value::as_bool) == Some(true) => Some(l.t(
+            "The file changed since these edits were made: they will come beside what changed in it.",
+            "Le fichier a changé depuis ces modifications : elles viendront à côté de ce qui y a changé.",
+        )),
         Some("changed") if copy => Some(l.t(
             "The file changed since these edits were made: recovering replaces its model and report with the recovery copy.",
             "Le fichier a changé depuis ces modifications : la récupération remplace son modèle et son rapport par la copie de récupération.",
         )),
         Some("changed") => Some(l.t(
-            "The file changed since these edits were made and no recovery copy was kept: they cannot be replayed safely.",
-            "Le fichier a changé depuis ces modifications et aucune copie de récupération n'a été gardée : elles ne peuvent pas être rejouées sans risque.",
+            "The file changed since these edits were made: they will be made again on it as it is now, one by one, up to the first that no longer applies.",
+            "Le fichier a changé depuis ces modifications : elles seront refaites une par une sur le fichier tel qu'il est maintenant, jusqu'à la première qui ne s'applique plus.",
         )),
         _ => Some(l.t("The file is gone.", "Le fichier n'existe plus.")),
     }

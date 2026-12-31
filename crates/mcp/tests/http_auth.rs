@@ -1,4 +1,4 @@
-//! Authentication of the MCP Streamable HTTP endpoint (docs/auth.md), over real sockets: the 401
+//! Authentication of the MCP Streamable HTTP endpoint (docs/server/auth.md), over real sockets: the 401
 //! challenge and the protected resource metadata (MCP authorization, RFC 9728, RFC 6750), OIDC
 //! bearer JWTs from a loopback identity provider, API tokens, the trusted identity header from
 //! trusted and untrusted peers, the workspace ACL (a closed workspace looks missing), duplicate

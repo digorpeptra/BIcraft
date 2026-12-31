@@ -13,9 +13,13 @@ const TAGS: [(&str, i64); 6] = [
     ("X", 3),
 ];
 
-/// A sale of each tag in 2020, of the product named as it, and one of 1 in 2022.
+/// A sale of each tag in 2020, of the product named as it, and one of 1 in 2022; two grades, tied to nothing.
 fn sales() -> Few {
     let mut d = Few::new();
+    for (id, grade) in [(1, 1), (2, 3)] {
+        let cells = [("Id", CellValue::Int(id)), ("Grade", CellValue::Int(grade))];
+        d.row("Info", &cells);
+    }
     for (day, year) in [(44_180.0, 2020), (44_562.0, 2022)] {
         let day = CellValue::DateTime(day);
         d.row("Cal", &[("Date", day), ("Year", CellValue::Int(year))]);
@@ -142,6 +146,37 @@ fn a_total_filtered_by_a_measure_is_that_of_the_groups_shown() {
         shown(s, &v)
     });
     assert_eq!(got["totals"], json!([null, null, 44]));
+}
+
+/// No relationship leads from the grades to the sales, so that no grade kept, or none, filters them: the total is that of every
+/// sale, though the filter on the measure leaves no row. The source sent no group that the filter drops, and read live the
+/// total was missing.
+#[test]
+fn a_total_beside_a_table_tied_to_nothing_is_that_of_every_sale() {
+    let none = || {
+        (
+            "visual.filter",
+            json!({"field": "Sum(Sales[Qty])", "op": "=", "value": 5}),
+        )
+    };
+    let every: i64 = TAGS.iter().map(|(_, qty)| qty + 1).sum();
+    let asked = |kind: &str, by: (&str, &str)| {
+        let fields = [by, ("Values", "Sum(Sales[Qty])")];
+        everywhere(&|s| {
+            let v = add(s, kind, &fields, &[none()]);
+            shown(s, &v)
+        })
+    };
+    let got = asked("tableEx", ("Values", "Info[Grade]"));
+    assert_eq!(
+        (&got["rows"], &got["totals"]),
+        (&json!([]), &json!([null, every]))
+    );
+    let got = asked("pivotTable", ("Rows", "Info[Grade]"));
+    assert_eq!(got["levels"], json!([[0, 0, [[null, every]]]]));
+    // (a product filters its sales: without one there are none)
+    let got = asked("tableEx", ("Values", "Prod[Name]"));
+    assert_eq!((&got["rows"], &got["totals"]), (&json!([]), &json!([null, null])));
 }
 
 /// The groups kept are the filter of the whole visual where its rows do not say them: a matrix with columns, a measure that goes

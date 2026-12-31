@@ -562,6 +562,10 @@ fn metas(t: &TableInfo) -> Vec<ColMeta> {
                 fam(&c.ty)
             },
             int: (c.unsupported.is_none() && fam(&c.ty) == Fam::Int).then(|| int_ty(&c.ty)),
+            dec: match &c.ty {
+                Type::Decimal { scale, .. } if c.unsupported.is_none() => Some(*scale),
+                _ => None,
+            },
             unnamed: None,
             // BIcraft follows none of DuckDB's collations: comparing by one is refused
             coll: c.collation.as_ref().map(|_| Coll::Unknown),

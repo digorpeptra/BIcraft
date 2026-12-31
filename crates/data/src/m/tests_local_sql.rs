@@ -1242,3 +1242,37 @@ fn duckdb_columns_with_a_collation_are_not_compared_by_their_bytes() {
         assert_eq!(bicraft_duck(&o, &path, sql).unwrap().rows.len(), rows, "{sql}");
     }
 }
+
+/// G460: a `COALESCE`, a `CASE` and the greatest of values have one scale, whichever is taken. The answers are DuckDB
+/// 2.0.1's own, asked on 2026-12-31.
+#[test]
+fn a_decimal_among_whole_numbers_keeps_its_scale() {
+    let (_dir, o, path) = duck_file("duck-scales", "localsql");
+    let of = "FROM (SELECT CAST(NULL AS DECIMAL(9,2)) AS x UNION ALL SELECT 7.5) t ORDER BY 1";
+    for (what, want) in [
+        ("COALESCE(x, 0)", ["0.00", "7.50"]),
+        ("CASE WHEN x IS NULL THEN 1 ELSE x END", ["1.00", "7.50"]),
+        ("greatest(x, 3)", ["3.00", "7.50"]),
+        ("COALESCE(x, 1.5)", ["1.50", "7.50"]),
+        ("COALESCE(x, 1.123)", ["1.123", "7.500"]),
+        ("COALESCE(x, 0) * 2", ["0.00", "15.00"]),
+    ] {
+        for sql in [
+            format!("SELECT CAST({what} AS VARCHAR) AS a {of}"),
+            format!("SELECT CAST(y AS VARCHAR) AS a FROM (SELECT {what} AS y {of}) ORDER BY 1"),
+        ] {
+            let rel = bicraft_duck(&o, &path, &sql).unwrap();
+            let got: Vec<String> = rel
+                .rows
+                .iter()
+                .map(|r| match &r[0] {
+                    Val::Text(t) => t.to_string(),
+                    v => panic!("{sql}: {v:?}"),
+                })
+                .collect();
+            let mut want = want.map(String::from).to_vec();
+            want.sort();
+            assert_eq!(got, want, "{sql}");
+        }
+    }
+}

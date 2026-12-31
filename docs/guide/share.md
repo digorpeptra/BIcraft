@@ -73,7 +73,7 @@ an open page shows the new figures by itself, within a minute.
 
 ## Going further
 
-- People can read in a browser and sign in with their company account: [authentication](../auth.md). For now they
+- People can read in a browser and sign in with their company account: [authentication](../server/auth.md). For now they
   see a report there only once someone who may edit it has opened it on the server.
-- A reader can be held to some rows, their region for instance: [model roles](../auth.md#model-roles).
-- A report can be shown inside another site: [embedding](../embedding.md).
+- A reader can be held to some rows, their region for instance: [model roles](../server/auth.md#model-roles).
+- A report can be shown inside another site: [embedding](../server/embedding.md).

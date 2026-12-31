@@ -821,8 +821,17 @@ fn m_visible(s: &str) -> String {
     out
 }
 
-/// Makes the columns of whole numbers of a workbook's item decimal when its sheet has numbers that are not
-/// whole past the first rows, which the type would round.
+/// The type that keeps what `ty` drops of a value it takes: the decimals of a number, the time of a day.
+fn keeping(ty: EnteredType) -> Option<EnteredType> {
+    match ty {
+        EnteredType::Whole => Some(EnteredType::Number),
+        EnteredType::Date => Some(EnteredType::DateTime),
+        _ => None,
+    }
+}
+
+/// Makes the columns of whole numbers of a workbook's item decimal, and those of dates moments, when its sheet
+/// has numbers that are not whole past the first rows (a time is one), which the type would round.
 fn decimals_after(columns: &mut [Typed], d: &Draft, opts: &SourceOptions) {
     let file = d.steps.first().and_then(|(_, source)| {
         let book = source.strip_prefix("Excel.Workbook(")?;
@@ -832,14 +841,14 @@ fn decimals_after(columns: &mut [Typed], d: &Draft, opts: &SourceOptions) {
         return;
     };
     for i in super::lib::source::fractions(&mut interp, &file, &d.name, d.kind) {
-        if let Some(c) = columns.get_mut(i).filter(|c| c.ty == EnteredType::Whole) {
-            c.ty = EnteredType::Number;
+        if let Some(c) = columns.get_mut(i) {
+            c.ty = keeping(c.ty).unwrap_or(c.ty);
         }
     }
 }
 
 /// Makes decimal the columns of whole numbers that have a decimal further than the rows their types were found
-/// from: the type would round it without a word. The rows are read once more, converted as the load does, and
+/// from, and moments those of dates that have a time of day there: the type would drop it without a word. The rows are read once more, converted as the load does, and
 /// none is kept.
 fn decimals_further(
     columns: &mut [Typed],
@@ -850,7 +859,7 @@ fn decimals_further(
 ) {
     let whole: Vec<&str> = columns
         .iter()
-        .filter(|c| c.ty == EnteredType::Whole)
+        .filter(|c| keeping(c.ty).is_some())
         .map(|c| c.name.as_str())
         .collect();
     if whole.is_empty() {
@@ -867,7 +876,7 @@ fn decimals_further(
         last = "__bicraft_whole".into();
         steps.push((last.clone(), kept));
     }
-    let trace = crate::stamp::Trace::new();
+    let trace = crate::stamp::Trace::with_times();
     let opts = SourceOptions {
         trace: Some(trace.clone()),
         ..opts.clone()
@@ -887,10 +896,15 @@ fn decimals_further(
     };
     // (a query that fails later is the load's to report; what was met until then counts)
     let _ = super::load_m_streamed_counting(&let_text(&steps, &last), &opts, &mut sink);
-    let found = trace.rounded_columns();
-    for c in columns.iter_mut().filter(|c| c.ty == EnteredType::Whole) {
-        if found.iter().any(|(name, _)| *name == c.name) {
-            c.ty = EnteredType::Number;
+    let (rounded, timed) = (trace.rounded_columns(), trace.timed_columns());
+    for c in columns {
+        let lost = match c.ty {
+            EnteredType::Whole => rounded.iter().any(|(name, _)| *name == c.name),
+            EnteredType::Date => timed.contains(&c.name),
+            _ => false,
+        };
+        if let Some(ty) = keeping(c.ty).filter(|_| lost) {
+            c.ty = ty;
         }
     }
 }
@@ -927,13 +941,22 @@ struct Seen {
     /// It has a mark for a missing value there.
     marked: bool,
     fraction: bool,
+    /// It has a time of day in a column of dates.
+    timed: bool,
     code: bool,
 }
 
 impl Seen {
     /// The next row's value of a column of type `ty`; `decimal`: the culture's separator; `quoted`: the
-    /// source writes its numbers otherwise than its texts.
-    fn add(&mut self, v: &CellValue, ty: EnteredType, decimal: char, quoted: bool) {
+    /// source writes its numbers otherwise than its texts; `timed`: whether a text reads as a moment.
+    fn add(
+        &mut self,
+        v: &CellValue,
+        ty: EnteredType,
+        decimal: char,
+        quoted: bool,
+        timed: impl Fn(&str) -> bool,
+    ) {
         self.rows += 1;
         let text = match v {
             CellValue::Null => return,
@@ -954,6 +977,13 @@ impl Seen {
                     Some(t) => CellValue::Text(t.to_string()),
                     None => v.clone(),
                 });
+            }
+            EnteredType::Date => {
+                self.timed |= match (v, text) {
+                    (CellValue::DateTime(x) | CellValue::Real(x), _) => x.fract() != 0.0,
+                    (_, Some(t)) => t.contains(':') && timed(t),
+                    _ => false,
+                };
             }
             EnteredType::Whole => match (v, text) {
                 (CellValue::Real(x), _) => self.fraction |= x.fract() != 0.0,
@@ -988,6 +1018,7 @@ impl Seen {
             }
             EnteredType::Whole if self.code => EnteredType::Text,
             EnteredType::Whole if self.fraction => EnteredType::Number,
+            EnteredType::Date if self.timed => EnteredType::DateTime,
             _ => ty,
         }
     }
@@ -1077,8 +1108,11 @@ impl Check {
             CellValue::Text(t) => Some(t.as_str()),
             _ => None,
         };
-        seen.add(v, *ty, self.decimal, self.quoted);
         let culture = if *mixed && !own { &self.plain } else { &self.info };
+        let timed = |t: &str| {
+            entered::converted(&entered::cleaned(t, chars), EnteredType::DateTime, culture).is_some()
+        };
+        seen.add(v, *ty, self.decimal, self.quoted, timed);
         w.add(text, |t| {
             entered::converted(&entered::cleaned(t, chars), *ty, culture)
         });

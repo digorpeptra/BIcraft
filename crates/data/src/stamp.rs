@@ -61,20 +61,28 @@ struct Inner {
     unread: Vec<(String, usize)>,
     /// The columns a type step makes whole numbers, each with what it rounded.
     losing: Vec<(String, Losing)>,
+    /// The columns a type step makes dates, each with a time of day it dropped, when asked for.
+    timed: Vec<(String, Losing)>,
+    watching_times: bool,
 }
 
 /// The number that a column's type step rounded, as one that came with decimals: the first of them in their
 /// order, so that the threads of a load say the same whichever is ahead.
 #[derive(Debug, Clone)]
-pub(crate) struct Losing(Arc<AtomicU64>);
+pub(crate) struct Losing(Arc<AtomicU64>, bool);
 
 impl Losing {
     /// Of no number yet: above every one.
     const NONE: u64 = u64::MAX;
     const SIGN: u64 = 1 << 63;
 
-    fn new() -> Self {
-        Self(Arc::new(AtomicU64::new(Self::NONE)))
+    fn new(times: bool) -> Self {
+        Self(Arc::new(AtomicU64::new(Self::NONE)), times)
+    }
+
+    /// Whether it notes the dates that lose a time of day, not the numbers that lose decimals.
+    pub(crate) fn times(&self) -> bool {
+        self.1
     }
 
     /// Notes that `x` was rounded.
@@ -181,9 +189,40 @@ impl Trace {
             if let Some((_, l)) = i.losing.iter().find(|(c, _)| c == name) {
                 return l.clone();
             }
-            let made = Losing::new();
+            let made = Losing::new(false);
             i.losing.push((name.to_string(), made.clone()));
             made
+        })
+    }
+
+    /// A record of the times of day that a type of dates drops too ([`Trace::timed_columns`]): a query that asks
+    /// for dates of moments is right to, so a load does not note them.
+    pub(crate) fn with_times() -> Self {
+        let t = Self::new();
+        t.with(|i| i.watching_times = true);
+        t
+    }
+
+    /// Where the type step to dates of the column `name` notes a time of day, when that is asked for.
+    pub(crate) fn timed(&self, name: &str) -> Option<Losing> {
+        self.with(|i| {
+            if !i.watching_times {
+                return None;
+            }
+            if let Some((_, l)) = i.timed.iter().find(|(c, _)| c == name) {
+                return Some(l.clone());
+            }
+            let made = Losing::new(true);
+            i.timed.push((name.to_string(), made.clone()));
+            Some(made)
+        })
+    }
+
+    /// The columns whose type step to dates met a time of day.
+    pub(crate) fn timed_columns(&self) -> Vec<String> {
+        self.with(|i| {
+            let noted = i.timed.iter().filter(|(_, l)| l.noted().is_some());
+            noted.map(|(c, _)| c.clone()).collect()
         })
     }
 

@@ -1,11 +1,11 @@
 //! `bicraft-cli serve`: the MCP Streamable HTTP endpoint (revision 2026-07-28), one workspace per
-//! subfolder of `--root`, at `http://ADDR/w/<workspace>/mcp` (docs/web-deployment.md).
+//! subfolder of `--root`, at `http://ADDR/w/<workspace>/mcp` (docs/server/web-deployment.md).
 //!
-//! Each workspace's session runs in server mode rooted at its folder (`docs/server-mode.md`):
+//! Each workspace's session runs in server mode rooted at its folder (`docs/server/server-mode.md`):
 //! tool paths are relative to the workspace and cannot leave it. Without authentication the
 //! server listens on loopback only (127.0.0.1:7878 by default; any other address is refused).
 //! With at least one authentication mode (OIDC bearer JWTs, a trusted header behind an auth
-//! proxy, API tokens: docs/auth.md) and an ACL, every request is authenticated and any address
+//! proxy, API tokens: docs/server/auth.md) and an ACL, every request is authenticated and any address
 //! may be used. Network access (the Databricks connector of `model.refresh`) is off unless
 //! `--allow-network` or `BICRAFT_SERVER_NETWORK=1` turns it on.
 //!
@@ -14,11 +14,11 @@
 //! answer without authentication, and SIGTERM / SIGINT (Ctrl+C) drain the server gracefully:
 //! new requests get 503, running ones get `--shutdown-grace` seconds (default 30), nothing is saved
 //! implicitly. Exit code 0 when nothing was lost, 3 when requests were cancelled or sessions held
-//! unsaved changes (docs/web-deployment.md, "Operating `bicraft-cli serve`").
+//! unsaved changes (docs/server/web-deployment.md, "Operating `bicraft-cli serve`").
 //!
 //! `--read-only` serves every workspace read-only: every caller is a reader, nothing is written
 //! under the root, so several processes can serve the same folder (read replicas;
-//! docs/server-mode.md, "Read-only servers").
+//! docs/server/server-mode.md, "Read-only servers").
 //!
 //! `bicraft-cli serve token create|hash` prints API tokens and their tokens-file entries.
 
@@ -45,12 +45,12 @@ const DEFAULT_LISTEN: &str = "127.0.0.1:7878";
 const DEFAULT_GRACE_SECS: u64 = 30;
 /// Exit code of a shutdown that cancelled requests or discarded unsaved changes.
 const SHUTDOWN_LOST: u8 = 3;
-/// What a server that sizes itself leaves aside first (docs/beyond-ram.md, "What a server holds beyond its limit").
+/// What a server that sizes itself leaves aside first (docs/dev/beyond-ram.md, "What a server holds beyond its limit").
 const SERVER_BASE: u64 = 256 << 20;
 /// The memory limit of a server whose system says nothing of its memory (Windows, macOS) and
-/// that was given none (docs/server-mode.md, "Caps").
+/// that was given none (docs/server/server-mode.md, "Caps").
 const FALLBACK_MEMORY_LIMIT: u64 = 4 << 30;
-/// The longest DAX `timeout_ms` a server accepts without `--max-dax-timeout` (docs/server-mode.md,
+/// The longest DAX `timeout_ms` a server accepts without `--max-dax-timeout` (docs/server/server-mode.md,
 /// "Caps").
 const DEFAULT_MAX_DAX_TIMEOUT_SECS: u64 = 120;
 
@@ -74,12 +74,12 @@ pub(crate) struct AuthFlags {
     /// `--require-bound-tokens`: OIDC access tokens must be certificate-bound (RFC 8705).
     pub require_bound_tokens: bool,
     pub grants: Vec<String>,
-    /// `--reader-grant`: read-only grants (docs/auth.md "Roles").
+    /// `--reader-grant`: read-only grants (docs/server/auth.md "Roles").
     pub reader_grants: Vec<String>,
     /// `--owner-grant`: editors who also manage the workspace's browser logins.
     pub owner_grants: Vec<String>,
     /// `--embed-origin ORIGIN`, repeatable: the sites allowed to frame the embed page
-    /// (docs/embedding.md).
+    /// (docs/server/embedding.md).
     pub embed_origins: Vec<String>,
     /// `--embed-secret-file FILE`: the secret embed tokens are signed with.
     pub embed_secret_file: Option<PathBuf>,
@@ -96,13 +96,13 @@ pub(crate) struct ServeOptions {
     pub max_connections: Option<usize>,
     /// `--max-connections-per-address N`: open connections per client address (default 32).
     /// Behind an ingress or the controller's gateway every request comes from the proxy, so this
-    /// caps the whole server (docs/web-deployment.md, "Load tests").
+    /// caps the whole server (docs/server/web-deployment.md, "Load tests").
     pub max_connections_per_address: Option<usize>,
     /// `--allow-network`; `false` leaves the decision to `BICRAFT_SERVER_NETWORK`.
     pub allow_network: bool,
     /// `--connect-near IP:PORT`: addresses of this machine or its link the connectors may reach.
     pub connect_near: Vec<SocketAddr>,
-    /// `--proxy URL`, `--no-proxy LIST` and `--proxy-resolves` (docs/proxy.md).
+    /// `--proxy URL`, `--no-proxy LIST` and `--proxy-resolves` (docs/dev/proxy.md).
     pub proxy: Option<String>,
     pub no_proxy: Option<String>,
     pub proxy_resolves: bool,
@@ -124,7 +124,7 @@ pub(crate) struct ServeOptions {
     pub log_format: Option<LogFormat>,
     /// `--no-viewer`: no live viewer at `/w/<id>/view/`.
     pub no_viewer: bool,
-    /// `--ui html|egui`: the page the viewer's address opens (docs/webui.md).
+    /// `--ui html|egui`: the page the viewer's address opens (docs/dev/webui.md).
     pub ui: Ui,
     /// `--viewer-copies N`: read-only copies of saved files kept for readers (default 1).
     pub viewer_copies: Option<usize>,
@@ -144,7 +144,7 @@ pub(crate) struct ServeOptions {
     /// `--view-idle SECS`: an unused document view closes after this long (default 1800).
     pub view_idle_secs: Option<u64>,
     /// `--recovery-dir DIR`: editor sessions journal their unsaved edits there (`None`:
-    /// `BICRAFT_RECOVERY_DIR`, else no journal; docs/recovery.md).
+    /// `BICRAFT_RECOVERY_DIR`, else no journal; docs/dev/recovery.md).
     pub recovery_dir: Option<PathBuf>,
     /// `--allow-autosave`: the UI may save PBIP projects automatically.
     pub allow_autosave: bool,
@@ -156,7 +156,7 @@ pub(crate) struct ServeOptions {
     /// `--local-offset OFFSET`: M's local clock (`DateTime.LocalNow()`): `±HH:MM`, minutes, `UTC`
     /// or `machine` (`None`: UTC, or the machine's zone when `TZ` is set; docs/formats/data-sources.md).
     pub local_offset: Option<String>,
-    /// `--rate-limit PER_MINUTE[:BURST]`: requests per identity (docs/auth.md, "Rate limits").
+    /// `--rate-limit PER_MINUTE[:BURST]`: requests per identity (docs/server/auth.md, "Rate limits").
     pub rate_limit: Option<RateLimit>,
     /// `--auth-failure-limit PER_MINUTE[:BURST]`: failed authentications per client address.
     pub auth_failure_limit: Option<RateLimit>,
@@ -183,7 +183,7 @@ pub(crate) struct ServeOptions {
     /// under the root (read replicas of one folder).
     pub read_only: bool,
     /// `--lang TAG`: the language of the words BIcraft writes in a report for a reader who gives none
-    /// (docs/server-mode.md, "The reader's language").
+    /// (docs/server/server-mode.md, "The reader's language").
     pub ui_language: Option<bicraft_engine::UiLanguage>,
     /// `--tls-client-crl FILE`, repeatable (PEM or DER, with `--tls-client-ca`): revocation
     /// lists a client certificate is checked against.
@@ -335,8 +335,7 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
             }
             "--local-offset" => {
                 let v = value(&mut it, a)?;
-                bicraft_engine::LocalClock::parse(v, Some(machine_offset()))
-                    .map_err(|e| usage(format!("--local-offset {e}")))?;
+                given_clock(v).map_err(|e| usage(format!("--local-offset {e}")))?;
                 local_offset = Some(v.to_string());
             }
             "--view-idle" => {
@@ -522,7 +521,7 @@ fn call_time(flag: &str, v: &str) -> Result<u64, Failure> {
 /// The process' memory limit in server mode, and where it comes from: `--memory-limit`, else
 /// `BICRAFT_MEMORY_LIMIT`, else two thirds of what the system gives the process but for 256 MiB
 /// (`system`: a container's limit or the machine's memory), else 4 GiB. A server always has
-/// one (docs/server-mode.md, "Caps"); a variable saying `none` is refused.
+/// one (docs/server/server-mode.md, "Caps"); a variable saying `none` is refused.
 pub(crate) fn memory_limit(
     flag: Option<u64>,
     env: Option<&str>,
@@ -562,7 +561,7 @@ pub(crate) fn server_clock(
     env_var: &dyn Fn(&str) -> Option<String>,
 ) -> Result<bicraft_engine::LocalClock, String> {
     match flag {
-        Some(v) => bicraft_engine::LocalClock::parse(v, Some(machine_offset())),
+        Some(v) => given_clock(v),
         None if env_var("TZ").is_some_and(|t| !t.trim().is_empty()) => {
             Ok(bicraft_engine::LocalClock::Zone(machine_offset()))
         }
@@ -570,12 +569,23 @@ pub(crate) fn server_clock(
     }
 }
 
+/// The clock `--local-offset` gives: an offset, a word, or the name of a time zone.
+fn given_clock(text: &str) -> Result<bicraft_engine::LocalClock, String> {
+    bicraft_engine::LocalClock::parse(text, Some(machine_offset())).or_else(|e| {
+        let zone = bicraft_locale::calendar::zone_offsets(text).ok_or(e)?;
+        Ok(bicraft_engine::LocalClock::Named(
+            text.trim().to_string(),
+            Arc::new(zone),
+        ))
+    })
+}
+
 /// The local clock as the start line says it; `known`: the machine's zone was found.
 fn clock_text(clock: &bicraft_engine::LocalClock, known: bool) -> String {
     match clock {
         bicraft_engine::LocalClock::Zone(_) if !known => {
-            "UTC, because the machine's time zone was not found: no zone file for the name in TZ? Give TZ \
-             as a rule (CET-1CEST,M3.5.0,M10.5.0/3) or use --local-offset"
+            "UTC, because the machine's time zone was not found: TZ names no zone there is. Give TZ \
+             a name (Europe/Paris) or a rule (CET-1CEST,M3.5.0,M10.5.0/3), or use --local-offset"
                 .into()
         }
         c => c.describe(),
@@ -709,7 +719,7 @@ pub(crate) fn auth_config(
             p.cert_header = Some(h.clone()).filter(|h| !h.is_empty());
         }
     }
-    // set by the workspace controller on its pods (docs/kubernetes.md, "The gateway")
+    // set by the workspace controller on its pods (docs/server/kubernetes.md, "The gateway")
     if let Some(h) = env("BICRAFT_GATEWAY_SCOPE_HEADER").filter(|h| !h.is_empty()) {
         c.proxy
             .as_mut()
@@ -717,7 +727,7 @@ pub(crate) fn auth_config(
             .scope_header = Some(h);
     }
     c.require_bound_tokens |= flags.require_bound_tokens;
-    // editor grants, then reader grants (docs/auth.md "Roles": the highest matching access wins,
+    // editor grants, then reader grants (docs/server/auth.md "Roles": the highest matching access wins,
     // so the order does not matter)
     for (var, from_flags, access) in [
         ("BICRAFT_AUTH_GRANTS", &flags.grants, Access::Editor),
@@ -737,7 +747,7 @@ pub(crate) fn auth_config(
             c.acl.grants.push(Grant::parse_text_as(&g, access)?);
         }
     }
-    // embedding (docs/embedding.md): the framing origins and the embed tokens' secret
+    // embedding (docs/server/embedding.md): the framing origins and the embed tokens' secret
     let mut origins = env_list(env, "BICRAFT_EMBED_ORIGINS");
     origins.extend(flags.embed_origins.iter().cloned());
     for o in origins {
@@ -756,7 +766,7 @@ pub(crate) fn auth_config(
     }
     if (!c.embed_origins.is_empty() || c.embed_key.is_some()) && !c.any_mode() {
         return Err(
-            "--embed-origin and --embed-secret-file need an authentication mode (docs/embedding.md: an owner issues the embed tokens)"
+            "--embed-origin and --embed-secret-file need an authentication mode (docs/server/embedding.md: an owner issues the embed tokens)"
                 .into(),
         );
     }
@@ -908,7 +918,7 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
             return Err(usage(format!(
                 "serve: --listen {} is not a loopback address: configure authentication first \
                  (--oidc-issuer, --api-tokens, --trusted-proxy or --auth-config, plus --grant or --reader-grant; \
-                 docs/auth.md)",
+                 docs/server/auth.md)",
                 o.listen.ip()
             )));
         }
@@ -919,7 +929,7 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
             ));
         }
     }
-    // a server always has a memory limit (docs/server-mode.md, "Caps")
+    // a server always has a memory limit (docs/server/server-mode.md, "Caps")
     let (memory, memory_source) = memory_limit(
         o.memory_limit,
         env_var("BICRAFT_MEMORY_LIMIT").as_deref(),
@@ -1045,13 +1055,13 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
         .map_err(|e| usage(format!("serve: --local-offset {e}")))?;
     let clock_line = clock_text(&clock, bicraft_locale::calendar::machine_zone_is_known());
     bicraft_engine::set_local_clock(clock);
-    // the UI control channel (docs/web-deployment.md): the operator's token
+    // the UI control channel (docs/server/web-deployment.md): the operator's token
     // (BICRAFT_VIEWER_CONTROL_TOKEN), else a new one written, never printed, to an owner-only file
     let mut control_file = None;
     if o.viewer_control {
         if !bicraft_view::webui::available() {
             return Err(usage(
-                "--viewer-control: this bicraft was built without the browser app that takes the requests (docs/webui.md)",
+                "--viewer-control: this bicraft was built without the browser app that takes the requests (docs/dev/webui.md)",
             ));
         }
         let given = env_var("BICRAFT_VIEWER_CONTROL_TOKEN").filter(|t| !t.trim().is_empty());
@@ -1448,7 +1458,7 @@ fn token(args: &[String]) -> Result<u8, Failure> {
             errln!(
                 "An embed token for {} in workspace {}, id {}, valid until {} (Unix time): put it in the \
                  embed page's URL fragment (#token=…), never in its query; an owner revokes it by its id \
-                 (docs/embedding.md).",
+                 (docs/server/embedding.md).",
                 request.file,
                 request.workspace,
                 issued.id,
@@ -1592,7 +1602,12 @@ mod tests {
         let o = parse(&args(&["--root", "r", "--local-offset", "+02:00"])).unwrap();
         assert_eq!(o.local_offset.as_deref(), Some("+02:00"));
         assert!(parse(&args(&["--root", "r", "--local-offset", "machine"])).is_ok());
-        for bad in ["Europe/Paris", "+15:00", ""] {
+        let zone = server_clock(Some("Europe/Paris"), &|_| None).unwrap();
+        assert_eq!(zone.describe(), "the time zone Europe/Paris");
+        // 15 January and 15 July 2026
+        assert_eq!(zone.offset_at(1_768_478_400_000), 60);
+        assert_eq!(zone.offset_at(1_784_116_800_000), 120);
+        for bad in ["Europe/Nowhere", "+15:00", ""] {
             assert!(
                 parse(&args(&["--root", "r", "--local-offset", bad])).is_err(),
                 "{bad}"

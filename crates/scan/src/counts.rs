@@ -1,5 +1,5 @@
 //! The rows of each value in each group, as lists: what a [`Histogram`](crate::Histogram) counts, for
-//! groups and codes too many for one, or more of them than there are rows (`docs/storage-engine.md`,
+//! groups and codes too many for one, or more of them than there are rows (`docs/dev/storage-engine.md`,
 //! "Rows per value").
 //!
 //! The workers write each row's place among the (group, code) pairs to the part it falls in, the

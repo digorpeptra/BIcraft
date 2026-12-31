@@ -22,9 +22,11 @@ use crate::visual_project::{BuiltinProject, Project};
 
 mod calendar;
 mod gauge;
-mod linearea;
+pub(crate) mod linearea;
+mod map;
 mod mekko;
 mod org;
+mod ring;
 mod sankey;
 mod scatter;
 mod venn;
@@ -61,6 +63,8 @@ pub enum PropKind {
     TextList,
     /// A text, at most 200 characters (a label, a series name, a date).
     Text,
+    /// The name of one of the fields of a role, as the visual shows it: a drop-down of them, the first when unset.
+    OneOf(&'static str),
     /// One of the listed values (`value`, display name): a drop-down in the format pane.
     Enum(&'static [(&'static str, &'static str)]),
     /// A text size in points (6 to 60), as the text cards' `fontSize`.
@@ -322,14 +326,22 @@ pub const VISUALS: &[Def] = &[
     crate::table_pack::card::DEF,
     crate::table_pack::slicer::DEF,
     crate::table_pack::matrix::DEF,
+    map::DEF,
+    ring::DEF,
 ];
 
 pub(crate) const KIT_TS: &str = include_str!("chart_pack/kit.ts");
 pub(crate) const BASE_TS: &str = include_str!("chart_pack/base.ts");
+/// The sine and the cosine of the gauge and the ring.
+const ARCS_TS: &str = include_str!("chart_pack/arcs.ts");
 /// One spelling for a value two columns share (the Sankey, the organization chart).
 const SPELLINGS_TS: &str = include_str!("chart_pack/spellings.ts");
 /// One series in colour, the others in grey, and notes on the curve (the Line / Area+).
 const STORY_TS: &str = include_str!("chart_pack/story.ts");
+/// Events over a curve (the Line / Area+).
+const EVENTS_TS: &str = include_str!("chart_pack/events.ts");
+/// Zones coloured by thresholds (the Scatter+), or between two values or dates (the Line / Area+).
+const BANDS_TS: &str = include_str!("chart_pack/bands.ts");
 /// Moves a drawing larger than its visual (the organization chart's tree).
 const PAN_TS: &str = include_str!("chart_pack/pan.ts");
 pub(crate) const LAYOUTS_TS: &str = include_str!("chart_pack/layouts.ts");
@@ -350,6 +362,7 @@ pub fn find(name: &str) -> Option<&'static Def> {
 fn role_max(d: &Def, role: &str) -> usize {
     match bicraft_render::chart_pack::multi_role(d.kind) {
         Some((m, max)) if m == role => max,
+        _ if scatter::THRESHOLD_ROLES.contains(&role) => bicraft_render::chart_pack::bands::MAX_THRESHOLDS,
         _ if role == TOOLTIPS.name => bicraft_render::chart_pack::MAX_TOOLTIPS,
         _ => 1,
     }
@@ -379,6 +392,8 @@ pub fn capabilities(d: &Def) -> Value {
                 PropKind::TextList | PropKind::Text => json!({"text": true}),
                 PropKind::FontSize => json!({"formatting": {"fontSize": true}}),
                 PropKind::FontFamily => json!({"formatting": {"fontFamily": true}}),
+                // (the items are the visual's: its TypeScript gives them)
+                PropKind::OneOf(_) => json!({"enumeration": []}),
                 PropKind::Enum(items) => json!({"enumeration": items
                     .iter()
                     .map(|(value, display)| json!({"value": value, "displayName": display}))
@@ -392,6 +407,7 @@ pub fn capabilities(d: &Def) -> Value {
         );
     }
     crate::visual_runtime::add_text_objects(&mut objects, d.text);
+    crate::identity::add_objects(&mut objects, d.kind);
     let mut caps = json!({
         "dataRoles": roles,
         "dataViewMappings": [{"conditions": [cond], "categorical": (d.categorical)()}],
@@ -428,6 +444,11 @@ pub fn sources(d: &Def) -> BTreeMap<String, String> {
     }
     if d.kind == "linearea" {
         s.insert("src/story.ts".to_string(), STORY_TS.to_string());
+        s.insert("src/events.ts".to_string(), EVENTS_TS.to_string());
+        s.insert("src/bands.ts".to_string(), BANDS_TS.to_string());
+    }
+    if d.kind == "scatter" {
+        s.insert("src/bands.ts".to_string(), BANDS_TS.to_string());
     }
     if d.kind == "card" {
         crate::table_pack::card::add_sources(&mut s);
@@ -439,11 +460,17 @@ pub fn sources(d: &Def) -> BTreeMap<String, String> {
     if d.kind == "gauge" {
         crate::visual_runtime::add_scroll(&mut s);
     }
-    crate::visual_runtime::add_sources(&mut s);
+    if matches!(d.kind, "gauge" | "ring") {
+        s.insert("src/arcs.ts".to_string(), ARCS_TS.to_string());
+    }
+    if d.kind == "map" {
+        map::add_sources(&mut s);
+    }
+    crate::visual_runtime::add_sources(&mut s, d.kind);
     s
 }
 
-fn project(d: &Def) -> Result<Project, String> {
+pub(crate) fn project(d: &Def) -> Result<Project, String> {
     let more = if crate::table_pack::has(d.kind) {
         crate::table_pack::CSS
     } else {
@@ -472,24 +499,14 @@ fn built(d: &Def) -> Result<&'static Built, String> {
     BUILT
         .get(i)
         .ok_or("internal: chart pack index out of range")?
-        .once(|| {
-            let p = project(d)?;
-            let out = crate::visual_project::build(&p)?;
-            let files = crate::visual_project::package_files(&p, &out.js)?;
-            let body = files
-                .iter()
-                .find(|(n, _)| n.ends_with(".pbiviz.json"))
-                .map(|(_, b)| b.clone())
-                .ok_or("internal: the package has no .pbiviz.json")?;
-            Ok((crate::visual_project::package(&p, &out.js)?, body))
-        })
+        .once(|| Built::of(d.kind, &project(d)?))
         .as_ref()
         .map_err(|e| format!("cannot build {}: {e}", d.display_name))
 }
 
 /// A visual's `.pbiviz` bytes.
 pub fn package_bytes(d: &Def) -> Result<Vec<u8>, String> {
-    built(d).map(|(p, _)| p.clone())
+    built(d)?.pbiviz().map(<[u8]>::to_vec)
 }
 
 /// Every layout bundled into one script whose value is the module's exports (`layout(kind,
@@ -501,12 +518,16 @@ pub fn layout_script() -> Result<String, String> {
     }
     files.insert("src/kit.ts".to_string(), KIT_TS.to_string());
     files.insert("src/layouts.ts".to_string(), LAYOUTS_TS.to_string());
+    files.insert("src/arcs.ts".to_string(), ARCS_TS.to_string());
     files.insert("src/story.ts".to_string(), STORY_TS.to_string());
+    files.insert("src/events.ts".to_string(), EVENTS_TS.to_string());
+    files.insert("src/bands.ts".to_string(), BANDS_TS.to_string());
     crate::table_pack::card::add_sources(&mut files);
+    map::add_sources(&mut files);
     files.insert("src/spec.ts".to_string(), crate::spec_visual::SPEC_TS.to_string());
     crate::table_pack::add_scroll_sources(&mut files);
     crate::visual_runtime::add_scroll(&mut files);
-    crate::visual_runtime::add_sources(&mut files);
+    crate::visual_runtime::add_sources(&mut files, "");
     bicraft_tsbuild::bundle(&files, "src/layouts.ts").map(|o| o.js)
 }
 
@@ -715,7 +736,7 @@ fn option(v: &Value, kind: PropKind) -> Option<Value> {
                 .collect();
             Some(Value::Array(list))
         }
-        PropKind::Text => {
+        PropKind::Text | PropKind::OneOf(_) => {
             let text = unquote(literal(v)?)?;
             Some(json!(text.chars().take(200).collect::<String>()))
         }
@@ -794,6 +815,8 @@ fn build_cards(d: &Def) -> Value {
         object == crate::table_pack::matrix::LEVELS
             // (what the tree's Direction row says)
             || (d.kind == "org" && prop == "leftToRight")
+            // (the pane has a button for it)
+            || (d.kind == "map" && prop == map::FAIR)
             || d.objects.iter().any(|o| {
                 o.name == object
                     && o.props
@@ -829,6 +852,7 @@ pub(crate) fn cards_of_capabilities(
             .map_or_else(|| en.clone(), str::to_string);
         (en, f)
     };
+    let said = |object: &str, prop: &str| crate::identity::said(&caps, object, prop);
     let mut cards = Vec::new();
     for (object, o) in caps
         .get("objects")
@@ -854,6 +878,13 @@ pub(crate) fn cards_of_capabilities(
             }
             let (pen, pfr) = names(p);
             let mut row = json!({"name": name, "control": control, "en": pen, "fr": pfr});
+            if (object.as_str(), name.as_str()) == ("idBars", "round") {
+                row["control"] = json!("percent");
+            }
+            // another setting says the same: shown where the report sets this one
+            if said(object, name) {
+                row["said"] = json!(true);
+            }
             // a colour a measure may set, row by row (true) or for the whole visual (`whole`):
             // its "Bind to a measure" picker
             if crate::bvis::ROW_COLORS
@@ -934,6 +965,7 @@ pub(crate) fn snapshot_fields(o: &mut Map<String, Value>, v: &Visual, today: f64
         }
     }
     let mut cp = json!({"kind": d.kind, "visual": d.display_name, "options": opts, "cards": pane_cards(d)});
+    named_items(d, o, &mut cp);
     let text = crate::visual_runtime::text_of(v);
     if !text.is_empty() {
         cp["text"] = Value::Object(text);
@@ -966,6 +998,45 @@ pub(crate) fn snapshot_fields(o: &mut Map<String, Value>, v: &Visual, today: f64
         cp["today"] = json!((today - 25_569.0) * 86_400_000.0);
     }
     o.insert("chart_pack".into(), cp);
+}
+
+/// Gives the drop-downs of field names ([`PropKind::OneOf`]) in `cp`'s cards their items: the names the
+/// visual's `fields` show under, and the one written when no field has it.
+fn named_items(d: &Def, visual: &Map<String, Value>, cp: &mut Value) {
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    for (o, p, role) in d.objects.iter().flat_map(|o| {
+        o.props.iter().filter_map(move |p| match p.kind {
+            PropKind::OneOf(role) => Some((o, p, role)),
+            _ => None,
+        })
+    }) {
+        let written = cp.pointer(&format!("/options/{}", p.key)).and_then(Value::as_str);
+        let mut names: Vec<String> = visual
+            .get("fields")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|f| text(f, "role").eq_ignore_ascii_case(role))
+            .map(|f| {
+                Some(text(f, "label"))
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or_else(|| text(f, "name"))
+            })
+            .collect();
+        if let Some(w) = written.filter(|w| !w.is_empty() && !names.iter().any(|n| n == w)) {
+            names.push(w.to_string());
+        }
+        let row = cp
+            .get_mut("cards")
+            .and_then(Value::as_array_mut)
+            .and_then(|cards| cards.iter_mut().find(|c| text(c, "object") == o.name))
+            .and_then(|c| c.get_mut("props"))
+            .and_then(Value::as_array_mut)
+            .and_then(|props| props.iter_mut().find(|r| text(r, "name") == p.name));
+        if let Some(row) = row {
+            row["items"] = names.iter().map(|n| json!([n, n, n])).collect();
+        }
+    }
 }
 
 /// Longest node id a toggle takes (500 of them stay within the 64 KiB `tree.toggled` read).
@@ -1092,7 +1163,11 @@ mod tests {
             // the layout's cells are the roles but the Tooltips well, which comes last and which
             // the renderer reads from the data (G151), and the card's previous value, which it reads
             // beside the cells for the ranking (G1217)
-            let beside = |r: &Role| r.name == TOOLTIPS.name || (d.kind == "card" && r.name == "previous");
+            let beside = |r: &Role| {
+                r.name == TOOLTIPS.name
+                    || scatter::THRESHOLD_ROLES.contains(&r.name)
+                    || (d.kind == "card" && r.name == "previous")
+            };
             let cells: Vec<&Role> = d.roles.iter().filter(|r| !beside(r)).collect();
             if cells.len() < d.roles.len() {
                 assert_eq!(d.roles.last().map(|r| r.name), Some(TOOLTIPS.name), "{}", d.kind);

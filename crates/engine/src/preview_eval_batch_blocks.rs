@@ -1,4 +1,4 @@
-//! An expression of values computed some rows at a time (`docs/batch-evaluation.md`): each operation gives the values
+//! An expression of values computed some rows at a time (`docs/dev/batch-evaluation.md`): each operation gives the values
 //! of a block of rows before the next one reads them. Numbers are arrays of numbers; a text is the place it is stored
 //! at, or a piece of it; texts that are made are written one after the other, not each in memory of its own.
 //!

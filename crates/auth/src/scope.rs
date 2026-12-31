@@ -1,4 +1,4 @@
-//! The scope a gateway gives a reader (docs/kubernetes.md, "The gateway"; gap G162): the model
+//! The scope a gateway gives a reader (docs/server/kubernetes.md, "The gateway"; gap G162): the model
 //! roles, user name and `CUSTOMDATA()` text it computed from its own grants, sent to the
 //! workspace's server beside the identity headers.
 //! Role: authorize role (server)

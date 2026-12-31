@@ -1,4 +1,4 @@
-//! BIcraft's built-in report templates (docs/templates.md): for each template, in English and
+//! BIcraft's built-in report templates (docs/dev/templates.md): for each template, in English and
 //! French, the engine commands that build its model (synthetic data typed in, measures, a hidden
 //! targets table, translations), its theme and its report, with the images its pages show.
 //! `template.list` and `template.new` (bicraft-engine) read them here; the app's File › New
@@ -43,6 +43,7 @@ pub const CATEGORIES: &[(&str, &str, &str)] = &[
     ("operations", "Operations", "Opérations"),
     ("people", "People", "Ressources humaines"),
     ("public", "Public and non-profit", "Public et associatif"),
+    ("ideas", "Ideas", "Idées"),
 ];
 
 /// The two languages every template is written in.
@@ -109,6 +110,8 @@ pub enum Dates {
         /// The tables that move by whole months all the same (dates to come).
         months: Vec<String>,
     },
+    /// Not at all: a report of examples, whose texts name dates of its data.
+    Fixed,
 }
 
 /// One template, in one language.
@@ -240,6 +243,7 @@ pub fn get(id: &str, lang: Lang) -> Option<Template> {
     };
     let dates = match v.get("dates") {
         Some(Value::String(w)) if w == "weeks" => Dates::Weeks,
+        Some(Value::String(w)) if w == "fixed" => Dates::Fixed,
         Some(d @ Value::Object(_)) => Dates::Years {
             until: d.get("until").and_then(Value::as_str).unwrap_or("").to_string(),
             cut: strings(d.get("cut")),
