@@ -376,9 +376,30 @@ pub fn update(app: &mut App, page: usize) -> Further {
             app.rows.pending.insert(t.name.clone(), step);
         }
     }
-    let mut keys: Vec<(&String, usize, u64, &String)> = app
-        .rows
-        .held
+    keyed(&app.rows.held, out)
+}
+
+/// What [`update`] gives of page `page` when the reader comes to it, before they scroll anything there: the page
+/// is drawn ahead with it ([`crate::play`]).
+pub fn ahead(app: &App, page: usize) -> Further {
+    let Some(snap) = app.loaded.as_ref().map(|l| &l.snap) else {
+        return Further::default();
+    };
+    if app.shell.view_only {
+        return Further {
+            unread: bicraft_render::further::given_only(snap, page),
+            ..Further::default()
+        };
+    }
+    let mut out = Further::default();
+    out.visuals
+        .extend(tables(snap, page).1.into_iter().map(|t| t.name));
+    keyed(&HashMap::new(), out)
+}
+
+/// `out` with the windows `held` of its visuals, and its key.
+fn keyed(held: &HashMap<String, Held>, mut out: Further) -> Further {
+    let mut keys: Vec<(&String, usize, u64, &String)> = held
         .iter()
         .filter(|(n, _)| out.visuals.contains(*n))
         .map(|(n, h)| (n, h.offset, h.stamp, &h.search))
@@ -394,9 +415,7 @@ pub fn update(app: &mut App, page: usize) -> Further {
     unread.hash(&mut h);
     let none = names.is_empty() && unread.is_empty();
     out.key = if none { 0 } else { h.finish() | 1 };
-    out.windows = app
-        .rows
-        .held
+    out.windows = held
         .iter()
         .filter(|(n, _)| out.visuals.contains(*n))
         .map(|(n, h)| (n.clone(), Arc::clone(&h.data)))

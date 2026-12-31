@@ -1,4 +1,4 @@
-//! The rows of each cell in the order of a column (`docs/storage-engine.md`, "The rows of a cell in
+//! The rows of each cell in the order of a column (`docs/dev/storage-engine.md`, "The rows of a cell in
 //! order"; G643): the next call of the same person, the last report of each task.
 //! Role: evaluate measure cell (fast-path)
 //!
@@ -541,6 +541,7 @@ impl Engine<'_, '_> {
             let held = match &rows.acc {
                 Acc::Rows(v) => v.get(g).is_some_and(|k| *k > 0),
                 Acc::Cur(s) | Acc::Int(s) | Acc::Real(_, s) => s.get(g).1 > 0,
+                Acc::Moments(_, v) => v.get(g).is_some_and(|m| m.count() > 0),
                 Acc::Ranks { seen, .. } => seen.get(g).copied().unwrap_or(false),
                 _ => true,
             };
@@ -721,7 +722,7 @@ impl Engine<'_, '_> {
         Ok(Node::Within(w, own))
     }
 
-    /// The value of every cell at once, when each reads rows of its own (`docs/storage-engine.md`, "Rows
+    /// The value of every cell at once, when each reads rows of its own (`docs/dev/storage-engine.md`, "Rows
     /// beside a value of their group"): the limits of each cell are computed first, one pass over the rows
     /// keeps those within the limits of their cell, and the aggregation reads these. For a column of many
     /// values: the groups of every cell and value would be about as many as the rows. `None`: two

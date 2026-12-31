@@ -1,5 +1,5 @@
 //! `cargo xtask csv-bench --csv FILE [--reader m|csv] [--runs N]`: time and peak memory of
-//! BIcraft's CSV ingestion (`docs/benchmarks.md`, *CSV ingestion*).
+//! BIcraft's CSV ingestion (`docs/dev/benches.md`, *CSV ingestion*).
 //!
 //! The input is the engine bench's `Ventes.csv` (`cargo xtask engine-bench gen --rows N --out
 //! DIR`; 6 columns: a date, four whole numbers, a currency). Readers: `m` runs the query the

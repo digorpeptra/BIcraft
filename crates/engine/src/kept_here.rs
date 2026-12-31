@@ -1,4 +1,4 @@
-//! What BIcraft keeps on this computer for this user between two sessions, in one place (`docs/storage-engine.md`,
+//! What BIcraft keeps on this computer for this user between two sessions, in one place (`docs/dev/storage-engine.md`,
 //! "What is kept on this computer"): the tables loaded, the aggregations, what reports last showed and which files
 //! were checked. Each kind has its folder, its writer and its reader (`preview_kept.rs`, `preview_eval_aggs_disk.rs`,
 //! `preview_last.rs`, `preview_store_known.rs`); this module says for all of them where that folder is and whether
@@ -570,17 +570,9 @@ fn create_private(dir: &Path) -> Option<()> {
     private(dir).then_some(())
 }
 
-/// Whether only its owner may write in `dir` (always true on Windows, where nothing is read).
+/// Whether `dir` is this user's own and nobody else may write in it: what is read there, a session of theirs kept.
 pub(crate) fn private(dir: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::metadata(dir).is_ok_and(|m| m.permissions().mode() & 0o022 == 0)
-    }
-    #[cfg(not(unix))]
-    {
-        dir.is_dir()
-    }
+    bicraft_env::scratch::is_private(dir)
 }
 
 /// The file at `path` was used now: it is kept longest.

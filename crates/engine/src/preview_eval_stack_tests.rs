@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use super::super::batch;
 use super::super::same_tests::{inject, of_rows, session};
 use super::super::storage_fuzz::Rng;
-use super::{MAX_PARTS, OTHER, PART, SIZES, START, Sizes, TAKEN};
+use super::{MOST, OTHER, SIZES, START, Sizes, TAKEN};
 use crate::Session;
 
 /// Runs `f` with these sizes on a stack of one such part, and gives how many more the evaluations took.
@@ -142,7 +142,7 @@ fn what_runs_between_two_looks_fits_many_times() {
                 let of = Sizes {
                     low: SIZES.low / by,
                     part: SIZES.low / by * 2 + (at % 3 + k) * (90 << 10),
-                    parts: MAX_PARTS * PART / SIZES.low,
+                    most: MOST,
                 };
                 let mut ask = || asked(&mut s, 24);
                 let (r, more) = with_sizes(of, || match plan {

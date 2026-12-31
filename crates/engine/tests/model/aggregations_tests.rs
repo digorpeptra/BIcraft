@@ -146,6 +146,36 @@ fn set_aggregations_writes_alternate_of_hides_the_table_and_undoes_in_one_step()
     assert_eq!(snap_aggregation(&s, "Agg", "ProductKey"), Value::Null);
 }
 
+/// An aggregation table related to a dimension by a column that no entry maps is told: nothing says that its key is the
+/// detail table's.
+#[test]
+fn a_relationship_whose_key_is_not_mapped_is_told() {
+    let mut s = model();
+    run(
+        &mut s,
+        "relationship.add",
+        json!({"from": "Agg[ProductKey]", "to": "Product[ProductKey]"}),
+    );
+    let mut set = |columns: Value| {
+        let out = run(
+            &mut s,
+            "table.set_aggregations",
+            json!({"table": "Agg", "columns": columns}),
+        );
+        out["warnings"].to_string()
+    };
+    let sum =
+        json!({"column": "Amount", "summarization": "sum", "base_table": "Sales", "base_column": "Amount"});
+    let told = set(json!([sum]));
+    assert!(
+        told.contains("Agg[ProductKey]") && told.contains("Sales[ProductKey]"),
+        "{told}"
+    );
+    let key = json!({"column": "ProductKey", "summarization": "groupBy", "base_table": "Sales", "base_column": "ProductKey"});
+    let told = set(json!([key]));
+    assert!(!told.contains("no groupBy entry"), "{told}");
+}
+
 #[test]
 fn none_removes_a_mapping_and_unlisted_columns_keep_theirs() {
     let mut s = model();

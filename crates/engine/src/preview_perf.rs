@@ -20,12 +20,13 @@ use bicraft_daxlang::{bracket, column_ref, text_literal};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
 
+use bicraft_model::SemanticModel;
 use bicraft_report::{FieldRef, Page, Report, Visual};
 use serde_json::Value;
 
 use super::filters::{self, Applied, CmpOp, Cond, Item, Operand, TextOp, Val};
 use super::general::trace::Trace;
-use super::{PreviewLimits, agg_label, at_drill_level, compute, status};
+use super::{PreviewLimits, State, agg_label, at_drill_level, compute, status};
 use crate::Session;
 
 /// Longest query text written; a longer one is left out with a note.
@@ -63,7 +64,8 @@ pub(crate) fn evaluate_page(
     only: Option<&str>,
     limits: &PreviewLimits,
 ) -> Vec<Timed> {
-    let mut st = s.preview.acquire(s);
+    // (taken before anything is timed, unless the sources may answer without it)
+    let mut st = (!super::rls::groups::may(s)).then(|| s.preview.acquire(s));
     let now = limits.now.floor();
     let mut out = Vec::new();
     for v in &page.visuals {
@@ -73,21 +75,30 @@ pub(crate) fn evaluate_page(
         let applied = filters::collect(report, page, v, now);
         let drilled = at_drill_level(v);
         let v = drilled.as_ref().unwrap_or(v);
-        st.trace = Some(Trace::capped(MAX_REQUESTS));
+        let mut trace = None;
+        let mut run = |st: &mut State| {
+            st.trace = Some(Trace::capped(MAX_REQUESTS));
+            let d = compute(s, st, v, &applied, limits);
+            trace = st.trace.take();
+            d
+        };
         let start = Instant::now();
-        let data = match catch_unwind(AssertUnwindSafe(|| compute(s, &mut st, v, &applied, limits))) {
+        let data = match catch_unwind(AssertUnwindSafe(|| {
+            super::rls::groups::answer(s, v, &applied, &mut run)
+                .unwrap_or_else(|| run(st.get_or_insert_with(|| s.preview.acquire(s))))
+        })) {
             Ok(d) => d,
             Err(_) => status("error", crate::refusal::FAULT_IN_VIEW),
         };
         let elapsed = start.elapsed();
-        let detail = st.trace.take().map(|t| t.to_json(Some(elapsed)));
+        let detail = trace.map(|t| t.to_json(Some(elapsed)));
         let detail = super::user_aggs::into_detail(detail, &data);
         out.push(Timed {
             visual: v.name.clone(),
             visual_type: v.visual_type.clone(),
             elapsed,
             data,
-            query: query_text(v, &applied),
+            query: query_text(v, &applied, s.model.as_ref()),
             detail,
         });
     }
@@ -114,14 +125,14 @@ pub(super) fn viewed(
         visual_type: v.visual_type.clone(),
         elapsed,
         data: data.clone(),
-        query: query_text(v, applied),
+        query: query_text(v, applied, s.model.as_ref()),
         detail: super::user_aggs::into_detail(detail, data),
     };
     s.perf.record(&page.name, cause, t);
 }
 
 /// The DAX query BIcraft evaluates for visual `v` under `applied`.
-pub(super) fn query_text(v: &Visual, applied: &Applied) -> QueryText {
+pub(super) fn query_text(v: &Visual, applied: &Applied, model: Option<&SemanticModel>) -> QueryText {
     let mut notes = Vec::new();
     let mut groups: Vec<String> = Vec::new();
     let mut values: Vec<(String, String)> = Vec::new();
@@ -176,7 +187,7 @@ pub(super) fn query_text(v: &Visual, applied: &Applied) -> QueryText {
                 let ops = c.operands();
                 let cols = ops.iter().filter(|o| matches!(o, Operand::Col { .. })).count();
                 if cols == ops.len() {
-                    match filter_table(c) {
+                    match filter_table(c, model) {
                         Some(t) => defines.push(t),
                         None => notes.push("a column filter is not written".into()),
                     }
@@ -275,8 +286,9 @@ fn agg_function(function: &str) -> Option<&'static str> {
 }
 
 /// A filter condition over columns as a filter table: `TREATAS` for a list of values, else
-/// `FILTER` over the columns it reads. `None` when it reads a measure or an aggregation.
-fn filter_table(c: &Cond) -> Option<String> {
+/// `FILTER` over the columns it reads, or, where one is read live from its source, the members a list of texts
+/// keeps (`IN` takes `É` for `é`, which such a column keeps apart). `None` when it reads a measure or an aggregation.
+fn filter_table(c: &Cond, model: Option<&SemanticModel>) -> Option<String> {
     let cols: Vec<String> = c
         .operands()
         .into_iter()
@@ -285,12 +297,30 @@ fn filter_table(c: &Cond) -> Option<String> {
             _ => None,
         })
         .collect::<Option<_>>()?;
-    if let Cond::In { exprs, rows } = c
-        && !rows.iter().flatten().any(|v| matches!(v, Val::Null))
-    {
+    if let Cond::In { exprs, rows } = c {
         let list = rows.iter().map(|r| tuple(r)).collect::<Vec<_>>().join(", ");
         let targets = exprs.iter().map(operand).collect::<Option<Vec<_>>>()?.join(", ");
         return Some(format!("TREATAS({{{list}}}, {targets})"));
+    }
+    let live = c.operands().into_iter().any(|o| match o {
+        Operand::Col { table, .. } => model.is_some_and(|m| super::records::is_live(m, table)),
+        _ => false,
+    });
+    if live {
+        let mut each: Vec<String> = Vec::new();
+        for c in &cols {
+            if !each.contains(c) {
+                each.push(c.clone());
+            }
+        }
+        let all: Vec<String> = each.iter().map(|c| format!("ALL({c})")).collect();
+        let base = match all.as_slice() {
+            [one] => one.clone(),
+            many => format!("CROSSJOIN({})", many.join(", ")),
+        };
+        if let Some(kept) = super::records::members_among(c, &base, Some(&each), 0) {
+            return Some(kept);
+        }
     }
     let table = match cols.as_slice() {
         [one] => format!("ALL({one})"),
@@ -442,12 +472,12 @@ mod tests {
             ]
         }))
         .unwrap();
-        let q = query_text(&v, &Applied::default());
+        let q = query_text(&v, &Applied::default(), None);
         let t = q.text.unwrap();
         assert!(t.contains("'O''Brien'[a]]b]"), "{t}");
         assert!(t.contains("\"Q\"\"x\", [Say \"hi\"]"), "{t}");
         let none: Visual = serde_json::from_value(json!({"name": "e"})).unwrap();
-        let q = query_text(&none, &Applied::default());
+        let q = query_text(&none, &Applied::default(), None);
         assert!(q.text.is_none() && !q.notes.is_empty());
     }
 
@@ -477,7 +507,7 @@ mod tests {
             }))),
         );
         assert_eq!(
-            filter_table(&cond).unwrap(),
+            filter_table(&cond, None).unwrap(),
             "FILTER(ALL('T'[C]), (LEFT('T'[C], 2) = \"Bé\" || NOT(ISBLANK('T'[C]))))"
         );
         let m = Cond::Cmp {
@@ -488,6 +518,6 @@ mod tests {
             },
             right: Val::Num(1.0),
         };
-        assert!(filter_table(&m).is_none());
+        assert!(filter_table(&m, None).is_none());
     }
 }

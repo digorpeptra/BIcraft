@@ -14,8 +14,12 @@
 //! temp dir and deleted at the end. `--real` adds the local-only sample at
 //! `$BICRAFT_TESTDATA/sample1/report.pbix` (or `--real-file PATH`); only timings and counts are
 //! printed for it.
+//!
+//! `cargo xtask bench everyday` times what a user does instead (`bench/everyday.rs`): the figures of
+//! docs/benchmarks.md.
 #![cfg_attr(not(feature = "bench"), allow(dead_code))]
 
+mod everyday;
 pub mod synth;
 
 #[cfg(feature = "bench")]
@@ -74,6 +78,9 @@ impl Opts {
 }
 
 pub fn cmd_bench(args: &[String]) -> Result<(), String> {
+    if args.first().is_some_and(|a| a == "everyday") {
+        return everyday::cmd(args.get(1..).unwrap_or(&[]));
+    }
     let recent = args.first().is_some_and(|a| a == "recent");
     #[cfg(feature = "bench")]
     {
@@ -369,7 +376,7 @@ const BUSY_PROCESSES: &[&str] = &[
     "clippy-driver",
     "cargo-nextest",
 ];
-/// The whole machine's CPU load, in percent, under which a case may start (docs/benchmarks.md,
+/// The whole machine's CPU load, in percent, under which a case may start (docs/dev/benches.md,
 /// *Recent features*, the method).
 const QUIET_CPU_PERCENT: f64 = 15.0;
 
@@ -608,7 +615,12 @@ pub struct Scratch(pub PathBuf);
 
 impl Scratch {
     pub fn new() -> Result<Scratch, String> {
-        let dir = std::env::temp_dir().join(format!("bicraft-bench-{}", std::process::id()));
+        Scratch::within(&std::env::temp_dir())
+    }
+
+    /// The same in `folder`.
+    pub fn within(folder: &Path) -> Result<Scratch, String> {
+        let dir = folder.join(format!("bicraft-bench-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         Ok(Scratch(dir))
@@ -655,9 +667,12 @@ pub fn cli_binary(opts: &Opts) -> Result<PathBuf, String> {
         .get("target_directory")
         .and_then(Value::as_str)
         .ok_or("cargo metadata: no target_directory")?;
-    let bin = Path::new(target)
-        .join("release")
-        .join(format!("bicraft{}", std::env::consts::EXE_SUFFIX));
+    built_cli(&Path::new(target).join("release"))
+}
+
+/// The command line among the programs built in `folder`, where the desktop app is called `bicraft`.
+fn built_cli(folder: &Path) -> Result<PathBuf, String> {
+    let bin = folder.join(format!("bicraft-cli{}", std::env::consts::EXE_SUFFIX));
     if bin.is_file() {
         Ok(bin)
     } else {
@@ -825,6 +840,17 @@ mod tests {
         assert_eq!(quantile(&v, 0.95), 19.0);
         assert_eq!(quantile(&[3.0], 0.95), 3.0);
         assert_eq!(quantile(&[], 0.5), 0.0);
+    }
+
+    #[test]
+    fn the_benches_start_the_command_line_and_not_the_desktop_app() {
+        let folder = crate::tempdir::TempDir::new("built-cli");
+        let exe = std::env::consts::EXE_SUFFIX;
+        write_file(&folder.join(format!("bicraft{exe}")), b"the app").unwrap();
+        assert!(built_cli(&folder).is_err(), "the app is not the command line");
+        write_file(&folder.join(format!("bicraft-cli{exe}")), b"the command line").unwrap();
+        let found = built_cli(&folder).unwrap();
+        assert_eq!(std::fs::read(found).unwrap(), b"the command line");
     }
 
     #[test]

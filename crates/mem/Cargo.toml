@@ -17,5 +17,15 @@ exclude.workspace = true
 # THIRD_PARTY_NOTICES.md.
 memory-stats = "1.2"
 
+[target.'cfg(windows)'.dependencies]
+# The machine's memory and what may be committed: a safe wrapper over GlobalMemoryStatusEx, with no dependency of its own.
+# MIT; THIRD_PARTY_NOTICES.md.
+winsafe = { version = "0.0.29", default-features = false, features = ["kernel"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The machine's memory: safe wrappers over host_statistics64 and sysctl. Its `used_memory` is what programs hold but for what
+# can be purged, with what is wired and what the compressed pages take, since 0.38. MIT; THIRD_PARTY_NOTICES.md.
+sysinfo = { version = "0.39", default-features = false, features = ["system"] }
+
 [lints]
 workspace = true

@@ -334,19 +334,17 @@ pub(super) struct Conv {
     /// The type step's type for this column: each value is converted to it.
     pub(super) to: Option<MType>,
     pub(super) kind: Option<DateKind>,
-    /// Where the numbers its type step rounds are noted.
+    /// Where the numbers its type step changes are noted.
     pub(super) losing: Option<Losing>,
 }
 
-/// Where the type step to `to` of the column `name` notes the numbers it rounds, when it rounds any and the
-/// caller keeps what the evaluation meets.
+/// [`convert::losing`] of the step to `to`, for the caller of `opts`.
 pub(super) fn losing(opts: &SourceOptions, name: &str, to: Option<&MType>) -> Option<Losing> {
-    let trace = opts.trace.as_ref()?;
-    to.filter(|t| convert::rounds(t)).map(|_| trace.losing(name))
+    convert::losing(opts.trace.as_ref(), name, to?)
 }
 
 impl Conv {
-    /// The column, the numbers its type step rounds noted for the caller of `opts`.
+    /// The column, the numbers its type step changes noted for the caller of `opts`.
     pub(super) fn noted(mut self, opts: &SourceOptions) -> Self {
         self.losing = losing(opts, &self.name, self.to.as_ref());
         self
@@ -386,11 +384,7 @@ impl Conv {
         if let Some(to) = &self.to
             && !matches!(m, Value::Error(_))
         {
-            if let Some(l) = &self.losing
-                && let Some(x) = convert::with_decimals(&m, culture)
-            {
-                l.note(x);
-            }
+            convert::note_changed(self.losing.as_ref(), &m, culture);
             m = Value::store(convert::convert_to(&m, to, culture)).ok()?;
         }
         if matches!(m, Value::Error(_)) {

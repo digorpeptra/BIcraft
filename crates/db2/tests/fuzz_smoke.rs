@@ -1,5 +1,5 @@
 //! Fuzz smoke test: mutated DRDA reply streams must give `Err` or values, never a panic, a hang
-//! or an unbounded allocation. Mirrors the `db2_replies` cargo-fuzz target (docs/fuzzing.md).
+//! or an unbounded allocation. Mirrors the `db2_replies` cargo-fuzz target (docs/dev/fuzzing.md).
 
 use bicraft_db2::ddm::{self, Ddm, cp, dss};
 use bicraft_db2::fake::{Col, qrydsc, rows_data, sqlca, sqldard};

@@ -67,6 +67,12 @@ impl Scroll {
         self.bar[0] = r2(self.bar[0] + by);
     }
 
+    /// The bar `by` pixels lower.
+    pub(crate) fn shift_y(&mut self, by: f64) {
+        self.area[1] = r2(self.area[1] + by);
+        self.bar[1] = r2(self.bar[1] + by);
+    }
+
     /// The bar on the other side of a visual `w` pixels wide.
     pub(crate) fn mirror(&mut self, w: f64) {
         let flip = |b: &mut [f64; 4]| b[0] = r2(w - b[0] - b[2]);
@@ -106,9 +112,9 @@ pub(crate) fn thumb(k: &Look, mut s: Scroll) -> (Prim, Scroll) {
         .max(0.0)
         .min(track - len);
     let mut p = if s.across {
-        rect(x + at, y + 3.0, len, 5.0, k.text, 1.0)
+        rect(x + at, y + 3.0, len, 5.0, &k.text, 1.0)
     } else {
-        rect(x + 3.0, y + at, 5.0, len, k.text, 1.0)
+        rect(x + 3.0, y + at, 5.0, len, &k.text, 1.0)
     };
     if let Prim::Rect { deco, .. } = &mut p {
         deco.rx = 2.5;
@@ -242,7 +248,7 @@ pub(crate) fn anchored(align: &str, x0: f64, x1: f64) -> (f64, &'static str) {
 /// Draws the title the options give (`headingShow`, `headingText` and its font) at the top; the
 /// height it takes (0 without one).
 pub(crate) fn heading(out: &mut Out, k: &Look, o: &Value, align: &str, w: f64) -> f64 {
-    let t = opts_of(o, "heading", k.name + 2.0, k.label);
+    let t = opts_of(o, "heading", k.name + 2.0, &k.label);
     let size = t.set.size;
     let s = match o.get("headingText").and_then(Value::as_str) {
         Some(s) if opt_bool(o, "headingShow", true) => fit(&line_of(s, 200), size, w - 2.0 * PAD),
@@ -253,7 +259,7 @@ pub(crate) fn heading(out: &mut Out, k: &Look, o: &Value, align: &str, w: f64) -
     }
     let (x, a) = anchored(align, PAD, w - PAD);
     out.prims.push(dressed(
-        text_w(x, PAD + size / 2.0, s, size, k.label, a, 0.0, 600),
+        text_w(x, PAD + size / 2.0, s, size, &k.label, a, 0.0, 600),
         &t,
     ));
     PAD + size + 4.0

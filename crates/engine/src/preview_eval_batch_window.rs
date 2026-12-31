@@ -1,4 +1,4 @@
-//! Windows run by the plan by blocks (`docs/batch-evaluation.md`, "Windows"): the relations of all the rows that ask are put in
+//! Windows run by the plan by blocks (`docs/dev/batch-evaluation.md`, "Windows"): the relations of all the rows that ask are put in
 //! order at once, within their partitions; the current rows are found by a join, by the values of a row around or by those the
 //! filters leave of a column; then each picks its rows by their places.
 //!
@@ -147,14 +147,13 @@ impl Run<'_, '_, '_> {
         let needs = self.outer(p.rows, |r, n| r.needs_clauses(p, &HashSet::new(), n));
         let (inner, mut t) = self.opened(t, p.rows, f, &needs)?;
         let n = t.rel.n;
-        let keys = self.keys();
         let mut by: Vec<(Codes, usize)> = Vec::new();
         if t.count > 1 {
             by.extend(t.cell.clone().map(|c| (c, t.count)));
         }
         for x in &p.partition {
             let c = self.clause(x, &inner, &mut t)?;
-            by.extend(numbers(&c, n, &keys));
+            by.extend(self.numbers_told(&c, n)?);
         }
         self.step(n, n.saturating_mul(8))?;
         // (`MATCHBY` and `PARTITIONBY` tell the rows apart, whatever the order does)
@@ -163,11 +162,15 @@ impl Run<'_, '_, '_> {
             matched.push(self.clause(x, &inner, &mut t)?);
         }
         if !matched.is_empty() {
-            let of = matched.iter().flat_map(|c| numbers(c, n, &keys));
-            let own: Vec<(Codes, usize)> = by.iter().cloned().chain(of).collect();
+            let mut own: Vec<(Codes, usize)> = by.clone();
+            for c in &matched {
+                own.extend(self.numbers_told(c, n)?);
+            }
             let again = self.repeated(&t, &own)?;
             let up = p.total.unwrap_or("RANK");
-            let why = format!("{up}() MATCHBY columns do not identify the rows of the relation");
+            let why = format!(
+                "{up}() MATCHBY columns do not identify the rows of the relation: add those that tell them apart"
+            );
             t = failing_where(t, &again, why);
         }
         // (by one column a rank is a count of the rows before a value: none is put in order, nor asked for its part)
@@ -229,7 +232,7 @@ impl Run<'_, '_, '_> {
             && standing::some_tie(&rows, &part.of, &order)
         {
             for c in &ordered {
-                by.extend(numbers(c, n, &keys));
+                by.extend(self.numbers_told(c, n)?);
             }
             let open = self.repeated(&t, &by)?;
             if open.contains(&true) {
@@ -334,10 +337,9 @@ impl Run<'_, '_, '_> {
         open: Vec<bool>,
         ties: &mut Vec<Vec<u64>>,
     ) -> Out<Vec<bool>> {
-        let keys = self.keys();
         let mut all = by.to_vec();
         for (at, c) in matched.iter().enumerate() {
-            all.extend(numbers(c, t.rel.n, &keys));
+            all.extend(self.numbers_told(c, t.rel.n)?);
             self.tie(t, (at, c), &open, ties)?;
         }
         self.repeated(t, &all)
@@ -354,11 +356,11 @@ impl Run<'_, '_, '_> {
         ties: &mut Vec<Vec<u64>>,
         chosen: &mut [Vec<usize>],
     ) -> Out<Vec<bool>> {
-        let (n, keys) = (t.rel.n, self.keys());
+        let n = t.rel.n;
         let (mut cols, mut values) = (Vec::with_capacity(width), Vec::with_capacity(width));
         for i in 0..width {
             let c = self.rel_column(&t.rel, i)?;
-            values.push(numbers(&c, n, &keys));
+            values.push(self.numbers_told(&c, n)?);
             cols.push(c);
         }
         let one = (0..width).map(|i| vec![i]);
@@ -677,6 +679,52 @@ impl Run<'_, '_, '_> {
         Ok(((0..f.n).map(one).collect(), err))
     }
 
+    /// `WINDOW` where one row of its relation is the current one of each row of `f`: runs of its order. `None`: another function, several
+    /// current rows, or an error.
+    pub(super) fn window_between(
+        &mut self,
+        p: &Placed,
+        pick: &Pick,
+        f: &Rc<Frame>,
+    ) -> Out<Option<super::between::Between>> {
+        let Pick::Between([(a, from_start), (b, to_start)]) = pick else {
+            return Ok(None);
+        };
+        let ((first, not), (last, nor)) = (self.shifts(a, f)?, self.shifts(b, f)?);
+        let (w, inner) = self.arranged(p, None, f)?;
+        if not.is_some() || nor.is_some() || w.t.err.is_some() {
+            return Ok(None);
+        }
+        let told = self.told_around(p, &w, &inner, f)?;
+        let mut runs = vec![(0u32, 0u32); f.n];
+        let mut last_asked = None;
+        for (i, r) in self.current(p, &w, told, f)? {
+            if last_asked.replace(i) == Some(i) {
+                return Ok(None);
+            }
+            let part = w.part.get(r as usize).map_or(usize::MAX, |p| *p as usize);
+            let start = w.parts.0.get(part).map_or(0, |s| *s as usize);
+            let here = w.place.get(r as usize).map_or(0, |p| *p as usize);
+            let shift = |of: &[Option<i128>]| of.get(i as usize).copied().flatten().unwrap_or(0);
+            let bounds = ((shift(&first), *from_start), (shift(&last), *to_start));
+            let run = places_between(bounds, here, list(&w.parts, part).len());
+            if let (Some(slot), Some((from, to))) = (runs.get_mut(i as usize), run) {
+                *slot = (
+                    row_number(start.saturating_add(from)),
+                    row_number(start.saturating_add(to)),
+                );
+            }
+        }
+        let order = Arc::new(w.parts.1);
+        Ok(Some(super::between::Between {
+            t: w.t,
+            inner,
+            order,
+            runs,
+            by: None,
+        }))
+    }
+
     /// `OFFSET`, `INDEX` and `WINDOW`: the rows each row of `f` picks, each once, in the order they are first picked.
     pub(super) fn window_rows(&mut self, p: &Placed, pick: &Pick, f: &Rc<Frame>) -> Out<Tables> {
         let (first, second) = match pick {
@@ -715,22 +763,11 @@ impl Run<'_, '_, '_> {
                     None => continue,
                 },
                 Pick::Between([(_, a), (_, b)]) => {
-                    let len = i128::try_from(own.len()).unwrap_or(i128::MAX);
-                    let place = |k: i128, abs: bool| match (abs, k.signum()) {
-                        (false, _) => (here as i128).saturating_add(k),
-                        (true, 1) => k.saturating_sub(1),
-                        (true, 0) => 0,
-                        (true, _) => len.saturating_add(k),
-                    };
-                    let from = place(shift(i).unwrap_or(0), *a).max(0);
-                    let to = place(last(i).unwrap_or(0), *b).min(len.saturating_sub(1));
-                    if from > to {
-                        continue;
+                    let bounds = ((shift(i).unwrap_or(0), *a), (last(i).unwrap_or(0), *b));
+                    match places_between(bounds, here, own.len()) {
+                        Some(run) => run,
+                        None => continue,
                     }
-                    let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) else {
-                        continue;
-                    };
-                    (from, to.saturating_add(1))
                 }
             };
             let picked = own.get(from.min(own.len())..to.min(own.len())).unwrap_or(&[]);
@@ -754,6 +791,21 @@ impl Run<'_, '_, '_> {
             order: Order::Same,
         })
     }
+}
+
+/// The first place of a window and one past its last, among the `len` of a partition, by its two bounds (`true`: counted from the
+/// start) and the place of the current row; `None`: it has no row.
+fn places_between((a, b): ((i128, bool), (i128, bool)), here: usize, len: usize) -> Option<(usize, usize)> {
+    let len = i128::try_from(len).unwrap_or(i128::MAX);
+    let place = |(k, abs): (i128, bool)| match (abs, k.signum()) {
+        (false, _) => (here as i128).saturating_add(k),
+        (true, 1) => k.saturating_sub(1),
+        (true, 0) => 0,
+        (true, _) => len.saturating_add(k),
+    };
+    let from = usize::try_from(place(a).max(0)).ok()?;
+    let to = usize::try_from(place(b).min(len.saturating_sub(1))).ok()?;
+    (from <= to).then(|| (from, to.saturating_add(1)))
 }
 
 /// `t` where the tables of `which` are the error `why`, unless they are one already.

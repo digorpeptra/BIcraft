@@ -1,4 +1,4 @@
-//! How many members are in sets made of others, for every cell at once (`docs/batch-evaluation.md`, "Members of a
+//! How many members are in sets made of others, for every cell at once (`docs/dev/batch-evaluation.md`, "Members of a
 //! period"): those a cell sees and an earlier one does not, those of both, those whose own number is within the cell's
 //! limits. The members of each group of a scan are bits; a set is the union of some groups, and what is asked of the sets is
 //! worked out word by word. The members are taken a stretch at a time, small enough for a processor's cache, so that lists of

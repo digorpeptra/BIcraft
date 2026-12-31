@@ -23,7 +23,7 @@
 //!   ([`WriteMemory`]): over the limit the refresh is refused before anything is written. The other
 //!   tables are never decoded.
 //!
-//! See `docs/mcp.md`, *Refreshing data with BIcraft*, and `docs/formats/datamodel-fresh.md`,
+//! See `docs/dev/mcp.md`, *Refreshing data with BIcraft*, and `docs/formats/datamodel-fresh.md`,
 //! *Refresh of an existing PBIX*.
 
 use std::cell::RefCell;
@@ -403,6 +403,7 @@ fn refresh_file(s: &mut Session, req: Request) -> Result<Value, String> {
             &ld.options_texts(&base, t),
         ) {
             reused.push(t.name.clone());
+            warnings.extend(e.said.iter().cloned());
             entries.push(e.clone());
         }
     }
@@ -469,6 +470,8 @@ fn refresh_file(s: &mut Session, req: Request) -> Result<Value, String> {
     // The relationships from the sources go into the model the refresh writes, so the tables
     // written again store their ends as a relationship needs.
     let source_rels = source_relationships(s, &req, &mut base, &new_tables, &all);
+    // what they were read by is what the file has
+    crate::newest_rows::unmark(&mut base, &|n| listed(&plan.refresh, n));
     let changes = editor.changes_refreshing(&base, &all);
     let t_load = Instant::now();
     let gathered = crate::server_limits::stoppable(|| {
@@ -489,7 +492,7 @@ fn refresh_file(s: &mut Session, req: Request) -> Result<Value, String> {
     if s.is_cancelled() {
         return Err(stopped());
     }
-    let gathered = gathered.map_err(|e| {
+    let mut gathered = gathered.map_err(|e| {
         let hint = if e.contains("external source, not evaluated") && req.connector_names.is_empty() {
             " (pass allow_connectors, e.g. [\"databricks\"], to let bicraft run it)"
         } else {
@@ -503,6 +506,11 @@ fn refresh_file(s: &mut Session, req: Request) -> Result<Value, String> {
         }
     })?;
     let load_ms = crate::pbix_struct::millis_since(t_load);
+    for t in gathered.stats.iter().filter(|t| t.rows == 0 && t.origin == "m") {
+        let before = editor.row_count(&t.name).ok().flatten().unwrap_or(0);
+        let before = usize::try_from(before).unwrap_or(usize::MAX);
+        warnings.extend(crate::refresh_cache::emptied_remark(&t.name, before, t.rows));
+    }
     // what each loaded import table read, for the next refresh
     for (name, trace) in traces.lock().unwrap_or_else(PoisonError::into_inner).iter() {
         let Some(t) = find(&gathered.model, name).filter(|t| kind_of(t) == Ok(Kind::Import)) else {
@@ -521,6 +529,10 @@ fn refresh_file(s: &mut Session, req: Request) -> Result<Value, String> {
         ) {
             entries.push(e);
         }
+    }
+
+    if let Some(at) = crate::refresh_info::filetime_iso(filetime(req.clock)) {
+        crate::newest_rows::note_read(&mut gathered.model, &all, &at);
     }
 
     // 2. Encode and write the new DataModel.
@@ -596,7 +608,10 @@ fn refresh_file(s: &mut Session, req: Request) -> Result<Value, String> {
     } else {
         None
     };
-    crate::save::replace_file_checked(&path, &mut out_pkg, bak.as_deref(), Some(&check)).map_err(|e| {
+    let (replaced, files) = bicraft_env::placed::during(|| {
+        crate::save::replace_file_checked(&path, &mut out_pkg, bak.as_deref(), Some(&check))
+    });
+    replaced.map_err(|e| {
         if e.starts_with("nothing was refreshed") {
             e
         } else {
@@ -612,7 +627,8 @@ fn refresh_file(s: &mut Session, req: Request) -> Result<Value, String> {
         path: path.clone(),
         package: out_pkg,
     });
-    crate::disk::wrote(s);
+    bicraft_env::pause::here("the project is let go, saved");
+    crate::disk::wrote(s, &files);
     crate::history::refreshed(s, &held, read_back.as_ref());
     if s.dirty && !options_only {
         warnings.push(

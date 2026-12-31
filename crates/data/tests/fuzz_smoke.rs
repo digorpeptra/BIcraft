@@ -1,6 +1,6 @@
 //! Fuzz smoke test: mutated Power Query (M) text, parsed and evaluated together with no file
 //! access and no connector, must give `Err` or a table, never a panic, a hang, a stack overflow
-//! or an unbounded allocation. Mirrors the `m_evaluate` cargo-fuzz target (docs/fuzzing.md).
+//! or an unbounded allocation. Mirrors the `m_evaluate` cargo-fuzz target (docs/dev/fuzzing.md).
 
 #[path = "../../../testsupport/tempdir.rs"]
 mod tempdir;

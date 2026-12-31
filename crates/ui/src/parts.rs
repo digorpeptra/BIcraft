@@ -1,4 +1,4 @@
-//! The parts the browser app loads when they are used (`bicraft_parts`, docs/webui.md): asks the
+//! The parts the browser app loads when they are used (`bicraft_parts`, docs/dev/webui.md): asks the
 //! shell for the ones wanted, and says in their place that they are coming or that the server
 //! could not give them. The desktop app holds every part and asks for none.
 //!
