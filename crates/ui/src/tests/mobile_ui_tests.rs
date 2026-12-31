@@ -216,7 +216,7 @@ fn a_drag_moves_and_a_handle_resizes_on_the_phone_snapped_in_one_step() {
     assert_eq!(phone_rect(h.state(), "card").unwrap().min.x, r0.min.x + 1.0);
 }
 
-/// Power BI Desktop 2.160.1151.0's phone canvas (docs/desktop.md "Mobile layout", G72): moves
+/// Power BI Desktop 2.160.1151.0's phone canvas (docs/dev/interface.md "Mobile layout", G72): moves
 /// are free while View › Snap to grid is off; with it on, a move puts the corner on the nearest
 /// grid lines and keeps the size, stopping at the last grid line that keeps the visual inside the
 /// phone, and a resize puts the corner and the size on the grid.

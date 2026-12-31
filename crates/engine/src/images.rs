@@ -1,4 +1,4 @@
-//! Report images for the live viewer (M8, `docs/view-snapshot.md`, "Images").
+//! Report images for the live viewer (M8, `docs/dev/interface.md`, "Images").
 //!
 //! The snapshot names each image by a content hash (`{id, mime, width, height}`); the bytes are
 //! served apart by the viewer ([`Session::snapshot_assets`]), never inlined in the snapshot.
@@ -104,6 +104,21 @@ pub(crate) struct ReportImages {
     /// BIcraft's own visuals (`builtin_visuals::gallery`) with their icon.
     bicraft: Vec<BicraftVisual>,
     assets: Vec<SnapshotAsset>,
+    /// The images the visuals' settings name (`crate::patterns`): `(name, {id, w, h, opaque})`.
+    patterns: Vec<(String, Value)>,
+}
+
+/// The images the report keeps as fills and grounds, for the app: `[{name, id, w, h, opaque}]`.
+pub(crate) fn patterns_json(images: Option<&ReportImages>) -> Vec<Value> {
+    images
+        .into_iter()
+        .flat_map(|i| &i.patterns)
+        .map(|(name, x)| {
+            let mut x = x.clone();
+            x["name"] = json!(name);
+            x
+        })
+        .collect()
 }
 
 /// An embedded custom visual as the snapshot shows it.
@@ -136,6 +151,10 @@ struct BicraftVisual {
     embedded: bool,
     /// The report holds a version that drew the earlier look (`builtin_visuals::draws_earlier`).
     earlier: bool,
+    /// Its version, embedded or not, draws a visual identity (`builtin_visuals::draws_identity`).
+    identity: bool,
+    /// And icons beside its values (`builtin_visuals::draws_icons`).
+    icons: bool,
     icon: Option<Arc<ImageInfo>>,
 }
 
@@ -343,6 +362,39 @@ pub(crate) fn visual_fields(
             .any(|b| b.earlier && b.guid.eq_ignore_ascii_case(ty))
     {
         o.insert("earlier_look".into(), json!(true));
+    }
+    // the visual identity it is drawn in (docs/formats/visual-identity.md), by a version that has it
+    let without = |ty: &str, draws: fn(&BicraftVisual) -> bool| {
+        images.is_some_and(|i| {
+            i.bicraft
+                .iter()
+                .any(|b| !draws(b) && b.guid.eq_ignore_ascii_case(ty))
+        })
+    };
+    if let Some((ty, mut id)) = v
+        .visual_type
+        .as_deref()
+        .filter(|t| own_visual && !without(t, |b| b.identity))
+        .and_then(|t| Some((t, crate::identity::of_visual(own, theme)?)))
+    {
+        if without(ty, |b| b.icons)
+            && let Some(sections) = id.as_object_mut()
+        {
+            sections.shift_remove("icons");
+        }
+        let named = crate::patterns::names_of(&id);
+        let held: Map<String, Value> = images
+            .into_iter()
+            .flat_map(|i| &i.patterns)
+            .filter(|(name, _)| named.contains(name))
+            .cloned()
+            .collect();
+        if !held.is_empty() {
+            id["images"] = Value::Object(held);
+        }
+        if id.as_object().is_some_and(|s| !s.is_empty()) {
+            o.insert("identity".into(), id);
+        }
     }
     // a custom visual: drawn as a labelled placeholder with its own icon and name
     if let (Some(ty), Some(i)) = (v.visual_type.as_deref(), images)
@@ -691,6 +743,15 @@ fn collect(r: &Report, theme: Option<&Theme>) -> ReportImages {
             }
         }
     }
+    for h in crate::patterns::held(r) {
+        if let Some(i) = c.register(&h.png)
+            && let (Some(w), Some(high)) = (i.width, i.height)
+        {
+            let opaque = bicraft_render::pictures::png_opaque(&h.png);
+            let x = json!({"id": i.id, "w": w, "h": high, "opaque": opaque});
+            out.patterns.push((h.name, x));
+        }
+    }
     for v in crate::custom_visuals::gallery(r) {
         let icon = v.icon.and_then(|url| c.resolve(Source::Data(&url)));
         out.custom.push(CustomVisual {
@@ -709,6 +770,8 @@ fn collect(r: &Report, theme: Option<&Theme>) -> ReportImages {
             version: b.version,
             embedded,
             earlier: embedded && crate::builtin_visuals::draws_earlier(r, b),
+            identity: !embedded || crate::builtin_visuals::draws_identity(r, b),
+            icons: !embedded || crate::builtin_visuals::draws_icons(r, b),
             icon,
         });
     }

@@ -1,7 +1,7 @@
 //! The controller's configuration: the admin-defined size classes, egress profiles, defaults and
 //! the workspace pod settings (a JSON file, usually a `ConfigMap` written by the Helm chart).
 //!
-//! Model sizes are an admin setting (docs/web-deployment.md, decision 5): a workspace names a
+//! Model sizes are an admin setting (docs/dev/web-deployment.md, decision 5): a workspace names a
 //! class, never raw memory or CPU.
 
 use std::collections::BTreeMap;
@@ -20,7 +20,7 @@ pub const PLURAL: &str = "bicraftworkspaces";
 /// Field manager of every server-side apply, and the `app.kubernetes.io/managed-by` label.
 pub const MANAGER: &str = "bicraft-controller";
 /// The memory of a pod in MiB for `limit`, its `BICRAFT_MEMORY_LIMIT`: half as much again, and 256 MiB. Measured with 1 to 16
-/// askers at once (docs/beyond-ram.md, "What a server holds beyond its limit").
+/// askers at once (docs/dev/memory-and-files.md, "What a server holds beyond its limit").
 pub fn pod_memory_mib(limit: u64) -> u64 {
     limit.saturating_add(limit / 2).saturating_add(256)
 }
@@ -40,7 +40,7 @@ pub const ACCESS_GROUP_PREFIX: &str = "bicraft-gateway-";
 pub const EDITOR_GROUP: &str = "bicraft-gateway-editor";
 pub const READER_GROUP: &str = "bicraft-gateway-reader";
 /// The owner group, sent only when the pods take embed tokens (an owner issues and revokes them,
-/// docs/embedding.md); otherwise an owner is an editor on the pod.
+/// docs/dev/embedding.md); otherwise an owner is an editor on the pod.
 pub const OWNER_GROUP: &str = "bicraft-gateway-owner";
 /// The highest `maxReadReplicas`.
 const MAX_READ_REPLICAS: u32 = 100;
@@ -175,7 +175,7 @@ pub struct PodSettings {
     pub image_pull_secrets: Vec<String>,
     #[serde(default)]
     pub annotations: BTreeMap<String, String>,
-    /// `--max-views-per-user`, `--max-views`, `--view-idle` (document views, docs/mcp.md); 0: the
+    /// `--max-views-per-user`, `--max-views`, `--view-idle` (document views, docs/dev/mcp.md); 0: the
     /// server's defaults (8, 32, 1800 s).
     #[serde(default)]
     pub max_views_per_user: u32,
@@ -198,7 +198,7 @@ pub struct PodSettings {
     #[serde(default)]
     pub local_offset: String,
     /// `--embed-origin`: the origins allowed to frame a workspace's embed page
-    /// (docs/embedding.md), each `scheme://host[:port]`.
+    /// (docs/dev/embedding.md), each `scheme://host[:port]`.
     #[serde(default)]
     pub embed_origins: Vec<String>,
     /// The embed tokens' signing secret, from this Secret in the controller's namespace, mounted
@@ -211,7 +211,7 @@ pub struct PodSettings {
     pub viewer_logins: bool,
 }
 
-/// The recovery journals of unsaved edits (docs/recovery.md): a claim per workspace of its own,
+/// The recovery journals of unsaved edits (docs/dev/recovery.md): a claim per workspace of its own,
 /// mounted outside the workspace's files, passed as `--recovery-dir`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -545,6 +545,10 @@ fn offset_text(s: &str) -> bool {
     {
         return true;
     }
+    // the name of a time zone (`Europe/Paris`), or a rule
+    if t.len() <= 64 && bicraft_locale::calendar::zone_offsets(t).is_some() {
+        return true;
+    }
     let body = t.strip_prefix(['+', '-']).unwrap_or(t);
     let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
     match body.split_once(':') {
@@ -679,7 +683,7 @@ pub(crate) mod tests {
         );
         assert_eq!(c.pod.embed_secret.as_ref().unwrap().key, "secret");
         for (key, bad) in [
-            ("localOffset", serde_json::json!("Europe/Paris")),
+            ("localOffset", serde_json::json!("Europe/Pariss")),
             ("workspaceQuota", serde_json::json!("lots")),
             ("localOffset", serde_json::json!("+2:00")),
             (
@@ -701,6 +705,12 @@ pub(crate) mod tests {
             w["pod"][key] = bad;
             assert!(Config::from_json(&w.to_string()).is_err(), "{key}");
         }
+        let mut w = v.clone();
+        w["pod"]["localOffset"] = "Europe/Paris".into();
+        assert!(
+            Config::from_json(&w.to_string()).is_ok(),
+            "a time zone by its name"
+        );
         let mut w = v.clone();
         w["recovery"]["volumeSize"] = "lots".into();
         assert!(Config::from_json(&w.to_string()).is_err());

@@ -212,7 +212,7 @@ underline.
 
 All fourteen share the runtime for the rest: tooltips, selection by the keyboard, no motion when
 the system asks for less of it, the host's colours in high contrast
-([community-visuals.md](../community-visuals.md) "Runtime").
+([community-visuals.md](../dev/community-visuals.md) "Runtime").
 
 - **Unset, nothing moves.** No earlier golden layout changed but for the word `role: plot` on a plot
   area's background; `frame_*` and `legend_below*` are the new cases, equal in both drawers.

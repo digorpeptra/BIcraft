@@ -1,5 +1,5 @@
 //! `cargo xtask schema-watch [--json] [--no-diff]`: tells when Microsoft publishes newer versions
-//! of the formats bicraft writes or reads (docs/schema-watch.md).
+//! of the formats bicraft writes or reads (docs/dev/checks.md, "Format version watch").
 //!
 //! Ours: the table in `bicraft-versions` (what the writers use), the PBIR schemas vendored under
 //! `crates/pbir/schemas/` (what the validator knows) and the vendored report theme schema.
@@ -620,7 +620,7 @@ pub fn to_text(report: &Report, code: u8) -> String {
     line(String::new());
     line(match code {
         EXIT_OK => "Result: nothing needs action (exit 0).".into(),
-        _ => "Result: ACTION NEEDED (exit 1), see docs/schema-watch.md.".into(),
+        _ => "Result: ACTION NEEDED (exit 1), see docs/dev/checks.md.".into(),
     });
     s
 }

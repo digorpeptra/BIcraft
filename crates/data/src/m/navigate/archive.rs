@@ -23,8 +23,9 @@ const TAIL: u64 = 22 + 65_535;
 const MAX_DIRECTORY: u64 = 64 << 20;
 /// The archive's files unpacked to be listed, as a multiple of the largest file read whole.
 const UNPACKED: usize = 4;
-/// Most archives of a folder opened to list their files.
+/// Most archives of a folder opened to list their files, and to be appended.
 const MAX_ARCHIVES: usize = 20;
+const MAX_APPENDED: usize = 1_000;
 /// The step of an item's query that is the file taken out of the archive.
 const EXTRACTED: &str = "#\"Extracted File\"";
 /// What a 4-byte field holds when its value is in the 8-byte fields of Zip64 (APPNOTE 4.4.1.4).
@@ -249,7 +250,7 @@ fn unpacked(from: &mut (impl Read + Seek), e: &Entry, left: &mut u64) -> Result<
     Ok(head)
 }
 
-/// Reads an archive's directory and unpacks its files, at most `most` bytes in all (docs/fuzzing.md,
+/// Reads an archive's directory and unpacks its files, at most `most` bytes in all (docs/dev/checks.md, "Fuzzing",
 /// `zip_read`).
 pub fn exercise(bytes: &[u8], most: usize) {
     let mut from = Cursor::new(bytes);
@@ -259,10 +260,8 @@ pub fn exercise(bytes: &[u8], most: usize) {
     }
 }
 
-/// The steps that read the archive `file` (an M expression) and list its files as records of `Name`
-/// and `Content`, the content unpacked when it is used.
-fn archive_steps(file: &str) -> Vec<(String, String)> {
-    let files = "let
+/// The files of `Archive` as records of `Name` and `Content`, the content unpacked when it is used.
+const FILES: &str = "let
         NumberAt = (at, size) => List.Accumulate(List.Reverse(Binary.ToList(Binary.Range(Archive, at, size))), 0, (sum, byte) => sum * 256 + byte),
         Length = Binary.Length(Archive),
         Tail = Binary.Range(Archive, List.Max({0, Length - 65557})),
@@ -300,10 +299,43 @@ fn archive_steps(file: &str) -> Vec<(String, String)> {
             each [Left = [Left] - 1, File = FileAt([File][Next])],
             each [File]
         )";
+
+/// The steps that read the archive `file` (an M expression) and list its files.
+fn archive_steps(file: &str) -> Vec<(String, String)> {
     vec![
         ("Archive".into(), format!("Binary.Buffer({file})")),
-        ("Files".into(), files.into()),
+        ("Files".into(), FILES.into()),
     ]
+}
+
+/// The steps that list the files of every archive of the folder list `source`, as they are at each refresh.
+fn archives_steps(source: &str) -> Vec<(String, String)> {
+    vec![
+        ("Source".into(), source.into()),
+        (
+            "#\"Filtered Rows\"".into(),
+            "Table.SelectRows(Source, each Text.Lower([Extension]) = \".zip\")".into(),
+        ),
+        ("FilesOf".into(), format!("(Archive) => {FILES}")),
+        (
+            "Files".into(),
+            "List.Combine(List.Transform(#\"Filtered Rows\"[Content], each FilesOf(Binary.Buffer(_))))"
+                .into(),
+        ),
+    ]
+}
+
+/// The starts of the `.csv` files of the archive `v`; `None` when one of them, or the archive, is not read.
+fn starts_of(source: &str, v: &Value, left: &mut u64) -> Option<Vec<Vec<u8>>> {
+    let Value::Binary(bin) = v else { return None };
+    let mut opened = Opened::new(source, bin).ok()?;
+    let files = directory(&mut opened.file).ok()?;
+    let is = |e: &&Entry| e.name.to_ascii_lowercase().ends_with(".csv") && !e.name.starts_with("__MACOSX/");
+    let mut out = Vec::new();
+    for e in files.iter().filter(is).take(MAX_ITEMS) {
+        out.push(unpacked(&mut opened.file, e, left).ok()?);
+    }
+    Some(out)
 }
 
 /// The steps before those of an item of the file `name`.
@@ -371,7 +403,8 @@ pub(super) fn items_of(
         }
         NavKind::Json => (json_or_lines(binary, name, opts)?, nav),
         NavKind::Xml => (xml_drafts(binary, &head, name, opts)?, nav),
-        NavKind::Pdf => (pdf_drafts(pdf_call(binary), opts)?, nav),
+        NavKind::Html => (html_drafts(binary, file, opts)?, nav),
+        NavKind::Pdf => (pdf_drafts(pdf_call(binary, nav.pages), opts)?, nav),
         NavKind::Access => (access_drafts(access_call(binary), opts)?, &typed),
         _ => (vec![parquet_draft(binary, name)], &typed),
     };
@@ -382,14 +415,15 @@ pub(super) fn items_of(
     Ok(out)
 }
 
-/// The appended text files of an archive whose `.csv` files, two at least, have the same headers.
+/// The files whose starts are `csv`, two at least, appended when they have the same headers; `steps`: those that
+/// list them as `Files`.
 fn appended(
-    source: &str,
+    mut steps: Vec<(String, String)>,
     name: &str,
-    csv: &[(&str, Vec<u8>)],
+    csv: &[Vec<u8>],
     (opts, nav): (&SourceOptions, &NavOptions),
 ) -> Option<Draft> {
-    let ((_, first), others) = csv.split_first()?;
+    let (first, others) = csv.split_first()?;
     if others.is_empty() {
         return None;
     }
@@ -401,17 +435,13 @@ fn appended(
     };
     let one = read(first);
     let header = one.4.as_ref()?;
-    if !others
-        .iter()
-        .all(|(_, head)| read(head).4.as_ref() == Some(header))
-    {
+    if !others.iter().all(|head| read(head).4.as_ref() == Some(header)) {
         return None;
     }
     let mut each = format!("Csv.Document([Content], {})", csv_options(one.1, one.2, one.0));
     if one.3 > 0 {
         each = format!("Table.Skip({each}, {})", one.3);
     }
-    let mut steps = archive_steps(source);
     steps.push((
         "#\"Filtered Files\"".into(),
         "List.Select(Files, each Text.EndsWith(Text.Lower([Name]), \".csv\") and not Text.StartsWith([Name], \"__MACOSX/\"))"
@@ -514,14 +544,33 @@ pub(super) struct InFolder {
     pub content: Value,
 }
 
-/// The items of each of a folder's archives, `rows`, its name before theirs. `source`: the folder's file list.
+/// Whether the bytes `v` are a file's on this machine, read where it is.
+fn in_file(v: &Value) -> bool {
+    matches!(v, Value::Binary(b) if b.unread().is_some())
+}
+
+/// The items of each of a folder's archives, `rows`, its name before theirs, after their CSV files appended when
+/// all have the same headers. `source`: the folder's file list, `title` its name.
 pub(super) fn of_folder(
     source: &str,
+    title: &str,
     rows: &[InFolder],
     (opts, nav): (&SourceOptions, &NavOptions),
 ) -> Listed {
     let mut out = Listed::default();
     let mut left = budget(opts);
+    // (an archive that is not read, or that would be past the limits, leaves the others alone)
+    if (2..=MAX_APPENDED).contains(&rows.len()) && rows.iter().all(|r| in_file(&r.content)) {
+        let mut budget = left;
+        let mut csv = Vec::new();
+        let all = rows.iter().all(|r| {
+            let found = starts_of(source, &r.content, &mut budget).filter(|f| !f.is_empty());
+            found.map(|f| csv.extend(f)).is_some()
+        });
+        if all && let Some(d) = appended(archives_steps(source), title, &csv, (opts, nav)) {
+            out.add(finish_checked(d, opts, nav));
+        }
+    }
     // what a service sends for the listing
     let mut received = 0usize;
     for (n, row) in rows.iter().enumerate() {
@@ -609,7 +658,7 @@ pub(super) fn list_value(
         .filter(|n| !stems.insert(n.clone()))
         .collect();
     let mut out = Listed::default();
-    let mut csv: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut csv: Vec<Vec<u8>> = Vec::new();
     let mut every_csv = true;
     for e in entries.iter().take(MAX_ITEMS) {
         let file = last_part(&e.name);
@@ -624,7 +673,7 @@ pub(super) fn list_value(
         };
         if file.to_ascii_lowercase().ends_with(".csv") {
             match &data {
-                Ok(head) => csv.push((file, head.clone())),
+                Ok(head) => csv.push(head.clone()),
                 Err(_) => every_csv = false,
             }
         }
@@ -673,7 +722,7 @@ pub(super) fn list_value(
         }
         out.append(listed);
     }
-    if every_csv && let Some(d) = appended(&read, archive, &csv, (opts, nav)) {
+    if every_csv && let Some(d) = appended(archive_steps(&read), archive, &csv, (opts, nav)) {
         let first = out.items.len();
         out.add(finish_checked(d, opts, nav));
         // found in the file kept, read where the archive is

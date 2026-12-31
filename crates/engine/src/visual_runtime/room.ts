@@ -1,7 +1,7 @@
-// BIcraft's visual runtime (docs/community-visuals.md "Runtime"): how a small visual gives way, first
+// BIcraft's visual runtime (docs/dev/community-visuals.md "Runtime"): how a small visual gives way, first
 // the axis titles, then the legend, then the axis's values and names, every other one, and last the
 // items without room, which are counted (./cuts). The TypeScript twin of crates/render/src/room.rs,
-// held equal by the engine's golden tests; docs/drawing-limits.md "In a small place" has the order.
+// held equal by the engine's golden tests; docs/dev/render.md "In a small place" has the order.
 "use strict";
 
 import { aside } from "./side_legend";

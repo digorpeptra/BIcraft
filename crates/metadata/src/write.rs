@@ -38,8 +38,21 @@ pub fn write_sqlitedb_at(
 ) -> Result<Vec<u8>, Error> {
     let db = Database::from_bytes(original)?;
     let base = crate::tables_from_database(&db)?;
-    let edited = crate::apply_model_at(&base, model, modified_time)?;
+    let others = || other_ids(&db, &base);
+    let edited = crate::apply::apply(&base, model, modified_time, Some(&others))?;
     rewrite(original, &db, &base, edited, modified_time, false)
+}
+
+/// The IDs of the rows in the tables of `db` that `base` lacks.
+fn other_ids(db: &Database, base: &MetadataTables) -> Result<Vec<i64>, Error> {
+    let mut ids = Vec::new();
+    for t in db.tables().iter().filter(|t| !base.has_table(&t.name)) {
+        let is_id = |c: &bicraft_sqlite::ColumnInfo| c.rowid_alias && c.name.eq_ignore_ascii_case("ID");
+        if t.columns.iter().any(is_id) {
+            ids.extend(db.rows_vec(&t.name)?.iter().map(|r| r.rowid));
+        }
+    }
+    Ok(ids)
 }
 
 /// The result of [`write_structural_sqlitedb`]: the new `metadata.sqlitedb` image, the ABF

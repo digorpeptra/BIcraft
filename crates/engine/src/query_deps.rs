@@ -1,4 +1,4 @@
-//! `query.dependencies`: the Power Query editor's View › Query dependencies (docs/mcp.md "Power
+//! `query.dependencies`: the Power Query editor's View › Query dependencies (docs/dev/mcp.md "Power
 //! Query editor"): a graph of the queries, the data sources they read and the model tables they
 //! load into, as Microsoft Learn's "Query dependencies" page describes the view.
 //!

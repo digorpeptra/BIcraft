@@ -1,4 +1,4 @@
-//! End-to-end tests of `bicraft-cli test` (CI quality gates, docs/ci-tests.md): exit codes, formats,
+//! End-to-end tests of `bicraft-cli test` (CI quality gates, docs/dev/ci-tests.md): exit codes, formats,
 //! `--output`, paths relative to the current folder.
 
 use std::process::Command;

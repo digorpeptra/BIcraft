@@ -1,5 +1,5 @@
 //! Keyboard navigation of the app's chrome, after Microsoft Learn's "Keyboard shortcuts in
-//! Power BI Desktop" (docs/desktop.md, "Keyboard navigation"):
+//! Power BI Desktop" (docs/dev/interface.md, "Moving the focus"):
 //!
 //! - **Sections.** Ctrl+F6 moves the focus to the next section of the window (the ribbon and
 //!   title rows, the view rail, the formula bar, the view in the middle, each side pane, the
@@ -9,7 +9,7 @@
 //!   focus lands on its first focusable control.
 //! - **Tab and Shift+Tab stay inside a section**: from the last control of a section Tab wraps
 //!   to its first, Shift+Tab from the first to its last. In a frame of another page
-//!   (docs/embedding.md) they go through every section instead, and out of the frame at its ends
+//!   (docs/dev/embedding.md) they go through every section instead, and out of the frame at its ends
 //!   ([`leaves`]): a page's reader knows no other key, and must not be held in it.
 //! - **Dialogs** (every `egui::Window`, the only areas of the `Middle` order) are modal for the
 //!   keyboard and the pointer: the topmost one is egui's modal layer, so Tab cycles inside it.

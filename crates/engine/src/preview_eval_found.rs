@@ -1,5 +1,5 @@
 //! What the aggregations that need every value of a group (a median, a percentile, a deviation, a
-//! sum of doubles) read from the rows of each value (`docs/storage-engine.md`, "Rows per value";
+//! sum of doubles) read from the rows of each value (`docs/dev/engine.md`, "Rows per value, medians and percentiles";
 //! G490): a histogram, or lists where most of its places would be empty.
 //! Role: aggregate column value (fast-path)
 //!
@@ -443,6 +443,10 @@ fn result(agg: Agg, d: &ColData, nums: Option<&[Option<f64>]>, acc: &Acc, g: usi
         }
     }
     match acc {
+        // (with the values that no row has, which add nothing: `variance_of`)
+        Acc::Hist(h, _) if agg.is_deviation() && nums.is_some() => {
+            spread(agg, d, nums, (0u32..).zip(h.group(g).iter().copied()))
+        }
         Acc::Hist(h, _) => spread(agg, d, nums, held_codes(h.group(g))),
         Acc::Counts(k, _) => spread(agg, d, nums, k.group(g)),
         Acc::Numbers(x, _) => x.result(agg, g),

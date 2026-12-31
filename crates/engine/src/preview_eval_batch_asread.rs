@@ -1,5 +1,6 @@
-//! Columns of a table just imported, read as the import kept them, in the plan by blocks (`docs/batch-evaluation.md`,
-//! "Numbers by their values"): the numbers of a column are added up or compared by row, and nobody waits for the code
+//! Columns of a table just imported, read as the import kept them, in the plan by blocks (`docs/dev/engine.md`,
+//! "Numbers read as they were imported"): the numbers of a column are added up or compared by row, and nobody waits
+//! for the code
 //! of each. What tells rows apart by a column, counts its different values or leads by it to another table asks for the codes.
 //!
 //! Role: aggregate column row (import-mode)

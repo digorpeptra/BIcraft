@@ -1,6 +1,7 @@
 //! A trial (G852, docs/gaps-open.md): a PBIX written again with its engine file cut in pieces of
 //! 256 KiB for the dictionaries and of 2 MiB for the rest, each compressed on its own and saying
-//! its checksum. The data is the same byte for byte; nothing in BIcraft writes files so.
+//! its checksum. The data is the same byte for byte. With `BICRAFT_SMALL_BLOCKS=1` BIcraft writes small pieces eight by eight, in the
+//! place of one of 2 MiB (docs/formats/xpress9.md §6.1.2).
 //!
 //! Role: write pbix (oracle)
 //!

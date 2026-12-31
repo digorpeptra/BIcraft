@@ -1,5 +1,5 @@
-//! A report made with the keyboard alone (docs/desktop.md, "Keyboard navigation and screen
-//! readers"), task by task: open a file, load a CSV file, add a visual and its fields, move, size and
+//! A report made with the keyboard alone (docs/dev/interface.md, "Moving the focus"), task by task: open a file,
+//! load a CSV file, add a visual and its fields, move, size and
 //! sort it, write its title, a measure, a filter, change page, use the panes, run a command by the
 //! palette, undo, save. Key presses only, never a pointer; after each one the focus is on a control
 //! of the window, in sight, with its ring ([`Keys::press`]).

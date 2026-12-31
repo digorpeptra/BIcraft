@@ -73,7 +73,7 @@ an open page shows the new figures by itself, within a minute.
 
 ## Going further
 
-- People can read in a browser and sign in with their company account: [authentication](../auth.md). For now they
-  see a report there only once someone who may edit it has opened it on the server.
-- A reader can be held to some rows, their region for instance: [model roles](../auth.md#model-roles).
-- A report can be shown inside another site: [embedding](../embedding.md).
+- People can read in a browser and sign in with their company account: [authentication](../server/auth.md). Give them
+  the report's own address, `https://bi.example.com:7878/w/shop/view/app/?report=Shop.pbix`.
+- A reader can be held to some rows, their region for instance: [model roles](../server/auth.md#model-roles).
+- A report can be shown inside another site: [embedding](../server/embedding.md).
