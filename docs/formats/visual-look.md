@@ -21,7 +21,7 @@ compare them.
 | `rounded`, `animation` | true / false | true, except under `minimal` (false) |
 | `gradient`, `shadow`, `card`, `pills` (value chips) | true / false | false since 2.0.0.0 ("Plain by default") |
 | `focus` (since 2.0.0.0) | a series' name, at most 200 characters | none: Bold puts the first series in colour |
-| `direction` (reading direction) | `ltr`, `rtl`, `auto` (the host's language) | `ltr` ([community-visuals.md](../community-visuals.md#reading-direction)) |
+| `direction` (reading direction) | `ltr`, `rtl`, `auto` (the host's language) | `ltr` ([community-visuals.md](../dev/community-visuals.md#reading-direction)) |
 
 Where a visual has a legend, `legend.align` (`start`, `center`, `end`) says where it stands along its side
 ("Legends").
@@ -44,9 +44,12 @@ drop-down lists (enumeration properties) and six switches ("Card background" / "
 "Value chips" / "Pastilles de valeur" besides the four first ones), and since 2.0.0.0 a text, "Series in
 color (Bold)" / "Série en couleur (Audacieux)".
 
+Over these options, a visual identity ([visual-identity.md](visual-identity.md)) gives a report's visuals a style of its own; without one
+nothing here changes.
+
 ## Plain by default
 
-Since 2.0.0.0 of the seventeen visuals (2026-12-30, G1212) nothing decorates a mark unless it is asked for:
+Since 2.0.0.0 of BIcraft's visuals (2026-12-30, G1212) nothing decorates a mark unless it is asked for:
 no card behind the plot, no gradient, no shadow, no value chip, on a light page as on a dark one. The
 switches are where they were and draw what they drew, but for the card, which is neutral
 (`#F5F7FA`, edge `#E1E5EB`; it was `#F7F6F3` and `#E9E8E3`). A bar's free end keeps small corners (3 px), its baseline none; the inside of a
@@ -151,7 +154,7 @@ A test measures every such text of every golden case under the three presets, li
 
 ## Legends
 
-Every visual with a legend (Spec, dumbbell, Venn, Marimekko, calendar, Scatter+, Line / Area+, Waterfall+) takes
+Every visual with a legend (Spec, dumbbell, Venn, Marimekko, calendar, Scatter+, Line / Area+, Waterfall+, Map, Ring) takes
 `legend.position`, the four sides, and since 2.0.0.0 `legend.align` ("Alignment" / "Alignement"): at the `start`,
 the `center` or the `end` of that side. Unset, it stands at the start, the calendar's at the end, as before. From right to
 left the start is at the right.
@@ -232,7 +235,7 @@ background, texts with an edge of the background colour; BIcraft's renderer keep
 hue as well and clears the page under a text.
 
 The renderer's own charts (columns, lines, pies, maps…) take the same drawings from the same module
-([render.md](../render.md), "High contrast").
+([render.md](../dev/render.md), "High contrast").
 
 ## Motion
 

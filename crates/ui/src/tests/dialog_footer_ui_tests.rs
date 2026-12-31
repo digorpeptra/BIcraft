@@ -1,4 +1,4 @@
-//! Every dialog of the app ends in the same footer (docs/design.md §7): its buttons in sight under
+//! Every dialog of the app ends in the same footer (docs/dev/design.md §7): its buttons in sight under
 //! the body, at the right, the primary button then Cancel (a manager's plain Close), in every
 //! language, in a large and a small window.
 //! Role: check dialog footer (ui)
@@ -156,6 +156,19 @@ pub(super) fn dialogs() -> Vec<Dlg> {
             cancel,
         ),
         d(
+            "Choose the fields",
+            |a| {
+                let sel = select_chart(a);
+                crate::ribbon::invoke(
+                    a,
+                    crate::fields_dialog::REPLACE,
+                    json!({"page": sel.page, "visual": sel.visual}),
+                );
+            },
+            Some(ok),
+            cancel,
+        ),
+        d(
             "Find and replace in DAX",
             crate::bulk_dialog::open_replace,
             Some(|l| l.t("Apply", "Appliquer").into()),
@@ -184,6 +197,30 @@ pub(super) fn dialogs() -> Vec<Dlg> {
             |a| crate::value_styles_dialog::open(a, "Sales", "Category"),
             Some(ok),
             cancel,
+        ),
+        d(
+            "Macros",
+            |a| {
+                use crate::macros_dialog::{Step, answer, open};
+                open(a);
+                let each = json!({"object": "table", "which": "each", "name": "Dim*"});
+                let line = json!({"name": "Notes", "description": "Says what a table is", "steps": 2, "given": false});
+                let step = json!({"command": "table.set", "label": "Table", "target": each, "targets": [{"target": each}],
+                                  "details": [{"name": "description", "value": "A list"}]});
+                let ask = json!({"id": "t", "kind": "table", "default": "Sales", "fits": true});
+                answer(
+                    a,
+                    Step::List,
+                    Ok(json!({"macros": [line], "unread": [], "folder": "macros"})),
+                );
+                answer(
+                    a,
+                    Step::Show,
+                    Ok(json!({"name": "Notes", "steps": [step, step], "ask": [ask]})),
+                );
+            },
+            Some(|l| l.t("Run", "Exécuter").into()),
+            close,
         ),
         d("View as roles", crate::view_as::open, Some(ok), cancel),
         d(

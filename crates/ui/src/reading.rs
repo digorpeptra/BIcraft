@@ -1,4 +1,4 @@
-//! The window's reading views (docs/embedding.md, gap G162): the viewer a server's readers get,
+//! The window's reading views (docs/dev/embedding.md, gap G162): the viewer a server's readers get,
 //! and the report-only view an embedding page asks for. Pure view state of the window, never
 //! written to the file and never an engine command.
 //! Role: render ui report (ui)
@@ -74,7 +74,7 @@ pub fn from_query(query: &str) -> Option<(Chrome, Option<String>)> {
 }
 
 /// `%XX` and `+` decoded; `None` for a broken escape or text that is not UTF-8.
-fn percent_decode(s: &str) -> Option<String> {
+pub fn percent_decode(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
@@ -94,7 +94,7 @@ fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// A server's reader goes to the viewer, from any view but the report alone (docs/embedding.md),
+/// A server's reader goes to the viewer, from any view but the report alone (docs/dev/embedding.md),
 /// when the server says who the caller is (`Update::Connected`).
 pub fn on_access(app: &mut App) {
     if app.access.as_deref() == Some("reader") && app.chrome == Chrome::Full {
@@ -197,6 +197,10 @@ pub fn view_group(app: &mut App, ui: &mut Ui) {
                 fixed: false,
             });
         }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            crate::play::controls(app, ui, false);
+        });
     });
     if let Some(c) = go {
         set(app, c);
@@ -213,7 +217,7 @@ fn tool(ui: &mut Ui, small: bool, icon: Icon, label: &str, enabled: bool, on: bo
     }
 }
 
-/// What a server keeps of this reader's view between visits (`view.kept`, docs/auth.md, "The
+/// What a server keeps of this reader's view between visits (`view.kept`, docs/dev/auth.md, "The
 /// viewer in a browser"); `None` where nothing is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Kept {
@@ -349,6 +353,7 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
                         fixed: false,
                     }));
                 }
+                crate::play::controls(app, ui, small);
                 if let Some(k) = kept(app) {
                     ui.separator();
                     if reset_view(l, ui, small, ask, k, &t) {
@@ -358,31 +363,167 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
             });
         });
     crate::keyboard::section(app, ui, Section::Ribbon, r.response.rect);
+    if let Some(act) = act {
+        run(app, act, false);
+    }
+}
+
+fn run(app: &mut App, act: Act, phone: bool) {
     match act {
-        Some(Act::Chrome(c)) => set(app, c),
-        Some(Act::Tab(tab)) => app.show_tab(tab),
-        Some(Act::Filters) => {
+        Act::Chrome(c) => set(app, c),
+        Act::Tab(tab) => app.show_tab(tab),
+        Act::Filters => {
             if crate::panes::shown(app, Pane::Filters) {
                 crate::panes::close_pane(app, Pane::Filters);
             } else {
                 crate::panes::open_pane(app, Pane::Filters);
             }
         }
-        Some(Act::Bookmarks) => {
+        Act::Bookmarks => {
             if crate::panes::shown(app, Pane::Bookmarks) {
                 crate::panes::close_pane(app, Pane::Bookmarks);
             } else {
                 crate::panes::open_pane(app, Pane::Bookmarks);
             }
         }
-        Some(Act::ViewAs) => crate::view_as::open(app),
-        Some(Act::Reset) => app.interact(json!({"action": "reset"})),
-        Some(Act::Task(task)) => {
+        Act::ViewAs => crate::view_as::open(app),
+        Act::Reset => app.interact(json!({"action": "reset"})),
+        // (the File view, where a wider window picks the pages, has no room on a phone: the whole report)
+        Act::Task(task) if app.shell.view_exports && phone => {
+            let pages = json!(frame_page_names(app));
+            let action = if matches!(task, crate::backstage::Task::Print) {
+                crate::actions::view_print(pages, false)
+            } else {
+                crate::actions::view_export_pdf(pages, false, false, false)
+            };
+            send_export(app, action);
+        }
+        Act::Task(task) => {
             let mut bs = crate::backstage::Backstage::new(crate::backstage::Page::Export);
             bs.task = task;
             app.backstage = Some(bs);
         }
-        None => {}
+    }
+}
+
+/// What a phone's Share gives: the report's pages as a file or on paper, the file itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Share {
+    Pdf,
+    Print,
+    File,
+}
+
+/// What this window may give away, with its icon and its name: what neither the server nor the reader's
+/// role allows is not there.
+pub(crate) fn shared(app: &App) -> Vec<(Share, Icon, &'static str)> {
+    let l = app.lang;
+    let mut out = Vec::new();
+    // (a viewer that takes no click asks its server nothing)
+    if !app.shell.view_only {
+        if frame_refusal(app, "report.export_pdf").is_none() {
+            out.push((Share::Pdf, Icon::Export, l.t("Export to PDF", "Exporter en PDF")));
+        }
+        if frame_refusal(app, "report.print").is_none() {
+            out.push((Share::Print, Icon::Print, l.t("Print", "Imprimer")));
+        }
+    }
+    if crate::title_row::saved_path(app).is_some() {
+        out.push((Share::File, Icon::Save, l.t("Download", "Télécharger")));
+    }
+    out
+}
+
+/// Does what was chosen in Share.
+pub(crate) fn share(app: &mut App, what: Share) {
+    match what {
+        Share::Pdf => run(app, Act::Task(crate::backstage::Task::Pdf), true),
+        Share::Print => run(app, Act::Task(crate::backstage::Task::Print), true),
+        Share::File => crate::title_row::download(app),
+    }
+}
+
+/// What the toolbar offers, as entries of the menu of a window as narrow as a phone
+/// ([`crate::phone::more`]); true when one was chosen.
+pub(crate) fn menu(app: &mut App, ui: &mut Ui) -> bool {
+    let l = app.lang;
+    let mut act: Option<Act> = None;
+    let mut entry = |ui: &mut Ui, icon, label: &str, st: &Result<(), String>, on: bool, a: Act| {
+        let r = widgets::small_button(ui, icon, label, st.is_ok(), on);
+        let clicked = r.clicked() && st.is_ok();
+        if let Err(why) = st {
+            r.on_hover_text(why);
+        }
+        if clicked {
+            act = Some(a);
+        }
+    };
+    let ok = Ok(());
+    if may_edit(app) {
+        let label = l.t("Edit report", "Modifier le rapport");
+        entry(ui, Icon::Edit, label, &ok, false, Act::Chrome(Chrome::Full));
+    } else if app.shell.no_commands {
+        for (tab, icon, label) in [
+            (Tab::Report, Icon::Page, l.t("Report", "Rapport")),
+            (Tab::Model, Icon::Model, l.t("Model", "Modèle")),
+        ] {
+            entry(ui, icon, label, &ok, app.tab == tab, Act::Tab(tab));
+        }
+    }
+    if app.tab == Tab::Report {
+        // (a viewer that takes no click asks its server nothing)
+        let ask = if app.shell.view_only {
+            Err(crate::follow::reason(l).to_string())
+        } else {
+            Ok(())
+        };
+        if let Some(k) = kept(app) {
+            let st = if k.changed {
+                ask.clone()
+            } else {
+                Err(l.t("Nothing to reset", "Rien à réinitialiser").to_string())
+            };
+            let label = l.t("Reset view", "Réinitialiser la vue");
+            entry(ui, Icon::Undo, label, &st, false, Act::Reset);
+        }
+        let st = crate::view_as::state(app);
+        let on = crate::view_as::current(app).is_some();
+        let label = l.t("View as", "Afficher en tant que");
+        entry(ui, Icon::Lock, label, &st, on, Act::ViewAs);
+        // (at the foot of an upright phone, under Share)
+        if !crate::phone_foot::holds(app, ui.ctx()) {
+            let label = l.t("Export to PDF", "Exporter en PDF");
+            entry(
+                ui,
+                Icon::Export,
+                label,
+                &ask,
+                false,
+                Act::Task(crate::backstage::Task::Pdf),
+            );
+            let label = l.t("Print", "Imprimer");
+            entry(
+                ui,
+                Icon::Print,
+                label,
+                &ask,
+                false,
+                Act::Task(crate::backstage::Task::Print),
+            );
+        }
+        let alone = Chrome::Report {
+            tabs: true,
+            fixed: false,
+        };
+        let label = l.t("Report only", "Rapport seul");
+        entry(ui, Icon::Focus, label, &ok, false, Act::Chrome(alone));
+    }
+    match act {
+        Some(a) => {
+            run(app, a, true);
+            true
+        }
+        None => false,
     }
 }
 
@@ -396,7 +537,7 @@ enum Act {
     Task(crate::backstage::Task),
 }
 
-/// What the server says a frame's token lets it export (`view.embed_export`, docs/embedding.md,
+/// What the server says a frame's token lets it export (`view.embed_export`, docs/dev/embedding.md,
 /// "Export and print"); `None` outside a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameExports {
@@ -565,20 +706,22 @@ pub fn frame_toolbar(app: &mut App, ui: &mut Ui) {
     let mut reset = false;
     let l = app.lang;
     let t = Tokens::of(app.prefs.theme);
+    let phone = crate::phone::reads(app, ui.ctx());
+    let app_chrome = app.chrome;
     // one export at a time
     let idle = !app.cmd.frame_export;
     let names = if pdf { frame_page_names(app) } else { Vec::new() };
     let mut choice = std::mem::take(&mut app.cmd.frame_pages);
     let mut action = None;
     let r = egui::Panel::top("bicraft-frame-toolbar")
-        .exact_size(30.0)
+        .exact_size(if phone { crate::phone::BAR_H } else { 30.0 })
         .frame(
             egui::Frame::NONE
                 .fill(t.chrome)
                 .inner_margin(egui::Margin::symmetric(10, 0)),
         )
         .show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
+            let mut row = |ui: &mut Ui| {
                 if let Some(k) = back {
                     reset = reset_view(l, ui, false, ask, k, &t);
                 }
@@ -621,22 +764,38 @@ pub fn frame_toolbar(app: &mut App, ui: &mut Ui) {
                     let words = egui::RichText::new(said).font(theme::font(12.0)).color(t.ok);
                     ui.add(egui::Label::new(words).truncate());
                 }
-            });
+            };
+            if phone {
+                // what has no room is reached by a finger sideways
+                crate::phone::thumbs(ui);
+                if !matches!(app_chrome, Chrome::Report { fixed: true, .. }) {
+                    // (the way out is at its right)
+                    ui.set_max_width(ui.available_width() - 40.0);
+                }
+                widgets::strip(ui, "bicraft-frame-toolbar", row);
+            } else {
+                ui.horizontal_centered(&mut row);
+            }
         });
     app.cmd.frame_pages = choice;
     crate::keyboard::section(app, ui, Section::Ribbon, r.response.rect);
     if reset {
         app.interact(json!({"action": "reset"}));
     }
-    if let Some(mut action) = action {
-        crate::actions::put_scroll(&mut action, &app.scroll);
-        app.cmd.frame_said = None;
-        app.cmd.frame_export = app.send_then(
-            "report.export_pdf",
-            |tag| crate::source::Request::Export { tag, action },
-            crate::app::Then::FrameExport,
-        );
+    if let Some(action) = action {
+        send_export(app, action);
     }
+}
+
+/// Sends an Export to PDF or Print to the page's server, which gives the file back.
+fn send_export(app: &mut App, mut action: Value) {
+    crate::actions::put_scroll(&mut action, &app.scroll);
+    app.cmd.frame_said = None;
+    app.cmd.frame_export = app.send_then(
+        "report.export_pdf",
+        |tag| crate::source::Request::Export { tag, action },
+        crate::app::Then::FrameExport,
+    );
 }
 
 /// What the last Export to PDF or Print of a frame gave, while the page it was asked on is shown; a
@@ -654,6 +813,10 @@ pub fn frame_exported(app: &mut App, result: Result<Value, String>) {
         Ok(v) => {
             app.error = None;
             let said = crate::backstage::view_exported(app.lang, &v);
+            if app.chrome == Chrome::Viewer {
+                app.status = said.unwrap_or_default();
+                return;
+            }
             app.cmd.frame_said = said.map(|s| (app.active_page(), s));
         }
         Err(e) => app.error = Some(format!("✕ {}", crate::export_dialog::reason(app.lang, &e))),
@@ -664,86 +827,113 @@ pub fn frame_exported(app: &mut App, result: Result<Value, String>) {
 /// page on screen kept), selected by a click, Enter or Space; nothing that edits pages.
 pub fn page_tabs(app: &mut App, ui: &mut Ui) {
     let t = Tokens::of(app.prefs.theme);
-    let Some(loaded) = &app.loaded else { return };
-    let pages = crate::page_tabs::tab_pages(&loaded.snap);
-    let active = app.active_page();
-    // the report alone has no status bar, which holds it otherwise
-    let alone = app.chrome != Chrome::Viewer;
-    let mut show = None;
+    if app.loaded.is_none() {
+        return;
+    }
+    let high = if crate::phone::reads(app, ui.ctx()) {
+        crate::phone::BAR_H
+    } else {
+        crate::page_tabs::TABS_H
+    };
     let r = egui::Panel::bottom("bicraft-reading-page-tabs")
-        .exact_size(crate::page_tabs::TABS_H)
+        .exact_size(high)
         .frame(
             egui::Frame::NONE
                 .fill(t.chrome)
                 .inner_margin(egui::Margin::symmetric(8, 0)),
         )
-        .show(ui, |ui| {
-            egui::ScrollArea::horizontal()
-                .id_salt("bicraft-reading-page-tabs")
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .show(ui, |ui| {
-                    ui.horizontal_centered(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        if alone {
-                            crate::follow::button(app, ui);
-                        }
-                        for (i, p) in pages.iter().enumerate() {
-                            let on = i == active;
-                            if p.hidden && !on {
-                                continue;
-                            }
-                            let label = crate::app::clip(&p.label, 40);
-                            let font = if on { theme::bold(13.0) } else { theme::font(13.0) };
-                            let w = ui.fonts_mut(|f| {
-                                f.layout_no_wrap(label.clone(), theme::bold(13.0), t.text)
-                                    .size()
-                                    .x
-                            });
-                            let size = vec2(w + 24.0, crate::page_tabs::TABS_H - 6.0);
-                            // known by its page: a tab gone since the press moves no click to the next
-                            let (_, rect) = ui.allocate_space(size);
-                            let id = ui.scope_id().with(("bicraft-reading-tab", &p.name));
-                            let resp = ui.interact(rect, id, egui::Sense::click());
-                            resp.widget_info(|| {
-                                egui::WidgetInfo::selected(egui::Role::Button, true, on, &p.label)
-                            });
-                            let painter = ui.painter();
-                            if on {
-                                painter.rect_filled(rect, egui::CornerRadius::same(4), t.card);
-                                painter.rect_filled(
-                                    Rect::from_min_size(
-                                        rect.left_bottom() - vec2(-6.0, 3.0),
-                                        vec2(rect.width() - 12.0, 3.0),
-                                    ),
-                                    egui::CornerRadius::same(1),
-                                    t.accent,
-                                );
-                            } else if resp.hovered() || resp.has_focus() {
-                                painter.rect_filled(rect, egui::CornerRadius::same(4), t.hover);
-                            }
-                            if resp.has_focus() {
-                                painter.rect_stroke(
-                                    rect,
-                                    egui::CornerRadius::same(4),
-                                    egui::Stroke::new(1.5, t.ring),
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
-                            painter.text(
-                                pos2(rect.left() + 12.0, rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                &label,
-                                font,
-                                t.text,
-                            );
-                            if resp.clicked() && !on {
-                                show = Some(p.name.clone());
-                            }
-                        }
-                    });
-                });
-        });
+        .show(ui, |ui| tabs(app, ui, high));
     crate::keyboard::section(app, ui, Section::PageTabs, r.response.rect);
+}
+
+/// The page tabs in a row `high` points high (its own, or the one bar of a phone on its side).
+pub(crate) fn tabs(app: &mut App, ui: &mut Ui, high: f32) {
+    let t = Tokens::of(app.prefs.theme);
+    let Some(loaded) = &app.loaded else { return };
+    let pages = crate::page_tabs::tab_pages(&loaded.snap);
+    let active = app.active_page();
+    let phone = high > crate::page_tabs::TABS_H;
+    // a page turned by a swipe has its tab in sight
+    let last = egui::Id::unique("bicraft-reading-tab-shown");
+    let moved = phone && ui.data(|d| d.get_temp(last)) != Some(active);
+    if phone {
+        ui.data_mut(|d| d.insert_temp(last, active));
+    }
+    // the report alone has no status bar, which holds it otherwise
+    let alone = app.chrome != Chrome::Viewer;
+    let mut show = None;
+    egui::ScrollArea::horizontal()
+        .id_salt("bicraft-reading-page-tabs")
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if alone {
+                    crate::follow::button(app, ui);
+                }
+                for (i, p) in pages.iter().enumerate() {
+                    let on = i == active;
+                    if p.hidden && !on {
+                        continue;
+                    }
+                    let label = crate::app::clip(&p.label, 40);
+                    let font = if on { theme::bold(13.0) } else { theme::font(13.0) };
+                    let w = ui.fonts_mut(|f| {
+                        f.layout_no_wrap(label.clone(), theme::bold(13.0), t.text)
+                            .size()
+                            .x
+                    });
+                    let size = vec2(
+                        if phone {
+                            (w + 24.0).max(crate::phone::THUMB)
+                        } else {
+                            w + 24.0
+                        },
+                        high - if phone { 4.0 } else { 6.0 },
+                    );
+                    // known by its page: a tab gone since the press moves no click to the next
+                    let (_, rect) = ui.allocate_space(size);
+                    let id = ui.scope_id().with(("bicraft-reading-tab", &p.name));
+                    let resp = ui.interact(rect, id, egui::Sense::click());
+                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &p.label));
+                    if on && moved {
+                        resp.scroll_to_me(None);
+                    }
+                    let painter = ui.painter();
+                    if on {
+                        painter.rect_filled(rect, egui::CornerRadius::same(4), t.card);
+                        painter.rect_filled(
+                            Rect::from_min_size(
+                                rect.left_bottom() - vec2(-6.0, 3.0),
+                                vec2(rect.width() - 12.0, 3.0),
+                            ),
+                            egui::CornerRadius::same(1),
+                            t.accent,
+                        );
+                    } else if resp.hovered() || resp.has_focus() {
+                        painter.rect_filled(rect, egui::CornerRadius::same(4), t.hover);
+                    }
+                    if resp.has_focus() {
+                        painter.rect_stroke(
+                            rect,
+                            egui::CornerRadius::same(4),
+                            egui::Stroke::new(1.5, t.ring),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    painter.text(
+                        pos2(rect.left() + 12.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        &label,
+                        font,
+                        t.text,
+                    );
+                    if resp.clicked() && !on {
+                        show = Some(p.name.clone());
+                    }
+                }
+            });
+        });
     if let Some(name) = show {
         app.interact(json!({"action": "page", "page": name}));
     }
@@ -795,11 +985,18 @@ pub fn exit_control(app: &mut App, ui: &mut Ui) {
         && ui.input(|i| i.key_pressed(egui::Key::Escape));
     let label = l.t("Leave report only", "Quitter le rapport seul");
     let screen = ui.ctx().content_rect();
+    let phone = crate::phone::reads(app, ui.ctx());
     let mut clicked = false;
     egui::Area::new(egui::Id::unique("bicraft-report-only-exit"))
         .order(egui::Order::Foreground)
-        .fixed_pos(pos2(screen.max.x - 34.0, screen.min.y + 6.0))
+        .fixed_pos(pos2(
+            screen.max.x - if phone { 48.0 } else { 34.0 },
+            screen.min.y + 6.0,
+        ))
         .show(ui.ctx(), |ui| {
+            if phone {
+                crate::phone::thumbs(ui);
+            }
             let r = widgets::icon_toggle(ui, Icon::Close, label, true, false);
             clicked = r.clicked();
         });

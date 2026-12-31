@@ -1242,9 +1242,8 @@ hostile(make("en-US"), dataView(cats, vals));
         "before": "Region 1", "wheeled": "Region 9", "arrow": 1, "end": "Region 40", "home": "Region 1",
         "bar": ["0", "Scroll", true], "own": ["A", "1.5k€", "Sales", "B", "20", "Sales"], "one": ["1,234.5", "Sales"], "none": 0,
         "rtl": [true, "rtl", true], "contrast": "#FFFF00",
-        "cards": [["layout", "Layout"], ["cards", "Cards"], ["ranking", "Ranking"], ["outline", "Outline"], ["heading", "Title"], ["cardTitle", "Card titles"], ["labels", "Value"],
-                  ["categoryLabels", "Labels"], ["style", "Style"]],
-        "fr": ["Disposition", "Cartes", "Classement", "Contour", "Titre", "Titres des cartes", "Valeur", "Étiquettes", "Style"]
+        "cards": [["layout", "Layout"], ["idFills", "Fill"], ["idEdges", "Outline and shadow"], ["idValues", "All values"], ["idNames", "All names"], ["idGround", "Background and lines"], ["idIcons", "Icons"], ["idTitleZone", "Title zone"], ["idChartZone", "Chart zone"], ["idNoticeZone", "Notice zone"], ["cards", "Cards"], ["ranking", "Ranking"], ["outline", "Outline"], ["heading", "Title"], ["cardTitle", "Card titles"], ["labels", "Value"], ["categoryLabels", "Labels"], ["style", "Style"]],
+        "fr": ["Disposition", "Remplissage", "Contour et ombre", "Toutes les valeurs", "Tous les noms", "Fond et lignes", "Icônes", "Zone du titre", "Zone du graphique", "Zone de l'avis", "Cartes", "Classement", "Contour", "Titre", "Titres des cartes", "Valeur", "Étiquettes", "Style"]
     });
     check(&got, &want);
 }
@@ -1313,7 +1312,7 @@ h.update(view(all), 200, 260).points().forEach(function (x) { fire(x, "click"); 
         "left_out": "Item 1", "cleared": 0, "spelled": ["Item 0", "Item 1", ["Item 1"]], "found": ["Item 3", "Item 30"], "entered": "Item 3", "emptied": "",
         "box": ["block", "none"], "one": [["Item 2"], "radiogroup", "radio", "Item 0"], "added": ["Item 0", "Item 1"],
         "fixed": 0, "rtl": true, "contrast": ["#00FFFF", "#000000", "#FFFF00"],
-        "cards": [["selection", "Sélection"], ["items", "Éléments"], ["search", "Zone de recherche"], ["heading", "Titre"], ["style", "Style"]]
+        "cards": [["selection", "Sélection"], ["idFills", "Remplissage"], ["idEdges", "Contour et ombre"], ["idValues", "Toutes les valeurs"], ["idNames", "Tous les noms"], ["idGround", "Fond et lignes"], ["idIcons", "Icônes"], ["idTitleZone", "Zone du titre"], ["idChartZone", "Zone du graphique"], ["idNoticeZone", "Zone de l'avis"], ["items", "Éléments"], ["search", "Zone de recherche"], ["heading", "Titre"], ["style", "Style"]]
     });
     check(&got, &want);
 }
@@ -1387,10 +1386,17 @@ var alone = view(); alone.matrix.columns = { levels: [{ sources: [Object.assign(
 alone.matrix.rows.root.children = [{ level: 0, value: "South", identity: {}, values: cells([15]) }];
 r.alone = make("en-US").update(alone, 480, 240).texts();
 r.cards = matrix({}, "fr-FR").cards().map(function (c) { return [c.uid, c.displayName]; });
+// the value drawn as bars is chosen among the matrix's; the one written stays when no value has its name
+r.barred = ["", "Sales", "Gone"].map(function (n) {
+  var c = matrix({ bars: { value: n } }).cards().filter(function (c) { return c.uid === "bars"; })[0], out = null;
+  c.groups.forEach(function (g) { g.slices.forEach(function (s) { if (s.uid === "bars_value") { out = s.control; } }); });
+  return [out.type, out.properties.value.value, out.properties.items.map(function (i) { return i.displayName; })];
+});
 hostile(make("en-US"), view());
 "##,
     );
     let want = json!({
+        "barred": [["Dropdown", "Sales", ["Sales"]], ["Dropdown", "Sales", ["Sales"]], ["Dropdown", "Gone", ["Sales", "Gone"]]],
         "landing": "BIcraft Matrix|Add fields to Values to draw this visual.",
         "texts": ["Area", "2024", "2025", "Total", "North", "1,000", "2,005", "3,005", "Oslo", "1,000", "2,000", "3,000",
                   "(Blank)", "5", "5", "South", "7", "8", "15", "Total", "1,007", "2,013", "3,020"],
@@ -1400,9 +1406,7 @@ hostile(make("en-US"), view());
         "right": "cell|0|North\u{1f}Oslo", "past_blank": "cell|0|South", "foot": "cell|0|=total", "widened": true,
         "rtl": [true, "cell|0|North\u{1f}Oslo"], "named": 2, "no_totals": -1, "alone": ["Area", "Sales", "South", "15"], "scrolls": ["vertical", true], "scrolled": true,
         "own": ["1.007", "2.013,0 mixed", "3.020"], "own_tip": "2.013,0 mixed", "contrast": "#FFFF00",
-        "cards": [["heading", "Titre"], ["columnHeaders", "En-têtes de colonnes"], ["rowHeaders", "En-têtes de lignes"], ["labels", "Valeurs"],
-                  ["subTotals", "Sous-totaux et totaux"], ["widths", "Largeurs des colonnes"],
-                  ["bars", "Barres dans les cellules"], ["rowLine", "Une courbe par ligne"], ["grid", "Grille"], ["style", "Style"]]
+        "cards": [["heading", "Titre"], ["idBars", "Barres"], ["idFills", "Remplissage"], ["idEdges", "Contour et ombre"], ["idValues", "Toutes les valeurs"], ["idNames", "Tous les noms"], ["idGround", "Fond et lignes"], ["idIcons", "Icônes"], ["idTitleZone", "Zone du titre"], ["idChartZone", "Zone du graphique"], ["idNoticeZone", "Zone de l'avis"], ["columnHeaders", "En-têtes de colonnes"], ["rowHeaders", "En-têtes de lignes"], ["labels", "Valeurs"], ["subTotals", "Sous-totaux et totaux"], ["widths", "Largeurs des colonnes"], ["bars", "Barres dans les cellules"], ["rowLine", "Une courbe par ligne"], ["grid", "Grille"], ["style", "Style"]]
     });
     check(&got, &want);
 }
@@ -1786,6 +1790,32 @@ fn a_matrix_expands_totals_and_is_kept() {
     let want =
         json!({"rowSubtotals": false, "totalLabel": "סה\"כ", "rowHeadWidth": 120.0, "styleDirection": "rtl"});
     kept(&mut s, "matrix", &v, &want);
+    // the pane lists the values that may be drawn as bars, by the names the matrix shows
+    let named = |s: &Session| {
+        let v = snap_visual(s, &v);
+        let cards = v["chart_pack"]["cards"].as_array().unwrap().clone();
+        let bars = cards.iter().find(|c| c["object"] == "bars").unwrap();
+        let row = bars["props"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "value");
+        let row = row.unwrap();
+        assert_eq!(row["control"], "choice");
+        row["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i[0].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(named(&s), [json!("Sales"), json!("Mean")]);
+    run(
+        &mut s,
+        "visual.format",
+        json!({"page": p, "visual": v, "objects": [{"object": "bars", "property": "value", "value": "Gone"}]}),
+    );
+    assert_eq!(named(&s), [json!("Sales"), json!("Mean"), json!("Gone")]);
 }
 
 /// A matrix with two levels of columns shows both, each column's total evaluated at its level.

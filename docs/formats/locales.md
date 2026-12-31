@@ -104,7 +104,7 @@ known: what Desktop's visuals, `FORMAT` and Power Query write in a Thai model. B
 
 ar-SA, ar-EG, ar-AE, ar-MA, ar-JO, ar-DZ, ar-TN and he-IL are CLDR 48's too, in the same shapes as the five above, but for the
 number and the short date, which `FORMAT` of Power BI Desktop 2.161.851.0 gave on 2026-12-28 and 2026-12-29
-([the session](../desktop-session.md#done-on-2026-12-28), [G988](../history/gaps-done.md#g988-numbers-moments-and-filters-what-the-next-desktop-session-is-to-tell-2026-12-28-closed-2026-12-29)):
+([the session](../dev/desktop-session.md#done-on-2026-12-28), [G988](../history/gaps-done.md#g988-numbers-moments-and-filters-what-the-next-desktop-session-is-to-tell-2026-12-28-closed-2026-12-29)):
 **the short date has two digits for the day and the month in the eight**, with `-` between them in ar-MA, ar-DZ and ar-TN, where CLDR
 has `/`, and `/` in he-IL, where it has `.`; and **ar-MA, ar-DZ and ar-TN write `1,234.5`**, where CLDR has `1.234,5` (`SEEN` in
 `gen_data.mjs`). The rest was **not compared with Desktop**. Another Arabic country takes ar-SA's data, as ar-DZ and ar-TN did
@@ -131,7 +131,7 @@ BIcraft's choices, which only Desktop can confirm:
   default of ar-SA, which Power Query's date functions follow when they are given a `Format`
   ([data-sources.md](data-sources.md)). `FORMAT` of Desktop writes a Saudi date with its Gregorian year (2026-12-28).
 - CLDR's invisible direction marks are left out, or a text written would not be read back: the renderer orders
-  signs and amounts itself ([render.md](../render.md#text-written-from-right-to-left-2026-12-22)). The one kept is
+  signs and amounts itself ([render.md](../dev/render.md#text-written-from-right-to-left-2026-12-22)). The one kept is
   before `₪`, which no letter tells to read from the right.
 
 **Reading `٢٦`, `١٬٦٣٤٫٣٢` and `٠٣/٠١/٢٠٢٥`.** `table.import` with a CSV file takes the digits of Arabic, Persian and
@@ -386,7 +386,7 @@ drawing of these formats in cells and tooltips is not checked yet. The HTML view
 ## UI phrases
 
 The text BIcraft generates for a visual in the session's UI language (auto titles, implicit-measure
-names, "(Blank)", "Total", slicer texts; `crates/engine/src/ui_lang.rs`, `docs/view-snapshot.md`
+names, "(Blank)", "Total", slicer texts; `crates/engine/src/ui_lang.rs`, `docs/dev/view-snapshot.md`
 "UI language") is drawn by the viewer, the renderer and the PDF export, never written into a Power BI file. The English
 and French phrases were compared with what Desktop shows. The German, Spanish, Italian, Dutch,
 Portuguese, Japanese and Simplified Chinese phrases are BIcraft's own translations, made from the meaning of the

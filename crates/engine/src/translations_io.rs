@@ -437,6 +437,7 @@ pub(crate) fn translations_export(s: &Session, p: &Value) -> Result<Value, Strin
                 rtl: false,
                 loc: bicraft_locale::Locale::en_us(),
                 own: &|_, _| None,
+                stopped: &|| false,
             })?;
             cut = book.cut;
             book.bytes

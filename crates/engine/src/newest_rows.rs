@@ -238,7 +238,7 @@ impl Heads {
             } else {
                 let found = match kept_rows::entry_of(&self.entries, t) {
                     Some((stored, e)) => {
-                        kept_rows::columns_of(e, model, t).map(|(columns, ranges)| KeptTable {
+                        kept_rows::columns_of(e, stored, model, t).map(|(columns, ranges)| KeptTable {
                             stored: stored.clone(),
                             columns,
                             ranges,
@@ -437,6 +437,28 @@ pub(crate) fn taken(
     Ok(out)
 }
 
+/// Gives `ev`, which computes a calculated table that is not in the model yet, the rows that the last refresh kept of
+/// the open project's tables: those the rest of the session shows. What it returns holds them.
+pub(crate) fn provide(
+    s: &Session,
+    model: &SemanticModel,
+    ev: &mut crate::preview::StructEval,
+) -> Result<Option<crate::refresh_rows::Shelf>, String> {
+    let (Some(newest), Some(Source::Project { project, .. })) = (of(s), &s.source) else {
+        return Ok(None);
+    };
+    let Some(path) = refresh::readable_snapshot_path(project).filter(|_| !newest.kept.is_empty()) else {
+        return Ok(None);
+    };
+    let shelf = crate::refresh_rows::Shelf::new();
+    let stored: Vec<&str> = newest.kept.values().map(|k| k.stored.as_str()).collect();
+    let own = refresh::read_told(&path)?.with_rows(&stored, &shelf)?;
+    for t in taken(&newest.kept, &own, model)? {
+        ev.provide_kept(&t.table.name, &t.table.columns);
+    }
+    Ok(Some(shelf))
+}
+
 /// `model` as `held` spells what is the same in both: the ends of lines and the spaces around an expression,
 /// which a project's files do not keep, and the partitions a refresh policy gave a table.
 pub(crate) fn aligned(model: &SemanticModel, held: &SemanticModel) -> SemanticModel {
@@ -501,32 +523,96 @@ pub(crate) fn asked_otherwise(held: &SemanticModel, now: &SemanticModel) -> Vec<
             .map(|(n, e)| (n.clone(), e.clone()))
             .collect()
     };
-    if texts(held) == texts(now) {
+    if texts(held) == texts(now) && held.tables.iter().all(|t| mark_of(t).is_none()) {
         return Vec::new();
     }
-    let reads = |m: &SemanticModel, t: &Table| -> Vec<(String, String)> {
-        let queries = t.partitions.iter().filter_map(|p| p.expression.as_deref());
-        let mut all: Vec<(String, String)> = queries
-            .flat_map(|q| crate::datasrc::shared_for(m, &t.name, q))
-            .map(|(n, e)| (n, e.replace("\r\n", "\n").trim().to_string()))
-            .collect();
-        if crate::refresh_ranges::ranged(t) {
-            all.retain(|(n, _)| n != "RangeStart" && n != "RangeEnd");
-        }
-        all.sort();
-        all.dedup();
-        all
-    };
     let mut out = Vec::new();
     for t in now.tables.iter().filter(|t| !crate::preview::is_calculated(t)) {
         if let Some(h) = structural::stored_table(held, now, &t.name)
             && structural::same_rows(h, t)
-            && reads(held, h) != reads(now, t)
+            && rows_print(held, h) != reads_print(now, t)
         {
             out.push(t.name.clone());
         }
     }
     out
+}
+
+/// The annotation of a table of a PBIX whose rows were read by other parameters or shared queries than the file
+/// has: the print of those, and when the rows were read. A later refresh by another program has another time.
+pub(crate) const READ_BY: &str = "BIcraft_RowsReadBy";
+
+/// The print and the time that `t` is marked with.
+fn mark_of(t: &Table) -> Option<(&str, i64)> {
+    let mark = t.annotations.iter().find(|a| a.name == READ_BY)?;
+    let (print, at) = mark.value.split_once('@')?;
+    Some((print, at.parse().ok()?))
+}
+
+/// A print of the parameters and the shared queries that the query of `t` reads.
+fn reads_print(m: &SemanticModel, t: &Table) -> String {
+    let queries = t.partitions.iter().filter_map(|p| p.expression.as_deref());
+    let mut all: Vec<(String, String)> = queries
+        .flat_map(|q| crate::datasrc::shared_for(m, &t.name, q))
+        .map(|(n, e)| (n, e.replace("\r\n", "\n").trim().to_string()))
+        .collect();
+    if crate::refresh_ranges::ranged(t) {
+        all.retain(|(n, _)| n != "RangeStart" && n != "RangeEnd");
+    }
+    all.sort();
+    all.dedup();
+    let parts: Vec<&str> = all.iter().flat_map(|(n, e)| [n.as_str(), e.as_str()]).collect();
+    format!("{:016x}", bicraft_data::store::fingerprint(&parts))
+}
+
+/// The print of what the rows stored for `t` of `held` were read by.
+fn rows_print(held: &SemanticModel, t: &Table) -> String {
+    mark_of(t).map_or_else(|| reads_print(held, t), |(print, _)| print.to_string())
+}
+
+/// `model` as a PBIX that keeps the rows of `held` holds it: the tables whose rows were read by other parameters
+/// or shared queries marked so, and no other. `at`: when the rows of a table were read.
+pub(crate) fn marked(
+    held: &SemanticModel,
+    model: &SemanticModel,
+    at: &dyn Fn(&str) -> Option<i64>,
+) -> SemanticModel {
+    let older = asked_otherwise(held, model);
+    let mut out = model.clone();
+    for t in &mut out.tables {
+        let mark = older.contains(&t.name).then(|| {
+            let h = structural::stored_table(held, model, &t.name)?;
+            let time = match mark_of(h) {
+                Some((_, time)) => time,
+                None => at(&h.name).unwrap_or(0),
+            };
+            Some(format!("{}@{time}", rows_print(held, h)))
+        });
+        t.annotations.retain(|a| a.name != READ_BY);
+        t.annotations
+            .extend(mark.flatten().map(|value| bicraft_model::Annotation {
+                name: READ_BY.into(),
+                value,
+            }));
+    }
+    out
+}
+
+/// [`marked`] for a save of the open PBIX.
+pub(crate) fn marked_for_file(s: &Session, model: &SemanticModel) -> SemanticModel {
+    let saved = crate::history::saved_model(s);
+    let Some(held) = saved.as_ref().map(|h| h.get()).or(s.model.as_ref()) else {
+        return model.clone();
+    };
+    let info = crate::refresh_info::load(s);
+    marked(held, model, &|t| info.as_ref()?.table(t)?.last_refresh())
+}
+
+/// The rows of the tables `read` were just read by what `model` has.
+pub(crate) fn unmark(model: &mut SemanticModel, read: &dyn Fn(&str) -> bool) {
+    for t in model.tables.iter_mut().filter(|t| read(&t.name)) {
+        t.annotations.retain(|a| a.name != READ_BY);
+    }
 }
 
 /// A table shown with rows older than the model.
@@ -551,9 +637,21 @@ pub(crate) fn older(s: &Session) -> Vec<Older> {
     };
     let Some(n) = of(s) else {
         // a PBIX: its rows stay those of the parameters it was refreshed with
-        let saved =
-            crate::history::saved_model(s).filter(|_| matches!(s.source, Some(Source::Package { .. })));
-        let names = saved.map_or_else(Vec::new, |h| asked_otherwise(h.get(), model));
+        if !matches!(s.source, Some(Source::Package { .. })) {
+            return Vec::new();
+        }
+        let saved = crate::history::saved_model(s);
+        let held = saved.as_ref().map_or(model, |h| h.get());
+        let mut names = asked_otherwise(held, model);
+        if !names.is_empty() {
+            // (a mark that another program's refresh left behind)
+            let info = crate::refresh_info::load(s);
+            names.retain(|n| {
+                let h = structural::stored_table(held, model, n);
+                h.and_then(|h| Some((mark_of(h)?.1, info.as_ref()?.table(&h.name)?.last_refresh()?)))
+                    .is_none_or(|(marked, now)| marked == 0 || now <= marked)
+            });
+        }
         return model
             .tables
             .iter()

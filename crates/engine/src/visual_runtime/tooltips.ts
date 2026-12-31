@@ -1,4 +1,4 @@
-// BIcraft's visual runtime (docs/community-visuals.md "Runtime"): the tooltip of a data point,
+// BIcraft's visual runtime (docs/dev/community-visuals.md "Runtime"): the tooltip of a data point,
 // shown through the host's tooltip service (`host.tooltipService`: `enabled`, `show`, `move`,
 // `hide`, with the `VisualTooltipDataItem` fields of the public `powerbi-visuals-api` types).
 "use strict";

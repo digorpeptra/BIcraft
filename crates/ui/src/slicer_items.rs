@@ -1,4 +1,4 @@
-//! A slicer's items in the accessibility tree and from the keyboard (G173, docs/desktop.md
+//! A slicer's items in the accessibility tree and from the keyboard (G173, docs/dev/desktop.md
 //! "Keyboard navigation and screen readers"): each item of a list, new list, tile or button
 //! slicer that the page shows ("Select all" too) is a check box, or a radio button when the
 //! slicer is single select, named after its value with its checked state and its place among the

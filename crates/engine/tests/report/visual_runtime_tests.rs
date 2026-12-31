@@ -1,4 +1,4 @@
-//! BIcraft's visual runtime (ROADMAP M12.2, docs/community-visuals.md "Runtime"): the
+//! BIcraft's visual runtime (ROADMAP M12.2, docs/dev/community-visuals.md "Runtime"): the
 //! capabilities of the Spec visual's package against the MIT `powerbi-visuals-api` 5.3.0
 //! capabilities schema (vendored under `powerbi-visuals-api/`), and the runtime's TypeScript,
 //! compiled by BIcraft's bundler and run with Node when Node is on the PATH (a development check:

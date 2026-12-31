@@ -680,6 +680,49 @@ fn check_image(bytes: Vec<u8>, name: String, warnings: &mut Vec<String>) -> Resu
     })
 }
 
+/// The bytes of the image file at `path`, and its name.
+pub(crate) fn image_file(path: &str) -> Result<(Vec<u8>, String), String> {
+    let fp = std::path::Path::new(path);
+    let len = std::fs::metadata(fp)
+        .map_err(|e| format!("cannot read {}: {e}", fp.display()))?
+        .len();
+    if len > MAX_IMAGE_BYTES as u64 {
+        return Err(format!(
+            "{} is {len} bytes; the limit is {MAX_IMAGE_BYTES} ({} MB)",
+            fp.display(),
+            MAX_IMAGE_BYTES >> 20
+        ));
+    }
+    let bytes = std::fs::read(fp).map_err(|e| format!("cannot read {}: {e}", fp.display()))?;
+    let file = fp
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_default();
+    Ok((bytes, file))
+}
+
+/// The bytes of an image given as base64 or as a `data:` URL in parameter `data_key`.
+pub(crate) fn image_data(data_key: &str, d: &str) -> Result<Vec<u8>, String> {
+    if d.len() > MAX_DATA_CHARS {
+        return Err(format!(
+            "`{data_key}` is longer than {MAX_DATA_CHARS} characters (images up to {} MB)",
+            MAX_IMAGE_BYTES >> 20
+        ));
+    }
+    let body = if d.get(..5).is_some_and(|h| h.eq_ignore_ascii_case("data:")) {
+        let (head, body) = d.split_once(',').ok_or("a `data:` URL needs a comma")?;
+        if !head.to_ascii_lowercase().ends_with(";base64") {
+            return Err(format!(
+                "`{data_key}` must be base64 (a `data:…;base64,` URL or plain base64)"
+            ));
+        }
+        body
+    } else {
+        d
+    };
+    crate::images::base64(body).ok_or_else(|| format!("`{data_key}` is not valid base64"))
+}
+
 /// The image of `p`: `path` (a file) or `data` (base64 or a `data:` URL), with `name`.
 fn image_param(
     p: &Value,
@@ -693,47 +736,8 @@ fn image_param(
     let (bytes, from) = match (path, data) {
         (Some(_), Some(_)) => return Err(format!("give `{path_key}` or `{data_key}`, not both")),
         (None, None) => return Ok(None),
-        (Some(path), None) => {
-            let fp = std::path::Path::new(path);
-            let len = std::fs::metadata(fp)
-                .map_err(|e| format!("cannot read {}: {e}", fp.display()))?
-                .len();
-            if len > MAX_IMAGE_BYTES as u64 {
-                return Err(format!(
-                    "{} is {len} bytes; the limit is {MAX_IMAGE_BYTES} ({} MB)",
-                    fp.display(),
-                    MAX_IMAGE_BYTES >> 20
-                ));
-            }
-            let bytes = std::fs::read(fp).map_err(|e| format!("cannot read {}: {e}", fp.display()))?;
-            let file = fp
-                .file_name()
-                .map(|f| f.to_string_lossy().to_string())
-                .unwrap_or_default();
-            (bytes, file)
-        }
-        (None, Some(d)) => {
-            if d.len() > MAX_DATA_CHARS {
-                return Err(format!(
-                    "`{data_key}` is longer than {MAX_DATA_CHARS} characters (images up to {} MB)",
-                    MAX_IMAGE_BYTES >> 20
-                ));
-            }
-            let body = if d.get(..5).is_some_and(|h| h.eq_ignore_ascii_case("data:")) {
-                let (head, body) = d.split_once(',').ok_or("a `data:` URL needs a comma")?;
-                if !head.to_ascii_lowercase().ends_with(";base64") {
-                    return Err(format!(
-                        "`{data_key}` must be base64 (a `data:…;base64,` URL or plain base64)"
-                    ));
-                }
-                body
-            } else {
-                d
-            };
-            let bytes =
-                crate::images::base64(body).ok_or_else(|| format!("`{data_key}` is not valid base64"))?;
-            (bytes, String::new())
-        }
+        (Some(path), None) => image_file(path)?,
+        (None, Some(d)) => (image_data(data_key, d)?, String::new()),
     };
     let name = name.map(str::to_string).unwrap_or(from);
     check_image(bytes, name, warnings).map(Some)
@@ -1761,6 +1765,47 @@ fn layer_params(
     })
 }
 
+/// Puts in place of the image of a page's background the picture of the page `w` by `h` covered with it, as
+/// the settings `m` lay it.
+fn lay_mosaic(l: &mut Layer, m: &Value, (w, h): (f64, f64)) -> Result<(), String> {
+    const WHAT: &str = "`background_mosaic` is {size?, unit?: percent|points, repeat?: side|bricks|mirror|whole|cover, gap?, turn?, ink?: #RRGGBB, opacity?}";
+    let Some(Some(img)) = &mut l.image else {
+        return Err(
+            "`background_mosaic` lays an image: give it in `background_image_path` or `background_image`"
+                .into(),
+        );
+    };
+    for (key, x) in m.as_object().ok_or(WHAT)? {
+        let good = match key.as_str() {
+            "ink" => x.as_str().is_some_and(bicraft_render::bvis::is_color),
+            "size" | "unit" | "repeat" | "gap" | "turn" | "opacity" => {
+                let name = format!(
+                    "image{}{}",
+                    key.get(..1).unwrap_or("").to_uppercase(),
+                    key.get(1..).unwrap_or("")
+                );
+                bicraft_render::identity::KEYS
+                    .iter()
+                    .find(|k| k.section == "ground" && k.key == name)
+                    .is_some_and(|k| bicraft_render::identity::checked(x, k.kind).is_some())
+            }
+            _ => false,
+        };
+        if !good {
+            return Err(format!(
+                "{WHAT} (`{}` is not)",
+                key.chars().take(40).collect::<String>()
+            ));
+        }
+    }
+    img.bytes = bicraft_render::pictures::mosaic(&img.bytes, m, w, h)?;
+    (img.mime, img.ext) = ("image/png", "png");
+    (img.width, img.height) = (w, h);
+    // the whole page, whatever the picture's own pixels
+    l.scaling = scaling_param(&json!({"s": "fit"}), "s")?;
+    Ok(())
+}
+
 /// `page.format {page, background_*?, wallpaper_*?, size?, width?, height?, vertical_alignment?}`.
 pub(crate) fn page_format(s: &mut Session, p: &Value) -> Result<Value, String> {
     let mut allowed = vec!["page", "size", "width", "height", "vertical_alignment"];
@@ -1770,6 +1815,7 @@ pub(crate) fn page_format(s: &mut Session, p: &Value) -> Result<Value, String> {
         "background_image",
         "background_image_path",
         "background_scaling",
+        "background_mosaic",
         "wallpaper_color",
         "wallpaper_transparency",
         "wallpaper_image",
@@ -1780,7 +1826,7 @@ pub(crate) fn page_format(s: &mut Session, p: &Value) -> Result<Value, String> {
     // `name` is not taken here: the file name of a path names the resource
     let key = str_param(p, "page")?;
     let mut warnings = Vec::new();
-    let layers = [
+    let mut layers = [
         layer_params(p, "background", "background", &mut warnings)?,
         layer_params(p, "outspace", "wallpaper", &mut warnings)?,
     ];
@@ -1820,6 +1866,7 @@ pub(crate) fn page_format(s: &mut Session, p: &Value) -> Result<Value, String> {
     };
     let nothing = dims.is_none()
         && valign.is_none()
+        && p.get("background_mosaic").is_none_or(Value::is_null)
         && layers.iter().all(|l| {
             l.color.is_none() && l.transparency.is_none() && l.image.is_none() && l.scaling.is_none()
         });
@@ -1828,7 +1875,16 @@ pub(crate) fn page_format(s: &mut Session, p: &Value) -> Result<Value, String> {
     }
     let (_, r) = parts(s)?;
     let pi = page_index(r, key)?;
-    let before = r.clone();
+    if let Some(m) = p.get("background_mosaic").filter(|m| !m.is_null()) {
+        let page = r.pages.get(pi).ok_or("internal: page index out of range")?;
+        let (w, h) = dims.unwrap_or((None, None));
+        let size = (w.unwrap_or(page.width), h.unwrap_or(page.height));
+        let [ground, _] = &mut layers;
+        lay_mosaic(ground, m, size)?;
+    }
+    // (only a new or dropped image reaches further than the page: its file and its registration)
+    let whole = layers.iter().any(|l| l.image.is_some()).then(|| r.clone());
+    let page_before = r.pages.get(pi).cloned();
     let mut old_items = Vec::new();
     let mut registered = Vec::new();
     for l in layers {
@@ -1923,7 +1979,10 @@ pub(crate) fn page_format(s: &mut Session, p: &Value) -> Result<Value, String> {
     tidy_objects(page);
     let (pw, ph, name) = (page.width, page.height, page.name.clone());
     drop_unreferenced(r, &old_items);
-    let changed = *r != before;
+    let changed = match whole {
+        Some(before) => *r != before,
+        None => r.pages.get(pi) != page_before.as_ref(),
+    };
     if changed {
         s.report_dirty = true;
     }
@@ -1965,13 +2024,14 @@ pub(crate) fn reads_file(id: &str, params: &Value) -> bool {
     let keys: &[&str] = match id {
         "image.add" | "image.set" | "visual.import_custom" | "shape_map.set_map" => &["path"],
         "page.format" => &["background_image_path", "wallpaper_image_path"],
+        "visual.format" | "identity.apply" => &["images"],
         _ => return false,
     };
     keys.iter().any(|k| {
-        params
-            .get(*k)
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty())
+        params.get(*k).is_some_and(|v| match v {
+            Value::Array(l) => !l.is_empty(),
+            v => v.as_str().is_some_and(|s| !s.trim().is_empty()),
+        })
     })
 }
 

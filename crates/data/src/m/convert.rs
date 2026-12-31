@@ -8,6 +8,7 @@ use super::eval::{TICKS_PER_DAY, TICKS_PER_HOUR, TICKS_PER_MINUTE, TICKS_PER_MS,
 use super::hijri;
 use super::value::{Facet, Kind, MType, Num, Res, Value, err, err_about};
 use super::written::{Forms, Written};
+use crate::stamp::{Losing, Trace};
 use crate::value::{self as cv, DateOrder};
 use bicraft_locale::Locale;
 use bicraft_locale::datefmt::{self, DateParts};
@@ -1399,6 +1400,39 @@ pub(super) fn rounds(t: &MType) -> bool {
         Facet::Int64 | Facet::Int32 | Facet::Int16 | Facet::Int8 | Facet::Byte
     );
     t.kind == Kind::Number && whole
+}
+
+/// Where the type step to `t` of the column `name` notes what it loses, when it can lose any.
+pub(super) fn losing(trace: &Trace, name: &str, t: &MType) -> Option<Losing> {
+    match t.kind {
+        Kind::Date => trace.timed(name),
+        _ => rounds(t).then(|| trace.losing(name)),
+    }
+}
+
+/// Notes `v` in `l` when the type step loses a part of it: the decimals of a number, the time of day of a moment.
+pub(super) fn note_lost(l: &Losing, v: &Value, c: &CultureInfo) {
+    let lost = if l.times() {
+        with_time(v, c)
+    } else {
+        with_decimals(v, c)
+    };
+    if let Some(x) = lost {
+        l.note(x);
+    }
+}
+
+/// The moment `v` is read as, in days, when it has a time of day.
+fn with_time(v: &Value, c: &CultureInfo) -> Option<f64> {
+    let ticks = match v {
+        Value::DateTime(t) => *t,
+        Value::DateTimeZone(t, o) => c.local_ticks(*t, *o).unwrap_or(*t),
+        Value::Number(n) => return Some(n.f()).filter(|x| x.fract() != 0.0),
+        // (a type of dates takes no such text: the load says that it is blank)
+        Value::Text(s) if s.contains(':') => datetime_from_text(s, c)?.0,
+        _ => return None,
+    };
+    (split_ticks(ticks).1 != 0).then(|| ticks_to_days(ticks))
 }
 
 /// The number `v` is read as, when it has decimals that [`convert_to`] a type that [`rounds`] drops.

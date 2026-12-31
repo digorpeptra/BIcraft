@@ -190,6 +190,12 @@ fn words(n: &Value, l: Lang) -> Option<String> {
             "Un dossier synchronisé a gardé des copies de fichiers modifiés sur deux machines, et le travail de quelqu'un peut s'y trouver : {files}. Comparez chacune au fichier voisin, puis supprimez-la.",
             files = s("files")
         ),
+        "shifted_groups" => crate::tr!(
+            l,
+            "BIcraft 0.9.0 and before saved these groups wrongly, and their visuals are drawn outside them: {groups}. Analyze > Repair report puts them back.",
+            "BIcraft 0.9.0 et les versions d'avant ont mal enregistré ces groupes, et leurs visuels sont dessinés en dehors : {groups}. Analyser > Réparer le rapport les remet en place.",
+            groups = s("groups")
+        ),
         // a kind this window does not know: the engine's own words
         _ => s("text").to_string(),
     })

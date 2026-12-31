@@ -139,6 +139,13 @@ fn the_options_of_the_help_go_to_their_command() {
 }
 
 #[test]
+fn an_option_of_the_server_without_its_row_is_seen() {
+    let help = "  bicraft-cli serve --root DIR [--queue N]\n  bicraft-cli serve token create --name N\n";
+    let page = "Give --queue here.\n\n| `--root DIR` | needed |\n";
+    assert_eq!(missing_settings(help, page), ["--queue"]);
+}
+
+#[test]
 fn a_button_the_interface_does_not_have_is_seen() {
     let phrases = ["Home", "Get data", "Browse"].map(str::to_owned).into();
     let page =

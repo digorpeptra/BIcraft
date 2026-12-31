@@ -582,3 +582,60 @@ fn a_hidden_field_that_is_not_read_yet_is_not_named() {
         );
     }
 }
+
+/// A drillthrough to another report hands the reader the source's filters, for them to be applied there: not those of the
+/// author on a column hidden from them.
+#[test]
+fn a_drillthrough_to_another_report_names_no_hidden_column() {
+    let dir = TempDir::new("engine-ols-cross");
+    let mut s = shop();
+    for (id, p) in [
+        ("report.new", json!({})),
+        ("page.add", json!({"display_name": "Main"})),
+        ("page.add", json!({"display_name": "Detail"})),
+        (
+            "page.set_type",
+            json!({"page": "Detail", "type": "drillthrough", "fields": ["Product[Name]"], "cross_report": true}),
+        ),
+        ("report.settings", json!({"cross_report_drillthrough": true})),
+        (
+            "page.filter",
+            json!({"page": "Main", "field": "Product[Cost]", "not_in": [5]}),
+        ),
+        (
+            "page.filter",
+            json!({"page": "Main", "field": "Sales[Amount]", "not_in": [6]}),
+        ),
+    ] {
+        run(&mut s, id, p);
+    }
+    let v = run(
+        &mut s,
+        "visual.add",
+        json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200,
+               "fields": [{"role": "Values", "field": "Product[Name]"}, {"role": "Values", "field": "[Total]"}]}),
+    )["visual"]
+        .clone();
+    let other = dir.path().join("Other.pbip");
+    for path in [&other, &dir.path().join("Shop.pbip")] {
+        run(&mut s, "file.save_as", json!({"path": path}));
+    }
+    let drill = json!({"action": "drillthrough", "page": "Main", "visual": v, "point": [{"c": 0, "v": "Bike"}],
+        "target": "Detail", "report": other});
+    let handed = |s: &Session| {
+        let r = s.interact_view(&mut bicraft_engine::Interactions::default(), &drill);
+        r.unwrap_or_else(|e| panic!("{e}"))["cross_report"].clone()
+    };
+    // the author's window carries them all
+    let all = handed(&s).to_string();
+    assert!(all.contains("Cost") && all.contains("Amount"), "{all}");
+    let _held = bicraft_engine::served_roles(Some(bicraft_engine::ServedRoles {
+        roles: vec!["NoCost".into()],
+        user: "ana".into(),
+        custom_data: None,
+    }));
+    let h = handed(&s);
+    let told = h.to_string();
+    assert!(!told.contains("Cost") && told.contains("Amount"), "{told}");
+    assert_eq!(h["values"].as_array().map(Vec::len), Some(1), "{told}");
+}

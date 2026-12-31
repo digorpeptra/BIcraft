@@ -147,7 +147,7 @@ then ignoring ASCII case, as the engine matches them. Checked in Power BI Deskto
 Desktop drew every member at BIcraft's page positions and saved them back unchanged; a member's
 `mobile.json` position is its own place on the phone canvas, never relative to a group (groups
 do not go on the phone layout), and bookmarks hold no position
-([interaction-oracle.md](../interaction-oracle.md#selections-over-several-tables-points-without-data-bookmarks-groups)).
+([interaction-oracle.md](../dev/interaction-oracle.md#selections-over-several-tables-points-without-data-bookmarks-groups)).
 
 ## Fields
 
@@ -379,11 +379,11 @@ keeps or rewrites); detailed provenance is kept privately by the maintainers. Im
 | Constant line | `objects.y1AxisReferenceLine` / `xAxisReferenceLine` | entry per line, `selector: {id: "1"}` (ids: max + 1 per object); `show`, `displayName`, `value` (a number literal, or `{expr: {Measure: {Expression: {SourceRef: {Entity}}, Property}}}`: the line follows the measure, evaluated in the visual's filter context without its categories; `visual.analytics {lines: [{value_measure}]}`), `lineColor`, `style`, `width`, `position`, `dataLabelShow`…; without `transparency` Desktop 2.160.1233.0 draws constant, average and maximum lines at 50 % ([chart-labels.md](chart-labels.md#analytics-lines-are-half-transparent-by-default-2026-12-08)) |
 | Min / max / average / median / percentile | `objects.referenceLine` | `selector: {metadata: <series queryRef>, id}` (Desktop's key order); `value` = `{expr: {Aggregation: {Expression: {SelectRef: {ExpressionName: <queryRef>}}, Function: 3/4/1/6}}}` or `{expr: {Percentile: {Expression: …, K: 0.75}}}` (Desktop drops `Exclusive: false`) |
 | Trend line | `objects.trend` | one entry, no selector |
-| Forecast (**unchecked**) | `objects.forecast` (line charts, continuous x axis: Microsoft Learn) | `selector: {metadata: <series queryRef>, id}`; `transform: {algorithm: "Forecast", parameters: [{Literal: {Value: "7D"}, Name: "Unit"}, ForecastLength, IgnoreLast, ConfidenceLevel, MaxSeasonality?]}`, every parameter a double. No public schema describes `transform`: this is BIcraft's own shape, not compared with a file Desktop saved. Drawn as BIcraft's own estimate ([render.md](../render.md#forecasts-2026-12-23)) |
-| Error bars (**unchecked**) | `objects.error` (bar, column, clustered and 100% charts, line chart, both combos, ribbon chart: the theme schema's types) | one entry per series, `selector: {metadata: <series queryRef>}` (no `id`); `enabled`, `errorRange`, then the theme schema's `bar*`, `marker*`, `label*`, `tooltip*` and, on line charts only, `shade*` properties. `errorRange` is typed `Other` and no public schema describes its value: BIcraft writes `{kind: "ErrorRange", explicit: {isRelative: <bool>, upperBound: {expr: <measure or aggregation>}, lowerBound: {expr: …}}}`, its own choice, not checked against a Desktop-saved file; relative bounds are read as series value + bound. Learn also lists bounds given as percentages and symmetrical bounds; how a file writes them is not known, so `visual.analytics` has neither. Drawn per series, with `label*`, `marker*` and `tooltip*` ([render.md](../render.md#error-bar-labels-shapes-and-tooltips-2026-12-23)): with a legend each legend series at its own points (the legend's value carries the one entry); on stacked and 100 % columns and bars at the top of the series' segment, each bound as far from that top as from the series' value (the `error` object has no property choosing the stack's top or the segment's: BIcraft's reading, unchecked); on combo charts on both the columns and the line; with a legend, a combo's line (one series over the legend's rows) takes its bounds summed over those rows, as its value is, and shows a bound only where every row has one (BIcraft's reading: exact for bounds that add up like the line's measure). Area charts (plain, stacked, 100%) have no `error` object in the public theme schema 2.159, so `visual.analytics` refuses error bars there |
+| Forecast (**unchecked**) | `objects.forecast` (line charts, continuous x axis: Microsoft Learn) | `selector: {metadata: <series queryRef>, id}`; `transform: {algorithm: "Forecast", parameters: [{Literal: {Value: "7D"}, Name: "Unit"}, ForecastLength, IgnoreLast, ConfidenceLevel, MaxSeasonality?]}`, every parameter a double. No public schema describes `transform`: this is BIcraft's own shape, not compared with a file Desktop saved. Drawn as BIcraft's own estimate ([render.md](../dev/render.md#forecasts-2026-12-23)) |
+| Error bars (**unchecked**) | `objects.error` (bar, column, clustered and 100% charts, line chart, both combos, ribbon chart: the theme schema's types) | one entry per series, `selector: {metadata: <series queryRef>}` (no `id`); `enabled`, `errorRange`, then the theme schema's `bar*`, `marker*`, `label*`, `tooltip*` and, on line charts only, `shade*` properties. `errorRange` is typed `Other` and no public schema describes its value: BIcraft writes `{kind: "ErrorRange", explicit: {isRelative: <bool>, upperBound: {expr: <measure or aggregation>}, lowerBound: {expr: …}}}`, its own choice, not checked against a Desktop-saved file; relative bounds are read as series value + bound. Learn also lists bounds given as percentages and symmetrical bounds; how a file writes them is not known, so `visual.analytics` has neither. Drawn per series, with `label*`, `marker*` and `tooltip*` ([render.md](../dev/render.md#error-bar-labels-shapes-and-tooltips-2026-12-23)): with a legend each legend series at its own points (the legend's value carries the one entry); on stacked and 100 % columns and bars at the top of the series' segment, each bound as far from that top as from the series' value (the `error` object has no property choosing the stack's top or the segment's: BIcraft's reading, unchecked); on combo charts on both the columns and the line; with a legend, a combo's line (one series over the legend's rows) takes its bounds summed over those rows, as its value is, and shows a bound only where every row has one (BIcraft's reading: exact for bounds that add up like the line's measure). Area charts (plain, stacked, 100%) have no `error` object in the public theme schema 2.159, so `visual.analytics` refuses error bars there |
 | Ratio line (**unchecked**) | `objects.ratioLine` (scatter chart) | one entry, no selector; `show`, `displayName`, `lineColor`, `style`, `width`, `transparency` (theme schema). BIcraft draws it from the origin through (Σx, Σy), its own reading |
 | Symmetry shading (**unchecked**) | `objects.plotAreaShading` (scatter chart) | one entry, no selector; `show`, `displayName`, `upperShadingColor`, `lowerShadingColor`, `transparency` (theme schema); drawn above and below the y = x line |
-| Anomaly detection (**unchecked**) | `objects.anomalyDetection` (line chart: the theme schema's only type) | one entry, `selector: {metadata: <series queryRef>}` (no `id`); `show`, `displayName`, `markerShow`, `markerShape` (`circle`, `square`, `diamond`, `triangle`, `droplet`), `markerShapeSize`, `markerColor`, `markerTransparency`, `confidenceBandShow`, `confidenceBandStyle` (`fill`, `line`, `none`), `confidenceBandColor`, `transparency` (theme schema). No public source names the sensitivity's property: BIcraft writes `transform: {algorithm: "AnomalyDetection", parameters: [{Literal: {Value: "70D"}, Name: "Sensitivity"}]}` (the forecast's shape), its own choice. Microsoft Learn ("Anomaly detection"): line charts with a time series axis, no legend, one value and no secondary values, at least four points, no forecast or min, max, average, median and percentile lines beside it; `visual.analytics` refuses those combinations. The expected range and the anomalies are BIcraft's own estimate (a centred moving median and the residuals' median absolute deviation, `crates/render/src/anomaly.rs`), not the SR-CNN model Learn names. The explanations are BIcraft's own ranking (`visual.explain_anomaly`, [analyze-point.md](../analyze-point.md#explain-an-anomaly)), not Power BI's; Explain by's saved fields are not modelled |
+| Anomaly detection (**unchecked**) | `objects.anomalyDetection` (line chart: the theme schema's only type) | one entry, `selector: {metadata: <series queryRef>}` (no `id`); `show`, `displayName`, `markerShow`, `markerShape` (`circle`, `square`, `diamond`, `triangle`, `droplet`), `markerShapeSize`, `markerColor`, `markerTransparency`, `confidenceBandShow`, `confidenceBandStyle` (`fill`, `line`, `none`), `confidenceBandColor`, `transparency` (theme schema). No public source names the sensitivity's property: BIcraft writes `transform: {algorithm: "AnomalyDetection", parameters: [{Literal: {Value: "70D"}, Name: "Sensitivity"}]}` (the forecast's shape), its own choice. Microsoft Learn ("Anomaly detection"): line charts with a time series axis, no legend, one value and no secondary values, at least four points, no forecast or min, max, average, median and percentile lines beside it; `visual.analytics` refuses those combinations. The expected range and the anomalies are BIcraft's own estimate (a centred moving median and the residuals' median absolute deviation, `crates/render/src/anomaly.rs`), not the SR-CNN model Learn names. The explanations are BIcraft's own ranking (`visual.explain_anomaly`, [analyze-point.md](../dev/analyze-point.md#explain-an-anomaly)), not Power BI's; Explain by's saved fields are not modelled |
 | Small multiples | role `Rows` in `query.queryState` (Desktop orders it before `Y`); `objects.smallMultiplesLayout` (`layoutType 'custom'`, `rowCount`, `columnCount`); `objects.subheader` | |
 | Report-page tooltip | `visualContainerObjects.visualTooltip` | `show: true`, `type: 'Canvas'`, `section: '<page name>'` |
 | Tooltip / drillthrough page | `page.type` `Tooltip`/`Drillthrough`; `page.pageBinding {name, type, parameters, referenceScope?, acceptsFilterContext?}` | Desktop writes `parameters: []` when empty; `acceptsFilterContext: "None"` = keep-all-filters off; `referenceScope: "CrossReport"`; drillthrough fields = page filters with `howCreated: "Drillthrough"` plus parameters `{name, boundFilter, asAggregation?, fieldExpr}` |
@@ -561,7 +561,7 @@ Image bytes are untrusted. `image.add`, `image.set` and `page.format` take at mo
 the bytes by their content (PNG, JPEG, GIF, WebP, SVG; a `.png` name on text is refused) and
 decode them with the renderer's decoder before storing them (raster: at most 16 million pixels
 and 16,384 pixels a side, under `catch_unwind`; SVG: parsed with every reference outside the
-bytes resolved to nothing, docs/render.md). BMP is not read. WebP is stored with a warning:
+bytes resolved to nothing, docs/dev/render.md). BMP is not read. WebP is stored with a warning:
 Desktop's Insert image dialog does not offer it.
 
 ## Report settings (`report.settings`, File › Options and settings)
@@ -604,12 +604,12 @@ compared), except `hideVisualContainerHeader`, which Desktop leaves out of PBIR 
 | `default_perspective`, `locale` | `defaultDataExplorePerspective`, `locale` (texts) | none | nothing |
 | `field_parameter_skip_levels` | `fieldParameterReportSettings.skipHierarchyLevelPersistence` | off (*inferred*) | nothing |
 
-What the viewer applies of the earlier settings: the interaction defaults, `export_data`
+What the viewer applies of the earlier settings: `persistent_filters` (off, nothing a reader leaves
+in the report is kept for their next visit, on a server or on their own machine: page, slicers,
+filters; what was kept before is not given back, and a server removes it; since 2026-12-31), the interaction defaults, `export_data`
 (`visual.export_data` and the Export data dialog), `filter_pane_visible` and
 `allow_change_filter_types` (a reader's Filters pane and `view.interact filter`). Not applied,
-for want of the feature in BIcraft: `persistent_filters` (no BIcraft host keeps a reader's
-filters between sessions, which is what the setting off asks; on is a service behaviour),
-`personalize_visuals` (no personalize pane) and `cross_report_drillthrough` (`view.interact
+for want of the feature in BIcraft: `personalize_visuals` (no personalize pane) and `cross_report_drillthrough` (`view.interact
 drillthrough` refuses cross-report pages).
 
 Desktop's View › Filters only hides the pane while editing and is not saved (Learn); BIcraft's
@@ -629,7 +629,7 @@ scaled", vendored under `crates/pbir/schemas/page/`). No Desktop file was compar
   `page.set_display_option`; a legacy layout keeps it as the section's numeric `displayOption`
   (1, 2, 3; `legacy-layout-bb.md` §3). The app's canvas scales the page by it.
 - **Reading direction** (BIcraft's own, no Desktop setting): the annotation `BIcraft_Direction` of the page
-  or visual, `rtl`, `ltr` or `auto`; without it, left to right ([right-to-left.md](../right-to-left.md)). Power BI
+  or visual, `rtl`, `ltr` or `auto`; without it, left to right ([right-to-left.md](../dev/right-to-left.md)). Power BI
   Desktop 2.161.851.0 (2026-12-23, a synthetic report of ours, PBIX and PBIP) keeps annotations at a save and
   leaves them out of a page or visual it copies; it keeps and copies an entry `{selector: {id}, properties: {}}` of an object
   it knows, so the direction is there too, as the id `BIcraft_Direction:rtl` in the page's
@@ -814,7 +814,7 @@ locked | hidden}` (`card` is a card's name: these cards have no field).
 `crates/engine/tests/report/schemas_tests.rs`: every command that edits a report with every
 parameter of its form, the bookmarks of every view, every formatting property of the catalogue,
 the templates, and conversions from a legacy layout (a sample in the gate, everything in the
-nightly run, [ci.md](../ci.md)). On 2026-12-24 the 17,741 distinct JSON files of the whole run
+nightly run, [ci.md](../dev/ci.md)). On 2026-12-24 the 17,741 distinct JSON files of the whole run
 (all but the templates') were read again with an independent validator, Python's `jsonschema`
 4 (draft-07, MIT): no violation, as ours.
 
@@ -1026,7 +1026,7 @@ level above the last one makes that level drilled into, not expanded), so its ev
 the same two-level rows. It does not write the `howCreated: 0` entries, `visualType` or
 `outspacePane`; it still writes bookmark schema 2.1.0. Since 2026-12-18 it writes `options` and
 `explorationState.version` as Desktop 2.161.851.0 did (`1.3` with a selection or drill, `1.0`
-otherwise; [interaction-oracle.md](../interaction-oracle.md#matrix-cells-scatter-points-bookmark-options)),
+otherwise; [interaction-oracle.md](../dev/interaction-oracle.md#matrix-cells-scatter-points-bookmark-options)),
 without `preserveNewVisualVisibility`, which schema 2.1.0 does not define. Desktop 2.161.851.0
 wrote its bookmarks with schema 2.3.0, which Microsoft had not published on 2026-12-18 (the
 json-schemas repository held bookmark schemas up to 2.1.0 on its `main` and `live` branches, and
@@ -1138,7 +1138,7 @@ What Desktop shows for them:
 
 BIcraft's preview reads all of this (`crates/engine/src/preview_matrix.rs`: `data.row_expansion`,
 `column_expansion`, `row_level_totals`, `column_level_totals`; `format.table.row_subtotals_label`,
-`column_subtotals_label`) and the renderer draws it (`docs/render.md`, Known differences).
+`column_subtotals_label`) and the renderer draws it (`docs/dev/render.md`, Known differences).
 
 Writing (2026-11-20): the author's `visual.expand {page, visual, role?, path? | level? | all? |
 step?, collapse?}` (`crates/engine/src/interact_expand.rs`) applies the reader's matrix steps of

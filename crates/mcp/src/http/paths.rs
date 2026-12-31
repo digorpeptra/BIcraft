@@ -1,4 +1,4 @@
-//! No server path in an answer (docs/server-mode.md, "Paths in answers"): over HTTP every path in
+//! No server path in an answer (docs/dev/server-mode.md, "Paths in answers"): over HTTP every path in
 //! a tool result, an error message or a viewer snapshot is relative to the workspace, as clients
 //! give paths, never the resolved absolute path or the server root.
 //!

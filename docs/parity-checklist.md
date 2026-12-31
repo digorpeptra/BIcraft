@@ -15,7 +15,7 @@ The row-by-row checklist behind the breadth numbers of
 - **Viewer**: what Desktop's reading view shows and lets a reader do, for three surfaces:
   **render** = `bicraft-cli render` / `report.render` (PNG), **web** = the older HTML
   viewer (`crates/view/src/page.html`, `bicraft-cli view --ui html` since 2026-12-23, removed in the
-  next version), **app** = the BIcraft egui app (desktop and browser, [webui.md](webui.md)), which
+  next version), **app** = the BIcraft egui app (desktop and browser, [webui.md](dev/webui.md)), which
   `bicraft-cli view` and `serve` open.
 
 Status: **D** done, **P** partial, **M** missing, **O** out of scope (left out of every share),
@@ -104,7 +104,7 @@ Open P0 viewer items in the app: none.
 ## Authoring rows
 
 **Button** names how the app reaches the command since M11 (every command has its button,
-`every_command_has_a_button`; [commands-ui.md](commands-ui.md)): `ribbon`, `menu` (right-click),
+`every_command_has_a_button`; [commands-ui.md](agents/commands-ui.md)): `ribbon`, `menu` (right-click),
 `palette`, a `pane` (Data, Build, Filters), the `formula bar`, the `page tabs`; `form` means the
 button opens the generic parameters form (`crates/ui/src/form.rs`), not a dialog or pane shaped
 like Desktop's. `no`: nothing to reach (no command). Rows in the **Report UI** and **Model UI**
@@ -179,7 +179,7 @@ command reached only through a form is **P**.
 | Files | Save as a project (PBIP: TMDL or TMSL, PBIR) | P1 | D | `file.save_as`, `file.convert`, `project.new` | yes (File view) |
 | Files | Upgrade a legacy report layout to PBIR | P2 | D | `file.save_as`, `file.convert` | yes (File view) |
 | Files | Import an Excel Power Pivot workbook | P2 | P | `file.open` (`.xlsx`, `.xlsm`; then `file.save_as`, `file.convert`; checked on a workbook Excel 16.0 saved; left: connections, cultures and perspectives, not pursued, G100) | yes (File view, Ctrl+O) |
-| Files | Options dialog: the global and current-file settings (data load, regional settings, privacy, auto recovery, semantic model settings, query reduction, report settings) | P1 | P | a modal dialog arranged as Desktop 2.160's (GLOBAL and CURRENT FILE pages, changes applied by OK, a search box of BIcraft's own, 2026-12-14); `report.settings` (the Report settings page, Export data, the default locale for format strings), `report.query_reduction`, `model.set {culture}` (Regional settings: the model culture from the cultures BIcraft formats with); Save automatically and the auto-recovery journal (window preferences, docs/recovery.md); Data load (type detection for Get data, a window preference; auto date/time, `model.set_annotation`), Privacy (the Data source settings dialog; levels applied by the privacy firewall), Semantic model (discourage implicit measures, `model.set`); relationships on load and parallel loading applied by a refresh; left: the global pages BIcraft has no state for (updates, diagnostics, scripting, security), listed as not applied with the reason (G106) | yes (File › Options and settings: Regional settings, Data load, Privacy, Semantic model, Report settings, Query reduction, Save automatically, Global options) |
+| Files | Options dialog: the global and current-file settings (data load, regional settings, privacy, auto recovery, semantic model settings, query reduction, report settings) | P1 | P | a modal dialog arranged as Desktop 2.160's (GLOBAL and CURRENT FILE pages, changes applied by OK, a search box of BIcraft's own, 2026-12-14); `report.settings` (the Report settings page, Export data, the default locale for format strings), `report.query_reduction`, `model.set {culture}` (Regional settings: the model culture from the cultures BIcraft formats with); Save automatically and the auto-recovery journal (window preferences, docs/dev/recovery.md); Data load (type detection for Get data, a window preference; auto date/time, `model.set_annotation`), Privacy (the Data source settings dialog; levels applied by the privacy firewall), Semantic model (discourage implicit measures, `model.set`); relationships on load and parallel loading applied by a refresh; left: the global pages BIcraft has no state for (updates, diagnostics, scripting, security), listed as not applied with the reason (G106) | yes (File › Options and settings: Regional settings, Data load, Privacy, Semantic model, Report settings, Query reduction, Save automatically, Global options) |
 | Pages | Add, duplicate, remove, rename, reorder pages; set the opening page | P0 | D | `page.add`, `page.remove`, `page.rename`, `page.move`, `page.set_active`; duplicate is `report.extract` then `report.apply` | yes (page tabs) |
 | Pages | Hide a page; page size and display option | P1 | D | `page.add {width, height, display_option}`, `page.set_type {hidden, width, height}` | yes (page tabs, form) |
 | Pages | Page background and wallpaper | P1 | D | `page.format {background_*, wallpaper_*, size, vertical_alignment}` (colour, transparency, image, fit) | yes (Design › Page format window) |
@@ -209,7 +209,7 @@ command reached only through a form is **P**.
 | Visuals | Visual calculations | P2 | D | `visual.calculation.add`, `visual.calculation.set` (expression, rename, hide any field), `visual.calculation.remove` (PBIR `NativeVisualCalculation`; axes, resets, window shortcuts, COLLAPSE/EXPAND, ISATLEVEL, RANGE, LOOKUP and the window functions evaluated and checked against the engine on tables, matrices and charts, G71; `visual_calculations`, `viscalc_ui_tests`; Desktop's drawing of the values not compared) | yes (More options › New calculation: edit window with templates, formula bar, Hide switches, fields dragged into the formula, visual matrix) |
 | Visuals | Python and R visuals | P2 | O | — (BIcraft never runs scripts) | – |
 | Visuals | Sparklines in table and matrix cells (Insert › Add a sparkline) | P2 | D | `visual.add_sparkline` (Y axis, summarization, X axis, line or column, colour, width, markers; at most 5 per visual), `visual.edit_sparkline`, removed by `visual.unbind`: a `SparklineData` projection and an `objects.sparklines` entry (public schemas), evaluated per row (at most 52 points) and drawn in the cell by bicraft_render ([formats/sparklines.md](formats/sparklines.md)); the queryRef, marker bits and sampling checked against Desktop (G106) | yes (Insert › Sparklines › Add a sparkline; a value field's menu in the Build pane › Add a sparkline…, a sparkline's › Edit sparkline…; Format › Sparklines card) |
-| Visuals | Analyze a data point: explain an increase or decrease, find where a distribution differs (the visual's context menu, seen in Desktop 2.159.1231.0) | P2 | P | `visual.analyze {page, visual, point, kind?}`: BIcraft's own ranking of the model's columns (the change against the previous point of a date or number axis; the distribution under the point against the other points), not Desktop's algorithm and not compared with it; an answer is added to the page by `visual.add_analysis`; left: Desktop's ranking (G62, [analyze-point.md](analyze-point.md)) | yes (a data point's right-click › Analyze this point, the answer window's list) |
+| Visuals | Analyze a data point: explain an increase or decrease, find where a distribution differs (the visual's context menu, seen in Desktop 2.159.1231.0) | P2 | P | `visual.analyze {page, visual, point, kind?}`: BIcraft's own ranking of the model's columns (the change against the previous point of a date or number axis; the distribution under the point against the other points), not Desktop's algorithm and not compared with it; an answer is added to the page by `visual.add_analysis`; left: Desktop's ranking (G62, [analyze-point.md](dev/analyze-point.md)) | yes (a data point's right-click › Analyze this point, the answer window's list) |
 | Formatting | Title, subtitle, background, border, shadow, padding, header | P0 | D | `visual.set_title`, `visual.format` | yes (Format visual General cards, palette form) |
 | Formatting | Axes, legend, data labels, gridlines, display units | P0 | D | `visual.axis`, `visual.format` | yes (Format visual cards, palette form) |
 | Formatting | Series and category colours, line styles | P0 | D | `visual.series` | yes (Format visual Data colours card, palette form) |
@@ -594,11 +594,11 @@ sources are the databases and files.
 
 ## Desktop UI placement
 
-Where BIcraft's ribbon tabs put what Desktop users look for (docs/commands-ui.md). Read on `main`
+Where BIcraft's ribbon tabs put what Desktop users look for (docs/agents/commands-ui.md). Read on `main`
 at 0911d13d (321 commands, 191 on ribbon tabs, 53 in menus, 79 in the palette only; the Data tab
 held 31), then reorganised by G127 on 2026-12-02: the counts are now 324 commands, 153 on ribbon
 tabs (File included), 55 in context menus, 14 in the Power Query editor window and 102 in the palette only
-(**measured** from docs/commands-ui.md on `feat/g127-ribbon`). The rule: every command stays
+(**measured** from docs/agents/commands-ui.md on `feat/g127-ribbon`). The rule: every command stays
 reachable, the palette included; only actions a user looks for get a visible button, at the place
 a Desktop user would look ("Interoperability first" in [gaps.md](gaps.md): a placement difference
 changes no file or result).

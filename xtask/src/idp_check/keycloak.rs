@@ -105,7 +105,7 @@ impl Keycloak {
 
     /// The realm: two people (ana edits, by a role; bob reads, by a group; both with the realm's
     /// default roles, which allow the offline access BIcraft's sign-in asks for), the clients, the
-    /// client scope `bicraft` with the audience and groups mappers of docs/auth.md.
+    /// client scope `bicraft` with the audience and groups mappers of docs/dev/auth.md.
     fn realm(&self) -> Result<(), String> {
         let person = |name: &str, roles: Value, groups: Value| {
             json!({"username": name, "enabled": true, "email": format!("{name}@example.com"),

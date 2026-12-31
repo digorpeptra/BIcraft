@@ -683,14 +683,13 @@ impl Shape<'_> {
         self.converted(s, (i, spec), memo, erred)
     }
 
-    /// Notes the number `s` of the column `i` when its type step drops its decimals.
+    /// Notes `s` of the column `i` when its type step drops a part of it.
     #[inline]
     fn note_rounded(&self, s: &str, i: usize) {
         if let Some(Some(losing)) = self.losing.get(i)
             && !s.bytes().all(|b| b.is_ascii_digit())
-            && let Some(x) = convert::with_decimals(&Value::text(s), self.culture)
         {
-            losing.note(x);
+            convert::note_lost(losing, &Value::text(s), self.culture);
         }
     }
 

@@ -342,7 +342,7 @@ pub(super) struct Conv {
 /// caller keeps what the evaluation meets.
 pub(super) fn losing(opts: &SourceOptions, name: &str, to: Option<&MType>) -> Option<Losing> {
     let trace = opts.trace.as_ref()?;
-    to.filter(|t| convert::rounds(t)).map(|_| trace.losing(name))
+    convert::losing(trace, name, to?)
 }
 
 impl Conv {
@@ -386,10 +386,8 @@ impl Conv {
         if let Some(to) = &self.to
             && !matches!(m, Value::Error(_))
         {
-            if let Some(l) = &self.losing
-                && let Some(x) = convert::with_decimals(&m, culture)
-            {
-                l.note(x);
+            if let Some(l) = &self.losing {
+                convert::note_lost(l, &m, culture);
             }
             m = Value::store(convert::convert_to(&m, to, culture)).ok()?;
         }

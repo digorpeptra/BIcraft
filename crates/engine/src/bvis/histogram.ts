@@ -4,7 +4,7 @@
 
 import { Prim, domain, dressed, est, fmtAuto, localNum, shownOr, unitText } from "./spec";
 import { Data, Out, axisDomain, axisOf, fade, PAD, col, density, gutterExtra, langIn, linesOf, namesOf, num, optColor, optFlag, optInt, optNum, outlined, path, plotBack, rowExtra, rows, scale, textAt, titleBelow, titleBeside, titleOf, titleWithin, xAxis, yGrid, yLabels } from "./common";
-import { cut, nothing } from "./runtime/cuts";
+import { cut, nothing, sums } from "./runtime/cuts";
 import { Taken, every } from "./runtime/room";
 import { inked } from "./runtime/contrast";
 import { Look, bar, bold, color, lookOf, minimal, mix, pushCard, valueLabel } from "./runtime/style";
@@ -13,8 +13,6 @@ import { word } from "./runtime/strings";
 export const MAX_BINS = 200;
 /** Points of the density curve. */
 const CURVE_POINTS = 64;
-/** Most rows a cumulative bin selects. */
-const MAX_UNIT_ROWS = 5000;
 
 export interface Bins {
     start: number;
@@ -146,6 +144,10 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     if (size > 0 && b.size > size) {
         cut((out && out.cuts) || [], "Bins widened: at most {0}", MAX_BINS);
     }
+    const weights = col(d, "frequency", 0);
+    if (weights && weights.notAdding) {
+        sums((out && out.cuts) || [], { notAdding: [weights.name] }, vals.length > 1);
+    }
     let total = 0;
     for (const c of b.counts) {
         total += c;
@@ -157,7 +159,7 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         }
         let acc: number[] = [];
         for (let k = 0; k < b.members.length; k++) {
-            acc = acc.concat(b.members[k].slice(0, Math.max(MAX_UNIT_ROWS - acc.length, 0)));
+            acc = acc.concat(b.members[k]);
             b.members[k] = acc;
         }
     }
@@ -188,6 +190,9 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         return prims;
     }
     pushCard(prims, k, w, h);
+    if (out) {
+        out.chart = [left, top, right - left, bottom - top];
+    }
     plotBack(prims, ln, left, right, top, bottom);
     if (ax.gridlines) {
         yGrid(prims, ln, yd, left, right, top, bottom);
