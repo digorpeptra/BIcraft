@@ -7,7 +7,8 @@
 //! `CASE`: `table`, `running` (a running sum), `percent` (percent of the grand total), `colours`
 //! (a background by colour scale), `matrix` (regions of 100 items, expanded), `columns` (a column
 //! chart of as many text categories), `legend` (the same with a legend of 97 values), `line` (a line
-//! over a number axis). The data are `ROWS` rows
+//! over a number axis), `facts` (columns of the facts with three measures, sorted by one of them; then exported).
+//! The data are `ROWS` rows
 //! (3,000,000) made in Power Query. Each line is one command: its time, and the process's peak
 //! memory so far (Linux). One case a run, so that a peak is its own; the numbers are indicative:
 //! they measure this machine in its current state.
@@ -107,6 +108,19 @@ fn run(case: &str, rows: u64) -> Result<(), String> {
                 field("Y", sum),
             ],
         ),
+        "facts" => {
+            for (name, dax) in [
+                ("M1", "SUMX(Big, Big[Y] * 1.25)"),
+                ("M2", "DIVIDE(SUM(Big[Y]), COUNTROWS(Big))"),
+                ("M3", "DIVIDE(SUM(Big[Y]), CALCULATE(SUM(Big[Y]), ALL(Big)))"),
+            ] {
+                let p = json!({"table": "Big", "name": name, "expression": dax});
+                quiet(&mut s, "measure.add", p)?;
+            }
+            let columns = ["N", "R", "Y"].map(|c| field("Values", &format!("Big[{c}]")));
+            let measures = ["M1", "M2", "M3"].map(|m| field("Values", &format!("[{m}]")));
+            ("tableEx", columns.into_iter().chain(measures).collect())
+        }
         "line" => ("lineChart", vec![field("Category", "Big[N]"), field("Y", sum)]),
         "table" | "running" | "percent" | "colours" => {
             ("tableEx", vec![field("Values", "Big[N]"), field("Values", sum)])
@@ -121,6 +135,11 @@ fn run(case: &str, rows: u64) -> Result<(), String> {
     )?;
     let v = made["visual"].clone();
     match case {
+        "facts" => quiet(
+            &mut s,
+            "visual.set_sort",
+            json!({"page": "Main", "visual": v, "field": "[M1]"}),
+        )?,
         "running" => quiet(
             &mut s,
             "visual.calculation.add",
@@ -173,6 +192,14 @@ fn run(case: &str, rows: u64) -> Result<(), String> {
                 .and_then(|r| r.last())
                 .unwrap_or(&d["reason"]),
         );
+        if !d["unread"].is_null() {
+            println!("    unread {}", d["unread"]);
+        }
+    }
+    if case == "facts" {
+        let p = json!({"page": "Main", "visual": v});
+        let d = step(&mut s, "exported", "visual.export_data", p)?;
+        println!("    {} of {} rows", d["rows"], d["total_rows"]);
     }
     Ok(())
 }

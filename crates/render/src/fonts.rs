@@ -243,7 +243,7 @@ impl LoadedFace {
         };
         g != 0
             && self
-                .shape(c.encode_utf8(&mut [0; 4]), None)
+                .shape(c.encode_utf8(&mut [0; 4]), None, "")
                 .is_some_and(|s| !s.is_empty())
             && (c.is_whitespace() || self.outline(g).is_some())
     }
@@ -310,7 +310,12 @@ impl LoadedFace {
     /// applies them. Glyph ids with their advance and offsets, in ems, and cluster (byte offset in
     /// `text`), from left to right; `None` when the face's layout tables cannot be read.
     /// `right_to_left` is the direction the text is written in (`None`: that of its script).
-    fn shape(&self, text: &str, right_to_left: Option<bool>) -> Option<Vec<(u16, f32, f32, f32, usize)>> {
+    fn shape(
+        &self,
+        text: &str,
+        right_to_left: Option<bool>,
+        figures: &str,
+    ) -> Option<Vec<(u16, f32, f32, f32, usize)>> {
         let blob: Arc<dyn AsRef<[u8]> + Send + Sync> = self.data.clone();
         let font = harfrust::Font::new(harfrust::font::Blob::from(blob), self.index)?;
         let shaper = harfrust::ShaperFont::new(&font);
@@ -324,7 +329,13 @@ impl LoadedFace {
             });
         }
         out.guess_segment_properties();
-        harfrust::shape(&shaper, &mut out, harfrust::ShapeOptions::new()).ok()?;
+        let feature: Vec<harfrust::Feature> = match figures {
+            "old" => vec![harfrust::Feature::new(harfrust::Tag::new(b"onum"), 1, ..)],
+            "lining" => vec![harfrust::Feature::new(harfrust::Tag::new(b"lnum"), 1, ..)],
+            _ => Vec::new(),
+        };
+        let options = harfrust::ShapeOptions::new().features(&feature);
+        harfrust::shape(&shaper, &mut out, options).ok()?;
         let k = 1.0 / self.upem;
         Some(
             out.glyph_infos()
@@ -495,6 +506,11 @@ pub struct Font {
     pub size: f32,
     pub weight: u16,
     pub italic: bool,
+    /// Pixels between two letters besides the font's own.
+    pub spacing: f32,
+    /// The figures asked of the font: `old` (old style), `lining`, or empty for its own. A font
+    /// without them keeps those it has.
+    pub figures: &'static str,
 }
 
 impl Font {
@@ -504,7 +520,17 @@ impl Font {
             size,
             weight: 400,
             italic: false,
+            spacing: 0.0,
+            figures: "",
         }
+    }
+    pub fn spaced(mut self, pixels: f32) -> Self {
+        self.spacing = pixels;
+        self
+    }
+    pub fn figures(mut self, figures: &'static str) -> Self {
+        self.figures = figures;
+        self
     }
     pub fn weight(mut self, w: u16) -> Self {
         self.weight = w;
@@ -625,7 +651,7 @@ pub struct FontBook {
 const DIN_STAND_IN: f32 = 0.92;
 
 /// A shaping cache key: family list, weight, italic, text.
-type ShapeKey = (String, u16, bool, String);
+type ShapeKey = (String, u16, bool, String, (u32, &'static str));
 
 /// One glyph of a shaped line: its face (index in the book), glyph id, pen position and vertical
 /// offset (ems, y up).
@@ -1368,6 +1394,23 @@ impl FontBook {
     }
 
     /// Whether italic text must be slanted by hand (the face found is upright).
+    /// The first family of the CSS list `families` and the one drawn instead, when no face of this
+    /// book has the first.
+    pub fn stand_in(&self, families: &str) -> Option<(String, String)> {
+        let first = families
+            .split(',')
+            .next()?
+            .trim()
+            .trim_matches(['\'', '"'])
+            .to_string();
+        if first.is_empty() || self.has_family(&first) {
+            return None;
+        }
+        let font = Font::new(families, 12.0);
+        let drawn = self.chain(&font).into_iter().find(|i| self.load(*i).is_some())?;
+        Some((first, self.entries.get(drawn)?.families.first()?.clone()))
+    }
+
     pub fn needs_oblique(&self, font: &Font) -> bool {
         font.italic
             && self
@@ -1414,11 +1457,23 @@ impl FontBook {
         self.follow_fallback();
         self.follow_parts();
         let cacheable = text.len() <= MAX_CACHED_TEXT;
-        let key = (font.family.clone(), font.weight, font.italic, text.to_string());
+        // (in ems, as the line is shaped)
+        let spacing = if font.spacing == 0.0 {
+            0.0
+        } else {
+            font.spacing / self.size_px(font).max(1.0)
+        };
+        let key = (
+            font.family.clone(),
+            font.weight,
+            font.italic,
+            text.to_string(),
+            (spacing.to_bits(), font.figures),
+        );
         if cacheable && let Some(s) = self.shapes.borrow().get(&key) {
             return Arc::clone(s);
         }
-        let s = Arc::new(self.shape_line(font, text));
+        let s = Arc::new(self.shape_line(font, text, spacing));
         if cacheable {
             let mut m = self.shapes.borrow_mut();
             if m.len() >= MAX_SHAPES {
@@ -1522,7 +1577,7 @@ impl FontBook {
 
     /// Shapes `text`, run of one face by run of one face. With text written from right to left in
     /// it, the runs are put in the order they are drawn first ([`bidi`]).
-    fn shape_line(&self, font: &Font, text: &str) -> Shaped {
+    fn shape_line(&self, font: &Font, text: &str, spacing: f32) -> Shaped {
         let chain = self.chain(font);
         let mut runs: Vec<(Option<usize>, String, Option<bool>)> = Vec::new();
         if bidi::reorders(text) {
@@ -1560,7 +1615,11 @@ impl FontBook {
             }
         };
         for (face, s, rtl) in runs {
-            let shaped = face.and_then(|i| self.load(i).and_then(|f| f.shape(&s, rtl)).map(|g| (i, g)));
+            let shaped = face.and_then(|i| {
+                self.load(i)
+                    .and_then(|f| f.shape(&s, rtl, font.figures))
+                    .map(|g| (i, g))
+            });
             match shaped {
                 Some((i, glyphs)) => {
                     let mut clusters: Vec<usize> = match rtl {
@@ -1591,7 +1650,7 @@ impl FontBook {
                                 None => ['\0'; 2],
                             },
                         });
-                        x += adv;
+                        x += if adv > 0.0 { adv + spacing } else { adv };
                     }
                 }
                 // no face has these characters: a box each

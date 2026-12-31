@@ -354,7 +354,7 @@ fn font_size(v: &Value) -> Option<f64> {
 /// Text box paragraphs: `{paragraphs: [{align?, runs: [{text, bold?, italic?, underline?,
 /// font_size?, color?, font_family?, url?, bound?}]}]}` (`bound`: the selector id of a dynamic
 /// value, whose text `bound_values::apply` fills).
-fn text(v: &Visual) -> Option<Value> {
+pub(crate) fn text(v: &Visual) -> Option<Value> {
     let paragraphs = v
         .visual_extra
         .get("objects")?

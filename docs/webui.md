@@ -131,7 +131,7 @@ POST {root}api/interact[?v=VIEW]       view.interact, X-Bicraft-Token from the p
   same-origin`, `nosniff`.
 - **Reading views** (G162, docs/embedding.md). The app's query picks the report-only view:
   `?embed=1` (implied on the embed page), `page=<name or display name>`, `tabs=0` to hide the page
-  tabs. Readers, and every caller of a `--read-only` server, get the viewer (the report, its page
+  tabs; `play=20s` turns the pages by themselves ([server-mode.md](server-mode.md#a-report-on-a-wall-screen-2026-12-30)). Readers, and every caller of a `--read-only` server, get the viewer (the report, its page
   tabs and a toolbar of the reader's tools); an editor switches with View › Reading view and
   View › Report only. Both are view state of the window (`crates/ui/src/reading.rs`), not engine
   commands.
@@ -298,6 +298,15 @@ loaded when a map needs them (G92): 21.27 MB, 7.16 MB. Later that day 21.61 MB, 
 Calibri loaded when a text needs them: 20.79 MB, 6.96 MB.
 
 A browser downloads it once; later loads revalidate (304).
+
+**2026-12-31**, on Linux, without `wasm-opt`: 23.54 MB, 8.17 MB in gzip, over the budget; now 22.77 MB, 7.72 MB. Nothing was taken out of the app:
+
+- `cargo xtask webui` compresses each file with `zopfli` (5 rounds, a minute at most for the module), into the folder's `gz/`, which `crates/view/build.rs` embeds after checking that it gives the file back: a gzip as any other, 7.90 MB
+  instead of 8.17. The parts loaded when used gain 0 to 5 %. A folder without `gz/` is compressed as before.
+- `naga`, `wgpu`, `wgpu-core` and `wgpu-hal`, which speak to the graphics card, are compiled for size: 0.18 MB less.
+
+What weighs the most then, each part compressed alone, in the 23.36 MB of before: the code 6.73 MB (`bicraft-ui` 1.7 MB, `bicraft-render` 1.2, the standard library 1.0, `egui`, `epaint` and `eframe` 0.65, `naga` and `wgpu` 0.6,
+the shaping of text 0.35, by the names of a build that keeps them), its data 1.37 MB (fonts, French, the theme schema, the outlines of countries, the program's own texts).
 
 ### wasm-opt
 
@@ -1003,8 +1012,8 @@ difference is the shell's.
 | Empty states (waiting, no report, no pages, no model, snapshot error) | 🟡 | 🟡 | no report (a `.bim`) and no pages ✅ as page.html, without an error bar; snapshot error still the red bar |
 | Remembered tab and display mode (`localStorage`) | ✅ settings file (tab, theme, ribbon) | ✅ `localStorage` (UI preferences only, see "Browser storage") | |
 | Hostile-input caps (500 visuals, 300 tables, 1500 relationships, virtualized lists) | ✅ renderer caps | ✅ | |
-| Narrow / mobile layout (≤ 860 px stacks the panels) | ✅ | ✅ | the panes open over the page, one at a time |
-| Touch | ➖ | 🟡 egui touch events | untested |
+| Narrow / mobile layout (≤ 860 px stacks the panels) | ✅ | ✅ | the panes open over the page, one at a time; under 600 px, and on a phone on its side, [the phone's frames](desktop.md#on-a-phone-2026-12-30) |
+| Touch | ➖ | 🟡 a tap that opens a visual, a finger slid along it, two fingers, a drag, two taps and a swipe on a reader's page | tried in Chromium with emulated fingers, on no real phone (G1281, G1283) |
 | Accessibility: roles, `aria-*`, keyboard focus on visuals (Enter/Space) | 🟡 AccessKit tree, every control named (EN, FR); Ctrl+F6 sections, Tab inside a section, modal dialogs that give the focus back, the focus ring (docs/desktop.md "Keyboard navigation") | 🟡 the same code; eframe drops the accessibility tree, so the page holds the window in words (Screen readers) | each visual is a Tab stop |
 | Keyboard: Escape; Ctrl+O; the command palette (Ctrl+Shift+P, or the title row's search); the registry's shortcuts (Ctrl+M, Ctrl+Z, Ctrl+Y, Ctrl+N, Ctrl+Shift+S, Delete, F5 Refresh or Reload) | ✅ | ✅ F5 kept from the browser; New is Alt+N (browsers keep Ctrl+N) | M11, "Keyboard in the browser" |
 | Errors never crash the page | ✅ | ✅ | |

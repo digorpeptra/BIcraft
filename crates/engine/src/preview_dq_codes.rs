@@ -12,10 +12,11 @@
 //! chunk of another shape, goes through [`CodedColumn`] itself. Two numbers are the same value
 //! when their bits are, as [`CodedColumn`] compares them (a −0 apart from a +0).
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use bicraft_data::{CellValue, ChunkColumn, DataType, Error, Values};
+use bicraft_data::{CellValue, Chunk, ChunkColumn, DataType, Error, Values};
 use bicraft_vertipaq::CodedColumn;
 
 /// The kind of a packed number column, and its cell of a number's bits.
@@ -232,9 +233,159 @@ impl Coder {
     }
 }
 
+/// An order of the cells of a column, the same whoever sent them.
+fn before(a: &CellValue, b: &CellValue) -> Ordering {
+    let number = |v: &CellValue| match v {
+        CellValue::Real(x) | CellValue::DateTime(x) => *x,
+        _ => 0.0,
+    };
+    let kind = |v: &CellValue| match v {
+        CellValue::Null => 0u8,
+        CellValue::Bool(_) => 1,
+        CellValue::Int(_) => 2,
+        CellValue::Decimal(_) => 3,
+        CellValue::Real(_) => 4,
+        CellValue::DateTime(_) => 5,
+        CellValue::Text(_) => 6,
+    };
+    match (a, b) {
+        (CellValue::Text(a), CellValue::Text(b)) => a.cmp(b),
+        (CellValue::Int(a), CellValue::Int(b)) | (CellValue::Decimal(a), CellValue::Decimal(b)) => a.cmp(b),
+        (CellValue::Bool(a), CellValue::Bool(b)) => a.cmp(b),
+        _ => (kind(a).cmp(&kind(b))).then_with(|| number(a).total_cmp(&number(b))),
+    }
+}
+
+/// `values` as `stored` gives them when they come in their own order: which of several spellings of a text is kept is
+/// then not a matter of which came first.
+pub(super) fn whatever_came_first(
+    values: Vec<CellValue>,
+    stored: impl FnOnce(Vec<CellValue>) -> Vec<CellValue>,
+) -> Vec<CellValue> {
+    if !values.iter().any(|v| matches!(v, CellValue::Text(_))) {
+        return stored(values);
+    }
+    let mut order: Vec<usize> = (0..values.len()).collect();
+    let cell = |i: usize| values.get(i).unwrap_or(&CellValue::Null);
+    order.sort_by(|a, b| before(cell(*a), cell(*b)));
+    let given = stored(order.iter().map(|i| cell(*i).clone()).collect());
+    let mut out = vec![CellValue::Null; values.len()];
+    for (i, v) in order.into_iter().zip(given) {
+        if let Some(slot) = out.get_mut(i) {
+            *slot = v;
+        }
+    }
+    out
+}
+
+/// The rows of `data` in an order of their own values: a source gives its groups in one that its statistics choose, and
+/// under a role these count the rows it hides.
+pub(super) fn in_order(data: Chunk) -> Result<Chunk, Error> {
+    let rows = data.row_count();
+    let columns = data.into_columns();
+    let mut coded = Vec::with_capacity(columns.len());
+    for c in columns {
+        let of = match c.values {
+            Values::Coded(of) => of,
+            other => {
+                let mut of = CodedColumn::default();
+                other.append_to(&mut of)?;
+                of
+            }
+        };
+        coded.push((c.name, c.data_type, of));
+    }
+    // the place of each row's value among those of its column
+    let mut places: Vec<Vec<u32>> = Vec::with_capacity(coded.len());
+    for (.., of) in &coded {
+        let held = of.distinct();
+        let mut order: Vec<usize> = (0..held.len()).collect();
+        let cell = |i: usize| held.get(i).unwrap_or(&CellValue::Null);
+        order.sort_by(|a, b| before(cell(*a), cell(*b)));
+        let mut place = vec![0u32; held.len()];
+        for (n, i) in order.into_iter().enumerate() {
+            if let Some(slot) = place.get_mut(i) {
+                *slot = u32::try_from(n).unwrap_or(u32::MAX);
+            }
+        }
+        let codes = of.codes();
+        places.push(codes.map_range(0, rows, |c| place.get(c as usize).copied().unwrap_or(0)));
+    }
+    let mut order: Vec<usize> = (0..rows).collect();
+    order.sort_by(|a, b| {
+        let mut by = places.iter().map(|p| p.get(*a).cmp(&p.get(*b)));
+        by.find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
+    });
+    let mut out = Vec::with_capacity(coded.len());
+    for (name, data_type, of) in coded {
+        let codes: Vec<u32> = of.codes().map_range(0, rows, |c| c);
+        let mut one = CodedColumn::default();
+        let of_row = order.iter().map(|r| codes.get(*r).copied().filter(|c| *c != 0));
+        one.extend_dictionary(of.distinct().to_vec(), of_row)
+            .map_err(|e| Error::LimitExceeded(e.to_string()))?;
+        out.push(ChunkColumn {
+            name,
+            data_type,
+            values: Values::Coded(one),
+        });
+    }
+    Chunk::new(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The same groups sent in any order are the same rows in the same order, each with its own figure, and keep the same
+    /// spelling of a text.
+    #[test]
+    fn groups_are_told_the_same_whatever_order_they_come_in() {
+        type Group = (Option<&'static str>, Option<i64>, f64);
+        let groups: [Group; 5] = [
+            (Some("club"), Some(3), 1.5),
+            (Some("Club"), Some(3), -2.0),
+            (None, Some(7), 0.0),
+            (Some("bar"), None, 4.0),
+            (Some("Club"), Some(1), 8.0),
+        ];
+        let sent = |by: &[usize]| {
+            let of =
+                |f: &dyn Fn(&Group) -> CellValue| Values::Cells(by.iter().map(|i| f(&groups[*i])).collect());
+            let column = |name: &str, data_type, values| ChunkColumn {
+                name: name.into(),
+                data_type,
+                values,
+            };
+            let text = |g: &Group| g.0.map_or(CellValue::Null, |t| CellValue::Text(t.into()));
+            let number = |g: &Group| g.1.map_or(CellValue::Null, CellValue::Int);
+            let chunk = Chunk::new(vec![
+                column("name", DataType::String, of(&text)),
+                column("key", DataType::Int64, of(&number)),
+                column("sum", DataType::Double, of(&|g| CellValue::Real(g.2))),
+            ]);
+            in_order(chunk.unwrap()).unwrap().into_table().unwrap()
+        };
+        let first = sent(&[0, 1, 2, 3, 4]);
+        for by in [[4, 3, 2, 1, 0], [2, 0, 4, 1, 3], [1, 4, 0, 3, 2]] {
+            assert_eq!(sent(&by).columns(), first.columns(), "{by:?}");
+        }
+        let cells = first.columns();
+        for r in 0..groups.len() {
+            let is = |g: &Group| {
+                let text = g.0.map_or(CellValue::Null, |t| CellValue::Text(t.into()));
+                cells[0].values[r] == text && cells[2].values[r] == CellValue::Real(g.2)
+            };
+            assert!(groups.iter().any(is), "row {r}");
+        }
+        // the first of two spellings that comes is the one kept
+        let keep = |v: Vec<CellValue>| {
+            let first = v.iter().find(|x| matches!(x, CellValue::Text(_))).cloned();
+            v.iter().map(|_| first.clone().unwrap()).collect::<Vec<_>>()
+        };
+        let text = |t: &str| CellValue::Text(t.into());
+        let one = whatever_came_first(vec![text("club"), text("Club")], keep);
+        assert_eq!(one, whatever_came_first(vec![text("Club"), text("club")], keep));
+    }
 
     /// A column coded by [`Coder`] holds the rows the same [`CodedColumn`] does as appending
     /// each chunk's values to it: the same distinct values in the same order and codes, also

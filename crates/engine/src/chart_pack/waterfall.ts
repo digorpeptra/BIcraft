@@ -13,7 +13,7 @@
 
 import { GRID_STYLES, Out, PAD, axisInk, cellLabel, cellNum, cellText, compact, dressed, est, fit, fmtAuto, fmtFixed, gridLine, highlighted, legend, legendAside, legendFoot, legendPlace, legendRow, legendTitle, line, langOf, ownFormat, lookOfInput, optBool, optColor, optEnum, optNum, optNumOrNull, optionsOf, outlined, plotBack, Prim, r2, rect, rowsOf, shownOr, styledLine, text, textIn, unitText, linkInk, twoLines } from "./kit";
 import { TextOpts, domain, localNum, percentText, tickDecimals } from "./spec";
-import { Look, bar, color, dim, minimal, mix, part, pushCard, valueLabel, bold, ledBy, targetWidth, textW } from "./runtime/style";
+import { Look, bar, color, dim, minimal, mix, part, pushCard, valueLabel, bold, ledBy, seen, targetWidth, textW } from "./runtime/style";
 import { inked } from "./runtime/contrast";
 import { bandNames, every, everyTick, meets, titled } from "./runtime/room";
 import { word } from "./runtime/strings";
@@ -295,7 +295,7 @@ function fillOf(input: any, k: Look, o: any, it: Item, statement: boolean): stri
     if (fx !== null) {
         return fx;
     }
-    return it.value >= 0 ? optColor(o, "increaseFill", bold(k) ? color(k, 0) : INCREASE) : optColor(o, "decreaseFill", bold(k) ? color(k, 1) : DECREASE);
+    return it.value >= 0 ? optColor(o, "increaseFill", bold(k) ? color(k, 0) : seen(k, INCREASE)) : optColor(o, "decreaseFill", bold(k) ? color(k, 1) : seen(k, DECREASE));
 }
 
 /** Bar `p` of item `it`: a fall is hatched in high contrast, where a rise is plain (`lit`: its highlighted part tells). */
@@ -380,7 +380,7 @@ function hitOf(it: Item, i: number, prim: number): any {
 /** The legend's items where a colour tells a rise from a fall (not one by category or by rule, nor set by a measure row by row): the kinds of bar there are, their colours and what tells them apart in high contrast (0: plain, 1: a fall's hatching). */
 function legendItems(input: any, k: Look, o: any, items: Item[], lang: string, statement: boolean): { names: string[]; colors: string[]; inks: number[] } {
     const out: { names: string[]; colors: string[]; inks: number[] } = { names: [], colors: [], inks: [] };
-    const fills = input && input.fills && typeof input.fills === "object" ? Object.keys(input.fills) : [];
+    const fills = input && input.fills && typeof input.fills === "object" ? Object.keys(input.fills).filter((f) => f.indexOf("colors.") === 0) : [];
     if (o.colorBy === "category" || o.colorBy === "rule" || fills.length > 0) {
         return out;
     }
@@ -564,6 +564,7 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
         }
         downText(x0, x1);
         const yOf = (v: number) => y1 - ((v - dom.lo) / span) * ph;
+        out.chart = [x0, y0, pw, ph];
         plotBack(p, o, x0, y0, pw, ph);
         const every = everyTick(dom, ph, ty.set.size);
         for (let i = 0; i < dom.ticks.length; i++) {
@@ -675,6 +676,7 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
     }
     downText(x0, x1);
     const xOf = (v: number) => x0 + ((v - dom.lo) / span) * pw;
+    out.chart = [x0, y0, pw, ph];
     plotBack(p, o, x0, y0, pw, ph);
     const widest = ticks.reduce((a, s) => Math.max(a, est(s, ty.set.size)), 0);
     const apart = every(ticks.length, (dom.step / span) * pw, widest + 6);

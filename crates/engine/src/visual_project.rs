@@ -1711,7 +1711,7 @@ pub(crate) fn visual_scaffold(_s: &mut Session, p: &Value) -> Result<Value, Stri
             ),
             ("src/spec.ts".to_string(), crate::spec_visual::SPEC_TS.to_string()),
         ]);
-        crate::visual_runtime::add_sources(&mut extra);
+        crate::visual_runtime::add_sources(&mut extra, "spec");
         extra.remove("src/visual.ts");
         let extra: Vec<(String, Vec<u8>)> = extra.into_iter().map(|(n, t)| (n, t.into_bytes())).collect();
         files.splice(5..5, extra);

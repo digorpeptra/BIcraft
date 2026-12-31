@@ -1440,6 +1440,10 @@ fn report_json(
         "bicraft_visuals".into(),
         images::bicraft_visuals_json(extras.images.as_deref()),
     );
+    // the visual identity it is drawn in and those it keeps (docs/formats/visual-identity.md)
+    if let Some(id) = crate::identity::report_json(r) {
+        o.insert("identity".into(), id);
+    }
     // the Filters pane: filters on all pages (docs/view-snapshot.md, "Filters pane")
     o.insert(
         "filters".into(),
@@ -1993,6 +1997,7 @@ fn report_validation_json(v: Result<Value, String>, limits: &SnapshotLimits) -> 
 
 #[path = "snapshot_visual.rs"]
 mod details;
+pub(crate) use details::text as text_of;
 pub(crate) use details::{reference_lines, small_multiples};
 
 #[cfg(test)]

@@ -2,15 +2,17 @@
 // point up to MAX_POINTS (none sampled), switches to a hexagonal density view above a threshold,
 // can add marginal histograms or box strips on both axes, a least-squares trend line, quadrant
 // lines at averages or given values with their labels, and labels on the top N or the selected
-// points. Markers can be filled, bordered or both, sized by a measure and coloured by a legend.
+// points, and zones coloured by thresholds (./bands). Markers can be filled, bordered or both, sized by a measure and coloured by a legend.
 // The TypeScript twin of crates/render/src/chart_pack/scatter.rs.
 "use strict";
 
 import { Out, PAD, Prim, axisInk, cellLabel, cellNum, cellText, circle, compact, dashes, dressed, est, fit, fmtFixed, gridLine, highlighted, hlNum, langOf, legend, legendAside, legendPlace, legendTitle, line, localNum, pctLabel, lookOfInput, optBool, optColor, optEnum, optNum, optNumOrNull, optText, optionsOf, otherInk, placesOf, plotBack, poly, rect, rowsOf, shownOr, text, textIn, unitText, legendFoot, legendRow } from "./kit";
+import { Bands, plateOf, quantile, thresholds } from "./bands";
 import { Clear } from "./runtime/clear";
 import { rowColorIn } from "./runtime/fills";
 import { Domain, TextOpts, domain, inside, tickDecimals } from "./spec";
 import { Look, bar, boxed, color, dim, mix, pushCard, textW, valueWeight, bold, ledBy } from "./runtime/style";
+import { marked } from "./runtime/marks";
 import { inked } from "./runtime/contrast";
 import { Cut, cut, nothing, unread } from "./runtime/cuts";
 import { everyTick, meets, nameIn, titled } from "./runtime/room";
@@ -48,14 +50,6 @@ function nameOf(input: any, k: number): string {
 
 function tickText(t: number, d: Domain, lang: string): string {
     return compact(t, tickDecimals(d.step), lang);
-}
-
-/** The linear interpolation quantile `q` of sorted values. */
-function quantile(s: number[], q: number): number {
-    const pos = q * (s.length - 1);
-    const lo = Math.floor(pos);
-    const hi = Math.min(lo + 1, s.length - 1);
-    return s[lo] + (s[hi] - s[lo]) * (pos - lo);
 }
 
 /** The five numbers of a box strip: whisker ends (the extreme values within 1.5 IQR), quartiles, median. */
@@ -140,7 +134,7 @@ function laid(input: any, w: number, h: number, row: boolean, asked: { full: boo
     const hexSize = optNum(o, "hexSize", 4, 40, 10);
     const marginals = optEnum(o, "marginals", ["none", "histogram", "box"], "none");
     const trend = optBool(o, "trendLine", false);
-    const quadrants = optBool(o, "quadrants", false);
+    let quadrants = optBool(o, "quadrants", false);
     const quadrantAt = optEnum(o, "quadrantAt", ["average", "value"], "average");
     const tl = textIn(input, "labels", optNum(o, "fontSize", 8, 20, k.tick), k.label);
     const modeSet = optEnum(o, "labelMode", ["none", "top", "selected"], "none");
@@ -171,18 +165,30 @@ function laid(input: any, w: number, h: number, row: boolean, asked: { full: boo
     const qy = quadrantAt === "value" ? optNum(o, "quadrantY", -1e15, 1e15, 0) : my;
     const xs = pts.map((q) => q.x);
     const ys = pts.map((q) => q.y);
+    const zoneCuts = cutsOfZones(cuts, input, o, pts, xs, ys, quadrants ? [qx, qy] : null);
+    // the zones take the quadrants' place
+    const corners = quadrants && zoneCuts !== null;
+    quadrants = quadrants && !corners;
     if (quadrants) {
         xs.push(qx);
         ys.push(qy);
+    }
+    if (zoneCuts !== null) {
+        xs.push(...zoneCuts[0]);
+        ys.push(...zoneCuts[1]);
     }
     const xd = domain(xs, false, optNumOrNull(o, "xStart"), optNumOrNull(o, "xEnd"), 5);
     const yd = domain(ys, false, optNumOrNull(o, "yStart"), optNumOrNull(o, "yEnd"), 5);
     k = ledBy(k, groups);
     // the groups' colours, or the one marker colour set
     const colors = groups.map((g, i) => (other(i) ? otherInk(k) : optColor(o, "markerColor", color(k, i))));
+    const cornerNames = ["labelBottomLeft", "labelBottomRight", "labelTopLeft", "labelTopRight"].map((n) => optText(o, n, 60));
+    const zones = zoneCuts === null ? null : new Bands(o, k, lang, zoneCuts[0], zoneCuts[1], pts, corners ? cornerNames : null);
     const useDensity = density === "on" || (density === "auto" && pts.length > threshold);
     pushCard(p, k, w, h);
-    const named = showLegend && place !== "" && !(groups.length === 1 && groups[0] === "");
+    // (points in their zone's colour have none of their group)
+    const zoned = zones !== null && zones.points && !useDensity;
+    const named = showLegend && !zoned && place !== "" && !(groups.length === 1 && groups[0] === "");
     // the legend at the left or right takes its column from the plot
     // (cells of a density view have no group: a scale of their colours takes the legend's row)
     const side = named && !useDensity ? legendAside(out, k, place, lgTitle, groups, colors, w, h, tg, "shape") : 0;
@@ -198,6 +204,10 @@ function laid(input: any, w: number, h: number, row: boolean, asked: { full: boo
         top = PAD + rowH;
     }
     const bottom = legendTop ? 0 : rowH;
+    // the zones' names, in rows of their own
+    const zoneRows = zones === null ? null : zones.rows(p, k, PAD, top, w - PAD, h, tg);
+    const parts = zoneRows === null ? [] : zoneRows.parts;
+    top += zoneRows === null ? 0 : zoneRows.high;
     const yMax = Math.max(Math.abs(yd.lo), Math.abs(yd.hi));
     const yLabels = yd.ticks.map((t) => unitText(ty, t, yMax, lang, tickText(t, yd, lang)));
     let lw = 0;
@@ -236,7 +246,10 @@ function laid(input: any, w: number, h: number, row: boolean, asked: { full: boo
     }
     const sx = (v: number) => x0 + ((v - xd.lo) / (xd.hi - xd.lo)) * (x1 - x0);
     const sy = (v: number) => y1 - ((v - yd.lo) / (yd.hi - yd.lo)) * (y1 - y0);
+    out.chart = [x0, y0, x1 - x0, y1 - y0];
     plotBack(p, o, x0, y0, x1 - x0, y1 - y0);
+    const at = (across: boolean, v: number) => (across ? sx(v) : sy(v));
+    const boxes = zones === null ? [] : zones.fill(p, [x0, y0, x1, y1], at);
     const everyY = everyTick(yd, y1 - y0, ty.set.size);
     for (let i = 0; i < yd.ticks.length; i++) {
         const yy = sy(yd.ticks[i]);
@@ -291,10 +304,13 @@ function laid(input: any, w: number, h: number, row: boolean, asked: { full: boo
     if (quadrants) {
         quadrantLines(p, k, o, qx, qy, xd, yd, sx, sy, x0, x1, y0, y1);
     }
+    if (zones !== null) {
+        zones.lines(p, [x0, y0, x1, y1], at, [xd.lo, xd.hi], [yd.lo, yd.hi]);
+    }
     // the marks: points (largest behind) or density cells
     const radius: number[] = [];
     if (useDensity) {
-        const most = densityCells(out, k, o, pts, hexSize, sx, sy, x0, y0);
+        const most = densityCells(out, k, o, pts, hexSize, sx, sy, x0, y0, zones);
         if (withLegend) {
             densityScale(p, k, o, most, (legendTop ? PAD + 4 : legendFoot(k, tg, h)) + 5 + Math.max(tg.set.size - k.name, 0) / 2, w, lang, tg);
         }
@@ -324,13 +340,22 @@ function laid(input: any, w: number, h: number, row: boolean, asked: { full: boo
             const q = pts[i];
             // a colour from a measure on the point's row, else its group's
             const fx = rowColorIn(input ? input.fills : undefined, "markers.color", q.row);
-            const c = fx !== null ? fx : colors[q.g];
-            const m = circle(sx(q.x), sy(q.y), radius[i], c, fill ? fillOpacity : 0);
-            if (border) {
-                m.stroke = optColor(o, "markerBorderColor", mix(c, "#000000", 0.3));
+            const zone = zones === null ? -1 : zones.zone(q.x, q.y);
+            const c = zones !== null && zones.points ? zones.zones[zone].color : fx !== null ? fx : colors[q.g];
+            const m = marked(circle(sx(q.x), sy(q.y), radius[i], c, fill ? fillOpacity : 0), "dot");
+            let edge = border ? optColor(o, "markerBorderColor", mix(c, "#000000", 0.3)) : "";
+            // (an edge the reader chose stays theirs)
+            if (zones !== null && (!border || optColor(o, "markerBorderColor", "") === "")) {
+                edge = zones.edge(k, zone, c, fill ? fillOpacity : 0, edge);
+            }
+            if (edge !== "") {
+                m.stroke = edge;
                 m.sw = 1.25;
             }
             const hit: any = { row: q.row, prim: p.length, group: q.g };
+            if (zones !== null) {
+                hit.zone = zones.zones[zone].label;
+            }
             if (!q.lit) {
                 hit.fade = true;
             }
@@ -343,7 +368,7 @@ function laid(input: any, w: number, h: number, row: boolean, asked: { full: boo
     }
     // what a word keeps clear of: the points (or the cells) and the trend's line
     const clear = new Clear();
-    if (quadrants || trend) {
+    if (quadrants || trend || zones !== null) {
         pts.forEach((q, i) => {
             // (a cell's middle may be as far as its radius from a point in it)
             const r = useDensity ? 2 * hexSize : radius[i] + 1;
@@ -355,7 +380,10 @@ function laid(input: any, w: number, h: number, row: boolean, asked: { full: boo
         }
     }
     // the quadrants' names keep their place: no label lies over them
-    const held = quadrants ? quadrantNames(p, k, o, pts, qx, qy, sx, sy, x0, x1, y0, y1, lang, clear, row ? namesAt : null, asked) : [];
+    const held = zones !== null ? zones.written(p, k, boxes, clear, parts) : quadrants ? quadrantNames(p, k, o, pts, qx, qy, sx, sy, x0, x1, y0, y1, lang, clear, row ? namesAt : null, asked) : [];
+    if (zones !== null) {
+        zones.hits(out, parts);
+    }
     // the point labels: the top N by y, or the selected rows
     let chosen: number[] = [];
     if (labelMode === "top") {
@@ -450,6 +478,21 @@ function laid(input: any, w: number, h: number, row: boolean, asked: { full: boo
     return out;
 }
 
+/** The thresholds of the zones on each axis (null: no zones): those set, else the quadrants' (`corners`). Those left out are said. */
+function cutsOfZones(cuts: Cut[], input: any, o: any, pts: Pt[], xs: number[], ys: number[], corners: number[] | null): number[][] | null {
+    if (!optBool(o, "zones", false)) {
+        return null;
+    }
+    const rows = pts.map((q) => q.row);
+    const x = thresholds(input, o, "x", rows, xs);
+    const y = thresholds(input, o, "y", rows, ys);
+    cut(cuts, "Thresholds not drawn: {0}", x.left + y.left);
+    if (x.at.length + y.at.length > 0) {
+        return [x.at, y.at];
+    }
+    return corners === null ? null : [[corners[0]], [corners[1]]];
+}
+
 /** A point's label: its anchor point, text, anchor and box (`[x0, y0, x1, y1]`). */
 interface Tag {
     x: number;
@@ -459,14 +502,6 @@ interface Tag {
     box: number[];
     /** It lies over other points: a plate of the surface's colour is behind it. */
     plate: boolean;
-}
-
-/** A plate of the surface's colour behind a text that lies over points. */
-function plateOf(k: Look, b: number[]): Prim {
-    const plate = rect(b[0] - 2, b[1] - 1, b[2] - b[0] + 4, b[3] - b[1] + 2, k.surface, 0.9);
-    plate.rx = 3;
-    plate.role = "pill";
-    return plate;
 }
 
 /** The five tones of the density cells, from one point to `most`, in the legend's place. */
@@ -576,12 +611,12 @@ function quadrantNames(p: Prim[], k: Look, o: any, pts: Pt[], qx: number, qy: nu
 }
 
 /** Draws the cells; returns the points of the fullest. */
-function densityCells(out: Out, k: Look, o: any, pts: Pt[], r: number, sx: (v: number) => number, sy: (v: number) => number, x0: number, y0: number): number {
+function densityCells(out: Out, k: Look, o: any, pts: Pt[], r: number, sx: (v: number) => number, sy: (v: number) => number, x0: number, y0: number, zones: Bands | null): number {
     const p = out.prims;
     const dx = r * Math.sqrt(3);
     const dy = r * 1.5;
     const ix = new Map<string, number>();
-    const cells: { i: number; j: number; rows: number[]; n: number; lit: boolean }[] = [];
+    const cells: { i: number; j: number; rows: number[]; n: number; lit: boolean; zones: number[] }[] = [];
     for (const q of pts) {
         const px = sx(q.x) - x0;
         const py = sy(q.y) - y0;
@@ -608,7 +643,7 @@ function densityCells(out: Out, k: Look, o: any, pts: Pt[], r: number, sx: (v: n
         if (c === undefined) {
             c = cells.length;
             ix.set(key, c);
-            cells.push({ i: bi, j: bj, rows: [], n: 0, lit: false });
+            cells.push({ i: bi, j: bj, rows: [], n: 0, lit: false, zones: [] });
         }
         const cell = cells[c];
         cell.n++;
@@ -616,6 +651,10 @@ function densityCells(out: Out, k: Look, o: any, pts: Pt[], r: number, sx: (v: n
             cell.rows.push(q.row);
         }
         cell.lit = cell.lit || q.lit;
+        const zone = zones === null ? -1 : zones.zone(q.x, q.y);
+        if (zone >= 0 && cell.zones.indexOf(zone) < 0) {
+            cell.zones.push(zone);
+        }
     }
     let most = 1;
     for (const c of cells) {
@@ -637,6 +676,9 @@ function densityCells(out: Out, k: Look, o: any, pts: Pt[], r: number, sx: (v: n
         ];
         const m = inked(poly(shape, densityTone(k, o, Math.sqrt(c.n / most)), 1), "size", Math.sqrt(c.n / most));
         const hit: any = { row: c.rows[0], prim: p.length, cell: b, n: c.n, rows: c.rows };
+        if (zones !== null) {
+            hit.zone = c.zones.sort((a, b) => a - b).map((i) => zones.zones[i].label).join(", ");
+        }
         if (!c.lit) {
             hit.fade = true;
         }

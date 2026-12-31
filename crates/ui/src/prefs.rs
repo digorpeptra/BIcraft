@@ -23,7 +23,7 @@ pub const MAX_SERVERS: usize = 10;
 
 /// The keys of the UI preferences: the only ones a browser keeps (`recent` there holds
 /// workspace-relative names only, see [`ui_only`]).
-pub const UI_KEYS: [&str; 17] = [
+pub const UI_KEYS: [&str; 18] = [
     "theme",
     "logo",
     "ribbon",
@@ -41,6 +41,7 @@ pub const UI_KEYS: [&str; 17] = [
     "language",
     "developer",
     "query_editor",
+    "play",
 ];
 
 /// Privacy levels kept (as many as a session keeps).
@@ -277,6 +278,8 @@ pub struct Prefs {
     pub developer: bool,
     /// The Power Query editor's View switches: its panes, its font, its marks.
     pub pq_look: crate::pq_columns::Look,
+    /// How long each page stays and the pages left out when the pages turn by themselves.
+    pub play: crate::play::Choice,
     /// The user's privacy levels of data sources, in the order set (desktop only).
     pub privacy: Vec<PrivacyLevel>,
 }
@@ -424,6 +427,7 @@ pub fn ui_only(v: &Value) -> Value {
         "language": p.language,
         "developer": p.developer,
         "query_editor": p.pq_look.to_json(),
+        "play": p.play.to_json(),
     })
 }
 
@@ -494,6 +498,7 @@ impl Prefs {
             no_type_detection: v.get("detect_types").and_then(Value::as_bool) == Some(false),
             developer: v.get("developer").and_then(Value::as_bool) == Some(true),
             pq_look: crate::pq_columns::Look::from_json(v.get("query_editor")),
+            play: crate::play::Choice::from_json(v.get("play")),
             privacy: v
                 .get("privacy")
                 .and_then(Value::as_array)
@@ -526,6 +531,7 @@ impl Prefs {
             "language": self.language,
             "developer": self.developer,
             "query_editor": self.pq_look.to_json(),
+            "play": self.play.to_json(),
             "privacy": self.privacy.iter().map(PrivacyLevel::to_json).collect::<Vec<_>>(),
         })
     }

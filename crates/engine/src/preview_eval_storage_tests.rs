@@ -683,6 +683,7 @@ fn a_column_holding_nan_has_a_largest_number() {
 #[test]
 fn columns_of_one_dimension_are_numbered_together() {
     use super::storage::fused::{fused_groupings, set_most_groups};
+    use bicraft_env::seams::{Draw, with};
     let mut s = star_with(4_000, true, true);
     let by = "Produit[Produit], Produit[SousCategorie], Produit[PrixCatalogue]";
     for (items, scans) in [
@@ -700,7 +701,9 @@ fn columns_of_one_dimension_are_numbered_together() {
         s.execute("dax.clear_cache", &json!({})).unwrap();
         let before = fused_groupings();
         set_most_groups(Some(3_000));
-        let got = evaluate(&mut s, &q, true);
+        // (the groups of the dimension's own columns, so few, are not made in one reading of its rows)
+        let numbered = Draw::one("batch::firsts::LEAST", usize::MAX);
+        let got = with(Some(std::sync::Arc::new(numbered)), || evaluate(&mut s, &q, true));
         set_most_groups(None);
         assert!(same(&reference, &got.unwrap()), "{q}");
         assert!(

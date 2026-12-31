@@ -94,6 +94,14 @@ fn count_sent(h: &Harness<'_, App>, id: &str) -> usize {
     h.state().sent.iter().filter(|c| c.id == id).count()
 }
 
+/// No query changed and no change was refused: what is typed in the formula bar is previewed only
+/// (`query.edit_step` alone changes nothing, `pq_live`).
+fn nothing_applied(h: &Harness<'_, App>) {
+    let e = editor(h);
+    assert!(!e.has_changes(), "a query changed");
+    assert_eq!(e.problem, None, "a change was refused");
+}
+
 fn until(h: &mut Harness<'_, App>, what: &str, done: impl Fn(&App) -> bool) {
     for _ in 0..400 {
         if done(h.state()) {
@@ -591,7 +599,7 @@ fn format_lays_out_the_advanced_editors_text_and_the_formula() {
         a.cmd.pq.as_ref().is_some_and(|e| !e.busy)
     });
     assert_eq!(editor(&h).formula, "Table.SelectRows(Source, each [Qty] > 5)");
-    assert_eq!(count_sent(&h, "query.edit_step"), 0);
+    nothing_applied(&h);
 }
 
 /// The labels of an M editor's open completion list.
@@ -669,7 +677,7 @@ fn the_m_editors_complete_sign_and_describe() {
     assert_eq!(editor(&h).formula, "Table.SelectRows(Source");
     type_into(&mut h, "Formula of the step", "Text.Upper(");
     assert!(h.query_by_label("Text.Upper(text, optional culture)").is_some());
-    assert_eq!(count_sent(&h, "query.edit_step"), 0, "nothing is applied");
+    nothing_applied(&h);
 }
 
 #[test]
