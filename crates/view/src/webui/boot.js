@@ -1,4 +1,4 @@
-// Starts the browser build of the BIcraft app (apps/bicraft-web, docs/webui.md): the module that
+// Starts the browser build of the BIcraft app (apps/bicraft-web, docs/dev/webui.md): the module that
 // wasm-bindgen generated, then its WebAssembly. Its `main` takes over the canvas. A browser that
 // cannot run it is told so, with the link to the HTML page.
 

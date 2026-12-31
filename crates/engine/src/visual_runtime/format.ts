@@ -1,4 +1,4 @@
-// BIcraft's visual runtime (docs/community-visuals.md "Runtime"): values written with the format
+// BIcraft's visual runtime (docs/dev/community-visuals.md "Runtime"): values written with the format
 // strings of the data view's columns (`source.format`), for tooltips and labels. Our own code for
 // the common custom number and date formats of Power BI's format strings (Microsoft Learn's
 // "Custom format strings" page): digit placeholders `0` and `#`, `.`, `,` (grouping, or ÷1000

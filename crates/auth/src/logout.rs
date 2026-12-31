@@ -1,5 +1,5 @@
 //! OpenID Connect Back-Channel Logout 1.0: a provider tells the server that a session ended, by a
-//! signed logout token (docs/auth.md, "A sign-out at the provider"). What came from that session
+//! signed logout token (docs/server/auth.md, "A sign-out at the provider"). What came from that session
 //! ends too: the browser logins made with its access tokens ([`Ended::ends`], asked by the
 //! server that keeps them), and those tokens themselves before their `exp`.
 //!

@@ -1,4 +1,4 @@
-//! What the plan by blocks used to refuse, drawn at random against the general evaluator (`docs/batch-evaluation.md`, "What
+//! What the plan by blocks used to refuse, drawn at random against the general evaluator (`docs/dev/batch-evaluation.md`, "What
 //! stays with the evaluator"): windows as tables and as filters, `SUMMARIZE` of any rows, filters that lose one of their columns,
 //! groupings inside cells and rows, rows as filters under another relationship, questions about a type. None of them may be left.
 

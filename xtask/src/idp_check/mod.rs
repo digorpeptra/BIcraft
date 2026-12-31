@@ -1,5 +1,5 @@
 //! `cargo xtask idp-check`: BIcraft's sign-in against real identity providers run as black boxes
-//! on loopback (docs/auth.md, "Checked against real providers"). Not part of `cargo xtask ci`.
+//! on loopback (docs/server/auth.md, "Checked against real providers"). Not part of `cargo xtask ci`.
 //!
 //! Role: test token (server)
 //!
@@ -73,7 +73,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
 pub fn cmd(args: &[String]) -> Result<(), String> {
     let o = parse(args)?;
     if o.keycloak.is_none() && o.dex.is_none() {
-        println!("idp-check: skipped, no provider named (--keycloak DIR, --dex FILE; docs/auth.md)");
+        println!("idp-check: skipped, no provider named (--keycloak DIR, --dex FILE; docs/server/auth.md)");
         return Ok(());
     }
     #[cfg(feature = "idp")]

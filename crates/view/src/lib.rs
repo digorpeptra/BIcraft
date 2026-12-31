@@ -1,13 +1,13 @@
 //! L5: the live viewer page and its loopback server (no engine dependency: `bicraft-cli serve`
 //! serves the same page from the MCP HTTP endpoint, [`server_page`]). Serves an embedded web page
 //! on localhost and pushes session
-//! snapshots (docs/view-snapshot.md) to it as they are published.
+//! snapshots (docs/dev/view-snapshot.md) to it as they are published.
 //!
 //! The server is plain `std`: a loopback-only [`TcpListener`], one short-lived thread per
 //! connection (capped), and a tiny HTTP/1.1 `GET`-only handler. Routes:
 //!
 //! - `GET /`: the embedded single-page viewer (`page.html`, compiled in).
-//! - `GET /app/`: the browser build of the egui app (docs/webui.md, [`webui`]), with its files
+//! - `GET /app/`: the browser build of the egui app (docs/dev/webui.md, [`webui`]), with its files
 //!   `/app/boot.js`, `/app/bicraft_web.js` and `/app/bicraft_web_bg.wasm` (gzip when accepted,
 //!   revalidated by entity tag); 404 in a build without it.
 //! - `GET /api/state`: the latest snapshot JSON (`null` before the first publish).
@@ -100,7 +100,7 @@ const VIEW_ID_SLOT: &str = r#"<meta name="bicraft-view-id" content="">"#;
 /// The page's slot for server mode's download link (empty: no link).
 const DOWNLOAD_SLOT: &str = r#"<meta name="bicraft-download" content="">"#;
 
-/// The page as `bicraft-cli serve` serves it under `/w/<id>/view/` (docs/kubernetes.md, "Viewer"):
+/// The page as `bicraft-cli serve` serves it under `/w/<id>/view/` (docs/server/kubernetes.md, "Viewer"):
 /// the interaction token (`None`: read-only page), the page's private view id, and a download
 /// link of the saved file instead of the "Open in Power BI Desktop" button. Both values must be
 /// 32 lowercase hex digits ([`random_token`]); anything else leaves its slot empty.
@@ -182,6 +182,17 @@ pub fn draw_page(
     scroll: Option<&str>,
 ) -> Result<(Value, Vec<u8>), (Status, String)> {
     contrast::draw(snapshot, assets, seq, page, high_contrast, scroll)
+}
+
+/// Page `page` of `snapshot` drawn small, `width` pixels wide at most, as a PNG: the picture of a report in a
+/// list. `None` when it cannot be drawn.
+pub fn page_picture(
+    snapshot: &Value,
+    assets: &HashMap<String, Arc<[u8]>>,
+    page: usize,
+    width: u32,
+) -> Option<Vec<u8>> {
+    contrast::picture(snapshot, assets, page, width)
 }
 
 /// The page's `Content-Security-Policy` (also in server mode).
@@ -362,7 +373,7 @@ type Assets = Arc<HashMap<String, (&'static str, Arc<[u8]>)>>;
 struct Shared {
     /// The page as served (with the token when the open action or interactions are enabled).
     page: Arc<str>,
-    /// The browser app's page (`/app/`, docs/webui.md), with the same tokens.
+    /// The browser app's page (`/app/`, docs/dev/webui.md), with the same tokens.
     app_page: Arc<str>,
     /// `/` serves the HTML page, not a redirect to the app ([`ViewOptions::html`]).
     html: bool,

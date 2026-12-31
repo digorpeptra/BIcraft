@@ -123,7 +123,7 @@ with the consumer key of a connected app the user registers (`client_id` or
 `BICRAFT_SALESFORCE_CLIENT_ID`; BIcraft ships none), a PKCE `S256` challenge, a random `state` and
 the loopback callback `http://localhost:<port>/`; the code is exchanged at
 `<login>/services/oauth2/token`, the refresh token remembered like the other sign-ins
-([../sign-in.md](../sign-in.md)) and used to renew the access token. Salesforce's token answer
+([../sign-in.md](../dev/sign-in.md)) and used to renew the access token. Salesforce's token answer
 has no `expires_in`, so the token is taken to live one hour (the sign-in machinery's default for
 an answer without one), then renewed. The scope is `api` (plus `openid profile offline_access`). A connected
 app matches its callback URL exactly, port included, so `redirect_port` fixes the port (1024 to
@@ -139,7 +139,7 @@ and run; source errors catchable, unsupported options and summary reports refuse
 slow answers and a plain-http instance stopped. `crates/engine/tests/model/salesforce_tests.rs`:
 Get data to refresh, the sign-in remembered, renewed and forgotten, privacy levels and Data
 source settings by login URL. `crates/ui/src/tests/get_data_cloud_ui_tests.rs`: the Get data
-entry. `salesforce_answers` fuzzes the answer readers ([../fuzzing.md](../fuzzing.md)).
+entry. `salesforce_answers` fuzzes the answer readers ([../fuzzing.md](../dev/fuzzing.md)).
 
 ## Not done
 

@@ -418,8 +418,11 @@ fn data_labels_follow_the_renderer() {
         function(js, "drawLabels").contains("labelBox(")
             && function(js, "labelBox").contains("rx: 3, fill: bg.c")
     );
-    // line labels sit 9 px over their point (plus half the marker)
-    assert!(function(js, "lineChart").contains("y: Y(x) - 9 - (ls.marker || 0) * 0.5"));
+    // line labels sit 9 px over their point (plus half the marker, and what a larger text asks)
+    let line = function(js, "lineChart");
+    assert!(
+        line.contains("off = 9 + (lpx - px) / 2") && line.contains("y: Y(x) - off - (ls.marker || 0) * 0.5")
+    );
 }
 
 #[test]
@@ -1047,7 +1050,7 @@ fn kpis_follow_the_renderer() {
         "box.w / 2 - vpx * 0.097",
         "pRect(P, bx - bw / 2, iy + gh * 0.32, bw, bw, color);",
         ": vc + vpx * 0.57",
-        "pText(P, x0 + tw(head + ' ', px, gwt), y, dist, px, ctx.fg, { wt: gwt });",
+        "pText(P, x0 + tw(head + ' ', px, gwt), y, dist, px, own('distance_color', ctx.fg), { wt: gwt });",
         "fmtKpi(value, vcol, ctx, finite(ind.display_units) ? ind.display_units : null, prec)",
     ] {
         assert!(k.contains(needle), "kpiChart lacks {needle}");
@@ -2000,7 +2003,7 @@ fn a_scrolled_table_of_the_page_keeps_its_longest_values_whole() {
 }
 
 /// A pie draws the first rows, a chart its first 60 series, a matrix its first 60 column members
-/// and 2,000 rows: the page says what is left out (docs/drawing-limits.md).
+/// and 2,000 rows: the page says what is left out (docs/dev/drawing-limits.md).
 #[test]
 fn the_page_says_what_its_limits_leave_out() {
     let none = serde_json::json!({});
@@ -3690,4 +3693,37 @@ fn every_visual_of_the_page_draws_or_says_something_in_every_case() {
         }
     }
     assert!(errors.is_empty(), "{} errors: {errors:#?}", errors.len());
+}
+
+/// The labels of a line, a ribbon chart and a treemap have the size and the units the report gives them,
+/// as the renderer draws them.
+#[test]
+fn data_labels_take_their_own_size() {
+    let rows = serde_json::json!([["North", 1200.0], ["South", 1800.0]]);
+    let by_year = serde_json::json!([["North", "a", 1200.0], ["South", "a", 1800.0]]);
+    for (ty, kind, series, rows) in [
+        ("lineChart", "line", false, &rows),
+        ("treemap", "treemap", false, &rows),
+        ("ribbonChart", "ribbon", true, &by_year),
+    ] {
+        let case = |size: u32| {
+            let format = serde_json::json!({"data_labels": true, "y_axis": {"show": false},
+                "labels": {"font_size": size, "display_units": 1}});
+            let mut v = small_case(ty, (500, 340), series, rows.clone(), format);
+            if kind == "treemap" {
+                v["data"]["columns"][0]["role"] = serde_json::json!("Group");
+                v["data"]["columns"][1]["role"] = serde_json::json!("Values");
+            }
+            serde_json::json!({"visual": v, "kind": kind})
+        };
+        let Some(out) = draw_with_node(&serde_json::json!([case(9), case(18)])) else {
+            return;
+        };
+        let size = |drawn: &serde_json::Value| {
+            let spans = drawn["spans"].as_array().unwrap();
+            let of = spans.iter().find(|s| s["text"] == "1,800");
+            of.unwrap_or_else(|| panic!("{ty}: {spans:?}"))["px"].as_f64()
+        };
+        assert!(size(&out[1]) > size(&out[0]), "{ty}");
+    }
 }

@@ -69,7 +69,7 @@ pub enum Item {
     DataSource(String),
 }
 
-/// The diagram's colours, from the design tokens (docs/design.md §2: `bg` is `canvas`,
+/// The diagram's colours, from the design tokens (docs/dev/design.md §2: `bg` is `canvas`,
 /// `surface` `card`, `surface2` `hover`, `muted` `text_dim`, `faint` `text_faint`, `accent` the
 /// selection `ring`, `accent_ink` the accent-coloured text).
 #[derive(Debug, Clone, Copy)]

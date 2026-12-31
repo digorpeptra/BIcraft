@@ -377,6 +377,10 @@ fn items_drag(app: &mut App, ui: &Ui, bars: &[Area], zoom: f32, to_screen: &dyn 
     if !crate::focus::active(app) && crate::canvas::editable(app) {
         return false;
     }
+    // the finger moves the page itself (crate::phone)
+    if crate::phone::moves(app) {
+        return false;
+    }
     let mut on = false;
     let mut last: Option<&str> = None;
     // (one finger: two zoom)
@@ -424,6 +428,10 @@ fn items_drag(app: &mut App, ui: &Ui, bars: &[Area], zoom: f32, to_screen: &dyn 
             let along = if b.across { by.x } else { by.y };
             let back = if b.reversed { along } else { -along };
             let to = b.scrolled(from, (back / (b.step * zoom).max(1e-3)).round() as i64);
+            // at their end the items leave the finger to the page
+            if to != from {
+                crate::phone::take(app);
+            }
             if to != b.first {
                 app.scroll.insert(b.key.clone(), to);
                 ui.ctx().request_repaint();

@@ -266,6 +266,9 @@ export function ranges(d: Data, o: any, k: Look, boxes: Box[], fill: string, w: 
         return prims;
     }
     pushCard(prims, k, w, h);
+    if (out) {
+        out.chart = [left, top, right - left, bottom - top];
+    }
     plotBack(prims, ln, left, right, top, bottom);
     if (axisOf(o, false).gridlines) {
         xGrid(prims, ln, dom, left, right, top, bottom);
@@ -371,6 +374,9 @@ export function values(d: Data, o: any, k: Look, boxes: Box[], fill: string, str
     const shown = boxes.slice(view.first, view.end);
     cut(cuts, "Values without a point, a sample is drawn: {0}", shown.reduce((a, b) => a + Math.max(b.g.values.length - share, 0), 0));
     pushCard(prims, k, w, h);
+    if (out) {
+        out.chart = [left, top, right - left, bottom - top];
+    }
     plotBack(prims, ln, left, right, top, bottom);
     if (axisOf(o).gridlines) {
         xGrid(prims, ln, dom, left, right, top, bottom);

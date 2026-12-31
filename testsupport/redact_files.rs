@@ -1,5 +1,5 @@
 //! `file.redact` on damaged files: the body of the `redact_files` cargo-fuzz target and of its
-//! smoke test (docs/fuzzing.md), and its seeds: pieces of files BIcraft itself writes.
+//! smoke test (docs/dev/fuzzing.md), and its seeds: pieces of files BIcraft itself writes.
 //!
 //! Input, two frames: which piece the second one stands for (the first byte modulo 5), then its
 //! bytes: 0 a whole `model.bim`; a template whose 1 `Settings`, 2 `DataMashup` or 3 page file is

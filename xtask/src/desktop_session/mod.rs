@@ -1,5 +1,5 @@
 //! `cargo xtask desktop-session`: everything that waits for Power BI Desktop, made ready for one
-//! sitting (docs/desktop-session.md).
+//! sitting (docs/dev/desktop-session.md).
 //! Role: create report (oracle)
 //!
 //! ```text
@@ -179,7 +179,7 @@ fn make(dir: &Path, cli: &Cli) -> Result<(), String> {
         println!("  {m}");
     }
     println!(
-        "{}\n  {} questions and {} things to look at; docs/desktop-session.md is the way through",
+        "{}\n  {} questions and {} things to look at; docs/dev/desktop-session.md is the way through",
         dir.display(),
         all.len() + questions::under_a_role().len() + 1,
         pages::looks().len()

@@ -1,4 +1,4 @@
-// BIcraft's visual runtime (docs/community-visuals.md "Runtime"): the categorical data view read
+// BIcraft's visual runtime (docs/dev/community-visuals.md "Runtime"): the categorical data view read
 // as rows (one per category value), with each column's display name, format string and roles.
 // From the shape the public `powerbi-visuals-api` types give `DataView.categorical` and
 // `DataView.metadata.columns`.
@@ -108,4 +108,10 @@ export function objectValue<T>(dataView: any, object: string, property: string, 
         return v.solid.color as any;
     }
     return typeof v === typeof fallback ? v : fallback;
+}
+
+/** Switch `object.property`, undefined when it is not set. */
+export function flagOf(dataView: any, object: string, property: string): boolean | undefined {
+    const on = objectValue(dataView, object, property, true);
+    return on === objectValue(dataView, object, property, false) ? on : undefined;
 }

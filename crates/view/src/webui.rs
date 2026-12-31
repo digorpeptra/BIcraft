@@ -1,4 +1,4 @@
-//! The browser app (docs/webui.md): the shared egui UI of `crates/ui` in its browser shell,
+//! The browser app (docs/dev/webui.md): the shared egui UI of `crates/ui` in its browser shell,
 //! compiled to WebAssembly (`apps/bicraft-web`), served under `/app/` by `bicraft-cli view` and,
 //! per workspace, by `bicraft-cli serve` (`/w/<id>/view/app/`), next to the HTML page.
 //!
@@ -35,7 +35,7 @@ pub const APP_CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 's
      style-src 'unsafe-inline'; img-src data: 'self'; connect-src 'self'; frame-src blob:; \
      base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-/// The embed page's `Content-Security-Policy` (docs/embedding.md): the app page's, with
+/// The embed page's `Content-Security-Policy` (docs/server/embedding.md): the app page's, with
 /// `frame-ancestors` naming `origins` (the server's `--embed-origin` list, already checked), or
 /// `'none'` without any. A source with anything but the characters of an origin is left out.
 pub fn embed_content_security_policy(origins: &[String]) -> String {
@@ -63,7 +63,7 @@ fn origin_sources(origins: &[String]) -> Vec<&str> {
 
 /// The embed page `page` naming the origins allowed to frame it (the server's `--embed-origin`
 /// list, those of [`embed_content_security_policy`]): the app takes a renewed embed token posted
-/// from one of them only (docs/embedding.md, "Renewal in the frame").
+/// from one of them only (docs/server/embedding.md, "Renewal in the frame").
 pub fn with_embed_origins(page: &str, origins: &[String]) -> String {
     let allowed = origin_sources(origins);
     if allowed.is_empty() {
@@ -81,7 +81,7 @@ pub fn with_embed_origins(page: &str, origins: &[String]) -> String {
 
 /// The answer of an app route in a build without the app.
 pub const NOT_BUNDLED: &str = "This bicraft was built without the browser app. Build it with \
-     `cargo xtask webui`, then build bicraft with BICRAFT_WEBUI_DIR set (docs/webui.md); the HTML \
+     `cargo xtask webui`, then build bicraft with BICRAFT_WEBUI_DIR set (docs/dev/webui.md); the HTML \
      viewer is one level up.\n";
 
 /// The app's static files, as served under `app/`; its parts are under `app/parts/`.

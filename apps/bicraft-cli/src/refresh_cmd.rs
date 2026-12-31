@@ -1,4 +1,4 @@
-//! `bicraft-cli refresh PATH [--allow-connector databricks]... [--table T]... [--external-links]
+//! `bicraft-cli refresh PATH [--allow-connector databricks]... [--table T]... [--external-links | --no-external-links]
 //! [--data-root DIR] [--backup] [--full] [--apply-refresh-policy] [--effective-date yyyy-MM-dd]
 //! [--partition NAME]...`: `model.refresh` on a PBIX file (the new rows go into its
 //! `DataModel`) or a PBIP project.
@@ -72,6 +72,9 @@ pub(crate) fn refresh(args: &[String]) -> Result<u8, Failure> {
             }
             "--external-links" => {
                 params.insert("external_links".into(), json!(true));
+            }
+            "--no-external-links" => {
+                params.insert("external_links".into(), json!(false));
             }
             "--data-root" => {
                 params.insert("data_root".into(), json!(value(&mut it, a)?));

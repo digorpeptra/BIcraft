@@ -1,5 +1,5 @@
 //! The reader's drill, matrix expansion, drillthrough and report-page tooltips
-//! (`docs/view-snapshot.md`, "Drill, drillthrough and page tooltips"). Like the rest of the
+//! (`docs/dev/view-snapshot.md`, "Drill, drillthrough and page tooltips"). Like the rest of the
 //! interaction state, nothing here reaches the files on its own: the state is applied to the
 //! derived reports of [`Interactions::effective`] with the fields Power BI Desktop writes when it
 //! saves a drilled visual (the projections' `active` flags, `filterConfig` containers with

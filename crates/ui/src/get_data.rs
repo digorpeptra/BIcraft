@@ -1529,6 +1529,11 @@ pub struct CloudForm {
     /// Azure Resource Graph: every page of the result (`resultTruncated = false`), not the first
     /// 1,000 records.
     pub all_records: bool,
+    /// Databricks: whether large results may come through the workspace's cloud storage, once chosen
+    /// ([`crate::large_results`]); `None`: as the engine does by default, or as chosen before.
+    pub links: Option<bool>,
+    /// What the switch shows while nobody touched it.
+    pub links_now: bool,
 }
 
 /// How an Azure Storage account authenticates (`source.credentials {kind: azurestorage,
@@ -2410,10 +2415,24 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                         app.status = said;
                     }
                 }
-                Err(e) => d.problem = Some(clip(&e, 600)),
+                Err(e) => {
+                    let e = Err(e);
+                    if !crate::large_results::refused(app, LOAD, &e)
+                        && let Err(e) = e
+                    {
+                        problem(app, &e);
+                    }
+                }
             }
         }
         _ => {}
+    }
+}
+
+/// Shows `error` in the dialog, when it is open.
+pub fn problem(app: &mut App, error: &str) {
+    if let Some(d) = app.cmd.get_data.as_mut() {
+        d.problem = Some(clip(&crate::engine_words::said(app.lang, error), 600));
     }
 }
 
@@ -3302,9 +3321,15 @@ fn connect_cloud(app: &mut App) {
         );
         return;
     }
-    if d.cloud.token.is_empty() || signed_in {
+    let links = d.cloud.links.filter(|_| d.source == Source::Databricks);
+    if (d.cloud.token.is_empty() && links.is_none()) || signed_in {
         navigate(app);
         return;
+    }
+    if let Some(on) = links {
+        d.cloud.links_now = on;
+        d.cloud.links = None;
+        app.cmd.workspace_links.insert(server.to_lowercase(), on);
     }
     let token = std::mem::take(&mut d.cloud.token).0;
     d.generation = d.generation.wrapping_add(1);
@@ -3324,7 +3349,14 @@ fn connect_cloud(app: &mut App) {
     } else if bigquery || sheets || graph {
         json!({"kind": kind, "token": token.trim()})
     } else {
-        json!({"kind": kind, "server": server, "token": token.trim()})
+        let mut p = json!({"kind": kind, "server": server});
+        if !token.trim().is_empty() {
+            p["token"] = json!(token.trim());
+        }
+        if let Some(on) = links {
+            p["external_links"] = json!(on);
+        }
+        p
     };
     app.run(
         Call {
@@ -3907,7 +3939,7 @@ pub fn load_call(app: &App) -> Option<Call> {
     Some(Call { id: LOAD, params })
 }
 
-fn load(app: &mut App) {
+pub fn load(app: &mut App) {
     let Some(c) = load_call(app) else { return };
     let Some(d) = app.cmd.get_data.as_mut() else {
         return;
@@ -3982,6 +4014,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     } else {
         l.t("Get data", "Obtenir des données")
     };
+    if d.source == Source::Databricks {
+        d.cloud.links_now = crate::large_results::shown(app, &d.cloud.server);
+    }
     let browse = app.shell.pick_data.is_some();
     let files: Vec<String> = match (&app.files, app.workspace()) {
         (Some(Ok(f)), Some(_)) => f.iter().map(|f| f.path.clone()).take(MAX_LISTED).collect(),
@@ -4181,6 +4216,13 @@ fn gallery(
                 sql_fields(ui, &mut d.sql, d.source, l, t, acts);
             } else if d.source.is_cloud() {
                 cloud_fields(ui, &mut d.cloud, d.source, l, t, acts);
+                if d.source == Source::Databricks {
+                    ui.add_space(6.0);
+                    let mut on = d.cloud.links.unwrap_or(d.cloud.links_now);
+                    if crate::large_results::switch(ui, &mut on, l, t).changed() {
+                        d.cloud.links = Some(on);
+                    }
+                }
             } else if d.source.is_url() {
                 url_fields(ui, d, l, t, acts);
             } else if d.source.is_storage() {

@@ -1,5 +1,5 @@
 //! A measure in a condition over the rows of a fact table (`FILTER(Sales, [Amount] > 1000)`), as
-//! an expression over the row's own columns (`docs/storage-engine.md`, "Filters over the fact
+//! an expression over the row's own columns (`docs/dev/storage-engine.md`, "Filters over the fact
 //! table"; G239).
 //! Role: convert dax-expression row
 //!

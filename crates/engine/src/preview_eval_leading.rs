@@ -1,5 +1,5 @@
 //! `TOPN` over a grouping in the order of its own columns: the first groups are read from the rows
-//! that can hold them (`docs/storage-engine.md`, "The first rows of many groups").
+//! that can hold them (`docs/dev/storage-engine.md`, "The first rows of many groups").
 //! Role: group table row (fast-path)
 //!
 //! A table visual by two columns of many values asks for its first 502 rows, and its grouping has a

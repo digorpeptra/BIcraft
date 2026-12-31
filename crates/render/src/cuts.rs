@@ -3,7 +3,7 @@
 //! "Negative values not drawn: 3"). The line is drawn alike by the visual in Power BI
 //! (`crates/engine/src/visual_runtime/cuts.ts`, the TypeScript twin); the same words in English are
 //! the visual's note in `report.render`'s answer. A visual with nothing to draw says why in its
-//! middle ("No values to draw."). Every limit is in docs/drawing-limits.md.
+//! middle ("No values to draw."). Every limit is in docs/dev/drawing-limits.md.
 //! Role: format visual warning
 
 use serde_json::{Value, json};
@@ -13,6 +13,7 @@ use crate::data::Dataset;
 use crate::look::{Look, clip_to, width_units};
 use crate::spec::{Prim, fmt_fixed, local_num, r2, text};
 use crate::visual_words::{fill, word};
+use crate::zones::Notice;
 
 /// Most rows one of BIcraft's visuals reads: the most Power BI gives a visual in one data view.
 pub const MAX_ROWS: usize = 30_000;
@@ -22,7 +23,7 @@ pub const ROW: f64 = 14.0;
 const LEAST: f64 = 72.0;
 /// From the visual's edges to the line.
 const PAD: f64 = 8.0;
-/// The smallest visual that draws its data whatever they are (docs/drawing-limits.md "In a small
+/// The smallest visual that draws its data whatever they are (docs/dev/drawing-limits.md "In a small
 /// place"): one under it that draws none of them says that it has no room.
 const SMALLEST: [f64; 2] = [120.0, 80.0];
 /// From a line of the words in the middle to the next, in text sizes.
@@ -44,7 +45,13 @@ struct Cut {
     /// The items in view of a visual that scrolls: the first, the last and how many there are
     /// (then `counts` are those out of view).
     seen: Option<[usize; 3]>,
+    /// The first of the things left out by their names, written after their number.
+    names: Vec<String>,
 }
+
+/// Most of the things left out named on the line, and in the note.
+const NAMED: usize = 3;
+const NOTED: usize = 10;
 
 /// What a layout left out.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -93,7 +100,8 @@ impl Cut {
         self.counts.iter().map(|n| whole(*n, lang)).collect()
     }
 
-    fn text(&self, lang: &str) -> String {
+    /// Its words, with the first `names` names of what is left out.
+    fn text(&self, lang: &str, names: usize) -> String {
         if let Some(seen) = self.seen {
             return fill(
                 lang,
@@ -105,14 +113,24 @@ impl Cut {
         if self.drawn {
             return fill(lang, self.key, &c.iter().map(String::as_str).collect::<Vec<_>>());
         }
-        fill(lang, self.key, &[&c.join(" / ")])
+        self.with_names(fill(lang, self.key, &[&c.join(" / ")]), names)
+    }
+
+    /// `s` and the first `n` names in brackets ("Places not found: 2 (Atlantis, Utopia)").
+    fn with_names(&self, s: String, n: usize) -> String {
+        if self.names.is_empty() || n == 0 {
+            return s;
+        }
+        let more = if self.names.len() > n { ", …" } else { "" };
+        let l: Vec<&str> = self.names.iter().take(n).map(String::as_str).collect();
+        format!("{s} ({}{more})", l.join(", "))
     }
 
     /// Its numbers alone, for a visual too narrow for the words (cut words would lose them).
     fn short(&self, lang: &str) -> String {
         let c = self.counts(lang).join(" / ");
         if self.need() {
-            self.text(lang)
+            self.text(lang, 0)
         } else if self.key == FIRST_ROWS {
             c
         } else {
@@ -131,7 +149,26 @@ impl Cuts {
                 counts: vec![n],
                 drawn: false,
                 seen: None,
+                names: Vec::new(),
             });
+        }
+    }
+
+    /// [`Cuts::add`], said before the rest: names at the end of the line are cut first.
+    pub(crate) fn first(&mut self, key: &'static str, n: usize) {
+        let before = self.0.len();
+        self.add(key, n);
+        if self.0.len() > before {
+            self.0.rotate_right(1);
+        }
+    }
+
+    /// The things named are left out, in the words of phrase `key` (its `{0}` their number).
+    pub(crate) fn named(&mut self, key: &'static str, names: Vec<String>) {
+        self.add(key, names.len());
+        if let (false, Some(c)) = (names.is_empty(), self.0.last_mut()) {
+            let short = |s: &String| clip_to(s, 40);
+            c.names = names.iter().take(NOTED + 1).map(short).collect();
         }
     }
 
@@ -143,6 +180,7 @@ impl Cuts {
             counts: vec![all.saturating_sub(last.saturating_sub(first) + 1)],
             drawn: false,
             seen: Some([first, last, all]),
+            names: Vec::new(),
         });
     }
 
@@ -153,6 +191,7 @@ impl Cuts {
             counts: counts.to_vec(),
             drawn: true,
             seen: None,
+            names: Vec::new(),
         });
     }
 
@@ -226,7 +265,7 @@ impl Cuts {
         let mid = (l.len() as f64 - 1.0) / 2.0;
         for (i, s) in l.into_iter().enumerate() {
             let y = h / 2.0 + (i as f64 - mid) * size * LINE;
-            prims.push(text(w / 2.0, y, s, size, k.text, "middle", 0.0));
+            prims.push(text(w / 2.0, y, s, size, &k.text, "middle", 0.0));
         }
     }
 
@@ -239,14 +278,16 @@ impl Cuts {
                 counts: std::iter::once(read).chain(all).collect(),
                 drawn: false,
                 seen: None,
+                names: Vec::new(),
             },
         );
     }
 
     /// The height left to the drawing in a visual `h` high.
-    pub(crate) fn room(&self, h: f64) -> f64 {
-        if h >= LEAST && !self.empty() && self.0.iter().any(|c| !c.drawn) {
-            h - ROW
+    pub(crate) fn room(&self, h: f64, zone: Option<&Notice>) -> f64 {
+        let (high, row) = zone.map_or((h, ROW), |z| (z.area[3], z.row));
+        if high >= LEAST && !self.empty() && self.0.iter().any(|c| !c.drawn) {
+            h - row
         } else {
             h
         }
@@ -254,8 +295,15 @@ impl Cuts {
 
     /// Says what is left out under the drawing `prims`, laid out [`Cuts::room`] high in a `w`×`h`
     /// visual, whose card it lengthens.
-    pub(crate) fn say(&self, prims: &mut Vec<Prim>, k: &Look, lang: &str, w: f64, h: f64) {
-        for p in prims.iter_mut().take(1) {
+    pub(crate) fn say(
+        &self,
+        prims: &mut Vec<Prim>,
+        k: &Look,
+        lang: &str,
+        (w, h): (f64, f64),
+        zone: Option<&Notice>,
+    ) {
+        for p in prims.iter_mut().take(usize::from(zone.is_none())) {
             // the card behind the whole drawing, not one of a visual's own cards
             if let Prim::Rect {
                 w: wide,
@@ -275,23 +323,35 @@ impl Cuts {
             l.join(" · ")
         };
         let wide = |s: &str| width_units(s) as f64 * k.tick * 0.55;
-        let room = w - 2.0 * PAD;
-        let mut s = join(&|c| c.text(lang));
-        if wide(&s) > room {
+        let room = zone.map_or(w - 2.0 * PAD, |z| z.area[2] - 2.0 * z.margin);
+        let mut s = join(&|c| c.text(lang, NAMED));
+        // (names are cut before a number is)
+        if wide(&s) > room
+            && !(self.0.iter().any(|c| !c.names.is_empty()) && wide(&join(&|c| c.text(lang, 0))) <= room)
+        {
             s = join(&|c| c.short(lang));
         }
         if wide(&s) > room {
             let n = (room / (k.tick * 0.55)).floor().max(0.0) as usize;
             s = if n < 2 { String::new() } else { clip_to(&s, n) };
         }
-        if !s.is_empty() {
-            prims.push(text(PAD, h - PAD - 1.0, s, k.tick, k.text, "start", 0.0));
+        if s.is_empty() {
+            return;
         }
+        let (x, y) = match zone {
+            None => (PAD, h - PAD - 1.0),
+            Some(z) => {
+                let b = z.band();
+                let x = b[0] + z.margin + (room - wide(&s)).max(0.0) * z.align;
+                (x, b[1] + b[3] / 2.0)
+            }
+        };
+        prims.push(text(x, y, s, k.tick, &k.text, "start", 0.0));
     }
 
     /// What is left out, in English, for the visual's note; `None` when nothing is.
     pub fn note(&self) -> Option<String> {
-        let l: Vec<String> = self.0.iter().map(|c| c.text("en")).collect();
+        let l: Vec<String> = self.0.iter().map(|c| c.text("en", NOTED)).collect();
         (!l.is_empty()).then(|| l.join("; "))
     }
 }

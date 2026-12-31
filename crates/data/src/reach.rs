@@ -1,5 +1,5 @@
 //! Where the connectors of a server may connect: not to the machine that serves, nor to its link,
-//! whatever name, redirect or protocol leads there (docs/server-mode.md, "Where the connectors
+//! whatever name, redirect or protocol leads there (docs/server/server-mode.md, "Where the connectors
 //! connect"). An editor's query connects from the server: from there its other ports, a sidecar, an
 //! auth proxy's back door and the cloud's metadata service would answer it as they answer the
 //! server.
@@ -9,7 +9,7 @@
 //! never set it. It is checked on the addresses a name resolved to, and only those are connected
 //! to, so a name cannot answer twice. Every connection of a connector goes through [`open`]: the
 //! wire protocols by [`crate::wire::tcp`], HTTP by [`http_agent`] (feature `http`). A proxy would look a
-//! name up by itself: it is asked for an address the rule allows, not for the name (docs/proxy.md, "On a
+//! name up by itself: it is asked for an address the rule allows, not for the name (docs/dev/proxy.md, "On a
 //! server").
 //!
 //! Role: check connector (server)

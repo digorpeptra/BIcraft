@@ -1,7 +1,7 @@
 //! Fuzz smoke test: mutated Kusto REST answers (v2 frames with rows, progressive fragments,
 //! partial failures, errors among the rows; v1 tables of management commands) must give `Err`
 //! or rows, never a panic, a hang or an unbounded allocation. Mirrors the `kusto_answers`
-//! cargo-fuzz target (docs/fuzzing.md).
+//! cargo-fuzz target (docs/dev/fuzzing.md).
 
 /// The readers over one input (shared logic with the fuzz target), at most 10 000 rows.
 fn exercise(data: &[u8]) {

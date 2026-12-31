@@ -1,4 +1,4 @@
-//! Measure-bound visual properties (`docs/view-snapshot.md`, "Bound values"): the dynamic values
+//! Measure-bound visual properties (`docs/dev/view-snapshot.md`, "Bound values"): the dynamic values
 //! of text box runs, a button's text and fill, a visual's title and subtitle, the conditional
 //! (fx) destination and tooltip of a button's, image's or shape's action. Desktop evaluates
 //! each measure in the visual's filter context (report, page and visual filters, slicers) without
@@ -46,7 +46,7 @@ pub(crate) enum Slot {
     RefLabel(usize, bool),
     /// A decomposition tree's positive bar colour from a measure (`dataBars.positiveBarColor`):
     /// Power BI Desktop 2.161.732.0 colours every positive bar, the root's too, with the measure's
-    /// value at the tree's total (docs/render.md, "Decomposition tree"); the snapshot's
+    /// value at the tree's total (docs/dev/render.md, "Decomposition tree"); the snapshot's
     /// `data.decomp.options.dataBars.positiveBarColor`.
     DecompBarColor,
     /// A colour of a visual of BIcraft's chart pack that a measure sets for the whole visual (a

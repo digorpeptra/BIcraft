@@ -58,7 +58,7 @@ pub fn start() {
             .unwrap_or_else(|| "en-US".into());
         let location = window.location();
         let pathname = location.pathname().unwrap_or_default();
-        // the embed page (docs/embedding.md): its token from the URL fragment, which is then
+        // the embed page (docs/server/embedding.md): its token from the URL fragment, which is then
         // taken off the address so it is not kept in the history or copied with the link
         let embed = protocol::is_embed(&pathname);
         let search = location.search().unwrap_or_default();
@@ -106,6 +106,8 @@ pub fn start() {
             // page (`--control`) keeps the whole app, whose views and forms it may ask for
             app.chrome = Chrome::Viewer;
         }
+        // `?play=20s`: the pages turn by themselves once the report is there
+        app.play.asked = bicraft_ui::play::from_query(&search);
         // the UI control channel, when the server relays one (`bicraft-cli view --control`)
         let control = Relay::start(&mut app, &pathname);
         app.open_server(Server {
@@ -173,6 +175,9 @@ pub fn start() {
                     if let Some(c) = &control {
                         *c.ctx.borrow_mut() = Some(cc.egui_ctx.clone());
                     }
+                    if let Some(w) = web_sys::window() {
+                        follow_back(&w, cc.egui_ctx.clone());
+                    }
                     let words = Words::start(cc.egui_ctx.clone());
                     cc.egui_ctx.add_plugin(bicraft_ui::spoken::Speaker::default());
                     cc.egui_ctx.add_plugin(WindowWords::default());
@@ -203,6 +208,38 @@ thread_local! {
     static FINDS: Cell<bool> = const { Cell::new(false) };
     /// The keyboard's focus left the page since the last frame.
     static LEFT: Cell<bool> = const { Cell::new(false) };
+    /// The browser holds a step back that closes what is open ([`hold_back`]).
+    static HELD_BACK: Cell<bool> = const { Cell::new(false) };
+    /// The browser went back over it since the last frame.
+    static BACK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Puts a step in the browser's history that its back button takes in place of leaving the page, or takes
+/// it off again.
+fn hold_back(on: bool) {
+    let Some(history) = web_sys::window().and_then(|w| w.history().ok()) else {
+        return;
+    };
+    if HELD_BACK.with(|h| h.replace(on)) == on {
+        return;
+    }
+    let _ = if on {
+        history.push_state_with_url(&JsValue::NULL, "", None)
+    } else {
+        history.back()
+    };
+}
+
+/// Follows the browser's back button, for [`hold_back`].
+fn follow_back(window: &web_sys::Window, ctx: egui::Context) {
+    let on_back = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
+        if HELD_BACK.with(|h| h.replace(false)) {
+            BACK.with(|b| b.set(true));
+            ctx.request_repaint();
+        }
+    });
+    let _ = window.add_event_listener_with_callback("popstate", on_back.as_ref().unchecked_ref());
+    on_back.forget();
 }
 
 struct Runner(App, Option<Rc<Relay>>, Follower, Rc<Words>);
@@ -457,7 +494,7 @@ fn controls(o: &Outline) -> Vec<(String, Value)> {
 }
 
 /// Writes the report in words in the page's visually hidden copy (`webui/app.html`), which screen
-/// readers read in place of the canvas (docs/webui.md, "Screen readers"). Every word of the report
+/// readers read in place of the canvas (docs/dev/webui.md, "Screen readers"). Every word of the report
 /// goes in as text, never as HTML. Its controls (the page tabs, a slicer's items and boxes, a
 /// visual's data points and levels) are out of the Tab order, which goes through the canvas: a
 /// screen reader finds them where it reads, and the one it used keeps the focus when the words are
@@ -676,7 +713,7 @@ fn write_words(o: &Outline) -> Option<()> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The UI control channel (docs/webui.md, "Control channel")
+// The UI control channel (docs/dev/webui.md, "Control channel")
 
 /// The page's end of the control channel's relay: requests come over `api/control/events`, run
 /// in the window as the desktop's do (`bicraft_ui::control`), and their replies go back to
@@ -795,7 +832,7 @@ struct Browser {
     link: Link,
     /// The view's id and token: the page's, or a document view's once the server opened it.
     cfg: RefCell<Config>,
-    /// A document view (a workspace file's tab, docs/webui.md, "Document tabs"): its own
+    /// A document view (a workspace file's tab, docs/dev/webui.md, "Document tabs"): its own
     /// session on the server, its commands at its own MCP endpoint.
     doc: bool,
     /// The workspace file of a document view (empty: the embed page's, which its token names).
@@ -876,7 +913,7 @@ impl Driver for BrowserDriver {
 const PREFS_KEY: &str = "bicraft.ui";
 
 /// The browser's preferences: the UI preferences only ([`bicraft_ui::prefs::ui_only`]: theme,
-/// zoom, ribbon, tab), in `localStorage` (docs/webui.md, "Browser storage"). Every access is
+/// zoom, ribbon, tab), in `localStorage` (docs/dev/webui.md, "Browser storage"). Every access is
 /// wrapped: storage that is blocked, absent or full, or a damaged value, gives the defaults.
 struct LocalStore;
 
@@ -939,6 +976,30 @@ fn shell() -> Shell {
         }
     }));
     s.prefs = Some(Box::new(LocalStore));
+    s.full_screen = Some(bicraft_ui::play::FullScreen {
+        set: Box::new(|on| {
+            let _ = set_full_screen(on);
+        }),
+        on: Box::new(is_full_screen),
+    });
+    s.keep_awake = Some(Awake::service());
+    // a finger is what the screen is pointed at with first (a phone, a tablet)
+    s.touch = web_sys::window()
+        .and_then(|w| w.match_media("(pointer: coarse)").ok().flatten())
+        .is_some_and(|q| q.matches());
+    let still =
+        web_sys::window().and_then(|w| w.match_media("(prefers-reduced-motion: reduce)").ok().flatten());
+    s.less_motion = Some(Box::new(move || {
+        still.as_ref().is_some_and(web_sys::MediaQueryList::matches)
+    }));
+    s.back = Some(bicraft_ui::phone_visual::Back {
+        hold: Box::new(hold_back),
+        pressed: Box::new(|| BACK.with(|b| b.replace(false))),
+    });
+    // the reports a server's reader may open (the home of a phone; a frame shows its own report only)
+    if !embedded() {
+        s.reports = home();
+    }
     // the system's high contrast (Windows contrast themes force colours; others ask for more)
     let queries: Vec<web_sys::MediaQueryList> = web_sys::window()
         .map(|w| {
@@ -959,7 +1020,7 @@ fn shell() -> Shell {
         })
     }));
     // each workspace file opens in a tab of its own, a document view on the server with its own
-    // session (docs/webui.md, "Document tabs"); Open > Browse lists the workspace's files on
+    // session (docs/dev/webui.md, "Document tabs"); Open > Browse lists the workspace's files on
     // `bicraft-cli serve`
     s.ws_tabs = true;
     s.workspace = web_sys::window()
@@ -1035,6 +1096,167 @@ fn shell() -> Shell {
         });
     }));
     s
+}
+
+/// The reports of the page's server, asked with the page's own view; none on `bicraft-cli view`.
+fn home() -> Option<bicraft_ui::phone_home::Server> {
+    let cfg = Config::from_meta(meta);
+    let pathname = web_sys::window()?.location().pathname().ok()?;
+    protocol::workspace_of(&pathname)?;
+    let view = cfg.view.filter(|_| cfg.interact_token.is_some())?;
+    let root = protocol::api_root(&pathname);
+    let (view2, root2) = (view.clone(), root.clone());
+    Some(bicraft_ui::phone_home::Server {
+        list: Box::new(move |names, slot| {
+            let url = protocol::reports_url(&root, &view, names);
+            spawn_local(async move {
+                let answer = match fetch(&url, None, protocol::MAX_REPORTS_BYTES).await {
+                    Ok((200, body)) => bicraft_ui::phone_home::List::read(&body),
+                    Ok((status, body)) => Err(match bicraft_ui::remote::message(&body) {
+                        why if why.trim().is_empty() => Failure::Status(status, why).to_string(),
+                        why => why,
+                    }),
+                    Err(e) => Err(protocol::wording(&e)),
+                };
+                *slot.borrow_mut() = Some(answer);
+            });
+        }),
+        picture: Box::new(move |name, slot| {
+            let url = protocol::report_picture_url(&root2, &view2, name);
+            spawn_local(async move {
+                let cache = web_sys::RequestCache::Default;
+                let png = match fetch_cached(&url, None, protocol::MAX_PICTURE_BYTES, cache).await {
+                    Ok((200, png)) => Some(png),
+                    _ => None,
+                };
+                *slot.borrow_mut() = Some(png);
+            });
+        }),
+        address: Box::new(|report| {
+            let _ = say_report(report);
+        }),
+    })
+}
+
+/// Names `report` in the page's address, for the page opened again to show it.
+fn say_report(report: &str) -> Option<()> {
+    let window = web_sys::window()?;
+    let location = window.location();
+    let search = protocol::with_report(&location.search().ok()?, report);
+    let url = format!("{}{search}", location.pathname().ok()?);
+    let history = window.history().ok()?;
+    history
+        .replace_state_with_url(&JsValue::NULL, "", Some(&url))
+        .ok()
+}
+
+/// `object[key]`, when it is there.
+fn member(object: &JsValue, key: &str) -> Option<JsValue> {
+    js_sys::Reflect::get(object, &JsValue::from_str(key))
+        .ok()
+        .filter(|v| !v.is_null() && !v.is_undefined())
+}
+
+/// Calls the method `name` of `object`: the promise it gives, its refusal taken in.
+fn call(object: &JsValue, name: &str, arg: Option<&str>) -> Option<js_sys::Promise> {
+    let f: js_sys::Function = member(object, name)?.dyn_into().ok()?;
+    let r = match arg {
+        Some(a) => f.call1(object, &JsValue::from_str(a)),
+        None => f.call0(object),
+    };
+    r.ok()?.dyn_into().ok()
+}
+
+fn is_full_screen() -> bool {
+    let document = web_sys::window().and_then(|w| w.document());
+    document.is_some_and(|d| member(&d, "fullscreenElement").is_some())
+}
+
+/// The page full screen, or no longer (the Fullscreen API). A browser grants it just after a click or a key
+/// only: a loop asked by the address stays in the window it was opened in.
+fn set_full_screen(on: bool) -> Option<()> {
+    let window = web_sys::window()?;
+    let document = window.document()?;
+    let asked = if on {
+        let activation = member(&window.navigator(), "userActivation");
+        if activation.is_some_and(|a| member(&a, "isActive") == Some(JsValue::FALSE)) {
+            return None;
+        }
+        call(&document.document_element()?.into(), "requestFullscreen", None)?
+    } else if is_full_screen() {
+        call(&document, "exitFullscreen", None)?
+    } else {
+        return None;
+    };
+    spawn_local(async move {
+        let _ = JsFuture::from(asked).await;
+    });
+    Some(())
+}
+
+/// The screen kept on (the Screen Wake Lock API, <https://www.w3.org/TR/screen-wake-lock/>), where the browser
+/// has it: on an address in https or of this computer. The browser takes the lock back when the page is hidden:
+/// it is asked again as the page shows.
+#[derive(Default)]
+struct Awake {
+    wanted: Cell<bool>,
+    lock: RefCell<Option<JsValue>>,
+}
+
+impl Awake {
+    fn service() -> bicraft_ui::play::KeepAwake {
+        let awake = Rc::new(Awake::default());
+        if let Some(document) = web_sys::window().and_then(|w| w.document()) {
+            let a = Rc::clone(&awake);
+            let shown = Closure::<dyn FnMut()>::new(move || a.ask());
+            let _ =
+                document.add_event_listener_with_callback("visibilitychange", shown.as_ref().unchecked_ref());
+            shown.forget();
+        }
+        Box::new(move |on| {
+            awake.wanted.set(on);
+            if on {
+                awake.ask();
+            } else if let Some(lock) = awake.lock.take() {
+                Awake::release(&lock);
+            }
+        })
+    }
+
+    fn release(lock: &JsValue) {
+        if let Some(p) = call(lock, "release", None) {
+            spawn_local(async move {
+                let _ = JsFuture::from(p).await;
+            });
+        }
+    }
+
+    fn ask(self: &Rc<Self>) {
+        let held = |l: &JsValue| member(l, "released") == Some(JsValue::FALSE);
+        if !self.wanted.get() || self.lock.borrow().as_ref().is_some_and(held) {
+            return;
+        }
+        let Some(window) = web_sys::window() else { return };
+        let Some(asked) =
+            member(&window.navigator(), "wakeLock").and_then(|w| call(&w, "request", Some("screen")))
+        else {
+            return;
+        };
+        let a = Rc::clone(self);
+        spawn_local(async move {
+            // (refused while the page is hidden, or by a computer short of battery)
+            let Ok(lock) = JsFuture::from(asked).await else {
+                return;
+            };
+            if a.wanted.get() {
+                if let Some(before) = a.lock.replace(Some(lock)) {
+                    Awake::release(&before);
+                }
+            } else {
+                Awake::release(&lock);
+            }
+        });
+    }
 }
 
 /// Asks the page's viewer to open the session's saved file with the default application of its
@@ -1218,8 +1440,25 @@ fn start_source(origin: Origin, link: Link) -> Box<dyn Driver> {
             spawn_local(async move { d.open_doc(file).await });
         }
         None => {
-            b.changed(None);
-            Browser::connect(&b);
+            let search = location.as_ref().and_then(|l| l.search().ok());
+            let asked = search.as_deref().and_then(protocol::asked_report);
+            let served = protocol::workspace_of(&pathname).is_some();
+            match asked.filter(|_| served) {
+                // the report the address names, before anything of another one is read
+                Some(report) => {
+                    let d = Rc::clone(&b);
+                    spawn_local(async move {
+                        let action = serde_json::json!({"action": "open_report", "report": report});
+                        d.clone().interact(action).await;
+                        d.changed(None);
+                        Browser::connect(&d);
+                    });
+                }
+                None => {
+                    b.changed(None);
+                    Browser::connect(&b);
+                }
+            }
         }
     }
     Box::new(BrowserDriver(b))
@@ -1622,7 +1861,7 @@ impl Browser {
         self.link.send(Update::Interacted(r));
     }
 
-    /// A viewer export of this tab's view (docs/server-mode.md, "Exports from the viewer"),
+    /// A viewer export of this tab's view (docs/server/server-mode.md, "Exports from the viewer"),
     /// answered as the command `tag`: the server runs it under the view's own state and offers
     /// the file, which is fetched with the view's token and saved by the browser (a Print's
     /// PDF is printed from a hidden frame); nothing is written in the workspace.
@@ -1795,7 +2034,7 @@ impl Browser {
         self.link.send(Update::Ran { tag, result });
     }
 
-    /// An owner's embed tokens call (docs/embedding.md, "The owner's screen"), signed with this
+    /// An owner's embed tokens call (docs/server/embedding.md, "The owner's screen"), signed with this
     /// view and its token.
     async fn embed(self: Rc<Self>, tag: u64, call: EmbedCall) {
         let (view, token) = {
@@ -2084,7 +2323,7 @@ impl Browser {
 }
 
 thread_local! {
-    /// The embed page's token (`#token=` of its address, docs/embedding.md), sent as
+    /// The embed page's token (`#token=` of its address, docs/server/embedding.md), sent as
     /// `Authorization: Bearer` on every request of the page; `None` on other pages.
     static EMBED: RefCell<Option<String>> = const { RefCell::new(None) };
     /// The embed page's source, which a renewed token brings back ([`Browser::resume`]).
@@ -2148,7 +2387,7 @@ fn with_bearer(h: &web_sys::Headers) -> Result<(), JsValue> {
     })
 }
 
-/// Takes the renewed embed tokens the embedding page posts (docs/embedding.md, "Renewal in the
+/// Takes the renewed embed tokens the embedding page posts (docs/server/embedding.md, "Renewal in the
 /// frame"): from the frame's parent only, checked by [`protocol::renewal`] against the origins
 /// the server allows to frame the page; the next requests carry the new token, and the open event
 /// stream takes it when it reconnects. The answer goes back to the parent, at an allowed origin
@@ -2379,7 +2618,7 @@ fn load_part(name: &str, found: bicraft_ui::shell::PartFound) {
 
 /// Downloads workspace file `rel` (`GET /w/<ws>/files/<rel>`, which answers it as an
 /// attachment): a link with `download`, clicked, then removed.
-/// Ends the page's sign-in on its server (`POST …/api/logout`, docs/auth.md, "Signing out"),
+/// Ends the page's sign-in on its server (`POST …/api/logout`, docs/server/auth.md, "Signing out"),
 /// with the page's view and interaction token; once a browser login ended, the page reloads and
 /// the server answers as to anyone signed out. The slot gets the number of logins ended (0: the
 /// sign-in is a proxy's or an identity provider's, not the server's) or why it failed.

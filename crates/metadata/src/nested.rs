@@ -921,7 +921,7 @@ impl<'w, 'a> Writer<'w, 'a> {
                     })
                     .collect();
                 let mut used = vec![false; old.len()];
-                let mut added = Vec::new();
+                let (mut ids, mut added) = (Vec::with_capacity(items.len()), Vec::new());
                 for (i, item) in items.iter().enumerate() {
                     let found = old.iter().enumerate().position(|(j, (_, _, v))| {
                         !used.get(j).copied().unwrap_or(true)
@@ -936,6 +936,7 @@ impl<'w, 'a> Writer<'w, 'a> {
                             if let Some(u) = used.get_mut(j) {
                                 *u = true;
                             }
+                            ids.push(old.get(j).and_then(|(_, r, _)| r.id()));
                             if let Some((p, r, v)) = old.get(j)
                                 && v != item
                                 && !scalar
@@ -943,7 +944,10 @@ impl<'w, 'a> Writer<'w, 'a> {
                                 self.update_item(kind, *p, *r, v, item, owner.scope, &object, depth)?;
                             }
                         }
-                        None => added.push(item),
+                        None => {
+                            added.push((ids.len(), item));
+                            ids.push(None);
+                        }
                     }
                 }
                 for (j, (p, r, _)) in old.iter().enumerate() {
@@ -951,13 +955,23 @@ impl<'w, 'a> Writer<'w, 'a> {
                         self.delete_item(kind, *p, *r, &object, depth)?;
                     }
                 }
-                for item in added {
+                let ids = match kind.order {
+                    Order::Id if !added.is_empty() => {
+                        let name =
+                            |v: &'_ Value| kind.key.and_then(|k| v.get(k)?.as_str().map(str::to_string));
+                        let names: Vec<String> = items.iter().map(|v| name(v).unwrap_or_default()).collect();
+                        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                        self.ed.places_of(kind.table, &ids, &names)?
+                    }
+                    _ => Vec::new(),
+                };
+                for (i, item) in added {
                     let item = if scalar {
                         scalar_item(kind, item)
                     } else {
                         item.clone()
                     };
-                    self.insert_item(child, owner, &item, &object, depth)?;
+                    self.insert_item(child, owner, &item, ids.get(i).copied(), &object, depth)?;
                 }
             }
             Shape::Object | Shape::Scalar => {
@@ -969,7 +983,7 @@ impl<'w, 'a> Writer<'w, 'a> {
                             let v = self.look.scalar(kind, r, owner.scope);
                             if v.as_ref() != Some(n) {
                                 self.delete_item(kind, p, r, &object, depth)?;
-                                self.insert_item(child, owner, &scalar_item(kind, n), &object, depth)?;
+                                self.insert_item(child, owner, &scalar_item(kind, n), None, &object, depth)?;
                             }
                         } else {
                             let v = self.look.item(kind, r, owner.scope);
@@ -986,7 +1000,7 @@ impl<'w, 'a> Writer<'w, 'a> {
                     }
                     (None, Some(n)) => {
                         let item = if scalar { scalar_item(kind, n) } else { n.clone() };
-                        if let Some(id) = self.insert_item(child, owner, &item, &object, depth)?
+                        if let Some(id) = self.insert_item(child, owner, &item, None, &object, depth)?
                             && let Link::Pointer { owner_col, .. } = child.link
                         {
                             match owner.row {
@@ -1223,13 +1237,14 @@ impl<'w, 'a> Writer<'w, 'a> {
         })
     }
 
-    /// Adds one item (and its children) under `owner`; the new row's ID, or `None` when it was
-    /// refused.
+    /// Adds one item (and its children) under `owner`, as the row `id` (`None`: after every other one);
+    /// the new row's ID, or `None` when it was refused.
     fn insert_item(
         &mut self,
         child: &Child,
         owner: &WOwner<'a>,
         item: &Value,
+        id: Option<i64>,
         object: &str,
         depth: usize,
     ) -> Result<Option<i64>, Error> {
@@ -1258,14 +1273,18 @@ impl<'w, 'a> Writer<'w, 'a> {
         if let Some((col, v)) = child.filter {
             links.push((col, MetaValue::Integer(v)));
         }
-        self.insert_row(kind, links, item, owner.scope, object, depth)
+        let id = match id {
+            Some(id) => id,
+            None => self.ed.alloc_id()?,
+        };
+        self.insert_row(kind, (id, links), item, owner.scope, object, depth)
     }
 
-    /// Adds a row of `kind` with the given link cells, its children and its tail.
+    /// Adds a row of `kind` with the given ID and link cells, its children and its tail.
     fn insert_row(
         &mut self,
         kind: &Kind,
-        links: Vec<(&'static str, MetaValue)>,
+        (id, links): (i64, Vec<(&'static str, MetaValue)>),
         item: &Value,
         scope: Option<i64>,
         object: &str,
@@ -1304,7 +1323,6 @@ impl<'w, 'a> Writer<'w, 'a> {
         if !ok {
             return Ok(None);
         }
-        let id = self.ed.alloc_id()?;
         let now = self.ed.now;
         cells.insert(0, ("ID", Cell::User(id.into())));
         for (col, v) in links {
@@ -1345,7 +1363,7 @@ impl<'w, 'a> Writer<'w, 'a> {
                         } else {
                             it.clone()
                         };
-                        self.insert_item(child, &me, &it, object, depth.saturating_add(1))?;
+                        self.insert_item(child, &me, &it, None, object, depth.saturating_add(1))?;
                     }
                 }
                 (Shape::Object | Shape::Scalar, Some(v)) => {
@@ -1354,7 +1372,7 @@ impl<'w, 'a> Writer<'w, 'a> {
                     } else {
                         v.clone()
                     };
-                    child_id = self.insert_item(child, &me, &it, object, depth.saturating_add(1))?;
+                    child_id = self.insert_item(child, &me, &it, None, object, depth.saturating_add(1))?;
                 }
                 (_, None) => {}
                 (_, Some(_)) => self.refuse(object, format!("`{}` has the wrong shape", child.key)),
@@ -1460,11 +1478,11 @@ impl<'w, 'a> Writer<'w, 'a> {
             match (child.shape, v) {
                 (Shape::Array | Shape::ScalarArray, Value::Array(items)) => {
                     for it in items {
-                        self.insert_item(child, owner, it, &owner.object, 1)?;
+                        self.insert_item(child, owner, it, None, &owner.object, 1)?;
                     }
                 }
                 (Shape::Object, v) => {
-                    let id = self.insert_item(child, owner, v, &owner.object, 1)?;
+                    let id = self.insert_item(child, owner, v, None, &owner.object, 1)?;
                     if let Link::Pointer { owner_col, .. } = child.link {
                         pointers.push((owner_col, id.unwrap_or(0)));
                     }
@@ -1538,6 +1556,7 @@ impl<'w, 'a> Writer<'w, 'a> {
         .cloned()
         .unwrap_or_default();
         let mut used = vec![false; rows.len()];
+        let (mut ids, mut added) = (Vec::with_capacity(items.len()), Vec::new());
         for item in &items {
             let name = item.get(key).and_then(Value::as_str).unwrap_or_default();
             let found = rows.iter().enumerate().position(|(j, (_, r))| {
@@ -1548,6 +1567,7 @@ impl<'w, 'a> Writer<'w, 'a> {
                     if let Some(u) = used.get_mut(j) {
                         *u = true;
                     }
+                    ids.push(rows.get(j).and_then(|(_, r)| r.id()));
                     if let Some((pos, r)) = rows.get(j) {
                         for (col, v) in kind.cells(item) {
                             if r.get(col) != Some(&v) {
@@ -1557,22 +1577,30 @@ impl<'w, 'a> Writer<'w, 'a> {
                     }
                 }
                 None => {
-                    let new_id = self.ed.alloc_id()?;
-                    let now = self.ed.now;
-                    let mut cells: Vec<(&str, Cell)> = vec![
-                        ("ID", Cell::User(new_id.into())),
-                        ("ObjectID", Cell::User(id.into())),
-                        ("ObjectType", Cell::User(ot.into())),
-                    ];
-                    for (col, v) in kind.cells(item) {
-                        cells.push((col, Cell::User(v)));
-                    }
-                    if kind != TailKind::Changed {
-                        cells.push(("ModifiedTime", Cell::Engine(now.into())));
-                    }
-                    self.ed.add(table, cells);
+                    added.push((ids.len(), item));
+                    ids.push(None);
                 }
             }
+        }
+        let ids = match added.is_empty() {
+            true => Vec::new(),
+            false => self.ed.places(&ids)?,
+        };
+        for (i, item) in added {
+            let Some(&new_id) = ids.get(i) else { continue };
+            let now = self.ed.now;
+            let mut cells: Vec<(&str, Cell)> = vec![
+                ("ID", Cell::User(new_id.into())),
+                ("ObjectID", Cell::User(id.into())),
+                ("ObjectType", Cell::User(ot.into())),
+            ];
+            for (col, v) in kind.cells(item) {
+                cells.push((col, Cell::User(v)));
+            }
+            if kind != TailKind::Changed {
+                cells.push(("ModifiedTime", Cell::Engine(now.into())));
+            }
+            self.ed.add(table, cells);
         }
         for (j, (pos, _)) in rows.iter().enumerate() {
             if !used.get(j).copied().unwrap_or(true) {

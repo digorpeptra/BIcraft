@@ -38,9 +38,17 @@ fn mobile_path(page: &str, visual: &str) -> String {
 }
 
 fn mobile_index(r: &Report, path: &str) -> Option<usize> {
-    r.resources
-        .iter()
-        .position(|x| x.path.replace('\\', "/").eq_ignore_ascii_case(path))
+    r.resources.iter().position(|x| same_path(&x.path, path))
+}
+
+/// Whether `a` names the file `b` (`/` between folders): either separator, any case. Without a copy, as
+/// every command of a phone layout looks through every file of the report.
+fn same_path(a: &str, b: &str) -> bool {
+    let slash = |c: u8| if c == b'\\' { b'/' } else { c };
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .all(|(x, y)| slash(x).eq_ignore_ascii_case(&y))
 }
 
 /// The phone layout a legacy layout's visual carries (see the module documentation).
@@ -562,7 +570,7 @@ const FULL_HEIGHT: (f64, f64) = (120.0, 480.0);
 const HALF_HEIGHT: (f64, f64) = (60.0, 240.0);
 /// The space between an auto-created layout's rows and between the two visuals of a row: Power
 /// BI Desktop 2.160.1151.0's Auto-create leaves 8 points (black-box observation, 2026-12-01;
-/// docs/desktop.md "Mobile layout").
+/// docs/dev/desktop.md "Mobile layout").
 const AUTO_GAP: f64 = 8.0;
 /// Most grid steps a pasted visual moves on the phone canvas while its copied place is taken.
 const MAX_OFFSET_STEPS: usize = 50;
@@ -582,7 +590,7 @@ fn ratio_height(w: f64, h: f64, width: f64, limits: (f64, f64)) -> f64 {
 /// A visual's name and phone rectangle (x, y, width, height).
 type Placed = (String, (f64, f64, f64, f64));
 
-/// BIcraft's Auto-create rule (docs/desktop.md "Mobile layout"): the visuals in the desktop
+/// BIcraft's Auto-create rule (docs/dev/desktop.md "Mobile layout"): the visuals in the desktop
 /// layout's reading order (top to bottom, then left to right), stacked from the phone canvas's
 /// top with [`AUTO_GAP`] between rows. Each takes the phone's full width with its desktop ratio
 /// kept within [`FULL_HEIGHT`]; two cards or slicers next in that order share a row, half its

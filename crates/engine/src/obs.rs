@@ -1,6 +1,6 @@
 //! Process-wide gauges of the engine's background work, read by `bicraft-cli serve`'s `/metrics`
-//! (docs/kubernetes.md, "Observability"): the spill files of backups moved out of memory under a
-//! budget (`docs/beyond-ram.md`), the background aggregation builds, and the secured states kept
+//! (docs/server/kubernetes.md, "Observability"): the spill files of backups moved out of memory under a
+//! budget (`docs/dev/beyond-ram.md`), the background aggregation builds, and the secured states kept
 //! for model roles and View as (`preview_rls.rs`). Plain atomics, updated where the work starts
 //! and ends; reading them takes no lock and never touches a session.
 
