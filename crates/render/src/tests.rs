@@ -1223,6 +1223,103 @@ fn month_labels_are_whole_at_desktops_chart_size() {
     );
 }
 
+/// The month names of a phone's chart (`fewer_labels`) lie flat, one in two or three, whole and inside the
+/// visual; without room for one in three they are turned as ever, and no other chart changes.
+#[test]
+fn a_phones_month_names_lie_flat_fewer_of_them() {
+    let names = [
+        "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc.",
+    ];
+    let written = |ty: &str, w: f64, fewer: bool| -> Vec<canvas::TextRun> {
+        let rows: Vec<Value> = names
+            .iter()
+            .enumerate()
+            .map(|(i, m)| json!([m, 100 + 7 * i]))
+            .collect();
+        let chart = json!([{"name": "c", "type": ty, "x": 0, "y": 0, "width": w, "height": 240,
+            "format": {"x_axis": {"font_size": 10, "category_width": 8, "fewer_labels": fewer},
+                       "y_axis": {"show": false}},
+            "data": data(json!([{"name": "Mois", "role": "Category", "kind": "column", "data_type": "string"},
+                                {"name": "Spend", "role": "Y", "kind": "measure"}]), json!(rows))}]);
+        texts(&months_page("fr-FR", chart))
+            .into_iter()
+            .filter(|r| names.contains(&r.text.as_str()))
+            .collect()
+    };
+    for ty in ["lineChart", "columnChart", "areaChart"] {
+        for (w, most) in [(300.0, 6), (200.0, 4)] {
+            assert!(written(ty, w, false).iter().any(|r| r.rotate != 0.0), "{ty} {w}");
+            let all = written(ty, w, true);
+            assert!(
+                (3..=most).contains(&all.len()) && all.iter().all(|r| r.rotate == 0.0),
+                "{ty} {w}: {:?}",
+                all.iter().map(|r| (&r.text, r.rotate)).collect::<Vec<_>>()
+            );
+            assert!(
+                all.windows(2).all(|p| p[0].x + p[0].w < p[1].x),
+                "{ty} {w}: they touch"
+            );
+            assert!(
+                all.iter().all(|r| r.x >= 0.0 && f64::from(r.x + r.w) <= w),
+                "{ty} {w}: cut"
+            );
+        }
+        assert!(
+            written(ty, 110.0, true).iter().any(|r| r.rotate != 0.0),
+            "{ty}: no room"
+        );
+    }
+}
+
+/// The figure of a card, of a new card and of a text box is said as the page writes it.
+#[test]
+fn a_figure_is_said_as_it_is_drawn() {
+    let measure = |x: f64| {
+        data(
+            json!([{"name": "Spend", "role": "Values", "kind": "measure"}]),
+            json!([[x]]),
+        )
+    };
+    for (ty, format) in [
+        ("card", json!({})),
+        ("card", json!({"labels": {"display_units": 1000, "precision": 1}})),
+        ("cardVisual", json!({})),
+        (
+            "cardVisual",
+            json!({"card": {"value": {"display_units": 1_000_000, "precision": 2}}}),
+        ),
+    ] {
+        let v = json!({"name": "c", "type": ty, "x": 0, "y": 0, "width": 300, "height": 150,
+                       "format": format, "data": measure(2_304_512.0)});
+        let page = months_page("fr-FR", json!([v]));
+        let said = words::figure(&page, &v, &FontBook::bundled_only(), None).unwrap();
+        assert!(
+            texts(&page).iter().any(|r| r.text == said),
+            "{ty} {format}: {said}"
+        );
+    }
+    let v = json!({"name": "t", "type": "textbox", "x": 0, "y": 0, "width": 300, "height": 150,
+                   "text": {"paragraphs": [{"runs": [{"text": "x", "value": 0.4125, "format": "0.0%"}]}]}});
+    let said = words::figure(
+        &months_page("fr-FR", json!([v])),
+        &v,
+        &FontBook::bundled_only(),
+        None,
+    );
+    assert!(said.is_some_and(|t| t.starts_with("41,") && t.ends_with('%')));
+    // a visual that is not computed says no figure
+    let v = json!({"name": "c", "type": "card", "data": null});
+    assert_eq!(
+        words::figure(
+            &months_page("fr-FR", json!([v])),
+            &v,
+            &FontBook::bundled_only(),
+            None
+        ),
+        None
+    );
+}
+
 #[test]
 fn date_axis_labels_thin_out_and_scrolled_labels_turn_upright() {
     // rtri: 12 months whose labels fit their month but not with Desktop's gap between labels:
@@ -5635,6 +5732,85 @@ fn a_gauges_maximum_beside_its_end_stays_whole() {
     let runs = texts(&s);
     let max = runs.iter().find(|r| r.text == "100.0%").unwrap();
     assert!(max.x + max.w <= 460.0 && !max.clipped, "{max:?}");
+}
+
+/// The arc of a gauge takes the fill the report gives it, and the theme's first colour without one.
+#[test]
+fn a_gauges_arc_takes_its_own_fill() {
+    let drawn = |format: Value| {
+        let s = snap(
+            json!([{"name": "g", "type": "gauge", "x": 0, "y": 0, "width": 460, "height": 250,
+            "format": format,
+            "data": data(json!([{"name": "Margin %", "role": "Y", "kind": "measure", "format_string": "0%"}]),
+                         json!([[0.5]]))}]),
+        );
+        let pm = tiny_skia::Pixmap::decode_png(&render(&s).png).unwrap();
+        let own = |p: &&tiny_skia::PremultipliedColorU8| [p.red(), p.green(), p.blue()] == [0xC0, 0x10, 0x70];
+        pm.pixels().iter().filter(own).count()
+    };
+    assert_eq!(drawn(json!({})), 0);
+    assert!(drawn(json!({"gauge": {"fill_color": "#C01070"}})) > 5_000);
+}
+
+/// A waterfall's steps take the colours the report gives them, each its own.
+#[test]
+fn a_waterfalls_steps_take_their_own_colours() {
+    let s = snap(
+        json!([{"name": "w", "type": "waterfallChart", "x": 0, "y": 0, "width": 460, "height": 300,
+        "format": {"waterfall": {"increase_color": "#C01070", "decrease_color": "#10A0C0", "total_color": "#705010"}},
+        "data": data(json!([{"name": "Line", "role": "Category", "kind": "column"},
+                            {"name": "Amount", "role": "Y", "kind": "measure"}]),
+                     json!([["Sales", 90.0], ["Costs", -40.0]]))}]),
+    );
+    let pm = tiny_skia::Pixmap::decode_png(&render(&s).png).unwrap();
+    for own in [[0xC0, 0x10, 0x70], [0x10, 0xA0, 0xC0], [0x70, 0x50, 0x10]] {
+        let drawn = |p: &&tiny_skia::PremultipliedColorU8| [p.red(), p.green(), p.blue()] == own;
+        assert!(pm.pixels().iter().filter(drawn).count() > 1_000, "{own:x?}");
+    }
+}
+
+/// A scatter chart's scales take the colour of the axes, as every other chart's.
+#[test]
+fn a_scatters_scales_take_the_colour_of_the_axes() {
+    let s = snap(
+        json!([{"name": "s", "type": "scatterChart", "x": 0, "y": 0, "width": 460, "height": 300,
+        "format": {"x_axis": {"labels_color": "#C01070"}, "y_axis": {"labels_color": "#10A0C0"}},
+        "data": data(json!([{"name": "Shop", "role": "Category", "kind": "column"},
+                            {"name": "Days", "role": "X", "kind": "measure"},
+                            {"name": "Rate", "role": "Y", "kind": "measure"}]),
+                     json!([["Lyon", 1.0, 20.0], ["Oslo", 3.0, 40.0], ["Riga", 5.0, 30.0]]))}]),
+    );
+    let runs = texts(&s);
+    for own in [canvas::Rgb(0xC0, 0x10, 0x70), canvas::Rgb(0x10, 0xA0, 0xC0)] {
+        let scale = runs.iter().filter(|r| r.color == own);
+        assert!(scale.count() >= 2, "{own:?}: {runs:?}");
+    }
+}
+
+/// The points of a map take the colour the report gives them, those of a legend each their own.
+#[test]
+fn a_maps_points_take_their_own_colours() {
+    let map = |cols: Value, rows: Value, colors: Value| {
+        let s = snap(
+            json!([{"name": "m", "type": "map", "x": 0, "y": 0, "width": 460, "height": 300,
+            "format": {"series_colors": colors}, "data": data(cols, rows)}]),
+        );
+        tiny_skia::Pixmap::decode_png(&render(&s).png).unwrap()
+    };
+    // a point is drawn at 85 % over the map: its colour is the strongest there
+    let reddest = |pm: &tiny_skia::Pixmap| {
+        let p = pm.pixels().iter();
+        p.map(|p| i32::from(p.red()) - i32::from(p.green()))
+            .max()
+            .unwrap()
+    };
+    let place = json!([{"name": "City", "role": "Category", "kind": "column"},
+                       {"name": "Lat", "role": "Y", "kind": "measure"},
+                       {"name": "Lon", "role": "X", "kind": "measure"}]);
+    let rows = json!([["Lyon", 45.76, 4.84], ["Oslo", 59.9, 10.7]]);
+    let plain = map(place.clone(), rows.clone(), json!([]));
+    let own = map(place, rows, json!([{"color": "#D01010"}]));
+    assert!(reddest(&own) > reddest(&plain) + 60);
 }
 
 /// What Power BI Desktop 2.161.732.0 drew of the render test report's layout under the Fluent 2

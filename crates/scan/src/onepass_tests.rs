@@ -38,6 +38,12 @@ fn a_pass_gives_what_the_rows_add_up_to_one_by_one() {
     let real = |c: u32| (!c.is_multiple_of(7)).then(|| f64::from(c) * 0.3 - 40.0);
     let of_codes: Vec<Option<f64>> = (0..700).map(real).collect();
     let coded = RealValues::of_codes(RealValues::grid(&of_codes, n).unwrap(), &of_codes);
+    // (amounts, by code and by row in parts of a number)
+    let amount = |c: u32| (!c.is_multiple_of(5)).then(|| (f64::from(c) * 37.0 - 9_000.0) / 100.0);
+    let amounts: Vec<Option<f64>> = (0..700).map(amount).collect();
+    let by_amount = RealValues::of_codes(RealValues::grid(&amounts, n).unwrap(), &amounts);
+    let in_parts = RealValues::beside(by_amount.grid_of(), &amounts, Col::Plain(&b), 4).unwrap();
+    assert_eq!(in_parts.bytes(), n * 4);
     let made = |from: usize, out: &mut [f64]| out.copy_from_slice(&rows[from..from + out.len()]);
     for (card, threads, above) in [(3u32, 1, 4), (3, 4, 46), (200, 1, 46), (5_000, 4, 4), (3, 1, 49)] {
         crate::set_threads(Some(threads));
@@ -82,10 +88,20 @@ fn a_pass_gives_what_the_rows_add_up_to_one_by_one() {
                     Added::on_grid(Col::Plain(&b), &coded, true).unwrap(),
                 ])
                 .chain(fills.iter().zip(ends).map(|(f, ends)| Added::MadeWhole(f, ends)))
+                .chain([
+                    Added::on_grid(Col::Plain(&b), &by_amount, true).unwrap(),
+                    Added::on_grid(Col::Plain(&b), &in_parts, true).unwrap(),
+                ])
                 .collect(),
             sums_alone: false,
         };
         let made = pass.run().unwrap();
+        for cell in &made {
+            let [.., by_code, by_row] = cell.totals.as_slice() else {
+                panic!("no totals")
+            };
+            assert_eq!(told(by_code), told(by_row));
+        }
         // (sums alone: the same ones, of as many numbers, their size and ends no less than theirs)
         pass.sums_alone = true;
         let sums = pass.run().unwrap();

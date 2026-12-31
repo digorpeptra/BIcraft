@@ -21,6 +21,7 @@ other.
 | `pbix_parts` | pbix | the same on a package built from the parts (skips the ZIP CRC check, so mutations reach the parts) | documents |
 | `pbiviz_read` | pbix | `pbiviz::read_pbiviz` (a custom visual package, `visual.import_custom`); a package that reads keeps only `package.json` and `resources/…` | ZIP bytes |
 | `import_readers` | engine | `readers::read_bytes` (`file.open` of `.vpax`, `.pbids`, M text, `.pqt`, CDM `model.json`, a Dataflow's `queryMetadata.json` with its `mashup.pq`, a CDM manifest with its schema documents, M11.36); what reads round-trips through TMSL | three frames: the reader, the file, the M or schema document |
+| `macro_files` | engine | `macro.check` then `macro.run` of a damaged macro file on a small report (`testsupport/macro_files.rs`): a check changes nothing, a refused run neither, one Undo takes a run back whole | the file |
 | `redact_files` | engine | `file.redact` on a damaged `model.bim`, template (`Settings`, `DataMashup` or page) or TMDL project, as a dry run then written (`testsupport/redact_files.rs`): no planted secret in an answer, the dry run's places are the run's | two frames: which piece, its bytes |
 | `kept_files` | engine | `fuzz::kept_files`: the files of this user's cache folder, as they are and with the checksum they should have: report-derived aggregations, the columns of a kept table, the record of a file checked before, what a report last showed (put back in a report, `testsupport/kept_report.rs`). What reads is written and read again. The sources a kept table names are left out: their paths would be read | which file (first byte modulo 4), then its bytes |
 | `xpress9_decompress` | xpress9 | `decompress` (output capped at 4 MiB) | u32 LE expected length, then the stream |
@@ -155,7 +156,7 @@ beside a fixed piece of work, which says how much slower the machine is just the
 | mcp | mcp_handle (+ filter check), http_request | 2 000 + 20 000 | 4–9 s (http_request: not timed on Windows) |
 | lsp | lsp_session | 2 000 | 12 s (debug build, other builds loading the machine, 2026-12-21) |
 | pbix | pbix_package, pbix_parts, pbiviz_read, data_mashup (smoke only) | 3 000 + 3 000 + 3 000 + 3 000 | 3 s (pbiviz_read: 0.05 s; data_mashup: not timed) |
-| engine | import_readers, zip_extract, redact_files (smoke only: `file.redact` on a damaged model.bim, settings part and `DataMashup`) | 3 000 + 3 000 + 1 500 + 2 400 | 0.3 s (zip_extract, redact_files: not timed on Windows; redact_files 7 s on Linux) |
+| engine | import_readers, zip_extract, macro_files (1 500), redact_files (smoke only: `file.redact` on a damaged model.bim, settings part and `DataMashup`) | 3 000 + 3 000 + 1 500 + 2 400 | 0.3 s (zip_extract, redact_files: not timed on Windows; redact_files 7 s on Linux) |
 | sqlserver | tds_tokens, fabric_answers (smoke only: the Fabric REST API's listing pages, workspaces, items and error bodies, 2026-12-15), synapse_answers (smoke only: Azure Resource Manager's listing pages, subscriptions, Synapse workspaces, SQL pools and error bodies, 2026-12-17) | 20 000 + 20 000 + 20 000 | 0.1 s + not timed |
 | postgres | pg_messages | 20 000 | 1.8 s |
 | mysql | mysql_packets | 20 000 | 0.2 s |

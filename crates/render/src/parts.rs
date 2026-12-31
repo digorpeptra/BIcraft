@@ -773,7 +773,8 @@ pub fn gauge_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
     if ang(value) > pi + 1e-3
         && let Some(p) = annulus(cx, cy, inner, r, pi, ang(value))
     {
-        cv.fill_path(&p, ctx.color(0), 1.0);
+        let fill = Rgb::from_value(get(g, "fill_color")).unwrap_or(ctx.color(0));
+        cv.fill_path(&p, fill, 1.0);
     }
     let lcolor = Rgb::from_value(get(lab, "color")).unwrap_or(ctx.muted);
     // the target label's box: an end's label under it is left out

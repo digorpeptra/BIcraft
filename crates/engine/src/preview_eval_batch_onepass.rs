@@ -36,6 +36,8 @@ const SAMPLE: Seam = seam("batch::onepass::SAMPLE", 1 << 10, 8);
 thread_local! {
     /// Passes made since they were counted.
     pub(in super::super) static PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Conditions told of all the values that are no blanks at once.
+    pub(in super::super) static OF_BLANKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Nothing is read so.
     pub(in super::super) static OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -208,6 +210,47 @@ impl Told {
     }
 }
 
+/// A condition on whether a column has a value.
+struct OfBlanks {
+    data: Arc<ColData>,
+    /// The codes of its blanks.
+    blanks: Vec<usize>,
+    /// Whether it holds of a blank, and of any other value.
+    blank: bool,
+    other: bool,
+}
+
+impl OfBlanks {
+    /// Whether it holds of every row.
+    fn of_all(&self) -> bool {
+        self.other && (self.blank || self.data.codes.known_blank() == Some(false))
+    }
+
+    /// Whether it holds of the value that has the code `k`.
+    fn of(&self, k: usize) -> bool {
+        match self.blanks.binary_search(&k) {
+            Ok(_) => self.blank,
+            Err(_) => self.other,
+        }
+    }
+
+    /// What tells it of a row, by numbers: those of a part of its column that `told` reads already, fewer than its codes.
+    fn by(&self, told: &[Told]) -> (By, Vec<bool>) {
+        for by in told.iter().filter_map(|t| t.data.as_ref()) {
+            if let Some(of) = by.part_of(&self.data) {
+                return (by.clone(), of.iter().map(|k| self.of(*k as usize)).collect());
+            }
+        }
+        let mut all = vec![self.other; self.data.values.len()];
+        for k in &self.blanks {
+            if let Some(slot) = all.get_mut(*k) {
+                *slot = self.blank;
+            }
+        }
+        (By::Column(Arc::clone(&self.data)), all)
+    }
+}
+
 /// How numbers are held while they are added, and what they are.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -331,6 +374,18 @@ impl<'t> Under<'t> {
             }
         }
         (i < self.cols.len()).then_some(Origin::Own(i))
+    }
+
+    /// The expression that makes `x`, when that is a column made of the rows that the layer `k` reads; else itself.
+    fn made_by(&self, x: &'t X, k: usize) -> &'t X {
+        let (mut x, mut k) = (x, k);
+        while let X::Row(r, i) = x
+            && *r == self.own(k)
+            && let Some(Origin::Made(j, made)) = self.origin(k, *i)
+        {
+            (x, k) = (made, j);
+        }
+        x
     }
 
     /// Gives the last layer the rows `own`.
@@ -640,6 +695,13 @@ impl Run<'_, '_, '_> {
         let Some(d) = depth.checked_sub(1) else {
             return false;
         };
+        // (a column made is the expression that makes it)
+        if let X::Row(r, i) = x
+            && *r == u.own(k)
+            && let Some(Origin::Made(j, x)) = u.origin(k, *i)
+        {
+            return self.parts(u, (x, j), &[], out, d);
+        }
         let mut reads = Reads::default();
         if !self.read_by(u, x, k, locals, &mut reads, d) {
             return false;
@@ -657,11 +719,8 @@ impl Run<'_, '_, '_> {
             }
             _ => {}
         }
-        if let X::Row(_, i) = x {
-            return match u.origin(k, *i) {
-                Some(Origin::Made(j, x)) => self.parts(u, (x, j), &[], out, d),
-                _ => false,
-            };
+        if matches!(x, X::Row(..)) {
+            return false;
         }
         let mut locals = locals.to_vec();
         if let X::Let(bs, _) = x {
@@ -789,6 +848,22 @@ impl Run<'_, '_, '_> {
         self.computed_at(u, x, one.layer, &f, &Rest::Codes(one.of, of), MAX_DEPTH)
     }
 
+    /// Whether a sample of the `len` values of the column `one` reads says that it has few itself; `most`: else, whether it
+    /// may have as many as that.
+    fn few_values_of(&mut self, u: &Under<'_>, one: &One<'_>, len: usize, most: Option<usize>) -> Out<bool> {
+        let Some(made) = self.by_value_of(u, one, Some(sampled(len)))? else {
+            return Ok(false);
+        };
+        let size = SAMPLE.get();
+        let few = |of: &Codes| {
+            let other = of.iter().collect::<HashSet<_>>().len();
+            // (of `d` different values, many beside it, a sample of `s` has about `s² / 2d` met before)
+            let again = size.saturating_sub(other).saturating_mul(2);
+            other <= size / 2 || most.is_some_and(|m| again.saturating_mul(m) >= size.saturating_mul(size))
+        };
+        Ok(apart(&made, size).is_none_or(|(of, _)| few(&of)))
+    }
+
     /// What tells the cells apart by the column `read`: the parts of the expressions that read it, when that column has
     /// too many values itself. `None`: they have too many as well.
     fn told_by_parts(
@@ -809,19 +884,18 @@ impl Run<'_, '_, '_> {
             all.push((Digits::Same, len));
         }
         for one in parts {
+            let many = len > SAMPLE.get().saturating_mul(4);
+            // (a million texts nearly all different are not numbered to say that they are too many)
+            if many && !self.few_values_of(u, one, len, Some(most))? {
+                return Ok(None);
+            }
             if let Some(made) = self.classes_of(u, one)? {
                 let card = made.card;
                 all.push((Digits::Classes(made), card));
                 continue;
             }
-            if len > SAMPLE.get().saturating_mul(4) {
-                let Some(made) = self.by_value_of(u, one, Some(sampled(len)))? else {
-                    return Ok(None);
-                };
-                let few = |of: &Codes| of.iter().collect::<HashSet<_>>().len() <= SAMPLE.get() / 2;
-                if apart(&made, SAMPLE.get()).is_some_and(|(of, _)| !few(&of)) {
-                    return Ok(None);
-                }
+            if many && !self.few_values_of(u, one, len, None)? {
+                return Ok(None);
             }
             let Some(made) = self.by_value_of(u, one, None)? else {
                 return Ok(None);
@@ -877,6 +951,39 @@ impl Run<'_, '_, '_> {
             card,
             fails: false,
             test: false,
+        }))
+    }
+
+    /// Whether `one`, a condition that reads only whether its column has a value, holds of a blank and of any other value;
+    /// `None`: it reads more, or is an error of either.
+    fn of_blanks_alone(&mut self, u: &Under<'_>, one: &One<'_>) -> Out<Option<OfBlanks>> {
+        let Read::Own(c) = one.of else {
+            return Ok(None);
+        };
+        if !parts::reads_blanks_alone(u, one) {
+            return Ok(None);
+        }
+        let data = self.eng.col_values(c)?;
+        let blanks = data.blank_codes();
+        let mut others = (0..data.values.len()).filter(|k| blanks.binary_search(k).is_err());
+        let Some(other) = others.next() else {
+            return Ok(None);
+        };
+        let made = self.by_value_of(u, one, Some(vec![0, row_number(other)]))?;
+        let holds = |c: &Column, i: usize| truth(&c.get(i)).ok();
+        let Some((blank, other)) = made
+            .filter(|c| !c.fails())
+            .and_then(|c| holds(&c, 0).zip(holds(&c, 1)))
+        else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        OF_BLANKS.with(|n| n.set(n.get().saturating_add(1)));
+        Ok(Some(OfBlanks {
+            data,
+            blanks,
+            blank,
+            other,
         }))
     }
 
@@ -1341,13 +1448,16 @@ impl Run<'_, '_, '_> {
             let by_value = match self.parts(&u, (x, *k), &[], &mut own, MAX_DEPTH) {
                 false => None,
                 true => match own.as_slice() {
-                    [one] if one.x.is_some_and(|o| std::ptr::eq(o, *x)) => Some(*one),
+                    [one] if one.x.is_some_and(|o| std::ptr::eq(o, u.made_by(x, *k))) => Some(*one),
                     _ => None,
                 },
             };
             let holds = |c: &Column, len: usize| -> Option<Vec<bool>> {
                 if c.fails() {
                     return None;
+                }
+                if let Data::Flags(all) = &c.data {
+                    return all.get(..len).map(<[bool]>::to_vec);
                 }
                 let all = collected(len, |i| truth(&c.get(i)).ok());
                 all.into_iter().collect()
@@ -1365,6 +1475,17 @@ impl Run<'_, '_, '_> {
                 }
                 continue;
             };
+            // (whether there is a value: known for all of them at once)
+            if let Some(blanks) = self.of_blanks_alone(&u, &one)? {
+                if !blanks.of_all() {
+                    let (data, own) = blanks.by(&told);
+                    match u.rows_of_table(*k) {
+                        true => kept.push((data, own)),
+                        false => told.push(Told::test(Some(data), &own)),
+                    }
+                }
+                continue;
+            }
             let part = match self.parted(&u, &one, n)? {
                 None => None,
                 Some(part) => {
@@ -2074,6 +2195,8 @@ fn value((of, whole): (&str, bool), t: &Total, kind: Kind) -> Result<V, Wrong> {
     })
 }
 
+#[path = "preview_eval_batch_defined.rs"]
+pub(in super::super) mod defined;
 #[path = "preview_eval_batch_parts.rs"]
 pub(super) mod parts;
 

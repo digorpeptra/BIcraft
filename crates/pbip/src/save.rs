@@ -57,13 +57,18 @@ pub fn finish_interrupted_save(path: &Path) -> Result<Option<Recovered>, Error> 
     changes::recover(&root, &allowed).map_err(|e| Error::Interrupted(root, e))
 }
 
-/// Writes what `save` holds into the project. `check` runs when everything is written next to the
+/// Writes what `save` holds into the project, which is held from the moment its files are listed: no other
+/// BIcraft process changes them before they are replaced. `check` runs when everything is written next to the
 /// project and nothing has changed yet, with the changes to come: an error there stops the save.
 pub fn save(
     project: &Project,
     save: &Save<'_>,
     check: &mut dyn FnMut(&[Planned]) -> Result<(), String>,
 ) -> Result<(), Error> {
+    write(&project.root, || plan(project, save), check)
+}
+
+fn plan(project: &Project, save: &Save<'_>) -> Result<Changes, Error> {
     let mut c = Changes::new();
     if let Some(m) = save.model {
         crate::create::plan_model(project, m, &mut c)?;
@@ -96,7 +101,7 @@ pub fn save(
     if let Some(q) = save.tmdl_scripts {
         crate::dax_queries::plan_tmdl_scripts(project, q, &mut c)?;
     }
-    write(&project.root, c, check)
+    Ok(c)
 }
 
 /// Writes the files of `c` over those of the project in `root` (a merge), as [`save`] does.
@@ -105,7 +110,7 @@ pub fn replace_files(
     c: Changes,
     check: &mut dyn FnMut(&[Planned]) -> Result<(), String>,
 ) -> Result<(), Error> {
-    write(root, c, check)
+    write(root, || Ok(c), check)
 }
 
 /// Makes a project out of its files in `root`, where nothing has their names: all of them or none.
@@ -150,16 +155,17 @@ pub fn create_files<'f>(
 
 /// [`write()`] with nothing to check.
 pub(crate) fn write_all(project: &Project, c: Changes) -> Result<(), Error> {
-    write(&project.root, c, &mut |_| Ok(()))
+    write(&project.root, || Ok(c), &mut |_| Ok(()))
 }
 
+/// Makes the changes `plan` lists, once `root` is held.
 fn write(
     root: &Path,
-    c: Changes,
+    plan: impl FnOnce() -> Result<Changes, Error>,
     check: &mut dyn FnMut(&[Planned]) -> Result<(), String>,
 ) -> Result<(), Error> {
     if Commit::is_new(root) {
-        return c.apply_new().map_err(Error::Write);
+        return plan()?.apply_new().map_err(Error::Write);
     }
     // an item that is a link, or a project folder that takes no new file: each file whole
     let alone = |c: Changes, check: &mut dyn FnMut(&[Planned]) -> Result<(), String>| {
@@ -168,13 +174,23 @@ fn write(
             .and_then(|()| c.apply_each())
             .map_err(Error::Write)
     };
-    if !changes::can_commit(root, &c) {
-        return alone(c, check);
-    }
-    match Commit::begin(root, &allowed) {
-        Ok(commit) => commit.finish(c, &[], check).map_err(Error::Write),
-        Err(CommitError::Io(_, e)) if e.kind() == std::io::ErrorKind::PermissionDenied => alone(c, check),
-        Err(e) => Err(Error::Write(e)),
+    let commit = Commit::begin(root, &allowed);
+    let planned = plan().map(|c| (changes::can_commit(root, &c), c));
+    match (commit, planned) {
+        (Ok(commit), Ok((true, c))) => commit.finish(c, &[], check).map_err(Error::Write),
+        (commit, planned) => {
+            // (let go before each file is held in its turn)
+            let refused = commit.map(Commit::abandon).err();
+            match (refused, planned?) {
+                (Some(CommitError::Io(_, e)), (true, c))
+                    if e.kind() == std::io::ErrorKind::PermissionDenied =>
+                {
+                    alone(c, check)
+                }
+                (Some(e), (true, _)) => Err(Error::Write(e)),
+                (_, (_, c)) => alone(c, check),
+            }
+        }
     }
 }
 

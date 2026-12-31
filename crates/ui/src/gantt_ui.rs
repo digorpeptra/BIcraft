@@ -452,6 +452,9 @@ pub fn controls(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
         if ui.rect_contains_pointer(body) {
             let (dz, d) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta()));
             if (dz - 1.0).abs() > 1e-4 {
+                if ui.input(|i| i.multi_touch().is_some()) {
+                    crate::phone::take(app);
+                }
                 v = zoomed(v, dz);
             }
             if a.vbar && d.y != 0.0 {

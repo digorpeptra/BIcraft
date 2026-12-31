@@ -106,6 +106,8 @@ pub fn start() {
             // page (`--control`) keeps the whole app, whose views and forms it may ask for
             app.chrome = Chrome::Viewer;
         }
+        // `?play=20s`: the pages turn by themselves once the report is there
+        app.play.asked = bicraft_ui::play::from_query(&search);
         // the UI control channel, when the server relays one (`bicraft-cli view --control`)
         let control = Relay::start(&mut app, &pathname);
         app.open_server(Server {
@@ -173,6 +175,9 @@ pub fn start() {
                     if let Some(c) = &control {
                         *c.ctx.borrow_mut() = Some(cc.egui_ctx.clone());
                     }
+                    if let Some(w) = web_sys::window() {
+                        follow_back(&w, cc.egui_ctx.clone());
+                    }
                     let words = Words::start(cc.egui_ctx.clone());
                     cc.egui_ctx.add_plugin(bicraft_ui::spoken::Speaker::default());
                     cc.egui_ctx.add_plugin(WindowWords::default());
@@ -203,6 +208,38 @@ thread_local! {
     static FINDS: Cell<bool> = const { Cell::new(false) };
     /// The keyboard's focus left the page since the last frame.
     static LEFT: Cell<bool> = const { Cell::new(false) };
+    /// The browser holds a step back that closes what is open ([`hold_back`]).
+    static HELD_BACK: Cell<bool> = const { Cell::new(false) };
+    /// The browser went back over it since the last frame.
+    static BACK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Puts a step in the browser's history that its back button takes in place of leaving the page, or takes
+/// it off again.
+fn hold_back(on: bool) {
+    let Some(history) = web_sys::window().and_then(|w| w.history().ok()) else {
+        return;
+    };
+    if HELD_BACK.with(|h| h.replace(on)) == on {
+        return;
+    }
+    let _ = if on {
+        history.push_state_with_url(&JsValue::NULL, "", None)
+    } else {
+        history.back()
+    };
+}
+
+/// Follows the browser's back button, for [`hold_back`].
+fn follow_back(window: &web_sys::Window, ctx: egui::Context) {
+    let on_back = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
+        if HELD_BACK.with(|h| h.replace(false)) {
+            BACK.with(|b| b.set(true));
+            ctx.request_repaint();
+        }
+    });
+    let _ = window.add_event_listener_with_callback("popstate", on_back.as_ref().unchecked_ref());
+    on_back.forget();
 }
 
 struct Runner(App, Option<Rc<Relay>>, Follower, Rc<Words>);
@@ -939,6 +976,26 @@ fn shell() -> Shell {
         }
     }));
     s.prefs = Some(Box::new(LocalStore));
+    s.full_screen = Some(bicraft_ui::play::FullScreen {
+        set: Box::new(|on| {
+            let _ = set_full_screen(on);
+        }),
+        on: Box::new(is_full_screen),
+    });
+    s.keep_awake = Some(Awake::service());
+    // a finger is what the screen is pointed at with first (a phone, a tablet)
+    s.touch = web_sys::window()
+        .and_then(|w| w.match_media("(pointer: coarse)").ok().flatten())
+        .is_some_and(|q| q.matches());
+    let still =
+        web_sys::window().and_then(|w| w.match_media("(prefers-reduced-motion: reduce)").ok().flatten());
+    s.less_motion = Some(Box::new(move || {
+        still.as_ref().is_some_and(web_sys::MediaQueryList::matches)
+    }));
+    s.back = Some(bicraft_ui::phone_visual::Back {
+        hold: Box::new(hold_back),
+        pressed: Box::new(|| BACK.with(|b| b.replace(false))),
+    });
     // the system's high contrast (Windows contrast themes force colours; others ask for more)
     let queries: Vec<web_sys::MediaQueryList> = web_sys::window()
         .map(|w| {
@@ -1035,6 +1092,115 @@ fn shell() -> Shell {
         });
     }));
     s
+}
+
+/// `object[key]`, when it is there.
+fn member(object: &JsValue, key: &str) -> Option<JsValue> {
+    js_sys::Reflect::get(object, &JsValue::from_str(key))
+        .ok()
+        .filter(|v| !v.is_null() && !v.is_undefined())
+}
+
+/// Calls the method `name` of `object`: the promise it gives, its refusal taken in.
+fn call(object: &JsValue, name: &str, arg: Option<&str>) -> Option<js_sys::Promise> {
+    let f: js_sys::Function = member(object, name)?.dyn_into().ok()?;
+    let r = match arg {
+        Some(a) => f.call1(object, &JsValue::from_str(a)),
+        None => f.call0(object),
+    };
+    r.ok()?.dyn_into().ok()
+}
+
+fn is_full_screen() -> bool {
+    let document = web_sys::window().and_then(|w| w.document());
+    document.is_some_and(|d| member(&d, "fullscreenElement").is_some())
+}
+
+/// The page full screen, or no longer (the Fullscreen API). A browser grants it just after a click or a key
+/// only: a loop asked by the address stays in the window it was opened in.
+fn set_full_screen(on: bool) -> Option<()> {
+    let window = web_sys::window()?;
+    let document = window.document()?;
+    let asked = if on {
+        let activation = member(&window.navigator(), "userActivation");
+        if activation.is_some_and(|a| member(&a, "isActive") == Some(JsValue::FALSE)) {
+            return None;
+        }
+        call(&document.document_element()?.into(), "requestFullscreen", None)?
+    } else if is_full_screen() {
+        call(&document, "exitFullscreen", None)?
+    } else {
+        return None;
+    };
+    spawn_local(async move {
+        let _ = JsFuture::from(asked).await;
+    });
+    Some(())
+}
+
+/// The screen kept on (the Screen Wake Lock API, <https://www.w3.org/TR/screen-wake-lock/>), where the browser
+/// has it: on an address in https or of this computer. The browser takes the lock back when the page is hidden:
+/// it is asked again as the page shows.
+#[derive(Default)]
+struct Awake {
+    wanted: Cell<bool>,
+    lock: RefCell<Option<JsValue>>,
+}
+
+impl Awake {
+    fn service() -> bicraft_ui::play::KeepAwake {
+        let awake = Rc::new(Awake::default());
+        if let Some(document) = web_sys::window().and_then(|w| w.document()) {
+            let a = Rc::clone(&awake);
+            let shown = Closure::<dyn FnMut()>::new(move || a.ask());
+            let _ =
+                document.add_event_listener_with_callback("visibilitychange", shown.as_ref().unchecked_ref());
+            shown.forget();
+        }
+        Box::new(move |on| {
+            awake.wanted.set(on);
+            if on {
+                awake.ask();
+            } else if let Some(lock) = awake.lock.take() {
+                Awake::release(&lock);
+            }
+        })
+    }
+
+    fn release(lock: &JsValue) {
+        if let Some(p) = call(lock, "release", None) {
+            spawn_local(async move {
+                let _ = JsFuture::from(p).await;
+            });
+        }
+    }
+
+    fn ask(self: &Rc<Self>) {
+        let held = |l: &JsValue| member(l, "released") == Some(JsValue::FALSE);
+        if !self.wanted.get() || self.lock.borrow().as_ref().is_some_and(held) {
+            return;
+        }
+        let Some(window) = web_sys::window() else { return };
+        let Some(asked) =
+            member(&window.navigator(), "wakeLock").and_then(|w| call(&w, "request", Some("screen")))
+        else {
+            return;
+        };
+        let a = Rc::clone(self);
+        spawn_local(async move {
+            // (refused while the page is hidden, or by a computer short of battery)
+            let Ok(lock) = JsFuture::from(asked).await else {
+                return;
+            };
+            if a.wanted.get() {
+                if let Some(before) = a.lock.replace(Some(lock)) {
+                    Awake::release(&before);
+                }
+            } else {
+                Awake::release(&lock);
+            }
+        });
+    }
 }
 
 /// Asks the page's viewer to open the session's saved file with the default application of its

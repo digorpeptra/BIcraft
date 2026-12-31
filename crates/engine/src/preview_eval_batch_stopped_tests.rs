@@ -4,7 +4,9 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use super::super::same_tests::{Draw, query, session, var, wider, wider_of_rows};
+use bicraft_vertipaq::CellValue;
+
+use super::super::same_tests::{Draw, Few, query, session, var, wider, wider_of_rows};
 use super::super::storage_fuzz::Rng;
 use super::super::storage_tests::evaluate;
 use super::seams_tests::OTHERS;
@@ -72,6 +74,25 @@ fn a_question_stopped_in_a_measure_names_it() {
     assert!(told.iter().all(|e| !e.contains("[Units]")), "{told:?}");
 }
 
+/// The least number of looks after which `q` is not stopped.
+fn looks_of(s: &mut Session, q: &str) -> u64 {
+    let (mut stopped, mut ended) = (0u64, 1u64 << 20);
+    while ended - stopped > 1 {
+        let at = stopped.midpoint(ended);
+        STOP_AT.with(|s| s.set(Some(at)));
+        let (got, _) = by_blocks(s, q);
+        STOP_AT.with(|s| s.set(None));
+        match got {
+            Err(e) if e.contains(STOPPED) => stopped = at,
+            got => {
+                assert!(got.is_ok(), "{got:?}");
+                ended = at;
+            }
+        }
+    }
+    ended
+}
+
 /// G1011: numbering the different values of tens of millions of rows that a query makes went on to its end, whatever the time. What is
 /// between two looks is counted, not timed: one at the least for each few rows of the small tasks of the tests.
 #[test]
@@ -83,22 +104,7 @@ fn values_made_by_the_query_are_numbered_with_looks_between() {
             "EVALUATE ROW(\"x\", SUMX(CROSSJOIN(SELECTCOLUMNS(GENERATESERIES(1, {side}), \"a\", [Value]), \
              GENERATESERIES(1, {side})), {x}))"
         );
-        // (the least number of looks after which it is not stopped)
-        let (mut stopped, mut ended) = (0u64, 1u64 << 20);
-        while ended - stopped > 1 {
-            let at = stopped.midpoint(ended);
-            STOP_AT.with(|s| s.set(Some(at)));
-            let (got, _) = by_blocks(&mut s, &q);
-            STOP_AT.with(|s| s.set(None));
-            match got {
-                Err(e) if e.contains(STOPPED) => stopped = at,
-                got => {
-                    assert!(got.is_ok(), "{got:?}");
-                    ended = at;
-                }
-            }
-        }
-        ended
+        looks_of(&mut s, &q)
     };
     let rows = 300u64 * 300;
     let more = looks(300, "SIN([a] * [Value])").saturating_sub(looks(300, "[a] * [Value]"));
@@ -106,6 +112,32 @@ fn values_made_by_the_query_are_numbered_with_looks_between() {
         more > rows / 64,
         "{more} looks while the values of {rows} rows are numbered"
     );
+}
+
+/// What each of many members reads of those before it went on for seconds past its time over millions of them (G1094): the lists of
+/// values of the cells were put in order and added up without a look.
+#[test]
+fn lists_of_many_cells_are_read_with_looks_between() {
+    let of = |rows: i64| {
+        let mut few = Few::new();
+        for k in 0..rows {
+            few.row(
+                "Sales",
+                &[("Prod", CellValue::Int(k)), ("Qty", CellValue::Int(k % 7))],
+            );
+        }
+        let q = "EVALUATE ROW(\"x\", SUMX(ADDCOLUMNS(VALUES(Sales[Prod]), \"v\", VAR c = Sales[Prod] RETURN \
+                 CALCULATE(SUM(Sales[Qty]), FILTER(ALL(Sales[Prod]), Sales[Prod] >= c - 5 && Sales[Prod] < c))), [v]))";
+        // (with the sizes of a program, for those of the tests look at each member elsewhere, and on one thread, for each looks)
+        let whole = std::sync::Arc::new(bicraft_env::seams::Draw::whole());
+        let mut s = session(&few.0);
+        bicraft_env::seams::with(Some(whole), || bicraft_scan::pool::alone(|| looks_of(&mut s, q)))
+    };
+    let rows = 100_000u64;
+    let more = of(rows as i64).saturating_sub(of(1_000));
+    // (a look for some 8,000 steps of a loop: 35 loops over the members look, 27 where those of the lists do not)
+    println!("{more} looks for {rows} members");
+    assert!(more * 8_192 > 31 * rows, "{more} looks for {rows} members");
 }
 
 /// The look that found a question over: how long after, and where, when that is long.

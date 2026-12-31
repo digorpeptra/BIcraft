@@ -230,6 +230,9 @@ fn valid(id: &str, kind: Kind, name: &str, n: &Names, tmp: &Path) -> Value {
     if (id, name) == ("theme.import", "path") {
         return json!(tmp.join("theme.json").to_string_lossy());
     }
+    if (id, name) == ("identity.import", "path") {
+        return json!(tmp.join("identity.json").to_string_lossy());
+    }
     if (id, name) == ("translations.import", "path") {
         return json!(tmp.join("translations.csv").to_string_lossy());
     }
@@ -481,6 +484,11 @@ fn build_sample(dir: &Path) {
     );
     run(&mut s, "project.new", json!({"dir": dir, "name": "Sample"}));
     run(&mut s, "theme.export", json!({"path": dir.join("theme.json")}));
+    run(
+        &mut s,
+        "identity.export",
+        json!({"name": "Press", "path": dir.join("identity.json")}),
+    );
     // the translation spreadsheet translations.import reads (G150)
     run(
         &mut s,
@@ -550,7 +558,7 @@ fn uses_files(c: &Command) -> bool {
     c.form.iter().any(|p| takes_path(p.kind))
         || !c.server.paths.is_empty()
         || c.enabled.iter().any(works_on_file)
-        || ["file.", "project.", "recovery.", "view.kept"]
+        || ["file.", "project.", "recovery.", "view.kept", "macro."]
             .iter()
             .any(|p| c.id.starts_with(p))
 }

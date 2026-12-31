@@ -546,6 +546,12 @@ fn scalar(r: &mut Draw, depth: u32, vars: &Around) -> String {
     }
 }
 
+/// A measure of any kind.
+pub(super) fn measure(r: &mut Draw) -> String {
+    let depth = 1 + r.below(2) as u32;
+    scalar(r, depth, &Around::default())
+}
+
 pub(super) fn together(r: &mut Draw) -> String {
     let mut vars = Around::default();
     let mut define = String::new();

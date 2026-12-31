@@ -251,3 +251,12 @@ lto = "fat"
 # The interface, a third of the module's code: for size (docs/webui.md, "Size").
 [profile.webui.package.bicraft-ui]
 opt-level = "s"
+# What speaks to the graphics card and translates its shaders, once at the start: a few calls a frame.
+[profile.webui.package.naga]
+opt-level = "s"
+[profile.webui.package.wgpu]
+opt-level = "s"
+[profile.webui.package.wgpu-core]
+opt-level = "s"
+[profile.webui.package.wgpu-hal]
+opt-level = "s"
