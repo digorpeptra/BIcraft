@@ -1,4 +1,4 @@
-// BIcraft's visual runtime (docs/community-visuals.md "Runtime"): the one-row legends of BIcraft's
+// BIcraft's visual runtime (docs/dev/community-visuals.md "Runtime"): the one-row legends of BIcraft's
 // visuals. A row whose entries do not all fit shows them from the one the reader scrolled to, with
 // "+7" for those out of view; on screen a scroll bar under it takes the wheel, the pointer and the
 // keyboard. The layout half (`legendRowOf`, `mirrorLegend`) is the TypeScript twin of

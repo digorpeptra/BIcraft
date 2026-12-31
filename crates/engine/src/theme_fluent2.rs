@@ -4,7 +4,7 @@
 //! Role: create theme (desktop-compatible)
 //!
 //! The values are BIcraft's own measurements of what Power BI Desktop 2.160.1233.0 drew for a
-//! synthetic report naming `Fluent2-CY26SU11` (docs/render.md, "Fluent 2 base theme"), written in
+//! synthetic report naming `Fluent2-CY26SU11` (docs/dev/render.md, "Fluent 2 base theme"), written in
 //! the public report-theme schema's shape so the ordinary theme pipeline applies them; no theme
 //! file is copied. A report that carries the theme file is drawn from the file instead.
 
@@ -25,7 +25,7 @@ fn solid(c: &str) -> Value {
 ///
 /// Its texts and grids take the structural colour classes the report's theme files set
 /// (`classes`: theme key → colour) and the `title` text class's colour, as Microsoft Learn's
-/// "Create custom report themes" ties them (docs/render.md, "Theme colour classes"); the
+/// "Create custom report themes" ties them (docs/dev/render.md, "Theme colour classes"); the
 /// measured colours stand in for the classes no file sets: `foreground` #242424 (titles, table,
 /// card and slicer text), `foregroundNeutralSecondary` #616161 (axis and legend labels,
 /// subtitles), `foregroundNeutralTertiary` (card category labels, the secondary colour when
@@ -42,7 +42,7 @@ pub(crate) fn doc(classes: &Map<String, Value>, title: Option<&str>) -> Value {
         "foreground": text,
         "background": back,
         // the sentiment colours: a met KPI's value and its trend area, a waterfall's increases
-        // and decreases (Desktop 2.161.732.0, docs/render.md "Desktop capture of the render test
+        // and decreases (Desktop 2.161.732.0, docs/dev/render.md "Desktop capture of the render test
         // report")
         "good": "#9FD89F",
         "bad": "#EEACB2",
@@ -77,7 +77,7 @@ pub(crate) fn doc(classes: &Map<String, Value>, title: Option<&str>) -> Value {
                 "total": [{"fontColor": solid(text), "backColor": solid(back), "fontSize": 10.5}],
             }},
             // matrices as tables: a regular 14 px header, rows without banding, and the row
-            // headers' +/- icons (Desktop 2.161.732.0; docs/render.md "Matrices, slicers and
+            // headers' +/- icons (Desktop 2.161.732.0; docs/dev/render.md "Matrices, slicers and
             // dividers")
             "pivotTable": {"*": {
                 "columnHeaders": [{"fontColor": solid(text), "backColor": solid(back), "fontSize": 10.5, "bold": false}],
@@ -100,11 +100,11 @@ pub(crate) fn doc(classes: &Map<String, Value>, title: Option<&str>) -> Value {
                 "items": [{"fontColor": solid(text), "textSize": 12.6}],
             }},
             "lineChart": {"*": {
-                // 3 px at every page zoom (Desktop 2.161.732.0, docs/render.md "Titles, line width,
+                // 3 px at every page zoom (Desktop 2.161.732.0, docs/dev/render.md "Titles, line width,
                 // action buttons and single select")
                 "lineStyles": [{"lineChartType": "smooth", "strokeWidth": 3}],
             }},
-            // the areas' and the combos' lines too (Desktop 2.161.732.0, docs/render.md "Desktop
+            // the areas' and the combos' lines too (Desktop 2.161.732.0, docs/dev/render.md "Desktop
             // capture of the render test report")
             "areaChart": {"*": {
                 "lineStyles": [{"lineChartType": "smooth", "strokeWidth": 3}],
@@ -140,7 +140,7 @@ pub(crate) fn doc(classes: &Map<String, Value>, title: Option<&str>) -> Value {
 fn visual_styles() -> Value {
     json!({
             // columns and bars: a category gap of half the band (Desktop 2.161.732.0 on 3 to 6
-            // categories, docs/render.md "Bar width and category gap"); the bars' width is the
+            // categories, docs/dev/render.md "Bar width and category gap"); the bars' width is the
             // renderer's (`axes::Bands::laid`)
             "clusteredColumnChart": {"*": {"categoryAxis": [{"innerPadding": 50}]}},
             "columnChart": {"*": {"categoryAxis": [{"innerPadding": 50}]}},
@@ -150,13 +150,13 @@ fn visual_styles() -> Value {
             "hundredPercentStackedBarChart": {"*": {"categoryAxis": [{"innerPadding": 50}]}},
             "waterfallChart": {"*": {"categoryAxis": [{"innerPadding": 50}]}},
             // pies and donuts: a legend at the right in 14 px text, labels "value (percent)", the
-            // donut's hole 80 % of its radius (Desktop 2.161.732.0; docs/render.md "Donut total
+            // donut's hole 80 % of its radius (Desktop 2.161.732.0; docs/dev/render.md "Donut total
             // and legends")
             "pieChart": {"*": {
                 "legend": [{"show": true, "position": "Right", "fontSize": 10.5}],
                 "labels": [{"labelStyle": "Data value, percent of total"}],
             }},
-            // treemaps: a legend under the tiles, 14 px (Desktop 2.161.732.0; docs/render.md "KPI
+            // treemaps: a legend under the tiles, 14 px (Desktop 2.161.732.0; docs/dev/render.md "KPI
             // and treemap")
             "treemap": {"*": {
                 "legend": [{"show": true, "fontSize": 10.5}],

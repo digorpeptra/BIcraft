@@ -1,4 +1,4 @@
-//! A report made with the keyboard alone (docs/desktop.md, "Keyboard navigation and screen
+//! A report made with the keyboard alone (docs/dev/desktop.md, "Keyboard navigation and screen
 //! readers"), task by task: open a file, load a CSV file, add a visual and its fields, move, size and
 //! sort it, write its title, a measure, a filter, change page, use the panes, run a command by the
 //! palette, undo, save. Key presses only, never a pointer; after each one the focus is on a control

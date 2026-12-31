@@ -134,7 +134,7 @@ pub(crate) fn render(args: &[String]) -> Result<u8, Failure> {
         .map_err(|e| (USAGE_ERROR, crate::hints::closest_name(&session, &page, e)))?;
     print_json(&v);
     // --fail-on-empty: the JSON and PNGs are still written; the exit code says a visual had
-    // no data (no_rows, blank_values or not_evaluated, `docs/render.md`, "Data states")
+    // no data (no_rows, blank_values or not_evaluated, `docs/dev/render.md`, "Data states")
     let empty: u64 = v["pages"]
         .as_array()
         .map(|ps| {

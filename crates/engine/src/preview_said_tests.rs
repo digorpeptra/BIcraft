@@ -1,5 +1,5 @@
 //! A visual whose answer is a part of what was asked, or in another order, for want of time, rows or
-//! memory says so (docs/drawing-limits.md "What was cut short"): each question that a visual asks beside
+//! memory says so (docs/dev/drawing-limits.md "What was cut short"): each question that a visual asks beside
 //! its rows is refused in its turn, and what the visual then gives is its whole answer, a refusal, or an
 //! answer that says what it lacks.
 
@@ -190,6 +190,8 @@ fn a_visual_whose_questions_are_refused_one_by_one_says_what_it_lacks() {
                     break;
                 }
                 seen += 1;
+                // (no filter is left out for it: the badge of those is not this answer's)
+                assert!(got["filters_ignored"].is_null(), "{} {}: {got}", a.0, a.1);
                 if got["status"] != "ok" || got == whole {
                     continue;
                 }
@@ -335,4 +337,35 @@ fn an_export_says_the_order_it_is_not_in() {
         layout.1 && layout.2.contains("not in the order of the matrix"),
         "{layout:?}"
     );
+}
+
+/// A slicer that selects its first item, when that item could not be found in the time there was: what it filters has no
+/// figure, and it is asked again, not kept so until the data change (G1102).
+#[test]
+fn a_first_item_that_was_refused_is_asked_again() {
+    let mut s = named(400);
+    let slicer = add(&mut s, "Main", "slicer", fields(&[("Values", "Sales[Region]")]));
+    // (a list that takes a measure to make)
+    let some = json!({"page": "Main", "visual": slicer, "field": "[Units]", "op": ">", "value": 1});
+    run(&mut s, "visual.filter", some);
+    let on = json!({"expr": {"Literal": {"Value": "true"}}});
+    let report = s.report.as_mut().unwrap();
+    let all = report.pages.iter_mut().flat_map(|p| &mut p.visuals);
+    for x in all.filter(|x| x.name == slicer) {
+        let objects = json!({"selection": [{"properties": {"strictSingleSelect": on}}]});
+        x.visual_extra.insert("objects".into(), objects);
+    }
+    s.revision += 1;
+    let report = s.report.as_ref().unwrap();
+    let page = report
+        .pages
+        .iter()
+        .find(|p| p.visuals.iter().any(|x| x.name == slicer))
+        .unwrap();
+    let of = page.visuals.iter().find(|x| x.name == slicer).unwrap();
+    let first = || crate::preview::slicer_first_item(&s, report, page, of);
+    refuse_after(Some((0, Fail::Unsupported(general::TIME_CAP.into()))));
+    assert!(first().is_err());
+    assert!(refuse_after(None).is_none(), "the slicer's items were asked for");
+    assert!(first().is_ok_and(|item| item.is_some()));
 }

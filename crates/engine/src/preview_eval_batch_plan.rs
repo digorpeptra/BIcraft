@@ -1,4 +1,4 @@
-//! The plan of a question evaluated by blocks (`docs/batch-evaluation.md`): one translation of the parsed DAX,
+//! The plan of a question evaluated by blocks (`docs/dev/batch-evaluation.md`): one translation of the parsed DAX,
 //! names resolved, into scalars ([`X`]) and tables ([`T`]) whose operators run once for all the rows and cells
 //! that ask. What is not one of them refuses the whole question here, before any data is read.
 //!
@@ -18,7 +18,10 @@ use super::super::currency::Kind;
 use super::super::stack::roomy_in;
 use super::super::storage::blocks::stops;
 use super::super::storage::word_argument;
-use super::super::tables::{arithmetic_type, is_amount, is_blank_call, number_kind, pairs};
+use super::super::tables::{
+    alternate, arithmetic_type, chooses, given_type, is_amount, is_blank_call, merges, number_kind, pairs,
+    quotient_of, says_nothing, types_of_union,
+};
 use super::super::values::of_given;
 use super::super::{
     Agg, Bind, ColId, Engine, Env, FCtx, Fail, Interval, MAX_EXPR_DEPTH, MeasureDef, Scope, TCol, Tab, TabId,
@@ -27,7 +30,8 @@ use super::super::{
 use super::cols::{Column, Data, Wrong, computed};
 use super::func::{
     Kernel, Known, arithmetic, as_currency, bridged, comparison, difference, division, joined as either,
-    kernel, listed, listed_together, of_type, one_after_the_other, path_type_told, unary,
+    kernel, listed, listed_together, of_type, one_after_the_other, path_type_told, turned_in_a_column,
+    turned_to, unary,
 };
 use super::text::Op;
 use super::{Out, Stop, refuse, undone};
@@ -39,16 +43,21 @@ pub(super) type Rows = usize;
 /// A variable.
 pub(super) type Slot = usize;
 /// How many of both there are; the iterators whose values are whole numbers by their expression; those that the store may
-/// be asked for whole.
-pub(super) type Numbered = (usize, HashSet<Rows>, HashMap<Rows, Rc<Expr>>);
+/// be asked for whole; whether a relationship is turned on or off.
+pub(super) type Numbered = (usize, HashSet<Rows>, HashMap<Rows, Rc<Expr>>, bool);
 
 /// How deep the walks over one expression go: past what the parser takes.
 const MAX_DEPTH: usize = 2 * bicraft_dax::MAX_DEPTH + 8;
+/// Most values of a column read to know whether one is a whole number that no double holds.
+const FEW_VALUES: usize = 1 << 12;
 /// How many expressions are translated for a question before each measure is translated once, whoever reads it.
 const SHARED: Seam = Seam::new("batch::plan::SHARED", 1 << 15);
 /// How many measures deep one is translated once, whoever reads it: two that read the two before them each time are thousands of
 /// expressions a few levels down, and what they give is kept there (`Run::deep`).
 const NESTED: Seam = Seam::new("batch::plan::NESTED", 8);
+/// The same of one that reads others and was translated [`OFTEN`] times: measures that each read the one before twice.
+const NESTED_AGAIN: Seam = Seam::new("batch::plan::NESTED_AGAIN", 4);
+const OFTEN: u32 = 8;
 /// Expressions translated between two looks at the time.
 const LOOKED: usize = 16;
 /// Most expressions translated for a question, those of each measure again wherever it is read.
@@ -173,7 +182,7 @@ pub(super) enum SetOf {
 pub(super) struct Referred {
     pub(super) def: Rc<MeasureDef>,
     /// [`Planner::shown`] where it is read.
-    shown: bool,
+    pub(super) shown: bool,
     written: Vec<(Which, Written)>,
 }
 
@@ -251,6 +260,8 @@ pub(super) struct Typed {
     /// Where the left side is a long chain, `sides` has its first operand, and these are the ones after, up to `upto`.
     pub(super) chain: Rc<Vec<(&'static str, Expr)>>,
     pub(super) upto: usize,
+    /// Of a function that gives one of several results: its name and them all, the value being the one at `upto`.
+    pub(super) results: Option<(String, Rc<Vec<Expr>>)>,
     pub(super) scope: Vec<TCol>,
     pub(super) env: Env,
     pub(super) selected: Option<Rc<MeasureDef>>,
@@ -567,11 +578,15 @@ pub(super) struct Planner<'p, 'c, 'a> {
     /// The iterators over the rows of a table whose expression, or whose condition, reads the row alone: the call, or the
     /// condition, as it is written.
     asked: HashMap<Rows, Rc<Expr>>,
+    /// A `CALCULATE` turns a relationship on or off.
+    turns: bool,
     /// The measures read, in a model that has calculation groups, and the one an item is translated for.
     items: Vec<Referred>,
     selected: Option<Rc<MeasureDef>>,
     /// The measures whose expressions are being translated, each in the one before.
     measuring: Vec<Rc<MeasureDef>>,
+    /// How many times each measure was translated, by the address of its definition.
+    times: HashMap<usize, u32>,
     /// The calculation groups, a bit each, whose items apply to no measure of the expression at hand.
     settled: u64,
     /// The columns of the tables iterated.
@@ -588,6 +603,10 @@ pub(super) struct Planner<'p, 'c, 'a> {
     referring: bool,
     /// A table is being written a second time, for [`ByPair`].
     pairing: bool,
+    /// The type that the last function that chooses gives ([`Planner::of_one_type`]).
+    given: Option<Option<DataType>>,
+    /// How many results were turned into the type of their expression so far.
+    turned: usize,
 }
 
 impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
@@ -607,23 +626,27 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
             shown: true,
             whole: HashSet::new(),
             asked: HashMap::new(),
+            turns: false,
             items: Vec::new(),
             selected: None,
             measuring: Vec::new(),
             settled: 0,
             iterated: Vec::new(),
             goes_back: false,
+            times: HashMap::new(),
             missed: false,
             rolled: Vec::new(),
             referring: false,
             chosen: 0,
             pairing: false,
+            given: None,
+            turned: 0,
         }
     }
 
     /// What was numbered.
     pub(super) fn made_of(self) -> Numbered {
-        (self.next, self.whole, self.asked)
+        (self.next, self.whole, self.asked, self.turns)
     }
 
     /// Whether a variable has this name.
@@ -745,7 +768,8 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
             X::Const(v) => Var::Const(v.clone(), !reads_data(e, &self.env, 0)),
             _ => Var::X(
                 self.fresh(),
-                self.eng.has_currency && self.kind(e) == Some(Kind::Real),
+                // (a text is a decimal number to arithmetic alone)
+                self.eng.has_currency && self.type_of(e) == Some(DataType::Double),
             ),
         };
         Ok((Bound::X(x), var))
@@ -904,6 +928,159 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
             .typing(&env, branches, (&[], None), |eng| eng.type_in(e, &scope))
     }
 
+    /// The values of `results`, one of which the function `up` gives, each of the one type it gives ([`given_type`]).
+    fn of_one_type(&mut self, up: &str, results: &[&Expr]) -> Out<Vec<X>> {
+        let mut xs = Vec::with_capacity(results.len());
+        let mut types = Vec::with_capacity(results.len());
+        for e in results {
+            let (x, t) = self.with_its_type(e)?;
+            xs.push(x);
+            types.push(t);
+        }
+        let to = self.given_by(up, results, &types);
+        let written = Rc::new(results.iter().map(|e| (*e).clone()).collect::<Vec<_>>());
+        let mut out = Vec::with_capacity(xs.len());
+        for (i, x) in xs.into_iter().enumerate() {
+            out.push(self.result_as(up, (&written, i), &types, to, x)?);
+        }
+        self.given = Some(to);
+        Ok(out)
+    }
+
+    /// The last of `results`, of the one type that `up` gives; `types`: those of the results before it, which are not made here.
+    fn last_of(&mut self, up: &str, results: &[&Expr], types: &[Option<DataType>]) -> Out<X> {
+        let Some(last) = results.last() else {
+            return Ok(X::Const(V::Blank));
+        };
+        let (x, t) = self.with_its_type(last)?;
+        let mut types = types.to_vec();
+        types.push(t);
+        let to = self.given_by(up, results, &types);
+        let written = Rc::new(results.iter().map(|e| (*e).clone()).collect::<Vec<_>>());
+        let i = results.len().saturating_sub(1);
+        let x = self.result_as(up, (&written, i), &types, to, x);
+        self.given = Some(to);
+        x
+    }
+
+    /// The value of `e` and its type, that of a function that chooses being told by what it was made of: as deep as they are
+    /// one in another.
+    fn with_its_type(&mut self, e: &Expr) -> Out<(X, Option<DataType>)> {
+        self.given = None;
+        let x = self.scalar(e)?;
+        let told = match e {
+            Expr::Call { name, .. } if chooses(name) => self.given.take(),
+            _ => None,
+        };
+        // (what is not told of the first of several is that of the evaluator)
+        let first = matches!(e, Expr::Call { name, .. } if !merges(name));
+        let t = match told {
+            Some(t) if t.is_some() || !first => t,
+            _ => self.type_of(e),
+        };
+        Ok((x, t))
+    }
+
+    /// [`given_type`] of the `types` of `results`: a `BLANK()` or an `ERROR()` among them says nothing.
+    fn given_by(&self, up: &str, results: &[&Expr], types: &[Option<DataType>]) -> Option<DataType> {
+        let of = results.iter().zip(types).filter(|(e, _)| !says_nothing(e));
+        given_type(up, of.map(|(_, t)| *t))
+    }
+
+    /// `x`, the result `at` of those `written`, of the type `to` that `up` gives.
+    fn result_as(
+        &mut self,
+        up: &str,
+        (written, at): (&Rc<Vec<Expr>>, usize),
+        types: &[Option<DataType>],
+        to: Option<DataType>,
+        x: X,
+    ) -> Out<X> {
+        #[cfg(test)]
+        if super::OWN_TYPES.with(std::cell::Cell::get) {
+            return Ok(x);
+        }
+        if matches!(x, X::Const(V::Blank) | X::Raised(_)) {
+            return Ok(x);
+        }
+        let own = types.get(at).copied().flatten();
+        if let Some((own, to)) = own.zip(to) {
+            return Ok(self.turned_into(x, own, to));
+        }
+        // (a measure may be of another type under an item: told where the items are known)
+        let several = written.iter().filter(|e| !says_nothing(e)).count() > 1;
+        let open = !self.eng.groups.is_empty() && types.iter().any(Option::is_none);
+        match several && open && self.eng.has_currency {
+            true => {
+                self.turned = self.turned.saturating_add(1);
+                self.given_later(up, (written, at), x)
+            }
+            false => Ok(x),
+        }
+    }
+
+    /// `x`, of the type `own`, as a value of the type `to`.
+    fn turned_into(&mut self, x: X, own: DataType, to: DataType) -> X {
+        self.turned_by(turned_to(own, to), x, own, to)
+    }
+
+    /// `x`, of the type `own`, as a value of a column of the type `to` that holds others.
+    pub(super) fn put_in_a_column(&mut self, x: X, own: DataType, to: DataType) -> X {
+        self.turned_by(turned_in_a_column(own, to), x, own, to)
+    }
+
+    fn turned_by(&mut self, by: Option<Kernel>, x: X, own: DataType, to: DataType) -> X {
+        #[cfg(test)]
+        if super::OWN_TYPES.with(std::cell::Cell::get) {
+            return x;
+        }
+        // (a whole number that a double holds is a decimal number as it is: numbers stay numbers, which are read by the block)
+        let held = own == DataType::Int64 && to == DataType::Double && self.gives_small(&x, 0);
+        match by {
+            Some(f) if !held => {
+                self.turned = self.turned.saturating_add(1);
+                self.folded(X::Fun(f, vec![x]))
+            }
+            _ => x,
+        }
+    }
+
+    /// Whether a double holds each whole number that `x` gives, as far as the columns it reads tell.
+    fn gives_small(&mut self, x: &X, depth: usize) -> bool {
+        let d = depth.saturating_add(1);
+        if d > MAX_DEPTH {
+            return false;
+        }
+        match x {
+            X::Const(v) => !matches!(v, V::Whole(_)),
+            X::Count(_) | X::Rank(_) | X::Window(..) | X::Agg(Agg::CountRows | Agg::Count, _) => true,
+            X::Row(rows, i) => {
+                let from = self.contexts.iter().find(|c| c.rows == *rows);
+                let of = from.and_then(|c| c.shape.cols.get(*i)).and_then(|c| c.lin);
+                of.is_some_and(|c| self.holds_small(c))
+            }
+            X::Related(_, c) | X::Agg(Agg::Min | Agg::Max, c) => self.holds_small(*c),
+            X::Named(_, x) | X::Calc(_, x) | X::Let(_, x) => self.gives_small(x, d),
+            X::If(xs) => xs.iter().skip(1).all(|x| self.gives_small(x, d)),
+            X::First(xs) => xs.iter().all(|x| self.gives_small(x, d)),
+            _ => false,
+        }
+    }
+
+    /// Whether a double holds each whole number of the column: told by its first and last where its values are in order, else by
+    /// them all where they are few.
+    fn holds_small(&mut self, c: ColId) -> bool {
+        self.eng.col(c).is_ok_and(|d| {
+            let last = d.values.len().saturating_sub(1);
+            let small =
+                |k: usize| u32::try_from(k).is_ok_and(|k| !matches!(V::of_code(&d.values, k), V::Whole(_)));
+            match d.rises() {
+                true => small(1) && small(last),
+                false => last < FEW_VALUES && (0..=last).all(small),
+            }
+        })
+    }
+
     /// Whether `e` gives whole numbers by its type; `None`: a value of two types, or one not known.
     fn whole_by_type(&mut self, e: &Expr) -> Out<Told> {
         let scope = self.scope();
@@ -915,7 +1092,7 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
         }
         let env = self.typed_vars();
         let of = |eng: &mut Engine<'_, '_>| eng.type_in(e, &scope);
-        let told = self.eng.typing(&env, false, (&[], None), of);
+        let told = self.eng.typing(&env, true, (&[], None), of);
         Ok(Told::Now(told.map(|t| number_kind(t) == Kind::Int)))
     }
 
@@ -1169,11 +1346,22 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
         }
     }
 
+    /// Whether `def`, which reads other measures, was translated many times already. Counts it.
+    fn often(&mut self, def: &Rc<MeasureDef>) -> bool {
+        let times = self.times.entry(Rc::as_ptr(def).addr()).or_default();
+        *times = times.saturating_add(1);
+        *times > OFTEN && self.eng.reads_measures(def)
+    }
+
     fn measure(&mut self, def: &Rc<MeasureDef>) -> Out<X> {
         // (translated once, whoever refers to it: calculation items may change it, or measures that read others twice, which
         // read others twice, would have no end)
         // (and within one translated apart, so are those it reads: their values are kept by what their frames hold)
-        let apart = self.referring || self.read > SHARED.get() || self.measuring.len() >= NESTED.get();
+        let deep = self.measuring.len();
+        let apart = self.referring
+            || self.read > SHARED.get()
+            || deep >= NESTED.get()
+            || deep >= NESTED_AGAIN.get() && self.often(def);
         if apart || !self.eng.groups.is_empty() {
             let k = self.refer(def);
             return self.in_filters(X::Referred(k));
@@ -1656,14 +1844,18 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
                 let Some(f) = f.into_iter().find(|f| *f == up) else {
                     return undone("an iterator");
                 };
+                let before = self.turned;
                 let (t, shape) = self.table_read_by(src, &[body])?;
-                let (rows, (x, ty, added, wider)) = self.within(&shape, |p| {
+                // (a condition on the rows is judged by the store without the types of what it chooses)
+                let as_written = self.turned == before;
+                let (rows, (x, ty, added, wider, whole_beside)) = self.within(&shape, |p| {
                     let x = p.scalar(body)?;
                     Ok((
                         x,
                         p.type_of(body),
                         p.type_iterated(body, false),
                         p.type_iterated(body, true),
+                        alternate(body).is_some_and(|x| p.type_iterated(x, false) == Some(DataType::Int64)),
                     ))
                 })?;
                 let whole = Some(DataType::Int64);
@@ -1672,14 +1864,16 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
                     self.whole.insert(rows);
                 }
                 // (what an iterator around gives its rows is told at run: a column of them is no reason to keep it)
-                if self.rows_of_a_table(src, 0) && self.of_the_row(body, 0) {
+                if as_written && self.rows_of_a_table(src, 0) && self.of_the_row(body, 0) {
                     self.asked.insert(rows, Rc::new(e.clone()));
                 }
                 let mixes = self.stands_in(body) || of_multiples(body, MAX_EXPR_DEPTH);
                 let stands_in = self.eng.has_currency && mixes;
                 // (the evaluator's rules do not know the columns of a group from here)
                 let mut amount = !matches!(f, "COUNTX" | "COUNTAX") && stands_in && !self.gives_amounts(&x);
-                if amount && !is_amount(told.or(added), wider) {
+                let by_type =
+                    is_amount(told.or(added), wider) || (whole_beside && wider == Some(DataType::Decimal));
+                if amount && !by_type {
                     // (a column made in the table iterated is known here by its type alone, there by its branches too)
                     let env = self.typed_vars();
                     amount = self.eng.iterated_amount(src, body, &env);
@@ -1748,14 +1942,12 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
             }
             "IF" | "IF.EAGER" => {
                 let c = self.scalar(need(0)?)?;
-                let a = self.scalar(need(1)?)?;
-                let b = match arg(args, 2) {
-                    Some(b) => self.scalar(b)?,
-                    None => X::Const(V::Blank),
-                };
-                Ok(X::If(Box::new([c, a, b])))
+                let results: Vec<&Expr> = [Some(need(1)?), arg(args, 2)].into_iter().flatten().collect();
+                let mut of = self.of_one_type(up, &results)?.into_iter();
+                let mut next = || of.next().unwrap_or(X::Const(V::Blank));
+                Ok(X::If(Box::new([c, next(), next()])))
             }
-            "SWITCH" => self.switch(args),
+            "SWITCH" => self.switch(up, args),
             "AND" | "OR" => {
                 let (a, b) = (self.scalar(need(0)?)?, self.scalar(need(1)?)?);
                 if up == "OR" {
@@ -1768,16 +1960,23 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
                 });
                 Ok(X::Fun(f, vec![a, b]))
             }
-            "COALESCE" => Ok(X::First(self.scalars(args)?)),
-            "IFERROR" => Ok(X::Caught(
-                Box::new(self.scalar(need(0)?)?),
-                Box::new(self.scalar(need(1)?)?),
-            )),
+            "COALESCE" => {
+                let results: Vec<&Expr> = args.iter().flatten().collect();
+                Ok(X::First(self.of_one_type(up, &results)?))
+            }
+            "IFERROR" => {
+                let mut of = self.of_one_type(up, &[need(0)?, need(1)?])?.into_iter();
+                let mut next = || Box::new(of.next().unwrap_or(X::Const(V::Blank)));
+                Ok(X::Caught(next(), next()))
+            }
             "ISERROR" => Ok(X::Fails(Box::new(self.scalar(need(0)?)?))),
             "DIVIDE" => {
                 let mut all = vec![self.scalar(need(0)?)?, self.scalar(need(1)?)?];
+                self.given = None;
                 if let Some(x) = arg(args, 2) {
-                    all.push(self.scalar(x)?);
+                    let quotient = quotient_of(e);
+                    let types = [self.type_of(&quotient)];
+                    all.push(self.last_of(up, &[&quotient, x], &types)?);
                 }
                 Ok(X::Fun(division(), all))
             }
@@ -1802,11 +2001,18 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
                 if up == "HASONEVALUE" {
                     return Ok(X::One(t));
                 }
-                let other = match arg(args, 1) {
-                    Some(x) => self.scalar(x)?,
-                    None => X::Const(V::Blank),
+                let Some(other) = arg(args, 1) else {
+                    return Ok(X::Lone(t, Box::new(X::Const(V::Blank))));
                 };
-                Ok(X::Lone(t, Box::new(other)))
+                // (the value of a column has its type, and the function that of both)
+                let of = need(0)?;
+                let own = self.eng.col_type(c);
+                let other_x = self.last_of(up, &[of, other], &[own])?;
+                let x = X::Lone(t, Box::new(other_x));
+                Ok(match own.zip(self.given.flatten()) {
+                    Some((own, to)) => self.turned_into(x, own, to),
+                    None => x,
+                })
             }
             "DATEDIFF" => {
                 let sides = vec![self.scalar(need(0)?)?, self.scalar(need(1)?)?];
@@ -1909,7 +2115,7 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
         Ok(X::Asked(Rc::new(Question { call, names, types }), xs))
     }
 
-    fn switch(&mut self, args: &[Option<Expr>]) -> Out<X> {
+    fn switch(&mut self, up: &str, args: &[Option<Expr>]) -> Out<X> {
         let (Some(of), rest) = (arg(args, 0), args.get(1..).unwrap_or(&[])) else {
             return undone("a missing argument");
         };
@@ -1917,14 +2123,21 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
         let truths = matches!(of, X::Const(V::Bool(true)));
         // (its value is read once)
         let slot = self.fresh();
-        let mut cases = Vec::new();
-        let mut otherwise = X::Const(V::Blank);
+        let (mut tests, mut results) = (Vec::new(), Vec::new());
         for pair in rest.chunks(2) {
             match pair {
-                [Some(w), Some(r)] => cases.push((self.scalar(w)?, self.scalar(r)?)),
-                [Some(x)] => otherwise = self.scalar(x)?,
+                [Some(w), Some(r)] => {
+                    tests.push(self.scalar(w)?);
+                    results.push(r);
+                }
+                [Some(x)] => results.push(x),
                 _ => return undone("a missing argument"),
             }
+        }
+        let mut results = self.of_one_type(up, &results)?;
+        let mut otherwise = X::Const(V::Blank);
+        if results.len() > tests.len() {
+            otherwise = results.pop().unwrap_or(otherwise);
         }
         let same: Kernel = std::sync::Arc::new(|v| {
             let (a, b) = (v.get(0)?, v.get(1)?);
@@ -1933,7 +2146,7 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
             }
             Ok(V::Bool(super::super::equal_vals(a, b)?))
         });
-        for (w, r) in cases.into_iter().rev() {
+        for (w, r) in tests.into_iter().zip(results).rev() {
             let value = if truths {
                 X::Const(V::Bool(true))
             } else {
@@ -2058,6 +2271,7 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
     fn filters(&mut self, args: &[Option<Expr>]) -> Out<Calc> {
         let mut calc = Calc::default();
         for (at, a) in args.iter().flatten().enumerate() {
+            self.turns |= super::run::changes_relationships(a);
             if self.alone(a, 0) {
                 // (a column taken for the filter's own may be that of a row around: read below, among them)
                 if let Some(same) = self.same_or_rowful(a, true)? {
@@ -3018,6 +3232,7 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
                 Ok((t, Shape { cols, model: None }))
             }
             "FILTER" => {
+                let before = self.turned;
                 let (t, shape) = self.leveled(need(0)?)?;
                 let (t, levels) = match t {
                     T::Levels(t, l) => (*t, Some(self.levels_read(&l, &shape, &[need(1)?])?)),
@@ -3028,7 +3243,7 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
                 let (rows, tests) = self.within(&shape, |p| {
                     tests.iter().map(|e| p.scalar(e)).collect::<Out<Vec<X>>>()
                 })?;
-                if self.rows_of_a_table(e, 0) {
+                if self.turned == before && self.rows_of_a_table(e, 0) {
                     self.asked.insert(rows, Rc::new(need(1)?.clone()));
                 }
                 Ok((leveled_as(T::Filter(Box::new(t), rows, tests), levels), shape))
@@ -3326,12 +3541,17 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
         let mut all = Vec::with_capacity(args.len());
         let mut shape: Option<Shape> = None;
         let mut spelled = Vec::new();
+        // (the types of the columns of each table that `UNION` puts together)
+        let mut own: Vec<Vec<Option<DataType>>> = Vec::new();
         for a in args.iter().flatten() {
             let (t, s) = match up {
                 "UNION" => self.leveled(a)?,
                 _ => self.table(a)?,
             };
             all.push(t);
+            if up == "UNION" {
+                own.push(s.cols.iter().map(|c| self.eng.tcol_type(c)).collect());
+            }
             let Some(first) = &mut shape else {
                 spelled = s.cols.iter().map(|c| c.lin.is_none()).collect();
                 shape = Some(s);
@@ -3356,9 +3576,18 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
                 }
             }
         }
-        let Some(first) = shape else {
+        let Some(mut first) = shape else {
             return undone("a missing argument");
         };
+        let types = types_of_union(args, &own);
+        for (c, ty) in first.cols.iter_mut().zip(&types) {
+            if c.lin.is_none() && ty.is_some() {
+                c.ty = *ty;
+            }
+        }
+        for (t, own) in all.iter_mut().zip(&own) {
+            self.of_types(t, own, &types)?;
+        }
         let how = match up {
             "UNION" => SetOf::Union,
             "INTERSECT" => SetOf::Both,
@@ -3375,6 +3604,37 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
             return Ok((self.one_after_another(all, spelled, shape.cols.len())?, shape));
         }
         Ok((T::Set(how, all, spelled), shape))
+    }
+
+    /// The values of `t`, whose columns are of the types `own`, turned into the types `to` of the columns they are put in.
+    fn of_types(&mut self, t: &mut T, own: &[Option<DataType>], to: &[Option<DataType>]) -> Out<()> {
+        let turn = |i: usize| {
+            let (own, to) = own.get(i).copied().flatten().zip(to.get(i).copied().flatten())?;
+            super::super::tables::turns(own, to).then_some((own, to))
+        };
+        if (0..own.len()).all(|i| turn(i).is_none()) {
+            return Ok(());
+        }
+        let (t, held) = match t {
+            T::Levels(t, l) => (t.as_mut(), own.len().saturating_add(l.by)),
+            t => (t, own.len()),
+        };
+        let none = Shape {
+            cols: Vec::new(),
+            model: None,
+        };
+        let (rows, ()) = self.within(&none, |_| Ok(()))?;
+        let mut xs = Vec::with_capacity(held);
+        for i in 0..held {
+            let x = X::Row(rows, i);
+            xs.push(match turn(i) {
+                Some((own, to)) => self.put_in_a_column(x, own, to),
+                None => x,
+            });
+        }
+        let was = std::mem::replace(t, T::Cross(Vec::new()));
+        *t = T::Select(Box::new(was), rows, false, xs);
+        Ok(())
     }
 
     /// The rows of a table that have a level, or one of their own each: they are none of the others'.
@@ -3485,6 +3745,7 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
             _ => Vec::new(),
         };
         let read_of: Vec<&Expr> = given.iter().map(|(k, _)| *k).chain([body]).collect();
+        let before = self.turned;
         let (table, shape) = self.table_read_by(src, &read_of)?;
         let (rows, (body, keys)) = self.within(&shape, |p| {
             let body = p.scalar(body)?;
@@ -3495,7 +3756,7 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
             Ok((body, keys))
         })?;
         // (`body` is the plan's own from here on)
-        let own = arg(args, 1).is_some_and(|body| self.of_the_row(body, 0));
+        let own = self.turned == before && arg(args, 1).is_some_and(|body| self.of_the_row(body, 0));
         if own && matches!(read, Read::Nth(_)) && self.rows_of_a_table(src, 0) {
             self.asked.insert(rows, Rc::new(e.clone()));
         }

@@ -72,6 +72,23 @@ pub(crate) fn in_turned(text: &str) -> Cow<'_, str> {
     }
 }
 
+/// `text` as a visual that reads from left to right draws it, whatever its first letter: Power BI
+/// Desktop lays every text out from the left (docs/formats/reading-direction.md, *Texts of several
+/// scripts*). `None`: it is drawn so already.
+pub(crate) fn in_unturned(text: &str) -> Option<String> {
+    (paragraph(text) == Some(true)).then(|| {
+        // (the mark of a line cut from a paragraph read from the right says nothing here)
+        let text = text.strip_prefix(RIGHT_TO_LEFT_MARK).unwrap_or(text);
+        format!("{LEFT_TO_RIGHT_MARK}{text}")
+    })
+}
+
+/// `text` without the mark of direction it was drawn with ([`in_turned`], [`in_unturned`], [`line_of`]).
+pub(crate) fn unmarked(text: &str) -> &str {
+    text.strip_prefix([LEFT_TO_RIGHT_MARK, RIGHT_TO_LEFT_MARK])
+        .unwrap_or(text)
+}
+
 /// The runs of `line` from left to right, in a paragraph of direction `paragraph` (`None`: from
 /// the line's first letter).
 pub fn visual_runs(line: &str, paragraph: Option<bool>) -> Vec<Run> {
@@ -374,18 +391,31 @@ mod tests {
         out.into_iter().map(|l| l.1).collect()
     }
 
+    /// In a box read from right to left, by the first letter; in one read from left to right, from the
+    /// left, as Power BI Desktop.
     #[test]
     fn a_text_box_orders_its_words_across_styles_and_lines() {
+        let both = |runs: Value, width: f32| {
+            let mut snap = text_box(runs, width);
+            let ltr = lines(&snap);
+            snap["report"]["pages"][0]["visuals"][0]["rtl"] = json!(true);
+            (lines(&snap), ltr)
+        };
+        let of = |all: &[&str]| all.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let one = json!([{"text": "אב גד 2026", "font_size": 15}]);
-        assert_eq!(lines(&text_box(one, 400.0)), ["2026 dc ba"]);
+        assert_eq!(both(one, 400.0), (of(&["2026 dc ba"]), of(&["2026 dc ba"])));
         let styles = json!([{"text": "אב (ג", "font_size": 15},
                             {"text": "ד) Net", "font_size": 15, "underline": true}]);
-        assert_eq!(lines(&text_box(styles, 400.0)), ["Net (dc) ba"]);
+        assert_eq!(both(styles, 400.0), (of(&["Net (dc) ba"]), of(&["(dc) ba Net"])));
         // the second line starts with a Latin word, in a paragraph read from right to left
         let long = json!([{"text": "אבאבאבאב Net גד", "font_size": 15}]);
         let b = book();
         let room = b.measure(&Font::new("Segoe UI", 20.0), "אבאבאבאב ") + 8.0;
-        assert_eq!(lines(&text_box(long, room)), ["babababa", "dc Net"]);
+        let (rtl, ltr) = both(long, room);
+        assert_eq!(
+            (rtl, ltr),
+            (of(&["babababa", "dc Net"]), of(&["babababa", "Net dc"]))
+        );
     }
 
     /// Direction characters without end, and every kind of character beside them, never panic.

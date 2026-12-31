@@ -57,6 +57,15 @@ fn members(ds: &Dataset, c_i: &[usize], d: usize, ctx: &Ctx<'_>) -> Vec<Vec<Valu
     out
 }
 
+/// The totals' name: the reader's own word, else Total.
+pub(crate) fn total_name(input: &Value) -> String {
+    let own = options_of(input).get("totalLabel").and_then(Value::as_str);
+    match super::table::line_of(own.unwrap_or(""), 200).trim() {
+        "" => word(lang_of(input), "Total").to_string(),
+        t => t.to_string(),
+    }
+}
+
 impl Pivot {
     /// Adds the layout's `body`, `cols`, `names`, `formats` and `rowName` to `input`, from `ds`.
     pub(crate) fn read(input: &mut Value, ds: &Dataset, ctx: &Ctx<'_>) -> Pivot {
@@ -66,12 +75,7 @@ impl Pivot {
         let (nr, nc) = (r_i.len(), c_i.len());
         let o = options_of(input).clone();
         let lang = lang_of(input);
-        // the totals' name: the reader's own word, else Total
-        let total = o.get("totalLabel").and_then(Value::as_str).unwrap_or("");
-        let total = match super::table::line_of(total, 200).trim() {
-            "" => word(lang, "Total").to_string(),
-            t => t.to_string(),
-        };
+        let total = total_name(input);
         let cube = Cube::new(ds, &r_i, &c_i, &v_i, (nr, nc));
         // a member's name, written with its column's format
         let name = |c: &[usize], l: usize, x: &Value| {

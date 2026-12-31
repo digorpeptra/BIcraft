@@ -7,7 +7,8 @@
 //!   columns; a sort-by column with more than one value for one value of the column it sorts, in
 //!   the session's data (the check `column.set` makes); a measure with both a static and a dynamic
 //!   format string; a visible measure in a hidden table; and, over the data (`crate::model_data`),
-//!   keys that repeat, relationships that match nothing, texts DAX looks for in vain.
+//!   keys that repeat, relationships that match nothing, texts DAX looks for in vain; and a
+//!   calculated table or column that shows a role the rows it filters elsewhere (`crate::model_lint_roles`).
 //! - Power Query: a query naming a step, query or parameter that does not exist (the
 //!   `m-undefined-name` diagnostics of `model.validate`).
 //! - Report: two pages with one name or one display name, two visuals with one name on a page, a
@@ -63,6 +64,7 @@ pub(crate) const HIDDEN_TABLE_MEASURE: &str = "MODEL_VISIBLE_MEASURE_IN_HIDDEN_T
 pub(crate) const ONE_SIDE: &str = "MODEL_RELATIONSHIP_ONE_SIDE_REPEATS";
 pub(crate) const NO_MATCH: &str = "MODEL_RELATIONSHIP_WITHOUT_MATCH";
 pub(crate) const VALUE_NOT_IN_DATA: &str = "MODEL_DAX_VALUE_NOT_IN_DATA";
+pub(crate) const SHOWN_TO_ROLES: &str = "MODEL_CALCULATED_DATA_SHOWN_TO_ROLES";
 pub(crate) const M_UNDEFINED: &str = "M_UNDEFINED_NAME";
 pub(crate) const DUPLICATE_PAGE: &str = "REPORT_DUPLICATE_PAGE_NAME";
 pub(crate) const DUPLICATE_VISUAL: &str = "REPORT_DUPLICATE_VISUAL_NAME";
@@ -128,6 +130,12 @@ pub(crate) const RULES: &[LintRule] = &[
     LintRule {
         id: VALUE_NOT_IN_DATA,
         name: "DAX compares a column with a text it does not hold",
+        severity: 2,
+        category: MODEL,
+    },
+    LintRule {
+        id: SHOWN_TO_ROLES,
+        name: "A calculated table or column shows a role what it filters elsewhere",
         severity: 2,
         category: MODEL,
     },
@@ -209,7 +217,7 @@ impl Lint {
     }
 }
 
-fn loc(pairs: &[(&str, Value)]) -> Map<String, Value> {
+pub(crate) fn loc(pairs: &[(&str, Value)]) -> Map<String, Value> {
     pairs.iter().map(|(k, v)| ((*k).to_string(), v.clone())).collect()
 }
 
@@ -833,6 +841,7 @@ fn layout(r: &Report, out: &mut Lint) {
 pub(crate) fn model_findings(s: &Session, m: &SemanticModel) -> Lint {
     let mut out = Lint::default();
     relationships(m, &mut out);
+    crate::model_lint_roles::shown_to_roles(m, &mut out);
     key_types(m, &mut out);
     let cycles = sort_by_cycles(m, &mut out);
     sort_by_values(s, m, &cycles, &mut out);

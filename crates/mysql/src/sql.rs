@@ -157,6 +157,10 @@ impl Dialect for MySql {
             format!("{operand} COLLATE {collation}")
         }
     }
+
+    fn beyond_ascii(&self, operand: &str) -> Option<String> {
+        Some(format!("({operand}) REGEXP '[^ -~]'"))
+    }
 }
 
 /// The `FROM` text of a [`RemoteQuery::union`]: `(SELECT … FROM t1 … UNION ALL SELECT … FROM t2
@@ -262,7 +266,12 @@ fn grouped(
                     text: &text,
                     text_column: &|c: &RemoteColumn| sql_text::key(&*d, c),
                 };
-                let e = format!("{}({})", f.sql(), e.sql(kind, columns, &w)?);
+                let e = e.sql(kind, columns, &w)?;
+                let e = match f {
+                    // in double precision, as M's: AVG of whole numbers or decimals keeps four digits more
+                    ListFn::Average => format!("AVG(({e}) + 0e0)"),
+                    f => format!("{}({e})", f.sql()),
+                };
                 if kind == RowKind::Whole && *f == ListFn::Sum {
                     format!("CAST({e} AS SIGNED)")
                 } else {
@@ -433,6 +442,21 @@ mod tests {
         assert_eq!(path(&["a`", "b"]), "`a```.`b`");
     }
 
+    /// A text in any case, whatever is beyond ASCII with it, and the rows a condition does not keep.
+    #[test]
+    fn texts_in_any_case_and_contraries() {
+        let p = Pred::Not(Box::new(Pred::AnyCase {
+            column: "c".into(),
+            values: vec!["O'Neil".into()],
+            collation: Some("utf8mb4_bin"),
+        }));
+        assert_eq!(
+            sql_text::predicate(&mut MySql::default(), &p).unwrap(),
+            "CASE WHEN (UPPER(RTRIM(`c` COLLATE utf8mb4_bin)) COLLATE utf8mb4_bin IN (_utf8mb4 X'4F274E45494C') \
+             OR (`c` COLLATE utf8mb4_bin) REGEXP '[^ -~]') THEN 0 ELSE 1 END = 1"
+        );
+    }
+
     /// A zero date is null for M: it counts for nothing, is no minimum and passes no condition a null
     /// does not.
     #[test]
@@ -509,6 +533,26 @@ mod tests {
             "SELECT SUM(`big`) AS `s`, CAST(SUM(`id`) AS SIGNED) AS `i`, SUM(1e0 * CAST(`big` AS SIGNED) * \
              CAST(`big` AS SIGNED)) AS `p` FROM t HAVING COUNT(*) > 0"
         );
+    }
+
+    /// M's average is a double: MySQL's own of whole numbers would keep four decimals.
+    #[test]
+    fn an_average_is_made_in_double_precision() {
+        let q = RemoteQuery {
+            group: Some(Grouping {
+                keys: vec![],
+                aggregates: vec![Aggregate {
+                    name: "a".into(),
+                    function: AggFn::Row(
+                        ListFn::Average,
+                        bicraft_data::connect::RowExpr::Column("big".into()),
+                    ),
+                }],
+            }),
+            ..Default::default()
+        };
+        let sql = select(&q, "t", &cols(), &[]).unwrap();
+        assert!(sql.contains("AVG(") && sql.contains("+ 0e0)"), "{sql}");
     }
 
     /// Two nulls match, each kind of join is written, and the rows of a query are read as a table.

@@ -174,17 +174,27 @@ fn largest(r: &mut Draw) -> String {
     )
 }
 
+/// `f` where no groups are added up as they are told apart (`preview_eval_batch_firsts.rs`): of those in the order of a value, none
+/// would be made by its first values.
+fn by_first_values<R>(f: impl FnOnce() -> R) -> R {
+    use bicraft_env::seams::{Draw, with};
+    let never = Draw::one("batch::firsts::LEAST", usize::MAX);
+    with(Some(std::sync::Arc::new(never)), f)
+}
+
 #[test]
 fn the_first_groups_are_those_of_the_whole_grouping() {
     let before = leading_hits();
-    compared(
-        wider,
-        &[
-            ("as a table asks", first_rows_query),
-            ("others", firsts),
-            ("largest", largest),
-        ],
-    );
+    by_first_values(|| {
+        compared(
+            wider,
+            &[
+                ("as a table asks", first_rows_query),
+                ("others", firsts),
+                ("largest", largest),
+            ],
+        );
+    });
     let now = leading_hits();
     let [made, parts, by_value, crossed] = std::array::from_fn(|i| now[i] - before[i]);
     println!(
@@ -257,7 +267,7 @@ fn values_that_read_other_rows_are_those_of_the_whole_grouping() {
             // (a condition on the rows of several levels is judged on all of them)
             let whole = q.contains("ROLLUP") && q.contains("FILTER");
             let before = leading_hits()[0];
-            let got = by_blocks(&mut s, &q).0;
+            let got = by_first_values(|| by_blocks(&mut s, &q).0);
             assert!(whole || leading_hits()[0] > before, "made whole: {q}");
             let want = reference(&mut s, &q);
             assert!(

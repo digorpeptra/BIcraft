@@ -1,4 +1,4 @@
-//! The worker pool every parallel scan runs on (`docs/storage-engine.md`, "Worker pool").
+//! The worker pool every parallel scan runs on (`docs/dev/storage-engine.md`, "Worker pool").
 //!
 //! Starting and joining threads per scan costs about 1.8 ms for 20 threads on Windows (0.2 ms on
 //! Linux), more than a whole scan of a million rows takes. The workers are therefore started once

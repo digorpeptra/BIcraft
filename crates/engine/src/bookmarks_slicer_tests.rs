@@ -269,3 +269,48 @@ fn a_legacy_layout_bookmark_restores_its_slicer() {
         ["visualContainers"]["s1"];
     assert_eq!(c["singleVisual"]["visualType"], json!("slicer"), "{c}");
 }
+
+/// What the reader typed in a text slicer is its selection: a bookmark keeps the text and gives it back, in the
+/// view and in the report (G55).
+#[test]
+fn a_bookmark_keeps_the_text_of_a_text_slicer() {
+    let (mut s, page, slicer) = session();
+    run(&mut s, "visual.remove", json!({"page": page, "visual": slicer}));
+    let slicer = run(
+        &mut s,
+        "visual.add",
+        json!({"page": page, "visual_type": "textSlicer", "x": 20, "y": 20, "width": 220,
+               "height": 120, "fields": [{"role": "Values", "field": "Sales[Category]"}]}),
+    )["visual"]
+        .clone();
+    let typed = |s: &mut Session, text: &str| {
+        run(
+            s,
+            "view.interact",
+            json!({"action": "slicer_text", "page": page, "visual": slicer, "text": text}),
+        )
+    };
+    let seen = |s: &Session| -> (Value, Value) {
+        let snap = s.snapshot();
+        let visuals = snap["report"]["pages"][0]["visuals"].as_array().unwrap().clone();
+        let of = |ty: &str| visuals.iter().find(|v| v["type"] == json!(ty)).cloned().unwrap();
+        (
+            of("textSlicer")["slicer"]["search"].clone(),
+            of("card")["data"]["rows"].clone(),
+        )
+    };
+    typed(&mut s, "oy");
+    assert_eq!(seen(&s), (json!("oy"), json!([[5]])));
+    run(&mut s, "bookmark.capture", json!({"display_name": "Typed"}));
+    typed(&mut s, "wh");
+    assert_eq!(seen(&s).1, json!([[100]]));
+    run(
+        &mut s,
+        "view.interact",
+        json!({"action": "bookmark", "bookmark": "Typed"}),
+    );
+    assert_eq!(seen(&s), (json!("oy"), json!([[5]])));
+    run(&mut s, "view.interact", json!({"action": "reset"}));
+    run(&mut s, "bookmark.apply", json!({"bookmark": "Typed"}));
+    assert_eq!(seen(&s), (json!("oy"), json!([[5]])));
+}

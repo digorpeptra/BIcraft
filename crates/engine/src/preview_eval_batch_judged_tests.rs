@@ -61,6 +61,16 @@ fn questions_of_reports_are_answered_as_other_engines_do() {
         let dax = q["dax"].as_str().unwrap();
         let (plan, why) = by_blocks(&mut s, dax);
         for (who, got) in [("plan", plan), ("engine as it is", evaluate(&mut s, dax, true))] {
+            // (what Power BI Desktop has an error for, where SQL has rows: docs/formats/dax-functions.md, "Days that do not follow
+            // each other")
+            if let Some(why) = q["refused"].as_str() {
+                if !got.as_ref().is_err_and(|e| e.contains(why)) {
+                    wrong.push(format!(
+                        "{who}: {dax}\n  is to be refused: {why}\n  got   {got:?}"
+                    ));
+                }
+                continue;
+            }
             if !got.as_ref().is_ok_and(|g| agree(g, q, near)) {
                 let got = got.map(|g| g["results"][0]["rows"].to_string());
                 wrong.push(format!(
