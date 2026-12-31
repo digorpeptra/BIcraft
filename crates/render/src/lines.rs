@@ -20,7 +20,7 @@ const MAX_LEGEND: usize = 60;
 /// Most value columns with lines.
 const MAX_COLUMNS: usize = 20;
 /// Most entries of `data.lines` (a small multiple, legend value and value column each).
-const MAX_ENTRIES: usize = 2_000;
+const MAX_ENTRIES: usize = 20_000;
 /// Most lines of one visual read.
 const MAX_LINES: usize = 50;
 /// Largest value a point holds, as `data::chart_data` bounds it.
@@ -329,6 +329,11 @@ pub fn of_rows<R: Rows>(asked: &Asked, columns: &[Value], leave: &[usize], rows:
         }
     }
     (!out.is_empty()).then_some(Value::Array(out))
+}
+
+/// Whether `lines`, made by [`of_rows`], may lack those of the last small multiples.
+pub fn is_cut(lines: &Value) -> bool {
+    arr(lines).len() >= MAX_ENTRIES
 }
 
 /// One chart: every row, or a small multiple's.

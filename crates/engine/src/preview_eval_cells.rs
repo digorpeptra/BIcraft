@@ -1,5 +1,5 @@
 //! Measures made of several values, computed over the cells of a grouping from held grouped scans
-//! (`docs/storage-engine.md`, "Composite measures"): `DIVIDE([CA], [Qte])`, `[CA] - [Coût]`,
+//! (`docs/dev/storage-engine.md`, "Composite measures"): `DIVIDE([CA], [Qte])`, `[CA] - [Coût]`,
 //! last year's value beside this year's.
 //! Role: evaluate measure value (fast-path)
 //!

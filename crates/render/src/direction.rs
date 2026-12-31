@@ -1,4 +1,4 @@
-//! The reading direction of BIcraft's own visuals (docs/community-visuals.md "Reading
+//! The reading direction of BIcraft's own visuals (docs/dev/community-visuals.md "Reading
 //! direction"): their Style card's `direction` (left to right, right to left, or as the
 //! language is written) and the one mirror that turns a finished layout from right to left. Its
 //! primitives move to the other side of the visual, texts change the side they are anchored at
@@ -97,6 +97,10 @@ pub(crate) fn mirror(prims: &mut [Prim], w: f64, kept: &[Kept]) {
                 for (x, _) in points {
                     flip(x);
                 }
+            }
+            Prim::Bands { bands, clip } => {
+                let rings = bands.iter_mut().flat_map(|b| b.1.iter_mut()).chain(clip);
+                rings.flatten().for_each(|p| flip(&mut p.0));
             }
             Prim::Circle { cx, .. } => flip(cx),
             Prim::Text {

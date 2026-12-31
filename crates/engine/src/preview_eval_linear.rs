@@ -1,4 +1,4 @@
-//! Row iterators whose expression is a sum of exact products (`docs/storage-engine.md`, "Grouped
+//! Row iterators whose expression is a sum of exact products (`docs/dev/storage-engine.md`, "Grouped
 //! row iterators"): `SUMX(T, T[a] - T[q] * RELATED(P[b]))`, with parentheses, signs, constants and
 //! more terms, computed as one grouped scan per term instead of once per combination of the
 //! values the expression reads.

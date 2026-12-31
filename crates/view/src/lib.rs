@@ -1,13 +1,13 @@
 //! L5: the live viewer page and its loopback server (no engine dependency: `bicraft-cli serve`
 //! serves the same page from the MCP HTTP endpoint, [`server_page`]). Serves an embedded web page
 //! on localhost and pushes session
-//! snapshots (docs/view-snapshot.md) to it as they are published.
+//! snapshots (docs/dev/view-snapshot.md) to it as they are published.
 //!
 //! The server is plain `std`: a loopback-only [`TcpListener`], one short-lived thread per
 //! connection (capped), and a tiny HTTP/1.1 `GET`-only handler. Routes:
 //!
 //! - `GET /`: the embedded single-page viewer (`page.html`, compiled in).
-//! - `GET /app/`: the browser build of the egui app (docs/webui.md, [`webui`]), with its files
+//! - `GET /app/`: the browser build of the egui app (docs/dev/webui.md, [`webui`]), with its files
 //!   `/app/boot.js`, `/app/bicraft_web.js` and `/app/bicraft_web_bg.wasm` (gzip when accepted,
 //!   revalidated by entity tag); 404 in a build without it.
 //! - `GET /api/state`: the latest snapshot JSON (`null` before the first publish).
@@ -78,6 +78,7 @@ use serde_json::{Value, json};
 
 mod contrast;
 pub mod control;
+pub mod first;
 pub mod webui;
 
 /// The embedded viewer page.
@@ -100,7 +101,7 @@ const VIEW_ID_SLOT: &str = r#"<meta name="bicraft-view-id" content="">"#;
 /// The page's slot for server mode's download link (empty: no link).
 const DOWNLOAD_SLOT: &str = r#"<meta name="bicraft-download" content="">"#;
 
-/// The page as `bicraft-cli serve` serves it under `/w/<id>/view/` (docs/kubernetes.md, "Viewer"):
+/// The page as `bicraft-cli serve` serves it under `/w/<id>/view/` (docs/server/kubernetes.md, "Viewer"):
 /// the interaction token (`None`: read-only page), the page's private view id, and a download
 /// link of the saved file instead of the "Open in Power BI Desktop" button. Both values must be
 /// 32 lowercase hex digits ([`random_token`]); anything else leaves its slot empty.
@@ -184,6 +185,17 @@ pub fn draw_page(
     contrast::draw(snapshot, assets, seq, page, high_contrast, scroll)
 }
 
+/// Page `page` of `snapshot` drawn small, `width` pixels wide at most, as a PNG: the picture of a report in a
+/// list. `None` when it cannot be drawn.
+pub fn page_picture(
+    snapshot: &Value,
+    assets: &HashMap<String, Arc<[u8]>>,
+    page: usize,
+    width: u32,
+) -> Option<Vec<u8>> {
+    contrast::picture(snapshot, assets, page, width)
+}
+
 /// The page's `Content-Security-Policy` (also in server mode).
 pub const PAGE_CONTENT_SECURITY_POLICY: &str = PAGE_CSP;
 /// The headers of an asset response: inert as a document, same-origin only.
@@ -191,6 +203,25 @@ pub const ASSET_CONTENT_SECURITY_POLICY: &str = ASSET_CSP;
 /// The `Cache-Control` of an asset (content-addressed, immutable) of a server's viewer: for the
 /// browser that asked, not for a proxy its answer passes through.
 pub const ASSET_CACHE_CONTROL: &str = "private, max-age=31536000, immutable";
+
+/// Answers `body`, compressed when the client takes it: a snapshot is some hundreds of kilobytes of JSON, a
+/// second of a phone's network. Not kept by the browser nor on the way.
+pub fn write_squeezed(stream: &mut impl Write, head: &bicraft_http::Head, content_type: &str, body: &[u8]) {
+    let mut headers = vec![("Cache-Control", "no-store"), ("Vary", "Accept-Encoding")];
+    let small = (body.len() > 1400 && webui::accepts_gzip(head.header("accept-encoding")))
+        .then(|| {
+            // (the fast level: the server's time is the reader's too)
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gz.write_all(body).ok()?;
+            gz.finish().ok()
+        })
+        .flatten();
+    if small.is_some() {
+        headers.push(("Content-Encoding", "gzip"));
+    }
+    let sent = small.as_deref().unwrap_or(body);
+    let _ = bicraft_http::write_response(stream, Status::Ok, content_type, &headers, sent);
+}
 
 /// The route of the fonts made for characters the browser app lacks, relative to the viewer
 /// (`bicraft-cli serve` answers it under `/w/<id>/view/` too).
@@ -362,7 +393,7 @@ type Assets = Arc<HashMap<String, (&'static str, Arc<[u8]>)>>;
 struct Shared {
     /// The page as served (with the token when the open action or interactions are enabled).
     page: Arc<str>,
-    /// The browser app's page (`/app/`, docs/webui.md), with the same tokens.
+    /// The browser app's page (`/app/`, docs/dev/webui.md), with the same tokens.
     app_page: Arc<str>,
     /// `/` serves the HTML page, not a redirect to the app ([`ViewOptions::html`]).
     html: bool,
@@ -896,6 +927,7 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) {
                 name,
                 request.accept_encoding.as_deref(),
                 request.if_none_match.as_deref(),
+                None,
             ) {
                 Some(f) => {
                     let _ = f.write(&mut stream);

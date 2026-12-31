@@ -326,7 +326,7 @@ fn accept_loop_caps_and_stops() {
 /// Every request has a connection of its own, so the accept loop must take a connection when it
 /// arrives: polling an idle listener added up to [`ACCEPT_POLL`] to each request, and a client
 /// sending one request after another waited about a whole poll each time (load test,
-/// docs/web-deployment.md "Load tests").
+/// docs/server/web-deployment.md "Load tests").
 #[test]
 fn sequential_connections_do_not_wait_for_an_accept_poll() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

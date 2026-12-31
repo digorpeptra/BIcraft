@@ -1,5 +1,5 @@
 //! Sets of tables (`UNION`, `INTERSECT`, `EXCEPT`) and values read in their order (`CONCATENATEX`, `MEDIANX`, percentiles) in the
-//! plan by blocks (`docs/batch-evaluation.md`): each once for all the cells, the rows of each cell apart.
+//! plan by blocks (`docs/dev/batch-evaluation.md`): each once for all the cells, the rows of each cell apart.
 //!
 //! Role: evaluate dax-expression table
 
@@ -10,6 +10,78 @@ use super::super::plan::{InOrder, Ordered, Read, SetOf};
 use super::*;
 use crate::preview::Nth;
 use crate::preview::TextOrder;
+
+/// The number of a row, when it has one.
+type Reads<'c> = Box<dyn Fn(usize) -> Option<f64> + Sync + 'c>;
+
+/// The numbers of the `n` rows of `c`, read where they are: whether they are amounts, then in their units, and that of each row.
+/// `None`: something else, both, or an amount that a double does not hold.
+fn numbers_read(c: &Column, n: usize) -> Option<(bool, Reads<'_>)> {
+    let (of, codes, len) = match &c.data {
+        Data::Coded(d, codes) => (d.all(), Some(codes), d.len()),
+        _ => (c, None, n),
+    };
+    let at = move |i: usize| codes.map_or(Some(i), |k| k.get(i).map(|k| *k as usize));
+    let small = |x: i64| x.unsigned_abs() <= 1 << f64::MANTISSA_DIGITS;
+    let shown = |b: &Option<Arc<Vec<bool>>>, i: usize| b.as_ref().is_none_or(|b| b.get(i) != Some(&true));
+    Some(match &of.data {
+        Data::Units(v, blank) => {
+            if !v.iter().all(|x| small(*x)) {
+                return None;
+            }
+            let read = move |i| at(i).filter(|i| shown(blank, *i)).and_then(|i| v.get(i));
+            (true, Box::new(move |i| read(i).map(|x| *x as f64)))
+        }
+        Data::Nums(_, v, blank) => {
+            let read = move |i| at(i).filter(|i| shown(blank, *i)).and_then(|i| v.get(i));
+            (false, Box::new(move |i| read(i).copied()))
+        }
+        Data::Vals(v) => {
+            // (what there is among them, a part of them to a task)
+            let kinds = pool::map(len.div_ceil(TASK.get()), |t| {
+                let from = t.saturating_mul(TASK.get());
+                let part = v.get(from..from.saturating_add(TASK.get()).min(len));
+                let mut met = (false, false, false);
+                for v in part.unwrap_or(&[]) {
+                    match v {
+                        V::Blank => {}
+                        V::Num(_) | V::Date(_) => met.0 = true,
+                        V::Cur(x) if small(*x) => met.1 = true,
+                        _ => met.2 = true,
+                    }
+                }
+                met
+            })?;
+            let any = |f: fn(&(bool, bool, bool)) -> bool| kinds.iter().any(f);
+            let amounts = any(|k| k.1);
+            // (beside numbers, the amounts of a cell that has nothing else are told by their units still: each cell says)
+            if any(|k| k.2) || amounts && any(|k| k.0) {
+                return None;
+            }
+            let read = move |i| match v.get(at(i)?)? {
+                V::Num(x) | V::Date(x) => Some(*x),
+                V::Cur(x) => Some(*x as f64),
+                _ => None,
+            };
+            (amounts, Box::new(read))
+        }
+        Data::Const(V::Blank) => (false, Box::new(|_| None)),
+        Data::Const(V::Num(x) | V::Date(x)) => (false, Box::new(move |_| Some(*x))),
+        Data::Const(V::Cur(x)) if small(*x) => (true, Box::new(move |_| Some(*x as f64))),
+        _ => return None,
+    })
+}
+
+/// The aggregation of a column that the iterator `up` is of an expression, when it is a deviation or a variance.
+fn spread_of(up: &str) -> Option<Agg> {
+    Some(match up {
+        "STDEVX.S" => Agg::StdDev,
+        "STDEVX.P" => Agg::StdDevP,
+        "VARX.S" => Agg::Var,
+        "VARX.P" => Agg::VarP,
+        _ => return None,
+    })
+}
 
 /// The first spelling of the texts that are one value in a cell.
 type Spellings = HashMap<(u32, bicraft_vertipaq::system::EquivalenceKey), String>;
@@ -127,6 +199,9 @@ impl Run<'_, '_, '_> {
         if let Some(made) = self.column_at(l, f)? {
             return Ok(made);
         }
+        if let Some(made) = self.column_spread(l, f)? {
+            return Ok(made);
+        }
         let with = match &l.with {
             Some(x) => self.scalar(x, f)?,
             None => Column::constant(V::Blank),
@@ -169,6 +244,12 @@ impl Run<'_, '_, '_> {
                 order.push((0..t.rel.n).map(|i| u64::from(!first(i))).collect());
             }
         }
+        if let Read::Statistic(up) = l.read
+            && let Some(made) = self.spread_at_once(up, &c, (t.rel.n, &t.cell), t.count)?
+        {
+            let err = t.with_rows(err);
+            return self.told(&made.after(err), &t, f);
+        }
         let rows = lists(&t.cell, t.rel.n, t.count);
         self.step(t.rel.n.saturating_mul(4), t.count.saturating_mul(32))?;
         let made = match l.read {
@@ -186,6 +267,10 @@ impl Run<'_, '_, '_> {
                     joined_text(&c, &with, list(&rows, i), &order, i)
                 })
             }
+            // (the same in any order)
+            Read::Statistic(up) if spread_of(up).is_some() => {
+                built(t.count, |i| spread_among(up, &c, list(&rows, i)))
+            }
             Read::Statistic(up) => {
                 let order = match self.in_order(l.order, &t) {
                     Err(Stop::Refused(_)) => self.turns(&t, &rows),
@@ -197,6 +282,116 @@ impl Run<'_, '_, '_> {
         };
         let err = t.with_rows(err);
         self.told(&made.after(err), &t, f)
+    }
+
+    /// A deviation or a variance of a column over the rows of its table: that of the column. `None`: another statistic, or
+    /// a column of something else than numbers.
+    fn column_spread(&mut self, l: &Ordered, f: &Rc<Frame>) -> Out<Option<Column>> {
+        let (Read::Statistic(up), T::Model(home, false), X::Row(rows, i)) = (l.read, &l.table, &l.body)
+        else {
+            return Ok(None);
+        };
+        let (Some(agg), true) = (spread_of(up), *rows == l.rows) else {
+            return Ok(None);
+        };
+        let Some(c) = self.eng.value_cols(*home).get(*i).copied() else {
+            return Ok(None);
+        };
+        let d = self.eng.col(c)?;
+        let (some, all, _) = d.kinds();
+        if some != all || !some && !d.only_numbers() {
+            return Ok(None);
+        }
+        if !some || !agg.is_root() {
+            return self.aggregate(agg, c, f).map(Some);
+        }
+        // (the deviation of an amount is one too, that of an expression a number)
+        let var = if agg.of_a_sample() { Agg::Var } else { Agg::VarP };
+        let var = self.aggregate(var, c, f)?;
+        let root: Kernel = Arc::new(|v| {
+            Ok(match v.get(0)? {
+                V::Num(x) => V::Num(x.sqrt()),
+                _ => V::Blank,
+            })
+        });
+        self.applied(&[&var], &root, f.n).map(Some)
+    }
+
+    /// The deviation or the variance `up` of the values `c` of `n` rows in each of the `count` cells that `cell` gives them, in one
+    /// scan ([`scan::real_moments`]). `None`: something else than numbers.
+    fn spread_at_once(
+        &mut self,
+        up: &'static str,
+        c: &Column,
+        (n, cell): (usize, &Map),
+        count: usize,
+    ) -> Out<Option<Column>> {
+        let Some(agg) = spread_of(up).filter(|_| c.err.is_none() && count > 0) else {
+            return Ok(None);
+        };
+        let sizes = scan::MOMENTS_BYTES.saturating_mul(count);
+        self.step(n, n.saturating_mul(16).saturating_add(sizes))?;
+        let Some((amounts, held)) = numbers_read(c, n) else {
+            return Ok(None);
+        };
+        let held = held.as_ref();
+        let told = |var: Option<f64>| {
+            let var = match amounts {
+                true => var.map(currency::of_squares),
+                false => var,
+            };
+            super::super::super::more::deviated(agg.is_root(), var)
+        };
+        let values = scan::RealValues::of_numbers(n, held).filter(scan::RealValues::adds_in_words);
+        let Some(values) = values else {
+            // (numbers too far apart: each cell's own, in as many bits as they take)
+            // (one that is infinite or no number is no part of them: the way that reads each cell's says so)
+            let finite = (0..n).looking().all(|i| held(i).is_none_or(f64::is_finite));
+            let at = |i: usize| if count == 1 { 0 } else { place(cell, i) };
+            if finite && let Some(all) = scan::variances(n, held, (at, count), agg.of_a_sample()) {
+                return Ok(Some(built(count, |i| Ok(told(all.get(i).copied().flatten())))));
+            }
+            let rows = lists(cell, n, count);
+            let var = |i: usize| {
+                let own = list(&rows, i)
+                    .iter()
+                    .filter_map(|r| Some((held(*r as usize)?, 1)));
+                scan::variance_of(own, agg.of_a_sample())
+            };
+            return Ok(Some(built(count, |i| Ok(told(var(i))))));
+        };
+        let own: Vec<u32>;
+        let key = match cell {
+            _ if count == 1 => scan::Key::single(),
+            of => {
+                let codes = match of {
+                    Some(of) => of.as_slice(),
+                    None => {
+                        own = pool::table(n, row_number);
+                        &own
+                    }
+                };
+                let part = scan::KeyPart {
+                    codes: scan::Col::Plain(codes),
+                    lut: None,
+                    card: count,
+                };
+                match scan::Key::new(vec![part]) {
+                    Some(key) => key,
+                    None => return Ok(None),
+                }
+            }
+        };
+        let sel = scan::Selection::all(n);
+        let Some(all) = scan::real_moments(&sel, &key, scan::Col::Plain(&[]), &values, usize::MAX) else {
+            return Ok(None);
+        };
+        let grid = values.grid_of();
+        Ok(Some(built(count, |i| {
+            let var = all.get(i).filter(|m| m.count() > 0);
+            let var = var.map(|m| m.variance(grid, agg.of_a_sample()));
+            Ok(told(var))
+        })))
     }
 
     /// The first spelling of each text of `c` in each cell, in the evaluator's order: of `n` rows, `cell` that of each.
@@ -282,6 +477,33 @@ impl Run<'_, '_, '_> {
 
 fn of_texts(up: &str) -> Wrong {
     Wrong::new(Fail::dax(format!("{up}() of text values")))
+}
+
+/// The deviation or the variance `up` of the values of `c` at `rows`, the same in any order: of amounts by their units, read
+/// once.
+fn spread_among(up: &'static str, c: &Column, rows: &[u32]) -> Result<V, Wrong> {
+    let mut xs = Vec::with_capacity(rows.len());
+    let mut units = Some(scan::Moments::default());
+    for r in rows.iter().looking() {
+        let v = c.read(*r as usize)?;
+        match v.as_ref() {
+            V::Blank => continue,
+            V::Text(_) => return Err(of_texts(up)),
+            V::Cur(n) => {
+                if let Some(units) = &mut units {
+                    units.add_times(i128::from(*n), 1);
+                }
+            }
+            _ => units = None,
+        }
+        xs.extend(super::super::super::num(v.as_ref())?);
+    }
+    pool::look();
+    let amounts = units.and_then(|units| super::super::super::more::of_units(up, &units));
+    match amounts {
+        Some(v) => Ok(v),
+        None => Ok(super::super::super::more::statistic(up, &xs)?),
+    }
 }
 
 /// A statistic of the numbers of `c` at `rows`, taken in the order `order`.

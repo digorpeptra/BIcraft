@@ -21,12 +21,14 @@
 //!    deletes the copy and fails.
 //! 5. **Tell** (`redact_audit.rs`): the finished copy is read once more, and what it says that is not
 //!    known to be harmless (`redact_known.rs`) is listed with its place. No answer says that a copy is
-//!    clean, nor holds an original value. With `dry_run` nothing is written.
+//!    clean, nor holds an original value. With `dry_run` the copy is made and read in a folder of its own
+//!    under the temporary one, which goes with it: what is told is what the copy itself is told to hold.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+use bicraft_data::m::shape::Shapes;
 use bicraft_model::SemanticModel;
 use bicraft_pbix::structural::{DataModelEditor, StructuralData};
 use bicraft_vertipaq::CellValue;
@@ -1622,15 +1624,33 @@ fn copied_model(
     serde_json::from_value(v).map_err(|e| format!("internal: the redacted model does not read back: {e}"))
 }
 
-/// The model with its connection strings, credentials, server and database names, paths, URLs
-/// and navigated names replaced (the model only, stored data untouched): what
-/// `model.document {m_source: "redact"}` documents.
+/// What stands for a query that does not read as Power Query.
+const NO_SHAPE: &str = "// left out: this text does not read as Power Query";
+
+/// The model that `model.document {m_source: "redact"}` documents: of each query its shape alone
+/// ([`Shapes`]), whatever its texts, numbers and names say, and elsewhere the values found replaced.
 pub(crate) fn redact_model(model: &SemanticModel) -> Result<SemanticModel, String> {
     let mut r = Redactor::default();
     r.follow(Some(model), &[]);
     r.collect_model(model);
     r.freeze(Some(model));
-    redact_whole_model(&mut r, model, false, "")
+    let mut m = redact_whole_model(&mut r, model, false, "")?;
+    let known = r.known(Some(model));
+    let own = |s: &str| known.is_name(s) || known.is_issued(s);
+    let limits = bicraft_data::Limits::default();
+    let mut shapes = Shapes::default();
+    rewrite_m(&mut m, &mut |text| {
+        Ok(Some(
+            shapes.of(text, &own, &limits).unwrap_or_else(|| NO_SHAPE.into()),
+        ))
+    })?;
+    // (the older form of a table's query: a text for its source, in its language)
+    for p in m.tables.iter_mut().flat_map(|t| &mut t.partitions) {
+        if p.source_type.eq_ignore_ascii_case("query") {
+            p.expression = None;
+        }
+    }
+    Ok(m)
 }
 
 /// One file of a project.
@@ -1938,7 +1958,7 @@ pub(crate) fn file_redact(s: &mut Session, p: &Value) -> Result<Value, String> {
     }
 
     let mut private = s.private();
-    private.execute("file.open", &json!({"path": path}))?;
+    let opened = private.execute("file.open", &json!({"path": path}))?;
     // a thin report has no model of its own: its connection is redacted all the same
     let thin = crate::commands::thin_package(private.source.as_ref()).is_some();
     if private.model.is_none() && !thin {
@@ -1952,32 +1972,41 @@ pub(crate) fn file_redact(s: &mut Session, p: &Value) -> Result<Value, String> {
         .source
         .as_ref()
         .map_or(pin, |x| crate::commands::source_path(x).to_path_buf());
-    let pout = match s.server_config() {
-        Some(server) if !dry_run => server.resolve(&out).map_err(|e| e.to_string())?,
-        _ => pout,
+    // a dry run makes the copy where nobody looks: only the copy says what it keeps
+    let aside = dry_run
+        .then(|| bicraft_env::scratch::Scratch::new("redact-dry"))
+        .transpose()
+        .map_err(|e| format!("cannot create a temporary folder: {e}"))?;
+    let pout = match (&aside, s.server_config()) {
+        (Some(aside), _) => aside.join(dry_name(&pin, &pout, kind)),
+        (None, Some(server)) => server.resolve(&out).map_err(|e| e.to_string())?,
+        (None, None) => pout,
+    };
+    // (an error never names that folder)
+    let said = |e: String| match &aside {
+        Some(aside) => e.replace(&format!("{}{}", aside.display(), std::path::MAIN_SEPARATOR), ""),
+        None => e,
     };
     let mut r = Redactor::default();
     let mut done = Outcome::default();
+    done.notes.extend(crate::disk::interrupted_in(&opened));
     let written = match kind {
-        Kind::Package => redact_package(&mut private, &mut r, &pout, data, dry_run, &mut done)?,
-        Kind::Project => redact_project(&mut private, &mut r, &pin, &pout, data, dry_run, &mut done)?,
-        Kind::Bim => redact_bim(&mut private, &mut r, &pin, &pout, data, dry_run, &mut done)?,
-    };
-    let scanned = if dry_run {
-        0
-    } else {
-        match check(s, &private, &r, &pout, &written, data, &mut done) {
-            Ok(n) => n,
-            Err(e) => {
-                for f in &written {
-                    let _ = if f.is_dir() {
-                        std::fs::remove_dir_all(f)
-                    } else {
-                        std::fs::remove_file(f)
-                    };
-                }
-                return Err(format!("{e}; the copy was deleted"));
+        Kind::Package => redact_package(&mut private, &mut r, &pout, data, &mut done),
+        Kind::Project => redact_project(&mut private, &mut r, &pin, &pout, data, &mut done),
+        Kind::Bim => redact_bim(&mut private, &mut r, &pin, &pout, data, &mut done),
+    }
+    .map_err(said)?;
+    let scanned = match check(s, &private, &r, &pout, &written, data, &mut done) {
+        Ok(n) => n,
+        Err(e) => {
+            for f in &written {
+                let _ = if f.is_dir() {
+                    std::fs::remove_dir_all(f)
+                } else {
+                    std::fs::remove_file(f)
+                };
             }
+            return Err(said(format!("{e}; the copy was deleted")));
         }
     };
     // a value that is only ever a part of a longer one replaced whole goes nowhere by itself
@@ -2035,42 +2064,51 @@ pub(crate) fn file_redact(s: &mut Session, p: &Value) -> Result<Value, String> {
             .map(|(code, n)| json!({"code": code, "count": n, "what": words(strip::REMOVED, code)}))
             .collect();
         o.insert("left_out".into(), json!(left_out));
-        if !dry_run {
-            let listed = |all: &std::collections::BTreeSet<(&'static str, String)>,
-                          w: &[(&str, &'static str)]| {
-                let mut all: Vec<_> = all.iter().collect();
-                // (each kind stays in the order of its places)
-                all.sort_by_key(|(code, _)| w.iter().position(|(c, _)| c == code));
-                all.into_iter()
-                    .take(MAX_UNCHECKED)
-                    .map(|(code, at)| {
-                        json!({"code": code, "place": r.placed("", || r.text(at)), "what": words(w, code)})
-                    })
-                    .collect::<Vec<Value>>()
-            };
-            let summary: Vec<Value> = UNCHECKED
-                .iter()
-                .filter_map(|(code, what)| {
-                    let n = done.unchecked.iter().filter(|(c, _)| c == code).count();
-                    (n > 0).then(|| json!({"code": code, "count": n, "what": what}))
+        let listed = |all: &std::collections::BTreeSet<(&'static str, String)>,
+                      w: &[(&str, &'static str)]| {
+            let mut all: Vec<_> = all.iter().collect();
+            // (each kind stays in the order of its places)
+            all.sort_by_key(|(code, _)| w.iter().position(|(c, _)| c == code));
+            all.into_iter()
+                .take(MAX_UNCHECKED)
+                .map(|(code, at)| {
+                    json!({"code": code, "place": r.placed("", || r.text(at)), "what": words(w, code)})
                 })
-                .collect();
-            // never anything else: no reading of a copy proves that it holds no secret
-            o.insert("verified".into(), json!(false));
-            o.insert(
-                "check".into(),
-                json!({
-                    "summary": summary,
-                    "bytes_searched": scanned,
-                    "kept": listed(&done.kept, KEPT),
-                    "kept_count": done.kept.len(),
-                    "unchecked": listed(&done.unchecked, UNCHECKED),
-                    "unchecked_count": done.unchecked.len(),
-                }),
-            );
-        }
+                .collect::<Vec<Value>>()
+        };
+        let summary: Vec<Value> = UNCHECKED
+            .iter()
+            .filter_map(|(code, what)| {
+                let n = done.unchecked.iter().filter(|(c, _)| c == code).count();
+                (n > 0).then(|| json!({"code": code, "count": n, "what": what}))
+            })
+            .collect();
+        // never anything else: no reading of a copy proves that it holds no secret
+        o.insert("verified".into(), json!(false));
+        o.insert(
+            "check".into(),
+            json!({
+                "summary": summary,
+                "bytes_searched": scanned,
+                "kept": listed(&done.kept, KEPT),
+                "kept_count": done.kept.len(),
+                "unchecked": listed(&done.unchecked, UNCHECKED),
+                "unchecked_count": done.unchecked.len(),
+            }),
+        );
     }
     Ok(result)
+}
+
+/// The name of the copy a dry run makes: that of `out`, else of the file itself.
+fn dry_name(path: &Path, out: &Path, kind: Kind) -> PathBuf {
+    let of = if out.file_name().is_some() { out } else { path };
+    let ext = match kind {
+        Kind::Project => "pbip".into(),
+        _ => ext(path).unwrap_or_default(),
+    };
+    let stem = of.file_stem().and_then(|n| n.to_str()).unwrap_or("copy");
+    PathBuf::from(format!("{stem}.{ext}"))
 }
 
 /// What `data` replaces and what it does not.
@@ -2202,7 +2240,6 @@ fn redact_package(
     r: &mut Redactor,
     out: &Path,
     data: bool,
-    dry_run: bool,
     done: &mut Outcome,
 ) -> Result<Vec<PathBuf>, String> {
     let model = private.model.clone();
@@ -2242,18 +2279,11 @@ fn redact_package(
                 );
             }
         } else if let Some(part) = package.get(bicraft_pbix::DATA_MODEL) {
-            if dry_run {
-                if data {
-                    done.notes
-                        .push("the stored text values are not counted without writing the copy".into());
-                }
-            } else {
-                let name = part.name.clone();
-                let bytes = part.bytes().map_err(|e| e.to_string())?.into_owned();
-                if let Some((bytes, n)) = redact_data_model(&bytes, old, new, data, r, done)? {
-                    done.data_values = n;
-                    package.put(&name, bytes, true);
-                }
+            let name = part.name.clone();
+            let bytes = part.bytes().map_err(|e| e.to_string())?.into_owned();
+            if let Some((bytes, n)) = redact_data_model(&bytes, old, new, data, r, done)? {
+                done.data_values = n;
+                package.put(&name, bytes, true);
             }
         }
     }
@@ -2292,9 +2322,6 @@ fn redact_package(
     }
     done.removed.extend(gone);
     private.model = new_model;
-    if dry_run {
-        return Ok(Vec::new());
-    }
     // (gone again when nothing comes to be in it)
     let made = out
         .parent()
@@ -2311,7 +2338,6 @@ fn redact_bim(
     path: &Path,
     out: &Path,
     data: bool,
-    dry_run: bool,
     done: &mut Outcome,
 ) -> Result<Vec<PathBuf>, String> {
     let model = private.model.clone().ok_or("internal: no model")?;
@@ -2328,9 +2354,6 @@ fn redact_bim(
             .push("a model.bim holds no stored data: `data` replaced its queries' literal data only".into());
     }
     private.model = Some(new);
-    if dry_run {
-        return Ok(Vec::new());
-    }
     write_file(out, &bicraft_opc::encode_text(&text, enc))?;
     Ok(vec![out.to_path_buf()])
 }
@@ -2341,7 +2364,6 @@ fn redact_project(
     path: &Path,
     out: &Path,
     data: bool,
-    dry_run: bool,
     done: &mut Outcome,
 ) -> Result<Vec<PathBuf>, String> {
     let model = private.model.clone().ok_or("internal: no model")?;
@@ -2376,16 +2398,8 @@ fn redact_project(
     r.freeze(Some(&model));
     let known = r.known(Some(&model));
     // the rows first: a table that has none in the project keeps those its query writes
-    let rows = if dry_run {
-        Ok(None)
-    } else {
-        crate::redact_rows::newest(private, &model)
-    };
-    let has_rows = if dry_run {
-        bicraft_pbip::read_cache_abf(&project).is_ok_and(|c| c.is_some())
-    } else {
-        matches!(&rows, Ok(Some(_)))
-    };
+    let rows = crate::redact_rows::newest(private, &model);
+    let has_rows = matches!(&rows, Ok(Some(_)));
     let new = copied_model(r, &known, &model, data, &|_| has_rows, &mut done.left_out)?;
 
     // the model's files are written again whole: nothing of their own text is copied
@@ -2407,45 +2421,40 @@ fn redact_project(
     let mut texts: Vec<Option<String>> = files.iter().map(|_| None).collect();
 
     let mut cache = None;
-    if !dry_run {
-        match rows.and_then(|rows| {
-            let Some(rows) = rows else { return Ok(None) };
-            let without = rows.without.clone();
-            let cache = project_cache(rows, &model, &new, data, &known, r, done)?;
-            Ok(Some((cache, without)))
-        }) {
-            Ok(Some(((bytes, n), without))) => {
-                done.data_values = n;
-                cache = Some(bytes);
-                done.notes.push(
-                    "the copy's .pbi folder holds only cache.abf, rebuilt from the redacted model with the \
-                     newest rows of each table: local settings and editor state are not copied"
-                        .into(),
-                );
-                if !without.is_empty() {
-                    let names: Vec<&str> = without.iter().map(String::as_str).collect();
-                    done.notes.push(format!(
-                        "written without rows, since the project keeps none for them as they are defined now: {}",
-                        crate::kept_rows::named(&names)
-                    ));
-                }
+    match rows.and_then(|rows| {
+        let Some(rows) = rows else { return Ok(None) };
+        let without = rows.without.clone();
+        let cache = project_cache(rows, &model, &new, data, &known, r, done)?;
+        Ok(Some((cache, without)))
+    }) {
+        Ok(Some(((bytes, n), without))) => {
+            done.data_values = n;
+            cache = Some(bytes);
+            done.notes.push(
+                "the copy's .pbi folder holds only cache.abf, rebuilt from the redacted model with the \
+                 newest rows of each table: local settings and editor state are not copied"
+                    .into(),
+            );
+            if !without.is_empty() {
+                let names: Vec<&str> = without.iter().map(String::as_str).collect();
+                done.notes.push(format!(
+                    "written without rows, since the project keeps none for them as they are defined now: {}",
+                    crate::kept_rows::named(&names)
+                ));
             }
-            Ok(None) => {
-                done.notes
-                    .push("the source keeps no rows in its .pbi folder: the copy holds no data".into());
-                if data {
-                    done.notes
-                        .push("`data` replaced the queries' literal data only".into());
-                }
-            }
-            Err(e) => done.notes.push(format!(
-                "no .pbi/cache.abf was written ({}): the copy holds no data",
-                r.text(&e)
-            )),
         }
-    } else if data {
-        done.notes
-            .push("the stored text values are not counted without writing the copy".into());
+        Ok(None) => {
+            done.notes
+                .push("the source keeps no rows in its .pbi folder: the copy holds no data".into());
+            if data {
+                done.notes
+                    .push("`data` replaced the queries' literal data only".into());
+            }
+        }
+        Err(e) => done.notes.push(format!(
+            "no .pbi/cache.abf was written ({}): the copy holds no data",
+            r.text(&e)
+        )),
     }
 
     // the other files
@@ -2460,9 +2469,6 @@ fn redact_project(
         }
     }
     private.model = Some(new);
-    if dry_run {
-        return Ok(Vec::new());
-    }
     let (dir, name) = crate::convert::project_target(out)?;
     crate::save::check_project_free(&dir, &name)?;
     let written = vec![
@@ -2470,7 +2476,7 @@ fn redact_project(
         dir.join(format!("{name}.SemanticModel")),
         dir.join(format!("{name}.Report")),
     ];
-    let renamed = |rel: &str| -> PathBuf {
+    let renamed = |dir: &Path, rel: &str| -> PathBuf {
         let (top, rest) = rel.split_once('/').map_or((rel, None), |(t, r)| (t, Some(r)));
         let lower = top.to_ascii_lowercase();
         let suffix = [".pbip", ".SemanticModel", ".Report"]
@@ -2479,47 +2485,46 @@ fn redact_project(
         let top = suffix.map_or_else(|| top.to_string(), |s| format!("{name}{s}"));
         rest.map_or_else(|| dir.join(&top), |r| dir.join(&top).join(r))
     };
-    let fill = || -> Result<(), String> {
+    // (the folder is nobody else's yet, and is held: no file of it is held in its turn)
+    let fill = |dir: &Path| -> Result<(), String> {
+        let mut texts_of = bicraft_env::changes::Changes::new();
         for (f, new_text) in files.iter().zip(&texts) {
-            let to = renamed(&f.rel);
+            let to = renamed(dir, &f.rel);
             if model_text(&f.rel) {
                 continue;
             }
             match (&f.text, new_text) {
                 (Some((old, enc)), text) => {
                     let text = rename_project(&f.rel, text.as_ref().unwrap_or(old), &old_name, &name);
-                    write_file(&to, &bicraft_opc::encode_text(&text, *enc))?;
+                    texts_of.write(to, bicraft_opc::encode_text(&text, *enc));
                 }
                 (None, _) => {
-                    // (gone again when nothing comes to be in it)
-                    let made = to.parent().filter(|d| !d.as_os_str().is_empty()).map(|d| {
-                        bicraft_env::files::create_dirs(d).map_err(|e| format!("{}: {e}", d.display()))
-                    });
-                    let _made = made.transpose()?;
-                    bicraft_env::files::copy(&f.from, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+                    bicraft_env::deadline::check().map_err(|e| e.to_string())?;
+                    // (its content alone: a file marked read-only gives no such copy)
+                    let copy = || -> std::io::Result<()> {
+                        to.parent().map_or(Ok(()), std::fs::create_dir_all)?;
+                        let from = &mut std::fs::File::open(&f.from)?;
+                        std::io::copy(from, &mut std::fs::File::create(&to)?).map(drop)
+                    };
+                    copy().map_err(|e| format!("{}: {}", to.display(), bicraft_env::files::explain(&e)))?;
                 }
             }
         }
         for (rel, text) in &whole {
-            write_file(&renamed(rel), text.as_bytes())?;
+            texts_of.write(renamed(dir, rel), text.as_bytes().to_vec());
         }
+        texts_of.apply_new().map_err(|e| e.to_string())?;
         if let Some(bytes) = &cache {
-            let project = bicraft_pbip::locate(out).map_err(|e| e.to_string())?;
+            let project =
+                bicraft_pbip::locate(&dir.join(format!("{name}.pbip"))).map_err(|e| e.to_string())?;
             bicraft_pbip::write_cache_abf(&project, bytes)
                 .map_err(|e| format!("the copy's .pbi/cache.abf cannot be written: {e}"))?;
         }
         Ok(())
     };
-    if let Err(e) = fill() {
-        for w in &written {
-            let _ = if w.is_dir() {
-                std::fs::remove_dir_all(w)
-            } else {
-                std::fs::remove_file(w)
-            };
-        }
-        return Err(format!("the copy could not be written (nothing was kept): {e}"));
-    }
+    // (all of the copy or none: a process stopped on the way leaves nothing of it)
+    bicraft_pbip::copy_whole(&dir, &name, fill)
+        .map_err(|e| format!("the copy could not be written (nothing was kept): {e}"))?;
     Ok(written)
 }
 
@@ -2663,6 +2668,13 @@ fn redact_data_model(
         Some((bytes, n))
     } else {
         None
+    };
+    // the files that a deleted table or column left
+    let now = written.as_ref().map_or(bytes, |(b, _)| b.as_slice());
+    let written = match bicraft_pbix::metadata_save::without_unlisted_files(now, &limits) {
+        Ok(Some(clean)) => Some((clean, r.data.len())),
+        // (the check tells those that stay)
+        Ok(None) | Err(_) => written,
     };
     let now = written.as_ref().map_or(bytes, |(b, _)| b.as_slice());
     match bicraft_pbix::metadata_save::without_deleted_rows(now, &limits) {

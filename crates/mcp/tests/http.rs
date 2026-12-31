@@ -707,7 +707,7 @@ fn loopback_servers_refuse_other_addresses() {
     assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
 }
 
-// ---- server mode: each workspace is a sandbox (docs/server-mode.md) ------------------------
+// ---- server mode: each workspace is a sandbox (docs/server/server-mode.md) ------------------------
 
 /// The tool result of a JSON reply.
 fn tool_result(r: &Response) -> Value {

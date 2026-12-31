@@ -1,4 +1,4 @@
-//! BIcraft's own visuals, built in by default (ROADMAP M12.4, docs/community-visuals.md "Built in
+//! BIcraft's own visuals, built in by default (ROADMAP M12.4, docs/dev/community-visuals.md "Built in
 //! by default"): the registry of the custom visuals whose TypeScript BIcraft ships and packages
 //! itself (`bicraft_tsbuild`, `crate::visual_project`). The Visualizations pane lists them next to
 //! the built-in types (the snapshot's `report.bicraft_visuals`); `visual.add` and `visual.set_type`
@@ -18,8 +18,40 @@ use serde_json::{Value, json};
 use crate::Session;
 use crate::visual_project::Project;
 
-/// A built visual: its `.pbiviz` bytes and the body of its `resources/<guid>.pbiviz.json`.
-pub(crate) type Built = (Vec<u8>, Vec<u8>);
+/// A built visual: the two entries of its package. A report holds them as they are; the `.pbiviz` file they make
+/// is zipped only for who asks for that file ([`Built::pbiviz`]).
+pub(crate) struct Built {
+    /// `package.json`, then `resources/<guid>.pbiviz.json`: their names and bytes.
+    files: [(String, Vec<u8>); 2],
+    zipped: OnceLock<Result<Vec<u8>, String>>,
+}
+
+impl Built {
+    /// The package of the visual of `kind`, whose project is `p`: its script is the one compiled when BIcraft was
+    /// built, or is compiled now when there is none.
+    pub(crate) fn of(kind: &str, p: &Project) -> Result<Self, String> {
+        let js = match crate::ready_scripts::script(kind, p) {
+            Some(js) => js,
+            None => crate::visual_project::build(p)?.js,
+        };
+        Ok(Self {
+            files: crate::visual_project::package_files(p, &js)?,
+            zipped: OnceLock::new(),
+        })
+    }
+
+    /// The bytes of its `resources/<guid>.pbiviz.json`.
+    pub(crate) fn body(&self) -> &[u8] {
+        let [_, (_, body)] = &self.files;
+        body
+    }
+
+    /// Its `.pbiviz` file, zipped the first time.
+    pub(crate) fn pbiviz(&self) -> Result<&[u8], String> {
+        let zip = || crate::visual_project::zip(self.files.clone());
+        self.zipped.once(zip).as_deref().map_err(Clone::clone)
+    }
+}
 
 /// One of BIcraft's visuals.
 pub(crate) struct BuiltinVisual {
@@ -90,6 +122,8 @@ pub(crate) const VISUALS: &[BuiltinVisual] = &[
     pack(&crate::chart_pack::VISUALS[9]),
     pack(&crate::chart_pack::VISUALS[10]),
     pack(&crate::chart_pack::VISUALS[11]),
+    pack(&crate::chart_pack::VISUALS[12]),
+    pack(&crate::chart_pack::VISUALS[13]),
 ];
 
 /// The registry entry of a chart visual of the first pack's part A.
@@ -188,14 +222,7 @@ impl BuiltinVisual {
         if container {
             return crate::visual_catalog::container_color(object, property);
         }
-        let caps = if let Some(d) = crate::bvis::def_of_type(self.guid) {
-            crate::bvis::capabilities(d)
-        } else if let Some(d) = crate::chart_pack::def_of_type(self.guid) {
-            crate::chart_pack::capabilities(d)
-        } else {
-            crate::spec_visual::capabilities()
-        };
-        caps.get("objects")
+        self.objects()
             .and_then(|o| {
                 o.get(object)?
                     .get("properties")?
@@ -203,6 +230,24 @@ impl BuiltinVisual {
                     .pointer("/type/fill")
             })
             .is_some()
+    }
+
+    /// The formatting objects its capabilities declare, written once per process: a command asks for them at each
+    /// colour it sets.
+    fn objects(&self) -> Option<&'static Value> {
+        static OBJECTS: [OnceLock<Value>; VISUALS.len()] = [const { OnceLock::new() }; VISUALS.len()];
+        let at = VISUALS.iter().position(|b| b.guid == self.guid)?;
+        let declared = || {
+            let mut caps = if let Some(d) = crate::bvis::def_of_type(self.guid) {
+                crate::bvis::capabilities(d)
+            } else if let Some(d) = crate::chart_pack::def_of_type(self.guid) {
+                crate::chart_pack::capabilities(d)
+            } else {
+                crate::spec_visual::capabilities()
+            };
+            caps.get_mut("objects").map(Value::take).unwrap_or_default()
+        };
+        Some(OBJECTS.get(at)?.once(declared))
     }
 
     /// Path of its `.pbiviz.json` in the report.
@@ -215,22 +260,13 @@ impl BuiltinVisual {
 /// `cell`).
 pub(crate) fn build_once(
     cell: &'static OnceLock<Result<Built, String>>,
+    kind: &str,
     display_name: &str,
     project: fn() -> Result<Project, String>,
 ) -> Result<&'static Built, String> {
-    cell.once(|| {
-        let p = project()?;
-        let out = crate::visual_project::build(&p)?;
-        let files = crate::visual_project::package_files(&p, &out.js)?;
-        let body = files
-            .iter()
-            .find(|(n, _)| n.ends_with(".pbiviz.json"))
-            .map(|(_, b)| b.clone())
-            .ok_or("internal: the package has no .pbiviz.json")?;
-        Ok((crate::visual_project::package(&p, &out.js)?, body))
-    })
-    .as_ref()
-    .map_err(|e| format!("cannot build the {display_name} visual: {e}"))
+    cell.once(|| Built::of(kind, &project()?))
+        .as_ref()
+        .map_err(|e| format!("cannot build the {display_name} visual: {e}"))
 }
 
 /// Whether the report registers `b`'s package with its metadata item named as its file (an item
@@ -265,8 +301,14 @@ fn embedded_version(r: &Report, b: &BuiltinVisual) -> Option<String> {
         .bytes
         .strip_prefix(&[0xEF, 0xBB, 0xBF][..])
         .unwrap_or(&res.bytes);
-    let doc: Value = serde_json::from_slice(body).ok()?;
-    doc.pointer("/visual/version")
+    // (its script, nearly all of the file, is passed over)
+    #[derive(serde::Deserialize)]
+    struct Document {
+        visual: Value,
+    }
+    let doc: Document = serde_json::from_slice(body).ok()?;
+    doc.visual
+        .get("version")
         .and_then(Value::as_str)
         .map(|v| v.chars().take(40).collect())
 }
@@ -281,6 +323,21 @@ pub(crate) fn draws_earlier(r: &Report, b: &BuiltinVisual) -> bool {
     embedded_version(r, b)
         .and_then(|v| compare(&v, PLAIN))
         .is_some_and(|o| o == Ordering::Less)
+}
+
+/// The first version of the visuals that draws a visual identity (docs/formats/visual-identity.md).
+const IDENTITY: &str = "2.1.0.0";
+/// The same for the Line / Area+, whose 2.1.0.0 is its events.
+const IDENTITY_LINES: &str = "2.2.0.0";
+
+/// Whether the version of `b` the report holds draws an identity: Power BI draws the visual with that
+/// package, so BIcraft's renderer shows none that the package would not.
+pub(crate) fn draws_identity(r: &Report, b: &BuiltinVisual) -> bool {
+    let lines = crate::chart_pack::linearea::DEF.guid;
+    let first = if b.guid == lines { IDENTITY_LINES } else { IDENTITY };
+    embedded_version(r, b)
+        .and_then(|v| compare(&v, first))
+        .is_none_or(|o| o != Ordering::Less)
 }
 
 /// `a.b.c.d` versions compared part by part; `None` when one does not read.
@@ -299,27 +356,47 @@ fn compare(a: &str, b: &str) -> Option<Ordering> {
     Some(a.cmp(&b))
 }
 
+/// Builds the packages of BIcraft's visuals among `types` (names or guids) side by side, for what is about
+/// to add several: each takes some hundredths of a second, once per process. An error is left to [`ensure`], which says it.
+pub(crate) fn make_ready<'a>(types: impl Iterator<Item = &'a str>) {
+    let mut wanted: Vec<&'static BuiltinVisual> = Vec::new();
+    for b in types.filter_map(find) {
+        if !wanted.iter().any(|x| x.guid == b.guid) {
+            wanted.push(b);
+        }
+    }
+    bicraft_scan::pool::run(wanted.len(), |i| {
+        if let Some(b) = wanted.get(i) {
+            let _ = (b.package)(b.guid);
+        }
+    });
+}
+
 /// Embeds `b`'s package in the session's report unless it holds this build or a newer version;
 /// returns whether it did. Refused (before any change) on a legacy report, as
 /// `visual.import_custom` is.
 pub(crate) fn ensure(s: &mut Session, b: &BuiltinVisual) -> Result<bool, String> {
-    let (pkg, body) = (b.package)(b.guid)?;
+    let built = (b.package)(b.guid)?;
     {
         let r = crate::report::report_ref(s)?;
         if registered(r, b) {
             let same = r
                 .resources
                 .iter()
-                .any(|x| x.path.replace('\\', "/") == b.metadata_path() && x.bytes == *body);
+                .any(|x| x.bytes == built.body() && x.path.replace('\\', "/") == b.metadata_path());
+            // (its version is read, a large file to parse, only when it is another build's)
+            if same {
+                return Ok(false);
+            }
             let newer = embedded_version(r, b)
                 .and_then(|v| compare(&v, b.version))
                 .is_some_and(|o| o == Ordering::Greater);
-            if same || newer {
+            if newer {
                 return Ok(false);
             }
         }
     }
-    crate::custom_visuals::visual_import_custom(s, &json!({"data": crate::render::base64(pkg)}))?;
+    crate::custom_visuals::embed(s, b.guid, &built.files)?;
     Ok(true)
 }
 
@@ -411,6 +488,8 @@ pub(crate) const EXPORT_NAMES: &[&str] = &[
     "bicraftCard",
     "bicraftListSlicer",
     "bicraftMatrix",
+    "bicraftMap",
+    "bicraftRing",
 ];
 
 /// Most names `visual.export_bicraft_visual` takes in one list.
@@ -491,7 +570,7 @@ pub(crate) fn visual_export_bicraft_visual(_s: &mut Session, p: &Value) -> Resul
     // every package is built before anything is written
     let mut built = Vec::with_capacity(picks.len());
     for b in &picks {
-        built.push((*b, &(b.package)(b.guid)?.0));
+        built.push((*b, (b.package)(b.guid)?.pbiviz()?));
     }
     let _ends = crate::server_limits::all_of_it()?;
     let mut files = Vec::with_capacity(built.len());
@@ -538,7 +617,8 @@ mod tests {
                 "{}",
                 b.version
             );
-            let read = bicraft_pbix::pbiviz::read_pbiviz(&(b.package)(b.guid).unwrap().0).unwrap();
+            let read =
+                bicraft_pbix::pbiviz::read_pbiviz((b.package)(b.guid).unwrap().pbiviz().unwrap()).unwrap();
             assert_eq!(read.guid, b.guid);
             assert_eq!(read.version.as_deref(), Some(b.version));
         }
@@ -563,7 +643,9 @@ mod tests {
             assert_eq!(b.role_names(), names, "{}", d.name);
             assert!((b.icon)(b.guid).is_ok());
         }
-        assert_eq!(VISUALS.len(), 17);
+        // (and the Spec visual)
+        let made = crate::chart_pack::VISUALS.len() + crate::bvis::DEFS.len();
+        assert_eq!(VISUALS.len(), made + 1);
     }
 
     /// Every visual has its own icon (ROADMAP M12.4): a 20×20 PNG drawn from its drawing in
@@ -596,7 +678,7 @@ mod tests {
             );
             assert!(!seen.contains(&png), "{}: its icon is another visual's", b.name);
             seen.push(png.clone());
-            let body: Value = serde_json::from_slice(&(b.package)(b.guid).unwrap().1).unwrap();
+            let body: Value = serde_json::from_slice((b.package)(b.guid).unwrap().body()).unwrap();
             assert_eq!(
                 body["content"]["iconBase64"],
                 format!("data:image/png;base64,{}", crate::render::base64(&png)),

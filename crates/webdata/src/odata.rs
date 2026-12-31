@@ -881,7 +881,8 @@ fn compares_local_datetime(p: &Pred) -> bool {
         Pred::In { values, .. } => values.iter().any(local),
         Pred::And(v) | Pred::Or(v) => v.iter().any(compares_local_datetime),
         Pred::Collated { pred, .. } => compares_local_datetime(pred),
-        Pred::IsNull(_) | Pred::NotNull(_) => false,
+        Pred::Not(p) => compares_local_datetime(p),
+        Pred::IsNull(_) | Pred::NotNull(_) | Pred::AnyCase { .. } => false,
     }
 }
 
@@ -919,6 +920,9 @@ pub fn filter_for(p: &Pred, legacy: bool) -> String {
         }
         // never built for OData: its columns carry no binary collation
         Pred::Collated { pred, .. } => filter_for(pred, legacy),
+        // never built either: `Source::folds_any_case` and `Source::folds_not` are not said
+        Pred::AnyCase { .. } => "false".into(),
+        Pred::Not(p) => format!("not ({})", filter_for(p, legacy)),
         Pred::And(parts) => parts
             .iter()
             .map(|p| format!("({})", filter_for(p, legacy)))
@@ -938,8 +942,8 @@ fn tests_null(p: &Pred, of: &impl Fn(&str) -> bool) -> bool {
     match p {
         Pred::IsNull(c) | Pred::NotNull(c) => of(c),
         Pred::And(v) | Pred::Or(v) => v.iter().any(|p| tests_null(p, of)),
-        Pred::Collated { pred, .. } => tests_null(pred, of),
-        Pred::Compare { .. } | Pred::In { .. } => false,
+        Pred::Collated { pred, .. } | Pred::Not(pred) => tests_null(pred, of),
+        Pred::Compare { .. } | Pred::In { .. } | Pred::AnyCase { .. } => false,
     }
 }
 
@@ -951,7 +955,13 @@ fn accepted(p: &Pred, properties: &[&str]) -> bool {
             !matches!(op, CmpOp::Ne) && properties.iter().any(|n| n.eq_ignore_ascii_case(column))
         }
         Pred::And(parts) => parts.iter().all(|p| accepted(p, properties)),
-        Pred::IsNull(_) | Pred::NotNull(_) | Pred::In { .. } | Pred::Or(_) | Pred::Collated { .. } => false,
+        Pred::IsNull(_)
+        | Pred::NotNull(_)
+        | Pred::In { .. }
+        | Pred::Or(_)
+        | Pred::Not(_)
+        | Pred::AnyCase { .. }
+        | Pred::Collated { .. } => false,
     }
 }
 
