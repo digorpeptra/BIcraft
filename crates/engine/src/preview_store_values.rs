@@ -1,5 +1,5 @@
 //! The distinct values of a column, by code (code 0: blank). A column of the backup with many
-//! values keeps what its file has (`docs/beyond-ram.md`, "Values read when a query needs them"):
+//! values keeps what its file has (`docs/dev/beyond-ram.md`, "Values read when a query needs them"):
 //! the data id of each code, and the `.dictionary` file as it is stored, read the first time a
 //! query needs a value. Counting ten million order numbers, grouping by a key or summing a column
 //! reads its codes only. A loaded column of many texts keeps them where they were read, one of many

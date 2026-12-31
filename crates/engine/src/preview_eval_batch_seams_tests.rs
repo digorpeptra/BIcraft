@@ -11,7 +11,8 @@
 //! `BICRAFT_FUZZ_CASES`, `BICRAFT_FUZZ_SEED` and `BICRAFT_FUZZ_FAILURES` as elsewhere; `BICRAFT_FUZZ_SHOWN=1` lists the cuts read:
 //! name, size in the program, size in the tests of the engine, threads that read it under a draw, those that had another size.
 //! `BICRAFT_FUZZ_REAL` names some to leave as they are. `BICRAFT_FUZZ_ROWS=140000`: tables of so many rows, which cross the
-//! program's own sizes; no cut is drawn, and a question that takes over ten seconds is left out.
+//! program's own sizes; no cut is drawn, and a question that takes over ten seconds is left out. `BICRAFT_FUZZ_MODEL=9` begins at
+//! that model of the seed (the last three digits that a failure says).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -100,7 +101,7 @@ fn within_seconds(s: &mut crate::Session, q: &str) -> Answer {
 }
 
 /// The cuts that make the answers differ: every other one real, they still do.
-fn fewest(cuts: &Cuts, differs: impl Fn(&Arc<Cuts>) -> bool) -> Vec<(String, usize)> {
+pub(super) fn fewest(cuts: &Cuts, differs: impl Fn(&Arc<Cuts>) -> bool) -> Vec<(String, usize)> {
     let mut left = cuts.clone();
     let names: Vec<&str> = seams::met().into_keys().collect();
     let mut size = names.len().div_ceil(2);
@@ -173,7 +174,8 @@ fn compared(
     let mut wrong: Vec<String> = Vec::new();
     let mut asked = 0usize;
     let large = var("BICRAFT_FUZZ_ROWS", 0) > 0;
-    'models: for m in 0..cases.div_ceil(PER_MODEL) {
+    let first = var("BICRAFT_FUZZ_MODEL", 0);
+    'models: for m in first..first.saturating_add(cases.div_ceil(PER_MODEL)) {
         let seed = start.wrapping_mul(1_000).wrapping_add(m);
         let mut r = Rng(seed);
         let d = model(&mut r);
@@ -588,6 +590,55 @@ fn asked_over_many_rows() {
                 By::Present => evaluate(&mut s, q, true),
             });
             println!("  {by:?} {:?}: {}", asked.elapsed(), shown(&a));
+        }
+    }
+}
+
+/// The sum of a column of doubles, by month, is that of its rows added here one by one: of a table longer than the program's own
+/// sizes, as an import leaves it or with its codes, by the plan or not, on one thread and on several (G1363).
+#[test]
+fn a_sum_of_a_large_table_is_that_of_its_rows() {
+    use bicraft_vertipaq::CellValue as Cell;
+    let mut r = Rng(152_633_345_009);
+    let rows = 140_000 + r.below(3);
+    let d = wider_of_rows(&mut r, rows);
+    let months: std::collections::HashMap<u64, i64> = (d.values("Cal", "Date").iter())
+        .zip(d.values("Cal", "Month"))
+        .filter_map(|(day, month)| match (day, month) {
+            (Cell::DateTime(day), Cell::Int(month)) => Some((day.to_bits(), *month)),
+            _ => None,
+        })
+        .collect();
+    let mut want: std::collections::BTreeMap<i64, (f64, u64)> = Default::default();
+    for (day, weight) in d.values("Sales", "Date").iter().zip(d.values("Sales", "Weight")) {
+        let Cell::DateTime(day) = day else { continue };
+        let Some(month) = months.get(&day.to_bits()) else {
+            continue;
+        };
+        let sum = want.entry(*month).or_default();
+        sum.1 += 1;
+        if let Cell::Real(x) = weight {
+            sum.0 += x;
+        }
+    }
+    assert!(want.len() > 1, "{want:?}");
+    let q = "EVALUATE SUMMARIZECOLUMNS(Cal[Month], \"v\", SUM(Sales[Weight]), \"n\", COUNTROWS(Sales))";
+    let whole = Arc::new(Cuts::whole());
+    for by in [By::Blocks, By::Present] {
+        for (threads, waiting) in THREADS.into_iter().flat_map(|n| [(n, false), (n, true)]) {
+            let answer = answered(&d, q, by, &whole, threads, waiting).unwrap();
+            let got = answer["results"][0]["rows"].as_array().unwrap();
+            let same = |(month, (sum, rows)): (&i64, &(f64, u64))| {
+                got.iter().any(|row| {
+                    row["Cal[Month]"].as_i64() == Some(*month)
+                        && row["[n]"].as_u64() == Some(*rows)
+                        && row["[v]"]
+                            .as_f64()
+                            .is_some_and(|v| (v - sum).abs() <= sum.abs() * 1e-9)
+                })
+            };
+            let told = format!("{by:?}, {threads} threads, waiting {waiting}: {got:?} for {want:?}");
+            assert!(got.len() == want.len() && want.iter().all(same), "{told}");
         }
     }
 }

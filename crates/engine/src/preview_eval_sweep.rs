@@ -1,4 +1,4 @@
-//! A running total over the cells of a grouping by day (`docs/storage-engine.md`, "Running totals in
+//! A running total over the cells of a grouping by day (`docs/dev/storage-engine.md`, "Running totals in
 //! one pass"; G490): `CALCULATE([Sales], FILTER(ALLSELECTED('Date'[Date]), 'Date'[Date] <=
 //! MAX('Date'[Date])))` by `'Date'[Date]`.
 //! Role: evaluate measure cell (fast-path)

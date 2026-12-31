@@ -1,4 +1,4 @@
-//! Theme and formatting for the live-viewer snapshot (M8.2, `docs/view-snapshot.md`).
+//! Theme and formatting for the live-viewer snapshot (M8.2, `docs/dev/view-snapshot.md`).
 //!
 //! Role: convert theme colour
 //!
@@ -46,7 +46,7 @@ pub(crate) struct Theme {
     text_classes: Map<String, Value>,
     /// The structural colour classes ([`COLOR_CLASSES`]) the base theme file and the custom
     /// theme set (theme key → colour, the custom theme's winning): what Desktop colours its texts
-    /// and grids with before a look's own defaults (docs/render.md, "Theme colour classes").
+    /// and grids with before a look's own defaults (docs/dev/render.md, "Theme colour classes").
     classes: Map<String, Value>,
     /// `visualStyles` of the base then the custom theme (later entries win).
     styles: Vec<Value>,
@@ -819,7 +819,7 @@ pub(crate) fn visual_format(v: &Visual, theme: Option<&Theme>) -> Value {
         ("display_units", &["secLabelDisplayUnits"]),
         ("precision", &["secLabelPrecision"]),
     ];
-    let objects: [(&str, &str, &[PropMap<'_>]); 10] = [
+    let objects: [(&str, &str, &[PropMap<'_>]); 11] = [
         (
             "title",
             "title",
@@ -850,6 +850,19 @@ pub(crate) fn visual_format(v: &Visual, theme: Option<&Theme>) -> Value {
                 ("show", &["show"]),
                 ("color", &["color"]),
                 ("radius", &["radius"]),
+                ("width", &["width"]),
+            ],
+        ),
+        (
+            "shadow",
+            "dropShadow",
+            &[
+                ("show", &["show"]),
+                ("color", &["color"]),
+                ("transparency", &["transparency"]),
+                ("angle", &["angle"]),
+                ("distance", &["shadowDistance"]),
+                ("blur", &["shadowBlur"]),
             ],
         ),
         (

@@ -103,7 +103,7 @@ impl Handle {
         pos2(r.min.x + r.width() * fx, r.min.y + r.height() * fy)
     }
 
-    fn cursor(self) -> CursorIcon {
+    pub(crate) fn cursor(self) -> CursorIcon {
         match self {
             Handle::N | Handle::S => CursorIcon::ResizeVertical,
             Handle::E | Handle::W => CursorIcon::ResizeHorizontal,
@@ -239,6 +239,9 @@ fn live_every(app: &App) -> f64 {
     let ms: f64 = img.visuals.iter().filter_map(|v| v.render_ms).sum();
     (ms * 5.0 / 1000.0).clamp(LIVE_EVERY, 1.0)
 }
+
+/// The live drawings whose rectangles are known.
+const LIVE_KNOWN: usize = 8;
 
 /// The view key of live drawings (its high bit; the rest a hash of the rectangles).
 const LIVE_VIEW: u64 = 1 << 62;
@@ -1281,8 +1284,14 @@ pub(crate) fn live(app: &mut App, now: f64) -> Option<(crate::source::Loaded, u6
                 let view = LIVE_VIEW | (h.finish() >> 2);
                 app.canvas.live_drawn.retain(|(v, _)| *v != view);
                 app.canvas.live_drawn.push((view, rects.clone()));
-                if app.canvas.live_drawn.len() > 8 {
-                    let _ = app.canvas.live_drawn.remove(0);
+                // the one on screen stays known however many are made before the next is drawn:
+                // without its rectangles the visuals would lose their content
+                let on_screen = app.shown.as_ref().map(|(k, _)| k.view);
+                let drawn = &mut app.canvas.live_drawn;
+                if drawn.len() > LIVE_KNOWN
+                    && let Some(old) = drawn.iter().position(|(v, _)| on_screen != Some(*v))
+                {
+                    let _ = drawn.remove(old);
                 }
                 app.canvas.live = Some(Live {
                     seq: l.seq,
@@ -1330,6 +1339,14 @@ pub(crate) fn live_behind(app: &App, now: f64) -> Option<f64> {
 /// Whether `view` is one of the latest live drawings of a resize.
 pub(crate) fn is_live_view(app: &App, view: u64) -> bool {
     view & LIVE_VIEW != 0 && app.canvas.live_drawn.iter().any(|(v, _)| *v == view)
+}
+
+/// Whether the live drawing on screen stays while the page of snapshot `seq` is drawn after a
+/// release: the older drawing of the page itself has the resized visuals at their old size.
+pub(crate) fn keeps_live(app: &App, page: usize, seq: u64) -> bool {
+    let on_screen = app.shown.as_ref().map(|(k, _)| *k);
+    app.canvas.resized.is_some()
+        && on_screen.is_some_and(|k| k.page == page && k.seq < seq && is_live_view(app, k.view))
 }
 
 /// Where the live drawing on screen has the resized visuals (report pixels), when the page
@@ -2027,6 +2044,7 @@ pub fn pasted(app: &mut App, v: &Value) {
             w = warnings
         )
     };
+    crate::fields_dialog::after_paste(app, v);
 }
 
 // ---------------------------------------------------------------------------------------------

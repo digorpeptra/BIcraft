@@ -1,15 +1,17 @@
 //! What the answer of a visual lacks for want of time, rows or memory, when it is given all the same
 //! (`data.cut_short`): `[{what, why}]`, `what` the thing that is missing or in another order and `why` the
 //! reason, in English. The renderer and the viewer's page say it under the drawing in the reader's
-//! language, an export and `visual.rows` give it to their caller (docs/drawing-limits.md "What was cut
+//! language, an export and `visual.rows` give it to their caller (docs/dev/drawing-limits.md "What was cut
 //! short").
 //!
 //! Role: format visual warning
 
+use bicraft_report::{FieldRef, Visual};
 use serde_json::{Map, Value, json};
 
+use super::filters::{Cond, Item, Operand};
 use super::store::Miss;
-use super::{Ctx, State};
+use super::{Ctx, Fail, Out, State, general};
 
 /// The key of a visual's data that says what it lacks.
 pub(crate) const CUT_SHORT: &str = "cut_short";
@@ -108,6 +110,61 @@ impl Ctx<'_> {
         }
         self.st.note_lack(Lacks::Order, why);
     }
+}
+
+/// `f`, why visual `v` is refused, with the measures that make it so when it has too many combinations: those that
+/// have a value where there is no row, which gives the visual a row for each combination of its columns.
+pub(super) fn everywhere(ctx: &mut Ctx<'_>, v: &Visual, filters: &[Item], f: Fail) -> Fail {
+    let Fail::Unsupported(why) = &f else { return f };
+    if !why.ends_with(general::CANDIDATES_CAP) {
+        return f;
+    }
+    // (a column of each table grouped by empties it)
+    let mut columns = Vec::new();
+    let mut tables: Vec<&str> = Vec::new();
+    let mut measures = Vec::new();
+    for b in &v.fields {
+        match &b.field {
+            FieldRef::Column { table, column } if !tables.contains(&table.as_str()) => {
+                tables.push(table);
+                columns.push(Item::Cond(Cond::In {
+                    exprs: vec![Operand::Col {
+                        table: table.clone(),
+                        column: column.clone(),
+                    }],
+                    rows: Vec::new(),
+                }));
+            }
+            m @ FieldRef::Measure { .. } => measures.push(m.clone()),
+            _ => {}
+        }
+    }
+    if columns.is_empty() || measures.is_empty() {
+        return f;
+    }
+    // no row of any of the tables grouped by
+    let none: Vec<Item> = filters.iter().cloned().chain(columns).collect();
+    let mut names: Vec<String> = Vec::new();
+    for m in &measures {
+        let one = general::values_in(ctx, std::slice::from_ref(m), &none);
+        if let (Ok(got), FieldRef::Measure { measure, .. }) = (one, m)
+            && got.first().is_some_and(|x| !matches!(x, Out::Blank))
+        {
+            names.push(format!("[{measure}]"));
+        }
+    }
+    if names.is_empty() {
+        return f;
+    }
+    let (have, them) = match names.len() {
+        1 => ("has", "it"),
+        _ => ("have", "them"),
+    };
+    Fail::Unsupported(format!(
+        "{} {have} a value where there is no row, so the visual has a row for every combination of its columns: make \
+         {them} blank there (AVERAGEX(T, T[x] + 1), not AVERAGE(T[x]) + 1): {why}",
+        names.join(", ")
+    ))
 }
 
 /// Says in `o`, the data of a visual, that it lacks `what`: the first reason is kept.

@@ -2,11 +2,13 @@
 //! their graphics state, text state and text-showing operators, form XObjects followed, each
 //! shown glyph placed in user space with the direction it runs in; the straight horizontal and vertical lines that painted
 //! paths draw (§8.5) are kept for ruled tables. Images are only noted, so a page with nothing
-//! but images can say it has no text.
+//! but images can say it has no text. Text that nobody sees is left out: outside the page or the
+//! clipping path (§8.5.4), in a layer that is off (§8.11), in the white of the paper with nothing painted
+//! under it.
 //!
 //! Role: parse pdf text
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use super::doc::Doc;
@@ -33,6 +35,37 @@ const MIN_RULE: f64 = 2.0;
 const STRAIGHT: f64 = 0.5;
 
 type Matrix = [f64; 6];
+
+/// A rectangle: its left, bottom, right and top.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Area(pub(crate) [f64; 4]);
+
+impl Area {
+    /// The one around `points`; `None` without any.
+    fn around(points: impl IntoIterator<Item = (f64, f64)>) -> Option<Self> {
+        let mut out: Option<[f64; 4]> = None;
+        for (x, y) in points {
+            let [a, b, c, d] = out.unwrap_or([x, y, x, y]);
+            out = Some([a.min(x), b.min(y), c.max(x), d.max(y)]);
+        }
+        out.map(Area)
+    }
+
+    pub(crate) fn and(self, other: Area) -> Area {
+        let ([a, b, c, d], [e, f, g, h]) = (self.0, other.0);
+        Area([a.max(e), b.max(f), c.min(g), d.min(h)])
+    }
+
+    fn holds(&self, (x, y): (f64, f64)) -> bool {
+        let [a, b, c, d] = self.0;
+        a <= x && x <= c && b <= y && y <= d
+    }
+}
+
+/// Painted areas kept to tell white text on a dark ground from text nobody sees; past them, all is kept.
+const MAX_PAINTED: usize = 4_096;
+/// A line this wide may be the ground of a text.
+const WIDE_LINE: f64 = 6.0;
 
 const IDENTITY: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
@@ -65,6 +98,13 @@ struct State {
     scale: f64,
     leading: f64,
     rise: f64,
+    /// Where something shows; `None`: everywhere.
+    clip: Option<Area>,
+    /// The colour that fills shapes and text is the white of the paper.
+    pale: bool,
+    /// The same of the colour of lines.
+    pale_line: bool,
+    line_width: f64,
 }
 
 /// Graphics states a `q` may save.
@@ -87,19 +127,82 @@ pub(crate) struct Run<'d, 'a> {
     doc: &'d mut Doc<'a>,
     out: PageText,
     fonts: HashMap<u32, Rc<Font>>,
+    /// The part of the page that shows.
+    page: Option<Area>,
+    /// The layers that are off, by their object.
+    off: Rc<HashSet<u32>>,
+    /// What is painted in another colour than the paper's.
+    painted: Vec<Area>,
 }
 
 impl<'d, 'a> Run<'d, 'a> {
-    pub(crate) fn new(doc: &'d mut Doc<'a>) -> Self {
+    pub(crate) fn new(doc: &'d mut Doc<'a>, page: Option<Area>, off: Rc<HashSet<u32>>) -> Self {
         Run {
             doc,
             out: PageText::default(),
             fonts: HashMap::new(),
+            page,
+            off,
+            painted: Vec::new(),
         }
     }
 
-    pub(crate) fn finish(self) -> PageText {
+    pub(crate) fn finish(mut self) -> PageText {
+        // a page whose text is all white has a ground that was not seen
+        let some_shows = self.out.glyphs.iter().any(|g| !g.pale);
+        if some_shows && self.painted.len() < MAX_PAINTED {
+            let painted = std::mem::take(&mut self.painted);
+            self.out
+                .glyphs
+                .retain(|g| !g.pale || painted.iter().any(|a| a.holds(g.middle())));
+        }
         self.out
+    }
+
+    /// Notes what is painted, as far as it shows.
+    fn ground(&mut self, area: Option<Area>, clip: Option<Area>) {
+        let Some(area) = area.or(clip).or(self.page) else {
+            // all of a page whose size is not known
+            self.painted.resize(MAX_PAINTED, Area([0.0; 4]));
+            return;
+        };
+        if self.painted.len() < MAX_PAINTED {
+            self.painted.push(clip.map_or(area, |c| area.and(c)));
+        }
+    }
+
+    /// Whether the optional content `o` (a layer, or layers of which one that is on is enough) is off.
+    fn is_off(&mut self, o: Option<&Obj>) -> R<bool> {
+        let Some(o) = o.filter(|_| !self.off.is_empty()) else {
+            return Ok(false);
+        };
+        if let Obj::Ref(n) = o
+            && self.off.contains(n)
+        {
+            return Ok(true);
+        }
+        let Some(d) = self.doc.dict(Some(o))? else {
+            return Ok(false);
+        };
+        if get(&d, b"Type").and_then(Obj::name) != Some(b"OCMD") || get(&d, b"VE").is_some() {
+            return Ok(false);
+        }
+        let layers = match get(&d, b"OCGs") {
+            Some(one @ Obj::Ref(_)) => match self.doc.resolve(one)? {
+                Obj::Array(a) => a,
+                _ => vec![one.clone()],
+            },
+            Some(Obj::Array(a)) => a.clone(),
+            _ => return Ok(false),
+        };
+        let off = |o: &Obj| matches!(o, Obj::Ref(n) if self.off.contains(n));
+        Ok(!layers.is_empty()
+            && match get(&d, b"P").and_then(Obj::name) {
+                Some(b"AllOn") => layers.iter().any(off),
+                Some(b"AnyOff") => !layers.iter().any(off),
+                Some(b"AllOff") => !layers.iter().all(off),
+                _ => layers.iter().all(off),
+            })
     }
 
     fn problem(&mut self, why: String) {
@@ -109,9 +212,24 @@ impl<'d, 'a> Run<'d, 'a> {
     }
 
     /// Runs a content stream with its resources under the matrix `ctm`.
-    pub(crate) fn content(&mut self, data: &[u8], resources: &Dict, ctm: Matrix, forms: usize) -> R<()> {
+    pub(crate) fn content(&mut self, data: &[u8], resources: &Dict) -> R<()> {
+        self.run(data, resources, (IDENTITY, self.page, false), 0)
+    }
+
+    /// The same of a form too, with the clipping and the colour it is drawn under.
+    fn run(
+        &mut self,
+        data: &[u8],
+        resources: &Dict,
+        (ctm, clip, pale): (Matrix, Option<Area>, bool),
+        forms: usize,
+    ) -> R<()> {
         let mut st = State {
             ctm,
+            clip,
+            pale,
+            pale_line: false,
+            line_width: 1.0,
             font: None,
             size: 0.0,
             char_space: 0.0,
@@ -127,6 +245,10 @@ impl<'d, 'a> Run<'d, 'a> {
         // the path being built: its straight lines, current point and subpath start
         let mut path: Vec<Rule> = Vec::new();
         let (mut current, mut start) = ((0.0, 0.0), (0.0, 0.0));
+        // all its points, and whether it is to clip what follows
+        let (mut points, mut clips): (Option<Area>, bool) = (None, false);
+        // the marked content open, each whether it hides what is in it
+        let mut marked: Vec<bool> = Vec::new();
         let mut lex = Lexer::new(data, 0);
         loop {
             let tok = match lex.token() {
@@ -159,7 +281,86 @@ impl<'d, 'a> Run<'d, 'a> {
             };
             self.doc.tick(1)?;
             let num = |i: usize| ops.get(i).and_then(Obj::number).unwrap_or(0.0);
+            let all = |n: usize, v: f64| ops.len() == n && (0..n).all(|i| num(i) == v);
+            // the points the operator adds to the path
+            let pairs = match op {
+                b"m" | b"l" => 1,
+                b"c" => 3,
+                b"v" | b"y" => 2,
+                _ => 0,
+            };
+            let mut added: Vec<(f64, f64)> = (0..pairs)
+                .filter(|_| ops.len() >= 2 * pairs)
+                .map(|i| apply(&st.ctm, num(2 * i), num(2 * i + 1)))
+                .collect();
+            if op == b"re" && ops.len() >= 4 {
+                let (x, y, w, h) = (num(0), num(1), num(2), num(3));
+                added.extend(
+                    [(x, y), (x + w, y), (x + w, y + h), (x, y + h)].map(|(x, y)| apply(&st.ctm, x, y)),
+                );
+            }
+            if let Some(Area([a, b, c, d])) = Area::around(added) {
+                points = Area::around(
+                    points
+                        .iter()
+                        .flat_map(|p| [(p.0[0], p.0[1]), (p.0[2], p.0[3])])
+                        .chain([(a, b), (c, d)]),
+                );
+            }
             match op {
+                b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" if !st.pale => {
+                    self.ground(points, st.clip);
+                }
+                b"S" | b"s" if !st.pale_line && st.line_width >= WIDE_LINE => {
+                    let half = st.line_width / 2.0;
+                    let wide =
+                        points.map(|Area([a, b, c, d])| Area([a - half, b - half, c + half, d + half]));
+                    self.ground(wide, st.clip);
+                }
+                b"sh" => self.ground(None, st.clip),
+                _ => {}
+            }
+            if matches!(op, b"W" | b"W*") {
+                clips = true;
+            }
+            if matches!(
+                op,
+                b"n" | b"S" | b"s" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*"
+            ) {
+                if let Some(p) = points.take().filter(|_| clips) {
+                    st.clip = Some(st.clip.map_or(p, |c| c.and(p)));
+                }
+                clips = false;
+            }
+            match op {
+                b"g" => st.pale = all(1, 1.0),
+                b"rg" => st.pale = all(3, 1.0),
+                b"k" => st.pale = all(4, 0.0),
+                // (one component may be an ink: 1 is all of it)
+                b"sc" | b"scn" => st.pale = all(3, 1.0) || all(4, 0.0),
+                b"cs" => st.pale = false,
+                b"G" => st.pale_line = all(1, 1.0),
+                b"RG" => st.pale_line = all(3, 1.0),
+                b"K" => st.pale_line = all(4, 0.0),
+                b"SC" | b"SCN" => st.pale_line = all(3, 1.0) || all(4, 0.0),
+                b"CS" => st.pale_line = false,
+                b"w" => st.line_width = num(0) * st.ctm[0].hypot(st.ctm[1]),
+                b"BMC" | b"BDC" => {
+                    if marked.len() >= MAX_SAVED {
+                        return bad("marked content nested too deep");
+                    }
+                    let hidden = match (op, ops.first().and_then(Obj::name), ops.get(1)) {
+                        (b"BDC", Some(b"OC"), Some(Obj::Name(n))) => {
+                            let listed = self.doc.dict(get(resources, b"Properties"))?.unwrap_or_default();
+                            self.is_off(get(&listed, n))?
+                        }
+                        _ => false,
+                    };
+                    marked.push(hidden);
+                }
+                b"EMC" => {
+                    marked.pop();
+                }
                 b"q" => {
                     if saved.len() >= MAX_SAVED {
                         return bad("graphics states saved too deep");
@@ -251,15 +452,16 @@ impl<'d, 'a> Run<'d, 'a> {
                     }
                     if let Some(Obj::Str(s)) = ops.last() {
                         let s = s.clone();
-                        self.show(&st, &mut tm, &s)?;
+                        self.show(&st, &mut tm, &s, marked.contains(&true))?;
                     }
                 }
                 b"TJ" => {
                     if let Some(Obj::Array(items)) = ops.first() {
                         let items = items.clone();
+                        let hidden = marked.contains(&true);
                         for item in &items {
                             match item {
-                                Obj::Str(s) => self.show(&st, &mut tm, s)?,
+                                Obj::Str(s) => self.show(&st, &mut tm, s, hidden)?,
                                 other => {
                                     let n = other.number().unwrap_or(0.0);
                                     tm = mul(&translate(-n / 1000.0 * st.size * st.scale, 0.0), &tm);
@@ -268,7 +470,7 @@ impl<'d, 'a> Run<'d, 'a> {
                         }
                     }
                 }
-                b"Do" => {
+                b"Do" if !marked.contains(&true) => {
                     if let Some(n) = ops.first().and_then(Obj::name) {
                         let n = n.to_vec();
                         self.xobject(resources, &n, &st, forms)?;
@@ -276,6 +478,7 @@ impl<'d, 'a> Run<'d, 'a> {
                 }
                 b"BI" => {
                     self.out.images = true;
+                    self.image(&st);
                     skip_inline_image(&mut lex);
                 }
                 _ => {}
@@ -342,7 +545,15 @@ impl<'d, 'a> Run<'d, 'a> {
         Ok(Some(font))
     }
 
-    fn show(&mut self, st: &State, tm: &mut Matrix, s: &[u8]) -> R<()> {
+    /// An image is drawn: in the unit square of its space.
+    fn image(&mut self, st: &State) {
+        let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+        let area = Area::around(corners.map(|(x, y)| apply(&st.ctm, x, y)));
+        self.ground(area, st.clip);
+    }
+
+    /// Shows the string `s`; `hidden`: in a layer that is off, so that only what follows moves.
+    fn show(&mut self, st: &State, tm: &mut Matrix, s: &[u8], hidden: bool) -> R<()> {
         let Some(font) = st.font.clone() else {
             self.problem("text is shown without a font".into());
             return Ok(());
@@ -354,6 +565,10 @@ impl<'d, 'a> Run<'d, 'a> {
             ));
             return Ok(());
         }
+        let clip = match (st.clip, self.page) {
+            (Some(a), Some(b)) => Some(a.and(b)),
+            (a, b) => a.or(b),
+        };
         for (code, len) in font.codes(s) {
             self.doc.tick(1)?;
             let w = font.width(code);
@@ -368,7 +583,18 @@ impl<'d, 'a> Run<'d, 'a> {
                 (1.0, 0.0)
             };
             let size = st.size * (m[2] * m[2] + m[3] * m[3]).sqrt();
+            let glyph = Shown {
+                x,
+                y,
+                dir,
+                advance: w * unit,
+                size: size.abs(),
+                text: String::new(),
+                pale: st.pale,
+            };
+            let seen = !hidden && clip.is_none_or(|c| c.holds(glyph.middle()));
             match font.text(code) {
+                _ if !seen => {}
                 Ok(text) => {
                     if self.out.glyphs.len() >= self.doc.caps.max_glyphs {
                         return Err(PdfError::Limit(format!(
@@ -376,16 +602,11 @@ impl<'d, 'a> Run<'d, 'a> {
                             self.doc.caps.max_glyphs
                         )));
                     }
-                    let advance = w * unit;
-                    if [x, y, dir.0, dir.1, advance, size].iter().all(|v| v.is_finite()) {
-                        self.out.glyphs.push(Shown {
-                            x,
-                            y,
-                            dir,
-                            advance,
-                            size: size.abs(),
-                            text,
-                        });
+                    if [x, y, dir.0, dir.1, glyph.advance, size]
+                        .iter()
+                        .all(|v| v.is_finite())
+                    {
+                        self.out.glyphs.push(Shown { text, ..glyph });
                     }
                 }
                 Err(why) => self.problem(why),
@@ -410,8 +631,14 @@ impl<'d, 'a> Run<'d, 'a> {
         let Obj::Stream(d, _, _) = &obj else {
             return Ok(());
         };
+        if self.is_off(get(d, b"OC"))? {
+            return Ok(());
+        }
         match get(d, b"Subtype").and_then(Obj::name) {
-            Some(b"Image") => self.out.images = true,
+            Some(b"Image") => {
+                self.out.images = true;
+                self.image(st);
+            }
             Some(b"Form") => {
                 if forms >= MAX_FORMS {
                     return bad("form XObjects nested too deep");
@@ -433,7 +660,7 @@ impl<'d, 'a> Run<'d, 'a> {
                     }
                 };
                 let res = own.unwrap_or_else(|| resources.clone());
-                self.content(&data, &res, mul(&matrix, &st.ctm), forms + 1)?;
+                self.run(&data, &res, (mul(&matrix, &st.ctm), st.clip, st.pale), forms + 1)?;
             }
             _ => {}
         }

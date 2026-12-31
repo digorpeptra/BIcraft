@@ -396,6 +396,41 @@ fn a_project_holds_the_rows_of_a_new_table_until_its_save() {
     assert_eq!(told(&mut other, "Sales", &NAMES), rows);
 }
 
+/// G618: a PBIX's new table answers at once too, and the save writes its rows beside the others without asking the
+/// source; a table the file has is refreshed there.
+#[test]
+fn a_pbix_holds_the_rows_of_a_new_table_until_its_save() {
+    let db = Database::start();
+    let dir = TempDir::new("fetched-pbix-new");
+    let path = dir.path().join("shop.pbix");
+    let mut s = db.session();
+    run(&mut s, "model.refresh", refresh());
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let first = told(&mut s, "Sales", &NAMES);
+    let more = json!({"name": "More", "m": db.query("old"), "allow_connectors": ["postgresql"]});
+    run(&mut s, "table.import", more);
+    let bytes = std::fs::read(&path).unwrap();
+    let hold = |t: &str| json!({"allow_connectors": ["postgresql"], "tables": [t], "hold": true});
+    let out = run(&mut s, "model.refresh", hold("More"));
+    assert_eq!(out["held"], true, "{out}");
+    let held = told(&mut s, "More", &NAMES);
+    assert_ne!(held, first);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        bytes,
+        "nothing is written before the save"
+    );
+    let reads = db.reads();
+    run(&mut s, "file.save", json!({}));
+    assert_eq!(db.reads(), reads);
+    let mut other = Session::new();
+    run(&mut other, "file.open", json!({"path": path}));
+    assert_eq!(told(&mut other, "More", &NAMES), held);
+    assert_eq!(told(&mut other, "Sales", &NAMES), first);
+    let out = run(&mut s, "model.refresh", hold("Sales"));
+    assert_eq!(out["written"], true, "{out}");
+}
+
 /// Runs `id`, cancelled once it says that it loads the table `at`.
 fn cancelled_at(s: &mut Session, at: &'static str, id: &str, params: &Value) -> Result<Value, String> {
     let flag = Arc::new(AtomicBool::new(false));

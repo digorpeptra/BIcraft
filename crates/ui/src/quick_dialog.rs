@@ -127,6 +127,12 @@ pub const CALCS: &[Calc] = &[
         fr: "Variation d'un mois sur l'autre",
     },
     Calc {
+        id: "previous_period",
+        category: TIME,
+        en: "Previous period",
+        fr: "Période précédente",
+    },
+    Calc {
         id: "rolling_average",
         category: TIME,
         en: "Rolling average",
@@ -262,6 +268,7 @@ fn inputs(id: &str) -> Vec<Input> {
             Input::Number("before", "Periods before", "Périodes avant", "3"),
             Input::Number("after", "Periods after", "Périodes après", "0"),
         ],
+        "previous_period" => vec![BASE, DATE, Input::Period],
         "running_total" => vec![
             BASE,
             Input::Column("field", "Field", "Champ"),
@@ -298,6 +305,8 @@ pub struct QuickDialog {
     /// The measure's name (empty: the engine's default).
     pub name: String,
     pub problem: Option<String>,
+    /// The visual whose previous value the measure becomes once it is made: (page, visual).
+    pub compares: Option<(String, String)>,
 }
 
 /// A field picker's entry: (text the command takes, label, table, data type or `measure`).
@@ -314,7 +323,7 @@ fn table_ref(t: &str) -> String {
     }
 }
 
-fn bracket(n: &str) -> String {
+pub(crate) fn bracket(n: &str) -> String {
     format!("[{}]", n.replace(']', "]]"))
 }
 
@@ -371,7 +380,19 @@ pub fn open(app: &mut App, base: Option<&str>) {
         picked: Vec::new(),
         name: String::new(),
         problem: None,
+        compares: None,
     });
+}
+
+/// Opens the dialog on the measure of the period before `base`, for the ranking of `visual`: made, it
+/// is the visual's previous value.
+pub fn compare(app: &mut App, page: &str, visual: &str, base: Option<&str>) {
+    open(app, base);
+    if let Some(d) = &mut app.cmd.quick {
+        d.kind = "previous_period";
+        d.period = "year";
+        d.compares = Some((page.to_string(), visual.to_string()));
+    }
 }
 
 /// `measure.quick` without its kind (a ribbon, menu or palette click) opens the dialog; `base`
@@ -391,6 +412,14 @@ pub fn made(app: &mut App, v: &Value) {
     let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
     if let (Some(table), Some(measure)) = (text("table"), text("measure")) {
         app.panes.open.insert(format!("t:{table}"));
+        if let Some((page, visual)) = app.cmd.quick_compares.take() {
+            let field = format!("{}{}", table_ref(&table), bracket(&measure));
+            crate::panes::exec(
+                app,
+                "visual.bind",
+                json!({"page": page, "visual": visual, "role": "previous", "field": field}),
+            );
+        }
         app.cmd.quick_made = Some((table, measure));
     }
 }
@@ -557,6 +586,7 @@ fn footer(app: &mut App, ui: &mut Ui, d: &mut QuickDialog, l: Lang, close: &mut 
     if footer.ok() {
         match call(d, l) {
             Ok(c) => {
+                app.cmd.quick_compares = d.compares.take();
                 app.run(c, Then::QuickMade);
                 *close = true;
             }

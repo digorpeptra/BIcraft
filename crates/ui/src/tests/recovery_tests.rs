@@ -1,4 +1,4 @@
-//! Auto-recovery and autosave in the window (`crate::recovery`, docs/recovery.md): the prompt over
+//! Auto-recovery and autosave in the window (`crate::recovery`, docs/dev/recovery.md): the prompt over
 //! a real engine journal, the File view's list, the status bar's hint, the autosave preference
 //! and its runs, the same frames in both shells.
 
@@ -183,7 +183,7 @@ fn autosave_is_offered_for_projects_and_explains_otherwise() {
                 h.get_by_label_contains(text);
             }
         }
-        h.get_by_label("Unsaved edits are journaled for recovery (3 edits)");
+        h.get_by_label("Unsaved edits are kept (3 edits)");
         h.get_by_label("Off").click();
         steps(&mut h, 2);
         assert_eq!(h.state().prefs.autosave, Autosave::Off);

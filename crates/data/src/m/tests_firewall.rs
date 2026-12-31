@@ -186,13 +186,18 @@ fn a_file_value_reaches_a_web_request_only_when_the_levels_allow_it() {
             );
             let r = load_m_with(&e, &s.opts);
             let sent = s.web.lock().unwrap().clone();
-            if may_send(file, web) {
+            // (one partition: with a level each, data must be allowed both ways)
+            let set = |l: Option<Level>| !matches!(l, None | Some(Level::None));
+            let both = set(file) && set(web);
+            if may_send(file, web) && (!both || may_send(web, file)) {
                 assert!(r.is_ok(), "{file:?} -> {web:?}: {r:?}");
                 assert_eq!(sent, vec![format!("{WEB}?q=SECRET42")], "{file:?} -> {web:?}");
             } else {
                 let m = firewall_error(r);
                 let why = if file.is_none() {
                     "Query 'Q' (step 'R') combines data sources, and information about data privacy is required"
+                } else if both {
+                    "Query 'Q' (step 'R') is accessing data sources that have privacy levels which cannot be used together"
                 } else {
                     "Query 'Q' (step 'R') references other queries or steps"
                 };
@@ -219,7 +224,8 @@ fn sources_read_in_one_step_are_refused_with_the_combination_error() {
 }
 
 /// One step may read two sources only when data may go both ways between them, whichever it
-/// reads first; the same reads in two steps are judged by where the data goes.
+/// reads first; two steps of one query that reference no other query are one partition, and as one step
+/// (Learn, *Behind the scenes of the Data Privacy Firewall*, "Grouping").
 #[test]
 fn one_step_reads_only_sources_that_may_exchange_data() {
     let read = |s: &Setup, first_file: bool| {
@@ -248,13 +254,45 @@ fn one_step_reads_only_sources_that_may_exchange_data() {
             }
         }
     }
-    // a query that reads a public one and another step's organizational data
-    let s = setup(Some(Level::Organizational), Some(Level::Public), None);
-    let m = format!(
-        "let W = Web.Contents(\"{WEB}\"), F = {} in #table({{\"n\"}}, {{{{Binary.Length(W) + Text.Length(F)}}}})",
-        secret(&s)
-    );
-    load_m_with(&m, &s.opts).unwrap();
+    for (file, web, allowed) in [
+        (Level::Public, Level::Public, true),
+        (Level::Organizational, Level::Organizational, true),
+        (Level::Organizational, Level::Public, false),
+        (Level::Public, Level::Organizational, false),
+        (Level::Private, Level::Private, false),
+    ] {
+        for order in [
+            "Binary.Length(W) + Text.Length(F)",
+            "Text.Length(F) + Binary.Length(W)",
+        ] {
+            let mut s = setup(Some(file), Some(web), None);
+            let steps = format!("let W = Web.Contents(\"{WEB}\"), F = {}", secret(&s));
+            let one = format!("{steps} in #table({{\"n\"}}, {{{{{order}}}}})");
+            let r = load_m_with(&one, &s.opts);
+            if allowed {
+                assert!(r.is_ok(), "{file:?} {web:?} {order}: {r:?}");
+            } else {
+                let m = firewall_error(r);
+                assert!(
+                    m.contains("cannot be used together"),
+                    "{file:?} {web:?} {order}: {m}"
+                );
+            }
+            // each in a query of its own, a third combines what they read, beside steps of its own
+            s.opts.shared = vec![
+                ("Web1".into(), format!("Web.Contents(\"{WEB}\")")),
+                ("File1".into(), secret(&s)),
+            ];
+            let apart = format!("let W = Web1, F = File1, N = 1 in #table({{\"n\"}}, {{{{{order} + N}}}})");
+            load_m_with(&apart, &s.opts).unwrap_or_else(|e| panic!("{file:?} {web:?}: {e:?}"));
+            // a step that references another query is no part of the query's own partition
+            let beside = format!(
+                "let W = Web1, F = {} in #table({{\"n\"}}, {{{{{order}}}}})",
+                secret(&s)
+            );
+            load_m_with(&beside, &s.opts).unwrap_or_else(|e| panic!("{file:?} {web:?} {order}: {e:?}"));
+        }
+    }
 }
 
 #[test]
@@ -271,7 +309,7 @@ fn a_private_value_never_folds_into_a_less_private_source() {
         (Level::Private, Level::Private, false),
         (Level::Organizational, Level::Public, false),
         (Level::Organizational, Level::Organizational, true),
-        (Level::Public, Level::Private, true),
+        (Level::Public, Level::Private, false),
     ] {
         let s = setup(Some(file), None, Some(sql));
         let r = load_m_with(&query(&s), &s.opts);
@@ -284,6 +322,24 @@ fn a_private_value_never_folds_into_a_less_private_source() {
             assert!(!log.contains("SECRET42"), "{file:?} -> {sql:?}: {log}");
             assert!(!log.contains("query"), "no query is sent: {log}");
         }
+    }
+    // the value in a query of its own, whose data goes where its level lets it
+    for (file, sql, allowed) in [
+        (Level::Private, Level::Public, false),
+        (Level::Private, Level::Private, false),
+        (Level::Organizational, Level::Public, false),
+        (Level::Organizational, Level::Organizational, true),
+        (Level::Public, Level::Private, true),
+    ] {
+        let mut s = setup(Some(file), None, Some(sql));
+        s.opts.shared = vec![("K".into(), secret(&s))];
+        let r = load_m_with(
+            "let T = Sql.Database(\"Srv\", \"db\"){[Name = \"t\"]}[Data] in Table.SelectRows(T, each [name] = K)",
+            &s.opts,
+        );
+        let log = s.sql.lock().unwrap().join("\n");
+        assert_eq!(log.contains("SECRET42"), allowed, "{file:?} -> {sql:?}: {log}");
+        assert_eq!(r.is_ok(), allowed, "{file:?} -> {sql:?}: {r:?}");
     }
     // with the levels ignored the same query folds the value
     let mut s = setup(Some(Level::Private), None, Some(Level::Public));
@@ -515,12 +571,20 @@ fn a_private_value_is_not_sent_by_a_filter_on_groups_nor_by_a_native_query() {
             (Level::Private, Level::Public, false),
             (Level::Organizational, Level::Organizational, true),
         ] {
-            let (s, log) = folding(file, sql);
-            let r = load_m_with(&format!("let K = {}, {steps}", secret(&s)), &s.opts);
-            let sent = log.lock().unwrap().join("\n");
-            assert_eq!(sent.contains("SECRET42"), allowed, "{steps}: {r:?}\n{sent}");
-            if !allowed {
-                firewall_error(r);
+            for apart in [false, true] {
+                let (mut s, log) = folding(file, sql);
+                let key = secret(&s);
+                let r = if apart {
+                    s.opts.shared = vec![("K".into(), key)];
+                    load_m_with(&format!("let {steps}"), &s.opts)
+                } else {
+                    load_m_with(&format!("let K = {key}, {steps}"), &s.opts)
+                };
+                let sent = log.lock().unwrap().join("\n");
+                assert_eq!(sent.contains("SECRET42"), allowed, "{steps}: {r:?}\n{sent}");
+                if !allowed {
+                    firewall_error(r);
+                }
             }
         }
     }
@@ -533,19 +597,18 @@ fn a_folded_join_is_refused_exactly_when_its_two_tables_would_be() {
     // not expanded runs locally over the two tables' own queries, as the row path does
     for (left, right) in [("", " and [name] <> K"), (" and [name] <> K", "")] {
         for expand in [true, false] {
-            let query = |s: &Setup| {
+            let query = || {
                 let tail = if expand {
                     "E = Table.ExpandTableColumn(J, \"d\", {\"name\"}, {\"dname\"})"
                 } else {
                     "E = #table({\"n\"}, {{Table.RowCount(J)}})"
                 };
                 format!(
-                    "let K = {}, S = Sql.Database(\"Srv\", \"db\"), \
+                    "let S = Sql.Database(\"Srv\", \"db\"), \
                      T = Table.SelectRows(S{{[Name = \"t\"]}}[Data], each [name] <> null{left}), \
                      D = Table.SelectRows(S{{[Name = \"d\"]}}[Data], each [name] <> null{right}), \
                      J = Table.NestedJoin(T, {{\"name\"}}, D, {{\"name\"}}, \"d\", JoinKind.LeftOuter), \
-                     {tail} in E",
-                    secret(s)
+                     {tail} in E"
                 )
             };
             for (file, sql, allowed) in [
@@ -565,7 +628,9 @@ fn a_folded_join_is_refused_exactly_when_its_two_tables_would_be() {
                         joins,
                     }));
                     s.opts.connectors = connectors;
-                    let r = load_m_with(&query(&s), &s.opts);
+                    // (a query of its own: beside the other source, its steps are refused before any fold)
+                    s.opts.shared = vec![("K".into(), secret(&s))];
+                    let r = load_m_with(&query(), &s.opts);
                     let sent = log.lock().unwrap().join("\n");
                     let case = format!(
                         "{file:?} -> {sql:?}, joins {joins}, expand {expand}, left{left:?} right{right:?}"
