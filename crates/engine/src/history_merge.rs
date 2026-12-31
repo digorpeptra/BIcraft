@@ -15,20 +15,30 @@ use serde_json::Value;
 use crate::merge_check::{Content, has_error, introduced};
 
 /// Most reasons named in a refusal.
-const MAX_NAMED: usize = 3;
+const MAX_NAMED: usize = 10;
 
 type Part<T> = Option<Arc<T>>;
+
+/// Whose version of each thing both sides changed is kept, by its place ([`place`]): the session's own (`true`),
+/// the other's; `None`: nobody chose, and it is refused.
+pub(crate) type Mine<'c> = &'c dyn Fn(&str) -> Option<bool>;
+
+/// Nothing was chosen.
+pub(crate) fn unchosen(_: &str) -> Option<bool> {
+    None
+}
 
 /// The model `cur` with the change from `from` to `to` made to it.
 pub(crate) fn model(
     from: &Part<SemanticModel>,
     to: &Part<SemanticModel>,
     cur: &Part<SemanticModel>,
+    mine: Mine<'_>,
 ) -> Result<Part<SemanticModel>, String> {
     let (Some(from), Some(to), Some(cur)) = (from, to, cur) else {
         return Err(clash("the model"));
     };
-    Ok(Some(Arc::new(merge(&**from, &**to, &**cur)?)))
+    Ok(Some(Arc::new(merge(&**from, &**to, &**cur, mine)?)))
 }
 
 /// The report `cur` with the change from `from` to `to` made to it.
@@ -36,13 +46,15 @@ pub(crate) fn report(
     from: &Part<Report>,
     to: &Part<Report>,
     cur: &Part<Report>,
+    mine: Mine<'_>,
 ) -> Result<Part<Report>, String> {
     let (Some(from), Some(to), Some(cur)) = (from, to, cur) else {
         return Err(clash("the report"));
     };
-    let mut out: Report = merge(&**from, &**to, &**cur).map_err(|why| in_words(&why, cur))?;
+    let of_page = |at: &str| mine(at).or_else(|| mine(&in_words(at, cur)));
+    let mut out: Report = merge(&**from, &**to, &**cur, &of_page).map_err(|why| in_words(&why, cur))?;
     // the JSON form keeps the sizes of the files only
-    out.resources = resources(&from.resources, &to.resources, &cur.resources)?;
+    out.resources = resources(&from.resources, &to.resources, &cur.resources, mine)?;
     // and none of what the reader noted of the open file's positions
     for page in &mut out.pages {
         if let Some(p) = cur.pages.iter().find(|p| p.name == page.name) {
@@ -58,6 +70,7 @@ pub(crate) fn text(
     from: &Option<Arc<str>>,
     to: &Option<Arc<str>>,
     cur: &Option<Arc<str>>,
+    mine: Mine<'_>,
 ) -> Result<Option<Arc<str>>, String> {
     if from == to || cur == to {
         return Ok(cur.clone());
@@ -71,7 +84,11 @@ pub(crate) fn text(
     {
         return Ok(Some(m.text.into()));
     }
-    Err(clash(what))
+    match mine(what) {
+        Some(true) => Ok(cur.clone()),
+        Some(false) => Ok(to.clone()),
+        None => Err(clash(what)),
+    }
 }
 
 /// `Err` when the merged session has a broken reference that neither `cur` nor `to` has: somebody
@@ -98,9 +115,11 @@ pub(crate) fn check(
     Err(format!("{BREAKS}{}", some(named.collect())))
 }
 
-fn merge<T: Serialize + DeserializeOwned>(from: &T, to: &T, cur: &T) -> Result<T, String> {
+fn merge<T: Serialize + DeserializeOwned>(from: &T, to: &T, cur: &T, mine: Mine<'_>) -> Result<T, String> {
     let json = |v: &T| serde_json::to_string(v).map_err(|e| e.to_string());
-    let m = merge_live(&json(from)?, &json(cur)?, &json(to)?)?;
+    let m = merge_live(&json(from)?, &json(cur)?, &json(to)?, &|c| {
+        mine(&place(c)).map(|m| !m)
+    })?;
     if !m.conflicts.is_empty() {
         return Err(clash(&some(m.conflicts.iter().map(place).collect())));
     }
@@ -167,7 +186,12 @@ fn some(mut all: Vec<String>) -> String {
 }
 
 /// The report's files, by path.
-fn resources(from: &[Resource], to: &[Resource], cur: &[Resource]) -> Result<Vec<Resource>, String> {
+fn resources(
+    from: &[Resource],
+    to: &[Resource],
+    cur: &[Resource],
+    mine: Mine<'_>,
+) -> Result<Vec<Resource>, String> {
     fn at<'r>(list: &'r [Resource], path: &str) -> Option<&'r Resource> {
         list.iter().find(|r| r.path == path)
     }
@@ -179,13 +203,21 @@ fn resources(from: &[Resource], to: &[Resource], cur: &[Resource]) -> Result<Vec
         } else if f == Some(r) {
             out.extend(t.cloned());
         } else {
-            return Err(clash(&r.path));
+            match mine(&r.path) {
+                Some(true) => out.push(r.clone()),
+                Some(false) => out.extend(t.cloned()),
+                None => return Err(clash(&r.path)),
+            }
         }
     }
     for r in to {
         if at(cur, &r.path).is_none() && at(from, &r.path) != Some(r) {
             if at(from, &r.path).is_some() {
-                return Err(clash(&r.path));
+                match mine(&r.path) {
+                    Some(true) => continue,
+                    Some(false) => {}
+                    None => return Err(clash(&r.path)),
+                }
             }
             out.push(r.clone());
         }

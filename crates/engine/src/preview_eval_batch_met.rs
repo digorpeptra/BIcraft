@@ -1,4 +1,4 @@
-//! Members met by the facts (`docs/batch-evaluation.md`): where an expression is blank for a member of which
+//! Members met by the facts (`docs/dev/batch-evaluation.md`): where an expression is blank for a member of which
 //! no row of the facts is seen, the pairs of a cell and a member that some row holds are listed, instead of every
 //! member in every cell.
 //!

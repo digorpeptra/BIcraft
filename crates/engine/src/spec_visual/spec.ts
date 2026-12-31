@@ -16,7 +16,10 @@ import { Clear } from "./runtime/clear";
 import { Taken, everyTick, legendIn, nameIn, titled } from "./runtime/room";
 import { settle } from "./runtime/readable";
 import { aside, placed, sideLegend, sideWidth } from "./runtime/side_legend";
-import { ALIGNS, LEGEND_GAP, Look, PALETTES, PRESETS, along, bar, bold, clipTo, dim, dot, estW, ledBy, lineWidth, lookOf, minimal, onColor, part, pushCard, radius, tile, valueLabel, widthUnits } from "./runtime/style";
+import { Described, Drawing, Pass, Zones, arrange, insideOf, mirrorZones, noticeOf } from "./runtime/zones";
+import { ALIGNS, LEGEND_GAP, Look, PALETTES, PRESETS, along, bar, bold, clipTo, dim, dot, estW, gridOf, ledBy, lineWidth, lookOf, minimal, onColor, part, pushCard, radius, tile, valueLabel, widthUnits } from "./runtime/style";
+import { rowsDrawn, standOut } from "./runtime/identity";
+import { marked, ownInk, owned } from "./runtime/marks";
 
 export const SPEC_VERSION = 1;
 export const MAX_SPEC_BYTES = 32 * 1024;
@@ -169,7 +172,13 @@ export function compact(v: number, d: number | null, lang: string): string {
 }
 
 /** What a layout says besides its primitives and points: the legend whose entries overflow its row. */
-export interface Extra { legend?: LegendView | null; }
+export interface Extra {
+    legend?: LegendView | null;
+    /** The plot area (x, y, w, h), the legend, for a layout run for it, and where the zones stand, when one is set (./runtime/zones). */
+    chart?: number[];
+    key?: Described;
+    zones?: Zones;
+}
 export type Prim = { [key: string]: any };
 /**
  * A data point the layout drew, for the visual's interactions only (not part of the layout the
@@ -1509,7 +1518,7 @@ export function styledLine(out: Prim[], a: number[], b: number[], c: string, w: 
 }
 
 /** A text element's drawing settings: the spec's `text` over the look's defaults. */
-export interface TextSet { size: number; family: string; color: string; bold: boolean | null; italic: boolean; underline: boolean; }
+export interface TextSet { size: number; family: string; color: string; bold: boolean | null; italic: boolean; underline: boolean; /** It writes the values. */ value: boolean; }
 
 /** The settings of text element `part` (`labels`, `x`, `y`, `xTitle`, `yTitle`, `legend`), `size` and `color` by default. */
 export function textSet(spec: Spec, part: string, size: number, color: string): TextSet {
@@ -1521,11 +1530,16 @@ export function textSet(spec: Spec, part: string, size: number, color: string): 
         bold: typeof o.bold === "boolean" ? o.bold : null,
         italic: o.italic === true,
         underline: o.underline === true,
+        value: part === "labels",
     };
 }
 
 /** `p` (a text primitive) with the font of `t`: its weight when bold is set, its family, italic and underline when set. */
 export function styled(p: Prim, t: TextSet): Prim {
+    marked(p, t.value ? "value" : "name");
+    if (t.bold !== null) {
+        owned(p);
+    }
     if (t.bold === true) {
         p.weight = 700;
     } else if (t.bold === false) {
@@ -1565,6 +1579,7 @@ export function textOpts(text: any, part: string, size: number, color: string): 
             bold: typeof o.bold === "boolean" ? o.bold : null,
             italic: o.italic === true,
             underline: o.underline === true,
+            value: part === "labels",
         },
         inked: ink !== null,
         show: typeof o.show === "boolean" ? o.show : null,
@@ -1587,6 +1602,7 @@ export function paneText(t: TextOpts, show: boolean, bold: boolean): any {
 export function dressed(p: Prim, t: TextOpts): Prim {
     if (t.inked) {
         p.fill = t.set.color;
+        ownInk(p);
     }
     return styled(p, t.set);
 }
@@ -1726,17 +1742,47 @@ function noticeText(hidden: number, cols: number, lang: string): string {
 export function layout(given: Spec, data: SpecData, w: number, h: number, hits?: Hit[], theme?: any, extra?: Extra): Prim[] {
     const more: Extra = extra || {};
     const points = hits || [];
+    const k = lookFor(given, data, theme);
+    const zone = noticeOf(k, w, h);
+    const rtl = turned(given.style && given.style.direction, data.locale);
     // the rows not read are said on a line under the drawing
     const cuts = withRows([], data.unread);
     if (rows(data) === 0) {
         nothing(cuts, false);
     }
-    const room = roomOver(cuts, h);
-    const out = laidOut(given, data, w, room, points, theme, more);
-    const k = lookFor(given, data, theme);
-    settle(out, k, h);
+    const room = roomOver(cuts, h, zone);
+    // each part in its zone, when one is set
+    const base = Array.isArray(theme) ? { colors: theme } : theme;
+    const run = (p: Pass, bw: number, bh: number) => {
+        const mine: Hit[] = [];
+        const e: Extra = {};
+        const prims = laidOut(given, data, bw, bh, mine, Object.assign({}, base, { pass: p }), e);
+        return { prims, hits: mine, chart: e.chart, key: e.key } as Drawing;
+    };
+    const rest = (d: Drawing, dx: number, dy: number) => {
+        for (const hit of d.hits || []) {
+            if (typeof hit.x === "number") {
+                hit.x = r2(hit.x + dx);
+                hit.y = r2(hit.y + dy);
+            }
+        }
+    };
+    let out: Prim[];
+    if (insideOf(k)) {
+        const d = arrange(k, rtl, legendFirst(data.legendFirst), w, h, room, run, rest);
+        out = d.prims;
+        points.push(...(d.hits || []));
+        more.legend = d.legend || null;
+        more.zones = d.zones;
+    } else {
+        out = laidOut(given, data, w, room, points, theme, more);
+    }
+    if (k.id) {
+        standOut(out, k, rowsDrawn(points, (r) => ({ names: [catLabel(data, r)] })));
+    }
+    settle(out, k, w, h);
     if (room < h) {
-        sayCuts(cuts, out, k, data.lang, w, h);
+        sayCuts(cuts, out, k, data.lang, w, h, zone);
     }
     // some marks are of the data's rows, not a rule or a band that stands alone
     const ofRows = given.marks.some((m) => m.kind !== "rule" && m.kind !== "rect");
@@ -1751,9 +1797,10 @@ export function layout(given: Spec, data: SpecData, w: number, h: number, hits?:
         out.length = 0;
         points.length = 0;
         more.legend = null;
+        more.zones = undefined;
     }
     sayEmpty(why, out, k, data.lang, w, h, count);
-    if (!turned(given.style && given.style.direction, data.locale)) {
+    if (!rtl) {
         return out;
     }
     for (const hit of points) {
@@ -1763,6 +1810,9 @@ export function layout(given: Spec, data: SpecData, w: number, h: number, hits?:
     }
     if (more.legend) {
         more.legend = mirrorLegend(more.legend, w);
+    }
+    if (more.zones) {
+        more.zones = mirrorZones(more.zones, w);
     }
     return mirror(out, w);
 }
@@ -2106,6 +2156,13 @@ function withSide(spec: Spec, data: SpecData, look: Look, items: Item[], w: numb
     return out;
 }
 
+/** The legend of `items` for a layout run for it (./runtime/zones). */
+function described(spec: Spec, data: SpecData, look: Look, items: Item[]): Described {
+    const t = textOpts(spec.text, "legend", look.name, look.text);
+    const place = aside(spec.legendSide) ? placed(spec.legendSide, turned(spec.style && spec.style.direction, data.locale)) : spec.legendBelow ? "Bottom" : "Top";
+    return { title: legendTitleOf(spec, data), items: items.map(([name, color, ink]) => ({ name, color, ink: ink.kind, n: ink.n })), key: keyFor(items), size: t.set.size, ink: look.text, dress: (p) => dressed(p, t), place };
+}
+
 /** The room each of the legend's `items` gives its swatch: a line's when one is a line. */
 function keyFor(items: Item[]): Key {
     return items.some((i) => i[2].kind === "dash") ? "dotted" : "bar";
@@ -2150,6 +2207,14 @@ export function percentText(s: string, lang: string): string {
 /** The gridlines `lines` ([x1, y1, x2, y2] each) of one of `count` panels, as the spec's `grid` draws them. */
 function pushGrid(out: Prim[], g: GridLook, look: Look, lines: number[][], count: number): void {
     const ink = g.color !== null ? g.color : look.grid;
+    if (look.id && g.color === null && g.width === 1 && g.style === "solid") {
+        // the spec says nothing of them: as the identity draws them
+        const own = gridOf(look);
+        if (!own.show) {
+            return;
+        }
+        g = Object.assign({}, g, own);
+    }
     const [on, off] = g.style === "dashed" ? [4 * g.width, 3 * g.width] : [g.width, 2 * g.width];
     let long = 0;
     for (const l of lines) {
@@ -2194,7 +2259,10 @@ function layoutRows(given: Spec, data: SpecData, w: number, h: number, hits: Hit
     const pad = spec.padding;
     // the legend (none in a small multiple: the grid has it)
     const items = panel.title !== null || panel.beside ? [] : legendItems(spec, data, palette);
-    let legend = legendAt && (spec.legend === null ? true : spec.legend) && items.length > 0;
+    let legend = legendAt && look.pass !== "chart" && (spec.legend === null ? true : spec.legend) && items.length > 0;
+    if (legend && look.pass === "key") {
+        extra.key = described(spec, data, look, items);
+    }
     const sided = legend ? withSide(spec, data, look, items, w, h, hits, true, (room, mine) => layoutRows(given, data, room, h, mine, theme, Object.assign({}, panel, { beside: true }), {})) : null;
     if (sided !== null) {
         return sided;
@@ -2237,6 +2305,9 @@ function layoutRows(given: Spec, data: SpecData, w: number, h: number, hits: Hit
     }
     if (!panel.beside) {
         pushCard(out, look, w, h);
+    }
+    if (panel.title === null) {
+        extra.chart = [left, top, right - left, bottom - top];
     }
     if (spec.plotArea.color !== null) {
         // (`role: plot`: the host's background in high contrast)
@@ -2612,7 +2683,10 @@ function layoutFacets(given: Spec, data: SpecData, w: number, h: number, hits: H
         notes.push(panelsNotice(keys.length, shown, data.lang));
     }
     const items = beside ? [] : legendItems(spec, subset(data, union.slice(), union.map(() => null)), palette);
-    let legend = (spec.legend === null ? true : spec.legend) && items.length > 0;
+    let legend = look.pass !== "chart" && (spec.legend === null ? true : spec.legend) && items.length > 0;
+    if (legend && look.pass === "key") {
+        extra.key = described(spec, data, look, items);
+    }
     const sided = legend ? withSide(spec, data, look, items, w, h, hits, false, (room, mine) => layoutFacets(given, data, room, h, mine, theme, true, {})) : null;
     if (sided !== null) {
         return sided;
@@ -2764,7 +2838,7 @@ function stackedArea(f: Frame, m: Mark, mi: number, r: number[][], c: string, ou
             const ends = !near || k + 1 === side.length || !(there(k) || there(k + 1));
             if (ends && piece.length > 0) {
                 const points = piece.map((q) => [q[0], q[1]]).concat(piece.slice().reverse().map((q) => [q[0], q[2]]));
-                out.push(inked({ t: "poly", points, fill: c, opacity: m.opacity }, ink.kind, ink.n));
+                out.push(marked(inked({ t: "poly", points, fill: c, opacity: m.opacity }, ink.kind, ink.n), "area"));
                 piece = [];
             }
         }
@@ -2777,6 +2851,7 @@ function bordered(f: Frame, p: Prim): Prim {
     if (o.show) {
         p.stroke = o.color !== null ? o.color : f.look.label;
         p.sw = r2(o.width);
+        owned(p);
     }
     return p;
 }
@@ -2826,7 +2901,7 @@ function mark(f: Frame, m: Mark, mi: number, slot: number[], out: Prim[], hits: 
             const ps: Prim[] = [];
             const t = valueLabel(ps, f.look, x, y, s, side, gap, tl.size);
             if (tl.color !== "") {
-                ps[t].fill = tl.color;
+                ownInk(ps[t]).fill = tl.color;
             } else if (ink !== null && !f.look.pills) {
                 ps[t].fill = ink;
             }
@@ -2959,7 +3034,7 @@ function mark(f: Frame, m: Mark, mi: number, slot: number[], out: Prim[], hits: 
                 for (let k = r.length - 1; k >= 0; k--) {
                     pts.push([r[k][0], r2(f.base(m, r[k][2]))]);
                 }
-                out.push(inked({ t: "poly", points: pts, fill: c, opacity: m.opacity }, "veil", mi));
+                out.push(marked(inked({ t: "poly", points: pts, fill: c, opacity: m.opacity }, "veil", mi), "area"));
             }
             for (const q of r) {
                 if (hits) {

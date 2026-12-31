@@ -1,4 +1,4 @@
-//! Report interactions of the live viewer (`docs/view-snapshot.md`, "Interactions").
+//! Report interactions of the live viewer (`docs/dev/view-snapshot.md`, "Interactions").
 //!
 //! The viewer is a report reader: a click on a slicer item, a data point, a page tab or a button
 //! changes the *interaction state* held here, in the session, and the next snapshot shows the
@@ -18,7 +18,7 @@
 //! - the **display report**, which the snapshot describes: the data report, except that a slicer
 //!   shows its *pending* selection on a page with an "Apply all slicers" button.
 //!
-//! Desktop's rules reproduced here (the interaction oracle, docs/interaction-oracle.md, rule
+//! Desktop's rules reproduced here (the interaction oracle, docs/dev/interaction-oracle.md, rule
 //! numbers in parentheses):
 //! - slicer items (8): a plain click selects that item alone, or clears the selection when it was
 //!   the only one selected; Ctrl+click adds or removes the item; "Select all" clears the
@@ -45,7 +45,7 @@
 //! - page navigation (`pageNavigator`, `visualLink` `PageNavigation`, `Back`): changes the shown
 //!   page; each page keeps its slicers and selection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bicraft_model::{DataType, SemanticModel};
 use bicraft_report::{FieldRef, Page, Report, Visual};
@@ -59,8 +59,11 @@ use crate::preview::said::{self, Lacks};
 
 /// Most values one slicer selection or one data-point selection holds.
 const MAX_VALUES: usize = 10_000;
-/// Most points of one data-point selection.
-const MAX_POINTS: usize = 1_000;
+/// Most points of one data-point selection (the most values a filter's `In` holds): more than any visual
+/// of BIcraft's reads rows.
+const MAX_POINTS: usize = 100_000;
+/// Most points of a selection that a snapshot or the state lists one by one; `count` says how many there are.
+const MAX_LISTED: usize = 1_000;
 /// Most grouping values in one point.
 const MAX_POINT_COLUMNS: usize = 16;
 /// Pages kept in the "Back" history.
@@ -534,6 +537,7 @@ impl Interactions {
                 let points: Vec<Value> = s
                     .points
                     .iter()
+                    .take(MAX_LISTED)
                     .map(|pt| {
                         Value::Array(
                             pt.iter()
@@ -544,7 +548,11 @@ impl Interactions {
                         )
                     })
                     .collect();
-                json!({"page": p, "visual": s.visual, "points": points})
+                let mut o = json!({"page": p, "visual": s.visual, "points": points});
+                if s.points.len() > MAX_LISTED {
+                    o["count"] = json!(s.points.len());
+                }
+                o
             })
             .collect();
         selections.sort_by_key(|x| x.to_string());
@@ -622,9 +630,19 @@ impl Session {
     /// viewer over a shared session ([`Session::snapshot_view`]). On error `view` is unchanged.
     pub fn interact_view(&self, view: &mut Interactions, p: &Value) -> Result<Value, String> {
         let _within = self.within_limits(["view.interact"]);
-        let given = self.given_back(p);
+        let given = match points::listed(self, view, p)? {
+            Some(listed) => Some(listed),
+            None => self.given_back(p),
+        };
         let before = view.clone();
         let mut out = interact_on(self, view, given.as_ref().unwrap_or(p))?;
+        // (the mark hovered is told as it was named)
+        if let Some(tip) = view.tip.as_mut().filter(|_| {
+            p.get("action").and_then(Value::as_str) == Some("tooltip")
+                && p.get("points").is_some_and(Value::is_object)
+        }) {
+            tip.points = p.get("points").cloned().unwrap_or(Value::Null);
+        }
         if let Some(why) = crate::server_limits::out_of_time("view.interact") {
             *view = before;
             return Err(why);
@@ -696,7 +714,51 @@ pub(crate) const ACTION_PARAMS: &[&str] = &[
     "relative",
     "top",
     "by",
+    "after",
+    "bound",
 ];
+
+/// The choices a read may be asked under before they are made (`after` of `visual.rows`): a reader's slicers
+/// and filter cards.
+const AHEAD: [&str; 12] = [
+    "slicer_toggle",
+    "slicer_select_all",
+    "slicer_set",
+    "slicer_clear",
+    "slicer_range",
+    "slicer_text",
+    "slicer_relative",
+    "slicer_apply",
+    "apply_slicers",
+    "clear_slicers",
+    "filter",
+    "filter_clear",
+];
+/// Most choices of one read.
+const MAX_AHEAD: usize = 200;
+
+/// `view` as the reader actions `list` would leave it, each held to the rules it has when it is made; `view`
+/// itself does not change.
+pub(crate) fn ahead(s: &Session, view: &Interactions, list: &Value) -> Result<Interactions, String> {
+    let all = list
+        .as_array()
+        .filter(|a| a.len() <= MAX_AHEAD)
+        .ok_or_else(|| format!("`after` must be an array of at most {MAX_AHEAD} view.interact actions"))?;
+    let mut next = view.clone();
+    for a in all {
+        let name = a.get("action").and_then(Value::as_str).unwrap_or("");
+        if !AHEAD.contains(&name) {
+            return Err(format!(
+                "`after` takes a reader's slicers and filters ({}), not `{}`",
+                AHEAD.join(", "),
+                name.chars().take(80).collect::<String>()
+            ));
+        }
+        let given = s.given_back(a);
+        interact_on(s, &mut next, given.as_ref().unwrap_or(a))?;
+    }
+    Ok(next)
+}
 
 fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Value, String> {
     let action = p
@@ -845,9 +907,9 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
                     if !drill_mode {
                         let keys = member_keys(s.model.as_ref());
                         if group.len() > 1 {
-                            select_points(&mut next, &page.name, &v.name, group, ctrl, &keys);
+                            select_points(&mut next, &page.name, &v.name, group, ctrl, &keys)?;
                         } else {
-                            select_point(&mut next, &page.name, &v.name, point, ctrl, &keys);
+                            select_point(&mut next, &page.name, &v.name, point, ctrl, &keys)?;
                         }
                         let measure = clicked_measure(&shown_full, p)?;
                         if let Some(sel) = next.selections.get_mut(&page.name).filter(|x| x.visual == v.name)
@@ -1856,7 +1918,7 @@ impl Mode {
 }
 
 /// Built-in visual types that highlight: the ones Desktop 2.160 highlighted in the highlight probe
-/// (testsupport/interaction_oracle/highlight_types.json, docs/interaction-oracle.md rule 9). Types
+/// (testsupport/interaction_oracle/highlight_types.json, docs/dev/interaction-oracle.md rule 9). Types
 /// the probe did not settle (Q&A, maps) are filtered.
 const HIGHLIGHT_TYPES: [&str; 14] = [
     "barChart",
@@ -1930,7 +1992,7 @@ pub(crate) fn drill_filters_default(r: &Report) -> bool {
 }
 
 /// What the Edit interactions mode offers for a visual (`interactivity` in the snapshot,
-/// docs/view-snapshot.md "Interactions"): whether it takes part (`target`: a visual with fields,
+/// docs/dev/view-snapshot.md "Interactions"): whether it takes part (`target`: a visual with fields,
 /// so a source or a target), whether it can highlight (`highlight`, the same table as
 /// [`mode_of`]), and whether it is a slicer (a slicer's selection only filters or does nothing).
 pub(crate) fn interactivity(v: &Visual) -> Value {
@@ -2262,7 +2324,7 @@ const MAX_FIRST_ITEMS: usize = 256;
 /// [`Interactions::effective`] with single select's automatic item: in Power BI Desktop
 /// 2.161.732.0 a slicer set to single select (`selection.strictSingleSelect`) with nothing
 /// selected selects its first item, and the other visuals of the page show only that item's rows
-/// (docs/render.md, "Titles, line width, action buttons and single select"). Every path that
+/// (docs/dev/render.md, "Titles, line width, action buttons and single select"). Every path that
 /// evaluates or shows the report as the reader sees it goes through here, so they agree. A
 /// selection (saved, or clicked by the reader) wins; a slicer showing no item filters nothing.
 /// The item is a viewing state: it is written into the derived reports, never into the
@@ -2714,7 +2776,7 @@ fn point_group(
 ) -> Result<Vec<Vec<Pv>>, String> {
     match points.and_then(Value::as_array) {
         Some(list) if list.len() > MAX_POINTS => Err(format!("`points` holds at most {MAX_POINTS} points")),
-        Some(list) if list.len() > 1 => list.iter().map(|x| resolve_point(v, x, model)).collect(),
+        Some(list) if list.len() > 1 => resolve_points(v, list, model),
         _ => Ok(vec![resolve_point(v, point, model)?]),
     }
 }
@@ -2726,17 +2788,27 @@ pub(crate) fn resolve_point(
     point: &Value,
     model: Option<&SemanticModel>,
 ) -> Result<Vec<Pv>, String> {
+    resolved(&displayed(model, v), point, model)
+}
+
+/// [`resolve_point`] of several points.
+pub(crate) fn resolve_points(
+    v: &Visual,
+    points: &[Value],
+    model: Option<&SemanticModel>,
+) -> Result<Vec<Vec<Pv>>, String> {
+    let fv = displayed(model, v);
+    points.iter().map(|x| resolved(&fv, x, model)).collect()
+}
+
+/// [`resolve_point`] in `fv`, the visual at its displayed drill level ([`displayed`]).
+fn resolved(fv: &Visual, point: &Value, model: Option<&SemanticModel>) -> Result<Vec<Pv>, String> {
     let list = point
         .as_array()
         .ok_or("`point` must be an array of {c, v} (data column, value)")?;
     if list.is_empty() || list.len() > MAX_POINT_COLUMNS {
         return Err(format!("a point has 1 to {MAX_POINT_COLUMNS} grouping values"));
     }
-    let drilled = crate::preview::at_drill_level(v);
-    let fv = drilled.as_ref().unwrap_or(v);
-    // hierarchy levels read as their columns
-    let normal = model.and_then(|m| crate::preview::normalized(m, fv));
-    let fv = normal.as_ref().unwrap_or(fv);
     let mut out = Vec::new();
     for e in list {
         let c = e
@@ -2793,6 +2865,8 @@ pub(crate) fn point_fields(s: &Session, p: &Value) -> Result<Vec<FieldRef>, Stri
 /// data-point selection when it is in that visual (Ctrl+click), else `point` (`[{c, v}]`, the
 /// point right-clicked).
 pub(crate) fn given_points(s: &Session, p: &Value) -> Result<Vec<Vec<Pv>>, String> {
+    let listed = points::listed(s, &s.interactions, p)?;
+    let p = listed.as_ref().unwrap_or(p);
     let report = crate::report::report_ref(s)?;
     let (page, v) = find_visual(report, p)?;
     let shown = s.interactions.shown_visual(page, v);
@@ -2812,9 +2886,7 @@ pub(crate) fn given_points(s: &Session, p: &Value) -> Result<Vec<Vec<Pv>>, Strin
             if list.len() > MAX_POINTS {
                 return Err(format!("`points` holds at most {MAX_POINTS} points"));
             }
-            list.iter()
-                .map(|x| resolve_point(&shown, x, model))
-                .collect::<Result<_, _>>()?
+            resolve_points(&shown, list, model)?
         }
         (None, Some(sel), _) => sel,
         (None, None, Some(point)) => vec![resolve_point(&shown, point, model)?],
@@ -2852,6 +2924,7 @@ pub(crate) fn points_in(points: &[Vec<Pv>], from: &mut Vec<(String, String)>) ->
         exprs.push(col_expr(&alias, &x.column));
     }
     let mut rows: Vec<Value> = Vec::with_capacity(points.len());
+    let mut seen: HashSet<String> = HashSet::new();
     for pt in points {
         let row = first
             .iter()
@@ -2863,7 +2936,7 @@ pub(crate) fn points_in(points: &[Vec<Pv>], from: &mut Vec<(String, String)>) ->
             })
             .collect::<Result<Vec<_>, _>>()?;
         let row = Value::Array(row);
-        if !rows.contains(&row) {
+        if seen.insert(row.to_string()) {
             rows.push(row);
         }
     }
@@ -2917,7 +2990,7 @@ fn select_point(
     point: Vec<Pv>,
     ctrl: bool,
     keys: &TextStorage,
-) {
+) -> Result<(), String> {
     let current = st.selections.get(page).filter(|s| s.visual == visual).cloned();
     let mut points = current.map(|s| s.points).unwrap_or_default();
     let at = points.iter().position(|p| same_point(p, &point, keys));
@@ -2933,7 +3006,7 @@ fn select_point(
                 points.remove(i);
             }
             None if points.len() < MAX_POINTS => points.push(point),
-            None => {}
+            None => return Err(too_many()),
         }
     } else if at.is_some() && points.len() == 1 {
         points.clear();
@@ -2952,6 +3025,11 @@ fn select_point(
             },
         );
     }
+    Ok(())
+}
+
+fn too_many() -> String {
+    format!("a selection holds at most {MAX_POINTS} points")
 }
 
 /// Several points clicked together (a group): with Ctrl the group is added, or removed when all
@@ -2964,23 +3042,23 @@ fn select_points(
     group: Vec<Vec<Pv>>,
     ctrl: bool,
     keys: &TextStorage,
-) {
+) -> Result<(), String> {
     let current = st.selections.get(page).filter(|s| s.visual == visual).cloned();
     let mut points = current.map(|s| s.points).unwrap_or_default();
-    let all_in = group
-        .iter()
-        .all(|g| points.iter().any(|p| same_point(p, g, keys)));
+    let mut held = points::Found::of(&points, keys);
+    let all_in = group.iter().all(|g| held.has(g, keys));
     if ctrl {
         if all_in {
-            points.retain(|p| !group.iter().any(|g| same_point(p, g, keys)));
+            let gone = points::Found::of(&group, keys);
+            points.retain(|p| !gone.has(p, keys));
         } else {
             for g in group {
-                if points.len() >= MAX_POINTS {
-                    break;
-                }
-                if !points.iter().any(|p| same_point(p, &g, keys)) {
+                if held.add(&g, keys) {
                     points.push(g);
                 }
+            }
+            if points.len() > MAX_POINTS {
+                return Err(too_many());
             }
         }
     } else if all_in && points.len() == group.len() {
@@ -3000,6 +3078,7 @@ fn select_points(
             },
         );
     }
+    Ok(())
 }
 
 /// Adds the selection as a visual filter of every visual it reaches in `mode` (`all`: the page's
@@ -3044,6 +3123,29 @@ fn add_selection_filters(
     }
 }
 
+/// The values `points` give in the columns of `cols`, as literals, those alike once.
+fn tuples(points: &[Vec<Pv>], cols: &[&Pv]) -> Vec<Value> {
+    let mut seen: HashSet<Vec<String>> = HashSet::new();
+    let mut out = Vec::new();
+    for p in points {
+        let tuple: Option<Vec<String>> = cols
+            .iter()
+            .map(|c| {
+                p.iter()
+                    .find(|x| x.c == c.c)
+                    .map(|x| value_literal(&x.value, c.ty))
+            })
+            .collect();
+        if let Some(tuple) = tuple
+            && !seen.contains(&tuple)
+        {
+            out.push(Value::Array(tuple.iter().map(|x| literal(x)).collect()));
+            seen.insert(tuple);
+        }
+    }
+    out
+}
+
 /// The semantic-query filter of a data-point selection (`None` when it has no point).
 fn selection_filter(sel: &Selection) -> Option<Value> {
     let first = sel.points.first()?;
@@ -3058,30 +3160,8 @@ fn selection_filter(sel: &Selection) -> Option<Value> {
     for (i, t) in tables.iter().enumerate() {
         let alias = format!("t{i}");
         let cols: Vec<&Pv> = first.iter().filter(|x| x.table.eq_ignore_ascii_case(t)).collect();
-        let mut tuples: Vec<Vec<&Value>> = Vec::new();
-        for p in &sel.points {
-            let tuple: Option<Vec<&Value>> = cols
-                .iter()
-                .map(|c| p.iter().find(|x| x.c == c.c).map(|x| &x.value))
-                .collect();
-            if let Some(tuple) = tuple
-                && !tuples.contains(&tuple)
-            {
-                tuples.push(tuple);
-            }
-        }
         let exprs: Vec<Value> = cols.iter().map(|c| col_expr(&alias, &c.column)).collect();
-        let values: Vec<Value> = tuples
-            .iter()
-            .map(|tp| {
-                Value::Array(
-                    tp.iter()
-                        .zip(&cols)
-                        .map(|(x, c)| literal(&value_literal(x, c.ty)))
-                        .collect(),
-                )
-            })
-            .collect();
+        let values = tuples(&sel.points, &cols);
         from.push(json!({"Name": alias, "Entity": t, "Type": 0}));
         conds.push(json!({"Condition": {"In": {"Expressions": exprs, "Values": values}}}));
     }
@@ -3097,22 +3177,7 @@ fn selection_filter(sel: &Selection) -> Option<Value> {
             };
             exprs.push(col_expr(&format!("t{i}"), &x.column));
         }
-        let mut values: Vec<Value> = Vec::new();
-        for p in &sel.points {
-            let tuple: Option<Vec<Value>> = first
-                .iter()
-                .map(|c| {
-                    p.iter()
-                        .find(|x| x.c == c.c)
-                        .map(|x| literal(&value_literal(&x.value, c.ty)))
-                })
-                .collect();
-            if let Some(tuple) = tuple
-                && !values.iter().any(|v| v.as_array() == Some(&tuple))
-            {
-                values.push(Value::Array(tuple));
-            }
-        }
+        let values = tuples(&sel.points, &first.iter().collect::<Vec<_>>());
         conds.push(json!({"Condition": {"In": {"Expressions": exprs, "Values": values}}}));
     }
     Some(json!({"Version": 2, "From": from, "Where": conds}))
@@ -3127,23 +3192,24 @@ fn selected_json(sel: &Selection, v: &Value, keys: &TextStorage) -> Value {
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
+    let found = points::Found::of(&sel.points, keys);
     let matched: Vec<usize> = rows
         .iter()
         .enumerate()
-        .filter(|(_, r)| {
-            sel.points.iter().any(|p| {
-                p.iter()
-                    .all(|x| r.get(x.c).is_some_and(|y| same_value(&x.value, y, keys)))
-            })
-        })
+        .filter(|(_, r)| found.matches(r, keys))
         .map(|(i, _)| i)
         .collect();
     let points: Vec<Value> = sel
         .points
         .iter()
+        .take(MAX_LISTED)
         .map(|p| Value::Array(p.iter().map(|x| json!({"c": x.c, "v": x.value})).collect()))
         .collect();
-    json!({"points": points, "rows": matched})
+    let mut out = json!({"points": points, "rows": matched});
+    if sel.points.len() > MAX_LISTED {
+        out["count"] = json!(sel.points.len());
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3410,6 +3476,8 @@ pub(crate) mod expand;
 pub(crate) mod highlight;
 #[path = "interact_kept.rs"]
 mod kept;
+#[path = "interact_points.rs"]
+pub(crate) mod points;
 #[path = "interact_reader.rs"]
 pub(crate) mod reader;
 

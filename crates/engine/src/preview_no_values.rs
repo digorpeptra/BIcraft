@@ -1,5 +1,5 @@
 //! Why a visual has no values, as a code its drawings word in the reader's language (`data.cause`,
-//! docs/view-snapshot.md; the words: `bicraft_render::without`), and what the answer of a command that
+//! docs/dev/view-snapshot.md; the words: `bicraft_render::without`), and what the answer of a command that
 //! draws pages says before anything else: those visuals, and those shown without some of their filters.
 //! Role: describe error
 
@@ -38,6 +38,7 @@ fn cause(status: &str, why: &str) -> Option<&'static str> {
         "ok" | "" => return None,
         "pending" if says(&["paused"]) => "paused",
         "pending" => "reading",
+        _ if bicraft_mem::Refused::is_of_the_machine(why) => "memory_machine",
         _ if bicraft_mem::Refused::is_said_in(why)
             || says(&[
                 general::NO_ROOM,

@@ -1,4 +1,4 @@
-//! The nightly test path (`cargo xtask heavy`, `.github/workflows/nightly.yml`; docs/ci.md):
+//! The nightly test path (`cargo xtask heavy`, `.github/workflows/nightly.yml`; docs/dev/ci.md):
 //!
 //! - [`HEAVY`]: tests left out of `cargo xtask ci` because they are big-volume variants of a
 //!   behaviour a gate test already covers at a smaller size;
@@ -7,7 +7,7 @@
 //! - then the desktop app's screenshot tests (`--features gpu-tests`) when wgpu finds an adapter
 //!   (`crate::ci`, `gpu_shots`).
 //!
-//! docs/ci.md lists both; a unit test below checks that the lists and the doc agree. A test goes
+//! docs/dev/ci.md lists both; a unit test below checks that the lists and the doc agree. A test goes
 //! into [`HEAVY`] only when the gate keeps failing on any regression it would catch.
 
 /// One heavy test: its package and its full libtest name (module path included).
@@ -26,7 +26,7 @@ pub const HEAVY: &[Heavy] = &[
     Heavy {
         package: "bicraft-ui",
         test: "tests::speed_ui_tests::a_million_row_report_stays_responsive",
-        why: "the UI speed scenarios over a 1,000,000-row report (docs/ui-perf.md)",
+        why: "the UI speed scenarios over a 1,000,000-row report (docs/dev/ui-perf.md)",
         covered_by: "tests::speed_ui_tests::a_large_report_stays_responsive (100,000 rows)",
     },
     Heavy {
@@ -312,6 +312,12 @@ pub const LONG_RUNS: &[LongRun] = &[
         filter: "test(/^merge::pairs::/)",
         env: &[("BICRAFT_FUZZ_CASES", "1200")],
     },
+    // Two programs and Git on one file, each program stopped at drawn steps of its saves (gate: 40 sequences).
+    LongRun {
+        package: "bicraft-engine-tests",
+        filter: "test(=two_programs_tests::no_order_of_two_programs_and_git_loses_what_was_saved)",
+        env: &[("BICRAFT_FUZZ_CASES", "1000")],
+    },
     // Generated files through chains of conversions (gate: 200 chains).
     LongRun {
         package: "bicraft-engine-tests",
@@ -362,13 +368,13 @@ pub const LONG_RUNS: &[LongRun] = &[
         filter: "test(/rows_past_what_is_held_at_once_are_in_their_groups$/)",
         env: &[("BICRAFT_SCAN_ROWS", "34000000")],
     },
-    // The UI soak of seeded random input (docs/ui-perf.md; gate: 150 actions).
+    // The UI soak of seeded random input (docs/dev/ui-perf.md; gate: 150 actions).
     LongRun {
         package: "bicraft-ui",
         filter: "test(=tests::speed_ui_tests::random_input_keeps_the_window_responsive)",
         env: &[("BICRAFT_UI_SOAK_ACTIONS", "1500")],
     },
-    // The desktop app's window left open for days (docs/ui-perf.md; gate: 6 rounds).
+    // The desktop app's window left open for days (docs/dev/ui-perf.md; gate: 6 rounds).
     LongRun {
         package: "bicraft-desktop",
         filter: "test(=a_window_open_for_days_holds_no_more_than_on_the_first)",
@@ -440,14 +446,14 @@ mod tests {
         }
     }
 
-    /// docs/ci.md names every heavy test and every long run's package and variable.
+    /// docs/dev/ci.md names every heavy test and every long run's package and variable.
     #[test]
     fn the_doc_lists_the_nightly_path() {
-        let doc = std::fs::read_to_string(crate::root().join("docs/ci.md")).unwrap();
+        let doc = std::fs::read_to_string(crate::root().join("docs/dev/ci.md")).unwrap();
         for t in HEAVY {
             assert!(
                 doc.contains(&format!("`{}`", t.test)),
-                "docs/ci.md does not list `{}`",
+                "docs/dev/ci.md does not list `{}`",
                 t.test
             );
         }
@@ -455,7 +461,7 @@ mod tests {
             for (k, v) in r.env {
                 assert!(
                     doc.contains(&format!("`{}`", r.package)) && doc.contains(&format!("{k}={v}")),
-                    "docs/ci.md does not list the long run of `{}` ({k}={v})",
+                    "docs/dev/ci.md does not list the long run of `{}` ({k}={v})",
                     r.package
                 );
             }

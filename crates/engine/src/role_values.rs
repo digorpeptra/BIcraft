@@ -1,5 +1,5 @@
 //! The values a report names, as a caller under a server's model roles may be told them
-//! (`docs/auth.md`, "Model roles"). A report's author writes values of the model into the report:
+//! (`docs/server/auth.md`, "Model roles"). A report's author writes values of the model into the report:
 //! a filter's items, a slicer's selection, a bookmark's, the points excluded, a member's colour,
 //! the members expanded. The roles filter the rows of the model, not the text of the report, so
 //! such a value may be one of a row the caller does not see.

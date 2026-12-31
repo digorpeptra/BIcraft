@@ -1,5 +1,5 @@
 //! `query.profile`: the Power Query editor's data profiling (View › Column quality, Column
-//! distribution, Column profile; docs/mcp.md "Power Query editor"), as Microsoft Learn's "Using
+//! distribution, Column profile; docs/agents/mcp.md "Power Query editor"), as Microsoft Learn's "Using
 //! the data profiling tools" describes it:
 //!
 //! - column quality: the share of valid, error and empty values of each column;

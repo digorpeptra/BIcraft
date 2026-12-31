@@ -1,4 +1,4 @@
-//! Auto-recovery and autosave in the window (`crate::recovery`, docs/recovery.md): the prompt over
+//! Auto-recovery and autosave in the window (`crate::recovery`, docs/dev/recovery.md): the prompt over
 //! a real engine journal, the File view's list, the status bar's hint, the autosave preference
 //! and its runs, the same frames in both shells.
 

@@ -4726,6 +4726,8 @@ fn ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
         .collect();
     let changed = e.has_changes();
     let ready = ready && e.advanced.is_none();
+    // the columns of a formula not applied yet are not the step's
+    let ready = ready && !e.live.shown;
     let col_ok = ready && cols > 0;
     let not = not_ready(e, l);
     let pick1 = if ready {
@@ -6068,6 +6070,8 @@ fn empty_text(l: Lang) -> &'static str {
 pub(crate) fn not_ready(e: &Editor, l: Lang) -> &'static str {
     if e.busy {
         busy_text(l)
+    } else if e.live.shown {
+        crate::pq_live::not_applied(l)
     } else {
         l.t("Select a query first.", "Sélectionnez d'abord une requête.")
     }

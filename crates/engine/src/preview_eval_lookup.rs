@@ -1,5 +1,5 @@
 //! The rows of a table by the values of a column, for a `LOOKUPVALUE` asked again and again
-//! (`docs/storage-engine.md`, "Lookups"): the first call reads the table, as the reference does for each;
+//! (`docs/dev/storage-engine.md`, "Lookups"): the first call reads the table, as the reference does for each;
 //! from the second on, a search column's rows are listed by value, and a call reads only those of the
 //! value it looks for.
 //! Role: index column (fast-path)

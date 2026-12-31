@@ -1,7 +1,7 @@
 //! The engine's model tests that need only its public API: model edits, history, import, the
 //! model readers and properties, partitions, perspectives, translations, Power Query, data
 //! sources, storage statistics and DAX queries. An integration test links the library already
-//! built instead of compiling it again under `cfg(test)` (docs/ci.md, "Where engine tests go").
+//! built instead of compiling it again under `cfg(test)` (docs/dev/ci.md, "Where engine tests go").
 //! Each file keeps the module path it had inside the crate, so the test names do not change.
 //! `#[path = "."]` on an inline module keeps its files next to `main.rs` (a path through the
 //! module's missing directory, `module/../file.rs`, does not resolve on Linux).

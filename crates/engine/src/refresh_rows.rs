@@ -91,6 +91,8 @@ pub(crate) struct Loads<'a> {
     pub halt: &'a Halt,
     /// Where the rows are counted while they load.
     pub pool: &'static bicraft_mem::Pool,
+    /// Who is told how many rows are read.
+    pub told: Option<&'a crate::Teller>,
 }
 
 impl Loads<'_> {
@@ -114,6 +116,10 @@ fn load_part(
     part: &Partition,
     opts: &bicraft_data::SourceOptions,
 ) -> Result<Vec<StoredColumn>, LoadError> {
+    let opts = &bicraft_data::SourceOptions {
+        rows_read: of.told.map(|told| told.rows_of(&t.name)),
+        ..opts.clone()
+    };
     let query = part.expression.as_deref();
     let query = query.filter(|_| part.source_type.eq_ignore_ascii_case("m"));
     let (Some(columns), Some(query)) = (typed(t), query) else {

@@ -33,8 +33,8 @@ done and what is left; a finished one moves, whole, to the end of this file.
 - **Status.** Mostly done 2026-12-03 on `feat/g124-m-errors`, and for `model.refresh`, a PBIP
   project's and a PBIX's, on 2026-12-04; BIcraft's own feature. The M error texts themselves stay
   as observed, since M code matches on them
-  ([interoperability.md](interoperability.md#power-query-error-messages)).
-- **Done.** Around the error, not in it ([mcp.md](mcp.md) "M error context", engine
+  ([interoperability.md](dev/interoperability.md#power-query-error-messages)).
+- **Done.** Around the error, not in it ([mcp.md](agents/mcp.md) "M error context", engine
   `m_error_context.rs`): the query is evaluated at each step from the last back to find the step
   where the error starts; for an error value in a cell, its 0-based row, its column and the value
   the step read there (cut to 60 characters); the step's M and its span (byte range, line,
@@ -78,7 +78,7 @@ done and what is left; a finished one moves, whole, to the end of this file.
 ### G120. Live M preview (2026-12-02, done 2026-12-31)
 
 - **Done.** While the Power Query editor's formula bar is edited, the preview follows the text as typed
-  (`crates/ui/src/pq_live.rs`, [desktop.md](desktop.md#power-query-editor)): 400 ms after the last change, the
+  (`crates/ui/src/pq_live.rs`, [desktop.md](dev/desktop.md#power-query-editor)): 400 ms after the last change, the
   query with that formula (`query.edit_step`, which changes nothing) and its first rows (`query.preview`), the steps
   before it read from the tables the session keeps. A newer text stops what is being read. The rows shown stay until
   the new ones arrive; a formula that does not parse, or fails, says why under the bar. The query changes with Apply

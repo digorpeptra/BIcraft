@@ -1,7 +1,7 @@
 {
   "language": "zh-Hans",
   "name": "简体中文",
-  "about": "For each term: `to`, the word readers know in this language; `said`, how a phrase writes it when `to` alone does not say it (the start its forms share); `source`, the public page it was read on, empty for a proposal; `apart`, the phrases that rightly say it another way. docs/translating.md, \"Terms\".",
+  "about": "For each term: `to`, the word readers know in this language; `said`, how a phrase writes it when `to` alone does not say it (the start its forms share); `source`, the public page it was read on, empty for a proposal; `apart`, the phrases that rightly say it another way. docs/dev/translating.md, \"Terms\".",
   "terms": [
     {"en": "measure", "note": "a DAX calculation of the model", "to": "度量值", "source": "https://learn.microsoft.com/zh-cn/power-bi/transform-model/desktop-measures"},
     {"en": "calculated column", "note": "", "to": "计算列", "source": "https://learn.microsoft.com/zh-cn/power-bi/transform-model/desktop-calculated-columns"},

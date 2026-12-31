@@ -1,4 +1,4 @@
-//! `query.diagnose` (the Power Query editor's Diagnose step, docs/mcp.md "Power Query editor"):
+//! `query.diagnose` (the Power Query editor's Diagnose step, docs/agents/mcp.md "Power Query editor"):
 //! the query at one step, or at each step, evaluated as a refresh does by
 //! `bicraft_data::m::folding::diagnose`, with BIcraft's own time, the rows and the requests sent
 //! to its sources (never Desktop's figures).

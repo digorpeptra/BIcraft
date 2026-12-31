@@ -1,4 +1,4 @@
-//! What a report asks of every customer at once (`docs/storage-engine.md`, "Sets of customers"):
+//! What a report asks of every customer at once (`docs/dev/storage-engine.md`, "Sets of customers"):
 //! an aggregation whose `CALCULATE` replaces other filters (a first purchase date whatever the
 //! period) and `RANKX` among all of them, over the rows of a table of values or the cells of a
 //! grouping. The context of each row differs from the others by the codes of its own columns

@@ -1176,6 +1176,11 @@ impl<'m> Eval<'m> {
         }
     }
 
+    /// `v`, the value of the result `e` of a function that chooses, of the one type the function gives.
+    fn chosen(&self, up: &str, args: &[Option<Expr>], e: &Expr, v: V) -> V {
+        general::chosen_as(up, args, (e, v), |e| self.types.number(e))
+    }
+
     /// The evaluator's function `up` of the numbers `a` and `b`, the values of `args`.
     fn of_numbers(&self, up: &str, a: &V, b: &V, args: &[Option<Expr>]) -> Result<V, Fail> {
         let of = |left: bool| arg(args, usize::from(!left)).and_then(|e| self.types.kind(e));
@@ -2394,7 +2399,7 @@ impl<'m> Eval<'m> {
             "IF" | "IF.EAGER" => {
                 let c = truthy(&self.eval(need0()?, cx, env, d)?)?;
                 match arg(args, if c { 1 } else { 2 }) {
-                    Some(e) => self.eval(e, cx, env, d),
+                    Some(e) => self.eval(e, cx, env, d).map(|v| self.chosen(up, args, e, v)),
                     None => Ok(V::Blank),
                 }
             }
@@ -2409,12 +2414,12 @@ impl<'m> Eval<'m> {
                         _ => compared(self.m.lang, "=", &v, &wv)?,
                     };
                     if hit {
-                        return self.eval(r, cx, env, d);
+                        return self.eval(r, cx, env, d).map(|v| self.chosen(up, args, r, v));
                     }
                     i = i.saturating_add(2);
                 }
                 match arg(args, i) {
-                    Some(e) => self.eval(e, cx, env, d),
+                    Some(e) => self.eval(e, cx, env, d).map(|v| self.chosen(up, args, e, v)),
                     None => Ok(V::Blank),
                 }
             }
@@ -2426,7 +2431,7 @@ impl<'m> Eval<'m> {
                 };
                 match (general::divide(&n, &m)?, arg(args, 2)) {
                     (Some(v), _) => Ok(v),
-                    (None, Some(e)) => self.eval(e, cx, env, d),
+                    (None, Some(e)) => self.eval(e, cx, env, d).map(|v| self.chosen(up, args, e, v)),
                     (None, None) => Ok(V::Blank),
                 }
             }
@@ -2453,7 +2458,7 @@ impl<'m> Eval<'m> {
                 for e in args.iter().flatten() {
                     let v = self.eval(e, cx, env, d)?;
                     if v != V::Blank {
-                        return Ok(v);
+                        return Ok(self.chosen(up, args, e, v));
                     }
                 }
                 Ok(V::Blank)
@@ -2511,8 +2516,13 @@ impl<'m> Eval<'m> {
             // a cell's error is the function's value
             "ISERROR" | "IFERROR" => match (self.eval(need0()?, cx, env, d), arg(args, 1)) {
                 (Err(Fail::Unsupported(why)), _) => unsupported(why),
-                (Err(Fail::Error(_)), Some(e)) => self.eval(e, cx, env, d),
-                (Ok(v), _) if up == "IFERROR" => Ok(v),
+                (Err(Fail::Error(_)), Some(e)) => {
+                    self.eval(e, cx, env, d).map(|v| self.chosen(up, args, e, v))
+                }
+                (Ok(v), _) if up == "IFERROR" => Ok(match arg(args, 0) {
+                    Some(e) => self.chosen(up, args, e, v),
+                    None => v,
+                }),
                 (v, _) => Ok(V::Bool(v.is_err())),
             },
             _ => self.ask(up, args, cx, env, d),
@@ -2532,6 +2542,9 @@ struct Asked {
 /// The variable that holds the cells an iterator walks.
 const CELLS: &str = "\u{1}cells";
 
+/// The iterator that ranks a value among the cells': without one, that of its expression at the current cell.
+const RANKX: &str = "RANKX";
+
 /// The iterator over the cells an aggregation of one field stands for, or `up`, an iterator, itself.
 fn iterator_of(up: &str) -> Option<(&str, bool)> {
     Some(match up {
@@ -2545,7 +2558,7 @@ fn iterator_of(up: &str) -> Option<(&str, bool)> {
         "PERCENTILE.INC" => ("PERCENTILEX.INC", false),
         "PERCENTILE.EXC" => ("PERCENTILEX.EXC", false),
         "MEDIANX" | "PRODUCTX" | "GEOMEANX" | "STDEVX.S" | "STDEVX.P" | "VARX.S" | "VARX.P"
-        | "PERCENTILEX.INC" | "PERCENTILEX.EXC" | "CONCATENATEX" => (up, true),
+        | "PERCENTILEX.INC" | "PERCENTILEX.EXC" | "CONCATENATEX" | RANKX => (up, true),
         _ => return None,
     })
 }
@@ -2556,8 +2569,11 @@ impl Asked {
         let span = args.iter().flatten().next().map(Expr::span).unwrap_or_default();
         let (mut values, mut walked) = (Vec::new(), Vec::new());
         let mut made = Vec::with_capacity(args.len());
-        for (i, a) in args.iter().enumerate() {
-            let Some(a) = a else {
+        // (the value ranked, left out: the expression where the calculation is)
+        let own = arg(args, 1).filter(|_| up == RANKX && arg(args, 2).is_none());
+        let pad = own.filter(|_| args.len() == 2).map(|_| None);
+        for (i, a) in args.iter().chain(&pad).enumerate() {
+            let Some(a) = a.as_ref().or(own.filter(|_| i == 2)) else {
                 made.push(None);
                 continue;
             };
@@ -2669,7 +2685,10 @@ impl Eval<'_> {
         };
         // an argument of the call, among those written
         let shift = usize::from(matches!(iterator, Some((_, false))));
-        let written = |i: usize| i.checked_sub(shift).and_then(|i| arg(args, i));
+        let written = |i: usize| {
+            let e = i.checked_sub(shift).and_then(|i| arg(args, i));
+            e.or_else(|| arg(args, 1).filter(|_| up == RANKX && i == 2))
+        };
         let mut values = Vec::with_capacity(asked.values.len());
         for (i, name) in &asked.values {
             if let Some(e) = written(*i) {

@@ -6,6 +6,7 @@
 
 import { MAX_ROWS } from "./runtime/cuts";
 import { PAD, circle, dressed, est, fit, line, lookOfInput, optBool, optColor, optEnum, optNum, optionsOf, r2, rect, respelled, rowsOf, text } from "./kit";
+import { marked } from "./runtime/marks";
 import { Kept } from "./runtime/direction";
 import { Look, bold, color, onColor, pushCard, textW, tile } from "./runtime/style";
 import { BAR, Drawn, firstOf, heading, lineOf, optsOf, say, scrollBar, valueText, whole, zone } from "./parts";
@@ -202,7 +203,7 @@ export function layoutSlicer(input: any, w: number, h: number): Drawn {
             if (!(bw >= 6)) {
                 return out;
             }
-            const p = tile(k, PAD + (i % c) * (bw + gap), y + row * pitch, bw, pitch - gap, e.state === 1 ? ink : back !== "" ? back : k.surface, 6, false);
+            const p = marked(tile(k, PAD + (i % c) * (bw + gap), y + row * pitch, bw, pitch - gap, e.state === 1 ? ink : back !== "" ? back : k.surface, 6, false), "plate");
             p.stroke = e.state === 0 ? edge : ink;
             p.sw = e.state === 2 ? 2 : 1;
             out.prims.push(p);

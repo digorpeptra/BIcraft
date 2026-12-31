@@ -1,4 +1,4 @@
-//! The first cells of a grouping whose list the query's memory does not hold (`docs/batch-evaluation.md`, "Memory,
+//! The first cells of a grouping whose list the query's memory does not hold (`docs/dev/batch-evaluation.md`, "Memory,
 //! cancellation, roles, caches"; G932): listed a range of the values of one of its columns at a time, the first ones of
 //! each range beside those before.
 //!

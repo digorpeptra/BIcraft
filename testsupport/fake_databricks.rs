@@ -84,6 +84,8 @@ pub struct Warehouse {
     pub filtered: HashMap<String, Vec<usize>>,
     /// Statements that never finish (always `RUNNING`).
     pub never_finish: bool,
+    /// How long a statement takes to be answered once submitted, as a warehouse that waits for its end.
+    pub submit_delay: Duration,
     /// How long each chunk after the first takes to be answered (a slow server).
     pub chunk_delay: Duration,
     /// Report `truncated: true` in manifests.
@@ -276,6 +278,10 @@ fn serve(conn: TcpStream, requests: &Mutex<Vec<Req>>, state: &Mutex<State>, base
         // a link: no credentials expected
         Some(rest) => file(rest, state),
         None => {
+            if req.method == "POST" && req.path == "/api/2.0/sql/statements/" {
+                let delay = state.lock().unwrap().wh.submit_delay;
+                std::thread::sleep(delay);
+            }
             let (status, extra, body) = respond(&req, state, base);
             (status, extra, Arc::new(body.into_bytes()))
         }
@@ -419,7 +425,9 @@ fn respond(req: &Req, state: &Mutex<State>, base: &str) -> (u16, Vec<(String, St
         st.next_id += 1;
         let (columns, rows, mut failed) = run_sql(&st.wh, &sql, &params);
         if !links && st.wh.inline_fails {
-            let why = "Inline byte limit exceeded: the result is over 25 MiB.";
+            let why = "Inline byte limit exceeded. Statements executed with disposition=INLINE can have a result \
+                       size of at most 26214400 bytes. Please execute the statement with disposition=EXTERNAL_LINKS \
+                       if you want to download the full result.";
             failed.get_or_insert(("BAD_REQUEST".into(), why.into()));
         }
         let stmt = Stmt {

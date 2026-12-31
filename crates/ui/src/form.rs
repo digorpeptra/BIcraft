@@ -1,4 +1,4 @@
-//! The parameters form of a command (ROADMAP M11.2, docs/method.md decision 7), built from its
+//! The parameters form of a command (ROADMAP M11.2, docs/dev/method.md decision 7), built from its
 //! `form` ([`crate::registry::Param`]): object names get a picker filled from the snapshot's model
 //! and report, fields a `Table[Column]` / `[Measure]` picker, enums a dropdown, booleans a
 //! checkbox, numbers a checked input, paths the desktop's file dialogs or the browser's workspace

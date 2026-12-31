@@ -87,6 +87,7 @@ pub fn refused(app: &mut App, r: Result<Value, String>) {
     if crate::data_age::refused(app, REFRESH, &r)
         || crate::file_access::refused(app, REFRESH, &r)
         || crate::source_settings::refused(app, REFRESH, &r)
+        || crate::large_results::refused(app, REFRESH, &r)
     {
         return;
     }

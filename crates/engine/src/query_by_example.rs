@@ -1,5 +1,5 @@
 //! `query.column_from_examples` (the Power Query editor's Add column › Column from examples,
-//! docs/mcp.md "Power Query editor"): the M formula that gives the values typed for some rows.
+//! docs/agents/mcp.md "Power Query editor"): the M formula that gives the values typed for some rows.
 //!
 //! `bicraft_data::m::by_example` lists the formulas of a small, stated set that may give the
 //! first example. Every one is then evaluated by BIcraft's M evaluator over the query itself, at

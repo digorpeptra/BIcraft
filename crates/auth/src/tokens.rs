@@ -38,7 +38,7 @@ pub fn generate() -> Result<String, String> {
 }
 
 /// `bytes` random bytes from the OS generator (at most 64), as lowercase hex: one-time login
-/// codes and session ids of the viewer's browser login (docs/auth.md, "The viewer in a browser").
+/// codes and session ids of the viewer's browser login (docs/server/auth.md, "The viewer in a browser").
 pub fn random_hex(bytes: usize) -> Result<String, String> {
     let mut buf = [0u8; 64];
     let out = buf

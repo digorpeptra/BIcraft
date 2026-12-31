@@ -1,7 +1,7 @@
 # Results of the Databricks SQL Statement Execution API (`crates/databricks`)
 
 Status (G856, 2026-12-26): results come as Arrow files, several at a time, when external links are allowed, and
-as JSON otherwise. Tried against BIcraft's fake warehouse only; no Databricks workspace was asked. The rest of the
+as JSON otherwise. Tried on a real workspace on 2026-12-31 by the maintainer (*Tested*). The rest of the
 connector is in [data-sources.md](data-sources.md#databricks).
 
 **Sources.** Microsoft Learn, *Statement Execution API: Run SQL on warehouses* (Azure Databricks,
@@ -31,8 +31,18 @@ Not said there: how each SQL type is held in Arrow, the text of nested values in
 
 ## What BIcraft asks for
 
-External links stay the caller's choice (`external_links: true`, off by default): requests then go to another host than the workspace.
-Without it everything is `INLINE` JSON, as before. With it:
+With external links, requests go to another host than the workspace. Who chooses, the first that says (since 2026-12-31, G1308): the command
+(`external_links`), the workspace's own setting for the session (`source.credentials {kind: databricks, server, external_links}`; the switch *Large results
+through the workspace's cloud storage* of Get data and Data source settings), `BICRAFT_DATABRICKS_EXTERNAL_LINKS`; else yes on the user's computer and no in server
+mode, where users give no credential nor choice: the administrator turns it on by the variable.
+
+Without them everything is `INLINE` JSON, and a result past the limit fails: the message says that it is too large and what to allow, not Databricks' words about a
+`disposition`. In the app, a refresh or a load asks, and starts again once allowed.
+
+**Reading such a result in pieces, without links, is not done.** Several statements with `LIMIT` and `OFFSET` give the rows of one table only when their order is
+total and nothing writes in between. A view or a query promises neither, so rows could be missing or come twice without a sign.
+
+With them:
 
 | The rows | Asked for |
 |---|---|
@@ -54,7 +64,7 @@ A SQL error is told at once. After the first rows, a failure is an error: rows n
 ## Reading the files
 
 - **Requests** to a storage have the headers the link asks for, never `Authorization` or one that holds the token. They follow no redirect, are HTTPS, and go through
-  the client every connector uses: a server's rule on addresses ([server-mode.md](../server-mode.md)), the proxy and the company's authorities hold. A message names the storage's host, never
+  the client every connector uses: a server's rule on addresses ([server-mode.md](../server/server-mode.md)), the proxy and the company's authorities hold. A message names the storage's host, never
   the rest of the link.
 - **A refused link** (HTTP 4xx) is asked again, twice at most for a file; HTTP 408, 429 and 5xx, and a broken connection, are tried again
   as the API's own requests are.
@@ -78,7 +88,13 @@ A SQL error is told at once. After the first rows, a failure is an error: rows n
 
 A column that comes as text in Arrow is read as the JSON answer's text would be, and one of any other pair makes the rows be asked for as JSON.
 
-**Tested.** Tables drawn at random with a column of every type load alike as Arrow files and as JSON answers, straight into columns and as
+**Tested.** On a real workspace (a SQL warehouse, invented rows, read only; BIcraft 0.16.1, 2026-12-31, by the maintainer): sign-in by token; catalogs, schemas and tables; 4,520 rows and
+four questions, the same imported and live; 1 M rows of 8 columns in 9 s (258 MB of memory at the peak), 10 M rows in 117 s (1.3 GB, a busy machine), both with external links; count, sums, distinct texts,
+blanks, booleans and last date and time equal to the figures worked out apart. Types: `TINYINT`, `BIGINT` past 2^53, `FLOAT`, `NaN`, the infinities, `DECIMAL(38,9)` (as a double), a date of 1899, `TIMESTAMP_NTZ`,
+a time zone (stored in UTC), an array, a map, a struct, a `VARIANT`, an interval (as text), an emoji, a null; a `BINARY` column is left out of a load, as for the other sources. Not tried there: a cancel, folding by
+random questions, a Microsoft Entra sign-in, and the default and the question described above.
+
+On the fake: tables drawn at random with a column of every type load alike as Arrow files and as JSON answers, straight into columns and as
 values; files written by pyarrow 27.0.0 give the values of the same rows in JSON (`crates/databricks/testdata/SOURCE.txt`).
 `BICRAFT_DATABRICKS_LIVE_DIR` names a folder with `host`, `http_path`, `catalog` and `token` for one run against a real workspace: rows made with
 `range(…)`, as Arrow and as JSON, nothing written.
