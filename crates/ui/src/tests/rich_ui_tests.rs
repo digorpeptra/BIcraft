@@ -605,7 +605,7 @@ fn insert_shapes_menu_and_the_shape_cards() {
         "the new shape is selected"
     );
     // the Format visual tab: the shape's own cards
-    h.get_by_role_and_label(Role::Button, "Format visual").click();
+    h.get_by_role_and_label(Role::Tab, "Format visual").click();
     steps(&mut h, 3);
     h.get_by_label("Visual cards").click();
     steps(&mut h, 6);

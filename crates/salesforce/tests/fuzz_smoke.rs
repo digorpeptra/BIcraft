@@ -1,6 +1,6 @@
 //! Fuzz smoke test: mutated Salesforce REST answers (an sObject describe then the pages of its
 //! query, and a report's synchronous run) must give `Err` or rows, never a panic, a hang or an
-//! unbounded allocation. Mirrors the `salesforce_answers` cargo-fuzz target (docs/fuzzing.md).
+//! unbounded allocation. Mirrors the `salesforce_answers` cargo-fuzz target (docs/dev/checks.md, "The smoke tests").
 
 /// The readers over one input (shared logic with the fuzz target): three frames (a describe and
 /// two query pages), and the first frame read as a report run, at most 10 000 rows.

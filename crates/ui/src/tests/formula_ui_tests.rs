@@ -810,6 +810,7 @@ fn find_and_replace_in_the_bar() {
     h.state_mut().formula.find.as_mut().unwrap().case = false;
     h.state_mut().formula.find.as_mut().unwrap().replacement = "Price".into();
     steps(&mut h, 2);
+    super::pq_columns_ui_tests::shot(&mut h, "formula-bar-between-panes.png");
     h.get_by_label("Replace all").click();
     steps(&mut h, 3);
     assert_eq!(bar_text(&h), "Total = SUM(Sales[Price]) + SUM(Sales[Price])");

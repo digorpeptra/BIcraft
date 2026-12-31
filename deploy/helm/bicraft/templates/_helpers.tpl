@@ -73,7 +73,7 @@ bicraft.dev/workspace: {{ .Values.workspace.id | quote }}
 {{- printf "%s-auth" (include "bicraft.fullname" .) -}}
 {{- end -}}
 
-{{/* The pod memory limit in MiB: BICRAFT_MEMORY_LIMIT, half of it and 256 MiB (docs/beyond-ram.md). */}}
+{{/* The pod memory limit in MiB: BICRAFT_MEMORY_LIMIT, half of it and 256 MiB (docs/dev/memory-and-files.md). */}}
 {{- define "bicraft.podMemoryMiB" -}}
 {{- $limit := int .Values.model.memoryLimitMiB -}}
 {{- if gt $limit 0 -}}
@@ -135,7 +135,7 @@ public URL's host (added by the server itself) and auth.allowedHosts. */}}
 {{- $tokens := or $a.apiTokens.existingSecret $a.apiTokens.tokensJson -}}
 {{- $config := or $a.config.existingSecret $a.config.json -}}
 {{- if not (or $tokens $config $a.oidc.issuers $a.trustedProxy.cidrs) -}}
-{{- fail "bicraft listens on every interface of the pod and needs authentication: set auth.apiTokens, auth.oidc.issuers, auth.trustedProxy.cidrs or auth.config (docs/auth.md)" -}}
+{{- fail "bicraft listens on every interface of the pod and needs authentication: set auth.apiTokens, auth.oidc.issuers, auth.trustedProxy.cidrs or auth.config (docs/server/auth.md)" -}}
 {{- end -}}
 {{- if and (not $a.grants) (not $a.readerGrants) (not $a.ownerGrants) (not $config) -}}
 {{- fail "auth.grants and auth.readerGrants are empty: without a grant every workspace is closed (e.g. token:ci=*)" -}}
@@ -163,8 +163,8 @@ public URL's host (added by the server itself) and auth.allowedHosts. */}}
 {{- if hasPrefix (printf "%s/" (trimSuffix "/" .Values.workspace.root)) (printf "%s/" (trimSuffix "/" $dir)) -}}
 {{- fail "viewer.logins.mountPath must be outside workspace.root (workspace files are listed and downloaded)" -}}
 {{- end -}}
-{{- if gt (int .Values.replicaCount) 1 -}}
-{{- fail "viewer.logins.enabled cannot go with replicaCount above 1: each pod writes its own list of logins over the others'" -}}
+{{- if and (gt (int .Values.replicaCount) 1) (not (has "ReadWriteMany" .Values.viewer.logins.persistence.accessModes)) -}}
+{{- fail "viewer.logins.enabled with replicaCount above 1 needs viewer.logins.persistence.accessModes [ReadWriteMany]: every pod writes the shared list of logins" -}}
 {{- end -}}
 {{- end -}}
 {{- if lt (int .Values.replicaCount) 1 -}}
@@ -221,7 +221,7 @@ public URL's host (added by the server itself) and auth.allowedHosts. */}}
 {{- end -}}
 
 {{/*
-The variables of the network's proxy and of the organization's authorities (`network`; docs/proxy.md), as a
+The variables of the network's proxy and of the organization's authorities (`network`; docs/dev/proxy.md), as a
 list of EnvVar objects: {"env": [...]}. The authorities' file is mounted by the pod's own template.
 */}}
 {{- define "bicraft.proxyEnv" -}}

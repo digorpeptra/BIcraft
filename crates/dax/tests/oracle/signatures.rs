@@ -5,7 +5,7 @@
 //! reports, and a list of probe expressions with the engine's verdict on each (accepted or not,
 //! with our error class only; the engine's messages are never committed). The verdicts were
 //! recorded during development with the maintainers' development oracles, kept outside this
-//! repository (docs/dax-oracle.md, "Signature corpus"). These tests replay them against the
+//! repository (docs/dev/dax-oracle.md, "Signature corpus"). These tests replay them against the
 //! catalogue and the binder on any platform.
 //!
 //! The probes come from [`probes`], derived from the catalogue as it stood when they were

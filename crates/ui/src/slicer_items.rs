@@ -1,5 +1,5 @@
-//! A slicer's items in the accessibility tree and from the keyboard (G173, docs/desktop.md
-//! "Keyboard navigation and screen readers"): each item of a list, new list, tile or button
+//! A slicer's items in the accessibility tree and from the keyboard (G173, docs/dev/interface.md
+//! "What a screen reader is told"): each item of a list, new list, tile or button
 //! slicer that the page shows ("Select all" too) is a check box, or a radio button when the
 //! slicer is single select, named after its value with its checked state and its place among the
 //! items, inside a group named after the slicer (under the slicer's own node,
@@ -12,6 +12,8 @@
 //! status bar, the polite live region. The items are the renderer's (`Hit::check`); the focus is
 //! view state (egui memory), a selection the click's own `view.interact` action.
 //! Role: interact slicer (ui)
+
+use std::sync::Arc;
 
 use egui::accesskit::Role;
 use egui::{Context, EventFilter, Id, Key, Modifiers, Rect, Sense, Ui, UiBuilder, WidgetInfo};
@@ -37,7 +39,7 @@ const LOCK: EventFilter = EventFilter {
 struct Item {
     visual: String,
     check: Check,
-    action: Value,
+    action: Arc<Value>,
     ctrl: bool,
     /// Report pixels.
     rect: Rect,
@@ -46,7 +48,7 @@ struct Item {
 impl Item {
     /// The action a click sends, with Ctrl or not.
     fn action(&self, ctrl: bool) -> Value {
-        let mut a = self.action.clone();
+        let mut a = Value::clone(&self.action);
         if self.ctrl
             && let Some(o) = a.as_object_mut()
         {
@@ -130,6 +132,20 @@ fn items(app: &App) -> Vec<Item> {
         })
         .take(MAX_ITEMS)
         .collect()
+}
+
+/// Whether [`enter`] finds something in `visual`: items, or a list to open.
+pub fn enters(app: &App, visual: &str) -> bool {
+    items(app).iter().any(|i| i.visual == visual)
+        || app.shown.as_ref().is_some_and(|(_, img)| {
+            img.as_ref().is_ok_and(|img| {
+                img.hits.iter().any(|hit| {
+                    hit.visual == visual
+                        && matches!(&hit.action, HitAction::Popup(p)
+                            if p.get("kind").and_then(Value::as_str) == Some("dropdown"))
+                })
+            })
+        })
 }
 
 /// Ctrl+Right on slicer `visual`: the keyboard enters its items, on the first one shown; a

@@ -683,12 +683,13 @@ fn the_first_rows_asked_alone_are_counted_before_the_whole_is_made() {
     inject(&s, &d);
     let report = s.report.clone().unwrap();
     let v = report.pages[0].visuals[0].clone();
-    let limits = super::super::PreviewLimits {
-        rows_per_visual: 5,
-        top_rows: true,
-        ..super::super::rls::unlimited(&s)
-    };
     let asked = |first: bool| {
+        // (the whole is every row: an export evaluates its first ones alone, G1114)
+        let limits = super::super::PreviewLimits {
+            rows_per_visual: 5,
+            top_rows: first,
+            ..super::super::rls::unlimited(&s)
+        };
         let model = s.model.as_ref().unwrap();
         let mut st = s.preview.acquire(&s);
         let mut ctx = super::super::Ctx {
@@ -988,6 +989,36 @@ fn a_crossing_too_large_is_refused_before_its_rows_are_read() {
                 assert_eq!(before, after, "{dax}: rows were read");
             }
         }
+    }
+}
+
+/// The refusal names the measures that give the visual a row for every combination, and says what to write (G1190); with the
+/// work of a visual so low that they cannot be asked, it is the refusal alone.
+#[test]
+fn a_crossing_too_large_says_which_measure_makes_it_so() {
+    let columns = ["Readings[Moment]", "Sensor[Name]", "Readings[Pressure]"];
+    for dax in [
+        "AVERAGE(Readings[Pressure]) + 1",
+        "COALESCE(SUM(Readings[Pressure]), 0)",
+        "\"a\"",
+    ] {
+        let (mut refused, mut told) = (0, 0);
+        for most in [700, 1_500, 3_000, 6_000, 12_000] {
+            let mut s = readings(400, &columns, dax, false);
+            super::set_candidates_cap(Some(1_000));
+            super::set_work_cap(Some(most));
+            let past = shown(&mut s, 5, true).remove(0)[1].clone();
+            super::set_work_cap(None);
+            super::set_candidates_cap(None);
+            let Some(why) = past["reason"].as_str() else {
+                continue;
+            };
+            assert!(why.ends_with(super::CANDIDATES_CAP), "{dax}: {past}");
+            println!("{dax}, {most}: {why}");
+            refused += 1;
+            told += usize::from(why.contains("] has a value where there is no row"));
+        }
+        assert!(refused > 0 && told > 0, "{dax}: {told} of {refused}");
     }
 }
 

@@ -1,4 +1,4 @@
-//! What a reader sees on the built-in report templates' pages (docs/templates.md, gap G153):
+//! What a reader sees on the built-in report templates' pages (docs/dev/templates.md, gap G153):
 //! every text reads on its fill and is whole, tables show their rows, bars start at zero, the
 //! totals agree with a second way of computing them, and the figures stay comparable whatever
 //! the date a report is created.
@@ -74,6 +74,8 @@ fn hex(c: &str) -> [u8; 3] {
 fn unreadable(id: &str, lang: &str, day: &str, tmp: &TempDir) -> Vec<String> {
     let mut s = new(id, lang, day);
     let pages = s.report.as_ref().unwrap().pages.len();
+    let kind = bicraft_templates::get(id, Lang::En).unwrap().category;
+    let whole = matches!(kind.as_str(), "ideas" | "showcase");
     let mut bad = Vec::new();
     for page in 0..pages {
         let png = tmp.path().join(format!("{id}-{lang}-{day}-{page}.png"));
@@ -90,7 +92,21 @@ fn unreadable(id: &str, lang: &str, day: &str, tmp: &TempDir) -> Vec<String> {
             .as_array()
             .or_else(|| dump["texts"].as_array())
             .unwrap();
-        assert!(texts.len() > 20, "{id} {lang} page {page}: {} texts", texts.len());
+        // the page was drawn with its words: a page of the Inspiration report may be four large
+        // figures, each with its title
+        let least = if whole {
+            let worded = |t: &str| 1 + usize::from(!matches!(t, "textbox" | "actionButton"));
+            let visuals = &s.report.as_ref().unwrap().pages[page].visuals;
+            let all = visuals.iter().filter_map(|v| v.visual_type.as_deref());
+            all.map(worded).sum()
+        } else {
+            21
+        };
+        assert!(
+            texts.len() >= least,
+            "{id} {lang} page {page}: {} texts",
+            texts.len()
+        );
         for t in texts {
             let text = t["t"].as_str().unwrap();
             // a legend's mark is no text; #777777 is the renderer's own grey on the axes of a
@@ -99,7 +115,9 @@ fn unreadable(id: &str, lang: &str, day: &str, tmp: &TempDir) -> Vec<String> {
                 continue;
             }
             let what = format!("{id} {lang} {day} page {page}: `{text}`");
-            if t["clipped"] == true {
+            // the Inspiration and showcase reports show visuals at their best: no title, name or
+            // figure is shortened, on a machine without their serif too
+            if t["clipped"] == true || (whole && text.contains('…')) {
                 bad.push(format!("{what} is cut"));
             }
             let n = |k: &str| t[k].as_f64().unwrap();
@@ -207,7 +225,9 @@ fn the_keyboard_meets_a_page_from_its_title_down() {
             );
             // the title or the pages beside it come first, the note or the last row of charts last
             assert!(order[0].1 < 100.0, "{what} starts at y {}", order[0].1);
-            assert!(order.last().unwrap().1 > 400.0, "{what} ends at the top");
+            // (a narrower page is as much shorter: 400 of the 720 of a page)
+            let low = page.height * 400.0 / 720.0;
+            assert!(order.last().unwrap().1 > low, "{what} ends at the top");
             // a button that is an image or a list of pages says what it is
             for (_, _, v) in &order {
                 let kind = v.visual_type.as_deref().unwrap_or("");
@@ -307,6 +327,21 @@ fn totals_agree_with_a_second_way_of_computing_them() {
             "[Next 13 weeks]",
             "SUMX('Cash line', [Next 13 weeks])",
         ),
+        // the pages of the showcase say one figure for one thing
+        ("annual-letter", "[Sales of the year]", "[Sales this year]"),
+        ("annual-letter", "[Sales of last year]", "[Sales last year]"),
+        (
+            "annual-letter",
+            "[Profit]",
+            "CALCULATE([Profit of the year], TOPN(1, Dividend, Dividend[Year]))",
+        ),
+        (
+            "coffee",
+            "[Tonnes]",
+            "CALCULATE([Tonnes moved], Way[To] = \"Kept\")",
+        ),
+        ("marathon", "[Finishers]", "SUM(Aim[Finishers])"),
+        ("museum", "[Visits made]", "SUMX(Exhibition, [Visits made])"),
         ("marketing-campaigns", "[Spend YTD]", "SUMX(Channel, [Spend YTD])"),
     ] {
         let mut s = new(id, "en", "2026-12-10");
@@ -448,13 +483,18 @@ fn every_table_says_what_to_put_in_it() {
 }
 
 /// The tables of facts of each template: emptied, the template has its lists and no data.
-const FACTS: [(&str, &[&str]); 14] = [
+const FACTS: [(&str, &[&str]); 19] = [
+    ("annual-letter", &["Account", "Sale", "Dividend"]),
     ("care", &["Visit", "Bed day", "Discharge"]),
     ("cash-flow", &["Invoice", "Cash flow"]),
     ("charity", &["Gift", "Grant", "Other income"]),
+    ("city-air", &["Day"]),
+    ("coffee", &["Lot", "Way"]),
     ("energy", &["Daily", "Weather"]),
     ("finance-pnl", &["Actuals", "Budget"]),
     ("marketing-campaigns", &["Performance", "Lead cohort"]),
+    ("marathon", &["Finish", "Aim", "Stop", "Wave", "Entry"]),
+    ("museum", &["Visit", "Member visit", "Team"]),
     ("people-analytics", &["Employee", "Engagement"]),
     ("plant", &["Production", "Downtime"]),
     ("project-portfolio", &["Cost", "Milestone", "Risk", "Project"]),

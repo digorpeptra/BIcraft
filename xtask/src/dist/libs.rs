@@ -4,7 +4,7 @@
 //! Role: unpack zip (cli)
 //!
 //! The desktop app loads its window libraries by name at run time, and a minimal machine may lack
-//! some of them (docs/desktop.md, "The AppImage", says which are bundled and why the others stay
+//! some of them (docs/dev/interface.md, "Linux and the AppImage", says which are bundled and why the others stay
 //! the system's). The app uses the system's copies when they are all there, as newer ones suit the
 //! system's own files better. When one is missing, `usr/bin/bicraft` starts [`APP`], the same
 //! program where its search path ([`super::LINUX_RUSTFLAGS`]) finds the bundled set, [`DIR`]

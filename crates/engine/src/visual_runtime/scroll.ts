@@ -1,4 +1,4 @@
-// BIcraft's visual runtime (docs/community-visuals.md "Runtime"): the scroll of the items that have
+// BIcraft's visual runtime (docs/dev/community-visuals.md "Runtime"): the scroll of the items that have
 // no room in the bullet, the dumbbell, the box plot and the gauge's small multiples. `Reader`, `View`
 // and `thumbed` are the TypeScript twin of crates/render/src/item_scroll.rs, held equal by the
 // engine's tests, and touch nothing of the browser; `ItemScroll` moves the items under the wheel, a

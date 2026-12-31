@@ -1,4 +1,5 @@
-//! What the hand waits for in the browser app (docs/ui-perf.md, "The browser app by gesture"): its start,
+//! What the hand waits for in the browser app (docs/dev/checks.md, "The window by gesture, and the browser app"):
+//! its start,
 //! pages of 5, 20, 30 and 100 visuals, a table of 100,000 rows and a slicer under the wheel, the pointer over
 //! a page, a visual resized, the page zoomed, the views and the theme; and, when nobody touches it, that
 //! nothing is drawn. A gesture of many frames tells its median frame and the slowest of twenty. Then the same gestures for

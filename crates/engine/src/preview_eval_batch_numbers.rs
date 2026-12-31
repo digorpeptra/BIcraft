@@ -1,4 +1,5 @@
-//! Expressions of numbers in the plan by blocks (`docs/batch-evaluation.md`): arithmetic, comparisons, conditions and
+//! Expressions of numbers in the plan by blocks (`docs/dev/engine.md`, "Columns and exact sums"): arithmetic,
+//! comparisons, conditions and
 //! branches of columns of decimal numbers, each operation over a whole block of an array at a time. A block in which one
 //! of them meets something else (a number a double may not hold, a kind of its own beside a blank) is computed the
 //! general way instead, so an answer never depends on which of the two ran.

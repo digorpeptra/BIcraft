@@ -30,7 +30,7 @@ pub const SPEC_GUID: &str = "bicraftSpecVisual7F3A9C2E5B1D4E6F8A0C2B4D";
 /// Its name in the Visualizations pane.
 pub const SPEC_DISPLAY_NAME: &str = "BIcraft Spec";
 /// Its version; raised with every change of its TypeScript.
-pub const SPEC_PACKAGE_VERSION: &str = "2.0.0.0";
+pub const SPEC_PACKAGE_VERSION: &str = "2.5.0.0";
 /// The data roles and their capabilities.json names.
 pub const CATEGORY_ROLE: &str = "category";
 pub const VALUES_ROLE: &str = "values";
@@ -79,6 +79,7 @@ pub(crate) fn capabilities() -> Value {
     crate::visual_runtime::add_text_objects(&mut text, &["labels", "x", "xTitle", "y", "yTitle", "legend"]);
     objects.extend(text);
     objects.extend(crate::bvis::objects_of(crate::bvis::STYLE_PROPS.iter()));
+    crate::identity::add_objects(&mut objects, "spec");
     let mut caps = caps;
     if let Some(m) = caps.as_object_mut() {
         m.insert("objects".into(), Value::Object(objects));
@@ -106,11 +107,11 @@ pub(crate) fn roles_json() -> Vec<Value> {
 }
 
 /// The visual as a project in memory (what `visual.scaffold {template: "spec"}` writes).
-fn project() -> Result<Project, String> {
+pub(crate) fn project() -> Result<Project, String> {
     let mut sources = std::collections::BTreeMap::new();
     sources.insert("src/visual.ts".to_string(), VISUAL_TS.to_string());
     sources.insert("src/spec.ts".to_string(), SPEC_TS.to_string());
-    crate::visual_runtime::add_sources(&mut sources);
+    crate::visual_runtime::add_sources(&mut sources, "spec");
     BuiltinProject {
         name: "bicraftSpec",
         guid: SPEC_GUID,
@@ -127,7 +128,7 @@ fn project() -> Result<Project, String> {
 /// The `.pbiviz` package and its `.pbiviz.json` entry, built once per process.
 fn built() -> Result<&'static Built, String> {
     static BUILT: OnceLock<Result<Built, String>> = OnceLock::new();
-    crate::builtin_visuals::build_once(&BUILT, SPEC_DISPLAY_NAME, project)
+    crate::builtin_visuals::build_once(&BUILT, "spec", SPEC_DISPLAY_NAME, project)
 }
 
 /// The Spec visual's entry in BIcraft's visuals (`crate::builtin_visuals`, ROADMAP M12.4).
@@ -150,7 +151,7 @@ pub(crate) const SPEC: BuiltinVisual = BuiltinVisual {
 
 /// The visual's `.pbiviz` bytes (the tests and `visual.spec_template {package}` read them).
 pub fn package_bytes() -> Result<Vec<u8>, String> {
-    built().map(|(p, _)| p.clone())
+    built()?.pbiviz().map(<[u8]>::to_vec)
 }
 
 /// The bundled script of the visual (the golden tests run its layout).
@@ -161,7 +162,7 @@ pub fn layout_script() -> Result<String, String> {
         "src/golden.ts".to_string(),
         "export { dataFromJson, layout, parse } from \"./spec\";\nexport { inkOf } from \"./runtime/contrast\";\n".to_string(),
     );
-    crate::visual_runtime::add_sources(&mut files);
+    crate::visual_runtime::add_sources(&mut files, "");
     bicraft_tsbuild::bundle(&files, "src/golden.ts").map(|o| o.js)
 }
 
@@ -438,6 +439,7 @@ pub(crate) fn visual_set_spec(s: &mut Session, p: &Value) -> Result<Value, Strin
                 dropped.push(json!({"role": b.role, "field": field_label(&b.field)}));
             }
         }
+        crate::visual_fields::role_by_role(&mut fields);
         v.visual_type = Some(SPEC_GUID.into());
         v.fields = fields;
     }

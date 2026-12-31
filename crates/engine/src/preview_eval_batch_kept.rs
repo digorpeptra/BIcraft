@@ -1,4 +1,4 @@
-//! What the store is asked instead of rows, in the plan by blocks (`docs/batch-evaluation.md`, "Pages and lists"): a
+//! What the store is asked instead of rows, in the plan by blocks (`docs/dev/engine.md`, "First rows and pages"): a
 //! condition on one column of a table as a filter by its codes; whether a member has a row as the keys the facts
 //! hold; the sums of a frame in one scan.
 //!

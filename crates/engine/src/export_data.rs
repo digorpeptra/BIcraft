@@ -1,5 +1,5 @@
 //! `visual.export_data`: a visual's data to CSV or XLSX, as Power BI's "More options (...) >
-//! Export data" does (`docs/mcp.md`), and the report setting that allows it
+//! Export data" does (`docs/dev/mcp.md`), and the report setting that allows it
 //! (`report.settings {export_data}`: `report.json` `settings.exportDataMode`, the PBIR report
 //! schema's values).
 //!
@@ -76,6 +76,12 @@ pub(crate) const CSV_ROWS: usize = 30_000;
 thread_local! {
     /// Tests lower a CSV file's rows where the limit itself is not what they check.
     static CSV_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Lowers the rows of a file on this thread, or not (tests).
+#[cfg(test)]
+pub(crate) fn set_rows(rows: Option<usize>) {
+    CSV_LIMIT.with(|c| c.set(rows));
 }
 
 /// Most rows of a CSV file ([`CSV_ROWS`], lower in some tests).
@@ -174,7 +180,7 @@ pub(crate) fn out_param(p: &Value, what: &str) -> Result<Option<PathBuf>, String
 
 /// Writes an export to `out` (the answer gets its `path`), or returns its bytes in the answer
 /// (`name`, `media_type`, `data` in base64) when no `out` is given: nothing is written then, so
-/// a read-only caller may run it (`docs/auth.md`, "Roles").
+/// a read-only caller may run it (`docs/dev/auth.md`, "Roles").
 pub(crate) fn deliver(e: ViewExport, out: Option<&Path>) -> Result<Value, String> {
     let ViewExport {
         mut result,
@@ -350,6 +356,8 @@ pub(crate) fn export_data_on(
     let v = drilled.as_ref().unwrap_or(v);
     let limit = match format {
         Format::Csv => csv_rows(),
+        #[cfg(test)]
+        Format::Xlsx if csv_rows() < CSV_ROWS => csv_rows(),
         Format::Xlsx => XLSX_ROWS,
     };
     let (d, hidden) = shown_only(crate::preview::export_rows(
@@ -431,8 +439,10 @@ pub(crate) fn export_data_on(
     let mut unordered = None;
     // the rows of a cross table left out: written and in all
     let mut cells_past = None;
+    // (a file of 150,000 rows takes seconds to write)
+    let stopped = || s.is_cancelled();
     let bytes = match format {
-        Format::Csv => csv(&cols, rows, loc, &own).into_bytes(),
+        Format::Csv => csv(&cols, rows, loc, &own, &stopped)?.into_bytes(),
         Format::Xlsx if crossed => {
             let order = AxisOrder {
                 rows: axis_order(s, data_report, page, v, "Rows", &mut unordered),
@@ -453,6 +463,7 @@ pub(crate) fn export_data_on(
                 rtl,
                 loc,
                 own: &|r, c| grid.formats.get(&(r, c)).copied(),
+                stopped: &stopped,
             })?;
             cut = book.cut;
             book.bytes
@@ -469,6 +480,7 @@ pub(crate) fn export_data_on(
                 rtl,
                 loc,
                 own: &own,
+                stopped: &stopped,
             })?;
             cut = book.cut;
             book.bytes
@@ -831,7 +843,7 @@ fn shown(v: &Value, col: &Col, own: Option<&str>, loc: &bicraft_locale::Locale) 
     let format = own.or(col.format.as_deref());
     match v {
         Value::Null => String::new(),
-        Value::String(s) => match (!col.text).then(|| serial(s)).flatten() {
+        Value::String(s) => match col.date(s) {
             Some((x, _)) => format
                 .and_then(|f| vb::format(vb::Value::Date(x), f, loc))
                 .unwrap_or_else(|| iso_text(s)),
@@ -871,15 +883,26 @@ fn iso_text(s: &str) -> String {
 pub(crate) struct Col {
     pub(crate) name: String,
     text: bool,
+    /// Its texts that write a date, among dates and numbers: they are texts still.
+    dated: std::collections::HashSet<String>,
     format: Option<String>,
 }
 
 impl Col {
+    /// The date that the value `s` is, its days and whether it has a time; `None`: a text.
+    fn date(&self, s: &str) -> Option<(f64, bool)> {
+        match self.text || self.dated.contains(s) {
+            true => None,
+            false => serial(s),
+        }
+    }
+
     /// A text column named `name`.
     pub(crate) fn text(name: &str) -> Col {
         Col {
             name: name.to_string(),
             text: true,
+            dated: Default::default(),
             format: None,
         }
     }
@@ -893,6 +916,13 @@ impl Col {
         Col {
             name: c.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
             text: ty == "string" || ty == "text",
+            dated: (c
+                .get(crate::preview::DATED_TEXTS)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten())
+            .filter_map(|t| t.as_str().map(str::to_string))
+            .collect(),
             format: c
                 .get("format_string")
                 .and_then(Value::as_str)
@@ -974,7 +1004,7 @@ pub(crate) fn visual_csv_text(
             })
             .filter(|t| !t.is_empty())
             .map_or_else(|| n.to_string(), no_formula_number),
-        Value::String(s) if !col.text && serial(s).is_some() => desktop_date_time(s),
+        Value::String(s) if col.date(s).is_some() => desktop_date_time(s),
         other => csv_text(other, col),
     }
 }
@@ -1052,14 +1082,24 @@ pub(crate) fn csv_field(out: &mut String, s: &str) {
     }
 }
 
+/// Whether a file being written is still to be: an error once the command's time is over, or its caller left.
+fn still_wanted(stopped: &dyn Fn() -> bool) -> Result<(), String> {
+    crate::server_limits::still_time()?;
+    match stopped() {
+        true => Err(crate::CANCELLED.into()),
+        false => Ok(()),
+    }
+}
+
 /// The CSV file: a header row, then the rows (numbers formatted in culture `loc`, each by the
-/// format `own` gives its row and column, else by its column's).
+/// format `own` gives its row and column, else by its column's); an error once `stopped`.
 fn csv<'f>(
     cols: &[Col],
     rows: &[Value],
     loc: &bicraft_locale::Locale,
     own: &dyn Fn(usize, usize) -> Option<&'f str>,
-) -> String {
+    stopped: &dyn Fn() -> bool,
+) -> Result<String, String> {
     let mut out = String::from("\u{feff}");
     for (i, c) in cols.iter().enumerate() {
         if i > 0 {
@@ -1069,9 +1109,8 @@ fn csv<'f>(
     }
     out.push_str("\r\n");
     for (k, r) in rows.iter().enumerate() {
-        // (what is cut so is not given: the caller asks as well)
-        if k.is_multiple_of(ROWS_AT_ONCE) && bicraft_env::deadline::passed() {
-            break;
+        if k.is_multiple_of(ROWS_AT_ONCE) {
+            still_wanted(stopped)?;
         }
         let cells = r.as_array().map_or(&[][..], Vec::as_slice);
         for (i, c) in cols.iter().enumerate() {
@@ -1088,7 +1127,7 @@ fn csv<'f>(
         }
         out.push_str("\r\n");
     }
-    out
+    Ok(out)
 }
 
 pub(crate) fn xml_escape(s: &str) -> String {
@@ -1237,6 +1276,8 @@ pub(crate) struct Sheet<'a> {
     pub(crate) loc: &'a bicraft_locale::Locale,
     /// The own format of the value at a row and a column (a dynamic format string).
     pub(crate) own: &'a dyn Fn(usize, usize) -> Option<&'a str>,
+    /// Whether the caller left meanwhile.
+    pub(crate) stopped: &'a dyn Fn() -> bool,
 }
 
 /// A workbook and how many of its texts were cut to what a cell holds.
@@ -1318,7 +1359,7 @@ fn scan_column(rows: &[Value], i: usize, col: &Col) -> (Dates, Option<(f64, f64)
     for v in rows.iter().filter_map(|r| r.get(i)) {
         match v {
             Value::String(s) if !col.text => {
-                if let Some((x, time)) = serial(s) {
+                if let Some((x, time)) = col.date(s) {
                     any = true;
                     dates.timed |= time;
                     dates.time_only &= (0.0..1.0).contains(&x);
@@ -1472,7 +1513,7 @@ pub(crate) fn xlsx(data: &Sheet<'_>) -> Result<Book, String> {
     }
     for (k, r) in rows.iter().enumerate() {
         if k.is_multiple_of(ROWS_AT_ONCE) {
-            crate::server_limits::still_time()?;
+            still_wanted(data.stopped)?;
         }
         n += 1;
         let _ = write!(sheet, "<row r=\"{n}\">");
@@ -1494,7 +1535,7 @@ pub(crate) fn xlsx(data: &Sheet<'_>) -> Result<Book, String> {
                     open(&mut sheet, at, n, 0);
                     let _ = write!(sheet, " t=\"b\"><v>{}</v></c>", u8::from(*b));
                 }
-                Value::String(s) => match (!c.text).then(|| serial(s)).flatten() {
+                Value::String(s) => match c.date(s) {
                     Some((v, _)) => {
                         let dates = scans.get(i).map(|s| s.0).unwrap_or_default();
                         if v < FIRST_DATE && !dates.time_only {
@@ -1670,7 +1711,7 @@ pub const VIEW_CONVERT: &str = "file.convert";
 pub const VIEW_REDACT: &str = "file.redact";
 
 /// Why a reader under model roles gets no model documentation, no converted file and no redacted
-/// copy: each holds the objects and rows those roles hide (docs/server-mode.md, "Exports from the
+/// copy: each holds the objects and rows those roles hide (docs/dev/server-mode.md, "Exports from the
 /// viewer").
 pub const ROLES_HIDE_EXPORT: &str = "model roles apply to you: the model documentation, a converted file and a redacted copy hold the objects and rows they hide, so they are not offered";
 
@@ -1685,8 +1726,8 @@ pub fn is_view_export(action: &Value) -> bool {
     )
 }
 
-/// The command and parameters of a viewer page's export (docs/view-snapshot.md, "Exports"):
-/// `{action: "export_data", page?, visual, kind?, format?: "csv"|"xlsx"}` is
+/// The command and parameters of a viewer page's export (docs/dev/interface.md, "Exports from the viewer"):
+/// `{action: "export_data", page?, visual, kind?, format?: "csv"|"xlsx", format_culture?}` is
 /// `visual.export_data`, `{action: "export_pdf", page?, pages?, hidden?, pdf_a?, high_contrast?, scroll?}`
 /// is `report.export_pdf` of the page given (or the active one) for `pages` `"current"` or none,
 /// of every page that is not hidden for `"all"`, of a 1-based range (`"1-3, 5"`) or of a list of
@@ -1719,6 +1760,9 @@ pub fn view_export_request(a: &Value) -> Result<(&'static str, Value), String> {
             }
             if let Some(kind) = text("kind")? {
                 p["kind"] = json!(kind);
+            }
+            if let Some(c) = text("format_culture")? {
+                p["format_culture"] = json!(c);
             }
             Ok(("visual.export_data", p))
         }
@@ -1845,7 +1889,9 @@ impl Session {
         params: &Value,
     ) -> Result<ViewExport, String> {
         let _within = self.within_limits([id]);
-        let made = self.export_view_now(view, id, params);
+        let made = self
+            .export_view_now(view, id, params)
+            .map_err(crate::untold_sizes::error);
         // what there was no time for may be missing from it
         crate::server_limits::out_of_time(id).map_or(made, Err)
     }

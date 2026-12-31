@@ -121,8 +121,12 @@ pub fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook, Error> {
         max_part_bytes: limits.max_backup_bytes,
         max_total_bytes: limits.max_backup_bytes.saturating_mul(2),
     };
-    let package = bicraft_opc::Package::read_bytes_with(bytes, &read_limits)
-        .map_err(|e| Error::NotWorkbook(e.to_string()))?;
+    let package = bicraft_opc::Package::read_bytes_with(bytes, &read_limits).map_err(|e| match e {
+        bicraft_opc::Error::PartTooLarge { .. } | bicraft_opc::Error::PackageTooLarge { .. } => {
+            Error::Limit(e.to_string())
+        }
+        e => Error::NotWorkbook(e.to_string()),
+    })?;
     let Some(item) = package.get(ITEM_DATA) else {
         let is_workbook = package.get("xl/workbook.xml").is_some()
             || package.get("xl/workbook.bin").is_some()
@@ -153,8 +157,10 @@ pub fn read_backup(item: &[u8], limits: &Limits) -> Result<Workbook, Error> {
     let abf_bytes = match bicraft_abf::Abf::parse(item) {
         Err(bicraft_abf::Error::Xpress9Compressed) => {
             let limit = usize::try_from(limits.max_backup_bytes).unwrap_or(usize::MAX);
-            decompressed = bicraft_xpress9::decompress_datamodel(item, limit)
-                .map_err(|e| Error::Backup(e.to_string()))?;
+            decompressed = bicraft_xpress9::decompress_datamodel(item, limit).map_err(|e| match e {
+                bicraft_xpress9::Error::LimitExceeded(_) => Error::Limit(e.to_string()),
+                e => Error::Backup(e.to_string()),
+            })?;
             &decompressed[..]
         }
         _ => item,

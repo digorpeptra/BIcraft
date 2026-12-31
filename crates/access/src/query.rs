@@ -628,18 +628,10 @@ pub(crate) fn run(db: &Database<'_>, object: &Object, depth: usize) -> Result<Ta
                     a.get(*at).map_or(Val::Null, Val::of),
                     b.get(*at).map_or(Val::Null, Val::of),
                 );
-                let o = match (&x, &y) {
-                    (Val::Null, Val::Null) => Ordering::Equal,
-                    (Val::Null, _) => Ordering::Less,
-                    (_, Val::Null) => Ordering::Greater,
-                    _ => match sql::compare(&x, &y) {
-                        Ok(o) => o.unwrap_or(Ordering::Equal),
-                        Err(why) => {
-                            failed.get_or_insert(why);
-                            Ordering::Equal
-                        }
-                    },
-                };
+                if let Err(why) = sql::compare(&x, &y) {
+                    failed.get_or_insert(why);
+                }
+                let o = sql::order(&x, &y);
                 let o = if *desc { o.reverse() } else { o };
                 if o != Ordering::Equal {
                     return o;

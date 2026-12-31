@@ -1,6 +1,6 @@
 # PDF files (`Pdf.Tables`, `crates/data/src/pdf/`)
 
-Status (G108, 2026-12-12; G440, 2026-12-23): `Pdf.Tables` gives each page of an unencrypted PDF file
+Status (G108, 2026-12-12; G440, 2026-12-23): `Pdf.Tables` gives each page of a PDF file that opens without a password
 as a row of a navigation table, the page's text in rows and columns, then the tables found inside
 pages (`Kind` "Table": ruled grids and aligned text, joined across pages). Nothing here was compared
 with Desktop: the reader is tested on files BIcraft's tests write and on mutated copies of them
@@ -65,6 +65,14 @@ library's code was read; no crate is used beyond `miniz_oxide` (already a depend
   another way (a header turned to save room, a stamp across the page) is kept apart: turned by a
   right angle inside a ruled cell, it is that cell's text, read in its own direction; elsewhere it is
   in no table, and closes the page's rows, one row per line.
+
+**The encoding a font program carries** (2026-12-31, `builtin.rs`): when the file names no base encoding, that of the embedded
+program, as TeX's fonts need: the `Encoding` array of a Type 1 program (Adobe Type 1 Font Format, 2.2), or the encoding and
+charset of a Compact Font Format one (Adobe Technical Note 5176, sections 12 and 13). `Differences` go over it.
+
+**Text nobody sees is left out** (2026-12-31): outside the crop and media boxes, outside the clipping path (the rectangle around it), in a layer that
+is off when the file opens (§8.11), or white with nothing painted under it. A page whose text is all white keeps it: its ground was not seen. Text
+drawn without ink (rendering mode 3), which scanned pages carry over their picture, is read.
 
 ## Rows and columns (BIcraft's rules)
 
@@ -143,6 +151,15 @@ cells placed in the bands as on the page table. A title or a paragraph line that
 ends a block. Text set in columns, as in a newspaper, is not a table: more than half of the block's
 cells are at least five words that fill 70 % of their column.
 
+Three rules more since 2026-12-31, for tables without lines:
+
+- **Rows set wide**, up to 6 font sizes apart, are rows when they follow one another at one distance (within a tenth) with as
+  many cells: over three lines of three cells or more, or four of two.
+- **A cell's text that goes on under itself** joins its row, when the lines of a cell are closer than the rows are to one another by
+  30 % at least all along the block, leave a column empty, start in no column that is empty above, and hold no number.
+- **A row alone at the top of the next page** continues the table before it when it has three cells or more over the same columns
+  and a number in each column of numbers, one at least: a running title has not.
+
 ### Columns and pages
 
 - **Columns** are `Column1`, `Column2`, … of nullable text; the first row is not promoted to
@@ -183,10 +200,13 @@ the first row promoted when it reads as headers (text, no number) and the types 
 other file Navigators do (`crates/data/src/m/navigate.rs`). The step names and the promotion are
 BIcraft's choice: **not compared with Desktop's PDF Navigator**.
 
+`source.navigate`'s `pages` and the form's **Pages** field read some pages only (`3`, `3-7`, `3-`; `StartPage` and `EndPage` in the query, 2026-12-31).
+
 ## Refused, with the reason
 
-- **Encrypted files** (a trailer `/Encrypt`), even with an empty password: the whole call is
-  refused.
+- **Files that ask for a password**, or that a certificate protects: the whole call is refused. Those encrypted with an empty password, which
+  every reader opens, are read since 2026-12-31 (`crypt.rs`; §7.6, and ISO 32000-2 §7.6.4 for revision 6): RC4 of 40 to 128 bits, AES of 128
+  and 256. Tested on files that `pikepdf` encrypted.
 - **Options.** `StartPage`, `EndPage`, `MultiPageTables` and `EnforceBorderLines` are honoured.
   `Implementation = "1.3"`, the version Power BI Desktop's navigator writes, is accepted so that
   Desktop's queries run: BIcraft's own detection stands in for it, and its tables may differ from
@@ -196,8 +216,8 @@ BIcraft's choice: **not compared with Desktop's PDF Navigator**.
   `Implementation` is an error, and any other option refused by name. `EndPage` before `StartPage`,
   and a `MultiPageTables` or `EnforceBorderLines` that is not a logical, are errors.
 - **A page whose text cannot be known** gives an error in its `Data` (the other pages still read),
-  never text that may be wrong: a composite font without `ToUnicode`, a symbolic font's built-in
-  encoding (an embedded font without `Encoding`), `MacExpertEncoding`, a glyph name
+  never text that may be wrong: a composite font without `ToUnicode`, the built-in
+  encoding of a symbolic TrueType font, `MacExpertEncoding`, a glyph name
   with no known character, an encoding CMap built on another (`usecmap`), vertical writing
   (`Identity-V`, `WMode 1`), a damaged content stream (the text after the damage would be
   lost), a font the page does not define.

@@ -1,5 +1,6 @@
-//! `NATURALINNERJOIN` and `NATURALLEFTOUTERJOIN` in the plan by blocks (`docs/batch-evaluation.md`, "Functions of whole
-//! tables"): the rows of the two sides that are the same on the columns they share, once for all the cells, by the numbers of
+//! `NATURALINNERJOIN` and `NATURALLEFTOUTERJOIN` in the plan by blocks (`docs/dev/engine.md`, "Functions of whole
+//! tables"): the rows of the two sides that are the same on the columns they share, once for all the cells, by the
+//! numbers of
 //! their values.
 //!
 //! Role: join dax-expression table

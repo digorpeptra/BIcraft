@@ -772,7 +772,7 @@ fn time_from_text(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let (fmt, c) = options(interp, a, true)?;
     let r = match fmt {
         Some(f) => parse_with_format(s, &f, &c).map(|(ticks, _)| split_ticks(ticks).1),
-        None => convert::time_from_text(s),
+        None => convert::time_from_text(s, &c),
     };
     match r {
         Some(ticks) => Ok(Value::Time(ticks)),

@@ -138,23 +138,29 @@ fn title(l: Lang) -> &'static str {
 }
 
 fn position_fields() -> Vec<Field> {
-    vec![Field {
-        key: "positions",
-        en: "Positions (from 0, separated by commas)",
-        fr: "Positions (à partir de 0, séparées par des virgules)",
-        kind: FieldKind::Positions,
-        value: "0, 2".into(),
-    }]
+    vec![
+        Field {
+            key: "positions",
+            en: "Positions (from 0, separated by commas)",
+            fr: "Positions (à partir de 0, séparées par des virgules)",
+            kind: FieldKind::Positions,
+            value: "0, 2".into(),
+        },
+        crate::pq_tabs::split_into_field(),
+    ]
 }
 
 fn part_fields(parts: usize) -> Vec<Field> {
-    vec![Field {
-        key: "parts",
-        en: "Number of columns",
-        fr: "Nombre de colonnes",
-        kind: FieldKind::Count,
-        value: parts.to_string(),
-    }]
+    vec![
+        Field {
+            key: "parts",
+            en: "Number of columns",
+            fr: "Nombre de colonnes",
+            kind: FieldKind::Count,
+            value: parts.to_string(),
+        },
+        crate::pq_tabs::split_into_field(),
+    ]
 }
 
 /// The positions typed, such as `0, 6, 14`: whole numbers going up.
@@ -223,7 +229,10 @@ pub fn settings_form(v: &Value, l: Lang) -> Option<Form> {
     };
     for f in &mut fields {
         let one = |v: &Value| v.as_u64().map(|n| n.to_string());
-        f.value = match v.get(f.key)? {
+        // (into rows: no number of columns)
+        let Some(v) = v.get(f.key) else { continue };
+        f.value = match v {
+            Value::Bool(b) => b.to_string(),
             Value::Array(all) => all.iter().map(one).collect::<Option<Vec<_>>>()?.join(", "),
             v => one(v)?,
         };
@@ -233,6 +242,41 @@ pub fn settings_form(v: &Value, l: Lang) -> Option<Form> {
         step: v.clone(),
         fields,
     })
+}
+
+/// The item of a type menu that asks the culture the texts are written in; true: clicked.
+pub fn using_locale(ui: &mut Ui, l: Lang) -> bool {
+    ui.separator();
+    let hit = ui
+        .button(l.t("Using locale…", "Avec les paramètres régionaux…"))
+        .clicked();
+    if hit {
+        ui.close();
+    }
+    hit
+}
+
+/// Change type with a culture, its type the one a text of the first of `columns` shown looks like.
+pub fn locale_form(e: &Editor, columns: &[String]) -> Form {
+    let first = e.preview.as_ref().and_then(|p| {
+        let p = p.as_ref().ok()?;
+        let at = p.columns.iter().position(|(n, _)| columns.first() == Some(n))?;
+        p.rows.iter().find_map(|r| r.get(at)?.as_str())
+    });
+    let digits = first.map_or(0, |t| t.chars().filter(char::is_ascii_digit).count());
+    let like = match first {
+        Some(t) if digits >= 6 && t.matches(['/', '.', '-']).count() == 2 && t.contains(':') => "datetime",
+        Some(t) if digits >= 4 && t.matches(['/', '.', '-']).count() == 2 && !t.contains(',') => "date",
+        Some(t) if t.contains(':') => "time",
+        _ => "decimal",
+    };
+    Form::ChangeType {
+        ty: crate::pq_editor::TYPES
+            .iter()
+            .position(|x| x.0 == like)
+            .unwrap_or(0),
+        culture: Some("en-US".into()),
+    }
 }
 
 /// A value as a cell of a spreadsheet takes it from the clipboard: between quotes when it holds a

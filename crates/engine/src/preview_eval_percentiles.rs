@@ -1,5 +1,6 @@
-//! `PERCENTILE.INC` and `PERCENTILE.EXC` of a column of numbers by group (`docs/storage-engine.md`,
-//! "Percentiles"; G490): one scan gives the rows of each value in every group, as for `MEDIAN`, and
+//! `PERCENTILE.INC` and `PERCENTILE.EXC` of a column of numbers by group (`docs/dev/engine.md`,
+//! "Rows per value, medians and percentiles"; G490): one scan gives the rows of each value in every group, as for
+//! `MEDIAN`, and
 //! each group's percentile is selected among its values, which are not sorted.
 //! Role: aggregate column value (fast-path)
 //!

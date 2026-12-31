@@ -7,8 +7,8 @@
 //! `DATESINPERIOD` with calendars) and the DAX reference pages of the functions (`DATEADD` and
 //! its `extension`/`truncation` parameters, `DATESINPERIOD` and its `endbehavior`,
 //! `DATESBETWEEN`, `PARALLELPERIOD`, `SAMEPERIODLASTYEAR`, the `*WEEK`/`*WTD` functions).
-//! The rules kept (`docs/formats/dax-functions.md`, "Added on 2026-11-25" and "Calendar-based
-//! time intelligence"):
+//! The rules kept (`docs/formats/dax-functions.md`, "Calendar-based time
+//! intelligence"):
 //! - A calendar is metadata on a table (`calendars` in TMSL, `calendar` in TMDL): column groups,
 //!   each a time unit (`year`, `weekOfYear`, `date`…) with a primary column and associated
 //!   columns, or a group of time-related columns without a unit.

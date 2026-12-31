@@ -4,7 +4,7 @@
 //! `bicraft-engine`, `bicraft-visuals`) take their `$schema` URLs, file `version` values and the
 //! new-model compatibility level from here, and `cargo xtask schema-watch` compares the same table
 //! against the schemas Microsoft publishes in <https://github.com/microsoft/json-schemas>
-//! (`fabric/…`). See docs/schema-watch.md.
+//! (`fabric/…`). See docs/dev/checks.md, "Format version watch".
 //!
 //! Choices and their reasons are in docs/formats/pbip.md ("Versions chosen, and why") and
 //! docs/formats/pbix-package.md (§4 and §6).

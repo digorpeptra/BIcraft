@@ -1,5 +1,5 @@
-//! The members of a dimension with, or without, a row of a fact (`docs/storage-engine.md`, "Members
-//! without a row"; G833): `FILTER(Customer, ISBLANK(CALCULATE(COUNTROWS(Sales), 'Date'[Year] = 2024)))`.
+//! The members of a dimension with, or without, a row of a fact (`docs/dev/engine.md`, "Measures computed for all
+//! the cells"; G833): `FILTER(Customer, ISBLANK(CALCULATE(COUNTROWS(Sales), 'Date'[Year] = 2024)))`.
 //!
 //! Role: filter table row (fast-path)
 //!

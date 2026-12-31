@@ -168,8 +168,8 @@ pub(super) struct Bound<'m> {
     pub guards: Vec<String>,
     /// The divisions by a blank or 0 the source counts instead ([`Resolved`]), one per division.
     pub resolved: Vec<Resolved>,
-    /// For a value whose rows mix a Currency with another kind (`m` then holds every row's
-    /// double): the M of the Currency rows' value, null on the others' rows. A group whose
+    /// For a value whose rows mix a Currency with whole numbers, or with the double of a `DIVIDE` (`m` then holds every
+    /// row's double): the M of the Currency rows' value, null on the others' rows. A group whose
     /// values are all Currency (as many values of `cur` as of `m`) gets the Currency aggregate
     /// of `cur`, any other the double one of `m`, as the evaluator's iterators.
     pub cur: Option<String>,
@@ -310,6 +310,32 @@ fn is_divide(e: &Expr) -> bool {
     matches!(e, Expr::Call { name, .. } if name.eq_ignore_ascii_case("DIVIDE"))
 }
 
+/// How many `DIVIDE` with an alternate result `e` holds.
+fn alternates(e: &Expr, depth: usize) -> usize {
+    let d = depth.saturating_add(1);
+    if d > MAX_NODES {
+        return usize::MAX;
+    }
+    let all =
+        |es: &mut dyn Iterator<Item = &Expr>| es.fold(0usize, |n, x| n.saturating_add(alternates(x, d)));
+    match e {
+        Expr::Unary { operand, .. } => alternates(operand, d),
+        Expr::Binary { lhs, rhs, .. } => all(&mut [&**lhs, &**rhs].into_iter()),
+        Expr::Chain { operands, .. } => all(&mut operands.iter()),
+        Expr::Call { args, .. } => {
+            let own = usize::from(is_divide(e) && args.len() > 2);
+            own.saturating_add(all(&mut args.iter().flatten()))
+        }
+        _ => 0,
+    }
+}
+
+/// Whether an argument of the function `e` is an `IF` or a `SWITCH`.
+fn chooses_within(e: &Expr) -> bool {
+    let choice = |x: &Expr| matches!(x, Expr::Call { name, .. } if ["IF", "IF.EAGER", "SWITCH"].iter().any(|f| name.eq_ignore_ascii_case(f)));
+    matches!(e, Expr::Call { args, .. } if args.iter().flatten().any(choice))
+}
+
 /// Whether what `e` holds leaves open here if a mix of a Currency and whole numbers is a Currency by its type: a `DIVIDE`, a
 /// number written with decimals, which is whole by its value.
 fn type_is_open(e: &Expr, depth: usize) -> bool {
@@ -348,12 +374,26 @@ pub(super) fn bind<'m>(
         if second.kind != Kind::Currency {
             return None;
         }
-        // (the value of `DIVIDE` is a double by its type, whatever its alternate)
-        let whole = !second.real && !is_divide(value);
-        if whole && type_is_open(value, 0) {
+        // (the alternate of a `DIVIDE` that is no whole number keeps its own type beside the quotient's: each group's rows tell the
+        // aggregate's; in another choice, or with one in it, that is left to the rows)
+        let alternate = is_divide(value);
+        if alternates(value, 0) > usize::from(alternate) || (alternate && chooses_within(value)) {
             return None;
         }
-        (Some(second.m), whole)
+        // (a whole number in place of a quotient that is an amount is one)
+        let whole = !second.real;
+        let open = match value {
+            Expr::Call { args, .. } if alternate => args.iter().flatten().any(|x| type_is_open(x, 0)),
+            _ => type_is_open(value, 0),
+        };
+        if whole && open {
+            return None;
+        }
+        match alternate || whole {
+            true => (Some(second.m), whole),
+            // (an amount beside a decimal number is one, in every group: `given_type` in `preview_eval_tables.rs`)
+            false => (None, false),
+        }
     } else {
         (None, false)
     };
@@ -1629,11 +1669,31 @@ mod tests {
         let amount = r#"Double.From(([#"AMOUNT"]) * 10000) / 10000"#;
         let qty = r#"(([#"QTY"]) ?? 0) > (0)"#;
         assert_eq!(
-            mixed("IF(Sales[Qty] > 0, Sales[Amount], Sales[Price])", None),
+            mixed("IF(Sales[Qty] > 0, Sales[Amount], Sales[Qty])", None),
             Some((
-                format!(r#"if {qty} then ({amount}) else ([#"PRICE"])"#),
+                format!(r#"if {qty} then ({amount}) else ([#"QTY"])"#),
                 format!(r#"if {qty} then ([#"AMOUNT"]) else null"#),
             ))
+        );
+        // beside a decimal number an amount is one, in every group (G656)
+        assert_eq!(
+            m("IF(Sales[Qty] > 0, Sales[Amount], Sales[Price])", None),
+            Some((
+                format!(r#"if {qty} then ({amount}) else ([#"PRICE"])"#),
+                Kind::Double
+            ))
+        );
+        assert_eq!(
+            mixed("IF(Sales[Qty] > 0, Sales[Amount], Sales[Price])", None),
+            None
+        );
+        // the alternate of a division keeps its own type: in a choice, the rows tell
+        assert_eq!(
+            m(
+                "IF(Sales[Qty] > 0, DIVIDE(Sales[Qty], Sales[Price], Sales[Amount]), Sales[Price])",
+                None
+            ),
+            None
         );
         // the Currency's range is guarded where its branch is taken
         assert_eq!(
@@ -1643,7 +1703,7 @@ mod tests {
             )]
         );
         assert_eq!(
-            mixed("IF(Sales[Qty] > 0, Sales[Price], Sales[Amount])", None).map(|x| x.1),
+            mixed("IF(Sales[Qty] > 0, Sales[Qty], Sales[Amount])", None).map(|x| x.1),
             Some(format!(r#"if not ({qty}) then ([#"AMOUNT"]) else null"#))
         );
         assert_eq!(
