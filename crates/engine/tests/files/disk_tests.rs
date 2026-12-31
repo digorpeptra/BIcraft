@@ -207,9 +207,15 @@ fn edits_that_reached_the_file_are_not_offered_again() {
         run(&mut s, "recovery.apply", json!({}));
         run(&mut s, "file.save", json!({}));
         drop(s);
-        // without the note of the save, they are offered, and cannot be replayed
+        // without the note of the save they are offered, and made again they change nothing
         std::fs::write(&journal, &kept).unwrap();
-        assert_eq!(offers(&mut open())[0]["recoverable"], false);
+        let mut s = open();
+        assert_eq!(offers(&mut s)[0]["base"], "changed");
+        run(&mut s, "recovery.apply", json!({}));
+        assert_eq!(total(&s), "7");
+        run(&mut s, "recovery.discard", json!({"current": true}));
+        drop(s);
+        std::fs::write(&journal, &kept).unwrap();
         std::fs::remove_file(&journal).unwrap();
 
         let mut s = open();

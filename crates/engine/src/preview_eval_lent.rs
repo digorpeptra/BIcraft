@@ -52,10 +52,8 @@ impl Lent {
     /// The store an evaluation beside the main state starts from, counting what it adds in `res`.
     pub(in crate::preview) fn borrow(&self, res: bicraft_mem::Reservation) -> Option<Store> {
         let lent = self.lock().as_ref().map(|(s, _)| Arc::clone(s))?;
-        let mut own = lent.sharing();
-        own.lent = own.approx_bytes();
+        let mut own = lent.lent_beside(res);
         own.began = Some(own.shape());
-        own.res = res;
         Some(own)
     }
 }
@@ -147,6 +145,14 @@ impl Store {
             cap: self.cap,
             ..Store::default()
         }
+    }
+
+    /// A store that starts from what this one keeps, and counts in `res` what it adds.
+    pub(in crate::preview) fn lent_beside(&self, res: bicraft_mem::Reservation) -> Store {
+        let mut own = self.sharing();
+        own.lent = own.approx_bytes();
+        own.res = res;
+        own
     }
 
     /// An empty store for the same model and data, that counts what it keeps in `res`.

@@ -15,7 +15,8 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::files::{self, Lock, WAIT, fnv, lock, rename, replace, sync_dir};
+use crate::files::{self, Held, Lock, WAIT, fnv, lock, rename, replace, sync_dir};
+use crate::placed::{self, Placed, Stamp};
 use crate::quota::{self, Permit};
 use crate::{deadline, names};
 
@@ -25,6 +26,8 @@ pub const STAGING: &str = ".bicraft-save";
 const COMMIT: &str = "commit";
 /// The committed list of a save that failed: the changes are to be taken back.
 const UNDO: &str = "undo";
+/// The file beside the staging folder that is there while a save is made ([`files::Held`]).
+pub(crate) const HELD: &str = ".bicraft-save.held";
 const HEADER: &str = "bicraft-save 1";
 /// Largest list read back.
 const MAX_LIST_BYTES: u64 = 64 << 20;
@@ -105,10 +108,13 @@ impl Changes {
     }
 
     /// Whether there is still time and room for the changes and for `items`, new ones of `more`
-    /// bytes, all staged in `staging`.
+    /// bytes, all staged in `staging`, and none of the files they change is marked read-only.
     fn permit(&self, more: u64, items: &[PathBuf], staging: &Path) -> Result<Permit, CommitError> {
         let len = |p: &PathBuf| p.symlink_metadata().map_or(0, |m| quota::size(m.len()));
         let written = self.writes.iter().map(|(p, _)| p);
+        for p in written.clone().chain(&self.removes) {
+            files::not_read_only(p).map_err(|e| CommitError::io(p, e))?;
+        }
         let gone = written.clone().chain(&self.removes).map(len);
         let new = self
             .writes
@@ -132,7 +138,15 @@ impl Changes {
         for d in dirs {
             std::fs::create_dir_all(d).map_err(|e| CommitError::io(d, e))?;
         }
-        let written = parallel(&self.writes, |(p, b)| replace(p, b).map_err(|e| (p.clone(), e)));
+        let noted = placed::wanted();
+        let written = parallel(&self.writes, |(p, b)| {
+            // (noted by the worker, for the thread that saves)
+            let (done, files) = placed::during(|| replace(p, b));
+            done.map(|()| files).map_err(|e| (p.clone(), e))
+        });
+        if noted {
+            placed::note(written.iter().flatten().flatten().cloned());
+        }
         let any = written.iter().any(Result::is_ok);
         let fail = |(p, e): (PathBuf, io::Error)| match any {
             true => CommitError::Partly(p, e),
@@ -143,6 +157,10 @@ impl Changes {
         }
         for p in &self.removes {
             gone(std::fs::remove_file(p)).map_err(|e| CommitError::Partly(p.clone(), e))?;
+            placed::note([Placed {
+                path: p.clone(),
+                now: None,
+            }]);
         }
         prune(&self.prune);
         Ok(())
@@ -217,6 +235,20 @@ pub enum Recovered {
     KeptAside(PathBuf),
 }
 
+impl Recovered {
+    /// What became of the save, for a log.
+    pub fn became(&self) -> String {
+        match self {
+            Recovered::Finished => "it is finished now".into(),
+            Recovered::Undone | Recovered::Dropped => "the project is as it was before it".into(),
+            Recovered::KeptAside(dir) => format!(
+                "its files changed since and were left as they are, what was being saved is in {}",
+                dir.display()
+            ),
+        }
+    }
+}
+
 /// One line of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Op {
@@ -251,11 +283,31 @@ impl Op {
     }
 }
 
+/// Size and time of a file to replace or to remove, before its copy was made; `None`: it was not there.
+type Was = Option<(u64, Option<SystemTime>)>;
+
+fn was(path: &Path) -> Was {
+    let m = path.symlink_metadata().ok()?;
+    Some((m.len(), m.modified().ok()))
+}
+
+/// What [`Commit::stage`] made ready.
+struct Staged {
+    ops: Vec<Op>,
+    planned: Vec<Planned>,
+    /// By the number of the change.
+    was: Vec<Was>,
+    placed: Vec<Placed>,
+    _permit: Permit,
+}
+
 /// A set of changes being prepared in `root`, held against other processes.
 #[derive(Debug)]
 pub struct Commit {
     root: PathBuf,
     staging: PathBuf,
+    /// For those who do not share the lock.
+    _held: Held,
     _lock: Lock,
 }
 
@@ -263,12 +315,19 @@ impl Commit {
     /// Holds `root` and makes its staging folder, after finishing what an interrupted save left.
     pub fn begin(root: &Path, allowed: &dyn Fn(&str) -> bool) -> Result<Commit, CommitError> {
         let lock = lock(root, WAIT).map_err(|e| CommitError::io(root, e))?;
+        Self::begin_with(root, allowed, lock)
+    }
+
+    /// [`Commit::begin`], `root` held by `lock` against those who share it.
+    fn begin_with(root: &Path, allowed: &dyn Fn(&str) -> bool, lock: Lock) -> Result<Commit, CommitError> {
+        let held = Held::beside(root.join(HELD)).map_err(|e| CommitError::io(root, e))?;
         recover_held(root, allowed).map_err(|e| CommitError::io(root, e))?;
         let staging = root.join(STAGING);
         std::fs::create_dir(&staging).map_err(|e| CommitError::io(&staging, e))?;
         Ok(Commit {
             root: root.to_path_buf(),
             staging,
+            _held: held,
             _lock: lock,
         })
     }
@@ -300,14 +359,20 @@ impl Commit {
     ) -> Result<(), CommitError> {
         let staged = self
             .stage(&mut changes, items)
-            .and_then(|(ops, planned, permit)| match check(&planned) {
+            .and_then(|staged| match check(&staged.planned) {
                 // staging takes a while: the time is asked about once more before anything changes
                 Ok(()) => deadline::check()
-                    .map(|()| (ops, permit))
+                    .map(|()| staged)
                     .map_err(|e| CommitError::io(&self.root, e)),
                 Err(why) => Err(CommitError::Refused(why)),
             });
-        let (ops, _permit) = match staged {
+        let Staged {
+            ops,
+            was,
+            placed,
+            _permit,
+            ..
+        } = match staged {
             Ok(ops) => ops,
             Err(e) => {
                 self.abandon();
@@ -325,7 +390,9 @@ impl Commit {
             self.abandon();
             return Err(e);
         }
-        let Err((path, e)) = forward(&self.root, &self.staging, &ops) else {
+        crate::pause::here("the files are about to be replaced");
+        let Err((path, e)) = forward(&self.root, &self.staging, &ops, &was) else {
+            placed::note(placed);
             clear(&self.staging, COMMIT);
             return Ok(());
         };
@@ -341,11 +408,7 @@ impl Commit {
     }
 
     /// Writes the new contents and the copies of the old ones, on the disk.
-    fn stage(
-        &self,
-        changes: &mut Changes,
-        items: &[String],
-    ) -> Result<(Vec<Op>, Vec<Planned>, Permit), CommitError> {
+    fn stage(&self, changes: &mut Changes, items: &[String]) -> Result<Staged, CommitError> {
         changes.drop_same();
         let new = self.staging.join("new");
         let mut files = Vec::new();
@@ -358,6 +421,14 @@ impl Commit {
             .fold(0u64, |n, m| n.saturating_add(quota::size(m.len())));
         let places: Vec<PathBuf> = items.iter().map(|i| self.root.join(i)).collect();
         let permit = changes.permit(more, &places, &self.staging)?;
+        // (before their copies are made: what changes meanwhile is seen as a change)
+        let was: Vec<Was> = changes
+            .writes
+            .iter()
+            .map(|(p, _)| p)
+            .chain(&changes.removes)
+            .map(|p| was(p))
+            .collect();
         let mut ops = Vec::new();
         let mut planned = Vec::new();
         let mut copies: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -407,6 +478,10 @@ impl Commit {
         for r in parallel(&files, |p| sync_file(p).map_err(|e| CommitError::io(p, e))) {
             r?;
         }
+        let placed = match placed::wanted() {
+            true => self.to_place(changes, &new, &files)?,
+            false => Vec::new(),
+        };
         for name in items {
             let to = self.root.join(name);
             if to.symlink_metadata().is_ok() {
@@ -428,7 +503,43 @@ impl Commit {
         if planned.is_empty() && items.is_empty() {
             ops.clear();
         }
-        Ok((ops, planned, permit))
+        Ok(Staged {
+            ops,
+            planned,
+            was,
+            placed,
+            _permit: permit,
+        })
+    }
+
+    /// The changes as they will be noted once made ([`placed`]): a rename keeps a file's time. `new`: the
+    /// folder of the new items, whose files are `items`.
+    fn to_place(&self, changes: &Changes, new: &Path, items: &[PathBuf]) -> Result<Vec<Placed>, CommitError> {
+        let mut placed = Vec::new();
+        for (n, (path, bytes)) in changes.writes.iter().enumerate() {
+            let staged = self.staging.join(format!("new-{n}"));
+            let m = std::fs::metadata(&staged).map_err(|e| CommitError::io(&staged, e))?;
+            placed.push(Placed {
+                path: path.clone(),
+                now: Some(Stamp {
+                    len: m.len(),
+                    modified: m.modified().ok(),
+                    print: placed::print_of(bytes),
+                }),
+            });
+        }
+        placed.extend(changes.removes.iter().map(|path| Placed {
+            path: path.clone(),
+            now: None,
+        }));
+        for file in items {
+            let Ok(rel) = file.strip_prefix(new) else { continue };
+            placed.push(Placed {
+                path: self.root.join(rel),
+                now: Some(Stamp::of(file).map_err(|e| CommitError::io(file, e))?),
+            });
+        }
+        Ok(placed)
     }
 
     fn write_list(&self, ops: &[Op]) -> io::Result<()> {
@@ -449,15 +560,23 @@ impl Commit {
 /// another process is making is waited for.
 pub fn recover(root: &Path, allowed: &dyn Fn(&str) -> bool) -> io::Result<Option<Recovered>> {
     let staging = root.join(STAGING);
-    if staging.symlink_metadata().is_err() {
+    let there = |p: &Path| p.symlink_metadata().is_ok();
+    if !there(&staging) && !there(&root.join(HELD)) {
         return Ok(None);
     }
     let _lock = lock(root, WAIT)?;
+    let _held = Held::beside(root.join(HELD))?;
     match recover_held(root, allowed) {
         // staged files nobody committed change nothing: a folder that cannot be written opens
         Err(_) if !staging.join(COMMIT).exists() && !staging.join(UNDO).exists() => Ok(None),
         r => r,
     }
+}
+
+/// Whether [`recover`] has a save to finish or to take back in `root`.
+pub fn is_unfinished(root: &Path) -> bool {
+    let staging = root.join(STAGING);
+    [COMMIT, UNDO].iter().any(|list| staging.join(list).exists())
 }
 
 fn recover_held(root: &Path, allowed: &dyn Fn(&str) -> bool) -> io::Result<Option<Recovered>> {
@@ -496,7 +615,7 @@ fn recover_held(root: &Path, allowed: &dyn Fn(&str) -> bool) -> io::Result<Optio
         if name == UNDO {
             back(root, &staging, &ops)?;
         } else {
-            forward(root, &staging, &ops)
+            forward(root, &staging, &ops, &[])
                 .map_err(|(p, e)| io::Error::new(e.kind(), format!("{}: {e}", p.display())))?;
         }
         clear(&staging, name);
@@ -613,9 +732,17 @@ fn changed_since(root: &Path, staging: &Path, op: &Op) -> bool {
     }
 }
 
-/// Makes the changes not made yet. Doing it twice is doing it once.
-fn forward(root: &Path, staging: &Path, ops: &[Op]) -> Result<(), (PathBuf, io::Error)> {
+/// Makes the changes not made yet. Doing it twice is doing it once. `before`: what each file was when it was
+/// copied; one that is something else now was saved meanwhile by a program that waits for nobody, and is an error.
+fn forward(root: &Path, staging: &Path, ops: &[Op], before: &[Was]) -> Result<(), (PathBuf, io::Error)> {
     let mut dirs = BTreeSet::new();
+    let same = |n: &usize, target: &Path| match before.get(*n) {
+        Some(before) if *before != was(target) => Err((
+            target.to_path_buf(),
+            io::Error::other("another program changed it while it was being saved"),
+        )),
+        _ => Ok(()),
+    };
     for op in ops {
         let target = root.join(op.rel());
         let fail = |e| (target.clone(), e);
@@ -630,10 +757,14 @@ fn forward(root: &Path, staging: &Path, ops: &[Op]) -> Result<(), (PathBuf, io::
                     if let Some(d) = target.parent() {
                         std::fs::create_dir_all(d).map_err(fail)?;
                     }
+                    same(n, &target)?;
                     rename(&new, &target).map_err(fail)?;
                 }
             }
-            Op::Remove { .. } => gone(std::fs::remove_file(&target)).map_err(fail)?,
+            Op::Remove { n, .. } => {
+                same(n, &target)?;
+                gone(std::fs::remove_file(&target)).map_err(fail)?;
+            }
             Op::Move { rel, .. } => move_tree(&staging.join("new").join(rel), &target, 0).map_err(fail)?,
             Op::Prune { .. } => prune(std::slice::from_ref(&target)),
         }
@@ -656,7 +787,9 @@ fn back(root: &Path, staging: &Path, ops: &[Op]) -> io::Result<()> {
                 }
                 let copy = staging.join(format!("old-{n}"));
                 if *old {
-                    if copy.is_file() {
+                    // (what another program saved over the new one stays)
+                    let ours = !std::fs::read(&target).is_ok_and(|b| fnv(&b) != *sum);
+                    if copy.is_file() && ours {
                         rename(&copy, &target)?;
                     }
                 } else if std::fs::read(&target).is_ok_and(|b| fnv(&b) == *sum) {
@@ -856,6 +989,7 @@ fn plain(rel: &str) -> bool {
             ) && !p.chars().any(char::is_control)
                 && !(cfg!(windows) && p.contains([':', '\\']))
                 && p != STAGING
+                && p != HELD
         })
 }
 
@@ -972,6 +1106,7 @@ fn parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R>
 /// A place where the tests stop or fail a commit.
 #[cfg(not(test))]
 fn step() -> io::Result<()> {
+    crate::pause::here("a step of a save");
     Ok(())
 }
 
@@ -1214,6 +1349,94 @@ mod tests {
                 "{rel}"
             );
             assert!(!dir.join("out").exists() && !root.join(".git/config").exists());
+        }
+    }
+
+    /// Two containers on one volume share no lock: the second one took the first one's staged files for those of a
+    /// stopped save, and removed them.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_in_progress_is_left_to_who_shares_no_lock() {
+        let dir = TempDir::new("env-held");
+        start(&dir);
+        let commit = Commit::begin(&dir, &any).unwrap();
+        let root = dir.to_path_buf();
+        let other = std::thread::spawn(move || {
+            let _held = Held::beside(root.join(HELD)).unwrap();
+            recover_held(&root, &any).unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!other.is_finished());
+        let mut ch = Changes::new();
+        ch.write(dir.join("S.Report/a.json"), b"new".to_vec());
+        commit.finish(ch, &[], &mut |_| Ok(())).unwrap();
+        assert_eq!(other.join().unwrap(), None);
+        assert_eq!(std::fs::read(dir.join("S.Report/a.json")).unwrap(), b"new");
+    }
+
+    /// Saves of one folder by many who share no lock: each is whole, one after the other.
+    #[cfg(unix)]
+    #[test]
+    fn saves_that_share_no_lock_are_made_in_turn() {
+        let dir = TempDir::new("env-in-turn");
+        for name in ["a", "b"] {
+            put(&dir, &format!("S.Report/{name}.json"), "0");
+        }
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..25 {
+                        // (the lock file of a folder is in the temporary folder: this path has another one)
+                        let lock = Lock(None);
+                        let commit = Commit::begin_with(&dir, &any, lock).unwrap();
+                        let of = |name: &str| dir.join(format!("S.Report/{name}.json"));
+                        let was = ["a", "b"].map(|n| std::fs::read_to_string(of(n)).unwrap());
+                        assert_eq!(was[0], was[1], "two saves in one");
+                        let next = (was[0].parse::<u32>().unwrap() + 1).to_string();
+                        let mut ch = Changes::new();
+                        for name in ["a", "b"] {
+                            ch.write(of(name), next.clone().into_bytes());
+                        }
+                        commit.finish(ch, &[], &mut |_| Ok(())).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            std::fs::read_to_string(dir.join("S.Report/b.json")).unwrap(),
+            "100"
+        );
+    }
+
+    /// A program that waits for nobody saves a file of the project between the last look at it and its turn.
+    #[test]
+    fn a_file_changed_while_it_is_replaced_is_kept_and_the_others_put_back() {
+        let dir = TempDir::new("env-meanwhile");
+        for name in ["a", "b", "c"] {
+            put(&dir, &format!("S.Report/{name}.json"), "old");
+        }
+        let mut ch = Changes::new();
+        for name in ["a", "b"] {
+            ch.write(dir.join(format!("S.Report/{name}.json")), b"new".to_vec());
+        }
+        ch.remove(dir.join("S.Report/c.json"));
+        for theirs in ["b", "c"] {
+            let mut ch2 = Changes::new();
+            ch2.writes.clone_from(&ch.writes);
+            ch2.removes.clone_from(&ch.removes);
+            let commit = Commit::begin(&dir, &any).unwrap();
+            let done = commit.finish(ch2, &[], &mut |_| {
+                put(&dir, &format!("S.Report/{theirs}.json"), "theirs");
+                Ok(())
+            });
+            assert!(matches!(done, Err(CommitError::Io(..))), "{theirs}: {done:?}");
+            for name in ["a", "b", "c"] {
+                let want = if name == theirs { "theirs" } else { "old" };
+                let now = std::fs::read_to_string(dir.join(format!("S.Report/{name}.json"))).unwrap();
+                assert_eq!(now, want, "{theirs}: {name}");
+            }
+            put(&dir, &format!("S.Report/{theirs}.json"), "old");
+            assert!(!dir.join(STAGING).exists());
         }
     }
 

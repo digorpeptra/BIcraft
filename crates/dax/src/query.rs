@@ -102,6 +102,9 @@ enum Shape {
     Unknown,
 }
 
+/// The code of the error of a query that was not checked whole ([`bicraft_env::deadline`]).
+const OUT_OF_TIME: &str = "out-of-time";
+
 /// Recursion limit for following variables, query tables and function bodies.
 const MAX_INDIRECTION: usize = 64;
 
@@ -989,6 +992,20 @@ impl<'q> Checker<'q> {
         (!var_columns.is_empty()).then(|| synthetic_table(VARS_TABLE, var_columns))
     }
 
+    /// What the definition of the query's table `name` reads when the model has a table of that name: there the name is still
+    /// the model's (`TABLE Sales = FILTER(Sales, …)`), with the measures the query gives it. `None`: it has none.
+    fn with_the_models(&self, name: &str, aug: Option<&Aug<'_>>) -> Option<Aug<'q>> {
+        let own = self.model?.table(name)?;
+        let mut m = match aug? {
+            Aug::Full(m) => (**m).clone(),
+            Aug::Indexed(i) => i.model().clone(),
+            Aug::Overlay(..) => return None,
+        };
+        let t = m.table_mut(name)?;
+        t.columns.clone_from(&own.columns);
+        Some(Aug::Full(Box::new(m)))
+    }
+
     fn check_define(&self, d: &Define, aug: Option<&Aug<'_>>, diags: &mut Vec<Raw>) {
         let plain = |table| Sub {
             table,
@@ -1027,12 +1044,14 @@ impl<'q> Checker<'q> {
                 self.validate_expr(expr, *expr_span, &plain(None), aug, diags)
             }
             Define::Table {
+                name,
                 expr,
                 expr_span,
                 shape,
                 ..
             } => {
-                self.validate_expr(expr, *expr_span, &plain(None), aug, diags);
+                let hidden = self.with_the_models(name, aug);
+                self.validate_expr(expr, *expr_span, &plain(None), hidden.as_ref().or(aug), diags);
                 if let Some(shape) = shape {
                     self.check_shape(shape, self.infer_columns(expr, 0).as_deref(), diags);
                 }
@@ -1264,6 +1283,17 @@ impl<'q> Checker<'q> {
     ) {
         let body = self.slice(span);
         if body.is_empty() {
+            return;
+        }
+        // (a text of thousands of expressions is not checked past the time its caller has)
+        if bicraft_env::deadline::passed() {
+            if !diags.iter().any(|d| d.code == OUT_OF_TIME) {
+                diags.push(Raw::error(
+                    OUT_OF_TIME,
+                    span,
+                    "the time given ended while the query was checked",
+                ));
+            }
             return;
         }
         let referenced = referenced_names(expr);

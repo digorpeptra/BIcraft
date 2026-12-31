@@ -692,3 +692,30 @@ fn cognite_navigator_needs_a_sign_in_then_lists_previews_and_loads() {
     let settings = run(&mut s, "source.settings", json!({})).to_string();
     assert!(!settings.contains(fake::COGNITE_TOKEN));
 }
+
+/// G1239: a preview evaluates its query several times, and sends each web call once, a failed one too.
+#[test]
+fn one_preview_sends_each_web_call_once() {
+    let srv = shop();
+    let calls = |m: String| {
+        let before = srv.seen().len();
+        let mut s = session();
+        let p = json!({"expression": m, "allow_connectors": ["web"], "explain": true});
+        let answer = s.execute("query.preview", &p);
+        (srv.seen().len() - before, answer)
+    };
+    let (n, answer) = calls(format!(
+        "Json.Document(Web.Contents(\"{}\"))",
+        srv.url("/nothing-here")
+    ));
+    assert_eq!(n, 1, "{answer:?}");
+    // a step after the reading fails
+    let m = format!(
+        "let Source = Json.Document(Web.Contents(\"{}\")), T = Table.FromRecords(Source), \
+         R = Table.RenameColumns(T, {{{{\"Nobody\", \"x\"}}}}) in R",
+        srv.url("/data.json")
+    );
+    let (n, answer) = calls(m);
+    assert_eq!(n, 1, "{answer:?}");
+    assert!(answer.unwrap()["error"]["message"].is_string());
+}

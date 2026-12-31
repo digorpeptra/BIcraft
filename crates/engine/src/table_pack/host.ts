@@ -18,8 +18,10 @@ import { turnRoot } from "./runtime/direction";
 import { Card, Slice, card, color, group, model, withLook } from "./runtime/formatting";
 import { Interactions, Target } from "./runtime/interactions";
 import { keyAction } from "./runtime/keys";
-import { clear, landingText, showLanding, showMessage } from "./runtime/landing";
-import { decorate, freshData, hostTheme, lookSvg, motionAllowed } from "./runtime/paint";
+import { landingText, showLanding, showMessage } from "./runtime/landing";
+import { Framed, autoTitle } from "./runtime/frame";
+import { HostTheme, decorate, freshData, hostTheme, lookSvg, motionAllowed, svgOf } from "./runtime/paint";
+import { Shape, Sheet } from "./runtime/sheet";
 import { langOf, word } from "./runtime/strings";
 import { Look, lookFlat } from "./runtime/style";
 import { TextShown, textOf, withText } from "./runtime/textsettings";
@@ -64,9 +66,13 @@ export abstract class TableVisual {
     protected readonly interactions: Interactions;
     protected dataView: any = null;
     private readonly unchanged = new Unchanged();
+    private readonly sheet: Sheet;
     protected w = 0;
     protected h = 0;
     private fresh = true;
+    private readonly frame: Framed;
+    /** The whole visual, its frame included. */
+    private full = { w: 0, h: 0 };
     /** The first item in view, down and across, as the reader scrolled. */
     protected first = { down: 0, across: 0 };
     private bars: Scroll[] = [];
@@ -93,6 +99,8 @@ export abstract class TableVisual {
             const p = this.pointOf(e.target);
             this.focusKey = p ? p.key : null;
         });
+        this.sheet = new Sheet(this.box);
+        this.frame = new Framed(options.element, this.root);
         this.interactions = new Interactions(this.host, this.root);
     }
 
@@ -137,7 +145,7 @@ export abstract class TableVisual {
     }
 
     public update(options: VisualUpdateOptions): void {
-        this.unchanged.update(options, this.host, () => this.redraw(options), () => this.same(options));
+        this.unchanged.update(options, this.host, () => this.sheet.guard(() => this.redraw(options)), () => this.same(options));
     }
 
     /** An update that changes nothing drawn. */
@@ -149,13 +157,20 @@ export abstract class TableVisual {
         this.dataView = options && options.dataViews ? options.dataViews[0] : null;
         this.w = options && options.viewport ? options.viewport.width : 0;
         this.h = options && options.viewport ? options.viewport.height : 0;
+        this.full = { w: this.w, h: this.h };
         this.fresh = freshData(options);
         this.changed(options);
         this.draw();
     }
 
     protected look(): Look {
-        return lookFlat(styleOptions(this.dataView), hostTheme(this.host));
+        return lookFlat(styleOptions(this.dataView), this.theme());
+    }
+
+    /** The report's theme, and the identity the visual is drawn in. */
+    private theme(): HostTheme {
+        const dv = this.dataView;
+        return hostTheme(this.host, dv && dv.metadata ? dv.metadata.objects : undefined);
     }
 
     protected text(): any {
@@ -216,7 +231,7 @@ export abstract class TableVisual {
         const focused = this.focusKey;
         const doc: any = document;
         const had = focused !== null && doc.activeElement && typeof this.box.contains === "function" && this.box.contains(doc.activeElement);
-        clear(this.box);
+        this.frame.none();
         this.points = [];
         this.bars = [];
         const style = styleOptions(this.dataView);
@@ -224,6 +239,9 @@ export abstract class TableVisual {
         turnRoot(this.root, rtl);
         const bound = boundRoles(this.dataView);
         const missing = this.required().filter((r) => bound.indexOf(r.role) < 0);
+        if (bound.length === 0 || missing.length > 0) {
+            this.sheet.none();
+        }
         if (bound.length === 0) {
             showLanding(this.box, this.title(), landingText(this.locale, this.required().map((r) => this.say(r.name))));
             return;
@@ -236,37 +254,39 @@ export abstract class TableVisual {
         input.lang = langOf(this.locale);
         input.locale = this.locale;
         input.options = Object.assign({}, input.options, style);
-        input.theme = hostTheme(this.host);
+        input.theme = this.theme();
+        const box = this.frame.fit(lookFlat(input.options, input.theme), autoTitle(this.dataView, this.locale), this.full.w, this.full.h, rtl);
+        this.w = box.w;
+        this.h = box.h;
+        input.theme.area = box.area;
         input.text = this.text();
         input.first = this.first.down;
         input.firstAcross = this.first.across;
         // a data view cut by Power BI, and what the layout leaves out, are said under the drawing
         input.unread = input.unread || unreadOf(this.dataView);
-        const out = turnTable(input, said(input, this.h, MAX_ROWS, (h) => this.layout(input, this.w, h), this.bare), this.w);
+        const out = turnTable(input, said(input, this.w, this.h, MAX_ROWS, (i, w, h) => this.layout(i, w, h), this.bare), this.w);
         this.bars = out.scroll;
         const bar = (across: boolean) => out.scroll.filter((s) => s.across === across)[0];
         this.first = { down: bar(false) ? bar(false).first : 0, across: bar(true) ? bar(true).first : 0 };
-        const svg = document.createElementNS(SVG, "svg");
-        svg.setAttribute("width", String(this.w));
-        svg.setAttribute("height", String(this.h));
-        lookSvg(svg, this.fresh && motionAllowed(lookFlat(input.options, input.theme).motion, contrast !== null), rtl);
+        const shape = svgOf(this.w, this.h, this.sheet.name);
+        lookSvg(shape, motionAllowed(lookFlat(input.options, input.theme).motion, contrast !== null), this.fresh, out.prims.length, rtl);
         this.fresh = false;
         const hits: { [k: number]: boolean } = {};
         for (const hit of out.hits) {
             hits[hit.prim] = true;
         }
-        const drawn: (Element | null)[] = [];
+        const drawn: (Shape | null)[] = [];
         const prims = out.prims.slice(0, MAX_PRIMS);
         for (let i = 0; i < prims.length; i++) {
             const q = contrast ? this.contrasted(prims[i], contrast, i, out) : prims[i];
-            const el = decorate(svg, q, element(q));
+            const el = decorate(shape, q, element(q));
             drawn.push(el);
             if (el) {
                 if (!hits[i]) {
                     // only the points take the pointer
                     el.setAttribute("pointer-events", "none");
                 }
-                svg.appendChild(el);
+                shape.appendChild(el);
             }
         }
         const targets: Target[] = [];
@@ -296,17 +316,19 @@ export abstract class TableVisual {
             el.setAttribute("data-key", this.keyOf(hit));
             this.points.push({ key: this.keyOf(hit), el, hit });
         }
-        svg.setAttribute("aria-label", this.interactions.summary(this.title(), this.points.length));
-        this.box.appendChild(svg);
-        this.interactions.wire({
-            container: svg,
+        shape.setAttribute("aria-label", this.interactions.summary(this.title(), this.points.length));
+        const wiring = {
+            container: shape,
             targets,
             ids: ids.some((id) => id !== undefined) ? ids : [],
-            tooltip: (t) => tips[t] || [],
-            label: (t) => names[t] || "",
+            tooltip: (t: number) => tips[t] || [],
+            label: (t: number) => names[t] || "",
             contrast,
             rtl,
-        });
+        };
+        this.interactions.wire(wiring, () => this.sheet.show(shape));
+        const svg: Element = shape.el;
+        this.points.forEach((p) => (p.el = p.el.el));
         this.strips(svg);
         this.wired(svg, this.points, contrast, rtl);
         if (had) {

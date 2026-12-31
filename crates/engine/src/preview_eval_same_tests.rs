@@ -95,6 +95,13 @@ impl Data {
             .find(|t| t.name == "Sales")
             .map_or(0, Table::rows)
     }
+
+    /// The values of a column, by row.
+    pub(super) fn values(&self, table: &str, column: &str) -> &[CellValue] {
+        let mut tables = self.tables.iter().filter(|t| t.name == table);
+        let found = tables.find_map(|t| t.columns.iter().find(|c| c.name == column));
+        found.map_or(&[], |c| &c.values)
+    }
 }
 
 /// A generator that knows what the model has, so that its queries use it.
@@ -3503,6 +3510,7 @@ fn compare_drawn(query: fn(&mut Draw) -> Part) -> usize {
 /// [`compare_drawn`] over models that `change` changes, the first ones from the seeds `kept`: they showed a wrong
 /// answer once.
 fn compare_drawn_over(kept: &[u64], change: fn(&mut Rng, &mut Data), query: fn(&mut Draw) -> Part) -> usize {
+    let _own = super::batch::own_types();
     let cases = var("BICRAFT_FUZZ_CASES", 240);
     let start = var("BICRAFT_FUZZ_SEED", 0x5A3E_0301);
     let most = var("BICRAFT_FUZZ_FAILURES", 3) as usize;
@@ -3550,6 +3558,7 @@ fn compare_drawn_over(kept: &[u64], change: fn(&mut Rng, &mut Data), query: fn(&
 /// The model of `d` written as M, saved as a PBIX and opened again, whole or by ranges.
 #[test]
 fn a_saved_and_reopened_model_answers_as_before() {
+    let _own = super::batch::own_types();
     let cases = var("BICRAFT_FUZZ_CASES", 96);
     let start = var("BICRAFT_FUZZ_SEED", 0x5A3E_7001);
     let dir = TempDir::new("same-answers");
@@ -3838,6 +3847,8 @@ fn list(r: &mut Draw) -> Shown {
 /// as the table's first rows alone.
 #[test]
 fn every_way_to_a_visuals_rows_gives_the_same_windows() {
+    // (a chosen value keeps its own type, as in the evaluator, G656)
+    let _own = super::batch::own_types();
     let cases = var("BICRAFT_FUZZ_CASES", 60);
     let start = var("BICRAFT_FUZZ_SEED", 0x5A3E_9501);
     let mut failures: Vec<String> = Vec::new();
@@ -4240,7 +4251,12 @@ fn parted(a: &Value, b: &Value, size: f64) -> (Value, Value) {
             let at = x.iter().zip(y).take_while(|(a, b)| close(a, b, size)).count();
             let from = |v: &[Value]| v.get(at..).unwrap_or_default().to_vec();
             match (x.get(at), y.get(at)) {
-                (Some(v @ Value::Object(_)), Some(w @ Value::Object(_))) => parted(v, w, size),
+                (Some(v @ Value::Object(_)), Some(w @ Value::Object(_))) => {
+                    // (which of them it is)
+                    let (p, q) = parted(v, w, size);
+                    let named = |p: Value| json!({"at": at, "name": v["name"], "parted": p});
+                    (named(p), named(q))
+                }
                 _ => (
                     json!({"from": at, "is": from(x)}),
                     json!({"from": at, "is": from(y)}),
@@ -5134,6 +5150,12 @@ fn user_defined_aggregations_answer_as_the_detail_table() {
                 seen += 1;
                 partly += u64::from(n["values"].to_string().contains("missed"));
             }
+            // (totals refused on both sides: the detail's rows, kept apart for its windows, do not tell the values that add up to
+            // one, where those of the aggregations do, `untotalled::mark`; the other way round is a fault)
+            let mut want = want;
+            if want["totals_reason"].is_string() && want["totals_reason"] == got["totals_reason"] {
+                as_sure_of_totals(&mut want, &got);
+            }
             if want["status"] == "ok" && !close(&want, &got, size) {
                 let cut = |v: &Value| v.to_string().chars().take(1_200).collect::<String>();
                 let (want, got) = parted(&want, &got, size);
@@ -5172,6 +5194,26 @@ fn close(a: &Value, b: &Value, size: f64) -> bool {
             x.len() == y.len() && x.iter().all(|(k, a)| y.get(k).is_some_and(|b| close(a, b, size)))
         }
         _ => cell(a, b, size),
+    }
+}
+
+/// Leaves out of `want`, the data of a visual, the words that a total is missing where `got` does not have them.
+fn as_sure_of_totals(want: &mut Value, got: &Value) {
+    let columns = got["columns"].as_array().into_iter().flatten();
+    let sure: Vec<bool> = columns.map(|c| c["total_missing"].is_null()).collect();
+    let of = want["columns"].as_array_mut().into_iter().flatten().zip(sure);
+    for (c, _) in of.filter(|(_, sure)| *sure) {
+        c.as_object_mut().map(|c| c.remove("total_missing"));
+    }
+    if got["cut_short"].is_null() {
+        let cut = want.get_mut("cut_short").and_then(Value::as_array_mut);
+        let cut = cut.is_some_and(|cut| {
+            cut.retain(|c| c["what"] != "totals");
+            cut.is_empty()
+        });
+        if cut {
+            want.as_object_mut().map(|d| d.remove("cut_short"));
+        }
     }
 }
 
@@ -6447,6 +6489,8 @@ fn groups_of_rows_and_their_sums_are_read_at_once() {
 
 #[path = "preview_eval_dq_same_tests.rs"]
 mod direct_query;
+#[path = "preview_eval_exported_tests.rs"]
+mod exported;
 #[path = "preview_eval_page_tests.rs"]
 mod page;
 #[path = "preview_eval_sequence_tests.rs"]

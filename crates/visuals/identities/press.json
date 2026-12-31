@@ -1,0 +1,14 @@
+{
+  "bicraft_identity": 1,
+  "name": "Press",
+  "settings": {
+    "fills": {"kind": "hatched", "color1": "#1A1713", "color2": "#7A2E1D", "color3": "#2F4F4F", "color4": "#7A5C1E"},
+    "edges": {"color": "#1A1713", "width": 1.5},
+    "bars": {"round": 0},
+    "title": {"show": true, "family": "Georgia, Gelasio, 'Liberation Serif', serif", "weight": 700, "size": 34, "spacing": -0.5, "color": "#1A1713"},
+    "values": {"family": "Georgia, Gelasio, 'Liberation Serif', serif", "weight": 700, "size": 14, "color": "#1A1713", "figures": "old"},
+    "names": {"family": "Georgia, Gelasio, 'Liberation Serif', serif", "size": 13, "color": "#3A342B"},
+    "ground": {"color": "#F4EFE4", "grain": true, "margin": 14, "page": "#F4EFE4", "rule": 3, "ruleColor": "#1A1713", "grid": "none", "axisColor": "#1A1713", "axisWidth": 1.2},
+    "accent": {"on": "largest", "color": "#A3201B"}
+  }
+}

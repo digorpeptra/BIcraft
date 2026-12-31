@@ -1,4 +1,4 @@
-//! End-to-end tests of `bicraft-cli sources` and `bicraft-cli env` (docs/sources-env.md): saving,
+//! End-to-end tests of `bicraft-cli sources` and `bicraft-cli env` (docs/dev/sources-env.md): saving,
 //! dry runs, exit codes for CI pipelines.
 
 use std::process::Command;

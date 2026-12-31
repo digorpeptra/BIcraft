@@ -5,20 +5,21 @@
 //! column, Custom column, Keep and Remove rows, Replace errors, Index column, Merge columns,
 //! Conditional column, the column operations that take a value, and those that take none added
 //! as a new column: Year, Is even…, Invoke custom function). Standard over several columns reads back
-//! as the Custom column it is, its formula open to change.
+//! as the Custom column it is, its formula open to change. Changed Type reads back too: a type picked again for one of
+//! its columns can take the place of the first.
 //!
 //! The step's text is parsed, never evaluated. A step whose M does not have one of these shapes
 //! (typed in, or edited in the formula bar) has no settings: it is edited as M.
 
 use serde_json::{Value as Json, json};
 
-use super::ast::{BinOp, Expr, ListItem, UnOp};
+use super::ast::{BinOp, Expr, ListItem, TypeExpr, UnOp};
 use super::catalog::{LibraryName, library_name};
 use super::lexer::{Tok, tokenize};
 use super::parser::parse;
 use super::transform::ColumnType;
 use super::transform_more::{COLUMN_OPS, ColumnOp, OpArgs, Transition};
-use super::value::Value;
+use super::value::{Kind, Value};
 use crate::value::MS_PER_DAY;
 use crate::{DateKind, Limits};
 
@@ -69,6 +70,7 @@ fn settings_of(step: &str, limits: &Limits) -> Option<(String, Json)> {
             }
             json!({"kind": "keep_columns", "columns": columns})
         }
+        "Table.TransformColumnTypes" => change_type(rest)?,
         "Table.Skip" => json!({"kind": "remove_top_rows", "count": count(rest.first()?)?}),
         "Table.RemoveLastN" => json!({"kind": "remove_bottom_rows", "count": count(rest.first()?)?}),
         "Table.FirstN" => json!({"kind": "keep_top_rows", "count": count(rest.first()?)?}),
@@ -720,6 +722,56 @@ fn merged_texts(name: &str, body: &Expr) -> Option<Json> {
         json!({"kind": "merge_columns", "columns": columns, "delimiter": text(d)?, "name": name,
         "add": true}),
     )
+}
+
+/// The types a step gives its columns, and the culture it reads them in.
+fn change_type(rest: &[Expr]) -> Option<Json> {
+    let (pairs, culture) = match rest {
+        [pairs] => (pairs, None),
+        [pairs, culture] => (pairs, Some(text(culture)?)),
+        _ => return None,
+    };
+    let mut columns = Vec::new();
+    for p in list(pairs)? {
+        let pair = list(p)?;
+        let [c, t] = pair.as_slice() else { return None };
+        columns.push(json!({"column": text(c)?, "type": column_type(t)?.name()}));
+    }
+    if columns.is_empty() {
+        return None;
+    }
+    let mut v = json!({"kind": "change_type", "columns": columns});
+    if let Some(c) = culture {
+        v["culture"] = json!(c);
+    }
+    Some(v)
+}
+
+/// A type as [`ColumnType::m`] writes it.
+fn column_type(e: &Expr) -> Option<ColumnType> {
+    let named = |m: &str| ColumnType::ALL.into_iter().find(|t| t.m() == m);
+    match e {
+        Expr::Ident(n) => named(n),
+        Expr::Type(t) => match t.as_ref() {
+            TypeExpr::Prim(t) if t.fields.is_none() && t.ext.is_none() && !t.nullable => {
+                named(match t.kind {
+                    Kind::Text => "type text",
+                    Kind::Number => "type number",
+                    Kind::Date => "type date",
+                    Kind::DateTime => "type datetime",
+                    Kind::DateTimeZone => "type datetimezone",
+                    Kind::Time => "type time",
+                    Kind::Duration => "type duration",
+                    Kind::Logical => "type logical",
+                    _ => return None,
+                })
+            }
+            // `any` is nullable of itself
+            TypeExpr::Prim(t) if t.kind == Kind::Any => Some(ColumnType::Any),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn combine(rest: &[Expr]) -> Option<Json> {

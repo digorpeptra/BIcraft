@@ -2037,7 +2037,7 @@ fn the_packages_capabilities_follow_the_api_schema() {
             v["content"]["js"]
                 .as_str()
                 .unwrap()
-                .starts_with(&format!("var {} =", d.guid))
+                .starts_with(&format!("var {}=", d.guid))
         );
     }
 }

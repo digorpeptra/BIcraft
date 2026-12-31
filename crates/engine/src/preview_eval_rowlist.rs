@@ -1,5 +1,5 @@
 //! The rows of a table in the order of its columns, the first ones found without listing the others
-//! (`docs/storage-engine.md`, "Lists of rows"): `TOPN(100, Sales, Sales[Amount], DESC)`, the same over
+//! (`docs/dev/storage-engine.md`, "Lists of rows"): `TOPN(100, Sales, Sales[Amount], DESC)`, the same over
 //! `SELECTCOLUMNS`, `ADDCOLUMNS`, `FILTER` or `CALCULATETABLE` of a table, and `TOPNSKIP`.
 //!
 //! What is made here is **a table of fewer rows that holds every row the selection can keep**, in the
@@ -66,7 +66,7 @@ const FAR_VALUES: usize = limit(1 << 18, 16);
 /// Rows to a value, fewest, for the values not to be about as the rows are.
 const ROWS_PER_FAR_VALUE: usize = 2;
 /// The variable that holds the rows a wrapper reads: no query can write its name.
-const HELD: &str = "\u{1}rows";
+pub(in crate::preview::general) const HELD: &str = "\u{1}rows";
 /// Rows read for the first groups beside some for each one.
 const MORE_ROWS: usize = 64;
 /// Most rows a table visual asks for that are looked for so.

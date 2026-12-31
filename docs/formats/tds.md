@@ -31,7 +31,7 @@ reference on Microsoft Learn (`sys.objects`, `sys.schemas`, `sys.databases`, `HA
 Timeouts: connection 15 s (`ConnectionTimeout` option), each statement 10 minutes
 (`CommandTimeout` option, 1 s to 24 h). The statement's timeout bounds its whole answer, not only
 each read: a server that sends one byte within each read timeout is still stopped there, and the
-login within the connect and command timeouts ([fuzzing.md](../fuzzing.md#servers-that-never-stop-database-clients)).
+login within the connect and command timeouts ([fuzzing.md](../dev/fuzzing.md#servers-that-never-stop-database-clients)).
 
 **Connections.** BIcraft's own design (2026-12-08, `bicraft_data::pool`, the shape of
 PostgreSQL's in [data-sources.md](data-sources.md)): the connectors of one session share up to 4
@@ -66,7 +66,7 @@ once each, about ten times; they now log in once. Tested against the scripted se
   with the `FEDAUTH` feature extension carrying the access token (security-token library, the
   server's echo and nonce), `FEATUREEXTACK` read. Tokens are never logged or shown; a sign-in
   comes after a stored login and before the environment variables. Both:
-  [sign-in.md](../sign-in.md).
+  [sign-in.md](../dev/sign-in.md).
 - A refused login (errors 18452, 18456, 18470, 18486 to 18488) is a credentials error, which `try` cannot catch.
 
 ## Azure SQL, Synapse and SQL Managed Instance (2026-12-12, G21)
@@ -199,7 +199,8 @@ since 2026-12-21 the others (Turkish 1254, whose collations upper-case `i` to `Ä
 936, 949 and 950, where a `_BIN2` collation compares bytes and two byte sequences may decode to
 one character; a code page BIcraft does not know) are compared as the Unicode text BIcraft reads
 them as: `CAST([c] AS nvarchar(max)) COLLATE Latin1_General_100_BIN2` wherever another column
-gets its `COLLATE`. Tried against the fake server only.
+gets its `COLLATE`. Since 2026-12-31 a key under a binary Turkish or Azeri collation (`Turkish_BIN2`) is
+compared so too when it is upper-cased for a join, for `UPPER('i')` is `Ä°` there. Tried against the fake server only.
 
 ### Code pages
 
@@ -250,7 +251,7 @@ Desktop shows was not observed).
 A server `ERROR` token of class 11 or more is a catchable `DataSource.Error` "Microsoft SQL: message"
 (the prefix of Power Query's SQL Server errors; not compared with Desktop). Network, TLS and protocol failures
 are connector errors. Readers of the token stream are fuzzed (`tds_tokens`,
-[docs/fuzzing.md](../fuzzing.md)).
+[docs/dev/fuzzing.md](../dev/fuzzing.md)).
 
 Only the first result set of a batch is read; counts and messages (`PRINT`, `RAISERROR` below
 class 11) before it are skipped. An error after rows were sent fails the whole read: no partial

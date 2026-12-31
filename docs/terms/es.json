@@ -1,7 +1,7 @@
 {
   "language": "es",
   "name": "Español",
-  "about": "For each term: `to`, the word readers know in this language; `said`, how a phrase writes it when `to` alone does not say it (the start its forms share); `source`, the public page it was read on, empty for a proposal; `apart`, the phrases that rightly say it another way. docs/translating.md, \"Terms\".",
+  "about": "For each term: `to`, the word readers know in this language; `said`, how a phrase writes it when `to` alone does not say it (the start its forms share); `source`, the public page it was read on, empty for a proposal; `apart`, the phrases that rightly say it another way. docs/dev/translating.md, \"Terms\".",
   "terms": [
     {"en": "measure", "note": "a DAX calculation of the model", "to": "medida", "source": "https://learn.microsoft.com/es-es/power-bi/transform-model/desktop-measures"},
     {"en": "calculated column", "note": "", "to": "columna calculada", "said": ["columna calculada", "columnas calculadas"], "source": "https://learn.microsoft.com/es-es/power-bi/transform-model/desktop-calculated-columns"},
@@ -17,7 +17,7 @@
     {"en": "report", "note": "", "to": "informe", "source": "https://learn.microsoft.com/es-es/power-bi/create-reports/desktop-bookmarks"},
     {"en": "dashboard", "note": "", "to": "panel", "source": "https://learn.microsoft.com/es-es/power-bi/create-reports/service-dashboards"},
     {"en": "page", "note": "of a report", "to": "página", "source": "https://learn.microsoft.com/es-es/power-bi/create-reports/desktop-bookmarks"},
-    {"en": "visual", "note": "a chart, a table or a card on a page", "to": "objeto visual", "said": ["objeto visual", "objetos visuales", "objeto(s) visual"], "source": "https://learn.microsoft.com/es-es/power-bi/visuals/power-bi-visualization-matrix-visual"},
+    {"en": "visual", "note": "a chart, a table or a card on a page", "to": "objeto visual", "said": ["objeto visual", "objetos visuales", "objeto(s) visual"], "source": "https://learn.microsoft.com/es-es/power-bi/visuals/power-bi-visualization-matrix-visual", "apart": ["Visual identities", "Visual identity", "Visual identity applied"]},
     {"en": "card", "note": "the visual that shows one value", "to": "tarjeta", "source": "https://learn.microsoft.com/es-es/power-bi/visuals/power-bi-visualization-card"},
     {"en": "table", "note": "the visual", "to": "tabla", "source": "https://learn.microsoft.com/es-es/power-bi/visuals/power-bi-visualization-tables"},
     {"en": "matrix", "note": "the visual with row and column headings", "to": "matriz", "said": ["matriz", "matrices"], "source": "https://learn.microsoft.com/es-es/power-bi/visuals/power-bi-visualization-matrix-visual"},

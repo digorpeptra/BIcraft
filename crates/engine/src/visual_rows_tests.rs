@@ -564,6 +564,25 @@ fn charts_whose_categories_are_not_one_to_one_are_refused() {
     assert_eq!(r["data"]["status"], "unsupported", "{r}");
 }
 
+/// A window of small multiples names the legend's values over the whole result, in the same order whatever
+/// panels it has, so that a series keeps its colour from one window to the next (G315).
+#[test]
+fn a_window_of_small_multiples_names_every_series() {
+    let mut s = visual_session(
+        "clusteredColumnChart",
+        json!([{"role": "Category", "field": "Big[K]"}, {"role": "Series", "field": "Big[S]"}, {"role": "Y", "field": "Sum(Big[N])"}]),
+    );
+    run(
+        &mut s,
+        "visual.small_multiples",
+        json!({"page": "Main", "visual": "c", "field": "Big[K]", "rows": 2, "columns": 3}),
+    );
+    let first = chart_window(&mut s, 0)["multiples"]["series"].clone();
+    // (three texts before K2000, two of them from it)
+    assert_eq!(first.as_array().map(Vec::len), Some(3), "{first}");
+    assert_eq!(chart_window(&mut s, 2900)["multiples"]["series"], first);
+}
+
 #[test]
 fn windows_read_a_charts_small_multiples_past_the_snapshots() {
     // a column chart of S split by K: 3,000 multiples over 8,000 rows, the snapshot 1,000 of

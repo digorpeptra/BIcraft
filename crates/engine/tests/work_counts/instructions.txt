@@ -1,5 +1,5 @@
 # The processor's instructions for each question of counts.txt, by cargo xtask work-counts
-# --instructions --accept (docs/ci.md, "The engine's work, counted").
+# --instructions --accept (docs/dev/ci.md, "The engine's work, counted").
 by rustc 1.99.1 (58cf8f9c3 2026-10-13) x86_64
 
 star, Q01 Total ROW(SUM): 621142

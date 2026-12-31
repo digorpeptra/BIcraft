@@ -1,4 +1,4 @@
-//! The arithmetic of BIcraft's key influencers estimate (`docs/key-influencers.md`): pure
+//! The arithmetic of BIcraft's key influencers estimate (`docs/dev/key-influencers.md`): pure
 //! functions over per-value summaries ([`Cell`]), so they are tested on planted data without a
 //! session. Nothing here reproduces Power BI's own analysis: the method is BIcraft's own, written
 //! from textbook statistics (Welch's t-test, least squares, a CART-style regression tree).
@@ -92,7 +92,7 @@ fn fin(x: f64) -> f64 {
     if x.is_finite() { x } else { 0.0 }
 }
 
-/// Thresholds of the estimate (documented in `docs/key-influencers.md`).
+/// Thresholds of the estimate (documented in `docs/dev/key-influencers.md`).
 pub(crate) const MIN_COUNT: f64 = 10.0;
 /// Family-wise significance level; each test uses `ALPHA / tests` (Bonferroni).
 pub(crate) const ALPHA: f64 = 0.05;

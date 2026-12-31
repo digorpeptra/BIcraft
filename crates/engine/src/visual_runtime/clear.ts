@@ -1,4 +1,4 @@
-// BIcraft's visual runtime (docs/community-visuals.md "Runtime"): where a word of a chart goes so that
+// BIcraft's visual runtime (docs/dev/community-visuals.md "Runtime"): where a word of a chart goes so that
 // nothing crosses it (the lines and the words drawn before it, the places it may take one after the
 // other) and names written on two lines. The TypeScript twin of crates/render/src/clear.rs, held equal
 // by the engine's golden tests.
