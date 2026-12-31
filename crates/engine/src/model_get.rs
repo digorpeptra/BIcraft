@@ -1,7 +1,7 @@
 //! Detailed reads of the model (M9.3): `model.get`, `table.get`, `column.get`, `measure.get`,
 //! `relationship.list`. Read-only.
 //!
-//! Every object comes out in one stable, snake_case shape (documented in `docs/mcp.md`, "Model
+//! Every object comes out in one stable, snake_case shape (documented in `docs/dev/mcp.md`, "Model
 //! reads"): each property the model holds is a key, present even when unset (`null`, or the
 //! TMSL default for booleans), whether bicraft keeps it as a typed field or in the object's
 //! unmodelled TMSL properties. What has no key of its own stays under `extra`, keyed by its TMSL

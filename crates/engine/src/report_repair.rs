@@ -13,6 +13,7 @@
 //!   bicraft since, draw it off by the group's own position (gap G645). A group is the box of its
 //!   members: one whose members leave it as the format reads them, and all fit in it as positions on
 //!   the page, was saved so. The repair puts them back; a group without a doubt is not touched.
+//! - **Two names of one folder** (`report_twins.rs`).
 
 use std::collections::HashMap;
 
@@ -33,7 +34,7 @@ fn message(visual: &str, kept: &str, duplicate: &str) -> String {
 
 /// `report.validate` errors: visuals whose query projects one field under two queryRefs.
 pub(crate) fn validation_issues(r: &Report) -> Vec<(bool, Value, String)> {
-    let mut out = Vec::new();
+    let mut out = crate::report_twins::validation_issues(r);
     for page in &r.pages {
         for v in &page.visuals {
             // The query a writer emits: re-bound fields regenerate (and so repair) it.
@@ -62,6 +63,23 @@ pub(crate) fn validation_issues(r: &Report) -> Vec<(bool, Value, String)> {
         }
     }
     out
+}
+
+/// The groups of `r` whose visuals are drawn outside them (G645), each with its page: what an opening says.
+pub(crate) fn drawn_outside(r: &Report) -> Vec<String> {
+    let of = |page: &Page| {
+        let groups = shifted_groups(page).into_iter();
+        let named = groups.map(|g| format!("{} ({})", group_title(page, &g), page.display_name));
+        named.collect::<Vec<_>>()
+    };
+    r.pages.iter().flat_map(of).collect()
+}
+
+/// The name a user knows the group by.
+fn group_title(page: &Page, g: &Shifted) -> String {
+    let group = page.visuals.get(g.group).and_then(|v| v.extra.get("visualGroup"));
+    let title = group.and_then(|x| x.get("displayName")).and_then(Value::as_str);
+    title.unwrap_or(&g.name).to_string()
 }
 
 /// How far a member may stick out of its group: positions are rounded when written.
@@ -228,7 +246,8 @@ pub(crate) fn report_repair(s: &mut Session, p: &Value) -> Result<Value, String>
         Some(k) => vec![page_index(r, k)?],
         None => (0..r.pages.len()).collect(),
     };
-    let mut fixed = Vec::new();
+    // (whatever page was asked for, the report is not saved with two names of one folder)
+    let mut fixed = crate::report_twins::repair(r);
     for pi in pages {
         let Some(page) = r.pages.get_mut(pi) else {
             continue;

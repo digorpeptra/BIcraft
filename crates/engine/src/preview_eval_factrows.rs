@@ -1,5 +1,5 @@
 //! A filter over the rows of a fact table (`CALCULATE([Sales], FILTER(Sales, Sales[Amount] >
-//! 1000))`) kept as what selects the rows instead of as a list of them (`docs/storage-engine.md`,
+//! 1000))`) kept as what selects the rows instead of as a list of them (`docs/dev/storage-engine.md`,
 //! "Filters over the fact table"; G239).
 //! Role: filter table row (fast-path)
 //!
@@ -1127,10 +1127,8 @@ impl Engine<'_, '_> {
                 expr: e.clone(),
                 env: Env::new(),
                 cell: Default::default(),
-                fact: Some(FactVar {
-                    filters,
-                    rels: rel_key(s.fc),
-                }),
+                fact: Some(FactVar { filters }),
+                rels: s.fc.rels.clone(),
             })));
         }
         if self.store.is_some() && super::topn::lists(e) && self.at_top(s) {
@@ -1139,9 +1137,21 @@ impl Engine<'_, '_> {
                 env: s.env.clone(),
                 cell: Default::default(),
                 fact: None,
+                rels: Vec::new(),
             })));
         }
-        Ok(Bind::T(self.table(e, s)?))
+        let made = self.table(e, s)?;
+        // (rows filter by the relationships in use here, wherever they are a filter)
+        if !s.fc.rels.is_empty() && matches!(made, Tab::Rows { .. }) {
+            return Ok(Bind::L(Rc::new(Lazy {
+                expr: e.clone(),
+                env: Env::new(),
+                cell: std::cell::OnceCell::from(made),
+                fact: None,
+                rels: s.fc.rels.clone(),
+            })));
+        }
+        Ok(Bind::T(made))
     }
 
     /// Whether `s` is the top level of a query, where its own variables are evaluated: no filter, no row.
@@ -1335,12 +1345,11 @@ impl FactRows {
     }
 }
 
-/// A table variable held as the filters its rows are made of, and the relationship state they were
-/// made in: the filter it is elsewhere covers the tables its rows reach there.
+/// A table variable held as the filters its rows are made of: on the tables they reach by the relationships in use where it is
+/// defined, wherever it is a filter.
 #[derive(Debug)]
 pub(super) struct FactVar {
     filters: Vec<Filter>,
-    rels: RelKey,
 }
 
 impl Lazy {
@@ -1351,11 +1360,9 @@ impl Lazy {
         own.next().map(|f| f.table)
     }
 
-    /// The filters of the variable, a fact table's rows, as a filter argument in `fc`; `None`: from
-    /// its rows.
-    pub(super) fn fact_filters(&self, fc: &FCtx) -> Option<Vec<Filter>> {
-        let f = self.fact.as_ref()?;
-        (f.rels == rel_key(fc)).then(|| f.filters.clone())
+    /// The filters of the variable, a fact table's rows, as a filter argument; `None`: from its rows.
+    pub(super) fn fact_filters(&self) -> Option<Vec<Filter>> {
+        self.fact.as_ref().map(|f| f.filters.clone())
     }
 }
 

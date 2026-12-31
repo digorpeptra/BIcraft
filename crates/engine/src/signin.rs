@@ -2,7 +2,7 @@
 //! (G21): `source.sign_in` and `source.sign_out`, and the access tokens the SQL Server, Azure Data
 //! Explorer, Analysis Services, Azure Storage, Azure Resource Graph, Web, OData, SharePoint, FHIR and
 //! Salesforce connectors send. See
-//! docs/sign-in.md.
+//! docs/dev/sign-in.md.
 //!
 //! `source.sign_in` starts OAuth 2.0 with Microsoft Entra ID (`bicraft_auth::signin`), or with the
 //! login URL of a Salesforce org and the user's own connected app (browser only): in the
@@ -656,7 +656,7 @@ pub(crate) fn sign_in(s: &mut Session, p: &Value) -> Result<Value, String> {
         format!(
             "no application (client) id to sign in with: register a public client application in your \
              organization's Microsoft Entra tenant (redirect URI http://localhost, delegated permissions to \
-             the data source) and give its id as `client_id` or in {CLIENT_ID_ENV} (docs/sign-in.md)"
+             the data source) and give its id as `client_id` or in {CLIENT_ID_ENV} (docs/guide/sign-in.md)"
         )
     })?;
     let tenant = setting(p, "tenant", TENANT_ENV, Some(signin::ENTRA_DEFAULT_TENANT))?
@@ -790,7 +790,7 @@ fn sign_in_salesforce(
             "no consumer key to sign in to Salesforce with: create a connected app (or an external client app) \
              in your org with OAuth enabled, the callback URL http://localhost:<port>/, PKCE required, no secret \
              for the web server flow and the scopes api and refresh_token, then give its consumer key as \
-             `client_id` (or in {SALESFORCE_CLIENT_ID_ENV}) and the port as `redirect_port` (docs/sign-in.md)"
+             `client_id` (or in {SALESFORCE_CLIENT_ID_ENV}) and the port as `redirect_port` (docs/guide/sign-in.md)"
         )
     })?;
     let scopes: Vec<String> = match opt_str(p, "scope")?.map(str::trim).filter(|v| !v.is_empty()) {

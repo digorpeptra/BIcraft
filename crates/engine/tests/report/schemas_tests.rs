@@ -371,6 +371,12 @@ fn sample_on(legacy: Option<&Path>, older: bool) -> (Session, String) {
         declare_older(&mut s);
     }
     let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let date = |n: &str| json!({"name": n, "type": "date"});
+    run(
+        &mut s,
+        "table.enter_data",
+        json!({"name": "Fairs", "columns": [date("Date"), date("End"), "Title", "Kind"], "rows": [["2025-01-01", "2025-01-02", "Fair", "Shop"]]}),
+    );
     let region = json!({"role": "Category", "field": "Sales[Region]"});
     let total = json!({"role": "Y", "field": "[Total]"});
     let amount = json!({"role": "Y", "field": "Sum(Sales[Amount])"});
@@ -391,11 +397,20 @@ fn sample_on(legacy: Option<&Path>, older: bool) -> (Session, String) {
         ("shape-map", "shapeMap", json!([region, {"role": "Value", "field": "[Total]"}])),
         ("member-1", "card", json!([value("[Total]")])),
         ("member-2", "card", json!([value("[Total]")])),
-        ("bullet", bicraft_engine::bvis::def("bullet").unwrap().guid, json!([])),
+        (
+            "bullet",
+            bicraft_engine::bvis::def("bullet").unwrap().guid,
+            json!([{"role": "category", "field": "Sales[Region]"}, {"role": "value", "field": "[Total]"}]),
+        ),
         ("org", bicraft_engine::chart_pack::find("org").unwrap().guid, json!([])),
+        (
+            "curve",
+            bicraft_engine::chart_pack::find("linearea").unwrap().guid,
+            json!([{"role": "axis", "field": "Sales[Date]"}, {"role": "value", "field": "[Total]"}]),
+        ),
     ]
     .into_iter()
-    .filter(|(key, ..)| legacy.is_none() || !matches!(*key, "bullet" | "org"))
+    .filter(|(key, ..)| legacy.is_none() || !matches!(*key, "bullet" | "org" | "curve"))
     .enumerate()
     {
         let (x, y) = ((i % 4) * 310, (i / 4) * 230);
@@ -596,6 +611,19 @@ fn names(s: &mut Session, page: &str, dir: &Path) -> Names {
         json!({"page": page, "visuals": [of("clusteredColumnChart"), of("actionButton")]}),
     );
     let spec = run(s, "visual.spec_template", json!({}));
+    run(
+        s,
+        "identity.save",
+        json!({"name": "Kept", "settings": {"bars": {"shape": "rounded"}}}),
+    );
+    let org = of(bicraft_engine::chart_pack::find("org").unwrap().guid);
+    if !org.is_empty() {
+        run(
+            s,
+            "identity.apply",
+            json!({"settings": {"title": {"weight": 700}}, "page": page, "visual": org}),
+        );
+    };
     // the filter card of the column chart that has a condition
     let card = p
         .visuals
@@ -625,6 +653,13 @@ fn names(s: &mut Session, page: &str, dir: &Path) -> Names {
             "$theme_path",
             file("theme.json", br##"{"name": "File", "dataColors": ["#102030"]}"##),
         ),
+        (
+            "$identity_path",
+            file(
+                "identity.json",
+                br##"{"bicraft_identity": 1, "name": "File", "settings": {"bars": {"shape": "rounded"}}}"##,
+            ),
+        ),
         ("$pbiviz_path", file("histogram.pbiviz", &pbiviz)),
         ("$pbiviz", json!(crate::rich_tests::b64(&pbiviz))),
         ("$page", json!(page)),
@@ -636,8 +671,16 @@ fn names(s: &mut Session, page: &str, dir: &Path) -> Names {
         ("$influencers", json!(of("keyDriversVisual"))),
         ("$gantt", json!(of("ganttChart"))),
         (
+            "$curve",
+            json!(of(bicraft_engine::chart_pack::find("linearea").unwrap().guid)),
+        ),
+        (
             "$org",
             json!(of(bicraft_engine::chart_pack::find("org").unwrap().guid)),
+        ),
+        (
+            "$bullets",
+            json!([of(bicraft_engine::bvis::def("bullet").unwrap().guid)]),
         ),
         ("$charts", json!([of("clusteredColumnChart"), of("lineChart")])),
         ("$second", json!(r.pages[1].visuals[0].name)),
@@ -1411,6 +1454,10 @@ fn custom_of(package: &Value) -> (Checked, Vec<String>) {
         json!({"page": page, "visual_type": guid, "x": 0, "y": 0, "width": 300, "height": 200}),
     );
     let visual = added["visual"].as_str().unwrap().to_string();
+    // the image some of its properties name
+    let image = json!([{"name": "dot", "data": crate::rich_tests::b64(SVG.as_bytes())}]);
+    let p = json!({"page": page, "visual": visual, "border": true, "image_data": image});
+    run(&mut s, "visual.format", p);
     for k in 0..64 {
         let mut entries = Vec::new();
         for (object, o) in package["capabilities"]["objects"].as_object().unwrap() {
@@ -1426,6 +1473,7 @@ fn custom_of(package: &Value) -> (Checked, Vec<String>) {
                         .iter()
                         .map(|e| e["value"].clone())
                         .collect(),
+                    _ if matches!(object.as_str(), "idFills" | "idGround") => vec![json!("dot")],
                     _ => vec![json!("text 'x'")],
                 };
                 if let Some(v) = values.get(k) {

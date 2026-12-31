@@ -3,7 +3,7 @@
 //! ([`crate::bidi::editable`]); what it would do to the caret by counting characters (arrows,
 //! Home, End, clicks, drags, the selection's colour) is done here, on what is drawn
 //! ([`crate::caret`]). Typing, deleting, copying, pasting and undoing stay egui's, on the text in
-//! the order it is stored. Every text box of the app is one of these (docs/webui.md).
+//! the order it is stored. Every text box of the app is one of these (docs/dev/webui.md).
 //!
 //! Role: edit text (egui)
 
@@ -217,7 +217,12 @@ impl<'t> TextEdit<'t> {
             return self.show_ordered(ui);
         }
         let layouter = self.layouter.take();
-        let out = self.egui(layouter).show(ui);
+        let one_line = !self.multiline;
+        let mut edit = self.egui(layouter);
+        if one_line && crate::widgets::thumb(ui) {
+            edit = edit.align(egui::Align2::LEFT_CENTER);
+        }
+        let out = edit.show(ui);
         if bidi::reorders(out.galley.text()) {
             // the first letter written from right to left: in order from the next frame
             ui.ctx().request_repaint();

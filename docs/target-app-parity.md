@@ -6,7 +6,7 @@
 > 2026-11-04, ROADMAP M11.7) · **Target:** Power BI Desktop as Microsoft Learn describes it
 > (November 2026) · **BIcraft:** `main` at 816a4cb (gap review: ccb96e3)
 
-How close BIcraft is to Power BI Desktop, on the two axes of [method.md](method.md) decision 5:
+How close BIcraft is to Power BI Desktop, on the two axes of [method.md](dev/method.md) decision 5:
 the **authoring** features (semantic model, Power Query, report, files) and the **report
 viewer** (what Desktop's reading view shows and lets a reader do). [ROADMAP.md](../ROADMAP.md)
 summarizes it, [gaps.md](gaps.md) itemizes the shortfalls, and
@@ -278,13 +278,13 @@ the list above. Rows the lots closed since are marked D with their milestone (st
 | Model UI | DAX query view as a view | P | M | M | tabs, the formula bar's editor, update the model from `DEFINE MEASURE` |
 | Accessibility | App keyboard and screen readers | P | M | M | AccessKit nodes from the hit map for visuals |
 | Accessibility | High contrast | M | L | M | a high-contrast token set and report rendering |
-| Localisation | App UI languages | P | L | M per language | one catalogue file per language ([translating.md](translating.md)), EN and FR complete |
+| Localisation | App UI languages | P | L | M per language | one catalogue file per language ([translating.md](dev/translating.md)), EN and FR complete |
 | Tools | External tools (XMLA) | M | L | XL | not planned; CLI and MCP instead |
 | Viewer: Visuals | Ribbon chart | P | L | S | render and app done 2026-11-20 (Ribbons card, totals, selection); page.html stacks columns |
 | Viewer: Visuals | Matrix expand and collapse | D (app) | H | M | lot 5 done 2026-11-06 (M11.19); render and page.html P |
 | Viewer: Visuals | Bookmark navigator | D (render, app) | M | S | lot 10 done 2026-11-18; page.html M |
 | Viewer: Visuals | Maps | M | M | XL | see hard items |
-| Viewer: Visuals | Decomposition tree in page.html | M (web) | L | — | page.html is being replaced by the app ([webui.md](webui.md)) |
+| Viewer: Visuals | Decomposition tree in page.html | M (web) | L | — | page.html is being replaced by the app ([webui.md](dev/webui.md)) |
 | Viewer: Visuals | Key influencers | P | L | L | Desktop's algorithm is not documented; the estimate is BIcraft's |
 | Viewer: Visuals | Q&A, smart narrative | M | L | XL | see hard items |
 | Viewer: Visuals | Gantt chart | M | L | M | a placeholder until its roles are known (G99) |
@@ -333,14 +333,14 @@ it no longer matches the checklist.
 | **Viewer: Web viewer (`bicraft-cli view`, page.html)** | **33 of 56 (59%)** done, weighted 77% | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
 | **Viewer: BIcraft app (egui, desktop and browser)** | **48 of 56 (86%)** done, weighted 94% | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
 | **Desktop UI controls covered** | **72%** of 1488 in-scope controls (779 done, 582 partial, 127 missing; 185 groups, 1615 controls read, 127 out of scope) | **measured**: `cargo xtask parity` over the inventory of [parity-checklist.md](parity-checklist.md) (controls counted in Desktop as a black box; each group's status a judgement) |
-| Engine commands | **380** | **measured**: `cargo xtask parity` counts the `COMMANDS` table of `crates/engine/src/commands.rs` |
+| Engine commands | **401** | **measured**: `cargo xtask parity` counts the `COMMANDS` table of `crates/engine/src/commands.rs` |
 <!-- /HEADLINE -->
 
 | Number | Value | Kind |
 |---|---|---|
-| Render fidelity, synthetic report (27 visual families) | mean similarity **0.981**, ink **0.79** | **measured**: `cargo xtask render-compare` against captures of Power BI Desktop 2.158 ([render.md](render.md), "Results") |
-| Render fidelity, a real report | mean similarity **0.959**, ink **0.45** | **measured**: same oracle ([render.md](render.md), "Results") |
-| Reader interactions | **180 / 180** visuals and **12 / 12** slicer tick sets after 20 click states; **171 / 171** visuals over 19 file states | **measured**: `cargo test -p xtask interaction` against the interaction oracle ([interaction-oracle.md](interaction-oracle.md), [gaps.md](gaps.md) G29) |
+| Render fidelity, synthetic report (27 visual families) | mean similarity **0.981**, ink **0.79** | **measured**: `cargo xtask render-compare` against captures of Power BI Desktop 2.158 ([render.md](dev/render.md), "Results") |
+| Render fidelity, a real report | mean similarity **0.959**, ink **0.45** | **measured**: same oracle ([render.md](dev/render.md), "Results") |
+| Reader interactions | **180 / 180** visuals and **12 / 12** slicer tick sets after 20 click states; **171 / 171** visuals over 19 file states | **measured**: `cargo test -p xtask interaction` against the interaction oracle ([interaction-oracle.md](dev/interaction-oracle.md), [gaps.md](gaps.md) G29) |
 | Ready for real work, for an agent (CLI, MCP) | **~80%** (2026-12-02; ~70% on 2026-11-18) | **estimated**: [readiness](#readiness) below |
 | Ready for real work, for a person in the app | **~75%** (2026-12-02; ~70% on 2026-11-18) | **estimated**: [readiness](#readiness) below |
 | Remaining effort, open lots of the top 20 | **~170–330 Opus 5.5 agent hours** (all 20: ~370–660 h) | **estimated**: [gap review](#top-20-missing-features-as-a-proposed-order-of-lots) above |
@@ -360,9 +360,9 @@ of them through the generic parameters form; the Button column of the checklist 
   closed rescored on 816a4cb, 2026-11-18). The engine commands of
   `crates/engine/src/commands.rs` (162 at ccb96e3, 198 at 816a4cb, counted by `cargo xtask
   parity`), their parameters in
-  [mcp.md](mcp.md), the renderer ([render.md](render.md)), the HTML viewer and its snapshot
-  ([view-snapshot.md](view-snapshot.md)) and the egui app's parity checklist
-  ([webui.md](webui.md)).
+  [mcp.md](dev/mcp.md), the renderer ([render.md](dev/render.md)), the HTML viewer and its snapshot
+  ([view-snapshot.md](dev/view-snapshot.md)) and the egui app's parity checklist
+  ([webui.md](dev/webui.md)).
 - **Scoring.** D 1, P 0.5, M 0; O and "not applicable" are left out; P0 rows weigh 3, P1 2, P2 1.
   An object BIcraft reads, keeps on save and follows through renames, but cannot create or
   change, is **M** for authoring ("kept" in the Commands column): preserving a bookmark is not
@@ -370,15 +370,15 @@ of them through the generic parameters form; the Button column of the checklist 
   case; depth beyond that (every option of a dialog) is not scored row by row.
 - **Buttons.** "Button" is whether the egui app reaches the command, and how. Since M11.3 the
   test `every_command_has_a_button` holds every command id to a ribbon, menu or palette entry of
-  `crates/ui` ([commands-ui.md](commands-ui.md)), so every row with a command says `yes`; the
+  `crates/ui` ([commands-ui.md](agents/commands-ui.md)), so every row with a command says `yes`; the
   parenthesis names the surface (a pane, the formula bar, the page tabs, the File view, a menu)
   or `form` when the button opens the generic parameters form (`crates/ui/src/form.rs`). Read
-  from `crates/ui/src` and [design.md](design.md) §12 on 2026-11-05. (On 2026-11-04 it was read
+  from `crates/ui/src` and [design.md](dev/design.md) §12 on 2026-11-05. (On 2026-11-04 it was read
   from `apps/bicraft-desktop/src`: two commands besides reader clicks and reloads.)
 - **Not measured.** Depth of each feature against Desktop's dialogs, usability, and any
   workflow end to end with a real author. Speed is never compared with Desktop here (its licence
   forbids publishing benchmark results,
-  [interoperability.md](interoperability.md#performance-figures)).
+  [interoperability.md](dev/interoperability.md#performance-figures)).
 
 ## Authoring axis
 
@@ -526,13 +526,13 @@ Desktop's feature list, by checklist area (pages read on 2026-11-04; the last ro
 
 | Area | Tests and docs |
 |---|---|
-| Model commands | `crates/engine/src/pbix_struct_tests.rs`, `edit_tests.rs`, `model_props_tests.rs`, `partition_tests.rs`, `roles_tests.rs`, `translations_tests.rs`, `perspectives_tests.rs`, `history_tests.rs`, `import_tests.rs`; [mcp.md](mcp.md) "Other editing commands", "Model properties" |
-| DAX and queries | `crates/dax/tests/oracle.rs`, `crates/engine/tests/dax_coverage`, `dax_query_tests.rs`; [dax-oracle.md](dax-oracle.md) |
+| Model commands | `crates/engine/src/pbix_struct_tests.rs`, `edit_tests.rs`, `model_props_tests.rs`, `partition_tests.rs`, `roles_tests.rs`, `translations_tests.rs`, `perspectives_tests.rs`, `history_tests.rs`, `import_tests.rs`; [mcp.md](dev/mcp.md) "Other editing commands", "Model properties" |
+| DAX and queries | `crates/dax/tests/oracle.rs`, `crates/engine/tests/dax_coverage`, `dax_query_tests.rs`; [dax-oracle.md](dev/dax-oracle.md) |
 | Power Query and refresh | `mquery_tests.rs`, `refresh_tests.rs`, `sources_tests.rs`, `envprofile_tests.rs`; [formats/data-sources.md](formats/data-sources.md) |
 | Files | `save_tests.rs`, `convert_tests.rs`, `crates/engine/tests/real_reports.rs` (local files only); [formats/packaging-verification.md](formats/packaging-verification.md) |
-| Report commands | `report_tests.rs`, `report_apply_tests.rs`, `visual_props_tests.rs`, `visual_series_tests.rs`, `visual_conditional_tests.rs`, `visual_extras_tests.rs`, `theme_edit_tests.rs`, `layout_tests.rs`; [mcp.md](mcp.md) "Visual properties", "Declarative reports" |
-| Viewer | `crates/render/src/tests.rs`, `crates/render/tests/golden.rs`, `interact_tests.rs`, `xtask/src/oracles/interactions_tests.rs`, `apps/bicraft-desktop/src/tests.rs`; [render.md](render.md), [view-snapshot.md](view-snapshot.md), [webui.md](webui.md) |
-| App (buttons, panes, formula bar) | `crates/ui/src/tests/ribbon_tests.rs` (`every_command_has_a_button`), `crates/ui/src/tests/{palette_ui_tests,panes_ui_tests,filters_ui_tests,formula_ui_tests,recovery_tests}.rs`; [commands-ui.md](commands-ui.md), [design.md](design.md) §12 |
+| Report commands | `report_tests.rs`, `report_apply_tests.rs`, `visual_props_tests.rs`, `visual_series_tests.rs`, `visual_conditional_tests.rs`, `visual_extras_tests.rs`, `theme_edit_tests.rs`, `layout_tests.rs`; [mcp.md](dev/mcp.md) "Visual properties", "Declarative reports" |
+| Viewer | `crates/render/src/tests.rs`, `crates/render/tests/golden.rs`, `interact_tests.rs`, `xtask/src/oracles/interactions_tests.rs`, `apps/bicraft-desktop/src/tests.rs`; [render.md](dev/render.md), [view-snapshot.md](dev/view-snapshot.md), [webui.md](dev/webui.md) |
+| App (buttons, panes, formula bar) | `crates/ui/src/tests/ribbon_tests.rs` (`every_command_has_a_button`), `crates/ui/src/tests/{palette_ui_tests,panes_ui_tests,filters_ui_tests,formula_ui_tests,recovery_tests}.rs`; [commands-ui.md](agents/commands-ui.md), [design.md](dev/design.md) §12 |
 
 ## Revision history
 

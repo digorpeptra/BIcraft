@@ -1,4 +1,4 @@
-//! The shell's file dialogs as the window waits on them (docs/desktop.md, "Dialogs"): a dialog
+//! The shell's file dialogs as the window waits on them (docs/dev/desktop.md, "Dialogs"): a dialog
 //! answers in a slot ([`crate::shell::Slot`]), at once or on a later frame, so no dialog's modal
 //! loop runs inside the window's event handler (on macOS that loop re-entered winit and aborted
 //! the app, public issue #29). One dialog at a time: a second ask while one is up starts nothing.

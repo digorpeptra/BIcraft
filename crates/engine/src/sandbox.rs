@@ -1,4 +1,4 @@
-//! Server mode (web stage 1, lot 1; `docs/server-mode.md`): a workspace root that every
+//! Server mode (web stage 1, lot 1; `docs/dev/server-mode.md`): a workspace root that every
 //! client-supplied filesystem path is resolved under, and the per-command policy
 //! ([`ServerPolicy`]) that refuses what a server must not do (launch OS processes) and gates what
 //! needs a deployment setting (network access).
@@ -124,7 +124,7 @@ pub struct ServerPolicy {
 }
 
 /// What a command does, as read-only callers (`reader` grants of `bicraft-cli serve`,
-/// `docs/auth.md` "Roles") see it.
+/// `docs/dev/auth.md` "Roles") see it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
     /// Changes the model, the report, the session's settings or view state, writes or deletes
@@ -304,7 +304,7 @@ impl ServerConfig {
     }
 
     /// Caps the `timeout_ms` of DAX queries (`dax.evaluate`): a longer one is refused, and the
-    /// default timeout is never above the cap (docs/server-mode.md, "Caps").
+    /// default timeout is never above the cap (docs/dev/server-mode.md, "Caps").
     #[must_use]
     pub fn max_dax_timeout_ms(mut self, ms: u64) -> Self {
         self.max_dax_timeout_ms = Some(ms.max(1));
@@ -868,7 +868,7 @@ pub fn server_policy(id: &str) -> Option<ServerPolicy> {
 
 impl Session {
     /// A session in server mode: every path parameter is resolved under `config`'s root and
-    /// commands denied in server mode are refused (`docs/server-mode.md`).
+    /// commands denied in server mode are refused (`docs/dev/server-mode.md`).
     pub fn server(config: ServerConfig) -> Self {
         Self {
             server: Some(config),

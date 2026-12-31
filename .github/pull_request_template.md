@@ -24,7 +24,7 @@ The rules are in [AGENTS.md](../AGENTS.md); tick each box, or say why it does no
       docs, commit messages or this description; fixtures are files we generated; no local paths.
 - [ ] **Server policy reviewed for new commands**: each new or changed command declares its
       `server` policy (paths it takes, read-only or not, denied when it launches a process or
-      reaches the network) and it was checked against [docs/server-mode.md](../docs/server-mode.md).
+      reaches the network) and it was checked against [docs/dev/server-mode.md](../docs/dev/server-mode.md).
 - [ ] **Every command has its button** (§9): each new command has a ribbon, menu or palette place
       in the registry, and `every_command_has_a_button` passes.
 - [ ] **Assets and dependencies**: every new asset has an `ATTRIBUTION.md` row

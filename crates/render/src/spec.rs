@@ -18,11 +18,13 @@ use crate::canvas::{Anchor, Base, Canvas, Rgb, Text, corner_rect_path};
 use crate::chart_pack::{GRID_STYLES, dashes, styled_line};
 use crate::charts::{Bx, font};
 use crate::data::{Ctx, Dataset};
+use crate::identity::{self, Worn};
 use crate::inks::Ink;
 use crate::legends::{Key, LegendView, Place};
 use crate::look::clip_to;
 use crate::room;
 use crate::side_legend;
+use crate::zones::{self, Described, Drawing, Pass, Zones};
 
 /// The spec version this code reads.
 pub const SPEC_VERSION: u64 = 1;
@@ -1775,6 +1777,8 @@ pub enum Prim {
         stroke: String,
         width: f64,
         ink: Ink,
+        /// The dashes an identity draws an axis with: drawn, left out.
+        dash: Option<(f64, f64)>,
     },
     Path {
         points: Vec<(f64, f64)>,
@@ -1788,6 +1792,15 @@ pub enum Prim {
         fill: String,
         opacity: f64,
         ink: Ink,
+        /// What it is, and what an identity adds to it.
+        deco: Deco,
+    },
+    /// Shapes of many outlines each (what an odd number of them holds is filled), painted one over the
+    /// other and cut together at `clip` when it has outlines: the empty tiles of a map, its halo. It
+    /// stands for no value: high contrast draws outlines, and nothing of what is cut.
+    Bands {
+        bands: Vec<(String, Vec<Outline>)>,
+        clip: Vec<Outline>,
     },
     Circle {
         cx: f64,
@@ -1814,6 +1827,18 @@ pub enum Prim {
     },
 }
 
+/// A closed outline.
+pub type Outline = Vec<(f64, f64)>;
+
+/// Every point of a primitive's bands and of what cuts them.
+fn band_points<'a>(
+    bands: &'a mut [(String, Vec<Outline>)],
+    clip: &'a mut [Outline],
+) -> impl Iterator<Item = &'a mut (f64, f64)> {
+    let rings = bands.iter_mut().flat_map(|b| b.1.iter_mut());
+    rings.chain(clip.iter_mut()).flatten()
+}
+
 /// What a text element's settings add to a text primitive (docs/formats/spec-visual.md "Text");
 /// the default adds nothing. The golden form writes only what is set.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -1822,6 +1847,20 @@ pub struct TextFont {
     pub family: String,
     pub italic: bool,
     pub underline: bool,
+    /// The colour drawn around the letters, for a text over a map (empty: none).
+    pub halo: String,
+    /// Pixels between two letters besides the font's own, and its figures (`old`, `lining`; empty:
+    /// the font's own): a visual identity's (`crate::identity`).
+    pub spacing: f64,
+    pub figures: &'static str,
+    /// The colour of the plate that parts it from the pattern under it (empty: none).
+    pub plate: String,
+    /// It writes a value (no part of the golden form).
+    pub value: bool,
+    /// Its weight is the visual's own setting (no part of the golden form).
+    pub own: bool,
+    /// Its colour is the visual's own setting (no part of the golden form).
+    pub inked: bool,
 }
 
 /// What BIcraft's look adds to a rectangle or a circle (docs/formats/visual-look.md); the
@@ -1845,6 +1884,13 @@ pub struct Deco {
     pub role: &'static str,
     /// What the mark stands for in high contrast (no part of the golden form).
     pub ink: Ink,
+    /// What the shape is to a visual identity (`crate::identity`), whether its outline is the
+    /// visual's own setting, and whether it stands out (no part of the golden form).
+    pub mark: identity::Mark,
+    pub own: bool,
+    pub lit: bool,
+    /// What an identity adds.
+    pub worn: Option<Box<Worn>>,
 }
 
 impl Deco {
@@ -1853,6 +1899,9 @@ impl Deco {
         *self
             == Deco {
                 ink: self.ink,
+                mark: self.mark,
+                own: self.own,
+                lit: self.lit,
                 ..Deco::default()
             }
     }
@@ -1861,8 +1910,11 @@ impl Deco {
         let Some(m) = o.as_object_mut() else {
             return;
         };
-        if self.rx > 0.0 {
-            m.insert("rx".into(), json!(self.rx));
+        let slant = self.worn.as_ref().is_some_and(|w| w.slant > 0.0);
+        if self.rx > 0.0 || slant {
+            if self.rx > 0.0 {
+                m.insert("rx".into(), json!(self.rx));
+            }
             if !self.sq.is_empty() {
                 m.insert("sq".into(), json!(self.sq));
             }
@@ -1880,12 +1932,15 @@ impl Deco {
         if !self.role.is_empty() {
             m.insert("role".into(), json!(self.role));
         }
+        if let Some(w) = &self.worn {
+            w.add_to(m);
+        }
     }
 }
 
 impl Prim {
     /// The primitive moved by (`dx`, `dy`) (a small multiple into its place in the grid).
-    fn shifted(mut self, dx: f64, dy: f64) -> Prim {
+    pub(crate) fn shifted(mut self, dx: f64, dy: f64) -> Prim {
         let mv = |v: &mut f64, d: f64| *v = r2(*v + d);
         match &mut self {
             Prim::Rect { x, y, .. } | Prim::Text { x, y, .. } => {
@@ -1908,6 +1963,12 @@ impl Prim {
                     mv(y, dy);
                 }
             }
+            Prim::Bands { bands, clip } => {
+                for (x, y) in band_points(bands, clip) {
+                    mv(x, dx);
+                    mv(y, dy);
+                }
+            }
         }
         self
     }
@@ -1926,6 +1987,7 @@ impl Prim {
                     mv(x);
                 }
             }
+            Prim::Bands { bands, clip } => band_points(bands, clip).for_each(|p| mv(&mut p.0)),
         }
     }
 
@@ -1943,6 +2005,7 @@ impl Prim {
                     mv(y);
                 }
             }
+            Prim::Bands { bands, clip } => band_points(bands, clip).for_each(|p| mv(&mut p.1)),
         }
     }
 
@@ -1971,9 +2034,14 @@ impl Prim {
                 y2,
                 stroke,
                 width,
+                dash,
                 ..
             } => {
-                json!({"t": "line", "x1": x1, "y1": y1, "x2": x2, "y2": y2, "stroke": stroke, "width": width})
+                let mut o = json!({"t": "line", "x1": x1, "y1": y1, "x2": x2, "y2": y2, "stroke": stroke, "width": width});
+                if let Some((on, off)) = dash {
+                    o["dash"] = json!(format!("{on} {off}"));
+                }
+                o
             }
             Prim::Path {
                 points,
@@ -1987,9 +2055,20 @@ impl Prim {
                 points,
                 fill,
                 opacity,
+                deco,
                 ..
             } => {
-                json!({"t": "poly", "points": pts(points), "fill": fill, "opacity": opacity})
+                let mut o = json!({"t": "poly", "points": pts(points), "fill": fill, "opacity": opacity});
+                deco.add_to(&mut o);
+                o
+            }
+            Prim::Bands { bands, clip } => {
+                let rings = |l: &[Outline]| l.iter().map(|r| pts(r)).collect::<Vec<Value>>();
+                let bands: Vec<Value> = bands
+                    .iter()
+                    .map(|(fill, l)| json!({"fill": fill, "rings": rings(l)}))
+                    .collect();
+                json!({"t": "bands", "bands": bands, "clip": rings(clip)})
             }
             Prim::Circle {
                 cx,
@@ -2028,6 +2107,18 @@ impl Prim {
                     }
                     if font.underline {
                         m.insert("underline".into(), json!(true));
+                    }
+                    if !font.halo.is_empty() {
+                        m.insert("halo".into(), json!(font.halo));
+                    }
+                    if font.spacing != 0.0 {
+                        m.insert("spacing".into(), json!(font.spacing));
+                    }
+                    if !font.figures.is_empty() {
+                        m.insert("figures".into(), json!(font.figures));
+                    }
+                    if !font.plate.is_empty() {
+                        m.insert("plate".into(), json!(font.plate));
                     }
                 }
                 o
@@ -2361,6 +2452,7 @@ pub(crate) fn line(x1: f64, y1: f64, x2: f64, y2: f64, stroke: &str, width: f64)
         stroke: stroke.to_string(),
         width: r2(width),
         ink: Ink::Plain,
+        dash: None,
     }
 }
 
@@ -2393,7 +2485,7 @@ pub fn layout_themed(spec: &Spec, data: &SpecData, w: f64, h: f64, theme: &Value
 const MAX_SERIES_MARKS: usize = 64;
 
 /// A text element's drawing settings: the spec's `text` over the look's defaults.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TextSet {
     pub(crate) size: f64,
     pub(crate) family: String,
@@ -2401,6 +2493,8 @@ pub(crate) struct TextSet {
     pub(crate) bold: Option<bool>,
     pub(crate) italic: bool,
     pub(crate) underline: bool,
+    /// It writes the values.
+    pub(crate) value: bool,
 }
 
 /// The settings of text element `part` (`labels`, `x`, `y`, `xTitle`, `yTitle`, `legend`),
@@ -2415,6 +2509,7 @@ pub(crate) fn text_set(spec: &Spec, part: &str, size: f64, color: &str) -> TextS
         bold: get("bold").and_then(Value::as_bool),
         italic: get("italic").and_then(Value::as_bool) == Some(true),
         underline: get("underline").and_then(Value::as_bool) == Some(true),
+        value: part == "labels",
     }
 }
 
@@ -2422,6 +2517,8 @@ pub(crate) fn text_set(spec: &Spec, part: &str, size: f64, color: &str) -> TextS
 /// and underline when set.
 pub(crate) fn styled(mut p: Prim, t: &TextSet) -> Prim {
     if let Prim::Text { weight, font, .. } = &mut p {
+        font.value = t.value;
+        font.own = t.bold.is_some();
         match t.bold {
             Some(true) => *weight = 700,
             Some(false) => *weight = 400,
@@ -2444,7 +2541,7 @@ pub(crate) fn styled(mut p: Prim, t: &TextSet) -> Prim {
 /// (docs/formats/bicraft-visuals-format-gaps.md; `spec.ts` `TextOpts`): the font of
 /// [`TextSet`], whether the colour was set (else the layout keeps its own ink), the show switch
 /// (none: the visual's own default), and the display units and decimals (none: not set).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TextOpts {
     pub(crate) set: TextSet,
     pub(crate) inked: bool,
@@ -2487,6 +2584,7 @@ pub(crate) fn text_opts(text: &Value, part: &str, size: f64, color: &str) -> Tex
             bold: get("bold").and_then(Value::as_bool),
             italic: get("italic").and_then(Value::as_bool) == Some(true),
             underline: get("underline").and_then(Value::as_bool) == Some(true),
+            value: part == "labels",
         },
         show: get("show").and_then(Value::as_bool),
         units: get("units").and_then(Value::as_f64).filter(|u| UNITS.contains(u)),
@@ -2500,8 +2598,9 @@ pub(crate) fn text_opts(text: &Value, part: &str, size: f64, color: &str) -> Tex
 /// Text primitive `p` in the element's colour (when set) and font (`spec.ts` `dressed`).
 pub(crate) fn dressed(mut p: Prim, t: &TextOpts) -> Prim {
     if t.inked
-        && let Prim::Text { fill, .. } = &mut p
+        && let Prim::Text { fill, font, .. } = &mut p
     {
+        font.inked = true;
         fill.clone_from(&t.set.color);
     }
     styled(p, &t.set)
@@ -2786,19 +2885,74 @@ pub fn layout_scrolled(
     h: f64,
     theme: &Value,
 ) -> (Vec<Prim>, Vec<Hit>, Option<LegendView>) {
-    let ((prims, hits), view, _) = laid_out(given, data, w, h, theme);
+    let ((prims, hits), view, _, _) = laid_out(given, data, w, h, theme);
     (prims, hits, view)
 }
 
-/// [`layout_scrolled`], and how many small multiples have no room.
+/// [`layout_scrolled`] with where its zones stand, when one is set (`crate::zones`).
+pub fn layout_zones(
+    given: &Spec,
+    data: &SpecData,
+    w: f64,
+    h: f64,
+    theme: &Value,
+) -> (Vec<Prim>, Vec<Hit>, Option<LegendView>, Option<Zones>) {
+    let ((prims, hits), view, zones, _) = laid_out(given, data, w, h, theme);
+    (prims, hits, view, zones)
+}
+
+/// What a layout says besides its primitives and its points: the legend whose entries overflow its
+/// row, and for its zones (`crate::zones`) its legend and its plot area.
+#[derive(Debug, Clone, Default)]
+struct More {
+    view: Option<LegendView>,
+    key: Option<Described>,
+    chart: Option<[f64; 4]>,
+    zones: Option<Zones>,
+}
+
+/// A layout's result.
+#[derive(Debug, Clone, Default)]
+struct Laid {
+    prims: Vec<Prim>,
+    hits: Vec<Hit>,
+    more: More,
+}
+
+impl Drawing for Laid {
+    fn prims(&mut self) -> &mut Vec<Prim> {
+        &mut self.prims
+    }
+
+    fn plot(&self) -> Option<[f64; 4]> {
+        self.more.chart
+    }
+
+    fn take_key(&mut self) -> Option<Described> {
+        self.more.key.take()
+    }
+
+    fn move_rest(&mut self, dx: f64, dy: f64) {
+        for (x, y) in self.hits.iter_mut().filter_map(|h| h.at.as_mut()) {
+            *x = r2(*x + dx);
+            *y = r2(*y + dy);
+        }
+    }
+
+    fn put(&mut self, legend: Option<LegendView>, zones: Zones) {
+        self.more.view = legend;
+        self.more.zones = Some(zones);
+    }
+}
+
+/// [`layout_scrolled`] with where its zones stand, when one is set, and how many small multiples have no room.
 pub(crate) fn laid_out(
     given: &Spec,
     data: &SpecData,
     w: f64,
     h: f64,
     theme: &Value,
-) -> (Drawn, Option<LegendView>, usize) {
-    let mut view = None;
+) -> (Drawn, Option<LegendView>, Option<Zones>, usize) {
     let mut left = 0;
     // the rows not read are said on a line under the drawing
     let mut cuts = crate::cuts::Cuts::default();
@@ -2808,16 +2962,51 @@ pub(crate) fn laid_out(
     if data.rows() == 0 {
         cuts.nothing(false);
     }
-    let room = cuts.room(h);
-    let (mut prims, mut hits) = if data.facets.is_empty() {
-        layout_sorted(given, data, w, room, theme, &Panel::default(), &mut view)
-    } else {
-        layout_facets(given, data, (w, room), theme, false, &mut view, &mut left)
-    };
     let look = given.look(theme, data);
-    crate::readable::settle(&mut prims, &look, h);
+    let notice = zones::Notice::of(&look, w, h);
+    let room = cuts.room(h, notice.as_ref());
+    let direction = given.style.get("direction").and_then(Value::as_str);
+    let turned = crate::direction::turned(direction, &data.locale);
+    let mut run = |theme: &Value, w: f64, h: f64| {
+        let mut more = More::default();
+        let (prims, hits) = if data.facets.is_empty() {
+            layout_sorted(given, data, w, h, theme, &Panel::default(), &mut more)
+        } else {
+            layout_facets(given, data, (w, h), theme, false, &mut more, &mut left)
+        };
+        Laid { prims, hits, more }
+    };
+    let laid = if zones::inside(&look) {
+        let mut own = theme.clone();
+        zones::arrange(
+            &look,
+            turned,
+            data.legend_first,
+            (w, h),
+            room,
+            &mut |pass, w, h| {
+                pass.put(&mut own);
+                run(&own, w, h)
+            },
+        )
+    } else {
+        run(theme, w, room)
+    };
+    let Laid {
+        mut prims,
+        mut hits,
+        more: More {
+            mut view, mut zones, ..
+        },
+    } = laid;
+    if look.id.is_some() {
+        let drawn = hits.iter().filter_map(|h| Some((h.row, h.prim?)));
+        let rows = identity::rows_drawn(drawn, |r| (vec![cat_label(data, r)], None));
+        identity::stand_out(&mut prims, &look, rows);
+    }
+    crate::readable::settle(&mut prims, &look, w, h);
     if room < h {
-        cuts.say(&mut prims, &look, &data.lang, w, h);
+        cuts.say(&mut prims, &look, &data.lang, (w, h), notice.as_ref());
     }
     if blank(given, data, &hits) {
         cuts.nothing(false);
@@ -2827,10 +3016,10 @@ pub(crate) fn laid_out(
         prims.clear();
         hits.clear();
         view = None;
+        zones = None;
     }
     cuts.say_empty(&mut prims, &look, &data.lang, (w, h), data.rows());
-    let direction = given.style.get("direction").and_then(Value::as_str);
-    if crate::direction::turned(direction, &data.locale) {
+    if turned {
         crate::direction::mirror(&mut prims, w, &[]);
         for (x, _) in hits.iter_mut().filter_map(|h| h.at.as_mut()) {
             *x = r2(w - *x);
@@ -2838,8 +3027,11 @@ pub(crate) fn laid_out(
         if let Some(l) = &mut view {
             l.mirror(w);
         }
+        if let Some(z) = &mut zones {
+            z.mirror(w);
+        }
     }
-    ((prims, hits), view, left)
+    ((prims, hits), view, zones, left)
 }
 
 /// One chart (or panel) with its rows sorted.
@@ -2850,13 +3042,13 @@ fn layout_sorted(
     h: f64,
     theme: &Value,
     panel: &Panel,
-    view: &mut Option<LegendView>,
+    more: &mut More,
 ) -> (Vec<Prim>, Vec<Hit>) {
     let Some(sort) = given.x.sort.filter(|_| given.x.scale == ScaleKind::Band) else {
-        return layout_rows(given, data, w, h, theme, panel, view);
+        return layout_rows(given, data, w, h, theme, panel, more);
     };
     let order = sort_order(given, data, sort);
-    let (out, mut hits) = layout_rows(given, &reordered(data, &order), w, h, theme, panel, view);
+    let (out, mut hits) = layout_rows(given, &reordered(data, &order), w, h, theme, panel, more);
     for h in &mut hits {
         if let Some(r) = order.get(h.row) {
             h.row = *r;
@@ -3079,7 +3271,7 @@ fn with_side(
         spec.legend_side,
         crate::direction::turned(direction, &data.locale),
     );
-    let t = text_opts(&spec.text, "legend", look.name, look.text);
+    let t = text_opts(&spec.text, "legend", look.name, &look.text);
     let title = legend_title_of(spec, data);
     let wide = side_legend::width(
         look,
@@ -3104,7 +3296,7 @@ fn with_side(
         place,
         wide,
         title: &title,
-        ink: look.text,
+        ink: &look.text,
         key: key_of(items),
     };
     let pairs = items.iter().map(|(n, c, _)| (n.as_str(), c.as_str()));
@@ -3119,6 +3311,33 @@ fn with_side(
     }
     out.extend(inner.into_iter().map(|p| p.shifted(dx, 0.0)));
     Some((out, hits))
+}
+
+/// The legend of `items` for a layout run for it (`crate::zones`).
+fn described(
+    spec: &Spec,
+    data: &SpecData,
+    look: &crate::look::Look,
+    items: &[(String, String, Ink)],
+) -> Described {
+    let direction = spec.style.get("direction").and_then(Value::as_str);
+    let turned = crate::direction::turned(direction, &data.locale);
+    Described {
+        title: legend_title_of(spec, data),
+        items: items.to_vec(),
+        key: key_of(items),
+        text: text_opts(&spec.text, "legend", look.name, &look.text),
+        ink: look.text.to_string(),
+        place: if side_legend::aside(spec.legend_side) {
+            side_legend::placed(spec.legend_side, turned)
+        } else if spec.legend_below {
+            "Bottom"
+        } else {
+            "Top"
+        },
+        tails: Vec::new(),
+        round: false,
+    }
 }
 
 /// The room each of the legend's `items` gives its swatch: a line's when one is a line.
@@ -3147,7 +3366,7 @@ fn push_legend(
     let names: Vec<String> = items.iter().map(|(n, _, _)| n.clone()).collect();
     let before = out.len();
     let t = TextOpts {
-        inked: tl.color != look.text,
+        inked: tl.color != *look.text,
         set: tl.clone(),
         show: None,
         units: None,
@@ -3163,7 +3382,7 @@ fn push_legend(
         size: tl.size,
         key: key_of(items).reach(look),
     };
-    let row = crate::legends::row(&names, &|s| clip_to(s, 30), at, first, look.text);
+    let row = crate::legends::row(&names, &|s| clip_to(s, 30), at, first, &look.text);
     if row.entries.is_empty() && !title.is_empty() {
         // the title left no room for an entry: the entries alone
         out.truncate(before);
@@ -3192,7 +3411,7 @@ fn push_notice(out: &mut Vec<Prim>, look: &crate::look::Look, s: &str, pad: f64,
         pad + 6.0,
         clip_to(s, fit),
         look.tick,
-        look.text,
+        &look.text,
         "start",
         0.0,
     ));
@@ -3208,7 +3427,16 @@ type GridLine = ((f64, f64), (f64, f64));
 
 /// The gridlines `lines` of one of `count` panels, as the spec's `grid` draws them.
 fn push_grid(out: &mut Vec<Prim>, g: &GridLook, look: &crate::look::Look, lines: &[GridLine], count: usize) {
-    let ink = g.color.as_deref().unwrap_or(look.grid);
+    let ink = g.color.as_deref().unwrap_or(&look.grid);
+    let mut g = g.clone();
+    if look.id.is_some() && g.color.is_none() && g.width == 1.0 && g.style == "solid" {
+        // the spec says nothing of them: as the identity draws them
+        let (show, width, style) = identity::grid_of(look);
+        if !show {
+            return;
+        }
+        (g.width, g.style) = (width, style);
+    }
     let (on, off) = if g.style == "dashed" {
         (4.0 * g.width, 3.0 * g.width)
     } else {
@@ -3233,7 +3461,7 @@ fn layout_rows(
     h: f64,
     theme: &Value,
     panel: &Panel,
-    view: &mut Option<LegendView>,
+    more: &mut More,
 ) -> (Vec<Prim>, Vec<Hit>) {
     let mut out = Vec::new();
     let mut hits = Vec::new();
@@ -3248,13 +3476,13 @@ fn layout_rows(
         look.palette.clone()
     };
     let (mut spec, hidden) = resolve(given, data, &pal);
-    let legend_at = give_way(&mut spec, panel, w, h);
+    let legend_at = give_way(&mut spec, panel, w, h) && look.pass != Pass::Chart;
     let spec = &spec;
-    let tx = text_set(spec, "x", tick, look.text);
-    let ty = text_set(spec, "y", tick, look.text);
-    let txt = text_set(spec, "xTitle", size, look.text);
-    let tyt = text_set(spec, "yTitle", size, look.text);
-    let tl = text_set(spec, "legend", size, look.text);
+    let tx = text_set(spec, "x", tick, &look.text);
+    let ty = text_set(spec, "y", tick, &look.text);
+    let txt = text_set(spec, "xTitle", size, &look.text);
+    let tyt = text_set(spec, "yTitle", size, &look.text);
+    let tl = text_set(spec, "legend", size, &look.text);
     let n = data.rows();
     let pad = spec.padding;
     // the legend (none in a small multiple: the grid has it)
@@ -3264,13 +3492,16 @@ fn layout_rows(
         legend_items(spec, data, &pal)
     };
     let mut legend = legend_at && spec.legend.unwrap_or(true) && !items.is_empty();
+    if legend && look.pass == Pass::Key {
+        more.key = Some(described(spec, data, &look, &items));
+    }
     if legend {
         let beside = Panel {
             beside: true,
             ..panel.clone()
         };
         let drawn = with_side(spec, data, &look, &items, (w, h), true, &mut |room| {
-            layout_rows(given, data, room, h, theme, &beside, &mut None)
+            layout_rows(given, data, room, h, theme, &beside, &mut More::default())
         });
         if let Some(drawn) = drawn {
             return drawn;
@@ -3348,6 +3579,9 @@ fn layout_rows(
     }
     if !panel.beside {
         look.push_card(&mut out, w, h);
+    }
+    if panel.title.is_none() {
+        more.chart = Some([left, top, right - left, bottom - top]);
     }
     if let Some(c) = &spec.plot_area.color {
         let opacity = r2(1.0 - spec.plot_area.transparency / 100.0);
@@ -3581,7 +3815,7 @@ fn layout_rows(
         }
     }
     if spec.x.axis {
-        let ink = spec.axis_color.as_deref().unwrap_or(f.look.axis);
+        let ink = spec.axis_color.as_deref().unwrap_or(&f.look.axis);
         out.push(line(left, bottom, right, bottom, ink, 1.0));
         let ly = bottom + 9.0 + (tx.size - tick) / 2.0;
         match &f.x {
@@ -3680,7 +3914,7 @@ fn layout_rows(
                 pad + 7.0,
                 clip_to(s, fit),
                 size,
-                f.look.text,
+                &f.look.text,
                 "middle",
                 0.0,
             ));
@@ -3694,7 +3928,7 @@ fn layout_rows(
         } else {
             head
         };
-        *view = push_legend(
+        more.view = push_legend(
             &mut out,
             &f.look,
             &legend_title_of(spec, data),
@@ -3766,7 +4000,7 @@ fn layout_facets(
     (w, h): (f64, f64),
     theme: &Value,
     beside: bool,
-    view: &mut Option<LegendView>,
+    more: &mut More,
     left: &mut usize,
 ) -> (Vec<Prim>, Vec<Hit>) {
     let mut out = Vec::new();
@@ -3802,7 +4036,7 @@ fn layout_facets(
         look.palette.clone()
     };
     let (spec, hidden) = resolve(given, data, &pal);
-    let tl = text_set(&spec, "legend", size, look.text);
+    let tl = text_set(&spec, "legend", size, &look.text);
     let pad = spec.padding;
     // the categories every panel shares: each once, in the data's order, sorted by their totals
     let mut union: Vec<Cat> = Vec::new();
@@ -3893,10 +4127,13 @@ fn layout_facets(
     } else {
         legend_items(&spec, &subset(data, union.clone(), &none), &pal)
     };
-    let mut legend = spec.legend.unwrap_or(true) && !items.is_empty();
+    let mut legend = spec.legend.unwrap_or(true) && !items.is_empty() && look.pass != Pass::Chart;
+    if legend && look.pass == Pass::Key {
+        more.key = Some(described(&spec, data, &look, &items));
+    }
     if legend {
         let drawn = with_side(&spec, data, &look, &items, (w, h), false, &mut |room| {
-            layout_facets(given, data, (room, h), theme, true, &mut None, left)
+            layout_facets(given, data, (room, h), theme, true, &mut More::default(), left)
         });
         if let Some(drawn) = drawn {
             return drawn;
@@ -3940,7 +4177,7 @@ fn layout_facets(
         (1..=shown).rev().find(|count| {
             let (_, _, cw, ch) = grid(*count, notice, legend);
             panels.first().is_none_or(|(d, _)| {
-                let (prims, _) = layout_sorted(&pspec, d, cw, ch, theme, &panel(0), &mut None);
+                let (prims, _) = layout_sorted(&pspec, d, cw, ch, theme, &panel(0), &mut More::default());
                 !prims.is_empty()
             })
         })
@@ -3978,7 +4215,7 @@ fn layout_facets(
     for (p, (d, map)) in panels.iter().enumerate() {
         let px = half + cw * (p % cols) as f64;
         let py = gy + ch * (p / cols) as f64;
-        let (prims, phits) = layout_sorted(&pspec, d, cw, ch, theme, &panel(p), &mut None);
+        let (prims, phits) = layout_sorted(&pspec, d, cw, ch, theme, &panel(p), &mut More::default());
         let base = out.len();
         for hit in phits {
             if let Some(Some(row)) = map.get(hit.row) {
@@ -4001,7 +4238,7 @@ fn layout_facets(
         } else {
             head
         };
-        *view = push_legend(
+        more.view = push_legend(
             &mut out,
             &look,
             &legend_title_of(&spec, data),
@@ -4091,6 +4328,10 @@ fn stacked_area(f: &Frame<'_>, m: &Mark, mi: usize, r: &[(f64, f64, usize)], c: 
                     fill: c.to_string(),
                     opacity: m.opacity,
                     ink: ink_of(m, mi),
+                    deco: Deco {
+                        mark: identity::Mark::Area,
+                        ..Deco::default()
+                    },
                 });
                 piece.clear();
             }
@@ -4130,6 +4371,7 @@ fn bordered(f: &Frame<'_>, mut p: Prim) -> Prim {
     {
         deco.stroke = o.color.clone().unwrap_or_else(|| f.look.label.to_string());
         deco.sw = r2(o.width);
+        deco.own = true;
     }
     p
 }
@@ -4178,8 +4420,9 @@ fn mark(
                 let t = f.look.value_label(&mut drawn, x, y, s, side, gap, tl.size);
                 let mut at = [0.0; 4];
                 if let Some(p) = drawn.get_mut(t) {
-                    if let Prim::Text { fill, x, y, .. } = p {
+                    if let Prim::Text { fill, x, y, font, .. } = p {
                         if !tl.color.is_empty() {
+                            font.inked = true;
                             fill.clone_from(&tl.color);
                         } else if let Some(ink) = ink.filter(|_| !f.look.pills) {
                             *fill = ink;
@@ -4350,6 +4593,10 @@ fn mark(
                         fill: c.clone(),
                         opacity: m.opacity,
                         ink: Ink::Veil(mi),
+                        deco: Deco {
+                            mark: identity::Mark::Area,
+                            ..Deco::default()
+                        },
                     });
                 }
                 for (x, y, i) in r {
@@ -4470,6 +4717,15 @@ pub(crate) fn theme_value(v: &Value, ctx: &Ctx<'_>) -> Value {
     if crate::data::get(v, "earlier_look").as_bool() == Some(true) {
         theme["earlier"] = json!(true);
     }
+    if let Some(id) = identity::of_visual(v) {
+        theme["identity"] = id;
+    }
+    if let Some(a) = ctx.area.get() {
+        theme["area"] = json!(a);
+    }
+    if ctx.probe.get() && !theme["identity"]["chartZone"].is_object() {
+        theme["identity"]["chartZone"] = json!({"margin": 0});
+    }
     theme
 }
 
@@ -4496,7 +4752,21 @@ fn decorated(
     opacity: f32,
     alpha: f32,
     deco: &Deco,
+    assets: Option<&dyn crate::Assets>,
 ) {
+    let worn = deco.worn.as_deref();
+    if let Some(c) = worn.and_then(|w| w.cast.as_ref())
+        && let Some(ink) = Rgb::parse(&c.color)
+    {
+        let (dx, dy, blur) = (c.x as f32, c.y as f32, c.blur as f32);
+        let steps = if blur > 0.0 { 8 } else { 1 };
+        for k in 1..=steps {
+            let grow = if blur > 0.0 { blur * k as f32 / 8.0 } else { 0.0 };
+            if let Some(p) = shape(dx, dy, grow) {
+                cv.fill_path(&p, ink, c.opacity as f32 / steps as f32 * alpha);
+            }
+        }
+    }
     let s = (deco.shadow as f32).clamp(0.0, 24.0);
     if s > 0.0 && !crate::canvas::high_contrast_on() {
         for k in 1..=3 {
@@ -4510,15 +4780,38 @@ fn decorated(
         return;
     };
     let base = rgb(fill);
-    match Rgb::parse(&deco.grad) {
-        Some(t) => cv.fill_gradient(&p, t, base, top, bottom, opacity),
-        None => cv.fill_path(&p, base, opacity),
+    let across = worn.is_some_and(|w| w.turned);
+    if let Some(pic) = worn.and_then(|w| w.pic.as_ref()) {
+        crate::pictures::draw(cv, &p, pic, base, opacity, assets);
+    }
+    match (worn.and_then(|w| w.pat.as_ref()), Rgb::parse(&deco.grad)) {
+        _ if worn.is_some_and(|w| w.pic.is_some()) => {}
+        (Some(t), _) => crate::inks::pattern(cv, &p, t, opacity),
+        (None, Some(t)) if across => {
+            let b = p.bounds();
+            cv.fill_gradient_between(&p, (t, base), (b.left(), 0.0), (b.right(), 0.0), opacity);
+        }
+        (None, Some(t)) => cv.fill_gradient(&p, t, base, top, bottom, opacity),
+        (None, None) => cv.fill_path(&p, base, opacity),
     }
     if let Some(c) = Rgb::parse(&deco.stroke)
         && deco.sw > 0.0
     {
         cv.stroke(&p, c, alpha, deco.sw as f32, None);
     }
+}
+
+/// A bar whose free end leans by `s` pixels, all of them before the value: its furthest point is at
+/// the value (paint.ts `slantPath`).
+fn slant_path(x: f32, y: f32, w: f32, h: f32, s: f32, sq: &str) -> Option<tiny_skia::Path> {
+    let (r, b) = (x + w, y + h);
+    let pts = match sq {
+        "b" => [(x, y + s), (r, y), (r, b), (x, b)],
+        "t" => [(x, y), (r, y), (r, b), (x, b - s)],
+        "l" => [(x, y), (r, y), (r - s, b), (x, b)],
+        _ => [(x, y), (r, y), (r, b), (x + s, b)],
+    };
+    crate::canvas::poly(&pts, true)
 }
 
 /// `c` faded towards white to opacity `a`.
@@ -4564,7 +4857,12 @@ pub(crate) fn draw_with(cv: &mut Canvas, prims: &[Prim], ctx: &Ctx<'_>, alpha: &
                 if deco.plain() {
                     cv.rect(x, y, w, h, rgb(fill), (*opacity * a) as f32);
                 } else {
+                    let slant = deco.worn.as_ref().map_or(0.0, |w| w.slant as f32);
                     let shape = |dx: f32, dy: f32, grow: f32| {
+                        if slant > 0.0 {
+                            let (x, y) = (x - grow + dx, y - grow + dy);
+                            return slant_path(x, y, w + 2.0 * grow, h + 2.0 * grow, slant, deco.sq);
+                        }
                         corner_rect_path(
                             x - grow + dx,
                             y - grow + dy,
@@ -4574,7 +4872,8 @@ pub(crate) fn draw_with(cv: &mut Canvas, prims: &[Prim], ctx: &Ctx<'_>, alpha: &
                             deco.sq,
                         )
                     };
-                    decorated(cv, &shape, y, y + h, fill, (*opacity * a) as f32, a as f32, deco);
+                    let alpha = (*opacity * a) as f32;
+                    decorated(cv, &shape, y, y + h, fill, alpha, a as f32, deco, ctx.assets);
                 }
             }
             Prim::Line {
@@ -4584,18 +4883,24 @@ pub(crate) fn draw_with(cv: &mut Canvas, prims: &[Prim], ctx: &Ctx<'_>, alpha: &
                 y2,
                 stroke,
                 width,
+                dash,
                 ..
-            } => cv.line_a(
-                *x1 as f32,
-                *y1 as f32,
-                *x2 as f32,
-                *y2 as f32,
-                rgb(stroke),
-                a as f32,
-                *width as f32,
-                None,
-                false,
-            ),
+            } => {
+                // (an identity may draw no axis)
+                if *width > 0.0 {
+                    cv.line_a(
+                        *x1 as f32,
+                        *y1 as f32,
+                        *x2 as f32,
+                        *y2 as f32,
+                        rgb(stroke),
+                        a as f32,
+                        *width as f32,
+                        dash.map(|(on, off)| (on as f32, off as f32)),
+                        false,
+                    );
+                }
+            }
             Prim::Path {
                 points,
                 stroke,
@@ -4608,8 +4913,48 @@ pub(crate) fn draw_with(cv: &mut Canvas, prims: &[Prim], ctx: &Ctx<'_>, alpha: &
                 points,
                 fill,
                 opacity,
+                deco,
                 ..
-            } => cv.polygon(&pt(points), rgb(fill), (*opacity * a) as f32),
+            } => {
+                if deco.plain() {
+                    cv.polygon(&pt(points), rgb(fill), (*opacity * a) as f32);
+                } else if let Some(b) = crate::canvas::poly(&pt(points), true).map(|p| p.bounds()) {
+                    let shape = |dx: f32, dy: f32, _: f32| {
+                        let moved: Vec<(f32, f32)> = points
+                            .iter()
+                            .map(|(x, y)| (*x as f32 + dx, *y as f32 + dy))
+                            .collect();
+                        crate::canvas::poly(&moved, true)
+                    };
+                    decorated(
+                        cv,
+                        &shape,
+                        b.top(),
+                        b.bottom(),
+                        fill,
+                        (*opacity * a) as f32,
+                        a as f32,
+                        deco,
+                        ctx.assets,
+                    );
+                }
+            }
+            Prim::Bands { bands, clip } => {
+                if hc {
+                    let l = bands.iter().flat_map(|b| &b.1).filter(|_| clip.is_empty());
+                    for p in l.filter_map(|r| crate::canvas::poly(&pt(r), true)) {
+                        cv.stroke_plain(&p, Rgb(0, 0, 0), a as f32, 0.5, None);
+                    }
+                    continue;
+                }
+                let of = |l: &[Outline]| crate::canvas::rings_path(l.iter().map(|r| pt(r)));
+                let bands: Vec<(Rgb, tiny_skia::Path)> =
+                    bands.iter().filter_map(|(c, l)| Some((rgb(c), of(l)?))).collect();
+                match of(clip) {
+                    None if !clip.is_empty() => {}
+                    clip => cv.bands(bands, clip, a as f32),
+                }
+            }
             Prim::Circle {
                 cx,
                 cy,
@@ -4640,6 +4985,7 @@ pub(crate) fn draw_with(cv: &mut Canvas, prims: &[Prim], ctx: &Ctx<'_>, alpha: &
                         (*opacity * a) as f32,
                         a as f32,
                         deco,
+                        ctx.assets,
                     );
                 }
             }
@@ -4669,6 +5015,23 @@ pub(crate) fn draw_with(cv: &mut Canvas, prims: &[Prim], ctx: &Ctx<'_>, alpha: &
                     let (left, top) = (left as f32, (y - size / 2.0 - 1.0) as f32);
                     cv.rect(left, top, wide as f32, (*size + 2.0) as f32, Rgb::WHITE, 1.0);
                 }
+                if !tf.plate.is_empty() && !hc && !text.is_empty() {
+                    let wide = est(text, *size) + 6.0;
+                    let left = match *anchor {
+                        "middle" => x - wide / 2.0,
+                        "end" => x - wide + 3.0,
+                        _ => x - 3.0,
+                    };
+                    let (left, top) = (left as f32, (y - size / 2.0 - 2.0) as f32);
+                    let (wide, high) = (wide as f32, (*size + 4.0) as f32);
+                    if *rotate == 0.0 {
+                        cv.round_rect(left, top, wide, high, 3.0, Some((rgb(&tf.plate), a as f32)), None);
+                    } else if let Some(p) = crate::canvas::round_rect_path(left, top, wide, high, 3.0) {
+                        let about =
+                            tiny_skia::Transform::from_rotate_at(*rotate as f32, *x as f32, *y as f32);
+                        cv.fill_path_tf(&p, rgb(&tf.plate), a as f32, about);
+                    }
+                }
                 let a = match *anchor {
                     "middle" => Anchor::Middle,
                     "end" => Anchor::End,
@@ -4686,10 +5049,13 @@ pub(crate) fn draw_with(cv: &mut Canvas, prims: &[Prim], ctx: &Ctx<'_>, alpha: &
                             },
                             *weight,
                         )
-                        .italic(tf.italic),
+                        .italic(tf.italic)
+                        .spaced(tf.spacing as f32)
+                        .figures(tf.figures),
                         faded(rgb(fill), alpha(i).clamp(0.0, 1.0)),
                     )
                     .underline(tf.underline)
+                    .halo((!tf.halo.is_empty()).then(|| rgb(&tf.halo)))
                     .anchor(a)
                     .base(Base::Central)
                     .rotate(*rotate as f32),
@@ -4721,7 +5087,7 @@ pub(crate) fn spec_body(
     };
     data.locale.clone_from(&ctx.locale);
     data.legend_first = ctx.scrolled_legend();
-    let ((mut prims, hits), legend, left) =
+    let ((mut prims, hits), legend, zones, left) =
         laid_out(&spec, &data, f64::from(b.w), f64::from(b.h), &theme_value(v, ctx));
     crate::legends::push_bar(&mut prims, legend.as_ref(), ctx);
     // one target per data row: its marks, its line points and its labels (those the layout fades
@@ -4747,6 +5113,7 @@ pub(crate) fn spec_body(
     let ids = crate::own_hits::id_cols(ds, &["category", "facet"]);
     crate::own_hits::draw(cv, &prims, &targets, v, ds, &ids, ctx);
     crate::legends::regions(cv, legend.as_ref(), ctx);
+    cv.zones = zones;
     let mut cuts = cuts_of(&spec, &data, left);
     if blank(&spec, &data, &hits) {
         cuts.nothing(false);

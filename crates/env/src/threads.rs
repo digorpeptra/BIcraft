@@ -4,7 +4,7 @@
 //!
 //! Dropping a [`JoinHandle`] detaches its thread (`pthread_detach`). In the GNU C library before 2.43 that
 //! call may read the thread's record after the thread ended and its stack was unmapped, a segmentation
-//! fault (<https://sourceware.org/bugzilla/show_bug.cgi?id=19951>, docs/architecture.md).
+//! fault (<https://sourceware.org/bugzilla/show_bug.cgi?id=19951>, docs/dev/architecture.md).
 //! The threads started here end after their handle was dropped, so the two never meet; a handle kept is to
 //! be joined, also once its thread is finished ([`join_ended`]).
 

@@ -5,7 +5,7 @@
 //! `xtask wsl` mechanism runs `cargo xtask dist --only linux` there). On Linux it builds the Linux
 //! archive only, on macOS the macOS archive of the Mac's own architecture (Apple's SDK builds
 //! macOS binaries on a Mac only: release.yml runs it on GitHub's macOS runners). Nothing is
-//! uploaded. See docs/releasing.md.
+//! uploaded. See docs/dev/releasing.md.
 
 pub(crate) mod appimage;
 mod archive;
@@ -31,7 +31,7 @@ usage: cargo xtask dist [--out DIR] [--only windows|linux|macos] [--no-build] [-
   --any-glibc    Linux: accept programs that need a newer glibc than the documented one (a build
                  for this machine on a recent distribution; the archive's README says which)
   --webui DIR    the browser app bundle to embed (default: built by `cargo xtask webui`;
-                 docs/webui.md). Release binaries always embed it: a binary without it fails.
+                 docs/dev/webui.md). Release binaries always embed it: a binary without it fails.
 ";
 
 /// The target triples of the release archives (release.yml's build matrix), for
@@ -97,11 +97,11 @@ impl Target {
             Target::Linux | Target::MacArm64 | Target::MacX64 => "share/doc/bicraft/",
         }
     }
-    /// The MCP reference in the archive.
-    fn mcp_doc(self) -> String {
+    /// Where a page of `docs/agents/` goes in the archive.
+    fn agent_doc(self, page: &str) -> String {
         match self {
-            Target::Windows => "docs/mcp.md".to_owned(),
-            Target::Linux | Target::MacArm64 | Target::MacX64 => format!("{}mcp.md", self.doc_dir()),
+            Target::Windows => format!("docs/{page}"),
+            Target::Linux | Target::MacArm64 | Target::MacX64 => format!("{}{page}", self.doc_dir()),
         }
     }
     /// The folder of BIcraft's `.pbiviz` visuals in the archive.
@@ -212,7 +212,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
         .map(PathBuf::from)
         .ok_or("cargo metadata: no target_directory")?;
 
-    // the browser app (docs/webui.md): built once, embedded in every release binary
+    // the browser app (docs/dev/webui.md): built once, embedded in every release binary
     if opts.build && opts.webui.is_none() {
         let opt = super::webui::named_wasm_opt().is_some();
         opts.webui = Some(super::webui::bundle(Some(target_dir.join("webui-dist")), opt)?);
@@ -271,7 +271,7 @@ fn in_wsl(opts: &Opts, out: &Path) -> Result<(), String> {
     let repo = super::wsl::to_wsl_path(&super::root().to_string_lossy())?;
     let out = super::wsl::to_wsl_path(&out.to_string_lossy())?;
     // WSL's Ubuntu is often newer than the release's: this archive is for local use
-    // (docs/releasing.md), its README says the glibc it needs
+    // (docs/dev/releasing.md), its README says the glibc it needs
     let mut args = vec!["dist".to_owned(), "--only".into(), "linux".into()];
     args.push("--any-glibc".into());
     args.extend(["--out".to_owned(), out]);
@@ -316,13 +316,13 @@ fn build_args(t: Target, program: &'static str) -> [&'static str; 12] {
 
 /// Builds one of the two programs. They are built one after the other: the last step of each, the
 /// optimization of the whole program at once, holds gigabytes, and both at the same time do not
-/// fit in 16 GB, what a runner of the release workflow has (docs/releasing.md, "Building a release").
+/// fit in 16 GB, what a runner of the release workflow has (docs/dev/releasing.md, "Building a release").
 fn build_program(t: Target, opts: &Opts, program: &'static str) -> Result<(), String> {
     let args = build_args(t, program);
     let mut c = super::cargo();
     c.args(args);
     if let Some(w) = &opts.webui {
-        // the browser app is part of every release binary (docs/webui.md)
+        // the browser app is part of every release binary (docs/dev/webui.md)
         c.env("BICRAFT_WEBUI_DIR", w);
     }
     c.env("BICRAFT_REQUIRE_WEBUI", "1");
@@ -364,7 +364,7 @@ fn package(t: Target, opts: &Opts, out: &Path, version: &str, target_dir: &Path)
     let version_line = version_of(&cli_path)?;
     if !super::webui::binary_embeds(&cli_path)? {
         return Err(format!(
-            "dist: {} has no browser app (build it with BICRAFT_WEBUI_DIR, docs/webui.md)",
+            "dist: {} has no browser app (build it with BICRAFT_WEBUI_DIR, docs/dev/webui.md)",
             cli_path.display()
         ));
     }
@@ -479,7 +479,14 @@ fn package(t: Target, opts: &Opts, out: &Path, version: &str, target_dir: &Path)
     for (src, dest) in BUNDLED_LICENSES {
         entries.push(file(&format!("{doc}{dest}"), read(src)?, false));
     }
-    entries.push(file(&t.mcp_doc(), read("docs/mcp.md")?, false));
+    // what an agent without the internet needs: how to work, and each command's parameters beside
+    for page in ["mcp.md", "commands.md"] {
+        entries.push(file(
+            &t.agent_doc(page),
+            read(&format!("docs/agents/{page}"))?,
+            false,
+        ));
+    }
     let (visuals, packages) = visual_entries(&cli_path, out, t)?;
     entries.extend(visuals);
 
@@ -503,7 +510,7 @@ fn package(t: Target, opts: &Opts, out: &Path, version: &str, target_dir: &Path)
             .collect::<Result<Vec<_>, String>>()?;
         visuals::write(out, &visuals::downloads(packages, licences)?)?;
     }
-    // the same files as an AppImage, next to the archive (docs/desktop.md)
+    // the same files as an AppImage, next to the archive (docs/dev/desktop.md)
     let appimage = match t {
         Target::Linux => Some(appimage::write(
             &entries,
@@ -666,7 +673,7 @@ fn visuals_readme(rows: &[(String, String, String)]) -> String {
          Their TypeScript sources are in the BIcraft repository, under bicraft's license (MIT OR \
          Apache-2.0, at your option): `crates/engine/src/spec_visual/` (the Spec visual), \
          `crates/engine/src/bvis/` (histogram, bullet chart, box plot, dumbbell), \
-         `crates/engine/src/chart_pack/` (organization chart, Venn, Marimekko, calendar heatmap, Sankey, Scatter+, Line / Area+, Waterfall+, Gauge / KPI+), \
+         `crates/engine/src/chart_pack/` (organization chart, Venn, Marimekko, calendar heatmap, Sankey, Scatter+, Line / Area+, Waterfall+, Gauge / KPI+, Map, Ring), \
          `crates/engine/src/table_pack/` (card, list slicer, matrix) and \
          the runtime they share, `crates/engine/src/visual_runtime/`. bicraft compiles them itself \
          (`bicraft-cli visual export NAME` writes one again).\n"
@@ -769,7 +776,7 @@ pub(crate) const BUNDLED_LICENSES: &[(&str, &str)] = &[
     ),
 ];
 
-/// The oldest glibc the Linux release runs on, as documented (docs/desktop.md, "What each
+/// The oldest glibc the Linux release runs on, as documented (docs/dev/desktop.md, "What each
 /// distribution needs"): that of Ubuntu 22.04, which release.yml builds on.
 const GLIBC: (u32, u32) = (2, 35);
 
@@ -778,7 +785,7 @@ fn glibc_within(floor: Option<(u32, u32)>) -> Result<(), String> {
     match floor {
         Some((maj, min)) if (maj, min) > GLIBC => Err(format!(
             "dist: the programs need glibc {maj}.{min}, newer than the documented {}.{}: build on Ubuntu \
-             22.04 as the release does, or pass --any-glibc for an archive of your own (docs/releasing.md)",
+             22.04 as the release does, or pass --any-glibc for an archive of your own (docs/dev/releasing.md)",
             GLIBC.0, GLIBC.1
         )),
         _ => Ok(()),
@@ -894,7 +901,7 @@ fn readme(t: Target, version: &str, version_line: &str, requires: &str) -> Strin
              `bicraft.exe --register` adds a Start menu entry and Open with, for your user only |\n\
              | `bicraft-cli.exe` | the command-line tool and the MCP server for agents |\n\
              | `install.ps1` | copies both programs to a user folder (see below) |\n\
-             | `docs/mcp.md` | MCP tools reference and client configuration |\n\
+             | `docs/mcp.md`, `docs/commands.md` | the MCP server for agents, and the parameters of every command |\n\
              | `visuals/` | BIcraft's Power BI visuals as `.pbiviz` files, for Desktop's Import a visual from a file (their TypeScript sources are in the BIcraft repository: `visuals/README.md`) |\n\
              | `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE` | bicraft's license (MIT OR Apache-2.0, at your option) and required notices |\n\
              | `THIRD_PARTY_NOTICES.md`, `licenses/` | data bundled in the binaries (XPress9 port, fonts, JSON schemas, best-practice rules, CLDR) and their licenses |\n\
@@ -917,7 +924,7 @@ fn readme(t: Target, version: &str, version_line: &str, requires: &str) -> Strin
              | `bin/bicraft-cli` | the command-line tool and the MCP server for agents |\n\
              | `install.sh` | installs everything below under a prefix (see below) |\n\
              | `share/applications/`, `share/icons/hicolor/`, `share/mime/packages/`, `share/metainfo/` | the menu entry, the icons, the file types (.pbix, .pbit, .pbip) and the AppStream metadata of the desktop app |\n\
-             | `share/doc/bicraft/` | this README, `mcp.md` (MCP tools reference and client configuration), bicraft's license (`LICENSE-MIT`, `LICENSE-APACHE`, MIT OR Apache-2.0 at your option), `NOTICE`, `THIRD_PARTY_NOTICES.md` and `licenses/` (data bundled in the binaries and their licenses), `THIRD_PARTY_CRATES.md` (the Rust crates compiled in, with their license texts) |\n\
+             | `share/doc/bicraft/` | this README, `mcp.md` and `commands.md` (the MCP server for agents, and the parameters of every command), bicraft's license (`LICENSE-MIT`, `LICENSE-APACHE`, MIT OR Apache-2.0 at your option), `NOTICE`, `THIRD_PARTY_NOTICES.md` and `licenses/` (data bundled in the binaries and their licenses), `THIRD_PARTY_CRATES.md` (the Rust crates compiled in, with their license texts) |\n\
              | `share/bicraft/visuals/` | BIcraft's Power BI visuals as `.pbiviz` files, for Desktop's Import a visual from a file (their TypeScript sources are in the BIcraft repository: `share/bicraft/visuals/README.md`) |\n",
             "The programs run from the extracted folder (`bin/bicraft`, `bin/bicraft-cli`); installing \
              copies `bin/` and `share/` under a prefix, so the app gets its menu entry, icon and file \
@@ -939,7 +946,7 @@ fn readme(t: Target, version: &str, version_line: &str, requires: &str) -> Strin
              | `bin/bicraft` | the desktop app: a native report reader and editor, started from a terminal (`bicraft Sales.pbix`) |\n\
              | `bin/bicraft-cli` | the command-line tool and the MCP server for agents |\n\
              | `install.sh` | copies `bin/` and `share/` under a prefix (see below) |\n\
-             | `share/doc/bicraft/` | this README, `mcp.md` (MCP tools reference and client configuration), bicraft's license (`LICENSE-MIT`, `LICENSE-APACHE`, MIT OR Apache-2.0 at your option), `NOTICE`, `THIRD_PARTY_NOTICES.md` and `licenses/` (data bundled in the binaries and their licenses), `THIRD_PARTY_CRATES.md` (the Rust crates compiled in, with their license texts) |\n\
+             | `share/doc/bicraft/` | this README, `mcp.md` and `commands.md` (the MCP server for agents, and the parameters of every command), bicraft's license (`LICENSE-MIT`, `LICENSE-APACHE`, MIT OR Apache-2.0 at your option), `NOTICE`, `THIRD_PARTY_NOTICES.md` and `licenses/` (data bundled in the binaries and their licenses), `THIRD_PARTY_CRATES.md` (the Rust crates compiled in, with their license texts) |\n\
              | `share/bicraft/visuals/` | BIcraft's Power BI visuals as `.pbiviz` files, for Desktop's Import a visual from a file (their TypeScript sources are in the BIcraft repository: `share/bicraft/visuals/README.md`) |\n",
             "The programs are not signed with an Apple Developer ID nor notarized, so macOS \
              (Gatekeeper) refuses their first run when the archive came from a browser. Allow them \
@@ -1191,7 +1198,7 @@ Icon={APP_ID}
         assert!(glibc_within(floor(&format!("{maj}.4"))).is_ok());
         let e = glibc_within(floor(&format!("{maj}.{}", min + 1))).unwrap_err();
         assert!(e.contains(&format!("{maj}.{}", min + 1)), "{e}");
-        for doc in ["docs/desktop.md", "docs/releasing.md"] {
+        for doc in ["docs/desktop.md", "docs/dev/releasing.md"] {
             let text = std::fs::read_to_string(crate::root().join(doc)).unwrap();
             assert!(text.contains(&format!("glibc {maj}.{min} or later")), "{doc}");
         }
@@ -1209,7 +1216,8 @@ Icon={APP_ID}
             "LICENSE-APACHE",
             "NOTICE",
             "THIRD_PARTY_NOTICES.md",
-            "docs/mcp.md",
+            "docs/agents/mcp.md",
+            "docs/agents/commands.md",
         ] {
             assert!(root.join(f).is_file(), "{f}");
         }

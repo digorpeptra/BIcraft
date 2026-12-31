@@ -18,6 +18,7 @@ The shop, its products and its figures are invented.
 | [Understand and correct a measure](measures.md) | read a mistake, see what a measure is made of, try it alone |
 | [Start from a template](template.md) | open a finished report and make it yours |
 | [Use your company's colours](theme.md) | write a theme once and give it to other reports |
+| [Do it once, play it again](../macros.md) | record what you do as a macro and play it on another report |
 | [Lay out a page for a phone](phone.md) | give a page a second, narrow layout |
 | [Share a report on a server](share.md) | let other people read a report from a server |
 | [Refresh a report on a schedule](scheduled-refresh.md) | have the data read again every morning |

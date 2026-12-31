@@ -139,7 +139,11 @@ pub(crate) struct Merged {
 
 /// The tabs of the file as `fresh` read it, or the session's where they are not saved and the file's did
 /// not change (`file.take_changes`); `Err` when both changed.
-pub(crate) fn merged(s: &Session, fresh: &Session) -> Result<Merged, String> {
+pub(crate) fn merged(
+    s: &Session,
+    fresh: &Session,
+    keeps: crate::history_merge::Mine<'_>,
+) -> Result<Merged, String> {
     // a PBIX or a model.bim holds no tabs: they are the session's
     let in_file = matches!(s.source, Some(Source::Project { .. }));
     let read = s.disk.as_ref().map(|d| &d.tabs);
@@ -156,13 +160,15 @@ pub(crate) fn merged(s: &Session, fresh: &Session) -> Result<Merged, String> {
             kept.dirty &= mine.queries != theirs.queries;
             return Ok((view, kept));
         }
-        if mine.dirty {
-            return Err(match view {
-                View::Dax => "both changed the DAX query tabs",
-                View::Tmdl => "both changed the TMDL script tabs",
-            });
+        let tabs = match view {
+            View::Dax => "DAX query tabs",
+            View::Tmdl => "TMDL script tabs",
+        };
+        match keeps(tabs) {
+            Some(true) if mine.dirty => Ok((view, mine.clone())),
+            None if mine.dirty => Err(format!("both changed the {tabs}")),
+            _ => Ok((view, theirs.clone())),
         }
-        Ok((view, theirs.clone()))
     };
     let states = [of(View::Dax, 0)?, of(View::Tmdl, 1)?];
     Ok(Merged { states, changed })

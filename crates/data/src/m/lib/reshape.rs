@@ -18,7 +18,7 @@ use super::misc::Split;
 use super::table::TOO_MANY;
 use crate::m::cols::{Cell, Cells, Col, Joined, Lists, NONE, Rows, concat, gather, span, tag};
 use crate::m::eval::Interp;
-use crate::m::eval::blocks::{BLOCK, Stop, Worker};
+use crate::m::eval::blocks::{BLOCK, Input, Stop, Worker};
 use crate::m::value::{Column, Func, Native, Places, Res, Table, Value, expr_err};
 
 /// `n` rows as picked by the steps here; `None` past the limits.
@@ -300,6 +300,83 @@ pub(super) fn split(interp: &mut Interp, t: &Table, c: usize, f: &Value, each: b
     Ok(Some(Splits { blocks, null, most }))
 }
 
+/// The parts of column `c` by a function of the query, a column each: those of the rows with the most, nulls in
+/// the others.
+pub(super) fn split_by(interp: &mut Interp, t: &Table, c: usize, f: &Value) -> Res<Option<Vec<Rc<Col>>>> {
+    let Value::Function(func) = f else { return Ok(None) };
+    let Some(col) = interp.cols(t).and_then(|cols| cols.get(c)) else {
+        return Ok(None);
+    };
+    // the first row that raises an error stops the step: a function the workers do not run stays the
+    // evaluator's
+    if !matches!(&**func, Func::Closure { .. })
+        || col.is_nested()
+        || col.has_odd()
+        || !interp.runs_by_blocks(f)
+    {
+        return Ok(None);
+    }
+    let Some(cells) = col.cells() else { return Ok(None) };
+    // a null is its own part, the function not called
+    let view = cells.view();
+    let texts: Vec<u32> = (0..t.rows.len())
+        .filter(|&row| view.tag(row) != tag::NULL)
+        .map(|row| row as u32)
+        .collect();
+    if texts.is_empty() {
+        return Ok(None);
+    }
+    let every = texts.len() == t.rows.len();
+    let (col, rows) = match every {
+        true => (Rc::clone(col), texts.len()),
+        false => (Rc::new(Col::Cells(cells.gather(&texts))), texts.len()),
+    };
+    let mut slow = |i: &mut Interp, row: usize| {
+        i.tick(1)?;
+        i.call(f, vec![col.value(row)])
+    };
+    let made = columns::values_of(interp, f, Input::Cell, &[&*col], rows, &mut slow)?;
+    interp.tick(t.rows.len().saturating_sub(rows) as u64)?;
+    let mut place = Vec::new();
+    if !every {
+        place = vec![NONE; t.rows.len()];
+        for (i, row) in (0u32..).zip(&texts) {
+            if let Some(p) = place.get_mut(*row as usize) {
+                *p = i;
+            }
+        }
+    }
+    let column = |c: Cells| Rc::new(Col::Cells(if every { c } else { c.gather(&place) }));
+    if let Col::Fields(fields) = &made
+        && let Some(items) = fields.items()
+    {
+        return Ok(Some(items.iter().map(|c| column(Cells::clone(c))).collect()));
+    }
+    let Some(cells) = made.cells() else {
+        return Ok(None);
+    };
+    let parts = |row: usize| match cells.odd_at(row) {
+        Some(Value::List(l)) => l.len(),
+        _ => 1,
+    };
+    let width = (0..rows).map(parts).max().unwrap_or(0);
+    let mut out: Vec<Joined> = (0..width).map(|_| Joined::with_capacity(rows)).collect();
+    for row in 0..rows {
+        let whole;
+        let items = match cells.odd_at(row) {
+            Some(Value::List(l)) => l.as_slice(),
+            _ => {
+                whole = [cells.value(row)];
+                whole.as_slice()
+            }
+        };
+        for (i, out) in out.iter_mut().enumerate() {
+            out.push(items.get(i).unwrap_or(&Value::Null));
+        }
+    }
+    Ok(Some(out.into_iter().map(|c| column(c.finish())).collect()))
+}
+
 impl Splits {
     /// The parts of each row as a list; a splitter gives the null alone of a null.
     pub fn lists(self) -> Lists {
@@ -329,6 +406,35 @@ impl Splits {
             starts: Rc::new(starts),
             list,
         }
+    }
+
+    /// The parts of each row from the part `from` on, as a list; a null for a row that has none. The cell of
+    /// a null is its first part.
+    pub fn rest(self, from: usize) -> Lists {
+        let null = self.null.clone();
+        let mut lists = self.lists();
+        let of = |l: usize| {
+            let at = |i: usize| lists.starts.get(i).copied().unwrap_or(0) as usize;
+            (at(l), at(l.saturating_add(1)))
+        };
+        let mut pick: Vec<u32> = Vec::with_capacity(lists.items.len());
+        let mut starts = vec![0u32];
+        let mut list = Vec::with_capacity(null.len());
+        for l in &lists.list {
+            let (first, end) = of(*l as usize);
+            let first = first.saturating_add(from);
+            if first >= end {
+                list.push(NONE);
+                continue;
+            }
+            pick.extend((first..end).map(|i| i as u32));
+            list.push(starts.len().saturating_sub(1) as u32);
+            starts.push(pick.len() as u32);
+        }
+        lists.items = Rc::new(lists.items.gather(&pick));
+        lists.starts = Rc::new(starts);
+        lists.list = list;
+        lists
     }
 
     /// The first `width` parts of each row, a column each; `default` for those a row has not.
@@ -425,6 +531,21 @@ pub(super) fn expand_record(
     let Some(cols) = interp.cols(t) else {
         return Ok(None);
     };
+    if let Some(Col::Fields(held)) = cols.get(c).map(|c| &**c)
+        && held.are_records()
+    {
+        let rows = t.rows.len();
+        interp.tick(rows as u64)?;
+        let nulls = Rc::new(Col::Cells(Cells::nulls(rows)));
+        let made = fields.iter().map(|f| match held.field(f) {
+            Some(c) => Rc::new(Col::Cells(Cells::clone(c))),
+            None => Rc::clone(&nulls),
+        });
+        let made: Vec<Rc<Col>> = made.collect();
+        let mut out = cols.to_vec();
+        out.splice(c..=c, made);
+        return Ok(Some(Rows::of_cols(rows, out)));
+    }
     let Some(cells) = cols.get(c).and_then(|c| c.cells()) else {
         return Ok(None);
     };

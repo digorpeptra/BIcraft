@@ -57,7 +57,7 @@ pub(crate) struct SessionParams {
 }
 
 impl SessionParams {
-    fn of(h: &BlockHeader) -> SessionParams {
+    pub fn of(h: &BlockHeader) -> SessionParams {
         SessionParams {
             window_size_log2: h.window_size_log2(),
             mtf_count: h.mtf_entry_count() as usize,

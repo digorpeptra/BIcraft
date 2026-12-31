@@ -1,4 +1,4 @@
-//! Aggregations of the plan by blocks (`docs/batch-evaluation.md`): a column of the model in the filter
+//! Aggregations of the plan by blocks (`docs/dev/batch-evaluation.md`): a column of the model in the filter
 //! context of each row, by the store's grouped scans or, where a filter compares with a value of the row, by a
 //! join; an expression by the tables its rows are in; and aggregations of the rows before a value of each cell.
 //!
@@ -7,6 +7,7 @@
 use super::super::super::storage::VecPlan;
 use super::super::super::storage::blocks::stops;
 use super::super::super::tuples::Numbers;
+use super::finer::Partial;
 use super::*;
 use bicraft_env::seams::Seam;
 
@@ -15,6 +16,29 @@ pub(super) struct Beside<'x> {
     pub(super) op: &'static str,
     pub(super) inner: &'x X,
     pub(super) outer: &'x X,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether the pass over the rows comes before the ways that small tables take, for the tests of it.
+    static PASS_FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Combinations of codes that a greatest value was asked for.
+    static GREATEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many combinations of codes a greatest value was asked for so far on this thread.
+#[cfg(test)]
+pub(in super::super) fn greatest_asked() -> usize {
+    GREATEST.with(std::cell::Cell::get)
+}
+
+/// `f`, the pass over the rows being tried first.
+#[cfg(test)]
+pub(in super::super) fn pass_first<R>(f: impl FnOnce() -> R) -> R {
+    let was = PASS_FIRST.with(|p| p.replace(true));
+    let made = f();
+    PASS_FIRST.with(|p| p.set(was));
+    made
 }
 
 /// Values of a column by which a scan groups in less time than a pass compares each row.
@@ -44,6 +68,7 @@ impl Run<'_, '_, '_> {
             return Ok(made.clone());
         }
         let made = self.aggregated(agg, c, f)?;
+        self.remembers(f);
         remember(&mut self.aggs, (Rc::clone(f), agg, c, made.clone()));
         Ok(made)
     }
@@ -58,41 +83,13 @@ impl Run<'_, '_, '_> {
                 tabs: BTreeSet::from([self.eng.col_table(c)?]),
                 ..Needs::default()
             };
-            let (g, map) = self.narrowed(f, &needs)?;
-            // (one pass over the rows; a scan for each of very few values; one by the column compared, whose values
-            // are kept by runs; one by the values that conditions of any kind keep, where these are of few; one pass whose
-            // rows are dealt to who sees them; the lists of more values; a scan for each of few values; then the rows
-            // joined with who sees them)
-            let mut made = self.beside_limits(agg, c, &g)?;
-            if made.is_none() {
-                made = self.aggregated_by_value(agg, c, &g, bridge::FEWEST_VALUES.get())?;
-            }
-            if made.is_none() {
-                made = self.aggregated_by_places(agg, c, &g)?;
-            }
-            if made.is_none() {
-                // (each cell goes through the values, each row through its cells)
-                let rows = self.eng.rows(self.eng.col_table(c)?)?;
-                let most = rows.checked_div(g.n).unwrap_or(0).min(FEW_COMPARED.get());
-                made = self.aggregated_by_lists(agg, c, &g, most)?;
-            }
-            if made.is_none() {
-                made = self.aggregated_in_a_pass(agg, c, &g)?;
-            }
-            if made.is_none() {
-                made = self.aggregated_by_lists(agg, c, &g, usize::MAX)?;
-            }
-            if made.is_none() {
-                made = self.aggregated_by_value(agg, c, &g, bridge::FEW_VALUES.get())?;
-            }
-            let made = match made {
-                Some(made) => made,
-                None => self.aggregate_in_parts(agg, c, &g)?,
-            };
-            return self.at(&made, &map);
+            return self.beside_finer(finer::Of::Agg(agg, c), None, &needs, f, |run| {
+                run.aggregated_beside(agg, c, &needs, f)
+            });
         }
         let ctx = Rc::clone(&f.ctx);
         let t = self.eng.col_table(c)?;
+        self.not_across(f, t)?;
         if let Some(led) = self.led_by_rows(f, t)? {
             return self.aggregated(agg, c, &led);
         }
@@ -144,6 +141,54 @@ impl Run<'_, '_, '_> {
         })
     }
 
+    /// `agg(c)` in each row of `f`, whose filters compare a column with a value of the row.
+    fn aggregated_beside(&mut self, agg: Agg, c: ColId, needs: &Needs, f: &Rc<Frame>) -> Out<Column> {
+        let (g, map) = self.narrowed(f, needs)?;
+        // (one pass over the rows; a scan for each of very few values; one by the column compared, whose values
+        // are kept by runs; one by the values that conditions of any kind keep, where these are of few; one pass whose
+        // rows are dealt to who sees them; the lists of more values; a scan for each of few values; then the rows
+        // joined with who sees them)
+        let mut made = self.beside_limits(agg, c, &g)?;
+        let mut partial = None;
+        #[cfg(test)]
+        let early = PASS_FIRST.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let early = false;
+        if made.is_none() && early {
+            made = self.aggregated_in_a_pass(agg, c, &g)?;
+            partial = self.partial.take().filter(|_| made.is_some());
+        }
+        if made.is_none() {
+            made = self.aggregated_by_value(agg, c, &g, bridge::FEWEST_VALUES.get())?;
+        }
+        if made.is_none() {
+            made = self.aggregated_by_places(agg, c, &g)?;
+        }
+        if made.is_none() {
+            // (each cell goes through the values, each row through its cells)
+            let rows = self.eng.rows(self.eng.col_table(c)?)?;
+            let most = rows.checked_div(g.n).unwrap_or(0).min(FEW_COMPARED.get());
+            made = self.aggregated_by_lists(agg, c, &g, most)?;
+        }
+        if made.is_none() && !early {
+            made = self.aggregated_in_a_pass(agg, c, &g)?;
+            partial = self.partial.take().filter(|_| made.is_some());
+        }
+        if made.is_none() {
+            made = self.aggregated_by_lists(agg, c, &g, usize::MAX)?;
+        }
+        if made.is_none() {
+            made = self.aggregated_by_value(agg, c, &g, bridge::FEW_VALUES.get())?;
+        }
+        let made = match made {
+            Some(made) => made,
+            None => self.aggregate_in_parts(agg, c, &g)?,
+        };
+        self.partial = partial;
+        self.partial_at(&map);
+        self.at(&made, &map)
+    }
+
     /// The columns that filter the rows of `t` by a value of each row of `f`, their different combinations, and that of
     /// each row (`None`: its own place).
     pub(super) fn cells_seen(
@@ -156,6 +201,11 @@ impl Run<'_, '_, '_> {
         let (mut cols, mut codes) = (Vec::new(), Vec::new());
         let reach = self.eng.reach(&ctx.base, t)?;
         for b in ctx.telling(self.eng, t, &reach) {
+            // (a filter that does not reach the table has the same rows for each of its values)
+            let home = self.eng.col_table(b.col)?;
+            if home != t && reach.get(home) != Some(&true) {
+                continue;
+            }
             let map = self.map(f, &b.at)?;
             cols.push(b.col);
             codes.push(self.moved(&b.codes, &map)?);
@@ -216,6 +266,10 @@ impl Run<'_, '_, '_> {
         cols: &[ColId],
         combos: &Combos,
     ) -> Out<Column> {
+        #[cfg(test)]
+        if agg == Agg::Max {
+            GREATEST.with(|n| n.set(n.get().saturating_add(combos.len())));
+        }
         let read = self.read_for((agg, c), base, cols, combos);
         let base = read.as_ref().unwrap_or(base);
         match self.of_combos_as_read((agg, c), base, cols, combos) {
@@ -267,6 +321,15 @@ impl Run<'_, '_, '_> {
         self.eng.tick(n)?;
         if let Some(made) = plan.as_ref().and_then(|p| pages::numbers_of(p, combos)) {
             return Ok(made);
+        }
+        let ends = plan.as_ref().and_then(|p| self.eng.codes_of_ends(p, combos));
+        if let Some((d, codes)) = ends {
+            return Ok(built(n, |i| {
+                Ok(match codes.get(i) {
+                    None | Some(&NONE) => V::Blank,
+                    Some(code) => V::of_code(&d.values, *code),
+                })
+            }));
         }
         let bytes = n.saturating_mul(std::mem::size_of::<Result<V, Wrong>>());
         let _values = self.meanwhile(&move || format!("the values of {n} cells"), bytes)?;
@@ -580,6 +643,7 @@ impl Run<'_, '_, '_> {
         let at = |i: usize| if count == 1 { 0 } else { place(cell, i) };
         // (a cell some row of which is an error is that of the first)
         let failed = c.err.as_ref().and_then(|e| order.firsts(e, count, at));
+        let mut partial = None;
         let made = match &c.data {
             // (a row for each cell: the constant itself)
             Data::Const(V::Num(x)) if of == "SUMX" && of_ones(*x, n) && one_each(n, &at, count) => {
@@ -605,15 +669,19 @@ impl Run<'_, '_, '_> {
                 }
             }
             _ => match self.quick((of, whole), c, n, &at, count) {
-                Some(made) => made,
+                Some((made, p)) => {
+                    partial = p;
+                    made
+                }
                 None => self.slowly((of, whole), c, (n, order), cell, count)?,
             },
         };
+        self.partial = partial;
         Ok(made.after(failed))
     }
 
-    /// Numbers of one kind, aggregated as arrays; `None`: other values, or numbers whose sum depends on more than
-    /// their values.
+    /// Numbers of one kind, aggregated as arrays, and what was added up where it is kept; `None`: other values, or numbers whose
+    /// sum depends on more than their values.
     fn quick(
         &self,
         (of, whole): (&'static str, bool),
@@ -621,16 +689,18 @@ impl Run<'_, '_, '_> {
         n: usize,
         at: &(dyn Fn(usize) -> usize + Sync),
         count: usize,
-    ) -> Option<Column> {
+    ) -> Option<(Column, Option<Partial>)> {
+        let keeps = self.keeps_partial(count);
         let counts = matches!(of, "COUNTX" | "COUNTAX");
-        // (a row for each cell: what an amount alone adds up to, its average and its ends are itself)
+        // (a row for each cell: what an amount alone adds up to, its average and its ends are itself; levels to come ask for more)
+        let one_each = !keeps && one_each(n, at, count);
         let amounts = match &c.data {
             Data::Units(..) => true,
             Data::Coded(d, _) => matches!(d.all().data, Data::Units(..)),
             _ => false,
         };
-        if amounts && !counts && one_each(n, at, count) {
-            return Some(Column::of(c.data.clone()));
+        if amounts && !counts && one_each {
+            return Some((Column::of(c.data.clone()), None));
         }
         // Currency, in units
         let units: Option<(Vec<i64>, Option<Vec<bool>>)> = match &c.data {
@@ -654,12 +724,13 @@ impl Run<'_, '_, '_> {
         };
         if let Some((v, blank)) = units {
             let shown = |i: usize| blank.as_ref().is_none_or(|b| b.get(i) != Some(&true));
-            if one_each(n, at, count) {
-                return Some(built(count, |i| match v.get(i).filter(|_| shown(i)) {
+            if one_each {
+                let own = built(count, |i| match v.get(i).filter(|_| shown(i)) {
                     None => Ok(V::Blank),
                     Some(_) if counts => Ok(V::Num(1.0)),
                     Some(x) => units_told(of, i128::from(*x), 1, Some(*x)),
-                }));
+                });
+                return Some((own, None));
             }
             let part = |(from, to): (usize, usize)| {
                 let mut sums = vec![(0i128, 0u64); count];
@@ -686,21 +757,23 @@ impl Run<'_, '_, '_> {
                     };
                 }
             }
-            return Some(built(count, |i| {
+            let made = built(count, |i| {
                 let (sum, k) = sums.get(i).copied().unwrap_or((0, 0));
                 match k {
                     0 => Ok(V::Blank),
                     _ if counts => Ok(V::Num(k as f64)),
                     _ => units_told(of, sum, k, ends.get(i).copied().flatten()),
                 }
-            }));
+            });
+            let all = sums.iter().zip(&ends).map(|((sum, k), end)| (*sum, *k, *end));
+            return Some((made, keeps.then(|| Partial::Units(all.collect()))));
         }
         let dates = match &c.data {
             Data::Nums(date, ..) => Some(*date),
-            Data::Wholes(..) => return wholly((of, whole), c, n, at, count),
+            Data::Wholes(..) => return wholly((of, whole), c, n, at, count, keeps),
             Data::Coded(d, _) => match &d.all().data {
                 Data::Nums(date, ..) => Some(*date),
-                Data::Wholes(..) => return wholly((of, whole), c, n, at, count),
+                Data::Wholes(..) => return wholly((of, whole), c, n, at, count, keeps),
                 _ => None,
             },
             _ => None,
@@ -728,7 +801,7 @@ impl Run<'_, '_, '_> {
                         .sum::<f64>()
                 });
                 if whole::is_past(size?.into_iter().sum()) {
-                    return wholly((of, true), c, n, at, count);
+                    return wholly((of, true), c, n, at, count, keeps);
                 }
             }
         }
@@ -742,18 +815,19 @@ impl Run<'_, '_, '_> {
         // (a zero that has a sign loses it in a sum, and what is not finite is left to the evaluator)
         let itself =
             |x: &f64| x.to_bits() == Numbers::BLANK || x.is_finite() && (*x != 0.0 || x.is_sign_positive());
-        if one_each(n, at, count) && v.iter().all(itself) {
+        if one_each && v.iter().all(itself) {
             if !counts && !dates {
-                return Some(Column::of(c.data.clone()));
+                return Some((Column::of(c.data.clone()), None));
             }
-            return Some(built(count, |i| {
+            let own = built(count, |i| {
                 let x = v.get(place(i)).copied().unwrap_or(none);
                 Ok(match x.to_bits() {
                     Numbers::BLANK => V::Blank,
                     _ if counts => V::Num(1.0),
                     _ => real_told(of, dates, (Bounds(x, x), 1), || x),
                 })
-            }));
+            });
+            return Some((own, None));
         }
         let part = |(from, to): (usize, usize)| {
             let mut sums = scan::CellSums::new(if counts || matches!(of, "MINX" | "MAXX") {
@@ -807,7 +881,7 @@ impl Run<'_, '_, '_> {
         if odd {
             return None;
         }
-        Some(built(count, |i| {
+        let made = built(count, |i| {
             let Some((b, k, _)) = met.get(i) else {
                 return Ok(V::Blank);
             };
@@ -816,7 +890,14 @@ impl Run<'_, '_, '_> {
                 (k, _) if counts => V::Num(k as f64),
                 (k, _) => real_told(of, dates, (*b, k), || sums.sum(i).0.value()),
             })
-        }))
+        });
+        let summed = matches!(of, "SUMX" | "AVERAGEX");
+        let kept = keeps.then(|| {
+            let sum = |i: usize| if summed { sums.sum(i).0 } else { scan::RealSum::NEW };
+            let all = met.iter().enumerate().map(|(i, (b, k, _))| (sum(i), *k, *b));
+            Partial::Real(dates, all.collect())
+        });
+        Some((made, kept))
     }
 
     /// Any values, each cell's put together and given to the evaluator's own aggregation, in its order: of two that tie,
@@ -888,7 +969,7 @@ impl Run<'_, '_, '_> {
             return Ok(None);
         }
         // (numbers, compared as doubles; a blank is zero)
-        let (Some(all), false) = (join_numbers(&a, n, &b, f.n), dates_apart(&a, &b)) else {
+        let (Some(all), false) = (join_numbers(&a, n, &b, f.n), truths(&a, &b)) else {
             return Ok(None);
         };
         // (NaN has no place among them: no comparison holds beside it)
@@ -1023,7 +1104,13 @@ impl Run<'_, '_, '_> {
 
     /// Numbers for the values of two columns, the same for those `=` finds equal; `None`: a comparison of some of
     /// them would fail.
-    fn equal_numbers(&mut self, a: &Column, n: usize, b: &Column, m: usize) -> Out<Option<(Codes, Codes)>> {
+    pub(super) fn equal_numbers(
+        &mut self,
+        a: &Column,
+        n: usize,
+        b: &Column,
+        m: usize,
+    ) -> Out<Option<(Codes, Codes)>> {
         if a.fails() || b.fails() || holds_nan(a) || holds_nan(b) {
             return Ok(None);
         }
@@ -1288,7 +1375,8 @@ fn shares<R: Send>(n: usize, count: usize, f: impl Fn((usize, usize)) -> R + Syn
 
 /// Whether one of two columns holds dates and the other something else: still numbers, but told apart by nothing
 /// here.
-fn dates_apart(a: &Column, b: &Column) -> bool {
+/// Whether one of them is truths, which are compared with numbers by a rule of their own.
+pub(super) fn truths(a: &Column, b: &Column) -> bool {
     matches!((&a.data, &b.data), (Data::Flags(_), _) | (_, Data::Flags(_)))
 }
 
@@ -1337,17 +1425,19 @@ fn wholly(
     n: usize,
     at: &(dyn Fn(usize) -> usize + Sync),
     count: usize,
-) -> Option<Column> {
+    keeps: bool,
+) -> Option<(Column, Option<Partial>)> {
     let (v, blank) = wholes(c, n)?;
     let shown = |i: usize| blank.as_ref().is_none_or(|b| b.get(i) != Some(&true));
-    if one_each(n, at, count) {
-        return Some(built(count, |i| {
+    if !keeps && one_each(n, at, count) {
+        let own = built(count, |i| {
             let mut one = Whole::default();
             if let Some(x) = v.get(i).filter(|_| shown(i)) {
                 one.add(*x);
             }
             Ok(one.told(of, whole).unwrap_or(V::Blank))
-        }));
+        });
+        return Some((own, None));
     }
     let part = |(from, to): (usize, usize)| {
         let mut cells = vec![Whole::default(); count];
@@ -1363,9 +1453,10 @@ fn wholly(
     for p in parts {
         cells.iter_mut().zip(p).for_each(|(a, b)| a.merge(&b));
     }
-    Some(built(count, |i| {
+    let made = built(count, |i| {
         Ok(cells.get(i).and_then(|c| c.told(of, whole)).unwrap_or(V::Blank))
-    }))
+    });
+    Some((made, keeps.then_some(Partial::Wholes(whole, cells))))
 }
 
 /// Whole numbers added up.
@@ -1388,7 +1479,7 @@ impl Whole {
         });
     }
 
-    fn merge(&mut self, other: &Whole) {
+    pub(super) fn merge(&mut self, other: &Whole) {
         self.sum = self.sum.saturating_add(other.sum);
         self.size = self.size.saturating_add(other.size);
         self.n = self.n.saturating_add(other.n);
@@ -1416,7 +1507,7 @@ impl Whole {
 }
 
 /// The amounts `v` holds by row, in units, and its blanks; `None`: other values.
-fn amounts(v: &Column) -> Option<(Vec<i64>, Option<Vec<bool>>)> {
+pub(super) fn amounts(v: &Column) -> Option<(Vec<i64>, Option<Vec<bool>>)> {
     match &v.data {
         Data::Units(x, blank) => Some((x.to_vec(), blank.as_ref().map(|b| b.to_vec()))),
         Data::Coded(d, codes) => match &d.all().data {
@@ -1431,7 +1522,7 @@ fn amounts(v: &Column) -> Option<(Vec<i64>, Option<Vec<bool>>)> {
 }
 
 /// The values a running aggregation adds up.
-enum Added {
+pub(super) enum Added {
     Real(Vec<f64>),
     /// Whole numbers, past what a double holds together (`true`: by their expression).
     Whole(Vec<i64>, bool),
@@ -1441,7 +1532,7 @@ enum Added {
 
 impl Added {
     /// The values of `v`, and its blanks; `None`: they are not numbers of one kind.
-    fn of(v: &Column, n: usize, whole: bool) -> Option<(Added, Option<Vec<bool>>)> {
+    pub(super) fn of(v: &Column, n: usize, whole: bool) -> Option<(Added, Option<Vec<bool>>)> {
         if let Some((x, blank)) = amounts(v) {
             return Some((Added::Units(x), blank));
         }
@@ -1463,7 +1554,8 @@ impl Added {
 }
 
 /// A running aggregation: the numbers of a group added so far.
-struct Running {
+#[derive(Clone)]
+pub(super) struct Running {
     sum: scan::RealSum,
     met: Bounds,
     n: u64,
@@ -1471,7 +1563,7 @@ struct Running {
 }
 
 impl Running {
-    fn new() -> Running {
+    pub(super) fn new() -> Running {
         Running {
             sum: scan::RealSum::NEW,
             met: Bounds::NONE,
@@ -1480,7 +1572,15 @@ impl Running {
         }
     }
 
-    fn add(&mut self, of: &Added, i: usize) {
+    /// Adds what `other` added.
+    pub(super) fn merge(&mut self, other: &Running) {
+        self.sum.merge(&other.sum);
+        self.met.merge(&other.met);
+        self.n = self.n.saturating_add(other.n);
+        self.whole.merge(&other.whole);
+    }
+
+    pub(super) fn add(&mut self, of: &Added, i: usize) {
         match of {
             Added::Real(x) => {
                 let x = x.get(i).copied().unwrap_or(0.0);
@@ -1493,7 +1593,7 @@ impl Running {
     }
 
     /// What `f` gives of them (`None`: there are none), or that it is more than an amount holds.
-    fn told(&self, f: &str, of: &Added) -> Option<Result<V, Wrong>> {
+    pub(super) fn told(&self, f: &str, of: &Added) -> Option<Result<V, Wrong>> {
         match of {
             Added::Whole(_, whole) => return self.whole.told(f, *whole).map(Ok),
             Added::Units(_) => {

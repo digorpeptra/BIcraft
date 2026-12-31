@@ -30,6 +30,9 @@ resvg = { version = "0.48", default-features = false }
 zune-jpeg = { version = "0.5.15", default-features = false, features = ["std"] }
 gif = { version = "0.14", default-features = false, features = ["std"] }
 image-webp = "0.2"
+# The images of a report's own patterns are written without a transparency they do not have: the
+# version tiny-skia already pulls in.
+png = "0.18"
 bicraft-locale.workspace = true
 bicraft-parts.workspace = true
 

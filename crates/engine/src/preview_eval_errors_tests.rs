@@ -579,6 +579,70 @@ fn a_type_is_its_expressions_whatever_the_row_holds() {
     }
 }
 
+/// A Currency past the largest is the same in a visual as in a query, the true amount or an error, never a visual without a
+/// row (G873), whatever it is multiplied by: a blank, 0, a small and a large number.
+#[test]
+fn a_currency_too_large_is_the_same_in_a_visual_and_a_query() {
+    let dax = [
+        "((SUM(T[N]) / 922337203685478) * (MAX(T[C]) - 922337203685478))",
+        "SUMX(T, T[N] * T[C])",
+        "SUM(T[C]) * 1E30",
+    ];
+    let mut s = session(COLUMNS);
+    let of = visuals(&mut s, CHART, &dax.map(str::to_string));
+    let currency = CellValue::Decimal;
+    let (mut errors, mut numbers) = (0, 0);
+    for n in [
+        CellValue::Null,
+        CellValue::Int(0),
+        CellValue::Int(3),
+        CellValue::Int(i64::MAX),
+    ] {
+        for c in [
+            CellValue::Null,
+            currency(-10_000),
+            currency(0),
+            currency(i64::MAX),
+        ] {
+            let blank = vec![CellValue::Null; 2];
+            let columns = vec![
+                ("G", vec![CellValue::Int(1), CellValue::Int(2)]),
+                ("W", blank.clone()),
+                ("C", vec![c.clone(), currency(i64::MAX)]),
+                ("R", blank.clone()),
+                ("D", blank.clone()),
+                ("S", blank.clone()),
+                ("P", blank),
+                ("N", vec![n.clone(), CellValue::Int(1)]),
+            ];
+            inject(&s, columns);
+            run(&mut s, "dax.clear_cache", json!({}));
+            for (i, (dax, v)) in dax.iter().zip(&of).enumerate() {
+                let q = format!("EVALUATE SUMMARIZECOLUMNS(T[G], \"v\", [M{i}]) ORDER BY T[G]");
+                let want = answer(&mut s, &q, false);
+                match &want {
+                    Ok(_) => numbers += 1,
+                    Err(_) => errors += 1,
+                }
+                let stored = answer(&mut s, &q, true);
+                assert!(
+                    agree(&want, &stored, true),
+                    "{dax}, {n:?}, {c:?}: {want:?} | {stored:?}"
+                );
+                for by_row in [false, true] {
+                    let d = shown(&mut s, v, by_row);
+                    let got = seen(&d);
+                    assert!(
+                        got.as_ref().is_some_and(|got| agree(&want, got, true)),
+                        "{dax}, {n:?}, {c:?}, row by row {by_row}: {want:?} | {got:?} {d}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(errors > 0 && numbers > 0, "{errors} errors, {numbers} numbers");
+}
+
 pub(super) fn var(name: &str, or: u64) -> u64 {
     let set = bicraft_env::var(name).ok().and_then(|v| v.parse().ok());
     set.unwrap_or(or)

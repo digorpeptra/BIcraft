@@ -1,5 +1,5 @@
 //! Screenshots of the reader's drill drawn with wgpu (`--features gpu-tests`), saved into
-//! `BICRAFT_DESKTOP_SHOTS` when set (docs/desktop.md, "Drill, drillthrough and page tooltips").
+//! `BICRAFT_DESKTOP_SHOTS` when set (docs/dev/desktop.md, "Drill, drillthrough and page tooltips").
 
 use std::path::{Path, PathBuf};
 

@@ -1,4 +1,4 @@
-# `bicraft-cli serve` for one workspace ("main"), without Helm (docs/kubernetes.md, "Plain manifests").
+# `bicraft-cli serve` for one workspace ("main"), without Helm (docs/dev/kubernetes.md, "Plain manifests").
 # What to adapt: the image, the workspace id (the mount path and the grant), the sizing block, the
 # host names. `cargo xtask deploy smoke` starts the binary with exactly these arguments and
 # variables (paths mapped to a scratch folder), and `cargo xtask deploy check` keeps them in line
@@ -63,13 +63,13 @@ spec:
             - --ready-memory-percent
             - "95"
             # Journals of unsaved edits, one subfolder per workspace, on a volume of their own
-            # outside the workspace's files (docs/recovery.md).
+            # outside the workspace's files (docs/dev/recovery.md).
             - --recovery-dir
             - /var/lib/bicraft/recovery
             # Prometheus metrics on their own port (and the probes): no authentication, no model data.
             - --metrics-listen
             - $(POD_IP):9090
-            # TLS on the server's own port (docs/auth.md "Certificate-bound tokens"; off here, TLS ends
+            # TLS on the server's own port (docs/dev/auth.md "Certificate-bound tokens"; off here, TLS ends
             # at the ingress): mount a kubernetes.io/tls Secret read-only at /etc/bicraft/tls, add
             # `scheme: HTTPS` under both probes' httpGet, and have the ingress reach the pod over HTTPS.
             # - --tls-cert
@@ -79,7 +79,7 @@ spec:
             # Client certificates for certificate-bound tokens (a CA bundle from a Secret or ConfigMap):
             # - --tls-client-ca
             # - /etc/bicraft/tls-client-ca/ca.crt
-            # That CA's revocation list (PEM or DER, reloaded when it changes; docs/auth.md "Revoked
+            # That CA's revocation list (PEM or DER, reloaded when it changes; docs/dev/auth.md "Revoked
             # client certificates"):
             # - --tls-client-crl
             # - /etc/bicraft/tls-client-crl/ca.crl
@@ -87,7 +87,7 @@ spec:
             # lists decide when it gives no answer; require: no answer fails the handshake):
             # - --tls-client-ocsp
             # - prefer
-            # A client certificate on every connection (docs/auth.md "Required client certificates"):
+            # A client certificate on every connection (docs/dev/auth.md "Required client certificates"):
             # kubelets present none, so both probes then use `port: metrics` (plain HTTP here).
             # - --tls-require-client-cert
           env:
@@ -98,7 +98,7 @@ spec:
                   fieldPath: status.podIP
             - name: TMPDIR
               value: /tmp
-            # One JSON line per request (no model data: docs/kubernetes.md, "Observability").
+            # One JSON line per request (no model data: docs/dev/kubernetes.md, "Observability").
             - name: BICRAFT_LOG_FORMAT
               value: json
             - name: BICRAFT_SPILL_DIR
@@ -120,7 +120,7 @@ spec:
               value: /etc/bicraft/tokens/tokens.json
             - name: BICRAFT_AUTH_GRANTS
               value: token:agent=main
-            # Read-only access (docs/auth.md "Roles"), e.g. a dashboard token:
+            # Read-only access (docs/dev/auth.md "Roles"), e.g. a dashboard token:
             # - name: BICRAFT_AUTH_READER_GRANTS
             #   value: token:viewer=main
             # Host names answered: the Service's names (add the ingress host, or set BICRAFT_PUBLIC_URL).

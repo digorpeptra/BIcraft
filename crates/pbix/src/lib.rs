@@ -402,7 +402,7 @@ pub const MAX_DATA_MODEL_RATIO: usize = 1000;
 /// Default [`DataModelLimits::min_allowance`]: 64 MiB.
 pub const MIN_DATA_MODEL_ALLOWANCE: usize = 64 << 20;
 
-/// Caps on decompressing a `DataModel` part (docs/fuzzing.md, F3). The sizes declared by the
+/// Caps on decompressing a `DataModel` part (docs/dev/fuzzing.md, F3). The sizes declared by the
 /// XPress9 chunk envelopes are checked against [`DataModelLimits::limit_for`] before anything
 /// is decoded, so a small part cannot make the reader allocate gigabytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -687,6 +687,7 @@ pub fn read_report(pkg: &Package) -> Result<Report, Error> {
 #[path = "../../../testsupport/tempdir.rs"]
 mod tempdir;
 
+mod cuts;
 pub mod fresh;
 pub mod large;
 pub mod mashup;
@@ -696,6 +697,7 @@ pub mod storage;
 pub mod structural;
 
 mod report;
+pub use bicraft_metadata::{FormerIds, with_former_ids};
 pub use large::{
     MAX_STREAMED_FILE_BYTES, backup_index_at, read_data_model_bytes_streamed, read_data_model_streamed,
 };

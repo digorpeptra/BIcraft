@@ -467,3 +467,58 @@ fn high_contrast_reaches_the_pdf() {
         .unwrap_err();
     assert!(err.contains("high_contrast"), "{err}");
 }
+
+/// What a table is drawn with is what its reader sees: under a role, the rows it hides change neither the width of a column
+/// nor anything else of the page (G1117).
+#[test]
+fn a_table_is_as_wide_as_the_texts_its_reader_sees() {
+    let drawn = |hidden: &str, role: bool| {
+        let mut s = Session::new();
+        let rows =
+            format!(r##"#table({{"Region", "Amount"}}, {{{{"North", 100}}, {hidden}, {{"South", 50}}}})"##);
+        let table = json!({"page": "One", "visual_type": "tableEx", "x": 20, "y": 20, "width": 500, "height": 300,
+                           "fields": [{"role": "Values", "field": "Sales[Region]"}, {"role": "Values", "field": "Sum(Sales[Amount])"}]});
+        for (id, p) in [
+            ("model.new", json!({"name": "Shop"})),
+            (
+                "table.add",
+                json!({"name": "Sales", "partition": {"source_type": "m", "expression": rows}}),
+            ),
+            (
+                "column.add",
+                json!({"table": "Sales", "name": "Region", "data_type": "string"}),
+            ),
+            (
+                "column.add",
+                json!({"table": "Sales", "name": "Amount", "data_type": "double"}),
+            ),
+            ("role.add", json!({"name": "Two"})),
+            (
+                "role.set_filter",
+                json!({"role": "Two", "table": "Sales", "filter_expression": "Sales[Region] IN {\"North\", \"South\"}"}),
+            ),
+            ("report.new", json!({})),
+            ("page.add", json!({"display_name": "One"})),
+            ("visual.add", table),
+        ] {
+            run(&mut s, id, p);
+        }
+        if role {
+            run(
+                &mut s,
+                "view.interact",
+                json!({"action": "view_as", "roles": ["Two"]}),
+            );
+        }
+        let mut out = run(
+            &mut s,
+            "report.render",
+            json!({"page": "One", "system_fonts": false}),
+        );
+        let png = out["pages"][0]["image"]["base64"].take();
+        png.as_str().filter(|p| !p.is_empty()).unwrap().to_string()
+    };
+    let (short, long) = (r#"{"E", 7}"#, r#"{"East of everything there is", 7000000}"#);
+    assert!(drawn(short, false) != drawn(long, false), "the rows are drawn");
+    assert!(drawn(short, true) == drawn(long, true), "a hidden row is told");
+}

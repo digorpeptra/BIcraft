@@ -1,10 +1,12 @@
-// BIcraft's visual runtime (docs/community-visuals.md "Runtime"): the format pane's model
+// BIcraft's visual runtime (docs/dev/community-visuals.md "Runtime"): the format pane's model
 // (`IVisual.getFormattingModel`), built from cards, groups and slices with the shapes of the
 // public `powerbi-visuals-api` formatting model types (`FormattingModel`, `FormattingCard`,
 // `FormattingGroup`, `SimpleVisualFormattingSlice` and the `FormattingComponent` names).
 "use strict";
 
 import { DIRECTIONS } from "./direction";
+import { KEYS, SECTIONS } from "./identity_keys";
+import { isZone, objectOf, setting } from "./marks";
 import { word } from "./strings";
 import { ALIGNS, Look, PALETTES, PRESETS } from "./style";
 
@@ -134,17 +136,90 @@ export function lookGroup(locale: string, k: Look, palette: string, direction: a
     ]);
 }
 
+/** The settings of before that one of the drawing's says too, and the section and key of that one: they show only where the report sets them. */
+const SAID: { [property: string]: [string, string] } = {
+    "style.rounded": ["bars", "round"],
+    "style.gradient": ["fills", "kind"],
+    "style.shadow": ["edges", "shadow"],
+    "style.card": ["ground", "corner"],
+    "valueAxis.gridlineColor": ["ground", "gridColor"],
+    "valueAxis.gridlineThickness": ["ground", "gridWidth"],
+    "valueAxis.gridlineStyle": ["ground", "gridStyle"],
+    "valueAxis.axisColor": ["ground", "axisColor"],
+};
+
+/** Whether the report sets `property` of `object` (the visual or its theme). */
+function isSet(k: Look, object: string, property: string): boolean {
+    const o = k.objects ? k.objects[object] : undefined;
+    return !!o && o[property] !== undefined;
+}
+
+/** `cards` without the settings another says, and the empty cards that leaves. */
+function once(cards: Card[], k: Look): Card[] {
+    const kept = (s: Slice) => {
+        const d = s.control && s.control.properties ? s.control.properties.descriptor : undefined;
+        const by = d ? SAID[`${d.objectName}.${d.propertyName}`] : undefined;
+        return !by || !KEYS[by[0]] || !KEYS[by[0]][by[1]] || isSet(k, d.objectName, d.propertyName);
+    };
+    for (const c of cards) {
+        for (const g of c.groups) {
+            g.slices = g.slices.filter(kept);
+        }
+        c.groups = c.groups.filter((g) => g.slices.length > 0);
+    }
+    return cards.filter((c) => c.groups.length > 0);
+}
+
 /**
- * `cards` with the look settings: in the visual's own `style` card when it has one (after its
- * settings), else in a new Style card at the end.
+ * `cards` with the settings of the drawing (docs/formats/visual-identity.md) after the visual's first,
+ * then the others and the look settings, in the visual's own `style` card when it has one, else in a new one.
  */
 export function withLook(cards: Card[], locale: string, k: Look, palette: string, direction: any): Card[] {
     const g = lookGroup(locale, k, palette, direction);
     const own = cards.filter((c) => c.uid === "style")[0];
-    if (own) {
-        return cards.map((c) => (c === own ? card(c.uid, c.displayName, c.groups.concat([g])) : c));
+    const style = own ? card(own.uid, own.displayName, own.groups.concat([g])) : card("style", word(locale, "Style"), [g]);
+    // a visual that draws its title itself shows the one that is drawn
+    const titled = setting(k.id, "title", "show", false) === true;
+    const heads = cards.some((c) => c.uid === "heading");
+    const mine = cards.filter((c) => c !== own && !(titled && c.uid === "heading"));
+    const drawing = drawingCards(locale, k).filter((c) => !(heads && !titled && c.uid === objectOf("title")));
+    return once(mine.slice(0, 1).concat(drawing, mine.slice(1), [style]), k);
+}
+
+/** Whether setting `key` shows: those of an image of one's own only once one is chosen. */
+function ofImage(k: Look, section: string, key: string): boolean {
+    if (key.indexOf("image") !== 0 || key === "image") {
+        return true;
     }
-    return cards.concat([card("style", word(locale, "Style"), [g])]);
+    return section === "ground" ? setting(k.id, section, "image", "") !== "" : setting(k.id, section, "kind", "plain") === "image";
+}
+
+/** The cards of the drawing's settings: those with a meaning in this visual, as look `k` draws with them. */
+function drawingCards(locale: string, k: Look): Card[] {
+    const L = (text: string) => word(locale, text);
+    return Object.keys(KEYS).map((section) => {
+        const object = objectOf(section);
+        const keys = Object.keys(KEYS[section]).filter((key) => !KEYS[section][key].earlier || isSet(k, object, key)).filter((key) => ofImage(k, section, key));
+        const rows = keys.map((key) => {
+            const { name, kind } = KEYS[section][key];
+            const v = setting(isZone(section) ? k.zones : k.id, section, key, undefined);
+            if (section === "bars" && key === "round") {
+                return slice("Slider", object, key, L(name), v === undefined ? 0 : v, { options: { minValue: { type: 0, value: 0 }, maxValue: { type: 1, value: 100 }, unitSymbol: "%" } });
+            }
+            if (Array.isArray(kind)) {
+                return typeof kind[0] === "number"
+                    ? number(object, key, L(name), v, kind[0], kind[1] as number)
+                    : dropdown(object, key, L(name), v, (kind as string[][]).map((x) => ({ value: x[0], displayName: L(x[1]) })));
+            }
+            if (kind === "color" || kind === "rule") {
+                const own = /^color[1-4]$/.test(key) ? k.palette[Number(key.charAt(5)) - 1] : section === "ground" ? k.back : k.label;
+                return (kind === "rule" ? colorRule : color)(object, key, L(name), v || own);
+            }
+            return kind === "flag" ? toggle(object, key, L(name), v === true) : kind === "family" ? slice("FontPicker", object, key, L(name), v || "") : textInput(object, key, L(name), v || "");
+        });
+        const title = L(SECTIONS[section]);
+        return card(object, title, [group(`${object}_group`, title, rows)]);
+    });
 }
 
 export function group(uid: string, displayName: string, slices: Slice[]): Group {

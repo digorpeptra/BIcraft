@@ -1,6 +1,6 @@
 //! Get data and Enter data (G58, G59): the Navigator's read of a local source
 //! (`source.navigate`), its Load of the checked items as one edit (`source.load`), and typed-in
-//! tables (`table.enter_data`, read back by `table.entered_data`), docs/mcp.md "Get data".
+//! tables (`table.enter_data`, read back by `table.entered_data`), docs/dev/mcp.md "Get data".
 //!
 //! The queries come from `bicraft_data::m::navigate` and `bicraft_data::m::entered`; the tables
 //! are made by `table.import`'s code (`pbix_struct::import`), so they get the same columns,
@@ -33,7 +33,7 @@ pub(crate) fn item_rows(items: Vec<bicraft_data::m::navigate::NavItem>) -> Vec<V
 /// The options a navigation query is evaluated with: the connector `kind` of the session, and the
 /// culture.
 pub(crate) fn connector_opts(s: &Session, kind: &str) -> Result<SourceOptions, String> {
-    let (connectors, _) = crate::refresh::connectors(s, &[kind.to_string()], false)?;
+    let (connectors, _) = crate::refresh::connectors(s, &[kind.to_string()], None)?;
     Ok(SourceOptions {
         limits: Limits::default(),
         culture: Some(culture_name(s)),
@@ -1645,7 +1645,7 @@ fn navigate_az_tables(s: &Session, p: &Value) -> Result<Value, String> {
 
 /// The evaluation options of a Navigator listing through the OData connector.
 fn odata_listing(s: &Session) -> Result<SourceOptions, String> {
-    let (connectors, _) = crate::refresh::connectors(s, &["odata".to_string()], false)?;
+    let (connectors, _) = crate::refresh::connectors(s, &["odata".to_string()], None)?;
     Ok(SourceOptions {
         limits: Limits::default(),
         culture: Some(culture_name(s)),
@@ -2331,7 +2331,7 @@ fn navigate_url(s: &Session, p: &Value, kind: &str) -> Result<Value, String> {
 
 /// `source.load`: one import table per item, as one edit (all or nothing).
 pub(crate) fn source_load(s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["tables", "data_root", "allow_connectors"])?;
+    allow(p, &["tables", "data_root", "allow_connectors", "external_links"])?;
     let list = p
         .get("tables")
         .and_then(Value::as_array)
@@ -2354,7 +2354,7 @@ pub(crate) fn source_load(s: &mut Session, p: &Value) -> Result<Value, String> {
             return Err(format!("two tables are named `{name}`"));
         }
         let mut c = json!({"name": name, "m": m});
-        for k in ["data_root", "allow_connectors"] {
+        for k in ["data_root", "allow_connectors", "external_links"] {
             if let Some(v) = p.get(k) {
                 c[k] = v.clone();
             }
