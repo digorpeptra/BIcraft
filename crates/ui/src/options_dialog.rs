@@ -1,5 +1,5 @@
 //! File › Options and settings › Options: a modal dialog arranged as Power BI Desktop's
-//! (docs/desktop.md, "File › Options and settings"): a list of pages on the left under GLOBAL and
+//! (docs/dev/desktop.md, "File › Options and settings"): a list of pages on the left under GLOBAL and
 //! CURRENT FILE, one page at a time on the right with its title and its sections, OK and Cancel at
 //! the bottom right. Every page is drawn from one table, [`ITEMS`]: each row is an option with its
 //! page, section, label, helper text and control; Desktop's options BIcraft does not apply are rows
@@ -36,7 +36,7 @@ pub const FIREWALL: &str = "source.firewall";
 /// The command the Network page opens the form of.
 pub const NETWORK_PROXY: &str = "source.proxy";
 
-/// Type scale (docs/design.md §3): the dialog's title is `Heading`, a page title and a section
+/// Type scale (docs/dev/design.md §3): the dialog's title is `Heading`, a page title and a section
 /// heading are semibold, the rest `Body` and `Small`.
 const TITLE_PT: f32 = 18.0;
 const PAGE_PT: f32 = 16.0;
@@ -438,8 +438,8 @@ pub const ITEMS: &[Item] = &[
             "Évaluations simultanées et mémoire par évaluation",
         ),
         (
-            "each file's parallel loading is set in Current file › Data load; BIcraft sizes its memory itself.",
-            "le chargement parallèle de chaque fichier se règle dans Fichier actuel › Chargement des données ; BIcraft dimensionne lui-même sa mémoire.",
+            "each file's parallel loading is set in Current file › Data load; BIcraft follows the memory that the other programs leave.",
+            "le chargement parallèle de chaque fichier se règle dans Fichier actuel › Chargement des données ; BIcraft suit la mémoire que les autres programmes laissent.",
         ),
     ),
     note(
@@ -462,18 +462,15 @@ pub const ITEMS: &[Item] = &[
             "Comportement des filtres de valeurs pour les nouveaux fichiers",
         ),
         (
-            "BIcraft offers no default for the models it creates.",
-            "BIcraft ne propose pas de valeur par défaut pour les modèles qu'il crée.",
+            "New models have no default to set.",
+            "les nouveaux modèles n'ont pas de valeur par défaut à régler.",
         ),
     ),
     note(
         P::GlobalDataLoad,
         OTHER_LOAD,
         ("Data cache and Q&A cache", "Cache des données et cache de Q&A"),
-        (
-            "Power BI Desktop's own caches; BIcraft's are in Kept on this computer.",
-            "ce sont les caches de Power BI Desktop ; ceux de BIcraft sont dans Gardé sur cet ordinateur.",
-        ),
+        ("See Kept on this computer.", "voir Gardé sur cet ordinateur."),
     ),
     // ---------------------------------------------------------------- Global › Kept on this computer
     text(
@@ -598,8 +595,8 @@ pub const ITEMS: &[Item] = &[
             "Requêtes de base de données natives, révocation des certificats, extensions de données, visuels de carte",
         ),
         (
-            "these options concern Power BI Desktop's own components; BIcraft has no setting for them.",
-            "ces options concernent les composants de Power BI Desktop ; BIcraft n'a pas de réglage pour elles.",
+            "these options concern Power BI Desktop's own components.",
+            "ces options concernent les composants de Power BI Desktop.",
         ),
     ),
     text(
@@ -669,8 +666,8 @@ pub const ITEMS: &[Item] = &[
         NOT_HERE,
         ("Update notifications", "Notifications de mise à jour"),
         (
-            "BIcraft does not update itself.",
-            "BIcraft ne se met pas à jour lui-même.",
+            "New versions are installed by hand.",
+            "les nouvelles versions s'installent à la main.",
         ),
     ),
     note(
@@ -678,8 +675,8 @@ pub const ITEMS: &[Item] = &[
         NOT_HERE,
         ("Send usage data", "Envoyer des données d'utilisation"),
         (
-            "BIcraft sends no usage data.",
-            "BIcraft n'envoie aucune donnée d'utilisation.",
+            "No usage data is sent.",
+            "aucune donnée d'utilisation n'est envoyée.",
         ),
     ),
     note(
@@ -714,10 +711,7 @@ pub const ITEMS: &[Item] = &[
             "Preview feature switches",
             "Activation des fonctionnalités en préversion",
         ),
-        (
-            "BIcraft has no features to switch on.",
-            "BIcraft n'a pas de fonctionnalité à activer.",
-        ),
+        ("There is nothing to switch on.", "il n'y a rien à activer."),
     ),
     it(
         P::SaveRecover,
@@ -737,8 +731,8 @@ pub const ITEMS: &[Item] = &[
             "Stocker les informations de récupération toutes les N minutes",
         ),
         (
-            "BIcraft journals each unsaved edit as it is made (Current file › Auto recovery).",
-            "BIcraft journalise chaque modification non enregistrée au moment où elle est faite (Fichier actuel › Récupération automatique).",
+            "Each unsaved edit is kept as it is made (Current file › Auto recovery).",
+            "chaque modification non enregistrée est gardée au moment où elle est faite (Fichier actuel › Récupération automatique).",
         ),
     ),
     note(
@@ -749,8 +743,8 @@ pub const ITEMS: &[Item] = &[
             "Emplacement local par défaut, dossier de sauvegarde des rapports",
         ),
         (
-            "BIcraft's Save As dialog asks for the folder each time.",
-            "la boîte de dialogue Enregistrer sous de BIcraft demande le dossier à chaque fois.",
+            "Save As asks for the folder each time.",
+            "Enregistrer sous demande le dossier à chaque fois.",
         ),
     ),
     note(
@@ -761,8 +755,8 @@ pub const ITEMS: &[Item] = &[
             "Repères intelligents, alignement de la page, sous-catégories du volet Format, écran de démarrage",
         ),
         (
-            "BIcraft keeps its window preferences (theme, panes, saving) itself.",
-            "BIcraft garde lui-même ses préférences de fenêtre (thème, volets, enregistrement).",
+            "The window preferences (theme, panes, saving) are always kept.",
+            "les préférences de fenêtre (thème, volets, enregistrement) sont toujours gardées.",
         ),
     ),
     note(
@@ -770,8 +764,8 @@ pub const ITEMS: &[Item] = &[
         NOT_HERE,
         ("AI assistant", "Assistant IA"),
         (
-            "BIcraft has no built-in assistant; AI agents work with it through bicraft-cli mcp.",
-            "BIcraft n'a pas d'assistant intégré ; les agents IA travaillent avec lui par bicraft-cli mcp.",
+            "AI agents work through bicraft-cli mcp.",
+            "les agents IA passent par bicraft-cli mcp.",
         ),
     ),
     // ---------------------------------------------------------------- Current file › Data load
@@ -902,10 +896,7 @@ pub const ITEMS: &[Item] = &[
             "Questions in natural language (Q&A) and shared synonyms",
             "Questions en langage naturel (Q&A) et synonymes partagés",
         ),
-        (
-            "BIcraft has no question box over the data.",
-            "BIcraft n'a pas de zone de questions sur les données.",
-        ),
+        ("There is no question box.", "il n'y a pas de zone de questions."),
     ),
     // ---------------------------------------------------------------- Current file › Regional
     text(
@@ -1020,8 +1011,8 @@ pub const ITEMS: &[Item] = &[
             "Désactiver la récupération automatique pour ce fichier",
         ),
         (
-            "BIcraft journals the unsaved edits of every file; Close without saving discards them.",
-            "BIcraft journalise les modifications non enregistrées de chaque fichier ; Fermer sans enregistrer les abandonne.",
+            "The unsaved edits of every file are kept; Close without saving discards them.",
+            "Les modifications non enregistrées de chaque fichier sont gardées ; Fermer sans enregistrer les abandonne.",
         ),
     ),
     // ---------------------------------------------------------------- Current file › Semantic model

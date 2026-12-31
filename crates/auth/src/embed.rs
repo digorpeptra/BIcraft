@@ -1,4 +1,4 @@
-//! Embed tokens (docs/embedding.md, gap G162): short-lived credentials an owner issues so that
+//! Embed tokens (docs/dev/embedding.md, gap G162): short-lived credentials an owner issues so that
 //! another site can show one report of a workspace, view only, in a frame.
 //! Role: authenticate token (server)
 //!
@@ -120,7 +120,7 @@ impl EmbedKey {
     }
 }
 
-/// What a frame's reader may export (docs/embedding.md, "Export and print"): nothing unless the
+/// What a frame's reader may export (docs/dev/embedding.md, "Export and print"): nothing unless the
 /// token says so.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Exports {
@@ -184,7 +184,7 @@ pub struct EmbedGrant {
 impl EmbedGrant {
     /// What the token grants, as a short stable key (hex SHA-256 of the workspace, the file, the
     /// roles, the user, the custom data and the exports): two tokens with the same scope open the same report
-    /// the same way, so a frame handed a renewed token keeps its view (docs/embedding.md, "Renewal
+    /// the same way, so a frame handed a renewed token keeps its view (docs/dev/embedding.md, "Renewal
     /// in the frame"). Not the language: a renewed token may give another, and the view goes on in it.
     pub fn scope(&self) -> String {
         let doc = json!([

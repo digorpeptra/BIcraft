@@ -186,6 +186,11 @@ impl Dialect for Pg {
     fn upper(&self, operand: &str) -> String {
         format!("UPPER({operand} COLLATE \"C\")")
     }
+
+    /// (`operand` is under `COLLATE "C"`, whose ranges are of code points)
+    fn beyond_ascii(&self, operand: &str) -> Option<String> {
+        Some(format!("({operand}) ~ '[^ -~]'"))
+    }
 }
 
 /// Amazon Redshift's dialect of [`sql_text`].
@@ -484,6 +489,8 @@ fn grouped<D: Dialect>(
                 let e = match f {
                     // of doubles: the middle value, or the mean of the middle two
                     ListFn::Median => format!("percentile_cont(0.5) WITHIN GROUP (ORDER BY {e})"),
+                    // (of numbers of any kind, in double precision, as M's)
+                    ListFn::Average => format!("avg(CAST({e} AS double precision))"),
                     f => format!("{}({e})", f.sql()),
                 };
                 if kind == RowKind::Whole && *f == ListFn::Sum {
@@ -682,6 +689,20 @@ mod tests {
     }
 
     /// Two nulls match, each kind of join is written, and the rows of a query are read as a table.
+    /// A text in any case, whatever is beyond ASCII with it, and the rows a condition does not keep.
+    #[test]
+    fn texts_in_any_case_and_contraries() {
+        let p = Pred::Not(Box::new(Pred::AnyCase {
+            column: "c".into(),
+            values: vec!["O'Neil".into()],
+            collation: None,
+        }));
+        assert_eq!(
+            sql_text::predicate(&mut Pg::default(), &p).unwrap(),
+            "CASE WHEN (UPPER(RTRIM(\"c\") COLLATE \"C\") IN ('O''NEIL') OR (\"c\" COLLATE \"C\") ~ '[^ -~]') THEN 0 ELSE 1 END = 1"
+        );
+    }
+
     #[test]
     fn rows_of_a_query_and_the_kinds_of_a_join() {
         let key = JoinKey {
@@ -911,6 +932,27 @@ mod tests {
             select(&q, "t", &cols(), &[]).unwrap(),
             "SELECT SUM(\"big\") AS \"sbig\", CAST(SUM(\"id\") AS bigint) AS \"sid\", SUM(CAST(\"big\" AS \
              double precision) * CAST(\"id\" AS double precision)) AS \"p\" FROM t HAVING COUNT(*) > 0"
+        );
+    }
+
+    /// M's average is a double: the server's own of whole numbers is a decimal.
+    #[test]
+    fn an_average_is_made_in_double_precision() {
+        use bicraft_data::connect::{ListFn, RowExpr};
+        let q = RemoteQuery {
+            group: Some(Grouping {
+                keys: vec![],
+                aggregates: vec![Aggregate {
+                    name: "a".into(),
+                    function: AggFn::Row(ListFn::Average, RowExpr::Column("big".into())),
+                }],
+            }),
+            ..Default::default()
+        };
+        let sql = select(&q, "t", &cols(), &[]).unwrap();
+        assert!(
+            sql.contains("avg(CAST(") && sql.contains(" AS double precision))"),
+            "{sql}"
         );
     }
 

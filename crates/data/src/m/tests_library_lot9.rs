@@ -148,7 +148,7 @@ fn pdf_tables_says_why_a_page_or_a_file_is_not_read() {
     let enc = w.add("<< /Filter /Standard /V 1 /R 2 /O <00> /U <00> /P -4 >>");
     refused(
         &tables(&w.finish(root, &format!("/Encrypt {enc} 0 R")), ""),
-        "encrypted",
+        "protected by a password",
     );
     fails("Pdf.Tables(#binary({1, 2, 3}))");
     fails("Pdf.Tables(\"not binary\")");

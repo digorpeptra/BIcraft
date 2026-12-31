@@ -1,5 +1,5 @@
 //! What Power BI Desktop 2.161.851.0 answered on 2026-12-28 of numbers, dates and formats
-//! (`docs/desktop-session.md`), each question asked in every way of answering, the plan by blocks among them.
+//! (`docs/dev/desktop-session.md`), each question asked in every way of answering, the plan by blocks among them.
 
 use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};

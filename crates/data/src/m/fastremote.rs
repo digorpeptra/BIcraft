@@ -189,7 +189,9 @@ fn value_typed(
     errors_as_null: bool,
     sink: Option<CountSink<'_>>,
 ) -> Result<Outcome, Error> {
-    let Some(r) = remote::streamable(&v) else {
+    // (the values of the stream's columns say no offset: whoever shows them asks for the rows)
+    let shown = |r: &Rc<Remote>| interp.moments && remote::may_be_zoned(r);
+    let Some(r) = remote::streamable(&v).filter(|r| !shown(r)) else {
         let forced = remote::force_value(interp, v);
         return super::finish_table(forced).map(Outcome::Whole);
     };
@@ -363,8 +365,8 @@ impl Builder<'_> {
             if let Some(t) = &to {
                 c.ty = t.clone();
             }
-            let noted = to.as_ref().filter(|t| convert::rounds(t));
-            self.losing.push(noted.and_then(|_| interp.losing(&rc.name)));
+            let noted = to.as_ref().and_then(|t| interp.losing(&rc.name, t));
+            self.losing.push(noted);
             self.to.push(to);
             self.declared
                 .push(super::column_type(&c.ty).map_err(Error::UnsupportedSource)?);
@@ -531,11 +533,8 @@ impl Builder<'_> {
         if let (Some(Some(to)), Some(typing)) = (self.to.get(ci), self.typing)
             && !matches!(v, Value::Error(_))
         {
-            if let Some(Some(l)) = self.losing.get(ci)
-                && let Some(x) = convert::with_decimals(&v, &typing.culture)
-            {
-                l.note(x);
-            }
+            let losing = self.losing.get(ci).and_then(Option::as_ref);
+            convert::note_changed(losing, &v, &typing.culture);
             v = Value::store(convert_to(&v, to, &typing.culture)).map_err(stopped)?;
         }
         if matches!(v, Value::Error(_))

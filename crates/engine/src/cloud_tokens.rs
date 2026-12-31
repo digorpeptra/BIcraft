@@ -24,6 +24,20 @@ const MAX_HOSTS: usize = 1000;
 pub struct CloudTokens {
     snowflake: Arc<Mutex<HashMap<String, bicraft_snowflake::Token>>>,
     databricks: Arc<Mutex<HashMap<String, bicraft_databricks::Token>>>,
+    /// Whether a workspace's large results may come through its cloud storage, where it was chosen.
+    links: Arc<Mutex<HashMap<String, bool>>>,
+}
+
+/// Turns Databricks' large results through cloud storage on or off where nobody chose.
+const LINKS_ENV: &str = "BICRAFT_DATABRICKS_EXTERNAL_LINKS";
+
+/// Whether Databricks' large results come through the workspace's cloud storage when neither the command
+/// nor the workspace's own setting says: on the user's computer yes, on a server only when who runs it says
+/// so, since the rows then come from another host than the workspace.
+pub(crate) fn links_by_default(s: &Session) -> bool {
+    let set = bicraft_env::var(LINKS_ENV).ok();
+    set.and_then(|v| bicraft_data::wire::flag(&v))
+        .unwrap_or(s.server_config().is_none())
 }
 
 impl std::fmt::Debug for CloudTokens {
@@ -65,14 +79,28 @@ impl CloudTokens {
         }
     }
 
-    /// The hosts a token is kept for: (kind, host), sorted.
+    /// The choice kept for the Databricks workspace `server`.
+    pub fn links(&self, server: &str) -> Option<bool> {
+        let h = host("databricks", server).ok()?;
+        lock(&self.links).get(&h).copied()
+    }
+
+    /// What the Databricks connector asks for a workspace host's choice.
+    pub(crate) fn databricks_links(&self) -> bicraft_databricks::HostLinks {
+        let map = Arc::clone(&self.links);
+        Arc::new(move |h: &str| lock(&map).get(&h.to_ascii_lowercase()).copied())
+    }
+
+    /// The hosts a token or a choice is kept for: (kind, host), sorted.
     pub fn list(&self) -> Vec<(&'static str, String)> {
         let mut out: Vec<(&'static str, String)> = lock(&self.snowflake)
             .keys()
             .map(|h| ("snowflake", h.clone()))
             .chain(lock(&self.databricks).keys().map(|h| ("databricks", h.clone())))
+            .chain(lock(&self.links).keys().map(|h| ("databricks", h.clone())))
             .collect();
         out.sort();
+        out.dedup();
         out
     }
 
@@ -89,16 +117,24 @@ impl CloudTokens {
     }
 }
 
-/// `source.credentials {kind: snowflake | databricks, server, token?, authentication?, clear?}`.
+/// `source.credentials {kind: snowflake | databricks, server, token?, authentication?, clear?}`, and for
+/// Databricks `external_links?`, alone or with a token.
 pub(crate) fn source_credentials(s: &mut Session, p: &Value, kind: &'static str) -> Result<Value, String> {
-    allow(p, &["kind", "server", "authentication", "token", "clear"])?;
+    let mut known = vec!["kind", "server", "authentication", "token", "clear"];
+    if kind == "databricks" {
+        known.push("external_links");
+    }
+    allow(p, &known)?;
     let server = str_param(p, "server")?;
     let h = host(kind, server)?;
     let tokens = &s.cloud_tokens;
     if opt_bool(p, "clear")?.unwrap_or(false) {
         let cleared = match kind {
             "snowflake" => lock(&tokens.snowflake).remove(&h).is_some(),
-            _ => lock(&tokens.databricks).remove(&h).is_some(),
+            _ => {
+                let links = lock(&tokens.links).remove(&h).is_some();
+                lock(&tokens.databricks).remove(&h).is_some() || links
+            }
         };
         return Ok(json!({"kind": kind, "server": h, "stored": false, "cleared": cleared}));
     }
@@ -116,6 +152,21 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value, kind: &'static str)
                     "personal access token"
                 }
             ));
+        }
+    }
+    let links = opt_bool(p, "external_links")?;
+    if let Some(on) = links {
+        let mut m = lock(&tokens.links);
+        if !m.contains_key(&h) && m.len() >= MAX_HOSTS {
+            return Err(format!(
+                "this session already keeps {MAX_HOSTS} {kind} workspaces"
+            ));
+        }
+        m.insert(h.clone(), on);
+        if p.get("token").is_none_or(Value::is_null) {
+            drop(m);
+            let stored = tokens.has(kind, &h);
+            return Ok(json!({"kind": kind, "server": h, "external_links": on, "stored": stored}));
         }
     }
     let text = match p.get("token") {
@@ -153,7 +204,11 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value, kind: &'static str)
             m.insert(h.clone(), t);
         }
     }
-    Ok(json!({"kind": kind, "server": h, "authentication": "token", "stored": true}))
+    let mut out = json!({"kind": kind, "server": h, "authentication": "token", "stored": true});
+    if let Some(on) = links {
+        out["external_links"] = json!(on);
+    }
+    Ok(out)
 }
 
 /// Tests of other crates (the UI's kittests): a connector's requests for `host` go to a fake on

@@ -73,7 +73,7 @@ enum Mark {
 
 impl<'a> Frame<'a> {
     fn new(d: &'a Data, o: Opts<'a>, k: &'a Look, boxes: &'a [Group], w: f64, h: f64) -> Self {
-        let tx = text_at(o.0, "x", k.name, k.label);
+        let tx = text_at(o.0, "x", k.name, &k.label);
         Self {
             d,
             o,
@@ -83,8 +83,8 @@ impl<'a> Frame<'a> {
             lang: lang_in(d),
             show_x: d.col("category", 0).is_some() && tx.shown(true),
             tx,
-            tl: text_at(o.0, "labels", k.value, k.label),
-            ty: text_at(o.0, "y", k.tick, k.text),
+            tl: text_at(o.0, "labels", k.value, &k.label),
+            ty: text_at(o.0, "y", k.tick, &k.text),
             mean: o.choice("box", "center", &CENTERS) == "mean",
             w,
             h,
@@ -148,7 +148,7 @@ impl<'a> Frame<'a> {
                 y,
                 (*s).to_string(),
                 k.name,
-                k.text,
+                &k.text,
                 "start",
                 0.0,
             ));
@@ -169,7 +169,7 @@ impl<'a> Frame<'a> {
                 .map(|s| fit(s, wide - 6.0, size))
                 .unwrap_or_default();
             out.push(dressed(
-                text(right - 6.0, mid(g), s, size, self.k.label, "end", 0.0),
+                text(right - 6.0, mid(g), s, size, &self.k.label, "end", 0.0),
                 &self.tx,
             ));
         }
@@ -352,6 +352,7 @@ pub(super) fn ranges(
         return;
     }
     k.push_card(out, w, h);
+    u.chart = Some([left, top, right - left, bottom - top]);
     plot_back(out, &ln, left, right, top, bottom);
     if o.axis(false).gridlines {
         x_grid(out, &ln, &dom, left, right, top, bottom);
@@ -374,7 +375,7 @@ pub(super) fn ranges(
     let pieces = PIECES.min((ALL_PIECES / n as f64).floor()).max(1.0);
     for (g, (_, s, rows, _)) in boxes.iter().skip(view.first).take(n).enumerate() {
         let y = mid(g);
-        let track = plain_bar(k, left, y - t / 2.0, right - left, t, k.empty);
+        let track = plain_bar(k, left, y - t / 2.0, right - left, t, &k.empty);
         out.push(track.inked(Ink::Empty));
         let first = out.len();
         let (x1, x2) = (scale(&dom, left, right, s.min), scale(&dom, left, right, s.max));
@@ -404,7 +405,7 @@ pub(super) fn ranges(
         if figured {
             for (v, x, anchor) in [(s.min, left - 8.0, "end"), (s.max, right + 8.0, "start")] {
                 let s = f.figure(v, most);
-                out.push(dressed(text(x, y, s, size, k.label, anchor, 0.0), &f.tl));
+                out.push(dressed(text(x, y, s, size, &k.label, anchor, 0.0), &f.tl));
             }
         }
         let marks: Vec<usize> = (first..out.len()).collect();
@@ -498,6 +499,7 @@ pub(super) fn values(
         shown().map(|(_, b)| b.3.len().saturating_sub(share)).sum(),
     );
     k.push_card(out, w, h);
+    u.chart = Some([left, top, right - left, bottom - top]);
     plot_back(out, &ln, left, right, top, bottom);
     if o.axis(true).gridlines {
         x_grid(out, &ln, &dom, left, right, top, bottom);
@@ -558,7 +560,7 @@ pub(super) fn values(
             let s = f.figure(f.center(s), most);
             let x = inside(x, &s, size, w);
             out.push(dressed(
-                text(x, y0 + size / 2.0, s, size, k.label, "middle", 0.0),
+                text(x, y0 + size / 2.0, s, size, &k.label, "middle", 0.0),
                 &f.tl,
             ));
         }

@@ -1,10 +1,10 @@
 //! Standard deviations, variances and medians of columns of many values by many groups
-//! (`Acc::Counts`, `preview_eval_storage.rs`) against the evaluator without the storage engine:
+//! (`Acc::Counts` and `Acc::Moments`, `preview_eval_storage.rs`) against the evaluator without the storage engine:
 //! random star schemas (`preview_eval_storage_fuzz.rs`), the same bits.
 
 use serde_json::json;
 
-use super::storage::{counts_hits, set_histogram_limit};
+use super::storage::{counts_hits, numbers_hits, set_histogram_limit, squares_hits};
 use super::storage_fuzz::{Rng, Spec, model, spec};
 use super::storage_tests::evaluate;
 
@@ -12,7 +12,8 @@ use super::storage_tests::evaluate;
 fn spreads_of_many_values_by_group_are_the_bits_of_the_cells_one_by_one() {
     // (a histogram of a few hundred slots instead of millions)
     set_histogram_limit(1 << 9);
-    let (mut asked, mut fast) = (0u64, 0u64);
+    let (mut asked, mut squared, mut spreads) = (0u64, 0u64, 0u64);
+    let (mut medians, mut fast) = (0u64, 0u64);
     let mut failures = Vec::new();
     for seed in 0x59_0001..0x59_0001 + 8u64 {
         let mut r = Rng(seed);
@@ -25,7 +26,9 @@ fn spreads_of_many_values_by_group_are_the_bits_of_the_cells_one_by_one() {
             let one = |r: &mut Rng| {
                 let of = format!(
                     "{}({})",
-                    r.pick(&["STDEV.P", "STDEV.S", "VAR.P", "VAR.S", "MEDIAN"]),
+                    r.pick(&[
+                        "STDEV.P", "STDEV.S", "VAR.P", "VAR.S", "MEDIAN", "MEDIAN", "MEDIAN"
+                    ]),
                     r.pick(&[
                         "Ventes[Montant]",
                         "Ventes[Montant]",
@@ -63,10 +66,15 @@ fn spreads_of_many_values_by_group_are_the_bits_of_the_cells_one_by_one() {
                 .replace("CALCULATE(B)", &format!("CALCULATE({b})"));
             let reference = evaluate(&mut s, &q, false);
             s.execute("dax.clear_cache", &json!({})).unwrap();
-            let before = counts_hits();
+            let before = (counts_hits() + numbers_hits(), squares_hits());
             let got = evaluate(&mut s, &q, true);
             asked += 1;
-            fast += u64::from(counts_hits() > before);
+            let median = q.contains("MEDIAN");
+            medians += u64::from(median);
+            fast += u64::from(median && counts_hits() + numbers_hits() > before.0);
+            let spread = q.contains("STDEV") || q.contains("VAR.");
+            spreads += u64::from(spread);
+            squared += u64::from(spread && squares_hits() > before.1);
             if reference != got {
                 failures.push(format!(
                     "seed {seed} {sp:?}\n  {q}\n  reference {reference:?}\n  got       {got:?}"
@@ -75,12 +83,15 @@ fn spreads_of_many_values_by_group_are_the_bits_of_the_cells_one_by_one() {
         }
     }
     set_histogram_limit(1 << 22);
-    println!("{asked} asked, {fast} by lists of values");
+    println!(
+        "{asked} asked, {fast} of {medians} by the values of each group, {squared} of {spreads} by sums of squares"
+    );
     assert!(
         failures.is_empty(),
         "{} differ:\n{}",
         failures.len(),
         failures.join("\n")
     );
-    assert!(fast * 4 >= asked, "{fast} of {asked}");
+    assert!(fast * 4 >= medians * 3, "{fast} of {medians}");
+    assert!(squared * 4 >= spreads * 3, "{squared} of {spreads}");
 }

@@ -125,13 +125,15 @@ pub fn entries() -> Vec<&'static str> {
 }
 
 /// The palette's rows for `query`: every match, best first; with no query, the recent commands
-/// first, then every command in ribbon order (tabs, menus, palette-only).
+/// first, then every command in ribbon order (tabs, menus, palette-only). A reader has none of the
+/// commands about the editors ([`registry::EDITORS`]).
 pub fn rows(app: &App, query: &str) -> Vec<Row> {
     let l = app.lang;
     let recent = &app.prefs.commands;
     let mut scored: Vec<(i64, usize, &'static Cmd)> = registry::COMMANDS
         .iter()
         .enumerate()
+        .filter(|(_, c)| !(app.reads_only() && registry::EDITORS.contains(&c.id)))
         .filter_map(|(i, c)| {
             let r = recent.iter().position(|x| x == c.id);
             if query.trim().is_empty() {

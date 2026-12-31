@@ -1,5 +1,5 @@
 //! Why a visual has no values, as a code its drawings word in the reader's language (`data.cause`,
-//! docs/view-snapshot.md; the words: `bicraft_render::without`), and what the answer of a command that
+//! docs/dev/view-snapshot.md; the words: `bicraft_render::without`), and what the answer of a command that
 //! draws pages says before anything else: those visuals, and those shown without some of their filters.
 //! Role: describe error
 
@@ -18,8 +18,9 @@ pub(super) fn of_roles(mut d: Value) -> Value {
 }
 
 /// Says in `d`, a visual's data without values, why it has none, unless it is said already or
-/// nothing here tells: the reason alone is then shown.
-pub(crate) fn tell(d: &mut Value) {
+/// nothing here tells: the reason alone is then shown. `refresh`: what the last refresh failed by
+/// ([`of_refresh`]), which is why there are no data yet.
+pub(crate) fn tell(d: &mut Value, refresh: Option<&'static str>) {
     let text = |k: &str| d.get(k).and_then(Value::as_str).unwrap_or_default();
     // (an error of DAX's is in `error`, with the measure that gives it)
     if d.get("cause").is_some() || d.get("error").is_some_and(Value::is_object) {
@@ -28,8 +29,33 @@ pub(crate) fn tell(d: &mut Value) {
     if let Some(cause) = cause(text("status"), text("reason"))
         && let Some(o) = d.as_object_mut()
     {
+        let cause = refresh.filter(|_| cause == "no_data").unwrap_or(cause);
         o.insert("cause".into(), json!(cause));
     }
+}
+
+/// Whether `why` says that a question needed more memory than it may have.
+pub(crate) fn is_of_memory(why: &str) -> bool {
+    [
+        general::NO_ROOM,
+        "more memory than",
+        "over the memory budget",
+        "over what the memory budget",
+    ]
+    .iter()
+    .any(|p| why.contains(p))
+}
+
+/// The cause of the visuals without data after a refresh that loaded nothing with the error `e`; `None`
+/// when it was cancelled, or never started. The drawings name no path: who reads the report may not know it.
+pub(crate) fn of_refresh(e: &str) -> Option<&'static str> {
+    if !e.contains("nothing was refreshed") || e.contains(crate::CANCELLED) {
+        return None;
+    }
+    Some(match e.contains(bicraft_data::NO_SUCH_FILE) {
+        true => "refresh_file",
+        false => "refresh_failed",
+    })
 }
 
 fn cause(status: &str, why: &str) -> Option<&'static str> {
@@ -38,16 +64,8 @@ fn cause(status: &str, why: &str) -> Option<&'static str> {
         "ok" | "" => return None,
         "pending" if says(&["paused"]) => "paused",
         "pending" => "reading",
-        _ if bicraft_mem::Refused::is_said_in(why)
-            || says(&[
-                general::NO_ROOM,
-                "more memory than",
-                "over the memory budget",
-                "over what the memory budget",
-            ]) =>
-        {
-            "memory"
-        }
+        _ if bicraft_mem::Refused::is_of_the_machine(why) => "memory_machine",
+        _ if bicraft_mem::Refused::is_said_in(why) || is_of_memory(why) => "memory",
         _ if says(&[general::TIME_CAP, general::WORK_CAP]) => "time",
         _ if says(&[crate::CANCELLED]) => "cancelled",
         _ if why == crate::refusal::FAULT_IN_VIEW => "fault",

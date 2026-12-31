@@ -14,4 +14,4 @@ signatures.json (M11.40):
   an EVALUATE query); its state is read from the model's measure schema rowset and, when
   accepted, the measure is evaluated at the grand total. Minimum and maximum argument counts are
   the numbers the engine states in its argument-count errors for calls with 0 and 40 arguments.
-  See docs/dax-oracle.md "Signature corpus".
+  See docs/dev/dax-oracle.md "Signature corpus".

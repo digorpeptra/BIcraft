@@ -15,7 +15,10 @@
 //! data}]` (base64, at most [`MAX_CLIP_IMAGE_BYTES`]), the report images its visuals show
 //! (an image visual's picture, a visual's background image), so a paste into another report
 //! keeps them: each one is checked as `image.add` checks a file, reused when the target has the
-//! same name with the same bytes, else registered under a file of its own.
+//! same name with the same bytes, else registered under a file of its own. BIcraft's own visuals
+//! bring their package with them, and `fields: [{field, kind, type?, roles}]` says what the
+//! visuals show, so that a paste into another model can offer fields of its own instead
+//! (`visual.paste {fields}`, `missing` in its answer: [`crate::field_swap`]).
 //!
 //! **Groups** (`visualGroup` containers, `parentGroupName` members): member positions are page
 //! positions, as PBIR writes them; a group's rectangle is refitted to its members after they move
@@ -387,6 +390,27 @@ pub(crate) fn visual_copy(s: &Session, p: &Value) -> Result<Value, String> {
     let mut clip = clip_with_mobile(r, page, &names)?;
     let mut warnings = Vec::new();
     clip_images(r, &mut clip, &mut warnings);
+    // what its fields are, for a report whose model does not have them
+    let copied: Vec<Visual> = clip
+        .get("visuals")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.get("name").and_then(Value::as_str))
+        .filter_map(|n| page.visuals.iter().find(|v| v.name == n).cloned())
+        .collect();
+    let patterns = crate::patterns::for_clip(r, &copied);
+    if !patterns.is_null()
+        && let Some(o) = clip.as_object_mut()
+    {
+        o.insert("patterns".into(), patterns);
+    }
+    let fields = crate::field_swap::describe(s.model.as_ref(), &copied);
+    if fields.as_array().is_some_and(|f| !f.is_empty())
+        && let Some(o) = clip.as_object_mut()
+    {
+        o.insert("fields".into(), fields);
+    }
     let count = clip.get("visuals").and_then(Value::as_array).map_or(0, Vec::len);
     let images = clip.get("images").and_then(Value::as_array).map_or(0, Vec::len);
     Ok(json!({"page": page.name, "count": count, "images": images, "clip": clip, "warnings": warnings}))
@@ -685,6 +709,7 @@ fn paste_into(
     for v in &visuals {
         if let Some(t) = &v.visual_type
             && !KNOWN_VISUAL_TYPES.contains(&t.as_str())
+            && crate::builtin_visuals::find(t).is_none()
         {
             warnings.push(format!(
                 "visual `{}`: `{t}` is not a built-in visual type; it must be a custom visual installed in the report",
@@ -733,7 +758,7 @@ fn paste_into(
 }
 
 pub(crate) fn visual_paste(s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["page", "clip", "x", "y", "mobile"])?;
+    allow(p, &["page", "clip", "x", "y", "mobile", "fields"])?;
     let key = str_param(p, "page")?;
     let mobile = crate::params::opt_bool(p, "mobile")?.unwrap_or(false);
     let clip = p
@@ -754,11 +779,65 @@ pub(crate) fn visual_paste(s: &mut Session, p: &Value) -> Result<Value, String> 
     };
     let r = report_ref(s)?;
     let pi = page_index(r, key)?;
+    let (visuals, docs, replaced) = match p.get("fields") {
+        None | Some(Value::Null) => (visuals, docs, Vec::new()),
+        Some(fields) => {
+            let m = s
+                .model
+                .as_ref()
+                .ok_or("`fields` names fields of the model, and none is open")?;
+            crate::field_swap::swap(m, visuals, docs, fields)?
+        }
+    };
+    let missing = match &s.model {
+        Some(m) => crate::field_swap::missing(m, &visuals, clip.get("fields")),
+        None => Vec::new(),
+    };
+    let types: Vec<String> = visuals.iter().filter_map(|v| v.visual_type.clone()).collect();
+    let mut visuals = visuals;
+    let lost = crate::patterns::from_clip(s, clip.get("patterns"), &mut visuals);
     let mut out = paste_into(s, pi, visuals, images, at)?;
     if mobile {
         paste_on_phone(s, pi, docs, &mut out)?;
     }
+    let (installed, failed) = install_own(s, &types);
+    if let Some(o) = out.as_object_mut() {
+        if !replaced.is_empty() {
+            o.insert("replaced".into(), Value::Array(replaced));
+        }
+        o.insert("missing".into(), Value::Array(missing));
+        if !installed.is_empty() {
+            o.insert("installed".into(), json!(installed));
+        }
+        if let Some(Value::Array(w)) = o.get_mut("warnings") {
+            w.extend(lost.map(Value::String));
+            w.extend(failed.into_iter().map(Value::String));
+        }
+    }
     Ok(out)
+}
+
+/// Puts in the report the packages of BIcraft's own visuals among `types` that it does not have,
+/// as `visual.add` does: a visual copied from another report draws in this one. Returns the names
+/// of those added, and why the others could not be.
+fn install_own(s: &mut Session, types: &[String]) -> (Vec<&'static str>, Vec<String>) {
+    let (mut installed, mut failed) = (Vec::new(), Vec::new());
+    let mut seen: Vec<&'static str> = Vec::new();
+    for b in types.iter().filter_map(|t| crate::builtin_visuals::find(t)) {
+        if seen.contains(&b.guid) {
+            continue;
+        }
+        seen.push(b.guid);
+        match crate::builtin_visuals::ensure(s, b) {
+            Ok(true) => installed.push(b.name),
+            Ok(false) => {}
+            Err(e) => failed.push(format!(
+                "the {} visual is not in this report: {e}",
+                b.display_name
+            )),
+        }
+    }
+    (installed, failed)
 }
 
 pub(crate) fn visual_duplicate(s: &mut Session, p: &Value) -> Result<Value, String> {

@@ -63,11 +63,17 @@ fn press(h: &mut Harness<'_, App>, key: Key) {
     steps(h, 2);
 }
 
-/// The answer the window holds once the refresh is done.
+/// The answer of the refresh once it is done: the status bar says it, and its window is gone.
 fn answer(h: &mut Harness<'_, App>) -> Value {
     for _ in 0..400 {
         if let Some(("model.refresh", Some(r))) = &h.state().cmd.result {
-            return r.clone().unwrap_or_else(|e| panic!("the refresh failed: {e}"));
+            panic!("the refresh has something to tell: {r:?}");
+        }
+        if let Some((line, v)) = h.state_mut().cmd.told.take() {
+            assert!(h.state().cmd.result.is_none());
+            assert_eq!(h.state().status, line);
+            h.state_mut().cmd.told = Some((line, v.clone()));
+            return v;
         }
         h.step();
     }
@@ -95,10 +101,13 @@ fn f5_refreshes_an_open_pbix_and_shows_the_tables() {
     assert_eq!(a["tables"][0]["table"], "Sales", "{a}");
     assert_eq!(a["tables"][0]["rows"], 3, "{a}");
     steps(&mut h, 3);
-    // the window: the summary line and the grid's table column
+    // Details: the window, its summary line and the grid's table column
+    h.get_by_label("Details").click();
+    steps(&mut h, 3);
+    assert!(h.state().cmd.result.is_some());
     let line = crate::ribbon::refresh_summary(&a, crate::i18n::Lang::En);
     assert!(line.starts_with("✓ 1 tables refreshed, 0 kept"), "{line}");
-    h.get_by_label(&line);
+    assert!(h.query_all_by_label(&line).count() > 0);
     // Escape closes it
     press(&mut h, Key::Escape);
     assert!(h.state().cmd.result.is_none());
@@ -169,9 +178,7 @@ fn a_second_refresh_reuses_the_unchanged_query_and_the_full_box_runs_it_again() 
     let mut h = open(Caps::DESKTOP, &path);
     press(&mut h, Key::F5);
     answer(&mut h);
-    // closed: the next frame no longer has the window, whose keys are its own
-    h.state_mut().cmd.result = None;
-    steps(&mut h, 1);
+    h.state_mut().cmd.told = None;
     press(&mut h, Key::F5);
     let a = answer(&mut h);
     assert_eq!(a["reused"], json!(["Sales"]), "{a}");

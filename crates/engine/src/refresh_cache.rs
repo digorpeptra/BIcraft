@@ -38,12 +38,19 @@ pub(crate) struct Entry {
     pub table: String,
     pub key: u64,
     pub sources: Vec<(SourceKind, PathBuf)>,
+    /// What the refresh that read them said of its values ([`remarks`]): true of them as long as they stay.
+    pub said: Vec<String>,
 }
 
 /// What a partition's rows depend on besides its sources' stamps: its M text, the queries and
 /// parameters it references, the culture, file roots, privacy levels, local offset, limits and
 /// the connectors allowed. The UTC clock is not part of it: a query that reads it is volatile.
 pub(crate) fn options_text(expr: &str, o: &SourceOptions) -> String {
+    // (what a step holds in memory changes no row, and follows the memory of the machine)
+    let limits = bicraft_data::Limits {
+        held_bytes: 0,
+        ..o.limits
+    };
     format!(
         "{expr}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{}\u{1}{}\u{1}{:?}",
         o.shared,
@@ -52,7 +59,7 @@ pub(crate) fn options_text(expr: &str, o: &SourceOptions) -> String {
         o.privacy,
         o.clock_local_offset_minutes,
         o.local_zone,
-        o.limits,
+        limits,
         o.strict_errors,
         o.stored_text,
         o.connectors.names(),
@@ -95,9 +102,27 @@ fn unread_remark(table: &str, trace: &Trace) -> Option<String> {
 
 /// What a load says of the numbers of `table` that a type of whole numbers rounded, which raises no error: a
 /// type found from the first rows of a source loses the decimals of the later ones without a word.
-pub(crate) fn rounded_remark(table: &str, trace: &Trace) -> Option<String> {
+fn rounded_remark(table: &str, trace: &Trace) -> Option<String> {
+    let said = some_of(&trace.rounded_columns())?;
+    Some(format!(
+        "table '{table}': numbers with decimals are rounded to whole ones by their column's type, in {said}: \
+         give the column a decimal type in the query to keep them"
+    ))
+}
+
+/// What a load says of the texts of `table` read as numbers although their separators are not where thousands
+/// are: `1,5` is 15 to a culture that groups with commas, without an error.
+fn misgrouped_remark(table: &str, trace: &Trace) -> Option<String> {
+    let said = some_of(&trace.misgrouped_columns())?;
+    Some(format!(
+        "table '{table}': numbers are read past separators that are not between thousands, in {said}: if these \
+         are decimal separators, give the type step the culture of the source"
+    ))
+}
+
+/// Columns, each with one of its numbers; `None`: none.
+fn some_of(columns: &[(String, f64)]) -> Option<String> {
     const MOST: usize = 10;
-    let columns = trace.rounded_columns();
     let mut said: Vec<String> = columns
         .iter()
         .take(MOST)
@@ -106,20 +131,26 @@ pub(crate) fn rounded_remark(table: &str, trace: &Trace) -> Option<String> {
     if columns.len() > MOST {
         said.push(format!("{} more columns", columns.len() - MOST));
     }
-    (!said.is_empty()).then(|| {
-        format!(
-            "table '{table}': numbers with decimals are rounded to whole ones by their column's type, in {}: \
-             give the column a decimal type in the query to keep them",
-            said.join(", ")
-        )
-    })
+    (!said.is_empty()).then(|| said.join(", "))
 }
 
-/// [`unread_remark`] and [`rounded_remark`].
+/// [`unread_remark`], [`rounded_remark`] and [`misgrouped_remark`].
 pub(crate) fn remarks(table: &str, trace: &Trace) -> impl Iterator<Item = String> {
     unread_remark(table, trace)
         .into_iter()
         .chain(rounded_remark(table, trace))
+        .chain(misgrouped_remark(table, trace))
+}
+
+/// What a refresh says of `table` when its query answers with the columns and no row where the last one had
+/// `before`: every figure over it is blank from now on, which a source that has not been filled yet does too.
+pub(crate) fn emptied_remark(table: &str, before: usize, now: usize) -> Option<String> {
+    (before > 0 && now == 0).then(|| {
+        format!(
+            "table '{table}': its source has the columns and no row, so the table is empty now; it had {before} \
+             rows before this refresh"
+        )
+    })
 }
 
 impl Entry {
@@ -138,6 +169,7 @@ impl Entry {
             table: table.to_string(),
             key: key(definition, options, &stamps),
             sources: read.into_iter().map(|(k, p, _)| (k, p)).collect(),
+            said: remarks(table, trace).collect(),
         })
     }
 
@@ -161,7 +193,10 @@ impl Entry {
             .iter()
             .map(|(k, p)| json!([k.name(), p.to_string_lossy()]))
             .collect();
-        let v = json!({"table": self.table, "key": format!("{:016x}", self.key), "sources": sources});
+        let mut v = json!({"table": self.table, "key": format!("{:016x}", self.key), "sources": sources});
+        if let Some(o) = v.as_object_mut().filter(|_| !self.said.is_empty()) {
+            o.insert("said".into(), json!(self.said));
+        }
         (NOTE.to_string(), v.to_string())
     }
 
@@ -178,7 +213,14 @@ impl Entry {
             let kind = SourceKind::from_name(s.get(0)?.as_str()?)?;
             sources.push((kind, PathBuf::from(s.get(1)?.as_str()?)));
         }
-        Some(Self { table, key, sources })
+        let said = v.get("said").and_then(Value::as_array).into_iter().flatten();
+        let said = said.filter_map(|s| s.as_str().map(str::to_string)).collect();
+        Some(Self {
+            table,
+            key,
+            sources,
+            said,
+        })
     }
 }
 

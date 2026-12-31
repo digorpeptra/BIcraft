@@ -1,5 +1,5 @@
 //! The totals and subtotals of a table or a matrix that could not be computed, for want of time or of memory,
-//! or because nothing computes them (docs/drawing-limits.md "What was cut short").
+//! or because nothing computes them (docs/dev/drawing-limits.md "What was cut short").
 //!
 //! The renderer and the page add up the rows in the place of a total that is not there. That is the total
 //! where the value is a sum or a count of rows, over groups that share none, all of them there; anywhere else (an
@@ -72,7 +72,7 @@ pub(super) fn mark_calculations(d: &mut Value, levels: &[Level]) {
 }
 
 /// Most groups a total is filtered by ([`kept`]).
-const MAX_KEPT: usize = limit(100_000, 50);
+const MAX_KEPT: usize = limit(1_000_000, 50);
 
 /// Why the totals of a visual whose measure filters keep more of them are not computed, or the visual where its rows need them.
 pub(super) const MANY_KEPT: &str = "the filters on measures keep more groups than a total is filtered by, or groups that no column tells apart";

@@ -89,14 +89,14 @@ pub(crate) fn read(name: &str, bytes: &[u8]) -> Result<Imported, String> {
     read_value(name, &parse_json(bytes, "model.json")?)
 }
 
-/// Reads a manifest `v` in `folder` (`cdm_manifest.rs`), its schema documents through `load`.
+/// Reads a manifest `v` in `folder` (`cdm_manifest.rs`), what it names there through `lake`.
 pub(crate) fn read_manifest(
     name: &str,
     v: &Value,
     folder: &Path,
-    load: &mut dyn FnMut(&Path) -> Result<Value, String>,
+    lake: &mut dyn crate::cdm_manifest::Lake,
 ) -> Result<Imported, String> {
-    let made = crate::cdm_manifest::convert(v, folder, load)?;
+    let made = crate::cdm_manifest::convert(v, folder, lake)?;
     let mut out = read_value(name, &made.model)?;
     let rest = std::mem::replace(&mut out.notes, made.notes);
     out.notes.extend(rest);

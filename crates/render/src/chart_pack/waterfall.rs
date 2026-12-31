@@ -334,6 +334,7 @@ fn items_of(input: &Value, o: &Value, lang: &str, most: usize, cuts: &mut Cuts) 
     let most = if total { most - 1 } else { most };
     cuts.add("Steps grouped as Other: {0}", grouped(&mut items, most, lang));
     cuts.add("Values too large to draw: {0}", large);
+    cuts.sums(input, rows.len() > 1);
     if total {
         items.push(Item {
             kind: "total",
@@ -355,7 +356,7 @@ fn items_of(input: &Value, o: &Value, lang: &str, most: usize, cuts: &mut Cuts) 
 fn fill_of(input: &Value, k: &Look, o: &Value, it: &Item, statement: bool) -> String {
     // a statement keeps the colours for what goes up and down
     let own = if statement {
-        mix(k.label, &k.surface, 0.42)
+        mix(&k.label, &k.surface, 0.42)
     } else {
         k.color(if k.staged() { 2 } else { 0 })
     };
@@ -388,13 +389,21 @@ fn fill_of(input: &Value, k: &Look, o: &Value, it: &Item, statement: bool) -> St
                 opt_color(
                     o,
                     "increaseFill",
-                    &if k.staged() { k.color(0) } else { INCREASE.into() },
+                    &if k.staged() {
+                        k.color(0)
+                    } else {
+                        crate::identity::seen(k, INCREASE)
+                    },
                 )
             } else {
                 opt_color(
                     o,
                     "decreaseFill",
-                    &if k.staged() { k.color(1) } else { DECREASE.into() },
+                    &if k.staged() {
+                        k.color(1)
+                    } else {
+                        crate::identity::seen(k, DECREASE)
+                    },
                 )
             }
         }
@@ -554,7 +563,7 @@ fn legend_items(
     let ruled = input
         .get("fills")
         .and_then(Value::as_object)
-        .is_some_and(|f| !f.is_empty());
+        .is_some_and(|f| f.keys().any(|k| k.starts_with("colors.")));
     if matches!(by, Some("category" | "rule")) || ruled {
         return out;
     }
@@ -593,9 +602,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         input,
         "labels",
         opt_num(o, "fontSize", 8.0, 20.0, k.value),
-        k.label,
+        &k.label,
     );
-    let tcat = text_in(input, "x", k.tick, k.text);
+    let tcat = text_in(input, "x", k.tick, &k.text);
     let size = tl.set.size;
     let orientation = opt_enum(
         o,
@@ -635,13 +644,13 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     }
     // a target stands across the total: neither is drawn of a part of the rows
     has_target = has_target && unread(input, MAX_ROWS).is_none();
-    let tval = text_in(input, "y", k.tick, k.text);
+    let tval = text_in(input, "y", k.tick, &k.text);
     // (a statement's figures stand beside its bars: it has a scale when one is asked for)
     let (show_x, show_y) = (tcat.shown(true), tval.shown(!statement));
     // the axis titles, drawn when their card's Title switch is on: the category field's name and
     // the measures' names
-    let tcat_title = text_in(input, "xTitle", k.tick, k.text);
-    let tval_title = text_in(input, "yTitle", k.tick, k.text);
+    let tcat_title = text_in(input, "xTitle", k.tick, &k.text);
+    let tval_title = text_in(input, "yTitle", k.tick, &k.text);
     let cat_title = if tcat_title.shown(false) && room::titled(h) {
         title_text(input.get("categoryName"))
     } else {
@@ -719,7 +728,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     }
     // the legend (an earlier version had none): what a rise, a fall and a total are coloured in (a
     // statement tells it by its signs, its names and its greys, and keeps the room for its rows)
-    let tg = text_in(input, "legend", k.name, k.label);
+    let tg = text_in(input, "legend", k.name, &k.label);
     let place = legend_place(input, "Top", w, h);
     let (names, colors, inks) = legend_items(input, &k, o, &items, lang, statement);
     let title = legend_title(input, 0);
@@ -776,7 +785,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 -1,
                 json!({"kind": "variance", "value": fin - target, "total": fin, "target": target}),
             );
-            let ink = opt_color(o, "varianceColor", k.label);
+            let ink = opt_color(o, "varianceColor", &k.label);
             out.prims
                 .push(text(w - PAD, head + k.name / 2.0 + 1.0, s, k.name, &ink, "end"));
         }
@@ -805,7 +814,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         let s = fit(up_title, up_t.set.size, w - 2.0 * PAD);
         if !s.is_empty() {
             out.prims.push(dressed(
-                text(PAD, top + 6.0 + grow / 2.0, s, up_t.set.size, k.text, "start"),
+                text(PAD, top + 6.0 + grow / 2.0, s, up_t.set.size, &k.text, "start"),
                 up_t,
             ));
         }
@@ -829,7 +838,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                     h - PAD - down_row / 2.0,
                     s,
                     down_t.set.size,
-                    k.text,
+                    &k.text,
                     "middle",
                 ),
                 down_t,
@@ -838,7 +847,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     };
     let pills = if k.pills { 10.0 } else { 0.0 };
     let lw = |s: &str| est(s, size) + pills;
-    let target_fill = opt_color(o, "targetFill", k.label);
+    let target_fill = opt_color(o, "targetFill", &k.label);
     let target_w = opt_num(o, "targetWidth", 1.0, 10.0, k.target_width());
     let target_style = opt_enum(o, "targetStyle", GRID_STYLES, "solid");
     let connector = opt_color(o, "connectorColor", &link_ink(&k));
@@ -878,6 +887,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
         down_text(&mut out.prims, x0, x1);
         let y_of = |v: f64| y1 - ((v - dom.lo) / span) * ph;
+        out.chart = Some([x0, y0, pw, ph]);
         plot_back(&mut out.prims, o, x0, y0, pw, ph);
         let every = room::ticks(&dom, ph, tval.set.size);
         for (i, (t, s)) in dom.ticks.iter().zip(&ticks).enumerate() {
@@ -885,7 +895,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             grid_line(&mut out.prims, o, &k, x0, y, x1, y);
             if show_y && i % every == 0 {
                 out.prims.push(dressed(
-                    text(x0 - 4.0, y, s.clone(), tval.set.size, k.text, "end"),
+                    text(x0 - 4.0, y, s.clone(), tval.set.size, &k.text, "end"),
                     &tval,
                 ));
             }
@@ -991,7 +1001,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                         y1 + 4.0 + tcat.set.size / 2.0,
                         name,
                         tcat.set.size,
-                        k.text,
+                        &k.text,
                         "middle",
                     ),
                     &tcat,
@@ -1058,6 +1068,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     }
     down_text(&mut out.prims, x0, x1);
     let x_of = |v: f64| x0 + ((v - dom.lo) / span) * pw;
+    out.chart = Some([x0, y0, pw, ph]);
     plot_back(&mut out.prims, o, x0, y0, pw, ph);
     let widest = ticks.iter().map(|s| est(s, tval.set.size)).fold(0.0, f64::max);
     let every = room::every(ticks.len(), dom.step / span * pw, widest + 6.0);
@@ -1074,7 +1085,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                     y1 + 4.0 + tval.set.size / 2.0,
                     s.clone(),
                     tval.set.size,
-                    k.text,
+                    &k.text,
                     "middle",
                 ),
                 &tval,
@@ -1146,7 +1157,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             }
             if columned && !s.share.is_empty() {
                 out.prims.push(dressed(
-                    text(w - PAD, cy, s.share.clone(), size, k.text, "end"),
+                    text(w - PAD, cy, s.share.clone(), size, &k.text, "end"),
                     &tl,
                 ));
             }
@@ -1166,7 +1177,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 (k.text, 400)
             };
             out.prims.push(dressed(
-                text_w(x0 - 6.0, ny, name, tcat.set.size, ink, "end", 0.0, weight),
+                text_w(x0 - 6.0, ny, name, tcat.set.size, &ink, "end", 0.0, weight),
                 &tcat,
             ));
         }
@@ -1308,11 +1319,13 @@ pub(crate) fn targets(input: &Value, out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> 
         list.push(Target {
             rows: row.map(|r| vec![r]).unwrap_or_default(),
             prims: vec![prim],
-            at: Vec::new(),
             tip,
-            faded: false,
-            send: None,
-            stop: None,
+            measure: col,
+            // beside other measures a step is its measure's, as `measureId` of `waterfall_visual.ts`
+            mark: (kind == "step" && measure_cols.len() > 1 && h.get("other").is_none())
+                .then_some(col)
+                .flatten(),
+            ..Target::default()
         });
     }
     list

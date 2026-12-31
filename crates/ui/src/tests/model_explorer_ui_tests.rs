@@ -322,7 +322,7 @@ fn a_thin_report_says_its_model_is_published() {
     h.get_by_label_contains("published in the Power BI service");
     h.get_by_label_contains("powerbi://api.powerbi.com/v1.0/myorg/Finance");
     h.get_by_label_contains("Sales Model");
-    h.get_by_label_contains("not pursued");
+    h.get_by_label_contains("the model is not opened");
     let h = app_with("fr-FR", thin);
     h.get_by_label_contains("publié dans le service Power BI");
     h.get_by_label_contains("Sales Model");

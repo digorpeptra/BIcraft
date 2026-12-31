@@ -1,4 +1,4 @@
-//! What pages show, against SQL (docs/page-sql.md): visuals drawn from a seed over three synthetic
+//! What pages show, against SQL (docs/dev/page-sql.md): visuals drawn from a seed over three synthetic
 //! models (a retailer, a hospital, a network of sensors), their values and orders worked out by
 //! `oracles/page-sql/pages.py` with SQLite from what each visual means, and stored here as our own data
 //! (`tests/page_sql/cases.json`). `BICRAFT_PAGE_SQL` names a file of other cases.

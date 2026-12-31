@@ -1,4 +1,4 @@
-//! Report-deried aggregations, engine half (`docs/storage-engine.md`, "Aggregations"): the
+//! Report-deried aggregations, engine half (`docs/dev/storage-engine.md`, "Aggregations"): the
 //! requirements read from the report ([`crate::aggs_derive`]) mapped onto each fact table, the
 //! aggregations chosen under the size rule and built from the data, and the planner that answers
 //! a grouped scan of the storage engine ([`Engine::compute_with`]) from the smallest aggregation
@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use bicraft_locale::collation::TextOrder;
@@ -148,7 +148,9 @@ pub(in crate::preview) struct Grain {
     col: ColId,
     label: String,
     by: Vec<String>,
-    data: Arc<ColData>,
+    /// How many codes the column has: the same data, read again or not, has as many. (The column itself is not held: it
+    /// could not be let go of for a question or a save that lacks room, as long as there are aggregations.)
+    card: usize,
     /// Code of the fact column → class.
     class: Arc<Vec<u32>>,
     classes: usize,
@@ -160,7 +162,10 @@ pub(in crate::preview) struct Grain {
 pub(in crate::preview) struct ValAgg {
     col: ColId,
     label: String,
-    data: Arc<ColData>,
+    /// See [`Grain::card`].
+    card: usize,
+    /// Its numbers are real ones ([`wants_hist`]).
+    reals: bool,
     nonblank: Vec<u64>,
     /// Exact sums (Currency and whole-number columns).
     sums: Option<Sums>,
@@ -243,13 +248,15 @@ fn whens_of(distinct: &[(ColId, Option<ColId>)]) -> BTreeSet<(ColId, ColId)> {
 
 /// Whether an aggregated column keeps its rows per code: asked for (`MEDIAN`, `STDEV`, `VAR`), or
 /// a column of real numbers (no exact sums: the storage engine sums them from a histogram when
-/// it fits, `docs/storage-engine.md`).
-fn wants_hist(spread: &BTreeSet<ColId>, c: ColId, d: &ColData, exact_sums: bool) -> bool {
-    spread.contains(&c)
-        || (!exact_sums && {
-            let kinds = d.values.kinds();
-            kinds.numbers() && kinds.any(Kinds::REAL)
-        })
+/// it fits, `docs/dev/storage-engine.md`).
+fn wants_hist(spread: &BTreeSet<ColId>, c: ColId, reals: bool, exact_sums: bool) -> bool {
+    spread.contains(&c) || !exact_sums && reals
+}
+
+/// Whether the numbers of `d` are real ones.
+fn of_reals(d: &ColData) -> bool {
+    let kinds = d.values.kinds();
+    kinds.numbers() && kinds.any(Kinds::REAL)
 }
 
 /// One column of the fact whose distinct values an aggregation keeps: per aggregation row, a
@@ -260,7 +267,8 @@ pub(in crate::preview) struct DistAgg {
     /// SUM(w)))`), else every row.
     when: Option<ColId>,
     label: String,
-    data: Arc<ColData>,
+    /// See [`Grain::card`].
+    card: usize,
     /// Words of one row's bitmap (the column's codes / 64, rounded up).
     words: usize,
     /// Rows × `words`.
@@ -761,7 +769,7 @@ impl Engine<'_, '_> {
                             tab.values.iter().any(|x| {
                                 x.col == *v
                                     && (x.hist.is_some()
-                                        || !wants_hist(&slot.spread, x.col, &x.data, x.sums.is_some()))
+                                        || !wants_hist(&slot.spread, x.col, x.reals, x.sums.is_some()))
                             })
                         })
                         && slot
@@ -1378,7 +1386,7 @@ impl Engine<'_, '_> {
                     label: self.col_name(*f),
                     by: xs.iter().map(|x| self.col_name(*x)).collect(),
                     col: *f,
-                    data,
+                    card: data.values.len(),
                     class,
                     classes: k,
                     code_of,
@@ -1414,7 +1422,7 @@ impl Engine<'_, '_> {
     }
 
     /// Most bytes of the aggregations of one fact: 1 GiB, and a quarter of the session's memory
-    /// budget under one (`docs/beyond-ram.md`); no limit for the tests on small facts.
+    /// budget under one (`docs/dev/beyond-ram.md`); no limit for the tests on small facts.
     fn agg_byte_budget(&self) -> usize {
         if TEST_LOOSE.with(std::cell::Cell::get) {
             return usize::MAX / 2;
@@ -1564,7 +1572,7 @@ impl Engine<'_, '_> {
             };
             // the rows per code, from a dense histogram of the grain when it fits (`None`: the
             // fact answers what needs them)
-            let hist = if wants_hist(spread, *c, &d, sums.is_some()) {
+            let hist = if wants_hist(spread, *c, of_reals(&d), sums.is_some()) {
                 gate()?;
                 match self
                     .scan_entry(Agg::Median, *c, &d, n, PredSet::all(n), &keys)
@@ -1609,7 +1617,8 @@ impl Engine<'_, '_> {
             vals.push(ValAgg {
                 label: self.col_name(*c),
                 col: *c,
-                data: d,
+                card: d.values.len(),
+                reals: of_reals(&d),
                 nonblank,
                 sums,
                 min,
@@ -1649,7 +1658,7 @@ impl Engine<'_, '_> {
                 col: *c,
                 when: *when,
                 label: self.col_name(*c),
-                data: d,
+                card: d.values.len(),
                 words,
                 bits,
             });
@@ -1747,7 +1756,7 @@ impl Engine<'_, '_> {
                 return Ok(None);
             };
             let hist = match &sv.hist {
-                Some(sh) if wants_hist(spread, *c, &sv.data, sv.sums.is_some()) => {
+                Some(sh) if wants_hist(spread, *c, sv.reals, sv.sums.is_some()) => {
                     let per_row = members.iter().map(|m| {
                         let mut merged: BTreeMap<u32, u64> = BTreeMap::new();
                         for r in m {
@@ -1770,7 +1779,11 @@ impl Engine<'_, '_> {
                 }
                 _ => None,
             };
-            let ranks = self.end_table(&sv.data);
+            let d = self.col(*c)?;
+            if d.values.len() != sv.card {
+                return Ok(None);
+            }
+            let ranks = self.end_table(&d);
             let ranks = &ranks.0;
             let rank = |code: u32| ranks.get(code as usize).copied().unwrap_or(0);
             let mut nonblank = vec![0u64; rows];
@@ -1813,7 +1826,8 @@ impl Engine<'_, '_> {
             vals.push(ValAgg {
                 label: sv.label.clone(),
                 col: *c,
-                data: Arc::clone(&sv.data),
+                card: sv.card,
+                reals: sv.reals,
                 nonblank,
                 sums,
                 min,
@@ -1844,7 +1858,7 @@ impl Engine<'_, '_> {
                 col: *c,
                 when: *when,
                 label: sd.label.clone(),
-                data: Arc::clone(&sd.data),
+                card: sd.card,
                 words: w,
                 bits,
             });
@@ -1861,6 +1875,29 @@ impl Engine<'_, '_> {
             build_ms: 0.0,
             id: 0,
         }))
+    }
+
+    /// Whether an aggregation of `t`, of `n` rows, has the columns `keys` read: it may answer without the rows. Asked too, as a scan
+    /// does, so that those the report wants are built.
+    pub(in crate::preview::general) fn aggregation_by(
+        &mut self,
+        t: TabId,
+        n: usize,
+        keys: &[(ColId, Arc<Lut>)],
+    ) -> bool {
+        if !self.aggs_on(n) {
+            return false;
+        }
+        let Some(fact) = self.fact_ready(t, n) else {
+            return false;
+        };
+        let facts = self.ctx.st.aggs.as_ref().and_then(|a| a.facts.get(&fact));
+        facts.is_some_and(|f| {
+            f.slots.iter().any(|s| {
+                let has = |c: ColId| s.grain.iter().any(|g| g.col == c);
+                s.failed.is_none() && keys.iter().all(|(_, l)| has(l.reads()))
+            })
+        })
     }
 
     /// The entry of a grouped scan (`agg` of `c` over the rows `p` selects, grouped by `keys`)
@@ -2005,19 +2042,16 @@ impl Engine<'_, '_> {
         let grain_of = |x: ColId, data: &ColData| {
             a.grain
                 .iter()
-                .position(|g| g.col == x && g.data.values.len() == data.values.len())
+                .position(|g| g.col == x && g.card == data.values.len())
         };
         // the aggregated column
-        let val = a
-            .values
-            .iter()
-            .find(|v| v.col == c && v.data.values.len() == d.values.len());
+        let val = a.values.iter().find(|v| v.col == c && v.card == d.values.len());
         // the column's bitmaps of distinct codes per row (over the rows where the column of the
         // predicate `cond` is not blank, for that predicate)
         let bitmaps = a
             .distinct
             .iter()
-            .find(|v| v.col == c && v.data.values.len() == d.values.len() && v.when == cond.map(|(_, w)| w));
+            .find(|v| v.col == c && v.card == d.values.len() && v.when == cond.map(|(_, w)| w));
         if cond.is_some() && bitmaps.is_none() {
             return Ok(None);
         }
@@ -2232,7 +2266,7 @@ impl Engine<'_, '_> {
             }
             Agg::Min | Agg::Max => {
                 let Some(val) = val else { return Ok(None) };
-                let ranks = self.end_table(&val.data);
+                let ranks = self.end_table(d);
                 let ranks = &ranks.0;
                 let rank = |code: u32| ranks.get(code as usize).copied().unwrap_or(0);
                 let mut min = vec![u32::MAX; groups];
@@ -2362,7 +2396,8 @@ struct JobIn {
     store: Option<Result<Arc<Store>, String>>,
     own: Option<Option<Arc<super::super::super::own_rows::OwnRows>>>,
     newest: Option<Arc<crate::newest_rows::Newest>>,
-    columns: HashMap<(String, String), Result<Arc<ColData>, Miss>>,
+    /// Its columns, held by the session alone while the job waits for its turn: they may be let go of meanwhile.
+    columns: Vec<((String, String), Weak<ColData>)>,
     /// The calculated columns the session computed, its clock for those it did not yet, and what they read of it.
     computed: HashMap<(String, String), super::super::super::Computed>,
     clock: super::super::super::moment::At,
@@ -2384,7 +2419,7 @@ struct JobIn {
     kept: Option<disk::Place>,
     cancel: Arc<AtomicBool>,
     activity: Arc<Activity>,
-    /// The session's memory budget setting (`docs/beyond-ram.md`): the job's own columns and its
+    /// The session's memory budget setting (`docs/dev/beyond-ram.md`): the job's own columns and its
     /// aggregations stay under it.
     memory: Option<Option<u64>>,
     /// The session's memory pool (lot 5): the job's reservations are background work there, and it
@@ -2414,7 +2449,9 @@ fn run_job(i: JobIn) -> Option<JobOut> {
         store: i.store,
         own: i.own,
         newest: i.newest,
-        columns: i.columns,
+        columns: (i.columns.into_iter())
+            .filter_map(|(k, c)| Some((k, Ok(c.upgrade()?))))
+            .collect(),
         computed: i.computed,
         literal: i.literal,
         literal_inputs: i.literal_inputs,
@@ -2463,6 +2500,7 @@ fn run_job(i: JobIn) -> Option<JobOut> {
         let (planned, ms) = eng.own_budget(|e| e.plan_fact(t, rows, &i.table, &i.derivation));
         let mut fact = planned.ok()?;
         fact.plan_ms = ms;
+        eng.let_columns_go();
         let mut pool = i.reuse;
         // the plan read only stored data (tables loaded from their partitions have no identity)
         let kept = i
@@ -2507,6 +2545,7 @@ fn run_job(i: JobIn) -> Option<JobOut> {
             if let Ok(Some(tab)) = eng.slot_table(&lower, k, t, rows, true) {
                 bytes = bytes.saturating_add(tab.bytes());
             }
+            eng.let_columns_go();
         }
         if eng.ctx.st.failures() != failures {
             return None;
@@ -2522,15 +2561,29 @@ fn run_job(i: JobIn) -> Option<JobOut> {
         return None;
     }
     let fact = st.aggs.take()?.facts.remove(&lower)?;
+    // (under a limit they would be held here without being counted, until a question takes them)
+    let counted = st.memory.limit().is_some();
     let columns = st
         .columns
         .into_iter()
+        .filter(|_| !counted)
         .filter_map(|(k, v)| v.ok().map(|c| (k, c)))
         .collect();
     Some((fact, columns))
 }
 
 impl Engine<'_, '_> {
+    /// Under a memory limit, lets go of the columns read so far that its budget has no room for: a job goes from one aggregation
+    /// to the next, each of a few columns of the fact.
+    fn let_columns_go(&mut self) {
+        if self.mem.on() {
+            for c in &mut self.cols {
+                c.data = None;
+            }
+            self.ctx.st.enforce_budget();
+        }
+    }
+
     /// The model column whose decoded data is `d` in this evaluation.
     fn col_of(&self, d: &ColData) -> Option<ColId> {
         self.cols
@@ -2709,10 +2762,10 @@ impl Activity {
     }
 
     /// Whether no evaluation runs and none ended in the last [`IDLE_MS`] (and, under a memory
-    /// limit, no query of any session runs in its pool: background work yields, lot 5).
+    /// limit, no query of any session runs in its pool, nor a save: background work yields, lot 5).
     pub(in crate::preview) fn is_idle(&self, pool: &bicraft_mem::Pool) -> bool {
         let quiet = self.now_ms().saturating_sub(self.last_end.load(Ordering::SeqCst));
-        let others = pool.limit().is_some() && pool.stats().active_queries > 0;
+        let others = pool.limit().is_some() && (pool.stats().active_queries > 0 || pool.is_writing());
         self.busy.load(Ordering::SeqCst) == 0 && quiet >= IDLE_MS && !others
     }
 
@@ -2897,7 +2950,9 @@ pub(in crate::preview) fn start_jobs(s: &crate::Session, st: &mut State) {
             store: st.store.clone(),
             newest: st.newest.clone(),
             own: st.own.clone(),
-            columns: st.columns.clone(),
+            columns: (st.columns.iter())
+                .filter_map(|(k, c)| Some((k.clone(), Arc::downgrade(c.as_ref().ok()?))))
+                .collect(),
             computed: st.computed.clone(),
             clock,
             read_clock: Arc::clone(&st.read_clock),

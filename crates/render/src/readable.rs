@@ -27,7 +27,8 @@ fn meet(a: &Box4, b: &Box4) -> bool {
 
 /// Moves the chips off the lines and points they cover, or leaves the chip out, then gives the texts
 /// over a fill an ink that reads there.
-pub(crate) fn settle(prims: &mut [Prim], k: &Look, h: f64) {
+pub(crate) fn settle(prims: &mut [Prim], k: &Look, w: f64, h: f64) {
+    crate::identity::dress(prims, k, w, h);
     if k.earlier {
         return;
     }
@@ -128,7 +129,7 @@ fn chips(prims: &mut [Prim], k: &Look, h: f64) {
                 fill,
                 deco,
                 ..
-            } if deco.role == "pill" && fill == k.label => Some((i, [*x, *y, x + w, y + h])),
+            } if deco.role == "pill" && *fill == *k.label => Some((i, [*x, *y, x + w, y + h])),
             _ => None,
         })
         .collect();
@@ -167,7 +168,7 @@ fn chips(prims: &mut [Prim], k: &Look, h: f64) {
         }
         if let Some(Prim::Text { y, fill, .. }) = prims.get_mut(i + 1) {
             *y = r2(*y + dy);
-            if to.is_none() && *fill == k.on(k.label, k.label) {
+            if to.is_none() && *fill == k.on(&k.label, &k.label) {
                 *fill = k.label.to_string();
             }
         }
@@ -191,6 +192,32 @@ fn inside(points: &[(f64, f64)], x: f64, y: f64) -> bool {
     odd
 }
 
+fn turned(deco: &crate::spec::Deco) -> bool {
+    deco.worn.as_ref().is_some_and(|w| w.turned)
+}
+
+/// Whether (`x`, `y`) is on the shape `p`, and whether a pattern is drawn there.
+fn covers(p: &Prim, x: f64, y: f64) -> Option<bool> {
+    let (on, deco) = match p {
+        Prim::Rect {
+            x: x0,
+            y: y0,
+            w,
+            h,
+            deco,
+            ..
+        } => (x >= *x0 && x <= x0 + w && y >= *y0 && y <= y0 + h, deco),
+        Prim::Circle { cx, cy, r, deco, .. } => ((x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r, deco),
+        Prim::Poly { points, deco, .. } => (inside(points, x, y), deco),
+        _ => return None,
+    };
+    on.then(|| {
+        deco.worn
+            .as_ref()
+            .is_some_and(|w| w.pat.is_some() || w.pic.is_some())
+    })
+}
+
 /// The colour of `under` at (`x`, `y`) once `p` is drawn over it.
 fn over(p: &Prim, x: f64, y: f64, under: String) -> String {
     let (fill, opacity) = match p {
@@ -206,7 +233,12 @@ fn over(p: &Prim, x: f64, y: f64, under: String) -> String {
             if deco.grad.is_empty() {
                 (fill.clone(), *opacity)
             } else {
-                (mix(&deco.grad, fill, (y - y0) / h.max(1.0)), *opacity)
+                let t = if turned(deco) {
+                    (x - x0) / w.max(1.0)
+                } else {
+                    (y - y0) / h.max(1.0)
+                };
+                (mix(&deco.grad, fill, t), *opacity)
             }
         }
         Prim::Circle {
@@ -220,7 +252,8 @@ fn over(p: &Prim, x: f64, y: f64, under: String) -> String {
             if deco.grad.is_empty() {
                 (fill.clone(), *opacity)
             } else {
-                (mix(&deco.grad, fill, (y - cy + r) / (2.0 * r)), *opacity)
+                let along = if turned(deco) { x - cx } else { y - cy };
+                (mix(&deco.grad, fill, (along + r) / (2.0 * r)), *opacity)
             }
         }
         Prim::Poly {
@@ -241,33 +274,65 @@ fn inks(prims: &mut [Prim], k: &Look) {
                 | Prim::Poly { opacity, .. }) if *opacity > 0.0)
         })
         .collect();
-    let on = k.on(k.label, k.label);
+    // on an identity's ground a meaning's own colour (a loss in red) reads too
+    let grounded = k.id.as_ref().is_some_and(|i| i.has_ground());
+    // over an image of one's own every text stands on a plate, whatever its ink
+    let pictured = k.id.as_ref().is_some_and(|i| i.pictured());
+    let on = k.on(&k.label, &k.label);
+    // an ink the options set is the reader's own choice; a text with a halo reads on it
+    let mine = |p: &Prim| {
+        matches!(p, Prim::Text { fill, font, .. }
+            if (grounded && !font.inked) || [&*k.text, &*k.label, k.dark, "#FFFFFF", on.as_str()].contains(&fill.as_str()))
+    };
     let texts: Vec<usize> = (0..prims.len())
         .filter(|i| {
-            // an ink the options set is the reader's own choice
-            matches!(prims.get(*i), Some(Prim::Text { fill, .. })
-                if [k.text, k.label, k.dark, "#FFFFFF", on.as_str()].contains(&fill.as_str()))
+            prims.get(*i).is_some_and(|p| {
+                matches!(p, Prim::Text { font, .. } if font.halo.is_empty()) && (pictured || mine(p))
+            })
         })
         .collect();
-    if fills.is_empty() || fills.len().saturating_mul(texts.len()) > MOST {
+    if (fills.is_empty() && !grounded && !pictured) || fills.len().saturating_mul(texts.len()) > MOST {
         return;
     }
     let base = k.back.clone();
     for i in texts {
         let Some(b) = prims.get(i).and_then(text_box) else {
+            // (one that leans: nothing is known of what is under it but the ground)
+            if let Some(Prim::Text { font, .. }) = prims.get_mut(i)
+                && pictured
+            {
+                font.plate.clone_from(&k.surface);
+            }
             continue;
         };
+        let own = !prims.get(i).is_some_and(mine);
         let (x, y) = ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
-        let under = fills
-            .iter()
-            .take_while(|f| **f < i)
-            .filter_map(|f| prims.get(*f))
-            .fold(base.clone(), |c, p| over(p, x, y, c));
+        let below = || fills.iter().take_while(|f| **f < i).filter_map(|f| prims.get(*f));
+        // no ink reads on a pattern: the text stands on a plate of the page's colour
+        let busy = if pictured {
+            below().fold(true, |busy, p| match covers(p, x, y) {
+                Some(true) => true,
+                // (the image is still seen through a pale shape)
+                Some(false) => busy && p.opacity() < 0.9,
+                None => busy,
+            })
+        } else {
+            k.id.is_some() && below().filter_map(|p| covers(p, x, y)).last() == Some(true)
+        };
+        let under = if busy {
+            k.surface.clone()
+        } else {
+            below().fold(base.clone(), |c, p| over(p, x, y, c))
+        };
+        if busy && let Some(Prim::Text { font, .. }) = prims.get_mut(i) {
+            font.plate.clone_from(&under);
+        }
         if let Some(Prim::Text { fill, .. }) = prims.get_mut(i)
+            && !own
             && contrast(fill, &under) < READ
         {
             // the look's own ink first
-            *fill = if contrast(k.label, &under) >= READ {
+            *fill = if contrast(&k.label, &under) >= READ {
                 k.label.to_string()
             } else {
                 k.on(&under, &under)
@@ -301,7 +366,7 @@ mod tests {
         let k = Look::of(Some(&json!({"pills": true})), None);
         let mut prims = vec![line(&[(0.0, 60.0), (100.0, 62.0)])];
         prims.extend(chip(&k, 50.0, 58.0));
-        settle(&mut prims, &k, 120.0);
+        settle(&mut prims, &k, 400.0, 120.0);
         let Prim::Rect {
             x, y, w, h, opacity, ..
         } = &prims[1]
@@ -320,9 +385,9 @@ mod tests {
             .map(|i| line(&[(0.0, f64::from(i) * 6.0), (100.0, f64::from(i) * 6.0)]))
             .collect();
         prims.extend(chip(&k, 50.0, 58.0));
-        settle(&mut prims, &k, 180.0);
+        settle(&mut prims, &k, 400.0, 180.0);
         assert!(matches!(&prims[30], Prim::Rect { opacity, .. } if *opacity == 0.0));
-        assert!(matches!(&prims[31], Prim::Text { fill, .. } if fill == k.label));
+        assert!(matches!(&prims[31], Prim::Text { fill, .. } if *fill == *k.label));
     }
 
     #[test]
@@ -337,10 +402,10 @@ mod tests {
                 for opacity in [1.0, 0.7, 0.4] {
                     let mut prims = vec![
                         crate::chart_pack::rect(0.0, 0.0, 80.0, 40.0, fill, opacity),
-                        crate::chart_pack::text(40.0, 20.0, "42".into(), 11.0, k.label, "middle"),
+                        crate::chart_pack::text(40.0, 20.0, "42".into(), 11.0, &k.label, "middle"),
                         crate::chart_pack::text(40.0, 20.0, "42".into(), 11.0, "#C00000", "middle"),
                     ];
-                    settle(&mut prims, &k, 40.0);
+                    settle(&mut prims, &k, 400.0, 40.0);
                     let under = mix(&k.back, fill, opacity);
                     let Prim::Text { fill: ink, .. } = &prims[1] else {
                         panic!()

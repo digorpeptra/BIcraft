@@ -80,6 +80,80 @@ impl Drop for Scratch {
     }
 }
 
+/// Whether `dir` is a folder of the user of this process that nobody else may write in. On Windows, where the access of
+/// a user's own folders is the system's, whether it is a folder.
+pub fn is_private(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(dir).is_ok_and(|m| m.is_dir() && m.uid() == me() && m.mode() & 0o022 == 0)
+    }
+    #[cfg(not(unix))]
+    {
+        dir.is_dir()
+    }
+}
+
+/// The user of this process.
+#[cfg(unix)]
+fn me() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+/// The folder in `base` where this user's files of `kind` stay for other programs of theirs: created when it is not
+/// there, and on a Unix machine, whose temporary folder all its users share, one for each user, closed to the others.
+/// A folder of its name that is somebody else's is left, and the next name taken.
+pub fn users_own(base: &Path, kind: &str) -> io::Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        // up to 0.16.1 the first user to come made one for all, which the others could read
+        let shared = base.join(format!("bicraft-{kind}"));
+        if closed(&shared, me()) {
+            // (only once empty; what is in it is the caller's to remove)
+            let _ = std::fs::remove_dir(&shared);
+        }
+        own_of(base, kind, me())
+    }
+    #[cfg(not(unix))]
+    {
+        let dir = base.join(format!("bicraft-{kind}"));
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+}
+
+/// [`users_own`] of user `me`.
+#[cfg(unix)]
+fn own_of(base: &Path, kind: &str, me: u32) -> io::Result<PathBuf> {
+    std::fs::create_dir_all(base)?;
+    let mut last = io::Error::from(io::ErrorKind::AlreadyExists);
+    for n in 0..16 {
+        let dir = base.join(match n {
+            0 => format!("bicraft-{kind}-{me}"),
+            n => format!("bicraft-{kind}-{me}-{n}"),
+        });
+        match owner_only().create(&dir) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => last = e,
+            _ if closed(&dir, me) => return Ok(dir),
+            _ => {}
+        }
+    }
+    Err(last)
+}
+
+/// Whether `dir` is a folder of user `me`, not a link to one, now closed to the others.
+#[cfg(unix)]
+fn closed(dir: &Path, me: u32) -> bool {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let Ok(m) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    m.is_dir()
+        && m.uid() == me
+        && (m.mode() & 0o077 == 0
+            || std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_ok())
+}
+
 fn owner_only() -> std::fs::DirBuilder {
     #[cfg(unix)]
     {
@@ -192,5 +266,44 @@ mod tests {
         assert!(there("bicraft-script-1-2-3"));
         #[cfg(unix)]
         assert!(there("bicraft-script-7-8-9") && base.join(dirs[3]).join("in").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_stays_is_one_users_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = crate::tempdir::TempDir::new("env-own");
+        let mode = |d: &Path| std::fs::metadata(d).unwrap().permissions().mode() & 0o777;
+        let mine = users_own(&base, "print").unwrap();
+        assert_eq!(mode(&mine), 0o700);
+        assert!(is_private(&mine));
+        // the same the next time, closed again if it was opened
+        std::fs::set_permissions(&mine, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!is_private(&mine));
+        assert_eq!(users_own(&base, "print").unwrap(), mine);
+        assert_eq!(mode(&mine), 0o700);
+        // another user has another one, never the one somebody made under their name, nor a link's
+        let other = me().wrapping_add(1);
+        assert!(
+            own_of(&base, "print", other).is_err(),
+            "a folder of mine was taken for theirs"
+        );
+        std::os::unix::fs::symlink(&mine, base.join(format!("bicraft-link-{}", me()))).unwrap();
+        let link = users_own(&base, "link").unwrap();
+        assert!(
+            link.ends_with(format!("bicraft-link-{}-1", me())),
+            "{}",
+            link.display()
+        );
+        // the one earlier versions shared is closed, and goes once empty
+        let shared = base.join("bicraft-print");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(shared.join("a.pdf"), "x").unwrap();
+        users_own(&base, "print").unwrap();
+        assert_eq!(mode(&shared), 0o700);
+        std::fs::remove_file(shared.join("a.pdf")).unwrap();
+        users_own(&base, "print").unwrap();
+        assert!(!shared.exists());
     }
 }
