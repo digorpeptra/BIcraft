@@ -1,6 +1,6 @@
 //! Fuzz smoke test (M7.3): mutated `model.bim` / `DataModelSchema` JSON must give `Err` or a model,
 //! never a panic, a hang or an unbounded allocation; a model that reads must write and read back.
-//! Mirrors the `tmsl_read` cargo-fuzz target (docs/fuzzing.md).
+//! Mirrors the `tmsl_read` cargo-fuzz target (docs/dev/fuzzing.md).
 
 const MINIMAL: &str = r#"{"name":"m","compatibilityLevel":1567,"model":{"culture":"en-US","tables":[{"name":"T","columns":[{"name":"C","dataType":"int64","sourceColumn":"C"}],"measures":[{"name":"M","expression":"SUM(T[C])"}],"partitions":[{"name":"p","source":{"type":"m","expression":"let x = 1 in x"}}]}],"relationships":[{"name":"r","fromTable":"T","fromColumn":"C","toTable":"T","toColumn":"C"}],"roles":[{"name":"R","tablePermissions":[{"name":"T","filterExpression":"TRUE()"}]}]}}"#;
 

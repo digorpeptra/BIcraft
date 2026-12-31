@@ -4,14 +4,19 @@
 //!
 //! Role: compare path
 
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use bicraft_env::changes::Recovered;
-use bicraft_pbip::DaxQueries;
+use bicraft_env::placed::{self, Placed};
+use bicraft_pbip::{DaxQueries, Project};
 use serde_json::{Value, json};
 
-use crate::recovery::{Identity, identity, identity_and_files, key_path};
+use crate::recovery::{
+    Files, Identity, beside, identity, identity_and_files, identity_of_file, identity_of_files, key_path,
+    time_ms,
+};
 use crate::{Session, Source};
 
 /// The file and what it was. For another file than the open one, nothing is known.
@@ -19,6 +24,11 @@ use crate::{Session, Source};
 pub(crate) struct Seen {
     key: PathBuf,
     identity: Identity,
+    /// The files of a project ([`identity_and_files`]).
+    files: Files,
+    /// What tells a file from another one of its size and time ([`placed::print`]), by its path: those whose
+    /// time says too little ([`fresh`]), and a package, for which it costs nothing.
+    prints: BTreeMap<PathBuf, u64>,
     /// The DAX queries and the TMDL scripts it held ([`note_tabs`]).
     pub(crate) tabs: [Option<DaxQueries>; 2],
     /// The copies of a conflict in the project ([`conflict_copies`]).
@@ -33,17 +43,115 @@ impl Seen {
         (self.key == key_path(source)).then_some(&self.identity)
     }
 
+    /// Whether the two have the same files.
+    pub(crate) fn same_files(&self, other: &Seen) -> bool {
+        self.identity == other.identity
+    }
+
     /// `source` as it is now; `None` when it cannot be read.
     pub(crate) fn now(source: &Source) -> Option<Seen> {
         let (identity, files) = identity_and_files(source).ok()?;
+        let of = |path: &Path| Some((path.to_path_buf(), placed::print(path)?));
+        let prints = match source {
+            Source::Package { path, .. } => of(path).into_iter().collect(),
+            Source::Bim { path } => {
+                let time = std::fs::metadata(path).map_or(0, |m| crate::recovery::mtime_ms(&m));
+                of(path).filter(|_| fresh(time)).into_iter().collect()
+            }
+            Source::Project { project, .. } => {
+                let young = files.iter().filter(|(_, _, time)| fresh(*time));
+                young
+                    .filter_map(|(rel, ..)| of(&project.root.join(rel)))
+                    .collect()
+            }
+        };
         Some(Seen {
             key: key_path(source),
             identity,
             tabs: [None, None],
             copies: conflict_copies(&files),
+            files,
+            prints,
             rows: rows_now(source),
         })
     }
+
+    /// Whether the files of one size and time hold what they held.
+    fn holds(&self) -> bool {
+        self.prints
+            .iter()
+            .all(|(path, print)| placed::print(path) == Some(*print))
+    }
+
+    /// `files` were written, or removed, by this session: `source` is what it was but for them. What another
+    /// program did there since is not looked at, and so is a change to the next save.
+    fn place(&mut self, source: &Source, files: &[Placed]) {
+        for Placed { path, now } in files {
+            let print = now.and_then(|n| n.print);
+            let known = now.map(|n| (n.len, time_ms(n.modified)));
+            match source {
+                Source::Package { path: open, .. } | Source::Bim { path: open } => {
+                    let Some((len, time)) = known.filter(|_| same_path(path, open)) else {
+                        continue;
+                    };
+                    let kind = match source {
+                        Source::Bim { .. } => "bim",
+                        _ => "package",
+                    };
+                    self.identity = identity_of_file(kind, len, time);
+                    self.prints = print.map(|p| (open.clone(), p)).into_iter().collect();
+                }
+                Source::Project { project, .. } => {
+                    let row = row_files(project).iter().position(|r| same_path(r, path));
+                    if let Some(row) = row.and_then(|n| self.rows.get_mut(n)) {
+                        *row = known;
+                    }
+                    let Some(rel) = counted(project, path) else {
+                        continue;
+                    };
+                    self.files.retain(|f| f.0 != rel);
+                    let at = project.root.join(&rel);
+                    self.prints.remove(&at);
+                    if let Some((len, time)) = known {
+                        self.files.push((rel, len, time));
+                        self.prints.extend(print.map(|p| (at, p)));
+                    }
+                }
+            }
+        }
+        if matches!(source, Source::Project { .. }) {
+            self.files.sort();
+            self.identity = identity_of_files(&self.files);
+            self.copies = conflict_copies(&self.files);
+        }
+    }
+}
+
+/// Whether a file of this time could be written again without its time changing: some disks count in steps of two
+/// seconds, and a clock may have been put back since.
+fn fresh(time: u64) -> bool {
+    const STEP: Duration = Duration::from_secs(3);
+    let step = SystemTime::now().checked_sub(STEP);
+    time >= time_ms(step)
+}
+
+/// Whether both are one path, however each is given.
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || matches!((std::path::absolute(a), std::path::absolute(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// The path, from the project's folder, of a file that counts among its own (`identity_and_files`).
+fn counted(project: &Project, path: &Path) -> Option<String> {
+    let absolute = |p: &Path| std::path::absolute(p).ok();
+    let path = absolute(path)?;
+    let mut items = [&project.semantic_model, &project.report].into_iter().flatten();
+    let inside = items.find_map(|item| path.strip_prefix(absolute(item)?).ok())?;
+    let link = path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink());
+    if link || inside.iter().any(beside) {
+        return None;
+    }
+    let rel = path.strip_prefix(absolute(&project.root)?).ok()?;
+    Some(rel.to_string_lossy().replace('\\', "/"))
 }
 
 /// The size and time of each file of [`row_files`] that is there.
@@ -79,10 +187,43 @@ pub(crate) fn note_rows(s: &mut Session) -> bool {
     other
 }
 
-/// The session has just written its file.
-pub(crate) fn wrote(s: &mut Session) {
-    s.disk = s.source.as_ref().and_then(Seen::now);
+/// The session has just written these files, those of its source among them. They are noted as it wrote them:
+/// what is there by now may be another program's.
+pub(crate) fn wrote(s: &mut Session, files: &[Placed]) {
+    let Some(source) = &s.source else {
+        s.disk = None;
+        return;
+    };
+    let key = key_path(source);
+    let before = s.disk.take().filter(|seen| seen.key == key);
+    let ours = |f: &Placed| match source {
+        Source::Package { path, .. } | Source::Bim { path } => same_path(&f.path, path),
+        Source::Project { project, .. } => counted(project, &f.path).is_some(),
+    };
+    s.disk = match before {
+        None if !files.iter().any(ours) => Seen::now(source),
+        // (another file than before: all that is in it was just written)
+        before => {
+            let mut seen = before.unwrap_or_else(|| Seen {
+                key,
+                identity: identity_of_file("", 0, 0),
+                files: Files::new(),
+                prints: BTreeMap::new(),
+                tabs: [None, None],
+                copies: Vec::new(),
+                rows: rows_now(source),
+            });
+            seen.place(source, files);
+            Some(seen)
+        }
+    };
     note_tabs(s);
+}
+
+/// The file saved now is another one than before, even under the same name.
+pub(crate) fn wrote_new(s: &mut Session, files: &[Placed]) {
+    s.disk = None;
+    wrote(s, files);
 }
 
 /// The query and script tabs without unsaved text are those of the file, just read or written.
@@ -103,12 +244,12 @@ pub(crate) enum State {
 
 /// Refuses to write over a file that changed since the session read or wrote it.
 pub(crate) fn check(seen: Option<&Seen>, source: &Source) -> Result<State, String> {
-    let Some(before) = seen.and_then(|seen| seen.identity_of(source)) else {
+    let Some((seen, before)) = seen.and_then(|seen| Some((seen, seen.identity_of(source)?))) else {
         return Ok(State::Same);
     };
     let shown = crate::commands::source_path(source).display();
     match identity(source) {
-        Ok(now) if now == *before => Ok(State::Same),
+        Ok(now) if now == *before && seen.holds() => Ok(State::Same),
         Ok(_) => Err(format!(
             "{shown} changed on the disk since it was opened: another program saved or replaced it. \
              Nothing was saved, so its changes are not lost, and your edits are still in this session: \
@@ -125,13 +266,31 @@ pub(crate) fn check(seen: Option<&Seen>, source: &Source) -> Result<State, Strin
     }
 }
 
+/// A project's files stay as they are for the lock's lifetime, if every program that saves them waits for its
+/// turn. (A file is replaced whole: nothing to hold.)
+fn held(source: &Source) -> Option<bicraft_env::files::Lock> {
+    use bicraft_env::files::{WAIT, lock_shared};
+    match source {
+        Source::Project { project, .. } => lock_shared(&project.root, WAIT).ok(),
+        _ => None,
+    }
+}
+
+/// [`check`] outside of a save, never in the middle of another process's. Not for a thread that holds the
+/// project.
+pub(crate) fn check_between_saves(seen: Option<&Seen>, source: &Source) -> Result<State, String> {
+    let _held = held(source);
+    check(seen, source)
+}
+
 /// Whether the file is another one than the session read or wrote last; `Err`: it is not there.
 pub(crate) fn differs(seen: Option<&Seen>, source: &Source) -> Result<bool, String> {
-    let Some(before) = seen.and_then(|seen| seen.identity_of(source)) else {
+    let Some((seen, before)) = seen.and_then(|seen| Some((seen, seen.identity_of(source)?))) else {
         return Ok(false);
     };
+    let _held = held(source);
     match identity(source) {
-        Ok(now) => Ok(now != *before),
+        Ok(now) => Ok(now != *before || !seen.holds()),
         Err(_) => Err(format!(
             "{} is not there any more: it was moved, renamed or deleted since it was opened. This session \
              keeps what it had: save it with file.save_as",
@@ -196,6 +355,38 @@ pub(crate) fn interrupted(done: &Recovered) -> (&'static str, String) {
     }
 }
 
+/// What the opening of a file in a session of a command's own says of an interrupted save ([`interrupted`]).
+pub(crate) fn interrupted_in(opened: &Value) -> impl Iterator<Item = String> {
+    let warnings = opened
+        .get("warnings")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+    let of_save = |w: &&str| w.starts_with("the last save of this project");
+    warnings
+        .filter_map(Value::as_str)
+        .filter(of_save)
+        .map(str::to_string)
+}
+
+/// A command that went to another project than the open one (a comparison, a copy, a drillthrough) and found a save
+/// interrupted there says what became of it, among its warnings.
+pub(crate) fn tell_finished(result: &mut Result<Value, String>) {
+    for (root, done) in bicraft_pbip::finished_meanwhile() {
+        let said = format!("{}: {}", root.display(), interrupted(&done).1);
+        match result {
+            Ok(Value::Object(out)) => {
+                let warnings = out.entry("warnings").or_insert_with(|| json!([]));
+                if let Some(list) = warnings.as_array_mut() {
+                    list.push(json!(said));
+                }
+            }
+            Ok(_) => {}
+            Err(why) => why.push_str(&format!(" ({said})")),
+        }
+    }
+}
+
 /// Most copies named.
 const MAX_COPIES: usize = 10;
 /// The TMDL files of one name in every model: beside them, `model-LAPTOP.tmdl` is no table's.
@@ -243,12 +434,32 @@ fn copies_kept(copies: &[String]) -> String {
     )
 }
 
-/// What an opening says of the project's files: a save that was interrupted, copies of a conflict.
+/// The groups an older BIcraft saved shifted ([`crate::report_repair::drawn_outside`]).
+fn shifted_groups(s: &Session) -> Vec<String> {
+    let groups = s.report.as_ref().map(crate::report_repair::drawn_outside);
+    groups.unwrap_or_default()
+}
+
+/// What the user is told of those groups.
+fn groups_shifted(groups: &[String]) -> String {
+    let shown: Vec<&str> = groups.iter().take(MAX_COPIES).map(String::as_str).collect();
+    format!(
+        "the visuals of {} group(s) are drawn outside them, as Power BI Desktop draws them, since BIcraft 0.9.0 \
+         and before saved their positions wrongly: {}. report.repair puts them back",
+        groups.len(),
+        shown.join(", ")
+    )
+}
+
+/// What an opening says of the file: a save that was interrupted, copies of a conflict, groups of an older
+/// BIcraft to repair.
 pub(crate) fn opened_with(s: &Session, done: Option<&Recovered>) -> Vec<String> {
     let copies = s.disk.as_ref().map(|d| d.copies.as_slice()).unwrap_or_default();
     let done = done.map(|d| interrupted(d).1);
+    let groups = shifted_groups(s);
     done.into_iter()
         .chain((!copies.is_empty()).then(|| copies_kept(copies)))
+        .chain((!groups.is_empty()).then(|| groups_shifted(&groups)))
         .collect()
 }
 
@@ -271,12 +482,24 @@ pub(crate) fn shown_note(s: &Session, done: Option<&Recovered>) -> Option<Value>
             json!({"kind": "conflict_copies", "text": copies_kept(copies), "files": copies.join(", ")}),
         );
     }
+    let groups = shifted_groups(s);
+    if !groups.is_empty() {
+        let shown: Vec<&str> = groups.iter().take(MAX_COPIES).map(String::as_str).collect();
+        notes.push(
+            json!({"kind": "shifted_groups", "text": groups_shifted(&groups), "count": groups.len(),
+                          "groups": shown.join(", ")}),
+        );
+    }
     if notes.is_empty() {
         return None;
     }
     Some(json!({
         "file": crate::commands::source_path(source).file_name().unwrap_or_default().to_string_lossy(),
-        "format": "pbip",
+        "format": match source {
+            Source::Package { .. } => "pbix",
+            Source::Project { .. } => "pbip",
+            Source::Bim { .. } => "bim",
+        },
         "notes": notes,
         "more_notes": 0,
         "unread": [],

@@ -130,7 +130,8 @@ const BAD: &str = r##"{
           {"name": "Rate", "expression": "0.5", "formatString": "0.0%"},
           {"name": "Per Row", "expression": "SUM('Fact'[Price]) / COUNTROWS('Fact')", "formatString": "#,0"},
           {"name": "Zero", "expression": "SUM('Fact'[Price]) / 0", "formatString": "#,0"},
-          {"name": "Rows", "expression": "COUNTROWS('Fact')", "formatString": "0"},
+          {"name": "Rows", "expression": "COUNTROWS('Fact')", "formatString": "0.00"},
+          {"name": "Year", "expression": "MAX('Fact'[Id])", "formatString": "0"},
           {"name": "Rows Counted", "expression": "COUNTROWS('Fact')", "formatString": "#,0 \"rows\""},
           {"name": "Euros", "expression": "SUM('Fact'[Price]) + 0", "formatString": "€0.00"},
           {"name": "Caption", "expression": "\"Fact\" & 1"},
@@ -366,7 +367,7 @@ fn findings_wrong_or_useless_in_power_bi_are_left_out() {
     // a text has no number format
     let formats = on("PROVIDE_FORMAT_STRING_FOR_MEASURES");
     assert_eq!(formats, ["[Total Price]"]);
-    // an amount is no whole number, and a unit beside the digits changes nothing
+    // an amount is no whole number, a unit beside the digits changes nothing, and `0` is a choice
     assert_eq!(on("INTEGER_FORMATTING"), ["[Rows]"]);
     assert_eq!(on("PERCENTAGE_FORMATTING"), ["[Pct]"]);
     // dividing by a number that is not zero cannot fail

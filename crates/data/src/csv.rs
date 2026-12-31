@@ -5,7 +5,7 @@ use std::borrow::Cow;
 
 use crate::textforms::{self, Doubt, Inference, Watch, decimal_commas};
 use crate::value::{self, Culture};
-use crate::{CellValue, ColumnData, DataType, Error, Limits, TableData};
+use crate::{CellValue, ColumnData, DataType, Error, Limits, TableData, codepage};
 
 #[path = "csv_fast.rs"]
 mod fast;
@@ -24,6 +24,8 @@ pub struct CsvOptions {
     pub column_types: Vec<(String, DataType)>,
     /// When `false`, columns without an explicit type are read as text.
     pub infer_types: bool,
+    /// Code page of the text without a byte order mark; `None`: UTF-8.
+    pub code_page: Option<i64>,
     /// Size caps.
     pub limits: Limits,
 }
@@ -191,11 +193,12 @@ impl<'a> Records<'a> {
     }
 }
 
-/// Decodes the input: UTF-8 (BOM stripped) or UTF-16LE/BE with a BOM.
-fn decode(bytes: &[u8]) -> Result<Cow<'_, str>, Error> {
-    let utf16 = |be: bool| -> Result<Cow<'_, str>, Error> {
+/// Decodes the input: by its byte order mark (UTF-8, UTF-16LE or BE), else as the code page `page`, UTF-8
+/// when none is given.
+fn decode(bytes: &[u8], page: Option<i64>) -> Result<Cow<'_, str>, Error> {
+    let utf16 = |be: bool, skip: usize| -> Result<Cow<'_, str>, Error> {
         let units: Vec<u16> = bytes
-            .get(2..)
+            .get(skip..)
             .unwrap_or_default()
             .as_chunks::<2>()
             .0
@@ -217,10 +220,10 @@ fn decode(bytes: &[u8]) -> Result<Cow<'_, str>, Error> {
                 message: "invalid UTF-16 text".into(),
             })
     };
-    match bytes {
-        [0xFF, 0xFE, ..] => utf16(false),
-        [0xFE, 0xFF, ..] => utf16(true),
-        _ => {
+    match (bytes, page) {
+        ([0xFF, 0xFE, ..], _) => utf16(false, 2),
+        ([0xFE, 0xFF, ..], _) => utf16(true, 2),
+        ([0xEF, 0xBB, 0xBF, ..], _) | (_, None | Some(65001)) => {
             let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
             std::str::from_utf8(body).map(Cow::Borrowed).map_err(|e| {
                 let line = body
@@ -234,6 +237,11 @@ fn decode(bytes: &[u8]) -> Result<Cow<'_, str>, Error> {
                 }
             })
         }
+        (_, Some(1200)) => utf16(false, 0),
+        (_, Some(1201)) => utf16(true, 0),
+        (_, Some(page)) => crate::m::decode_page(bytes, Some(page))
+            .map(Cow::Owned)
+            .ok_or_else(|| Error::UnsupportedSource(format!("text encoding (code page) {page}"))),
     }
 }
 
@@ -284,7 +292,7 @@ fn detect_delimiter(text: &str, limits: &Limits) -> char {
 pub fn read_csv(bytes: &[u8], opts: &CsvOptions) -> Result<TableData, Error> {
     let limits = &opts.limits;
     limits.check_bytes(bytes.len(), "CSV input")?;
-    let text = decode(bytes)?;
+    let text = decode(bytes, opts.code_page)?;
     let delim = match opts.delimiter {
         Some(d) if d == '"' || d == '\r' || d == '\n' => {
             return Err(Error::UnsupportedSource(format!(
@@ -306,6 +314,66 @@ pub fn read_csv(bytes: &[u8], opts: &CsvOptions) -> Result<TableData, Error> {
     }
 }
 
+/// A CSV file read as someone of a culture wrote it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Found {
+    pub data: TableData,
+    pub doubts: Vec<Doubt>,
+    /// The code page taken for a text that is not Unicode, when the caller gave none.
+    pub code_page: Option<i64>,
+}
+
+/// [`read_csv_remarked`] for a reader whose culture is `name`, whose code page a text that is not Unicode
+/// takes. `told`: `opts` has the file's own culture. Else the reader's is taken when it reads as many of the
+/// columns as the invariant one, whose numbers and dates programs write.
+pub fn read_csv_of(bytes: &[u8], opts: &CsvOptions, name: &str, told: bool) -> Result<Found, Error> {
+    let mut opts = opts.clone();
+    let mut guessed = None;
+    if opts.code_page.is_none() {
+        let page = codepage::sniff_whole(bytes, name);
+        guessed = Some(page).filter(|p| !matches!(p, 65001 | 1200 | 1201));
+        opts.code_page = Some(page);
+    }
+    let own = Culture::from_name(name);
+    let mut data = read_csv(bytes, &opts)?;
+    if !told && own != opts.culture && !commas_twice(bytes, &opts, &own)? {
+        let theirs = CsvOptions {
+            culture: own,
+            ..opts.clone()
+        };
+        let text = |c: &ColumnData| c.data_type == DataType::String;
+        // (a type given by the caller may read in one culture only)
+        if let Ok(read) = read_csv(bytes, &theirs)
+            && read.columns().len() == data.columns().len()
+            && read
+                .columns()
+                .iter()
+                .zip(data.columns())
+                .all(|(a, b)| !text(a) || text(b))
+        {
+            (data, opts) = (read, theirs);
+        }
+    }
+    let doubts = remarks(&data, bytes, &opts, told, guessed.map(|_| name))?;
+    Ok(Found {
+        data,
+        doubts,
+        code_page: guessed,
+    })
+}
+
+/// Whether commas cut the fields of the file while `own` writes them in its numbers: it was not written so.
+fn commas_twice(bytes: &[u8], opts: &CsvOptions, own: &Culture) -> Result<bool, Error> {
+    if own.decimal_separator != ',' {
+        return Ok(false);
+    }
+    let delimiter = match opts.delimiter {
+        Some(d) => d,
+        None => detect_delimiter(&decode(bytes, opts.code_page)?, &opts.limits),
+    };
+    Ok(delimiter == ',')
+}
+
 /// [`read_csv`], with the remarks on what its values may be instead; `told`: the caller gave the
 /// file's culture.
 pub fn read_csv_remarked(
@@ -314,6 +382,18 @@ pub fn read_csv_remarked(
     told: bool,
 ) -> Result<(TableData, Vec<Doubt>), Error> {
     let data = read_csv(bytes, opts)?;
+    let doubts = remarks(&data, bytes, opts, told, None)?;
+    Ok((data, doubts))
+}
+
+/// The remarks on `data`, read from `bytes` with `opts`; `guessed`: the culture whose code page was taken.
+fn remarks(
+    data: &TableData,
+    bytes: &[u8],
+    opts: &CsvOptions,
+    told: bool,
+    guessed: Option<&str>,
+) -> Result<Vec<Doubt>, Error> {
     let texts = CsvOptions {
         infer_types: false,
         column_types: Vec::new(),
@@ -321,18 +401,55 @@ pub fn read_csv_remarked(
     };
     let texts = read_csv(bytes, &texts)?;
     let watched = data.columns().iter().zip(texts.columns()).map(|(c, t)| {
-        let mut w = Watch::new(&c.name, c.data_type, opts.culture);
-        for v in &t.values {
-            let text = match v {
+        let explicit = opts
+            .column_types
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case(&c.name));
+        let texts = || {
+            t.values.iter().map(|v| match v {
                 CellValue::Text(t) => Some(t.as_str()),
                 _ => None,
-            };
-            w.add(text, |t| textforms::read(t, c.data_type, opts.culture).ok());
+            })
+        };
+        // a column that is text for its marks alone is told as one
+        let marked = match c.data_type {
+            DataType::String if opts.infer_types && !explicit => but_marks(texts().flatten(), opts.culture),
+            _ => None,
+        };
+        let ty = marked.unwrap_or(c.data_type);
+        let mut w = Watch::new(&c.name, ty, opts.culture);
+        if let Some(name) = guessed {
+            w = w.guessed(name);
         }
-        w
+        for text in texts() {
+            w.add(text, |t| textforms::read(t, ty, opts.culture).ok());
+        }
+        (w, marked)
     });
-    let doubts = textforms::doubts(watched.collect(), told);
-    Ok((data, doubts))
+    let (mut kept, mut others) = (Vec::new(), Vec::new());
+    for (w, marked) in watched {
+        match marked {
+            Some(ty) if w.is_sound() => kept.extend(w.kept(ty.as_tmsl().unwrap_or("number"))),
+            Some(_) => others.push(w.of_text()),
+            None => others.push(w),
+        }
+    }
+    kept.extend(textforms::doubts(others, told));
+    Ok(kept)
+}
+
+/// The type of a column whose texts are numbers or dates but for some marks for a missing value.
+fn but_marks<'a>(texts: impl Iterator<Item = &'a str>, culture: Culture) -> Option<DataType> {
+    let mut inf = Inference::new();
+    let mut marks = false;
+    for t in texts {
+        if textforms::missing(t) {
+            marks = true;
+        } else if !inf.add(t, culture) {
+            return None;
+        }
+    }
+    Some(inf.result()).filter(|t| marks && *t != DataType::String)
 }
 
 /// The record-level checks of [`read_text`] in its order (syntax, field count, row count,

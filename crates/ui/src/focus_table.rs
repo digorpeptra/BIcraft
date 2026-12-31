@@ -1,4 +1,4 @@
-//! The table beside a visual shown as a table (`crate::focus`, docs/desktop.md "Focus mode, Show
+//! The table beside a visual shown as a table (`crate::focus`, docs/dev/desktop.md "Focus mode, Show
 //! as a table, Sort and Spotlight"): its column headers and rows as accessible widgets laid over
 //! the drawing. A click on a header sorts the visual by that column, a second one turns the
 //! direction, Shift+click adds the column to the sort; a click on a row selects its data point

@@ -319,10 +319,10 @@ fn a_covered_visual_gives_the_detail_values_from_the_aggregation_table() {
     }
 }
 
-/// Orders related to the regions by a second, inactive relationship, whose keys the regions lack in part:
-/// the "(Blank)" region this gives (G687) shows a value every region has, whichever table answers.
+/// Orders related to the regions by a second, inactive relationship, whose keys the regions lack in part: both are limited,
+/// the orders being queried live and the regions imported, so no "(Blank)" region stands for them, whichever table answers.
 #[test]
-fn an_aggregation_table_keeps_the_blank_member_of_an_inactive_relationship() {
+fn an_aggregation_table_shows_no_blank_member_that_the_detail_table_has_not() {
     let dir = TempDir::new("engine-user-aggs-inactive");
     let server = FakeServer::start(account());
     let by =
@@ -338,7 +338,7 @@ fn an_aggregation_table_keeps_the_blank_member_of_an_inactive_relationship() {
     let detail: Vec<Value> = names.iter().map(|v| data(&s, v)).collect();
     assert_eq!(
         (blank(&detail[0]), blank(&detail[1])),
-        (true, false),
+        (false, false),
         "{detail:?}"
     );
     aggregate(&mut s, "Agg", 0, &[]);
@@ -622,6 +622,64 @@ fn a_query_is_answered_from_the_aggregation_table() {
         assert!(got["aggregations"].to_string().contains(why), "{got}");
         run(&mut s, "view.set_direct_query", json!({"allow_connectors": []}));
     }
+}
+
+/// A calculated table that no refresh has computed reads the model's measure, not the one the query gives its name to, where an
+/// aggregation table answers the query too (G596).
+#[test]
+fn a_calculated_table_beside_an_aggregation_table_reads_the_models_measure() {
+    let dir = TempDir::new("engine-user-aggs-calculated");
+    let (mut s, _) = session(&dir, &[]);
+    aggregate(&mut s, "Agg", 0, &[]);
+    let regions =
+        json!({"table": "Regions", "name": "Regions listed", "expression": "COUNTROWS(ALL(Regions))"});
+    run(&mut s, "measure.add", regions);
+    let zones = "ADDCOLUMNS(DATATABLE(\"Zone\", STRING, {{\"North\"}, {\"South\"}, {\"East\"}}), \"Of\", [Regions listed])";
+    let made = json!({"source_type": "calculated", "expression": zones});
+    run(&mut s, "table.add", json!({"name": "Zones", "partition": made}));
+    for (name, ty) in [("Zone", "string"), ("Of", "int64")] {
+        let c =
+            json!({"table": "Zones", "name": name, "data_type": ty, "source_column": format!("[{name}]")});
+        run(&mut s, "column.add", c);
+    }
+    for from in ["Orders[REGION]", "Agg[AggRegion]"] {
+        run(
+            &mut s,
+            "relationship.add",
+            json!({"from": from, "to": "Zones[Zone]"}),
+        );
+    }
+    let q = "DEFINE MEASURE Regions[Regions listed] = 100 \
+             EVALUATE SUMMARIZECOLUMNS(Zones[Of], \"t\", [Total])";
+    let got = ask(&mut s, q).unwrap();
+    assert_eq!(got["aggregations"]["hit"], true, "{got}");
+    let rows = got["results"][0]["rows"].as_array().unwrap();
+    assert!(rows.iter().any(|r| r["Zones[Of]"] == 3), "{got}");
+    assert!(rows.iter().all(|r| r["Zones[Of]"] != 100), "{got}");
+}
+
+/// A calculated column not refreshed yet is the model's, whichever measures the query answered from the aggregation table
+/// defines: it took the query's expression, 7 for 1.
+#[test]
+fn a_calculated_column_does_not_follow_the_measures_of_a_query_answered_from_aggregations() {
+    let dir = TempDir::new("engine-user-aggs-calculated");
+    let server = FakeServer::start(account());
+    let (mut s, _) = session(&dir, &[]);
+    connect(&mut s, &server);
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "Regions", "name": "Number", "expression": "1"}),
+    );
+    let column = json!({"table": "Regions", "name": "Made", "data_type": "int64", "expression": "[Number]"});
+    run(&mut s, "column.add", column);
+    aggregate(&mut s, "Agg", 0, &[]);
+    let q = "DEFINE MEASURE Regions[Number] = 7 \
+             EVALUATE ROW(\"t\", [Total], \"n\", [Number], \"c\", MAX(Regions[Made]))";
+    let got = ask(&mut s, q).unwrap();
+    assert_eq!(got["aggregations"]["hit"], true, "{got}");
+    let row = &got["results"][0]["rows"][0];
+    assert_eq!((&row["[n]"], &row["[c]"]), (&json!(7), &json!(1)), "{got}");
 }
 
 /// A query's answer as [`Session::execute_text`] writes it, checked against the text of the value

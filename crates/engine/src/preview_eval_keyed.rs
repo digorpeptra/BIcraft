@@ -1,5 +1,5 @@
 //! A measure in a condition over the rows of a fact table that sees a row through a few of its
-//! columns (`docs/storage-engine.md`, "Filters over the fact table"; G239): the sales of the row's
+//! columns (`docs/dev/storage-engine.md`, "Filters over the fact table"; G239): the sales of the row's
 //! customer, `FILTER(Sales, CALCULATE([Amount], ALLEXCEPT(Sales, Sales[Customer])) > 1000)`.
 //! Role: evaluate measure row (fast-path)
 //!

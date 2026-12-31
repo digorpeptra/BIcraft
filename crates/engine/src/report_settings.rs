@@ -254,10 +254,7 @@ pub(crate) fn settings_json(r: &Report) -> Map<String, Value> {
         "drill_filters_other_visuals".into(),
         json!(crate::interact::drill_filters_default(r)),
     );
-    o.insert(
-        "persistent_filters".into(),
-        json!(flag(r, "isPersistentUserStateDisabled") != Some(true)),
-    );
+    o.insert("persistent_filters".into(), json!(keeps_reader_state(r)));
     o.insert(
         "personalize_visuals".into(),
         json!(flag(r, "allowInlineExploration").unwrap_or(false)),
@@ -279,6 +276,12 @@ pub(crate) fn settings_json(r: &Report) -> Map<String, Value> {
     o.insert("paused".into(), json!(crate::optimize::paused(r)));
     o.insert("query_reduction".into(), crate::optimize::query_reduction_json(r));
     o
+}
+
+/// Whether what a reader leaves in the report (page, slicers, filters) may be kept for their next visit:
+/// "Don't allow end users to save filters on this file" is off.
+pub(crate) fn keeps_reader_state(r: &Report) -> bool {
+    flag(r, "isPersistentUserStateDisabled") != Some(true)
 }
 
 /// `report.settings {default_interaction?, drill_filters_other_visuals?, export_data?,

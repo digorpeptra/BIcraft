@@ -1,4 +1,4 @@
-//! Members met by the facts (`docs/batch-evaluation.md`): where an expression is blank for a member of which
+//! Members met by the facts (`docs/dev/batch-evaluation.md`): where an expression is blank for a member of which
 //! no row of the facts is seen, the pairs of a cell and a member that some row holds are listed, instead of every
 //! member in every cell.
 //!
@@ -266,7 +266,13 @@ impl Run<'_, '_, '_> {
         let alone = self.combined(f.n, &parts)?.first.len() == f.n;
         cols.push(*c);
         let listed = self.eng.listing(true, |eng| {
-            eng.combos(&ctx.base, &cols, Narrowed::Own, Some(facts))
+            let alone = eng.without_listed(&ctx.base, &cols)?;
+            eng.combos(
+                alone.as_ref().unwrap_or(&ctx.base),
+                &cols,
+                Narrowed::Own,
+                Some(facts),
+            )
         });
         let combos = match listed.and_then(|l| self.eng.combos_together(&ctx.base, &cols, l)) {
             Ok(l) => l,

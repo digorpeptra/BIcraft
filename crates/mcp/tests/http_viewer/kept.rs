@@ -1,4 +1,4 @@
-//! What a reader left in a report is there on their next visit (docs/auth.md, "The viewer in a
+//! What a reader left in a report is there on their next visit (docs/dev/auth.md, "The viewer in a
 //! browser"): per reader, per report and per set of model roles, never for a frame or on a server
 //! without authentication, across a restart only with `--viewer-logins-dir`, and gone once the
 //! reader goes back to the report's own state.
@@ -165,4 +165,44 @@ fn callers_without_an_identity_of_their_own_keep_nothing() {
     let a = server.addr();
     let p = visit(a, "");
     assert_eq!(state(a, "", &p)["view"]["kept"], Value::Null);
+}
+
+#[test]
+fn a_report_whose_author_forbids_it_keeps_no_filters() {
+    let t = tokens();
+    let dir = workspace("viewer-kept-forbidden");
+    let keep = TempDir::new("viewer-kept-forbidden-folder");
+    let server = start(
+        &dir,
+        HttpConfig {
+            logins_dir: Some(keep.path().to_path_buf()),
+            ..config(&t)
+        },
+    );
+    let a = server.addr();
+    let (slicer, card_name) = shop(a, &t.editor);
+    let one = bearer(&t.reader);
+    let first = visit(a, &one);
+    let all = card(a, &one, &first, &card_name);
+    pick_toys(a, &one, &first, &slicer);
+    let toys = card(a, &one, &first, &card_name);
+    assert_eq!(card(a, &one, &visit(a, &one), &card_name), toys);
+
+    let set = |on: bool| {
+        run(a, &t.editor, "report.settings", json!({"persistent_filters": on}));
+        run(a, &t.editor, "file.save", json!({}));
+    };
+    set(false);
+    // what was left before is not shown, nor what is chosen from now on
+    let next = visit(a, &one);
+    assert_eq!(card(a, &one, &next, &card_name), all);
+    pick_toys(a, &one, &next, &slicer);
+    assert_eq!(card(a, &one, &next, &card_name), toys);
+    assert_eq!(card(a, &one, &visit(a, &one), &card_name), all);
+    // and it is gone, for a report that keeps them again and from the disk
+    set(true);
+    assert_eq!(card(a, &one, &visit(a, &one), &card_name), all);
+    drop(server);
+    let left = std::fs::read_dir(keep.path().join("viewer-kept")).map_or(0, |d| d.count());
+    assert_eq!(left, 0);
 }

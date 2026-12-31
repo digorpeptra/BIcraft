@@ -72,6 +72,7 @@ pub mod fake;
 pub mod fake_fabric;
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -79,6 +80,7 @@ use bicraft_data::connect::{
     Arg, ColumnChunks, ConnectError, ConnectErrorKind, Connector, ForeignKey, NativeQuery, NavEntry,
     RemoteColumn, RemoteQuery, RemoteRows, Source,
 };
+use bicraft_data::told::Told;
 use rustls::ClientConfig;
 
 use crate::conn::{Conn, Opened, ResultSet};
@@ -225,6 +227,7 @@ pub struct SqlServerConnector {
     settings: Settings,
     tls: Mutex<Option<Arc<ClientConfig>>>,
     pool: Pool,
+    told: Option<Told>,
 }
 
 impl SqlServerConnector {
@@ -234,6 +237,7 @@ impl SqlServerConnector {
             settings,
             tls: Mutex::new(None),
             pool: Pool::default(),
+            told: None,
         }
     }
 
@@ -242,6 +246,13 @@ impl SqlServerConnector {
     #[must_use]
     pub fn with_pool(mut self, pool: Pool) -> Self {
         self.pool = pool;
+        self
+    }
+
+    /// The connector asking for the tables and their columns only when `told` does not say.
+    #[must_use]
+    pub fn with_told(mut self, told: Option<Told>) -> Self {
+        self.told = told;
         self
     }
 
@@ -377,6 +388,7 @@ impl Connector for SqlServerConnector {
             conn: None,
             pool: self.pool.clone(),
             key: None,
+            told: self.told.clone(),
             listings: HashMap::new(),
             tables: HashMap::new(),
         }))
@@ -452,6 +464,7 @@ impl SqlServerConnector {
             conn: None,
             pool: self.pool.clone(),
             key: None,
+            told: self.told.clone(),
             listings: HashMap::new(),
             tables: HashMap::new(),
         }))
@@ -500,6 +513,8 @@ struct SqlSource {
     pool: Pool,
     /// `conn`'s key in `pool`; `None`: it does not go back (a native query's).
     key: Option<u64>,
+    /// What the server said to the other sources of the question ([`SqlSource::shared`]).
+    told: Option<Told>,
     /// Objects of a database (`None`: the login's), listed once.
     listings: HashMap<Option<String>, Vec<Object>>,
     /// Columns of a table by its quoted name.
@@ -556,7 +571,10 @@ impl SqlSource {
                 ));
             }
             // a native query may change the session: its connection is its own
-            let key = self.query.is_none().then(|| self.key(&credential));
+            let key = self
+                .query
+                .is_none()
+                .then(|| self.pool.0.key(&self.signed_in(&credential)));
             let reused = key.and_then(|k| self.pool.0.take(k));
             self.conn = Some(match reused {
                 Some(c) => c,
@@ -569,10 +587,10 @@ impl SqlSource {
             .ok_or_else(|| ConnectError::new(ConnectErrorKind::Network, "SQL Server: no connection"))
     }
 
-    /// The key of this source's connections in the pool: the server and database, how it logs
+    /// What this source's connections are kept under in the pool: the server and database, how it logs
     /// in (the kind, the login, the password or the token: another token never gets the
     /// connection) and every setting that stays with the connection.
-    fn key(&self, credential: &Credential) -> u64 {
+    fn signed_in(&self, credential: &Credential) -> impl Hash {
         let auth = match credential {
             Credential::Sql { user, password } => ("sql", None, user.as_str(), password.text()),
             Credential::Windows => ("windows", None, "", ""),
@@ -589,12 +607,34 @@ impl SqlSource {
             Credential::AccessToken(token) => ("token", None, "", token.text()),
         };
         let (server, s) = (&self.server, &self.settings);
-        self.pool.0.key(&(
+        (
             (&server.host, server.port, &server.instance, &self.database),
             auth,
             (s.trust_server_certificate, &s.extra_roots),
             (s.command_timeout, s.max_value_bytes),
-        ))
+        )
+    }
+
+    /// The answer of the server to `what`: the one another source of the same question had under the same sign-in and
+    /// the same native query, else that of `ask`.
+    fn shared<T: Clone + Send + Sync + 'static>(
+        &mut self,
+        what: &str,
+        ask: impl FnOnce(&mut Self) -> Result<T, ConnectError>,
+    ) -> Result<T, ConnectError> {
+        let Some(told) = self.told.clone() else {
+            return ask(self);
+        };
+        // (without credentials, `ask` says so)
+        let Ok(credential) = (self.credentials)(&self.server_text) else {
+            return ask(self);
+        };
+        let key = told.key(&(
+            "sqlserver",
+            self.signed_in(&credential),
+            (&self.query, &self.prelude, self.dataverse),
+        ));
+        told.ask(key, what, || ask(self))
     }
 
     /// Opens a new connection, following one redirect.
@@ -714,9 +754,14 @@ impl SqlSource {
         if let Some(l) = self.listings.get(&db) {
             return Ok(l.clone());
         }
-        let r = self.run(&sql::objects(db.as_deref()), MAX_LISTING)?;
-        let list: Vec<Object> = r
-            .rows
+        let list = self.shared(&format!("tables of {db:?}"), |s| s.list_objects(db.as_deref()))?;
+        self.listings.insert(db, list.clone());
+        Ok(list)
+    }
+
+    fn list_objects(&mut self, db: Option<&str>) -> Result<Vec<Object>, ConnectError> {
+        let r = self.run(&sql::objects(db), MAX_LISTING)?;
+        Ok(r.rows
             .iter()
             .filter_map(|row| {
                 Some(Object {
@@ -725,9 +770,7 @@ impl SqlSource {
                     view: text_at(row, 2)?.trim().eq_ignore_ascii_case("V"),
                 })
             })
-            .collect();
-        self.listings.insert(db, list.clone());
-        Ok(list)
+            .collect())
     }
 
     /// The quoted name of the table at `path`; a folding native query's root is the query as a
@@ -791,9 +834,11 @@ impl SqlSource {
         if let Some(c) = self.tables.get(name) {
             return Ok(c.clone());
         }
-        let r = self.run(&sql::columns(name), 0)?;
-        self.tables.insert(name.to_string(), r.columns.clone());
-        Ok(r.columns)
+        let columns = self.shared(&format!("columns of {name}"), |s| {
+            s.run(&sql::columns(name), 0).map(|r| r.columns)
+        })?;
+        self.tables.insert(name.to_string(), columns.clone());
+        Ok(columns)
     }
 }
 
@@ -935,6 +980,14 @@ impl Source for SqlSource {
         true
     }
 
+    fn folds_not(&self) -> bool {
+        self.folds_group()
+    }
+
+    fn folds_any_case(&self) -> bool {
+        self.folds_upper_key()
+    }
+
     fn folds_products(&self) -> bool {
         true
     }
@@ -1039,6 +1092,7 @@ impl Source for SqlSource {
             conn: None,
             pool: self.pool.clone(),
             key: None,
+            told: self.told.clone(),
             listings: HashMap::new(),
             tables: HashMap::new(),
         })))

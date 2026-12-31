@@ -5,14 +5,14 @@ Sources: our own format. Each visual is a custom visual of BIcraft's, built as
 MIT `powerbi-visuals-api` 5.3.0 types: `IVisual`, `VisualUpdateOptions`, the categorical data
 view, `FormattingModel`, `ISelectionIdBuilder`); the drawing is SVG in the visual's sandbox.
 ROADMAP M12.3 (first pack, part A), chosen by the needs ledger of
-[community-visuals.md](../community-visuals.md). Names, drawing and code are ours; no existing
+[community-visuals.md](../dev/community-visuals.md). Names, drawing and code are ours; no existing
 visual's code, listing text or image was used.
 
 `visual.set_bicraft_visual {page, visual, kind, options?}` turns a visual into one of them.
 Power BI draws it with the visual's TypeScript; BIcraft's renderer (`report.render`, PDF
 export, the app's canvas) draws the same layout natively, as for the
 [Spec visual](spec-visual.md). Since M12.4 they are built in by default
-([community-visuals.md](../community-visuals.md) "Built in by default"): the Visualizations pane
+([community-visuals.md](../dev/community-visuals.md) "Built in by default"): the Visualizations pane
 lists them, `visual.add` and `visual.set_type` take their names (`bicraftHistogram`,
 `bicraftBullet`, `bicraftBoxPlot`, `bicraftDumbbell`), and every path embeds the package through
 the registry (missing or older replaced, newer kept).
@@ -21,20 +21,20 @@ the registry (missing or older replaced, newer kept).
 
 Since 2026-12-23 the histogram and box plot are 1.7.0.0, the bullet chart and the dumbbell 1.8.0.0:
 "Axes, plot area and borders" below (G151). The versions before them, of the same day, added the
-Style card's reading direction ([community-visuals.md](../community-visuals.md#reading-direction), G274);
+Style card's reading direction ([community-visuals.md](../dev/community-visuals.md#reading-direction), G274);
 unset, they draw as before.
 Since 1.14.0.0 (box plot) and 1.15.0.0 (bullet, dumbbell; 2026-12-28, G1017) the categories without room scroll, on the
-scale of them all ([drawing-limits.md](../drawing-limits.md#the-scroll-of-the-bullet-the-dumbbell-the-box-plot-and-the-gauge));
+scale of them all ([drawing-limits.md](../dev/drawing-limits.md#the-scroll-of-the-bullet-the-dumbbell-the-box-plot-and-the-gauge));
 the histogram 1.14.0.0 changes only in what it bundles.
 Since 1.13.0.0 (histogram, box plot) and 1.14.0.0 (bullet, dumbbell; 2026-12-28) each gives way in a small place
-([drawing-limits.md](../drawing-limits.md#in-a-small-place), G1016): the dumbbell and the bullet keep a scale of 48 px before their values'
+([drawing-limits.md](../dev/drawing-limits.md#in-a-small-place), G1016): the dumbbell and the bullet keep a scale of 48 px before their values'
 labels, the histogram labels every other bar, the box plot names every other box, and a slope's name is cut before its value.
 Since 1.13.0.0 (2026-12-28, G151) the dumbbell and slope chart take the Outline card: a border on their points. The
 bullet 1.13.0.0, the histogram and box plot 1.12.0.0 change only in what they bundle.
 Since 1.11.0.0 (histogram, box plot) and 1.12.0.0 (bullet, dumbbell; 2026-12-24) what the visual leaves out is said on a
-line under the drawing ([drawing-limits.md](../drawing-limits.md), G462, G110).
+line under the drawing ([drawing-limits.md](../dev/drawing-limits.md), G462, G110).
 Since 1.10.0.0 (histogram, box plot) and 1.11.0.0 (bullet, dumbbell) a row's value is written with its own
-dynamic format ([community-visuals.md](../community-visuals.md#dynamic-format-strings-2026-12-23), G345).
+dynamic format ([community-visuals.md](../dev/community-visuals.md#dynamic-format-strings-2026-12-23), G345).
 
 | kind | Display name | guid (visual type) | Roles (kind, most fields) |
 |---|---|---|---|
@@ -69,12 +69,12 @@ chips, the dumbbell's stem in the mix of its two ends' colours. Its package hold
 pane), `src/<kind>.ts` (the layout), `src/common.ts` (data, options and drawing helpers shared by
 the four), `src/host.ts` (the `IVisual` they share), `src/spec.ts` (the Spec visual's number
 formatting, ticks and primitives, reused) and `src/runtime/*.ts` (BIcraft's visual runtime,
-[community-visuals.md](../community-visuals.md) "Runtime"); its capabilities also carry
+[community-visuals.md](../dev/community-visuals.md) "Runtime"); its capabilities also carry
 `privileges: []`, the default and canvas tooltips, `supportsLandingPage`,
 `supportsEmptyDataView` and `supportsKeyboardFocus`, and since 1.3.0.0 `supportsHighlight`
 (another visual's selection highlights them: "Highlights" below; before, it filtered them). The
 icon is ours: each visual's own drawing (`bicraft_visuals::icons`, the UI icons' 24 × 24 grid),
-rasterized at 20 × 20 into `assets/icon.png` (docs/community-visuals.md "Icons").
+rasterized at 20 × 20 into `assets/icon.png` (docs/dev/community-visuals.md "Icons").
 
 ### Data views
 
@@ -167,7 +167,7 @@ project), packaged where the MIT `powerbi-visuals-webpack-plugin` (`src/extracto
 `getVisualConfig` in `src/index.js`, commit 8abcf7a5) puts them. Since 2026-12-23 (G311)
 there are seven: `de-DE`, `es-ES`, `pt-BR`, `ja-JP` and `zh-CN` beside those two. The phrases are
 BIcraft's own, translated from the meaning of the English (`crates/render/src/visual_words/`,
-[community-visuals.md](../community-visuals.md#languages)); a name without its translation fails the
+[community-visuals.md](../dev/community-visuals.md#languages)); a name without its translation fails the
 build. The format pane's cards are drawn in the host's language by `getFormattingModel`. Not yet seen
 in a Desktop in another language than English.
 
@@ -415,7 +415,7 @@ even those would touch the end's dot lies, half as wide, on the start's, so that
 
 ## Runtime
 
-The visuals use BIcraft's visual runtime ([community-visuals.md](../community-visuals.md)
+The visuals use BIcraft's visual runtime ([community-visuals.md](../dev/community-visuals.md)
 "Runtime"): the landing page (with no field bound: the visual's name and the roles to fill, in
 English or French); a message naming the required roles still empty (histogram `values`; bullet
 `value`; box plot `sample` and `value`; dumbbell `category`, `start` and `end`); tooltips through
@@ -537,7 +537,7 @@ target marks, bars), the slope chart (`style.slope`) and the box plot drew the s
 `report.render`. Only a screenshot was taken that day.
 
 On 2026-11-24 the same Desktop ran the four from a PBIX `bicraft` wrote with `visual.add`
-([community-visuals.md](../community-visuals.md) Runtime, "Seen in Desktop"): tooltips with
+([community-visuals.md](../dev/community-visuals.md) Runtime, "Seen in Desktop"): tooltips with
 formatted values, selection, Ctrl+click and cross-filtering of a column chart, the column chart's
 selection filtering them, the context menu, the landing page of a Bullet without Value, the format
 pane's French cards, and the histogram's bin count and labels changed there, saved (`5L`, `true`)
@@ -550,7 +550,7 @@ Version 1.0.2.0 in the same Desktop (2026-11-24), from a PBIX `bicraft` wrote wi
 12 names, so its labels are moved apart): the four drew the same shapes as `bicraft-cli render`, and
 the format pane showed the new options as toggles, on (Cumulé, Vertical, Horizontal, Graphique de
 pente). The exported histogram package imported through Desktop's Import a visual from a file
-drew Score's bins with People as the frequency ([community-visuals.md](../community-visuals.md)
+drew Score's bins with People as the frequency ([community-visuals.md](../dev/community-visuals.md)
 "Outside BIcraft").
 
 Version 1.1.0.0 in the same Desktop (French UI, 2026-11-24): the Build pane shows the four's roles
@@ -558,7 +558,7 @@ in French (Valeurs, Fréquence; Catégorie, Valeur, Cible, Plages, Maximum; Cat�
 Valeur; Catégorie, Début, Fin), and they draw under the Modern, Bold and Minimal looks as
 `bicraft-cli render` draws them ([visual-look.md](visual-look.md) "Seen in Desktop"); their
 interactions with a column chart, a table, a card and slicers are in
-[community-visuals.md](../community-visuals.md) "Interactions with built-in visuals".
+[community-visuals.md](../dev/community-visuals.md) "Interactions with built-in visuals".
 
 The dumbbell 1.3.1.0 in Power BI Desktop 2.160.1151.0 (French UI, 2026-11-25), from a PBIX
 `bicraft` wrote with the six close teams of the `slope_crowded` golden case as a slope chart and

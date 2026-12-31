@@ -16,7 +16,7 @@ use crate::actions::Call;
 use crate::app::Then;
 use crate::i18n::Lang;
 
-const REFRESH: &str = "model.refresh";
+pub(crate) const REFRESH: &str = "model.refresh";
 /// What a refresh says of a report changed since it was saved (`crates/engine/src/refresh.rs`):
 /// true of any table just loaded, and the title bar shows it.
 const UNSAVED: &str = "the model has unsaved edits";
@@ -64,13 +64,6 @@ pub fn read(app: &mut App, tables: Vec<String>, from: &Value, said: String) -> b
 /// The answer of [`read`]: a line in the status bar, or what any refresh shows when it failed or
 /// has something to tell.
 pub fn answer(app: &mut App, said: String, r: Result<Value, String>) {
-    let quiet = |v: &Value| {
-        let mut said = v.get("warnings").and_then(Value::as_array).into_iter().flatten();
-        said.all(|w| {
-            w.as_str()
-                .is_some_and(|w| w.starts_with(UNSAVED) || w.starts_with(HELD))
-        })
-    };
     match r {
         Ok(v) if quiet(&v) => {
             app.status = count(&v, &said, app.lang);
@@ -82,11 +75,54 @@ pub fn answer(app: &mut App, said: String, r: Result<Value, String>) {
     }
 }
 
+/// Whether the answer `v` of a refresh warns of nothing the window does not show already.
+fn quiet(v: &Value) -> bool {
+    let mut said = v.get("warnings").and_then(Value::as_array).into_iter().flatten();
+    said.all(|w| {
+        w.as_str()
+            .is_some_and(|w| w.starts_with(UNSAVED) || w.starts_with(HELD))
+    })
+}
+
+/// The answer of a refresh asked for by its button: its window goes and the status bar says how many
+/// tables were read, unless it failed or warns of something, which the window shows.
+pub fn refreshed(app: &mut App, r: Result<Value, String>) {
+    app.cmd.view = None;
+    match r {
+        Ok(v) if quiet(&v) => {
+            app.cmd.result = None;
+            let line = crate::ribbon::refresh_summary(&v, app.lang);
+            app.status.clone_from(&line);
+            app.cmd.told = Some((line, v));
+        }
+        r => app.cmd.result = Some((REFRESH, Some(r))),
+    }
+}
+
+/// The status bar's button beside the line of the last refresh, while it is there: each table's
+/// result, in the window.
+pub fn details(app: &mut App, ui: &mut egui::Ui) {
+    let told = app.cmd.told.as_ref();
+    let Some((_, v)) = told.filter(|(line, _)| *line == app.status) else {
+        return;
+    };
+    let v = v.clone();
+    let l = app.lang;
+    let b = ui
+        .small_button(l.t("Details", "Détails"))
+        .on_hover_text(l.t("What each table gave", "Ce que chaque table a donné"));
+    if b.clicked() {
+        app.cmd.view = None;
+        app.cmd.result = Some((REFRESH, Some(Ok(v))));
+    }
+}
+
 /// Shows the answer of a refresh in its window, unless it asks for a permission or a sign-in.
 pub fn refused(app: &mut App, r: Result<Value, String>) {
     if crate::data_age::refused(app, REFRESH, &r)
         || crate::file_access::refused(app, REFRESH, &r)
         || crate::source_settings::refused(app, REFRESH, &r)
+        || crate::large_results::refused(app, REFRESH, &r)
     {
         return;
     }

@@ -2,7 +2,7 @@
 //! ci` runs them on Windows and Linux without Docker, Helm or kubectl).
 //!
 //! - every YAML file parses (the chart's templates are Go templates: their braces must balance);
-//! - every `BICRAFT_*` variable named in `deploy/` or `docs/kubernetes.md` is read by the code, and
+//! - every `BICRAFT_*` variable named in `deploy/` or `docs/dev/kubernetes.md` is read by the code, and
 //!   every `bicraft-cli serve` flag used by the manifests, the chart or the image exists, so the
 //!   deployment cannot drift from the binary;
 //!   every `.Values.x.y` a template uses exists in `values.yaml`;
@@ -24,8 +24,11 @@ use std::path::{Path, PathBuf};
 
 use yaml_rust2::{Yaml, YamlLoader};
 
+/// The pages for whoever runs a server.
+const SERVER_PAGES: &str = "docs/server";
+
 /// The memory of a pod in MiB for `limit`, its `BICRAFT_MEMORY_LIMIT`: half as much again, and 256 MiB. Measured with 1 to 16
-/// askers at once (docs/beyond-ram.md, "What a server holds beyond its limit").
+/// askers at once (docs/dev/beyond-ram.md, "What a server holds beyond its limit").
 pub fn pod_memory_mib(limit: u64) -> u64 {
     limit.saturating_add(limit / 2).saturating_add(256)
 }
@@ -134,7 +137,7 @@ pub fn run(root: &Path) -> Result<Summary, Vec<String>> {
                 check_flag(&rel, &flag, &known_flags, &mut errors);
                 s.flags.insert(flag);
             }
-            // the image's wasm-bindgen CLI must be the crate version of Cargo.lock (docs/webui.md)
+            // the image's wasm-bindgen CLI must be the crate version of Cargo.lock (docs/dev/webui.md)
             let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap_or_default();
             let want = crate::webui::locked_version(&lock, "wasm-bindgen").unwrap_or_default();
             if !text.contains(&format!(
@@ -148,13 +151,23 @@ pub fn run(root: &Path) -> Result<Summary, Vec<String>> {
         }
         texts.push((f.clone(), text));
     }
-    if let Ok(doc) = std::fs::read_to_string(root.join("docs").join("kubernetes.md")) {
-        texts.push((root.join("docs").join("kubernetes.md"), doc));
-    } else {
-        errors.push("docs/kubernetes.md is missing".into());
+    let mut pages = vec![root.join("docs/dev/kubernetes.md")];
+    match std::fs::read_dir(root.join(SERVER_PAGES)) {
+        Ok(dir) => pages.extend(dir.flatten().map(|e| e.path())),
+        Err(e) => errors.push(format!("{SERVER_PAGES}: {e}")),
+    }
+    pages.sort();
+    for page in pages
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "md"))
+    {
+        match std::fs::read_to_string(&page) {
+            Ok(doc) => texts.push((page, doc)),
+            Err(e) => errors.push(format!("{}: {e}", rel(root, &page))),
+        }
     }
 
-    // Variables named anywhere in deploy/ and docs/kubernetes.md.
+    // Variables named anywhere in deploy/ and in the pages of the server.
     for (f, text) in &texts {
         for v in env_names(text) {
             if !known_env.contains(&v) {
@@ -889,7 +902,7 @@ fn check_controller_templates(deployment: &str, rbac: &str, crd: &str, errors: &
             errors.push(format!("{CTL}/templates/deployment.yaml: `{needed}` missing"));
         }
     }
-    // a reader grant's model roles are separated by commas (docs/auth.md "Model roles")
+    // a reader grant's model roles are separated by commas (docs/dev/auth.md "Model roles")
     if !deployment.contains(
         "{{- with .Values.auth.readerGrants }}\n            - name: BICRAFT_AUTH_READER_GRANTS\n              value: {{ join \";\" . | quote }}",
     ) {
@@ -1249,7 +1262,7 @@ pub fn check_manifest(
     if root.is_empty() || workspaces.is_empty() {
         err("a volume must be mounted at <--root>/<workspace>".into());
     }
-    // editor or reader grants (docs/auth.md "Roles")
+    // editor or reader grants (docs/dev/auth.md "Roles")
     let grants = [
         env_value(&c, "BICRAFT_AUTH_GRANTS").unwrap_or_default(),
         env_value(&c, "BICRAFT_AUTH_READER_GRANTS").unwrap_or_default(),
@@ -1345,7 +1358,7 @@ fn check_dockerfile(rel: &str, text: &str, errors: &mut Vec<String>) -> Vec<Stri
     if !text.contains("TMPDIR=/tmp") {
         err("TMPDIR must be set".into());
     }
-    // Every release binary embeds the browser app (docs/webui.md): built and required in the
+    // Every release binary embeds the browser app (docs/dev/webui.md): built and required in the
     // build stage, checked on the binary that goes into the image (prebuilt ones too).
     for (needle, why) in [
         ("cargo xtask webui", "the build must run `cargo xtask webui`"),
