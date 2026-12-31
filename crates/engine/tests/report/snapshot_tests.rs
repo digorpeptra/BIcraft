@@ -1279,7 +1279,7 @@ fn pages_carry_their_type() {
     assert_eq!(pages[1]["page_type"], "tooltip");
 }
 
-/// The names the parameters forms pick from (docs/view-snapshot.md, "Names for the forms").
+/// The names the parameters forms pick from (docs/dev/interface.md, "Names and lists for the forms and the panes").
 #[test]
 fn the_snapshot_names_the_objects_the_forms_pick() {
     let mut s = model_session();
@@ -1557,4 +1557,32 @@ fn a_dry_run_says_so() {
     assert_eq!(dry(&s), json!(true));
     run(&mut s, "page.add", json!({"display_name": "Two"}));
     assert_eq!(dry(&s), Value::Null);
+}
+
+/// A drawing or a check of one page evaluates its visuals alone (G776); each page is asked in turn.
+#[test]
+fn one_page_drawn_leaves_the_others_uncomputed() {
+    let undrawn = SnapshotLimits {
+        data_budget_ms: 0,
+        ..SnapshotLimits::default()
+    };
+    let drawings = |page: usize| {
+        [
+            ("report.render", json!({"page": page, "system_fonts": false})),
+            (
+                "report.export_pdf",
+                json!({"pages": [page], "system_fonts": false}),
+            ),
+            ("report.contrast", json!({"page": page.to_string()})),
+        ]
+    };
+    for page in [0, 1] {
+        for (id, params) in drawings(page) {
+            let mut s = two_pages();
+            run(&mut s, id, params);
+            let there = computed(&s.snapshot_with(&undrawn));
+            let alone: Vec<Vec<bool>> = (0..2).map(|i| vec![i == page; 2]).collect();
+            assert_eq!(there, alone, "{id} of page {page}");
+        }
+    }
 }

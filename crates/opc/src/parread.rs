@@ -1,5 +1,5 @@
-//! Reading a large stored part from a package file on several threads (`docs/storage-engine.md`,
-//! "Opening a large PBIX"). A PBIX `DataModel` is stored, not deflated: its bytes are a plain
+//! Reading a large stored part from a package file on several threads (`docs/dev/memory-and-files.md`,
+//! "Opening a PBIX"). A PBIX `DataModel` is stored, not deflated: its bytes are a plain
 //! range of the file, read by positional reads into one buffer, each thread taking its own piece
 //! and computing the CRC-32 of that piece; the pieces' CRCs are combined and checked against the
 //! entry's, as the sequential ZIP reader does.

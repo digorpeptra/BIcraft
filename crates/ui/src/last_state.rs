@@ -1,4 +1,4 @@
-//! A report opened shows what it last showed while its data loads (docs/desktop.md, "The last state of a
+//! A report opened shows what it last showed while its data loads (docs/dev/interface.md, "The last state of a
 //! report"): the status bar says that the page is being updated, then that it is up to date, and a visual that has
 //! nothing to show yet says that it loads. The engine marks what an earlier session kept
 //! (`data.kept`, `bound_kept`, `crates/engine/src/preview_last.rs`).
@@ -78,6 +78,12 @@ pub fn room(app: &App) -> f32 {
     } else {
         0.0
     }
+}
+
+/// Whether [`status`] has something to say.
+pub fn says(app: &App) -> bool {
+    let s = &app.cmd.last_state;
+    s.updating || s.done.is_some() || visuals(app).is_some_and(|v| v.iter().take(MAX_VISUALS).any(kept))
 }
 
 /// The status bar: the page is being updated, or has just been.

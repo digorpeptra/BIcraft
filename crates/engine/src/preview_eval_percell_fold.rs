@@ -1,12 +1,17 @@
-//! Members folded for the plan by blocks (`docs/batch-evaluation.md`, "Folds by algebra"): what each member
+//! Members folded for the plan by blocks (`docs/dev/engine.md`, "Folds over members"): what each member
 //! gives is a function of a few aggregations of its rows, computed group by group of the store's own scans and
 //! folded by cell at once, so that no list of the pairs of a cell and a member is made.
 //!
 //! Role: evaluate measure (fast-path)
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
+use bicraft_env::seams::Seam;
+
+use super::super::super::super::trace;
 use super::super::super::super::{Fail, hops_to};
+use super::super::super::brought::{Brought, Of, added, by_row};
 use super::super::super::numbered::{self, Numbered, Work};
 use super::super::super::{Acc, Entry, FKind, Filter, Lut, PredSet, Quick};
 use super::super::{Agg, ColId, Done, Engine, FCtx, Halt, TabId, V, VecPlan, scan};
@@ -17,6 +22,15 @@ use super::{
 use crate::preview::general::limits::{self, InRows};
 use crate::preview::store::{ColData, Places};
 use crate::preview::{currency, whole};
+
+/// Most cells that each task of a scan folds its groups into ([`Engine::fold_as_met`]).
+const FOLDED_CELLS: Seam = Seam::new("percell::fold::FOLDED_CELLS", 1 << 10);
+
+#[cfg(test)]
+thread_local! {
+    /// Folds of groups that were not held ([`Engine::fold_as_met`]), so far on this thread.
+    pub(in crate::preview::general) static AS_MET: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Aggregations a member's value is made of, at most.
 pub(in crate::preview::general) const MAX_LEAVES: usize = 6;
@@ -37,6 +51,11 @@ pub(in crate::preview::general) struct Given<'g> {
 /// What is folded of a member; `None`: a value that is folded otherwise.
 pub(in crate::preview::general) type Made = Arc<dyn Fn(&Given<'_>) -> Option<Quick> + Send + Sync>;
 
+/// What is folded of many members, by the columns of their aggregations (a NaN: none) and how many they are, and the members that
+/// [`Made`] is to be asked of; `None`: all of them.
+pub(in crate::preview::general) type Many =
+    Arc<dyn Fn(&[&[f64]], usize) -> Option<(Vec<f64>, Vec<u32>)> + Send + Sync>;
+
 /// An iterator over members, as a plan has it.
 pub(in crate::preview::general) struct Fold {
     pub(in crate::preview::general) f: &'static str,
@@ -46,6 +65,7 @@ pub(in crate::preview::general) struct Fold {
     pub(in crate::preview::general) made: Option<Made>,
     /// The values folded are decimal numbers by their type.
     pub(in crate::preview::general) decimals: bool,
+    pub(in crate::preview::general) many: Option<Many>,
 }
 
 /// An aggregation of a member's rows; with [`Beside`], of those that pass it.
@@ -259,6 +279,129 @@ pub(in crate::preview::general) fn quick(v: &V) -> Option<Quick> {
     }
 }
 
+/// Folds `groups`, all of one cell, into `met`, but for those whose places it gives: something in them is no plain number. `None`: all of
+/// them.
+fn fold_many(
+    met: &mut Met,
+    groups: &scan::Groups<'_>,
+    asked: &[(Agg, ColId)],
+    from: &[(Option<usize>, Of)],
+    inner: &Each,
+) -> Option<Vec<u32>> {
+    use scan::Made as M;
+    let n = groups.rows.len();
+    if let ([(Agg::Sum | Agg::Min | Agg::Max, _)], [(Some(i), Of::Units)], None, []) =
+        (asked, from, &inner.made, inner.tests.as_slice())
+    {
+        let M::Whole(counts, xs) = groups.made.get(*i)? else {
+            return None;
+        };
+        (counts.iter().zip(*xs)).for_each(|(k, x)| {
+            if *k > 0 {
+                met.units(*x);
+            }
+        });
+        return Some(Vec::new());
+    }
+    // (an amount beside them is another matter)
+    if met.currency || from.iter().any(|(_, of)| *of == Of::Units) {
+        return None;
+    }
+    let mut made: Vec<Cow<'_, [f64]>> = Vec::with_capacity(asked.len());
+    for ((agg, _), (i, _)) in asked.iter().zip(from) {
+        let counted = |k: &u32| if *k > 0 { f64::from(*k) } else { f64::NAN };
+        let of = match i {
+            None => None,
+            Some(i) => Some(groups.made.get(*i)?),
+        };
+        // (what is infinite is refused where it is met)
+        let one = |k: &u32, x: f64| {
+            if *k > 0 && x.abs() < f64::INFINITY {
+                x
+            } else {
+                f64::NAN
+            }
+        };
+        let mean = |k: &u32, x: f64| one(k, x / f64::from((*k).max(1)));
+        made.push(match of {
+            None => groups.rows.iter().map(counted).collect(),
+            Some(M::Whole(k, _) | M::Real(k, _)) if *agg == Agg::Count => k.iter().map(counted).collect(),
+            Some(M::Whole(k, xs)) => {
+                let each = k.iter().zip(*xs);
+                match agg {
+                    Agg::Avg => each.map(|(k, x)| mean(k, *x as f64)).collect(),
+                    _ => each
+                        .map(|(k, x)| one(k, if whole::is_small(*x) { *x as f64 } else { f64::NAN }))
+                        .collect(),
+                }
+            }
+            Some(M::Real(k, xs)) => {
+                let each = k.iter().zip(*xs);
+                match agg {
+                    Agg::Avg => each.map(|(k, x)| mean(k, *x)).collect(),
+                    _ => each.map(|(k, x)| one(k, *x)).collect(),
+                }
+            }
+        });
+    }
+    let of: Vec<&[f64]> = made.iter().map(AsRef::as_ref).collect();
+    if let Some(many) = &inner.many {
+        let (xs, left) = many(&of, n)?;
+        met.numbers(&xs, inner.decimals, &inner.f);
+        met.seen += (n as u64).saturating_sub(left.len() as u64);
+        return Some(left);
+    }
+    let ([xs], None) = (of.as_slice(), &inner.made) else {
+        return None;
+    };
+    let mut tests: Vec<(&str, f64)> = Vec::with_capacity(inner.tests.len());
+    for t in &inner.tests {
+        let V::Num(with) = t.with else { return None };
+        let known = matches!(t.op.as_str(), "=" | "<>" | "<" | "<=" | ">" | ">=");
+        tests.push((t.op.as_str(), known.then_some(with)?));
+    }
+    // (a group without a number is none's: whether it has none or one that is odd is told by its own)
+    let (mut left, mut kept) = (Vec::new(), Vec::with_capacity(n));
+    for (g, x) in (0u32..).zip(*xs) {
+        match x.is_nan() {
+            true => left.push(g),
+            false => kept.push(*x),
+        }
+    }
+    for (op, with) in tests {
+        match op {
+            "=" => kept.retain(|x| *x == with),
+            "<>" => kept.retain(|x| *x != with),
+            "<" => kept.retain(|x| *x < with),
+            "<=" => kept.retain(|x| *x <= with),
+            ">" => kept.retain(|x| *x > with),
+            _ => kept.retain(|x| *x >= with),
+        }
+    }
+    let decimals = from.first().is_some_and(|(_, of)| *of == Of::Reals);
+    met.numbers(&kept, decimals, &inner.f);
+    Some(left)
+}
+
+/// What `agg` gives of a group whose rows bring `sum`; `None`: no number that is held so.
+fn quick_of(agg: Agg, of: Of, sum: &scan::Sum) -> Option<Quick> {
+    use scan::Sum;
+    let real = |x: f64| x.is_finite().then_some(Quick::Num(x + 0.0));
+    match *sum {
+        Sum::Rows(n) => Some(Quick::Num(f64::from(n))),
+        Sum::Whole(0, _) | Sum::Real(0, _) => Some(Quick::Blank),
+        Sum::Whole(n, _) | Sum::Real(n, _) if agg == Agg::Count => Some(Quick::Num(f64::from(n))),
+        Sum::Whole(n, x) if of == Of::Units => match agg {
+            Agg::Avg => currency::div_round(i128::from(x), i128::from(n)).map(Quick::Cur),
+            _ => Some(Quick::Cur(x)),
+        },
+        Sum::Whole(n, x) if agg == Agg::Avg => real(x as f64 / f64::from(n)),
+        Sum::Whole(_, x) => Some(Quick::Whole(x)),
+        Sum::Real(n, x) if agg == Agg::Avg => real(x / f64::from(n)),
+        Sum::Real(_, x) => real(x),
+    }
+}
+
 /// The number a column is compared with; `None`: none a double holds.
 fn number(q: Quick) -> Option<f64> {
     match q {
@@ -301,6 +444,8 @@ impl Engine<'_, '_> {
             tests: Vec::new(),
             made: None,
             decimals: false,
+            codes: false,
+            many: None,
         };
         let shape = Shape {
             each: vec![each],
@@ -328,7 +473,12 @@ impl Engine<'_, '_> {
 
     /// Whether rows of `t` have no match in the table of `of`, which lists no blank row for them: roles hide it, or the
     /// rows that would show it.
-    pub(super) fn under_a_hidden_blank(&mut self, fc: &FCtx, t: TabId, of: ColId) -> Result<bool, Fail> {
+    pub(in crate::preview::general) fn under_a_hidden_blank(
+        &mut self,
+        fc: &FCtx,
+        t: TabId,
+        of: ColId,
+    ) -> Result<bool, Fail> {
         let home = self.col_table(of)?;
         // (a key is blank in no row of its table)
         let told = self.unique_col(home)?.unwrap_or(of);
@@ -360,6 +510,8 @@ impl Engine<'_, '_> {
             tests: f.tests,
             made: f.made,
             decimals: f.decimals,
+            codes,
+            many: f.many,
         });
         let shape = Shape {
             each: each.collect(),
@@ -370,6 +522,144 @@ impl Engine<'_, '_> {
         let leaves = if alone { &[] } else { leaves };
         let (cards, folded) = self.folded_members(&shape, leaves, fc, axes)?;
         Ok(ByCell { cards, folded })
+    }
+
+    /// The groups that the rows of a table make by `keys` (those at `pos` of the columns of `cards` codes; `None`: in their order), folded
+    /// by the first `cells` of the columns as they are met, once all their rows are added up: neither the groups nor their
+    /// numbers are held. `None`: a scan has a place for each, their numbers are known, or the aggregations are no numbers.
+    pub(super) fn fold_as_met(
+        &mut self,
+        asked: &[(Agg, ColId)],
+        (t, keys, base): (TabId, &Vec<(ColId, Arc<Lut>)>, &FCtx),
+        pos: Option<&[usize]>,
+        (cards, cells): (&[usize], usize),
+        inner: &Each,
+    ) -> Done<Option<Folded>> {
+        let n = self.rows(t)?;
+        let places = numbered::product(cards);
+        let count = numbered::product(cards.get(..cells).unwrap_or(&[]));
+        let Some(count) = count.filter(|c| *c <= FOLDED_CELLS.get()) else {
+            return Ok(None);
+        };
+        let several =
+            keys.iter().any(|(_, l)| l.numbers_rows()) || pos.is_some_and(|p| p.len() != keys.len());
+        if several || few(places, n) || self.numbers_known(t, base, keys, places)? {
+            return Ok(None);
+        }
+        if self.aggregation_by(t, n, keys) {
+            return Ok(None);
+        }
+        let Some(Brought { read, from }) = self.brought(asked, n)? else {
+            return Ok(None);
+        };
+        let place = |k: usize| pos.map_or(Some(k), |p| p.get(k).copied()).unwrap_or(usize::MAX);
+        // (a group's cell: the codes of the cells' columns, each times the cells its next ones make)
+        let mut strides = Vec::with_capacity(keys.len());
+        for k in 0..keys.len() {
+            let after = cards.get(place(k).saturating_add(1)..cells).unwrap_or(&[]);
+            strides.push(match place(k) < cells {
+                true => after.iter().fold(1u64, |a, c| a.saturating_mul(*c as u64)),
+                false => 0,
+            });
+        }
+        let p = self.pred(base, t)?;
+        let kept = self.selected(n, p.as_ref())?;
+        let states = count
+            .saturating_mul(std::mem::size_of::<Met>())
+            .saturating_mul(64);
+        let bytes = scan::every_bytes(kept, read.len(), 0, 0).saturating_add(states);
+        let Some(_held) = self.room_for(&|| format!("the groups {kept} rows make"), bytes) else {
+            return Ok(None);
+        };
+        let mut data = Vec::with_capacity(keys.len());
+        for (_, l) in keys {
+            l.make();
+            data.push(self.col(l.reads())?);
+        }
+        let all = PredSet::all(n);
+        let sel = p.as_ref().unwrap_or(&all).selection();
+        let parts: Vec<scan::KeyPart<'_>> = keys.iter().zip(&data).map(|((_, l), d)| l.part(d)).collect();
+        let fills: Vec<_> = read.iter().map(|(_, numbers)| by_row(numbers)).collect();
+        let numbers: Vec<_> = (read.iter().zip(&fills))
+            .filter_map(|((how, numbers), fill)| Some((added(numbers, Some(fill))?, *how)))
+            .collect();
+        let brings: Vec<_> = numbers.iter().map(|(a, how)| (a, *how)).collect();
+        if brings.len() != read.len() {
+            return Ok(None);
+        }
+        if self.tracing() {
+            let groups: Vec<ColId> = keys.iter().map(|(g, _)| *g).collect();
+            let of: Vec<ColId> = asked.iter().map(|(_, c)| *c).collect();
+            let agg = asked.first().map_or(Agg::CountRows, |a| a.0);
+            self.trace_begin(trace::Kind::Aggregate(agg), t, &of, &groups, &base.filters);
+        }
+        self.tick_scan(n)?;
+        self.trace_scanned(n);
+        let lang = self.lang;
+        let decimals = from.first().is_some_and(|(_, of)| *of == Of::Reals);
+        let made = scan::every(
+            &sel,
+            &parts,
+            &brings,
+            0,
+            || (vec![Met::NONE; count], vec![0u32; cards.len()]),
+            |(cells, _), groups, _| {
+                let (1, [met]) = (count, cells.as_mut_slice()) else {
+                    return scan::Ahead::Not;
+                };
+                fold_many(met, groups, asked, &from, inner).map_or(scan::Ahead::Not, scan::Ahead::Folded)
+            },
+            |(cells, codes), g, _| {
+                let mut values = [Quick::Blank; MAX_LEAVES];
+                let mut some = false;
+                for ((slot, (agg, _)), (i, of)) in values.iter_mut().zip(asked).zip(&from) {
+                    let sum = match i {
+                        None => scan::Sum::Rows(g.rows),
+                        Some(i) => *g.sums.get(*i)?,
+                    };
+                    *slot = quick_of(*agg, *of, &sum)?;
+                    some |= !matches!(slot, Quick::Blank);
+                }
+                if !some {
+                    return Some(false);
+                }
+                let mut cell = 0u64;
+                for (k, stride) in strides.iter().enumerate() {
+                    // (a code is looked up by its id: only where something reads it)
+                    if *stride == 0 && !inner.codes {
+                        continue;
+                    }
+                    let code = g.code(k);
+                    cell = cell.wrapping_add(u64::from(code).wrapping_mul(*stride));
+                    if let Some(slot) = codes.get_mut(place(k)) {
+                        *slot = code;
+                    }
+                }
+                let met = cells.get_mut(usize::try_from(cell).ok()?)?;
+                let own = values.get(..asked.len())?;
+                match (&inner.made, own) {
+                    (Some(made), _) => met.of(own, codes, cell, (made, inner.decimals)),
+                    (None, [v]) if super::keeps(lang, &inner.tests, *v)? => match *v {
+                        Quick::Num(x) if decimals => met.decimal(x),
+                        v => met.add(v),
+                    },
+                    (None, [_]) => {}
+                    _ => return None,
+                }
+                (!met.refused).then_some(false)
+            },
+        );
+        self.trace_end(made.is_some(), Some(count));
+        let Some(made) = made else { return Ok(None) };
+        let mut each = made.folded.into_iter().map(|(cells, _)| cells);
+        let mut all = each.next().unwrap_or_default();
+        for own in each {
+            all.iter_mut().zip(&own).for_each(|(a, b)| a.join(b));
+        }
+        #[cfg(test)]
+        AS_MET.with(|n| n.set(n.get().saturating_add(1)));
+        let met = |(_, m): &(u64, Met)| m.n > 0 || m.refused || m.seen > 0;
+        Ok(Some((0u64..).zip(all).filter(met).collect()))
     }
 
     /// The groups of several aggregations by the columns `cols`, folded by the first `cells` of them.
@@ -398,6 +688,13 @@ impl Engine<'_, '_> {
             .filter(|l| l.beside.is_none())
             .map(|l| (l.agg, l.c))
             .collect();
+        if plain.len() == leaves.len() {
+            let keys = (t, &through.keys, &through.base);
+            let made = self.fold_as_met(&plain, keys, Some(&through.pos), (&cards, cells), inner)?;
+            if let Some(folded) = made {
+                return Ok((cards, folded));
+            }
+        }
         self.prefetch_sums(&plain, fc, cols)?;
         // the plain ones, whose groups are numbered alike
         let mut plans: Vec<Option<VecPlan>> = Vec::with_capacity(leaves.len());

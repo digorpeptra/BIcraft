@@ -1,4 +1,4 @@
-# Values of the BIcraft workspace controller (docs/kubernetes.md, "The controller").
+# Values of the BIcraft workspace controller (docs/dev/kubernetes.md, "The controller").
 
 image:
   # The bicraft image: the controller and the workspace pods run the same binary.
@@ -24,7 +24,7 @@ crd:
   keep: true
 
 controller:
-  # 2: one controller leads, the other stands by and takes over within seconds (docs/kubernetes.md,
+  # 2: one controller leads, the other stands by and takes over within seconds (docs/dev/kubernetes.md,
   # "Two controllers"). Needs workspaces.gatewayTrustedCidrs. The one standing by is never Ready.
   replicas: 1
   port: 7878
@@ -32,7 +32,7 @@ controller:
   intervalSeconds: 5
   shutdownGraceSeconds: 30
   terminationGraceMarginSeconds: 5
-  # Subjects allowed to create and delete workspaces through the API (docs/auth.md subjects, e.g.
+  # Subjects allowed to create and delete workspaces through the API (docs/server/auth.md, "Who may open what": e.g.
   # token:admin, group:bi-admins). Admins can also open every workspace.
   admins: []
   resources:
@@ -45,7 +45,7 @@ controller:
   extraArgs: []
   extraEnv: []
 
-# Authentication of the gateway: the same settings as the bicraft chart (docs/auth.md). The
+# Authentication of the gateway: the same settings as the bicraft chart (docs/dev/auth.md). The
 # workspace pods do not authenticate callers themselves: they trust the gateway's identity headers
 # from the controller's address only, behind a NetworkPolicy that admits the controller alone.
 auth:
@@ -53,11 +53,13 @@ auth:
   allowedHosts: []
   # Controller-wide grants (SUBJECT=WORKSPACES); each workspace adds its own `spec.grants`.
   grants: []
-  # Controller-wide reader grants (read-only commands and downloads, docs/auth.md "Roles"); each
+  # Controller-wide reader grants (read-only commands and downloads, docs/dev/auth.md "Roles"); each
   # workspace adds its own `spec.readers`, held to model roles or not. `SUBJECT=WORKSPACES:ROLES` holds readers to the model's
-  # roles ("group:west=sales:West,North%20West", docs/auth.md "Model roles"): the gateway hands them
+  # roles ("group:west=sales:West,North%20West", docs/dev/auth.md "Model roles"): the gateway hands them
   # to the workspace pods, and refuses those readers while a pod's image is too old to apply them.
   readerGrants: []
+  # SUBJECT=WORKSPACES: editors who also issue and end the embed tokens of the workspace (workspaces.pod.embed).
+  ownerGrants: []
   apiTokens:
     existingSecret: ""
     key: tokens.json
@@ -73,7 +75,7 @@ auth:
     emailHeader: ""
     groupsHeader: ""
     # --proxy-cert-header: the header in which the proxy names the verified client certificate's
-    # SHA-256, read from the cidrs above only (docs/auth.md "Certificate-bound tokens"). Empty:
+    # SHA-256, read from the cidrs above only (docs/dev/auth.md "Certificate-bound tokens"). Empty:
     # X-Client-Cert-S256.
     certHeader: ""
   # --require-bound-tokens: refuse OIDC access tokens without a certificate binding (`cnf`). Needs
@@ -84,12 +86,12 @@ auth:
     key: auth.json
     json: ""
     # The certificates (PEM) of a private authority that signs an issuer's own: put next to the
-    # configuration, whose issuer names it `"ca_file": "ca.pem"` (docs/auth.md "OIDC"). Its text, with
+    # configuration, whose issuer names it `"ca_file": "ca.pem"` (docs/dev/auth.md "OIDC"). Its text, with
     # `json`; or its key in `existingSecret`.
     ca: ""
     caKey: ""
 
-# How the controller and the workspace pods reach the network (docs/proxy.md). The Kubernetes API is always
+# How the controller and the workspace pods reach the network (docs/dev/proxy.md). The Kubernetes API is always
 # reached directly.
 network:
   # The proxy every web request goes through: connectors over HTTP, sign-ins, OIDC issuers. Databases'
@@ -106,15 +108,15 @@ network:
     userKey: username
     passwordKey: password
   # The certificates (PEM) of the organization's own authorities, trusted besides the public ones
-  # (BICRAFT_CA_FILE, docs/auth.md "An organization's own authority"): a proxy that opens TLS signs with
+  # (BICRAFT_CA_FILE, docs/dev/auth.md "An organization's own authority"): a proxy that opens TLS signs with
   # one. A ConfigMap or a Secret of the release's namespace.
-  # For the controller's own requests (OIDC issuers), not the workspace pods.
+  # For the controller's own requests (OIDC issuers) and those of the workspace pods.
   ca:
     configMapName: ""
     secretName: ""
     key: ca.crt
 
-# What workspaces may be: the admin's parameters (docs/web-deployment.md, decision 5).
+# What workspaces may be: the admin's parameters (docs/dev/kubernetes.md, "The resource").
 workspaces:
   defaultClass: small
   # Size classes. memoryLimitMiB is BICRAFT_MEMORY_LIMIT; the pod limit is that, half of it and 256 MiB.
@@ -153,7 +155,7 @@ workspaces:
   # workspace pods' NetworkPolicy still admits the controller's pods only).
   gatewayTrustedCidrs: []
   # The most read replicas one workspace may ask for (spec.readReplicas): each is a pod of the
-  # workspace's size class, for its readers (docs/kubernetes.md, "Read replicas of a workspace").
+  # workspace's size class, for its readers (docs/dev/kubernetes.md, "Read replicas of a workspace").
   maxReadReplicas: 4
   wakeTimeoutSeconds: 180
   networkPolicy: true
@@ -167,7 +169,7 @@ workspaces:
     tolerations: []
     priorityClassName: ""
     annotations: {}
-    # Document views (docs/mcp.md, "Document views"): each browser tab on a workspace file is a session
+    # Document views (docs/dev/mcp.md, "Document views"): each browser tab on a workspace file is a session
     # of its own (an editor's is a model in memory: size the classes for the tabs open at once).
     # --max-views-per-user, --max-views, --view-idle (seconds). 0: the server's defaults (8, 32, 1800).
     maxViewsPerUser: 0
@@ -183,17 +185,20 @@ workspaces:
     # revoked, and what readers left in their reports outlive an idle stop and a restart. Needs
     # recovery.enabled.
     viewerLogins: false
-    # --local-offset: Power Query's local clock (DateTime.LocalNow): "+02:00", minutes, "UTC" or
+    # --local-offset: Power Query's local clock (DateTime.LocalNow): "+02:00", minutes, "Europe/Paris", "UTC" or
     # "machine". Empty: UTC, as in the Power BI service (docs/formats/data-sources.md, "Clock").
     localOffset: ""
-    # The UI control channel relayed to editors' app pages (--viewer-control; docs/web-deployment.md
+    # --lang: the language of the words BIcraft writes in a report for a reader whose browser gives none it
+    # knows, e.g. "fr-FR", "de", "ja" (docs/dev/server-mode.md, "The reader's language"). Empty: English.
+    language: ""
+    # The UI control channel relayed to editors' app pages (--viewer-control; docs/dev/web-deployment.md
     # "UI control channel"), reached through the gateway with an editor credential plus the token in
     # X-Bicraft-Control. The token (at least 32 characters) comes from this Secret, in the release's
     # namespace, as BICRAFT_VIEWER_CONTROL_TOKEN. Empty: off.
     viewerControl:
       existingSecret: ""
       key: token
-    # Embedding a workspace's report in another site (docs/embedding.md), as the bicraft chart's
+    # Embedding a workspace's report in another site (docs/dev/embedding.md), as the bicraft chart's
     # viewer.embed: the embed page /w/<workspace>/view/embed/ may be framed by these origins only
     # (--embed-origin, https://host[:port], never `*`); every other page stays unframeable. Embed
     # tokens (short-lived, one file, reader access) are on when existingSecret names a Secret in the
@@ -207,7 +212,7 @@ workspaces:
       origins: []
       existingSecret: ""
       key: secret
-  # Auto-recovery (docs/recovery.md): each workspace gets a second claim, bws-<id>-recovery, mounted
+  # Auto-recovery (docs/dev/recovery.md): each workspace gets a second claim, bws-<id>-recovery, mounted
   # outside its files and passed as --recovery-dir, so unsaved edits survive an idle scale to zero, an
   # expired browser view and a pod restart. It follows the workspace's reclaim policy.
   recovery:

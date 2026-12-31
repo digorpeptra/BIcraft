@@ -1,4 +1,4 @@
-// BIcraft Gauge / KPI+ (docs/formats/chart-pack.md "Gauge / KPI+"): the `IVisual` class. The
+// BIcraft Gauge / KPI+ (docs/formats/waterfall-gauge.md "Gauge / KPI+"): the `IVisual` class. The
 // roles trend, value, target, min, max, three thresholds, previous and multiples; ./gauge lays out
 // the arc, the bullet or the KPI card and the trend's sparkline, one per multiple. The value and
 // the target select the latest trend point (of their multiple), a sparkline point its own.

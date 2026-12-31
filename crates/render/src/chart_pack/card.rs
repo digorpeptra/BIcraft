@@ -55,6 +55,27 @@ fn count(v: f64, max: usize) -> usize {
     if v >= 1.0 { (v as usize).min(max) } else { 1 }
 }
 
+/// The first figure of the visual when it is one card for each field, as [`layout`] writes it.
+pub(crate) fn figure(input: &Value) -> Option<String> {
+    let one = input
+        .get("categoryName")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty);
+    let k = look_of(input);
+    let tl = text_in(input, "labels", -1.0, &k.label);
+    if !one || !tl.shown(true) || names_in(input, MAX_FIELDS).is_empty() {
+        return None;
+    }
+    let row = rows_of(input, MAX_ROWS).first().copied()?;
+    Some(value_text_as(
+        input,
+        1,
+        own_format(input, 1, 0),
+        row.get(1),
+        Some(&tl),
+    ))
+}
+
 /// Lays out `{rows: [[category, value…]…], names, categoryName, formats, options, text, first}`
 /// in a `w`×`h` visual.
 pub fn layout(input: &Value, w: f64, h: f64) -> Out {
@@ -90,12 +111,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         if cats { "start" } else { "center" },
     );
     // the texts: the value's card (its size -1 when not set), the labels, the cards' names
-    let tl = text_in(input, "labels", -1.0, k.label);
+    let tl = text_in(input, "labels", -1.0, &k.label);
     let values = tl.shown(true);
-    let lt = opts_of(o, "label", if k.staged() { k.tick } else { k.name }, k.text);
+    let lt = opts_of(o, "label", if k.staged() { k.tick } else { k.name }, &k.text);
     let mut labels = opt_bool(o, "labelShow", true);
     let above = opt_enum(o, "labelPosition", &["below", "above"], "below") == "above";
-    let ct = opts_of(o, "cardTitle", k.name + 1.0, k.label);
+    let ct = opts_of(o, "cardTitle", k.name + 1.0, &k.label);
     // the cards: their colour when set, the space between them and inside them, their accent bar
     let tint = opt_color(o, "cardFill", "");
     let fill = if tint.is_empty() { &k.surface } else { &tint };
@@ -264,11 +285,11 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             let y = oy - gap / 2.0;
             let x0 = if col > 0.0 { ox - gap } else { pad };
             let x1 = if i % c + 1 == c { ox + cw - pad } else { ox + cw };
-            out.prims.push(line(x0, y, x1, y, k.grid, 1.0));
+            out.prims.push(line(x0, y, x1, y, &k.grid, 1.0));
         }
         if col > 0.0 {
             let x = ox - gap / 2.0;
-            out.prims.push(line(x, oy + pad, x, oy + ch - pad, k.grid, 1.0));
+            out.prims.push(line(x, oy + pad, x, oy + ch - pad, &k.grid, 1.0));
         }
     }
     for (i, d) in drawn.iter().enumerate() {
@@ -341,14 +362,14 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             if !v.is_empty() && inside(yv, vs) {
                 more.push(out.prims.len());
                 out.prims.push(dressed(
-                    text_w(x, yv + vs / 2.0, v, vs, k.label, a, 0.0, 700),
+                    text_w(x, yv + vs / 2.0, v, vs, &k.label, a, 0.0, 700),
                     &tl,
                 ));
             }
             if !l.is_empty() && inside(yl, ls) {
                 more.push(out.prims.len());
                 out.prims
-                    .push(dressed(text(x, yl + ls / 2.0, l, ls, k.text, a), &lt));
+                    .push(dressed(text(x, yl + ls / 2.0, l, ls, &k.text, a), &lt));
             }
         }
         let field = match d.fields.first() {

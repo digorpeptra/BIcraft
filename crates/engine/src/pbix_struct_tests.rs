@@ -1200,7 +1200,7 @@ fn calculated_tables_match_the_engine() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// The import (M) table the calculated-table oracle adds (see docs/dax-oracle.md).
+/// The import (M) table the calculated-table oracle adds (see docs/dev/dax-oracle.md).
 const EVENTS_M: &str =
     "#table(type table [When = date, N = Int64.Type], {{#date(2022, 3, 4), 1}, {#date(2025, 11, 30), 2}})";
 

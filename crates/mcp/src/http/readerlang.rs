@@ -1,4 +1,4 @@
-//! The language BIcraft's words are written in for each reader of a server (docs/server-mode.md, "The
+//! The language BIcraft's words are written in for each reader of a server (docs/dev/server-mode.md, "The
 //! reader's language"): the host site's (the embed token's, or the page address's), else what the reader
 //! chose in the page, else the browser's, else the server's (`--lang`), else English.
 //!

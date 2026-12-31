@@ -351,6 +351,40 @@ fn every_option_is_found_by_its_own_label_and_drawn_on_its_page() {
     }
 }
 
+/// With no file open, the proxy is set all the same: the first file may be behind it.
+#[test]
+fn the_proxy_is_set_before_any_file_is_open() {
+    let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let to = std::rc::Rc::clone(&asked);
+    let mut shell = engine_shell(Caps::DESKTOP, session);
+    shell.without_file = Some(Box::new(move |id, p| {
+        to.borrow_mut().push((id.to_string(), p.clone()));
+        Ok(json!({"mode": "address"}))
+    }));
+    let mut h = harness(App::new("en-US", shell).with_sync_render(), (1400.0, 900.0));
+    steps(&mut h, 3);
+    crate::options_dialog::open(h.state_mut(), Page::Network);
+    steps(&mut h, 3);
+    h.get_by_label("Set the proxy…").click();
+    steps(&mut h, 4);
+    assert_eq!(h.state().form.as_ref().map(|f| f.id), Some("source.proxy"));
+    let params = json!({"address": "http://proxy.example.test:3128"});
+    let call = crate::actions::Call {
+        id: "source.proxy",
+        params: params.clone(),
+    };
+    assert!(h.state_mut().run(call, crate::app::Then::Form));
+    steps(&mut h, 2);
+    assert_eq!(*asked.borrow(), [("source.proxy".to_string(), params)]);
+    assert!(h.state().error.is_none(), "{:?}", h.state().error);
+    // any other command still needs a file
+    let other = crate::actions::Call {
+        id: "file.save",
+        params: json!({}),
+    };
+    assert!(!h.state_mut().run(other, crate::app::Then::Nothing));
+}
+
 /// The Network page opens the form of the network's proxy, and is there again once the form closes; the
 /// password is neither shown nor kept in the window's history.
 #[test]

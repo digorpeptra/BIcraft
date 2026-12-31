@@ -340,7 +340,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             20.0,
             if k.staged() { k.name } else { 1.0 + k.value },
         ),
-        k.label,
+        &k.label,
     );
     let show_labels = tl.shown(opt_bool(o, "showLabels", true));
     let size = tl.set.size;
@@ -538,6 +538,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         .add("Nodes not drawn: {0}", left_nodes.len() + bare.count());
     out.cuts.add("Links not drawn: {0}", left_links.len());
     out.cuts.add("Negative values not drawn: {0}", negative);
+    out.cuts.sums(input, rows_of(input, MAX_ROWS).len() > 1);
     let Some(ncols) = drawn
         .iter()
         .filter_map(|&i| nodes.get(i).map(|x| x.col + 1))
@@ -1004,7 +1005,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             for (n, line) in lines.into_iter().enumerate() {
                 let y = first + n as f64 * row;
                 out.prims.push(crate::spec::dressed(
-                    text_w(lx, y, line, size, k.label, anchor, 0.0, weight),
+                    text_w(lx, y, line, size, &k.label, anchor, 0.0, weight),
                     &tl,
                 ));
             }
@@ -1014,7 +1015,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         let msg = fit(&note(broken, lang), k.tick, iw);
         if !msg.is_empty() {
             out.prims
-                .push(text(PAD, h - PAD - 5.0, msg, k.tick, k.text, "start"));
+                .push(text(PAD, h - PAD - 5.0, msg, k.tick, &k.text, "start"));
         }
     }
     out

@@ -393,12 +393,14 @@ fn metas(columns: &[ColumnInfo]) -> Vec<ColMeta> {
             aff: affinity_letter(c.affinity),
             fam: Fam::Any,
             int: None,
+            dec: None,
             unnamed: None,
             coll: c
                 .collation
                 .as_deref()
                 .map(|n| Coll::named(n).unwrap_or(Coll::Unknown)),
             merged: false,
+            filled: false,
         })
         .collect()
 }
@@ -435,17 +437,17 @@ fn read_rel(interp: &mut crate::m::eval::Interp, db: &Database, name: &str) -> R
         rows,
     };
     match db.table(name) {
-        Some(info) if computed(&columns) => Ok(compute(interp, info, rel)?.0),
+        Some(info) if computed(&columns) => compute(interp, info, rel),
         _ => Ok(rel),
     }
 }
 
-/// Stored rows of a table with its `VIRTUAL` columns computed, and those that are not ([`compute`]).
+/// Stored rows of a table with its `VIRTUAL` columns computed ([`compute`]).
 pub(in crate::m) fn computed_rows(
     interp: &mut crate::m::eval::Interp,
     info: &TableInfo,
     rows: Vec<Vec<Val>>,
-) -> Res<(Rel, Vec<usize>)> {
+) -> Res<Rel> {
     let cols = metas(&info.columns);
     compute(interp, info, Rel { cols, rows })
 }
@@ -519,10 +521,9 @@ impl Catalog for Computed {
 
 /// Fills the `VIRTUAL` generated columns of `info`'s rows, which SQLite computes when it reads
 /// them (<https://www.sqlite.org/gencol.html>), with BIcraft's SQL subset: each after those its
-/// expression reads. A column whose expression, or the value it gives for one of these rows, is outside
-/// the subset has error cells naming why in every row: these columns are given beside the rows.
-fn compute(interp: &mut crate::m::eval::Interp, info: &TableInfo, mut rel: Rel) -> Res<(Rel, Vec<usize>)> {
-    let mut refused = Vec::new();
+/// expression reads. A cell whose value is outside the subset is an error naming why, and so is the
+/// whole column when its expression is.
+fn compute(interp: &mut crate::m::eval::Interp, info: &TableInfo, mut rel: Rel) -> Res<Rel> {
     let mut left: Vec<(usize, &ColumnInfo)> = info
         .columns
         .iter()
@@ -539,31 +540,13 @@ fn compute(interp: &mut crate::m::eval::Interp, info: &TableInfo, mut rel: Rel) 
                 left.iter()
                     .any(|(i, o)| *i != at && crate::m::local_sql::collate::names_column(q, &o.name))
             };
-            let out = match q {
+            let values: Vec<Val> = match q {
                 Ok(q) if reads_one_left(&q) => {
                     waiting.push((at, c));
                     continue;
                 }
-                Ok(q) => run_sql(interp, &Computed(rel.clone()), &q),
-                Err(e) => unsupported(e.to_string()),
-            };
-            let values: Vec<Val> = match out {
-                Ok(out) => out
-                    .rows
-                    .into_iter()
-                    .filter_map(|r| r.into_iter().next())
-                    .collect(),
-                Err(Flow::Fatal(e)) if !matches!(e, crate::Error::UnsupportedSource(_)) => {
-                    return Err(Flow::Fatal(e));
-                }
-                Err(e) => {
-                    let why = match e {
-                        Flow::Fatal(e) => e.to_string(),
-                        Flow::Err(e) => e.message.to_string(),
-                    };
-                    refused.push(at);
-                    vec![not_computed(&c.name, &why); rel.rows.len()]
-                }
+                Ok(q) => computed_cells(interp, &c.name, &q, &rel)?,
+                Err(e) => vec![not_computed(&c.name, &e.to_string()); rel.rows.len()],
             };
             for (row, v) in rel.rows.iter_mut().zip(values) {
                 if let Some(cell) = row.get_mut(at) {
@@ -585,7 +568,43 @@ fn compute(interp: &mut crate::m::eval::Interp, info: &TableInfo, mut rel: Rel) 
         }
         left = waiting;
     }
-    Ok((rel, refused))
+    Ok(rel)
+}
+
+/// The value of the statement `q` for each row of `rel`. Rows it fails on are halved until the one
+/// that fails is alone: it reads its own row only, so the others keep their values.
+fn computed_cells(
+    interp: &mut crate::m::eval::Interp,
+    column: &str,
+    q: &crate::m::local_sql::ast::Query,
+    rel: &Rel,
+) -> Res<Vec<Val>> {
+    let mut cells = Vec::with_capacity(rel.rows.len());
+    // the parts still to compute, the first one last
+    let mut parts: Vec<&[Vec<Val>]> = vec![&rel.rows];
+    while let Some(part) = parts.pop() {
+        interp.tick(1)?;
+        let rows = Computed(Rel {
+            cols: rel.cols.clone(),
+            rows: part.to_vec(),
+        });
+        let why = match run_sql(interp, &rows, q) {
+            Ok(out) => {
+                cells.extend(out.rows.into_iter().filter_map(|r| r.into_iter().next()));
+                continue;
+            }
+            Err(Flow::Fatal(crate::Error::UnsupportedSource(m))) => {
+                crate::Error::UnsupportedSource(m).to_string()
+            }
+            Err(Flow::Fatal(e)) => return Err(Flow::Fatal(e)),
+            Err(Flow::Err(e)) => e.message.to_string(),
+        };
+        match part.split_at_checked(part.len() / 2) {
+            Some((first, second)) if !first.is_empty() => parts.extend([second, first]),
+            _ => cells.extend(part.iter().map(|_| not_computed(column, &why))),
+        }
+    }
+    Ok(cells)
 }
 
 /// The cell of a generated column BIcraft does not compute: an error saying why.

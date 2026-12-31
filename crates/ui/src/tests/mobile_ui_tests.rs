@@ -56,7 +56,7 @@ fn app_with(placed: bool, size: (f32, f32)) -> Harness<'static, App> {
 /// The window with View › Mobile layout on (by its ribbon button).
 fn mobile_app(placed: bool) -> Harness<'static, App> {
     let mut h = app_with(placed, (1400.0, 900.0));
-    h.get_by_role_and_label(Role::Button, "View").click();
+    h.get_by_role_and_label(Role::Tab, "View").click();
     steps(&mut h, 3);
     h.get_by_role_and_label(Role::Button, "Mobile layout").click();
     steps(&mut h, 6);
@@ -216,7 +216,7 @@ fn a_drag_moves_and_a_handle_resizes_on_the_phone_snapped_in_one_step() {
     assert_eq!(phone_rect(h.state(), "card").unwrap().min.x, r0.min.x + 1.0);
 }
 
-/// Power BI Desktop 2.160.1151.0's phone canvas (docs/desktop.md "Mobile layout", G72): moves
+/// Power BI Desktop 2.160.1151.0's phone canvas (docs/dev/interface.md "Mobile layout", G72): moves
 /// are free while View › Snap to grid is off; with it on, a move puts the corner on the nearest
 /// grid lines and keeps the size, stopping at the last grid line that keeps the visual inside the
 /// phone, and a resize puts the corner and the size on the grid.
@@ -290,7 +290,7 @@ fn the_format_pane_formats_the_phone_only() {
     let r0 = phone_rect(h.state(), "card").unwrap();
     let at = screen(h.state(), r0.center());
     super::canvas_ui_tests::click_with(&mut h, at, Modifiers::NONE);
-    h.get_by_role_and_label(Role::Button, "Format visual").click();
+    h.get_by_role_and_label(Role::Tab, "Format visual").click();
     steps(&mut h, 3);
     h.get_by_label("General cards").click();
     steps(&mut h, 6);
@@ -482,7 +482,7 @@ fn phone_table() -> (Harness<'static, App>, String) {
     app.open_path(Path::new("shop.pbip"));
     let mut h = harness(app, (1400.0, 900.0));
     open(&mut h);
-    h.get_by_role_and_label(Role::Button, "View").click();
+    h.get_by_role_and_label(Role::Tab, "View").click();
     steps(&mut h, 3);
     h.get_by_role_and_label(Role::Button, "Mobile layout").click();
     steps(&mut h, 6);

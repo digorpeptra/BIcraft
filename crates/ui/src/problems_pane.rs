@@ -177,11 +177,12 @@ pub fn counts(p: &ProblemsUi) -> (usize, usize, usize) {
 }
 
 /// The status bar's text: the count of the findings shown, or the pane's name before the first
-/// analysis.
+/// analysis and once the report changed while the pane, which checks it again, is closed.
 pub fn status_text(app: &App) -> String {
     let l = app.lang;
     let p = &app.cmd.problems;
-    if p.analysed.is_none() {
+    let old = !p.open && p.analysed.map(|(rev, _)| rev) != revision(app);
+    if p.analysed.is_none() || old {
         return l.t("Problems", "Problèmes").to_string();
     }
     let (e, w, i) = counts(p);

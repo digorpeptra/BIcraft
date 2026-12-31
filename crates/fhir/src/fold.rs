@@ -195,7 +195,13 @@ fn fold_one(pred: &Pred, elements: &[Element], params: &[Param], out: &mut Vec<(
                 out.push((p.name.clone(), texts.join(",")));
             }
         }
-        Pred::IsNull(_) | Pred::NotNull(_) | Pred::Or(_) | Pred::Collated { .. } => {}
+        Pred::IsNull(_)
+        | Pred::NotNull(_)
+        | Pred::Or(_)
+        | Pred::Not(_)
+        | Pred::AnyCase { .. }
+        | Pred::Among { .. }
+        | Pred::Collated { .. } => {}
     }
 }
 

@@ -183,7 +183,7 @@ audience is its base URL, and the client asks for the delegated scope `user_impe
 BIcraft therefore asks Microsoft Entra ID for the scope `<base URL>/user_impersonation` (Entra
 reads the audience from everything before the last `/`); `scope` replaces it. The browser or device
 flow, the application id, tenant and authority are those of every sign-in
-([sign-in.md](../sign-in.md)). The connector uses a token typed with `source.credentials` first,
+([sign-in.md](../dev/sign-in.md)). The connector uses a token typed with `source.credentials` first,
 else the sign-in's access token for the server it is reading, renewed when due; a sign-in to one
 server is never sent to another (the connector asks by the server's base URL). The sign-in
 replaces a token typed for the server, and Data source settings list it, sign it in again and sign

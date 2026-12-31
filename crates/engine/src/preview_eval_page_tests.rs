@@ -385,6 +385,53 @@ fn members_of_cells_too_many_for_bitmaps_answer_as_the_general_evaluator() {
     assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// The rows that two slicers keep are known: those of a condition beside them are looked for among these (G824), and are
+/// that condition's alone.
+#[test]
+fn a_condition_beside_slicers_reads_the_rows_they_keep() {
+    use super::super::{storage::AMONG_KNOWN, storage_tests::same};
+    let mut d = Few::new();
+    for k in 0..80 {
+        let name = text(format!("p{k:02}"));
+        let cat = text(["a", "b"][k as usize % 2]);
+        d.row("Prod", &[("Id", CellValue::Int(k)), ("Name", name), ("Cat", cat)]);
+    }
+    for k in 0..6_000u64 {
+        let r = Rng(k).below(1 << 40) as i64;
+        let row = [
+            ("Prod", CellValue::Int((r >> 12) % 80)),
+            ("Qty", CellValue::Int(1 + (r >> 20) % 9)),
+            ("Tag", text(format!("t{}", (r >> 24) % 30))),
+        ];
+        d.row("Sales", &row);
+    }
+    let mut s = session(&d.0);
+    let by = |values: &str| {
+        format!(
+            "EVALUATE SUMMARIZECOLUMNS(Sales[Tag], TREATAS({{\"p03\", \"p07\"}}, Prod[Name]), {values}) ORDER BY Sales[Tag]"
+        )
+    };
+    let questions = [
+        by("\"v\", [Units]"),
+        by("\"n\", COUNTROWS(Sales)"),
+        by("\"v\", CALCULATE([Units], Sales[Qty] > 6)"),
+        by("\"v\", CALCULATE([Units], Sales[Qty] < 3), \"n\", CALCULATE(COUNTROWS(Sales), Sales[Qty] < 3)"),
+        by("\"v\", [Units]"),
+    ];
+    let before = AMONG_KNOWN.with(std::cell::Cell::get);
+    let rows = |v: &Value| v["results"][0]["rows"].clone();
+    let got: Vec<Value> = questions
+        .iter()
+        .map(|q| rows(&run(&mut s, "dax.evaluate", json!({ "query": q }))))
+        .collect();
+    assert!(AMONG_KNOWN.with(std::cell::Cell::get) > before);
+    for (q, got) in questions.iter().zip(got) {
+        fresh(&mut s);
+        let want = evaluate(&mut s, q, false).unwrap();
+        assert!(same(&rows(&want), &got), "{q}\n{want}\n{got}");
+    }
+}
+
 /// How many times the measures of a page read the facts: once or twice each, however many cells, and
 /// the filters the visuals of a page share are applied once.
 #[test]

@@ -196,7 +196,8 @@ struct Job {
 }
 
 /// The pages' fonts: the bundled faces (Selawik), in every shell, so the desktop draws the
-/// pixels the browser draws (decision of 2026-11-04, docs/design.md §3). `bicraft-cli render`
+/// pixels the browser draws (decision of 2026-11-04, docs/dev/interface.md, "Fonts and text sizes"). `bicraft-cli
+/// render`
 /// keeps the system's fonts, for comparisons with Power BI Desktop.
 pub fn font_book() -> FontBook {
     FontBook::bundled_only()
@@ -256,7 +257,25 @@ pub fn render_at(
     scroll: &Scrolls,
     further: &Further,
 ) -> Result<PageImage, String> {
+    render_part(snap, assets, fonts, key, pointer, gantt, scroll, further, None)
+}
+
+/// [`render_at`] of `part` of the page alone (its left, top, width and height in report pixels), without what a
+/// click does there.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_part(
+    snap: &serde_json::Value,
+    assets: &Assets,
+    fonts: &FontBook,
+    key: Key,
+    pointer: Option<&Pointer>,
+    gantt: &GanttViews,
+    scroll: &Scrolls,
+    further: &Further,
+    part: Option<[f32; 4]>,
+) -> Result<PageImage, String> {
     let opts = RenderOptions {
+        part,
         pointer: pointer.cloned(),
         gantt: gantt.clone(),
         scroll: scroll.clone(),
@@ -264,7 +283,7 @@ pub fn render_at(
         windows: further.windows.clone(),
         unread: further.unread.clone(),
         scale: key.scale(),
-        hits: true,
+        hits: part.is_none(),
         raw: true,
         max_pixels: MAX_PIXELS,
         lcd_text: lcd_text(key.scale()),
@@ -297,6 +316,9 @@ pub struct Pages {
     turn: u64,
     asked: Option<Key>,
     in_flight: Option<Key>,
+    /// The page whose drawing under way was asked for under another snapshot's number: the page, that number
+    /// and the one it has now.
+    renumbered: Vec<(usize, u64, u64)>,
     /// Renders on the window's thread (tests: deterministic frames).
     sync: Option<FontBook>,
     /// Where no thread draws (the browser): while the page is zoomed its last picture stands in,
@@ -363,6 +385,7 @@ impl Pages {
             turn: 0,
             asked: None,
             in_flight: None,
+            renumbered: Vec::new(),
             sync: (!spawned).then(|| font_book_with(faces)),
             eases: !spawned,
             eased: None,
@@ -382,6 +405,7 @@ impl Pages {
             turn: 0,
             asked: None,
             in_flight: None,
+            renumbered: Vec::new(),
             sync: Some(fonts),
             eases: false,
             eased: None,
@@ -398,11 +422,28 @@ impl Pages {
             Some(rx) => rx.try_iter().collect(),
             None => return,
         };
-        for (turn, r) in got {
+        for (turn, mut r) in got {
+            for (page, old, new) in self.renumbered.drain(..) {
+                if r.0.page == page && r.0.seq == old {
+                    r.0.seq = new;
+                }
+            }
             if self.in_flight == Some(r.0) {
                 self.in_flight = None;
             }
             self.store(turn, r);
+        }
+    }
+
+    /// What is drawn, or being drawn, of page `page` of snapshot `old` is that of `new` ([`crate::same_page`]).
+    pub(crate) fn renumber(&mut self, page: usize, old: u64, new: u64) {
+        let of = |k: &Key| k.page == page && k.seq == old;
+        for (_, r) in self.cache.iter_mut().filter(|(_, r)| of(&r.0)) {
+            r.0.seq = new;
+        }
+        if let Some(k) = self.in_flight.as_mut().filter(|k| of(k)) {
+            k.seq = new;
+            self.renumbered.push((page, old, new));
         }
     }
 
@@ -434,7 +475,7 @@ impl Pages {
     }
 
     /// The page asked for last among those kept that `of` takes.
-    fn last_asked(&self, of: impl Fn(&Key) -> bool) -> Option<Rendered> {
+    pub(crate) fn last_asked(&self, of: impl Fn(&Key) -> bool) -> Option<Rendered> {
         self.cache
             .iter()
             .filter(|(_, c)| of(&c.0) && c.1.is_ok())
@@ -542,6 +583,44 @@ impl Pages {
         self.stand_in(key)
     }
 
+    /// Draws page `key` before it is shown, when nothing else is being drawn: false when something is, and it
+    /// is to be asked again.
+    pub(crate) fn prepare(
+        &mut self,
+        loaded: &Loaded,
+        key: Key,
+        gantt: &GanttViews,
+        scroll: &Scrolls,
+        further: Further,
+    ) -> bool {
+        if self.cache.iter().any(|(_, c)| c.0 == key) {
+            return true;
+        }
+        if let Some(fonts) = &self.sync {
+            let (snap, assets) = (&loaded.snap, &loaded.assets);
+            let r = render_at(snap, assets, fonts, key, None, gantt, scroll, &further);
+            self.store(self.turn, (key, r.map(Arc::new)));
+            return true;
+        }
+        let Some(tx) = self.tx.as_ref().filter(|_| self.in_flight.is_none()) else {
+            return false;
+        };
+        let job = Job {
+            key,
+            turn: self.turn,
+            snap: Arc::clone(&loaded.snap),
+            assets: Arc::clone(&loaded.assets),
+            pointer: None,
+            gantt: gantt.clone(),
+            scroll: scroll.clone(),
+            further,
+        };
+        if tx.send(job).is_ok() {
+            self.in_flight = Some(key);
+        }
+        true
+    }
+
     /// The page that stands in for `key` while it is drawn.
     fn stand_in(&self, key: Key) -> Option<Rendered> {
         let same = |k: &Key| k.page == key.page && k.view == key.view;
@@ -556,6 +635,15 @@ impl Pages {
         self.cache.retain(|(_, c)| c.0.page != page);
         if self.in_flight.is_some_and(|k| k.page == page) {
             self.in_flight = None;
+        }
+    }
+
+    /// Draws as the browser does: in the window, a page being zoomed once it rests.
+    #[cfg(test)]
+    pub(crate) fn in_the_window(fonts: FontBook) -> Pages {
+        Pages {
+            eases: true,
+            ..Pages::synchronous(fonts)
         }
     }
 
@@ -575,9 +663,71 @@ impl Pages {
         self.in_flight.is_some()
     }
 
+    /// Whether a picture of page `page` is kept.
+    #[cfg(test)]
+    pub(crate) fn holds(&self, page: usize) -> bool {
+        self.cache.iter().any(|(_, c)| c.0.page == page)
+    }
+
     /// Pages rendered and kept (tests).
     pub fn cached(&self) -> usize {
         self.cache.len()
+    }
+}
+
+/// A drawing thread stepped by hand (tests): a page takes as many frames to come as the test says, where a
+/// thread takes what the machine gives it.
+#[cfg(test)]
+pub(crate) struct ByHand {
+    jobs: Receiver<Job>,
+    done: Sender<(u64, Rendered)>,
+    fonts: FontBook,
+    drawing: Option<Job>,
+}
+
+#[cfg(test)]
+impl ByHand {
+    /// Pages drawn between two frames, as in the browser ([`Pages::eases`]).
+    pub(crate) fn browser() -> Pages {
+        Pages {
+            eases: true,
+            ..Pages::synchronous(font_book())
+        }
+    }
+
+    pub(crate) fn pages() -> (Pages, ByHand) {
+        let (tx, jobs) = channel();
+        let (done, rx) = channel();
+        let pages = Pages {
+            tx: Some(tx),
+            rx: Some(rx),
+            sync: None,
+            ..Pages::synchronous(font_book())
+        };
+        let hand = ByHand {
+            jobs,
+            done,
+            fonts: font_book(),
+            drawing: None,
+        };
+        (pages, hand)
+    }
+
+    /// Starts on the page asked for last, unless one is being drawn: whether one is.
+    pub(crate) fn start(&mut self) -> bool {
+        if self.drawing.is_none() {
+            self.drawing = self.jobs.try_iter().last();
+        }
+        self.drawing.is_some()
+    }
+
+    /// Hands over the page being drawn.
+    pub(crate) fn finish(&mut self) {
+        let Some(j) = self.drawing.take() else { return };
+        let (p, s) = (&j.snap, &j.assets);
+        let at = j.pointer.as_ref();
+        let r = render_at(p, s, &self.fonts, j.key, at, &j.gantt, &j.scroll, &j.further);
+        let _ = self.done.send((j.turn, (j.key, r.map(Arc::new))));
     }
 }
 
@@ -653,6 +803,7 @@ mod stand_in_tests {
             texts: Vec::new(),
             hits: Vec::new(),
             plots: Vec::new(),
+            zones: Vec::new(),
             index: bicraft_render::hover::Index::default(),
             grids: Vec::new(),
             rgba,

@@ -1,4 +1,4 @@
-//! Two people on one report for a day, and five who read it (docs/web-deployment.md, "Two editors on
+//! Two people on one report for a day, and five who read it (docs/dev/web-deployment.md, "Two editors on
 //! one report"): seven browsers on one `bicraft-cli serve`, each behind a proxy of its own that signs
 //! its person in and that can lose the network. Both editors act at once, at random, through their
 //! pages; after each round both pages show the session's report, and the readers' never half a change.

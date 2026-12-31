@@ -1,4 +1,4 @@
-//! The embed tokens a server revoked and issued (docs/embedding.md, "Revoking a token", "The owner's
+//! The embed tokens a server revoked and issued (docs/dev/embedding.md, "Revoking a token", "The owner's
 //! screen"), shared by the replicas that have one `--viewer-logins-dir`.
 //!
 //! Role: merge session token (server)
@@ -8,27 +8,19 @@
 //! screen shows of the tokens issued ([`IssuedTokens`], never a token). Both are written owner-only.
 //!
 //! A change takes the folder's lock (`embed-lists.lock`), reads what the other replicas wrote, adds
-//! its own and replaces the file. A read compares the file with the one last read: its bytes, since
-//! a time and a length can stay the same on a shared volume. What this process learnt is never
-//! forgotten for a file that no longer says it, so a replica that cannot read the folder still
-//! refuses every token it knows to be revoked.
+//! its own and replaces the file ([`super::folder`]). What this process learnt is never forgotten for
+//! a file that no longer says it, so a replica that cannot read the folder still refuses every token
+//! it knows to be revoked.
 
-use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
 
 use bicraft_auth::embed::{IssuedToken, IssuedTokens, RevokedIds, now_secs};
-use serde_json::Value;
 
-const REVOKED_FILE: &str = "embed-revoked.json";
-const ISSUED_FILE: &str = "embed-issued.json";
+use super::folder::{self, Saved, Shared};
+
 const LOCK_FILE: &str = "embed-lists.lock";
-/// Largest file read (bytes).
-const MAX_FILE: u64 = 16 * 1024 * 1024;
-/// Longest wait for the other replicas' changes.
-/// (The test writes 48 times in turn, each a process on Windows: on a loaded machine past 5 s.)
-const LOCK_WAIT: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 5 });
+const WHAT: &str = "embed tokens";
 
 /// A token's workspace and id.
 pub(super) type TokenId = (String, String);
@@ -41,97 +33,22 @@ pub(super) struct EmbedLists {
     learnt: Mutex<Vec<TokenId>>,
 }
 
-#[derive(Default)]
 struct Kept<T> {
     list: T,
-    /// The file's bytes when it was last read or written.
-    seen: Vec<u8>,
+    file: Shared,
 }
 
-/// A change made here that may not have reached the folder: the reason.
-type Saved = Result<(), String>;
+impl<T: Default> Kept<T> {
+    fn new(name: &'static str) -> Mutex<Self> {
+        Mutex::new(Self {
+            list: T::default(),
+            file: Shared::new(name, WHAT),
+        })
+    }
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// The bytes of `dir/name`; none when there is no such file.
-fn read(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
-    let file = dir.join(name);
-    let failed = |e: std::io::Error| format!("{}: {e}", file.display());
-    match std::fs::metadata(&file) {
-        Ok(m) if m.len() > MAX_FILE => return Err(format!("{}: larger than 16 MiB", file.display())),
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(failed(e)),
-    }
-    std::fs::read(&file).map_err(failed)
-}
-
-/// The folder's lock, held until the file is dropped. An error when the file system has no locks or
-/// another replica keeps it too long: the change is then made without it, and that is told.
-fn lock_folder(dir: &Path) -> Result<File, String> {
-    let failed = |e: std::io::Error| format!("{}: {e}", dir.join(LOCK_FILE).display());
-    std::fs::create_dir_all(dir).map_err(failed)?;
-    let file = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join(LOCK_FILE))
-        .map_err(failed)?;
-    let start = Instant::now();
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < LOCK_WAIT => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(e) => return Err(failed(e.into())),
-        }
-    }
-}
-
-impl<T> Kept<T> {
-    /// Reads `dir/name` when it changed and hands it to `merge` with this process's list.
-    fn sync(
-        &mut self,
-        dir: &Path,
-        name: &str,
-        parse: fn(&Value, u64) -> Option<T>,
-        merge: impl FnOnce(&mut T, T),
-    ) -> Result<(), String> {
-        let bytes = read(dir, name)?;
-        if bytes == self.seen {
-            return Ok(());
-        }
-        let list = (!bytes.is_empty())
-            .then(|| {
-                let doc = serde_json::from_slice(&bytes).ok()?;
-                parse(&doc, now_secs())
-            })
-            .flatten();
-        // a broken file is told once, not at every look
-        let broken = list.is_none() && !bytes.is_empty();
-        self.seen = bytes;
-        if let Some(list) = list {
-            merge(&mut self.list, list);
-        }
-        if broken {
-            return Err(format!(
-                "{}: not a list of embed tokens",
-                dir.join(name).display()
-            ));
-        }
-        Ok(())
-    }
-
-    fn save(&mut self, dir: &Path, name: &str, doc: &Value) -> Saved {
-        let file = dir.join(name);
-        let bytes = doc.to_string().into_bytes();
-        bicraft_http::write_owner_only(&file, &bytes).map_err(|e| format!("{}: {e}", file.display()))?;
-        self.seen = bytes;
-        Ok(())
-    }
 }
 
 impl EmbedLists {
@@ -139,8 +56,8 @@ impl EmbedLists {
     pub(super) fn restore(dir: Option<PathBuf>) -> (Self, Vec<String>) {
         let lists = Self {
             dir,
-            revoked: Mutex::default(),
-            issued: Mutex::default(),
+            revoked: Kept::new("embed-revoked.json"),
+            issued: Kept::new("embed-issued.json"),
             learnt: Mutex::default(),
         };
         let errors = [lists.sync_revoked().err(), lists.sync_issued().err()];
@@ -149,19 +66,21 @@ impl EmbedLists {
         (lists, errors.into_iter().flatten().collect())
     }
 
-    /// Whether the lists are in a folder other replicas may write to.
-    pub(super) fn shared(&self) -> bool {
-        self.dir.is_some()
-    }
-
     /// Takes in what other replicas revoked; [`Self::take_learnt`] then names the tokens this
     /// process did not know of.
     pub(super) fn sync_revoked(&self) -> Result<(), String> {
         let Some(dir) = &self.dir else { return Ok(()) };
         let mut new = Vec::new();
-        let read = lock(&self.revoked).sync(dir, REVOKED_FILE, RevokedIds::from_json, |mine, theirs| {
-            new = mine.merge(&theirs, now_secs());
+        let mut revoked = lock(&self.revoked);
+        let Kept { list, file } = &mut *revoked;
+        let read = file.sync(dir, |doc| {
+            let theirs = RevokedIds::from_json(doc, now_secs());
+            theirs.is_some_and(|theirs| {
+                new = list.merge(&theirs, now_secs());
+                true
+            })
         });
+        drop(revoked);
         if !new.is_empty() {
             lock(&self.learnt).append(&mut new);
         }
@@ -175,8 +94,13 @@ impl EmbedLists {
 
     fn sync_issued(&self) -> Result<(), String> {
         let Some(dir) = &self.dir else { return Ok(()) };
-        lock(&self.issued).sync(dir, ISSUED_FILE, IssuedTokens::from_json, |mine, theirs| {
-            mine.merge(theirs, now_secs());
+        let Kept { list, file } = &mut *lock(&self.issued);
+        file.sync(dir, |doc| {
+            let theirs = IssuedTokens::from_json(doc, now_secs());
+            theirs.is_some_and(|theirs| {
+                list.merge(theirs, now_secs());
+                true
+            })
         })
     }
 
@@ -188,14 +112,14 @@ impl EmbedLists {
     /// Revokes token `id` of `workspace` until `until`. The outer error: the list is full and
     /// nothing is revoked. The inner one: revoked here, but not written.
     pub(super) fn revoke(&self, workspace: &str, id: &str, until: u64) -> Result<Saved, String> {
-        let (_folder, locked) = self.lock_folder();
+        let (_folder, locked) = folder::lock(self.dir.as_deref(), LOCK_FILE);
         // a file that cannot be read is replaced by what this process knows
         let read = self.sync_revoked().and(self.sync_issued());
         let mut revoked = lock(&self.revoked);
         revoked.list.revoke(workspace, id, until, now_secs())?;
         let doc = revoked.list.to_json();
         let mut saved = match &self.dir {
-            Some(dir) => revoked.save(dir, REVOKED_FILE, &doc).and(read).and(locked),
+            Some(dir) => revoked.file.save(dir, &doc).and(read).and(locked),
             None => Ok(()),
         };
         drop(revoked);
@@ -203,28 +127,20 @@ impl EmbedLists {
         issued.list.remove(workspace, id);
         let doc = issued.list.to_json();
         if let Some(dir) = &self.dir {
-            saved = saved.and(issued.save(dir, ISSUED_FILE, &doc));
+            saved = saved.and(issued.file.save(dir, &doc));
         }
         Ok(saved)
     }
 
-    fn lock_folder(&self) -> (Option<File>, Saved) {
-        match self.dir.as_deref().map(lock_folder) {
-            None => (None, Ok(())),
-            Some(Ok(file)) => (Some(file), Ok(())),
-            Some(Err(e)) => (None, Err(e)),
-        }
-    }
-
     /// Remembers a token just issued.
     pub(super) fn add(&self, workspace: &str, token: IssuedToken) -> Saved {
-        let (_folder, locked) = self.lock_folder();
+        let (_folder, locked) = folder::lock(self.dir.as_deref(), LOCK_FILE);
         let read = self.sync_issued();
         let mut issued = lock(&self.issued);
         issued.list.add(workspace, token, now_secs());
         let doc = issued.list.to_json();
         match &self.dir {
-            Some(dir) => issued.save(dir, ISSUED_FILE, &doc).and(read).and(locked),
+            Some(dir) => issued.file.save(dir, &doc).and(read).and(locked),
             None => Ok(()),
         }
     }
@@ -291,8 +207,8 @@ mod tests {
         // what is known stays known when the file goes or breaks
         for broken in [Some("{"), None] {
             match broken {
-                Some(text) => std::fs::write(dir.join(REVOKED_FILE), text).unwrap(),
-                None => std::fs::remove_file(dir.join(REVOKED_FILE)).unwrap(),
+                Some(text) => std::fs::write(dir.join("embed-revoked.json"), text).unwrap(),
+                None => std::fs::remove_file(dir.join("embed-revoked.json")).unwrap(),
             }
             let _ = late.sync_revoked();
             assert!(late.is_revoked("a", "r0-0"));

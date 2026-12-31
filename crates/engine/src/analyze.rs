@@ -10,7 +10,7 @@
 //! `model.unused`.
 
 use bicraft_bpa::{Options, Rule, RuleSet};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::Session;
 use crate::commands::model;
@@ -45,6 +45,34 @@ fn rule_sets(v: Option<&Value>) -> Result<Vec<RuleSet>, String> {
     }
 }
 
+/// `findings` under their rules, in order: what a rule says of itself once, then what each finding says.
+fn by_rule(findings: Vec<Value>) -> Vec<Value> {
+    const RULE: [&str; 5] = ["rule_id", "rule_name", "category", "severity", "severity_level"];
+    let mut out: Vec<Value> = Vec::new();
+    for mut f in findings {
+        let Some(o) = f.as_object_mut() else { continue };
+        let rule: Map<String, Value> = RULE
+            .iter()
+            .filter_map(|k| Some((k.to_string(), o.remove(*k)?)))
+            .collect();
+        let of = |g: &&mut Value| g.get("rule_id") == rule.get("rule_id");
+        let at = match out.iter_mut().find(of) {
+            Some(g) => g,
+            None => {
+                let mut g = Value::Object(rule);
+                g["objects"] = json!([]);
+                out.push(g);
+                let Some(g) = out.last_mut() else { continue };
+                g
+            }
+        };
+        if let Some(list) = at.get_mut("objects").and_then(Value::as_array_mut) {
+            list.push(f);
+        }
+    }
+    out
+}
+
 pub(crate) fn model_analyze(s: &Session, p: &Value) -> Result<Value, String> {
     allow(
         p,
@@ -54,6 +82,7 @@ pub(crate) fn model_analyze(s: &Session, p: &Value) -> Result<Value, String> {
             "rule_ids",
             "severity_min",
             "max_findings",
+            "by_rule",
             "report_rules",
             "model_rules",
             "all_rules",
@@ -249,6 +278,11 @@ pub(crate) fn model_analyze(s: &Session, p: &Value) -> Result<Value, String> {
             .filter(|f| f.get("severity").and_then(Value::as_str) == Some(sev))
             .count()
     };
+    let total = findings.len().saturating_add(a.findings_omitted);
+    let severities = ["error", "warning", "info"].map(by_severity);
+    if opt_bool(p, "by_rule")?.unwrap_or(false) {
+        findings = by_rule(findings);
+    }
     let mut out = json!({
         "summary": {
             "rules": outcomes.len(),
@@ -256,10 +290,10 @@ pub(crate) fn model_analyze(s: &Session, p: &Value) -> Result<Value, String> {
             "partial": count("partial"),
             "not_evaluated": count("not_evaluated"),
             "skipped": count("skipped"),
-            "findings": findings.len() + a.findings_omitted,
-            "errors": by_severity("error"),
-            "warnings": by_severity("warning"),
-            "info": by_severity("info"),
+            "findings": total,
+            "errors": severities[0],
+            "warnings": severities[1],
+            "info": severities[2],
         },
         "findings": findings,
         "findings_omitted": a.findings_omitted,

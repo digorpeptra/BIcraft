@@ -65,18 +65,19 @@ pub(crate) fn faint_labels(s: &Session, r: &Report) -> Faint {
         data_budget_ms: 0,
         ..limits
     });
-    if !undrawn
-        .pointer("/report/pages")
-        .and_then(Value::as_array)
+    let pages = undrawn.pointer("/report/pages").and_then(Value::as_array);
+    let labelled = |p: &Value| p["visuals"].as_array().is_some_and(|l| l.iter().any(is_labelled));
+    let of: Vec<usize> = pages
         .into_iter()
         .flatten()
-        .filter_map(|p| p["visuals"].as_array())
-        .flatten()
-        .any(is_labelled)
-    {
+        .enumerate()
+        .filter(|(_, p)| labelled(p))
+        .map(|(i, _)| i)
+        .collect();
+    if of.is_empty() {
         return out;
     }
-    let mut snap = s.snapshot_with(&limits);
+    let mut snap = s.snapshot_of_pages(&s.interactions, &limits, &of);
     let mut left = MAX_CHARTS;
     let mut names = Vec::new();
     for page in snap

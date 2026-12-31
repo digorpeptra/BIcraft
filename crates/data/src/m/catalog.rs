@@ -236,6 +236,11 @@ const KEYWORDS: &[&str] = &[
     "catch",
 ];
 
+/// Whether `name` is a keyword of M.
+pub(crate) fn is_keyword(name: &str) -> bool {
+    KEYWORDS.contains(&name)
+}
+
 /// `name` as an M identifier: as written when it is a regular identifier (letters, digits and
 /// `_`, not starting with a digit, dotted parts allowed, not a keyword), else quoted
 /// ([`bicraft_mlang::quoted_identifier`]).

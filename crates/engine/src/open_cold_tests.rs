@@ -193,6 +193,41 @@ fn the_columns_a_question_names_are_read_together() {
     assert!(column(&s, "name").is_none(), "nobody named it");
 }
 
+/// G960: the columns that a question names ahead are left unread once its asker left, and the same one asked again reads them.
+#[test]
+fn the_columns_named_ahead_are_not_read_for_an_asker_who_left() {
+    let dir = TempDir::new("open-cold-left");
+    let path = build(&dir);
+    let s = open(&path, true);
+    let limits = super::PreviewLimits {
+        rows_per_visual: 10,
+        top_rows: false,
+        offset: 0,
+        reduce: false,
+        table_rows: 1_000_000,
+        fallback_rows: 1_000,
+        budget: std::time::Duration::from_secs(3600),
+        now: 0.0,
+        utc_offset: 0.0,
+    };
+    let names = ["other", "bytes", "id"];
+    let named = names.map(|c| ("Scenes".to_string(), c.to_string()));
+    for left in [true, false] {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(left));
+        let _asked = crate::call_scope::cancel(Some(flag));
+        let mut st = s.preview.acquire(&s);
+        let mut ctx = super::Ctx {
+            s: &s,
+            st: &mut st,
+            model: s.model.as_ref().unwrap(),
+            limits: &limits,
+        };
+        ctx.read_together(&named, (&[], &[]), 2);
+        drop(st);
+        assert_eq!(names.map(|c| column(&s, c).is_none()), [left; 3], "left: {left}");
+    }
+}
+
 /// A list reads whole what orders it first, and what it shows besides in its rows alone; the same again, other lists and
 /// what else is asked then have the answers of the file read whole.
 #[test]

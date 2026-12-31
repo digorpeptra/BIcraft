@@ -1,6 +1,7 @@
 //! Credentials of web sources (`Web.Contents`, `OData.Feed`, `SharePoint.*`): the kinds Power
 //! Query's Web connector offers that a pure-Rust client can send (Microsoft Learn, *Web
-//! connector*, *Authentication with a data source*): anonymous, basic (user name and password),
+//! connector*, *Authentication with a data source*): anonymous, basic (user name and password), a Windows
+//! account by NTLM,
 //! a Web API key (sent in the query parameter `Web.Contents`'s `ApiKeyName` names, or in a header
 //! the caller names) and a bearer token (an organizational account's access token: obtained elsewhere,
 //! or by BIcraft's own sign-in, which the caller's [`Lookup`] turns into a fresh token).
@@ -50,6 +51,11 @@ pub enum Credential {
     Bearer {
         token: Secret,
     },
+    /// A Windows account, signed in by NTLM (`user`: `DOMAIN\user` or `user@domain`); the password is never sent.
+    Windows {
+        user: String,
+        password: Secret,
+    },
     /// A credential that could not be obtained (an expired sign-in whose refresh failed): the
     /// request is not sent, and fails with `reason` as a credentials error.
     Unavailable {
@@ -65,6 +71,7 @@ impl Credential {
             Credential::Basic { .. } => "basic",
             Credential::Key { .. } => "key",
             Credential::Bearer { .. } => "bearer",
+            Credential::Windows { .. } => "windows",
             Credential::Unavailable { .. } => "unavailable",
         }
     }

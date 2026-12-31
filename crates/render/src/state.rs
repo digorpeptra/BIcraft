@@ -1,6 +1,6 @@
 //! The data state of a visual: whether its evaluated dataset (`data` in the snapshot) holds
 //! anything to show, read from the values, not from the drawn text, so it does not depend on
-//! the UI language (`docs/render.md`, "Data states").
+//! the UI language (`docs/dev/render.md`, "Data states").
 
 use serde_json::Value;
 
@@ -63,7 +63,8 @@ pub struct DataState {
     pub blank_cells: usize,
 }
 
-/// The data state of a snapshot visual (`fields` and `data`, `docs/view-snapshot.md`).
+/// The data state of a snapshot visual (`fields` and `data`, `docs/dev/interface.md`, "Data states, and why there
+/// are no values").
 pub fn data_state(visual: &Value) -> DataState {
     data_state_of(get(visual, "fields"), get(visual, "data"))
 }

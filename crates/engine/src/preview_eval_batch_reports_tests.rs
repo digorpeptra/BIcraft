@@ -23,7 +23,7 @@ fn visuals(s: &Session, whose: &str) -> Vec<Asked> {
     for page in &report.pages {
         for v in page.visuals.iter().filter(|v| !v.fields.is_empty()) {
             let applied = crate::preview::filters::collect(report, page, v, 46_000.0);
-            let Some(mut text) = crate::preview::perf::query_text(v, &applied).text else {
+            let Some(mut text) = crate::preview::perf::query_text(v, &applied, None).text else {
                 continue;
             };
             let kind = v.visual_type.clone().unwrap_or_default();

@@ -1,4 +1,4 @@
-//! `SUMMARIZE` in the plan by blocks (`docs/batch-evaluation.md`, "Subtotals"): the groups of a table's rows are its columns'
+//! `SUMMARIZE` in the plan by blocks (`docs/dev/engine.md`, "Subtotals"): the groups of a table's rows are its columns'
 //! different values, and what is made of each group is evaluated where these values are filters; with `ROLLUP`, each level is
 //! such a grouping by fewer columns, one after the other.
 //!
@@ -267,7 +267,7 @@ impl Planner<'_, '_, '_> {
             }
             for ((_, e), condition) in items.iter().zip(conditions) {
                 let mut x = p.scalar(e)?;
-                p.keep_what_is_freed(&mut x, (home, rows), 0);
+                p.keep_what_is_freed(&mut x, (home, rows), false, 0);
                 if !p.only_reads(&x, home, 0) {
                     return refuse("SUMMARIZE with values of other rows than the group's");
                 }
@@ -379,7 +379,7 @@ impl Planner<'_, '_, '_> {
             for (_, e) in items {
                 let mut x = p.scalar(e)?;
                 if let (Some(home), Some(own)) = (whole, p.contexts.last().map(|c| c.rows)) {
-                    p.keep_what_is_freed(&mut x, (home, own), 0);
+                    p.keep_what_is_freed(&mut x, (home, own), false, 0);
                 }
                 let own = whole.filter(|home| p.only_reads(&x, *home, 0));
                 if let Some(own) = own.and_then(|home| p.group_alone(home)) {
@@ -474,34 +474,53 @@ impl Planner<'_, '_, '_> {
 
     /// Takes out of `x`, computed in the row `own` of a group of rows of `home`, each `CALCULATE` that only takes away filters on
     /// other tables' columns: the rows of the group filter the columns of `home` as well, the keys that lead to these tables and what is
-    /// grouped by among them, so that the rows left are the same ones.
-    fn keep_what_is_freed(&mut self, x: &mut X, of: (TabId, Rows), depth: usize) {
+    /// grouped by among them, so that the rows left are the same ones. `written`: a filter on such a table is set between the
+    /// group and `x`, by an argument or by a row around that is turned into one; that filter is taken away, and the `CALCULATE` stays.
+    fn keep_what_is_freed(&mut self, x: &mut X, of: (TabId, Rows), written: bool, depth: usize) {
         let Some(d) = depth.checked_add(1).filter(|d| *d < MAX_DEPTH) else {
             return;
         };
         match x {
-            X::Named(_, x) | X::Blank(x) | X::Fails(x) => self.keep_what_is_freed(x, of, d),
+            X::Named(_, x) | X::Blank(x) | X::Fails(x) => self.keep_what_is_freed(x, of, written, d),
             X::Fun(_, xs) | X::Asked(_, xs) | X::First(xs) | X::Text(_, xs) => {
-                xs.iter_mut().for_each(|x| self.keep_what_is_freed(x, of, d));
+                xs.iter_mut()
+                    .for_each(|x| self.keep_what_is_freed(x, of, written, d));
             }
-            X::Cmp(_, _, xs) | X::Both(_, xs) => {
-                xs.iter_mut().for_each(|x| self.keep_what_is_freed(x, of, d))
-            }
-            X::If(xs) => xs.iter_mut().for_each(|x| self.keep_what_is_freed(x, of, d)),
+            X::Cmp(_, _, xs) | X::Both(_, xs) => xs
+                .iter_mut()
+                .for_each(|x| self.keep_what_is_freed(x, of, written, d)),
+            X::If(xs) => xs
+                .iter_mut()
+                .for_each(|x| self.keep_what_is_freed(x, of, written, d)),
             X::Caught(a, b) => {
-                self.keep_what_is_freed(a, of, d);
-                self.keep_what_is_freed(b, of, d);
+                self.keep_what_is_freed(a, of, written, d);
+                self.keep_what_is_freed(b, of, written, d);
             }
             X::Calc(c, inner) => {
-                self.keep_what_is_freed(inner, of, d);
+                let within = written || self.writes_on_others(c, of);
+                self.keep_what_is_freed(inner, of, within, d);
                 // (the rows of other tables are another matter: the group's do not filter them so)
-                if self.frees_others(c, of) && self.only_reads(inner, of.0, d) {
+                if !written && self.frees_others(c, of) && self.only_reads(inner, of.0, d) {
                     let inner = std::mem::replace(inner.as_mut(), X::Const(V::Blank));
                     *x = inner;
                 }
             }
             _ => {}
         }
+    }
+
+    /// Whether `c` may set a filter on a column of another table than `home`, whose group of rows `own` is a filter already.
+    fn writes_on_others(&self, c: &Calc, (home, own): (TabId, Rows)) -> bool {
+        let of_home = |c: &ColId| self.eng.col_table(*c).is_ok_and(|t| t == home);
+        !(c.kept.is_empty()
+            && c.selected.is_empty()
+            && c.rows.iter().all(|r| r.rows == own)
+            && c.set.iter().all(|s| of_home(&s.0))
+            && c.when.iter().all(|w| of_home(&w.0))
+            && c.same.iter().all(|s| {
+                matches!(&s.written, Expr::Call { name, .. }
+                if ["ALL", "REMOVEFILTERS"].iter().any(|f| name.eq_ignore_ascii_case(f)))
+            }))
     }
 
     /// Whether `c` takes away filters on tables other than `home`, and does nothing else but turn the row `own` into filters.

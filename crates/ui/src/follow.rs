@@ -23,7 +23,7 @@ pub struct Follow {
 }
 
 /// The session's active page in `snap`.
-const ACTIVE: &str = "/report/active_page";
+pub(crate) const ACTIVE: &str = "/report/active_page";
 
 /// Before snapshot `l` is shown: the reader's own page stays, while the report has it.
 pub fn keep(app: &mut App, l: &mut Loaded) {
@@ -33,22 +33,22 @@ pub fn keep(app: &mut App, l: &mut Loaded) {
     let f = &mut app.cmd.follow;
     f.active = l.snap.pointer(ACTIVE).cloned();
     let Some(own) = f.own.clone() else { return };
-    let there = l
-        .snap
-        .pointer("/report/pages")
-        .and_then(Value::as_array)
-        .is_some_and(|a| {
-            a.iter()
-                .any(|p| p.get("name").and_then(Value::as_str) == Some(own.as_str()))
-        });
-    if there {
+    if has(&l.snap, &own) {
         show(l, Value::from(own));
     } else {
         f.own = None;
     }
 }
 
-fn show(l: &mut Loaded, page: Value) {
+/// Whether the report of `snap` has page `name`.
+pub(crate) fn has(snap: &Value, name: &str) -> bool {
+    let pages = snap.pointer("/report/pages").and_then(Value::as_array);
+    let is = |p: &Value| p.get("name").and_then(Value::as_str) == Some(name);
+    pages.is_some_and(|a| a.iter().any(is))
+}
+
+/// Shows `page` in the window, whatever the session shows.
+pub(crate) fn show(l: &mut Loaded, page: Value) {
     if l.snap.pointer(ACTIVE) != Some(&page)
         && let Some(at) = Arc::make_mut(&mut l.snap).pointer_mut(ACTIVE)
     {
