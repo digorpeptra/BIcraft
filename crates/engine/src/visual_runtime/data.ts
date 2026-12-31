@@ -109,3 +109,9 @@ export function objectValue<T>(dataView: any, object: string, property: string, 
     }
     return typeof v === typeof fallback ? v : fallback;
 }
+
+/** Switch `object.property`, undefined when it is not set. */
+export function flagOf(dataView: any, object: string, property: string): boolean | undefined {
+    const on = objectValue(dataView, object, property, true);
+    return on === objectValue(dataView, object, property, false) ? on : undefined;
+}

@@ -106,6 +106,11 @@ export function contrastPrim(p: { [k: string]: any }, c: Contrast, as?: "hollow"
         return q;
     }
     switch (p.t) {
+        case "bands":
+            // the tiles that hold nothing are outlines; what is cut at a coast says its values by its cells
+            q.bands = p.clip.length > 0 ? [] : p.bands.map((b: any) => ({ fill: "none", rings: b.rings }));
+            q.stroke = c.foreground;
+            break;
         case "rect":
         case "circle":
             if (p.t === "circle" && p.opacity === 0) {
@@ -134,6 +139,10 @@ export function contrastPrim(p: { [k: string]: any }, c: Contrast, as?: "hollow"
             }
             break;
         case "poly":
+            if (p.opacity === 0) {
+                // what only takes the pointer stays unseen
+                break;
+            }
             q.fill = as === "solid" ? c.foreground : c.background;
             q.opacity = 1;
             q.stroke = c.foreground;

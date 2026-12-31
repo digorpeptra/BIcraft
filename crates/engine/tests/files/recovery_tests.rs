@@ -342,7 +342,7 @@ fn edit_on_disk(path: &Path, name: &str) {
 }
 
 #[test]
-fn a_changed_base_is_refused_without_a_copy_and_recovered_from_one() {
+fn edits_are_made_again_on_a_changed_base_and_a_copy_beside_it() {
     let dir = TempDir::new("recovery-base");
     let path = project(dir.path());
     let cfg = cfg(dir.path());
@@ -358,26 +358,59 @@ fn a_changed_base_is_refused_without_a_copy_and_recovered_from_one() {
     let o = offers(&r);
     assert_eq!(o.len(), 1);
     assert_eq!(o[0]["base"], "changed");
-    assert_eq!(o[0]["recoverable"], false);
+    assert_eq!(o[0]["recoverable"], true);
     assert!(o[0]["why"].as_str().unwrap().contains("changed"));
-    let e = r.execute("recovery.apply", &json!({})).unwrap_err();
-    assert!(e.contains("no recoverable"), "{e}");
-    let id = o[0]["id"].as_str().unwrap().to_string();
-    let e = r.execute("recovery.apply", &json!({"id": id})).unwrap_err();
-    assert!(e.contains("changed"), "{e}");
-    assert!(!r.dirty);
-    let out = run(&mut r, "recovery.discard", json!({}));
-    assert_eq!(out["discarded"], 1);
-    assert!(offers(&r).is_empty());
+    let out = run(&mut r, "recovery.apply", json!({}));
+    assert_eq!(
+        (&out["complete"], &out["base"]),
+        (&json!(true), &json!("changed"))
+    );
+    let has = |s: &Session, name: &str| {
+        let mut all = s.model.iter().flat_map(|m| &m.tables).flat_map(|t| &t.measures);
+        all.any(|m| m.name == name)
+    };
+    assert!(has(&r, "Mine") && has(&r, "Elsewhere"));
+    run(&mut r, "file.save", json!({}));
 
-    // with a copy, the changed file takes the copy's model and report
+    // what no longer applies is told, and stays offered with what came after it
+    let mut s = open(&cfg, &path);
+    let to = |name: &str, dax: &str| json!({"table": "Sales", "name": name, "expression": dax});
+    run(&mut s, "measure.set", to("Mine", "2"));
+    run(&mut s, "measure.set", to("Elsewhere", "3"));
+    run(&mut s, "measure.set", to("Mine", "4"));
+    drop(s);
+    let mut other = Session::new();
+    run(&mut other, "file.open", json!({"path": path}));
+    run(&mut other, "measure.remove", json!({"name": "Elsewhere"}));
+    run(&mut other, "file.save", json!({}));
+    let mut r = open(&cfg, &path);
+    let out = run(&mut r, "recovery.apply", json!({}));
+    assert_eq!(
+        (&out["complete"], &out["applied"]),
+        (&json!(false), &json!(1)),
+        "{out}"
+    );
+    assert_eq!(out["failed"]["command"], "measure.set");
+    assert_eq!(offers(&r).len(), 1);
+    let out = run(&mut r, "recovery.discard", json!({"all": true, "current": true}));
+    assert_eq!(out["discarded"], 2);
+    assert!(offers(&r).is_empty());
+    drop(r);
+
+    // a copy holds a whole model: what changed in the file since stays beside it
     let mut s = open(&cfg, &path);
     run(
         &mut s,
         "table.set_data",
         json!({"name": "Sales", "csv": "Product,Amount\nQ,1\n"}),
     );
-    let model = s.model.clone();
+    run(&mut s, "measure.set", to("Mine", "50"));
+    let source = |s: &Session| {
+        s.model.as_ref().unwrap().tables[0].partitions[0]
+            .expression
+            .clone()
+    };
+    let data = source(&s);
     drop(s);
     edit_on_disk(&path, "Elsewhere2");
     let mut r = open(&cfg, &path);
@@ -387,8 +420,32 @@ fn a_changed_base_is_refused_without_a_copy_and_recovered_from_one() {
         (Some("changed"), Some(true))
     );
     let out = run(&mut r, "recovery.apply", json!({}));
-    assert_eq!(out["base"], "changed");
-    assert_eq!(r.model, model);
+    assert_eq!((&out["base"], &out["over"]), (&json!("changed"), &json!(null)));
+    assert!(has(&r, "Elsewhere2") && has(&r, "Mine"));
+    assert_eq!(source(&r), data);
+    run(&mut r, "file.save", json!({}));
+
+    // what both changed is the recovered edit, and is told
+    let mut s = open(&cfg, &path);
+    run(
+        &mut s,
+        "table.set_data",
+        json!({"name": "Sales", "csv": "Product,Amount\nR,1\n"}),
+    );
+    let data = source(&s);
+    drop(s);
+    let mut other = Session::new();
+    run(&mut other, "file.open", json!({"path": path}));
+    run(
+        &mut other,
+        "table.set_data",
+        json!({"name": "Sales", "csv": "Product,Amount\nS,1\n"}),
+    );
+    run(&mut other, "file.save", json!({}));
+    let mut r = open(&cfg, &path);
+    let out = run(&mut r, "recovery.apply", json!({}));
+    assert!(out["over"].as_str().unwrap().contains("Sales"), "{out}");
+    assert_eq!(source(&r), data);
 }
 
 #[test]

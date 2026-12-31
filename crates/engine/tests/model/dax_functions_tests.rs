@@ -737,7 +737,11 @@ fn the_type_of_a_value_is_told() {
         told.sort_unstable();
         assert_eq!(told, want, "{e}");
     }
-    refused(s, "ISINT64(IF([Heads] > 1, 2, 2.5))");
+    // (numbers of two types are one, a decimal number: https://learn.microsoft.com/dax/if-function-dax)
+    assert_eq!(value(s, "ISINT64(IF([Heads] > 1, 2, 2.5))"), json!(false));
+    assert_eq!(value(s, "ISDOUBLE(IF([Heads] > 1, 2, 2.5))"), json!(true));
+    // (a number beside a text varies, and a small one says nothing of its type)
+    refused(s, "ISINT64(IF([Heads] > 1, 2, \"x\"))");
 }
 
 #[test]

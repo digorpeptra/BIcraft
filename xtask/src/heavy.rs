@@ -312,6 +312,12 @@ pub const LONG_RUNS: &[LongRun] = &[
         filter: "test(/^merge::pairs::/)",
         env: &[("BICRAFT_FUZZ_CASES", "1200")],
     },
+    // Two programs and Git on one file, each program stopped at drawn steps of its saves (gate: 40 sequences).
+    LongRun {
+        package: "bicraft-engine-tests",
+        filter: "test(=two_programs_tests::no_order_of_two_programs_and_git_loses_what_was_saved)",
+        env: &[("BICRAFT_FUZZ_CASES", "1000")],
+    },
     // Generated files through chains of conversions (gate: 200 chains).
     LongRun {
         package: "bicraft-engine-tests",

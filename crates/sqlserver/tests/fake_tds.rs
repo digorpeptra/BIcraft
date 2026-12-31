@@ -897,6 +897,48 @@ fn sources_sharing_a_pool_sign_in_once() {
     assert_eq!(closing.seen().logins.len(), 2);
 }
 
+/// Sources of one question, each with a connector of its own, ask the server for a table once between them; another
+/// account asks for itself.
+#[test]
+fn sources_of_a_question_ask_for_a_table_once() {
+    let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(answer))).unwrap();
+    let told = bicraft_data::told::Told::default();
+    let read = |password: &str, told: Option<&bicraft_data::told::Told>, table: &str| {
+        let c = Credential::Sql {
+            user: USER.into(),
+            password: Password::new(password),
+        };
+        let c = SqlServerConnector::new(
+            Arc::new(move |_| Ok(c.clone())),
+            Settings {
+                extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
+                ..Settings::default()
+            },
+        )
+        .with_told(told.cloned());
+        let args = [Arg::Text(srv.server()), Arg::Text("Sales".into())];
+        let mut source = c.open("Sql.Database", &args).unwrap();
+        let q = RemoteQuery {
+            table: vec![table.into()],
+            ..RemoteQuery::default()
+        };
+        source.fetch(&q, 10).map(|r| r.rows.len())
+    };
+    let sent = |f: &dyn Fn()| {
+        let before = srv.seen().batches.len();
+        f();
+        srv.seen().batches.len() - before
+    };
+    let rows = read(PASSWORD, None, "Orders").unwrap();
+    let alone = sent(&|| assert_eq!(read(PASSWORD, None, "Orders").unwrap(), rows));
+    let first = sent(&|| assert_eq!(read(PASSWORD, Some(&told), "Orders").unwrap(), rows));
+    assert_eq!(first, alone);
+    let next = sent(&|| assert_eq!(read(PASSWORD, Some(&told), "Orders").unwrap(), rows));
+    assert_eq!(next, 1, "the rows alone");
+    let e = read("not-the-password", Some(&told), "Orders").unwrap_err();
+    assert_eq!(e.kind, ConnectErrorKind::Credentials);
+}
+
 /// A pooled connection whose server stopped answering without closing it (its liveness check
 /// never answered) is dropped after the pool's short check bound, not the connection's command
 /// timeout, and a new connection answers.

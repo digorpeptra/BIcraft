@@ -4,6 +4,8 @@
 // The TypeScript twin of crates/render/src/readable.rs, held equal by the engine's golden tests.
 "use strict";
 
+import { dress } from "./identity";
+import { hasOwnInk, setting } from "./marks";
 import { Look, contrast, estW, mix, onColor, r2 } from "./style";
 
 /** The contrast a text keeps on what is under it. */
@@ -20,8 +22,9 @@ function meet(a: number[], b: number[]): boolean {
     return a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
 }
 
-/** Moves the chips off the lines and points they cover, or leaves the chip out, then gives the texts over a fill an ink that reads there; `h` the visual's height. */
-export function settle(prims: any[], k: Look, h: number): void {
+/** Dresses the drawing in its identity (./identity), moves the chips off the lines and points they cover, or leaves the chip out, then gives the texts over a fill an ink that reads there; the visual is `w` by `h`. */
+export function settle(prims: any[], k: Look, w: number, h: number): void {
+    dress(prims, k, w);
     if (k.pills) {
         chips(prims, k, h);
     }
@@ -145,6 +148,14 @@ function inside(points: number[][], x: number, y: number): boolean {
     return odd;
 }
 
+/** Whether (`x`, `y`) is on the shape `p`. */
+function covers(p: any, x: number, y: number): boolean {
+    if (p.t === "rect") {
+        return x >= p.x && x <= p.x + p.w && y >= p.y && y <= p.y + p.h;
+    }
+    return p.t === "circle" ? (x - p.cx) * (x - p.cx) + (y - p.cy) * (y - p.cy) <= p.r * p.r : inside(p.points, x, y);
+}
+
 /** The colour of `below` at (`x`, `y`) once `p` is drawn over it. */
 function over(p: any, x: number, y: number, below: string): string {
     let fill = p.fill;
@@ -152,12 +163,12 @@ function over(p: any, x: number, y: number, below: string): string {
         if (!(x >= p.x && x <= p.x + p.w && y >= p.y && y <= p.y + p.h)) {
             return below;
         }
-        fill = p.grad ? mix(p.grad, p.fill, (y - p.y) / Math.max(p.h, 1)) : p.fill;
+        fill = p.grad ? mix(p.grad, p.fill, p.turn ? (x - p.x) / Math.max(p.w, 1) : (y - p.y) / Math.max(p.h, 1)) : p.fill;
     } else if (p.t === "circle") {
         if (!((x - p.cx) * (x - p.cx) + (y - p.cy) * (y - p.cy) <= p.r * p.r)) {
             return below;
         }
-        fill = p.grad ? mix(p.grad, p.fill, (y - p.cy + p.r) / (2 * p.r)) : p.fill;
+        fill = p.grad ? mix(p.grad, p.fill, ((p.turn ? x - p.cx : y - p.cy) + p.r) / (2 * p.r)) : p.fill;
     } else if (!inside(p.points, x, y)) {
         return below;
     }
@@ -167,18 +178,20 @@ function over(p: any, x: number, y: number, below: string): string {
 function inks(prims: any[], k: Look): void {
     const fills: number[] = [];
     const texts: number[] = [];
-    // an ink the options set is the reader's own choice
+    // an ink the options set is the reader's own choice; a text with a halo reads on it
     const mine = [k.text, k.label, k.dark, "#FFFFFF", onColor(k, k.label, k.label)];
+    // on an identity's ground a meaning's own colour (a loss in red) reads too
+    const grounded = setting(k.id, "ground", "color", "") !== "";
     prims.forEach((p, i) => {
         if (p.t === "rect" || p.t === "circle" || p.t === "poly") {
             if (p.opacity > 0) {
                 fills.push(i);
             }
-        } else if (p.t === "text" && mine.indexOf(p.fill) >= 0) {
+        } else if (p.t === "text" && !p.halo && (mine.indexOf(p.fill) >= 0 || (grounded && !hasOwnInk(p)))) {
             texts.push(i);
         }
     });
-    if (fills.length === 0 || fills.length * texts.length > MOST) {
+    if ((fills.length === 0 && !grounded) || fills.length * texts.length > MOST) {
         return;
     }
     for (const i of texts) {
@@ -189,8 +202,18 @@ function inks(prims: any[], k: Look): void {
         const x = (b[0] + b[2]) / 2;
         const y = (b[1] + b[3]) / 2;
         let below = k.back;
+        let busy = false;
         for (let f = 0; f < fills.length && fills[f] < i; f++) {
-            below = over(prims[fills[f]], x, y, below);
+            const p = prims[fills[f]];
+            if (k.id) {
+                // no ink reads on a pattern: the text stands on a plate of the page's colour
+                busy = covers(p, x, y) ? !!p.pat : busy;
+            }
+            below = over(p, x, y, below);
+        }
+        if (busy) {
+            below = k.surface;
+            prims[i] = Object.assign({}, prims[i], { plate: below });
         }
         if (contrast(prims[i].fill, below) < READ) {
             // the look's own ink first

@@ -347,6 +347,45 @@ pub fn url(root: &str, route: &Route<'_>, cfg: &Config) -> String {
     }
 }
 
+/// Largest list of reports read, and largest picture of one.
+pub const MAX_REPORTS_BYTES: u64 = 4 << 20;
+pub const MAX_PICTURE_BYTES: u64 = 8 << 20;
+
+/// The reports the reader of `view` may open (docs/server-mode.md); `names`: without more.
+pub fn reports_url(root: &str, view: &str, names: bool) -> String {
+    let names = if names { "&names=1" } else { "" };
+    format!("{root}api/reports?v={view}{names}")
+}
+
+/// The picture of one of them.
+pub fn report_picture_url(root: &str, view: &str, name: &str) -> String {
+    format!("{root}api/reports/picture/{name}?v={view}")
+}
+
+/// The query of the page's address that names a report.
+const REPORT: &str = "report";
+
+/// The report the page's address asks for (`?report=north/Sales.pbix`).
+pub fn asked_report(search: &str) -> Option<String> {
+    let q = search.strip_prefix('?').unwrap_or(search);
+    let value = q
+        .split('&')
+        .find_map(|kv| kv.strip_prefix(REPORT)?.strip_prefix('='))?;
+    bicraft_ui::reading::percent_decode(value).filter(|r| bicraft_ui::remote::safe_relative(r))
+}
+
+/// `search` with `report` for the one it asks for, and without the page of another one.
+pub fn with_report(search: &str, report: &str) -> String {
+    let q = search.strip_prefix('?').unwrap_or(search);
+    let mut all: Vec<String> = q
+        .split('&')
+        .filter(|kv| !kv.is_empty() && !matches!(kv.split('=').next(), Some(REPORT | "page")))
+        .map(str::to_string)
+        .collect();
+    all.push(format!("{REPORT}={}", encoded(report)));
+    format!("?{}", all.join("&"))
+}
+
 /// The answer of [`Route::OpenInDesktop`] (docs/view-snapshot.md): the path opened and whether
 /// the session has changes that file does not hold, or why nothing was opened.
 pub fn opened(status: u16, body: &[u8]) -> Result<(String, bool), String> {
@@ -651,15 +690,22 @@ pub fn file_url(ws: &str, rel: &str) -> Option<String> {
     let mut out = format!("/w/{ws}/files");
     for s in segs {
         out.push('/');
-        for b in s.bytes() {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                out.push(char::from(b));
-            } else {
-                out.push_str(&format!("%{b:02X}"));
-            }
-        }
+        out.push_str(&encoded(s));
     }
     Some(out)
+}
+
+/// `s` percent-encoded, for a part of a URL.
+fn encoded(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// The server's cap on document views per user (`view.limits.views_per_user` of a snapshot).
@@ -1098,6 +1144,23 @@ mod tests {
         assert_eq!(url("/", &Route::ControlReply, &local), "/api/control/reply");
         assert!(wants_webgl("?webgl") && wants_webgl("?a=1&webgl=1"));
         assert!(!wants_webgl("") && !wants_webgl("?nowebgl") && !wants_webgl("?x=webgl"));
+    }
+
+    #[test]
+    fn the_address_names_the_report_shown_and_gives_it_back() {
+        let q = with_report("?lang=fr&report=old.pbix&page=Two&webgl", "nord/Été & co=1.pbix");
+        assert_eq!(asked_report(&q).as_deref(), Some("nord/Été & co=1.pbix"));
+        assert!(q.starts_with("?lang=fr&webgl&") && !q.contains("page=") && !q.contains("old"));
+        assert_eq!(asked_report(""), None);
+        for bad in [
+            "?report=",
+            "?report=../x.pbix",
+            "?report=%2Fetc%2Fx",
+            "?reports=a.pbix",
+            "?report=%",
+        ] {
+            assert_eq!(asked_report(bad), None, "{bad}");
+        }
     }
 
     #[test]

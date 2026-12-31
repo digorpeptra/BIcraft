@@ -49,6 +49,11 @@ impl Towns {
     pub fn continent(&self, adm0: &str) -> u8 {
         self.continents.get(adm0).copied().unwrap_or(0)
     }
+
+    /// The towns of each name as it is matched, the most populous first.
+    pub(crate) fn keys(&self) -> &HashMap<String, Vec<usize>> {
+        &self.named
+    }
 }
 
 fn decode(b: &[u8]) -> Option<Towns> {

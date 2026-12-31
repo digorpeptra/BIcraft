@@ -274,8 +274,8 @@ fn modern(
 ) {
     let years = g.blocks.len() as f64;
     let tick = lk.tick;
-    let tx = text_opts(g.text, "x", tick, lk.text);
-    let tg = text_opts(g.text, "legend", tick, lk.text);
+    let tx = text_opts(g.text, "x", tick, &lk.text);
+    let tg = text_opts(g.text, "legend", tick, &lk.text);
     let show_x = tx.shown(true);
     let (months, wds) = names_in(g.lang);
     let gutter = g.gutter;
@@ -337,7 +337,7 @@ fn modern(
             (x0, "start")
         };
         if b.headed {
-            let p = text_w(hx, top + hdr / 2.0, head, lk.name, lk.label, anchor, 0.0, 600);
+            let p = text_w(hx, top + hdr / 2.0, head, lk.name, &lk.label, anchor, 0.0, 600);
             out.prims.push(p);
         }
         for (m0, m1, mi) in months_of(y, g.fiscal) {
@@ -355,7 +355,7 @@ fn modern(
                         top + hdr / 2.0,
                         label.to_string(),
                         tx.set.size,
-                        lk.text,
+                        &lk.text,
                         "start",
                     ),
                     &tx,
@@ -385,7 +385,7 @@ fn modern(
                         ty + r * ch + (ch - gap) / 2.0,
                         label.to_string(),
                         tx.set.size - 1.0,
-                        lk.text,
+                        &lk.text,
                         "end",
                     ),
                     &tx,
@@ -434,7 +434,7 @@ fn modern(
             let head = title_before(&mut out.prims, lk, g.title, PAD, ly + s / 2.0, from - 14.0, &tg);
             if !scale.flat {
                 out.prims.push(dressed(
-                    text(xs - 6.0, ly + s / 2.0, min_text, tg.set.size, lk.text, "end"),
+                    text(xs - 6.0, ly + s / 2.0, min_text, tg.set.size, &lk.text, "end"),
                     &tg,
                 ));
             }
@@ -452,7 +452,7 @@ fn modern(
                     ly + s / 2.0,
                     max_text,
                     tg.set.size,
-                    lk.text,
+                    &lk.text,
                     "start",
                 ),
                 &tg,
@@ -464,7 +464,7 @@ fn modern(
 
 /// The grey Bold's scale starts from.
 fn faint(lk: &Look) -> String {
-    mix(lk.label, &lk.surface, 0.9)
+    mix(&lk.label, &lk.surface, 0.9)
 }
 
 /// The colour at `t` (0 to 1) of the scale from `low` to `high`: under Bold greys up to its middle, so
@@ -473,7 +473,7 @@ fn shade(lk: &Look, low: &str, high: &str, t: f64) -> String {
     if !lk.staged() || low != faint(lk) {
         return lerp_color(low, high, t);
     }
-    let mid = mix(lk.label, &lk.surface, 0.62);
+    let mid = mix(&lk.label, &lk.surface, 0.62);
     if t <= 0.5 {
         lerp_color(low, &mid, t * 2.0)
     } else {
@@ -562,7 +562,7 @@ impl<'a> Scale<'a> {
         let mut y = side_legend::title(&mut out.prims, lk, self.title, x, wide, t);
         let value = |v: &str, y: f64| {
             let v = fit(v, size, side_legend::room(lk, wide, 0.0));
-            dressed(text(x, y + size / 2.0, v, size, lk.text, "start"), t)
+            dressed(text(x, y + size / 2.0, v, size, &lk.text, "start"), t)
         };
         out.prims.push(value(&self.hi, y));
         y += size + 4.0;
@@ -681,13 +681,13 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         mix(&high, if lk.night { &lk.surface } else { "#FFFFFF" }, 0.86)
     };
     let low = opt_color(o, "low", &tint);
-    let empty = opt_color(o, "empty", if own { "#EFEFEF" } else { lk.empty });
+    let empty = opt_color(o, "empty", if own { "#EFEFEF" } else { &lk.empty });
     let text9 = input.get("text").unwrap_or(&Value::Null);
     // a stroke per day over the whole height (`stripes`)
     let striped = opt_bool(o, "stripes", false) && !lk.earlier;
-    let show_legend = text_opts(text9, "legend", 9.0, lk.text).shown(opt_bool(o, "showLegend", true));
-    let tx9 = text_opts(text9, "x", 9.0, lk.text);
-    let tg9 = text_opts(text9, "legend", 9.0, lk.text);
+    let show_legend = text_opts(text9, "legend", 9.0, &lk.text).shown(opt_bool(o, "showLegend", true));
+    let tx9 = text_opts(text9, "x", 9.0, &lk.text);
+    let tg9 = text_opts(text9, "legend", 9.0, &lk.text);
     let show_x9 = tx9.shown(true);
     let place = legend_place(input, "Bottom", w, f64::INFINITY);
     let title = legend_title(input, 1);
@@ -756,7 +756,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             min_day = min_day.min(*z);
         }
     }
-    let tl = text_opts(text9, "labels", lk.tick, lk.label);
+    let tl = text_opts(text9, "labels", lk.tick, &lk.label);
     let values = tl.shown(false).then(|| Values {
         t: tl,
         most: vmin.abs().max(vmax.abs()),
@@ -808,7 +808,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     // a fiscal year's longer heading widens the gutter when it needs to
     let (months, wds) = names_in(lang);
     let gutter = if !lk.minimal() {
-        let tx = text_opts(text9, "x", lk.tick, lk.text);
+        let tx = text_opts(text9, "x", lk.tick, &lk.text);
         let names = wds.iter().filter(|_| tx.shown(true));
         names.fold(
             est(&year_label(last_year, fiscal, lang), lk.name) + 10.0,
@@ -829,7 +829,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         scale.width(
             &lk,
             place,
-            &text_opts(text9, "legend", lk.tick, lk.text),
+            &text_opts(text9, "legend", lk.tick, &lk.text),
             15.0,
             (w, h),
         )
@@ -901,7 +901,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let weeks = most_weeks(&blocks, &row);
     if !lk.minimal() {
         // Modern and Bold: the cells fill the visual
-        let edge = opt_color(o, "monthEdge", if lk.staged() { lk.label } else { lk.axis });
+        let edge = opt_color(o, "monthEdge", if lk.staged() { &lk.label } else { &lk.axis });
         let g = Grid {
             blocks: &blocks,
             weeks,
@@ -954,7 +954,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         if b.headed {
             end = PAD + est(&head, 11.0) + 4.0;
             out.prims
-                .push(text(PAD, top + 6.0, head, 11.0, lk.label, "start"));
+                .push(text(PAD, top + 6.0, head, 11.0, &lk.label, "start"));
         }
         for (m0, m1, mi) in months_of(y, fiscal) {
             let label = months.get(mi).copied().unwrap_or_default();
@@ -966,7 +966,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             if mx >= end && mx + wide <= w - 2.0 {
                 end = mx + wide + 4.0;
                 out.prims.push(dressed(
-                    text(mx, top + 6.0, label.to_string(), tx9.set.size, lk.text, "start"),
+                    text(mx, top + 6.0, label.to_string(), tx9.set.size, &lk.text, "start"),
                     &tx9,
                 ));
             }
@@ -976,7 +976,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 let r = 2.0 * k as f64 + if sunday_first { 1.0 } else { 0.0 };
                 let yy = top + 14.0 + r * c + cs / 2.0;
                 out.prims.push(dressed(
-                    text(x0 - 4.0, yy, label.to_string(), tx9.set.size, lk.text, "end"),
+                    text(x0 - 4.0, yy, label.to_string(), tx9.set.size, &lk.text, "end"),
                     &tx9,
                 ));
             }
@@ -1028,7 +1028,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             let head = title_before(&mut out.prims, &lk, &title, PAD, ly + 5.0, from - 14.0, &tg9);
             if !scale.flat {
                 out.prims.push(dressed(
-                    text(xs - 4.0, ly + 5.0, min_text, tg9.set.size, lk.text, "end"),
+                    text(xs - 4.0, ly + 5.0, min_text, tg9.set.size, &lk.text, "end"),
                     &tg9,
                 ));
             }
@@ -1053,7 +1053,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                     ly + 5.0,
                     max_text,
                     tg9.set.size,
-                    lk.text,
+                    &lk.text,
                     "start",
                 ),
                 &tg9,

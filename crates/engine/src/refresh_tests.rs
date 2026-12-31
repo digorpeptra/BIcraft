@@ -649,10 +649,14 @@ fn a_refresh_says_which_values_no_longer_read_as_their_type() {
         let r = run(&mut s, "model.refresh", data.clone());
         assert_eq!(r["warnings"], json!([]), "{r}");
         std::fs::write(&file, "Qty,Ref\n2,a\nsoon,b\nn/a,c\n4,d\n").unwrap();
-        let r = run(&mut s, "model.refresh", data);
-        let said = r["warnings"][0].as_str().unwrap_or_default();
-        assert!(said.contains("'Sales'") && said.contains("`Qty` (2)"), "{r}");
-        assert_eq!(r["tables"][0]["rows"], 4);
+        // said again as long as the file stays so, though its rows are not read again
+        for reused in [false, true] {
+            let r = run(&mut s, "model.refresh", data.clone());
+            assert_eq!(r["tables"][0]["reused"] == true, reused, "{r}");
+            let said = r["warnings"][0].as_str().unwrap_or_default();
+            assert!(said.contains("'Sales'") && said.contains("`Qty` (2)"), "{r}");
+            assert_eq!(r["tables"][0]["rows"], 4);
+        }
     }
 }
 

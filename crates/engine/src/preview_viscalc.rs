@@ -1176,6 +1176,11 @@ impl<'m> Eval<'m> {
         }
     }
 
+    /// `v`, the value of the result `e` of a function that chooses, of the one type the function gives.
+    fn chosen(&self, up: &str, args: &[Option<Expr>], e: &Expr, v: V) -> V {
+        general::chosen_as(up, args, (e, v), |e| self.types.number(e))
+    }
+
     /// The evaluator's function `up` of the numbers `a` and `b`, the values of `args`.
     fn of_numbers(&self, up: &str, a: &V, b: &V, args: &[Option<Expr>]) -> Result<V, Fail> {
         let of = |left: bool| arg(args, usize::from(!left)).and_then(|e| self.types.kind(e));
@@ -2394,7 +2399,7 @@ impl<'m> Eval<'m> {
             "IF" | "IF.EAGER" => {
                 let c = truthy(&self.eval(need0()?, cx, env, d)?)?;
                 match arg(args, if c { 1 } else { 2 }) {
-                    Some(e) => self.eval(e, cx, env, d),
+                    Some(e) => self.eval(e, cx, env, d).map(|v| self.chosen(up, args, e, v)),
                     None => Ok(V::Blank),
                 }
             }
@@ -2409,12 +2414,12 @@ impl<'m> Eval<'m> {
                         _ => compared(self.m.lang, "=", &v, &wv)?,
                     };
                     if hit {
-                        return self.eval(r, cx, env, d);
+                        return self.eval(r, cx, env, d).map(|v| self.chosen(up, args, r, v));
                     }
                     i = i.saturating_add(2);
                 }
                 match arg(args, i) {
-                    Some(e) => self.eval(e, cx, env, d),
+                    Some(e) => self.eval(e, cx, env, d).map(|v| self.chosen(up, args, e, v)),
                     None => Ok(V::Blank),
                 }
             }
@@ -2426,7 +2431,7 @@ impl<'m> Eval<'m> {
                 };
                 match (general::divide(&n, &m)?, arg(args, 2)) {
                     (Some(v), _) => Ok(v),
-                    (None, Some(e)) => self.eval(e, cx, env, d),
+                    (None, Some(e)) => self.eval(e, cx, env, d).map(|v| self.chosen(up, args, e, v)),
                     (None, None) => Ok(V::Blank),
                 }
             }
@@ -2453,7 +2458,7 @@ impl<'m> Eval<'m> {
                 for e in args.iter().flatten() {
                     let v = self.eval(e, cx, env, d)?;
                     if v != V::Blank {
-                        return Ok(v);
+                        return Ok(self.chosen(up, args, e, v));
                     }
                 }
                 Ok(V::Blank)
@@ -2511,8 +2516,13 @@ impl<'m> Eval<'m> {
             // a cell's error is the function's value
             "ISERROR" | "IFERROR" => match (self.eval(need0()?, cx, env, d), arg(args, 1)) {
                 (Err(Fail::Unsupported(why)), _) => unsupported(why),
-                (Err(Fail::Error(_)), Some(e)) => self.eval(e, cx, env, d),
-                (Ok(v), _) if up == "IFERROR" => Ok(v),
+                (Err(Fail::Error(_)), Some(e)) => {
+                    self.eval(e, cx, env, d).map(|v| self.chosen(up, args, e, v))
+                }
+                (Ok(v), _) if up == "IFERROR" => Ok(match arg(args, 0) {
+                    Some(e) => self.chosen(up, args, e, v),
+                    None => v,
+                }),
                 (v, _) => Ok(V::Bool(v.is_err())),
             },
             _ => self.ask(up, args, cx, env, d),

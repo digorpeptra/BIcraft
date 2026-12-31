@@ -38,6 +38,7 @@ fn cause(status: &str, why: &str) -> Option<&'static str> {
         "ok" | "" => return None,
         "pending" if says(&["paused"]) => "paused",
         "pending" => "reading",
+        _ if bicraft_mem::Refused::is_of_the_machine(why) => "memory_machine",
         _ if bicraft_mem::Refused::is_said_in(why)
             || says(&[
                 general::NO_ROOM,

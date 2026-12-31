@@ -36,11 +36,14 @@ mod diagram_tests;
 mod disk_tests;
 mod edits_with_data_tests;
 mod hostile_names_tests;
+mod lost_saves_tests;
 mod older_versions_tests;
 mod save_tests;
 mod saves_refused_tests;
 mod take_changes_tests;
+mod two_programs_tests;
 mod undo_saved_tests;
+mod while_saving_tests;
 
 #[path = "../corpus.rs"]
 mod corpus;

@@ -63,6 +63,10 @@ struct Each {
     made: Option<fold::Made>,
     /// What is folded is a decimal number by its type ([`Met::decimal`]).
     decimals: bool,
+    /// What is made reads which member it is.
+    codes: bool,
+    /// The same of many members at once, where their aggregations are plain numbers.
+    many: Option<fold::Many>,
 }
 
 /// `value op with`.
@@ -141,6 +145,27 @@ impl Met {
         }
         if x > self.most {
             self.most = x;
+        }
+    }
+
+    /// Adds the numbers `xs` as [`Met::add`] does, or as [`Met::decimal`], for what `f` asks of them.
+    fn numbers(&mut self, xs: &[f64], decimals: bool, f: &str) {
+        if xs.is_empty() {
+            return;
+        }
+        self.decimals = decimals && (self.decimals || self.n == 0);
+        self.n += xs.len() as u64;
+        let (mut size, mut least, mut most) = (0f64, self.least, self.most);
+        for x in xs {
+            size += x.abs();
+            least = if *x < least { *x } else { least };
+            most = if *x > most { *x } else { most };
+        }
+        (self.size, self.least, self.most) = (self.size + size, least, most);
+        if matches!(f, "SUMX" | "AVERAGEX") {
+            let mut sums = scan::CellSums::new(1);
+            sums.add(&vec![0u32; xs.len()], xs);
+            self.sum.merge(&sums.sum(0).0);
         }
     }
 
@@ -453,6 +478,8 @@ impl Engine<'_, '_> {
                     tests,
                     made: None,
                     decimals: false,
+                    codes: false,
+                    many: None,
                 });
                 let shape = Shape { each, leaf };
                 if of.is_some_and(|x| x != self.col_table(leaf.1).unwrap_or(x)) {
@@ -472,6 +499,8 @@ impl Engine<'_, '_> {
                 tests,
                 made: None,
                 decimals: false,
+                codes: false,
+                many: None,
             });
             (f, args) = (inner, inner_args);
         }
@@ -820,6 +849,11 @@ impl Engine<'_, '_> {
         let alone = !few && self.a_row_each(pairs)?;
         if alone || !held && !few {
             folded = self.met_pairs((agg, c), pairs, inner, alone)?;
+        }
+        // (more pairs than 32 bits tell)
+        if folded.is_none() && !alone && !held && !few {
+            let keys = (pairs.t, &pairs.keys, &pairs.base);
+            folded = self.fold_as_met(&[(agg, c)], keys, None, (cards.as_slice(), pairs.cells), inner)?;
         }
         let folded = Arc::new(match folded {
             Some(f) => f,

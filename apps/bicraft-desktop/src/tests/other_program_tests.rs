@@ -108,6 +108,40 @@ fn both_changed_the_same_measure_and_the_window_asks() {
     assert_eq!(h.state().error, None);
 }
 
+/// G684: one version is kept of what both changed, and the rest of the other program's comes in.
+#[test]
+fn whose_version_stays_is_chosen_in_the_window() {
+    for (button, kept) in [("Keep mine", "7"), ("Take theirs", "9")] {
+        let dir = Temp::new("other-choose");
+        let (mut h, _, path) = open(dir.path(), (1000.0, 700.0));
+        act(&mut h, "measure.set", json!({"name": "Total", "expression": "7"}));
+        let mut theirs = Session::new();
+        for (id, p) in [
+            ("file.open", json!({"path": path})),
+            ("measure.set", json!({"name": "Total", "expression": "9"})),
+            (
+                "measure.add",
+                json!({"table": "Sales", "name": "Also", "expression": "1"}),
+            ),
+            ("file.save", json!({})),
+        ] {
+            theirs.execute(id, &p).unwrap();
+        }
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while h.query_by_label(TITLE).is_none() {
+            assert!(std::time::Instant::now() < end, "the window never asked");
+            h.step();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let before = h.state().answers;
+        h.get_by_label(button).click();
+        wait(&mut h, "the choice", |a| a.answers > before);
+        assert_eq!(h.state().error, None);
+        act(&mut h, "file.save", json!({}));
+        assert_eq!(on_disk(&path), format!("Also=1 Total={kept}"));
+    }
+}
+
 /// A client still writes the file, or git left its conflict markers in it: the window says so, keeps what
 /// it shows, and goes on by itself once the file reads.
 #[test]

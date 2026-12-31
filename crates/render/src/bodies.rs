@@ -43,12 +43,12 @@ const FLUENT2_TILE_GAP: f32 = 8.0;
 const FLUENT2_TILE_RADIUS: f32 = 8.0;
 const FLUENT2_TILE_BORDER: Rgb = Rgb(0xE6, 0xE6, 0xE6);
 
-/// Power BI's classic card (`card`): the first measure's value over its name. The callout's
+/// The figure of a classic card, as written: its first measure, and the column it is in. The callout's
 /// display units and decimals (`labels.labelDisplayUnits` / `labelPrecision`, snapshot
 /// `format.labels`) apply as on data labels ([`crate::fmt::fmt_label`]); auto (0 or unset) with no
 /// decimals keeps the abbreviated value ("910K").
-pub fn card_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
-    let lo = get(&f.raw, "labels");
+pub(crate) fn card_figure(ds: &Dataset, format: &Value, ctx: &Ctx<'_>) -> (usize, String) {
+    let lo = get(format, "labels");
     let units = fin(get(lo, "display_units")).filter(|u| *u != 0.0);
     let prec = fin(get(lo, "precision")).map(|p| p.clamp(0.0, 10.0) as usize);
     let (cols, rows) = (&ds.cols, &ds.rows);
@@ -57,8 +57,6 @@ pub fn card_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
         .enumerate()
         .position(|(i, c)| is_num_col(c, rows, i) && c.rc != crate::data::Rc::Tip)
         .unwrap_or(0);
-    let cf = ds.styles.get(&(0, vi));
-    let col = cols.get(vi);
     let raw = rows
         .first()
         .and_then(|r| r.get(vi))
@@ -76,6 +74,15 @@ pub fn card_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
         };
         if t.is_empty() { ctx.blank() } else { t }
     };
+    (vi, text)
+}
+
+/// Power BI's classic card (`card`): the first measure's value ([`card_figure`]) over its name.
+pub fn card_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
+    let lo = get(&f.raw, "labels");
+    let (vi, text) = card_figure(ds, &f.raw, ctx);
+    let cf = ds.styles.get(&(0, vi));
+    let col = ds.cols.get(vi);
     let label = col.map(|c| c.name.clone()).unwrap_or_default();
     // the category label (`categoryLabels`: show, colour, size)
     let cat = get(&f.raw, "category_labels");
@@ -298,6 +305,55 @@ fn card_tile(cv: &mut Canvas, ctx: &Ctx<'_>, t: &TileText<'_>, x: f32, y: f32, w
 /// (whichever gives tiles nearer a 3:2 shape, or `layout.orientation`: 0 column, 1 row, 2 grid),
 /// label above the value at fixed sizes (classic 18 pt both, themed 12 / 28 pt); with a `Rows`
 /// category, a table of three rows a page: the category on the left, one tile per measure.
+/// The measures a new card shows, by their place among its columns.
+fn card_measures(ds: &Dataset) -> Vec<usize> {
+    (0..ds.cols.len())
+        .filter(|i| {
+            ds.cols
+                .get(*i)
+                .is_some_and(|c| is_num_col(c, &ds.rows, *i) && c.rc != Rc::Tip)
+        })
+        .take(12)
+        .collect()
+}
+
+/// The figure `raw` of a new card (row `k`, column `i`) as its tile writes it, `vo` its `value` format.
+fn tile_figure(raw: &Value, (k, i): (usize, usize), ds: &Dataset, vo: &Value, ctx: &Ctx<'_>) -> String {
+    let units = fin(get(vo, "display_units")).filter(|u| *u != 0.0);
+    let prec = fin(get(vo, "precision")).map(|p| p.clamp(0.0, 10.0) as usize);
+    let own = ds.cf(k, i);
+    if raw.is_null() {
+        return get(vo, "blank_as")
+            .as_str()
+            .map_or_else(|| ctx.blank(), str::to_string);
+    }
+    match raw.as_f64() {
+        Some(x) if units.is_some() || prec.is_some() => {
+            crate::fmt::fmt_label(x, own.as_ref(), &ctx.loc, units, prec)
+        }
+        // display units "auto", like Desktop's new card ("910K")
+        _ => fmt_cell(raw, own.as_ref(), &ctx.loc, true),
+    }
+}
+
+/// The figure of a new card that shows only one, as written.
+pub(crate) fn new_card_figure(ds: &Dataset, format: &Value, ctx: &Ctx<'_>) -> Option<String> {
+    let all = card_measures(ds);
+    let i = match all.as_slice() {
+        [] => return Some(card_figure(ds, format, ctx).1),
+        [i] if ds.cols.len() == 1 => *i,
+        _ => return None,
+    };
+    let raw = ds.rows.first().and_then(|r| r.get(i)).unwrap_or(&Value::Null);
+    Some(tile_figure(
+        raw,
+        (0, i),
+        ds,
+        get(get(format, "card"), "value"),
+        ctx,
+    ))
+}
+
 pub fn card_new_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
     let card = get(&f.raw, "card");
     let (vo, lo, ab, lay) = (
@@ -307,13 +363,7 @@ pub fn card_new_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
         get(card, "layout"),
     );
     let (cols, rows) = (&ds.cols, &ds.rows);
-    let vi: Vec<usize> = (0..cols.len())
-        .filter(|i| {
-            cols.get(*i)
-                .is_some_and(|c| is_num_col(c, rows, *i) && c.rc != Rc::Tip)
-        })
-        .take(12)
-        .collect();
+    let vi = card_measures(ds);
     if vi.is_empty() {
         return card_body(cv, ds, b, f, ctx);
     }
@@ -327,22 +377,7 @@ pub fn card_new_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
     } else {
         (16.0, 28.0 * PT)
     };
-    let units = fin(get(vo, "display_units")).filter(|u| *u != 0.0);
-    let prec = fin(get(vo, "precision")).map(|p| p.clamp(0.0, 10.0) as usize);
-    let blank_as = get(vo, "blank_as").as_str().map(str::to_string);
-    let fmt_v = |raw: &Value, k: usize, i: usize| -> String {
-        let own = ds.cf(k, i);
-        if raw.is_null() {
-            return blank_as.clone().unwrap_or_else(|| ctx.blank());
-        }
-        match raw.as_f64() {
-            Some(x) if units.is_some() || prec.is_some() => {
-                crate::fmt::fmt_label(x, own.as_ref(), &ctx.loc, units, prec)
-            }
-            // display units "auto", like Desktop's new card ("910K")
-            _ => fmt_cell(raw, own.as_ref(), &ctx.loc, true),
-        }
-    };
+    let fmt_v = |raw: &Value, k: usize, i: usize| tile_figure(raw, (k, i), ds, vo, ctx);
     let label_text = sk(lo, "text").to_string();
     let refs = ref_lines(card, ctx);
     // the reference labels' size: their title's (9 pt by default)
@@ -1024,6 +1059,39 @@ fn reordered_line(
 }
 
 /// Text box paragraphs with runs: wrapped to the box (CSS `pre-wrap`, `overflow-wrap: anywhere`).
+/// The words of run `r` of a text box: a bound number is written again in the culture drawn in, as the
+/// visuals write a measure (scaling commas after the decimals included).
+fn run_words(r: &Value, ctx: &Ctx<'_>) -> String {
+    get(r, "value")
+        .as_f64()
+        .filter(|x| x.is_finite())
+        .map(|x| {
+            let cf = crate::fmt::ColFmt {
+                fmt: sk(r, "format").chars().take(200).collect(),
+                kind: "measure".into(),
+                data_type: "double".into(),
+            };
+            crate::fmt::fmt_val(x, Some(&cf), &ctx.loc, false)
+        })
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| sk(r, "text").to_string())
+}
+
+/// The words of text box `v` on one line.
+pub(crate) fn text_words(v: &Value, ctx: &Ctx<'_>) -> String {
+    let lines: Vec<String> = arr(get(get(v, "text"), "paragraphs"))
+        .iter()
+        .take(500)
+        .map(|p| {
+            let runs = arr(get(p, "runs")).iter().take(500);
+            runs.map(|r| run_words(r, ctx)).collect::<String>()
+        })
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+    lines.join(" ")
+}
+
 pub fn text_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
     let turned = crate::reads_rtl(v);
     let t = get(v, "text");
@@ -1078,22 +1146,7 @@ pub fn text_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
                             .italic(get(r, "italic") == &Value::Bool(true));
                         let color = Rgb::from_value(get(r, "color")).unwrap_or(ctx.fg);
                         let ul = get(r, "underline") == &Value::Bool(true) || !sk(r, "url").is_empty();
-                        // a bound number: written again in the culture drawn in
-                        let text = get(r, "value")
-                            .as_f64()
-                            .filter(|x| x.is_finite())
-                            .map(|x| {
-                                // as the visuals write a measure (scaling commas after the
-                                // decimals included)
-                                let cf = crate::fmt::ColFmt {
-                                    fmt: sk(r, "format").chars().take(200).collect(),
-                                    kind: "measure".into(),
-                                    data_type: "double".into(),
-                                };
-                                crate::fmt::fmt_val(x, Some(&cf), &ctx.loc, false)
-                            })
-                            .filter(|t| !t.is_empty())
-                            .unwrap_or_else(|| sk(r, "text").to_string());
+                        let text = run_words(r, ctx);
                         let url = Some(sk(r, "url")).filter(|u| !u.is_empty()).map(Arc::from);
                         Some((text.chars().take(20_000).collect(), f, color, ul, url))
                     })

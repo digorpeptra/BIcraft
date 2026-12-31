@@ -377,15 +377,16 @@ fn execute_open(session: &mut Session, params: &Value) -> Result<Value, Failure>
         let path = params.get("path").and_then(Value::as_str).unwrap_or_default();
         (USAGE_ERROR, files::explain(&[path], e))
     })?;
-    for w in out
-        .get("warnings")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+    say_warnings(&out);
+    Ok(out)
+}
+
+/// What a command's answer warns of, on stderr.
+fn say_warnings(out: &Value) {
+    let list = out.get("warnings").and_then(Value::as_array);
+    for w in list.into_iter().flatten() {
         errln!("bicraft: warning: {}", w.as_str().unwrap_or_default());
     }
-    Ok(out)
 }
 
 fn run(args: &[String]) -> Result<u8, Failure> {

@@ -98,6 +98,10 @@ pub(crate) fn mirror(prims: &mut [Prim], w: f64, kept: &[Kept]) {
                     flip(x);
                 }
             }
+            Prim::Bands { bands, clip } => {
+                let rings = bands.iter_mut().flat_map(|b| b.1.iter_mut()).chain(clip);
+                rings.flatten().for_each(|p| flip(&mut p.0));
+            }
             Prim::Circle { cx, .. } => flip(cx),
             Prim::Text {
                 x, anchor, rotate, ..

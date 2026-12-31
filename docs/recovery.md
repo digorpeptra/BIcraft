@@ -68,11 +68,12 @@ One file per session and open file: `<path key>-<session id>.jsonl`, JSON lines.
   {data_root}`) and a PBIP project's explicit cache file (`cache_abf`). The table data an import
   brought in is in the model already (a `#table` literal partition), so the recovery copy keeps
   it; tables whose M query reads a file under `data_root` need the folder back.
-- **A recovery copy**: `{"seq", "at_ms", "rev", "copy": "<journal>.<seq>.copy.json"}`. The copy is the
+- **A recovery copy**: `{"seq", "at_ms", "rev", "copy": "<journal>.copy.json"}`. The copy is the
   session's model, report (resources in hex), read errors and dirty flags in the session's own
   JSON form, written through a temporary file. The journal restarts after it (header, copy line):
   a new file takes its place in one rename, and only then is the copy before it removed, so a
-  process stopped at any point leaves a journal that names a copy that is there.
+  process stopped at any point leaves a journal that names a copy that is there. (While the copy before it has that name,
+  the new one is `<journal>.<seq>.copy.json`, then takes it.)
 - **A save about to happen**: `{"saving": [{"path", "size", "sum"} or {"path", "gone"}]}` for a
   project's files, `{"saving": {"size", "mtime_ms"}}` for a single file, written when the new files
   are on the disk and none has replaced an old one. A process stopped after the save and before
@@ -89,9 +90,8 @@ written since the last sync. A live session holds an exclusive lock on its journ
 (`File::try_lock`), so no other session offers or applies it; the lock goes with the process, so
 a crash leaves the journal unlocked.
 
-**Older versions.** 0.9.0 and later read each other's journals of lines. A recovery copy is read by the
-version that wrote it and by newer ones; 0.14.0 and before refuse a copy named with a number, say why and
-keep the files (G538).
+**Older versions.** 0.9.0 and later read each other's journals, of lines and of copies. A copy left by 0.15.0 to
+0.16.1 is named with a number, which 0.14.0 and before refuse, saying why and keeping the files (G538).
 
 **Holder file.** A locked journal cannot be read on Windows, so the session also writes
 `<journal>.owner.json` when it opens its journal: `{"bicraft_recovery_owner": 1, "path", "key",
@@ -151,10 +151,12 @@ locked) as **offers**: the snapshot's `recovery.offers` and `recovery.list`. Eac
   own undo step, stopping at the first failure; it answers how far it got (`applied`, `total`,
   `failed: {index, command, error}`). A recovery copy, when the journal has one, replaces the
   model and report first (one undo step).
-- **Changed base**: only a journal with a recovery copy is recoverable (the copy replaces the
-  model and report of the file as it is now, then the lines after it replay); without one, the
-  edits cannot be replayed safely and the offer explains why (`why`); `recovery.discard` removes
-  it.
+- **Changed base**: the edits are made again on the file as it is now, one by one, up to the first that no longer
+  applies (the same `failed`; the journal stays, `kept`, with that edit and those after it). A recovery copy, when the
+  journal has one, comes first: it holds what the file was under the edits (`base`), so that they are put beside what changed in
+  the file since, object by object. Where both changed the same thing the recovered edit is kept, unsaved, and the answer names it
+  (`over`); the other's is still in the file. A copy of 0.16.1 or before has no `base` and replaces the model and report, which the
+  offer says (`why`, `merges`).
 - **A model never saved** is never offered for the open file: `recovery.list {all: true}` (and the
   desktop's start screen) lists it with `base: "untitled"` and the model's name as `label`, and
   `recovery.apply {id}` recovers it in any session without unsaved edits, an empty one too: the
@@ -242,13 +244,14 @@ off, a full disk, a file in use, a folder that became read-only.
   A new project is built whole in the same folder and moved into place, the `.pbip` last. A merge of
   projects (`file.merge`) is written the same way.
 - **Two programs.** Writers of one path on one machine wait for each other (a lock file in the
-  temporary folder, `bicraft-locks`). `file.save` and `model.refresh` compare the file with what the
+  temporary folder, `bicraft-locks`): a save holds the project from the moment it lists the files to replace, an
+  opening until everything it reads of the project is read. `file.save` and `model.refresh` compare the file with what the
   session read or wrote last (size and time, as the journal's `base`) and refuse to write over a
   file that changed since; `overwrite: true` on `file.save` does it anyway, and `file.take_changes` brings
   the other program's changes in beside the unsaved edits, so that both are saved
   ([several-programs.md](several-programs.md)). A PBIX or a `model.bim`
   that is not there any more is written again, with a warning; a project that is not there is not.
-- **Limits.** A program that reads the project while the files are put in place (some
+- **Limits.** Another program than BIcraft that reads the project while the files are put in place (some
   milliseconds), or after a crash in that moment and before BIcraft opens it again, sees both saves.
   Items that are links, and a project folder that takes no new file, are written file by file: each
   is whole, not all together, and a failure then says that other files have been saved. A project's

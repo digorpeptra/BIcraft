@@ -403,6 +403,7 @@ fn refresh_file(s: &mut Session, req: Request) -> Result<Value, String> {
             &ld.options_texts(&base, t),
         ) {
             reused.push(t.name.clone());
+            warnings.extend(e.said.iter().cloned());
             entries.push(e.clone());
         }
     }
@@ -596,7 +597,10 @@ fn refresh_file(s: &mut Session, req: Request) -> Result<Value, String> {
     } else {
         None
     };
-    crate::save::replace_file_checked(&path, &mut out_pkg, bak.as_deref(), Some(&check)).map_err(|e| {
+    let (replaced, files) = bicraft_env::placed::during(|| {
+        crate::save::replace_file_checked(&path, &mut out_pkg, bak.as_deref(), Some(&check))
+    });
+    replaced.map_err(|e| {
         if e.starts_with("nothing was refreshed") {
             e
         } else {
@@ -612,7 +616,8 @@ fn refresh_file(s: &mut Session, req: Request) -> Result<Value, String> {
         path: path.clone(),
         package: out_pkg,
     });
-    crate::disk::wrote(s);
+    bicraft_env::pause::here("the project is let go, saved");
+    crate::disk::wrote(s, &files);
     crate::history::refreshed(s, &held, read_back.as_ref());
     if s.dirty && !options_only {
         warnings.push(

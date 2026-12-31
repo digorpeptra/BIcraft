@@ -1938,7 +1938,7 @@ pub(crate) fn file_redact(s: &mut Session, p: &Value) -> Result<Value, String> {
     }
 
     let mut private = s.private();
-    private.execute("file.open", &json!({"path": path}))?;
+    let opened = private.execute("file.open", &json!({"path": path}))?;
     // a thin report has no model of its own: its connection is redacted all the same
     let thin = crate::commands::thin_package(private.source.as_ref()).is_some();
     if private.model.is_none() && !thin {
@@ -1958,6 +1958,7 @@ pub(crate) fn file_redact(s: &mut Session, p: &Value) -> Result<Value, String> {
     };
     let mut r = Redactor::default();
     let mut done = Outcome::default();
+    done.notes.extend(crate::disk::interrupted_in(&opened));
     let written = match kind {
         Kind::Package => redact_package(&mut private, &mut r, &pout, data, dry_run, &mut done)?,
         Kind::Project => redact_project(&mut private, &mut r, &pin, &pout, data, dry_run, &mut done)?,
@@ -2470,7 +2471,7 @@ fn redact_project(
         dir.join(format!("{name}.SemanticModel")),
         dir.join(format!("{name}.Report")),
     ];
-    let renamed = |rel: &str| -> PathBuf {
+    let renamed = |dir: &Path, rel: &str| -> PathBuf {
         let (top, rest) = rel.split_once('/').map_or((rel, None), |(t, r)| (t, Some(r)));
         let lower = top.to_ascii_lowercase();
         let suffix = [".pbip", ".SemanticModel", ".Report"]
@@ -2479,47 +2480,46 @@ fn redact_project(
         let top = suffix.map_or_else(|| top.to_string(), |s| format!("{name}{s}"));
         rest.map_or_else(|| dir.join(&top), |r| dir.join(&top).join(r))
     };
-    let fill = || -> Result<(), String> {
+    // (the folder is nobody else's yet, and is held: no file of it is held in its turn)
+    let fill = |dir: &Path| -> Result<(), String> {
+        let mut texts_of = bicraft_env::changes::Changes::new();
         for (f, new_text) in files.iter().zip(&texts) {
-            let to = renamed(&f.rel);
+            let to = renamed(dir, &f.rel);
             if model_text(&f.rel) {
                 continue;
             }
             match (&f.text, new_text) {
                 (Some((old, enc)), text) => {
                     let text = rename_project(&f.rel, text.as_ref().unwrap_or(old), &old_name, &name);
-                    write_file(&to, &bicraft_opc::encode_text(&text, *enc))?;
+                    texts_of.write(to, bicraft_opc::encode_text(&text, *enc));
                 }
                 (None, _) => {
-                    // (gone again when nothing comes to be in it)
-                    let made = to.parent().filter(|d| !d.as_os_str().is_empty()).map(|d| {
-                        bicraft_env::files::create_dirs(d).map_err(|e| format!("{}: {e}", d.display()))
-                    });
-                    let _made = made.transpose()?;
-                    bicraft_env::files::copy(&f.from, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+                    bicraft_env::deadline::check().map_err(|e| e.to_string())?;
+                    // (its content alone: a file marked read-only gives no such copy)
+                    let copy = || -> std::io::Result<()> {
+                        to.parent().map_or(Ok(()), std::fs::create_dir_all)?;
+                        let from = &mut std::fs::File::open(&f.from)?;
+                        std::io::copy(from, &mut std::fs::File::create(&to)?).map(drop)
+                    };
+                    copy().map_err(|e| format!("{}: {}", to.display(), bicraft_env::files::explain(&e)))?;
                 }
             }
         }
         for (rel, text) in &whole {
-            write_file(&renamed(rel), text.as_bytes())?;
+            texts_of.write(renamed(dir, rel), text.as_bytes().to_vec());
         }
+        texts_of.apply_new().map_err(|e| e.to_string())?;
         if let Some(bytes) = &cache {
-            let project = bicraft_pbip::locate(out).map_err(|e| e.to_string())?;
+            let project =
+                bicraft_pbip::locate(&dir.join(format!("{name}.pbip"))).map_err(|e| e.to_string())?;
             bicraft_pbip::write_cache_abf(&project, bytes)
                 .map_err(|e| format!("the copy's .pbi/cache.abf cannot be written: {e}"))?;
         }
         Ok(())
     };
-    if let Err(e) = fill() {
-        for w in &written {
-            let _ = if w.is_dir() {
-                std::fs::remove_dir_all(w)
-            } else {
-                std::fs::remove_file(w)
-            };
-        }
-        return Err(format!("the copy could not be written (nothing was kept): {e}"));
-    }
+    // (all of the copy or none: a process stopped on the way leaves nothing of it)
+    bicraft_pbip::copy_whole(&dir, &name, fill)
+        .map_err(|e| format!("the copy could not be written (nothing was kept): {e}"))?;
     Ok(written)
 }
 

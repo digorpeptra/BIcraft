@@ -58,8 +58,8 @@ pub const ORDINARY: [(&str, &[(&str, char)]); 35] = [
     ),
 ];
 
-/// BIcraft's own seventeen, as [`ORDINARY`].
-pub const OWN: [(&str, &[(&str, char)]); 17] = [
+/// BIcraft's own nineteen, as [`ORDINARY`].
+pub const OWN: [(&str, &[(&str, char)]); 19] = [
     (
         "org",
         &[("id", 'c'), ("parent", '-'), ("label", 'c'), ("value", 'n')],
@@ -78,6 +78,8 @@ pub const OWN: [(&str, &[(&str, char)]); 17] = [
     ("card", &[("category", 'c'), ("values", 'n')]),
     ("slicer", &[("field", 'c')]),
     ("matrix", &[("Rows", 'c'), ("Values", 'n')]),
+    ("map", &[("location", 'p'), ("value", 'n')]),
+    ("ring", &[("category", 'c'), ("value", 'n')]),
     ("histogram", &[("values", 'n')]),
     ("bullet", &[("category", 'c'), ("value", 'n')]),
     ("dumbbell", &[("category", 'c'), ("start", 'n'), ("end", 'n')]),

@@ -38,6 +38,8 @@ pub(crate) struct Entry {
     pub table: String,
     pub key: u64,
     pub sources: Vec<(SourceKind, PathBuf)>,
+    /// What the refresh that read them said of its values ([`remarks`]): true of them as long as they stay.
+    pub said: Vec<String>,
 }
 
 /// What a partition's rows depend on besides its sources' stamps: its M text, the queries and
@@ -138,6 +140,7 @@ impl Entry {
             table: table.to_string(),
             key: key(definition, options, &stamps),
             sources: read.into_iter().map(|(k, p, _)| (k, p)).collect(),
+            said: remarks(table, trace).collect(),
         })
     }
 
@@ -161,7 +164,10 @@ impl Entry {
             .iter()
             .map(|(k, p)| json!([k.name(), p.to_string_lossy()]))
             .collect();
-        let v = json!({"table": self.table, "key": format!("{:016x}", self.key), "sources": sources});
+        let mut v = json!({"table": self.table, "key": format!("{:016x}", self.key), "sources": sources});
+        if let Some(o) = v.as_object_mut().filter(|_| !self.said.is_empty()) {
+            o.insert("said".into(), json!(self.said));
+        }
         (NOTE.to_string(), v.to_string())
     }
 
@@ -178,7 +184,14 @@ impl Entry {
             let kind = SourceKind::from_name(s.get(0)?.as_str()?)?;
             sources.push((kind, PathBuf::from(s.get(1)?.as_str()?)));
         }
-        Some(Self { table, key, sources })
+        let said = v.get("said").and_then(Value::as_array).into_iter().flatten();
+        let said = said.filter_map(|s| s.as_str().map(str::to_string)).collect();
+        Some(Self {
+            table,
+            key,
+            sources,
+            said,
+        })
     }
 }
 

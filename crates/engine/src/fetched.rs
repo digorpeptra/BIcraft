@@ -140,12 +140,7 @@ impl Fetched {
                 .iter()
                 .find(named)
                 .or_else(|| held.iter().find(|h| same(&h.of, t)))?;
-            // (what the rows depend on has the name the table had)
-            let then = Table {
-                name: h.name.clone(),
-                ..t.clone()
-            };
-            let (names, _) = crate::kept_rows::columns_of(&h.of, model, &then)?;
+            let (names, _) = crate::kept_rows::columns_of(&h.of, &h.name, model, t)?;
             let columns = names.into_iter().map(|(name, from)| {
                 let (_, c) = h.columns.iter().find(|(n, _)| *n == from)?;
                 Some((name, Arc::clone(c)))

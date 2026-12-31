@@ -28,7 +28,7 @@ as in [target-app-parity.md](docs/target-app-parity.md#top-20-missing-features-a
 | **Viewer** (2026-12-23) | BIcraft app (desktop and browser) **48 of 56**, weighted 94%; HTML viewer of `bicraft-cli view` 33 of 56, weighted 77%; `bicraft-cli render` 27 of 33, weighted 92% | measured: `cargo xtask parity` |
 | **Desktop UI controls covered** (2026-12-23) | **72%** of 1488 in-scope controls of Desktop 2.160 | measured: `cargo xtask parity` over the 2.160 inventory (controls counted in Desktop as a black box) |
 | Engine commands (2026-12-23) | **368**, each with its button | measured: `cargo xtask parity` counts `COMMANDS` in `crates/engine/src/commands.rs` |
-| Open gaps | <!-- OPEN-GAPS -->**410**: P0 0, P1 13, P2 139, P3 258<!-- /OPEN-GAPS --> | measured: rows of [docs/gaps.md](docs/gaps.md) by priority, written by `cargo xtask plan-check --write` |
+| Open gaps | <!-- OPEN-GAPS -->**448**: P0 0, P1 13, P2 141, P3 294<!-- /OPEN-GAPS --> | measured: rows of [docs/gaps.md](docs/gaps.md) by priority, written by `cargo xtask plan-check --write` |
 | Connectors that run | **82** of about 211 in Desktop 2.160's Get data | measured: the 2.160 inventory ([gaps.md](docs/gaps.md) G21) |
 | **Ready for real work, agent** (CLI, MCP) | **~80%** (was ~70% on 2026-11-18) | estimated: the written formula of [target-app-parity.md](docs/target-app-parity.md#readiness) on today's measured inputs |
 | **Ready for real work, person in the app** | **~75%** (was ~70% on 2026-11-18) | estimated: same section, discounted by the 2.160 inventory |
@@ -132,7 +132,7 @@ what BIcraft lacks against Power BI or has not verified). Each is described in
   in the file**, and an **export to slides** as pictures or as native PowerPoint and DeckCraft
   elements.
 - Earlier, numbered when they were gaps: a **live M preview** as the formula bar is edited
-  (G120, done 2026-12-31), **clearer M errors** (G124, mostly done: the editor's preview still shows
+  (G120, not started), **clearer M errors** (G124, mostly done: the editor's preview still shows
   an error value as null) and a **cache between refreshes** (G126, mostly done: the editor's
   preview and database sources still run every time).
 
@@ -154,7 +154,7 @@ Their item tables are in [docs/history/roadmap-done.md](docs/history/roadmap-don
 | M9 | Authoring parity for agent frameworks | ✅ | [details](docs/history/roadmap-done.md#m9-authoring-parity-for-agent-frameworks-) |
 | M10 | Languages and locales | ✅ | [details](docs/history/roadmap-done.md#m10-languages-and-locales-) |
 | M11 | One UI: every command has its button | ✅ | [details](docs/history/roadmap-done.md#m11-one-ui-every-command-has-its-button-) |
-| M12 | Community visuals: seventeen visuals of BIcraft's own | ✅ | [details](docs/history/roadmap-done.md#m12-community-visuals-) |
+| M12 | Community visuals: nineteen visuals of BIcraft's own | ✅ | [details](docs/history/roadmap-done.md#m12-community-visuals-) |
 
 ## Cross-cutting
 

@@ -297,6 +297,13 @@ impl Interp {
 
     /// `e` evaluated in full, then cut to its first `n` rows or items.
     fn whole(&mut self, e: &Expr, env: &super::Env, n: usize, shape: Shape) -> Res<(Value, bool)> {
+        // what large files make is not held to show its first rows
+        if shape == Shape::Table
+            && matches!(e, Expr::Call(..))
+            && let Some(first) = self.first_in_pieces(e, env, n, None)?
+        {
+            return Ok(first);
+        }
         let v = self.eval_whole(e, env)?;
         // the whole value of the binding being read for its first rows (`in_slot_carried`)
         if let Some((at, kept @ None)) = &mut self.whole_of
@@ -375,9 +382,9 @@ impl Interp {
                 return Ok((self.call(&f, vals)?, all));
             }
         }
-        // a CSV file's rows go through the steps before the sort region by region, into the
-        // heap, so a file larger than the byte cap still previews (G140)
-        if let Some((v, all)) = super::stream::first_rows(self, t, env, crit, n)? {
+        // the rows of large files go through the steps before the sort a piece at a time, the best kept, so a
+        // file larger than the byte cap still previews (G140, G1074)
+        if let Some((v, all)) = self.first_in_pieces(t, env, n, Some(crit))? {
             return Ok((v, all));
         }
         match self.eval(t, env)? {

@@ -1233,6 +1233,7 @@ pub(crate) fn refresh_project(
     for slot in slots {
         match slot {
             Slot::Reused(l, e) => {
+                unread.extend(e.said.iter().cloned());
                 entries.push(e);
                 loaded.push(*l);
             }

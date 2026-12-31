@@ -6,6 +6,16 @@
 
 /// English, as the engine writes it with its parameters by name, and French.
 pub(crate) const SAID: &[(&str, &str)] = &[
+    // Another program's changes that cannot come in beside the unsaved ones.
+    (
+        "both changed the same thing: {name}",
+        "les deux ont modifié la même chose : {name}",
+    ),
+    ("both changed the {name}", "les deux ont modifié : {name}"),
+    (
+        "together they would not hold: {name}",
+        "ensemble, elles ne tiendraient pas : {name}",
+    ),
     // Around another message.
     (
         "{why}; did you mean `{name}`?",
@@ -74,6 +84,19 @@ pub(crate) const SAID: &[(&str, &str)] = &[
     ),
     // The system's errors, as `bicraft_env::files` words them.
     ("no such file or folder", "ce fichier ou ce dossier n'existe pas"),
+    // The reports of a server (crates/mcp/src/http/reports.rs).
+    (
+        "no such report in this workspace",
+        "aucun rapport de ce nom dans cet espace de travail",
+    ),
+    (
+        "the file of this report cannot be read",
+        "le fichier de ce rapport ne peut pas être lu",
+    ),
+    (
+        "the reports of this workspace cannot be read",
+        "les rapports de cet espace de travail ne peuvent pas être lus",
+    ),
     ("it already exists", "il existe déjà"),
     ("it is a folder, not a file", "c'est un dossier, pas un fichier"),
     (

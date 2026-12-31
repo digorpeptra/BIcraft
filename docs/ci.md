@@ -166,6 +166,9 @@ GitHub's machines share the tests of each system out (`.github/workflows/tests.y
 
 - **Each part compiles its own crates** and those below them. One build archived for all would have every machine wait for the whole build
   first, which is the longer half on Windows and macOS. No part compiles the engine twice at once, which took more than 15 GB here.
+- **Quick** (2026-12-31): a pull request has the lint, wasm and Linux jobs only, 8 machines for 23 and about 20 minutes; so has a run started
+  by hand with `quick` (`gh workflow run ci.yml -f quick=true`). They are the same tests. Windows, macOS and the MSRV run for what becomes a version: the pull request of a
+  `publish/...` branch, a push to `main`, a run by hand without `quick`. A change that touches files, windows, installation or another matter of one system is run whole by a maintainer before it is merged.
 - **The same tests.** `cargo` turns on the features that the packages it builds ask for, so a part alone would compile its crates with fewer
   and lose the tests behind them unseen. The step asks `cargo tree` what the whole workspace turns on and names what is missing; it fails when it cannot.
   Tests of `xtask` hold the rest: no package in two parts, one part of everything else, all the slices, the workflow's list equal to `PARTS`.
@@ -406,6 +409,7 @@ cargo xtask heavy [--list | --filter-out]
 | `bicraft-engine-tests` | `merge::pairs` (random pairs of changes to one project, merged both ways round) | `BICRAFT_FUZZ_CASES=1200` (120) |
 | `bicraft-engine` | `rls_large_tests` (readers held to roles on three large models, against the same models without the hidden rows) | `BICRAFT_RLS_ROWS=30000000` (2100000) |
 | `bicraft-engine-tests` | `chains_tests::generated_files_survive_chains_of_conversions` (generated models and reports through every file kind and back, edited in between) | `BICRAFT_GENERATED_CASES=3000` (200) |
+| `bicraft-engine-tests` | `two_programs_tests::no_order_of_two_programs_and_git_loses_what_was_saved` (two programs and Git on one file, each program stopped at drawn steps of its saves) | `BICRAFT_FUZZ_CASES=1000` (40) |
 | `bicraft-engine` | `storage_tests::storage_engine_matches_the_reference_*`, `mem_tests::topn_over_a_grouping_*`, `export_data::tests::an_export_sorted_by_a_value_past_the_grouping_caps_writes_its_first_rows` | `BICRAFT_RANK_PRODUCTS=1000` (300), `BICRAFT_TOPN_ROWS=30000` (10000), `BICRAFT_EXPORT_ROWS=30000` (3000) |
 | `bicraft-engine-tests` | `schemas_tests` (every file the commands, the formatting catalogue and the templates write, against the published JSON schemas) | `BICRAFT_SCHEMA_RUN=all` (unset: a sample) |
 | `bicraft-engine` | `odd_calendars_tests` (every time function over six models, against rows made from the reference) | `BICRAFT_CALENDARS=all` (unset: one question of five, two of the five ways to answer) |

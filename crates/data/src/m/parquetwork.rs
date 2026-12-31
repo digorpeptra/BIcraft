@@ -148,6 +148,8 @@ pub(super) fn each<B: Send>(work: &Work<'_, B>, mut take: impl FnMut(Rows<B>) ->
     };
     let shared = &shared;
     std::thread::scope(|scope| {
+        // on every way out, `take` panicking too: the scope waits for the threads
+        let _ends = Ends(shared);
         let mut done = Ok(());
         for _ in 0..work.threads.max(1) {
             let thread = std::thread::Builder::new().name("bicraft-parquet".into());
@@ -170,13 +172,21 @@ pub(super) fn each<B: Send>(work: &Work<'_, B>, mut take: impl FnMut(Rows<B>) ->
         if done.is_ok() {
             done = shared.hand_over(&mut take);
         }
-        let mut state = shared.lock();
+        done
+    })
+}
+
+/// Tells the threads that there is no work any more once dropped.
+struct Ends<'s, 'a, B: Send>(&'s Shared<'a, B>);
+
+impl<B: Send> Drop for Ends<'_, '_, B> {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
         state.over = true;
         state.tasks.clear();
         drop(state);
-        shared.tasks.notify_all();
-        done
-    })
+        self.0.tasks.notify_all();
+    }
 }
 
 impl<B> Group<B> {

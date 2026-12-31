@@ -149,11 +149,13 @@ fn read_report(s: &Session, path: &Path) -> Result<Report, String> {
             crate::turn::read_package(&package).map_err(|e| e.to_string())
         }
         _ if ext.as_deref() == Some("pbip") || path.is_dir() => {
-            let project = bicraft_pbip::locate(path).map_err(|e| e.to_string())?;
+            let reading = bicraft_pbip::locate_to_read(path).map_err(|e| e.to_string())?;
+            let reading = reading.telling();
+            let project = &reading.project;
             if let Some(c) = s.server_config() {
-                c.check_project(&project)?;
+                c.check_project(project)?;
             }
-            crate::turn::read_project(&project).map_err(|e| e.to_string())
+            crate::turn::read_project(project).map_err(|e| e.to_string())
         }
         _ => Err(format!(
             "{}: a cross-report target is a .pbix, a .pbip or a project folder",

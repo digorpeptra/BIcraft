@@ -122,6 +122,9 @@ impl Merged {
 /// Whether an item one side deleted stays all the same: its list (`pageOrder`) and its name.
 pub type Keep<'r> = &'r dyn Fn(&str, &str) -> bool;
 
+/// Whose value a conflict takes: theirs' (`true`), ours', or none is chosen and it stays a conflict.
+pub type Choose<'r> = &'r dyn Fn(&Conflict) -> Option<bool>;
+
 /// Merges `ours` and `theirs`, two versions of one JSON file derived from `base` (empty: the file
 /// was added on both sides).
 pub fn merge_json(base: &str, ours: &str, theirs: &str) -> Result<Merged, String> {
@@ -140,10 +143,11 @@ pub fn merge_json_keeping(base: &str, ours: &str, theirs: &str, keep: Keep<'_>) 
 
 /// [`merge_json`] of a running session's model or report, in the JSON of `bicraft-model` and
 /// `bicraft-report`: objects are followed by their `lineage_tag`, and the order of every list counts
-/// (a page moved, a column moved).
-pub fn merge_live(base: &str, ours: &str, theirs: &str) -> Result<Merged, String> {
+/// (a page moved, a column moved). `choose` settles what both sides changed.
+pub fn merge_live(base: &str, ours: &str, theirs: &str, choose: Choose<'_>) -> Result<Merged, String> {
     let rules = Rules {
         live: true,
+        choose: Some(choose),
         ..Rules::default()
     };
     merge_root("", base, ours, theirs, rules)
@@ -177,6 +181,7 @@ struct Rules<'r> {
     keep: Option<Keep<'r>>,
     /// A session's own JSON ([`merge_live`]).
     live: bool,
+    choose: Option<Choose<'r>>,
 }
 
 fn merge_root(
@@ -184,7 +189,7 @@ fn merge_root(
     base: &str,
     ours: &str,
     theirs: &str,
-    Rules { keep, live }: Rules<'_>,
+    Rules { keep, live, choose }: Rules<'_>,
 ) -> Result<Merged, String> {
     if [base, ours, theirs].iter().any(|t| t.len() > MAX_BYTES) {
         return Err(format!("a version is larger than {MAX_BYTES} bytes"));
@@ -208,6 +213,7 @@ fn merge_root(
         taken: false,
         keep,
         live,
+        choose,
     };
     let at = At {
         path: "",
@@ -244,6 +250,7 @@ struct Merge<'r> {
     keep: Option<Keep<'r>>,
     /// [`Rules::live`].
     live: bool,
+    choose: Option<Choose<'r>>,
 }
 
 /// Where a value is.
@@ -392,17 +399,29 @@ impl<'r> Merge<'r> {
             self.taken |= theirs;
             return if theirs { t } else { o }.map(Out::Is);
         }
-        self.conflicts.push(Conflict {
+        let conflict = Conflict {
             path: at.path.to_string(),
             property: at.prop.to_string(),
             base: shown(b),
             ours: shown(o),
             theirs: shown(t),
-        });
-        Some(Out::Conflict {
-            ours: boxed(o),
-            theirs: boxed(t),
-        })
+        };
+        self.conflict(conflict, boxed(o), boxed(t))
+    }
+
+    /// Two values of one thing: the one that is chosen (`None`: the thing goes), else both.
+    fn conflict<'a>(
+        &mut self,
+        conflict: Conflict,
+        ours: Option<Box<Out<'a>>>,
+        theirs: Option<Box<Out<'a>>>,
+    ) -> Option<Out<'a>> {
+        if let Some(take) = self.choose.and_then(|choose| choose(&conflict)) {
+            self.taken |= take;
+            return if take { theirs } else { ours }.map(|v| *v);
+        }
+        self.conflicts.push(conflict);
+        Some(Out::Conflict { ours, theirs })
     }
 
     /// The merge of two values that hold others; `None`: they are compared whole.
@@ -593,7 +612,7 @@ impl<'r> Merge<'r> {
                     self.taken = true;
                     None
                 }
-                (Some(_), None) => Some(self.deleted(&here, id, bv, Some(ov), None)),
+                (Some(_), None) => self.deleted(&here, id, bv, Some(ov), None),
                 (bv, Some(tv)) => {
                     let at = At {
                         path: &item_path(&here, id),
@@ -623,7 +642,10 @@ impl<'r> Merge<'r> {
                     Out::Is(tv)
                 }
                 Some(bv) if !changed(at.prop, bv, tv) => continue,
-                Some(bv) => self.deleted(&here, id, Some(bv), None, Some(tv)),
+                Some(bv) => match self.deleted(&here, id, Some(bv), None, Some(tv)) {
+                    Some(item) => item,
+                    None => continue,
+                },
             };
             merged.insert(number(ti), item);
         }
@@ -689,17 +711,15 @@ impl<'r> Merge<'r> {
         } else {
             (here, "order".to_string())
         };
-        self.conflicts.push(Conflict {
+        let conflict = Conflict {
             path,
             property,
             base: names(&base_order),
             ours: names(&ours_order),
             theirs: names(&theirs_order),
-        });
-        Some(Out::Conflict {
-            ours: Some(Box::new(ours)),
-            theirs: Some(Box::new(Out::Array(list(theirs_way)))),
-        })
+        };
+        let theirs = Out::Array(list(theirs_way));
+        self.conflict(conflict, Some(Box::new(ours)), Some(Box::new(theirs)))
     }
 
     fn by_index<'a>(
@@ -728,18 +748,22 @@ impl<'r> Merge<'r> {
     }
 
     /// An item one side deleted and the other changed.
-    fn deleted<'a>(&mut self, path: &str, id: &str, b: Node<'a>, o: Node<'a>, t: Node<'a>) -> Out<'a> {
-        self.conflicts.push(Conflict {
+    fn deleted<'a>(
+        &mut self,
+        path: &str,
+        id: &str,
+        b: Node<'a>,
+        o: Node<'a>,
+        t: Node<'a>,
+    ) -> Option<Out<'a>> {
+        let conflict = Conflict {
             path: item_path(path, id),
             property: "object".to_string(),
             base: shown(b),
             ours: shown(o),
             theirs: shown(t),
-        });
-        Out::Conflict {
-            ours: boxed(o),
-            theirs: boxed(t),
-        }
+        };
+        self.conflict(conflict, boxed(o), boxed(t))
     }
 }
 

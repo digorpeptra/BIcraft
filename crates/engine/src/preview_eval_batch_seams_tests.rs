@@ -100,7 +100,7 @@ fn within_seconds(s: &mut crate::Session, q: &str) -> Answer {
 }
 
 /// The cuts that make the answers differ: every other one real, they still do.
-fn fewest(cuts: &Cuts, differs: impl Fn(&Arc<Cuts>) -> bool) -> Vec<(String, usize)> {
+pub(super) fn fewest(cuts: &Cuts, differs: impl Fn(&Arc<Cuts>) -> bool) -> Vec<(String, usize)> {
     let mut left = cuts.clone();
     let names: Vec<&str> = seams::met().into_keys().collect();
     let mut size = names.len().div_ceil(2);

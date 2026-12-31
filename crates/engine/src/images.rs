@@ -136,6 +136,8 @@ struct BicraftVisual {
     embedded: bool,
     /// The report holds a version that drew the earlier look (`builtin_visuals::draws_earlier`).
     earlier: bool,
+    /// Its version, embedded or not, draws a visual identity (`builtin_visuals::draws_identity`).
+    identity: bool,
     icon: Option<Arc<ImageInfo>>,
 }
 
@@ -343,6 +345,22 @@ pub(crate) fn visual_fields(
             .any(|b| b.earlier && b.guid.eq_ignore_ascii_case(ty))
     {
         o.insert("earlier_look".into(), json!(true));
+    }
+    // the visual identity it is drawn in (docs/formats/visual-identity.md), by a version that has it
+    let without = |ty: &str| {
+        images.is_some_and(|i| {
+            i.bicraft
+                .iter()
+                .any(|b| !b.identity && b.guid.eq_ignore_ascii_case(ty))
+        })
+    };
+    if let Some(id) = v
+        .visual_type
+        .as_deref()
+        .filter(|t| own_visual && !without(t))
+        .and_then(|_| crate::identity::of_visual(own, theme))
+    {
+        o.insert("identity".into(), id);
     }
     // a custom visual: drawn as a labelled placeholder with its own icon and name
     if let (Some(ty), Some(i)) = (v.visual_type.as_deref(), images)
@@ -709,6 +727,7 @@ fn collect(r: &Report, theme: Option<&Theme>) -> ReportImages {
             version: b.version,
             embedded,
             earlier: embedded && crate::builtin_visuals::draws_earlier(r, b),
+            identity: !embedded || crate::builtin_visuals::draws_identity(r, b),
             icon,
         });
     }

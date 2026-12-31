@@ -31,7 +31,8 @@
 //! Before that, a visual that needs only grouped sums, counts, minimums, maximums, distinct counts
 //! and averages of one DirectQuery table, grouped by its own columns, gets them from the source
 //! as a `GROUP BY` query (`preview_dq_agg.rs`); the entry's `path` says which ran (`aggregate`
-//! or `rows`).
+//! or `rows`). The rows of a large table that are mostly alike in the columns a visual reads are asked for once each, with
+//! their number (`counted`, `preview_dq_counted.rs`).
 
 #[path = "preview_dq_agg.rs"]
 mod agg;
@@ -41,6 +42,8 @@ pub(in crate::preview) use agg::others::{distinct_keys, unmatched};
 pub(in crate::preview) use agg::valued_by_rows;
 #[path = "preview_dq_codes.rs"]
 pub(super) mod codes;
+#[path = "preview_dq_counted.rs"]
+mod counted;
 #[path = "preview_dq_runs.rs"]
 mod runs;
 
@@ -85,7 +88,8 @@ pub(super) struct Meta {
     pub rows: usize,
     pub millis: u64,
     pub filters: Vec<String>,
-    /// `rows` (the table's rows) or `aggregate` (one row per group, `preview_dq_agg.rs`).
+    /// `rows` (the table's rows), `counted` (its different rows and how many times it holds each,
+    /// `preview_dq_counted.rs`) or `aggregate` (one row per group, `preview_dq_agg.rs`).
     pub path: &'static str,
     /// When the source answered, in milliseconds since 1970.
     pub read_at: u64,
@@ -100,8 +104,9 @@ pub(super) struct Cache {
     entries: HashMap<Key, (u64, usize, Arc<Fetched>)>,
     /// Column types of each table's query, by the same key (no filters).
     schemas: HashMap<Key, Arc<HashMap<String, Src>>>,
-    /// The last whole-table read of each table (lower-cased name), for the visuals' notes.
-    last: HashMap<String, Arc<Meta>>,
+    /// The last whole-table read of each table (lower-cased name, [`literal_key`]: the same under roles is
+    /// another), for the visuals' notes.
+    last: HashMap<(String, u64), Arc<Meta>>,
     /// Whether the source runs each grouped query whole (`preview_dq_agg.rs`), by the same key.
     folds: HashMap<Key, bool>,
     /// The distinct values of a text column as the source holds them (`None`: not asked of the
@@ -170,7 +175,7 @@ impl Cache {
 
     /// Keeps `f` unless it alone is over the cap; the oldest entries go first.
     fn put(&mut self, key: Key, f: Arc<Fetched>) {
-        let cells = f.data.rows.saturating_mul(f.data.columns.len().max(1));
+        let cells = counted::cells(&f);
         if cells > MAX_CACHED_CELLS {
             return;
         }
@@ -216,17 +221,29 @@ fn learn<T>(s: &Session, put: impl FnOnce(&mut Cache) -> T) {
 pub(super) struct Pushed {
     pub column: String,
     pub m: String,
+    /// A condition of the roles held ([`under_roles`]), whose rows are filtered again whatever comes.
+    pub roles: bool,
 }
 
+/// The step that keeps the rows the conditions of roles do: the source may then send more texts than they
+/// name ([`bicraft_data::SourceOptions::wider_text`]).
+const ROLES_STEP: &str = "bicraft_dq_roles";
+
+/// The step of a table's own query that holds the rows roles keep and no other ([`only`]).
+const ROLE_ROWS: &str = "bicraft_role_rows";
+
 /// An M text literal (quotes doubled, `#(` and control characters escaped).
-fn m_text(s: &str) -> String {
+pub(super) fn m_text(s: &str) -> String {
     bicraft_data::m::transform::text(s)
 }
 
 /// The source column of each data column of `columns` (calculated columns are computed here).
 fn source_columns(columns: &[bicraft_model::Column]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for c in columns.iter().filter(|c| c.expression.is_none()) {
+    for c in columns
+        .iter()
+        .filter(|c| c.expression.is_none() && !c.is_row_number())
+    {
         let name = c.source_column.clone().unwrap_or_else(|| c.name.clone());
         if !out.contains(&name) {
             out.push(name);
@@ -250,11 +267,16 @@ fn wrap(expr: &str, columns: Option<&[String]>, filters: &[Pushed], group: Optio
     }
     if !filters.is_empty() {
         let conds: Vec<&str> = filters.iter().map(|f| f.m.as_str()).collect();
+        let step = if filters.iter().any(|f| f.roles) {
+            ROLES_STEP
+        } else {
+            "bicraft_dq_rows"
+        };
         out.push_str(&format!(
-            "    bicraft_dq_rows = Table.SelectRows({last}, each {}),\n",
+            "    {step} = Table.SelectRows({last}, each {}),\n",
             conds.join(" and ")
         ));
-        last = "bicraft_dq_rows";
+        last = step;
     }
     if let Some(g) = group {
         out.push_str(&format!("    bicraft_dq_group = Table.Group({last}, {g}),\n"));
@@ -309,10 +331,22 @@ pub(super) fn table(
         let mut c = cache(s);
         if let Some(f) = c.get(&key) {
             if filters.is_empty() && whole {
-                c.last.insert(key.0.clone(), Arc::clone(&f.meta));
+                c.last
+                    .insert((key.0.clone(), literal_key(t)), Arc::clone(&f.meta));
             }
             return Ok(f);
         }
+    }
+    // the different rows and their number, where they are far fewer
+    let way = match whole {
+        true => counted::Way::Rows(false),
+        false => counted::way(s, model, t, filters, &read),
+    };
+    let counted = || counted::read(s, model, t, filters, &read);
+    if let Some(f) = matches!(way, counted::Way::Counted).then(counted).flatten() {
+        let f = Arc::new(f);
+        cache(s).put(key, Arc::clone(&f));
+        return Ok(f);
     }
     let shape = Shape::rows(&read);
     let r = match run(s, model, t, expr, &text, filters, &shape) {
@@ -326,6 +360,7 @@ pub(super) fn table(
             filters,
             &shape,
         ),
+        Err(e) if matches!(way, counted::Way::Rows(true)) && counted::too_many(&e) => counted().ok_or(e),
         r => r,
     };
     let f = Arc::new(r.map_err(|e| match e {
@@ -333,10 +368,78 @@ pub(super) fn table(
     })?);
     let mut c = cache(s);
     if filters.is_empty() && whole {
-        c.last.insert(key.0.clone(), Arc::clone(&f.meta));
+        c.last
+            .insert((key.0.clone(), literal_key(t)), Arc::clone(&f.meta));
     }
     c.put(key, Arc::clone(&f));
     Ok(f)
+}
+
+/// Most statements that do not depend on each other sent at once for one visual.
+const MOST_TOGETHER: usize = 4;
+
+/// How many connections to a source the statements of a visual may take at once: [`MOST_TOGETHER`], or fewer where the model says so
+/// (`dataSourceDefaultMaxConnections`, `maxParallelismPerQuery`: the options of the published models; docs/formats/model-objects.md).
+fn connections(model: &SemanticModel) -> usize {
+    let set = |name: &str| {
+        let n = model.extra.get(name).and_then(Value::as_u64)?;
+        usize::try_from(n).ok().filter(|n| *n > 0)
+    };
+    ["dataSourceDefaultMaxConnections", "maxParallelismPerQuery"]
+        .into_iter()
+        .filter_map(set)
+        .fold(MOST_TOGETHER, usize::min)
+}
+
+/// `ask` of each of `items`, statements that do not depend on each other, a few at once ([`connections`]); in their order. One that
+/// panics has asked nothing.
+fn together<T: Sync, R: Send>(
+    model: &SemanticModel,
+    items: &[T],
+    ask: impl Fn(&T) -> Option<R> + Sync,
+) -> Vec<Option<R>> {
+    let hands = connections(model).min(items.len());
+    if hands < 2 {
+        return items.iter().map(ask).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let told: Vec<std::sync::Mutex<Option<R>>> = items.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    let work = || {
+        while let Some((item, slot)) = {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            items.get(i).zip(told.get(i))
+        } {
+            let r = ask(item);
+            *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = r;
+        }
+    };
+    let call = crate::call_scope::here();
+    let ends = bicraft_env::deadline::here();
+    std::thread::scope(|scope| {
+        let mut helpers = Vec::new();
+        for _ in 1..hands {
+            let help = || {
+                let _call = crate::call_scope::within(&call);
+                let _ends = bicraft_env::deadline::enter(ends.clone());
+                work();
+            };
+            // (where no thread can be had, this one does it all)
+            match std::thread::Builder::new().spawn_scoped(scope, help) {
+                Ok(h) => helpers.push(h),
+                Err(_) => break,
+            }
+        }
+        work();
+        for h in helpers {
+            let _ = h.join();
+        }
+    });
+    told.into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        })
+        .collect()
 }
 
 /// `ask`, which asks a source; a failure of the network is noted: the source is asked again after a while
@@ -344,6 +447,9 @@ pub(super) fn table(
 fn asking<T>(s: &Session, ask: impl FnOnce() -> T) -> T {
     use bicraft_data::connect::{ConnectErrorKind, take_failure};
     let _ = take_failure();
+    // (a statement nobody waits for any more is stopped at the source)
+    let _ends =
+        (!bicraft_env::deadline::is_placed()).then(|| bicraft_env::deadline::stop_with(s.cancel_flags()));
     let told = ask();
     if take_failure() == Some(ConnectErrorKind::Network) && !s.is_cancelled() {
         cache(s).failed = Some(Instant::now());
@@ -370,8 +476,11 @@ fn options(
         .into_iter()
         .map(str::to_string)
         .collect();
-    let (connectors, _) = crate::refresh::connectors(s, &families, false)
-        .map_err(|e| Miss::Error(format!("table '{}' (DirectQuery): {e}", t.name)))?;
+    let (connectors, _) = {
+        let _live = crate::call_scope::live_table();
+        crate::refresh::connectors(s, &families, false)
+            .map_err(|e| Miss::Error(format!("table '{}' (DirectQuery): {e}", t.name)))?
+    };
     let limits = bicraft_data::Limits {
         max_rows: s.direct_query.max_rows(),
         max_millis: MAX_MILLIS,
@@ -386,8 +495,10 @@ fn options(
         limits,
     );
     opts.connectors = connectors;
+    opts.cancel = Some(bicraft_data::m::Cancel::new(s.cancel_flags()));
     // the rows' text is stored as the model stores it (`run`) and the filters applied again
     opts.stored_text = true;
+    opts.wider_text = text.contains(ROLES_STEP);
     let (clock, _) = crate::refresh::now();
     crate::clock::set_on(&mut opts, clock, None);
     Ok(opts)
@@ -397,9 +508,10 @@ fn miss_of(t: &Table, e: &bicraft_data::Error, cap: usize, root: Option<&std::pa
     let text = crate::datasrc::describe(e, root);
     match e {
         bicraft_data::Error::LimitExceeded(m) if m.contains("rows") => Miss::Error(format!(
-            "too many rows for DirectQuery evaluation: table '{}' gets more than {cap} rows from \
-             its source (view.set_direct_query max_rows raises the cap; BIcraft does not send \
-             aggregations to the source yet)",
+            "{}: table '{}' gets more than {cap} rows from its source, which this question needs one by \
+             one (view.set_direct_query max_rows raises the cap; a filter, or a measure the source can \
+             group, needs fewer)",
+            counted::TOO_MANY,
             t.name
         )),
         bicraft_data::Error::UnsupportedSource(_) | bicraft_data::Error::ExternalSource(_) => {
@@ -506,6 +618,13 @@ fn run(
     };
     let data =
         bicraft_data::conform_chunk(data, shape.fetched).map_err(|e| Run::Miss(miss_of(t, &e, cap, root)))?;
+    // (under roles, nothing of an answer is to depend on what else the source holds)
+    let kept_by_roles = text.contains(ROLE_ROWS);
+    let sorted = text.contains(agg::having::SORTED);
+    let data = match kept_by_roles && !sorted && shape.path != "rows" {
+        true => codes::in_order(data).map_err(|e| Run::Miss(miss_of(t, &e, cap, root)))?,
+        false => data,
+    };
     let rows = data.row_count();
     let mut columns = HashMap::new();
     for c in data.into_columns() {
@@ -522,7 +641,11 @@ fn run(
             }
             crate::datasrc::stored_values(model, true, &values)
         };
+        let whoever_sent = kept_by_roles || text.contains(ROLES_STEP);
         let col = match c.values {
+            Values::Coded(coded) if whoever_sent => {
+                ColData::from_coded(&coded, |values| codes::whatever_came_first(values, stored))
+            }
             Values::Coded(coded) => ColData::from_coded(&coded, stored),
             other => ColData::from_stored(stored(other.into_cells())),
         }
@@ -549,13 +672,13 @@ fn run(
 
 /// A column `t`'s query returns: its type, and whether it holds dates (no time of day).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Src {
-    ty: DataType,
-    date: bool,
+pub(super) struct Src {
+    pub ty: DataType,
+    pub date: bool,
 }
 
 /// The columns `t`'s query returns (a query for no rows, `Table.FirstN(…, 0)`).
-fn schema(s: &Session, model: &SemanticModel, t: &Table) -> Option<Arc<HashMap<String, Src>>> {
+pub(super) fn schema(s: &Session, model: &SemanticModel, t: &Table) -> Option<Arc<HashMap<String, Src>>> {
     let expr = crate::direct_query::source_query(t)?;
     let expr = expr.as_str();
     let text = format!("Table.FirstN(\n{expr}\n, 0)");
@@ -628,6 +751,12 @@ const WIDENING_PREFIXES: &[&str] = &[
     "STARTOF",
     "ENDOF",
 ];
+
+/// Whether the function `up` is one of time intelligence, which moves the filters of the dates.
+pub(super) fn moves_time(up: &str) -> bool {
+    WIDENING_PREFIXES.iter().any(|p| up.starts_with(p))
+        || matches!(up, "DATEADD" | "SAMEPERIODLASTYEAR" | "PARALLELPERIOD")
+}
 
 /// Whether DAX text `e` calls a widening function (any identifier followed by `(`).
 fn widens(e: &str) -> bool {
@@ -774,6 +903,7 @@ fn condition(column: &str, ty: DataType, src: Option<Src>, op: CmpOp, value: &Va
     Some(Pushed {
         column: column.to_string(),
         m: format!("{field} {sym} {lit}"),
+        roles: false,
     })
 }
 
@@ -797,6 +927,7 @@ fn listed(column: &str, ty: DataType, src: Option<Src>, values: &[&Val]) -> Opti
     Some(Pushed {
         column: column.to_string(),
         m: format!("List.Contains({{{}}}, [#{}])", lits.join(", "), m_text(column)),
+        roles: false,
     })
 }
 
@@ -831,7 +962,7 @@ fn single_column(c: &Cond) -> Option<(&str, &str)> {
 /// The distinct values of the text column `column` (source name) of `t` as its source holds
 /// them, from a grouping the source runs whole (`SELECT column … GROUP BY column`); `None` when
 /// it would not, or holds more than [`MAX_DISTINCT_TEXTS`].
-fn texts(s: &Session, model: &SemanticModel, t: &Table, column: &str) -> Option<Arc<Vec<String>>> {
+pub(super) fn texts(s: &Session, model: &SemanticModel, t: &Table, column: &str) -> Option<Arc<Vec<String>>> {
     let expr = crate::direct_query::source_query(t)?;
     let expr = expr.as_str();
     let cols = [column.to_string()];
@@ -951,6 +1082,7 @@ fn text_condition(
     Some(Pushed {
         column: source.to_string(),
         m,
+        roles: false,
     })
 }
 
@@ -1051,6 +1183,189 @@ fn taken(s: &Session, model: &SemanticModel, t: &Table, mut conds: Vec<Pushed>) 
         }
     }
     conds
+}
+
+/// Those of `conds`, conditions of roles in M, that the source of `t` takes together; `refused`: each of
+/// the others.
+pub(super) fn those_taken(
+    s: &Session,
+    model: &SemanticModel,
+    t: &Table,
+    mut conds: Vec<String>,
+    refused: &mut dyn FnMut(&str),
+) -> Vec<String> {
+    let expr = crate::direct_query::source_query(t).unwrap_or_default();
+    let whole = |c: &[String]| runs_whole(s, model, t, &wrap(expr.as_str(), None, &of_roles(c), None));
+    if conds.is_empty() || whole(&conds) {
+        return conds;
+    }
+    conds.retain(|c| {
+        let taken = whole(std::slice::from_ref(c));
+        if !taken {
+            refused(c);
+        }
+        taken
+    });
+    if !whole(&conds) {
+        conds.clear();
+    }
+    conds
+}
+
+/// Whether the source of `t` takes the condition `cond` as it is, keeping the rows it holds for and no other.
+pub(super) fn takes_exactly(s: &Session, model: &SemanticModel, t: &Table, cond: &str) -> bool {
+    let expr = crate::direct_query::source_query(t).unwrap_or_default();
+    let mut conds = of_roles(&[cond.to_string()]);
+    for c in &mut conds {
+        c.roles = false;
+    }
+    runs_whole(s, model, t, &wrap(expr.as_str(), None, &conds, None))
+}
+
+/// The distinct values of the column `column` of `t`, a blank among them, grouped by its source.
+pub(super) fn keys_of(
+    s: &Session,
+    model: &SemanticModel,
+    t: &Table,
+    column: &str,
+) -> Option<Arc<Vec<CellValue>>> {
+    let c = t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column))?;
+    agg::others::keys(s, model, t, c)
+}
+
+/// Whether relationship `r` gives its one side a blank row; `None` when the sources do not tell.
+pub(super) fn gives_blank(
+    s: &Session,
+    model: &SemanticModel,
+    r: &bicraft_model::Relationship,
+) -> Option<bool> {
+    agg::others::gives_blank(s, model, r, 0)
+}
+
+/// Whether the network failed a source that was asked, and nothing was asked again since.
+pub(super) fn failed(s: &Session) -> bool {
+    cache(s).failed.is_some()
+}
+
+/// How many values the column `key` of `t` has when its source holds each once ([`agg::held_once`]).
+pub(super) fn held_once(
+    s: &Session,
+    model: &SemanticModel,
+    t: &Table,
+    key: &bicraft_model::Column,
+) -> Option<usize> {
+    agg::held_once(s, model, t, key)
+}
+
+/// `t` as if its source held only the rows that meet `cond`.
+pub(super) fn only(t: &Table, cond: &str) -> Option<Table> {
+    let expr = crate::direct_query::source_query(t)?;
+    let mut p = t.partitions.first()?.clone();
+    p.expression = Some(format!(
+        "let\n    bicraft_role_source =\n{expr}\n,\n    {ROLE_ROWS} = \
+         Table.SelectRows(bicraft_role_source, each {cond})\nin\n    {ROLE_ROWS}"
+    ));
+    let mut out = t.clone();
+    out.partitions = vec![p];
+    Some(out)
+}
+
+fn of_roles(conds: &[String]) -> Vec<Pushed> {
+    conds
+        .iter()
+        .map(|m| Pushed {
+            column: String::new(),
+            m: m.clone(),
+            roles: true,
+        })
+        .collect()
+}
+
+/// The rows of `t` that meet `conds`, what the roles held ask of a row, then rows that hold the values of
+/// its columns `keys` in the rows that do not, by themselves (`general::rls::source`); with how many are its
+/// own. `wanted`: its columns read (`None`: all). `None`: the source does not give those values alone.
+#[allow(clippy::type_complexity)]
+pub(super) fn under_roles(
+    s: &Session,
+    model: &SemanticModel,
+    t: &Table,
+    conds: &[String],
+    keys: &[bicraft_model::Column],
+    wanted: Option<&[String]>,
+) -> Result<Option<(Arc<LiteralTable>, usize, Arc<Meta>)>, Miss> {
+    let expr = crate::direct_query::source_query(t).unwrap_or_default();
+    let others = of_roles(&[format!("({}) <> true", conds.join(" and "))]);
+    let mut asked = Vec::with_capacity(keys.len());
+    for c in keys {
+        let source = c.source_column.clone().unwrap_or_else(|| c.name.clone());
+        let group = format!("{{{}}}, {{}}", m_text(&source));
+        // (the condition reads other columns than the one grouped)
+        let text = wrap(&expr, None, &others, Some(&group));
+        if !runs_whole(s, model, t, &text) {
+            return Ok(None);
+        }
+        asked.push((c, text));
+    }
+    let filters = of_roles(conds);
+    let f = table(s, model, t, &filters, wanted)?;
+    if asked.is_empty() {
+        return Ok(Some((Arc::clone(&f.data), f.data.rows, Arc::clone(&f.meta))));
+    }
+    let texts: Vec<&str> = f.meta.filters.iter().map(String::as_str).collect();
+    let names: Vec<&str> = keys.iter().map(|c| c.name.as_str()).collect();
+    let both = key_of(
+        s,
+        t,
+        &format!("{ROLES_STEP}: {texts:?} keys {names:?} of {wanted:?}"),
+    );
+    let known = cache(s).get(&both);
+    if let Some(k) = known {
+        return Ok(Some((Arc::clone(&k.data), f.data.rows, Arc::clone(&k.meta))));
+    }
+    let mut meta = Meta {
+        connectors: f.meta.connectors.clone(),
+        queries: f.meta.queries.clone(),
+        rows: f.meta.rows,
+        millis: f.meta.millis,
+        filters: f.meta.filters.clone(),
+        path: f.meta.path,
+        read_at: f.meta.read_at,
+    };
+    let mut held: HashMap<String, Vec<CellValue>> = HashMap::new();
+    for (c, text) in asked {
+        let one = std::slice::from_ref(c);
+        let got = match run(s, model, t, &expr, &text, &others, &Shape::rows(one)) {
+            Ok(got) => got,
+            Err(_) => return Ok(None),
+        };
+        let name = c.name.to_lowercase();
+        let Some(column) = got.data.columns.get(&name) else {
+            return Ok(None);
+        };
+        let cell = |i: usize| {
+            let code = column.codes.get(i).unwrap_or(0);
+            column.values.cell(code as usize).into_owned()
+        };
+        held.insert(name, (0..got.data.rows).map(cell).collect());
+        meta.queries.extend(got.meta.queries.iter().cloned());
+        meta.rows = meta.rows.saturating_add(got.meta.rows);
+        meta.millis = meta.millis.saturating_add(got.meta.millis);
+    }
+    let data = if held.values().all(Vec::is_empty) {
+        Arc::clone(&f.data)
+    } else {
+        match general::rls::source::with_keys(model, &f.data, &held) {
+            Some(d) => Arc::new(d),
+            None => return Ok(None),
+        }
+    };
+    let meta = Arc::new(meta);
+    let kept = Fetched {
+        data: Arc::clone(&data),
+        meta: Arc::clone(&meta),
+    };
+    cache(s).put(both, Arc::new(kept));
+    Ok(Some((data, f.data.rows, meta)))
 }
 
 /// The DirectQuery tables of `v`'s evaluation whose filters can go to the source, each with
@@ -1179,6 +1494,7 @@ pub(super) fn isolated(st: &State) -> State {
         defining: st.defining,
         memory: mem,
         dq_model: st.dq_model.clone(),
+        dq_seen: st.dq_seen.clone(),
         ..State::default()
     }
 }
@@ -1195,6 +1511,7 @@ pub(super) fn compute(
     applied: &Applied,
     limits: &PreviewLimits,
 ) -> Value {
+    let _question = crate::call_scope::part_of_question();
     let mut d = answered(s, st, v, applied, limits);
     if d.get("status").and_then(Value::as_str) == Some("ok") {
         let named = || format!("{} {:?}", serde_json::to_string(v).unwrap_or_default(), applied);
@@ -1263,7 +1580,7 @@ fn compute_under(
                 metas.entry(t).or_insert(m);
             }
             let used = bound(s, model, v, iso.dq_used.clone());
-            note(s, model, &mut d, &used, &metas);
+            note(s, model, &mut d, &used, &metas, None);
             rows_because(&mut d, why);
             return d;
         }
@@ -1272,7 +1589,7 @@ fn compute_under(
         let mut iso = isolated(st);
         let metas = send(s, model, &mut iso, &pushed);
         let mut d = compute_visual(s, &mut iso, v, applied, limits);
-        note(s, model, &mut d, &iso.dq_used, &metas);
+        note(s, model, &mut d, &iso.dq_used, &metas, None);
         rows_because(&mut d, why);
         return d;
     }
@@ -1292,7 +1609,10 @@ fn over_rows(s: &Session, st: &mut State, v: &Visual, applied: &Applied, limits:
     let mut d = compute_visual(s, st, v, applied, limits);
     let used = std::mem::replace(&mut st.dq_used, before);
     let used = bound(s, model, v, used);
-    note(s, model, &mut d, &used, &HashMap::new());
+    note(s, model, &mut d, &used, &HashMap::new(), st.security.as_deref());
+    if st.security.is_some() && crate::call_scope::served_now().is_none() {
+        rows_because(&mut d, super::rls::groups::why_rows(s));
+    }
     d
 }
 
@@ -1402,7 +1722,11 @@ fn wanted_columns(model: &SemanticModel, v: &Visual, applied: &Applied) -> HashM
             })
             .map(|h| h.to_string().to_lowercase())
             .collect();
-        let data: Vec<&bicraft_model::Column> = t.columns.iter().filter(|c| c.expression.is_none()).collect();
+        let data: Vec<&bicraft_model::Column> = t
+            .columns
+            .iter()
+            .filter(|c| c.expression.is_none() && !c.is_row_number())
+            .collect();
         let mut keep: BTreeSet<String> = BTreeSet::new();
         for c in &data {
             let lower = c.name.to_lowercase();
@@ -1452,7 +1776,7 @@ fn wanted_columns(model: &SemanticModel, v: &Visual, applied: &Applied) -> HashM
 
 /// The expressions of the measures whose lower-cased name `named` holds as a JSON string, and of
 /// the measures they reference (`[Name]`), read generously.
-fn reached_measures<'m>(model: &'m SemanticModel, named: &str) -> Vec<&'m str> {
+pub(super) fn reached_measures<'m>(model: &'m SemanticModel, named: &str) -> Vec<&'m str> {
     let all: Vec<(String, &str)> = model
         .tables
         .iter()
@@ -1488,13 +1812,15 @@ fn reached_measures<'m>(model: &'m SemanticModel, named: &str) -> Vec<&'m str> {
 
 /// The `direct_query` entry of a result that read DirectQuery tables (lower-cased `used`):
 /// which tables came from their source live, with the queries sent (`metas`: the filtered
-/// reads of this evaluation; else the table's last whole read).
+/// reads of this evaluation; else the table's last whole read); under `roles`, with the conditions they sent
+/// and what of their filters stayed here.
 pub(super) fn note(
     s: &Session,
     model: &SemanticModel,
     d: &mut Value,
     used: &BTreeSet<String>,
     metas: &HashMap<String, Arc<Meta>>,
+    roles: Option<&super::rls::Security>,
 ) {
     if used.is_empty() {
         return;
@@ -1507,7 +1833,7 @@ pub(super) fn note(
     let last = cache(s).last.clone();
     // a server's model roles: the read counts the rows they hide, its statements name what they may
     let told = crate::call_scope::served_now().is_none();
-    let mut aggregated = false;
+    let (mut aggregated, mut counted) = (false, false);
     let mut oldest = None;
     let tables: Vec<Value> = used
         .iter()
@@ -1515,9 +1841,13 @@ pub(super) fn note(
             let table = keyed_table(model, lower);
             let name = table.map_or(lower.as_str(), |t| t.name.as_str());
             let parts = table.map_or(0, |t| t.partitions.len());
-            match metas.get(lower).or_else(|| last.get(lower)).filter(|_| told) {
+            let under = roles.and_then(|r| r.told_of(lower));
+            let read = metas.get(lower).or_else(|| under.and_then(|u| u.read.as_ref()));
+            let whole = || last.get(&(lower.clone(), literal_key(table?)));
+            match read.or_else(whole).filter(|_| told) {
                 Some(m) => {
                     aggregated |= m.path == "aggregate";
+                    counted |= counted::is_counted(m);
                     let mut entry = json!({
                         "table": name,
                         "connectors": m.connectors,
@@ -1529,6 +1859,9 @@ pub(super) fn note(
                         "read_at": crate::vpax::iso_utc(m.read_at / 1_000),
                     });
                     oldest = Some(oldest.map_or(m.read_at, |o: u64| o.min(m.read_at)));
+                    if let Some(u) = under.filter(|u| !u.kept_here.is_empty()) {
+                        entry["role_filters_kept_here"] = json!(u.kept_here);
+                    }
                     // several partitions: combined by the source (one statement), or here
                     if parts > 1 {
                         entry["partitions"] = json!(parts);
@@ -1550,6 +1883,9 @@ pub(super) fn note(
     let note = if aggregated {
         "values queried from the source live (DirectQuery), not from stored data; the source \
          grouped and aggregated the rows (GROUP BY)"
+    } else if counted {
+        "values queried from the source live (DirectQuery), not from stored data; the source \
+         grouped the rows that are alike and counted them (GROUP BY)"
     } else {
         "values queried from the source live (DirectQuery), not from stored data"
     };

@@ -10,11 +10,23 @@ without being told, and nobody is asked for nothing.**
   they save. No program locks the file for the time it is open, so none stops another from saving.
 - **A save never goes over a change it has not seen.** `file.save`, and `model.refresh` of a PBIX, compare
   the file with what the session read or wrote last, and refuse ([recovery.md](recovery.md#saves-that-are-cut-short)).
+  What it wrote is noted from the files as they were before they took their place (`crates/env/src/placed.rs`), never from
+  what is there afterwards. The last look is taken once everything is on the disk, just before the renames, and each file
+  of a project once more before its own: one that changed meanwhile stays, and those already replaced are put back.
+- **The size and the time of a file are not trusted alone** where they say too little: a file written less than three
+  seconds before it was read (some disks count in steps of two seconds), one of a clock ahead, and any PBIX are
+  compared by what they hold too, a PBIX by the directory at its end.
+- **Programs that share no temporary folder** (two containers on one volume, two users) see on Linux and macOS that a save
+  is in progress by a lock on the file it writes (`<name>.bicraft-tmp`), or on `.bicraft-save.held` beside a project, there for the
+  time of the save, and wait for it.
 - **`file.take_changes` puts both together.** It reads the file as it is now, compares it by object (tables,
   measures, pages, visuals and their properties) with what the session read or saved last, and makes what
   changed in it part of the session. The unsaved edits stay, unsaved. Undo goes on taking back the session's
   own edits and leaves the other program's (`edit.undo {anyone: true}` takes those back too).
-- **It is refused, and nothing moves,** when both sides changed the same thing, when together they would not
+- **What both changed is chosen.** `file.take_changes {keep: "mine"}`, `"theirs"`, or `{keep: {"<place>": "mine"}}` for each
+  thing, by the place the refusal names it: the rest of the other program's changes comes in. The window asks with two
+  buttons, Keep mine and Take theirs.
+- **It is refused, and nothing moves,** when both sides changed the same thing and nobody chose, when together they would not
   hold (a measure edited here to use one removed there, a table named here like a query added there), or when the file does not read as it is now. The
   message names the thing. What is left is to save under another name, to write over the file
   (`file.save {overwrite: true}`), or to open it again without the edits.
@@ -23,7 +35,7 @@ without being told, and nobody is asked for nothing.**
   and says so.
 - **The window does it by itself.** The app watches its files (every 150 ms, once they have been still for
   300 ms), takes the changes in and says so in the status bar. It asks only when it was refused because both
-  changed the same thing: Save as, Write over the file, or Later. A file that does not read is told once, tried
+  changed the same thing: Keep mine, Take theirs, Save as, Write over the file, or Later. A file that does not read is told once, tried
   again for about a minute, and read at its next change.
 - **Agents and the command line are told at the save,** whose refusal names `file.take_changes`;
   `file.inspect` answers `changed_on_disk` before that.
@@ -49,6 +61,8 @@ without being told, and nobody is asked for nothing.**
 | App and command line | A project is refreshed by the other | The app's visuals read the new rows; a save is not refused | The new rows | `T` `the_rows_of_a_project_refreshed_elsewhere_come_in` |
 | Two apps | Each edits, then they save in turn | The second takes the first's in, then saves; the first takes the second's in | Both | `W` `two_windows_end_with_both_edits` |
 | Two agents over MCP | They save without having looked | The second save is refused; `file.take_changes`, then save | Every change either was told is saved | `C` `two_programs_taking_each_others_changes_end_with_all_of_them`, `two_programs_saving_one_project_never_lose_a_save` |
+| Two of BIcraft's programs on a project | One opens it, takes its changes in or saves it at the moment the other saves | It waits for the other's save, then reads it whole; of two saves the second is told that the file changed | One save, whole | `crates/engine/tests/files/while_saving_tests.rs` |
+| Git, Power BI Desktop or a synchronising client, and BIcraft | It takes a folder of the project away while BIcraft lists it | An opening reads the project again (three times, 0.1 s apart); a save is told that the file changed | Theirs | the same file |
 | Two tabs on `serve`, and a program beside the server | The second tab saves; then a program changes the file on the server's disk | Refused (`file_conflict`, then the changed file), taken in, saved | All three | `S` `a_second_save_goes_through_once_the_others_changes_are_in` |
 | Readers on `serve` | Any of them saves | The saved file, whole, at their next request | – | `crates/mcp/tests/http_roles.rs` `read_only_servers_share_a_folder_and_write_nothing` |
 | Synchronised folder | The same file is fetched again, or the system writes files of its own beside it | Nothing: no question, no refused save | The app's edits, once saved | `T` `a_file_that_holds_what_it_held_asks_nothing` |
@@ -57,6 +71,8 @@ without being told, and nobody is asked for nothing.**
 | Synchronised folder | The file is removed or renamed | The app keeps what it had. A PBIX or `model.bim` is written again at the next save, with a warning; a project is refused | The file again, or nothing | `D` `a_file_moved_away_is_written_again_and_a_project_is_not_half_made` |
 | Git | A checkout takes the project away, then brings another version | The error, and what the app had; then the other version with the app's edits | The branch's, and the edits once saved | `W` `a_checkout_takes_the_project_away_and_brings_another` |
 | Git | A merge leaves its conflict markers in a file | The file does not read: as above, until the conflict is settled | Git's | `T` `a_file_that_does_not_read_leaves_the_session_as_it_was` |
+| Any that waits for nobody | It saves while BIcraft writes, between two of its files, or just after | Told at that save, or at the next one | Its work, whole | `crates/engine/tests/files/lost_saves_tests.rs`, `crates/env/src/changes.rs` |
+| Two of BIcraft's programs and Git | Drawn orders of edits, saves and checkouts, each program stopped at drawn steps | Every refusal says why; what was typed is offered back | All that was ever saved | `crates/engine/tests/files/two_programs_tests.rs` |
 | Any | The app stops after the changes came in | The next start offers its edits, on the file as the other left it | The other's | `T` `a_crash_after_it_offers_the_edits_beside_the_other_programs` |
 | Any | A save of a project is cut short | The next opening finishes it or takes it back, and says so | One save, whole | [recovery.md](recovery.md#saves-that-are-cut-short) |
 
