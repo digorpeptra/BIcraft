@@ -1167,8 +1167,43 @@ fn new_visual_adds_a_selected_chart_on_a_free_place() {
     let new = list.iter().find(|v| v["type"] != "card").unwrap();
     let card = list.iter().find(|v| v["type"] == "card").unwrap();
     assert!(!rect(new).intersects(rect(card)), "over the card");
+    assert_eq!(
+        rect(new).size(),
+        egui::vec2(400.0, 300.0),
+        "Desktop's default size"
+    );
     let sel = h.state().cmd.visual.clone().expect("the new visual is selected");
     assert_eq!(json!(sel.visual), new["name"]);
+}
+
+/// On a page without room for a visual of the usual size a smaller one takes the room there is, and on a full page
+/// it covers as little as it can (gap G510).
+#[test]
+fn a_new_visual_keeps_off_the_others_on_a_page_almost_full() {
+    let page = |visuals: Value| json!({"width": 1280, "height": 720, "visuals": visuals});
+    let at = |x, y, w, h| json!({"x": x, "y": y, "width": w, "height": h});
+    let rect = |v: &Value| {
+        let n = |k: &str| v[k].as_f64().unwrap() as f32;
+        egui::Rect::from_min_size(egui::pos2(n("x"), n("y")), egui::vec2(n("width"), n("height")))
+    };
+    let (w, h) = crate::panes::NEW_SIZE;
+    // a strip of 300 points is left at the right
+    let wide = at(0, 0, 960, 720);
+    let new = crate::panes::free_place(&page(json!([wide])), w, h);
+    assert!(!new.intersects(rect(&wide)), "{new:?}");
+    assert!(new.width() < w && new.max.x <= 1280.0, "{new:?}");
+    // nothing is left but a corner less covered
+    let full = [at(0, 0, 1280, 500), at(0, 500, 700, 220), at(700, 520, 300, 200)];
+    let new = crate::panes::free_place(&page(json!(full)), w, h);
+    let over = |r: egui::Rect| -> f32 {
+        let parts = full
+            .iter()
+            .map(|v| rect(v).intersect(r))
+            .filter(|o| o.is_positive());
+        parts.map(|o| o.area()).sum()
+    };
+    let corner = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(w, h));
+    assert!(over(new) < over(corner), "{new:?}");
 }
 
 /// The commands whose button opens a window over the report.

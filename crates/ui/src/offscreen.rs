@@ -1,4 +1,4 @@
-//! The window without a window (docs/gaps.md G39, docs/desktop.md "Headless render"): runs the
+//! The window without a window (docs/gaps.md G39, docs/dev/interface.md "Headless render"): runs the
 //! app's frames offscreen and draws them in software, so a shell with no display (a script, a
 //! server, a test machine without a GPU) gets the same pixels a window shows.
 //!

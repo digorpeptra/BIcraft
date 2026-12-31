@@ -900,7 +900,7 @@ fn name_and_colors(ui: &mut Ui, d: &mut Dialog, l: Lang, t: &Tokens) {
                     ui.vertical(|ui| {
                         ui.set_min_width(118.0);
                         ui.label(RichText::new(&what).color(t.text_dim).font(theme::font(11.0)));
-                        color_edit(ui, c, &what, 72.0);
+                        color_edit(ui, c, &what, 72.0, l);
                     });
                 }
                 if i % per_row == per_row - 1 {
@@ -941,13 +941,11 @@ fn name_and_colors(ui: &mut Ui, d: &mut Dialog, l: Lang, t: &Tokens) {
 
 /// A colour picker (the swatch opens egui's picker) and its `#RRGGBB` text, both labelled
 /// `what` for the accessibility tree.
-fn color_edit(ui: &mut Ui, text: &mut String, what: &str, w: f32) -> bool {
+fn color_edit(ui: &mut Ui, text: &mut String, what: &str, w: f32, l: Lang) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         let mut c = to_color32(text).unwrap_or(Color32::GRAY);
-        let r = ui.color_edit_button_srgba(&mut c);
-        let a11y = format!("{what} ({})", text.trim());
-        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ColorWell, true, &a11y));
+        let r = crate::colour_picker::button(ui, &mut c, &format!("{what} ({})", text.trim()), l);
         if r.changed() {
             *text = hex(c);
             changed = true;
@@ -1008,7 +1006,7 @@ fn field(ui: &mut Ui, d: &mut Dialog, f: &Field, what: &str, l: Lang, t: &Tokens
     ui.horizontal(|ui| match f.kind {
         Kind::Color => {
             let mut text = value.as_str().unwrap_or_default().to_string();
-            if color_edit(ui, &mut text, what, 90.0) {
+            if color_edit(ui, &mut text, what, 90.0, l) {
                 next = Some(json!(text));
             }
             if value.is_null() && next.is_none() {

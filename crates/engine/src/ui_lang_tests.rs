@@ -171,7 +171,7 @@ fn auto_titles_per_language() {
 }
 
 /// A text column's Min and Max are named its first and last, as Desktop 2.161.732.0 named them in
-/// tooltips ("Premier Product", "Dernier Product" in French, docs/render.md "Tooltips"); a number
+/// tooltips ("Premier Product", "Dernier Product" in French, docs/dev/render.md "Clicks and tooltips"); a number
 /// column's keep "Min of" and "Max of", and both counts read "Count of".
 #[test]
 fn a_text_columns_min_and_max_are_its_first_and_last() {
@@ -185,8 +185,8 @@ fn a_text_columns_min_and_max_are_its_first_and_last() {
             {"role": "Tooltips", "field": "Max(Sales[Category])"},
             {"role": "Tooltips", "field": "Count(Sales[Category])"},
             {"role": "Tooltips", "field": "CountNonNull(Sales[Category])"},
-            {"role": "Y", "field": "Min(Sales[Amount])"},
             {"role": "Tooltips", "field": "Max(Sales[Amount])"},
+            {"role": "Y", "field": "Min(Sales[Amount])"},
         ]),
     );
     let labels = |s: &Session| -> Vec<String> {
@@ -205,8 +205,8 @@ fn a_text_columns_min_and_max_are_its_first_and_last() {
             "Last Category",
             "Count of Category",
             "Count of Category",
-            "Min of Amount",
-            "Max of Amount"
+            "Max of Amount",
+            "Min of Amount"
         ]
     );
     run(&mut s, "view.set_language", json!({"ui_language": "fr-FR"}));
@@ -218,8 +218,8 @@ fn a_text_columns_min_and_max_are_its_first_and_last() {
             "Dernier Category",
             "Nombre de Category",
             "Nombre de Category",
-            "Min de Amount",
-            "Max de Amount"
+            "Max de Amount",
+            "Min de Amount"
         ]
     );
 }

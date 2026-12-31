@@ -1,4 +1,5 @@
-//! Functions of whole tables in the plan by blocks (`docs/batch-evaluation.md`, "Functions of whole tables"): the tables are the
+//! Functions of whole tables in the plan by blocks (`docs/dev/engine.md`, "Functions of whole tables"): the tables
+//! are the
 //! plan's, made once for all the rows of a frame, and the function is asked for each different one, bounded in memory and stopped
 //! when asked to; and the tables seen where some of the filters around them alone are left.
 //!

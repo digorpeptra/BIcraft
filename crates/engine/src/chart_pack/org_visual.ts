@@ -18,6 +18,7 @@ import { Drawn, turnTable } from "./parts";
 import { objectValue } from "./runtime/data";
 import { card, color, group, number, toggle, dropdown } from "./runtime/formatting";
 import { Look, bold, color as colorOf, minimal } from "./runtime/style";
+import { ownElement } from "./runtime/sheet";
 import { word } from "./runtime/strings";
 
 const EXPAND = "Expand";
@@ -178,7 +179,7 @@ export class Visual extends PackVisual implements IVisual {
         // the saved ids as the rows spell them: a click takes one away whatever its spelling
         const list = respelled(this.toggled(), out.hits.filter((h) => !h.reset).map((h) => String(h.id)));
         for (const hit of out.hits) {
-            const el = hit.toggle && hit.prim < drawn.length ? drawn[hit.prim] : null;
+            const el = hit.toggle && hit.prim < drawn.length ? ownElement(drawn[hit.prim]) : null;
             if (!el) {
                 continue;
             }

@@ -1,4 +1,5 @@
-//! One order for every question of place in the plan by blocks (`docs/batch-evaluation.md`, "One order"): the different values
+//! One order for every question of place in the plan by blocks (`docs/dev/engine.md`, "One order for every question
+//! of place"): the different values
 //! of each cell in their order, with how many of its rows come up to each. The place of a value is a count of those before it;
 //! the value at a place is looked for among the numbers of a cell without a sort; the rows between two places are cut out of the
 //! others.
@@ -1466,13 +1467,24 @@ impl Run<'_, '_, '_> {
 
     /// The rows of `TOPNSKIP` for each row of `f`: those of its table between two places.
     pub(super) fn paged(&mut self, p: &Paged, f: &Rc<Frame>) -> Out<Tables> {
+        // (rows that the keys do not all tell apart are told by their place; those of a grouping are by its columns)
+        let own = |x: &X| matches!(x, X::Row(r, _) if *r == p.rows);
+        let told = match &p.table {
+            T::Cells(c) => (0..c.groups.len())
+                .all(|g| (p.keys.iter()).any(|(x, _)| own(x) && matches!(x, X::Row(_, i) if *i == g))),
+            _ => false,
+        };
+        let around = std::mem::replace(&mut self.in_turn, !told);
         // (more rows like the last one than are found with a page are all found the second time)
+        let mut made = Ok(None);
         for cut in [true, false] {
-            if let Some(made) = self.paged_so(p, cut, f)? {
-                return Ok(made);
+            made = self.paged_so(p, cut, f);
+            if !matches!(made, Ok(None)) {
+                break;
             }
         }
-        refuse("a page whose rows are not found")
+        self.in_turn = around;
+        made?.map_or_else(|| refuse("a page whose rows are not found"), Ok)
     }
 
     /// [`Run::paged`], the rows that tie with the last one being, where `cut`, those alone that the store finds with the page. `None`:
@@ -1660,11 +1672,10 @@ impl Run<'_, '_, '_> {
                 .collect();
             let n = rows.len();
             let few = self.rel_at(r, &Some(Arc::new(rows)))?;
-            let keys = self.keys();
             let mut same = some.len();
             for i in 0..self.width(&few) {
                 let c = self.rel_column(&few, i)?;
-                let Some((of, _)) = numbers(&c, n, &keys) else {
+                let Some((of, _)) = self.numbers_told(&c, n)? else {
                     continue;
                 };
                 let first = of.first();

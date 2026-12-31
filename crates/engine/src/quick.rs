@@ -30,6 +30,7 @@ pub(crate) const KINDS: &[&str] = &[
     "year_over_year_change",
     "quarter_over_quarter_change",
     "month_over_month_change",
+    "previous_period",
     "rolling_average",
     "running_total",
     "total_for_category_filtered",
@@ -61,6 +62,7 @@ pub(crate) fn inputs(kind: &str) -> &'static [&'static str] {
         | "year_over_year_change"
         | "quarter_over_quarter_change"
         | "month_over_month_change" => &["base", "date"],
+        "previous_period" => &["base", "date", "period?"],
         "rolling_average" => &["base", "date", "period?", "before?", "after?"],
         "running_total" => &["base", "field", "descending?"],
         "total_for_category_filtered" | "total_for_category_unfiltered" => &["base", "category"],
@@ -246,6 +248,18 @@ fn whole(p: &Value, key: &str, default: f64, lo: f64, hi: f64) -> Result<f64, St
     Ok(x)
 }
 
+/// The period asked for, `default` when none is.
+fn period_of(p: &Value, default: &'static str) -> Result<&'static str, String> {
+    match opt_str(p, "period").map_err(|e| format!("`params`: {e}"))? {
+        None => Ok(default),
+        Some(x) => PERIODS
+            .iter()
+            .copied()
+            .find(|k| k.eq_ignore_ascii_case(x))
+            .ok_or_else(|| format!("`params.period`: unknown period `{x}` (day, month, quarter or year)")),
+    }
+}
+
 /// The measure a calculation gives: its default name, its DAX and format string.
 struct Built {
     name: String,
@@ -417,21 +431,29 @@ fn build(m: &SemanticModel, kind: &str, p: &Value) -> Result<Built, String> {
                 b.table,
             )
         }
+        "previous_period" => {
+            let b = operand(m, p, "base")?;
+            let d = date_column(m, p, "date")?;
+            let (dates, n) = calendar(m, &d);
+            note = n;
+            let period = period_of(p, "year")?;
+            built(
+                format!("{} previous {period}", b.label),
+                format!(
+                    "CALCULATE({}, DATEADD({dates}, -1, {}))",
+                    b.dax,
+                    period.to_uppercase()
+                ),
+                None,
+                b.table,
+            )
+        }
         "rolling_average" => {
             let b = operand(m, p, "base")?;
             let d = date_column(m, p, "date")?;
             let (dates, n) = calendar(m, &d);
             note = n;
-            let period = match opt_str(p, "period").map_err(|e| format!("`params`: {e}"))? {
-                None => "month",
-                Some(x) => PERIODS
-                    .iter()
-                    .copied()
-                    .find(|k| k.eq_ignore_ascii_case(x))
-                    .ok_or_else(|| {
-                        format!("`params.period`: unknown period `{x}` (day, month, quarter or year)")
-                    })?,
-            };
+            let period = period_of(p, "month")?;
             let before = whole(p, "before", 3.0, 0.0, MAX_PERIODS)?;
             let after = whole(p, "after", 0.0, 0.0, MAX_PERIODS)?;
             // the window: from `before` periods before the last date of the context (excluded)

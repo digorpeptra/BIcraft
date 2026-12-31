@@ -291,7 +291,7 @@ fn the_format_pane_writes_the_state_picked() {
     let at = on_canvas(h.state(), &shape);
     click(&mut h, at);
     until(&mut h, "the shape selected", |a| a.cmd.visual.is_some());
-    h.get_by_role_and_label(Role::Button, "Format visual").click();
+    h.get_by_role_and_label(Role::Tab, "Format visual").click();
     steps(&mut h, 3);
     h.get_by_label("Visual cards").click();
     steps(&mut h, 6);

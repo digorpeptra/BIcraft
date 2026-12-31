@@ -119,8 +119,10 @@ pub struct ScriptRun {
     pub timeout: Option<std::time::Duration>,
 }
 
-/// The navigation tree and queries behind one connector call. Used from one evaluation thread.
-pub trait Source {
+/// The navigation tree and queries behind one connector call. Used from one evaluation thread at a time: each
+/// evaluation of a command has its own, and the next one may take a source over (`crate::replay`, which wraps
+/// one: a method added here is passed on there too).
+pub trait Source: Send {
     /// The child of the node at `path` (names from the root) named `name`, when the connector
     /// can name it without listing the node (`{[Name = "main", Kind = "Database"]}`). `Ok(None)`:
     /// the evaluator lists the node ([`Source::list`]) and looks the key up there.
@@ -132,6 +134,12 @@ pub trait Source {
     ) -> Result<Option<NavEntry>, ConnectError>;
     /// The children of the node at `path`.
     fn list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError>;
+    /// The names of the entries' own fields ([`NavEntry::fields`]) at `path`, for a list that holds none:
+    /// a step that looks for a key finds no row, not a column missing. By default, none.
+    fn fields(&self, path: &[String]) -> &'static [&'static str] {
+        let _ = path;
+        &[]
+    }
     /// The columns of the table at `path` (for folding decisions), in table order.
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError>;
     /// The columns of the table at `path` that hold the source's structured values and that a
@@ -271,6 +279,30 @@ pub trait Source {
     /// stores text as a model does ([`crate::SourceOptions::stored_text`]).
     fn folds_upper_key(&self) -> bool {
         false
+    }
+    /// Whether the source runs [`Pred::AnyCase`] (`crate::sql_text::Dialect::beyond_ascii` written).
+    fn folds_any_case(&self) -> bool {
+        false
+    }
+    /// Whether the source runs [`Pred::Not`]: `CASE WHEN p THEN 0 ELSE 1 END = 1`.
+    fn folds_not(&self) -> bool {
+        false
+    }
+    /// Whether the source compares the moments of a [`RemoteType::DateTime`] column that is not said comparable (it may hold
+    /// more digits than M) with a [`Literal::DateTime`]: asked for only by a caller that stores text as a model does
+    /// ([`crate::SourceOptions::stored_text`]) and says what the digits past the millisecond change.
+    fn folds_moments(&self) -> bool {
+        false
+    }
+    /// Whether the source runs a [`Literal::Fraction`].
+    fn folds_fractions(&self) -> bool {
+        false
+    }
+    /// The name that a condition of another table of the connection gives the table at `path`
+    /// ([`Pred::Among`], `crate::sql_text::Dialect::scoped` written); `None`: the source runs no such condition.
+    fn named_within(&mut self, path: &[String]) -> Result<Option<String>, ConnectError> {
+        let _ = path;
+        Ok(None)
     }
     /// Whether [`RemoteQuery::union`] may be set: the evaluator folds a `Table.Combine` of
     /// tables of the same connector call (same function, same arguments) only then.
@@ -500,6 +532,11 @@ impl Connectors {
     /// The connector that implements `function`.
     pub fn find(&self, function: &str) -> Option<&Arc<dyn Connector>> {
         self.0.iter().find(|c| c.handles(function))
+    }
+
+    /// These connectors, each as `f` gives it.
+    pub fn map(&self, f: impl Fn(&Arc<dyn Connector>) -> Arc<dyn Connector>) -> Connectors {
+        Connectors(self.0.iter().map(f).collect())
     }
 
     /// The registered connector names.
@@ -884,6 +921,13 @@ pub enum Literal {
     Time(u32),
     /// A duration, in milliseconds; built as [`Literal::DateTime`] is.
     Duration(i64),
+    /// A number that is not whole, in the shortest digits that read back as the same double (`2.5`, `1e-7`); built
+    /// only for a source that compares it as M does ([`Source::folds_fractions`]): digit for digit with a decimal
+    /// (`float` false), as the double it is with a double.
+    Fraction {
+        digits: String,
+        float: bool,
+    },
 }
 
 /// The error of a connector that writes no [`Literal::DateTime`] (the evaluator builds one only
@@ -947,6 +991,29 @@ pub enum Pred {
         collation: &'static str,
         pred: Box<Pred>,
     },
+    /// The text cell is one of `values` (printable ASCII) but for the case of its letters and its
+    /// trailing spaces, or holds a character that is not printable ASCII: more than
+    /// `List.Contains({values}, Text.TrimEnd([column], " "), Comparer.OrdinalIgnoreCase)` keeps, for a
+    /// caller that filters the rows again ([`crate::SourceOptions::wider_text`]); compared under
+    /// `collation` when the column has one ([`RemoteColumn::binary_collation`]).
+    AnyCase {
+        column: String,
+        values: Vec<String>,
+        collation: Option<&'static str>,
+    },
+    /// The rows the predicate does not keep, those it is null for among them: M's `p <> true`.
+    Not(Box<Pred>),
+    /// The cell is the `key` of a row that `filter` keeps of another table of the connection, named `table`
+    /// ([`Source::named_within`]) and whose columns are `columns`: M's
+    /// `List.Contains(Table.Column(rows, key), [column])`. `filter` keeps no null key, so a null cell never
+    /// matches.
+    Among {
+        column: String,
+        table: String,
+        key: String,
+        columns: Vec<RemoteColumn>,
+        filter: Vec<Pred>,
+    },
 }
 
 impl Pred {
@@ -957,7 +1024,9 @@ impl Pred {
             Pred::In { values, .. } => values.iter().any(such),
             Pred::And(v) | Pred::Or(v) => v.iter().any(|p| p.compares(such)),
             Pred::Collated { pred, .. } => pred.compares(such),
-            Pred::IsNull(_) | Pred::NotNull(_) => false,
+            Pred::Not(p) => p.compares(such),
+            Pred::Among { filter, .. } => filter.iter().any(|p| p.compares(such)),
+            Pred::IsNull(_) | Pred::NotNull(_) | Pred::AnyCase { .. } => false,
         }
     }
 
@@ -995,7 +1064,8 @@ impl Pred {
                 }
                 any
             }
-            Pred::Collated { .. } => return None,
+            Pred::Collated { .. } | Pred::AnyCase { .. } | Pred::Among { .. } => return None,
+            Pred::Not(p) => !p.holds(cell)?,
             Pred::Compare { column, op, value } => {
                 let v = cell(column)?;
                 if v == RemoteValue::Null {
@@ -1083,9 +1153,14 @@ pub struct RowsFolding {
     pub full_join: bool,
     /// [`ListFn::Median`].
     pub median: bool,
+    /// [`ListFn::Average`].
+    pub average: bool,
     /// A text constant the statement writes as a column's value (the names of
     /// [`Change::Unpivot`]) compares as M compares it.
     pub exact_texts: bool,
+    /// One column of [`Change::Unpivot`] holds the values of decimals of several scales as they are
+    /// (SQL Server gives them one scale, which may round them).
+    pub mixed_decimals: bool,
 }
 
 /// What a source's catalog says of a table ([`Source::table_keys`]).
@@ -1370,7 +1445,7 @@ impl AggFn {
             }),
             AggFn::Min(c) | AggFn::Max(c) => of(c),
             AggFn::Count(_) | AggFn::Rows | AggFn::Row(ListFn::Count, _) => Some(RemoteType::Int64),
-            AggFn::Row(ListFn::Median, _) => Some(RemoteType::Double),
+            AggFn::Row(ListFn::Median | ListFn::Average, _) => Some(RemoteType::Double),
             AggFn::Row(_, e) => e.kind(&of).map(|k| match k {
                 RowKind::Whole => RemoteType::Int64,
                 RowKind::Double => RemoteType::Double,
@@ -1380,9 +1455,10 @@ impl AggFn {
         ty.unwrap_or(RemoteType::Any)
     }
 
-    /// Whether it adds numbers up ([`AggFn::Sum`], or a sum of row expressions).
+    /// Whether it adds numbers up ([`AggFn::Sum`], a sum of row expressions, or an average): its last
+    /// digits may be the source's.
     pub fn is_sum(&self) -> bool {
-        matches!(self, AggFn::Sum(_) | AggFn::Row(ListFn::Sum, _))
+        matches!(self, AggFn::Sum(_) | AggFn::Row(ListFn::Sum | ListFn::Average, _))
     }
 }
 
@@ -1536,6 +1612,13 @@ pub struct RowSql<'a> {
     /// A text column as compared with the constants of a [`RowCond::Texts`] list (PostgreSQL's
     /// `"c" COLLATE "C"`, a column's [`RemoteColumn::binary_collation`], else its identifier).
     pub text_column: &'a dyn Fn(&RemoteColumn) -> String,
+    /// The literal of `NaN` where the source takes it for equal to itself and greater than every
+    /// number (PostgreSQL's `'NaN'`), which M finds equal to nothing and greater than nothing: a
+    /// comparison says that no side is one. Else empty.
+    pub nan: &'a str,
+    /// The integer type wide enough for a condition's products where the source wraps those of 64
+    /// bits without an error (ClickHouse's `Int256`), else empty.
+    pub wide_int: &'a str,
 }
 
 impl RowExpr {
@@ -1626,6 +1709,33 @@ impl RowExpr {
             RowExpr::Real(x) => f64::from_bits(*x) != 0.0,
             RowExpr::Neg(e) => e.nonzero_constant(),
             _ => false,
+        }
+    }
+
+    /// Whether whole numbers are added, multiplied or negated in it, which 64 bits may not hold.
+    fn computes(&self) -> bool {
+        match self {
+            RowExpr::Column(_) | RowExpr::Int(_) | RowExpr::Real(_) => false,
+            RowExpr::Neg(_) | RowExpr::Mul(..) | RowExpr::Sum(_) => true,
+            RowExpr::Units(e) | RowExpr::Round(e) | RowExpr::Where(_, e) => e.computes(),
+            RowExpr::Coalesce(a, b) | RowExpr::Div(a, b) | RowExpr::If(_, a, b) => {
+                a.computes() || b.computes()
+            }
+        }
+    }
+
+    /// Whether a column is among the parts whose value it takes.
+    fn reads_column(&self) -> bool {
+        match self {
+            RowExpr::Column(_) => true,
+            RowExpr::Int(_) | RowExpr::Real(_) => false,
+            RowExpr::Neg(e) | RowExpr::Units(e) | RowExpr::Round(e) | RowExpr::Where(_, e) => {
+                e.reads_column()
+            }
+            RowExpr::Mul(a, b) | RowExpr::Coalesce(a, b) | RowExpr::Div(a, b) | RowExpr::If(_, a, b) => {
+                a.reads_column() || b.reads_column()
+            }
+            RowExpr::Sum(v) => v.iter().any(RowExpr::reads_column),
         }
     }
 
@@ -1861,6 +1971,18 @@ impl RowCond {
                 .ok_or("a condition of the row is not a number")?;
             e.write(kind, columns, cols, int)
         };
+        let kind = |e: &RowExpr| e.kind_of(&|c| columns.iter().find(|x| x.name == c).map(|x| x.ty));
+        // whole numbers computed in the wide type, where the source would wrap them
+        let wide = |e: &RowExpr| !w.wide_int.is_empty() && kind(e) == Some(RowKind::Whole) && e.computes();
+        let wide_value = |c: &str, _: RemoteType, _: RowKind| {
+            format!("CAST({} AS Nullable({}))", (w.ident)(c), w.wide_int)
+        };
+        let wide_int = |n: i64| format!("CAST({n} AS {})", w.wide_int);
+        let widened = RowSql {
+            value: &wide_value,
+            ..*w
+        };
+        let side_wide = |e: &RowExpr| e.write(RowKind::Whole, columns, &widened, Some(&wide_int));
         Ok(match self {
             RowCond::And(v) | RowCond::Or(v) => {
                 let parts: Vec<String> = v
@@ -1876,6 +1998,26 @@ impl RowCond {
             }
             RowCond::Not(c) => format!("(NOT {})", c.sql(columns, w, int, true)?),
             RowCond::Compare(a, op, b) => {
+                let [x, y] = match (kind(a), kind(b)) {
+                    (Some(RowKind::Whole), Some(RowKind::Whole)) if wide(a) || wide(b) => {
+                        [side_wide(a)?, side_wide(b)?]
+                    }
+                    _ => [side(a)?, side(b)?],
+                };
+                let odd = |e: &RowExpr| {
+                    !w.nan.is_empty() && e.reads_column() && !matches!(kind(e), None | Some(RowKind::Whole))
+                };
+                // (a side that is NaN: no comparison holds but `<>`)
+                let (is, not) = match op {
+                    CmpOp::Ne => (" OR ", "="),
+                    _ => (" AND ", "<>"),
+                };
+                let nans: String = match op {
+                    CmpOp::Eq | CmpOp::Ne if odd(a) && odd(b) => format!("{is}({x}) {not} {}", w.nan),
+                    CmpOp::Gt | CmpOp::Ge if odd(a) => format!("{is}({x}) {not} {}", w.nan),
+                    CmpOp::Lt | CmpOp::Le if odd(b) => format!("{is}({y}) {not} {}", w.nan),
+                    _ => String::new(),
+                };
                 let op = match op {
                     CmpOp::Eq => "=",
                     CmpOp::Ne => "<>",
@@ -1884,7 +2026,21 @@ impl RowCond {
                     CmpOp::Gt => ">",
                     CmpOp::Ge => ">=",
                 };
-                format!("{} {op} {}", side(a)?, side(b)?)
+                if nans.is_empty() {
+                    format!("{x} {op} {y}")
+                } else {
+                    format!("({x} {op} {y}{nans})")
+                }
+            }
+            RowCond::In(e, v) if wide(e) => {
+                let x = side_wide(e)?;
+                let each: Vec<String> = v.iter().map(|n| format!("{x} = {}", wide_int(*n))).collect();
+                let any = each.join(" OR ");
+                if negated {
+                    format!("({x} IS NOT NULL AND ({any}))")
+                } else {
+                    format!("({any})")
+                }
             }
             RowCond::In(e, v) => {
                 let list: Vec<String> = v.iter().map(i64::to_string).collect();
@@ -1951,6 +2107,10 @@ pub enum ListFn {
     /// `List.Median` of numbers: the mean of the middle two of an even count, null when there is
     /// no value (only with [`RowsFolding::median`], of a column of whole numbers).
     Median,
+    /// `List.Average` of numbers, made in double precision, null when there is no value (only with
+    /// [`RowsFolding::average`], of a column). Its last digit is the source's: the evaluator adds how
+    /// far each value is from the first one.
+    Average,
 }
 
 impl ListFn {
@@ -1962,6 +2122,7 @@ impl ListFn {
             ListFn::Max => "MAX",
             ListFn::Count => "COUNT",
             ListFn::Median => "MEDIAN",
+            ListFn::Average => "AVG",
         }
     }
 }
@@ -2137,6 +2298,8 @@ mod row_tests {
             function: &|f| f,
             text: &text,
             text_column: &text_column,
+            nan: "",
+            wide_int: "",
         };
         let not_listed = RowCond::Not(Box::new(RowCond::In(c("q"), vec![1, 2])));
         let e = RowExpr::Where(

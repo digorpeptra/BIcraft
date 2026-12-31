@@ -118,7 +118,8 @@ pub(super) fn expand_tables(
     c: usize,
     fields: &[Rc<str>],
 ) -> Res<Option<Rows>> {
-    let Some(cols) = interp.cols(t) else {
+    // a few files of a folder may hold millions of rows
+    let Some(cols) = interp.all_cols(t) else {
         return Ok(None);
     };
     let Some(cells) = cols.get(c).and_then(|c| c.cells()) else {
@@ -181,6 +182,23 @@ pub(super) fn expand_lists(interp: &mut Interp, t: &Table, c: usize) -> Res<Opti
     };
     if let Some(Col::Lists(l)) = cols.get(c).map(|c| &**c) {
         return expand_held(interp, t, cols, c, l);
+    }
+    if let Some(Col::Fields(held)) = cols.get(c).map(|c| &**c)
+        && let Some(items) = held.items().filter(|i| !i.is_empty())
+        && let Some(rows) = t.rows.len().checked_mul(items.len())
+        && rows < NONE as usize
+        && rows <= interp.limits.max_rows
+    {
+        interp.tick(t.rows.len() as u64)?;
+        // the first items of every row, then the second ones: put in the rows' order
+        let every: Vec<Option<&Cells>> = items.iter().map(|c| Some(&**c)).collect();
+        let one = concat(&[every], &vec![t.rows.len(); items.len()]);
+        let of =
+            |row: usize| (0..items.len()).map(move |i| i.saturating_mul(t.rows.len()).saturating_add(row));
+        let pick: Vec<u32> = (0..t.rows.len()).flat_map(of).map(|i| i as u32).collect();
+        let made = one.iter().map(|c| Rc::new(Col::Cells(c.gather(&pick)))).collect();
+        let times = vec![items.len(); t.rows.len()];
+        return Ok(Some(around(cols, c, &times, rows, made)));
     }
     let Some(cells) = cols.get(c).and_then(|c| c.cells()) else {
         return Ok(None);

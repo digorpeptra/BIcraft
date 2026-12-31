@@ -229,7 +229,8 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
     )?;
     let every = write(
         "every.yaml",
-        "ingress:\n  enabled: true\n  hosts: [bi.example.com]\n\
+        "server:\n  maxWaitingReads: 200\n\
+         ingress:\n  enabled: true\n  hosts: [bi.example.com]\n\
          httpRoute:\n  enabled: true\n  parentRefs: [{name: gw}]\n  hostnames: [bi.example.com]\n\
          networkPolicy:\n  egressCidrs: [203.0.113.0/24]\n  cilium:\n    enabled: true\n    fqdns: [login.example.com, \"*.cloud.databricks.com\"]\n\
          databricks:\n  enabled: true\n  existingSecret: dbx\n\
@@ -279,6 +280,8 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
         "- --tls-client-crl",
         "- --require-bound-tokens",
         "- --proxy-cert-header",
+        "- --max-waiting-reads",
+        "path: /oidc/backchannel-logout",
         "configMap:\n            name: client-ca",
     ] {
         if !full.contains(needed) {

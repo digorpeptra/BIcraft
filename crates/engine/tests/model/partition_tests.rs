@@ -285,6 +285,51 @@ fn a_calculated_tables_new_expression_gives_its_columns() {
     );
 }
 
+/// The visuals that a new expression leaves without their column are told, by page and role, a rename in the same command too.
+#[test]
+fn a_new_expression_tells_the_visuals_it_breaks() {
+    let mut s = literal_sales();
+    run(&mut s, "report.new", json!({}));
+    run(&mut s, "page.add", json!({"display_name": "Main"}));
+    let table = |fields: &[&str]| {
+        let fields: Vec<Value> = fields
+            .iter()
+            .map(|f| json!({"role": "Values", "field": f}))
+            .collect();
+        json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200, "fields": fields})
+    };
+    let broken = run(
+        &mut s,
+        "visual.add",
+        table(&["Big[Region]", "Sum(Big[Key])", "Big[Amount]"]),
+    )["visual"]
+        .clone();
+    run(&mut s, "visual.add", table(&["Big[Amount]", "Sales[Region]"]));
+    let less = "SELECTCOLUMNS(Sales, \"Amount\", Sales[Amount])";
+    for name in ["Big", "Less"] {
+        let v = run(
+            &mut s,
+            "partition.set",
+            json!({"table": "Big", "expression": less, "new_name": name, "update_report": true}),
+        );
+        let told = &v["columns"]["report"];
+        assert_eq!(told["affected_binding_count"], 2, "{v}");
+        let of = told["affected_bindings"].as_array().unwrap();
+        assert!(
+            of.iter().all(|b| b["visual"] == broken && b["page"] == "Main"),
+            "{v}"
+        );
+        let warned = v["warnings"].as_array().unwrap();
+        assert!(
+            warned
+                .iter()
+                .any(|w| w.as_str().unwrap().contains("still uses columns")),
+            "{v}"
+        );
+        run(&mut s, "edit.undo", json!({}));
+    }
+}
+
 #[test]
 fn a_new_expression_and_name_are_one_undo_step() {
     let mut s = literal_sales();

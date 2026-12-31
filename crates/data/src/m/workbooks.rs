@@ -15,6 +15,7 @@ use super::lib::source::TableDef;
 mod cfb;
 pub mod fuzz;
 mod ods;
+mod pass;
 mod xls;
 mod xlsb;
 

@@ -1,4 +1,4 @@
-//! The visuals' answers a session keeps for all its callers (`docs/web-deployment.md`, "Many
+//! The visuals' answers a session keeps for all its callers (`docs/dev/web-deployment.md`, "Many
 //! readers"): the readers of one report ask the same questions, and each question is evaluated
 //! once.
 //!
@@ -21,16 +21,19 @@
 //!   long each time, since each try takes all the time there is.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use super::filters::Applied;
 use super::fork::StateRef;
-use super::rls::{Ident, Share};
-use super::{PreviewCache, Short, State};
+use super::rls::{Ident, Share, When};
+use super::{PreviewCache, PreviewLimits, Short, State, general, rls};
 use crate::Session;
 use crate::visual_rows::{Held, Wholes};
+use bicraft_report::Visual;
 
 /// Most bytes the answers hold together (estimated, [`weight`]) without a memory budget.
 const MAX_BYTES: usize = 256 << 20;
@@ -55,7 +58,23 @@ pub(super) struct Answers {
     /// The whole results of the visuals last read in windows (`visual.rows`), cut into windows
     /// without evaluating them again.
     wholes: Mutex<Wholes<Key>>,
+    /// How many times the caches of the session were emptied ([`super::emptied`]).
+    emptied: AtomicU64,
+    /// What the last save of the session left as it was.
+    saved: Mutex<Saved>,
 }
+
+/// The data and the model of the answers kept, over a save that changed no row ([`super::before_save`]).
+#[derive(Default)]
+struct Saved {
+    /// The fingerprint of the file it wrote.
+    file: Option<u64>,
+    /// The generation of the data and the hash of the model once they are saved, and those the answers are kept under.
+    same: Option<(Version, Version)>,
+}
+
+/// A generation of the data, and the hash of a model.
+pub(super) type Version = (u64, u64);
 
 #[derive(Default)]
 struct Kept {
@@ -171,13 +190,53 @@ impl Answers {
         self.wholes.try_lock().map_or(0, |mut w| w.release())
     }
 
+    fn saved(&self) -> MutexGuard<'_, Saved> {
+        self.saved.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The version whose answers are those of `now`: itself, or the one that the last save wrote.
+    pub(super) fn version_of(&self, now: Version) -> Version {
+        self.saved()
+            .same
+            .filter(|(saved, _)| *saved == now)
+            .map_or(now, |(_, kept)| kept)
+    }
+
+    /// The file of the fingerprint `file` holds the rows of the answers kept: reading it drops none.
+    pub(super) fn expect(&self, file: u64) {
+        self.saved().file = Some(file);
+    }
+
+    pub(super) fn expects(&self, file: u64) -> bool {
+        self.saved().file == Some(file)
+    }
+
+    /// `saved` is what `kept` was before the save.
+    pub(super) fn saved_as(&self, saved: Version, kept: Version) {
+        *self.saved() = Saved {
+            file: None,
+            same: Some((saved, kept)),
+        };
+    }
+
     pub(super) fn clear(&self) {
+        *self.saved() = Saved::default();
         self.wholes().clear();
         let mut g = self.lock();
         g.answers.clear();
         g.refused.clear();
         g.bytes = 0;
         g.res.set(0);
+    }
+
+    /// How many times the caches of the session were emptied: a state that saw fewer empties its own before it
+    /// answers ([`super::State::follow_emptied`]).
+    pub(super) fn emptied(&self) -> u64 {
+        self.emptied.load(Ordering::Acquire)
+    }
+
+    pub(super) fn empty(&self) {
+        self.emptied.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(super) fn len(&self) -> usize {
@@ -371,7 +430,8 @@ impl<'a> Asker<'a> {
         };
         // the caller's own until its state says whose rows it shares
         let own = |rows: &Rows| rows.as_ref().is_some_and(|r| r.share == Share::Own);
-        if own(&asker.results.rows) {
+        // (the sources may answer without it)
+        if own(&asker.results.rows) && !rls::groups::may(s) {
             asker.state();
         }
         asker
@@ -381,6 +441,47 @@ impl<'a> Asker<'a> {
         let st = self.st.get_or_insert_with(|| self.s.preview.acquire(self.s));
         self.results.rows.clone_from(&st.results.rows);
         st
+    }
+
+    /// What `run` gives of visual `v` under `applied`, the question `key`: over the groups a source sends of the rows the
+    /// caller's roles keep, else on the evaluation state.
+    pub(super) fn evaluate(
+        &mut self,
+        key: Option<u64>,
+        v: &Visual,
+        applied: &Applied,
+        mut run: impl FnMut(&mut State) -> Value,
+    ) -> Value {
+        if let Some(d) = rls::groups::answer(self.s, v, applied, &mut run) {
+            return d;
+        }
+        // (the caller may share the rows of another, who asked before)
+        let before = self.results.rows.clone();
+        self.state();
+        if self.results.rows != before
+            && let Some(d) = key.and_then(|k| self.results.get(k))
+        {
+            return Value::clone(&d);
+        }
+        run(self.state())
+    }
+
+    /// Adds the formats of the values of `d` (`general::formats::add`).
+    pub(super) fn formats(&mut self, v: &Visual, applied: &Applied, limits: &PreviewLimits, d: &mut Value) {
+        let s = self.s;
+        *d = self.evaluate(None, v, applied, |st| {
+            let mut d = d.clone();
+            general::formats::add(s, st, v, applied, limits, &mut d);
+            d
+        });
+    }
+
+    /// The pool of the session's evaluations.
+    pub(super) fn pool(&mut self) -> &'static bicraft_mem::Pool {
+        match &self.st {
+            Some(st) => st.memory.pool(),
+            None => self.s.preview.acquire_raw(self.s).memory.pool(),
+        }
     }
 
     /// The evaluation state, when it is taken.
@@ -395,13 +496,24 @@ impl<'a> Asker<'a> {
 
     /// The generation of the data and the hash of the model, parts of every key.
     pub(super) fn data(&mut self) -> (u64, u64) {
-        if let Some(d) = self.data.or_else(|| self.s.preview.data_now(self.s)) {
+        let known = || {
+            let now = self.s.preview.data_now(self.s)?;
+            Some(self.s.preview.answers.version_of(now))
+        };
+        if let Some(d) = self.data.or_else(known) {
             self.data = Some(d);
             return d;
         }
         let s = self.s;
-        let st = self.state();
-        let d = (st.generation, st.model_hash(s));
+        // (the sources may answer without the state of the caller's roles, which is of the same data)
+        let now = if rls::groups::may(s) {
+            let mut st = s.preview.acquire_raw(s);
+            (st.generation, st.model_hash(s))
+        } else {
+            let st = self.state();
+            (st.generation, st.model_hash(s))
+        };
+        let d = s.preview.answers.version_of(now);
         self.data = Some(d);
         d
     }
@@ -421,6 +533,11 @@ impl<'a> Asker<'a> {
                 .answers
                 .insert(&self.rows(), key, Arc::new(answer.clone()));
         }
+    }
+
+    /// Whether the answer of `key` is kept.
+    pub(super) fn kept(&self, key: u64) -> bool {
+        self.results.answers.get(&self.rows(), key).is_some()
     }
 
     /// The answer kept under `key`; else the caller's turn to evaluate it (`None`: another caller's
@@ -443,12 +560,18 @@ impl<'a> Asker<'a> {
     }
 
     /// The answer kept under `key`, else what `evaluate` gives.
-    pub(super) fn answer(&mut self, key: u64, evaluate: impl FnOnce(&mut State) -> Value) -> Arc<Value> {
+    pub(super) fn answer(
+        &mut self,
+        key: u64,
+        v: &Visual,
+        applied: &Applied,
+        run: impl FnMut(&mut State) -> Value,
+    ) -> Arc<Value> {
         let turn = match self.turn(key, Instant::now() + TURN) {
             Ok(d) => return d,
             Err(turn) => turn,
         };
-        let d = Arc::new(evaluate(self.state()));
+        let d = Arc::new(self.evaluate(Some(key), v, applied, run));
         if let Some(turn) = turn.filter(|_| !self.s.is_cancelled()) {
             turn.keep(&self.rows(), Arc::clone(&d));
         }
@@ -495,6 +618,7 @@ impl PreviewCache {
                 who,
                 served,
                 share: Share::Own,
+                when: When::of(s),
             })
         })
     }
@@ -514,6 +638,7 @@ mod tests {
             who: Ok(v),
             served: true,
             share: Share::Roles,
+            when: When::default(),
         }))
     }
 

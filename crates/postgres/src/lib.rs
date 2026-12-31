@@ -79,6 +79,7 @@ pub mod types;
 pub mod fake;
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -89,6 +90,7 @@ use bicraft_data::connect::{
 };
 use bicraft_data::sql_params::{Lexis, placeholders};
 use bicraft_data::sql_text;
+use bicraft_data::told::Told;
 use rustls::ClientConfig;
 
 use crate::conn::{Conn, ResultSet};
@@ -252,6 +254,7 @@ pub struct PostgresConnector {
     settings: Settings,
     tls: Mutex<Option<Arc<ClientConfig>>>,
     pool: Pool,
+    told: Option<Told>,
     /// Runs `Vertica.Database` only (the connector named `vertica`).
     vertica: bool,
     /// Runs `DataVirtuality.Database` only (the connector named `datavirtuality`).
@@ -265,6 +268,7 @@ impl PostgresConnector {
             settings,
             tls: Mutex::new(None),
             pool: Pool::default(),
+            told: None,
             vertica: false,
             datavirtuality: false,
         }
@@ -295,6 +299,13 @@ impl PostgresConnector {
     #[must_use]
     pub fn with_pool(mut self, pool: Pool) -> Self {
         self.pool = pool;
+        self
+    }
+
+    /// The connector asking for the tables and their columns only when `told` does not say.
+    #[must_use]
+    pub fn with_told(mut self, told: Option<Told>) -> Self {
+        self.told = told;
         self
     }
 
@@ -366,6 +377,7 @@ impl PostgresConnector {
             conn: None,
             pool: self.pool.clone(),
             key: None,
+            told: self.told.clone(),
             listing: None,
             tables: HashMap::new(),
             keys: HashMap::new(),
@@ -418,6 +430,7 @@ impl PostgresConnector {
             conn: None,
             pool: self.pool.clone(),
             key: None,
+            told: self.told.clone(),
             listing: None,
             tables: HashMap::new(),
             keys: HashMap::new(),
@@ -586,6 +599,7 @@ impl Connector for PostgresConnector {
             conn: None,
             pool: self.pool.clone(),
             key: None,
+            told: self.told.clone(),
             listing: None,
             tables: HashMap::new(),
             keys: HashMap::new(),
@@ -630,6 +644,8 @@ struct PgSource {
     pool: Pool,
     /// `conn`'s key in `pool`; `None`: it does not go back (a native query's).
     key: Option<u64>,
+    /// What the server said to the other sources of the question ([`PgSource::shared`]).
+    told: Option<Told>,
     listing: Option<Vec<Object>>,
     /// Columns of a table by its quoted name.
     tables: HashMap<String, Vec<RemoteColumn>>,
@@ -676,6 +692,45 @@ impl PgSource {
             .ok_or_else(|| ConnectError::new(ConnectErrorKind::Network, "PostgreSQL: no connection"))
     }
 
+    /// What this source's connections are opened with and what stays with them, signed in with `credential`.
+    fn signed_in(&self, credential: &Credential) -> impl Hash {
+        let s = &self.settings;
+        (
+            (
+                &self.server.host,
+                self.server.port,
+                &self.database,
+                &credential.user,
+                credential.password.text(),
+            ),
+            (self.tls.is_some(), s.trust_server_certificate, &s.extra_roots),
+            (s.command_timeout, s.max_message_bytes, s.max_value_bytes),
+            (self.redshift, self.vertica, self.datavirtuality),
+        )
+    }
+
+    /// The answer of the server to `what`: the one another source of the same question had under the same sign-in and
+    /// the same native query, else that of `ask`.
+    fn shared<T: Clone + Send + Sync + 'static>(
+        &mut self,
+        what: &str,
+        ask: impl FnOnce(&mut Self) -> Result<T, ConnectError>,
+    ) -> Result<T, ConnectError> {
+        let Some(told) = self.told.clone() else {
+            return ask(self);
+        };
+        // (without credentials, `ask` says so)
+        let Ok(credential) = (self.credentials)(&self.server_text) else {
+            return ask(self);
+        };
+        let key = told.key(&(
+            "postgresql",
+            self.signed_in(&credential),
+            (&self.query, &self.params),
+        ));
+        told.ask(key, what, || ask(self))
+    }
+
     /// A connection of the pool or a new one, and its key there.
     fn connection(&self) -> Result<(Conn, Option<u64>), ConnectError> {
         let credential = (self.credentials)(&self.server_text)
@@ -696,21 +751,10 @@ impl PgSource {
             datavirtuality: self.datavirtuality,
         };
         // a native query may change the session: its connection is its own
-        let key = self.query.is_none().then(|| {
-            let s = &self.settings;
-            self.pool.0.key(&(
-                (
-                    target.host,
-                    target.port,
-                    target.database,
-                    target.user,
-                    target.password,
-                ),
-                (target.tls.is_some(), s.trust_server_certificate, &s.extra_roots),
-                (target.command_timeout, target.max_message, target.max_value),
-                (target.redshift, target.vertica, target.datavirtuality),
-            ))
-        });
+        let key = self
+            .query
+            .is_none()
+            .then(|| self.pool.0.key(&self.signed_in(&credential)));
         let reused = key.and_then(|k| self.pool.0.take(k));
         let conn = match reused {
             Some(c) => c,
@@ -928,6 +972,12 @@ impl PgSource {
         if let Some(l) = &self.listing {
             return Ok(l.clone());
         }
+        let list = self.shared("tables", Self::list_objects)?;
+        self.listing = Some(list.clone());
+        Ok(list)
+    }
+
+    fn list_objects(&mut self) -> Result<Vec<Object>, ConnectError> {
         let listing = if self.redshift {
             sql::REDSHIFT_OBJECTS
         } else if self.vertica {
@@ -943,8 +993,7 @@ impl PgSource {
             }
             r => r?,
         };
-        let list: Vec<Object> = r
-            .rows
+        Ok(r.rows
             .iter()
             .filter_map(|row| {
                 Some(Object {
@@ -961,9 +1010,7 @@ impl PgSource {
                     sized: row.len() > 4,
                 })
             })
-            .collect();
-        self.listing = Some(list.clone());
-        Ok(list)
+            .collect())
     }
 
     /// The quoted name of the table at `path`; a folding native query's root is the query as a
@@ -999,27 +1046,31 @@ impl PgSource {
         if let Some(c) = self.tables.get(name) {
             return Ok(c.clone());
         }
+        let cols = self.shared(&format!("columns of {name}"), |s| s.describe_table(name))?;
+        self.tables.insert(name.to_string(), cols.clone());
+        Ok(cols)
+    }
+
+    fn describe_table(&mut self, name: &str) -> Result<Vec<RemoteColumn>, ConnectError> {
         let text = sql::columns(name);
         let params = self.params.clone();
         // Vertica and Data Virtuality: the statement run as a simple query, any row of it refused
-        let cols: Vec<RemoteColumn> = if self.vertica || self.datavirtuality {
-            self.with(|c| c.simple_query(&text, 0))?.columns
-        } else {
-            let mut listed = self.listing.iter().flatten();
-            let loose = listed
-                .find(|o| sql::path(&[&o.schema, &o.item]) == name)
-                .map(|o| o.loose.clone())
-                .unwrap_or_default();
-            self.with(|c| c.describe(&text, &params))?
-                .iter()
-                .map(|f| match types::column(&f.name, f.type_oid) {
-                    c if loose.contains(&f.column) => types::under_c(c),
-                    c => c,
-                })
-                .collect()
-        };
-        self.tables.insert(name.to_string(), cols.clone());
-        Ok(cols)
+        if self.vertica || self.datavirtuality {
+            return Ok(self.with(|c| c.simple_query(&text, 0))?.columns);
+        }
+        let mut listed = self.listing.iter().flatten();
+        let loose = listed
+            .find(|o| sql::path(&[&o.schema, &o.item]) == name)
+            .map(|o| o.loose.clone())
+            .unwrap_or_default();
+        let fields = self.with(|c| c.describe(&text, &params))?;
+        Ok(fields
+            .iter()
+            .map(|f| match types::column(&f.name, f.type_oid) {
+                c if loose.contains(&f.column) => types::under_c(c),
+                c => c,
+            })
+            .collect())
     }
 
     /// The statement that reads `q`'s rows and whether it is sent as a simple query, values in
@@ -1139,7 +1190,9 @@ fn compares_text(pred: &Pred) -> bool {
         Pred::In { values, .. } => values.iter().any(|v| matches!(v, Literal::Text(_))),
         Pred::IsNull(_) | Pred::NotNull(_) => false,
         Pred::And(v) | Pred::Or(v) => v.iter().any(compares_text),
-        Pred::Collated { .. } => true,
+        Pred::Collated { .. } | Pred::AnyCase { .. } => true,
+        Pred::Not(p) => compares_text(p),
+        Pred::Among { filter, .. } => filter.iter().any(compares_text),
     }
 }
 
@@ -1292,6 +1345,29 @@ impl Source for PgSource {
         !self.datavirtuality
     }
 
+    fn folds_not(&self) -> bool {
+        self.folds_group()
+    }
+
+    fn folds_moments(&self) -> bool {
+        self.folds_fractions()
+    }
+
+    fn folds_fractions(&self) -> bool {
+        self.folds_join() && self.folds_upper_key()
+    }
+
+    fn named_within(&mut self, path: &[String]) -> Result<Option<String>, ConnectError> {
+        if !(self.folds_join() && self.folds_upper_key()) {
+            return Ok(None);
+        }
+        self.table(path).map(Some)
+    }
+
+    fn folds_any_case(&self) -> bool {
+        self.folds_upper_key()
+    }
+
     fn folds_products(&self) -> bool {
         !self.datavirtuality
     }
@@ -1318,7 +1394,9 @@ impl Source for PgSource {
         self.folds_union().then_some(RowsFolding {
             full_join: true,
             median: true,
+            average: true,
             exact_texts: true,
+            mixed_decimals: true,
         })
     }
 
@@ -1424,6 +1502,7 @@ impl Source for PgSource {
             conn: None,
             pool: self.pool.clone(),
             key: None,
+            told: self.told.clone(),
             listing: None,
             tables: HashMap::new(),
             keys: HashMap::new(),
