@@ -66,7 +66,7 @@ the page's DOM text, accessible names, `aria-disabled` and `data-testid` attribu
 report view's Save button; the saved PBIX's PBIR was read back. The recorded values are the
 corpus `crates/engine/tests/desktop/drill_g51.json`, played by the engine tests
 `crates/engine/tests/report/interact_drill_desktop_tests.rs`; the recording is repeatable with the
-interaction oracle ([interaction-oracle.md](../interaction-oracle.md#drill)).
+interaction oracle ([interaction-oracle.md](../dev/interaction-oracle.md#drill)).
 
 **The file.** `Sales(Year, Quarter, Month, Category, Product, Amount)` from an M `#table` (ten
 rows, 2024 and 2025, total 1,420.5), `Total = SUM(Sales[Amount])`, hierarchies `Calendar` (Year >

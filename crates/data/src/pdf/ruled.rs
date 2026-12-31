@@ -559,6 +559,7 @@ impl Grid {
             page,
             rows: table,
             bands: sheet.cols.iter().map(|c| (c.lo, c.hi)).collect(),
+            ruled: true,
         })
     }
 

@@ -38,6 +38,12 @@ pub trait Dialect {
     fn trim_end(&self, operand: &str) -> String {
         format!("RTRIM({operand})")
     }
+    /// Whether the text `operand`, under a binary collation, holds a character that is not printable
+    /// ASCII; `None`: not written in this dialect ([`crate::connect::Source::folds_any_case`]).
+    fn beyond_ascii(&self, operand: &str) -> Option<String> {
+        let _ = operand;
+        None
+    }
     /// The constant `v` a condition compares `column` with: [`Dialect::literal`].
     fn compared(&mut self, column: &str, v: &Literal) -> Result<String, String> {
         let _ = column;
@@ -76,6 +82,10 @@ pub trait Dialect {
     }
     /// The value of `column` as M reads it, for a dialect that holds values M reads as null.
     fn read(&self, column: &str) -> String {
+        self.ident(column)
+    }
+    /// `column` in the list of a `SELECT`, for a dialect that has to send some values otherwise.
+    fn selected(&self, column: &str) -> String {
         self.ident(column)
     }
     /// Whether two values of the type `ty` are equal or both null, as M's keys match, written so
@@ -124,6 +134,38 @@ pub fn predicate<D: Dialect + ?Sized>(d: &mut D, p: &Pred) -> Result<String, Str
             let c: &mut dyn Dialect = &mut Collating { d, collation };
             predicate(c, pred)?
         }
+        Pred::Not(p) => format!("CASE WHEN {} THEN 0 ELSE 1 END = 1", predicate(d, p)?),
+        Pred::AnyCase {
+            column,
+            values,
+            collation,
+        } => {
+            let any = Literal::Text(String::new());
+            let text = match collation {
+                Some(c) => d.collate(&d.ident(column), c),
+                None => d.operand(column, &any),
+            };
+            let odd = d
+                .beyond_ascii(&text)
+                .ok_or("this source does not say whether a text is ASCII")?;
+            if values.is_empty() {
+                return Ok(odd);
+            }
+            // (one side in capitals and the other so written: the comparison is the collation's, binary)
+            let upper = d.upper(&d.trim_end(&match collation {
+                Some(_) => text,
+                None => d.ident(column),
+            }));
+            let upper = match collation {
+                Some(c) => d.collate(&upper, c),
+                None => upper,
+            };
+            let listed: Vec<String> = values
+                .iter()
+                .map(|v| d.literal(&Literal::Text(v.to_ascii_uppercase())))
+                .collect::<Result<_, _>>()?;
+            format!("({upper} IN ({}) OR {odd})", listed.join(", "))
+        }
         Pred::Compare { column, op, value } => {
             let c = d.operand(column, value);
             let v = d.compared(column, value)?;
@@ -167,6 +209,9 @@ impl<D: Dialect + ?Sized> Dialect for Collating<'_, D> {
     }
     fn trim_end(&self, operand: &str) -> String {
         self.d.trim_end(operand)
+    }
+    fn beyond_ascii(&self, operand: &str) -> Option<String> {
+        self.d.beyond_ascii(operand)
     }
     fn compared(&mut self, column: &str, v: &Literal) -> Result<String, String> {
         self.d.compared(column, v)
@@ -674,15 +719,15 @@ pub fn select_limit<D: Dialect + ?Sized>(
         return of_groups(d, q, g, groups, (asc, desc));
     }
     let mut list: Vec<String> = match &q.columns {
-        None => all.iter().map(|c| d.ident(&c.name)).collect(),
-        Some(names) if names.is_empty() => all.iter().map(|c| d.ident(&c.name)).collect(),
+        None => all.iter().map(|c| d.selected(&c.name)).collect(),
+        Some(names) if names.is_empty() => all.iter().map(|c| d.selected(&c.name)).collect(),
         Some(names) => names
             .iter()
-            .map(|n| find_column(&all, n).map(|c| d.ident(&c.name)))
+            .map(|n| find_column(&all, n).map(|c| d.selected(&c.name)))
             .collect::<Result<_, _>>()?,
     };
     if q.columns.as_ref().is_some_and(|c| !c.is_empty()) && !q.joins.is_empty() {
-        list.extend(added.iter().map(|c| d.ident(&c.name)));
+        list.extend(added.iter().map(|c| d.selected(&c.name)));
     }
     let mut sql = format!(
         "SELECT {} FROM {from}",

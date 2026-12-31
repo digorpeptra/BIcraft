@@ -16,6 +16,14 @@ const MAX_COLUMNS: usize = 256;
 const ROW_GAP: f64 = 2.5;
 /// or this many with a line between them.
 const RULED_ROW_GAP: f64 = 6.0;
+/// or this many when they follow one another at the same distance, each with as many cells.
+const FAR_ROW_GAP: f64 = 6.0;
+/// The lines of one cell are at most this many font sizes apart.
+const CLOSE_LINE: f64 = 1.5;
+/// Distances that differ by less than this share are the same,
+const SAME_GAP: f64 = 0.1;
+/// and the lines of one cell are closer than its rows by at least this much.
+const LINE_GAP: f64 = 1.3;
 /// A line of running text covers at least this share of its column.
 const PROSE_FILL: f64 = 0.7;
 
@@ -28,6 +36,8 @@ pub struct Table {
     pub rows: Vec<Vec<Option<String>>>,
     /// Its columns' horizontal extents, left to right.
     pub(crate) bands: Vec<(f64, f64)>,
+    /// Lines are drawn around its cells.
+    pub(crate) ruled: bool,
 }
 
 /// What a page gives: its tables, top to bottom, and a single ruled row above them all, which is
@@ -49,11 +59,14 @@ pub(crate) fn find(
     let (hs, vs) = ruled::strokes(&text.rules);
     let grids = ruled::find(page, text, (&hs, &vs), enforce, tick)?;
     let mut found = grids.tables;
-    found.extend(aligned(page, layout::lines(grids.rest), &hs));
+    let lines = layout::lines(grids.rest);
+    let alone = alone(page, &lines);
+    found.extend(aligned(page, lines, &hs));
     found.sort_by(|a, b| b.0.total_cmp(&a.0));
     let lead = grids
         .single
         .into_iter()
+        .chain(alone)
         .max_by(|a, b| a.0.total_cmp(&b.0))
         .filter(|(_, bottom, _)| found.first().is_none_or(|(top, _)| top < bottom));
     Ok(Found {
@@ -76,7 +89,8 @@ pub(crate) fn join(pages: &[Page], multi: bool) -> Vec<Table> {
                 multi
                     && last.page.checked_add(1) == Some(t.page)
                     && match lead {
-                        true => same_edges(&last.bands, &t.bands),
+                        true if t.ruled => same_edges(&last.bands, &t.bands),
+                        true => same_columns(&last.bands, &t.bands) && same_kinds(last, t),
                         false => same_columns(&last.bands, &t.bands),
                     }
             });
@@ -92,6 +106,58 @@ pub(crate) fn join(pages: &[Page], multi: bool) -> Vec<Table> {
         }
     }
     out
+}
+
+/// The first line of a page as a row that may end the table of the page before, when it has three cells or
+/// more and no line is near it.
+fn alone(page: usize, lines: &[Line]) -> Option<(f64, f64, Table)> {
+    let first = lines
+        .first()
+        .filter(|l| (3..=MAX_COLUMNS).contains(&l.cells.len()))?;
+    if lines.get(1).is_some_and(|l| gap(first, l) <= ROW_GAP) {
+        return None;
+    }
+    let table = Table {
+        page,
+        rows: vec![first.cells.iter().map(|c| Some(c.text.clone())).collect()],
+        bands: first.cells.iter().map(|c| (c.x0, c.x1)).collect(),
+        ruled: false,
+    };
+    Some((first.y, first.y, table))
+}
+
+/// Whether the row of `t` has a number wherever the rows of `last` under the first have one, in one column at
+/// least: the running title of a page does not.
+fn same_kinds(last: &Table, t: &Table) -> bool {
+    let row = t.rows.first().map(Vec::as_slice).unwrap_or_default();
+    let mut some = false;
+    for (i, cell) in row.iter().enumerate() {
+        let mut above = last
+            .rows
+            .iter()
+            .skip(1)
+            .filter_map(|r| r.get(i)?.as_deref())
+            .peekable();
+        if above.peek().is_some() && above.all(is_number) {
+            some = true;
+            if !cell.as_deref().is_some_and(is_number) {
+                return false;
+            }
+        }
+    }
+    some
+}
+
+/// Whether a text is a number, whatever the country that wrote it.
+fn is_number(t: &str) -> bool {
+    t.contains(|c: char| c.is_ascii_digit())
+        && !t.contains(|c: char| c.is_alphabetic())
+        && !t.contains(['/', ':'])
+}
+
+/// How many font sizes the line `b` is under `a`.
+fn gap(a: &Line, b: &Line) -> f64 {
+    (a.y - b.y) / a.size.max(b.size).max(f64::MIN_POSITIVE)
 }
 
 /// Whether two tables' columns have the same edges.
@@ -115,10 +181,13 @@ fn aligned(page: usize, lines: Vec<Line>, hs: &[Stroke]) -> Vec<(f64, Table)> {
     let mut out = Vec::new();
     let mut block: Vec<Line> = Vec::new();
     let mut bands: Vec<(f64, f64)> = Vec::new();
-    for line in lines {
+    let regular = regular(&lines);
+    for (i, line) in lines.into_iter().enumerate() {
         let near = block.last().is_some_and(|p| {
-            let gap = (p.y - line.y) / p.size.max(line.size).max(f64::MIN_POSITIVE);
-            gap <= ROW_GAP || (gap <= RULED_ROW_GAP && ruled_between(p, &line, hs))
+            let gap = gap(p, &line);
+            gap <= ROW_GAP
+                || (gap <= RULED_ROW_GAP && ruled_between(p, &line, hs))
+                || (gap <= FAR_ROW_GAP && regular.get(i) == Some(&true))
         });
         if near && extend(&mut bands, &line) {
             block.push(line);
@@ -133,6 +202,112 @@ fn aligned(page: usize, lines: Vec<Line>, hs: &[Stroke]) -> Vec<(f64, Table)> {
     }
     finish(page, block, &bands, &mut out);
     out
+}
+
+/// Whether each line follows the one above it in a table set wide: as many cells in the first line of each row, and
+/// one distance between the rows, over three rows of three cells or more, or over four of two, which may be anything
+/// else. The lines close under the first one of a row, with fewer cells and no number, are its own.
+fn regular(lines: &[Line]) -> Vec<bool> {
+    let mut heads: Vec<usize> = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        let above = i.checked_sub(1).and_then(|b| lines.get(b));
+        let first = heads.last().and_then(|h| lines.get(*h));
+        let goes_on = above.is_some_and(|a| gap(a, l) <= CLOSE_LINE)
+            && first.is_some_and(|f| l.cells.len() < f.cells.len())
+            && !l.cells.iter().any(|c| is_number(&c.text));
+        if !goes_on {
+            heads.push(i);
+        }
+    }
+    // how far the row `r` is from the last line of the one above it
+    let alike = |r: usize| -> Option<f64> {
+        let (before, at) = (*heads.get(r.checked_sub(1)?)?, *heads.get(r)?);
+        let (a, b) = (lines.get(before)?, lines.get(at)?);
+        let last = lines.get(at.checked_sub(1)?)?;
+        (a.cells.len() > 1 && a.cells.len() == b.cells.len()).then(|| gap(last, b))
+    };
+    let mut out = vec![false; lines.len()];
+    let mut from = 1;
+    while from < heads.len() {
+        let mut to = from + 1;
+        if let Some(first) = alike(from) {
+            let same = |g: f64| (first - g).abs() <= SAME_GAP * first.max(g);
+            while alike(to).is_some_and(same) {
+                to += 1;
+            }
+            let wide = heads
+                .get(from)
+                .and_then(|h| lines.get(*h))
+                .is_some_and(|l| l.cells.len() > 2);
+            if to - from >= if wide { 2 } else { 3 } {
+                for h in heads.iter().take(to).skip(from) {
+                    if let Some(r) = out.get_mut(*h) {
+                        *r = true;
+                    }
+                }
+            }
+        }
+        from = to;
+    }
+    out
+}
+
+/// The lines of a block that go on in the cells above them joined to these: they are closer to the line above
+/// than the rows are to one another, leave a column empty, start no column that the line above has empty, and
+/// hold no number.
+fn unwrapped(block: &mut Vec<Line>, bands: &[(f64, f64)]) {
+    let gaps: Vec<f64> = block
+        .windows(2)
+        .map(|w| match w {
+            [a, b] => gap(a, b),
+            _ => 0.0,
+        })
+        .collect();
+    let least = gaps.iter().copied().fold(f64::INFINITY, f64::min);
+    let close = |g: f64| g <= least * (1.0 + SAME_GAP);
+    if least <= 0.0
+        || gaps.iter().all(|g| close(*g))
+        || gaps.iter().any(|g| !close(*g) && *g < least * LINE_GAP)
+    {
+        return;
+    }
+    let band = |c: &layout::Cell| bands.iter().position(|b| b.0 <= c.x1 && c.x0 <= b.1);
+    let mut filled: Vec<Option<usize>> = Vec::new();
+    for (i, l) in block.iter().enumerate() {
+        let on = i
+            .checked_sub(1)
+            .and_then(|b| gaps.get(b))
+            .is_some_and(|g| close(*g));
+        if on {
+            let goes_on = |c: &layout::Cell| filled.contains(&band(c)) && !is_number(&c.text);
+            if l.cells.len() >= bands.len() || !l.cells.iter().all(goes_on) {
+                return;
+            }
+        } else {
+            filled = l.cells.iter().map(band).collect();
+        }
+    }
+    let mut out: Vec<Line> = Vec::with_capacity(block.len());
+    for (i, l) in std::mem::take(block).into_iter().enumerate() {
+        let on = i
+            .checked_sub(1)
+            .and_then(|b| gaps.get(b))
+            .is_some_and(|g| close(*g));
+        match out.last_mut().filter(|_| on) {
+            Some(row) => {
+                for c in l.cells {
+                    let of = band(&c);
+                    if let Some(to) = row.cells.iter_mut().find(|x| band(x) == of) {
+                        to.text.push(' ');
+                        to.text.push_str(&c.text);
+                        (to.x0, to.x1) = (to.x0.min(c.x0), to.x1.max(c.x1));
+                    }
+                }
+            }
+            None => out.push(l),
+        }
+    }
+    *block = out;
 }
 
 /// Whether one horizontal line, or two close together, runs between two rows of text, `above` and
@@ -208,6 +383,7 @@ fn is_prose(block: &[Line], bands: &[(f64, f64)]) -> bool {
 }
 
 fn finish(page: usize, mut block: Vec<Line>, bands: &[(f64, f64)], out: &mut Vec<(f64, Table)>) {
+    unwrapped(&mut block, bands);
     while block.last().is_some_and(|l| l.cells.len() < 2) {
         block.pop();
     }
@@ -221,6 +397,7 @@ fn finish(page: usize, mut block: Vec<Line>, bands: &[(f64, f64)], out: &mut Vec
                 page,
                 rows: layout::place(block, bands),
                 bands: bands.to_vec(),
+                ruled: false,
             },
         ));
     }

@@ -297,7 +297,7 @@ pub(crate) fn file_convert(s: &mut Session, p: &Value) -> Result<Value, String> 
     if let Some(root) = p.get("data_root").filter(|v| !v.is_null()) {
         open.insert("data_root".into(), root.clone());
     }
-    private
+    let opened = private
         .execute("file.open", &Value::Object(open))
         .map_err(|e| crate::refusal::not_opened("", from, &e))?;
     let mut params = Map::new();
@@ -317,6 +317,9 @@ pub(crate) fn file_convert(s: &mut Session, p: &Value) -> Result<Value, String> 
     let mut out = private.execute("file.save_as", &Value::Object(params))?;
     if let Some(o) = out.as_object_mut() {
         o.insert("from".into(), json!(from));
+        if let Some(warnings) = o.get_mut("warnings").and_then(Value::as_array_mut) {
+            warnings.extend(crate::disk::interrupted_in(&opened).map(|w| json!(w)));
+        }
     }
     Ok(out)
 }
@@ -1244,6 +1247,7 @@ pub(crate) fn source_data(
             if written.is_err() && !asked.is_empty() {
                 // their queries do not run here: the rows shown are written, and said to be older
                 said.clear();
+                let model = crate::newest_rows::marked(&cached, &model, &|_| None);
                 written = with_edits(s, part, &model, kept, &[], &mut said);
                 let names: Vec<&str> = asked.iter().map(String::as_str).collect();
                 said.push(format!(
@@ -1485,14 +1489,15 @@ fn write_package(path: &Path, mut package: bicraft_opc::Package) -> Result<Writt
     })?;
     drop(package);
     let mut written = read_written(path, open_written(r.temp_path()))?;
-    r.commit(None).map_err(|e| unsaved(&e))?;
+    let r = r.ready(None).map_err(|e| unsaved(&e))?;
+    let put = bicraft_opc::FileSource::new(r.temp_path()).map_err(|e| unsaved(&e))?;
+    r.put().map_err(|e| unsaved(&e))?;
     bicraft_env::deadline::placed();
     if let Source::Package { package, .. } = &mut written.source
         && package.has_deferred()
     {
-        let source = bicraft_opc::FileSource::new(path).map_err(|e| format!("{}: {e}", path.display()))?;
         package
-            .rebind_deferred(std::sync::Arc::new(source))
+            .rebind_deferred(std::sync::Arc::new(put.renamed(path)))
             .map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(written)

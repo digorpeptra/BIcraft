@@ -1,4 +1,4 @@
-// BIcraft's visual runtime (docs/community-visuals.md "Runtime"): the landing page a visual shows
+// BIcraft's visual runtime (docs/dev/community-visuals.md "Runtime"): the landing page a visual shows
 // while its required roles have no field (the visual declares `supportsLandingPage` and
 // `supportsEmptyDataView`, so the host updates it without data), and short messages.
 "use strict";

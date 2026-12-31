@@ -56,6 +56,8 @@ part unpacks it as it is read. So:
 - **URL** (`source.navigate {kind: web}`): an address whose name ends in `.zip`, or that gives an archive which is not an
   Office or OpenDocument document, lists as a file does, `Archive` being `Binary.Buffer(Web.Contents(url))`. It is asked for once:
   the items are found in a copy in a temporary folder, removed after. An archive a service sends is held whole, within `max_bytes`.
+- **A folder's archives in one table** (2026-12-31): in a local folder of 2 to 1,000 `.zip` files whose CSV files all have the same headers,
+  an item appends them (`… archives (combined)`). The query lists the folder at each refresh, so an archive put there later comes with it.
 - **Folder** (local, SharePoint, Hadoop, Azure Storage): after the folder's own items, those of its `.zip` files, named after
   the archive (`sales jan`); `Archive` is `Binary.Buffer(<the file list>{[#"Folder Path"=…, Name=…]}[Content])`. The first 20 archives are opened, and
   no more once those a service sent pass `max_bytes`; the others are listed with that reason.

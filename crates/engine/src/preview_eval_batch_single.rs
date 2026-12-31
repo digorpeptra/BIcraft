@@ -1,4 +1,4 @@
-//! Rows of a frame evaluated one by one in the plan by blocks (`docs/batch-evaluation.md`, "One row at a time"): where an
+//! Rows of a frame evaluated one by one in the plan by blocks (`docs/dev/batch-evaluation.md`, "One row at a time"): where an
 //! operator cannot hold the filters of all the rows at once, each different row is a frame of its own, whose filters are common
 //! ones of the store. It is the same plan, slower: a scan for each row, stopped when asked to and within the memory of the query.
 //!
@@ -150,6 +150,22 @@ impl Run<'_, '_, '_> {
             Some(k) => self.table(&k.table, f),
             None => refuse("a filter that is not there"),
         }
+    }
+
+    /// Keeps the one table `t` that `c` filters the rows of `f` by, which is made already.
+    pub(super) fn give(&mut self, c: &Calc, f: &Rc<Frame>, t: Tables) {
+        let rows = lists(&t.cell, t.rel.n, t.count);
+        let of = self.table_of_rows(&t, f.n);
+        self.given.push(Given {
+            of: std::ptr::from_ref(c),
+            at: Rc::clone(f),
+            tables: vec![(t, rows, of)],
+        });
+    }
+
+    /// Whether the tables that `c` filters by are made already, for all the rows that are asked one by one.
+    pub(super) fn is_given(&self, c: &Calc) -> bool {
+        self.given.iter().any(|g| std::ptr::eq(g.of, c))
     }
 
     fn given_table(&mut self, c: &Calc, i: usize, f: &Rc<Frame>) -> Out<Option<Tables>> {
@@ -566,7 +582,16 @@ impl Run<'_, '_, '_> {
                     });
                     continue;
                 }
-                let filters = self.eng.tab_filters(&around, &tab)?;
+                let filters = match self.made_by_rels(&k.table, &f.ctx.base.rels, 0) {
+                    Some(rels) => {
+                        let there = FCtx {
+                            rels,
+                            ..around.child()
+                        };
+                        self.eng.tab_filters(&there, &tab)?
+                    }
+                    None => self.eng.tab_filters(&around, &tab)?,
+                };
                 effects.push(match k.dates {
                     true => self.eng.set_effect(filters, k.keep),
                     false => ArgEff::Set {

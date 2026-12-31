@@ -5,6 +5,9 @@
 "use strict";
 
 import { baseDirection } from "./direction";
+import { Identity, identityIn, parted } from "./marks";
+import { laidPattern } from "./pictures";
+import { r2 } from "./style";
 
 const SVG = "http://www.w3.org/2000/svg";
 /** A prefix unique to this copy of the runtime, so two visuals' gradient ids never meet. */
@@ -52,13 +55,13 @@ function make(name: string, attrs: { [k: string]: any }): Element {
     return e;
 }
 
-/** The id of a vertical gradient from `top` to `bottom` in the svg's defs. */
-function gradient(svg: Element, top: string, bottom: string): string {
+/** The id of a gradient from `top` down to `bottom` in the svg's defs, or from left to right when `turned`. */
+function gradient(svg: Element, top: string, bottom: string, turned: boolean): string {
     const s = stateOf(svg);
-    const key = "g" + top + bottom;
+    const key = "g" + top + bottom + (turned ? "r" : "");
     if (!s.ids[key]) {
         const id = `${PREFIX}-${counter++}`;
-        const g = make("linearGradient", { id, x1: 0, y1: 0, x2: 0, y2: 1 });
+        const g = make("linearGradient", { id, x1: 0, y1: 0, x2: turned ? 1 : 0, y2: turned ? 0 : 1 });
         g.appendChild(make("stop", { offset: 0, "stop-color": top }));
         g.appendChild(make("stop", { offset: 1, "stop-color": bottom }));
         defsOf(svg, s).appendChild(g);
@@ -81,27 +84,71 @@ function shadow(svg: Element, size: number): string {
     return s.ids[key];
 }
 
+/** The id of the shadow `c` of an identity (`x`, `y`, blur `b`, colour `c`, opacity `o`) under a mark `w` by `h`. */
+function cast(svg: Element, c: Prim, w: number, h: number): string {
+    const s = stateOf(svg);
+    // the room it takes round the mark, in shares of the mark that few filters serve
+    const reach = (by: number, side: number) => {
+        let share = 0.5;
+        while (share < 64 && share * side < Math.abs(by) + 1.5 * c.b) {
+            share *= 2;
+        }
+        return share;
+    };
+    const [rx, ry] = [reach(c.x, w), reach(c.y, h)];
+    const key = "c" + [c.x, c.y, c.b, c.c, c.o, rx, ry].join(" ");
+    if (!s.ids[key]) {
+        const id = `${PREFIX}-${counter++}`;
+        const f = make("filter", { id, x: -rx, y: -ry, width: 1 + 2 * rx, height: 1 + 2 * ry });
+        f.appendChild(make("feDropShadow", { dx: c.x, dy: c.y, stdDeviation: c.b / 2, "flood-color": c.c, "flood-opacity": c.o }));
+        defsOf(svg, s).appendChild(f);
+        s.ids[key] = id;
+    }
+    return s.ids[key];
+}
+
 /**
  * The id of a hatching (contrast.ts `Ink`): diagonals one way and the other, level lines, upright
  * lines, crossed diagonals, dots, a grid; wider from the ninth on, where they start again with
  * the empty fill. `back` empty: see-through.
  */
 function hatching(svg: Element, n: number, ink: string, back: string): string {
+    return pattern(svg, n % 8, Math.floor(n / 8) % 2 === 1 ? 10 : 6, 1.6, 1.4, ink, back);
+}
+
+/** Specks of the paper grain in a tile of 64 px (inks.rs `SPECKS`). */
+const SPECKS = 44;
+
+/**
+ * The id of the pattern `kind` every `step` pixels in lines `thick` wide or dots of radius `dot`:
+ * those of `hatching`, bricks (8) and a paper's grain (9). High contrast and the identities
+ * (./identity) draw with it.
+ */
+function pattern(svg: Element, kind: number, step: number, thick: number, dot: number, ink: string, back: string): string {
     const s = stateOf(svg);
-    const key = "h" + n + ink + back;
+    const key = "h" + [kind, step, thick, dot].join(" ") + ink + back;
     if (!s.ids[key]) {
         const id = `${PREFIX}-${counter++}`;
-        const step = Math.floor(n / 8) % 2 === 1 ? 10 : 6;
-        const kind = n % 8;
+        const side = kind === 8 ? 2 * step : step;
         const turn = kind === 1 || kind === 2 || kind === 5 ? 45 : 0;
-        const g = make("pattern", { id, width: step, height: step, patternUnits: "userSpaceOnUse", patternTransform: `rotate(${turn})` });
+        const g = make("pattern", { id, width: side, height: side, patternUnits: "userSpaceOnUse", patternTransform: `rotate(${turn})` });
         if (back !== "") {
-            g.appendChild(make("rect", { x: 0, y: 0, width: step, height: step, fill: back }));
+            g.appendChild(make("rect", { x: 0, y: 0, width: side, height: side, fill: back }));
         }
-        const level = () => g.appendChild(make("rect", { x: 0, y: 0, width: step, height: 1.6, fill: ink }));
-        const upright = () => g.appendChild(make("rect", { x: 0, y: 0, width: 1.6, height: step, fill: ink }));
+        const level = () => g.appendChild(make("rect", { x: 0, y: 0, width: step, height: thick, fill: ink }));
+        const upright = () => g.appendChild(make("rect", { x: 0, y: 0, width: thick, height: step, fill: ink }));
         if (kind === 6) {
-            g.appendChild(make("circle", { cx: step / 2, cy: step / 2, r: 1.4, fill: ink }));
+            g.appendChild(make("circle", { cx: step / 2, cy: step / 2, r: dot, fill: ink }));
+        }
+        if (kind === 8) {
+            for (const [x, y, w, h] of [[0, 0, side, thick], [0, step, side, thick], [0, 0, thick, step], [step, step, thick, step]]) {
+                g.appendChild(make("rect", { x, y, width: w, height: h, fill: ink }));
+            }
+        }
+        if (kind === 9) {
+            for (let i = 0; i < SPECKS; i++) {
+                g.appendChild(make("circle", { cx: (i * 37 + 11) % 64, cy: (i * i * 7 + i * 23 + 5) % 64, r: 0.4 + (i % 4) * 0.12, fill: ink }));
+            }
         }
         if (kind === 2 || kind === 3 || kind === 5 || kind === 7) {
             level();
@@ -111,6 +158,17 @@ function hatching(svg: Element, n: number, ink: string, back: string): string {
         }
         defsOf(svg, s).appendChild(g);
         s.ids[key] = id;
+    }
+    return s.ids[key];
+}
+
+/** The id of the definition `key` of the svg, built the first time. */
+function defined(svg: Element, key: string, build: (id: string) => Element): string {
+    const s = stateOf(svg);
+    if (!s.ids[key]) {
+        const id = `${PREFIX}-${counter++}`;
+        s.ids[key] = id;
+        defsOf(svg, s).appendChild(build(id));
     }
     return s.ids[key];
 }
@@ -136,6 +194,21 @@ export function cornerPath(x: number, y: number, w: number, h: number, r: number
     ].join("");
 }
 
+/** The outline of a bar whose free end leans by `s` pixels, all of them before the value: its furthest point is at the value. */
+export function slantPath(x: number, y: number, w: number, h: number, s: number, sq: string): string {
+    const [r, b] = [x + w, y + h];
+    const pts = sq === "b" ? [[x, y + s], [r, y], [r, b], [x, b]] : sq === "t" ? [[x, y], [r, y], [r, b], [x, b - s]] : sq === "l" ? [[x, y], [r, y], [r - s, b], [x, b]] : [[x, y], [r, y], [r, b], [x + s, b]];
+    return "M" + pts.map((q) => q[0] + "," + q[1]).join("L") + "Z";
+}
+
+/** The size of a mark's box. */
+function boxOf(p: Prim): number[] {
+    if (p.t !== "poly") {
+        return p.t === "circle" ? [2 * p.r, 2 * p.r] : [p.w, p.h];
+    }
+    return [0, 1].map((k) => Math.max(...p.points.map((q: number[]) => q[k])) - Math.min(...p.points.map((q: number[]) => q[k])));
+}
+
 /**
  * The element of `p` drawn with its decorations: `el` (the plain element the visual made) with
  * them added, or a path in its place for a rectangle with a square side. `svg` takes the
@@ -146,39 +219,59 @@ export function decorate(svg: Element, p: Prim, el: Element | null): Element | n
         return el;
     }
     let out = el;
-    if (p.t === "rect" && p.rx > 0) {
+    if (p.t === "rect" && (p.rx > 0 || p.slant > 0)) {
         if (p.sq) {
-            out = make("path", { d: cornerPath(p.x, p.y, Math.max(p.w, 0), Math.max(p.h, 0), p.rx, p.sq) });
+            const [w, h] = [Math.max(p.w, 0), Math.max(p.h, 0)];
+            out = make("path", { d: p.slant > 0 ? slantPath(p.x, p.y, w, h, p.slant, p.sq) : cornerPath(p.x, p.y, w, h, p.rx, p.sq) });
             for (const a of ["fill", "fill-opacity", "stroke", "stroke-width"]) {
                 const v = el.getAttribute(a);
                 if (v !== null) {
                     out.setAttribute(a, v);
                 }
             }
+            if (p.slant > 0) {
+                // (a sharp corner's outline would go past the value)
+                out.setAttribute("stroke-linejoin", "round");
+            }
         } else {
             out.setAttribute("rx", String(p.rx));
             out.setAttribute("ry", String(p.rx));
         }
     }
-    if ((p.t === "rect" || p.t === "circle") && typeof p.grad === "string" && p.grad !== "") {
-        out.setAttribute("fill", `url(#${gradient(svg, p.grad, p.fill)})`);
+    if ((p.t === "rect" || p.t === "circle" || p.t === "poly") && typeof p.grad === "string" && p.grad !== "") {
+        out.setAttribute("fill", `url(#${gradient(svg, p.grad, p.fill, p.turn === "r")})`);
     }
     if ((p.t === "rect" || p.t === "circle" || (p.t === "poly" && p.sw > 0)) && typeof p.stroke === "string" && p.stroke !== "") {
         out.setAttribute("stroke", p.stroke);
         out.setAttribute("stroke-width", String(p.sw > 0 ? p.sw : 1));
     }
+    // an identity's pattern and shadow (./identity)
+    if (p.pat) {
+        const s = p.pat.s;
+        out.setAttribute("fill", `url(#${pattern(svg, p.pat.n, s, r2(s * (p.pat.n === 8 ? 0.16 : 0.32)), r2(s * 0.22), p.pat.ink, p.pat.back)})`);
+    }
+    if (p.pic) {
+        const id = laidPattern((key, build) => defined(svg, key, build), p);
+        if (id !== "") {
+            out.setAttribute("fill", `url(#${id})`);
+        }
+    }
+    if (p.cast) {
+        const [w, h] = boxOf(p);
+        out.setAttribute("filter", `url(#${cast(svg, p.cast, Math.max(w, 1), Math.max(h, 1))})`);
+    }
     // high contrast (contrast.ts): a hatching, a line's dashes, an edge under the fill, a text's halo
     if (p.hatch) {
         out.setAttribute("fill", `url(#${hatching(svg, p.hatch.n, p.hatch.ink, p.hatch.back)})`);
     }
-    if (p.t === "path" && p.dash) {
+    if ((p.t === "path" || p.t === "line") && p.dash) {
         out.setAttribute("stroke-dasharray", p.dash);
         out.setAttribute("stroke-linecap", "butt");
     }
-    if (p.under || p.halo) {
+    if (p.under || (p.halo && p.t !== "icon")) {
         out.setAttribute("paint-order", "stroke");
     }
-    if (p.halo) {
+    if (p.halo && p.t !== "icon") {
         out.setAttribute("stroke", p.halo);
         out.setAttribute("stroke-width", "3");
         out.setAttribute("stroke-linejoin", "round");
@@ -199,6 +292,19 @@ export function decorate(svg: Element, p: Prim, el: Element | null): Element | n
     if (p.t === "text" && p.underline) {
         out.setAttribute("text-decoration", "underline");
     }
+    if (p.t === "text" && p.spacing) {
+        out.setAttribute("letter-spacing", String(p.spacing));
+    }
+    if (p.t === "text" && p.figures) {
+        (out as any).style.fontVariantNumeric = p.figures === "old" ? "oldstyle-nums" : "lining-nums";
+    }
+    if (p.t === "text" && p.plate && p.text !== "") {
+        // a text over a pattern: the page's colour round its letters
+        out.setAttribute("paint-order", "stroke");
+        out.setAttribute("stroke", p.plate);
+        out.setAttribute("stroke-width", "6");
+        out.setAttribute("stroke-linejoin", "round");
+    }
     if (p.t === "text" && stateOf(svg).rtl) {
         // each text its own base direction; from right to left, SVG's `start` is the right end
         const dir = baseDirection(String(p.text));
@@ -214,10 +320,26 @@ export function decorate(svg: Element, p: Prim, el: Element | null): Element | n
         const from = side === "b" || side === "t" ? "scale(1, 0.001)" : side === "l" || side === "r" ? "scale(0.001, 1)" : "scale(0.6)";
         out.setAttribute("class", ((out.getAttribute("class") || "") + " bicraft-grow").trim());
         out.setAttribute("style", `--bc-o: ${origin}; --bc-s: ${from}`);
-    } else if (p.t === "line" || p.t === "path" || p.t === "text") {
+    } else if (p.t === "line" || p.t === "path" || p.t === "text" || p.t === "icon") {
         out.setAttribute("class", ((out.getAttribute("class") || "") + " bicraft-fade").trim());
     }
     return out;
+}
+
+/** The element of an icon beside a value (./value_icons): its path stroked with round ends, a part of it alone when it is cut, over a wider line of `halo` in high contrast. A screen reader hears the value's name, not the icon. */
+export function iconElement(p: Prim): Element {
+    const [from, part] = p.cut || ["b", 1];
+    const upright = from === "b" || from === "t";
+    const [w, h] = upright ? [24, 24 * part] : [24 * part, 24];
+    const [x, y] = [from === "r" ? 24 - w : 0, from === "b" ? 24 - h : 0];
+    const one = p.side / 24;
+    const box = make("svg", { x: r2(p.x + x * one), y: r2(p.y + y * one), width: r2(w * one), height: r2(h * one), viewBox: [x, y, w, h].map(r2).join(" "), "aria-hidden": "true", "pointer-events": "none" });
+    const line = (stroke: string, width: number) => box.appendChild(make("path", { d: p.art, fill: "none", stroke, "stroke-width": width, "stroke-linecap": "round", "stroke-linejoin": "round" }));
+    if (p.halo) {
+        line(p.halo, 6);
+    }
+    line(p.stroke, 2);
+    return box;
 }
 
 /** Whether the entry animation may play: the look asks for it, no high contrast, no reduced motion. */
@@ -233,14 +355,37 @@ export function motionAllowed(motion: boolean, highContrast: boolean): boolean {
     }
 }
 
+/** What a layout takes from the report. */
+export interface HostTheme {
+    /** The room the ground and the title leave a visual with a zone set (./zones). */
+    area?: number[];
+    colors: string[];
+    background?: string;
+    identity?: Identity;
+    /** The data view's own objects, which say what the report sets. */
+    objects?: any;
+}
+
 /**
  * The report theme's data colours as the host gives them (`host.colorPalette`, keys "0" to "7"
  * in order) and its background (`colorPalette.background`, outside high contrast), as the
- * layouts' `theme` (`{colors, background?}`); empty without a palette.
+ * layouts' `theme` (`{colors, background?}`); empty without a palette. With it the visual identity
+ * `objects` (the data view's) hold: high contrast wins over it.
  */
-export function hostTheme(host: any): { colors: string[]; background?: string } {
+export function hostTheme(host: any, objects?: any): HostTheme {
     const colors: string[] = [];
-    const out: { colors: string[]; background?: string } = { colors };
+    const out: HostTheme = { colors };
+    const all = identityIn(objects);
+    const plain = host && host.colorPalette && host.colorPalette.isHighContrast === true;
+    // (high contrast keeps where the parts stand, and the icons)
+    const kept = plain && all && all.icons ? Object.assign({}, parted(all, true), { icons: all.icons }) : parted(all, true);
+    const id = plain ? kept : all;
+    if (id) {
+        out.identity = id;
+    }
+    if (objects) {
+        out.objects = objects;
+    }
     try {
         const p = host ? host.colorPalette : null;
         if (p && typeof p.getColor === "function") {

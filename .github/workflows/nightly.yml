@@ -1,7 +1,7 @@
 # Nightly: what the gate leaves out to stay near ten minutes (docs/ci.md).
 #
 # - heavy (Linux, Windows): `cargo xtask heavy`, the heavy tests of xtask/src/heavy.rs (big-volume
-#   variants of gate tests) and the gate's fuzz and differential loops run longer;
+#   variants of gate tests) and the gate's fuzz and differential loops run longer, in three parts;
 # - latest-stable (Linux): the whole gate (`cargo xtask ci`) on the latest stable Rust, so a new
 #   release's lints and behaviour show up here before RUST_TOOLCHAIN in ci.yml is bumped.
 #
@@ -33,13 +33,14 @@ env:
 
 jobs:
   heavy:
-    name: heavy tests (${{ matrix.os }})
+    name: heavy tests (${{ matrix.os }}, part ${{ matrix.part }} of 3)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+        part: [1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -68,13 +69,13 @@ jobs:
           tool: ${{ env.NEXTEST }}
 
       - name: cargo xtask heavy
-        run: cargo xtask heavy
+        run: cargo xtask heavy --part ${{ matrix.part }}/3
 
       - name: Test report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: heavy-junit-${{ matrix.os }}
+          name: heavy-junit-${{ matrix.os }}-${{ matrix.part }}
           path: target/nextest/heavy/junit.xml
           if-no-files-found: ignore
 

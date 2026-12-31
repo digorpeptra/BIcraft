@@ -151,7 +151,13 @@ impl Host for Stdio1 {
 }
 
 fn mcp() -> (Kill, Stdio1) {
+    mcp_with(None)
+}
+
+/// `temp`: the temporary folder the program has for its own, as in a container.
+fn mcp_with(temp: Option<&Path>) -> (Kill, Stdio1) {
     let mut c = program()
+        .envs(temp.map(|t| ("TMPDIR", t)))
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -407,13 +413,20 @@ fn a_killed_server_leaves_a_whole_pbix_and_every_edit() {
 /// Two programs save the same file: each save is whole, and the one that comes second is told.
 #[test]
 fn two_programs_saving_one_project_never_lose_a_save() {
-    for ext in ["pbip", "pbix"] {
+    // on Unix, each in a container of its own too: they share no lock, only the folder
+    let apart: &[bool] = if cfg!(unix) { &[false, true] } else { &[false] };
+    for (ext, apart) in ["pbip", "pbix"]
+        .iter()
+        .flat_map(|e| apart.iter().map(move |a| (*e, *a)))
+    {
         let dir = TempDir::new("crash-two");
         let path = start(&dir, ext);
         let shown = path.display().to_string();
         let rounds = number("BICRAFT_CRASH_ROUNDS", 8).min(60);
         let one = |who: u64| {
-            let (_child, mut h) = mcp();
+            let temp = dir.join(format!("temp{who}"));
+            std::fs::create_dir_all(&temp).unwrap();
+            let (_child, mut h) = mcp_with(apart.then_some(&temp));
             let (mut saved, mut refused) = (0u64, 0u64);
             for _ in 0..rounds {
                 let r = h
@@ -460,9 +473,9 @@ fn two_programs_saving_one_project_never_lose_a_save() {
         let mut s = Session::new();
         run(&mut s, "file.open", json!({"path": path}));
         // each save answered is one step: none was written over
-        assert_eq!(stamp(&s), a.0 + b.0, "{ext}: {a:?} {b:?}");
+        assert_eq!(stamp(&s), a.0 + b.0, "{ext}, apart {apart}: {a:?} {b:?}");
         assert!(left(&dir).is_empty());
-        eprintln!("{ext}: (saved, refused) {a:?} {b:?}");
+        eprintln!("{ext}, apart {apart}: (saved, refused) {a:?} {b:?}");
     }
 }
 
@@ -653,6 +666,8 @@ fn an_interrupted_save_is_said_by_whichever_command_meets_it() {
     let folder = path.parent().unwrap();
     let shown = |p: &Path| p.display().to_string();
     let open = json!({"path": folder}).to_string();
+    let copy = json!({"path": path, "out": dir.join("copy/Copy.pbip")}).to_string();
+    let both = json!({"a": path, "b": path}).to_string();
     for (what, args) in [
         (
             "the folder opened",
@@ -662,6 +677,15 @@ fn an_interrupted_save_is_said_by_whichever_command_meets_it() {
             "a run on the project",
             vec!["run".into(), "--open".into(), shown(&path)],
         ),
+        (
+            "a comparison by command",
+            vec!["run".into(), "--cmd".into(), format!("file.diff={both}")],
+        ),
+        (
+            "a redacted copy",
+            vec!["run".into(), "--cmd".into(), format!("file.redact={copy}")],
+        ),
+        ("a comparison", vec!["diff".into(), shown(&path), shown(&path)]),
         (
             "a merge",
             vec!["merge".into(), shown(&path), shown(&path), shown(&path)],

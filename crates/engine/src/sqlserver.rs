@@ -6,7 +6,7 @@
 //! the environment variables `BICRAFT_SQLSERVER_USER` / `BICRAFT_SQLSERVER_PASSWORD`. They are
 //! read when a connection opens. Every connector of the session shares the session's pool of
 //! idle connections (`Session::sql_pool`), so the evaluations of a visual log in once. See
-//! docs/formats/tds.md and docs/mcp.md, "Get data".
+//! docs/formats/tds.md and docs/dev/mcp.md, "Get data".
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -155,7 +155,8 @@ pub(crate) fn connector(s: &Session) -> Result<Arc<SqlServerConnector>, String> 
             Arc::new(move |server: &str| credential(&store, &sign_ins, server)),
             settings,
         )
-        .with_pool(s.sql_pool.clone()),
+        .with_pool(s.sql_pool.clone())
+        .with_told(crate::call_scope::told_now()),
     ))
 }
 
@@ -207,6 +208,10 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
     // without a kind, the parameter only OpenSearch's AWS sign-in takes
     if opt_str(p, "kind")?.is_none() && p.get("region").is_some() {
         return crate::opensearch::source_credentials(s, p);
+    }
+    // without a kind, the parameter only a Databricks workspace takes
+    if opt_str(p, "kind")?.is_none() && p.get("external_links").is_some() {
+        return crate::cloud_tokens::source_credentials(s, p, "databricks");
     }
     // a web source's credential: its kind, or without a kind a parameter only web sources take
     let web = match opt_str(p, "kind")? {

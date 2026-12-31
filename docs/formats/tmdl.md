@@ -404,7 +404,7 @@ byte for byte.
 | `dateTime` column from an M `date` | `formatString: Long Date`, `UnderlyingDateTimeDataType = Date` |
 | `dateTime` column from an M `time` | `formatString: Long Time`, `UnderlyingDateTimeDataType = Time` |
 | `dateTime` column from an M `datetime` | `formatString: General Date` |
-| model | `PBI_QueryOrder`: JSON list (compact, `["A","B"]`) of the query names, kept up to date (see `docs/mcp.md`) |
+| model | `PBI_QueryOrder`: JSON list (compact, `["A","B"]`) of the query names, kept up to date (see `docs/dev/mcp.md`) |
 
 A given `format_string` wins over these. The M type of a loaded column is known for
 `table.import` (the evaluator keeps it, `TableData::date_kind`; a CSV's date-only columns are

@@ -351,7 +351,7 @@ impl Engine<'_, '_> {
     }
 
     /// The data type of a column of a table value, when known.
-    fn tcol_type(&self, c: &TCol) -> Option<DataType> {
+    pub(super) fn tcol_type(&self, c: &TCol) -> Option<DataType> {
         c.ty.or_else(|| c.lin.and_then(|l| self.col_type(l)))
     }
 

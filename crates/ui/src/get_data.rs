@@ -245,6 +245,7 @@ pub enum Source {
     Xml,
     Parquet,
     Pdf,
+    Html,
     Access,
     Sqlite,
     DuckDb,
@@ -331,13 +332,14 @@ pub enum Source {
 }
 
 impl Source {
-    pub const ALL: [Source; 89] = [
+    pub const ALL: [Source; 90] = [
         Source::Excel,
         Source::Csv,
         Source::Json,
         Source::Xml,
         Source::Parquet,
         Source::Pdf,
+        Source::Html,
         Source::Access,
         Source::Sqlite,
         Source::DuckDb,
@@ -664,6 +666,7 @@ impl Source {
             Source::Xml => "xml",
             Source::Parquet => "parquet",
             Source::Pdf => "pdf",
+            Source::Html => "html",
             Source::Access => "access",
             Source::Sqlite => "sqlite",
             Source::DuckDb => "duckdb",
@@ -754,6 +757,7 @@ impl Source {
             Source::Xml => "XML",
             Source::Parquet => "Parquet",
             Source::Pdf => "PDF",
+            Source::Html => l.t("Web page (file)", "Page Web (fichier)"),
             Source::Access => l.t("Access database", "Base de données Access"),
             Source::Sqlite => l.t("SQLite database", "Base de données SQLite"),
             Source::DuckDb => l.t("DuckDB database", "Base de données DuckDB"),
@@ -873,6 +877,10 @@ impl Source {
             Source::Parquet => l.t(
                 "A Parquet file: its columns, typed by the file. Nested and repeated columns are not read.",
                 "Un fichier Parquet : ses colonnes, typées par le fichier. Les colonnes imbriquées ou répétées ne sont pas lues.",
+            ),
+            Source::Html => l.t(
+                "The tables of a web page saved on the disk (.html, .htm). A program's export named .xls that is a web page inside opens with Excel workbook.",
+                "Les tableaux d'une page Web enregistrée sur le disque (.html, .htm). L'export d'un programme nommé .xls qui est en fait une page Web s'ouvre avec Classeur Excel.",
             ),
             Source::Pdf => l.t(
                 "The pages of a PDF file, their text in rows and columns, then the tables found in them, read by BIcraft. Encrypted files and scanned pages (images only) are not read.",
@@ -1291,6 +1299,7 @@ impl Source {
             | Source::Xml
             | Source::Parquet
             | Source::Pdf
+            | Source::Html
             | Source::Access
             | Source::Sqlite
             | Source::DuckDb
@@ -1307,6 +1316,7 @@ impl Source {
             Source::Xml => Some(&["xml"]),
             Source::Parquet => Some(&["parquet"]),
             Source::Pdf => Some(&["pdf"]),
+            Source::Html => Some(&["html", "htm", "xhtml"]),
             Source::Access => Some(&["accdb", "mdb"]),
             Source::Sqlite => Some(&["db", "sqlite", "sqlite3", "db3"]),
             Source::DuckDb => Some(&["duckdb", "db", "ddb"]),
@@ -1529,6 +1539,11 @@ pub struct CloudForm {
     /// Azure Resource Graph: every page of the result (`resultTruncated = false`), not the first
     /// 1,000 records.
     pub all_records: bool,
+    /// Databricks: whether large results may come through the workspace's cloud storage, once chosen
+    /// ([`crate::large_results`]); `None`: as the engine does by default, or as chosen before.
+    pub links: Option<bool>,
+    /// What the switch shows while nobody touched it.
+    pub links_now: bool,
 }
 
 /// How an Azure Storage account authenticates (`source.credentials {kind: azurestorage,
@@ -1979,6 +1994,8 @@ pub struct GetData {
     pub culture: String,
     /// A text file's code page; empty: detected.
     pub encoding: String,
+    /// The pages of a PDF file; empty: all.
+    pub pages: String,
     pub sql: SqlForm,
     /// A Snowflake account or a Databricks warehouse.
     pub cloud: CloudForm,
@@ -2043,6 +2060,7 @@ fn open_on(app: &mut App, source: Source) {
         source,
         path: String::new(),
         delimiter: String::new(),
+        pages: String::new(),
         culture: String::new(),
         encoding: String::new(),
         sql: SqlForm::default(),
@@ -2410,10 +2428,24 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                         app.status = said;
                     }
                 }
-                Err(e) => d.problem = Some(clip(&e, 600)),
+                Err(e) => {
+                    let e = Err(e);
+                    if !crate::large_results::refused(app, LOAD, &e)
+                        && let Err(e) = e
+                    {
+                        problem(app, &e);
+                    }
+                }
             }
         }
         _ => {}
+    }
+}
+
+/// Shows `error` in the dialog, when it is open.
+pub fn problem(app: &mut App, error: &str) {
+    if let Some(d) = app.cmd.get_data.as_mut() {
+        d.problem = Some(clip(&crate::engine_words::said(app.lang, error), 600));
     }
 }
 
@@ -2760,6 +2792,9 @@ pub fn connect(app: &mut App) {
     }
     if d.source == Source::Csv && !d.delimiter.is_empty() {
         p["delimiter"] = json!(d.delimiter);
+    }
+    if d.source == Source::Pdf && !d.pages.trim().is_empty() {
+        p["pages"] = json!(d.pages.trim());
     }
     // File › Options and settings › Data load: type detection off
     if !detect {
@@ -3302,9 +3337,15 @@ fn connect_cloud(app: &mut App) {
         );
         return;
     }
-    if d.cloud.token.is_empty() || signed_in {
+    let links = d.cloud.links.filter(|_| d.source == Source::Databricks);
+    if (d.cloud.token.is_empty() && links.is_none()) || signed_in {
         navigate(app);
         return;
+    }
+    if let Some(on) = links {
+        d.cloud.links_now = on;
+        d.cloud.links = None;
+        app.cmd.workspace_links.insert(server.to_lowercase(), on);
     }
     let token = std::mem::take(&mut d.cloud.token).0;
     d.generation = d.generation.wrapping_add(1);
@@ -3324,7 +3365,14 @@ fn connect_cloud(app: &mut App) {
     } else if bigquery || sheets || graph {
         json!({"kind": kind, "token": token.trim()})
     } else {
-        json!({"kind": kind, "server": server, "token": token.trim()})
+        let mut p = json!({"kind": kind, "server": server});
+        if !token.trim().is_empty() {
+            p["token"] = json!(token.trim());
+        }
+        if let Some(on) = links {
+            p["external_links"] = json!(on);
+        }
+        p
     };
     app.run(
         Call {
@@ -3907,7 +3955,7 @@ pub fn load_call(app: &App) -> Option<Call> {
     Some(Call { id: LOAD, params })
 }
 
-fn load(app: &mut App) {
+pub fn load(app: &mut App) {
     let Some(c) = load_call(app) else { return };
     let Some(d) = app.cmd.get_data.as_mut() else {
         return;
@@ -3982,6 +4030,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     } else {
         l.t("Get data", "Obtenir des données")
     };
+    if d.source == Source::Databricks {
+        d.cloud.links_now = crate::large_results::shown(app, &d.cloud.server);
+    }
     let browse = app.shell.pick_data.is_some();
     let files: Vec<String> = match (&app.files, app.workspace()) {
         (Some(Ok(f)), Some(_)) => f.iter().map(|f| f.path.clone()).take(MAX_LISTED).collect(),
@@ -4181,6 +4232,13 @@ fn gallery(
                 sql_fields(ui, &mut d.sql, d.source, l, t, acts);
             } else if d.source.is_cloud() {
                 cloud_fields(ui, &mut d.cloud, d.source, l, t, acts);
+                if d.source == Source::Databricks {
+                    ui.add_space(6.0);
+                    let mut on = d.cloud.links.unwrap_or(d.cloud.links_now);
+                    if crate::large_results::switch(ui, &mut on, l, t).changed() {
+                        d.cloud.links = Some(on);
+                    }
+                }
             } else if d.source.is_url() {
                 url_fields(ui, d, l, t, acts);
             } else if d.source.is_storage() {
@@ -6583,8 +6641,14 @@ fn file_fields(ui: &mut Ui, d: &mut GetData, l: Lang, browse: bool, files: &[Str
     }
     if d.source == Source::Csv {
         labelled_text(ui, l.t("Delimiter", "Délimiteur"), &mut d.delimiter, 60.0).on_hover_text(l.t(
-            "Empty: found from the first line. One character, or tab",
-            "Vide : trouvé dans la première ligne. Un caractère, ou tab",
+            "Empty: found from the first line. One character, or tab, or where each column starts: 0, 4, 12",
+            "Vide : trouvé dans la première ligne. Un caractère, ou tab, ou le début de chaque colonne : 0, 4, 12",
+        ));
+    }
+    if d.source == Source::Pdf {
+        labelled_text(ui, l.t("Pages", "Pages"), &mut d.pages, 60.0).on_hover_text(l.t(
+            "Empty: all of them. One page, or a range such as 3-7: a long file is read sooner",
+            "Vide : toutes. Une page, ou une plage comme 3-7 : un long fichier est lu plus vite",
         ));
     }
     if d.source.is_text_files() {
@@ -6675,7 +6739,17 @@ fn choice<'a>(
 /// What `source.navigate` remarks on a column of a text file, in the interface's language.
 fn remark(w: &Value, l: Lang) -> String {
     let s = |k: &str| clip(w.get(k).and_then(Value::as_str).unwrap_or_default(), 60);
-    let (column, text, read, other) = (s("column"), s("text"), s("read"), s("other"));
+    let (mut column, text, read, other) = (s("column"), s("text"), s("read"), s("other"));
+    let also = w
+        .get("also")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    for name in also.iter().filter_map(Value::as_str).take(5) {
+        column.push_str(&format!(", {}", clip(name, 60)));
+    }
+    if also.len() > 5 {
+        column.push_str(", …");
+    }
     let row = w.get("row").and_then(Value::as_u64).unwrap_or(0);
     match w.get("kind").and_then(Value::as_str).unwrap_or_default() {
         "day_month" => crate::tr!(
@@ -6741,6 +6815,29 @@ fn remark(w: &Value, l: Lang) -> String {
             "{column}, row {row}: {text} seems to stand for a missing value. The column is kept as text until these marks are made blank.",
             "{column}, ligne {row} : {text} semble marquer une valeur manquante. La colonne reste en texte tant que ces marques ne sont pas vidées.",
             column = column,
+            row = row,
+            text = text
+        ),
+        "blank" => crate::tr!(
+            l,
+            "{count} lines of the file are empty, from row {row}: each is a row of blanks. Remove blank rows in the query if you do not want them.",
+            "{count} lignes du fichier sont vides, à partir de la ligne {row} : chacune fait une ligne de valeurs vides. Supprimez les lignes vides dans la requête si vous n'en voulez pas.",
+            count = w.get("count").and_then(Value::as_u64).unwrap_or(0),
+            row = row
+        ),
+        "calendar" => crate::tr!(
+            l,
+            "{column}: {text} is read as {read}, in the Gregorian calendar. If the years are those of a Hijri calendar, make the column text.",
+            "{column} : {text} est lu {read}, dans le calendrier grégorien. Si les années sont celles d'un calendrier hégirien, mettez la colonne en texte.",
+            column = column,
+            text = text,
+            read = read
+        ),
+        "crossed" => crate::tr!(
+            l,
+            "The columns are cut where the first lines have spaces, and {count} lines have a value there, cut in two. The first is line {row}: {text}. Give the delimiter, or where the columns start.",
+            "Les colonnes sont coupées là où les premières lignes ont des espaces, et {count} lignes y ont une valeur, coupée en deux. La première est la ligne {row} : {text}. Donnez le délimiteur, ou le début des colonnes.",
+            count = w.get("count").and_then(Value::as_u64).unwrap_or(0),
             row = row,
             text = text
         ),
@@ -7033,6 +7130,7 @@ pub(crate) fn kind_text(kind: &str, l: Lang) -> &'static str {
         "Page" => l.t("page", "page"),
         "Table" => l.t("table", "tableau"),
         "DefinedName" => l.t("named range", "plage nommée"),
+        "Suggested" => l.t("suggested table", "table suggérée"),
         "File" => l.t("file", "fichier"),
         "List" => l.t("list", "liste"),
         "Record" => l.t("record", "enregistrement"),

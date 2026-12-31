@@ -114,6 +114,68 @@ fn parts_whose_scans_another_made_fit_as_well() {
     assert!(by_taken > 0, "no part had its scan from another");
 }
 
+/// A short answer without `ORDER BY` has one order, whether its groups fit together or are made by parts: a blank among the values
+/// is where its first row is, not first, and under a filter the first row seen tells.
+#[test]
+fn a_short_answer_made_by_parts_has_the_order_of_the_whole() {
+    let mut s = star_with(20_000, true, true);
+    // (a count of different values, so that no grouping is made in one reading of the facts, in the order of their rows: G1290)
+    let of = |by: &str, more: &str| {
+        format!(
+            "SUMMARIZECOLUMNS({by}{more}, \"CA\", [CA], \"q\", SUM(Ventes[Quantite]), \"d\", DISTINCTCOUNT(Ventes[MagasinKey]))"
+        )
+    };
+    let (one, two) = (
+        "Ventes[ClientKey], Ventes[ProduitKey]",
+        "Ventes[ProduitKey], Produit[Categorie], Calendrier[Date]",
+    );
+    let filtered = ", TREATAS({3, 1, 2}, Ventes[MagasinKey])";
+    let questions = [
+        format!("EVALUATE FILTER({}, [q] > 12)", of(one, "")),
+        format!(
+            "EVALUATE FILTER({}, ISBLANK(Ventes[ProduitKey]) || [q] > 12)",
+            of(two, "")
+        ),
+        format!("EVALUATE FILTER({}, [q] > 7)", of(one, filtered)),
+        format!(
+            "EVALUATE SELECTCOLUMNS(FILTER({}, [q] > 12), \"x\", [q], \"p\", Ventes[ProduitKey], \"c\", Ventes[ClientKey])",
+            of(one, "")
+        ),
+        format!(
+            "DEFINE VAR t = {} EVALUATE CALCULATETABLE(FILTER(t, [q] > 12), Magasin[MagasinKey] > 2)",
+            of(one, "")
+        ),
+        format!("EVALUATE TOPN(50, {}, [q], DESC)", of(one, "")),
+        "EVALUATE FILTER(VALUES(Ventes[ProduitKey]), [CA] > 0)".to_string(),
+        "EVALUATE SUMMARIZECOLUMNS(Ventes[ProduitKey], \"CA\", [CA])".to_string(),
+    ];
+    let (mut wrong, mut parted) = (Vec::new(), 0);
+    for q in &questions {
+        cap(&mut s, None);
+        let want = asked(&mut s, q).unwrap();
+        let rows = want["results"][0]["rows"].as_array().map_or(0, Vec::len);
+        let mut by_parts = 0;
+        for bytes in [24u64, 32, 48, 64, 96, 128, 200, 300, 400, 500, 700, 1_000] {
+            cap(&mut s, Some(bytes << 10));
+            let before = parts_made();
+            match asked(&mut s, q) {
+                Ok(got) => {
+                    by_parts += usize::from(parts_made() > before);
+                    if !same(&got["results"], &want["results"]) {
+                        wrong.push(format!("{bytes} K: {q}"));
+                    }
+                }
+                Err(e) => assert!(e.contains("more memory than its cap"), "{bytes}: {e}"),
+            }
+        }
+        println!("{rows} rows, {by_parts} times by parts: {q}");
+        assert!(rows > 1, "{rows} rows: {q}");
+        parted += usize::from(by_parts > 0);
+    }
+    assert!(parted > 3, "{parted}");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The same of the groups of a table's rows: under some cap they are made by parts, and never told otherwise.
 #[test]
 fn groups_of_rows_past_the_memory_are_taken_by_ranges() {
@@ -148,25 +210,25 @@ fn listed(most: Option<usize>) {
     super::super::query::LISTED_AT_ONCE.with(|l| l.set(most));
 }
 
-/// More groups than are listed at once, with all the memory there is: what the rows hold is taken by parts, but an answer of as many
-/// rows, or a crossing that no row holds, is refused as before.
+/// More groups than are listed at once, with all the memory there is: what the rows hold is taken by parts, or in one reading where
+/// it is made of sums alone; an answer of as many rows that are listed, or a crossing that no row holds, is refused as before.
 #[test]
 fn more_groups_than_are_listed_at_once_are_taken_by_ranges() {
     let mut s = star_with(40_000, true, true);
     cap(&mut s, None);
-    let of =
-        "SUMMARIZECOLUMNS(Ventes[ClientKey], Ventes[ProduitKey], \"CA\", [CA], \"q\", SUM(Ventes[Quantite]))";
-    let answered = [
-        format!("EVALUATE ROW(\"n\", COUNTROWS(FILTER({of}, [q] > 5)), \"a\", AVERAGEX({of}, [CA]))"),
-        format!(
-            "EVALUATE TOPN(20, {of}, [CA], DESC) ORDER BY [CA] DESC, Ventes[ClientKey], Ventes[ProduitKey]"
-        ),
-    ];
-    let refused = [
-        format!("EVALUATE {of}"),
-        "EVALUATE ROW(\"n\", COUNTROWS(SUMMARIZECOLUMNS(Produit[Produit], Calendrier[Date])))".to_string(),
-    ];
-    for q in &answered {
+    // (what only counts and adds up its rows lists no group first: answered whole, however many there are; a distinct count is not)
+    let summed = "\"CA\", [CA], \"q\", SUM(Ventes[Quantite])";
+    let listed_first = format!("{summed}, \"d\", DISTINCTCOUNT(Ventes[MagasinKey])");
+    let by = "ORDER BY [CA] DESC, Ventes[ClientKey], Ventes[ProduitKey]";
+    let all = |values: &str| format!("SUMMARIZECOLUMNS(Ventes[ClientKey], Ventes[ProduitKey], {values})");
+    let answered = |values: &str| {
+        let of = all(values);
+        [
+            format!("EVALUATE ROW(\"n\", COUNTROWS(FILTER({of}, [q] > 5)), \"a\", AVERAGEX({of}, [CA]))"),
+            format!("EVALUATE TOPN(20, {of}, [CA], DESC) {by}"),
+        ]
+    };
+    let mut alike = |q: &str, in_parts: bool| {
         let want = asked(&mut s, q).unwrap();
         for most in [5_000, 15_000] {
             s.execute("dax.clear_cache", &json!({})).unwrap();
@@ -174,10 +236,21 @@ fn more_groups_than_are_listed_at_once_are_taken_by_ranges() {
             let before = parts_made();
             let got = asked(&mut s, q).unwrap_or_else(|e| panic!("{most}: {q}: {e}"));
             assert!(same(&got["results"], &want["results"]), "{most}: {q}");
-            assert!(parts_made() > before, "{most}: {q}");
+            assert!(!in_parts || parts_made() > before, "{most}: {q}");
             listed(None);
         }
+    };
+    for q in &answered(&listed_first) {
+        alike(q, true);
     }
+    for q in &answered(summed) {
+        alike(q, false);
+    }
+    alike(&format!("EVALUATE {} {by}", all(summed)), false);
+    let refused = [
+        format!("EVALUATE {}", all(&listed_first)),
+        "EVALUATE ROW(\"n\", COUNTROWS(SUMMARIZECOLUMNS(Produit[Produit], Calendrier[Date])))".to_string(),
+    ];
     listed(Some(15_000));
     for q in &refused {
         let e = asked(&mut s, q).unwrap_err();

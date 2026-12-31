@@ -1,4 +1,4 @@
-//! What is known of a column until its data change (`docs/storage-engine.md`, "Facts of a column", G952): what it
+//! What is known of a column until its data change (`docs/dev/storage-engine.md`, "Facts of a column", G952): what it
 //! adds up to over every row, its average, its median, how many values and blanks it has. Imported data change
 //! only when they are refreshed, so a question over the whole column is answered once.
 //!
@@ -88,6 +88,8 @@ pub(crate) struct Facts {
     known: Mutex<Vec<(Agg, V)>>,
     /// Those made behind are, or cannot be.
     filled: AtomicBool,
+    /// Whether a row has the blank code, once it was seen that rows have all the others.
+    pub(crate) listed: std::sync::OnceLock<bool>,
 }
 
 impl Facts {

@@ -1,4 +1,4 @@
-//! A visual that reads from right to left (`rtl` in the snapshot, docs/right-to-left.md): what is
+//! A visual that reads from right to left (`rtl` in the snapshot, docs/dev/right-to-left.md): what is
 //! at the left is drawn at the right, texts stay readable, and the hits follow the drawing.
 
 use std::collections::HashMap;

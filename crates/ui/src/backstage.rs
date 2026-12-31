@@ -2158,8 +2158,8 @@ fn document(app: &mut App, ui: &mut Ui, bs: &mut Backstage, path: &str) {
         &mut bs.doc_m,
         "redact",
         l.t(
-            "Servers, databases, paths and URLs replaced by placeholders",
-            "Serveurs, bases, chemins et URL remplacés par des valeurs de remplacement",
+            "Its shape alone: functions and the model's names, every other text, number and name replaced",
+            "Sa forme seule : les fonctions et les noms du modèle, tout autre texte, nombre ou nom étant remplacé",
         ),
     );
     ui.radio_value(&mut bs.doc_m, "omit", l.t("Left out", "Omis"));
@@ -2600,6 +2600,7 @@ fn output(app: &App, ui: &mut Ui, task: Task) {
                     let r = ui.label(RichText::new(&text).color(t.text));
                     crate::keyboard::live_region(ui.ctx(), r.id, &text);
                     redacted_left_out(ui, v, l);
+                    redacted_unchecked(ui, v, l);
                     redacted_places(ui, v, l);
                 } else {
                     // a view's export (the browser on a server) names the file downloaded

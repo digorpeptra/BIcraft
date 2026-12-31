@@ -91,6 +91,10 @@ fn no_template_example_or_recipe_is_flagged() {
     }
     for dir in ["examples", "corpus/recipes"] {
         for f in files(&root.join(dir), "json") {
+            // the source the template of that name, checked above, is written from: no batch
+            if f.ends_with("inspiration.json") {
+                continue;
+            }
             flagged(
                 &mut run_steps(&f),
                 &f.display().to_string(),

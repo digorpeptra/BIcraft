@@ -592,7 +592,7 @@ const PROPERTIES: Card = Card {
     }]),
 };
 
-/// The reading directions of a page (value, EN, FR): G256, docs/right-to-left.md. The first, no
+/// The reading directions of a page (value, EN, FR): G256, docs/dev/right-to-left.md. The first, no
 /// direction set, says what the page is then drawn as.
 pub(crate) const PAGE_DIRECTIONS: &[(&str, &str, &str)] = &[
     (
@@ -663,7 +663,7 @@ const DATA_FORMAT: Card = Card {
 // The cards below are built from `bicraft_visuals`: an object and each of its rows are offered
 // only when the catalog gives that object and property to the type, so the presence of a card
 // follows the type exactly. A card's title is the catalog's own object name, normalised and then
-// translated from its meaning (docs/design.md §5).
+// translated from its meaning (docs/dev/design.md §5).
 
 /// One row of a generated Visual card: one property of its object, in Desktop's order.
 struct Row {
@@ -4117,6 +4117,8 @@ enum Act {
     Invoke(&'static str),
     /// Opens the conditional-formatting dialog of `target` (an fx button), headed `name`.
     Fx { target: &'static str, name: String },
+    /// Chooses the image file of this property of this object.
+    Image { object: String, prop: String },
 }
 
 impl Cx<'_> {
@@ -4639,6 +4641,7 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value, more: &[(Str
         .as_ref()
         .map(|l| crate::pack_cards::measures_of(&l.snap))
         .unwrap_or_default();
+    let images = crate::pattern_ui::held(app);
     // the colours the page draws with (the theme's, else Desktop's palette for that report)
     let palette: Vec<String> = bicraft_render::data_colors(&snap);
     let mut swatches: Vec<String> = palette.iter().take(10).cloned().collect();
@@ -4740,6 +4743,11 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value, more: &[(Str
         crate::data_view::text_identity(app),
         l,
     );
+    if group == Group::Visual && query.is_empty() && !multi && crate::pack_cards::cards_of(v).is_some() {
+        crate::zones_ui::switch(app, ui, false);
+        crate::zones_ui::pane_note(app, ui, sel, v);
+        ui.add_space(4.0);
+    }
     let pending = std::mem::take(&mut app.panes.format.pending);
     let mut drafts = std::mem::take(&mut app.panes.format.drafts);
     // Apply settings to › State (buttons, navigators, shapes)
@@ -4847,14 +4855,44 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value, more: &[(Str
                     why: &why,
                     measures: &measures,
                     rules,
+                    drawing: v.get("identity"),
+                    images: &images,
                 };
                 for e in crate::pack_cards::ui(ui, &mut pcx, &cards, &mut open, &query) {
+                    if let Some((object, prop)) = e.file {
+                        cx.acts.push(Act::Image { object, prop });
+                        continue;
+                    }
                     cx.acts.push(Act::Edit {
                         key: e.key,
                         shown: e.shown,
                         id: "visual.format",
                         params: e.params,
                     });
+                }
+                // which value has which icon: the Icons card says how they look
+                if (query.is_empty() || crate::palette::fold(l.t("Icons", "Icônes")).contains(&query))
+                    && crate::value_icons_ui::takes_icons(v)
+                {
+                    let st = cx.state("visual.icons");
+                    let r = ui.add_enabled(
+                        st.is_ok(),
+                        egui::Button::new(l.t("Icons of the values…", "Icônes des valeurs…")),
+                    );
+                    if crate::panes::reason(r, l, &st).clicked() {
+                        cx.acts.push(Act::Invoke("visual.icons"));
+                    }
+                }
+                // the settings of the drawing, kept for the other visuals
+                if query.is_empty() && v.get("identity").is_some_and(Value::is_object) {
+                    let st = cx.state("identity.save");
+                    let r = ui.add_enabled(
+                        st.is_ok(),
+                        egui::Button::new(l.t("Save as an identity…", "Enregistrer comme identité…")),
+                    );
+                    if crate::panes::reason(r, l, &st).clicked() {
+                        cx.acts.push(Act::Invoke("identity.save"));
+                    }
                 }
             } else if list.is_empty() {
                 ui.label(
@@ -4968,12 +5006,19 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value, more: &[(Str
                         o.insert("visual".into(), json!(sel.visual));
                     }
                     // the map file is chosen in the form (a path, or the map text)
-                    if matches!(id, "visual.format" | "shape_map.set_map") {
+                    if matches!(
+                        id,
+                        "visual.format" | "shape_map.set_map" | "identity.save" | "visual.icons"
+                    ) {
                         crate::form::open(app, id, p);
                     } else {
                         ribbon::invoke(app, id, p);
                     }
                 }
+            }
+            Act::Image { object, prop } => {
+                let sel = sel.clone();
+                crate::rich::pick_image(app, crate::rich::ImageTarget::Pattern { sel, object, prop });
             }
             Act::Fx { target, name } => crate::conditional_dialog::open(app, sel, v, target, name),
         }
