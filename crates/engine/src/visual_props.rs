@@ -1506,12 +1506,39 @@ fn resolve_states(visual_type: Option<&str>, edits: &[Edit]) -> Result<Vec<Edit>
     Ok(out)
 }
 
+/// Reads a text given to a color property of BIcraft's visual `b` as that color: a visual reads no
+/// color from a text, so `"#D9820B"` would have no effect. Any other text is refused. (Desktop's
+/// own visuals have their catalog, which refuses it: `visual_catalog::check_entry_at`.)
+fn bare_colors(b: &crate::builtin_visuals::BuiltinVisual, edits: &mut [Edit]) -> Result<(), String> {
+    for e in edits {
+        let shown = match &e.op {
+            EditOp::Set(prop, Some(PropValue::Text(_))) => describe_target(e, prop),
+            _ => continue,
+        };
+        let container = e.target == Target::Container;
+        let EditOp::Set(prop, Some(value)) = &mut e.op else {
+            continue;
+        };
+        let PropValue::Text(text) = &*value else {
+            continue;
+        };
+        if !b.takes_color(container, &e.object, prop) {
+            continue;
+        }
+        *value = kind_value(&json!(text), Kind::Color, &shown)?;
+    }
+    Ok(())
+}
+
 /// Applies formatting edits to `v`, recording what changed.
 /// Each value written is checked against the visual formatting catalog (`visual_catalog`) when the
 /// visual type is a built-in one.
 fn apply_edits(v: &mut Visual, edits: &[Edit], changes: &mut Vec<String>) -> Result<(), String> {
     let visual_type = v.visual_type.clone();
-    let edits = resolve_states(visual_type.as_deref(), edits)?;
+    let mut edits = resolve_states(visual_type.as_deref(), edits)?;
+    if let Some(b) = visual_type.as_deref().and_then(crate::builtin_visuals::find) {
+        bare_colors(b, &mut edits)?;
+    }
     for e in &edits {
         let key = e.target.key();
         let setting = matches!(&e.op, EditOp::Set(_, Some(_)));
@@ -3648,7 +3675,7 @@ pub(crate) fn visual_format(s: &mut Session, p: &Value) -> Result<Value, String>
     if !format.is_empty() {
         props.insert("format".into(), Value::Object(format));
     }
-    edit_visual(s, p, |_, _| Ok(Value::Object(props)))
+    crate::identity::format(s, p, |s, p| edit_visual(s, p, |_, _| Ok(Value::Object(props))))
 }
 
 pub(crate) fn visual_props(s: &Session, p: &Value) -> Result<Value, String> {

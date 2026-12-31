@@ -706,6 +706,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "macro_files"
+path = "fuzz_targets/macro_files.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "redact_files"
 path = "fuzz_targets/redact_files.rs"
 test = false

@@ -486,6 +486,9 @@ pub struct Ctx<'a> {
     strings: Value,
     /// The language of those phrases (`ui.strings_language`, e.g. `fr`), empty when absent.
     pub ui_lang: String,
+    /// That of BIcraft's own visuals, with the culture of the report's numbers when they keep it
+    /// (`ui.numbers`, [`crate::visual_words::reader_lang`]).
+    pub own_lang: String,
     /// The reader's own language tag (`ui.language`, e.g. `ar-SA`), whose phrases may fall back to
     /// English: a visual that reads as its reader's language is written follows it.
     pub locale: String,
@@ -506,6 +509,8 @@ pub struct Ctx<'a> {
     pub read_further: std::collections::HashSet<String>,
     /// Not drawn again as the reader scrolls (`RenderOptions::still`).
     pub still: bool,
+    /// The report is drawn in a visual identity (`crate::identity`).
+    pub styled: bool,
     /// The visuals whose rows past those given cannot be read, with why (`RenderOptions::unread`).
     pub unread: HashMap<String, String>,
     /// The reader's today, a serial day (`RenderOptions::today`).
@@ -734,6 +739,14 @@ impl<'a> Ctx<'a> {
             })
             .collect();
         let bookmark = clip(sk(get(snap, "interaction"), "bookmark"), 200);
+        let formats = culture
+            .or_else(|| get(model, "culture").as_str())
+            .unwrap_or("en-US");
+        let ui = get(snap, "ui");
+        let own_lang = match sk(ui, "numbers") {
+            "report" => crate::visual_words::reader_lang(sk(ui, "strings_language"), formats),
+            _ => sk(ui, "strings_language").chars().take(20).collect(),
+        };
         let classes = Classes::new(get(t, "color_classes"));
         let accent = Rgb::from_value(get(t, "table_accent"))
             .unwrap_or(colors.first().copied().unwrap_or(DEFAULT_COLORS[0]));
@@ -746,6 +759,7 @@ impl<'a> Ctx<'a> {
             whole_trees: false,
             read_further: std::collections::HashSet::new(),
             still: false,
+            styled: false,
             unread: HashMap::new(),
             today: None,
             theme_good: Rgb::from_value(get(t, "good")),
@@ -758,6 +772,7 @@ impl<'a> Ctx<'a> {
             classes,
             strings: get(get(snap, "ui"), "strings").clone(),
             ui_lang: sk(get(snap, "ui"), "strings_language").chars().take(20).collect(),
+            own_lang,
             locale: sk(get(snap, "ui"), "language").chars().take(40).collect(),
             fg2: if default {
                 Rgb(0x60, 0x5e, 0x5c)
@@ -799,11 +814,7 @@ impl<'a> Ctx<'a> {
                     "" => "Infinity".into(),
                     t => clip(t, 40),
                 },
-                ..Locale::new(
-                    culture
-                        .or_else(|| get(model, "culture").as_str())
-                        .unwrap_or("en-US"),
-                )
+                ..Locale::new(formats)
             },
             order: TextOrder::for_culture(get(model, "culture").as_str()),
             identity: TextIdentity::for_culture(get(model, "culture").as_str()),
@@ -2401,6 +2412,10 @@ pub struct Fmt {
     pub bg_img: Option<ImgRef>,
     pub bg_fit: &'static str,
     pub border: (bool, Rgb, f32),
+    /// The border's width, and the container's shadow, drawn in a report that has a visual
+    /// identity ([`crate::identity`]): its offset across and down, its blur, colour and opacity.
+    pub border_width: f32,
+    pub shadow: Option<(f32, f32, f32, Rgb, f32)>,
     pub labels: Option<bool>,
     pub legend_show: Option<bool>,
     pub legend_pos: String,
@@ -2605,6 +2620,24 @@ pub fn vis_format(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Fmt {
             Rgb::from_value(get(bo, "color")).unwrap_or(ctx.grid),
             clampf(nk(bo, "radius", 0.0) as f32, 0.0, 400.0),
         ),
+        border_width: clampf(nk(bo, "width", 1.0) as f32, 0.0, 20.0),
+        shadow: Some(get(f, "shadow"))
+            .filter(|s| ctx.styled && get(s, "show") == &Value::Bool(true))
+            .map(|s| {
+                let (far, turn) = (nk(s, "distance", 0.0), nk(s, "angle", 45.0).to_radians());
+                let far = if far.is_finite() {
+                    far.clamp(0.0, 60.0)
+                } else {
+                    0.0
+                };
+                (
+                    (far * turn.cos()) as f32,
+                    (far * turn.sin()) as f32,
+                    clampf(nk(s, "blur", 0.0) as f32, 0.0, 60.0),
+                    Rgb::from_value(get(s, "color")).unwrap_or(Rgb(0, 0, 0)),
+                    1.0 - clampf(nk(s, "transparency", 0.0) as f32, 0.0, 100.0) / 100.0,
+                )
+            }),
         labels: match dl {
             Value::Bool(x) => Some(*x),
             Value::Object(o) => o.get("show").and_then(Value::as_bool),

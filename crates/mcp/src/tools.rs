@@ -1387,6 +1387,18 @@ pub(crate) fn runs_shared(name: &str, args: &Value) -> bool {
         || single_command(name, args).is_some_and(|(id, p)| bicraft_engine::runs_shared(&id, &p))
 }
 
+/// Whether the `tools/call` of these `params` changes nothing: a question whose answer nobody misses once its
+/// client left.
+pub(crate) fn only_asks(params: &Value) -> bool {
+    let empty = Value::Null;
+    let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
+    let args = params.get("arguments").unwrap_or(&empty);
+    match (name, args.get("commands").and_then(Value::as_array)) {
+        ("batch", Some(steps)) => steps.iter().all(|s| runs_shared("run_command", s)),
+        _ => runs_shared(name, args),
+    }
+}
+
 /// [`call_tool_role`] on a shared session, for a call [`runs_shared`] accepts (anything else is
 /// a tool error and nothing runs). `cancel` is this call's flag.
 pub(crate) fn call_tool_shared(

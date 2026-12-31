@@ -186,6 +186,11 @@ impl Dialect for Pg {
     fn upper(&self, operand: &str) -> String {
         format!("UPPER({operand} COLLATE \"C\")")
     }
+
+    /// (`operand` is under `COLLATE "C"`, whose ranges are of code points)
+    fn beyond_ascii(&self, operand: &str) -> Option<String> {
+        Some(format!("({operand}) ~ '[^ -~]'"))
+    }
 }
 
 /// Amazon Redshift's dialect of [`sql_text`].
@@ -682,6 +687,20 @@ mod tests {
     }
 
     /// Two nulls match, each kind of join is written, and the rows of a query are read as a table.
+    /// A text in any case, whatever is beyond ASCII with it, and the rows a condition does not keep.
+    #[test]
+    fn texts_in_any_case_and_contraries() {
+        let p = Pred::Not(Box::new(Pred::AnyCase {
+            column: "c".into(),
+            values: vec!["O'Neil".into()],
+            collation: None,
+        }));
+        assert_eq!(
+            sql_text::predicate(&mut Pg::default(), &p).unwrap(),
+            "CASE WHEN (UPPER(RTRIM(\"c\") COLLATE \"C\") IN ('O''NEIL') OR (\"c\" COLLATE \"C\") ~ '[^ -~]') THEN 0 ELSE 1 END = 1"
+        );
+    }
+
     #[test]
     fn rows_of_a_query_and_the_kinds_of_a_join() {
         let key = JoinKey {

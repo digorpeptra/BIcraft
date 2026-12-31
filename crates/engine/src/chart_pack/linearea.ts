@@ -3,14 +3,20 @@
 // coloured by which one is above, shading beyond a threshold, an area fill formatted apart from
 // its line, labels on all, the last, or the lowest and highest points, line colours and widths
 // by series or by rule, a dashed stretch from a forecast date on, and series named at the end of
-// their line instead of in a legend. The TypeScript twin of
+// their line instead of in a legend, one series in colour among grey ones and notes on the curve
+// (./story), and what happened over it (./events). The TypeScript twin of
 // crates/render/src/chart_pack/linearea.rs; its date ticks follow the steps of
 // crates/render/src/timeaxis.rs (`stepsOf` here is the twin of `steps_of` there).
 "use strict";
 
-import { MS_PER_DAY, Out, PAD, axisInk, gridLine, plotBack, fmtFixed, localNum, percentText, Prim, cellLabel, dressed, legendAside, legendExtra, legendPlace, legendTitle, shownOr, textIn, unitText, cellNum, cellText, circle, civilFromDays, compact, dashes, daysFromCivil, est, fit, highlighted, hlNum, langOf, legend, lookOfInput, line, optBool, optColor, optEnum, optNum, optNumOrNull, optText, optionsOf, otherInk, parseIso, placesOf, poly, r2, respelled, rowsOf, text, dateText, namesOf, titleAbove, titleBelow, titleRow, ownText } from "./kit";
+import { MS_PER_DAY, Out, PAD, axisInk, gridLine, plotBack, fmtFixed, localNum, percentText, Prim, cellLabel, dressed, legendAside, legendPlace, legendTitle, shownOr, textIn, unitText, cellNum, cellText, circle, civilFromDays, compact, dashes, daysFromCivil, est, fit, highlighted, hlNum, langOf, legend, lookOfInput, line, optBool, optColor, optEnum, optNum, optNumOrNull, optText, optionsOf, otherInk, parseIso, placesOf, poly, r2, respelled, rowsOf, text, dateText, namesOf, titleAbove, titleBelow, titleRow, ownText, rect, legendFoot, legendRow } from "./kit";
 import { Domain, domain, inside, tickDecimals } from "./spec";
-import { color, dim, dot, lineWidth, mix, pushCard, textW, valueLabel } from "./runtime/style";
+import { Events, STRIP } from "./events";
+import { Note, changedMost, typedNotes, writeNotes } from "./story";
+import { Clear } from "./runtime/clear";
+import { Look, color, contrast, dim, dot, lineWidth, mix, pushCard, textW, valueLabel, valueWeight, ledAt, ledBy } from "./runtime/style";
+import { spot, wider } from "./runtime/identity";
+import { marked } from "./runtime/marks";
 import { inked } from "./runtime/contrast";
 import { everyTick, meets, nameIn, titled } from "./runtime/room";
 import { cultureOf, word } from "./runtime/strings";
@@ -220,6 +226,8 @@ interface LP {
     sum: number | null;
     /** Stacked: the top of the series below at this point (0 for the first). */
     base: number;
+    /** The note its row gives ("": none). */
+    note: string;
 }
 
 /** A threshold (`side`: shade above or below `v`) or a colour rule (`side`: colour above or below `v`). */
@@ -311,10 +319,18 @@ function shade(p: Prim[], xs: number[], a: (number | null)[], b: (number | null)
     flush();
 }
 
-/** Lays out `{rows: [[axis, series, value, value2]], formats, options, today?}` in a `w`×`h` visual. */
+/** A plate of the surface's colour under a word that a line would cross. */
+function plate(k: Look, b: number[]): Prim {
+    const p = rect(b[0] - 1, b[1], b[2] - b[0] + 2, b[3] - b[1], k.surface, 0.9);
+    p.rx = 2;
+    p.role = "pill";
+    return p;
+}
+
+/** Lays out `{rows: [[axis, series, value, value2, note, events]], formats, options, today?}` in a `w`×`h` visual. */
 export function layoutLineArea(input: any, w: number, h: number): Out {
     const o = optionsOf(input);
-    const k = lookOfInput(input);
+    let k = lookOfInput(input);
     const lang = langOf(input);
     const cuts: Cut[] = [];
     const out: Out = { prims: [], hits: [], cuts };
@@ -354,8 +370,13 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     const leftSeries = new Set<string>();
     const leftPoints = new Set<string>();
     const lit = highlighted(input);
+    const events = new Events();
     for (let i = 0; i < rows.length; i++) {
         const c = rows[i][0];
+        const here = kind === "time" ? (typeof c === "string" ? parseIso(c) : null) : kind === "number" ? cellNum(c) : cellText(c);
+        if (here !== null && events.read(rows[i], here)) {
+            continue;
+        }
         let key: number;
         if (kind === "time") {
             const ms = typeof c === "string" ? parseIso(c) : null;
@@ -415,7 +436,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
             }
             pi = pts[si].length;
             keyIx[si].set(key, pi);
-            pts[si].push({ key, v: null, v2: null, hl: null, row: i, text: null, own: null, sum: null, base: 0 });
+            pts[si].push({ key, v: null, v2: null, hl: null, row: i, text: null, own: null, sum: null, base: 0, note: "" });
         }
         const q = pts[si][pi];
         const v = cellNum(rows[i][2]);
@@ -431,6 +452,9 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
         }
         if (hv !== null) {
             q.hl = (q.hl === null ? 0 : q.hl) + hv;
+        }
+        if (q.note === "") {
+            q.note = Array.from(cellText(rows[i][4]).trim()).slice(0, 200).join("");
         }
     }
     cut(cuts, "Series grouped as Other: {0}", places.more);
@@ -513,6 +537,18 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
         nothing(cuts, false);
         return out;
     }
+    // the events, on the values the lines have
+    const fmts: any[] = input && Array.isArray(input.formats) ? input.formats : [];
+    const axisFmt = typeof fmts[0] === "string" ? Array.from(fmts[0] as string).slice(0, 200).join("") : "";
+    const keysAt = new Set<number>();
+    for (const l of pts) {
+        for (const q of l) {
+            keysAt.add(q.key);
+        }
+    }
+    const [unread, strays] = events.settle(Array.from(keysAt).sort((a, b) => a - b), kind === "category" ? catIx : null, kind === "time", axisFmt, lang);
+    cut(cuts, "Events not drawn: {0}", unread);
+    cut(cuts, "Events outside the data: {0}", strays);
     const area = optBool(o, "area", false);
     const areaOpacity = optNum(o, "areaOpacity", 0, 100, 25) / 100;
     const areaFill = optColor(o, "areaFill", "");
@@ -562,40 +598,95 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     const yd = domain(vals, yZero, optNumOrNull(o, "yStart"), optNumOrNull(o, "yEnd"), 5);
     const maxAbs = Math.max(Math.abs(yd.lo), Math.abs(yd.hi));
     const named = !(series.length === 1 && series[0] === "");
+    // emphasis: one series wider, the others muted
+    const story = optBool(o, "story", false) && pts.length > 1;
+    let hot = -1;
+    // (a series named for the colour in Style is the chosen one too)
+    const chosen = emphasize !== "" || !story ? emphasize : k.focus;
+    if (chosen !== "") {
+        // a name typed in another case is the same series (a measure's name too)
+        hot = series.indexOf(respelled([chosen], series)[0]);
+    }
+    // one series in colour, the others in grey: the one named, else the one that changed most
+    const valued = pts.map((l) => l.filter((q) => q.own !== null));
+    const most = story && hot < 0 ? changedMost(valued.map((l, i) => (others[i] || l.length === 0 ? null : [l[0].own as number, l[l.length - 1].own as number]))) : -1;
+    const hero = story ? (hot >= 0 ? hot : most >= 0 ? most : 0) : hot;
+    // the names stand at the lines' ends
+    const atEnds = named && endLabels && showLegend;
+    // the same colours as Bold's: one in colour among greys; the series emphasized is that one, unless another is named
+    k = story ? ledAt(k, hero, !atEnds) : ledBy(k.focus !== "" ? k : Object.assign({}, k, { focus: emphasize }), series);
     // a series' own colour (`seriesColor1`…), else the line colour of one unnamed series, else the palette's
-    const colors = series.map((s, i) => (others[i] ? otherInk(k) : optColor(o, "seriesColor" + (i + 1), lineColor !== "" && !named ? lineColor : color(k, i))));
+    const colors = series.map((s, i) => (others[i] && !story ? otherInk(k) : optColor(o, "seriesColor" + (i + 1), lineColor !== "" && !named ? lineColor : color(k, i))));
     pushCard(p, k, w, h);
     let top = PAD;
     // the legend at the left or right takes its column from the plot
-    const side = named && !endLabels && showLegend ? legendAside(out, k, place, lgTitle, series, colors, w, h, tg, "dash") : 0;
+    const side = named && !endLabels && showLegend ? legendAside(out, k, place, lgTitle, series, colors, w, h, tg, "dash", 0, markers ? "dotted" : "line") : 0;
     w -= side;
     // else its row: at the top, or at the bottom under the x labels
-    const legendRow = named && !endLabels && showLegend && side === 0 ? 20 + legendExtra(k, tg) : 0;
-    if (legendRow > 0 && legendTop) {
-        legend(out, input, k, lgTitle, series, colors, PAD, PAD + 4, w - PAD, tg, "dash");
-        top = PAD + legendRow;
+    const rowH = named && !endLabels && showLegend && side === 0 ? legendRow(k, tg) : 0;
+    if (rowH > 0 && legendTop) {
+        legend(out, input, k, lgTitle, series, colors, PAD, PAD + 4, w - PAD, tg, "dash", 0, markers ? "dotted" : "line");
+        top = PAD + rowH;
+    }
+    // a value as its label writes it
+    const written = (v: number, own: string | null) => (percent ? pctText(v, pctDecimals(v), lang) : unitText(tl, v, maxAbs, lang, own !== null ? own : compact(v, null, lang)));
+    // which series is in colour, and why when the author named none
+    const why: string[] = [];
+    if (story && emphasize !== "" && hot < 0) {
+        why.push(word(lang, "No series is named {0}", emphasize));
+    }
+    if (most >= 0) {
+        const l = valued[most];
+        const said = (q: LP) => written(q.own as number, q.text);
+        why.push(word(lang, "{0} changed most: from {1} to {2}", series[most], said(l[0]), said(l[l.length - 1])));
+    }
+    const caption = fit(why.join(" · "), k.name, w - 2 * PAD);
+    const captioned = caption !== "" && titled(h);
+    if (captioned) {
+        p.push(textW(PAD, top + k.name / 2 + 1, caption, k.name, k.label, "start", 0, 600));
+        top += k.name + 8;
     }
     top += titleAbove(p, k, yTitle, tyt, top, w);
-    top += showLabels ? fontSize + 6 : 6;
+    // the last values after the names at the lines' ends, those of the lines that reach the end
+    let endKey = -Infinity;
+    for (const l of pts) {
+        for (const q of l) {
+            endKey = q.v !== null ? Math.max(endKey, q.key) : endKey;
+        }
+    }
+    let tails: (string | null)[] = valued.map((l) => {
+        const last = l[l.length - 1];
+        return atEnds && showLabels && labelMode === "last" && last && last.key === endKey ? written(last.own as number, last.text) : null;
+    });
+    const ends: string[] = series.map((s) => nameIn(s, tg.set.size, Math.min(110, w * 0.3)));
+    const tailW = (si: number): number => (tails[si] !== null ? est(tails[si] as string, fontSize) + 5 : 0);
+    // the end labels' room
+    let endW = 0;
+    if (atEnds) {
+        const widestEnd = () => ends.reduce((a, s, si) => Math.max(a, est(s, tg.set.size) + tailW(si)), 0);
+        // the values stay at their points where they would take too much from the lines
+        if (widestEnd() + 20 > Math.max(130, w * 0.34)) {
+            tails = tails.map(() => null);
+        }
+        endW = widestEnd();
+        endW = endW > 0 ? Math.min(endW + 20, Math.max(130, w * 0.34)) : 0;
+    }
+    const mid = top + STRIP / 2;
+    // (in a low visual the marks stand over the plot's own top)
+    if (events.any() && titled(h)) {
+        top += STRIP;
+    }
+    top += showLabels && !(labelMode === "last" && tails.every((t) => t !== null)) ? fontSize + 6 : 6;
     const yLabels = yd.ticks.map((t) => (percent ? pctText(t, tickDecimals(yd.step), lang) : unitText(ty, t, maxAbs, lang, compact(t, tickDecimals(yd.step), lang))));
     let lw = 0;
     for (const l of showY ? yLabels : []) {
         lw = Math.max(lw, est(l, ty.set.size));
     }
     const x0 = PAD + Math.max(lw, 10) + 6;
-    // the end labels' room
-    const ends: string[] = series.map((s) => nameIn(s, tg.set.size, Math.min(110, w * 0.3)));
-    let endW = 0;
-    if (named && endLabels && showLegend) {
-        for (const s of ends) {
-            endW = Math.max(endW, est(s, tg.set.size));
-        }
-        endW = endW > 0 ? Math.min(endW + 20, 130) : 0;
-    }
     const x1 = w - PAD - (endW > 0 ? endW : 4);
     const y0 = top;
     const xRow = showX ? 18 + Math.max(tx.set.size - k.tick, 0) : 4;
-    const foot = h - PAD - (legendTop ? 0 : legendRow);
+    const foot = h - PAD - (legendTop ? 0 : rowH);
     const y1 = foot - xRow - titleRow(k, xTitle, txt);
     if (x1 - x0 < 20 || y1 - y0 < 20) {
         return out;
@@ -661,9 +752,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     }
     let xt: [number, string][] = [];
     if (kind === "time") {
-        const fmts: any[] = input && Array.isArray(input.formats) ? input.formats : [];
-        const fmt = typeof fmts[0] === "string" ? Array.from(fmts[0] as string).slice(0, 200).join("") : "";
-        xt = timeTicks(lo, hi, gap, x0, x1, tx.set.size, fmt, lang);
+        xt = timeTicks(lo, hi, gap, x0, x1, tx.set.size, axisFmt, lang);
     } else if (xd !== null) {
         const d = xd;
         xt = d.ticks.map((t) => [sx(t), compact(t, tickDecimals(d.step), lang)]);
@@ -699,8 +788,8 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     }
     p.push(line(x0, y1, x1, y1, axis, 1));
     titleBelow(p, k, xTitle, txt, x0, x1, foot);
-    if (legendRow > 0 && !legendTop) {
-        legend(out, input, k, lgTitle, series, colors, PAD, h - PAD - legendRow + 4, w - PAD, tg, "dash");
+    if (rowH > 0 && !legendTop) {
+        legend(out, input, k, lgTitle, series, colors, PAD, legendFoot(k, tg, h), w - PAD, tg, "dash", 0, markers ? "dotted" : "line");
     }
     // the forecast cutoff (dates only, inside the data's range)
     let cutoff: number | null = null;
@@ -713,13 +802,33 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
             }
         }
     }
-    // emphasis: one series wider, the others muted
-    let hot = -1;
-    if (emphasize !== "") {
-        // a name typed in another case is the same series (a measure's name too)
-        hot = series.indexOf(respelled([emphasize], series)[0]);
-    }
     const xs = pts.map((l) => l.map((q) => sx(q.key)));
+    // without colours, the series that tells the story is the solid line
+    const dashOf = (si: number): number => (!story ? si : si === hero ? 0 : si < hero ? si + 1 : si);
+    // what the words keep clear of: the lines, then the words themselves
+    const clear = new Clear();
+    pts.forEach((l, si) => {
+        for (const second of [false, true]) {
+            let run: number[][] = [];
+            l.forEach((q, i) => {
+                const v = second ? q.v2 : q.v;
+                if (v === null) {
+                    clear.line(si, run);
+                    run = [];
+                } else {
+                    run.push([xs[si][i], sy(v)]);
+                }
+            });
+            clear.line(si, run);
+        }
+        l.forEach((q, i) => {
+            if (markers && q.v !== null) {
+                clear.mark([xs[si][i] - 4, sy(q.v) - 4, xs[si][i] + 4, sy(q.v) + 4]);
+            }
+        });
+    });
+    // what happened, behind the lines
+    events.draw(p, out.hits, clear, pts.length, k, input, lang, sx, [x0, y0, x1, y1], mid);
     // shading beyond the threshold and between the two measures
     for (const t of thresholds) {
         for (let si = 0; si < pts.length; si++) {
@@ -741,7 +850,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
             const flush = () => {
                 if (run.length >= 2) {
                     const shape = stacked ? run.concat(low.slice().reverse()) : run.concat([[run[run.length - 1][0], base], [run[0][0], base]]);
-                    const m = poly(shape, areaFill !== "" ? areaFill : colors[si], areaOpacity);
+                    const m = marked(poly(shape, areaFill !== "" ? areaFill : colors[si], areaOpacity), "area");
                     p.push(inked(lit ? dim(m) : m, "veil", pts.length > 1 ? (si % 4) + 1 : 0));
                 }
                 run = [];
@@ -765,7 +874,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
             let run: number[][] = [];
             const flush = () => {
                 if (run.length >= 2) {
-                    p.push(inked(pathP(run, mix(colors[si], k.surface, 0.45), Math.max(width * 0.6, 1)), "dash", si));
+                    p.push(inked(pathP(run, mix(colors[si], k.surface, 0.45), Math.max(width * 0.6, 1)), "dash", dashOf(si)));
                 }
                 run = [];
             };
@@ -781,13 +890,14 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
         }
     }
     // the lines: runs of points with a value, split where the rule or the forecast changes
-    const firstPrim: number[] = [];
-    for (let si = 0; si < pts.length; si++) {
-        const muted = lit || (hot >= 0 && hot !== si);
+    const firstPrim: number[] = pts.map(() => -1);
+    // the line in colour over the grey ones
+    const lineOrder = pts.map((_, si) => si).filter((si) => !(story && si === hero)).concat(story ? [hero] : []);
+    for (const si of lineOrder) {
+        const muted = lit || (!story && hot >= 0 && hot !== si);
         const c = muted ? mix(colors[si], k.surface, lit ? 0.6 : 0.55) : colors[si];
-        const wd = hot === si ? width * 1.6 : hot >= 0 ? Math.max(width * 0.7, 1) : width;
+        const wd = hero === si ? width * (story ? 1.4 : 1.6) : hero >= 0 ? Math.max(width * 0.7, 1) : width;
         const rcs = rules.map((r) => (muted ? mix(r.color, k.surface, lit ? 0.6 : 0.55) : r.color));
-        firstPrim.push(-1);
         // `ruled`: the rule colouring the stretch (-1: none)
         const emit = (pp: number[][], dashed: boolean, ruled: number) => {
             if (firstPrim[si] < 0) {
@@ -797,7 +907,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
             if (dashed) {
                 dashes(p, pp, stroke, wd, 6, 4);
             } else {
-                p.push(inked(pathP(pp, stroke, wd), "dash", si));
+                p.push(inked(pathP(pp, stroke, wd), "dash", dashOf(si)));
             }
         };
         let run: number[] = [];
@@ -880,7 +990,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
             let hr: number[][] = [];
             const hflush = () => {
                 if (hr.length >= 2) {
-                    p.push(inked(pathP(hr, colors[si], wd), "dash", si));
+                    p.push(inked(pathP(hr, colors[si], wd), "dash", dashOf(si)));
                 } else if (hr.length === 1 && !markers) {
                     p.push(circle(hr[0][0], hr[0][1], wd / 2 + 1.5, colors[si], 1));
                 }
@@ -902,18 +1012,52 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
             const ty = sy(t.v);
             dashes(p, [[x0, ty], [x1, ty]], t.color, 1.5, 6, 4);
             const s = percent ? pctText(t.v, pctDecimals(t.v), lang) : compact(t.v, null, lang);
-            p.push(text(x1 - 2, Math.max(ty - 8, y0 + 4), s, k.tick, k.text, "end"));
+            // at the right over its line, else where no line crosses it
+            const wd = est(s, k.tick);
+            const half = k.tick / 2;
+            const over = Math.max(ty - 8, y0 + 4);
+            const under = Math.min(ty + 8, y1 - half);
+            const boxAt = (q: number[]) => [q[0] - wd - 1, q[1] - half, q[0] + 1, q[1] + half];
+            const third = (x1 - x0) / 3;
+            const places: number[][] = [];
+            for (const x of [x1 - 2, x0 + wd + 4, x1 - 2 - third, x1 - 2 - 2 * third]) {
+                places.push([x, over], [x, under]);
+            }
+            const free = places.filter((q) => clear.free(boxAt(q)));
+            const at = free.length > 0 ? free[0] : places[0];
+            const b = boxAt(at);
+            // (on a plate: the shading may be under it)
+            p.push(plate(k, b));
+            clear.mark(b);
+            p.push(text(at[0], at[1], s, k.tick, k.text, "end"));
         }
     }
     if (cutoff !== null) {
         dashes(p, [[cutoff, y0], [cutoff, y1]], optColor(o, "forecastColor", k.axis), 1, 4, 3);
-        const s = fit(word(lang, "Forecast"), k.tick, x1 - cutoff - 6);
-        if (s !== "") {
-            p.push(text(cutoff + 4, y0 + 6, s, k.tick, k.text, "start"));
+        // whole at the right of its line, else at the left, where no line crosses it when it can
+        const s = word(lang, "Forecast");
+        const wd = est(s, k.tick);
+        const half = k.tick / 2;
+        const cx = cutoff;
+        const boxAt = (q: { right: boolean; y: number }) => {
+            const a = q.right ? cx + 4 : cx - 4 - wd;
+            return [a - 1, q.y - half, a + wd + 1, q.y + half];
+        };
+        const places = [{ right: true, y: y0 + 6 }, { right: false, y: y0 + 6 }, { right: true, y: y1 - 8 }, { right: false, y: y1 - 8 }].filter((q) => (q.right ? cx + 4 + wd <= x1 + 1 : cx - 4 - wd >= x0));
+        const at = places.filter((q) => clear.free(boxAt(q))).concat(places)[0];
+        if (at) {
+            const b = boxAt(at);
+            if (!clear.uncrossed(b, -1)) {
+                p.push(plate(k, b));
+            }
+            clear.mark(b);
+            p.push(text(at.right ? cx + 4 : cx - 4, at.y, s, k.tick, k.text, at.right ? "start" : "end"));
         }
     }
     // the points' targets: markers (or invisible ones), else each line
     const hitPoints = count <= MAX_HIT_POINTS;
+    // a curve alone shows the point its identity makes stand out
+    const at = pts.length === 1 && !markers && hitPoints ? spot(k, pts[0].map((q) => q.v)) : -1;
     for (let si = 0; si < pts.length; si++) {
         if (!hitPoints) {
             if (firstPrim[si] >= 0 && pts[si].length > 0) {
@@ -928,7 +1072,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
             }
             const x = xs[si][i];
             const y = sy(q.v);
-            const m = markers ? dot(k, x, y, Math.max(width + 1, 3), colors[si], 1) : circle(x, y, 4, colors[si], 0);
+            const m = markers ? dot(k, x, y, Math.max(width + 1, 3), colors[si], 1) : i === at ? dot(k, x, y, Math.max(width + 2, 5), colors[si], 1) : circle(x, y, 4, colors[si], 0);
             const fade = lit && q.hl === null;
             const hit: any = { row: q.row, prim: p.length, series: si, point: i };
             if (fade) {
@@ -947,6 +1091,8 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     // point, or is left out
     if (showLabels) {
         const boxes: number[][] = [];
+        // from a point to its label
+        const gap = markers ? 12 : at >= 0 ? 15 : 9;
         // the lines' ends: no label lies over another line's
         const dots = pts.map((l, si) => {
             for (let i = l.length - 1; i >= 0; i--) {
@@ -983,7 +1129,10 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
                 }
             }
             if (labelMode === "last" && last >= 0) {
-                at.push([last, "n"]);
+                // (written after its name, where that has room)
+                if (tails[si] === null) {
+                    at.push([last, "n"]);
+                }
             } else if (labelMode === "minmax" && hi2 >= 0) {
                 at.push([hi2, "n"]);
                 if (lo2 !== hi2) {
@@ -998,67 +1147,154 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
             }
             for (const [i, side] of at) {
                 const own = l[i].own as number;
-                const s = percent ? pctText(own, pctDecimals(own), lang) : unitText(tl, own, maxAbs, lang, l[i].text !== null ? (l[i].text as string) : compact(own, null, lang));
+                const s = written(own, l[i].text);
                 const half = est(s, fontSize) / 2 + (k.pills ? 5 : 0);
                 // clear of the names at the lines' ends
                 const edge = endW > 0 ? x1 + 3 : w;
                 const from = showY ? x0 - 3 : 0;
                 const x = Math.max(Math.min(xs[si][i], edge - half), from + half);
                 const tall = fontSize / 2 + (k.pills ? 3 : 0);
-                const away = 7 + tall - 5;
+                const away = gap + tall - 5;
                 const top = sy(l[i].v as number);
-                const boxAt = (sd: string): number[] | null => {
+                // (a value beyond another line would be read as that line's)
+                const px = xs[si][i];
+                const stem = (b: number[]): number[] => {
+                    const [from, to] = b[3] < top ? [b[3], top - 1] : [top + 1, b[1]];
+                    return [px - 1, Math.min(from, to), px + 1, Math.max(from, to)];
+                };
+                const boxAt = (sd: string, crossed: number): number[] | null => {
                     const y = top + (sd === "n" ? -away : away);
                     const b = [x - half, y - tall, x + half, y + tall];
-                    return !boxes.some((q) => meets(b, q)) && !dots.some((q, o) => o !== si && q !== null && meets(b, q)) && (sd === "n" || b[3] <= y1) ? b : null;
+                    return !boxes.some((q) => meets(b, q)) && !dots.some((q, o) => o !== si && q !== null && meets(b, q)) && (sd === "n" || b[3] <= y1) && (crossed === 0 ? clear.free(b) : crossed === 1 ? clear.open(b) && clear.uncrossed(b, si) : true) && clear.uncrossed(stem(b), si) ? b : null;
                 };
                 const other = side === "n" ? "s" : "n";
+                // on a side no line crosses, when there is one, else on its own line, else anywhere
                 let on = side;
-                let b = boxAt(side);
-                if (b === null) {
-                    on = other;
-                    b = boxAt(other);
+                let b: number[] | null = null;
+                let under = false;
+                for (const [sd, crossed] of [[side, 0], [other, 0], [side, 1], [other, 1], [side, 2], [other, 2]] as [string, number][]) {
+                    if (b === null) {
+                        on = sd;
+                        b = boxAt(sd, crossed);
+                        under = crossed > 0;
+                    }
                 }
                 if (b === null) {
                     continue;
                 }
+                if (under && !k.pills) {
+                    p.push(plate(k, b));
+                }
                 boxes.push(b);
-                const at2 = valueLabel(p, k, x, top, s, on, 7, fontSize);
+                clear.mark(b);
+                const at2 = valueLabel(p, k, x, top, s, on, gap, fontSize);
                 p[at2] = dressed(p[at2], tl);
             }
         }
     }
-    // the series' names at the end of their lines
-    if (named && endLabels && endW > 0) {
-        const ends2: [number, number][] = [];
+    // the series' names at the end of their lines, never one over another: those without room are counted
+    let unnamed = 0;
+    if (atEnds && endW > 0) {
+        let ends2: { si: number; y: number; at: number }[] = [];
         for (let si = 0; si < pts.length; si++) {
             for (let i = pts[si].length - 1; i >= 0; i--) {
                 const v = pts[si][i].v;
                 if (v !== null) {
-                    ends2.push([si, sy(v)]);
+                    ends2.push({ si, y: sy(v), at: sy(v) });
+                    if (story && si === hero) {
+                        const x = xs[si][i];
+                        p.push(dot(k, x, sy(v), 4.5, colors[si], 1));
+                        clear.mark([x - 5, sy(v) - 5, x + 5, sy(v) + 5]);
+                    }
                     break;
                 }
             }
         }
-        ends2.sort((a, b) => a[1] - b[1] || a[0] - b[0]);
-        const gapY = tg.set.size + 3;
-        for (let i = 1; i < ends2.length; i++) {
-            ends2[i][1] = Math.max(ends2[i][1], ends2[i - 1][1] + gapY);
+        const gapY = (tails.some((t) => t !== null) ? Math.max(tg.set.size, fontSize) : tg.set.size) + 3;
+        const floor = captioned || events.any() ? y0 : tg.set.size / 2 + 1;
+        const places = Math.max(Math.floor((y1 - floor) / gapY), 0) + 1;
+        if (ends2.length > places) {
+            // the series in colour first, then the largest last values
+            const last = (si: number) => (valued[si].length > 0 ? Math.abs(valued[si][valued[si].length - 1].own as number) : 0);
+            ends2.sort((a, b) => (b.si === hero ? 1 : 0) - (a.si === hero ? 1 : 0) || last(b.si) - last(a.si) || a.si - b.si);
+            unnamed = ends2.length - places;
+            ends2 = ends2.slice(0, places);
         }
-        for (let i = ends2.length - 1; i >= 0; i--) {
-            const lim = i === ends2.length - 1 ? y1 : ends2[i + 1][1] - gapY;
-            ends2[i][1] = Math.min(ends2[i][1], lim);
+        ends2.sort((a, b) => a.y - b.y || a.si - b.si);
+        let low = floor;
+        for (const e of ends2) {
+            e.y = Math.max(e.y, low);
+            low = e.y + gapY;
         }
-        for (const [si, y] of ends2) {
-            const yy = Math.max(y, tg.set.size / 2 + 1);
-            const s = fit(ends[si], tg.set.size, w - x1 - 16);
-            if (s === "") {
-                continue;
+        let high = y1;
+        for (const e of ends2.slice().reverse()) {
+            e.y = Math.min(e.y, high);
+            high = e.y - gapY;
+        }
+        for (const e of ends2) {
+            const tail = tails[e.si];
+            const s = fit(ends[e.si], tg.set.size, w - x1 - 16 - tailW(e.si));
+            const c = colors[e.si];
+            const main = story && e.si === hero;
+            if (s !== "" || tail !== null) {
+                // a story: a thin line to a name moved away from its line's end
+                p.push(story ? line(x1 + (main ? 5 : 1), e.at, x1 + 12, e.y, c, 1) : circle(x1 + 8, e.y, 3.5, c, 1));
             }
-            p.push(circle(x1 + 8, yy, 3.5, colors[si], 1));
-            p.push(dressed(textW(x1 + 15, yy, s, tg.set.size, k.label, "start", 0, 600), tg));
+            const ink = !story ? k.label : !main ? k.text : contrast(c, k.surface) >= 4.5 ? c : k.label;
+            const x = x1 + 15;
+            if (s !== "") {
+                p.push(dressed(textW(x, e.y, s, tg.set.size, ink, "start", 0, !story ? 600 : main ? 700 : 400), tg));
+            }
+            if (tail !== null) {
+                p.push(dressed(textW(x + (s !== "" ? est(s, tg.set.size) * wider(k, "names") + 5 : 0), e.y, tail, fontSize, ink, "start", 0, valueWeight(k)), tl));
+            }
         }
     }
+    // the notes: the author's on the series in colour, the field's on their own points
+    const notes: Note[] = [];
+    let outside = 0;
+    const of = Math.max(hero, 0);
+    const main = pts[of].filter((q) => q.v !== null);
+    for (const n of typedNotes(o)) {
+        let key: number | null = null;
+        if (kind === "time") {
+            key = parseIso(n.at);
+        } else if (kind === "number") {
+            const x = n.at === "" ? NaN : Number(n.at.replace(",", "."));
+            key = isFinite(x) ? x : null;
+        } else {
+            const i = cats.indexOf(respelled([n.at], cats)[0]);
+            key = i >= 0 ? i : null;
+        }
+        // the nearest point of the series, for a date between two
+        let near: LP | null = null;
+        if (key !== null && main.length > 0 && key >= main[0].key && key <= main[main.length - 1].key) {
+            for (const q of main) {
+                if (near === null || Math.abs(q.key - key) < Math.abs(near.key - key)) {
+                    near = q;
+                }
+            }
+        }
+        if (near === null || (kind === "category" && near.key !== key)) {
+            outside++;
+        } else {
+            notes.push({ x: sx(near.key), y: sy(near.v as number), of, text: n.text, color: colors[of] });
+        }
+    }
+    const given: Note[] = [];
+    pts.forEach((l, si) => {
+        l.forEach((q) => {
+            if (q.note !== "" && q.v === null) {
+                outside++;
+            } else if (q.note !== "") {
+                given.push({ x: sx(q.key), y: sy(q.v as number), of: si, text: q.note, color: colors[si] });
+            }
+        });
+    });
+    given.sort((a, b) => a.x - b.x || a.of - b.of);
+    const unwritten = writeNotes(p, k, notes.concat(given), clear, [x0, y0, x1, y1]);
+    cut(cuts, "Names not written: {0}", unnamed);
+    cut(cuts, "Notes not written: {0}", unwritten);
+    cut(cuts, "Notes outside the data: {0}", outside);
     return out;
 }
-

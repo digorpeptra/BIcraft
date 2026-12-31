@@ -35,6 +35,7 @@ use serde_json::{Value, json};
 use crate::params::{allow, opt_bool};
 use crate::refresh_ranges::{Asked, Decision, Job, State};
 use crate::refresh_rows::{Loads, Shelf, load_query, load_ranges, rows};
+use crate::server_limits::stoppable;
 use crate::{Session, Source};
 
 /// File name of the snapshot in the semantic model's `.pbi` folder.
@@ -97,7 +98,7 @@ pub const CONNECTORS: &[&str] = &[
 ];
 
 /// The failures of a refresh as one text: the advice several tables share is said once, after them.
-fn said_once(failures: &[String]) -> String {
+pub(crate) fn said_once(failures: &[String]) -> String {
     const ADVICE: &str = "; this query reads local files: ";
     let advice: Vec<&str> = failures
         .iter()
@@ -363,7 +364,7 @@ impl OwnData {
     /// The same, with the rows of the tables named so in it, on `shelf` each before the next one is read.
     pub(crate) fn with_rows(&self, tables: &[&str], shelf: &Shelf) -> Result<OwnData, String> {
         let read = &mut |t: &mut StoredTable| shelf.take(&mut t.columns);
-        let own = read_file(&self.path, &|name| tables.contains(&name), read)?;
+        let own = read_file(&self.path, &|name| tables.contains(&name), read, true)?;
         let same = |a: &Snapshot, b: &Snapshot| a.refreshed_at == b.refreshed_at && a.notes == b.notes;
         if !same(&own.snapshot, &self.snapshot) {
             return Err(format!(
@@ -424,18 +425,35 @@ pub(crate) fn open_snapshot(s: &Session) -> Result<Option<Arc<OwnData>>, String>
 
 /// The snapshot of the file `path`.
 pub(crate) fn read_own(path: &Path) -> Result<OwnData, String> {
-    read_file(path, &|_| true, &mut |_| Ok(()))
+    read_file(path, &|_| true, &mut |_| Ok(()), false)
 }
 
 /// The snapshot of the file `path`, checked whole, its rows left there: [`OwnData::with_rows`] reads those of some tables.
 pub(crate) fn read_told(path: &Path) -> Result<OwnData, String> {
-    read_file(path, &|_| false, &mut |_| Ok(()))
+    read_file(path, &|_| false, &mut |_| Ok(()), false)
+}
+
+/// A file read for a command that may be stopped (`stops`). Who keeps what they read reads it whole: a file cut
+/// short by a question that was cancelled is not a file that does not read.
+struct ForACommand {
+    file: std::fs::File,
+    stops: bool,
+}
+
+impl std::io::Read for ForACommand {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.stops {
+            bicraft_env::deadline::check()?;
+        }
+        self.file.read(buf)
+    }
 }
 
 fn read_file(
     path: &Path,
     wanted: &dyn Fn(&str) -> bool,
     read: &mut dyn FnMut(&mut StoredTable) -> Result<(), bicraft_data::Error>,
+    stops: bool,
 ) -> Result<OwnData, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let len = file
@@ -445,7 +463,7 @@ fn read_file(
     if len > MAX_SNAPSHOT_BYTES as u64 {
         return Err(format!("{}: {len} bytes is too large", path.display()));
     }
-    let snapshot = read_some(file, &snapshot_limits(), wanted, read);
+    let snapshot = read_some(ForACommand { file, stops }, &snapshot_limits(), wanted, read);
     Ok(OwnData {
         snapshot: snapshot.map_err(|e| format!("{}: {e}", path.display()))?,
         path: path.to_path_buf(),
@@ -758,7 +776,7 @@ pub(crate) fn model_refresh(s: &mut Session, p: &Value) -> Result<Value, String>
     // saved model, refresh_pbix.rs); put back when the rows do not load
     let mut saved = None;
     let mut schema_out = None;
-    if schema && matches!(s.source, Some(Source::Project { .. })) {
+    if schema && (matches!(s.source, Some(Source::Project { .. })) || crate::fetched::in_no_file(s)) {
         saved = Some(crate::model_props::Saved::take(s));
         match project_schema(s, p) {
             Ok(v) => schema_out = Some(v),
@@ -841,10 +859,9 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
             "apply_refresh_policy",
             "effective_date",
             "partitions",
+            "hold",
         ],
     )?;
-    // `full`: every query runs again, none is reused from the previous refresh (G126)
-    let full = opt_bool(p, "full")?.unwrap_or(false);
     // `utc_offset_minutes`: local time minus UTC for the M clock functions and the calculated
     // tables' and columns' NOW()/UTCNOW(), as dax.evaluate's (default the process's local clock)
     let offset_minutes = match p.get("utc_offset_minutes") {
@@ -882,11 +899,33 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
                 force,
                 backup,
                 schema,
-                full,
+                // every query runs again, none is reused from the previous refresh (G126)
+                full: opt_bool(p, "full")?.unwrap_or(false),
                 policy,
             },
         );
     }
+    if crate::fetched::holds(s, p)? {
+        return crate::fetched::refresh(s, p, offset_minutes);
+    }
+    // (what is computed from the rows held is computed from those of the file)
+    let held = crate::fetched::write_down(s, bicraft_env::deadline::here());
+    let mut out = refresh_project(s, p, offset_minutes, false)?;
+    if let Some(w) = out.get_mut("warnings").and_then(Value::as_array_mut) {
+        w.extend(held.into_iter().map(Value::String));
+    }
+    Ok(out)
+}
+
+/// The refresh of a project's tables into its own data. `held`: the rows of the tables named are those the session holds
+/// ([`crate::fetched`]), no source is asked.
+pub(crate) fn refresh_project(
+    s: &mut Session,
+    p: &Value,
+    offset_minutes: Option<i32>,
+    held: bool,
+) -> Result<Value, String> {
+    let full = held || opt_bool(p, "full")?.unwrap_or(false);
     let Some(Source::Project { project, .. }) = &s.source else {
         return Err(
             "model.refresh refreshes a PBIP project or a PBIX file: open one first (a PBIT holds no data, a \
@@ -1139,15 +1178,22 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
         })
         .collect();
     let ranged = match &previous {
-        Some(prev) if !ranged.is_empty() => Some(prev.with_rows(&ranged, &shelf).map_err(unrefreshed)?),
+        Some(prev) if !ranged.is_empty() => {
+            Some(stoppable(|| prev.with_rows(&ranged, &shelf)).map_err(unrefreshed)?)
+        }
         _ => None,
     };
+    let told = s.writing.clone();
     let load = |query: &Query<'_>| {
         if halt.stops() {
             return Ok(None);
         }
         let t0 = Instant::now();
+        if let (Query::Partitions(t, _) | Query::Ranges(t, ..), Some(told)) = (query, &told) {
+            told.tell(crate::Writing::Loading(&t.name));
+        }
         let data = match query {
+            Query::Partitions(t, _) if held => crate::fetched::stored_columns(s, model, t),
             Query::Partitions(t, opts) => load_query(&loads, t, opts),
             Query::Ranges(t, job, opts) => {
                 let held = ranged.as_ref().and_then(|p| p.fresh(model, t));
@@ -1263,8 +1309,8 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
         .as_ref()
         .map(|p| crate::relationship_source::recorded(&p.snapshot.notes))
         .unwrap_or_default();
-    let import_keys = crate::editor_settings::get(s, crate::editor_settings::IMPORT) == Some(true);
-    let follow_keys = crate::editor_settings::get(s, crate::editor_settings::REFRESH) == Some(true);
+    let import_keys = !held && crate::editor_settings::get(s, crate::editor_settings::IMPORT) == Some(true);
+    let follow_keys = !held && crate::editor_settings::get(s, crate::editor_settings::REFRESH) == Some(true);
     let source_rels = ((import_keys && !new_tables.is_empty()) || (follow_keys && !recorded.is_empty()))
         .then(|| {
             let (keys, passed) = crate::relationship_source::read(
@@ -1340,7 +1386,7 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
     wanted_rows.extend(loaded.iter().filter(|l| l.reused).map(|l| l.name.as_str()));
     let filled = match prior.as_ref().or(previous.as_ref()) {
         Some(own) if !wanted_rows.is_empty() => {
-            Some(own.with_rows(&wanted_rows, &shelf).map_err(unrefreshed)?)
+            Some(stoppable(|| own.with_rows(&wanted_rows, &shelf)).map_err(unrefreshed)?)
         }
         _ => None,
     };
@@ -1622,10 +1668,14 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
         notes,
         tables,
     };
-    let packed = crate::refresh_rows::packed(s, &snap).map_err(unrefreshed)?;
-    if let Some(dir) = path.parent() {
-        bicraft_env::files::create_dirs(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
+    s.tell_writing(crate::Writing::File);
+    let packed = stoppable(|| crate::refresh_rows::packed(s, &snap)).map_err(unrefreshed)?;
+    // (gone again when nothing comes to be in it)
+    let made = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|dir| bicraft_env::files::create_dirs(dir).map_err(|e| format!("{}: {e}", dir.display())));
+    let _made = made.transpose()?;
     if s.is_cancelled() {
         return Err(format!("nothing was refreshed: {}", crate::CANCELLED));
     }
@@ -1640,6 +1690,7 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
             bicraft_env::files::explain(&e)
         )
     })?;
+    bicraft_env::deadline::placed();
 
     let queried = loaded.iter().filter(|l| l.origin == "m");
     let mut warnings = crate::pbix_struct::binary_columns_blank(model, queried.map(|l| l.name.as_str()));

@@ -101,6 +101,27 @@ export function shift(prims: any[], from: number, dx: number): void {
     }
 }
 
+/** `p` moved down by `dy`. */
+function lowered(p: any, dy: number): any {
+    const q = Object.assign({}, p);
+    for (const k of ["y", "cy", "y1", "y2"]) {
+        if (typeof q[k] === "number") {
+            q[k] = r2(q[k] + dy);
+        }
+    }
+    if (Array.isArray(q.points)) {
+        q.points = q.points.map((c: number[]) => [c[0], r2(c[1] + dy)]);
+    }
+    return q;
+}
+
+/** The primitives from `from` on moved down by `dy`. */
+export function lower(prims: any[], from: number, dy: number): void {
+    for (let i = from; i < prims.length; i++) {
+        prims[i] = lowered(prims[i], dy);
+    }
+}
+
 /** Primitives `from` to `to` (not included) around the vertical `cx` go to the other side as they are: a dial, read clockwise in every language. */
 export interface Kept {
     from: number;

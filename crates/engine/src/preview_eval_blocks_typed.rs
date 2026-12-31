@@ -86,6 +86,8 @@ impl Typed {
                     (_, y) if blank(a) => y,
                     _ => return None,
                 },
+                Op::As(true, a) => value(a).map(|_| Of::Cur)?,
+                Op::As(false, a) => value(a).map(|_| Of::Num)?,
                 Op::Coalesce(a, b) => value(a).filter(|k| is(b) == Some(*k))?,
                 _ => return None,
             };
@@ -257,6 +259,41 @@ fn step(p: &Program, op: Op, k: usize, codes: &[Vec<u32>], done: &[Reg], out: &m
             (Some(Reg::Truth(b)), Reg::Truth(out)) => {
                 out.extend_from_slice(b);
                 true
+            }
+            _ => false,
+        },
+        (Op::As(_, a), out) => match (done.get(a), out) {
+            (Some(Reg::Num(a)), Reg::Num(out)) => {
+                out.extend_from_slice(a);
+                true
+            }
+            (Some(Reg::Cur(a)), Reg::Cur(out)) => {
+                out.extend_from_slice(a);
+                true
+            }
+            (Some(Reg::Cur(a)), Reg::Num(out)) => {
+                out.extend(a.iter().map(|n| {
+                    if *n == BLANK_UNITS {
+                        blank
+                    } else {
+                        currency::to_f64(*n)
+                    }
+                }));
+                true
+            }
+            // (a whole number whose units a double holds; another is left to the values one by one)
+            (Some(Reg::Num(a)), Reg::Cur(out)) => {
+                let mut sure = true;
+                out.extend(a.iter().map(|x| {
+                    let held = x.fract() == 0.0 && x.abs() < 1.0e11;
+                    sure &= held || is_blank(*x);
+                    if is_blank(*x) {
+                        BLANK_UNITS
+                    } else {
+                        (*x * currency::SCALE) as i64
+                    }
+                }));
+                sure
             }
             _ => false,
         },

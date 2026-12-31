@@ -171,6 +171,10 @@ fn groups_of(acc: &Acc, places: &[Option<usize>]) -> Option<Acc> {
         Acc::Cur(v) => Acc::Cur(sums(v)),
         Acc::Int(v) => Acc::Int(sums(v)),
         Acc::Real(grid, v) => Acc::Real(*grid, sums(v)),
+        Acc::Moments(grid, v) => {
+            let at = |g: &Option<usize>| g.and_then(|g| v.get(g)).copied().unwrap_or_default();
+            Acc::Moments(*grid, places.iter().map(at).collect())
+        }
         Acc::Hist(h, _) => {
             let mut out = scan::Histogram::new(places.len(), h.card, MAX_ENTRY_BYTES / 8)?;
             for (g, own) in places.iter().zip(out.counts.chunks_mut(h.card.max(1))) {

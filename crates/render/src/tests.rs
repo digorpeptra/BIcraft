@@ -5637,6 +5637,85 @@ fn a_gauges_maximum_beside_its_end_stays_whole() {
     assert!(max.x + max.w <= 460.0 && !max.clipped, "{max:?}");
 }
 
+/// The arc of a gauge takes the fill the report gives it, and the theme's first colour without one.
+#[test]
+fn a_gauges_arc_takes_its_own_fill() {
+    let drawn = |format: Value| {
+        let s = snap(
+            json!([{"name": "g", "type": "gauge", "x": 0, "y": 0, "width": 460, "height": 250,
+            "format": format,
+            "data": data(json!([{"name": "Margin %", "role": "Y", "kind": "measure", "format_string": "0%"}]),
+                         json!([[0.5]]))}]),
+        );
+        let pm = tiny_skia::Pixmap::decode_png(&render(&s).png).unwrap();
+        let own = |p: &&tiny_skia::PremultipliedColorU8| [p.red(), p.green(), p.blue()] == [0xC0, 0x10, 0x70];
+        pm.pixels().iter().filter(own).count()
+    };
+    assert_eq!(drawn(json!({})), 0);
+    assert!(drawn(json!({"gauge": {"fill_color": "#C01070"}})) > 5_000);
+}
+
+/// A waterfall's steps take the colours the report gives them, each its own.
+#[test]
+fn a_waterfalls_steps_take_their_own_colours() {
+    let s = snap(
+        json!([{"name": "w", "type": "waterfallChart", "x": 0, "y": 0, "width": 460, "height": 300,
+        "format": {"waterfall": {"increase_color": "#C01070", "decrease_color": "#10A0C0", "total_color": "#705010"}},
+        "data": data(json!([{"name": "Line", "role": "Category", "kind": "column"},
+                            {"name": "Amount", "role": "Y", "kind": "measure"}]),
+                     json!([["Sales", 90.0], ["Costs", -40.0]]))}]),
+    );
+    let pm = tiny_skia::Pixmap::decode_png(&render(&s).png).unwrap();
+    for own in [[0xC0, 0x10, 0x70], [0x10, 0xA0, 0xC0], [0x70, 0x50, 0x10]] {
+        let drawn = |p: &&tiny_skia::PremultipliedColorU8| [p.red(), p.green(), p.blue()] == own;
+        assert!(pm.pixels().iter().filter(drawn).count() > 1_000, "{own:x?}");
+    }
+}
+
+/// A scatter chart's scales take the colour of the axes, as every other chart's.
+#[test]
+fn a_scatters_scales_take_the_colour_of_the_axes() {
+    let s = snap(
+        json!([{"name": "s", "type": "scatterChart", "x": 0, "y": 0, "width": 460, "height": 300,
+        "format": {"x_axis": {"labels_color": "#C01070"}, "y_axis": {"labels_color": "#10A0C0"}},
+        "data": data(json!([{"name": "Shop", "role": "Category", "kind": "column"},
+                            {"name": "Days", "role": "X", "kind": "measure"},
+                            {"name": "Rate", "role": "Y", "kind": "measure"}]),
+                     json!([["Lyon", 1.0, 20.0], ["Oslo", 3.0, 40.0], ["Riga", 5.0, 30.0]]))}]),
+    );
+    let runs = texts(&s);
+    for own in [canvas::Rgb(0xC0, 0x10, 0x70), canvas::Rgb(0x10, 0xA0, 0xC0)] {
+        let scale = runs.iter().filter(|r| r.color == own);
+        assert!(scale.count() >= 2, "{own:?}: {runs:?}");
+    }
+}
+
+/// The points of a map take the colour the report gives them, those of a legend each their own.
+#[test]
+fn a_maps_points_take_their_own_colours() {
+    let map = |cols: Value, rows: Value, colors: Value| {
+        let s = snap(
+            json!([{"name": "m", "type": "map", "x": 0, "y": 0, "width": 460, "height": 300,
+            "format": {"series_colors": colors}, "data": data(cols, rows)}]),
+        );
+        tiny_skia::Pixmap::decode_png(&render(&s).png).unwrap()
+    };
+    // a point is drawn at 85 % over the map: its colour is the strongest there
+    let reddest = |pm: &tiny_skia::Pixmap| {
+        let p = pm.pixels().iter();
+        p.map(|p| i32::from(p.red()) - i32::from(p.green()))
+            .max()
+            .unwrap()
+    };
+    let place = json!([{"name": "City", "role": "Category", "kind": "column"},
+                       {"name": "Lat", "role": "Y", "kind": "measure"},
+                       {"name": "Lon", "role": "X", "kind": "measure"}]);
+    let rows = json!([["Lyon", 45.76, 4.84], ["Oslo", 59.9, 10.7]]);
+    let plain = map(place.clone(), rows.clone(), json!([]));
+    let own = map(place, rows, json!([{"color": "#D01010"}]));
+    assert!(reddest(&own) > reddest(&plain) + 60);
+}
+
 /// What Power BI Desktop 2.161.732.0 drew of the render test report's layout under the Fluent 2
 /// base theme (tests/desktop/rendertest.json `fluent2_layout`, docs/render.md).
 fn fluent2_layout() -> Value {

@@ -200,7 +200,7 @@ pub fn diagnose_chunks(
 ) -> Result<ChunkedDiagnosis, Error> {
     checked(expression, opts)?;
     let opts = opts.clone();
-    let until = bicraft_env::deadline::until();
+    let ends = bicraft_env::deadline::here();
     let failed = crate::connect::FailureRelay::default();
     let relay = &failed;
     let made = std::thread::scope(|scope| {
@@ -208,7 +208,7 @@ pub fn diagnose_chunks(
             .name("bicraft-m".into())
             .stack_size(super::EVAL_STACK)
             .spawn_scoped(scope, move || {
-                let _until = bicraft_env::deadline::set(until);
+                let _ends = bicraft_env::deadline::enter(ends.clone());
                 relay.within(move || {
                     let (main, shared) = parsed(expression, &opts)?;
                     let mut interp = Interp::new(&opts, shared);

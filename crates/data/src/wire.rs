@@ -90,6 +90,11 @@ impl<S> Timed<S> {
         &self.inner
     }
 
+    /// Whether nobody waits for the answer any more: its time or the command's is over, or it was cancelled.
+    pub fn is_over(&self) -> bool {
+        self.check().is_err()
+    }
+
     fn check(&self) -> std::io::Result<()> {
         bicraft_env::deadline::check()?;
         match self.deadline {
@@ -105,17 +110,32 @@ impl<S> Timed<S> {
 impl Read for Timed<TcpStream> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.check()?;
-        // a server that says nothing holds a command no longer than the command has
+        // a server that says nothing holds a command no longer than the command has, nor past its cancellation
         let own = self.inner.read_timeout()?;
-        match bicraft_env::deadline::left().filter(|left| own.is_none_or(|own| own > *left)) {
-            None => self.inner.read(buf),
-            left => {
-                self.inner.set_read_timeout(left)?;
-                let r = self.inner.read(buf);
-                self.inner.set_read_timeout(own)?;
-                r
+        let Some(wait) = bicraft_env::deadline::wait().filter(|w| own.is_none_or(|own| own > *w)) else {
+            return self.inner.read(buf);
+        };
+        let begun = Instant::now();
+        self.inner.set_read_timeout(Some(wait))?;
+        let read = loop {
+            let r = self.inner.read(buf);
+            let silent = |e: &std::io::Error| {
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                )
+            };
+            match r {
+                Err(e) if silent(&e) && own.is_none_or(|own| begun.elapsed() < own) => {
+                    if let Err(over) = self.check() {
+                        break Err(over);
+                    }
+                }
+                r => break r,
             }
-        }
+        };
+        self.inner.set_read_timeout(own)?;
+        read
     }
 }
 
@@ -133,8 +153,11 @@ impl<S: Write> Write for Timed<S> {
 /// A TCP connection to `host:port`, trying at most 16 of its addresses, each within `timeout` and all
 /// within the time a server gives the command.
 pub fn tcp(product: &str, host: &str, port: u16, timeout: Duration) -> Result<TcpStream, ConnectError> {
-    let addrs: Vec<_> = (host, port)
-        .to_socket_addrs()
+    let stopped = |e: std::io::Error| network(format!("{product}: {e}"));
+    let name = host.to_string();
+    let found = bicraft_env::deadline::leaving(move || (name.as_str(), port).to_socket_addrs());
+    let addrs: Vec<_> = found
+        .map_err(stopped)?
         .map_err(|_| {
             network(format!(
                 "{product}: no server named `{host}` is found on the network: check the name, the connection and the VPN{}",
@@ -148,7 +171,10 @@ pub fn tcp(product: &str, host: &str, port: u16, timeout: Duration) -> Result<Tc
     for a in &addrs {
         bicraft_env::deadline::check().map_err(|e| network(format!("{product}: {e}")))?;
         let left = bicraft_env::deadline::left().map_or(timeout, |left| left.min(timeout));
-        match TcpStream::connect_timeout(a, left) {
+        let to = *a;
+        match bicraft_env::deadline::leaving(move || TcpStream::connect_timeout(&to, left))
+            .map_err(stopped)?
+        {
             Ok(s) => return Ok(s),
             Err(e) => last = Some(e),
         }

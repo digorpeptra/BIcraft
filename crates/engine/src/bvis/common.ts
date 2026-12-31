@@ -6,14 +6,17 @@
 import { Domain, GRID_STYLES, Prim, TextOpts, dateText, domain, dressed, est, fmtAuto, fmtFixed, localNum, parseIso, r2, rect, shownOr, styledLine, text, textOpts, tickDecimals, line, unitText } from "./spec";
 import { mirror, turned } from "./runtime/direction";
 import { dateLabel, formatNumber, isDateFormat } from "./runtime/format";
-import { inked } from "./runtime/contrast";
-import { LegendView, SWATCH, legendRowOf, mirrorLegend } from "./runtime/legend";
+import { } from "./runtime/contrast";
+import { LegendView, legendRowOf, mirrorLegend, pushKey, reach, settleRow } from "./runtime/legend";
 import { rowFormat } from "./runtime/data";
 import { Cut, MAX_ROWS, laidOver, sayCuts, sayEmpty, unplaced, unread, unreadOf, whyEmpty, withRows } from "./runtime/cuts";
 import { everyTick, titled } from "./runtime/room";
 import { langOf, word } from "./runtime/strings";
 import { Bar, mirrorBar } from "./runtime/scroll";
-import { Look, clipTo, lookOf, swatch, textW } from "./runtime/style";
+import { settle } from "./runtime/readable";
+import { LEGEND_GAP, Look, clipTo, gridOf, lookOf, textW } from "./runtime/style";
+import { ACCENT_RULE, rowsDrawn, standOut } from "./runtime/identity";
+import { owned } from "./runtime/marks";
 import { Fills, fillsFromJson, fillsOf, rowColorIn } from "./runtime/fills";
 
 export const MAX_COLUMNS = 16;
@@ -96,6 +99,24 @@ export function layoutSaid(lay: Layout, d: Data, o: any, w: number, h: number, o
     };
     const l = laidOver(one, h, (x) => withRows(x.u.cuts, d.unread), (x) => x.prims);
     const k = lookOf(o && o.style, o && o.$theme);
+    if (k.id) {
+        const { units, hits } = l.out.u;
+        const drawn = rowsDrawn(hits.map((x) => ({ row: x.unit, prim: x.prim })), (u) => {
+            const r = units[u].rows.length > 0 ? units[u].rows[0] : -1;
+            return { names: d.cols.map((c) => (typeof c.cells[r] === "string" ? (c.cells[r] as string) : "")), rule: rowColor(d, ACCENT_RULE, r) };
+        });
+        for (const x of drawn) {
+            // a box's median, the end of a pair: the marks' size does not say them
+            const s = units[x.row].stats;
+            if (s.length === 8) {
+                x.value = s[3];
+            } else if (l.out.prims[x.prims[0]].t === "circle") {
+                x.value = s[1];
+            }
+        }
+        standOut(l.out.prims, k, drawn);
+    }
+    settle(l.out.prims, k, w, h);
     const why = whyEmpty(l.out.u.cuts);
     const items = d.cols.reduce((n, c) => Math.max(n, c.cells.length), 0);
     const none = unplaced(l.out.u.cuts, l.out.u.hits.length > 0, items, w, h);
@@ -359,6 +380,12 @@ export function optInt(o: any, obj: string, prop: string, def: number, lo: numbe
     return Math.floor(optNum(o, obj, prop, def, lo, hi));
 }
 
+/** One of the texts `items`, else the first. */
+export function optChoice(o: any, obj: string, prop: string, items: string[]): string {
+    const v = optGet(o, obj, prop);
+    return items.indexOf(v) >= 0 ? v : items[0];
+}
+
 export function optFlag(o: any, obj: string, prop: string, def: boolean): boolean {
     const v = optGet(o, obj, prop);
     return typeof v === "boolean" ? v : def;
@@ -421,6 +448,8 @@ export const TITLE_H = 16;
 
 /** The lines and plot area around the data (the options `axis`, `colors.grid`, `plotArea`), by default the look's. */
 export interface Lines {
+    /** The identity draws no gridlines, and the visual does not ask for them. */
+    hide: boolean;
     grid: string;
     gridWidth: number;
     gridStyle: string;
@@ -432,10 +461,12 @@ export interface Lines {
 
 export function linesOf(o: any, k: Look): Lines {
     const style = optGet(o, "axis", "gridStyle");
+    const g = gridOf(k);
     return {
+        hide: !g.show && optGet(o, "axis", "gridlines") !== true,
         grid: optColor(o, "colors", "grid", k.grid),
-        gridWidth: optNum(o, "axis", "gridWidth", 1, 0.5, 10),
-        gridStyle: typeof style === "string" && GRID_STYLES.indexOf(style) >= 0 ? style : "solid",
+        gridWidth: optNum(o, "axis", "gridWidth", g.width, 0.5, 10),
+        gridStyle: typeof style === "string" && GRID_STYLES.indexOf(style) >= 0 ? style : g.style,
         axis: optColor(o, "axis", "color", k.axis),
         plot: optColor(o, "plotArea", "color", ""),
         plotOpacity: r2(1 - optNum(o, "plotArea", "transparency", 0, 0, 100) / 100),
@@ -456,6 +487,7 @@ export function outlined(p: Prim, o: any, k: Look): Prim {
     if (optFlag(o, "outline", "show", false)) {
         p.stroke = optColor(o, "outline", "color", k.label);
         p.sw = r2(optNum(o, "outline", "width", 1, 0.5, 10));
+        owned(p);
     }
     return p;
 }
@@ -643,7 +675,7 @@ export function yLabels(out: Prim[], k: Look, d: Domain, x: number, top: number,
 
 /** Horizontal gridlines at the ticks of `d`. */
 export function yGrid(out: Prim[], l: Lines, d: Domain, left: number, right: number, top: number, bottom: number): void {
-    for (const t of d.ticks) {
+    for (const t of l.hide ? [] : d.ticks) {
         const y = scale(d, bottom, top, t);
         styledLine(out, [left, y], [right, y], l.grid, l.gridWidth, l.gridStyle);
     }
@@ -651,7 +683,7 @@ export function yGrid(out: Prim[], l: Lines, d: Domain, left: number, right: num
 
 /** Vertical gridlines at the ticks of `d`. */
 export function xGrid(out: Prim[], l: Lines, d: Domain, left: number, right: number, top: number, bottom: number): void {
-    for (const t of d.ticks) {
+    for (const t of l.hide ? [] : d.ticks) {
         const x = scale(d, left, right, t);
         styledLine(out, [x, top], [x, bottom], l.grid, l.gridWidth, l.gridStyle);
     }
@@ -691,13 +723,14 @@ export function rowExtra(k: Look, t: TextOpts): number {
     return shownOr(t, true) ? Math.max(t.set.size - k.tick, 0) : 0;
 }
 
-/** The height of a legend row of text `t`. */
+/** The height of a legend row of text `t`, what follows it 11 px away. */
 export function legendRow(k: Look, t: TextOpts): number {
-    return 18 + Math.max(t.set.size - k.name, 0);
+    return 18 + LEGEND_GAP + Math.max(t.set.size - k.name, 0);
 }
 
 /** A legend row from `top`: its `title` ("": none), then the `items` (name, colour) from `first` with how many are out of view when they do not all fit; item `hollow` is a ring in high contrast. Returns the view of a row that overflows. */
 export function legend(out: Prim[], k: Look, title: string, items: string[][], top: number, w: number, t: TextOpts, hollow: number, first: number): LegendView | null {
+    const from = out.length;
     const size = t.set.size;
     const cy = top + 9 + Math.max(size - k.name, 0) / 2;
     let x = PAD;
@@ -706,17 +739,17 @@ export function legend(out: Prim[], k: Look, title: string, items: string[][], t
         out.push(dressed(textW(PAD, cy, s, size, k.label, "start", 0, 600), t));
         x += est(s, size) + 14;
     }
-    const height = legendRow(k, t);
-    const at = { x0: x, right: w - PAD, top, height, bar: top + height - 4, gap: 12, size };
+    const height = legendRow(k, t) - LEGEND_GAP;
+    const at = { x0: x, right: w - PAD, top, height, bar: top + height - 4, gap: 12, size, key: reach("disc") };
     const row = legendRowOf(items.map((i) => i[0]), (s) => clipTo(s, 30), at, first, k.text);
     for (const e of row.entries) {
-        const s = swatch(k, e.x, cy - 5, 10, items[e.i][1]);
-        out.push(e.i === hollow ? inked(s, "hollow") : s);
-        out.push(dressed(text(e.x + SWATCH, cy, e.name, size, k.text, "start", 0), t));
+        pushKey(out, k, "disc", e.x, cy, items[e.i][1], e.i === hollow ? "hollow" : "", 0);
+        out.push(dressed(text(e.x + at.key, cy, e.name, size, k.text, "start", 0), t));
     }
     if (row.mark) {
         out.push(dressed(text(row.mark.x, cy, row.mark.name, size, k.text, "start", 0), t));
     }
+    settleRow(out, from, row.end, w - PAD, k);
     return row.view;
 }
 

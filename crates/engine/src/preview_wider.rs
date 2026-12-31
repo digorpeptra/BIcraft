@@ -20,6 +20,7 @@ use super::{
     Ctx, Fail, Grid, Item, Out, Query, Total, add_extra, columns, format, general, grid, matrix, out_json,
     same_field,
 };
+use crate::Session;
 use crate::visual_extras::ErrorBars;
 
 /// The charts that draw lines of their `Y2` values on the axis alone.
@@ -53,7 +54,7 @@ fn is(role: &str, names: &[&str]) -> bool {
 }
 
 /// The roles of the grouping fields that a chart like `v` leaves out of its wider group, and of the values it draws there.
-fn roles(ctx: &Ctx<'_>, v: &Visual) -> Option<[&'static [&'static str]; 2]> {
+fn roles(s: &Session, v: &Visual) -> Option<[&'static [&'static str]; 2]> {
     let ty = v.visual_type.as_deref()?;
     if is(ty, &LINES) {
         return Some([&["Series", "Legend"], &["Y2"]]);
@@ -62,7 +63,7 @@ fn roles(ctx: &Ctx<'_>, v: &Visual) -> Option<[&'static [&'static str]; 2]> {
         return Some([&["Breakdown"], &["Y"]]);
     }
     // (the number is a Fluent 2 theme's)
-    let theme = is(ty, &["donutChart"]).then(|| ctx.s.report.as_ref().and_then(crate::theme::resolve))??;
+    let theme = is(ty, &["donutChart"]).then(|| s.report.as_ref().and_then(crate::theme::resolve))??;
     let slices: &[&str] = &["Category", "Legend", "Series", "Details"];
     theme.fluent2.then_some([slices, &["Y"]])
 }
@@ -75,9 +76,30 @@ fn having(v: &Visual, is_group: &[bool], roles: &[&str], group: bool) -> Vec<usi
     of.map(|(i, _)| i).collect()
 }
 
+/// The columns that the wider group of `v` is grouped by, when it draws one: what a source is asked its distinct counts for
+/// (`preview_dq_levels.rs`).
+pub(super) fn columns_of<'v>(s: &Session, v: &'v Visual) -> Option<Vec<(&'v str, &'v str)>> {
+    let is_group: Vec<bool> = v
+        .fields
+        .iter()
+        .map(|b| matches!(b.field, FieldRef::Column { .. }))
+        .collect();
+    let [left, drawn] = roles(s, v)?;
+    let gone = having(v, &is_group, left, true);
+    if gone.is_empty() || having(v, &is_group, drawn, false).is_empty() {
+        return None;
+    }
+    let kept = v.fields.iter().enumerate().filter(|(i, _)| !gone.contains(i));
+    let columns = kept.filter_map(|(_, b)| match &b.field {
+        FieldRef::Column { table, column } => Some((table.as_str(), column.as_str())),
+        _ => None,
+    });
+    Some(columns.collect())
+}
+
 /// The grouping fields that the wider group of `v` keeps, when it leaves one out.
 pub(super) fn kept(ctx: &Ctx<'_>, v: &Visual, is_group: &[bool]) -> Option<Vec<usize>> {
-    let [left, _] = roles(ctx, v)?;
+    let [left, _] = roles(ctx.s, v)?;
     let gone = having(v, is_group, left, true);
     let grouped = |i: &usize| is_group.get(*i) == Some(&true) && !gone.contains(i);
     (!gone.is_empty()).then(|| (0..v.fields.len()).filter(grouped).collect())
@@ -246,7 +268,7 @@ fn plus(a: &Value, b: &Value) -> Value {
 /// The wider group that `v`, whose grouping fields are `is_group`, draws; `calculated`: the roles of its visual
 /// calculations, which are not among its fields.
 pub(super) fn of(ctx: &Ctx<'_>, v: &Visual, is_group: &[bool], calculated: &[&str]) -> Option<Wider> {
-    let [_, drawn] = roles(ctx, v)?;
+    let [_, drawn] = roles(ctx.s, v)?;
     let kept = kept(ctx, v, is_group)?;
     let by_calculation = calculated.iter().any(|r| is(r, drawn));
     let drawn = having(v, is_group, drawn, false);

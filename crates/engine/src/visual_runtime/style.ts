@@ -7,6 +7,8 @@
 // compare. Nothing here touches the browser, so the tests run it under Node.
 "use strict";
 
+import { Identity, based, endOf, identityOf, marked, setting } from "./marks";
+
 export type Prim = { [key: string]: any };
 
 /**
@@ -24,6 +26,11 @@ const STOCK_THEMES = [
     ["#118DFF", "#12239E", "#E66C37", "#6B007B", "#E044A7", "#744EC2", "#D9B300", "#D64550"],
     ["#01B8AA", "#374649", "#FD625E", "#F2C80F", "#5F6B6D", "#8AD4EB", "#FE9666", "#A66999"],
 ];
+/** The greys of the series that are not the one in colour (Bold), neighbours far apart, each 3:1 at least on white, and on a dark surface. */
+const GREYS = ["#8A9099", "#4C525B", "#6A7079", "#2E343D", "#7A8089", "#3D434C", "#5A6069"];
+const NIGHT_GREYS = ["#7B7F87", "#C9CDD5", "#9FA3AB", "#E1E5ED", "#8C9098", "#B3B7BF", "#6C7078"];
+/** How many colours Bold's palette holds before it repeats: more than a legend names. */
+const BOLD_COLORS = 64;
 export const PRESETS = ["modern", "minimal", "bold"];
 export const PALETTES = ["theme", "bicraft"];
 /** Most theme colours read. */
@@ -48,6 +55,8 @@ export interface Look {
     axis: string;
     /** The surface the marks sit on (gaps and rings). */
     surface: string;
+    /** The report's surface under the visual. */
+    back: string;
     /** The dark ink of a label inside a fill. */
     dark: string;
     /** A cell without data. */
@@ -64,6 +73,16 @@ export interface Look {
     tick: number;
     name: number;
     value: number;
+    /** Where the legend stands along its side, from its start (0) to its end (1); null: not set (`legend.align`). */
+    align: number | null;
+    /** The name of the series in colour among the grey ones under Bold ("": the first). */
+    focus: string;
+    /** The visual identity it is drawn in (docs/formats/visual-identity.md), none by default. */
+    id?: Identity;
+    /** What the report sets, for the format pane. */
+    objects?: any;
+    /** The first colour of the palette, whose marks take the identity's own ink and paper. */
+    lead?: string;
 }
 
 export function r2(v: number): number {
@@ -105,30 +124,32 @@ function darkBackground(theme: any): string {
  * A look from the Style options (each may be missing or invalid: the preset's default) and the
  * theme (`{colors, background?}`).
  */
-export function makeLook(preset: any, palette: any, rounded: any, gradient: any, shadow: any, motion: any, theme: any, card?: any, pills?: any): Look {
+export function makeLook(preset: any, palette: any, rounded: any, gradient: any, shadow: any, motion: any, theme: any, card?: any, pills?: any, focus?: any): Look {
     const p = typeof preset === "string" && PRESETS.indexOf(preset) >= 0 ? preset : "modern";
     const minimal = p === "minimal";
     const colors = themeColors(theme);
     // Modern and Bold take BIcraft's colours over a stock theme's
     const own = palette === "bicraft" || colors.length === 0 || (!minimal && isStock(colors));
     const pal = own ? (minimal && palette !== "bicraft" ? LEGACY_PALETTE : BICRAFT_PALETTE) : colors;
-    const withCard = flag(card, !minimal);
+    // the card, the gradients and the shadows are drawn when they are asked
+    const withCard = flag(card, false);
     const bg = darkBackground(theme);
     const night = bg !== "";
     const base = night ? bg : WHITE;
-    return {
+    const look: Look = {
         preset: p,
         rounded: flag(rounded, !minimal),
-        gradient: flag(gradient, !minimal),
-        shadow: flag(shadow, !minimal),
+        gradient: flag(gradient, false),
+        shadow: flag(shadow, false),
         motion: flag(motion, !minimal),
-        palette: pal.slice(),
+        palette: p === "bold" ? oneInColor(pal[0] || BICRAFT_PALETTE[0], 0, night) : pal.slice(),
         text: night ? "#CFCEC4" : minimal ? "#555555" : "#5F5E5A",
         label: night ? "#F0EFEC" : minimal ? "#333333" : "#1F1E1C",
         grid: night ? "#3B3A37" : minimal ? "#E5E5E5" : "#E8E7E2",
         axis: night ? "#5E5D58" : minimal ? "#B3B3B3" : "#C8C7C0",
         surface: withCard ? (night ? mix(bg, WHITE, 0.06) : CARD) : base,
-        dark: minimal ? "#252423" : BLACK,
+        back: base,
+        dark: BLACK,
         empty: night ? "#34332F" : minimal ? "#EFEFEF" : "#F0EFEB",
         shades: night
             ? ["#6E6D68", "#5E5D59", "#4F4E4A", "#43423F", "#393835"]
@@ -137,26 +158,139 @@ export function makeLook(preset: any, palette: any, rounded: any, gradient: any,
               : ["#C4C3BC", "#D5D4CE", "#E2E1DC", "#ECEBE7", "#F5F4F1"],
         night,
         card: withCard,
-        pills: flag(pills, p === "bold"),
-        tick: minimal ? 10 : 11,
-        name: minimal ? 11 : 12,
-        value: minimal ? 10 : p === "bold" ? 12 : 11,
+        pills: flag(pills, false),
+        tick: minimal ? 10 : p === "bold" ? 12 : 11,
+        name: minimal ? 11 : p === "bold" ? 13 : 12,
+        value: minimal ? 10 : p === "bold" ? 15 : 11,
+        align: null,
+        focus: typeof focus === "string" ? Array.from(focus.trim()).slice(0, 200).join("") : "",
+    };
+    const id = identityOf(theme && typeof theme === "object" ? theme.identity : null);
+    if (theme && theme.objects) {
+        look.objects = theme.objects;
+    }
+    return id ? wear(look, id) : look;
+}
+
+/** The contrast a text keeps on its ground. */
+const READ = 4.5;
+
+/** Ink `c` where it reads on the ground from `a` to `b`, else black or white. */
+export function reads(k: Look, c: string, a: string, b: string): string {
+    return Math.min(contrast(c, a), contrast(c, b)) >= READ ? c : onColor(k, a, b);
+}
+
+/** `c` on `ground`, nearer to the ink `label` while it is lost there. */
+function standing(c: string, label: string, ground: string): string {
+    for (let t = 0; t < 5; t++) {
+        const m = mix(c, label, t * 0.2);
+        if (contrast(m, ground) >= 3) {
+            return m;
+        }
+    }
+    return label;
+}
+
+/** A visual's own colour `c` (a rise, a fall) as it stands on the identity's ground. */
+export function seen(k: Look, c: string): string {
+    return k.id && setting(k.id, "ground", "color") ? standing(c, k.label, k.back) : c;
+}
+
+/** Look `k` in the identity `id`: its colours, its sizes and the inks that read on its ground. */
+export function wear(k: Look, id: Identity): Look {
+    const o = Object.assign({}, k, { id });
+    const get = (s: string, key: string, def: any) => setting(id, s, key, def);
+    const ground: string = get("ground", "color", "");
+    const to: string = ground === "" ? "" : get("ground", "to", ground);
+    if (ground !== "") {
+        o.back = ground;
+        o.night = contrast("#FFFFFF", ground) >= contrast("#000000", ground);
+        const ink = o.night ? "#F0EFEC" : minimal(k) ? "#333333" : "#1F1E1C";
+        o.label = reads(k, get("values", "color", ink), ground, to);
+        o.text = reads(k, get("names", "color", mix(o.label, ground, 0.2)), ground, to);
+        o.surface = k.card ? mix(ground, o.label, 0.05) : ground;
+        o.grid = mix(ground, o.label, 0.16);
+        o.axis = mix(ground, o.label, 0.45);
+        o.empty = mix(ground, o.label, 0.08);
+        o.shades = [0.34, 0.26, 0.19, 0.13, 0.07].map((t) => mix(ground, o.label, t));
+        o.palette = k.palette.map((c) => standing(c, o.label, ground));
+    } else {
+        o.label = reads(k, get("values", "color", k.label), k.surface, k.surface);
+        o.text = reads(k, get("names", "color", k.text), k.surface, k.surface);
+        o.palette = k.palette.slice();
+    }
+    o.grid = get("ground", "gridColor", o.grid);
+    o.axis = get("ground", "axisColor", o.axis);
+    for (let i = 0; i < 4 && i < o.palette.length; i++) {
+        o.palette[i] = get("fills", "color" + (i + 1), o.palette[i]);
+    }
+    o.lead = o.palette[0];
+    o.value = get("values", "size", k.value);
+    o.name = get("names", "size", k.name);
+    o.tick = id.names && id.names.size !== undefined ? Math.max(o.name - 1, 6) : k.tick;
+    const end = endOf(id);
+    o.rounded = end ? end.kind !== "straight" : k.rounded;
+    return o;
+}
+
+/** Whether, how wide and in which style (`solid`, `dashed`, `dotted`) the identity draws the gridlines a visual does not set. */
+export function gridOf(k: Look): { show: boolean; width: number; style: string } {
+    return {
+        show: setting(k.id, "ground", "grid", "shown") !== "none",
+        width: setting(k.id, "ground", "gridWidth", 1),
+        style: setting(k.id, "ground", "gridStyle", "solid"),
     };
 }
 
-/** The light card's fill behind the plot (5.9:1 under the axis text). */
-const CARD = "#F7F6F3";
+/** The light card's fill and edge behind the plot, when it is asked (6.1:1 under the axis text). */
+const CARD = "#F5F7FA";
+export const CARD_EDGE = "#E1E5EB";
 
 /** The look of a visual whose Style options are an object `{preset, palette, rounded, gradient, shadow, animation, card, pills}`. */
 export function lookOf(style: any, theme: any): Look {
     const s = style && typeof style === "object" ? style : {};
-    return makeLook(s.preset, s.palette, s.rounded, s.gradient, s.shadow, s.animation, theme, s.card, s.pills);
+    return makeLook(s.preset, s.palette, s.rounded, s.gradient, s.shadow, s.animation, theme, s.card, s.pills, s.focus);
 }
+
+/** Where a legend may stand along its side (`legend.align`). */
+export const ALIGNS = ["start", "center", "end"];
+
+/** The place along its side option `v` (one of ALIGNS) gives a legend, 0 to 1. */
+export function along(v: any): number | null {
+    const i = ALIGNS.indexOf(v);
+    return i >= 0 ? i / 2 : null;
+}
+
+/** What a legend's row takes besides its items, so that what follows stays 11 px away. */
+export const LEGEND_GAP = 9;
 
 /** The look of a chart pack visual, whose options are flat (`stylePreset`, `styleRounded`…). */
 export function lookFlat(o: any, theme: any): Look {
     const s = o && typeof o === "object" ? o : {};
-    return makeLook(s.stylePreset, s.stylePalette, s.styleRounded, s.styleGradient, s.styleShadow, s.styleAnimation, theme, s.styleCard, s.stylePills);
+    return Object.assign(makeLook(s.stylePreset, s.stylePalette, s.styleRounded, s.styleGradient, s.styleShadow, s.styleAnimation, theme, s.styleCard, s.stylePills, s.styleFocus), { align: along(s.legendAlign) });
+}
+
+/** Bold's palette: colour `lead` at place `at` and greys elsewhere. */
+function oneInColor(lead: string, at: number, night: boolean, apart: boolean = true): string[] {
+    const greys = (night ? NIGHT_GREYS : GREYS).slice(0, apart ? undefined : 1);
+    const out: string[] = [];
+    for (let i = 0, g = 0; i < BOLD_COLORS; i++) {
+        out.push(i === at ? lead : greys[g++ % greys.length]);
+    }
+    return out;
+}
+
+/** The look, whatever its preset, with the series at `at` in colour and the others in greys; `apart`: neighbours in greys far apart, else one grey for all (they are named at their marks). */
+export function ledAt(k: Look, at: number, apart: boolean): Look {
+    const lead = k.palette.filter((c) => (k.night ? NIGHT_GREYS : GREYS).indexOf(c) < 0)[0] || k.palette[0];
+    return Object.assign({}, k, { palette: oneInColor(lead, at, k.night, apart) });
+}
+
+/** The look for the series `names`: under Bold (large figures, thick strokes, one series in colour among grey ones) the one its `focus` names is in colour, the first without one of that name. */
+export function ledBy(k: Look, names: string[]): Look {
+    const want = k.focus.toLowerCase();
+    const at = bold(k) && want !== "" ? names.slice(0, BOLD_COLORS).findIndex((n) => n.trim().toLowerCase() === want) : -1;
+    return at < 0 ? k : ledAt(k, at, true);
 }
 
 export function minimal(k: Look): boolean {
@@ -175,7 +309,12 @@ export function color(k: Look, i: number): string {
 
 /** The corner radius of bars and boxes (0: square). */
 export function radius(k: Look): number {
-    return k.rounded ? (bold(k) ? 6 : 4) : 0;
+    return k.rounded ? 3 : 0;
+}
+
+/** The width of a target's marker. */
+export function targetWidth(k: Look): number {
+    return minimal(k) ? 2 : bold(k) ? 5 : 3;
 }
 
 /** The weight of value labels. */
@@ -185,11 +324,11 @@ export function valueWeight(k: Look): number {
 
 /** The width of a connecting stem (a dumbbell's) and of a data line (a slope's). */
 export function stemWidth(k: Look): number {
-    return minimal(k) ? 2 : bold(k) ? 5 : 4;
+    return minimal(k) ? 2 : bold(k) ? 6 : 4;
 }
 
 export function lineWidth(k: Look): number {
-    return minimal(k) ? 2 : bold(k) ? 3 : 2.5;
+    return minimal(k) ? 2 : bold(k) ? 4 : 2.5;
 }
 
 function hexOf(c: string): number[] {
@@ -290,27 +429,32 @@ function rectP(x: number, y: number, w: number, h: number, fill: string, opacity
 
 /**
  * A bar from a baseline: its corners rounded except on the side `sq` (`b`, `t`, `l`, `r`: the
- * baseline's; "" rounds all four), a gradient, Bold's crisp edge and shadow.
+ * baseline's; "" rounds all four), a gradient, Bold's shadow.
  */
 export function bar(k: Look, x: number, y: number, w: number, h: number, fill: string, sq: string): Prim {
     const r = Math.min(radius(k), w / 2, h / 2);
-    const b = bold(k);
-    return deco(rectP(x, y, w, h, fill, 1), r >= 0.5 ? r : 0, sq, gradTop(k, fill), b ? mix(fill, BLACK, 0.22) : "", 1, b && k.shadow ? 3 : 0);
+    return based(deco(rectP(x, y, w, h, fill, 1), r >= 0.5 ? r : 0, sq, gradTop(k, fill), "", 0, bold(k) && k.shadow ? 3 : 0), sq);
 }
 
-/** A band behind a bar (a bullet's): no gradient, its corners rounded except on side `sq` (`x`: none rounded). */
-export function band(k: Look, x: number, y: number, w: number, h: number, fill: string, sq: string): Prim {
-    const r = sq === "x" ? 0 : Math.min(radius(k), w / 2, h / 2);
-    return deco(rectP(x, y, w, h, fill, 1), r >= 0.5 ? r : 0, sq, "", "", 0, 0);
+/** A band behind a bar (a bullet's): square, no gradient. */
+export function band(x: number, y: number, w: number, h: number, fill: string): Prim {
+    return rectP(x, y, w, h, fill, 1);
+}
+
+/** A block between two others (a Sankey's node): a `bar` with square corners. */
+export function block(k: Look, x: number, y: number, w: number, h: number, fill: string): Prim {
+    const p = bar(k, x, y, w, h, fill, "");
+    delete p.rx;
+    return marked(p, "block");
 }
 
 /** A box (a box plot's quartiles): translucent; Modern and Bold round it, shade it and draw its edge in its colour (Minimal draws the edge as a separate path). */
 export function boxed(k: Look, x: number, y: number, w: number, h: number, fill: string): Prim {
     if (boxPlain(k)) {
-        return rectP(x, y, w, h, fill, 0.3);
+        return marked(rectP(x, y, w, h, fill, 0.3), "area");
     }
-    const r = Math.min(radius(k), w / 2, h / 2);
-    return deco(rectP(x, y, w, h, fill, 0.22), r >= 0.5 ? r : 0, "", gradTop(k, fill), fill, bold(k) ? 2 : 1.5, 0);
+    const r = Math.min(radius(k), 2, w / 2, h / 2);
+    return marked(deco(rectP(x, y, w, h, fill, 0.22), r >= 0.5 ? r : 0, "", gradTop(k, fill), fill, bold(k) ? 3 : 1.5, 0), "area");
 }
 
 /** Whether a box is drawn plain, its edge a separate path. */
@@ -326,13 +470,13 @@ export function tile(k: Look, x: number, y: number, w: number, h: number, fill: 
 
 /** A card (an organization chart's node): rounded, its hairline edge, a gentle shadow. */
 export function card(k: Look, x: number, y: number, w: number, h: number, fill: string, edge: string): Prim {
-    const r = k.rounded ? Math.min(bold(k) ? 10 : 8, w / 2, h / 2) : 0;
-    return deco(rectP(x, y, w, h, fill, 1), r >= 0.5 ? r : 0, "", "", edge, 1, k.shadow ? (bold(k) ? 8 : 6) : 0);
+    const r = k.rounded ? Math.min(6, w / 2, h / 2) : 0;
+    return marked(deco(rectP(x, y, w, h, fill, 1), r >= 0.5 ? r : 0, "", "", edge, 1, k.shadow ? (bold(k) ? 8 : 6) : 0), "plate");
 }
 
 /** An accent strip down a card's left edge, its left corners rounded as the card's. */
 export function accent(k: Look, x: number, y: number, w: number, h: number, fill: string): Prim {
-    const r = k.rounded ? Math.min(bold(k) ? 10 : 8, w, h / 2) : 0;
+    const r = k.rounded ? Math.min(6, w, h / 2) : 0;
     return deco(rectP(x, y, w, h, fill, 1), r >= 0.5 ? r : 0, "r", "", "", 0, 0);
 }
 
@@ -342,18 +486,18 @@ function circleP(cx: number, cy: number, r: number, fill: string, opacity: numbe
 
 /** A dot: Modern and Bold ring it with the surface so it reads where it crosses other marks. */
 export function dot(k: Look, cx: number, cy: number, r: number, fill: string, opacity: number): Prim {
-    return deco(circleP(cx, cy, r, fill, opacity), 0, "", "", minimal(k) ? "" : k.surface, 1.5, 0);
+    return marked(deco(circleP(cx, cy, r, fill, opacity), 0, "", "", minimal(k) ? "" : k.surface, 1.5, 0), "dot");
 }
 
 /** A large translucent disc (a Venn set): a gradient, its edge in its colour, a gentle shadow. */
 export function blob(k: Look, cx: number, cy: number, r: number, fill: string, opacity: number): Prim {
     const m = minimal(k);
-    return deco(circleP(cx, cy, r, fill, m ? opacity : opacity * 0.8), 0, "", gradTop(k, fill), m ? "" : fill, bold(k) ? 2 : 1.5, k.shadow ? (bold(k) ? 5 : 4) : 0);
+    return marked(deco(circleP(cx, cy, r, fill, m ? opacity : opacity * 0.8), 0, "", gradTop(k, fill), m ? "" : fill, bold(k) ? 3 : 1.5, k.shadow ? (bold(k) ? 5 : 4) : 0), "area");
 }
 
 /** A legend swatch. */
 export function swatch(k: Look, x: number, y: number, s: number, fill: string): Prim {
-    return deco(rectP(x, y, s, s, fill, 1), k.rounded ? s / 2 - 2 : 0, "", "", "", 0, 0);
+    return marked(deco(rectP(x, y, s, s, fill, 1), k.rounded ? 2 : 0, "", "", "", 0, 0), "swatch");
 }
 
 /** A text primitive, its weight written when not regular. */
@@ -408,7 +552,7 @@ export function cardOf(k: Look, w: number, h: number): Prim | null {
     if (!k.card || w < 24 || h < 24) {
         return null;
     }
-    const p = deco(rectP(1, 1, w - 2, h - 2, k.surface, 1), k.rounded ? (bold(k) ? 14 : 12) : 0, "", "", k.night ? mix(k.surface, WHITE, 0.08) : "#E9E8E3", 1, 0);
+    const p = deco(rectP(1, 1, w - 2, h - 2, k.surface, 1), k.rounded ? 8 : 0, "", "", k.night ? mix(k.surface, WHITE, 0.08) : CARD_EDGE, 1, 0);
     p.role = "card";
     return p;
 }
@@ -445,6 +589,6 @@ export function valueLabel(out: Prim[], k: Look, x: number, y: number, s: string
         out.push(pill);
         ink = onColor(k, k.label, k.label);
     }
-    out.push(textW(tx, ty, s, size, ink, anchor, 0, valueWeight(k)));
+    out.push(marked(textW(tx, ty, s, size, ink, anchor, 0, valueWeight(k)), "value"));
     return out.length - 1;
 }

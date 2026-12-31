@@ -342,7 +342,11 @@ pub(crate) fn records_in(s: &Session, view: &crate::Interactions, p: &Value) -> 
         let mut conds = Vec::new();
         for pv in pt {
             let col = column_ref(&pv.table, &pv.column);
+            // (`=` takes `é` for `É` in a table read live, and the mark is of one of them)
+            let text = pv.ty == DataType::String;
+            let apart = text && crate::preview::records::is_live(model, &pv.table);
             conds.push(match literal(&pv.value, pv.ty)? {
+                Some(l) if apart => format!("TREATAS({{{l}}}, {col})"),
                 Some(l) => format!("{col} = {l}"),
                 None => format!("ISBLANK({col})"),
             });

@@ -17,6 +17,7 @@
 //! | `user` | the name `USERPRINCIPALNAME()` returns under those roles (needs `roles`) |
 //! | `custom_data` | the text `CUSTOMDATA()` returns under those roles (needs `roles`; absent: blank) |
 //! | `export` | what the frame's reader may export, of `pdf` and `data` ([`Exports`]; absent: nothing) |
+//! | `lang` | the language tag BIcraft's words are written in for the reader (absent: the reader's own) |
 //! | `jti` | the token's id: 128 random bits, so two tokens are never equal |
 //!
 //! A token is valid while its signature and times hold, so changing the secret invalidates every
@@ -50,6 +51,8 @@ const MAX_TOKEN_BYTES: usize = 8 * 1024;
 /// Model roles a token may carry at most, and the longest name.
 const MAX_ROLES: usize = 64;
 const MAX_NAME: usize = 256;
+/// The longest language tag.
+const MAX_LANG: usize = 35;
 /// The longest token id (`jti`).
 const MAX_ID: usize = 64;
 /// Revoked token ids a server keeps at most for one workspace (each until its token's expiry, 24 h
@@ -170,6 +173,8 @@ pub struct EmbedGrant {
     /// What `CUSTOMDATA()` returns (`None`: blank).
     pub custom_data: Option<String>,
     pub exports: Exports,
+    /// The language tag of the words BIcraft writes (`None`: the reader's own language).
+    pub lang: Option<String>,
     /// Expiry (Unix seconds).
     pub expires: u64,
     /// The token's id (`jti`), by which an owner revokes it.
@@ -180,7 +185,7 @@ impl EmbedGrant {
     /// What the token grants, as a short stable key (hex SHA-256 of the workspace, the file, the
     /// roles, the user, the custom data and the exports): two tokens with the same scope open the same report
     /// the same way, so a frame handed a renewed token keeps its view (docs/embedding.md, "Renewal
-    /// in the frame").
+    /// in the frame"). Not the language: a renewed token may give another, and the view goes on in it.
     pub fn scope(&self) -> String {
         let doc = json!([
             self.workspace,
@@ -215,6 +220,8 @@ pub struct EmbedRequest {
     /// What `CUSTOMDATA()` returns for the token's reader (`None`: blank).
     pub custom_data: Option<String>,
     pub exports: Exports,
+    /// The language tag of the words BIcraft writes (`fr-FR`; `None`: the reader's own language).
+    pub lang: Option<String>,
     /// The token's life in seconds ([`MIN_TTL_SECS`] to [`MAX_TTL_SECS`]).
     pub ttl_secs: u64,
 }
@@ -292,6 +299,16 @@ fn valid_name(s: &str) -> bool {
     !s.trim().is_empty() && s.chars().count() <= MAX_NAME && !s.chars().any(char::is_control)
 }
 
+/// A language tag's shape (`fr`, `fr-FR`, `pt_BR`): what `--lang` takes.
+fn valid_lang(s: &str) -> bool {
+    let mut parts = s.split(['-', '_']);
+    s.len() <= MAX_LANG
+        && parts
+            .next()
+            .is_some_and(|p| matches!(p.len(), 2 | 3) && p.bytes().all(|b| b.is_ascii_alphabetic()))
+        && parts.all(|p| matches!(p.len(), 1..=8) && p.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
 /// Checks a request before it is signed (the issuing command and endpoint).
 pub fn check_request(r: &EmbedRequest) -> Result<(), String> {
     if r.workspace.is_empty() || r.workspace.len() > 128 {
@@ -329,6 +346,9 @@ pub fn check_request(r: &EmbedRequest) -> Result<(), String> {
             return Err("custom data needs model roles (`--role`), which apply it".into());
         }
     }
+    if r.lang.as_deref().is_some_and(|l| !valid_lang(l)) {
+        return Err("the language is a language tag (e.g. en-US, fr-FR, de, ja-JP)".into());
+    }
     Ok(())
 }
 
@@ -358,6 +378,9 @@ pub fn issue_at(key: &EmbedKey, r: &EmbedRequest, now: u64) -> Result<Issued, St
     }
     if r.exports != Exports::default() {
         payload["export"] = json!(r.exports.names());
+    }
+    if let Some(l) = &r.lang {
+        payload["lang"] = json!(l);
     }
     let token = sign_payload(key, &payload);
     if token.len() > MAX_TOKEN_BYTES {
@@ -452,6 +475,11 @@ pub fn verify_at(key: &EmbedKey, token: &str, workspace: &str, now: u64) -> Resu
             .ok_or(Invalid)?,
         Some(_) => return Err(Invalid),
     };
+    let lang = match o.get("lang") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(l)) if valid_lang(l) => Some(l.clone()),
+        Some(_) => return Err(Invalid),
+    };
     let id = text("jti").filter(|j| valid_id(j)).ok_or(Invalid)?;
     Ok(EmbedGrant {
         workspace: ws.to_string(),
@@ -460,6 +488,7 @@ pub fn verify_at(key: &EmbedKey, token: &str, workspace: &str, now: u64) -> Resu
         user,
         custom_data,
         exports,
+        lang,
         expires: exp,
         id: id.to_string(),
     })
@@ -746,6 +775,7 @@ mod tests {
             user: Some("ana@example.com".into()),
             custom_data: None,
             exports: Exports::default(),
+            lang: None,
             ttl_secs: 3600,
         }
     }
@@ -830,6 +860,48 @@ mod tests {
             ..with(Some("tenant-1"))
         };
         assert!(issue_at(&key(), &widest, 1_000_000).is_err());
+    }
+
+    /// The reader's language travels in the token; one that is no language tag is refused where the token is
+    /// made and where it is read, and a renewed token may change it for the same view.
+    #[test]
+    fn a_token_gives_the_language_of_its_reader() {
+        let with = |lang: &str| EmbedRequest {
+            lang: Some(lang.into()),
+            ..request()
+        };
+        let grant = |r: &EmbedRequest| {
+            let t = issue_at(&key(), r, 1_000_000).unwrap().token;
+            verify_at(&key(), &t, "sales", 1_000_100).unwrap()
+        };
+        assert_eq!(grant(&request()).lang, None);
+        assert_eq!(grant(&with("ja-JP")).lang.as_deref(), Some("ja-JP"));
+        assert_eq!(grant(&with("ja-JP")).scope(), grant(&with("fr")).scope());
+        let long = format!("fr-{}", "a-".repeat(40));
+        for bad in [
+            "",
+            "f",
+            "french",
+            "fr-",
+            "fr\u{0}",
+            "../fr",
+            "fr;q=1",
+            "日本語",
+            &long,
+        ] {
+            assert!(issue_at(&key(), &with(bad), 1_000_000).is_err(), "{bad:?}");
+            let t = issue_at(&key(), &with("fr"), 1_000_000).unwrap().token;
+            let p = t.trim_start_matches(PREFIX).split_once('.').unwrap().0;
+            let mut doc: Value = serde_json::from_slice(&b64::decode(p).unwrap()).unwrap();
+            for lang in [json!(bad), json!([bad]), json!(7)] {
+                doc["lang"] = lang;
+                assert_eq!(
+                    verify_at(&key(), &sign_payload(&key(), &doc), "sales", 1_000_100),
+                    Err(EmbedDenial::Invalid),
+                    "{bad:?}"
+                );
+            }
+        }
     }
 
     /// Nothing is exported unless the token says so; what it says is signed, checked and part of

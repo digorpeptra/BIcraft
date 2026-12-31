@@ -4847,6 +4847,7 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value, more: &[(Str
                     why: &why,
                     measures: &measures,
                     rules,
+                    drawing: v.get("identity"),
                 };
                 for e in crate::pack_cards::ui(ui, &mut pcx, &cards, &mut open, &query) {
                     cx.acts.push(Act::Edit {
@@ -4855,6 +4856,17 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value, more: &[(Str
                         id: "visual.format",
                         params: e.params,
                     });
+                }
+                // the settings of the drawing, kept for the other visuals
+                if query.is_empty() && v.get("identity").is_some_and(Value::is_object) {
+                    let st = cx.state("identity.save");
+                    let r = ui.add_enabled(
+                        st.is_ok(),
+                        egui::Button::new(l.t("Save as an identity…", "Enregistrer comme identité…")),
+                    );
+                    if crate::panes::reason(r, l, &st).clicked() {
+                        cx.acts.push(Act::Invoke("identity.save"));
+                    }
                 }
             } else if list.is_empty() {
                 ui.label(
@@ -4968,7 +4980,7 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value, more: &[(Str
                         o.insert("visual".into(), json!(sel.visual));
                     }
                     // the map file is chosen in the form (a path, or the map text)
-                    if matches!(id, "visual.format" | "shape_map.set_map") {
+                    if matches!(id, "visual.format" | "shape_map.set_map" | "identity.save") {
                         crate::form::open(app, id, p);
                     } else {
                         ribbon::invoke(app, id, p);

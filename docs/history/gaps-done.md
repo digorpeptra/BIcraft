@@ -533,6 +533,71 @@ item against `ROADMAP.md` before you start on it.
 
 ## P1
 
+### G1204. Over DirectQuery, the total of a table filtered by a measure counts a group that the filter leaves out (2026-12-30)
+
+Closed on 2026-12-30, for 0.16.1. What is left beside it: [G1210](../gaps-open.md#g1210-texts-equal-in-dax-and-stored-apart-over-a-database-read-live-what-is-left-2026-12-30).
+
+- **What.** Two texts that the rows of a visual keep apart, such as `É` and `é`, or `straße` and `strasse`: where a filter on a measure keeps one of the two groups, the total over a DirectQuery table is that of both. The same tables imported give the total of the one kept. The rows are the same, and nothing says it.
+  Two sales, `[Lines]` by `Sales[Tag]` under `[Amt] <= 100`: one row of 1, a total of 1 imported and of 2 over the source.
+- **Cause.** The groups kept, as every list of members, become a list on their columns (`Cond::In`). A constant is compared with a DirectQuery column by DAX's `=`, on purpose ([model-objects.md](../formats/model-objects.md)); the list went the same way, `É` for `é`, and
+  one DirectQuery column among several made the imported ones beside it go so too.
+- **Done.** The list of a filter is matched as the model stores texts, whichever way its table is read (`Matched`, `crates/engine/src/preview_eval.rs`), in the condition evaluated and in the texts sent to the source (`text_condition`, `preview_dq.rs`). A comparison (`=`) and DAX's own `IN` are as before.
+  The first N that a source tells are its texts as the column holds them (`preview_dq_having.rs`), and it is asked for them where two texts are equal by `=` too, which had to be refused.
+- **The places**, each asked of the tables imported, live, and live with one of them imported, by four ways of reading the source (`crates/engine/src/preview_eval_dq_apart_tests.rs`, no server needed):
+
+| Place | Before, live |
+|---|---|
+| Total of a table filtered by a measure, one column or two | wrong: 1,346 for 44 |
+| "Show value as" of it | wrong: 0.8 % for 25 % |
+| A measure that goes back by `ALLSELECTED`; a matrix with columns, its rows, subtotals and total | wrong: the matrix showed the lines left out |
+| The first N of a column | right; asked of the source now where two texts are equal by `=` too |
+| What a click lights up in a chart filtered by the first N of a column it does not show | wrong: 1,317 lit in a column of 17 |
+| A member followed in a decomposition tree | wrong: the children of both |
+| A slicer's items, picked or all but them; a click in another visual | wrong: filtered by both |
+| See records of a mark, or under such a filter | wrong: the rows of both |
+| Exports, collapsed levels, a drillthrough page | the same lists, by reading the code; no test of their own |
+
+- **Checked.** Seeds 1651028 and 1651045 against PostgreSQL 16 fail on the code before (questions 8 and 5) and pass. 1,416 new random questions on PostgreSQL 16 and 312 on MariaDB 10.11 (its collations without case or accents among them), live beside imported, none different; the lists of filters now keep such texts in that comparison.
+  Each of the six tests fails on the code before.
+- **A source that cannot tell two texts apart** in its own SQL gives no wrong figure here: its texts are read under an exact collation or the rows are read, and the list is applied to what comes back. Nothing had to be refused.
+
+### G1224. The first click on a report's button was lost on a slow page (2026-12-30, closed 2026-12-30)
+
+- **What.** In 0.16.0, an embedded report in Chromium: the pointer comes onto a navigation button, presses 60 ms later and lets go after 60 ms.
+  The page did not change, most of the time on some machines; a second click always worked, and so did the first when the pointer had rested.
+- **Why.** Two mechanisms, both between the press and the release:
+  - **The press was timed by the frames.** egui gives a press and its release the time of the frames that take them in, and sees no click past
+    0.8 s. The browser draws the page on its one thread: the frame that took the press first drew the button's look under the pointer. Seen with
+    the page's thread six times slower: press at 5,826 ms and release at 5,886 by the browser's clock, 1,008 ms of drawing in the frame of the
+    press, the release taken in at 6,873. That look is kept once drawn, so the next click was on time. A finger has no hover before it, and is
+    lost the same way. The window had the same fault where its own frames are late.
+  - **The click was read on the page as drawn at the release.** An answer of the server come meanwhile sent it to what had taken the place: the
+    slicer's item pressed was a click on the next page's chart. Laid over the drawing, a decomposition tree's controls, a Gantt's and the tabs
+    of the reading views were known by their place in a list: with one more or one less, the click was their neighbour's.
+- **Not a cause**, tried: the regions of the page while it is drawn (the page drawn before keeps its own), a press and a release in one frame.
+- **Done.** `crates/ui/src/press.rs`, once for the whole window: what a frame takes over 0.1 s while something is held is added to the time a click
+  may last, and the window asks for a frame every 50 ms meanwhile, to tell a hand that holds from a window that is late; what is under the
+  pointer is noted at the press, before anything new is taken in, and the click is that. The controls and the tabs are known by their words, their
+  category and their page.
+- **Measured** (2026-12-30, Linux, 4 cores, Chromium 159, a synthetic report of two pages, a press of 60 ms). Clicks lost on the button, of 24 for each
+  line, four browsers at once and the page's thread six times slower; none was counted twice:
+
+  | | 0.16.0 | Now |
+  |---|--:|--:|
+  | mouse, 0 ms on the button before the press | 8 | 0 |
+  | mouse, 16 ms | 11 | 0 |
+  | mouse, 60 ms | 7 | 0 |
+  | mouse, 200 ms | 9 | 0 |
+  | mouse, 1,500 ms | 0 | 0 |
+  | finger | 13 | 0 |
+
+  A slicer's item lost 2 of 24 with the mouse, now none; a chart's column and a table's cell lose none now. With the page's thread at its own speed none was lost, before
+  or since, four browsers at once: the first page here takes 0.1 s to draw. Now also on a quiet machine, 20 of each: none lost.
+- **Tests**, each seen failing without its part: `the_first_click_counts_at_every_pace`, `a_click_belongs_to_what_was_pressed`,
+  `a_press_held_or_let_go_elsewhere_is_no_click`, `a_tab_pressed_is_the_one_shown` (`first_click_ui_tests.rs`),
+  `a_control_pressed_acts_even_when_the_tree_gets_others_meanwhile`; in a browser, `the_first_click_counts` (`browser_control/clicks.rs`).
+- What is left: [G1225](../gaps-open.md#g1225-clicks-on-a-late-window-what-is-left-2026-12-30).
+
 ### G1195. A test of nested items ended the program once on Windows (2026-12-30, closed 2026-12-30)
 
 - **What.** On GitHub's Windows machine, at d98124b0c, `preview::general::batch::hostile_tests::an_item_within_itself_ends_in_words` ended with "ABORT, code 0xc0000005, invalid access to memory location" after 2.7 s. It passed there some hours before, at 541b3380a, with the same evaluator.
@@ -5273,6 +5338,47 @@ found (model 900001008) is in `faults_found_stay_corrected`.
   of one group of an index is now told once and kept, the loop looks at the clock each 16,384 rows read, and the ranks held are counted against the memory cap; the rank asked of one row reads the clock too (`preview_eval_window.rs`). The same question on the same drawn table takes 0.5 s, in the engine users have.
 - **Tests**, each seen failing on code broken on purpose: `rows_equal_to_one_another_are_read_once_for_the_rank_of_all` (the ranks not kept), `the_ranks_of_many_rows_stop_at_the_limit` (nothing charged, no look at the clock).
 
+### G957. Measures that read the one before twice, nested, take two seconds by blocks (2026-12-28, closed 2026-12-29)
+
+- **What.** With the plan switched on (`BICRAFT_BATCH=1`), `M1 = IF([M0] > 1, [M0] - 1, [M0] + 1)`, `M2 = IF([M1] > 2, [M1] - 2, [M0] + 2)` and so on, over three rows, asked by group: 2.1 s for 250 levels, 1.9 for 500, 2.1 for 1,000; the engine as it is, 26 to 48 ms. The answers are right. Chains without an `IF` take at most 174 ms at 1,000 levels.
+- **Why it matters.** `measures_in_one_context_nest_a_thousand_deep` passes alone with the switch on, in 25.6 s instead of 1.2, and fails on a busy machine, its visual being told to take longer than a preview may. A person's measures nest five or ten deep: 2^10 readings are not felt.
+- **Done (2026-12-28, branch `claude/plan-loose-ends`).** No count was behind it: 20 levels took as long as 500. Before an expression was computed by blocks, what it reads of the texts of each of its leaves was looked for by a walk of the whole expression, one for each leaf, and
+  eight levels that read others twice are some thousand leaves. One walk tells all (`characters_read`). By group, 4 virtual cores, the plan before → after (the engine as it is): 20 levels 1,065 → 29 ms (3.3), 250 levels 1,045 → 44 (4.2), 500 levels 1,070 → 48 (7.2).
+- **Priority.** P3.
+- **Closed 2026-12-29, branch `claude/decimals-and-counts`.** What was asked once in the same filters is not asked again:
+  - From the fifth measure down, one that reads others and was written out eight times already is translated once, whoever reads it (`NESTED_AGAIN`, `OFTEN`); before, the first eight levels were written out wherever they were read, some thousand expressions.
+  - Under a calculation item, where a measure or an item reads what `ALLSELECTED` goes back to, reads another measure or asks `ISINSCOPE`, nothing was kept and each level doubled the time ([G868](../gaps-open.md#g868-a-general-way-of-evaluating-by-blocks-2026-12-26)). The values are kept by these too: the filters around the iterator and its
+    rows, the columns of the grouping (`Run::backs_of`, `Engine::known_by`), and what an item reads through measures is followed (`Engine::items_told`), for the evaluator as well. Rows of nested iterators that depend on the same are asked once (`Run::rows_that_differ`), and no longer 64 at most.
+  - By group over 200,000 rows, 4 virtual cores, before → after (the engine as it is): `IF` chains of 10 levels 21 → 2.1 ms (6.8), 20 levels 28 → 2.3 (4.6), 250 levels 32 → 6.9 (6.3); 15 levels through `CALCULATE` 16 → 5.9 (57), under an item that goes back to `ALLSELECTED` 280 → 4.1 (9.4), under one that reads a measure 277 → 3.0 (7.6). On one thread the same.
+  - Test: `measures_that_read_twice_under_an_item_are_evaluated_once`; on the code before, 768 evaluations for 8 levels and 49,152 for 14, then a question over its 30 seconds.
+
+### G1008. A short list from a file just opened, by the plan by blocks (2026-12-28, closed 2026-12-29)
+
+- **What.** The first question on a large `.pbix` that lists a few rows (`TOPN(20, SELECTCOLUMNS(T, …), …)`) reads these rows alone from the file
+  ([G852](../gaps-open.md#g852-a-file-opened-cold-what-is-left-2026-12-26)); with `BICRAFT_BATCH=1` the plan finds the same rows, then reads each column shown whole. The answers are the same.
+- **Seen.** `a_list_reads_what_it_shows_in_its_rows_alone` fails with the switch on ("id was read whole"), on `lead-merge-1225c` as on the branches made of it: the two lots that met there were each tested without the other. The suite passes with the switch off.
+- **Closed.** `claude/switch-on` had found and corrected it at the same time; the test passes on the tree that joins the two (branch `claude/reunion-017-b`).
+- **Was left.** Have the plan's lists (`Run::held`, `preview_eval_batch_pages.rs`) ask for the columns of few rows as `Engine::few_of_rows` (`preview_eval_shownrows.rs`) does. S (estimated).
+- **Priority.** P2: only the first question on a file, and only once the plan is on.
+
+### G1002. A sum of decimal numbers takes two to three times longer for each row past 32 rows a value (2026-12-28, closed 2026-12-29)
+
+- **What.** A column of doubles of many values is read as one number a row where it has more than a value for 32 rows, else through a table by code (`RealValues::by_row`, [Sums of doubles](../storage-engine.md#sums-of-doubles-cratesscansrcexactrs-realsrs-2026-12-24-g772)).
+  The rule says how large the numbers by row are beside the table, not whether the table fits in a core's cache. A column of 0.9 M values has its numbers by row at 10 M rows and not at 100 M: there each row looks into 7 MB, and a total takes 35 times as long for ten times the rows (2.5 → 87 ms).
+  The plan by blocks and the engine as it is both read it so.
+- **Measured (2026-12-28, branch `claude/hundred-million`)**, 100 M rows, 4 threads, two unlike models (0.9 and 1.7 M values), numbers by row from 262,144 values on: ×1.3 to ×2.5 faster on 18 of 24 questions, slower on two (a median and a card, ×0.8 and ×0.9). It costs 8 bytes a row, 750 MB for a
+  column, given back first when room is needed, and 0.4 s more for the first question that adds the column up.
+- **To try.** The numbers by row from the second question on, so that the first is as fast as now; four bytes a row where every value is a whole number of hundredths (the double nearest to it, checked once), half the memory. Both S (estimated).
+- **Where.** `crates/scan/src/reals.rs`, `Engine::real_values` (`crates/engine/src/preview_eval_storage.rs`).
+- **Priority.** P2: at 10 M rows and below only columns of 65,536 to 312,500 values are concerned.
+- **Closed 2026-12-29, branch `claude/decimals-and-counts`.** Both ways were taken ([how](../storage-engine.md#sums-of-doubles-cratesscansrcexactrs-realsrs-2026-12-24-g772)). The first question reads the table by code as before; from the second on a column whose values are whole numbers of tenths, hundredths … millionths has
+  them by row in four bytes; from the fourth, any other in eight. They are made only where memory has room and are the first thing of a column let go of.
+  - **Measured**, two columns of our own (hundredths, and sevenths, which no decimal number is), before → after. Ten questions, 4 threads: 10 M rows of 0.28 M values 128 → 101 ms, 40 M of 0.9 M values 553 → 360, 100 M of 1.7 M values 1,384 → 903 (the first runs in it, that make the rows); one thread 397 → 274, 2,082 → 1,082, 5,939 → 2,833. A total of hundredths
+    at 100 M rows: 124 → 43 ms, 605 → 123 on one thread.
+  - **What it costs**, 100 M rows, 4 threads, a new process, by region: first question 414 → 412 ms; the second 165 → 233, then 101 to 102 for 165 to 170. In eight bytes the fourth takes 458 for 172, then 92. Four bytes a row are 381 MB a column at that size, eight 763.
+  - Tests: `numbers_by_row_are_made_for_the_question_that_comes_back_and_let_go_of_first` (seen failing when they were made one question late), `a_number_in_parts_is_the_same_number`, and the kernels' own tests with the new form.
+  - Left: [G1054](../gaps-open.md#g1054-decimal-numbers-by-row-take-eight-bytes-where-four-would-do-2026-12-29).
+
 ### G963. Counting the members that a filtered grouping keeps is slower by the plan by blocks (2026-12-28, closed 2026-12-28)
 
 - **What.** `EVALUATE ROW("n", COUNTROWS(CALCULATETABLE(SUMMARIZECOLUMNS(Sales[Customer], "a", [Amount]), Calendar[Year] = 2024)))`, a column of 100,000 customers over 1 million rows, caches emptied, 4 virtual
@@ -5646,6 +5752,17 @@ Found by [G285](../gaps-open.md#g285-every-fast-path-gives-the-general-evaluator
 - **Tests**, each seen failing: `a_filter_a_blank_passes_lists_the_combinations_of_the_table_that_relates_them`, `a_title_coloured_by_an_aggregation_has_its_colour_over_a_source`, `the_cuts_that_answered_otherwise_answer_as_the_general_evaluator`, `a_branch_beside_an_amount_is_one`, `a_question_refused_among_others_is_answered_in_its_turn`.
 - **Not asked of Power BI Desktop**: the first follows from what a table is as a filter, the second from what Desktop 2.161.851.0 answered of the same `IF` in the iterator itself.
 
+### G1140. The browser app drew the whole page at every frame of the wheel (2026-12-29, closed 2026-12-29)
+
+- **What.** In the browser app a frame of the wheel over a table of 100,000 rows took 33 ms of the page's thread, twice what a screen of 60 Hz gives, in 0.15.2 as in 0.16.0; a frame of a resize on a page of 20 visuals 40; one frame in twenty of a zoom more than a second. The window has a thread that draws the page, a browser has not.
+- **Why.** Seven tenths of the time went to the layers a visual is drawn on: each pixel of each layer, clear or not, went through the floating-point pipeline of `draw_pixmap`, and what lies beneath was copied a pixel at a time. A resize also copied the whole report's data twenty times a second, and the page's texture was made again at each picture.
+- **Closed on 2026-12-29 (branch `claude/browser-as-smooth-as-the-window`).** 15.8 ms for the wheel where the version before took 41.1 on the same machine by turns, 6.7 for 52.2 in a resize ([figures and parts](../ui-perf.md#the-browser-app-at-the-screens-rate-2026-12-29)). The window and the browser draw with the same code. Pictures, hits and texts are the same to the bit.
+- **Seen otherwise.** In the browser a page being zoomed is stretched, as in the window while its thread draws, and is sharp 0.12 s after the zoom rests.
+- **Memory.** The eight pages kept could each hold a page at 400 % (59 MB): they hold 30 million pixels together now, the last two always. The 36 MiB more at the end of a report of a million rows are held by nothing in the app.
+- **For an agent.** `ui.inspect` says where the page is in the window (`pageAt`).
+- **Tests**, each seen failing without its change: `a_layer_is_laid_over_as_a_pixmap_is_drawn`, `a_text_drawn_again_is_the_same_picture`, `the_runs_kept_are_bounded` (`crates/render/src/canvas.rs`), `a_texture_is_sent_what_changed_of_the_page`, `a_page_is_drawn_once_its_zoom_rests`, `the_pages_kept_hold_a_bounded_number_of_pixels` (`crates/ui/src/pages.rs`), `a_page_is_drawn_the_same_from_what_a_resize_copies`. The gestures: `the_page_by_gesture`.
+- **What is left** is [G1091](../gaps-open.md#g1091-the-window-by-gesture-what-is-left-2026-12-29).
+
 ### G1090. A line over a million rows was three times slower in the tree of 0.16.0 (2026-12-29, closed 2026-12-29)
 
 - **What.** The window and the browser app of 0.16.0 beside those of 0.15.2, gesture by gesture ([figures](../ui-perf.md#the-window-by-gesture-0152-and-0160-2026-12-29)). One gesture was slower: a line over 1,000,000 rows, 280 ms to 769 ms. No release had it.
@@ -5884,3 +6001,151 @@ Found by [G285](../gaps-open.md#g285-every-fast-path-gives-the-general-evaluator
   - **Three faults of the lot itself**, never merged, found by the drawn tables: with a table without rows the crossing is empty, and shown; telling was charged to the work of the visual, which then lacked it; a few moments of three readings were enough to tell nothing.
   - Tests: `a_crossing_too_large_is_refused_before_its_rows_are_read` (by counts of listings and readings), `a_crossing_with_a_table_without_rows_is_not_refused`, `no_table_is_refused_that_its_rows_would_show` (drawn tables with and without what is told first, under roles, filters, any order and any limit).
   - What is left: [G1190](../gaps-open.md#g1190-a-table-with-a-row-for-every-combination-what-is-left-2026-12-30).
+
+### G1085. An agent on stdio that cancels a question waits for its end all the same (2026-12-29, closed 2026-12-29)
+
+- **What.** `bicraft-cli mcp` reads its next line once it has answered the one before, so `notifications/cancelled` is read when the question is over, and is ignored (`Server::notification`, `serve_with_limit` in `crates/mcp/src/lib.rs`). Seen: a question of 5 to 7 s cancelled after 0.5, 1.5 and 2.5 s; the next one, `EVALUATE ROW("n", 1 + 1)`, is answered 2 to 5 s later, when the first ends.
+  Its own time limit (`timeout_ms`, 30 s by default) is the only thing that stops it.
+- **Not so elsewhere.** On a server a closed connection stops the question, and an edit that waits for the session is answered 7 to 58 ms later ([G1011](#g1011-a-time-limit-is-looked-at-between-two-operators-2026-12-28-closed-2026-12-28)).
+- **To do.** A thread that reads the lines, and raises the cancel flag of the call named (`Session::execute_with_cancel`) as `serve` does; the answer to a call that was cancelled is not sent, as the protocol asks. S (estimated).
+- **Priority.** P2: an agent that changes its mind waits, 30 s at most unless it asked for more.
+- **Closed 2026-12-29, branch `claude/stopped-and-said`.** The messages are read while a call runs (`crates/mcp/src/stdio.rs`): a cancellation stops it, `ping` is answered at once, the progress is told, and the end of the input stops a question ([mcp.md](../mcp.md#cancelling-ping-and-progress)).
+  What it does not stop is in [G1103](../gaps-open.md#g1103-what-a-cancellation-does-not-stop-2026-12-29).
+
+### G1117. The width of a column follows rows a role hides (2026-12-29, closed 2026-12-29)
+
+- **What.** Found by the judge of [G1080](../gaps-open.md#g1080-every-way-a-reader-is-told-something-judged-with-a-twin-2026-12-29) (`ways.py`, seed 111601, model 0, the reader held to `'Store'[Area] = USERPRINCIPALNAME()`): the PDF of the report has two table visuals whose first column is 8.4 px narrower or wider when only hidden rows differ (147.45 and 139.07 px). No value is told; the width of one that is hidden is.
+- **Where it comes from.** Not of DirectQuery: the same over the tables imported (`--ways view`). Not looked further: which measure of a column's texts the width is taken from (`crates/render/src/tables.rs`, or the format the engine gives).
+- **To do.** Take the width from the rows the roles keep; the page and the pictures too, if they do the same.
+- **Effort.** S. **Priority.** P2.
+- **Closed on 2026-12-29 (branch `claude/groups-under-a-role`): the width is that of the text shown, whose capitals are the model's.** The same seed made again: every row of the reader reads `CLOSED` in one file and `Closed` in the other. An imported column keeps one spelling
+  of the texts that differ by case alone, that of the first row that holds one, as a model stores it; in the twin, that row was hidden and had another text. The judge puts what it compares in lower case, so that only the width of the drawing told the two apart.
+  - Nothing is laid out from a hidden row: the renderer is given the rows that the roles keep and no other. Test: `a_table_is_as_wide_as_the_texts_its_reader_sees` (`crates/engine/src/export_pdf_tests.rs`), which asks also that the pictures differ without the role. No code was changed for it, so it was not seen failing.
+  - What a reader may gather is that some row, theirs or not, writes the word in capitals. The spelling is in the stored column and the others are not, in a file saved by Desktop too: BIcraft cannot give it back. Over DirectQuery the spelling is that of a row the role keeps.
+  - The judge's twin keeps the text of a hidden row that spells a word for the others (`oracles/judge-outside/ways.py`, `twin`), but over DirectQuery.
+
+### G1045. A record or a list made for each row (2026-12-28, closed 2026-12-28)
+
+- **What.** `each [Net = …, Tax = …]`, `each try …`, `each {…, …}` and `Table.TransformRows` made a record or a list as a value for each row, which the step after, most often an expand, took apart again: 1.2 GB or more for 2 million rows of three fields (estimated from 5 million).
+- **Closed 2026-12-28, branch `claude/power-query-row-by-row`.** The workers write a column for each field (`crates/data/src/m/fields.rs`, [data-sources.md](../formats/data-sources.md#steps-by-blocks)); a function without a compiled form whose first row gives a record has its records
+  taken apart too. Figures in [benchmarks.md](../benchmarks.md#row-functions-lookups-and-records-2026-12-28). Test, against the row evaluator: `row_functions_over_drawn_tables_are_the_evaluators`.
+- **Left**, in [G1044](../gaps-open.md#g1044-row-functions-what-is-still-computed-a-row-at-a-time-2026-12-28): a `try` that fails on most rows.
+
+### G1258. A question stopped while it is the first to read an imported column loses that column (2026-12-30)
+
+- **What.** After an import, before any save, a question that reaches its time limit while it numbers a column nobody had read leaves the column without its rows: each later question that reads it is refused, "a column could not be stored", until the table is loaded again. The other columns answer.
+  Seen from `bicraft-cli mcp` on 10 million rows (`Sales[Amount]`, a decimal column of some 5 million values), a rank for each of a million members stopped after 200, 300, 400 or 700 ms: `[Net]` is refused from then on, on 1 and 4 threads. Stopped after 60 ms or 1 s, nothing is lost.
+  The code of 0.16.2 without G1094 (`day-0162` at bdf5e5b1) does the same. A `.pbix` saved afterwards has the column whole: `[Net]` is right once it is opened.
+- **Why**, as the code reads. `WaitingColumn::numbered` (`preview_store_waiting.rs`) lets go of the kept rows (`*held() = None`) before `finish_loose(run)` has made the column; a stop there leaves neither. Not followed further.
+- **Left.** The rows put back, or let go of only once the column is made; a test that stops the first question at any moment and asks again. A stop by the reader's cancellation, not tried, goes by the same `run`. S.
+- **Priority.** P1.
+- **Closed 2026-12-30**: a column is made whole once its kept rows are let go of (`WaitingColumn::numbered`, `pool::unstopped`), in 0.16.1. Test: `a_question_stopped_while_it_numbers_a_column_leaves_it_whole`.
+
+### G1257. `ALLSELECTED` of a table under a filter on columns of several tables, where nothing is iterated (2026-12-30)
+
+- **What.** A wrong figure, of the plan by blocks: in `EVALUATE ROW("a", CALCULATE(CALCULATE([Amt], ALLSELECTED(Prod)), FILTER(CROSSJOIN(VALUES(Prod[Id]), VALUES(Sales[Qty])), MOD(Prod[Id] + Sales[Qty], 2) = 0)))` the pairs kept are lost, and every pair of a product kept and a quantity kept is counted.
+  Found by the random questions of G1094 (`filters_on_pairs_answer_as_the_general_evaluator`, seed 153716266, model 6, query 13: 6,402.9 for 2,933.5). The code of 0.16.2 without G1094 (`day-0162` at bdf5e5b1) gives the same wrong figure.
+- **Why**, as the code reads. Where no filter is of a group or of a row iterated, the evaluator leaves the filters as they are (`Engine::modifier`, `stays`). The plan (`Run::filtered_by`, over `Calc::selected`) takes away those on the columns named, then puts back those `ALLSELECTED` goes back to on the same columns:
+  a filter on pairs is cut in two, one for each side. `Run::is_all_written` tells the case, and is asked for groupings only.
+- **Left.** To pass over `selected` where `is_all_written` holds, for one row and for several; then the values of `pairs` that name `ALLSELECTED`, left out of its questions today, are drawn again. S.
+- **Priority.** P2.
+- **Closed 2026-12-30**: where every filter was written, `ALLSELECTED` takes nothing away in the plan either (`Run::taken_back`), in 0.16.1. Test: `what_is_selected_keeps_a_filter_on_pairs_where_nothing_is_iterated`; the values of `pairs` that name `ALLSELECTED` are drawn again.
+
+### G1262. After an undo and a redo, a query of the model is in another place (2026-12-30)
+
+- **What.** `undo_gives_back_what_was_there_and_redo_the_changed_one` (`crates/engine/tests/commands/undo_tests.rs`) fails on one of its 56 sequences, each time: case 41, seed 1, start 4 (a PBIX), saved after each step: `visual.exclude`, then `expression.remove {"name": "Staging", "force": true}`, both undone, then the first done again.
+  After the first query of the list, the others are then `RangeStart`, `RangeEnd`, `Staging`, where they were `Staging`, `RangeStart`, `RangeEnd`. None is lost and none differs; the order is what the Queries pane and the file show.
+- **Found.** By the tests of G1261, on `day-0162` at 0a939c1a without that lot too: not of it, not corrected there. The sequences are drawn from the list of commands, which the lots of 0.16.2 made longer: this one may be new to the test, and the fault older. Not looked for on an earlier tree.
+- **Want.** The order it had. The steps of the undo keep it (`history.rs` holds whole models), so what a save and an undo do between them to a PBIX's queries is where to look.
+- **Priority.** P3, but the test is red until then. **Effort.** S (estimated).
+- **Closed 2026-12-30**: one fault, seen twice: a save numbered an object given back after all the others. An undo past a save of a PBIX gives it back in its place (`crates/metadata/src/former.rs`, G696). Test: `a_pbix_gives_back_an_object_in_its_place`; case 41 of the undo test passes.
+
+### G1255. Redo after a query was removed puts the list of queries back another way (2026-12-30)
+
+- **What.** `undo_gives_back_what_was_there_and_redo_the_changed_one` (`crates/engine/tests/commands/undo_tests.rs`) fails on one of its 56 sequences: case 41 (seed 1, start 4, saved after each step), `visual.exclude`, then `expression.remove` of the query `Staging`, then undo and redo of the first. The model's expressions are not those of before: where one side has
+  `RangeStart`, the other has `Staging`, and those after it are one place off.
+- **Found.** By the tests of the lot `keys-made-in-the-question-016`. The same case fails on `day-0162` at bdf5e5b1 alone: not of that lot, not corrected there. The other 52 tests of the program pass.
+- **Not known.** Whether a user can see it (a removed query that comes back at a redo) or only the comparison of the test; whether 0.16.1 has it.
+- **Where.** The undo of `expression.remove` beside a step of the report, with a save between them.
+- **Priority.** P2 until it is known: it would be a change of the user's model that nobody asked for. S (estimated).
+- **Closed 2026-12-30**: one fault, seen twice: a save numbered an object given back after all the others. An undo past a save of a PBIX gives it back in its place (`crates/metadata/src/former.rs`, G696). Test: `a_pbix_gives_back_an_object_in_its_place`; case 41 of the undo test passes.
+
+### G1167. The bench runs engines together on memory that a container does not give (2026-12-29, closed 2026-12-29)
+
+- **What.** `cargo xtask open-bench set` decides from the machine's memory whether the engines fit together (`fits` in `xtask/src/open_bench/whole.rs`). In a container limited to 13.4 GB on a machine of 16, a model that did not fit was asked of all of them at once: the system ended the process of one, whose question then counted as not answered, and later the bench itself, without a result for the model it was at.
+- **Closed 2026-12-29**, branch `claude/public-bench`. The memory is the least of the machine's and of the limits of the process's control group and those around it, in both versions of Linux's control groups (`memory_mb`, `limit_files`). `the_limit_of_a_container_is_looked_for_in_every_group_around`, seen failing without the groups around. The two models it touched were measured again: one goes engine by engine now, and no process of the rounds was ended.
+- **Priority.** P3: a development tool.
+
+### G980. Groups by several columns that nearly every row has alone: what is left (2026-12-28, closed 2026-12-29)
+
+- **Done** (branch `claude/pairs-first`, [storage-engine.md](../storage-engine.md#groups-counted-while-they-are-told-apart-cratesscansrcfirstsrs-2026-12-28-g980), [batch-evaluation.md](../batch-evaluation.md#pages-and-lists)). It is what G953 of `claude/column-facts` opened.
+  An id and a number were told apart by sorting the rows, listed by a second scan and a second sort, counted by a third pass, then each looked up. The rows are dealt once by a hash; a group is counted, or added up, as it is met, and a `TOPN` makes the first ones alone.
+  Synthetic tables of seeds drawn after the build, 4 threads (1 thread), milliseconds, before → after:
+
+  | Question | 1 M rows | 10 M rows |
+  |---|---:|---:|
+  | the 100 best ids and numbers by their rows | 136 → 18 (307 → 39) | 1,906 → 98 (6,363 → 342) |
+  | the same by a sum | 145 → 16 (338 → 36) | 1,770 → 117 (6,957 → 532) |
+  | id, date and kind, some dates blank | 137 → 15 (347 → 34) | 2,097 → 103 (5,797 → 322) |
+  | how many ids and numbers together | 47 → 7 (95 → 17) | 1,515 → 51 (6,529 → 234) |
+  | the largest count among all of them | 131 → 41 (289 → 90) | 1,697 → 429 (6,724 → 1,511) |
+
+  With the plan by blocks, off by default. With the evaluator users have, whose lists of groups share the numbering: the 100 best 2,036 → 584 ms at 10 M rows, by a sum 2,199 → 410. 337,000 real flights by day and number: 25 → 4 ms, 4 threads.
+  The most memory held is 0.82 to 1.10 times that before at 1 M and 10 M rows, up to 1.18 on the flights (85 → 100 MB).
+- **Left.**
+  - **A question that needs every group** (`MAXX(SUMMARIZECOLUMNS(…), [a])`, a rank of each) still writes the list of them, their numbers and each value: 0.43 s for nearly 10 M groups, of which telling them apart is a third at most (0.1 s for 5 M by itself). Folding over the groups as they are met, with no list, is what would remove the rest. M (estimated).
+  - **A filter that leaves few rows**: 25 → 5 ms at 10 M rows, 8 → 5 at 1 M (four threads). No step stands out in what remains: the values the filter keeps, the plan, the rows read. Not one of them looked at further.
+  - Columns of a dimension in the grouping, a first value that is an expression, a least or a greatest: the cells are all made, as before. S to M.
+  - Ties told apart by a column of more than 4,096 texts are all kept until the next step. S.
+  - A table of the ids is still made where a filter leaves few rows and the column's ids are not known to be its values. S.
+  - At 200,000 rows such a list asks for 1.1 to 1.4 times the bytes it did (`work_counts`), its rows being dealt to parts. S.
+- **Not run**: Windows, macOS, 100 M rows, the real set of the weather, Power BI Desktop (no file it reads changes).
+- **Effort.** Given at each point (estimated). **Priority.** P2.
+- **Closed** on 2026-12-29 (branch `claude/groups-every-one`): every group in one reading, columns of a dimension, filters that leave few rows. What is left of it is [G1072](../gaps-open.md#g1072-questions-that-need-every-group-by-several-columns-what-is-left-2026-12-29).
+
+### G656. A branch of another number type than its expression keeps its own (2026-12-24, closed 2026-12-29)
+
+Found by the random comparison of G597.
+
+- **What.** `COALESCE(T[c], 2)` or `IF(test, T[c], T[n])`, `T[c]` a Currency and `T[n]` a whole number, is a Currency by its
+  expression; in a row where the whole number is taken, BIcraft's evaluators keep a whole number. An iterator over rows of
+  both adds them as doubles, so a sum near the largest Currency may be an error on one path and a number on another
+  (`SUMX(T, COALESCE(T[c], 2)) - 1`), and an average keeps digits past the fourth.
+- **Smaller since 2026-12-24** (branch `claude/expressions-by-blocks`): an iterator adds amounts beside whole numbers in ten
+  thousandths, on every path, so their sum has the same digits in any order. It is still a decimal number.
+- **Smaller again since 2026-12-26** (branch `claude/wrong-answers-uncorrected`): `SUMX` and `AVERAGEX` of an expression that is a Currency by its type take the whole numbers
+  among its values as Currency, on every path, so `(SUMX(U, COALESCE(U[c], 2)) - 1) / 7` is rounded as a Currency divided is, and an average has four decimals
+  (`Engine::as_currency`, `Totals::value` on vectors, `stands_in` row by row; `a_whole_number_in_place_of_an_amount_is_one`, seen failing). The comparison of `preview_eval_errors_tests.rs` draws a `COALESCE` of the two again. **Left**: `MINX` and `MAXX`; one row alone (`COALESCE(T[c], 2) / 7`); an `IF` or a
+  `SWITCH` of a Currency and a whole number, whose type is not told, still a decimal number.
+- **`IF` and `SWITCH`: tried and taken back (2026-12-28, branch `claude/verdicts-on-plan`).** [The page of `IF`](https://learn.microsoft.com/dax/if-function-dax) settles it: results that are numbers of two types are converted to one. Told so in `static_type` (a Currency beside a whole number is a Currency), sums and averages came out as Currency in every way of evaluating, and two things broke:
+  the averages that DirectQuery sends in its `GROUP BY` are not rounded so (six sources: 3.999966666666667 beside 4), and whole numbers past a Currency's range in one branch become an error where their sum was right (`whole_numbers_alone_in_a_cell_keep_their_digits_beside_amounts`). To do with the SQL of the sources in the same change, and the second seen in Desktop.
+- **Where.** `iterate_agg` and `Engine::call` (`IF`, `SWITCH`, `COALESCE`) in `crates/engine/src/preview_eval.rs`, and
+  `preview_eval_blocks.rs`; `eval_k` in `preview.rs` for the row-by-row evaluator.
+- **How.** Convert the value taken to the type of the expression where that is a Currency, on every path at once; then let
+  the comparison of `preview_eval_errors_tests.rs` mix the types of its branches again.
+- **To see in Desktop.** The value of such an average.
+- **Asked of Power BI Desktop 2.161.851.0 (2026-12-28, [the session](../desktop-session.md#done-on-2026-12-28)).** The average is **0.357100**, a fixed decimal number, where BIcraft gives 0.357143: the `IF` of an amount and a whole number is an amount. **To correct.**
+- **Corrected 2026-12-28, branch `claude/desktop-values`.** The `IF` or `SWITCH` of an amount and a whole number is an amount by its type (`branch_type`, `is_amount` in `preview_eval_tables.rs`), so that `SUMX` and `AVERAGEX` of it
+  are, by both engines and on every path: 0.3571. `a_branch_beside_an_amount_is_one`, seen failing. **Left**: a whole number that is itself past an amount is still added up as a whole number; `MINX` and `MAXX`; and the value of one row (`IF(…, 1, [Amount]) / 7` is 0.142857 where the rule gives 0.1429). Each of the evaluators picks a branch in its own place, six of
+  them, and none knows its type there; in the plan by blocks it is one conversion in `Planner::call`, to be made once it answers alone, with that of [G943](#g943-an-average-of-amounts-and-whole-numbers-together-is-rounded-or-not-by-how-it-is-read-2026-12-28-closed-2026-12-28).
+- **Met on 2026-12-29** (branch `claude/faults-left-016`, drawn, `BICRAFT_FUZZ_SEED=1229716`, 120 cases of `folds_answer_as_the_general_evaluator`; the same before that branch): the branch computed as a column, then averaged by its name.
+  `AVERAGEX(ADDCOLUMNS(VALUES(Team[Tag]), "x", IF(ISBLANK(Team[Tag]), 3, CALCULATE(SUM(Sales[Amount])) + 2)), [x])` is 87.50715 by the plan by blocks, 87.5072 by the general evaluator and by the rule above: the type of a column that a query makes with an `IF` is lost. Not corrected. S.
+- **Closed 2026-12-29, branch `claude/one-type-per-expression`.** The plan by blocks tells the type of `IF`, `SWITCH`, `COALESCE`, `IFERROR`, `DIVIDE` with an alternate and `SELECTEDVALUE` when the question is prepared, by one function (`given_type`), and turns each
+  result into it where it is chosen (`Planner::of_one_type`); under calculation items that change a measure's type, for each item. `MINX`, `MAXX`, variables, measures and items follow, as their expression is typed already. Visual calculations and the grouped queries of
+  DirectQuery have the same rule. [The rules, and where each comes from](../formats/dax-functions.md#one-type-for-an-expression).
+  - Three faults found on the way: a text held by a variable counted as a decimal number; `ISINT64` and `ISDOUBLE` of an `IF` of two number types were an error; an average of an `IF` of an amount and a decimal number was rounded in the groups whose rows all took the amount.
+  - The store, asked for an iterator as it is written, gives its results the same type on its arrays (`Op::As`), and `MINX` and `MAXX` look for their value on arrays too: no question is slower, and those that choose between two number types take less than half the time in all.
+  - The old evaluator is not changed. The random comparisons with it accept a difference when the plan, each result left its own type, has the evaluator's answer to the digit (`only_by_type`, `own_types`).
+  - Tests, seen failing: `a_value_has_the_type_of_its_expression_whichever_is_taken` (each pair of six types in nine forms), `a_figure_is_rounded_by_the_type_of_its_expression`, `a_calculation_item_gives_one_type_too`, `a_visual_and_a_query_show_one_type`,
+    `random_choices_have_the_type_of_the_rules` (against a reading of the rules that shares nothing with the engine).
+- **Left**, for Desktop: [G1056](../gaps-open.md#g1056-the-type-of-coalesce-divide-and-lookupvalue-of-two-number-types-2026-12-28).
+
+### G1289. A short answer without `ORDER BY` comes in another order when memory is short (2026-12-30, closed 2026-12-30)
+
+- **What.** `EVALUATE SUMMARIZECOLUMNS(Cat[Rank], TREATAS({"Zz", "ab"}, Prod[Name]), "v0", [Aims])` gave its two rows, the rank 0 and the blank, the blank first where a step of the question had found no room for a moment, beside other readers; the values were right.
+  Found by `random_models_answer_alike_at_every_limit`, seed 1276608001, on GitHub's Linux runner, before the lot that corrected it.
+- **Why.** DAX promises no order without `ORDER BY`, but a short answer (4,096 rows at most, `IN_ORDER`) has one here: the combinations of each table by their first row, its blank member last. Groups that do not fit together are made by ranges of the codes of a column (`preview_eval_batch_regions.rs`) and were
+  put one after the other as these come: the blank has the first code, and under a filter the codes are not in the order of the rows seen. The first rows of `TOPN` lost the order of its keys too.
+- **Closed.** `Run::in_the_order_of_the_whole` puts the rows of a short answer made by parts in the order of the whole; those of `TOPN` are ranked again. One look at the tables of the grouping, only where parts were made, ended once every combination is met.
+- **Tests**, each seen failing without it: `a_short_answer_has_one_order_whichever_step_has_no_room` (each reservation of a question refused in turn: this very question, eight times), `a_short_answer_made_by_parts_has_the_order_of_the_whole`.
+- **Left.** Rows of `SUMMARIZE` and `DISTINCT` of a filtered table made by parts keep the order of the parts; [G1290](../gaps-open.md#g1290-a-grouping-by-columns-of-several-tables-has-two-orders-without-order-by-2026-12-30) for groupings read at once.

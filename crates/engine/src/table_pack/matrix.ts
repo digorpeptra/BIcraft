@@ -2,13 +2,18 @@
 // where they meet. The rows' names stand in one column, each level further in, a member's
 // subtotal on its own row; column members stand over their columns, the grand total at the foot.
 // Headers and the grand total stay in place while the rows scroll down and the columns sideways,
-// by whole rows and columns. The TypeScript twin of crates/render/src/chart_pack/matrix.rs.
+// by whole rows and columns. The columns share the width there is; a value may have a bar in its
+// cells, and the dates of the last column field may be one small line for each row. The TypeScript
+// twin of crates/render/src/chart_pack/matrix.rs.
 "use strict";
 
 import { Cut, MAX_ROWS, cut, nothing } from "./runtime/cuts";
-import { GRID_STYLES, PAD, dressed, est, fit, gridLine, line, lookOfInput, optBool, optColor, optEnum, optNum, optionsOf, r2, rect, shownOr, styledLine, textIn } from "./kit";
+import { GRID_STYLES, MS_PER_DAY, PAD, langOf, cellNum, circle, dressed, est, fit, gridLine, line, linkInk, lookOfInput, optBool, optColor, optEnum, optNum, optText, optionsOf, parseIso, r2, rect, shownOr, styledLine, textIn } from "./kit";
 import { TextOpts } from "./spec";
-import { mix, pushCard, textW } from "./runtime/style";
+import { inked } from "./runtime/contrast";
+import { dateLabel } from "./runtime/format";
+import { bold, color, mix, onColor, pushCard, seen, textW } from "./runtime/style";
+import { based } from "./runtime/marks";
 import { BAR, Drawn, anchored, firstOf, heading, lineOf, namesIn, optsOf, scrollBar, valueText, whole, zone } from "./parts";
 
 /** Most rows, columns, levels and values read. */
@@ -26,12 +31,55 @@ const COL_MIN = 44;
 const COL_MAX = 220;
 /** Where a header or a value stands in its column. */
 const ALIGNS = ["auto", "start", "center", "end"];
+/** The width a line for each row takes at least, and what a bar adds to its column. */
+const LINE_W = 110;
+const BAR_W = 64;
+/** How much higher a row grows in a visual with room for it. */
+const ROOMIER = 8;
+/** The colour of a bar under zero (the waterfall's fall). */
+export const NEGATIVE = "#D64545";
+/** The least time between two dates written by their months alone. */
+const TWO_MONTHS = 62 * MS_PER_DAY;
+const NO_DATES = "A line for each row needs a date field last in Columns.";
+const NO_VALUE = "The value to draw as bars is not one of the matrix's.";
 
 /** A column: its members' names from the top level (a total's last is its name), each one's own number, and its value's index. */
 interface Col {
     path: string[];
     ids: number[];
     v: number;
+    /** The date of its last member (ms since 1970), else null. */
+    time: number | null;
+}
+
+/** A column drawn: the input's `at`, or a line over the dates (each its column and its time) from that one on. */
+interface Shown {
+    at: number;
+    line: number[][];
+}
+
+/** The columns drawn: with `lined`, those of the dates under one member are one line for each value. */
+function shownOf(cols: Col[], levels: number, lined: boolean): Shown[] {
+    const out: Shown[] = [];
+    const lines = new Map<string, Shown>();
+    cols.forEach((c, at) => {
+        if (!lined || c.time === null || c.path.length !== levels || levels === 0) {
+            out.push({ at, line: [] });
+            return;
+        }
+        const key = c.ids.slice(0, -1).concat([c.v]).join();
+        let s = lines.get(key);
+        if (s === undefined) {
+            s = { at, line: [] };
+            lines.set(key, s);
+            out.push(s);
+        }
+        s.line.push([at, c.time]);
+    });
+    for (const s of out) {
+        s.line.sort((a, b) => a[1] - b[1]);
+    }
+    return out;
 }
 
 interface Row {
@@ -48,7 +96,7 @@ interface Row {
 function colOf(c: any): Col {
     const path: any[] = c && Array.isArray(c.path) ? c.path : [];
     const ids: any[] = c && Array.isArray(c.ids) ? c.ids : [];
-    return { path: path.slice(0, MAX_LEVELS).map((s) => lineOf(s, 200)), ids: path.slice(0, MAX_LEVELS).map((_, i) => whole(ids[i], 1e9, 0)), v: whole(c ? c.v : 0, MAX_VALUES, 0) };
+    return { path: path.slice(0, MAX_LEVELS).map((s) => lineOf(s, 200)), ids: path.slice(0, MAX_LEVELS).map((_, i) => whole(ids[i], 1e9, 0)), v: whole(c ? c.v : 0, MAX_VALUES, 0), time: c && typeof c.at === "string" ? parseIso(c.at) : null };
 }
 
 function rowOf(r: any): Row {
@@ -56,7 +104,7 @@ function rowOf(r: any): Row {
     return { depth: whole(r ? r.depth : 0, MAX_LEVELS, 0), label: lineOf(r ? r.label : "", 200), state: s === "open" || s === "closed" ? s : "", total: !!r && r.total === true, cells: r && Array.isArray(r.cells) ? r.cells : [], formats: r && Array.isArray(r.formats) ? r.formats : [] };
 }
 
-/** Lays out `{body: [{depth, label, state, total, cells, formats?}…], cols: [{path, ids, v}…], names, formats, rowName, options, text, first, firstAcross}` in a `w`×`h` visual. */
+/** Lays out `{body: [{depth, label, state, total, cells, formats?}…], cols: [{path, ids, v, at?}…], names, formats, rowName, options, text, first, firstAcross}` in a `w`×`h` visual. */
 export function layoutMatrix(input: any, w: number, h: number): Drawn {
     const cuts: Cut[] = [];
     const out: Drawn = { prims: [], hits: [], scroll: [], cuts };
@@ -76,7 +124,7 @@ export function layoutMatrix(input: any, w: number, h: number): Drawn {
     const names = namesIn(input, MAX_VALUES);
     pushCard(out.prims, k, w, h);
     const top = Math.max(heading(out, k, o, "start", w), PAD);
-    const vt = textIn(input, "labels", k.name, k.label);
+    const vt = textIn(input, "labels", k.name + (bold(k) ? 2 : 0), k.label);
     const values = shownOr(vt, true);
     const ct = optsOf(o, "colHead", k.name, k.label);
     const rt = optsOf(o, "rowHead", k.name, k.label);
@@ -86,9 +134,14 @@ export function layoutMatrix(input: any, w: number, h: number): Drawn {
     const x0 = PAD;
     const x1 = w - PAD;
     const y1 = h - PAD;
-    const rowH = Math.max(vs, rs) + optNum(o, "rowPadding", 0, 40, 10);
-    const headH = cs + 10;
+    let rowH = Math.max(vs, rs) + optNum(o, "rowPadding", 0, 40, bold(k) ? 14 : 10);
+    const headH = cs + (bold(k) ? 14 : 10);
     const levels = cols.reduce((a, c) => Math.max(a, c.path.length), 0);
+    const lined = optBool(o, "lineShow", false);
+    const shown = shownOf(cols, levels, lined);
+    if (lined && shown.every((s) => s.line.length === 0)) {
+        cut(cuts, NO_DATES, 1);
+    }
     // the values' names have a row of their own when there are several, or no column members
     const named = names.length > 1 || levels === 0;
     const heads = levels + (named ? 1 : 0);
@@ -99,6 +152,39 @@ export function layoutMatrix(input: any, w: number, h: number): Drawn {
         const v = r.cells[c];
         return !values || v === null || v === undefined ? "" : valueText(input, cols[c].v, v, vt, r.formats[c]);
     };
+    // the value drawn as bars: the one named, else the first
+    const barName = optText(o, "barsValue", 200).trim();
+    let barV = -1;
+    if (optBool(o, "barsShow", false)) {
+        barV = barName === "" ? 0 : names.findIndex((n) => n.trim().toLowerCase() === barName.toLowerCase());
+        cut(cuts, NO_VALUE, barV < 0 ? 1 : 0);
+    }
+    const barred = (s: Shown) => s.line.length === 0 && cols[s.at].v === barV;
+    // the bars' scale, of the members' columns and of the totals': the least and the greatest value
+    // and their texts' width; the grand total has no bar
+    const scales = [[0, 0, 0], [0, 0, 0]];
+    for (const s of shown.filter(barred)) {
+        const scale = scales[cols[s.at].ids.indexOf(TOTAL) >= 0 ? 1 : 0];
+        let lo = 0;
+        let hi = 0;
+        let low = -1;
+        let high = -1;
+        for (let i = 0; i < m; i++) {
+            const v = cellNum(body[i] && Array.isArray(body[i].cells) ? body[i].cells[s.at] : null);
+            if (v !== null && v < lo) {
+                lo = v;
+                low = i;
+            } else if (v !== null && v > hi) {
+                hi = v;
+                high = i;
+            }
+        }
+        scale[0] = Math.min(scale[0], lo);
+        scale[1] = Math.max(scale[1], hi);
+        for (const i of [low, high]) {
+            scale[2] = Math.max(scale[2], i >= 0 ? est(cell(rowOf(body[i]), s.at), vs) : 0);
+        }
+    }
     const measured: Row[] = body.slice(0, Math.min(m, MEASURED, Math.max(Math.floor(MEASURED_CELLS / Math.max(cols.length, 1)), 8))).map(rowOf);
     if (pinned) {
         measured.push(rowOf(body[n - 1]));
@@ -116,9 +202,19 @@ export function layoutMatrix(input: any, w: number, h: number): Drawn {
     }
     hw = m + (pinned ? 1 : 0) > 0 ? Math.min(hw, inner - Math.min(COL_MIN, inner * 0.5)) : 0;
     const own = optNum(o, "columnWidth", 0, 2000, 0);
+    const fills = optBool(o, "fillWidth", true);
     const head = (c: Col) => (named ? names[c.v] || "" : c.path[c.path.length - 1] || "");
-    const wide: number[] = cols.map((c, i) => (own > 0 ? Math.max(own, 8) : Math.min(Math.max(measured.reduce((a, r) => Math.max(a, est(cell(r, i), vs)), est(head(c), cs)) + 16, COL_MIN), COL_MAX)));
-    const sum = wide.reduce((a, b) => a + b, 0);
+    const wide: number[] = shown.map((s) => {
+        if (own > 0) {
+            return Math.max(own, 8);
+        }
+        if (s.line.length > 0) {
+            return LINE_W;
+        }
+        const widest = measured.reduce((a, r) => Math.max(a, est(cell(r, s.at), vs)), est(head(cols[s.at]), cs));
+        return Math.min(Math.max(widest + 16, COL_MIN), COL_MAX) + (barred(s) ? BAR_W : 0);
+    });
+    let sum = wide.reduce((a, b) => a + b, 0);
     // the bars each take room the other then lacks
     let down = false;
     let across = false;
@@ -130,22 +226,39 @@ export function layoutMatrix(input: any, w: number, h: number): Drawn {
         room = inner - hw - (down ? BAR : 0);
         across = sum > room + 0.01;
     }
+    // (only when nothing scrolls: higher rows never hide one)
+    if (fills && !down && !across && (typeof o.rowPadding !== "number" || !isFinite(o.rowPadding))) {
+        rowH = Math.max(rowH, Math.min(Math.floor((y1 - y0) / n), rowH + ROOMIER));
+    }
+    // the width left is shared: the row names' column grows to two fifths at most, unless it is set
+    if (fills && own <= 0 && sum > 0 && sum < room) {
+        if (optNum(o, "rowHeadWidth", 0, 2000, 0) <= 0 && hw > 0) {
+            const grown = Math.floor(Math.max(Math.min((hw * (hw + room)) / (hw + sum), inner * 0.4), hw));
+            room -= grown - hw;
+            hw = grown;
+        }
+        for (let i = 0; i < wide.length; i++) {
+            // (rounded down: together they never pass the room)
+            wide[i] = Math.floor(((wide[i] * room) / sum) * 100) / 100;
+        }
+        sum = wide.reduce((a, b) => a + b, 0);
+    }
     if (!(room >= 8) || y0 + (vis === 0 && m > 0 ? 0 : 1) > y1) {
         return out;
     }
     // the last columns that fit whole end the view
-    let last = cols.length;
+    let last = shown.length;
     let used = 0;
     while (last > 0 && used + wide[last - 1] <= room + 0.01) {
         used += wide[last - 1];
         last--;
     }
-    last = Math.min(last, Math.max(cols.length - 1, 0));
+    last = Math.min(last, Math.max(shown.length - 1, 0));
     const c0 = Math.min(whole(input.firstAcross, 1e9, 0), last);
     const xs: number[] = [];
     const ws: number[] = [];
     let x = x0 + hw;
-    for (let c = c0; c < cols.length; c++) {
+    for (let c = c0; c < shown.length; c++) {
         const cw = c === c0 ? Math.min(wide[c], room) : wide[c];
         if (x + cw > x0 + hw + room + 0.01) {
             break;
@@ -169,33 +282,52 @@ export function layoutMatrix(input: any, w: number, h: number): Drawn {
     const headAlign = optEnum(o, "colHeadAlign", ALIGNS, "auto");
     const valueAlign = optEnum(o, "valueAlign", ALIGNS, "auto");
     // the column headers: a member over all its columns in view
-    back(top, y0 - top, optColor(o, "colHeadFill", soft));
+    // for a presentation the headers stand on the colour
+    const headFill = optColor(o, "colHeadFill", bold(k) ? color(k, 0) : soft);
+    const headInk = bold(k) ? onColor(k, headFill, headFill) : k.label;
+    back(top, y0 - top, headFill);
     const corner = fit(rowName, cs, hw - 8);
     if (corner !== "") {
-        put(textW(x0 + 4, y0 - headH / 2, corner, cs, k.label, "start", 0, 600), ct);
+        put(textW(x0 + 4, y0 - headH / 2, corner, cs, headInk, "start", 0, 600), ct);
     }
     for (let l = 0; l < heads; l++) {
         const y = top + l * headH;
         for (let i = 0; i < xs.length; ) {
-            const c = cols[c0 + i];
+            const s1 = shown[c0 + i];
+            const c = cols[s1.at];
             const last1 = named && l === heads - 1;
-            const same = (d: Col) => !last1 && l < d.path.length && l < c.path.length && d.ids.slice(0, l + 1).join() === c.ids.slice(0, l + 1).join();
+            // a line stands under the first and the last of its dates
+            const dates = s1.line.length > 0 && l + 1 >= levels;
+            const same = (d: Col) => !last1 && !dates && l < d.path.length && l < c.path.length && d.ids.slice(0, l + 1).join() === c.ids.slice(0, l + 1).join();
             let j = i + 1;
-            while (j < xs.length && same(cols[c0 + j])) {
+            while (j < xs.length && same(cols[shown[c0 + j].at])) {
                 j++;
             }
             const xa = xs[i];
             const xb = xs[j - 1] + ws[j - 1];
-            const label = last1 ? names[c.v] || "" : c.path[l] || "";
+            const of = (at: number) => cols[at].path[l] || "";
+            const ends = dates ? [s1.line[0][0], s1.line[s1.line.length - 1][0]] : [s1.at, s1.at];
+            let label = last1 ? names[c.v] || "" : ends[0] !== ends[1] ? of(ends[0]) + " – " + of(ends[1]) : of(s1.at);
+            if (dates && !last1 && ends[0] !== ends[1] && est(label, cs) > xb - xa - 12) {
+                // two dates too long for their place are written short
+                const [a, b] = [s1.line[0][1], s1.line[s1.line.length - 1][1]];
+                const f = b - a >= TWO_MONTHS ? "mmm yyyy" : "d mmm";
+                const from = dateLabel(a, f, langOf(input));
+                const to = dateLabel(b, f, langOf(input));
+                label = from !== null && to !== null ? from + " – " + to : label;
+            }
             const s = fit(label, cs, xb - xa - 12);
             if (label !== "") {
                 const z = put(zone(xa, y, xb - xa, headH), null);
                 const more: number[] = [];
-                const [hx, ha] = anchored(headAlign !== "auto" ? headAlign : j - i > 1 ? "center" : "end", xa + 8, xb - 8);
+                const [hx, ha] = anchored(headAlign !== "auto" ? headAlign : j - i > 1 || dates ? "center" : "end", xa + 8, xb - 8);
                 if (s !== "") {
-                    more.push(put(textW(hx, y + headH / 2, s, cs, k.label, ha, 0, 600), ct));
+                    more.push(put(textW(hx, y + headH / 2, s, cs, headInk, ha, 0, 600), ct));
                 }
-                out.hits.push({ row: -1, prim: z, with: more, part: "col", r: -1, c: c0 + i, level: l, label });
+                // (the header of a line is no member's)
+                if (!dates) {
+                    out.hits.push({ row: -1, prim: z, with: more, part: "col", r: -1, c: s1.at, level: l, label });
+                }
                 if (l < heads - 1) {
                     put(line(xa + 4, y + headH, xb - 4, y + headH, k.grid, 1), null);
                 }
@@ -203,7 +335,8 @@ export function layoutMatrix(input: any, w: number, h: number): Drawn {
             i = j;
         }
     }
-    put(line(x0, y0, right, y0, optColor(o, "axisColor", k.axis), 1), null);
+    put(line(x0, y0, right, y0, optColor(o, "axisColor", k.axis), bold(k) ? 2 : 1), null);
+    const heavy = bold(k) ? 700 : 600;
     const bands = optBool(o, "bands", false);
     const bandFill = optColor(o, "bandColor", soft);
     const rowFill = optColor(o, "rowHeadFill", "");
@@ -217,10 +350,16 @@ export function layoutMatrix(input: any, w: number, h: number): Drawn {
         }
         return q;
     };
+    const totalFill = optColor(o, "totalFill", "");
+    const barFill = optColor(o, "barsColor", color(k, 0));
+    const lowFill = optColor(o, "barsNegative", seen(k, NEGATIVE));
+    const lineFill = optColor(o, "lineColor", color(k, 0));
     const drawRow = (r: Row, at: number, y: number) => {
         const strong = r.total || r.state === "open";
         if (r.total) {
-            back(y, rowH, optColor(o, "totalFill", soft));
+            if (totalFill !== "") {
+                back(y, rowH, totalFill);
+            }
         } else {
             if (rowFill !== "" && hw > 0) {
                 back(y, rowH, rowFill, x0, x0 + hw);
@@ -238,7 +377,7 @@ export function layoutMatrix(input: any, w: number, h: number): Drawn {
             const more: number[] = [];
             const s = fit(r.label, rs, hw - inset(r) - 4);
             if (s !== "") {
-                more.push(put(totalled(textW(x0 + inset(r), cy, s, rs, k.label, "start", 0, strong ? 600 : 400), rt, r.total), null));
+                more.push(put(totalled(textW(x0 + inset(r), cy, s, rs, k.label, "start", 0, strong ? heavy : 400), rt, r.total), null));
             }
             out.hits.push({ row: at, prim: z, with: more, part: "row", r: at, c: -1, level: r.depth, state: r.state, label: r.label });
             const bx = x0 + 4 + r.depth * step;
@@ -250,15 +389,36 @@ export function layoutMatrix(input: any, w: number, h: number): Drawn {
             }
         }
         for (let i = 0; i < xs.length; i++) {
-            const s = fit(cell(r, c0 + i), vs, ws[i] - 12);
+            const sh = shown[c0 + i];
+            if (sh.line.length > 0) {
+                smallLine(out, r, at, sh, [xs[i], y, ws[i], rowH], lineFill);
+                continue;
+            }
+            const s = fit(cell(r, sh.at), vs, ws[i] - 12);
             if (s === "") {
                 continue;
             }
             const z = put(zone(xs[i], y, ws[i], rowH), null);
-            const summed = cols[c0 + i].ids.indexOf(TOTAL) >= 0;
-            const [vx, va] = anchored(valueAlign === "auto" ? "end" : valueAlign, xs[i] + 8, xs[i] + ws[i] - 8);
-            const t = put(totalled(textW(vx, cy, s, vs, k.label, va, 0, strong || summed ? 600 : 400), vt, r.total || summed), null);
-            out.hits.push({ row: at, prim: z, with: [t], part: "cell", r: at, c: c0 + i });
+            const summed = cols[sh.at].ids.indexOf(TOTAL) >= 0;
+            const [vx, va] = anchored(valueAlign === "auto" || barred(sh) ? "end" : valueAlign, xs[i] + 8, xs[i] + ws[i] - 8);
+            const more: number[] = [];
+            const v = barred(sh) && !r.total ? cellNum(r.cells[sh.at]) : null;
+            if (v !== null) {
+                const [lo, hi, texts] = scales[summed ? 1 : 0];
+                const wide = ws[i] - 8 - texts - 16;
+                if (hi > lo && wide >= 8 && v !== 0) {
+                    const xOf = (q: number) => xs[i] + 8 + ((q - lo) / (hi - lo)) * wide;
+                    const a = Math.min(xOf(0), xOf(v));
+                    const high = Math.min(Math.max(rowH - 8, 4), 16);
+                    const b = based(rect(a, cy - high / 2, Math.max(xOf(0), xOf(v)) - a, high, v < 0 ? lowFill : barFill, 1), v < 0 ? "r" : "l");
+                    if (k.rounded) {
+                        b.rx = 2;
+                    }
+                    more.push(put(v < 0 ? inked(b, "hatch", 1) : b, null));
+                }
+            }
+            more.push(put(totalled(textW(vx, cy, s, vs, k.label, va, 0, strong || summed ? heavy : 400), vt, r.total || summed), null));
+            out.hits.push({ row: at, prim: z, with: more, part: "cell", r: at, c: sh.at });
         }
     };
     for (let i = from; i < Math.min(from + vis, m); i++) {
@@ -269,7 +429,8 @@ export function layoutMatrix(input: any, w: number, h: number): Drawn {
     const foot = y0 + Math.min(vis, m) * rowH;
     if (pinned && foot + rowH <= y1 + 0.01) {
         drawRow(rowOf(body[n - 1]), n - 1, foot);
-        put(line(x0, foot, right, foot, optColor(o, "axisColor", k.axis), 1), null);
+        // the total stands under a stroke
+        put(line(x0, foot, right, foot, optColor(o, "axisColor", bold(k) ? k.label : totalFill === "" ? linkInk(k) : k.axis), bold(k) ? 3 : totalFill === "" ? 2 : 1), null);
     }
     if (optBool(o, "verticalShow", false)) {
         // between the row names and the values, and between two columns
@@ -283,9 +444,57 @@ export function layoutMatrix(input: any, w: number, h: number): Drawn {
         scrollBar(out, k, { unit: "rows", across: false, first: from, shown: vis, count: m, per: 1, step: rowH, area: [0, top, w, y1 - top], bar: [w - BAR, y0, BAR, vis * rowH] });
     }
     if (across && last > 0) {
-        scrollBar(out, k, { unit: "columns", across: true, first: c0, shown: cols.length - last, count: cols.length, per: 1, step: r2(sum / cols.length), area: [0, top, w, y1 - top], bar: [x0 + hw, y1 - BAR + 4, room, BAR] });
+        scrollBar(out, k, { unit: "columns", across: true, first: c0, shown: shown.length - last, count: shown.length, per: 1, step: r2(sum / shown.length), area: [0, top, w, y1 - top], bar: [x0 + hw, y1 - BAR + 4, room, BAR] });
     }
     return out;
+}
+
+/** Draws row `r` (the body's `at`) as a line over the dates of column `s` in the cell `[x, y, w, h]`, on a scale of its own: broken where a date has no value, a dot at its last one. */
+function smallLine(out: Drawn, r: Row, at: number, s: Shown, [x, y, w, h]: number[], ink: string): void {
+    const values = s.line.map((l) => cellNum(r.cells[l[0]]));
+    let lo = Infinity;
+    let hi = -Infinity;
+    let a = -1;
+    let b = -1;
+    values.forEach((v, i) => {
+        if (v !== null) {
+            lo = Math.min(lo, v);
+            hi = Math.max(hi, v);
+            a = a < 0 ? i : a;
+            b = i;
+        }
+    });
+    if (a < 0) {
+        return;
+    }
+    const left = x + 10;
+    const wide = Math.max(w - 20, 0);
+    const first = s.line[0][1];
+    const span = s.line[s.line.length - 1][1] - first;
+    const point = (i: number, v: number) => {
+        const up = hi > lo ? (v - lo) / (hi - lo) : 0.5;
+        return [r2(left + (span > 0 ? (s.line[i][1] - first) / span : 0.5) * wide), r2(y + h - 5 - up * (h - 10))];
+    };
+    const z = out.prims.length;
+    out.prims.push(zone(x, y, w, h));
+    let run: number[][] = [];
+    for (let i = a; i <= b + 1; i++) {
+        const v = i <= b ? values[i] : null;
+        if (v !== null) {
+            run.push(point(i, v));
+            continue;
+        }
+        if (run.length > 1) {
+            out.prims.push({ t: "path", points: run, stroke: ink, width: 1.6 });
+        } else if (run.length === 1 && i <= b) {
+            // (a value between two blanks; the last one has its dot)
+            out.prims.push(circle(run[0][0], run[0][1], 1.2, ink, 1));
+        }
+        run = [];
+    }
+    const end = point(b, values[b] as number);
+    out.prims.push(circle(end[0], end[1], 2.6, ink, 1));
+    out.hits.push({ row: at, prim: z, with: out.prims.map((_, i) => i).slice(z + 1), part: "line", r: at, c: s.at, from: s.line[a][0], to: s.line[b][0] });
 }
 
 /** The number a total's column has in the place of a member's. */
