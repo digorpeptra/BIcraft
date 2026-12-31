@@ -1016,12 +1016,15 @@ fn a_pbix_refresh_says_which_values_no_longer_read_as_their_type() {
         "Key,Name,Price\n1,Apple,1\n2,Pear,soon\n3,Fig,\n",
     )
     .unwrap();
-    let out = run(&mut s, "model.refresh", json!({}));
-    let said = out["warnings"].to_string();
-    assert!(
-        said.contains("'Product'") && said.contains("`Price` (1)"),
-        "{out}"
-    );
+    for reused in [false, true] {
+        let out = run(&mut s, "model.refresh", json!({}));
+        assert_eq!(out["reused"].to_string().contains("Product"), reused, "{out}");
+        let said = out["warnings"].to_string();
+        assert!(
+            said.contains("'Product'") && said.contains("`Price` (1)"),
+            "{out}"
+        );
+    }
 }
 
 /// A PBIX of two tables of 40,000 rows, its folder of sources, and what writes them again, other amounts
@@ -1239,6 +1242,8 @@ fn large_files_wait_on_the_disk_and_each_step_is_told() {
             s.set_writing(move |now| {
                 told.lock().unwrap().push(match now {
                     Writing::Loading(t) => format!("loading {t}"),
+                    // (told by the clock)
+                    Writing::Read(..) => return,
                     Writing::Table(t, rows) => format!("writing {t} {rows}"),
                     Writing::File => "file".to_string(),
                     now @ Writing::Drawing(..) => now.to_string(),

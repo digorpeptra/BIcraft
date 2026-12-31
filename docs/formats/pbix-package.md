@@ -564,7 +564,7 @@ relationships) and the edit visible on the opened page:
 Timing (release build, local 280 KB sample, `report_only_save_timing`): building the saved package
 after a visual move took 60 ms when the model was rewritten (what every package save did before)
 and 27 ms with `/DataModel` kept; the difference grows with the model, since XPress9 compresses
-at 5–25 MB/s (`benchmarks.md`).
+at 5–25 MB/s (`benchmarks-log.md`).
 
 ## 10. Conversions between PBIX, PBIT and PBIP (BIcraft, M3.3)
 

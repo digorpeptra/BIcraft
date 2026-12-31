@@ -9,7 +9,7 @@ holds alone.
 ## Load the three sheets
 
 1. Click **Blank report**, name it `Stores`, click **Create** and choose the folder that holds `shop.xlsx`.
-2. Click **Get data**. **Excel workbook** is already chosen: click **Browse…** and pick
+2. Click **Get data**. Choose **Excel workbook** (it is already chosen the first time), click **Browse…** and pick
    `shop.xlsx`.
 3. In the **Navigator**, tick `Orders`, `Products` and `Stores`. Click **Load**.
 

@@ -188,6 +188,8 @@ fn group_list(st: &mut Statement, g: &Grouping, columns: &[RemoteColumn]) -> Res
                     function: &|f| f,
                     text: &text,
                     text_column: &|c: &RemoteColumn| sql_text::key(&**st.borrow(), c),
+                    nan: "",
+                    wide_int: "",
                 };
                 format!("{}({})", f.sql(), e.sql(kind, columns, &w)?)
             }

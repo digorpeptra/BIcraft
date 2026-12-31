@@ -163,8 +163,8 @@ files are present and not read. The reader caps the cells of the whole model
   rows *(Excel 16.0.20625)*), then
   `error "This table was imported from an Excel Power Pivot workbook: its source is not
   translated. Replace this query to refresh the table."`. The data is the imported values; a
-  refresh fails clearly until the query is replaced. Workbook connections are not translated
-  (G100).
+  refresh fails clearly until the query is replaced. Workbook connections are not translated, and the model's culture and perspectives are not read
+  (G100: the import is kept as it is, not developed further).
 - The values are written into a new `DataModel` exactly as a model created in BIcraft
   ([datamodel-fresh.md](datamodel-fresh.md)), with a blank one-page PBIR report.
 - A table whose storage cannot be read gives a warning in `file.open`'s `imported.warnings` and

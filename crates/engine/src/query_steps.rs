@@ -1,4 +1,4 @@
-//! The Power Query editor's commands (ROADMAP M11 lot 12, docs/mcp.md "Power Query editor"):
+//! The Power Query editor's commands (ROADMAP M11 lot 12, docs/dev/mcp.md "Power Query editor"):
 //!
 //! - `query.list`: the model's queries (tables loaded by an M partition, shared M expressions)
 //!   with their M;
@@ -284,7 +284,7 @@ pub(crate) fn transform(v: &Value) -> Result<Transform, String> {
         "filter_values" => &["kind", "column", "values", "exclude"],
         "remove_columns" | "keep_columns" | "remove_duplicates" => &["kind", "columns"],
         "rename_columns" => &["kind", "renames"],
-        "change_type" => &["kind", "columns"],
+        "change_type" => &["kind", "columns", "culture"],
         "promote_headers" | "custom" => &["kind"],
         "sort" => &["kind", "columns"],
         "replace_values" => &["kind", "columns", "find", "replace"],
@@ -377,7 +377,13 @@ pub(crate) fn transform(v: &Value) -> Result<Transform, String> {
                     ty,
                 ));
             }
-            Transform::ChangeType(r)
+            let culture = opt_str(v, "culture")?.map(str::to_string);
+            if let Some(c) = &culture
+                && bicraft_locale::Locale::find(c).is_none()
+            {
+                return Err(format!("`{c}` is not a culture name like en-US"));
+            }
+            Transform::ChangeType(r, culture)
         }
         "promote_headers" => Transform::PromoteHeaders,
         "custom" => Transform::Custom,

@@ -1,4 +1,4 @@
-//! Measure-bound visual properties (`docs/view-snapshot.md`, "Bound values"): the dynamic values
+//! Measure-bound visual properties (`docs/dev/view-snapshot.md`, "Bound values"): the dynamic values
 //! of text box runs, a button's text and fill, a visual's title and subtitle, the conditional
 //! (fx) destination and tooltip of a button's, image's or shape's action. Desktop evaluates
 //! each measure in the visual's filter context (report, page and visual filters, slicers) without
@@ -46,7 +46,7 @@ pub(crate) enum Slot {
     RefLabel(usize, bool),
     /// A decomposition tree's positive bar colour from a measure (`dataBars.positiveBarColor`):
     /// Power BI Desktop 2.161.732.0 colours every positive bar, the root's too, with the measure's
-    /// value at the tree's total (docs/render.md, "Decomposition tree"); the snapshot's
+    /// value at the tree's total (docs/dev/render.md, "Decomposition tree"); the snapshot's
     /// `data.decomp.options.dataBars.positiveBarColor`.
     DecompBarColor,
     /// A colour of a visual of BIcraft's chart pack that a measure sets for the whole visual (a
@@ -251,6 +251,15 @@ pub(crate) fn fields(v: &Visual) -> Vec<(Slot, FieldRef)> {
     }
     out.truncate(MAX_BOUND);
     out
+}
+
+/// The ends of the X axis of `v` that a measure gives: `min` or `max`, and the measure.
+pub(crate) fn x_ends(v: &Visual) -> Vec<(&'static str, FieldRef)> {
+    let ends = fields(v).into_iter().filter_map(|(slot, f)| match slot {
+        Slot::AxisBound("x_axis", key) => Some((key, f)),
+        _ => None,
+    });
+    ends.collect()
 }
 
 /// The distinct fields of `bound`, in order (the columns of the synthetic visual).
@@ -583,5 +592,11 @@ pub(crate) fn apply(
     }
     if let Some(r) = reason {
         o.insert("preview_reason".into(), json!(r));
+    }
+    // values without a filter that could not be read: said as beside a visual's own figures
+    if let Some(d) = data.filter(|d| d.get("filters_ignored") == Some(&Value::Bool(true))) {
+        o.insert("filters_ignored".into(), json!(true));
+        let why = d.get("filters_ignored_reason").cloned();
+        o.insert("filters_ignored_reason".into(), why.unwrap_or(Value::Null));
     }
 }

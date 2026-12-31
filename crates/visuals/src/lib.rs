@@ -39,11 +39,13 @@
 mod build;
 mod check;
 pub mod icons;
+mod identities;
 mod node;
 mod roles_bb;
 mod themes;
 
 pub use check::is_hex_color;
+pub use identities::IDENTITIES;
 pub use themes::{BUILTIN_THEMES, BuiltinTheme, builtin_theme};
 
 use std::sync::OnceLock;

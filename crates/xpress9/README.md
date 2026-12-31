@@ -97,7 +97,7 @@ The tests check that:
 
 Regenerating the vectors (development machine, WSL with gcc, from this folder; the driver,
 `oracles/xpress9/` from the repository root, is one of the maintainers' scripts,
-`docs/interoperability.md`):
+`docs/dev/interoperability.md`):
 
 ```bash
 # fetch dev/ese/src/_xpress9 at the commit above into $SRC (outside the repository), then:
@@ -130,7 +130,7 @@ match reach that upstream's encoder never exceeds. On any failure the ported dec
 always the reference decoder's. The fuzz smoke tests assert this on every input. Measured: 1.6–2×
 on one thread, 4–6× with threads on multi-chunk parts; the parallel `verify_datamodel` is 8–14×
 faster than decompress-and-compare. See `docs/formats/xpress9.md` §7 and
-`docs/benchmarks.md`.
+`docs/history/benchmarks-log.md`.
 On larger inputs the exact encoder drops to 3–10 MB/s: its match-finder tables leave the
 caches.
 

@@ -259,9 +259,10 @@ fn visuals_are_added_with_fields_resolved_against_the_model() {
         [
             "Product[Name]",
             "[Total]",
-            "[Total]",
             "Sum(Sales[Amount])",
-            "Min('Date Table'[Date])"
+            "Min('Date Table'[Date])",
+            // (the tooltips' own, after the other role's)
+            "[Total]"
         ][..]
     );
     let visual = &report(&s).pages[0].visuals[0];

@@ -1,6 +1,6 @@
 //! Fuzz smoke test (M7.3): mutated `.idfmeta`, `.idf`, `.dictionary` and `.hidx` files must give
 //! `Err` or values, never a panic, a hang or an unbounded allocation. Mirrors the `vertipaq_*`
-//! cargo-fuzz targets (docs/fuzzing.md). Seeds are built here from the layouts in
+//! cargo-fuzz targets (docs/dev/fuzzing.md). Seeds are built here from the layouts in
 //! docs/formats/vertipaq.md.
 
 use bicraft_vertipaq::bitpack;

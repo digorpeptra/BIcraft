@@ -4,9 +4,9 @@
 //! matching grant, a workspace is closed (and answered as missing, so its existence is not
 //! revealed). Readers, editors and owners are told apart by [`Access`]: the highest level among
 //! the matching grants wins (there are no deny rules). What a reader may run is declared by each engine
-//! command (`bicraft_engine::Effect`, docs/auth.md "Roles"). A reader grant may also name model
+//! command (`bicraft_engine::Effect`, docs/dev/auth.md "Roles"). A reader grant may also name model
 //! roles (`model_roles`): a reader matched by such a grant sees the data through those roles' row
-//! filters and object security ([`Acl::model_roles`], docs/auth.md "Model roles").
+//! filters and object security ([`Acl::model_roles`], docs/dev/auth.md "Model roles").
 
 use serde_json::Value;
 
@@ -72,12 +72,12 @@ impl Subject {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Access {
     /// Read-only: inspect, validate, evaluate, render without writing; no edit, save, upload,
-    /// deletion, refresh or network (docs/auth.md "Roles").
+    /// deletion, refresh or network (docs/dev/auth.md "Roles").
     Reader,
     /// Every command allowed in server mode.
     Editor,
     /// An editor who also manages the workspace's browser logins: ends every viewer login of the
-    /// workspace at once (docs/auth.md "Roles"). The order is the precedence.
+    /// workspace at once (docs/dev/auth.md "Roles"). The order is the precedence.
     Owner,
 }
 

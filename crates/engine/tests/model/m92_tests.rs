@@ -391,6 +391,93 @@ fn calculation_groups_and_items() {
     fails(&mut s, "calculation_group.remove", json!({"name": "Sales"}));
 }
 
+/// What a group gives without one item selected, and the format of it, are set, read and removed by the commands alone:
+/// <https://learn.microsoft.com/analysis-services/tabular-models/calculation-groups#selection-expressions>.
+#[test]
+fn the_formats_of_selection_expressions_and_their_behavior_are_set() {
+    let mut s = shop();
+    add_group(&mut s);
+    let group = |s: &mut Session, p: Value| {
+        let mut p = p;
+        p["name"] = json!("Time Calc");
+        s.execute("calculation_group.set", &p)
+    };
+    // a format of nothing is refused, and so is one that does not parse
+    let format = json!({"no_selection_format_string_expression": "\"0.0\""});
+    let err = group(&mut s, format.clone()).unwrap_err();
+    assert!(err.contains("no_selection_expression"), "{err}");
+    let both = json!({
+        "no_selection_expression": "SELECTEDMEASURE() + 1",
+        "no_selection_format_string_expression": "\"0.0\"",
+        "multiple_or_empty_selection_expression": "SELECTEDMEASURE() + 2",
+        "multiple_or_empty_selection_format_string_expression": "\"0.00\"",
+    });
+    group(&mut s, both).unwrap();
+    let err = group(
+        &mut s,
+        json!({"no_selection_format_string_expression": "NOTHING("}),
+    )
+    .unwrap_err();
+    assert!(err.contains("no selection expression"), "{err}");
+    let read =
+        |s: &mut Session| run(s, "table.get", json!({"name": "Time Calc"}))["calculation_group"].clone();
+    let g = read(&mut s);
+    assert_eq!(g["no_selection_format_string_expression"], "\"0.0\"", "{g}");
+    assert_eq!(
+        g["multiple_or_empty_selection_format_string_expression"], "\"0.00\"",
+        "{g}"
+    );
+    // another expression keeps its format; removing the format keeps the expression, and an expression goes with its own
+    group(
+        &mut s,
+        json!({"no_selection_expression": "SELECTEDMEASURE() + 3"}),
+    )
+    .unwrap();
+    assert_eq!(read(&mut s)["no_selection_format_string_expression"], "\"0.0\"");
+    let gone = json!({"no_selection_format_string_expression": null, "multiple_or_empty_selection_expression": null});
+    group(&mut s, gone).unwrap();
+    let g = read(&mut s);
+    assert_eq!(g["no_selection_expression"], "SELECTEDMEASURE() + 3", "{g}");
+    for k in [
+        "no_selection_format_string_expression",
+        "multiple_or_empty_selection_expression",
+        "multiple_or_empty_selection_format_string_expression",
+    ] {
+        assert!(g[k].is_null(), "{k}: {g}");
+    }
+    // several items: the measure, or a blank where the model says so
+    let several = |s: &mut Session| {
+        let q =
+            "EVALUATE ROW(\"x\", CALCULATE([Two], 'Time Calc'[Calculation] IN {\"Current\", \"Double\"}))";
+        run(s, "dax.evaluate", json!({"query": q}))["results"][0]["rows"][0]["[x]"].clone()
+    };
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "Sales", "name": "Two", "expression": "2"}),
+    );
+    assert_eq!(several(&mut s), json!(2));
+    run(
+        &mut s,
+        "model.set",
+        json!({"selection_expression_behavior": "visual"}),
+    );
+    assert_eq!(several(&mut s), json!(null));
+    let m = run(&mut s, "model.get", json!({"detail": "full"}));
+    assert_eq!(m["selection_expression_behavior"], "visual", "{m}");
+    run(
+        &mut s,
+        "model.set",
+        json!({"selection_expression_behavior": "automatic"}),
+    );
+    assert_eq!(several(&mut s), json!(2));
+    fails(
+        &mut s,
+        "model.set",
+        json!({"selection_expression_behavior": "sometimes"}),
+    );
+}
+
 fn assert_group_round_trips(format: &str) {
     let dir = TempDir::new(&format!("m92-cg-{format}"));
     let mut s = shop();
