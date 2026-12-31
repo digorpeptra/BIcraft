@@ -139,6 +139,149 @@ const FUNCTIONS: &[&str] = &[
     "TOTALYTD",
 ];
 
+/// The functions that also answer over the groups when these are the table's different rows, each as many times as the table
+/// holds it ([`Reading::Rows`]), or when they read which values there are and not how many rows.
+const MORE_FUNCTIONS: &[&str] = &[
+    "ADDCOLUMNS",
+    "CONCATENATEX",
+    "CONTAINSSTRING",
+    "DATEDIFF",
+    "DISTINCTCOUNTNOBLANK",
+    "ERROR",
+    "EXACT",
+    "EXCEPT",
+    "FIND",
+    "FIRSTNONBLANK",
+    "FIRSTNONBLANKVALUE",
+    "GENERATE",
+    "GEOMEAN",
+    "GEOMEANX",
+    "INTERSECT",
+    "ISEMPTY",
+    "ISNUMBER",
+    "ISTEXT",
+    "LASTNONBLANK",
+    "LASTNONBLANKVALUE",
+    "LEFT",
+    "LEN",
+    "LOWER",
+    "MEDIAN",
+    "MEDIANX",
+    "MID",
+    "PERCENTILE.EXC",
+    "PERCENTILE.INC",
+    "PERCENTILEX.EXC",
+    "PERCENTILEX.INC",
+    "PRODUCT",
+    "PRODUCTX",
+    "QUARTER",
+    "RELATED",
+    "RIGHT",
+    "SEARCH",
+    "SELECTCOLUMNS",
+    "STDEV.P",
+    "STDEV.S",
+    "STDEVX.P",
+    "STDEVX.S",
+    "SUBSTITUTE",
+    "SUMMARIZE",
+    "TREATAS",
+    "TRIM",
+    "UNION",
+    "UPPER",
+    "VALUE",
+    "VAR.P",
+    "VAR.S",
+    "VARX.P",
+    "VARX.S",
+    "WEEKDAY",
+    "WEEKNUM",
+];
+
+/// The statistics of a column that depend on how many rows have each value, blank where no row has one.
+pub(super) const STATISTICS: &[&str] = &[
+    "GEOMEAN",
+    "MEDIAN",
+    "PERCENTILE.EXC",
+    "PERCENTILE.INC",
+    "PRODUCT",
+    "STDEV.P",
+    "STDEV.S",
+    "VAR.P",
+    "VAR.S",
+];
+
+/// The functions that evaluate an argument after the first in the row context of the table the first gives.
+const OF_ROWS: &[&str] = &[
+    "ADDCOLUMNS",
+    "AVERAGEX",
+    "CONCATENATEX",
+    "COUNTX",
+    "FILTER",
+    "GENERATE",
+    "GEOMEANX",
+    "MAXX",
+    "MEDIANX",
+    "MINX",
+    "PERCENTILEX.EXC",
+    "PERCENTILEX.INC",
+    "PRODUCTX",
+    "RANKX",
+    "SELECTCOLUMNS",
+    "STDEVX.P",
+    "STDEVX.S",
+    "SUMMARIZE",
+    "SUMX",
+    "VARX.P",
+    "VARX.S",
+];
+
+/// The functions that compare whole rows, or list them: two rows the columns read do not tell apart are two rows of the table.
+const WHOLE_ROWS: &[&str] = &[
+    "CONCATENATEX",
+    "DISTINCT",
+    "EXCEPT",
+    "INTERSECT",
+    "RANKX",
+    "TOPN",
+    "UNION",
+    "VALUES",
+];
+
+/// The functions that compute a value from others, and those that move a period by whole ones.
+const MOVING: &[&str] = &[
+    "ABS",
+    "BLANK",
+    "COALESCE",
+    "CURRENCY",
+    "DATEADD",
+    "DIVIDE",
+    "IF",
+    "INT",
+    "ISBLANK",
+    "NEXTMONTH",
+    "NEXTQUARTER",
+    "NEXTYEAR",
+    "PARALLELPERIOD",
+    "PREVIOUSMONTH",
+    "PREVIOUSQUARTER",
+    "PREVIOUSYEAR",
+    "ROUND",
+    "SAMEPERIODLASTYEAR",
+];
+
+/// How far the measures of a visual are taken apart, each way after the one before it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Reading {
+    /// Into aggregates, and functions that do not see the rows of the DirectQuery table.
+    #[default]
+    Groups,
+    /// Functions that see them too: the groups stand for all the rows.
+    Rows,
+    /// The iterators over the table as well, whose expression the source does not compute.
+    Iterated,
+}
+
 /// The bare words some of [`FUNCTIONS`] take as arguments.
 const KEYWORDS: &[&str] = &["DAY", "MONTH", "QUARTER", "YEAR", "ASC", "DESC", "DENSE", "SKIP"];
 
@@ -173,6 +316,18 @@ pub(super) struct Composite<'m> {
     pub tables: Vec<&'m Table>,
     /// The tables whose rows, or their number, it may read: none may be the DirectQuery table.
     pub rows: Vec<&'m Table>,
+    /// The tables whose rows are only filters or combinations of columns: how many are alike is not seen.
+    pub sets: Vec<&'m Table>,
+    /// The tables of whose rows one is turned into filters (a measure in its row context), or compared whole: the
+    /// rows alike in the columns read would be one.
+    pub told_apart: Vec<&'m Table>,
+    /// Whether the rest of the measures only computes, removes filters, or moves those of the dates by a period: such a
+    /// value is that of another cell the visual may have.
+    pub moved: bool,
+    /// How far the measures are taken apart.
+    reading: Reading,
+    /// The columns the measures name themselves (`ADDCOLUMNS(…, "x", …)`).
+    named: Vec<String>,
     /// Whether every measure the visual names is blank where its leaves are and is made of them
     /// and constants only: it has no value outside the groups.
     pub strict: bool,
@@ -190,10 +345,13 @@ pub(super) fn read<'m>(
     named: &[(&'m str, &'m str)],
     formats: &[(&'m str, &'m str)],
     fact: Option<&'m Table>,
+    reading: Reading,
 ) -> Option<Composite<'m>> {
     let mut c = Composite {
         strict: true,
+        moved: true,
         fact,
+        reading,
         ..Composite::default()
     };
     for (name, expr) in named {
@@ -203,7 +361,7 @@ pub(super) fn read<'m>(
     for (name, expr) in formats {
         c.measure(model, name, expr, 0)?;
     }
-    c.strict &= c.columns.is_empty() && c.tables.is_empty() && c.rows.is_empty();
+    c.strict &= c.columns.is_empty() && c.tables.is_empty() && c.rows.is_empty() && c.sets.is_empty();
     Some(c)
 }
 
@@ -238,8 +396,12 @@ pub(super) fn fact<'m>(
 /// Where an expression stands: the variables in scope (lower-cased) and whether each is blank
 /// where the leaves are, the measure it belongs to and its text.
 #[derive(Clone)]
-struct At<'a> {
+struct At<'a, 'm> {
     vars: Vec<(String, bool)>,
+    /// The tables whose rows each variable that holds one has, by its name.
+    held: Vec<(String, Vec<&'m Table>)>,
+    /// The tables with a row context here.
+    rows: Vec<&'m Table>,
     measure: usize,
     text: &'a str,
     depth: usize,
@@ -326,6 +488,8 @@ impl<'m> Composite<'m> {
         }
         let at = At {
             vars: Vec::new(),
+            held: Vec::new(),
+            rows: Vec::new(),
             measure,
             text: expr,
             depth,
@@ -336,7 +500,7 @@ impl<'m> Composite<'m> {
     }
 
     /// Reads `e`; whether it is blank where the leaves are.
-    fn walk(&mut self, model: &'m SemanticModel, e: &Expr, at: &At<'_>) -> Option<bool> {
+    fn walk(&mut self, model: &'m SemanticModel, e: &Expr, at: &At<'_, 'm>) -> Option<bool> {
         if at.depth > MAX_DEPTH {
             return None;
         }
@@ -364,7 +528,9 @@ impl<'m> Composite<'m> {
             Expr::Var { bindings, body, .. } => {
                 for b in bindings {
                     let blank = self.walk(model, &b.value, &below)?;
+                    let of = rows_in(model, &b.value, &below);
                     below.vars.push((b.name.to_lowercase(), blank));
+                    below.held.push((b.name.to_lowercase(), of));
                 }
                 self.walk(model, body, &below)
             }
@@ -405,12 +571,19 @@ impl<'m> Composite<'m> {
                     .tables
                     .iter()
                     .flat_map(|t| t.measures.iter())
-                    .find(|m| m.name.eq_ignore_ascii_case(name))?;
+                    .find(|m| m.name.eq_ignore_ascii_case(name));
+                let Some(m) = m else {
+                    // a column a measure names itself
+                    let own = home.is_none() && self.named.iter().any(|n| n.eq_ignore_ascii_case(name));
+                    return own.then_some(false);
+                };
+                self.told_apart.extend(&at.rows);
                 self.measure(model, &m.name, &m.expression, below.depth)
             }
             Expr::Call { name, args, span, .. } => {
                 let text = at.text.get(span.start..span.end)?;
-                if let Some(simple) = leaf(text, e)
+                let iterated = self.reading == Reading::Iterated && iterator_of(e).is_some();
+                if let Some(simple) = leaf(text, e).filter(|_| !iterated)
                     && !simple.table.is_empty()
                     && self
                         .fact
@@ -419,6 +592,9 @@ impl<'m> Composite<'m> {
                 {
                     if self.leaves.len() >= MAX_LEAVES {
                         return None;
+                    }
+                    if simple.activates.is_some() {
+                        self.told_apart.extend(&at.rows);
                     }
                     self.leaves.push(Leaf {
                         measure: at.measure,
@@ -438,9 +614,9 @@ impl<'m> Composite<'m> {
         model: &'m SemanticModel,
         func: &str,
         args: &[Option<Expr>],
-        at: &At<'_>,
+        at: &At<'_, 'm>,
     ) -> Option<bool> {
-        if !FUNCTIONS.contains(&func) {
+        if !FUNCTIONS.contains(&func) && !(self.reading > Reading::Groups && MORE_FUNCTIONS.contains(&func)) {
             return None;
         }
         // `COUNTROWS()` counts the measure's own table, which its text does not name
@@ -448,12 +624,36 @@ impl<'m> Composite<'m> {
             return None;
         }
         let modifies = matches!(func, "CALCULATE" | "CALCULATETABLE");
+        self.moved &= modifies || MOVING.contains(&func);
         let mut blank: Vec<bool> = Vec::with_capacity(args.len());
+        let first = args.first().and_then(Option::as_ref);
+        let source = first.map(|e| rows_in(model, e, at)).unwrap_or_default();
+        if modifies {
+            self.told_apart.extend(&at.rows);
+        }
+        if WHOLE_ROWS.contains(&func) {
+            for a in args.iter().flatten() {
+                self.told_apart.extend(rows_in(model, a, at));
+            }
+        }
+        let mut inner = at.clone();
+        if OF_ROWS.contains(&func) {
+            inner.rows.extend(source);
+        }
         for (i, a) in args.iter().enumerate() {
             let Some(a) = a else {
                 blank.push(true);
                 continue;
             };
+            self.moved &= !modifies || i == 0 || matches!(a, Expr::Call { .. });
+            // a filter keeps the rows, however many are alike; so does a list of combinations
+            if self.reading > Reading::Groups && ((modifies && i > 0) || (func == "SUMMARIZE" && i == 0)) {
+                blank.push(self.walk_set(model, a, at)?);
+                continue;
+            }
+            if let ("ADDCOLUMNS" | "SELECTCOLUMNS" | "SUMMARIZE", Expr::Str { value, .. }) = (func, a) {
+                self.named.push(value.clone());
+            }
             if modifies
                 && i > 0
                 && let Expr::Call { name, args, .. } = a
@@ -463,10 +663,10 @@ impl<'m> Composite<'m> {
                 blank.push(false);
                 continue;
             }
-            blank.push(self.walk(model, a, at)?);
+            blank.push(self.walk(model, a, if i == 0 { at } else { &inner })?);
         }
         // how many rows of a dimension have each value
-        if matches!(func, "AVERAGE" | "COUNT" | "COUNTA" | "SUM") {
+        if matches!(func, "AVERAGE" | "COUNT" | "COUNTA" | "SUM") || STATISTICS.contains(&func) {
             for a in args.iter().flatten() {
                 if let Expr::Column { table: Some(t), .. } = a {
                     self.rows.push(model_table(model, t)?);
@@ -482,6 +682,40 @@ impl<'m> Composite<'m> {
             "COALESCE" => blank.iter().all(|b| *b),
             _ => false,
         })
+    }
+
+    /// Reads `e`, a table of which only the rows there are count ([`Composite::sets`]), or another argument.
+    fn walk_set(&mut self, model: &'m SemanticModel, e: &Expr, at: &At<'_, 'm>) -> Option<bool> {
+        match e {
+            Expr::Name { name, quoted, .. }
+                if *quoted || !at.vars.iter().any(|(n, _)| *n == name.to_lowercase()) =>
+            {
+                match model_table(model, name) {
+                    Some(t) => self.sets.push(t),
+                    None => return self.walk(model, e, at),
+                }
+                Some(false)
+            }
+            Expr::Call { name, args, .. } if REMOVERS.contains(&name.to_ascii_uppercase().as_str()) => {
+                self.removes(model, args)?;
+                Some(false)
+            }
+            Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("FILTER") => {
+                let [Some(of), Some(keeps)] = args.as_slice() else {
+                    return None;
+                };
+                let mut below = at.clone();
+                below.depth = at.depth.saturating_add(1);
+                if below.depth > MAX_DEPTH {
+                    return None;
+                }
+                self.walk_set(model, of, &below)?;
+                below.rows.extend(rows_in(model, of, at));
+                self.walk(model, keeps, &below)?;
+                Some(false)
+            }
+            _ => self.walk(model, e, at),
+        }
     }
 
     /// The columns and tables a filter modifier of `CALCULATE` names: `tables`, read by nothing.
@@ -507,6 +741,73 @@ impl<'m> Composite<'m> {
     }
 }
 
+/// The tables whose own rows the table expression `e` gives, all their columns with them.
+fn rows_in<'m>(model: &'m SemanticModel, e: &Expr, at: &At<'_, 'm>) -> Vec<&'m Table> {
+    match e {
+        Expr::Name { name, quoted, .. } => {
+            let lower = name.to_lowercase();
+            match at.held.iter().rev().find(|(n, _)| !quoted && *n == lower) {
+                Some((_, of)) => of.clone(),
+                None => model_table(model, name).into_iter().collect(),
+            }
+        }
+        Expr::Call { name, args, .. } => {
+            let of = |keep: usize| {
+                args.iter()
+                    .flatten()
+                    .take(keep)
+                    .flat_map(|a| rows_in(model, a, at))
+            };
+            match name.to_ascii_uppercase().as_str() {
+                "ADDCOLUMNS" | "ALL" | "ALLNOBLANKROW" | "ALLSELECTED" | "CALCULATETABLE" | "DISTINCT"
+                | "FILTER" | "SELECTCOLUMNS" | "VALUES" => of(1).collect(),
+                "CROSSJOIN" | "EXCEPT" | "GENERATE" | "IF" | "INTERSECT" | "SWITCH" | "TOPN" | "UNION" => {
+                    of(usize::MAX).collect()
+                }
+                _ => Vec::new(),
+            }
+        }
+        Expr::Var { body, bindings, .. } => {
+            let mut below = at.clone();
+            for b in bindings {
+                let of = rows_in(model, &b.value, &below);
+                below.held.push((b.name.to_lowercase(), of));
+            }
+            rows_in(model, body, &below)
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// `MEDIAN(t[c])`, `PERCENTILE.INC(t[c], 0.9)`: a statistic of a column of the DirectQuery table.
+fn statistic(e: &Expr) -> Option<Simple> {
+    let Expr::Call { name, args, .. } = e else {
+        return None;
+    };
+    let func = name.to_ascii_uppercase();
+    let (
+        Some(Expr::Column {
+            table: Some(table),
+            name,
+            variation: None,
+            ..
+        }),
+        rest,
+    ) = (args.first()?, args.get(1..)?)
+    else {
+        return None;
+    };
+    let constant = |a: &Option<Expr>| matches!(a, Some(Expr::Number { .. }));
+    (STATISTICS.contains(&func.as_str()) && rest.iter().all(constant)).then(|| Simple {
+        func,
+        table: table.clone(),
+        column: Some(name.clone()),
+        row: None,
+        bare: false,
+        activates: None,
+    })
+}
+
 /// The aggregate `e`, written `text`, is.
 fn leaf(text: &str, e: &Expr) -> Option<Simple> {
     const AGGREGATES: &[&str] = &[
@@ -522,6 +823,7 @@ fn leaf(text: &str, e: &Expr) -> Option<Simple> {
     simple(text)
         .filter(|s| AGGREGATES.contains(&s.func.as_str()))
         .or_else(|| iterator_of(e))
+        .or_else(|| statistic(e))
         .or_else(|| activated(text))
 }
 
@@ -554,7 +856,7 @@ mod tests {
     fn leaves_are_replaced_where_they_stand() {
         let model = model();
         let e = "/* SUM('It''s'[a]]b]) */ IF(\"SUM(\" = \"é\", [M \"1\"], sum ( 'It''s'[a]]b] ) - COUNTROWS('It''s'))";
-        let c = read(&model, &[("X", e)], &[], None).unwrap();
+        let c = read(&model, &[("X", e)], &[], None, Reading::Groups).unwrap();
         assert_eq!(c.leaves.len(), 3);
         let edits: Vec<(usize, String)> = (0..3).map(|i| (i, format!("L{i}"))).collect();
         let out = c.rewritten(&edits.iter().rev().collect::<Vec<_>>()).unwrap();
@@ -574,7 +876,7 @@ mod tests {
     #[test]
     fn measures_with_a_value_outside_the_groups_are_told_apart() {
         let model = model();
-        let strict = |e: &str| read(&model, &[("X", e)], &[], None).map(|c| c.strict);
+        let strict = |e: &str| read(&model, &[("X", e)], &[], None, Reading::Groups).map(|c| c.strict);
         let f = "SUM('It''s'[a]]b])";
         for (e, want) in [
             (f.to_string(), Some(true)),
@@ -588,12 +890,13 @@ mod tests {
             (format!("{f} = 0"), Some(false)),
             (format!("CALCULATE({f}, ALL(Dim))"), Some(false)),
             (format!("{f} * COUNTROWS(VALUES(Dim[c]))"), Some(false)),
-            (format!("{f} + MEDIAN('It''s'[a]]b])"), None),
+            (format!("{f} + MEDIAN('It''s'[a]]b])"), Some(true)),
+            (format!("{f} + MEDIANX('It''s', 'It''s'[a]]b] * 2)"), None),
             (format!("{f} + unknown"), None),
         ] {
             assert_eq!(strict(&e), want, "{e}");
         }
         // measures that reach themselves
-        assert!(read(&model, &[("X", "[X]")], &[], None).is_none());
+        assert!(read(&model, &[("X", "[X]")], &[], None, Reading::Groups).is_none());
     }
 }

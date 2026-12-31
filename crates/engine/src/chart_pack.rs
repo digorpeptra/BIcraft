@@ -22,9 +22,11 @@ use crate::visual_project::{BuiltinProject, Project};
 
 mod calendar;
 mod gauge;
-mod linearea;
+pub(crate) mod linearea;
+mod map;
 mod mekko;
 mod org;
+mod ring;
 mod sankey;
 mod scatter;
 mod venn;
@@ -130,6 +132,12 @@ pub const STYLE: Object = Object {
             kind: PropKind::Enum(crate::bvis::DIRECTION_ITEMS),
             key: "styleDirection",
         },
+        Prop {
+            name: "focus",
+            display: "Series in color (Bold)",
+            kind: PropKind::Text,
+            key: "styleFocus",
+        },
     ],
 };
 
@@ -205,13 +213,19 @@ pub const PLOT_AREA: Object = Object {
     ],
 };
 
-/// The legend's position and title rows, under the property names of Power BI's own charts.
-pub const LEGEND: [Prop; 3] = [
+/// The legend's position, alignment and title rows, under the property names of Power BI's own charts.
+pub const LEGEND: [Prop; 4] = [
     Prop {
         name: "position",
         display: "Position",
         kind: PropKind::Enum(crate::bvis::PLACE_ITEMS),
         key: "legendPosition",
+    },
+    Prop {
+        name: "align",
+        display: "Alignment",
+        kind: PropKind::Enum(crate::bvis::ALIGN_ITEMS),
+        key: "legendAlign",
     },
     Prop {
         name: "showTitle",
@@ -310,12 +324,20 @@ pub const VISUALS: &[Def] = &[
     crate::table_pack::card::DEF,
     crate::table_pack::slicer::DEF,
     crate::table_pack::matrix::DEF,
+    map::DEF,
+    ring::DEF,
 ];
 
 pub(crate) const KIT_TS: &str = include_str!("chart_pack/kit.ts");
 pub(crate) const BASE_TS: &str = include_str!("chart_pack/base.ts");
+/// The sine and the cosine of the gauge and the ring.
+const ARCS_TS: &str = include_str!("chart_pack/arcs.ts");
 /// One spelling for a value two columns share (the Sankey, the organization chart).
 const SPELLINGS_TS: &str = include_str!("chart_pack/spellings.ts");
+/// One series in colour, the others in grey, and notes on the curve (the Line / Area+).
+const STORY_TS: &str = include_str!("chart_pack/story.ts");
+/// Events over a curve (the Line / Area+).
+const EVENTS_TS: &str = include_str!("chart_pack/events.ts");
 /// Moves a drawing larger than its visual (the organization chart's tree).
 const PAN_TS: &str = include_str!("chart_pack/pan.ts");
 pub(crate) const LAYOUTS_TS: &str = include_str!("chart_pack/layouts.ts");
@@ -378,6 +400,7 @@ pub fn capabilities(d: &Def) -> Value {
         );
     }
     crate::visual_runtime::add_text_objects(&mut objects, d.text);
+    crate::identity::add_objects(&mut objects, d.kind);
     let mut caps = json!({
         "dataRoles": roles,
         "dataViewMappings": [{"conditions": [cond], "categorical": (d.categorical)()}],
@@ -412,6 +435,13 @@ pub fn sources(d: &Def) -> BTreeMap<String, String> {
     if matches!(d.kind, "org" | "sankey") {
         s.insert("src/spellings.ts".to_string(), SPELLINGS_TS.to_string());
     }
+    if d.kind == "linearea" {
+        s.insert("src/story.ts".to_string(), STORY_TS.to_string());
+        s.insert("src/events.ts".to_string(), EVENTS_TS.to_string());
+    }
+    if d.kind == "card" {
+        crate::table_pack::card::add_sources(&mut s);
+    }
     if d.kind == "org" {
         s.insert("src/pan.ts".to_string(), PAN_TS.to_string());
         crate::table_pack::add_scroll_sources(&mut s);
@@ -419,7 +449,13 @@ pub fn sources(d: &Def) -> BTreeMap<String, String> {
     if d.kind == "gauge" {
         crate::visual_runtime::add_scroll(&mut s);
     }
-    crate::visual_runtime::add_sources(&mut s);
+    if matches!(d.kind, "gauge" | "ring") {
+        s.insert("src/arcs.ts".to_string(), ARCS_TS.to_string());
+    }
+    if d.kind == "map" {
+        map::add_sources(&mut s);
+    }
+    crate::visual_runtime::add_sources(&mut s, d.kind);
     s
 }
 
@@ -481,10 +517,15 @@ pub fn layout_script() -> Result<String, String> {
     }
     files.insert("src/kit.ts".to_string(), KIT_TS.to_string());
     files.insert("src/layouts.ts".to_string(), LAYOUTS_TS.to_string());
+    files.insert("src/arcs.ts".to_string(), ARCS_TS.to_string());
+    files.insert("src/story.ts".to_string(), STORY_TS.to_string());
+    files.insert("src/events.ts".to_string(), EVENTS_TS.to_string());
+    crate::table_pack::card::add_sources(&mut files);
+    map::add_sources(&mut files);
     files.insert("src/spec.ts".to_string(), crate::spec_visual::SPEC_TS.to_string());
     crate::table_pack::add_scroll_sources(&mut files);
     crate::visual_runtime::add_scroll(&mut files);
-    crate::visual_runtime::add_sources(&mut files);
+    crate::visual_runtime::add_sources(&mut files, "");
     bicraft_tsbuild::bundle(&files, "src/layouts.ts").map(|o| o.js)
 }
 
@@ -770,6 +811,10 @@ pub fn pane_cards(d: &Def) -> Value {
 fn build_cards(d: &Def) -> Value {
     let internal = |object: &str, prop: &str| {
         object == crate::table_pack::matrix::LEVELS
+            // (what the tree's Direction row says)
+            || (d.kind == "org" && prop == "leftToRight")
+            // (the pane has a button for it)
+            || (d.kind == "map" && prop == map::FAIR)
             || d.objects.iter().any(|o| {
                 o.name == object
                     && o.props
@@ -805,6 +850,7 @@ pub(crate) fn cards_of_capabilities(
             .map_or_else(|| en.clone(), str::to_string);
         (en, f)
     };
+    let said = |object: &str, prop: &str| crate::identity::said(&caps, object, prop);
     let mut cards = Vec::new();
     for (object, o) in caps
         .get("objects")
@@ -830,6 +876,13 @@ pub(crate) fn cards_of_capabilities(
             }
             let (pen, pfr) = names(p);
             let mut row = json!({"name": name, "control": control, "en": pen, "fr": pfr});
+            if (object.as_str(), name.as_str()) == ("idBars", "round") {
+                row["control"] = json!("percent");
+            }
+            // another setting says the same: shown where the report sets this one
+            if said(object, name) {
+                row["said"] = json!(true);
+            }
             // a colour a measure may set, row by row (true) or for the whole visual (`whole`):
             // its "Bind to a measure" picker
             if crate::bvis::ROW_COLORS
@@ -1066,8 +1119,10 @@ mod tests {
             let read = bicraft_pbix::pbiviz::read_pbiviz(&bytes).unwrap();
             assert_eq!(read.guid, d.guid);
             // the layout's cells are the roles but the Tooltips well, which comes last and which
-            // the renderer reads from the data (G151)
-            let cells: Vec<&Role> = d.roles.iter().filter(|r| r.name != TOOLTIPS.name).collect();
+            // the renderer reads from the data (G151), and the card's previous value, which it reads
+            // beside the cells for the ranking (G1217)
+            let beside = |r: &Role| r.name == TOOLTIPS.name || (d.kind == "card" && r.name == "previous");
+            let cells: Vec<&Role> = d.roles.iter().filter(|r| !beside(r)).collect();
             if cells.len() < d.roles.len() {
                 assert_eq!(d.roles.last().map(|r| r.name), Some(TOOLTIPS.name), "{}", d.kind);
             }

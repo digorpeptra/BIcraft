@@ -30,7 +30,8 @@ pub enum Ink {
     Veil(usize),
     /// A ring instead of a dot: the start of a pair.
     Hollow,
-    /// The full mark behind its highlighted part: an outline.
+    /// The full mark behind its highlighted part: an outline; a path: the edge under a line, in the
+    /// page's colour.
     Empty,
     /// A line by series.
     Dash(usize),
@@ -38,6 +39,8 @@ pub enum Ink {
     Shape(usize),
     /// A value from 0 to 1 as the size of its mark in its cell.
     Size(f64),
+    /// A value from 0 to 1 as the height of its stripe, from its foot.
+    Rise(f64),
 }
 
 impl Ink {
@@ -53,6 +56,7 @@ impl Ink {
             Ink::Dash(n) => json!({"kind": "dash", "n": n}),
             Ink::Shape(n) => json!({"kind": "shape", "n": n}),
             Ink::Size(t) => json!({"kind": "size", "n": t}),
+            Ink::Rise(t) => json!({"kind": "rise", "n": t}),
         }
     }
 }
@@ -68,6 +72,8 @@ const DASHES: [&[f32]; 6] = [
 ];
 /// The least share of its cell a sized mark takes.
 const LEAST: f64 = 0.3;
+/// The least share of its height a stripe takes.
+const STRIPE: f64 = 0.12;
 /// Most lines of one hatching, and most dashes of one line.
 const MAX_LINES: usize = 2_000;
 /// Most dots of one hatching: a mark over a whole page keeps its dots.
@@ -163,8 +169,77 @@ fn lines_in(rings: &[Vec<Pt>], angle: f64, step: f64, seen: Option<[Pt; 4]>) -> 
 /// lines, crossed diagonals, dots, a grid; wider from the ninth on. `size` scales the whole of it.
 fn hatch(cv: &mut Canvas, rings: &[Vec<Pt>], n: usize, c: Rgb, alpha: f32, size: f64) {
     let step = size * if (n / 8) % 2 == 1 { 10.0 } else { 6.0 };
+    weave(cv, rings, n % 8, step, (1.5 * size, 1.4 * size), true, c, alpha);
+}
+
+/// Specks of the paper grain in a tile of 64 px (paint.ts `SPECKS`).
+const SPECKS: u32 = 44;
+
+/// The pattern `kind` every `step` pixels over the polygons `rings`, in lines and dots of these
+/// `sizes` (a width, a radius), the lines' ends `round` or cut at the edge: those of [`hatch`],
+/// bricks (8) and a paper's grain (9). High contrast and the identities (`crate::identity`) draw
+/// with it.
+#[allow(clippy::too_many_arguments)]
+fn weave(
+    cv: &mut Canvas,
+    rings: &[Vec<Pt>],
+    kind: usize,
+    step: f64,
+    (thick, dot): (f64, f64),
+    round: bool,
+    c: Rgb,
+    alpha: f32,
+) {
     let seen = Some(cv.corners());
-    let angles: &[f64] = match n % 8 {
+    if kind == 8 {
+        // the joints of a course stand half a brick from those of the next
+        let mut lines = lines_in(rings, 0.0, step, seen);
+        for (a, b) in lines_in(rings, 90.0, step, seen) {
+            let (x, from, to) = (a.0, a.1.min(b.1), a.1.max(b.1));
+            let odd = |n: f64| (n.rem_euclid(2.0) - 1.0).abs() < 0.5;
+            let mut y = (from / step).floor();
+            while y * step < to && lines.len() < MAX_DOTS {
+                if odd(y) == odd((x / step).round()) {
+                    lines.push(((x, from.max(y * step)), (x, to.min((y + 1.0) * step))));
+                }
+                y += 1.0;
+            }
+        }
+        if let Some(p) = segments(&lines) {
+            cv.stroke_plain(&p, c, alpha, thick as f32, None);
+        }
+        return;
+    }
+    if kind == 9 {
+        let all = || rings.iter().flatten();
+        let far = |f: fn(&Pt) -> f64| all().map(f).fold(0.0f64, f64::max).min(1e5);
+        let (w, h) = (far(|p| p.0), far(|p| p.1));
+        let mut b = PathBuilder::new();
+        let mut left = MAX_DOTS;
+        let mut ty = 0.0;
+        while ty < h {
+            let mut tx = 0.0;
+            while tx < w {
+                for i in 0..SPECKS {
+                    let (x, y) = (
+                        tx + f64::from((i * 37 + 11) % 64),
+                        ty + f64::from((i * i * 7 + i * 23 + 5) % 64),
+                    );
+                    if x < w && y < h && left > 0 {
+                        b.push_circle(x as f32, y as f32, 0.4 + (i % 4) as f32 * 0.12);
+                        left -= 1;
+                    }
+                }
+                tx += step;
+            }
+            ty += step;
+        }
+        if let Some(p) = b.finish() {
+            cv.fill_plain(&p, c, alpha);
+        }
+        return;
+    }
+    let angles: &[f64] = match kind {
         1 => &[-45.0],
         2 => &[45.0],
         3 => &[0.0],
@@ -175,16 +250,20 @@ fn hatch(cv: &mut Canvas, rings: &[Vec<Pt>], n: usize, c: Rgb, alpha: f32, size:
     };
     for a in angles {
         if let Some(p) = segments(&lines_in(rings, *a, step, seen)) {
-            cv.stroke_round(&p, c, alpha, 1.5 * size as f32, None);
+            if round {
+                cv.stroke_round(&p, c, alpha, thick as f32, None);
+            } else {
+                cv.stroke_plain(&p, c, alpha, thick as f32, None);
+            }
         }
     }
-    if n % 8 == 6 {
+    if kind == 6 {
         let mut b = PathBuilder::new();
         let mut left = MAX_DOTS;
         for (p, q) in lines_in(rings, 0.0, step, seen) {
             let mut x = (p.0 / step).ceil() * step;
             while x <= q.0 && left > 0 {
-                b.push_circle(x as f32, p.1 as f32, 1.4 * size as f32);
+                b.push_circle(x as f32, p.1 as f32, dot as f32);
                 x += step;
                 left -= 1;
             }
@@ -193,6 +272,17 @@ fn hatch(cv: &mut Canvas, rings: &[Vec<Pt>], n: usize, c: Rgb, alpha: f32, size:
             cv.fill_plain(&p, c, alpha);
         }
     }
+}
+
+/// Fills `p` with an identity's pattern at opacity `alpha`: its paper, then its ink.
+pub(crate) fn pattern(cv: &mut Canvas, p: &Path, t: &crate::identity::Pat, alpha: f32) {
+    if let Some(back) = Rgb::parse(&t.back) {
+        cv.fill_plain(p, back, alpha);
+    }
+    let Some(ink) = Rgb::parse(&t.ink) else { return };
+    let thick = t.step * if t.n == 8 { 0.16 } else { 0.32 };
+    let sizes = (thick, t.step * 0.22);
+    weave(cv, &rings_of(p), t.n, t.step, sizes, false, ink, alpha);
 }
 
 /// A closed path through `ring`.
@@ -378,9 +468,20 @@ pub(crate) fn draw(cv: &mut Canvas, p: &Prim, alpha: f32) -> bool {
             stroke,
             width,
             ink: Ink::Dash(n),
+            ..
         } => {
             let c = bright(Rgb::parse(stroke).unwrap_or(Rgb(0, 0, 0)));
             stroke_line(cv, &[(*x1, *y1), (*x2, *y2)], *n, c, *width, alpha);
+            return true;
+        }
+        // the edge under a line, in the page's colour
+        Prim::Path {
+            points,
+            width,
+            ink: Ink::Empty,
+            ..
+        } => {
+            stroke_line(cv, points, 0, PAGE, *width, alpha);
             return true;
         }
         _ => return false,
@@ -425,6 +526,15 @@ pub(crate) fn draw(cv: &mut Canvas, p: &Prim, alpha: f32) -> bool {
                 ]
             };
             // one ink: the size tells the value
+            if let Some(p) = closed(&ring) {
+                cv.fill_path(&p, Rgb(0, 0, 0), alpha);
+            }
+        }
+        Ink::Rise(v) => {
+            // the stripe from its foot, as high as its value
+            let t = STRIPE + (1.0 - STRIPE) * v.clamp(0.0, 1.0);
+            let foot = ring.iter().map(|q| q.1).fold(f64::NEG_INFINITY, f64::max);
+            let ring: Vec<Pt> = ring.iter().map(|q| (q.0, foot + (q.1 - foot) * t)).collect();
             if let Some(p) = closed(&ring) {
                 cv.fill_path(&p, Rgb(0, 0, 0), alpha);
             }

@@ -148,25 +148,25 @@ fn listed(most: Option<usize>) {
     super::super::query::LISTED_AT_ONCE.with(|l| l.set(most));
 }
 
-/// More groups than are listed at once, with all the memory there is: what the rows hold is taken by parts, but an answer of as many
-/// rows, or a crossing that no row holds, is refused as before.
+/// More groups than are listed at once, with all the memory there is: what the rows hold is taken by parts, or in one reading where
+/// it is made of sums alone; an answer of as many rows that are listed, or a crossing that no row holds, is refused as before.
 #[test]
 fn more_groups_than_are_listed_at_once_are_taken_by_ranges() {
     let mut s = star_with(40_000, true, true);
     cap(&mut s, None);
-    let of =
-        "SUMMARIZECOLUMNS(Ventes[ClientKey], Ventes[ProduitKey], \"CA\", [CA], \"q\", SUM(Ventes[Quantite]))";
-    let answered = [
-        format!("EVALUATE ROW(\"n\", COUNTROWS(FILTER({of}, [q] > 5)), \"a\", AVERAGEX({of}, [CA]))"),
-        format!(
-            "EVALUATE TOPN(20, {of}, [CA], DESC) ORDER BY [CA] DESC, Ventes[ClientKey], Ventes[ProduitKey]"
-        ),
-    ];
-    let refused = [
-        format!("EVALUATE {of}"),
-        "EVALUATE ROW(\"n\", COUNTROWS(SUMMARIZECOLUMNS(Produit[Produit], Calendrier[Date])))".to_string(),
-    ];
-    for q in &answered {
+    // (what only counts and adds up its rows lists no group first: answered whole, however many there are; a distinct count is not)
+    let summed = "\"CA\", [CA], \"q\", SUM(Ventes[Quantite])";
+    let listed_first = format!("{summed}, \"d\", DISTINCTCOUNT(Ventes[MagasinKey])");
+    let by = "ORDER BY [CA] DESC, Ventes[ClientKey], Ventes[ProduitKey]";
+    let all = |values: &str| format!("SUMMARIZECOLUMNS(Ventes[ClientKey], Ventes[ProduitKey], {values})");
+    let answered = |values: &str| {
+        let of = all(values);
+        [
+            format!("EVALUATE ROW(\"n\", COUNTROWS(FILTER({of}, [q] > 5)), \"a\", AVERAGEX({of}, [CA]))"),
+            format!("EVALUATE TOPN(20, {of}, [CA], DESC) {by}"),
+        ]
+    };
+    let mut alike = |q: &str, in_parts: bool| {
         let want = asked(&mut s, q).unwrap();
         for most in [5_000, 15_000] {
             s.execute("dax.clear_cache", &json!({})).unwrap();
@@ -174,10 +174,21 @@ fn more_groups_than_are_listed_at_once_are_taken_by_ranges() {
             let before = parts_made();
             let got = asked(&mut s, q).unwrap_or_else(|e| panic!("{most}: {q}: {e}"));
             assert!(same(&got["results"], &want["results"]), "{most}: {q}");
-            assert!(parts_made() > before, "{most}: {q}");
+            assert!(!in_parts || parts_made() > before, "{most}: {q}");
             listed(None);
         }
+    };
+    for q in &answered(&listed_first) {
+        alike(q, true);
     }
+    for q in &answered(summed) {
+        alike(q, false);
+    }
+    alike(&format!("EVALUATE {} {by}", all(summed)), false);
+    let refused = [
+        format!("EVALUATE {}", all(&listed_first)),
+        "EVALUATE ROW(\"n\", COUNTROWS(SUMMARIZECOLUMNS(Produit[Produit], Calendrier[Date])))".to_string(),
+    ];
     listed(Some(15_000));
     for q in &refused {
         let e = asked(&mut s, q).unwrap_err();

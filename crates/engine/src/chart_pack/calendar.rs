@@ -9,7 +9,7 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftCalendarHeatmap1E3B5D7F9A2C4E6B8D0F",
     name: "bicraftCalendarHeatmap",
     display_name: "BIcraft Calendar Heatmap",
-    version: "1.3.19.0",
+    version: "2.1.0.0",
     description: "A calendar heatmap: one cell per day, weeks as columns and weekdays as rows, coloured by the day's value (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {
@@ -70,12 +70,19 @@ pub(crate) const DEF: Def = Def {
                 super::LEGEND[0],
                 super::LEGEND[1],
                 super::LEGEND[2],
+                super::LEGEND[3],
             ],
         },
         Object {
             name: "range",
             display: "Dates",
             props: &[
+                Prop {
+                    name: "stripes",
+                    display: "One stripe per day",
+                    kind: PropKind::Bool,
+                    key: "stripes",
+                },
                 Prop {
                     name: "months",
                     display: "Only the months with data",

@@ -1059,7 +1059,7 @@ fn numbers_as_rows(ty: &str, values: &[CellValue]) -> Option<Rows> {
                 marks |= bicraft_vertipaq::text_marks(t.as_bytes());
             }
             let held = |row: usize| !matches!(values[row], CellValue::Null);
-            Rows::Texts(TextRows::of_pages(bytes, (ends, marks), (0, 4), values.len(), held).unwrap())
+            Rows::Texts(TextRows::of_pages(bytes.into(), (ends, marks), (0, 4), values.len(), held).unwrap())
         }
         _ => return None,
     })
@@ -4240,7 +4240,12 @@ fn parted(a: &Value, b: &Value, size: f64) -> (Value, Value) {
             let at = x.iter().zip(y).take_while(|(a, b)| close(a, b, size)).count();
             let from = |v: &[Value]| v.get(at..).unwrap_or_default().to_vec();
             match (x.get(at), y.get(at)) {
-                (Some(v @ Value::Object(_)), Some(w @ Value::Object(_))) => parted(v, w, size),
+                (Some(v @ Value::Object(_)), Some(w @ Value::Object(_))) => {
+                    // (which of them it is)
+                    let (p, q) = parted(v, w, size);
+                    let named = |p: Value| json!({"at": at, "name": v["name"], "parted": p});
+                    (named(p), named(q))
+                }
                 _ => (
                     json!({"from": at, "is": from(x)}),
                     json!({"from": at, "is": from(y)}),
@@ -6447,6 +6452,8 @@ fn groups_of_rows_and_their_sums_are_read_at_once() {
 
 #[path = "preview_eval_dq_same_tests.rs"]
 mod direct_query;
+#[path = "preview_eval_exported_tests.rs"]
+mod exported;
 #[path = "preview_eval_page_tests.rs"]
 mod page;
 #[path = "preview_eval_sequence_tests.rs"]

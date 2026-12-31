@@ -1,8 +1,9 @@
 // BIcraft Waterfall+ (docs/formats/chart-pack.md "Waterfall+"): a running total drawn step by
 // step, each step a bar floating from the total before it to the total after it, with subtotal
 // bars (after each group of the group role, after a row whose subtotal flag is set, or after
-// every N steps) and a final total; vertical or horizontal; steps coloured by sign, by category or
-// by a rule; connectors between bars; value and percent labels; a target drawn as a marker
+// every N steps) and a final total; upright, lying, or lying as an income statement (every name
+// whole, totals in a neutral colour, no scale), and by default lying only when the names would not
+// all stand whole under the bars; steps coloured by sign, by category or by a rule; connectors between bars; value and percent labels; a target drawn as a marker
 // across the final bar with the variance of the total from it. Several measures in the value
 // role become the steps themselves (each measure's total over the rows), or, broken down, a step
 // for each category of each measure with a subtotal after each measure. Drawn with BIcraft's
@@ -10,9 +11,9 @@
 // crates/render/src/chart_pack/waterfall.rs.
 "use strict";
 
-import { GRID_STYLES, Out, PAD, axisInk, cellLabel, cellNum, cellText, compact, dressed, est, fit, fmtAuto, fmtFixed, gridLine, highlighted, line, langOf, ownFormat, lookOfInput, optBool, optColor, optEnum, optNum, optNumOrNull, optionsOf, outlined, plotBack, Prim, r2, rect, rowsOf, shownOr, styledLine, text, textIn, unitText } from "./kit";
+import { GRID_STYLES, Out, PAD, axisInk, cellLabel, cellNum, cellText, compact, dressed, est, fit, fmtAuto, fmtFixed, gridLine, highlighted, legend, legendAside, legendFoot, legendPlace, legendRow, legendTitle, line, langOf, ownFormat, lookOfInput, optBool, optColor, optEnum, optNum, optNumOrNull, optionsOf, outlined, plotBack, Prim, r2, rect, rowsOf, shownOr, styledLine, text, textIn, unitText, linkInk, twoLines } from "./kit";
 import { TextOpts, domain, localNum, percentText, tickDecimals } from "./spec";
-import { Look, bar, color, dim, minimal, mix, part, pushCard, valueLabel } from "./runtime/style";
+import { Look, bar, color, dim, minimal, mix, part, pushCard, valueLabel, bold, ledBy, seen, targetWidth, textW } from "./runtime/style";
 import { inked } from "./runtime/contrast";
 import { bandNames, every, everyTick, meets, titled } from "./runtime/room";
 import { word } from "./runtime/strings";
@@ -24,6 +25,16 @@ import { Cut, MAX_ROWS, cut, nothing, unread } from "./runtime/cuts";
 export const MAX_STEPS = 200;
 /** The least width of a bar's place: past those it leaves room for, the steps are one, Other. */
 const LEAST = 2.5;
+/** The thickest bar of a statement, whose rows are lines of text. */
+const THICKEST = 34;
+/** How the bars stand (`auto`: upright while every name is whole under its bar). */
+const ORIENTATIONS = ["auto", "vertical", "horizontal", "statement"];
+/** The narrowest visual that lies down by itself, and the share of a lying one its names may take. */
+const NARROW = 160;
+const NAMES = 0.4;
+/** The narrowest lying one with two figures side by side, and the width names leave to the bars. */
+const ROOMY = 240;
+const BARS = 80;
 /** Most measures in the value role. */
 export const MAX_MEASURES = 8;
 /** Values beyond this size are not read (they would make the scale meaningless). */
@@ -262,13 +273,14 @@ function itemsOf(input: any, o: any, lang: string, most: number, cuts: Cut[]): I
 }
 
 /** The fill of an item (a step's colour by sign from a measure, row by row, when one is bound). */
-function fillOf(input: any, k: Look, o: any, it: Item): string {
-    const total = optColor(o, "totalFill", color(k, 0));
+function fillOf(input: any, k: Look, o: any, it: Item, statement: boolean): string {
+    // a statement keeps the colours for what goes up and down
+    const total = optColor(o, "totalFill", statement ? mix(k.label, k.surface, 0.42) : color(k, bold(k) ? 2 : 0));
     if (it.kind === "total") {
         return total;
     }
     if (it.kind === "sub") {
-        return optColor(o, "subtotalFill", mix(total, "#FFFFFF", 0.35));
+        return optColor(o, "subtotalFill", statement ? total : mix(total, "#FFFFFF", 0.35));
     }
     const by = o.colorBy;
     if (by === "category") {
@@ -283,7 +295,7 @@ function fillOf(input: any, k: Look, o: any, it: Item): string {
     if (fx !== null) {
         return fx;
     }
-    return it.value >= 0 ? optColor(o, "increaseFill", INCREASE) : optColor(o, "decreaseFill", DECREASE);
+    return it.value >= 0 ? optColor(o, "increaseFill", bold(k) ? color(k, 0) : seen(k, INCREASE)) : optColor(o, "decreaseFill", bold(k) ? color(k, 1) : seen(k, DECREASE));
 }
 
 /** Bar `p` of item `it`: a fall is hatched in high contrast, where a rise is plain (`lit`: its highlighted part tells). */
@@ -291,7 +303,6 @@ function fall(p: Prim, it: Item, lit: boolean): Prim {
     return it.kind === "step" && it.value < 0 && !lit ? inked(p, "hatch", 1) : p;
 }
 
-/** The label of an item for the label mode (`value`, `percent`, `both`, `none`). */
 /**
  * The Data labels card's background (`labelBackground`, `labelBackgroundColor`, white by
  * default, `labelBackgroundTransparency` in percent), when it is on: [colour, opacity].
@@ -322,23 +333,39 @@ function backLabel(p: Prim[], at: number, back: [string, number]): void {
     p.splice(at, 0, chip);
 }
 
-function labelOf(input: any, it: Item, mode: string, lang: string, t: TextOpts, maxAbs: number): string {
+/** What an item's label says: the value and the percentage, each where the label mode (`value`, `percent`, `both`, `none`) asks for it. */
+interface Said {
+    value: string;
+    share: string;
+}
+
+/** Both on one line. */
+function lineOf(s: Said): string {
+    return s.value === "" || s.share === "" ? s.value + s.share : s.value + " (" + s.share + ")";
+}
+
+function labelOf(input: any, it: Item, mode: string, lang: string, t: TextOpts, maxAbs: number): Said {
     if (mode === "none") {
-        return "";
+        return { value: "", share: "" };
     }
     const own = ownFormat(input, FIRST_MEASURE + it.measure, it.row);
     const f = own !== null ? own : formatAt(input, FIRST_MEASURE + it.measure);
     // the Data labels card's display units and decimals, when set, over the field's format
     const num = unitText(t, it.value, maxAbs, lang, fmtNum(it.value, f, lang));
-    const v = it.kind === "step" ? signed(it.value, num) : num;
-    const p = it.kind === "step" && it.start !== 0 ? pctText(it.value / Math.abs(it.start), lang) : "";
-    if (mode === "percent") {
-        return p !== "" ? p : v;
-    }
-    if (mode === "both" && p !== "") {
-        return v + " (" + p + ")";
-    }
-    return v;
+    const value = it.kind === "step" ? signed(it.value, num) : num;
+    const share = mode !== "value" && it.kind === "step" && it.start !== 0 ? pctText(it.value / Math.abs(it.start), lang) : "";
+    return { value: mode === "percent" && share !== "" ? "" : value, share };
+}
+
+/** Whether the names stand whole under upright bars `slot` wide, and the labels of two figures over them. */
+function stands(items: Item[], said: Said[], t: TextOpts, named: boolean, slot: number, w: number, size: number): boolean {
+    const nameAt = bandNames(items.map((it) => it.label), t.set.size, slot, w);
+    return items.every((it, i) => {
+        const n = named && it.label !== "" ? nameAt(i, w - PAD - slot * (items.length - i - 0.5), it.label) : null;
+        const whole = !named || it.label === "" || (n !== null && n.s === it.label);
+        const s = said[i];
+        return whole && (s.value === "" || s.share === "" || est(lineOf(s), size) <= slot + 6);
+    });
 }
 
 /** The hit of item `i` on primitive `prim`. */
@@ -350,17 +377,48 @@ function hitOf(it: Item, i: number, prim: number): any {
     return hit;
 }
 
+/** The legend's items where a colour tells a rise from a fall (not one by category or by rule, nor set by a measure row by row): the kinds of bar there are, their colours and what tells them apart in high contrast (0: plain, 1: a fall's hatching). */
+function legendItems(input: any, k: Look, o: any, items: Item[], lang: string, statement: boolean): { names: string[]; colors: string[]; inks: number[] } {
+    const out: { names: string[]; colors: string[]; inks: number[] } = { names: [], colors: [], inks: [] };
+    const fills = input && input.fills && typeof input.fills === "object" ? Object.keys(input.fills).filter((f) => f.indexOf("colors.") === 0) : [];
+    if (o.colorBy === "category" || o.colorBy === "rule" || fills.length > 0) {
+        return out;
+    }
+    const totals = items.filter((i) => i.kind !== "step");
+    const kinds: [string, number, Item | undefined][] = [
+        [word(lang, "Increase"), 0, items.filter((i) => i.kind === "step" && i.value >= 0)[0]],
+        [word(lang, "Decrease"), 1, items.filter((i) => i.kind === "step" && i.value < 0)[0]],
+        [word(lang, "Total"), 0, totals[totals.length - 1]],
+    ];
+    for (const [name, ink, item] of kinds) {
+        if (item) {
+            out.names.push(name);
+            out.colors.push(fillOf(input, k, o, item, statement));
+            out.inks.push(ink);
+        }
+    }
+    return out;
+}
+
 /** Lays out `{rows: [[category, group, subtotal, target, value…]], names, categoryName, formats, options}` in a `w`×`h` visual. */
 export function layoutWaterfall(input: any, w: number, h: number): Out {
     const o = optionsOf(input);
-    const k = lookOfInput(input);
+    let k = lookOfInput(input);
     const lang = langOf(input);
     const cuts: Cut[] = [];
     const out: Out = { prims: [], hits: [], cuts };
-    // as many bars as the plot has the room to tell apart
-    const horizontal = o.orientation === "horizontal";
-    const most = Math.min(Math.floor(Math.max((horizontal ? h - 48 : w - 60) / LEAST, 8)), MAX_STEPS);
+    const tl = textIn(input, "labels", optNum(o, "fontSize", 8, 20, k.value), k.label);
+    const tx = textIn(input, "x", k.tick, k.text);
+    const size = tl.set.size;
+    const orientation = optEnum(o, "orientation", ORIENTATIONS, "auto");
+    const statement = orientation === "statement";
+    let horizontal = statement || orientation === "horizontal";
+    // as many bars as the plot has the room to tell apart, a statement's rows as many as it has
+    // the room to name
+    const row = Math.max(tx.set.size, size) + 4;
+    const most = Math.min(Math.floor(Math.max((horizontal ? h - 48 : w - 60) / (statement ? row : LEAST), statement ? 3 : 8)), MAX_STEPS);
     const items = itemsOf(input, o, lang, most, cuts);
+    k = ledBy(k, o.colorBy === "category" ? items.filter((i) => i.kind === "step").map((i) => i.label) : ["Increase", "Decrease", "Total"].map((s) => word(lang, s)));
     if (items.length === 0) {
         nothing(cuts, false);
         return out;
@@ -376,18 +434,16 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
         }
     }
     const p = out.prims;
-    const tl = textIn(input, "labels", optNum(o, "fontSize", 8, 20, k.value), k.label);
-    const tx = textIn(input, "x", k.tick, k.text);
     const ty = textIn(input, "y", k.tick, k.text);
     const showX = shownOr(tx, true);
-    const showY = shownOr(ty, true);
+    // (a statement's figures stand beside its bars: it has a scale when one is asked for)
+    const showY = shownOr(ty, !statement);
     // the axis titles, drawn when their card's Title switch is on: the category field's name and
     // the measures' names
     const txt = textIn(input, "xTitle", k.tick, k.text);
     const tyt = textIn(input, "yTitle", k.tick, k.text);
     const catTitle = shownOr(txt, false) && titled(h) ? titleText(input ? input.categoryName : undefined) : "";
     const valTitle = shownOr(tyt, false) && titled(h) ? measureTitle(input) : "";
-    const size = tl.set.size;
     const modeSet = o.labelMode === "percent" || o.labelMode === "both" || o.labelMode === "none" ? o.labelMode : "value";
     // the Data labels switch: off draws none, on draws the values when the mode is none
     const mode = !shownOr(tl, modeSet !== "none") ? "none" : modeSet === "none" ? "value" : modeSet;
@@ -409,6 +465,11 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
     const maxAbs = Math.max(Math.abs(dom.lo), Math.abs(dom.hi));
     const ticks = dom.ticks.map((t) => unitText(ty, t, maxAbs, lang, tickText(t, dec, lang)));
     const labels = items.map((it) => labelOf(input, it, mode, lang, tl, maxAbs));
+    const n = items.length;
+    let gutter = 0;
+    for (const t of showY ? ticks : []) {
+        gutter = Math.max(gutter, est(t, ty.set.size));
+    }
     pushCard(p, k, w, h);
     const last = items[items.length - 1];
     const fin = last.end;
@@ -423,13 +484,37 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
         }
         header = word(lang, "vs target: {0}", header);
     }
-    let top = PAD + (header !== "" ? k.name + 8 : 0);
+    // the legend: what a rise, a fall and a total are coloured in (a statement tells it by its signs,
+    // its names and its greys, and keeps the room for its rows)
+    const tg = textIn(input, "legend", k.name, k.label);
+    const place = legendPlace(input, "Top", w, h);
+    const { names, colors, inks } = legendItems(input, k, o, items, lang, statement);
+    const lgTitle = legendTitle(input, 0);
+    const listed = names.length > 0 && place !== "" && shownOr(tg, !statement);
+    const side = listed ? legendAside(out, k, place, lgTitle, names, colors, w, h, tg, "hatch", 0, "bar", inks) : 0;
+    w -= side;
+    const rowH = listed && side === 0 ? legendRow(k, tg) : 0;
+    const below = place === "Bottom";
+    if (rowH > 0) {
+        legend(out, input, k, lgTitle, names, colors, PAD, below ? legendFoot(k, tg, h) : PAD + 4, w - PAD, tg, "hatch", 0, "bar", inks);
+    }
+    h -= below ? rowH : 0;
+    const head = PAD + (below ? 0 : rowH);
+    let top = head + (header !== "" ? k.name + 8 : 0);
     if (header !== "") {
         const s = fit(header, k.name, w - 2 * PAD);
         if (s !== "") {
             out.hits.push({ row: -1, prim: p.length, kind: "variance", value: fin - target, total: fin, target });
-            p.push(text(w - PAD, PAD + k.name / 2 + 1, s, k.name, optColor(o, "varianceColor", k.label), "end"));
+            p.push(text(w - PAD, head + k.name / 2 + 1, s, k.name, optColor(o, "varianceColor", k.label), "end"));
         }
+    }
+    // left to itself it lies down when a name would be cut or left out under its bar, if each has
+    // a row of its own then
+    if (orientation === "auto") {
+        const slot = (w - 2 * PAD - gutter - 6) / n;
+        // (the room the drawing itself takes, its axis titles included)
+        const rows = h - PAD - top - 8 - ty.set.size - (catTitle !== "" ? 16 : 0) - (valTitle !== "" ? 14 : 0);
+        horizontal = w >= NARROW && rows / n >= row - 2 && !stands(items, labels, tx, showX, slot, w, size);
     }
     // the title of the axis along the side (the value axis upright, the categories lying) on a
     // row of its own above the plot, the other one's centred under the axis's labels
@@ -452,27 +537,27 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
             p.push(dressed(text((x0 + x1) / 2, h - PAD - downRow / 2, s, downT.set.size, k.text, "middle"), downT));
         }
     };
-    const n = items.length;
-    const lw = (s: string) => est(s, size) + (k.pills ? 10 : 0);
+    const pills = k.pills ? 10 : 0;
+    const lw = (s: string) => est(s, size) + pills;
     const targetFill = optColor(o, "targetFill", k.label);
-    const targetW = optNum(o, "targetWidth", 1, 10, minimal(k) ? 2 : 3);
+    const targetW = optNum(o, "targetWidth", 1, 10, targetWidth(k));
     const targetStyle = optEnum(o, "targetStyle", GRID_STYLES, "solid");
-    const connector = optColor(o, "connectorColor", k.axis);
+    const connector = optColor(o, "connectorColor", linkInk(k));
     const axis = axisInk(o, k);
     // a bar's share of its slot (`barWidth`, in percent)
     const barShare = optNum(o, "barWidth", 10, 100, minimal(k) ? 60 : 68) / 100;
     if (!horizontal) {
-        let gutter = 0;
-        for (const t of showY ? ticks : []) {
-            gutter = Math.max(gutter, est(t, ty.set.size));
-        }
         const x0 = PAD + gutter + 6;
         const x1 = w - PAD;
         const y1 = h - PAD - (showX ? tx.set.size : 0) - 6 - downRow;
         // in a low place the bars come before their labels
         const room = mode !== "none" && y1 - top - size - 8 >= 24;
-        const y0 = top + (room ? size + 8 : 4);
         const pw = x1 - x0;
+        // a value and its percentage too wide for a bar's place on one line take two
+        const slot = pw / n;
+        const stacked = (s: Said) => s.share !== "" && s.value !== "" && lw(lineOf(s)) > slot + 6 && y1 - top - 2 * size >= 48;
+        const more = labels.some(stacked) ? size + 1 + pills * 0.6 : 0;
+        const y0 = top + (room ? size + 8 + more : 4);
         const ph = y1 - y0;
         if (!(pw >= 20 && ph >= 20)) {
             return out;
@@ -488,14 +573,13 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
                 p.push(dressed(text(x0 - 4, y, ticks[i], ty.set.size, k.text, "end"), ty));
             }
         }
-        const slot = pw / n;
         const bw = slot * barShare;
         // a value too wide for its slot is written short (`9.9bn`) when its format only groups
         for (let i = 0; i < n && mode === "value"; i++) {
             const it = items[i];
-            if (lw(labels[i]) > slot && /^[#,0.]*$/.test(formatAt(input, FIRST_MEASURE + it.measure))) {
+            if (lw(lineOf(labels[i])) > slot && /^[#,0.]*$/.test(formatAt(input, FIRST_MEASURE + it.measure))) {
                 const short = compact(it.value, null, lang);
-                labels[i] = it.kind === "step" ? signed(it.value, short) : short;
+                labels[i].value = it.kind === "step" ? signed(it.value, short) : short;
             }
         }
         const nameAt = bandNames(items.map((it) => it.label), tx.set.size, slot, w);
@@ -508,8 +592,9 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
             const b = yOf(it.end);
             const y = Math.min(a, b);
             const bh = Math.max(Math.abs(a - b), 1);
-            const fill = fillOf(input, k, o, it);
-            const sq = it.kind === "step" ? "" : it.value >= 0 ? "b" : "t";
+            const fill = fillOf(input, k, o, it, statement);
+            // its free end rounded: the top of a rise, the foot of a fall
+            const sq = it.value >= 0 ? "b" : "t";
             const hit = hitOf(it, i, p.length);
             out.hits.push(hit);
             const mark = outlined(bar(k, cx - bw / 2, y, bw, bh, fill, sq), o, k);
@@ -518,26 +603,34 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
             if (hv !== null) {
                 const c = yOf(it.start + hv);
                 out.hits.push(Object.assign({}, hit, { prim: p.length }));
-                p.push(fall(outlined(bar(k, cx - bw / 2, Math.min(a, c), bw, Math.max(Math.abs(a - c), 1), fill, ""), o, k), it, false));
+                p.push(fall(outlined(bar(k, cx - bw / 2, Math.min(a, c), bw, Math.max(Math.abs(a - c), 1), fill, sq), o, k), it, false));
             }
             if (connectors && i + 1 < n) {
                 const ly = yOf(it.end);
                 p.push(line(cx + bw / 2, ly, cx + slot - bw / 2, ly, connector, 1));
             }
             const s = labels[i];
-            const half = lw(s) / 2;
+            // the lines of the label, the nearest to its bar first
+            const two = stacked(s);
+            const lines = !two ? [lineOf(s)] : it.value >= 0 ? [s.share, s.value] : [s.value, s.share];
+            const wide = lines.reduce((a, l) => Math.max(a, lw(l)), 0);
+            const high = two ? more : 0;
+            const half = wide / 2;
             // a fall's label is under its bar, over it when it would reach the names
-            const up = it.value >= 0 || y + bh + 7 + size / 2 > y1 + 4;
-            const ly = up ? y - 7 : y + bh + 7;
-            const place = [cx - half - 1, ly - size / 2, cx + half + 1, ly + size / 2];
+            const up = it.value >= 0 || y + bh + 7 + high + size / 2 > y1 + 4;
+            const ly = up ? y - 7 - high : y + bh + 7;
+            const place = [cx - half - 1, ly - size / 2, cx + half + 1, ly + high + size / 2];
             const clear = place[0] >= -1 && place[2] <= w + 1 && !placed.some((b) => meets(b, place));
-            if (room && s !== "" && lw(s) <= slot + 6 && clear) {
+            if (room && wide > pills && wide <= slot + 6 && clear) {
                 placed.push(place);
-                const at = up ? valueLabel(p, k, cx, y, s, "n", 7, size) : valueLabel(p, k, cx, y + bh, s, "s", 7, size);
-                p[at] = dressed(p[at], tl);
-                if (back !== null) {
-                    backLabel(p, at, back);
-                }
+                lines.forEach((l, j) => {
+                    const by = 7 + j * high;
+                    const at = up ? valueLabel(p, k, cx, y, l, "n", by, size) : valueLabel(p, k, cx, y + bh, l, "s", by, size);
+                    p[at] = dressed(p[at], tl);
+                    if (back !== null) {
+                        backLabel(p, at, back);
+                    }
+                });
             }
             const name = nameAt(i, cx, it.label);
             if (showX && name !== null) {
@@ -553,19 +646,26 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
         p.push(line(x0, zy, x1, zy, axis, 1));
         return out;
     }
-    // horizontal: the steps top to bottom, the values along x
-    let gutter = 0;
+    // lying: the steps top to bottom, the values along x; the names have two fifths of the width,
+    // on two lines when they need more
+    gutter = 0;
     for (const it of showX ? items : []) {
         gutter = Math.max(gutter, est(it.label, tx.set.size));
     }
-    gutter = Math.min(gutter, w * 0.3);
+    // a statement has its percentages in a column of their own
+    const columned = statement && w >= ROOMY && labels.some((s) => s.share !== "" && s.value !== "");
+    const beside = (s: Said) => (columned ? s.value : lineOf(s));
+    const shares = columned ? labels.reduce((a, s) => Math.max(a, est(s.share, size)), 0) + 10 : 0;
     let right = 0;
     for (const s of labels) {
-        right = Math.max(right, lw(s));
+        right = Math.max(right, lw(beside(s)));
     }
-    right = Math.min(right, w * 0.25);
+    right = Math.min(right, w * (mode === "both" && w >= ROOMY ? 0.36 : 0.25));
+    // the names give way to the bars, down to three tenths of the width
+    gutter = Math.min(gutter, Math.max(Math.min(w - 2 * PAD - 12 - shares - right - BARS, w * NAMES), w * 0.3));
+    const edge = w - (columned ? PAD + shares : 2);
     const x0 = PAD + gutter + 6;
-    const x1 = w - PAD - (right > 0 ? right + 6 : 0);
+    const x1 = w - PAD - shares - (right > 0 ? right + 6 : 0);
     const y0 = top + 2;
     const y1 = h - PAD - (showY ? ty.set.size : 0) - 6 - downRow;
     const pw = x1 - x0;
@@ -580,7 +680,9 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
     const apart = every(ticks.length, (dom.step / span) * pw, widest + 6);
     for (let i = 0; i < dom.ticks.length; i++) {
         const x = xOf(dom.ticks[i]);
-        gridLine(p, o, k, x, y0, x, y1);
+        if (!statement || optBool(o, "gridShow", false)) {
+            gridLine(p, o, k, x, y0, x, y1);
+        }
         const t = ticks[i];
         const half = est(t, ty.set.size) / 2;
         if (showY && i % apart === 0) {
@@ -588,7 +690,7 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
         }
     }
     const slot = ph / n;
-    const bh = slot * barShare;
+    const bh = Math.min(slot * barShare, statement ? THICKEST : Infinity);
     for (let i = 0; i < n; i++) {
         const it = items[i];
         const cy = y0 + slot * (i + 0.5);
@@ -596,8 +698,8 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
         const b = xOf(it.end);
         const x = Math.min(a, b);
         const bw = Math.max(Math.abs(a - b), 1);
-        const fill = fillOf(input, k, o, it);
-        const sq = it.kind === "step" ? "" : it.value >= 0 ? "l" : "r";
+        const fill = fillOf(input, k, o, it, statement);
+        const sq = it.value >= 0 ? "l" : "r";
         const hit = hitOf(it, i, p.length);
         out.hits.push(hit);
         const mark = outlined(bar(k, x, cy - bh / 2, bw, bh, fill, sq), o, k);
@@ -606,7 +708,7 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
         if (hv !== null) {
             const c = xOf(it.start + hv);
             out.hits.push(Object.assign({}, hit, { prim: p.length }));
-            p.push(fall(outlined(bar(k, Math.min(a, c), cy - bh / 2, Math.max(Math.abs(a - c), 1), bh, fill, ""), o, k), it, false));
+            p.push(fall(outlined(bar(k, Math.min(a, c), cy - bh / 2, Math.max(Math.abs(a - c), 1), bh, fill, sq), o, k), it, false));
         }
         if (connectors && i + 1 < n) {
             const lx = xOf(it.end);
@@ -614,33 +716,39 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
         }
         const s = labels[i];
         // a rise's label after its bar's end; a fall's before its bar, inside the plot so it
-        // keeps clear of the category names, else after the bar's other end
-        const room = (from: number) => from + 4 + lw(s) <= w - 2;
-        if (s !== "" && slot >= size + 2) {
-            let at = -1;
-            if (it.value >= 0 && room(x + bw)) {
-                at = valueLabel(p, k, x + bw, cy, s, "e", 4, size);
-            } else if (it.value < 0 && x - 4 - lw(s) >= x0 + 2) {
-                at = valueLabel(p, k, x, cy, s, "w", 4, size);
-            } else if (it.value < 0 && room(x + bw)) {
-                at = valueLabel(p, k, x + bw, cy, s, "e", 4, size);
-            }
+        // keeps clear of the category names, else after the bar's other end; a statement's all
+        // after their bars. Without room for both figures, the value alone
+        const after = (l: string) => x + bw + 4 + lw(l) <= edge;
+        const before = (l: string) => !statement && it.value < 0 && x - 4 - lw(l) >= x0 + 2;
+        const both = beside(s);
+        const l = s.value === "" || after(both) || before(both) ? both : s.value;
+        if (l !== "" && slot >= size + 2) {
+            const at = before(l) ? valueLabel(p, k, x, cy, l, "w", 4, size) : after(l) ? valueLabel(p, k, x + bw, cy, l, "e", 4, size) : -1;
             if (at >= 0) {
                 p[at] = dressed(p[at], tl);
                 if (back !== null) {
                     backLabel(p, at, back);
                 }
             }
+            if (columned && s.share !== "") {
+                p.push(dressed(text(w - PAD, cy, s.share, size, k.text, "end"), tl));
+            }
         }
-        const name = showX ? fit(it.label, tx.set.size, gutter + 2) : "";
-        if (name !== "" && slot >= tx.set.size) {
-            p.push(dressed(text(x0 - 6, cy, name, tx.set.size, k.text, "end"), tx));
-        }
+        const names = showX && slot >= tx.set.size ? twoLines(it.label, tx.set.size, gutter + 2, slot) : [];
+        // a statement's totals stand out by their names too
+        const strong = statement && it.kind !== "step";
+        names.forEach((name, j) => {
+            const ny = cy + (j - (names.length - 1) / 2) * (tx.set.size + 1);
+            p.push(dressed(textW(x0 - 6, ny, name, tx.set.size, strong ? k.label : k.text, "end", 0, strong ? 600 : 400), tx));
+        });
         if (hasTarget && i === n - 1) {
             const tx = xOf(target);
             out.hits.push({ row: -1, prim: p.length, kind: "target", value: target, total: fin });
             styledLine(p, [tx, cy - bh / 2 - 4], [tx, cy + bh / 2 + 4], targetFill, targetW, targetStyle);
         }
+    }
+    if (statement && !showY) {
+        return out;
     }
     const zx = xOf(0);
     p.push(line(zx, y0, zx, y1, axis, 1));

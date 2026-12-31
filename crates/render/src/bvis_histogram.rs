@@ -6,6 +6,7 @@ use super::{
     Data, Opts, PAD, Unit, Units, axis_domain, density, gutter_extra, lang_in, names_of, path, plot_back,
     row_extra, scale, text_at, x_axis, y_grid, y_labels,
 };
+use crate::inks::Ink;
 use crate::look::mix;
 use crate::spec::{Prim, domain, dressed, est, fmt_auto, local_num, unit_text};
 
@@ -110,6 +111,17 @@ fn height_name(d: &Data, dens: bool, cumulative: bool, lang: &str) -> String {
     crate::visual_words::word(lang, key).to_string()
 }
 
+/// The curve's colour: darker than the bars, on a dark page much lighter.
+fn curve_ink(k: &crate::look::Look, fill: &str) -> String {
+    if k.earlier {
+        mix(fill, "#000000", 0.35)
+    } else if k.night {
+        mix(fill, "#FFFFFF", 0.75)
+    } else {
+        mix(fill, "#000000", if k.minimal() { 0.35 } else { 0.5 })
+    }
+}
+
 /// Lays the histogram out; `u` gets one unit per bin (stats: from, to, count, cumulative and,
 /// with `bins.density`, the bar's density or cumulative share).
 pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>, u: &mut Units) {
@@ -117,12 +129,12 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let size = o.num("bins", "size", 0.0, 0.0, 1e15);
     let k = o.look();
     let fill = o.color("colors", "fill", &k.color(0));
-    let curve_c = o.color("colors", "curve", &mix(&fill, "#000000", 0.35));
+    let curve_c = o.color("colors", "curve", &curve_ink(&k, &fill));
     let ln = o.lines(&k);
     let lang = lang_in(d);
-    let tl = text_at(o.0, "labels", k.value, k.label);
-    let tx = text_at(o.0, "x", k.tick, k.text);
-    let ty = text_at(o.0, "y", k.tick, k.text);
+    let tl = text_at(o.0, "labels", k.value, &k.label);
+    let tx = text_at(o.0, "x", k.tick, &k.text);
+    let ty = text_at(o.0, "y", k.tick, &k.text);
     let labels = tl.shown(o.flag("labels", "show", false));
     let cumulative = o.flag("bins", "cumulative", false);
     let dens = o.flag("bins", "density", false);
@@ -172,7 +184,11 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     } else {
         Vec::new()
     };
-    let xd = domain(&[], false, Some(b.start), Some(end), 5.0);
+    // a wide axis has more marks, so that the bins' bounds are read
+    let marks = ((w - 2.0 * PAD - 36.0) / 40.0)
+        .floor()
+        .clamp(5.0, k.since(10.0, 5.0));
+    let xd = domain(&[], false, Some(b.start), Some(end), marks);
     let ys: Vec<f64> = heights.iter().chain(&curve).copied().collect();
     let ax = o.axis(true);
     let yd = axis_domain(&ax, &ys, true);
@@ -269,7 +285,17 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
                 (scale(&xd, left, right, x), scale(&yd, bottom, top, *y))
             })
             .collect();
-        let width = if k.minimal() { 1.5 } else { 2.0 };
+        let width = if k.minimal() {
+            1.5
+        } else if k.staged() {
+            4.0
+        } else {
+            2.0
+        };
+        // over the bars and the page alike: an edge of the page's colour parts it from both
+        if !k.earlier && (!k.minimal() || k.night) {
+            out.push(path(&pts, &k.surface, width + 2.5).inked(Ink::Empty));
+        }
         out.push(path(&pts, &curve_c, width));
     }
     y_labels(out, &k, &yd, left - 4.0, top, bottom, &ty, lang, "");

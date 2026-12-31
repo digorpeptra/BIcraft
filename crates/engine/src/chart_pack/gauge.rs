@@ -29,7 +29,7 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftGaugeKpi9E1A3C5B7D2F4E6A8C0B1D3F",
     name: "bicraftGaugeKpi",
     display_name: "BIcraft Gauge / KPI+",
-    version: "1.0.22.0",
+    version: "2.1.0.0",
     description: "A gauge or KPI: one value against free colour bands, a target and up to three thresholds, as a radial arc, a linear bullet or a KPI card with its variance and a trend sparkline, one per category as small multiples (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {
@@ -72,6 +72,7 @@ pub(crate) const DEF: Def = Def {
                         ("arc", "Radial arc"),
                         ("bullet", "Linear bullet"),
                         ("kpi", "KPI card"),
+                        ("zone", "Trend over its usual range"),
                     ]),
                     key: "gaugeStyle",
                 },
@@ -123,6 +124,8 @@ pub(crate) const DEF: Def = Def {
                 numeric("threshold1", "First threshold"),
                 numeric("threshold2", "Second threshold"),
                 numeric("threshold3", "Third threshold"),
+                numeric("zoneLow", "Usual range from"),
+                numeric("zoneHigh", "Usual range to"),
             ],
         },
         Object {
@@ -148,6 +151,7 @@ pub(crate) const DEF: Def = Def {
                 fill("good", "Better than the reference", "goodColor"),
                 fill("bad", "Worse than the reference", "badColor"),
                 fill("trend", "Trend line color", "trendColor"),
+                fill("zone", "Usual range color", "zoneColor"),
                 super::AXIS_COLOR,
             ],
         },

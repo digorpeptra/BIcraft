@@ -112,7 +112,7 @@ fn normalised(d: &Data, n: usize) -> bool {
 
 /// The target tick's width.
 fn target_width(k: &Look) -> f64 {
-    if k.minimal() { 2.0 } else { 3.0 }
+    k.target_width()
 }
 
 /// Row `i`'s band thresholds, ascending: the `bands` fields, else the format pane's percentages
@@ -300,7 +300,7 @@ fn columns(
                     bottom + 9.0 + (xsz - lk.tick) / 2.0,
                     s,
                     xsz,
-                    lk.label,
+                    &lk.label,
                     "middle",
                     0.0,
                 ),
@@ -322,6 +322,31 @@ fn columns(
     u.scroll = view.across(out, lk, "categories", cw, [left, right, h], area);
 }
 
+/// Where a version of the visual before 2.0.0.0 writes a value `wide` pixels wide: at the end `x` of
+/// its bar, past the `target`'s tick when that would cross it; `None` where it would leave `ends`.
+/// Its place, its side and its gap.
+fn beside_bar(
+    over: bool,
+    x: f64,
+    target: Option<f64>,
+    wide: f64,
+    ends: (f64, f64),
+) -> Option<(f64, char, f64)> {
+    let crossed = |t: &f64| {
+        if over {
+            *t > x && *t < x + wide + 5.0
+        } else {
+            *t < x && *t > x - wide - 5.0
+        }
+    };
+    let at = target.filter(crossed).unwrap_or(x);
+    if over {
+        (at + 4.0 + wide <= ends.1).then_some((at, 'e', 4.0))
+    } else {
+        (at - 4.0 - wide >= ends.0).then_some((at, 'w', 4.0))
+    }
+}
+
 /// Lays the bullets out; `u` gets one unit per row (stats: value, target, as the data has them).
 pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>, u: &mut Units) {
     let pct = [
@@ -331,16 +356,20 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     ];
     let lk = o.look();
     let vcolor = o.color("colors", "value", &lk.color(0));
-    let tcolor = o.color("colors", "target", lk.label);
+    let tcolor = o.color("colors", "target", &lk.label);
     // the bands: one colour (the value's by default), translucent, lighter band by band
-    let bcolor = o.color("bands", "color", &vcolor);
-    let tl = text_at(o.0, "labels", lk.value, lk.label);
+    let bcolor = o.color(
+        "bands",
+        "color",
+        &if lk.staged() { lk.color(1) } else { vcolor.clone() },
+    );
+    let tl = text_at(o.0, "labels", lk.value, &lk.label);
     let labels = tl.shown(o.flag("labels", "show", false));
     let vertical = o.flag("style", "vertical", false);
     // the category names are the X axis's text, the value scale the Y axis's (whatever the
     // orientation)
-    let tx = text_at(o.0, "x", if vertical { lk.tick } else { lk.name }, lk.label);
-    let ty = text_at(o.0, "y", lk.tick, lk.text);
+    let tx = text_at(o.0, "x", if vertical { lk.tick } else { lk.name }, &lk.label);
+    let ty = text_at(o.0, "y", lk.tick, &lk.text);
     let all = d.rows();
     let has = |r: &str| (0..all).any(|i| d.col(r, 0).is_some_and(|c| c.num(i).is_some()));
     if !has("value") && !has("target") {
@@ -431,15 +460,26 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     } else {
         0.0
     };
-    // the labels keep their room past the longest bars (at most a quarter of the width)
-    let (mut before, mut after) = (0.0f64, 0.0f64);
-    if labels {
-        for v in (0..all).filter_map(|i| val(i).map(|v| (i, v))) {
-            let wd = est(&tt.value(d, v.0, v.1), tt.l.set.size) + if lk.pills { 10.0 } else { 0.0 };
-            let side = if v.1 >= 0.0 { &mut after } else { &mut before };
-            *side = side.max((wd + 8.0).min(w * 0.25));
-        }
-    }
+    // the values in a column of their own, past the bands
+    let pill = if lk.pills { 10.0 } else { 0.0 };
+    let figure = |i: usize| val(i).map(|v| tt.value(d, i, v)).filter(|_| labels);
+    let wide = (0..all).filter_map(figure).map(|s| est(&s, tt.l.set.size));
+    let column = wide.fold(0.0, f64::max);
+    let after = if column > 0.0 { column + pill + 8.0 } else { 0.0 };
+    // (an earlier version of the visual: beside their bars, on both sides, at most a quarter of the
+    // width)
+    let (before, after) = if lk.earlier {
+        let beside = |over: bool| {
+            let rows = (0..all).filter(|i| labels && val(*i).is_some_and(|v| (v >= 0.0) == over));
+            let wide = rows
+                .filter_map(figure)
+                .map(|s| est(&s, tt.l.set.size) + pill + 8.0);
+            wide.fold(0.0, |a: f64, b| a.max(b.min(w * 0.25)))
+        };
+        (beside(false), beside(true))
+    } else {
+        (0.0, after)
+    };
     let top = PAD;
     let bottom = h
         - PAD
@@ -456,9 +496,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let name_x = PAD + st.ct.h + lw;
     // the bars come before their labels where there is no room for both
     let labels = labels && edge - PAD - after - name_x - before >= crate::room::SCALE;
-    if !labels {
-        (before, after) = (0.0, 0.0);
-    }
+    let (before, after) = if labels { (before, after) } else { (0.0, 0.0) };
     let left = name_x + before;
     let right = edge - PAD - after;
     if right - left < 8.0 || bottom - top < 8.0 {
@@ -500,7 +538,6 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
             from = edge.max(from);
         }
         if let Some(v) = val(i) {
-            let x = xs(v);
             let sq = if v >= 0.0 { "l" } else { "r" };
             let vc = st.value_color(d, i);
             let bar = |v: f64| {
@@ -517,26 +554,16 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
             };
             value_bar(d, i, v, &bar, out, &mut marks);
             if labels {
-                let side = if v >= 0.0 { 'e' } else { 'w' };
-                let s = tt.value(d, i, v);
-                let wd = est(&s, tt.l.set.size) + if lk.pills { 10.0 } else { 0.0 };
-                // past the target's tick when it would cross the label
-                let at = tgt(i).map(|t| xs(t.clamp(dom.lo, dom.hi))).filter(|t| {
-                    if side == 'e' {
-                        *t > x && *t < x + wd + 5.0
-                    } else {
-                        *t < x && *t > x - wd - 5.0
-                    }
-                });
-                let at = at.unwrap_or(x);
-                let first = out.len();
-                let fits = if side == 'e' {
-                    at + 4.0 + wd <= if view.bar { edge - PAD } else { w }
+                let (first, s) = (out.len(), tt.value(d, i, v));
+                let place = if lk.earlier {
+                    let target = tgt(i).map(|t| xs(t.clamp(dom.lo, dom.hi)));
+                    let ends = (name_x - 4.0, if view.bar { edge - PAD } else { w });
+                    beside_bar(v >= 0.0, xs(v), target, est(&s, tt.l.set.size) + pill, ends)
                 } else {
-                    at - 4.0 - wd >= name_x - 4.0
+                    Some((edge - PAD, 'w', 0.0))
                 };
-                if fits {
-                    let vi = lk.value_label(out, at, mid, s, side, 4.0, tt.l.set.size);
+                if let Some((x, side, gap)) = place {
+                    let vi = lk.value_label(out, x, mid, s, side, gap, tt.l.set.size);
                     if let Some(q) = out.get_mut(vi) {
                         *q = dressed(q.clone(), &tt.l);
                     }
@@ -563,7 +590,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
                     mid,
                     fit(name, lw - 6.0, xsz),
                     xsz,
-                    lk.label,
+                    &lk.label,
                     "end",
                     0.0,
                 ),

@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="-50 -50 100 100" width="256" height="256" role="img" aria-label="BIcraft">
-  <rect x="-50" y="-50" width="100" height="100" rx="18" fill="#2b3445"/>
-  <rect x="-40" y="-40" width="80" height="80" rx="11" fill="none" stroke="#f2a516" stroke-width="3"/>
-  <rect x="-24.5" y="3" width="11" height="22" rx="2" fill="#1f9e8f"/>
-  <rect x="-8.5" y="-11" width="11" height="36" rx="2" fill="#f2a516"/>
-  <rect x="7.5" y="-25" width="11" height="50" rx="2" fill="#d9820b"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100" role="img" aria-label="BIcraft">
+<rect x="0" y="0" width="100" height="100" rx="27" fill="#20293b" />
+<rect x="5" y="5" width="90" height="90" rx="22" fill="none" stroke="#ffb331" stroke-width="5"/>
+<rect x="15" y="51" width="20" height="31" rx="5" fill="#38c8b4" />
+<rect x="40" y="34" width="20" height="48" rx="5" fill="#ffc24c" />
+<rect x="65" y="17" width="20" height="65" rx="5" fill="#fa9039" />
 </svg>

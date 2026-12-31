@@ -20,6 +20,11 @@ pub const MAX_BOXES: usize = 100;
 /// Most outliers drawn per box.
 pub const MAX_OUTLIERS: usize = 500;
 
+/// The shapes a category takes: its box, its range, each of its values.
+pub const SHAPES: [&str; 3] = ["boxes", "ranges", "values"];
+/// What the dot of a range and the stroke of a shape mark.
+pub const CENTERS: [&str; 2] = ["median", "mean"];
+
 /// Points along each side of a violin.
 const VIOLIN_POINTS: usize = 32;
 
@@ -112,11 +117,26 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let plain = k.minimal() && !k.rounded && !k.gradient;
     let (whisker, median_w, median_c) = if k.minimal() {
         (1.0, 2.0, fill.clone())
+    } else if k.staged() {
+        let shade = if k.night {
+            ("#FFFFFF", 0.6)
+        } else {
+            ("#000000", 0.25)
+        };
+        (3.0, 5.0, mix(&fill, shade.0, shade.1))
     } else {
-        (1.5, 2.5, mix(&fill, "#000000", 0.25))
+        (
+            1.5,
+            2.5,
+            if k.night && !k.earlier {
+                mix(&fill, "#FFFFFF", 0.6)
+            } else {
+                mix(&fill, "#000000", 0.25)
+            },
+        )
     };
     let median_c = o.color("colors", "median", &median_c);
-    let mean_c = o.color("colors", "mean", k.label);
+    let mean_c = o.color("colors", "mean", &k.label);
     let out_c = o.color("colors", "outliers", &fill);
     let ln = o.lines(&k);
     let show_mean = o.flag("box", "mean", true);
@@ -124,7 +144,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let horizontal = o.flag("box", "horizontal", false);
     let notch = o.flag("box", "notch", false);
     let violin = o.flag("box", "violin", false);
-    let boxes: Vec<(String, Stats, Vec<usize>, Vec<f64>)> = groups(d)
+    let boxes: Vec<super::spread::Group> = groups(d)
         .into_iter()
         .filter_map(|(k, v, r)| stats(&v).map(|s| (k, s, r, v)))
         .collect();
@@ -132,11 +152,17 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         u.cuts.nothing(false);
         return;
     }
+    // (an earlier version of the visual knows its boxes alone)
+    match k.since(o.choice("box", "shape", &SHAPES), "boxes") {
+        "ranges" => return super::spread::ranges(d, o, &k, &boxes, &fill, w, h, out, u),
+        "values" => return super::spread::values(d, o, &k, &boxes, &fill, &median_c, w, h, out, u),
+        _ => {}
+    }
     let has_cat = d.col("category", 0).is_some();
     let lang = lang_in(d);
     // the category names are the X axis's text, the values the Y axis's (whatever the orientation)
-    let tx = text_at(o.0, "x", k.tick, k.text);
-    let ty = text_at(o.0, "y", k.tick, k.text);
+    let tx = text_at(o.0, "x", k.tick, &k.text);
+    let ty = text_at(o.0, "y", k.tick, &k.text);
     let show_x = has_cat && tx.shown(true);
     // the boxes that have the room to be read; the others scroll, or are counted
     let (along, least) = if horizontal {
@@ -156,7 +182,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     }
     view.count_in(&mut u.cuts, LEFT, SEEN);
     // the medians' values, beside their boxes
-    let tl = text_at(o.0, "labels", k.value, k.label);
+    let tl = text_at(o.0, "labels", k.value, &k.label);
     let labels = tl.shown(false);
     // one scale for every box, in view or not
     let mut vals = Vec::new();
@@ -258,7 +284,10 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
                         .map(|(i, y)| pt(at(i), c - half(*y)))
                         .collect();
                     pts.extend(ds.iter().enumerate().rev().map(|(i, y)| pt(at(i), c + half(*y))));
-                    out.push(poly(&pts, &fill, if k.minimal() { 0.2 } else { 0.16 }));
+                    out.push(
+                        poly(&pts, &fill, if k.minimal() { 0.2 } else { 0.16 })
+                            .marked(crate::identity::Mark::Area),
+                    );
                     if let Some(p0) = pts.first().copied() {
                         pts.push(p0);
                     }
@@ -291,7 +320,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
                 pt(n_lo, b),
                 pt(s.q1, b),
             ];
-            out.push(poly(&pts, &fill, if plain { 0.3 } else { 0.22 }));
+            out.push(poly(&pts, &fill, if plain { 0.3 } else { 0.22 }).marked(crate::identity::Mark::Area));
             pts.push(pt(s.q1, a));
             out.push(path(&pts, &fill, line_w));
         } else {
@@ -319,7 +348,15 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         let (a, b) = (pt(s.median, c - half), pt(s.median, c + half));
         out.push(line(a.0, a.1, b.0, b.1, &median_c, median_w));
         if show_mean {
-            let m = pt(s.mean, c);
+            // beside a notch, whose waist it would hide
+            let m = pt(
+                s.mean,
+                if notch && !k.earlier {
+                    c + bw / 4.0 + 5.0
+                } else {
+                    c
+                },
+            );
             out.push(k.dot(m.0, m.1, if k.minimal() { 3.0 } else { 3.5 }, &mean_c, 1.0));
         }
         if show_out {
@@ -353,24 +390,14 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
                 } else {
                     (at.0, at.1, "start")
                 };
-                out.push(dressed(text(x, y, s2, size, k.label, anchor, 0.0), &tl));
+                out.push(dressed(text(x, y, s2, size, &k.label, anchor, 0.0), &tl));
             }
         }
         // the box first: it takes the keyboard focus
         let marks: Vec<usize> = std::iter::once(bx)
             .chain((first..out.len()).filter(|p| *p != bx))
             .collect();
-        let stats = vec![
-            s.n as f64,
-            s.min,
-            s.q1,
-            s.median,
-            s.q3,
-            s.max,
-            s.mean,
-            s.outliers.len() as f64,
-        ];
-        u.unit(rows.clone(), stats, &marks);
+        u.unit(rows.clone(), super::spread::stats_of(s), &marks);
     }
     let size = tx.set.size;
     let area = [0.0, 0.0, w, h];
@@ -382,7 +409,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
             for (g, name) in names.iter().skip(view.first).take(n).enumerate() {
                 let y = top + step * (g as f64 + 0.5);
                 let s = super::fit(name, lw - 6.0, size);
-                out.push(dressed(text(left - 6.0, y, s, size, k.text, "end", 0.0), &tx));
+                out.push(dressed(text(left - 6.0, y, s, size, &k.text, "end", 0.0), &tx));
             }
         }
         u.scroll = view.down(out, &k, "categories", step, [w, top, bottom], area);
@@ -404,7 +431,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
                     bottom + 9.0 + (size - k.tick) / 2.0,
                     s,
                     size,
-                    k.text,
+                    &k.text,
                     "middle",
                     0.0,
                 ),

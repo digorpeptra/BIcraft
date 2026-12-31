@@ -174,6 +174,8 @@ fn build(ws: &Path, file: &str, web: SocketAddr, webs: usize) {
     let ws = ws.canonicalize().unwrap();
     let mut s = Session::new();
     exec(&mut s, "model.new", json!({"name": "Shop"}));
+    // as many at once whatever the machine: the tables being read when a source refuses are each told
+    exec(&mut s, "model.set", json!({"parallel_loading": 4}));
     exec(
         &mut s,
         "table.import",

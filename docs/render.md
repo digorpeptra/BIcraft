@@ -62,7 +62,7 @@ package's icon above its display name, the title and a line per data role that h
 JavaScript. The BIcraft Spec visual (the snapshot's `spec`) is drawn from its spec by `spec.rs`, the
 layout its own TypeScript computes in Power BI (docs/formats/spec-visual.md); the visuals of
 BIcraft's chart pack (the snapshot's `chart_pack`: organization chart, Venn, Marimekko, calendar
-heatmap, Sankey, Scatter+, Line / Area+) by `chart_pack/*.rs`, the twins of their TypeScript layouts (docs/formats/chart-pack.md). The key influencers
+heatmap, Sankey, Scatter+, Line / Area+, Waterfall+, Gauge / KPI+, Map, Ring) by `chart_pack/*.rs`, the twins of their TypeScript layouts (docs/formats/chart-pack.md). The key influencers
 visual (`keyDriversVisual`) has its own placeholder laid out like Desktop's (tabs, question line,
 the analysed fields, "Computed by Power BI — not reproduced by BIcraft"), or, with
 `key_influencers: "estimate"`, BIcraft's own badged estimate (status `estimate`):

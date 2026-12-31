@@ -4,6 +4,7 @@
 //!
 //! Role: evaluate dax-expression scalar
 
+use bicraft_scan::pool::Once as _;
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -33,6 +34,8 @@ pub(super) struct Known {
     pub(super) culture: Option<&'static Locale>,
     /// The language texts and values are converted in.
     pub(super) convert: &'static Locale,
+    /// `INT`, the same wherever a question has it ([`Known::is_int`]).
+    pub(super) int: Kernel,
     pub(super) keys: Arc<TextStorage>,
 }
 
@@ -155,12 +158,41 @@ pub(super) fn catching(instead: bool) -> Kernel {
     })
 }
 
-/// `DIVIDE`.
+/// `DIVIDE`, the same wherever a question has it ([`is_division`]).
 pub(super) fn division() -> Kernel {
-    Arc::new(|v| match super::super::divide(v.get(0)?, v.get(1)?)? {
-        Some(r) => Ok(r),
-        None => v.get(2).cloned(),
+    static ONE: std::sync::OnceLock<Kernel> = std::sync::OnceLock::new();
+    let one = || -> Kernel {
+        Arc::new(|v| match super::super::divide(v.get(0)?, v.get(1)?)? {
+            Some(r) => Ok(r),
+            None => v.get(2).cloned(),
+        })
+    };
+    Arc::clone(ONE.once(one))
+}
+
+/// Whether two are one, not only alike.
+fn is_one(a: &Kernel, b: &Kernel) -> bool {
+    std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
+}
+
+/// Whether `k` is `DIVIDE`.
+pub(super) fn is_division(k: &Kernel) -> bool {
+    is_one(k, &division())
+}
+
+/// `INT`, in the language `convert` for the texts it is given.
+pub(super) fn int(convert: &'static Locale) -> Kernel {
+    Arc::new(move |v| {
+        let x = v.get(0)?;
+        converting(convert, || told(abs_int_sign("INT", x)))
     })
+}
+
+impl Known {
+    /// Whether `k` is `INT`.
+    pub(super) fn is_int(&self, k: &Kernel) -> bool {
+        is_one(k, &self.int)
+    }
 }
 
 /// A whole number of an expression that is a Currency by its type, as one (`Engine::as_currency`).
@@ -286,8 +318,9 @@ pub(super) fn kernel(
             let up = ["LN", "LOG10", "LOG"].into_iter().find(|f| *f == up)?;
             Arc::new(move |v| told(math::log_of(up, v.get(0)?)))
         }
-        ("ABS" | "INT" | "SIGN", 1) => {
-            let up = ["ABS", "INT", "SIGN"].into_iter().find(|f| *f == up)?;
+        ("INT", 1) => return Some(Arc::clone(&k.int)),
+        ("ABS" | "SIGN", 1) => {
+            let up = ["ABS", "SIGN"].into_iter().find(|f| *f == up)?;
             Arc::new(move |v| {
                 let x = v.get(0)?;
                 converting(convert, || told(abs_int_sign(up, x)))

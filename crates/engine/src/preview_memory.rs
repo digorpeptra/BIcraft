@@ -400,6 +400,7 @@ fn values_bytes(c: &ColData) -> usize {
         .saturating_add(c.values.len_at_most().saturating_mul(each))
         .saturating_add(d.sums.get().map_or(0, bicraft_scan::ValueTable::bytes))
         .saturating_add(d.reals.get().map_or(0, |r| r.as_ref().map_or(0, |v| v.bytes())))
+        .saturating_add(d.units.get().map_or(0, |r| r.as_ref().map_or(0, |v| v.bytes())))
         .saturating_add(
             d.by_value
                 .get()
