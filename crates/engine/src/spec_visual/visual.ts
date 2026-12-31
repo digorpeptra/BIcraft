@@ -3,7 +3,7 @@
 // multiples) roles, as SVG.
 // BIcraft writes this file and compiles it with its own TypeScript build (visual.build, no Node);
 // the layout is in ./spec.ts, the interactions (tooltips, selection, context menu, keyboard,
-// high contrast, landing page) in BIcraft's visual runtime (./runtime, docs/community-visuals.md
+// high contrast, landing page) in BIcraft's visual runtime (./runtime, docs/dev/community-visuals.md
 // "Runtime"). Only the types of powerbi-visuals-api are used: the host page provides the API at
 // run time.
 "use strict";
@@ -21,9 +21,11 @@ import { turnRoot, turned } from "./runtime/direction";
 import { formatValue } from "./runtime/format";
 import { alignment, card, color, dropdown, group, model, number, textArea, textInput, toggle, withLook } from "./runtime/formatting";
 import { Interactions, Target } from "./runtime/interactions";
-import { clear, landingText, showLanding, showMessage } from "./runtime/landing";
+import { landingText, showLanding, showMessage } from "./runtime/landing";
+import { Framed, autoTitle } from "./runtime/frame";
 import { LegendScroll } from "./runtime/legend";
-import { decorate, freshData, hostTheme, lookSvg, motionAllowed } from "./runtime/paint";
+import { HostTheme, decorate, freshData, hostTheme, iconElement, lookSvg, motionAllowed, svgOf } from "./runtime/paint";
+import { Shape, Sheet } from "./runtime/sheet";
 import { categoryIds } from "./runtime/selection";
 import { PLACES, aside } from "./runtime/side_legend";
 import { ALIGNS, along, lookOf, valueWeight } from "./runtime/style";
@@ -32,7 +34,6 @@ import { langOf, word } from "./runtime/strings";
 import { tooltipItems, tooltipText } from "./runtime/tooltips";
 import { Unchanged } from "./runtime/unchanged";
 
-const SVG = "http://www.w3.org/2000/svg";
 /** Most primitives drawn (the layout's own bounds keep far below). */
 const MAX_PRIMS = 20000;
 /** Radius of the invisible hit area around a line's or area's vertex. */
@@ -134,10 +135,12 @@ export class Visual implements IVisual {
     /** What the last update brought: a scrolled legend draws it again. */
     private last: any = null;
     private readonly unchanged = new Unchanged();
+    private readonly sheet: Sheet;
     private specText = "";
     /** The look's settings drawn with (the spec's, under the Style card's) and the host theme. */
     private style: any = {};
-    private theme: { colors: string[]; background?: string } = { colors: [] };
+    private readonly frame: Framed;
+    private theme: HostTheme = { colors: [] };
     /** The text elements as drawn (the format pane's Data labels, X axis, Y axis and Legend cards). */
     private shown: { [part: string]: TextShown } = {};
     /** The spec as drawn, the format pane's cards over its own keys (null: none yet). */
@@ -149,12 +152,14 @@ export class Visual implements IVisual {
         this.root = document.createElement("div");
         this.root.className = "bicraft-spec";
         options.element.appendChild(this.root);
+        this.sheet = new Sheet(this.root);
+        this.frame = new Framed(options.element, this.root);
         this.interactions = new Interactions(this.host, this.root);
         this.legend = new LegendScroll(this.root, this.locale, () => this.draw(Object.assign({}, this.last, { type: 0 })));
     }
 
     public update(options: VisualUpdateOptions): void {
-        this.unchanged.update(options, this.host, () => this.draw(options), () => this.interactions.refresh());
+        this.unchanged.update(options, this.host, () => this.sheet.guard(() => this.draw(options)), () => this.interactions.refresh());
     }
 
     private draw(options: VisualUpdateOptions): void {
@@ -168,18 +173,20 @@ export class Visual implements IVisual {
         this.root.style.background = contrast ? contrast.background : "";
         this.root.style.setProperty("--bicraft-fg", contrast ? contrast.foreground : "");
         this.root.style.setProperty("--bicraft-focus", contrast ? contrast.selected : "");
-        clear(this.root);
+        this.frame.none();
         const own = objects && objects.style && typeof objects.style === "object" ? objects.style : {};
         let rtl = turned(own.direction, this.locale);
         turnRoot(this.root, rtl);
-        const w = options.viewport ? options.viewport.width : 0;
-        const h = options.viewport ? options.viewport.height : 0;
+        let w = options.viewport ? options.viewport.width : 0;
+        let h = options.viewport ? options.viewport.height : 0;
         if (boundRoles(dataView).length === 0) {
+            this.sheet.none();
             const roles = [word(this.locale, "Category"), word(this.locale, "Values")];
             showLanding(this.root, "BIcraft Spec", landingText(this.locale, roles));
             return;
         }
         if (text.trim() === "") {
+            this.sheet.none();
             showMessage(this.root, word(this.locale, NO_SPEC));
             return;
         }
@@ -211,44 +218,48 @@ export class Visual implements IVisual {
             // the text cards' settings over the spec's own `text`
             spec.text = mergeText(spec.text, textOf(objects));
             this.style = spec.style;
-            const theme = hostTheme(this.host);
+            const theme = hostTheme(this.host, objects);
             this.theme = theme;
             const look = lookOf(spec.style, theme);
             motion = look.motion;
+            const box = this.frame.fit(look, autoTitle(dataView, this.locale), w, h, rtl);
+            w = box.w;
+            h = box.h;
+            theme.area = box.area;
             const data = this.data(dataView, category, facet);
             this.shown = this.textShown(spec, data, look);
             data.legendFirst = this.legend.first;
             data.unread = unread({ rows: data.cats, unread: unreadOf(dataView) }, MAX_ROWS);
             prims = layout(spec, data, w, h, hits, theme, extra);
         } catch (e) {
+            this.sheet.none();
             showMessage(this.root, word(this.locale, "The spec cannot be drawn: {0}", faultText(this.locale, e)));
             return;
         }
-        const svg = document.createElementNS(SVG, "svg");
-        svg.setAttribute("width", String(w));
-        svg.setAttribute("height", String(h));
-        lookSvg(svg, freshData(options) && motionAllowed(motion, contrast !== null), rtl);
-        const drawn: (Element | null)[] = [];
+        const shape = svgOf(w, h, this.sheet.name);
+        lookSvg(shape, motionAllowed(motion, contrast !== null), freshData(options), prims.length, rtl);
+        const drawn: (Shape | null)[] = [];
         for (const p of prims.slice(0, MAX_PRIMS)) {
             const q = contrast ? contrastPrim(p, contrast) : p;
-            const el = decorate(svg, q, this.element(q));
+            const el = decorate(shape, q, this.element(q));
             drawn.push(el);
             if (el) {
-                svg.appendChild(el);
+                shape.appendChild(el);
             }
         }
-        const targets = this.targets(hits, drawn, svg, contrast);
-        svg.setAttribute("aria-label", this.interactions.summary("BIcraft Spec", table.rows));
-        this.root.appendChild(svg);
-        this.interactions.wire({
-            container: svg,
+        const targets = this.targets(hits, drawn, shape, contrast);
+        shape.setAttribute("aria-label", this.interactions.summary("BIcraft Spec", table.rows));
+        const wiring = {
+            container: shape,
             targets,
             ids: facet ? rowIds(this.host, category, facet, table.rows) : categoryIds(this.host, category, table.rows),
-            tooltip: (row) => tooltipItems(table, row, this.locale).concat(facetTip(row)),
-            label: (row) => tooltipText(tooltipItems(table, row, this.locale).concat(facetTip(row))),
+            tooltip: (row: number) => tooltipItems(table, row, this.locale).concat(facetTip(row)),
+            label: (row: number) => tooltipText(tooltipItems(table, row, this.locale).concat(facetTip(row))),
             contrast,
             rtl,
-        });
+        };
+        this.interactions.wire(wiring, () => this.sheet.show(shape));
+        const svg: Element = shape.el;
         this.legend.show(svg, extra.legend, contrast ? contrast.foreground : undefined);
     }
 
@@ -322,7 +333,7 @@ export class Visual implements IVisual {
     }
 
     /** The data points' elements: bars, points, rules and labels as drawn, invisible circles at the vertices of lines and areas (drawn on top). */
-    private targets(hits: Hit[], drawn: (Element | null)[], svg: Element, contrast: Contrast | null): Target[] {
+    private targets(hits: Hit[], drawn: (Shape | null)[], svg: Shape, contrast: Contrast | null): Target[] {
         const marks: Target[] = [];
         const labels: Target[] = [];
         for (const hit of hits) {
@@ -332,12 +343,7 @@ export class Visual implements IVisual {
                     (hit.label ? labels : marks).push({ row: hit.row, el, fade: !!hit.fade });
                 }
             } else if (typeof hit.x === "number" && typeof hit.y === "number") {
-                const c = document.createElementNS(SVG, "circle");
-                c.setAttribute("cx", String(hit.x));
-                c.setAttribute("cy", String(hit.y));
-                c.setAttribute("r", String(HIT_RADIUS));
-                c.setAttribute("fill", contrast ? contrast.background : "#FFFFFF");
-                c.setAttribute("fill-opacity", "0");
+                const c = new Shape("circle", { cx: hit.x, cy: hit.y, r: HIT_RADIUS, fill: contrast ? contrast.background : "#FFFFFF", "fill-opacity": "0" });
                 svg.appendChild(c);
                 marks.push({ row: hit.row, el: c, hit: true, fade: !!hit.fade });
             }
@@ -375,14 +381,8 @@ export class Visual implements IVisual {
         return { cats, values, highlights: highlights.length === values.length ? highlights : [], catFormat: formatOf(source.format), lang: langOf(this.locale), locale: this.locale, catName, names, facets, texts: someTexts(texts), formats: someTexts(formats) };
     }
 
-    private element(p: Prim): Element | null {
-        const el = (name: string, attrs: { [k: string]: any }) => {
-            const e = document.createElementNS(SVG, name);
-            for (const k of Object.keys(attrs)) {
-                e.setAttribute(k, String(attrs[k]));
-            }
-            return e;
-        };
+    private element(p: Prim): Shape | null {
+        const el = (name: string, attrs: { [k: string]: any }) => new Shape(name, attrs);
         const pts = (l: number[][]) => l.map((q) => `${q[0]},${q[1]}`).join(" ");
         switch (p.t) {
             case "rect":
@@ -398,6 +398,8 @@ export class Visual implements IVisual {
                 }
                 return g;
             }
+            case "icon":
+                return iconElement(p);
             case "circle":
                 return el("circle", { cx: p.cx, cy: p.cy, r: Math.max(p.r, 0), fill: p.fill, "fill-opacity": p.opacity });
             case "text": {
@@ -405,7 +407,7 @@ export class Visual implements IVisual {
                 if (p.rotate) {
                     t.setAttribute("transform", `rotate(${p.rotate} ${p.x} ${p.y})`);
                 }
-                t.textContent = p.text;
+                t.text = String(p.text);
                 return t;
             }
             default:

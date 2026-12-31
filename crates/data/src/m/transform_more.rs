@@ -22,7 +22,9 @@
 
 use crate::DateKind;
 
-use super::transform::{FilterOp, Literal, MAX_COLUMNS, MAX_PARTS, field, ident, text, texts};
+use super::transform::{
+    FilterOp, Literal, MAX_COLUMNS, MAX_PARTS, SplitAt, SplitTo, field, ident, split_step, text, texts,
+};
 
 /// Largest row count or position a row transform takes.
 pub const MAX_ROWS: u64 = 1_000_000_000;
@@ -1012,12 +1014,6 @@ impl Transition {
     }
 }
 
-/// The names `column.1`… of the parts a column is split into.
-fn part_names(column: &str, parts: usize) -> String {
-    let names: Vec<String> = (1..=parts).map(|i| format!("{column}.{i}")).collect();
-    texts(&names)
-}
-
 /// The transforms of this module.
 #[derive(Debug, Clone, PartialEq)]
 pub enum More {
@@ -1029,18 +1025,21 @@ pub enum More {
     SplitLength {
         column: String,
         length: u64,
-        parts: usize,
+        at: SplitAt,
+        to: SplitTo,
     },
     /// Split a text column at `positions` (from 0, in order), one column for each.
     SplitPositions {
         column: String,
         positions: Vec<u64>,
+        /// A row for each part instead of a column.
+        rows: bool,
     },
     /// Split a text column where its characters change kind, into `parts` columns.
     SplitTransition {
         column: String,
         transition: Transition,
-        parts: usize,
+        to: SplitTo,
     },
     RemoveTopRows(u64),
     RemoveBottomRows(u64),
@@ -1261,27 +1260,25 @@ impl More {
             More::SplitLength {
                 column,
                 length,
-                parts,
+                at,
+                to,
             } => {
-                if column.is_empty() {
-                    return Err("split_length: name the column".into());
-                }
                 if !(1..=MAX_ROWS).contains(length) {
                     return Err(format!("split_length: `length` 1 to {MAX_ROWS} characters"));
                 }
-                if !(1..=MAX_PARTS).contains(parts) {
-                    return Err(format!("split_length: 1 to {MAX_PARTS} parts"));
-                }
-                format!(
-                    "Table.SplitColumn({p}, {}, Splitter.SplitTextByRepeatedLengths({length}), {})",
-                    text(column),
-                    part_names(column, *parts)
-                )
+                let splitter = match at {
+                    SplitAt::Each => format!("Splitter.SplitTextByRepeatedLengths({length})"),
+                    SplitAt::EachFromEnd => format!("Splitter.SplitTextByRepeatedLengths({length}, true)"),
+                    SplitAt::First => format!("Splitter.SplitTextByPositions({{0, {length}}}, false)"),
+                    SplitAt::Last => format!("Splitter.SplitTextByPositions({{0, {length}}}, true)"),
+                };
+                split_step("split_length", &p, column, &splitter, *to)?
             }
-            More::SplitPositions { column, positions } => {
-                if column.is_empty() {
-                    return Err("split_positions: name the column".into());
-                }
+            More::SplitPositions {
+                column,
+                positions,
+                rows,
+            } => {
                 if !(1..=MAX_PARTS).contains(&positions.len()) {
                     return Err(format!("split_positions: 1 to {MAX_PARTS} positions"));
                 }
@@ -1294,30 +1291,24 @@ impl More {
                     ));
                 }
                 let at: Vec<String> = positions.iter().map(u64::to_string).collect();
-                format!(
-                    "Table.SplitColumn({p}, {}, Splitter.SplitTextByPositions({{{}}}), {})",
-                    text(column),
-                    at.join(", "),
-                    part_names(column, positions.len())
-                )
+                let splitter = format!("Splitter.SplitTextByPositions({{{}}})", at.join(", "));
+                let to = if *rows {
+                    SplitTo::Rows
+                } else {
+                    SplitTo::Columns(positions.len())
+                };
+                split_step("split_positions", &p, column, &splitter, to)?
             }
             More::SplitTransition {
                 column,
                 transition,
-                parts,
+                to,
             } => {
-                if column.is_empty() {
-                    return Err("split_transition: name the column".into());
-                }
-                if !(1..=MAX_PARTS).contains(parts) {
-                    return Err(format!("split_transition: 1 to {MAX_PARTS} parts"));
-                }
-                format!(
-                    "Table.SplitColumn({p}, {}, Splitter.SplitTextByCharacterTransition({}), {})",
-                    text(column),
-                    transition.arguments(),
-                    part_names(column, *parts)
-                )
+                let splitter = format!(
+                    "Splitter.SplitTextByCharacterTransition({})",
+                    transition.arguments()
+                );
+                split_step("split_transition", &p, column, &splitter, *to)?
             }
             More::RemoveTopRows(n) => format!("Table.Skip({p},{})", rows_ok("remove_top_rows", *n)?),
             More::RemoveBottomRows(n) => {

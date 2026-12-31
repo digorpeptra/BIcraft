@@ -19,7 +19,7 @@ pub const EXE: &str = "bicraft.exe";
 pub const APP_ID: &str = "BIcraft.Desktop";
 /// The freedesktop application id (Linux): the window's Wayland app id and X11 class, the name
 /// of the `.desktop` file, the icons and the metainfo file the Linux release archive installs
-/// (`cargo xtask dist`, docs/releasing.md).
+/// (`cargo xtask dist`, docs/dev/releasing.md).
 pub const DESKTOP_ID: &str = "io.github.digorpeptra.bicraft";
 /// The Start menu shortcut's file name.
 pub const SHORTCUT: &str = "BIcraft Desktop.lnk";

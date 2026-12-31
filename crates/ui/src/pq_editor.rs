@@ -484,6 +484,14 @@ pub enum Confirm {
     Close,
     /// Leave the Advanced editor without its changes.
     DiscardAdvanced,
+    /// The step shown gives a type to a column whose type is being changed: replace it there, or add a step that
+    /// converts the converted values.
+    ChangeType {
+        /// The step asked for.
+        step: Value,
+        /// The settings of the step shown with the new types.
+        merged: Value,
+    },
 }
 
 /// A transform's values, asked in the window before its step is added.
@@ -498,8 +506,10 @@ pub enum Form {
         column: String,
         new_name: String,
     },
+    /// `culture`: the one the texts are written in (Using locale); none, the model's.
     ChangeType {
         ty: usize,
+        culture: Option<String>,
     },
     Replace {
         find: String,
@@ -529,10 +539,6 @@ pub enum Form {
         record: bool,
         /// The column has more values than were read: the list may be incomplete.
         incomplete: bool,
-    },
-    Split {
-        delimiter: String,
-        parts: String,
     },
     Pivot {
         values: String,
@@ -628,6 +634,8 @@ pub enum FieldKind {
     Positions,
     /// A value of the first picked column's type ([`typed_value`]).
     Value,
+    /// One of these: (command value, English, French). `true` and `false` are sent as such.
+    Choice(&'static [(&'static str, &'static str, &'static str)]),
 }
 
 /// One rule of a conditional column (`op` indexes [`OPS`]).
@@ -2096,8 +2104,31 @@ pub fn step_props_ok(app: &mut App) {
     }
 }
 
-/// Paste in the queries list: a new query whose M is the text pasted (a query's Copy), named
-/// Query1, Query2… (`query.new` `blank` with its `expression`, which must be M).
+/// The longest first line of a text pasted that is taken for its query's name.
+const MAX_NAME_LINE: usize = 200;
+
+/// A query as its Copy writes it: its name in a comment, then its M.
+pub(crate) fn copied_query(name: &str, m: &str) -> String {
+    match name.contains(['\n', '\r']) || name.len() > MAX_NAME_LINE {
+        true => m.to_string(),
+        false => format!("// {name}\n{m}"),
+    }
+}
+
+/// The name a copied query starts with ([`copied_query`]), when it has one, and its M.
+fn pasted_query(text: &str) -> (Option<&str>, &str) {
+    let named = || {
+        let (line, m) = text.strip_prefix("// ")?.split_once('\n')?;
+        let (name, m) = (line.trim(), m.trim_start());
+        let ok = !name.is_empty() && name.len() <= MAX_NAME_LINE && !m.is_empty();
+        // (a comment of several lines, or before another, is the query's own)
+        (ok && !m.starts_with("//") && !m.starts_with("/*")).then_some((name, m))
+    };
+    named().map_or((None, text), |(name, m)| (Some(name), m))
+}
+
+/// Paste in the queries list: a new query whose M is the text pasted, under the name a query's Copy
+/// writes before it, else Query1, Query2… (`query.new` `blank` with its `expression`, which must be M).
 pub fn paste_query(app: &mut App, text: &str) {
     let l = app.lang;
     let Some(e) = app.cmd.pq.as_mut() else { return };
@@ -2112,7 +2143,11 @@ pub fn paste_query(app: &mut App, text: &str) {
         );
         return;
     }
-    let p = json!({"kind": "blank", "expression": text, "names": names(e)});
+    let (name, m) = pasted_query(text);
+    let mut p = json!({"kind": "blank", "expression": m, "names": names(e)});
+    if let Some(name) = name {
+        p["new_name"] = json!(name);
+    }
     e.generation = e.generation.wrapping_add(1);
     e.busy = true;
     e.problem = None;
@@ -3331,6 +3366,45 @@ fn edit_sent(app: &mut App, id: &'static str, mut params: Value) -> bool {
 
 /// Adds the step of transform `step` (`{kind, …}`) after the step shown.
 pub fn transform(app: &mut App, step: Value) {
+    if let Some(e) = app.cmd.pq.as_mut()
+        && let Some(merged) = retyped(e, &step)
+    {
+        e.confirm = Some(Confirm::ChangeType { step, merged });
+        return;
+    }
+    add_step(app, step);
+}
+
+/// The settings of the step shown with the types of `step`, when both give a type to one column: a text read as a
+/// whole number, then as a decimal one, has lost its decimals already (gap G618).
+fn retyped(e: &Editor, step: &Value) -> Option<Value> {
+    let types = |v: &Value| v.get("kind").and_then(Value::as_str) == Some("change_type");
+    let columns = |v: &Value| v.get("columns").and_then(Value::as_array).cloned();
+    let name = e.step.as_deref()?;
+    let rows = e.queries.get(e.selected?)?.steps.as_ref()?;
+    let shown = rows.iter().find(|r| r.name == name)?.settings.as_ref()?;
+    // (texts of another country are read by a step of their own)
+    if !types(step) || !types(shown) || step.get("culture") != shown.get("culture") {
+        return None;
+    }
+    let (new, mut all) = (columns(step)?, columns(shown)?);
+    let mut same = false;
+    for c in new {
+        match all.iter_mut().find(|x| x.get("column") == c.get("column")) {
+            Some(x) => {
+                same = true;
+                *x = c;
+            }
+            None => all.push(c),
+        }
+    }
+    let mut merged = shown.clone();
+    merged["columns"] = Value::Array(all);
+    same.then_some(merged)
+}
+
+/// Adds `step` after the step shown (`query.apply_step`).
+fn add_step(app: &mut App, step: Value) {
     let after = app.cmd.pq.as_ref().and_then(|e| e.step.clone());
     let mut p = json!({"step": step});
     // the step named in the window's language (BIcraft's own French names)
@@ -3519,6 +3593,10 @@ pub fn typed_value(text: &str, ty: &str) -> Value {
 
 /// What a click asks for (applied after drawing).
 enum Act {
+    /// The step shown gets these settings: its types with the one just picked.
+    Retype(Value),
+    /// The step is added after the one shown, without asking.
+    Add(Value),
     /// The folder of the report's files is allowed.
     AllowFiles,
     /// View › Go to column: the column picked and scrolled to.
@@ -3695,10 +3773,14 @@ fn form_step(e: &Editor, f: &Form) -> Result<Value, String> {
         Form::Rename { column, new_name } => {
             json!({"kind": "rename_columns", "renames": [{"column": column, "new_name": new_name}]})
         }
-        Form::ChangeType { ty } => {
+        Form::ChangeType { ty, culture } => {
             let (ty, _, _) = TYPES.get(*ty).copied().unwrap_or(TYPES[0]);
             let c: Vec<Value> = cols.iter().map(|c| json!({"column": c, "type": ty})).collect();
-            json!({"kind": "change_type", "columns": c})
+            let mut step = json!({"kind": "change_type", "columns": c});
+            if let Some(culture) = culture {
+                step["culture"] = json!(culture);
+            }
+            step
         }
         Form::Replace { find, replace } => {
             let ty = column_type(e, &first);
@@ -3745,10 +3827,6 @@ fn form_step(e: &Editor, f: &Form) -> Result<Value, String> {
             json!({"kind": "expand", "column": column, "columns": picked, "prefix": prefix,
                 "record": record})
         }
-        Form::Split { delimiter, parts } => {
-            let n: u64 = parts.trim().parse().map_err(|_| "parts".to_string())?;
-            json!({"kind": "split_column", "column": first, "delimiter": delimiter, "parts": n})
-        }
         Form::Pivot { values, agg } => {
             let agg = if *agg == 0 {
                 "none"
@@ -3794,6 +3872,11 @@ fn form_step(e: &Editor, f: &Form) -> Result<Value, String> {
                         json!(crate::pq_columns::positions(t).ok_or_else(|| f.en.to_string())?)
                     }
                     FieldKind::Value => typed_value(&f.value, &ty),
+                    FieldKind::Choice(_) => match f.value.as_str() {
+                        "true" => json!(true),
+                        "false" => json!(false),
+                        x => json!(x),
+                    },
                 };
                 step[f.key] = v;
             }
@@ -3832,7 +3915,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let l = app.lang;
     let t = Tokens::of(app.prefs.theme);
     let was_inside = e.asks();
-    let can_allow = crate::file_access::can_allow(app);
+    // where no folder can be allowed: who can
+    let elsewhere = (!crate::file_access::can_allow(app)).then(|| crate::data_age::elsewhere(app));
     let typing = crate::keyboard::text_had_focus(app, ctx);
     let mut open = true;
     let mut acts = Vec::new();
@@ -3910,7 +3994,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         ui.vertical(|ui| {
                             ui.set_width(w);
                             ui.set_height(h);
-                            preview_ui(ui, &mut e, can_allow, l, &t, &mut acts);
+                            preview_ui(ui, &mut e, elsewhere, l, &t, &mut acts);
                         });
                         if e.look.settings {
                             rule(ui, &t, h);
@@ -3935,6 +4019,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             Act::Query(i) => select_query(app, i),
             Act::Step(n) => select_step(app, &n),
             Act::Run(step) => transform(app, step),
+            Act::Add(step) => add_step(app, step),
+            Act::Retype(settings) => {
+                let step = app.cmd.pq.as_ref().and_then(|e| e.step.clone());
+                edit(app, EDIT_STEP, json!({"step": step, "settings": settings}));
+            }
             Act::GoTo(column) => {
                 if let Some(e) = app.cmd.pq.as_mut() {
                     e.columns = vec![column.clone()];
@@ -4194,15 +4283,19 @@ fn cards_ui(
         confirm_ui(ui, e, &c, l, t, acts);
     }
     if e.props.is_some() {
-        props_ui(ui, e, l, t, acts);
+        let part = l.t("Query properties", "Propriétés de la requête");
+        widgets::part(ui, part, |ui| props_ui(ui, e, l, t, acts));
     }
     if let Some(f) = e.form.clone() {
         let mut f = f;
-        form_ui(ui, e, &mut f, l, t, acts);
+        widgets::part(ui, l.t("Transform", "Transformer"), |ui| {
+            form_ui(ui, e, &mut f, l, t, acts);
+        });
         e.form = Some(f);
     }
     if e.filter.is_some() {
-        filter_ui(ui, e, l, t, acts);
+        let part = l.t("Filter", "Filtre");
+        widgets::part(ui, part, |ui| filter_ui(ui, e, l, t, acts));
     }
     if let Some(p) = &e.problem {
         ui.label(RichText::new(format!("⚠ {p}")).color(t.warn));
@@ -4291,6 +4384,27 @@ fn confirm_ui(ui: &mut Ui, e: &mut Editor, c: &Confirm, l: Lang, t: &Tokens, act
                         acts.push(Act::Discard);
                     }
                     if ui.button(l.t("Keep editing", "Continuer l'édition")).clicked() {
+                        e.confirm = None;
+                    }
+                }
+                Confirm::ChangeType { step, merged } => {
+                    let text = l.t(
+                        "The step shown already gives this column a type. Replace that type, or keep it and add a second conversion after it?",
+                        "L'étape affichée donne déjà un type à cette colonne. Remplacer ce type, ou le garder et ajouter une seconde conversion après lui ?",
+                    );
+                    let r = ui.label(RichText::new(text).color(t.text));
+                    crate::keyboard::live_region(ui.ctx(), r.id, text);
+                    let (ok, why) = (!e.busy, busy_text(l));
+                    if widgets::primary(ui, l.t("Replace the type", "Remplacer le type"), ok, why).clicked() && ok {
+                        e.confirm = None;
+                        acts.push(Act::Retype(merged.clone()));
+                    }
+                    let add = egui::Button::new(l.t("Add a step", "Ajouter une étape"));
+                    if ui.add_enabled(ok, add).why(ok, why).clicked() {
+                        e.confirm = None;
+                        acts.push(Act::Add(step.clone()));
+                    }
+                    if ui.button(l.t("Cancel", "Annuler")).clicked() {
                         e.confirm = None;
                     }
                 }
@@ -4481,7 +4595,8 @@ fn advanced_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<
                 !busy,
                 true,
                 l,
-            );
+            )
+            .why(!busy, busy_text(l));
         });
     let can_format = !busy && !text.trim().is_empty();
     let unchanged = *text == draft;
@@ -4726,6 +4841,8 @@ fn ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
         .collect();
     let changed = e.has_changes();
     let ready = ready && e.advanced.is_none();
+    // the columns of a formula not applied yet are not the step's
+    let ready = ready && !e.live.shown;
     let col_ok = ready && cols > 0;
     let not = not_ready(e, l);
     let pick1 = if ready {
@@ -4851,7 +4968,7 @@ fn ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
                     col_ok,
                     pick1,
                 ) {
-                    acts.push(Act::Form(Form::ChangeType { ty: 0 }));
+                    acts.push(Act::Form(Form::ChangeType { ty: 0, culture: None }));
                 }
             });
             if tbutton(
@@ -5039,10 +5156,7 @@ fn ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
                 if col_ok {
                     egui::Popup::menu(&split).show(|ui| {
                         if ui.button(l.t("By delimiter", "Par délimiteur")).clicked() {
-                            acts.push(Act::Form(Form::Split {
-                                delimiter: ",".into(),
-                                parts: "2".into(),
-                            }));
+                            acts.push(Act::of(crate::pq_tabs::split_delimiter(&first, l)));
                         }
                         if ui
                             .button(l.t("By number of characters", "Par nombre de caractères"))
@@ -5720,13 +5834,19 @@ fn form_ui(ui: &mut Ui, e: &Editor, f: &mut Form, l: Lang, t: &Tokens, acts: &mu
                         ui.label(clip(column, 60));
                         field(ui, l.t("New name", "Nouveau nom"), new_name, 200.0);
                     }
-                    Form::ChangeType { ty } => {
+                    Form::ChangeType { ty, culture } => {
                         ui.label(
                             RichText::new(l.t("Change type", "Modifier le type")).font(theme::bold(13.0)),
                         );
                         ui.label(picked.clone());
                         let types: Vec<&str> = TYPES.iter().map(|x| pick(l, *x)).collect();
                         combo(ui, "pq-type", l.t("Type", "Type##data type"), &types, ty);
+                        let model = l.t("The model's", "Celle du modèle").to_string();
+                        let known = bicraft_locale::Locale::all().iter().map(|c| c.name.to_string());
+                        let all: Vec<String> = std::iter::once(model.clone()).chain(known).collect();
+                        let mut at = culture.take().unwrap_or_else(|| model.clone());
+                        names_combo(ui, "pq-culture", l.t("Culture", "Culture"), &all, &mut at);
+                        *culture = (at != model).then_some(at);
                     }
                     Form::Replace { find, replace } => {
                         ui.label(
@@ -5862,15 +5982,6 @@ fn form_ui(ui: &mut Ui, e: &Editor, f: &mut Form, l: Lang, t: &Tokens, acts: &mu
                             ),
                         );
                     }
-                    Form::Split { delimiter, parts } => {
-                        ui.label(
-                            RichText::new(l.t("Split column", "Fractionner la colonne"))
-                                .font(theme::bold(13.0)),
-                        );
-                        ui.label(picked.clone());
-                        field(ui, l.t("Delimiter", "Délimiteur"), delimiter, 50.0);
-                        field(ui, l.t("Number of columns", "Nombre de colonnes"), parts, 50.0);
-                    }
                     Form::Pivot { values, agg } => {
                         ui.label(
                             RichText::new(l.t("Pivot column", "Pivoter la colonne")).font(theme::bold(13.0)),
@@ -5931,7 +6042,18 @@ fn form_ui(ui: &mut Ui, e: &Editor, f: &mut Form, l: Lang, t: &Tokens, acts: &mu
                         if !picked.is_empty() {
                             ui.label(picked.clone());
                         }
-                        for x in fields.iter_mut() {
+                        // (rows for the parts: how many columns is not asked)
+                        let rows = fields.iter().any(|x| x.key == "rows" && x.value == "true");
+                        for x in fields.iter_mut().filter(|x| !(rows && x.key == "parts")) {
+                            if let FieldKind::Choice(all) = x.kind {
+                                let words: Vec<&str> = all.iter().map(|c| pick(l, *c)).collect();
+                                let mut at = all.iter().position(|c| c.0 == x.value).unwrap_or(0);
+                                combo(ui, x.key, l.t(x.en, x.fr), &words, &mut at);
+                                if let Some(c) = all.get(at) {
+                                    x.value = c.0.to_string();
+                                }
+                                continue;
+                            }
                             let w = match x.kind {
                                 FieldKind::Text | FieldKind::Positions => 140.0,
                                 _ => 70.0,
@@ -6068,6 +6190,8 @@ fn empty_text(l: Lang) -> &'static str {
 pub(crate) fn not_ready(e: &Editor, l: Lang) -> &'static str {
     if e.busy {
         busy_text(l)
+    } else if e.live.shown {
+        crate::pq_live::not_applied(l)
     } else {
         l.t("Select a query first.", "Sélectionnez d'abord une requête.")
     }
@@ -6163,36 +6287,40 @@ fn queries_pane(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, h: f32, acts: 
         });
         let busy = e.busy;
         if let Some(new_name) = e.renaming.as_mut() {
-            let r = ui.label(l.t("New query name", "Nouveau nom de la requête"));
-            ui.add(
-                crate::text_box::TextEdit::singleline(new_name)
-                    .char_limit(256)
-                    .desired_width(180.0),
-            )
-            .labelled_by(r.id);
-            let name = new_name.trim().to_string();
+            let caption = l.t("New query name", "Nouveau nom de la requête");
             let current = e.selected.and_then(|i| e.queries.get(i)).map(|q| q.name.clone());
-            let mut cancel = false;
-            ui.horizontal(|ui| {
-                let ok = !busy && !name.is_empty() && current.as_deref() != Some(name.as_str());
-                if ui
-                    .add_enabled(ok, egui::Button::new(l.t("Rename", "Renommer")))
-                    .why(
-                        ok,
-                        if busy {
-                            busy_text(l)
-                        } else {
-                            l.t("Type another name first.", "Saisissez d'abord un autre nom.")
-                        },
-                    )
-                    .clicked()
-                    && ok
-                {
-                    acts.push(Act::RenameQuery(name.clone()));
-                }
-                if ui.button(l.t("Cancel", "Annuler")).clicked() {
-                    cancel = true;
-                }
+            let cancel = widgets::part(ui, caption, |ui| {
+                let r = ui.label(caption);
+                ui.add(
+                    crate::text_box::TextEdit::singleline(new_name)
+                        .char_limit(256)
+                        .desired_width(180.0),
+                )
+                .labelled_by(r.id);
+                let name = new_name.trim().to_string();
+                let mut cancel = false;
+                ui.horizontal(|ui| {
+                    let ok = !busy && !name.is_empty() && current.as_deref() != Some(name.as_str());
+                    if ui
+                        .add_enabled(ok, egui::Button::new(l.t("Rename", "Renommer")))
+                        .why(
+                            ok,
+                            if busy {
+                                busy_text(l)
+                            } else {
+                                l.t("Type another name first.", "Saisissez d'abord un autre nom.")
+                            },
+                        )
+                        .clicked()
+                        && ok
+                    {
+                        acts.push(Act::RenameQuery(name.clone()));
+                    }
+                    if ui.button(l.t("Cancel", "Annuler")).clicked() {
+                        cancel = true;
+                    }
+                });
+                cancel
             });
             if cancel {
                 e.renaming = None;
@@ -6278,34 +6406,37 @@ fn group_field(ui: &mut Ui, what: &GroupEdit, text: &mut String, busy: bool, l: 
         GroupEdit::Rename(_) => l.t("Group's new name", "Nouveau nom du groupe"),
         GroupEdit::MoveNew(_) => l.t("Move to new group", "Déplacer vers un nouveau groupe"),
     };
-    let r = ui.label(caption);
-    let edit = ui
-        .add(
-            crate::text_box::TextEdit::singleline(text)
-                .char_limit(256)
-                .desired_width(180.0),
-        )
-        .labelled_by(r.id);
-    let ok = !busy && !text.trim().is_empty();
-    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-    ui.horizontal(|ui| {
-        let clicked = ui
-            .add_enabled(ok, egui::Button::new(l.t("OK", "OK")))
-            .why(
-                ok,
-                if busy {
-                    busy_text(l)
-                } else {
-                    l.t("Type a name.", "Saisissez un nom.")
-                },
+    // (a part of its own: its Cancel is told from the others of the window)
+    widgets::part(ui, caption, |ui| {
+        let r = ui.label(caption);
+        let edit = ui
+            .add(
+                crate::text_box::TextEdit::singleline(text)
+                    .char_limit(256)
+                    .desired_width(180.0),
             )
-            .clicked();
-        if (clicked || enter) && ok {
-            acts.push(Act::GroupDone);
-        }
-        if ui.button(l.t("Cancel", "Annuler")).clicked() {
-            acts.push(Act::GroupCancel);
-        }
+            .labelled_by(r.id);
+        let ok = !busy && !text.trim().is_empty();
+        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.horizontal(|ui| {
+            let clicked = ui
+                .add_enabled(ok, egui::Button::new(l.t("OK", "OK")))
+                .why(
+                    ok,
+                    if busy {
+                        busy_text(l)
+                    } else {
+                        l.t("Type a name.", "Saisissez un nom.")
+                    },
+                )
+                .clicked();
+            if (clicked || enter) && ok {
+                acts.push(Act::GroupDone);
+            }
+            if ui.button(l.t("Cancel", "Annuler")).clicked() {
+                acts.push(Act::GroupCancel);
+            }
+        });
     });
 }
 
@@ -6715,10 +6846,10 @@ fn query_props_item(ui: &mut Ui, e: &Editor, i: usize, l: Lang, acts: &mut Vec<A
     }
 }
 
-/// A query's Copy: its M (the window's draft) on the clipboard.
+/// A query's Copy: its name and its M (the window's draft) on the clipboard.
 fn query_copy(ui: &mut Ui, q: &Query, l: Lang) {
     if widgets::small_button(ui, Icon::Copy, l.t("Copy", "Copier"), true, false).clicked() {
-        ui.ctx().copy_text(q.draft.clone());
+        ui.ctx().copy_text(copied_query(&q.name, &q.draft));
         ui.close();
     }
 }
@@ -6925,34 +7056,40 @@ fn step_tools_ui(
     }
     match e.rename.as_mut() {
         Some(new_name) => {
-            let r = ui.label(l.t("New step name", "Nouveau nom d'étape"));
-            ui.add(
-                crate::text_box::TextEdit::singleline(new_name)
-                    .char_limit(256)
-                    .desired_width(200.0),
-            )
-            .labelled_by(r.id);
-            let name = new_name.clone();
-            ui.horizontal(|ui| {
-                let ok = !busy && !name.trim().is_empty() && name != step;
-                if ui
-                    .add_enabled(ok, egui::Button::new(l.t("Rename", "Renommer")))
-                    .why(
-                        ok,
-                        if busy {
-                            busy_text(l)
-                        } else {
-                            l.t("Type another name first.", "Saisissez d'abord un autre nom.")
-                        },
-                    )
-                    .clicked()
-                {
-                    acts.push(Act::Rename(name.trim().to_string()));
-                }
-                if ui.button(l.t("Cancel", "Annuler")).clicked() {
-                    e.rename = None;
-                }
+            let caption = l.t("New step name", "Nouveau nom d'étape");
+            let cancel = widgets::part(ui, caption, |ui| {
+                let mut cancel = false;
+                let r = ui.label(caption);
+                ui.add(
+                    crate::text_box::TextEdit::singleline(new_name)
+                        .char_limit(256)
+                        .desired_width(200.0),
+                )
+                .labelled_by(r.id);
+                let name = new_name.clone();
+                ui.horizontal(|ui| {
+                    let ok = !busy && !name.trim().is_empty() && name != step;
+                    if ui
+                        .add_enabled(ok, egui::Button::new(l.t("Rename", "Renommer")))
+                        .why(
+                            ok,
+                            if busy {
+                                busy_text(l)
+                            } else {
+                                l.t("Type another name first.", "Saisissez d'abord un autre nom.")
+                            },
+                        )
+                        .clicked()
+                    {
+                        acts.push(Act::Rename(name.trim().to_string()));
+                    }
+                    cancel = ui.button(l.t("Cancel", "Annuler")).clicked();
+                });
+                cancel
             });
+            if cancel {
+                e.rename = None;
+            }
         }
         None => {
             if widgets::small_button(
@@ -7048,26 +7185,29 @@ fn step_tools_ui(
 fn step_props_ui(ui: &mut Ui, e: &mut Editor, busy: bool, l: Lang, acts: &mut Vec<Act>) {
     let Some(p) = e.step_props.as_mut() else { return };
     let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape));
-    ui.label(RichText::new(l.t("Step properties", "Propriétés de l'étape")).font(theme::bold(12.0)));
-    let r = ui.label(l.t("Name", "Nom"));
-    let name = ui
-        .add(
-            crate::text_box::TextEdit::singleline(&mut p.name)
-                .char_limit(256)
-                .desired_width(200.0),
-        )
-        .labelled_by(r.id);
-    if std::mem::take(&mut p.focus) {
-        name.request_focus();
-    }
-    let r = ui.label(l.t("Description", "Description"));
-    description_field(ui, &mut p.description, 200.0, r.id);
-    let primary = widgets::Primary {
-        label: l.t("OK", "OK"),
-        enabled: !busy && !p.name.trim().is_empty(),
-        why: l.t("A step needs a name.", "Une étape a besoin d'un nom."),
-    };
-    let footer = widgets::dialog_footer(ui, Some(primary), l.t("Cancel", "Annuler"), |_| {});
+    let title = l.t("Step properties", "Propriétés de l'étape");
+    ui.label(RichText::new(title).font(theme::bold(12.0)));
+    let footer = widgets::part(ui, title, |ui| {
+        let r = ui.label(l.t("Name", "Nom"));
+        let name = ui
+            .add(
+                crate::text_box::TextEdit::singleline(&mut p.name)
+                    .char_limit(256)
+                    .desired_width(200.0),
+            )
+            .labelled_by(r.id);
+        if std::mem::take(&mut p.focus) {
+            name.request_focus();
+        }
+        let r = ui.label(l.t("Description", "Description"));
+        description_field(ui, &mut p.description, 200.0, r.id);
+        let primary = widgets::Primary {
+            label: l.t("OK", "OK"),
+            enabled: !busy && !p.name.trim().is_empty(),
+            why: l.t("A step needs a name.", "Une étape a besoin d'un nom."),
+        };
+        widgets::dialog_footer(ui, Some(primary), l.t("Cancel", "Annuler"), |_| {})
+    });
     if footer.ok() {
         acts.push(Act::StepPropsOk);
     }
@@ -7616,6 +7756,9 @@ fn header_menu(ui: &mut Ui, e: &Editor, cols: &[String], l: Lang, acts: &mut Vec
                     ui.close();
                 }
             }
+            if crate::pq_columns::using_locale(ui, l) {
+                acts.push(Act::Form(crate::pq_columns::locale_form(e, cols)));
+            }
         })
     });
     if !ready {
@@ -7628,10 +7771,7 @@ fn header_menu(ui: &mut Ui, e: &Editor, cols: &[String], l: Lang, acts: &mut Vec
         }));
     }
     if menu_item(ui, l.t("Split column…", "Fractionner la colonne…"), one, why_one) {
-        acts.push(Act::Form(Form::Split {
-            delimiter: ",".into(),
-            parts: "2".into(),
-        }));
+        acts.push(Act::of(crate::pq_tabs::split_delimiter(&first, l)));
     }
     if menu_item(
         ui,
@@ -7819,7 +7959,14 @@ fn cell_menu(ui: &mut Ui, e: &Editor, (column, ty): (&str, &str), v: &Value, l: 
     }
 }
 
-fn preview_ui(ui: &mut Ui, e: &mut Editor, can_allow: bool, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
+fn preview_ui(
+    ui: &mut Ui,
+    e: &mut Editor,
+    elsewhere: Option<&'static str>,
+    l: Lang,
+    t: &Tokens,
+    acts: &mut Vec<Act>,
+) {
     // the columns of a formula not applied yet are not the step's: no command on them
     let busy = e.busy || e.live.shown;
     let why = columns_wait(e, l);
@@ -7846,16 +7993,17 @@ fn preview_ui(ui: &mut Ui, e: &mut Editor, can_allow: bool, l: Lang, t: &Tokens,
             ui.spinner();
         }
         // a file of this computer, whose folder is still to be allowed
-        Some(Err(_)) if can_allow && needs_files(e) => {
-            let text = l.t(
+        Some(Err(_)) if needs_files(e) => {
+            let text = elsewhere.unwrap_or(l.t(
                 "The rows of this query are in a file this report may not read yet.",
                 "Les lignes de cette requête sont dans un fichier que ce rapport ne peut pas encore lire.",
-            );
+            ));
             let r = ui.label(RichText::new(text).color(t.text_dim));
             crate::keyboard::live_region(ui.ctx(), r.id, text);
-            if ui
-                .button(l.t("Allow access to files…", "Autoriser l'accès aux fichiers…"))
-                .clicked()
+            if elsewhere.is_none()
+                && ui
+                    .button(l.t("Allow access to files…", "Autoriser l'accès aux fichiers…"))
+                    .clicked()
             {
                 acts.push(Act::AllowFiles);
             }
@@ -7947,6 +8095,13 @@ fn preview_ui(ui: &mut Ui, e: &mut Editor, can_allow: bool, l: Lang, t: &Tokens,
                                                             ));
                                                             ui.close();
                                                         }
+                                                    }
+                                                    if crate::pq_columns::using_locale(ui, l) {
+                                                        let of = std::slice::from_ref(n);
+                                                        acts.push(Act::GoTo(n.clone()));
+                                                        acts.push(Act::Form(crate::pq_columns::locale_form(
+                                                            e, of,
+                                                        )));
                                                     }
                                                 })
                                             });

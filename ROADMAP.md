@@ -2,14 +2,14 @@
 
 Goal: an open-source, pure-Rust tool, with a CLI and an MCP server, that reads, writes, validates and compiles Power BI files (PBIX, PBIT, PBIP, PBIR) and validates DAX on Windows, Linux and macOS.
 
-**Stage: pre-1.0**, v0.16.1 released on 2026-12-31 ([CHANGELOG.md](CHANGELOG.md)) · next: a
+**Stage: pre-1.0**, v0.16.2 released on 2027-01-01 ([CHANGELOG.md](CHANGELOG.md)) · next: a
 release that closes every open P1 gap, about 160–490 agent hours of planned lots away
 (**estimated**, [docs/roadmap.md](docs/roadmap.md#plan-to-the-next-release)).
 
-This page is the summary. What BIcraft does today is in [docs/FEATURES.md](docs/FEATURES.md); the
+This page is the summary. What BIcraft does today is in [docs/dev/FEATURES.md](docs/dev/FEATURES.md); the
 milestones, the core-workflow gate and the plan are in [docs/roadmap.md](docs/roadmap.md); the
-numbers behind the parity figures are in [docs/target-app-parity.md](docs/target-app-parity.md)
-and [docs/parity-checklist.md](docs/parity-checklist.md); every shortfall is in
+numbers behind the parity figures are in [docs/history/target-app-parity.md](docs/history/target-app-parity.md)
+and [docs/history/parity-checklist.md](docs/history/parity-checklist.md); every shortfall is in
 [docs/gaps.md](docs/gaps.md), ranked at its top.
 
 Status legend: ✅ done · 🔄 in progress · ⏳ next · ⬜ later. Commits use the milestone id (`M1.2: …`).
@@ -18,24 +18,24 @@ Status legend: ✅ done · 🔄 in progress · ⏳ next · ⬜ later. Commits us
 
 Every number is **measured** (with the command that measures
 it) or **estimated** (with its basis). Hours are Opus 5.5 agent hours, including tests, calibrated
-as in [target-app-parity.md](docs/target-app-parity.md#top-20-missing-features-as-a-proposed-order-of-lots)
+as in [target-app-parity.md](docs/history/target-app-parity.md#top-20-missing-features-as-a-proposed-order-of-lots)
 (a gap of size S 3–10, M 10–30, L 30–60, XL 60–150). Speed is never compared with Power BI
-([interoperability.md](docs/interoperability.md#performance-figures)).
+([interoperability.md](docs/dev/interoperability.md#performance-figures)).
 
 | | Value | Kind |
 |---|---|---|
-| **Authoring features** (2026-12-23) | **135 of 145** done (93%), 9 partial, 1 missing; weighted by priority **97%** (P0 99%, P1 97%, P2 93%) | measured: `cargo xtask parity` over [parity-checklist.md](docs/parity-checklist.md) (each row's status a judgement) |
+| **Authoring features** (2026-12-23) | **135 of 145** done (93%), 9 partial, 1 missing; weighted by priority **97%** (P0 99%, P1 97%, P2 93%) | measured: `cargo xtask parity` over [parity-checklist.md](docs/history/parity-checklist.md) (each row's status a judgement) |
 | **Viewer** (2026-12-23) | BIcraft app (desktop and browser) **48 of 56**, weighted 94%; HTML viewer of `bicraft-cli view` 33 of 56, weighted 77%; `bicraft-cli render` 27 of 33, weighted 92% | measured: `cargo xtask parity` |
 | **Desktop UI controls covered** (2026-12-23) | **72%** of 1488 in-scope controls of Desktop 2.160 | measured: `cargo xtask parity` over the 2.160 inventory (controls counted in Desktop as a black box) |
 | Engine commands (2026-12-23) | **368**, each with its button | measured: `cargo xtask parity` counts `COMMANDS` in `crates/engine/src/commands.rs` |
-| Open gaps | <!-- OPEN-GAPS -->**410**: P0 0, P1 13, P2 139, P3 258<!-- /OPEN-GAPS --> | measured: rows of [docs/gaps.md](docs/gaps.md) by priority, written by `cargo xtask plan-check --write` |
+| Open gaps | <!-- OPEN-GAPS -->**428**: P0 0, P1 11, P2 138, P3 279<!-- /OPEN-GAPS --> | measured: rows of [docs/gaps.md](docs/gaps.md) by priority, written by `cargo xtask plan-check --write` |
 | Connectors that run | **82** of about 211 in Desktop 2.160's Get data | measured: the 2.160 inventory ([gaps.md](docs/gaps.md) G21) |
-| **Ready for real work, agent** (CLI, MCP) | **~80%** (was ~70% on 2026-11-18) | estimated: the written formula of [target-app-parity.md](docs/target-app-parity.md#readiness) on today's measured inputs |
+| **Ready for real work, agent** (CLI, MCP) | **~80%** (was ~70% on 2026-11-18) | estimated: the written formula of [target-app-parity.md](docs/history/target-app-parity.md#readiness) on today's measured inputs |
 | **Ready for real work, person in the app** | **~75%** (was ~70% on 2026-11-18) | estimated: same section, discounted by the 2.160 inventory |
 | Hours to the next release | **~160–490** for the twelve planned lots; **~56–220** of them close every open P1 | estimated: per-gap effort sizes, [docs/roadmap.md](docs/roadmap.md#plan-to-the-next-release) |
 | Hours to the top 14 gaps closed | **~120–385** | estimated: [docs/gaps.md](docs/gaps.md#ranked-the-top-14) |
 
-The two readiness figures were estimated on 2026-12-02; the method is written out in [target-app-parity.md](docs/target-app-parity.md#readiness).
+The two readiness figures were estimated on 2026-12-02; the method is written out in [target-app-parity.md](docs/history/target-app-parity.md#readiness).
 
 ### Readiness by audience
 
@@ -64,16 +64,16 @@ BIcraft matches Desktop where files and results need it and is free elsewhere
 
 | Dimension | Ready | Hours to full | Doc |
 |---|---:|---|---|
-| Features (authoring 97% weighted, measured; depth per row not scored) | ~85% | 150–300 | [parity-checklist.md](docs/parity-checklist.md) |
-| UI and workflow (low weight; 72% of Desktop's in-scope controls, measured) | ~65% | 60–120 | [parity-checklist.md](docs/parity-checklist.md#desktop-ui-inventory) |
-| File formats and round trip (every format opens, saves and converts; Desktop 2.158 to 2.161 checked) | ~90% | 20–50 | [FEATURES.md](docs/FEATURES.md#supported-formats), [packaging-verification.md](docs/formats/packaging-verification.md) |
+| Features (authoring 97% weighted, measured; depth per row not scored) | ~85% | 150–300 | [parity-checklist.md](docs/history/parity-checklist.md) |
+| UI and workflow (low weight; 72% of Desktop's in-scope controls, measured) | ~65% | 60–120 | [parity-checklist.md](docs/history/parity-checklist.md#desktop-ui-inventory) |
+| File formats and round trip (every format opens, saves and converts; Desktop 2.158 to 2.161 checked) | ~90% | 20–50 | [FEATURES.md](docs/dev/FEATURES.md#supported-formats), [packaging-verification.md](docs/formats/packaging-verification.md) |
 | Data sources and refresh | ~45% | 200–400 | [data-sources.md](docs/formats/data-sources.md) |
-| DAX and M engine (DAX oracle and signature corpora, M signatures; leftovers G71, G65) | ~85% | 40–90 | [dax-oracle.md](docs/dax-oracle.md) |
+| DAX and M engine (DAX oracle and signature corpora, M signatures; leftovers G71, G65) | ~85% | 40–90 | [dax-oracle.md](docs/dev/dax-oracle.md) |
 | Performance (BIcraft's own numbers only; the 100 M tier measured once) | ~70% | 30–80 | [benchmarks.md](docs/benchmarks.md) |
-| Platforms: Windows x64, Linux x64 and macOS released; the macOS window and a full Linux desktop session not tried by a person | ~75% | 10–30 | [releasing.md](docs/releasing.md), AGENTS.md §5 |
-| Accessibility (AccessKit tree, keyboard to every control and visual, tagged PDF; high contrast not compared with Desktop) | ~70% | 20–50 | [desktop.md](docs/desktop.md#keyboard-navigation-and-screen-readers-2026-11-20) |
+| Platforms: Windows x64, Linux x64 and macOS released; the macOS window and a full Linux desktop session not tried by a person | ~75% | 10–30 | [releasing.md](docs/dev/releasing.md), AGENTS.md §5 |
+| Accessibility (AccessKit tree, keyboard to every control and visual, tagged PDF; high contrast not compared with Desktop) | ~70% | 20–50 | [desktop.md](docs/history/desktop.md#keyboard-navigation-and-screen-readers-2026-11-20) |
 | Localisation (UI in seven languages, six waiting for native reviewers; 70 cultures for formatting and parsing data) | ~50% | 40–80 and native review per language | [locales.md](docs/formats/locales.md) |
-| Automation (CLI, MCP, control channel, server mode) | ahead of Desktop | 0 | [mcp.md](docs/mcp.md), [server-mode.md](docs/server-mode.md) |
+| Automation (CLI, MCP, control channel, server mode) | ahead of Desktop | 0 | [mcp.md](docs/dev/mcp.md), [server-mode.md](docs/dev/server-mode.md) |
 
 ## What is left
 
@@ -98,7 +98,7 @@ all:
   Power Query editor writes when it changes a step (G67), the edges of DAX the public pages leave open
   (G584, G571), visual calculations as Desktop draws them (G71), written files on other releases (G17).
 - **Parity with Desktop 2.160** (coverage in the headline; inventory in
-  [docs/parity-checklist.md](docs/parity-checklist.md) "Desktop UI inventory"): connectors and Get data
+  [docs/history/parity-checklist.md](docs/history/parity-checklist.md) "Desktop UI inventory"): connectors and Get data
   (G21, G58), refresh scope (G130), the Model view (G61), mobile layout (G72), maps (G92). A look that
   differs from Desktop's and changes no file or result is not a goal
   ([docs/gaps.md](docs/gaps.md) "Interoperability first"); features that exist only through a
@@ -154,15 +154,15 @@ Their item tables are in [docs/history/roadmap-done.md](docs/history/roadmap-don
 | M9 | Authoring parity for agent frameworks | ✅ | [details](docs/history/roadmap-done.md#m9-authoring-parity-for-agent-frameworks-) |
 | M10 | Languages and locales | ✅ | [details](docs/history/roadmap-done.md#m10-languages-and-locales-) |
 | M11 | One UI: every command has its button | ✅ | [details](docs/history/roadmap-done.md#m11-one-ui-every-command-has-its-button-) |
-| M12 | Community visuals: seventeen visuals of BIcraft's own | ✅ | [details](docs/history/roadmap-done.md#m12-community-visuals-) |
+| M12 | Community visuals: nineteen visuals of BIcraft's own | ✅ | [details](docs/history/roadmap-done.md#m12-community-visuals-) |
 
 ## Cross-cutting
 
 | Item | Status |
 |---|---|
-| `docs/mcp.md`: MCP tools reference and client configuration | ✅ |
-| Release packaging (Windows, Linux and macOS binaries) | ✅ `cargo xtask dist` ([releasing.md](docs/releasing.md)), locally or by `release.yml` on a `v*` tag |
+| `docs/dev/mcp.md`: MCP tools reference and client configuration | ✅ |
+| Release packaging (Windows, Linux and macOS binaries) | ✅ `cargo xtask dist` ([releasing.md](docs/dev/releasing.md)), locally or by `release.yml` on a `v*` tag |
 | `docs/gaps.md`: ranked list of known shortfalls | ✅ |
 | MAX_PATH guard: Power BI Desktop cannot read files whose full path is ≥ 260 chars (PBIR visual paths are deep). `report.validate`, `file.save`, `project.new` must warn (error with `strict`) when a written path would exceed it, on every OS (output is opened on Windows) | ✅ |
-| Format version watch: every written `$schema`/file version in one table (`bicraft-versions`), `cargo xtask schema-watch` compares it with Microsoft's published schemas (`docs/schema-watch.md`; run by hand, not in CI) | ✅ |
+| Format version watch: every written `$schema`/file version in one table (`bicraft-versions`), `cargo xtask schema-watch` compares it with Microsoft's published schemas (`docs/dev/checks.md`; run by hand, not in CI) | ✅ |
 

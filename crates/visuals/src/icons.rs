@@ -1,6 +1,6 @@
 //! The icons of BIcraft's own visuals (ROADMAP M12.4): one drawing per visual, original work of
 //! the BIcraft contributors, written as marks on the UI icons' 24 × 24 design grid
-//! (docs/design.md §6). The app's Visualizations pane paints them with its icon pen in the
+//! (docs/dev/interface.md, "Icons"). The app's Visualizations pane paints them with its icon pen in the
 //! theme's ink and the blue accent, exactly as it paints the built-in types (`bicraft-ui`
 //! `icons::paint_visual_type`); the engine rasterizes the same marks into each package's 20 × 20
 //! `assets/icon.png`. Nothing is traced from or modelled on any vendor's artwork (AGENTS.md §2).
@@ -66,6 +66,8 @@ pub const BICRAFT_VISUAL_ICONS: &[&str] = &[
     "bicraftCard",
     "bicraftListSlicer",
     "bicraftMatrix",
+    "bicraftMap",
+    "bicraftRing",
 ];
 
 /// The drawing of BIcraft's visual named `name` (its `pbiviz.json` name, ignoring case), `None`
@@ -92,7 +94,9 @@ pub fn bicraft_visual_icon(name: &str) -> Option<Vec<Mark>> {
         "bicraftGaugeKpi" => gauge(),
         "bicraftCard" => card(),
         "bicraftListSlicer" => list_slicer(),
-        _ => matrix(),
+        "bicraftMatrix" => matrix(),
+        "bicraftMap" => map(),
+        _ => ring(),
     })
 }
 
@@ -297,6 +301,48 @@ fn s_curve(a: Pt, b: Pt, n: usize) -> Vec<Pt> {
             )
         })
         .collect()
+}
+
+/// Map: a globe's outline with its meridian and two parallels, and a bubble on it.
+fn map() -> Vec<Mark> {
+    let centre = (11.0, 13.0);
+    let mut meridian = s_curve((11.0, 4.5), (15.0, 13.0), 8);
+    meridian.extend(s_curve((15.0, 13.0), (11.0, 21.5), 8));
+    vec![
+        Mark::Circle {
+            center: centre,
+            radius: 8.5,
+            fill: None,
+            stroke: Some(Tone::Ink(0.7)),
+        },
+        line(&meridian, 1.0, INK_AXIS),
+        line(&[(3.6, 9.5), (18.4, 9.5)], 1.0, INK_AXIS),
+        line(&[(3.6, 16.5), (18.4, 16.5)], 1.0, INK_AXIS),
+        Mark::Circle {
+            center: (17.0, 7.5),
+            radius: 4.0,
+            fill: Some(ACC),
+            stroke: None,
+        },
+    ]
+}
+
+/// Ring: three parts of a ring, the largest in the accent.
+fn ring() -> Vec<Mark> {
+    let part = |from: f32, to: f32, tone: Tone| {
+        let pts: Vec<Pt> = (0..=16)
+            .map(|i| {
+                let a = (from + (to - from) * i as f32 / 16.0) * std::f32::consts::TAU;
+                (12.0 + 6.8 * a.sin(), 12.0 - 6.8 * a.cos())
+            })
+            .collect();
+        line(&pts, 4.2, tone)
+    };
+    vec![
+        part(0.03, 0.47, ACC),
+        part(0.53, 0.77, Tone::Accent(0.6)),
+        part(0.83, 0.97, Tone::Accent(0.35)),
+    ]
 }
 
 /// Sankey: two sources and two destinations joined by crossing flows.

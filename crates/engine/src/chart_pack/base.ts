@@ -12,23 +12,24 @@ import VisualUpdateOptions = powerbi.extensibility.visual.VisualUpdateOptions;
 import { Hit, Out, Prim, paneText, said, textOpts, turn, turnedInput } from "./kit";
 import { contrastOf, contrastPrim } from "./runtime/contrast";
 import { MAX_ROWS, unreadOf } from "./runtime/cuts";
-import { boundRoles, objectValue, rowFormat } from "./runtime/data";
+import { boundRoles, flagOf, mayNotAdd, objectValue, rowFormat } from "./runtime/data";
 import { turnRoot } from "./runtime/direction";
 import { formatValue } from "./runtime/format";
 import { Interactions, Target } from "./runtime/interactions";
-import { clear, landingText, showLanding, showMessage } from "./runtime/landing";
+import { landingText, showLanding, showMessage } from "./runtime/landing";
+import { Framed, autoTitle } from "./runtime/frame";
 import { LegendScroll } from "./runtime/legend";
-import { decorate, freshData, hostTheme, lookSvg, motionAllowed } from "./runtime/paint";
+import { HostTheme, decorate, freshData, hostTheme, iconElement, lookSvg, motionAllowed, runOf, runShape, svgOf } from "./runtime/paint";
+import { Shape, Sheet } from "./runtime/sheet";
 import { Card, Slice, alignment, card, color, dropdown, group, model, number, textInput, toggle, withLook } from "./runtime/formatting";
 import { PLACES } from "./runtime/side_legend";
 import { langOf, word } from "./runtime/strings";
-import { Look, lookFlat } from "./runtime/style";
+import { Look, gridOf, lookFlat } from "./runtime/style";
 import { TextShown, textOf, withText } from "./runtime/textsettings";
 import { TooltipItem, tooltipText } from "./runtime/tooltips";
 import { Unchanged } from "./runtime/unchanged";
 
-const SVG = "http://www.w3.org/2000/svg";
-/** Most primitives drawn. */
+/** Most elements drawn. */
 const MAX_PRIMS = 20000;
 
 /** A role's column of the categorical data view. */
@@ -129,6 +130,24 @@ export function namesOfColumns(cols: (RoleColumn | null)[]): string[] {
     return cols.map((c) => (c ? c.name : ""));
 }
 
+/** The roles whose values a visual of the pack may add up (`SUMMED` of chart_pack.rs). */
+const SUMMED = ["value", "values", "weight"];
+
+/** The names of the measures whose rows may not add up (`mayNotAdd`), for the layouts that add them (cuts.ts `sums`). */
+export function notAdding(dataView: any): string[] | undefined {
+    const cat = dataView && dataView.categorical ? dataView.categorical : null;
+    const vals: any[] = cat && cat.values && typeof cat.values.length === "number" ? cat.values : [];
+    const out: string[] = [];
+    for (let k = 0; k < vals.length && k < 64; k++) {
+        const c = columnOf(vals[k]);
+        const name = Array.from(c.name).slice(0, 80).join("");
+        if (SUMMED.some((r) => hasRole(vals[k], r)) && mayNotAdd(vals[k]) && out.indexOf(name) < 0) {
+            out.push(name);
+        }
+    }
+    return out.length > 0 ? out : undefined;
+}
+
 /** The selection id of a row over the given category columns (undefined without them or a host). */
 export function idOf(host: any, cols: (RoleColumn | null)[], row: number): any {
     if (!host || typeof host.createSelectionIdBuilder !== "function" || row < 0) {
@@ -216,10 +235,10 @@ export function styleOptions(dv: any): { [k: string]: any } {
  */
 export function lineOptions(dv: any): { [k: string]: any } {
     return {
-        gridShow: objectValue(dv, "valueAxis", "gridlineShow", true),
+        gridShow: flagOf(dv, "valueAxis", "gridlineShow"),
         gridColor: objectValue(dv, "valueAxis", "gridlineColor", ""),
         gridWidth: objectValue(dv, "valueAxis", "gridlineThickness", NaN),
-        gridStyle: objectValue(dv, "valueAxis", "gridlineStyle", "solid"),
+        gridStyle: objectValue(dv, "valueAxis", "gridlineStyle", ""),
         axisColor: objectValue(dv, "valueAxis", "axisColor", ""),
         plotColor: objectValue(dv, "plotArea", "color", ""),
         plotTransparency: objectValue(dv, "plotArea", "transparency", NaN),
@@ -260,8 +279,12 @@ export abstract class PackVisual {
     private readonly legend: LegendScroll;
     protected dataView: any = null;
     private readonly unchanged = new Unchanged();
+    private readonly sheet: Sheet;
     protected w = 0;
-    private h = 0;
+    protected h = 0;
+    private readonly frame: Framed;
+    /** The whole visual, its frame included. */
+    private full = { w: 0, h: 0 };
     /** The next drawing plays the entry animation (new data). */
     private fresh = true;
 
@@ -271,6 +294,8 @@ export abstract class PackVisual {
         this.root = document.createElement("div");
         this.root.className = "bicraft-pack " + cls;
         options.element.appendChild(this.root);
+        this.sheet = new Sheet(this.root);
+        this.frame = new Framed(options.element, this.root);
         this.interactions = new Interactions(this.host, this.root);
         this.legend = new LegendScroll(this.root, this.locale, () => this.draw());
     }
@@ -302,13 +327,14 @@ export abstract class PackVisual {
     }
 
     public update(options: VisualUpdateOptions): void {
-        this.unchanged.update(options, this.host, () => this.redraw(options), () => this.interactions.refresh());
+        this.unchanged.update(options, this.host, () => this.sheet.guard(() => this.redraw(options)), () => this.interactions.refresh());
     }
 
     private redraw(options: VisualUpdateOptions): void {
         this.dataView = options.dataViews ? options.dataViews[0] : null;
         this.w = options.viewport ? options.viewport.width : 0;
         this.h = options.viewport ? options.viewport.height : 0;
+        this.full = { w: this.w, h: this.h };
         this.fresh = freshData(options);
         this.changed();
         this.draw();
@@ -317,7 +343,13 @@ export abstract class PackVisual {
     /** The look the visual draws with (its Style options and the report theme). */
     protected look(): Look {
         const input = this.input(this.dataView);
-        return lookFlat(Object.assign({}, input && input.options, styleOptions(this.dataView)), hostTheme(this.host));
+        return lookFlat(Object.assign({}, input && input.options, styleOptions(this.dataView)), this.theme());
+    }
+
+    /** The report's theme, and the identity the visual is drawn in. */
+    private theme(): HostTheme {
+        const dv = this.dataView;
+        return hostTheme(this.host, dv && dv.metadata ? dv.metadata.objects : undefined);
     }
 
     /** The palette option as set (`theme` or `bicraft`). */
@@ -380,11 +412,11 @@ export abstract class PackVisual {
         const L = (text: string) => word(this.locale, text);
         const dv = this.dataView;
         const k = this.look();
-        const style = String(objectValue(dv, "valueAxis", "gridlineStyle", "solid"));
+        const style = String(objectValue(dv, "valueAxis", "gridlineStyle", gridOf(k).style));
         return [
-            toggle("valueAxis", "gridlineShow", L("Gridlines"), objectValue(dv, "valueAxis", "gridlineShow", true)),
+            toggle("valueAxis", "gridlineShow", L("Gridlines"), objectValue(dv, "valueAxis", "gridlineShow", gridOf(k).show)),
             color("valueAxis", "gridlineColor", L("Gridline color"), objectValue(dv, "valueAxis", "gridlineColor", k.grid)),
-            number("valueAxis", "gridlineThickness", L("Gridline width"), objectValue(dv, "valueAxis", "gridlineThickness", 1), 0.5, 10),
+            number("valueAxis", "gridlineThickness", L("Gridline width"), objectValue(dv, "valueAxis", "gridlineThickness", gridOf(k).width), 0.5, 10),
             dropdown("valueAxis", "gridlineStyle", L("Gridline style"), style, lineStyleItems(this.locale)),
             color("valueAxis", "axisColor", L("Axis line color"), objectValue(dv, "valueAxis", "axisColor", k.axis)),
         ];
@@ -435,12 +467,15 @@ export abstract class PackVisual {
         this.root.style.background = contrast ? contrast.background : "";
         this.root.style.setProperty("--bicraft-fg", contrast ? contrast.foreground : "");
         this.root.style.setProperty("--bicraft-focus", contrast ? contrast.selected : "");
-        clear(this.root);
+        this.frame.none();
         const rtl = turnedInput({ options: styleOptions(this.dataView), locale: this.locale });
         turnRoot(this.root, rtl);
         const bound = boundRoles(this.dataView);
         const missing = this.required().filter((r) => bound.indexOf(r.role) < 0);
         const names = missing.map((r) => word(this.locale, r.label));
+        if (bound.length === 0 || missing.length > 0) {
+            this.sheet.none();
+        }
         if (bound.length === 0) {
             showLanding(this.root, this.title(), landingText(this.locale, this.required().map((r) => word(this.locale, r.label))));
             return;
@@ -453,7 +488,11 @@ export abstract class PackVisual {
         input.lang = langOf(this.locale);
         input.locale = this.locale;
         input.options = Object.assign({}, input.options, styleOptions(this.dataView));
-        input.theme = hostTheme(this.host);
+        input.theme = this.theme();
+        const box = this.frame.fit(lookFlat(input.options, input.theme), autoTitle(this.dataView, this.locale), this.full.w, this.full.h, rtl);
+        this.w = box.w;
+        this.h = box.h;
+        input.theme.area = box.area;
         input.text = this.text();
         input.legendFirst = this.legend.first;
         // another visual's selection highlighting this one: the measure's highlighted parts
@@ -465,13 +504,12 @@ export abstract class PackVisual {
         }
         // a data view cut by Power BI, and what the layout leaves out, are said under the drawing
         input.unread = unreadOf(this.dataView);
-        const out = this.turn(input, said(input, this.h, this.maxRows(), (h) => this.layout(input, this.w, h)));
-        const svg = document.createElementNS(SVG, "svg");
-        svg.setAttribute("width", String(this.w));
-        svg.setAttribute("height", String(this.h));
-        lookSvg(svg, this.fresh && motionAllowed(lookFlat(input.options, input.theme).motion, contrast !== null), rtl);
+        input.notAdding = notAdding(this.dataView);
+        const out = this.turn(input, said(input, this.w, this.h, this.maxRows(), (i, w, h) => this.layout(i, w, h)));
+        const shape = svgOf(this.w, this.h, this.sheet.name);
+        lookSvg(shape, motionAllowed(lookFlat(input.options, input.theme).motion, contrast !== null), this.fresh, out.prims.length, rtl);
         this.fresh = false;
-        const drawn: (Element | null)[] = [];
+        const shapes: (Shape | null)[] = [];
         const hitPrims: { [k: number]: boolean } = {};
         for (const hit of out.hits) {
             hitPrims[hit.prim] = true;
@@ -485,56 +523,74 @@ export abstract class PackVisual {
         for (const i of (contrast && out.solid) || []) {
             solid[i] = true;
         }
-        const prims = out.prims.slice(0, MAX_PRIMS);
-        for (let i = 0; i < prims.length; i++) {
+        const prims = out.prims;
+        for (let i = 0, n = 0; i < prims.length && n < MAX_PRIMS; i++, n++) {
+            const end = contrast ? i : runOf(prims, i, hitPrims);
+            if (end > i) {
+                const one = decorate(shape, prims[i], runShape(prims.slice(i, end)));
+                for (; i < end; i++) {
+                    shapes.push(null);
+                }
+                i--;
+                if (one) {
+                    shape.appendChild(one);
+                }
+                continue;
+            }
             const q = contrast ? contrastPrim(prims[i], contrast, hollow[i] ? "hollow" : solid[i] ? "solid" : undefined) : prims[i];
-            const el = decorate(svg, q, element(q));
+            const el = decorate(shape, q, element(q));
             if (el && prims[i].t === "text" && !hitPrims[i]) {
                 // labels let the pointer through to the mark below
                 el.setAttribute("pointer-events", "none");
             }
-            drawn.push(el);
+            shapes.push(el);
             if (el) {
-                svg.appendChild(el);
+                shape.appendChild(el);
             }
         }
         const targets: Target[] = [];
         const ids: any[] = [];
         const tips: TooltipItem[][] = [];
         for (const hit of out.hits) {
-            const el = hit.prim < drawn.length ? drawn[hit.prim] : null;
+            const el = hit.prim < shapes.length ? shapes[hit.prim] : null;
             const pt = el ? this.point(hit) : null;
             if (el && pt) {
-                targets.push({ row: targets.length, el, fade: hit.fade === true });
+                const row = ids.length;
+                // (a mark of several primitives: they fade and are chosen together)
+                for (const n of [hit.prim].concat(hit.more || [])) {
+                    const part = shapes[n];
+                    if (part) {
+                        targets.push({ row, el: part, fade: hit.fade === true, hit: hit.ring === true && !contrast });
+                    }
+                }
                 ids.push(pt.id);
                 tips.push(pt.tip);
             }
         }
-        svg.setAttribute("aria-label", this.interactions.summary(this.title(), targets.length));
-        this.root.appendChild(svg);
-        this.interactions.wire({
-            container: svg,
+        shape.setAttribute("aria-label", this.interactions.summary(this.title(), ids.length));
+        const wiring = {
+            container: shape,
             targets,
             ids: ids.some((id) => id !== undefined) ? ids : [],
-            tooltip: (t) => (t >= 0 && t < tips.length ? tips[t] : []),
-            label: (t) => tooltipText(t >= 0 && t < tips.length ? tips[t] : []),
+            tooltip: (t: number) => (t >= 0 && t < tips.length ? tips[t] : []),
+            label: (t: number) => tooltipText(t >= 0 && t < tips.length ? tips[t] : []),
             contrast,
             rtl,
-        });
+        };
+        this.interactions.wire(wiring, () => this.sheet.show(shape));
+        const svg: Element = shape.el;
+        const drawn = shapes.map((s) => (s ? (s.el as Element) : null));
         this.legend.show(svg, out.legend, contrast ? contrast.foreground : undefined);
         this.wired(svg, out, drawn);
     }
 }
 
-/** The SVG element of a primitive. */
-export function element(p: Prim): Element | null {
-    const el = (name: string, attrs: { [k: string]: any }) => {
-        const e = document.createElementNS(SVG, name);
-        for (const k of Object.keys(attrs)) {
-            e.setAttribute(k, String(attrs[k]));
-        }
-        return e;
-    };
+/** What parts one cut from another in the page. */
+let cuts = 0;
+
+/** The shape of a primitive. */
+export function element(p: Prim): Shape | null {
+    const el = (name: string, attrs: { [k: string]: any }) => new Shape(name, attrs);
     switch (p.t) {
         case "rect":
             return el("rect", { x: p.x, y: p.y, width: Math.max(p.w, 0), height: Math.max(p.h, 0), fill: p.fill, "fill-opacity": p.opacity });
@@ -555,11 +611,34 @@ export function element(p: Prim): Element | null {
             }
             return el("polygon", attrs);
         }
+        case "bands": {
+            // shapes of many outlines, painted one over the other and cut together at the coasts
+            const d = (rings: number[][][]) => rings.map((r) => "M" + r.map((q) => q[0] + "," + q[1]).join("L") + "Z").join("");
+            const g = el("g", { "pointer-events": "none" });
+            if (p.clip.length > 0 && p.bands.length > 0) {
+                const id = `bicraft-cut-${++cuts}`;
+                const clip = el("clipPath", { id });
+                clip.appendChild(el("path", { d: d(p.clip) }));
+                g.appendChild(clip);
+                g.setAttribute("clip-path", `url(#${id})`);
+            }
+            for (const b of p.bands) {
+                const attrs: { [k: string]: any } = { d: d(b.rings), fill: b.fill, "fill-rule": "evenodd" };
+                if (typeof p.stroke === "string") {
+                    attrs.stroke = p.stroke;
+                    attrs["stroke-width"] = 0.5;
+                }
+                g.appendChild(el("path", attrs));
+            }
+            return g;
+        }
+        case "icon":
+            return iconElement(p);
         case "circle":
             return el("circle", { cx: p.cx, cy: p.cy, r: Math.max(p.r, 0), fill: p.fill, "fill-opacity": p.opacity });
         case "text": {
             const t = el("text", { x: p.x, y: p.y, fill: p.fill, "font-size": p.size, "text-anchor": p.anchor, "dominant-baseline": "central" });
-            t.textContent = p.text;
+            t.text = String(p.text);
             return t;
         }
         default:

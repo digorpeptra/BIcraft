@@ -1,4 +1,4 @@
-//! UI speed (docs/ui-perf.md): the window driven as the desktop runs it, the engine session on a
+//! UI speed (docs/dev/checks.md, "What is measured"): the window driven as the desktop runs it, the engine session on a
 //! worker thread and the pages rendered on the render thread, over a generated report (a fact
 //! table of many rows, pages of tables, matrices, charts, cards and slicers). Each scenario
 //! measures the window's frames (egui's layout and the tessellation of what it draws; no GPU) and
@@ -28,7 +28,7 @@
 //!
 //! Budgets are generous (the test profile, a machine shared with builds): they catch a frame
 //! that becomes seconds, not a few per cent. The numbers are printed (`--nocapture`); the
-//! measured ones are in docs/ui-perf.md. The gate runs [`ROWS`]; the nightly path
+//! measured ones are in docs/history/ui-perf.md. The gate runs [`ROWS`]; the nightly path
 //! (`cargo xtask heavy`) runs [`HEAVY_ROWS`].
 
 use std::path::Path;
@@ -76,7 +76,7 @@ static INTERNAL_ERRORS: AtomicUsize = AtomicUsize::new(0);
 const WAIT: Duration = Duration::from_secs(180);
 
 /// Budgets: generous bounds (the test profile on a loaded machine), each several times what
-/// docs/ui-perf.md measured.
+/// docs/history/ui-perf.md measured.
 pub(super) struct Budget {
     /// From the first frame to the first page drawn with its data.
     pub(super) open: Duration,
@@ -1022,6 +1022,8 @@ pub(super) fn window(app: App) -> Harness<'static, App> {
     Harness::builder()
         .with_size(vec2(1600.0, 960.0))
         .with_step_dt(1.0 / 60.0)
+        // (a click at random picks a language this machine has no font for)
+        .allow_missing_glyphs()
         .build_ui_state(
             |ui, app: &mut App| {
                 app.logic(ui.ctx());

@@ -75,8 +75,12 @@ pub(super) fn click(h: &mut Harness<'_, App>, label: &str) {
             .any(|l| s.text(*l) == label)
     });
     if source {
-        h.get_by_label(label).scroll_to_me();
+        // (the source read last is open already: its name heads its page too)
+        h.get_all_by_label(label).next().unwrap().scroll_to_me();
         steps(h, 3);
+        h.get_all_by_label(label).next().unwrap().click();
+        steps(h, 3);
+        return;
     }
     // Data source settings is in Transform data's menu
     if ["Data source settings", "Paramètres de source de données"].contains(&label) {
@@ -814,10 +818,8 @@ fn get_data_postgresql_signs_in_lists_and_previews() {
     .unwrap();
     let make = || {
         let mut s = session();
-        s.pg_settings = Some(bicraft_engine::PgSettings {
-            extra_roots: bicraft_postgres::tls::pem_certificates(fake::CA_PEM).unwrap(),
-            ..bicraft_engine::PgSettings::default()
-        });
+        // its certificate is signed by an authority the system does not know
+        s.pg_settings = Some(bicraft_engine::PgSettings::default());
         s
     };
     let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, make)).with_sync_render();
@@ -839,6 +841,8 @@ fn get_data_postgresql_signs_in_lists_and_previews() {
     type_into(&mut h, "Database", "shop");
     type_into(&mut h, "User name", "reader");
     type_into(&mut h, "Password", "s3cret!");
+    let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/../postgres/testdata/ca.pem");
+    type_into(&mut h, "Authority's file", ca);
     click(&mut h, "Connect");
     let c = last_sent(&h, "source.credentials").expect("Connect stores the user");
     assert_eq!(c["kind"], "postgresql", "{c}");
@@ -2743,6 +2747,7 @@ fn tree_app(lang: &str) -> Harness<'static, App> {
         cube_source: Value::Null,
         cubes: Default::default(),
         focus_first: false,
+        expand_records: false,
     });
     steps(&mut h, 3);
     h

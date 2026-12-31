@@ -1,0 +1,7 @@
+Our own synthetic table, printed by ReportLab (BSD) and encrypted by pikepdf 10.21.0 (MPL-2.0, over
+qpdf), 2026-12-31: a way of encrypting a PDF for each file, with an empty user password and the owner
+password "o" ("secret" to open password.pdf). aes-128.pdf and aes-256.pdf keep their objects in
+streams. No text or code of these programs is in the files, only what they write for any document.
+
+tiny.cff: a font program of ten glyphs that are all one small triangle, with an encoding of its own,
+made by our script with fontTools (MIT), 2026-12-31. No glyph of any font is in it.

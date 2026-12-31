@@ -453,12 +453,16 @@ fn numbers(a: &Args<'_>, flag: bool) -> Result<f64, Fail> {
 /// A cash flow: its day and its amount.
 pub(super) type Flow = (f64, f64);
 
+/// The sum of `of` each flow, rounded once: the same whatever the order of the rows.
+fn over_flows(flows: &[Flow], of: impl Fn(&Flow) -> f64) -> f64 {
+    let mut sum = bicraft_scan::RealSum::NEW;
+    flows.iter().for_each(|f| sum.add(of(f)));
+    sum.value()
+}
+
 fn present_value(flows: &[Flow], first: f64, rate: f64) -> f64 {
     let year = rate.ln_1p() / 365.0;
-    flows
-        .iter()
-        .map(|(day, paid)| paid * (-(day - first) * year).exp())
-        .sum()
+    over_flows(flows, |(day, paid)| paid * (-(day - first) * year).exp())
 }
 
 /// The rate at which `flows` are worth nothing: Newton's method from `guess`, then between two
@@ -466,13 +470,10 @@ fn present_value(flows: &[Flow], first: f64, rate: f64) -> f64 {
 fn internal_rate(flows: &[Flow], first: f64, guess: f64, size: f64) -> Option<f64> {
     let f = |r: f64| present_value(flows, first, r);
     let slope = |r: f64| -> f64 {
-        flows
-            .iter()
-            .map(|(day, paid)| {
-                let years = (day - first) / 365.0;
-                -years * paid * (-(years + 1.0) * r.ln_1p()).exp()
-            })
-            .sum()
+        over_flows(flows, |(day, paid)| {
+            let years = (day - first) / 365.0;
+            -years * paid * (-(years + 1.0) * r.ln_1p()).exp()
+        })
     };
     let mut r = guess;
     for _ in 0..100 {
@@ -627,31 +628,30 @@ fn by_day(flows: &[Flow]) -> Option<Vec<Flow>> {
     }
     let count = (span as usize).saturating_add(1);
     let added = |t: usize| {
-        let mut sums = vec![(0.0f64, 0.0f64, false); count];
+        let mut sums = vec![(bicraft_scan::RealSum::NEW, false); count];
         for (d, paid) in all(t) {
-            if let Some((sum, lost, met)) = sums.get_mut((d - least) as usize) {
-                bicraft_scan::neumaier(sum, lost, *paid);
+            if let Some((sum, met)) = sums.get_mut((d - least) as usize) {
+                sum.add(*paid);
                 *met = true;
             }
         }
         sums
     };
     // (a few tasks at a time: each has a sum for every day)
-    let mut sums = vec![(0.0f64, 0.0f64, false); count];
+    let mut sums = vec![(bicraft_scan::RealSum::NEW, false); count];
     for first in (0..tasks).step_by(16) {
         let n = tasks.saturating_sub(first).min(16);
         let part = |i: usize| added(first.saturating_add(i));
         for own in pool::map(n, part).unwrap_or_else(|| (0..n).map(part).collect()) {
-            for ((sum, lost, met), (s, l, m)) in sums.iter_mut().zip(own).filter(|(_, (_, _, m))| *m) {
-                bicraft_scan::neumaier(sum, lost, s);
-                *lost += l;
-                *met |= m;
+            for ((sum, met), (s, _)) in sums.iter_mut().zip(own).filter(|(_, (_, m))| *m) {
+                sum.merge(&s);
+                *met = true;
             }
         }
     }
-    let days = sums.into_iter().enumerate().filter(|(_, (_, _, met))| *met);
+    let days = sums.into_iter().enumerate().filter(|(_, (_, met))| *met);
     Some(
-        days.map(|(i, (sum, lost, _))| (least + i as f64, sum + lost))
+        days.map(|(i, (sum, _))| (least + i as f64, sum.value()))
             .collect(),
     )
 }
@@ -686,7 +686,7 @@ pub(super) fn worth(up: &str, flows: &[Flow], guess: Option<&V>) -> Result<Optio
     if !(signs && first.1 != 0.0 && guess > -1.0) {
         return Ok(None);
     }
-    let size: f64 = flows.iter().map(|(_, paid)| paid.abs()).sum();
+    let size = over_flows(flows, |(_, paid)| paid.abs());
     let added = by_day(flows);
     let rate = internal_rate(added.as_deref().unwrap_or(flows), first.0, guess, size);
     Ok(rate.map(V::Num))

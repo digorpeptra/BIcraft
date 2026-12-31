@@ -1,6 +1,6 @@
 //! Fuzz smoke test: mutated DuckDB files and `.wal` files must give `Err` or rows, never a
 //! panic, a hang or an unbounded allocation. Mirrors the `duckdb_database` and `duckdb_wal`
-//! cargo-fuzz targets (docs/fuzzing.md).
+//! cargo-fuzz targets (docs/dev/checks.md, "The smoke tests").
 
 use std::path::PathBuf;
 

@@ -145,7 +145,7 @@ second-guessed.
 | Rule | Left out |
 |---|---|
 | `PROVIDE_FORMAT_STRING_FOR_MEASURES` | a measure that gives a text or true/false |
-| `INTEGER_FORMATTING` | a measure that gives no whole number; a format with a thousands separator and no decimals beside a unit or a currency |
+| `INTEGER_FORMATTING` | a measure that gives no whole number; a format with a thousands separator and no decimals beside a unit or a currency; the format `0`, a choice (a year, a number of days) |
 | `PERCENTAGE_FORMATTING` | any percentage format that always shows a digit (`0%`, `0.0%`) |
 | `USE_THE_DIVIDE_FUNCTION_FOR_DIVISION` | divisions by a number written in the formula, not zero |
 | `HIDE_FOREIGN_KEYS` | a column that is on no many side: the rule asks for the name only, which the key it points at often has too |

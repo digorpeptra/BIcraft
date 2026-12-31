@@ -7,7 +7,7 @@
 //! counts, each parameter's name and type and the return type, as BIcraft's type codes (a
 //! primitive kind, `?` when nullable; `any?` is M's `any`, `any` is `anynonnull`). It also lists
 //! the library functions Desktop has that BIcraft lacks, with their counts. The recording method
-//! is in docs/dax-oracle.md "M signatures" and oracle/SOURCE.txt; these tests need neither
+//! is in docs/dev/dax-oracle.md "M signatures" and oracle/SOURCE.txt; these tests need neither
 //! Windows nor Desktop.
 
 use std::collections::BTreeMap;

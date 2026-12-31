@@ -1,4 +1,4 @@
-//! The interaction oracle as tests (docs/interaction-oracle.md), on the committed corpus
+//! The interaction oracle as tests (docs/dev/interaction-oracle.md), on the committed corpus
 //! `testsupport/interaction_oracle/corpus.json` (runs on Linux: no Desktop involved).
 //!
 //! - `observed_queries_match_the_dax_evaluator`: every DAX query Desktop sent during the

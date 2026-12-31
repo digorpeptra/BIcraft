@@ -1,4 +1,4 @@
-//! Rows of a table kept by conditions, in the plan by blocks (`docs/batch-evaluation.md`, "Rows as filters"):
+//! Rows of a table kept by conditions, in the plan by blocks (`docs/dev/engine.md`, "Rows as filters"):
 //! what reads these rows and nothing else is computed under filters that say the same, and no row is listed. A
 //! condition that does not depend on the cell is judged once; one that compares a column with a value of the cell stays such a comparison.
 //!
@@ -32,11 +32,17 @@ pub(super) enum Taken {
     Counted,
     /// The first or the last value of a member, as the rows beyond a limit.
     Beyond,
+    /// The rows of a place in the order of the column compared.
+    Ordered,
+    /// The first rows of a cell by the places of their values.
+    First,
+    /// A scan for each set of lists of values of several columns.
+    Sets,
 }
 
 #[cfg(test)]
 thread_local! {
-    static HITS: std::cell::Cell<[usize; 6]> = const { std::cell::Cell::new([0; 6]) };
+    static HITS: std::cell::Cell<[usize; 9]> = const { std::cell::Cell::new([0; 9]) };
 }
 
 /// Notes the way taken, for the tests.
@@ -53,12 +59,12 @@ pub(super) fn took(_way: Taken) {
 
 /// How many times each way was taken on this thread, in the order of [`Taken`].
 #[cfg(test)]
-pub(in super::super) fn way_hits() -> [usize; 6] {
+pub(in super::super) fn way_hits() -> [usize; 9] {
     HITS.with(std::cell::Cell::get)
 }
 
 /// The conditions on rows that `x` is made of: those of an `&&` one by one.
-fn each_of<'x>(x: &'x X, out: &mut Vec<&'x X>, depth: usize) {
+pub(super) fn each_of<'x>(x: &'x X, out: &mut Vec<&'x X>, depth: usize) {
     match (x, depth < MAX_DEPTH) {
         (X::Both(true, xs), true) => xs.iter().for_each(|x| each_of(x, out, depth.saturating_add(1))),
         _ => out.push(x),
@@ -93,7 +99,13 @@ impl Run<'_, '_, '_> {
     /// conditions. It is not so of the members of another table, which they filter too, nor where another argument takes a filter away.
     pub(super) fn under_rows(&mut self, c: &Calc, x: &X, f: &Rc<Frame>) -> Out<Option<Rc<Frame>>> {
         let plain = c.rows.is_empty() && c.same.is_empty() && c.set.is_empty() && c.when.is_empty();
-        if !plain || !c.selected.is_empty() {
+        // (rows that lead to others by relationships that are not in use here filter by these too)
+        if !plain
+            || !c.selected.is_empty()
+            || c.kept
+                .iter()
+                .any(|k| self.made_by_rels(&k.table, &f.ctx.base.rels, 0).is_some())
+        {
             return Ok(None);
         }
         let of = |k: &Kept| match &k.keeps {
@@ -417,7 +429,7 @@ impl Run<'_, '_, '_> {
     }
 
     /// Whether `x` reads, of what is around the rows `own`, nothing that tells the rows of `f` apart.
-    fn of_member_alone(&mut self, x: &X, own: Rows, f: &Rc<Frame>) -> Out<bool> {
+    pub(super) fn of_member_alone(&mut self, x: &X, own: Rows, f: &Rc<Frame>) -> Out<bool> {
         let needs = self.needs(|r, n| r.needs_x(x, &HashSet::new(), n));
         let others = needs.rows.iter().any(|(r, _)| *r != own)
             || needs.whole.iter().any(|r| *r != own)
