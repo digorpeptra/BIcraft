@@ -1,4 +1,4 @@
-//! A set of combinations of codes, each one number (`docs/storage-engine.md`, "Filters on several
+//! A set of combinations of codes, each one number (`docs/dev/storage-engine.md`, "Filters on several
 //! columns together"): which rows of a table hold one of the pairs a visual filtered by a measure keeps.
 //! Role: filter row column (fast-path)
 //!

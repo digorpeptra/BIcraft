@@ -432,7 +432,8 @@ pub enum Transform {
     KeepColumns(Vec<String>),
     /// (old, new) names.
     RenameColumns(Vec<(String, String)>),
-    ChangeType(Vec<(String, ColumnType)>),
+    /// (column, type), and the culture its texts are read in (none: the model's).
+    ChangeType(Vec<(String, ColumnType)>, Option<String>),
     PromoteHeaders,
     /// (column, descending).
     Sort(Vec<(String, bool)>),
@@ -523,7 +524,7 @@ impl Transform {
             Transform::RemoveColumns(_) => "remove_columns",
             Transform::KeepColumns(_) => "keep_columns",
             Transform::RenameColumns(_) => "rename_columns",
-            Transform::ChangeType(_) => "change_type",
+            Transform::ChangeType(..) => "change_type",
             Transform::PromoteHeaders => "promote_headers",
             Transform::Sort(_) => "sort",
             Transform::RemoveDuplicates(_) => "remove_duplicates",
@@ -548,7 +549,7 @@ impl Transform {
             Transform::RemoveColumns(_) => "Removed Columns".into(),
             Transform::KeepColumns(_) => "Removed Other Columns".into(),
             Transform::RenameColumns(_) => "Renamed Columns".into(),
-            Transform::ChangeType(_) => "Changed Type".into(),
+            Transform::ChangeType(..) => "Changed Type".into(),
             Transform::PromoteHeaders => "Promoted Headers".into(),
             Transform::Sort(_) => "Sorted Rows".into(),
             Transform::RemoveDuplicates(_) => "Removed Duplicates".into(),
@@ -626,7 +627,7 @@ impl Transform {
                     .collect();
                 format!("Table.RenameColumns({p},{{{}}})", items.join(", "))
             }
-            Transform::ChangeType(c) => {
+            Transform::ChangeType(c, culture) => {
                 if c.is_empty() || c.len() > MAX_COLUMNS {
                     return Err(format!("change_type: 1 to {MAX_COLUMNS} columns"));
                 }
@@ -634,7 +635,12 @@ impl Transform {
                     .iter()
                     .map(|(n, t)| format!("{{{}, {}}}", text(n), t.m()))
                     .collect();
-                format!("Table.TransformColumnTypes({p},{{{}}})", items.join(", "))
+                let culture = culture.as_ref().map(|c| format!(", {}", text(c)));
+                format!(
+                    "Table.TransformColumnTypes({p},{{{}}}{})",
+                    items.join(", "),
+                    culture.unwrap_or_default()
+                )
             }
             Transform::PromoteHeaders => format!("Table.PromoteHeaders({p}, [PromoteAllScalars=true])"),
             Transform::Sort(keys) => {

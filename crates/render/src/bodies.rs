@@ -33,7 +33,7 @@ fn line_text(
 
 // --- cards -----------------------------------------------------------------------------------
 
-/// The new card under Fluent 2, as Power BI Desktop 2.161.732.0 drew it (docs/render.md "Third
+/// The new card under Fluent 2, as Power BI Desktop 2.161.732.0 drew it (docs/dev/render.md "Third
 /// reading"): a 16 px label over a 28 px semibold value, inset 17 px in tiles 8 px apart, each
 /// framed with 8 px corners and a 1 px #E6E6E6 outline.
 const FLUENT2_CARD_LABEL_PX: f32 = 16.0;
@@ -43,12 +43,12 @@ const FLUENT2_TILE_GAP: f32 = 8.0;
 const FLUENT2_TILE_RADIUS: f32 = 8.0;
 const FLUENT2_TILE_BORDER: Rgb = Rgb(0xE6, 0xE6, 0xE6);
 
-/// Power BI's classic card (`card`): the first measure's value over its name. The callout's
+/// The figure of a classic card, as written: its first measure, and the column it is in. The callout's
 /// display units and decimals (`labels.labelDisplayUnits` / `labelPrecision`, snapshot
 /// `format.labels`) apply as on data labels ([`crate::fmt::fmt_label`]); auto (0 or unset) with no
 /// decimals keeps the abbreviated value ("910K").
-pub fn card_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
-    let lo = get(&f.raw, "labels");
+pub(crate) fn card_figure(ds: &Dataset, format: &Value, ctx: &Ctx<'_>) -> (usize, String) {
+    let lo = get(format, "labels");
     let units = fin(get(lo, "display_units")).filter(|u| *u != 0.0);
     let prec = fin(get(lo, "precision")).map(|p| p.clamp(0.0, 10.0) as usize);
     let (cols, rows) = (&ds.cols, &ds.rows);
@@ -57,8 +57,6 @@ pub fn card_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
         .enumerate()
         .position(|(i, c)| is_num_col(c, rows, i) && c.rc != crate::data::Rc::Tip)
         .unwrap_or(0);
-    let cf = ds.styles.get(&(0, vi));
-    let col = cols.get(vi);
     let raw = rows
         .first()
         .and_then(|r| r.get(vi))
@@ -76,6 +74,15 @@ pub fn card_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
         };
         if t.is_empty() { ctx.blank() } else { t }
     };
+    (vi, text)
+}
+
+/// Power BI's classic card (`card`): the first measure's value ([`card_figure`]) over its name.
+pub fn card_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
+    let lo = get(&f.raw, "labels");
+    let (vi, text) = card_figure(ds, &f.raw, ctx);
+    let cf = ds.styles.get(&(0, vi));
+    let col = ds.cols.get(vi);
     let label = col.map(|c| c.name.clone()).unwrap_or_default();
     // the category label (`categoryLabels`: show, colour, size)
     let cat = get(&f.raw, "category_labels");
@@ -298,6 +305,55 @@ fn card_tile(cv: &mut Canvas, ctx: &Ctx<'_>, t: &TileText<'_>, x: f32, y: f32, w
 /// (whichever gives tiles nearer a 3:2 shape, or `layout.orientation`: 0 column, 1 row, 2 grid),
 /// label above the value at fixed sizes (classic 18 pt both, themed 12 / 28 pt); with a `Rows`
 /// category, a table of three rows a page: the category on the left, one tile per measure.
+/// The measures a new card shows, by their place among its columns.
+fn card_measures(ds: &Dataset) -> Vec<usize> {
+    (0..ds.cols.len())
+        .filter(|i| {
+            ds.cols
+                .get(*i)
+                .is_some_and(|c| is_num_col(c, &ds.rows, *i) && c.rc != Rc::Tip)
+        })
+        .take(12)
+        .collect()
+}
+
+/// The figure `raw` of a new card (row `k`, column `i`) as its tile writes it, `vo` its `value` format.
+fn tile_figure(raw: &Value, (k, i): (usize, usize), ds: &Dataset, vo: &Value, ctx: &Ctx<'_>) -> String {
+    let units = fin(get(vo, "display_units")).filter(|u| *u != 0.0);
+    let prec = fin(get(vo, "precision")).map(|p| p.clamp(0.0, 10.0) as usize);
+    let own = ds.cf(k, i);
+    if raw.is_null() {
+        return get(vo, "blank_as")
+            .as_str()
+            .map_or_else(|| ctx.blank(), str::to_string);
+    }
+    match raw.as_f64() {
+        Some(x) if units.is_some() || prec.is_some() => {
+            crate::fmt::fmt_label(x, own.as_ref(), &ctx.loc, units, prec)
+        }
+        // display units "auto", like Desktop's new card ("910K")
+        _ => fmt_cell(raw, own.as_ref(), &ctx.loc, true),
+    }
+}
+
+/// The figure of a new card that shows only one, as written.
+pub(crate) fn new_card_figure(ds: &Dataset, format: &Value, ctx: &Ctx<'_>) -> Option<String> {
+    let all = card_measures(ds);
+    let i = match all.as_slice() {
+        [] => return Some(card_figure(ds, format, ctx).1),
+        [i] if ds.cols.len() == 1 => *i,
+        _ => return None,
+    };
+    let raw = ds.rows.first().and_then(|r| r.get(i)).unwrap_or(&Value::Null);
+    Some(tile_figure(
+        raw,
+        (0, i),
+        ds,
+        get(get(format, "card"), "value"),
+        ctx,
+    ))
+}
+
 pub fn card_new_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
     let card = get(&f.raw, "card");
     let (vo, lo, ab, lay) = (
@@ -307,13 +363,7 @@ pub fn card_new_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
         get(card, "layout"),
     );
     let (cols, rows) = (&ds.cols, &ds.rows);
-    let vi: Vec<usize> = (0..cols.len())
-        .filter(|i| {
-            cols.get(*i)
-                .is_some_and(|c| is_num_col(c, rows, *i) && c.rc != Rc::Tip)
-        })
-        .take(12)
-        .collect();
+    let vi = card_measures(ds);
     if vi.is_empty() {
         return card_body(cv, ds, b, f, ctx);
     }
@@ -327,22 +377,7 @@ pub fn card_new_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
     } else {
         (16.0, 28.0 * PT)
     };
-    let units = fin(get(vo, "display_units")).filter(|u| *u != 0.0);
-    let prec = fin(get(vo, "precision")).map(|p| p.clamp(0.0, 10.0) as usize);
-    let blank_as = get(vo, "blank_as").as_str().map(str::to_string);
-    let fmt_v = |raw: &Value, k: usize, i: usize| -> String {
-        let own = ds.cf(k, i);
-        if raw.is_null() {
-            return blank_as.clone().unwrap_or_else(|| ctx.blank());
-        }
-        match raw.as_f64() {
-            Some(x) if units.is_some() || prec.is_some() => {
-                crate::fmt::fmt_label(x, own.as_ref(), &ctx.loc, units, prec)
-            }
-            // display units "auto", like Desktop's new card ("910K")
-            _ => fmt_cell(raw, own.as_ref(), &ctx.loc, true),
-        }
-    };
+    let fmt_v = |raw: &Value, k: usize, i: usize| tile_figure(raw, (k, i), ds, vo, ctx);
     let label_text = sk(lo, "text").to_string();
     let refs = ref_lines(card, ctx);
     // the reference labels' size: their title's (9 pt by default)
@@ -798,7 +833,7 @@ pub(crate) fn unread(cv: &mut Canvas, ctx: &Ctx<'_>, x: f32, y: f32, w: f32) {
     }
 }
 
-/// The multi-row card under Fluent 2, as Power BI Desktop 2.161.732.0 drew it (docs/render.md
+/// The multi-row card under Fluent 2, as Power BI Desktop 2.161.732.0 drew it (docs/dev/render.md
 /// "Third reading"): each card a 2 px #BDBDBD rule at the left, its title 16 px regular in the
 /// first data colour, then rows of items 44 px apart, each its value over its field's name in
 /// 16.8 px (the value in the foreground, the name in the secondary text colour), 12 px after the
@@ -1024,6 +1059,39 @@ fn reordered_line(
 }
 
 /// Text box paragraphs with runs: wrapped to the box (CSS `pre-wrap`, `overflow-wrap: anywhere`).
+/// The words of run `r` of a text box: a bound number is written again in the culture drawn in, as the
+/// visuals write a measure (scaling commas after the decimals included).
+fn run_words(r: &Value, ctx: &Ctx<'_>) -> String {
+    get(r, "value")
+        .as_f64()
+        .filter(|x| x.is_finite())
+        .map(|x| {
+            let cf = crate::fmt::ColFmt {
+                fmt: sk(r, "format").chars().take(200).collect(),
+                kind: "measure".into(),
+                data_type: "double".into(),
+            };
+            crate::fmt::fmt_val(x, Some(&cf), &ctx.loc, false)
+        })
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| sk(r, "text").to_string())
+}
+
+/// The words of text box `v` on one line.
+pub(crate) fn text_words(v: &Value, ctx: &Ctx<'_>) -> String {
+    let lines: Vec<String> = arr(get(get(v, "text"), "paragraphs"))
+        .iter()
+        .take(500)
+        .map(|p| {
+            let runs = arr(get(p, "runs")).iter().take(500);
+            runs.map(|r| run_words(r, ctx)).collect::<String>()
+        })
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+    lines.join(" ")
+}
+
 pub fn text_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
     let turned = crate::reads_rtl(v);
     let t = get(v, "text");
@@ -1060,7 +1128,7 @@ pub fn text_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
                         };
                         let sz = nk(r, "font_size", 0.0);
                         // a run without a size: Desktop 2.161.732.0's 14 px under the
-                        // Fluent 2 base theme (docs/render.md *Fluent 2 details*)
+                        // Fluent 2 base theme (docs/dev/render.md *Fluent 2 details*)
                         let size = if sz > 0.0 {
                             clampf(sz as f32, 4.0, 200.0) * PT
                         } else if ctx.fluent2 && !ctx.classic {
@@ -1078,22 +1146,7 @@ pub fn text_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
                             .italic(get(r, "italic") == &Value::Bool(true));
                         let color = Rgb::from_value(get(r, "color")).unwrap_or(ctx.fg);
                         let ul = get(r, "underline") == &Value::Bool(true) || !sk(r, "url").is_empty();
-                        // a bound number: written again in the culture drawn in
-                        let text = get(r, "value")
-                            .as_f64()
-                            .filter(|x| x.is_finite())
-                            .map(|x| {
-                                // as the visuals write a measure (scaling commas after the
-                                // decimals included)
-                                let cf = crate::fmt::ColFmt {
-                                    fmt: sk(r, "format").chars().take(200).collect(),
-                                    kind: "measure".into(),
-                                    data_type: "double".into(),
-                                };
-                                crate::fmt::fmt_val(x, Some(&cf), &ctx.loc, false)
-                            })
-                            .filter(|t| !t.is_empty())
-                            .unwrap_or_else(|| sk(r, "text").to_string());
+                        let text = run_words(r, ctx);
                         let url = Some(sk(r, "url")).filter(|u| !u.is_empty()).map(Arc::from);
                         Some((text.chars().take(20_000).collect(), f, color, ul, url))
                     })
@@ -1170,6 +1223,7 @@ pub fn text_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
             break;
         }
         let direction = bidi::paragraph(&runs.iter().map(|r| r.0.as_str()).collect::<String>());
+        let direction = cv.direction_of(direction);
         // split runs into words and spaces
         let mut pieces: Vec<Piece> = Vec::new();
         for (text, f, c, ul, url) in runs {
@@ -1611,15 +1665,34 @@ pub fn placeholder_frame(cv: &mut Canvas, b: Bx, ctx: &Ctx<'_>) {
 /// The height of a placeholder's line, in text sizes.
 pub const PLACEHOLDER_LINE: f32 = 1.4;
 
-/// The placeholder's lines (empty ones left out), centred in `b`, the first semibold.
+/// The placeholder's lines (empty ones left out), centred in `b`, the first semibold. A line longer than the
+/// visual is wide goes on under itself while there is room.
 pub fn placeholder_lines(cv: &mut Canvas, lines: &[String], b: Bx, ctx: &Ctx<'_>) {
     let px = ctx.px;
     let lines: Vec<&String> = lines.iter().filter(|l| !l.is_empty()).collect();
-    let total = lines.len() as f32 * px * PLACEHOLDER_LINE;
-    let mut y = (b.h - total) / 2.0 + px * PLACEHOLDER_LINE / 2.0;
+    let face = |i: usize| font(ctx, px).weight(if i == 0 { 600 } else { 400 });
+    let w = b.w - 8.0;
+    // the rows there is room for past one a line
+    let mut spare = ((b.h / (px * PLACEHOLDER_LINE)).floor().max(0.0) as usize).saturating_sub(lines.len());
+    let mut rows: Vec<(usize, String)> = Vec::new();
     for (i, l) in lines.iter().enumerate() {
-        let f = font(ctx, px).weight(if i == 0 { 600 } else { 400 });
-        let t = ctx.fonts.fit(&f, l, b.w - 8.0);
+        let f = face(i);
+        let wrapped = match ctx.fonts.measure(&f, l) > w {
+            true => crate::keyinf::wrap(ctx, &f, l, w),
+            false => Vec::new(),
+        };
+        let more = wrapped.len().saturating_sub(1);
+        if more == 0 || more > spare {
+            rows.push((i, ctx.fonts.fit(&f, l, w)));
+        } else {
+            spare -= more;
+            rows.extend(wrapped.into_iter().map(|t| (i, t)));
+        }
+    }
+    let total = rows.len() as f32 * px * PLACEHOLDER_LINE;
+    let mut y = (b.h - total) / 2.0 + px * PLACEHOLDER_LINE / 2.0;
+    for (i, t) in rows {
+        let f = face(i);
         line_text(cv, ctx, &t, f, ctx.muted, b.w / 2.0, y, Anchor::Middle);
         y += px * PLACEHOLDER_LINE;
     }
@@ -1757,7 +1830,7 @@ pub fn bookmark_nav_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>, page_
 /// BI Desktop 2.161.732.0 drew them in the Fluent 2 theme and in a dark theme over it: each page a
 /// button filled with the theme's background, a 1 px #D1D1D1 outline and 14 px regular text in
 /// the theme's foreground; the current page filled with the first data colour darkened by 40 %
-/// (#118DFF gives #0A5599) and its text in the theme's background; no accent bar (docs/render.md,
+/// (#118DFF gives #0A5599) and its text in the theme's background; no accent bar (docs/dev/render.md,
 /// "Desktop capture of the render test report"). (property, default state, selected state).
 fn fluent2_nav(ctx: &Ctx<'_>) -> [(&'static str, Rgb, Rgb); 3] {
     let outline = Rgb(0xd1, 0xd1, 0xd1);
@@ -1905,7 +1978,7 @@ fn nav_buttons(
             _ => (x + bw / 2.0, Anchor::Middle),
         };
         // a Fluent 2 page navigator wraps a long label onto two lines, then cuts it with "…"
-        // (Desktop 2.161.732.0, docs/render.md "Desktop capture of the render test report");
+        // (Desktop 2.161.732.0, docs/dev/render.md "Desktop capture of the render test report");
         // otherwise one line, cut
         let lines = if fluent {
             nav_lines(ctx, &f, label, bw - 12.0, bh)

@@ -549,3 +549,225 @@ mod figures_a_page_showed_wrong {
         assert!(met[0] > 1 && met[1] == 4, "{met:?}");
     }
 }
+
+/// The type of each column of the answer.
+fn types(s: &mut Session, q: &str) -> Vec<String> {
+    let got = by_blocks(s, q).0.unwrap();
+    let columns = got["results"][0]["columns"].as_array().unwrap().clone();
+    columns
+        .iter()
+        .map(|c| c["type"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// `GENERATESERIES` gives a column of the type of its values, whichever of its three arguments says it: amounts, dates, whole
+/// or decimal numbers (<https://learn.microsoft.com/dax/generateseries-function-dax>, "data type"). What reads the column goes by it.
+#[test]
+fn a_series_has_the_type_of_its_values() {
+    let mut s = model(&[("T", PAIRS)]);
+    let day = "DATE(2024, 1, 1)";
+    for (args, want) in [
+        ("CURRENCY(1), 3".to_string(), "decimal"),
+        ("1, 3, CURRENCY(1)".into(), "decimal"),
+        ("CURRENCY(1), 2, 0.5".into(), "decimal"),
+        (format!("{day}, {day} + 2"), "dateTime"),
+        (format!("{day}, {day} + 1, 0.5"), "dateTime"),
+        ("1, 3".into(), "int64"),
+        ("1, 2, 0.5".into(), "double"),
+    ] {
+        let q = format!("EVALUATE GENERATESERIES({args})");
+        assert_eq!(types(&mut s, &q), [want], "{q}");
+        let q = format!("EVALUATE SELECTCOLUMNS(GENERATESERIES({args}), \"y\", [Value] + 1)");
+        assert_eq!(types(&mut s, &q), [want], "{q}");
+    }
+    // a third of an amount has four decimals
+    let q = "EVALUATE ROW(\"x\", SUMX(GENERATESERIES(CURRENCY(1), 3), [Value]) / 7)";
+    assert_eq!(rows(&mut s, q), Ok(vec![vec![json!(0.8571)]]));
+}
+
+/// An amount and a decimal number that is whole are a decimal number, in a model without an amount too, wherever the decimal
+/// one is held (docs/formats/dax-functions.md, "Currency arithmetic").
+#[test]
+fn a_whole_decimal_number_in_a_variable_is_a_decimal_number() {
+    let mut s = model(&[("T", PAIRS)]);
+    s.execute(
+        "measure.add",
+        &json!({"table": "T", "name": "Two", "expression": "2.0"}),
+    )
+    .unwrap();
+    let want = json!([[3.0 / 7.0]]);
+    let x = |of: &str| format!("EVALUATE ROW(\"x\", {of})");
+    let queries = [
+        x("VAR r = 2.0 RETURN (CURRENCY(1) + r) / 7"),
+        x("VAR a = CURRENCY(1) VAR r = 2.0 VAR z = a + r RETURN z / 7"),
+        x("(CURRENCY(1) + [Two]) / 7"),
+        x("(CURRENCY(1) + SUMX({2.0}, [Value])) / 7"),
+        x("SUMX({1}, CURRENCY(1) + 2.0) / 7"),
+        // (a table of one value is that value, in a variable as written in its place)
+        x("(CURRENCY(1) + {2.0}) / 7"),
+        x("VAR t = {2.0} RETURN (CURRENCY(1) + t) / 7"),
+        "DEFINE VAR r = 2.0 EVALUATE ROW(\"x\", (CURRENCY(1) + r) / 7)".into(),
+    ];
+    let all: Vec<(&str, Value)> = queries.iter().map(|q| (q.as_str(), want.clone())).collect();
+    asked(&mut s, &all);
+    // (beside a whole number it is an amount)
+    asked(
+        &mut s,
+        &[(&x("VAR r = 2 RETURN (CURRENCY(1) + r) / 7"), json!([[0.4286]]))],
+    );
+}
+
+/// The product of two whole numbers of over 2^26 is whole through any variable: one written in hundreds of parts, one of fifteen
+/// read one through another, one within as many `IF`.
+#[test]
+fn a_product_is_whole_through_long_and_deep_definitions() {
+    let big = 3_037_000_407i64;
+    let table = format!("#table(type table [b=Int64.Type], {{{{{big}}}}})");
+    let mut s = model(&[("T", table.as_str())]);
+    let long = format!("MAX(T[b]){}", " + 0".repeat(700));
+    let through: String = (1..15).map(|i| format!(" VAR v{i} = v{} + 0", i - 1)).collect();
+    let within = (0..15).fold("MAX(T[b])".to_string(), |x, _| format!("IF(TRUE(), {x}, 0)"));
+    let want = json!([[big * big]]);
+    for of in [
+        format!("VAR a = {long} RETURN a * a"),
+        format!("VAR v0 = MAX(T[b]){through} RETURN v14 * v14"),
+        format!("VAR a = {within} RETURN a * a"),
+    ] {
+        // (as text: a double near it is equal to it for `alike`)
+        let got = rows(&mut s, &format!("EVALUATE ROW(\"x\", {of})")).map(|r| json!(r));
+        assert_eq!(got.map(|g| g.to_string()), Ok(want.to_string()), "{}", &of[..60]);
+    }
+}
+
+/// A definition of a query may read one written after it, and a measure may belong to a table that the query alone has.
+#[test]
+fn a_querys_definitions_are_read_wherever_they_are_written() {
+    let mut s = model(&[("T", PAIRS)]);
+    asked(
+        &mut s,
+        &[
+            (
+                "DEFINE TABLE A = FILTER(B, B[Value] > 1) TABLE B = {1, 2, 3} EVALUATE A ORDER BY A[Value]",
+                json!([[2], [3]]),
+            ),
+            (
+                "DEFINE COLUMN T[y] = T[w] * 2 COLUMN T[w] = T[k] + 1 EVALUATE SELECTCOLUMNS(T, \"y\", T[y]) ORDER BY [y]",
+                json!([[4], [6], [8]]),
+            ),
+            ("DEFINE VAR a = b + 1 VAR b = 1 EVALUATE {a}", json!([[2]])),
+            (
+                "DEFINE TABLE U = {1, 2, 3} MEASURE U[m] = SUM(U[Value]) EVALUATE SUMMARIZECOLUMNS(U[Value], \"x\", [m]) ORDER BY U[Value]",
+                json!([[1, 1], [2, 2], [3, 3]]),
+            ),
+            (
+                "DEFINE MEASURE U[m] = COUNTROWS(U) TABLE U = {1, 2, 3} EVALUATE ROW(\"x\", U[m])",
+                json!([[3]]),
+            ),
+            (
+                "DEFINE TABLE T = SELECTCOLUMNS(T, \"a\", T[k]) MEASURE T[s] = SUM(T[a]) EVALUATE ROW(\"x\", [s])",
+                json!([[6]]),
+            ),
+        ],
+    );
+}
+
+/// A calculated column that is an error, the key of an inactive relationship, stops the questions that follow it and no other:
+/// a sum by a column of the other table was refused for it.
+#[test]
+fn a_key_in_error_stops_what_follows_its_relationship_alone() {
+    let mut s = model(&[
+        ("T", PAIRS),
+        (
+            "D",
+            "#table(type table [k=Int64.Type, n=text], {{1,\"a\"},{2,\"b\"},{3,\"c\"}})",
+        ),
+    ]);
+    for (id, p) in [
+        ("relationship.add", json!({"from": "T[k]", "to": "D[k]"})),
+        (
+            "column.add",
+            json!({"table": "T", "name": "bad", "expression": "IF(T[k] = 2, ERROR(\"no key\"), T[k])", "data_type": "int64"}),
+        ),
+        (
+            "relationship.add",
+            json!({"from": "T[bad]", "to": "D[k]", "active": false}),
+        ),
+        (
+            "measure.add",
+            json!({"table": "T", "name": "Total", "expression": "SUM(T[z])"}),
+        ),
+    ] {
+        s.execute(id, &p).unwrap();
+    }
+    let by = |of: &str| format!("EVALUATE SUMMARIZECOLUMNS(D[n], \"x\", {of}) ORDER BY D[n]");
+    let want = json!([["a", 2], ["b", 1], ["c", 3]]);
+    asked(
+        &mut s,
+        &[
+            (&by("[Total]"), want),
+            ("EVALUATE ROW(\"x\", COUNTROWS(ALL(D)))", json!([[3]])),
+        ],
+    );
+    let why = rows(&mut s, &by("CALCULATE([Total], USERELATIONSHIP(T[bad], D[k]))")).unwrap_err();
+    assert!(why.contains("no key"), "{why}");
+}
+
+/// Where two columns end in an error, the one told is that of the first row that has one.
+#[test]
+fn the_error_told_is_the_first_rows() {
+    let mut s = model(&[("T", PAIRS)]);
+    let q = "EVALUATE SUMMARIZECOLUMNS(T[k], \"a\", IF(MAX(T[k]) = 3, PERCENTILE.INC(T[z], 2)), \
+             \"b\", IF(MAX(T[k]) = 2, PERCENTILE.EXC(T[z], 2)))";
+    let why = rows(&mut s, q).unwrap_err();
+    assert!(why.contains("PERCENTILE.EXC"), "{why}");
+    let why = rows(&mut s, &q.replace("= 3", "= 2")).unwrap_err();
+    assert!(why.contains("PERCENTILE.INC"), "{why}");
+}
+
+/// A statistic is the same whatever the order of its rows: the least squares, the geometric mean and the value of cash flows
+/// add their terms without an error, then round once.
+#[test]
+fn statistics_do_not_depend_on_the_order_of_the_rows() {
+    let mut s = model(&[("T", PAIRS)]);
+    let points: Vec<(i32, f64, f64)> = (1..=40)
+        .map(|i| {
+            (
+                i,
+                f64::from(i * 7 % 41) / 10.0,
+                f64::from(i * 11 % 43) * 1.1 + 0.1,
+            )
+        })
+        .collect();
+    let written = |rev: bool| {
+        // (the first flow stays first: the others are worth less from its day)
+        let mut p = points.clone();
+        if rev {
+            p[1..].reverse();
+        }
+        let rows: Vec<String> = p
+            .iter()
+            .map(|(i, x, y)| {
+                format!("{{{i}, {x:?}, {y:?}, DATE(2024, 1, {i})}}")
+                    .replace("{", "(")
+                    .replace("}", ")")
+            })
+            .collect();
+        format!("{{{}}}", rows.join(", "))
+    };
+    for f in [
+        "GEOMEANX(t, [Value3])",
+        "XNPV(t, [Value3], [Value4], 0.07)",
+        "MAXX(LINESTX(t, [Value3], [Value2]), [Slope1])",
+        "MAXX(LINESTX(t, [Value3], [Value2]), [StandardErrorIntercept])",
+    ] {
+        let ask = |s: &mut Session, rev: bool| {
+            rows(
+                s,
+                &format!("EVALUATE ROW(\"x\", VAR t = {} RETURN {f})", written(rev)),
+            )
+        };
+        let (a, b) = (ask(&mut s, false), ask(&mut s, true));
+        assert!(a.is_ok(), "{f}: {a:?}");
+        assert_eq!(a, b, "{f}");
+    }
+}

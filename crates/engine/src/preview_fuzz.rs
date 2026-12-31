@@ -1,5 +1,5 @@
 //! The fuzzers' entry to the files BIcraft keeps between sessions in this user's cache folder: private readers, met
-//! nowhere with bytes of one's choice (docs/fuzzing.md, `kept_files`).
+//! nowhere with bytes of one's choice (docs/dev/fuzzing.md, `kept_files`).
 //!
 //! Role: test cache-file
 

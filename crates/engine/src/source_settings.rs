@@ -33,8 +33,36 @@ pub use bicraft_data::privacy::Level as PrivacyLevel;
 const MAX_SECRET: usize = 16 * 1024;
 /// Longest data source name accepted, in bytes.
 const MAX_SOURCE: usize = 8 * 1024;
+/// Largest file of certificate authorities read, in bytes.
+const MAX_AUTHORITY: u64 = 4 * 1024 * 1024;
 /// Most privacy levels a session keeps.
 const MAX_LEVELS: usize = 1000;
+
+/// The certificate authorities of the file `ca_file` names, for the connector to trust beside the
+/// system's: a server's certificate and name stay checked.
+pub(crate) fn authority(p: &Value) -> Result<Option<Vec<Vec<u8>>>, String> {
+    use std::io::Read as _;
+    let Some(path) = opt_str(p, "ca_file")?.map(str::trim).filter(|x| !x.is_empty()) else {
+        return Ok(None);
+    };
+    let fail = |why: String| format!("the authority's file {path}: {why}");
+    let mut text = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_AUTHORITY).read_to_end(&mut text))
+        .map_err(|e| fail(bicraft_env::files::plain(&e.to_string()).into_owned()))?;
+    bicraft_data::wire::tls::pem_certificates(&text)
+        .map(Some)
+        .map_err(fail)
+}
+
+/// Adds `more` to the authorities a connector trusts, each once.
+pub(crate) fn trust(roots: &mut Vec<Vec<u8>>, more: Vec<Vec<u8>>) {
+    for c in more {
+        if !roots.contains(&c) {
+            roots.push(c);
+        }
+    }
+}
 
 /// The user's privacy settings in a session (`Session::privacy`): never read from or saved with a
 /// file. The desktop app keeps the levels in its settings and sets them again in each session.
@@ -856,6 +884,10 @@ pub(crate) fn source_settings(s: &Session, p: &Value) -> Result<Value, String> {
             if let Some(si) = sign_in {
                 v["sign_in"] = si;
             }
+            if kind == "databricks" {
+                let own = s.cloud_tokens.links(&shown);
+                v["external_links"] = json!(own.unwrap_or_else(|| crate::cloud_tokens::links_by_default(s)));
+            }
             v
         })
         .collect();
@@ -888,6 +920,41 @@ mod tests {
         assert_eq!(kind_param(&json!({})), Ok("web"));
         let e = kind_param(&json!({"kind": "nope"})).unwrap_err();
         assert!(e.contains("opensearch"), "{e}");
+    }
+
+    /// A server whose certificate a company signed: its authority's file is read with the login, for
+    /// that connector alone; a file that holds no certificate is refused and stores no login.
+    #[test]
+    fn an_authority_is_trusted_by_its_connector_only() {
+        let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/../postgres/testdata/ca.pem");
+        for kind in ["postgresql", "mysql", "mariadb", "sqlserver"] {
+            let mut s = Session::new();
+            let login = |ca: &str| json!({"kind": kind, "server": "db.example.com", "user": "u", "password": "p", "ca_file": ca});
+            for bad in [
+                concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
+                "no/such/file.pem",
+            ] {
+                let e = s.execute("source.credentials", &login(bad)).unwrap_err();
+                assert!(e.contains("authority"), "{kind}: {e}");
+            }
+            let trusted = |s: &Session| {
+                [
+                    s.pg_settings.as_ref().map_or(0, |x| x.extra_roots.len()),
+                    s.mysql_settings.as_ref().map_or(0, |x| x.extra_roots.len()),
+                    s.sql_settings.as_ref().map_or(0, |x| x.extra_roots.len()),
+                ]
+            };
+            assert_eq!(trusted(&s), [0, 0, 0], "{kind}");
+            for _ in 0..2 {
+                s.execute("source.credentials", &login(ca)).unwrap();
+            }
+            let want = match kind {
+                "postgresql" => [1, 0, 0],
+                "sqlserver" => [0, 0, 1],
+                _ => [0, 1, 0],
+            };
+            assert_eq!(trusted(&s), want, "{kind}");
+        }
     }
 
     #[test]

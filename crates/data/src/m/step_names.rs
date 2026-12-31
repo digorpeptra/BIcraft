@@ -42,7 +42,7 @@ fn french(t: &Transform) -> String {
         Transform::RemoveColumns(_) => "Colonnes supprimées".into(),
         Transform::KeepColumns(_) => "Autres colonnes supprimées".into(),
         Transform::RenameColumns(_) => "Colonnes renommées".into(),
-        Transform::ChangeType(_) => "Type modifié".into(),
+        Transform::ChangeType(..) => "Type modifié".into(),
         Transform::PromoteHeaders => "En-têtes promus".into(),
         Transform::Sort(_) => "Lignes triées".into(),
         Transform::RemoveDuplicates(_) => "Doublons supprimés".into(),

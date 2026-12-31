@@ -94,6 +94,14 @@ fn holds(p: &Pred, cols: &[RemoteColumn], row: &[RemoteValue]) -> bool {
         Pred::IsNull(c) => cell(c) == RemoteValue::Null,
         // the fake compares text exactly, as the source does under the binary collation
         Pred::Collated { pred, .. } => holds(pred, cols, row),
+        Pred::Not(p) => !holds(p, cols, row),
+        Pred::AnyCase { column, values, .. } => match cell(column) {
+            RemoteValue::Text(t) => {
+                let same = |v: &String| v.eq_ignore_ascii_case(t.trim_end_matches(' '));
+                values.iter().any(same) || t.chars().any(|c| !(' '..='~').contains(&c))
+            }
+            _ => false,
+        },
         Pred::In { column, values } => values.iter().any(|v| {
             holds(
                 &Pred::Compare {
@@ -425,6 +433,12 @@ impl Source for FakeSource {
         true
     }
     fn folds_upper_key(&self) -> bool {
+        true
+    }
+    fn folds_any_case(&self) -> bool {
+        true
+    }
+    fn folds_not(&self) -> bool {
         true
     }
     fn folds_union(&self) -> bool {
@@ -1190,9 +1204,15 @@ fn diagnose_keeps_the_source_requests() {
 
 /// `table`'s rows as sorted text, numbers compared by value (groups come in the source's order).
 fn rows_by_value(t: &TableData) -> Vec<Vec<String>> {
+    let mut rows = rows_in_order(t);
+    rows.sort();
+    rows
+}
+
+fn rows_in_order(t: &TableData) -> Vec<Vec<String>> {
     let cols = t.columns();
     let n = t.row_count();
-    let mut rows: Vec<Vec<String>> = (0..n)
+    (0..n)
         .map(|i| {
             cols.iter()
                 .map(|c| match &c.values[i] {
@@ -1203,9 +1223,7 @@ fn rows_by_value(t: &TableData) -> Vec<Vec<String>> {
                 })
                 .collect()
         })
-        .collect();
-    rows.sort();
-    rows
+        .collect()
 }
 
 #[test]
@@ -1540,6 +1558,48 @@ fn collated_text_groups_and_filters_only_for_stored_text() {
         table_queries("labels", sort, true)
             .iter()
             .all(|q| q.sort.is_empty())
+    );
+}
+
+/// A list of texts in any case goes to the source only for a caller that filters the rows again
+/// ([`crate::SourceOptions::wider_text`]): the source sends more of them than M keeps.
+#[test]
+fn texts_in_any_case_fold_only_where_more_may_come() {
+    let steps = "Result = Table.SelectRows(TableSource, each List.Contains({\"X \", \"é\"}, \
+                 Text.TrimEnd([code], \" \"), Comparer.OrdinalIgnoreCase))";
+    let sent = |wider: bool| {
+        let (mut opts, log) = fake(None);
+        opts.stored_text = true;
+        opts.wider_text = wider;
+        load_m_with(&template("labels", steps), &opts).unwrap();
+        let queries = log.lock().unwrap().queries.clone();
+        queries.into_iter().flat_map(|q| q.filter).collect::<Vec<_>>()
+    };
+    assert_eq!(sent(false), Vec::new());
+    // (a text beyond ASCII comes with the others beyond it)
+    let any = Pred::AnyCase {
+        column: "code".into(),
+        values: vec!["X".into()],
+        collation: Some("BIN"),
+    };
+    assert_eq!(sent(true), vec![any]);
+}
+
+/// `p <> true` keeps the rows `p` is null for, as M does; `not p` is left to the evaluator, which refuses
+/// a null there.
+#[test]
+fn a_contrary_folds_with_the_rows_of_no_value() {
+    let steps = |f: &str| format!("Result = Table.SelectRows(TableSource, each {f})");
+    let not = |q: &RemoteQuery| q.filter.iter().any(|p| matches!(p, Pred::Not(_)));
+    assert!(
+        table_queries("codes", &steps("([n] > 1) <> true"), true)
+            .iter()
+            .any(not)
+    );
+    assert!(
+        !table_queries("codes", &steps("([n] > 1) <> true"), false)
+            .iter()
+            .any(not)
     );
 }
 
@@ -2594,6 +2654,122 @@ fn a_column_of_no_type_beside_a_binary_one_is_the_evaluators() {
             };
             load_m_streamed_counting(m, &opts, &mut sink).unwrap();
             assert_eq!(counted, errors, "{m}");
+        }
+    }
+}
+
+/// Steps a source does not take, over its table: its rows go through them as they come, a few at a time, and the load
+/// is that of the evaluator, which holds the table. The source is asked the same.
+#[test]
+fn steps_the_source_does_not_take_are_streamed() {
+    use crate::m::{Chunked, load_m_chunks};
+    use RemoteValue as R;
+    let long = |t: FakeTable| {
+        let rows = (0..400i64).map(|i| {
+            let mut row = t.rows[i as usize % t.rows.len()].clone();
+            if let R::Int(_) = row[0] {
+                row[0] = R::Int(i * 7 % 300);
+            }
+            row
+        });
+        FakeTable {
+            rows: rows.collect(),
+            ..t.clone()
+        }
+    };
+    let fake = || {
+        let log = Arc::new(Mutex::new(Log::default()));
+        let mut connectors = Connectors::new();
+        connectors.push(Arc::new(Fake {
+            tables: vec![long(orders()), long(customers())],
+            log: Arc::clone(&log),
+            fail_with: None,
+            by_column: false,
+        }));
+        let (opts, _) = self::fake(None);
+        (SourceOptions { connectors, ..opts }, log)
+    };
+    let types = "{{\"id\", type text}, {\"amount\", Currency.Type}, {\"day\", type datetime}}";
+    for (steps, streamed) in [
+        (format!("Typed = Table.TransformColumnTypes(TableSource, {types}), Result = Table.RemoveColumns(Typed, {{\"label\"}})"), true),
+        (format!("Typed = Table.TransformColumnTypes(TableSource, {types}), Again = Table.TransformColumnTypes(Typed, {{{{\"id\", Int64.Type}}}}), \
+                  Result = Table.RenameColumns(Again, {{{{\"id\", \"Key\"}}}})"), true),
+        (format!("Typed = Table.TransformColumnTypes(TableSource, {types}), Result = Table.SelectRows(Typed, each Text.Length([id]) > 1)"), true),
+        ("Few = Table.SelectRows(TableSource, each [id] > 20), Kept = Table.SelectColumns(Few, {\"id\", \"status\"}), \
+          Result = Table.AddColumn(Kept, \"Long\", each Text.Proper([status]) & \"!\", type text)".to_string(), true),
+        // a column of no type, whose type is told by all its rows
+        ("Result = Table.AddColumn(TableSource, \"Some\", each if [id] = 299 then \"last\" else [id])".to_string(), true),
+        ("Mixed = Table.AddColumn(TableSource, \"Name\", each Text.Proper([status])), \
+          Result = Table.Group(Mixed, {\"Name\"}, {{\"Sum\", each List.Sum([amount]), type number}, {\"Middle\", each List.Median([ratio]), type number}})".to_string(), true),
+        ("Mixed = Table.AddColumn(TableSource, \"Name\", each Text.Proper([status])), \
+          Result = Table.Sort(Mixed, {{\"Name\", Order.Descending}, \"id\"})".to_string(), true),
+        // a grouping and a merge that the source makes, then steps it does not take
+        ("Sums = Table.Group(TableSource, {\"status\"}, {{\"Sum\", each List.Sum([amount]), type number}, {\"Rows\", each Table.RowCount(_), Int64.Type}}), \
+          Result = Table.TransformColumnTypes(Sums, {{\"Sum\", Currency.Type}, {\"Rows\", type text}})".to_string(), true),
+        ("Clients = Schema{[Name = \"customers\"]}[Data], \
+          Merged = Table.NestedJoin(TableSource, {\"id\"}, Clients, {\"cid\"}, \"C\", JoinKind.LeftOuter), \
+          Open = Table.ExpandTableColumn(Merged, \"C\", {\"cname\"}, {\"Client\"}), \
+          Result = Table.AddColumn(Open, \"Short\", each Text.Start([Client], 1), type text)".to_string(), true),
+        ("Clients = Table.SelectRows(Schema{[Name = \"customers\"]}[Data], each [cid] <> null), \
+          Merged = Table.NestedJoin(TableSource, {\"id\"}, Clients, {\"cid\"}, \"C\", JoinKind.LeftOuter), \
+          Open = Table.ExpandTableColumn(Merged, \"C\", {\"cname\"}, {\"Client\"}), \
+          Result = Table.AddColumn(Open, \"Short\", each Text.Start([Client], 1), type text)".to_string(), true),
+        ("Some = Table.SelectRows(TableSource, each [id] > 250), Others = Table.SelectRows(Schema{[Name = \"orders\"]}[Data], each [id] < 40), \
+          Both = Table.Combine({Some, Others}), Result = Table.AddColumn(Both, \"Name\", each Text.Proper([status]), type text)".to_string(), true),
+        // two tables put together that the source does not: one was changed here
+        ("Some = Table.AddColumn(TableSource, \"Name\", each Text.Proper([status]), type text), Others = Schema{[Name = \"orders\"]}[Data], \
+          Result = Table.Combine({Some, Others})".to_string(), false),
+        // an error of a row stops nothing, one of a step does
+        ("Result = Table.TransformColumnTypes(Table.TransformColumns(TableSource, {{\"status\", each Number.FromText(_)}}), {{\"id\", type text}})".to_string(), true),
+        ("Result = Table.TransformColumns(Table.TransformColumnTypes(TableSource, {{\"id\", type text}}), {{\"nothing\", Text.Upper}})".to_string(), true),
+        // every step is the source's
+        ("Result = Table.SelectColumns(Table.SelectRows(TableSource, each [id] > 20), {\"id\", \"status\"})".to_string(), true),
+        // a step that is not known here, and one that reads another table of the source for each row
+        ("Added = Table.AddColumn(TableSource, \"n\", each Text.Proper([status])), Result = Table.AlternateRows(Added, 1, 1, 1)".to_string(), false),
+        ("Other = Schema{[Name = \"customers\"]}[Data], \
+          Result = Table.AddColumn(TableSource, \"n\", each Table.RowCount(Table.SelectRows(Other, (o) => o[cid] = [id])), Int64.Type)".to_string(), false),
+    ] {
+        let query = template("orders", &steps);
+        let ((mut by_rows, asked_whole), (mut opts, asked)) = (fake(), fake());
+        by_rows.by_rows = true;
+        opts.culture = Some("en-US".into());
+        by_rows.culture = Some("en-US".into());
+        let wanted = load_m_with(&query, &by_rows);
+        for held in [usize::MAX, 1] {
+            opts.limits.held_bytes = held;
+            *asked.lock().unwrap() = Log::default();
+            let mut parts: Vec<TableData> = Vec::new();
+            let got = load_m_chunks(&query, &opts, &mut |c| {
+                parts.push(c.into_table()?);
+                Ok(())
+            });
+            let shown = |t: &[TableData]| -> Vec<Vec<String>> { t.iter().flat_map(rows_in_order).collect() };
+            match (got, &wanted) {
+                (Ok(Chunked::Whole(c)), Ok(w)) => {
+                    assert!(!streamed, "{steps}: evaluated whole");
+                    assert_eq!(shown(&[c.into_table().unwrap()]), shown(std::slice::from_ref(w)), "{steps}");
+                }
+                (Ok(Chunked::Streamed { columns, rows }), Ok(w)) => {
+                    assert!(streamed, "{steps}");
+                    assert_eq!(rows, w.row_count(), "{steps}");
+                    let types = |t: &TableData| -> Vec<_> {
+                        t.columns().iter().map(|c| (c.name.clone(), c.data_type)).collect()
+                    };
+                    assert_eq!(types(&columns), types(w), "{steps}");
+                    assert_eq!(shown(&parts), shown(std::slice::from_ref(w)), "{steps}");
+                }
+                (Err(e), Err(w)) => assert_eq!(e.to_string(), w.to_string(), "{steps}"),
+                (got, _) => panic!("{steps}: {got:?} for {wanted:?}"),
+            }
+            let (a, b) = (asked.lock().unwrap(), asked_whole.lock().unwrap());
+            // (a merge made here reads its right table first)
+            let asked = |l: &Log| -> Vec<String> {
+                let mut all: Vec<String> = l.queries.iter().map(|q| format!("{q:?}")).collect();
+                all.sort();
+                all
+            };
+            assert_eq!(asked(&a), asked(&b), "{steps}");
+            assert_eq!(a.calls.len(), b.calls.len(), "{steps}: {:?} for {:?}", a.calls, b.calls);
         }
     }
 }

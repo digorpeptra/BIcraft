@@ -67,6 +67,8 @@ pub(crate) struct Edit {
     pub(crate) notes: Vec<String>,
     /// What the edit means for report bindings.
     pub(crate) report_change: Option<ModelChange>,
+    /// The columns that a table's new expression took away: where the report still has them is told in the result's `columns`.
+    pub(crate) lost_columns: Option<ModelChange>,
     /// A rename (or measure move) to carry into the report-level measures' DAX: the object
     /// (named as before the edit) and what happens to it.
     report_dax: Option<(ObjectRef, DaxChange)>,
@@ -87,6 +89,7 @@ impl Edit {
             report_broken: false,
             table_rename: None,
             notes: Vec::new(),
+            lost_columns: None,
             report_change: None,
             report_dax: None,
             followers: Vec::new(),
@@ -283,6 +286,20 @@ fn apply_boxed(s: &mut Session, params: &Value, f: EditFn<'_>) -> Result<Value, 
         out.insert("report".into(), effects);
     } else if update_report && s.report.is_none() {
         warnings.push("update_report: no report is open, so there was nothing to update".into());
+    }
+    // (its own place: the `report` of a rename in the same command says what that one did)
+    if let (Some(lost), Some(report)) = (&edit.lost_columns, s.report.as_mut()) {
+        let (effects, _) = apply_change(report, lost, false);
+        let count = |k: &str| effects.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let places = count("affected_binding_count").saturating_add(count("other_reference_count"));
+        if places > 0 {
+            warnings.push(format!(
+                "the report still uses columns the table no longer has, in {places} place(s): report.validate names them"
+            ));
+        }
+        if let Some(c) = out.get_mut("columns").and_then(Value::as_object_mut) {
+            c.insert("report".into(), effects);
+        }
     }
     if let Some(report) = s.report.as_mut() {
         for (i, f) in edit.followers.iter().enumerate() {
@@ -1594,9 +1611,9 @@ pub(crate) fn remove_column_in(
     out.insert("expression_rewritten".into(), json!(rewritten));
     Ok((
         out,
-        ModelChange::ColumnRemoved {
+        ModelChange::ColumnsRemoved {
             table: table_name,
-            column: column.name,
+            columns: vec![column.name],
         },
     ))
 }

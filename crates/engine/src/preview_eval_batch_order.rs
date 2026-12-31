@@ -1,5 +1,5 @@
 //! The order in which the evaluator reads the rows of a table that a plan by blocks holds in another
-//! (`docs/batch-evaluation.md`): asked only where several rows are errors, to tell the first one's.
+//! (`docs/dev/batch-evaluation.md`): asked only where several rows are errors, to tell the first one's.
 //!
 //! Role: sort dax-expression row
 
@@ -26,8 +26,8 @@ pub(super) enum Order {
     Values(Arc<Sorted>, Arc<Order>),
     /// Rows of another table, by where each is there.
     At(Map, Arc<Order>),
-    /// Rows of tables one after the other: which table, and the place of each there.
-    After(Arc<Vec<u32>>, Arc<Vec<Vec<u64>>>),
+    /// Rows of tables one after the other: where those of each end, and their order there ([`Order::after`]).
+    After(Arc<Vec<(usize, Order)>>),
     /// Rows of two tables put side by side: the first's order, then the second's.
     Both(Arc<Order>, Arc<Order>),
 }
@@ -62,6 +62,22 @@ impl Order {
         Order::Values(Arc::new(Sorted { of, n, lang, places }), Arc::new(then.clone()))
     }
 
+    /// That of the rows of `tables` one after the other, how many each has and their order there. (Each row's place in a table
+    /// made of others is as long as these are deep: it is looked up when asked, not written beside each row.)
+    pub(super) fn after(tables: impl Iterator<Item = (usize, Order)>) -> Order {
+        let mut end = 0usize;
+        let ends: Vec<(usize, Order)> = tables
+            .map(|(n, of)| {
+                end = end.saturating_add(n);
+                (end, of)
+            })
+            .collect();
+        match ends.iter().all(|(_, of)| matches!(of, Order::Same)) {
+            true => Order::Same,
+            false => Order::After(Arc::new(ends)),
+        }
+    }
+
     /// That of the rows `picked`, in turn.
     pub(super) fn at(&self, picked: &Map) -> Order {
         match (self, picked) {
@@ -83,9 +99,16 @@ impl Order {
                 then.keys(i, out);
             }
             Order::At(rows, of) => of.keys(place(rows, i), out),
-            Order::After(which, each) => {
-                out.push(which.get(i).copied().unwrap_or(0).into());
-                out.extend(each.get(i).into_iter().flatten());
+            Order::After(tables) => {
+                let k = tables.partition_point(|(end, _)| *end <= i);
+                let before = k
+                    .checked_sub(1)
+                    .and_then(|k| tables.get(k))
+                    .map_or(0, |(end, _)| *end);
+                out.push(k as u64);
+                if let Some((_, of)) = tables.get(k) {
+                    of.keys(i.saturating_sub(before), out);
+                }
             }
             Order::Both(a, b) => {
                 a.keys(i, out);
@@ -198,5 +221,25 @@ mod tests {
         let halfway = pool::Stop::when(move || met.fetch_add(1, Ordering::Relaxed) >= whole / 2);
         let mut rows = given;
         assert!(pool::stoppable(halfway, || order.sort(&mut rows)).is_err());
+    }
+
+    /// Tables one after the other are read in the order of each, however deep one is made of others, and those in their own order have
+    /// nothing written for each of their rows: 3,000 `UNION`s one in another took 11 GB.
+    #[test]
+    fn tables_one_after_the_other_have_the_order_of_each() {
+        let backwards = |n: u64| Order::Keys(Arc::new(vec![(0..n).rev().collect()]), Arc::new(Order::Same));
+        let (mut own, mut other) = (Order::Same, backwards(3));
+        let mut rows: Vec<u32> = vec![2, 1, 0];
+        for k in 0..200u32 {
+            let n = 3 + 3 * k as usize;
+            own = Order::after([(n, own), (3, Order::Same)].into_iter());
+            other = Order::after([(n, other), (3, backwards(3))].into_iter());
+            let next = n as u32;
+            rows.extend([next + 2, next + 1, next]);
+            assert!(matches!(own, Order::Same));
+        }
+        let mut sorted: Vec<u32> = (0..rows.len() as u32).collect();
+        other.sort(&mut sorted);
+        assert_eq!(sorted, rows);
     }
 }

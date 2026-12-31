@@ -1,4 +1,4 @@
-//! A visual that reads from right to left (`rtl` in the snapshot, docs/right-to-left.md): what is
+//! A visual that reads from right to left (`rtl` in the snapshot, docs/dev/right-to-left.md): what is
 //! at the left is drawn at the right, texts stay readable, and the hits follow the drawing.
 
 use std::collections::HashMap;
@@ -324,6 +324,51 @@ fn a_text_boxs_lines_start_from_the_right() {
     let at = |align: &str, rtl: bool| middle(&draw(&text(align), rtl), "Hello") < W / 2.0;
     assert!(at("left", false) && !at("left", true));
     assert!(!at("right", false) && at("right", true));
+}
+
+/// A text that begins in Hebrew is laid out from the left in a visual read from left to right, as in
+/// Power BI Desktop, and from its first letter in one read from right to left.
+#[test]
+fn a_text_of_two_scripts_is_laid_out_as_its_visual_reads() {
+    let title = |text: &str| {
+        let mut v = chart("clusteredColumnChart");
+        v["title"] = json!(text);
+        v
+    };
+    let box_of = |text: &str| {
+        json!({"type": "textbox", "title": "", "text": {"paragraphs": [
+            {"runs": [{"text": text, "font_size": 18}, {"text": " 2026", "font_size": 18, "bold": true}]}]}})
+    };
+    let text = "\u{5d0}\u{5d1} 2026 (Net)";
+    let from_the_left = format!("\u{200e}{text}");
+    let from_the_right = format!("\u{200f}{text}");
+    for made in [&title as &dyn Fn(&str) -> Value, &box_of] {
+        let png = |text: &str, rtl: bool| draw(&made(text), rtl).png;
+        assert!(png(text, false) == png(&from_the_left, false));
+        assert!(png(text, true) == png(&from_the_right, true));
+        // (the two orders are not one)
+        assert!(png(text, true) != png(&from_the_left, true), "{}", made(text));
+    }
+    // what is listed is the text, without a mark
+    assert!(draw(&title(text), false).texts.iter().any(|t| t.text == text));
+}
+
+/// Numbers of a turned table end one under the other.
+#[test]
+fn numbers_of_a_turned_table_keep_units_under_units() {
+    let made = json!({"type": "tableEx", "title": "", "data": rows(
+        json!([{"name": "City", "role": "Values", "kind": "column", "data_type": "string"},
+               {"name": "Sales", "role": "Values", "kind": "measure"}]),
+        json!([["A", 3], ["B", 1_234_567]]))});
+    let ends = |rtl: bool| {
+        let img = draw(&made, rtl);
+        let end = |digit: &str| {
+            let r = img.texts.iter().find(|r| r.text.starts_with(digit)).unwrap();
+            r.x + r.w
+        };
+        (end("3") - end("1")).abs() < 0.6
+    };
+    assert!(ends(false) && ends(true));
 }
 
 /// On a page read from right to left, a PDF's reader meets the visual at the right first.

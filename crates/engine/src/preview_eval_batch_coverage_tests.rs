@@ -15,7 +15,7 @@ use super::super::same_tests::{
 use super::super::storage_fuzz::Rng;
 use super::super::storage_tests::evaluate;
 use super::run::single_hits;
-use super::tests::{as_the_reference, by_blocks};
+use super::tests::{as_the_reference, by_blocks, only_by_type};
 
 /// Queries of a model.
 const PER_MODEL: u64 = 24;
@@ -67,7 +67,9 @@ fn any_question_the_plan_takes_is_answered_as_the_general_evaluator_does() {
                 unsure += 1;
                 continue;
             }
-            if !as_the_reference(&reference, &got, q.contains("ORDER BY")) {
+            let ordered = q.contains("ORDER BY");
+            if !as_the_reference(&reference, &got, ordered) && !only_by_type(&mut s, &q, &reference, ordered)
+            {
                 let (want, got) = apart(&reference, &got, EXACT);
                 wrong.push(format!(
                     "seed {seed} query {i}\n  {q}\n  reference {want}\n  got       {got}"

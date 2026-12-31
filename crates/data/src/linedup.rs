@@ -22,6 +22,9 @@ pub(crate) struct LinedUp {
     pub names: Option<Vec<String>>,
     /// The second line only underlines the names: it is no row.
     pub ruled: bool,
+    /// The first line whose value goes over a cut, its number and how many there are: what the start of a file
+    /// does not show.
+    pub crossed: Option<(String, usize, usize)>,
 }
 
 /// What the lines hold between two positions.
@@ -101,6 +104,7 @@ fn ruled(text: &str, lines: &[Vec<char>]) -> Option<LinedUp> {
         starts,
         names: Some(names),
         ruled: true,
+        crossed: None,
     })
 }
 
@@ -181,7 +185,44 @@ pub(crate) fn find(text: &str, whole: bool) -> Option<LinedUp> {
         starts,
         names,
         ruled: false,
+        crossed: None,
     })
+}
+
+/// The columns of `text` cut where its reader says that they start, whether anything is between them or not.
+pub(crate) fn at(text: &str, starts: &[usize]) -> LinedUp {
+    let lines: Vec<Vec<char>> = text
+        .lines()
+        .take(LOOKED)
+        .map(|l| l.trim_end().chars().collect::<Vec<char>>())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let width = lines.iter().map(Vec::len).max().unwrap_or(0);
+    // the last line may be cut
+    let whole = lines.split_last().map_or(&[][..], |(_, l)| l);
+    let whole = if whole.len() < 2 { &lines } else { whole };
+    LinedUp {
+        starts: starts.to_vec(),
+        names: names(whole, starts, width),
+        ruled: false,
+        crossed: None,
+    }
+}
+
+/// Lines looked at for the names of columns whose places are given.
+const LOOKED: usize = 1_000;
+
+/// Whether a value of `line` goes over the start of a column.
+pub(crate) fn crosses(line: &str, starts: &[usize]) -> bool {
+    let mut last = ' ';
+    let mut next = starts.iter().skip(1).peekable();
+    for (i, c) in line.chars().enumerate() {
+        if next.next_if_eq(&&i).is_some() && !last.is_whitespace() && !c.is_whitespace() {
+            return true;
+        }
+        last = c;
+    }
+    false
 }
 
 fn names(lines: &[Vec<char>], starts: &[usize], width: usize) -> Option<Vec<String>> {

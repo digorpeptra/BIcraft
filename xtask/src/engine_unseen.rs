@@ -1,5 +1,5 @@
 //! `cargo xtask engine-bench unseen`: the DAX evaluator on data nobody tuned it for
-//! (docs/benchmarks.md, "Data nobody tuned for").
+//! (docs/dev/benches.md, "Data nobody tuned for").
 //!
 //! The engine bench has one sales star, and most of the engine's fast paths were written while
 //! looking at it. Here a seed draws seventeen other models ([`models`]) and what the visuals of a
@@ -47,7 +47,7 @@ use asks::{Crossed, Days, Field, Num, Other, Reach, Tree, View};
 use models::{KINDS, Model};
 
 const USAGE: &str = "\
-usage: cargo xtask engine-bench unseen <step> ARGS   (docs/benchmarks.md, Data nobody tuned for)
+usage: cargo xtask engine-bench unseen <step> ARGS   (docs/dev/benches.md, Data nobody tuned for)
   models [--seed S] [--rows N] [--questions composed]
                                               what the seed draws: tables, traits and queries, or the
                                               questions composed at random over them, with a text of SQL
