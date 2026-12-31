@@ -1,13 +1,16 @@
 //! Stable-Rust fuzz smoke tests of the engine's own file readers (M11.36): `.vpax`, `.pbids`,
 //! M text, `.pqt`, the CDM `model.json` and a Dataflow's `queryMetadata.json` with its
 //! `mashup.pq` (`bicraft_engine::readers`), and the `import_readers` cargo-fuzz target's
-//! framing (docs/fuzzing.md). Seeds are the synthetic fixtures under
+//! framing (docs/dev/fuzzing.md). Seeds are the synthetic fixtures under
 //! `tests/fixtures/import-sources/` and ZIPs built here. Also the `zip_extract` target: an
 //! uploaded archive as `bicraft-cli serve` extracts it (the extractor under small caps, every
-//! name through the workspace sandbox), and `redact_files` (`file.redact` on damaged files).
+//! name through the workspace sandbox), `redact_files` (`file.redact` on damaged
+//! files) and `macro_files` (a macro played and undone).
 
 #[path = "../../../testsupport/asked_model.rs"]
 mod asked_model;
+#[path = "../../../testsupport/macro_files.rs"]
+mod macro_files;
 #[path = "../../../testsupport/redact_files.rs"]
 mod redact_files;
 #[path = "../../../testsupport/tempdir.rs"]
@@ -145,6 +148,22 @@ fn redact_files() {
         let f = smoke::frames(data, 2);
         redact_files::exercise(f[0].first().copied().unwrap_or(0), f[1], &dir);
     });
+}
+
+/// A macro is somebody's file: damaged, it is refused or played whole, and undone whole (the
+/// `macro_files` cargo-fuzz target).
+#[test]
+fn macro_files() {
+    let s = std::cell::RefCell::new(macro_files::report());
+    smoke::run(
+        "macro_files",
+        &macro_files::seeds(),
+        smoke::JSON_DICT,
+        1500,
+        |data| {
+            macro_files::exercise(data, &mut s.borrow_mut());
+        },
+    );
 }
 
 /// The caps of a fuzzed extraction: small, but an entry can pass 1 MiB (the expansion check).
@@ -395,6 +414,7 @@ fn session_texts_exercise(dir: &tempdir::TempDir, data: &[u8]) {
             )
         }
         2 => ("theme.import", json!({"path": file("json"), "force": true})),
+        3 if text.len().is_multiple_of(2) => ("identity.import", json!({"path": file("json")})),
         3 => ("translations.import", json!({"path": file("csv")})),
         4 => ("project.test", json!({"tests": file("yaml")})),
         5 => ("tmdl.apply", json!({"script": text, "force": true})),

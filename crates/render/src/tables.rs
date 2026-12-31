@@ -971,7 +971,7 @@ pub fn grid_table(
     // Desktop 2.158: a report without a theme gets compact tables (columns sized to their
     // content, accent rules); themed reports get taller rows, a shaded header and banded rows
     let classic = ctx.classic;
-    // Fluent 2 (Power BI Desktop 2.160.1233.0, docs/render.md "Fluent 2 base theme"): rows of the
+    // Fluent 2 (Power BI Desktop 2.160.1233.0, docs/dev/render.md "Fluent 2 base theme"): rows of the
     // text's line and 4 px above and below, a header with 14 px below its text and a rule under
     // it, a total row 1 px taller under a rule, columns at their natural width
     let fluent = ctx.fluent2 && !classic;
@@ -2105,7 +2105,7 @@ pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) 
 }
 
 /// The action buttons Power BI Desktop drew over a table or matrix visual in the Fluent 2 base
-/// theme (docs/render.md, "Line shapes, tables and slicers"): at the right of a 40 px band, each
+/// theme (docs/dev/render.md, "Line shapes, tables and slicers"): at the right of a 40 px band, each
 /// a 24 px button 8.7 px down (a 1 px #C7C7C7 outline, 4 px corners, a 16 px icon and 12 px
 /// text, 8.7 px inside; filled with the theme's `background` class, as Learn ties button fills:
 /// white in Fluent 2), 8 px apart: "Filter (n)", n the visual's own filters that hold a
@@ -3043,9 +3043,19 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
     // the row headers are grid column 0; a value field's width goes to each of its columns
     let first_row = r_i.first().copied();
     let mut lay = Layout::of(f, &|c| (Some(c) == first_row).then_some(0));
-    let by_data = Layout::of(f, &|c| (c < cols.len()).then_some(c)).widths;
+    let by_data = Layout::of(f, &|c| (c < cols.len()).then_some(c));
+    // (its alignment too)
+    for (dc, al) in by_data.align {
+        let columns = slots
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, sj))| v_i.get(*sj) == Some(&dc));
+        for (g, _) in columns {
+            lay.align.insert(g.saturating_add(1), al);
+        }
+    }
     lay.widths.clear();
-    for (dc, w) in by_data {
+    for (dc, w) in by_data.widths {
         if Some(dc) == first_row {
             lay.widths.insert(0, w);
         } else if let Some(j) = v_i.iter().position(|x| *x == dc) {

@@ -1,10 +1,10 @@
 //! The app's own words. English and French are written side by side in the code (`l.t("Open",
 //! "Ouvrir")`); every other language is a file of `crates/ui/lang/` whose keys are the English
-//! phrases (docs/translating.md), compiled in by `build.rs` and read on first use. A phrase a file
+//! phrases (docs/dev/translating.md), compiled in by `build.rs` and read on first use. A phrase a file
 //! does not translate shows in English. `cargo xtask lang` collects the phrases into the files.
 //!
 //! The text inside visuals (auto titles, "(Blank)", "Total", slicer words) comes from the
-//! snapshot in the session's UI language (`docs/view-snapshot.md`, "UI language"), as in the
+//! snapshot in the session's UI language (`docs/dev/view-snapshot.md`, "UI language"), as in the
 //! viewer; this is only the chrome.
 
 use std::collections::HashMap;

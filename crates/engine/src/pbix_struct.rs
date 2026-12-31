@@ -427,6 +427,7 @@ impl<'a> Load<'a> {
             o.trace = Some(trace);
         }
         o.cancel = self.halt.map(crate::refresh_parallel::Halt::cancel);
+        o.rows_read = self.told.as_ref().map(|told| told.rows_of(table));
         o
     }
 
@@ -2804,6 +2805,7 @@ pub(crate) fn table_import(s: &mut Session, p: &Value) -> Result<Value, String> 
             "data_root",
             "allow_connectors",
             "load",
+            "external_links",
         ],
     )?;
     let replace = opt_bool(p, "replace")?.unwrap_or(false);
@@ -2843,7 +2845,7 @@ pub(crate) fn import(s: &mut Session, p: &Value, replace: bool, must_exist: bool
     let given_root = crate::datasrc::data_root_param(p)?;
     let root = crate::datasrc::effective_root(&given_root, s.data_root.as_deref());
     let allow_list = crate::refresh::string_list(p, "allow_connectors")?.unwrap_or_default();
-    let (connectors, _) = crate::refresh::connectors(s, &allow_list, false)?;
+    let (connectors, _) = crate::refresh::connectors(s, &allow_list, opt_bool(p, "external_links")?)?;
     let mut reading = s
         .server
         .is_none()

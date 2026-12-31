@@ -1,5 +1,5 @@
 //! The reader's selections against what Power BI Desktop 2.161.851.0 showed and saved
-//! (`tests/desktop/interactions_g29.json`, docs/interaction-oracle.md "Selections over several
+//! (`tests/desktop/interactions_g29.json`, docs/dev/interaction-oracle.md "Selections over several
 //! tables"): the corpus's synthetic report is built with its own commands, each recorded click is
 //! played as the `view.interact` action it stands for and the visuals are compared with
 //! Desktop's values (cards, filtered tables, highlighted charts); a bookmark captured after a

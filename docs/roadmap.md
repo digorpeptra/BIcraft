@@ -5,7 +5,7 @@
 > [gaps.md](gaps.md)
 
 Forward-looking: where BIcraft is going and in what order. The one-page summary is
-[ROADMAP.md](../ROADMAP.md); what BIcraft does today is in [FEATURES.md](FEATURES.md); every
+[ROADMAP.md](../ROADMAP.md); what BIcraft does today is in [FEATURES.md](dev/FEATURES.md); every
 shortfall is in [gaps.md](gaps.md); the parity numbers are in
 [target-app-parity.md](target-app-parity.md). Hours are Opus 5.5 agent hours including tests,
 **estimated** from each gap's effort size (S 3–10, M 10–30, L 30–60, XL 60–150, calibrated in
@@ -23,10 +23,10 @@ closed service): BIcraft's files are checked in Desktop only.
 | Build a model and a report from scratch, save a PBIX or a PBIP, and open it in Desktop | yes | `model.new`, `project.new`, `report.apply` and the model and visual commands; the PBIX writer's facts verified in Desktop (`crates/pbixwriter/tests/verified_facts.rs`, [packaging-verification.md](formats/packaging-verification.md)); `oracles/packaging-oracle` and `oracles/layout-oracle` open BIcraft's files in Desktop | 0–5 |
 | Open a received PBIX, edit it, save it back, and Desktop opens it | partial (not blocking) | The structural writer keeps what it does not change byte for byte (`crates/pbix/tests/structural_synthetic.rs`, `real_structural.rs` on the maintainers' local files through `BICRAFT_TESTDATA`); the corpus test opens and round-trips the synthetic files Desktop saved (`crates/engine/tests/corpus.rs`, skipped without `BICRAFT_CORPUS`). Checked on Desktop 2.158 to 2.161 only (G17); a few `metadata.sqlitedb` objects stay opaque (G16) | 10–30 |
 | Refresh a model from files and databases | partial (not blocking) | Files: CSV, Excel, JSON, XML, Parquet, SQLite, DuckDB, text, web pages and folders, into a PBIP's data or a PBIX's `DataModel` (`model.refresh`, M11.18); a 20 M-row table BIcraft built opens in Desktop with the same answers. Databases and services: 82 of about 211 connectors run, only when allowed; seven databases compared on real servers in containers, the others tested against servers of BIcraft's own (G68, G69, G21); a refresh over 16.7 M rows not yet opened in Desktop (G50) | 40–120 |
-| Author DAX and M with validation | yes | The DAX validator's verdicts replayed from Microsoft's engine (`crates/dax/tests/oracle.rs`, 1166 expressions; the signature corpus of 472 functions); the evaluator's query results compared on the engine's recorded answers ([dax-oracle.md](dax-oracle.md)); M signatures agree with Desktop's M engine; the formula bar, the Advanced editor and `m.validate` check as you type | — |
-| Share: a PDF of the report, a browser viewer | yes | `report.export_pdf` (tagged PDF, veraPDF finds no failed rule on synthetic exports, G53); `bicraft-cli view` and `bicraft-cli serve` serve the app in a browser with roles; reader interactions agree with the interaction oracle (180 of 180 visuals over 20 click states, [interaction-oracle.md](interaction-oracle.md)) | 5–15 |
+| Author DAX and M with validation | yes | The DAX validator's verdicts replayed from Microsoft's engine (`crates/dax/tests/oracle.rs`, 1166 expressions; the signature corpus of 472 functions); the evaluator's query results compared on the engine's recorded answers ([dax-oracle.md](dev/dax-oracle.md)); M signatures agree with Desktop's M engine; the formula bar, the Advanced editor and `m.validate` check as you type | — |
+| Share: a PDF of the report, a browser viewer | yes | `report.export_pdf` (tagged PDF, veraPDF finds no failed rule on synthetic exports, G53); `bicraft-cli view` and `bicraft-cli serve` serve the app in a browser with roles; reader interactions agree with the interaction oracle (180 of 180 visuals over 20 click states, [interaction-oracle.md](dev/interaction-oracle.md)) | 5–15 |
 | Read a report: cross-filter, drill, drillthrough, tooltips, bookmarks | yes | The app and the HTML viewer, measured against the interaction oracle; drill, drillthrough, tooltip pages and View as agree with Desktop 2.160 on a synthetic report, drill mode, matrix expansion and the saved drill state with 2.161.851.0; summarized and cross-report drillthrough not observed (G51) | 3–30 |
-| An agent authors a report through MCP | yes | 380 engine commands, every one reachable from `bicraft-cli mcp` (`run_command`, `batch`) and the CLI; every command run with hostile parameters returns an error, never a panic (`crates/engine/tests/hostile_params.rs`); undo, atomic batches, `report.apply` | 0–5 |
+| An agent authors a report through MCP | yes | 389 engine commands, every one reachable from `bicraft-cli mcp` (`run_command`, `batch`) and the CLI; every command run with hostile parameters returns an error, never a panic (`crates/engine/tests/hostile_params.rs`); undo, atomic batches, `report.apply` | 0–5 |
 
 Every core workflow passes or passes in part; none is blocked.
 
@@ -82,6 +82,6 @@ the open P2 gaps not in the plan, P3 items counted at their low end).
 |---|---|---|
 | M0–M10 | Foundations, PBIP models, PBIR reports, PBIT and PBIX writing, the `DataModel` reader, DAX validation v2, distribution, the live viewer, agent authoring, languages | ✅ ([history/roadmap-done.md](history/roadmap-done.md)) |
 | M11 | One UI: every command has its button | ✅ ([history/roadmap-done.md](history/roadmap-done.md#m11-one-ui-every-command-has-its-button-)) |
-| M12 | Community visuals: seventeen BIcraft visuals built in | ✅ ([history/roadmap-done.md](history/roadmap-done.md#m12-community-visuals-)) |
+| M12 | Community visuals: nineteen BIcraft visuals built in | ✅ ([history/roadmap-done.md](history/roadmap-done.md#m12-community-visuals-)) |
 | v0.1.0 to v0.16.1 | Releases of 2026-11-28 to 2026-12-31 | ✅ ([CHANGELOG.md](../CHANGELOG.md)) |
 | next | Every open P1 gap closed, the plan above | ⏳ |

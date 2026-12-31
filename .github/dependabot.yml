@@ -1,4 +1,4 @@
-# Dependabot (docs/ci.md): weekly update pull requests, grouped so a week's bumps arrive as one
+# Dependabot (docs/dev/ci.md): weekly update pull requests, grouped so a week's bumps arrive as one
 # or two pull requests. A bump still has to pass the gate, `cargo deny` (deny.toml) included.
 version: 2
 updates:

@@ -1,4 +1,4 @@
-//! The built-in report templates (`template.rs`, `bicraft_templates`, docs/templates.md): every
+//! The built-in report templates (`template.rs`, `bicraft_templates`, docs/dev/templates.md): every
 //! template replays in English and French (and each other layout it has), validates, and saves
 //! to a PBIP project and a PBIX that open again; `template.list` lists them all in both
 //! languages; `template.new` replaces the session in one step, a new document with nothing to undo; the data's dates move to the
@@ -157,7 +157,7 @@ fn template_list_lists_every_template_in_each_language() {
             .execute_shared("template.list", &json!({"lang": lang}), None)
             .unwrap();
         let list = v["templates"].as_array().unwrap();
-        assert_eq!(list.len(), 14, "{lang}");
+        assert_eq!(list.len(), 15, "{lang}");
         let categories: Vec<&str> = v["categories"]
             .as_array()
             .unwrap()

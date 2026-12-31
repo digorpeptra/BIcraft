@@ -1,4 +1,4 @@
-//! Embedding a report in another site (docs/embedding.md): the embed page framed only by the
+//! Embedding a report in another site (docs/server/embedding.md): the embed page framed only by the
 //! operator's origins, embed tokens issued by an owner and refused when tampered, expired, for
 //! another workspace or file, or not reader-scoped, and an embed token's reader kept to its
 //! report's view, under the token's model roles.
@@ -312,7 +312,7 @@ fn a_frame_is_not_told_the_sources_of_the_projects_rows() {
 }
 
 /// Every route of the server under a reader's embed token: its view's, and the status anything else
-/// answers (docs/embedding.md, "What a token reaches"). A route added to the server that a token
+/// answers (docs/server/embedding.md, "What a token reaches"). A route added to the server that a token
 /// reaches belongs in the first list, or is a leak.
 #[test]
 fn an_embed_token_reaches_its_views_routes_and_no_other() {

@@ -1,7 +1,7 @@
 //! Every engine command the UI runs, in one place (AGENTS.md §9: every button runs an engine
 //! command by id). The Backstage, the page tabs and the document tabs build their calls here and
 //! send them to the active document's source ([`crate::source::Request::Command`]); the ids and
-//! parameters are the engine's (`crates/engine/src/commands.rs`, `docs/mcp.md`). When the
+//! parameters are the engine's (`crates/engine/src/commands.rs`, `docs/agents/mcp.md`). When the
 //! engine's command placement registry (ROADMAP M11.1) lands, the buttons can read their place
 //! from it and keep these builders for the parameters.
 

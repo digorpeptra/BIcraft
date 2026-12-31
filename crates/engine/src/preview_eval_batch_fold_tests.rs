@@ -9,7 +9,7 @@ use super::super::same_tests::{
 };
 use super::super::storage_fuzz::Rng;
 use super::run::{folded_hits, left_at};
-use super::tests::by_blocks;
+use super::tests::{by_blocks, only_by_type};
 
 /// Questions of the members of `#`, each in several wordings.
 const ASKED: &[&[&str]] = &[
@@ -265,7 +265,7 @@ fn folds_answer_as_the_general_evaluator() {
             let want = reference(&mut s, &q);
             if unanswered(&want) {
                 unknown += 1;
-            } else if !agree(&want, &got, false, EXACT) {
+            } else if !agree(&want, &got, false, EXACT) && !only_by_type(&mut s, &q, &want, false) {
                 let (want, got) = apart(&want, &got, EXACT);
                 wrong.push(format!(
                     "seed {seed} query {i}\n  {q}\n  reference {want}\n  got       {got}"

@@ -1,4 +1,4 @@
-//! The stdio transport (docs/mcp.md, "Cancelling, ping and progress"): the messages are read while a call
+//! The stdio transport (docs/agents/mcp.md, "Cancelling, ping and progress"): the messages are read while a call
 //! runs, so that `notifications/cancelled` stops it, `ping` is answered at once and the end of the input
 //! stops a question nobody waits for any more. The calls themselves run one at a time, in the order they
 //! came: the session is one.
@@ -34,13 +34,16 @@ pub(crate) const TELL_EVERY: Duration = Duration::from_secs(1);
 const AFTER_THE_END: Duration = Duration::from_secs(1);
 
 /// `notifications/progress` of a call that has run for `s` seconds: whole seconds, which only grow; `doing`:
-/// what it does now, when that is known.
-pub(crate) fn progress(token: &Value, s: u64, doing: &str) -> String {
-    let message = match doing.is_empty() {
+/// what it does now, when that is known, in words and for a program ([`Now`]).
+pub(crate) fn progress(token: &Value, s: u64, doing: &Now) -> String {
+    let message = match doing.words.is_empty() {
         true => format!("running for {s} s"),
-        false => format!("running for {s} s: {doing}"),
+        false => format!("running for {s} s: {}", doing.words),
     };
-    let params = json!({"progressToken": token, "progress": s, "message": message});
+    let mut params = json!({"progressToken": token, "progress": s, "message": message});
+    if let (Some(told), Some(params)) = (&doing.told, params.as_object_mut()) {
+        params.insert("_meta".into(), json!({DOING: told}));
+    }
     to_line(&json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": params}))
 }
 
@@ -125,21 +128,42 @@ pub(crate) struct Calls {
     doing: Doing,
 }
 
+/// The name of what a call does among the `_meta` of its progress: `{what, table?, rows?, done?, of?}`, for a front
+/// end that says it in its reader's language.
+const DOING: &str = "bicraft/doing";
+
+/// What a call does now.
+#[derive(Clone, Default)]
+pub(crate) struct Now {
+    words: String,
+    told: Option<Value>,
+}
+
 /// What a call does now ([`bicraft_engine::Writing`]), as its progress says it.
 #[derive(Clone, Default)]
-pub(crate) struct Doing(Arc<Mutex<String>>);
+pub(crate) struct Doing(Arc<Mutex<Now>>);
 
 impl Doing {
     fn say(&self, now: Writing<'_>) {
-        let said = now.to_string();
-        *lock(&self.0) = said.chars().take(MOST_SAID).collect();
+        let name = |table: &str| table.chars().take(MOST_SAID).collect::<String>();
+        let told = match now {
+            Writing::Loading(table) => json!({"what": "loading", "table": name(table)}),
+            Writing::Read(table, rows) => json!({"what": "loading", "table": name(table), "rows": rows}),
+            Writing::Table(table, rows) => json!({"what": "writing", "table": name(table), "rows": rows}),
+            Writing::File => json!({"what": "file"}),
+            Writing::Drawing(done, of) => json!({"what": "drawing", "done": done, "of": of}),
+        };
+        *lock(&self.0) = Now {
+            words: now.to_string().chars().take(MOST_SAID).collect(),
+            told: Some(told),
+        };
     }
 
     fn clear(&self) {
-        lock(&self.0).clear();
+        *lock(&self.0) = Now::default();
     }
 
-    pub(crate) fn said(&self) -> String {
+    pub(crate) fn said(&self) -> Now {
         lock(&self.0).clone()
     }
 

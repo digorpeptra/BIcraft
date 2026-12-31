@@ -212,6 +212,63 @@ fn get_data_databricks_stores_the_token_lists_and_previews() {
     assert!(!token_kept(&h, DB_TOKEN));
 }
 
+/// Large results turned off for the workspace, then met (G1308): a question says what allowing them means, and
+/// its button allows them and loads.
+#[test]
+fn a_databricks_result_too_large_asks_and_loads_once_allowed() {
+    let mut tables = std::collections::HashMap::new();
+    tables.insert(
+        "main.shop.orders".to_string(),
+        fake_databricks::FakeTable::new(
+            &[("id", "BIGINT", "bigint"), ("qty", "BIGINT", "bigint")],
+            vec![vec![json!("1"), json!("3")], vec![json!("2"), json!("5")]],
+        ),
+    );
+    let srv = fake_databricks::FakeServer::start(fake_databricks::Warehouse {
+        token: DB_TOKEN.into(),
+        warehouse_id: "0123abcd".into(),
+        tables,
+        ..fake_databricks::Warehouse::default()
+    });
+    let base = srv.base.clone();
+    let mut h = cloud_app(move |s| s.fake_databricks_endpoint(DB_HOST, &base));
+    click(&mut h, "Get data");
+    click(&mut h, "Databricks");
+    type_into(&mut h, "Server hostname", DB_HOST);
+    type_into(&mut h, "HTTP path", "/sql/1.0/warehouses/0123abcd");
+    type_into(&mut h, "Access token", DB_TOKEN);
+    const SWITCH: &str = "Large results through the workspace's cloud storage";
+    let on = egui_kittest::kittest::NodeT::accesskit_node(&h.get_by_label(SWITCH)).toggled();
+    assert_eq!(
+        on,
+        Some(egui::accesskit::Toggled::True),
+        "on by default on this computer"
+    );
+    click(&mut h, SWITCH);
+    click(&mut h, "Connect");
+    let c = last_sent(&h, "source.credentials").unwrap();
+    assert_eq!(c["external_links"], false, "{c}");
+    until(&mut h, "the items", |a| listed(a, 1));
+    open_folders(&mut h, &["main", "shop"]);
+    tree_item(&h, "orders  (table)").click();
+    steps(&mut h, 3);
+    until(&mut h, "the preview", previewed);
+    srv.set(|w| w.inline_fails = true);
+    let n = h.state_mut().cmd.get_data.as_mut().unwrap().nav.as_mut().unwrap();
+    n.checked.insert(0);
+    steps(&mut h, 2);
+    click(&mut h, "Load");
+    until(&mut h, "the question", |a| a.cmd.large_results.is_some());
+    steps(&mut h, 2);
+    click(&mut h, "Allow and start again");
+    until(&mut h, "the table", |a| {
+        a.cmd.get_data.is_none() && a.cmd.large_results.is_none()
+    });
+    let c = last_sent(&h, "source.credentials").unwrap();
+    assert_eq!(c["external_links"], true, "{c}");
+    assert!(crate::large_results::shown(h.state(), DB_HOST));
+}
+
 const BQ_TOKEN: &str = "ui-bigquery-token-0000";
 
 fn bigquery_answer(q: &str) -> bicraft_bigquery::fake::Reply {

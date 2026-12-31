@@ -1,4 +1,4 @@
-//! `file.diff` and `file.textconv` (`docs/diff.md`): a semantic diff of two files of any format,
+//! `file.diff` and `file.textconv` (`docs/dev/diff.md`): a semantic diff of two files of any format,
 //! read metadata only. A PBIX `DataModel` stays in the file: only its `metadata.sqlitedb` is
 //! decompressed, as a stream ([`bicraft_pbix::large`]), and the data snapshot is compared by
 //! the size and CRC-32 the ZIP directory already holds. A PBIP project's `.pbi/cache.abf` is
@@ -121,9 +121,11 @@ pub(crate) fn load(s: &Session, path: &Path, label: &str) -> Result<Side, String
         return Ok(side);
     }
     if path.is_dir() || ext.as_deref() == Some("pbip") {
-        let project = bicraft_pbip::locate(path).map_err(|e| e.to_string())?;
+        let reading = bicraft_pbip::locate_to_read(path).map_err(|e| e.to_string())?;
+        let reading = reading.telling();
+        let project = &reading.project;
         if let Some(server) = s.server_config() {
-            server.check_project(&project)?;
+            server.check_project(project)?;
         }
         side.kind = "pbip";
         side.report_format = match project.report_format {
@@ -132,15 +134,15 @@ pub(crate) fn load(s: &Session, path: &Path, label: &str) -> Result<Side, String
             _ => None,
         };
         if project.semantic_model.is_some() {
-            side.model = Some(bicraft_pbip::read_model(&project).map_err(|e| e.to_string())?);
+            side.model = Some(bicraft_pbip::read_model(project).map_err(|e| e.to_string())?);
         }
         if project.report.is_some() {
-            match crate::turn::read_project(&project) {
+            match crate::turn::read_project(project) {
                 Ok(mut r) => {
                     // a legacy report.json lists no resources: its StaticResources files are
                     // the report's, as a PBIX's `Report/StaticResources/` parts are
                     if project.report_format == bicraft_pbip::ReportFormat::Legacy && r.resources.is_empty() {
-                        let files = bicraft_pbip::read_report_files(&project).map_err(|e| e.to_string())?;
+                        let files = bicraft_pbip::read_report_files(project).map_err(|e| e.to_string())?;
                         r.resources = files
                             .into_iter()
                             .filter(|(p, _)| p.starts_with("StaticResources/"))

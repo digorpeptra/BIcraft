@@ -1,4 +1,4 @@
-//! The pinned corpus (ROADMAP M11.8, docs/corpus.md): files we author ourselves, saved by Power
+//! The pinned corpus (ROADMAP M11.8, docs/dev/corpus.md): files we author ourselves, saved by Power
 //! BI Desktop, listed with their SHA-256 in `corpus/manifest.json` and kept outside the
 //! repository.
 //!
@@ -146,7 +146,7 @@ fn open(path: &Path) -> Session {
 #[test]
 fn corpus_files_open_and_round_trip() {
     let Some(dir) = bicraft_env::var_os("BICRAFT_CORPUS").map(PathBuf::from) else {
-        eprintln!("note: BICRAFT_CORPUS is not set; corpus skipped (docs/corpus.md)");
+        eprintln!("note: BICRAFT_CORPUS is not set; corpus skipped (docs/dev/corpus.md)");
         return;
     };
     let m = manifest();

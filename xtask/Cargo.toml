@@ -33,6 +33,12 @@ backhand = { version = "0.25", default-features = false, features = ["any-gzip"]
 # The Ubuntu packages the AppImage's libraries come from (dist/libs.rs): zstd, already in the tree
 # through the Parquet reader (MIT).
 ruzstd = { version = "0.9", default-features = false, features = ["std"] }
+# The gzip the browser app is served as (`cargo xtask webui`): the same format as any gzip, 4 % smaller than
+# flate2's best, and slower to write (Apache-2.0, pure Rust).
+zopfli = { version = "0.8", default-features = false, features = ["gzip", "std"] }
+# The same as browsers take it over HTTPS (`cargo xtask webui`): a quarter smaller (BSD-3-Clause AND MIT, pure
+# Rust; its decompressor is in the tree through the Parquet reader).
+brotli = { version = "9", default-features = false, features = ["std"] }
 # Rust source parsing of `cargo xtask map` (the code map and its `--dupes` report): already in
 # the tree through the workspace's proc macros; MIT OR Apache-2.0.
 # `span-locations` gives the line numbers of functions and statements.

@@ -1,4 +1,4 @@
-//! The viewer's browser logins kept across restarts (`--viewer-logins-dir`; docs/auth.md, "The
+//! The viewer's browser logins kept across restarts (`--viewer-logins-dir`; docs/server/auth.md, "The
 //! viewer in a browser"). Off by default: logins then live in memory only.
 //!
 //! Role: write session token (server)

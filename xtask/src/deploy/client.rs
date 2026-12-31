@@ -473,7 +473,7 @@ fn run_ok(ep: &Endpoint, command: &str, params: Value) -> Result<Value, String> 
     Ok(r.get("structuredContent").cloned().unwrap_or_default())
 }
 
-/// The live viewer (docs/kubernetes.md, "Viewer"), after [`checks`] opened the fixture as the
+/// The live viewer (docs/server/kubernetes.md, "Viewer"), after [`checks`] opened the fixture as the
 /// editor (`ep`): a page with a slicer and a card is added and saved; the page and one data call
 /// as a reader (`reader_token`) and as the editor; a reader's slicer changes that view only (not
 /// the reader's second page, not the editor's); the CSRF check; the one-time browser login.
@@ -638,7 +638,7 @@ pub fn viewer_checks(ep: &Endpoint, reader_token: &str, login: bool) -> Result<L
 const LONG_QUERY: &str =
     "EVALUATE ROW(\"x\", SUMX(GENERATESERIES(1, 100000), SUMX(GENERATESERIES(1, 100000), [Value] * RAND())))";
 
-/// Concurrency on one workspace (`docs/web-deployment.md`, "Concurrency on one workspace"),
+/// Concurrency on one workspace (`docs/server/web-deployment.md`, "Concurrency on one workspace"),
 /// after [`checks`] opened the fixture: a read answers while a minutes-long read runs on the same
 /// workspace (reads overlap), and a stale `expected_revision` is a `revision_conflict` that
 /// changes nothing while the current one runs.

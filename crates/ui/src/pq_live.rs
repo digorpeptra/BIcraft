@@ -63,20 +63,20 @@ pub fn tick(app: &mut App, ctx: &egui::Context) {
         e.live.since = at.is_some().then_some(now);
         e.live.asked = e.live.asked.wrapping_add(1);
         let running = e.live.call.take();
-        // the step's own formula again: its own rows (kept, so nothing is evaluated)
-        let back = at.is_none() && !e.busy;
         if at.is_none() {
             e.live.problem = None;
             e.live.held = false;
         }
         e.live.seen = at;
-        let restore = back && std::mem::take(&mut e.live.shown);
         if let Some(tag) = running {
             app.cancel_call(tag);
         }
-        if restore {
-            pq_editor::read_preview(app);
-        }
+    }
+    let Some(e) = app.cmd.pq.as_mut() else { return };
+    // the step's own formula again, typed or put back by Format while the window was busy: its own
+    // rows (kept, so nothing is evaluated)
+    if e.live.seen.is_none() && !e.busy && e.advanced.is_none() && std::mem::take(&mut e.live.shown) {
+        pq_editor::read_preview(app);
     }
     let Some(e) = app.cmd.pq.as_mut() else { return };
     let Some(since) = e.live.since else { return };

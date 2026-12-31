@@ -619,4 +619,4 @@ The Navigator's shape and the M follow Learn's ODBC page; they were not compared
   reads are bounded by the file's size and checked for loops.
 - Every block's checksum is checked when the block is read; a damaged or cut file is an error,
   never a crash (fuzz targets `duckdb_database` and `duckdb_wal` and their smoke tests,
-  [fuzzing.md](../fuzzing.md)).
+  [fuzzing.md](../dev/fuzzing.md)).

@@ -16,6 +16,9 @@ use bicraft_oracle::proto::ccap;
 use bicraft_oracle::types::ora;
 use bicraft_oracle::{Credential, OracleConnector, Password, Settings, sql, tls};
 
+#[path = "fake_oracle/real_server.rs"]
+mod real_server;
+
 const USER: &str = "REPORTER";
 const PASSWORD: &str = "0racle-s3cret!";
 const ORDERS: &str = "\"SHOP\".\"ORDERS\"";

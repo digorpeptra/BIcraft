@@ -421,6 +421,17 @@ impl Chunk {
         self.left_out = names;
     }
 
+    /// The chunk with each column, and its place, as `f` makes it, of the same rows; `None` when `f` does not make
+    /// one.
+    pub(crate) fn map_columns(
+        mut self,
+        f: impl Fn(usize, ChunkColumn) -> Option<ChunkColumn>,
+    ) -> Option<Self> {
+        let columns = std::mem::take(&mut self.columns).into_iter().enumerate();
+        self.columns = columns.map(|(i, c)| f(i, c)).collect::<Option<_>>()?;
+        Some(self)
+    }
+
     /// How much of the source was read up to this chunk's last row, and how much there is, in the
     /// source's own unit; `None` when the source does not say.
     pub fn read(&self) -> Option<(u64, u64)> {
@@ -479,6 +490,7 @@ impl Chunk {
             date_kinds: self.date_kinds,
             left_out: self.left_out,
             errors: Vec::new(),
+            moments: None,
         })
     }
 }
