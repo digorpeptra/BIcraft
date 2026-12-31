@@ -1,4 +1,4 @@
-//! `FILTER` conditions against values that do not depend on the row (`docs/storage-engine.md`,
+//! `FILTER` conditions against values that do not depend on the row (`docs/dev/storage-engine.md`,
 //! "Conditions of a `FILTER`"): `FILTER(ALL('Date'), 'Date'[Date] <= MAX('Date'[Date]))`.
 //!
 //! Role: filter table row (fast-path)

@@ -1,12 +1,15 @@
 //! One script run: a private temporary folder with the script, BIcraft's wrapper and the input
 //! tables, the user's interpreter started on it with a deadline, the data frames read back, the
-//! folder removed (`docs/formats/scripts.md`, *Running*).
+//! folder removed (`docs/formats/scripts.md`, *Running*). A command starts a script once
+//! ([`Runs`]), and one that is stopped is stopped with the programs it started
+//! ([`crate::process`]).
 //!
 //! Role: evaluate function
 
-use std::io::Read;
+use std::hash::{DefaultHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use bicraft_data::connect::{ConnectError, ConnectErrorKind, RemoteRows, ScriptRun};
@@ -14,12 +17,75 @@ use bicraft_data::connect::{ConnectError, ConnectErrorKind, RemoteRows, ScriptRu
 use bicraft_env::scratch::Scratch;
 
 use crate::exchange;
+use crate::process::{Drained, Running};
 use crate::{Language, Settings};
 
 /// Most bytes of the interpreter's error output kept for the error message.
 const MAX_STDERR: usize = 16 * 1024;
 /// Most bytes of the interpreter's standard output read (and dropped).
 const MAX_STDOUT: usize = 1 << 20;
+/// How often a running script is looked at.
+const LOOK_EVERY: Duration = Duration::from_millis(10);
+/// How long the end of a failed script's error output is waited for: a program it left may hold
+/// the output open for as long as it runs.
+const LAST_WORDS: Duration = Duration::from_millis(500);
+
+/// The scripts one command ran, each with what it left, so that the evaluations of a command
+/// (the rows, then the rows with their nested values named, the reasons of an error) start a
+/// script once: it may write files or call a service. A script that failed or was stopped is
+/// not started again either. Two scripts are the same run when their language, their text and
+/// their input tables are.
+#[derive(Debug, Default)]
+pub struct Runs(Mutex<Vec<Arc<Run>>>);
+
+/// The language, the script and the input tables, as two hashes of them.
+type Key = (Language, u64, u64);
+
+#[derive(Debug)]
+struct Run {
+    key: Key,
+    /// The folder with what the script left, or why it left nothing. Whoever asks for a script
+    /// that runs waits for it here.
+    left: OnceLock<Result<Scratch, ConnectError>>,
+}
+
+impl Runs {
+    /// The run of `key`, started by whoever asks for it first.
+    fn of(&self, key: Key) -> Arc<Run> {
+        let mut runs = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(run) = runs.iter().find(|r| r.key == key) {
+            return Arc::clone(run);
+        }
+        let run = Arc::new(Run {
+            key,
+            left: OnceLock::new(),
+        });
+        runs.push(Arc::clone(&run));
+        run
+    }
+}
+
+/// Two hashes of the texts a run depends on.
+struct Asked(DefaultHasher, DefaultHasher);
+
+impl Asked {
+    fn new() -> Self {
+        let mut second = DefaultHasher::new();
+        second.write_u8(1);
+        Asked(DefaultHasher::new(), second)
+    }
+
+    fn text(&mut self, t: &str) {
+        for h in [&mut self.0, &mut self.1] {
+            h.write_usize(t.len());
+            h.write(t.as_bytes());
+        }
+    }
+
+    fn key(&self, language: Language) -> Key {
+        (language, self.0.finish(), self.1.finish())
+    }
+}
 
 fn io_error(what: &str, e: Option<std::io::Error>) -> ConnectError {
     let why = e.map_or_else(String::new, |e| format!(": {e}"));
@@ -65,22 +131,6 @@ pub fn interpreter(language: Language, home: Option<&Path>) -> Result<PathBuf, C
     })
 }
 
-/// Reads `from` to its end on a thread of its own, keeping the first `cap` bytes.
-fn drain(mut from: impl Read + Send + 'static, cap: usize) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut kept = Vec::new();
-        let mut buf = [0u8; 8192];
-        while let Ok(n) = from.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            let room = cap.saturating_sub(kept.len()).min(n);
-            kept.extend_from_slice(buf.get(..room).unwrap_or_default());
-        }
-        kept
-    })
-}
-
 /// The tail of the interpreter's error output, trimmed.
 fn message(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
@@ -92,8 +142,10 @@ fn message(stderr: &[u8]) -> String {
     }
 }
 
-/// Runs `script` with `inputs` and reads back the data frames it leaves.
+/// Runs `script` with `inputs`, unless `runs` holds that run already, and reads back the data
+/// frames it leaves.
 pub fn run(
+    runs: &Runs,
     language: Language,
     settings: &Settings,
     script: &str,
@@ -105,18 +157,40 @@ pub fn run(
         Language::Python => ("script.py", "wrapper.py"),
         Language::R => ("script.R", "wrapper.R"),
     };
+    let mut asked = Asked::new();
+    asked.text(script);
     write(&dir.join(script_file), script)?;
     write(&dir.join(wrapper_file), language.wrapper())?;
     let mut list = Vec::with_capacity(inputs.len());
     for (i, (name, rows)) in inputs.iter().enumerate() {
         let file = format!("in{i}.csv");
-        write(&dir.join(&file), &exchange::write_table(rows)?)?;
+        let text = exchange::write_table(rows)?;
+        asked.text(name);
+        asked.text(&text);
+        write(&dir.join(&file), &text)?;
         list.push(vec![name.clone(), file]);
     }
     write(&dir.join("inputs.csv"), &exchange::write_records(&list))?;
-    let out = dir.join("out");
-    std::fs::create_dir(&out).map_err(|e| io_error("create the output folder", Some(e)))?;
+    let run = runs.of(asked.key(language));
+    let left = run
+        .left
+        .get_or_init(|| start(language, settings, &dir.join(wrapper_file), &dir, caps).map(|()| dir));
+    match left {
+        Ok(dir) => read(dir, inputs, caps),
+        Err(e) => Err(e.clone()),
+    }
+}
 
+/// Starts the interpreter on the folder `dir` and waits for its end, the run's limit or the end
+/// of the command it is for, whichever comes first.
+fn start(
+    language: Language,
+    settings: &Settings,
+    wrapper: &Path,
+    dir: &Path,
+    caps: &ScriptRun,
+) -> Result<(), ConnectError> {
+    std::fs::create_dir(dir.join("out")).map_err(|e| io_error("create the output folder", Some(e)))?;
     let exe = interpreter(language, settings.home.as_deref())?;
     let mut cmd = Command::new(&exe);
     if language == Language::Python {
@@ -125,13 +199,13 @@ pub fn run(
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .env("MPLBACKEND", "Agg");
     }
-    cmd.arg(dir.join(wrapper_file))
-        .arg(dir.path())
-        .current_dir(dir.path())
+    cmd.arg(wrapper)
+        .arg(dir)
+        .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| {
+    let mut running = Running::start(&mut cmd).map_err(|e| {
         let how = if settings.home.is_some() {
             format!("the {} home directory set", language.label())
         } else {
@@ -146,41 +220,53 @@ pub fn run(
             ),
         )
     })?;
-    let stdout = child.stdout.take().map(|o| drain(o, MAX_STDOUT));
-    let stderr = child.stderr.take().map(|e| drain(e, MAX_STDERR));
+    // read to their end, whoever holds them, and never waited for: a program the script left
+    // may write there for as long as it runs
+    let _ = running.stdout().map(|o| Drained::new(o, MAX_STDOUT));
+    let stderr = running.stderr().map(|e| Drained::new(e, MAX_STDERR));
     let limit = caps.timeout.map_or(settings.timeout, |t| t.min(settings.timeout));
     let deadline = Instant::now().checked_add(limit);
     let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break Some(s),
-            Ok(None) if deadline.is_some_and(|d| Instant::now() >= d) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
+        match running.ended() {
+            Ok(Some(s)) => break s,
+            // (dropping `running` stops the script and what it started)
+            Ok(None) if bicraft_env::deadline::passed() => {
+                return Err(ConnectError::new(
+                    ConnectErrorKind::Limit,
+                    format!("the {} script was stopped with its command", language.label()),
+                ));
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) if deadline.is_some_and(|d| Instant::now() >= d) => {
+                return Err(ConnectError::new(
+                    ConnectErrorKind::Limit,
+                    format!(
+                        "the {} script ran longer than {} s and was stopped",
+                        language.label(),
+                        limit.as_secs_f64()
+                    ),
+                ));
+            }
+            Ok(None) => std::thread::sleep(LOOK_EVERY),
             Err(e) => return Err(io_error("wait for the interpreter", Some(e))),
         }
     };
-    let _ = stdout.map(std::thread::JoinHandle::join);
-    let stderr = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
-    let Some(status) = status else {
-        return Err(ConnectError::new(
-            ConnectErrorKind::Limit,
-            format!(
-                "the {} script ran longer than {} s and was stopped",
-                language.label(),
-                limit.as_secs_f64()
-            ),
-        ));
-    };
     if !status.success() {
+        let said = stderr.map(|e| e.within(LAST_WORDS)).unwrap_or_default();
         return Err(ConnectError::new(
             ConnectErrorKind::DataSource,
-            format!("The {} script failed: {}", language.label(), message(&stderr)),
+            format!("The {} script failed: {}", language.label(), message(&said)),
         ));
     }
+    Ok(())
+}
 
+/// The data frames a script left in its folder `dir`.
+fn read(
+    dir: &Path,
+    inputs: &[(String, RemoteRows)],
+    caps: &ScriptRun,
+) -> Result<Vec<(String, RemoteRows)>, ConnectError> {
+    let out = dir.join("out");
     let manifest = std::fs::read_to_string(out.join("frames.csv"))
         .map_err(|e| io_error("read the data frames the script left", Some(e)))?;
     let mut frames = Vec::new();

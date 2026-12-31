@@ -1,5 +1,5 @@
 //! Query diagnostics over a session (the Power Query editor's Tools › Start diagnostics and Stop
-//! diagnostics, docs/mcp.md "Power Query editor"): between the two, every evaluation of a query
+//! diagnostics, docs/agents/mcp.md "Power Query editor"): between the two, every evaluation of a query
 //! the editor or an agent asks for (`query.preview`, `query.profile`, `query.step_diff`,
 //! `query.expand_columns`, `query.export`, `query.column_from_examples`…) is recorded with
 //! BIcraft's own time, its rows or its error, the steps read from kept tables and the requests

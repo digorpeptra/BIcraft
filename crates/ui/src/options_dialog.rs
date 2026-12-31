@@ -1,5 +1,5 @@
 //! File › Options and settings › Options: a modal dialog arranged as Power BI Desktop's
-//! (docs/desktop.md, "File › Options and settings"): a list of pages on the left under GLOBAL and
+//! (docs/dev/desktop.md, "File › Options and settings"): a list of pages on the left under GLOBAL and
 //! CURRENT FILE, one page at a time on the right with its title and its sections, OK and Cancel at
 //! the bottom right. Every page is drawn from one table, [`ITEMS`]: each row is an option with its
 //! page, section, label, helper text and control; Desktop's options BIcraft does not apply are rows
@@ -36,7 +36,7 @@ pub const FIREWALL: &str = "source.firewall";
 /// The command the Network page opens the form of.
 pub const NETWORK_PROXY: &str = "source.proxy";
 
-/// Type scale (docs/design.md §3): the dialog's title is `Heading`, a page title and a section
+/// Type scale (docs/dev/design.md §3): the dialog's title is `Heading`, a page title and a section
 /// heading are semibold, the rest `Body` and `Small`.
 const TITLE_PT: f32 = 18.0;
 const PAGE_PT: f32 = 16.0;
@@ -438,8 +438,8 @@ pub const ITEMS: &[Item] = &[
             "Évaluations simultanées et mémoire par évaluation",
         ),
         (
-            "each file's parallel loading is set in Current file › Data load; BIcraft sizes its memory itself.",
-            "le chargement parallèle de chaque fichier se règle dans Fichier actuel › Chargement des données ; BIcraft dimensionne lui-même sa mémoire.",
+            "each file's parallel loading is set in Current file › Data load; BIcraft follows the memory that the other programs leave.",
+            "le chargement parallèle de chaque fichier se règle dans Fichier actuel › Chargement des données ; BIcraft suit la mémoire que les autres programmes laissent.",
         ),
     ),
     note(

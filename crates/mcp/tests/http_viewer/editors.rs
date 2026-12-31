@@ -1,4 +1,4 @@
-//! Two editors of one workspace at the same time, five readers looking on (docs/web-deployment.md,
+//! Two editors of one workspace at the same time, five readers looking on (docs/server/web-deployment.md,
 //! "Two editors on one report"): both see one report, an undo takes back one's own change, readers
 //! only ever see a saved report whole, and a restart loses nothing.
 

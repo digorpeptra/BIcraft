@@ -1,4 +1,4 @@
-//! `cargo xtask commands-ui [--check]`: writes `docs/commands-ui.md`, the placement table of every
+//! `cargo xtask commands-ui [--check]`: writes `docs/agents/commands-ui.md`, the placement table of every
 //! engine command (ROADMAP M11.1): its ribbon tab and group, the title row, its context menu or
 //! pane or the palette, UI label, icon, shortcut and what it needs to be enabled. The table is read from the
 //! `COMMANDS` rows of `crates/engine/src/commands.rs` (their `place`, `shortcut` and `enabled`
@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 const COMMANDS: &str = "crates/engine/src/commands.rs";
-const DOC: &str = "docs/commands-ui.md";
+const DOC: &str = "docs/agents/commands-ui.md";
 
 /// The ribbon tabs in tab-row order (`command_ui::Tab::ALL`), and whether each is contextual.
 const TABS: &[(&str, bool)] = &[
@@ -358,7 +358,7 @@ fn render(rows: &[Row]) -> String {
          The palette lists every command the session's role and server policy allow, whatever its place. \
          `list_commands` and `bicraft-cli describe` show the same fields (`place`, `shortcut`, `needs`, `form`; \
          with a session also `enabled` and `disabled_reason`), see [mcp.md](mcp.md). The types are in \
-         `crates/engine/src/command_ui.rs`; the tabs follow docs/design.md §5 and Power BI \
+         `crates/engine/src/command_ui.rs`; the tabs follow docs/dev/design.md §5 and Power BI \
          Desktop's ribbon (File backstage, Home, Insert, then Model (shown as Modeling), Design, Analyze, View and Optimize, plus the \
          contextual Format, Visual, Table and Measure tabs that appear with a selection). A ribbon may show a \
          command on a second tab too, or in the menu of a neighbour (`crates/ui/src/ribbon_layout.rs`); the \
@@ -435,7 +435,7 @@ fn render(rows: &[Row]) -> String {
         *icons.entry(r.icon.as_str()).or_default() += 1;
     }
     s.push_str(
-        "## Icons\n\nThe icon names the commands use (kebab-case, drawn in code by the UI; docs/design.md §6). \
+        "## Icons\n\nThe icon names the commands use (kebab-case, drawn in code by the UI; docs/dev/design.md §6). \
          A name the UI does not draw yet falls back to a generic icon until it is added.\n\n",
     );
     let list: Vec<String> = icons.iter().map(|(i, n)| format!("`{i}` ({n})")).collect();

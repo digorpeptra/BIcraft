@@ -9,7 +9,7 @@ since the earlier sessions) opening synthetic reports BIcraft wrote from its own
 (four reports of two to six pages, one rule per visual); the sections dated 2026-12-10 come from
 the same release opening two more synthetic reports and the French energy template's report, all
 BIcraft's own invented data. The general label rules BIcraft draws are
-in [render.md](../render.md) ("Data labels").
+in [render.md](../dev/render.md) ("Data labels").
 
 ## Stacked charts have no position outside the segments
 
@@ -142,7 +142,7 @@ a template, set the labels' colour wherever a fill is light: white is what Deskt
 otherwise.
 
 The white is the theme's background colour (Power BI Desktop 2.161.732.0, 2026-12-16, the render
-test report opened as written and with BIcraft's dusk theme set over it, [render.md](../render.md#desktop-capture-of-the-render-test-report-2026-12-16)):
+test report opened as written and with BIcraft's dusk theme set over it, [render.md](../dev/render.md#desktop-capture-of-the-render-test-report-2026-12-16)):
 under the dusk theme, whose background is `#1E2130`, the automatic inside labels of columns, bars,
 funnel stages and treemap tiles were drawn `#1E2130` on its light fills (`#7FB2FF`, `#FFB454`).
 BIcraft draws the theme's background colour too.
@@ -240,7 +240,7 @@ The energy template's theme (a custom theme with no base theme) sets `*` `catego
 9 and `valueAxis.fontSize` 8; Desktop 2.160.1233.0 drew its category labels at 12 px and its value
 labels at 10.67 px. A probe report with the same kind of theme set to 14 and 6 pt drew
 18.67 px and 8 px labels, and a visual's own `categoryAxis.fontSize` still won. Under a base theme
-Desktop 2.158 ignored those theme sizes ([render.md](../render.md), "Chart text size"), and BIcraft
+Desktop 2.158 ignored those theme sizes ([render.md](../dev/render.md), "Chart text size"), and BIcraft
 keeps that; without a base theme the snapshot's axis `font_size` now takes the theme's
 (`theme.rs`, `visual_format`).
 

@@ -1,7 +1,7 @@
 //! The pure half of a BIcraft server's client, shared by the native client
 //! (`apps/bicraft-desktop/src/remote.rs`, blocking HTTPS) and the browser's source
 //! (`apps/bicraft-web`, `fetch`): the viewer API's URLs, the reading of its answers and the
-//! wording of its failures (`docs/desktop.md`, "Remote mode").
+//! wording of its failures (`docs/dev/desktop.md`, "Remote mode").
 
 use serde_json::Value;
 
@@ -170,7 +170,7 @@ mod tests {
     }
 }
 
-// --- an owner's embed tokens (docs/embedding.md, "The owner's screen") ------------------------
+// --- an owner's embed tokens (docs/server/embedding.md, "The owner's screen") ------------------------
 
 /// Largest embed tokens answer read.
 pub const MAX_EMBED_BYTES: u64 = 4 * 1024 * 1024;
@@ -244,7 +244,7 @@ pub fn through_view(id: &str) -> bool {
 }
 
 /// The body of a `tools/call` of `run_command {command: id, params}` on the workspace's MCP
-/// endpoint (docs/mcp.md), with the revision's `_meta`.
+/// endpoint (docs/agents/mcp.md), with the revision's `_meta`.
 pub fn command_body(id: &str, params: &Value) -> String {
     serde_json::json!({
         "jsonrpc": "2.0",

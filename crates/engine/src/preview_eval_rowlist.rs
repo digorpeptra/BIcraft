@@ -1,5 +1,5 @@
 //! The rows of a table in the order of its columns, the first ones found without listing the others
-//! (`docs/storage-engine.md`, "Lists of rows"): `TOPN(100, Sales, Sales[Amount], DESC)`, the same over
+//! (`docs/dev/storage-engine.md`, "Lists of rows"): `TOPN(100, Sales, Sales[Amount], DESC)`, the same over
 //! `SELECTCOLUMNS`, `ADDCOLUMNS`, `FILTER` or `CALCULATETABLE` of a table, and `TOPNSKIP`.
 //!
 //! What is made here is **a table of fewer rows that holds every row the selection can keep**, in the

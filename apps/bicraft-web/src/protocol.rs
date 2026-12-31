@@ -3,7 +3,7 @@
 //! tested natively (`cargo test -p bicraft-web`); `web.rs` only moves bytes with `fetch` and
 //! `EventSource`.
 //!
-//! The routes are the HTML page's (`docs/view-snapshot.md`, `docs/kubernetes.md`, "Viewer"):
+//! The routes are the HTML page's (`docs/dev/view-snapshot.md`, `docs/server/kubernetes.md`, "Viewer"):
 //!
 //! ```text
 //! page                          API root          view query
@@ -67,7 +67,7 @@ pub fn api_root(pathname: &str) -> String {
     root
 }
 
-/// Whether `pathname` is a server's embed page (`/w/<id>/view/embed/`, docs/embedding.md): the
+/// Whether `pathname` is a server's embed page (`/w/<id>/view/embed/`, docs/server/embedding.md): the
 /// report alone, opened with the embed token of the page's URL fragment.
 pub fn is_embed(pathname: &str) -> bool {
     workspace_of(pathname).is_some()
@@ -98,7 +98,7 @@ pub fn embed_token(hash: &str) -> Option<String> {
 }
 
 /// The `type` of the message an embedding page posts to hand the frame a new token
-/// (docs/embedding.md, "Renewal in the frame"): `{"type": "bicraft-embed-token", "token": "bce_…"}`.
+/// (docs/server/embedding.md, "Renewal in the frame"): `{"type": "bicraft-embed-token", "token": "bce_…"}`.
 pub const RENEW_MESSAGE: &str = "bicraft-embed-token";
 /// The `type` of the frame's answer to it, posted back to the embedding page's origin:
 /// `{"type": "bicraft-embed-token-result", "accepted": true}` or `{…, "accepted": false,
@@ -148,7 +148,7 @@ pub fn embed_scope(token: &str) -> Option<(String, String)> {
     Some((ws.to_string(), file.to_string()))
 }
 
-/// The header the page says its reader's language in to a server (docs/server-mode.md, "The reader's
+/// The header the page says its reader's language in to a server (docs/server/server-mode.md, "The reader's
 /// language").
 pub const LANGUAGE_HEADER: &str = "X-Bicraft-Language";
 
@@ -312,7 +312,7 @@ pub enum Route<'a> {
 /// Most bytes of an export's file (the server offers at most 64 MB).
 pub const MAX_EXPORT_BYTES: u64 = 64 << 20;
 
-/// The file a view's export answer offers (docs/server-mode.md, "Exports from the viewer"): the
+/// The file a view's export answer offers (docs/server/server-mode.md, "Exports from the viewer"): the
 /// download id of its `download` (`api/download/<32 hex digits>`) and the name to save it under
 /// (the base name of its `name`, `export` when it has none). `None`: the answer offers no file.
 pub fn offered(result: &Value) -> Option<(String, String)> {
@@ -347,7 +347,46 @@ pub fn url(root: &str, route: &Route<'_>, cfg: &Config) -> String {
     }
 }
 
-/// The answer of [`Route::OpenInDesktop`] (docs/view-snapshot.md): the path opened and whether
+/// Largest list of reports read, and largest picture of one.
+pub const MAX_REPORTS_BYTES: u64 = 4 << 20;
+pub const MAX_PICTURE_BYTES: u64 = 8 << 20;
+
+/// The reports the reader of `view` may open (docs/server/server-mode.md); `names`: without more.
+pub fn reports_url(root: &str, view: &str, names: bool) -> String {
+    let names = if names { "&names=1" } else { "" };
+    format!("{root}api/reports?v={view}{names}")
+}
+
+/// The picture of one of them.
+pub fn report_picture_url(root: &str, view: &str, name: &str) -> String {
+    format!("{root}api/reports/picture/{name}?v={view}")
+}
+
+/// The query of the page's address that names a report.
+const REPORT: &str = "report";
+
+/// The report the page's address asks for (`?report=north/Sales.pbix`).
+pub fn asked_report(search: &str) -> Option<String> {
+    let q = search.strip_prefix('?').unwrap_or(search);
+    let value = q
+        .split('&')
+        .find_map(|kv| kv.strip_prefix(REPORT)?.strip_prefix('='))?;
+    bicraft_ui::reading::percent_decode(value).filter(|r| bicraft_ui::remote::safe_relative(r))
+}
+
+/// `search` with `report` for the one it asks for, and without the page of another one.
+pub fn with_report(search: &str, report: &str) -> String {
+    let q = search.strip_prefix('?').unwrap_or(search);
+    let mut all: Vec<String> = q
+        .split('&')
+        .filter(|kv| !kv.is_empty() && !matches!(kv.split('=').next(), Some(REPORT | "page")))
+        .map(str::to_string)
+        .collect();
+    all.push(format!("{REPORT}={}", encoded(report)));
+    format!("?{}", all.join("&"))
+}
+
+/// The answer of [`Route::OpenInDesktop`] (docs/dev/view-snapshot.md): the path opened and whether
 /// the session has changes that file does not hold, or why nothing was opened.
 pub fn opened(status: u16, body: &[u8]) -> Result<(String, bool), String> {
     let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
@@ -372,7 +411,7 @@ pub const NO_START_WHY: &str = "data-why";
 pub const MAX_PART_BYTES: u64 = bicraft_parts::MAX_PART_BYTES as u64;
 
 /// The URL of part `name` of the app, relative to the page (`…/app/`, `…/embed/`), whose files it
-/// is one of (docs/webui.md, "Parts loaded when asked for").
+/// is one of (docs/dev/webui.md, "Parts loaded when asked for").
 pub fn part_url(name: &str) -> String {
     format!("parts/{name}")
 }
@@ -393,7 +432,7 @@ pub fn limit(route: &Route<'_>) -> u64 {
 }
 
 /// The parts of the app page (`bicraft-view`'s `webui/app.html`) that hold the report in words for
-/// screen readers: the hidden copy, its live region and the report (docs/webui.md, "Screen
+/// screen readers: the hidden copy, its live region and the report (docs/dev/webui.md, "Screen
 /// readers").
 pub const WORDS_ID: &str = "bicraft_words";
 pub const WORDS_STATUS_ID: &str = "bicraft_words_status";
@@ -437,7 +476,7 @@ fn error_code(body: &[u8]) -> Option<i64> {
 }
 
 /// Whether a refused snapshot means that the caller's access to the report has ended, so the page
-/// stops asking and says so (docs/embedding.md, "When access ends"): an embed token or a reader's
+/// stops asking and says so (docs/server/embedding.md, "When access ends"): an embed token or a reader's
 /// sign-in refused, or the workspace closed to them. `reader`: the page is an embed page, or its
 /// caller a reader (an editor keeps the window, with its unsaved input, and an error). A server
 /// that cannot be reached, is busy or forgot the view is not an end: those are retried.
@@ -529,7 +568,7 @@ pub fn session_url(root: &str, page_view: Option<&str>) -> String {
 }
 
 /// The body of `POST …/api/session` that opens a document view on workspace file `file` (a
-/// browser document tab, docs/webui.md, "Document tabs").
+/// browser document tab, docs/dev/webui.md, "Document tabs").
 pub fn session_body(file: &str) -> String {
     serde_json::json!({ "file": file }).to_string()
 }
@@ -601,7 +640,7 @@ pub fn close_url(root: &str, cfg: &Config) -> Option<String> {
 }
 
 /// The document views this page holds open on the server, so that the page going away
-/// (`pagehide`) releases them now instead of leaving them to `--view-idle` (docs/webui.md,
+/// (`pagehide`) releases them now instead of leaving them to `--view-idle` (docs/dev/webui.md,
 /// "Document tabs in the browser"). Each entry is a view's close request: its URL and token.
 #[derive(Debug, Default)]
 pub struct Held(std::collections::BTreeMap<String, String>);
@@ -651,15 +690,22 @@ pub fn file_url(ws: &str, rel: &str) -> Option<String> {
     let mut out = format!("/w/{ws}/files");
     for s in segs {
         out.push('/');
-        for b in s.bytes() {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                out.push(char::from(b));
-            } else {
-                out.push_str(&format!("%{b:02X}"));
-            }
-        }
+        out.push_str(&encoded(s));
     }
     Some(out)
+}
+
+/// `s` percent-encoded, for a part of a URL.
+fn encoded(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// The server's cap on document views per user (`view.limits.views_per_user` of a snapshot).
@@ -738,7 +784,7 @@ pub fn file_name(rel: &str) -> &str {
 }
 
 /// Whether the page stops the browser's own action for a key press (`code` is the physical key,
-/// `KeyN`): F5 alone (the browser's reload; the app's Refresh or Reload, docs/webui.md "Keyboard
+/// `KeyN`): F5 alone (the browser's reload; the app's Refresh or Reload, docs/dev/webui.md "Keyboard
 /// in the browser") and Alt+N (the app's New in a browser, which never hands Ctrl+N to a page).
 /// Ctrl+F5, Shift+F5 and Ctrl+R still reload the page. F6, Ctrl+F6 and with Shift too are the
 /// window's sections (Firefox moves the focus out of the page), Ctrl+M a new page (Firefox mutes the
@@ -1098,6 +1144,23 @@ mod tests {
         assert_eq!(url("/", &Route::ControlReply, &local), "/api/control/reply");
         assert!(wants_webgl("?webgl") && wants_webgl("?a=1&webgl=1"));
         assert!(!wants_webgl("") && !wants_webgl("?nowebgl") && !wants_webgl("?x=webgl"));
+    }
+
+    #[test]
+    fn the_address_names_the_report_shown_and_gives_it_back() {
+        let q = with_report("?lang=fr&report=old.pbix&page=Two&webgl", "nord/Été & co=1.pbix");
+        assert_eq!(asked_report(&q).as_deref(), Some("nord/Été & co=1.pbix"));
+        assert!(q.starts_with("?lang=fr&webgl&") && !q.contains("page=") && !q.contains("old"));
+        assert_eq!(asked_report(""), None);
+        for bad in [
+            "?report=",
+            "?report=../x.pbix",
+            "?report=%2Fetc%2Fx",
+            "?reports=a.pbix",
+            "?report=%",
+        ] {
+            assert_eq!(asked_report(bad), None, "{bad}");
+        }
     }
 
     #[test]

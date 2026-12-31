@@ -1,4 +1,4 @@
-//! The lock of a workspace's session (`docs/web-deployment.md`, "Concurrency"): read-only tool
+//! The lock of a workspace's session (`docs/server/web-deployment.md`, "Concurrency"): read-only tool
 //! calls run side by side under its read side (at most `--max-concurrent-reads` at once), every
 //! other call runs alone under its write side.
 //!

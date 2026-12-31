@@ -1,5 +1,5 @@
 //! The sizes that cut a loop into tasks, blocks and parts, and those that choose a way: numbers of the
-//! program, which tests alone may draw at random (`docs/storage-engine.md`, "The cuts drawn at random").
+//! program, which tests alone may draw at random (`docs/dev/storage-engine.md`, "The cuts drawn at random").
 //!
 //! A [`Seam`] is its number and nothing else in every program: [`Seam::get`] is then a constant. With the
 //! feature `drawn-seams`, which only the tests of the crates above turn on, a thread inside [`with`] reads

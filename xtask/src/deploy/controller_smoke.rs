@@ -776,7 +776,7 @@ struct Cluster<'a> {
     probe: &'a Probe<'a>,
 }
 
-/// Two controllers, one leader, and a workspace with two read replicas (docs/kubernetes.md).
+/// Two controllers, one leader, and a workspace with two read replicas (docs/server/kubernetes.md).
 fn several(c: &Cluster<'_>, chart: &str, values: &str, svc: &str, viewer: &str) -> Result<(), String> {
     let Cluster {
         ctx,

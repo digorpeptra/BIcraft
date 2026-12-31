@@ -1,9 +1,9 @@
-//! L4: renders report pages to PNG from a viewer snapshot (`docs/view-snapshot.md`) in pure
+//! L4: renders report pages to PNG from a viewer snapshot (`docs/dev/view-snapshot.md`) in pure
 //! Rust, so agents can look at a page without Power BI Desktop (`report.render`,
 //! `bicraft-cli render`). The drawing is a port of the live viewer's (`crates/view/src/page.html`):
 //! same layout, theme, evaluated data, slicer selections, images, text boxes, titles, conditional
 //! formatting and backgrounds. Rasterization: tiny-skia; glyphs: skrifa over the system's
-//! fonts (Segoe UI…) with the bundled Selawik (SIL OFL) as fallback. See `docs/render.md`.
+//! fonts (Segoe UI…) with the bundled Selawik (SIL OFL) as fallback. See `docs/dev/render.md`.
 //!
 //! The renderer only reads JSON: it depends on no other bicraft crate.
 #![deny(
@@ -44,6 +44,7 @@ pub mod geo;
 pub mod hits;
 pub mod hover;
 mod icc;
+pub mod identity;
 mod imgs;
 pub mod inks;
 mod item_scroll;
@@ -83,6 +84,7 @@ mod ttf_subset;
 pub mod visual_words;
 pub mod without;
 pub mod words;
+pub mod zones;
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -213,11 +215,11 @@ pub struct RenderOptions {
     pub raw: bool,
     /// Draw upright text with subpixel (LCD, RGB stripes) antialiasing where it lands on opaque
     /// pixels, for a page shown 1:1 on a screen of low DPI (the app's pages, `crates/ui`); off by
-    /// default: files, goldens and PDF keep grayscale text (docs/render.md, "Subpixel text").
+    /// default: files, goldens and PDF keep grayscale text (docs/dev/render.md, "Subpixel text").
     pub lcd_text: bool,
     /// Draw the page with the high-contrast palette (`Rgb::high_contrast`: black page, white
     /// text, bright series colours; images unchanged): the app's view-only option, never
-    /// written to a file (docs/render.md, "High contrast").
+    /// written to a file (docs/dev/render.md, "High contrast").
     pub high_contrast: bool,
     /// Where the reader's pointer is: that button, shape or navigator button is drawn in its
     /// hover (or press) state ([`states::Pointer`]); `None` for files and exports.
@@ -260,6 +262,8 @@ pub struct RenderOptions {
     /// Leave the page's wallpaper, colour and image out: the picture is transparent where no visual
     /// draws (a visual's picture laid over a page drawn by others, the HTML viewer's).
     pub clear: bool,
+    /// The visuals of ours, by name, whose zones are told ([`PageImage::zones`]).
+    pub zones_of: Vec<String>,
 }
 
 /// The dots of the author's grid ([`RenderOptions::grid`]), in report pixels.
@@ -302,6 +306,7 @@ impl Default for RenderOptions {
             grid: None,
             still: false,
             clear: false,
+            zones_of: Vec::new(),
         }
     }
 }
@@ -392,6 +397,8 @@ pub struct PageImage {
     pub hits: Vec<hits::Hit>,
     /// The line charts' plot areas, with their categories' tooltips ([`hover`]).
     pub plots: Vec<hover::Plot>,
+    /// Where the zones of the visuals asked for ([`RenderOptions::zones_of`]) stand on the page.
+    pub zones: Vec<zones::Zones>,
     /// Where the hits are, for a lookup at each move of the pointer ([`PageImage::hover`]).
     pub index: hover::Index,
     /// The tables' and matrices' body rows, drawn or scrolled out, when [`RenderOptions::hits`]
@@ -526,7 +533,7 @@ pub struct PdfDocument {
 
 /// Renders pages `pages` (indexes, in order) of `snapshot` to one PDF titled `title`: one PDF
 /// page per report page at its size, vector paths and real text with embedded font subsets
-/// (`docs/render.md`, "PDF"). `opts.scale` is the resolution of the images and of the parts
+/// (`docs/dev/render.md`, "PDF"). `opts.scale` is the resolution of the images and of the parts
 /// placed as images (2 when 1 or less is given; at most 4).
 pub fn render_pdf(
     snapshot: &Value,
@@ -814,7 +821,7 @@ const CHARTS: [&str; 25] = [
 /// Kinds whose body keeps its left and right in a visual that reads from right to left: a map's
 /// places, a picture, a shape or button with its own direction, a time line the app pans by its x.
 /// Their container (title, subtitle, padding) is turned all the same, and a text box aligns its
-/// paragraphs from the other side (docs/right-to-left.md).
+/// paragraphs from the other side (docs/dev/right-to-left.md).
 const UNTURNED: [&str; 9] = [
     "mapBubble",
     "mapFilled",
@@ -989,6 +996,7 @@ fn render_inner(
         index: hover::Index::new(&cv.hits, cv.w, cv.h),
         hits: std::mem::take(&mut cv.hits),
         plots: std::mem::take(&mut cv.plots),
+        zones: std::mem::take(&mut cv.told_zones),
         grids,
         rgba,
     })
@@ -1070,9 +1078,11 @@ fn draw_page(
     let mut cv = Canvas::new(pw, ph, scale).ok_or(RenderError::TooLarge)?;
     cv.set_lcd_text(opts.lcd_text);
     let mut ctx = Ctx::new(snap, fonts, opts.culture.as_deref());
+    ctx.styled = get(get(get(snap, "report"), "identity"), "current").is_string();
     ctx.pointer = opts.pointer.clone();
     ctx.gantt = opts.gantt.clone();
     ctx.scroll = opts.scroll.clone();
+    ctx.zones_of.clone_from(&opts.zones_of);
     ctx.whole_trees = opts.whole_trees;
     ctx.read_further = opts.read_further.clone();
     ctx.still = opts.still;
@@ -1255,7 +1265,7 @@ fn font_from(spec: &data::FontSpec, ctx: &Ctx<'_>, size: f32, default_weight: u1
 
 /// A KPI's title line box under the Fluent 2 base theme, by its text size: Power BI Desktop
 /// 2.161.732.0 drew 12, 16, 20, 24 and 32 px KPI titles on 14, 18, 22, 26.66 and 34.66 px lines
-/// (docs/render.md, *KPI title lines*), where other visuals' titles keep 1.42 times their size.
+/// (docs/dev/render.md, *KPI title lines*), where other visuals' titles keep 1.42 times their size.
 /// Between two measured sizes the line is interpolated, beyond them it keeps the nearest one's
 /// extra height.
 const FLUENT2_KPI_TITLE_LINES: [(f32, f32); 5] = [
@@ -1373,8 +1383,25 @@ fn draw_visual(
         // Desktop draws no title over a key influencers visual unless it has one
         f.title.show = false;
     }
-    // background, border
+    // shadow, background, border
     let radius = f.border.2;
+    if let Some((dx, dy, blur, ink, opacity)) = f.shadow
+        && !canvas::high_contrast_on()
+    {
+        let steps = if blur > 0.0 { 8 } else { 1 };
+        for k in 1..=steps {
+            let grow = if blur > 0.0 { blur * k as f32 / 8.0 } else { 0.0 };
+            page.round_rect(
+                x + dx - grow,
+                y + dy - grow,
+                w + 2.0 * grow,
+                h + 2.0 * grow,
+                radius + grow,
+                Some((ink, opacity / steps as f32)),
+                None,
+            );
+        }
+    }
     if f.bg_show {
         cv.round_rect(0.0, 0.0, w, h, radius, Some((f.bg, f.bg_alpha)), None);
         if let Some(r) = &f.bg_img
@@ -1384,14 +1411,15 @@ fn draw_visual(
         }
     }
     if f.border.0 {
+        let line = f.border_width;
         cv.round_rect(
-            0.5,
-            0.5,
-            w - 1.0,
-            h - 1.0,
+            line / 2.0,
+            line / 2.0,
+            w - line,
+            h - line,
             radius,
             None,
-            Some((f.border.1, 1.0, None)),
+            Some((f.border.1, line, None)),
         );
     }
     // container padding: the report's (or theme's), else the viewer's defaults
@@ -1409,17 +1437,17 @@ fn draw_visual(
     let mut hy = pt;
     // an automatic title over an empty subtitle, on a chart: the title keeps the values and the
     // subtitle takes "by Region", as Power BI Desktop 2.160.1233.0 drew its Fluent 2 base theme's
-    // charts (docs/render.md, "Fluent 2 base theme")
+    // charts (docs/dev/render.md, "Fluent 2 base theme")
     let auto = f.title.text.is_empty() && sk(v, "title").is_empty();
     let parts = (f.title.show && auto && f.sub.show && f.sub.text.is_empty() && CHARTS.contains(&kname))
         .then(|| data::auto_title_parts(v, &ctx.loc));
     // an automatic title without a "by" part ("Margin %", "Total and Goal" on a gauge) keeps no
     // subtitle: Power BI Desktop 2.161.732.0 drew none on gauges and a filled map under its
-    // Fluent 2 base theme (docs/render.md, "Desktop capture of the render test report")
+    // Fluent 2 base theme (docs/dev/render.md, "Desktop capture of the render test report")
     let bare = parts.as_ref().is_some_and(|(_, by)| by.is_empty());
     let split = parts.filter(|(head, by)| !head.is_empty() && !by.is_empty());
     // a Fluent 2 table or matrix: its title shares the line of the action buttons, which keep
-    // their place, and the grid does not move (Power BI Desktop 2.161.732.0, docs/render.md "Line
+    // their place, and the grid does not move (Power BI Desktop 2.161.732.0, docs/dev/render.md "Line
     // shapes, tables and slicers"); a subtitle or divider keeps the usual stacked header
     let band = ctx.fluent2 && !ctx.classic && matches!(kname, "table" | "matrix");
     let band_title = band && (!f.sub.show || f.sub.text.is_empty()) && !f.divider.0;
@@ -1626,7 +1654,8 @@ fn draw_visual(
             // Power BI (docs/formats/spec-visual.md)
             None if get(v, "spec").is_object() => {
                 let ds = data::dataset(v, ctx);
-                match spec::spec_body(&mut body, v, &ds, b, ctx) {
+                let draw = |cv: &mut Canvas, b: Bx| spec::spec_body(cv, v, &ds, b, ctx);
+                match identity::within(&mut body, v, b, ctx, draw) {
                     // what it leaves out past its limits, as it says itself
                     Ok(left) => note.note = left,
                     Err(e) => {
@@ -1640,7 +1669,8 @@ fn draw_visual(
             // as their TypeScript draws them in Power BI (docs/formats/chart-pack.md)
             None if get(v, "chart_pack").is_object() => {
                 let ds = data::dataset(v, ctx);
-                match chart_pack::body(&mut body, v, &ds, b, ctx) {
+                let draw = |cv: &mut Canvas, b: Bx| chart_pack::body(cv, v, &ds, b, ctx);
+                match identity::within(&mut body, v, b, ctx, draw) {
                     // what it leaves out past its limits, as it says itself
                     Ok(left) => note.note = left,
                     Err(e) => {
@@ -1654,7 +1684,8 @@ fn draw_visual(
             // docs/formats/bicraft-visuals.md), laid out as their TypeScript lays them out
             None if get(v, "bicraft_visual").is_object() => {
                 let ds = data::dataset(v, ctx);
-                match bvis::body(&mut body, v, &ds, b, ctx) {
+                let draw = |cv: &mut Canvas, b: Bx| bvis::body(cv, v, &ds, b, ctx);
+                match identity::within(&mut body, v, b, ctx, draw) {
                     // what it leaves out past its limits, as it says itself
                     Ok(left) => note.note = left,
                     Err(e) => {
@@ -1704,7 +1735,7 @@ fn draw_visual(
                 if keyinf::key_influencers_body(&mut body, v, b, ctx) {
                     note.status = "estimate";
                     note.note = Some(
-                        "BIcraft's own estimate, not Power BI's result (docs/key-influencers.md)".into(),
+                        "BIcraft's own estimate, not Power BI's result (docs/dev/key-influencers.md)".into(),
                     );
                 } else {
                     note.status = "placeholder";
@@ -2081,7 +2112,7 @@ fn draw_body(cv: &mut Canvas, ds: &data::Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>,
 
 /// A custom visual (the snapshot's `custom_visual`): BIcraft never runs a visual's JavaScript,
 /// so it draws the labelled box of [`bodies::placeholder`] with the package's icon above its
-/// display name, then a line per data role with the fields it holds (docs/render.md, "Custom
+/// display name, then a line per data role with the fields it holds (docs/dev/render.md, "Custom
 /// visuals").
 fn custom_visual_placeholder(
     cv: &mut Canvas,
@@ -2235,7 +2266,7 @@ fn button_fallback(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
 }
 
 /// Small multiples under the Fluent 2 base theme, as Power BI Desktop 2.161.732.0 drew them
-/// (docs/render.md "Third reading"): 25 px between two panels' plots, parted by a 1 px #D1D1D1
+/// (docs/dev/render.md "Third reading"): 25 px between two panels' plots, parted by a 1 px #D1D1D1
 /// rule 12 px after the first, from 11 px above the panel titles to 11 px under the plots; the
 /// panel titles 12 px, 5 px into the panel.
 const SM_FLUENT2_GAP: f32 = 25.0;
@@ -2505,7 +2536,7 @@ fn multiples_grid(cv: &mut Canvas, ds: &data::Dataset, b: Bx, f: &Fmt, ctx: &Ctx
     let shift = |c: usize| panel_col(ci, c);
     let mut sub = panel_format(f, ci);
     // the panels share one value scale and draw its labels once: beside each row's first panel,
-    // or under the last row for bars (Power BI Desktop 2.161.732.0, docs/render.md "Desktop
+    // or under the last row for bars (Power BI Desktop 2.161.732.0, docs/dev/render.md "Desktop
     // capture of the render test report")
     let n_shown = end.saturating_sub(first);
     // a panel's error bars: the bounds of its own rows; none on a stacked chart, whose panels

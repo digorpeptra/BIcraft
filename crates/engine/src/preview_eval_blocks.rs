@@ -1,4 +1,4 @@
-//! Row expressions evaluated by blocks of rows on the worker pool (`docs/storage-engine.md`, "Row
+//! Row expressions evaluated by blocks of rows on the worker pool (`docs/dev/storage-engine.md`, "Row
 //! expressions by blocks"): the body of `SUMX(Sales, Sales[Qty] * (Sales[Price] -
 //! RELATED(Product[Cost])))`, the condition of `FILTER(Sales, Sales[Amount] * Sales[Qty] >
 //! MAX(…))`, when they read too many different values to be evaluated once per combination.
@@ -55,6 +55,7 @@ use bicraft_scan::pool::Once as _;
 use super::super::currency::Kind;
 use super::super::once::{Bound, inside};
 use super::super::pred::{Cmp, cmp};
+use super::super::tables::{alternate, as_type, chooses, chooses_within};
 use super::super::text::MAX_TEXT;
 use super::super::textof::TextOf;
 use super::super::{
@@ -242,6 +243,20 @@ impl P {
     /// `f` of its value.
     fn map(self, f: impl Fn(&V) -> Result<V, Fail>) -> P {
         self.v().map_or(P::Err, |v| P::from(f(&v)))
+    }
+
+    /// [`Op::As`]; the largest ones as [`as_type`] has them.
+    #[inline]
+    fn given_as(self, amount: bool) -> P {
+        // (whole numbers whose units a double holds)
+        const SMALL: f64 = 1.0e11;
+        match (self, amount) {
+            (P::Num(_), false) | (P::Cur(_), true) | (P::Blank | P::Err, _) => self,
+            (P::Cur(n), false) => P::Num(currency::to_f64(n)),
+            (P::Num(x), true) if x.fract() == 0.0 && x.abs() < SMALL => P::Cur((x * currency::SCALE) as i64),
+            (_, true) => self.map(|v| Ok(as_type(v, DataType::Int64, DataType::Decimal))),
+            (_, false) => self.map(|v| Ok(as_type(v, DataType::Int64, DataType::Double))),
+        }
     }
 
     /// `f` of both values.
@@ -468,6 +483,8 @@ enum Op {
     After(usize, usize),
     /// `SUMX`, `AVERAGEX`… over that many rows of one value.
     Iterate(&'static str, u32, usize),
+    /// The value as an amount (`true`) or a decimal number, the type of an expression it is one result of.
+    As(bool, usize),
     /// Another function of one value or two.
     One(&'static str, One, usize),
     Two(&'static str, Two, usize, usize),
@@ -540,6 +557,16 @@ const BLANK_BITS: u64 = 0x7FF4_B1A2_0000_0001;
 const BLANK_UNITS: i64 = i64::MIN;
 
 impl Table {
+    /// Whether its values are doubles or blanks, none of them a whole number that no double holds.
+    fn doubles(&self) -> bool {
+        match self {
+            Table::Flat(f) => !f.cur,
+            Table::Rows(..) => true,
+            Table::Held(h) => !h.cur,
+            Table::Any(_) => false,
+        }
+    }
+
     /// Bytes of its values.
     fn bytes(&self) -> usize {
         match self {
@@ -850,6 +877,7 @@ impl Program {
             }),
             Op::Coalesce(a, b) => two(at(a), at(b), out, |x, y| if x == P::Blank { y } else { x }),
             Op::Whole(f, a) => one(at(a), out, |x| x.map(|v| abs_int_sign(f, v))),
+            Op::As(amount, a) => one(at(a), out, |x| x.given_as(amount)),
             Op::Round(a, d) => two(at(a), at(d), out, |x, d| x.with(d, round)),
             Op::Extreme(least, a, b, of) => two(at(a), at(b), out, |x, y| {
                 x.with(y, |x, y| {
@@ -1625,6 +1653,10 @@ impl Engine<'_, '_> {
             });
         }
         if self.reads_no_row(e, s.env, &Bound::default(), 0) {
+            // (the evaluator leaves each result its own type)
+            if self.one_type && chooses_within(e, s.env, 0) {
+                return Ok(None);
+            }
             let v = match self.value_once(e, s) {
                 Ok(v) => p.hold(&v),
                 Err(f) if stops(&f) => return Err(f),
@@ -1649,6 +1681,9 @@ impl Engine<'_, '_> {
         p.leaves.truncate(before.1);
         p.cols.truncate(before.2);
         p.texts.truncate(before.3);
+        if self.one_type && chooses_within(e, s.env, 0) {
+            return Ok(None);
+        }
         self.lower_by_value(e, t, s, p)
     }
 
@@ -1762,6 +1797,29 @@ impl Engine<'_, '_> {
             Expr::Call { name, args, .. } => {
                 let up = name.to_ascii_uppercase();
                 let blank = Op::Const(P::Blank);
+                let to = match self.one_type && chooses(&up) {
+                    true => match self.type_chosen(&up, args, s) {
+                        Some(to) => to,
+                        None => return Ok(None),
+                    },
+                    false => None,
+                };
+                // the place of a result, of the one type there is
+                macro_rules! result {
+                    ($e:expr) => {{
+                        let at = at!($e);
+                        // (one that is of the type already is left)
+                        match to {
+                            Some(to) if self.type_among($e, (s.rc, Some(s.fc)), s.env) != Some(to) => {
+                                match given_as(p, at, to) {
+                                    Some(at) => at,
+                                    None => return Ok(None),
+                                }
+                            }
+                            _ => at,
+                        }
+                    }};
+                }
                 if p.functions.is_some()
                     && let Some((f, of)) = self.text_function_of(&up, args, t, s)?
                 {
@@ -1779,9 +1837,9 @@ impl Engine<'_, '_> {
                         return self.lower_lookup(result, search, key, t, s, p);
                     }
                     ("IF" | "IF.EAGER", [Some(c), Some(a), rest @ ..]) => {
-                        let (c, a) = (at!(c), at!(a));
+                        let (c, a) = (at!(c), result!(a));
                         let b = match rest {
-                            [Some(b)] => at!(b),
+                            [Some(b)] => result!(b),
                             [] | [None] => match push(p, blank) {
                                 Some(b) => b,
                                 None => return Ok(None),
@@ -1793,7 +1851,7 @@ impl Engine<'_, '_> {
                     ("DIVIDE", [Some(a), Some(b), rest @ ..]) => {
                         let (a, b) = (at!(a), at!(b));
                         let alt = match rest {
-                            [Some(alt)] => at!(alt),
+                            [Some(alt)] => result!(alt),
                             [] | [None] => match push(p, blank) {
                                 Some(alt) => alt,
                                 None => return Ok(None),
@@ -1827,10 +1885,10 @@ impl Engine<'_, '_> {
                         Op::Iterate(f, times, at!(a))
                     }
                     ("COALESCE", [Some(first), rest @ ..]) => {
-                        let mut a = at!(first);
+                        let mut a = result!(first);
                         for b in rest {
                             let Some(b) = b else { return Ok(None) };
-                            let b = at!(b);
+                            let b = result!(b);
                             let Some(next) = push(p, Op::Coalesce(a, b)) else {
                                 return Ok(None);
                             };
@@ -1844,9 +1902,9 @@ impl Engine<'_, '_> {
                         let mut otherwise = blank;
                         for pair in rest.chunks(2) {
                             match pair {
-                                [Some(w), Some(r)] => cases.push((at!(w), at!(r))),
+                                [Some(w), Some(r)] => cases.push((at!(w), result!(r))),
                                 [Some(x)] => {
-                                    let x = at!(x);
+                                    let x = result!(x);
                                     otherwise = Op::After(x, x);
                                 }
                                 _ => return Ok(None),
@@ -2661,7 +2719,8 @@ impl Engine<'_, '_> {
         };
         let mut ty = self.iterated_type(src, body);
         of.whole = ty == Some(DataType::Int64);
-        if matches!(ty, Some(DataType::Decimal) | None) {
+        // (a quotient with an alternate result has its type by both)
+        if matches!(ty, Some(DataType::Decimal) | None) || alternate(body).is_some() {
             ty = match self.iterated_amount(src, body, s.env) {
                 true => Some(DataType::Decimal),
                 false => ty.and(Some(DataType::Double)),
@@ -2960,6 +3019,8 @@ impl Engine<'_, '_> {
             }
         }
         let least = agg == Agg::Min;
+        // (the least and the greatest value are looked for among numbers where the program gives nothing else)
+        let extremes = matches!(agg, Agg::Min | Agg::Max);
         // (a power of two: the lowest bits of a cell say its list, the others its place there)
         let lists = count.next_power_of_two().min(LISTS);
         let shift = lists.trailing_zeros();
@@ -2976,29 +3037,41 @@ impl Engine<'_, '_> {
                 own: cells,
                 texts,
             } = &mut dealt;
-            walk(task, false, &mut |cell, w| {
-                for (c, v) in cell.iter().zip(w.values()) {
+            walk(task, extremes, &mut |cell, w| {
+                let mut keep = |c: u32, v: P| {
                     match v {
                         P::Blank => {}
                         P::Err | P::Bool(_) => return None,
-                        P::Text(i) if matches!(agg, Agg::Min | Agg::Max) => {
-                            keep_text(texts, *c, of.text(*i, &w.made)?, of.lang, least);
+                        P::Text(i) if extremes => {
+                            keep_text(texts, c, of.text(i, &w.made)?, of.lang, least);
                         }
                         // (only counted)
                         P::Text(_) if agg != Agg::Count => return None,
                         v if few => {
-                            if let Some(cell) = cells.get_mut(*c as usize) {
-                                cell.take(agg, *v, of.lang);
+                            if let Some(cell) = cells.get_mut(c as usize) {
+                                cell.take(agg, v, of.lang);
                             }
                         }
                         v => {
-                            if let Some(l) = out.get_mut(*c as usize & (lists - 1)) {
-                                l.push((*c, *v));
+                            if let Some(l) = out.get_mut(c as usize & (lists - 1)) {
+                                l.push((c, v));
                             }
                         }
                     }
+                    Some(())
+                };
+                match w.typed() {
+                    Some(Reg::Num(vals)) => {
+                        let mut some = cell.iter().zip(vals).filter(|(_, x)| !is_blank(**x));
+                        some.try_for_each(|(c, x)| keep(*c, P::Num(*x)))
+                    }
+                    Some(Reg::Cur(vals)) => {
+                        let mut some = cell.iter().zip(vals).filter(|(_, n)| **n != BLANK_UNITS);
+                        some.try_for_each(|(c, n)| keep(*c, P::Cur(*n)))
+                    }
+                    Some(Reg::Truth(_)) => None,
+                    None => cell.iter().zip(w.values()).try_for_each(|(c, v)| keep(*c, *v)),
                 }
-                Some(())
             })?;
             Some(dealt)
         };
@@ -3340,6 +3413,24 @@ fn push(p: &mut Program, op: Op) -> Option<usize> {
     }
     p.ops.push(op);
     Some(at)
+}
+
+/// The value at `at` as one of the type `to` of the expression it is a result of ([`Op::As`]); `None`: too many operations.
+fn given_as(p: &mut Program, at: usize, to: DataType) -> Option<usize> {
+    let amount = match to {
+        DataType::Decimal => true,
+        DataType::Double => false,
+        _ => return Some(at),
+    };
+    match p.ops.get(at) {
+        Some(Op::Const(k)) => {
+            let k = k.given_as(amount);
+            push(p, Op::Const(k))
+        }
+        // (a column of doubles)
+        Some(Op::Leaf(l)) if !amount && p.leaves.get(*l).is_some_and(|l| l.vals.doubles()) => Some(at),
+        _ => push(p, Op::As(amount, at)),
+    }
 }
 
 /// Adds the operation that reads `vals`, one per code of the column `d`.

@@ -57,6 +57,8 @@ pub struct Row {
     pub privacy: Option<String>,
     /// An organizational account's sign-in (`source.sign_in`).
     pub sign_in: Option<SignInRow>,
+    /// Databricks: whether large results come through the workspace's cloud storage.
+    pub links: Option<bool>,
 }
 
 /// A source's sign-in, as `source.settings` lists it (never a token).
@@ -115,6 +117,8 @@ pub struct Edit {
     /// A Snowflake or Databricks access token; an Azure Storage account's key, token or shared
     /// access signature.
     pub token: Secret,
+    /// Databricks: large results through the workspace's cloud storage ([`crate::large_results`]).
+    pub links: bool,
     /// How an Azure Storage account authenticates.
     pub storage_auth: StorageAuth,
     /// How an OpenSearch cluster signs in.
@@ -279,6 +283,7 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                         .collect(),
                     credential: text(s, "credential"),
                     privacy: text(s, "privacy"),
+                    links: s.get("external_links").and_then(Value::as_bool),
                     sign_in: s.get("sign_in").filter(|v| v.is_object()).map(|v| SignInRow {
                         state: text(v, "state").unwrap_or_default(),
                         account: text(v, "account"),
@@ -1175,6 +1180,10 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens) {
                 })
                 .color(t.text_dim),
             );
+            if r.kind == "databricks" {
+                ui.add_space(6.0);
+                crate::large_results::switch(ui, &mut e.links, l, t);
+            }
         }
         "azurestorage" => storage_ui(ui, e, r, l, t),
         "deltasharing" => {
@@ -1605,6 +1614,7 @@ fn start_edit(app: &mut App, i: usize) {
             Some("anonymous") => CubeAuth::Anonymous,
             _ => CubeAuth::Basic,
         },
+        links: r.links.unwrap_or(false),
         privacy: LEVELS.into_iter().find(|lv| r.privacy.as_deref() == Some(*lv)),
         focus: true,
         ..Edit::default()
@@ -1650,6 +1660,7 @@ fn save(app: &mut App) {
         return;
     };
     let mut calls = Vec::new();
+    let mut chosen = None;
     match r.kind.as_str() {
         "web" => {
             let was = WebMethod::from_name(r.credential.as_deref().unwrap_or("anonymous"));
@@ -1783,8 +1794,19 @@ fn save(app: &mut App) {
                 json!({"kind": "resourcegraph", "token": token.trim()}),
             ));
         }
-        "snowflake" | "databricks" | "bigquery" | "googlesheets" | "googleanalytics" | "smartsheet"
-        | "kusto"
+        "databricks" if !e.token.is_empty() || r.links.is_some_and(|on| on != e.links) => {
+            let token = std::mem::take(&mut e.token).0;
+            let mut p = json!({"kind": "databricks", "server": r.source});
+            if !token.trim().is_empty() {
+                p["token"] = json!(token.trim());
+            }
+            if r.links != Some(e.links) {
+                p["external_links"] = json!(e.links);
+                chosen = Some((r.source.to_lowercase(), e.links));
+            }
+            calls.push((CREDENTIALS, p));
+        }
+        "snowflake" | "bigquery" | "googlesheets" | "googleanalytics" | "smartsheet" | "kusto"
             if !e.token.is_empty() =>
         {
             let token = std::mem::take(&mut e.token).0;
@@ -1854,6 +1876,9 @@ fn save(app: &mut App) {
                 json!({"kind": command_kind(&r.kind), "source": r.source, "clear": true}),
             )),
         }
+    }
+    if let Some((workspace, on)) = chosen {
+        app.cmd.workspace_links.insert(workspace, on);
     }
     for (id, p) in calls {
         send(app, id, p);

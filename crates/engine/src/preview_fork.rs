@@ -1,4 +1,4 @@
-//! Concurrent evaluations on one session (`docs/web-deployment.md`, "Concurrency").
+//! Concurrent evaluations on one session (`docs/server/web-deployment.md`, "Concurrency").
 //!
 //! The preview state ([`State`]) is one mutex, held for a whole evaluation: its caches (decoded
 //! columns, storage-engine caches, aggregations, memory accounting) are updated as the query

@@ -1,6 +1,6 @@
 //! What a visual says when the snapshot gives no values for it: that its data has not been read
 //! yet, that the report has none yet, or that it failed, and why, in the words of the UI language.
-//! Never a value: nothing here or elsewhere in the renderer makes one up (docs/render.md, "A visual
+//! Never a value: nothing here or elsewhere in the renderer makes one up (docs/dev/render.md, "A visual
 //! without its data"). The HTML viewer's page says the same (`page.html`, `withoutData`).
 //! Role: format visual warning
 
@@ -14,7 +14,7 @@ const LANGUAGES: [&str; 9] = ["en", "fr", "de", "es", "it", "nl", "pt", "ja", "z
 
 /// Why a visual has no values, by the code of `data.cause`, with its key in `ui.strings` and its
 /// words in [`LANGUAGES`].
-const WORDS: [(&str, &str, [&str; 9]); 11] = [
+const WORDS: [(&str, &str, [&str; 9]); 12] = [
     (
         "reading",
         "cause_reading",
@@ -73,6 +73,22 @@ const WORDS: [(&str, &str, [&str; 9]); 11] = [
             "Seus dados precisam de mais memória do que a disponível.",
             "データに必要なメモリが足りません。",
             "其数据所需的内存超过可用内存。",
+        ],
+    ),
+    // (under the limit that follows the machine: what it follows, and what gives it more)
+    (
+        "memory_machine",
+        "cause_memory_machine",
+        [
+            "Its data needs more memory than the other programs leave. Close some of them to give it more.",
+            "Ses données demandent plus de mémoire que les autres programmes n'en laissent. Fermez-en pour lui en donner davantage.",
+            "Seine Daten brauchen mehr Arbeitsspeicher, als die anderen Programme übrig lassen. Schließen Sie einige davon, um mehr freizugeben.",
+            "Sus datos necesitan más memoria de la que dejan los demás programas. Cierre algunos para darle más.",
+            "I suoi dati richiedono più memoria di quella lasciata dagli altri programmi. Chiuderne alcuni per liberarne altra.",
+            "De gegevens hebben meer geheugen nodig dan de andere programma's overlaten. Sluit er enkele om meer vrij te maken.",
+            "Seus dados precisam de mais memória do que a deixada pelos outros programas. Feche alguns deles para liberar mais.",
+            "データに必要なメモリが、ほかのプログラムが残しているメモリを超えています。いくつか終了すると、使えるメモリが増えます。",
+            "其数据所需的内存超过其他程序留下的内存。关闭其中一些程序可腾出更多内存。",
         ],
     ),
     (
