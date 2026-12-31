@@ -127,6 +127,18 @@ impl FileSource {
         &self.path
     }
 
+    /// The file recorded, which has just been renamed to `path`. When another program has replaced it there
+    /// since, opening it fails, as it does for any file that changed.
+    pub fn renamed(self, path: &Path) -> FileSource {
+        match FileSource::new(path) {
+            Ok(now) if now.len == self.len && now.modified == self.modified => now,
+            _ => FileSource {
+                path: path.to_path_buf(),
+                ..self
+            },
+        }
+    }
+
     /// The file, opened again; an error when it changed since it was recorded.
     fn reopen(&self) -> io::Result<std::fs::File> {
         let file = std::fs::File::open(&self.path)?;
@@ -396,6 +408,23 @@ mod tests {
         );
         // a place the file never had
         assert_eq!(said(90).kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    /// The parts of a file just saved are in the file that was written, not in the one another program put in its
+    /// place at once.
+    #[test]
+    fn a_file_renamed_is_the_one_recorded() {
+        let dir = crate::tempdir::TempDir::new("opc-renamed");
+        let (tmp, path) = (dir.join("a.tmp"), dir.join("a.bin"));
+        for theirs in [None, Some(b"theirs")] {
+            std::fs::write(&tmp, b"ours").unwrap();
+            let written = FileSource::new(&tmp).unwrap();
+            std::fs::rename(&tmp, &path).unwrap();
+            theirs.iter().for_each(|b| std::fs::write(&path, b).unwrap());
+            let now = written.renamed(&path);
+            assert_eq!(now.path(), path);
+            assert_eq!(now.open().is_ok(), theirs.is_none());
+        }
     }
 
     #[test]

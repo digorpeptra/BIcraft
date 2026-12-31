@@ -1182,6 +1182,41 @@ fn mobile_layout_list_is_one_step_and_new_visuals_go_on_top() {
     assert_pbir_ok(&mut s);
 }
 
+/// A list with a wrong item puts back what the items before it did (placed, moved, removed), without a history to
+/// do it; and new visuals go on top of one another, the first above what is there.
+#[test]
+fn a_refused_list_of_phone_places_changes_nothing() {
+    let mut s = session();
+    let v: Vec<String> = (0..4).map(|_| chart(&mut s, "lineChart")).collect();
+    let pg = page(&s);
+    let place = |i: usize| json!({"visual": v[i], "x": 0, "y": 100 * i, "width": 320, "height": 90});
+    run(
+        &mut s,
+        "visual.mobile",
+        json!({"page": pg, "visuals": [place(0), place(1)]}),
+    );
+    s.set_history_limits(crate::HistoryLimits {
+        max_steps: 0,
+        ..s.history_limits()
+    });
+    for last in [json!({"visual": "nope", "x": 0}), place(2)] {
+        fails(
+            &mut s,
+            "visual.mobile",
+            json!({"page": pg, "visuals": [
+                {"visual": v[0], "layout": null}, place(2), {"visual": v[1], "x": 7}, place(3), last
+            ]}),
+        );
+    }
+    run(
+        &mut s,
+        "visual.mobile",
+        json!({"page": pg, "visuals": [place(2), {"visual": v[0], "x": 7}, place(3)]}),
+    );
+    let z: Vec<f64> = v.iter().map(|v| mobile_z(&s, &pg, v)).collect();
+    assert!(z.is_sorted_by(|a, b| a < b), "{z:?}");
+}
+
 #[test]
 fn mobile_format_overrides_the_visuals_own_on_the_phone_only() {
     let mut s = session();

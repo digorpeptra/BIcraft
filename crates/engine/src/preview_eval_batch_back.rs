@@ -246,7 +246,7 @@ impl Run<'_, '_, '_> {
                 // (the rows of a table filter those they lead to as well)
                 Some(home) => {
                     base.filters.extend(self.links_of(&around.ctx.base, home)?);
-                    self.rows_filters(t, home, &HashSet::new(), around)?
+                    self.rows_filters(t, home, &HashSet::new(), None, around)?
                 }
                 None if lineage.is_empty() => (Vec::new(), None),
                 None => match keeps(self.eng, None, lineage)? {

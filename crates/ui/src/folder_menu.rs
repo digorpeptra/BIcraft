@@ -1,5 +1,5 @@
 //! A display folder's right-click menu, the same in the Data panes of the Report view, the Data
-//! view and the Model view (G166, G190; docs/desktop.md "Right-click menus"): New measure (the
+//! view and the Model view (G166, G190; docs/dev/desktop.md "Right-click menus"): New measure (the
 //! formula bar, the measure added in the folder), New folder, Rename, Delete folder (its objects
 //! and subfolders move up to where it was) and Unhide all; and the dialog of New folder, and of
 //! Rename in the Data and Model views (the Report view renames in its tree). A display folder

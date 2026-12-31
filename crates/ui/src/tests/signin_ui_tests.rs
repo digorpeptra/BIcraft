@@ -1,4 +1,4 @@
-//! Home › Data source settings › Sign in… and Sign out (docs/sign-in.md) through the
+//! Home › Data source settings › Sign in… and Sign out (docs/dev/sign-in.md) through the
 //! accessibility tree (egui_kittest, no GPU) on an engine session, against the local OAuth 2.0
 //! provider of `bicraft-auth` (loopback only): Sign in runs `source.sign_in`, the page it names is
 //! opened, the list follows the sign-in until the account shows, Sign out runs

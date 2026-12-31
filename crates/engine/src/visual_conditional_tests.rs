@@ -517,7 +517,7 @@ fn bad_conditional_formats_are_rejected_without_changes() {
     let e = fails(&mut s, "visual.conditional", p);
     assert!(e.contains("series"), "{e}");
     // Too many cases.
-    let cases: Vec<Value> = (0..51)
+    let cases: Vec<Value> = (0..5_001)
         .map(|i| json!({"op": ">", "value": i, "color": "#000000"}))
         .collect();
     let e = fails(
@@ -526,7 +526,26 @@ fn bad_conditional_formats_are_rejected_without_changes() {
         json!({"page": pg, "visual": v, "series": "[Total]",
                "rule": {"rules": {"field": "[Total]", "cases": cases}}}),
     );
-    assert!(e.contains("1 to 50"), "{e}");
+    assert!(e.contains("1 to 5000"), "{e}");
+}
+
+/// A rule of more than 50 cases, as a file made elsewhere may hold, is read whole: it coloured nothing, without a word (G1150).
+#[test]
+fn a_rule_of_many_cases_is_read_whole() {
+    let mut s = session();
+    let (pg, v) = (page(&s), table(&mut s));
+    let cases: Vec<Value> = (0..120)
+        .map(|i| json!({"op": "<", "value": i, "color": "#000000"}))
+        .collect();
+    run(
+        &mut s,
+        "visual.conditional",
+        json!({"page": pg, "visual": v, "series": "[Total]", "rule": {"rules": {"field": "[Total]", "cases": cases}}}),
+    );
+    let read = extract_props(visual(&s, &v));
+    let told = read.to_string().matches("#000000").count();
+    assert_eq!(told, 120, "{read}");
+    assert_extract_noop(&s, visual(&s, &v));
 }
 
 /// Desktop's data bars with explicit bounds (`minValue`/`maxValue` after `hideText`, numbers such

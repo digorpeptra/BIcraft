@@ -1,5 +1,5 @@
 //! `cargo xtask small-machine`: BIcraft's commands on large files with little memory and few cores
-//! (docs/benchmarks.md, "Large files on a small machine").
+//! (docs/dev/benches.md, "Large files on a small machine").
 //!
 //! - `gen --out DIR [--rows N | --wide COLUMNS | --texts N | --long N | --many TABLES]`: the engine bench's
 //!   star schema, a table of many columns, of long texts, long and narrow, or many tables, as CSV files, `DIR/build.json` (the commands that build
@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use crate::engine_bench::{csv_file, m_csv, num, opt, peak_rss, plain_dir, read_json, splitmix, write};
 
 const USAGE: &str = "\
-usage: cargo xtask small-machine <step>   (Linux; docs/benchmarks.md, Large files on a small machine)
+usage: cargo xtask small-machine <step>   (Linux; docs/dev/benches.md, Large files on a small machine)
   gen --out DIR [--rows N | --wide COLUMNS [--wide-rows N] | --texts N | --long N | --many TABLES [--many-rows N]]
                               the engine bench's star schema of N rows, a table of COLUMNS columns, one of N
                               long texts, one of N rows of two columns, or TABLES tables, with the commands

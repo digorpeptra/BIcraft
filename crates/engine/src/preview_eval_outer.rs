@@ -12,7 +12,7 @@
 //!   it, from the current one out. In the condition of a `FILTER` and in the expression of an iterator
 //!   such a value is the same for every row, so it is read once and becomes a variable
 //!   ([`Engine::bind_outer`]): the condition then takes the paths of any comparison with a variable
-//!   (`docs/storage-engine.md`, "Conditions of a `FILTER`").
+//!   (`docs/dev/storage-engine.md`, "Conditions of a `FILTER`").
 //! - `ISAFTER` and `ISONORAFTER` stand for `START AT`: two values compare as `ORDER BY` sorts them,
 //!   a blank before the others. The first pair whose values differ decides.
 //! - `PATH` reads the parents from the whole table, once per evaluation.

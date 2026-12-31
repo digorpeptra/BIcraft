@@ -739,3 +739,21 @@ fn what_a_visual_shape_does_not_allow_is_said() {
         let _ = check(&q[..end]);
     }
 }
+
+/// A query of many expressions is not checked past the time its caller has.
+#[test]
+fn a_query_is_not_checked_past_its_time() {
+    let q = "DEFINE MEASURE Sales[a] = NOPE() MEASURE Sales[b] = NOPE() EVALUATE {[a] + [b]}";
+    let codes = |v: &Validation| {
+        v.diagnostics
+            .iter()
+            .map(|d| d.code.to_string())
+            .collect::<Vec<_>>()
+    };
+    let whole = codes(&check(q));
+    assert_eq!(whole, ["unknown-function", "unknown-function"]);
+    let _ends = bicraft_env::deadline::set(Some(std::time::Instant::now()));
+    let late = check(q);
+    assert!(!late.valid);
+    assert_eq!(codes(&late), ["out-of-time"]);
+}

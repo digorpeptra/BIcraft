@@ -1,7 +1,7 @@
 //! Fuzz smoke test: mutated Delta Sharing answers (listing pages, error bodies, profile files and
 //! the newline-delimited JSON of a table's metadata and query, with the Delta schema inside) must
 //! give `Err` or values, never a panic, a hang or an unbounded allocation. Mirrors the
-//! `deltasharing_answers` cargo-fuzz target (docs/fuzzing.md).
+//! `deltasharing_answers` cargo-fuzz target (docs/dev/fuzzing.md).
 
 use bicraft_deltasharing::{AnswerCaps, read_answer, read_error, read_list, read_profile, read_schema};
 

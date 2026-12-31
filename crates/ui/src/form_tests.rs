@@ -91,6 +91,7 @@ fn parameters_and_their_problems() {
         view: None,
         lookups: Vec::new(),
         map_keys: Default::default(),
+        now: None,
         prefill: Value::Null,
         help: false,
         serial: 0,

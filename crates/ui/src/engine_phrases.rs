@@ -6,6 +6,111 @@
 
 /// English, as the engine writes it with its parameters by name, and French.
 pub(crate) const SAID: &[(&str, &str)] = &[
+    // Another program's changes that cannot come in beside the unsaved ones.
+    (
+        "both changed the same thing: {name}",
+        "les deux ont modifié la même chose : {name}",
+    ),
+    ("both changed the {name}", "les deux ont modifié : {name}"),
+    (
+        "together they would not hold: {name}",
+        "ensemble, elles ne tiendraient pas : {name}",
+    ),
+    // Undo beside another editor, and what changed since it was read.
+    (
+        "cannot undo `{name}`: {why}",
+        "impossible d'annuler “{name}” : {why}",
+    ),
+    (
+        "cannot redo `{name}`: {why}",
+        "impossible de rétablir “{name}” : {why}",
+    ),
+    (
+        "another editor changed the same thing since: {name}",
+        "une autre personne a modifié la même chose depuis : {name}",
+    ),
+    (
+        "it would break what another editor did since: {name}",
+        "cela casserait ce qu'une autre personne a fait depuis : {name}",
+    ),
+    ("nothing to undo", "rien à annuler"),
+    ("nothing to redo", "rien à rétablir"),
+    (
+        "nothing of yours to undo: the steps left are another editor's",
+        "rien de vous à annuler : les étapes qui restent sont d'une autre personne",
+    ),
+    (
+        "nothing of yours to redo: the steps left are another editor's",
+        "rien de vous à rétablir : les étapes qui restent sont d'une autre personne",
+    ),
+    (
+        "{why} changed since it was read (expected_expression): nothing was changed, read it again",
+        "{why} a changé depuis sa lecture : rien n'a été modifié, relisez-la",
+    ),
+    ("the measure's formula", "la formule de la mesure"),
+    ("the column's formula", "la formule de la colonne"),
+    ("the table's source", "la source de la table"),
+    ("query `{name}`", "la requête “{name}”"),
+    ("{why} Did you mean `{name}`?", "{why} Vouliez-vous dire {name} ?"),
+    // Names, relationships, date tables and properties.
+    (
+        "table `{table}` has a measure named `{name}`; a column cannot share its name with a measure of its table",
+        "la table “{table}” a une mesure nommée “{name}” ; une colonne ne peut pas porter le nom d'une mesure de sa table",
+    ),
+    (
+        "no relationship from {from} to {to}",
+        "aucune relation de {from} vers {to}",
+    ),
+    (
+        "a relationship named `{name}` already exists",
+        "une relation nommée “{name}” existe déjà",
+    ),
+    (
+        "autodetect found no relationship to add",
+        "la détection automatique n'a trouvé aucune relation à ajouter",
+    ),
+    (
+        "measure.set needs at least one property to change",
+        "changez d'abord une propriété de la mesure",
+    ),
+    (
+        "column.set needs at least one property to change",
+        "changez d'abord une propriété de la colonne",
+    ),
+    (
+        "the values of {column} are not loaded, so they cannot be checked: refresh the table first (model.refresh)",
+        "les valeurs de {column} ne sont pas chargées, elles ne peuvent donc pas être vérifiées : actualisez d'abord la table",
+    ),
+    // Pages, visuals and filters.
+    (
+        "{field} is already bound to role {role}",
+        "{field} est déjà associé au rôle {role}",
+    ),
+    (
+        "{field} is a measure: only columns are summarized",
+        "{field} est une mesure : seules les colonnes sont agrégées",
+    ),
+    (
+        "distributing needs at least three visuals",
+        "il faut au moins trois visuels pour les répartir",
+    ),
+    (
+        "grouping needs at least two visuals",
+        "il faut au moins deux visuels pour les grouper",
+    ),
+    (
+        "the filter on {field} is hidden from readers",
+        "le filtre sur {field} est masqué aux lecteurs",
+    ),
+    (
+        "the filter on {field} is locked: readers cannot change it",
+        "le filtre sur {field} est verrouillé : les lecteurs ne peuvent pas le modifier",
+    ),
+    // A PBIX whose files moved, and a server that takes no change from an address.
+    (
+        "nothing was changed: the tables of this PBIX are loaded again from their new place, and {why}",
+        "rien n'a été modifié : les tables de ce PBIX sont rechargées depuis leur nouvel emplacement, et {why}",
+    ),
     // Around another message.
     (
         "{why}; did you mean `{name}`?",
@@ -74,6 +179,19 @@ pub(crate) const SAID: &[(&str, &str)] = &[
     ),
     // The system's errors, as `bicraft_env::files` words them.
     ("no such file or folder", "ce fichier ou ce dossier n'existe pas"),
+    // The reports of a server (crates/mcp/src/http/reports.rs).
+    (
+        "no such report in this workspace",
+        "aucun rapport de ce nom dans cet espace de travail",
+    ),
+    (
+        "the file of this report cannot be read",
+        "le fichier de ce rapport ne peut pas être lu",
+    ),
+    (
+        "the reports of this workspace cannot be read",
+        "les rapports de cet espace de travail ne peuvent pas être lus",
+    ),
     ("it already exists", "il existe déjà"),
     ("it is a folder, not a file", "c'est un dossier, pas un fichier"),
     (
@@ -703,7 +821,10 @@ pub(crate) const SAID: &[(&str, &str)] = &[
         "`url` must be an http:// or https:// address of at most {n} bytes",
         "l'adresse doit commencer par http:// ou https:// (au plus {n} octets)",
     ),
-    ("connector error: {detail}", "connexion à la source : {detail}"),
+    (
+        "the source could not be read: {detail}",
+        "la source n'a pas pu être lue : {detail}",
+    ),
     (
         "the request to {url} failed: {detail}",
         "la demande à {url} a échoué : {detail}",
@@ -728,6 +849,10 @@ pub(crate) const SAID: &[(&str, &str)] = &[
     (
         "no Databricks token: set the environment variable {variable} (a personal access token) in the shell that runs bicraft; it is read at refresh time and never stored",
         "il manque un jeton Databricks : donnez un jeton d'accès personnel dans la variable d'environnement {variable} avant de lancer BIcraft ; il est lu à l'actualisation et jamais enregistré",
+    ),
+    (
+        "Databricks {host}: the result is over the 25 MB the workspace sends in its own answers. Allow large results through its cloud storage (external_links): the rows then come from there, by links that hold a few minutes",
+        "Databricks {host} : le résultat dépasse les 25 Mo que l'espace de travail envoie dans ses propres réponses. Autorisez les grands résultats par son stockage cloud (external_links) : les lignes viennent alors de là, par des liens valables quelques minutes",
     ),
     (
         "external source, not evaluated: `{function}` reads {what_detail}; BIcraft connects to a source only when the refresh allows its connector (allow_connectors of model.refresh), and not every source has one (the query is kept as written)",
@@ -756,6 +881,10 @@ pub(crate) const SAID: &[(&str, &str)] = &[
     (
         "Web.Contents: '{url}' refused the request ({status}). Set its credentials in Data source settings (source.credentials)",
         "{url} a refusé la demande ({status}). Donnez ses informations d'identification dans Paramètres de source de données",
+    ),
+    (
+        "this page is at {origin}, an address from which this server takes no change: whoever runs it adds --allow-origin {origin}",
+        "cette page est à l'adresse {origin}, d'où ce serveur n'accepte aucune modification : la personne qui l'administre ajoute --allow-origin {origin}",
     ),
     // Signing in.
     ("the sign-in was cancelled", "la connexion a été annulée"),

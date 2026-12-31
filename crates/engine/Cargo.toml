@@ -109,6 +109,11 @@ memchr = "2.8"
 # texts looked for under each of their spellings at once (preview_eval_sought.rs); already in the tree through regex
 aho-corasick = "1.1"
 
+[build-dependencies]
+# build.rs compiles BIcraft's own visuals and packs their scripts
+bicraft-tsbuild.workspace = true
+flate2.workspace = true
+
 [dev-dependencies]
 # the cuts of the loops drawn at random (src/preview_eval_seams_tests.rs)
 bicraft-scan = { workspace = true, features = ["drawn-seams"] }

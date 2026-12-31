@@ -53,7 +53,7 @@ your computer without your agreement, so it shows the folder it needs: click **A
 asks once each time you open the report.
 
 The project keeps the rows it read, for you only: they stay out of git. Someone who gets your project without
-them sees pale visuals marked `no data` until they refresh: the figures in those are examples, not yours.
+them sees empty visuals that say so, and **Data not loaded** at the bottom of the window: a click there reads the rows.
 
 ## The same with commands
 

@@ -380,7 +380,8 @@ fn the_gallery_lists_every_built_in_type_and_adds_a_visual() {
         let label = gallery_label(t);
         assert!(h.query_by_label(&label).is_some(), "no gallery cell for {label}");
     }
-    // nothing selected: a cell makes that visual, at Desktop's default size
+    // nothing selected: a cell makes that visual, off the others (the page has no room for one of Desktop's
+    // default size, which `new_visual_adds_a_selected_chart_on_a_free_place` checks)
     let before = h.state().loaded.as_ref().unwrap().snap["report"]["pages"][0]["visuals"]
         .as_array()
         .map_or(0, Vec::len);
@@ -392,8 +393,14 @@ fn the_gallery_lists_every_built_in_type_and_adds_a_visual() {
     assert_eq!(visuals.len(), before + 1);
     let made = visuals.last().unwrap();
     assert_eq!(made["type"], "card");
-    assert_eq!(made["width"].as_f64(), Some(400.0));
-    assert_eq!(made["height"].as_f64(), Some(300.0));
+    let rect = |v: &Value| {
+        let n = |k: &str| v[k].as_f64().unwrap() as f32;
+        egui::Rect::from_min_size(egui::pos2(n("x"), n("y")), egui::vec2(n("width"), n("height")))
+    };
+    assert!(rect(made).width() >= 200.0 && rect(made).height() >= 150.0);
+    for v in &visuals[..before] {
+        assert!(!rect(v).intersects(rect(made)), "over {v}");
+    }
     assert!(h.state().cmd.visual.is_some(), "the new visual is the selection");
 }
 
