@@ -1,6 +1,6 @@
 //! Fuzz smoke test (M7.3): mutated ABF backups must give `Err` or a parsed backup, never a panic,
 //! a hang or an unbounded allocation; a backup that parses must also re-pack. Mirrors the
-//! `abf_parse` cargo-fuzz target (docs/fuzzing.md).
+//! `abf_parse` cargo-fuzz target (docs/dev/fuzzing.md).
 
 use bicraft_abf::Abf;
 

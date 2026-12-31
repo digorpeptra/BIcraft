@@ -11,7 +11,7 @@
 //! functions (`SUM`, `FILTER`, `DATE`…), the query keywords (`DEFINE`, `ORDER`, `START`…) and many
 //! MDX/DMX words that are common table names (`Name`, `Status`, `Key`, `Type`, `Typed`, `Version`,
 //! `Description`…). Found by probing Power BI Desktop 2.158.1304.0's engine (Analysis Services
-//! 17.0.87.18), see `docs/formats/dax-functions.md` §"Reserved words" and `docs/dax-oracle.md`.
+//! 17.0.87.18), see `docs/formats/dax-functions.md` §"Reserved words" and `docs/dev/dax-oracle.md`.
 //! Newer DAX functions (`INDEX`, `WINDOW`, `CALENDAR`, `YEAR`…) and the user-defined-function
 //! type words (`VAL`, `EXPR`, `SCALAR`, `ANYVAL`, `INT64`…) are not reserved.
 

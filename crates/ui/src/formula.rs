@@ -1,5 +1,5 @@
-//! The DAX formula bar under the ribbon, as Power BI Desktop has it (docs/design.md §13,
-//! docs/desktop.md "Formula bar"): it appears when a measure, a calculated column or a
+//! The DAX formula bar under the ribbon, as Power BI Desktop has it (docs/dev/design.md §13,
+//! docs/dev/desktop.md "Formula bar"): it appears when a measure, a calculated column or a
 //! calculated table is selected (the Data pane, a Build pane well, the model diagram), shows
 //! `Name = <DAX>` in a monospace editor with the DAX colours of the theme, one line or expanded
 //! (the chevron), and commits through the engine's commands: `measure.set` (expression and

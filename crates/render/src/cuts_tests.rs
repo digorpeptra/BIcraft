@@ -1,4 +1,4 @@
-//! What the renderer says of the data a visual leaves out (docs/drawing-limits.md): the line under the
+//! What the renderer says of the data a visual leaves out (docs/dev/drawing-limits.md): the line under the
 //! drawing and the visual's note.
 
 use std::collections::HashMap;

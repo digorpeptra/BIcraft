@@ -1,4 +1,4 @@
-//! The Power Query editor's folding indicators and View native query (docs/mcp.md "Power Query
+//! The Power Query editor's folding indicators and View native query (docs/agents/mcp.md "Power Query
 //! editor", docs/formats/data-sources.md "Folding indicators"):
 //!
 //! - `query.folding`: each applied step of a query with how much of the query, up to that step,
@@ -113,7 +113,7 @@ impl Probing {
         let given_root = crate::datasrc::data_root_param(p)?;
         let root = crate::datasrc::effective_root(&given_root, s.data_root.as_deref());
         let allow_list = crate::refresh::string_list(p, "allow_connectors")?.unwrap_or_default();
-        let (connectors, _logs) = crate::refresh::connectors(s, &allow_list, false)?;
+        let (connectors, _logs) = crate::refresh::connectors(s, &allow_list, None)?;
         Ok(Self {
             kind,
             name,

@@ -8,6 +8,7 @@
 
 import { Out, PAD, Prim, cellLabel, cellText, circle, dressed, est, fit, fmtFixed, legend, legendAside, legendFoot, legendRow, legendPlace, legendTitle, line, localNum, langOf, lookOfInput, optBool, optColor, optEnum, optNum, optionsOf, outlined, poly, r2, rowsOf, shownOr, text, textIn, unitText } from "./kit";
 import { Look, bar, blob, bold, color, dot, minimal, pushCard, valueLabel, ledBy } from "./runtime/style";
+import { marked } from "./runtime/marks";
 import { inked } from "./runtime/contrast";
 import { Cut, MAX_ROWS, cut, nothing } from "./runtime/cuts";
 import { word } from "./runtime/strings";
@@ -451,7 +452,7 @@ export function layoutVenn(input: any, w: number, h: number): Out {
     for (let j = 0; j < ellipses.length && j < k; j++) {
         out.hits.push({ row: sets[drawn[j]].first, prim: p.length, set: j, n: sets[drawn[j]].items.size });
         const m = minimal(lk);
-        p.push(inked(poly(ellipses[j], colors[j], m ? 0.35 : 0.28), "veil", j + 1));
+        p.push(marked(inked(poly(ellipses[j], colors[j], m ? 0.35 : 0.28), "veil", j + 1), "area"));
         if (!m) {
             p.push(pathP(ellipses[j].concat([ellipses[j][0]]), colors[j], bold(lk) ? 3 : 1.5));
         }

@@ -1,4 +1,4 @@
-//! A report embedded in another site, from end to end (docs/embedding.md): the guide's own page on
+//! A report embedded in another site, from end to end (docs/server/embedding.md): the guide's own page on
 //! another host, whose small server asks BIcraft for the tokens, in each browser, over
 //! `bicraft-cli serve` alone, over two replicas and behind the workspace controller's gateway.
 //! Synthetic reports, made here. The pages are read, and the keys pressed, through the browser's own
@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use super::{Browser, CTRL, Kill, Page, SHIFT, TempDir, Which, driven, free_port, shots_dir, spawn};
 
-const GUIDE: &str = include_str!("../../../../docs/embedding.md");
+const GUIDE: &str = include_str!("../../../../docs/server/embedding.md");
 /// The server the guide's examples name.
 const GUIDE_SERVER: &str = "https://bi.example.com";
 pub const FILE: &str = "reports/sales.pbip";

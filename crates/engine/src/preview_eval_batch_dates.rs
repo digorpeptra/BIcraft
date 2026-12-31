@@ -1,4 +1,4 @@
-//! The functions of dates in the plan by blocks (`docs/batch-evaluation.md`, "Dates"): the days that each row of a
+//! The functions of dates in the plan by blocks (`docs/dev/batch-evaluation.md`, "Dates"): the days that each row of a
 //! frame sees are lists of the calendar's days, and a function of dates makes another list of each different one, by the
 //! evaluator's own arithmetic over days. As the filter of a `CALCULATE` they are a list of values (`preview_eval_batch_lists.rs`).
 //!

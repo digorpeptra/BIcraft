@@ -460,3 +460,42 @@ fn a_turned_page_turns_a_bicraft_visual_once() {
         assert_eq!(heads[0].1.as_deref(), Some("Mar"), "{direction}");
     }
 }
+
+/// A line of thousands of points selects its rows by one region (G1361): a copy of what it selects for each of its
+/// segments took the memory of the whole machine.
+#[test]
+fn a_long_line_keeps_what_it_selects_once() {
+    let rows: Vec<Value> = (0..3_200)
+        .map(|i| json!([i, if i % 2 == 0 { "A" } else { "B" }, i * 37 % 101]))
+        .collect();
+    let img = drawn(json!([
+        {"name": "c", "type": "bicraftLineArea", "x": 10, "y": 10, "width": 640, "height": 360,
+         "chart_pack": {"kind": "linearea", "options": {}},
+         "data": {"status": "ok", "columns": [
+            {"name": "Day", "role": "axis", "kind": "column", "data_type": "int64"},
+            {"name": "Site", "role": "series", "kind": "column", "data_type": "string"},
+            {"name": "Sales", "role": "value", "kind": "measure"}],
+          "rows": rows}}
+    ]));
+    let points = |h: &crate::hits::Hit| match &h.action {
+        crate::hits::HitAction::Send { action, .. } => action["points"].as_array().map_or(0, Vec::len),
+        _ => 0,
+    };
+    let kept: usize = img.hits.iter().map(points).sum();
+    assert!(
+        kept > 0 && kept <= rows.len(),
+        "{kept} points for {} rows",
+        rows.len()
+    );
+    // and the line is still under the pointer from one end to the other
+    let line = img.hits.iter().find(|h| points(h) > 0).unwrap();
+    let (x, _, w, _) = line.shape.bounds();
+    let (_, y, _, h) = img.plots.first().map_or(line.shape.bounds(), |p| p.area);
+    for share in [0.1, 0.5, 0.9] {
+        let at = x + w * share;
+        assert!(
+            (0..h as usize).any(|k| line.shape.contains(at, y + k as f32)),
+            "{share}"
+        );
+    }
+}

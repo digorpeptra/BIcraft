@@ -1,6 +1,6 @@
 //! The composition rules of `project.test`'s report rules: visuals on a grid, regular gutters,
 //! cards of one height in a row, category charts with a sort of their own, few slicers a page.
-//! Each runs only when a test file asks for it (docs/ci-tests.md, "Composition rules").
+//! Each runs only when a test file asks for it (docs/agents/ci-tests.md, "Composition rules").
 //!
 //! Role: validate page layout
 //!

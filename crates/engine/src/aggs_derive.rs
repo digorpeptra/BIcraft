@@ -1,4 +1,4 @@
-//! Report-derived aggregations, first half (`docs/storage-engine.md`, "Aggregations"): what
+//! Report-derived aggregations, first half (`docs/dev/storage-engine.md`, "Aggregations"): what
 //! each visual of the report needs from the model, read deterministically from the report and
 //! the model alone (no data).
 //!

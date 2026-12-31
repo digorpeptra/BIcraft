@@ -128,6 +128,11 @@ pub struct Script {
     pub protocol: i32,
     /// `RUNNING` answers to `GetOperationStatus` before `FINISHED`.
     pub polls: u32,
+    /// How long each of them is held back, as HiveServer2 and Spark hold theirs (5 s, unless the
+    /// operation ends before).
+    pub held: Duration,
+    /// Names of result columns come in lower case, as Hive's.
+    pub lower_names: bool,
     /// Schema, name and `TABLE_TYPE` of each table `GetTables` lists.
     pub tables: Vec<(String, String, String)>,
     /// Schema, table and columns of each table `GetColumns` describes.
@@ -146,6 +151,8 @@ impl Script {
             password: password.into(),
             protocol: PROTOCOL_V10,
             polls: 1,
+            held: Duration::ZERO,
+            lower_names: false,
             tables: Vec::new(),
             columns: Vec::new(),
             dbms: ("Apache Hive".into(), "3.1.3".into()),
@@ -514,7 +521,12 @@ fn handle<R: Read>(r: &mut R, script: &Script, seen: &Mutex<Seen>, st: &mut Stat
             let sql = arg.text(2).unwrap_or_default();
             note(seen, |n| n.statements.push(sql.clone()));
             match (script.answer)(&sql) {
-                Reply::Rows { columns, rows } => {
+                Reply::Rows { mut columns, rows } => {
+                    if script.lower_names {
+                        for c in &mut columns {
+                            c.name = c.name.to_lowercase();
+                        }
+                    }
                     let h = new_op(
                         st,
                         Op {
@@ -720,6 +732,7 @@ fn handle<R: Read>(r: &mut R, script: &Script, seen: &Mutex<Seen>, st: &mut Stat
             match op {
                 Some(op) if op.polls_left > 0 => {
                     op.polls_left -= 1;
+                    std::thread::sleep(script.held);
                     resp = resp.with(2, Val::I32(state::RUNNING));
                 }
                 Some(Op {

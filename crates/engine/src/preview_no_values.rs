@@ -1,5 +1,5 @@
 //! Why a visual has no values, as a code its drawings word in the reader's language (`data.cause`,
-//! docs/view-snapshot.md; the words: `bicraft_render::without`), and what the answer of a command that
+//! docs/dev/view-snapshot.md; the words: `bicraft_render::without`), and what the answer of a command that
 //! draws pages says before anything else: those visuals, and those shown without some of their filters.
 //! Role: describe error
 
@@ -32,22 +32,26 @@ pub(crate) fn tell(d: &mut Value) {
     }
 }
 
+/// Whether `why` says that a question needed more memory than it may have.
+pub(crate) fn is_of_memory(why: &str) -> bool {
+    [
+        general::NO_ROOM,
+        "more memory than",
+        "over the memory budget",
+        "over what the memory budget",
+    ]
+    .iter()
+    .any(|p| why.contains(p))
+}
+
 fn cause(status: &str, why: &str) -> Option<&'static str> {
     let says = |parts: &[&str]| parts.iter().any(|p| why.contains(p));
     Some(match status {
         "ok" | "" => return None,
         "pending" if says(&["paused"]) => "paused",
         "pending" => "reading",
-        _ if bicraft_mem::Refused::is_said_in(why)
-            || says(&[
-                general::NO_ROOM,
-                "more memory than",
-                "over the memory budget",
-                "over what the memory budget",
-            ]) =>
-        {
-            "memory"
-        }
+        _ if bicraft_mem::Refused::is_of_the_machine(why) => "memory_machine",
+        _ if bicraft_mem::Refused::is_said_in(why) || is_of_memory(why) => "memory",
         _ if says(&[general::TIME_CAP, general::WORK_CAP]) => "time",
         _ if says(&[crate::CANCELLED]) => "cancelled",
         _ if why == crate::refusal::FAULT_IN_VIEW => "fault",

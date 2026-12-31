@@ -1,6 +1,6 @@
 //! The visuals of a page in words: each one's values as a table of texts, its columns named and its
 //! cells formatted as the renderer draws them. What a screen reader reads where the drawing is only
-//! pixels (`docs/webui.md`, "Screen readers").
+//! pixels (`docs/dev/webui.md`, "Screen readers").
 //! Role: format visual text accessibility
 
 use std::collections::HashMap;
@@ -63,6 +63,10 @@ pub struct Window {
 /// is an empty text.
 pub(crate) fn cells(ds: &Dataset, ctx: &Ctx<'_>, skip: usize, max: usize) -> Vec<Vec<String>> {
     let cell = |x: &Value, r: usize, i: usize| match ds.cols.get(i) {
+        Some(c) if c.role == "events" && x.as_str().is_some_and(|t| t.contains('\t')) => clip(
+            &crate::chart_pack::events::in_words(x.as_str().unwrap_or_default()),
+            10 * MAX_CELL,
+        ),
         Some(c) if !c.image && c.spark.is_none() => {
             clip(&fmt_cell(x, ds.cf(r, i).as_ref(), &ctx.loc, false), MAX_CELL)
         }
@@ -75,6 +79,57 @@ pub(crate) fn cells(ds: &Dataset, ctx: &Ctx<'_>, skip: usize, max: usize) -> Vec
         .take(max)
         .map(|(k, r)| r.iter().enumerate().map(|(i, x)| cell(x, k, i)).collect())
         .collect()
+}
+
+/// The figure visual `v` of `snap` shows, as it is written on the page: a card's, a new card's that has only
+/// one, or the words of a text box. `None`: another visual, or one without its data.
+pub fn figure(snap: &Value, v: &Value, fonts: &FontBook, culture: Option<&str>) -> Option<String> {
+    let ctx = Ctx::new(snap, fonts, culture);
+    let ty = sk(v, "type");
+    let text = if ty == "textbox" {
+        crate::bodies::text_words(v, &ctx)
+    } else {
+        if sk(get(v, "data"), "status") != "ok" {
+            return None;
+        }
+        let ds = dataset(v, &ctx);
+        match ty {
+            "card" => crate::bodies::card_figure(&ds, get(v, "format"), &ctx).1,
+            "cardVisual" => crate::bodies::new_card_figure(&ds, get(v, "format"), &ctx)?,
+            _ => return None,
+        }
+    };
+    Some(clip(&text, MAX_CELL)).filter(|t| !t.is_empty())
+}
+
+/// The items a reader picks in slicer `v` of `snap`, at most `max` ([`Choices`]), and whether it has more
+/// than those. `None`: a slicer of a range, of dates or of a text, or one without its data.
+pub fn slicer_items(
+    snap: &Value,
+    v: &Value,
+    fonts: &FontBook,
+    culture: Option<&str>,
+    max: usize,
+) -> Option<(Choices, bool)> {
+    if sk(get(v, "data"), "status") != "ok" {
+        return None;
+    }
+    let ctx = Ctx::new(snap, fonts, culture);
+    let ds = dataset(v, &ctx);
+    let (single, items) = crate::slicers::choices(v, &ds, &ctx)?;
+    let more = items.len() > max
+        || ds.total_rows.is_some_and(|n| n > ds.rows.len())
+        || get(get(v, "data"), "truncated").as_bool() == Some(true);
+    let items = items
+        .into_iter()
+        .take(max)
+        .map(|(value, label, on)| Choice {
+            label: clip(&label, MAX_CELL),
+            value,
+            on,
+        })
+        .collect();
+    Some((Choices { single, items }, more))
 }
 
 /// The values of the visuals of page `page` of `snap` that have some, by visual name, at most

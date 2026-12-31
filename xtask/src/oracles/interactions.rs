@@ -1,4 +1,4 @@
-//! `oracle-gen interactions`: the interaction oracle (docs/interaction-oracle.md). What does Power
+//! `oracle-gen interactions`: the interaction oracle (docs/dev/interaction-oracle.md). What does Power
 //! BI Desktop show, visual by visual, for a given interaction state: slicer selections of every
 //! mode, slicers filtering each other, cross-filtering and cross-highlighting from a click on a
 //! bar, a column, a pie slice, a line point or a table row, Ctrl+click, the page's
@@ -311,7 +311,7 @@ pub enum Act {
 pub struct Step {
     pub id: &'static str,
     pub acts: Vec<Act>,
-    /// What the step is meant to establish (docs/interaction-oracle.md).
+    /// What the step is meant to establish (docs/dev/interaction-oracle.md).
     pub note: &'static str,
 }
 
