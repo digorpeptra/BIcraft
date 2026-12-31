@@ -1,4 +1,4 @@
-//! `bicraft-cli merge` and `bicraft-cli merge-driver` (`docs/diff.md`, "Merging branches"): the
+//! `bicraft-cli merge` and `bicraft-cli merge-driver` (`docs/dev/diff.md`, "Merging branches"): the
 //! three-way merge by object (`file.merge`) of a project or of one file, and its git merge-driver
 //! form.
 //! Role: merge pbip tmdl tmsl report (cli)

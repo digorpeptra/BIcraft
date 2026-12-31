@@ -222,7 +222,9 @@ pub(crate) fn reaches(model: &SemanticModel, from: &str, to: &str) -> bool {
     for _ in 0..MAX_HOPS {
         let mut next = Vec::new();
         for t in &frontier {
-            for r in model.relationships.iter().filter(|r| r.is_active) {
+            let regular =
+                |r: &&bicraft_model::Relationship| r.is_active && !crate::storage_mode::is_limited(model, r);
+            for r in model.relationships.iter().filter(regular) {
                 // the many (from) side reads the one (to) side; a one-to-one both ways
                 let step = if r.from_table.eq_ignore_ascii_case(t) && !is(&r.to_cardinality, "many") {
                     Some(r.to_table.as_str())
@@ -293,7 +295,7 @@ fn members_arg(c: &Cond, cols: &[(&str, &str)], model: &SemanticModel) -> Option
     let Cond::In { exprs, rows } = list else {
         return None;
     };
-    let texts = rows.iter().flatten().any(|v| matches!(v, Val::Text(_)));
+    let texts = lists_texts(list);
     let (first, _) = cols.first()?;
     let several = cols.iter().any(|(t, _)| !t.eq_ignore_ascii_case(first));
     let live = cols.iter().any(|(t, _)| is_live(model, t));
@@ -301,6 +303,73 @@ fn members_arg(c: &Cond, cols: &[(&str, &str)], model: &SemanticModel) -> Option
         return None;
     }
     let columns: Vec<String> = exprs.iter().map(plain).collect::<Result<_, _>>().ok()?;
+    let columns = columns.join(", ");
+    let kept = format!("TREATAS({{{}}}, {columns})", members(rows)?);
+    Some(match but {
+        true => format!("EXCEPT(ALL({columns}), {kept})"),
+        false => kept,
+    })
+}
+
+/// Whether a list of texts is among the parts of `c`.
+fn lists_texts(c: &Cond) -> bool {
+    match c {
+        Cond::In { rows, .. } => rows.iter().flatten().any(|v| matches!(v, Val::Text(_))),
+        Cond::Not(x) => lists_texts(x),
+        Cond::And(a, b) | Cond::Or(a, b) => lists_texts(a) || lists_texts(b),
+        Cond::Cmp { .. } | Cond::Text { .. } => false,
+    }
+}
+
+/// The rows of `base`, a table of distinct combinations of the condition's columns, that a condition holding a list of
+/// texts keeps, each list taken as [`members_arg`] takes one: its parts are tables, brought together as it says. `crossed`:
+/// the columns of `base`, when it is every combination of their values and not those of the rows of a table. `None`:
+/// no list of texts, or one too long.
+pub(super) fn members_among(
+    c: &Cond,
+    base: &str,
+    crossed: Option<&[String]>,
+    depth: usize,
+) -> Option<String> {
+    if depth > 32 || !lists_texts(c) {
+        return None;
+    }
+    let part = |x: &Cond| match lists_texts(x) {
+        true => members_among(x, base, crossed, depth.saturating_add(1)),
+        false => Some(format!("FILTER({base}, {})", expr_with(x, 0, &plain).ok()?)),
+    };
+    Some(match c {
+        Cond::In { exprs, rows } => {
+            let columns: Vec<String> = exprs.iter().map(plain).collect::<Result<_, _>>().ok()?;
+            let listed = format!("TREATAS({{{}}}, {})", members(rows)?, columns.join(", "));
+            match crossed {
+                None => format!("CALCULATETABLE({base}, {listed})"),
+                Some(all) if all == columns => listed,
+                // (in the order of `base`: tables are brought together by the place of their columns)
+                Some(all) => {
+                    let others = all.iter().filter(|c| !columns.contains(c));
+                    let others: String = others.map(|c| format!(", ALL({c})")).collect();
+                    let table = if others.is_empty() {
+                        listed
+                    } else {
+                        format!("CROSSJOIN({listed}{others})")
+                    };
+                    format!("SELECTCOLUMNS({table}, {})", all.join(", "))
+                }
+            }
+        }
+        Cond::Not(x) => format!("EXCEPT({base}, {})", part(x)?),
+        Cond::And(a, b) => format!("INTERSECT({}, {})", part(a)?, part(b)?),
+        Cond::Or(a, b) => format!("DISTINCT(UNION({}, {}))", part(a)?, part(b)?),
+        Cond::Cmp { .. } | Cond::Text { .. } => return None,
+    })
+}
+
+/// The rows of a list as those of a table constructor.
+fn members(rows: &[Vec<Val>]) -> Option<String> {
+    if rows.len() > MAX_VALUES {
+        return None;
+    }
     let value = |v: &Val| match v {
         Val::Null => Some("BLANK()".to_string()),
         v => literal(v),
@@ -312,13 +381,7 @@ fn members_arg(c: &Cond, cols: &[(&str, &str)], model: &SemanticModel) -> Option
             many => format!("({})", many.join(", ")),
         })
     };
-    let rows: Vec<String> = rows.iter().map(row).collect::<Option<_>>()?;
-    let columns = columns.join(", ");
-    let kept = format!("TREATAS({{{}}}, {columns})", rows.join(", "));
-    Some(match but {
-        true => format!("EXCEPT(ALL({columns}), {kept})"),
-        false => kept,
-    })
+    Some(rows.iter().map(row).collect::<Option<Vec<_>>>()?.join(", "))
 }
 
 /// Whether table `t` is read live from its source.
@@ -329,7 +392,7 @@ pub(crate) fn is_live(model: &SemanticModel, t: &str) -> bool {
 
 /// A column condition as a filter argument (`scope`: the records, for a condition over several
 /// tables).
-fn cond_arg(c: &Cond, scope: Option<&RecordScope<'_>>) -> Result<String, String> {
+pub(super) fn cond_arg(c: &Cond, scope: Option<&RecordScope<'_>>) -> Result<String, String> {
     let ops = c.operands();
     let mut cols: Vec<(&str, &str)> = Vec::new();
     for o in &ops {
@@ -354,7 +417,12 @@ fn cond_arg(c: &Cond, scope: Option<&RecordScope<'_>>) -> Result<String, String>
         {
             return projection_args(c, &cols, sc);
         }
-        if let Some(members) = members_arg(c, &cols, sc.model) {
+        let base = || {
+            let cols: Vec<String> = cols.iter().map(|(t, c)| column_ref(t, c)).collect();
+            format!("SUMMARIZE({}, {})", quote_table(sc.fact), cols.join(", "))
+        };
+        if let Some(members) = members_arg(c, &cols, sc.model).or_else(|| members_among(c, &base(), None, 0))
+        {
             return Ok(members);
         }
         let map = |o: &Operand| -> Result<String, String> {
@@ -371,10 +439,15 @@ fn cond_arg(c: &Cond, scope: Option<&RecordScope<'_>>) -> Result<String, String>
             expr_with(c, 0, &map)?
         ));
     }
-    if let Some(members) = scope.and_then(|sc| members_arg(c, &cols, sc.model)) {
-        return Ok(members);
-    }
     let all: Vec<String> = cols.iter().map(|(t, c)| column_ref(t, c)).collect();
+    if let Some(sc) = scope {
+        let base = format!("SUMMARIZE({}, {})", quote_table(table), all.join(", "));
+        let live = is_live(sc.model, table);
+        let among = || members_among(c, &base, None, 0).filter(|_| live);
+        if let Some(members) = members_arg(c, &cols, sc.model).or_else(among) {
+            return Ok(members);
+        }
+    }
     Ok(format!(
         "FILTER(ALL({}), {})",
         all.join(", "),
@@ -429,6 +502,29 @@ fn projection_args(c: &Cond, cols: &[(&str, &str)], sc: &RecordScope<'_>) -> Res
             continue;
         }
         let known = |t: &str| held.iter().any(|x| same(x, t));
+        // a list of texts: the members of the columns it reaches, whatever the others are
+        if let Cond::In { exprs, rows } = c
+            && lists_texts(c)
+        {
+            let mine: Vec<(usize, String)> = (exprs.iter().enumerate())
+                .filter_map(|(i, o)| {
+                    let (t, n) = col(o).filter(|(t, _)| known(t))?;
+                    Some((i, column_ref(t, n)))
+                })
+                .collect();
+            let mut of: Vec<Vec<Val>> = Vec::new();
+            for row in rows.iter().take(MAX_VALUES.saturating_add(1)) {
+                let row: Vec<Val> = mine.iter().filter_map(|(i, _)| row.get(*i).cloned()).collect();
+                if !of.contains(&row) {
+                    of.push(row);
+                }
+            }
+            let columns: Vec<String> = mine.into_iter().map(|(_, c)| c).collect();
+            let list = members(&of).filter(|_| rows.len() <= MAX_VALUES);
+            let list = list.ok_or_else(|| format!("a list of more than {MAX_VALUES} values"))?;
+            args.push(format!("TREATAS({{{list}}}, {})", columns.join(", ")));
+            continue;
+        }
         let mut vars: Vec<String> = Vec::new();
         let mut unknown: Vec<String> = Vec::new();
         for (t, n) in cols {

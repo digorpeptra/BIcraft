@@ -1,4 +1,4 @@
-//! Shared runs: read-only commands on a shared `&Session` (`docs/web-deployment.md`,
+//! Shared runs: read-only commands on a shared `&Session` (`docs/dev/web-deployment.md`,
 //! "Concurrency"). `bicraft-cli serve` runs them under a read lock of the workspace's session, so
 //! several run at once while a command that may change the session waits for them.
 //!
@@ -189,6 +189,12 @@ static SHARED: &[Entry] = &[
     ),
     ("visual.copy", crate::canvas_edit::visual_copy, &[]),
     ("theme.get", crate::theme_edit::theme_get, &[]),
+    ("identity.list", crate::identity::identity_list, &[]),
+    (
+        "visual.propose_icons",
+        crate::value_icons::visual_propose_icons,
+        &[],
+    ),
     ("dax.validate_query", crate::commands::dax_validate_query, &[]),
     ("dax.queries", crate::dax_queries::dax_queries, &[]),
     ("dax.format", crate::dax_queries::dax_format, &[]),
@@ -259,6 +265,8 @@ impl Session {
         };
         let _cancel = crate::call_scope::cancel(cancel);
         let _within = self.within_limits([id]);
+        let _scripts = crate::call_scope::scripts_kept();
+        let _question = crate::call_scope::question();
         let result = match crate::sandbox::prepare(self.server.as_ref(), cmd, params) {
             Err(e) => Err(e),
             Ok(params) => {
@@ -272,6 +280,7 @@ impl Session {
         };
         let result =
             crate::server_limits::in_time(id, params, result).map_err(|e| crate::refusal::said(id, e));
+        let result = crate::untold_sizes::answer(result);
         self.record_shared(LastCommand {
             id: id.to_string(),
             ok: result.is_ok(),

@@ -1,5 +1,5 @@
 //! `bicraft-cli test [PATH] [--tests FILE] [--format text|json|junit|sarif] [--output FILE]
-//! [--fail-on error|warning]`: the engine's `project.test` (CI quality gates, docs/ci-tests.md).
+//! [--fail-on error|warning]`: the engine's `project.test` (CI quality gates, docs/dev/ci-tests.md).
 //!
 //! Exit codes (stable): 0 every gate passed; 1 a failed or errored test reaches `--fail-on`;
 //! 2 usage error, unreadable or invalid test file, or a project that cannot be opened.

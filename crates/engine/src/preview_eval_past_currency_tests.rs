@@ -540,6 +540,9 @@ fn placed(s: &mut Session, x: &str) -> Vec<(String, Result<Value, String>)> {
 /// them: past the largest amount, far past it, and with decimal and whole numbers among them.
 #[test]
 fn amounts_of_one_double_keep_their_places_beside_other_numbers() {
+    // (an `IF` of an amount and a decimal number is a decimal number, G656, whose amounts of one double tie: each result
+    // keeps its own type here)
+    let _own = super::batch::own_types();
     let mut s = session(COLUMNS);
     let row = |w: i64, c: i64| Row {
         g: 1,

@@ -1,4 +1,4 @@
-//! A query of one value reads its rows through its filters (`docs/storage-engine.md`, "One value").
+//! A query of one value reads its rows through its filters (`docs/dev/storage-engine.md`, "One value").
 //! Role: filter column row (fast-path)
 //!
 //! `CALCULATE([Sales], Sales[Quantity] >= 8)` in each cell of a visual is one scan that sums for

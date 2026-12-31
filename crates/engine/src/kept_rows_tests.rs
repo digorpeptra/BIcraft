@@ -853,3 +853,28 @@ fn the_rows_made_before_a_save_as_are_those_it_takes_along() {
         assert_eq!(value(&mut open(&to), "SUM(A[N])"), json!(3), "{format}");
     }
 }
+
+/// A calculated table made over the rows a project keeps of a database is of those rows, whether they are of the last
+/// refresh alone or newer than Desktop's (G978).
+#[test]
+fn a_calculated_table_is_made_over_the_rows_kept() {
+    let db = Database::start();
+    let dir = TempDir::new("engine-kept-rows-made");
+    let project = db.project(&dir);
+    for desktop in [false, true] {
+        if desktop {
+            desktop_refreshes(&db, &project);
+            at(&cache_file(&project), 1);
+        }
+        db.version.store(7, Ordering::SeqCst);
+        db.refresh(&mut open(&project), None);
+        at(&kept_file(&project), 2);
+        let mut s = open(&project);
+        // (the database is not asked: its rows are others now)
+        db.version.store(9, Ordering::SeqCst);
+        let dax = "ROW(\"s\", SUM(A[qty]))";
+        let made = run(&mut s, "table.import", json!({"name": "Made", "dax": dax}));
+        assert_eq!(made["rows"], 1, "{made}");
+        assert_eq!(value(&mut s, "SUM(Made[s])"), json!(7), "{desktop}");
+    }
+}

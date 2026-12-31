@@ -15,7 +15,7 @@
 //! (`dist::libs`), with its Ubuntu package's. The output is the same bytes on
 //! every run and every host: components and edges are sorted, there is no serial number, and the
 //! timestamp is written only when `SOURCE_DATE_EPOCH` is set. Without `--out` the document goes
-//! to stdout. See docs/ci.md, "Assets and dependencies".
+//! to stdout. See docs/dev/ci.md, "Assets and dependencies".
 
 use std::collections::{BTreeSet, HashMap};
 

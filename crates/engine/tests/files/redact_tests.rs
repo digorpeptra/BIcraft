@@ -687,3 +687,37 @@ fn measure_and_calculated_column_literals_are_redacted_with_data() {
     );
     assert!(v.to_string().contains('5'), "the filter still finds its row: {v}");
 }
+
+/// G624: on a server the copy is opened again by its path from the workspace's root, as the paths of every
+/// command are, for each kind of file and in a folder of the root too.
+#[test]
+fn a_server_writes_a_redacted_copy_into_its_workspace() {
+    let dir = TempDir::new("redact-server");
+    shop_pbix(&dir, false);
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": dir.join("Shop.pbix")}));
+    run(&mut s, "file.save_as", json!({"path": dir.join("Shop.pbip")}));
+    run(&mut s, "file.save_as", json!({"path": dir.join("model.bim")}));
+    std::fs::create_dir_all(dir.join("shared")).unwrap();
+    let mut server = Session::server(bicraft_engine::ServerConfig::new(dir.path()).unwrap());
+    for (path, out) in [
+        ("Shop.pbix", "Redacted.pbix"),
+        ("Shop.pbix", "shared/Redacted.pbix"),
+        ("Shop.pbip", "shared/Project.pbip"),
+        ("model.bim", "redacted.bim"),
+    ] {
+        run(&mut server, "file.redact", json!({"path": path, "out": out}));
+        assert_clean(&dir.join(out), SECRETS);
+        run(&mut server, "file.open", json!({"path": out}));
+    }
+    // a trial says what it would replace, and writes nothing
+    let tried = run(
+        &mut server,
+        "file.redact",
+        json!({"path": "Shop.pbix", "dry_run": true}),
+    );
+    assert_eq!(tried["dry_run"], json!(true), "{tried}");
+    // the root still holds: nothing is written beside it
+    let outside = json!({"path": "Shop.pbix", "out": "../outside.pbix"});
+    assert!(server.execute("file.redact", &outside).is_err());
+}

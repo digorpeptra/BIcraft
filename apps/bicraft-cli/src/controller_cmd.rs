@@ -1,15 +1,15 @@
 //! `bicraft-cli controller`: the workspace controller of a Kubernetes deployment (crate
-//! `bicraft-controller`; docs/kubernetes.md, "The controller"). It reconciles `BicraftWorkspace`
+//! `bicraft-controller`; docs/dev/kubernetes.md, "The controller"). It reconciles `BicraftWorkspace`
 //! resources and serves the gateway: the admin API and every workspace's MCP endpoint and files,
 //! with wake on request and idle scale to zero.
 //!
-//! Authentication is the one of `bicraft-cli serve` (same flags and `BICRAFT_*` variables, docs/auth.md);
+//! Authentication is the one of `bicraft-cli serve` (same flags and `BICRAFT_*` variables, docs/dev/auth.md);
 //! `--admin SUBJECT` (or `BICRAFT_CONTROLLER_ADMINS`, `;`-separated) names who may create and
 //! delete workspaces. The configuration (classes, egress profiles, pod settings) is a JSON file:
 //! `--config FILE` or `BICRAFT_CONTROLLER_CONFIG`.
 //!
 //! With `--lease NAME`, several controllers run and the one that holds this `Lease` acts, the others
-//! standing by (docs/web-deployment.md, "Two controllers, one leader").
+//! standing by (docs/dev/web-deployment.md, "Two controllers, one leader").
 
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
@@ -183,7 +183,7 @@ pub(crate) fn controller(args: &[String]) -> Result<u8, Failure> {
     let mut auth_cfg = auth_config(&o.auth, &env_var).map_err(fail)?.ok_or_else(|| {
         usage(
             "controller: configure authentication (--api-tokens, --oidc-issuer, --trusted-proxy or \
-                 --auth-config; docs/auth.md)",
+                 --auth-config; docs/server/auth.md)",
         )
     })?;
     auth_cfg.acl.grants.extend(admin_grants.iter().cloned());

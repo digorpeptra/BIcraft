@@ -1,5 +1,5 @@
 # Contributor names, in the same format as the other Crafting Apps. No About window reads them
-# yet (docs/method.md, decision 8); contributors.json holds the commit statistics per GitHub
+# yet (docs/dev/method.md, decision 8); contributors.json holds the commit statistics per GitHub
 # username, generated from the history (never hand-edited beyond a regeneration).
 #
 # Everyone who contributes is credited by GitHub username. Anything more is

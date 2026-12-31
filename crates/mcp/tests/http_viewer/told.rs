@@ -1,4 +1,4 @@
-//! What a reader and a frame are told besides their report (docs/auth.md, "Roles"; docs/embedding.md,
+//! What a reader and a frame are told besides their report (docs/dev/auth.md, "Roles"; docs/dev/embedding.md,
 //! "Security model"): nothing an editor has not saved, nothing other callers of the session did, no
 //! text of a hidden filter or of a formula behind See records, and of the workspace's other reports
 //! nothing in a frame.

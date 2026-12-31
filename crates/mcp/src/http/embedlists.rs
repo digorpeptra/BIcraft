@@ -1,4 +1,4 @@
-//! The embed tokens a server revoked and issued (docs/embedding.md, "Revoking a token", "The owner's
+//! The embed tokens a server revoked and issued (docs/dev/embedding.md, "Revoking a token", "The owner's
 //! screen"), shared by the replicas that have one `--viewer-logins-dir`.
 //!
 //! Role: merge session token (server)

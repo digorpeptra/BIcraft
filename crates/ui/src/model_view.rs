@@ -69,7 +69,7 @@ pub enum Item {
     DataSource(String),
 }
 
-/// The diagram's colours, from the design tokens (docs/design.md §2: `bg` is `canvas`,
+/// The diagram's colours, from the design tokens (docs/dev/design.md §2: `bg` is `canvas`,
 /// `surface` `card`, `surface2` `hover`, `muted` `text_dim`, `faint` `text_faint`, `accent` the
 /// selection `ring`, `accent_ink` the accent-coloured text).
 #[derive(Debug, Clone, Copy)]
@@ -2970,8 +2970,8 @@ pub fn thin_note(snap: &Value, l: Lang) -> Option<String> {
     };
     Some(crate::tr!(
         l,
-        "A thin report: its semantic model is published in the Power BI service, reached through a live connection{via}. BIcraft reads and edits the report but does not sign in to Power BI, so the model is not opened. This is a known limitation, not pursued by the maintainers' decision.",
-        "Un rapport léger : son modèle sémantique est publié dans le service Power BI, atteint par une connexion active{via}. BIcraft lit et modifie le rapport mais ne se connecte pas à Power BI : le modèle n'est donc pas ouvert. C'est une limite connue, non traitée par décision des mainteneurs.",
+        "A thin report: its semantic model is published in the Power BI service, reached through a live connection{via}. BIcraft reads and edits the report but does not sign in to Power BI, so the model is not opened.",
+        "Un rapport léger : son modèle sémantique est publié dans le service Power BI, atteint par une connexion active{via}. BIcraft lit et modifie le rapport mais ne se connecte pas à Power BI : le modèle n'est donc pas ouvert.",
         via
     ))
 }

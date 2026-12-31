@@ -6,8 +6,8 @@ use super::tests_fastexcel::{
     Rng, SHARED, SheetSpec, compare, excel_fast, names_xml, query, sheet_rows, with_names, xlsx,
 };
 use super::*;
-use crate::CellValue;
 use crate::tempdir::TempDir;
+use crate::{CellValue, DoubtKind};
 
 fn sheet(name: &str, rows: &str) -> SheetSpec {
     SheetSpec {
@@ -337,7 +337,135 @@ fn a_title_or_a_row_of_groups_is_not_taken_for_the_headers() {
         .filter(|i| i.m.contains("PromoteHeaders"))
         .map(|i| i.name.as_str())
         .collect();
-    assert_eq!(promoted, ["Hole", "Index", "List"]);
+    // (the table under each title is offered beside its sheet)
+    assert_eq!(promoted, ["Title A3", "Under A2", "Hole", "Index", "List"]);
+}
+
+/// The items of a workbook of one sheet of `cells`, each with its rows as text.
+fn items_of(cells: &[&[&str]]) -> Vec<(String, String, Vec<String>)> {
+    let f = file("blocks.xlsx", &xlsx(&[sheet("S", &rows(cells))], &[], false));
+    let items = navigate(NavKind::Excel, &f.path, &f.opts, &NavOptions::default()).unwrap();
+    let load = |m: &str| load_m_with(m, &f.opts).unwrap_or_else(|e| panic!("{e}\n{m}"));
+    items
+        .iter()
+        .map(|i| (i.name.clone(), i.kind.clone(), text(&load(&i.m))))
+        .collect()
+}
+
+/// Two header rows name the columns together, as they are when the query runs; two that make a name twice, or
+/// a title alone, are left as rows.
+#[test]
+fn the_names_of_groups_join_those_of_their_columns() {
+    let named = |cells: &[&[&str]]| items_of(cells).remove(0).2;
+    assert_eq!(
+        named(&[
+            &["", "'North", "", "'2026", ""],
+            &["'Item", "'Units", "'Price", "'Units", "'Price"],
+            &["'Nut", "4", "1.5", "6", "2"],
+            &["'Bolt", "3", "2", "1", "2.5"],
+        ]),
+        [
+            "Item|North Units|North Price|2026 Units|2026 Price",
+            "Nut|4|1.5|6|2",
+            "Bolt|3|2|1|2.5"
+        ]
+    );
+    let twice = named(&[
+        &["'N", "", "", "'S"],
+        &["'Q", "'Q", "'A", "'Q"],
+        &["1", "2", "3", "4"],
+    ]);
+    assert_eq!(twice[0], "Column1|Column2|Column3|Column4");
+}
+
+/// The tables that blank rows and columns set apart in a sheet are offered beside it, down to their own last
+/// row, whatever is under or beside them; a sheet that is one table offers none.
+#[test]
+fn the_tables_in_a_sheet_are_offered() {
+    let found = items_of(&[
+        &["'Stock of the year"],
+        &[],
+        &["'Item", "'Units", "", "'Town", "'Open"],
+        &["'Nut", "4", "", "'Lyon", "2001"],
+        &["'Bolt", "3", "", "'Metz", "1998"],
+        &["'Nail", "7"],
+        &[],
+        &["'Notes", "", "", ""],
+        &["'Month", "'Sales", "'Costs"],
+        &["1", "10.5", "3"],
+        &["2", "12", "4"],
+    ]);
+    let suggested: Vec<_> = found.iter().filter(|(_, kind, _)| kind == "Suggested").collect();
+    let told: Vec<(&str, String)> = suggested
+        .iter()
+        .map(|(name, _, t)| (name.as_str(), t.join(" ")))
+        .collect();
+    assert_eq!(
+        told,
+        [
+            ("S A3", "Item|Units Nut|4 Bolt|3 Nail|7".to_string()),
+            ("S D3", "Town|Open Lyon|2001 Metz|1998".to_string()),
+            ("S A9", "Month|Sales|Costs 1|10.5|3 2|12|4".to_string()),
+        ]
+    );
+    assert_eq!(found[0].1, "Sheet");
+    let one = items_of(&[&["'Item", "'Units"], &["'Nut", "4"], &["'Bolt", ""]]);
+    assert_eq!(one.len(), 1);
+}
+
+/// `Total` under dates and numbers: they keep their types, and the word is told.
+#[test]
+fn a_word_under_a_column_does_not_make_it_text() {
+    let mut cells: Vec<Vec<String>> = vec![["'Day", "'Id", "'Code", "'Units"].map(String::from).to_vec()];
+    cells.extend((0..6).map(|i| {
+        let code = if i == 2 { "'2A".to_string() } else { i.to_string() };
+        vec![
+            format!("d{}", 46_027 + i),
+            (i + 1).to_string(),
+            code,
+            format!("{i}.5"),
+        ]
+    }));
+    cells.push(["'Total", "'Total", "'all", "18"].map(String::from).to_vec());
+    let refs: Vec<Vec<&str>> = cells
+        .iter()
+        .map(|r| r.iter().map(String::as_str).collect())
+        .collect();
+    let slices: Vec<&[&str]> = refs.iter().map(Vec::as_slice).collect();
+    // `d`: a number shown as a date
+    let sheet_xml = rows(&slices).replace("><v>d", " s=\"1\"><v>");
+    let f = file(
+        "total.xlsx",
+        &xlsx(&[sheet("S", &sheet_xml)], &["yyyy-mm-dd"], false),
+    );
+    let l = list(NavKind::Excel, &f.path, &f.opts, &NavOptions::default()).unwrap();
+    let t = load_m_with(&l.items[0].m, &f.opts).unwrap();
+    let types: Vec<DataType> = t.columns().iter().map(|c| c.data_type).collect();
+    assert_eq!(
+        types,
+        [
+            DataType::DateTime,
+            DataType::Int64,
+            DataType::String,
+            DataType::Double
+        ],
+        "{}",
+        l.items[0].m
+    );
+    assert_eq!(text(&t)[1], "46027|1|0|0.5");
+    assert_eq!(text(&t)[7], "-|-|all|18");
+    let told: Vec<(&str, DoubtKind, &str)> = l
+        .doubts
+        .iter()
+        .map(|(_, d)| (d.column.as_str(), d.kind, d.text.as_str()))
+        .collect();
+    assert_eq!(
+        told,
+        [
+            ("Day", DoubtKind::Unread, "Total"),
+            ("Id", DoubtKind::Unread, "Total")
+        ]
+    );
 }
 
 #[test]

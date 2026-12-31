@@ -1,5 +1,5 @@
 
-/* BIcraft's visual runtime: landing page, messages, focus ring (docs/community-visuals.md) */
+/* BIcraft's visual runtime: landing page, messages, focus ring (docs/dev/community-visuals.md) */
 .bicraft-landing {
     margin: 12px;
     color: #252423;
@@ -28,7 +28,7 @@
     color: var(--bicraft-fg, CanvasText);
 }
 
-/* a visual read from right to left (docs/community-visuals.md "Reading direction") */
+/* a visual read from right to left (docs/dev/community-visuals.md "Reading direction") */
 .bicraft-rtl .bicraft-landing-title,
 .bicraft-rtl .bicraft-landing-text,
 .bicraft-rtl .bicraft-message {
@@ -59,6 +59,12 @@
     animation: bicraft-fade 240ms ease-out backwards;
 }
 
+/* a bar grows from its baseline: the side without rounded corners */
+.bicraft-from-b { --bc-o: 50% 100%; --bc-s: scale(1, 0.001); }
+.bicraft-from-t { --bc-o: 50% 0%; --bc-s: scale(1, 0.001); }
+.bicraft-from-l { --bc-o: 0% 50%; --bc-s: scale(0.001, 1); }
+.bicraft-from-r { --bc-o: 100% 50%; --bc-s: scale(0.001, 1); }
+
 @keyframes bicraft-grow {
     from {
         transform: var(--bc-s, scale(0.6));
@@ -72,8 +78,35 @@
     }
 }
 
+/* the same under other names: an element that stays plays an animation again when its name changes */
+.bicraft-again .bicraft-grow {
+    animation-name: bicraft-grow-again;
+}
+
+.bicraft-again .bicraft-fade {
+    animation-name: bicraft-fade-again;
+}
+
+@keyframes bicraft-grow-again {
+    from {
+        transform: var(--bc-s, scale(0.6));
+        opacity: 0;
+    }
+}
+
+@keyframes bicraft-fade-again {
+    from {
+        opacity: 0;
+    }
+}
+
 .bicraft-look [data-row] {
     transition: opacity 120ms ease-out;
+}
+
+/* thousands of marks change at once: a transition for each would take many frames */
+.bicraft-many [data-row] {
+    transition: none;
 }
 
 .bicraft-hovering [data-row]:not(.bicraft-hot) {

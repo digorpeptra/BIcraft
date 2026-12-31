@@ -1,5 +1,5 @@
 //! A sign-out at the identity provider ends the browser logins made with its tokens (OpenID Connect
-//! Back-Channel Logout; docs/auth.md, "A sign-out at the provider"; G435).
+//! Back-Channel Logout; docs/dev/auth.md, "A sign-out at the provider"; G435).
 
 use super::*;
 use crate::idp::{Idp, Key, now};

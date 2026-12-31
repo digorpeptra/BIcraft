@@ -7,7 +7,8 @@
 //! A script runs only when the command's caller names its family in `allow_connectors`, and
 //! never in server mode. The interpreter is the one of `BICRAFT_PYTHON_HOME` or
 //! `BICRAFT_R_HOME` (its home directory, as Desktop's Python and R scripting options), else the
-//! `python` (`python3`) or `Rscript` the PATH finds.
+//! `python` (`python3`) or `Rscript` the PATH finds. A command starts a script once, however many
+//! of its evaluations read it ([`crate::call_scope::scripts_kept`]).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -38,11 +39,18 @@ pub(crate) fn connector(s: &Session, language: Language) -> Result<Arc<dyn Conne
     let home = bicraft_env::var_os(env)
         .filter(|h| !h.is_empty())
         .map(PathBuf::from);
-    Ok(Arc::new(ScriptConnector::new(
+    #[cfg(test)]
+    let home = tests::HOME.with(|h| h.borrow().clone()).or(home);
+    Ok(Arc::new(ScriptConnector::keeping(
         language,
         Settings {
             home,
             ..Settings::default()
         },
+        crate::call_scope::scripts_now(),
     )))
 }
+
+#[cfg(test)]
+#[path = "scripting_tests.rs"]
+mod tests;

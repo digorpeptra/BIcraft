@@ -269,3 +269,34 @@ fn a_relative_date_is_chosen_in_the_words_and_a_text_that_is_no_number_is_refuse
     let said = outline(h.state(), &fonts).message;
     assert!(said.contains("number"), "{said}");
 }
+
+/// G1206: the total under a table is in the words, and a row is one data point however many columns it has.
+#[test]
+fn a_tables_total_is_said_and_its_rows_are_one_point_each() {
+    let mut h = reader(|| {
+        let fields = json!([{"role": "Values", "field": "Big[N]"},
+            {"role": "Values", "field": "Sum(Big[R])"},
+            {"role": "Values", "field": "Average(Big[R])"}]);
+        session_of(10, &[("t", "tableEx", fields)])
+    });
+    let t = words(&h, "t");
+    let values = t.values.as_ref().unwrap();
+    assert_eq!((values.rows.len(), values.totals.len()), (10, 1), "{values:?}");
+    assert_eq!(values.totals[0][0], "Total", "{values:?}");
+    assert!(!values.totals[0][2].is_empty(), "{values:?}");
+    // (the rows in view)
+    let mut once = labels(&t.points);
+    once.dedup();
+    assert!(
+        once.len() > 3 && once.len() == t.points.len(),
+        "{:?}",
+        labels(&t.points)
+    );
+    let label = &t.points[3].label;
+    for c in &values.columns {
+        assert!(label.contains(c.as_str()), "{c}: {label}");
+    }
+    use_it(&mut h, &t.points[3].action);
+    let on = words(&h, "t").points;
+    assert!(on[3].on && on.iter().filter(|p| p.on).count() == 1);
+}

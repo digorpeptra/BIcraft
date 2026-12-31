@@ -1,9 +1,11 @@
 //! `file.take_changes`: what another program changed in the open file since the session read it comes
-//! into the session, beside its unsaved edits (`docs/several-programs.md`). The file is read into a
+//! into the session, beside its unsaved edits (`docs/dev/several-programs.md`). The file is read into a
 //! session of its own and merged by object (`history.rs`, `take_in`); a file that does not read, or a
 //! change of the same thing on both sides, leaves the session as it was.
 //!
 //! Role: merge model report
+
+use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
@@ -26,9 +28,32 @@ impl Session {
     }
 }
 
-/// `file.take_changes {}`.
+/// `keep`: whose version of what both sides changed stays, for all of it (`"mine"`, `"theirs"`) or for each
+/// thing by the place a refusal names it by.
+fn kept(p: &Value) -> Result<impl Fn(&str) -> Option<bool>, String> {
+    let side = |v: &Value| match v.as_str() {
+        Some("mine") => Ok(true),
+        Some("theirs") => Ok(false),
+        _ => Err(
+            "`keep` must be \"mine\", \"theirs\", or an object of them by the place of each thing"
+                .to_string(),
+        ),
+    };
+    let (all, each) = match p.get("keep") {
+        None | Some(Value::Null) => (None, HashMap::new()),
+        Some(Value::Object(o)) => {
+            let each = o.iter().map(|(at, v)| Ok((at.clone(), side(v)?)));
+            (None, each.collect::<Result<HashMap<_, _>, String>>()?)
+        }
+        Some(v) => (Some(side(v)?), HashMap::new()),
+    };
+    Ok(move |at: &str| each.get(at).copied().or(all))
+}
+
+/// `file.take_changes {keep?}`.
 pub(crate) fn file_take_changes(s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &[])?;
+    allow(p, &["keep"])?;
+    let mine = kept(p)?;
     let source = s.source.as_ref().ok_or("no file is open (run file.open first)")?;
     let path = crate::commands::source_path(source).to_path_buf();
     let shown = path.display().to_string();
@@ -65,9 +90,10 @@ pub(crate) fn file_take_changes(s: &mut Session, p: &Value) -> Result<Value, Str
             if convert::source_is_legacy(&fresh) {
                 field_param_queries::adopt_legacy(fresh.model.as_ref(), fresh.report.as_mut());
             }
-            crate::history::take_in(s, &mut fresh).map_err(|why| {
+            crate::history::take_in(s, &mut fresh, &mine).map_err(|why| {
                 format!(
-                    "{shown} changed on the disk, and {CLASH}: {why}. Nothing was changed, here or on the disk: save the edits under another \
+                    "{shown} changed on the disk, and {CLASH}: {why}. Nothing was changed, here or on the disk: say whose version to keep \
+                     (file.take_changes with \"keep\": \"mine\", \"theirs\", or {{\"<place>\": \"mine\"}}), save the edits under another \
                      name (file.save_as), write them over the file (file.save with \"overwrite\": true), or \
                      open the file again without them (file.open)"
                 )

@@ -1,6 +1,6 @@
 //! Spreading file system work over threads. On Windows each file open costs far more than its
 //! bytes (on-access scanning, NTFS), so overlapping the opens of a model's many small files is
-//! what makes reading and writing a TMDL folder fast there (docs/benchmarks.md, G23).
+//! what makes reading and writing a TMDL folder fast there (docs/history/benchmarks-log.md, G23).
 
 /// Fewer items than this are handled on the calling thread: starting threads costs more than it
 /// saves.

@@ -86,7 +86,10 @@ fn sandboxed(interp: &Interp, call: &str, path: &str) -> Res<(PathBuf, PathBuf)>
             let lexical_inside =
                 !path.contains("..") && roots.iter().chain(resolved.iter()).any(|r| joined.starts_with(r));
             if lexical_inside {
-                err("DataSource.Error", format!("Could not find '{path}': {e}."))
+                err(
+                    "DataSource.Error",
+                    format!("{}{path}': {e}.", crate::NO_SUCH_FILE),
+                )
             } else {
                 fatal(outside(call, path, &roots))
             }

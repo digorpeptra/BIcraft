@@ -1,6 +1,6 @@
 //! Fuzz smoke test (M7.3): mutated legacy layouts must give `Err` or a report, never a panic, a
 //! hang or an unbounded allocation; a read report written back must read again. Mirrors the
-//! `layout_read` cargo-fuzz target (docs/fuzzing.md).
+//! `layout_read` cargo-fuzz target (docs/dev/fuzzing.md).
 
 #[test]
 fn layout_read() {

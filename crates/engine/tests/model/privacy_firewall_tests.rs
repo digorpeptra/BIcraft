@@ -65,14 +65,23 @@ const LEVELS: [Option<&str>; 5] = [
 ];
 
 /// Learn's rules; a source without a level sends its data nowhere else
-/// (docs/formats/data-sources.md).
+/// (docs/formats/data-sources.md). The steps of one query are one partition: two sources with a level each must let data
+/// go both ways.
 fn allowed(from: Option<&str>, to: Option<&str>) -> bool {
+    if one_partition(from, to) {
+        return from == to && from != Some("private");
+    }
     match from {
         None => false,
         Some("none") | Some("public") => true,
         Some("organizational") => matches!(to, Some("organizational" | "private")),
         _ => false,
     }
+}
+
+/// Whether both have a level that says who may have their data.
+fn one_partition(from: Option<&str>, to: Option<&str>) -> bool {
+    [from, to].iter().all(|l| !matches!(l, None | Some("none")))
 }
 
 #[test]
@@ -93,6 +102,8 @@ fn each_pair_of_levels_is_allowed_or_refused_and_refused_requests_are_never_sent
                 let e = r.expect_err("refused");
                 let why = if from.is_none() {
                     "(step 'Got') combines data sources, and information about data privacy is required"
+                } else if one_partition(from, to) {
+                    "(step 'Got') is accessing data sources that have privacy levels which cannot be used together"
                 } else {
                     "(step 'Got') references other queries or steps"
                 };
