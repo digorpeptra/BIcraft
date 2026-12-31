@@ -16,9 +16,10 @@ use bicraft_env::deadline::Ends;
 
 use crate::datamodel::{
     Appended, BANNER_SIZE, CHUNK_HEADER_SIZE, ChunkInfo, ChunkWork, CompressionMode, DataModelInfo,
-    FramingPlan, Input, Layout, PartSink, ReadRange, renumber_blocks, session_seed,
+    FramingPlan, Input, Layout, PartSink, ReadRange, session_seed,
 };
 use crate::dec_ranges::{PartReader, PartSource};
+use crate::sums;
 use crate::{BLOCK_HEADER_SIZE, BlockHeader, Error, xpress9_crc32};
 
 /// Bytes copied at once.
@@ -41,7 +42,7 @@ pub enum NewBackup<'a> {
 
 /// The new version of the stored part `old` (`info`: its [`crate::datamodel::inspect_source`]) that
 /// holds `new`. `same`: ranges of the backup, in order, whose bytes are the stored ones at the same
-/// place. Also returns how many chunks were copied, of how many.
+/// place. `fine`: its [`FramingPlan::fine`]; a chunk of the stored part that was not cut and did not change stays as it is. Also returns how many chunks were copied, of how many.
 ///
 /// What is copied is not decoded: it reads back as well as it did. Gives up when `ends`
 /// say so ([`Error::OutOfTime`]).
@@ -50,10 +51,11 @@ pub fn recompress_datamodel(
     info: &DataModelInfo,
     new: NewBackup<'_>,
     same: &[Range<usize>],
+    fine: Option<Vec<Range<usize>>>,
     ends: &Ends,
 ) -> Result<(Vec<u8>, (usize, usize)), Error> {
     let mut out = Vec::new();
-    let copied = recompress_datamodel_to(old, info, new, same, ends, &mut out)?;
+    let copied = recompress_datamodel_to(old, info, new, same, fine, ends, &mut out)?;
     // (what was reserved for the chunks compressed again)
     out.shrink_to_fit();
     Ok((out, copied))
@@ -65,6 +67,7 @@ pub fn recompress_datamodel_to(
     info: &DataModelInfo,
     new: NewBackup<'_>,
     same: &[Range<usize>],
+    fine: Option<Vec<Range<usize>>>,
     ends: &Ends,
     out: &mut dyn PartSink,
 ) -> Result<(usize, usize), Error> {
@@ -72,6 +75,7 @@ pub fn recompress_datamodel_to(
         return Err(Error::Framing("the part is not compressed"));
     }
     let plan = FramingPlan::new(Some(info)).with_mode(CompressionMode::Fast);
+    let plan = plan.with_fine(fine);
     plan.check()?;
     let input = match new {
         NewBackup::Whole(b) => Input::Whole(b),
@@ -88,15 +92,25 @@ pub fn recompress_datamodel_to(
     };
     let len = input.len();
     let seed = session_seed(&input)?;
-    let chunks = len.div_ceil(plan.chunk_size);
+    let mut cells = plan.fine_cells(len);
+    for cell in uncut(info, plan.chunk_size, same) {
+        cells.remove(&cell);
+    }
+    let chunk_ends = plan.ends(len, &cells);
+    let chunks = chunk_ends.len();
     let work = ChunkWork {
         input,
+        chunk_ends,
         plan: plan.parallel(),
         seed,
         ends,
         verified: true,
     };
-    let kept = kept_chunks(info, &work, chunks, same);
+    let mut kept = kept_chunks(info, &work, chunks, same);
+    let reader = old.reader()?;
+    if !work.plan.says_lengths() {
+        without_room(&*reader, &mut kept)?;
+    }
 
     let mut size = BANNER_SIZE;
     for (i, k) in kept.iter().enumerate() {
@@ -106,14 +120,9 @@ pub fn recompress_datamodel_to(
     }
     out.reserve(size)?;
     out.put(&plan.banner)?;
-    let mut blocks = 0;
-    let mut to = Appended {
-        out,
-        blocks: &mut blocks,
-    };
+    let mut to = Appended::new(out, &work.plan);
     let mut held = Vec::new();
     let signature = xpress9_crc32(&seed.to_le_bytes(), 0);
-    let reader = old.reader()?;
     let mut at = 0usize;
     for run in kept.chunk_by(|a, b| a.is_some() == b.is_some()) {
         let end = at.saturating_add(run.len());
@@ -130,7 +139,23 @@ pub fn recompress_datamodel_to(
         at = end;
         work.done_before(at);
     }
+    to.finish()?;
     Ok((kept.iter().flatten().count(), chunks))
+}
+
+/// The numbers of the stored chunks of `size` bytes, each at its place, that did not change.
+fn uncut(info: &DataModelInfo, size: usize, same: &[Range<usize>]) -> Vec<usize> {
+    let (mut found, mut start) = (Vec::new(), 0usize);
+    for c in &info.chunks {
+        let end = start.saturating_add(c.uncompressed_size as usize);
+        let next = same.partition_point(|r| r.end < end);
+        let stays = same.get(next).is_some_and(|r| r.start <= start);
+        if stays && end - start == size && start.is_multiple_of(size) {
+            found.push(start / size);
+        }
+        start = end;
+    }
+    found
 }
 
 /// The stored chunk to copy for each of the `chunks` of the new part.
@@ -160,7 +185,7 @@ fn kept_chunks<'i>(
             (session, session_start) = (Some(c.session), start);
         }
         let end = start.saturating_add(c.uncompressed_size as usize);
-        let index = start / work.plan.chunk_size;
+        let index = work.chunk_ends.partition_point(|e| *e <= start);
         let reach = start.saturating_sub(window).max(session_start);
         let next = same.partition_point(|r| r.end < end);
         let unchanged = same.get(next).is_some_and(|r| r.start <= reach && end <= r.end);
@@ -175,6 +200,24 @@ fn kept_chunks<'i>(
         start = end;
     }
     kept
+}
+
+/// Where no length is to be said, the chunks written to have one are not copied: what they say would be of another part.
+fn without_room(reader: &dyn PartReader, kept: &mut [Option<&ChunkInfo>]) -> Result<(), Error> {
+    for chunk in kept {
+        let Some((c, block)) = chunk.and_then(|c| Some((c, c.blocks.first()?))) else {
+            continue;
+        };
+        let mut start = [0u8; sums::START];
+        let size = sums::START.min(c.compressed_size as usize);
+        if let Some(bytes) = start.get_mut(..size) {
+            reader.read(c.offset.saturating_add(CHUNK_HEADER_SIZE), bytes)?;
+        }
+        if sums::has_room(block, &start) {
+            *chunk = None;
+        }
+    }
+    Ok(())
 }
 
 /// Appends a stored chunk, its blocks numbered on in the session of `signature`; `bytes`: room to read it in.
@@ -211,6 +254,5 @@ fn copy_chunk(
     if envelope != sizes.concat() || next != payload.len() {
         return Err(changed);
     }
-    renumber_blocks(payload, to.blocks, Some(signature))?;
-    to.out.put(bytes)
+    to.chunk(chunk.uncompressed_size as usize, payload, Some(signature))
 }

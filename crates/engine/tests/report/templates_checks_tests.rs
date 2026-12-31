@@ -1,4 +1,4 @@
-//! What a reader sees on the built-in report templates' pages (docs/templates.md, gap G153):
+//! What a reader sees on the built-in report templates' pages (docs/dev/templates.md, gap G153):
 //! every text reads on its fill and is whole, tables show their rows, bars start at zero, the
 //! totals agree with a second way of computing them, and the figures stay comparable whatever
 //! the date a report is created.
@@ -90,7 +90,21 @@ fn unreadable(id: &str, lang: &str, day: &str, tmp: &TempDir) -> Vec<String> {
             .as_array()
             .or_else(|| dump["texts"].as_array())
             .unwrap();
-        assert!(texts.len() > 20, "{id} {lang} page {page}: {} texts", texts.len());
+        // the page was drawn with its words: a page of the Inspiration report may be four large
+        // figures, each with its title
+        let least = if id == "inspiration" {
+            let worded = |t: &str| 1 + usize::from(!matches!(t, "textbox" | "actionButton"));
+            let visuals = &s.report.as_ref().unwrap().pages[page].visuals;
+            let all = visuals.iter().filter_map(|v| v.visual_type.as_deref());
+            all.map(worded).sum()
+        } else {
+            21
+        };
+        assert!(
+            texts.len() >= least,
+            "{id} {lang} page {page}: {} texts",
+            texts.len()
+        );
         for t in texts {
             let text = t["t"].as_str().unwrap();
             // a legend's mark is no text; #777777 is the renderer's own grey on the axes of a
@@ -99,7 +113,9 @@ fn unreadable(id: &str, lang: &str, day: &str, tmp: &TempDir) -> Vec<String> {
                 continue;
             }
             let what = format!("{id} {lang} {day} page {page}: `{text}`");
-            if t["clipped"] == true {
+            // the Inspiration report shows visuals at their best: no title, name or figure is
+            // shortened, on a machine without its serif too
+            if t["clipped"] == true || (id == "inspiration" && text.contains('…')) {
                 bad.push(format!("{what} is cut"));
             }
             let n = |k: &str| t[k].as_f64().unwrap();
@@ -207,7 +223,9 @@ fn the_keyboard_meets_a_page_from_its_title_down() {
             );
             // the title or the pages beside it come first, the note or the last row of charts last
             assert!(order[0].1 < 100.0, "{what} starts at y {}", order[0].1);
-            assert!(order.last().unwrap().1 > 400.0, "{what} ends at the top");
+            // (a narrower page is as much shorter: 400 of the 720 of a page)
+            let low = page.height * 400.0 / 720.0;
+            assert!(order.last().unwrap().1 > low, "{what} ends at the top");
             // a button that is an image or a list of pages says what it is
             for (_, _, v) in &order {
                 let kind = v.visual_type.as_deref().unwrap_or("");

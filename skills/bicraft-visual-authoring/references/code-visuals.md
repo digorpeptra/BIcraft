@@ -2,7 +2,7 @@
 
 Use this guide when neither a built-in BIcraft visual nor a Spec visual fits. The project format
 is in `docs/formats/pbiviz.md` "Visual projects". BIcraft's shared runtime is described in
-`docs/community-visuals.md` "Runtime", and the look in `docs/formats/visual-look.md`.
+`docs/dev/community-visuals.md` "Runtime", and the look in `docs/formats/visual-look.md`.
 
 ## The project and the toolchain
 

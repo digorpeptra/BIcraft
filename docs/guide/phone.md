@@ -1,7 +1,7 @@
 # Lay out a page for a phone
 
-A page made for a wide screen is too small to read on a phone. You will give it a second layout, one column
-wide, that shows the same visuals. The first layout does not change.
+On a phone, BIcraft lays a page made for a wide screen out again by itself, in one column. To choose the places
+yourself, give the page a second layout, one column wide, that shows the same visuals. The first layout does not change.
 
 Start from any report, for instance the one of [the date table page](dates.md).
 

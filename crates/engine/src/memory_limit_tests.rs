@@ -1,4 +1,4 @@
-//! The process-wide memory limit (`docs/beyond-ram.md`, lot 5), on sessions given a pool of their
+//! The process-wide memory limit (`docs/dev/beyond-ram.md`, lot 5), on sessions given a pool of their
 //! own (so that the limit does not reach the other tests of the process): answers under a limit
 //! are the answers without one; what does not fit is refused cleanly and the session goes on;
 //! reservations come back to zero; two sessions share one limit; one session's kept memory is
@@ -431,7 +431,7 @@ fn the_decompression_buffers_are_reserved_and_a_refusal_leaves_no_file() {
     assert_eq!(files_in(spill.path()), 0);
 }
 
-/// The bench differential under memory limits (`docs/beyond-ram.md`, lot 5): with
+/// The bench differential under memory limits (`docs/dev/beyond-ram.md`, lot 5): with
 /// `BICRAFT_BUDGET_BENCH` naming a bench PBIX, the 22 queries of `xtask/engine-bench/queries.json`
 /// run twice in one session whose pool has each limit of `BICRAFT_LIMIT_LIST` (default
 /// `600M,300M,150M`; set before `file.open`), and must equal a session without a limit; the pool's
@@ -632,5 +632,20 @@ fn the_machines_limit_counts_the_models_that_could_reach_it() {
         let mut s = open_in(&path, p);
         assert_eq!(answers(&mut s), reference, "{limit}");
         assert!(p.stats().class(bicraft_mem::Class::Kept) > 0);
+    }
+}
+
+/// A visual refused under the limit that follows the machine says what it follows; under a limit someone set, closing other
+/// programs would give it nothing.
+#[test]
+fn a_visual_says_whether_the_other_programs_leave_too_little() {
+    let machine = pool(None);
+    machine.follow_environment();
+    machine.set_fallback(Some(1000));
+    for (p, cause) in [(machine, "memory_machine"), (pool(Some(1000)), "memory")] {
+        let refused = p.reserve(bicraft_mem::Class::Query, 2000).unwrap_err();
+        let mut d = json!({"status": "error", "reason": format!("Sales: {refused}")});
+        super::no_values::tell(&mut d, None);
+        assert_eq!(d["cause"], cause, "{d}");
     }
 }

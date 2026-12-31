@@ -20,7 +20,7 @@ invented. [The gallery](../templates.md#gallery) shows every page of every templ
 1. Save it first: **File › Save As**, then **Choose where…**.
 2. Look at the tables in the **Data view**, the second icon on the left edge, to see which columns the
    report expects.
-3. Replace the rows. [Your own data](../templates.md#your-own-data) explains how to
+3. Replace the rows. [Your own data](../dev/templates.md#your-own-data) explains how to
    keep the names of the columns, so that the measures and the visuals go on working.
 4. Delete the pages you do not need: right-click a page tab at the bottom, then **Delete**.
 

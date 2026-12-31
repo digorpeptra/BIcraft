@@ -35,7 +35,7 @@
 //!
 //! Both are patches: properties not named stay as they are. Values are compared by meaning, so
 //! re-applying what [`extract`] returns changes nothing. A text value names the entry of another
-//! spelling the model stores as one value with it (`NORD` for `Nord`, docs/text-order.md): the entry
+//! spelling the model stores as one value with it (`NORD` for `Nord`, docs/dev/text-order.md): the entry
 //! of the very text when there is one, and no other entry keeps the property. Entries whose selector is neither of the
 //! two shapes above (`id`, roles, wildcards) are left alone and not extracted.
 

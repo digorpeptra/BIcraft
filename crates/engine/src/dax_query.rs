@@ -607,6 +607,10 @@ fn evaluate(
             None => "no model is open (run file.open or model.new first)".into(),
         });
     };
+    let began = Instant::now();
+    let timeout = Duration::from_millis(timeout_ms);
+    #[cfg(test)]
+    let timeout = time_budget(timeout);
     // validated and parsed in one pass (the tree is the one `parse_query` returns), once for a text while
     // the model stays as it is; under a server's model roles, each time against the names they let the
     // caller know
@@ -618,7 +622,22 @@ fn evaluate(
     let q = match known {
         Some(q) => q,
         None => {
-            let q = Arc::new(checked(text, named.as_ref().unwrap_or(model))?);
+            let until = began.checked_add(timeout);
+            let until = [until, bicraft_env::deadline::until()]
+                .into_iter()
+                .flatten()
+                .min();
+            let within = bicraft_env::deadline::set(until);
+            let q = checked(text, named.as_ref().unwrap_or(model));
+            let late = bicraft_env::deadline::passed();
+            drop(within);
+            if late {
+                return Err(match s.is_cancelled() {
+                    true => crate::CANCELLED.to_string(),
+                    false => fail_text(Fail::Unsupported(super::TIME_CAP.into()), timeout_ms),
+                });
+            }
+            let q = Arc::new(q?);
             if named.is_none() {
                 s.preview.plans.keep(s, text, &q);
             }
@@ -644,9 +663,7 @@ fn evaluate(
     super::query_tables::check_hidden(&q, &qm, text, told)?;
 
     let started = Instant::now();
-    let timeout = Duration::from_millis(timeout_ms);
-    #[cfg(test)]
-    let timeout = time_budget(timeout);
+    let timeout = timeout.saturating_sub(began.elapsed());
     let limits = PreviewLimits {
         rows_per_visual: max_rows,
         top_rows: false,
@@ -700,6 +717,8 @@ fn evaluate(
         }
     };
     *hit = matches!(asked, Some(Asked::Hit(_)));
+    // (what is computed of the model's own tables does not follow the measures the query defines)
+    let defines = matches!(qm, Cow::Owned(_));
     let (text, q, qm, aggregated, names) = match asked {
         None => (Cow::Borrowed(text), q, qm, None, Vec::new()),
         Some(Asked::Miss(note)) => (Cow::Borrowed(text), q, qm, Some(note), Vec::new()),
@@ -722,6 +741,7 @@ fn evaluate(
     let st: &mut State = if *hit {
         apart = super::super::dq::isolated(st);
         apart.dq_model = Some(Arc::new(qm.clone().into_owned()));
+        apart.dq_measures = defines;
         &mut apart
     } else {
         st
@@ -837,7 +857,15 @@ fn evaluate(
     }
     let used = std::mem::take(&mut ctx.st.dq_used);
     let mut value = Value::Object(o);
-    super::super::dq::note(s, model, &mut value, &used, &std::collections::HashMap::new());
+    let roles = ctx.st.security.as_deref();
+    super::super::dq::note(
+        s,
+        model,
+        &mut value,
+        &used,
+        &std::collections::HashMap::new(),
+        roles,
+    );
     crate::newest_rows::say(s, &mut value, &|| text.to_string());
     Ok(Answer { value, rows: texts })
 }
@@ -909,6 +937,7 @@ fn run_query(
                         env: env.clone(),
                         cell: std::cell::OnceCell::new(),
                         fact: None,
+                        rels: Vec::new(),
                     })))
                 } else if eng.is_table_expr(expr, &env) {
                     eng.table(expr, &scope).map(Bind::T)
@@ -1242,13 +1271,30 @@ fn define_column(
     close_column(eng, &made, values, None)
 }
 
-/// Gives the column `of` its values, one a row; `rows`: the place of each row's value among them, when they are the
-/// different ones, in the order the rows meet them.
+/// Gives the column `of` the different texts `texts`, which the rows of the codes `codes` hold.
+pub(super) fn close_texts(
+    eng: &mut Engine<'_, '_>,
+    of: &Opened,
+    codes: Vec<u32>,
+    texts: crate::preview::store::Values,
+) {
+    let ty = eng.static_type(&of.expr, 0).unwrap_or(DataType::String);
+    eng.col_types.insert(of.col, ty);
+    eng.measure_types.clear();
+    eng.var_types.clear();
+    if let Some(info) = eng.cols.get_mut(of.col) {
+        info.data = Some(Arc::new(ColData::of_codes(codes, texts)));
+        info.date = false;
+    }
+}
+
+/// Gives the column `of` its values, one a row; `rows`: the code of each row and the place of each code's value among
+/// them, when they are the different ones, in the order the rows meet them.
 pub(super) fn close_column(
     eng: &mut Engine<'_, '_>,
     of: &Opened,
     mut values: Vec<CellValue>,
-    rows: Option<&[u32]>,
+    rows: Option<(Arc<Vec<u32>>, &[u32])>,
 ) -> Result<(), Fail> {
     let ci = of.col;
     let typed = eng.static_type(&of.expr, 0);
@@ -1287,7 +1333,7 @@ pub(super) fn close_column(
     let values = crate::datasrc::stored_values(eng.model, false, &values);
     let data = match rows {
         None => ColData::from_stored(values),
-        Some(rows) => ColData::from_met(values, rows),
+        Some((codes, place)) => ColData::from_met(values, codes, place),
     };
     let data = data.map_err(Fail::Miss)?;
     if let Some(info) = eng.cols.get_mut(ci) {
@@ -1537,14 +1583,23 @@ fn evaluate_statement(
     // column names and types
     let mut names: Vec<String> = Vec::with_capacity(cols.len());
     let mut types: Vec<&'static str> = Vec::with_capacity(cols.len());
+    // the names given, and the next number of each that several columns have
+    let mut given: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(cols.len());
     for (i, c) in cols.iter().enumerate() {
+        eng.tick_scan(rows.len())?;
         let mut name = super::super::user_aggs::named_as_asked(result_name(eng, c), shown.names);
-        let base = name.clone();
-        let mut n = 2usize;
-        while names.contains(&name) {
+        if let Some(next) = given.get(&name).copied() {
+            let base = name;
+            let mut n = next;
             name = format!("{base} ({n})");
-            n = n.saturating_add(1);
+            while given.contains_key(&name) {
+                n = n.saturating_add(1);
+                name = format!("{base} ({n})");
+            }
+            given.insert(base, n.saturating_add(1));
         }
+        given.insert(name.clone(), 2);
         names.push(name);
         let declared = c.ty.or_else(|| c.lin.and_then(|l| eng.col_type(l)));
         types.push(match declared {
@@ -1581,6 +1636,7 @@ fn evaluate_statement(
     out.nothing &= taken().flatten().all(|v| matches!(v, V::Blank));
     let mut written = Rows::new(&names, take, shown.as_text);
     for r in taken() {
+        eng.tick_scan(r.len())?;
         written.push(r, &types);
     }
     let (written, text) = written.done();

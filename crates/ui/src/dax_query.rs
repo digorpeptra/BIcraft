@@ -1368,8 +1368,8 @@ fn results_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
     );
     widgets::switches(&r, on);
     let tip = l.t(
-        "Also measure where the query spends its time: BIcraft's column-store requests and the rest of its evaluation",
-        "Mesurer aussi où la requête passe son temps : les requêtes de BIcraft au stockage en colonnes et le reste de son évaluation",
+        "Also measure where the query spends its time: the column-store requests and the rest of the evaluation",
+        "Mesurer aussi où la requête passe son temps : les requêtes au stockage en colonnes et le reste de son évaluation",
     );
     if r.on_hover_text(tip).clicked() {
         app.cmd.dax_query.detail = !on;

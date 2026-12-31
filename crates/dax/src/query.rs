@@ -102,6 +102,9 @@ enum Shape {
     Unknown,
 }
 
+/// The code of the error of a query that was not checked whole ([`bicraft_env::deadline`]).
+const OUT_OF_TIME: &str = "out-of-time";
+
 /// Recursion limit for following variables, query tables and function bodies.
 const MAX_INDIRECTION: usize = 64;
 
@@ -1264,6 +1267,17 @@ impl<'q> Checker<'q> {
     ) {
         let body = self.slice(span);
         if body.is_empty() {
+            return;
+        }
+        // (a text of thousands of expressions is not checked past the time its caller has)
+        if bicraft_env::deadline::passed() {
+            if !diags.iter().any(|d| d.code == OUT_OF_TIME) {
+                diags.push(Raw::error(
+                    OUT_OF_TIME,
+                    span,
+                    "the time given ended while the query was checked",
+                ));
+            }
             return;
         }
         let referenced = referenced_names(expr);

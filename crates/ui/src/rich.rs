@@ -1,4 +1,4 @@
-//! Rich report content in the Report view (ROADMAP M11.20, docs/desktop.md "Insert"): the Insert
+//! Rich report content in the Report view (ROADMAP M11.20, docs/dev/desktop.md "Insert"): the Insert
 //! tab's Text box, Buttons and Image, the text box editor in place on the canvas with its rich
 //! text toolbar, the action editor of buttons, images and shapes (with the button states), the
 //! image options and the page's Format window. Every committed change is one engine command
@@ -67,6 +67,12 @@ pub enum ImageTarget {
     Replace(VisualSel),
     /// `page.format`'s background (`true`) or wallpaper image of this page.
     Page { page: String, background: bool },
+    /// `visual.format`: an image of one's own as this setting of this visual.
+    Pattern {
+        sel: VisualSel,
+        object: String,
+        prop: String,
+    },
 }
 
 /// The text box being edited in place.
@@ -776,6 +782,18 @@ pub fn send_image(
             }
             run(app, "page.format", p, Step::Committed);
         }
+        ImageTarget::Pattern { sel, object, prop } => {
+            // (the command names an image as its file, or as the report does)
+            let mut p = json!({"page": sel.page, "visual": sel.visual,
+                "objects": [{"object": object, "property": prop, "value": name}]});
+            if let Some(d) = data {
+                p["image_data"] = json!([{"name": name, "data": d}]);
+            }
+            if let Some(f) = path {
+                p["images"] = json!([f]);
+            }
+            run(app, "visual.format", p, Step::Committed);
+        }
     }
 }
 
@@ -821,9 +839,11 @@ pub fn click_needs_ctrl(app: &App, action: &Value, ctrl: bool) -> bool {
         action.get("action").and_then(Value::as_str),
         Some("page" | "bookmark" | "bookmark_deselect")
     ) && action.get("visual").is_some();
-    (action.get("action").and_then(Value::as_str) == Some("button") || from_navigator)
-        && !ctrl
-        && app.access.as_deref() != Some("reader")
+    let acts = matches!(
+        action.get("action").and_then(Value::as_str),
+        Some("button" | crate::point_keys::OPEN_LINK)
+    );
+    (acts || from_navigator) && !ctrl && app.access.as_deref() != Some("reader")
 }
 
 /// Where the pointer is for Desktop's button states (`bicraft_render::states`): the topmost
