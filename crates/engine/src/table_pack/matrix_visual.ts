@@ -17,7 +17,7 @@ import { MAX_COLS, MAX_LEVELS, MAX_VALUES, NEGATIVE, TOTAL, layoutMatrix } from 
 import { Drawn, lineOf, valueText } from "./parts";
 import { Contrast } from "./runtime/contrast";
 import { Card, card, color, dropdown, group, number, textInput, toggle } from "./runtime/formatting";
-import { ownFormat } from "./runtime/data";
+import { flagOf, ownFormat } from "./runtime/data";
 import { formatValue } from "./runtime/format";
 import { langOf } from "./runtime/strings";
 import { Look, bold, color as colorOf, mix } from "./runtime/style";
@@ -39,6 +39,15 @@ function childrenOf(node: any): any[] {
 function sourcesOf(levels: any, level: number): any[] {
     const l = Array.isArray(levels) ? levels[level] : null;
     return l && Array.isArray(l.sources) ? l.sources : [];
+}
+
+/** The matrix's values by name, for a drop-down; the one written when none has its name. */
+function valueNames(values: any[], written: string): { value: string; displayName: string }[] {
+    const names = values.map((s) => String(s.displayName || "")).filter((n) => n !== "");
+    if (names.length === 0 || (written !== "" && names.indexOf(written) < 0)) {
+        names.push(written);
+    }
+    return names.map((n) => ({ value: n, displayName: n }));
 }
 
 const ALIGN = [["auto", "Automatic"], ["start", "Start"], ["center", "Center"], ["end", "End"]];
@@ -220,10 +229,10 @@ export class Visual extends TableVisual implements IVisual {
                 rowHeadFill: this.value("rowHeaders", "background", ""),
                 rowIndent: this.value("rowHeaders", "indent", NaN),
                 totalColor: this.value("subTotals", "color", ""),
-                gridShow: this.value("grid", "gridlineShow", true),
+                gridShow: flagOf(this.dataView, "grid", "gridlineShow"),
                 gridColor: this.value("grid", "gridlineColor", ""),
                 gridWidth: this.value("grid", "gridlineThickness", NaN),
-                gridStyle: this.value("grid", "gridlineStyle", "solid"),
+                gridStyle: this.value("grid", "gridlineStyle", ""),
                 axisColor: this.value("grid", "axisColor", ""),
                 ...this.font("colHead", "columnHeaders"),
                 colHeadFill: this.value("columnHeaders", "background", ""),
@@ -486,6 +495,7 @@ export class Visual extends TableVisual implements IVisual {
     protected cards(k: Look): Card[] {
         const soft = mix(k.surface, k.label, 0.06);
         const g = (p: string) => this.value("grid", p, true);
+        const barred = String(this.value("bars", "value", ""));
         return [
             this.textCard("heading", this.say("Title"), true, true, k.name + 2, k.label, [textInput("heading", "text", this.say("Text"), this.value("heading", "text", ""))]),
             this.textCard("columnHeaders", this.say("Column headers"), null, true, k.name, k.label, [color("columnHeaders", "background", this.say("Background color"), this.value("columnHeaders", "background", bold(k) ? colorOf(k, 0) : soft)), dropdown("columnHeaders", "align", this.say("Alignment"), this.value("columnHeaders", "align", "auto"), this.items(ALIGN))]),
@@ -519,7 +529,7 @@ export class Visual extends TableVisual implements IVisual {
             card("bars", this.say("Bars in the cells"), [
                 group("bars_group", this.say("Bars in the cells"), [
                     toggle("bars", "show", this.say("Show"), this.value("bars", "show", false)),
-                    textInput("bars", "value", this.say("Value (its name)"), this.value("bars", "value", ""), String((this.values[0] || {}).displayName || "")),
+                    dropdown("bars", "value", this.say("Value"), barred, valueNames(this.values, barred)),
                     color("bars", "color", this.say("Color"), this.value("bars", "color", colorOf(k, 0))),
                     color("bars", "negative", this.say("Color under zero"), this.value("bars", "negative", NEGATIVE)),
                 ]),

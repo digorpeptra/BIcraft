@@ -1,4 +1,4 @@
-//! The Performance analyzer (ROADMAP review lot 14, `docs/target-app-parity.md` row 14): a
+//! The Performance analyzer (ROADMAP review lot 14, `docs/history/target-app-parity.md` row 14): a
 //! recording of how long BIcraft's own evaluator takes for each visual, with the DAX query text
 //! BIcraft writes for it and the render time the app measures.
 //!

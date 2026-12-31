@@ -118,13 +118,20 @@ fn compare_pages(
             if v.status == "skipped" || (v.texts.is_empty() && page.is_null()) {
                 continue;
             }
+            // BIcraft's own visuals run in frames of their own, which this drawing has not
+            // (`chart_pack_tests` and `table_pack_tests` compare them)
+            if page.is_null() && v.visual_type.starts_with("bicraft") {
+                continue;
+            }
             n += 1;
             if page == "picture" {
                 continue;
             }
             let ours = words(img.texts[v.texts.clone()].iter().map(|r| {
                 let c = format!("#{:02x}{:02x}{:02x}", r.color.0, r.color.1, r.color.2);
-                (r.text.clone(), f64::from(r.size), c, u64::from(r.weight))
+                // Segoe UI has no 500 face: the renderer draws semibold, which the page asks for
+                let w = if r.weight == 500 { 600 } else { r.weight };
+                (r.text.clone(), f64::from(r.size), c, u64::from(w))
             }));
             let theirs = words(page.as_array().into_iter().flatten().map(|t| {
                 (
@@ -465,4 +472,57 @@ fn a_visuals_picture_is_transparent_around_its_drawing() {
     let alpha: Vec<u8> = rgba.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
     assert!(alpha.contains(&0), "the page shows through");
     assert!(alpha.contains(&255), "the bars are drawn");
+}
+
+/// Identifiers past 2^53 in the headers of a matrix, two of which share the nearest double, are two rows and
+/// two columns of the page as of the renderer, each with its own figure (G646); a click sends the digits.
+#[test]
+fn long_identifiers_are_apart_in_the_headers_of_a_matrix() {
+    let mut s = bicraft_engine::Session::new();
+    let run = |s: &mut bicraft_engine::Session, id: &str, p: Value| {
+        s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+    };
+    run(&mut s, "model.new", json!({"name": "Ids"}));
+    let m = "#table(type table [Id = Int64.Type, Side = Int64.Type, Amount = Int64.Type], {\
+             {9007199254740992, 9007199254740996, 11}, {9007199254740993, 9007199254740996, 220}, \
+             {9007199254740993, 9007199254740997, 3300}, {9007199254740995, 9007199254740997, 44000}})";
+    run(&mut s, "table.import", json!({"name": "T", "m": m}));
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "T", "name": "Total", "expression": "SUM(T[Amount])"}),
+    );
+    run(&mut s, "report.new", json!({}));
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    for (y, columns) in [(0, false), (320, true)] {
+        let mut fields = json!([{"role": "Rows", "field": "T[Id]"}, {"role": "Values", "field": "[Total]"}]);
+        if columns {
+            fields
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"role": "Columns", "field": "T[Side]"}));
+        }
+        run(
+            &mut s,
+            "visual.add",
+            json!({"page": page, "visual_type": "pivotTable", "x": 0, "y": y, "width": 900, "height": 300, "fields": fields}),
+        );
+    }
+    let snap = s.snapshot();
+    let (mut diffs, n) = compare_pages(("long ids", "en"), &snap, &HashMap::new());
+    // (the Filter button over a matrix is the renderer's alone)
+    diffs.retain(|d| !d.ends_with("has [\"(0) 12.0px #242424 400\", \"Filter 12.0px #242424 400\"]"));
+    assert!(diffs.is_empty(), "{}", diffs.join("\n"));
+    if n > 0 {
+        assert_eq!(n, 2);
+        let out = crate::viewer_page::draw_with_node(&json!([{"snapshot": snap}])).unwrap();
+        for id in [
+            "9007199254740992",
+            "9007199254740993",
+            "9007199254740995",
+            "3,300",
+        ] {
+            assert!(json!(out).to_string().contains(id), "{id}");
+        }
+    }
 }

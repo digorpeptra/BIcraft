@@ -1,5 +1,5 @@
 //! Fuzz smoke test (M7.3): mutated JSON-RPC lines must get a reply or be ignored, never panic,
-//! hang or exhaust memory. Mirrors the `mcp_handle` cargo-fuzz target (docs/fuzzing.md). Also the
+//! hang or exhaust memory. Mirrors the `mcp_handle` cargo-fuzz target (docs/dev/checks.md, "The smoke tests"). Also the
 //! `http_request` target: request heads through the HTTP endpoint's parsing, routing and
 //! authentication.
 //!

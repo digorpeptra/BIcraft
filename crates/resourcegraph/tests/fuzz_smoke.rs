@@ -2,7 +2,7 @@
 //! formats, error bodies) and Azure Cost Management answers (lists and single objects, each item
 //! read as every table's row) must give `Err` or a page, never a panic, a hang or an unbounded
 //! allocation, and every cell read must convert to an M value of its column's type or an error.
-//! Mirrors the `resourcegraph_answers` cargo-fuzz target (docs/fuzzing.md).
+//! Mirrors the `resourcegraph_answers` cargo-fuzz target (docs/dev/checks.md, "The smoke tests").
 
 /// The readers over one input (shared logic with the fuzz target), at most 10 000 rows.
 fn exercise(data: &[u8]) {

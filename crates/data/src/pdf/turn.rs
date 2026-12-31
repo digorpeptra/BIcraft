@@ -21,6 +21,19 @@ pub(crate) struct Shown {
     pub(crate) advance: f64,
     pub(crate) size: f64,
     pub(crate) text: String,
+    /// It has the colour of the paper.
+    pub(crate) pale: bool,
+}
+
+impl Shown {
+    /// Its middle, half its height above its baseline.
+    pub(crate) fn middle(&self) -> (f64, f64) {
+        let (along, up) = (self.advance / 2.0, self.size / 4.0);
+        (
+            self.x + self.dir.0 * along - self.dir.1 * up,
+            self.y + self.dir.1 * along + self.dir.0 * up,
+        )
+    }
 }
 
 /// A glyph of text that runs left to right, y growing upwards.

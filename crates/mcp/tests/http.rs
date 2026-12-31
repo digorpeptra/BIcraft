@@ -403,7 +403,14 @@ fn origin_host_body_and_malformed_requests() {
         let r = list(vec![("Origin", origin.into())]);
         assert_eq!(r.status, 403, "{origin}");
         assert!(r.json().get("id").is_none(), "{r:?}");
+        // what lets the address in is said, and only an address is written back
+        let said = r.json()["error"]["message"].as_str().unwrap().to_string();
+        let whole = format!("--allow-origin {origin}");
+        assert_eq!(said.contains(&whole), origin.contains("://"), "{said}");
     }
+    let odd = "https://a.example/<b>";
+    let said = list(vec![("Origin", odd.into())]).json()["error"]["message"].to_string();
+    assert!(!said.contains("<b>"), "{said}");
     // DNS rebinding: Host must be loopback; a missing one is a 400
     let r = raw(
         f.addr(),
@@ -707,7 +714,7 @@ fn loopback_servers_refuse_other_addresses() {
     assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
 }
 
-// ---- server mode: each workspace is a sandbox (docs/server-mode.md) ------------------------
+// ---- server mode: each workspace is a sandbox (docs/dev/server-mode.md) ------------------------
 
 /// The tool result of a JSON reply.
 fn tool_result(r: &Response) -> Value {

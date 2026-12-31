@@ -26,6 +26,8 @@ pub(crate) fn decode(
             b"ASCIIHexDecode" | b"AHx" => ascii_hex(&data)?,
             b"ASCII85Decode" | b"A85" => ascii85(&data, max)?,
             b"RunLengthDecode" | b"RL" => run_length(&data, max)?,
+            // undone before the others ([`super::doc::Doc::stream_data`])
+            b"Crypt" => data,
             other => {
                 return Err(PdfError::Unsupported(format!(
                     "the stream filter {} is not supported",

@@ -50,7 +50,7 @@
 //!     case's bounds as percents (0 to 100) of the range from the lowest to the highest value
 //!     (Desktop's Percent); each bound is then written as Desktop 2.160.1151.0 writes it, a
 //!     `RangePercent` of the rule field's lowest and highest value with the fraction
-//!     (docs/formats/pbir.md, "Percent bounds"); BIcraft's older `Arithmetic` shape is still
+//!     (docs/formats/pbir.md, "Percent"); BIcraft's older `Arithmetic` shape is still
 //!     read. Written as `Conditional` cases.
 //!   - `{field_value: {field, as?: color|value}}`: the color (or text) comes from a field. A
 //!     column is read through `Min` (Desktop's "First").
@@ -81,8 +81,8 @@ use crate::visual_series::{Check, Ctx, EntryOp, color_value, literal};
 
 /// Most `conditional` items.
 const MAX_ITEMS: usize = 200;
-/// Most cases of one rule.
-const MAX_CASES: usize = 50;
+/// Most cases of one rule: as many as a visual draws (`preview_format.rs`). A file made elsewhere may hold more than a dialog writes.
+const MAX_CASES: usize = 5_000;
 /// Longest icon name.
 const MAX_ICON: usize = 100;
 

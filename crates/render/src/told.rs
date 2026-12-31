@@ -1,7 +1,7 @@
 //! What a visual shows, told to a reader that does not see it: the alternative text of a chart its
 //! author wrote none for (its title, its type, and the highest and lowest of its values, or its
 //! only values), its values as a table, and what is selected in a slicer. The PDF's structure tree
-//! says them (`pdf.rs`, docs/render.md "PDF"). They are written in the document's language, or in
+//! says them (`pdf.rs`, docs/dev/render.md "PDF and printing"). They are written in the document's language, or in
 //! English where the catalogue (`visual_words.rs`) lacks it; for a server's reader, in theirs.
 //! Role: describe visual text accessibility
 

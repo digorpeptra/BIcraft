@@ -1,4 +1,4 @@
-//! What a merge breaks although each side alone was sound (`file.merge`, `docs/diff.md`, "What is
+//! What a merge breaks although each side alone was sound (`file.merge`, `docs/dev/diff.md`, "What is
 //! checked"): the merged model and report are read, their references resolved with the checks of
 //! `model.validate`, `model.analyze` and `report.validate`, and what neither side had already is
 //! listed.

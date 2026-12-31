@@ -1,5 +1,5 @@
-//! Keyboard focus on the report canvas's visuals (docs/desktop.md "Keyboard navigation and
-//! screen readers"): each visual of the page shown is a focusable widget, visited in the
+//! Keyboard focus on the report canvas's visuals (docs/dev/interface.md "Moving the focus"): each visual of the page
+//! shown is a focusable widget, visited in the
 //! report's tab order (`tabOrder`, the Selection pane's Tab order view), then in reading order
 //! (top to bottom, left to right). Tab and Shift+Tab move between them (egui's own focus); the
 //! focused visual is selected, as a click selects it, so the canvas keys act on it: the arrows
@@ -11,12 +11,14 @@
 //! place in the order, and read-only when the session cannot move it. View state only: the selection is the click's, a move is `visual.move`.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 
 use egui::accesskit::Role;
 use egui::{Context, EventFilter, Id, Rect, Sense, Ui, WidgetInfo};
 use serde_json::Value;
 
 use crate::App;
+use crate::i18n::Lang;
 
 /// The widget id of visual `name` on the canvas.
 pub fn id(name: &str) -> Id {
@@ -38,9 +40,40 @@ pub struct Stop {
     pub rect: Rect,
 }
 
+/// The order last worked out ([`order`]), and what it is of: the snapshot, the language. The snapshot is not
+/// kept for it, and none takes its address meanwhile.
+#[derive(Default)]
+pub(crate) struct KeptOrder {
+    of: Option<(Weak<Value>, Lang)>,
+    page: String,
+    stops: Arc<[Stop]>,
+}
+
 /// The page shown and its visuals in keyboard order: those with a `tabOrder` (0 or more) by it,
-/// then the others top to bottom, left to right. Hidden visuals and groups are left out.
-pub fn order(app: &App) -> Option<(String, Vec<Stop>)> {
+/// then the others top to bottom, left to right. Hidden visuals and groups are left out. Worked out once
+/// for a snapshot: the page, the scroll bars, the slicers and the report in words ask at every frame.
+pub fn order(app: &App) -> Option<(String, Arc<[Stop]>)> {
+    let snap = &app.loaded.as_ref()?.snap;
+    let is_of = |(s, l): &(Weak<Value>, Lang)| *l == app.lang && std::ptr::eq(s.as_ptr(), Arc::as_ptr(snap));
+    if let Ok(kept) = app.stops.try_borrow()
+        && kept.of.as_ref().is_some_and(is_of)
+    {
+        return Some((kept.page.clone(), Arc::clone(&kept.stops)));
+    }
+    let (page, stops) = ordered(app)?;
+    let stops: Arc<[Stop]> = stops.into();
+    if let Ok(mut kept) = app.stops.try_borrow_mut() {
+        *kept = KeptOrder {
+            of: Some((Arc::downgrade(snap), app.lang)),
+            page: page.clone(),
+            stops: Arc::clone(&stops),
+        };
+    }
+    Some((page, stops))
+}
+
+/// [`order`], worked out.
+fn ordered(app: &App) -> Option<(String, Vec<Stop>)> {
     let (page, _, items) = crate::canvas::page_items(app)?;
     let l = app.lang;
     let snap = &app.loaded.as_ref()?.snap;
@@ -61,6 +94,11 @@ pub fn order(app: &App) -> Option<(String, Vec<Stop>)> {
     let mut stops: Vec<(Option<i64>, Stop)> = items
         .iter()
         .filter(|i| i.pickable)
+        // (the ground of a page laid out for a phone is nothing to stop on)
+        .filter(|i| {
+            let v = visuals.get(i.name.as_str());
+            v.is_none_or(|v| v.get(crate::recompose::PANEL).is_none())
+        })
         .map(|i| {
             let v = visuals.get(i.name.as_str());
             let ty = v.and_then(|v| v.get("type")).and_then(Value::as_str);
@@ -111,6 +149,17 @@ pub fn order(app: &App) -> Option<(String, Vec<Stop>)> {
     Some((page, stops.into_iter().map(|(_, s)| s).collect()))
 }
 
+/// [`order`] as the page is drawn: on a phone, that of its layout there.
+pub fn order_drawn(app: &App) -> Option<(String, Vec<Stop>)> {
+    let (page, stops) = order(app)?;
+    let mut stops = stops.to_vec();
+    if let Some(names) = crate::mobile::names(app) {
+        let place = |s: &Stop| names.iter().position(|n| *n == s.name).unwrap_or(usize::MAX);
+        stops.sort_by_key(place);
+    }
+    Some((page, stops))
+}
+
 /// The canvas visual that has the keyboard focus (drawn in the last frame).
 pub fn focused(app: &App, ctx: &Context) -> Option<String> {
     let f = ctx.memory(|m| m.focused())?;
@@ -140,6 +189,13 @@ pub fn entry(app: &App) -> Option<Id> {
         .find(|(_, n)| Some(n.as_str()) == sel)
         .or(drawn.first())
         .map(|(id, _)| *id)
+}
+
+/// The accessible name of visual `name` of the page shown.
+pub(crate) fn label_of(app: &App, name: &str) -> Option<String> {
+    let (_, stops) = order(app)?;
+    let stop = stops.iter().find(|s| s.name == name)?;
+    Some(stop.label.clone())
 }
 
 /// Draws the visuals' focusable widgets over page `page` shown at `zoom` (in keyboard order,

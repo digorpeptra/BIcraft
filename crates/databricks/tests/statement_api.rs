@@ -473,6 +473,46 @@ fn a_statement_that_never_finishes_is_cancelled() {
     );
 }
 
+/// Whether a request that `is` one of these came to `server` within 20 s.
+fn comes(server: &FakeServer, is: impl Fn(&fake_databricks::Req) -> bool) -> bool {
+    let begun = std::time::Instant::now();
+    while !server.requests().iter().any(&is) {
+        if begun.elapsed() > Duration::from_secs(20) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    true
+}
+
+/// Loads from `server`, cancelled once it has a request that `is` one of these; how long the load went on
+/// after that, and the number of cancellations the server was then sent.
+fn cancelled_once(server: &FakeServer, is: impl Fn(&fake_databricks::Req) -> bool) -> (Duration, usize) {
+    let settings = Settings {
+        max_wait: Duration::from_secs(600),
+        ..settings()
+    };
+    let c = connector(server, Some(TOKEN), settings);
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let raised = Arc::clone(&flag);
+    let loading = std::thread::spawn(move || {
+        let _ends = bicraft_env::deadline::stop_with(vec![flag]);
+        let r = load_m_with(&transactions_query(""), &options(&c));
+        (r.is_err(), std::time::Instant::now())
+    });
+    assert!(comes(server, is), "{:?}", server.requests());
+    let at = std::time::Instant::now();
+    raised.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (failed, ended) = loading.join().unwrap();
+    assert!(failed);
+    let cancels = |r: &fake_databricks::Req| r.method == "POST" && r.path.ends_with("/cancel");
+    assert!(comes(server, cancels), "left running: {:?}", server.requests());
+    // (a second one would follow at once)
+    std::thread::sleep(Duration::from_millis(100));
+    let sent = server.requests().iter().filter(|r| cancels(r)).count();
+    (ended.saturating_duration_since(at), sent)
+}
+
 /// A statement whose command is cancelled is cancelled on its server, long before it would give it up.
 #[test]
 fn a_statement_of_a_cancelled_command_is_cancelled() {
@@ -480,30 +520,23 @@ fn a_statement_of_a_cancelled_command_is_cancelled() {
         never_finish: true,
         ..warehouse()
     });
-    let settings = Settings {
-        max_wait: Duration::from_secs(600),
-        ..settings()
-    };
-    let c = connector(&server, Some(TOKEN), settings);
-    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let raised = std::sync::Arc::clone(&flag);
-    let raises = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(300));
-        raised.store(true, std::sync::atomic::Ordering::SeqCst);
-        std::time::Instant::now()
-    });
-    let r = {
-        let _ends = bicraft_env::deadline::stop_with(vec![flag]);
-        load_m_with(&transactions_query(""), &options(&c))
-    };
-    let on = raises.join().unwrap().elapsed();
-    assert!(r.is_err(), "{r:?}");
+    let (on, cancels) = cancelled_once(&server, |r| r.method == "GET");
     assert!(on < Duration::from_secs(2), "{on:?}");
-    let sent = server.requests();
-    let cancels = sent
-        .iter()
-        .filter(|r| r.method == "POST" && r.path.ends_with("/cancel"));
-    assert_eq!(cancels.count(), 1);
+    assert_eq!(cancels, 1);
+}
+
+/// So is one whose server had not said its name yet, for which nobody waits meanwhile; it is not submitted
+/// again.
+#[test]
+fn a_statement_cancelled_before_it_is_answered_is_cancelled() {
+    let server = FakeServer::start(Warehouse {
+        never_finish: true,
+        submit_delay: Duration::from_secs(3),
+        ..warehouse()
+    });
+    let (on, cancels) = cancelled_once(&server, |r| r.method == "POST");
+    assert!(on < Duration::from_secs(2), "{on:?}");
+    assert_eq!((cancels, server.statements().len()), (1, 1));
 }
 
 /// A server that answers each result chunk slowly cannot stretch the reading of a result past

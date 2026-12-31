@@ -1,5 +1,5 @@
-//! A grouped scan read from a kept one instead of the table's rows (`docs/storage-engine.md`,
-//! "Sums by date hold the sums by month"): sales by month in one year from sales by date, by
+//! A grouped scan read from a kept one instead of the table's rows (`docs/dev/engine.md`,
+//! "A kept scan that answers another question"): sales by month in one year from sales by date, by
 //! category from by product.
 //! Role: reuse aggregation (fast-path)
 //!
@@ -155,6 +155,7 @@ impl Engine<'_, '_> {
                         | Acc::Cur(_)
                         | Acc::Int(_)
                         | Acc::Real(..)
+                        | Acc::Moments(..)
                         | Acc::Ranks { .. } => true,
                         // (the rows of each value in every group are read whole)
                         Acc::Hist(h, _) => h.counts.len().saturating_mul(ROWS_PER_GROUP) <= n,

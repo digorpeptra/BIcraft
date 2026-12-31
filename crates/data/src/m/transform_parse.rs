@@ -4,21 +4,22 @@
 //! Choose columns, Replace values, Group by, Merge queries, Append queries, Pivot column, Split
 //! column, Custom column, Keep and Remove rows, Replace errors, Index column, Merge columns,
 //! Conditional column, the column operations that take a value, and those that take none added
-//! as a new column: Year, Is even…, Invoke custom function). Standard over several columns reads back
-//! as the Custom column it is, its formula open to change.
+//! as a new column: Year, Is even…, Invoke custom function, Change type with a culture). Standard over several columns reads back
+//! as the Custom column it is, its formula open to change. Changed Type reads back too: a type picked again for one of
+//! its columns can take the place of the first.
 //!
 //! The step's text is parsed, never evaluated. A step whose M does not have one of these shapes
 //! (typed in, or edited in the formula bar) has no settings: it is edited as M.
 
 use serde_json::{Value as Json, json};
 
-use super::ast::{BinOp, Expr, ListItem, UnOp};
+use super::ast::{BinOp, Expr, ListItem, TypeExpr, UnOp};
 use super::catalog::{LibraryName, library_name};
 use super::lexer::{Tok, tokenize};
 use super::parser::parse;
-use super::transform::ColumnType;
+use super::transform::{ColumnType, SplitAt};
 use super::transform_more::{COLUMN_OPS, ColumnOp, OpArgs, Transition};
-use super::value::Value;
+use super::value::{Kind, Value};
 use crate::value::MS_PER_DAY;
 use crate::{DateKind, Limits};
 
@@ -50,6 +51,7 @@ fn settings_of(step: &str, limits: &Limits) -> Option<(String, Json)> {
         },
         // Append queries reads the step as the first table of its list
         None if f == "Table.Combine" => return append(first, args.len()),
+        None if f == "Table.ExpandListColumn" => return split_rows(first, args.get(1..)?),
         None => return None,
     };
     let rest = args.get(1..)?;
@@ -69,6 +71,7 @@ fn settings_of(step: &str, limits: &Limits) -> Option<(String, Json)> {
             }
             json!({"kind": "keep_columns", "columns": columns})
         }
+        "Table.TransformColumnTypes" => change_type(rest)?,
         "Table.Skip" => json!({"kind": "remove_top_rows", "count": count(rest.first()?)?}),
         "Table.RemoveLastN" => json!({"kind": "remove_bottom_rows", "count": count(rest.first()?)?}),
         "Table.FirstN" => json!({"kind": "keep_top_rows", "count": count(rest.first()?)?}),
@@ -494,48 +497,106 @@ fn characters(e: &Expr) -> Option<(char, char, bool)> {
     }
 }
 
+/// Split column's settings but its column and what its parts become: how the text is cut (`at` only when it is not
+/// everywhere).
+fn cut(splitter: &Expr) -> Option<Json> {
+    let (f, args) = call(splitter)?;
+    let logical = |e: &Expr| match e {
+        Expr::Const(Value::Logical(b)) => Some(*b),
+        _ => None,
+    };
+    Some(match f {
+        "Splitter.SplitTextByRepeatedLengths" => match args {
+            [length] => json!({"kind": "split_length", "length": count(length)?}),
+            [length, from_end] => {
+                let mut v = json!({"kind": "split_length", "length": count(length)?});
+                if logical(from_end)? {
+                    v["at"] = json!(SplitAt::EachFromEnd.name());
+                }
+                v
+            }
+            _ => return None,
+        },
+        "Splitter.SplitTextByPositions" => {
+            let positions: Vec<u64> = list(args.first()?)?
+                .into_iter()
+                .map(count)
+                .collect::<Option<_>>()?;
+            match (args, positions.as_slice()) {
+                ([_], _) => json!({"kind": "split_positions", "positions": positions}),
+                // so many characters, once
+                ([_, from_end], [0, length]) => {
+                    let at = if logical(from_end)? {
+                        SplitAt::Last
+                    } else {
+                        SplitAt::First
+                    };
+                    json!({"kind": "split_length", "length": length, "at": at.name()})
+                }
+                _ => return None,
+            }
+        }
+        "Splitter.SplitTextByCharacterTransition" => {
+            let [before, after] = args else { return None };
+            let transition = match (characters(before)?, characters(after)?) {
+                (('a', 'z', true), ('A', 'Z', true)) => Transition::LowerToUpper,
+                (('A', 'Z', true), ('a', 'z', true)) => Transition::UpperToLower,
+                (('0', '9', true), ('0', '9', false)) => Transition::DigitToNonDigit,
+                (('0', '9', false), ('0', '9', true)) => Transition::NonDigitToDigit,
+                _ => return None,
+            };
+            json!({"kind": "split_transition", "transition": transition.name()})
+        }
+        "Splitter.SplitTextByDelimiter" => json!({"kind": "split_column", "delimiter": text(args.first()?)?}),
+        "Splitter.SplitTextByEachDelimiter" => {
+            let delimiters = texts(args.first()?)?;
+            let [delimiter] = delimiters.as_slice() else {
+                return None;
+            };
+            let from_end = args.get(2).map_or(Some(false), logical)?;
+            let at = if from_end { SplitAt::Last } else { SplitAt::First };
+            json!({"kind": "split_column", "delimiter": delimiter, "at": at.name()})
+        }
+        _ => return None,
+    })
+}
+
 fn split(rest: &[Expr]) -> Option<Json> {
     let [column, splitter, names] = rest else {
         return None;
     };
-    let (f, args) = call(splitter)?;
-    if f == "Splitter.SplitTextByRepeatedLengths" {
-        // from the end of the text (a second argument): no form asks it
-        let [length] = args else { return None };
-        return Some(
-            json!({"kind": "split_length", "column": text(column)?, "length": count(length)?,
-            "parts": list(names)?.len()}),
-        );
-    }
-    if f == "Splitter.SplitTextByPositions" {
-        let [positions] = args else { return None };
-        let positions: Vec<u64> = list(positions)?.into_iter().map(count).collect::<Option<_>>()?;
+    let mut v = cut(splitter)?;
+    let parts = list(names)?.len();
+    match v.get("positions").and_then(Json::as_array) {
         // the form names one column for each position
-        if list(names)?.len() != positions.len() {
-            return None;
-        }
-        return Some(json!({"kind": "split_positions", "column": text(column)?, "positions": positions}));
+        Some(positions) if positions.len() != parts => return None,
+        Some(_) => {}
+        None => v["parts"] = json!(parts),
     }
-    if f == "Splitter.SplitTextByCharacterTransition" {
-        let [before, after] = args else { return None };
-        let transition = match (characters(before)?, characters(after)?) {
-            (('a', 'z', true), ('A', 'Z', true)) => Transition::LowerToUpper,
-            (('A', 'Z', true), ('a', 'z', true)) => Transition::UpperToLower,
-            (('0', '9', true), ('0', '9', false)) => Transition::DigitToNonDigit,
-            (('0', '9', false), ('0', '9', true)) => Transition::NonDigitToDigit,
-            _ => return None,
-        };
-        return Some(json!({"kind": "split_transition", "column": text(column)?,
-            "transition": transition.name(), "parts": list(names)?.len()}));
-    }
-    if f != "Splitter.SplitTextByDelimiter" {
+    v["column"] = json!(text(column)?);
+    Some(v)
+}
+
+/// Split column into rows: `Table.ExpandListColumn(Table.TransformColumns(prev, {{column, splitter, …}}), column)`.
+fn split_rows(split: &Expr, rest: &[Expr]) -> Option<(String, Json)> {
+    let ("Table.TransformColumns", [prev, pairs]) = call(split)? else {
+        return None;
+    };
+    let [expanded] = rest else { return None };
+    let pairs = list(pairs)?;
+    let [pair] = pairs.as_slice() else { return None };
+    let pair = list(pair)?;
+    let (column, splitter) = match pair.as_slice() {
+        [c, s] | [c, s, _] => (text(c)?, s),
+        _ => return None,
+    };
+    if text(expanded)? != column {
         return None;
     }
-    let delimiter = text(args.first()?)?;
-    Some(
-        json!({"kind": "split_column", "column": text(column)?, "delimiter": delimiter,
-        "parts": list(names)?.len()}),
-    )
+    let mut v = cut(splitter)?;
+    v["column"] = json!(column);
+    v["rows"] = json!(true);
+    Some((ident(prev)?.to_string(), v))
 }
 
 /// The parts of `a & b & c`, in order.
@@ -552,17 +613,22 @@ fn concat<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
 fn add_column(rest: &[Expr], step: &str, limits: &Limits) -> Option<Json> {
     let name = text(rest.first()?)?;
     let body = each(rest.get(1)?)?;
-    if let Some(v) = conditional(&name, body) {
+    let args = arg_texts(step, limits)?;
+    // a step whose column has another type than its window gives is a custom column: OK would write it with
+    // the window's
+    let ty = args.get(3).map(|t| t.trim());
+    if let Some(v) = conditional(&name, body).filter(|_| ty.is_none()) {
         return Some(v);
     }
-    if let Some(v) = merged_texts(&name, body) {
+    if let Some(v) = merged_texts(&name, body).filter(|_| ty.is_none_or(|t| t == "type text")) {
         return Some(v);
     }
     if let Some(v) = invoked(&name, body).filter(|_| rest.len() == 2) {
         return Some(v);
     }
-    if rest.len() == 3
+    if let Some(ty) = ty
         && let Some((op, column, mut v)) = column_op(body)
+        && op_type(op, &v) == Some(ty)
     {
         v["kind"] = json!("column_op");
         v["op"] = json!(op);
@@ -571,13 +637,26 @@ fn add_column(rest: &[Expr], step: &str, limits: &Limits) -> Option<Json> {
         v["name"] = json!(name);
         return Some(v);
     }
-    let args = arg_texts(step, limits)?;
     if rest.len() == 3
         && let Some((op, column)) = plain_op(body, args.get(3)?)
     {
         return Some(json!({"kind": "column_op", "op": op, "columns": [column], "add": true, "name": name}));
     }
     custom_column(&name, &args)
+}
+
+/// The type of the column the operation `op` adds, its values those of `v`.
+fn op_type(op: &str, v: &Json) -> Option<&'static str> {
+    let text = |k: &str| v.get(k).and_then(Json::as_str).map(str::to_string);
+    let count = |k: &str| v.get(k).and_then(Json::as_u64);
+    let values = OpArgs {
+        text: text("text"),
+        end: text("end"),
+        count: count("count"),
+        start: count("start"),
+        number: v.get("number").and_then(Json::as_f64),
+    };
+    ColumnOp::from_name(op, &values).ok().map(|x| x.ty())
 }
 
 /// Invoke custom function: `F([Column], 5)`, `F` a query (not a function of the library), each
@@ -720,6 +799,56 @@ fn merged_texts(name: &str, body: &Expr) -> Option<Json> {
         json!({"kind": "merge_columns", "columns": columns, "delimiter": text(d)?, "name": name,
         "add": true}),
     )
+}
+
+/// The types a step gives its columns, and the culture it reads them in.
+fn change_type(rest: &[Expr]) -> Option<Json> {
+    let (pairs, culture) = match rest {
+        [pairs] => (pairs, None),
+        [pairs, culture] => (pairs, Some(text(culture)?)),
+        _ => return None,
+    };
+    let mut columns = Vec::new();
+    for p in list(pairs)? {
+        let pair = list(p)?;
+        let [c, t] = pair.as_slice() else { return None };
+        columns.push(json!({"column": text(c)?, "type": column_type(t)?.name()}));
+    }
+    if columns.is_empty() {
+        return None;
+    }
+    let mut v = json!({"kind": "change_type", "columns": columns});
+    if let Some(c) = culture {
+        v["culture"] = json!(c);
+    }
+    Some(v)
+}
+
+/// A type as [`ColumnType::m`] writes it.
+fn column_type(e: &Expr) -> Option<ColumnType> {
+    let named = |m: &str| ColumnType::ALL.into_iter().find(|t| t.m() == m);
+    match e {
+        Expr::Ident(n) => named(n),
+        Expr::Type(t) => match t.as_ref() {
+            TypeExpr::Prim(t) if t.fields.is_none() && t.ext.is_none() && !t.nullable => {
+                named(match t.kind {
+                    Kind::Text => "type text",
+                    Kind::Number => "type number",
+                    Kind::Date => "type date",
+                    Kind::DateTime => "type datetime",
+                    Kind::DateTimeZone => "type datetimezone",
+                    Kind::Time => "type time",
+                    Kind::Duration => "type duration",
+                    Kind::Logical => "type logical",
+                    _ => return None,
+                })
+            }
+            // `any` is nullable of itself
+            TypeExpr::Prim(t) if t.kind == Kind::Any => Some(ColumnType::Any),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn combine(rest: &[Expr]) -> Option<Json> {

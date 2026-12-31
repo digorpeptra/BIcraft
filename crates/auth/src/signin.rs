@@ -1,5 +1,5 @@
 //! Sign-in of BIcraft's connectors to a data source: the client side of OAuth 2.0 for a native
-//! application (docs/sign-in.md).
+//! application (docs/dev/sign-in.md).
 //!
 //! - **Authorization code with PKCE** (RFC 6749 §4.1, RFC 7636 `S256`, RFC 8252 for native
 //!   apps): [`BrowserFlow::start`] listens on a loopback port (127.0.0.1, and `::1` on the same

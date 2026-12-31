@@ -364,20 +364,23 @@ pub(crate) fn m_format(s: &mut Session, p: &Value) -> Result<Value, String> {
             answer["applied"] = json!(true);
         }
         _ => {
-            let partition = match opt_str(p, "partition")? {
-                Some(pn) => pn.to_string(),
-                None => s
-                    .model
-                    .as_ref()
-                    .and_then(|m| m.tables.iter().find(|t| t.name == f.name))
-                    .and_then(|t| t.partitions.iter().find(|x| is_m(&x.source_type)))
-                    .map(|x| x.name.clone())
-                    .ok_or_else(|| format!("table `{}` has no Power Query (M) partition", f.name))?,
+            let first = |s: &Session| {
+                let t = s.model.as_ref()?.tables.iter().find(|t| t.name == f.name)?;
+                let part = t.partitions.iter().find(|x| is_m(&x.source_type))?;
+                Some(part.name.clone())
             };
-            crate::partition::partition_set(
-                s,
-                &json!({"table": f.name, "partition": partition, "expression": f.text}),
-            )?;
+            let named = opt_str(p, "partition")?.map(str::to_string);
+            match named.or_else(|| first(s)) {
+                Some(partition) => crate::partition::partition_set(
+                    s,
+                    &json!({"table": f.name, "partition": partition, "expression": f.text}),
+                )?,
+                // (the ranges of a refresh policy: the policy has the query)
+                None => crate::query_steps::query_apply(
+                    s,
+                    &json!({"queries": [{"name": f.name, "expression": f.text}], "refresh": false}),
+                )?,
+            };
             answer["applied"] = json!(true);
         }
     }

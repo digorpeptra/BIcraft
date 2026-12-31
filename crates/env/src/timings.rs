@@ -1,6 +1,6 @@
 //! When each step of the app's start and of a file's opening happened: with
-//! `BICRAFT_TIMINGS=FILE`, [`mark`] appends one line per step to FILE (docs/ui-perf.md, "Timing
-//! the start"). Off by default, and then a step costs one read of a static. A line names steps,
+//! `BICRAFT_TIMINGS=FILE`, [`mark`] appends one line per step to FILE (docs/dev/checks.md, "Starting the app, and
+//! timing it"). Off by default, and then a step costs one read of a static. A line names steps,
 //! counts and visual types only, never a file, a field or a value.
 //!
 //! Role: log step time

@@ -1,4 +1,4 @@
-//! The key influencers visual (`keyDriversVisual`) in the snapshot (`docs/key-influencers.md`):
+//! The key influencers visual (`keyDriversVisual`) in the snapshot (`docs/dev/key-influencers.md`):
 //! what the visual analyses (its target, explain-by and expand-by fields, the goal it was saved
 //! with), and, only when the viewer or `report.render {key_influencers: "estimate"}` asks for it,
 //! **BIcraft's own estimate**: a transparent analysis of the session's data through the preview
@@ -131,7 +131,7 @@ impl Spec {
             }
             _ => false,
         };
-        // 0 = increase, 1 = decrease (docs/key-influencers.md)
+        // 0 = increase, 1 = decrease (docs/dev/key-influencers.md)
         let goal = if categorical {
             Goal::Class
         } else if option(&o, "numericTargetSelectedKind").as_deref() == Some("1") {

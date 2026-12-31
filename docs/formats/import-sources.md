@@ -23,7 +23,7 @@ that a model has no place for (its producer, its dates, the kinds of its connect
 The app says the same: the status bar gives the number of notes, and the **Import notes** dialog
 lists them with the places left out, in the window's language. It opens by itself once the file is
 read (after Get data for a `.pbids`) and again from the status bar or File › Info
-(`crates/ui/src/import_notes.rs`, from the snapshot's `import`, [view-snapshot.md](../view-snapshot.md)).
+(`crates/ui/src/import_notes.rs`, from the snapshot's `import`, [interface.md](../dev/interface.md#names-and-lists-for-the-forms-and-the-panes)).
 `objects.import` answers with the same of its source (`source_read`), which the dialog lists too.
 
 A folder opens as the `model.json` or `queryMetadata.json` it holds, when it holds no Power BI
@@ -172,11 +172,17 @@ manifest" and the object model's `CdmDataFormat`. A manifest (`manifestName`, `e
   `is.partition.format.CSV` (`columnHeaders`, `delimiter`, `quoteStyle`, `encoding`) and
   `is.partition.format.parquet` (`Parquet.Document`).
 - `relationships`: `fromEntity` and `toEntity` are the entities' paths; an entity whose path is another
-  manifest's is left out and named.
-- Listed as not used: `dataPartitionPatterns`, incremental partitions, `subManifests`, other traits,
-  `extendsEntity`, a location in another storage (`adls:/…`).
+  manifest's is left out and named, unless it is one of its sub-manifests.
+- `dataPartitionPatterns` (2026-12-31): the files under `rootLocation` whose path `globPattern` or `regularExpression` matches whole, in the
+  order of their paths, schema documents aside, 10,000 at most. They are those there when the manifest is opened, and a note says so and how
+  many; a pattern without a file is told.
+- `incrementalPartitions` and their patterns: files of the trait `is.partition.incremental` whose `type` is `Insert` are rows of the table.
+  Those that update or delete rows are not applied, and a note says how many.
+- `subManifests`: their entities and relationships, their paths read from their own folder, 16 levels and 256 manifests at most. An entity whose
+  name is taken has its manifest's beside it (`Sales (People)`). One that is not read is told.
+- Listed as not used: other traits, `extendsEntity`, a location in another storage (`adls:/…`).
 
-Schema documents are read from the manifest's own folder only (no `..`, no other storage, links
+Documents and files are read from the manifest's own folder only (no path out of it, no other storage, links
 followed first), 64 MiB in all; one that is not read is said, and its table has no columns.
 
 ## Hostile input
@@ -250,20 +256,24 @@ is the kinds of `unchecked` with their number, `{code, count, what}`, and both a
 - `kept`, on purpose: `names` (by table, and for the pages, the visuals, the files…) and `words`;
 - `unchecked`, kept and checked by nobody: `rows` or, with `data`, `numbers`, by table; `formula_text` (a text, a number of
   more than four digits or an unknown word in DAX), `format_text`, `report_text` (by visual, page or part), `file_text`, `picture`,
-  `font`, `visual_code`, `property`, `metadata_record`, `backup_text`, `old_files` (a stored file that no table of the model has), `part_unknown`, `part_unread`, `data_kept`, `data_unread`, `old_rows`,
+  `font`, `visual_code`, `property`, `metadata_record`, `backup_text`, `old_files` (a stored file of no known kind; the rows, dictionaries and indexes that no table of the metadata has, as those of a deleted table, are taken out since 2026-12-31), `part_unknown`, `part_unread`, `data_kept`, `data_unread`, `old_rows`,
   `query_kept`, `too_deep`; and `in_a_name`, `picture_text` where what is kept reads as an account or a credential.
 
 **What a copy loses**: the text, the steps and the shape of the queries, so a fault of Power Query itself cannot be shown with it; a
 refresh; comments, descriptions, tools' notes, Q&A synonyms; lineage tags that are no GUID. A measure over a table without stored rows is
 blank instead of unavailable. Measures and visuals give the same values as in the source.
 
-**`dry_run`** writes nothing and needs no `out`: `left_out`, and `placeholders: [{kind, placeholder, count, places}]`, each
-with up to 20 places. What the copy would keep is only listed once it is written. No answer holds an original value.
+**`dry_run`** needs no `out` and keeps nothing: the copy is made in a folder of its own under the temporary one, read as any copy
+is, and the folder goes. Its answer is the copy's: `left_out`, `placeholders: [{kind, placeholder, count, places}]`, each
+with up to 20 places, and `check`, what the copy would keep (since 2026-12-31). It takes the time and the room of a copy. No answer holds an original value.
 In the app, File › Export › Redact a copy has **Show what would be replaced**; the copy, once written, comes with the lists.
 
 Not tried on a file that Desktop saved, nor opened in Desktop: whether it takes the copy's `DataMashup` and a DirectQuery table whose
 query is an empty table is not known.
 
-**A model's documentation** (`model.document {m_source: "redact"}`) keeps the shape of the queries and replaces what is recognised in them,
-native SQL included (`redact_sql.rs`: the names after `FROM`, `JOIN`, `INTO`, `UPDATE` and `EXEC`). It rests on the search alone, and what the
-search does not know stays in it; `m_source: "omit"` leaves the queries out ([G882](../gaps-open.md#g882-the-queries-of-a-models-documentation-are-searched-for-secrets-not-left-out-2026-12-26)).
+**A model's documentation** (`model.document {m_source: "redact"}`) shows the shape of each query alone (`crates/data/src/m/shape.rs`,
+since 2026-12-31): the functions of the library, the keywords, the operators, the usual names of options and navigation fields, and the names of
+the model's own objects. Every other name (`step_1`), text (`"literal_1"`, native SQL with its literals included) and number of more than two
+digits (`0`) is replaced, the same one always by the same, and no comment is left; the source, database and address placeholders above stay. Nothing is searched for
+there, so nothing is missed. A query in the source's own language is left out, by `omit` too. The formulas and descriptions are as their author
+wrote them, but for the connection values recognised in them; the document says so.

@@ -1,4 +1,4 @@
-//! The engine bench's variants (`xtask/src/engine_variants.rs`, docs/benchmarks.md "Big dimension
+//! The engine bench's variants (`xtask/src/engine_variants.rs`, docs/history/benchmarks-log.md "Big dimension
 //! and skewed data") built in memory with the same generators, every column kept compressed as a
 //! stored model's: their queries (`xtask/engine-bench/queries-{bigdim,skew}.json`) with the
 //! storage engine, cold and warm, against the reference evaluator.
