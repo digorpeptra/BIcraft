@@ -18,7 +18,7 @@ fn run(s: &mut Session, id: &str, params: Value) -> Value {
 }
 
 /// One table whose columns feed every visual: five rows, each a distinct K.
-fn session() -> Session {
+pub(crate) fn session() -> Session {
     let mut s = Session::new();
     run(&mut s, "model.new", json!({"name": "Shop"}));
     let m = "#table(type table [K = text, G = text, Src = text, Dst = text, Set = text, Id = Int64.Type, \
@@ -54,7 +54,7 @@ fn page(s: &Session) -> String {
     s.report.as_ref().unwrap().pages[0].name.clone()
 }
 
-fn add(s: &mut Session, visual_type: &str, fields: Value, x: i64, y: i64) -> String {
+pub(crate) fn add(s: &mut Session, visual_type: &str, fields: Value, x: i64, y: i64) -> String {
     let p = page(s);
     run(
         s,
@@ -67,7 +67,7 @@ fn add(s: &mut Session, visual_type: &str, fields: Value, x: i64, y: i64) -> Str
 }
 
 /// The fourteen visuals, each with its fields: (name, kind, fields).
-fn visuals() -> Vec<(&'static str, Value)> {
+pub(crate) fn visuals() -> Vec<(&'static str, Value)> {
     vec![
         (
             "bicraftHistogram",

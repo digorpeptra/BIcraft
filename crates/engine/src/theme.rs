@@ -819,7 +819,7 @@ pub(crate) fn visual_format(v: &Visual, theme: Option<&Theme>) -> Value {
         ("display_units", &["secLabelDisplayUnits"]),
         ("precision", &["secLabelPrecision"]),
     ];
-    let objects: [(&str, &str, &[PropMap<'_>]); 10] = [
+    let objects: [(&str, &str, &[PropMap<'_>]); 11] = [
         (
             "title",
             "title",
@@ -850,6 +850,19 @@ pub(crate) fn visual_format(v: &Visual, theme: Option<&Theme>) -> Value {
                 ("show", &["show"]),
                 ("color", &["color"]),
                 ("radius", &["radius"]),
+                ("width", &["width"]),
+            ],
+        ),
+        (
+            "shadow",
+            "dropShadow",
+            &[
+                ("show", &["show"]),
+                ("color", &["color"]),
+                ("transparency", &["transparency"]),
+                ("angle", &["angle"]),
+                ("distance", &["shadowDistance"]),
+                ("blur", &["shadowBlur"]),
             ],
         ),
         (

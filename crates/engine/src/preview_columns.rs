@@ -1192,6 +1192,42 @@ pub(super) fn column(values: impl Iterator<Item = Out>) -> Cells {
     made.cells()
 }
 
+/// [`column`] of `n` rows whose values are those of `codes` different ones, `code` telling which each row has and
+/// `value` what it is: a text that rows share is made once.
+pub(super) fn coded(
+    n: usize,
+    codes: usize,
+    code: impl Fn(usize) -> u32,
+    value: impl Fn(u32) -> Out,
+) -> Cells {
+    let mut known = vec![u32::MAX; codes];
+    let (mut first, mut of) = (Vec::new(), Vec::with_capacity(n));
+    for i in 0..n {
+        let c = code(i);
+        let next = u32::try_from(first.len()).unwrap_or(u32::MAX);
+        let at = match known.get_mut(c as usize) {
+            Some(at) if *at != u32::MAX => *at,
+            Some(at) => {
+                *at = next;
+                first.push(c);
+                next
+            }
+            None => {
+                first.push(c);
+                next
+            }
+        };
+        of.push(at);
+    }
+    match column(first.iter().map(|c| value(*c))) {
+        Cells::Values(own, values) => {
+            let place = |at: &u32| own.get(*at as usize).copied().unwrap_or(u32::MAX);
+            Cells::Values(of.iter().map(place).collect(), values)
+        }
+        _ => column((0..n).map(|i| value(code(i)))),
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

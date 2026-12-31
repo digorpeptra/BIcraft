@@ -171,7 +171,7 @@ reads as doubles: `[row, column, "digits"]` each, `null` for the row of `data.to
   PBIT); `unsupported` = a measure or visual BIcraft cannot evaluate yet. `error` = the question
   failed; `pending` = not read yet, as is `data: null` on a visual with fields. Whatever draws the
   snapshot shows no value then, and says why from `data.cause` (absent where only `reason` tells):
-  `reading`, `paused`, `no_data`, `memory`, `time`, `cancelled`, `roles`, `field`, `source`,
+  `reading`, `paused`, `no_data`, `memory`, `memory_machine` (the limit follows the machine), `time`, `cancelled`, `roles`, `field`, `source`,
   `unsupported` or `fault`, worded by `ui.strings.cause_<code>` (`crates/engine/src/preview_no_values.rs`,
   `crates/render/src/without.rs`).
 - `data_state` (every visual): `{"state": "ok | no_rows | blank_values | partial_blank |
@@ -742,6 +742,10 @@ carries `bicraft_visual: {kind, options, text?, cards, rules?}`: `cards` in the 
 
 Any of BIcraft's visuals carries `earlier_look: true` when the report holds a version of it before 2.0.0.0, whose
 look the renderer then keeps (docs/formats/visual-look.md, "Reports saved with an earlier version").
+
+A visual of BIcraft's drawn in a visual identity carries `identity`: `{section: {key: value}}`, the settings of its own over the
+theme's, each checked; absent without one, and when the report holds a version of the visual that draws none. `report.identity` is
+`{current, kept: [name]}`, absent for a report without one ([formats/visual-identity.md](formats/visual-identity.md)).
 
 **BIcraft visuals and maps** (2026-11-24, docs/gaps.md G29; maps since 2026-12-23, G92). The page does
 not draw BIcraft's own visuals nor the maps (`map`, `filledMap`, `shapeMap`, `azureMap`)
@@ -1503,7 +1507,9 @@ display name or index), `back`, `slicer_toggle {page, visual, value, ctrl?}`, `s
 `slicer_set {values, inverted?}`, `slicer_clear`, `slicer_range {from?, to?}` (numbers, or ISO
 dates for a date column; `null` leaves a side open), `slicer_text {text}`, `slicer_relative
 {range: last|next|this, duration, period}`, `select {page, visual, point: [{c, v}] | null,
-ctrl?}`, `clear_selection {page}`, `clear_slicers {page}`, `apply_slicers {page}`, `button {page,
+ctrl?}`, `rows {page, visual, …, after?, bound?}` (a read: `after` is a list of the slicer and filter
+actions here, and the rows are as they would be once those were made; `bound` adds the visual's bound texts; the state does not
+change), `clear_selection {page}`, `clear_slicers {page}`, `apply_slicers {page}`, `button {page,
 visual}`, `bookmark {bookmark}` (name or display name), `focus {page, visual | null}`,
 `show_table {page, visual, on?, layout?: under|beside}`, `spotlight {page, visual | null}`, `sort {page, visual, field |
 null, direction?, then?: [{field, direction?}]}` (the reader's sort: `visual.set_sort`'s field syntax and defaults; `null`

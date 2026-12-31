@@ -188,6 +188,9 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         return prims;
     }
     pushCard(prims, k, w, h);
+    if (out) {
+        out.chart = [left, top, right - left, bottom - top];
+    }
     plotBack(prims, ln, left, right, top, bottom);
     if (ax.gridlines) {
         yGrid(prims, ln, yd, left, right, top, bottom);

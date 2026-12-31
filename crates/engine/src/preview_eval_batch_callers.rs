@@ -12,9 +12,11 @@ use bicraft_dax::ast::Expr;
 use bicraft_vertipaq::system::TextStorage;
 use bicraft_vertipaq::{CellValue, CodedColumn};
 
-use super::super::super::whole;
+use super::super::super::columns::{Cells, coded, column};
+use super::super::super::store::ColData;
+use super::super::super::{Out as Shown, whole};
 use super::super::{Agg, ColId, Combos, Engine, Env, FCtx, Fail, MeasureDef, Scope, TCol, Tab, TabId, V};
-use super::cols::{Column, Data, TASK, Wrong};
+use super::cols::{Column, Data, TASK, Wrong, some_value};
 use super::plan::{Planner, X};
 use super::{Asked, Out, Stop, on, refuse, run, told};
 
@@ -171,6 +173,64 @@ impl RowValues {
     }
 }
 
+/// The values of some items in `n` cells, held as the operators made them: a number takes nine bytes, and a text that
+/// is the same in every cell is held once.
+pub(in super::super) struct InCells {
+    columns: Vec<Column>,
+    n: usize,
+}
+
+impl InCells {
+    /// The value of the item `k` in the cell `i`.
+    pub(in super::super) fn at(&self, k: usize, i: usize) -> Option<Result<V, Fail>> {
+        let c = self.columns.get(k).filter(|_| i < self.n)?;
+        Some(match c.read(i) {
+            Ok(v) => Ok(v.into_owned()),
+            Err(e) => Err(Fail::clone(&e)),
+        })
+    }
+
+    /// The values of the item `k` as a visual's rows hold them, blank where there is an error.
+    pub(in super::super) fn cells(&self, k: usize) -> Option<Cells> {
+        let c = self.columns.get(k)?;
+        let value = |i: usize| c.read(i).map_or(Shown::Blank, |v| v.into_owned().out());
+        let (n, failed) = (self.n, c.err.is_some());
+        Some(match &c.data {
+            Data::Const(v) if !failed => coded(n, 1, |_| 0, |_| v.clone().out()),
+            Data::Coded(d, codes) if !failed && d.of_texts() => {
+                let code = |i: usize| codes.get(i).copied().unwrap_or(0);
+                coded(n, d.len(), code, |c| d.get(c).into_owned().out())
+            }
+            _ => column((0..n).map(value)),
+        })
+    }
+
+    /// Whether the item `k` has a value that is neither a text nor a blank.
+    pub(in super::super) fn has_others(&self, k: usize) -> bool {
+        let text = |v: &V| matches!(v, V::Blank | V::Text(_));
+        match self.columns.get(k) {
+            Some(c) if matches!(&c.data, Data::Coded(d, _) if d.of_texts()) => false,
+            Some(c) => (0..self.n).any(|i| !text(&c.get(i))),
+            None => false,
+        }
+    }
+
+    /// The first cell in which the item `k` has an error.
+    pub(in super::super) fn first_error(&self, k: usize) -> Option<usize> {
+        let of = self.columns.get(k)?.err.as_ref()?;
+        (0..self.n).find(|i| of.get(*i).is_some())
+    }
+
+    /// Whether one of the items has a value, in each cell; `None`: in all of them.
+    pub(in super::super) fn shown(&self) -> Option<Vec<bool>> {
+        let columns: Vec<&Column> = self.columns.iter().collect();
+        match some_value(&columns, self.n)?.data {
+            Data::Flags(shown) => Some(Arc::unwrap_or_clone(shown)),
+            _ => None,
+        }
+    }
+}
+
 impl Engine<'_, '_> {
     /// `f`, where questions are evaluated by blocks; what is noted of types is noted again by whoever comes next.
     fn planned_alone<R>(&mut self, f: impl FnOnce(&mut Self) -> Out<R>) -> Option<Result<R, Fail>> {
@@ -234,6 +294,45 @@ impl Engine<'_, '_> {
         })
     }
 
+    /// The column of `e` in every row of the table `t`, nothing filtering, each of its values made once: `values` says how
+    /// the different ones, in the order the rows meet them, are stored. `None`: it is made of the values of the rows,
+    /// which say the errors too.
+    pub(in super::super) fn column_by_plan(
+        &mut self,
+        t: TabId,
+        e: &Expr,
+        values: impl FnOnce(Vec<CellValue>) -> Vec<CellValue>,
+    ) -> Option<Result<ColData, Fail>> {
+        let mut coded = None;
+        let made = self.planned_alone(|eng| {
+            let n = eng.rows(t)?;
+            eng.columns(
+                |p| Ok(vec![p.in_rows_of(t, e)?]),
+                |run, top, xs| {
+                    if let [(own, x)] = xs.as_slice() {
+                        coded = run.numbered_rows(t, *own, x, top)?;
+                        if coded.is_none() {
+                            let made = run.in_rows_of(t, (n, None), *own, x, top)?;
+                            coded = super::numbered(&made, n, &run.known().keys);
+                        }
+                    }
+                    Ok(Vec::new())
+                },
+            )
+        })?;
+        if let Err(f) = made {
+            return Some(Err(f));
+        }
+        let (dict, codes) = coded?;
+        if let Some(texts) = super::texts_in_order(&dict, &codes) {
+            return Some(Ok(ColData::of_codes(Arc::unwrap_or_clone(codes), texts)));
+        }
+        Some(
+            super::met(&dict, &codes)
+                .and_then(|(met, place)| ColData::from_met(values(met), codes, &place).map_err(Fail::Miss)),
+        )
+    }
+
     /// The values of `items` in the cells `combos` of the columns `groups`, under `base`.
     pub(in super::super) fn cells_by_plan(
         &mut self,
@@ -242,15 +341,71 @@ impl Engine<'_, '_> {
         groups: &[ColId],
         combos: &Combos,
     ) -> Option<Result<Vec<Values>, Fail>> {
+        let made = self.held_by_plan(items, base, groups, combos)?;
+        Some(made.map(|made| made.columns.iter().map(|c| values(c, made.n)).collect()))
+    }
+
+    /// [`Engine::cells_by_plan`], the values held as they were made.
+    pub(in super::super) fn held_by_plan(
+        &mut self,
+        items: &[Item],
+        base: &FCtx,
+        groups: &[ColId],
+        combos: &Combos,
+    ) -> Option<Result<InCells, Fail>> {
         self.planned_alone(|eng| {
-            let made = eng.columns(
+            let columns = eng.columns(
                 |p| items.iter().map(|i| Ok((0, p.item(i)?))).collect(),
                 |run, top, xs| {
                     let xs: Vec<&X> = xs.iter().map(|(_, x)| x).collect();
                     run.in_cells(&xs, base.child(), groups, combos, top)
                 },
             )?;
-            Ok(made.iter().map(|c| values(c, combos.len())).collect())
+            Ok(InCells {
+                columns,
+                n: combos.len(),
+            })
+        })
+    }
+
+    /// [`Engine::held_by_plan`] in the cells of each of `levels`, the finest first, up to one after the first that is not answered.
+    /// Each is given the work and the time that one visual is.
+    pub(in super::super) fn levels_by_plan(
+        &mut self,
+        items: &[Item],
+        base: &FCtx,
+        levels: &[(Vec<ColId>, Combos)],
+    ) -> Option<Result<Vec<InCells>, Fail>> {
+        self.planned_alone(|eng| {
+            let mut out: Vec<InCells> = Vec::with_capacity(levels.len());
+            let (mut work, mut start) = (eng.work, eng.start);
+            eng.columns(
+                |p| items.iter().map(|i| Ok((0, p.item(i)?))).collect(),
+                |run, top, xs| {
+                    let xs: Vec<&X> = xs.iter().map(|(_, x)| x).collect();
+                    run.in_levels(&xs, base, levels, top, |eng, i, made| {
+                        let n = levels.get(i).map_or(0, |(_, cells)| cells.len());
+                        let made = match made {
+                            Err(e) if i == 0 => return Err(e),
+                            // (it is asked by itself, and told why)
+                            Err(_) => return Ok(false),
+                            Ok(made) => made,
+                        };
+                        out.push(InCells { columns: made, n });
+                        if i == 0 {
+                            (work, start) = (eng.work, eng.start);
+                        } else {
+                            // (the time the levels took is none of the first's)
+                            start = start.checked_add(eng.start.elapsed()).unwrap_or(start);
+                        }
+                        (eng.work, eng.start) = (0, std::time::Instant::now());
+                        Ok(true)
+                    })?;
+                    Ok(Vec::new())
+                },
+            )?;
+            (eng.work, eng.start) = (work, start);
+            Ok(out)
         })
     }
 
@@ -442,6 +597,7 @@ impl Engine<'_, '_> {
         for (slot, bound) in tables {
             run.define(slot, bound, false, &top)?;
         }
+        run.under_relationships(s.fc);
         let at = run.under_filters(s.fc);
         compute(&mut run, &at, xs)
     }

@@ -8,6 +8,7 @@
 
 use std::cell::RefCell;
 
+use super::super::super::super::store::ColData;
 use super::super::super::mem::Charge;
 use super::*;
 
@@ -35,6 +36,12 @@ pub(super) struct Side {
 
 /// Some of the groups: those whose values are among these codes of each column.
 pub(super) type Region = Vec<Side>;
+
+/// A column of the model, and the code each row of an answer has in it.
+type Coded = (Arc<ColData>, Codes);
+
+/// The columns of a grouping, each by its place in a table made of it, and the filters its combinations are listed under.
+type ListedAs = (Vec<(usize, ColId)>, FCtx);
 
 /// What a part makes.
 enum Made {
@@ -250,10 +257,123 @@ impl Run<'_, '_, '_> {
             }
             Some(Ok(all)) => Tables::one(all),
         };
-        Ok(match first.into_inner() {
+        let made = match first.into_inner() {
             Some((rel, _)) => Tables::one(rel),
             None => parts,
-        })
+        };
+        let made = Tables::one(self.in_the_order_of_the_whole(t, made.rel, f)?);
+        match t {
+            // (the first rows come by their keys, those that tie as the whole has them)
+            T::Top(k, _, own, keys) if made.rel.n > 0 => self.topped(made, *own, (k, None), keys, f),
+            _ => Ok(made),
+        }
+    }
+
+    /// `rel`, the rows of `t` made by parts, in the order that they have made together, which is that of the parts neither where a blank is
+    /// among the values nor under a filter: the combinations of each table by their first row, its blank member last. Of a short
+    /// answer alone ([`IN_ORDER`]): DAX promises none without `ORDER BY`. As they are where `rel` has not the columns of the grouping.
+    fn in_the_order_of_the_whole(&mut self, t: &T, rel: Rel, f: &Rc<Frame>) -> Out<Rel> {
+        if rel.n < 2 || rel.n > IN_ORDER.get() {
+            return Ok(rel);
+        }
+        let Some((cols, fc)) = self.listed_as(t, f, 0)? else {
+            return Ok(rel);
+        };
+        let mut tables: Vec<(TabId, Vec<Coded>)> = Vec::new();
+        for (at, c) in cols {
+            let codes = match rel.cols.get(at).map(|x| (&x.data, &x.err)) {
+                Some((Data::Coded(Dict::Model(of, ..), codes), None)) if *of == c => Arc::clone(codes),
+                _ => return Ok(rel),
+            };
+            let (home, one) = (self.eng.col_table(c)?, (self.eng.col(c)?, codes));
+            match tables.iter_mut().find(|(t, _)| *t == home) {
+                Some((_, all)) => all.push(one),
+                None => tables.push((home, vec![one])),
+            }
+        }
+        let mut places: Vec<Vec<u32>> = vec![Vec::with_capacity(tables.len()); rel.n];
+        for (home, cols) in &tables {
+            let firsts = self.first_rows_of(*home, cols, rel.n, &fc)?;
+            for (own, first) in places.iter_mut().zip(firsts) {
+                own.push(first);
+            }
+        }
+        let mut order: Vec<u32> = (0..rel.n).map(row_number).collect();
+        order.sort_by(|a, b| places.get(*a as usize).cmp(&places.get(*b as usize)));
+        self.rel_at(&rel, &Some(Arc::new(order)))
+    }
+
+    /// The first row of `t` seen under `fc` that has the values each of `n` rows has in `cols`; past them all where none has.
+    fn first_rows_of(&mut self, t: TabId, cols: &[Coded], n: usize, fc: &FCtx) -> Out<Vec<u32>> {
+        let codes_of = |i: usize| -> Vec<u32> {
+            let of = |(_, codes): &(_, Codes)| codes.get(i).copied().unwrap_or(0);
+            cols.iter().map(of).collect()
+        };
+        let mut left: HashMap<Vec<u32>, u32> = (0..n).map(|i| (codes_of(i), u32::MAX)).collect();
+        let own = self.eng.narrowed_to(fc, t, Narrowed::Own);
+        let seen = self.eng.mask(own.as_ref().unwrap_or(fc), t)?;
+        let rows = self.eng.rows(t)?;
+        self.eng.tick_scan(rows)?;
+        let (mut to_find, mut codes) = (left.len(), Vec::with_capacity(cols.len()));
+        for row in 0..rows {
+            if to_find == 0 {
+                break;
+            }
+            if !seen.as_ref().is_none_or(|s| s.get(row) == Some(&true)) {
+                continue;
+            }
+            codes.clear();
+            codes.extend(cols.iter().map(|(d, _)| d.codes.get(row).unwrap_or(0)));
+            if let Some(first) = left.get_mut(&codes).filter(|first| **first == u32::MAX) {
+                *first = row_number(row);
+                to_find = to_find.saturating_sub(1);
+            }
+        }
+        let first = |i: usize| left.get(&codes_of(i)).copied().unwrap_or(u32::MAX);
+        Ok((0..n).map(first).collect())
+    }
+
+    /// The columns of the grouping that `t` is made of, in its order, each by its place among those of `t`, and the filters under which its
+    /// combinations are listed; `None`: one is not among them, or it is no grouping by columns of tables put together.
+    fn listed_as(&mut self, t: &T, f: &Rc<Frame>, depth: usize) -> Out<Option<ListedAs>> {
+        let Some(d) = depth.checked_add(1).filter(|d| *d < 64) else {
+            return Ok(None);
+        };
+        match t {
+            T::Top(_, src, ..) | T::Filter(src, ..) | T::Select(src, _, true, _) => self.listed_as(src, f, d),
+            T::Select(src, own, false, xs) => {
+                let Some((cols, fc)) = self.listed_as(src, f, d)? else {
+                    return Ok(None);
+                };
+                let now = |(at, c): (usize, ColId)| {
+                    let same = |x: &X| matches!(x, X::Row(r, i) if r == own && *i == at);
+                    Some((xs.iter().position(same)?, c))
+                };
+                let cols: Option<Vec<_>> = cols.into_iter().map(now).collect();
+                Ok(cols.map(|cols| (cols, fc)))
+            }
+            T::Calc(c, src) => {
+                let (inner, _) = self.calculated(c, f)?;
+                self.listed_as(src, &inner, d)
+            }
+            T::Let(bs, src) => {
+                self.bind(bs, f)?;
+                self.listed_as(src, f, d)
+            }
+            T::Slot(s) => match self.slots.get(*s).cloned().flatten() {
+                Some(Held::Later(at, t, there)) => self.as_defined(&there, |r| r.listed_as(&t, &at, d)),
+                _ => Ok(None),
+            },
+            T::Cells(c) if c.alone() => {
+                let around = self.settled(f, 0)?;
+                let base = self.cells_filters(&c.filters, &[], &around, f)?;
+                Ok(base
+                    .ok()
+                    .map(|fc| (c.groups.iter().copied().enumerate().collect(), fc)))
+            }
+            T::Values(c, _) => Ok(Some((vec![(0, *c)], self.settled(f, 0)?))),
+            _ => Ok(None),
+        }
     }
 
     /// `x`, a count of the rows of `t` or an aggregation of a value of each, by ranges of its groups where they do not fit together.
@@ -488,7 +608,7 @@ impl Run<'_, '_, '_> {
     }
 
     /// The rows of the largest table.
-    fn most_rows(&mut self) -> usize {
+    pub(super) fn most_rows(&mut self) -> usize {
         let rows = (0..self.eng.tabs.len()).filter_map(|t| self.eng.rows(t).ok());
         rows.max().unwrap_or(0)
     }
@@ -553,9 +673,12 @@ impl Run<'_, '_, '_> {
                 let t = self.range_of(src, region, f)?;
                 // (a variable of its own, for the conditions to be judged as those on any table)
                 let slot = self.slots.len();
-                self.slots.push(Some(Held::Tables(Rc::clone(f), t)));
+                self.slots.push(None);
+                self.since.push((0, 0));
+                self.hold(slot, Held::Tables(Rc::clone(f), t));
                 let made = self.filtered(&T::Slot(slot), *own, tests, f);
                 self.slots.truncate(slot);
+                self.since.truncate(slot);
                 made
             }
             T::Calc(c, src) => {

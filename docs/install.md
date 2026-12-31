@@ -15,7 +15,7 @@ What each release brought is in the [changelog](../CHANGELOG.md).
 Both run from the extracted folder. `install.ps1` copies the two programs to
 `%LOCALAPPDATA%\bicraft\bin`; `install.sh` copies `bin/` and `share/` under `~/.local` (or a
 prefix you give), so the app gets its menu entry and file types. Neither changes `PATH`, the
-registry, default applications or client configurations. BIcraft's seventeen Power BI visuals come
+registry, default applications or client configurations. BIcraft's nineteen Power BI visuals come
 as `.pbiviz` files in each archive.
 
 **Portable mode** (a USB stick, a shared folder): put an empty file named `portable` next to

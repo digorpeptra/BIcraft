@@ -2347,7 +2347,10 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
                     bands.shown(),
                     bands.step,
                     ccolor,
-                    &|i| l + bands.mid(i),
+                    &|i| {
+                        let name = cd.cats.get(i).map_or("", String::as_str);
+                        cl.apart(ctx, i, name, l + bands.mid(i), b.w)
+                    },
                     bb,
                 );
             }
@@ -3906,7 +3909,10 @@ fn lines_in(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o: Lin
                 shown,
                 band,
                 f.x.color.unwrap_or(ctx.muted),
-                &xi,
+                &|i| {
+                    let name = cd.cats.get(i).map_or("", String::as_str);
+                    cl.apart(ctx, i, name, xi(i), b.w)
+                },
                 bb,
             );
         }
@@ -4335,20 +4341,26 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
         }
         None => (0, steps.len(), None),
     };
+    // the steps' own colours, else the theme's
+    let own = |k: &str| Rgb::from_value(crate::data::get(crate::data::get(&f.raw, "waterfall"), k));
+    let up = own("increase_color").unwrap_or_else(|| ctx.good());
+    let down = own("decrease_color").unwrap_or_else(|| ctx.bad(BAD));
+    let whole = own("total_color").unwrap_or_else(|| ctx.color(0));
+    let rest = own("other_color").unwrap_or(WATERFALL_OTHER);
     // Desktop's waterfall legend: increase, decrease, total
     let legend = (f.legend_show != Some(false)).then(|| {
         let mut items = vec![
-            (ctx.t("increase", "Increase"), ctx.good()),
-            (ctx.t("decrease", "Decrease"), ctx.bad(BAD)),
-            (ctx.t("total", "Total"), ctx.color(0)),
+            (ctx.t("increase", "Increase"), up),
+            (ctx.t("decrease", "Decrease"), down),
+            (ctx.t("total", "Total"), whole),
         ];
         // a breakdown's legend also lists Other, with or without an Other step
         if broken {
-            items.push((ctx.t("other", "Other"), WATERFALL_OTHER));
+            items.push((ctx.t("other", "Other"), rest));
         }
         items
     });
-    let four = [ctx.good(), ctx.bad(BAD), ctx.color(0), WATERFALL_OTHER];
+    let four = [up, down, whole, rest];
     tell_apart(four, Kind::Fill);
     if let Some(items) = &legend
         && side_legend(cv, ctx, f, items, "", b, false, |cv, b, f| {
@@ -4523,10 +4535,10 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
         let (ya, yb) = (clip(y(*a)), clip(y(*e)));
         let total = *kind == WaterfallStep::Total;
         let c = match kind {
-            WaterfallStep::Total | WaterfallStep::Column => ctx.color(0),
-            WaterfallStep::Other => WATERFALL_OTHER,
-            WaterfallStep::Change if *x >= 0.0 => ctx.good(),
-            WaterfallStep::Change => ctx.bad(BAD),
+            WaterfallStep::Total | WaterfallStep::Column => whole,
+            WaterfallStep::Other => rest,
+            WaterfallStep::Change if *x >= 0.0 => up,
+            WaterfallStep::Change => down,
         };
         let x0 = l + bands.x(i);
         let (top, hh) = (ya.min(yb), (ya - yb).abs().max(0.5));
@@ -4644,7 +4656,10 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
             );
         } else {
             // each category's label centred under its steps
-            let mid = |g: usize| groups.get(g).map_or(0.0, |g| l + centre(&bands, g));
+            let mid = |g: usize| {
+                let x = groups.get(g).map_or(0.0, |g| l + centre(&bands, g));
+                cl.apart(ctx, g, names.get(g).map_or("", String::as_str), x, b.w)
+            };
             axes::draw_cat_labels(
                 cv,
                 ctx,
@@ -4853,7 +4868,8 @@ pub fn scatter_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
             cv.line(l, yf(*t), r, yf(*t), gc, gw, gd);
         }
         if let Some(s) = tly.get(k) {
-            tx(cv, ctx, l - ypx * 0.4, yf(*t), s, ypx, ctx.muted, Anchor::End);
+            let c = f.y.color.unwrap_or(ctx.muted);
+            tx(cv, ctx, l - ypx * 0.4, yf(*t), s, ypx, c, Anchor::End);
         }
     }
     let widest = tkx
@@ -4881,7 +4897,7 @@ pub fn scatter_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
                 bb + xpx * 0.85,
                 &fx(*t),
                 xpx,
-                ctx.muted,
+                f.x.color.unwrap_or(ctx.muted),
                 Anchor::Middle,
             );
         }

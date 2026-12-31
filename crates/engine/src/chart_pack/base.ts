@@ -12,17 +12,18 @@ import VisualUpdateOptions = powerbi.extensibility.visual.VisualUpdateOptions;
 import { Hit, Out, Prim, paneText, said, textOpts, turn, turnedInput } from "./kit";
 import { contrastOf, contrastPrim } from "./runtime/contrast";
 import { MAX_ROWS, unreadOf } from "./runtime/cuts";
-import { boundRoles, objectValue, rowFormat } from "./runtime/data";
+import { boundRoles, flagOf, objectValue, rowFormat } from "./runtime/data";
 import { turnRoot } from "./runtime/direction";
 import { formatValue } from "./runtime/format";
 import { Interactions, Target } from "./runtime/interactions";
 import { clear, landingText, showLanding, showMessage } from "./runtime/landing";
+import { Framed, autoTitle } from "./runtime/frame";
 import { LegendScroll } from "./runtime/legend";
-import { decorate, freshData, hostTheme, lookSvg, motionAllowed } from "./runtime/paint";
+import { HostTheme, decorate, freshData, hostTheme, lookSvg, motionAllowed } from "./runtime/paint";
 import { Card, Slice, alignment, card, color, dropdown, group, model, number, textInput, toggle, withLook } from "./runtime/formatting";
 import { PLACES } from "./runtime/side_legend";
 import { langOf, word } from "./runtime/strings";
-import { Look, lookFlat } from "./runtime/style";
+import { Look, gridOf, lookFlat } from "./runtime/style";
 import { TextShown, textOf, withText } from "./runtime/textsettings";
 import { TooltipItem, tooltipText } from "./runtime/tooltips";
 import { Unchanged } from "./runtime/unchanged";
@@ -216,10 +217,10 @@ export function styleOptions(dv: any): { [k: string]: any } {
  */
 export function lineOptions(dv: any): { [k: string]: any } {
     return {
-        gridShow: objectValue(dv, "valueAxis", "gridlineShow", true),
+        gridShow: flagOf(dv, "valueAxis", "gridlineShow"),
         gridColor: objectValue(dv, "valueAxis", "gridlineColor", ""),
         gridWidth: objectValue(dv, "valueAxis", "gridlineThickness", NaN),
-        gridStyle: objectValue(dv, "valueAxis", "gridlineStyle", "solid"),
+        gridStyle: objectValue(dv, "valueAxis", "gridlineStyle", ""),
         axisColor: objectValue(dv, "valueAxis", "axisColor", ""),
         plotColor: objectValue(dv, "plotArea", "color", ""),
         plotTransparency: objectValue(dv, "plotArea", "transparency", NaN),
@@ -261,7 +262,10 @@ export abstract class PackVisual {
     protected dataView: any = null;
     private readonly unchanged = new Unchanged();
     protected w = 0;
-    private h = 0;
+    protected h = 0;
+    private readonly frame: Framed;
+    /** The whole visual, its frame included. */
+    private full = { w: 0, h: 0 };
     /** The next drawing plays the entry animation (new data). */
     private fresh = true;
 
@@ -271,6 +275,7 @@ export abstract class PackVisual {
         this.root = document.createElement("div");
         this.root.className = "bicraft-pack " + cls;
         options.element.appendChild(this.root);
+        this.frame = new Framed(options.element, this.root);
         this.interactions = new Interactions(this.host, this.root);
         this.legend = new LegendScroll(this.root, this.locale, () => this.draw());
     }
@@ -309,6 +314,7 @@ export abstract class PackVisual {
         this.dataView = options.dataViews ? options.dataViews[0] : null;
         this.w = options.viewport ? options.viewport.width : 0;
         this.h = options.viewport ? options.viewport.height : 0;
+        this.full = { w: this.w, h: this.h };
         this.fresh = freshData(options);
         this.changed();
         this.draw();
@@ -317,7 +323,13 @@ export abstract class PackVisual {
     /** The look the visual draws with (its Style options and the report theme). */
     protected look(): Look {
         const input = this.input(this.dataView);
-        return lookFlat(Object.assign({}, input && input.options, styleOptions(this.dataView)), hostTheme(this.host));
+        return lookFlat(Object.assign({}, input && input.options, styleOptions(this.dataView)), this.theme());
+    }
+
+    /** The report's theme, and the identity the visual is drawn in. */
+    private theme(): HostTheme {
+        const dv = this.dataView;
+        return hostTheme(this.host, dv && dv.metadata ? dv.metadata.objects : undefined);
     }
 
     /** The palette option as set (`theme` or `bicraft`). */
@@ -380,11 +392,11 @@ export abstract class PackVisual {
         const L = (text: string) => word(this.locale, text);
         const dv = this.dataView;
         const k = this.look();
-        const style = String(objectValue(dv, "valueAxis", "gridlineStyle", "solid"));
+        const style = String(objectValue(dv, "valueAxis", "gridlineStyle", gridOf(k).style));
         return [
-            toggle("valueAxis", "gridlineShow", L("Gridlines"), objectValue(dv, "valueAxis", "gridlineShow", true)),
+            toggle("valueAxis", "gridlineShow", L("Gridlines"), objectValue(dv, "valueAxis", "gridlineShow", gridOf(k).show)),
             color("valueAxis", "gridlineColor", L("Gridline color"), objectValue(dv, "valueAxis", "gridlineColor", k.grid)),
-            number("valueAxis", "gridlineThickness", L("Gridline width"), objectValue(dv, "valueAxis", "gridlineThickness", 1), 0.5, 10),
+            number("valueAxis", "gridlineThickness", L("Gridline width"), objectValue(dv, "valueAxis", "gridlineThickness", gridOf(k).width), 0.5, 10),
             dropdown("valueAxis", "gridlineStyle", L("Gridline style"), style, lineStyleItems(this.locale)),
             color("valueAxis", "axisColor", L("Axis line color"), objectValue(dv, "valueAxis", "axisColor", k.axis)),
         ];
@@ -436,6 +448,7 @@ export abstract class PackVisual {
         this.root.style.setProperty("--bicraft-fg", contrast ? contrast.foreground : "");
         this.root.style.setProperty("--bicraft-focus", contrast ? contrast.selected : "");
         clear(this.root);
+        this.frame.none();
         const rtl = turnedInput({ options: styleOptions(this.dataView), locale: this.locale });
         turnRoot(this.root, rtl);
         const bound = boundRoles(this.dataView);
@@ -453,7 +466,11 @@ export abstract class PackVisual {
         input.lang = langOf(this.locale);
         input.locale = this.locale;
         input.options = Object.assign({}, input.options, styleOptions(this.dataView));
-        input.theme = hostTheme(this.host);
+        input.theme = this.theme();
+        const box = this.frame.fit(lookFlat(input.options, input.theme), autoTitle(this.dataView, this.locale), this.full.w, this.full.h, rtl);
+        this.w = box.w;
+        this.h = box.h;
+        input.theme.area = box.area;
         input.text = this.text();
         input.legendFirst = this.legend.first;
         // another visual's selection highlighting this one: the measure's highlighted parts
@@ -465,7 +482,7 @@ export abstract class PackVisual {
         }
         // a data view cut by Power BI, and what the layout leaves out, are said under the drawing
         input.unread = unreadOf(this.dataView);
-        const out = this.turn(input, said(input, this.h, this.maxRows(), (h) => this.layout(input, this.w, h)));
+        const out = this.turn(input, said(input, this.w, this.h, this.maxRows(), (i, w, h) => this.layout(i, w, h)));
         const svg = document.createElementNS(SVG, "svg");
         svg.setAttribute("width", String(this.w));
         svg.setAttribute("height", String(this.h));
@@ -505,12 +522,19 @@ export abstract class PackVisual {
             const el = hit.prim < drawn.length ? drawn[hit.prim] : null;
             const pt = el ? this.point(hit) : null;
             if (el && pt) {
-                targets.push({ row: targets.length, el, fade: hit.fade === true });
+                const row = ids.length;
+                // (a mark of several primitives: they fade and are chosen together)
+                for (const n of [hit.prim].concat(hit.more || [])) {
+                    const part = drawn[n];
+                    if (part) {
+                        targets.push({ row, el: part, fade: hit.fade === true });
+                    }
+                }
                 ids.push(pt.id);
                 tips.push(pt.tip);
             }
         }
-        svg.setAttribute("aria-label", this.interactions.summary(this.title(), targets.length));
+        svg.setAttribute("aria-label", this.interactions.summary(this.title(), ids.length));
         this.root.appendChild(svg);
         this.interactions.wire({
             container: svg,

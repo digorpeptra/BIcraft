@@ -723,8 +723,8 @@ enum Asked {
 /// The name of the `i`-th measure added for a visual.
 const ADDED: &[&str] = &["Own A", "Own B"];
 
-/// How a visual reads the source: `Settings::joined`, `sent` and `rows_only`.
-type Path = (bool, bool, bool);
+/// How a visual reads the source: `Settings::joined`, `sent`, `rows_only` and `counted`.
+type Path = (bool, bool, bool, bool);
 
 impl Asked {
     fn what(&self) -> String {
@@ -861,6 +861,7 @@ impl Asked {
             p.dq.direct_query.joined,
             p.dq.direct_query.sent,
             p.dq.direct_query.rows_only,
+            p.dq.direct_query.counted,
         ) = path;
         fresh(&mut p.dq);
         fresh(&mut p.imported);
@@ -906,9 +907,34 @@ impl Asked {
                     }
                 }
                 // (the total may need more rows than the visual's own)
-                if b["totals_reason"].as_str().is_some_and(limit) {
+                let (table, matrix) = (&b["totals_reason"], &b["subtotals_reason"]);
+                if [table, matrix].iter().any(|r| r.as_str().is_some_and(limit)) {
                     for o in [&mut a, &mut b].into_iter().filter_map(Value::as_object_mut) {
-                        o.retain(|k, _| !k.starts_with("totals"));
+                        without_totals_cut(o);
+                        o.retain(|k, _| !k.starts_with("totals") && !k.starts_with("subtotals"));
+                        for c in o
+                            .get_mut("columns")
+                            .and_then(Value::as_array_mut)
+                            .into_iter()
+                            .flatten()
+                        {
+                            c.as_object_mut().map(|c| c.remove("total_missing"));
+                        }
+                    }
+                }
+                // (rows kept apart, as those imported are, do not tell the values that add up to a total refused, which the
+                // source's do: `untotalled::mark`)
+                if a["totals_reason"].is_string() && a["totals_reason"] == b["totals_reason"] {
+                    // (nor, then, is the total said to be missing)
+                    for o in [&mut a, &mut b].into_iter().filter_map(Value::as_object_mut) {
+                        without_totals_cut(o);
+                    }
+                    for i in 0..b["columns"].as_array().map_or(0, Vec::len) {
+                        if b["columns"][i]["total_missing"].is_null()
+                            && let Some(c) = a["columns"][i].as_object_mut()
+                        {
+                            c.remove("total_missing");
+                        }
                     }
                 }
                 (a, b)
@@ -953,6 +979,19 @@ impl Asked {
     }
 }
 
+/// Leaves out of the answer `o` the words that its totals are missing (`cut_short`), and no others.
+fn without_totals_cut(o: &mut serde_json::Map<String, Value>) {
+    if let Some(cut) = o.get_mut("cut_short").and_then(Value::as_array_mut) {
+        cut.retain(|c| c["what"] != "totals");
+    }
+    if o.get("cut_short")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+    {
+        o.remove("cut_short");
+    }
+}
+
 /// `v` with its texts in one case: which spelling of a value is shown is the first one the source
 /// sends, and a source sends its rows in any order.
 fn spelt(v: &Value) -> Value {
@@ -972,6 +1011,7 @@ struct Seen {
     /// Answered over the imported rows, past a limit over the source's.
     short: usize,
     grouped: usize,
+    counted: usize,
     rows: usize,
     because: std::collections::BTreeMap<String, usize>,
     errors: std::collections::BTreeMap<String, usize>,
@@ -982,6 +1022,9 @@ impl Seen {
         let tables = note["tables"].as_array();
         if tables.is_none_or(Vec::is_empty) {
             return;
+        }
+        if tables.into_iter().flatten().any(|t| t["path"] == "counted") {
+            self.counted += 1;
         }
         if tables.into_iter().flatten().any(|t| t["path"] == "aggregate") {
             self.grouped += 1;
@@ -1183,6 +1226,16 @@ fn grouped(r: &mut Draw) -> Asked {
 
 /// Models of `next`'s questions, over each server.
 fn compared(servers: &[Server], start: u64, cases: u64, plain: bool, next: &dyn Fn(&mut Draw, u64) -> Asked) {
+    compared_by(servers, (start, cases), (plain, false), next);
+}
+
+/// [`compared`], the rows grouped and counted however few they are (`counted`).
+fn compared_by(
+    servers: &[Server],
+    (start, cases): (u64, u64),
+    (plain, counted): (bool, bool),
+    next: &dyn Fn(&mut Draw, u64) -> Asked,
+) {
     let cases = var("BICRAFT_FUZZ_CASES", cases);
     let start = var("BICRAFT_FUZZ_SEED", start);
     let most = var("BICRAFT_FUZZ_FAILURES", 3) as usize;
@@ -1222,7 +1275,7 @@ fn compared(servers: &[Server], start: u64, cases: u64, plain: bool, next: &dyn 
             for k in 0..PER_MODEL {
                 let q = next(&mut r, k).respelt(constants);
                 let secured = !d.roles.is_empty() && k % 3 != 0;
-                let path = (k % 2 == 1, k % 4 > 1, k % 6 == 5);
+                let path = (k % 2 == 1, k % 4 > 1, k % 6 == 5, counted);
                 p.view(&d, secured);
                 if q.differs(&mut p, path, size, &mut seen).is_some() {
                     failures.push(format!(
@@ -1276,20 +1329,376 @@ fn groups_of_a_source_answer_as_its_rows_imported() {
     compared(&servers(), 0x0285_9001, 96, true, &|r, _| grouped(r));
 }
 
+/// A visual of [`grouped`] with measures that see how many rows there are, their combinations, filters of another table or
+/// another fact.
+fn of_rows(r: &mut Draw) -> Asked {
+    const OWN: &[&str] = &[
+        "MEDIAN({n})",
+        "MEDIAN({n}) + [Units]",
+        "PERCENTILE.INC({n}, 0.9)",
+        "PERCENTILE.EXC({n}, 0.4)",
+        "STDEV.P({n})",
+        "VAR.S({n})",
+        // (a product past the doubles is 0 or no number by the order of the rows)
+        "PRODUCTX(Sales, SIGN(Sales[Qty]) * 2)",
+        "MEDIANX(Sales, Sales[Qty] * 2)",
+        "MEDIANX(FILTER(Sales, Sales[Qty] > 1), Sales[Amount])",
+        "PERCENTILEX.INC(Sales, Sales[Weight] - Sales[Qty], 0.25)",
+        "STDEVX.P(Sales, Sales[Qty] * RELATED(Prod[Price]))",
+        "SUMX(Sales, LEN(Sales[Tag]) * Sales[Qty])",
+        "SUMX(FILTER(Sales, Sales[Tag] = \"ab\"), Sales[Qty] * LEN(Sales[Tag]))",
+        "AVERAGEX(SUMMARIZE(Sales, {g}), [Units])",
+        "MAXX(SUMMARIZE(Sales, {g}, {h}), [Amt])",
+        "COUNTROWS(SUMMARIZE(Sales, {g}, {h}))",
+        "COUNTROWS(SUMMARIZE(FILTER(Sales, Sales[Qty] > 1), {g}))",
+        "SUMX(ADDCOLUMNS(SUMMARIZE(Sales, {g}), \"u\", [Units]), [u] * [u])",
+        "CALCULATE([Units], TREATAS(VALUES(Prod[Name]), Sales[Tag]))",
+        "CALCULATE([Units], TREATAS({2021}, Cal[Year]))",
+        "CALCULATE([Held], TREATAS(VALUES(Sales[Prod]), Prod[Id]))",
+        "CALCULATE([Amt], FILTER(Sales, Sales[Qty] > 1))",
+        "CALCULATE([Held], FILTER(Sales, Sales[Qty] > 1))",
+        "CALCULATE(COUNTROWS(VALUES({g})), Sales)",
+        "COUNTROWS(FILTER(ALL(Sales), Sales[Qty] > 1))",
+        "CALCULATE(DISTINCTCOUNT(Sales[Tag]), USERELATIONSHIP(Sales[Ship], Cal[Date])) - [Buyers]",
+        "CALCULATE(MEDIAN({n}), USERELATIONSHIP(Sales[Ship], Cal[Date]))",
+        "[Units] - [Held]",
+        "DIVIDE([Held], [Lines])",
+        "LASTNONBLANKVALUE(Cal[Date], [Units])",
+        "DISTINCTCOUNTNOBLANK(Sales[Prod])",
+        "SUMX(VALUES(Sales), Sales[Qty])",
+        "SUMX(Sales, [Units])",
+        "VAR t = FILTER(Sales, Sales[Qty] > 1) RETURN COUNTROWS(t) + SUMX(t, Sales[Qty] * Sales[Qty])",
+        "SUMX(VALUES(Prod[Name]), MEDIAN({n}))",
+        "COUNTROWS(TOPN(3, Sales, Sales[Qty]))",
+    ];
+    let (v, own) = match grouped(r) {
+        Asked::Measured(v, own) => (v, own),
+        Asked::Visual(mut v) => {
+            let field = json!({"role": "Values", "field": format!("[{}]", ADDED[0])});
+            v.add["fields"].as_array_mut().unwrap().push(field);
+            v.what = format!("{} with [{}]", v.what, ADDED[0]);
+            (v, vec![Part::leaf(Kind::Number, "0")])
+        }
+        other => return other,
+    };
+    let own = own
+        .into_iter()
+        .map(|p| {
+            if r.chance(15) {
+                return p;
+            }
+            let (g, h): (&str, &str) = (*r.pick::<&str>(GROUPS), *r.pick::<&str>(GROUPS));
+            // (`SUMMARIZE` takes no column of a table related one to one)
+            let [g, h] = [g, h].map(|x| if x.starts_with("Info") { "Cal[Year]" } else { x });
+            let h = if g == h { "Sales[Paid]" } else { h };
+            let g = if g == h { "Sales[Qty]" } else { g };
+            let text = r.pick::<&str>(OWN).replace("{n}", r.pick::<&str>(NUMBER_COLUMNS));
+            Part::leaf(Kind::Number, text.replace("{g}", g).replace("{h}", h))
+        })
+        .collect();
+    Asked::Measured(v, own)
+}
+
+#[test]
+fn counted_rows_of_a_source_answer_as_its_rows_imported() {
+    compared_by(&servers(), (0x1096_0001, 96), (true, true), &|r, _| of_rows(r));
+    compared_by(
+        &servers(),
+        (0x1096_1001, 48),
+        (false, true),
+        &|r, k| match k % 2 {
+            0 => Asked::Visual(visual(r)),
+            _ => of_rows(r),
+        },
+    );
+}
+
+#[test]
+fn counted_rows_of_a_fake_source_answer_as_its_rows_imported() {
+    compared_by(&[Server::fake()], (0x1096_2001, 96), (true, true), &|r, _| {
+        of_rows(r)
+    });
+}
+
+/// Sales that are mostly alike are asked for once each, with their number: a median, a distinct count beside another, an
+/// average of each product's sales, and a fact beside one it filters through a table; the values are those of the rows imported.
+#[test]
+fn a_source_sends_what_differs_and_not_every_row() {
+    let mut d = few_sales();
+    for i in 0..60i64 {
+        let (prod, qty) = (1 + i % 2, i % 3);
+        let tag = if i % 5 == 0 { "x" } else { "y" };
+        d.row(
+            "Sales",
+            &[
+                ("Date", CellValue::DateTime(44_562.0)),
+                ("Prod", CellValue::Int(prod)),
+                ("Qty", CellValue::Int(qty)),
+                ("Tag", text(tag)),
+            ],
+        );
+    }
+    for (prod, level) in [(1, 5), (2, 9), (3, 70)] {
+        d.row(
+            "Stock",
+            &[("Prod", CellValue::Int(prod)), ("Level", CellValue::Int(level))],
+        );
+    }
+    let of = |fields: &[&str], own: &str| {
+        let list: Vec<_> = fields
+            .iter()
+            .chain(&["[Own A]"])
+            .map(|f| ("Values", *f))
+            .collect();
+        drawn("tableEx", &list, own)
+    };
+    // both: the products are filtered by the sales, and filter the stock
+    for (both, q, sent) in [
+        (false, of(&["Prod[Name]"], "MEDIAN(Sales[Qty])"), "COUNT(*)"),
+        (
+            false,
+            of(&["Prod[Name]"], "MEDIANX(Sales, Sales[Qty] * 2)"),
+            "COUNT(*)",
+        ),
+        (
+            false,
+            of(&["Prod[Name]", "[Units]"], "DISTINCTCOUNT(Sales[Qty])"),
+            "FROM (SELECT",
+        ),
+        (
+            false,
+            of(&["Cal[Year]"], "AVERAGEX(SUMMARIZE(Sales, Sales[Prod]), [Units])"),
+            "GROUP BY",
+        ),
+        (
+            true,
+            of(&["Sales[Tag]", "[Units]"], "SUM(Stock[Level])"),
+            "GROUP BY",
+        ),
+    ] {
+        d.0.both = both;
+        let fake = Server::fake();
+        let mut p = over(&fake, &d.0);
+        let why = q.differs(&mut p, (true, false, false, true), 1.0, &mut Seen::default());
+        assert_eq!(why, None);
+        run(
+            &mut p.dq,
+            "view.set_direct_query",
+            json!({"allow_connectors": ["postgresql"]}),
+        );
+        let source = fake.fake.as_ref().unwrap();
+        source.asked();
+        q.answer(&mut p.dq).unwrap();
+        let asked = source.asked();
+        let rows: usize = asked.iter().map(|(_, n)| n).sum();
+        assert!(
+            asked.iter().any(|(q, _)| q.contains(sent)),
+            "{}: {asked:#?}",
+            q.what()
+        );
+        // (what each column holds is asked too)
+        assert!(rows < d.0.sales(), "{}: {rows} rows: {asked:#?}", q.what());
+    }
+}
+
+/// The visual `kind` of `fields`, by role, and of the measure `own`.
+fn drawn(kind: &str, fields: &[(&str, &str)], own: &str) -> Asked {
+    let list: Vec<Value> = fields
+        .iter()
+        .map(|(role, f)| json!({"role": role, "field": f}))
+        .collect();
+    let shown = Shown {
+        add: json!({"page": "Main", "visual_type": kind, "x": 0, "y": 0, "width": 300, "height": 200, "fields": list}),
+        then: Vec::new(),
+        what: format!("{kind} {fields:?}"),
+    };
+    Asked::Measured(shown, vec![Part::leaf(Kind::Number, own)])
+}
+
+/// The source counts the tags of each year; a year moved back by a month has other rows, and its count is not a year's.
+#[test]
+fn a_count_of_the_source_is_given_for_its_own_rows_only() {
+    let mut d = few_sales();
+    for t in &mut d.0.tables {
+        if matches!(t.name, "Cal" | "Sales") {
+            t.columns.iter_mut().for_each(|c| c.values.clear());
+        }
+    }
+    // 2021 and 2022, day by day
+    for day in 44_197..44_927 {
+        let (year, month, _) = bicraft_locale::calendar::civil_from_serial(day);
+        d.row(
+            "Cal",
+            &[
+                ("Date", CellValue::DateTime(day as f64)),
+                ("Year", CellValue::Int(year)),
+                ("Month", CellValue::Int(month)),
+            ],
+        );
+    }
+    // a day of November, then one of December: the groups of a year moved back hold the first of one year
+    for (day, tags) in [(44_515, "a"), (44_550, "bcd"), (44_880, "ij"), (44_915, "efgh")] {
+        for tag in tags.chars() {
+            let day = CellValue::DateTime(f64::from(day));
+            let tag = text(tag.to_string());
+            d.row(
+                "Sales",
+                &[("Date", day), ("Qty", CellValue::Int(1)), ("Tag", tag)],
+            );
+        }
+    }
+    let fake = Server::fake();
+    let mut p = over(&fake, &d.0);
+    let fields = [("Category", "Cal[Year]"), ("Y", "[Own A]")];
+    for (own, counted) in [
+        ("DISTINCTCOUNT(Sales[Tag])", true),
+        (
+            "CALCULATE(DISTINCTCOUNT(Sales[Tag]), SAMEPERIODLASTYEAR(Cal[Date]))",
+            true,
+        ),
+        (
+            "CALCULATE(DISTINCTCOUNT(Sales[Tag]), DATEADD(Cal[Date], -1, MONTH))",
+            false,
+        ),
+    ] {
+        let q = drawn("lineChart", &fields, own);
+        let why = q.differs(&mut p, (true, false, false, true), 1.0, &mut Seen::default());
+        assert_eq!(why, None, "{own}");
+        run(
+            &mut p.dq,
+            "view.set_direct_query",
+            json!({"allow_connectors": ["postgresql"]}),
+        );
+        let note = q.answer(&mut p.dq).unwrap()["direct_query"].to_string();
+        assert_eq!(note.contains("bicraft_dq_count"), counted, "{own}: {note}");
+    }
+}
+
+/// What a chart draws without its legend or its breakdown is counted by the source too: a distinct count there is not told by
+/// those of the parts, and the rows were read for it.
+#[test]
+fn a_chart_with_a_legend_has_its_line_counted_by_the_source() {
+    let mut d = few_sales();
+    for (day, prod, tag) in [(44_562.0, 1, "y"), (44_562.0, 1, "z"), (44_180.0, 2, "x")] {
+        d.row(
+            "Sales",
+            &[
+                ("Date", CellValue::DateTime(day)),
+                ("Prod", CellValue::Int(prod)),
+                ("Tag", text(tag)),
+                ("Qty", CellValue::Int(2)),
+            ],
+        );
+    }
+    let fake = Server::fake();
+    let mut p = over(&fake, &d.0);
+    let own = "DISTINCTCOUNT(Sales[Tag])";
+    for (kind, fields, of, counted) in [
+        (
+            "lineClusteredColumnComboChart",
+            [
+                ("Category", "Cal[Year]"),
+                ("Series", "Prod[Name]"),
+                ("Y", "[Units]"),
+                ("Y2", "[Own A]"),
+            ]
+            .as_slice(),
+            json!(2022),
+            2,
+        ),
+        (
+            "waterfallChart",
+            &[
+                ("Category", "Prod[Name]"),
+                ("Breakdown", "Cal[Year]"),
+                ("Y", "[Own A]"),
+            ],
+            json!("b"),
+            3,
+        ),
+    ] {
+        let q = drawn(kind, fields, own);
+        let why = q.differs(&mut p, (true, false, false, true), 1.0, &mut Seen::default());
+        assert_eq!(why, None, "{kind}");
+        run(
+            &mut p.dq,
+            "view.set_direct_query",
+            json!({"allow_connectors": ["postgresql"]}),
+        );
+        let d = q.answer(&mut p.dq).unwrap();
+        // (two products of 2022 have the same tags; the tags of a product are those of its two years)
+        let last = |a: &Value| a.as_array().unwrap().last().unwrap().clone();
+        let level = d["subtotals"][0]["data"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{kind}: {d}"));
+        let found = level.iter().find(|r| r[0] == of).unwrap();
+        assert_eq!(last(found), counted, "{kind}: {d}");
+        let note = d["direct_query"].to_string();
+        assert!(note.contains("bicraft_dq_count"), "{kind}: {note}");
+    }
+}
+
+/// Rows alike in every column are one row of `DISTINCT`, however many the source counts.
+#[test]
+fn rows_counted_together_are_one_where_rows_are_compared() {
+    let mut d = few_sales();
+    for (prod, level) in [(1, 5), (1, 5), (1, 5), (2, 9)] {
+        d.row(
+            "Stock",
+            &[
+                ("Prod", CellValue::Int(prod)),
+                ("Date", CellValue::DateTime(44_562.0)),
+                ("Level", CellValue::Int(level)),
+            ],
+        );
+    }
+    let fake = Server::fake();
+    let mut p = over(&fake, &d.0);
+    let columns = ["Stock[Prod]", "Stock[Date]", "Stock[Level]", "[Own A]"];
+    let fields = columns.map(|f| ("Values", f));
+    for own in [
+        "COUNTROWS(DISTINCT(Stock)) + SUM(Stock[Level])",
+        "SUMX(Stock, [Held])",
+    ] {
+        let q = drawn("tableEx", &fields, own);
+        let why = q.differs(&mut p, (true, false, false, true), 1.0, &mut Seen::default());
+        assert_eq!(why, None, "{own}");
+    }
+}
+
 /// The plan by blocks over a source, its tables read whole where a question reads them, against the general evaluator over
 /// the same rows imported.
 #[test]
 fn a_source_is_answered_by_blocks_as_its_rows_imported() {
+    planned(&Server::fake(), (0x0925_0001, 96), false, &|r, k| match k % 6 {
+        5 => own_tables(r),
+        _ => query(r).text(),
+    });
+}
+
+/// The same for questions with a key they make themselves (`DEFINE COLUMN`, `ADDCOLUMNS`), without roles and under them.
+#[test]
+fn keys_made_over_a_source_are_those_of_its_rows_imported() {
+    use super::super::batch::defined_tests::{defined, numbered};
     let fake = Server::fake();
-    let cases = var("BICRAFT_FUZZ_CASES", 96);
-    let start = var("BICRAFT_FUZZ_SEED", 0x0925_0001);
+    let before = numbered();
+    planned(&fake, (0x1255_0001, 96), false, &|r, _| defined(r));
+    planned(&fake, (0x1255_1001, 96), true, &|r, _| defined(r));
+    assert!(numbered() > before, "no key was numbered by the values it reads");
+}
+
+/// Models of `next`'s questions over `fake`, by the plan alone, beside the general evaluator over the rows imported;
+/// `roles`: two in three as a reader of the model's roles.
+fn planned(fake: &Server, (start, cases): (u64, u64), roles: bool, next: &dyn Fn(&mut Draw, u64) -> String) {
+    let cases = var("BICRAFT_FUZZ_CASES", cases);
+    let start = var("BICRAFT_FUZZ_SEED", start);
     let (mut taken, mut asked, mut wrong) = (0u64, 0u64, Vec::new());
     let mut left = std::collections::BTreeMap::<String, usize>::new();
     for m in 0..cases.div_ceil(PER_MODEL) {
         let seed = start.wrapping_add(m);
         let mut r = Rng(seed);
         let mut d = data(&mut r, true);
-        at_the_limits(&mut r, &mut d, &fake);
+        at_the_limits(&mut r, &mut d, fake);
         for v in d
             .tables
             .iter_mut()
@@ -1300,21 +1709,21 @@ fn a_source_is_answered_by_blocks_as_its_rows_imported() {
                 *x = x.floor();
             }
         }
-        d.roles.clear();
-        d.secured_both = false;
+        if !roles {
+            d.roles.clear();
+            d.secured_both = false;
+        }
         one_spelling(&mut d);
         let mut typed = Typed::of(&mut r, format!("same_{}_{seed}", std::process::id()));
         // (a cap on the rows of the source refuses, on either way)
         typed.most = 1_000_000;
-        let mut p = Pair::new(&fake, typed.clone(), &d);
+        let mut p = Pair::new(fake, typed.clone(), &d);
         let mut r = Draw::of(r, &d);
         for k in 0..PER_MODEL {
-            let q = if k % 6 == 5 {
-                own_tables(&mut r)
-            } else {
-                query(&mut r).text()
-            };
-            let q = respelt(&q, false);
+            let q = respelt(&next(&mut r, k), false);
+            if !d.roles.is_empty() {
+                p.view(&d, k % 3 != 0);
+            }
             fresh(&mut p.dq);
             asked += 1;
             let (got, why) = super::super::batch::by_plan(|| evaluate(&mut p.dq, &q, true));
@@ -1335,19 +1744,38 @@ fn a_source_is_answered_by_blocks_as_its_rows_imported() {
                     for k in ["direct_query", "data_source", "warnings"] {
                         v.as_object_mut().map(|o| o.remove(k));
                     }
-                    Ok(v)
+                    // (the first spelling the source sends is that of a row the roles keep)
+                    Ok(if roles { spelt(&v) } else { v })
                 }
+                Err(e) if roles => Err(e.to_lowercase()),
                 Err(e) => Err(e.clone()),
             };
             let (want, got) = (note(&want), note(&got));
-            if !gave_up(&want) && !agree(&want, &got, q.contains("ORDER BY"), EXACT) {
+            let ordered = q.contains("ORDER BY");
+            let mut names = [
+                "IF(",
+                "SWITCH(",
+                "COALESCE(",
+                "IFERROR(",
+                "DIVIDE(",
+                "SELECTEDVALUE(",
+            ]
+            .iter();
+            let chooses = names.any(|f| q.contains(f));
+            // (the evaluator leaves the results of an `IF` of two types their own, G656: the rows imported are then asked of
+            // the plan)
+            let mut typed = || note(&super::super::batch::by_plan(|| evaluate(&mut p.imported, &q, true)).0);
+            if !gave_up(&want)
+                && !agree(&want, &got, ordered, EXACT)
+                && !(chooses && agree(&typed(), &got, ordered, EXACT))
+            {
                 wrong.push(format!(
                     "seed {seed} number {k}: {q}\n  {:?}",
                     apart(&want, &got, EXACT)
                 ));
             }
         }
-        typed.drop(&fake, &d);
+        typed.drop(fake, &d);
     }
     println!("{taken} of {asked} taken; left: {left:#?}");
     assert!(
@@ -1375,6 +1803,24 @@ fn a_fake_source_answers_as_its_rows_imported() {
     for (start, plain) in [(0x0593_A001, true), (0x0593_B001, false)] {
         compared(&fake, start, 48, plain, &|r, _| Asked::Visual(list(r)));
     }
+}
+
+/// What each member asks of the others, and one time in three a filter on pairs.
+fn among_the_others(r: &mut Draw, k: u64) -> Asked {
+    Asked::Text(match k % 3 {
+        2 => super::super::batch::pairs(r),
+        _ => super::super::batch::members(r),
+    })
+}
+
+#[test]
+fn members_among_the_others_of_a_source_answer_as_over_its_rows_imported() {
+    compared(&servers(), 0x1094_0001, 96, false, &among_the_others);
+}
+
+#[test]
+fn members_among_the_others_of_a_fake_source_answer_as_its_rows_imported() {
+    compared(&[Server::fake()], 0x1094_A001, 96, false, &among_the_others);
 }
 
 /// A model of the rows `d` over the fake server.
@@ -1423,7 +1869,7 @@ fn shown_rows(
     let mut seen = Seen::default();
     // its one dimension read whole, then joined at the source
     for joined in [false, true] {
-        if let Some(why) = asked.differs(p, (joined, false, false), 1.0, &mut seen) {
+        if let Some(why) = asked.differs(p, (joined, false, false, false), 1.0, &mut seen) {
             panic!("{}, joined {joined}: {why}", asked.what());
         }
     }
@@ -1583,12 +2029,17 @@ fn a_list_filtered_by_a_measure_leaves_out_the_rows_without_a_match_over_a_sourc
     let listed = |d: &Few| {
         let mut p = over(&fake, &d.0);
         let mut seen = Seen::default();
-        for path in [(false, false, false), (true, false, false), (true, true, false)] {
+        for path in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (true, true, false, false),
+            (true, false, false, true),
+        ] {
             if let Some(why) = asked.differs(&mut p, path, 1.0, &mut seen) {
                 panic!("{path:?}: {why}");
             }
         }
-        assert_eq!(seen.grouped, 3);
+        assert_eq!(seen.grouped, 4);
         asked.answer(&mut p.dq).unwrap()["rows"].clone()
     };
     assert_eq!(listed(&d), json!([["b"]]));
@@ -1640,7 +2091,12 @@ fn a_matrix_over_a_source_is_filtered_by_a_measure_as_over_its_rows() {
             what: format!("{value} by {field}"),
         });
         let mut seen = Seen::default();
-        for path in [(false, false, false), (true, false, false), (true, true, false)] {
+        for path in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (true, true, false, false),
+            (true, false, false, true),
+        ] {
             if let Some(why) = asked.differs(&mut p, path, 1.0, &mut seen) {
                 panic!("{value} by {field}, {path:?}: {why}");
             }
@@ -1784,7 +2240,12 @@ fn a_currency_out_of_range_is_left_to_the_rows() {
             };
             let asked = Asked::Measured(shown, vec![Part::leaf(Kind::Number, measure)]);
             let mut seen = Seen::default();
-            let why = asked.differs(&mut over(&fake, &d.0), (false, false, false), 1.0, &mut seen);
+            let why = asked.differs(
+                &mut over(&fake, &d.0),
+                (false, false, false, false),
+                1.0,
+                &mut seen,
+            );
             assert_eq!(why, None, "{measure}");
             assert_eq!(seen.grouped, grouped, "{measure}: {seen:?}");
         }
@@ -1972,7 +2433,7 @@ fn a_slicer_offers_the_blank_item_of_a_sources_rows() {
     let items = |d: &Data, mode: &'static str| {
         let mut p = over_with(&fake, d, vec![("Prod", mode)]);
         let mut seen = Seen::default();
-        if let Some(why) = slicer.differs(&mut p, (true, false, false), 1.0, &mut seen) {
+        if let Some(why) = slicer.differs(&mut p, (true, false, false, false), 1.0, &mut seen) {
             panic!("{mode}: {why}");
         }
         slicer.answer(&mut p.dq).unwrap()["rows"].clone()
@@ -2030,7 +2491,7 @@ fn a_nan_of_a_joined_dimension_passes_no_condition() {
                 what: measure.into(),
             };
             let asked = Asked::Measured(shown, vec![Part::new(Kind::Number, measure, Vec::new())]);
-            if let Some(why) = asked.differs(&mut p, (true, false, false), 1.0, &mut Seen::default()) {
+            if let Some(why) = asked.differs(&mut p, (true, false, false, false), 1.0, &mut Seen::default()) {
                 panic!("{}: {measure}: {why}", v.connector);
             }
         }
@@ -2061,7 +2522,7 @@ fn a_nan_of_the_rows_passes_no_condition() {
         what: measure.into(),
     };
     let asked = Asked::Measured(shown, vec![Part::new(Kind::Number, measure, Vec::new())]);
-    let why = asked.differs(&mut p, (true, false, false), 1.0, &mut Seen::default());
+    let why = asked.differs(&mut p, (true, false, false, false), 1.0, &mut Seen::default());
     assert!(why.is_none(), "{why:?}");
 }
 
@@ -2410,3 +2871,6 @@ mod asked_tests;
 
 #[path = "preview_eval_dq_apart_tests.rs"]
 mod apart_tests;
+
+#[path = "preview_eval_dq_roles_tests.rs"]
+mod roles_tests;

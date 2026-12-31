@@ -27,15 +27,21 @@ mod custom_visual_tests;
 mod cuts_tests;
 mod direction_tests;
 mod dynamic_format_tests;
+mod field_swap_tests;
 mod filter_order_tests;
 mod filter_pane_format_tests;
 mod format_painter_tests;
 mod gantt_tests;
+mod heat_grid_tests;
 mod icons_tests;
+mod identity_drawing_tests;
+mod identity_tests;
+mod inspiration_tests;
 mod item_scroll_tests;
 mod legend_scroll_tests;
 mod look_earlier_tests;
 mod look_minimal_tests;
+mod map_tests;
 mod matrix_tests;
 mod measure_filter_tests;
 mod no_made_up_tests;
@@ -71,6 +77,8 @@ mod visual_runtime_tests;
 mod waterfall_gauge_tests;
 mod wider_as_desktop_tests;
 mod wider_tests;
+mod zones_drawing_tests;
+mod zones_tests;
 
 #[path = "."]
 mod interact {
@@ -123,5 +131,7 @@ mod theme_edit {
 }
 
 mod buttons_tests;
+mod events_tests;
 mod rich_tests;
+mod ring_tests;
 mod story_tests;

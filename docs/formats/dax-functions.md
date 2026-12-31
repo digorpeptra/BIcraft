@@ -320,8 +320,30 @@ so they are exact to the last unit: 922 337 203 685 477.5807 + 0 is itself, wher
 fixed decimal number is [a whole number of ten-thousandths](https://learn.microsoft.com/power-bi/connect-data/desktop-data-types). BIcraft applies it to `=`, `<` and the
 like, to sorts, `TOPN` and the windows too, which were not asked; beside a number of another type an amount is compared as a double.
 
-**`IF` and `SWITCH` of an amount and a whole number** are an amount by their type in `SUMX` and `AVERAGEX`; a value of one row, and that of `MINX` or
-`MAXX`, is still the whole number it was, which shows only once it is divided ([G656](../gaps-open.md#g656-a-branch-of-another-number-type-than-its-expression-keeps-its-own-2026-12-24)).
+### One type for an expression
+
+What a function that chooses gives has one type, told by all its results before one is computed, and each value is given that type where it is chosen (the plan by blocks and visual calculations, since 2026-12-29,
+[G656](../history/gaps-done.md#g656-a-branch-of-another-number-type-than-its-expression-keeps-its-own-2026-12-24-closed-2026-12-29)). So `IF([Units] = 5, 2, [Amount]) / 7` is 0.2857 where the 2 is taken, as an amount divided is, in a row, a card, a total and an export alike.
+
+| Function | Whole number and amount | Decimal number and one of the two | Source |
+|---|---|---|---|
+| `IF`, `IF.EAGER` | amount | decimal number | [its page](https://learn.microsoft.com/dax/if-function-dax): results that are numbers are converted to one type; the average of the session of 2026-12-28 (Desktop 2.161.851.0) |
+| `SWITCH` | amount | decimal number | as `IF`; [its page](https://learn.microsoft.com/dax/switch-function-dax) asks for results of one type |
+| `IFERROR` | amount | decimal number | Desktop: `IFERROR(CURRENCY(1) / 0, 7)` and `IFERROR(CURRENCY(1), 2.5)` (`fn-iferror-divcur`, `fn-iferror-cur-dbl` of `tests/dax_coverage`) |
+| `SELECTEDVALUE` with another result | amount | decimal number | [its page](https://learn.microsoft.com/dax/selectedvalue-function-dax): an `IF` of the column's value and the other result |
+| `MIN`, `MAX` of two values | amount | decimal number | Desktop (`fn-min-cur-int`, `fn-max-mixed`) |
+| `COALESCE` | amount where the amount is first; not told otherwise | not told | today's rule for sums (G656); [its page](https://learn.microsoft.com/dax/coalesce-function-dax) allows results of several types and says nothing of what they become |
+| `DIVIDE` with an alternate result | amount where the quotient is one | not told | the same |
+| `MINX`, `MAXX`, variables, measures, calculation items | that of their expression | that of their expression | |
+
+- **Not told**: each value keeps its own type, as before; the questions for Desktop are in [G1056](../gaps-open.md#g1056-the-type-of-coalesce-divide-and-lookupvalue-of-two-number-types-2026-12-28).
+- **Results that are not all numbers** (a text, a date, a truth beside a number) vary, as the page of `IF` says of `IF(…, TRUE(), 0)`: each keeps its own.
+- `BLANK()` and `ERROR()` among the results have no type of their own; a blank stays blank.
+- A decimal number is a double: an amount beside one has its nearest double, a whole number past 2^53 too.
+- `ISCURRENCY`, `ISINT64` and `ISDOUBLE` answer by this type.
+- Under a calculation item that changes the type of a measure, the type is told for each item.
+- **In the rows of an iterator** the column store gives each result that type too, on its arrays (`Op::As`, `preview_eval_blocks.rs`).
+- **Over DirectQuery** the source's `GROUP BY` follows: a sum or an average of an `IF` of an amount and a decimal number is a decimal number in every group (`preview_dq_row.rs`).
 
 ## Numbers as Desktop rounds them
 

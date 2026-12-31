@@ -741,8 +741,8 @@ impl<'a> Doc<'a> {
                 tf,
                 top,
                 bottom,
-                y0,
-                y1,
+                from: (x0, y0),
+                to: (x1, y1),
                 alpha,
             } => {
                 self.open_graphic(out);
@@ -758,7 +758,19 @@ impl<'a> Doc<'a> {
                 }
                 self.with_gs(out, *alpha, 1.0);
                 path_ops(out, path);
-                let _ = writeln!(out, "W n 1 0 0 {} 0 {} cm /{name} sh Q", num(*y1 - *y0), num(*y0));
+                // (the shading goes up from 0 to 1: turned to go from one point to the other)
+                let (dx, dy) = (*x1 - *x0, *y1 - *y0);
+                let across = if dx == 0.0 { (1.0, 0.0) } else { (dy, -dx) };
+                let _ = writeln!(
+                    out,
+                    "W n {} {} {} {} {} {} cm /{name} sh Q",
+                    num(across.0),
+                    num(across.1),
+                    num(dx),
+                    num(dy),
+                    num(*x0),
+                    num(*y0)
+                );
                 out.push_str(
                     "EMC
 ",

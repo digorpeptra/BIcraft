@@ -289,6 +289,10 @@ pub enum Then {
     Data(crate::data_view::Step),
     /// A window of a table's rows past the snapshot's ([`crate::visual_rows::answer`]).
     Rows(crate::visual_rows::Step),
+    /// The page's first figure under what a phone's sheet has staged ([`crate::phone_filters::foretold`]).
+    PhoneFigure(u64),
+    /// The values a search in that sheet looks for ([`crate::phone_filters::search`]).
+    PhoneValues(crate::phone_choices::Of, String),
     /// Rows a copy of selected cells reads ([`crate::cell_select::answer`]).
     CopyCells(crate::cell_select::Fetch),
     /// The answer of a Get data, Navigator or Enter data command ([`crate::get_data::answer`]).
@@ -367,6 +371,8 @@ pub enum Then {
     Bulk(crate::bulk_dialog::Step),
     /// The answer of Import translations' Preview or Apply ([`crate::translations_dialog::answer`]).
     Translations(crate::translations_dialog::Step),
+    /// The answers of the Macros window ([`crate::macros_dialog::answer`]).
+    Macros(crate::macros_dialog::Step),
     /// The answers of the Value styles dialog ([`crate::value_styles_dialog::answer`]).
     ValueStyles(crate::value_styles_dialog::Step),
 }
@@ -597,6 +603,8 @@ pub struct App {
     /// The page the app URL named (`page=`), shown once the report is there
     /// ([`crate::reading::apply_start_page`]).
     pub start_page: Option<String>,
+    /// The pages that turn by themselves ([`crate::play`]).
+    pub play: crate::play::Play,
     /// A confirmation being asked.
     pub confirm: Option<Confirm>,
     pub tab: Tab,
@@ -650,6 +658,8 @@ pub struct App {
     /// The status bar's zoom (fit page, fit width, actual size, a percentage): a view setting
     /// of this window over the page's View › Page view; `None` follows the page.
     pub view_zoom: Option<ViewZoom>,
+    /// The window as narrow as a phone, and what fingers do to the page ([`crate::phone`]).
+    pub phone: crate::phone::PhoneUi,
     pub popup: Option<Popup>,
     /// The Model tab's diagram (zoom, pan, selection).
     pub model_view: ModelView,
@@ -681,6 +691,8 @@ pub struct App {
     /// Canvas editing: the drag in progress and the in-app clipboard, shared by the documents
     /// ([`crate::canvas`]).
     pub canvas: crate::canvas::CanvasUi,
+    /// The zones of a visual laid out by hand ([`crate::zones_ui`]).
+    pub zones: crate::zones_ui::ZonesUi,
     /// The page drawn in focus mode ([`crate::focus`]), built once per snapshot.
     pub(crate) focus_view: crate::focus::FocusCache,
     /// View › Mobile layout and the phone canvas drawn ([`crate::mobile`]).
@@ -767,6 +779,7 @@ impl App {
             page_tabs: PageTabs::default(),
             chrome: crate::reading::Chrome::Full,
             start_page: None,
+            play: Default::default(),
             confirm: None,
             tab: Tab::from_name(&prefs.tab),
             ribbon_tab: crate::ribbon::tab_of(Tab::from_name(&prefs.tab)),
@@ -794,6 +807,7 @@ impl App {
             scroll: crate::pages::Scrolls::new(),
             rows: crate::visual_rows::Rows::default(),
             view_zoom: None,
+            phone: Default::default(),
             popup: None,
             model_view: ModelView::default(),
             connect: None,
@@ -811,6 +825,7 @@ impl App {
             cells: None,
             visual_values: Default::default(),
             canvas: crate::canvas::CanvasUi::default(),
+            zones: crate::zones_ui::ZonesUi::default(),
             focus_view: crate::focus::FocusCache::default(),
             mobile: crate::mobile::MobileUi::default(),
             keyboard: crate::keyboard::KeyboardUi::default(),
@@ -1430,15 +1445,18 @@ impl App {
                 self.seq = self.seq.saturating_add(1);
                 l.seq = self.seq;
                 crate::follow::keep(self, &mut l);
+                crate::play::keep(self, &mut l);
                 let first = self.loaded.is_none() && l.snap.get("model").is_some_and(Value::is_object);
                 crate::visual_scroll::searched(self, &l.snap);
                 crate::flash::note(self, &l.snap);
-                // (a viewer that turns the pages in the window edits its snapshot: `follow`)
-                if !self.shell.view_only {
+                // (a window that turns the pages itself edits its snapshot: `follow`, `play`)
+                if !self.shell.view_only && !self.playing() {
                     self.kept.keep(&l.snap);
                     self.kept.keep(&l.assets);
                 }
-                self.loaded = Some(l);
+                if let Some(l) = crate::play::hold(self, l) {
+                    self.loaded = Some(l);
+                }
                 // the server answers again: its failure is over (a refused command's `✕` stays, and
                 // a file that does not open, whose empty session follows)
                 let was = std::mem::take(&mut self.offline);
@@ -1505,6 +1523,7 @@ impl App {
                     // the viewer's refused-action message: `✕ reason`
                     self.error = Some(format!("✕ {}", said(self.lang, &e)));
                 }
+                crate::phone_filters::answered(self);
             }
             Update::Files(r) => self.files = Some(r),
             Update::Limits { views_per_user } => {
@@ -1548,6 +1567,12 @@ impl App {
                     && let Ok(v) = &result
                 {
                     crate::import_notes::imported(self, v);
+                }
+                // what a heat grid changed in the model is said, wherever it was asked
+                if id == crate::heat_grid_ui::COMMAND
+                    && let Ok(v) = &result
+                {
+                    crate::heat_grid_ui::answered(self, v);
                 }
                 // a privacy level the user set in a local session is kept in the settings
                 if id == crate::source_settings::PRIVACY
@@ -1611,6 +1636,10 @@ impl App {
                     (Then::Formula(step), r) => crate::formula::answer(self, step, r),
                     (Then::Data(step), r) => crate::data_view::answer(self, step, r),
                     (Then::Rows(step), r) => crate::visual_rows::answer(self, step, r),
+                    (Then::PhoneFigure(key), r) => crate::phone_filters::figure_answer(self, key, r),
+                    (Then::PhoneValues(of, text), r) => {
+                        crate::phone_filters::values_answer(self, &of, &text, r)
+                    }
                     (Then::CopyCells(step), r) => crate::cell_select::answer(self, step, r),
                     (Then::Rich(step), r) => crate::rich::answer(self, step, r),
                     (Then::Perf(id), r) => crate::perf_pane::answer(self, id, r),
@@ -1639,6 +1668,7 @@ impl App {
                     (Then::Tmdl(step), r) => crate::tmdl_view::answer(self, step, r),
                     (Then::Bulk(step), r) => crate::bulk_dialog::answer(self, step, r),
                     (Then::Translations(step), r) => crate::translations_dialog::answer(self, step, r),
+                    (Then::Macros(step), r) => crate::macros_dialog::answer(self, step, r),
                     (Then::ValueStyles(step), r) => crate::value_styles_dialog::answer(self, step, r),
                     (Then::GroupValues, r) => crate::group_dialog::values_answer(self, r),
                     (Then::QuickValues(column), r) => crate::quick_dialog::values_answer(self, column, r),
@@ -1779,9 +1809,14 @@ impl App {
             crate::follow::act(self, &action);
             return;
         }
+        if action.get("action").and_then(Value::as_str) == Some(crate::point_keys::OPEN_LINK) {
+            crate::rich::interacted(self, &action);
+            return;
+        }
         if crate::drill::route(self, &action) {
             return;
         }
+        crate::play::sent(self, &action);
         if let Some(w) = &self.worker {
             self.last_action = Some(action.clone());
             w.send(Request::Interact(action));
@@ -2130,6 +2165,9 @@ impl App {
             ui.ctx().request_repaint();
             return;
         }
+        let playing = crate::play::frame(self, ui.ctx());
+        crate::phone_filters::follow(self, ui.ctx());
+        crate::phone_visual::follow(self, ui.ctx());
         if self.ended {
             crate::reading::ended_view(self, ui);
             return;
@@ -2152,17 +2190,38 @@ impl App {
         if let Chrome::Report { tabs, .. } = chrome {
             crate::view_as::served_banner(self, ui);
             crate::view_as::banner(self, ui);
-            crate::reading::frame_toolbar(self, ui);
-            if tabs && self.report_loaded() {
+            let visual = crate::phone_visual::shown(self, ui.ctx());
+            if visual {
+                crate::phone_visual::bar(self, ui);
+            } else if !playing {
+                crate::reading::frame_toolbar(self, ui);
+            }
+            if tabs && self.report_loaded() && !visual {
                 crate::reading::page_tabs(self, ui);
             }
             self.main_view(ui);
+            crate::phone_sheet::show(self, ui.ctx());
             crate::reading::said(self, ui);
-            crate::reading::exit_control(self, ui);
+            if playing {
+                crate::play::bar(self, ui);
+            } else if !visual {
+                crate::reading::exit_control(self, ui);
+            }
             self.dialogs(ui);
             return;
         }
-        self.title_row(ui);
+        // a window as narrow as a phone has one bar for a reader (not over the File view's pages)
+        let phone = crate::phone::reads(self, ui.ctx()) && self.backstage.is_none();
+        // on its side, that bar has the page tabs and the messages too
+        let folded = phone && crate::phone::frame(self, ui.ctx()) == Some(crate::phone::Frame::Lying);
+        let visual = phone && crate::phone_visual::shown(self, ui.ctx());
+        if visual {
+            crate::phone_visual::bar(self, ui);
+        } else if phone {
+            crate::phone::bar(self, ui);
+        } else {
+            self.title_row(ui);
+        }
         let t = Tokens::of(self.prefs.theme);
         if chrome == Chrome::Full && !self.docs.is_empty() {
             let r = egui::Panel::top("bicraft-doc-tabs")
@@ -2189,10 +2248,10 @@ impl App {
             crate::palette::show(self, ui.ctx());
             return;
         }
-        if chrome == Chrome::Viewer {
-            crate::reading::toolbar(self, ui);
-        } else {
+        if chrome == Chrome::Full {
             self.ribbon(ui);
+        } else if !phone {
+            crate::reading::toolbar(self, ui);
         }
         crate::view_as::served_banner(self, ui);
         crate::view_as::banner(self, ui);
@@ -2200,7 +2259,15 @@ impl App {
             crate::optimize_ui::banner(self, ui);
         }
         // the status bar spans the window; the view rail stands above it, left of the rest
-        self.status_bar(ui);
+        if folded && self.tab == Tab::Report && self.report_loaded() {
+            // (the bar has the message)
+        } else if visual {
+            // (its bar too)
+        } else if phone {
+            crate::phone::status(self, ui);
+        } else {
+            self.status_bar(ui);
+        }
         if chrome == Chrome::Full {
             crate::view_rail::show(self, ui);
             // the DAX query and TMDL views have their own editor: no formula bar there
@@ -2215,7 +2282,11 @@ impl App {
             crate::panes::show_problems(self, ui);
         }
         if report_shown && chrome == Chrome::Viewer {
-            crate::reading::page_tabs(self, ui);
+            if phone && !folded && !visual {
+                crate::phone_foot::show(self, ui);
+            } else if !folded && !visual {
+                crate::reading::page_tabs(self, ui);
+            }
         } else if report_shown {
             let r = egui::Panel::bottom("bicraft-page-tabs")
                 .exact_size(page_tabs::TABS_H)
@@ -2228,6 +2299,7 @@ impl App {
             crate::keyboard::section(self, ui, Section::PageTabs, r.response.rect);
         }
         self.main_view(ui);
+        crate::phone_sheet::show(self, ui.ctx());
         self.dialogs(ui);
     }
 
@@ -2244,7 +2316,9 @@ impl App {
         let main = egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(t.canvas))
             .show(ui, |ui| {
-                if let Some(e) = self.error.clone() {
+                // (pages that turn by themselves say that the server is out of reach in their own bar)
+                let told = self.playing() && self.out_of_reach();
+                if let Some(e) = self.error.clone().filter(|_| !told) {
                     let l = self.lang;
                     egui::Frame::NONE
                         .inner_margin(egui::Margin::symmetric(10, 8))
@@ -2284,10 +2358,12 @@ impl App {
         crate::icon_gallery::show(self, ui.ctx());
         crate::viscalc_dialog::show(self, ui.ctx());
         crate::group_dialog::show(self, ui.ctx());
+        crate::fields_dialog::show(self, ui.ctx());
         crate::quick_dialog::show(self, ui.ctx());
         crate::bulk_dialog::show(self, ui.ctx());
         crate::translations_dialog::show(self, ui.ctx());
         crate::value_styles_dialog::show(self, ui.ctx());
+        crate::macros_dialog::show(self, ui.ctx());
         crate::view_as::show(self, ui.ctx());
         crate::embed_tokens::show(self, ui.ctx());
         crate::relationships_dialog::show(self, ui.ctx());
@@ -2672,6 +2748,10 @@ impl App {
     fn title_row(&mut self, ui: &mut egui::Ui) {
         let l = self.lang;
         let t = Tokens::of(self.prefs.theme);
+        if crate::phone::narrow(ui.ctx()) {
+            self.narrow_title_row(ui);
+            return;
+        }
         let r = egui::Panel::top("bicraft-title")
             .exact_size(TITLE_H)
             .frame(egui::Frame::NONE.fill(t.chrome))
@@ -2757,9 +2837,35 @@ impl App {
         crate::keyboard::section(self, ui, Section::Ribbon, r.response.rect);
     }
 
+    /// The title row of a window as narrow as a phone: Save, Undo and Redo, the document's name in the
+    /// room left, and the menu of the rest ([`crate::phone::more`]).
+    fn narrow_title_row(&mut self, ui: &mut egui::Ui) {
+        let t = Tokens::of(self.prefs.theme);
+        let r = egui::Panel::top("bicraft-title")
+            .exact_size(TITLE_H)
+            .frame(
+                egui::Frame::NONE
+                    .fill(t.chrome)
+                    .inner_margin(egui::Margin::symmetric(10, 0)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if !self.chrome.reading() {
+                        crate::title_row::quick_access(self, ui);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        crate::phone::more(self, ui);
+                        crate::phone::name(self, ui);
+                    });
+                });
+            });
+        crate::keyboard::section(self, ui, Section::Ribbon, r.response.rect);
+    }
+
     /// The document's name and its pills (format; "Unsaved changes", with the parts in its
     /// tooltip, or "Saved"; the revision for a developer): (text, dot, tooltip).
-    fn header(&self) -> (String, Vec<(String, Option<Color32>, String)>) {
+    pub(crate) fn header(&self) -> (String, Vec<(String, Option<Color32>, String)>) {
         let t = Tokens::of(self.prefs.theme);
         let Some(o) = &self.origin else {
             return ("BIcraft".to_string(), Vec::new());
@@ -2980,6 +3086,16 @@ impl App {
     fn zoom_controls(&mut self, ui: &mut egui::Ui) {
         let l = self.lang;
         let t = Tokens::of(self.prefs.theme);
+        let mode = self.view_zoom.unwrap_or_else(|| self.page_zoom());
+        if crate::phone::narrow(ui.ctx()) {
+            let on = mode == ViewZoom::FitWidth;
+            let r = widgets::status_icon(ui, Icon::FitWidth, l.t("Fit width", "Ajuster à la largeur"), on);
+            widgets::switches(&r, on);
+            if r.clicked() {
+                self.zoom_to(if on { ViewZoom::FitPage } else { ViewZoom::FitWidth });
+            }
+            return;
+        }
         let now = self.placed.map_or(100.0, |p| p.zoom * 100.0);
         let pct = (now.round() as u16).clamp(ZOOM_MIN, ZOOM_MAX);
         ui.label(
@@ -3000,7 +3116,7 @@ impl App {
         )
         .clicked()
         {
-            self.view_zoom = Some(ViewZoom::Percent(up));
+            self.zoom_to(ViewZoom::Percent(up));
         }
         let mut v = pct;
         ui.spacing_mut().slider_width = 96.0;
@@ -3010,7 +3126,7 @@ impl App {
             .on_hover_text(l.t("Page zoom (10 to 400 %)", "Zoom de la page (10 à 400 %)"));
         r.widget_info(|| egui::WidgetInfo::slider(true, f64::from(v), label));
         if r.changed() {
-            self.view_zoom = Some(ViewZoom::Percent(v));
+            self.zoom_to(ViewZoom::Percent(v));
         }
         if widgets::status_icon(
             ui,
@@ -3020,7 +3136,7 @@ impl App {
         )
         .clicked()
         {
-            self.view_zoom = Some(ViewZoom::Percent(down));
+            self.zoom_to(ViewZoom::Percent(down));
         }
         ui.add_space(4.0);
         let mode = self.view_zoom.unwrap_or_else(|| self.page_zoom());
@@ -3044,7 +3160,7 @@ impl App {
             let r = widgets::status_icon(ui, icon, tip, mode == z);
             widgets::switches(&r, mode == z);
             if r.clicked() {
-                self.view_zoom = Some(z);
+                self.zoom_to(z);
             }
         }
     }
@@ -3062,6 +3178,8 @@ impl App {
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         let l = self.lang;
         let t = Tokens::of(self.prefs.theme);
+        // (what a narrow window has no room for is in its menu: [`App::account`])
+        let narrow = crate::phone::narrow(ui.ctx());
         let r = egui::Panel::bottom("bicraft-status")
             .exact_size(STATUS_H)
             .frame(
@@ -3085,7 +3203,8 @@ impl App {
                         crate::follow::button(self, ui);
                     }
                     // Power BI Desktop 2.160 repeats the paused banner in its status bar
-                    if crate::optimize_ui::paused(self) {
+                    // (a narrow window has the banner alone)
+                    if !narrow && crate::optimize_ui::paused(self) {
                         ui.label(
                             RichText::new(l.t(
                                 "Visual queries are paused",
@@ -3095,16 +3214,19 @@ impl App {
                             .color(t.text_dim),
                         );
                     }
-                    if let Some(s) = crate::canvas::status(self) {
+                    crate::macros_dialog::status(self, ui);
+                    if let Some(s) = crate::canvas::status(self).filter(|_| !narrow) {
                         ui.label(RichText::new(s).font(theme::font(12.0)).color(t.text));
                     }
                     // values read from DirectQuery sources live, not from stored data
                     if self.tab == Tab::Report
+                        && !narrow
                         && let Some(s) = crate::storage_ui::live_note(self)
                     {
                         ui.label(RichText::new(s).font(theme::font(12.0)).color(t.text_dim));
                     }
                     if self.tab == Tab::Data
+                        && !narrow
                         && let Some(s) = crate::data_view::status(self)
                     {
                         ui.label(
@@ -3121,21 +3243,7 @@ impl App {
                     let taken = ui.data(|d| d.get_temp::<f32>(right)).unwrap_or(0.0);
                     let data = crate::last_state::room(self);
                     let room = (ui.available_width() - taken - data - 8.0).max(0.0);
-                    let text = clip(&self.status, 160);
-                    crate::keyboard::live_place(ui, "bicraft-status-message", |ui| {
-                        ui.set_max_width(room);
-                        let shown = RichText::new(&text).font(theme::font(12.0)).color(t.text_dim);
-                        let r = ui.add(egui::Label::new(shown).truncate());
-                        // a cross is read as a sign, or not at all
-                        let said = match text.strip_prefix("✕ ") {
-                            Some(why) => crate::tr!(l, "Error: {why}", "Erreur : {why}", why),
-                            None => text.clone(),
-                        };
-                        crate::keyboard::live_region(ui.ctx(), r.id, &said);
-                        if self.said_by_focus.as_ref() == Some(&self.status) {
-                            crate::keyboard::unsaid(ui.ctx(), r.id);
-                        }
-                    });
+                    self.message(ui, room);
                     crate::stop_ui::button(self, ui);
                     crate::last_state::status(self, ui);
                     if self.pages.as_ref().is_some_and(Pages::busy) || self.faces.pending() {
@@ -3156,19 +3264,14 @@ impl App {
                             self.model_view.zoom_controls(ui, l);
                             ui.add_space(8.0);
                         }
-                        if let Some(a) = &self.access {
-                            let (role, writes) = match a.as_str() {
-                                "owner" => (l.t("owner", "propriétaire"), true),
-                                "editor" => (l.t("editor", "éditeur"), true),
-                                _ => (l.t("reader", "lecteur"), false),
-                            };
+                        if let Some((role, writes)) = self.role().filter(|_| !narrow) {
                             if self.shell.sign_out.is_some() {
                                 self.sign_out_button(ui);
                             }
                             widgets::pill(ui, role, writes.then_some(t.accent), true);
                         }
                         // an owner of a server workspace with embed tokens on
-                        if crate::embed_tokens::offered(self) {
+                        if !narrow && crate::embed_tokens::offered(self) {
                             let open = self.cmd.embed.is_some();
                             let r = widgets::small_button(ui, Icon::Export, l.t("Embed", "Intégrer"), true, open)
                                 .on_hover_text(l.t(
@@ -3179,11 +3282,15 @@ impl App {
                                 crate::embed_tokens::open(self);
                             }
                         }
-                        self.connection_pill(ui);
-                        if !self.chrome.reading() || self.shell.no_commands {
+                        if !narrow || self.offline.on {
+                            self.connection_pill(ui);
+                        }
+                        if !narrow && (!self.chrome.reading() || self.shell.no_commands) {
                             self.last_action(ui);
                         }
-                        if let Some((label, dot, tip)) = crate::recovery::status_pill(self) {
+                        if let Some((label, dot, tip)) =
+                            crate::recovery::status_pill(self).filter(|_| !narrow)
+                        {
                             widgets::pill(ui, &label, Some(dot), false).on_hover_text(tip);
                         }
                         // the Problems pane's count; a click opens or closes the pane
@@ -3207,6 +3314,70 @@ impl App {
                 });
             });
         crate::keyboard::section(self, ui, Section::Status, r.response.rect);
+    }
+
+    /// The window's message, `room` points wide: a polite live region.
+    pub(crate) fn message(&mut self, ui: &mut egui::Ui, room: f32) {
+        let l = self.lang;
+        let t = Tokens::of(self.prefs.theme);
+        let text = clip(&self.status, 160);
+        crate::keyboard::live_place(ui, "bicraft-status-message", |ui| {
+            ui.set_max_width(room);
+            let shown = RichText::new(&text).font(theme::font(12.0)).color(t.text_dim);
+            let r = ui.add(egui::Label::new(shown).truncate());
+            // a cross is read as a sign, or not at all
+            let said = match text.strip_prefix("✕ ") {
+                Some(why) => crate::tr!(l, "Error: {why}", "Erreur : {why}", why),
+                None => text.clone(),
+            };
+            crate::keyboard::live_region(ui.ctx(), r.id, &said);
+            if self.said_by_focus.as_ref() == Some(&self.status) {
+                crate::keyboard::unsaid(ui.ctx(), r.id);
+            }
+        });
+    }
+
+    /// The caller's role on the server, in words, and whether it may change the report.
+    fn role(&self) -> Option<(&'static str, bool)> {
+        let l = self.lang;
+        self.access.as_deref().map(|a| match a {
+            "owner" => (l.t("owner", "propriétaire"), true),
+            "editor" => (l.t("editor", "éditeur"), true),
+            _ => (l.t("reader", "lecteur"), false),
+        })
+    }
+
+    /// Who the caller is on the server, Sign out, the connection and what else the status bar of a
+    /// narrow window has no room for, in its menu ([`crate::phone::more`]).
+    pub(crate) fn account(&mut self, ui: &mut egui::Ui) {
+        let l = self.lang;
+        let t = Tokens::of(self.prefs.theme);
+        crate::follow::button(self, ui);
+        if crate::embed_tokens::offered(self)
+            && widgets::small_button(ui, Icon::Export, l.t("Embed", "Intégrer"), true, false).clicked()
+        {
+            crate::embed_tokens::open(self);
+            ui.close();
+        }
+        if self.access.is_some() && self.shell.sign_out.is_some() {
+            self.sign_out_button(ui);
+        }
+        ui.horizontal(|ui| {
+            ui.set_min_height(36.0);
+            ui.add_space(8.0);
+            if let Some((role, writes)) = self.role() {
+                widgets::pill(ui, role, writes.then_some(t.accent), true);
+            }
+            self.connection_pill(ui);
+            if let Some((label, dot, tip)) = crate::recovery::status_pill(self) {
+                widgets::pill(ui, &label, Some(dot), false).on_hover_text(tip);
+            }
+        });
+    }
+
+    /// Whether a server's document has no connection, or none yet: worth its place in a narrow bar.
+    pub(crate) fn lost(&self) -> bool {
+        self.offline.on || self.loaded.is_none()
     }
 
     /// Sign out (the browser on a server, [`Shell::sign_out`]): ends the page's login on the
@@ -3250,9 +3421,19 @@ impl App {
         }
     }
 
+    /// Whether the document's server is out of reach and asked again from time to time.
+    pub(crate) fn out_of_reach(&self) -> bool {
+        self.offline.on && self.offline.counts()
+    }
+
+    /// The seconds before it is asked again; `None` while it is.
+    pub(crate) fn asks_again_in(&mut self, now: f64) -> Option<u64> {
+        self.offline.left(now)
+    }
+
     /// The connection pill of a server's document: live, offline (its source failed), with the
     /// seconds before it asks again, or connecting. A local file has no connection to show.
-    fn connection_pill(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn connection_pill(&mut self, ui: &mut egui::Ui) {
         let t = Tokens::of(self.prefs.theme);
         let l = self.lang;
         if !matches!(self.origin, Some(Origin::Remote(_) | Origin::Workspace { .. })) {
@@ -3540,6 +3721,10 @@ impl App {
         }
         // Escape in a text box (a Format pane box) restores the box; the selection stays
         let in_text = crate::keyboard::text_had_focus(self, ui.ctx());
+        // the zones laid out by hand: the gesture first, then the mode
+        if esc && !in_text && crate::zones_ui::escape(self) {
+            return;
+        }
         if esc && !in_text && self.panes.renaming.is_none() && !crate::formula::has_focus(ui.ctx()) {
             // a slicer's list opened from the keyboard gives the focus back to the slicer
             // (crate::slicer_items), which the focus selects again
@@ -3806,8 +3991,13 @@ impl App {
         let page = self.active_page();
         // focus mode: the derived page (crate::focus), drawn and hit as the page, under a Back
         // to report bar; the canvas's helpers read it while the page is drawn
+        // over a phone's whole screen, in the room its value and its drill icons leave
+        let whole = crate::phone_visual::shown(self, ui.ctx());
+        if whole {
+            crate::phone_visual::around(self, ui);
+        }
         let focused = crate::focus::loaded(self);
-        if focused.is_some() {
+        if focused.is_some() && !whole {
             crate::focus::bar(self, ui);
         }
         // the phone canvas (View › Mobile layout, or a narrow window): a derived page too
@@ -3838,6 +4028,7 @@ impl App {
             num("height", 720.0).min(20_000.0) as f32,
         );
         let avail = ui.available_size();
+        let view = ui.available_rect_before_wrap();
         let mode = self
             .view_zoom
             .unwrap_or_else(|| ViewZoom::of_page(pv.get("display_option").and_then(Value::as_str)));
@@ -3873,13 +4064,16 @@ impl App {
                 Some((l, view)) => this.draw_page_view(ui, l, page, rect, zoom * ppp, Some(*view)),
                 None => this.draw_page(ui, &loaded, page, rect, zoom * ppp),
             }
-            if crate::mobile::drawn(this) {
+            if crate::mobile::drawn(this) && !this.chrome.reading() {
                 crate::mobile::bezel(ui, rect);
             }
             this.placed = Some(Placed { rect, zoom });
             crate::flash::paint(this, ui, rect, zoom);
             crate::last_state::paint(this, ui, rect, zoom);
             this.page_input(ui, &resp, rect, zoom);
+            crate::phone_filters::pills(this, ui, rect, zoom);
+            crate::phone::fingers(this, ui, &resp, view, Vec2::new(pw, ph));
+            crate::phone_visual::finger(this, ui, &resp, rect, zoom);
             crate::visual_table::show(this, ui, resp.id, rect, zoom);
             crate::point_keys::paint(this, ui, rect, zoom);
             crate::cell_select::paint(this, ui, rect, zoom);
@@ -3891,7 +4085,12 @@ impl App {
                 this.loaded = r;
             }
         };
-        if phone.is_some() {
+        crate::phone::begin(self, page, phone.is_some(), avail);
+        if whole && focused.is_some() {
+            crate::phone_visual::page(self, ui, |app, ui, zoom| render_at(app, ui, zoom));
+        } else if crate::phone::places(self, ui.ctx()) {
+            crate::phone::page(self, ui, Vec2::new(pw, ph), render_at);
+        } else if phone.is_some() {
             // the phone canvas: portrait, scrolled down when its visuals go further
             // its rendered image kept within MAX_ZOOMED pixels high (the edited canvas is 3600)
             let zoom = crate::mobile::zoom(self, avail).min(MAX_ZOOMED / (ph * ppp).max(1.0));
@@ -3935,14 +4134,16 @@ impl App {
                 });
             });
         } else {
-            let zoom = ((avail.x - 32.0).max(50.0) / pw)
-                .min((avail.y - 32.0).max(50.0) / ph)
+            // a page that turns by itself has the whole window
+            let edge = if self.playing() { 0.0 } else { 32.0 };
+            let zoom = ((avail.x - edge).max(50.0) / pw)
+                .min((avail.y - edge).max(50.0) / ph)
                 .clamp(0.05, 8.0);
             ui.vertical_centered(|ui| {
                 // Format › Canvas settings › Vertical alignment: Top puts the page at the top
                 let top = pv.get("vertical_alignment").and_then(Value::as_str) == Some("top");
                 let pad = if top {
-                    16.0
+                    edge / 2.0
                 } else {
                     ((avail.y - ph * zoom) / 2.0).max(0.0)
                 };
@@ -4042,16 +4243,37 @@ impl App {
         view: Option<u64>,
     ) {
         // DeckCraft's slide shadow under the page
-        let shadow = Tokens::of(self.prefs.theme).shadow;
-        ui.painter().rect_filled(
-            rect.translate(Vec2::new(0.0, 1.5)).expand(1.0),
-            CornerRadius::same(2),
-            shadow,
-        );
+        // (none where the page's ground goes on around it)
+        if !(crate::phone_visual::shown(self, ui.ctx())
+            || crate::mobile::drawn(self) && self.chrome.reading())
+        {
+            let shadow = Tokens::of(self.prefs.theme).shadow;
+            ui.painter().rect_filled(
+                rect.translate(Vec2::new(0.0, 1.5)).expand(1.0),
+                CornerRadius::same(2),
+                shadow,
+            );
+        }
         let view = view
-            .or_else(|| crate::focus::current(self).map(|f| f.view_key()))
+            .or_else(|| crate::focus::view_key(self))
             .or_else(|| crate::mobile::view_key(self))
             .unwrap_or(0);
+        // a phone's page is one long picture: no higher than its graphics take
+        let whole_scale = scale;
+        let scale = if crate::phone::reads(self, ui.ctx()) {
+            // (the picture's sides are rounded up)
+            let side = ui.ctx().input(|i| i.max_texture_side).max(256) as f32 - 2.0;
+            let longest = rect.size().max_elem() * ui.ctx().pixels_per_point();
+            let least = if crate::phone_tiles::wanted(self, ui) {
+                // small and whole first, then sharp piece by piece
+                1.0 / ui.ctx().pixels_per_point()
+            } else {
+                1.0
+            };
+            scale * (side / longest.max(1.0)).min(least)
+        } else {
+            scale
+        };
         let pointer = self.pointer.clone();
         // the tables' rows past the snapshot's: the windows the reader scrolled to (#35)
         let further = crate::visual_rows::update(self, page);
@@ -4076,6 +4298,23 @@ impl App {
             p.now = now;
             p.get_at(loaded, key, pointer.as_ref(), &gantt, &scroll, &further)
         });
+        let whole = got.as_ref().is_some_and(|r| r.0 == key);
+        let got = if whole {
+            got
+        } else if view == 0 && crate::canvas::keeps_live(self, page, key.seq) {
+            None
+        } else {
+            // a resize's next drawing is being made: the last one drawn, even when it came too
+            // late to be the one asked for
+            got.or_else(|| {
+                let live = |k: &Key| k.page == page && crate::canvas::is_live_view(self, k.view);
+                let pages = self
+                    .pages
+                    .as_ref()
+                    .filter(|_| crate::canvas::is_live_view(self, view));
+                pages.and_then(|p| p.last_asked(live))
+            })
+        };
         if let Some(r) = got {
             self.shown = Some(r);
         }
@@ -4083,6 +4322,20 @@ impl App {
         if let Some(wait) = self.pages.as_ref().and_then(Pages::easing) {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_secs_f64(wait));
+        }
+        if whole && self.playing() {
+            let next = crate::play::next_page(self).filter(|_| view == 0);
+            let now = (key.seq, page, key.scale_milli);
+            if crate::play::drawn(self, ui.ctx(), now, next)
+                && let Some(next) = next
+            {
+                let further = crate::visual_rows::ahead(self, next);
+                let then = Key { page: next, ..key }.with_pointer(None).with_rows(&further);
+                let asked = self.pages.as_mut();
+                if asked.is_some_and(|p| p.prepare(loaded, then, &gantt, &scroll, further)) {
+                    crate::play::asked_ahead(self, key.seq, next, key.scale_milli);
+                }
+            }
         }
         // a map asked for its details while it was drawn: the next frame fetches them
         if bicraft_parts::wanted() {
@@ -4095,6 +4348,12 @@ impl App {
             ui.painter().rect_filled(rect, 0.0, Color32::WHITE);
             return;
         };
+        // a phone goes from the page to a visual and back: neither stands in for the other, stretched
+        if k.view != view && crate::phone::reads(self, ui.ctx()) {
+            ui.painter()
+                .rect_filled(rect, 0.0, crate::phone_visual::ground(self).0);
+            return;
+        }
         match r {
             Ok(img) => {
                 if self.texture.as_ref().map(|t| t.0) != Some(k) {
@@ -4117,12 +4376,26 @@ impl App {
                 }
                 if let Some((_, t)) = &self.texture {
                     let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-                    let at = if k == key {
+                    let at = if k == key && scale == whole_scale {
                         texel_rect(rect, [img.width, img.height], ui.ctx().pixels_per_point())
                     } else {
                         rect
                     };
                     ui.painter().image(t.id(), at, uv, Color32::WHITE);
+                }
+                if k == key && crate::phone_tiles::wanted(self, ui) {
+                    let sharp = Key::new(key.seq, key.page, whole_scale);
+                    let sharp = Key {
+                        scale_milli: sharp.scale_milli,
+                        pointer: 0,
+                        ..key
+                    };
+                    let with = crate::phone_tiles::With {
+                        gantt: &gantt,
+                        scroll: &scroll,
+                        further: &further,
+                    };
+                    crate::phone_tiles::draw(self, ui, loaded, sharp, rect, &with);
                 }
                 // a black page on the black high-contrast canvas: its edge outlined
                 if self.prefs.theme == Brightness::HighContrast {
@@ -4231,6 +4504,16 @@ impl App {
             }
             HitAction::None | HitAction::Menu(_) => {
                 self.popup = None;
+                // a mark of an event with a link opens it, as a button does
+                if let HitAction::Menu(m) = &hit.action
+                    && let Some(url) = crate::point_keys::event_link(m).filter(|u| !u.is_empty())
+                {
+                    let a = json!({"action": crate::point_keys::OPEN_LINK, "url": url});
+                    if !crate::rich::click_needs_ctrl(self, &a, ctrl) {
+                        self.interact(a.clone());
+                        return Some(a);
+                    }
+                }
                 None
             }
         }
@@ -4246,6 +4529,7 @@ impl App {
         }
         let on_bar = crate::gantt_ui::controls(self, ui, rect, zoom);
         let on_bar = crate::visual_scroll::controls(self, ui, rect, zoom) || on_bar;
+        let on_bar = crate::map_moves::controls(self, ui, rect, zoom) || on_bar;
         if !on_bar
             && let Some(p) = resp.hover_pos()
             && let Some((img, at)) = self.page_at(p)
@@ -4257,6 +4541,14 @@ impl App {
     }
 
     fn page_input(&mut self, ui: &egui::Ui, resp: &egui::Response, rect: Rect, zoom: f32) {
+        if crate::play::unattended(self, ui.ctx()) {
+            self.pointer = None;
+            crate::keyboard::canvas_page(self, resp);
+            if !crate::mobile::drawn(self) {
+                crate::visual_focus::draw(self, ui, rect, zoom);
+            }
+            return;
+        }
         if self.shell.view_only {
             self.page_shown(ui, resp, rect, zoom);
             return;
@@ -4264,6 +4556,10 @@ impl App {
         // the cells selected on a table or matrix: dropped when its data changes (G190)
         crate::cell_select::frame(self);
         crate::menus::on_page(self, ui, resp, rect, zoom);
+        // a visual whose zones are laid out by hand takes the page's pointer (zones_ui.rs)
+        if crate::zones_ui::controls(self, ui, rect, zoom) {
+            return;
+        }
         // drill icons over the hovered visual, report-page tooltips (drill.rs)
         let on_icon = crate::drill::header(self, ui, rect, zoom);
         // a matrix's +/- buttons as labelled widgets (the accessibility tree), clickable
@@ -4282,6 +4578,8 @@ impl App {
         crate::slicer_items::controls(self, ui, rect, zoom);
         // the scroll bar of a table, matrix or multi-row card: thumb, track and wheel (#35)
         let on_icon = crate::visual_scroll::controls(self, ui, rect, zoom) || on_icon;
+        // a BIcraft Map moved and brought nearer by the wheel, a drag, two fingers, its buttons
+        let on_icon = crate::map_moves::controls(self, ui, rect, zoom) || on_icon;
         // the headers and rows of a visual shown as a table (G46)
         let on_icon = crate::focus_table::controls(self, ui, rect, zoom) || on_icon;
         let hovered = resp
@@ -4306,7 +4604,8 @@ impl App {
             && !crate::optimize_ui::visual_pending(self, h.visual)
         {
             crate::data_tip::guide(ui, rect, zoom, h.stop);
-            if !page_tip {
+            // (a phone says it over the drawing, clear of the finger)
+            if !page_tip && !crate::phone_visual::shown(self, ui.ctx()) {
                 crate::data_tip::show_hover(self, ui, h, *p);
             }
         }
@@ -4338,10 +4637,16 @@ impl App {
                 crate::focus::end_spotlight(self);
                 return;
             }
+            if crate::phone_visual::tapped(self, ui.ctx(), pos) {
+                return;
+            }
             let ctrl = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
             // a table's or matrix's cell joins the cell selection; Shift+click only extends it
             let shift = ui.input(|i| i.modifiers.shift);
             if crate::cell_select::click(self, pos, ctrl, shift) {
+                return;
+            }
+            if crate::phone::tapped(self, ui.ctx(), pos) {
                 return;
             }
             if let Some(hit) = crate::press::clicked_hit(self, pos) {
@@ -4352,6 +4657,9 @@ impl App {
 
     fn popup_ui(&mut self, ctx: &egui::Context) {
         let l = self.lang;
+        crate::phone::listed(self);
+        // (in a window as narrow as a phone: a sheet at its foot, for a thumb)
+        let sheet = crate::phone::reads(self, ctx);
         // a dropdown slicer's list is a group named after the slicer (G173)
         let slicer_name = self.popup.as_ref().and_then(|p| {
             let v = p.spec.get("visual").and_then(Value::as_str)?;
@@ -4397,135 +4705,147 @@ impl App {
         let mut scrolled: Option<usize> = None;
         let mut send: Option<Value> = None;
         let mut close = false;
-        let ctrl = ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
+        let single = p.spec.get("single").and_then(Value::as_bool).unwrap_or(false);
+        // (a finger has no Ctrl: each value of a sheet is on or off by itself)
+        let ctrl = sheet || ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
         let fresh_now = p.fresh;
-        let area = egui::Area::new(egui::Id::unique("bicraft-popup"))
-            .fixed_pos(p.at + Vec2::new(0.0, 8.0))
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    let kind = p
-                        .spec
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    match kind.as_str() {
-                        "dropdown" => {
-                            // single select: radio buttons
-                            let single = p.spec.get("single").and_then(Value::as_bool).unwrap_or(false);
-                            let group = egui::UiBuilder::new()
-                                .accessibility_role(if single {
-                                    egui::accesskit::Role::RadioGroup
-                                } else {
-                                    egui::accesskit::Role::Group
-                                })
-                                .accessibility_label(slicer_name.clone().unwrap_or_default());
-                            let reads = crate::slicer_dropdown::Reads {
-                                further,
-                                held_search: held_search.as_deref(),
-                                refused: refused.as_deref(),
-                                rtl,
-                            };
-                            let done = crate::slicer_dropdown::list(ui, p, group, &reads, ctrl, l);
-                            send = done.send;
-                            scrolled = done.scrolled;
-                            // opened from the keyboard: the first item takes the focus
-                            if p.keys
-                                && fresh_now
-                                && let Some(r) = done.first
-                            {
-                                r.request_focus();
-                            }
-                        }
-                        "range" => {
-                            let is_date = p.spec.get("is_date").and_then(Value::as_bool).unwrap_or(false);
-                            let hint = if is_date { "YYYY-MM-DD" } else { "" };
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    crate::text_box::TextEdit::singleline(&mut p.from)
-                                        .desired_width(110.0)
-                                        .hint_text(hint),
-                                )
-                                .accessible_name(l.t("From", "De##start of a range"));
-                                ui.add(
-                                    crate::text_box::TextEdit::singleline(&mut p.to)
-                                        .desired_width(110.0)
-                                        .hint_text(hint),
-                                )
-                                .accessible_name(l.t("To", "À##end of a range"));
-                            });
-                            ui.horizontal(|ui| {
-                                if ui.button(l.t("Apply", "Appliquer")).clicked() {
-                                    send = Some(p.range_action());
-                                }
-                                if ui.button(l.t("Clear", "Effacer")).clicked() {
-                                    send = Some(p.action("slicer_clear", json!({})));
-                                }
-                            });
-                        }
-                        "relative" => {
-                            ui.horizontal(|ui| {
-                                egui::ComboBox::from_id_salt("bicraft-rel-range")
-                                    .selected_text(p.range.clone())
-                                    .show_ui(ui, |ui| {
-                                        for r in ["last", "next", "this"] {
-                                            ui.selectable_value(&mut p.range, r.to_string(), r);
-                                        }
-                                    })
-                                    .response
-                                    .accessible_name(
-                                        l.t("Before or after today", "Avant ou après aujourd'hui"),
-                                    );
-                                ui.add(
-                                    crate::text_box::TextEdit::singleline(&mut p.duration)
-                                        .desired_width(40.0),
-                                )
-                                .accessible_name(l.t("How many", "Combien"));
-                                egui::ComboBox::from_id_salt("bicraft-rel-period")
-                                    .selected_text(p.period.clone())
-                                    .show_ui(ui, |ui| {
-                                        for r in PERIODS {
-                                            ui.selectable_value(&mut p.period, r.to_string(), r);
-                                        }
-                                    })
-                                    .response
-                                    .accessible_name(l.t("Unit of time", "Unité de temps"));
-                            });
-                            ui.horizontal(|ui| {
-                                if ui.button(l.t("Apply", "Appliquer")).clicked() {
-                                    send = Some(p.relative_action());
-                                }
-                                if ui.button(l.t("Clear", "Effacer")).clicked() {
-                                    send = Some(p.action("slicer_clear", json!({})));
-                                }
-                            });
-                        }
-                        "text" => {
-                            let r = ui
-                                .add(crate::text_box::TextEdit::singleline(&mut p.text).char_limit(1000))
-                                .accessible_name(l.t("Text to find", "Texte à rechercher"));
-                            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            ui.horizontal(|ui| {
-                                if ui.button(l.t("Apply", "Appliquer")).clicked() || enter {
-                                    send = Some(p.action("slicer_text", json!({"text": p.text})));
-                                }
-                                if ui.button(l.t("Clear", "Effacer")).clicked() {
-                                    send = Some(p.action("slicer_text", json!({"text": ""})));
-                                }
-                            });
-                        }
-                        "decomp_expand" => {
-                            send = crate::decomp_ui::popup(ui, &p.spec, fresh_now, l);
-                            // Escape closes it, as a menu
-                            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                                close = true;
-                            }
-                        }
-                        _ => close = true,
+        let at = if sheet {
+            crate::phone::sheet(ctx)
+        } else {
+            egui::Area::new(egui::Id::unique("bicraft-popup"))
+                .fixed_pos(p.at + Vec2::new(0.0, 8.0))
+                .order(egui::Order::Foreground)
+        };
+        let area = at.show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                if sheet {
+                    crate::phone::thumbs(ui);
+                    ui.set_width(ui.available_width());
+                    let name = slicer_name.clone().unwrap_or_default();
+                    let (clear, shut) = crate::phone::sheet_title(ui, l, &name);
+                    if clear {
+                        send = Some(p.action("slicer_clear", json!({})));
                     }
-                });
+                    close |= shut;
+                }
+                let kind = p
+                    .spec
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                match kind.as_str() {
+                    "dropdown" => {
+                        // single select: radio buttons
+                        let group = egui::UiBuilder::new()
+                            .accessibility_role(if single {
+                                egui::accesskit::Role::RadioGroup
+                            } else {
+                                egui::accesskit::Role::Group
+                            })
+                            .accessibility_label(slicer_name.clone().unwrap_or_default());
+                        let reads = crate::slicer_dropdown::Reads {
+                            further,
+                            held_search: held_search.as_deref(),
+                            refused: refused.as_deref(),
+                            rtl,
+                        };
+                        let done = crate::slicer_dropdown::list(ui, p, group, &reads, ctrl, l);
+                        send = done.send;
+                        scrolled = done.scrolled;
+                        // opened from the keyboard: the first item takes the focus
+                        if p.keys
+                            && fresh_now
+                            && let Some(r) = done.first
+                        {
+                            r.request_focus();
+                        }
+                    }
+                    "range" => {
+                        let is_date = p.spec.get("is_date").and_then(Value::as_bool).unwrap_or(false);
+                        let hint = if is_date { "YYYY-MM-DD" } else { "" };
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                crate::text_box::TextEdit::singleline(&mut p.from)
+                                    .desired_width(110.0)
+                                    .hint_text(hint),
+                            )
+                            .accessible_name(l.t("From", "De##start of a range"));
+                            ui.add(
+                                crate::text_box::TextEdit::singleline(&mut p.to)
+                                    .desired_width(110.0)
+                                    .hint_text(hint),
+                            )
+                            .accessible_name(l.t("To", "À##end of a range"));
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.button(l.t("Apply", "Appliquer")).clicked() {
+                                send = Some(p.range_action());
+                            }
+                            if ui.button(l.t("Clear", "Effacer")).clicked() {
+                                send = Some(p.action("slicer_clear", json!({})));
+                            }
+                        });
+                    }
+                    "relative" => {
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("bicraft-rel-range")
+                                .selected_text(p.range.clone())
+                                .show_ui(ui, |ui| {
+                                    for r in ["last", "next", "this"] {
+                                        ui.selectable_value(&mut p.range, r.to_string(), r);
+                                    }
+                                })
+                                .response
+                                .accessible_name(l.t("Before or after today", "Avant ou après aujourd'hui"));
+                            ui.add(
+                                crate::text_box::TextEdit::singleline(&mut p.duration).desired_width(40.0),
+                            )
+                            .accessible_name(l.t("How many", "Combien"));
+                            egui::ComboBox::from_id_salt("bicraft-rel-period")
+                                .selected_text(p.period.clone())
+                                .show_ui(ui, |ui| {
+                                    for r in PERIODS {
+                                        ui.selectable_value(&mut p.period, r.to_string(), r);
+                                    }
+                                })
+                                .response
+                                .accessible_name(l.t("Unit of time", "Unité de temps"));
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.button(l.t("Apply", "Appliquer")).clicked() {
+                                send = Some(p.relative_action());
+                            }
+                            if ui.button(l.t("Clear", "Effacer")).clicked() {
+                                send = Some(p.action("slicer_clear", json!({})));
+                            }
+                        });
+                    }
+                    "text" => {
+                        let r = ui
+                            .add(crate::text_box::TextEdit::singleline(&mut p.text).char_limit(1000))
+                            .accessible_name(l.t("Text to find", "Texte à rechercher"));
+                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        ui.horizontal(|ui| {
+                            if ui.button(l.t("Apply", "Appliquer")).clicked() || enter {
+                                send = Some(p.action("slicer_text", json!({"text": p.text})));
+                            }
+                            if ui.button(l.t("Clear", "Effacer")).clicked() {
+                                send = Some(p.action("slicer_text", json!({"text": ""})));
+                            }
+                        });
+                    }
+                    "decomp_expand" => {
+                        send = crate::decomp_ui::popup(ui, &p.spec, fresh_now, l);
+                        // Escape closes it, as a menu
+                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            close = true;
+                        }
+                    }
+                    _ => close = true,
+                }
             });
+        });
         // a click elsewhere closes it, as in the viewer
         let fresh = std::mem::replace(&mut p.fresh, false);
         if !fresh && area.response.clicked_elsewhere() && send.is_none() {
@@ -4541,7 +4861,11 @@ impl App {
             self.scroll.insert(v, first);
         }
         if let Some(a) = send {
-            self.popup = None;
+            // a sheet stays for the next value: it is closed by its button, or a tap beside it
+            let stays = sheet && a.get("action").and_then(Value::as_str) == Some("slicer_toggle");
+            if !stays || single {
+                self.popup = None;
+            }
             self.interact(a);
         } else if close {
             self.popup = None;

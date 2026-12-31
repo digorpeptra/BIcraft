@@ -85,6 +85,38 @@ fn command(
     r.rect
 }
 
+/// The saved file the server offers this window, and whether changes are not in it.
+pub(crate) fn saved_path(app: &App) -> Option<(String, bool)> {
+    app.shell.download.as_ref()?;
+    let d = app.loaded.as_ref()?.snap.pointer("/source/download")?;
+    let path = d.get("path")?.as_str().filter(|p| !p.is_empty())?;
+    let unsaved = d.get("unsaved").and_then(|u| u.as_bool()) == Some(true);
+    Some((path.to_string(), unsaved))
+}
+
+/// Gives the saved file to the browser, and says so.
+pub(crate) fn download(app: &mut App) {
+    let l = app.lang;
+    let Some((path, unsaved)) = saved_path(app) else {
+        return;
+    };
+    if let Some(d) = &app.shell.download {
+        d(&path);
+    }
+    app.status = if unsaved {
+        l.t(
+            "Downloading the saved file, without the unsaved changes",
+            "Téléchargement du fichier enregistré, sans les modifications non enregistrées",
+        )
+    } else {
+        l.t(
+            "Downloading the saved file",
+            "Téléchargement du fichier enregistré",
+        )
+    }
+    .to_string();
+}
+
 /// The window's width from which the saved file's button shows its words beside its icon.
 const WORDS_FROM: f32 = 1000.0;
 
@@ -125,22 +157,12 @@ pub fn saved_file(app: &mut App, ui: &mut Ui) {
                 tip
             }
         };
+        // (under Share at the foot of an upright phone)
+        if !path.is_empty() && crate::phone_foot::holds(app, ui.ctx()) {
+            return;
+        }
         if file_button(ui, app, Icon::Save, label, &tip, !path.is_empty(), unsaved) {
-            if let Some(d) = &app.shell.download {
-                d(&path);
-            }
-            app.status = if unsaved {
-                l.t(
-                    "Downloading the saved file, without the unsaved changes",
-                    "Téléchargement du fichier enregistré, sans les modifications non enregistrées",
-                )
-            } else {
-                l.t(
-                    "Downloading the saved file",
-                    "Téléchargement du fichier enregistré",
-                )
-            }
-            .to_string();
+            download(app);
         }
     } else if app.shell.open_in_desktop.is_some() {
         let desktop = snap.pointer("/source/desktop");
@@ -208,7 +230,8 @@ fn no_download(l: Lang, why: &str) -> String {
 /// The saved file's button, with a dot when the session has changes the file does not hold; its
 /// words when the window has room. True when clicked.
 fn file_button(ui: &mut Ui, app: &App, icon: Icon, label: &str, tip: &str, on: bool, unsaved: bool) -> bool {
-    let r = if ui.ctx().content_rect().width() >= WORDS_FROM {
+    // (its words also in the menu of a narrow window)
+    let r = if ui.ctx().content_rect().width() >= WORDS_FROM || crate::phone::narrow(ui.ctx()) {
         widgets::small_button(ui, icon, label, on, false)
     } else {
         widgets::icon_toggle(ui, icon, label, on, false)
@@ -261,7 +284,7 @@ fn opened(app: &mut App, ui: &Ui) {
 }
 
 /// The three themes, in the menu's order.
-fn themes(l: Lang) -> [(Brightness, &'static str); 3] {
+pub(crate) fn themes(l: Lang) -> [(Brightness, &'static str); 3] {
     [
         (Brightness::Light, l.t("Light", "Clair")),
         (Brightness::Dark, l.t("Dark", "Sombre")),

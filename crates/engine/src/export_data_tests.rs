@@ -3847,3 +3847,94 @@ fn a_csv_export_sorts_text_as_desktop_does() {
         .collect();
     assert_eq!(ours, desktop);
 }
+
+/// The underlying data of a line by day of `calendar_shop`, the first `rows` of them, with `measures` alone beside its first
+/// one: the file, and the cells of which a row was made.
+fn first_underlying(measures: &[&str], rows: usize, cap: Option<usize>) -> (Vec<Vec<String>>, usize) {
+    let mut s = calendar_shop();
+    for m in ["Amt", "YTD", "PY", "OfT1", "Over50", "Size"] {
+        if !measures.contains(&m) {
+            run(&mut s, "measure.set", json!({"name": m, "hidden": true}));
+        }
+    }
+    run(
+        &mut s,
+        "report.settings",
+        json!({"export_data": "AllowSummarizedAndUnderlying"}),
+    );
+    let fields = json!([
+        {"role": "Category", "field": "Cal[Date]"},
+        {"role": "Y", "field": format!("[{}]", measures[0])}
+    ]);
+    let v = add_visual(&mut s, "lineChart", fields);
+    let out = tmp("first-underlying.csv");
+    let p = json!({"visual": v, "kind": "underlying", "out": out.display().to_string()});
+    super::set_rows(Some(rows));
+    crate::preview::set_export_caps(cap, None);
+    crate::preview::rows_made();
+    let mut r = Err(String::new());
+    crate::preview::by_blocks(|| r = s.execute("visual.export_data", &p));
+    crate::preview::set_export_caps(None, None);
+    super::set_rows(None);
+    let made = crate::preview::rows_made();
+    r.unwrap_or_else(|e| panic!("{measures:?}: {e}"));
+    (read_csv(&out), made)
+}
+
+/// Each day is crossed with each sale, and `Size` has a value everywhere: 1.4 million rows, of which 100 are written.
+#[test]
+fn an_export_makes_the_rows_it_writes_and_no_others() {
+    let (rows, made) = first_underlying(&["Amt", "Size"], 100, None);
+    assert_eq!(rows.len(), 101);
+    assert!(made <= 1_000, "{made} rows made for 100");
+}
+
+/// The sales of a day a year before are among those of two days, not of every day; so are those of a condition on a
+/// column that is exported too.
+#[test]
+fn an_export_of_other_days_or_values_looks_at_the_rows_that_may_have_one() {
+    for measures in [["Amt", "PY"], ["Amt", "OfT1"]] {
+        let (rows, made) = first_underlying(&measures, 200, Some(1_000));
+        assert_eq!(rows.len(), 201, "{measures:?}");
+        assert!(made <= 2_000, "{measures:?}: {made} cells for 200 rows");
+    }
+}
+
+/// Listing the combinations of a large table takes longer than a visual shown may: an export has its own time for it.
+#[test]
+fn an_export_lists_its_combinations_in_its_own_time() {
+    let _cap = TimeCap::set(std::time::Duration::ZERO);
+    for measures in [["Amt", "Size"], ["Amt", "OfT1"]] {
+        let (rows, _) = first_underlying(&measures, 100, None);
+        assert_eq!(rows.len(), 101, "{measures:?}");
+    }
+}
+
+/// A file of many rows takes seconds to write: it is left when who asked for it is gone.
+#[test]
+fn a_file_being_written_stops_when_its_caller_left() {
+    let looked = std::cell::Cell::new(0);
+    // (they leave while the rows are written)
+    let left = || looked.replace(looked.get() + 1) > 2;
+    let loc = bicraft_locale::Locale::en_us();
+    let cols = [super::Col::text("N")];
+    let rows = vec![json!(["a"]); 10 * super::ROWS_AT_ONCE];
+    assert_eq!(
+        super::csv(&cols, &rows, loc, &|_, _| None, &left),
+        Err(crate::CANCELLED.to_string())
+    );
+    looked.set(0);
+    let sheet = super::Sheet {
+        note: None,
+        head: &[],
+        cols: &cols,
+        rows: &rows,
+        merges: &[],
+        truncated: false,
+        rtl: false,
+        loc,
+        own: &|_, _| None,
+        stopped: &left,
+    };
+    assert_eq!(super::xlsx(&sheet).err().as_deref(), Some(crate::CANCELLED));
+}
