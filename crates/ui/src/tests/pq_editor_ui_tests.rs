@@ -118,7 +118,7 @@ fn editor(h: &Harness<'_, App>) -> crate::pq_editor::Editor {
 }
 
 /// The preview's column names, once it is read.
-fn preview_columns(h: &mut Harness<'_, App>) -> Vec<String> {
+pub(super) fn preview_columns(h: &mut Harness<'_, App>) -> Vec<String> {
     until(h, "the preview", |a| {
         a.cmd
             .pq
@@ -158,7 +158,7 @@ fn table_columns(h: &Harness<'_, App>, table: &str) -> Vec<String> {
 }
 
 /// Opens the editor with Home › Transform data, on Sales at its last step.
-fn opened(lang: &str, button: &str) -> Harness<'static, App> {
+pub(super) fn opened(lang: &str, button: &str) -> Harness<'static, App> {
     let mut h = app(lang);
     click(&mut h, button);
     assert_eq!(count_sent(&h, "query.list"), 1);
@@ -1536,7 +1536,8 @@ fn the_queries_and_the_steps_menus_copy_edit_rename_insert_and_delete() {
         egui::OutputCommand::CopyText(t) => Some(t.clone()),
         _ => None,
     });
-    assert_eq!(copied, Some(cities.clone()));
+    // under its name, which Paste gives the query again
+    assert_eq!(copied, Some(format!("// Cities\n{cities}")));
     steps(&mut h, 2);
     h.get_by_label("Cities").click_secondary();
     steps(&mut h, 3);
@@ -1866,10 +1867,28 @@ fn the_queries_menu_moves_pastes_and_shows_properties() {
     let e = editor(&h);
     let q = e.queries.last().expect("the query pasted");
     assert_eq!((q.name.as_str(), q.draft.as_str()), ("Query1", pasted));
+    // a query copied here comes back under its name, numbered beside the one it was copied from
+    h.event(egui::Event::Paste(format!("// Towns\n{pasted}\n")));
+    idle(&mut h);
+    h.event(egui::Event::Paste(crate::pq_editor::copied_query(
+        "Towns", pasted,
+    )));
+    idle(&mut h);
+    let e = editor(&h);
+    let last: Vec<(&str, &str)> = e
+        .queries
+        .iter()
+        .skip(3)
+        .map(|q| (q.name.as_str(), q.draft.as_str()))
+        .collect();
+    assert_eq!(last, [("Towns", pasted), ("Towns (2)", pasted)]);
     // Close & Apply writes the order and the description
     click(&mut h, "Close & Apply");
     let p = last_sent(&h, "query.apply").expect("Close & Apply");
-    assert_eq!(p["order"], json!(["Cities", "Sales", "Query1"]));
+    assert_eq!(
+        p["order"],
+        json!(["Cities", "Sales", "Query1", "Towns", "Towns (2)"])
+    );
     assert_eq!(
         p["descriptions"],
         json!([{"name": "Cities", "description": "Where we sell"}])

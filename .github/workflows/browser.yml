@@ -1,4 +1,4 @@
-# Browser: the browser app and the embedded report in a real Chromium (docs/ci.md "The browser
+# Browser: the browser app and the embedded report in a real Chromium (docs/dev/checks.md "The browser
 # tests"). They need the app built for the browser and embedded in bicraft-cli, which no job of the
 # gate makes.
 #
@@ -9,7 +9,7 @@
 # - keeps the screenshots when a test fails.
 #
 # Runs once a day on main and on demand (Actions > Browser > Run workflow). Firefox and WebKitGTK are
-# run by hand (docs/ci.md).
+# run by hand (docs/dev/checks.md).
 name: Browser
 
 on:

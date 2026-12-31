@@ -623,7 +623,7 @@ const MAX_PATH_STEPS: usize = 100_000;
 
 /// The roles whose fields must be "hierarchically related" (`areHierarchicallyRelated` in a
 /// condition): one table, or tables Desktop can walk along one chain of active relationships
-/// from the first field's table (`docs/formats/visual-roles-bb.md`, "Kinds and relationships").
+/// from the first field's table (`docs/formats/visual-roles-bb.md`, "Accepted combinations").
 /// Desktop 2.158 shows "fields that don't have a supported set of relationships" otherwise.
 fn check_related(model: &SemanticModel, visual_type: Typed<'_>, fields: &[FieldBinding]) -> Vec<RoleIssue> {
     let mut out = Vec::new();

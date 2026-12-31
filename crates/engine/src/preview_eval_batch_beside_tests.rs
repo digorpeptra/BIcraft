@@ -1,5 +1,6 @@
 //! The questions of a suite of tests answered by the plan too, beside the evaluator's answers: with `BICRAFT_BESIDE=FILE`,
-//! what differs or is left to the evaluator is written to that file, one JSON line each (`docs/batch-evaluation.md`).
+//! what differs or is left to the evaluator is written to that file, one JSON line each (`docs/dev/engine.md`,
+//! "Random comparisons").
 //!
 //! `BICRAFT_BESIDE=/tmp/beside.jsonl cargo test -p bicraft-engine --lib`: tests that count what is read may fail then, as each
 //! question is asked again. With `BICRAFT_SLOWER=FILE`, those that take the plan over 1.5 times as long, and over 5 ms.

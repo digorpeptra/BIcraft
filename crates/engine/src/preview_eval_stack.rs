@@ -8,10 +8,11 @@
 //! - An evaluation starts with [`START`] bytes at least ([`ample`]), so that everyday measures and
 //!   the rows they iterate never look for more.
 //! - Where less than [`LOW`] bytes are left ([`Engine::roomy`]), it goes on in another part of [`PART`] bytes,
-//!   given back when that level returns.
+//!   given back when that level returns; a half, a quarter or an eighth of one where the memory
+//!   it may use has no room for more (G1040), twice [`LOW`] at least.
 //! - Where the calls have a stack that no program can enlarge (WebAssembly: the browser's own, about 1 MB), the
 //!   levels are counted instead, and past [`MAX_LEVELS`] the measure is refused (G962).
-//! - An evaluation takes at most [`MAX_PARTS`] of them, counted in its memory; past that, or past
+//! - An evaluation takes at most [`MOST`] bytes of them, counted in its memory; past that, or past
 //!   the memory it may use, the measure is refused: no input overflows the stack.
 
 use super::super::Fail;
@@ -26,8 +27,8 @@ const LOW: usize = 1 << 20;
 const START: usize = 4 << 20;
 /// The bytes of a part.
 const PART: usize = 16 << 20;
-/// Most parts of one evaluation, besides the one it starts in.
-const MAX_PARTS: usize = 16;
+/// Most bytes of the parts of one evaluation, besides the one it starts in.
+const MOST: usize = 16 * PART;
 /// Most levels of one evaluation where its calls have a stack of a fixed size. A nested measure takes one level of the
 /// evaluator, two to four of the plan by blocks. At 600, some shapes still filled the stack of a worker in Chromium.
 const MAX_LEVELS: usize = 300;
@@ -57,18 +58,18 @@ pub(crate) fn with_fixed_calls<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// The sizes that hold: [`LOW`], [`PART`] and [`MAX_PARTS`].
+/// The sizes that hold: [`LOW`], [`PART`] and [`MOST`].
 #[derive(Clone, Copy)]
 struct Sizes {
     low: usize,
     part: usize,
-    parts: usize,
+    most: usize,
 }
 
 const SIZES: Sizes = Sizes {
     low: LOW,
     part: PART,
-    parts: MAX_PARTS,
+    most: MOST,
 };
 
 #[cfg(not(test))]
@@ -161,27 +162,56 @@ fn another_part_in<'c, 'a: 'c, S, R, E: From<Fail>>(
     f: impl FnOnce(&mut S) -> Result<R, E>,
 ) -> Result<R, E> {
     let own = engine(of);
-    if own.stack_parts >= if fixed() { MAX_LEVELS } else { sizes().parts } {
+    if own.stack_levels >= MAX_LEVELS && fixed() || own.stack_bytes >= sizes().most {
         return Err(Fail::Unsupported("measure references nest too deeply".into()).into());
     }
     let low = stacker::remaining_stack().is_none_or(|left| left < sizes().low);
-    let _held = match low {
-        true => Some(own.charge_bytes(&|| "measures nested deep".to_string(), sizes().part)?),
-        false => None,
+    let (bytes, _held) = match low {
+        true => {
+            let (bytes, held) = own.stack_part()?;
+            (bytes, Some(held))
+        }
+        false => (0, None),
     };
-    own.stack_parts = own.stack_parts.saturating_add(1);
+    own.stack_levels = own.stack_levels.saturating_add(1);
+    own.stack_bytes = own.stack_bytes.saturating_add(bytes);
     #[cfg(test)]
     if low {
         count_part();
     }
     let r = if low {
-        stacker::grow(sizes().part, || f(of))
+        stacker::grow(bytes, || f(of))
     } else {
         f(of)
     };
     let own = engine(of);
-    own.stack_parts = own.stack_parts.saturating_sub(1);
+    own.stack_levels = own.stack_levels.saturating_sub(1);
+    own.stack_bytes = own.stack_bytes.saturating_sub(bytes);
     r
+}
+
+/// What the parts of the stack are called where their memory is refused.
+const NESTED: &str = "the stack of measures nested deep";
+
+/// Whether `why`, a refusal of memory, is that of the stack: it takes the same for fewer rows.
+pub(super) fn is_of_the_stack(why: &str) -> bool {
+    why.contains(NESTED)
+}
+
+impl Engine<'_, '_> {
+    /// The memory of one more part of the stack: a whole one, or the largest there is room for. What the session keeps is let
+    /// go of for the least one alone.
+    fn stack_part(&mut self) -> Result<(usize, super::mem::Charge), Fail> {
+        let (room, Sizes { low, part, .. }) = (self.mem.room(), sizes());
+        // (one of [`LOW`] bytes would be at its end where it begins, and each level would take another)
+        let least = low.saturating_mul(2).min(part);
+        // (the largest is best, for each keeps [`LOW`] bytes that are not used; what is computed takes some of the room too)
+        let bytes = std::iter::successors(Some(part), |bytes| Some(bytes / 2))
+            .take_while(|bytes| *bytes >= least)
+            .find(|bytes| room >= bytes.saturating_add(bytes / 4))
+            .unwrap_or(least);
+        Ok((bytes, self.charge_bytes(&|| NESTED.to_string(), bytes)?))
+    }
 }
 
 /// Runs `f`, one more level of a walk over an expression that was translated, where the stack has room for it.

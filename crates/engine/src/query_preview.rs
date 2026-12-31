@@ -1,6 +1,6 @@
 //! `query.preview`: the first rows of a Power Query (M) query, evaluated by BIcraft's M evaluator
 //! without loading them into the model, as Power BI Desktop's Power Query editor previews a
-//! query (docs/mcp.md "Query preview").
+//! query (docs/dev/mcp.md "Data view reads").
 //!
 //! The query is a shared expression of the model (a query or a parameter), a table's M
 //! partition, or M text. It is evaluated as `Table.FirstN(<query>, limit + 1)`, so a source that
@@ -15,11 +15,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bicraft_data::m::{Cancel, StepReport, StepReuse, StepStore};
-use bicraft_data::{Limits, SourceOptions, TableData};
+use bicraft_data::replay::Replay;
+use bicraft_data::{Limits, Moment, SourceOptions, TableData};
 use serde_json::{Value, json};
 
 use crate::Session;
 use crate::params::{allow, opt_bool, opt_str};
+use crate::query_diagnostics::For;
 
 /// Rows previewed when `limit` is not given (Power Query's editor shows a thousand).
 const DEFAULT_LIMIT: usize = 1_000;
@@ -90,18 +92,16 @@ pub(crate) fn source(s: &Session, p: &Value) -> Result<(&'static str, String, St
                 .iter()
                 .find(|t| t.name.eq_ignore_ascii_case(n))
                 .ok_or_else(|| crate::not_found::query(model, n))?;
-            let part = match partition {
-                Some(pn) => t
-                    .partitions
-                    .iter()
-                    .find(|x| x.name.eq_ignore_ascii_case(pn))
-                    .ok_or_else(|| crate::not_found::partition(t, pn))?,
-                None => t
-                    .partitions
-                    .iter()
-                    .find(|x| x.source_type.eq_ignore_ascii_case("m"))
-                    .ok_or_else(|| format!("table `{}` has no Power Query (M) partition", t.name))?,
+            let Some(pn) = partition else {
+                let text = crate::refresh_policy::table_query(t)
+                    .ok_or_else(|| format!("table `{}` has no Power Query (M) partition", t.name))?;
+                return Ok(("table", t.name.clone(), text));
             };
+            let part = t
+                .partitions
+                .iter()
+                .find(|x| x.name.eq_ignore_ascii_case(pn))
+                .ok_or_else(|| crate::not_found::partition(t, pn))?;
             if !part.source_type.eq_ignore_ascii_case("m") {
                 return Err(format!(
                     "partition `{}` of table `{}` is `{}`, not Power Query (M)",
@@ -131,6 +131,27 @@ pub(crate) struct Evaluated {
     pub scalar: bool,
     /// The query's steps read from kept tables, and those evaluated.
     pub report: StepReport,
+    /// What its sources answered ([`explain_errors`]).
+    pub replay: Replay,
+}
+
+/// The value at `row` of column `column` as the query gives it: a time of the day without a
+/// date, a date-time with its offset when it has one, any other as a table's value is written.
+pub(crate) fn shown_cell(data: &TableData, column: usize, row: usize) -> Value {
+    let v = data.columns().get(column).and_then(|c| c.values.get(row));
+    let plain = v.map_or(Value::Null, crate::preview::cell_json);
+    let (Some(moment), Value::String(text)) = (data.moment(column, row), &plain) else {
+        return plain;
+    };
+    let (date, time) = text.split_once('T').unwrap_or((text, "00:00:00"));
+    match moment {
+        Moment::Time => json!(time),
+        Moment::Offset(minutes) => {
+            let sign = if minutes < 0 { '-' } else { '+' };
+            let m = minutes.unsigned_abs();
+            json!(format!("{date}T{time}{sign}{:02}:{:02}", m / 60, m % 60))
+        }
+    }
 }
 
 /// `query.preview`; see the module docs.
@@ -144,6 +165,7 @@ pub(crate) fn query_preview(s: &Session, p: &Value) -> Result<Value, String> {
             "limit",
             "data_root",
             "allow_connectors",
+            "external_links",
             "timeout_ms",
             "step",
             "queries",
@@ -182,13 +204,7 @@ pub(crate) fn query_preview(s: &Session, p: &Value) -> Result<Value, String> {
         })
         .collect();
     let rows: Vec<Value> = (0..shown)
-        .map(|i| {
-            Value::Array(
-                cols.iter()
-                    .map(|c| c.values.get(i).map_or(Value::Null, crate::preview::cell_json))
-                    .collect(),
-            )
-        })
+        .map(|i| Value::Array((0..cols.len()).map(|c| shown_cell(&ev.data, c, i)).collect()))
         .collect();
     let mut answer = json!({
         "name": ev.name,
@@ -215,7 +231,7 @@ pub(crate) fn query_preview(s: &Session, p: &Value) -> Result<Value, String> {
             .map(|(c, n)| (c.name.as_str(), *n))
             .collect();
         let names: Vec<&str> = with.iter().map(|(c, _)| *c).collect();
-        let contexts = explain_errors(s, p, limit.saturating_add(1), &names);
+        let contexts = explain_errors(s, p, limit.saturating_add(1), &names, &ev.replay);
         let errors: Vec<Value> = with
             .iter()
             .zip(contexts)
@@ -339,6 +355,8 @@ struct Prepared<'a> {
     started: Instant,
     /// The session's kept step tables, and what this call read and evaluated.
     reuse: StepReuse,
+    /// What the sources answered, for the evaluations after the first.
+    replay: Replay,
     /// The flags that stop this call (a newer preview, the client gone).
     cancel: Cancel,
     /// Query diagnostics over the session, when they run (`query_diagnostics.rs`).
@@ -348,6 +366,8 @@ struct Prepared<'a> {
 impl Prepared<'_> {
     /// The evaluator's options for M text of this query.
     fn opts(&self, text: &str) -> SourceOptions {
+        // (one evaluation for each call)
+        self.replay.again();
         let mut o = crate::datasrc::source_options(
             self.s.model.as_ref(),
             &self.s.privacy,
@@ -356,9 +376,13 @@ impl Prepared<'_> {
             self.root.as_deref(),
             self.limits,
         );
+        let clock = crate::call_scope::began();
+        o.clock_utc_ms = Some(clock);
+        o.clock_local_offset_minutes = Some(crate::clock::offset_at_serial_ms(clock));
         o.connectors = self.connectors.clone();
         o.reuse = Some(self.reuse.clone());
         o.cancel = Some(self.cancel.clone());
+        o.moments = true;
         o.requests = self.recording.as_ref().map(|r| r.log.clone());
         if !self.drafts.is_empty()
             && let Some(m) = self.s.model.as_ref()
@@ -374,9 +398,14 @@ impl Prepared<'_> {
         if let Some(run) = &self.recording {
             let name = p.get("of").and_then(Value::as_str).unwrap_or(&self.name);
             let report = self.reuse.report();
-            self.s
-                .query_diagnostics
-                .end(run, name, self.step.as_deref(), result, &report);
+            self.s.query_diagnostics.end(
+                run,
+                For::Preview,
+                (name, None),
+                self.step.as_deref(),
+                result,
+                &report,
+            );
         }
     }
 
@@ -394,6 +423,11 @@ impl Prepared<'_> {
 /// Reads `p` (`name` | `expression`, `partition`, `step`, `data_root`, `allow_connectors`,
 /// `timeout_ms`, `queries`).
 fn prepare<'a>(s: &'a Session, p: &Value) -> Result<Prepared<'a>, String> {
+    prepare_with(s, p, Replay::default())
+}
+
+/// [`prepare`], with what the sources already answered this command.
+fn prepare_with<'a>(s: &'a Session, p: &Value, replay: Replay) -> Result<Prepared<'a>, String> {
     let timeout = uint(p, "timeout_ms", DEFAULT_TIMEOUT_MS, 1, MAX_TIMEOUT_MS)?;
     let (kind, name, text) = source(s, p)?;
     // the query at one of its applied steps (the Power Query editor's preview of a step)
@@ -408,7 +442,8 @@ fn prepare<'a>(s: &'a Session, p: &Value) -> Result<Prepared<'a>, String> {
     let given_root = crate::datasrc::data_root_param(p)?;
     let root = crate::datasrc::effective_root(&given_root, s.data_root.as_deref());
     let allow_list = crate::refresh::string_list(p, "allow_connectors")?.unwrap_or_default();
-    let (connectors, _logs) = crate::refresh::connectors(s, &allow_list, false)?;
+    let (connectors, _logs) = crate::refresh::connectors(s, &allow_list, opt_bool(p, "external_links")?)?;
+    let connectors = replay.over(&connectors);
     let started = Instant::now();
     // intermediate tables may be larger than the preview: the default row cap applies to them
     let limits = Limits {
@@ -425,6 +460,7 @@ fn prepare<'a>(s: &'a Session, p: &Value) -> Result<Prepared<'a>, String> {
         root,
         allow_list,
         connectors,
+        replay,
         limits,
         drafts,
         started,
@@ -444,6 +480,19 @@ pub(crate) fn binary_items(
 ) -> Result<bicraft_data::m::navigate::Listed, String> {
     let pr = prepare(s, p)?;
     bicraft_data::m::navigate::binary_items(&pr.text, file, &pr.opts(&pr.text), nav)
+        .map_err(|e| pr.describe(&e))
+}
+
+/// The items of the database file `path`, which the query of `p` gives the path of (Combine files' example), as the
+/// Navigator lists them.
+pub(crate) fn database_items(
+    s: &Session,
+    p: &Value,
+    path: &str,
+    nav: &bicraft_data::m::navigate::NavOptions,
+) -> Result<bicraft_data::m::navigate::Listed, String> {
+    let pr = prepare(s, p)?;
+    bicraft_data::m::navigate::database_file_items(&pr.text, path, &pr.opts(&pr.text), nav)
         .map_err(|e| pr.describe(&e))
 }
 
@@ -559,7 +608,11 @@ impl Prepared<'_> {
     fn explain_within(&self, rows: usize, focus: Option<&str>, budget: u64) -> Option<Value> {
         let load =
             |m: &str, millis: u64| bicraft_data::m::load_m_with(m, &probe_options(&self.opts(m), millis));
-        crate::m_error_context::explain(&self.text, rows, focus, &load, budget)
+        let found = crate::m_error_context::explain(&self.text, rows, focus, &load, budget)?;
+        Some(crate::file_advice::near_file(
+            found,
+            &self.opts(&self.text).file_roots,
+        ))
     }
 }
 
@@ -577,15 +630,29 @@ fn probe_options(opts: &bicraft_data::SourceOptions, millis: u64) -> bicraft_dat
 /// preview finds it: each step read [`EXPLAIN_ROWS`] rows within [`MAX_EXPLAIN_MS`], loaded with
 /// the options the refresh used.
 pub(crate) fn explain_load(text: &str, opts: &bicraft_data::SourceOptions) -> Option<Value> {
-    let load = |m: &str, millis: u64| bicraft_data::m::load_m_with(m, &probe_options(opts, millis));
-    crate::m_error_context::explain(text, EXPLAIN_ROWS, None, &load, MAX_EXPLAIN_MS)
+    // the steps ask one same thing of the sources once between them
+    let replay = Replay::default();
+    let mut opts = opts.clone();
+    opts.connectors = replay.over(&opts.connectors);
+    let load = |m: &str, millis: u64| {
+        replay.again();
+        bicraft_data::m::load_m_with(m, &probe_options(&opts, millis))
+    };
+    let found = crate::m_error_context::explain(text, EXPLAIN_ROWS, None, &load, MAX_EXPLAIN_MS)?;
+    Some(crate::file_advice::near_file(found, &opts.file_roots))
 }
 
 /// The context of the error values of each of `columns` of the query of `p` (as [`evaluate`]
 /// reads it, `rows` rows): where the first one starts; the first [`MAX_EXPLAINED_COLUMNS`] only,
-/// all within one time budget.
-pub(crate) fn explain_errors(s: &Session, p: &Value, rows: usize, columns: &[&str]) -> Vec<Option<Value>> {
-    let Ok(pr) = prepare(s, p) else {
+/// all within one time budget. `replay`: what the sources answered that evaluation.
+pub(crate) fn explain_errors(
+    s: &Session,
+    p: &Value,
+    rows: usize,
+    columns: &[&str],
+    replay: &Replay,
+) -> Vec<Option<Value>> {
+    let Ok(pr) = prepare_with(s, p, replay.clone()) else {
         return vec![None; columns.len()];
     };
     let started = Instant::now();
@@ -743,5 +810,10 @@ fn evaluate_prepared(
         started: pr.started,
         scalar,
         report: pr.reuse.report(),
+        replay: pr.replay.clone(),
     })
 }
+
+#[cfg(test)]
+#[path = "query_preview_moments_tests.rs"]
+mod moments_tests;

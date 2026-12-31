@@ -1769,3 +1769,81 @@ fn each_entra_entry_signs_in_for_its_own_source() {
     steps(&mut h, 2);
     assert_eq!(sign_in(&mut h), some("sqlserver", "api.fabric.microsoft.com"));
 }
+
+/// Get data › Warehouse in Fabric and Lakehouse in Fabric: nothing to type; the workspaces, then a workspace's items,
+/// then an item's tables open one from the other, and a table previews and loads.
+#[test]
+fn the_fabric_item_entries_open_level_by_level() {
+    use bicraft_sqlserver::fake::{self, Script};
+    use bicraft_sqlserver::fake_fabric::{self, Item};
+    let srv = fake::start(Script {
+        token: Some(Arc::new(|t: &str| t == FABRIC_SQL_TOKEN)),
+        ..Script::new("unused", "unused-pw", Arc::new(sql_answer))
+    })
+    .unwrap();
+    let endpoint = srv.server();
+    let mut lake = Item::new("w-2", "Lakehouse", "lh-1", "Raw", &endpoint);
+    lake.status = "Success".into();
+    let api = fake_fabric::start(fake_fabric::Script::new(
+        FABRIC_TOKEN,
+        &[("w-1", "Empty"), ("w-2", "Retail")],
+        vec![Item::new("w-2", "Warehouse", "wh-1", "Sales", &endpoint), lake],
+    ))
+    .unwrap();
+    let api_url = api.api();
+    let held = endpoint.clone();
+    let mut h = new_app("en-US", move |s| {
+        s.sql_settings = Some(bicraft_engine::SqlSettings {
+            extra_roots: bicraft_sqlserver::tls::pem_certificates(fake::CA_PEM).unwrap(),
+            fabric_api: api_url.clone(),
+            ..bicraft_engine::SqlSettings::default()
+        });
+        let token = |t: &str| bicraft_engine::SqlCredential::AccessToken(bicraft_engine::SqlPassword::new(t));
+        s.sql_credentials
+            .set(bicraft_sqlserver::fabric::API_HOST, token(FABRIC_TOKEN));
+        s.sql_credentials.set(&held, token(FABRIC_SQL_TOKEN));
+    });
+    for (entry, kind, item, id, function) in [
+        (
+            "Warehouse in Fabric",
+            "fabric_warehouse",
+            "Sales",
+            "wh-1",
+            "Fabric.Warehouse()",
+        ),
+        (
+            "Lakehouse in Fabric",
+            "fabric_lakehouse",
+            "Raw",
+            "lh-1",
+            "Lakehouse.Contents()",
+        ),
+    ] {
+        click(&mut h, "Get data");
+        click(&mut h, entry);
+        click(&mut h, "Connect");
+        until(&mut h, "the workspaces", |a| listed(a, 2));
+        assert_eq!(last_sent(&h, "source.navigate").unwrap(), json!({"kind": kind}));
+        let open = |h: &mut Harness<'_, App>, name: &str| {
+            h.get_by(|n| n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with(name)))
+                .click();
+            steps(h, 3);
+        };
+        open(&mut h, "Retail");
+        until(&mut h, "its items", |a| listed(a, 1));
+        open(&mut h, item);
+        until(&mut h, "the tables", |a| listed(a, 2));
+        assert_eq!(
+            last_sent(&h, "source.navigate").unwrap(),
+            json!({"kind": kind, "workspace": "w-2", "database": id})
+        );
+        let m = item_m(h.state(), "Orders");
+        assert!(m.contains(function) && m.contains(id), "{m}");
+        h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Orders  (table)"))
+            .click();
+        steps(&mut h, 3);
+        until(&mut h, "the preview", previewed);
+        assert_eq!(preview_rows(h.state()), 2);
+        load(&mut h, "Orders", "Orders");
+    }
+}

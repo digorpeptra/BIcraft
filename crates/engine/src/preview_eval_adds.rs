@@ -57,6 +57,16 @@ pub(in crate::preview) fn goes_back(ctx: &mut Ctx<'_>, v: &Visual) -> bool {
 }
 
 impl Engine<'_, '_> {
+    /// The expression the session's model has for `measure`, where another one is evaluated: over the groups of a source any
+    /// measure they hold is a sum of a column, which its rows imported do not say.
+    fn written(&self, measure: &str) -> Option<Expr> {
+        self.ctx.st.dq_model.as_ref()?;
+        let model = self.ctx.s.model.as_ref()?;
+        let mut of = model.tables.iter().flat_map(|t| &t.measures);
+        let m = of.find(|m| m.name.eq_ignore_ascii_case(measure))?;
+        bicraft_dax::parse_expression(&m.expression).0
+    }
+
     /// The table whose rows `field` adds up or counts, when it does nothing else.
     fn counted(&mut self, field: &FieldRef) -> Option<TabId> {
         match field {
@@ -70,8 +80,9 @@ impl Engine<'_, '_> {
                 self.col_table(c).ok()
             }
             FieldRef::Measure { table, measure } => {
+                let own = self.written(measure);
                 let def = self.measure_def(Some(table), measure)?;
-                let Some(Expr::Call { name, args, .. }) = &def.expr else {
+                let Some(Expr::Call { name, args, .. }) = own.as_ref().or(def.expr.as_ref()) else {
                     return None;
                 };
                 let [Some(of)] = args.as_slice() else {

@@ -1182,6 +1182,79 @@ fn mobile_layout_list_is_one_step_and_new_visuals_go_on_top() {
     assert_pbir_ok(&mut s);
 }
 
+/// A list with a wrong item puts back what the items before it did (placed, moved, removed), without a history to
+/// do it; and new visuals go on top of one another, the first above what is there.
+#[test]
+fn a_refused_list_of_phone_places_changes_nothing() {
+    let mut s = session();
+    let v: Vec<String> = (0..4).map(|_| chart(&mut s, "lineChart")).collect();
+    let pg = page(&s);
+    let place = |i: usize| json!({"visual": v[i], "x": 0, "y": 100 * i, "width": 320, "height": 90});
+    run(
+        &mut s,
+        "visual.mobile",
+        json!({"page": pg, "visuals": [place(0), place(1)]}),
+    );
+    s.set_history_limits(crate::HistoryLimits {
+        max_steps: 0,
+        ..s.history_limits()
+    });
+    for last in [json!({"visual": "nope", "x": 0}), place(2)] {
+        fails(
+            &mut s,
+            "visual.mobile",
+            json!({"page": pg, "visuals": [
+                {"visual": v[0], "layout": null}, place(2), {"visual": v[1], "x": 7}, place(3), last
+            ]}),
+        );
+    }
+    run(
+        &mut s,
+        "visual.mobile",
+        json!({"page": pg, "visuals": [place(2), {"visual": v[0], "x": 7}, place(3)]}),
+    );
+    let z: Vec<f64> = v.iter().map(|v| mobile_z(&s, &pg, v)).collect();
+    assert!(z.is_sorted_by(|a, b| a < b), "{z:?}");
+}
+
+#[test]
+fn a_text_box_has_smaller_words_of_its_own_on_the_phone() {
+    let mut s = session();
+    let pg = page(&s);
+    let words = |size: u32| json!([{"runs": [{"text": "38,911 runners", "font_size": size}]}]);
+    let params = json!({"page": pg, "x": 0, "y": 0, "width": 700, "height": 200, "paragraphs": words(96)});
+    let v = run(&mut s, "textbox.add", params)["visual"].clone();
+    run(
+        &mut s,
+        "visual.mobile",
+        json!({"page": pg, "visual": v, "x": 0, "y": 0, "width": 320, "height": 90}),
+    );
+    let small = json!({"page": pg, "visual": v, "paragraphs": words(40)});
+    assert_eq!(
+        run(&mut s, "visual.mobile_format", small.clone())["changed"],
+        true
+    );
+    idempotent(&mut s, "visual.mobile_format", small);
+    assert_pbir_ok(&mut s);
+    let snap = s.snapshot();
+    let text = snap["report"]["pages"][0]["visuals"].to_string();
+    assert!(text.contains("96"), "the page keeps its size: {text}");
+    let doc = crate::visual_extras::mobile_doc(report(&s), &pg, v.as_str().unwrap()).unwrap();
+    assert!(doc["objects"]["general"].to_string().contains("40pt"), "{doc}");
+    // the words of a chart are its title: no paragraphs
+    let c = chart(&mut s, "clusteredColumnChart");
+    run(
+        &mut s,
+        "visual.mobile",
+        json!({"page": pg, "visual": c, "x": 0, "y": 100, "width": 320, "height": 200}),
+    );
+    fails(
+        &mut s,
+        "visual.mobile_format",
+        json!({"page": pg, "visual": c, "paragraphs": words(40)}),
+    );
+}
+
 #[test]
 fn mobile_format_overrides_the_visuals_own_on_the_phone_only() {
     let mut s = session();

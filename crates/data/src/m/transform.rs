@@ -432,7 +432,9 @@ pub enum Transform {
     KeepColumns(Vec<String>),
     /// (old, new) names.
     RenameColumns(Vec<(String, String)>),
-    ChangeType(Vec<(String, ColumnType)>),
+    /// The columns' new types, and the culture their texts are written in (Change type, Using locale); the
+    /// model's without one.
+    ChangeType(Vec<(String, ColumnType)>, Option<String>),
     PromoteHeaders,
     /// (column, descending).
     Sort(Vec<(String, bool)>),
@@ -477,7 +479,8 @@ pub enum Transform {
     SplitColumn {
         column: String,
         delimiter: String,
-        parts: usize,
+        at: SplitAt,
+        to: SplitTo,
     },
     /// Unpivot these columns (`other`: every column but these).
     Unpivot {
@@ -494,6 +497,73 @@ pub enum Transform {
     Custom,
     /// The row, column, text, number and date transforms of [`super::transform_more`].
     More(super::transform_more::More),
+}
+
+/// Where Split column cuts a text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitAt {
+    /// At every delimiter, or every so many characters.
+    Each,
+    /// Every so many characters counted from the end of the text (not by delimiter).
+    EachFromEnd,
+    /// Once, as near the start as can be.
+    First,
+    /// Once, as near the end as can be.
+    Last,
+}
+
+impl SplitAt {
+    pub const ALL: [SplitAt; 4] = [SplitAt::Each, SplitAt::EachFromEnd, SplitAt::First, SplitAt::Last];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SplitAt::Each => "each",
+            SplitAt::EachFromEnd => "each_from_end",
+            SplitAt::First => "first",
+            SplitAt::Last => "last",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|x| x.name().eq_ignore_ascii_case(s))
+    }
+}
+
+/// What Split column makes of the parts of a text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitTo {
+    /// So many columns `column.1`…
+    Columns(usize),
+    /// A row for each part, the other columns repeated.
+    Rows,
+}
+
+/// The step that cuts `column` of `p` (M) with `splitter` (Microsoft Learn, "Split columns by delimiter": into
+/// rows, the column becomes the list of its parts, then a row for each).
+pub(super) fn split_step(
+    kind: &str,
+    p: &str,
+    column: &str,
+    splitter: &str,
+    to: SplitTo,
+) -> Result<String, String> {
+    if column.is_empty() {
+        return Err(format!("{kind}: name the column"));
+    }
+    let name = text(column);
+    Ok(match to {
+        SplitTo::Columns(n) => {
+            if !(1..=MAX_PARTS).contains(&n) {
+                return Err(format!("{kind}: 1 to {MAX_PARTS} parts"));
+            }
+            let names: Vec<String> = (1..=n).map(|i| format!("{column}.{i}")).collect();
+            format!("Table.SplitColumn({p}, {name}, {splitter}, {})", texts(&names))
+        }
+        SplitTo::Rows => format!(
+            "Table.ExpandListColumn(Table.TransformColumns({p}, {{{{{name}, {splitter}, let itemType = (type nullable \
+             text) meta [Serialized.Text = true] in type {{itemType}}}}}}), {name})"
+        ),
+    })
 }
 
 /// Most columns one transform names.
@@ -523,7 +593,7 @@ impl Transform {
             Transform::RemoveColumns(_) => "remove_columns",
             Transform::KeepColumns(_) => "keep_columns",
             Transform::RenameColumns(_) => "rename_columns",
-            Transform::ChangeType(_) => "change_type",
+            Transform::ChangeType(..) => "change_type",
             Transform::PromoteHeaders => "promote_headers",
             Transform::Sort(_) => "sort",
             Transform::RemoveDuplicates(_) => "remove_duplicates",
@@ -548,7 +618,8 @@ impl Transform {
             Transform::RemoveColumns(_) => "Removed Columns".into(),
             Transform::KeepColumns(_) => "Removed Other Columns".into(),
             Transform::RenameColumns(_) => "Renamed Columns".into(),
-            Transform::ChangeType(_) => "Changed Type".into(),
+            Transform::ChangeType(_, None) => "Changed Type".into(),
+            Transform::ChangeType(_, Some(_)) => "Changed Type with Locale".into(),
             Transform::PromoteHeaders => "Promoted Headers".into(),
             Transform::Sort(_) => "Sorted Rows".into(),
             Transform::RemoveDuplicates(_) => "Removed Duplicates".into(),
@@ -626,7 +697,7 @@ impl Transform {
                     .collect();
                 format!("Table.RenameColumns({p},{{{}}})", items.join(", "))
             }
-            Transform::ChangeType(c) => {
+            Transform::ChangeType(c, culture) => {
                 if c.is_empty() || c.len() > MAX_COLUMNS {
                     return Err(format!("change_type: 1 to {MAX_COLUMNS} columns"));
                 }
@@ -634,7 +705,13 @@ impl Transform {
                     .iter()
                     .map(|(n, t)| format!("{{{}, {}}}", text(n), t.m()))
                     .collect();
-                format!("Table.TransformColumnTypes({p},{{{}}})", items.join(", "))
+                let culture = culture
+                    .as_ref()
+                    .map_or_else(String::new, |c| format!(", {}", text(c)));
+                format!(
+                    "Table.TransformColumnTypes({p},{{{}}}{culture})",
+                    items.join(", ")
+                )
             }
             Transform::PromoteHeaders => format!("Table.PromoteHeaders({p}, [PromoteAllScalars=true])"),
             Transform::Sort(keys) => {
@@ -785,21 +862,26 @@ impl Transform {
             Transform::SplitColumn {
                 column,
                 delimiter,
-                parts,
+                at,
+                to,
             } => {
-                if column.is_empty() || delimiter.is_empty() {
-                    return Err("split_column: name the column and the delimiter".into());
+                if delimiter.is_empty() {
+                    return Err("split_column: give the delimiter".into());
                 }
-                if *parts < 1 || *parts > MAX_PARTS {
-                    return Err(format!("split_column: 1 to {MAX_PARTS} parts"));
-                }
-                let names: Vec<String> = (1..=*parts).map(|i| format!("{column}.{i}")).collect();
-                format!(
-                    "Table.SplitColumn({p}, {}, Splitter.SplitTextByDelimiter({}, QuoteStyle.Csv), {})",
-                    text(column),
-                    text(delimiter),
-                    texts(&names)
-                )
+                let d = text(delimiter);
+                let splitter = match at {
+                    SplitAt::Each => format!("Splitter.SplitTextByDelimiter({d}, QuoteStyle.Csv)"),
+                    SplitAt::First => {
+                        format!("Splitter.SplitTextByEachDelimiter({{{d}}}, QuoteStyle.Csv, false)")
+                    }
+                    SplitAt::Last => {
+                        format!("Splitter.SplitTextByEachDelimiter({{{d}}}, QuoteStyle.Csv, true)")
+                    }
+                    SplitAt::EachFromEnd => {
+                        return Err("split_column: `at` is each, first or last".into());
+                    }
+                };
+                split_step("split_column", &p, column, &splitter, *to)?
             }
             Transform::Unpivot { columns, other } => {
                 nonempty("unpivot", columns)?;

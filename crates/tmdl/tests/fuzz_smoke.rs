@@ -1,6 +1,6 @@
 //! Fuzz smoke test (M7.3): mutated TMDL documents must give `Err` or a model, never a panic, a hang
 //! or an unbounded allocation; a model that reads must write and read back. Mirrors the
-//! `tmdl_read` cargo-fuzz target (docs/fuzzing.md).
+//! `tmdl_read` cargo-fuzz target (docs/dev/checks.md, "The smoke tests").
 
 use std::path::Path;
 

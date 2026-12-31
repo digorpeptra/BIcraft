@@ -6,6 +6,116 @@
 
 /// English, as the engine writes it with its parameters by name, and French.
 pub(crate) const SAID: &[(&str, &str)] = &[
+    // Another program's changes that cannot come in beside the unsaved ones.
+    (
+        "both changed the same thing: {name}",
+        "les deux ont modifié la même chose : {name}",
+    ),
+    ("both changed the {name}", "les deux ont modifié : {name}"),
+    (
+        "together they would not hold: {name}",
+        "ensemble, elles ne tiendraient pas : {name}",
+    ),
+    // Undo beside another editor, and what changed since it was read.
+    (
+        "cannot undo `{name}`: {why}",
+        "impossible d'annuler “{name}” : {why}",
+    ),
+    (
+        "cannot redo `{name}`: {why}",
+        "impossible de rétablir “{name}” : {why}",
+    ),
+    (
+        "another editor changed the same thing since: {name}",
+        "une autre personne a modifié la même chose depuis : {name}",
+    ),
+    (
+        "it would break what another editor did since: {name}",
+        "cela casserait ce qu'une autre personne a fait depuis : {name}",
+    ),
+    ("nothing to undo", "rien à annuler"),
+    ("nothing to redo", "rien à rétablir"),
+    (
+        "nothing of yours to undo: the steps left are another editor's",
+        "rien de vous à annuler : les étapes qui restent sont d'une autre personne",
+    ),
+    (
+        "nothing of yours to redo: the steps left are another editor's",
+        "rien de vous à rétablir : les étapes qui restent sont d'une autre personne",
+    ),
+    (
+        "{why} changed since it was read (expected_expression): nothing was changed, read it again",
+        "{why} a changé depuis sa lecture : rien n'a été modifié, relisez-la",
+    ),
+    ("the measure's formula", "la formule de la mesure"),
+    ("the column's formula", "la formule de la colonne"),
+    ("the table's source", "la source de la table"),
+    ("query `{name}`", "la requête “{name}”"),
+    ("{why} Did you mean `{name}`?", "{why} Vouliez-vous dire {name} ?"),
+    // Names, relationships, date tables and properties.
+    (
+        "table `{table}` has a measure named `{name}`; a column cannot share its name with a measure of its table",
+        "la table “{table}” a une mesure nommée “{name}” ; une colonne ne peut pas porter le nom d'une mesure de sa table",
+    ),
+    (
+        "no relationship from {from} to {to}",
+        "aucune relation de {from} vers {to}",
+    ),
+    (
+        "a relationship named `{name}` already exists",
+        "une relation nommée “{name}” existe déjà",
+    ),
+    (
+        "autodetect found no relationship to add",
+        "la détection automatique n'a trouvé aucune relation à ajouter",
+    ),
+    (
+        "measure.set needs at least one property to change",
+        "changez d'abord une propriété de la mesure",
+    ),
+    (
+        "column.set needs at least one property to change",
+        "changez d'abord une propriété de la colonne",
+    ),
+    (
+        "the values of {column} are not loaded, so they cannot be checked: refresh the table first (model.refresh)",
+        "les valeurs de {column} ne sont pas chargées, elles ne peuvent donc pas être vérifiées : actualisez d'abord la table",
+    ),
+    // Pages, visuals and filters.
+    (
+        "{field} is already bound to role {role}",
+        "{field} est déjà associé au rôle {role}",
+    ),
+    (
+        "{field} is a measure: only columns are summarized",
+        "{field} est une mesure : seules les colonnes sont agrégées",
+    ),
+    (
+        "distributing needs at least three visuals",
+        "il faut au moins trois visuels pour les répartir",
+    ),
+    (
+        "grouping needs at least two visuals",
+        "il faut au moins deux visuels pour les grouper",
+    ),
+    (
+        "the filter on {field} is hidden from readers",
+        "le filtre sur {field} est masqué aux lecteurs",
+    ),
+    (
+        "the filter on {field} is locked: readers cannot change it",
+        "le filtre sur {field} est verrouillé : les lecteurs ne peuvent pas le modifier",
+    ),
+    // A PBIX whose files moved, and a server that takes no change from an address.
+    (
+        "nothing was changed: the tables of this PBIX are loaded again from their new place, and {why}",
+        "rien n'a été modifié : les tables de ce PBIX sont rechargées depuis leur nouvel emplacement, et {why}",
+    ),
+    // A calculated table's new expression gives fewer columns.
+    (
+        "the report still uses columns the table no longer has, in {n} place(s): report.validate names them",
+        "le rapport utilise encore, à {n} endroit(s), des colonnes que la table n'a plus : report.validate les nomme",
+    ),
     // Around another message.
     (
         "{why}; did you mean `{name}`?",
@@ -74,6 +184,19 @@ pub(crate) const SAID: &[(&str, &str)] = &[
     ),
     // The system's errors, as `bicraft_env::files` words them.
     ("no such file or folder", "ce fichier ou ce dossier n'existe pas"),
+    // The reports of a server (crates/mcp/src/http/reports.rs).
+    (
+        "no such report in this workspace",
+        "aucun rapport de ce nom dans cet espace de travail",
+    ),
+    (
+        "the file of this report cannot be read",
+        "le fichier de ce rapport ne peut pas être lu",
+    ),
+    (
+        "the reports of this workspace cannot be read",
+        "les rapports de cet espace de travail ne peuvent pas être lus",
+    ),
     ("it already exists", "il existe déjà"),
     ("it is a folder, not a file", "c'est un dossier, pas un fichier"),
     (
@@ -703,7 +826,10 @@ pub(crate) const SAID: &[(&str, &str)] = &[
         "`url` must be an http:// or https:// address of at most {n} bytes",
         "l'adresse doit commencer par http:// ou https:// (au plus {n} octets)",
     ),
-    ("connector error: {detail}", "connexion à la source : {detail}"),
+    (
+        "the source could not be read: {detail}",
+        "la source n'a pas pu être lue : {detail}",
+    ),
     (
         "the request to {url} failed: {detail}",
         "la demande à {url} a échoué : {detail}",
@@ -728,6 +854,10 @@ pub(crate) const SAID: &[(&str, &str)] = &[
     (
         "no Databricks token: set the environment variable {variable} (a personal access token) in the shell that runs bicraft; it is read at refresh time and never stored",
         "il manque un jeton Databricks : donnez un jeton d'accès personnel dans la variable d'environnement {variable} avant de lancer BIcraft ; il est lu à l'actualisation et jamais enregistré",
+    ),
+    (
+        "Databricks {host}: the result is over the 25 MB the workspace sends in its own answers. Allow large results through its cloud storage (external_links): the rows then come from there, by links that hold a few minutes",
+        "Databricks {host} : le résultat dépasse les 25 Mo que l'espace de travail envoie dans ses propres réponses. Autorisez les grands résultats par son stockage cloud (external_links) : les lignes viennent alors de là, par des liens valables quelques minutes",
     ),
     (
         "external source, not evaluated: `{function}` reads {what_detail}; BIcraft connects to a source only when the refresh allows its connector (allow_connectors of model.refresh), and not every source has one (the query is kept as written)",
@@ -756,6 +886,10 @@ pub(crate) const SAID: &[(&str, &str)] = &[
     (
         "Web.Contents: '{url}' refused the request ({status}). Set its credentials in Data source settings (source.credentials)",
         "{url} a refusé la demande ({status}). Donnez ses informations d'identification dans Paramètres de source de données",
+    ),
+    (
+        "this page is at {origin}, an address from which this server takes no change: whoever runs it adds --allow-origin {origin}",
+        "cette page est à l'adresse {origin}, d'où ce serveur n'accepte aucune modification : la personne qui l'administre ajoute --allow-origin {origin}",
     ),
     // Signing in.
     ("the sign-in was cancelled", "la connexion a été annulée"),
@@ -790,5 +924,127 @@ pub(crate) const SAID: &[(&str, &str)] = &[
     (
         "the sign-in to {source} failed ({detail}): sign in again (Data source settings)",
         "la connexion à {source} a échoué ({detail}) : connectez-vous de nouveau dans Paramètres de source de données",
+    ),
+    // Combine files: what its files do not have in common.
+    (
+        "the column `{column}` of `{file}` is left out: the example file does not have it",
+        "la colonne “{column}” de “{file}” est laissée de côté : le fichier d'exemple ne l'a pas",
+    ),
+    (
+        "the column `{column}` of `{file}` and {n} more is left out: the example file does not have it",
+        "la colonne “{column}” de “{file}” (et autres fichiers : {n}) est laissée de côté : le fichier d'exemple ne l'a pas",
+    ),
+    (
+        "the column `{column}` is blank for the rows of `{file}`, which does not have it",
+        "la colonne “{column}” est vide pour les lignes de “{file}”, qui ne l'a pas",
+    ),
+    (
+        "the column `{column}` is blank for the rows of `{file}` and {n} more, which does not have it",
+        "la colonne “{column}” est vide pour les lignes de “{file}” (et autres fichiers : {n}), qui ne l'ont pas",
+    ),
+    (
+        "{n} more columns are not in every file",
+        "d'autres colonnes ne sont pas dans tous les fichiers : {n}",
+    ),
+    (
+        "the columns of {n} more files were not compared with the example's: a column only they have is left out",
+        "les colonnes d'autres fichiers ({n}) n'ont pas été comparées à celles de l'exemple : une colonne qu'ils sont seuls à avoir est laissée de côté",
+    ),
+    (
+        "the columns of the other files were not compared with the example's: {detail}",
+        "les colonnes des autres fichiers n'ont pas été comparées à celles de l'exemple : {detail}",
+    ),
+    // What a chart's analytics do not show, under its card (`bicraft_render::limits`).
+    (
+        "This line reads the first rows only: the result was cut before a visual calculation or \"Show value as\" was applied.",
+        "Cette ligne ne lit que les premières lignes : le résultat a été coupé avant d'appliquer un calcul visuel ou « Afficher la valeur comme ».",
+    ),
+    (
+        "Anomalies are not found on a line chart with a legend: remove the Legend field.",
+        "Les anomalies ne sont pas recherchées sur un graphique en courbes avec légende : retirez le champ Légende.",
+    ),
+    (
+        "Anomalies are found on a line chart with one value and no secondary value.",
+        "Les anomalies sont recherchées sur un graphique en courbes à une seule valeur, sans valeur secondaire.",
+    ),
+    (
+        "Anomalies are not found in small multiples.",
+        "Les anomalies ne sont pas recherchées dans les petits multiples.",
+    ),
+    (
+        "Too few values to find anomalies: at least four are needed.",
+        "Trop peu de valeurs pour rechercher les anomalies : il en faut au moins quatre.",
+    ),
+    (
+        "Too many points to find anomalies (over 100,000): use a coarser axis.",
+        "Trop de points pour rechercher les anomalies (plus de 100 000) : choisissez un axe moins fin.",
+    ),
+    (
+        "Anomalies are estimated from the first rows only: the result was cut.",
+        "Les anomalies sont estimées sur les premières lignes seulement : le résultat a été coupé.",
+    ),
+    (
+        "No forecast in small multiples.",
+        "Pas de prévision dans les petits multiples.",
+    ),
+    (
+        "A forecast needs one date or number field on a continuous X axis.",
+        "Une prévision demande un seul champ date ou nombre sur un axe X continu.",
+    ),
+    (
+        "No forecast: only a length in points is supported, and the file sets another unit.",
+        "Pas de prévision : seule une durée en points est prise en charge, et le fichier utilise une autre unité.",
+    ),
+    (
+        "No forecast: its settings in the file are not ones BIcraft reads.",
+        "Pas de prévision : ses réglages dans le fichier ne sont pas de ceux que BIcraft lit.",
+    ),
+    (
+        "Too few values to forecast: five, or two whole seasons and five more than a season.",
+        "Trop peu de valeurs pour une prévision : il en faut cinq, ou deux saisons entières et cinq de plus qu'une saison.",
+    ),
+    (
+        "Too many points to forecast (over 100,000): use a coarser axis.",
+        "Trop de points pour une prévision (plus de 100 000) : choisissez un axe moins fin.",
+    ),
+    (
+        "No forecast: the X axis' values are not at even steps, or too many are missing.",
+        "Pas de prévision : les valeurs de l'axe X ne sont pas à pas réguliers, ou il en manque trop.",
+    ),
+    (
+        "No forecast: the result was cut before its last rows.",
+        "Pas de prévision : le résultat a été coupé avant ses dernières lignes.",
+    ),
+    (
+        "Some legend series have no forecast: too few values, or values not at even steps.",
+        "Certaines séries de la légende n'ont pas de prévision : trop peu de valeurs, ou des valeurs à pas irréguliers.",
+    ),
+    (
+        "Only the first 12 legend series have a forecast.",
+        "Seules les 12 premières séries de la légende ont une prévision.",
+    ),
+    (
+        "The forecast stops at 1,000 points.",
+        "La prévision s'arrête à 1 000 points.",
+    ),
+    (
+        "No error bars on stacked bars in small multiples.",
+        "Pas de barres d'erreur sur des barres empilées dans les petits multiples.",
+    ),
+    (
+        "Error bars left out: their bounds could not be evaluated.",
+        "Barres d'erreur omises : leurs bornes n'ont pas pu être évaluées.",
+    ),
+    (
+        "No trend line on stacked bars, columns and areas.",
+        "Pas de courbe de tendance sur des barres, colonnes ou aires empilées.",
+    ),
+    (
+        "A constant line on the value axis is not drawn on a 100% chart.",
+        "Une ligne constante sur l'axe des valeurs n'est pas dessinée sur un graphique 100 %.",
+    ),
+    (
+        "A constant line on the X axis is drawn on a scatter chart, or on a line, area or column chart with a continuous number axis.",
+        "Une ligne constante sur l'axe X est dessinée sur un nuage de points, ou sur des courbes, aires ou colonnes à axe numérique continu.",
     ),
 ];

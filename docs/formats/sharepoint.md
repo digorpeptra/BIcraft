@@ -98,7 +98,7 @@ sent history or a log. Learn's kinds:
 | `anonymous` | nothing |
 | `basic` (`user`, `password`) | `Authorization: Basic …` |
 | `key` (`key`, `header?`) | Web API: the key as the query parameter named by `Web.Contents`'s `ApiKeyName`, or in the header `header` |
-| `bearer` / `organizational` (`token`) | `Authorization: Bearer <token>` (an access token obtained elsewhere; or sign in with `source.sign_in`, [sign-in.md](../sign-in.md)) |
+| `bearer` / `organizational` (`token`) | `Authorization: Bearer <token>` (an access token obtained elsewhere; or sign in with `source.sign_in`, [sign-in.md](../dev/sign-in.md)) |
 
 `windows` is refused. As Learn describes the level a credential applies to, the URL given is a
 prefix: a request uses the credential of the longest stored prefix that covers its URL (same
@@ -126,7 +126,7 @@ errors, in [data-sources.md](data-sources.md), *Privacy levels and the firewall*
 
 ## Not implemented
 
-Windows authentication (NTLM or Negotiate over HTTP), the version 14 (`_vti_bin/ListData.svc`)
+Kerberos (a Windows account signs in by NTLM, [sign-in.md](../dev/sign-in.md)), the version 14 (`_vti_bin/ListData.svc`)
 endpoints, list item columns that are records (lookups, people) in the `All` view mode loaded
 into a model table (they can be previewed, selected away or expanded; the `Default` view mode
 reads them as their display texts, above). See docs/gaps.md, G69.

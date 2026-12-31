@@ -2,9 +2,9 @@
 
 Compares `bicraft-cli render` with Power BI Desktop's own rendering, per visual, on synthetic
 reports covering each visual family (and, locally only, on real reports). Method, metrics and
-limits: `docs/render.md`. The scripts named here (`capture.ps1` and the `.mjs` files) are in
+limits: `docs/dev/render.md`. The scripts named here (`capture.ps1` and the `.mjs` files) are in
 `oracles/render-oracle`, where the commands below are run from; the maintainers keep them
-(`docs/interoperability.md`). The floors are in this folder.
+(`docs/dev/interoperability.md`). The floors are in this folder.
 
 ```powershell
 $w = "$env:TEMP\oracle-reports\render"   # any work folder outside the repository
@@ -37,7 +37,7 @@ both folders have the `NN-<page>.json` files (`bicraft-cli render --text-json` w
 `cargo xtask oracle-gen uilang OUT.pbix CMDS.json LAYOUT.json [CULTURE]` writes the UI-language report
 (M10.2: auto titles, aggregation names, (Blank), Total, empty visuals, formats; pages
 Titles,Aggs,Blanks,Empty,Formats); run it for en-US and fr-FR and capture both under one Desktop
-UI language (`docs/view-snapshot.md`, "UI language").
+UI language (`docs/dev/interface.md`, "UI language").
 
 The generators are `cargo xtask oracle-gen <set>` (xtask/src/oracles; each file's header has its
 steps). They only write `bicraft-cli run` command and layout JSON:
@@ -65,14 +65,14 @@ steps). They only write `bicraft-cli run` command and layout JSON:
   `EXPAND` over `ROWS COLUMNS` (page Resets), and two matrices with a hidden row and a hidden
   column grouping field (page Hidden). The engine's verdict for each calculation came from
   `oracles/interaction-oracle/replay.ps1 -Queries FILE` (a JSON array of query texts) against the
-  opened report's engine ([dax-oracle.md](../../docs/dax-oracle.md), "Visual calculations").
+  opened report's engine ([dax-oracle.md](../../docs/dev/dax-oracle.md), "Visual calculations").
 - `charts OUT.pbix CMDS.json LAYOUT.json`: column charts without axes at six sizes (page Bare),
   sparklines on a date and a text axis, as lines and columns (Spark), a calculation group over
   sparklines (CalcGroup), 60 and 100 sparkline points (Checks), and visual calculations in error,
   with a legend and a second value (Calcs); in one `bicraft-cli run` like `synth`.
   `node geometry.mjs PORT OUT.json PAGE...` (Desktop started as `capture.ps1` starts it) clicks each
   page tab and writes, per visual, its box, its text and its SVG shapes with their boxes, fills
-  and path data: the plot edges, column widths and sparkline points of docs/render.md and
+  and path data: the plot edges, column widths and sparkline points of docs/dev/render.md and
   docs/formats/sparklines.md were read from it.
 
 - `settle OUT.pbip CMDS.json LAYOUT.json`: visual calculations under a visual sorted by a measure
@@ -93,7 +93,7 @@ steps). They only write `bicraft-cli run` command and layout JSON:
   `node frames.mjs PORT OUT.json PAGE...` (Desktop started as `capture.ps1` starts it) clicks each
   page tab and writes, per visual container, the computed frame (background, border, corner
   radius, shadow, padding) of the container and of its descendants that draw one, with the page
-  canvas's background. Read in docs/render.md, "Fluent 2 base theme".
+  canvas's background. Read in docs/dev/render.md, "Fluent 2 base theme".
 - `fluentparts DIR` (two runs, as `parts`): on the same base theme, line charts per
   `lineStyles.lineChartType` (Lines), tables (Tables), list slicers in multi select, single
   select and with "Select all" (Slicers), with a selection (Picked, Radio), and a table of 90
@@ -101,7 +101,7 @@ steps). They only write `bicraft-cli run` command and layout JSON:
   the faces with `node fonts.mjs PORT OUT.json PAGE...` (each text element's computed font and
   the platform faces DevTools reports), and export the Sort table with `node export.mjs PORT
   Sort 0` (it opens the visual's More options menu and picks Export data; save the file from the
-  dialog). Read in docs/render.md, "Line shapes, tables and slicers", and
+  dialog). Read in docs/dev/render.md, "Line shapes, tables and slicers", and
   docs/formats/export-data.md, "Text order".
 - `fluentchecks DIR` (two runs, as `parts`; also writes `DIR\queries.json`): visuals whose title
   is off with a subtitle and divider on (Titles), line widths (Widths), tables and matrices with
@@ -112,7 +112,7 @@ steps). They only write `bicraft-cli run` command and layout JSON:
   DIR\queries.json -Out dax.json`, and read each page with `node checks.mjs PORT OUT.json PAGE
   [--click X,Y]... [--ctrl] [--viewport W,H] [--stay]`: per visual, its text nodes, thin lines,
   SVG paths (stroke width and the page zoom), buttons and grid rows, after optional clicks (X,Y in
-  the page canvas's pixels) or at another view size (another page zoom). Read in docs/render.md,
+  the page canvas's pixels) or at another view size (another page zoom). Read in docs/dev/render.md,
   "Titles, line width, action buttons and single select", and docs/formats/export-data.md, "DAX
   comparisons of text".
 - Axis ticks: `node ticks.mjs PORT OUT.json PAGE...` (Desktop started as `capture.ps1` starts
@@ -121,7 +121,7 @@ steps). They only write `bicraft-cli run` command and layout JSON:
   in an axis group, the side of the plot telling the primary axis from the secondary one).
   `node highlight-ticks.mjs PORT OUT.json PAGE...` reads the same, clicks the first column of
   each page's first visual (a column chart), reads again and clicks it again to clear. Read in
-  docs/render.md, "Secondary value axis" (combo reports built from the cases of
+  docs/dev/render.md, "Secondary value axis" (combo reports built from the cases of
   `crates/engine/tests/desktop/combo_secondary_g196.json`).
 
 - `overflow OUT.pbix CMDS.json LAYOUT.json`: visuals whose content overflows (G165): lines over a
@@ -133,7 +133,7 @@ steps). They only write `bicraft-cli run` command and layout JSON:
   PAGE [--drag I,TO] [--wheel I,DELTA,TIMES] [--keep-page] [--dump]` writes, per visual, its
   paths' point counts, first, last, lowest and highest points (all of them with `--dump`), the x
   axis' ticks, its rects, texts, scroll bars and grid cells, after dragging visual I's category
-  scroll bar to TO (0 to 1) or turning the wheel over it. Read in docs/render.md, "What Desktop
+  scroll bar to TO (0 to 1) or turning the wheel over it. Read in docs/dev/render.md, "What Desktop
   drew of overflowing visuals".
 
 They write the same JSON as the Python scripts they replace (LF line ends), so the local sets

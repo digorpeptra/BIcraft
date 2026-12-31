@@ -4,20 +4,24 @@
 // its line, labels on all, the last, or the lowest and highest points, line colours and widths
 // by series or by rule, a dashed stretch from a forecast date on, and series named at the end of
 // their line instead of in a legend, one series in colour among grey ones and notes on the curve
-// (./story). The TypeScript twin of
+// (./story), and what happened over it (./events). The TypeScript twin of
 // crates/render/src/chart_pack/linearea.rs; its date ticks follow the steps of
 // crates/render/src/timeaxis.rs (`stepsOf` here is the twin of `steps_of` there).
 "use strict";
 
 import { MS_PER_DAY, Out, PAD, axisInk, gridLine, plotBack, fmtFixed, localNum, percentText, Prim, cellLabel, dressed, legendAside, legendPlace, legendTitle, shownOr, textIn, unitText, cellNum, cellText, circle, civilFromDays, compact, dashes, daysFromCivil, est, fit, highlighted, hlNum, langOf, legend, lookOfInput, line, optBool, optColor, optEnum, optNum, optNumOrNull, optText, optionsOf, otherInk, parseIso, placesOf, poly, r2, respelled, rowsOf, text, dateText, namesOf, titleAbove, titleBelow, titleRow, ownText, rect, legendFoot, legendRow } from "./kit";
 import { Domain, domain, inside, tickDecimals } from "./spec";
+import { Events, STRIP } from "./events";
 import { Note, changedMost, typedNotes, writeNotes } from "./story";
+import { Spans, spanNames, typed } from "./bands";
 import { Clear } from "./runtime/clear";
 import { Look, color, contrast, dim, dot, lineWidth, mix, pushCard, textW, valueLabel, valueWeight, ledAt, ledBy } from "./runtime/style";
+import { spot, wider } from "./runtime/identity";
+import { marked } from "./runtime/marks";
 import { inked } from "./runtime/contrast";
 import { everyTick, meets, nameIn, titled } from "./runtime/room";
 import { cultureOf, word } from "./runtime/strings";
-import { Cut, MAX_ROWS, cut, nothing } from "./runtime/cuts";
+import { Cut, MAX_ROWS, cut, nothing, sums } from "./runtime/cuts";
 import { dateLabel } from "./runtime/format";
 
 /** Most series; stacked, the last one past them, Other, adds up the rest, so that a stack and its shares are of all the data. */
@@ -324,7 +328,7 @@ function plate(k: Look, b: number[]): Prim {
     return p;
 }
 
-/** Lays out `{rows: [[axis, series, value, value2, note]], formats, options, today?}` in a `w`×`h` visual. */
+/** Lays out `{rows: [[axis, series, value, value2, note, events]], formats, options, today?}` in a `w`×`h` visual. */
 export function layoutLineArea(input: any, w: number, h: number): Out {
     const o = optionsOf(input);
     let k = lookOfInput(input);
@@ -358,6 +362,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     const serIx = new Map<string, number>();
     const pts: LP[][] = [];
     const keyIx: Map<number, number>[] = [];
+    let several = false;
     // stacked: the series past the last place are one, Other
     const stacks = optBool(o, "stacked", false);
     const places = placesOf(stacks ? rows.map((r) => cellText(r[1])) : [], MAX_SERIES);
@@ -367,8 +372,13 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     const leftSeries = new Set<string>();
     const leftPoints = new Set<string>();
     const lit = highlighted(input);
+    const events = new Events();
     for (let i = 0; i < rows.length; i++) {
         const c = rows[i][0];
+        const here = kind === "time" ? (typeof c === "string" ? parseIso(c) : null) : kind === "number" ? cellNum(c) : cellText(c);
+        if (here !== null && events.read(rows[i], here)) {
+            continue;
+        }
         let key: number;
         if (kind === "time") {
             const ms = typeof c === "string" ? parseIso(c) : null;
@@ -437,6 +447,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
         if (v !== null) {
             // a sum of several rows has no format of its own
             q.text = q.v === null ? ownText(input, 2, i, v) : null;
+            several = several || q.v !== null;
             q.v = (q.v === null ? 0 : q.v) + v;
         }
         if (v2 !== null) {
@@ -464,6 +475,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     // stacked to 100 %: each value (and its second value and highlight) as its share of the
     // values' sizes at its axis value
     const percent = stacked && optBool(o, "percent", false);
+    sums(cuts, input, percent || places.more > 0 || several);
     if (percent) {
         const tot = new Map<number, number>();
         for (const l of pts) {
@@ -529,6 +541,18 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
         nothing(cuts, false);
         return out;
     }
+    // the events, on the values the lines have
+    const fmts: any[] = input && Array.isArray(input.formats) ? input.formats : [];
+    const axisFmt = typeof fmts[0] === "string" ? Array.from(fmts[0] as string).slice(0, 200).join("") : "";
+    const keysAt = new Set<number>();
+    for (const l of pts) {
+        for (const q of l) {
+            keysAt.add(q.key);
+        }
+    }
+    const [unread, strays] = events.settle(Array.from(keysAt).sort((a, b) => a - b), kind === "category" ? catIx : null, kind === "time", axisFmt, lang);
+    cut(cuts, "Events not drawn: {0}", unread);
+    cut(cuts, "Events outside the data: {0}", strays);
     const area = optBool(o, "area", false);
     const areaOpacity = optNum(o, "areaOpacity", 0, 100, 25) / 100;
     const areaFill = optColor(o, "areaFill", "");
@@ -575,6 +599,19 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     for (const t of thresholds) {
         vals.push(t.v);
     }
+    // where a date, a number or a name typed in the format pane is on the axis
+    const keyOf = (s: string): number | null => {
+        if (kind === "time") {
+            return parseIso(s);
+        }
+        if (kind === "number") {
+            return typed(s);
+        }
+        const i = cats.indexOf(respelled([s], cats)[0]);
+        return i >= 0 ? i : null;
+    };
+    const spans = new Spans(o, keyOf);
+    vals.push(...spans.values());
     const yd = domain(vals, yZero, optNumOrNull(o, "yStart"), optNumOrNull(o, "yEnd"), 5);
     const maxAbs = Math.max(Math.abs(yd.lo), Math.abs(yd.hi));
     const named = !(series.length === 1 && series[0] === "");
@@ -651,6 +688,11 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
         endW = widestEnd();
         endW = endW > 0 ? Math.min(endW + 20, Math.max(130, w * 0.34)) : 0;
     }
+    const mid = top + STRIP / 2;
+    // (in a low visual the marks stand over the plot's own top)
+    if (events.any() && titled(h)) {
+        top += STRIP;
+    }
     top += showLabels && !(labelMode === "last" && tails.every((t) => t !== null)) ? fontSize + 6 : 6;
     const yLabels = yd.ticks.map((t) => (percent ? pctText(t, tickDecimals(yd.step), lang) : unitText(ty, t, maxAbs, lang, compact(t, tickDecimals(yd.step), lang))));
     let lw = 0;
@@ -715,7 +757,9 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
         return n <= 1 ? (x0 + x1) / 2 : x0 + (key * (x1 - x0)) / (n - 1);
     };
     // grid, y ticks, x ticks
+    out.chart = [x0, y0, x1 - x0, y1 - y0];
     plotBack(p, o, x0, y0, x1 - x0, y1 - y0);
+    const zoned = spans.fill(p, k, [x0, y0, x1, y1], (across, v) => (across ? sx(v) : sy(v)));
     const axis = axisInk(o, k);
     const everyY = everyTick(yd, y1 - y0, ty.set.size);
     for (let i = 0; i < yd.ticks.length; i++) {
@@ -727,9 +771,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     }
     let xt: [number, string][] = [];
     if (kind === "time") {
-        const fmts: any[] = input && Array.isArray(input.formats) ? input.formats : [];
-        const fmt = typeof fmts[0] === "string" ? Array.from(fmts[0] as string).slice(0, 200).join("") : "";
-        xt = timeTicks(lo, hi, gap, x0, x1, tx.set.size, fmt, lang);
+        xt = timeTicks(lo, hi, gap, x0, x1, tx.set.size, axisFmt, lang);
     } else if (xd !== null) {
         const d = xd;
         xt = d.ticks.map((t) => [sx(t), compact(t, tickDecimals(d.step), lang)]);
@@ -804,6 +846,8 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
             }
         });
     });
+    // what happened, behind the lines
+    events.draw(p, out.hits, clear, pts.length, k, input, lang, sx, [x0, y0, x1, y1], mid);
     // shading beyond the threshold and between the two measures
     for (const t of thresholds) {
         for (let si = 0; si < pts.length; si++) {
@@ -825,7 +869,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
             const flush = () => {
                 if (run.length >= 2) {
                     const shape = stacked ? run.concat(low.slice().reverse()) : run.concat([[run[run.length - 1][0], base], [run[0][0], base]]);
-                    const m = poly(shape, areaFill !== "" ? areaFill : colors[si], areaOpacity);
+                    const m = marked(poly(shape, areaFill !== "" ? areaFill : colors[si], areaOpacity), "area");
                     p.push(inked(lit ? dim(m) : m, "veil", pts.length > 1 ? (si % 4) + 1 : 0));
                 }
                 run = [];
@@ -1007,6 +1051,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
             p.push(text(at[0], at[1], s, k.tick, k.text, "end"));
         }
     }
+    const unsaid = spanNames(p, k, zoned, clear);
     if (cutoff !== null) {
         dashes(p, [[cutoff, y0], [cutoff, y1]], optColor(o, "forecastColor", k.axis), 1, 4, 3);
         // whole at the right of its line, else at the left, where no line crosses it when it can
@@ -1031,6 +1076,8 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     }
     // the points' targets: markers (or invisible ones), else each line
     const hitPoints = count <= MAX_HIT_POINTS;
+    // a curve alone shows the point its identity makes stand out
+    const at = pts.length === 1 && !markers && hitPoints ? spot(k, pts[0].map((q) => q.v)) : -1;
     for (let si = 0; si < pts.length; si++) {
         if (!hitPoints) {
             if (firstPrim[si] >= 0 && pts[si].length > 0) {
@@ -1045,7 +1092,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
             }
             const x = xs[si][i];
             const y = sy(q.v);
-            const m = markers ? dot(k, x, y, Math.max(width + 1, 3), colors[si], 1) : circle(x, y, 4, colors[si], 0);
+            const m = markers ? dot(k, x, y, Math.max(width + 1, 3), colors[si], 1) : i === at ? dot(k, x, y, Math.max(width + 2, 5), colors[si], 1) : circle(x, y, 4, colors[si], 0);
             const fade = lit && q.hl === null;
             const hit: any = { row: q.row, prim: p.length, series: si, point: i };
             if (fade) {
@@ -1065,7 +1112,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     if (showLabels) {
         const boxes: number[][] = [];
         // from a point to its label
-        const gap = markers ? 12 : 9;
+        const gap = markers ? 12 : at >= 0 ? 15 : 9;
         // the lines' ends: no label lies over another line's
         const dots = pts.map((l, si) => {
             for (let i = l.length - 1; i >= 0; i--) {
@@ -1184,7 +1231,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
             }
         }
         const gapY = (tails.some((t) => t !== null) ? Math.max(tg.set.size, fontSize) : tg.set.size) + 3;
-        const floor = captioned ? y0 : tg.set.size / 2 + 1;
+        const floor = captioned || events.any() ? y0 : tg.set.size / 2 + 1;
         const places = Math.max(Math.floor((y1 - floor) / gapY), 0) + 1;
         if (ends2.length > places) {
             // the series in colour first, then the largest last values
@@ -1219,7 +1266,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
                 p.push(dressed(textW(x, e.y, s, tg.set.size, ink, "start", 0, !story ? 600 : main ? 700 : 400), tg));
             }
             if (tail !== null) {
-                p.push(dressed(textW(x + (s !== "" ? est(s, tg.set.size) + 5 : 0), e.y, tail, fontSize, ink, "start", 0, valueWeight(k)), tl));
+                p.push(dressed(textW(x + (s !== "" ? est(s, tg.set.size) * wider(k, "names") + 5 : 0), e.y, tail, fontSize, ink, "start", 0, valueWeight(k)), tl));
             }
         }
     }
@@ -1229,16 +1276,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     const of = Math.max(hero, 0);
     const main = pts[of].filter((q) => q.v !== null);
     for (const n of typedNotes(o)) {
-        let key: number | null = null;
-        if (kind === "time") {
-            key = parseIso(n.at);
-        } else if (kind === "number") {
-            const x = n.at === "" ? NaN : Number(n.at.replace(",", "."));
-            key = isFinite(x) ? x : null;
-        } else {
-            const i = cats.indexOf(respelled([n.at], cats)[0]);
-            key = i >= 0 ? i : null;
-        }
+        const key = keyOf(n.at);
         // the nearest point of the series, for a date between two
         let near: LP | null = null;
         if (key !== null && main.length > 0 && key >= main[0].key && key <= main[main.length - 1].key) {
@@ -1266,7 +1304,8 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     });
     given.sort((a, b) => a.x - b.x || a.of - b.of);
     const unwritten = writeNotes(p, k, notes.concat(given), clear, [x0, y0, x1, y1]);
-    cut(cuts, "Names not written: {0}", unnamed);
+    cut(cuts, "Zones not drawn: {0}", spans.left);
+    cut(cuts, "Names not written: {0}", unnamed + unsaid);
     cut(cuts, "Notes not written: {0}", unwritten);
     cut(cuts, "Notes outside the data: {0}", outside);
     return out;

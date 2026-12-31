@@ -146,8 +146,9 @@ fn visual_export_writes_bicraft_visuals() {
     let all = dir.join("all");
     let (code, v) = exit_code(&["visual", "export", "--all", "--out", all.to_str().unwrap()]);
     assert_eq!(code, 0, "{v}");
-    assert_eq!(v["count"], 17);
-    assert_eq!(std::fs::read_dir(&all).unwrap().count(), 17);
+    let ours = bicraft_engine::chart_pack::VISUALS.len() + bicraft_engine::bvis::DEFS.len() + 1;
+    assert_eq!(v["count"], ours);
+    assert_eq!(std::fs::read_dir(&all).unwrap().count(), ours);
     // an unknown visual: exit 1; usage errors: exit 2
     assert_eq!(
         exit_code(&["visual", "export", "nope", "--out", all.to_str().unwrap()]).0,
@@ -793,7 +794,8 @@ fn usage_and_unused_subcommands() {
     assert_eq!(exit_code(&["usage", bim, "[Nope]"]).0, 2);
 }
 
-/// `bicraft-cli build-info`: what release checks read (docs/webui.md): the version and whether the
+/// `bicraft-cli build-info`: what release checks read (docs/dev/interface.md, "Building and embedding"): the version
+/// and whether the
 /// browser app is embedded, matching the build's `BICRAFT_WEBUI_DIR`.
 #[test]
 fn build_info_reports_the_browser_app() {

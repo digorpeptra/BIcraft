@@ -1,4 +1,4 @@
-//! The table of terms of each language (`docs/terms/<tag>.json`, docs/translating.md, "Terms"): the
+//! The table of terms of each language (`docs/terms/<tag>.json`, docs/dev/translating.md, "Terms"): the
 //! one word the interface uses for a measure, a slicer, a bookmark, and the check that every phrase
 //! uses it. A phrase whose English holds a term must hold one of the ways its translation writes it
 //! (`said`: the beginnings its inflected forms share), unless the table sets the phrase apart

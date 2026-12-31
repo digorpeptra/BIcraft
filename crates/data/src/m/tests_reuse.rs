@@ -600,3 +600,30 @@ fn a_kept_table_equals_the_evaluated_one_on_generated_queries() {
     // the runs compare something: many give a table, many read a kept one
     assert!(tables > 150 && kept > 150, "{tables} tables, {kept} kept");
 }
+
+/// A step whose errors are about a table, a key that matches no row of it, is kept with that table, once for all of
+/// them.
+#[test]
+fn a_step_of_errors_about_a_table_is_kept() {
+    let dir = folder(200);
+    let store = Arc::new(StepStore::new(64 << 20));
+    let wrong = "Table.AddColumn(Grouped, \"X\", each Grouped{[Region = \"none \" & [Region]]}[Region])";
+    let query = |n: usize| {
+        let last = format!(
+            "Table.FromRecords(List.Transform({{0..4}}, each let d = (try Sorted{{_}}[X])[Error][Detail] in \
+             [Rows = Table.RowCount(d[Table]), K = d[Key][Region], N = {n}]))"
+        );
+        preview(&dir, &last).replace("Table.Sort(Grouped, {{\"Region\", Order.Ascending}})", wrong)
+    };
+    let (opts, _) = options(&dir, &store);
+    load_m_with(&query(1), &opts).unwrap();
+    let (opts, again) = options(&dir, &store);
+    let kept = load_m_with(&query(2), &opts).unwrap();
+    let report = again.report();
+    assert_eq!(report.kept, vec!["Sorted".to_string()], "{report:?}");
+    let plain = SourceOptions {
+        file_roots: vec![dir.to_path_buf()],
+        ..SourceOptions::default()
+    };
+    assert_eq!(kept, load_m_with(&query(2), &plain).unwrap());
+}

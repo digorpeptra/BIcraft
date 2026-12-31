@@ -104,7 +104,7 @@ known: what Desktop's visuals, `FORMAT` and Power Query write in a Thai model. B
 
 ar-SA, ar-EG, ar-AE, ar-MA, ar-JO, ar-DZ, ar-TN and he-IL are CLDR 48's too, in the same shapes as the five above, but for the
 number and the short date, which `FORMAT` of Power BI Desktop 2.161.851.0 gave on 2026-12-28 and 2026-12-29
-([the session](../desktop-session.md#done-on-2026-12-28), [G988](../history/gaps-done.md#g988-numbers-moments-and-filters-what-the-next-desktop-session-is-to-tell-2026-12-28-closed-2026-12-29)):
+([the session](../dev/desktop-session.md#done-on-2026-12-28), [G988](../history/gaps-done.md#g988-numbers-moments-and-filters-what-the-next-desktop-session-is-to-tell-2026-12-28-closed-2026-12-29)):
 **the short date has two digits for the day and the month in the eight**, with `-` between them in ar-MA, ar-DZ and ar-TN, where CLDR
 has `/`, and `/` in he-IL, where it has `.`; and **ar-MA, ar-DZ and ar-TN write `1,234.5`**, where CLDR has `1.234,5` (`SEEN` in
 `gen_data.mjs`). The rest was **not compared with Desktop**. Another Arabic country takes ar-SA's data, as ar-DZ and ar-TN did
@@ -131,13 +131,34 @@ BIcraft's choices, which only Desktop can confirm:
   default of ar-SA, which Power Query's date functions follow when they are given a `Format`
   ([data-sources.md](data-sources.md)). `FORMAT` of Desktop writes a Saudi date with its Gregorian year (2026-12-28).
 - CLDR's invisible direction marks are left out, or a text written would not be read back: the renderer orders
-  signs and amounts itself ([render.md](../render.md#text-written-from-right-to-left-2026-12-22)). The one kept is
+  signs and amounts itself ([render.md](../dev/render.md#text-written-from-right-to-left)). The one kept is
   before `₪`, which no letter tells to read from the right.
 
 **Reading `٢٦`, `١٬٦٣٤٫٣٢` and `٠٣/٠١/٢٠٢٥`.** `table.import` with a CSV file takes the digits of Arabic, Persian and
 Urdu, `٫`, `٬` and the direction marks spreadsheets put in dates, for numbers and dates; a text column keeps its
 texts (`crates/data/src/csv.rs`, `western`). Power Query's own conversions do not: .NET's parsers take the digits
 0 to 9 only, so an M query that types such a column gives errors in Desktop, and in BIcraft.
+
+### Persian, Urdu and Pashto (2026-12-31)
+
+fa-IR, ur-PK and ps-AF are CLDR 48's, asked as the Arabic ones are (digits 0 to 9, Gregorian calendar), and **not compared with
+Desktop**. Before, they used en-US.
+
+| Culture | Numbers | Currency | Short date | Long date | Units |
+|---|---|---|---|---|---|
+| fa-IR | `1,234.5` | `ریال 13` | `2024/2/29` | `پنجشنبه 29 فوریه 2024` | هزار، میلیون، میلیارد، تریلیون |
+| ur-PK | `1,234.5` | `Rs 13` | `29/2/2024` | `جمعرات، 29 فروری، 2024` | K M bn T |
+| ps-AF | `1.234,5` | `؋ 13` | `2024/2/29` | `پينځنۍ د 2024 د فېبروري 29` | K M B T |
+
+LCIDs ([MS-LCID]): fa-IR 1065, ur-PK 1056, ps-AF 1123. The code page of their files is 1256.
+
+**The solar calendar is not written nor read**: Desktop's `FORMAT` writes ar-SA's dates with Gregorian years though the calendar of that country is
+another, and nothing says that it does otherwise for fa-IR. A column of dates from 1250 to 1500 in a text file is told (`calendar`,
+[data-sources.md](data-sources.md#text-files-of-other-countries-g530-2026-12-24)).
+
+**Units that count otherwise** (2026-12-31): `gen_data.mjs` takes CLDR's word for a thousand, a million, a billion and a trillion only when 1.5 of
+each is written 1.5. Hindi and Urdu write 1.5 million as 15 lakhs and Catalan 1.5 billion as 1500 M: hi-IN showed `1.2 लाख` for 1.2 million, ca-ES
+`1.2 M` for 1.2 billion. These three have the English units.
 
 ## DAX `FORMAT`
 
@@ -386,7 +407,7 @@ drawing of these formats in cells and tooltips is not checked yet. The HTML view
 ## UI phrases
 
 The text BIcraft generates for a visual in the session's UI language (auto titles, implicit-measure
-names, "(Blank)", "Total", slicer texts; `crates/engine/src/ui_lang.rs`, `docs/view-snapshot.md`
+names, "(Blank)", "Total", slicer texts; `crates/engine/src/ui_lang.rs`, `docs/dev/interface.md`
 "UI language") is drawn by the viewer, the renderer and the PDF export, never written into a Power BI file. The English
 and French phrases were compared with what Desktop shows. The German, Spanish, Italian, Dutch,
 Portuguese, Japanese and Simplified Chinese phrases are BIcraft's own translations, made from the meaning of the

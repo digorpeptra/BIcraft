@@ -1,5 +1,5 @@
 //! Calendar math of the proleptic Gregorian calendar, through the `jiff` crate (ROADMAP M11.9,
-//! M11.43, docs/method.md decision 3). Every crate that turns day numbers into dates and back
+//! M11.43, docs/dev/method.md decision 3). Every crate that turns day numbers into dates and back
 //! (DAX, M, the readers and writers, the timestamps of logs and files) goes through these
 //! functions.
 //!
@@ -51,6 +51,37 @@ pub fn machine_offset_minutes(unix_ms: i64) -> Option<i32> {
 #[cfg(feature = "clock")]
 pub fn machine_zone_is_known() -> bool {
     !jiff::tz::TimeZone::system().is_unknown()
+}
+
+/// What to tell a user whose `TZ` names no time zone there is: local times are then UTC. `None`: it names one,
+/// or nothing asks for one.
+#[cfg(feature = "clock")]
+pub fn zone_not_found() -> Option<String> {
+    let tz = std::env::var("TZ").ok()?;
+    let shown: String = tz.trim().chars().filter(|c| !c.is_control()).take(60).collect();
+    (!shown.is_empty() && !machine_zone_is_known()).then(|| {
+        format!(
+            "TZ is `{shown}`, which is no time zone (Europe/Paris) nor a rule (CET-1CEST,M3.5.0,M10.5.0/3): local \
+             times are UTC"
+        )
+    })
+}
+
+/// The offsets of the time zone `name` as [`machine_offset_minutes`] gives the machine's: an IANA name
+/// (`Europe/Paris`, whatever its case) or a POSIX rule (`CET-1CEST,M3.5.0,M10.5.0/3`); `None` for another text.
+#[cfg(feature = "clock")]
+pub fn zone_offsets(name: &str) -> Option<impl Fn(i64) -> Option<i32> + Clone + Send + Sync + 'static> {
+    let name = name.trim();
+    let rule = || {
+        jiff::tz::TimeZone::posix(name)
+            .ok()
+            .filter(|_| name.contains(','))
+    };
+    let zone = jiff::tz::TimeZone::get(name).ok().or_else(rule)?;
+    Some(move |unix_ms: i64| {
+        let at = jiff::Timestamp::from_millisecond(unix_ms).ok()?;
+        Some(zone.to_offset(at).seconds() / 60)
+    })
 }
 
 /// The jiff date of a Unix day, inside jiff's range.
@@ -453,5 +484,26 @@ mod tests {
             assert!(off.abs() <= 14 * 60, "{off}");
         }
         assert_eq!(machine_offset_minutes(i64::MAX), None);
+    }
+
+    /// Without any zone file: the names are in the program.
+    #[cfg(feature = "clock")]
+    #[test]
+    fn a_zone_is_found_by_its_name_or_its_rule() {
+        // 15 January and 15 July 2026, noon UTC
+        let (winter, summer) = (1_768_478_400_000, 1_784_116_800_000);
+        for (name, want) in [
+            ("Europe/Paris", (60, 120)),
+            ("america/new_york", (-300, -240)),
+            ("Asia/Kolkata", (330, 330)),
+            ("Australia/Adelaide", (630, 570)),
+            ("CET-1CEST,M3.5.0,M10.5.0/3", (60, 120)),
+        ] {
+            let at = zone_offsets(name).unwrap();
+            assert_eq!((at(winter), at(summer)), (Some(want.0), Some(want.1)), "{name}");
+        }
+        for bad in ["", "Europe/Nowhere", "+02:00x", "../etc/passwd"] {
+            assert!(zone_offsets(bad).is_none(), "{bad}");
+        }
     }
 }

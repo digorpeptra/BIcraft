@@ -1,5 +1,5 @@
 //! Screenshots of the window drawn with wgpu (`--features gpu-tests`; needs a GPU or a software
-//! adapter). Saved as PNG into `BICRAFT_DESKTOP_SHOTS` when set (docs/desktop.md).
+//! adapter). Saved as PNG into `BICRAFT_DESKTOP_SHOTS` when set (docs/dev/interface.md, "Tests of the interface").
 
 use std::path::PathBuf;
 
@@ -185,7 +185,8 @@ fn window_screenshots() {
     }
 }
 
-/// The design system's screens (docs/design.md §11): the start screen, the Home ribbon, the
+/// The design system's screens (docs/dev/interface.md, "What a change of the UI must respect"): the start
+/// screen, the Home ribbon, the
 /// Connect dialog, and the three tabs, in light and dark.
 #[test]
 fn design_screenshots() {
@@ -240,7 +241,7 @@ fn design_screenshots() {
 
 /// The committed `visuals.pbip` fixture and a model-only `.bim` at the browser check's canvas
 /// size (1366 × 775, French), light and dark, every tab, to compare with the headless-browser
-/// screenshots of `/app/` (docs/webui.md, "Browser check").
+/// screenshots of `/app/` (docs/dev/interface.md, "Tests of the interface").
 #[test]
 fn side_by_side_with_the_browser() {
     use bicraft_ui::theme::Brightness;
@@ -624,7 +625,7 @@ fn answer_screenshots() {
 }
 
 /// The recovery prompt over a file a crashed session left edits to, the start screen's list,
-/// and File > Info with "Save automatically" (docs/recovery.md).
+/// and File > Info with "Save automatically" (docs/dev/recovery.md).
 #[test]
 fn recovery_screenshots() {
     use serde_json::json;
@@ -2409,7 +2410,7 @@ fn analytics_screenshots() {
         for _ in 0..3 {
             h.step();
         }
-        h.get_by_role_and_label(egui::accesskit::Role::Button, t("Analytics", "Analyse"))
+        h.get_by_role_and_label(egui::accesskit::Role::Tab, t("Analytics", "Analyse"))
             .click();
         wait(&mut h, "the visual's props", |a| {
             ready(a) && a.panes.format.own.as_ref().is_some_and(|o| o.visual == column)
@@ -2533,7 +2534,7 @@ fn anomaly_screenshots() {
         for _ in 0..3 {
             h.step();
         }
-        h.get_by_role_and_label(egui::accesskit::Role::Button, t("Analytics", "Analyse"))
+        h.get_by_role_and_label(egui::accesskit::Role::Tab, t("Analytics", "Analyse"))
             .click();
         wait(&mut h, "the visual's props", |a| {
             ready(a) && a.panes.format.own.as_ref().is_some_and(|o| o.visual == line)

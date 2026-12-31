@@ -1,5 +1,5 @@
-//! BIcraft's own visuals from 120 x 80 pixels to a whole page (docs/drawing-limits.md "In a small
-//! place"): the TypeScript of the packages, run with Node when Node is on the PATH, gives way as the
+//! BIcraft's own visuals from 120 x 80 pixels to a whole page (docs/dev/render.md "In a small place"): the
+//! TypeScript of the packages, run with Node when Node is on the PATH, gives way as the
 //! renderer does, over the data and in the modes of `testsupport/own_sizes.rs`. What the drawings
 //! must hold is checked by `bicraft-render`'s own tests.
 
