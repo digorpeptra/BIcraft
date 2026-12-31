@@ -1,4 +1,5 @@
-//! Stable-Rust fuzz smoke test of the Parquet reader (docs/fuzzing.md): random bytes, and files of
+//! Stable-Rust fuzz smoke test of the Parquet reader (docs/dev/checks.md, "The smoke tests"): random bytes, and
+//! files of
 //! BIcraft's own writer with bytes changed or cut, never panic, what reads stays within the caps,
 //! and the typed columns a load reads hold the same values.
 

@@ -4,7 +4,7 @@
 //! references of Power BI's visual queries.
 //!
 //! Observed on the Analysis Services engine of Power BI Desktop 2.159 (corpus
-//! `tests/dax_coverage`, see `docs/dax-oracle.md`):
+//! `tests/dax_coverage`, see `docs/dev/dax-oracle.md`):
 //! - a calculation group table has one row per item, in ordinal order: the item column (TMSL
 //!   `sourceColumn` `Name`) and the ordinal column (`Ordinal`);
 //! - an item applies to a **measure reference** evaluated in a filter context where the item
@@ -281,6 +281,9 @@ impl CalcGroup {
     }
 }
 
+/// The most `CALCULATE` one in another whose items a type is told under: items that choose each other have no type.
+const MAX_CHOSEN: usize = 8;
+
 /// The most combinations of items on a visual's axes the type of a measure is told under.
 const MAX_TOLD: usize = 256;
 
@@ -289,6 +292,12 @@ const MAX_TOLD: usize = 256;
 pub(super) struct TypeItems {
     /// Their expressions, the last to apply first.
     items: Vec<Rc<Expr>>,
+    /// Of which groups they are, in the same order.
+    applied: Vec<(usize, Applies)>,
+    /// The expression whose type is being told, of the item that applied last.
+    current: Option<Rc<Expr>>,
+    /// How many `CALCULATE` around have chosen other items.
+    chosen: usize,
     /// How many of them are left to apply.
     pub left: usize,
     /// The measure selected, when the expression is of an item.
@@ -303,6 +312,39 @@ impl TypeItems {
         let rest = self.left.checked_sub(1)?;
         Some((self.items.get(rest)?.clone(), rest))
     }
+
+    /// Makes `item` the one whose expression is read; the one before.
+    pub fn within(&mut self, item: Option<Rc<Expr>>) -> Option<Rc<Expr>> {
+        std::mem::replace(&mut self.current, item)
+    }
+}
+
+/// The text that `e` is written as.
+fn written_text(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Str { value, .. } => Some(value),
+        _ => None,
+    }
+}
+
+/// Whether some part of `e` is one that `is` tells; `true` for one that nests too deeply.
+fn mentions(e: &Expr, is: &dyn Fn(&Expr) -> bool, depth: usize) -> bool {
+    let Some(d) = depth.checked_add(1).filter(|d| *d <= super::MAX_EXPR_DEPTH) else {
+        return true;
+    };
+    is(e)
+        || match e {
+            Expr::Unary { operand, .. } => mentions(operand, is, d),
+            Expr::Binary { lhs, rhs, .. } => mentions(lhs, is, d) || mentions(rhs, is, d),
+            Expr::Call { args, .. } => args.iter().flatten().any(|a| mentions(a, is, d)),
+            Expr::TableCtor { rows: items, .. }
+            | Expr::Tuple { items, .. }
+            | Expr::Chain { operands: items, .. } => items.iter().any(|a| mentions(a, is, d)),
+            Expr::Var { bindings, body, .. } => {
+                bindings.iter().any(|b| mentions(&b.value, is, d)) || mentions(body, is, d)
+            }
+            _ => false,
+        }
 }
 
 fn parse(text: Option<&str>) -> Option<Rc<Expr>> {
@@ -584,17 +626,148 @@ impl Engine<'_, '_> {
 
     /// The expressions of `applied`, highest precedence first.
     pub(super) fn type_items_of(&self, applied: Vec<(usize, Applies)>) -> TypeItems {
-        let items: Vec<Rc<Expr>> = applied
+        let of = applied
             .into_iter()
             .rev()
-            .filter_map(|(gi, what)| self.groups.get(gi)?.applied(what)?.expr.clone())
-            .collect();
+            .filter_map(|(gi, what)| Some((self.groups.get(gi)?.applied(what)?.expr.clone()?, (gi, what))));
+        let (items, applied): (Vec<Rc<Expr>>, Vec<(usize, Applies)>) = of.unzip();
         TypeItems {
             left: items.len(),
             items,
+            applied,
+            current: None,
+            chosen: 0,
             selected: self.selected.last().cloned(),
             told: HashMap::new(),
         }
+    }
+
+    /// The type of `CALCULATE` over `args`: that of its expression under the items that its filters choose, the same under each of those
+    /// they may choose. `None`: not known.
+    pub(super) fn type_calculated(&mut self, args: &[Option<Expr>], depth: usize) -> Option<DataType> {
+        let body = args.first()?.as_ref()?;
+        let left = self.under_items.left;
+        let own: Vec<(usize, Applies)> = self.under_items.applied.iter().take(left).copied().collect();
+        // (what applies, one for each choice of items: `None` of a group, nothing of it does)
+        let mut all = vec![own];
+        let mut changed = false;
+        for f in args.iter().skip(1).flatten() {
+            for gi in 0..self.groups.len() {
+                let Some(choices) = self.chooses_items(f, gi) else {
+                    continue;
+                };
+                if all.len().saturating_mul(choices.len()) > MAX_TOLD {
+                    return None;
+                }
+                let under = |applied: &Vec<(usize, Applies)>, what: &Option<Applies>| {
+                    let mut out: Vec<_> = applied.iter().filter(|(i, _)| *i != gi).copied().collect();
+                    out.extend(what.map(|what| (gi, what)));
+                    out
+                };
+                all = (all.iter())
+                    .flat_map(|applied| choices.iter().map(move |what| under(applied, what)))
+                    .collect();
+                changed = true;
+            }
+        }
+        if !changed {
+            return self.static_type(body, depth);
+        }
+        let chosen = self.under_items.chosen.saturating_add(1);
+        if chosen > MAX_CHOSEN {
+            return None;
+        }
+        let mut told: Option<DataType> = None;
+        for mut applied in all {
+            // (an item is not applied within itself)
+            let current = self.under_items.current.clone();
+            applied.retain(|(gi, what)| {
+                let of = self.groups.get(*gi).and_then(|g| g.applied(*what)?.expr.as_ref());
+                !matches!((of, &current), (Some(a), Some(b)) if Rc::ptr_eq(a, b))
+            });
+            applied
+                .sort_by_key(|(gi, _)| std::cmp::Reverse(self.groups.get(*gi).map_or(0, |g| g.precedence)));
+            let mut items = self.type_items_of(applied);
+            items.selected.clone_from(&self.under_items.selected);
+            items.current = current;
+            items.chosen = chosen;
+            let around = std::mem::replace(&mut self.under_items, items);
+            let t = self.static_type(body, depth);
+            self.under_items = around;
+            if t.is_none() || told.is_some_and(|x| Some(x) != t) {
+                return None;
+            }
+            told = t;
+        }
+        told
+    }
+
+    /// What of the calculation group `gi` may apply under the filter argument `f` of a `CALCULATE`: one of these. `None`: the filter
+    /// is not on the group.
+    fn chooses_items(&self, f: &Expr, gi: usize) -> Option<Vec<Option<Applies>>> {
+        let g = self.groups.get(gi)?;
+        let own = |e: &Expr| match e {
+            Expr::Column {
+                table: Some(t), name, ..
+            } => (self.col_id(t, name)).is_some_and(|c| Some(c) == g.name_col || Some(c) == g.ord_col),
+            Expr::Name { name, .. } => self.table_id(name) == Some(g.table),
+            _ => false,
+        };
+        // (what applies while no item is chosen, and while several are)
+        let none = g.unfiltered.as_ref().map(|_| Applies::Unfiltered);
+        let several = g.multiple.as_ref().map(|_| Applies::Multiple);
+        if let Expr::Call { name, args, .. } = f
+            && ["ALL", "REMOVEFILTERS"]
+                .iter()
+                .any(|n| name.eq_ignore_ascii_case(n))
+        {
+            let all = args.is_empty() || args.iter().flatten().any(own);
+            return all.then(|| vec![none]);
+        }
+        if !mentions(f, &own, 0) {
+            return None;
+        }
+        let is_name = |c: &Expr| match c {
+            Expr::Column {
+                table: Some(t), name, ..
+            } => (self.col_id(t, name)).is_some_and(|c| Some(c) == g.name_col),
+            _ => false,
+        };
+        // the names listed, where they are written
+        let listed: Option<Vec<&str>> = match f {
+            Expr::Binary { op, lhs, rhs, .. } => match (op.as_str(), lhs.as_ref(), rhs.as_ref()) {
+                ("=" | "==", c, Expr::Str { value, .. }) | ("=" | "==", Expr::Str { value, .. }, c)
+                    if is_name(c) =>
+                {
+                    Some(vec![value.as_str()])
+                }
+                (op, c, Expr::TableCtor { rows, .. }) if op.eq_ignore_ascii_case("IN") && is_name(c) => {
+                    rows.iter().map(written_text).collect()
+                }
+                _ => None,
+            },
+            Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("TREATAS") => match args.as_slice() {
+                [Some(Expr::TableCtor { rows, .. }), Some(c)] if is_name(c) => {
+                    rows.iter().map(written_text).collect()
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(listed) = listed else {
+            // (any of them, several or none)
+            let items = (0..g.items.len()).map(|i| Some(Applies::Item(i)));
+            return Some(items.chain([None, none, several]).collect());
+        };
+        let mut found: Vec<usize> = (listed.iter())
+            .filter_map(|n| g.items.iter().position(|i| i.name.eq_ignore_ascii_case(n)))
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        Some(vec![match found.as_slice() {
+            [one] => Some(Applies::Item(*one)),
+            _ => several,
+        }])
     }
 
     /// The type of the values a visual shows of the measure `m`, filtered by `fc` and grouped by the

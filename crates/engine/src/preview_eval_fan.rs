@@ -1,6 +1,6 @@
 //! Groupings by columns that a row of the facts leads to several values of: through a many-to-many
-//! relationship, a bridge table, or a relationship filtered both ways (`docs/storage-engine.md`,
-//! "Groupings where a row counts for several members").
+//! relationship, a bridge table, or a relationship filtered both ways (`docs/dev/engine.md`,
+//! "Relationships and big dimensions").
 //! Role: group relationship row (fast-path)
 //!
 //! A grouped scan needs one code per row, and a sale of a zone that three sellers cover has three. The
@@ -1000,6 +1000,7 @@ fn holds_row(acc: &Acc, g: usize) -> bool {
         Acc::Sparse(s) => s.count(g).0 > 0,
         Acc::Ranks { seen, .. } => seen.get(g).copied().unwrap_or(false),
         Acc::Cur(s) | Acc::Int(s) | Acc::Real(_, s) => s.get(g).1 > 0,
+        Acc::Moments(_, v) => v.get(g).is_some_and(|m| m.count() > 0),
         Acc::Hist(h, _) => h.group(g).iter().any(|n| *n > 0),
         Acc::Counts(k, _) => k.held(g) > 0,
         Acc::Numbers(x, _) => x.held(g) > 0,
@@ -2065,6 +2066,19 @@ impl Engine<'_, '_> {
         n: usize,
     ) -> Result<Option<Entry>, Fail> {
         let d = self.col(c)?;
+        // (a deviation adds three numbers of each group, not the rows of its values)
+        let squared = match agg.is_deviation() {
+            true => self.moments_of(&fine.acc, (c, &d), n)?,
+            false => None,
+        };
+        let squared = squared.map(|acc| {
+            Arc::new(Entry {
+                cards: fine.cards.clone(),
+                by: fine.by.clone(),
+                acc,
+            })
+        });
+        let fine = squared.as_ref().unwrap_or(fine);
         let mut cards = Vec::with_capacity(at.0.len());
         for (_, g) in at.0 {
             cards.push(self.col(*g)?.values.len());
@@ -2111,6 +2125,15 @@ impl Engine<'_, '_> {
             Acc::Int(v) => return entry(Acc::Int(sums(v))),
             Acc::Real(grid, v) => return entry(Acc::Real(*grid, sums(v))),
             Acc::Rows(v) => return entry(Acc::Rows(counts(v))),
+            Acc::Moments(grid, v) => {
+                let each = spread.cells().map(|groups| {
+                    let mut all = scan::Moments::default();
+                    let own = groups.iter().filter_map(|g| v.get(*g as usize));
+                    own.for_each(|m| all.merge(m));
+                    all
+                });
+                return entry(Acc::Moments(*grid, each.collect()));
+            }
             _ => {}
         }
         let mut values = Vec::with_capacity(cells);
@@ -2581,7 +2604,7 @@ impl Engine<'_, '_> {
             if !scan::Combined::fits(&cards) {
                 return Ok(None);
             }
-            let Some(held) = scan::Combined::of(&scan::Selection::all(pairs), &parts, pairs) else {
+            let Some(held) = scan::Combined::of(&scan::Selection::all(pairs), &parts) else {
                 return internal();
             };
             cells = held.ids().to_vec();

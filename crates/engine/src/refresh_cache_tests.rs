@@ -285,6 +285,9 @@ fn a_load_says_which_columns_lose_their_decimals() {
     };
     let out = run(&mut s, "model.refresh", json!({}));
     assert_eq!(said(&out), 1, "{out}");
+    // the rows kept are those that were rounded: said again
+    let out = run(&mut s, "model.refresh", json!({}));
+    assert_eq!((said(&out), out["reused"][0].as_str()), (1, Some("A")), "{out}");
     let m = "Table.TransformColumnTypes(#table({\"Id\"}, {{1}, {2.5}}), {{\"Id\", Int64.Type}})";
     let out = run(&mut s, "table.import", json!({"name": "B", "m": m}));
     assert_eq!(said(&out), 1, "{out}");

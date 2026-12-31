@@ -1,6 +1,6 @@
 //! Fuzz smoke test (M7.3): mutated DAX expressions and queries must give diagnostics, never a
 //! panic, a hang or unbounded recursion. Mirrors the `dax_expression` and `dax_query` cargo-fuzz
-//! targets (docs/fuzzing.md). Seeds are the oracle corpus (tests/oracle/corpus.json).
+//! targets (docs/dev/checks.md, "The smoke tests"). Seeds are the oracle corpus (tests/oracle/corpus.json).
 
 use bicraft_dax::{
     Context, ExprKind, FormatOptions, format_dax, parse_expression, parse_query, validate, validate_as,

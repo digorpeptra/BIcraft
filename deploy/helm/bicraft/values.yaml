@@ -1,4 +1,4 @@
-# Values of the bicraft chart: one workspace per release (docs/kubernetes.md has the reference).
+# Values of the bicraft chart: one workspace per release (docs/dev/kubernetes.md has the reference).
 #
 # A release runs one `bicraft-cli serve` pod (Deployment, 1 replica, Recreate) for one workspace: the
 # workspace's files live on their own PersistentVolumeClaim, mounted at <workspace.root>/<workspace.id>,
@@ -6,7 +6,7 @@
 # Authentication is mandatory (the pod listens on every interface): set at least one mode under
 # `auth` and at least one grant.
 #
-# Read replicas (docs/kubernetes.md, "Read replicas"): with server.readOnly, the pods serve the saved files
+# Read replicas (docs/dev/kubernetes.md, "Read replicas"): with server.readOnly, the pods serve the saved files
 # read-only (`--read-only`: every caller a reader, nothing written, the volume mounted read-only), so
 # replicaCount may be above 1 and the strategy is RollingUpdate.
 
@@ -54,11 +54,12 @@ persistence:
   # Keep the claim (and the workspace's files) when the release is uninstalled.
   keep: true
 
-# Model size: an admin setting per workspace (docs/beyond-ram.md, docs/kubernetes.md "Sizing").
+# Model size: an admin setting per workspace (docs/dev/memory-and-files.md, "What a server holds beyond its limit",
+# docs/dev/kubernetes.md "Sizing").
 model:
   # BICRAFT_MEMORY_LIMIT, in MiB: the process-wide ceiling of what BIcraft reserves. The pod's
   # memory limit is this, half of it and 256 MiB (measured with several askers at once). 0: the server
-  # takes two thirds of the memory the pod gets but for 256 MiB (a server always has a limit; docs/server-mode.md, "Caps").
+  # takes two thirds of the memory the pod gets but for 256 MiB (a server always has a limit; docs/dev/server-mode.md, "Caps").
   memoryLimitMiB: 1152
   # BICRAFT_MEMORY_BUDGET in MiB (decoded columns kept; spill beyond). 0: half of the limit.
   memoryBudgetMiB: 0
@@ -82,7 +83,7 @@ spill:
 
 server:
   port: 7878
-  # --read-only: every workspace served read-only (docs/server-mode.md, "Read-only servers"): every caller,
+  # --read-only: every workspace served read-only (docs/dev/server-mode.md, "Read-only servers"): every caller,
   # editors and owners too, is a reader of the saved files; saves, uploads and deletions are refused, the
   # workspace volume is mounted read-only and the recovery journal is off. Allows replicaCount above 1.
   readOnly: false
@@ -98,7 +99,7 @@ server:
   queue: 0
   # --max-concurrent-reads: read-only tool calls (queries, renders, inspections) and viewer reads running at
   # once on the workspace's session; calls that change it run alone, and a waiting one goes first
-  # (docs/web-deployment.md, "Concurrency"). Each running query has its own query memory budget: size
+  # (docs/dev/web-deployment.md, "Concurrency"). Each running query has its own query memory budget: size
   # model.memoryLimitMiB for them. 0: the server's default (4); 1: one at a time.
   maxConcurrentReads: 0
   # --max-connections: connections served at once (one thread each); beyond, the accept thread answers
@@ -107,7 +108,7 @@ server:
   # --max-connections-per-address: connections from one client address at once. Behind an ingress or the
   # controller's gateway every request comes from the proxy's address, so this caps the whole server:
   # raise it only as far as the proxy itself limits the load; raising it trades 503s for waiting
-  # (docs/web-deployment.md, "Load tests"). 0: the server's default (32).
+  # (docs/dev/web-deployment.md, "Load tests"). 0: the server's default (32).
   maxConnectionsPerAddress: 0
   # --idle-timeout in seconds: close the workspace session after this long without a call (the file
   # is reopened on the next call). 0: off.
@@ -116,12 +117,15 @@ server:
   # BICRAFT_MEMORY_LIMIT. 0: off.
   readyMemoryPercent: 0
   # --local-offset: Power Query's local clock (DateTime.LocalNow, DateTimeZone.LocalNow): "+02:00",
-  # minutes ("-300"), "UTC" or "machine" (the pod's TZ, which needs a POSIX TZ string such as
-  # "CET-1CEST,M3.5.0,M10.5.0/3": the image has no zone files). Empty: UTC, as in the Power BI
+  # minutes ("-300"), a time zone ("Europe/Paris"), "UTC" or "machine" (the pod's TZ: a time zone
+  # too, or a POSIX TZ string such as "CET-1CEST,M3.5.0,M10.5.0/3"). Empty: UTC, as in the Power BI
   # service (docs/formats/data-sources.md, "Clock").
   localOffset: ""
+  # --lang: the language of the words BIcraft writes in a report for a reader whose browser gives none it
+  # knows, e.g. "fr-FR", "de", "ja" (docs/dev/server-mode.md, "The reader's language"). Empty: English.
+  language: ""
   # --max-dax-timeout in seconds: the longest DAX query timeout a caller may ask for (1 to 600);
-  # a longer `timeout_ms` is refused (docs/server-mode.md, "Caps"). 0: the server's default (120).
+  # a longer `timeout_ms` is refused (docs/dev/server-mode.md, "Caps"). 0: the server's default (120).
   maxDaxTimeoutSeconds: 0
   # --max-batch: the most commands one `batch` call holds; a longer batch is refused whole.
   # 0: the server's default (500).
@@ -136,7 +140,7 @@ server:
   # in persistence.size beside it: a file is written next to the one it replaces. Empty: what the
   # volume holds.
   workspaceQuota: ""
-  # --rate-limit PER_MINUTE[:BURST]: requests per authenticated identity (docs/auth.md, "Rate
+  # --rate-limit PER_MINUTE[:BURST]: requests per authenticated identity (docs/dev/auth.md, "Rate
   # limits"); over it, 429 with Retry-After. Empty: off.
   rateLimit: ""
   # --auth-failure-limit PER_MINUTE[:BURST]: failed sign-ins per client address before
@@ -149,11 +153,11 @@ server:
   # More environment variables (a list of EnvVar objects).
   extraEnv: []
 
-# The live viewer (docs/kubernetes.md, "Viewer"): the report viewer of the workspace at
+# The live viewer (docs/dev/kubernetes.md, "Viewer"): the report viewer of the workspace at
 # <public URL>/w/<workspace.id>/view/, with the same authentication and grants as the MCP endpoint. Readers
 # see the saved files (never an editor's unsaved edits); each browser page has a private view (slicers,
 # selections, page). Browsers authenticate through the trusted-proxy mode (oauth2-proxy), or with a one-time
-# login URL from POST /w/<id>/view/login (docs/auth.md, "The viewer in a browser"). Set auth.publicUrl: the
+# login URL from POST /w/<id>/view/login (docs/dev/auth.md, "The viewer in a browser"). Set auth.publicUrl: the
 # viewer's CSRF check compares Origin with it.
 viewer:
   enabled: true
@@ -162,7 +166,7 @@ viewer:
   copies: 1
   # --max-viewers: browser views kept per workspace (each a few KB).
   maxViews: 256
-  # Document views (docs/mcp.md, "Document views"): each browser tab on a workspace file is a session
+  # Document views (docs/dev/mcp.md, "Document views"): each browser tab on a workspace file is a session
   # of its own on that file (an editor's is a model in memory: size model.memoryLimitMiB for the tabs
   # open at once). 0 everywhere: the server's defaults.
   documentViews:
@@ -174,7 +178,7 @@ viewer:
     # long with unsaved edits, which then stay in the recovery journal).
     idleSeconds: 0
   # --viewer-logins-dir on a volume of its own: browser logins, the embed tokens issued and revoked, and
-  # what readers left in their reports outlive a restart (docs/auth.md, "Logins kept across restarts").
+  # what readers left in their reports outlive a restart (docs/dev/auth.md, "Logins kept across restarts").
   # Off: they live in the pod's memory. Not with replicaCount above 1 (each pod would write its own
   # logins over the others').
   logins:
@@ -191,7 +195,7 @@ viewer:
       size: 100Mi
       # Keep the claim when the release is uninstalled.
       keep: true
-  # The UI control channel relayed to editors' app pages (`--viewer-control`, docs/web-deployment.md
+  # The UI control channel relayed to editors' app pages (`--viewer-control`, docs/dev/web-deployment.md
   # "UI control channel"): agents with an editor credential plus the token in X-Bicraft-Control drive
   # and screenshot their own pages. The token comes from a Secret (BICRAFT_VIEWER_CONTROL_TOKEN, at
   # least 32 characters): the pod's file system is read-only, so no token file is written.
@@ -199,7 +203,7 @@ viewer:
     enabled: false
     existingSecret: ""
     key: token
-  # Embedding the report in another site (docs/embedding.md): the embed page
+  # Embedding the report in another site (docs/dev/embedding.md): the embed page
   # /w/<workspace.id>/view/embed/ may be framed by these origins only (BICRAFT_EMBED_ORIGINS,
   # https://host[:port], never `*`); every other page stays unframeable. Embed tokens (short-lived,
   # one file, reader access, signed with the secret below) are issued by an owner with
@@ -211,7 +215,7 @@ viewer:
     existingSecret: ""
     key: secret
 
-# Auto-recovery (docs/recovery.md): `--recovery-dir` on a volume of its own, so the edits made since
+# Auto-recovery (docs/dev/recovery.md): `--recovery-dir` on a volume of its own, so the edits made since
 # the last save survive an expired browser view, a closed tab and a pod restart; the server keeps one
 # subfolder per workspace. Never inside the workspace volume (its files are listed and downloaded).
 recovery:
@@ -232,7 +236,7 @@ recovery:
   # --allow-autosave: the app may save PBIP projects automatically (File > Info; off by default).
   allowAutosave: false
 
-# Prometheus metrics (docs/kubernetes.md, "Observability"): `bicraft-cli serve --metrics-listen`, on a port of
+# Prometheus metrics (docs/dev/kubernetes.md, "Observability"): `bicraft-cli serve --metrics-listen`, on a port of
 # their own that serves `/metrics` only, without authentication (nothing in it is model data; the MCP port
 # never serves it). Requests, command latency, queue, open workspaces, memory limit use and evictions,
 # spill bytes, aggregation builds, drain state.
@@ -266,7 +270,7 @@ logging:
   # outcome, duration, sizes; never DAX, values, file names or user ids) or "text" (human server events only).
   format: json
 
-# TLS on the server's own port (`--tls-cert`, `--tls-key`; docs/auth.md "Certificate-bound tokens").
+# TLS on the server's own port (`--tls-cert`, `--tls-key`; docs/dev/auth.md "Certificate-bound tokens").
 # Off by default: TLS ends at the ingress. With it, the server speaks TLS 1.2 and 1.3 only (plain HTTP is
 # refused on the port), the probes switch to HTTPS, and the ingress or route must reach the pod over
 # HTTPS (ingress-nginx: the annotation nginx.ingress.kubernetes.io/backend-protocol: "HTTPS"). The files
@@ -314,12 +318,12 @@ auth:
   # BICRAFT_AUTH_GRANTS: editor grants SUBJECT=WORKSPACES, e.g. "token:ci=main", "group:bi-team=*".
   grants: []
   # BICRAFT_AUTH_READER_GRANTS: reader grants, same form (read-only commands, file downloads and
-  # listings; docs/auth.md "Roles"). An identity matching both kinds is an editor. A reader grant may
+  # listings; docs/dev/auth.md "Roles"). An identity matching both kinds is an editor. A reader grant may
   # name the model roles its readers see the data through, a space written %20:
-  # "group:west=sales:West,North%20West" (docs/auth.md "Model roles").
+  # "group:west=sales:West,North%20West" (docs/dev/auth.md "Model roles").
   readerGrants: []
   # BICRAFT_AUTH_OWNER_GRANTS: owner grants, same form: editors who may also end every browser
-  # login of the workspace (docs/auth.md "Roles").
+  # login of the workspace (docs/dev/auth.md "Roles").
   ownerGrants: []
   # Static API tokens for agents and CI. The tokens file holds SHA-256 hashes only (create entries
   # with `bicraft-cli serve token create --name NAME --role agent`).
@@ -344,24 +348,24 @@ auth:
     emailHeader: ""
     groupsHeader: ""
     # --proxy-cert-header: the header in which the proxy names the verified client certificate's
-    # SHA-256 (docs/auth.md "Certificate-bound tokens"), read from the cidrs above only and ignored on
+    # SHA-256 (docs/dev/auth.md "Certificate-bound tokens"), read from the cidrs above only and ignored on
     # the server's own TLS. Empty: X-Client-Cert-S256.
     certHeader: ""
   # --require-bound-tokens: refuse OIDC access tokens without a certificate binding (`cnf`). Needs an
   # OIDC issuer and a certificate source: tls.clientCa or trustedProxy.cidrs.
   requireBoundTokens: false
-  # The full JSON configuration (BICRAFT_AUTH_CONFIG, docs/auth.md "Configuration").
+  # The full JSON configuration (BICRAFT_AUTH_CONFIG, docs/dev/auth.md "Configuration").
   config:
     existingSecret: ""
     key: auth.json
     json: ""
     # The certificates (PEM) of a private authority that signs an issuer's own: put next to the
-    # configuration, whose issuer names it `"ca_file": "ca.pem"` (docs/auth.md "OIDC"). Its text, with
+    # configuration, whose issuer names it `"ca_file": "ca.pem"` (docs/dev/auth.md "OIDC"). Its text, with
     # `json`; or its key in `existingSecret`.
     ca: ""
     caKey: ""
 
-# How the pod reaches the network (docs/proxy.md).
+# How the pod reaches the network (docs/dev/proxy.md).
 network:
   # The proxy every web request goes through: connectors over HTTP, sign-ins, OIDC issuers. Databases'
   # own protocols are not carried by one. The NetworkPolicy has to let the pod out to it (networkPolicy.egressCidrs and egressPorts).
@@ -377,10 +381,10 @@ network:
     userKey: username
     passwordKey: password
     # --proxy-resolves: the proxy finds the names, for a cluster that cannot, or a proxy that filters by
-    # name. Only with a proxy that refuses the cloud's metadata service and its own machine (docs/proxy.md).
+    # name. Only with a proxy that refuses the cloud's metadata service and its own machine (docs/dev/proxy.md).
     resolves: false
   # The certificates (PEM) of the organization's own authorities, trusted besides the public ones
-  # (BICRAFT_CA_FILE, docs/auth.md "An organization's own authority"): a proxy that opens TLS signs with
+  # (BICRAFT_CA_FILE, docs/dev/auth.md "An organization's own authority"): a proxy that opens TLS signs with
   # one. A ConfigMap or a Secret of the release's namespace.
   ca:
     configMapName: ""

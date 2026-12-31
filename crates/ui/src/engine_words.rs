@@ -1,4 +1,4 @@
-//! The engine's messages in the window's language (docs/translating.md, "The engine's messages").
+//! The engine's messages in the window's language (docs/dev/translating.md, "The engine's messages").
 //!
 //! The engine, the command line and MCP speak English. The window knows the engine's sentences by
 //! their English ([`crate::engine_phrases::SAID`]): a message that follows one is said in the
@@ -48,6 +48,8 @@ const ANSWERED: &[(&str, &str)] = &[
     ("model.refresh", crate::file_access::REFUSED[0]),
     ("model.refresh", crate::file_access::REFUSED[1]),
     ("model.refresh", crate::source_settings::NO_CREDENTIAL),
+    ("model.refresh", crate::large_results::TOO_LARGE),
+    ("source.load", crate::large_results::TOO_LARGE),
     ("query.preview", crate::file_access::REFUSED[0]),
     ("query.preview", crate::file_access::REFUSED[1]),
 ];

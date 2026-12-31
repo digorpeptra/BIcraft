@@ -1,6 +1,6 @@
 //! The check that no test file is lost by a crate whose `Cargo.toml` names its test binaries
 //! (`autotests = false`: each binary links the crate and all below it again), so that cargo no longer
-//! finds a new file of `tests/` by itself (docs/ci.md, "Fewer test binaries").
+//! finds a new file of `tests/` by itself (docs/dev/checks.md, "Few test binaries").
 //!
 //! Not a crate: included with a `#[path]` attribute, as `tempdir.rs`.
 

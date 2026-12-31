@@ -16,7 +16,7 @@
 //! origin, row count (`u64`), column count (`u32`), and per column its name, data type (`u8`)
 //! and one tagged value per row (0 blank, 1 `i64`, 2 double, 3 fixed decimal ×10 000, 4 date
 //! (double), 5 boolean, 6 text). Strings are a `u32` byte length and UTF-8. See
-//! `docs/formats/data-sources.md`, *bicraft data snapshot*.
+//! `docs/formats/data-sources.md`, *BIcraft data snapshot*.
 //!
 //! The file is written and read a piece at a time, and a column's rows are never one value for each cell: they are
 //! coded, or wait in a temporary file as the bytes the file has ([`StoredColumn::set_aside`]).

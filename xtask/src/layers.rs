@@ -22,7 +22,7 @@ pub enum Class {
 pub const TABLE: &[(&str, Class)] = &[
     ("bicraft-env", Class::Foundation),
     ("bicraft-mem", Class::Foundation),
-    // data the browser app loads when it is used, held natively (docs/webui.md)
+    // data the browser app loads when it is used, held natively (docs/dev/interface.md)
     ("bicraft-parts", Class::Foundation),
     // the text order and identity of Power BI's engine, shared by the DAX evaluator (`locale`) and
     // the VertiPaq writer's attribute hierarchies and relationship keys (`vertipaq`)
@@ -110,7 +110,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("bicraft-bpa", Class::Layer(4)),
     ("bicraft-render", Class::Layer(4)),
     ("bicraft-engine", Class::Layer(5)),
-    // the integration tests of the engine, a package of their own (docs/ci.md)
+    // the integration tests of the engine, a package of their own (docs/dev/checks.md)
     ("bicraft-engine-tests", Class::Layer(6)),
     ("bicraft-mcp", Class::Layer(6)),
     // the language server over stdio for a project's DAX, M and TMDL files (`bicraft-cli lsp`)
@@ -126,7 +126,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("bicraft-cli", Class::Layer(7)),
     // the native shell of the UI (egui/wgpu, worker threads, the engine, the blocking client)
     ("bicraft-desktop", Class::Layer(7)),
-    // the browser shell of the UI (wasm32; its native build only says so): docs/webui.md
+    // the browser shell of the UI (wasm32; its native build only says so): docs/dev/interface.md
     ("bicraft-web", Class::Layer(8)),
     ("xtask", Class::Exempt),
 ];

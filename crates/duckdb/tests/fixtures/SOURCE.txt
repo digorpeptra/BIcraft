@@ -177,3 +177,6 @@ the same shell for the ALP and ALPRD reader.
   v1.5.6 Linux shell, from the package `duckdb-cli` on PyPI, with the same commands as
   localsql-answers.json, over localsql.duckdb; recording localsql-queries7.sql the same way gave its
   answers unchanged): SUM and AVG of values with decimals of several scales, and ROUND's extremes.
+- localsql-queries9.sql and localsql-answers9.json (written by hand and recorded on 2026-12-31 by DuckDB
+  2.0.1, the package `duckdb` on PyPI, MIT licence, each row as an object, over localsql.duckdb): RIGHT, FULL
+  and NATURAL joins, named windows, GROUPS frames and what a frame leaves out.

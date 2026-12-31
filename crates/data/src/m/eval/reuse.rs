@@ -38,7 +38,7 @@ use super::step_keys::{Outside, may_observe, step_keys};
 use super::{Frame, Interp, Slot};
 use crate::m::ast::{Bindings, Expr};
 use crate::m::cols::{Cells, Col, Flat, Rows};
-use crate::m::firewall::Target;
+use crate::m::firewall::{Firewall, Target};
 use crate::m::value::{Column, Facet, Kind, MError, MType, Num, Record, Res, Table, Value};
 use crate::stamp::SourceKind;
 
@@ -111,11 +111,13 @@ enum Cell {
     Time(i64),
     Duration(i64),
     Error(Box<KeptError>),
-    /// A part of an error's detail, as the three below: the row a field is missing from, the
-    /// operands of an operator, a type without fields.
+    /// A part of an error's detail, as the four below: the row a field is missing from, the
+    /// operands of an operator, a type without fields, the table a key was looked for in.
     List(Box<[Cell]>),
     Record(Box<[(Box<str>, Cell)]>),
     Type(Simple),
+    /// The table a key matched no row of: every error of a column has the same one.
+    Table(Arc<KeptPart>),
 }
 
 /// How deep lists and records are kept in an error's detail.
@@ -123,7 +125,7 @@ const DETAIL_DEPTH: usize = 4;
 /// Most items of a list or fields of a record kept there.
 const DETAIL_ITEMS: usize = 1_000;
 
-/// A kept error value; its detail, parameters and code hold no error and no table.
+/// A kept error value.
 #[derive(Debug)]
 struct KeptError {
     reason: String,
@@ -141,6 +143,16 @@ struct KeptColumn {
     kind: Kind,
     nullable: bool,
     facet: Facet,
+}
+
+/// A kept table inside an error's detail.
+#[derive(Debug)]
+struct KeptPart {
+    columns: Vec<KeptColumn>,
+    cells: Vec<KeptCells>,
+    len: usize,
+    keys: Vec<(Vec<Box<str>>, bool)>,
+    partition: Option<Vec<Box<str>>>,
 }
 
 /// A kept column: its cells, shared with the table it was kept from, and the odd ones.
@@ -164,6 +176,8 @@ pub(crate) struct Kept {
     sources: Vec<(SourceKind, PathBuf, u64)>,
     /// The protected sources whose data the privacy firewall followed into it.
     carried: Vec<Target>,
+    /// What else it said ([`Firewall::marks`]).
+    marks: u64,
 }
 
 /// The memory of some columns, each buffer counted once however many columns hold it.
@@ -475,13 +489,13 @@ fn context(opts: &crate::SourceOptions) -> String {
     // the time budget changes no value
     limits.max_millis = 0;
     format!(
-        "bicraft-steps/2 {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+        "bicraft-steps/3 {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
         opts.culture,
         opts.file_roots,
         opts.shared,
         opts.connectors,
         opts.privacy,
-        opts.stored_text,
+        (opts.stored_text, opts.wider_text),
         opts.clock_local_offset_minutes,
         opts.local_zone,
         limits,
@@ -490,7 +504,7 @@ fn context(opts: &crate::SourceOptions) -> String {
 
 /// A value of a kept cell; `None` when it holds something of the evaluator. `errors`: whether an
 /// error value may be kept.
-fn cell(v: &Value, errors: bool) -> Option<Cell> {
+fn cell(v: &Value, errors: bool, to: &mut Keeping) -> Option<Cell> {
     Some(match v {
         Value::Null => Cell::Null,
         Value::Logical(b) => Cell::Logical(*b),
@@ -504,9 +518,9 @@ fn cell(v: &Value, errors: bool) -> Option<Cell> {
         Value::Error(e) if errors => Cell::Error(Box::new(KeptError {
             reason: e.reason.clone(),
             message: e.message.clone(),
-            detail: part(&e.detail, DETAIL_DEPTH)?,
-            parameters: part(&e.parameters, DETAIL_DEPTH)?,
-            code: part(&e.code, DETAIL_DEPTH)?,
+            detail: part(&e.detail, DETAIL_DEPTH, to)?,
+            parameters: part(&e.parameters, DETAIL_DEPTH, to)?,
+            code: part(&e.code, DETAIL_DEPTH, to)?,
             view: e.view,
             described: e.described,
         })),
@@ -515,23 +529,54 @@ fn cell(v: &Value, errors: bool) -> Option<Cell> {
 }
 
 /// A value of an error's detail, whose lists and records go `depth` deep at most.
-fn part(v: &Value, depth: usize) -> Option<Cell> {
+fn part(v: &Value, depth: usize, to: &mut Keeping) -> Option<Cell> {
     let deeper = depth.checked_sub(1);
     Some(match v {
         Value::List(l) if l.len() <= DETAIL_ITEMS => {
-            Cell::List(l.iter().map(|v| part(v, deeper?)).collect::<Option<_>>()?)
+            Cell::List(l.iter().map(|v| part(v, deeper?, to)).collect::<Option<_>>()?)
         }
         Value::Record(r) if r.values.len() <= DETAIL_ITEMS && !r.view_error && r.ty.is_none() => {
             let fields = r.names.iter().zip(&r.values);
-            let fields = fields.map(|(n, v)| Some((Box::from(&**n), part(v, deeper?)?)));
+            let fields = fields.map(|(n, v)| Some((Box::from(&**n), part(v, deeper?, to)?)));
             Cell::Record(fields.collect::<Option<_>>()?)
         }
         Value::Type(t) => Cell::Type(Simple::of(t)?),
-        v => cell(v, false)?,
+        Value::Table(t) => {
+            let at = Rc::as_ptr(t);
+            if let Some(kept) = to.tables.get(&at) {
+                return Some(Cell::Table(Arc::clone(kept)));
+            }
+            // (its own errors hold no table: one level is what a key gives)
+            deeper?;
+            let within = to.within_table;
+            if within {
+                return None;
+            }
+            to.within_table = true;
+            let kept = keep_table(t, to.max, to);
+            to.within_table = within;
+            let (columns, cells, own) = kept?;
+            let flat = |c: &KeptCells| c.flat.text_bytes().saturating_add(t.rows.len().saturating_mul(8));
+            let bytes = cells.iter().map(flat).fold(own, usize::saturating_add);
+            to.beside = to.beside.saturating_add(bytes);
+            if to.beside > to.max {
+                return None;
+            }
+            let kept = Arc::new(KeptPart {
+                columns,
+                cells,
+                len: t.rows.len(),
+                keys: t.keys.iter().map(|(k, p)| (names(k), *p)).collect(),
+                partition: t.partition.as_deref().map(names),
+            });
+            to.tables.insert(at, Arc::clone(&kept));
+            Cell::Table(kept)
+        }
+        v => cell(v, false, to)?,
     })
 }
 
-fn value(c: &Cell) -> Value {
+fn value(c: &Cell, made: &mut Made) -> Value {
     match c {
         Cell::Null => Value::Null,
         Cell::Logical(b) => Value::Logical(*b),
@@ -545,21 +590,59 @@ fn value(c: &Cell) -> Value {
         Cell::Error(e) => Value::Error(Rc::new(MError {
             reason: e.reason.clone(),
             message: e.message.clone(),
-            detail: value(&e.detail),
-            parameters: value(&e.parameters),
-            code: value(&e.code),
+            detail: value(&e.detail, made),
+            parameters: value(&e.parameters, made),
+            code: value(&e.code, made),
             view: e.view,
             described: e.described,
         })),
-        Cell::List(l) => Value::list(l.iter().map(value).collect()),
+        Cell::List(l) => Value::list(l.iter().map(|v| value(v, made)).collect()),
         Cell::Record(r) => Value::Record(Rc::new(Record::new(
-            r.iter().map(|(n, v)| (Rc::from(&**n), value(v))).collect(),
+            r.iter().map(|(n, v)| (Rc::from(&**n), value(v, made))).collect(),
         ))),
         Cell::Type(t) => Value::ty(t.make()),
+        Cell::Table(t) => {
+            let at = Arc::as_ptr(t);
+            if let Some(v) = made.get(&at) {
+                return v.clone();
+            }
+            let v = Value::Table(Rc::new(Table {
+                columns: columns_of(&t.columns),
+                rows: rows_of(t.len, &t.cells, made),
+                keys: t.keys.iter().map(|(k, p)| (rc_names(k), *p)).collect(),
+                partition: t.partition.as_deref().map(rc_names),
+                cube: None,
+            }));
+            made.insert(at, v.clone());
+            v
+        }
     }
 }
 
-/// The bytes a cell takes beyond its own size.
+/// The tables of details made again, by the kept ones: the errors of a column share theirs.
+type Made = HashMap<*const KeptPart, Value>;
+
+fn columns_of(kept: &[KeptColumn]) -> Vec<Column> {
+    let one = |c: &KeptColumn| Column {
+        name: Rc::from(&*c.name),
+        ty: MType {
+            nullable: c.nullable,
+            ..MType::facet(c.kind, c.facet)
+        },
+    };
+    kept.iter().map(one).collect()
+}
+
+fn rows_of(len: usize, kept: &[KeptCells], made: &mut Made) -> Rows {
+    let mut cols = Vec::with_capacity(kept.len());
+    for c in kept {
+        let odd = c.odd.iter().map(|v| value(v, made)).collect();
+        cols.push(Rc::new(Col::Cells(Cells::new(Arc::clone(&c.flat), odd))));
+    }
+    Rows::of_cols(len, cols)
+}
+
+/// The bytes a cell takes beyond its own size (a detail's table is counted once, where it is kept).
 fn heap(c: &Cell) -> usize {
     match c {
         Cell::Text(t) => t.len(),
@@ -592,9 +675,30 @@ type KeptParts = (Vec<KeptColumn>, Vec<KeptCells>, usize);
 /// The columns made to be kept, by the ones they were made from: steps share columns.
 type Compacted = HashMap<*const Flat, Arc<Flat>>;
 
+/// What the tables of one evaluation share as they are kept.
+#[derive(Default)]
+struct Keeping {
+    compacted: Compacted,
+    /// The tables of details kept, by the ones they were made from.
+    tables: HashMap<*const Table, Arc<KeptPart>>,
+    /// The bytes of those of the table being kept, and the most it may take.
+    beside: usize,
+    max: usize,
+    /// A table of a detail is being kept: its errors keep none.
+    within_table: bool,
+}
+
+/// The table `t` of a step as it is kept, the tables of its errors' details counted in its bytes.
+fn keep_step(t: &Table, max: usize, to: &mut Keeping) -> Option<KeptParts> {
+    to.tables.clear();
+    (to.beside, to.max, to.within_table) = (0, max, false);
+    let (columns, cells, own) = keep_table(t, max, to)?;
+    Some((columns, cells, own.saturating_add(to.beside)))
+}
+
 /// `t` as a kept table, when it is a plain table whose rows take at most `max` bytes, without their
 /// texts.
-fn keep_table(t: &Table, max: usize, compacted: &mut Compacted) -> Option<KeptParts> {
+fn keep_table(t: &Table, max: usize, to: &mut Keeping) -> Option<KeptParts> {
     if t.cube.is_some() {
         return None;
     }
@@ -626,11 +730,11 @@ fn keep_table(t: &Table, max: usize, compacted: &mut Compacted) -> Option<KeptPa
         let mut odd = Vec::with_capacity(c.odd().len());
         for (v, rows) in c.odd().iter().zip(c.odd_rows()) {
             // the value of a row a step dropped is not looked at
-            let v = if rows == 0 { Cell::Null } else { cell(v, true)? };
+            let v = if rows == 0 { Cell::Null } else { cell(v, true, to)? };
             own = own.saturating_add(size_of::<Cell>()).saturating_add(heap(&v));
             odd.push(v);
         }
-        if own > max {
+        if own.saturating_add(to.beside) > max {
             return None;
         }
         odds.push(odd);
@@ -641,7 +745,7 @@ fn keep_table(t: &Table, max: usize, compacted: &mut Compacted) -> Option<KeptPa
     let mut seen = HashSet::new();
     let wide: Vec<&Arc<Flat>> = flats
         .iter()
-        .filter(|f| !compacted.contains_key(&Arc::as_ptr(f)) && seen.insert(Arc::as_ptr(f)))
+        .filter(|f| !to.compacted.contains_key(&Arc::as_ptr(f)) && seen.insert(Arc::as_ptr(f)))
         .filter(|f| f.buffer().capacity() / 2 > f.text_bytes())
         .collect();
     let one = |i: usize| wide.get(i).map(|f| Arc::new(f.compact()));
@@ -650,11 +754,11 @@ fn keep_table(t: &Table, max: usize, compacted: &mut Compacted) -> Option<KeptPa
     } else {
         pool::map(wide.len(), one)?
     };
-    for (from, to) in wide.iter().zip(made) {
-        compacted.insert(Arc::as_ptr(from), to?);
+    for (from, small) in wide.iter().zip(made) {
+        to.compacted.insert(Arc::as_ptr(from), small?);
     }
     let cells = flats.into_iter().zip(odds).map(|(flat, odd)| KeptCells {
-        flat: compacted.get(&Arc::as_ptr(&flat)).map_or(flat, Arc::clone),
+        flat: to.compacted.get(&Arc::as_ptr(&flat)).map_or(flat, Arc::clone),
         odd,
     });
     Some((columns, cells.collect(), own))
@@ -735,6 +839,12 @@ impl Interp {
         }
     }
 
+    /// The bytes the tables of the query's steps may take, kept for the next evaluations; `None`: none is.
+    pub(crate) fn kept_bytes(&self) -> Option<u64> {
+        let r = self.reusing.as_ref()?;
+        u64::try_from(r.reuse.store.budget).ok()
+    }
+
     /// Binding `i` of `frame` is being evaluated (in full or for its first rows): noted when it
     /// is a step of the query.
     pub(crate) fn note_step(&mut self, frame: &Rc<Frame>, i: usize) {
@@ -751,22 +861,9 @@ impl Interp {
     /// read, and what the privacy firewall followed in it is passed on.
     pub(crate) fn unkeep(&mut self, frame: &Rc<Frame>, i: usize, kept: &Kept) -> Res<Value> {
         self.tick(u64::try_from(kept.len).unwrap_or(u64::MAX))?;
-        let columns = kept
-            .columns
-            .iter()
-            .map(|c| Column {
-                name: Rc::from(&*c.name),
-                ty: MType {
-                    nullable: c.nullable,
-                    ..MType::facet(c.kind, c.facet)
-                },
-            })
-            .collect();
-        let cells = |c: &KeptCells| Cells::new(Arc::clone(&c.flat), c.odd.iter().map(value).collect());
-        let cols = kept.cells.iter().map(|c| Rc::new(Col::Cells(cells(c)))).collect();
         let v = Value::Table(Rc::new(Table {
-            columns,
-            rows: Rows::of_cols(kept.len, cols),
+            columns: columns_of(&kept.columns),
+            rows: rows_of(kept.len, &kept.cells, &mut Made::new()),
             keys: kept.keys.iter().map(|(k, p)| (rc_names(k), *p)).collect(),
             partition: kept.partition.as_deref().map(rc_names),
             cube: None,
@@ -776,10 +873,11 @@ impl Interp {
         }
         let mut carried = 0u64;
         if let Some(fw) = self.firewall.as_mut() {
+            carried = kept.marks;
             for t in &kept.carried {
                 carried |= fw.track(t).or_else(crate::m::value::fatal)?;
             }
-            fw.inherit(carried);
+            fw.regroup(carried);
         }
         if let Some(cell) = frame.slots.get(i)
             && let Ok(mut slot) = cell.try_borrow_mut()
@@ -811,7 +909,7 @@ impl Interp {
             sources.push((kind, path, stamp));
         }
         let store = &r.reuse.store;
-        let mut compacted = Compacted::new();
+        let mut keeping = Keeping::default();
         let mut shared = Shared::default();
         let mut bytes = 0usize;
         // the tables to keep, by step; the large ones' steps
@@ -825,7 +923,7 @@ impl Interp {
             let Slot::Done(Value::Table(t), carried) = &*slot else {
                 continue;
             };
-            let small = keep_table(t, store.budget / MAX_SHARE, &mut compacted).filter(|(_, cells, own)| {
+            let small = keep_step(t, store.budget / MAX_SHARE, &mut keeping).filter(|(_, cells, own)| {
                 let alone = Shared::default().add(cells).saturating_add(*own);
                 alone <= store.budget / MAX_SHARE
             });
@@ -843,7 +941,7 @@ impl Interp {
         large.truncate(above);
         let most = store.budget / 4 * LARGE_QUARTERS;
         for (i, t, carried) in large.into_iter().rev() {
-            let Some(parts) = keep_table(&t, most, &mut compacted) else {
+            let Some(parts) = keep_step(&t, most, &mut keeping) else {
                 continue;
             };
             bytes = bytes.saturating_add(shared.add(&parts.1)).saturating_add(parts.2);
@@ -861,6 +959,7 @@ impl Interp {
             if store.contains(key) {
                 continue;
             }
+            let marks = Firewall::marks(carried);
             let carried = self
                 .firewall
                 .as_ref()
@@ -877,6 +976,7 @@ impl Interp {
                     own,
                     sources: sources.clone(),
                     carried,
+                    marks,
                 },
             );
         }

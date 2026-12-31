@@ -1,4 +1,4 @@
-//! `cargo xtask load`: a load test of `bicraft-cli serve` (docs/web-deployment.md, "Load tests").
+//! `cargo xtask load`: a load test of `bicraft-cli serve` (docs/dev/web-deployment.md, "Load tests").
 //! Role: measure http memory (cli)
 //!
 //! A fresh server per tier, on a temporary root holding one workspace with a copy of one of the

@@ -16,9 +16,9 @@ use crate::index::Names;
 use crate::udf_names::{Scoped, Site};
 use crate::{Context, Diagnostic, Raw, Severity, Span, Validation};
 
-/// Most rounds of inline expansion: a function calling a function … this deep is refused
-/// (recursion is not allowed, so a real chain stops long before).
-const MAX_ROUNDS: usize = 32;
+/// Most rounds of inline expansion: a function calling a function … this deep is refused, as is an expansion that nests past
+/// what an expression may ([`crate::MAX_DEPTH`]).
+const MAX_ROUNDS: usize = crate::MAX_DEPTH;
 /// Largest expanded text, so a chain of functions that each use a lazy parameter several times
 /// cannot blow up.
 const MAX_EXPANDED_BYTES: usize = 4 * 1024 * 1024;
@@ -323,38 +323,28 @@ pub fn called_functions(model: &SemanticModel, expression: &str) -> Vec<String> 
 /// A cycle of calls among the model's functions through `name` (with `expression` as its
 /// definition), e.g. `["A", "B", "A"]`: user-defined functions cannot be recursive.
 pub fn call_cycle(model: &SemanticModel, name: &str, expression: &str) -> Option<Vec<String>> {
-    fn walk(
-        model: &SemanticModel,
-        root: &str,
-        cur: &str,
-        text: &str,
-        path: &mut Vec<String>,
-        depth: usize,
-    ) -> Option<Vec<String>> {
-        if depth > MAX_ROUNDS {
-            return None;
+    // (each function read once, however many call it: two that both call the next two, down a few tens of levels,
+    // have billions of paths)
+    let mut met: std::collections::HashSet<String> = [name.to_lowercase()].into();
+    let next = |text: &str| called_functions(model, text).into_iter();
+    let mut path = vec![(name.to_string(), next(expression))];
+    while let Some((_, calls)) = path.last_mut() {
+        let Some(callee) = calls.next() else {
+            path.pop();
+            continue;
+        };
+        if callee.eq_ignore_ascii_case(name) {
+            let mut cycle: Vec<String> = path.into_iter().map(|(n, _)| n).collect();
+            cycle.push(name.to_string());
+            return Some(cycle);
         }
-        for callee in called_functions(model, text) {
-            if callee.eq_ignore_ascii_case(root) {
-                let mut cycle = path.clone();
-                cycle.push(root.to_string());
-                return Some(cycle);
-            }
-            if path.iter().any(|p| p.eq_ignore_ascii_case(&callee)) || callee.eq_ignore_ascii_case(cur) {
-                continue;
-            }
-            if let Some((_, t)) = model_function(model, &callee) {
-                path.push(callee.clone());
-                if let Some(c) = walk(model, root, &callee, &t, path, depth.saturating_add(1)) {
-                    return Some(c);
-                }
-                path.pop();
-            }
+        if met.insert(callee.to_lowercase())
+            && let Some((_, text)) = model_function(model, &callee)
+        {
+            path.push((callee, next(&text)));
         }
-        None
     }
-    let mut path = vec![name.to_string()];
-    walk(model, name, name, expression, &mut path, 0)
+    None
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -669,11 +659,16 @@ pub fn inline_calls(text: &str, model: &SemanticModel) -> Result<Option<String>,
         if let Some(renamed) = free_captured(&cur, model, round) {
             cur = renamed;
         }
-        let (Some(expr), _) = crate::parse_expression(&cur) else {
-            return if round == 0 {
-                Ok(None)
-            } else {
-                Err("the expansion of a user-defined function does not parse".into())
+        let (parsed, diags) = crate::parse_expression(&cur);
+        let Some(expr) = parsed else {
+            let why = diags.iter().find(|d| d.severity == Severity::Error);
+            return match why {
+                _ if round == 0 => Ok(None),
+                Some(d) => Err(format!(
+                    "the expansion of the user-defined functions, {round} levels deep, does not parse: {}",
+                    d.message
+                )),
+                None => Err("the expansion of a user-defined function does not parse".into()),
             };
         };
         let mut calls: Vec<(&str, &[Option<Expr>], Span)> = Vec::new();

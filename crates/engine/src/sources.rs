@@ -718,6 +718,8 @@ pub(crate) struct Plan {
     /// The parameter to add: `(name, M text)`.
     pub new_param: Option<(String, String)>,
     pub warnings: Vec<String>,
+    /// The folder the paths move to.
+    pub folder: Option<String>,
 }
 
 /// The literal of an argument that a rewrite may replace, and whether it is the leading part of
@@ -962,6 +964,53 @@ pub(crate) fn refuse_pbix_with_data(s: &Session) -> Result<(), String> {
     Ok(())
 }
 
+/// Commits `plan` on a PBIX whose `DataModel` holds the rows: the tables it touches are loaded from their files where
+/// they are now, as Close & Apply loads a query changed (`query.apply`), so no row is kept from another place. Only for
+/// tables that read files, all found: a save reads no database. The tables loaded, with their rows.
+fn reload_pbix(s: &mut Session, plan: &Plan) -> Result<Value, String> {
+    let mut to = crate::commands::model(s)?.clone();
+    plan.apply_to(&mut to)?;
+    let now = crate::commands::model(s)?;
+    let mut queries: Vec<(&str, &str)> = Vec::new();
+    for (e, was) in to.expressions.iter().zip(&now.expressions) {
+        if e.expression != was.expression {
+            queries.push((&e.name, &e.expression));
+        }
+    }
+    for (t, was) in to.tables.iter().zip(&now.tables) {
+        let changed = t
+            .partitions
+            .iter()
+            .zip(&was.partitions)
+            .filter(|(p, w)| p.expression != w.expression);
+        for (i, (p, _)) in changed.enumerate() {
+            if i > 0 || t.partitions.len() > 1 {
+                return refuse_pbix_with_data(s).map(|()| Value::Null);
+            }
+            queries.push((&t.name, p.expression.as_deref().unwrap_or_default()));
+        }
+    }
+    let database = |m: &str| !crate::partition::connectors(&to, m).is_empty();
+    if plan.new_param.is_some() || queries.is_empty() || queries.iter().any(|(_, m)| database(m)) {
+        return refuse_pbix_with_data(s).map(|()| Value::Null);
+    }
+    let queries: Vec<Value> = queries
+        .iter()
+        .map(|(name, m)| json!({"name": name, "expression": m}))
+        .collect();
+    let mut call = json!({"queries": queries});
+    // the folder named is the one the files are read in; a server has its own rule on folders
+    if s.server.is_none()
+        && let Some(folder) = &plan.folder
+    {
+        call["data_root"] = json!(folder);
+    }
+    let out = crate::query_steps::query_apply(s, &call).map_err(|e| {
+        format!("nothing was changed: the tables of this PBIX are loaded again from their new place, and {e}")
+    })?;
+    Ok(out.get("queries").cloned().unwrap_or(Value::Null))
+}
+
 /// Results shared by `sources.rebase` and `env.apply`.
 pub(crate) fn plan_result(plan: &Plan, dry_run: bool) -> Value {
     json!({
@@ -990,7 +1039,13 @@ pub(crate) fn commit(
     if dry_run || plan.is_empty() {
         return Ok(result);
     }
-    refuse_pbix_with_data(s)?;
+    if crate::partition::pbix_with_data(s) {
+        let v = reload_pbix(s, &plan)?;
+        if let Some(o) = result.as_object_mut() {
+            o.insert("reloaded".into(), v);
+        }
+        return Ok(result);
+    }
     apply(s, &strip(p), |m| {
         plan.apply_to(m)?;
         Ok(Edit::new(result))
@@ -1162,6 +1217,7 @@ pub(crate) fn sources_rebase(s: &mut Session, p: &Value) -> Result<Value, String
         ));
     }
     plan.warnings.extend(warnings);
+    plan.folder = to.map(str::to_string);
     for (k, e) in &sc.unparsed {
         plan.warnings.push(format!(
             "{} does not parse and was left alone: {e}",

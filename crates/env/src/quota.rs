@@ -153,7 +153,8 @@ fn count(folders: &[PathBuf], skip: &[&Path], own: &[PathBuf]) -> (u64, u64) {
                 return (u64::MAX, mine);
             }
             let path = e.path();
-            if skip.contains(&path.as_path()) {
+            // (what is there for the time of a save is no more the workspace's than its staged files)
+            if skip.contains(&path.as_path()) || e.file_name() == crate::changes::HELD {
                 continue;
             }
             let Ok(m) = e.metadata() else { continue };
