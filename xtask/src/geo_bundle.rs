@@ -3,7 +3,8 @@
 //! geo-bundle --basemap DIR`: the open basemap's 1:50m layers (format below, docs/formats/maps.md
 //! "The open basemap's detailed layers"); `cargo xtask geo-bundle --regions DIR`: the regions and
 //! states ([`crate::geo_regions`]); `cargo xtask geo-bundle --places DIR`: the towns
-//! ([`crate::geo_places`]).
+//! ([`crate::geo_places`]); `cargo xtask geo-bundle --geonames DIR`: the smaller towns and the
+//! postal codes ([`crate::geo_names`]).
 //!
 //! The source is Natural Earth's 1:110m Admin 0 countries (public domain), the GeoJSON file of
 //! the `nvkelso/natural-earth-vector` repository at [`COMMIT`]; its SHA-256 is checked. Each
@@ -47,9 +48,14 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
     {
         return crate::geo_places::cmd(dir);
     }
+    if let [flag, dir] = args
+        && flag == "--geonames"
+    {
+        return crate::geo_names::cmd(dir);
+    }
     let [src] = args else {
         return Err(format!(
-            "usage: cargo xtask geo-bundle SRC.geojson | --basemap DIR | --regions DIR | --places DIR\n  SRC: https://raw.githubusercontent.com/nvkelso/natural-earth-vector/{COMMIT}/{PATH}\n  DIR: a folder holding the files of {COMMIT}/geojson/ named in xtask/src/geo_bundle.rs (BASEMAP_SRC) or in xtask/src/geo_places.rs (SRC), or the shapefiles named in xtask/src/geo_regions.rs (SRC)"
+            "usage: cargo xtask geo-bundle SRC.geojson | --basemap DIR | --regions DIR | --places DIR | --geonames DIR\n  SRC: https://raw.githubusercontent.com/nvkelso/natural-earth-vector/{COMMIT}/{PATH}\n  DIR: a folder holding the files of {COMMIT}/geojson/ named in xtask/src/geo_bundle.rs (BASEMAP_SRC) or in xtask/src/geo_places.rs (SRC), the files named in xtask/src/geo_names.rs (SRC, POSTAL), or the shapefiles named in xtask/src/geo_regions.rs (SRC)"
         ));
     };
     let bytes = std::fs::read(src).map_err(|e| format!("cannot read {src}: {e}"))?;

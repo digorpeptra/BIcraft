@@ -241,6 +241,7 @@ fn true_areas_are_offered_for_coloured_areas() {
             }
             let mut cx = crate::pack_cards::Ctx {
                 images: &[],
+                values: &[],
                 l: crate::i18n::Lang::En,
                 own: None,
                 pending: &Default::default(),

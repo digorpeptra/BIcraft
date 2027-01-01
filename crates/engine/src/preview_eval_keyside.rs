@@ -1,5 +1,5 @@
 //! A filter on a dimension larger than the facts that read it, applied to the keys the facts hold
-//! (`docs/dev/storage-engine.md`, "A dimension larger than its facts").
+//! (`docs/dev/engine.md`, "Relationships and big dimensions").
 //!
 //! The usual way goes from the dimension: the rows its filters leave, the keys of those rows, then
 //! which of the facts' keys are among them. Each step reads every member, and all but the first on
@@ -169,16 +169,8 @@ impl Engine<'_, '_> {
                 .is_some_and(|row| kept.iter().all(|k| k.holds(row))),
         });
         let none = allowed.first().copied().unwrap_or(false);
-        #[cfg(test)]
-        KEYS_KEPT.with(|n| n.set(n.get().saturating_add(1)));
         Ok(Some((many_c, allowed, none)))
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Filters applied to the keys the facts hold (tests).
-    static KEYS_KEPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

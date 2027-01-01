@@ -488,6 +488,43 @@ fn a_pictogram_ends_at_its_value() {
     assert!(!said(&draw(0.5, d)));
 }
 
+/// The slanted end of a bar holds no icon: one inside stays under the slope, a row of them has straight bars.
+#[test]
+fn no_icon_stands_over_a_slanted_end() {
+    let d = Data {
+        items: 5,
+        long: false,
+        mixed: false,
+    };
+    let base = json!({"bars": {"slant": 40}});
+    // (each bar's column and where its slope ends)
+    let draw = |set: Value| {
+        let id = with_icons(&base, set);
+        let prims = drawing("spec", energies("spec", d, false, false), &id, 460.0, 300.0);
+        let bars: Vec<[f64; 4]> = prims
+            .iter()
+            .filter_map(|p| match p {
+                Prim::Rect { x, y, w, deco, .. } if matches!(deco.mark, Mark::Bar(_)) => {
+                    let slant = deco.worn.as_ref().map_or(0.0, |w| w.slant);
+                    Some([*x, x + w, y + slant, slant])
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bars.len(), 5);
+        (icons(&prims), bars)
+    };
+    let list = || json!(list(false, json!({})));
+    let (all, bars) = draw(json!({"list": list(), "place": "inside", "size": 140}));
+    assert!(!all.is_empty() && bars.iter().all(|b| b[3] > 0.0));
+    for (i, _) in all {
+        let bar = bars.iter().find(|b| i[0] >= b[0] && i[2] <= b[1]).unwrap();
+        assert!(i[1] >= bar[2] - 0.05, "{i:?} over {bar:?}");
+    }
+    let (all, bars) = draw(json!({"list": list(), "repeat": 10}));
+    assert!(all.len() > 10 && bars.iter().all(|b| b[3] == 0.0), "{bars:?}");
+}
+
 /// Read from right to left, the icon is on the other side of its name and is the same drawing.
 #[test]
 fn from_right_to_left_an_icon_is_not_reversed() {

@@ -5,7 +5,7 @@
 
 use bicraft_data::connect::ConnectError;
 
-use crate::wire::{protocol, to_utf16};
+use crate::wire::{protocol, stopped, to_utf16};
 
 /// TDS 7.4.
 pub const TDS_74: u32 = 0x7400_0004;
@@ -125,7 +125,7 @@ pub struct Login<'a> {
 fn fedauth_extension(token: &str, echo: bool, nonce: Option<&[u8]>) -> Result<Vec<u8>, ConnectError> {
     let token = to_utf16(token);
     let nonce = nonce.unwrap_or_default();
-    let too_long = || protocol("the access token is too long for LOGIN7");
+    let too_long = || stopped("the access token is too long for LOGIN7");
     let token_len = u32::try_from(token.len()).map_err(|_| too_long())?;
     let data_len = u32::try_from(1 + 4 + token.len() + nonce.len()).map_err(|_| too_long())?;
     let mut out = Vec::with_capacity(token.len() + 16);
@@ -202,12 +202,12 @@ pub fn login7(l: &Login<'_>) -> Result<Vec<u8>, ConnectError> {
     let mut offset = FIXED;
     let mut extension_at = None;
     for (i, (bytes, chars)) in fields.iter().enumerate() {
-        let off = u16::try_from(offset).map_err(|_| protocol("LOGIN7 too long"))?;
+        let off = u16::try_from(offset).map_err(|_| stopped("LOGIN7 too long"))?;
         let n = if *chars { bytes.len() / 2 } else { bytes.len() };
         head.extend_from_slice(&off.to_le_bytes());
         head.extend_from_slice(
             &u16::try_from(n)
-                .map_err(|_| protocol("LOGIN7 too long"))?
+                .map_err(|_| stopped("LOGIN7 too long"))?
                 .to_le_bytes(),
         );
         if i == 5 && !bytes.is_empty() {
@@ -219,38 +219,38 @@ pub fn login7(l: &Login<'_>) -> Result<Vec<u8>, ConnectError> {
     head.extend_from_slice(&[0; 6]); // client id
     // SSPI (its length in 16 bits, or 0xFFFF and the long length at the end), then attach file
     // and change password, empty
-    let sspi_off = u16::try_from(offset).map_err(|_| protocol("LOGIN7 too long"))?;
+    let sspi_off = u16::try_from(offset).map_err(|_| stopped("LOGIN7 too long"))?;
     let sspi_long = sspi.len() >= usize::from(u16::MAX);
     head.extend_from_slice(&sspi_off.to_le_bytes());
     let short = if sspi_long {
         u16::MAX
     } else {
-        u16::try_from(sspi.len()).map_err(|_| protocol("LOGIN7 too long"))?
+        u16::try_from(sspi.len()).map_err(|_| stopped("LOGIN7 too long"))?
     };
     head.extend_from_slice(&short.to_le_bytes());
     data.extend_from_slice(sspi);
     offset += sspi.len();
-    let off = u16::try_from(offset).map_err(|_| protocol("LOGIN7 too long"))?;
+    let off = u16::try_from(offset).map_err(|_| stopped("LOGIN7 too long"))?;
     for _ in 0..2 {
         head.extend_from_slice(&off.to_le_bytes());
         head.extend_from_slice(&0u16.to_le_bytes());
     }
     let long = if sspi_long {
-        u32::try_from(sspi.len()).map_err(|_| protocol("LOGIN7 too long"))?
+        u32::try_from(sspi.len()).map_err(|_| stopped("LOGIN7 too long"))?
     } else {
         0
     };
     head.extend_from_slice(&long.to_le_bytes());
     if let (Some(at), Some(ext)) = (extension_at, &extension) {
         // the feature block follows the variable data; ibExtension's DWORD holds its offset
-        let block = u32::try_from(FIXED + data.len()).map_err(|_| protocol("LOGIN7 too long"))?;
+        let block = u32::try_from(FIXED + data.len()).map_err(|_| stopped("LOGIN7 too long"))?;
         if let Some(dword) = data.get_mut(at..at + 4) {
             dword.copy_from_slice(&block.to_le_bytes());
         }
         data.extend_from_slice(ext);
     }
     head.extend_from_slice(&data);
-    let total = u32::try_from(head.len()).map_err(|_| protocol("LOGIN7 too long"))?;
+    let total = u32::try_from(head.len()).map_err(|_| stopped("LOGIN7 too long"))?;
     if let Some(first) = head.get_mut(..4) {
         first.copy_from_slice(&total.to_le_bytes());
     }

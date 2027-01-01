@@ -1,5 +1,6 @@
 //! The small numbers that the values of an expression have, for each value of the one column it reads
-//! (`docs/dev/batch-evaluation.md`, "One pass"): what tells the cells of a pass over the rows needs no value, only which
+//! (`docs/dev/engine.md`, "One pass over the rows"): what tells the cells of a pass over the rows needs no value,
+//! only which
 //! are the same. A short text is found by its bytes as one number, a small whole number is its own; of a compressed
 //! text only the first characters are decoded while they are enough.
 //!
@@ -168,7 +169,7 @@ impl Own {
         self.of = Of::Doubles;
         for k in std::mem::take(&mut self.numbers) {
             self.double(match k.checked_sub(1) {
-                None => f64::from_bits(Numbers::BLANK),
+                None => f64::from_bits(BLANK),
                 Some(x) => f64::from(x),
             })?;
         }
@@ -177,7 +178,7 @@ impl Own {
 
     #[inline]
     fn double(&mut self, x: f64) -> Option<()> {
-        if x.to_bits() == Numbers::BLANK {
+        if x.to_bits() == BLANK {
             self.numbers.push(0);
             return Some(());
         }
@@ -205,7 +206,7 @@ impl Own {
                 const HIGH: f64 = 4_503_599_627_370_496.0;
                 let (mut fine, mut most) = (true, 0u16);
                 for (o, x) in out.iter_mut().zip(v) {
-                    let none = x.to_bits() == Numbers::BLANK;
+                    let none = x.to_bits() == BLANK;
                     let near = x + HIGH;
                     // (a negative zero is written in another way)
                     let whole = (near - HIGH).to_bits() == x.to_bits();
@@ -370,7 +371,7 @@ pub(in super::super) struct Rowed {
 }
 
 impl Rowed {
-    /// The numbers of the rows from `from` on, [`Numbers::BLANK`] a blank; `false`: some value is something else.
+    /// The numbers of the rows from `from` on, [`BLANK`] a blank; `false`: some value is something else.
     pub(in super::super) fn fill(&self, from: usize, out: &mut [f64]) -> bool {
         converting(self.whole.known.convert, || {
             for (at, out) in (from..).step_by(BLOCK).zip(out.chunks_mut(BLOCK)) {
@@ -394,7 +395,7 @@ impl Rowed {
                         let mut to = out.iter_mut();
                         let fine = made.each(block.n, &block.wrongs, |v| {
                             *to.next()? = match v {
-                                Cell::Is(V::Blank) => f64::from_bits(Numbers::BLANK),
+                                Cell::Is(V::Blank) => f64::from_bits(BLANK),
                                 Cell::Is(V::Num(x)) if !self.dates => x,
                                 Cell::Is(V::Date(x)) if self.dates => x,
                                 _ => return None,

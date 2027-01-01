@@ -1,7 +1,8 @@
-//! What BIcraft keeps on this computer for this user between two sessions, in one place (`docs/dev/storage-engine.md`,
-//! "What is kept on this computer"): the tables loaded, the aggregations, what reports last showed, which files
-//! were checked and what the refreshes of reports read. Each kind has its folder, its writer and its reader (`preview_kept.rs`, `preview_eval_aggs_disk.rs`,
-//! `preview_last.rs`, `preview_store_known.rs`, `refresh_kept.rs`); this module says for all of them where that folder is and whether
+//! What BIcraft keeps on this computer for this user between two sessions, in one place
+//! (`docs/dev/memory-and-files.md`, "What is kept on this computer"): the tables loaded, the aggregations, what
+//! reports last showed, which files were checked and what the refreshes of reports read. Each kind has its folder,
+//! its writer and its reader (`preview_kept.rs`, `preview_eval_aggs_disk.rs`, `preview_last.rs`,
+//! `preview_store_known.rs`, `refresh_kept.rs`); this module says for all of them where that folder is and whether
 //! anything is kept there, keeps them together within one size, removes what lost its source, and is the
 //! command `view.kept`.
 //!
@@ -721,7 +722,57 @@ pub(crate) fn view_kept(s: &mut Session, p: &Value) -> Result<Value, String> {
     if removes {
         out["removed"] = removed.json();
     }
+    out["elsewhere"] = elsewhere(s);
     Ok(out)
+}
+
+/// What else BIcraft has on the disk for this user, none of it within the limit nor removed by `view.kept`: each
+/// with the command that does.
+fn elsewhere(s: &Session) -> Value {
+    let recovery = match s.recovery_config() {
+        Some(cfg) => Some(cfg.dir.clone()),
+        // (a session without a file: the folder those of this user's windows use)
+        None if s.kept_folder.is_none() => crate::RecoveryConfig::default_dir(),
+        None => None,
+    };
+    let mut edits = Size::default();
+    let journals = recovery.iter().filter_map(|d| std::fs::read_dir(d).ok());
+    for f in journals.flatten().flatten() {
+        if let Ok(m) = f.metadata()
+            && m.is_file()
+        {
+            edits.add(m.len());
+        }
+    }
+    let mut out = vec![json!({
+        "what": "unsaved_edits",
+        "for": "the edits not saved yet, to have them back after a crash",
+        "folder": recovery.map(|d| d.display().to_string()),
+        "files": edits.files,
+        "bytes": edits.bytes,
+        "removed_by": "recovery.discard",
+    })];
+    if let Some(Source::Project { project, .. }) = &s.source {
+        let rows = crate::refresh::readable_snapshot_path(project);
+        let bytes = rows.as_ref().and_then(|p| Some(std::fs::metadata(p).ok()?.len()));
+        out.push(json!({
+            "what": "project_rows",
+            "for": "the rows the open project keeps beside it, from its last refresh",
+            "folder": rows.as_deref().and_then(Path::parent).map(|d| d.display().to_string()),
+            "files": u64::from(bytes.is_some()),
+            "bytes": bytes.unwrap_or(0),
+            "removed_by": "model.forget_data",
+        }));
+    }
+    let store = s.sign_ins.store();
+    out.push(json!({
+        "what": "sign_ins",
+        "for": "the sign-ins to data sources you asked to remember, and the proxy's password",
+        "folder": store.describe(),
+        "files": store.count(),
+        "removed_by": "source.sign_out",
+    }));
+    Value::Array(out)
 }
 
 #[cfg(test)]

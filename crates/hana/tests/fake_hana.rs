@@ -52,7 +52,7 @@ fn orders_rows() -> Vec<Vec<Option<String>>> {
             t("3"),
             t("12.50"),
             t("Zoë 😀"),
-            t("2026-12-02 13:45:30.250"),
+            t("2026-12-02 13:45:30.2501234"),
             t("true"),
             t("-9000000000"),
             t("00ff"),
@@ -354,7 +354,7 @@ fn every_mapped_type_reads_with_its_nulls() {
             RemoteValue::Int(3),
             RemoteValue::Decimal("12.50".into()),
             RemoteValue::Text("Zoë 😀".into()),
-            stamp.clone(),
+            stamp.clone().finer(1234),
             RemoteValue::Logical(true),
             RemoteValue::Int(-9_000_000_000),
             RemoteValue::Binary(vec![0, 0xFF]),
@@ -678,4 +678,40 @@ fn a_table_with_large_objects_loads_its_other_columns() {
     assert_eq!((t.row_count(), t.left_out()), (1, &["DOC".to_string()][..]));
     assert_eq!(t.columns().len(), 1);
     assert!(load("Table.SelectColumns(T, {\"ID\", \"NOTE\"})").is_err());
+}
+
+#[path = "../../../testsupport/told.rs"]
+mod told;
+
+/// Sources of one question, each with a connector of its own, ask the server for a table once between them.
+#[test]
+fn sources_of_a_question_ask_for_a_table_once() {
+    let srv = fake::start(script()).unwrap();
+    told::a_question_describes_a_table_once(
+        &|told, right| {
+            let password = if right { PASSWORD } else { "not the password" };
+            let c = Arc::try_unwrap(connector_with(USER, password, trusted()))
+                .ok()
+                .unwrap()
+                .with_told(told);
+            c.open("SapHana.Database", &[Arg::Text(srv.server())]).unwrap()
+        },
+        &["SHOP.ORDERS"],
+        &|| srv.seen().queries.len(),
+    );
+}
+
+/// A server without a table: a key matches no row, rather than a column being missing.
+#[test]
+fn a_server_without_tables_has_no_row_for_a_key() {
+    let none = |q: &str| match q {
+        sql::OBJECTS => Reply::rows(
+            &["SCHEMA_NAME", "TABLE_NAME", "KIND"].map(|n| Col::new(n, code::NVARCHAR).not_null()),
+            &[],
+        ),
+        q => answer(q),
+    };
+    let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(none))).unwrap();
+    let e = load(&srv, "\nin\n    SHOP_ORDERS").unwrap_err().to_string();
+    assert!(e.contains("The key didn't match any rows"), "{e}");
 }

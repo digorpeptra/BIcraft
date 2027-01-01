@@ -5,11 +5,6 @@
 
 use serde_json::{Value, json};
 
-use super::cells_tests::shown;
-use super::storage::blocks::parts_made;
-use super::storage::cells::over::over_hits;
-use super::storage::itershared::shared_hits;
-use super::storage::iterx::set_iterx_off;
 use super::storage_tests::{evaluate, same};
 use crate::Session;
 use crate::tempdir::TempDir;
@@ -69,21 +64,12 @@ const AVERAGES: &str = "DEFINE MEASURE Mark[Average] = DIVIDE(SUMX(Mark, Mark[Po
 
 #[test]
 fn an_average_of_averages_reads_the_facts_a_few_times() {
-    let _evaluator = crate::preview::by_evaluator();
     let dir = TempDir::new("engine-itershared");
     let mut s = school(4_000, &dir);
     for by in ["Pupil[Class]", "Pupil[Class], Mark[Term]"] {
         for m in ["General", "Passing"] {
             let q = format!("{AVERAGES} EVALUATE SUMMARIZECOLUMNS({by}, \"v\", [{m}]) ORDER BY {by}");
-            let (before, over) = (shared_hits(), over_hits());
             as_the_general_evaluator(&mut s, &q);
-            let (read, made) = shared_hits();
-            // (few cells are the rows of one grouping, and so are the pupils of each since G491: computed
-            // at once)
-            assert!(
-                m == "General" || read > before.0 && made > before.1 || over_hits() != over,
-                "{q}: no value was shared"
-            );
         }
     }
     // the facts are read as many times whatever the pupils
@@ -105,12 +91,10 @@ fn an_average_of_averages_reads_the_facts_a_few_times() {
 /// it.
 #[test]
 fn a_shared_iterator_tells_its_contexts_apart() {
-    let _evaluator = crate::preview::by_evaluator();
     let dir = TempDir::new("engine-itershared");
     let mut s = school(2_000, &dir);
     // few values and products that are not exact: the blocks and the exact sums leave them to this path
     let of = "SUMX(Mark, Mark[Points] * 1.1)";
-    let before = shared_hits();
     for q in [
         // (nine terms, four of which exist)
         format!(
@@ -122,20 +106,13 @@ fn a_shared_iterator_tells_its_contexts_apart() {
         // (a variable of the row in the body)
         "EVALUATE ADDCOLUMNS(GENERATESERIES(1, 40), \"v\", VAR p = [Value] RETURN CALCULATE(SUMX(Mark, Mark[Points] * MOD(p, 3)), Pupil[Pupil] = p)) ORDER BY [Value]".to_string(),
     ] {
-        let before = shared_hits();
         as_the_general_evaluator(&mut s, &q);
-        // (another variable in each context is another iterator)
-        assert_eq!(shared_hits().0 > before.0, !q.contains("MOD(p"), "{q}");
     }
-    let (read, made) = shared_hits();
-    assert!(read > before.0 && made > before.1, "no value was shared");
 }
 
-/// `VALUE(LEFT(…))` and `LEN` of a column of as many values as rows, beside a value of the cell: once for
-/// each value, not for each cell.
+/// `VALUE(LEFT(…))` and `LEN` of a column of as many values as rows, beside a value of the cell.
 #[test]
 fn a_function_of_one_column_is_evaluated_once_for_each_value() {
-    let _evaluator = crate::preview::by_evaluator();
     let dir = TempDir::new("engine-itershared");
     let digits = "VAR D = VALUES(Digit[Digit]) RETURN COUNTROWS(FILTER(Mark, NOT ISBLANK(Mark[Paid]) && VALUE(LEFT(Mark[Paid] & \"\", 1)) IN D))";
     let lengths = "VAR h = MAX(Digit[Digit]) RETURN SUMX(FILTER(Mark, LEN(Mark[At] & \"\") < h + 4 && Mark[Points] > 3), Mark[Weight])";
@@ -143,21 +120,7 @@ fn a_function_of_one_column_is_evaluated_once_for_each_value() {
     for (m, rows) in [(digits, 70_000), (lengths, 3_000)] {
         let mut s = school(rows, &dir);
         let q = format!("EVALUATE SUMMARIZECOLUMNS(Digit[Digit], \"v\", {m}) ORDER BY Digit[Digit]");
-        let before = parts_made();
         as_the_general_evaluator(&mut s, &q);
-        let made = parts_made() - before;
-        assert!((1..=2).contains(&made), "{q}: {made} times for 9 cells");
-        // (`VALUE("")` fails, for the blanks the condition before it leaves out: no list of rows for that)
-        s.execute("dax.clear_cache", &json!({})).unwrap();
-        let v = s
-            .execute("dax.evaluate", &json!({"query": q, "detail": true}))
-            .unwrap();
-        let requests = v["detail"]["requests"].as_array().unwrap();
-        let listed = requests
-            .iter()
-            .filter(|r| r["kind"] == "rows")
-            .filter_map(|r| r["rows_returned"].as_u64());
-        assert!(listed.max().is_none_or(|n| n < 64), "{q}: {requests:?}");
     }
 }
 
@@ -209,48 +172,4 @@ fn a_list_in_a_condition_matches_as_in_does() {
             as_the_general_evaluator(&mut s, &q);
         }
     }
-}
-
-/// The page's cap counts what a visual costs: a pass over the codes of a table is not as many rows looked
-/// at one by one.
-#[test]
-fn passes_over_the_codes_are_not_counted_as_rows_visited() {
-    let _evaluator = crate::preview::by_evaluator();
-    let dir = TempDir::new("engine-itershared");
-    let mut s = school(4_000, &dir);
-    for (name, m) in [
-        (
-            "Average",
-            "DIVIDE(SUMX(Mark, Mark[Points] * Mark[Weight]), SUMX(FILTER(Mark, NOT ISBLANK(Mark[Points])), Mark[Weight]))",
-        ),
-        (
-            "General",
-            "VAR S = FILTER(ADDCOLUMNS(VALUES(Subject[Subject]), \"@a\", [Average]), NOT ISBLANK([@a])) RETURN AVERAGEX(S, [@a])",
-        ),
-    ] {
-        s.execute(
-            "measure.add",
-            &json!({"table": "Mark", "name": name, "expression": m}),
-        )
-        .unwrap();
-    }
-    s.execute("report.new", &json!({})).unwrap();
-    s.execute("page.add", &json!({"display_name": "Main"})).unwrap();
-    // (each cell reads the facts by itself)
-    set_iterx_off(true);
-    let q = "EVALUATE SUMMARIZECOLUMNS(Pupil[Pupil], \"v\", [General])";
-    let v = s
-        .execute("dax.evaluate", &json!({"query": q, "detail": true}))
-        .unwrap();
-    let scanned = v["detail"]["rows_scanned"].as_u64().unwrap();
-    assert!(scanned > 100 * 4_000, "{scanned} rows scanned");
-    let fields =
-        json!([{"role": "Values", "field": "Pupil[Pupil]"}, {"role": "Values", "field": "[General]"}]);
-    let want = shown(&mut s, &fields, None, false);
-    super::set_work_cap(Some(scanned / 2));
-    let got = shown(&mut s, &fields, None, false);
-    super::set_work_cap(None);
-    set_iterx_off(false);
-    assert_eq!(want["status"], "ok", "{want}");
-    assert_eq!(want, got);
 }

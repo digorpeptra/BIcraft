@@ -37,9 +37,10 @@ use bicraft_parquet::{
     Validity, Value as PqValue, Wholes,
 };
 
-use super::convert::CultureInfo;
+use super::convert::{CultureInfo, ticks_to_ole};
 use super::csvrows::Column;
-use super::eval::{Interp, MAX_DAY, MIN_DAY};
+use super::eval::{Interp, MAX_DAY, MIN_DAY, TICKS_PER_DAY, TICKS_PER_MS};
+use super::fastcell::Direct;
 use super::fastcsv::{CountSink, Steps};
 use super::fastload::{Columns, Conv, Shaped, Shaping, Step, chunk, table};
 use super::lib::parquet as pq;
@@ -51,9 +52,18 @@ use crate::value as cv;
 use crate::{CellValue, Chunk, DataType, DateKind, Error, Indexed, SourceOptions, TableData, Values};
 use bicraft_vertipaq::{KeptRows, NumberKind, OverLeast, TextRows, Utf8};
 
-/// The columns `main` gives when it has the shape of a query read here and a load leaves none of them out.
-pub(super) fn columns(main: &super::ast::Expr, interp: &mut Interp, opts: &SourceOptions) -> Option<Columns> {
-    let Query { reader, shaping, .. } = query(main, interp, opts)?;
+/// The bytes of the file that `main` reads and the columns it gives when it has the shape of a query read here and a load leaves
+/// none of them out.
+pub(super) fn columns(
+    main: &super::ast::Expr,
+    interp: &mut Interp,
+    opts: &SourceOptions,
+) -> Option<(u64, Columns)> {
+    let Query {
+        reader,
+        path,
+        shaping,
+    } = query(main, interp, opts)?;
     let (kept, left) = picked(&reader, &shaping)?;
     let all = reader.columns();
     let typed = |c: Shaped<usize>| {
@@ -62,7 +72,8 @@ pub(super) fn columns(main: &super::ast::Expr, interp: &mut Interp, opts: &Sourc
         Some((c.name, to.kind, to.facet))
     };
     let typed = kept.into_iter().map(typed).collect::<Option<_>>()?;
-    left.is_empty().then_some(typed)
+    let bytes = std::fs::metadata(path).ok()?.len();
+    left.is_empty().then_some((bytes, typed))
 }
 
 /// A query of the shape read here.
@@ -132,8 +143,37 @@ pub(super) fn try_load_into(
     sink: Option<CountSink<'_>>,
     packed: bool,
 ) -> Option<Result<(TableData, usize), Error>> {
-    let query = query(main, interp, opts)?;
-    load(query, interp, opts, sink, packed)
+    let Query {
+        mut reader,
+        path,
+        shaping,
+    } = query(main, interp, opts)?;
+    // the columns kept, and those of them a load leaves out
+    let (kept, left) = picked(&reader, &shaping)?;
+    if !shaping.keeps_all() {
+        reader.select(&kept.iter().map(|c| c.column).collect::<Vec<usize>>());
+    }
+    let culture = shaping.culture_or(&interp.culture);
+    let read = Read {
+        reader,
+        path,
+        kept,
+        left,
+        culture,
+    };
+    load(read, interp, opts, sink, packed)
+}
+
+/// A file whose columns are chosen.
+pub(super) struct Read {
+    pub(super) reader: Reader<FileSource>,
+    pub(super) path: std::path::PathBuf,
+    /// The columns the reader gives, in its order.
+    pub(super) kept: Vec<Shaped<usize>>,
+    /// The names of those a load leaves out.
+    pub(super) left: Vec<String>,
+    /// That of the type steps.
+    pub(super) culture: CultureInfo,
 }
 
 /// The columns of some rows, converted: in column order to keep (no sink), or the chunk the sink
@@ -143,19 +183,20 @@ enum Body {
     Chunk(Chunk),
 }
 
-fn load(
-    query: Query,
+pub(super) fn load(
+    read: Read,
     interp: &mut Interp,
     opts: &SourceOptions,
     mut sink: Option<CountSink<'_>>,
     packed: bool,
 ) -> Option<Result<(TableData, usize), Error>> {
-    let mut reader = query.reader;
-    // the columns kept, and those of them a load leaves out
-    let (kept, left) = picked(&reader, &query.shaping)?;
-    if !query.shaping.keeps_all() {
-        reader.select(&kept.iter().map(|c| c.column).collect::<Vec<usize>>());
-    }
+    let Read {
+        mut reader,
+        path,
+        kept,
+        left,
+        culture,
+    } = read;
     let mut cols: Vec<Conv> = Vec::new();
     let mut tys: Vec<ColumnType> = Vec::new();
     let read = reader.columns();
@@ -202,7 +243,6 @@ fn load(
     if packed && sink.is_some() && opts.later {
         reader.keep_few(cols.iter().zip(&tys).map(|(c, ty)| few_of(c, *ty)).collect());
     }
-    let culture = query.shaping.culture_or(&interp.culture);
     let caps = pq::caps(&interp.limits);
     let nulls = !opts.strict_errors;
     let chunks = sink.is_some();
@@ -242,7 +282,7 @@ fn load(
     };
     let work = Work {
         reader: &reader,
-        path: &query.path,
+        path: &path,
         threads: csvscan::threads(),
         budget: &budget,
         coded: packed,
@@ -340,6 +380,8 @@ struct Cells<'a> {
     culture: &'a CultureInfo,
     nulls: bool,
     ty: ColumnType,
+    /// The type step's conversions made without the evaluator's values.
+    direct: Direct<'a>,
 }
 
 impl<'a> Cells<'a> {
@@ -370,6 +412,7 @@ impl<'a> Cells<'a> {
             culture,
             nulls,
             ty,
+            direct: Direct::new(c, culture),
         })
     }
 
@@ -403,7 +446,7 @@ fn compact<T>(
     values: &[T],
     valid: &Validity,
     rows: usize,
-    mut fast: impl FnMut(&T) -> Option<CellValue>,
+    mut fast: impl FnMut(&T, &mut Direct<'_>) -> Option<CellValue>,
     value: impl Fn(&T) -> PqValue,
 ) -> Option<()> {
     let mut k = 0usize;
@@ -414,7 +457,7 @@ fn compact<T>(
         }
         let v = values.get(k)?;
         k += 1;
-        let cell = match fast(v) {
+        let cell = match fast(v, &mut cells.direct) {
             Some(cell) => cell,
             None => cells.general(value(v))?,
         };
@@ -475,7 +518,13 @@ fn convert_column(
                 &values,
                 &valid,
                 rows,
-                |v| flags.then_some(CellValue::Bool(*v)),
+                |v, to| {
+                    if flags {
+                        Some(CellValue::Bool(*v))
+                    } else {
+                        to.flag(*v)
+                    }
+                },
                 |v| PqValue::Bool(*v),
             )
         }
@@ -484,11 +533,11 @@ fn convert_column(
             &values,
             &valid,
             rows,
-            |v| match step {
+            |v, to| match step {
                 None if ints => Some(CellValue::Int(*v)),
                 Some(_) if number => Some(CellValue::Real(*v as f64)),
                 Some(_) if money => v.checked_mul(10_000).map(CellValue::Decimal),
-                _ => None,
+                _ => to.whole(*v),
             },
             |v| PqValue::Int(*v),
         ),
@@ -497,13 +546,13 @@ fn convert_column(
             &values,
             &valid,
             rows,
-            |v| {
+            |v, to| {
                 if doubles {
                     Some(super::fastremote::number(*v, c.declared))
                 } else if money {
-                    cents(*v).map(CellValue::Decimal)
+                    cents(*v).map(CellValue::Decimal).or_else(|| to.real(*v))
                 } else {
-                    None
+                    to.real(*v)
                 }
             },
             |v| PqValue::Double(*v),
@@ -513,41 +562,41 @@ fn convert_column(
             &days,
             &valid,
             rows,
-            |d| {
-                if !dates {
-                    return None;
-                }
+            |d, to| {
                 let day = i64::from(*d).saturating_add(pq::UNIX_DAY);
+                if !dates {
+                    return to.day(day);
+                }
                 (MIN_DAY..=MAX_DAY)
                     .contains(&day)
                     .then_some(CellValue::DateTime(day as f64))
             },
             |d| PqValue::Date(*d),
         ),
-        ColumnValues::Time { millis, valid } => compact(
+        ColumnValues::Time { ticks, valid } => compact(
             &mut cells,
-            &millis,
+            &ticks,
             &valid,
             rows,
-            |ms| dates.then(|| CellValue::DateTime(cv::ole_value(0, *ms))),
-            |ms| PqValue::Time(*ms),
+            |t, _| dates.then(|| CellValue::DateTime(ticks_to_ole(0, *t))),
+            |t| PqValue::Time(*t),
         ),
-        ColumnValues::Timestamp { millis, valid } => compact(
+        ColumnValues::Timestamp { ticks, valid } => compact(
             &mut cells,
-            &millis,
+            &ticks,
             &valid,
             rows,
-            |ms| {
+            |t, to| {
                 match step {
-                    None if dates => serial(*ms).map(CellValue::DateTime),
+                    None if dates => serial(*t).map(CellValue::DateTime),
                     // (one with an offset is read in the caller's time zone)
-                    Some((Kind::Date, _)) if ty == ColumnType::DateTime => {
-                        moment(*ms).map(|(day, _)| CellValue::DateTime(day as f64))
+                    Some(_) if ty == ColumnType::DateTime => {
+                        moment(*t).and_then(|(day, ticks)| to.moment(day, ticks))
                     }
                     _ => None,
                 }
             },
-            |ms| PqValue::Timestamp(*ms),
+            |t| PqValue::Timestamp(*t),
         ),
         ColumnValues::Decimal {
             unscaled,
@@ -560,7 +609,7 @@ fn convert_column(
             &values,
             &valid,
             rows,
-            |_| None,
+            |_, _| None,
             |b| PqValue::Bytes(b.clone()),
         ),
         ColumnValues::Text(text) => match text {
@@ -619,7 +668,10 @@ fn dictionary_text(
             Some(made) => made.clone(),
             None => {
                 let before = cells.errors;
-                let cell = cells.general(PqValue::Text(entry.to_string()))?;
+                let cell = match cells.direct.text(entry) {
+                    Some(cell) => cell,
+                    None => cells.general(PqValue::Text(entry.to_string()))?,
+                };
                 let errors = std::mem::replace(&mut cells.errors, before).saturating_sub(before);
                 slot.insert((cell, errors)).clone()
             }
@@ -645,11 +697,14 @@ fn plain_text(
             cells.blank();
             continue;
         }
-        let text = String::from_utf8_lossy(bicraft_parquet::plain_at(offsets, bytes, row)?).into_owned();
+        let text = String::from_utf8_lossy(bicraft_parquet::plain_at(offsets, bytes, row)?);
         let cell = if fast {
-            CellValue::Text(text)
+            CellValue::Text(text.into_owned())
         } else {
-            cells.general(PqValue::Text(text))?
+            match cells.direct.text(&text) {
+                Some(cell) => cell,
+                None => cells.general(PqValue::Text(text.into_owned()))?,
+            }
         };
         cells.push(cell);
     }
@@ -687,7 +742,10 @@ fn decimals(
         }
         let cell = match priced_cents(v, scale) {
             Some(cents) if exact && priced(v, scale) => CellValue::Decimal(cents),
-            _ => cells.general(PqValue::Decimal { unscaled: v, scale })?,
+            _ => match cells.direct.decimal(v, scale) {
+                Some(cell) => cell,
+                None => cells.general(PqValue::Decimal { unscaled: v, scale })?,
+            },
         };
         cells.push(cell);
     }
@@ -720,16 +778,16 @@ fn column_values(
     convert_column(column, job.ty, &c, (culture, nulls, packed))
 }
 
-/// The day and the millisecond of the day of a timestamp `millis` after 1970, in years 100 to 9999.
-fn moment(millis: i64) -> Option<(i64, i64)> {
-    let day = millis.div_euclid(cv::MS_PER_DAY).checked_add(pq::UNIX_DAY)?;
-    let time = millis.rem_euclid(cv::MS_PER_DAY);
+/// The day and the ticks of the day of a timestamp `ticks` after 1970, in years 100 to 9999.
+fn moment(ticks: i64) -> Option<(i64, i64)> {
+    let day = ticks.div_euclid(TICKS_PER_DAY).checked_add(pq::UNIX_DAY)?;
+    let time = ticks.rem_euclid(TICKS_PER_DAY);
     (MIN_DAY..=MAX_DAY).contains(&day).then_some((day, time))
 }
 
-/// The date serial of a timestamp `millis` after 1970, in years 100 to 9999.
-fn serial(millis: i64) -> Option<f64> {
-    moment(millis).map(|(day, time)| cv::ole_value(day, time))
+/// The date serial of a timestamp `ticks` after 1970, in years 100 to 9999: a model's datetime holds milliseconds.
+fn serial(ticks: i64) -> Option<f64> {
+    moment(ticks).map(|(day, time)| ticks_to_ole(day, time))
 }
 
 /// A column packed for the chunk when every row takes a branch of [`convert_column`] that loads
@@ -785,30 +843,37 @@ fn pack(column: ColumnValues, c: &Conv, later: bool) -> Result<Result<Values, Er
                 .collect();
             Ok(spread(serials, &valid, rows).map(|(values, blank)| Values::DateTime { values, blank }))
         }
-        ColumnValues::Timestamp { mut millis, valid }
-            if plain(DataType::DateTime) && enough(millis.len(), &valid) =>
+        ColumnValues::Timestamp { mut ticks, valid }
+            if plain(DataType::DateTime) && enough(ticks.len(), &valid) =>
         {
-            millis.truncate(rows.saturating_sub(valid.nulls()));
-            if later && valid.nulls() == 0 {
+            ticks.truncate(rows.saturating_sub(valid.nulls()));
+            // (those of whole seconds, as the first ones say)
+            let seconds = |t: &i64| *t % (1_000 * TICKS_PER_MS) == 0;
+            if later && valid.nulls() == 0 && ticks.iter().take(64).all(seconds) {
+                let millis: Vec<i64> = ticks.iter().map(|t| t.div_euclid(TICKS_PER_MS)).collect();
                 let from = pq::UNIX_DAY * cv::MS_PER_DAY;
                 if let Some(kept) = KeptRows::of_moments(&millis, &[], from, MAX_DAY + 1) {
                     return Ok(Ok(Values::of_kept(kept, DataType::DateTime)));
                 }
             }
             // (those between two dates that are read are)
-            let ends = [millis.iter().min(), millis.iter().max()];
-            if ends.into_iter().flatten().any(|ms| serial(*ms).is_none()) {
-                return Err(ColumnValues::Timestamp { millis, valid });
+            let ends = [ticks.iter().min(), ticks.iter().max()];
+            if ends.into_iter().flatten().any(|t| serial(*t).is_none()) {
+                return Err(ColumnValues::Timestamp { ticks, valid });
             }
-            let serials = millis.iter().map(|ms| {
-                let (day, time) = (ms.div_euclid(cv::MS_PER_DAY), ms.rem_euclid(cv::MS_PER_DAY));
-                cv::ole_value(day + pq::UNIX_DAY, time)
+            // (counted from the first day there may be, all are positive, which divides faster)
+            const FROM: i64 = (pq::UNIX_DAY - MIN_DAY) * TICKS_PER_DAY;
+            let serials = ticks.iter().map(|t| {
+                let millis = t.wrapping_add(FROM) as u64 / TICKS_PER_MS as u64;
+                let day = millis / cv::MS_PER_DAY as u64;
+                let time = millis - day * cv::MS_PER_DAY as u64;
+                cv::ole_value(day as i64 + MIN_DAY, time as i64)
             });
             let serials = serials.collect();
             Ok(spread(serials, &valid, rows).map(|(values, blank)| Values::DateTime { values, blank }))
         }
-        ColumnValues::Time { millis, valid } if plain(DataType::DateTime) && enough(millis.len(), &valid) => {
-            let serials = millis.into_iter().map(|ms| cv::ole_value(0, ms)).collect();
+        ColumnValues::Time { ticks, valid } if plain(DataType::DateTime) && enough(ticks.len(), &valid) => {
+            let serials = ticks.into_iter().map(|t| ticks_to_ole(0, t)).collect();
             Ok(spread(serials, &valid, rows).map(|(values, blank)| Values::DateTime { values, blank }))
         }
         ColumnValues::Bool { values, valid } if plain(DataType::Boolean) && enough(values.len(), &valid) => {

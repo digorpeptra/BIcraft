@@ -444,7 +444,7 @@ impl<'s> RangedDataModel<'s> {
         for from in range.clone().step_by(self.piece.max(1)) {
             let piece = from..from.saturating_add(self.piece.max(1)).min(range.end);
             state.clock = state.clock.wrapping_add(1);
-            self.load(&mut state, &piece)?;
+            self.load(&mut state, std::slice::from_ref(&piece))?;
             let last = piece.end >= range.end;
             self.split(piece, |j, _, r| {
                 let bytes = state.slots.get(&j).and_then(|s| s.bytes.get(r));
@@ -575,7 +575,7 @@ impl<'s> RangedDataModel<'s> {
             .prepare(std::slice::from_ref(&range), true, &*self.source);
         let mut state = self.arrived(self.lock(), &self.jobs_in(&range));
         state.clock = state.clock.wrapping_add(1);
-        self.load(&mut state, &range)?;
+        self.load(&mut state, std::slice::from_ref(&range))?;
         let mut parts = Vec::new();
         self.split(range, |j, _, r| {
             let slot = state.slots.get(&j).filter(|s| r.end <= s.bytes.len());
@@ -585,6 +585,36 @@ impl<'s> RangedDataModel<'s> {
         })?;
         state.trim(self.kept);
         Ok(Pieces { parts, len })
+    }
+
+    /// [`RangedDataModel::read`] of each of `ranges`, short ones: the matches that lead from them to the blocks before
+    /// are followed once for all of them. One after the other, each read of a file whose blocks read one another
+    /// decodes much the same blocks again, for they are more than are kept.
+    pub fn read_each(&self, ranges: &[Range<usize>]) -> Result<Vec<Vec<u8>>, Error> {
+        if ranges.iter().any(|r| r.start > r.end || r.end > self.len) {
+            return Err(Error::BadArgument("a range outside the decompressed data"));
+        }
+        let start = ranges.iter().map(|r| r.start).min().unwrap_or(0);
+        let end = ranges.iter().map(|r| r.end).max().unwrap_or(0);
+        self.list.prepare(ranges, true, &*self.source);
+        let mut state = self.arrived(self.lock(), &self.jobs_in(&(start..end)));
+        state.clock = state.clock.wrapping_add(1);
+        self.load(&mut state, ranges)?;
+        let mut out = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(range.len())
+                .map_err(|_| Error::LimitExceeded(range.len()))?;
+            self.split(range.clone(), |j, _, r| {
+                let of = state.slots.get(&j).and_then(|s| s.bytes.get(r));
+                bytes.extend_from_slice(of.ok_or(Error::Internal("a job not decoded"))?);
+                Ok(())
+            })?;
+            out.push(bytes);
+        }
+        state.trim(self.kept);
+        Ok(out)
     }
 
     /// Decodes the blocks `ranges` are in, all at once, for the reads that follow one another
@@ -735,8 +765,8 @@ impl<'s> RangedDataModel<'s> {
         Ok(())
     }
 
-    /// Makes the bytes `range` of the output known.
-    fn load(&self, state: &mut State, range: &Range<usize>) -> Result<(), Error> {
+    /// Makes the bytes `ranges` of the output known.
+    fn load(&self, state: &mut State, ranges: &[Range<usize>]) -> Result<(), Error> {
         let mut needs = Needs::new();
         let need = |needs: &mut Needs, range: Range<usize>| {
             self.split(range, |j, job, r| {
@@ -745,7 +775,14 @@ impl<'s> RangedDataModel<'s> {
                 Ok(())
             })
         };
-        need(&mut needs, range.clone())?;
+        for range in ranges {
+            need(&mut needs, range.clone())?;
+        }
+        // (of several, which are short, no job is looked for that is asked for whole)
+        let range = match ranges {
+            [one] => one.clone(),
+            _ => 0..0,
+        };
         // the jobs that are asked for whole, and the bytes they give: what leads there is known already
         let full = |j: usize| {
             let job = self.job_of(j);
@@ -1275,7 +1312,8 @@ mod tests {
             (CompressionMode::Fast, 2 << 20),
             (CompressionMode::Exact, 2 << 20),
             (CompressionMode::Exact, 100_000),
-            (CompressionMode::Fast, 300_000),
+            (CompressionMode::Balanced, 300_000),
+            (CompressionMode::Fast, 200_000),
         ]
         .into_iter()
         .enumerate()
@@ -1351,13 +1389,45 @@ mod tests {
             input.extend(d);
         }
         input.extend((0..3_000_000).map(|_| splitmix(&mut r) as u8));
-        let ranged = RangedDataModel::new(part(&input, CompressionMode::Fast, 512 << 10)).unwrap();
+        // (the shallow search that finds few matches, over chunks that reach back)
+        let mut plan = FramingPlan::new(None).with_mode(CompressionMode::Balanced);
+        (plan.chunk_size, plan.params.lookup_depth) = (512 << 10, 1);
+        let part = crate::datamodel::compress_with_plan(&input, &plan).unwrap();
+        let ranged = RangedDataModel::new(part).unwrap();
         assert!(ranged.read(end..input.len()).unwrap() == input[end..]);
         let (decoded, jobs) = ranged.decoded_jobs();
         assert!(decoded * 2 < jobs, "{decoded} jobs of {jobs}");
         // the bytes copied in part are copied whole when they are asked for
         assert!(ranged.read(end - 90_000..end).unwrap() == input[end - 90_000..end]);
         assert!(ranged.read(0..input.len()).unwrap() == input);
+    }
+
+    /// Short ranges far apart, in blocks that read one another, are read together: the same bytes as one after the other,
+    /// each block decoded once though few are kept.
+    #[test]
+    fn short_ranges_read_together_decode_each_block_once() {
+        let mut r = 25u64;
+        let input = mixed(9_000_000, 25);
+        let part = part(&input, CompressionMode::Exact, 300_000);
+        let mut ranged = RangedDataModel::new(part).unwrap();
+        ranged.kept = 1 << 20;
+        let mut ranges: Vec<Range<usize>> = (0..200)
+            .map(|_| {
+                let from = splitmix(&mut r) as usize % (input.len() - 100);
+                from..from + splitmix(&mut r) as usize % 100
+            })
+            .collect();
+        ranges.push(0..0);
+        let read = ranged.read_each(&ranges).unwrap();
+        for (range, bytes) in ranges.iter().zip(&read) {
+            assert!(*bytes == input[range.clone()], "{range:?}");
+        }
+        assert_eq!(read.len(), ranges.len());
+        let (decoded, jobs) = ranged.decoded_jobs();
+        assert!(decoded <= jobs, "{decoded} jobs decoded of {jobs}");
+        assert!(ranged.read_each(&[]).unwrap().is_empty());
+        ranges.push(5..input.len() + 1);
+        assert!(ranged.read_each(&ranges).is_err());
     }
 
     /// The chunks of the default mode do not read one another: texts in the last of many are read from theirs alone.
@@ -1378,7 +1448,7 @@ mod tests {
     fn a_long_range_in_place_is_that_of_the_whole() {
         let input = mixed(9_000_000, 31);
         let alone = part(&input, CompressionMode::Fast, 1 << 20);
-        let primed = part(&input, CompressionMode::Fast, 256 << 10);
+        let primed = part(&input, CompressionMode::Balanced, 256 << 10);
         let mut r = 17u64;
         for (part, in_place) in [(alone, true), (primed, false)] {
             let ranged = RangedDataModel::new(part).unwrap();
@@ -1430,12 +1500,12 @@ mod tests {
         let mut r = 9u64;
         let texts = (0..700_000).map(|_| format!("Client {:06};", splitmix(&mut r) % 900_000));
         let input: Vec<u8> = texts.collect::<String>().into_bytes();
-        let mut ranged = RangedDataModel::new(part(&input, CompressionMode::Fast, 256 << 10)).unwrap();
+        let mut ranged = RangedDataModel::new(part(&input, CompressionMode::Balanced, 256 << 10)).unwrap();
         (ranged.piece, ranged.kept) = (1 << 20, 2 << 20);
         assert!(ranged.read(0..input.len()).unwrap() == input);
         let (decoded, jobs) = ranged.decoded_jobs();
         assert!(decoded <= jobs + jobs / 8, "{decoded} jobs decoded of {jobs}");
-        let whole = RangedDataModel::new(part(&input, CompressionMode::Fast, 256 << 10)).unwrap();
+        let whole = RangedDataModel::new(part(&input, CompressionMode::Balanced, 256 << 10)).unwrap();
         assert!(whole.read(0..input.len()).unwrap() == input);
         let most = |m: &RangedDataModel<'_>| m.state.lock().unwrap().most;
         assert!(
@@ -1478,8 +1548,10 @@ mod tests {
                 }
             }
             for chunk in [2 << 20, 300_000, 70_001] {
-                let ranged = RangedDataModel::new(part(&input, CompressionMode::Fast, chunk)).unwrap();
-                assert!(ranged.read(0..input.len()).unwrap() == input, "{size} by {chunk}");
+                for mode in [CompressionMode::Fast, CompressionMode::Balanced] {
+                    let ranged = RangedDataModel::new(part(&input, mode, chunk)).unwrap();
+                    assert!(ranged.read(0..input.len()).unwrap() == input, "{size} by {chunk}");
+                }
             }
         }
     }

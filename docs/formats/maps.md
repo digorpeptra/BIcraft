@@ -130,8 +130,27 @@ place of the 1,251 of the 1:50m list, all of them among these, which left `ne_50
   The parts of a European country overseas are of the continent they are on: French Guiana is filled
   with South America.
 
+### Smaller towns and postal codes
+
+`crates/render/geo/geonames.bin` (1,772,773 bytes, 960 KB in gzip; provenance, SHA-256 and changes in
+`crates/render/geo/SOURCE-geonames.txt`) holds data of [GeoNames](https://www.geonames.org/), under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), made by `cargo xtask geo-bundle --geonames DIR` from files
+each SHA-256 checked (format in xtask/src/geo_names.rs, read by `crates/render/src/geonames.rs`):
+
+- **55,023 towns** of more than 5,000 people, 2,000 of them in France, where Natural Earth has none of that name
+  nearby: name, name in plain letters, state, country, position to 0.01°, population. They come after Natural
+  Earth's 7,342.
+- **152,959 postal codes** of 23 countries and five French lands overseas, each at the middle of its places: Austria,
+  Australia, Belgium, Canada, Czechia, Denmark, Finland, France, Germany, Ireland, Italy, Japan, Luxembourg, the
+  Netherlands, New Zealand, Norway, Poland, Portugal, Spain, Sweden, Switzerland, the United Kingdom and the United States.
+  Canada, Ireland, Japan, the Netherlands, Portugal and the United Kingdom are known by the start of a code
+  (`SW1A`, `K1A`, `1012`). The codes of large companies (CEDEX) are left out.
+
+The licence asks for GeoNames' name: the map says "Made with Natural Earth, GeoNames" when a place or a name on it is theirs,
+and the packaged BIcraft Map carries it in its description and its source.
+
 The browser app asks its server for these files and for the 1:50m layers when a map first needs
-them ([webui.md](../dev/webui.md#parts-loaded-when-asked-for)); until then the map says that it is loading.
+them ([interface.md](../dev/interface.md#parts-loaded-when-asked-for)); until then the map says that it is loading.
 
 ### The open basemap's detailed layers (2026-11-24)
 
@@ -170,13 +189,13 @@ section writes to the file.
   colour over the theme's band colour, land near the background, borders between, parallels and
   meridians on the sea; all from the theme's text and background, light and dark), marked
   "Made with Natural Earth" (*Réalisé avec Natural Earth* in French), the credit Natural Earth
-  suggests (its data is public domain; no attribution is required).
+  suggests (its data is public domain; no attribution is required), with GeoNames beside it where it gives a place.
   - **Level of detail**, by the longitudes the view spans: 90° or more, the 1:110m countries;
     under 90°, the 1:50m countries and lakes (lakes in the sea colour); under 70°, also the
     admin-1 boundaries (dashed, between land and border colours) and city names: a dot (larger
     for national capitals) and the name on a veil of the land colour, the larger places first
     (`scalerank`, then population), about one per 16,000 square pixels, never over another name
-    or a data bubble.
+    or a data bubble. Under 8°, the smaller towns too.
   - With Latitude and Longitude: bubbles, the view 15 % around the points (at least 6° across),
     sized by the square root of Size, coloured by Legend (legend at the top).
   - With Location only, each location is placed as [below](#which-place-a-name-means): its bubble
@@ -189,7 +208,7 @@ section writes to the file.
   - **Places not found**: the bottom left of the map counts the locations that are on no place and
     those to check; its tooltip and the render note name them (10 of each, then how many more) and
     say why.
-- **No location placed**: a placeholder says that only countries, regions and major cities are
+- **No location placed**: a placeholder says that only countries, regions, towns and postal codes are
   placed offline, with the same count (status `placeholder`). With no rows at all, the world's outlines.
 - **Shape map**: the custom map's areas in its projection (`shape.projectionEnum`: Mercator by
   default, equirectangular, orthographic around the map's centre, Albers USA with Alaska at a third of its
@@ -216,8 +235,8 @@ BIcraft's own rules (`crates/render/src/places.rs`), without any online service.
 are matched without case, Latin accents or repeated spaces.
 
 1. **The data category** of the column (TMSL `dataCategory`) says what its texts are: `Country`
-   only countries; `StateOrProvince` and `County` only regions; `City` only cities; `Address` and
-   `PostalCode` nothing that can be placed offline; `Continent` only continents, by name or two-letter
+   only countries; `StateOrProvince` and `County` only regions; `City` only cities; `PostalCode` only
+   postal codes; `Address` nothing that can be placed offline; `Continent` only continents, by name or two-letter
    code (`EU`; elsewhere `NA` is Namibia).
    Columns of category `Latitude` and `Longitude` place the points when the wells of those names
    are empty.
@@ -237,8 +256,15 @@ are matched without case, Latin accents or repeated spaces.
    when another is of its size, and a region is not placed (`Punjab` alone). In one country, the
    level most names are of (Madrid the province among provinces), else the wider one.
 
-A name found nowhere is counted as not found: `Paris` beside `Texas` (not in Natural Earth's list) is not
-put in France.
+5. **Small towns** (GeoNames') give way: one does not make a column of departments or countries one of towns (Mayenne,
+   Vienne), nor count for its country beside a larger namesake. GeoNames has a town for nearly every word, so one that is
+   not of the column's kind, or not of the country most of its names are in, is marked to check (`Hillside` beside Lyon and Nice).
+6. **Postal codes** are read without spaces, hyphens or case, with their country before (`F-75001`) or after
+   (`75001, France`), or their town after (`75001 Paris`). A code several countries have is of the one most codes of the
+   column are in, or of the country beside it; alone it is marked to check. Without a category a text with a figure is
+   read as a code only if it is no name; with one, a French `1000` that lost its zero is `01000`. A state beside a code only says its country.
+
+A name found nowhere is counted as not found: `Paris` beside `Oregon` is not put in France.
 
 ## Map keys
 

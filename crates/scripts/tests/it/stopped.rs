@@ -69,6 +69,22 @@ fn a_stopped_script_ends_with_its_programs() {
     }
 }
 
+/// A program whose own starter has ended is no longer below the script: it ends with the script all the same.
+#[test]
+fn a_program_whose_starter_has_ended_is_stopped_too() {
+    let dir = TempDir::new("scripts-relay");
+    let Some(c) = stand_in(&dir) else { return };
+    let beat = dir.join("beat");
+    let script = format!("relay {LONG} {}\nsleep {LONG}", beat.display());
+    let limit = Some(Duration::from_secs(2));
+    let e = c
+        .run_script("Python.Execute", &script, &[], &caps(limit))
+        .unwrap_err();
+    assert_eq!(e.kind, ConnectErrorKind::Limit, "{}", e.message);
+    assert!(beat.exists(), "the program had started");
+    assert!(!alive(&beat), "the program runs on");
+}
+
 /// A script that ends by itself, well or not, is answered at once, whatever a program it left
 /// does with its output; that program goes on.
 #[test]

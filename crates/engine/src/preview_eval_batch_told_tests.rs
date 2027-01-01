@@ -25,7 +25,7 @@ fn session(rows: usize) -> Session {
 /// The most that `q` reserved, and the number it answers.
 fn reserved(s: &mut Session, q: &str) -> (usize, f64) {
     let p: &'static Pool = Box::leak(Box::new(Pool::new()));
-    p.set_limit(Some(4 << 30));
+    p.set_limit(Some(usize::MAX >> 1));
     s.execute("dax.clear_cache", &json!({})).unwrap();
     s.preview.lock().memory.pool = Some(p);
     let (got, why) = by_blocks(s, q);

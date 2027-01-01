@@ -338,6 +338,14 @@ impl Source for NzSource {
         }
     }
 
+    fn fields(&self, path: &[String]) -> &'static [&'static str] {
+        if path.is_empty() && !self.hierarchical {
+            &["Schema", "Item"]
+        } else {
+            &[]
+        }
+    }
+
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
         let name = self.table(path)?;
         self.table_columns(&name)

@@ -12,7 +12,7 @@ use crate::canvas::Canvas;
 use crate::data::{Ctx, Dataset};
 use crate::hits::ScrollView;
 use crate::look::{Look, text_w, width_units};
-use crate::spec::{Prim, TextOpts, dressed, local_num, r2, unit_text};
+use crate::spec::{Prim, TextOpts, dressed, local_num, r2};
 use crate::visual_words::word;
 
 /// The width a scroll bar takes.
@@ -220,7 +220,7 @@ pub(crate) fn value_text_as(
             fmt_num(n, &f, lang)
         };
         return match t {
-            Some(t) => unit_text(t, n, n.abs(), lang, s),
+            Some(t) => super::unit_of(input, &f, lang).label(t, n, n.abs(), lang, s),
             None => s,
         };
     }

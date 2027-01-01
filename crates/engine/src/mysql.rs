@@ -12,47 +12,30 @@
 //! connections (`Session::mysql_pool`), so the evaluations of a visual sign in once. See
 //! docs/formats/data-sources.md, *MySQL*.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bicraft_mysql::{Credential, MySqlConnector, Password, Settings};
 use serde_json::{Value, json};
 
 use crate::Session;
-use crate::params::{allow, opt_bool, opt_str, str_param};
+use crate::credentials_kept::{DATABASE, Kept, KeptBy, Most, UserAndPassword, only};
+use crate::params::{allow, opt_bool, str_param};
 
 /// Longest password `source.credentials` keeps (characters): a Microsoft Entra access token fits.
 const MAX_PASSWORD: usize = 16 * 1024;
 
 /// Credentials by normalized server name, shared by the connectors of the session.
-#[derive(Clone, Default)]
-pub struct MySqlCredentials(Arc<Mutex<HashMap<String, Credential>>>);
+pub type MySqlCredentials = Kept<Servers>;
 
-impl std::fmt::Debug for MySqlCredentials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let n = self.0.lock().map(|m| m.len()).unwrap_or(0);
-        write!(f, "MySqlCredentials({n} servers)")
-    }
-}
+/// What [`MySqlCredentials`] are kept by.
+pub struct Servers;
 
-impl MySqlCredentials {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Credential>> {
-        match self.0.lock() {
-            Ok(m) => m,
-            Err(p) => p.into_inner(),
-        }
-    }
+impl KeptBy for Servers {
+    type Held = Credential;
+    const NAME: &'static str = "MySqlCredentials";
 
-    pub fn set(&self, server: &str, c: Credential) {
-        self.map().insert(key(server), c);
-    }
-
-    pub fn clear(&self, server: &str) -> bool {
-        self.map().remove(&key(server)).is_some()
-    }
-
-    pub fn get(&self, server: &str) -> Option<Credential> {
-        self.map().get(&key(server)).cloned()
+    fn key(source: &str) -> String {
+        key(source)
     }
 }
 
@@ -184,34 +167,17 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value, flavor: Flavor) -> 
         let cleared = flavor.store(s).clear(server);
         return Ok(json!({"kind": kind, "server": key(server), "stored": false, "cleared": cleared}));
     }
-    match opt_str(p, "authentication")?
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        None | Some("database") => {}
-        Some(other) => {
-            return Err(format!(
-                "unknown `authentication` `{other}` for {label} (expected database: a user name and password)"
-            ));
-        }
+    only(p, &["database"], label, DATABASE)?;
+    let (user, password) = UserAndPassword {
+        product: label,
+        user_is: "user name",
+        user: Most::Chars(80),
+        // long enough for a Microsoft Entra access token, which Azure's servers take as the password
+        password: Most::Chars(MAX_PASSWORD),
+        required: false,
+        in_header: false,
     }
-    let user = str_param(p, "user")?;
-    if user.trim().is_empty() || user.chars().count() > 80 || user.contains('\0') {
-        return Err(format!(
-            "`user` must be a {label} user name of 1 to 80 characters"
-        ));
-    }
-    let password = match p.get("password") {
-        None | Some(Value::Null) => "",
-        Some(Value::String(pw)) => pw.as_str(),
-        Some(_) => return Err("`password` must be text".into()),
-    };
-    // long enough for a Microsoft Entra access token, which Azure's servers take as the password
-    if password.chars().count() > MAX_PASSWORD || password.contains('\0') {
-        return Err(format!(
-            "`password` is longer than {MAX_PASSWORD} characters or holds a NUL character"
-        ));
-    }
+    .read(p)?;
     if let Some(roots) = crate::source_settings::authority(p)? {
         let mut settings = match &s.mysql_settings {
             Some(st) => st.clone(),
@@ -226,7 +192,7 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value, flavor: Flavor) -> 
             user: user.to_string(),
             password: Password::new(password),
         },
-    );
+    )?;
     Ok(json!({"kind": kind, "server": key(server), "authentication": "database", "stored": true}))
 }
 
@@ -246,7 +212,8 @@ mod tests {
                 user: "u".into(),
                 password: Password::new("hunter2"),
             },
-        );
+        )
+        .unwrap();
         assert!(c.get("SRV:3306").is_some());
         assert!(!format!("{c:?}").contains("hunter2"));
         assert!(c.clear("srv"));

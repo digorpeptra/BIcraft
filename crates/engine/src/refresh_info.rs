@@ -9,6 +9,7 @@
 //! database and ISO-8601 UTC strings here; the "never" value the engine writes (1699-12-31, see
 //! `docs/formats/metadata-sqlitedb.md`, "Refresh state") reads as `null`.
 
+use bicraft_model::NameCase;
 use std::sync::Arc;
 
 use bicraft_sqlite::Value as Sql;
@@ -196,7 +197,7 @@ pub(crate) struct RefreshInfo {
 
 impl RefreshInfo {
     pub fn table(&self, name: &str) -> Option<&TableRefresh> {
-        self.tables.iter().find(|t| t.name.eq_ignore_ascii_case(name))
+        self.tables.iter().find(|t| t.name.same_name(name))
     }
 
     /// When the rows of each table were last read, by its lower-cased name.

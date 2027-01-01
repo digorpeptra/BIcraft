@@ -2,7 +2,7 @@
 //! a check box per role of the model, OK) and, while it is on, the banner "Now viewing as: …"
 //! with Stop viewing. Both run `view.interact {action: "view_as"}`: view state, so the model,
 //! the report, the revision and the files never change; the engine applies the roles' row
-//! filters to every evaluation (`docs/dev/view-snapshot.md`, "View as"). On a server each viewer has
+//! filters to every evaluation (`docs/dev/interface.md`, "View as"). On a server each viewer has
 //! its own View as, which only narrows what that viewer already reads.
 //!
 //! A reader whose server grant names model roles (`view.model_roles`, docs/dev/auth.md "Model

@@ -405,3 +405,141 @@ fn the_header_shows_under_the_pointer_and_on_keyboard_focus() {
     let more = h.get_by_label("More options").rect();
     assert!(more.center().y < centre(&h, "chart").y);
 }
+
+/// Items by weekday number: a chart of Qty by Kind with a legend of `Part`, four points of six cells.
+fn with_legend() -> Session {
+    let mut s = Session::new();
+    let m = "let Source = #table(type table [Kind = text, Part = text, Qty = number], {{\"A\", \"one\", 1}, {\"A\", \"two\", 2}, {\"B\", \"two\", 3}, {\"C\", \"one\", 4}}) in Source";
+    let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    run(&mut s, "model.new", json!({"name": "Stock"}));
+    run(&mut s, "table.import", json!({"name": "Items", "m": m}));
+    run(&mut s, "report.new", json!({}));
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    run(
+        &mut s,
+        "visual.add",
+        json!({"page": page, "visual_type": "clusteredColumnChart", "x": 40, "y": 60, "width": 500, "height": 280,
+               "fields": [{"role": "Category", "field": "Items[Kind]"}, {"role": "Series", "field": "Items[Part]"},
+                          {"role": "Y", "field": "Sum(Items[Qty])"}]}),
+    );
+    s.report.as_mut().unwrap().pages[0].visuals[0].name = "chart".into();
+    s.dirty = false;
+    s.report_dirty = false;
+    s
+}
+
+fn legend_table() -> Harness<'static, App> {
+    let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, with_legend)).with_sync_render();
+    app.prefs.panes.data = false;
+    app.open_path(Path::new("stock.pbip"));
+    let mut h = harness(app, (1400.0, 900.0));
+    wait(&mut h, "the page", |h| h.state().shown.is_some());
+    let page = page(&h);
+    let ctx = h.ctx.clone();
+    crate::focus::enter(h.state_mut(), &page, "chart", true);
+    ctx.request_repaint();
+    wait(&mut h, "the table's rows", |h| !rows(h).is_empty());
+    h
+}
+
+/// G46: the legend in columns, one a series; a value selects its row's point of its series, and a click on
+/// the button again gives a row for each point.
+#[test]
+fn a_legend_is_laid_out_in_columns_when_asked() {
+    let mut h = legend_table();
+    assert_eq!(rows(&h).len(), 4, "a row for each point");
+    h.get_by_label("One column per series").click();
+    steps(&mut h, 4);
+    let said: Vec<String> = rows(&h).into_iter().map(|r| r.0).collect();
+    assert_eq!(
+        said.len(),
+        3,
+        "a row for each category: {said:?} ({})",
+        h.state().status
+    );
+    let row_a = said.iter().find(|r| r.starts_with("Kind: A")).unwrap();
+    assert!(
+        row_a.contains("one: 1.00") && row_a.contains("two: 2.00"),
+        "{row_a}"
+    );
+    // the value of B under "two", as the renderer drew it
+    let at = {
+        let pl = h.state().placed.unwrap();
+        let img = h.state().shown.as_ref().unwrap().1.as_ref().unwrap();
+        let hit = img
+            .hits
+            .iter()
+            .find(|x| x.visual == TABLE_VISUAL && x.cell.as_ref().is_some_and(|c| c.text == "3.00"))
+            .expect("the value is drawn");
+        let (x, y, w, hh) = hit.shape.bounds();
+        pl.rect.min + egui::vec2(x + w / 2.0, y + hh / 2.0) * pl.zoom
+    };
+    click(&mut h, at);
+    steps(&mut h, 4);
+    assert_eq!(points(&h), [json!([{"c": 0, "v": "B"}, {"c": 1, "v": "two"}])]);
+    // a series' header sorts by the whole of the measure
+    head(&h, "two").click();
+    steps(&mut h, 4);
+    assert_eq!(sort(&h), [("Sum(Items[Qty])".to_string(), true)]);
+    h.get_by_label("One column per series").click();
+    steps(&mut h, 4);
+    assert_eq!(rows(&h).len(), 4);
+}
+
+/// G46: a right click on a row, or Shift+F10, opens the menu of the row's point.
+#[test]
+fn a_row_has_the_menu_of_its_point() {
+    let mut h = as_table(6);
+    let r = h.get_by_role_and_label(Role::Row, &words(2)).rect();
+    let at = egui::pos2(r.min.x + 20.0, r.center().y);
+    h.hover_at(at);
+    h.step();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+    }
+    steps(&mut h, 4);
+    assert_eq!(h.state().cmd.point, Some(point(2)));
+    // the items of a data point, and those of a table's cell
+    h.get_by_label("Exclude");
+    h.get_by_label("Copy value").click();
+    steps(&mut h, 3);
+    assert_eq!(h.state().status, "Copied");
+    // from the keyboard, on another row
+    h.get_by_role_and_label(Role::Row, &words(2)).focus();
+    steps(&mut h, 2);
+    h.key_press(Key::ArrowDown);
+    wait(&mut h, "the row after", |h| rows_on(h) == Some(words(3)));
+    h.key_press_modifiers(Modifiers::SHIFT, Key::F10);
+    steps(&mut h, 4);
+    assert_eq!(h.state().cmd.point, Some(point(3)));
+    h.get_by_label("Exclude");
+}
+
+/// G46: in focus mode the visual's points are reached from the keyboard; Escape leaves them, then the mode.
+#[test]
+fn the_points_of_a_visual_in_focus_mode_are_reached_from_the_keyboard() {
+    let mut h = app(6);
+    let page = page(&h);
+    crate::focus::enter(h.state_mut(), &page, "chart", false);
+    steps(&mut h, 4);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::ArrowRight);
+    steps(&mut h, 2);
+    h.key_press(Key::ArrowRight);
+    steps(&mut h, 2);
+    let ctx = h.ctx.clone();
+    assert_eq!(crate::point_keys::focus(&ctx), Some(("chart".to_string(), 1)));
+    h.key_press(Key::Enter);
+    steps(&mut h, 4);
+    assert_eq!(points(&h).len(), 1);
+    h.key_press(Key::Escape);
+    steps(&mut h, 4);
+    assert!(points(&h).is_empty() && crate::focus::current(h.state()).is_some());
+    h.key_press(Key::Escape);
+    steps(&mut h, 4);
+    assert!(crate::focus::current(h.state()).is_none());
+}

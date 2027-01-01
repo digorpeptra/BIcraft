@@ -228,6 +228,9 @@ impl HuffmanCode {
         most: usize,
         out: &mut [u8; FEW + 1],
     ) -> Option<(usize, u64)> {
+        if end < start {
+            return None;
+        }
         let pairs = self.pairs.first_chunk::<{ 1 << PEEK }>()?;
         let (mut pos, mut n) = (start, 0usize);
         while n < most && pos < end {

@@ -1,6 +1,6 @@
 //! L0: compiles a custom visual's TypeScript to JavaScript and bundles its modules into one
 //! script, with the swc crates from crates.io (Apache-2.0) and no Node (ROADMAP M11.30,
-//! docs/formats/pbiviz.md "Building a visual").
+//! docs/formats/pbiviz.md "Visual projects").
 //!
 //! The sources come in memory, as a map of project-relative paths (`src/visual.ts`) to text, so
 //! the bundler never touches the file system: a relative import resolves only to another entry
@@ -240,7 +240,9 @@ fn bundle_inner(files: &BTreeMap<String, String>, entry: &str, options: &Options
     let cm: Lrc<SourceMap> = Lrc::default();
     let mut sources = options.source_map.then(Sources::default);
     GLOBALS.set(&globals, || {
-        let compiled = compile_all(&cm, files, entry, &mut sources)?;
+        // (the modules are joined without their comments: what states a licence is put back above them)
+        let said = SingleThreadedComments::default();
+        let compiled = compile_all(&cm, files, entry, &mut sources, &said)?;
         check_cycles(&compiled, entry)?;
         let js: BTreeMap<String, String> = compiled.iter().map(|(k, c)| (k.clone(), c.js.clone())).collect();
         let loader = Loader {
@@ -287,6 +289,7 @@ fn bundle_inner(files: &BTreeMap<String, String>, entry: &str, options: &Options
             let script = parse_script(&cm, BUNDLE, &bundle.text, &comments)?;
             bundle = minify::minify(&cm, script, comments, sources.as_ref())?;
         }
+        minify::under(&mut bundle, &minify::licences(said));
         let mut pieces = Vec::with_capacity(options.externals.len().saturating_add(1));
         for (name, text) in &options.externals {
             pieces.push(external(&cm, name, text, options.minify, &mut sources)?);
@@ -420,9 +423,15 @@ fn parse_script(
 }
 
 /// Parses `text` as a module named `name`; the first error names its file and line.
-fn parse(cm: &Lrc<SourceMap>, name: &str, text: &str, syntax: Syntax) -> Result<Module, String> {
+fn parse(
+    cm: &Lrc<SourceMap>,
+    name: &str,
+    text: &str,
+    syntax: Syntax,
+    comments: Option<&dyn Comments>,
+) -> Result<Module, String> {
     let fm = cm.new_source_file(Lrc::new(FileName::Custom(name.to_string())), text.to_string());
-    let mut parser = Parser::new(syntax, StringInput::from(&*fm), None);
+    let mut parser = Parser::new(syntax, StringInput::from(&*fm), comments);
     let module = parser
         .parse_module()
         .map_err(|e| at(cm, e.span(), &e.kind().msg()))?;
@@ -439,6 +448,7 @@ fn compile_all(
     files: &BTreeMap<String, String>,
     entry: &str,
     sources: &mut Option<Sources>,
+    comments: &SingleThreadedComments,
 ) -> Result<BTreeMap<String, Compiled>, String> {
     let mut out: BTreeMap<String, Compiled> = BTreeMap::new();
     let mut todo = vec![entry.to_string()];
@@ -458,7 +468,7 @@ fn compile_all(
         if let Some(s) = sources {
             s.add(&name, text);
         }
-        let mut module = parse(cm, &name, text, syntax)?;
+        let mut module = parse(cm, &name, text, syntax, Some(comments))?;
         if ts {
             // types, interfaces and type-only imports go
             let unresolved = Mark::new();
@@ -763,8 +773,8 @@ impl Load for Loader<'_> {
             .get(name)
             .ok_or_else(|| anyhow::Error::msg(format!("{name}: no such source file")))?;
         let js_name = compiled_name(name);
-        let module =
-            parse(&self.cm, &js_name, text, Syntax::Es(EsSyntax::default())).map_err(anyhow::Error::msg)?;
+        let module = parse(&self.cm, &js_name, text, Syntax::Es(EsSyntax::default()), None)
+            .map_err(anyhow::Error::msg)?;
         let fm = self
             .cm
             .new_source_file(Lrc::new(FileName::Custom(js_name)), text.clone());

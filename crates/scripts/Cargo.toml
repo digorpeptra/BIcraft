@@ -9,6 +9,10 @@ repository.workspace = true
 rust-version.workspace = true
 exclude.workspace = true
 
+[lib]
+# no example in its doc comments: no rustdoc run (`cargo xtask ci`, xtask/src/doctest_crates.rs)
+doctest = false
+
 [dependencies]
 bicraft-env.workspace = true
 bicraft-data.workspace = true
@@ -19,6 +23,11 @@ bicraft-locale.workspace = true
 # a safe call to end a script's process group (process.rs), already in the tree. Apache-2.0 WITH
 # LLVM-exception OR Apache-2.0 OR MIT.
 rustix = { version = "1.1", default-features = false, features = ["process", "std"] }
+
+[target.'cfg(windows)'.dependencies]
+# a job object, which holds every program a script starts and ends them with it (process.rs): a safe API over the
+# `windows` crate, already in the tree. MIT OR Apache-2.0.
+win32job = "2.1"
 
 [dev-dependencies]
 # the fuzz smoke test reads BICRAFT_FUZZ_* (tests/fuzz_smoke.rs)

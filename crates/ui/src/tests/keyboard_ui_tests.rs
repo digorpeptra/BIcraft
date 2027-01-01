@@ -490,7 +490,7 @@ fn alt_shows_key_tips_that_select_a_tab_and_press_its_buttons() {
             .find(|(t, _)| *t == RTab::Model)
             .map(|(_, c)| c)
             .unwrap();
-        let model_tab = rect_of(&h, Role::Button, RTab::Model.caption(l));
+        let model_tab = rect_of(&h, Role::Tab, RTab::Model.caption(l));
         assert_eq!(tip_over(&h, model_tab).as_deref(), Some(model_code.as_str()));
         let drawn: Vec<String> = h
             .state()
@@ -1133,4 +1133,38 @@ fn a_folded_groups_letter_opens_it_on_its_buttons_letters() {
     assert_eq!(tip_over(&h, whole), Some(code("role.set_permission")));
     type_code(&mut h, &code("Security"));
     assert_eq!(h.state().keyboard.tips.level, Level::Buttons(RTab::Model));
+}
+
+/// G84: a page, a view and a ribbon tab are tabs, one of each strip selected; none is a button
+/// pressed or not.
+#[test]
+fn a_tab_is_told_as_a_tab_that_is_selected_or_not() {
+    let h = app("en-US", Tab::Report, RTab::Home);
+    for (label, on) in [
+        ("Home", true),
+        ("Insert", false),
+        ("Report view", true),
+        ("Model view", false),
+        ("Build visual", true),
+        ("Format visual", false),
+    ] {
+        let n = h.get_by_role_and_label(Role::Tab, label);
+        let n = n.accesskit_node();
+        assert_eq!((n.is_selected(), n.toggled()), (Some(on), None), "{label}");
+    }
+}
+
+/// G84: Ctrl+F6 enters the formula bar on its text, and leaves it.
+#[test]
+fn ctrl_f6_enters_the_formula_bar_on_its_text() {
+    let mut h = app("en-US", Tab::Report, RTab::Home);
+    crate::formula::new_measure(h.state_mut(), None);
+    steps(&mut h, 6);
+    let text = crate::formula::editor_id();
+    h.ctx.memory_mut(|m| m.surrender_focus(text));
+    steps(&mut h, 3);
+    f6_to(&mut h, Section::Formula);
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(text));
+    ctrl_f6(&mut h, false);
+    assert_ne!(section_of_focus(&h), Some(Section::Formula));
 }

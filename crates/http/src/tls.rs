@@ -612,14 +612,7 @@ pub(crate) fn close_notify(tls: &mut ServerConnection, mut tcp: &TcpStream) -> i
 /// Whether the client closed, checked within `wait`: the socket's end, or bytes waiting that are
 /// its `close_notify` or not TLS. Waiting application data stays buffered for the next read.
 pub(crate) fn peer_closed(session: &Session, tcp: &TcpStream, wait: Duration) -> bool {
-    if tcp
-        .set_read_timeout(Some(wait.max(Duration::from_millis(1))))
-        .is_err()
-    {
-        return true;
-    }
-    let mut probe = [0u8; 1];
-    match tcp.peek(&mut probe) {
+    match super::peek_within(tcp, wait) {
         Ok(0) => return true,
         Ok(_) => {}
         Err(e) => {

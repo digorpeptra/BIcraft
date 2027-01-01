@@ -1,4 +1,4 @@
-//! A report opened shows what it last showed while its data loads (docs/dev/desktop.md, "The last state of a
+//! A report opened shows what it last showed while its data loads (docs/dev/interface.md, "The last state of a
 //! report"): the status bar says that the page is being updated, then that it is up to date, and a visual that has
 //! nothing to show yet says that it loads. The engine marks what an earlier session kept
 //! (`data.kept`, `bound_kept`, `crates/engine/src/preview_last.rs`).

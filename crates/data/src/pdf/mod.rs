@@ -7,6 +7,7 @@
 //! Role: parse pdf
 
 mod builtin;
+mod cjk;
 mod crypt;
 mod doc;
 mod encoding;
@@ -15,10 +16,12 @@ mod font;
 mod layout;
 mod metrics;
 mod object;
+mod reading;
 mod ruled;
 mod symbol;
 mod tables;
 mod text;
+mod truetype;
 mod turn;
 
 #[cfg(test)]

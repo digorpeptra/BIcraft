@@ -18,7 +18,7 @@ use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::json;
 
 use crate::b64;
-use crate::signin::{code_challenge, encode, pairs};
+use crate::signin::{code_challenge, pairs};
 
 /// The client id the provider accepts.
 pub const CLIENT_ID: &str = "11111111-2222-3333-4444-555555555555";
@@ -260,7 +260,11 @@ fn serve(
             lock(state)
                 .codes
                 .insert(code.clone(), (redirect.clone(), challenge, scope));
-            let location = format!("{redirect}?code={}&state={}", encode(&code), encode(&state_param));
+            let location = format!(
+                "{redirect}?code={}&state={}",
+                bicraft_env::encode::url_part(&code),
+                bicraft_env::encode::url_part(&state_param)
+            );
             respond(&mut s, 302, &format!("Location: {location}\r\n"), "")
         }
         ("POST", "devicecode") => {

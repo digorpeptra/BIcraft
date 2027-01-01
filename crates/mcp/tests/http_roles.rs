@@ -333,7 +333,7 @@ fn readers_see_and_run_only_read_only_commands() {
     files.sort();
     assert_eq!(files, ["model.bim"]);
 
-    // a reader's file.open is private (docs/dev/auth.md, "Roles"): while the editor holds unsaved
+    // a reader's file.open is private (docs/dev/auth.md, "What readers read"): while the editor holds unsaved
     // changes it is allowed, the reader reads the saved file, and the editor's draft survives
     ok(a, ed, "open_file", json!({"path": "model.bim"}));
     ok(

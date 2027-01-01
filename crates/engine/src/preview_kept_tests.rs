@@ -379,6 +379,25 @@ fn a_damaged_table_of_many_rows_is_refused_or_whole() {
     assert!(made > 0);
 }
 
+/// What a table adds up to is kept with its rows: the next session is told it, and counts nothing again.
+#[test]
+fn what_is_known_of_a_kept_table_is_kept_with_it() {
+    let f = Fixture::new(CSV);
+    f.kept();
+    let mut s = Session::new();
+    s.set_kept_folder(f.home());
+    let p = json!({"path": f.dir.join("project/Shop.pbip"), "data_root": f.dir.join("data")});
+    run(&mut s, "file.open", p);
+    run(&mut s, "dax.evaluate", json!({"query": "EVALUATE A"}));
+    let st = s.preview.lock();
+    let (_, table) = &st.literal["a"];
+    let id = table.as_ref().unwrap().columns["id"].derived.facts();
+    let known = |agg| id.get(agg).map(|v| format!("{v:?}"));
+    use crate::preview::{Agg, general::V};
+    assert_eq!(known(Agg::Sum), Some(format!("{:?}", V::Num(10.0))));
+    assert_eq!(known(Agg::Median), Some(format!("{:?}", V::Num(2.5))));
+}
+
 #[test]
 fn nothing_is_written_in_the_project_nor_kept_by_a_server() {
     let f = Fixture::new(CSV);

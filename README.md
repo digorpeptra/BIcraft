@@ -85,6 +85,11 @@ VS Code, Cursor and Codex. For any other client:
   <img src="docs/images/dashboard-ridgeline.png" alt="The example dashboard drawn by bicraft-cli render: KPI cards with sparklines, a margin-rate gauge, monthly revenue against last year, revenue against target by category, gross margin columns, a slope chart by region and a category matrix" width="100%">
 </p>
 
+<p align="center">
+  <a href="docs/visuals.md"><img src="docs/images/visuals/BIcraft-visuals.png" alt="Seven of BIcraft's visuals together: a football season as lines, an island's power as a ring, a city's bicycles as a calendar, flows over a world map, waiting times as curves and points, a histogram and a gauge" width="900"></a>
+  <br><sub><b>BIcraft's own visuals</b>, which also work in Power BI. <a href="docs/visuals.md">See them all and download them</a>, or take ideas from <a href="docs/inspiration.md">161 variants</a>.</sub>
+</p>
+
 ## What it does
 
 - **Reports**: pages, visuals, themes, filters, conditional formatting, bookmarks, drillthrough,
@@ -110,9 +115,19 @@ report opens, filters and reloads beside three other open source engines, and wh
 
 ## Templates
 
-Fourteen finished reports with synthetic data, in English and French: File › Home in the app, or
+Nineteen finished reports with synthetic data, in English and French: File › Home in the app, or
 `template.new`. Every page is in the [gallery](docs/templates.md#gallery). And a report to take ideas from, [Inspiration](docs/inspiration.md): every
 visual in its variants, by the question it answers, to copy into your own.
+
+<table>
+  <tr>
+    <td width="20%" align="center"><a href="docs/templates.md#coffee"><img src="crates/templates/templates/coffee/thumb.png" alt="From the farm to the cup: Coffee from eight countries: where it comes from, what is lost on the way and what it tastes of." width="100%"></a><br><sub><a href="docs/templates.md#coffee">From the farm to the cup</a></sub></td>
+    <td width="20%" align="center"><a href="docs/templates.md#city-air"><img src="crates/templates/templates/city-air/thumb.png" alt="City air: A year of a city’s air: the good days, the bad ones, and what the wind and the cold do to it." width="100%"></a><br><sub><a href="docs/templates.md#city-air">City air</a></sub></td>
+    <td width="20%" align="center"><a href="docs/templates.md#marathon"><img src="crates/templates/templates/marathon/thumb.png" alt="Marathon: Forty thousand runners in one morning: the finish minute by minute, the wall and the districts." width="100%"></a><br><sub><a href="docs/templates.md#marathon">Marathon</a></sub></td>
+    <td width="20%" align="center"><a href="docs/templates.md#museum"><img src="crates/templates/templates/museum/thumb.png" alt="A museum’s season: Four exhibitions of a museum: who came, for which one, who came back, and the people behind." width="100%"></a><br><sub><a href="docs/templates.md#museum">A museum’s season</a></sub></td>
+    <td width="20%" align="center"><a href="docs/templates.md#annual-letter"><img src="crates/templates/templates/annual-letter/thumb.png" alt="Letter to shareholders: The year of a company told to those who own it: the result step by step, the regions, the dividend." width="100%"></a><br><sub><a href="docs/templates.md#annual-letter">Letter to shareholders</a></sub></td>
+  </tr>
+</table>
 
 <table>
   <tr>
@@ -143,10 +158,10 @@ visual in its variants, by the question it answers, to copy into your own.
 
 BIcraft is pre-1.0. The main limits today:
 
-- Ten databases were met on real servers (PostgreSQL, MySQL, MariaDB, SQL Server, ClickHouse, Trino, Db2, Spark, Hive and Impala), Databricks and Snowflake on one account each. The other connectors were tested
-  against test servers of our own only.
+- Ten databases were tried on real servers (PostgreSQL, MySQL, MariaDB, SQL Server, ClickHouse, Trino, Db2, Spark, Hive and Impala), as were OpenSearch, FHIR and HDFS; Databricks and Snowflake on one account each.
+  The other databases and online services were tried against test servers of our own only.
 - The server and Kubernetes parts are a preview.
-- Files are checked in Power BI Desktop, not in the Power BI service.
+- Files are checked in Power BI Desktop, not in the Power BI service. BIcraft's own visuals were opened there too; a dark page can be lighter there.
 - On macOS, the app's window has not been checked by hand yet.
 
 [What is not finished or not tested](docs/limits.md) says more, and [ROADMAP.md](ROADMAP.md) what comes next.

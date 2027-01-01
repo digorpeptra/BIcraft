@@ -101,7 +101,7 @@ usage: cargo xtask open-bench <step>   (Linux; oracles/open-bench/RESULTS.md)
                                   forms added since (METHOD.md, rules 41 to 46), or both, the default;
                                   the older ones open each file cold for one question, not three.
                                   composed: twenty questions a model put together from pieces (COMPOSED.md), no form
-                                  known beforehand, over a drawn set or, with a --seed, `scenes`; no file is made or opened for them
+                                  known beforehand, over a drawn set or, with a --seed, a real one; no file is made or opened for them
                                   On 4 cores expect some 40 minutes for a seed at 10 M rows and the
                                   older questions, 100 for the added ones, 130 for both, its files made
                                   (6 minutes of them), 5 for `scenes`; at 100,000 rows 4 for the older
@@ -150,7 +150,7 @@ const QUERIES: &[(&str, &str)] = &[
 /// The queries BIcraft answers without reading a row once the columns are decoded, from what it
 /// keeps with each column (its segments' statistics, the size of its dictionary):
 /// `dax.clear_cache` keeps both, so these times are no scan's and are compared with none
-/// (docs/dev/storage-engine.md).
+/// (docs/dev/engine.md, "What the key of a result says").
 const PRECOMPUTED: &[&str] = &["Q01", "Q06"];
 /// The queries of the `start` part.
 const START: &[&str] = &["Q03", "Q05", "Q06", "Q10", "Q15", "Q17"];

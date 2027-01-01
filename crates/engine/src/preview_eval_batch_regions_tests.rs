@@ -35,6 +35,10 @@ fn groups_past_the_memory_are_taken_by_ranges() {
         format!(
             "EVALUATE ROW(\"n\", SUMX({of}, [q] * 2), \"m\", MAXX({of}, [CA]), \"a\", AVERAGEX({of}, [q]))"
         ),
+        // (the first rows of a table are not those of its parts together)
+        format!(
+            "EVALUATE ROW(\"n\", COUNTROWS(TOPN(20, {of}, [CA], DESC)), \"s\", SUMX(TOPN(20, {of}, [CA], DESC), [q]))"
+        ),
         format!("EVALUATE FILTER({of}, [q] > 19) ORDER BY Ventes[ClientKey], Ventes[ProduitKey]"),
         format!(
             "EVALUATE TOPN(20, {of}, [CA], DESC) ORDER BY [CA] DESC, Ventes[ClientKey], Ventes[ProduitKey]"

@@ -111,6 +111,10 @@ pub trait TokenStore: Send + Sync {
     }
     /// Whether there was a record.
     fn delete(&self, name: &str) -> Result<bool, String>;
+    /// How many records it holds; `None`: it does not say.
+    fn count(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// Records in memory only (tests, or nothing remembered).
@@ -161,6 +165,10 @@ impl TokenStore for MemoryStore {
 
     fn delete(&self, name: &str) -> Result<bool, String> {
         Ok(self.map().remove(name).is_some())
+    }
+
+    fn count(&self) -> Option<usize> {
+        Some(self.len())
     }
 }
 
@@ -396,6 +404,15 @@ pub mod files {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
                 Err(e) => Err(format!("cannot forget the sign-in in {} ({e})", self.describe())),
             }
+        }
+
+        fn count(&self) -> Option<usize> {
+            let files = std::fs::read_dir(self.dir.as_ref()?)
+                .into_iter()
+                .flatten()
+                .flatten();
+            let records = files.filter(|f| f.path().extension().is_some_and(|x| x == "json"));
+            Some(records.count())
         }
     }
 }

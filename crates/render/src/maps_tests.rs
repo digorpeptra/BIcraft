@@ -99,18 +99,18 @@ fn place_names_nobody_knows_show_a_placeholder() {
     let v = json!({"name": "m", "type": "map", "x": 0, "y": 0, "width": 640, "height": 360,
         "fields": place_fields(),
         "data": ok(json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"}]),
-                   json!([["North depot"], ["Hillside"]]))});
+                   json!([["North depot"], ["South depot"]]))});
     let img = render(&snap(json!([v.clone()]), ""));
     assert_eq!(img.visuals[0].status, "placeholder");
     let note = img.visuals[0].note.clone().unwrap_or_default();
     assert!(
-        note.contains("2 location(s) not found") && note.contains("North depot, Hillside"),
+        note.contains("2 location(s) not found") && note.contains("North depot, South depot"),
         "{note}"
     );
     assert!(
         texts(&img)
             .iter()
-            .any(|t| t.contains("Offline, only countries, regions and major cities are placed")),
+            .any(|t| t.contains("Offline, only countries, regions, towns and postal codes are placed")),
         "{:?}",
         texts(&img)
     );
@@ -118,7 +118,7 @@ fn place_names_nobody_knows_show_a_placeholder() {
     assert!(
         texts(&fr)
             .iter()
-            .any(|t| t.contains("seuls les pays, les régions et les grandes villes")),
+            .any(|t| t.contains("seuls les pays, les régions, les villes et les")),
         "{:?}",
         texts(&fr)
     );
@@ -365,7 +365,7 @@ fn city_names_are_placed_offline() {
         "fields": place_fields(),
         "data": ok(json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
                           {"name": "Total", "role": "Size", "kind": "measure"}]),
-                   json!([["Paris", 50], ["Lyon", 10], ["Marseille, France", 20], ["Hillside", 5]]))});
+                   json!([["Paris", 50], ["Lyon", 10], ["Marseille, France", 20], ["South depot", 5]]))});
     let img = render(&snap(json!([v]), ""));
     let m = &img.visuals[0];
     assert_eq!(m.status, "drawn");
@@ -380,7 +380,7 @@ fn city_names_are_placed_offline() {
         circle_of(&img, "Marseille, France").unwrap(),
     );
     assert!(p.1 < l.1 && l.1 < s.1, "north is up: {p:?} {l:?} {s:?}");
-    assert!(circle_of(&img, "Hillside").is_none());
+    assert!(circle_of(&img, "South depot").is_none());
 }
 
 fn countries_visual(ty: &str, rows: Value) -> Value {
@@ -395,7 +395,7 @@ fn country_names_and_iso_codes_are_placed_offline() {
     let img = raw_render(&snap(
         json!([countries_visual(
             "map",
-            json!([["France", 50], ["DEU", 30], ["it", 20], ["Atlantis", 5]])
+            json!([["France", 50], ["DEU", 30], ["it", 20], ["Lemuria", 5]])
         )]),
         "",
     ));
@@ -409,7 +409,7 @@ fn country_names_and_iso_codes_are_placed_offline() {
     let (fx, fy) = circle_of(&img, "France").unwrap();
     let (gx, gy) = circle_of(&img, "DEU").unwrap();
     let (ix, iy) = circle_of(&img, "it").unwrap();
-    assert!(circle_of(&img, "Atlantis").is_none());
+    assert!(circle_of(&img, "Lemuria").is_none());
     assert!(gx > fx && gy < fy, "Germany is north-east of France");
     assert!(iy > gy && ix > fx, "Italy is south-east of Germany");
     // French names too
@@ -615,11 +615,7 @@ fn the_data_category_and_the_columns_beside_settle_a_homonym() {
     // a hierarchy's upper levels, a legend of countries
     for beside in ["Category", "Series"] {
         let cols = [("Country", beside, "Country"), ("City", "Category", "City")];
-        let rows = json!([
-            ["Spain", "Córdoba"],
-            ["Argentina", "Córdoba"],
-            ["United States", "Paris"]
-        ]);
+        let rows = json!([["Spain", "Córdoba"], ["Argentina", "Córdoba"], ["Japan", "Paris"]]);
         let img = placed("map", "fr", &cols, rows);
         let spots: Vec<f32> = img
             .hits
@@ -627,11 +623,7 @@ fn the_data_category_and_the_columns_beside_settle_a_homonym() {
             .filter(|h| matches!(h.shape, hits::HitShape::Circle { .. }))
             .map(|h| h.shape.bounds().0)
             .collect();
-        assert_eq!(
-            spots.len(),
-            2,
-            "{beside}: the Paris of the United States is not known"
-        );
+        assert_eq!(spots.len(), 2, "{beside}: no Paris is known in Japan");
         assert!((spots[0] - spots[1]).abs() > 50.0, "{beside}: {spots:?}");
         assert_eq!(
             doubts(&img),
@@ -680,12 +672,20 @@ fn the_places_not_found_are_counted_and_listed() {
         note.contains("14 location(s) not found") && note.contains("Depot 0, Depot 1"),
         "{note}"
     );
-    // postal codes are never matched with a name or a code
+    // postal codes are never matched with a name or a code, and an address is not placed
     let img = placed(
         "map",
         "",
         &[("Code", "Category", "PostalCode")],
-        json!([["75001"], ["CA"]]),
+        json!([["Lyon"], ["CA"]]),
+    );
+    assert_eq!(img.visuals[0].status, "placeholder");
+    assert!(doubts(&img).iter().all(|(_, why)| why == "not found"));
+    let img = placed(
+        "map",
+        "",
+        &[("At", "Category", "Address")],
+        json!([["1 rue de la Paix"], ["75001"]]),
     );
     assert_eq!(img.visuals[0].status, "placeholder");
     assert!(
@@ -804,13 +804,7 @@ fn a_filled_map_fills_the_continents_its_locations_name() {
         "filledMap",
         "",
         &[("Place", "Category", "")],
-        json!([
-            ["Afrique"],
-            ["South America"],
-            ["Nairobi"],
-            ["Lima"],
-            ["Atlantis"]
-        ]),
+        json!([["Afrique"], ["South America"], ["Nairobi"], ["Lima"], ["Lemuria"]]),
     );
     let of = |name: &str| *areas(&img).iter().find(|h| h.tip[0].1 == name).unwrap();
     let (africa, america) = (of("Afrique"), of("South America"));
@@ -838,10 +832,71 @@ fn a_filled_map_fills_the_continents_its_locations_name() {
     assert_eq!(color(guiana), color(brazil));
     assert_eq!(color(chad), color(brazil), "one colour without a legend");
     assert_ne!(color(france), color(brazil));
-    assert_eq!(doubts(&img), [("Atlantis".to_string(), "not found".to_string())]);
+    assert_eq!(doubts(&img), [("Lemuria".to_string(), "not found".to_string())]);
 }
 
 fn merc_of(city: &str) -> (f64, f64) {
     let c = &crate::towns::towns().cities[crate::towns::cities_named(city)[0]];
     (c.lon, c.lat)
+}
+
+/// G1227: a map's notes and a shape map's message are in the snapshot's language.
+#[test]
+fn a_maps_notes_speak_the_languages_of_the_snapshot() {
+    let cols = [("City", "Category", "City")];
+    let english = [
+        "place not found",
+        "places not found",
+        "not found",
+        "Made with",
+        "Offline, only",
+        "Shape map",
+        "Choose",
+    ];
+    for lang in ["fr", "de", "es", "it", "nl", "pt", "ja", "zh"] {
+        let mut said = Vec::new();
+        for rows in [json!([["Paris"], ["Lemuria"]]), json!([["Lemuria"], ["Utopia"]])] {
+            let img = placed("map", lang, &cols, rows);
+            said.extend(doubts(&img).into_iter().map(|d| d.1));
+            said.extend(img.texts.iter().map(|t| t.text.clone()));
+        }
+        let shapes = shape_visual(json!({"source": "builtin"}), json!({}));
+        let img = render(&snap(json!([shapes]), lang));
+        said.extend(img.texts.iter().map(|t| t.text.clone()));
+        assert!(said.len() > 6, "{lang}: {said:?}");
+        for e in english {
+            assert!(!said.iter().any(|t| t.contains(e)), "{lang}: {e} in {said:?}");
+        }
+    }
+}
+
+/// What GeoNames adds to Natural Earth: small towns, postal codes, its name on the map.
+#[test]
+fn small_towns_and_postal_codes_are_placed_and_their_source_is_named() {
+    let credit = |img: &PageImage| {
+        texts(img)
+            .iter()
+            .any(|t| t == "Made with Natural Earth, GeoNames")
+    };
+    let of = |category: &str, rows: Value| placed("map", "", &[("Place", "Category", category)], rows);
+    let img = of("", json!([["Vannes"], ["Lyon"], ["Gap"]]));
+    let (v, l, g) = ["Vannes", "Lyon", "Gap"]
+        .map(|n| circle_of(&img, n).unwrap())
+        .into();
+    assert!(v.0 < l.0 && l.0 < g.0, "west to east: {v:?} {l:?} {g:?}");
+    assert!(doubts(&img).is_empty() && credit(&img));
+    assert!(!credit(&of("", json!([["Paris"], ["Madrid"]]))));
+    // a town of elsewhere beside them is placed, and said to be checked
+    let img = of("", json!([["Vannes"], ["Lyon"], ["Nice"], ["Hillside"]]));
+    assert_eq!(doubts(&img).len(), 1, "{:?}", doubts(&img));
+    assert_eq!(doubts(&img)[0].0, "Hillside");
+    let codes = json!([["56000"], ["69001"], ["05000"]]);
+    for category in ["PostalCode", ""] {
+        let img = of(category, codes.clone());
+        let (v2, l2, g2) = ["56000", "69001", "05000"]
+            .map(|n| circle_of(&img, n).unwrap())
+            .into();
+        assert!(v2.0 < l2.0 && l2.0 < g2.0, "{category}: {v2:?} {l2:?} {g2:?}");
+        assert!(credit(&img));
+    }
 }

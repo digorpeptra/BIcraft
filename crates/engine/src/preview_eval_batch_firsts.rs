@@ -1,5 +1,6 @@
-//! The first cells of a grouping by several columns in the plan by blocks (`docs/dev/batch-evaluation.md`, "Pages and
-//! lists"): `TOPN` over `SUMMARIZECOLUMNS` by what the rows of a table count or add up to. The rows are added up as their
+//! The first cells of a grouping by several columns in the plan by blocks (`docs/dev/engine.md`, "First rows and
+//! pages"): `TOPN` over `SUMMARIZECOLUMNS` by what the rows of a table count or add up to. The rows are added up as
+//! their
 //! groups are told apart ([`scan::firsts`]) and the few that may be shown are the only ones made: no list of every group, no
 //! number for each row, no second scan.
 //!
@@ -14,7 +15,7 @@ use super::super::super::trace::Kind;
 use super::super::cols::BlankAt;
 use super::super::plan::Cells;
 use super::pages::named;
-use super::plain::Sieve;
+use super::plain::{Leading, Led, Sieve};
 use super::*;
 use crate::preview::seam;
 use bicraft_env::seams::Seam;
@@ -27,13 +28,17 @@ const LEAST: Seam = seam("batch::firsts::LEAST", 1 << 12, 8);
 const PLACES: Seam = seam("batch::firsts::PLACES", 1 << 19, 1);
 const ROWS_PER_GROUP: Seam = seam("batch::firsts::ROWS_PER_GROUP", 4, 1 << 20);
 
-/// Texts whose order is made to tell apart groups that tie.
+/// Texts whose order is made to tell apart groups that tie, whether many do or not.
 const FEW_TEXTS: Seam = seam("batch::firsts::FEW_TEXTS", 1 << 12, 4);
 
 #[cfg(test)]
 thread_local! {
     /// Lists of first groups made so on this thread.
     pub(in crate::preview::general::batch) static MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Values of a dimension counted among the rows that lead to them.
+    pub(in crate::preview::general::batch) static MET: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The groups met by the last reading of every group, and those it kept.
+    pub(super) static KEPT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// The columns of a grouping, each with the codes the rows give it by their key.
@@ -276,21 +281,20 @@ impl Run<'_, '_, '_> {
             };
             read.push(numbers);
         }
-        // (what ties by the value is told apart by the next key where its order costs less than the ties: not by many texts)
+        // (what ties by the value is told apart by the next key: by many texts, only where many groups do tie)
         let mut then = None;
         if let Some((k, desc)) = keys.get(1).copied()
             && let Some(of) = c.groups.get(k)
         {
             let (d, lang) = (self.dict(*of)?, self.known.lang);
-            if !d.of_texts() || d.len() <= FEW_TEXTS.get() {
-                then = Some((k, move || {
-                    let mut by = places(d.all(), d.len(), lang, BlankAt::First);
-                    if desc {
-                        by.iter_mut().for_each(|p| *p = !*p);
-                    }
-                    by
-                }));
-            }
+            let dear = d.of_texts() && d.len() > FEW_TEXTS.get();
+            then = Some((k, dear, move || {
+                let mut by = places(d.all(), d.len(), lang, BlankAt::First);
+                if desc {
+                    by.iter_mut().for_each(|p| *p = !*p);
+                }
+                by
+            }));
         }
         let bytes = scan::firsts_bytes(n);
         let refused = self.eng.mem.refused;
@@ -420,13 +424,14 @@ impl Run<'_, '_, '_> {
 
     /// Every group of the columns `groups` that the rows of the facts `behind` make under `base`, in the order of their first rows:
     /// the codes of each, a column after the other, and the aggregations that the values `xs` are made of. All is read once, as
-    /// the groups are told apart; those that `sieve` leaves out by their values are not. `None`: the values read something else, or a scan has a place for each group.
+    /// the groups are told apart; those that `sieve` leaves out by their values are not, nor those that are surely not among the first
+    /// ones `led`. `None`: the values read something else, or a scan has a place for each group.
     pub(super) fn every_group(
         &mut self,
         xs: &[X],
         groups: &[ColId],
         base: &FCtx,
-        (behind, sieve): (Option<&[TabId]>, Option<Sieve>),
+        (behind, sieve, led): (Option<&[TabId]>, Option<Sieve>, Option<Led>),
     ) -> Out<Option<Told>> {
         let Some((t, asked, by)) = self.told_at_once(xs, groups, base, behind)? else {
             return Ok(None);
@@ -468,7 +473,14 @@ impl Run<'_, '_, '_> {
             X::Agg(agg, c) => asked.iter().position(|a| a == &(*agg, *c)),
             _ => None,
         };
+        let lead = led
+            .filter(|_| sieve.is_none())
+            .and_then(|led| Leading::of(xs, led, &own));
         let own: Vec<usize> = xs.iter().map(|x| own(x).unwrap_or(usize::MAX)).collect();
+        let is_amount = |i: usize| {
+            let plain = from.get(i).zip(asked.get(i));
+            plain.is_none_or(|((_, of), (agg, _))| *of == Of::Units && *agg != Agg::Count)
+        };
         let made = scan::every(
             &sel,
             &parts,
@@ -481,21 +493,41 @@ impl Run<'_, '_, '_> {
                     out.truncate(start);
                     return scan::Ahead::Not;
                 }
-                let Some(sieve) = &sieve else {
+                if sieve.is_none() && lead.is_none() {
                     return scan::Ahead::Said(None);
-                };
-                // (the values as their aggregations are; an amount is judged as one)
+                }
                 let (n, width) = (groups.rows.len(), asked.len());
-                let column = |i: &usize| -> Vec<f64> {
-                    let plain = from.get(*i).zip(asked.get(*i));
-                    let amount =
-                        plain.is_none_or(|((_, of), (agg, _))| *of == Of::Units && *agg != Agg::Count);
-                    if amount {
-                        return vec![f64::NAN; n];
+                let words = |i: usize| out.get(start..).unwrap_or(&[]).iter().skip(i).step_by(width);
+                // (an amount is judged as one)
+                let number = |i: usize| -> Vec<f64> {
+                    match is_amount(i) {
+                        true => vec![f64::NAN; n],
+                        false => words(i).map(|w| f64::from_bits(*w)).collect(),
                     }
-                    let words = out.get(start..).unwrap_or(&[]).iter().skip(*i).step_by(width);
-                    words.map(|w| f64::from_bits(*w)).collect()
                 };
+                let Some(sieve) = &sieve else {
+                    let Some(lead) = &lead else {
+                        return scan::Ahead::Said(None);
+                    };
+                    let plain: Vec<Vec<f64>> = (0..width).map(number).collect();
+                    // (amounts have the order of their units)
+                    let units = |i: usize| -> Vec<f64> {
+                        let of = |w: &u64| match *w as i64 {
+                            Added::NO_WHOLE => f64::NAN,
+                            x => x as f64,
+                        };
+                        words(i).map(of).collect()
+                    };
+                    let units: Vec<Option<Vec<f64>>> =
+                        (0..width).map(|i| is_amount(i).then(|| units(i))).collect();
+                    let of: Vec<&[f64]> = plain.iter().map(Vec::as_slice).collect();
+                    let alone: Vec<&[f64]> = (units.iter().zip(&of))
+                        .map(|(units, plain)| units.as_ref().map_or(*plain, Vec::as_slice))
+                        .collect();
+                    return scan::Ahead::Said(Some(lead.keeps(&of, &alone, n)));
+                };
+                // (the values as their aggregations are)
+                let column = |i: &usize| number(*i);
                 let columns: Vec<Vec<f64>> = own.iter().map(column).collect();
                 let of: Vec<&[f64]> = columns.iter().map(Vec::as_slice).collect();
                 scan::Ahead::Said(Some(sieve.keeps(&of, n)))
@@ -521,6 +553,8 @@ impl Run<'_, '_, '_> {
         self.eng.trace_returned(made.as_ref().map_or(0, |m| m.met));
         self.eng.trace_end(made.is_some(), None);
         let Some(made) = made else { return Ok(None) };
+        #[cfg(test)]
+        KEPT.with(|k| k.set((made.met, made.kept)));
         bicraft_env::timings::mark("query: every cell added up");
         let mut sums = Vec::with_capacity(asked.len());
         for (((agg, c), (_, of)), words) in asked.iter().zip(&from).zip(made.said) {
@@ -533,6 +567,46 @@ impl Run<'_, '_, '_> {
             codes: made.codes.into_iter().map(Arc::new).collect(),
             sums,
         }))
+    }
+
+    /// [`Met`], counted among the rows, where each leads to one value of the column and every filter that reaches it reaches them: no list
+    /// of the members that the rows of each cell lead to is made. `None`: rows without a match, or a table filtered another way.
+    pub(super) fn met_by_rows(&mut self, c: &Calc, f: &Rc<Frame>) -> Out<Option<Column>> {
+        let Some(met) = &c.met else {
+            return Ok(None);
+        };
+        let base = &f.ctx.base;
+        if !f.ctx.rowed.is_empty() || !f.ctx.links.is_empty() || self.led(base, met.home, met.col)?.is_none()
+        {
+            return Ok(None);
+        }
+        let to = self.eng.col_table(met.col)?;
+        let (rows, of) = (self.eng.reach(base, met.home)?, self.eng.reach(base, to)?);
+        let led: Vec<TabId> = self
+            .eng
+            .expanded_in(base, met.home)
+            .iter()
+            .map(|(t, _)| *t)
+            .collect();
+        // the tables on the way
+        for t in led.iter().filter(|t| **t != met.home) {
+            if !self.eng.expanded_in(base, *t).iter().any(|(t, _)| *t == to) {
+                continue;
+            }
+            // (the blank that rows without a match lead to is a group of the rows, and no value of the column)
+            if rows.get(*t) != Some(&true) || self.eng.hides_blank(*t) || self.eng.has_blank_row(*t)? {
+                return Ok(None);
+            }
+        }
+        let others = of.iter().enumerate().filter(|(t, by)| **by && *t != to);
+        for (t, _) in others {
+            if t == met.home || !led.contains(&t) {
+                return Ok(None);
+            }
+        }
+        #[cfg(test)]
+        MET.with(|n| n.set(n.get().saturating_add(1)));
+        self.scalar(&met.of, f).map(Some)
     }
 
     /// How many different values together several columns of a table, or of those it leads to, have in the rows that the filters every row of `f` has
@@ -596,7 +670,7 @@ impl Run<'_, '_, '_> {
         (t, n): (TabId, usize),
         base: &FCtx,
         by: &[(ColId, Arc<Lut>)],
-        (ordered, desc, take, then): (usize, bool, usize, Option<(usize, impl Fn() -> Vec<u64>)>),
+        (ordered, desc, take, then): (usize, bool, usize, Option<(usize, bool, impl Fn() -> Vec<u64>)>),
     ) -> Out<Option<(Vec<u32>, Vec<Column>)>> {
         let p = self.eng.pred(base, t)?;
         let mut data = Vec::with_capacity(by.len());
@@ -632,7 +706,11 @@ impl Run<'_, '_, '_> {
         let ask = scan::Asked {
             brings: brings.as_ref(),
             take,
-            then: then.as_ref().map(|(c, by)| (*c, by as &dyn Fn() -> Vec<u64>)),
+            then: then.as_ref().map(|(column, dear, places)| scan::Then {
+                column: *column,
+                places,
+                dear: *dear,
+            }),
             among: &[],
         };
         let Some(made) = scan::firsts(&sel, &parts, &ask, told) else {

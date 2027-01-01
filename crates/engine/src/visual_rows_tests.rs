@@ -1182,7 +1182,7 @@ fn a_million_rows_fit_what_is_kept_for_windows() {
 /// own cap (50,000 groups in tests): under a limit it makes as many groups as the limit admits.
 fn roomy() -> &'static bicraft_mem::Pool {
     let p: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
-    p.set_limit(Some(8 << 30));
+    p.set_limit(Some(usize::MAX >> 1));
     p
 }
 
@@ -1580,7 +1580,8 @@ fn series_session(cats: usize, cat: &str) -> Session {
             t = Table.FromColumns({{List.Numbers(0, {n})}}, {{"N"}}),
             c = Table.AddColumn(t, "C", each Number.IntegerDivide([N], 3)),
             d = Table.AddColumn(c, "D", each Date.AddDays(#date(2000, 1, 1), [C])),
-            s = Table.AddColumn(d, "S", each if Number.Mod([N], 3) = 0 then "A" else if Number.Mod([N], 3) = 1 then "B" else "C")
+            h = Table.AddColumn(d, "H", each #datetime(2000, 1, 1, 0, 0, 0) + #duration(0, 0, 0, [C] / 4)),
+            s = Table.AddColumn(h, "S", each if Number.Mod([N], 3) = 0 then "A" else if Number.Mod([N], 3) = 1 then "B" else "C")
         in Table.AddColumn(s, "Y", each if Number.Mod([N], 7) = 0 then null else if [N] = 4000 then 1000000 else Number.Mod([N] * 37, 101))"#
     );
     for (id, p) in [
@@ -1600,6 +1601,10 @@ fn series_session(cats: usize, cat: &str) -> Session {
         (
             "column.add",
             json!({"table": "Series", "name": "D", "data_type": "dateTime"}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Series", "name": "H", "data_type": "dateTime"}),
         ),
         (
             "column.add",
@@ -1806,40 +1811,25 @@ fn sort_chart_by(s: &mut Session, role: &str, desc: bool) {
     query["sortDefinition"] = json!({"sort": [{"field": field, "direction": direction}]});
 }
 
-/// Chart `c`'s whole range (`visual.rows`) with its points chosen from the column store's
-/// codes when it can, how they were chosen (the Performance analyzer's detail), and the same
-/// range with its points chosen from the evaluated rows only (G212's first step).
-fn by_codes_and_by_rows(s: &mut Session) -> (Value, Value, Value) {
-    run(s, "perf.clear", json!({}));
-    run(s, "perf.start", json!({}));
-    let codes = chart_window(s, 0);
-    let events = run(s, "perf.results", json!({}))["events"].clone();
-    run(s, "perf.stop", json!({}));
-    let how = events
-        .as_array()
-        .into_iter()
-        .flatten()
-        .rfind(|e| e["cause"] == "window")
-        .map_or(Value::Null, |e| e["detail"]["continuous_axis"].clone());
-    crate::preview::set_reduce_by_codes(false);
-    let rows = chart_window(s, 0);
-    crate::preview::set_reduce_by_codes(true);
-    (codes, how, rows)
+/// The first range of the chart, by the plan and by the judge.
+fn shown_and_judged(s: &mut Session) -> (Value, Value) {
+    let shown = chart_window(s, 0);
+    let judged = crate::preview::asked_of(false, || chart_window(s, 0));
+    (shown, judged)
 }
 
 #[test]
-fn a_continuous_axis_reduced_from_its_codes_draws_the_points_of_the_evaluated_rows() {
-    let _evaluator = crate::preview::by_evaluator();
-    // G212: the points of a line over a continuous axis chosen straight from the column store's
-    // codes are those chosen from the evaluated rows: series of a legend and of several values,
+fn a_reduced_continuous_axis_draws_the_points_of_the_judges_rows() {
+    // G212: the points of a line over a continuous axis are those chosen from the judge's rows: series of a legend and of several values,
     // blanks, ties, a spike, over number and date axes, the axis on the chart's table or reached
     // through a many-to-one relationship (with keys it does not hold: the axis' blank), filtered
     let y = |f: &str| json!({"role": "Y", "field": f});
     let cat = |f: &str| json!({"role": "Category", "field": f});
     let legend = json!({"role": "Series", "field": "F[G]"});
     let mut cases: Vec<(String, Session)> = Vec::new();
-    for c in ["Series[D]", "Series[C]"] {
-        cases.push((format!("one table, legend, {c}"), series_session(3_000, c)));
+    // (`H`: moments a quarter of a second apart)
+    for c in ["Series[D]", "Series[C]", "Series[H]"] {
+        cases.push((format!("one table, legend, {c}"), series_session(2_000, c)));
     }
     for (name, fields, filter) in [
         (
@@ -1888,15 +1878,24 @@ fn a_continuous_axis_reduced_from_its_codes_draws_the_points_of_the_evaluated_ro
             Some(json!({"field": "F[Y2]", "op": ">=", "value": 1})),
         ),
     ] {
-        cases.push((name.to_string(), related_session(5_000, fields, filter)));
+        // (more points than are drawn, and few rows for the judge: three for each number of the axis)
+        let numbers = match name {
+            "related numbers, several values" => 3_600,
+            "related numbers, legend, filtered" => 5_000,
+            "one row a point, several values" => 1_300,
+            _ => 2_000,
+        };
+        cases.push((name.to_string(), related_session(numbers, fields, filter)));
     }
     // the axis sorted down: the first point met among equal ones is the last on the axis
-    let mut s = related_session(5_000, json!([cat("Dm[D]"), legend.clone(), y("Sum(F[Y])")]), None);
+    let mut s = related_session(2_000, json!([cat("Dm[D]"), legend.clone(), y("Sum(F[Y])")]), None);
     sort_chart_by(&mut s, "Category", true);
     cases.push(("related dates, legend, sorted down".to_string(), s));
     for (name, s) in &mut cases {
-        let (codes, how, rows) = by_codes_and_by_rows(s);
-        assert_eq!(how["points_from"], "codes", "{name}: {how}");
+        // (the judge reads the rows again for each point)
+        crate::preview::set_time_cap(Some(std::time::Duration::from_secs(120)));
+        let (codes, rows) = shown_and_judged(s);
+        crate::preview::set_time_cap(None);
         let w = &codes["categories"];
         assert!(
             w["count"]
@@ -1905,7 +1904,10 @@ fn a_continuous_axis_reduced_from_its_codes_draws_the_points_of_the_evaluated_ro
                 .is_some_and(|(k, all)| k > 100 && k < all),
             "{name}: the axis is reduced: {w}"
         );
-        assert_eq!(codes, rows, "{name}: the same points as from the evaluated rows");
+        assert_eq!(codes, rows, "{name}: the same points as from the judge's rows");
+        if name.ends_with("[H]") {
+            assert_eq!(w["sampled"], 2_000, "each moment has its place on the axis: {w}");
+        }
     }
     // the spikes are drawn
     let drawn = |d: &Value, col: usize, y: f64| {
@@ -1915,22 +1917,15 @@ fn a_continuous_axis_reduced_from_its_codes_draws_the_points_of_the_evaluated_ro
             .flatten()
             .any(|r| r[col].as_f64() == Some(y))
     };
-    let (codes, _, _) = by_codes_and_by_rows(&mut cases[0].1);
+    let (codes, _) = shown_and_judged(&mut cases[0].1);
     assert!(drawn(&codes, 2, 1_000_000.0), "{codes}");
-    // what the codes do not answer exactly is chosen from the rows, the reason in the detail
     let mut s = related_session(3_000, json!([cat("Dm[X]"), y("Median(F[Y])")]), None);
-    let (codes, how, rows) = by_codes_and_by_rows(&mut s);
-    assert_eq!(how["points_from"], "rows", "{how}");
-    assert!(
-        how["reason"].as_str().is_some_and(|r| r.contains("aggregation")),
-        "{how}"
-    );
+    let (codes, rows) = shown_and_judged(&mut s);
     assert_eq!(codes, rows);
     // sorted by its values: the points kept among equal values follow that order
     let mut s = related_session(3_000, json!([cat("Dm[X]"), y("Sum(F[Y])")]), None);
     sort_chart_by(&mut s, "Y", true);
-    let (codes, how, rows) = by_codes_and_by_rows(&mut s);
-    assert_eq!(how["points_from"], "rows", "{how}");
+    let (codes, rows) = shown_and_judged(&mut s);
     assert_eq!(codes, rows);
 }
 

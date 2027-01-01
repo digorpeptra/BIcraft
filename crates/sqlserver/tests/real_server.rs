@@ -4,9 +4,11 @@
 //! written here, and dropped at the end.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use bicraft_data::connect::Connectors;
 use bicraft_data::m::load_m_with;
+use bicraft_data::wire::fake::cancelled_after;
 use bicraft_data::{CellValue, Error, SourceOptions, TableData};
 use bicraft_sqlserver::{Credential, Password, Settings, SqlServerConnector};
 
@@ -239,4 +241,113 @@ fn folded_queries_are_those_of_the_rows_imported() {
             }
         },
     });
+}
+
+/// Statements stopped at moments all along them, silent or sending rows: each ends at once, the server runs none of them
+/// any more, and the next one is answered.
+#[test]
+fn a_statement_of_a_real_server_stops_at_any_moment() {
+    let Some(srv) = real(None) else { return };
+    let running = "SELECT COUNT(*) AS n FROM sys.dm_exec_requests AS r CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) AS t \
+                   WHERE t.text LIKE '%bicraft_stop%' AND t.text NOT LIKE '%dm_exec_requests%'";
+    let many = "sys.all_columns a CROSS JOIN sys.all_columns b CROSS JOIN sys.all_columns c";
+    for sql in [
+        format!("SELECT 'bicraft_stop' AS t, COUNT_BIG(*) AS n FROM {many} OPTION (MAXDOP 1)"),
+        format!("SELECT 'bicraft_stop' AS t, a.name, b.name AS other FROM {many}"),
+    ] {
+        for after in (0..16).map(|i| Duration::from_millis(i * i * 2)) {
+            let (r, on) = cancelled_after(after, || srv.sql(&sql));
+            let e = r.map(|t| t.row_count()).unwrap_err();
+            assert!(
+                e.to_string().contains("cancelled by the client"),
+                "{after:?}: {e}"
+            );
+            assert!(on < Duration::from_secs(2), "{after:?}: {on:?}");
+            assert_eq!(
+                first(&srv.sql("SELECT 42 AS n").unwrap(), "n"),
+                CellValue::Int(42)
+            );
+        }
+        let begun = Instant::now();
+        while first(&srv.sql(running).unwrap(), "n") != CellValue::Int(0) {
+            assert!(begun.elapsed() < Duration::from_secs(5), "still running: {sql}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// G1042: text keys under collations of Turkish, whose capital of `i` is `İ`, joined, grouped and looked for at the source:
+/// what the rows imported give, `i` and `I` being two texts to M and one to a model.
+#[test]
+fn keys_of_a_turkish_collation_are_joined_as_their_rows() {
+    let Some(srv) = real(None) else { return };
+    let mut wrong = Vec::new();
+    let mut folded = 0;
+    for (kind, collation) in [
+        ("varchar(20)", "Turkish_BIN2"),
+        ("nvarchar(20)", "Turkish_BIN2"),
+        ("varchar(20)", "Turkish_BIN"),
+        ("varchar(20)", "Turkish_CI_AS"),
+        ("nvarchar(20)", "Azeri_Latin_100_BIN2"),
+    ] {
+        srv.sql(&format!(
+            "SET NOCOUNT ON; DROP TABLE IF EXISTS dbo.bicraft_tr_a, dbo.bicraft_tr_b; \
+             CREATE TABLE dbo.bicraft_tr_a (id int PRIMARY KEY, k {kind} COLLATE {collation}); \
+             CREATE TABLE dbo.bicraft_tr_b (k {kind} COLLATE {collation}, n int); \
+             INSERT INTO dbo.bicraft_tr_a VALUES (1, N'izmir'), (2, N'IZMIR'), (3, N'İzmir'), (4, N'ızmir'), (5, N'bursa'), \
+             (6, N'BURSA'), (7, NULL), (8, N'i'), (9, N'I'); \
+             INSERT INTO dbo.bicraft_tr_b VALUES (N'izmir', 10), (N'IZMIR', 20), (N'bursa', 30), (N'I', 40), (NULL, 50); \
+             SELECT 1 AS ok"
+        ))
+        .unwrap();
+        for stored_text in [false, true] {
+            let options = SourceOptions {
+                stored_text,
+                ..srv.options.clone()
+            };
+            let upper = |t: &str| {
+                format!("Table.AddColumn({t}, \"u\", each Text.Upper(Text.TrimEnd([k], \" \")), type text)")
+            };
+            let join = |key: &str, a: &str, b: &str| {
+                format!(
+                    "Table.Sort(Table.SelectColumns(Table.ExpandTableColumn(Table.NestedJoin({a}, {{\"{key}\"}}, \
+                     Table.SelectRows({b}, each [{key}] <> null), {{\"{key}\"}}, \"j\", JoinKind.LeftOuter), \"j\", \
+                     {{\"n\"}}), {{\"id\", \"n\"}}), {{\"id\", \"n\"}})"
+                )
+            };
+            let steps = [
+                join("k", "A", "B"),
+                join("u", &upper("A"), &upper("B")),
+                "Table.Sort(Table.Group(A, {\"k\"}, {{\"n\", each Table.RowCount(_)}}), {\"n\", \"k\"})"
+                    .to_string(),
+                "Table.Sort(Table.SelectRows(A, each [k] = \"i\" or [k] = \"IZMIR\"), \"id\")".to_string(),
+                "Table.Sort(Table.SelectRows(A, each List.Contains({\"I\", \"izmir\"}, [k])), \"id\")"
+                    .to_string(),
+            ];
+            for step in &steps {
+                let of = |buffer: &str| {
+                    let m = format!(
+                        "let S = Sql.Database(\"@S\", \"tempdb\"), \
+                         A = {buffer}(S{{[Schema=\"dbo\",Item=\"bicraft_tr_a\"]}}[Data]), \
+                         B = {buffer}(S{{[Schema=\"dbo\",Item=\"bicraft_tr_b\"]}}[Data]) in {step}"
+                    );
+                    let m = m.replace("@S", &srv.server);
+                    let sent = bicraft_data::m::folding::probe(&m, &options).unwrap().native;
+                    (load_m_with(&m, &options).map(|t| format!("{t:?}")), sent)
+                };
+                let ((at_source, sent), (rows, _)) = (of(""), of("Table.Buffer"));
+                folded += usize::from(sent.is_some());
+                let (at_source, rows) = (at_source.unwrap(), rows.unwrap());
+                if at_source != rows {
+                    wrong.push(format!(
+                        "{kind} {collation}, stored {stored_text}: {step}\n sent {sent:?}\n source {at_source}\n rows   {rows}"
+                    ));
+                }
+            }
+        }
+    }
+    srv.sql("DROP TABLE IF EXISTS dbo.bicraft_tr_a, dbo.bicraft_tr_b; SELECT 1 AS ok")
+        .unwrap();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(folded > 0);
 }

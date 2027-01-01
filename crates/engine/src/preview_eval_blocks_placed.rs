@@ -1,5 +1,6 @@
 //! The number at a place (a median, a percentile) among the values of a row expression in each cell of a grouping, in one
-//! pass over the rows (`docs/dev/storage-engine.md`, "Row expressions by blocks"): the values of some rows, taken all over the
+//! pass over the rows (`docs/dev/engine.md`, "Expressions computed by blocks"): the values of some rows, taken all
+//! over the
 //! table, say between which two numbers it surely is; the pass counts what is before the first, keeps what is between the two,
 //! and the number is selected there. A cell whose number is not between them is read once more, whole.
 //!
@@ -18,6 +19,8 @@ use super::{BLANK_UNITS, BLOCK, Each, HELD_ROWS, P, Reg, Work, is_blank, off};
 
 /// Rows of a cell, on average, below which cells are put in order one by one instead.
 const ROWS_A_CELL: Seam = seam("blocks_placed::ROWS_A_CELL", 256, 4);
+/// Most cells whose deviations are made of three exact sums each: telling the variance of one takes a microsecond or so.
+const MOST_SPREADS: usize = 1 << 14;
 /// Stretches of rows whose values say about where a place is, and the rows of each: near rows are often alike.
 const STRETCHES: Seam = seam("blocks_placed::STRETCHES", 1 << 10, 4).of(1);
 const STRETCH: Seam = seam("blocks_placed::STRETCH", 1 << 7, 2);
@@ -181,6 +184,27 @@ impl Engine<'_, '_> {
             return Ok(None);
         }
         self.blocks_in_cells((Agg::Percentile(nth), None), (src, body), (s, fc), groups, combos)
+    }
+
+    /// The deviation or the variance `agg` of the values of `body` over the rows of `src`, as [`Engine::vector_nth`] has
+    /// these: one pass, on vectors alone.
+    pub(in crate::preview::general) fn vector_spread(
+        &mut self,
+        agg: Agg,
+        (src, body): (&Expr, &Expr),
+        (s, fc): (&Scope, &FCtx),
+        groups: &[ColId],
+        combos: &Combos,
+    ) -> Result<Option<Vec<V>>, Fail> {
+        if off()
+            || self.store.is_none()
+            || !self.groups.is_empty()
+            || !rel_key(fc).is_empty()
+            || combos.len() > MOST_SPREADS
+        {
+            return Ok(None);
+        }
+        self.blocks_in_cells((agg, None), (src, body), (s, fc), groups, combos)
     }
 
     /// The number `nth` is at in each of `count` cells of `n` rows, whose values `walk` gives; `wholes`: they are whole numbers.

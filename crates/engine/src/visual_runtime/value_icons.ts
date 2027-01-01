@@ -343,7 +343,7 @@ function filled(p: Prim | undefined): string | null {
         return null;
     }
     const m = markOf(p);
-    if (m === null || m === "under" || m === "plate") {
+    if (m === null || m === "under" || m === "plate" || m === "flow") {
         return null;
     }
     return p.pat ? p.pat.ink : p.grad ? p.grad : p.fill;
@@ -529,6 +529,16 @@ function within(points: number[][], x: number, y: number): boolean {
     return on;
 }
 
+/** The box of a mark without its slanted end. */
+function straight(p: Prim): number[] | null {
+    const s = spanOf(p);
+    if (s === null || !(p.slant > 0)) {
+        return s;
+    }
+    const [x, y, r, b] = s;
+    return p.sq === "b" ? [x, y + p.slant, r, b] : p.sq === "t" ? [x, y, r, b - p.slant] : p.sq === "l" ? [x, y, r - p.slant, b] : [x + p.slant, y, r, b];
+}
+
 /** Whether the mark `p` holds the box `b`. */
 function holds(p: Prim, b: number[]): boolean {
     if (p.t === "circle") {
@@ -541,7 +551,7 @@ function holds(p: Prim, b: number[]): boolean {
         const at = [[b[0], b[1]], [b[2], b[1]], [b[0], b[3]], [b[2], b[3]], [mx, b[1]], [mx, b[3]], [b[0], my], [b[2], my]];
         return at.every((q) => within(p.points, q[0], q[1])) && !p.points.some((q: number[]) => q[0] > b[0] && q[0] < b[2] && q[1] > b[1] && q[1] < b[3]);
     }
-    const s = spanOf(p);
+    const s = straight(p);
     return s !== null && b[0] >= s[0] && b[1] >= s[1] && b[2] <= s[2] && b[3] <= s[3];
 }
 
@@ -679,7 +689,7 @@ export function repeatIcons(prims: Prim[], k: Look, t: Table, rows: Row[], under
     for (const { icon, i, long, v } of bars) {
         const color = filled(prims[i]) as string;
         const p: Prim = Object.assign({}, prims[i], { fill: color, opacity: PALE });
-        for (const x of ["pat", "cast", "grad", "stroke", "sw", "shadow"]) {
+        for (const x of ["pat", "cast", "grad", "stroke", "sw", "shadow", "slant"]) {
             delete p[x];
         }
         prims[i] = p;

@@ -1,4 +1,4 @@
-//! The report on a phone, and in any window as narrow as one (docs/dev/desktop.md, "On a phone"): under
+//! The report on a phone, and in any window as narrow as one (docs/dev/interface.md, "On a phone"): under
 //! [`NARROW`] points nothing is drawn on anything else, and a finger reaches everything.
 //!
 //! Role: navigate report page (ui)
@@ -53,6 +53,12 @@ const LONGEST: f32 = 6000.0;
 const TWICE: (f64, f32) = (0.35, 36.0);
 /// The least way sideways (points) that turns the page.
 const SWIPE: f32 = 60.0;
+/// A page let go of glides on for about this long (seconds): its speed falls to a third in that time.
+const GLIDE: f32 = 0.325;
+/// The speeds (points a second) a page glides at: slower it stays, faster it goes no faster.
+const SPEEDS: (f32, f32) = (30.0, 8000.0);
+/// A finger that rested this long (seconds) before it left threw nothing.
+const RESTED: f64 = 0.08;
 /// Most values of a slicer in its sheet.
 const MAX_VALUES: usize = 1000;
 
@@ -75,6 +81,10 @@ pub struct PhoneUi {
     /// The room or the layout changed: the page goes back to where it was read.
     turned: bool,
     finger: Finger,
+    /// How fast the page glides on after the finger that let it go (points a second).
+    glide: Vec2,
+    /// The finger down stopped a page that glided: it means nothing else.
+    stopped: bool,
     /// The snapshot the open sheet of a slicer lists the values of.
     listed: Option<u64>,
     /// The fonts its values are worded with, once one was opened.
@@ -117,6 +127,8 @@ struct Finger {
     taken: bool,
     /// It moved the page: nothing under it takes it any more.
     moved: bool,
+    /// How fast it went, and when, the last time it moved the page.
+    speed: (Vec2, f64),
     /// A second finger came: what is left of the gesture turns no page.
     two: bool,
     /// How many fingers there are, and the place of the page (its own pixels) that was between them when
@@ -467,10 +479,14 @@ pub fn places(app: &App, ctx: &egui::Context) -> bool {
 /// layout, where it was read and as near as it was brought.
 pub fn begin(app: &mut App, page: usize, phone: bool, room: Vec2) {
     let was = app.phone.of.replace((page, phone, room));
+    if was != app.phone.of {
+        app.phone.glide = Vec2::ZERO;
+    }
     if was.is_none_or(|w| w.0 != page) {
         app.phone.zoom = None;
         app.phone.read = [Vec2::ZERO; 2];
         app.phone.go = Some(Vec2::ZERO);
+        app.phone.finger.tap = None;
     } else if was != app.phone.of {
         app.phone.go = None;
         app.phone.turned = true;
@@ -539,7 +555,7 @@ pub fn page(app: &mut App, ui: &mut Ui, size: Vec2, draw: impl FnOnce(&mut App, 
 }
 
 /// What a window that showed a picture of the page while it was loading asks before the picture goes
-/// (docs/dev/webui.md, "The first page on a phone").
+/// (docs/dev/interface.md, "The first page on a phone").
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Opened {
     /// The page is not drawn yet.
@@ -609,7 +625,7 @@ pub fn fingers(app: &mut App, ui: &Ui, resp: &egui::Response, view: Rect, size: 
         return;
     }
     let Some(placed) = app.placed else { return };
-    let (two, pressed, down, touch, at, delta, time) = ui.input(|i| {
+    let (two, pressed, down, touch, at, delta, time, speed) = ui.input(|i| {
         (
             i.multi_touch(),
             i.pointer.primary_pressed(),
@@ -618,9 +634,12 @@ pub fn fingers(app: &mut App, ui: &Ui, resp: &egui::Response, view: Rect, size: 
             i.pointer.latest_pos(),
             i.pointer.delta(),
             i.time,
+            i.pointer.velocity(),
         )
     });
     if pressed {
+        app.phone.stopped = app.phone.glide != Vec2::ZERO;
+        app.phone.glide = Vec2::ZERO;
         let from = at.filter(|p| view.contains(*p) && ui.ctx().layer_id_at(*p) == Some(ui.layer_id()));
         app.phone.finger = Finger {
             from,
@@ -662,6 +681,7 @@ pub fn fingers(app: &mut App, ui: &Ui, resp: &egui::Response, view: Rect, size: 
         };
         f.moved |= start;
         if by != Vec2::ZERO {
+            f.speed = (speed, time);
             let to = view.min + padding(app, view.size(), size * placed.zoom) - placed.rect.min - by;
             app.phone.go = Some(to);
             ui.ctx().request_repaint();
@@ -678,7 +698,12 @@ pub fn fingers(app: &mut App, ui: &Ui, resp: &egui::Response, view: Rect, size: 
             turn(app, way.x < 0.0);
             return;
         }
+        let still = app.shell.less_motion.as_ref().is_none_or(|less| less());
+        if f.moved && f.touch && !f.taken && !f.two && !still && time - f.speed.1 < RESTED {
+            app.phone.glide = f.speed.0;
+        }
         if resp.clicked()
+            && !app.phone.stopped
             && let Some(p) = at
             && !answers(app, p)
         {
@@ -702,7 +727,41 @@ pub fn fingers(app: &mut App, ui: &Ui, resp: &egui::Response, view: Rect, size: 
     }
     if !down {
         app.phone.finger.taken = false;
+        glide(app, ui, view.size(), size * placed.zoom);
     }
+}
+
+/// The page, `drawn` points large in a view of `view`, goes on by itself after the finger that threw it,
+/// slower and slower, to its edge at most.
+fn glide(app: &mut App, ui: &Ui, view: Vec2, drawn: Vec2) {
+    let v = app.phone.glide;
+    if v == Vec2::ZERO {
+        return;
+    }
+    if !v.is_finite() || v.length() < SPEEDS.0 || app.phone.finger.from.is_some() {
+        app.phone.glide = Vec2::ZERO;
+        return;
+    }
+    let v = v * (SPEEDS.1 / v.length()).min(1.0);
+    let dt = ui.input(|i| i.stable_dt).min(0.1);
+    let slower = (-dt / GLIDE).exp();
+    // (the way made at a speed that falls all along the frame: the same whatever their rate)
+    let to = within(app.phone.at - v * GLIDE * (1.0 - slower), drawn, view);
+    let on = |to: f32, at: f32, v: f32| if (to - at).abs() < 0.01 { 0.0 } else { v * slower };
+    app.phone.glide = vec2(on(to.x, app.phone.at.x, v.x), on(to.y, app.phone.at.y, v.y));
+    app.phone.go = Some(to);
+    ui.ctx().request_repaint();
+}
+
+/// Whether the finger that taps only stopped the page.
+pub(crate) fn stopped(app: &App) -> bool {
+    app.phone.stopped
+}
+
+/// Where the reader of a phone tapped the page last, on nothing that answers: what a mouse shows over the
+/// visual it rests on stands there.
+pub(crate) fn tapped_at(app: &App, ctx: &egui::Context) -> Option<Pos2> {
+    app.phone.finger.tap.map(|t| t.1).filter(|_| reads(app, ctx))
 }
 
 /// Where a page drawn `drawn` points large starts in a view of `view`: centred while it fits, one for a
@@ -818,10 +877,13 @@ fn values(app: &mut App, visual: &str) -> Option<Value> {
         .fonts
         .get_or_insert_with(|| crate::pages::font_book_with(faces));
     let l = app.loaded.as_ref()?;
-    let mut all =
-        bicraft_render::words::text_tables(&l.snap, page, fonts, None, MAX_VALUES, &Default::default());
-    let table = all.remove(visual)?;
-    let choices = table.choices?;
+    let v = l
+        .snap
+        .pointer(&format!("/report/pages/{page}/visuals"))?
+        .as_array()?
+        .iter()
+        .find(|v| v.get("name").and_then(Value::as_str) == Some(visual))?;
+    let (choices, more) = bicraft_render::words::slicer_items(&l.snap, v, fonts, None, MAX_VALUES)?;
     let items: Vec<Value> = choices
         .items
         .iter()
@@ -830,7 +892,7 @@ fn values(app: &mut App, visual: &str) -> Option<Value> {
     let name = l.snap.pointer(&format!("/report/pages/{page}/name"))?;
     Some(json!({
         "kind": "dropdown", "page": name, "visual": visual, "single": choices.single,
-        "listed": true, "cut": table.total > items.len() || table.more, "items": items,
+        "listed": true, "cut": more, "items": items,
     }))
 }
 

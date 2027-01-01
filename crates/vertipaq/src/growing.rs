@@ -22,7 +22,8 @@ use crate::textpool::{Taken, all_apart};
 use crate::{CellValue, CodedColumn, Error, Numbers, TextPool, TextRows};
 
 /// The distinct values from which the rows that follow wait (few in tests).
-const MANY: Seam = Seam::new("vertipaq::growing::MANY", if cfg!(test) { 24 } else { 1 << 17 }).or(1 << 17);
+pub(crate) const MANY: Seam =
+    Seam::new("vertipaq::growing::MANY", if cfg!(test) { 24 } else { 1 << 17 }).or(1 << 17);
 /// The texts of some rows from which they wait whatever the column holds, most having one of their own.
 const MANY_APART: Seam = Seam::new(
     "vertipaq::growing::MANY_APART",
@@ -385,6 +386,16 @@ impl GrowingColumn {
     /// The bytes the rows that wait take once numbered, about.
     pub fn waiting_bytes(&self) -> usize {
         self.bytes.saturating_add(self.later_bytes)
+    }
+
+    /// The bytes that numbering the rows that wait takes beside them while it lasts, about: the hash, the place and the part
+    /// of each, and first those kept for later as they came.
+    pub fn numbering_bytes(&self) -> usize {
+        const A_ROW: usize = 14;
+        let waiting = self.waiting.iter().map(Rows::values);
+        let later = self.later.iter().map(Later::len);
+        let waiting = waiting.fold(0, usize::saturating_add).saturating_mul(A_ROW);
+        waiting.saturating_add(later.fold(0, usize::saturating_add).saturating_mul(A_ROW + 8))
     }
 
     /// Bytes held, about.

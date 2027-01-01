@@ -1,7 +1,7 @@
-// Starts the browser build of the BIcraft app (apps/bicraft-web, docs/dev/webui.md): the module that
+// Starts the browser build of the BIcraft app (apps/bicraft-web, docs/dev/interface.md, "Serving"): the module that
 // wasm-bindgen generated, then its WebAssembly. Its `main` takes over the canvas. A browser that
 // cannot run it is told so, with the link to the HTML page. On a phone, the page the report opens on
-// is shown meanwhile as the server drew it for this reader (docs/dev/webui.md, "The first page on a phone").
+// is shown meanwhile as the server drew it for this reader (docs/dev/interface.md, "The first page on a phone").
 
 const place = document.getElementById("bicraft_loading");
 // The sentences of this page, in the languages of the app.

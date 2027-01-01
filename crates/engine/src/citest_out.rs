@@ -387,16 +387,8 @@ fn uri(path: &str) -> String {
     } else if b.get(1) == Some(&b':') {
         out.push_str("file:///");
     }
-    for b in path.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b':' => {
-                out.push(b as char)
-            }
-            b'\\' => out.push('/'),
-            _ => {
-                let _ = write!(out, "%{b:02X}");
-            }
-        }
-    }
+    out.push_str(&bicraft_env::encode::percent(&path.replace('\\', "/"), |b| {
+        b"/:".contains(&b) || bicraft_env::encode::unreserved(b)
+    }));
     out
 }

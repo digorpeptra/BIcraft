@@ -1,7 +1,7 @@
-//! G10, G141 and G482 against a real PostgreSQL, MySQL or MariaDB, SQL Server, ClickHouse, Trino and Spark, only
+//! G10, G141 and G482 against a real PostgreSQL, MySQL or MariaDB, SQL Server, ClickHouse, Trino, Spark, Hive and Impala, only
 //! when their `BICRAFT_POSTGRESQL_TEST_SERVER`, `BICRAFT_MYSQL_TEST_SERVER`,
 //! `BICRAFT_SQLSERVER_TEST_SERVER`, `BICRAFT_CLICKHOUSE_TEST_SERVER`,
-//! `BICRAFT_STARBURST_TEST_SERVER` or `BICRAFT_SPARK_TEST_SERVER` (`host:port`; `BICRAFT_SPARK_TEST_HTTP_SERVER` a URL), user and password variables are set (a note and
+//! `BICRAFT_STARBURST_TEST_SERVER`, `BICRAFT_HIVELLAP_TEST_SERVER`, `BICRAFT_IMPALA_TEST_SERVER` or `BICRAFT_SPARK_TEST_SERVER` (`host:port`; `BICRAFT_SPARK_TEST_HTTP_SERVER` a URL), user and password variables are set (a note and
 //! nothing else otherwise), over the star schema named by `BICRAFT_DQ_TEST_SCHEMA` in database
 //! `BICRAFT_POSTGRESQL_TEST_DATABASE` or `BICRAFT_SQLSERVER_TEST_DATABASE` (on MySQL and ClickHouse the
 //! schema is the database, on Trino it is one of the catalog `memory`): `sales`, `returns`,
@@ -234,11 +234,26 @@ fn servers() -> Vec<Server> {
             });
         }
     }
+    if let Some(server) = var("BICRAFT_HIVELLAP_TEST_SERVER") {
+        out.push(Server {
+            connector: "hivellap",
+            source: format!("ApacheHiveLLAP.Database(\"{server}\", \"{schema}\", HiveProtocol.Standard)"),
+            table: by_name(&[("{t}", "Table")]),
+        });
+    }
+    if let Some(server) = var("BICRAFT_IMPALA_TEST_SERVER") {
+        out.push(Server {
+            connector: "impala",
+            source: format!("Impala.Database(\"{server}\")"),
+            table: by_name(&[(&schema, "Schema"), ("{t}", "Table")]),
+        });
+    }
     if out.is_empty() {
         eprintln!(
             "note: no BICRAFT_POSTGRESQL_TEST_SERVER, BICRAFT_MYSQL_TEST_SERVER, \
              BICRAFT_SQLSERVER_TEST_SERVER, BICRAFT_CLICKHOUSE_TEST_SERVER, \
-             BICRAFT_STARBURST_TEST_SERVER, nor BICRAFT_SPARK_TEST_SERVER: skipped"
+             BICRAFT_STARBURST_TEST_SERVER, BICRAFT_SPARK_TEST_SERVER, BICRAFT_HIVELLAP_TEST_SERVER nor \
+             BICRAFT_IMPALA_TEST_SERVER: skipped"
         );
     }
     out
@@ -255,6 +270,11 @@ fn star(v: &Server, dir: &TempDir, import: bool) -> Session {
             json!({"name": name, "partition": {"source_type": "m", "expression": v.query(source)}}),
         );
         for (c, ty, src) in *cols {
+            // (no name of Impala holds a grave accent)
+            let src = match *src {
+                "od\"d `]n'ame" if v.connector == "impala" => "odd",
+                src => src,
+            };
             run(
                 &mut s,
                 "column.add",
@@ -692,7 +712,18 @@ fn live_schema_is_written() {
     }
     // file, how it starts, the odd column's name, the types it names otherwise, what stands for
     // `{T}`, `{D}`, `{M}`, `{Y}` and `{N}`
-    type Files<'a> = [(&'a str, String, &'a str, &'a [(&'a str, &'a str)], [&'a str; 5]); 6];
+    /// The types of Spark, Hive and Impala.
+    const OF_HIVE: &[(&str, &str)] = &[
+        (" primary key", ""),
+        (" unique", ""),
+        ("double precision", "double"),
+        ("varchar(50)", "string"),
+        ("varchar(60)", "string"),
+        ("varchar(20)", "string"),
+        ("varchar(5)", "string"),
+        ("timestamp(6)", "timestamp"),
+    ];
+    type Files<'a> = [(&'a str, String, &'a str, &'a [(&'a str, &'a str)], [&'a str; 5]); 8];
     let files: Files<'_> = [
         (
             "postgres.sql",
@@ -762,17 +793,23 @@ fn live_schema_is_written() {
             "spark.sql",
             format!("DROP DATABASE IF EXISTS {schema} CASCADE;\nCREATE DATABASE {schema};\n"),
             "`od\"d ``]n'ame`",
-            &[
-                (" primary key", ""),
-                (" unique", ""),
-                ("double precision", "double"),
-                ("varchar(50)", "string"),
-                ("varchar(60)", "string"),
-                ("varchar(20)", "string"),
-                ("varchar(5)", "string"),
-                ("timestamp(6)", "timestamp"),
-            ],
+            OF_HIVE,
             ["", "DATE ", "TIMESTAMP ", "true", "false"],
+        ),
+        (
+            "hive.sql",
+            format!("DROP DATABASE IF EXISTS {schema} CASCADE;\nCREATE DATABASE {schema};\n"),
+            "`od\"d ``]n'ame`",
+            OF_HIVE,
+            ["", "DATE ", "TIMESTAMP ", "true", "false"],
+        ),
+        (
+            "impala.sql",
+            format!("DROP DATABASE IF EXISTS {schema} CASCADE;\nCREATE DATABASE {schema};\n"),
+            // (it has no way to write a grave accent in a name)
+            "`odd`",
+            OF_HIVE,
+            ["", "DATE ", "{M}", "true", "false"],
         ),
     ];
     for (file, start, odd, types, marks) in files {
@@ -781,8 +818,9 @@ fn live_schema_is_written() {
             file == "sqlserver.sql",
             file == "trino.sql",
             file == "clickhouse.sql",
-            file == "spark.sql",
+            ["spark.sql", "hive.sql", "impala.sql"].contains(&file),
         );
+        let impala = file == "impala.sql";
         let end = if server { ";\nGO" } else { ";" };
         for (name, columns, values) in &tables {
             let mut columns = columns.replace("ODD", odd);
@@ -790,6 +828,8 @@ fn live_schema_is_written() {
                 columns = columns.replace(from, to);
             }
             let name = match (server || clickhouse || spark, trino) {
+                // (`returns` is a word of Impala's own)
+                (true, _) if spark => format!("{schema}.`{name}`"),
                 (true, _) => format!("{schema}.{name}"),
                 (_, true) => format!("memory.{schema}.{name}"),
                 _ => (*name).to_string(),
@@ -805,8 +845,8 @@ fn live_schema_is_written() {
             writeln!(out, "CREATE TABLE {name}({columns}){engine}{end}").unwrap();
             for part in values.chunks(if server { 100 } else { 1000 }) {
                 let mut rows = part.join(if server { "),\n(" } else { "),(" });
-                // a date before ClickHouse's own is no date there
-                if clickhouse {
+                // a date before ClickHouse's own is no date there, nor a moment before 1400 one of Impala
+                if clickhouse || impala {
                     for day in [
                         "1000-01-01",
                         "1582-10-15",
@@ -823,6 +863,16 @@ fn live_schema_is_written() {
                 }
                 for (mark, with) in ["{T}", "{D}", "{M}", "{Y}", "{N}"].iter().zip(marks) {
                     rows = rows.replace(mark, with);
+                }
+                // (Impala has no constant of a moment)
+                if impala {
+                    let mut parts = rows.split("{M}'");
+                    let mut made = parts.next().unwrap_or_default().to_string();
+                    for part in parts {
+                        let (moment, rest) = part.split_once('\'').unwrap();
+                        write!(made, "CAST('{moment}' AS timestamp){rest}").unwrap();
+                    }
+                    rows = made;
                 }
                 writeln!(out, "INSERT INTO {name} VALUES ({rows}){end}").unwrap();
             }
@@ -890,6 +940,18 @@ fn random_measure(r: &mut Rng, depth: usize) -> String {
         "SUMX(Sales, Sales[Qty] * Sales[Price])",
         "SUMX(FILTER(Sales, Sales[Region] = \"EAST\"), Sales[Qty])",
         "[Unit Price]",
+        // dates, amounts beside other numbers and columns of texts, row by row
+        "SUMX(FILTER(Sales, Sales[OrderDate] >= dt\"2023-05-17\"), Sales[Qty])",
+        "COUNTROWS(FILTER(Sales, NOT(Sales[OrderDate] < DATE(2023, 5, 17))))",
+        "SUMX(FILTER(Sales, RELATED(Calendar[Day]) <> DATE(2022, 1, 3)), Sales[Amount])",
+        "SUMX(Sales, IF(Sales[Qty] > 2, Sales[Amount], Sales[Qty]) + 1)",
+        "AVERAGEX(Sales, SWITCH(Sales[Qty], 1, Sales[Amount], 2, 7, -Sales[Amount]) * Sales[Qty])",
+        "MINX(Sales, IF(Sales[Qty] > 2, Sales[Amount], Sales[Price]))",
+        "MAXX(Sales, Sales[Qty] - Sales[Amount])",
+        "AVERAGEX(Sales, Sales[Amount] + Sales[Price])",
+        "COUNTROWS(FILTER(Sales, RELATED(Product[Name]) <> RELATED(Customer[Name])))",
+        "COUNTROWS(FILTER(Sales, Sales[Region] > RELATED(Product[Category])))",
+        "SUMX(FILTER(Sales, RELATED(Customer[Name]) > \"m\"), Sales[Qty])",
     ];
     if depth == 0 {
         return (*r.pick(LEAVES)).to_string();
@@ -1206,8 +1268,8 @@ fn compare_random(
 /// case or accent, moments before 1900 and to the millisecond, 64-bit whole numbers, decimals of 38
 /// digits, as members, under aggregations and conditions of measures, and under filters: those of
 /// the same table imported. No condition names a text another value equals by DAX's `=` alone (`é` and
-/// `É`, `ß` and `ss`): there the two differ on purpose (docs/formats/model-objects.md, "DirectQuery and
-/// imported texts").
+/// `É`, `ß` and `ss`): there the two differ on purpose (docs/formats/model-objects.md, "Composite
+/// measures from the groups").
 #[test]
 fn live_difficult_values_are_those_of_the_data_imported() {
     const FIELDS: &[&str] = &[
@@ -1444,8 +1506,10 @@ fn live_filters_on_values_and_two_facts_are_those_of_the_data_imported() {
     });
     if count >= 40 {
         for (connector, grouped, kept, cut) in found {
+            // (the groups of these three are filtered here: `having::CONNECTORS`)
+            let keeps = !["spark", "hivellap", "impala"].contains(&connector);
             assert!(
-                grouped > count / 2 && kept > 0 && cut > 0,
+                grouped > count / 2 && (kept > 0) == keeps && cut > 0,
                 "{connector}: {grouped} {kept} {cut}"
             );
         }
@@ -1454,3 +1518,86 @@ fn live_filters_on_values_and_two_facts_are_those_of_the_data_imported() {
 
 #[path = "direct_query_visuals_tests.rs"]
 mod visuals_tests;
+
+/// G1042: a relationship on texts under a collation of Turkish of a real SQL Server, whose capital of `i` is `İ`: a visual
+/// over the live tables shows what one over the same rows imported does. It makes its two tables in `tempdb`.
+#[test]
+fn live_keys_of_a_turkish_collation_meet_as_imported() {
+    let Some(v) = servers().into_iter().find(|v| v.connector == "sqlserver") else {
+        return;
+    };
+    let (call, _) = v.source.rsplit_once(')').unwrap();
+    let allow = json!(["sqlserver"]);
+    let mut statements = Session::new();
+    run(&mut statements, "model.new", json!({"name": "Sql"}));
+    let mut count = 0;
+    let mut sql = |text: &str| {
+        count += 1;
+        let m = format!("{call}, [Query=\"{text}; SELECT 1 AS ok\"])");
+        let params = json!({"name": format!("T{count}"), "m": m, "allow_connectors": allow});
+        run(&mut statements, "table.import", params);
+    };
+    for (kind, collation) in [("varchar(20)", "Turkish_BIN2"), ("nvarchar(20)", "Turkish_CI_AS")] {
+        sql(&format!(
+            "SET NOCOUNT ON; DROP TABLE IF EXISTS dbo.bicraft_dq_fact, dbo.bicraft_dq_town; \
+             CREATE TABLE dbo.bicraft_dq_fact (k {kind} COLLATE {collation}, n int); \
+             CREATE TABLE dbo.bicraft_dq_town (k {kind} COLLATE {collation}, area int); \
+             INSERT INTO dbo.bicraft_dq_fact VALUES (N'izmir', 1), (N'IZMIR', 2), (N'İZMİR', 4), (N'bursa', 8), \
+             (N'BURSA', 16), (N'ızmır', 32), (NULL, 64); \
+             INSERT INTO dbo.bicraft_dq_town VALUES (N'Izmir', 1), (N'İzmir', 2), (N'Bursa', 3)"
+        ));
+        let answers: Vec<Vec<Value>> = [false, true]
+            .map(|import| {
+                let dir = TempDir::new("dq-turkish");
+                let mut s = Session::new();
+                run(&mut s, "model.new", json!({"name": "Live"}));
+                for (name, source, other) in [
+                    ("Fact", "bicraft_dq_fact", ("N", "n")),
+                    ("Town", "bicraft_dq_town", ("Area", "area")),
+                ] {
+                    let m = format!(
+                        "let\n    Source = {},\n    T = Source{{[Schema=\"dbo\", Item=\"{source}\"]}}[Data]\nin\n    T",
+                        v.source
+                    );
+                    let partition = json!({"source_type": "m", "expression": m});
+                    run(&mut s, "table.add", json!({"name": name, "partition": partition}));
+                    for (c, ty, src) in [("K", "string", "k"), (other.0, "int64", other.1)] {
+                        let column = json!({"table": name, "name": c, "data_type": ty, "source_column": src});
+                        run(&mut s, "column.add", column);
+                    }
+                    if !import {
+                        let mode = json!({"table": name, "mode": "directQuery"});
+                        run(&mut s, "table.set_storage_mode", mode);
+                    }
+                }
+                run(&mut s, "relationship.add", json!({"from": "Fact[K]", "to": "Town[K]"}));
+                let sum = json!({"table": "Fact", "name": "Sum", "expression": "SUM(Fact[N])"});
+                run(&mut s, "measure.add", sum);
+                run(&mut s, "report.new", json!({}));
+                run(&mut s, "page.add", json!({"display_name": "Main"}));
+                run(&mut s, "project.new", json!({"dir": dir.path(), "name": "Live"}));
+                let (command, params) = match import {
+                    true => ("model.refresh", json!({"allow_connectors": allow})),
+                    false => ("view.set_direct_query", json!({"allow_connectors": allow})),
+                };
+                run(&mut s, command, params);
+                let fields = ["Town[Area]", "Fact[K]"].map(|by| vec![by.to_string(), "[Sum]".to_string()]);
+                let town = json!({"field": "Town[K]", "op": "=", "value": "izmir"});
+                let under = [vec![], vec![town]];
+                let mut out = Vec::new();
+                for fields in &fields {
+                    for filters in &under {
+                        let visual = show(&mut s, fields, filters);
+                        let data = answer_of(&s, &visual);
+                        assert!(data["rows"].is_array(), "{data}");
+                        // (each way gives the spelling it met first)
+                        out.push(spelt(&data["rows"]));
+                    }
+                }
+                out
+            })
+            .into();
+        assert_eq!(answers[0], answers[1], "{kind} {collation}: live, then imported");
+    }
+    sql("DROP TABLE IF EXISTS dbo.bicraft_dq_fact, dbo.bicraft_dq_town");
+}

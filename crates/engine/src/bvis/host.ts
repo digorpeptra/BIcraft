@@ -18,7 +18,7 @@ import { turnRoot } from "./runtime/direction";
 import { formatValue } from "./runtime/format";
 import { Card, card, color, dropdown, group, model, number, toggle, withLook } from "./runtime/formatting";
 import { Interactions, Target } from "./runtime/interactions";
-import { landingText, showLanding, showMessage } from "./runtime/landing";
+import { noDataText, showLanding, showMessage } from "./runtime/landing";
 import { Framed, autoTitle } from "./runtime/frame";
 import { LegendScroll } from "./runtime/legend";
 import { ItemScroll, ScrollPoint } from "./runtime/scroll";
@@ -237,7 +237,7 @@ export class BVisual implements IVisual {
         const bound = boundRoles(dataView);
         if (bound.length === 0) {
             this.sheet.none();
-            showLanding(this.root, this.def.title, landingText(this.locale, this.def.required.map(roleName)));
+            showLanding(this.root, this.def.title, noDataText(this.locale, this.def.required.map(roleName)));
             return;
         }
         const missing = this.def.required.filter((r) => bound.indexOf(r) < 0);
@@ -253,6 +253,7 @@ export class BVisual implements IVisual {
         const out: Out = { units: [], hits: [] };
         const outline: { [p: number]: boolean } = {};
         const prims = turn(layoutSaid(this.def.layout, data, Object.assign({}, this.options, { $theme: theme, $legendFirst: this.legend.first, $first: this.scroll.first }), w, h, out), this.options, this.locale, w, out);
+        this.frame.told(out.zones);
         if (prims.length === 0) {
             this.sheet.none();
             showMessage(this.root, word(this.locale, NOTHING));
@@ -309,7 +310,7 @@ export class BVisual implements IVisual {
         const o = Object.assign({}, this.options, { $theme: this.theme });
         const style = o.style && typeof o.style === "object" ? o.style : {};
         const k = lookOf(style, this.theme);
-        return model(withLook(withText(this.def.cards(o, this.locale), this.locale, this.def.shown(o, k)), this.locale, k, style.palette, style.direction)) as any;
+        return model(withLook(withText(this.def.cards(o, this.locale), this.locale, this.def.shown(o, k)), this.locale, k, style.palette, style.direction, this.frame.lost)) as any;
     }
 
     /** One selection id per unit (several for a unit of many category values), none without a host or the id column. */

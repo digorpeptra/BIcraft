@@ -24,8 +24,10 @@
 //!
 //! The written file is read back before the session switches to it, like every `file.save_as`.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
+use bicraft_env::aside::Growing;
 use bicraft_model::SemanticModel;
 use bicraft_pbip::ModelFormat;
 use bicraft_report::{Report, Resource};
@@ -114,12 +116,6 @@ enum ReportMode {
     Pbir,
 }
 
-fn extension(path: &Path) -> Option<String> {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-}
-
 /// The target named by `format` (or, without it, by the extension); `None` when neither names
 /// one (`file.save_as` then explains).
 fn target_of(format: Option<&str>, ext: Option<&str>) -> Result<Option<Target>, String> {
@@ -174,7 +170,7 @@ pub(crate) fn save_as(s: &mut Session, p: &Value) -> Result<Route, String> {
         return Ok(Route::Default(without_conversion_keys(p)));
     };
     let path = PathBuf::from(path);
-    let ext = extension(&path);
+    let ext = crate::save::extension(&path);
     let target = match target_of(opt_str(p, "format")?, ext.as_deref())? {
         Some(t) => t,
         None => return Ok(Route::Default(without_conversion_keys(p))),
@@ -194,6 +190,8 @@ pub(crate) fn save_as(s: &mut Session, p: &Value) -> Result<Route, String> {
     let empty_tables = opt_bool(p, "empty_tables")?;
     let origin = Origin::of(s);
     let legacy = source_is_legacy(s);
+    // (edits the older layout has no place for: another file may keep the report otherwise)
+    let mode = mode.or_else(|| (!not_in_the_layout(s).is_empty()).then_some(ReportMode::Pbir));
     let handled = match (target, origin) {
         (Target::Bim, _)
         | (Target::Pbix | Target::Pbit, Origin::Thin)
@@ -677,8 +675,6 @@ fn convert(s: &mut Session, plan: &Plan) -> Result<Value, String> {
                 crate::cache_abf::refuse_overwrite(s, &target)?;
             }
             cache_written = data.is_some();
-            let cache = data.as_ref().map(|d| d.bytes.read()).transpose();
-            let cache = cache.map_err(|e| format!("the DataModel cannot be read back: {e}"))?;
             write_project(
                 &dir,
                 &name,
@@ -686,7 +682,7 @@ fn convert(s: &mut Session, plan: &Plan) -> Result<Value, String> {
                 format,
                 &report,
                 &ProjectExtras {
-                    cache: cache.as_deref(),
+                    cache: data.as_ref().map(|d| &d.bytes),
                     diagram: diagram.as_deref(),
                     editor: editor.as_deref(),
                     copilot: &copilot,
@@ -895,8 +891,63 @@ fn legacy_text(s: &Session) -> Result<String, String> {
     }
 }
 
+/// The edits of a report that its file's older layout cannot hold, as last looked at.
+#[derive(Debug, Default)]
+pub(crate) struct LegacyLeft {
+    /// The report looked at ([`crate::history::report_state`]).
+    state: Option<u64>,
+    edits: Vec<String>,
+}
+
+/// The report's edits not saved yet that the older layout of its file has no place for.
+fn not_in_the_layout(s: &Session) -> Vec<String> {
+    let Some(report) = s
+        .report
+        .as_ref()
+        .filter(|_| s.report_dirty && source_is_legacy(s))
+    else {
+        return Vec::new();
+    };
+    match legacy_text(s).map(|text| bicraft_layout::write_layout(&text, report)) {
+        Ok(Err(bicraft_layout::Error::Unwritable(edits))) => edits,
+        _ => Vec::new(),
+    }
+}
+
+/// After command `id`: what it did to a report that the older layout of its file cannot hold, `{edits, message}`. The
+/// next save would refuse it, long after the edit; a save with the report in PBIR takes it.
+pub(crate) fn left_by_the_layout(s: &mut Session, id: &str) -> Option<Value> {
+    if ["file.", "project."].iter().any(|p| id.starts_with(p)) {
+        s.legacy = LegacyLeft::default();
+        return None;
+    }
+    let state = crate::history::report_state(s)?;
+    if s.legacy.state == Some(state) {
+        return None;
+    }
+    let edits = not_in_the_layout(s);
+    let before = std::mem::replace(
+        &mut s.legacy,
+        LegacyLeft {
+            state: Some(state),
+            edits: edits.clone(),
+        },
+    );
+    let new: Vec<String> = edits.into_iter().filter(|e| !before.edits.contains(e)).collect();
+    (!new.is_empty()).then(|| {
+        json!({
+            "message": format!(
+                "this file keeps its report in the older layout, which has no place for this edit ({}): file.save will \
+                 refuse it. Undo it, or save the file under another name (file.save_as), which converts its report to PBIR",
+                new.join("; ")
+            ),
+            "edits": new,
+        })
+    })
+}
+
 /// The source's raw report files (`StaticResources/…`, `CustomVisuals/…`), relative to the report
-/// root, with package part names decoded.
+/// root, under the names the report gives them.
 fn source_resources(s: &Session) -> Result<Vec<(String, Vec<u8>)>, String> {
     match &s.source {
         Some(Source::Package { package, .. }) => Ok(package
@@ -905,7 +956,7 @@ fn source_resources(s: &Session) -> Result<Vec<(String, Vec<u8>)>, String> {
             .filter_map(|p| {
                 let rel = p.name.strip_prefix(bicraft_pbix::REPORT_PREFIX)?;
                 let resource = rel.starts_with("StaticResources/") || rel.starts_with("CustomVisuals/");
-                resource.then(|| (percent_decode(rel), p.data.clone()))
+                resource.then(|| (bicraft_pbix::report_path(rel), p.data.clone()))
             })
             .collect()),
         Some(Source::Project { project, .. }) => {
@@ -1191,23 +1242,20 @@ pub(crate) fn source_data(
                     part.len()
                 ));
             }
-            // a part left in the file by choice (memory budget) is read now
-            let memory = WriteMemory::new(s.preview.memory_pool(), part.len())?;
-            let bytes = part.bytes().map_err(|e| e.to_string())?;
             if !s.dirty {
                 return Ok(Some(Data {
-                    bytes: bytes.into_owned().into(),
+                    bytes: as_stored(part, s.preview.memory_pool())?,
                     left: Vec::new(),
                 }));
             }
-            // the write counts its own memory
-            drop(memory);
-            drop(bytes);
             with_edits(s, part, model, None, &[], warnings)
                 .map(Some)
                 .map_err(|e| format!("the model edits cannot be written into the data: {e}"))
         }
         Some(Source::Project { project, .. }) => {
+            // (held until what is made of it is)
+            let size = crate::cache_abf::path(s)?.and_then(|p| std::fs::metadata(p).ok());
+            let _memory = WriteMemory::new(s.preview.memory_pool(), size.map_or(0, |m| m.len()))?;
             let cache = match &s.cache_abf {
                 Some(_) => crate::cache_abf::read(s)?,
                 None => bicraft_pbip::read_cache_abf(project).map_err(|e| e.to_string())?,
@@ -1226,7 +1274,15 @@ pub(crate) fn source_data(
                 }
                 Err(e) => return Err(format!(".pbi/cache.abf cannot be read: {e}")),
             };
-            let same = crate::newest_rows::aligned(model, &cached) == cached;
+            // (what TMDL has no place for is the cache's)
+            let aligned = |m: &SemanticModel| {
+                let mut m = crate::newest_rows::aligned(m, &cached);
+                if project.model_format == ModelFormat::Tmdl {
+                    take_tmsl_only(&mut m, &cached);
+                }
+                m
+            };
+            let same = aligned(model) == cached;
             if same && !newer {
                 return Ok(Some(Data {
                     bytes: cache.into(),
@@ -1235,7 +1291,7 @@ pub(crate) fn source_data(
             }
             let kept = kept_rows(s, model, newest, warnings);
             let shaped = kept.as_ref().map(|k| k.shaped(model));
-            let model = crate::newest_rows::aligned(shaped.as_ref().unwrap_or(model), &cached);
+            let model = aligned(shaped.as_ref().unwrap_or(model));
             let mut package = bicraft_opc::Package::default();
             package.put(bicraft_pbix::DATA_MODEL, cache, true);
             let part = package
@@ -1271,6 +1327,40 @@ pub(crate) fn source_data(
             })
         }
         _ => Ok(None),
+    }
+}
+
+/// The bytes of the stored `part` as they are, on the disk when they are many: counted in `pool` while they are read.
+fn as_stored(
+    part: &bicraft_opc::Part,
+    pool: &'static bicraft_mem::Pool,
+) -> Result<bicraft_opc::FileBytes, String> {
+    let size = usize::try_from(part.len()).unwrap_or(usize::MAX);
+    let lacks = |e: bicraft_mem::Refused| format!("the stored DataModel needs memory {e}");
+    let Some(from) = part.stream() else {
+        let _room = pool.reserve(bicraft_mem::Class::Io, size).map_err(lacks)?;
+        return Ok(part.data.clone().into());
+    };
+    let dir = crate::preview::memory::spill_dir();
+    let mut copy = match bicraft_env::aside::is_in_memory(&dir) {
+        true => Growing::in_memory(),
+        false => Growing::new(dir, crate::write_memory::part_held(pool)),
+    };
+    let mut room = pool.empty(bicraft_mem::Class::Io);
+    let mut from = from.map_err(|e| e.to_string())?;
+    let mut piece = vec![0u8; 1 << 20];
+    loop {
+        // (the disk took none of it, or no more)
+        let held = if copy.holds(size) { size } else { piece.len() };
+        room.grow(held.saturating_sub(room.bytes()), None, &mut |_| 0)
+            .map_err(lacks)?;
+        let n = from.read(&mut piece).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return copy.finish().map_err(|e| e.to_string());
+        }
+        bicraft_env::deadline::check().map_err(|e| e.to_string())?;
+        copy.put(piece.get(..n).unwrap_or_default())
+            .map_err(|e| e.to_string())?;
     }
 }
 
@@ -1382,6 +1472,94 @@ pub(crate) fn align_with_cache(model: &SemanticModel, cached: &SemanticModel) ->
         }
     }
     out
+}
+
+/// Gives a model read from TMDL what TMDL has no form for, from the cache's model: the ids of role
+/// members and the sets of tables, and the line ends of texts.
+fn take_tmsl_only(model: &mut SemanticModel, cached: &SemanticModel) {
+    let members = |r: &bicraft_model::Role| -> Vec<Value> {
+        let list = r.extra.get("members").and_then(Value::as_array);
+        list.cloned().unwrap_or_default()
+    };
+    for role in &mut model.roles {
+        let Some(c) = cached.roles.iter().find(|r| r.name == role.name) else {
+            continue;
+        };
+        let known = members(c);
+        let list = role.extra.get_mut("members").and_then(Value::as_array_mut);
+        for m in list.into_iter().flatten().filter_map(Value::as_object_mut) {
+            let same = known.iter().find(|k| k.get("memberName") == m.get("memberName"));
+            if let Some(id) = same.and_then(|k| k.get("memberId"))
+                && !m.contains_key("memberId")
+            {
+                m.insert("memberId".into(), id.clone());
+            }
+        }
+    }
+    for table in &mut model.tables {
+        let Some(c) = cached.tables.iter().find(|t| t.name == table.name) else {
+            continue;
+        };
+        if let Some(sets) = c.extra.get("sets")
+            && !table.extra.contains_key("sets")
+        {
+            table.extra.insert("sets".into(), sets.clone());
+        }
+        take_values(&mut table.extra, &c.extra);
+        take_line_ends(&mut table.partitions, &c.partitions, |p| &p.name);
+        take_line_ends(&mut table.columns, &c.columns, |x| &x.name);
+        take_line_ends(&mut table.measures, &c.measures, |m| &m.name);
+    }
+    take_values(&mut model.extra, &cached.extra);
+    take_line_ends(&mut model.expressions, &cached.expressions, |e| &e.name);
+}
+
+/// [`take_line_ends`] for the properties of one object.
+fn take_values(props: &mut Map<String, Value>, cached: &Map<String, Value>) {
+    for (k, v) in props.iter_mut() {
+        if let Some(c) = cached.get(k).filter(|c| same_but_line_ends(v, c)) {
+            v.clone_from(c);
+        }
+    }
+}
+
+/// Replaces each of `items` by the one of its name in `cached` when they say the same but for the
+/// line ends of their texts, which are the file's in TMDL (docs/formats/tmdl.md, "Expressions").
+fn take_line_ends<T: serde::Serialize + Clone + PartialEq>(
+    items: &mut [T],
+    cached: &[T],
+    name: impl Fn(&T) -> &String,
+) {
+    for item in items {
+        if let Some(c) = cached.iter().find(|c| name(c) == name(item))
+            && c != item
+            && let (Ok(a), Ok(b)) = (serde_json::to_value(&*item), serde_json::to_value(c))
+            && same_but_line_ends(&a, &b)
+        {
+            item.clone_from(c);
+        }
+    }
+}
+
+fn same_but_line_ends(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::String(a), Value::String(b)) => {
+            // (a text with a line of three backticks loses the blanks at its end)
+            let lines = |s: &str| -> Vec<String> {
+                let lines = s.trim_end().split('\n');
+                lines.map(|l| l.trim_end_matches('\r').to_string()).collect()
+            };
+            a == b || lines(a) == lines(b)
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_but_line_ends(a, b))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            let same = |(k, a): (&String, &Value)| b.get(k).is_some_and(|b| same_but_line_ends(a, b));
+            a.len() == b.len() && a.iter().all(same)
+        }
+        _ => a == b,
+    }
 }
 
 /// Renames the keys of `props` that `reference` spells with another letter case.
@@ -1583,7 +1761,7 @@ fn project_file_list(
 #[derive(Clone, Copy)]
 struct ProjectExtras<'a> {
     /// `.pbi/cache.abf`.
-    cache: Option<&'a [u8]>,
+    cache: Option<&'a bicraft_opc::FileBytes>,
     /// `diagramLayout.json`.
     diagram: Option<&'a str>,
     /// `.pbi/editorSettings.json`.
@@ -1645,45 +1823,9 @@ fn write_project(
     })
 }
 
-/// Decodes `%XX` escapes (package part names are percent-encoded URIs). Text that does not
-/// decode to UTF-8 is returned unchanged.
-fn percent_decode(text: &str) -> String {
-    if !text.contains('%') {
-        return text.to_string();
-    }
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while let Some(&b) = bytes.get(i) {
-        let hex = bytes
-            .get(i.saturating_add(1)..i.saturating_add(3))
-            .and_then(|h| std::str::from_utf8(h).ok())
-            .and_then(|h| u8::from_str_radix(h, 16).ok());
-        match (b, hex) {
-            (b'%', Some(v)) => {
-                out.push(v);
-                i = i.saturating_add(3);
-            }
-            _ => {
-                out.push(b);
-                i = i.saturating_add(1);
-            }
-        }
-    }
-    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn percent_escapes_decode() {
-        assert_eq!(percent_decode("a%20b/%C3%A9%25.png"), "a b/é%.png");
-        assert_eq!(percent_decode("plain"), "plain");
-        assert_eq!(percent_decode("bad%zz%2"), "bad%zz%2");
-        assert_eq!(percent_decode("%FF"), "%FF");
-    }
 
     #[test]
     fn targets_follow_format_then_extension() {

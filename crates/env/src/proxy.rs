@@ -12,7 +12,8 @@
 //!   <https://everything.curl.dev/usingcurl/proxies/env.html>): `https_proxy` or `http_proxy` by the
 //!   address's scheme, else `all_proxy`, but for the hosts of `no_proxy`; lower case first, then upper case.
 //!   curl leaves `HTTP_PROXY` in upper case out, since a web server hands a request's `Proxy:` header to
-//!   a CGI program under that name: it is left out here only in such a program (`REQUEST_METHOD` is set).
+//!   a CGI program under that name: it is left out here only in such a program (`REQUEST_METHOD` is set);
+//! - for the app and the command line, what Windows' or macOS's own settings name ([`crate::system_proxy`]).
 //!
 //! This machine's own addresses (`localhost`, loopback) never go to a proxy, where they would name the
 //! proxy's machine. A setting that cannot be read is an error of every request, never passed over, and no
@@ -46,11 +47,19 @@ impl std::fmt::Debug for Login {
     }
 }
 
-/// A proxy, spoken to in HTTP (RFC 9110, 9.3.6: `CONNECT`).
+/// A proxy spoken to in SOCKS 5 (RFC 1928).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Socks {
+    /// The proxy finds the names (`socks5h://`), or this machine does (`socks5://`), as curl writes it.
+    pub finds_names: bool,
+}
+
+/// A proxy, spoken to in HTTP (RFC 9110, 9.3.6: `CONNECT`) unless it is a SOCKS one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Proxy {
     /// Whether the connection to the proxy itself is TLS (`https://`).
     pub tls: bool,
+    pub socks: Option<Socks>,
     /// Its host, an IPv6 address without brackets.
     pub host: String,
     pub port: u16,
@@ -60,7 +69,7 @@ pub struct Proxy {
 }
 
 impl Proxy {
-    /// A proxy written `[http://|https://][user:password@]host[:port]`, percent-encoded as in a URL;
+    /// A proxy written `[http://|https://|socks5://|socks5h://][user:password@]host[:port]`, percent-encoded as in a URL;
     /// the port is 1080 without one (443 for `https`), as curl's. The error never quotes the text.
     pub fn parse(text: &str, setting: &str) -> Result<Proxy, String> {
         let bad = |why: &str| {
@@ -68,21 +77,27 @@ impl Proxy {
         };
         let text = text.trim();
         let (scheme, rest) = text.split_once("://").unwrap_or(("http", text));
-        let tls = match scheme.to_ascii_lowercase().as_str() {
-            "http" => false,
-            "https" => true,
+        let (tls, socks) = match scheme.to_ascii_lowercase().as_str() {
+            "http" => (false, None),
+            "https" => (true, None),
+            "socks5" => (false, Some(Socks { finds_names: false })),
+            "socks5h" => (false, Some(Socks { finds_names: true })),
             s if s.starts_with("socks") => {
-                return Err(bad("BIcraft speaks to HTTP proxies, not to SOCKS ones"));
+                return Err(bad(
+                    "of the SOCKS proxies, BIcraft speaks to version 5 (socks5:// or socks5h://)",
+                ));
             }
-            _ => return Err(bad("not an http or https proxy")),
+            _ => return Err(bad("not an http, https or socks5 proxy")),
         };
         let rest = rest.split(['/', '?', '#']).next().unwrap_or_default();
         let (login, at) = match rest.rsplit_once('@') {
             None => (None, rest),
             Some((who, at)) => {
                 let (user, password) = who.split_once(':').unwrap_or((who, ""));
-                let text =
-                    |s: &str| percent_decoded(s).ok_or_else(|| bad("the user or password is not readable"));
+                let text = |s: &str| {
+                    crate::encode::unpercent_strict(s)
+                        .ok_or_else(|| bad("the user or password is not readable"))
+                };
                 (
                     Some(Login {
                         user: text(user)?,
@@ -126,6 +141,7 @@ impl Proxy {
         }
         Ok(Proxy {
             tls,
+            socks,
             host: host.to_ascii_lowercase(),
             port,
             login,
@@ -144,7 +160,13 @@ impl Proxy {
 
     /// Its address as [`Proxy::parse`] reads it, without the sign-in.
     pub fn address(&self) -> String {
-        format!("http{}://{}", if self.tls { "s" } else { "" }, self.at())
+        let scheme = match (self.socks, self.tls) {
+            (Some(Socks { finds_names: true }), _) => "socks5h",
+            (Some(_), _) => "socks5",
+            (None, true) => "https",
+            (None, false) => "http",
+        };
+        format!("{scheme}://{}", self.at())
     }
 }
 
@@ -157,20 +179,6 @@ pub fn check_login(l: &Login) -> Result<(), &'static str> {
         return Err("the user name or the password has a control character");
     }
     Ok(())
-}
-
-fn percent_decoded(s: &str) -> Option<String> {
-    let mut out = Vec::with_capacity(s.len());
-    let mut bytes = s.bytes();
-    while let Some(b) = bytes.next() {
-        if b != b'%' {
-            out.push(b);
-            continue;
-        }
-        let hex = |b: u8| char::from(b).to_digit(16).and_then(|d| u8::try_from(d).ok());
-        out.push((hex(bytes.next()?)? << 4) | hex(bytes.next()?)?);
-    }
-    String::from_utf8(out).ok()
 }
 
 /// The sign-in that [`USER`] and [`PASSWORD`] hold.
@@ -192,6 +200,10 @@ enum Except {
     Name(String),
     /// An address, or those that share its first bits.
     Net(IpAddr, u8),
+    /// A host with `*` for any letters (the system's settings write `10.*`).
+    Like(String),
+    /// A name without a dot, as those of a company's own network.
+    Simple,
 }
 
 /// The hosts of a `NO_PROXY` list, split at commas and spaces: a name stands for itself and what is below
@@ -229,10 +241,59 @@ fn except(list: &str) -> Vec<Except> {
         .collect()
 }
 
+/// Whether `host` is `pattern`, whose `*` stand for any letters or none.
+fn like(pattern: &str, host: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let Some(mut rest) = host.strip_prefix(parts.next().unwrap_or_default()) else {
+        return false;
+    };
+    let mut parts = parts.peekable();
+    if parts.peek().is_none() {
+        return rest.is_empty();
+    }
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            return rest.ends_with(part);
+        }
+        let Some(after) = rest
+            .find(part)
+            .and_then(|i| rest.get(i.saturating_add(part.len())..))
+        else {
+            return false;
+        };
+        rest = after;
+    }
+    true
+}
+
+/// An entry of the system's own list: as those of `NO_PROXY`, or with a `*` anywhere, a scheme or a port, or the first
+/// numbers of a network alone (`169.254/16`).
+fn system_entry(e: &str) -> Vec<Except> {
+    let e = e.split_once("://").map_or(e, |(_, rest)| rest);
+    let e = match e.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') && port.bytes().all(|b| b.is_ascii_digit()) => host,
+        _ => e,
+    };
+    if let Some((net, bits)) = e.split_once('/')
+        && !net.is_empty()
+        && net.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        let missing = 3usize.saturating_sub(net.matches('.').count());
+        return except(&format!("{net}{}/{bits}", ".0".repeat(missing)));
+    }
+    let inside = e.strip_prefix("*.").unwrap_or(e);
+    match inside.contains('*') && e != "*" {
+        true => vec![Except::Like(e.to_ascii_lowercase())],
+        false => except(e),
+    }
+}
+
 impl Except {
     fn holds(&self, host: &str, ip: Option<IpAddr>) -> bool {
         match (self, ip) {
             (Except::All, _) => true,
+            (Except::Like(pattern), _) => like(pattern, host),
+            (Except::Simple, _) => ip.is_none() && !host.contains('.'),
             (Except::Name(n), _) => {
                 !n.is_empty()
                     && host
@@ -275,6 +336,41 @@ impl Settings {
             list: list.to_string(),
             resolves: false,
         }
+    }
+
+    /// What the system's own settings say: `hosts` are reached without a proxy, and with `simple` the names without a dot.
+    pub(crate) fn of_system(
+        https: Option<Proxy>,
+        http: Option<Proxy>,
+        hosts: &[&str],
+        simple: bool,
+    ) -> Settings {
+        let hosts = || hosts.iter().take(MAX_ENTRIES).filter(|h| !h.starts_with('<'));
+        let mut left_out: Vec<Except> = hosts().flat_map(|h| system_entry(h)).collect();
+        left_out.extend(simple.then_some(Except::Simple));
+        Settings {
+            https,
+            http,
+            except: left_out,
+            list: hosts().copied().collect::<Vec<_>>().join(","),
+            resolves: false,
+        }
+    }
+
+    /// The proxy of the system's settings, with the sign-in and the hosts left out that the variables name.
+    fn with_vars(mut self, vars: &Settings, login: Option<Login>) -> Settings {
+        for p in [&mut self.https, &mut self.http].into_iter().flatten() {
+            p.login.clone_from(&login);
+        }
+        self.except.extend(vars.except.iter().cloned());
+        if !vars.list.is_empty() {
+            self.list = [self.list.as_str(), &vars.list]
+                .into_iter()
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(",");
+        }
+        self
     }
 
     /// The hosts reached without a proxy, as they were written.
@@ -381,7 +477,16 @@ pub fn current() -> Result<Arc<Settings>, String> {
     if let Some(s) = SET.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
         return Ok(Arc::clone(s));
     }
-    Settings::from_vars(|n| crate::var(n).ok()).map(Arc::new)
+    let var = |n: &str| crate::var(n).ok();
+    let named = Settings::from_vars(var)?;
+    // (`none` is a choice)
+    if !named.proxies().is_empty() || var(PROXY).is_some_and(|v| !v.trim().is_empty()) {
+        return Ok(Arc::new(named));
+    }
+    match &crate::system_proxy::current().named {
+        None => Ok(Arc::new(named)),
+        Some(system) => Ok(Arc::new(system.clone()?.with_vars(&named, login_from(&var)?))),
+    }
 }
 
 /// What to add to the failure of a connection a proxy does not carry (a database's own protocol) to
@@ -509,12 +614,15 @@ mod tests {
             Proxy::parse("[2001:db8::1]:8080", "t").unwrap().at(),
             "[2001:db8::1]:8080"
         );
+        for kept in ["socks5://h:1080", "socks5h://h:9", "http://h:3128"] {
+            assert_eq!(Proxy::parse(kept, "t").unwrap().address(), kept);
+        }
     }
 
     #[test]
     fn a_setting_that_cannot_be_read_is_an_error_without_the_password() {
         for bad in [
-            "socks5://u:hunter2@h:1080",
+            "socks4://u:hunter2@h:1080",
             "ftp://u:hunter2@h",
             "http://u:hunter2@",
             "http://u:hunter2@h:0",

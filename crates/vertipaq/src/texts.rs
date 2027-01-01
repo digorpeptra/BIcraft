@@ -29,13 +29,14 @@ const SOME: Seam = Seam::new("vertipaq::texts::SOME", if cfg!(test) { 64 } else 
 type PageTexts<'t> = (&'t [u8], u32, &'t [u32]);
 
 /// Whether nothing of a text is lost when it is stored, as its bytes tell at once for most: no character
-/// below the space, none of those that start as U+FFFE and U+FFFF do, no blank at its end.
+/// below the space, none of U+FFFE and U+FFFF, no blank at its end.
 #[inline]
 pub(crate) fn is_kept_whole(text: &[u8]) -> bool {
-    text.last() != Some(&b' ')
-        && text
-            .iter()
-            .fold(true, |kept, c| kept & (*c >= b' ') & (*c != 0xef))
+    let (kept, some) = (text.iter()).fold((true, false), |(kept, some), c| {
+        (kept & (*c >= b' '), some | (*c == 0xef))
+    });
+    // (full-width and half-width characters start as those two do)
+    kept && text.last() != Some(&b' ') && !(some && crate::utf8::has_lost(text))
 }
 
 /// Texts one after the other in a buffer, to be searched together.
@@ -49,6 +50,18 @@ pub struct TextBlock<'a> {
     pub start: u32,
     /// The bytes of `all` before each that are no part of it.
     pub gap: u32,
+}
+
+impl<'a> TextBlock<'a> {
+    /// The bytes of each text, in turn.
+    pub fn each(self) -> impl Iterator<Item = &'a [u8]> {
+        let mut before = self.start;
+        self.ends.iter().map(move |end| {
+            let from = before.saturating_add(self.gap);
+            before = *end;
+            self.all.get(from as usize..*end as usize).unwrap_or_default()
+        })
+    }
 }
 
 /// Texts by row. A text met twice is kept once while that saves enough: once more than three
@@ -173,7 +186,7 @@ impl TextRows {
     /// or blank where `valid` says it has none: each text is kept as it comes, where it is. Both back when
     /// a row is out of the buffer.
     pub fn of_buffer(
-        text: Utf8,
+        mut text: Utf8,
         mut offsets: Vec<u32>,
         valid: impl Fn(usize) -> bool,
     ) -> Result<Self, (Utf8, Vec<u32>)> {
@@ -207,6 +220,8 @@ impl TextRows {
         if u32::try_from(rows).is_err() {
             return Err((text, offsets));
         }
+        // (a text pushed later starts where the last one ends)
+        text.truncate(from as usize);
         let blanks = held < rows;
         let mut row = 0;
         // the end of each text: the first offset ends none, nor does that of a blank
@@ -446,6 +461,15 @@ impl TextRows {
                 let count = block.len();
                 for (one, place) in some.iter_mut().zip(block) {
                     let t = in_page(part, gap, place)?;
+                    // (a page that is UTF-8 may have a text that is not, cut from the bytes beside it)
+                    let end = part.2.get(place).map_or(0, |end| *end as usize);
+                    if [t.first(), part.0.get(end)]
+                        .into_iter()
+                        .flatten()
+                        .any(|b| b & 0xc0 == 0x80)
+                    {
+                        return None;
+                    }
                     let tag = text_tag(t);
                     *one = (t, tag, out.index.first(tag));
                 }

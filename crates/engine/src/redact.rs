@@ -30,11 +30,12 @@ use std::path::{Path, PathBuf};
 
 use bicraft_data::m::shape::Shapes;
 use bicraft_model::SemanticModel;
-use bicraft_pbix::structural::{DataModelEditor, StructuralData};
+use bicraft_pbix::structural::{Again, DataModelEditor, StructuralData};
 use bicraft_vertipaq::CellValue;
 use serde_json::{Map, Value, json};
 
 use crate::params::{allow, opt_bool, opt_str, str_param};
+use crate::preview::store::StoredPart;
 use crate::redact_audit::Audit;
 use crate::redact_find::{
     Text, is_connection_string, is_format_word, is_placeholder, is_plain_word, is_strong_name, secrets_in,
@@ -43,6 +44,7 @@ use crate::redact_known::Known;
 use crate::redact_m::{Secret, Used, classify, secrets, used_names};
 use crate::redact_strip::{self as strip, Removed};
 use crate::redact_wide::{Doubt, Flow, Found, Kind as Reads, Query, Seen, may_hold, search, search_formula};
+use crate::write_memory::WriteMemory;
 use crate::{Session, Source, redact_patch};
 
 /// Shorter values are replaced at their places only, and not searched for in the written bytes
@@ -1833,6 +1835,34 @@ struct Outcome {
     data_values: usize,
     /// What could not be checked: a code ([`UNCHECKED`]) and where.
     unchecked: std::collections::BTreeSet<(&'static str, String)>,
+    /// What the stored rows take while they are cleaned and searched ([`Outcome::room`]).
+    memory: bicraft_mem::Reservation,
+    /// Where it is counted; `None`: the process'.
+    pool: Option<&'static bicraft_mem::Pool>,
+}
+
+impl Outcome {
+    /// Reserves what cleaning, then searching a copy of the `DataModel` `part` takes: the copy before and after, and its
+    /// backup read beside the one written.
+    fn room(&mut self, part: &bicraft_opc::Part) -> Result<(), String> {
+        let size = usize::try_from(part.len()).unwrap_or(usize::MAX);
+        let mut take = |all: usize| {
+            let more = all.saturating_sub(self.memory.bytes());
+            self.memory.grow(more, None, &mut |_| 0).map_err(|e| {
+                format!(
+                    "the copy of its stored rows needs about {} of memory, {e}",
+                    bicraft_mem::size_text(all)
+                )
+            })
+        };
+        take(size.saturating_mul(2))?;
+        let backup = {
+            let bytes = part.bytes().map_err(|e| e.to_string())?;
+            bicraft_pbix::structural::backup_size(&bytes).map_err(|e| e.to_string())?
+        };
+        let backup = usize::try_from(backup).unwrap_or(usize::MAX);
+        take(size.saturating_add(backup).saturating_mul(2))
+    }
 }
 
 /// What a copy may hold that could not be checked: its code in the answer, and its words. In the order of the
@@ -1988,7 +2018,12 @@ pub(crate) fn file_redact(s: &mut Session, p: &Value) -> Result<Value, String> {
         None => e,
     };
     let mut r = Redactor::default();
-    let mut done = Outcome::default();
+    let pool = s.preview.memory_pool();
+    let mut done = Outcome {
+        memory: pool.empty(bicraft_mem::Class::Io),
+        pool: Some(pool),
+        ..Outcome::default()
+    };
     done.notes.extend(crate::disk::interrupted_in(&opened));
     let written = match kind {
         Kind::Package => redact_package(&mut private, &mut r, &pout, data, &mut done),
@@ -2285,10 +2320,11 @@ fn redact_package(
             }
         } else if let Some(part) = package.get(bicraft_pbix::DATA_MODEL) {
             let name = part.name.clone();
-            let bytes = part.bytes().map_err(|e| e.to_string())?.into_owned();
-            if let Some((bytes, n)) = redact_data_model(&bytes, old, new, data, r, done)? {
+            let part = part.clone();
+            if let Some((bytes, n)) = redact_data_model(&part, old, new, data, r, done)? {
                 done.data_values = n;
-                package.put(&name, bytes, true);
+                // (in the copy once it is written, and no more in memory)
+                package.put_shared(&name, bytes);
             }
         }
     }
@@ -2520,6 +2556,7 @@ fn redact_project(
         }
         texts_of.apply_new().map_err(|e| e.to_string())?;
         if let Some(bytes) = &cache {
+            let bytes = &bytes.clone().into();
             let project =
                 bicraft_pbip::locate(&dir.join(format!("{name}.pbip"))).map_err(|e| e.to_string())?;
             bicraft_pbip::write_cache_abf(&project, bytes)
@@ -2648,14 +2685,20 @@ fn project_cache(
         shaped?
     };
     let new = crate::convert::align_with_cache(&new, &held);
-    let written = redact_data_model(&rows.bytes, &held, &new, data, r, done)?;
-    Ok(written.unwrap_or((rows.bytes, r.data.len())))
+    let part = bicraft_opc::Part::shared(bicraft_pbix::DATA_MODEL, rows.bytes);
+    match redact_data_model(&part, &held, &new, data, r, done)? {
+        Some(written) => Ok(written),
+        None => Ok((
+            part.bytes().map_err(|e| e.to_string())?.into_owned(),
+            r.data.len(),
+        )),
+    }
 }
 
 /// [`write_data_model`] of the model `new` in place of `old`, without what the backup keeps of deleted
 /// rows; `None`: it stays as it is.
 fn redact_data_model(
-    bytes: &[u8],
+    part: &bicraft_opc::Part,
     old: &SemanticModel,
     new: &SemanticModel,
     data: bool,
@@ -2663,25 +2706,34 @@ fn redact_data_model(
     done: &mut Outcome,
 ) -> Result<Option<(Vec<u8>, usize)>, String> {
     let limits = bicraft_pbix::DataModelLimits::default();
+    done.room(part)?;
+    // (only to be told before anything is written: the write counts its own, by ranges)
+    done.memory.set(0);
     // (the check says it when the data does not read)
-    let unused = crate::redact_rows::unused_texts(bytes, old).unwrap_or_default();
+    let unused = crate::redact_rows::unused_texts(part, old).unwrap_or_default();
     let mut again: Vec<String> = unused.into_iter().map(|(t, _)| t).collect();
     again.dedup();
     let written = if data || old != new || !again.is_empty() {
-        let (bytes, n, kept) = write_data_model(bytes, new, data, &again, r)?;
+        let (bytes, n, kept) = write_data_model(part, new, data, &again, r, done.pool)?;
         done.unchecked.extend(kept.into_iter().map(|t| ("data_kept", t)));
         Some((bytes, n))
     } else {
         None
     };
+    bicraft_mem::give_back();
+    done.room(part)?;
+    let bytes = match &written {
+        Some(_) => std::borrow::Cow::default(),
+        None => part.bytes().map_err(|e| e.to_string())?,
+    };
     // the files that a deleted table or column left
-    let now = written.as_ref().map_or(bytes, |(b, _)| b.as_slice());
+    let now = written.as_ref().map_or(&*bytes, |(b, _)| b.as_slice());
     let written = match bicraft_pbix::metadata_save::without_unlisted_files(now, &limits) {
         Ok(Some(clean)) => Some((clean, r.data.len())),
         // (the check tells those that stay)
         Ok(None) | Err(_) => written,
     };
-    let now = written.as_ref().map_or(bytes, |(b, _)| b.as_slice());
+    let now = written.as_ref().map_or(&*bytes, |(b, _)| b.as_slice());
     match bicraft_pbix::metadata_save::without_deleted_rows(now, &limits) {
         Ok(Some(clean)) => Ok(Some((clean, r.data.len()))),
         Ok(None) => Ok(written),
@@ -2698,14 +2750,22 @@ fn redact_data_model(
 /// the values their rows have. Returns its bytes, the number of distinct data values replaced and, with
 /// `data`, the tables whose texts were kept.
 fn write_data_model(
-    bytes: &[u8],
+    part: &bicraft_opc::Part,
     model: &SemanticModel,
     data: bool,
     again: &[String],
     r: &mut Redactor,
+    pool: Option<&'static bicraft_mem::Pool>,
 ) -> Result<(Vec<u8>, usize, Vec<String>), String> {
-    let editor =
-        DataModelEditor::open(bytes, &bicraft_pbix::DataModelLimits::default()).map_err(|e| e.to_string())?;
+    let pool = pool.unwrap_or_else(bicraft_mem::global);
+    let at = StoredPart::of(part);
+    let (memory, editor) = WriteMemory::open(pool, part, &at)?;
+    let count = |table: &str, column: &str, values: Again<'_>| memory.written_again(table, column, values);
+    let editor = editor.with_count(&count);
+    let ends = |out: bicraft_opc::FileBytes| {
+        at.settled()?;
+        out.into_vec().map_err(|e| e.to_string())
+    };
     let import: Vec<String> = model
         .tables
         .iter()
@@ -2744,9 +2804,9 @@ fn write_data_model(
     let changes = editor.changes_refreshing(model, &refresh);
     if changes.is_empty() {
         let out = editor
-            .write(model, &StructuralData::default())
+            .into_refreshed(model, StructuralData::default(), &[], &[], None)
             .map_err(|e| e.to_string())?;
-        return Ok((out, r.data.len(), kept));
+        return Ok((ends(out)?, r.data.len(), kept));
     }
     let stored: Vec<String> = changes
         .replaced_tables
@@ -2754,18 +2814,23 @@ fn write_data_model(
         .filter(|t| import.iter().any(|i| i.eq_ignore_ascii_case(t)))
         .cloned()
         .collect();
+    // (the values of every table are held until all are replaced)
+    let all = model.tables.iter().filter(|t| data && stored.contains(&t.name));
+    let sizes = all
+        .flat_map(|t| t.columns.iter().map(|c| editor.stored_size(&t.name, &c.name)))
+        .flatten()
+        .map(|(rows, dictionary)| crate::write_memory::read_bytes(rows, dictionary));
+    let values = pool.reserve(bicraft_mem::Class::Io, sizes.fold(0, usize::saturating_add));
+    let _values = values.map_err(|e| format!("the values to replace need memory {e}"))?;
     let ld = crate::pbix_struct::Load {
         stored,
+        pool: Some(pool),
+        // (each table is encoded once it is read, unless its values are to be replaced)
+        memory: (!data).then_some(&memory),
         ..crate::pbix_struct::Load::files(None)
     };
-    let mut g = crate::pbix_struct::gather(
-        &changes,
-        model,
-        &editor,
-        crate::pbix_struct::Stored::Bytes(bytes),
-        &ld,
-    )
-    .map_err(|e| format!("the redacted model cannot be written into this PBIX: {e}"))?;
+    let mut g = crate::pbix_struct::gather(&changes, model, &editor, part, &ld)
+        .map_err(|e| format!("the redacted model cannot be written into this PBIX: {e}"))?;
     if data {
         // Each distinct text in first-occurrence order: the same values as row by row.
         let mut redact = |values: &bicraft_vertipaq::CodedColumn| {
@@ -2789,12 +2854,13 @@ fn write_data_model(
             c.values = redact(&c.values)?;
         }
     }
+    let room = memory.encoding(&g.data, &g.encoded, &g.model, &editor, &refresh)?;
     let out = editor
+        .with_encoding_room(room)
+        .with_encoded(g.encoded)
         .into_refreshed(&g.model, g.data, &g.partitions, &refresh, None)
-        .map_err(|e| e.to_string())?
-        .into_vec()
         .map_err(|e| e.to_string())?;
-    Ok((out, r.data.len(), kept))
+    Ok((ends(out)?, r.data.len(), kept))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2902,7 +2968,10 @@ fn check(
         _ => {}
     }
     search_again(r, &again, done)?;
+    // (what the writing took is not to stay beside what the reading does)
+    bicraft_mem::give_back();
     let scanned = verify(r, again.model.as_ref(), written, done)?;
+    bicraft_mem::give_back();
     look_at_all(r, &again, written, data, done)?;
     Ok(scanned)
 }
@@ -2974,6 +3043,7 @@ fn look_at_all(
                     done.unchecked.insert(("data_unread", name.clone()));
                 }
             }
+            bicraft_mem::give_back();
             let Ok(editor) = DataModelEditor::open(bytes, &limits) else {
                 done.unchecked.insert(("data_unread", name.clone()));
                 continue;
@@ -3111,15 +3181,16 @@ fn verify(
             scan(&label, &bytes)?;
         }
         if name == "cache.abf" {
-            verify_data("cache.abf", &bytes, model, &mut scan, done)?;
-        }
-        if is_pkg {
+            let part = bicraft_opc::Part::new("cache.abf", bytes, true);
+            verify_data("cache.abf", &part, model, &mut scan, done)?;
+        } else if is_pkg {
             let pkg = bicraft_opc::Package::read_bytes(&bytes).map_err(|e| e.to_string())?;
+            drop(bytes);
             for part in &pkg.parts {
                 scan(&format!("part {}", part.name), part.name.as_bytes())?;
                 scan(&format!("part {}", part.name), &part.data)?;
                 if is_data_model(&part.name) {
-                    verify_data("DataModel", &part.data, model, &mut scan, done)?;
+                    verify_data("DataModel", part, model, &mut scan, done)?;
                 }
                 if is_mashup(&part.name) {
                     walk_mashup(&part.data, &mut |name, data| {
@@ -3149,13 +3220,13 @@ type Scan<'a> = dyn FnMut(&str, &[u8]) -> Result<(), String> + 'a;
 /// backup may hold compressed. What does not read is told in `done`.
 fn verify_data(
     name: &str,
-    part: &[u8],
+    part: &bicraft_opc::Part,
     model: Option<&SemanticModel>,
     scan: &mut Scan<'_>,
     done: &mut Outcome,
 ) -> Result<(), String> {
     let limits = bicraft_pbix::DataModelLimits::default();
-    let Ok((_, Some(abf))) = bicraft_pbix::read_data_model_keeping(part, &limits) else {
+    let Ok((_, Some(abf))) = bicraft_pbix::read_data_model_keeping(&part.data, &limits) else {
         done.unchecked.insert(("data_unread", name.into()));
         return Ok(());
     };
@@ -3176,14 +3247,20 @@ fn verify_data(
             done.unchecked.insert(("data_unread", name.into()));
         }
     }
+    // (read again below, by its own reader)
+    drop(abf);
     let Some(model) = model else { return Ok(()) };
     let mut survivor = None;
-    let read = crate::redact_rows::texts(part, model, &mut |table, column, all, unused| {
-        if unused {
-            done.unchecked.insert(("old_rows", format!("{table}[{column}]")));
-        }
-        scan(&format!("the {name}'s stored texts"), all.as_bytes())
-            .inspect_err(|e| survivor = Some(e.clone()))
+    // (the blocks are decompressed as the columns are read)
+    let store = crate::preview::open_part(part);
+    let read = store.and_then(|store| {
+        crate::redact_rows::texts(&store, model, &mut |table, column, all, unused| {
+            if unused {
+                done.unchecked.insert(("old_rows", format!("{table}[{column}]")));
+            }
+            scan(&format!("the {name}'s stored texts"), all.as_bytes())
+                .inspect_err(|e| survivor = Some(e.clone()))
+        })
     });
     match (survivor, read) {
         (Some(e), _) => Err(e),

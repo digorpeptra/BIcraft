@@ -93,13 +93,44 @@ export interface LegendView {
     rest: string[];
     /** The visual reads from right to left: the first entry is at the right. */
     reversed: boolean;
+    /** The entries stand one under the other, or on several lines: the bar runs down, and what is counted and scrolled is a line. */
+    down?: boolean;
+}
+
+/** The view of a legend of `count` lines `step` apart which shows `shown` of them from `first` on: `area` the box they stand in, `bar` its scroll bar's strip, `mark` its "+7" for the entries `rest`; null when all is shown. */
+export function legendLines(first: number, shown: number, count: number, step: number, area: number[], bar: number[], mark: number[], ink: string, rest: string[]): LegendView | null {
+    const last = count - shown;
+    if (last <= 0) {
+        return null;
+    }
+    const len = Math.min(Math.max((bar[3] * shown) / count, BAR_LEAST / 2), bar[3]);
+    return {
+        first,
+        last,
+        shown,
+        count,
+        step: r2(step),
+        area: area.map(r2),
+        bar: bar.map(r2),
+        thumb: [r2(((bar[3] - len) * first) / last), r2(len)],
+        ink,
+        mark: mark.map(r2),
+        rest: rest.slice(0, TIP).map((s) => clip(s, TIP_CHARS)),
+        reversed: false,
+        down: true,
+    };
+}
+
+/** The strip of a legend's bar that runs down from `top` to `foot`, its right edge at `right`. */
+export function legendStrip(right: number, top: number, foot: number): number[] {
+    return [right - BAR, top, BAR, Math.max(foot - top, 0)];
 }
 
 /** An entry a row draws: its index, its swatch's left and its name as it fits. */
 export interface Entry { i: number; x: number; name: string; }
 
-/** What a row draws: the entries, the "+7" and its left, the view of a row that overflows, and where its last entry ends. */
-export interface Row { entries: Entry[]; mark: { x: number; name: string } | null; view: LegendView | null; end: number; }
+/** What a row draws: the entries, the "+7" and its left, the view of a row that overflows, where its last entry ends, and whether it has no room for an entry or cuts the name of the first it shows (a title before it gives way). */
+export interface Row { entries: Entry[]; mark: { x: number; name: string } | null; view: LegendView | null; end: number; squeezed: boolean; }
 
 function clip(s: string, n: number): string {
     const a = Array.from(s);
@@ -149,10 +180,11 @@ export function legendRowOf(names: string[], short: (s: string) => string, at: P
         }
         return l;
     };
+    const squeezed = (l: Entry[]) => l.length === 0 || l[0].name !== short(names[l[0].i]);
     const all = fitted(0, at.right);
     if (all.length === n) {
         const tail = all[n - 1];
-        return { entries: all, mark: null, view: null, end: tail ? tail.x + wide(tail.name) : at.x0 };
+        return { entries: all, mark: null, view: null, end: tail ? tail.x + wide(tail.name) : at.x0, squeezed: false };
     }
     const end = at.right - estW("+" + n, at.size) - at.gap;
     const cut = (to: number): boolean => {
@@ -163,7 +195,8 @@ export function legendRowOf(names: string[], short: (s: string) => string, at: P
     if (n === 1 || !cut(end)) {
         // one entry, or no room for one and the mark: the first, cut
         labels = names.slice(0, 1).map(short);
-        return { entries: cut(at.right) ? fitted(0, at.right) : [], mark: null, view: null, end: at.right };
+        const one = cut(at.right) ? fitted(0, at.right) : [];
+        return { entries: one, mark: null, view: null, end: at.right, squeezed: squeezed(one) };
     }
     let last = n;
     let x = at.x0;
@@ -199,13 +232,14 @@ export function legendRowOf(names: string[], short: (s: string) => string, at: P
         rest: names.slice(0, first).concat(names.slice(first + shown)).slice(0, TIP).map((s) => clip(s, TIP_CHARS)),
         reversed: false,
     };
-    return { entries, mark: { x: mx, name: mark }, view, end: at.right };
+    return { entries, mark: { x: mx, name: mark }, view, end: at.right, squeezed: squeezed(entries) };
 }
 
 /** The legend on the other side of a visual `w` pixels wide. */
 export function mirrorLegend(v: LegendView, w: number): LegendView {
     const flip = (b: number[]) => [r2(w - b[0] - b[2]), b[1], b[2], b[3]];
-    return Object.assign({}, v, { area: flip(v.area), bar: flip(v.bar), mark: flip(v.mark), thumb: [r2(v.bar[2] - v.thumb[0] - v.thumb[1]), v.thumb[1]], reversed: !v.reversed });
+    const flipped = { area: flip(v.area), bar: flip(v.bar), mark: flip(v.mark) };
+    return Object.assign({}, v, flipped, v.down ? {} : { thumb: [r2(v.bar[2] - v.thumb[0] - v.thumb[1]), v.thumb[1]], reversed: !v.reversed });
 }
 
 /** The scroll bar of a visual's legend, and the entry the reader scrolled it to. */
@@ -249,12 +283,14 @@ export class LegendScroll {
         names.textContent = view.rest.join("\n");
         add(box(view.mark)).appendChild(names);
         const [x, y, w, h] = view.bar;
-        if (view.last <= 0 || w < BAR_LEAST) {
+        const down = view.down === true;
+        if (view.last <= 0 || (down ? h : w) < BAR_LEAST) {
             return;
         }
-        add({ x: x + view.thumb[0], y, width: view.thumb[1], height: h, rx: h / 2, fill: ink || view.ink, "pointer-events": "none" });
+        const [at, len] = view.thumb;
+        add({ x: down ? x : x + at, y: down ? y + at : y, width: down ? w : len, height: down ? len : h, rx: BAR / 2, fill: ink || view.ink, "pointer-events": "none" });
         const strip = add(Object.assign(box(view.bar), {
-            tabindex: 0, focusable: "true", role: "scrollbar", class: "bicraft-point", "aria-orientation": "horizontal", "aria-valuemin": 0, "aria-valuemax": view.last, "aria-valuenow": view.first,
+            tabindex: 0, focusable: "true", role: "scrollbar", class: "bicraft-point", "aria-orientation": down ? "vertical" : "horizontal", "aria-valuemin": 0, "aria-valuemax": view.last, "aria-valuenow": view.first,
             "aria-valuetext": `${view.first + 1}–${view.first + view.shown} / ${view.count}`, "aria-label": word(this.locale, "Scroll the legend"),
         }));
         strip.addEventListener("mousedown", (e: any) => this.press(e, strip));
@@ -290,7 +326,7 @@ export class LegendScroll {
             return;
         }
         // lines and pages (deltaMode 1 and 2) as pixels; sideways, right to left goes back
-        const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? v.area[2] : 1;
+        const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? v.area[v.down ? 3 : 2] : 1;
         const sideways = Math.abs(e.deltaX) > Math.abs(e.deltaY);
         this.wheeled += (sideways ? e.deltaX * (v.reversed ? -1 : 1) : e.deltaY) * unit;
         const step = Math.max(v.step, 1);
@@ -315,7 +351,9 @@ export class LegendScroll {
         e.preventDefault();
         e.stopPropagation();
         const back = v.reversed ? -1 : 1;
-        const at = e.clientX - strip.getBoundingClientRect().left;
+        const box = strip.getBoundingClientRect();
+        const along = (m: MouseEvent) => (v.down ? m.clientY : m.clientX);
+        const at = along(e) - (v.down ? box.top : box.left);
         const [t0, len] = v.thumb;
         if (at < t0 || at > t0 + len) {
             this.scrollTo(v.first + (at < t0 ? -1 : 1) * back * v.shown);
@@ -325,9 +363,9 @@ export class LegendScroll {
         if (typeof doc.addEventListener !== "function") {
             return;
         }
-        const free = Math.max(v.bar[2] - len, 1);
+        const free = Math.max(v.bar[v.down ? 3 : 2] - len, 1);
         const move = (m: MouseEvent) => {
-            this.scrollTo(v.first + Math.round(((m.clientX - e.clientX) / free) * v.last) * back);
+            this.scrollTo(v.first + Math.round(((along(m) - along(e)) / free) * v.last) * back);
         };
         const up = () => {
             doc.removeEventListener("mousemove", move);

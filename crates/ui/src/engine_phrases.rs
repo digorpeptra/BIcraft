@@ -22,6 +22,14 @@ pub(crate) const SAID: &[(&str, &str)] = &[
         "impossible d'annuler “{name}” : {why}",
     ),
     (
+        "Back without their rows, which a save or a refresh replaced and nothing kept: {names}. A refresh loads them from their source",
+        "De retour sans leurs lignes, qu'un enregistrement ou une actualisation a remplacées et que rien n'a gardées : {names}. Une actualisation les charge depuis leur source",
+    ),
+    (
+        "Back without their rows, which a save or a refresh replaced and nothing kept: {names}. A refresh loads them from their source; {path} is the file of before the last save",
+        "De retour sans leurs lignes, qu'un enregistrement ou une actualisation a remplacées et que rien n'a gardées : {names}. Une actualisation les charge depuis leur source ; {path} est le fichier d'avant le dernier enregistrement",
+    ),
+    (
         "cannot redo `{name}`: {why}",
         "impossible de rétablir “{name}” : {why}",
     ),
@@ -32,6 +40,61 @@ pub(crate) const SAID: &[(&str, &str)] = &[
     (
         "it would break what another editor did since: {name}",
         "cela casserait ce qu'une autre personne a fait depuis : {name}",
+    ),
+    (
+        "nothing was changed, read it again: {why}",
+        "rien n'a été modifié, rouvrez-le : {why}",
+    ),
+    // What a check of the contrast did not judge.
+    (
+        "page '{page}', {kind} {visual}: not judged ({detail})",
+        "page “{page}”, {kind} {visual} : non jugé ({detail})",
+    ),
+    ("no field bound", "aucun champ associé"),
+    (
+        "a visual BIcraft does not draw",
+        "un visuel que BIcraft ne dessine pas",
+    ),
+    (
+        "page '{page}', {kind} {visual}: without data, only what it draws empty is judged",
+        "page “{page}”, {kind} {visual} : sans données, seul ce qu'il dessine à vide est jugé",
+    ),
+    (
+        "page '{page}', {kind} {visual}: {n} axis texts not judged, in the grey BIcraft draws them whatever their colour is set to",
+        "page “{page}”, {kind} {visual} : {n} textes d'axe non jugés, dans le gris où BIcraft les dessine quelle que soit la couleur choisie",
+    ),
+    (
+        "page '{page}': {n} texts, the first {max} judged",
+        "page “{page}” : {n} textes, les {max} premiers jugés",
+    ),
+    (
+        "the theme's background `{color}` is not a hexadecimal colour: the theme is not judged",
+        "le fond du thème, “{color}”, n'est pas une couleur hexadécimale : le thème n'est pas jugé",
+    ),
+    (
+        "the theme's {part} `{color}` is not a hexadecimal colour: not judged",
+        "la valeur {part} du thème, “{color}”, n'est pas une couleur hexadécimale : non jugée",
+    ),
+    // Why a measure is slow.
+    (
+        "FILTER reads the whole table {table} row by row and filters by all its columns: a condition given to {name} reads only the columns it names",
+        "FILTER lit toute la table {table} ligne par ligne et filtre par toutes ses colonnes : une condition donnée à {name} ne lit que les colonnes qu'elle nomme",
+    ),
+    (
+        "FILTER reads the whole table {table} row by row and filters by all its columns: a condition given to {name} reads only the columns it names; here the figure can change, as the whole table also keeps the filters of the tables it is related to: try it and compare",
+        "FILTER lit toute la table {table} ligne par ligne et filtre par toutes ses colonnes : une condition donnée à {name} ne lit que les colonnes qu'elle nomme ; ici le résultat peut changer, car la table entière garde aussi les filtres des tables auxquelles elle est liée : essayez et comparez",
+    ),
+    (
+        "FILTER makes a copy of the rows of {table} that {name} then goes through: a condition given to CALCULATE reads only the columns it names",
+        "FILTER copie les lignes de {table}, que {name} parcourt ensuite : une condition donnée à CALCULATE ne lit que les colonnes qu'elle nomme",
+    ),
+    (
+        "{name} goes through {table} row by row for one column: {other} reads the column alone",
+        "{name} parcourt {table} ligne par ligne pour une seule colonne : {other} ne lit que la colonne",
+    ),
+    (
+        "{name} is computed again for each row of {table}, with all its columns as filters: go through the values it depends on instead, as VALUES of a column or SUMMARIZE of a few",
+        "{name} est recalculé à chaque ligne de {table}, avec toutes ses colonnes comme filtres : parcourez plutôt les valeurs dont il dépend, par VALUES d'une colonne ou SUMMARIZE de quelques-unes",
     ),
     ("nothing to undo", "rien à annuler"),
     ("nothing to redo", "rien à rétablir"),
@@ -924,5 +987,791 @@ pub(crate) const SAID: &[(&str, &str)] = &[
     (
         "the sign-in to {source} failed ({detail}): sign in again (Data source settings)",
         "la connexion à {source} a échoué ({detail}) : connectez-vous de nouveau dans Paramètres de source de données",
+    ),
+    // Combine files: what its files do not have in common.
+    (
+        "the column `{column}` of `{file}` is left out: the example file does not have it",
+        "la colonne “{column}” de “{file}” est laissée de côté : le fichier d'exemple ne l'a pas",
+    ),
+    (
+        "the column `{column}` of `{file}` and {n} more is left out: the example file does not have it",
+        "la colonne “{column}” de “{file}” (et autres fichiers : {n}) est laissée de côté : le fichier d'exemple ne l'a pas",
+    ),
+    (
+        "the column `{column}` is blank for the rows of `{file}`, which does not have it",
+        "la colonne “{column}” est vide pour les lignes de “{file}”, qui ne l'a pas",
+    ),
+    (
+        "the column `{column}` is blank for the rows of `{file}` and {n} more, which does not have it",
+        "la colonne “{column}” est vide pour les lignes de “{file}” (et autres fichiers : {n}), qui ne l'ont pas",
+    ),
+    (
+        "{n} more columns are not in every file",
+        "d'autres colonnes ne sont pas dans tous les fichiers : {n}",
+    ),
+    (
+        "the columns of {n} more files were not compared with the example's: a column only they have is left out",
+        "les colonnes d'autres fichiers ({n}) n'ont pas été comparées à celles de l'exemple : une colonne qu'ils sont seuls à avoir est laissée de côté",
+    ),
+    (
+        "the columns of the other files were not compared with the example's: {detail}",
+        "les colonnes des autres fichiers n'ont pas été comparées à celles de l'exemple : {detail}",
+    ),
+    // What a chart's analytics do not show, under its card (`bicraft_render::limits`).
+    (
+        "This line reads the first rows only: the result was cut before a visual calculation or \"Show value as\" was applied.",
+        "Cette ligne ne lit que les premières lignes : le résultat a été coupé avant d'appliquer un calcul visuel ou « Afficher la valeur comme ».",
+    ),
+    (
+        "Anomalies are not found on a line chart with a legend: remove the Legend field.",
+        "Les anomalies ne sont pas recherchées sur un graphique en courbes avec légende : retirez le champ Légende.",
+    ),
+    (
+        "Anomalies are found on a line chart with one value and no secondary value.",
+        "Les anomalies sont recherchées sur un graphique en courbes à une seule valeur, sans valeur secondaire.",
+    ),
+    (
+        "Anomalies are not found in small multiples.",
+        "Les anomalies ne sont pas recherchées dans les petits multiples.",
+    ),
+    (
+        "Too few values to find anomalies: at least four are needed.",
+        "Trop peu de valeurs pour rechercher les anomalies : il en faut au moins quatre.",
+    ),
+    (
+        "Too many points to find anomalies (over 100,000): use a coarser axis.",
+        "Trop de points pour rechercher les anomalies (plus de 100 000) : choisissez un axe moins fin.",
+    ),
+    (
+        "Anomalies are estimated from the first rows only: the result was cut.",
+        "Les anomalies sont estimées sur les premières lignes seulement : le résultat a été coupé.",
+    ),
+    (
+        "No forecast in small multiples.",
+        "Pas de prévision dans les petits multiples.",
+    ),
+    (
+        "A forecast needs one date or number field on a continuous X axis.",
+        "Une prévision demande un seul champ date ou nombre sur un axe X continu.",
+    ),
+    (
+        "No forecast: only a length in points is supported, and the file sets another unit.",
+        "Pas de prévision : seule une durée en points est prise en charge, et le fichier utilise une autre unité.",
+    ),
+    (
+        "No forecast: its settings in the file are not ones BIcraft reads.",
+        "Pas de prévision : ses réglages dans le fichier ne sont pas de ceux que BIcraft lit.",
+    ),
+    (
+        "Too few values to forecast: five, or two whole seasons and five more than a season.",
+        "Trop peu de valeurs pour une prévision : il en faut cinq, ou deux saisons entières et cinq de plus qu'une saison.",
+    ),
+    (
+        "Too many points to forecast (over 100,000): use a coarser axis.",
+        "Trop de points pour une prévision (plus de 100 000) : choisissez un axe moins fin.",
+    ),
+    (
+        "No forecast: the X axis' values are not at even steps, or too many are missing.",
+        "Pas de prévision : les valeurs de l'axe X ne sont pas à pas réguliers, ou il en manque trop.",
+    ),
+    (
+        "No forecast: the result was cut before its last rows.",
+        "Pas de prévision : le résultat a été coupé avant ses dernières lignes.",
+    ),
+    (
+        "Some legend series have no forecast: too few values, or values not at even steps.",
+        "Certaines séries de la légende n'ont pas de prévision : trop peu de valeurs, ou des valeurs à pas irréguliers.",
+    ),
+    (
+        "Only the first 12 legend series have a forecast.",
+        "Seules les 12 premières séries de la légende ont une prévision.",
+    ),
+    (
+        "The forecast stops at 1,000 points.",
+        "La prévision s'arrête à 1 000 points.",
+    ),
+    (
+        "No error bars on stacked bars in small multiples.",
+        "Pas de barres d'erreur sur des barres empilées dans les petits multiples.",
+    ),
+    (
+        "Error bars left out: their bounds could not be evaluated.",
+        "Barres d'erreur omises : leurs bornes n'ont pas pu être évaluées.",
+    ),
+    (
+        "No trend line on stacked bars, columns and areas.",
+        "Pas de courbe de tendance sur des barres, colonnes ou aires empilées.",
+    ),
+    (
+        "A constant line on the value axis is not drawn on a 100% chart.",
+        "Une ligne constante sur l'axe des valeurs n'est pas dessinée sur un graphique 100 %.",
+    ),
+    (
+        "A constant line on the X axis is drawn on a scatter chart, or on a line, area or column chart with a continuous number axis.",
+        "Une ligne constante sur l'axe X est dessinée sur un nuage de points, ou sur des courbes, aires ou colonnes à axe numérique continu.",
+    ),
+    // The names of the checks of a model and a report: Microsoft's best-practice rules, after their kind, then BIcraft's.
+    ("[Performance] {why}", "[Performances] {why}"),
+    ("[DAX Expressions] {why}", "[Expressions DAX] {why}"),
+    ("[Error Prevention] {why}", "[Prévention des erreurs] {why}"),
+    ("[Maintenance] {why}", "[Entretien] {why}"),
+    ("[Naming Conventions] {why}", "[Noms] {why}"),
+    ("[Formatting] {why}", "[Mise en forme] {why}"),
+    (
+        "Do not use floating point data types",
+        "N'utilisez pas de types à virgule flottante",
+    ),
+    (
+        "Set IsAvailableInMdx to false on non-attribute columns",
+        "Mettez IsAvailableInMdx à false sur les colonnes qui ne servent pas d'attribut",
+    ),
+    (
+        "Avoid bi-directional relationships against high-cardinality columns",
+        "Évitez les relations dans les deux sens sur des colonnes de nombreuses valeurs différentes",
+    ),
+    (
+        "Reduce usage of long-length columns with high cardinality",
+        "Limitez les colonnes de longs textes à forte cardinalité",
+    ),
+    ("Split date and time", "Séparez la date et l'heure"),
+    (
+        "Large tables should be partitioned",
+        "Une grande table devrait avoir plusieurs partitions",
+    ),
+    (
+        "Reduce usage of calculated columns that use the RELATED function",
+        "Limitez les colonnes calculées qui utilisent la fonction RELATED",
+    ),
+    (
+        "Consider a star-schema instead of a snowflake architecture",
+        "Préférez un schéma en étoile à un schéma en flocon",
+    ),
+    (
+        "Model should have a date table",
+        "Le modèle devrait avoir une table de dates",
+    ),
+    (
+        "Date/calendar tables should be marked as a date table",
+        "Une table de dates devrait être marquée comme telle",
+    ),
+    ("Remove auto-date table", "Retirez la table de dates automatique"),
+    (
+        "Avoid excessive bi-directional or many-to-many relationships",
+        "Évitez trop de relations dans les deux sens ou plusieurs à plusieurs",
+    ),
+    (
+        "Limit row level security (RLS) logic",
+        "Simplifiez la sécurité au niveau des lignes (RLS)",
+    ),
+    (
+        "Consider using aggregations if using Direct Query in Power BI",
+        "Avec des requêtes directes (DirectQuery) dans Power BI, pensez aux agrégations",
+    ),
+    (
+        "Minimize Power Query transformations",
+        "Réduisez les transformations Power Query",
+    ),
+    (
+        "Avoid using many-to-many relationships on tables used for dynamic row level security",
+        "Évitez les relations plusieurs à plusieurs sur les tables de la sécurité dynamique au niveau des lignes",
+    ),
+    (
+        "Unpivot pivoted (month) data",
+        "Dépivotez les données qui ont une colonne par mois",
+    ),
+    (
+        "Many-to-many relationships should be single-direction",
+        "Une relation plusieurs à plusieurs devrait filtrer dans un seul sens",
+    ),
+    (
+        "Reduce usage of calculated tables",
+        "Limitez les tables calculées",
+    ),
+    (
+        "Remove redundant columns in related tables",
+        "Retirez les colonnes répétées dans des tables liées",
+    ),
+    (
+        "Measures using time intelligence and model is using Direct Query",
+        "Des mesures comparent des périodes alors que le modèle fait des requêtes directes (DirectQuery)",
+    ),
+    (
+        "Reduce number of calculated columns",
+        "Réduisez le nombre de colonnes calculées",
+    ),
+    (
+        "Check if bi-directional and many-to-many relationships are valid",
+        "Vérifiez les relations dans les deux sens et plusieurs à plusieurs",
+    ),
+    (
+        "Check if dynamic row level security (RLS) is necessary",
+        "Vérifiez que la sécurité dynamique au niveau des lignes (RLS) est nécessaire",
+    ),
+    (
+        "Column references should be fully qualified",
+        "Nommez une colonne avec sa table",
+    ),
+    (
+        "Measure references should be unqualified",
+        "Nommez une mesure sans sa table",
+    ),
+    (
+        "No two measures should have the same definition",
+        "Deux mesures ne devraient pas avoir la même définition",
+    ),
+    (
+        "Use the TREATAS function instead of INTERSECT for virtual relationships",
+        "Pour une relation virtuelle, préférez la fonction TREATAS à INTERSECT",
+    ),
+    (
+        "Use the DIVIDE function for division",
+        "Pour diviser, utilisez la fonction DIVIDE",
+    ),
+    ("Avoid using the IFERROR function", "Évitez la fonction IFERROR"),
+    (
+        "Measures should not be direct references of other measures",
+        "Une mesure ne devrait pas seulement reprendre une autre mesure",
+    ),
+    (
+        "Filter column values with proper syntax",
+        "Filtrez les valeurs d'une colonne par une condition sur la colonne",
+    ),
+    (
+        "Filter measure values by columns, not tables",
+        "Filtrez les valeurs d'une mesure par des colonnes, pas par une table",
+    ),
+    (
+        "Inactive relationships that are never activated",
+        "Relations inactives qu'aucune formule n'active",
+    ),
+    ("Avoid using '1-(x/y)' syntax", "Évitez l'écriture '1-(x/y)'"),
+    (
+        "The EVALUATEANDLOG function should not be used in production models",
+        "La fonction EVALUATEANDLOG n'a pas sa place dans un modèle publié",
+    ),
+    (
+        "Data columns must have a source column",
+        "Une colonne de données doit avoir une colonne source",
+    ),
+    (
+        "Expression-reliant objects must have an expression",
+        "Un objet calculé doit avoir une expression",
+    ),
+    (
+        "Avoid structured data sources with provider partitions",
+        "Évitez les sources de données structurées avec des partitions de fournisseur",
+    ),
+    (
+        "Avoid the USERELATIONSHIP function and RLS against the same table",
+        "N'utilisez pas la fonction USERELATIONSHIP sur une table soumise à la RLS",
+    ),
+    (
+        "Relationship columns should be of the same data type",
+        "Les colonnes d'une relation devraient être du même type de données",
+    ),
+    (
+        "Avoid invalid characters in names",
+        "Évitez les caractères non valides dans les noms",
+    ),
+    (
+        "Avoid invalid characters in descriptions",
+        "Évitez les caractères non valides dans les descriptions",
+    ),
+    (
+        "Set IsAvailableInMdx to true on necessary columns",
+        "Mettez IsAvailableInMdx à true sur les colonnes qui en ont besoin",
+    ),
+    ("Remove unnecessary columns", "Retirez les colonnes inutiles"),
+    ("Remove unnecessary measures", "Retirez les mesures inutiles"),
+    (
+        "Fix referential integrity violations",
+        "Corrigez les clés qui n'ont pas de ligne dans la table liée",
+    ),
+    (
+        "Remove data sources not referenced by any partitions",
+        "Retirez les sources de données qu'aucune partition n'utilise",
+    ),
+    ("Remove roles with no members", "Retirez les rôles sans membre"),
+    (
+        "Ensure tables have relationships",
+        "Vérifiez que chaque table a une relation",
+    ),
+    (
+        "Visible objects with no description",
+        "Objets visibles sans description",
+    ),
+    ("Perspectives with no objects", "Perspectives sans objet"),
+    (
+        "Calculation groups with no calculation items",
+        "Groupes de calcul sans élément de calcul",
+    ),
+    (
+        "Partition name should match table name for single partition tables",
+        "La partition unique d'une table devrait porter le nom de la table",
+    ),
+    (
+        "Object names must not contain special characters",
+        "Un nom d'objet ne doit pas contenir de caractères spéciaux",
+    ),
+    (
+        "Trim object names",
+        "Retirez les espaces au début et à la fin des noms",
+    ),
+    (
+        "Format flag columns as Yes/No value strings",
+        "Écrivez les colonnes d'indicateurs en Oui/Non",
+    ),
+    (
+        "Objects should not start or end with a space",
+        "Un nom ne devrait ni commencer ni finir par une espace",
+    ),
+    (
+        "Provide format string for \"Date\" columns",
+        "Donnez un format aux colonnes de dates",
+    ),
+    (
+        "Provide format string for \"Month\" columns",
+        "Donnez un format aux colonnes de mois",
+    ),
+    (
+        "Provide format string for measures",
+        "Donnez un format aux mesures",
+    ),
+    (
+        "Do not summarize numeric columns",
+        "Ne résumez pas les colonnes de nombres",
+    ),
+    (
+        "Percentages should be formatted with thousands separators and 1 decimal",
+        "Un pourcentage devrait avoir des séparateurs de milliers et une décimale",
+    ),
+    (
+        "Whole numbers should be formatted with thousands separators and no decimals",
+        "Un nombre entier devrait avoir des séparateurs de milliers et aucune décimale",
+    ),
+    (
+        "Relationship columns should be of integer data type",
+        "Les colonnes d'une relation devraient être des nombres entiers",
+    ),
+    (
+        "Add data category for columns",
+        "Donnez une catégorie de données aux colonnes",
+    ),
+    ("Hide foreign keys", "Masquez les clés étrangères"),
+    ("Mark primary keys", "Marquez les clés primaires"),
+    (
+        "Hide fact table columns",
+        "Masquez les colonnes des tables de faits",
+    ),
+    (
+        "First letter of objects must be capitalized",
+        "Le nom d'un objet doit commencer par une majuscule",
+    ),
+    (
+        "Month (as a string) must be sorted",
+        "Une colonne de noms de mois doit avoir un ordre de tri",
+    ),
+    (
+        "A visual's field or sort is missing from the model",
+        "Un champ ou le tri d'un visuel manque au modèle",
+    ),
+    (
+        "A visual, page or report filter is on a field missing from the model",
+        "Un filtre de visuel, de page ou de rapport porte sur un champ absent du modèle",
+    ),
+    (
+        "A drillthrough or tooltip page is bound to a field missing from the model",
+        "Une page d'extraction ou d'info-bulle dépend d'un champ absent du modèle",
+    ),
+    (
+        "Conditional formatting uses a field missing from the model",
+        "Une mise en forme conditionnelle utilise un champ absent du modèle",
+    ),
+    (
+        "A field parameter lists a field missing from the model",
+        "Un paramètre de champs cite un champ absent du modèle",
+    ),
+    (
+        "A bookmark refers to a field missing from the model",
+        "Un signet cite un champ absent du modèle",
+    ),
+    (
+        "A report, page or visual property refers to a field missing from the model",
+        "Une propriété du rapport, d'une page ou d'un visuel cite un champ absent du modèle",
+    ),
+    (
+        "A visual names a field by a queryRef of another field",
+        "Un visuel nomme un champ par la référence (queryRef) d'un autre",
+    ),
+    (
+        "Formatting is keyed to a queryRef no field of the visual has",
+        "Une mise en forme vise une référence (queryRef) qu'aucun champ du visuel n'a",
+    ),
+    (
+        "A visual interaction names a visual that is not on the page",
+        "Une interaction cite un visuel qui n'est pas sur la page",
+    ),
+    (
+        "A bookmark holds the state of other pages than its own",
+        "Un signet garde l'état d'autres pages que la sienne",
+    ),
+    (
+        "Two active relationships between the same tables",
+        "Deux relations actives entre les mêmes tables",
+    ),
+    (
+        "A filter reaches a table by two paths of active relationships",
+        "Un filtre atteint une table par deux chemins de relations actives",
+    ),
+    (
+        "A relationship's key columns have different data types",
+        "Les colonnes d'une relation ont des types de données différents",
+    ),
+    (
+        "A column is sorted by itself or by a cycle of sort-by columns",
+        "Une colonne est triée par elle-même, ou par des colonnes qui se trient l'une l'autre",
+    ),
+    (
+        "A sort-by column has more than one value for one value of the column it sorts",
+        "Une colonne de tri a plusieurs valeurs pour une même valeur de la colonne triée",
+    ),
+    (
+        "A measure has both a static and a dynamic format string",
+        "Une mesure a un format fixe et un format dynamique",
+    ),
+    (
+        "A visible measure is in a hidden table",
+        "Une mesure visible est dans une table masquée",
+    ),
+    (
+        "The one side of a relationship has a value twice or a blank",
+        "Le côté un d'une relation a une valeur en double ou un vide",
+    ),
+    (
+        "The two columns of a relationship have no value in common",
+        "Les deux colonnes d'une relation n'ont aucune valeur en commun",
+    ),
+    (
+        "DAX compares a column with a text it does not hold",
+        "Une formule DAX compare une colonne à un texte qu'elle ne contient pas",
+    ),
+    (
+        "A calculated table or column shows a role what it filters elsewhere",
+        "Une table calculée ou une colonne calculée montre à un rôle ce qui lui est filtré ailleurs",
+    ),
+    (
+        "A query names a step, query or parameter that does not exist",
+        "Une requête cite une étape, une requête ou un paramètre qui n'existe pas",
+    ),
+    (
+        "Two pages have the same name or display name",
+        "Deux pages ont le même nom",
+    ),
+    (
+        "Two visuals of a page have the same name",
+        "Deux visuels d'une page ont le même nom",
+    ),
+    ("A visual lies outside its page", "Un visuel est hors de sa page"),
+    ("A visual has no size", "Un visuel n'a pas de taille"),
+    // The errors of DAX while it is computed, in a visual too.
+    ("measure [{name}]: {why}", "mesure [{name}] : {why}"),
+    ("unknown measure [{name}]", "mesure [{name}] inconnue"),
+    (
+        "unknown column '{table}'[{name}]",
+        "colonne '{table}'[{name}] inconnue",
+    ),
+    (
+        "[{name}] is neither a measure nor a column in row context",
+        "[{name}] n'est ni une mesure ni une colonne de la ligne lue",
+    ),
+    (
+        "circular dependency: {detail}",
+        "dépendance circulaire : {detail}",
+    ),
+    (
+        "the expression nests too deeply",
+        "l'expression a trop de niveaux imbriqués",
+    ),
+    (
+        "measure references nest too deeply",
+        "les mesures s'appellent sur trop de niveaux",
+    ),
+    (
+        "the expression does not parse: {detail}",
+        "l'expression ne se lit pas : {detail}",
+    ),
+    (
+        "{function}() is not evaluated by the preview",
+        "{function}() n'est pas calculée par l'aperçu de BIcraft",
+    ),
+    (
+        "{function}(): the date is out of range",
+        "{function}() : la date est hors limites",
+    ),
+    ("date out of range", "date hors limites"),
+    (
+        "an argument of DATE() is out of range",
+        "un argument de DATE() est hors limites",
+    ),
+    (
+        "{function}(): the result is not a number",
+        "{function}() : le résultat n'est pas un nombre",
+    ),
+    (
+        "{function}(): the text was not found",
+        "{function}() : le texte n'a pas été trouvé",
+    ),
+    (
+        "{function}(): the percentile is out of range",
+        "{function}() : le centile est hors limites",
+    ),
+    ("{function}() of text values", "{function}() sur des textes"),
+    (
+        "{function}() of a number that is not positive",
+        "{function}() d'un nombre qui n'est pas positif",
+    ),
+    (
+        "{function}() with a missing argument",
+        "il manque un argument à {function}()",
+    ),
+    (
+        "{function}() of something other than a column",
+        "{function}() attend une colonne",
+    ),
+    (
+        "{function}() cannot work with values of type Boolean: count with IF(<condition>, 1, 0)",
+        "{function}() n'accepte pas les valeurs vrai/faux : comptez avec IF(<condition>, 1, 0)",
+    ),
+    (
+        "{function}() needs a calendar: week functions only work with calendar-based time intelligence",
+        "{function}() a besoin d'un calendrier : les fonctions de semaine ne marchent qu'avec un calendrier du modèle",
+    ),
+    (
+        "{function}() builds more than {n} rows",
+        "{function}() fait plus de {n} lignes",
+    ),
+    (
+        "cannot convert value '{value}' of type Text to type Number",
+        "impossible de convertir en nombre le texte '{value}'",
+    ),
+    (
+        "cannot convert a text value to True/False",
+        "impossible de convertir un texte en vrai/faux",
+    ),
+    (
+        "cannot compare a text value with a number",
+        "impossible de comparer un texte à un nombre",
+    ),
+    (
+        "cannot compare True/False with a number",
+        "impossible de comparer vrai/faux à un nombre",
+    ),
+    (
+        "a single value for column {column} cannot be determined (no row context)",
+        "la colonne {column} a plusieurs valeurs ici : agrégez-la",
+    ),
+    ("SQRT() of a negative number", "SQRT() d'un nombre négatif"),
+    ("MOD(): division by zero", "MOD() : division par zéro"),
+    (
+        "RANDBETWEEN(): the smallest number is above the largest",
+        "RANDBETWEEN() : le plus petit nombre dépasse le plus grand",
+    ),
+    (
+        "GENERATESERIES(): the increment must be a positive number",
+        "GENERATESERIES() : le pas doit être un nombre positif",
+    ),
+    (
+        "RATE() does not converge: try another guess",
+        "RATE() ne trouve pas de taux : essayez une autre estimation de départ",
+    ),
+    (
+        "XIRR(): no rate makes these cash flows worth 0",
+        "XIRR() : aucun taux n'annule ces flux",
+    ),
+    (
+        "RELATED({name}) needs a row context of a related table",
+        "RELATED({name}) doit être dans une formule qui lit les lignes d'une table liée",
+    ),
+    (
+        "USERELATIONSHIP cannot be used under a role that limits the rows of the table it leads to",
+        "USERELATIONSHIP ne s'utilise pas sous un rôle qui limite les lignes de la table visée",
+    ),
+    (
+        "there is no measure reference in the current context to be applied as SELECTEDMEASURE",
+        "SELECTEDMEASURE n'a ici aucune mesure à reprendre",
+    ),
+    (
+        "a text value longer than {n} bytes",
+        "un texte de plus de {n} octets",
+    ),
+    (
+        "it refers to a visual calculation that has no value",
+        "elle dépend d'un calcul visuel sans valeur",
+    ),
+    (
+        "the calendar '{name}' has no category",
+        "le calendrier '{name}' n'a pas de catégorie",
+    ),
+    (
+        "the filter does not parse: {detail}",
+        "le filtre ne se lit pas : {detail}",
+    ),
+    // What the engine refuses, met from the window: nothing open, a name, a file; and what the check of a report says.
+    (
+        "no report is open (open a PBIX, PBIT or PBIP project with file.open, or run report.new)",
+        "aucun rapport n'est ouvert : ouvrez un fichier PBIX, PBIT ou PBIP, ou créez un rapport",
+    ),
+    (
+        "no file is open (run file.open first)",
+        "aucun fichier n'est ouvert",
+    ),
+    (
+        "`{name}` is not a field like Sales[Amount], [Total Sales] or Sum(Sales[Amount])",
+        "“{name}” n'est pas un champ comme Sales[Amount], [Total Sales] ou Sum(Sales[Amount])",
+    ),
+    (
+        "{path}: no such file or folder",
+        "{path} : ce fichier ou ce dossier n'existe pas",
+    ),
+    ("{path}: not a file", "{path} : ce n'est pas un fichier"),
+    (
+        "cannot write {path}: it is a folder, not a file",
+        "impossible d'écrire {path} : c'est un dossier, pas un fichier",
+    ),
+    (
+        "`{name}` is not an http or https URL",
+        "“{name}” n'est pas une adresse http ou https",
+    ),
+    (
+        "the model has no culture `{name}` (cultures: {names}; add one with culture.add)",
+        "le modèle n'a pas la culture “{name}” (cultures : {names})",
+    ),
+    (
+        "the model already has the culture `{name}`",
+        "le modèle a déjà la culture “{name}”",
+    ),
+    (
+        "not an image BIcraft reads (PNG, JPEG, GIF, WebP, BMP or SVG, by its content)",
+        "BIcraft ne lit pas cette image : il lit PNG, JPEG, GIF, WebP, BMP et SVG, selon le contenu du fichier",
+    ),
+    ("the image is empty", "l'image est vide"),
+    ("no data point is given", "aucun point de données n'est choisi"),
+    (
+        "`{name}`: a function name has only letters, digits, underscores and periods (no spaces)",
+        "“{name}” : un nom de fonction n'a que des lettres, des chiffres, des traits de soulignement et des points, sans espace",
+    ),
+    (
+        "`{name}`: a function name cannot start with a digit",
+        "“{name}” : un nom de fonction ne commence pas par un chiffre",
+    ),
+    ("a function name must not be empty", "donnez un nom à la fonction"),
+    ("`{name}` is a reserved word", "“{name}” est un mot réservé"),
+    (
+        "the source gives a table without columns (an empty sheet or file): there is nothing to load",
+        "la source donne une table sans colonne (une feuille ou un fichier vide) : il n'y a rien à charger",
+    ),
+    (
+        "the query defines no measure or function (DEFINE MEASURE Table[Name] = …, DEFINE FUNCTION Name = ( … ) => …)",
+        "la requête ne définit ni mesure ni fonction (DEFINE MEASURE, DEFINE FUNCTION)",
+    ),
+    (
+        "a layout's name must not be empty",
+        "donnez un nom à la disposition",
+    ),
+    (
+        "a layout named `{name}` already exists",
+        "une disposition “{name}” existe déjà",
+    ),
+    (
+        "a shared expression named `{name}` already exists",
+        "une expression partagée “{name}” existe déjà",
+    ),
+    (
+        "calculation group `{table}` already has an item named `{name}`",
+        "le groupe de calcul “{table}” a déjà un élément “{name}”",
+    ),
+    (
+        "a macro is being recorded already: macro.stop ends it",
+        "une macro est déjà en cours d'enregistrement : arrêtez-la d'abord",
+    ),
+    (
+        "no macro is being recorded: macro.record starts one",
+        "aucune macro n'est en cours d'enregistrement",
+    ),
+    (
+        "a macro's name has 1 to {max} characters, on one line",
+        "le nom d'une macro a de 1 à {max} caractères, sur une ligne",
+    ),
+    (
+        "an identity's name has 1 to {max} characters, without control characters",
+        "le nom d'une identité a de 1 à {max} caractères",
+    ),
+    (
+        "nothing is saved yet: save the session as a .pbix or .pbip file first (file.save_as)",
+        "rien n'est encore enregistré : enregistrez d'abord un fichier .pbix ou .pbip",
+    ),
+    (
+        "auto-recovery is off for this session",
+        "la récupération automatique est désactivée",
+    ),
+    (
+        "annotation name must not be empty",
+        "donnez un nom à l'annotation",
+    ),
+    ("bookmark name must not be empty", "donnez un nom au signet"),
+    (
+        "bookmark group name must not be empty",
+        "donnez un nom au groupe de signets",
+    ),
+    (
+        "calculation item name must not be empty",
+        "donnez un nom à l'élément de calcul",
+    ),
+    (
+        "hierarchy name must not be empty",
+        "donnez un nom à la hiérarchie",
+    ),
+    ("level name must not be empty", "donnez un nom au niveau"),
+    (
+        "perspective name must not be empty",
+        "donnez un nom à la perspective",
+    ),
+    ("query name must not be empty", "donnez un nom à la requête"),
+    (
+        "query group name must not be empty",
+        "donnez un nom au groupe de requêtes",
+    ),
+    (
+        "shared expression name must not be empty",
+        "donnez un nom à l'expression partagée",
+    ),
+    ("model name must not be empty", "donnez un nom au modèle"),
+    (
+        "the report has no page; Power BI needs at least one",
+        "le rapport n'a pas de page ; il en faut au moins une à Power BI",
+    ),
+    ("duplicate page name `{name}`", "deux pages ont le nom “{name}”"),
+    (
+        "duplicate visual name `{name}`",
+        "deux visuels ont le nom “{name}”",
+    ),
+    ("the page has no size", "la page n'a pas de taille"),
+    ("the visual has no size", "le visuel n'a pas de taille"),
+    (
+        "the visual lies entirely outside the page",
+        "le visuel est tout entier hors de la page",
+    ),
+    (
+        "its group `{name}` is not on the page",
+        "son groupe “{name}” n'est pas sur la page",
+    ),
+    (
+        "the active page `{name}` does not exist",
+        "la page active “{name}” n'existe pas",
+    ),
+    // No report beside a model.
+    (
+        "no report is open: run report.new to start one",
+        "aucun rapport n'est ouvert : créez-en un",
     ),
 ];

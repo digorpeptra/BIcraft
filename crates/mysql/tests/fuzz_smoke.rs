@@ -1,6 +1,6 @@
 //! Fuzz smoke test: mutated server packet streams must give `Err` or values, never a panic, a
 //! hang or an unbounded allocation. Mirrors the `mysql_packets` cargo-fuzz target
-//! (docs/dev/fuzzing.md).
+//! (docs/dev/checks.md, "The smoke tests").
 
 use bicraft_mysql::fake::{Col, Out, binary_result_set, err, greeting, ok, result_set};
 use bicraft_mysql::proto::{

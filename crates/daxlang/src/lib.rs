@@ -489,6 +489,38 @@ pub fn call_at(text: &str, cursor: usize) -> Option<(String, usize)> {
     None
 }
 
+/// What a function's parameter takes, for the order of the suggestions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Takes {
+    #[default]
+    Any,
+    /// A reference to a column (`SUM`).
+    Column,
+    /// A reference to a column or to a table (`ALL`).
+    TableOrColumn,
+}
+
+impl Takes {
+    /// From the word of `dax.functions` (`takes` of a parameter).
+    pub fn from_word(word: Option<&str>) -> Self {
+        match word {
+            Some("column") => Takes::Column,
+            Some("table_or_column") => Takes::TableOrColumn,
+            _ => Takes::Any,
+        }
+    }
+}
+
+/// What the argument at byte `cursor` of `text` takes, by the signatures of `funcs`.
+pub fn takes_at(text: &str, cursor: usize, funcs: &[Func]) -> Takes {
+    call_at(text, cursor)
+        .and_then(|(name, arg)| {
+            let f = funcs.iter().find(|f| f.name.eq_ignore_ascii_case(&name))?;
+            f.takes.get(param_index(f, arg)?).copied()
+        })
+        .unwrap_or_default()
+}
+
 /// One DAX function of the engine's list (`dax.functions`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Func {
@@ -496,6 +528,8 @@ pub struct Func {
     pub signature: String,
     /// (name, optional, repeating) of each parameter.
     pub params: Vec<(String, bool, bool)>,
+    /// What each parameter takes (shorter than `params`: anything).
+    pub takes: Vec<Takes>,
     /// BIcraft's one-sentence description, in English and in French (empty: none).
     pub description: (String, String),
 }
@@ -571,7 +605,8 @@ fn rank(prefix: &str, key: &str) -> Option<u8> {
 
 /// The suggestions for `want`: names that start with what is typed first, then those that
 /// contain it, each group in alphabetical order. `home` is the expression's table: its columns
-/// come bare with `[` when `columns_bare` (a calculated column's row context).
+/// come bare with `[` when `columns_bare` (a calculated column's row context). Where the argument `takes` a column,
+/// columns come before everything else, and `[` lists those of every table.
 pub fn suggestions(
     want: &Want,
     names: &Names,
@@ -579,6 +614,7 @@ pub fn suggestions(
     keywords: &[String],
     home: Option<&str>,
     columns_bare: bool,
+    takes: Takes,
 ) -> Vec<Suggestion> {
     let mut out: Vec<(u8, String, Suggestion)> = Vec::new();
     let mut push = |r: Option<u8>, key: &str, insert: String, kind: Kind| {
@@ -646,6 +682,10 @@ pub fn suggestions(
                     for c in cols {
                         push(rank(prefix, c), c, format!("{lead}{}", bracket(c)), Kind::Column);
                     }
+                } else if table.is_none() && takes != Takes::Any {
+                    for c in cols {
+                        push(rank(prefix, c), c, column_ref(t, c), Kind::Column);
+                    }
                 }
                 if table.is_none() || this {
                     for m in measures {
@@ -655,8 +695,15 @@ pub fn suggestions(
             }
         }
     }
+    let group = |k: Kind| match (takes, k) {
+        (Takes::Any, _) | (_, Kind::Column) | (Takes::TableOrColumn, Kind::Table) => 0,
+        (_, Kind::Table) => 1,
+        _ => 2,
+    };
     out.sort_by(|a, b| {
-        a.0.cmp(&b.0)
+        group(a.2.kind)
+            .cmp(&group(b.2.kind))
+            .then_with(|| a.0.cmp(&b.0))
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.kind.cmp(&b.2.kind))
     });
@@ -899,7 +946,7 @@ mod tests {
         ];
         let kw = vec!["RETURN".to_string()];
         let labels = |w: Want| -> Vec<String> {
-            suggestions(&w, &names, &funcs, &kw, Some("Sales"), true)
+            suggestions(&w, &names, &funcs, &kw, Some("Sales"), true, Takes::Any)
                 .into_iter()
                 .map(|s| s.insert)
                 .collect()
@@ -926,6 +973,52 @@ mod tests {
         );
         // contains after starts-with
         assert_eq!(labels(Want::Word("ou".into())), ["'Sales'[Amount]"]);
+    }
+
+    /// Inside `SUM(`, what starts with the letters typed is a column before a function (G1345); elsewhere, as before.
+    #[test]
+    fn columns_come_first_where_an_argument_takes_one() {
+        let func = |name: &str, takes: &[Takes]| Func {
+            name: name.into(),
+            params: takes.iter().map(|_| ("p".to_string(), false, false)).collect(),
+            takes: takes.to_vec(),
+            ..Func::default()
+        };
+        let funcs = [
+            func("FACT", &[Takes::Any]),
+            func("SUM", &[Takes::Column]),
+            func("ALL", &[Takes::TableOrColumn]),
+        ];
+        let table = |t: &str, c: &[&str]| (t.to_string(), c.iter().map(|c| c.to_string()).collect(), vec![]);
+        let names = Names {
+            tables: vec![
+                table("Trips", &["Base fare", "Fare"]),
+                table("Factory", &["Town"]),
+            ],
+        };
+        let first = |text: &str| -> Vec<String> {
+            let cx = context(text, text.len(), false).unwrap();
+            let takes = takes_at(text, text.len(), &funcs);
+            suggestions(&cx.want, &names, &funcs, &[], None, false, takes)
+                .into_iter()
+                .map(|s| s.insert)
+                .collect()
+        };
+        assert_eq!(
+            first("SUM(Fa"),
+            [
+                "'Trips'[Fare]",
+                "'Trips'[Base fare]",
+                "'Factory'[Town]",
+                "'Factory'",
+                "FACT("
+            ]
+        );
+        assert_eq!(first("1 + Fa")[0], "FACT(");
+        assert_eq!(first("SUM(Trips[Fare]) + Fa")[0], "FACT(");
+        assert_eq!(first("ALL(Fa")[0], "'Factory'");
+        assert_eq!(first("SUM([Fa"), ["'Trips'[Fare]", "'Trips'[Base fare]"]);
+        assert!(!first("SUM(Tr").is_empty());
     }
 
     #[test]

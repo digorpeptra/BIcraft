@@ -1,5 +1,6 @@
-//! What the plan by blocks makes of the functions that are none of its operators (`docs/dev/batch-evaluation.md`, "Functions of
-//! whole tables"): some are written with the operators there are, the others are asked once for each different table and
+//! What the plan by blocks makes of the functions that are none of its operators (`docs/dev/engine.md`, "Functions
+//! of whole tables"): some are written with the operators there are, the others are asked once for each different
+//! table and
 //! values they are given, by the arithmetic they share with the evaluator.
 //!
 //! Role: evaluate dax-expression table (fast-path)
@@ -12,6 +13,7 @@ use bicraft_scan::pool::Looking as _;
 use super::super::super::calendar_ti::{Calendar, cal_reads, cal_value, takes_calendar};
 use super::super::super::finance::{Flow, flows_worth, no_day, no_rate, worth};
 use super::super::super::linest::{constant_flag, fitted_cols, fitted_row, no_intercept, no_value};
+use super::super::super::math::Closed;
 use super::super::super::pick::{count, sampled};
 use super::super::super::tables::{datatable_items, sort_rows, typed};
 use super::super::super::window::Shared;
@@ -101,6 +103,12 @@ pub(in super::super) struct Flat<'g> {
 /// What a function gives of numbers and of its values: asked on every thread.
 type OfNumbers = dyn Fn(&Flat, &[Result<V, Wrong>]) -> Result<Gives, Wrong> + Send + Sync;
 
+/// What a function gives of its values beside a table it was made for.
+pub(in super::super) type OfValues = dyn Fn(&[Result<V, Wrong>]) -> Result<Gives, Wrong> + Send + Sync;
+
+/// What a function makes of a table, from the numbers of its one expression, blanks left out: once for each table.
+type OfTable = dyn Fn(Vec<f64>) -> Box<OfValues> + Send + Sync;
+
 /// A function of whole tables and of values, asked once for each different set of them.
 pub(in super::super) struct Over {
     pub(in super::super) tables: Vec<Whole>,
@@ -110,6 +118,8 @@ pub(in super::super) struct Over {
     pub(in super::super) of: Rc<Function>,
     /// The same where the expressions of its one table are numbers: its rows are not held value by value.
     pub(in super::super) flat: Option<Box<OfNumbers>>,
+    /// The same where none of its values is a text: many rows have one table.
+    pub(in super::super) each: Option<Box<OfTable>>,
 }
 
 /// A side of a natural join.
@@ -129,6 +139,8 @@ pub(in super::super) struct Joined {
     /// The columns of the second side that it gives, and how many it gives in all.
     pub(in super::super) keep: Vec<usize>,
     pub(in super::super) width: usize,
+    /// Those of them that what reads its rows leaves alone: they are not made (empty: all are).
+    pub(in super::super) unread: Vec<bool>,
     /// A row of the first that has none of the second stays, with blanks.
     pub(in super::super) outer: bool,
 }
@@ -192,8 +204,6 @@ impl Planner<'_, '_, '_> {
             fc: &fc,
             rc: &[],
             env: &env,
-            depth: 0,
-            mdepth: 0,
         };
         f(self.eng, &scope)
     }
@@ -233,6 +243,7 @@ impl Planner<'_, '_, '_> {
                 cols,
                 of,
                 flat: None,
+                each: None,
             })),
             shape,
         )
@@ -249,6 +260,7 @@ impl Planner<'_, '_, '_> {
             cols: Vec::new(),
             of: Rc::new(of),
             flat: None,
+            each: None,
         }))
     }
 
@@ -708,7 +720,10 @@ impl Planner<'_, '_, '_> {
                 };
                 let mut tables = Vec::new();
                 if let Some(of) = arg(args, 3) {
-                    let (t, shape) = self.whole(of, &[])?;
+                    let (mut t, shape) = self.whole(of, &[])?;
+                    if shape.cols.len() == 1 {
+                        t.made.push(X::Row(t.rows, 0));
+                    }
                     if shape.cols.len() > 1 {
                         let why = "NETWORKDAYS(): the holidays must be a table of one column";
                         return told(dax_error(why)).map(Some);
@@ -718,7 +733,7 @@ impl Planner<'_, '_, '_> {
                 let mut xs = vec![self.scalar(from)?, self.scalar(to)?];
                 let coded = arg(args, 2).is_some();
                 xs.extend(arg(args, 2).map(|x| self.scalar(x)).transpose()?);
-                Self::value_over(tables, xs, move |eng, g| {
+                let mut x = Self::value_over(tables, xs, move |eng, g| {
                     let code = if coded { g.number(2)? } else { 1.0 };
                     let closed = match g.tables.first() {
                         Some(t) => eng.tab_values(&t.tab)?.to_vec(),
@@ -729,7 +744,21 @@ impl Planner<'_, '_, '_> {
                         code,
                         &closed,
                     )?))
-                })
+                });
+                if let X::Over(o) = &mut x {
+                    o.each = Some(Box::new(move |days| {
+                        let closed = Closed::of(days);
+                        Box::new(move |args| {
+                            let code = match coded {
+                                true => num(read(args, 2)?)?.unwrap_or(0.0),
+                                false => 1.0,
+                            };
+                            let days = [read(args, 0)?, read(args, 1)?];
+                            Ok(Gives::Value(closed.between(days, code)?))
+                        })
+                    }));
+                }
+                x
             }
             "HASONEFILTER" => {
                 let Some(c) = arg(args, 0).and_then(|c| self.model_column(c)) else {
@@ -835,6 +864,7 @@ impl Planner<'_, '_, '_> {
             right,
             keep: by.rkeep,
             width: shape.cols.len(),
+            unread: Vec::new(),
             outer: up == "NATURALLEFTOUTERJOIN",
         };
         Ok((T::Joined(Box::new(joined)), shape))

@@ -5,6 +5,7 @@
 //!
 //! Role: compress column (streaming)
 
+use crate::column::TICKS_PER_MS;
 use crate::encoding as enc;
 use crate::{Error, Result};
 
@@ -586,10 +587,10 @@ impl Kept {
 }
 
 impl Of {
-    /// What the file's column has for `n`: a whole number, a day, a decimal without its point, thousandths of a second.
+    /// What the file's column has for `n`: a whole number, a day, a decimal without its point, ticks of 100 ns.
     pub(crate) fn whole(self, n: i64) -> i64 {
         match self {
-            Of::Moment(unit) => n.wrapping_mul(unit),
+            Of::Moment(unit) => n.saturating_mul(unit).saturating_mul(TICKS_PER_MS),
             Of::Decimal { times, .. } => n.checked_div(times).unwrap_or(n),
             Of::Whole | Of::Day | Of::Part(_) => n,
         }
@@ -735,7 +736,10 @@ mod tests {
             let mut all: Vec<i64> = (0..90).map(|i| from - i * 7 % 60 * unit * each).collect();
             let mut kept = Kept::new(few(&[]), 90, None);
             assert!(kept.wholes(&all, &Raw::Moment(each), |v| *v));
-            assert_eq!(kept.values(), all.iter().map(|v| v / each).collect::<Vec<_>>());
+            assert_eq!(
+                kept.values(),
+                all.iter().map(|v| v / each * TICKS_PER_MS).collect::<Vec<_>>()
+            );
             assert_eq!(kept.of, Some(Of::Moment(unit)));
             for odd in [1, unit * each / 2] {
                 all[80] += odd;

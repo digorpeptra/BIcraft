@@ -45,7 +45,7 @@ fn said(v: &Value, words: &str) -> Option<String> {
 }
 
 /// A warning sign at (`x`, `y`), `size` high: the note is not told by a colour.
-fn sign(cv: &mut Canvas, ctx: &Ctx<'_>, (x, y): (f32, f32), size: f32) {
+pub(crate) fn sign(cv: &mut Canvas, ctx: &Ctx<'_>, (x, y): (f32, f32), size: f32) {
     let (x1, y1, mid) = (x + size, y + size - 1.0, x + size / 2.0);
     for (ax, ay, bx, by) in [(mid, y, x1, y1), (x1, y1, x, y1), (x, y1, mid, y)] {
         cv.line(ax, ay, bx, by, ctx.fg, 1.2, None);

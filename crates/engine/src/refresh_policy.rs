@@ -136,6 +136,16 @@ pub(crate) fn query_of(t: &Table) -> Option<String> {
     query.or_else(|| text_of(t.extra.get("refreshPolicy")?.get("sourceExpression")))
 }
 
+/// The query the Power Query editor shows for `t`: its first M partition's, or, of a table whose partitions are all the
+/// ranges of an applied policy, the policy's. `None`: no query loads it.
+pub(crate) fn table_query(t: &Table) -> Option<String> {
+    let part = t.partitions.iter().find(|p| is_m(&p.source_type));
+    match part {
+        Some(p) => p.expression.clone(),
+        None => crate::refresh_ranges::ranged(t).then(|| query_of(t)).flatten(),
+    }
+}
+
 /// The M texts of `t`'s policy that no partition holds too: what they are, and the text. Once the policy
 /// is applied its query is there alone, and whatever reads the model's M reads it with the partitions'.
 pub(crate) fn own_texts(t: &Table) -> Vec<(&'static str, String)> {
@@ -212,6 +222,35 @@ fn filters_on_range(query: &str) -> (bool, bool, bool) {
         }
     }
     (start, end, select)
+}
+
+/// What is wrong with the signs by which the M `query` of a policy's table compares with both parameters; `None`: nothing, or
+/// nothing that its text tells. Each partition is read from `RangeStart` to `RangeEnd`, where the next begins: with an equal sign
+/// on both, the rows at the first moment of a period are in two partitions, and without one, in none (Microsoft Learn,
+/// "Configure incremental refresh": an equal sign on one bound, not both).
+pub(crate) fn wrong_signs(query: &str) -> Option<String> {
+    let made = analyze_all(vec![query.to_string()], &Limits::default());
+    let compared: Vec<_> = made.into_iter().flat_map(|a| a.compared).collect();
+    // (every comparison with it, above the start or under the end, has an equal sign, or none has)
+    let signs = |name: &str, above: bool| {
+        let mut of = compared.iter().filter(|c| c.name == name);
+        let first = of.next().filter(|c| c.above == above)?.or_equal;
+        of.all(|c| c.above == above && c.or_equal == first)
+            .then_some(first)
+    };
+    match (signs("RangeStart", true)?, signs("RangeEnd", false)?) {
+        (true, true) => Some(
+            "its query has an equal sign on both bounds (>= RangeStart and <= RangeEnd): a row at the first moment of a period \
+             would be loaded twice, in two partitions. Write < RangeEnd"
+                .into(),
+        ),
+        (false, false) => Some(
+            "its query has no equal sign on either bound (> RangeStart and < RangeEnd): a row at the first moment of a period \
+             would be in no partition. Write >= RangeStart"
+                .into(),
+        ),
+        _ => None,
+    }
 }
 
 /// An M field name: plain when it is a simple identifier, else quoted (`#"..."`).
@@ -303,6 +342,8 @@ pub(crate) fn table_set_refresh_policy(s: &mut Session, p: &Value) -> Result<Val
                             lacking.join(" and ")
                         }
                     ));
+                } else if let Some(why) = wrong_signs(q) {
+                    missing.push(format!("{}: {why}", dax_table(&name)));
                 }
             }
         }
