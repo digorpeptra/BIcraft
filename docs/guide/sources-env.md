@@ -80,7 +80,7 @@ production still reading the test database. In the app, the same two are **Analy
 
 - Only an address written in the query is changed. One that a function builds (`Text.Combine`…) is listed as
   computed, and left alone.
-- A `.pbix` that holds its data takes new places for its **files**: their tables are read again there at once, and
+- A `.pbix` that holds its data takes new places for its files: their tables are read again there at once, and
   nothing changes if a file is missing. Its databases are refused, because a save reads none and its rows would no
   longer match its queries: save it as a project first.
 - The rows a project keeps stay those of the old source until you refresh.

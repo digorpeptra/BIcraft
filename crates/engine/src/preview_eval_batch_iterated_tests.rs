@@ -55,8 +55,8 @@ fn sums_by_row_over_other_days_are_one_scan() {
     let dir = TempDir::new("engine-iterated");
     let mut s = shop_of(&dir, 12_000);
     for by in ["Cal[Year]", "Cal[Period], Sale[Kind]"] {
-        // (the last, whose function of texts no scan of numbers makes, is asked list by list)
-        for x in OF.iter().take(12) {
+        // (the last has a function of texts that no scan makes: its numbers are made once for each row, then added up so)
+        for x in OF {
             for period in PERIODS {
                 let before = LISTED.with(std::cell::Cell::get);
                 let v = period.replace("{x}", x);
@@ -78,7 +78,29 @@ fn products_of_few_values_over_other_days_are_counted_first() {
     for (counted, x) in [
         (true, "SUMX(Sale, Sale[Units] * RELATED(Cal[Month]))"),
         (true, "AVERAGEX(Sale, Sale[Units] + Sale[Kind])"),
-        (false, "SUMX(Sale, IF(Sale[Units] > 2, Sale[Price], Sale[Units]))"),
+        // (decimal numbers, whose products no scan adds up as whole numbers)
+        (true, "SUMX(Sale, Sale[Price] * Sale[Units])"),
+        (
+            true,
+            "AVERAGEX(Sale, IF(Sale[Units] > 2, Sale[Price], Sale[Units]))",
+        ),
+        (true, "MAXX(Sale, Sale[Price] * Sale[Units])"),
+        (
+            true,
+            "MINX(FILTER(Sale, Sale[Units] > 0), DIVIDE(Sale[Price], Sale[Units]))",
+        ),
+        (
+            true,
+            "SUMX(FILTER(Sale, Sale[Price] * Sale[Units] > 9), Sale[Price] * Sale[Units])",
+        ),
+        // (a function that no operation on blocks makes)
+        (
+            true,
+            "SUMX(Sale, IFERROR(VALUE(RIGHT(Sale[Units] & \"\", 1)), 0) * Sale[Price])",
+        ),
+        (true, "COUNTX(Sale, IF(Sale[Units] > 2, \"a\"))"),
+        // (each day of the facts has a value of its own)
+        (false, "SUMX(Sale, DAY(Sale[Day]) * Sale[Price] * Sale[Units])"),
     ] {
         for period in PERIODS {
             let before = COUNTED.with(std::cell::Cell::get);
@@ -89,6 +111,58 @@ fn products_of_few_values_over_other_days_are_counted_first() {
             );
             assert_eq!(COUNTED.with(std::cell::Cell::get) > before, counted, "{v}");
         }
+    }
+}
+
+/// Cells that see several days and several of something else are made of one scan too, whichever list is the longer.
+#[test]
+fn sums_by_row_over_two_lists_are_one_scan() {
+    let dir = TempDir::new("engine-iterated");
+    let mut s = shop_of(&dir, 12_000);
+    let kinds = "FILTER(ALL(Sale[Kind]), Sale[Kind] <= MAX(Sale[Kind]))";
+    let units = "FILTER(ALL(Sale[Units]), Sale[Units] <> MAX(Sale[Units]))";
+    for (by, also) in [
+        ("Cal[Period], Sale[Kind]", kinds.to_string()),
+        ("Cal[Year], Sale[Units], Sale[Kind]", format!("{units}, {kinds}")),
+    ] {
+        for x in [
+            "SUMX(Sale, Sale[Units] * 2)",
+            "SUMX(Sale, Sale[Price] * Sale[Units])",
+            "MAXX(Sale, Sale[Price] * DAY(Sale[Day]))",
+            "AVERAGEX(Sale, Sale[Price] * DAY(Sale[Day]))",
+        ] {
+            for period in ["SAMEPERIODLASTYEAR(Cal[Day])", "DATESYTD(Cal[Day])"] {
+                let before = LISTED.with(std::cell::Cell::get);
+                let v = format!("CALCULATE({x}, {period}, {also})");
+                asked(
+                    &mut s,
+                    &format!("EVALUATE SUMMARIZECOLUMNS({by}, \"v\", {v}) ORDER BY {by}"),
+                );
+                assert!(LISTED.with(std::cell::Cell::get) > before, "{by}: {v}");
+            }
+        }
+    }
+}
+
+/// So are those of more groups than rows: each day of two months by price, units and kind, of which few are shown.
+#[test]
+fn sums_by_row_of_more_groups_than_rows_are_one_scan() {
+    let dir = TempDir::new("engine-iterated");
+    let mut s = shop_of(&dir, 110_000);
+    for x in [
+        "SUMX(Sale, Sale[Price] * DAY(Sale[Day]))",
+        "SUMX(Sale, Sale[Units] * 2)",
+    ] {
+        let before = LISTED.with(std::cell::Cell::get);
+        asked(
+            &mut s,
+            &format!(
+                "EVALUATE SUMMARIZECOLUMNS(Cal[Day], Sale[Price], Sale[Units], Sale[Kind], \
+                 TREATAS({{202102, 202105}}, Cal[Period]), TREATAS({{0, 1}}, Sale[Price]), TREATAS({{2}}, Sale[Units]), \
+                 \"v\", CALCULATE({x}, DATESMTD(Cal[Day]))) ORDER BY Cal[Day], Sale[Price], Sale[Units], Sale[Kind]"
+            ),
+        );
+        assert!(LISTED.with(std::cell::Cell::get) > before, "{x}");
     }
 }
 
@@ -128,6 +202,7 @@ fn drawn_sums_by_row_over_other_days_are_the_evaluators() {
                 x = match r.below(8) {
                     0 => format!("CALCULATE({x}, Sale[Kind] IN {{0, 2}})"),
                     1 => format!("CALCULATE({x}, KEEPFILTERS(Sale[Units] > 2))"),
+                    2 => format!("CALCULATE({x}, FILTER(ALL(Sale[Kind]), Sale[Kind] <= MAX(Sale[Kind])))"),
                     _ => r.pick(&PERIODS).replace("{x}", &x),
                 };
             }

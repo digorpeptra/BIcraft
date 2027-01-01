@@ -870,7 +870,7 @@ impl Cx<'_> {
     fn query_body(&self, q: &Query, view: Option<&str>, depth: usize, probe: bool) -> Res<Rel> {
         let single = q.parts.len() == 1;
         // SQLite's set operators run from left to right; DuckDB's INTERSECT goes before the others
-        let mut done: Option<(Rel, SetOp, bool)> = None;
+        let mut done: Option<(Rel, SetOp, bool, bool)> = None;
         let mut term: Option<(Rel, SetOp, bool)> = None;
         let mut out: Option<Rel> = None;
         for (i, part) in q.parts.iter().enumerate() {
@@ -884,11 +884,17 @@ impl Cx<'_> {
                     term = Some((rel, *op, *all));
                 }
                 next => {
-                    if let Some((left, op, all)) = done.take() {
+                    if let Some((mut left, op, all, named)) = done.take() {
+                        if named {
+                            by_name(&mut left, &mut rel)?;
+                        }
                         rel = self.set_op(left, op, all, rel)?;
                     }
                     match next {
-                        Some((op, all)) => done = Some((rel, *op, *all)),
+                        Some((op, all)) => {
+                            let named = q.by_name.get(i).copied().unwrap_or(false);
+                            done = Some((rel, *op, *all, named));
+                        }
                         None => out = Some(rel),
                     }
                 }
@@ -1348,10 +1354,16 @@ impl Cx<'_> {
         let mut items: Vec<(Option<&Expr>, ColMeta, Option<usize>)> = Vec::new();
         for it in &s.items {
             match it {
-                Item::Star { table: q, exclude } => {
+                Item::Star {
+                    table: q,
+                    exclude,
+                    replace,
+                    rename,
+                } => {
                     let mut any = false;
                     let before = items.len();
                     let mut absent: Vec<&String> = exclude.iter().collect();
+                    let mut replaced: Vec<&String> = Vec::new();
                     for (name, cols, off) in &sc.rels {
                         if q.as_deref().is_some_and(|q| !q.eq_ignore_ascii_case(name)) {
                             continue;
@@ -1371,11 +1383,31 @@ impl Cx<'_> {
                             let mut c = c.clone();
                             c.merged = false;
                             c.filled = false;
+                            if let Some((e, name)) =
+                                replace.iter().find(|(_, x)| x.eq_ignore_ascii_case(&c.name))
+                            {
+                                if replaced.contains(&name) {
+                                    // (DuckDB leaves the second one out)
+                                    return refuse(format!("REPLACE of `{name}`, which two tables have"));
+                                }
+                                replaced.push(name);
+                                items.push((Some(e), made_column(Rc::from(name.as_str()), None), None));
+                                continue;
+                            }
+                            if let Some((_, to)) =
+                                rename.iter().find(|(x, _)| x.eq_ignore_ascii_case(&c.name))
+                            {
+                                c.name = Rc::from(to.as_str());
+                            }
                             items.push((None, c, Some(off + i)));
                         }
                     }
                     if let Some(x) = absent.first().filter(|_| any) {
                         return fail(format!("There is no column `{x}` to EXCLUDE."));
+                    }
+                    let lacks = replace.iter().find(|(_, x)| !replaced.contains(&x));
+                    if let Some((_, x)) = lacks.filter(|_| any) {
+                        return fail(format!("There is no column `{x}` to REPLACE."));
                     }
                     if any && !exclude.is_empty() && items.len() == before {
                         return fail("EXCLUDE leaves no column of the *.".into());
@@ -1406,32 +1438,17 @@ impl Cx<'_> {
                         },
                         (None, _) => Rc::from(text.as_str()),
                     };
-                    items.push((
-                        Some(expr),
-                        ColMeta {
-                            name,
-                            ty: MType::any(),
-                            typed: false,
-                            aff: ' ',
-                            fam: Fam::Any,
-                            int: None,
-                            dec: None,
-                            unnamed,
-                            coll: None,
-                            merged: false,
-                            filled: false,
-                        },
-                        None,
-                    ));
+                    items.push((Some(expr), made_column(name, unnamed), None));
                 }
             }
         }
         let aggregate = !s.group.is_empty()
             || s.group_all
             || s.having.is_some()
-            || s.items
-                .iter()
-                .any(|i| matches!(i, Item::Expr { expr, .. } if has_aggregate(expr)))
+            || s.items.iter().any(|i| match i {
+                Item::Expr { expr, .. } => has_aggregate(expr),
+                Item::Star { replace, .. } => replace.iter().any(|(e, _)| has_aggregate(e)),
+            })
             || order.iter().any(|o| has_aggregate(&o.expr));
         // GROUP BY terms: a position or an alias names a result column
         let mut group_ast = Vec::new();
@@ -3734,6 +3751,63 @@ impl Source {
             rel,
         }
     }
+}
+
+/// A result column whose type its values give.
+fn made_column(name: Rc<str>, unnamed: Option<Rc<str>>) -> ColMeta {
+    ColMeta {
+        name,
+        ty: MType::any(),
+        typed: false,
+        aff: ' ',
+        fam: Fam::Any,
+        int: None,
+        dec: None,
+        unnamed,
+        coll: None,
+        merged: false,
+        filled: false,
+    }
+}
+
+/// Gives both sides of a `UNION BY NAME` the same columns: those of the left one, then those the right one has alone, a
+/// column a side lacks being NULL there.
+fn by_name(a: &mut Rel, b: &mut Rel) -> Res<()> {
+    for side in [&*a, &*b] {
+        for (i, c) in side.cols.iter().enumerate() {
+            if side
+                .cols
+                .iter()
+                .take(i)
+                .any(|d| d.name.eq_ignore_ascii_case(&c.name))
+            {
+                return fail(format!("UNION BY NAME of a query with two columns `{}`.", c.name));
+            }
+        }
+    }
+    let of = |cols: &[ColMeta], name: &str| cols.iter().position(|c| c.name.eq_ignore_ascii_case(name));
+    let more: Vec<ColMeta> = b
+        .cols
+        .iter()
+        .filter(|c| of(&a.cols, &c.name).is_none())
+        .cloned()
+        .collect();
+    let width = a.cols.len().saturating_add(more.len());
+    a.cols.extend(more);
+    a.rows.iter_mut().for_each(|r| r.resize(width, Val::Null));
+    let places: Vec<Option<usize>> = a.cols.iter().map(|c| of(&b.cols, &c.name)).collect();
+    for row in &mut b.rows {
+        let mut take = |at: &Option<usize>| match at.and_then(|at| row.get_mut(at)) {
+            Some(v) => std::mem::replace(v, Val::Null),
+            None => Val::Null,
+        };
+        let placed: Vec<Val> = places.iter().map(&mut take).collect();
+        *row = placed;
+    }
+    let placed = a.cols.iter().zip(&places);
+    let cols = placed.map(|(c, at)| at.and_then(|at| b.cols.get(at)).unwrap_or(c).clone());
+    b.cols = cols.collect();
+    Ok(())
 }
 
 fn scope_of<'a>(rels: &'a [Source], view: Option<&'a str>, depth: usize) -> Scope<'a> {

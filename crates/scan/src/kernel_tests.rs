@@ -843,7 +843,9 @@ fn words_are_emptied_before_they_overflow() {
     );
 }
 
-/// The sum of more ids than a 64-bit number holds: a file of a few runs can say so many rows.
+/// The sum of more ids than a 64-bit number holds: a file of a few runs can say so many rows
+/// (which 32 bits do not count).
+#[cfg(target_pointer_width = "64")]
 #[test]
 fn sums_of_ids_past_64_bits_are_exact() {
     let (rows, segs, id) = (1usize << 31, 3usize, u32::MAX - 1);
@@ -1397,7 +1399,7 @@ fn sums_by_any_number_of_keys_match_a_naive_loop() {
 }
 
 /// Grouped scans through [`scan_groups`], [`scan`] and [`mask`] on the shapes the
-/// column-store techniques target (`docs/dev/storage-engine.md`, "Column-store techniques"),
+/// column-store techniques target (`docs/dev/engine.md`, "Micro-benches"),
 /// median and best of the runs (at least 7 and 1 s per case), all threads
 /// (`BICRAFT_MICRO_ROWS`, default 10 M; `BICRAFT_MICRO_ONLY=radix,merge,preds,skip` for a
 /// subset):

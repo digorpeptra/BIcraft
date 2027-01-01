@@ -1,5 +1,5 @@
 //! Keeps the screen on while the pages of a report turn by themselves
-//! ([`bicraft_ui::shell::Shell::keep_awake`]; docs/dev/desktop.md, "Pages that turn by themselves"), through what
+//! ([`bicraft_ui::shell::Shell::keep_awake`]; docs/dev/interface.md, "Pages that turn by themselves"), through what
 //! each system offers for it: `SetThreadExecutionState` on Windows, an IOKit power assertion on macOS, the
 //! `org.freedesktop.ScreenSaver` inhibition of the session bus on Linux (crate `keepawake`). Asked and given
 //! back on a thread of its own: the Linux request waits for the session bus, and the Windows one lasts as long as

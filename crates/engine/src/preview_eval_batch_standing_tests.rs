@@ -1,11 +1,12 @@
-//! Questions of place in the plan by blocks (`docs/dev/batch-evaluation.md`, "One order"), against the general evaluator: the place of
+//! Questions of place in the plan by blocks (`docs/dev/engine.md`, "One order for every question of place"), against
+//! the general evaluator: the place of
 //! a value, the value at a place, the first rows and those between two places, drawn together with ties, blanks, filters and
 //! places that are computed.
 
 use serde_json::json;
 
 use super::super::same_tests::{Draw, EXACT, apart, plain, reference, wider};
-use super::run::standing::BY_CODES;
+use super::run::standing::{BY_CODES, FEW_ASKED};
 use super::tests::{as_the_reference, by_blocks, compared};
 use crate::Session;
 use crate::tempdir::TempDir;
@@ -340,6 +341,31 @@ fn rows_of_a_loaded_table_are_ranked_by_the_codes_that_rise_with_its_values() {
     same_as_the_reference(&mut s, &all);
     // (of all the rows and of some, by two columns, in each direction, either way of counting)
     assert_eq!(BY_CODES.with(std::cell::Cell::get), 16);
+}
+
+/// The few values that the cells ask the rank of are put in order, and not the rows they are ranked among.
+#[test]
+fn few_ranks_among_many_rows_leave_these_as_they_are() {
+    let mut s = table(300, None);
+    for x in COLUMNS {
+        for by in ["ASC", "DESC"] {
+            for q in [
+                format!("EVALUATE SUMMARIZECOLUMNS(T[Part], \"a\", RANKX(T, {x} * 2, MAX({x}), {by}))"),
+                format!(
+                    "EVALUATE ROW(\"a\", RANKX(T, {x} * 2, 40, {by}), \"b\", RANKX(T, {x}, BLANK(), {by}))"
+                ),
+                format!("EVALUATE SUMMARIZECOLUMNS(T[Part], \"a\", RANK.EQ(MIN({x}), {x}, {by}))"),
+            ] {
+                FEW_ASKED.with(|k| k.set(0));
+                same_as_the_reference(&mut s, std::slice::from_ref(&q));
+                // (the store tells the values of each cell for `RANK.EQ` here)
+                assert!(
+                    FEW_ASKED.with(std::cell::Cell::get) > 0 || q.contains("RANK.EQ"),
+                    "{q}"
+                );
+            }
+        }
+    }
 }
 
 /// What stands at a place in the same table: the least and the greatest of each cell, medians, pages near the first rows and deep.

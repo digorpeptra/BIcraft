@@ -1,4 +1,5 @@
-//! What the other comparisons of the plan by blocks draw apart, drawn together (`docs/dev/batch-evaluation.md`): variables that hold
+//! What the other comparisons of the plan by blocks draw apart, drawn together (`docs/dev/engine.md`, "Random
+//! comparisons"): variables that hold
 //! tables, rows as filters, inactive and many-to-many relationships, calculation groups, roles, blanks, amounts beside decimal
 //! numbers and texts of several cases, one in another to any depth, over models that have all of them.
 //!

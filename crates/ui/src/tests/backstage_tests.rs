@@ -200,7 +200,7 @@ fn the_file_view_pages() {
     h.get_by_label("Export").click();
     steps(&mut h, 3);
     for label in [
-        "Save a copy as",
+        "Save As",
         "Convert to another format",
         "Render the page to PNG",
         "Compare with another file",
@@ -240,7 +240,7 @@ fn export_runs_the_commands_and_shows_their_output() {
     let png = dir.join("page.png");
     let target = Rc::new(RefCell::new(png.clone()));
     let t2 = Rc::clone(&target);
-    shell.pick_save = Some(Box::new(move |_, _, _, _, slot| {
+    shell.pick_save = Some(Box::new(move |_, _, _, _, _, slot| {
         *slot.borrow_mut() = Some(Some(t2.borrow().clone()));
     }));
     let mut app = App::new("en-US", shell);
@@ -961,7 +961,7 @@ fn redact_a_copy_runs_file_redact() {
     let out = dir.join("red").join("Shop (redacted).pbip");
     std::fs::create_dir_all(out.parent().unwrap()).unwrap();
     let o2 = out.clone();
-    shell.pick_save = Some(Box::new(move |_, _, _, _, slot| {
+    shell.pick_save = Some(Box::new(move |_, _, _, _, _, slot| {
         *slot.borrow_mut() = Some(Some(o2.clone()))
     }));
     let mut app = App::new("en-US", shell);
@@ -990,12 +990,19 @@ fn redact_a_copy_runs_file_redact() {
         .click();
     steps(&mut h, 2);
     assert!(h.query_by_label_contains("model: tables").is_none());
-    assert!(h.state().backstage.as_ref().unwrap().redact_data);
+    assert!(h.state().backstage.as_ref().unwrap().redact.data);
+    h.get_by_label_contains("Replace the texts that the report shows")
+        .click();
+    h.get_by_label_contains("Replace the pictures of the report")
+        .click();
+    steps(&mut h, 2);
     h.get_by_label("Choose where…").click();
     steps(&mut h, 4);
     let sent = h.state().sent.last().unwrap();
     assert_eq!(sent.id, "file.redact");
-    assert_eq!(sent.params["data"], true);
+    for asked in ["data", "texts", "pictures"] {
+        assert_eq!(sent.params[asked], true, "{asked}");
+    }
     assert!(out.exists(), "the redacted project was written");
     // (the path is a text of a formula: with the texts, it went as one of them)
     h.get_by_label_contains("values replaced");
@@ -1051,7 +1058,7 @@ fn document_the_model_runs_model_document() {
     });
     let out = dir.join("Shop (documentation).xlsx");
     let o2 = out.clone();
-    shell.pick_save = Some(Box::new(move |_, _, _, _, slot| {
+    shell.pick_save = Some(Box::new(move |_, _, _, _, _, slot| {
         *slot.borrow_mut() = Some(Some(o2.clone()))
     }));
     // the other report bound to the model
@@ -1236,4 +1243,35 @@ fn copy_diagnostics_puts_the_report_lines_on_the_clipboard() {
         "{}",
         h.state().status
     );
+}
+
+/// How full a server's workspace is: on the Info page always, in the status bar when it is nearly full, nowhere without a quota.
+#[test]
+fn an_editor_sees_how_full_the_workspace_is() {
+    for (used, warning, bar) in [
+        (1u64 << 20, Value::Null, false),
+        (9 << 20, json!("nearly full"), true),
+    ] {
+        let mut h = engine_app(1, (1280.0, 860.0));
+        assert_eq!(
+            crate::backstage::storage(&h.state().loaded.as_ref().unwrap().snap, h.state().lang),
+            None
+        );
+        let told = |h: &mut Harness<'_, App>| {
+            let l = h.state_mut().loaded.as_mut().unwrap();
+            let mut snap = (*l.snap).clone();
+            snap["view"]["storage"] = json!({"used": used, "quota": 10u64 << 20, "warning": warning});
+            l.snap = std::sync::Arc::new(snap);
+            steps(h, 2);
+        };
+        told(&mut h);
+        let shown = |h: &Harness<'_, App>, what: &str| h.query_all_by_label_contains(what).count();
+        assert_eq!(shown(&h, "storage nearly full") > 0, bar);
+        h.state_mut().backstage = Some(crate::backstage::Backstage::new(Page::Info));
+        steps(&mut h, 3);
+        // (the page asks the engine, whose answer comes with a snapshot of its own)
+        told(&mut h);
+        let percent = format!("({}%)", (used * 10) >> 20);
+        assert!(shown(&h, &percent) > 0, "{percent}");
+    }
 }

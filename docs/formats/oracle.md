@@ -133,7 +133,8 @@ does not (the session's linguistic sort is unknown to BIcraft), nor `BINARY_FLOA
 `crates/oracle/src/sql.rs`, from Oracle's SQL Language Reference: identifiers in double quotes
 (`"` doubled), text constants `'…'` (`'` doubled; an empty text is refused, since Oracle reads
 `''` as null), dates `DATE 'yyyy-mm-dd'`, a row limit `FETCH FIRST n ROWS ONLY` (no rows: an
-outer `WHERE 1 = 0`), sorts `ASC NULLS FIRST` / `DESC NULLS LAST` (M's order). Column selection,
+outer `WHERE 1 = 0`), sorts `ASC NULLS FIRST` / `DESC NULLS LAST` (M's order). `NaN` is over every
+number there and over none for M: `>` and `>=` on a `BINARY_DOUBLE` add `c IS NOT NAN`. Column selection,
 row filters, sorts and row limits fold; logical constants, grouping and joins do not (the step
 runs in BIcraft).
 

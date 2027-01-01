@@ -74,6 +74,78 @@ fn item(ui: &mut egui::Ui, rtl: bool, single: bool, on: bool, text: String) -> (
     .inner
 }
 
+/// What was done in a row of a slicer of several fields.
+enum Did {
+    Chosen,
+    /// Its arrow: it opens, or closes.
+    Open(bool),
+}
+
+/// Item `it` of a slicer of several fields, at level `level`: its arrow when it has items under it, then
+/// its box; ticked in part, the box has a bar.
+fn level_item(
+    ui: &mut egui::Ui,
+    rtl: bool,
+    single: bool,
+    it: &Value,
+    level: usize,
+    l: Lang,
+) -> (Response, Option<Did>) {
+    let text = clip(it.get("label").and_then(Value::as_str).unwrap_or(""), 120);
+    let on = it.get("on").and_then(Value::as_bool).unwrap_or(false);
+    let in_part = it.get("state").and_then(Value::as_u64) == Some(2);
+    let side = ui.spacing().interact_size.y;
+    let layout = if rtl {
+        egui::Layout::right_to_left(egui::Align::Center)
+    } else {
+        egui::Layout::left_to_right(egui::Align::Center)
+    };
+    let size = egui::vec2(TURNED_WIDTH.max(ui.available_width()), side);
+    ui.allocate_ui_with_layout(size, layout, |ui| {
+        ui.add_space(16.0 * level.saturating_sub(1) as f32);
+        let mut did = None;
+        match it.get("open").and_then(Value::as_bool) {
+            Some(open) => {
+                let (rect, r) = ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::click());
+                let name = crate::slicer_items::arrow_words(l, open, &text);
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+                if r.has_focus() {
+                    crate::gantt_ui::focus_ring(ui, rect);
+                }
+                let ink = ui.style().interact(&r).fg_stroke;
+                arrow(ui.painter(), rect, open, rtl, ink);
+                if r.clicked() {
+                    did = Some(Did::Open(!open));
+                }
+            }
+            None => ui.add_space(side + ui.spacing().item_spacing.x),
+        }
+        let mut now = on;
+        let r = if single {
+            ui.radio(on, text)
+        } else {
+            ui.add(egui::Checkbox::new(&mut now, text).indeterminate(in_part))
+        };
+        if r.clicked() {
+            did = Some(Did::Chosen);
+        }
+        (r, did)
+    })
+    .inner
+}
+
+/// The arrow of an item: towards its label while it is closed, down once it is open.
+pub fn arrow(p: &egui::Painter, rect: egui::Rect, open: bool, rtl: bool, ink: egui::Stroke) {
+    let c = rect.center();
+    let at = |x: f32, y: f32| egui::pos2(c.x + x, c.y + y);
+    let points = match (open, rtl) {
+        (true, _) => [at(-4.0, -2.0), at(0.0, 2.0), at(4.0, -2.0)],
+        (false, false) => [at(-2.0, -4.0), at(2.0, 0.0), at(-2.0, 4.0)],
+        (false, true) => [at(2.0, -4.0), at(-2.0, 0.0), at(2.0, 4.0)],
+    };
+    p.line(points.to_vec(), ink);
+}
+
 /// The most a phone's sheet gives its rows: the page stays in sight above it, and its title and search are
 /// never cut, whatever the keyboard on screen leaves.
 fn sheet_height(ui: &egui::Ui) -> f32 {
@@ -134,15 +206,11 @@ pub fn list(
         .max(offset.saturating_add(items.len()));
     // the rows: every item, those held at their place; a search over the values held filters
     // them by label, one over every value lists the engine's matches
-    let label = |it: &Value| {
-        it.get("label")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_lowercase()
-    };
+    let label =
+        |it: &Value| bicraft_env::letters::searched(it.get("label").and_then(Value::as_str).unwrap_or(""));
     let engine = reads.further && !query.is_empty();
     let local: Option<Vec<&Value>> = (!reads.further && !query.is_empty()).then(|| {
-        let q = query.to_lowercase();
+        let q = bicraft_env::letters::searched(&query);
         items.iter().filter(|it| label(it).contains(&q)).collect()
     });
     if engine && reads.held_search != Some(query.as_str()) {
@@ -230,6 +298,28 @@ pub fn list(
                     };
                     let on = it.get("on").and_then(Value::as_bool).unwrap_or(false);
                     let text = it.get("label").and_then(Value::as_str).unwrap_or("");
+                    if let Some(path) = it.get("path").and_then(Value::as_array) {
+                        // of a slicer of several fields: after its arrow, under the item it belongs to
+                        let (r, did) = level_item(ui, reads.rtl, single, it, path.len(), l);
+                        match did {
+                            Some(Did::Open(open)) => {
+                                done.send =
+                                    Some(p.action("slicer_open", json!({"path": path, "open": open})));
+                            }
+                            Some(Did::Chosen) => {
+                                let mut said = json!({"path": path, "ctrl": ctrl});
+                                if let (Some(o), Some(t)) =
+                                    (said.as_object_mut(), it.get("told").and_then(Value::as_object))
+                                {
+                                    o.extend(t.clone());
+                                }
+                                done.send = Some(p.action("slicer_toggle", said));
+                            }
+                            None => {}
+                        }
+                        done.first.get_or_insert(r);
+                        continue;
+                    }
                     let (r, clicked) = item(ui, reads.rtl, single, on, clip(text, 120));
                     if clicked {
                         let v = it.get("value").cloned().unwrap_or(Value::Null);

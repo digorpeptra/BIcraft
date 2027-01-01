@@ -37,6 +37,9 @@ pub(crate) const FILES: &[(&str, &str)] = &[
     ("landing.ts", include_str!("visual_runtime/landing.ts")),
     ("legend.ts", include_str!("visual_runtime/legend.ts")),
     ("marks.ts", include_str!("visual_runtime/marks.ts")),
+    ("motifs.ts", include_str!("visual_runtime/motifs.ts")),
+    ("named.ts", include_str!("visual_runtime/named.ts")),
+    ("near.ts", include_str!("visual_runtime/near.ts")),
     ("paint.ts", include_str!("visual_runtime/paint.ts")),
     ("pictures.ts", include_str!("visual_runtime/pictures.ts")),
     ("readable.ts", include_str!("visual_runtime/readable.ts")),
@@ -118,14 +121,26 @@ fn catalog_ts(sources: &BTreeMap<String, String>) -> String {
             words.insert(lang.into(), Value::Object(used));
         }
     }
+    // a region's culture: what differs from its language's
+    let mut regions = serde_json::Map::new();
+    for (lang, culture) in visual_words::regions() {
+        let base = culture_json(lang);
+        let Value::Object(mut own) = culture_json(visual_words::lang_of(culture)) else {
+            continue;
+        };
+        own.retain(|k, v| base.get(k) != Some(v));
+        regions.insert(culture.to_ascii_lowercase(), Value::Object(own));
+    }
     let pretty = |v: serde_json::Map<String, Value>| format!("{:#}", Value::Object(v));
     format!(
         "// BIcraft's visual runtime: the languages' cultures and the phrases this visual writes, by their\n\
          // English text. Written by BIcraft from crates/render/src/visual_words/ and crates/locale.\n\
          \"use strict\";\n\n\
          export const CULTURES: {{ [lang: string]: any }} = {};\n\n\
+         export const REGIONS: {{ [tag: string]: any }} = {};\n\n\
          export const WORDS: {{ [lang: string]: {{ [phrase: string]: string }} }} = {};\n",
         pretty(cultures),
+        pretty(regions),
         pretty(words)
     )
 }
@@ -223,6 +238,13 @@ fn culture_json(lang: &str) -> Value {
         "mediumTime": c.vb.medium_time,
         "firstDay": c.vb.first_day,
         "firstWeek": c.vb.first_week,
+        "currency": {
+            "positive": [c.currency.positive.prefix, c.currency.positive.suffix],
+            "negative": [c.currency.negative.prefix, c.currency.negative.suffix],
+            "digits": c.currency.digits,
+            "decimal": c.currency.decimal,
+        },
+        "words": c.vb.words,
     })
 }
 

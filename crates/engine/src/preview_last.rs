@@ -1,4 +1,4 @@
-//! What a report last showed, kept for its next opening (`docs/dev/storage-engine.md`, "The last state of a
+//! What a report last showed, kept for its next opening (`docs/dev/memory-and-files.md`, "The last state of a
 //! report"): the page, the slicers and the filters of the reader ([`Session::kept_state`]) and the answers of
 //! the visuals of the pages seen, in one file per report of a cache folder of this user. The next session draws
 //! them at once, then evaluates each visual and replaces what was kept.
@@ -191,27 +191,15 @@ fn finished(h: Context) -> Digest {
     out
 }
 
-fn hex(d: &Digest) -> String {
-    d.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn unhex(s: &str) -> Option<Digest> {
-    let mut out = Digest::default();
-    if s.len() != 64 {
-        return None;
-    }
-    for (i, o) in out.iter_mut().enumerate() {
-        let at = i.checked_mul(2)?;
-        *o = u8::from_str_radix(s.get(at..at.checked_add(2)?)?, 16).ok()?;
-    }
-    Some(out)
+    bicraft_env::encode::unhex(s)?.try_into().ok()
 }
 
 /// The file of report `path` in `dir`.
 fn file_of(dir: &Path, path: &Path) -> Option<PathBuf> {
     let path = std::fs::canonicalize(path).ok()?;
     let name = digest_of(&[path.as_os_str().as_encoded_bytes()]);
-    Some(Kind::LastState.file(dir, &hex(&name)))
+    Some(Kind::LastState.file(dir, &bicraft_env::encode::hex(&name)))
 }
 
 fn source_path(s: &Session) -> Option<&Path> {
@@ -641,7 +629,7 @@ impl Written {
     /// Writes the file, with the answers an earlier one holds of the visuals not asked since.
     fn write(&self) -> Option<()> {
         self.home.ready(Kind::LastState, self.path.parent()?)?;
-        let mut base = self.base.map(|b| Value::String(hex(&b)));
+        let mut base = self.base.map(|b| Value::String(bicraft_env::encode::hex(&b)));
         let before = read(&self.path).filter(|b| base.is_none() || b.get("base") == base.as_ref());
         if base.is_none() {
             base = before.as_ref().and_then(|b| b.get("base").cloned());
@@ -656,7 +644,7 @@ impl Written {
         text.extend_from_slice(b",\"answers\":[");
         let mut first = true;
         for ((page, visual, bound), key, data) in mine.chain(earlier) {
-            let one = json!({"page": page, "visual": visual, "bound": bound, "key": hex(&key), "data": data});
+            let one = json!({"page": page, "visual": visual, "bound": bound, "key": bicraft_env::encode::hex(&key), "data": data});
             let one = serde_json::to_vec(&one).ok()?;
             if text.len().saturating_add(one.len()) > MAX_TEXT {
                 continue;
@@ -770,10 +758,10 @@ impl Session {
         if let Some(v) = &view {
             self.restore_kept(&mut ix, v);
         }
-        let effective = crate::interact::effective_shown(self, &ix, report);
-        let report = effective.as_ref().map_or(report, |e| &e.data);
         let taken = Taken::default();
         self.last_state.lock().unchecked = None;
+        let effective = crate::interact::effective_with(self, &ix, report, Some(Use::Take(&taken)));
+        let report = effective.as_ref().map_or(report, |e| &e.data);
         let shown = SnapshotLimits::default();
         let limits = PreviewLimits {
             rows_per_visual: shown.data_rows_per_visual,
@@ -790,7 +778,8 @@ impl Session {
             on: false,
             main: false,
             only: &HashSet::new(),
-            shown_page: false,
+            pages: super::PagesAsked::Every,
+            cause: crate::perf::Cause::View,
             last: Some(Use::Take(&taken)),
         };
         let (pages, visuals) = (shown.pages, shown.visuals_per_page);

@@ -1,6 +1,6 @@
 //! Sums of a column of doubles by group, without an error ([`exact`](crate::exact)): each value is a whole
 //! multiple of the column's [`Grid`], added in 128 bits, so that the workers take the rows in any order and
-//! the groups of one scan add up to those of another (`docs/dev/storage-engine.md`, "Sums of doubles"; G772).
+//! the groups of one scan add up to those of another (`docs/dev/engine.md`, "Sums of doubles"; G772).
 //!
 //! The values are read from a table by code or, for a column with nearly as many values as rows, whose table
 //! no cache holds, as one number a row in the order of the rows ([`RealValues`]): in four bytes where every value is
@@ -9,14 +9,14 @@
 //! Role: aggregate number (fast-path)
 
 use crate::exact::{Cut, Grid};
-use crate::wide::wide;
+use crate::wide::{wide, wide_or};
 use crate::{
     Added, BLOCK, Col, Histogram, Key, Plan, Ranged, Scratch, Selection, Sink, Sums, configured_threads,
     fold, join, list_rows, morsels, per_worker, pool, scan_groups_range, scan_groups_within, threads_for,
     too_small,
 };
 use bicraft_env::seams::Seam;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 /// Values whose grid a task finds.
 const SHARE: Seam = Seam::new("scan::reals::SHARE", 1 << 14).of(2048);
@@ -37,8 +37,8 @@ pub(crate) enum Held {
     Codes(Vec<f64>),
     /// By row; `false`: some -0 was made 0.
     Rows(Vec<f64>, bool),
-    /// By row, in parts of a number.
-    Parts(Vec<u32>, Parts),
+    /// By row, in parts of a number; `false`: some -0 was made 0.
+    Parts(Vec<u32>, Parts, bool),
 }
 
 /// How many parts a number is counted in: each value is the double nearest to a whole number of them, held in 32 bits
@@ -46,24 +46,56 @@ pub(crate) enum Held {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Parts(f64);
 
+/// How the numbers of a column are held one a row: the parts they are counted in and what each code holds of them, or as they are.
+pub struct RowForm(Option<(Parts, Vec<u32>)>);
+
+impl RowForm {
+    /// The numbers as they are.
+    pub const WHOLE: RowForm = RowForm(None);
+
+    /// Bytes of a row.
+    pub fn bytes(&self) -> usize {
+        if self.0.is_some() { 4 } else { 8 }
+    }
+}
+
 /// What turns over the first of 32 bits.
 const TURN: u32 = 1 << 31;
 
 impl Parts {
-    /// The fewest parts of a power of ten that all the values are whole numbers of. `None`: there are none.
-    fn of(by_code: &[Option<f64>]) -> Option<Parts> {
+    /// Those tried, the fewest first: the powers of ten.
+    fn tried() -> impl Iterator<Item = Parts> {
         const MOST: i32 = 6;
-        const SHARE: usize = 1 << 14;
-        let shares = by_code.len().div_ceil(SHARE);
-        (0..=MOST).map(|k| Parts(10f64.powi(k))).find(|parts| {
-            let holds = |i: usize| {
-                let from = i.saturating_mul(SHARE);
-                let of = by_code.get(from..from.saturating_add(SHARE).min(by_code.len()));
-                let mut values = of.unwrap_or(&[]).iter().flatten();
-                values.all(|x| parts.held(*x).is_some())
-            };
-            // (most columns tell by their first values)
-            holds(0) && pool::map(shares, holds).is_some_and(|all| all.iter().all(|x| *x))
+        (0..=MOST).map(|k| Parts(10f64.powi(k)))
+    }
+
+    /// The fewest parts of a power of ten that all the values are whole numbers of, and the bits that hold each value. `None`: there
+    /// are none.
+    fn of(by_code: &[Option<f64>]) -> Option<(Parts, Vec<u32>)> {
+        // (most columns tell by their first values)
+        const FIRST: usize = 1 << 14;
+        let first = by_code.get(..FIRST).unwrap_or(by_code);
+        Parts::tried().find_map(|parts| {
+            if !first.iter().flatten().all(|x| parts.held(*x).is_some()) {
+                return None;
+            }
+            let other = AtomicBool::new(false);
+            let held = pool::filled(by_code.len(), |from, out: &mut [u32]| {
+                if other.load(Relaxed) {
+                    return;
+                }
+                let own = by_code.get(from..).unwrap_or(&[]);
+                let mut all = true;
+                for (out, x) in out.iter_mut().zip(own) {
+                    let held = x.map(|x| parts.held(x));
+                    all &= held != Some(None);
+                    *out = held.flatten().unwrap_or(0);
+                }
+                if !all {
+                    other.store(true, Relaxed);
+                }
+            });
+            (!other.into_inner()).then_some((parts, held))
         })
     }
 
@@ -83,6 +115,49 @@ impl Parts {
     pub(crate) fn number(self, held: u32) -> f64 {
         let x = f64::from((held ^ TURN) as i32) / self.0;
         if held == 0 { BLANK } else { x }
+    }
+
+    /// [`Parts::number`] where the processor multiplies and adds in one rounding, which takes a quarter of a division: the product by
+    /// the double nearest to one part, corrected by what it leaves, is the nearest double to the quotient (Markstein, "Computation
+    /// of elementary functions on the IBM RISC System/6000 processor", 1990, theorem 7).
+    #[inline(always)]
+    fn multiplied(self, held: u32, part: f64) -> f64 {
+        let n = f64::from((held ^ TURN) as i32);
+        let near = n * part;
+        let left = (-near).mul_add(self.0, n);
+        let x = left.mul_add(part, near);
+        if held == 0 { BLANK } else { x }
+    }
+
+    /// Writes in `out` the number that each of `held` stands for; `none` for a row without one.
+    #[inline]
+    fn write(self, held: &[u32], none: f64, out: &mut [f64]) {
+        wide_or(
+            #[inline(always)]
+            |bits| {
+                let slots = out.iter_mut().zip(held);
+                // (vectors of 256 bits come with that operation)
+                if bits >= 256 {
+                    let part = 1.0 / self.0;
+                    for (out, held) in slots {
+                        let x = self.multiplied(*held, part);
+                        *out = if *held == 0 { none } else { x };
+                    }
+                } else {
+                    for (out, held) in slots {
+                        *out = if *held == 0 { none } else { self.number(*held) };
+                    }
+                }
+            },
+        );
+    }
+
+    /// Adds to `out` what [`Parts::write`] writes.
+    #[inline]
+    fn numbers(self, held: &[u32], none: f64, out: &mut Vec<f64>) {
+        let start = out.len();
+        out.resize(start.saturating_add(held.len()), 0.0);
+        self.write(held, none, out.get_mut(start..).unwrap_or(&mut []));
     }
 }
 
@@ -117,34 +192,21 @@ impl RealValues {
     /// How many values make a table by code that a core's own cache does not hold: two megabytes.
     pub const MANY: usize = 1 << 18;
 
-    /// Bytes of a row of [`RealValues::beside`], for the values `by_code`: fewer where they are whole numbers of parts.
-    pub fn row_bytes(by_code: &[Option<f64>]) -> usize {
-        if Parts::of(by_code).is_some() { 4 } else { 8 }
+    /// How the values `by_code` are held one a row ([`RealValues::beside`]): in parts of a number where all are whole numbers of some.
+    pub fn row_form(by_code: &[Option<f64>]) -> RowForm {
+        RowForm(Parts::of(by_code))
     }
 
-    /// The same numbers by row, in `row_bytes` bytes each ([`RealValues::row_bytes`]). `None`: a worker failed.
-    pub fn beside(
-        grid: Grid,
-        by_code: &[Option<f64>],
-        codes: Col<'_>,
-        row_bytes: usize,
-    ) -> Option<RealValues> {
-        let parts = if row_bytes == 4 { Parts::of(by_code) } else { None };
-        let Some(parts) = parts else {
+    /// The numbers of the rows of `codes`, `by_code` that of each code, held as `form` says ([`RealValues::row_form`]). `None`: a worker
+    /// failed.
+    pub fn beside(grid: Grid, by_code: &[Option<f64>], codes: Col<'_>, form: RowForm) -> Option<RealValues> {
+        let Some((parts, table)) = form.0 else {
             return RealValues::of_rows(grid, by_code, codes);
         };
-        let table = pool::table(by_code.len(), |code| {
-            by_code
-                .get(code)
-                .copied()
-                .flatten()
-                .and_then(|x| parts.held(x))
-                .unwrap_or(0)
-        });
         let rows = each_row(codes, 0u32, |code| table.get(code as usize).copied().unwrap_or(0))?;
         Some(RealValues {
             grid,
-            held: Held::Parts(rows, parts),
+            held: Held::Parts(rows, parts, keeps_zeros(by_code)),
         })
     }
 
@@ -174,7 +236,7 @@ impl RealValues {
 
     /// The value of each of the rows of `codes`. `None`: a worker failed.
     pub fn of_rows(grid: Grid, by_code: &[Option<f64>], codes: Col<'_>) -> Option<RealValues> {
-        let same = !by_code.iter().flatten().any(|x| x.to_bits() == BLANK.to_bits());
+        let same = keeps_zeros(by_code);
         let rows = each_row(codes, 0.0, |code| held(by_code, code as usize))?;
         Some(RealValues {
             grid,
@@ -183,58 +245,100 @@ impl RealValues {
     }
 
     /// The values of `rows` rows, those from a row on put in a block by `read`, [`Added::NO_REAL`] for a blank, and whether some
-    /// row has none. `None`: one is infinite or no number, their sum holds on no grid, or a worker failed.
+    /// row has none: in parts of a number where they are whole numbers of some. `None`: one is infinite or no number, their sum
+    /// holds on no grid, or a worker failed.
     pub fn of_read(rows: usize, read: impl Fn(usize, &mut [f64]) + Sync) -> Option<(RealValues, bool)> {
-        const SHARE: Seam = Seam::new("scan::reals::READ_SHARE", 1 << 16).of(2048);
-        let mut held = vec![BLANK; rows];
-        let mut grids = vec![Some(Grid::NONE); rows.div_ceil(SHARE.get())];
-        let (minus, blank) = (AtomicBool::new(false), AtomicBool::new(false));
-        let shares: Vec<_> = held.chunks_mut(SHARE.get()).zip(&mut grids).collect();
-        let done = pool::each(shares, |i, (out, grid): (&mut [f64], &mut Option<Grid>)| {
-            for (k, out) in out.chunks_mut(BLOCK).enumerate() {
-                pool::read(BLOCK);
-                let from = i
-                    .saturating_mul(SHARE.get())
-                    .saturating_add(k.saturating_mul(BLOCK));
-                read(from, out);
-                let (mut none, mut less) = (false, false);
-                for x in out.iter_mut() {
-                    let bits = x.to_bits();
-                    (none, less) = (none | (bits == Added::NO_REAL), less | (bits == BLANK.to_bits()));
-                    // (-0 + 0 is 0)
-                    *x = if bits == Added::NO_REAL { BLANK } else { *x + 0.0 };
+        let mut block = Vec::new();
+        // (the parts that the rows from `from` on need, past those that did not hold them)
+        let mut needed = |from: usize, past: Option<Parts>| {
+            block.resize(BLOCK.min(rows.saturating_sub(from)), 0.0);
+            read(from, &mut block);
+            let some = |x: &&f64| x.to_bits() != Added::NO_REAL;
+            let more = Parts::tried().filter(|p| past.is_none_or(|past| p.0 > past.0));
+            more.into_iter()
+                .find(|p| block.iter().filter(some).all(|x| p.held(*x).is_some()))
+        };
+        let mut parts = needed(0, None);
+        while let Some(own) = parts {
+            match in_blocks(rows, 0u32, &read, |x| own.held(x)) {
+                Ok(made) => {
+                    let (held, grid, same, blank) = made?;
+                    let held = Held::Parts(held, own, same);
+                    return Some((RealValues { grid, held }, blank));
                 }
-                if none {
-                    blank.store(true, Relaxed);
-                }
-                if less {
-                    minus.store(true, Relaxed);
-                }
-                let own = Grid::of(out.iter().copied());
-                *grid = grid.zip(own).map(|(a, b)| a.with(b));
-                if grid.is_none() {
-                    return;
-                }
+                Err(from) => parts = needed(from, parts),
             }
-        });
-        let grid = grids
-            .into_iter()
-            .try_fold(Grid::NONE, |all, own| Some(all.with(own?)))?;
-        let same = !minus.into_inner();
+        }
+        // (-0 + 0 is 0)
+        let (held, grid, same, blank) = in_blocks(rows, BLANK, &read, |x| Some(x + 0.0)).ok()??;
         let held = Held::Rows(held, same);
-        (done && grid.holds(rows)).then_some((RealValues { grid, held }, blank.into_inner()))
+        Some((RealValues { grid, held }, blank))
     }
 
     pub fn grid_of(&self) -> Grid {
         self.grid
     }
 
-    /// The number of each row ([`RealValues::present`]); empty when they are held by code.
-    pub fn by_rows(&self) -> &[f64] {
+    /// How many rows have their number here; none when they are held by code.
+    pub fn rows(&self) -> usize {
         match &self.held {
-            Held::Rows(v, _) => v,
-            Held::Codes(_) | Held::Parts(..) => &[],
+            Held::Rows(v, _) => v.len(),
+            Held::Parts(v, ..) => v.len(),
+            Held::Codes(_) => 0,
         }
+    }
+
+    /// The number of each row ([`RealValues::present`]); empty when they are held by code.
+    #[cfg(test)]
+    pub fn by_rows(&self) -> Vec<f64> {
+        let mut made = Vec::new();
+        self.rows_at(0, self.rows(), &mut made).to_vec()
+    }
+
+    /// Adds to `out` the number of each row of `rows`, which ascend, none twice; `none` for a row without one. `false`: some
+    /// row is not here.
+    #[inline]
+    pub fn read_rows(&self, rows: &[u32], none: f64, out: &mut Vec<f64>) -> bool {
+        let (Some(first), Some(last)) = (rows.first().copied(), rows.last().copied()) else {
+            return true;
+        };
+        // (as many as from the first to the last are all of these)
+        if last.wrapping_sub(first) as usize == rows.len().wrapping_sub(1) {
+            return self.read_range(first as usize, rows.len(), none, out);
+        }
+        let start = out.len();
+        match &self.held {
+            Held::Codes(_) => return false,
+            Held::Rows(all, _) => {
+                let of = |r: &u32| all.get(*r as usize).copied().unwrap_or(BLANK);
+                out.extend(rows.iter().map(of));
+            }
+            Held::Parts(all, parts, _) => {
+                let of = |r: &u32| all.get(*r as usize).map_or(BLANK, |x| parts.number(*x));
+                out.extend(rows.iter().map(of));
+            }
+        }
+        told_as(none, out.get_mut(start..).unwrap_or(&mut []));
+        (last as usize) < self.rows()
+    }
+
+    /// Adds to `out` the numbers of the `len` rows from `from` on; `none` for a row without one. `false`, and nothing added: some of them
+    /// are not here.
+    #[inline]
+    pub fn read_range(&self, from: usize, len: usize, none: f64, out: &mut Vec<f64>) -> bool {
+        let (at, start) = (from..from.saturating_add(len), out.len());
+        if at.end > self.rows() {
+            return false;
+        }
+        match &self.held {
+            Held::Codes(_) => {}
+            Held::Rows(all, _) => {
+                out.extend_from_slice(all.get(at).unwrap_or(&[]));
+                told_as(none, out.get_mut(start..).unwrap_or(&mut []));
+            }
+            Held::Parts(all, parts, _) => parts.numbers(all.get(at).unwrap_or(&[]), none, out),
+        }
+        true
     }
 
     /// Whether they are one a row, in whatever form ([`RealValues::rows_at`]).
@@ -249,13 +353,10 @@ impl RealValues {
         match &self.held {
             Held::Codes(_) => &[],
             Held::Rows(rows, _) => rows.get(at).unwrap_or(&[]),
-            Held::Parts(rows, parts) => {
+            Held::Parts(rows, parts, _) => {
                 let (rows, parts) = (rows.get(at).unwrap_or(&[]), *parts);
                 made.clear();
-                wide(
-                    #[inline(always)]
-                    || made.extend(rows.iter().map(|x| parts.number(*x))),
-                );
+                parts.numbers(rows, BLANK, made);
                 made
             }
         }
@@ -264,15 +365,14 @@ impl RealValues {
     /// Writes in `out` those of the rows from `from` on, where they are one a row; `none` for a row without a value.
     #[inline]
     pub fn fill(&self, from: usize, none: f64, out: &mut [f64]) {
-        fn each<T: Copy>(all: &[T], from: usize, out: &mut [f64], of: impl Fn(T) -> f64) {
-            let rows = all.get(from..).unwrap_or(&[]);
-            out.iter_mut().zip(rows).for_each(|(o, x)| *o = of(*x));
-        }
-        let told = |x: f64| RealValues::present(x).unwrap_or(none);
         match &self.held {
             Held::Codes(_) => {}
-            Held::Rows(all, _) => each(all, from, out, told),
-            Held::Parts(all, parts) => each(all, from, out, |x| told(parts.number(x))),
+            Held::Rows(all, _) => {
+                let rows = all.get(from..).unwrap_or(&[]);
+                out.iter_mut().zip(rows).for_each(|(o, x)| *o = *x);
+                told_as(none, out.get_mut(..rows.len().min(out.len())).unwrap_or(&mut []));
+            }
+            Held::Parts(all, parts, _) => parts.write(all.get(from..).unwrap_or(&[]), none, out),
         }
     }
 
@@ -296,7 +396,7 @@ impl RealValues {
         match &self.held {
             Held::Codes(_) => {}
             Held::Rows(all, _) => picked(all, (from, len), rows, made, |x| x),
-            Held::Parts(all, parts) => picked(all, (from, len), rows, made, |x| parts.number(x)),
+            Held::Parts(all, parts, _) => picked(all, (from, len), rows, made, |x| parts.number(x)),
         }
     }
 
@@ -308,9 +408,9 @@ impl RealValues {
         }
     }
 
-    /// Whether [`RealValues::by_rows`] has the column's own numbers, the sign of their zeros included.
+    /// Whether [`RealValues::read_rows`] gives the column's own numbers, the sign of their zeros included.
     pub fn keeps_every_row(&self) -> bool {
-        matches!(self.held, Held::Rows(_, true))
+        matches!(self.held, Held::Rows(_, true) | Held::Parts(_, _, true))
     }
 
     /// Whether a sum of them can be made in words of 64 bits ([`crate::Added::on_grid`]).
@@ -342,9 +442,85 @@ impl RealValues {
     pub fn bytes(&self) -> usize {
         match &self.held {
             Held::Codes(v) | Held::Rows(v, _) => v.len().saturating_mul(8),
-            Held::Parts(v, _) => v.len().saturating_mul(4),
+            Held::Parts(v, ..) => v.len().saturating_mul(4),
         }
     }
+}
+
+/// What [`in_blocks`] makes: a value a row, their grid, whether no -0 was made 0, and whether some row has none.
+type InBlocks<T> = (Vec<T>, Grid, bool, bool);
+
+/// What `of` holds of the number of each of `rows` rows, `none` for a blank, as `read` puts them in blocks
+/// ([`RealValues::of_read`]). `Ok(None)`: no grid holds their sum, or a worker failed; `Err`: where a block starts that has
+/// a number `of` does not hold.
+fn in_blocks<T: Copy + Send + Sync>(
+    rows: usize,
+    none: T,
+    read: &(impl Fn(usize, &mut [f64]) + Sync),
+    of: impl Fn(f64) -> Option<T> + Sync,
+) -> Result<Option<InBlocks<T>>, usize> {
+    const SHARE: Seam = Seam::new("scan::reals::READ_SHARE", 1 << 16).of(2048);
+    let mut held = vec![none; rows];
+    let mut grids = vec![Some(Grid::NONE); rows.div_ceil(SHARE.get())];
+    let (minus, blank) = (AtomicBool::new(false), AtomicBool::new(false));
+    let missed = AtomicUsize::new(usize::MAX);
+    let shares: Vec<_> = held.chunks_mut(SHARE.get()).zip(&mut grids).collect();
+    let done = pool::each(shares, |i, (out, grid): (&mut [T], &mut Option<Grid>)| {
+        let mut own = vec![0.0; BLOCK.min(out.len())];
+        for (k, out) in out.chunks_mut(BLOCK).enumerate() {
+            if missed.load(Relaxed) != usize::MAX {
+                return;
+            }
+            pool::read(BLOCK);
+            let from = i
+                .saturating_mul(SHARE.get())
+                .saturating_add(k.saturating_mul(BLOCK));
+            let own = own.get_mut(..out.len()).unwrap_or(&mut []);
+            read(from, own);
+            let (mut nothing, mut less, mut all) = (false, false, true);
+            wide(
+                #[inline(always)]
+                || {
+                    for (out, x) in out.iter_mut().zip(own.iter_mut()) {
+                        let bits = x.to_bits();
+                        let gone = bits == Added::NO_REAL;
+                        (nothing, less) = (nothing | gone, less | (bits == BLANK.to_bits()));
+                        *x = if gone { BLANK } else { *x + 0.0 };
+                        let made = of(*x);
+                        all &= gone | made.is_some();
+                        *out = if gone { none } else { made.unwrap_or(none) };
+                    }
+                },
+            );
+            if nothing {
+                blank.store(true, Relaxed);
+            }
+            if less {
+                minus.store(true, Relaxed);
+            }
+            *grid = grid.zip(Grid::of(own.iter().copied())).map(|(a, b)| a.with(b));
+            // (numbers that no grid holds are in no parts either)
+            if grid.is_none() {
+                return;
+            }
+            if !all {
+                missed.fetch_min(from, Relaxed);
+                return;
+            }
+        }
+    });
+    let sum = grids
+        .into_iter()
+        .try_fold(Grid::NONE, |all, own| Some(all.with(own?)));
+    let (Some(grid), true) = (sum, done) else {
+        return Ok(None);
+    };
+    let missed = missed.into_inner();
+    if missed != usize::MAX {
+        return Err(missed);
+    }
+    let made = (held, grid, !minus.into_inner(), blank.into_inner());
+    Ok(grid.holds(rows).then_some(made))
 }
 
 /// What `of` gives for the code of each row, `none` where there is no row. `None`: a worker failed.
@@ -366,6 +542,27 @@ fn each_row<T: Copy + Send>(codes: Col<'_>, none: T, of: impl Fn(u32) -> T + Syn
         }
     });
     done.then_some(rows)
+}
+
+/// Puts `none` for each of `numbers` that stands for no number.
+#[inline]
+fn told_as(none: f64, numbers: &mut [f64]) {
+    if none.to_bits() == BLANK.to_bits() {
+        return;
+    }
+    wide(
+        #[inline(always)]
+        || {
+            for x in numbers {
+                *x = if x.to_bits() == BLANK.to_bits() { none } else { *x };
+            }
+        },
+    );
+}
+
+/// Whether none of these values is a -0, which is held as 0.
+fn keeps_zeros(by_code: &[Option<f64>]) -> bool {
+    !by_code.iter().flatten().any(|x| x.to_bits() == BLANK.to_bits())
 }
 
 /// The value of a code as it is held.
@@ -445,8 +642,10 @@ impl<F: Fn(usize) -> f64 + Send> Ranged for ByRow<F> {
     }
 }
 
-/// Bytes of the state of a group.
+/// Bytes of the state of a group, at most.
 pub const REAL_BYTES: usize = 32;
+/// Those it takes in words of 64 bits that all the rows do not fill ([`Words`]).
+const WORDS_BYTES: usize = size_of::<[i64; 3]>();
 
 /// The groups a scan keeps ([`scan_groups_range`]): the first, how many, and the most bytes of its states.
 pub type RealRange = (usize, usize, usize);
@@ -461,7 +660,9 @@ pub fn real_sums(
     routed: usize,
     range: Option<RealRange>,
 ) -> Option<Sums> {
-    let bytes = key.groups().saturating_mul(REAL_BYTES);
+    let fit = values.grid.cut().is_some_and(|cut| sel.rows <= cut.rows);
+    let each = if fit { WORDS_BYTES } else { REAL_BYTES };
+    let bytes = key.groups().saturating_mul(each);
     // (as [`scan_groups_in`] chooses: many groups are shared between the threads, each with its part of them)
     // (nearly as many groups as rows, mostly without one when they are the combinations of several columns: numbers
     // read by row are added by one worker in half the time their rows take to be shared)
@@ -505,7 +706,7 @@ pub fn real_sums(
             grid: values.grid,
             sums: vec![(0, 0); groups],
         }),
-        Held::Parts(of, parts) => scanned!(None, |groups| ByRow {
+        Held::Parts(of, parts, _) => scanned!(None, |groups| ByRow {
             of: |row: usize| of.get(row).map_or(BLANK, |x| parts.number(*x)),
             grid: values.grid,
             sums: vec![(0, 0); groups],
@@ -783,7 +984,10 @@ fn by_blocks(
     let groups = key.groups();
     let fit = sel.rows <= cut.rows;
     let turns = if groups <= FEW_GROUPS.get() { TURNS } else { 1 };
-    let bytes = REAL_BYTES.saturating_mul(if fit { turns } else { turns.saturating_add(1) });
+    let bytes = match fit {
+        true => WORDS_BYTES.saturating_mul(turns),
+        false => REAL_BYTES.saturating_mul(turns.saturating_add(1)),
+    };
     let states = blocks(
         sel,
         key,

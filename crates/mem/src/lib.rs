@@ -1,4 +1,4 @@
-//! The process-wide memory limit (`docs/dev/beyond-ram.md`, lot 5).
+//! The process-wide memory limit (`docs/dev/memory-and-files.md`, "Memory limits").
 //!
 //! With `BICRAFT_MEMORY_LIMIT` set (or [`set_limit`]), BIcraft's big allocations reserve their
 //! bytes against one limit before they are made: decoded columns and what a session keeps
@@ -28,7 +28,7 @@
 //!   under three quarters of the limit, and are never given memory by eviction.
 //! - What is not counted (the program, the model's metadata, the package's small parts, thread
 //!   stacks, the allocator's overhead, small tables) is the fixed base a deployment adds to the
-//!   limit (`docs/dev/beyond-ram.md`, "Lot 5").
+//!   limit (`docs/dev/memory-and-files.md`, "What a server holds beyond its limit").
 //!
 //! A foundation crate: no workspace dependency (`cargo xtask layers`); it reads its one variable
 //! with `std::env` (a name introduced after the rename, without a pre-rename fallback).
@@ -792,6 +792,11 @@ impl Reservation {
         }
     }
 
+    /// The limit of its pool now.
+    pub fn limit(&self) -> Option<usize> {
+        self.pool.and_then(Pool::limit)
+    }
+
     /// Whether it is counted in `pool`.
     pub fn is_in(&self, pool: &'static Pool) -> bool {
         self.pool.is_some_and(|p| std::ptr::eq(p, pool))
@@ -1042,7 +1047,8 @@ fn watched_limit() -> Option<usize> {
 }
 
 /// What a process may hold beyond `limit` without being refused anything: what the allocator keeps to serve the next
-/// question, which costs time to give back and to ask for again. The margin of a deployment holds it (docs/dev/beyond-ram.md).
+/// question, which costs time to give back and to ask for again. The margin of a deployment holds it
+/// (docs/dev/memory-and-files.md, "What a server holds beyond its limit").
 fn tolerated(limit: usize) -> usize {
     limit / 4
 }

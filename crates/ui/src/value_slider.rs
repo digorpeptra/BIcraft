@@ -194,7 +194,17 @@ pub fn overlay(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
             continue;
         }
         let id = ui.scope_id().with(("bicraft-value-slider", &s.page, &s.visual));
-        let resp = ui.interact(screen, id, Sense::click_and_drag());
+        // (a finger takes a track a thumb high)
+        let taken = if crate::drill::by_finger(app, ui.ctx()) {
+            let more = (crate::phone::THUMB - screen.height()).max(0.0) / 2.0;
+            screen.expand2(Vec2::new(0.0, more))
+        } else {
+            screen
+        };
+        let resp = ui.interact(taken, id, Sense::click_and_drag());
+        if resp.is_pointer_button_down_on() {
+            crate::phone::take(app);
+        }
         let name = if s.label.is_empty() {
             l.t("Value", "Valeur").to_string()
         } else {
@@ -303,6 +313,20 @@ pub fn overlay(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
         app.interact(json!({"action": "slicer_set", "page": page, "visual": visual, "values": [v]}));
     }
     on
+}
+
+/// Sets the slider of visual `visual` to the value typed as `text`, as its box does; a text refused leaves it as
+/// it is and says why.
+pub(crate) fn set(app: &mut App, visual: &str, text: &str) {
+    let Some(s) = sliders(app).into_iter().find(|s| s.visual == visual) else {
+        return;
+    };
+    match typed_value(&s, text) {
+        Ok(v) => {
+            app.interact(json!({"action": "slicer_set", "page": s.page, "visual": s.visual, "values": [v]}))
+        }
+        Err(why) => app.error = Some(refusal(&why, app.lang)),
+    }
 }
 
 /// What the value box gave this frame.

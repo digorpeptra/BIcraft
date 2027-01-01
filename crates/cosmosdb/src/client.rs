@@ -138,7 +138,7 @@ impl Client {
         let mut url = self.base.clone();
         for s in r.segments {
             url.push('/');
-            url.push_str(&crate::encode_segment(s));
+            url.push_str(&bicraft_env::encode::url_part(s));
         }
         let date = jiff::Timestamp::now()
             .strftime("%a, %d %b %Y %H:%M:%S GMT")

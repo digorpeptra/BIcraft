@@ -51,6 +51,11 @@ impl KeyIndex {
         Self { by, values, rows }
     }
 
+    /// The bytes it takes.
+    pub fn bytes(&self) -> usize {
+        self.values.bytes().saturating_add(self.rows.bytes())
+    }
+
     /// The rows of `v`, the column it was made of, whose value is `key`.
     pub fn rows(&self, v: View<'_>, key: &Cell<'_>) -> &[u32] {
         let same = |row: usize| v.cell(row).is_some_and(|c| c.equals(key));

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use bicraft_report::{FieldRef, Page, Report, Resource, Visual};
+use bicraft_report::{FieldBinding, FieldRef, Page, Report, Resource, Visual};
 use serde_json::{Map, Value, json};
 
 use crate::json::{Differ, clip, field_label, flatten_objects, formatting};
@@ -198,17 +198,16 @@ fn filters(
             cx.out.push(c.sorted(section, group, rank));
         }
     }
-    // the filter pane's order
-    let order = |v: Option<&Value>| v.and_then(|v| v.get("filterSortOrder")).cloned();
-    let (sa, sb) = (order(a), order(b));
-    if sa != sb {
-        let mut c = Change::new(
-            Area::Report,
-            "filter",
-            format!("filters on {scope}"),
-            Kind::Changed,
-        );
-        c.properties.push(Prop::new("filterSortOrder", sa, sb));
+    // what the config says beside its filters (their order in the pane)
+    let config = |v: Option<&Value>| v.and_then(Value::as_object).cloned().unwrap_or_default();
+    let mut c = Change::new(
+        Area::Report,
+        "filter",
+        format!("filters on {scope}"),
+        Kind::Changed,
+    );
+    extras(&mut c.properties, "", &config(a), &config(b), &["filters"]);
+    if c.has_content() {
         cx.out.push(c.sorted(section, group, rank));
     }
 }
@@ -493,18 +492,69 @@ fn visual_sig(v: &Visual) -> String {
     )
 }
 
-fn roles(v: &Visual) -> BTreeMap<&str, Vec<String>> {
-    let mut m: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+/// A field of a role: the text that names it, its binding, and its projection in the visual's query
+/// (none in a role with a field parameter, whose projections are the parameter's).
+type Bound<'v> = (String, &'v FieldBinding, Option<&'v Map<String, Value>>);
+
+/// The state of each role in the visual's query.
+fn query_state(v: &Visual) -> Option<&Map<String, Value>> {
+    v.visual_extra.get("query")?.get("queryState")?.as_object()
+}
+
+/// The fields of each role.
+fn roles(v: &Visual) -> BTreeMap<&str, Vec<Bound<'_>>> {
+    let mut m: BTreeMap<&str, Vec<Bound<'_>>> = BTreeMap::new();
     for f in &v.fields {
-        m.entry(f.role.as_str()).or_default().push(field_text(&f.field));
+        let named = (field_text(&f.field), f, None);
+        m.entry(f.role.as_str()).or_default().push(named);
+    }
+    for (role, fields) in &mut m {
+        let state = query_state(v).and_then(|s| s.get(*role));
+        let list = state.and_then(|r| r.get("projections")).and_then(Value::as_array);
+        if let Some(list) = list.filter(|l| l.len() == fields.len()) {
+            for (f, projection) in fields.iter_mut().zip(list) {
+                f.2 = projection.as_object();
+            }
+        }
     }
     m
+}
+
+/// What a visual says of a field it keeps: its name there, its share of a total, and the rest of its
+/// projection (a format, the expression of a visual calculation) but the names made for it and the
+/// drill level that is open.
+fn binding(p: &mut Vec<Prop>, role: &str, a: &Bound<'_>, b: &Bound<'_>) {
+    let prefix = format!("{role}.{}", a.0);
+    let name = |f: &FieldBinding| f.display_name.clone();
+    let named = format!("{prefix}.displayName");
+    opt_str(p, &named, name(a.1).as_deref(), name(b.1).as_deref());
+    let show = |f: &FieldBinding| f.show_as.map(bicraft_report::ShowAs::as_str);
+    if show(a.1) != show(b.1) {
+        opt_str(p, &format!("{prefix}.show_as"), show(a.1), show(b.1));
+    } else if let (Some(x), Some(y)) = (a.2, b.2) {
+        let made = ["queryRef", "nativeQueryRef", "displayName", "active"];
+        extras(p, &prefix, x, y, &made);
+    }
+}
+
+/// The settings of each role beside its fields (`showAll`: "Show items with no data").
+fn role_settings(v: &Visual) -> Map<String, Value> {
+    let settings = |role: &Value| -> Option<Value> {
+        let mut m = role.as_object()?.clone();
+        m.retain(|k, x| k != "projections" && *x != Value::Bool(false));
+        (!m.is_empty()).then_some(Value::Object(m))
+    };
+    query_state(v)
+        .into_iter()
+        .flatten()
+        .filter_map(|(role, s)| Some((role.clone(), settings(s)?)))
+        .collect()
 }
 
 fn visual_summary(v: &Visual) -> Value {
     let fields: Map<String, Value> = roles(v)
         .into_iter()
-        .map(|(r, f)| (r.to_string(), json!(f)))
+        .map(|(r, f)| (r.to_string(), f.into_iter().map(|(text, ..)| text).collect()))
         .collect();
     json!({"type": visual_type(v), "position": position(v), "fields": fields})
 }
@@ -533,6 +583,12 @@ fn visual_pair(cx: &mut Ctx<'_>, pa: &Page, va: &Visual, pb: &Page, vb: &Visual,
                 vb.position.tab_order.map(|t| json!(t)),
             ));
         }
+        // (an angle)
+        let more = |v: &Visual| -> Map<String, Value> {
+            let position = v.extra.get("position").and_then(Value::as_object);
+            position.cloned().unwrap_or_default()
+        };
+        extras(p, "position", &more(va), &more(vb), &[]);
     }
     opt_str(
         p,
@@ -556,6 +612,7 @@ fn visual_pair(cx: &mut Ctx<'_>, pa: &Page, va: &Visual, pb: &Page, vb: &Visual,
         m
     };
     extras(p, "visual.query", &query(va), &query(vb), &[]);
+    extras(p, "visual.query", &role_settings(va), &role_settings(vb), &[]);
     extras(
         p,
         "",
@@ -578,19 +635,19 @@ fn visual_pair(cx: &mut Ctx<'_>, pa: &Page, va: &Visual, pb: &Page, vb: &Visual,
             ra.get(role).cloned().unwrap_or_default(),
             rb.get(role).cloned().unwrap_or_default(),
         );
-        if fa == fb {
-            continue;
-        }
-        let mut rest_b = fb.clone();
+        let same_order = fa.iter().map(|f| &f.0).eq(fb.iter().map(|f| &f.0));
+        let mut rest_b = fb;
         let mut removed = Vec::new();
-        for f in &fa {
-            match rest_b.iter().position(|x| x == f) {
-                Some(i) => {
-                    rest_b.remove(i);
-                }
-                None => removed.push(f.clone()),
+        for f in fa {
+            match rest_b.iter().position(|x| x.0 == f.0) {
+                Some(i) => binding(p, role, &f, &rest_b.remove(i)),
+                None => removed.push(f.0),
             }
         }
+        if same_order {
+            continue;
+        }
+        let rest_b: Vec<String> = rest_b.into_iter().map(|f| f.0).collect();
         let reordered = removed.is_empty() && rest_b.is_empty();
         c.fields.push(FieldDelta {
             role: role.to_string(),

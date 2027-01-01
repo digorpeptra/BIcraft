@@ -114,8 +114,10 @@ fn duckdb_tables_load_as_the_evaluator_loads_them() {
         ("alp", "main", &["a", "rd", "del"]),
         ("rowgroups", "main", &["big", "del"]),
         ("wal", "main", &["t", "bulk"]),
-        // a generated column, whose cells are errors
+        // a generated column
         ("v2", "main", &["kept", "audit", "parent"]),
+        // many, some of whose cells are errors
+        ("generated", "main", &["g"]),
         ("v2", "outside.inside", &["t"]),
         ("walschema", "main", &["q"]),
         ("moretypes", "main", &["geo"]),

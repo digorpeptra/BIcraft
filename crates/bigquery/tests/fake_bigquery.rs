@@ -574,3 +574,37 @@ fn without_an_entra_credential_the_source_fails_before_any_request() {
         assert!(c.open(FUNCTION_AAD, &bad).is_err(), "{bad:?}");
     }
 }
+
+#[path = "../../../testsupport/told.rs"]
+mod told;
+
+/// The sources of one question list the projects and describe a table once between them; the next question asks again.
+#[test]
+fn sources_of_a_question_ask_for_a_table_once() {
+    let server = fake::start(script()).unwrap();
+    told::a_question_describes_a_table_once(
+        &|told, right| {
+            let token = if right { TOKEN } else { "ya29.wrong" };
+            open(&connector(token, settings(&server)).with_told(told), &[])
+        },
+        &["proj-1", "shop", "orders"],
+        // (the rows of a query come in pages)
+        &|| {
+            server
+                .seen()
+                .requests
+                .iter()
+                .filter(|r| !r.1.contains("/queries/"))
+                .count()
+        },
+    );
+}
+
+/// No `NaN` is equal to another there, and two are one key for the evaluator: such a join reads the tables.
+#[test]
+fn two_double_keys_are_not_joined_at_the_source() {
+    let server = fake::start(script()).unwrap();
+    let source = open(&connector(TOKEN, settings(&server)), &[]);
+    assert!(!source.joins_types(RemoteType::Double, RemoteType::Double));
+    assert!(source.joins_types(RemoteType::Int64, RemoteType::Double));
+}

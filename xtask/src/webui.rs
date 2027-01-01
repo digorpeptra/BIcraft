@@ -1,4 +1,5 @@
-//! `cargo xtask webui`: builds the browser app (`apps/bicraft-web`, docs/dev/webui.md) and
+//! `cargo xtask webui`: builds the browser app (`apps/bicraft-web`, docs/dev/interface.md, "Building and embedding")
+//! and
 //! `cargo xtask webui check`, the wasm32 check that `cargo xtask ci` runs.
 //!
 //! The bundle is the wasm-bindgen output of `bicraft-web` for wasm32-unknown-unknown:
@@ -31,10 +32,15 @@ const PARTS: [(&str, &str, Option<&str>); 3] = [
 ];
 
 /// The parts that are files of the repository, as they are.
-const PART_FILES: [(&str, &str); 7] = [
+const PART_FILES: [(&str, &str); 29] = [
+    (
+        "crates/render/fonts/emoji/NotoColorEmoji-Regular.ttf.zz",
+        "color-emoji.ttf.zz",
+    ),
     ("crates/render/geo/ne_50m_basemap.bin", "basemap.bin"),
     ("crates/render/geo/ne_10m_regions.bin", "regions.bin"),
     ("crates/render/geo/ne_10m_places.bin", "places.bin"),
+    ("crates/render/geo/geonames.bin", "geonames.bin"),
     (
         "crates/render/fonts/carlito/Carlito-Regular-subset.ttf",
         "metric-sans-regular.ttf",
@@ -50,6 +56,86 @@ const PART_FILES: [(&str, &str); 7] = [
     (
         "crates/render/fonts/carlito/Carlito-BoldItalic-subset.ttf",
         "metric-sans-bold-italic.ttf",
+    ),
+    (
+        "crates/render/fonts/office/Arimo-Regular-subset.ttf",
+        "arimo-regular.ttf",
+    ),
+    (
+        "crates/render/fonts/office/Arimo-Bold-subset.ttf",
+        "arimo-bold.ttf",
+    ),
+    (
+        "crates/render/fonts/office/Arimo-Italic-subset.ttf",
+        "arimo-italic.ttf",
+    ),
+    (
+        "crates/render/fonts/office/Arimo-BoldItalic-subset.ttf",
+        "arimo-bold-italic.ttf",
+    ),
+    (
+        "crates/render/fonts/office/Tinos-Regular-subset.ttf",
+        "tinos-regular.ttf",
+    ),
+    (
+        "crates/render/fonts/office/Tinos-Bold-subset.ttf",
+        "tinos-bold.ttf",
+    ),
+    (
+        "crates/render/fonts/office/Tinos-Italic-subset.ttf",
+        "tinos-italic.ttf",
+    ),
+    (
+        "crates/render/fonts/office/Tinos-BoldItalic-subset.ttf",
+        "tinos-bold-italic.ttf",
+    ),
+    (
+        "crates/render/fonts/office/Cousine-Regular-subset.ttf",
+        "cousine-regular.ttf",
+    ),
+    (
+        "crates/render/fonts/office/Cousine-Bold-subset.ttf",
+        "cousine-bold.ttf",
+    ),
+    (
+        "crates/render/fonts/office/Cousine-Italic-subset.ttf",
+        "cousine-italic.ttf",
+    ),
+    (
+        "crates/render/fonts/office/Cousine-BoldItalic-subset.ttf",
+        "cousine-bold-italic.ttf",
+    ),
+    (
+        "crates/render/fonts/office/Caladea-Regular-subset.ttf",
+        "caladea-regular.ttf",
+    ),
+    (
+        "crates/render/fonts/office/Caladea-Bold-subset.ttf",
+        "caladea-bold.ttf",
+    ),
+    (
+        "crates/render/fonts/office/Caladea-Italic-subset.ttf",
+        "caladea-italic.ttf",
+    ),
+    (
+        "crates/render/fonts/office/Caladea-BoldItalic-subset.ttf",
+        "caladea-bold-italic.ttf",
+    ),
+    (
+        "crates/render/fonts/office/Gelasio-Regular-subset.ttf",
+        "gelasio-regular.ttf",
+    ),
+    (
+        "crates/render/fonts/office/Gelasio-Bold-subset.ttf",
+        "gelasio-bold.ttf",
+    ),
+    (
+        "crates/render/fonts/office/Gelasio-Italic-subset.ttf",
+        "gelasio-italic.ttf",
+    ),
+    (
+        "crates/render/fonts/office/Gelasio-BoldItalic-subset.ttf",
+        "gelasio-bold-italic.ttf",
     ),
 ];
 
@@ -170,7 +256,7 @@ fn wasm_opt(bg: &Path) -> Result<(), String> {
     let mut c = Command::new(&exe);
     c.args(WASM_OPT).arg("-o").arg(&small).arg(bg);
     run(c, &format!("wasm-opt {}", WASM_OPT[0]))
-        .map_err(|e| format!("{e}: {} (binaryen, docs/dev/webui.md)", exe.display()))?;
+        .map_err(|e| format!("{e}: {} (binaryen, docs/dev/interface.md)", exe.display()))?;
     std::fs::rename(&small, bg).map_err(|e| format!("{}: {e}", bg.display()))
 }
 
@@ -271,6 +357,8 @@ pub fn bundle(out: Option<PathBuf>, opt: bool) -> Result<PathBuf, String> {
         PROFILE,
         "--message-format=json-render-diagnostics",
     ]);
+    // the module is inside every release program: it says no more than they do of who built it
+    crate::dist::paths::flags(&mut c, &target_dir(), "");
     let what = format!("cargo build -p bicraft-web --target {TARGET} --profile {PROFILE}");
     eprintln!("$ {what}");
     let built = c
@@ -285,6 +373,8 @@ pub fn bundle(out: Option<PathBuf>, opt: bool) -> Result<PathBuf, String> {
     if !wasm.is_file() {
         return Err(format!("{}: not built", wasm.display()));
     }
+    let module = std::fs::read(&wasm).map_err(|e| format!("{}: {e}", wasm.display()))?;
+    crate::dist::paths::found("bicraft-web.wasm", &module, &target_dir())?;
     let out = out.unwrap_or_else(|| target_dir().join("webui"));
     let out = std::path::absolute(&out).unwrap_or(out);
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;

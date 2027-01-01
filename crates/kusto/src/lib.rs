@@ -51,6 +51,7 @@ use bicraft_data::connect::{
     Arg, Chunks, ConnectError, ConnectErrorKind, Connector, NavEntry, RemoteColumn, RemoteQuery, RemoteRows,
     RemoteValue, Source,
 };
+use bicraft_data::told::{Asks, Told};
 use serde_json::{Map, Value, json};
 
 pub use client::MGMT_BYTES;
@@ -346,11 +347,23 @@ fn opt_text(function: &str, what: &str, v: Option<&Arg>) -> Result<Option<String
 pub struct KustoConnector {
     tokens: TokenProvider,
     settings: Settings,
+    told: Option<Told>,
 }
 
 impl KustoConnector {
     pub fn new(tokens: TokenProvider, settings: Settings) -> Self {
-        Self { tokens, settings }
+        Self {
+            tokens,
+            settings,
+            told: None,
+        }
+    }
+
+    /// The connector asking for the tables and their columns only when `told` does not say.
+    #[must_use]
+    pub fn with_told(mut self, told: Option<Told>) -> Self {
+        self.told = told;
+        self
     }
 }
 
@@ -420,6 +433,7 @@ impl Connector for KustoConnector {
             token: None,
             listings: HashMap::new(),
             tables: HashMap::new(),
+            told: self.told.as_ref().map(|t| t.of_call(function, args)),
         }))
     }
 }
@@ -440,6 +454,8 @@ struct KustoSource {
     listings: HashMap<Vec<String>, Vec<NavEntry>>,
     /// Columns of a table or query by (database, base).
     tables: HashMap<(String, String), Vec<RemoteColumn>>,
+    /// What the cluster said to the other sources of the question ([`KustoSource::shared`]).
+    told: Option<Asks>,
 }
 
 /// Most navigation entries listed.
@@ -469,6 +485,23 @@ fn texts(rows: &RemoteRows, name: &str) -> Vec<String> {
 }
 
 impl KustoSource {
+    /// The answer of the cluster to `what`: the one another source of the same question had for the same call and account,
+    /// else that of `ask`.
+    fn shared<T: Clone + Send + Sync + 'static>(
+        &mut self,
+        what: &str,
+        ask: impl FnOnce(&mut Self) -> Result<T, ConnectError>,
+    ) -> Result<T, ConnectError> {
+        let Some(told) = self.told.clone() else {
+            return ask(self);
+        };
+        // (without credentials, `ask` says so)
+        let Ok(account) = self.token().map(|t| t.0) else {
+            return ask(self);
+        };
+        told.ask(&account, what, || ask(self))
+    }
+
     fn token(&mut self) -> Result<Token, ConnectError> {
         if let Some(t) = &self.token {
             return Ok(t.clone());
@@ -512,7 +545,9 @@ impl KustoSource {
         if let Some(c) = self.tables.get(&k) {
             return Ok((db, base, c.clone()));
         }
-        let cols = self.run(&db, &kql::columns(&base), 0, &mut |_, _| Ok(()))?;
+        let cols = self.shared(&format!("columns of {k:?}"), |s| {
+            s.run(&db, &kql::columns(&base), 0, &mut |_, _| Ok(()))
+        })?;
         self.tables.insert(k, cols.clone());
         Ok((db, base, cols))
     }
@@ -557,20 +592,18 @@ impl Source for KustoSource {
             return Ok(l.clone());
         }
         let tables = |s: &mut Self, db: &str| -> Result<Vec<NavEntry>, ConnectError> {
-            let rows = s.mgmt(Some(db), kql::TABLES)?;
-            Ok(texts(&rows, "TableName")
-                .into_iter()
-                .map(|n| entry(n, "Table", true))
-                .collect())
+            let names = s.shared(&format!("tables of {db}"), |s| {
+                Ok(texts(&s.mgmt(Some(db), kql::TABLES)?, "TableName"))
+            })?;
+            Ok(names.into_iter().map(|n| entry(n, "Table", true)).collect())
         };
         let out: Vec<NavEntry> = match (self.database.clone(), path) {
             (Some(db), []) => tables(self, &db)?,
             (None, []) => {
-                let rows = self.mgmt(None, kql::DATABASES)?;
-                texts(&rows, "DatabaseName")
-                    .into_iter()
-                    .map(|n| entry(n, "Database", false))
-                    .collect()
+                let names = self.shared("databases", |s| {
+                    Ok(texts(&s.mgmt(None, kql::DATABASES)?, "DatabaseName"))
+                })?;
+                names.into_iter().map(|n| entry(n, "Database", false)).collect()
             }
             (None, [db]) => tables(self, db)?,
             _ => {

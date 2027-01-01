@@ -1,5 +1,5 @@
 //! A refresh, or a query shown in the Power Query editor, that needs files of this computer asks first. A report reads no local file until a
-//! folder is allowed (docs/dev/threat-model.md), so a report opened again cannot refresh its CSV files
+//! folder is allowed (docs/dev/security.md), so a report opened again cannot refresh its CSV files
 //! or workbooks: this dialog says which folder they are in (`sources.list`) and runs
 //! `model.refresh {data_root}` with it, or with another one, once the user agrees. The engine keeps
 //! the folder as long as the report stays open.

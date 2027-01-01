@@ -17,9 +17,13 @@
 //! `model.set {auto_date_time}` turns the option on or off and applies it at once; while it is
 //! on, [`follow`] gives a column that becomes a date column of an import table in any later
 //! model edit (a table loaded, a column added or retyped) its table in the same edit, as Desktop
-//! does when data is loaded. Columns that already have a variation are left as they are.
+//! does when data is loaded, and takes it back from a column that leaves those rules (retyped, made the
+//! many side of a relationship, gone), unless a formula or the report reads it. Columns that already have a variation are left as they are.
 
+use bicraft_dax::deps::ObjectRef;
+use bicraft_model::NameCase;
 use bicraft_model::{Annotation, Column, DataType, Partition, Relationship, SemanticModel, Table};
+use bicraft_report::Report;
 use serde_json::{Value, json};
 
 use crate::edit::{dax_column, dax_measure, new_guid};
@@ -299,11 +303,8 @@ fn ensure_template(m: &mut SemanticModel) {
 fn add_for(m: &mut SemanticModel, table: &str, column: &str) -> Option<String> {
     let name = fresh_name(m, LOCAL_PREFIX);
     let relationship = fresh_name(m, "");
-    let t = m.tables.iter_mut().find(|t| t.name.eq_ignore_ascii_case(table))?;
-    let c = t
-        .columns
-        .iter_mut()
-        .find(|c| c.name.eq_ignore_ascii_case(column))?;
+    let t = m.tables.iter_mut().find(|t| t.name.same_name(table))?;
+    let c = t.columns.iter_mut().find(|c| c.name.same_name(column))?;
     let variation = json!({
         "name": VARIATION,
         "relationship": relationship,
@@ -367,10 +368,81 @@ pub(crate) fn remove_all(m: &mut SemanticModel) -> (Vec<String>, Vec<String>) {
     (gone, relationships)
 }
 
+/// Whether the report reads the variation of `table[column]` (its date hierarchy).
+fn report_reads(r: &Report, table: &str, column: &str) -> bool {
+    let mut found = false;
+    for (_, doc) in crate::refs::raw_documents_ref(r) {
+        crate::refs::find_refs(doc, &mut |site| {
+            found |= site.variation
+                && site.entity.eq_ignore_ascii_case(table)
+                && site.property.eq_ignore_ascii_case(column);
+        });
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+/// The auto date tables of `after` whose column had them by the rules in `before` and no longer does, the
+/// column gone or not: removed with their relationships and variations, unless a formula or the report
+/// still reads them. Returns a note for each.
+fn leave(before: &SemanticModel, after: &mut SemanticModel, report: Option<&Report>) -> Vec<String> {
+    let mut notes = Vec::new();
+    for v in crate::model_props::all_variations(before) {
+        let Some(target) = &v.target else { continue };
+        let had = before
+            .table(&v.table)
+            .and_then(|t| t.column(&v.column).map(|c| (t, c)))
+            .is_some_and(|(t, c)| eligible(before, t, c));
+        let here = |m: &SemanticModel| m.table(target).is_some_and(is_auto_date_table);
+        if !had || !here(before) || !here(after) {
+            continue;
+        }
+        let label = dax_column(&v.table, &v.column);
+        let now = after
+            .table(&v.table)
+            .and_then(|t| t.column(&v.column).map(|c| (t, c)));
+        if now.is_some_and(|(t, c)| eligible(after, t, c)) {
+            continue;
+        }
+        // the column renamed, or its table: the variation goes on pointing to its date table
+        let pointing = crate::model_props::all_variations(after);
+        let to_it = |x: &crate::model_props::VarRef| {
+            x.target
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case(target))
+        };
+        if now.is_none() && pointing.iter().any(to_it) {
+            continue;
+        }
+        let of = ObjectRef::Table { name: target.clone() };
+        let read = report.is_some_and(|r| report_reads(r, &v.table, &v.column));
+        if read || !crate::dax_rename::dependants(after, &of).is_empty() {
+            notes.push(format!(
+                "{label} no longer takes an automatic date table, but {} still reads `{target}`: it is kept",
+                if read { "the report" } else { "a formula" }
+            ));
+            continue;
+        }
+        let gone: Vec<crate::model_props::VarRef> = pointing.into_iter().filter(to_it).collect();
+        crate::model_props::drop_variations(after, &gone);
+        crate::model_props::drop_table(after, target);
+        notes.push(format!(
+            "{label} no longer takes an automatic date table: `{target}` was removed"
+        ));
+    }
+    notes
+}
+
 /// After a model edit, with auto date/time on: the columns `after` makes eligible that `before`
 /// did not have as eligible (a new table or column, a column now of a date type) get their auto
-/// date table. Returns a note per table added.
-pub(crate) fn follow(before: &SemanticModel, after: &mut SemanticModel) -> Vec<String> {
+/// date table, and those it makes ineligible lose theirs ([`leave`]). Returns a note for each.
+pub(crate) fn follow(
+    before: &SemanticModel,
+    after: &mut SemanticModel,
+    report: Option<&Report>,
+) -> Vec<String> {
     if !is_on(after) {
         return Vec::new();
     }
@@ -384,7 +456,7 @@ pub(crate) fn follow(before: &SemanticModel, after: &mut SemanticModel) -> Vec<S
         .into_iter()
         .filter(|(t, c)| !was_eligible(t, c))
         .collect();
-    let mut notes = Vec::new();
+    let mut notes = leave(before, after, report);
     for (table, column) in new {
         if let Some(name) = add_for(after, &table, &column) {
             notes.push(format!(

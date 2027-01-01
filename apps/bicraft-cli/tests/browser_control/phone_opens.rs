@@ -1,4 +1,4 @@
-//! The first page on a phone (docs/dev/webui.md, "The first page on a phone"): the picture a server draws for its
+//! The first page on a phone (docs/dev/interface.md, "The first page on a phone"): the picture a server draws for its
 //! reader stands where the app then draws the page, a finger that scrolls or touches it meanwhile is not lost,
 //! and each reader's picture has their own figures. The app is held back until the test lets it go, so that
 //! each moment is looked at whatever the machine's speed.
@@ -112,18 +112,18 @@ fn until(p: &mut cdp::Tab, what: &str, script: &str) {
 
 /// How much of the page's own room two pictures of the screen differ by: the share of the pixels another
 /// colour by more than an eye passes over, one row of the screen up or down let through (a half pixel rounded).
-fn differ(p: &mut cdp::Tab, a: &str, b: &str) -> f64 {
+fn differ(p: &mut cdp::Tab, a: &str, b: &str, screen: (f64, f64), foot: f64) -> f64 {
     let script = format!(
         "(async () => {{ let rows = 1; const read = async (t) => {{ const i = new Image(); i.src = 'data:image/png;base64,' + t; await i.decode(); \
          const c = document.createElement('canvas'); c.width = i.width; c.height = i.height; const g = c.getContext('2d'); g.drawImage(i, 0, 0); \
-         const k = i.width / {w}; rows = Math.floor(({h} - {BAR} - {BAND} - {FOOT}) * k); return g.getImageData(0, Math.ceil(({BAR} + {BAND}) * k), i.width, Math.floor(({h} - {BAR} - {BAND} - {FOOT}) * k)).data; }}; \
+         const k = i.width / {w}; rows = Math.floor(({h} - {BAR} - {BAND} - {foot}) * k); return g.getImageData(0, Math.ceil(({BAR} + {BAND}) * k), i.width, Math.floor(({h} - {BAR} - {BAND} - {foot}) * k)).data; }}; \
          const [a, b] = [await read('{a}'), await read('{b}')]; const row = a.length / rows; let least = 1; \
          for (const by of [-row, 0, row]) {{ let n = 0; \
          for (let i = row; i < a.length - row; i += 4) {{ const j = i + by; \
          if (Math.max(Math.abs(a[i] - b[j]), Math.abs(a[i + 1] - b[j + 1]), Math.abs(a[i + 2] - b[j + 2])) > 48) n++; }} \
          least = Math.min(least, 4 * n / a.length); }} return least; }})()",
-        w = PHONE.0,
-        h = PHONE.1,
+        w = screen.0,
+        h = screen.1,
     );
     p.eval(&script).as_f64().unwrap()
 }
@@ -213,7 +213,7 @@ pub fn a_phone_reads_the_page_before_the_app_is_there(which: Which) {
         p.listen(Duration::from_secs(2));
         let after = p.seen();
         p.picture(&shots.join(format!("{name}-2-app.png")));
-        let moved = differ(p, &before, &after);
+        let moved = differ(p, &before, &after, PHONE, FOOT);
         assert!(moved < 0.01, "{name}: {:.2} % of the page moved", moved * 100.0);
 
         // a touch on a visual of the picture opens it once the app is there
@@ -245,6 +245,31 @@ pub fn a_phone_reads_the_page_before_the_app_is_there(which: Which) {
         assert_eq!(sent(p) - asked, 1, "the touch acts once");
         p.picture(&shots.join(format!("{name}-3-touched.png")));
     }
+    // held on its side, the phone shows the page whole, where the app then draws it
+    let mut page = browser.open(&tmp.join("lying"), "about:blank");
+    let Some(p) = page.hand() else { return };
+    let lying = (PHONE.1, PHONE.0);
+    p.as_a_phone(lying, 2.0, HELD);
+    let bearer = format!("Authorization: Bearer {east}\r\n");
+    let (status, _, body) = http(&listen, "POST", "/w/sales/view/login", &bearer, "");
+    assert_eq!(status, 200, "{body}");
+    let login: Value = serde_json::from_str(&body).unwrap();
+    p.go(login["url"].as_str().unwrap());
+    until(p, "the picture on its side", SHOWN);
+    let before = p.seen();
+    p.picture(&shots.join("lying-1-picture.png"));
+    p.eval("letGo()");
+    until(p, "the app on its side", APPS);
+    p.listen(Duration::from_secs(2));
+    let after = p.seen();
+    p.picture(&shots.join("lying-2-app.png"));
+    let moved = differ(p, &before, &after, lying, 0.0);
+    assert!(
+        moved < 0.01,
+        "{:.2} % of the page on its side moved",
+        moved * 100.0
+    );
+
     // East: 100, 104, 116, 136, 164, 200; West: 101, 109, 125, 149, 181, 221
     let [east_words, west_words] = &figures[..] else {
         unreachable!()

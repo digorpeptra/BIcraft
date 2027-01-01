@@ -49,7 +49,7 @@ pub struct Icons {
 }
 
 /// The texts among the values the visual `v` shows, each once.
-fn values_of(v: &Value) -> Vec<String> {
+pub fn values_of(v: &Value) -> Vec<String> {
     let list = |p: &str| {
         v.pointer(p)
             .and_then(Value::as_array)

@@ -23,6 +23,17 @@ impl Answer {
     }
 }
 
+/// `value` with its `rows`, held apart as text, back in it.
+pub(crate) fn with_rows(mut value: Value, rows: &[Vec<u8>]) -> Value {
+    let results = value.get_mut("results").and_then(Value::as_array_mut);
+    for (r, rows) in results.into_iter().flatten().zip(rows) {
+        if let (Some(r), Ok(rows)) = (r.get_mut("rows"), serde_json::from_slice(rows)) {
+            *r = rows;
+        }
+    }
+    value
+}
+
 /// The compact JSON text of a command's result, the `rows` of its `results` taken from `rows` when
 /// they were held apart ([`Answer`]).
 pub(crate) fn text_of(value: &Value, rows: &[Vec<u8>]) -> Result<String, String> {
@@ -159,7 +170,10 @@ impl Cell<'_> {
             V::Num(x) => Cell::number(*x + 0.0, ty == "int64"),
             V::Whole(n) => Cell::Int(*n),
             V::Cur(n) => Cell::number(currency::to_f64(*n), false),
-            V::Large(n) => Cell::number(currency::wide_to_f64(**n), false),
+            V::Large(n) => match currency::wide_whole(**n) {
+                Some(n) => Cell::Int(n),
+                None => Cell::number(currency::wide_to_f64(**n), false),
+            },
             V::Date(x) => iso_date(*x).map_or(Cell::Num(*x), |t| Cell::Text(Cow::Owned(t))),
             V::Text(t) => Cell::Text(Cow::Borrowed(t)),
             V::Bool(b) => Cell::Bool(*b),

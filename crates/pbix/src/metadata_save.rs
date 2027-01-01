@@ -14,7 +14,7 @@ use bicraft_abf::{AbfWriter, Documents, FileEntry, PAGE_SIZE, StreamedIndex};
 use bicraft_env::aside::{FileBytes, Growing};
 use bicraft_metadata as md;
 use bicraft_model::SemanticModel;
-use bicraft_xpress9::{DataModelInfo, NewBackup, PartSink, PartSource, RangedDataModel};
+use bicraft_xpress9::{DataModelInfo, NewBackup, PartSink, PartSource, RangedDataModel, StoredBytes};
 
 use crate::structural::{Changes, diff};
 use crate::{DataModelLimits, Error, metadata_error};
@@ -241,6 +241,8 @@ pub(crate) struct Edits {
     pub adds: Vec<md::FileToWrite>,
     /// The compatibility level the database is raised to.
     pub level: Option<u32>,
+    /// The language (LCID) the database takes.
+    pub language: Option<u32>,
 }
 
 impl Edits {
@@ -259,8 +261,8 @@ impl Edits {
         if self.sqlitedb.as_slice() != old {
             writer.replace_metadata_sqlitedb(self.sqlitedb)?;
         }
-        if let (Some(level), Some((file, document))) = (self.level, document) {
-            writer.raise_level_of(file, document, level)?;
+        if let Some((file, document)) = document {
+            writer.change_database(file, document, self.level, self.language)?;
         }
         Ok(writer.into_backup()?)
     }
@@ -339,6 +341,11 @@ impl<'s> StoredModel<'s> {
     pub(crate) fn file(&self, path: &str) -> Option<Vec<u8>> {
         let f = self.index.entry(path).filter(|f| !f.compressed)?;
         self.range(f.offset..f.offset.checked_add(f.size)?).ok()
+    }
+
+    /// The size of the file at `path`.
+    pub(crate) fn size(&self, path: &str) -> Option<usize> {
+        self.index.entry(path).map(|f| f.size)
     }
 
     /// The bytes `r` of the backup. Blocks the fast decoder does not vouch for are left to the
@@ -425,7 +432,10 @@ impl<'s> StoredModel<'s> {
                 // the new files go as they are written
                 done: &|at| new.written_before(at),
             },
-            &same,
+            &StoredBytes {
+                same: &same,
+                moved: &new.moved(),
+            },
             crate::cuts::of(&files, |r| bytes(r).ok()),
             &bicraft_env::deadline::here(),
             &mut part,

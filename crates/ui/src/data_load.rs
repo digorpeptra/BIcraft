@@ -4,8 +4,8 @@
 //! the refresh needs is asked as for any other ([`crate::data_age`], [`crate::file_access`],
 //! [`crate::source_settings`]). The rows of a new table of a database are held in memory, for the visuals to show them
 //! at once, until a save writes them into the project (`crates/engine/src/fetched.rs`); so are those of a model never
-//! saved, whose files are read when a visual needs them. A PBIX and a server's workspace are left to Refresh: there a
-//! refresh writes the file, or its policy decides.
+//! saved, whose files are read when a visual needs them. In a browser, the rows of a project come the same way; a
+//! PBIX, or a report never saved, of a server is left to Refresh: no rows are held there.
 //!
 //! Role: load table (ui)
 
@@ -37,9 +37,10 @@ pub fn read(app: &mut App, tables: Vec<String>, from: &Value, said: String) -> b
     let pbix = snap.is_some_and(|s| s.pointer("/source/format").and_then(Value::as_str) == Some("pbix"));
     let connectors = from.get("allow_connectors").and_then(Value::as_array);
     let asked = connectors.is_some_and(|c| !c.is_empty());
+    let holds = app.local_session()
+        || snap.is_some_and(|s| s.get("holds_rows").and_then(Value::as_bool) == Some(true));
     if tables.is_empty()
-        || !(project || ((unsaved || pbix) && asked))
-        || !app.local_session()
+        || !(project || ((unsaved || pbix) && asked && holds))
         || crate::ribbon::state(app, REFRESH).is_err()
     {
         return false;

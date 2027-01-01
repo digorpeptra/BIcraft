@@ -7,7 +7,8 @@
 //! `CAST(… AS nvarchar(…))`, so their text arrives in Unicode whatever the collation.
 
 use bicraft_data::connect::{
-    AggFn, Arg, Grouping, ListFn, Literal, RemoteColumn, RemoteQuery, RemoteType, RowKind, RowSql,
+    AggFn, Arg, Change, ConnectError, Grouping, ListFn, Literal, RemoteColumn, RemoteQuery, RemoteType,
+    RowKind, RowSql,
 };
 
 #[cfg(test)]
@@ -15,6 +16,7 @@ use bicraft_data::connect::{CmpOp, Pred};
 use bicraft_data::sql_text::{self, Dialect};
 
 use crate::token::Column;
+use crate::types::TypeInfo;
 
 /// `[name]`.
 pub fn ident(name: &str) -> String {
@@ -133,19 +135,41 @@ pub fn text_literal(t: &str) -> String {
 fn literal(v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(b) => if *b { "1" } else { "0" }.to_string(),
+        // (past 32 bits a constant is a `numeric`, which a column made of it would become)
+        Literal::Int(n) if i32::try_from(*n).is_err() => format!("CAST({n} AS bigint)"),
         Literal::Int(n) => n.to_string(),
+        Literal::DateTime {
+            year,
+            month,
+            day,
+            millis,
+            offset_minutes: None,
+        } => {
+            let (s, ms) = (millis / 1000, millis % 1000);
+            let (h, mi, s) = (s / 3600, s / 60 % 60, s % 60);
+            format!("DATETIME2FROMPARTS({year}, {month}, {day}, {h}, {mi}, {s}, {ms}, 3)")
+        }
         Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) => {
             return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into());
+        }
+        // (a constant with an exponent is a `float`, one without a `decimal`)
+        Literal::Fraction { digits, float: true } if !digits.contains('e') => format!("{digits}E0"),
+        Literal::Fraction { digits, float } if *float || !digits.contains('e') => digits.clone(),
+        Literal::Fraction { .. } => {
+            return Err("SQL Server: a decimal of so many digits is not written".into());
         }
         Literal::Text(t) => text_literal(t),
         Literal::Date { year, month, day } => format!("DATEFROMPARTS({year}, {month}, {day})"),
     })
 }
 
-/// The dialect of [`sql_text`].
-struct Tsql;
+/// The dialect of [`sql_text`], over rows of `columns`: those it selects are read as [`item`] says.
+#[derive(Default)]
+struct Tsql<'c> {
+    columns: &'c [Column],
+}
 
-impl Dialect for Tsql {
+impl Dialect for Tsql<'_> {
     fn ident(&self, name: &str) -> String {
         ident(name)
     }
@@ -165,6 +189,15 @@ impl Dialect for Tsql {
         }
     }
 
+    fn scoped(
+        &mut self,
+        columns: &[RemoteColumn],
+        write: &mut dyn FnMut(&mut dyn Dialect) -> Result<String, String>,
+    ) -> Option<Result<String, String>> {
+        let _ = columns;
+        Some(write(self))
+    }
+
     /// (`operand` is under a `BIN2` collation, whose ranges are of code units)
     fn beyond_ascii(&self, operand: &str) -> Option<String> {
         Some(format!("({operand}) LIKE N'%[^ -~]%'"))
@@ -173,6 +206,53 @@ impl Dialect for Tsql {
     fn never(&self) -> &'static str {
         "1 = 0"
     }
+
+    fn selected(&self, column: &str) -> String {
+        match self.columns.iter().find(|c| c.name == column) {
+            Some(c) => item(c),
+            None => ident(column),
+        }
+    }
+
+    /// `TOP (n)`, which no `OFFSET` may stand beside.
+    fn top(&self, limit: Option<u64>, skip: u64) -> String {
+        match (limit, skip) {
+            (Some(0), _) => "TOP (0) ".to_string(),
+            (Some(n), 0) => format!("TOP ({n}) "),
+            _ => String::new(),
+        }
+    }
+
+    /// `OFFSET … FETCH`, a part of the `ORDER BY`, whose `FETCH` takes one row at least.
+    fn cut(&self, limit: Option<u64>, skip: u64, sorted: bool) -> String {
+        if skip == 0 || limit == Some(0) {
+            return String::new();
+        }
+        let order = if sorted { "" } else { " ORDER BY (SELECT NULL)" };
+        let fetch = limit.map_or(String::new(), |n| format!(" FETCH NEXT {n} ROWS ONLY"));
+        format!("{order} OFFSET {skip} ROWS{fetch}")
+    }
+}
+
+/// The column as the evaluator reads it.
+pub fn remote_column(c: &Column) -> Result<RemoteColumn, ConnectError> {
+    let (ty, comparable) =
+        c.ty.remote()
+            .map_err(|e| ConnectError::new(e.kind, format!("{} (column `{}`)", e.message, c.name)))?;
+    Ok(RemoteColumn {
+        name: c.name.clone(),
+        ty,
+        comparable,
+        padded_text: c.ty.padded_text(),
+        binary_collation: c.ty.binary_twin(),
+    })
+}
+
+fn remote_columns(columns: &[Column]) -> Result<Vec<RemoteColumn>, String> {
+    columns
+        .iter()
+        .map(|c| remote_column(c).map_err(|e| e.message))
+        .collect()
 }
 
 /// The select-list item of a column: code-page text cast to `nvarchar`.
@@ -201,7 +281,7 @@ fn item_of(c: &Column, value: &str) -> String {
 /// The `FROM` text of a [`RemoteQuery::union`]: `(SELECT … FROM t1 … UNION ALL SELECT … FROM t2
 /// …) AS [bicraft_union]`, `names` holding each branch's quoted table name.
 pub fn union(q: &RemoteQuery, names: &[String]) -> Result<String, String> {
-    sql_text::union_all(&mut Tsql, &q.union, names, true)
+    sql_text::union_all(&mut Tsql::default(), &q.union, names, true)
 }
 
 /// `SELECT [TOP (n)] … FROM table [WHERE …] [ORDER BY …]` over `table` (a quoted name) whose
@@ -218,67 +298,101 @@ pub fn select_joined(
     columns: &[Column],
     joined: &[(String, Vec<Column>)],
 ) -> Result<String, String> {
-    if joined.len() != q.joins.len() {
-        return Err("a joined table is missing".into());
-    }
-    // the joins' columns under their new names, after the table's
-    let mut added: Vec<Column> = Vec::new();
-    let mut from = table.to_string();
-    for (i, (j, (name, cols))) in q.joins.iter().zip(joined).enumerate() {
-        let find = |n: &str| {
-            cols.iter()
-                .find(|c| c.name == n)
-                .ok_or_else(|| format!("The column '{n}' of the table wasn't found."))
-        };
-        for k in &j.keys {
-            find(&k.right)?;
-        }
+    let all = every_column(q, columns, joined)?;
+    let others = remote_joined(joined)?;
+    sql_text::select_limit(
+        &mut Tsql { columns: &all },
+        q,
+        table,
+        &remote_columns(columns)?,
+        &others,
+        ("ASC", "DESC"),
+        |_, g, from, _| grouped(q, g, from, &all),
+    )
+}
+
+/// The columns of the table, then the joins' under their new names.
+fn every_column(
+    q: &RemoteQuery,
+    columns: &[Column],
+    joined: &[(String, Vec<Column>)],
+) -> Result<Vec<Column>, String> {
+    let mut all = columns.to_vec();
+    for (j, (_, cols)) in q.joins.iter().zip(joined) {
         for (c, n) in &j.columns {
-            let mut col = find(c)?.clone();
+            let mut col = find(cols, c)?.clone();
             col.name.clone_from(n);
-            added.push(col);
+            all.push(col);
         }
-        from.push_str(&sql_text::left_join(&mut Tsql, i, j, name, true)?);
     }
-    let all: Vec<Column> = columns.iter().chain(&added).cloned().collect();
-    let table = from.as_str();
-    let columns = all.as_slice();
-    let wanted: Vec<&Column> = match &q.columns {
-        None => columns.iter().collect(),
-        Some(names) if names.is_empty() => columns.iter().collect(),
-        Some(names) => names
-            .iter()
-            .map(|n| {
-                columns
-                    .iter()
-                    .find(|c| c.name == *n)
-                    .ok_or_else(|| format!("The column '{n}' of the table wasn't found."))
+    Ok(all)
+}
+
+fn remote_joined(joined: &[(String, Vec<Column>)]) -> Result<Vec<(String, Vec<RemoteColumn>)>, String> {
+    joined
+        .iter()
+        .map(|(name, cols)| Ok((name.clone(), remote_columns(cols)?)))
+        .collect()
+}
+
+fn find<'c>(columns: &'c [Column], name: &str) -> Result<&'c Column, String> {
+    columns
+        .iter()
+        .find(|c| c.name == name)
+        .ok_or_else(|| format!("The column '{name}' of the table wasn't found."))
+}
+
+/// The columns of the rows [`select_joined`] gives, for a query that reads them as a table
+/// ([`rows`]): code-page text has become `nvarchar` there.
+pub fn output(
+    q: &RemoteQuery,
+    columns: &[Column],
+    joined: &[(String, Vec<Column>)],
+) -> Result<Vec<Column>, String> {
+    let all = every_column(q, columns, joined)?;
+    let out = sql_text::output(q, &remote_columns(columns)?, &remote_joined(joined)?)?;
+    let totals = q.group.as_ref().map_or(&[][..], |g| &g.aggregates);
+    out.iter()
+        .map(|c| {
+            let ty = match totals.iter().find(|a| a.name == c.name).map(|a| &a.function) {
+                None => find(&all, &c.name)?.ty.as_unicode(),
+                Some(AggFn::Min(n) | AggFn::Max(n)) => find(&all, n)?.ty.as_unicode(),
+                Some(_) => TypeInfo::number(c.ty),
+            };
+            Ok(Column {
+                name: c.name.clone(),
+                ty,
             })
-            .collect::<Result<_, _>>()?,
-    };
-    if let Some(g) = &q.group {
-        return grouped(q, g, table, columns);
-    }
-    let mut list: Vec<String> = wanted.iter().map(|c| item(c)).collect();
-    // a column list names the table's columns only; without one, `wanted` already holds the
-    // joins' columns after the table's
-    if q.columns.as_ref().is_some_and(|c| !c.is_empty()) && !q.joins.is_empty() {
-        list.extend(added.iter().map(item));
-    }
-    let mut sql = String::from("SELECT ");
-    if let Some(n) = q.limit {
-        sql.push_str(&format!("TOP ({n}) "));
-    }
-    sql.push_str(&if list.is_empty() {
-        "*".to_string()
-    } else {
-        list.join(", ")
+        })
+        .collect()
+}
+
+/// The rows of the statement `sql`, whose columns are `columns`, as the table of a `FROM` after
+/// `change`, and the columns it has.
+pub fn rows(sql: &str, columns: &[Column], change: Option<&Change>) -> Result<(String, Vec<Column>), String> {
+    let (table, out) = sql_text::rows(
+        &mut Tsql::default(),
+        sql,
+        &remote_columns(columns)?,
+        change,
+        ("ASC", "DESC"),
+    )?;
+    let out = out.into_iter().map(|c| {
+        let ty = match change {
+            Some(Change::Unpivot { attribute, .. }) if *attribute == c.name => TypeInfo::unicode_text(),
+            Some(Change::Unpivot {
+                columns: of, value, ..
+            }) if *value == c.name => {
+                // (whole numbers of several sizes are the widest one's)
+                let of = of.iter().filter_map(|n| columns.iter().find(|x| x.name == *n));
+                let widest = of.max_by_key(|x| x.ty.len);
+                widest.ok_or("an unpivot names no column")?.ty.clone()
+            }
+            _ => find(columns, &c.name)?.ty.clone(),
+        };
+        Ok(Column { name: c.name, ty })
     });
-    sql.push_str(" FROM ");
-    sql.push_str(table);
-    sql.push_str(&sql_text::where_clause(&mut Tsql, &q.filter, true)?);
-    sql.push_str(&sql_text::order_by(&Tsql, &q.sort, "ASC", "DESC"));
-    Ok(sql)
+    Ok((table, out.collect::<Result<_, String>>()?))
 }
 
 /// `SELECT keys, aggregates FROM table [WHERE …] GROUP BY keys`: sums of `tinyint`, `smallint`
@@ -288,32 +402,15 @@ pub fn select_joined(
 /// columns and constants are cast to `bigint`, or every column to `float` when a double is among
 /// its parts; `decimal` and `money` columns stay exact.
 fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[Column]) -> Result<String, String> {
-    let col = |n: &str| {
-        columns
-            .iter()
-            .find(|c| c.name == n)
-            .ok_or_else(|| format!("The column '{n}' of the table wasn't found."))
-    };
-    let remote: Vec<RemoteColumn> = columns
-        .iter()
-        .filter_map(|c| {
-            let (ty, comparable) = c.ty.remote().ok()?;
-            Some(RemoteColumn {
-                name: c.name.clone(),
-                ty,
-                comparable,
-                padded_text: false,
-                binary_collation: c.ty.binary_twin(),
-            })
-        })
-        .collect();
+    let col = |n: &str| find(columns, n);
+    let remote = remote_columns(columns)?;
     let mut items: Vec<String> = Vec::new();
     for k in &g.keys {
         // code-page text arrives as Unicode, as in the rows; under its binary twin when grouped
         // under one ([`RemoteColumn::binary_collation`])
         let c = col(k)?;
         let value = match remote.iter().find(|r| r.name == *k) {
-            Some(r) => sql_text::key(&Tsql, r),
+            Some(r) => sql_text::key(&Tsql::default(), r),
             None => ident(k),
         };
         items.push(item_of(c, &value));
@@ -371,25 +468,69 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[Column]) -> Re
                     ten_thousandth: "0.0001",
                     function: &|f| f,
                     text: &text,
-                    text_column: &|c: &RemoteColumn| sql_text::key(&Tsql, c),
+                    text_column: &|c: &RemoteColumn| sql_text::key(&Tsql::default(), c),
+                    date: &literal,
+                    date_column: &|c: &RemoteColumn| ident(&c.name),
                     nan: "",
                     wide_int: "",
+                    wide_decimal: "",
                 };
                 let f = match f {
                     ListFn::Count => "COUNT_BIG",
                     f => f.sql(),
                 };
-                format!("{f}({})", e.sql_typed(kind, &remote, &w, &int)?)
+                let e = e.sql_typed(kind, &remote, &w, &int)?;
+                if f == ListFn::Average.sql() {
+                    // (the average of whole numbers would be one)
+                    format!("{f}(CAST({e} AS float))")
+                } else {
+                    format!("{f}({e})")
+                }
             }
         };
         items.push(format!("{e} AS {}", ident(&a.name)));
     }
-    sql_text::grouped(&mut Tsql, q, &g.keys, &remote, table, items, "COUNT_BIG(*)")
+    sql_text::grouped(
+        &mut Tsql::default(),
+        q,
+        &g.keys,
+        &remote,
+        table,
+        items,
+        "COUNT_BIG(*)",
+    )
 }
 
 /// The columns of a table, without rows.
 pub fn columns(table: &str) -> String {
     format!("SELECT TOP (0) * FROM {table}")
+}
+
+/// What the catalog of a database (`None`: the login's) says of a table ([`TableKeys::from_rows`]): its columns that hold no
+/// null, then the columns of its unique indexes of every row, where the server enforces them (`EngineEdition`: not
+/// Synapse, not a Fabric warehouse).
+///
+/// [`TableKeys::from_rows`]: bicraft_data::connect::TableKeys::from_rows
+pub fn table_keys(database: Option<&str>, schema: &str, item: &str) -> String {
+    let p = database.map(|d| format!("{}.", ident(d))).unwrap_or_default();
+    let of = format!(
+        "{p}sys.tables AS o JOIN {p}sys.schemas AS s ON s.schema_id = o.schema_id \
+         JOIN {p}sys.columns AS c ON c.object_id = o.object_id"
+    );
+    let named = format!(
+        "s.name = {} AND o.name = {} AND o.is_external = 0",
+        text_literal(schema),
+        text_literal(item)
+    );
+    format!(
+        "SELECT CAST(NULL AS nvarchar(20)) AS k, c.name AS c FROM {of} WHERE {named} AND c.is_nullable = 0 \
+         UNION ALL SELECT CAST(i.index_id AS nvarchar(20)), c.name FROM {of} \
+         JOIN {p}sys.indexes AS i ON i.object_id = o.object_id \
+         JOIN {p}sys.index_columns AS x ON x.object_id = i.object_id AND x.index_id = i.index_id \
+         AND x.column_id = c.column_id WHERE {named} AND i.is_unique = 1 AND i.is_disabled = 0 AND i.has_filter = 0 \
+         AND x.is_included_column = 0 AND CAST(SERVERPROPERTY('EngineEdition') AS int) IN (2, 3, 4, 5, 8) \
+         ORDER BY k, c"
+    )
 }
 
 /// The databases the login may open.
@@ -918,11 +1059,48 @@ mod join_tests {
             collation: Some(bin),
         }));
         assert_eq!(
-            sql_text::predicate(&mut Tsql, &p).unwrap(),
+            sql_text::predicate(&mut Tsql::default(), &p).unwrap(),
             format!(
                 "CASE WHEN (UPPER(RTRIM([c] COLLATE {bin})) COLLATE {bin} IN (N'O''NEIL') OR ([c] COLLATE {bin}) LIKE \
                  N'%[^ -~]%') THEN 0 ELSE 1 END = 1"
             )
         );
+    }
+
+    /// The key of a row that a condition keeps of another table, a number that is not whole, a moment.
+    #[test]
+    fn keys_of_another_table_fractions_and_moments() {
+        let at = |column: &str, value| Pred::Compare {
+            column: column.into(),
+            op: CmpOp::Ge,
+            value,
+        };
+        let fraction = |digits: &str, float| Literal::Fraction {
+            digits: digits.into(),
+            float,
+        };
+        let among = Pred::Among {
+            column: "k".into(),
+            table: "T".into(),
+            key: "id".into(),
+            columns: Vec::new(),
+            filter: vec![Pred::NotNull("id".into()), at("w", fraction("2.5", true))],
+        };
+        let moment = Literal::DateTime {
+            year: 2024,
+            month: 2,
+            day: 29,
+            millis: 45_296_007,
+            offset_minutes: None,
+        };
+        let sql = sql_text::predicate(&mut Tsql::default(), &among).unwrap();
+        assert_eq!(
+            sql,
+            "[k] IN (SELECT [id] FROM T WHERE [id] IS NOT NULL AND [w] >= 2.5E0)"
+        );
+        let sql = sql_text::predicate(&mut Tsql::default(), &at("a", fraction("2.5", false))).unwrap();
+        assert_eq!(sql, "[a] >= 2.5");
+        let sql = sql_text::predicate(&mut Tsql::default(), &at("m", moment)).unwrap();
+        assert_eq!(sql, "[m] >= DATETIME2FROMPARTS(2024, 2, 29, 12, 34, 56, 7, 3)");
     }
 }

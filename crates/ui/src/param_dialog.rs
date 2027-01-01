@@ -415,7 +415,7 @@ fn fields_lists(app: &App, ui: &mut Ui, d: &mut ParamDialog, l: Lang, t: &Tokens
     }
     ui.add_space(4.0);
     text_field(ui, l.t("Search", "Rechercher"), &mut d.search, 260.0);
-    let needle = d.search.trim().to_lowercase();
+    let needle = bicraft_env::letters::searched(d.search.trim());
     egui::ScrollArea::vertical()
         .id_salt("bicraft-param-fields")
         .max_height(220.0)
@@ -423,8 +423,8 @@ fn fields_lists(app: &App, ui: &mut Ui, d: &mut ParamDialog, l: Lang, t: &Tokens
             let mut last_table = String::new();
             for (table, field, label, measure) in all_fields(app) {
                 if !needle.is_empty()
-                    && !label.to_lowercase().contains(&needle)
-                    && !table.to_lowercase().contains(&needle)
+                    && !bicraft_env::letters::searched(&label).contains(&needle)
+                    && !bicraft_env::letters::searched(&table).contains(&needle)
                 {
                     continue;
                 }

@@ -565,6 +565,54 @@ impl Props<'_> {
         });
     }
 
+    /// The properties several relationships share, set on all of them in one `model.set_properties`: a value
+    /// they differ on is "Multiple values".
+    pub fn relationships(&mut self, ui: &mut Ui, rels: &[&Value]) {
+        let l = self.l;
+        let refs: Vec<Value> = rels
+            .iter()
+            .map(|r| json!({"relationship": s(r, "name")}))
+            .collect();
+        let sig = serde_json::to_string(&refs).unwrap_or_default();
+        let set = |props: Value| -> (&'static str, Value) { (SET, json!({"objects": refs, "props": props})) };
+        let shared = |f: &dyn Fn(&Value) -> bool| -> Option<bool> {
+            let first = rels.first().map(|r| f(r))?;
+            rels.iter().all(|r| f(r) == first).then_some(first)
+        };
+        let both = |k: &'static str| shared(&move |r: &Value| s(r, k).eq_ignore_ascii_case("both"));
+        self.grid(ui, "rels", |p, ui| {
+            let cross = [
+                (Some("single".to_string()), l.t("Single", "Unique").to_string()),
+                (Some("both".to_string()), l.t("Both", "Les deux").to_string()),
+            ];
+            let cur = both("cross_filter").map(|b| Some(if b { "both" } else { "single" }));
+            p.choose_mixed(
+                ui,
+                &format!("rels|{sig}|cross_filter"),
+                l.t("Cross-filter direction", "Direction du filtrage croisé"),
+                cur,
+                &cross,
+                |v| set(json!({"cross_filter": v})),
+            );
+            let active = shared(&|r: &Value| r.get("active").and_then(Value::as_bool) != Some(false));
+            p.check_mixed(
+                ui,
+                l.t("Make this relationship active", "Rendre cette relation active"),
+                active,
+                |v| set(json!({"active": v})),
+            );
+            p.check_mixed(
+                ui,
+                l.t(
+                    "Apply security filter in both directions",
+                    "Appliquer le filtre de sécurité dans les deux sens",
+                ),
+                both("security_filtering"),
+                |v| set(json!({"security_filtering": if v { "both" } else { "single" }})),
+            );
+        });
+    }
+
     /// A multi-line code field `key` (DAX or M) showing `current`; sends `make(new text)` when it
     /// is left changed. Read-only when the snapshot clipped the text (`cut`): a change would lose
     /// the rest.
@@ -774,8 +822,15 @@ impl Props<'_> {
     pub fn culture(&mut self, ui: &mut Ui, c: &Value) {
         let l = self.l;
         let yes_no = |b: bool| if b { l.t("Yes", "Oui") } else { l.t("No", "Non") };
+        let name = s(c, "name").to_string();
         self.grid(ui, "culture", |p, ui| {
-            p.value(ui, l.t("Name", "Nom"), s(c, "name"));
+            p.text(
+                ui,
+                &format!("culture|{name}|name"),
+                l.t("Name", "Nom"),
+                &name,
+                |v| ("culture.rename", json!({"name": name, "new_name": v})),
+            );
             p.value(
                 ui,
                 l.t("Model culture", "Culture du modèle"),

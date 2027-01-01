@@ -1,12 +1,12 @@
 // BIcraft's visual runtime (docs/dev/community-visuals.md "Runtime"): what a visual does not draw past
 // its limits, counted by its layout and said in one line under it, and why it draws nothing. The TypeScript twin of
 // crates/render/src/cuts.rs, held equal by the engine's golden tests. Every limit is in
-// docs/dev/drawing-limits.md.
+// docs/dev/render.md, "Limits of BIcraft's own visuals".
 "use strict";
 
 import { bare } from "./icon_list";
 import { cultureOf, word } from "./strings";
-import { Look, Prim, clipTo, estW, pushCard, r2, textW } from "./style";
+import { Look, Prim, clipTo, estW, pushCard, r2, textW, wordParts } from "./style";
 import { Notice, noticeBand } from "./zones";
 
 /** Most rows a visual reads: the most Power BI gives it in one data view. */
@@ -17,8 +17,10 @@ export const ROW = 14;
 const LEAST = 72;
 /** From the visual's edges to the line. */
 const PAD = 8;
-/** The smallest visual that draws its data whatever they are (docs/dev/drawing-limits.md "In a small place"). */
+/** The smallest visual that draws its data whatever they are (docs/dev/render.md "In a small place"). */
 const SMALLEST = [120, 80];
+/** The smallest text the words are written in. */
+const LEAST_TEXT = 7;
 /** From a line of the words in the middle to the next, in text sizes. */
 const LINE = 1.3;
 
@@ -53,13 +55,12 @@ function linesOf(s: string, size: number, room: number): string[] | null {
     const spaced = s.indexOf(" ") >= 0;
     const out: string[] = [];
     let line = "";
-    for (const w of spaced ? s.split(" ") : Array.from(s)) {
+    for (const w of spaced ? s.split(" ") : wordParts(s)) {
         if (estW(w, size) > room) {
             return null;
         }
         const next = line + (spaced && line !== "" ? " " : "") + w;
-        // (a full stop does not begin a line)
-        if (estW(next, size) > room && w !== "。") {
+        if (estW(next, size) > room) {
             out.push(line);
             line = w;
         } else {
@@ -131,7 +132,9 @@ export function sayEmpty(why: string | null, prims: Prim[], k: Look, lang: strin
         const count = "+" + whole(items, lang);
         lines = [why !== null ? (estW(words, size) <= room ? words : n < 2 ? "" : clipTo(words, n)) : items === 0 ? "" : estW(count, size) <= w - 4 ? count : "+"];
     }
-    if (lines[0] === "" || h < size + 2) {
+    // (under a title of two lines there may be ten pixels: the words are as small as can be read)
+    size = Math.min(size, h - 2);
+    if (lines[0] === "" || size < LEAST_TEXT) {
         return;
     }
     pushCard(prims, k, w, h);
@@ -157,9 +160,10 @@ export function withRows(cuts: Cut[] | undefined, rows: number[] | null | undefi
     return (rows ? [{ key: FIRST_ROWS, counts: rows }] : []).concat(cuts || []);
 }
 
-/** The input's `unread` for a data view that Power BI cut (`metadata.segment`: it has more rows), undefined for a whole one. */
+/** The input's `unread` for a data view that Power BI cut, undefined for a whole one: `metadata.segment` (more rows can be asked for), or `metadata.dataReduction` alone where the capabilities ask for the first rows only. */
 export function unreadOf(dataView: any): any {
-    return dataView && dataView.metadata && dataView.metadata.segment ? { all: null } : undefined;
+    const about = dataView && dataView.metadata;
+    return about && (about.segment || about.dataReduction) ? { all: null } : undefined;
 }
 
 /** The height left to the drawing in a visual `h` high; `zone` its notice's, when it has one (./zones). */

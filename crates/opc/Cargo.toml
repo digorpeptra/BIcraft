@@ -11,6 +11,10 @@ exclude.workspace = true
 keywords = ["power-bi", "pbix", "opc", "zip"]
 categories = ["encoding"]
 
+[lib]
+# no example in its doc comments: no rustdoc run (`cargo xtask ci`, xtask/src/doctest_crates.rs)
+doctest = false
+
 [dependencies]
 bicraft-env.workspace = true
 crc32fast.workspace = true

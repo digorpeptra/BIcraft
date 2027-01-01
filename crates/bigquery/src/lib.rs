@@ -52,8 +52,9 @@ use std::time::Duration;
 
 use bicraft_data::connect::{
     Arg, Chunks, ConnectError, ConnectErrorKind, Connector, NavEntry, RemoteColumn, RemoteQuery, RemoteRows,
-    Source,
+    RemoteType, Source,
 };
+use bicraft_data::told::{Asks, Told};
 
 pub use reply::read_answer;
 
@@ -315,6 +316,7 @@ pub struct BigQueryConnector {
     /// The Microsoft Entra token of `GoogleBigQueryAad.Database`, when the caller gives one.
     entra: Option<TokenProvider>,
     settings: Settings,
+    told: Option<Told>,
 }
 
 impl BigQueryConnector {
@@ -323,7 +325,15 @@ impl BigQueryConnector {
             token,
             entra: None,
             settings,
+            told: None,
         }
+    }
+
+    /// The connector asking for the tables and their columns only when `told` does not say.
+    #[must_use]
+    pub fn with_told(mut self, told: Option<Told>) -> Self {
+        self.told = told;
+        self
     }
 
     /// Also runs `GoogleBigQueryAad.Database`, exchanging the Entra token `entra` gives.
@@ -398,6 +408,7 @@ impl Connector for BigQueryConnector {
             billing,
             listings: HashMap::new(),
             tables: HashMap::new(),
+            told: self.told.as_ref().map(|t| t.of_call(function, args)),
         }))
     }
 }
@@ -410,6 +421,8 @@ struct BqSource {
     listings: HashMap<Vec<String>, Vec<NavEntry>>,
     /// Columns of a table by its path.
     tables: HashMap<Vec<String>, Vec<RemoteColumn>>,
+    /// What the server said to the other sources of the question ([`BqSource::shared`]).
+    told: Option<Asks>,
 }
 
 /// Most navigation entries listed.
@@ -425,6 +438,23 @@ fn entry(name: String, kind: &str, leaf: bool) -> NavEntry {
 }
 
 impl BqSource {
+    /// The answer of the server to `what`: the one another source of the same question had for the same call and account,
+    /// else that of `ask`.
+    fn shared<T: Clone + Send + Sync + 'static>(
+        &mut self,
+        what: &str,
+        ask: impl FnOnce(&mut Self) -> Result<T, ConnectError>,
+    ) -> Result<T, ConnectError> {
+        let Some(told) = self.told.clone() else {
+            return ask(self);
+        };
+        // (without credentials, `ask` says so)
+        let Ok(account) = self.client.account() else {
+            return ask(self);
+        };
+        told.ask(&account, what, || ask(self))
+    }
+
     /// The billing project: the option's, else the first project the token can list (Learn's
     /// default).
     fn billing(&mut self) -> Result<String, ConnectError> {
@@ -455,9 +485,40 @@ impl BqSource {
             return Ok(c.clone());
         }
         let (p, d, t) = self.table(path)?;
-        let cols = self.client.table_columns(p, d, t)?;
+        let cols = self.shared(&format!("columns of {path:?}"), |s| {
+            s.client.table_columns(p, d, t)
+        })?;
         self.tables.insert(path.to_vec(), cols.clone());
         Ok(cols)
+    }
+
+    /// What is at `path`, asked of the server.
+    fn ask_list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
+        Ok(match path {
+            [] => self
+                .client
+                .projects(MAX_LISTING)?
+                .into_iter()
+                .map(|n| entry(n, "Database", false))
+                .collect(),
+            [p] => self
+                .client
+                .datasets(p, MAX_LISTING)?
+                .into_iter()
+                .map(|n| entry(n, "Schema", false))
+                .collect(),
+            [p, d] => self
+                .client
+                .tables(p, d, MAX_LISTING)?
+                .into_iter()
+                .map(|(n, view)| entry(n, if view { "View" } else { "Table" }, true))
+                .collect(),
+            _ => {
+                return Err(unsupported(
+                    "BigQuery navigation goes three levels deep (project, dataset, table)",
+                ));
+            }
+        })
     }
 
     /// The statement of a folded query, with the tables it joins.
@@ -494,31 +555,7 @@ impl Source for BqSource {
         if let Some(l) = self.listings.get(path) {
             return Ok(l.clone());
         }
-        let out: Vec<NavEntry> = match path {
-            [] => self
-                .client
-                .projects(MAX_LISTING)?
-                .into_iter()
-                .map(|n| entry(n, "Database", false))
-                .collect(),
-            [p] => self
-                .client
-                .datasets(p, MAX_LISTING)?
-                .into_iter()
-                .map(|n| entry(n, "Schema", false))
-                .collect(),
-            [p, d] => self
-                .client
-                .tables(p, d, MAX_LISTING)?
-                .into_iter()
-                .map(|(n, view)| entry(n, if view { "View" } else { "Table" }, true))
-                .collect(),
-            _ => {
-                return Err(unsupported(
-                    "BigQuery navigation goes three levels deep (project, dataset, table)",
-                ));
-            }
-        };
+        let out = self.shared(&format!("in {path:?}"), |s| s.ask_list(path))?;
         self.listings.insert(path.to_vec(), out.clone());
         Ok(out)
     }
@@ -569,6 +606,10 @@ impl Source for BqSource {
         true
     }
 
+    fn folds_having(&self) -> bool {
+        true
+    }
+
     fn folds_not(&self) -> bool {
         self.folds_group()
     }
@@ -584,6 +625,12 @@ impl Source for BqSource {
 
     fn folds_join(&self) -> bool {
         true
+    }
+
+    /// Not two `FLOAT64` keys: no `NaN` is equal to another there (GoogleSQL reference, *Data types*, *Floating
+    /// point semantics*), which the evaluator takes for one key.
+    fn joins_types(&self, a: RemoteType, b: RemoteType) -> bool {
+        (a, b) != (RemoteType::Double, RemoteType::Double)
     }
 }
 

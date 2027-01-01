@@ -173,7 +173,7 @@ fn a_clean_report_has_no_report_finding_and_every_rule_is_listed() {
         .filter(|r| r["source"] == "bicraft report rules")
         .map(|r| r["rule_id"].as_str().unwrap())
         .collect();
-    assert_eq!(rules.len(), 10, "{rules:?}");
+    assert_eq!(rules.len(), 11, "{rules:?}");
     assert!(rules.contains(&"REPORT_BROKEN_FILTER"));
     assert!(
         v["rules"]
@@ -318,6 +318,44 @@ fn a_bookmark_filter_card_by_name_is_removed() {
             .iter()
             .any(|x| x["rule_id"] == "REPORT_BROKEN_BOOKMARK")
     );
+}
+
+/// A bookmark that holds the state of every page is told, and its fix keeps its own page's: applied, it then
+/// leaves the other pages alone.
+#[test]
+fn a_bookmark_that_holds_every_page_is_shortened() {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "M"}));
+    run(&mut s, "report.new", json!({"pages": ["One", "Two", "Three"]}));
+    run(&mut s, "bookmark.capture", json!({"display_name": "Short"}));
+    run(&mut s, "bookmark.capture", json!({"display_name": "Long"}));
+    let r = s.report.as_mut().unwrap();
+    let names: Vec<String> = r.pages.iter().map(|p| p.name.clone()).collect();
+    let doc = std::sync::Arc::make_mut(&mut r.bookmarks[1].document);
+    let own = doc["explorationState"]["activeSection"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let state = doc["explorationState"]["sections"][&own].clone();
+    for n in &names {
+        doc["explorationState"]["sections"][n] = state.clone();
+    }
+    let f = analyze(&mut s);
+    let long = of_rule(&f, "REPORT_LONG_BOOKMARK");
+    assert_eq!(long.len(), 1, "{f:#?}");
+    assert_eq!(
+        (&long[0]["object"], &long[0]["severity"]),
+        (&json!("Long"), &json!("info"))
+    );
+    run_fix(&mut s, &long[0]);
+    let doc = &s.report.as_ref().unwrap().bookmarks[1].document;
+    let left: Vec<&String> = doc["explorationState"]["sections"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .collect();
+    assert_eq!(left, [&own]);
+    assert!(of_rule(&analyze(&mut s), "REPORT_LONG_BOOKMARK").is_empty());
 }
 
 fn run_fix(s: &mut Session, finding: &Value) {
@@ -938,4 +976,92 @@ fn what_names_nothing_goes_without_changing_the_report_s_look() {
     assert_eq!(objects["dataPoint"].as_array().unwrap().len(), 1);
     assert!(objects.get("labels").is_none());
     assert_valid(&mut s);
+}
+
+/// A filter's query names its table by an alias its other fields share: a field re-bound to another table gets
+/// an alias of its own, and the old one goes once nothing uses it.
+#[test]
+fn a_reference_through_a_query_alias_is_re_bound_to_another_table() {
+    let mut s = session();
+    run(&mut s, "table.add", json!({"name": "Towns"}));
+    run(
+        &mut s,
+        "column.add",
+        json!({"table": "Towns", "name": "Area", "data_type": "string"}),
+    );
+    let of = |alias: &str, name: &str| json!({"Column": {"Expression": {"SourceRef": {"Source": alias}}, "Property": name}});
+    let is = |left: Value| {
+        let value = if left.to_string().contains("Cost") {
+            "5D"
+        } else {
+            "'North'"
+        };
+        json!({"Condition": {"Comparison": {"ComparisonKind": 0, "Left": left, "Right": {"Literal": {"Value": value}}}}})
+    };
+    let query = |conditions: Value| json!({"Version": 2, "From": [{"Name": "s", "Entity": "Sales", "Type": 0}], "Where": conditions});
+    let shared = query(json!([is(of("s", "Region")), is(of("s", "Cost"))]));
+    let alone = query(json!([is(of("s", "Region"))]));
+    if let Some(r) = s.report.as_mut() {
+        r.filter_config = Some(json!({"filters": [
+            {"name": "a", "field": col("Sales", "Region"), "type": "Advanced", "filter": shared},
+            {"name": "b", "field": col("Sales", "Region"), "type": "Advanced", "filter": alone},
+        ]}));
+    }
+    run(
+        &mut s,
+        "report.rebind",
+        json!({"from": "Sales[Region]", "to": "Towns[Area]", "replace": true}),
+    );
+    let filters = &s.report.as_ref().unwrap().filter_config.as_ref().unwrap()["filters"];
+    assert_eq!(filters[0]["field"], col("Towns", "Area"));
+    let (towns, sales) = (
+        json!({"Name": "t", "Entity": "Towns", "Type": 0}),
+        json!({"Name": "s", "Entity": "Sales", "Type": 0}),
+    );
+    assert_eq!(filters[0]["filter"]["From"], json!([sales, towns]));
+    assert_eq!(
+        filters[0]["filter"]["Where"],
+        json!([is(of("t", "Area")), is(of("s", "Cost"))])
+    );
+    assert_eq!(filters[1]["filter"]["From"][0]["Entity"], "Towns", "{filters:#}");
+    assert_eq!(filters[1]["filter"]["From"].as_array().unwrap().len(), 1);
+    assert!(
+        !s.report
+            .as_ref()
+            .unwrap()
+            .filter_config
+            .as_ref()
+            .unwrap()
+            .to_string()
+            .contains("Region")
+    );
+    assert_valid(&mut s);
+}
+
+/// A property that is no list of entries has its fix too: what names the field goes, the rest stays.
+#[test]
+fn a_property_that_is_no_list_has_its_fix() {
+    let mut s = session();
+    if let Some(r) = s.report.as_mut() {
+        let chart = &mut r.pages[0].visuals[0];
+        chart.visual_extra.insert(
+            "future".into(),
+            json!({"look": {"size": 3, "by": {"expr": meas("Sales", "Margin")}}, "kept": true}),
+        );
+        chart
+            .visual_extra
+            .insert("alone".into(), json!({"expr": meas("Sales", "Margin")}));
+        r.pages[0]
+            .extra
+            .insert("objects".into(), json!({"odd": {"by": meas("Sales", "Margin")}}));
+    }
+    run(&mut s, "measure.remove", json!({"name": "Margin", "force": true}));
+    let left = fix_all(&mut s);
+    assert!(
+        !left.iter().any(|f| f.to_string().contains("Margin")),
+        "{left:#?}"
+    );
+    let chart = &s.report.as_ref().unwrap().pages[0].visuals[0].visual_extra;
+    assert_eq!(chart["future"], json!({"look": {"size": 3}, "kept": true}));
+    assert!(chart.get("alone").is_none(), "{chart:?}");
 }

@@ -24,6 +24,7 @@
 use bicraft_dax::deps::{ObjectRef, expression_dependencies};
 use bicraft_dax::types::{ScalarType, ValueType};
 use bicraft_dax::{Context, ExprKind, validate_as};
+use bicraft_model::NameCase;
 use bicraft_model::{Annotation, Column, SemanticModel, Table};
 use bicraft_vertipaq::CellValue;
 use bicraft_vertipaq::system::TextStorage;
@@ -36,7 +37,7 @@ use crate::edit::{
     self, Edit, apply, check_name, dax_column, dax_measure, dax_table, measure_position, summarize,
     table_index,
 };
-use crate::params::{allow, change_str, force, opt_bool, opt_str, str_param, unless_changed};
+use crate::params::{allow, change_str, force, formatted, opt_bool, opt_str, str_param, unless_changed};
 use crate::preview::Key;
 
 const MEASURE_KEYS: &[&str] = &["format_string_definition", "data_category"];
@@ -207,6 +208,7 @@ fn check_static(s: &mut Session, name: &str) -> Result<Value, String> {
 }
 
 pub(crate) fn measure_add(s: &mut Session, p: &Value) -> Result<Value, String> {
+    let p = &*formatted(p)?;
     let (base, own) = split(p, MEASURE_KEYS)?;
     if own.is_empty() {
         return edit::measure_add(s, p);
@@ -228,11 +230,11 @@ pub(crate) fn measure_add(s: &mut Session, p: &Value) -> Result<Value, String> {
 }
 
 pub(crate) fn measure_set(s: &mut Session, p: &Value) -> Result<Value, String> {
+    let p = &*formatted(p)?;
     let p = &*unless_changed(p, "the measure's formula", || {
         let name = p.get("name")?.as_str()?;
         let mut all = s.model.as_ref()?.tables.iter().flat_map(|t| &t.measures);
-        all.find(|m| m.name.eq_ignore_ascii_case(name))
-            .map(|m| m.expression.clone())
+        all.find(|m| m.name.same_name(name)).map(|m| m.expression.clone())
     })?;
     let (base, own) = split(p, MEASURE_KEYS)?;
     let static_given = p.get("format_string").is_some();
@@ -313,7 +315,7 @@ fn set_category(
             .get_mut(ti)
             .ok_or_else(|| "internal: table index out of range".to_string())?;
         if let Some(expected) = table
-            && !t.name.eq_ignore_ascii_case(expected)
+            && !t.name.same_name(expected)
         {
             return Err(format!(
                 "measure `{name}` is in table `{}`, not `{expected}`",
@@ -357,7 +359,7 @@ fn set_definition(
             .get_mut(ti)
             .ok_or_else(|| "internal: table index out of range".to_string())?;
         if let Some(expected) = table
-            && !t.name.eq_ignore_ascii_case(expected)
+            && !t.name.same_name(expected)
         {
             return Err(format!(
                 "measure `{name}` is in table `{}`, not `{expected}`",
@@ -505,6 +507,7 @@ pub(crate) fn available_in_mdx(c: &Column) -> bool {
 }
 
 pub(crate) fn column_add(s: &mut Session, p: &Value) -> Result<Value, String> {
+    let p = &*formatted(p)?;
     let (base, own) = split(p, COLUMN_KEYS)?;
     if own.is_empty() {
         return edit::column_add(s, p);
@@ -524,11 +527,12 @@ pub(crate) fn column_add(s: &mut Session, p: &Value) -> Result<Value, String> {
 }
 
 pub(crate) fn column_set(s: &mut Session, p: &Value) -> Result<Value, String> {
+    let p = &*formatted(p)?;
     let p = &*unless_changed(p, "the column's formula", || {
         let (table, name) = (p.get("table")?.as_str()?, p.get("name")?.as_str()?);
         let mut tables = s.model.as_ref()?.tables.iter();
-        let t = tables.find(|t| t.name.eq_ignore_ascii_case(table))?;
-        let c = t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))?;
+        let t = tables.find(|t| t.name.same_name(table))?;
+        let c = t.columns.iter().find(|c| c.name.same_name(name))?;
         c.expression.clone()
     })?;
     let (base, own) = split(p, COLUMN_KEYS)?;
@@ -834,7 +838,7 @@ fn set_column_props(
         let c = t
             .columns
             .iter_mut()
-            .find(|c| !c.is_row_number() && c.name.eq_ignore_ascii_case(column))
+            .find(|c| !c.is_row_number() && c.name.same_name(column))
             .ok_or(missing)?;
         if let Some(v) = sort_target {
             c.sort_by_column = v;
@@ -1033,7 +1037,7 @@ fn set_annotation(s: &mut Session, p: &Value, target: Target) -> Result<Value, S
                 let c = t
                     .columns
                     .iter_mut()
-                    .find(|c| !c.is_row_number() && c.name.eq_ignore_ascii_case(column))
+                    .find(|c| !c.is_row_number() && c.name.same_name(column))
                     .ok_or(missing)?;
                 let mut r = Map::new();
                 r.insert("table".into(), json!(tn));
@@ -1047,7 +1051,7 @@ fn set_annotation(s: &mut Session, p: &Value, target: Target) -> Result<Value, S
                     .get_mut(ti)
                     .ok_or_else(|| "internal: table index out of range".to_string())?;
                 if let Some(expected) = table
-                    && !t.name.eq_ignore_ascii_case(expected)
+                    && !t.name.same_name(expected)
                 {
                     return Err(format!(
                         "measure `{measure}` is in table `{}`, not `{expected}`",
@@ -1261,10 +1265,17 @@ pub(crate) fn model_set(s: &mut Session, p: &Value) -> Result<Value, String> {
         {
             if has_data {
                 notes.push(
-                    "the open file stores data collated for the previous culture: a PBIX save refuses \
-                     a culture change (save as a PBIT or a PBIP without cache instead), and Power BI \
-                     Desktop applies the new culture to the data after a refresh"
-                        .to_string(),
+                    match bicraft_locale::lcid(c) {
+                        Some(_) => {
+                            "the texts of a PBIX are stored in the order of the previous culture: its next save \
+                             stores them again in the new one's, with what is computed from them"
+                        }
+                        None => {
+                            "BIcraft does not know the order of the texts in this culture: a PBIX save refuses it \
+                             (save as a PBIT, or as a PBIP without cache)"
+                        }
+                    }
+                    .to_string(),
                 );
             }
             let old = m.culture.replace(c.clone());
@@ -1388,8 +1399,8 @@ pub(crate) fn is_auto_date_table(t: &Table) -> bool {
 /// A variation of a column: (table, column, variation name, relationship, target table).
 #[derive(Debug, Clone)]
 pub(crate) struct VarRef {
-    table: String,
-    column: String,
+    pub(crate) table: String,
+    pub(crate) column: String,
     name: String,
     relationship: Option<String>,
     pub(crate) target: Option<String>,
@@ -1445,7 +1456,7 @@ pub(crate) fn drop_variations(m: &mut SemanticModel, gone: &[VarRef]) {
 
 /// Removes table `name` with its relationships and row filters; returns the relationships.
 pub(crate) fn drop_table(m: &mut SemanticModel, name: &str) -> Vec<String> {
-    m.tables.retain(|t| !t.name.eq_ignore_ascii_case(name));
+    m.tables.retain(|t| !t.name.same_name(name));
     let mut removed = Vec::new();
     m.relationships.retain(|r| {
         let hit = r.from_table.eq_ignore_ascii_case(name) || r.to_table.eq_ignore_ascii_case(name);

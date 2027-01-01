@@ -10,9 +10,11 @@ use bicraft_model::{SemanticModel, Table};
 use serde_json::Value;
 
 use crate::redact::{
-    is_model_text, is_packaging, is_picture, is_visual_code, keeps_type, literal, nested_json, text_part,
+    is_font, is_model_text, is_packaging, is_picture, is_visual_code, keeps_type, literal, nested_json,
+    text_part,
 };
 use crate::redact_known::{Known, is_culture, is_format, is_guid};
+use crate::redact_plain;
 use crate::redact_strip::{empty, formula_text, is_description, is_formula, is_no_query};
 
 /// Deepest object read.
@@ -432,18 +434,21 @@ impl<'a> Audit<'a> {
             return;
         }
         if is_picture(name) || lower.ends_with(".svg") {
-            let font = [".woff", ".woff2", ".ttf", ".otf"]
-                .iter()
-                .any(|e| lower.ends_with(e));
-            self.doubt(if font { "font" } else { "picture" }, name);
+            if is_font(name) {
+                self.doubt("font", name);
+            } else if !redact_plain::is_plain_picture(name, bytes) {
+                self.doubt("picture", name);
+            }
             return;
         }
         let Some((text, _)) = text_part(name, bytes) else {
-            self.doubt("part_unknown", name);
+            if !redact_plain::is_plain_picture(name, bytes) {
+                self.doubt("part_unknown", name);
+            }
             return;
         };
         // the images of one's own a theme holds (`crate::patterns`)
-        if text.contains("data:image/") {
+        if text.contains("data:image/") && !self.plain_pictures(&text) {
             self.doubt("picture", name);
         }
         if is_packaging(name) {
@@ -461,6 +466,18 @@ impl<'a> Audit<'a> {
         }
         if !self.known.harmless(text.trim_start_matches('\u{feff}')) {
             self.doubt("file_text", name);
+        }
+    }
+
+    /// Whether the pictures a text holds are all plain ones (`crate::redact_plain`).
+    fn plain_pictures(&self, text: &str) -> bool {
+        match nested_json(text) {
+            Some(old) => {
+                let mut new = old.clone();
+                redact_plain::pictures(&mut new, &mut Default::default(), 0);
+                new == old
+            }
+            None => redact_plain::only_plain_urls(text),
         }
     }
 

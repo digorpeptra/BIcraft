@@ -41,7 +41,7 @@ Any of the first four turns into another. Files are checked in Power BI Desktop.
   visual calculations. Forecasts and anomalies are BIcraft's own estimates.
 - **Reading**: cross-filtering, drill, bookmarks, focus, sorting, export to Excel or CSV, and
   [PDF and pictures](images-and-pdf.md).
-- **[Fourteen templates](templates.md)** in English and French, and [a report of ideas](inspiration.md).
+- **[Nineteen templates](templates.md)** in English and French, and [a report of ideas](inspiration.md).
 - **[Macros](macros.md)**: do it once, play it on another report.
 
 ## Models
@@ -60,7 +60,7 @@ Any of the first four turns into another. Files are checked in Power BI Desktop.
 
 - A Power Query editor of its own, with a preview at each step, that runs without Power BI.
 - Refresh of a whole report, of one table, or only of the new period. It can run [every night](guide/scheduled-refresh.md).
-- Tables read live from a database (DirectQuery).
+- Tables read live from a database (DirectQuery), which a page can read again by itself at an interval.
 - Tables measured up to 100 million rows ([benchmarks](benchmarks.md)).
 
 ## Data sources and connectors
@@ -70,8 +70,8 @@ Any of the first four turns into another. Files are checked in Power BI Desktop.
 | Tried on | Sources |
 |---|---|
 | [Files of many programs](guide/files.md) | CSV, text, JSON, XML, Parquet, Excel (`.xlsx`, `.xlsm`, `.xls`, `.xlsb`), OpenDocument, saved web pages, ZIP, folders |
-| Real servers | PostgreSQL, MySQL, MariaDB, SQL Server, ClickHouse, Trino, Db2, Spark, Hive, Impala (in containers); Snowflake and Databricks (one account each) |
-| BIcraft's own test servers only | Azure SQL, Synapse, Fabric, Dataverse, Business Central, Azure storage, Cosmos DB, Data Explorer, Resource Graph, Cost Management, Intune; SharePoint, OData, web pages, FHIR, SDMX; BigQuery, Athena, Amazon S3, Delta Sharing, OpenSearch, Elasticsearch; Oracle, SAP HANA, Vertica, Exasol, Netezza, Informix; Salesforce, Google Sheets, Google Analytics, Smartsheet; Active Directory, Analysis Services |
+| Real servers | PostgreSQL, MySQL, MariaDB, SQL Server, ClickHouse, Trino, Db2, Spark, Hive, Impala, OpenSearch, FHIR, HDFS (in containers); Snowflake and Databricks (one account each) |
+| BIcraft's own test servers only | Azure SQL, Synapse, Fabric, Dataverse, Business Central, Azure storage, Cosmos DB, Data Explorer, Resource Graph, Cost Management, Intune; SharePoint, OData, web pages, SDMX; BigQuery, Athena, Amazon S3, Delta Sharing, Elasticsearch; Oracle, SAP HANA, Vertica, Exasol, Netezza, Informix; Salesforce, Google Sheets, Google Analytics, Smartsheet; Active Directory, Analysis Services |
 | BIcraft's own readers, not compared with Desktop | Access, SQLite, DuckDB, tables of a PDF, R data files |
 
 [Every connector](dev/FEATURES.md#data-sources-and-connectors) says which sign-in it takes and what it leaves out.

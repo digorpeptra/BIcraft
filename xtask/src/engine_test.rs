@@ -1,4 +1,4 @@
-//! `cargo xtask engine-test`: a few of the engine's own tests, without building the others (docs/dev/ci.md, "A few of the
+//! `cargo xtask engine-test`: a few of the engine's own tests, without building the others (docs/dev/checks.md, "A few of the
 //! engine's tests").
 //!
 //! Role: test rust-source

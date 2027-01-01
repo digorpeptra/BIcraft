@@ -1,4 +1,4 @@
-//! The columns a list shows, read in its rows alone (`docs/dev/storage-engine.md`, "Lists of rows"): a file just opened has
+//! The columns a list shows, read in its rows alone (`docs/dev/engine.md`, "Lists of rows"): a file just opened has
 //! its columns compressed, and `TOPN(100, SELECTCOLUMNS(Sales, …), [Amount], DESC)` needs every row of the one that
 //! orders the list, but a hundred of the others. Those are not made ready with the first ([`Engine::shown_alone`]); a
 //! later key of the order reads the rows that tie, and what is shown the rows kept, from the blocks they are in
@@ -16,10 +16,9 @@ use bicraft_dax::{Span, TokenKind};
 use bicraft_vertipaq::CellValue;
 
 use super::super::super::super::store::{ColData, FEW_ROWS, Few};
-use super::super::super::tuples::Held;
-use super::super::super::{ColId, Engine, Fail, Scope, TabId, V, arg};
+use super::super::super::{ColId, Engine, Fail, V, arg};
 use super::super::Lut;
-use super::{BLOCK, OrderBy, OrderKey, Wrapper, codes_at, first_places, place_of_double};
+use super::{BLOCK, OrderKey, Wrapper, first_places, place_of_double};
 use crate::preview::general::FCtx;
 
 /// Columns, and the value of each in some rows.
@@ -289,70 +288,5 @@ impl Engine<'_, '_> {
             desc,
         };
         Ok(Some((key, true)))
-    }
-
-    /// The columns `items` of the rows `rows` of `t`, those that nobody read yet read there alone; `None`: there is
-    /// none, or some item is no column of theirs.
-    pub(super) fn few_of_rows(
-        &mut self,
-        (t, rows): (TabId, &[u32]),
-        items: &[&Expr],
-        s: &Scope,
-    ) -> Result<Option<Vec<Held>>, Fail> {
-        if rows.is_empty() || rows.len() > FEW_ROWS.get() {
-            return Ok(None);
-        }
-        let mut named = Vec::with_capacity(items.len());
-        for e in items {
-            match self.column_named(e) {
-                Some(of) => named.push(of),
-                None => return Ok(None),
-            }
-        }
-        let mut unread: Vec<ColId> = Vec::new();
-        for (c, related) in &named {
-            if !related && self.col_table(*c)? == t && !unread.contains(c) && self.unread_column(*c) {
-                unread.push(*c);
-            }
-        }
-        let Some(few) = (!unread.is_empty()).then(|| self.few(&unread, rows)).flatten() else {
-            return Ok(None);
-        };
-        let mut out = Vec::with_capacity(named.len());
-        for (c, related) in named {
-            let at = unread.iter().position(|u| *u == c && !related);
-            out.push(match at.and_then(|at| few.get(at)) {
-                Some(few) => {
-                    let value = |r: &u32| few.value(*r).map_or(V::Blank, V::of_cell);
-                    Held::Vals(Arc::new(rows.iter().map(value).collect()))
-                }
-                None => {
-                    let d = self.col(c)?;
-                    match d.by_id().filter(|_| !related) {
-                        // (told by the id: no value is numbered for it)
-                        Some(value) => {
-                            let value = |r: &u32| V::of_cell(&value(*r as usize));
-                            Held::Vals(Arc::new(rows.iter().map(value).collect()))
-                        }
-                        None => match self.column_key(c, related, false, t, s.fc)? {
-                            Some(k) => codes_at(&k, rows),
-                            None => return Ok(None),
-                        },
-                    }
-                }
-            });
-        }
-        super::hit();
-        Ok(Some(out))
-    }
-
-    /// The key `e` of the order of the rows of `t` after another key, when it is a column of theirs nobody read yet:
-    /// read among the rows that tie alone.
-    pub(super) fn later_key(&mut self, e: &Expr, desc: bool, t: TabId) -> Option<OrderBy> {
-        let (c, false) = self.column_named(e)? else {
-            return None;
-        };
-        let own = self.cols.get(c)?.table == t;
-        (own && self.unread_column(c)).then_some(OrderBy::Unread(c, desc))
     }
 }

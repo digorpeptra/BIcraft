@@ -9,6 +9,10 @@ repository.workspace = true
 rust-version.workspace = true
 exclude.workspace = true
 
+[lib]
+# no example in its doc comments: no rustdoc run (`cargo xtask ci`, xtask/src/doctest_crates.rs)
+doctest = false
+
 [features]
 # A scripted Delta Sharing server on 127.0.0.1 for the tests of this crate and the engine
 # (src/fake.rs).
@@ -17,6 +21,7 @@ fake-server = []
 [dependencies]
 bicraft-data = { workspace = true, features = ["http"] }
 bicraft-env.workspace = true
+bicraft-locale.workspace = true
 # The shared tables' files, read in memory (the reader of Parquet.Document).
 bicraft-parquet.workspace = true
 # The listings, the newline-delimited JSON of a table's query, error bodies and profile files.

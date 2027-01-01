@@ -122,7 +122,7 @@ pub(crate) fn ample<R>(f: impl FnOnce() -> R) -> R {
     if sizes().part != PART {
         return f();
     }
-    stacker::maybe_grow(START, PART, f)
+    stacker::maybe_grow(START, PART, || bicraft_scan::pool::question(f))
 }
 
 impl Engine<'_, '_> {
@@ -215,13 +215,18 @@ impl Engine<'_, '_> {
 }
 
 /// Runs `f`, one more level of a walk over an expression that was translated, where the stack has room for it.
+///
+/// It is content with half of [`LOW`]: what runs between two looks of an evaluation may use the other half before it walks an
+/// expression, and each walk of an evaluation that stays near the end of a part took one of its own, given back at once (G1196).
+/// Between two looks of a walk there are the frames of one level.
 #[inline]
 pub(super) fn walk<R>(f: impl FnOnce() -> R) -> R {
+    let low = sizes().low / 2;
     #[cfg(test)]
-    if stacker::remaining_stack().is_none_or(|left| left < sizes().low) {
+    if stacker::remaining_stack().is_none_or(|left| left < low) {
         count_part();
     }
-    stacker::maybe_grow(sizes().low, sizes().part, f)
+    stacker::maybe_grow(low, sizes().part, f)
 }
 
 #[cfg(test)]

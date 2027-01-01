@@ -552,7 +552,8 @@ fn a_dark_themes_colour_classes_replace_the_classic_greys() {
     );
 }
 
-/// Power BI Desktop 2.160.1233.0 (Fluent 2 base theme, 2026-12-14, docs/dev/render.md): a chart
+/// Power BI Desktop 2.160.1233.0 (Fluent 2 base theme, 2026-12-14, docs/dev/render.md, "Titles, subtitles and
+/// dividers"): a chart
 /// with an automatic title and a subtitle shown without text puts the values in the title and
 /// "by Region" in the subtitle; a subtitle with its own text keeps the whole automatic title.
 #[test]
@@ -706,6 +707,36 @@ fn texts(s: &Value) -> Vec<canvas::TextRun> {
     render_page(s, 0, &HashMap::<String, Vec<u8>>::new(), &fonts, &o)
         .unwrap()
         .texts
+}
+
+/// The value axis of a narrow combo chart has the room of the ticks it ends with (G1220): those of the first plot
+/// tried, higher, may be shorter, and the last ones then lost their first letters.
+#[test]
+fn a_combo_chart_gives_its_value_axis_the_room_of_its_last_ticks() {
+    let months: &[&str] = &["January", "February", "March", "April", "May", "June"];
+    let regions: &[&str] = &["North West", "South", "East Anglia", "Wales"];
+    for (names, widths) in [(months, 361..386), (regions, 333..358)] {
+        for wide in widths.step_by(4) {
+            for h in (200..232).step_by(5) {
+                let share = |i: usize| 0.4 + 0.6 * i as f64 / names.len() as f64;
+                let rows: Vec<Value> = (names.iter().enumerate())
+                    .map(|(i, m)| json!([m, 2.2e6 * share(i), 0.0994 + 0.00013 * i as f64]))
+                    .collect();
+                let v = json!([{"name": "c", "type": "lineClusteredColumnComboChart", "x": 0, "y": 0, "width": wide, "height": h, "title": "",
+                    "data": data(json!([{"name": "Month", "role": "Category", "kind": "column"},
+                        {"name": "Revenue", "role": "Y", "kind": "measure"},
+                        {"name": "Margin", "role": "Y2", "kind": "measure"}]), json!(rows))}]);
+                for t in texts(&snap(v)) {
+                    let (left, right) = (t.x, t.x + t.w);
+                    assert!(
+                        left > -0.5 && right < wide as f32 + 0.5,
+                        "{wide} x {h}: {} from {left} to {right}",
+                        t.text
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Power BI Desktop 2.159.1231.0 (2026-11-23) shows its default title ("Total and Target by K")
@@ -1223,6 +1254,59 @@ fn month_labels_are_whole_at_desktops_chart_size() {
     );
 }
 
+/// A part of a page is, pixel for pixel, what the page drawn whole has there: its colour, a visual cut on every
+/// side, letters; one that is no part of it gives the page whole.
+#[test]
+fn a_part_of_a_page_is_the_page_there() {
+    let v = json!([{"name": "c", "type": "columnChart", "x": 100, "y": 60, "width": 500, "height": 300,
+                    "title": "Sales by region", "data": cat_val()},
+                   {"name": "far", "type": "card", "x": 610, "y": 300, "width": 30, "height": 50, "data": cat_val()}]);
+    let mut page = snap(v);
+    page["report"]["pages"][0]["background"] = json!("#DDEEFF");
+    let fonts = FontBook::bundled_only();
+    let drawn = |part: Option<[f32; 4]>| {
+        let o = RenderOptions {
+            scale: 2.0,
+            raw: true,
+            part,
+            ..opts()
+        };
+        render_page(&page, 0, &HashMap::<String, Vec<u8>>::new(), &fonts, &o).unwrap()
+    };
+    let whole = drawn(None);
+    let row = whole.width as usize * 4;
+    for [x, y, w, h] in [
+        [0.0, 0.0, 300.0, 200.0],
+        [150.0, 40.0, 320.0, 180.0],
+        [420.0, 200.0, 220.0, 160.0],
+        // (the chart is more than four times as high as this one)
+        [80.0, 150.0, 500.0, 40.0],
+    ] {
+        let part = drawn(Some([x, y, w, h]));
+        assert_eq!((part.width, part.height), (2 * w as u32, 2 * h as u32));
+        let mut apart = 0usize;
+        for line in 0..part.height as usize {
+            let from = (line + 2 * y as usize) * row + 2 * x as usize * 4;
+            let n = part.width as usize * 4;
+            let mine = &part.rgba[line * n..(line + 1) * n];
+            let there = &whole.rgba[from..from + n];
+            apart += mine
+                .iter()
+                .zip(there)
+                .filter(|(a, b)| a.abs_diff(**b) > 2)
+                .count();
+        }
+        assert_eq!(apart, 0, "{x} {y}");
+    }
+    for odd in [
+        [f32::NAN, 0.0, 10.0, 10.0],
+        [5000.0, 0.0, 10.0, 10.0],
+        [0.0, 0.0, -3.0, 10.0],
+    ] {
+        assert_eq!(drawn(Some(odd)).rgba.len(), whole.rgba.len(), "{odd:?}");
+    }
+}
+
 /// The month names of a phone's chart (`fewer_labels`) lie flat, one in two or three, whole and inside the
 /// visual; without room for one in three they are turned as ever, and no other chart changes.
 #[test]
@@ -1271,6 +1355,40 @@ fn a_phones_month_names_lie_flat_fewer_of_them() {
     }
 }
 
+/// The names turned under a phone's chart (`close_labels`) take the room they need: short ones give the
+/// rest of the quarter kept for them back to the drawing, long ones are cut where they were.
+#[test]
+fn a_phones_turned_names_leave_the_rest_to_the_drawing() {
+    let fonts = FontBook::bundled_only();
+    let s = snap(json!([]));
+    let ctx = data::Ctx::new(&s, &fonts, None);
+    let of = |close: bool, name: &str, step: f32| {
+        let format = json!({"format": {"x_axis": {"close_labels": close}}});
+        let f = data::vis_format(&format, "col", &ctx);
+        let cats: Vec<String> = (0..12).map(|i| format!("{name}{i}")).collect();
+        axes::cat_labels(&ctx, &cats, (step, false), 12.0, 700.0, &f)
+    };
+    for step in [28.0, 16.0] {
+        let (kept, close) = (of(false, "Lyon ", step), of(true, "Lyon ", step));
+        assert!(matches!(close.mode, axes::CatMode::Turn(_)), "{step}");
+        assert!(
+            close.h < kept.h * 0.5 && close.h >= close.len * 0.57,
+            "{step}: {} {}",
+            close.h,
+            kept.h
+        );
+        assert_eq!(close.len, kept.len);
+        let long = "A name far longer than the room there is for any of them under a chart ";
+        let (kept, close) = (of(false, long, step), of(true, long, step));
+        assert!(
+            (close.h - kept.h).abs() < 1.0 && close.len == kept.len,
+            "{step}: {} {}",
+            close.h,
+            kept.h
+        );
+    }
+}
+
 /// The figure of a card, of a new card and of a text box is said as the page writes it.
 #[test]
 fn a_figure_is_said_as_it_is_drawn() {
@@ -1298,6 +1416,48 @@ fn a_figure_is_said_as_it_is_drawn() {
             "{ty} {format}: {said}"
         );
     }
+    // a KPI's last step, the first figure of a multi-row card and of our card, each as it is drawn
+    let measures = json!([{"name": "Spend", "role": "Values", "kind": "measure"},
+                          {"name": "Lines", "role": "Values", "kind": "measure"}]);
+    let two = data(measures, json!([[2_304_512.0, 41]]));
+    let mut own = two.clone();
+    for c in own["columns"].as_array_mut().unwrap() {
+        c["role"] = json!("values");
+    }
+    let trend = data(
+        json!([{"name": "Month", "role": "TrendLine", "kind": "column", "data_type": "string"},
+               {"name": "Spend", "role": "Indicator", "kind": "measure"}]),
+        json!([["a", 512.0], ["b", 2_304_512.0]]),
+    );
+    for (ty, more, data) in [
+        ("kpi", json!({}), trend.clone()),
+        ("multiRowCard", json!({}), two),
+        (
+            "bicraftCard",
+            json!({"chart_pack": {"kind": "card", "options": {}}}),
+            own,
+        ),
+    ] {
+        let mut v =
+            json!({"name": "c", "type": ty, "x": 0, "y": 0, "width": 400, "height": 220, "data": data});
+        v.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        let page = months_page("fr-FR", json!([v]));
+        let said = words::figure(&page, &v, &FontBook::bundled_only(), None).unwrap();
+        assert!(recompose::says_figure(&v), "{ty}");
+        let drawn = texts(&page);
+        assert!(
+            said.starts_with('2') && drawn.iter().any(|r| r.text == said),
+            "{ty}: {said} of {:?}",
+            drawn.iter().map(|r| &r.text).collect::<Vec<_>>()
+        );
+    }
+    // (a trend cut short has not its last step)
+    let mut cut = json!({"name": "c", "type": "kpi", "data": trend});
+    cut["data"]["total_rows"] = json!(5_000);
+    let page = months_page("fr-FR", json!([cut]));
+    assert_eq!(words::figure(&page, &cut, &FontBook::bundled_only(), None), None);
     let v = json!({"name": "t", "type": "textbox", "x": 0, "y": 0, "width": 300, "height": 150,
                    "text": {"paragraphs": [{"runs": [{"text": "x", "value": 0.4125, "format": "0.0%"}]}]}});
     let said = words::figure(
@@ -2176,6 +2336,48 @@ fn navigators(visuals: Value) -> Value {
     ]});
     s["interaction"] = json!({"bookmark": "b2"});
     s
+}
+
+/// Each page kept or left out by itself, whatever the rule for the others.
+#[test]
+fn a_page_navigator_keeps_the_pages_it_names() {
+    let labels = |more: Value| -> Vec<String> {
+        let mut v = json!({"name": "nav", "type": "pageNavigator", "x": 0, "y": 0, "width": 600, "height": 60,
+                           "navigator": more});
+        v["navigator"]["orientation"] = json!("horizontal");
+        texts(&navigators(json!([v])))
+            .into_iter()
+            .map(|t| t.text)
+            .collect()
+    };
+    assert_eq!(labels(json!({})), ["Page 1"]);
+    assert_eq!(labels(json!({"pages": {"p2": true}})), ["Page 1", "Hidden"]);
+    assert_eq!(
+        labels(json!({"show_hidden_pages": true, "pages": {"p1": false}})),
+        ["Hidden"]
+    );
+    assert_eq!(
+        labels(json!({"show_pages": false, "pages": {"p3": true}})),
+        ["Tip"]
+    );
+}
+
+/// A navigator's shadow falls where its preset says: between two buttons, under the one or over the other.
+#[test]
+fn a_navigators_shadow_falls_where_its_preset_says() {
+    let between = |place: &str| {
+        let s = navigators(
+            json!([{"name": "nav", "type": "pageNavigator", "x": 40, "y": 40, "width": 200, "height": 200,
+            "navigator": {"orientation": "vertical", "padding": 30, "show_hidden_pages": true,
+                "styles": {"default": {"fill": "#FFFFFF", "show_shadow": true, "shadow_position": place,
+                    "shadow_distance": 10, "shadow_blur": 0, "shadow_transparency": 0}}}}]),
+        );
+        let pm = tiny_skia::Pixmap::decode_png(&render(&s).png).unwrap();
+        let dark = |y: u32| pm.pixel(140, y).is_some_and(|p| p.red() < 200);
+        (dark(130), dark(150))
+    };
+    assert_eq!(between("bottom"), (true, false));
+    assert_eq!(between("top"), (false, true));
 }
 
 /// The hits of visual `name` that send an action, in drawing order, with their boxes.
@@ -5218,7 +5420,7 @@ fn a_column_chart_without_axes_scrolls_with_a_dark_thumb() {
 }
 
 /// Power BI Desktop 2.160.1233.0 (2026-12-13, `oracle-gen charts`, page Bare; docs/dev/render.md
-/// "Categories"): a column chart with both axes and the title hidden puts its plot's top 14 px
+/// "Bar width and category gap"): a column chart with both axes and the title hidden puts its plot's top 14 px
 /// below the visual's top at every size, and its bottom 6 px above the visual's bottom, or 6 px
 /// above its 10 px scroll bar, which ends 5 px above the bottom. Each row: the visual's width and
 /// height, then the tallest column's top and the columns' bottom Desktop drew (values 40, 60,
@@ -5364,8 +5566,7 @@ fn a_measure_in_error_is_named_with_its_reason() {
     assert!(said(e).contains("Margin {1} has an error: SQRT()"));
 }
 
-/// What Power BI Desktop 2.161.732.0 drew of the render test report (docs/dev/render.md, "Desktop
-/// capture of the render test report").
+/// What Power BI Desktop 2.161.732.0 drew of the render test report (docs/dev/render.md, "Recorded readings").
 fn rendertest_rec() -> Value {
     serde_json::from_str(include_str!("../tests/desktop/rendertest.json")).unwrap()
 }
@@ -5813,7 +6014,7 @@ fn a_maps_points_take_their_own_colours() {
 }
 
 /// What Power BI Desktop 2.161.732.0 drew of the render test report's layout under the Fluent 2
-/// base theme (tests/desktop/rendertest.json `fluent2_layout`, docs/dev/render.md).
+/// base theme (tests/desktop/rendertest.json `fluent2_layout`, docs/dev/render.md, "Recorded readings").
 fn fluent2_layout() -> Value {
     rendertest_rec()["fluent2_layout"].clone()
 }
@@ -6977,6 +7178,68 @@ fn small_multiples_share_their_value_axis() {
     }
 }
 
+/// The scale the panels share takes every category they draw: a peak late in a long panel is on it (G1340).
+#[test]
+fn the_shared_scale_of_small_multiples_takes_every_category() {
+    let cols = json!([{"name": "Year", "role": "SmallMultiples", "kind": "column", "data_type": "string"},
+                      {"name": "Item", "role": "Category", "kind": "column", "data_type": "string"},
+                      {"name": "Total", "role": "Y", "kind": "measure"}]);
+    let rows: Vec<Value> = ["A", "B"]
+        .iter()
+        .flat_map(|y| {
+            (0..500).map(move |i| {
+                json!([
+                    y,
+                    format!("i{i:03}"),
+                    if i == 450 && *y == "B" { 900 } else { 10 + i % 7 }
+                ])
+            })
+        })
+        .collect();
+    for kind in [
+        "lineChart",
+        "areaChart",
+        "stackedAreaChart",
+        "clusteredColumnChart",
+        "barChart",
+    ] {
+        let v = json!({"name": "s", "type": kind, "x": 0, "y": 0, "width": 700, "height": 330,
+            "format": {"title": {"show": false}, "legend": {"show": false},
+                       "small_multiples": {"column": 0, "rows": 1, "columns": 2}},
+            "data": data(cols.clone(), json!(rows))});
+        let top = texts(&snap(json!([v])))
+            .iter()
+            .filter_map(|r| r.text.replace(',', "").parse::<f64>().ok())
+            .fold(0.0, f64::max);
+        assert!(top >= 500.0, "{kind}: the axis ends at {top}");
+    }
+}
+
+/// On a dark ground a chart's scroll bar is a shade of that ground, and its thumb still stands out from its track
+/// (G534); on a light one it keeps its light greys.
+#[test]
+fn a_scroll_bar_over_a_dark_ground_is_dark() {
+    let fonts = FontBook::bundled_only();
+    let colors = |bg: &str, fg: &str| {
+        let mut s = snap(json!([]));
+        s["report"]["theme"] = json!({"classic": true, "foreground": fg, "background": bg});
+        let c = Ctx::new(&s, &fonts, None);
+        [
+            (c.scroll_track, c.scroll_thumb),
+            (c.scroll_track, c.scroll_thumb_bare),
+            (c.step_scroll_track, c.step_scroll_thumb),
+        ]
+        .map(|(a, b)| (a.lum(), b.lum()))
+    };
+    for (track, thumb) in colors("#1E2130", "#F0F2F7") {
+        assert!(track < 0.2, "a light track over a dark ground: {track}");
+        assert!((thumb + 0.05) / (track + 0.05) >= 3.0, "{thumb} over {track}");
+    }
+    for (track, thumb) in colors("#FFFFFF", "#252423") {
+        assert!(track > 0.6 && thumb < track, "{thumb} over {track}");
+    }
+}
+
 /// A column chart coloured by a gradient draws a legend under its plot: the lowest value, the
 /// gradient's bar and the highest value, as Desktop 2.161.732.0 drew the render test report's
 /// ("0,07M ▭ 0,3M"); none without the engine's `gradient_legend`.
@@ -8136,4 +8399,39 @@ fn a_treemaps_group_takes_its_own_colour() {
     assert_eq!(fill("Chains"), Rgb(0xD0, 0x10, 0x10));
     assert_eq!(fill("Tyres"), fill("Chains"));
     assert_ne!(fill("Road"), fill("Chains"));
+}
+
+/// G1227: key influencers without an estimate say why in the language of the report's words, for a cause of ours.
+#[test]
+fn why_there_is_no_estimate_is_said_in_the_readers_language() {
+    let text = |lang: &str, estimate: Value| -> String {
+        let mut v = vis(
+            "k",
+            "keyDriversVisual",
+            0.0,
+            600.0,
+            json!({"status": "ok", "columns": [], "rows": []}),
+        );
+        v["key_influencers"] = json!({"target": "Total", "explain_by": ["Region"], "estimate": estimate});
+        let mut page = snap(json!([v]));
+        page["ui"] = json!({"strings_language": lang, "strings": {}});
+        let o = RenderOptions {
+            text_dump: true,
+            ..opts()
+        };
+        let none = HashMap::<String, Vec<u8>>::new();
+        let img = render_page(&page, 0, &none, &FontBook::bundled_only(), &o).unwrap();
+        img.texts
+            .into_iter()
+            .map(|t| t.text)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let late = json!({"status": "pending", "cause": "time", "reason": "the estimate did not finish"});
+    let fr = text("fr", late.clone());
+    assert!(fr.contains("abouti") && !fr.contains("did not finish"), "{fr}");
+    assert!(text("en", late).contains("it did not"));
+    // a reason of the evaluator's own stays as it is
+    let other = json!({"status": "unavailable", "reason": "unknown column"});
+    assert!(text("fr", other).contains("unknown column"));
 }

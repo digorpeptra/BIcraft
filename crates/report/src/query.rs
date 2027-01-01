@@ -3,6 +3,7 @@
 
 use crate::{FieldBinding, FieldRef, ShowAs};
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 
 /// Aggregation codes (`QueryAggregateFunction`, public `semanticQuery` schema) and the names used
 /// in `FieldRef::Aggregation::function`. `Count` is the distinct count; `CountNonNull` counts rows.
@@ -798,11 +799,16 @@ pub fn default_query_ref(field: &FieldRef) -> Option<String> {
 /// from [`Visual::fields`](crate::Visual::fields) when the bindings were edited. `None` when the
 /// visual has no query.
 pub fn effective(visual: &crate::Visual) -> Option<Value> {
+    current(visual).map(Cow::into_owned)
+}
+
+/// [`effective`], not copied when the visual holds it.
+pub fn current(visual: &crate::Visual) -> Option<Cow<'_, Value>> {
     let raw = visual.visual_extra.get("query");
     if derive(raw) == visual.fields {
-        raw.cloned()
+        raw.map(Cow::Borrowed)
     } else {
-        regenerate(raw, &visual.fields)
+        regenerate(raw, &visual.fields).map(Cow::Owned)
     }
 }
 

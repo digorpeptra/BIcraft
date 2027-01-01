@@ -337,6 +337,18 @@ impl Locale {
         data::LOCALES
     }
 
+    /// The signs of the cultures' currencies (`€`, `kr`, `R$`), each once, the longest first: one that holds
+    /// another (`R$`, `$`) is found before it.
+    pub fn currency_signs() -> &'static [&'static str] {
+        static SIGNS: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+        SIGNS.get_or_init(|| {
+            let mut signs: Vec<&str> = Locale::all().iter().map(|l| l.currency.symbol).collect();
+            signs.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+            signs.dedup();
+            signs
+        })
+    }
+
     /// The language subtag (`fr` of `fr-FR`).
     pub fn language(&self) -> &'static str {
         self.name.split('-').next().unwrap_or("")

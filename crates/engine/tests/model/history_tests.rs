@@ -345,6 +345,8 @@ fn step_cap_drops_the_oldest_steps() {
 #[test]
 fn byte_cap_drops_the_oldest_steps() {
     let mut s = session();
+    let bytes = |h: &Value| usize::try_from(h["bytes"].as_u64().unwrap()).unwrap();
+    let before = bytes(&run(&mut s, "edit.history", json!({})));
     for i in 0..5 {
         run(
             &mut s,
@@ -353,17 +355,19 @@ fn byte_cap_drops_the_oldest_steps() {
         );
     }
     let h = run(&mut s, "edit.history", json!({}));
-    let full = usize::try_from(h["bytes"].as_u64().unwrap()).unwrap();
+    let full = bytes(&h);
     let steps = h["undo"].as_array().unwrap().len();
-    // Half the memory keeps fewer steps, within the cap.
+    // Half the memory the steps took keeps fewer of them, within the cap: they share what they left alone.
+    let cap = before.midpoint(full);
+    assert!(before < cap && cap < full, "{before}, {full}");
     s.set_history_limits(HistoryLimits {
         max_steps: 100,
-        max_bytes: full / 2,
+        max_bytes: cap,
     });
     let h = run(&mut s, "edit.history", json!({}));
     let kept = h["undo"].as_array().unwrap().len();
     assert!(kept < steps && kept > 0, "{kept} of {steps}");
-    assert!(usize::try_from(h["bytes"].as_u64().unwrap()).unwrap() <= full / 2);
+    assert!(bytes(&h) <= cap);
     // A cap smaller than the session itself keeps no step at all.
     s.set_history_limits(HistoryLimits {
         max_steps: 100,

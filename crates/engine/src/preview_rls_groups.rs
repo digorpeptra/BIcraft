@@ -14,6 +14,7 @@
 //!
 //! Role: filter query (direct-query)
 
+use bicraft_model::NameCase;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -26,7 +27,9 @@ use super::super::filters::{Applied, Item, Operand};
 use super::super::general::rls::source::exact::{self, Exact};
 use super::super::store::{ColData, model_table};
 use super::super::{Ctx, PreviewLimits, State, dq};
-use super::{DataKey, Ident, Share, ViewAs, clock, no_access, object_security, refused_model, unlimited};
+use super::{
+    DataKey, Ident, Security, Share, ViewAs, clock, no_access, object_security, refused_model, unlimited,
+};
 use crate::Session;
 
 /// Most readers whose tables are kept.
@@ -36,6 +39,17 @@ const MAX_KEPT: usize = 32;
 struct Seen {
     model: Arc<SemanticModel>,
     exact: Exact,
+    /// The rows kept of the tables stored here, when the roles restrict some.
+    here: Option<Arc<Security>>,
+}
+
+impl Seen {
+    /// `st` evaluates over what the roles leave.
+    fn lend(&self, st: &mut State) {
+        st.dq_model = Some(Arc::clone(&self.model));
+        st.dq_seen = Some(Arc::clone(&self.model));
+        st.security.clone_from(&self.here);
+    }
 }
 
 type Entry = (DataKey, u64, Ident, Told);
@@ -44,7 +58,7 @@ type Entry = (DataKey, u64, Ident, Told);
 type Told = Result<Arc<Seen>, &'static str>;
 
 /// Why the rows are read: a role that also hides objects.
-const OBJECTS: &str = "the roles hide columns or tables, or the model has aggregation tables";
+const OBJECTS: &str = "the roles hide columns or tables";
 /// Why: what the rows kept do not say.
 const BLANKS: &str = "the visual may show the blank row that keys of other rows give a table, or a measure activates a \
                       relationship to a table the roles restrict, or the question over the rows kept failed";
@@ -87,8 +101,7 @@ pub(in crate::preview) fn answer(
         return None;
     }
     let mut st = state(s, &who);
-    st.dq_model = Some(Arc::clone(&seen.model));
-    st.dq_seen = Some(Arc::clone(&seen.model));
+    seen.lend(&mut st);
     let mut d = run(&mut st);
     if s.is_cancelled() {
         return Some(d);
@@ -98,6 +111,44 @@ pub(in crate::preview) fn answer(
     if shared || d.get("status").and_then(Value::as_str) != Some("ok") {
         return None;
     }
+    tell(&mut d, &seen, served);
+    Some(d)
+}
+
+/// Evaluates a question on a state and over a model, with what the caller wants beside its answer.
+type Run<'a, T> = &'a mut dyn FnMut(&mut State, &SemanticModel) -> Option<(Value, T)>;
+
+/// What `run` gives of the query `text` on a state that holds only what the roles of the current caller keep, with the model as
+/// they leave it; `None`: as for a visual ([`answer`]).
+///
+/// A query may ask of the model what it is made of (`INFO.TABLES()`), and would read the roles' conditions in it: such a one is not
+/// asked so.
+pub(in crate::preview) fn answer_query<T>(s: &Session, text: &str, run: Run<'_, T>) -> Option<(Value, T)> {
+    if !may(s) {
+        return None;
+    }
+    let who = s.security_now()?;
+    let served = crate::call_scope::served_now().is_some();
+    let ident = s.preview.secured.ident(s, &who, served);
+    let who = who.ok()?;
+    let seen = seen(s, &who, &ident).ok()?;
+    let lower = text.to_lowercase();
+    if lower.contains("info.") || !fits_named(s, &seen, &lower, std::slice::from_ref(&lower), &[], false) {
+        return None;
+    }
+    let mut st = state(s, &who);
+    seen.lend(&mut st);
+    let (mut d, more) = run(&mut st, &seen.model)?;
+    let shared = ident.share != Share::Own && st.asked_who.load(Ordering::Relaxed);
+    if shared || s.is_cancelled() {
+        return None;
+    }
+    tell(&mut d, &seen, served);
+    Some((d, more))
+}
+
+/// Tells in the note of the answer `d` the conditions of the roles that were sent, to who may read them.
+fn tell(d: &mut Value, seen: &Seen, served: bool) {
     if let Some(o) = d.get_mut("direct_query").and_then(Value::as_object_mut) {
         if served {
             // (the statements name what the roles hide, and so may the reason: their author reads them with View as)
@@ -124,7 +175,6 @@ pub(in crate::preview) fn answer(
             }
         }
     }
-    Some(d)
 }
 
 /// The conditions the tables the roles of the current caller restrict are asked for with, when they are written whole.
@@ -174,8 +224,7 @@ pub(in crate::preview) fn column(
     let seen = seen_now(s)?;
     let lower = table.to_lowercase();
     let mut st = state(s, &s.security_now()?.ok()?);
-    st.dq_model = Some(Arc::clone(&seen.model));
-    st.dq_seen = Some(Arc::clone(&seen.model));
+    seen.lend(&mut st);
     st.dq_columns.insert(lower.clone(), vec![column.to_string()]);
     let mut ctx = Ctx {
         s,
@@ -184,7 +233,8 @@ pub(in crate::preview) fn column(
         limits,
     };
     let data = ctx.column(table, column).ok()?;
-    (!st.dq_short).then(|| (data, seen.exact.conds.contains_key(&lower)))
+    let restricted = seen.exact.conds.contains_key(&lower) || seen.exact.here.contains_key(&lower);
+    (!st.dq_short).then_some((data, restricted))
 }
 
 /// A state of the session's data for the caller `who`, without their roles.
@@ -241,7 +291,8 @@ fn seen(s: &Session, who: &ViewAs, ident: &Ident) -> Told {
     // (stopped, or a source that did not answer, says nothing of the roles)
     if !s.is_cancelled() && (made.is_ok() || !dq::failed(s)) {
         let mut g = lock();
-        g.retain(|(k, _, i, _)| *k == key && i != ident);
+        // (of another clock only: whoever sets one takes no other's)
+        g.retain(|(k, _, i, _)| (k.0, k.1, k.2) == (key.0, key.1, key.2) && i != ident);
         while g.len() >= MAX_KEPT {
             g.pop_front();
         }
@@ -251,20 +302,20 @@ fn seen(s: &Session, who: &ViewAs, ident: &Ident) -> Told {
 }
 
 fn made(s: &Session, st: &mut State, who: &ViewAs) -> Result<Seen, &'static str> {
-    let model = s.model.as_ref().ok_or(OBJECTS)?;
+    let own = crate::report_measures::beside(s);
+    let model = own.as_ref().or(s.model.as_ref()).ok_or(OBJECTS)?;
     let roles: Vec<&bicraft_model::Role> = who
         .roles
         .iter()
-        .map(|n| model.roles.iter().find(|r| r.name.eq_ignore_ascii_case(n)))
+        .map(|n| model.roles.iter().find(|r| r.name.same_name(n)))
         .collect::<Option<_>>()
         .ok_or(OBJECTS)?;
-    // (hidden objects, and aggregation tables, which readers are not told of, keep their way)
+    // (hidden objects keep their way)
     let (tables, columns) = object_security(&roles).map_err(|_| OBJECTS)?;
     if refused_model(model).is_some()
         || no_access(&roles).is_some()
         || !tables.is_empty()
         || !columns.is_empty()
-        || !crate::role_metadata::aggregation_tables(model).is_empty()
     {
         return Err(OBJECTS);
     }
@@ -287,11 +338,24 @@ fn made(s: &Session, st: &mut State, who: &ViewAs) -> Result<Seen, &'static str>
     }
     // an inactive relationship to a table the roles restrict leads to rows they hide, whose keys would then have no row:
     // no measure may use it (`preview_eval.rs`, `check_rel_args`)
-    let kept = |t: &str| !exact.conds.contains_key(&t.to_lowercase());
+    let restricted = |t: &str| exact.conds.contains_key(t) || exact.here.contains_key(t);
+    let kept = |t: &str| !restricted(&t.to_lowercase());
     copy.relationships.retain(|r| r.is_active || kept(&r.to_table));
+    // an aggregation table of other rows than those kept of the table it summarizes answers for it no more, nor does any for a
+    // server's readers, whom they are closed to (docs/dev/auth.md, "How roles reach the engine")
+    let served = crate::call_scope::served_now().is_some();
+    for t in &mut copy.tables {
+        if served || !exact.alike.contains(&t.name.to_lowercase()) {
+            for c in &mut t.columns {
+                c.extra.remove("alternateOf");
+            }
+        }
+    }
+    let here = (!exact.here.is_empty()).then(|| Arc::new(Security::beside(&exact.here, served)));
     Ok(Seen {
         model: Arc::new(copy),
         exact,
+        here,
     })
 }
 
@@ -313,33 +377,7 @@ fn filtered_by(model: &SemanticModel, t: &str) -> Vec<String> {
 
 /// Whether visual `v` under `applied` has over the rows kept the answer it has under the roles.
 fn fits(s: &Session, seen: &Seen, v: &Visual, applied: &Applied) -> bool {
-    let Some(model) = s.model.as_ref() else {
-        return false;
-    };
-    let conds = &seen.exact.conds;
-    let restricted = |t: &str| conds.contains_key(&t.to_lowercase());
     let named = format!("{} {applied:?}", serde_json::to_string(v).unwrap_or_default()).to_lowercase();
-    let mut dax: String = dq::reached_measures(model, &named).join("\n");
-    for t in &model.tables {
-        if let Some(g) = t.extra.get("calculationGroup") {
-            dax.push_str(&g.to_string());
-        }
-    }
-    let dax = dax.to_lowercase();
-    let inactive = |r: &&bicraft_model::Relationship| !r.is_active && restricted(&r.to_table);
-    if dax.contains("userelationship") && model.relationships.iter().any(|r| inactive(&r)) {
-        return false;
-    }
-    let one = |r: &&bicraft_model::Relationship| !dq::many_side(model, r);
-    // whether a relationship of `m` gives the table `t` a blank row
-    let blank = |m: &SemanticModel, t: &str| -> Option<bool> {
-        let mut into = m
-            .relationships
-            .iter()
-            .filter(|r| r.to_table.eq_ignore_ascii_case(t))
-            .filter(one);
-        into.try_fold(false, |had, r| Some(had || dq::gives_blank(s, m, r)?))
-    };
     let aggregated: Vec<String> = (v.fields.iter())
         .filter_map(|b| match &b.field {
             FieldRef::Aggregation { table, .. } => Some(table.to_lowercase()),
@@ -351,6 +389,50 @@ fn fits(s: &Session, seen: &Seen, v: &Visual, applied: &Applied) -> bool {
         Item::TopN(t) => matches!(t.by, Operand::Agg { .. }),
     };
     let strict = !applied.items.iter().any(by_aggregate) && dq::valued_by_rows(&seen.model, v, applied);
+    fits_named(s, seen, &named, &[], &aggregated, strict)
+}
+
+/// [`fits`] of a question that names `named` and the DAX `asks`, in lower case, and aggregates columns of the tables `aggregated`;
+/// `strict`: its values are those of rows.
+fn fits_named(
+    s: &Session,
+    seen: &Seen,
+    named: &str,
+    asks: &[String],
+    aggregated: &[String],
+    strict: bool,
+) -> bool {
+    let Some(model) = s.model.as_ref() else {
+        return false;
+    };
+    let (conds, here) = (&seen.exact.conds, &seen.exact.here);
+    let restricted = |t: &str| {
+        let t = t.to_lowercase();
+        conds.contains_key(&t) || here.contains_key(&t)
+    };
+    let groups = model
+        .tables
+        .iter()
+        .filter_map(|t| t.extra.get("calculationGroup"));
+    let mut items: Vec<String> = groups.map(|g| g.to_string().to_lowercase()).collect();
+    items.extend(asks.iter().cloned());
+    let mut dax: String = dq::reached_measures(model, named, &items).join("\n");
+    dax.push_str(&items.concat());
+    let dax = dax.to_lowercase();
+    let inactive = |r: &&bicraft_model::Relationship| !r.is_active && restricted(&r.to_table);
+    if dax.contains("userelationship") && model.relationships.iter().any(|r| inactive(&r)) {
+        return false;
+    }
+    let one = |r: &&bicraft_model::Relationship| !dq::many_side(model, r);
+    // whether a relationship of `m` gives the table `t` a blank row
+    let blank = |m: &SemanticModel, t: &str| -> Option<bool> {
+        let mut into = m
+            .relationships
+            .iter()
+            .filter(|r| r.to_table.same_name(t))
+            .filter(one);
+        into.try_fold(false, |had, r| Some(had || dq::gives_blank(s, m, r)?))
+    };
     model.tables.iter().all(|t| {
         let lower = t.name.to_lowercase();
         let several = seen.exact.several && restricted(&lower);

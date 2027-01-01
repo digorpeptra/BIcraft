@@ -1,6 +1,6 @@
 //! Fuzz smoke test: mutated format strings and texts (a model's `formatString`, the cells a
 //! culture reads) must give a text, a number or none, never a panic, a hang or an unbounded
-//! result. Mirrors the `format_strings` cargo-fuzz target (docs/dev/fuzzing.md).
+//! result. Mirrors the `format_strings` cargo-fuzz target (docs/dev/checks.md, "The smoke tests").
 
 #[path = "../../../testsupport/smoke.rs"]
 mod smoke;

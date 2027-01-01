@@ -93,6 +93,8 @@ pub enum Reply {
     Endless,
     /// Pong frames without end, never an answer.
     Pongs,
+    /// No answer: the statement runs until it is aborted.
+    Runs,
 }
 
 impl Reply {
@@ -165,6 +167,8 @@ pub struct Seen {
     /// `closeResultSet` and `disconnect` commands.
     pub closes: usize,
     pub disconnects: usize,
+    /// `abortQuery` messages.
+    pub aborts: usize,
     /// Pongs the client sent.
     pub pongs: usize,
 }
@@ -405,6 +409,7 @@ fn session<S: Read + Write>(s: &mut S, script: &Script, seen: &Mutex<Seen>) -> i
                         ),
                     ])),
                     Reply::Error(code, message) => error(&code, &message),
+                    Reply::Runs => continue,
                     Reply::Raw(bytes) => {
                         s.write_all(&bytes)?;
                         s.flush()?;
@@ -465,6 +470,10 @@ fn session<S: Read + Write>(s: &mut S, script: &Script, seen: &Mutex<Seen>) -> i
                     open.retain(|(x, _, _)| *x != h);
                 }
                 ok(Json::Null)
+            }
+            Some("abortQuery") => {
+                note(seen, |n| n.aborts += 1);
+                continue;
             }
             Some("disconnect") => {
                 note(seen, |n| n.disconnects += 1);

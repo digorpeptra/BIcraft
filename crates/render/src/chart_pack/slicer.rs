@@ -7,6 +7,7 @@
 
 use std::collections::HashSet;
 
+use bicraft_env::letters::searched;
 use serde_json::{Value, json};
 
 use super::table::{BAR, Scroll, heading, line_of, opts_of, scroll_bar, value_text, whole, zone};
@@ -79,9 +80,9 @@ fn items_of(input: &Value) -> Vec<Item> {
         if seen.insert(key.clone()) {
             let label = value_text(input, 0, r.first(), None);
             // (an icon may stand in the place of the name)
-            let mut find = crate::value_icons::bare(&label).to_lowercase();
+            let mut find = searched(&crate::value_icons::bare(&label));
             if find.is_empty() {
-                find = line_of(&super::cell_text(r.first()), 200).to_lowercase();
+                find = searched(&line_of(&super::cell_text(r.first()), 200));
             }
             out.push(Item {
                 row,
@@ -229,7 +230,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         );
         y += bh + 6.0;
     }
-    let q = query.to_lowercase();
+    let q = searched(&query);
     let items: Vec<&Item> = all
         .iter()
         .filter(|i| q.is_empty() || i.find.contains(&q))
@@ -417,7 +418,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     out
 }
 
-/// The slicer's own input: the selection the snapshot gives (`slicer`, docs/dev/view-snapshot.md).
+/// The slicer's own input: the selection the snapshot gives (`slicer`, docs/dev/interface.md, "Slicer fields").
 pub(crate) fn add_input(input: &mut Value, v: &Value) {
     let sl = get(v, "slicer");
     input["selected"] = get(sl, "selected").clone();
@@ -498,6 +499,7 @@ pub(crate) fn hits(cv: &mut Canvas, input: &Value, out: &Out, ds: &Dataset, ctx:
             index: at("item").unwrap_or(0),
             count,
             per_row,
+            level: None,
         });
         for s in crate::own_hits::shapes_of(p) {
             let hit = ctx.ix.hit(s, action.clone(), tip.clone());

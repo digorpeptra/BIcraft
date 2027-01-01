@@ -6,6 +6,9 @@ What you wait for when you use a report, from a small file to a hundred million 
 Linux, 4 processors (Intel Xeon at 2.3 GHz) and 16 GB of memory, with nothing else running. A recent laptop has more
 and faster processors. Windows and macOS were not measured.
 
+0.16.3 was measured beside 0.16.2 on 1 January 2027, on one machine, up to ten million rows: the times are the same, but for a click on a slicer at
+ten million rows, which takes a third longer.
+
 ## In short
 
 - **Up to a million rows, you do not wait**: a page, a click or a new formula shows in less than a tenth of a second.

@@ -702,7 +702,7 @@ const MARK_FIRST: u16 = 0x1000;
 // Tertiary weights.
 const T_WIDE: u8 = 1;
 const T_SUPERSCRIPT: u8 = 2;
-const T_OTHER_DIGIT: u8 = 3;
+pub(crate) const T_OTHER_DIGIT: u8 = 3;
 const T_EXPANSION: u8 = 4;
 const T_HALF_WIDTH: u8 = 0;
 const T_KATAKANA: u8 = 5;
@@ -770,7 +770,9 @@ fn expansion(letters: &str, tertiary: u8) -> Weights {
 }
 
 fn linguistic_key(s: &str, french_accents: bool, tailoring: Tailoring) -> SortKey {
-    let chars: Vec<char> = s.chars().collect();
+    // (room for all of them at once: a list that grows waits for the allocator, whom other threads ask too)
+    let mut chars: Vec<char> = Vec::with_capacity(s.len());
+    chars.extend(s.chars());
     let mut key = SortKey {
         primary: Vec::with_capacity(chars.len()),
         secondary: Vec::with_capacity(chars.len()),

@@ -165,6 +165,50 @@ fn a_csv_file_of_these_forms_is_read_as_its_text() {
     }
 }
 
+/// The rows of these forms are columns whose fields are places in the text, whatever the threads that read them.
+#[test]
+fn a_csv_of_these_forms_is_read_into_columns() {
+    let lines = |quoted: bool| -> String {
+        let one = |i: usize| match quoted && i % 9 == 4 {
+            true => format!("{i};\"é, {i}#(lf)\",x\"y\" {i}#(cr,lf)"),
+            false => format!("{i};é {i},x y {i}#(lf)"),
+        };
+        (0..900).map(one).collect()
+    };
+    for options in [
+        "[Delimiter = {\";\", \",\"}, Columns = 3]",
+        "[Delimiter = \"\", Columns = 3]",
+        "[Delimiter = {0, 5, 7}]",
+        "[CsvStyle = CsvStyle.QuoteAlways, Columns = 3]",
+        "[Delimiter = {\"x\", \"é\"}, QuoteStyle = QuoteStyle.None, Columns = 3]",
+    ] {
+        for quoted in [false, true] {
+            let text = lines(quoted).replace('"', "\"\"");
+            let rows = |by_rows: bool| {
+                let query = format!("Csv.Document(\"{text}\", {options})");
+                let opts = SourceOptions {
+                    by_rows,
+                    ..SourceOptions::default()
+                };
+                super::on_eval_thread(move || {
+                    let (main, shared) = super::parsed(&query, &opts)?;
+                    let mut interp = super::eval::Interp::new(&opts, shared);
+                    let Ok(super::value::Value::Table(t)) = interp.eval(&main, &None) else {
+                        panic!("not a table");
+                    };
+                    let columns = t.rows.held_cols().is_some();
+                    Ok((columns, format!("{:?}", t.rows.to_vec())))
+                })
+                .unwrap()
+            };
+            let (columns, read) = rows(false);
+            assert!(columns, "{options}");
+            let (_, wanted) = rows(true);
+            assert!(read == wanted, "{options} {quoted}");
+        }
+    }
+}
+
 #[test]
 fn a_comparer_of_the_query_decides_what_a_text_holds() {
     // a digit is as good as another

@@ -55,6 +55,11 @@ impl Faces {
     }
 }
 
+/// Whether text of `family` is drawn with the bold faces.
+fn is_bold(family: &FontFamily) -> bool {
+    *family == crate::fonts::semibold() || *family == crate::fonts::bold()
+}
+
 /// The faces found, for the app's own text.
 struct Provider(Arc<Fallback>);
 
@@ -71,12 +76,18 @@ fn insert(face: &FoundFace, family: &FontFamily) -> FontInsert {
 
 impl FontProvider for Provider {
     fn fonts_for_family(&self, family: &FontFamily) -> Vec<FontInsert> {
-        self.0.faces().iter().map(|f| insert(f, family)).collect()
+        self.0
+            .faces(is_bold(family))
+            .iter()
+            .map(|f| insert(f, family))
+            .collect()
     }
 
     /// Notes the character as wanted; its face comes with the next generation.
     fn font_for(&self, request: &FallbackRequest<'_>) -> Option<FontInsert> {
-        let face = self.0.face(request.cluster.chars().next()?)?;
+        let face = self
+            .0
+            .face(request.cluster.chars().next()?, is_bold(request.family))?;
         Some(insert(&face, request.family))
     }
 }
