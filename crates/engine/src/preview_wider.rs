@@ -9,6 +9,7 @@
 //! computed ([`super::untotalled`] marks the columns then), there is none.
 //! Role: evaluate visual measure
 
+use bicraft_model::NameCase;
 use std::collections::{HashMap, HashSet};
 
 use bicraft_report::{FieldRef, Visual};
@@ -318,11 +319,11 @@ impl Wider {
             let own = shown.and_then(|c| c.get(*i)?.get("format_string")?.as_str());
             let text = own.or_else(|| match &b.field {
                 FieldRef::Measure { table, measure } => super::model_table(ctx.model, table)
-                    .and_then(|t| t.measures.iter().find(|m| m.name.eq_ignore_ascii_case(measure)))
+                    .and_then(|t| t.measures.iter().find(|m| m.name.same_name(measure)))
                     .and_then(|m| m.format_string.as_deref()),
                 FieldRef::Column { table, column } | FieldRef::Aggregation { table, column, .. } => {
                     super::model_table(ctx.model, table)
-                        .and_then(|t| t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column)))
+                        .and_then(|t| t.columns.iter().find(|c| c.name.same_name(column)))
                         .and_then(|c| c.format_string.as_deref())
                 }
                 FieldRef::Other { .. } => None,
@@ -382,6 +383,7 @@ impl Wider {
                 filters,
                 extra: &extra,
                 conditions: false,
+                counted: 0,
             };
             ctx.st.as_columns = columns::AsColumns::wanted(false);
             grid(ctx, &pv, &q)?.rows

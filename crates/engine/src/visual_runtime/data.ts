@@ -124,6 +124,11 @@ export function objectValue<T>(dataView: any, object: string, property: string, 
     return typeof v === typeof fallback ? v : fallback;
 }
 
+/** The language of the model's texts, as BIcraft wrote it beside the visual with an edit (`own_language.rs`): Power BI tells a visual its reader's language only. "" when it did not. */
+export function modelLanguage(dataView: any): string {
+    return objectValue(dataView, "model", "language", "");
+}
+
 /** Switch `object.property`, undefined when it is not set. */
 export function flagOf(dataView: any, object: string, property: string): boolean | undefined {
     const on = objectValue(dataView, object, property, true);

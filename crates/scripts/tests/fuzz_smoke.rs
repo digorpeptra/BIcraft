@@ -1,6 +1,6 @@
 //! Fuzz smoke test: mutated answers of a Python or R process (the exchange file a script writes)
 //! must give rows or an error, never a panic or a hang. Mirrors the `script_exchange` cargo-fuzz
-//! target (docs/dev/fuzzing.md).
+//! target (docs/dev/checks.md, "The smoke tests").
 
 #[path = "../../../testsupport/smoke.rs"]
 mod smoke;

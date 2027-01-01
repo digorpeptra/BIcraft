@@ -13,11 +13,13 @@
 //! Custom visuals whose package is not in the report or declares no role, and the built-in types
 //! whose roles are not known, are not checked.
 
+use bicraft_model::NameCase;
 use std::collections::BTreeMap;
 
-use bicraft_model::SemanticModel;
+use bicraft_dax::types::{ScalarType, ValueType};
+use bicraft_model::{DataType, SemanticModel};
 use bicraft_report::{FieldBinding, FieldRef};
-use bicraft_visuals::{self as visuals, DataRole, RoleBound, RoleCondition, RoleKind, VisualType};
+use bicraft_visuals::{self as visuals, DataRole, RoleBound, RoleCondition, RoleKind, ValueKind, VisualType};
 use serde_json::Value;
 
 /// Most accepted combinations a message lists.
@@ -614,6 +616,93 @@ pub(crate) fn check_bindings<'a>(
     let mut out = check_roles(visual_type, fields);
     if let Some(m) = model {
         out.extend(check_related(m, visual_type, fields));
+        out.extend(check_types(m, visual_type, fields));
+    }
+    out
+}
+
+/// What `kind` is called in a message.
+fn values_of(kind: ValueKind) -> &'static str {
+    match kind {
+        ValueKind::Text => "texts",
+        ValueKind::Number => "numbers",
+        ValueKind::Date => "dates",
+        ValueKind::Boolean => "true or false",
+    }
+}
+
+fn kind_of_column(t: DataType) -> Option<ValueKind> {
+    Some(match t {
+        DataType::String => ValueKind::Text,
+        DataType::Int64 | DataType::Double | DataType::Decimal => ValueKind::Number,
+        DataType::DateTime => ValueKind::Date,
+        DataType::Boolean => ValueKind::Boolean,
+        DataType::Binary | DataType::Variant | DataType::Unknown => return None,
+    })
+}
+
+/// The kind of the values `f` gives; `None` when only its values tell.
+fn kind_of_values(m: &SemanticModel, f: &FieldRef) -> Option<ValueKind> {
+    let column = |t: &str, c: &str| kind_of_column(m.table(t)?.column(c)?.data_type);
+    match f {
+        FieldRef::Column { table, column: c } => column(table, c),
+        FieldRef::Aggregation {
+            table,
+            column: c,
+            function,
+        } => match function.as_str() {
+            "Min" | "Max" => column(table, c),
+            _ => Some(ValueKind::Number),
+        },
+        FieldRef::Measure { table, measure } => {
+            let x = m.table(table)?.measure(measure)?;
+            let context = bicraft_dax::Context {
+                model: Some(m),
+                table: Some(table),
+            };
+            match bicraft_dax::validate_as(&x.expression, &context, bicraft_dax::ExprKind::Measure)
+                .result_type?
+            {
+                ValueType::Scalar(s) => Some(match s {
+                    ScalarType::Integer | ScalarType::Decimal | ScalarType::Currency => ValueKind::Number,
+                    ScalarType::Boolean => ValueKind::Boolean,
+                    ScalarType::String => ValueKind::Text,
+                    ScalarType::DateTime => ValueKind::Date,
+                    ScalarType::Variant => return None,
+                }),
+                ValueType::Table | ValueType::Unknown => None,
+            }
+        }
+        FieldRef::Other { .. } => None,
+    }
+}
+
+/// The fields of a role that takes other values than theirs: a Gantt's start that is no date, the roles a
+/// custom visual declares `requiredTypes` for.
+fn check_types(m: &SemanticModel, visual_type: Typed<'_>, fields: &[FieldBinding]) -> Vec<RoleIssue> {
+    let mut out = Vec::new();
+    let Some(v) = visual_type.known() else {
+        return out;
+    };
+    for b in fields {
+        let role = v.data_roles.iter().find(|r| r.name.eq_ignore_ascii_case(&b.role));
+        let Some(role) = role.filter(|r| !r.types.is_empty()) else {
+            continue;
+        };
+        let Some(given) = kind_of_values(m, &b.field).filter(|k| !role.types.contains(k)) else {
+            continue;
+        };
+        let wanted: Vec<&str> = role.types.iter().map(|k| values_of(*k)).collect();
+        out.push(RoleIssue::warning(
+            Some(&role.name),
+            format!(
+                "role {} takes {}, and {} holds {}: the visual has nothing to draw from it",
+                role.name,
+                wanted.join(" or "),
+                binding_text(&b.field),
+                values_of(given)
+            ),
+        ));
     }
     out
 }
@@ -623,7 +712,7 @@ const MAX_PATH_STEPS: usize = 100_000;
 
 /// The roles whose fields must be "hierarchically related" (`areHierarchicallyRelated` in a
 /// condition): one table, or tables Desktop can walk along one chain of active relationships
-/// from the first field's table (`docs/formats/visual-roles-bb.md`, "Kinds and relationships").
+/// from the first field's table (`docs/formats/visual-roles-bb.md`, "Accepted combinations").
 /// Desktop 2.158 shows "fields that don't have a supported set of relationships" otherwise.
 fn check_related(model: &SemanticModel, visual_type: Typed<'_>, fields: &[FieldBinding]) -> Vec<RoleIssue> {
     let mut out = Vec::new();
@@ -713,12 +802,7 @@ fn binding_table(f: &FieldRef) -> Option<&str> {
 /// all be reached by one chain walking the edges backwards. `None`: the search ran out of steps.
 fn hierarchically_related(model: &SemanticModel, tables: &[usize]) -> Option<bool> {
     let n = model.tables.len();
-    let index = |name: &str| {
-        model
-            .tables
-            .iter()
-            .position(|t| t.name.eq_ignore_ascii_case(name))
-    };
+    let index = |name: &str| model.tables.iter().position(|t| t.name.same_name(name));
     let mut forward: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut backward: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut edge = |from: usize, to: usize| {
@@ -1248,6 +1332,62 @@ mod command_tests {
         bind(&mut s, "Category", "Sales[Amount]").unwrap();
         let out = bind(&mut s, "tooltips", "[Cost]").unwrap();
         assert_eq!(out["role"], "Tooltips");
+    }
+
+    /// A field put in a role that is full takes the place of the one there when asked to, in one undo step (G1345);
+    /// one the role does not take is refused all the same.
+    #[test]
+    fn a_field_takes_the_place_of_another_in_a_full_role() {
+        let mut s = session();
+        let mut made = |t: &str, fields: Value| {
+            let v = add(&mut s, t, fields).unwrap();
+            v["visual"].as_str().unwrap().to_string()
+        };
+        let card = made("card", json!([{"role": "Values", "field": "[Total]"}]));
+        let line = made(
+            "lineChart",
+            json!([{"role": "Category", "field": "Sales[Date]"}, {"role": "Series", "field": "Sales[Region]"},
+                   {"role": "Y", "field": "[Total]"}, {"role": "Tooltips", "field": "[Cost]"}]),
+        );
+        let run = |s: &mut Session, id: &str, v: &str, mut p: Value| {
+            p["page"] = json!("Page 1");
+            p["visual"] = json!(v);
+            s.execute(id, &p)
+        };
+        let fields = |s: &Session, v: &str| -> Vec<(String, String)> {
+            let v = s.report.as_ref().unwrap().pages[0]
+                .visuals
+                .iter()
+                .find(|x| x.name == v);
+            let of = |b: &bicraft_report::FieldBinding| (b.role.clone(), crate::refs::field_text(&b.field));
+            v.unwrap().fields.iter().map(of).collect()
+        };
+        let pair = |r: &str, f: &str| (r.to_string(), f.to_string());
+
+        let cost = json!({"role": "Values", "field": "[Cost]", "index": 1});
+        assert!(run(&mut s, "visual.bind", &card, cost.clone()).is_err());
+        let mut with = cost;
+        with["replace"] = json!(true);
+        let out = run(&mut s, "visual.bind", &card, with).unwrap();
+        assert_eq!(out["replaced"], "[Total]", "{out}");
+        assert_eq!(fields(&s, &card), [pair("Values", "[Cost]")]);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(fields(&s, &card), [pair("Values", "[Total]")]);
+
+        // full only because of the legend, and by a field that comes from another well
+        let moved = json!({"role": "Tooltips", "field": "[Cost]", "to_role": "Y", "replace": true});
+        let out = run(&mut s, "visual.move_field", &line, moved).unwrap();
+        assert_eq!(out["replaced"], "[Total]", "{out}");
+        let now = fields(&s, &line);
+        assert!(now.contains(&pair("Y", "[Cost]")) && now.len() == 3, "{now:?}");
+
+        // room left: nothing goes; a field of the wrong kind: refused, nothing changed
+        let more = json!({"role": "Tooltips", "field": "[Total]", "replace": true});
+        assert!(run(&mut s, "visual.bind", &line, more).unwrap()["replaced"].is_null());
+        let before = fields(&s, &line);
+        let wrong = json!({"role": "Category", "field": "[Total]", "replace": true});
+        assert!(run(&mut s, "visual.bind", &line, wrong).is_err());
+        assert_eq!(fields(&s, &line), before);
     }
 
     #[test]

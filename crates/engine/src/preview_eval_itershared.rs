@@ -1,5 +1,5 @@
 //! Row iterators shared by the filter contexts that differ by the codes of a few columns
-//! (`docs/dev/storage-engine.md`, "Iterators shared between contexts"; G643).
+//! (`docs/dev/engine.md`, "Expressions computed by blocks"; G643).
 //! Role: reuse table measure (fast-path)
 //!
 //! `SUMX(Mark, Mark[Mark of 20] * Mark[Weight])` for each subject of each pupil: the general
@@ -16,6 +16,7 @@
 //! The first contexts are evaluated one by one: only their number says that there are many. A source
 //! or a body that [`Engine::iterator_cells`] does not compute is noted, and left to them.
 
+use bicraft_model::NameCase;
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::sync::Arc;
@@ -59,7 +60,7 @@ const SHARE: usize = 8;
 
 /// An iterator in the contexts that differ by the codes of some columns: its text (with the values of
 /// the variables it names), the other filters by content, the columns.
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
     text: String,
     base: Vec<u64>,
@@ -67,6 +68,7 @@ struct Key {
 }
 
 /// What is known of one.
+#[derive(Clone)]
 enum Known {
     /// The contexts it was evaluated in.
     Met(usize),
@@ -129,6 +131,41 @@ pub(super) struct Iterated {
 }
 
 impl Iterated {
+    /// Those whose values are known, or are not to be shared, for the evaluations beside this one.
+    pub(super) fn sharing(&self) -> Iterated {
+        let told = self.known.iter().filter(|(_, k)| !matches!(k, Known::Met(_)));
+        Iterated {
+            known: told.map(|(k, v)| (k.clone(), v.clone())).collect(),
+            bytes: self.bytes,
+        }
+    }
+
+    /// How many [`Iterated::sharing`] gives.
+    pub(super) fn told(&self) -> usize {
+        self.known
+            .values()
+            .filter(|k| !matches!(k, Known::Met(_)))
+            .count()
+    }
+
+    /// Takes from `other` those that fit under `most` bytes in all, where nothing is known.
+    pub(super) fn take_from(&mut self, other: Iterated, most: usize) {
+        for (key, known) in other.known {
+            let bytes = match &known {
+                Known::Is(v) => v.of.len().saturating_mul(VALUE_BYTES),
+                Known::Met(_) => continue,
+                Known::No => 0,
+            };
+            let mine = self.known.get(&key);
+            let new = mine.is_none_or(|k| matches!(k, Known::Met(_)));
+            let room = mine.is_some() || self.known.len() < MAX_NOTED;
+            if new && room && self.bytes.saturating_add(bytes) <= most {
+                self.bytes = self.bytes.saturating_add(bytes);
+                self.known.insert(key, known);
+            }
+        }
+    }
+
     fn forget(&mut self) {
         self.known.clear();
         self.bytes = 0;
@@ -150,28 +187,12 @@ impl Iterated {
 
 impl Store {
     /// The most bytes the values of shared iterators take.
-    fn most_iterated(&self) -> usize {
+    pub(super) fn most_iterated(&self) -> usize {
         self.cap() / SHARE
     }
 }
 
 impl Engine<'_, '_> {
-    /// `f(src, body)` over the rows of a fact table in `s`, from its values for every context that differs
-    /// from `s` by the codes of the columns filtered to one value (`text`: what tells it from another
-    /// iterator, but for the variables). `None`: it is evaluated in `s`.
-    pub(super) fn iterate_shared(
-        &mut self,
-        f: &str,
-        (src, body): (&Expr, &Expr),
-        text: &str,
-        s: &Scope,
-    ) -> Result<Option<V>, Fail> {
-        let mut one = Combos::new(0);
-        one.push(&[]);
-        let v = self.shared_values(f, (src, body), text, s, (&[], &one))?;
-        Ok(v.and_then(|v| v.into_iter().next()))
-    }
-
     /// [`Engine::iterator_cells`] of the cells `combos` of one context among many (the subjects of a pupil):
     /// from the values of every cell of all of them, once there are enough.
     pub(super) fn iterator_cells_shared(
@@ -265,7 +286,6 @@ impl Engine<'_, '_> {
             Some(Known::Is(v)) => {
                 let v = Arc::clone(v);
                 self.tick(combos.len())?;
-                hit(0);
                 return Ok(Some(v.of_cells(&places, combos)));
             }
             Some(Known::No) => return Ok(None),
@@ -331,7 +351,7 @@ impl Engine<'_, '_> {
         loop {
             match e {
                 Expr::Name { name, .. } => {
-                    let variable = s.env.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
+                    let variable = s.env.iter().any(|(n, _)| n.same_name(name));
                     return self.table_id(name).filter(|_| !variable);
                 }
                 Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("FILTER") => {
@@ -385,7 +405,6 @@ impl Engine<'_, '_> {
         let Some(vals) = self.iterator_cells(f, (src, body), (s, s.fc), &groups, &combos)? else {
             return Ok(None);
         };
-        hit(1);
         let cards: Vec<usize> = luts.iter().map(|(_, l)| l.card.max(1)).collect();
         let mut of = HashMap::with_capacity_and_hasher(count, BuildHasherDefault::default());
         for (combo, v) in combos.iter().zip(vals) {
@@ -398,27 +417,4 @@ impl Engine<'_, '_> {
         }
         Ok(Some(Values { cards, of }))
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// (contexts that read a shared value, iterators computed for all of them), for the tests.
-    static HITS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
-}
-
-#[cfg(test)]
-fn hit(path: usize) {
-    HITS.with(|h| {
-        let (a, b) = h.get();
-        h.set(if path == 0 { (a + 1, b) } else { (a, b + 1) });
-    });
-}
-
-#[cfg(not(test))]
-fn hit(_path: usize) {}
-
-/// Contexts that read a shared value, and iterators computed for all of them, so far on this thread.
-#[cfg(test)]
-pub(in crate::preview::general) fn shared_hits() -> (usize, usize) {
-    HITS.with(|h| h.get())
 }

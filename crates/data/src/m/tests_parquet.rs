@@ -94,6 +94,67 @@ fn a_timestamp_far_out_of_range_is_an_error_in_its_cell() {
     assert_eq!(errors, [1]);
 }
 
+/// Times keep the seven digits of a second M has, whichever way the file holds them and however its rows are read; a
+/// model's column holds the first three.
+#[test]
+fn times_keep_their_digits_below_the_millisecond() {
+    // (enough rows for pages of codes and of values, before 1970 too)
+    let some = |f: &dyn Fn(i64) -> i64| (0..500).map(|i| (i % 7 != 3).then(|| f(i))).collect::<Vec<_>>();
+    let stamp = |utc, unit| Logical::Timestamp { utc, unit };
+    let micros = |i: i64| (i % 40 - 20) * 86_400_000_000 + 1_234_567;
+    let clock = |i: i64| i % 40 * 60_000_000 + 1_234_567;
+    let mut columns = Vec::new();
+    for (tag, how) in [("P", Encoding::Plain), ("D", Encoding::Dictionary)] {
+        let mut column = |name: &str, values, logical| {
+            let made = C::int64(&format!("{name}{tag}"), values).logical(logical);
+            columns.push(made.encoding(how));
+        };
+        column("Micro", some(&micros), stamp(false, Unit::Micros));
+        column(
+            "Nano",
+            some(&|i| micros(i) * 1000 + 899),
+            stamp(false, Unit::Nanos),
+        );
+        column("Zoned", some(&micros), stamp(true, Unit::Micros));
+        let time = |unit| Logical::Time { utc: false, unit };
+        column("Clock", some(&clock), time(Unit::Micros));
+        column("Fine", some(&|i| clock(i) * 1000 + 899), time(Unit::Nanos));
+    }
+    let file = columns.into_iter().fold(File::new(), File::column);
+    let (_dir, opts, p) = setup(&file.to_bytes());
+    let doc = format!("Parquet.Document(File.Contents(\"{p}\"))");
+    for (name, digits) in [
+        ("Micro", "2345670"),
+        ("Nano", "2345678"),
+        ("Zoned", "2345670"),
+        ("Clock", "2345670"),
+        ("Fine", "2345678"),
+    ] {
+        for tag in ["P", "D"] {
+            let seconds = "each if _ = null then null else let s = (try Time.Second(_) otherwise \
+                           Time.Second(DateTime.Time(DateTimeZone.RemoveZone(_)))) in \
+                           Text.From(Number.Round((s - 1) * 10000000))";
+            for rows in [doc.clone(), format!("Table.Buffer({doc})")] {
+                let m = format!(
+                    "Table.TransformColumns(Table.SelectColumns({rows}, {{\"{name}{tag}\"}}), \
+                     {{{{\"{name}{tag}\", {seconds}, type text}}}})"
+                );
+                let d = super::load_m_with(&m, &opts).unwrap();
+                let got = texts(&d, &format!("{name}{tag}"));
+                assert_eq!(got[0], digits, "{name}{tag}");
+                assert!(got.iter().all(|t| t == digits || t == "Null"), "{name}{tag}");
+            }
+        }
+    }
+    let d = super::load_m_with(&doc, &opts).unwrap();
+    for tag in ["P", "D"] {
+        let of = |name: &str| d.column(&format!("{name}{tag}")).unwrap().values.clone();
+        assert_eq!(of("Micro"), of("Nano"));
+        assert_eq!(of("Clock"), of("Fine"));
+        assert_eq!(of("Clock")[0], CellValue::DateTime(1_234.0 / 86_400_000.0));
+    }
+}
+
 fn texts(d: &crate::TableData, col: &str) -> Vec<String> {
     d.column(col)
         .unwrap()
@@ -508,4 +569,96 @@ fn nested_columns_are_records_and_lists_and_a_load_leaves_them_out() {
     // its first rows
     let first = super::load_m_with(&format!("Table.FirstN({doc}, 2)"), &opts).unwrap();
     assert_eq!((first.row_count(), first.left_out().len()), (2, 3));
+}
+
+/// A type step, columns of one name and a group without fields: whatever the file holds, the load gives what
+/// the evaluator does.
+#[test]
+fn a_step_to_a_columns_own_type_and_columns_left_out_are_the_evaluators() {
+    let same = |file: &[u8], step: &str| {
+        let (_dir, opts, p) = setup(file);
+        let query = step.replace("DOC", &format!("Parquet.Document(File.Contents(\"{p}\"))"));
+        for strict_errors in [false, true] {
+            let opts = SourceOptions {
+                strict_errors,
+                ..opts.clone()
+            };
+            let got = super::load_m_with(&query, &opts);
+            let want = super::load_m_with(&format!("Table.Buffer({query})"), &opts);
+            assert_eq!(got, want, "{query}");
+        }
+        super::load_m_with(&query, &opts)
+    };
+    let typed = |ty: &str| format!("Table.TransformColumnTypes(DOC, {{{{\"A\", {ty}}}}})");
+    let decimal = |scale: i32, unscaled: i128| {
+        let bytes = Some(unscaled.to_be_bytes().to_vec());
+        let column = C::fixed("A", 16, vec![bytes, None]).logical(Logical::Decimal { scale, precision: 38 });
+        File::new().column(column).to_bytes()
+    };
+    // more digits than a decimal holds: rounded as a double is, or refused
+    for (scale, unscaled) in [
+        (10, 123_456_789_012_345_678_901_234_567_891),
+        (0, 10i128.pow(30)),
+        (2, 12_345),
+    ] {
+        for ty in ["Decimal.Type", "type number", "Currency.Type"] {
+            // an amount over the currency's range fails both loads
+            let read = same(&decimal(scale, unscaled), &typed(ty));
+            assert!(read.is_ok() || ty == "Currency.Type", "{read:?}");
+        }
+    }
+    // more than the type the file gives the column
+    for (bits, ty) in [(8, "Int8.Type"), (16, "Int16.Type"), (32, "Int32.Type")] {
+        let column = C::int32("A", vec![Some(300), Some(70_000), Some(-5), None]);
+        let file = File::new().column(column.logical(Logical::Integer { bits, signed: true }));
+        same(&file.to_bytes(), &typed(ty)).unwrap();
+    }
+    let binary = || C::bytes("B", vec![Some(vec![1]), None]);
+    let file = File::new()
+        .column(C::int64("A", vec![Some(1), None]))
+        .column(binary())
+        .column(binary());
+    assert!(same(&file.to_bytes(), "DOC").is_err());
+    // a group without fields beside a list
+    use bicraft_parquet::nested::Nested as N;
+    use bicraft_parquet::write_nested::{Field, Kind, Pages, to_bytes};
+    let fields = [
+        Field::group("Empty", Vec::new()),
+        Field::list("Tags"),
+        Field::value("A", Kind::Int64),
+    ];
+    let row = N::Group(vec![("A".into(), N::Value(bicraft_parquet::Value::Int(7)))]);
+    let file = to_bytes(&fields, &[row.clone(), row], Pages::default());
+    let (_dir, opts, p) = setup(&file);
+    let first = format!("Table.SelectRows(Parquet.Document(File.Contents(\"{p}\")), each [A] = 7)");
+    let read = super::load_m_with(&first, &opts);
+    let message = read.unwrap_err().to_string();
+    assert!(message.contains("a group without fields"), "{message}");
+}
+
+/// Rule 3 of `LIST`'s backward compatibility (LogicalTypes.md of apache/parquet-format): the repeated group
+/// is the item when its one field repeats itself.
+#[test]
+fn a_lists_repeated_group_whose_field_repeats_is_the_item() {
+    use bicraft_parquet::nested::Nested as N;
+    use bicraft_parquet::write_nested::{Field, Kind, Occurs, Pages, to_bytes};
+    let repeated = |name: &str, kind: Kind| Field {
+        name: name.into(),
+        occurs: Occurs::Repeated,
+        kind,
+        id: None,
+    };
+    let inner = repeated("list", Kind::Group(vec![repeated("x", Kind::Int64)]));
+    let fields = [Field::group("L", vec![inner])];
+    let group = |name: &str, items: Vec<N>| N::Group(vec![(name.into(), N::List(items))]);
+    let int = |i: i64| N::Value(bicraft_parquet::Value::Int(i));
+    let items = vec![group("x", vec![int(1), int(2)]), group("x", vec![int(3)])];
+    let row = N::Group(vec![("L".into(), group("list", items))]);
+    let (_dir, opts, p) = setup(&to_bytes(&fields, &[row], Pages::default()));
+    let query = format!(
+        "let L = Parquet.Document(File.Contents(\"{p}\")){{0}}[L] \
+         in #table({{\"A\"}}, List.Transform(L, each {{Text.Combine(List.Transform([x], Number.ToText), \"+\")}}))"
+    );
+    let t = super::load_m_with(&query, &opts).unwrap();
+    assert_eq!(texts(&t, "A"), ["1+2", "3"]);
 }

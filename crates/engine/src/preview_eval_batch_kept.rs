@@ -1,4 +1,4 @@
-//! What the store is asked instead of rows, in the plan by blocks (`docs/dev/batch-evaluation.md`, "Pages and lists"): a
+//! What the store is asked instead of rows, in the plan by blocks (`docs/dev/engine.md`, "First rows and pages"): a
 //! condition on one column of a table as a filter by its codes; whether a member has a row as the keys the facts
 //! hold; the sums of a frame in one scan.
 //!
@@ -12,6 +12,7 @@ use super::super::func::comparison;
 use super::pages::named;
 use super::*;
 use crate::preview::general::limits::{self, Limits};
+use crate::preview::general::pred::codes_compared;
 use crate::preview::seam;
 
 /// Values looked at in one task.
@@ -32,6 +33,27 @@ const CARD_PERIODS: Seam = Seam::new("batch::kept::CARD_PERIODS", 2);
 
 /// Rows for each of these groups, at least.
 const FEWER_THAN_ROWS: Seam = seam("batch::kept::FEWER_THAN_ROWS", 16, 1);
+
+#[cfg(test)]
+thread_local! {
+    /// Conditions on dates or decimal numbers compared where these are stored.
+    pub(in super::super) static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The order `op` between a value of the rows `own` and what it is compared with, that value on the left. `None`: neither side is one.
+fn beside<'x>(op: &'static str, sides: &'x [X; 2], own: Rows) -> Option<(&'static str, &'x X)> {
+    match sides {
+        [X::Row(r, _), other] if *r == own => Some((op, other)),
+        [other, X::Row(r, _)] if *r == own => match op {
+            "<" => Some((">", other)),
+            "<=" => Some((">=", other)),
+            ">" => Some(("<", other)),
+            ">=" => Some(("<=", other)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
 
 impl Run<'_, '_, '_> {
     /// `f` under the first of `tests`, conditions on the rows `own` of the table `src`, that read one of its columns
@@ -83,6 +105,13 @@ impl Run<'_, '_, '_> {
         if let Some(limits) = self.limits_told((home, own), c, x, f)? {
             return Ok(Some(limits));
         }
+        if let Some(kept) = self.values_compared(own, c, x, f)? {
+            return Ok(Some(Filter {
+                table: home,
+                cols: Arc::new(vec![c]),
+                kind: FKind::Codes(Arc::new(kept)),
+            }));
+        }
         // (what reads a part of the column is judged for its values, and the rows are looked up)
         let kind = match self.kept_by_a_part((home, own), c, x, f)? {
             Some(rows) => FKind::Rows(Arc::new(rows)),
@@ -129,17 +158,8 @@ impl Run<'_, '_, '_> {
             let X::Cmp(op, _, sides) = x else {
                 return Ok(None);
             };
-            // (the column on the left, or on the right of what is then the other way round)
-            let (op, other) = match sides.as_ref() {
-                [X::Row(r, _), other] if *r == own => (*op, other),
-                [other, X::Row(r, _)] if *r == own => match *op {
-                    "<" => (">", other),
-                    "<=" => (">=", other),
-                    ">" => ("<", other),
-                    ">=" => ("<=", other),
-                    _ => return Ok(None),
-                },
-                _ => return Ok(None),
+            let Some((op, other)) = beside(op, sides, own) else {
+                return Ok(None);
             };
             let needs = self.needs(|r, n| r.needs_x(other, &HashSet::new(), n));
             let of_rows = needs.rows.iter().any(|(r, _)| *r == own) || needs.whole.contains(&own);
@@ -160,6 +180,60 @@ impl Run<'_, '_, '_> {
             cols: Arc::new(vec![c]),
             kind: FKind::Limits(Arc::new(l)),
         }))
+    }
+
+    /// Whether each value of the column `c`, one of many dates or decimal numbers, is as `x` asks, where that compares it with values that
+    /// are the same for every row of `f`: by code, read where they are stored. `None`: it is told otherwise.
+    pub(super) fn values_compared(
+        &mut self,
+        own: Rows,
+        c: ColId,
+        x: &X,
+        f: &Rc<Frame>,
+    ) -> Out<Option<Vec<bool>>> {
+        let mut parts = vec![x];
+        let mut tests: Vec<(&str, V)> = Vec::new();
+        while let Some(x) = parts.pop() {
+            if let X::Both(true, xs) = x {
+                parts.extend(xs.iter());
+                continue;
+            }
+            let X::Cmp(op, _, sides) = x else {
+                return Ok(None);
+            };
+            let Some((op, other)) = beside(op, sides, own) else {
+                return Ok(None);
+            };
+            let needs = self.needs(|r, n| r.needs_x(other, &HashSet::new(), n));
+            let of_rows = needs.rows.iter().any(|(r, _)| *r == own) || needs.whole.contains(&own);
+            if of_rows || !matches!(op, "<" | "<=" | ">" | ">=") || !self.many_reals(c)? {
+                return Ok(None);
+            }
+            let value = self.scalar(other, f)?;
+            if value.fails() || !(f.n == 1 || matches!(value.data, Data::Const(_))) {
+                return Ok(None);
+            }
+            tests.push((op, value.get(0).into_owned()));
+        }
+        self.reals_compared(c, &tests)
+    }
+
+    /// Whether `c` has so many dates, or decimal numbers, that they are compared where they are stored.
+    fn many_reals(&mut self, c: ColId) -> Out<bool> {
+        let d = self.eng.col_values(c)?;
+        let (_, amounts, wholes) = d.kinds();
+        let dates = self.eng.col_type(c) == Some(bicraft_model::DataType::DateTime);
+        Ok(!amounts && !wholes && d.values.len() >= limits::from() && (d.only_numbers() || dates))
+    }
+
+    /// The values of `c` that pass `tests`, by code.
+    fn reals_compared(&mut self, c: ColId, tests: &[(&str, V)]) -> Out<Option<Vec<bool>>> {
+        let d = self.eng.col_values(c)?;
+        self.step(d.values.len(), d.values.len())?;
+        let made = codes_compared(&d, tests, self.known.lang);
+        #[cfg(test)]
+        COMPARED.with(|n| n.set(n.get().saturating_add(usize::from(made.is_some()))));
+        Ok(made)
     }
 
     /// Whether `c` has so many numbers that a limit on them is told by its ends, not by each: they are then held one a row
@@ -243,6 +317,21 @@ impl Run<'_, '_, '_> {
                 table: self.eng.col_table(c)?,
                 cols: Arc::new(vec![c]),
                 kind: FKind::Limits(Arc::new(limits)),
+            }));
+        }
+        if matches!(op, "<" | "<=" | ">" | ">=")
+            && self.many_reals(c)?
+            && let Some(mut kept) = self.reals_compared(c, &[(op, value.get(0).into_owned())])?
+        {
+            if !self.holds_blank(c)?
+                && let Some(blank) = kept.first_mut()
+            {
+                *blank = false;
+            }
+            return Ok(Some(Filter {
+                table: self.eng.col_table(c)?,
+                cols: Arc::new(vec![c]),
+                kind: FKind::Codes(Arc::new(kept)),
             }));
         }
         let d = self.dict(c)?;
@@ -649,7 +738,7 @@ impl Run<'_, '_, '_> {
             // (a value that follows from its code is not looked up: its own scan is the fastest there is)
             looked = looked.saturating_add(match d.codes.affine() {
                 Some(_) => SHARED.get().saturating_add(1),
-                None => d.codes.col_packed().map_or(0, |p| p.lut().len()),
+                None => d.codes.col_packed().map_or(0, |p| p.places()),
             });
         }
         if looked > SHARED.get() {

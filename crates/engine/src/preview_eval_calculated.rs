@@ -178,8 +178,6 @@ impl Engine<'_, '_> {
             fc: &fc,
             rc: &[],
             env: &env,
-            depth: 0,
-            mdepth: 0,
         };
         let column = |e: Option<&Expr>| -> Result<Vec<V>, Fail> {
             let named = match e {

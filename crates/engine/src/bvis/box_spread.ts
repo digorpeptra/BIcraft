@@ -5,8 +5,8 @@
 // The same as crates/render/src/bvis_spread.rs.
 "use strict";
 
-import { Domain, Prim, TextOpts, dressed, est, inside, line, r2, shownOr, text, unitText } from "./spec";
-import { Data, Out, PAD, Title, axisDomain, axisOf, col, density, fit, labelWidth, langIn, linesOf, namesOf, optChoice, optColor, optFlag, path, plotBack, poly, roomFor, rowExtra, scale, textAt, titleBelow, titleBeside, titleOf, titleWithin, valueText, xAxis, xGrid } from "./common";
+import { FormatUnit, Domain, Prim, TextOpts, dressed, est, inside, line, r2, shownOr, text } from "./spec";
+import { unitOfRoles, Data, Out, PAD, Title, axisDomain, axisOf, col, density, fit, labelWidth, langIn, linesOf, namesOf, optChoice, optColor, optFlag, path, plotBack, poly, roomFor, rowExtra, scale, textAt, titleBelow, titleBeside, titleOf, titleWithin, valueText, xAxis, xGrid } from "./common";
 import { inked } from "./runtime/contrast";
 import { cut } from "./runtime/cuts";
 import { SCALE } from "./runtime/room";
@@ -58,6 +58,7 @@ interface Frame {
     boxes: Box[];
     names: string[];
     lang: string;
+    unit: FormatUnit;
     /** The names', the figures' and the scale's texts. */
     tx: TextOpts;
     tl: TextOpts;
@@ -78,6 +79,7 @@ function frameOf(d: Data, o: any, k: Look, boxes: Box[], w: number, h: number): 
         boxes,
         names: boxes.map((b) => clipTo(b.g.name, 40)),
         lang: langIn(d),
+        unit: unitOfRoles(d, ["value"], langIn(d)),
         showX: col(d, "category", 0) !== null && shownOr(tx, true),
         tx,
         tl: textAt(o, "labels", k.value, k.label),
@@ -107,7 +109,7 @@ function domainOf(f: Frame, grid: boolean): Domain {
 }
 
 function figure(f: Frame, v: number, most: number): string {
-    return unitText(f.tl, v, most, f.lang, valueText(f.d, ["value"], v, f.lang));
+    return f.unit.label(f.tl, v, most, valueText(f.d, ["value"], v, f.lang));
 }
 
 /** The height of the key over the rows (0: none). */
@@ -323,7 +325,7 @@ export function ranges(d: Data, o: any, k: Look, boxes: Box[], fill: string, w: 
     }
     rowNames(f, prims, view, from, from - PAD - side.h, mid);
     if (numbers) {
-        xAxis(prims, k, ln.axis, dom, left, right, bottom, w, f.ty, f.lang);
+        xAxis(prims, k, ln.axis, dom, left, right, bottom, w, f.ty, f.unit);
     }
     titleBelow(prims, k, foot, left, right, h - PAD);
     titleBeside(prims, k, side, top, bottom);
@@ -428,7 +430,7 @@ export function values(d: Data, o: any, k: Look, boxes: Box[], fill: string, str
         }
         unit(out, shown[g], first, prims.length);
     }
-    xAxis(prims, k, ln.axis, dom, left, right, bottom, w, f.ty, f.lang);
+    xAxis(prims, k, ln.axis, dom, left, right, bottom, w, f.ty, f.unit);
     rowNames(f, prims, view, left, left - PAD - side.h, (g) => top + step * (g + 0.5));
     titleBelow(prims, k, foot, left, right, h - PAD);
     titleBeside(prims, k, side, top, bottom);

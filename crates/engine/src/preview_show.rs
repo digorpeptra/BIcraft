@@ -243,6 +243,7 @@ pub(super) fn totals_at(
         filters,
         extra: &[],
         conditions: false,
+        counted: 0,
     };
     let grid = grid(ctx, &pv, &q)?;
     let at: Vec<usize> = (0..width)

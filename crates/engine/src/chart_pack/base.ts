@@ -10,14 +10,15 @@ import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import VisualUpdateOptions = powerbi.extensibility.visual.VisualUpdateOptions;
 import { Hit, Out, Prim, paneText, said, textOpts, turn, turnedInput } from "./kit";
-import { contrastOf, contrastPrim } from "./runtime/contrast";
+import { Contrast, contrastOf, contrastPrim } from "./runtime/contrast";
 import { MAX_ROWS, unreadOf } from "./runtime/cuts";
 import { boundRoles, flagOf, mayNotAdd, objectValue, rowFormat } from "./runtime/data";
 import { turnRoot } from "./runtime/direction";
 import { formatValue } from "./runtime/format";
 import { Interactions, Target } from "./runtime/interactions";
-import { landingText, showLanding, showMessage } from "./runtime/landing";
+import { landingText, noDataText, showLanding, showMessage } from "./runtime/landing";
 import { Framed, autoTitle } from "./runtime/frame";
+import { Near, Reading } from "./runtime/near";
 import { LegendScroll } from "./runtime/legend";
 import { HostTheme, decorate, freshData, hostTheme, iconElement, lookSvg, motionAllowed, runOf, runShape, svgOf } from "./runtime/paint";
 import { Shape, Sheet } from "./runtime/sheet";
@@ -30,7 +31,7 @@ import { TooltipItem, tooltipText } from "./runtime/tooltips";
 import { Unchanged } from "./runtime/unchanged";
 
 /** Most elements drawn. */
-const MAX_PRIMS = 20000;
+const MAX_PRIMS = 40000;
 
 /** A role's column of the categorical data view. */
 export interface RoleColumn {
@@ -93,6 +94,13 @@ export function cellOf(v: any): any {
         return v;
     }
     return null;
+}
+
+/** The category columns of a role of several fields, in the data view's order, `max` at most. */
+export function categoriesOf(dataView: any, role: string, max: number): RoleColumn[] {
+    const cat = dataView && dataView.categorical ? dataView.categorical : null;
+    const cats: any[] = cat && Array.isArray(cat.categories) ? cat.categories : [];
+    return cats.filter((c) => hasRole(c, role)).slice(0, max).map(columnOf);
 }
 
 /** The rows of the columns (one cell per column, null for a missing one). */
@@ -321,6 +329,12 @@ export abstract class PackVisual {
     protected measureRole(): string | null {
         return null;
     }
+    /** What a value of a line says at its category (`Out.near`). */
+    protected reading(hit: Hit): Reading {
+        const pt = this.point(hit);
+        return { row: hit.row, id: pt ? pt.id : undefined, head: "", lines: pt ? pt.tip : [] };
+    }
+
     /** After drawing: the hits that are no data points get their own handling. */
     protected wired(svg: Element, out: Out, drawn: (Element | null)[]): void {
         // nothing by default
@@ -453,12 +467,21 @@ export abstract class PackVisual {
     protected pane(cards: Card[], tail?: Card[]): any {
         const k = this.look();
         const all = withText(cards, this.locale, this.textShown(this.text(), k)).concat(tail || []);
-        return model(withLook(all, this.locale, k, this.paletteOption(), objectValue(this.dataView, "style", "direction", "")));
+        return model(withLook(all, this.locale, k, this.paletteOption(), objectValue(this.dataView, "style", "direction", ""), this.frame.lost));
     }
 
     /** Called with each update before drawing. */
     protected changed(): void {
         // nothing by default
+    }
+
+    private nearOf(out: Out, contrast: Contrast | null, ink: string, through: { [row: number]: boolean }): Near | undefined {
+        if (!out.near) {
+            return undefined;
+        }
+        const { area, points } = out.near;
+        const at = points.map((q) => ({ x: area[0] + q.x, y: area[1] + q.y, color: contrast ? contrast.foreground : q.color }));
+        return { size: [this.w, this.h], plots: [{ area, points: at }], read: (_, i) => this.reading(points[i].hit), guide: contrast ? contrast.foreground : ink, through };
     }
 
     protected draw(): void {
@@ -477,7 +500,7 @@ export abstract class PackVisual {
             this.sheet.none();
         }
         if (bound.length === 0) {
-            showLanding(this.root, this.title(), landingText(this.locale, this.required().map((r) => word(this.locale, r.label))));
+            showLanding(this.root, this.title(), noDataText(this.locale, this.required().map((r) => word(this.locale, r.label))));
             return;
         }
         if (missing.length > 0) {
@@ -506,6 +529,7 @@ export abstract class PackVisual {
         input.unread = unreadOf(this.dataView);
         input.notAdding = notAdding(this.dataView);
         const out = this.turn(input, said(input, this.w, this.h, this.maxRows(), (i, w, h) => this.layout(i, w, h)));
+        this.frame.told(out.zones);
         const shape = svgOf(this.w, this.h, this.sheet.name);
         lookSvg(shape, motionAllowed(lookFlat(input.options, input.theme).motion, contrast !== null), this.fresh, out.prims.length, rtl);
         this.fresh = false;
@@ -551,6 +575,7 @@ export abstract class PackVisual {
         const targets: Target[] = [];
         const ids: any[] = [];
         const tips: TooltipItem[][] = [];
+        const through: { [row: number]: boolean } = {};
         for (const hit of out.hits) {
             const el = hit.prim < shapes.length ? shapes[hit.prim] : null;
             const pt = el ? this.point(hit) : null;
@@ -563,6 +588,7 @@ export abstract class PackVisual {
                         targets.push({ row, el: part, fade: hit.fade === true, hit: hit.ring === true && !contrast });
                     }
                 }
+                through[row] = hit.series !== undefined && !Array.isArray(hit.tip);
                 ids.push(pt.id);
                 tips.push(pt.tip);
             }
@@ -576,6 +602,7 @@ export abstract class PackVisual {
             label: (t: number) => tooltipText(t >= 0 && t < tips.length ? tips[t] : []),
             contrast,
             rtl,
+            near: this.nearOf(out, contrast, lookFlat(input.options, input.theme).text, through),
         };
         this.interactions.wire(wiring, () => this.sheet.show(shape));
         const svg: Element = shape.el;
@@ -608,6 +635,13 @@ export function element(p: Prim): Shape | null {
                 // high contrast draws an area as an outline
                 attrs.stroke = p.stroke;
                 attrs["stroke-width"] = 1;
+            }
+            if (p.hole > 0) {
+                // (a ring that is one part: no edge from its outline to its hole's)
+                const ring = (l: number[][]) => "M" + l.map((q) => q[0] + "," + q[1]).join("L") + "Z";
+                attrs.d = ring(p.points.slice(0, p.hole)) + ring(p.points.slice(p.hole));
+                delete attrs.points;
+                return el("path", attrs);
             }
             return el("polygon", attrs);
         }

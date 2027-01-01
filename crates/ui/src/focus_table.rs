@@ -1,8 +1,10 @@
-//! The table beside a visual shown as a table (`crate::focus`, docs/dev/desktop.md "Focus mode, Show
-//! as a table, Sort and Spotlight"): its column headers and rows as accessible widgets laid over
+//! The table beside a visual shown as a table (`crate::focus`, docs/dev/interface.md "The visual header, focus mode
+//! and drill"): its column headers and rows as accessible widgets laid over
 //! the drawing. A click on a header sorts the visual by that column, a second one turns the
 //! direction, Shift+click adds the column to the sort; a click on a row selects its data point
-//! as a click on the visual does, Ctrl+click adds it. From the keyboard, Tab goes through the
+//! as a click on the visual does, Ctrl+click adds it, a right click opens the menu of that point. A
+//! legend may be laid out in columns, one a series (`crate::focus`): a click on a value then selects the
+//! point of its row and its series. From the keyboard, Tab goes through the
 //! headers (Enter sorts, Shift+Enter adds) to the rows, one Tab stop: the arrows, Page Up / Page
 //! Down, Home and End go through every row of the result (the table scrolls to it,
 //! `crate::visual_scroll::reveal`), Enter or Space selects it, Ctrl+Space adds it. What a sort or
@@ -198,9 +200,7 @@ pub fn controls(app: &mut App, ui: &Ui, page: Rect, zoom: f32) -> bool {
         return false;
     }
     let l = app.lang;
-    let name = crate::visual_focus::order(app)
-        .and_then(|(_, stops)| stops.into_iter().find(|s| s.name == f.visual))
-        .map_or_else(|| f.visual.clone(), |s| s.label);
+    let name = crate::visual_focus::label_of(app, &f.visual).unwrap_or_else(|| f.visual.clone());
     let screen = |r: Rect| crate::canvas::to_screen(page, zoom, r);
     let span = heads
         .iter()
@@ -241,6 +241,7 @@ fn header_cells(
     let columns = focus::visual_of(app, &f.visual)
         .map(focus::column_fields)
         .unwrap_or_default();
+    let from = focus::table_from(app);
     let sorts = focus::visual_of(app, &f.visual)
         .map(focus::current_sorts)
         .unwrap_or_default();
@@ -248,7 +249,9 @@ fn header_cells(
     let mut on = false;
     let mut pick: Option<((String, bool), bool)> = None;
     for h in heads {
-        let field = columns.get(h.col).cloned().flatten();
+        let source = from.get(h.col);
+        let column = source.map_or(h.col, |f| f.column);
+        let field = columns.get(column).cloned().flatten();
         let enabled = field.is_some() && allowed.is_ok();
         let r = screen(h.rect);
         let id = head_id(h.col);
@@ -285,6 +288,13 @@ fn header_cells(
                     "Le visuel ne peut pas être trié par cette colonne",
                 )
                 .to_string(),
+            // a series' column: the visual sorts by the whole of its measure
+            (_, Some((measure, _))) if source.is_some_and(|f| f.series.is_some()) => crate::tr!(
+                l,
+                "Click to sort by {measure}, all series together; Shift+click to add it to the sort",
+                "Cliquez pour trier par {measure}, toutes séries confondues ; Maj+clic pour l'ajouter au tri",
+                measure
+            ),
             _ => l
                 .t(
                     "Click to sort by this column; Shift+click to add it to the sort",
@@ -327,6 +337,72 @@ fn header_cells(
     on
 }
 
+/// `action`, a click on a cell of the table, as one on the visual: its column is the visual's, and a value
+/// under a series is the point of that series.
+fn on_visual(mut action: Value, from: &[focus::Origin]) -> Value {
+    let at = action
+        .get("measure")
+        .and_then(Value::as_u64)
+        .and_then(|m| usize::try_from(m).ok());
+    let Some((f, o)) = at.and_then(|m| from.get(m)).zip(action.as_object_mut()) else {
+        return action;
+    };
+    o.insert("measure".into(), Value::from(f.column));
+    if let Some((c, v)) = &f.series
+        && let Some(point) = o.get_mut("point").and_then(Value::as_array_mut)
+    {
+        point.push(serde_json::json!({"c": c, "v": v}));
+    }
+    action
+}
+
+/// The menu of row `row` is about to open at `pos` (`None`: from the keyboard): it is that of the visual at
+/// the data point of the row, of the cell under the pointer when there is one.
+fn point_of_menu(
+    app: &mut App,
+    f: &focus::Focus,
+    row: &Row,
+    pos: Option<egui::Pos2>,
+    from: &[focus::Origin],
+) {
+    let under = pos
+        .and_then(|p| app.page_at(p))
+        .and_then(|(img, p)| img.hit_at(p.x, p.y).cloned())
+        .filter(|h| h.visual == TABLE_VISUAL && h.cell.as_ref().is_some_and(|c| c.row == Some(row.at)));
+    let action = under
+        .as_ref()
+        .and_then(|h| h.action_for(false))
+        .or_else(|| row.action.clone())
+        .map(|a| on_visual(a, from));
+    app.cmd.visual = Some(crate::ribbon::VisualSel {
+        page: f.page.clone(),
+        visual: f.visual.clone(),
+    });
+    app.cmd.more.clear();
+    let of = |k: &str| action.as_ref().and_then(|a| a.get(k)).cloned();
+    app.cmd.point = of("point").filter(|p| p.as_array().is_some_and(|p| !p.is_empty()));
+    app.cmd.points = None;
+    app.cmd.measure = of("measure").filter(|_| app.cmd.point.is_some());
+    // the drill entries and Copy value read what is under the pointer
+    let hit = under.or_else(|| {
+        let (_, Ok(img)) = app.shown.as_ref()? else {
+            return None;
+        };
+        let mine = |h: &&bicraft_render::hits::Hit| {
+            h.visual == TABLE_VISUAL && h.cell.as_ref().is_some_and(|c| c.row == Some(row.at))
+        };
+        img.hits.iter().find(mine).cloned()
+    });
+    let hit = hit.map(|mut h| {
+        h.visual = f.visual.clone();
+        if let (HitAction::Send { action: a, .. }, Some(new)) = (&mut h.action, action) {
+            *a = std::sync::Arc::new(new);
+        }
+        h
+    });
+    crate::drill::remember_menu_hit(app, hit);
+}
+
 /// The rows: each a data point of the visual, one Tab stop for all.
 fn body_rows(
     app: &mut App,
@@ -339,6 +415,7 @@ fn body_rows(
     let ctx = ui.ctx().clone();
     let now = at(&ctx);
     let chosen = selected(app, &f.visual);
+    let from = focus::table_from(app);
     let listening = ctx.accesskit_node_builder(grid.unique_id(), |_| ()).is_some();
     // the Tab stop: the row the keyboard was on, else the first one drawn
     let stop = now
@@ -405,7 +482,8 @@ fn body_rows(
             let under = resp
                 .interact_pointer_pos()
                 .and_then(|p| app.page_at(p))
-                .and_then(|(img, p)| img.hit_at(p.x, p.y).and_then(|h| h.action_for(ctrl)));
+                .and_then(|(img, p)| img.hit_at(p.x, p.y).and_then(|h| h.action_for(ctrl)))
+                .map(|a| on_visual(a, &from));
             let own = || {
                 let mut a = row.action.clone()?;
                 a["ctrl"] = Value::Bool(ctrl);
@@ -415,6 +493,19 @@ fn body_rows(
                 send = Some((row.at, a));
             }
         }
+        let by_key = crate::keyboard::menu_key(&resp).is_some();
+        if resp.secondary_clicked() || by_key {
+            let pos = resp.interact_pointer_pos().filter(|_| !by_key);
+            set_at(
+                &ctx,
+                Some(At {
+                    row: row.at,
+                    pending: false,
+                }),
+            );
+            point_of_menu(app, f, row, pos, &from);
+        }
+        crate::keyboard::context_menu(&resp, |ui| crate::menus::data_menu(app, ui));
     }
     if let Some((row, a)) = send {
         set_at(&ctx, Some(At { row, pending: false }));

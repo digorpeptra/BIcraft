@@ -12,6 +12,7 @@
 //! is not recognised, or values that could be days as well as months, leave the column as it is.
 
 use bicraft_locale::Locale;
+use bicraft_model::NameCase;
 use bicraft_model::{DataType, SemanticModel, Table};
 use bicraft_report::FieldRef;
 use serde_json::{Value, json};
@@ -163,7 +164,7 @@ fn number_column(
     let numbers: Vec<&str> = t
         .columns
         .iter()
-        .filter(|c| !c.is_row_number() && !c.name.eq_ignore_ascii_case(column))
+        .filter(|c| !c.is_row_number() && !c.name.same_name(column))
         .filter(|c| {
             matches!(
                 c.data_type,
@@ -234,7 +235,7 @@ fn number_column(
 /// A column name of `t` not taken: `Day order`, `Day order 2`…
 fn free_name(m: &SemanticModel, t: &Table, base: &str) -> String {
     let taken = |n: &str| {
-        t.columns.iter().any(|c| c.name.eq_ignore_ascii_case(n))
+        t.columns.iter().any(|c| c.name.same_name(n))
             || m.tables
                 .iter()
                 .any(|t| t.measures.iter().any(|x| x.name.eq_ignore_ascii_case(n)))
@@ -286,7 +287,7 @@ pub(crate) fn ensure(s: &mut Session, f: &FieldRef, first: Option<i64>) -> Resul
         return Ok(None);
     };
     let Some(t) = m.table(table) else { return Ok(None) };
-    let Some(c) = t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column)) else {
+    let Some(c) = t.columns.iter().find(|c| c.name.same_name(column)) else {
         return Ok(None);
     };
     if c.data_type != DataType::String || c.sort_by_column.is_some() {

@@ -21,6 +21,7 @@
 //! so DTDs and entities are never expanded.
 
 use crate::cdm_manifest::MAX_FILES;
+use bicraft_model::NameCase;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -389,7 +390,7 @@ fn free_name(m: &SemanticModel, base: &str) -> String {
         base.trim()
     };
     let taken = |n: &str| {
-        m.tables.iter().any(|t| t.name.eq_ignore_ascii_case(n))
+        m.tables.iter().any(|t| t.name.same_name(n))
             || m.expressions.iter().any(|e| e.name.eq_ignore_ascii_case(n))
     };
     if !taken(base) {

@@ -34,7 +34,7 @@ desktop app and the web app show the same picture. The analysis lives in the eng
 
 ## Snapshot fields
 
-Every `keyDriversVisual` in the snapshot carries `key_influencers` ([view-snapshot.md](view-snapshot.md)):
+Every `keyDriversVisual` in the snapshot carries `key_influencers` ([interface.md](interface.md#custom-visuals-and-bicrafts-visuals)):
 
 ```json
 "key_influencers": {
@@ -75,7 +75,7 @@ How the options are read (the public theme schema `reportThemeSchema-2.157.json`
 
 ## The estimate's method (`bicraft-1`)
 
-The data comes from the preview evaluator ([view-snapshot.md](view-snapshot.md), "Data"). Each
+The data comes from the preview evaluator ([interface.md](interface.md#the-rows-of-a-visual), "Data"). Each
 analysis step is a synthetic grouped query of the visual's fields. The report, page and visual
 filters, slicers and the reader's cross-filters apply, and relationships are followed, as for
 any visual.
@@ -160,7 +160,8 @@ query has more than 20 000 cells, the last field is dropped and the query is ret
 - Counts (`allowKeyDriversCounting`) draw a ring round each bubble, as much of it as the influencer's
   share of the rows, or of the largest influencer's rows (`countType` relative); `selectedSort` count
   puts the influencers of most rows first, among those found by effect. Read from the file and set in
-  the Format pane; the visual's own *Sort by* switch is not drawn.
+  the Format pane; the reader's *Sort by* switch, under the list when counting is on, sends `view.interact`
+  `key_influencers_sort {page, visual, by}` and changes the view alone.
 - Desktop's "Only show values that are influencers" and the
   continuous/categorical toggle UI are not drawn. The drill into an influencer shows its row
   highlighted and its detail card; Desktop's own drill layout was not compared.

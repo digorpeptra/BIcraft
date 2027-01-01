@@ -1,7 +1,7 @@
 # cargo-nextest (https://nexte.st): `cargo xtask ci` runs the tests with it when it is installed
 # (each test in its own process, in parallel across test binaries), and falls back to
 # `cargo test` otherwise. CI installs exactly this version (.github/workflows/ci.yml). Doctests
-# are not run by nextest: `cargo xtask ci` runs them with `cargo test --doc`. docs/dev/ci.md.
+# are not run by nextest: `cargo xtask ci` runs them with `cargo test --doc`. docs/dev/checks.md, "The tests".
 nextest-version = { recommended = "0.9.150" }
 
 [profile.default]
@@ -25,6 +25,15 @@ failure-output = "immediate-final"
 slow-timeout = { period = "120s", terminate-after = 10 }
 [profile.heavy.junit]
 path = "junit.xml"
+
+# The tests that `default` gives ten minutes below have forty here, at their full size: an override of `default` holds in the other
+# profiles too where they have none, so that these were stopped sooner than the tests that no one names.
+[[profile.heavy.overrides]]
+filter = '''
+(package(bicraft-engine) & test(/^(preview::general::(storage_tests::storage_engine_matches_the_reference_|mem_tests::topn_over_a_grouping_)|export_data::tests::(an_export_sorted_by_a_value_past_the_grouping_caps_|an_iterator_bicraft_does_not_stream_|an_ascending_export_past_the_grouping_caps_))/))
+| (package(bicraft-engine-tests) & test(/^(merge::pairs::pairs_of_changes_|undo::tests::undo_gives_back_)/))
+'''
+slow-timeout = { period = "120s", terminate-after = 20 }
 
 # The engine's differential tests on 3,000- and 30,000-row models (the storage engine and the
 # grouping-by-ranges paths against the reference evaluator): 6 to 9 s each at the gate's sizes
@@ -60,7 +69,8 @@ slow-timeout = { period = "120s", terminate-after = 5 }
 filter = 'package(bicraft-engine-tests) & test(/^(merge::pairs::pairs_of_changes_|undo::tests::undo_gives_back_)/)'
 slow-timeout = { period = "120s", terminate-after = 5 }
 
-# The longest tests of the engine (20 to 40 s on four cores, docs/dev/ci.md "Shorter tests") start first:
+# The longest tests of the engine (20 to 40 s on four cores, docs/dev/checks.md "Settings of the test runner") start
+# first:
 # in the order of their names the templates' came last, one core busy and the others idle.
 [[profile.default.overrides]]
 filter = 'package(bicraft-engine-tests) & (test(/^templates_(checks_)?tests::every_te/) | binary(hostile_params) | binary(fuzz_smoke))'
@@ -70,7 +80,8 @@ priority = 50
 filter = 'package(bicraft-engine-tests) & (test(/^templates_(checks_)?tests::every_te/) | binary(hostile_params) | binary(fuzz_smoke))'
 priority = 50
 
-# The other tests of more than 35 s (docs/dev/ci.md "Half the time"), which start before those: one that starts last
+# The other tests of more than 35 s (docs/dev/checks.md "Settings of the test runner"), which start before those: one
+# that starts last
 # has the whole run wait for it.
 [[profile.default.overrides]]
 filter = '(package(bicraft-engine) & test(/::(fast_edges_tests::(edges_of_groupings_|ranks_under_each_)|mem_tests::topn_over_a_grouping_under_|seams_tests::(a_relationship_turned_on_|the_plan_answers_)|regions_tests::random_questions_under_small_caps_with_|together_tests::several_readers_|key_kinds_tests::)/)) | (package(bicraft-engine-tests) & test(/^(edits_with_data_tests::(a_rename_|saved_edits_|columns_follow_|automatic_)|undo::tests::undo_gives_back_|chains_tests::generated_|redact_known::tests::ordinary_|refresh_ranges_tests::a_project_every_day_|merge::pairs::)/)) | (package(bicraft-duckdb) & binary(fuzz_smoke))'
@@ -80,25 +91,27 @@ priority = 55
 filter = '(package(bicraft-engine) & test(/::(fast_edges_tests::(edges_of_groupings_|ranks_under_each_)|mem_tests::topn_over_a_grouping_under_|seams_tests::(a_relationship_turned_on_|the_plan_answers_)|regions_tests::random_questions_under_small_caps_with_|together_tests::several_readers_|key_kinds_tests::)/)) | (package(bicraft-engine-tests) & test(/^(edits_with_data_tests::(a_rename_|saved_edits_|columns_follow_|automatic_)|undo::tests::undo_gives_back_|chains_tests::generated_|redact_known::tests::ordinary_|refresh_ranges_tests::a_project_every_day_|merge::pairs::)/)) | (package(bicraft-duckdb) & binary(fuzz_smoke))'
 priority = 55
 
-# The pages drawn by both engines (docs/dev/ci.md "Every page, by both engines"): two processes of two threads each on four
+# The pages drawn by the judge and by the plan (docs/dev/checks.md "Every page, by the judge too"): two processes of two threads
+# each on four
 # cores, 45 s alone. They take the place of four tests and start first; half an hour for each gesture on every visual.
 [[profile.default.overrides]]
-filter = '(package(bicraft-engine-tests) & test(/^pages_both_ways_tests::/)) | (package(bicraft-engine) & test(/::pages_tests::/))'
+filter = 'package(bicraft-engine) & test(/^pages_both_ways_tests::|::pages_tests::/)'
 threads-required = 4
 priority = 60
 slow-timeout = { period = "120s", terminate-after = 5 }
 
 [[profile.ci.overrides]]
-filter = '(package(bicraft-engine-tests) & test(/^pages_both_ways_tests::/)) | (package(bicraft-engine) & test(/::pages_tests::/))'
+filter = 'package(bicraft-engine) & test(/^pages_both_ways_tests::|::pages_tests::/)'
 threads-required = 4
 priority = 60
 slow-timeout = { period = "120s", terminate-after = 5 }
 
 [[profile.heavy.overrides]]
-filter = '(package(bicraft-engine-tests) & test(/^pages_both_ways_tests::/)) | (package(bicraft-engine) & test(/::pages_tests::/))'
+filter = 'package(bicraft-engine) & test(/^pages_both_ways_tests::|::pages_tests::/)'
 slow-timeout = { period = "300s", terminate-after = 12 }
 
-# The UI speed tests (crates/ui/src/tests/speed_ui_tests.rs and frame_cost_tests.rs, docs/dev/ui-perf.md) time the window's
+# The UI speed tests (crates/ui/src/tests/speed_ui_tests.rs and frame_cost_tests.rs, docs/dev/checks.md, "What is
+# measured") time the window's
 # frames: they run alone, every other test waiting, so their budgets measure the UI and not the
 # builds and tests around them.
 [[profile.default.overrides]]
@@ -125,7 +138,7 @@ threads-required = "num-cpus"
 
 # The desktop app's screenshot tests (`--features gpu-tests`, run by `cargo xtask heavy`): each
 # test opens its own wgpu device; twenty at once on one GPU made two of them time out waiting for
-# a frame (2026-12-19, Windows), eight at a time passed. docs/dev/ci.md, "The nightly path".
+# a frame (2026-12-19, Windows), eight at a time passed. docs/dev/checks.md, "Screenshots of the desktop app".
 [test-groups]
 wgpu = { max-threads = 8 }
 

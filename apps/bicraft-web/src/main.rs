@@ -1,4 +1,5 @@
-//! `bicraft-web`: the browser entry point (docs/dev/webui.md). Built for wasm32-unknown-unknown by
+//! `bicraft-web`: the browser entry point (docs/dev/interface.md, "One interface, two shells"). Built for
+//! wasm32-unknown-unknown by
 //! `cargo xtask webui`; natively it only says so.
 #![deny(
     clippy::unwrap_used,
@@ -17,6 +18,6 @@ fn main() {
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
     eprintln!(
-        "bicraft-web runs in a browser: build it with `cargo xtask webui` and open bicraft-cli view's /app/ (docs/dev/webui.md)"
+        "bicraft-web runs in a browser: build it with `cargo xtask webui` and open bicraft-cli view's /app/ (docs/dev/interface.md)"
     );
 }

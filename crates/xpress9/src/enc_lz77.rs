@@ -1031,6 +1031,10 @@ impl Encoder {
         let stop = self.hash_insert_position;
 
         let mut position = self.encode_position;
+        // (not in upstream: fewer bytes than a match takes, after others, would match those past them; the flush writes them)
+        if mtf_count >= 2 && position.saturating_add(mtf_min) > self.data_size {
+            return Ok(());
+        }
         let mut last_ptr = self.mtf.last_ptr;
         let mut off = self.mtf.offset;
 

@@ -91,6 +91,7 @@ fn saved(store: &dyn TokenStore) -> Result<Option<Choice>, String> {
 /// Every request of this process follows the choice the user saved, read when the first is made: the
 /// start of the app and of the command line.
 pub fn follow_saved() {
+    bicraft_env::system_proxy::follow();
     proxy::load_with(|| Ok(saved(signin_store::os_store().as_ref())?.map(|c| c.settings())));
 }
 

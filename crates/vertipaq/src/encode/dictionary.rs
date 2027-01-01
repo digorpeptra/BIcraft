@@ -217,10 +217,9 @@ fn stores<S: Strings + ?Sized>(
 /// The most threads some work is shared by.
 const MOST_THREADS: usize = 16;
 
-/// The threads some work is shared by. Asked of the system once: it reads several files for its answer.
+/// The threads some work is shared by.
 pub(crate) fn threads() -> usize {
-    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(MOST_THREADS)))
+    bicraft_env::threads::processors().min(MOST_THREADS)
 }
 
 /// `one(i)` for each `i` in `0..n`, on several threads, in order.

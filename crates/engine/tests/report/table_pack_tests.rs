@@ -247,6 +247,27 @@ fn option_cases() -> Vec<Case> {
             520.0,
             260.0,
         ),
+        // the values in a colour of their own, and one a measure gives its row
+        (
+            "option_card_values",
+            "card",
+            with(
+                cards(regions(3), "Region"),
+                json!({"options": {"valueColor": "#AA0001"}, "fills": {"cards.valueColor": [null, "#00AA02", "no colour"]}}),
+            ),
+            520.0,
+            260.0,
+        ),
+        (
+            "option_card_values_ranked",
+            "card",
+            with(
+                cards(regions(3), "Region"),
+                json!({"options": {"valueColor": "#AA0001", "rankShow": true}, "fills": {"cards.valueColor": [null, "#00AA02"]}}),
+            ),
+            520.0,
+            260.0,
+        ),
         (
             "option_card_one",
             "card",
@@ -427,6 +448,14 @@ fn slicer_cases() -> Vec<Case> {
             260.0,
         ),
         (
+            // typed without its accents
+            "slicer_search_marks",
+            "slicer",
+            json!({"rows": [["Évreux"], ["Łódź"], ["Paris"]], "query": "evr", "options": {"searchBox": true}}),
+            160.0,
+            200.0,
+        ),
+        (
             "slicer_search_nothing",
             "slicer",
             json!({"rows": items(4), "query": "zz", "options": {"searchBox": true}}),
@@ -475,6 +504,14 @@ fn slicer_cases() -> Vec<Case> {
                    "options": {"slicerMode": 9, "slicerColumns": -4, "itemSize": 1e9, "searchBox": 1}}),
             90.0,
             60.0,
+        ),
+        // a choice spelled otherwise, found in the model's language
+        (
+            "slicer_turkish",
+            "slicer",
+            json!({"rows": [["ilik"], ["ılık"], ["soğuk"]], "selected": ["ILIK"], "options": {"modelLanguage": "tr-TR"}}),
+            200.0,
+            120.0,
         ),
         ("slicer_no_row", "slicer", json!({"rows": []}), 200.0, 100.0),
         (
@@ -610,6 +647,32 @@ fn a_matrix_uses_its_width_and_draws_bars_and_lines() {
     assert_eq!(grey, 1, "the headers alone have a ground");
 }
 
+/// A width set for a value's columns is theirs, the others share what is left; the one width for all
+/// gives way to it (G274).
+#[test]
+fn the_columns_of_a_value_take_the_width_set_for_them() {
+    let of = |options: Value| -> Vec<f64> {
+        let input = with(
+            matrix(&[("North", 1), ("South", 0)], 2, &["Sales", "Margin"]),
+            json!({"options": options}),
+        );
+        let out = chart_pack::layout("matrix", &input, 700.0, 240.0).json();
+        let row = |h: &&Value| h["r"] == 0 && h["part"] == "cell";
+        let hits = out["hits"].as_array().unwrap().iter().filter(row);
+        let zone = |h: &Value| out["prims"][h["prim"].as_u64().unwrap() as usize]["w"].as_f64();
+        hits.map(|h| zone(h).unwrap()).collect()
+    };
+    let near = |a: f64, b: f64| (a - b).abs() < 1.5;
+    let one = of(json!({"columnWidths": "margin = 60"}));
+    // (the last cell is blank)
+    assert_eq!(one.len(), 5, "{one:?}");
+    for (i, w) in one.iter().enumerate() {
+        assert!(if i % 2 == 1 { near(*w, 60.0) } else { *w > 100.0 }, "{one:?}");
+    }
+    let over = of(json!({"columnWidths": "Margin = 60", "columnWidth": 85}));
+    assert!(near(over[0], 85.0) && near(over[1], 60.0), "{over:?}");
+}
+
 fn matrix_cases() -> Vec<Case> {
     let few = [("North", 2), ("South", 0), ("West", 1)];
     let many = [("North", 12), ("South", 0), ("West", 25), ("East", 4)];
@@ -705,6 +768,31 @@ fn matrix_cases() -> Vec<Case> {
             90.0,
         ),
         ("matrix_low", "matrix", matrix(&many, 2, &["Sales"]), 300.0, 44.0),
+        // room for one row under the headers: the first rows, and the total by scrolling
+        (
+            "matrix_one_row",
+            "matrix",
+            matrix(&many, 2, &["Sales"]),
+            300.0,
+            66.0,
+        ),
+        (
+            "matrix_one_row_end",
+            "matrix",
+            with(matrix(&many, 2, &["Sales"]), json!({"first": 9000})),
+            300.0,
+            66.0,
+        ),
+        (
+            "matrix_value_widths",
+            "matrix",
+            with(
+                matrix(&few, 2, &["Sales", "Margin"]),
+                json!({"options": {"columnWidths": " sales = 110; Gone = 5; Margin = 40x; Margin = 45; Margin = 200; = 3"}}),
+            ),
+            620.0,
+            240.0,
+        ),
         (
             "text_matrix",
             "matrix",
@@ -1055,6 +1143,7 @@ fn a_slicer_shows_its_choice_and_its_search() {
         !found.is_empty() && found.iter().all(|s| s.0.starts_with("Item 1")),
         "{found:?}"
     );
+    assert!(texts(&laid("slicer_search_marks")).contains(&"Évreux".to_string()));
     assert!(texts(&laid("slicer_search_nothing")).contains(&"No item".to_string()));
     // one choice only: no "Select all", round marks
     let single = laid("slicer_single");
@@ -1231,11 +1320,19 @@ var hc = make("en-US", true).update(dataView(cats, vals), 420, 260);
 r.contrast = hc.svg().all("text")[0].attrs.fill;
 r.cards = o.cards().map(function (c) { return [c.uid, c.displayName]; });
 r.fr = make("fr-FR").update(dataView(cats, vals), 420, 260).cards().map(function (c) { return c.displayName; });
+// the values' colour: set, by a rule card by card, and none of them in high contrast
+function values(dv, contrast) { var c = make("en-US", contrast).update(dv, 420, 260), l = c.svg().all("text").filter(function (t) { return /^\d,000$/.test(t.textContent); }); return l.slice(0, 2).map(function (t) { return t.attrs.fill; }); }
+function ruled() { var c = col("Region", "category", ["A", "B"]); c.objects = [{ cards: { valueColor: { solid: { color: "#00AA02" } } } }]; return dataView([c], [col("Sales", "values", [1000, 2000], "#,0")], { cards: { valueColor: { solid: { color: "#AA0001" } } } }); }
+r.inked = [values(ruled()), values(ruled(), true)];
+function selector(o) { var s; o.cards().forEach(function (c) { (c.groups || []).forEach(function (g) { g.slices.forEach(function (x) { var d = x.control.properties.descriptor; if (d && d.propertyName === "valueColor") { s = d.selector; } }); }); }); return s; }
+r.asked = [selector(o), selector(one)];
 hostile(make("en-US"), dataView(cats, vals));
 "##,
     );
     let want = json!({
-        "landing": "BIcraft Card|Add fields to Values to draw this visual.",
+        "inked": [["#00AA02", "#AA0001"], ["#FFFF00", "#FFFF00"]],
+        "asked": [{"data": [{"dataViewWildcard": {"matchingOption": 0}}]}, null],
+        "landing": "BIcraft Card|No data yet. This visual is drawn from fields in Values.",
         "missing": "Ajoutez des champs dans Valeurs pour dessiner ce visuel.",
         "first": 6, "label": "Region: Region 1, Sales: 1,000, Units: 1000", "blank": true,
         "tip": ["Region 2", "2,000", "2000"], "selected": ["Region 2"], "faded": 15, "menu": ["menu", "Region 1"],
@@ -1281,6 +1378,10 @@ o.v.update(Object.assign({ jsonFilters: [{ operator: "NotIn", values: ["Item 0"]
 o.v.update(Object.assign({ jsonFilters: [] }, kept)); r.cleared = on(o).length;
 // a value the filter spells otherwise is ticked, and a click takes it away
 o.v.update(Object.assign({ jsonFilters: [{ operator: "In", values: ["ITEM 0", "Item 1"] }] }, kept)); r.spelled = on(o);
+// in the model's language, where the report says it (`own_language.rs`)
+r.turkish = ["", "en-US", "tr-TR", "no language"].map(function (l) {
+  var q = make("en-US"); q.v.update({ dataViews: [view(l ? { model: { language: l } } : {}, ["ilik", "ılık"])], viewport: { width: 200, height: 260 }, jsonFilters: [{ operator: "In", values: ["ILIK"] }] }); return on(q);
+});
 fire(o.points()[1], "click", { ctrlKey: true }); r.spelled.push(o.filters.pop()[0][3]);
 o.v.update(Object.assign({ jsonFilters: [] }, kept));
 // the text box: typing filters the items and scrolls back to the first
@@ -1304,7 +1405,8 @@ h.update(view(all), 200, 260).points().forEach(function (x) { fire(x, "click"); 
     let set = |op: &str, values: Value| json!([["T", "Kind", op, values], "general", "filter", 0]);
     let clear = json!([null, "general", "filter", 0]);
     let want = json!({
-        "landing": "BIcraft List slicer|Add fields to Field to draw this visual.",
+        "turkish": [["ilik"], ["ilik"], ["ılık"], ["ilik"]],
+        "landing": "BIcraft List slicer|No data yet. This visual is drawn from fields in Field.",
         "items": ["Select all", "Item 0", "Item 1"], "group": ["group", "Kind"],
         "two": ["Item 1", "Item 3"], "none": [],
         "filters": [set("In", json!(["Item 1"])), set("In", json!(["Item 1", "Item 3"])), set("In", json!(["Item 1"])),
@@ -1392,12 +1494,27 @@ r.barred = ["", "Sales", "Gone"].map(function (n) {
   c.groups.forEach(function (g) { g.slices.forEach(function (s) { if (s.uid === "bars_value") { out = s.control; } }); });
   return [out.type, out.properties.value.value, out.properties.items.map(function (i) { return i.displayName; })];
 });
-hostile(make("en-US"), view());
+// two values on rows: each member's row, then one for each value; a cell keeps its member, its column and its value
+function two(objects) {
+  var v = view(objects), margin = role("Margin", "Values", "0.0"); v.metadata.columns.push(margin); v.matrix.valueSources.push(margin);
+  v.matrix.rows.root.children = [{ level: 0, value: "South", identity: {}, values: cells([7, 1, 8, 2, 15, 3]) }, { level: 0, isSubtotal: true, values: cells([70, 10, 80, 20, 150, 30]) }];
+  v.matrix.rows.levels = [{ sources: [v.metadata.columns[0]] }];
+  v.matrix.columns = { levels: [{ sources: [v.metadata.columns[2]] }, { sources: v.matrix.valueSources }], root: { children: [2024, 2025, null].map(function (y) {
+    return { level: 0, value: y === null ? undefined : y, identity: {}, isSubtotal: y === null, children: [{ level: 1, levelSourceIndex: 0 }, { level: 1, levelSourceIndex: 1 }] }; }) } };
+  return v;
+}
+function drawn(objects, w) { var o = matrix({}); o.update(two(objects), w || 480, 240); return o; }
+r.by_column = drawn({}).texts(); var turned = drawn({ labels: { onRows: true } }); r.on_rows = turned.texts();
+fire(key(turned, "cell|1|1|South"), "mousemove"); r.on_rows_tip = turned.host.items.map(function (x) { return x.displayName + "=" + x.value; });
+fire(key(turned, "cell|1|1|South"), "click"); r.on_rows_cell = turned.host.sel.map(function (s) { return s.k; });
+r.on_rows_foot = turned.points().filter(function (p) { return /=total$/.test(p.attrs["data-key"]) && /^cell/.test(p.attrs["data-key"]); }).length;
+r.widths = (function () { var c = drawn({ widths: { byValue: "Margin = 50" } }, 700); return [0, 1].map(function (i) { return +key(c, "cell|" + i + "|South").attrs.width; }); })().map(function (w) { return w > 60; });
+hostile(make("en-US"), view()); hostile(make("en-US"), two({ labels: { onRows: true } }));
 "##,
     );
-    let want = json!({
+    let mut want = json!({
         "barred": [["Dropdown", "Sales", ["Sales"]], ["Dropdown", "Sales", ["Sales"]], ["Dropdown", "Gone", ["Sales", "Gone"]]],
-        "landing": "BIcraft Matrix|Add fields to Values to draw this visual.",
+        "landing": "BIcraft Matrix|No data yet. This visual is drawn from fields in Values.",
         "texts": ["Area", "2024", "2025", "Total", "North", "1,000", "2,005", "3,005", "Oslo", "1,000", "2,000", "3,000",
                   "(Blank)", "5", "5", "South", "7", "8", "15", "Total", "1,007", "2,013", "3,020"],
         "tip": ["Area=North", "City=Oslo", "Year=2025", "Sales=2,000"], "cell": ["North|Oslo|2025"], "subtotal": ["North"], "column": ["2024"],
@@ -1408,6 +1525,16 @@ hostile(make("en-US"), view());
         "own": ["1.007", "2.013,0 mixed", "3.020"], "own_tip": "2.013,0 mixed", "contrast": "#FFFF00",
         "cards": [["heading", "Titre"], ["idBars", "Barres"], ["idFills", "Remplissage"], ["idEdges", "Contour et ombre"], ["idValues", "Toutes les valeurs"], ["idNames", "Tous les noms"], ["idGround", "Fond et lignes"], ["idIcons", "Icônes"], ["idTitleZone", "Zone du titre"], ["idChartZone", "Zone du graphique"], ["idNoticeZone", "Zone de l'avis"], ["columnHeaders", "En-têtes de colonnes"], ["rowHeaders", "En-têtes de lignes"], ["labels", "Valeurs"], ["subTotals", "Sous-totaux et totaux"], ["widths", "Largeurs des colonnes"], ["bars", "Barres dans les cellules"], ["rowLine", "Une courbe par ligne"], ["grid", "Grille"], ["style", "Style"]]
     });
+    let two = json!({
+        "by_column": ["Area", "2024", "2025", "Total", "Sales", "Margin", "Sales", "Margin", "Sales", "Margin",
+                      "South", "7", "1.0", "8", "2.0", "15", "3.0", "Total", "70", "10.0", "80", "20.0", "150", "30.0"],
+        "on_rows": ["Area", "2024", "2025", "Total", "South", "Sales", "7", "8", "15", "Margin", "1.0", "2.0", "3.0",
+                    "Total", "Sales", "70", "80", "150", "Margin", "10.0", "20.0", "30.0"], "on_rows_tip": ["Area=South", "Year=2025", "Margin=2.0"], "on_rows_cell": ["South|2025"], "on_rows_foot": 6,
+        "widths": [true, false]
+    });
+    for (k, v) in two.as_object().unwrap() {
+        want[k] = v.clone();
+    }
     check(&got, &want);
 }
 
@@ -1816,6 +1943,152 @@ fn a_matrix_expands_totals_and_is_kept() {
         json!({"page": p, "visual": v, "objects": [{"object": "bars", "property": "value", "value": "Gone"}]}),
     );
     assert_eq!(named(&s), [json!("Sales"), json!("Mean"), json!("Gone")]);
+}
+
+/// The visuals that find a value by its name are told the language of the model with the edit that makes them or
+/// changes it, and undo takes it back with it; no Format pane shows it, no other visual has it (G420).
+#[test]
+fn our_visuals_are_told_the_language_of_the_model() {
+    let mut s = session();
+    let slicer = add(
+        &mut s,
+        "bicraftListSlicer",
+        0,
+        json!([{"role": "field", "field": "F[Area]"}]),
+    );
+    let card = add(
+        &mut s,
+        "bicraftCard",
+        260,
+        json!([{"role": "values", "field": "[Sales]"}]),
+    );
+    let said = |s: &Session, v: &str| -> Value {
+        let l = &s.report.as_ref().unwrap().pages[0].visuals;
+        let v = l.iter().find(|x| x.name == v).unwrap();
+        let set = v.visual_extra.get("objects").and_then(|o| o.get("model"));
+        set.cloned().unwrap_or_default()
+    };
+    let of =
+        |l: &str| json!([{"properties": {"language": {"expr": {"Literal": {"Value": format!("'{l}'")}}}}}]);
+    assert_eq!(said(&s, &slicer), of("en-US"));
+    assert!(said(&s, &card).is_null());
+    let shown = snap_visual(&s, &slicer)["chart_pack"]["cards"].clone();
+    assert!(!shown.to_string().contains("\"model\""), "{shown}");
+    run(&mut s, "model.set", json!({"culture": "tr-TR"}));
+    assert_eq!(said(&s, &slicer), of("tr-TR"));
+    let dir = TempDir::new("model-language");
+    run(&mut s, "file.save_as", json!({"path": dir.join("b.pbix")}));
+    let mut t = Session::new();
+    run(&mut t, "file.open", json!({"path": dir.join("b.pbix")}));
+    assert_eq!(said(&t, &slicer), of("tr-TR"));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(said(&s, &slicer), of("en-US"));
+}
+
+/// The matrix's values on rows in a report: the app draws what the packaged visual does
+/// (`the_packaged_matrix_runs_under_node`), and a cell tells and selects its own value (G274).
+#[test]
+fn a_matrixs_values_stand_on_rows() {
+    let mut s = session();
+    let fields = json!([{"role": "Rows", "field": "F[Area]"}, {"role": "Values", "field": "[Sales]"}, {"role": "Values", "field": "[Mean]"}]);
+    let v = add(&mut s, "bicraftMatrix", 0, fields);
+    let p = page(&s);
+    run(
+        &mut s,
+        "visual.move",
+        json!({"page": p, "visuals": [{"visual": v, "height": 400}]}),
+    );
+    let tips = |s: &Session| -> Vec<Vec<(String, String)>> {
+        let mut l: Vec<_> = hits(s, &v, 0).into_iter().map(|h| h.tip).collect();
+        l.retain(|t| t.len() > 1);
+        l
+    };
+    let before = tips(&s);
+    assert_eq!(before.len(), 6, "{before:?}");
+    run(
+        &mut s,
+        "visual.format",
+        json!({"page": p, "visual": v, "objects": [{"object": "labels", "property": "onRows", "value": true}]}),
+    );
+    assert_eq!(tips(&s), before, "the same values, each with its name");
+    let mut places: Vec<(i64, i64)> = hits(&s, &v, 0)
+        .iter()
+        .filter(|h| h.tip.len() > 1)
+        .map(|h| h.shape.bounds())
+        .map(|b| (b.0 as i64, b.1 as i64))
+        .collect();
+    places.dedup();
+    assert_eq!(places.len(), 6, "{places:?}");
+    assert!(
+        places.iter().all(|a| a.0 == places[0].0),
+        "one column: {places:?}"
+    );
+    kept(&mut s, "matrix", &v, &json!({"valuesOnRows": true}));
+}
+
+/// A colour a measure gives: the card's values card by card or, for one card, once; the ring's parts row by row,
+/// in the report's drawing too (G151).
+#[test]
+fn a_cards_values_and_a_rings_parts_take_a_measures_colour() {
+    let mut s = session();
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "F", "name": "Colour", "expression": "SWITCH(SELECTEDVALUE(F[Area]), \"North\", \"#AA0001\", \"South\", \"#00AA02\", \"#0000AA\")"}),
+    );
+    let colour = json!({"solid": {"color": {"expr": {"Measure": {
+        "Expression": {"SourceRef": {"Entity": "F"}}, "Property": "Colour"}}}}});
+    let mut ruled = |kind: &str, fields: Value, object: &str, property: &str, each: bool| -> Value {
+        let v = add(&mut s, kind, 0, fields);
+        let mut edit = json!({"object": object, "property": property, "value": colour});
+        if each {
+            edit["selector"] = json!({"data": [{"dataViewWildcard": {"matchingOption": 0}}]});
+        }
+        let p = page(&s);
+        run(
+            &mut s,
+            "visual.format",
+            json!({"page": p, "visual": v, "objects": [edit]}),
+        );
+        snap_visual(&s, &v)
+    };
+    let sales = json!({"role": "values", "field": "[Sales]"});
+    let areas = json!([{"role": "category", "field": "F[Area]"}, sales]);
+    let sv = ruled("bicraftCard", areas, "cards", "valueColor", true);
+    let both = json!(["#AA0001", "#00AA02"]);
+    assert_eq!(
+        sv["data"]["row_colors"]["cards.valueColor"], both,
+        "{}",
+        sv["data"]
+    );
+    let sv = ruled("bicraftCard", json!([sales]), "cards", "valueColor", false);
+    assert_eq!(
+        sv["chart_pack"]["options"]["valueColor"], "#0000AA",
+        "{}",
+        sv["chart_pack"]
+    );
+    let parts = json!([{"role": "category", "field": "F[Area]"}, {"role": "value", "field": "[Sales]"}]);
+    let sv = ruled("bicraftRing", parts, "colors", "default", true);
+    let mut got = sv["data"]["row_colors"]["colors.default"]
+        .as_array()
+        .unwrap()
+        .clone();
+    got.sort_by_key(|c| c.to_string());
+    assert_eq!(json!(got), json!(["#00AA02", "#AA0001"]));
+    let fonts = bicraft_render::FontBook::bundled_only();
+    let o = bicraft_render::RenderOptions {
+        system_fonts: false,
+        raw: true,
+        ..bicraft_render::RenderOptions::default()
+    };
+    let none = std::collections::HashMap::<String, Vec<u8>>::new();
+    let mut shot = s.snapshot();
+    shot["report"]["pages"][0]["visuals"] = json!([sv]);
+    let img = bicraft_render::render_page(&shot, 0, &none, &fonts, &o).unwrap();
+    for c in [[0xAA, 0, 1, 255], [0, 0xAA, 2, 255]] {
+        let n = img.rgba.as_chunks::<4>().0.iter().filter(|p| **p == c).count();
+        assert!(n > 200, "{n} pixels of {c:?}");
+    }
 }
 
 /// A matrix with two levels of columns shows both, each column's total evaluated at its level.

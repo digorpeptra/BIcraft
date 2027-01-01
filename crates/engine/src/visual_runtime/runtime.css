@@ -42,6 +42,11 @@
     stroke-width: 2px;
 }
 
+/* a scroll bar that a click beside the points gave the keys shows no ring for it */
+.bicraft-bar:focus:not(:focus-visible) {
+    stroke: none;
+}
+
 /* BIcraft's look (docs/formats/visual-look.md): a system font stack (no font is bundled), the
    entry animation (under 300 ms) and the hover emphasis; neither with reduced motion or high
    contrast */

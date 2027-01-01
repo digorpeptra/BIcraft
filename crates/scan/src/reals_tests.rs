@@ -74,7 +74,7 @@ fn sums_by_group_are_those_of_the_rows() {
         let ways = [
             RealValues::of_codes(grid, &nums),
             RealValues::of_rows(grid, &nums, col).unwrap(),
-            RealValues::beside(grid, &nums, col, RealValues::row_bytes(&nums)).unwrap(),
+            RealValues::beside(grid, &nums, col, RealValues::row_form(&nums)).unwrap(),
         ];
         // (whole numbers and amounts take half the room)
         assert_eq!(ways[2].bytes() * 2 == ways[1].bytes(), bits < 2, "case {case}");
@@ -156,8 +156,12 @@ fn reals_micro() {
         let ways = [
             ("by code", RealValues::of_codes(grid, &nums)),
             ("by row", RealValues::of_rows(grid, &nums, col).unwrap()),
+            (
+                "in parts",
+                RealValues::beside(grid, &nums, col, RealValues::row_form(&nums)).unwrap(),
+            ),
         ];
-        for groups in [1u64, 10, 60, 1_000, 200_000, 1_000_000] {
+        for groups in [1u64, 10, 60, 1_000, 5_000, 200_000, 1_000_000] {
             // (sixty groups, one of which has nearly all the rows)
             let mut of = |g: u64| match (g, random(&mut x)) {
                 (60, r) if !r.is_multiple_of(20) => 0,
@@ -246,9 +250,9 @@ fn a_number_in_parts_is_the_same_number() {
     let codes: Vec<u32> = (0..even.len() as u32 + 1).collect();
     let col = Col::Plain(&codes);
     let by_code: Vec<Option<f64>> = std::iter::once(None).chain(even.map(Some)).collect();
-    assert_eq!(RealValues::row_bytes(&by_code), 4);
+    assert_eq!(RealValues::row_form(&by_code).bytes(), 4);
     let grid = RealValues::grid(&by_code, codes.len()).unwrap();
-    let made = RealValues::beside(grid, &by_code, col, 4).unwrap();
+    let made = RealValues::beside(grid, &by_code, col, RealValues::row_form(&by_code)).unwrap();
     let mut room = Vec::new();
     let read = made.rows_at(0, codes.len(), &mut room);
     let own: Vec<Option<f64>> = read.iter().map(|x| RealValues::present(*x)).collect();
@@ -256,7 +260,7 @@ fn a_number_in_parts_is_the_same_number() {
     assert_eq!(own, by_code);
     for x in odd {
         let with: Vec<Option<f64>> = by_code.iter().copied().chain([Some(x)]).collect();
-        assert_eq!(RealValues::row_bytes(&with), 8, "{x}");
+        assert_eq!(RealValues::row_form(&with).bytes(), 8, "{x}");
     }
 }
 
@@ -269,8 +273,9 @@ fn rows_are_in_their_places_after_the_grid_was_asked() {
     let by_code: Vec<Option<f64>> = (0..rows).map(|i| Some(i as f64 / 7.0)).collect();
     let codes: Vec<u32> = (0..rows as u32).collect();
     let right = |v: &RealValues| {
-        let wrong = v.by_rows().iter().zip(&by_code).filter(|(a, b)| Some(**a) != **b);
-        (v.by_rows().len(), wrong.count())
+        let own = v.by_rows();
+        let wrong = own.iter().zip(&by_code).filter(|(a, b)| Some(**a) != **b);
+        (own.len(), wrong.count())
     };
     with(Some(std::sync::Arc::new(Draw::whole())), || {
         for _ in 0..20 {
@@ -286,4 +291,129 @@ fn rows_are_in_their_places_after_the_grid_was_asked() {
             assert_eq!(right(&as_read), (rows, 0), "as they were read");
         }
     });
+}
+
+/// Numbers read from the rows take four bytes each in the parts that all of them are whole numbers of, those of the last rows too;
+/// one that is in no parts makes them take eight. A few rows are read as all of them are.
+#[test]
+fn numbers_read_by_row_are_held_in_the_parts_of_all_of_them() {
+    let rows = 200_000usize;
+    let last = |x: f64| move |i: usize| if i == rows - 3 { x } else { i as f64 - 70_000.0 };
+    for (number, bytes) in [
+        (&last(5.0) as &(dyn Fn(usize) -> f64 + Sync), 4),
+        (&last(0.5), 4),
+        (&last(0.123), 4),
+        (&last(-0.0), 4),
+        (&last(1.0 / 3.0), 8),
+        (&last(1e10), 8),
+    ] {
+        let all: Vec<f64> = (0..rows)
+            .map(|i| {
+                if i % 1_000 == 3 {
+                    RealValues::NONE
+                } else {
+                    number(i)
+                }
+            })
+            .collect();
+        let read = |from: usize, out: &mut [f64]| {
+            for (k, o) in out.iter_mut().enumerate() {
+                let i = from + k;
+                *o = if i % 1_000 == 3 {
+                    f64::from_bits(Added::NO_REAL)
+                } else {
+                    number(i)
+                };
+            }
+        };
+        let (made, blank) = RealValues::of_read(rows, read).unwrap();
+        let odd = number(rows - 3);
+        assert_eq!(made.bytes(), rows * bytes, "{odd}");
+        assert!(blank);
+        assert_eq!(made.keeps_every_row(), odd.to_bits() != (-0.0f64).to_bits());
+        let by_rows = made.by_rows();
+        for (r, (x, want)) in by_rows.iter().zip(&all).enumerate() {
+            let none = r % 1_000 == 3;
+            assert_eq!(
+                (RealValues::present(*x).is_none(), *x),
+                (none, *want),
+                "row {r}, {odd}"
+            );
+        }
+        // (rows that follow one another, some that do not, and one that is not here)
+        for (some, here) in [
+            ((900..1_100).collect::<Vec<u32>>(), true),
+            (vec![1, 3, 2_003, 199_997], true),
+            (Vec::new(), true),
+            (vec![3, 200_000], false),
+        ] {
+            let mut out = vec![7.0];
+            assert_eq!(made.read_rows(&some, -1.0, &mut out), here);
+            let want = some.iter().map(|r| match r % 1_000 {
+                0 if !here => -1.0,
+                3 => -1.0,
+                _ => all[*r as usize],
+            });
+            let want: Vec<f64> = std::iter::once(7.0).chain(want).collect();
+            assert_eq!(out, want, "{odd}, {here}");
+        }
+    }
+}
+
+/// Time to read the numbers of the rows of a block, in eight bytes and in four.
+#[test]
+#[ignore]
+fn read_rows_micro() {
+    let rows = 2_000_000usize;
+    let nums: Vec<Option<f64>> = (0..rows)
+        .map(|i| Some((i * 7_919 % 90_001) as f64 / 100.0))
+        .collect();
+    let codes: Vec<u32> = (0..rows as u32).collect();
+    let grid = RealValues::grid(&nums, rows).unwrap();
+    let every: Vec<u32> = (0..BLOCK as u32).collect();
+    let some: Vec<u32> = (0..BLOCK as u32).map(|i| i * 2).collect();
+    for form in [RowForm::WHOLE, RealValues::row_form(&nums)] {
+        let bytes = form.bytes();
+        let held = RealValues::beside(grid, &nums, Col::Plain(&codes), form).unwrap();
+        for (what, list) in [("all", &every), ("some", &some)] {
+            for none in [RealValues::NONE, f64::NAN] {
+                let mut list = list.clone();
+                let mut out = Vec::new();
+                let t = std::time::Instant::now();
+                let mut read = 0usize;
+                while held.read_rows(&list, none, &mut out) {
+                    std::hint::black_box(&out);
+                    out.clear();
+                    read += list.len();
+                    list.iter_mut().for_each(|r| *r += BLOCK as u32);
+                }
+                let took = t.elapsed().as_secs_f64() * 1e9 / read as f64;
+                println!("{bytes} bytes, {what} rows, none {none}: {took:.2} ns a row");
+            }
+        }
+    }
+}
+
+/// A number made of its parts by multiplying is the double that the division gives, for the numbers near the ends and many others.
+#[test]
+fn a_number_of_parts_is_multiplied_as_it_is_divided() {
+    let mut x = 0x9A27_u64;
+    for parts in Parts::tried() {
+        let near = (0..2_000).flat_map(|i| [i, i32::MAX - i, -i, -i32::MAX + i]);
+        let drawn = (0..3_000_000).map(|_| (random(&mut x) >> 32) as u32 as i32);
+        let held: Vec<u32> = (near.chain(drawn)).map(|n| n as u32 ^ TURN).chain([0]).collect();
+        let part = 1.0 / parts.0;
+        for h in &held {
+            let (a, b) = (parts.number(*h), parts.multiplied(*h, part));
+            assert_eq!(a.to_bits(), b.to_bits(), "{h} in {parts:?}");
+        }
+        let mut made = vec![7.0];
+        parts.numbers(&held, RealValues::NONE, &mut made);
+        let same = held.iter().zip(&made[1..]);
+        assert!(same.clone().count() == held.len() && made.len() == held.len() + 1);
+        assert!(
+            same.into_iter()
+                .all(|(h, x)| parts.number(*h).to_bits() == x.to_bits())
+        );
+    }
 }

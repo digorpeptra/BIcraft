@@ -1,8 +1,7 @@
 //! What the answer of a visual lacks for want of time, rows or memory, when it is given all the same
 //! (`data.cut_short`): `[{what, why}]`, `what` the thing that is missing or in another order and `why` the
 //! reason, in English. The renderer and the viewer's page say it under the drawing in the reader's
-//! language, an export and `visual.rows` give it to their caller (docs/dev/drawing-limits.md "What was cut
-//! short").
+//! language, an export and `visual.rows` give it to their caller (docs/dev/render.md "What was cut short").
 //!
 //! Role: format visual warning
 
@@ -38,10 +37,12 @@ pub(crate) enum Lacks {
     Highlight,
     /// The formatting that measures decide: colours, a title, a background.
     Formatting,
+    /// Words of a text box.
+    Text,
 }
 
 impl Lacks {
-    const ALL: [Lacks; 8] = [
+    const ALL: [Lacks; 9] = [
         Lacks::Order,
         Lacks::Totals,
         Lacks::Shares,
@@ -50,6 +51,7 @@ impl Lacks {
         Lacks::Calculations,
         Lacks::Highlight,
         Lacks::Formatting,
+        Lacks::Text,
     ];
 
     /// Its name in the data (`crates/render/src/lacks.rs` and the page read it).
@@ -63,6 +65,7 @@ impl Lacks {
             Lacks::Calculations => "calculations",
             Lacks::Highlight => "highlight",
             Lacks::Formatting => "formatting",
+            Lacks::Text => "text",
         }
     }
 
@@ -77,6 +80,7 @@ impl Lacks {
             Lacks::Calculations => "the visual calculations did not read everything",
             Lacks::Highlight => "what the selection highlights is not whole",
             Lacks::Formatting => "the formatting that measures decide is not applied",
+            Lacks::Text => "the text is not whole",
         }
     }
 }

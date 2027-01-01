@@ -20,6 +20,67 @@ const NEAR: f32 = 1.5;
 /// label that fits to a hundredth of a pixel in one of the two.)
 const CASES: u64 = 400;
 
+/// The page writes amounts under display units as the renderer does, the sign of each culture's currency
+/// included, and its thousands with BIcraft's marks (G517, G841).
+#[test]
+fn the_page_writes_amounts_in_every_culture() {
+    let mut cases = Vec::new();
+    let mut ours = Vec::new();
+    for l in bicraft_locale::Locale::all() {
+        let loc = fmt::Locale::new(l.name);
+        let (marks, currency) = (&l.display, fmt::plain_format("Currency".into(), &loc));
+        let model = json!({
+            "culture": l.name,
+            "currency_format": currency,
+            "currency_signs": bicraft_locale::Locale::currency_signs(),
+            "number_marks": {"decimal": marks.decimal, "group": marks.group,
+                "min_grouping": marks.min_grouping, "percent": [marks.percent.prefix, marks.percent.suffix]},
+        });
+        for f in ["Currency", "#,0.0", "\"CHF \"#,0.00", ""] {
+            for x in [1_234_567.25, -4321.5, 12.0] {
+                for short in [true, false] {
+                    cases.push(json!({"model": model, "format": f, "value": x, "kind": "measure",
+                        "type": "double", "short": short}));
+                    let col = fmt::ColFmt {
+                        fmt: fmt::plain_format(f.into(), &loc),
+                        kind: "measure".into(),
+                        data_type: "double".into(),
+                    };
+                    let text = fmt::fmt_cell(&json!(x), Some(&col), &loc, short);
+                    ours.push((l.name, f, x, short, text));
+                }
+            }
+        }
+    }
+    // the marks are those the snapshot gives, whatever the browser writes in that culture
+    let model = json!({"culture": "gl-ES", "number_marks":
+        {"decimal": "·", "group": "'", "min_grouping": 2, "percent": ["", " %"]}});
+    for (x, text) in [(1_234_567.25, "1'234'567·3"), (1234.5, "1234·5")] {
+        cases.push(
+            json!({"model": model, "format": "#,0.0", "value": x, "kind": "measure", "type": "double"}),
+        );
+        ours.push(("gl-ES", "#,0.0", x, false, text.to_string()));
+    }
+    let Some(out) = viewer_page::draw_with_node(&json!([{"formats": cases}])) else {
+        return;
+    };
+    let page = out[0].as_array().unwrap();
+    let differ: Vec<String> = ours
+        .iter()
+        .zip(page)
+        .filter(|((.., text), page)| {
+            page.as_str().map(|p| p.replace('\u{202f}', "\u{a0}")) != Some(text.replace('\u{202f}', "\u{a0}"))
+        })
+        .map(|(case, page)| format!("{case:?}: the page {page}"))
+        .collect();
+    assert!(
+        differ.is_empty(),
+        "{} differ:\n{}",
+        differ.len(),
+        differ.join("\n")
+    );
+}
+
 // --- random charts ------------------------------------------------------------------------------
 
 /// SplitMix64.

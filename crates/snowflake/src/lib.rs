@@ -41,6 +41,7 @@ use bicraft_data::connect::{
     RemoteRows, Source,
 };
 use bicraft_data::remote_sql::{self, TestEndpoint};
+use bicraft_data::told::{Asks, Told};
 
 /// The environment variable the engine reads the token from.
 pub const TOKEN_ENV: &str = "BICRAFT_SNOWFLAKE_TOKEN";
@@ -137,7 +138,10 @@ impl Default for Settings {
 }
 
 /// Column lists by (host, table path), shared by the tables of one refresh.
-type ColumnCache = Arc<Mutex<HashMap<(String, Vec<String>), Vec<RemoteColumn>>>>;
+type ColumnCache = Arc<Mutex<HashMap<(String, Vec<String>), Described>>>;
+
+/// The columns of a table, and those of them that are decimals of whole numbers alone.
+type Described = (Vec<RemoteColumn>, Vec<String>);
 
 /// Clients by (host, warehouse, role).
 type Clients = Mutex<HashMap<(String, String, Option<String>), Arc<api::Client>>>;
@@ -150,6 +154,7 @@ pub struct SnowflakeConnector {
     log: Arc<Mutex<Vec<Executed>>>,
     clients: Clients,
     columns: ColumnCache,
+    told: Option<Told>,
 }
 
 impl SnowflakeConnector {
@@ -161,7 +166,15 @@ impl SnowflakeConnector {
             log: Arc::new(Mutex::new(Vec::new())),
             clients: Mutex::new(HashMap::new()),
             columns: Arc::new(Mutex::new(HashMap::new())),
+            told: None,
         }
+    }
+
+    /// The connector asking for the tables and their columns only when `told` does not say.
+    #[must_use]
+    pub fn with_told(mut self, told: Option<Told>) -> Self {
+        self.told = told;
+        self
     }
 
     /// Asks `tokens` for an account host's token at each request, before the provider.
@@ -285,6 +298,7 @@ impl Connector for SnowflakeConnector {
             columns: Arc::clone(&self.columns),
             listings: HashMap::new(),
             native: None,
+            told: self.told.as_ref().map(|t| t.of_call(function, args)),
         }))
     }
 }
@@ -296,6 +310,26 @@ struct SfSource {
     listings: HashMap<Vec<String>, Vec<NavEntry>>,
     /// `Value.NativeQuery`: the root is this statement's answer, and nothing folds into it.
     native: Option<sql::Statement>,
+    /// What the server said to the other sources of the question ([`SfSource::shared`]).
+    told: Option<Asks>,
+}
+
+impl SfSource {
+    /// The columns of the table at `path`, asked for once.
+    fn described(&mut self, path: &[String]) -> Result<Described, ConnectError> {
+        let key = (self.client.host.clone(), path.to_vec());
+        if let Some(c) = self.columns.lock().ok().and_then(|m| m.get(&key).cloned()) {
+            return Ok(c);
+        }
+        let told = self.shared(&format!("columns of {path:?}"), |s| {
+            let a = s.client.run(&sql::columns(path), 0)?;
+            Ok((a.columns, a.wholes))
+        })?;
+        if let Ok(mut m) = self.columns.lock() {
+            m.insert(key, told.clone());
+        }
+        Ok(told)
+    }
 }
 
 fn entry(name: String, kind: &str, leaf: bool) -> NavEntry {
@@ -321,34 +355,33 @@ fn texts(a: &api::Answer, column: &str) -> Vec<String> {
 const MAX_LISTING: usize = 1_000_000;
 
 impl SfSource {
+    /// The answer of the server to `what`: the one another source of the same question had for the same call and account,
+    /// else that of `ask`.
+    fn shared<T: Clone + Send + Sync + 'static>(
+        &mut self,
+        what: &str,
+        ask: impl FnOnce(&mut Self) -> Result<T, ConnectError>,
+    ) -> Result<T, ConnectError> {
+        let Some(told) = self.told.clone() else {
+            return ask(self);
+        };
+        // (without credentials, `ask` says so)
+        let Ok(c) = self.client.token() else {
+            return ask(self);
+        };
+        told.ask(&&*c.0, what, || ask(self))
+    }
+
     /// The statement of `q`, with the columns its row expressions read
-    /// ([`RemoteQuery::row_columns`]).
+    /// ([`RemoteQuery::typed`]).
     fn statement(&mut self, q: &RemoteQuery) -> Result<sql::Statement, ConnectError> {
-        let columns = q.row_columns(self)?;
+        let columns = q.typed(self)?;
         sql::select(q, &columns).map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))
     }
-}
 
-impl Source for SfSource {
-    fn lookup(
-        &mut self,
-        path: &[String],
-        name: &str,
-        kind: Option<&str>,
-    ) -> Result<Option<NavEntry>, ConnectError> {
-        Ok(match (path.len(), kind) {
-            (0, Some("Database")) => Some(entry(name.to_string(), "Database", false)),
-            (1, Some("Schema")) => Some(entry(name.to_string(), "Schema", false)),
-            (2, Some(k @ ("Table" | "View"))) => Some(entry(name.to_string(), k, true)),
-            _ => None,
-        })
-    }
-
-    fn list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
-        if let Some(l) = self.listings.get(path) {
-            return Ok(l.clone());
-        }
-        let out: Vec<NavEntry> = match path {
+    /// What is at `path`, asked of the server.
+    fn ask_list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
+        Ok(match path {
             [] => {
                 let a = self.client.run(&sql::databases(), MAX_LISTING)?;
                 texts(&a, "name")
@@ -387,21 +420,40 @@ impl Source for SfSource {
                     "Snowflake navigation goes three levels deep (database, schema, table)",
                 ));
             }
-        };
+        })
+    }
+}
+
+impl Source for SfSource {
+    fn lookup(
+        &mut self,
+        path: &[String],
+        name: &str,
+        kind: Option<&str>,
+    ) -> Result<Option<NavEntry>, ConnectError> {
+        Ok(match (path.len(), kind) {
+            (0, Some("Database")) => Some(entry(name.to_string(), "Database", false)),
+            (1, Some("Schema")) => Some(entry(name.to_string(), "Schema", false)),
+            (2, Some(k @ ("Table" | "View"))) => Some(entry(name.to_string(), k, true)),
+            _ => None,
+        })
+    }
+
+    fn list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
+        if let Some(l) = self.listings.get(path) {
+            return Ok(l.clone());
+        }
+        let out = self.shared(&format!("in {path:?}"), |s| s.ask_list(path))?;
         self.listings.insert(path.to_vec(), out.clone());
         Ok(out)
     }
 
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
-        let key = (self.client.host.clone(), path.to_vec());
-        if let Some(c) = self.columns.lock().ok().and_then(|m| m.get(&key).cloned()) {
-            return Ok(c);
-        }
-        let a = self.client.run(&sql::columns(path), 0)?;
-        if let Ok(mut m) = self.columns.lock() {
-            m.insert(key, a.columns.clone());
-        }
-        Ok(a.columns)
+        self.described(path).map(|(columns, _)| columns)
+    }
+
+    fn whole_decimals(&mut self, path: &[String]) -> Result<Vec<String>, ConnectError> {
+        self.described(path).map(|(_, wholes)| wholes)
     }
 
     fn fetch(&mut self, q: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
@@ -426,6 +478,10 @@ impl Source for SfSource {
     }
 
     fn folds_group(&self) -> bool {
+        true
+    }
+
+    fn folds_having(&self) -> bool {
         true
     }
 
@@ -476,6 +532,7 @@ impl Source for SfSource {
             columns: Arc::clone(&self.columns),
             listings: HashMap::new(),
             native: Some(st),
+            told: None,
         })))
     }
 }

@@ -53,10 +53,42 @@ struct FaceUse {
     gids: BTreeSet<u16>,
     /// What each glyph stands for (the ToUnicode map).
     uni: BTreeMap<u16, String>,
+    /// The codes after the last glyph's: each a glyph that stands for other letters than its own, with them
+    /// and their width (font units).
+    more: Vec<(u16, String, u16)>,
     /// Advance widths (font units), for the TJ adjustments.
     adv: BTreeMap<u16, u16>,
     /// A CFF face embedded whole: the face as a file of its own (else a TrueType subset).
     whole: Option<Vec<u8>>,
+}
+
+impl FaceUse {
+    /// The code `glyph` is written with and its width (font units): its number, or a code of its own when it
+    /// stands for other letters than the glyph does by itself, as wide as all that draws them, so that
+    /// each letter is copied as it was written and no gap is taken for a space.
+    fn code(&mut self, glyph: &crate::fonts::VecGlyph) -> (u16, u16) {
+        let own = (glyph.gid, self.adv.get(&glyph.gid).copied().unwrap_or(0));
+        let Some(said) = &glyph.text else { return own };
+        // (a CFF face embedded whole takes its glyphs' numbers only)
+        if self.whole.is_some() {
+            let letters = self.uni.entry(glyph.gid);
+            letters.or_insert_with(|| said.letters.to_string());
+            return own;
+        }
+        let units = (said.wide * f32::from(self.info.upem.max(1))).round();
+        let wide = units.clamp(0.0, f32::from(u16::MAX)) as u16;
+        let same = |(g, t, w): &(u16, String, u16)| *g == glyph.gid && *w == wide && **t == *said.letters;
+        let known = self.more.iter().position(same);
+        let at = known.unwrap_or(self.more.len());
+        let code = usize::from(self.info.num_glyphs).checked_add(at);
+        let Some(code) = code.and_then(|c| u16::try_from(c).ok()) else {
+            return own;
+        };
+        if known.is_none() {
+            self.more.push((glyph.gid, said.letters.to_string(), wide));
+        }
+        (code, wide)
+    }
 }
 
 struct Doc<'a> {
@@ -733,6 +765,7 @@ impl<'a> Doc<'a> {
                 info,
                 gids: BTreeSet::new(),
                 uni: BTreeMap::new(),
+                more: Vec::new(),
                 adv: BTreeMap::new(),
                 whole,
             }
@@ -950,10 +983,19 @@ impl<'a> Doc<'a> {
                     num(*h)
                 );
                 match body {
-                    LayerBody::Raster(pm) => {
+                    LayerBody::Raster(pm, links) => {
                         self.open_graphic(out);
                         self.image(out, pm, 0.0, 0.0, *w, *h, *opacity);
                         out.push_str("EMC\n");
+                        // what it shows is a picture: a click still follows its links
+                        for (to, rect) in links {
+                            let link = Part::Link {
+                                to: to.clone(),
+                                rect: *rect,
+                            };
+                            self.op(out, &Op::Begin(link));
+                            self.op(out, &Op::End);
+                        }
                     }
                     LayerBody::Vector(inner) if *opacity >= 0.999 => self.ops(out, inner),
                     LayerBody::Vector(inner) => {
@@ -1141,9 +1183,13 @@ impl<'a> Doc<'a> {
             pass: true,
             ..top.clone()
         };
-        if let Part::Header { title } = part {
+        if let Part::Header { title, lang } = part {
             let role = if *title { "H2" } else { "P" };
-            let frame = self.front(role).map_or(pass, |e| Frame::new(e, role));
+            let e = self.front(role);
+            if let Some(e) = e.and_then(|e| self.elems.get_mut(e)) {
+                e.lang = *lang;
+            }
+            let frame = e.map_or(pass, |e| Frame::new(e, role));
             self.stack.push(frame);
             return;
         }
@@ -1271,20 +1317,31 @@ impl<'a> Doc<'a> {
             return;
         }
         let size = t.size.max(0.0);
+        // the dots of a letter and the marks over it are shapes, drawn after the letters: its other glyph
+        // says it, and a reader would take each for a letter of its own
+        let (beside, letters): (Vec<_>, Vec<_>) = match t.glyphs.iter().any(|g| g.within) {
+            true => t.glyphs.iter().cloned().partition(|g| g.within),
+            false => (Vec::new(), Vec::new()),
+        };
+        let glyphs = if beside.is_empty() { &t.glyphs } else { &letters };
         // segments of one face and one baseline offset
         let mut i = 0usize;
         let mut outlined = false;
-        while let Some(first) = t.glyphs.get(i) {
+        while let Some(first) = glyphs.get(i) {
             let mut j = i + 1;
-            while let Some(g) = t.glyphs.get(j) {
-                if g.face != first.face || (g.y - first.y).abs() > 1e-3 {
+            while let Some(g) = glyphs.get(j) {
+                if g.face != first.face || g.coloured != first.coloured || (g.y - first.y).abs() > 1e-3 {
                     break;
                 }
                 j += 1;
             }
-            let seg = t.glyphs.get(i..j).unwrap_or(&[]);
+            let seg = glyphs.get(i..j).unwrap_or(&[]);
+            if first.coloured {
+                self.in_colours(out, t, seg, size);
+            }
             match first.face {
                 Some(f) if self.face(f) => self.text_segment(out, t, f, seg, size),
+                Some(_) if first.coloured => outlined = true,
                 face => {
                     outlined |= face.is_some();
                     self.outlines(out, t, face, seg, size);
@@ -1292,8 +1349,35 @@ impl<'a> Doc<'a> {
             }
             i = j;
         }
+        for g in beside.chunk_by(|a, b| a.face == b.face) {
+            let face = g.first().and_then(|g| g.face);
+            self.outlines(out, t, face, g, size);
+        }
         if outlined {
             self.invisible(out, t, size);
+        }
+    }
+
+    /// Draws glyphs that have colours of their own as images; their text is written over them, unseen.
+    fn in_colours(&mut self, out: &mut String, t: &TextOp, seg: &[crate::fonts::VecGlyph], size: f32) {
+        for g in seg {
+            // (four times the pixels of the page, each picture written once)
+            let em = ((size * 4.0 / 32.0).ceil() * 32.0).clamp(64.0, 512.0);
+            let Some(p) = self.fonts.picture(g.face, g.gid, em, t.color) else {
+                continue;
+            };
+            let name = self.picture(&p.img);
+            let (w, h) = (p.img.width() as f32, p.img.height() as f32);
+            let k = size / p.em.max(1.0);
+            // an image fills the unit square, its first row at the top
+            let at =
+                t.tf.pre_translate(g.x, -g.y)
+                    .pre_scale(k, k)
+                    .pre_translate(p.at.0, p.at.1 + h)
+                    .pre_scale(w, -h);
+            out.push_str("q ");
+            self.with_gs(out, t.alpha, t.alpha);
+            let _ = writeln!(out, "{} cm /{name} Do Q", matrix(&at));
         }
     }
 
@@ -1345,36 +1429,33 @@ impl<'a> Doc<'a> {
                 fu.uni.entry(g).or_insert_with(|| c.to_string());
             }
         }
-        // a joined letter's glyph is not the letter's own. The glyphs stay in the order they are drawn:
-        // readers put text written from right to left back in order from their places
-        for g in seg {
-            let chars: String = g.chars.iter().filter(|c| **c != '\0').collect();
-            if !chars.is_empty() {
-                fu.uni.entry(g.gid).or_insert(chars);
-            }
-        }
+        let codes: Vec<(u16, u16)> = seg.iter().map(|g| fu.code(g)).collect();
+        // (the glyphs stay in the order they are drawn: readers put text written from right to left back in
+        // order from their places)
         let name = fu.name.clone();
         let mut tj = String::new();
         let mut prev: Option<(f32, u16)> = None;
-        for g in seg {
-            if let Some((px, pg)) = prev {
-                let font_adv = f32::from(fu.adv.get(&pg).copied().unwrap_or(0)) / upem;
+        for (g, (code, wide)) in seg.iter().zip(codes) {
+            if let Some((px, before)) = prev {
+                let font_adv = f32::from(before) / upem;
                 let want = if size > 0.0 { (g.x - px) / size } else { 0.0 };
                 let adj = -(want - font_adv) * 1000.0;
                 if adj.abs() > 0.05 {
                     let _ = write!(tj, "> {} <", num(adj));
                 }
             }
-            let _ = write!(tj, "{:04X}", g.gid);
-            prev = Some((g.x, g.gid));
+            let _ = write!(tj, "{code:04X}");
+            prev = Some((g.x, wide));
         }
         let tm = glyph_tf(t, first.x, first.y, size);
         out.push_str("q ");
         self.with_gs(out, t.alpha, t.alpha);
         let _ = writeln!(
             out,
-            "{} rg BT /{name} 1 Tf {} Tm [<{tj}>] TJ ET Q",
+            "{} rg BT {}/{name} 1 Tf {} Tm [<{tj}>] TJ ET Q",
             color(t.color),
+            // (drawn already, in its colours)
+            if first.coloured { "3 Tr " } else { "" },
             matrix(&tm)
         );
     }
@@ -1388,7 +1469,7 @@ impl<'a> Doc<'a> {
         seg: &[crate::fonts::VecGlyph],
         size: f32,
     ) {
-        for g in seg {
+        for g in seg.iter().filter(|g| !g.coloured) {
             let Some((path, upem)) = self.fonts.glyph_outline(face, g.gid) else {
                 continue;
             };
@@ -1508,10 +1589,24 @@ impl<'a> Doc<'a> {
             for (g, a) in &f.adv {
                 let _ = write!(w, "{g} [{}] ", num(f32::from(*a) * k));
             }
+            let code = |i: usize| u16::try_from(usize::from(f.info.num_glyphs).saturating_add(i)).ok();
+            for (i, (_, _, a)) in f.more.iter().enumerate() {
+                if let Some(c) = code(i) {
+                    let _ = write!(w, "{c} [{}] ", num(f32::from(*a) * k));
+                }
+            }
             let (cid_type, gid_map) = if f.whole.is_some() {
-                ("CIDFontType0", "")
+                ("CIDFontType0", String::new())
+            } else if f.more.is_empty() {
+                ("CIDFontType2", " /CIDToGIDMap /Identity".to_string())
             } else {
-                ("CIDFontType2", " /CIDToGIDMap /Identity")
+                // each glyph at its number, then those of the codes past the last one
+                let all = (0..f.info.num_glyphs).chain(f.more.iter().map(|(g, ..)| *g));
+                let map: Vec<u8> = all.flat_map(u16::to_be_bytes).collect();
+                (
+                    "CIDFontType2",
+                    format!(" /CIDToGIDMap {} 0 R", self.stream("", &map)),
+                )
             };
             let cid = self.add(
                 format!(
@@ -1522,6 +1617,12 @@ impl<'a> Doc<'a> {
             // every glyph drawn maps to text (a glyph that no character of its run maps to,
             // such as a ligature, reads as the replacement character)
             let mut uni = f.uni.clone();
+            for (i, (g, text, _)) in f.more.iter().enumerate() {
+                if let Some(c) = code(i) {
+                    uni.insert(c, text.clone());
+                }
+                uni.entry(*g).or_insert_with(|| text.clone());
+            }
             for g in &f.gids {
                 uni.entry(*g).or_insert_with(|| "\u{fffd}".to_string());
             }

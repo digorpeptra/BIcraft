@@ -138,6 +138,18 @@ pub fn typed_rows(
     rows: Vec<Vec<Value>>,
     value: impl Fn(&Value, RemoteType) -> Result<RemoteValue, String>,
 ) -> Result<RemoteRows, ConnectError> {
+    typed_rows_after(product, 0, columns, rows, value)
+}
+
+/// [`typed_rows`] of a part of a result that `before` rows come before: an error says the row's place in the whole.
+pub fn typed_rows_after(
+    product: &str,
+    before: usize,
+    columns: Vec<RemoteColumn>,
+    rows: Vec<Vec<Value>>,
+    value: impl Fn(&Value, RemoteType) -> Result<RemoteValue, String>,
+) -> Result<RemoteRows, ConnectError> {
+    let place = |ri: usize| before.saturating_add(ri).saturating_add(1);
     let width = columns.len();
     let mut out_rows = Vec::with_capacity(rows.len());
     for (ri, r) in rows.into_iter().enumerate() {
@@ -146,7 +158,7 @@ pub fn typed_rows(
                 ConnectErrorKind::Network,
                 format!(
                     "{product}: row {} has {} values for {width} columns",
-                    ri + 1,
+                    place(ri),
                     r.len()
                 ),
             ));
@@ -156,7 +168,7 @@ pub fn typed_rows(
             out.push(value(v, c.ty).map_err(|e| {
                 ConnectError::new(
                     ConnectErrorKind::DataSource,
-                    format!("{product}: column `{}`, row {}: {e}", c.name, ri + 1),
+                    format!("{product}: column `{}`, row {}: {e}", c.name, place(ri)),
                 )
             })?);
         }

@@ -386,7 +386,7 @@ fn value_from_text(interp: &mut Interp, a: &[Value]) -> Res<Value> {
             None => Value::DateTime(ticks),
         });
     }
-    if let Some(ticks) = convert::time_from_text(t) {
+    if let Some(ticks) = convert::time_from_text(t, &c) {
         return Ok(Value::Time(ticks));
     }
     if t.contains(':')
@@ -525,59 +525,6 @@ pub(crate) fn binary(v: &Value) -> Res<Rc<Vec<u8>>> {
     }
 }
 
-fn b64_val(c: u8) -> Option<u32> {
-    Some(u32::from(match c {
-        b'A'..=b'Z' => c - b'A',
-        b'a'..=b'z' => c - b'a' + 26,
-        b'0'..=b'9' => c - b'0' + 52,
-        b'+' | b'-' => 62,
-        b'/' | b'_' => 63,
-        _ => return None,
-    }))
-}
-
-pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(s.len() / 4 * 3);
-    let mut acc = 0u32;
-    let mut bits = 0u32;
-    for c in s.bytes() {
-        if c.is_ascii_whitespace() {
-            continue;
-        }
-        if c == b'=' {
-            break;
-        }
-        acc = (acc << 6) | b64_val(c)?;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    Some(out)
-}
-
-pub(crate) fn base64_encode(b: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut s = String::with_capacity(b.len().div_ceil(3) * 4);
-    for chunk in b.chunks(3) {
-        let n = chunk
-            .iter()
-            .enumerate()
-            .fold(0u32, |acc, (i, x)| acc | (u32::from(*x) << (16 - 8 * i)));
-        for i in 0..4 {
-            if i <= chunk.len() {
-                let idx = ((n >> (18 - 6 * i)) & 63) as usize;
-                s.push(char::from(T.get(idx).copied().unwrap_or(b'A')));
-            } else {
-                s.push('=');
-            }
-        }
-    }
-    s
-}
-
 pub(crate) fn binary_from_text(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let Some(t) = opt_text(arg(a, 0))? else {
         return Ok(Value::Null);
@@ -599,7 +546,7 @@ pub(crate) fn binary_from_text(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         }
         out
     } else {
-        match base64_decode(t) {
+        match bicraft_env::encode::unbase64(t) {
             Some(b) => b,
             None => return err("DataFormat.Error", "The text is not valid base64."),
         }
@@ -613,11 +560,9 @@ pub(crate) fn binary_to_text(_: &mut Interp, a: &[Value]) -> Res<Value> {
     }
     let b = binary(arg(a, 0))?;
     if opt_number(arg(a, 1))? == Some(1.0) {
-        return Ok(Value::text(
-            b.iter().map(|x| format!("{x:02x}")).collect::<String>(),
-        ));
+        return Ok(Value::text(bicraft_env::encode::hex(&b)));
     }
-    Ok(Value::text(base64_encode(&b)))
+    Ok(Value::text(bicraft_env::encode::base64(&b)))
 }
 
 fn binary_from_list(_: &mut Interp, a: &[Value]) -> Res<Value> {

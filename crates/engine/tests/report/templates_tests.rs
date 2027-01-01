@@ -157,7 +157,7 @@ fn template_list_lists_every_template_in_each_language() {
             .execute_shared("template.list", &json!({"lang": lang}), None)
             .unwrap();
         let list = v["templates"].as_array().unwrap();
-        assert_eq!(list.len(), 15, "{lang}");
+        assert_eq!(list.len(), 20, "{lang}");
         let categories: Vec<&str> = v["categories"]
             .as_array()
             .unwrap()
@@ -345,4 +345,44 @@ fn a_french_template_draws_its_charts_numbers_and_dates_in_french() {
     let en = energy_cost_texts("en");
     assert!(has(&en, &|t| t.starts_with("Jan ")), "{en:?}");
     assert!(has(&en, &decimal_percent('.')), "{en:?}");
+}
+
+/// A grid whose headings are text boxes beside it keeps its columns under them when its page is read from right to left: 21:00
+/// stood over midnight's, and the heaviest risks under the lightest (G463).
+#[test]
+fn a_grid_stays_under_its_headings_from_right_to_left() {
+    for (id, marks) in [("care", "value.4"), ("project-portfolio", "value.7")] {
+        for lang in ["en", "fr"] {
+            let mut s = Session::new();
+            run(&mut s, "template.new", json!({"id": id, "lang": lang}));
+            let pages: Vec<String> = s
+                .report
+                .as_ref()
+                .unwrap()
+                .pages
+                .iter()
+                .map(|p| p.name.clone())
+                .collect();
+            for page in pages {
+                run(
+                    &mut s,
+                    "page.set_direction",
+                    json!({"page": page, "direction": "rtl"}),
+                );
+            }
+            let snap = s.snapshot();
+            let visuals = snap["report"]["pages"].as_array().unwrap().iter();
+            let visuals = visuals.flat_map(|p| p["visuals"].as_array().unwrap());
+            let (mut grids, mut turned) = (0, 0);
+            for v in visuals {
+                let rtl = v["rtl"] == true;
+                turned += usize::from(rtl);
+                if v["spec"].to_string().contains(marks) {
+                    grids += 1;
+                    assert!(!rtl, "{id} {lang}: {}", v["name"]);
+                }
+            }
+            assert!(grids == 1 && turned > 0, "{id} {lang}: {grids} {turned}");
+        }
+    }
 }

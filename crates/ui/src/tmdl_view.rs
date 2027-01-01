@@ -153,6 +153,8 @@ pub struct ScriptTab {
     pub id: u64,
     pub name: String,
     pub text: String,
+    /// The revision whose objects the text was scripted from (`None`: it was typed, or read from a file).
+    pub read: Option<u64>,
     pub applying: bool,
     pub note: Option<Note>,
     /// The last `tmdl.check` of the text, and the text hash it was for.
@@ -208,7 +210,7 @@ pub struct TmdlView {
     seen: Option<u64>,
     changed_at: f64,
     /// The editor's coloured text, by the hash of what it was laid out from.
-    job: Option<(u64, egui::text::LayoutJob)>,
+    job: Option<crate::laid_text::LaidText>,
 }
 
 /// The view's tree of the model ([`crate::model_explorer`]), on its Model tab at first.
@@ -255,6 +257,7 @@ impl TmdlView {
             id: self.next,
             name,
             text,
+            read: None,
             applying: false,
             note: None,
             check: None,
@@ -670,17 +673,15 @@ pub fn apply(app: &mut App) {
 /// Applies `script`, the text of tab `id`; without `upgrade`, one that needs a higher
 /// compatibility level is refused, and [`answer`] then asks.
 pub fn apply_script(app: &mut App, id: u64, script: String, upgrade: bool) {
+    let mut params = json!({"script": script, "upgrade": upgrade});
     if let Some(tab) = app.cmd.tmdl.by_id(id) {
         tab.applying = true;
         tab.note = None;
+        if let Some(read) = tab.read {
+            params[crate::actions::READ_REVISION] = json!(read);
+        }
     }
-    let sent = app.run(
-        Call {
-            id: APPLY,
-            params: json!({"script": script, "upgrade": upgrade}),
-        },
-        Then::Tmdl(Step::Apply(id)),
-    );
+    let sent = app.run(Call { id: APPLY, params }, Then::Tmdl(Step::Apply(id)));
     if !sent && let Some(t) = app.cmd.tmdl.by_id(id) {
         t.applying = false;
     }
@@ -785,11 +786,14 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
         Step::Script => match r {
             Ok(v) => {
                 adopt(app);
+                let read = app.shared_revision();
                 let text = v.get("script").and_then(Value::as_str).unwrap_or("").to_string();
                 if !app.cmd.tmdl.put(l, text) {
                     app.status = l
                         .t("Close a script tab first.", "Fermez d'abord un onglet de script.")
                         .to_string();
+                } else if let Some(tab) = app.cmd.tmdl.tabs.get_mut(app.cmd.tmdl.active) {
+                    tab.read = read;
                 }
             }
             Err(e) => app.status = crate::app::clip(&crate::engine_words::said(l, &e), 300),
@@ -1336,13 +1340,11 @@ fn editor_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
                         under.hash(&mut hs);
                         find.hash(&mut hs);
                         let key = hs.finish();
-                        if job.as_ref().is_none_or(|(k, _)| *k != key) {
+                        crate::laid_text::layout(ui, job, key, || {
                             let tk = Tokens::get(ui.ctx());
                             let marks = crate::dax_query_tools::marks(find.as_ref(), s, &tk);
-                            *job = Some((key, tmdl_job(s, &tk, under, wrap, &marks)));
-                        }
-                        let laid = job.as_ref().map(|(_, j)| j.clone()).unwrap_or_default();
-                        ui.fonts_mut(|f| f.layout_job(laid))
+                            tmdl_job(s, &tk, under, wrap, &marks)
+                        })
                     };
                     let o = crate::text_box::TextEdit::multiline(&mut tab.text)
                         .id(id)

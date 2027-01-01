@@ -32,9 +32,10 @@ class Element extends Node {
     const m = sel.split(',').map(s => s.trim()); return this.all().filter(e => m.some(s => s === e.tagName || (s.startsWith('.') && (e.attrs.class || '').split(' ').includes(s.slice(1))))); }
   querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
   // a canvas measures with the widths a case gives (its `widths`: by weight, a character's in em, and what a
-  // pair of them adds), else none does
-  getContext() { return WIDTHS && { font: '', measureText(s) { const m = /(?:(\d+) )?([\d.]+)px/.exec(this.font), w = Number(m[1] || 400), t = WIDTHS[w >= 700 ? 700 : w >= 600 ? 600 : 400];
-    return { width: Array.from(s).reduce((a, c, i, all) => a + (t[c] === undefined ? 0.56 : t[c]) + (i && t[all[i - 1] + c] || 0), 0) * Number(m[2]) }; } }; }
+  // pair of them adds; `faces`, the same for the font lists that start with a name, `italic` before it when they
+  // are), else none does
+  getContext() { return WIDTHS && { font: '', measureText(s) { const m = /^(italic )?(?:(\d+) )?([\d.]+)px "?([^",]*)/.exec(this.font), w = Number(m[2] || 400), all = (WIDTHS.faces || {})[(m[1] || '') + m[4]] || WIDTHS, t = all[w >= 700 ? 700 : w >= 600 ? 600 : 400];
+    return { width: Array.from(s).reduce((a, c, i, chars) => a + (t[c] === undefined ? 0.56 : t[c]) + (i && t[chars[i - 1] + c] || 0), 0) * Number(m[3]) }; } }; }
   getBoundingClientRect() { return { left: 0, top: 0, width: 0, height: 0 }; } focus() {} contains() { return false; } }
 class SVGElement extends Element {
   // a rectangle's own box, and where the groups around it move it
@@ -123,7 +124,7 @@ for (const c of JSON.parse(fs.readFileSync(process.argv[3], 'utf8'))) {
     continue;
   }
   if (c.formats) {
-    out.push(c.formats.map(f => { P.S.snap = { model: { culture: f.culture, date_names: f.date_names } }; return P.fmtCell(f.value, { fmt: f.format, kind: f.kind, type: f.type }, P.renderCtx(), false); }));
+    out.push(c.formats.map(f => { P.S.snap = { model: f.model }; return P.fmtCell(f.value, { fmt: P.plainFormat(f.format), kind: f.kind, type: f.type }, P.renderCtx(), f.short === true); }));
     continue;
   }
   // what a chart says of itself, and its values as a table: each cell's tag, scope and text
@@ -235,7 +236,7 @@ pub fn draw_with_node(cases: &serde_json::Value) -> Option<Vec<serde_json::Value
         .replace("const IX_TOKEN =", "let IX_TOKEN =")
         .replace(
         anchor,
-        "globalThis.P = { S, buildRendered, renderCtx, SCROLLED, SM_WIN, ownDrawing, rtlDrawing, drawnPopup, TIP, PLOT, renderKind, ownDrawn, fmtCell, smallMarks, tellVisual, chartReads, readText, sendTo: f => { IX_TOKEN = 't'; ixSend = f; } };",
+        "globalThis.P = { S, buildRendered, renderCtx, SCROLLED, SM_WIN, ownDrawing, rtlDrawing, drawnPopup, TIP, PLOT, renderKind, ownDrawn, fmtCell, smallMarks, tellVisual, chartReads, readText, plainFormat, sendTo: f => { IX_TOKEN = 't'; ixSend = f; } };",
     );
     let dir = crate::tempdir::TempDir::new("view-page");
     let (page, harness, input, output) = (

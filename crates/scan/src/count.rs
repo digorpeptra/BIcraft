@@ -1,13 +1,14 @@
 //! What the scans read, counted: the scans, the blocks and values taken out of the columns and the
-//! passes over them (`docs/dev/ci.md`, "The engine's work, counted"). A test compares the counts of some
+//! passes over them (`docs/dev/checks.md`, "The engine's work, counted"). A test compares the counts of some
 //! sixty questions with a reviewed file, since a machine shared with others times nothing well.
 //!
 //! Role: measure column
 //!
 //! Only the feature `count-work`, which the engine's tests turn on, counts: without it the hooks
-//! are empty and a build has nothing of them. The counts belong to the thread that reads. With one
+//! are empty and a build has nothing of them. The counts belong to the thread that reads, and those of a
+//! loop's tasks go to the thread that started it ([`Shared`]): work done twice by two of them is seen. With one
 //! thread asked for ([`super::set_threads`]), the feature runs every task of a loop on the thread that
-//! started it, so that they are the whole work and the same on every machine.
+//! started it, so that they are the same on every machine.
 
 #[cfg(feature = "count-work")]
 use std::{cell::RefCell, collections::HashMap};
@@ -36,6 +37,52 @@ thread_local! {
 #[cfg(feature = "count-work")]
 pub fn take() -> Work {
     WORK.with(|w| w.take().0)
+}
+
+/// What the tasks of a loop read on other threads than the one that started it.
+#[derive(Default)]
+pub(crate) struct Shared {
+    #[cfg(feature = "count-work")]
+    read: std::sync::Mutex<Work>,
+}
+
+impl Shared {
+    /// Runs a task, whose reads on this thread are kept for the one that started the loop.
+    #[inline(always)]
+    pub fn task(&self, f: impl FnOnce()) {
+        #[cfg(feature = "count-work")]
+        let before = WORK.with(RefCell::take);
+        f();
+        #[cfg(feature = "count-work")]
+        {
+            let own = WORK.with(|w| w.replace(before).0);
+            let mut all = self.read.lock().unwrap_or_else(|e| e.into_inner());
+            *all = all.with(own);
+        }
+    }
+
+    /// Adds what the tasks read to the counts of this thread, the one that started them.
+    #[inline(always)]
+    pub fn give(&self) {
+        #[cfg(feature = "count-work")]
+        WORK.with(|w| {
+            let mut all = self.read.lock().unwrap_or_else(|e| e.into_inner());
+            let work = &mut w.borrow_mut().0;
+            *work = work.with(std::mem::take(&mut *all));
+        });
+    }
+}
+
+#[cfg(feature = "count-work")]
+impl Work {
+    fn with(self, other: Work) -> Work {
+        Work {
+            scans: self.scans.saturating_add(other.scans),
+            passes: self.passes.saturating_add(other.passes),
+            blocks: self.blocks.saturating_add(other.blocks),
+            values: self.values.saturating_add(other.values),
+        }
+    }
 }
 
 /// A scan starts.

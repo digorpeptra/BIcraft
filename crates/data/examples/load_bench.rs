@@ -98,6 +98,10 @@ impl Source for Rows {
             fields: vec![("Schema".into(), "dbo".into()), ("Item".into(), "Ventes".into())],
         }])
     }
+    fn fields(&self, path: &[String]) -> &'static [&'static str] {
+        if path.is_empty() { &["Schema", "Item"] } else { &[] }
+    }
+
     fn columns(&mut self, _: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
         Ok(columns(self.typed))
     }

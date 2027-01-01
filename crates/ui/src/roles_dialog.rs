@@ -8,9 +8,11 @@
 //! formula bar's colours and completion). A filter that the default editor cannot show opens in
 //! the DAX editor; switching back then warns that it is lost. Check runs `role.check_filter`
 //! (nothing saved) and lists the errors and warnings with an icon and words; Revert goes back to
-//! the saved filter; Save runs `role.set_filter`. The table's object-level security stays here
+//! the saved filter; Save runs `role.set_filter`. A filter not saved is kept as typed when another role or
+//! table is chosen or the dialog closed, and marked "not saved" in the lists. The table's object-level security stays here
 //! (`role.set_permission`: Hide table, and Hide per column). The dialog reads the snapshot's
-//! `model.security` (docs/dev/view-snapshot.md), so it shows what the engine holds.
+//! `model.security` (docs/dev/interface.md, "Names and lists for the forms and the panes"), so it shows what the
+//! engine holds.
 
 use std::sync::Arc;
 
@@ -108,6 +110,10 @@ pub struct Dialog {
     /// The table shown.
     pub table: Option<String>,
     pub editor: Option<Editor>,
+    /// The filters typed and not saved of the other roles and tables.
+    pub drafts: Vec<Editor>,
+    /// The role just added, duplicated or renamed: shown once the model has it.
+    pub wanted: Option<String>,
     /// The table's columns are listed (object-level security).
     pub columns_open: bool,
 }
@@ -245,8 +251,10 @@ pub fn open(app: &mut App, role: Option<&str>) {
         .and_then(|r| all.iter().find(|x| x.eq_ignore_ascii_case(r)))
         .or_else(|| all.first())
         .cloned();
+    let drafts = std::mem::take(&mut app.cmd.role_drafts);
     app.cmd.roles = Some(Dialog {
         role,
+        drafts,
         ..Dialog::default()
     });
 }
@@ -276,6 +284,44 @@ impl Editor {
             Mode::Default => role_filter::to_dax(&self.rows, &|c: &str| column_type(types, c)),
             Mode::Dax => self.dax.text.trim().to_string(),
         }
+    }
+
+    fn is_for(&self, role: &str, table: &str) -> bool {
+        self.role.eq_ignore_ascii_case(role) && self.table.eq_ignore_ascii_case(table)
+    }
+}
+
+impl Dialog {
+    /// Puts the editor shown aside when its filter is not saved.
+    fn put_aside(&mut self, rows: &[TableRow]) {
+        let Some(e) = self.editor.take() else { return };
+        let types = rows.iter().find(|r| r.table.eq_ignore_ascii_case(&e.table));
+        let draft = e.draft(types.map_or(&[], |r| r.types.as_slice()));
+        if draft.trim() != e.saved.trim() {
+            self.drafts.retain(|d| !d.is_for(&e.role, &e.table));
+            self.drafts.push(e);
+        }
+    }
+
+    /// The editor of `row`'s filter in `role`: the one put aside, else the saved filter's.
+    fn take_up(&mut self, role: &str, row: &TableRow) -> Editor {
+        match self.drafts.iter().position(|d| d.is_for(role, &row.table)) {
+            Some(i) => {
+                let mut e = self.drafts.remove(i);
+                e.saved = row.filter.clone();
+                e.saving = false;
+                e.checking = false;
+                e
+            }
+            None => Editor::of(role, row),
+        }
+    }
+
+    /// Whether a filter of `role`, on `table` when given, was typed and not saved.
+    fn has_draft(&self, role: &str, table: Option<&str>) -> bool {
+        self.drafts.iter().any(|d| {
+            d.role.eq_ignore_ascii_case(role) && table.is_none_or(|t| d.table.eq_ignore_ascii_case(t))
+        })
     }
 }
 
@@ -307,9 +353,12 @@ fn diag_of(d: &Value, l: Lang) -> Diag {
 /// The answers of Check and Save.
 pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
     let l = app.lang;
-    let Some(e) = app.cmd.roles.as_mut().and_then(|d| d.editor.as_mut()) else {
-        return;
-    };
+    let Some(d) = app.cmd.roles.as_mut() else { return };
+    // saved after another table was chosen: no longer a draft
+    if let (Step::Save(n), Ok(_)) = (step, &r) {
+        d.drafts.retain(|e| !(e.saving && e.edit == n));
+    }
+    let Some(e) = d.editor.as_mut() else { return };
     match step {
         Step::Check(n) if n == e.edit => {
             e.checking = false;
@@ -358,6 +407,8 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
 struct Complete {
     names: Names,
     funcs: Arc<(Vec<Func>, Vec<String>)>,
+    /// The snapshot, for the signatures of the model's own functions.
+    snap: Option<Arc<Value>>,
 }
 
 /// Draws the dialog when it is open.
@@ -367,6 +418,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     };
     let l = app.lang;
     let all = roles(app);
+    let known = |r: &str| all.iter().any(|x| x.eq_ignore_ascii_case(r));
+    if d.wanted.as_deref().is_some_and(known) {
+        d.role = d.wanted.take();
+    }
     // a role removed (or renamed) elsewhere: show another
     if d.role
         .as_ref()
@@ -388,13 +443,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .and_then(|t| table_rows.iter().find(|r| r.table.eq_ignore_ascii_case(t)));
     match (&d.role, row) {
         (Some(role), Some(row)) => {
-            if d.editor.as_ref().is_none_or(|e| {
-                !e.role.eq_ignore_ascii_case(role) || !e.table.eq_ignore_ascii_case(&row.table)
-            }) {
-                d.editor = Some(Editor::of(role, row));
+            if d.editor.as_ref().is_none_or(|e| !e.is_for(role, &row.table)) {
+                let role = role.clone();
+                d.put_aside(&table_rows);
+                d.editor = Some(d.take_up(&role, row));
             }
         }
-        _ => d.editor = None,
+        _ => d.put_aside(&table_rows),
     }
     let complete = match d.editor.as_ref().map(|e| e.mode) {
         Some(Mode::Dax) => Some(Complete {
@@ -404,6 +459,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 .map(|x| crate::formula::names(&x.snap))
                 .unwrap_or_default(),
             funcs: crate::formula::functions(app),
+            snap: app.loaded.as_ref().map(|x| Arc::clone(&x.snap)),
         }),
         _ => None,
     };
@@ -434,7 +490,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     if crate::keyboard::escape(ctx) {
         close = true;
     }
-    app.cmd.roles = (open && !close).then_some(d);
+    if open && !close {
+        app.cmd.roles = Some(d);
+    } else {
+        d.put_aside(&table_rows);
+        app.cmd.role_drafts = d.drafts;
+    }
     for (c, then) in calls {
         app.run(c, then);
     }
@@ -496,7 +557,9 @@ fn roles_ui(ui: &mut Ui, cx: &mut Cx<'_>) {
                 if ui.selectable_label(on, r.as_str()).clicked() && !on {
                     cx.d.role = Some(r.clone());
                     cx.d.renaming = None;
-                    cx.d.editor = None;
+                }
+                if cx.d.has_draft(r, None) {
+                    not_saved(ui, l);
                 }
             }
         });
@@ -541,22 +604,35 @@ fn roles_ui(ui: &mut Ui, cx: &mut Cx<'_>) {
                 }
                 if (apply || (enter && ok)) && !typed.contains(',') {
                     cx.run("role.rename", json!({"name": role, "new_name": typed}));
-                    cx.d.role = Some(typed.clone());
-                    if let Some(e) = cx.d.editor.as_mut() {
-                        e.role = typed;
+                    let of = |e: &Editor| e.role.eq_ignore_ascii_case(&role);
+                    for e in cx.d.editor.iter_mut().chain(&mut cx.d.drafts).filter(|e| of(e)) {
+                        e.role = typed.clone();
                     }
+                    cx.d.wanted = Some(typed);
                     cx.d.renaming = None;
                 } else if cancel {
                     cx.d.renaming = None;
                 }
             }
             None => {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button(l.t("Rename", "Renommer")).clicked() {
                         cx.d.renaming = Some(role.clone());
                     }
+                    let copy = ui.button(l.t("Duplicate", "Dupliquer")).on_hover_text(l.t(
+                        "Another role with the same filters and hidden tables and columns, without its members",
+                        "Un autre rôle avec les mêmes filtres et les mêmes tables et colonnes masquées, sans ses membres",
+                    ));
+                    if copy.clicked() {
+                        let name = copy_name(&role, cx.all);
+                        cx.run("role.duplicate", json!({"name": role, "new_name": name}));
+                        cx.d.wanted = Some(name);
+                    }
                     if ui.button(l.t("Delete", "Supprimer")).clicked() {
                         cx.run("role.remove", json!({"name": role}));
+                        let gone = |e: &Editor| e.role.eq_ignore_ascii_case(&role);
+                        cx.d.drafts.retain(|e| !gone(e));
+                        cx.d.editor = cx.d.editor.take().filter(|e| !gone(e));
                     }
                 });
             }
@@ -583,10 +659,27 @@ fn roles_ui(ui: &mut Ui, cx: &mut Cx<'_>) {
         .clicked()
     {
         cx.run("role.add", json!({"name": name}));
-        cx.d.role = Some(name);
+        cx.d.wanted = Some(name);
         cx.d.new_name.clear();
-        cx.d.editor = None;
     }
+}
+
+/// The name of a copy of `role`: the first free of `role 2`, `role 3`…
+fn copy_name(role: &str, all: &[String]) -> String {
+    let taken = |n: &str| all.iter().any(|x| x.eq_ignore_ascii_case(n));
+    (2..=all.len().saturating_add(2))
+        .map(|k| format!("{role} {k}"))
+        .find(|n| !taken(n))
+        .unwrap_or_else(|| role.to_string())
+}
+
+/// The mark of a role or a table with a filter typed and not saved.
+fn not_saved(ui: &mut Ui, l: Lang) {
+    let t = Tokens::get(ui.ctx());
+    ui.horizontal(|ui| {
+        ui.add_space(12.0);
+        icon_word(ui, Icon::Edit, l.t("not saved", "non enregistré"), t.text_dim);
+    });
 }
 
 /// An icon then its word, in `colour` (never colour alone).
@@ -624,7 +717,6 @@ fn tables_ui(ui: &mut Ui, cx: &mut Cx<'_>) {
                 r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &a11y));
                 if r.clicked() && !on {
                     cx.d.table = Some(row.table.clone());
-                    cx.d.editor = None;
                     cx.d.columns_open = false;
                 }
                 if row.hidden || !row.filter.trim().is_empty() {
@@ -636,6 +728,14 @@ fn tables_ui(ui: &mut Ui, cx: &mut Cx<'_>) {
                             icon_word(ui, Icon::Filter, l.t("filtered", "filtrée"), t.text_dim);
                         }
                     });
+                }
+                if cx
+                    .d
+                    .role
+                    .as_deref()
+                    .is_some_and(|r| cx.d.has_draft(r, Some(&row.table)))
+                {
+                    not_saved(ui, l);
                 }
             }
         });
@@ -791,6 +891,7 @@ fn editor_ui(ui: &mut Ui, cx: &mut Cx<'_>) {
                 keywords,
                 home: Some(&row.table),
                 columns_bare: true,
+                snap: complete.and_then(|c| c.snap.as_deref()),
             };
             let current = e.dax.text.trim().to_string();
             let diags: &[Diag] = match &e.verdict {

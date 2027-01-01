@@ -77,6 +77,36 @@ fn read(path: &str) -> Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
+/// A click whose columns are named ("$v:Store[Country]": of the visual `$v`), with their places in the data of the visual; a
+/// total made on the spot, which is named otherwise there, is the last one.
+fn placed(s: &Session, page: &str, mut step: Value, names: &[(String, String)]) -> Value {
+    let at = |v: &mut Value| {
+        let Some((of, field)) = v.as_str().and_then(|v| v.split_once(':')) else {
+            return;
+        };
+        let name = &names.iter().find(|(k, _)| k == of).unwrap().1;
+        let pages = &s.report.as_ref().unwrap().pages;
+        let visual = pages.iter().flat_map(|p| &p.visuals).find(|x| x.name == *name);
+        let data = crate::preview::visual_data(s, page, visual.unwrap());
+        let columns = data["columns"].as_array().unwrap();
+        let plain = field.trim_end_matches(']').rsplit('[').next().unwrap();
+        let found = columns.iter().position(|c| c["name"] == plain);
+        *v = json!(found.unwrap_or(columns.len() - 1));
+    };
+    if step["measure"].is_string() {
+        at(&mut step["measure"]);
+    }
+    for p in step
+        .get_mut("point")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        at(&mut p["c"]);
+    }
+    step
+}
+
 /// Every source, with the session its questions are asked of.
 fn sources(mut each: impl FnMut(&'static str, &mut Session, Vec<Asked>)) {
     for name in [
@@ -124,11 +154,8 @@ fn sources(mut each: impl FnMut(&'static str, &mut Session, Vec<Asked>)) {
                 for (k, v) in &names {
                     p = p.replace(&format!("\"{k}\""), &json!(v).to_string());
                 }
-                let made = run(
-                    &mut s,
-                    step[0].as_str().unwrap(),
-                    serde_json::from_str(&p).unwrap(),
-                );
+                let p = placed(&s, &names[0].1, serde_json::from_str(&p).unwrap(), &names);
+                let made = run(&mut s, step[0].as_str().unwrap(), p);
                 if let (Some(k), Some(v)) = (step[2].as_str(), made["visual"].as_str()) {
                     names.push((format!("${k}"), v.to_string()));
                 }

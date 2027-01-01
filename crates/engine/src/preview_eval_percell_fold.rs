@@ -1,4 +1,4 @@
-//! Members folded for the plan by blocks (`docs/dev/batch-evaluation.md`, "Folds by algebra"): what each member
+//! Members folded for the plan by blocks (`docs/dev/engine.md`, "Folds over members"): what each member
 //! gives is a function of a few aggregations of its rows, computed group by group of the store's own scans and
 //! folded by cell at once, so that no list of the pairs of a cell and a member is made.
 //!
@@ -244,27 +244,47 @@ enum Codes {
 }
 
 impl Extremes {
-    /// The least or the greatest value of the group `g` of `p`; `None`: it is no number.
-    pub(super) fn at(&self, p: &VecPlan, g: usize) -> Option<Quick> {
+    /// The least or the greatest value of each group of `p` from `from` on; `None`: it is no number. The places first, then the
+    /// codes, then the values: each is anywhere in its array, and several are waited for at once.
+    pub(super) fn of_groups(&self, p: &VecPlan, from: usize, out: &mut [Option<Quick>]) {
+        const NONE: u32 = u32::MAX;
+        out.fill(Some(Quick::Blank));
         let Acc::Ranks { min, max, seen, .. } = &p.entry.acc else {
-            return None;
+            return out.fill(None);
         };
         let of = if p.agg == Agg::Min { min } else { max };
-        match (seen.get(g), of.get(g), &self.made) {
-            (Some(true), Some(r), Some(made)) => made.get(*r as usize).copied().flatten(),
-            (Some(true), Some(r), None) => self.value(*r as usize),
-            _ => Some(Quick::Blank),
+        let (of, seen) = (of.get(from..).unwrap_or(&[]), seen.get(from..).unwrap_or(&[]));
+        let mut found = [NONE; 256];
+        let met = of.chunks(found.len()).zip(seen.chunks(found.len()));
+        for ((of, seen), out) in met.zip(out.chunks_mut(found.len())) {
+            let place = |r: u32| match &self.made {
+                Some(_) => r,
+                None => self.code(r as usize),
+            };
+            for ((slot, r), seen) in found.iter_mut().zip(of).zip(seen) {
+                *slot = if *seen { place(*r) } else { NONE };
+            }
+            for (v, k) in out.iter_mut().zip(&found).filter(|(_, k)| **k != NONE) {
+                *v = match &self.made {
+                    Some(made) => made.get(*k as usize).copied().flatten(),
+                    None => quick(&V::of_code(&self.d.values, *k)),
+                };
+            }
         }
     }
 
-    /// The value at a place.
-    fn value(&self, place: usize) -> Option<Quick> {
+    /// The code at a place.
+    fn code(&self, place: usize) -> u32 {
         let codes = match &self.codes {
             Codes::Met(codes) => codes.as_slice(),
             Codes::Every(places) => places.1.as_slice(),
         };
-        let code = codes.get(place).copied().unwrap_or(0);
-        quick(&V::of_code(&self.d.values, code))
+        codes.get(place).copied().unwrap_or(0)
+    }
+
+    /// The value at a place.
+    fn value(&self, place: usize) -> Option<Quick> {
+        quick(&V::of_code(&self.d.values, self.code(place)))
     }
 }
 
@@ -839,13 +859,10 @@ impl Engine<'_, '_> {
             return Ok(Read::Plan(p));
         }
         if let Some(extremes) = self.extremes(&p, groups)? {
-            let of = |g| extremes.at(&p, g).unwrap_or(Quick::Num(f64::NAN));
-            let read = scan::pool::table(groups, of);
-            // (a date, a text, a truth)
-            if read.iter().any(|q| matches!(q, Quick::Num(x) if x.is_nan())) {
-                return Err(Halt::Leave);
-            }
-            return Ok(Read::Values(read));
+            let read = scan::pool::filled(groups, |from, out| extremes.of_groups(&p, from, out));
+            // (a date, a text, a truth is none)
+            let read: Option<Vec<Quick>> = read.into_iter().collect();
+            return Ok(Read::Values(read.ok_or(Halt::Leave)?));
         }
         if groups > MAX_MADE {
             return Err(Halt::Leave);

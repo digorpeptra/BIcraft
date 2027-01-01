@@ -6,6 +6,8 @@
 
 use std::borrow::Cow;
 
+use bicraft_collation::Alike;
+
 use crate::coded::bits_and_kind;
 use crate::encode::Runner;
 use crate::firsts::Numbers as _;
@@ -274,6 +276,8 @@ pub struct TextsRead<'a>(Texts<'a>);
 enum Texts<'a> {
     Coded(&'a CodedColumn),
     AsTheyCame(&'a TextRows),
+    /// The different ones of the rows, and the code of each row among them.
+    Few(&'a TextRows, &'a Narrow),
 }
 
 impl GrowingColumn {
@@ -285,24 +289,40 @@ impl GrowingColumn {
             Texts::Coded(column) => {
                 (column.values().skip(1)).all(|v| matches!(v, CellRef::Text(t) if t.is_ascii()))
             }
-            Texts::AsTheyCame(_) => true,
+            Texts::AsTheyCame(_) | Texts::Few(..) => true,
         };
         self.texts_as_stored().filter(|all| all.iter().all(ascii))
     }
 
     /// The same whatever their letters are.
     pub fn texts_as_stored(&self) -> Option<Vec<TextsRead<'_>>> {
+        self.texts_kept(false)
+    }
+
+    /// The same, and those whose chunks have their texts told apart: for who reads each different one of a chunk once.
+    pub fn texts_or_few(&self) -> Option<Vec<TextsRead<'_>>> {
+        self.texts_kept(true)
+    }
+
+    fn texts_kept(&self, few: bool) -> Option<Vec<TextsRead<'_>>> {
+        fn came(rows: &Rows) -> Option<(&TextRows, Texts<'_>)> {
+            match rows {
+                Rows::Texts(texts) => Some((texts, Texts::AsTheyCame(texts))),
+                _ => None,
+            }
+        }
         let kept = self.kept_for_later().iter().map(|rows| match rows {
-            Later::Rows(rows) => Some(rows),
+            Later::Rows(rows) => came(rows),
+            Later::Texts(texts, codes) if few => Some((texts, Texts::Few(texts, codes))),
             _ => None,
         });
         let mut all = Vec::new();
-        for rows in self.unnumbered().iter().map(Some).chain(kept) {
-            let Rows::Texts(texts) = rows? else { return None };
+        for rows in self.unnumbered().iter().map(came).chain(kept) {
+            let (texts, read) = rows?;
             if !texts.is_whole() {
                 return None;
             }
-            all.push(TextsRead(Texts::AsTheyCame(texts)));
+            all.push(TextsRead(read));
         }
         if all.is_empty() {
             return None;
@@ -412,11 +432,12 @@ impl BlanksRead<'_> {
     }
 }
 
-/// A text looked for among others, the case of ASCII letters left out or not.
+/// A text looked for among others, the case of ASCII letters left out or not, or as a language tells texts apart.
 #[derive(Debug)]
 pub struct TextWanted<'t> {
     text: &'t [u8],
     cased: bool,
+    alike: Option<Alike<'t>>,
     /// Its last eight bytes, small letters, and the bits that a capital one of them lacks.
     last: Option<(u64, u64)>,
 }
@@ -437,12 +458,35 @@ impl<'t> TextWanted<'t> {
             let bits = u64::from_le_bytes(bits);
             (u64::from_le_bytes(*last) | bits, bits)
         });
-        TextWanted { text, cased, last }
+        TextWanted {
+            text,
+            cased,
+            alike: None,
+            last,
+        }
+    }
+
+    /// As `alike` says.
+    pub fn in_language(text: &'t str, alike: Alike<'t>) -> Self {
+        TextWanted {
+            text: text.as_bytes(),
+            cased: false,
+            alike: Some(alike),
+            last: None,
+        }
+    }
+
+    /// What tells it from others in a language, given as `alike`.
+    pub fn into_alike(self) -> Option<Alike<'t>> {
+        self.alike
     }
 
     /// Whether the bytes of `other` are it.
     #[inline]
     pub fn is(&self, other: &[u8]) -> bool {
+        if let Some(alike) = &self.alike {
+            return alike.is(other);
+        }
         // (the end of an id is what tells it from others most often)
         if other.len() != self.text.len()
             || self.last.is_some_and(|(last, bits)| {
@@ -466,7 +510,7 @@ impl TextsRead<'_> {
         let is = |text: &[u8]| wanted.iter().any(|w| w.is(text));
         let mut places: Vec<u32> = Vec::new();
         match self.0 {
-            Texts::AsTheyCame(texts) => places.extend(texts.places_where(is)),
+            Texts::AsTheyCame(texts) | Texts::Few(texts, _) => places.extend(texts.places_where(is)),
             Texts::Coded(column) => {
                 let met = (0u32..).zip(column.values().skip(1));
                 let met = met.filter(|(_, v)| matches!(v, CellRef::Text(t) if is(t.as_bytes())));
@@ -503,6 +547,7 @@ impl<'a> TextsRead<'a> {
         match self.0 {
             Texts::Coded(column) => column.len(),
             Texts::AsTheyCame(texts) => texts.len(),
+            Texts::Few(_, codes) => codes.len(),
         }
     }
 
@@ -514,14 +559,14 @@ impl<'a> TextsRead<'a> {
     pub fn kept(&self) -> usize {
         match self.0 {
             Texts::Coded(column) => column.distinct_len().saturating_sub(1),
-            Texts::AsTheyCame(texts) => texts.kept(),
+            Texts::AsTheyCame(texts) | Texts::Few(texts, _) => texts.kept(),
         }
     }
 
     /// The text at `place`.
     pub fn text(&self, place: usize) -> Option<&'a str> {
         match self.0 {
-            Texts::AsTheyCame(texts) => texts.text(place),
+            Texts::AsTheyCame(texts) | Texts::Few(texts, _) => texts.text(place),
             Texts::Coded(column) => match column.value(u32::try_from(place).ok()?.checked_add(1)?)? {
                 CellRef::Text(t) => Some(t),
                 _ => None,
@@ -533,7 +578,7 @@ impl<'a> TextsRead<'a> {
     pub fn block(&self) -> Option<TextBlock<'a>> {
         match self.0 {
             Texts::Coded(_) => None,
-            Texts::AsTheyCame(texts) => Some(texts.block()),
+            Texts::AsTheyCame(texts) | Texts::Few(texts, _) => Some(texts.block()),
         }
     }
 
@@ -542,6 +587,11 @@ impl<'a> TextsRead<'a> {
         match self.0 {
             Texts::AsTheyCame(texts) => texts.codes().get(row).copied(),
             Texts::Coded(column) => column.codes().get(row),
+            Texts::Few(_, codes) => {
+                let mut one = [0u32];
+                codes.fill(row, &mut one, |code| code as u32);
+                (row < codes.len()).then_some(one[0])
+            }
         }
     }
 
@@ -556,6 +606,16 @@ impl<'a> TextsRead<'a> {
                         .get_mut(..SOME.min(column.len().saturating_sub(from)))
                         .unwrap_or_default();
                     column.codes().copy_to(from, some);
+                    take(some);
+                }
+            }
+            Texts::Few(_, codes) => {
+                let mut some = [0u32; SOME];
+                for from in (0..codes.len()).step_by(SOME) {
+                    let some = some
+                        .get_mut(..SOME.min(codes.len().saturating_sub(from)))
+                        .unwrap_or_default();
+                    codes.fill(from, some, |code| code as u32);
                     take(some);
                 }
             }

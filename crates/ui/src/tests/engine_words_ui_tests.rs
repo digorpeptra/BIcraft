@@ -125,6 +125,41 @@ fn the_messages_of_everyday_mistakes_are_said_in_every_language() {
     );
 }
 
+/// The names of the rules that the checks of a model and a report give, Microsoft's and BIcraft's, are said in
+/// every language: a rule added is said too.
+#[test]
+fn the_names_of_every_rule_are_said_in_every_language() {
+    let dir = TempDir::new("ui-engine-rules");
+    let mut s = shop(dir.path());
+    let v = s.execute("model.analyze", &json!({"all_rules": true})).unwrap();
+    let rules = v["rules"].as_array().unwrap();
+    assert!(rules.len() > 90, "{}", rules.len());
+    let mut english = Vec::new();
+    for l in Lang::all().into_iter().filter(|l| *l != Lang::En) {
+        for r in rules {
+            let name = r["rule_name"].as_str().unwrap();
+            if said(l, name) == name {
+                english.push(format!("{}: {name}", l.tag()));
+            }
+        }
+    }
+    assert!(english.is_empty(), "{}", english.join("\n"));
+}
+
+/// An error of DAX drawn in place of a visual's values is in the window's language.
+#[test]
+fn a_visuals_dax_error_is_drawn_in_the_windows_language() {
+    let error = "measure [Total]: cannot convert value 'a' of type Text to type Number";
+    let v = json!({"fields": [{"name": "Total"}], "data": {"status": "error", "reason": error}});
+    let told = bicraft_render::without::said(&v, &json!({}), |e| crate::engine_words::in_visual("fr", e));
+    let told = told.unwrap();
+    assert!(
+        told.contains("mesure [Total]") && !told.contains("cannot"),
+        "{told}"
+    );
+    assert_eq!(crate::engine_words::in_visual("en", error), error);
+}
+
 fn french(e: &str) -> String {
     said(Lang::Fr, e).into_owned()
 }

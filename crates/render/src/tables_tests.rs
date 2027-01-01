@@ -1749,6 +1749,31 @@ fn a_fluent2_band_counts_the_visuals_filters_and_sorts() {
     assert_eq!(ab["table"], json!(["filter", "sort"]));
     let head = at(&runs, "Region");
 
+    // each button has its area: a click on its words opens the sort menu, or the Filters pane, of this visual (G146)
+    let s = json!({
+        "version": 1,
+        "model": {"culture": "en-US", "tables": []},
+        "report": {"theme": theme, "pages": [{"name": "p1", "display_name": "Page 1", "width": 1200,
+                   "height": 600, "visuals": [visual("tableEx", json!({"show": false}), json!([]), json!([]))]}]}
+    });
+    let o = RenderOptions {
+        system_fonts: false,
+        hits: true,
+        ..RenderOptions::default()
+    };
+    let bytes = HashMap::<String, Vec<u8>>::new();
+    let p = render_page(&s, 0, &bytes, &FontBook::bundled_only(), &o).unwrap();
+    for (run, kind) in [(&filter, "filters"), (&sorted, "sort")] {
+        let (x, y) = (run.x + run.w / 2.0, run.y + run.h / 2.0);
+        let hit = crate::hits::hit_at(&p.hits, x, y).expect("an area");
+        match &hit.action {
+            crate::hits::HitAction::Popup(p) => {
+                assert_eq!((&p["kind"], &p["visual"]), (&json!(kind), &json!("t")));
+            }
+            other => panic!("{kind}: {other:?}"),
+        }
+    }
+
     // a matrix: the band with the Filter button alone
     let mut mv = visual("pivotTable", json!({"show": false}), json!([]), json!([]));
     mv["data"]["columns"][0]["role"] = json!("Rows");
@@ -2432,6 +2457,27 @@ fn a_named_format_and_a_zeros_section_are_written_as_format_does() {
     assert_eq!(text(18.0, "#,0.###"), "18");
     // a field's own format in the visual: its `m` are minutes in a date's, letters in a number's
     assert_eq!(crate::visual_date_format("General Number"), "General Number");
+}
+
+/// G162: a matrix's words have no row under a member that is not expanded; the member's own values are there.
+#[test]
+fn the_rows_under_a_collapsed_member_are_not_in_the_words() {
+    let words = |expansion: Value| {
+        let mut v = region_matrix(json!({}));
+        v["data"]["row_expansion"] = expansion;
+        let s = json!({"version": 1, "model": {"culture": "en-US", "tables": []}, "report": {"pages": [
+            {"name": "p1", "width": 1200, "height": 600, "visuals": [v]}]}});
+        let all = crate::words::text_tables(&s, 0, &FontBook::bundled_only(), None, 50, &HashMap::new());
+        all.into_values().next().unwrap()
+    };
+    let under = |t: &crate::words::TextTable, member: &str| t.rows.iter().filter(|r| r[0] == member).count();
+    let open = words(json!({"open": [true, false], "toggled": []}));
+    assert!(under(&open, "West") > 0 && under(&open, "East") > 0, "{open:?}");
+    let shut = words(json!({"open": [true, false], "toggled": [["West"]]}));
+    assert_eq!(under(&shut, "West"), 0, "{shut:?}");
+    assert_eq!(under(&shut, "East"), under(&open, "East"));
+    assert_eq!(shut.total, shut.rows.len());
+    assert!(shut.totals.iter().any(|r| r[0] == "West"), "{shut:?}");
 }
 
 /// G1206: the totals a table or a matrix draws are in its words, those it does not draw are not.

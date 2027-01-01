@@ -1,5 +1,5 @@
 //! The totals and subtotals of a table or a matrix that could not be computed, for want of time or of memory,
-//! or because nothing computes them (docs/dev/drawing-limits.md "What was cut short").
+//! or because nothing computes them (docs/dev/render.md "A total that is not there").
 //!
 //! The renderer and the page add up the rows in the place of a total that is not there. That is the total
 //! where the value is a sum or a count of rows, over groups that share none, all of them there; anywhere else (an
@@ -130,12 +130,65 @@ fn groups_of(v: &Visual, grid: &Grid, most: usize) -> Option<Cond> {
 /// keeps all its cells or none; and what a measure goes back to by `ALLSELECTED` has them, in the rows as in the total.
 /// `None`: they are applied to the rows, once evaluated.
 pub(super) fn by_groups(ctx: &mut Ctx<'_>, v: &Visual, plan: &Plan) -> Result<Option<Plan>, Fail> {
-    if plan.values.is_empty() {
+    kept_groups(ctx, v, plan, false)
+}
+
+/// [`by_groups`] of the part of `v` that a click in another visual lights up, whose filters are those of `plan`: the query of a
+/// highlight has the filters of the visual, and computes the part under what is lit inside them (docs/dev/interaction-oracle.md,
+/// rule 11). So the conditions on measures keep the groups that they keep without it, those of `unlit`.
+pub(super) fn by_groups_unlit(
+    ctx: &mut Ctx<'_>,
+    v: &Visual,
+    unlit: &Plan,
+    plan: &Plan,
+) -> Result<Option<Plan>, Fail> {
+    let Some(made) = kept_groups(ctx, v, unlit, true)? else {
+        // (one value without a group: it is lit where it is shown)
+        return Ok(Some(Plan {
+            items: plan.items.clone(),
+            values: Vec::new(),
+            lines: None,
+            ignored: plan.ignored.clone(),
+        }));
+    };
+    let lit = plan.items.iter().filter(|i| !unlit.items.contains(i)).cloned();
+    Ok(Some(Plan {
+        items: made.items.iter().cloned().chain(lit).collect(),
+        ..made
+    }))
+}
+
+/// The filters of `plan` with the groups that its conditions on measures keep in their place, found without the values of `v`;
+/// `None`: where these say which (a matrix with columns).
+pub(super) fn groups_alone(ctx: &mut Ctx<'_>, v: &Visual, plan: &Plan) -> Result<Option<Plan>, Fail> {
+    if plan.values.is_empty() || across(v) {
+        return Ok(None);
+    }
+    // (in a combo with a legend the values of its columns say which, too)
+    let columned = columned(v);
+    let mut of = v.clone();
+    if !columned {
+        of.visual_type = Some("tableEx".into());
+    }
+    let column = |b: &FieldBinding| matches!(b.field, FieldRef::Column { .. });
+    of.fields.retain(|b| column(b) || columned && is_of(b, &["Y"]));
+    let kept = kept_groups(ctx, &of, plan, true)?;
+    Ok(kept.filter(|p| p.values.is_empty()))
+}
+
+/// [`by_groups`], whatever the rows say when `always`.
+fn kept_groups(ctx: &mut Ctx<'_>, v: &Visual, plan: &Plan, always: bool) -> Result<Option<Plan>, Fail> {
+    // (one value without a group is there or not: no group is left out beside it)
+    let grouped = v
+        .fields
+        .iter()
+        .any(|b| matches!(b.field, FieldRef::Column { .. }));
+    if plan.values.is_empty() || !grouped {
         return Ok(None);
     }
     let across = across(v);
     let back = general::adds::goes_back(ctx, v);
-    if !across && !back {
+    if !across && !back && !always {
         return Ok(None);
     }
     if across && hides(v, &plan.values) {
@@ -153,6 +206,7 @@ pub(super) fn by_groups(ctx: &mut Ctx<'_>, v: &Visual, plan: &Plan) -> Result<Op
         filters: &plan.items,
         extra: &extra,
         conditions: true,
+        counted: extra.len(),
     };
     ctx.st.as_columns = super::columns::AsColumns::wanted(false);
     let mut grid = super::grid(ctx, &of, &q)?;
@@ -212,6 +266,7 @@ fn by_valued_cells(ctx: &mut Ctx<'_>, v: &Visual, plan: &Plan) -> Result<Plan, F
         filters: &plan.items,
         extra: &[],
         conditions: false,
+        counted: 0,
     };
     let cells = super::grid(ctx, v, &q)?;
     let Some(valued) = groups_of(v, &cells, MAX_CELLS) else {
@@ -231,6 +286,7 @@ fn by_valued_cells(ctx: &mut Ctx<'_>, v: &Visual, plan: &Plan) -> Result<Plan, F
         filters: &items,
         extra: &extra,
         conditions: true,
+        counted: 0,
     };
     let mut grid = super::grid_of(ctx, &of, &q)?;
     // (a group whose measure is blank is a row too: the condition may hold for a blank)

@@ -14,7 +14,8 @@
 //! `DateTime.LocalNow`, `DateTimeZone.UtcNow`, random numbers) is never reused, nor one whose
 //! source is missing, and `model.refresh {full: true}` runs every query again. Nothing is kept
 //! in memory between refreshes: the entries travel in the project's data snapshot as notes, next
-//! to the rows they describe, and a reused table's rows are read back from that snapshot.
+//! to the rows they describe, and a reused table's rows are read back from that snapshot. Those of a
+//! PBIX are in the session and this user's cache folder (`refresh_kept.rs`).
 
 use std::path::{Path, PathBuf};
 
@@ -121,8 +122,18 @@ fn misgrouped_remark(table: &str, trace: &Trace) -> Option<String> {
     ))
 }
 
-/// Columns, each with one of its numbers; `None`: none.
-fn some_of(columns: &[(String, f64)]) -> Option<String> {
+/// What a load says of the codes of `table` read as numbers: `00123` is 123, without an error, where the type found
+/// from the first rows of a source met none.
+fn unzeroed_remark(table: &str, trace: &Trace) -> Option<String> {
+    let said = some_of(&trace.unzeroed_columns())?;
+    Some(format!(
+        "table '{table}': codes are read as numbers without their zeros in front, in {said}: give the column the \
+         type text in the query to keep them"
+    ))
+}
+
+/// Columns, each with one of its values; `None`: none.
+fn some_of(columns: &[(String, impl std::fmt::Display)]) -> Option<String> {
     const MOST: usize = 10;
     let mut said: Vec<String> = columns
         .iter()
@@ -135,12 +146,13 @@ fn some_of(columns: &[(String, f64)]) -> Option<String> {
     (!said.is_empty()).then(|| said.join(", "))
 }
 
-/// [`unread_remark`], [`rounded_remark`] and [`misgrouped_remark`].
+/// [`unread_remark`], [`rounded_remark`], [`misgrouped_remark`] and [`unzeroed_remark`].
 pub(crate) fn remarks(table: &str, trace: &Trace) -> impl Iterator<Item = String> {
     unread_remark(table, trace)
         .into_iter()
         .chain(rounded_remark(table, trace))
         .chain(misgrouped_remark(table, trace))
+        .chain(unzeroed_remark(table, trace))
 }
 
 /// What a refresh says of `table` when its query answers with the columns and no row where the last one had
@@ -226,7 +238,7 @@ impl Entry {
 }
 
 /// What the last refresh of a PBIX read: its entries, valid while the file keeps the stamp it
-/// had once written (held in the session, a few paths a table).
+/// had once written (a few paths a table; `refresh_kept.rs` keeps them for the next session).
 #[derive(Debug, Clone)]
 pub(crate) struct PbixReuse {
     pub path: PathBuf,

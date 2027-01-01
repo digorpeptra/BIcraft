@@ -271,7 +271,7 @@ fn plain(v: &Value) -> Value {
 }
 
 /// Without the storage engine, with it, then with each fast path that has a switch turned off.
-const WAYS: [&str; 5] = ["reference", "storage", "no facts", "no cells", "no iterx"];
+const WAYS: [&str; 4] = ["reference", "storage", "no facts", "no iterx"];
 
 /// What `a` answers otherwise than expected.
 fn wrong(ask: &Ask, by: &[&str], a: &Result<Value, String>) -> Option<String> {
@@ -354,7 +354,7 @@ fn compare_over(model: &str, live: Option<(&Source, &[&str])>) {
             if limited {
                 ask.want.retain(|k, _| !k.contains("null"));
             }
-            // (in the gate one question of five, two ways of the five, in turn)
+            // (in the gate one question of five, two ways of the four, in turn)
             n += 1;
             if !every && !n.is_multiple_of(5) {
                 continue;
@@ -362,7 +362,7 @@ fn compare_over(model: &str, live: Option<(&Source, &[&str])>) {
             asked += 1;
             let mut ways: Vec<&str> = match every {
                 true => WAYS.to_vec(),
-                false => vec![WAYS[asked % 5], WAYS[(asked / 5) % 5]],
+                false => vec![WAYS[asked % 4], WAYS[(asked / 4) % 4]],
             };
             // (once when its two turns are the same way)
             ways.dedup();
@@ -372,11 +372,9 @@ fn compare_over(model: &str, live: Option<(&Source, &[&str])>) {
             for way in ways {
                 s.execute("dax.clear_cache", &json!({})).unwrap();
                 super::factrows::set_facts_off(way == "no facts");
-                super::storage::cells::set_cells_off(way == "no cells");
                 super::storage::iterx::set_iterx_off(way == "no iterx");
                 let a = evaluate(&mut s, &ask.query, way != "reference");
                 super::factrows::set_facts_off(false);
-                super::storage::cells::set_cells_off(false);
                 super::storage::iterx::set_iterx_off(false);
                 if let Some(e) = wrong(&ask, &by, &a) {
                     failures.push(format!("{way}: {}\n    {e}", ask.query));
@@ -425,6 +423,55 @@ fn the_periods_of_a_source_follow_the_reference() {
             compare_over(model, Some((&source, live)));
         }
     }
+}
+
+/// The periods of the calendars that a model names, asked of the plan by blocks with little memory: the expected rows, or that there
+/// is no memory; the limit gone, the rows (G1038).
+#[test]
+fn periods_with_little_memory_follow_the_reference() {
+    let all = expected();
+    let every = std::env::var("BICRAFT_CALENDARS").is_ok_and(|v| v == "all");
+    let (mut right, mut short, mut failures) = (0usize, 0usize, Vec::new());
+    for model in ["retail", "iso", "fiscal", "holes"] {
+        let mut s = session_over(&all, model, None);
+        let pool: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
+        s.preview.lock().memory.pool = Some(pool);
+        let mut models = all["models"].as_array().unwrap().iter();
+        let m = models.find(|m| m["name"] == model).unwrap();
+        let first = m["tables"][0]["columns"][0]["runs"][0][0].as_f64().unwrap();
+        let (base, time) = (first.floor() as i64, first.fract());
+        let of = all["queries"].as_array().unwrap().iter();
+        let of = of.filter(|q| q["model"] == model);
+        let asked = of.flat_map(|q| {
+            let by = q["by"].as_array().unwrap().iter();
+            let by: Vec<&str> = by.filter_map(Value::as_str).collect();
+            asks(q, base, time).into_iter().map(move |a| (by.clone(), a))
+        });
+        // (one question of 31 in the gate)
+        for (by, ask) in asked.step_by(if every { 1 } else { 31 }) {
+            for limit in [Some(200_000), Some(40_000), Some(10_000), Some(1), None] {
+                pool.set_limit(limit);
+                s.execute("dax.clear_cache", &json!({})).unwrap();
+                let a = super::batch::by_plan(|| evaluate(&mut s, &ask.query, true)).0;
+                if limit.is_some() && a.as_ref().is_err_and(|e| e.contains("memory")) {
+                    short += 1;
+                } else if let Some(e) = wrong(&ask, &by, &a) {
+                    failures.push(format!("{model} under {limit:?}: {}\n    {e}", ask.query));
+                } else {
+                    right += 1;
+                }
+                assert_eq!(pool.stats().class(bicraft_mem::Class::Query), 0, "{}", ask.query);
+            }
+        }
+    }
+    println!("{right} right, {short} without memory");
+    assert!(
+        failures.is_empty(),
+        "{} differ:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    assert!(right > 20 && short > 20, "{right} right, {short} without memory");
 }
 
 #[test]

@@ -155,22 +155,10 @@ fn parse_model_roles(v: &Value) -> Result<Vec<String>, String> {
 fn role_names(text: &str) -> Result<Vec<String>, String> {
     let names = text
         .split(',')
-        .map(|n| percent_decode(n).map(Value::String))
+        .map(|n| bicraft_env::encode::unpercent_strict(n).map(Value::String))
         .collect::<Option<Vec<_>>>()
         .ok_or("a model role name has a broken `%` escape (`%25` is a percent sign)")?;
     parse_model_roles(&Value::Array(names))
-}
-
-/// `%XX` decoded; `None` for a broken escape or text that is not UTF-8.
-fn percent_decode(s: &str) -> Option<String> {
-    let mut parts = s.split('%');
-    let mut out = parts.next()?.as_bytes().to_vec();
-    for p in parts {
-        let hex = p.get(..2).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))?;
-        out.push(u8::from_str_radix(hex, 16).ok()?);
-        out.extend_from_slice(p.get(2..)?.as_bytes());
-    }
-    String::from_utf8(out).ok()
 }
 
 fn parse_access(s: &str) -> Result<Access, String> {

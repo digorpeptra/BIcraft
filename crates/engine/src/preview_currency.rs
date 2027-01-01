@@ -36,6 +36,13 @@ pub(super) fn wide_to_f64(n: i128) -> f64 {
     n as f64 / SCALE
 }
 
+/// The whole number that an amount of any size, in units, is: a double does not hold those past 2^53 (G1389). `None`: it has
+/// decimals, or is past 64 bits.
+pub(super) fn wide_whole(n: i128) -> Option<i64> {
+    let units = SCALE as i128;
+    (n % units == 0).then(|| i64::try_from(n / units).ok()).flatten()
+}
+
 /// The place of a Currency value among numbers: its nearest double, then what tells apart those that
 /// share it (0 for most: a double holds the others apart).
 pub(super) fn place(n: i64) -> super::whole::Place {

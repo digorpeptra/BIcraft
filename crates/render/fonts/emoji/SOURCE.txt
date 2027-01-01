@@ -1,0 +1,17 @@
+Noto Color Emoji, the renderer's emoji in colours: every glyph and character of the file, made by
+`cargo xtask font-subset emoji SRC_DIR` (xtask/src/font_subset.rs). Left out: the SVG table, which
+draws the same emoji a second time, and the tables of vertical text. The others are as they were
+(shapes and gradients: glyf, COLR, CPAL; flags, families and skins: GSUB); the file is packed with zlib.
+
+Noto Color Emoji (Version 2.055;GOOG;noto-emoji:20260909:d95d1b76f2c62771c34acbbcd7269145e8398e10)
+Upstream:  https://github.com/googlefonts/noto-emoji, as a static file in the npm package
+           @expo-google-fonts/noto-color-emoji 0.4.8, made from https://github.com/google/fonts
+           (ofl/notocoloremoji)
+Archive:   https://registry.npmjs.org/@expo-google-fonts/noto-color-emoji/-/noto-color-emoji-0.4.8.tgz
+           SHA-256 be29e64c716a36e23e44b58a516a70c98f43a8cc0200b5eb8e0c67c4d9220527
+Source:    package/400Regular/NotoColorEmoji_400Regular.ttf (25347176 bytes)
+           SHA-256 d8c8a5e2eaecf93bf46be895640139d344ace174e2cdb6b0d988f7e83fd97844
+Font:      4974100 bytes, SHA-256 ba96ead6433cb7b044ab184e1468b71477f28e42d7e1351d99a558e4cab70884
+Packed:    NotoColorEmoji-Regular.ttf.zz, 2881526 bytes
+Licence:   SIL Open Font License 1.1, no Reserved Font Name; copyright 2021 Google Inc.:
+           OFL-NotoColorEmoji.txt, the package's LICENSE_FONT file, unmodified

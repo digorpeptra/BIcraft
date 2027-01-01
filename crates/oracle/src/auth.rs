@@ -193,33 +193,16 @@ pub fn session_key(
 
 /// Upper-case hexadecimal.
 pub fn hex(b: &[u8]) -> String {
-    let mut s = String::with_capacity(b.len() * 2);
-    for x in b {
-        s.push_str(&format!("{x:02X}"));
-    }
-    s
+    bicraft_env::encode::hex(b).to_ascii_uppercase()
 }
 
 /// The bytes of hexadecimal text.
 pub fn unhex(t: &str) -> Result<Vec<u8>, String> {
     let t = t.trim();
-    if !t.len().is_multiple_of(2) || t.len() > 4096 {
-        return Err("hexadecimal text of an odd or too large length".into());
+    if t.len() > 4096 {
+        return Err("hexadecimal text of a too large length".into());
     }
-    let digit = |c: u8| -> Result<u8, String> {
-        match c {
-            b'0'..=b'9' => Ok(c - b'0'),
-            b'a'..=b'f' => Ok(c - b'a' + 10),
-            b'A'..=b'F' => Ok(c - b'A' + 10),
-            _ => Err("text that is not hexadecimal".into()),
-        }
-    };
-    t.as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|[h, l]| Ok((digit(*h)? << 4) | digit(*l)?))
-        .collect()
+    bicraft_env::encode::unhex(t).ok_or_else(|| "text that is not hexadecimal".into())
 }
 
 /// `n` random bytes.

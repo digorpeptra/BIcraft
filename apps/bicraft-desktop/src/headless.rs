@@ -1,4 +1,4 @@
-//! `bicraft FILE --render OUT.png`: the window drawn with no window (docs/dev/desktop.md,
+//! `bicraft FILE --render OUT.png`: the window drawn with no window (docs/dev/interface.md,
 //! "Headless render"). The app runs offscreen ([`bicraft_ui::offscreen::Offscreen`]) and is
 //! driven by the control channel's own requests, as an agent would drive the window: `ui.wait`
 //! (the file open, its data computed, the page drawn), `ui.set` when asked (a page, the theme,
@@ -87,7 +87,7 @@ pub fn render(app: &mut App, opts: &Options) -> Result<(Vec<u8>, [usize; 2]), St
     let png = shot
         .get("png")
         .and_then(Value::as_str)
-        .and_then(control::unbase64)
+        .and_then(bicraft_env::encode::unbase64)
         .ok_or("the screenshot has no PNG")?;
     let dim = |k: &str| {
         shot.get(k)
