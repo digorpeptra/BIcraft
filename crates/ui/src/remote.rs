@@ -1,7 +1,7 @@
 //! The pure half of a BIcraft server's client, shared by the native client
 //! (`apps/bicraft-desktop/src/remote.rs`, blocking HTTPS) and the browser's source
 //! (`apps/bicraft-web`, `fetch`): the viewer API's URLs, the reading of its answers and the
-//! wording of its failures (`docs/dev/desktop.md`, "Remote mode").
+//! wording of its failures (`docs/dev/interface.md`, "Remote mode").
 
 use serde_json::Value;
 

@@ -192,7 +192,7 @@ fn a_second_refresh_reuses_the_unchanged_query_and_the_full_box_runs_it_again() 
     // the form (palette, Shift+Enter): its `full` box
     crate::form::open(h.state_mut(), "model.refresh", json!({}));
     steps(&mut h, 2);
-    h.get_by_label("full").click();
+    h.get_by_label("All of it").click();
     steps(&mut h, 2);
     crate::form::run(h.state_mut());
     let mut sent = None;
@@ -207,5 +207,33 @@ fn a_second_refresh_reuses_the_unchanged_query_and_the_full_box_runs_it_again() 
         sent.as_ref().and_then(|p| p.get("full")),
         Some(&json!(true)),
         "{sent:?}"
+    );
+}
+
+/// A refresh that left an incremental refresh policy aside says so, and its button applies it (G590).
+#[test]
+fn a_policy_not_applied_is_told_with_a_button_that_applies_it() {
+    let path = pbix("policy");
+    let mut h = open(Caps::DESKTOP, &path);
+    h.state_mut().cmd.refreshed = json!({"allow_connectors": ["web"]});
+    h.state_mut().cmd.result = Some((
+        "model.refresh",
+        Some(Ok(json!({
+            "tables": [{"table": "Sales", "rows": 3}],
+            "warnings": ["table 'Sales' has a policy: apply_refresh_policy: true applies it", "another thing"],
+            "policy_not_applied": ["Sales"],
+        }))),
+    ));
+    steps(&mut h, 3);
+    assert!(
+        h.query_by_label_contains("Sales: its incremental refresh policy")
+            .is_some()
+    );
+    assert!(h.query_by_label("⚠ another thing").is_some());
+    h.get_by_label("Apply the refresh policy").click();
+    steps(&mut h, 2);
+    assert_eq!(
+        last_refresh(&h),
+        Some(json!({"allow_connectors": ["web"], "tables": ["Sales"], "apply_refresh_policy": true}))
     );
 }

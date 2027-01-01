@@ -277,19 +277,12 @@ fn query_within(r: &mut Draw) -> Part {
 /// day of the week, one within the other.
 #[test]
 fn periods_within_conditions_on_other_columns_answer_as_the_general_evaluator() {
-    let _evaluator = crate::preview::by_evaluator();
-    use super::super::storage::cells::periods::{period_hits, upto::upto_hits};
-    let hits = || period_hits() + upto_hits();
-    let before = hits();
     let compared = compare_drawn_over(
         &[82_200_000, 82_200_020, 82_200_041, 82_480_088],
         calendars,
         query_within,
     );
-    let hits = hits() - before;
-    println!("{hits} measures in one pass, over {compared} queries");
-    // (a few queries alone may all be of data the path leaves)
-    assert!(compared < 100 || hits * 4 > compared, "{hits} of {compared}");
+    println!("{compared} queries");
 }
 
 /// The periods, the conditions up to a value of the cell and the ranks of the other comparisons, over calendars

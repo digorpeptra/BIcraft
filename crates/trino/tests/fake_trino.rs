@@ -554,3 +554,20 @@ fn hostile_answers_are_bounded_and_cancelled() {
     }
     assert_eq!(srv.seen().cancels.len(), 5, "{:#?}", srv.seen().cancels);
 }
+
+#[path = "../../../testsupport/told.rs"]
+mod told;
+
+/// Sources of one question, each with a connector of its own, ask the server for a table once between them.
+#[test]
+fn sources_of_a_question_ask_for_a_table_once() {
+    let srv = server();
+    told::a_question_describes_a_table_once(
+        &|told, right| {
+            let password = if right { PASSWORD } else { "not the password" };
+            open(&connector(password, plain()).with_told(told), &srv, None)
+        },
+        &["tpch", "sf1", "orders"],
+        &|| srv.seen().queries.len(),
+    );
+}

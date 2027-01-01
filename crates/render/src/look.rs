@@ -108,6 +108,9 @@ pub struct Look {
     /// version draws in Power BI (docs/formats/visual-look.md "Reports saved with an earlier
     /// version"). The TypeScript has no such drawing: the older package is its own.
     pub earlier: bool,
+    /// The report holds a version of the visual before 2.6.0.0: a highlighted area is not parted, and a
+    /// category takes its colour from its own panel.
+    pub whole_areas: bool,
     /// Where the legend stands along its side, from its start (0) to its end (1), when it is set
     /// (`legend.align`).
     pub align: Option<f64>,
@@ -207,6 +210,12 @@ fn is_stock(colors: &[String]) -> bool {
     STOCK_THEMES
         .iter()
         .any(|t| colors.len() >= t.len() && t.iter().zip(colors).all(|(a, b)| *a == b.as_str()))
+}
+
+/// Whether the report holds a version of the visual that draws an area whole ([`Look::whole_areas`]).
+pub(crate) fn whole_areas(theme: &Value) -> bool {
+    let on = |key: &str| theme.get(key).and_then(Value::as_bool) == Some(true);
+    on("earlier") || on("whole_areas")
 }
 
 /// The report's background (`theme.background`) when it is dark, upper case.
@@ -311,6 +320,7 @@ impl Look {
             card,
             pills: flag(o.pills, earlier && p == Preset::Bold),
             earlier,
+            whole_areas: theme.is_some_and(whole_areas),
             align: None,
             focus,
             id: None,

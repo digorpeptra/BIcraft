@@ -23,13 +23,13 @@ use bicraft_sqlite::{Affinity, ColumnInfo, Database, Error as SqlError, Generate
 use crate::m::local_sql::ast::TableRef;
 use crate::m::local_sql::collate::Coll;
 use crate::m::local_sql::exec::{
-    Catalog, ColMeta, Fam, Found, Rel, RowsOf, TableKey, ViewDef, query_table, run_query as run_sql,
-    to_table, view_table,
+    Catalog, ColMeta, Fam, Found, Rel, RowsOf, TableKey, ViewDef, query_table, to_table, view_table,
 };
 use crate::m::local_sql::val::{self, Val};
 use crate::m::local_sql::{Dialect, parse, parse_view};
 
 use super::files::{database_companion, database_contents, file_to_stream};
+use super::generated;
 use super::misc::binary;
 use super::table::{col, make, make_rows};
 use super::{Builtin, arg, b, conv_err};
@@ -499,121 +499,20 @@ fn read_table(interp: &mut crate::m::eval::Interp, db: &Database, name: &str) ->
 /// The tables and views of a SQLite file, as the SQL evaluator reads them.
 struct SqliteCatalog(Rc<Database>);
 
-/// A table's rows under the name a generated column's statement reads them by.
-struct Computed(Rel);
-
-impl Catalog for Computed {
-    fn dialect(&self) -> Dialect {
-        Dialect::Sqlite
-    }
-
-    fn find(&self, t: &TableRef, _scope: Option<&str>) -> Res<Found> {
-        Ok(Found::Table(TableKey {
-            schema: "main".into(),
-            name: t.name.clone(),
-        }))
-    }
-
-    fn read(&self, _: &mut crate::m::eval::Interp, _: &TableKey) -> Res<Rel> {
-        Ok(self.0.clone())
-    }
-}
-
-/// Fills the `VIRTUAL` generated columns of `info`'s rows, which SQLite computes when it reads
-/// them (<https://www.sqlite.org/gencol.html>), with BIcraft's SQL subset: each after those its
-/// expression reads. A cell whose value is outside the subset is an error naming why, and so is the
-/// whole column when its expression is.
-fn compute(interp: &mut crate::m::eval::Interp, info: &TableInfo, mut rel: Rel) -> Res<Rel> {
-    let mut left: Vec<(usize, &ColumnInfo)> = info
-        .columns
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.generated == Some(Generated::Virtual))
-        .collect();
-    while !left.is_empty() {
-        let before = left.len();
-        let mut waiting = Vec::new();
-        for (at, c) in left.iter().copied() {
-            let sql = c.expression.as_deref().unwrap_or("NULL");
-            let q = parse(&format!("SELECT ({sql}) AS v FROM t"), Dialect::Sqlite);
-            let reads_one_left = |q: &crate::m::local_sql::ast::Query| {
-                left.iter()
-                    .any(|(i, o)| *i != at && crate::m::local_sql::collate::names_column(q, &o.name))
-            };
-            let values: Vec<Val> = match q {
-                Ok(q) if reads_one_left(&q) => {
-                    waiting.push((at, c));
-                    continue;
-                }
-                Ok(q) => computed_cells(interp, &c.name, &q, &rel)?,
-                Err(e) => vec![not_computed(&c.name, &e.to_string()); rel.rows.len()],
-            };
-            for (row, v) in rel.rows.iter_mut().zip(values) {
-                if let Some(cell) = row.get_mut(at) {
-                    *cell = val::sqlite_column_affinity(v, affinity_letter(c.affinity))
-                        .unwrap_or_else(|why| not_computed(&c.name, &why));
-                }
-            }
-        }
-        // columns that read each other: SQLite refuses them, so no file SQLite wrote has them
-        if waiting.len() == before {
-            for (at, c) in waiting {
-                for row in &mut rel.rows {
-                    if let Some(cell) = row.get_mut(at) {
-                        *cell = not_computed(&c.name, "it reads itself");
-                    }
-                }
-            }
-            break;
-        }
-        left = waiting;
-    }
-    Ok(rel)
-}
-
-/// The value of the statement `q` for each row of `rel`. Rows it fails on are halved until the one
-/// that fails is alone: it reads its own row only, so the others keep their values.
-fn computed_cells(
-    interp: &mut crate::m::eval::Interp,
-    column: &str,
-    q: &crate::m::local_sql::ast::Query,
-    rel: &Rel,
-) -> Res<Vec<Val>> {
-    let mut cells = Vec::with_capacity(rel.rows.len());
-    // the parts still to compute, the first one last
-    let mut parts: Vec<&[Vec<Val>]> = vec![&rel.rows];
-    while let Some(part) = parts.pop() {
-        interp.tick(1)?;
-        let rows = Computed(Rel {
-            cols: rel.cols.clone(),
-            rows: part.to_vec(),
-        });
-        let why = match run_sql(interp, &rows, q) {
-            Ok(out) => {
-                cells.extend(out.rows.into_iter().filter_map(|r| r.into_iter().next()));
-                continue;
-            }
-            Err(Flow::Fatal(crate::Error::UnsupportedSource(m))) => {
-                crate::Error::UnsupportedSource(m).to_string()
-            }
-            Err(Flow::Fatal(e)) => return Err(Flow::Fatal(e)),
-            Err(Flow::Err(e)) => e.message.to_string(),
-        };
-        match part.split_at_checked(part.len() / 2) {
-            Some((first, second)) if !first.is_empty() => parts.extend([second, first]),
-            _ => cells.extend(part.iter().map(|_| not_computed(column, &why))),
-        }
-    }
-    Ok(cells)
-}
-
-/// The cell of a generated column BIcraft does not compute: an error saying why.
-fn not_computed(column: &str, why: &str) -> Val {
-    let message = format!("BIcraft does not compute the generated column `{column}`: {why}.");
-    match err::<Value>("DataSource.Error", message) {
-        Err(Flow::Err(e)) => Val::Other(Value::Error(e), "unreadable"),
-        _ => Val::Null,
-    }
+/// Fills the `VIRTUAL` generated columns of `info`'s rows ([`generated::compute`]).
+fn compute(interp: &mut crate::m::eval::Interp, info: &TableInfo, rel: Rel) -> Res<Rel> {
+    let virtuals = info.columns.iter().enumerate();
+    let virtuals = virtuals.filter(|(_, c)| c.generated == Some(Generated::Virtual));
+    let left = virtuals.map(|(at, c)| generated::Generated {
+        at,
+        name: &c.name,
+        sql: Ok(c.expression.clone().unwrap_or_else(|| "NULL".into())),
+    });
+    let stored = |at: usize, v: Val| {
+        let affinity = info.columns.get(at).map_or(' ', |c| affinity_letter(c.affinity));
+        val::sqlite_column_affinity(v, affinity)
+    };
+    generated::compute(interp, Dialect::Sqlite, left.collect(), rel, &stored)
 }
 
 impl Catalog for SqliteCatalog {
@@ -871,7 +770,7 @@ pub(crate) fn sql_rel(interp: &mut crate::m::eval::Interp, path: &str, sql: &str
         Err(e) => return unsupported(e.to_string()),
     };
     let db = Rc::new(open(interp, path)?);
-    run_sql(interp, &SqliteCatalog(db), &q)
+    crate::m::local_sql::exec::run_query(interp, &SqliteCatalog(db), &q)
 }
 
 /// Whether a statement over a SQLite file is run row by row into columns.

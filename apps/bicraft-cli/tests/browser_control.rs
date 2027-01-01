@@ -1,4 +1,4 @@
-//! The UI control channel in a real browser (docs/dev/webui.md, "Control channel in the browser"):
+//! The UI control channel in a real browser (docs/dev/interface.md, "Control channel in the browser"):
 //! a headless browser loads the browser app from `bicraft-cli view --control` and from
 //! `bicraft-cli serve --viewer-control`, and `bicraft-cli ui` drives the page through the server's relay:
 //! open a file, run a command, switch the page and the ribbon tab, the palette and a form, and a
@@ -7,7 +7,7 @@
 //!
 //! Ignored by default: it needs a `bicraft-cli` built with the browser app embedded
 //! (`cargo xtask webui`, then `BICRAFT_WEBUI_DIR` at build time) and a browser: Chromium, Firefox or
-//! WebKit, each test once in each (docs/dev/ci.md, "The browser tests"). No GPU, and no display but for
+//! WebKit, each test once in each (docs/dev/checks.md, "The browser tests"). No GPU, and no display but for
 //! WebKit. Run it with
 //!
 //! ```text
@@ -52,8 +52,14 @@ mod embedding;
 mod figures;
 #[path = "browser_control/gestures.rs"]
 mod gestures;
+#[path = "browser_control/html_page.rs"]
+mod html_page;
+#[path = "browser_control/logins.rs"]
+mod logins;
 #[path = "browser_control/phone_opens.rs"]
 mod phone_opens;
+#[path = "browser_control/tabs.rs"]
+mod tabs;
 #[path = "browser_control/webdriver.rs"]
 mod webdriver;
 
@@ -82,6 +88,9 @@ in_each_browser!(chromium Chromium, firefox Firefox, webkit WebKit; {
     bicraft_view_in_a_browser,
     bicraft_serve_in_a_browser,
     a_report_framed_by_another_site_in_a_browser,
+    the_html_page_by_clicks,
+    the_html_page_reads_in_every_contrast,
+    the_performance_analyzer_times_the_pages_drawing,
     shift_f10_opens_a_visuals_menu_at_every_press_in_a_browser,
     the_page_says_what_the_focus_reached_in_a_browser,
     the_panes_are_elements_of_the_page_in_a_browser,
@@ -89,10 +98,14 @@ in_each_browser!(chromium Chromium, firefox Firefox, webkit WebKit; {
     text_goes_through_the_clipboard_both_ways,
     two_editors_for_a_day,
     a_page_open_for_days,
+    documents_nobody_looks_at,
     the_page_by_gesture,
     a_frames_figures_are_the_engines_under_each_role,
     the_first_click_counts,
-    a_phone_reads_the_page_before_the_app_is_there;
+    a_phone_reads_the_page_before_the_app_is_there,
+    a_page_left_open_says_that_its_login_ended,
+    a_page_left_open_behind_a_sign_in_proxy_says_that_the_session_ended,
+    an_owner_makes_and_ends_an_embed_token_in_a_browser;
     the_guides_page_embeds_a_report,
     a_site_that_is_not_allowed_shows_nothing,
     two_replicas_show_each_reader_its_rows,
@@ -815,21 +828,16 @@ fn the_panes_are_elements_of_the_page_in_a_browser(which: Which) {
     agent.shot("keys-2-panes.png");
 }
 
-/// `bicraft-cli serve --viewer-control`: the workspace's app page opens a file in a document tab,
-/// runs a command on it, switches page and tab, opens the palette and a form; the agent lists its
-/// views and addresses the document view.
-fn bicraft_serve_in_a_browser(which: Which) {
-    let Some(exe) = installed(which) else {
-        return;
-    };
-    let tmp = TempDir::new("browser-serve");
+/// `bicraft-cli serve --viewer-control` over a workspace `ws1` that holds the fixture, and its app page open in a
+/// browser; the pictures go in `shots`. `None` (with a note) without the browser app.
+fn served_app(exe: &Browser, tmp: &TempDir, shots: &str) -> Option<(Kill, Box<dyn std::any::Any>, Agent)> {
     let root = tmp.path().join("root");
     copy_dir(&fixture(), &root.join("ws1"));
     let file = tmp.path().join("control-serve.json");
     let port = free_port();
     let listen = format!("127.0.0.1:{port}");
     let origin = format!("http://127.0.0.1:{port}");
-    let Some(_server) = spawn(
+    let server = spawn(
         &[
             "serve",
             "--root",
@@ -844,13 +852,11 @@ fn bicraft_serve_in_a_browser(which: Which) {
             "--drain-on-stdin-close",
         ],
         "UI control channel relayed",
-    ) else {
-        return;
-    };
+    )?;
     let token: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(token["kind"], "serve");
-    let _browser = browser(
-        &exe,
+    let page = browser(
+        exe,
         &tmp.path().join("profile"),
         &format!("{origin}/w/ws1/view/app/"),
     );
@@ -861,9 +867,24 @@ fn bicraft_serve_in_a_browser(which: Which) {
             "--workspace".into(),
             "ws1".into(),
         ],
-        shots: shots_dir(&tmp, "serve"),
+        shots: shots_dir(tmp, shots),
     };
     agent.wait_ready();
+    Some((server, page, agent))
+}
+
+/// `bicraft-cli serve --viewer-control`: the workspace's app page opens a file in a document tab,
+/// runs a command on it, switches page and tab, opens the palette and a form; the agent lists its
+/// views and addresses the document view.
+fn bicraft_serve_in_a_browser(which: Which) {
+    let Some(exe) = installed(which) else {
+        return;
+    };
+    let tmp = TempDir::new("browser-serve");
+    let Some((_server, _browser, agent)) = served_app(&exe, &tmp, "serve") else {
+        return;
+    };
+    let file = tmp.path().join("control-serve.json");
     agent.shot("serve-1-start.png");
     // open a workspace file: a document tab of its own (a document view on the server)
     agent.call("app.open", json!({"path": "visuals.pbip"}));
@@ -931,6 +952,87 @@ fn bicraft_serve_in_a_browser(which: Which) {
     agent.shot("serve-6-model.png");
 }
 
+/// The older HTML page under a mouse ([`html_page`]).
+fn the_html_page_by_clicks(which: Which) {
+    html_page::clicks(which);
+}
+
+/// The same page on systems that ask for more contrast, or for their own colours ([`html_page`]).
+fn the_html_page_reads_in_every_contrast(which: Which) {
+    html_page::contrasts(which);
+}
+
+/// The Performance analyzer records what the page itself took to draw: each visual refreshed, and those a
+/// filter has evaluated again, has the time of its drawing in this browser.
+fn the_performance_analyzer_times_the_pages_drawing(which: Which) {
+    let Some(exe) = installed(which) else {
+        return;
+    };
+    let tmp = TempDir::new("browser-perf");
+    let Some((_server, _browser, agent)) = served_app(&exe, &tmp, "perf") else {
+        return;
+    };
+    agent.call("app.open", json!({"path": "visuals.pbip"}));
+    let s = agent.call("ui.wait", json!({}));
+    let page = page_names(&s)[0].clone();
+    let run = |id: &str, params: Value| {
+        let r = agent.call("command", json!({"command": id, "params": params}));
+        agent.call("ui.wait", json!({}));
+        r
+    };
+    run("perf.start", json!({}));
+    // the events of `cause` all timed, once the page has given its times back
+    let timed = |cause: &str, least: usize| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let r = run("perf.results", json!({}));
+            let events = r.to_string();
+            let found = find(&r, "events").and_then(Value::as_array).cloned();
+            let mine: Vec<Value> = found
+                .unwrap_or_else(|| panic!("no events in {events}"))
+                .into_iter()
+                .filter(|e| e["cause"] == cause)
+                .collect();
+            let whole = |e: &Value| {
+                e["render_ms"].as_f64().is_some_and(|x| x > 0.0)
+                    && e["evaluation_ms"].as_f64().is_some_and(|x| x >= 0.0)
+            };
+            if mine.len() >= least && mine.iter().all(whole) {
+                return mine;
+            }
+            assert!(Instant::now() < deadline, "{cause}: never all timed: {events}");
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    };
+    run("perf.refresh", json!({"page": page}));
+    let all = timed("refresh", 10);
+    agent.shot("perf-1-refreshed.png");
+    let took: f64 = all.iter().filter_map(|e| e["render_ms"].as_f64()).sum();
+    assert!(took < 60_000.0, "{took} ms");
+    // a filter has the visuals evaluated again, without Refresh
+    run(
+        "page.filter",
+        json!({"page": page, "field": "Sales[Region]", "in": ["East"]}),
+    );
+    timed("view", 3);
+    agent.shot("perf-2-filtered.png");
+    run("perf.stop", json!({}));
+}
+
+/// The value of the first key `name` in `v`, however deep.
+fn find<'a>(v: &'a Value, name: &str) -> Option<&'a Value> {
+    match v {
+        Value::Object(o) => o.get(name).or_else(|| o.values().find_map(|x| find(x, name))),
+        Value::Array(a) => a.iter().find_map(|x| find(x, name)),
+        _ => None,
+    }
+}
+
+/// Documents behind, and a page nobody sees ([`tabs`]).
+fn documents_nobody_looks_at(which: Which) {
+    tabs::documents_nobody_looks_at(which);
+}
+
 /// One page left open for days ([`day`]).
 fn a_page_open_for_days(which: Which) {
     day::a_page_open_for_days(which);
@@ -952,6 +1054,19 @@ fn a_phone_reads_the_page_before_the_app_is_there(which: Which) {
 
 fn the_first_click_counts(which: Which) {
     clicks::the_first_click_counts(which);
+}
+
+/// A page left open as its reader's sign-in ends, and the owner's screen ([`logins`]).
+fn a_page_left_open_says_that_its_login_ended(which: Which) {
+    logins::a_page_left_open_says_that_its_login_ended(which);
+}
+
+fn a_page_left_open_behind_a_sign_in_proxy_says_that_the_session_ended(which: Which) {
+    logins::a_page_left_open_behind_a_sign_in_proxy_says_that_the_session_ended(which);
+}
+
+fn an_owner_makes_and_ends_an_embed_token_in_a_browser(which: Which) {
+    logins::an_owner_makes_and_ends_an_embed_token_in_a_browser(which);
 }
 
 /// Two people edit one report at once for a day while five read it ([`editors`]).

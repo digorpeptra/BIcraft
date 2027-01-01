@@ -3,7 +3,8 @@
 //! tested natively (`cargo test -p bicraft-web`); `web.rs` only moves bytes with `fetch` and
 //! `EventSource`.
 //!
-//! The routes are the HTML page's (`docs/dev/view-snapshot.md`, `docs/dev/kubernetes.md`, "Viewer"):
+//! The routes are the HTML page's (`docs/dev/interface.md`, "Routes, tokens and limits", `docs/dev/web-deployment.md`,
+//! "The pages on a server"):
 //!
 //! ```text
 //! page                          API root          view query
@@ -138,7 +139,7 @@ fn embed_payload(token: &str) -> Option<Value> {
             c => c,
         })
         .collect();
-    let bytes = bicraft_ui::control::unbase64(&standard)?;
+    let bytes = bicraft_env::encode::unbase64(&standard)?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -331,7 +332,7 @@ pub fn with_report(search: &str, report: &str) -> String {
         .filter(|kv| !kv.is_empty() && !matches!(kv.split('=').next(), Some(REPORT | "page")))
         .map(str::to_string)
         .collect();
-    all.push(format!("{REPORT}={}", encoded(report)));
+    all.push(format!("{REPORT}={}", bicraft_env::encode::url_part(report)));
     format!("?{}", all.join("&"))
 }
 
@@ -341,7 +342,7 @@ pub fn report_link(origin: &str, pathname: &str, report: &str) -> String {
     format!("{origin}{pathname}{}", with_report("", report))
 }
 
-/// The answer of [`Route::OpenInDesktop`] (docs/dev/view-snapshot.md): the path opened and whether
+/// The answer of [`Route::OpenInDesktop`] (docs/dev/interface.md): the path opened and whether
 /// the session has changes that file does not hold, or why nothing was opened.
 pub fn opened(status: u16, body: &[u8]) -> Result<(String, bool), String> {
     let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
@@ -366,7 +367,7 @@ pub const NO_START_WHY: &str = "data-why";
 pub const MAX_PART_BYTES: u64 = bicraft_parts::MAX_PART_BYTES as u64;
 
 /// The URL of part `name` of the app, relative to the page (`…/app/`, `…/embed/`), whose files it
-/// is one of (docs/dev/webui.md, "Parts loaded when asked for").
+/// is one of (docs/dev/interface.md, "Parts loaded when asked for").
 pub fn part_url(name: &str) -> String {
     format!("parts/{name}")
 }
@@ -387,8 +388,8 @@ pub fn limit(route: &Route<'_>) -> u64 {
 }
 
 /// The parts of the app page (`bicraft-view`'s `webui/app.html`) that hold the report in words for
-/// screen readers: the hidden copy, its live region and the report (docs/dev/webui.md, "Screen
-/// readers").
+/// screen readers: the hidden copy, its live region and the report (docs/dev/interface.md, "Screen readers in the
+/// browser").
 pub const WORDS_ID: &str = "bicraft_words";
 pub const WORDS_STATUS_ID: &str = "bicraft_words_status";
 /// Where the control the keyboard reached is said (`bicraft_ui::spoken`).
@@ -437,6 +438,67 @@ fn error_code(body: &[u8]) -> Option<i64> {
 /// that cannot be reached, is busy or forgot the view is not an end: those are retried.
 pub fn access_ended(f: &Failure, reader: bool) -> bool {
     reader && matches!(f, Failure::Unauthorized | Failure::NoWorkspace)
+}
+
+/// What a reader does, one thing at a time and in its order: the browser has several connections, over which
+/// two actions sent at once could arrive in the other order.
+///
+/// It also remembers what changed the view, so that a frame whose view the server lost (a restart, a workspace
+/// that slept) finds its page, slicers and selections in the new one ([`Turns::again`]).
+#[derive(Debug, Default)]
+pub struct Turns {
+    waiting: std::collections::VecDeque<Value>,
+    /// One is on its way.
+    busy: bool,
+    done: Vec<Value>,
+}
+
+/// Most actions done again in a new view; a frame that did more opens on the report as it was saved.
+pub const MAX_AGAIN: usize = 200;
+
+impl Turns {
+    /// A new action: whether the caller sends what waits (else whoever is sending already does).
+    pub fn add(&mut self, action: Value) -> bool {
+        self.waiting.push_back(action);
+        !std::mem::replace(&mut self.busy, true)
+    }
+
+    /// The next one to send; `None` ends the turn.
+    pub fn take_next(&mut self) -> Option<Value> {
+        let next = self.waiting.pop_front();
+        self.busy = next.is_some();
+        next
+    }
+
+    /// `action` was answered with `result`: kept when it changed the view.
+    pub fn answered(&mut self, action: &Value, result: &Value) {
+        let changed = result.get("changed").and_then(Value::as_bool) == Some(true);
+        // (one past the most, by which `again` knows that some are missing)
+        if changed && self.done.len() <= MAX_AGAIN {
+            self.done.push(action.clone());
+        }
+    }
+
+    /// `action` found no view: it is the first of what a new one is told after the others.
+    pub fn lost(&mut self, action: Value) {
+        self.waiting.push_front(action);
+    }
+
+    /// The actions that give a new view the state of the one that is gone. What is done meanwhile waits
+    /// until [`Turns::take_next`] is asked.
+    pub fn again(&mut self) -> Vec<Value> {
+        self.busy = true;
+        if self.done.len() > MAX_AGAIN {
+            self.done.clear();
+        }
+        self.done.clone()
+    }
+
+    /// Another reader's view: nothing of the first one's.
+    pub fn forget(&mut self) {
+        self.waiting.clear();
+        self.done.clear();
+    }
 }
 
 /// An interaction's answer as the window takes it: the action's result, or the reason it was
@@ -495,6 +557,20 @@ pub fn inline_snapshot(data: &str) -> Option<Value> {
     }
 }
 
+/// The views an SSE `snapshot` event says have something new to read, beside the one it is of: the
+/// documents of the window that wait in tabs behind the one shown.
+pub fn views_behind(data: &str) -> Vec<String> {
+    let Ok(event) = serde_json::from_str::<Value>(data) else {
+        return Vec::new();
+    };
+    let ids = event.get("behind").and_then(Value::as_array);
+    ids.into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
 /// The caller's role on a server (`view.role` of the snapshot: `reader` or `editor`).
 pub fn role(snap: &Value) -> Option<String> {
     snap.get("view")
@@ -523,7 +599,7 @@ pub fn session_url(root: &str, page_view: Option<&str>) -> String {
 }
 
 /// The body of `POST …/api/session` that opens a document view on workspace file `file` (a
-/// browser document tab, docs/dev/webui.md, "Document tabs").
+/// browser document tab, docs/dev/interface.md, "Document tabs in the browser").
 pub fn session_body(file: &str) -> String {
     serde_json::json!({ "file": file }).to_string()
 }
@@ -595,7 +671,7 @@ pub fn close_url(root: &str, cfg: &Config) -> Option<String> {
 }
 
 /// The document views this page holds open on the server, so that the page going away
-/// (`pagehide`) releases them now instead of leaving them to `--view-idle` (docs/dev/webui.md,
+/// (`pagehide`) releases them now instead of leaving them to `--view-idle` (docs/dev/interface.md,
 /// "Document tabs in the browser"). Each entry is a view's close request: its URL and token.
 #[derive(Debug, Default)]
 pub struct Held(std::collections::BTreeMap<String, String>);
@@ -645,22 +721,9 @@ pub fn file_url(ws: &str, rel: &str) -> Option<String> {
     let mut out = format!("/w/{ws}/files");
     for s in segs {
         out.push('/');
-        out.push_str(&encoded(s));
+        out.push_str(&bicraft_env::encode::url_part(s));
     }
     Some(out)
-}
-
-/// `s` percent-encoded, for a part of a URL.
-fn encoded(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
 }
 
 /// The server's cap on document views per user (`view.limits.views_per_user` of a snapshot).
@@ -724,6 +787,18 @@ pub fn unsaved(snap: &Value) -> bool {
         .any(|k| snap.pointer(k).and_then(Value::as_bool) == Some(true))
 }
 
+/// Whether a document view the server lost is opened again in its place: always while it held no
+/// edit, and with edits (`unsaved`) where the server keeps a journal of them (`recovers`), since the
+/// file then offers them again (docs/dev/recovery.md). Else the tab says that they are lost.
+pub fn opens_again(unsaved: bool, recovers: bool) -> bool {
+    !unsaved || recovers
+}
+
+/// Whether the server keeps a journal of unsaved edits (`view.limits.recovery`).
+pub fn recovers(snap: &Value) -> bool {
+    snap.pointer("/view/limits/recovery").and_then(Value::as_bool) == Some(true)
+}
+
 /// The server's time before it closes an unused document view (`view.limits.view_idle_secs`).
 pub fn view_idle_secs(snap: &Value) -> Option<u64> {
     snap.pointer("/view/limits/view_idle_secs")?.as_u64()
@@ -739,8 +814,8 @@ pub fn file_name(rel: &str) -> &str {
 }
 
 /// Whether the page stops the browser's own action for a key press (`code` is the physical key,
-/// `KeyN`): F5 alone (the browser's reload; the app's Refresh or Reload, docs/dev/webui.md "Keyboard
-/// in the browser") and Alt+N (the app's New in a browser, which never hands Ctrl+N to a page).
+/// `KeyN`): F5 alone (the browser's reload; the app's Refresh or Reload, docs/dev/interface.md "Keyboard in the
+/// browser") and Alt+N (the app's New in a browser, which never hands Ctrl+N to a page).
 /// Ctrl+F5, Shift+F5 and Ctrl+R still reload the page. F6, Ctrl+F6 and with Shift too are the
 /// window's sections (Firefox moves the focus out of the page), Ctrl+M a new page (Firefox mutes the
 /// tab) and Alt+Q the palette.
@@ -764,6 +839,38 @@ pub fn is_find_key(key: &str, ctrl: bool, shift: bool, alt: bool, meta: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_readers_actions_go_in_turn_and_once_more_in_a_new_view() {
+        let act = |n: u32| serde_json::json!({"action": "slicer_toggle", "value": n});
+        let changed = serde_json::json!({"changed": true});
+        let mut t = Turns::default();
+        assert!(t.add(act(1)), "nobody was sending");
+        assert!(!t.add(act(2)), "the first is on its way");
+        assert_eq!(t.take_next(), Some(act(1)));
+        t.answered(&act(1), &changed);
+        assert_eq!(t.take_next(), Some(act(2)));
+        t.answered(&act(2), &serde_json::json!({"changed": false}));
+        assert_eq!(t.take_next(), None);
+        // the view is gone when the third arrives; the fourth waits behind it
+        assert!(t.add(act(3)));
+        let third = t.take_next().unwrap();
+        t.lost(third);
+        assert!(!t.add(act(4)));
+        assert_eq!(t.again(), [act(1)], "what changed nothing is not done again");
+        assert_eq!(
+            (t.take_next(), t.take_next(), t.take_next()),
+            (Some(act(3)), Some(act(4)), None)
+        );
+        // toggles with some missing would give another state: none is done again
+        for n in 0..MAX_AGAIN as u32 {
+            t.answered(&act(n), &changed);
+        }
+        assert!(t.again().is_empty());
+        t.answered(&act(5), &changed);
+        t.forget();
+        assert!(t.again().is_empty(), "another reader's");
+    }
     use serde_json::json;
 
     const V: &str = "0123456789abcdef0123456789abcdef";
@@ -933,7 +1040,7 @@ mod tests {
     }
 
     fn token_of(payload: &Value) -> String {
-        let b64: String = bicraft_ui::control::base64(payload.to_string().as_bytes())
+        let b64: String = bicraft_env::encode::base64(payload.to_string().as_bytes())
             .trim_end_matches('=')
             .chars()
             .map(|c| match c {
@@ -1149,6 +1256,13 @@ mod tests {
         );
         assert_eq!(inline_snapshot(r#"{"revision":1,"seq":2}"#), None);
         assert_eq!(inline_snapshot("garbage"), None);
+        assert_eq!(
+            views_behind(r#"{"revision":1,"seq":2,"behind":["a","b"]}"#),
+            ["a", "b"]
+        );
+        for none in [r#"{"revision":1,"seq":2}"#, "garbage", r#"{"behind":7}"#] {
+            assert!(views_behind(none).is_empty(), "{none}");
+        }
         assert_eq!(
             role(&json!({"view": {"role": "editor"}})).as_deref(),
             Some("editor")

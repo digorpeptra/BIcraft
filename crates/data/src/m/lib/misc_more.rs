@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::rc::Rc;
 
-use super::misc::{base64_encode, binary, binary_from_text, quote_csv, text_to_binary};
+use super::misc::{binary, binary_from_text, quote_csv, text_to_binary};
 use super::types::type_arg;
 use super::{Builtin, arg, b, conv_err, items, names, native, opt_number, out_of_range, record, text};
 use crate::m::convert;
@@ -261,7 +261,7 @@ fn write_json(interp: &mut Interp, v: &Value, out: &mut String, depth: usize) ->
             );
         }
         Value::Duration(t) => write_json_string(&xml_duration(*t), out),
-        Value::Binary(_) => write_json_string(&base64_encode(&binary(v)?), out),
+        Value::Binary(_) => write_json_string(&bicraft_env::encode::base64(&binary(v)?), out),
         Value::Described(d) => write_json(interp, &d.value, out, depth - 1)?,
         Value::List(l) => {
             out.push('[');

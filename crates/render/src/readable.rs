@@ -196,8 +196,17 @@ fn turned(deco: &crate::spec::Deco) -> bool {
     deco.worn.as_ref().is_some_and(|w| w.turned)
 }
 
-/// Whether (`x`, `y`) is on the shape `p`, and whether a pattern is drawn there.
-fn covers(p: &Prim, x: f64, y: f64) -> Option<bool> {
+/// What is drawn over the colour of a shape.
+#[derive(Clone, Copy, PartialEq)]
+enum Over {
+    Nothing,
+    /// A small motif: the colour is still the mark's.
+    Motif,
+    Pattern,
+}
+
+/// What is drawn over the shape `p` when (`x`, `y`) is on it.
+fn covers(p: &Prim, x: f64, y: f64) -> Option<Over> {
     let (on, deco) = match p {
         Prim::Rect {
             x: x0,
@@ -211,10 +220,10 @@ fn covers(p: &Prim, x: f64, y: f64) -> Option<bool> {
         Prim::Poly { points, deco, .. } => (inside(points, x, y), deco),
         _ => return None,
     };
-    on.then(|| {
-        deco.worn
-            .as_ref()
-            .is_some_and(|w| w.pat.is_some() || w.pic.is_some())
+    on.then(|| match deco.worn.as_deref() {
+        Some(w) if w.pic.as_ref().is_some_and(|p| p.motif) => Over::Motif,
+        Some(w) if w.pat.is_some() || w.pic.is_some() => Over::Pattern,
+        _ => Over::Nothing,
     })
 }
 
@@ -278,6 +287,10 @@ fn inks(prims: &mut [Prim], k: &Look) {
     let grounded = k.id.as_ref().is_some_and(|i| i.has_ground());
     // over an image of one's own every text stands on a plate, whatever its ink
     let pictured = k.id.as_ref().is_some_and(|i| i.pictured());
+    // over a small motif on the ground a text stands on one where it would not read
+    let motifs = crate::motif::of_ground(k);
+    let (from, to) = crate::motif::ground_of(k);
+    let laid = |ink: &str| motifs.as_ref()?.plate(k, ink, (&from, &to));
     let on = k.on(&k.label, &k.label);
     // an ink the options set is the reader's own choice; a text with a halo reads on it
     let mine = |p: &Prim| {
@@ -287,21 +300,26 @@ fn inks(prims: &mut [Prim], k: &Look) {
     let texts: Vec<usize> = (0..prims.len())
         .filter(|i| {
             prims.get(*i).is_some_and(|p| {
-                matches!(p, Prim::Text { font, .. } if font.halo.is_empty()) && (pictured || mine(p))
+                matches!(p, Prim::Text { font, .. } if font.halo.is_empty())
+                    && (pictured || motifs.is_some() || mine(p))
             })
         })
         .collect();
-    if (fills.is_empty() && !grounded && !pictured) || fills.len().saturating_mul(texts.len()) > MOST {
+    if (fills.is_empty() && !grounded && !pictured && motifs.is_none())
+        || fills.len().saturating_mul(texts.len()) > MOST
+    {
         return;
     }
     let base = k.back.clone();
     for i in texts {
         let Some(b) = prims.get(i).and_then(text_box) else {
             // (one that leans: nothing is known of what is under it but the ground)
-            if let Some(Prim::Text { font, .. }) = prims.get_mut(i)
-                && pictured
-            {
-                font.plate.clone_from(&k.surface);
+            if let Some(Prim::Text { font, fill, .. }) = prims.get_mut(i) {
+                if pictured {
+                    font.plate.clone_from(&k.surface);
+                } else if let Some(c) = laid(fill) {
+                    font.plate = c;
+                }
             }
             continue;
         };
@@ -311,14 +329,22 @@ fn inks(prims: &mut [Prim], k: &Look) {
         // no ink reads on a pattern: the text stands on a plate of the page's colour
         let busy = if pictured {
             below().fold(true, |busy, p| match covers(p, x, y) {
-                Some(true) => true,
+                Some(Over::Pattern) => true,
+                Some(Over::Motif) => false,
                 // (the image is still seen through a pale shape)
-                Some(false) => busy && p.opacity() < 0.9,
+                Some(Over::Nothing) => busy && p.opacity() < 0.9,
                 None => busy,
             })
         } else {
-            k.id.is_some() && below().filter_map(|p| covers(p, x, y)).last() == Some(true)
+            k.id.is_some() && below().filter_map(|p| covers(p, x, y)).last() == Some(Over::Pattern)
         };
+        // what lies last under it: a small motif on its mark, or that of the ground
+        let last = below().filter_map(|p| covers(p, x, y)).last();
+        // (that of the ground is still seen through a pale shape)
+        let through = motifs.is_some()
+            && below()
+                .filter(|p| covers(p, x, y).is_some())
+                .all(|p| p.opacity() < 0.9);
         let under = if busy {
             k.surface.clone()
         } else {
@@ -326,6 +352,12 @@ fn inks(prims: &mut [Prim], k: &Look) {
         };
         if busy && let Some(Prim::Text { font, .. }) = prims.get_mut(i) {
             font.plate.clone_from(&under);
+        }
+        if !busy && (last == Some(Over::Motif) || (last.is_some() && through)) {
+            // the mark's own colour behind the letters
+            if let Some(Prim::Text { font, .. }) = prims.get_mut(i) {
+                font.plate.clone_from(&under);
+            }
         }
         if let Some(Prim::Text { fill, .. }) = prims.get_mut(i)
             && !own
@@ -337,6 +369,12 @@ fn inks(prims: &mut [Prim], k: &Look) {
             } else {
                 k.on(&under, &under)
             };
+        }
+        if last.is_none()
+            && let Some(Prim::Text { font, fill, .. }) = prims.get_mut(i)
+            && let Some(c) = laid(fill)
+        {
+            font.plate = c;
         }
     }
 }

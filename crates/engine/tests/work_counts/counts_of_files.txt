@@ -1,0 +1,12 @@
+# The bytes each step over the files of a model of 200,000 rows allocates, on one thread: the test
+# `work_counts` fails over a tenth more; `cargo xtask work-counts --accept` writes them.
+
+star, load and save: 207043510
+star, open: 28126913
+star, refresh: 254439999
+ledger, load and save: 380490804
+ledger, open: 27795647
+ledger, refresh: 508831119
+events, load and save: 329161584
+events, open: 23589559
+events, refresh: 364122611

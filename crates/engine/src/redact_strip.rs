@@ -61,10 +61,18 @@ pub(crate) const REMOVED: &[(&str, &str)] = &[
     ("source_settings", "the settings of the data sources"),
     ("synonyms", "the synonyms and terms of Q&A"),
     ("tags", "the lineage tags that are no identifier"),
+    (
+        "pictures",
+        "the pictures of the report: each is a plain one of its size",
+    ),
+    (
+        "texts",
+        "the texts that the report shows: each is a plain one of its length",
+    ),
     ("parts", "the parts and files that a copy does not need"),
 ];
 
-fn count(removed: &mut Removed, code: &'static str) {
+pub(crate) fn count(removed: &mut Removed, code: &'static str) {
     let n = removed.entry(code).or_insert(0);
     *n = n.saturating_add(1);
 }

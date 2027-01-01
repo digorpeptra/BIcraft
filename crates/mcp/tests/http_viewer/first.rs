@@ -1,4 +1,5 @@
-//! The first page on a phone (`GET api/first`, docs/dev/webui.md): drawn for the reader who asks, from what
+//! The first page on a phone (`GET api/first`, docs/dev/interface.md, "The first page on a phone"): drawn for the
+//! reader who asks, from what
 //! their own roles let them see, and given to nobody else.
 
 use super::embed::{ask_token, embed_config, embed_view};
@@ -126,6 +127,60 @@ fn a_window_that_is_no_readers_phone_gets_the_snapshot_alone() {
     assert!(!drawn(&rd, &r, ""));
     assert!(!drawn(&ed, &e, PHONE));
     assert!(drawn(&ed, &e, &format!("{PHONE}&alone=1")));
+    // on its side, the computer's page
+    assert!(drawn(&rd, &r, "w=844&h=342&d=3&lying=1"));
+    assert!(!drawn(&rd, &r, "w=844&h=342&d=3"));
+}
+
+/// An address that names a page, by either of its names: the picture is that page's, and so is the snapshot, so that
+/// the app has nothing to turn. An editor's window, or a page that is not there, turns nothing.
+#[test]
+fn the_page_an_address_names_is_the_one_drawn() {
+    let t = tokens();
+    let dir = workspace("viewer-first-named");
+    let server = start(&dir, config(&t));
+    let a = server.addr();
+    shop(a, &t.editor);
+    run(a, &t.editor, "page.add", json!({"display_name": "Été 2026"}));
+    run(
+        a,
+        &t.editor,
+        "textbox.add",
+        json!({"page": "Été 2026", "text": "Words of the summer"}),
+    );
+    run(a, &t.editor, "file.save", json!({}));
+    let (rd, ed) = (bearer(&t.reader), bearer(&t.editor));
+    let p = page(a, &rd);
+    let snap = state(a, &rd, &p);
+    let name = |shown: &str| {
+        let pages = snap["report"]["pages"].as_array().unwrap();
+        let page = pages.iter().find(|p| p["display_name"] == shown).unwrap();
+        page["name"].as_str().unwrap().to_string()
+    };
+    let (summer, main) = (name("Été 2026"), name("Main"));
+    for (named, want, shown) in [
+        ("%C3%89t%C3%A9%202026", &summer, "Été 2026"),
+        (main.as_str(), &main, "Main"),
+        (summer.as_str(), &summer, "Été 2026"),
+    ] {
+        let (said, seen, _, snap) = first(a, &rd, &p, &format!("{PHONE}&page={named}"));
+        assert_eq!(said["page"], shown);
+        assert!(seen.starts_with(b"\x89PNG"));
+        assert_eq!(snap["report"]["active_page"], want.as_str());
+    }
+    let (said, _, _, snap) = first(a, &rd, &p, &format!("{PHONE}&page=Elsewhere"));
+    assert!(said.is_null());
+    assert_eq!(
+        snap["report"]["active_page"],
+        summer.as_str(),
+        "the page stays where it was"
+    );
+    let e = page(a, &ed);
+    let before = state(a, &ed, &e)["report"]["active_page"].clone();
+    let other = if before == main.as_str() { &summer } else { &main };
+    let (said, _, _, snap) = first(a, &ed, &e, &format!("{PHONE}&page={other}"));
+    assert!(said.is_null());
+    assert_eq!(snap["report"]["active_page"], before);
 }
 
 /// An embedded report too, by its token alone.

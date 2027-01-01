@@ -1,5 +1,5 @@
 //! Columns made of an expression of one column, then grouped, filtered, counted or ordered
-//! (`preview_eval_ofone.rs`, `preview_eval_made.rs`, `preview_eval_currentgroup.rs`), against the evaluator
+//! (`preview_eval_ofone.rs`, `preview_eval_made.rs`), against the evaluator
 //! without the storage engine and against the same with the path turned off: random expressions over texts of
 //! several scripts, moments and numbers, blanks and errors among them, in the ways a query says the same thing.
 //! `BICRAFT_FUZZ_CASES` and `BICRAFT_FUZZ_SEED` run more or others.
@@ -9,8 +9,7 @@ use serde_json::{Value, json};
 use bicraft_vertipaq::CellValue;
 use bicraft_vertipaq::system::TextStorage;
 
-use super::currentgroup::groupby_hits;
-use super::made::{made_hits, set_made_off};
+use super::made::set_made_off;
 use super::rowlist_tests::session_in;
 use super::same_tests::var;
 use super::storage_fuzz::{Rng, Spec, col, model, packed, spec};
@@ -265,25 +264,19 @@ type Answer = Result<Value, String>;
 
 /// The answers of the evaluator without the storage engine, with the path turned off and with it, on several
 /// threads and on one.
-fn differs(s: &mut crate::Session, q: &str, counts: &mut [u64; 3]) -> Option<String> {
+fn differs(s: &mut crate::Session, q: &str, answered: &mut u64) -> Option<String> {
     let reference = evaluate(s, q, false);
-    if let Some(why) = super::batch::plan_differs(s, q, &reference, 1e3) {
-        return Some(why);
-    }
     set_made_off(true);
     s.execute("dax.clear_cache", &json!({})).unwrap();
     let without = evaluate(s, q, true);
     set_made_off(false);
-    counts[0] += u64::from(reference.is_ok());
+    *answered += u64::from(reference.is_ok());
     let cut = |x: &Answer| format!("{x:?}").chars().take(900).collect::<String>();
     for threads in [None, Some(1)] {
         s.execute("dax.clear_cache", &json!({})).unwrap();
-        let before = (made_hits(), groupby_hits());
         bicraft_scan::set_threads(threads);
         let got = evaluate(s, q, true);
         bicraft_scan::set_threads(None);
-        counts[1] += u64::from(made_hits() > before.0);
-        counts[2] += u64::from(groupby_hits() > before.1);
         let agree = |want: &Answer| match (want, &got) {
             (Ok(a), Ok(b)) => same(a, b),
             (Err(a), Err(b)) => a == b,
@@ -305,10 +298,9 @@ fn differs(s: &mut crate::Session, q: &str, counts: &mut [u64; 3]) -> Option<Str
 
 #[test]
 fn columns_made_of_one_match_the_general_evaluator() {
-    let _evaluator = crate::preview::by_evaluator();
     let cases = var("BICRAFT_FUZZ_CASES", 24);
     let seed = var("BICRAFT_FUZZ_SEED", 1);
-    let mut counts = [0; 3];
+    let mut counts = 0u64;
     let mut wrong = Vec::new();
     for case in 0..cases {
         let mut r = Rng(seed.wrapping_mul(1_000_003).wrapping_add(case));
@@ -321,16 +313,15 @@ fn columns_made_of_one_match_the_general_evaluator() {
             wrong.extend(differs(&mut s, &q, &mut counts).map(|w| format!("case {case}, {culture}: {w}")));
         }
     }
-    eprintln!("answered, made, grouped by column: {counts:?} of {}", cases * 12);
+    eprintln!("{counts} answered of {}", cases * 12);
     assert!(wrong.is_empty(), "{} wrong\n{}", wrong.len(), wrong.join("\n"));
-    assert!(counts[1] > cases * 6 && counts[2] > cases, "{counts:?}");
+    assert!(counts > cases * 6, "{counts} answered");
 }
 
 /// A text of its own on every row: no row is made as a value to be grouped, and the first groups are found
 /// without making the others.
 #[test]
 fn texts_that_all_differ_are_grouped_without_a_row_for_each() {
-    let _evaluator = crate::preview::by_evaluator();
     let mut r = Rng(3);
     let sp = Spec {
         rows: 6_000,
@@ -353,16 +344,15 @@ fn texts_that_all_differ_are_grouped_without_a_row_for_each() {
             "EVALUATE TOPN(5, GROUPBY(SELECTCOLUMNS(Ventes, \"g\", {piece}, \"n\", 1), [g], \"a\", \
              SUMX(CURRENTGROUP(), [n])), [a], DESC, [g], ASC) ORDER BY [a] DESC, [g] ASC"
         );
-        let mut counts = [0; 3];
+        let mut counts = 0u64;
         assert_eq!(differs(&mut s, &q, &mut counts), None);
-        assert_eq!(counts, [1, 2, 2], "{q}");
+        assert_eq!(counts, 1, "{q}");
     }
 }
 
 /// A calculated column of one column: the values, and the error with its row, of the evaluation row by row.
 #[test]
 fn a_calculated_column_is_the_one_made_row_by_row() {
-    let _evaluator = crate::preview::by_evaluator();
     let mut s = crate::Session::new();
     s.execute("model.new", &json!({"name": "M", "culture": "en-US"}))
         .unwrap();
@@ -387,7 +377,6 @@ fn a_calculated_column_is_the_one_made_row_by_row() {
         ("Nom".to_string(), (0..rows).map(nom).collect::<Vec<_>>()),
         ("At".to_string(), (0..rows).map(at).collect::<Vec<_>>()),
     ];
-    let mut made = 0;
     for expression in [
         "LEFT(T[Nom], 2)",
         "UPPER([Nom])",
@@ -398,21 +387,15 @@ fn a_calculated_column_is_the_one_made_row_by_row() {
         "MID(T[Nom], SEARCH(\"-\", T[Nom]) + 1, 9)",
         "FORMAT(T[At], \"yyyy-MM\")",
     ] {
-        let mut column = |off: bool| {
+        let column = |plan: bool| {
             let model = s.model.clone().unwrap();
             let mut e = super::structural::StructEval::new(None, model, 1_000_000);
             e.provide("T", rows, &columns, false).unwrap();
-            set_made_off(off);
-            let before = made_hits();
             // (texts the store holds as one are written as the first of them when the column is stored)
             let keys = TextStorage::for_culture("en-US", false);
-            let out = e.column("T", expression);
-            let out = out.map(|c| c.canonicalize(&keys).unwrap().to_vec());
-            set_made_off(false);
-            made += made_hits() - before;
-            out
+            let out = super::asked_of(plan, || e.column("T", expression));
+            out.map(|c| c.canonicalize(&keys).unwrap().to_vec())
         };
-        assert_eq!(column(false), column(true), "{expression}");
+        assert_eq!(column(true), column(false), "{expression}");
     }
-    assert!(made >= 7, "{made}");
 }

@@ -6,8 +6,8 @@
 use std::sync::{Arc, Mutex};
 
 use bicraft_data::connect::{
-    Arg, ConnectError, ConnectErrorKind, Connector, Connectors, Grouping, Literal, NavEntry, RemoteColumn,
-    RemoteQuery, RemoteRows, RemoteType, RemoteValue, RowsFolding, Source, TableKeys,
+    AggFn, Arg, ConnectError, ConnectErrorKind, Connector, Connectors, Grouping, Literal, NavEntry,
+    RemoteColumn, RemoteQuery, RemoteRows, RemoteType, RemoteValue, RowsFolding, Source, TableKeys,
 };
 use bicraft_data::m::folding::{Folding, probe};
 use bicraft_data::m::load_m_with;
@@ -69,19 +69,27 @@ fn column(name: &str, ty: RemoteType) -> RemoteColumn {
     }
 }
 
+const WORDS: (&str, &str) = ("ASC", "DESC");
+
 impl Tables {
     fn select(&mut self, q: &RemoteQuery) -> Result<(String, Vec<RemoteColumn>), String> {
         let mut d = Sqlite;
         let (table, columns) = match &q.rows {
             Some(r) => {
                 let (text, columns) = self.select(&r.query)?;
-                sql_text::rows(&mut d, &text, &columns, r.change.as_ref())?
+                sql_text::rows(&mut d, &text, &columns, r.change.as_ref(), WORDS)?
             }
             None => (d.path(&q.table), self.columns(&q.table).map_err(|e| e.message)?),
         };
         let mut joined = Vec::new();
-        for j in &q.joins {
-            joined.push((d.path(&j.table), self.columns(&j.table).map_err(|e| e.message)?));
+        for (at, j) in q.joins.iter().enumerate() {
+            joined.push(match q.joined_rows(at) {
+                Some(r) => {
+                    let (text, columns) = self.select(&r.query)?;
+                    sql_text::rows(&mut d, &text, &columns, r.change.as_ref(), WORDS)?
+                }
+                None => (d.path(&j.table), self.columns(&j.table).map_err(|e| e.message)?),
+            });
         }
         let grouped = |d: &mut Sqlite, g: &Grouping, from: &str, all: &[RemoteColumn]| {
             let mut items: Vec<String> = g
@@ -92,20 +100,20 @@ impl Tables {
                     None => d.ident(k),
                 })
                 .collect();
-            items.extend(
-                g.aggregates
-                    .iter()
-                    .map(|a| format!("COUNT(*) AS {}", d.ident(&a.name))),
-            );
+            for a in &g.aggregates {
+                let value = match &a.function {
+                    AggFn::Rows => "COUNT(*)".to_string(),
+                    AggFn::Count(c) => format!("COUNT({})", d.ident(c)),
+                    AggFn::Sum(c) => format!("SUM({})", d.ident(c)),
+                    AggFn::Max(c) => format!("MAX({})", d.ident(c)),
+                    other => return Err(format!("{other:?}")),
+                };
+                items.push(format!("{value} AS {}", d.ident(&a.name)));
+            }
             sql_text::grouped(d, q, &g.keys, all, from, items, "COUNT(*)")
         };
-        let text = sql_text::select_limit(&mut d, q, &table, &columns, &joined, ("ASC", "DESC"), grouped)?;
-        let read = q.group.as_ref().is_none_or(|g| g.aggregates.is_empty());
-        let columns = if read {
-            sql_text::output(q, &columns, &joined)?
-        } else {
-            Vec::new()
-        };
+        let text = sql_text::select_limit(&mut d, q, &table, &columns, &joined, WORDS, grouped)?;
+        let columns = sql_text::output(q, &columns, &joined)?;
         Ok((text, columns))
     }
 }
@@ -179,6 +187,9 @@ impl Source for Tables {
     fn folds_having(&self) -> bool {
         true
     }
+    fn folds_columns(&self) -> bool {
+        true
+    }
     fn folds_join(&self) -> bool {
         true
     }
@@ -187,6 +198,9 @@ impl Source for Tables {
             full_join: true,
             ..RowsFolding::default()
         })
+    }
+    fn folds_fill(&mut self) -> Result<bool, ConnectError> {
+        Ok(true)
     }
     fn table_keys(&mut self, path: &[String]) -> Result<TableKeys, ConnectError> {
         let key = if path == ["l"] { "id" } else { "rid" };
@@ -280,6 +294,15 @@ fn merges_of_every_kind_fold_as_their_window_writes_them() {
             );
         }
     }
+    // the rows of the right table that none matches: never where both keys may be null, which match
+    for (l, r, folds) in [("id", "rk", true), ("k", "rid", true), ("k", "rk", false)] {
+        let join = format!("Table.NestedJoin(@, {{\"{l}\"}}, R, {{\"{r}\"}}, \"j\", JoinKind.RightAnti)");
+        check(&[&join, EXPAND], false, folds, &o);
+        let kept = [&join, EXPAND, "Table.SelectRows(@, each [j.x] <> null)"];
+        check(&kept, false, folds, &o);
+        let group = "Table.Group(@, {\"t\"}, {{\"n\", each Table.RowCount(_), Int64.Type}})";
+        check(&[&join, EXPAND, group], false, folds, &o);
+    }
     // a column added under the name of one removed before
     check(
         &[
@@ -329,6 +352,33 @@ fn distinct_rows_with_texts_of_another_collation_are_counted_apart() {
     }
 }
 
+/// Two columns of a row compared by the source: a null equals a null, and is before and after nothing. Whole numbers of 64 bits
+/// are one in M where a double is, so they are compared there only for a caller that stores them as they are.
+#[test]
+fn two_columns_of_a_row_are_compared_by_the_source() {
+    let mut o = options();
+    for op in ["=", "<>", "<", "<=", ">", ">="] {
+        let steps = [
+            "Table.Join(@, {\"id\"}, R, {\"rid\"}, JoinKind.LeftOuter)".to_string(),
+            format!("Table.SelectRows(@, each [k] {op} [rk])"),
+        ];
+        let alone = [format!("Table.SelectRows(@, each [id] {op} [k])")];
+        let alone: Vec<&str> = alone.iter().map(String::as_str).collect();
+        o.stored_text = false;
+        assert_ne!(probe(&query(&alone, ""), &o).unwrap().folding, Folding::Folded);
+        o.stored_text = true;
+        assert_eq!(
+            probe(&query(&alone, ""), &o).unwrap().folding,
+            Folding::Folded,
+            "{op}"
+        );
+        for steps in [alone, steps.iter().map(String::as_str).collect()] {
+            let rows = |wrap| answer(&steps, wrap, false, &o).1;
+            assert_eq!(rows(""), rows("Table.Buffer"), "{steps:?}");
+        }
+    }
+}
+
 #[test]
 fn duplicates_unpivots_and_replaced_values_fold() {
     let o = options();
@@ -367,6 +417,173 @@ fn duplicates_unpivots_and_replaced_values_fold() {
     ] {
         check(steps, false, false, &o);
     }
+}
+
+/// A column of the groups that no one needs is not asked for; without one of its keys there would be rows alike.
+#[test]
+fn aggregates_left_out_are_not_asked_for() {
+    let o = options();
+    let group = "Table.Group(@, {\"k\", \"t\"}, {{\"n\", each Table.RowCount(_), Int64.Type}, {\"m\", each Table.RowCount(_), Int64.Type}})";
+    for (step, folds) in [
+        ("Table.RemoveColumns(@, {\"n\"})", true),
+        ("Table.RemoveColumns(@, {\"n\", \"m\"})", true),
+        ("Table.SelectColumns(@, {\"k\", \"t\", \"m\"})", true),
+        // (the groups are read as a table)
+        ("Table.SelectColumns(@, {\"t\", \"k\", \"m\"})", true),
+        ("Table.RemoveColumns(@, {\"t\"})", true),
+    ] {
+        check(&[group, step], false, folds, &o);
+    }
+    check(
+        &[
+            group,
+            "Table.SelectRows(@, each [n] > 1)",
+            "Table.RemoveColumns(@, {\"n\"})",
+        ],
+        false,
+        true,
+        &o,
+    );
+}
+
+/// The rows of a merge are those of another query: groups, groups with totals, another merge, changed rows; and its
+/// own may be groups with totals.
+#[test]
+fn merges_of_changed_tables_fold() {
+    let o = options();
+    let totals = "Table.Group(R, {\"rk\"}, {{\"n\", each Table.RowCount(_), Int64.Type}, {\"s\", each List.Sum([x]), type nullable number}, {\"u\", each List.Sum([x])}})";
+    for (other, columns) in [
+        ("Table.Distinct(Table.SelectColumns(R, {\"rk\"}))".to_string(), "{\"rk\"}"),
+        (totals.to_string(), "{\"s\", \"u\", \"n\"}"),
+        (format!("Table.SelectRows({totals}, each [n] > 1)"), "{\"rk\", \"u\"}"),
+        ("Table.Sort(R, {{\"x\", Order.Descending}})".to_string(), "{\"rid\", \"x\"}"),
+        ("Table.FirstN(Table.Sort(R, {{\"rid\", Order.Descending}}), 3)".to_string(), "{\"rid\", \"x\"}"),
+        ("Table.ReplaceValue(R, null, 2, Replacer.ReplaceValue, {\"rk\"})".to_string(), "{\"rid\", \"rk\"}"),
+        (
+            "Table.ExpandTableColumn(Table.NestedJoin(R, {\"rk\"}, R, {\"rid\"}, \"i\", JoinKind.LeftOuter), \"i\", {\"x\"}, {\"y\"})".to_string(),
+            "{\"rid\", \"y\"}",
+        ),
+    ] {
+        for kind in ["LeftOuter", "Inner", "RightOuter", "FullOuter"] {
+            let join = format!("Table.NestedJoin(@, {{\"k\"}}, {other}, {{\"rk\"}}, \"j\", JoinKind.{kind})");
+            let expand = format!("Table.ExpandTableColumn(@, \"j\", {columns})");
+            check(&[&join, &expand], false, true, &o);
+            let more = [&join, &expand, "Table.SelectRows(@, each [id] <> 3)", "Table.RemoveColumns(@, {\"t\"})"];
+            check(&more, false, true, &o);
+        }
+    }
+    let group = "Table.Group(@, {\"k\"}, {{\"n\", each Table.RowCount(_), Int64.Type}, {\"m\", each List.Sum([id]), type number}})";
+    for (l, r) in [("k", "rk"), ("n", "rid")] {
+        let join = format!("Table.NestedJoin(@, {{\"{l}\"}}, R, {{\"{r}\"}}, \"j\", JoinKind.LeftOuter)");
+        check(&[group, &join, EXPAND], false, true, &o);
+    }
+    // a sum is a double in M, whose last digits are not the source's: it finds no row there
+    let by_sum = "Table.NestedJoin(@, {\"m\"}, R, {\"rid\"}, \"j\", JoinKind.LeftOuter)";
+    check(&[group, by_sum, EXPAND], false, false, &o);
+}
+
+/// The *Aggregate* choice of a merged column: a row that no row matches has the function of a null, which counts one row
+/// and no value.
+#[test]
+fn a_merged_table_is_aggregated_by_the_source() {
+    let o = options();
+    let join = |kind: &str| format!("Table.NestedJoin(@, {{\"k\"}}, R, {{\"rk\"}}, \"j\", JoinKind.{kind})");
+    let total = "Table.AggregateTableColumn(@, \"j\", {{\"x\", List.Sum, \"Sum of x\"}, {\"x\", List.NonNullCount, \"Values\"}, \
+                 {\"rid\", List.Count, \"Rows\"}, {\"rid\", List.Max, \"rk\"}})";
+    for kind in ["LeftOuter", "Inner"] {
+        check(&[&join(kind), total], false, true, &o);
+        check(
+            &[
+                &join(kind),
+                total,
+                "Table.SelectRows(@, each [Rows] < 2)",
+                "Table.RemoveColumns(@, {\"Rows\"})",
+            ],
+            false,
+            true,
+            &o,
+        );
+    }
+    check(&[&join("RightOuter"), total], false, false, &o);
+}
+
+/// The *Keep duplicates* window's steps.
+#[test]
+fn duplicates_are_kept_by_the_source() {
+    let o = options();
+    let keep = |keys: &str, more: &str| {
+        format!(
+            "let c = {keys}, a = Table.Group(@, c, {{{{\"Count\", Table.RowCount, type number}}}}), \
+             s = Table.SelectRows(a, each [Count] > 1), r = Table.RemoveColumns(s, \"Count\") \
+             in Table.Join(@, c, {more}, c, JoinKind.Inner)"
+        )
+    };
+    check(&[&keep("{\"k\", \"t\"}", "r")], false, true, &o);
+    check(
+        &[&keep("{\"k\"}", "r"), "Table.SelectRows(@, each [id] > 1)"],
+        false,
+        true,
+        &o,
+    );
+    // rows alike, which match a row each, and columns more
+    let all = "Table.SelectColumns(@, {\"k\"})";
+    check(
+        &[&format!(
+            "let c = {{\"k\"}} in Table.Join(@, c, {all}, c, JoinKind.Inner)"
+        )],
+        false,
+        false,
+        &o,
+    );
+}
+
+#[test]
+fn nulls_are_filled_where_the_sort_leaves_no_tie() {
+    let o = options();
+    for fill in ["FillDown", "FillUp"] {
+        for down in ["Order.Ascending", "Order.Descending"] {
+            let sort = format!("Table.Sort(@, {{{{\"id\", {down}}}}})");
+            let step = format!("Table.{fill}(@, {{\"k\", \"t\"}})");
+            check(&[&sort, &step], true, true, &o);
+            check(&[&sort, "Table.FirstN(@, 4)", &step], true, true, &o);
+            check(
+                &[&sort, &step, "Table.SelectRows(@, each [k] = 2)"],
+                true,
+                true,
+                &o,
+            );
+            check(&[&step, &sort], true, false, &o);
+            let ties = format!("Table.Sort(@, {{{{\"k\", {down}}}}})");
+            check(&[&ties, &format!("Table.{fill}(@, {{\"t\"}})")], true, false, &o);
+            let by_filled = format!("Table.Sort(@, {{{{\"k\", {down}}}, {{\"id\", Order.Ascending}}}})");
+            check(&[&by_filled, &step], true, false, &o);
+        }
+    }
+}
+
+/// SQL Server and MySQL refuse a derived table with two names alike but for their case, which M tells apart.
+#[test]
+fn names_alike_but_for_their_case_are_not_sent_as_one_table() {
+    let o = options();
+    check(
+        &[
+            "Table.Unpivot(@, {\"id\", \"k\"}, \"T\", \"Value\")",
+            "Table.SelectColumns(@, {\"T\", \"Value\"})",
+        ],
+        false,
+        false,
+        &o,
+    );
+    check(
+        &[
+            "Table.Group(@, {\"k\"}, {{\"K\", each Table.RowCount(_), Int64.Type}})",
+            "Table.SelectRows(@, each [K] > 1)",
+            "Table.RenameColumns(@, {{\"K\", \"n\"}})",
+        ],
+        false,
+        false,
+        &o,
+    );
 }
 
 #[test]

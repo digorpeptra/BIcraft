@@ -11,11 +11,16 @@ exclude.workspace = true
 keywords = ["lsp", "power-bi", "dax", "tmdl", "power-query"]
 categories = ["development-tools"]
 
+[lib]
+# no example in its doc comments: no rustdoc run (`cargo xtask ci`, xtask/src/doctest_crates.rs)
+doctest = false
+
 [dependencies]
 # the references to an object in DAX text, resolved as `model.usage` and the renames resolve them;
 # the `DEFINE` items of a `.dax` query
 bicraft-dax.workspace = true
 bicraft-engine.workspace = true
+bicraft-env.workspace = true
 # DAX completion and signature help: the formula bar's text services
 bicraft-daxlang.workspace = true
 bicraft-model.workspace = true
@@ -28,10 +33,6 @@ bicraft-tmdl.workspace = true
 # an open `model.bim` buffer, read in place of the saved file
 bicraft-tmsl.workspace = true
 serde_json.workspace = true
-
-[dev-dependencies]
-# the fuzz smoke test's replay and iteration settings (tests/fuzz_smoke.rs)
-bicraft-env.workspace = true
 
 [lints]
 workspace = true

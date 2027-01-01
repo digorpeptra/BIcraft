@@ -1,7 +1,7 @@
 //! What a visual says when the snapshot gives no values for it: that its data has not been read
 //! yet, that the report has none yet, or that it failed, and why, in the words of the UI language.
-//! Never a value: nothing here or elsewhere in the renderer makes one up (docs/dev/render.md, "A visual
-//! without its data"). The HTML viewer's page says the same (`page.html`, `withoutData`).
+//! Never a value: nothing here or elsewhere in the renderer makes one up (docs/dev/render.md, "A visual without its
+//! data"). The HTML viewer's page says the same (`page.html`, `withoutData`).
 //! Role: format visual warning
 
 use serde_json::Value;
@@ -282,7 +282,10 @@ pub(crate) fn why(v: &Value) -> Option<Without> {
 impl Without {
     /// Why, in the UI language: the engine's words when they are of no known cause.
     pub fn words(&self, ctx: &Ctx<'_>) -> String {
-        self.worded(|key, english| ctx.t(key, english))
+        match (self.cause, ctx.engine_words) {
+            (None, Some(say)) => data::clip(&say(&ctx.ui_lang, &self.reason), 400),
+            _ => self.worded(|key, english| ctx.t(key, english)),
+        }
     }
 
     fn worded(&self, t: impl Fn(&str, &str) -> String) -> String {
@@ -299,8 +302,12 @@ pub(crate) const CANNOT_SHOW: (&str, &str) = ("visual_error", "This visual can't
 
 /// What a snapshot's visual `v` says in place of its values, for who does not see it, in the words of
 /// `strings` (the snapshot's `ui.strings`); `None` when it has some.
-pub fn said(v: &Value, strings: &Value) -> Option<String> {
-    let lacks = why(v)?;
+/// `say` says a sentence of the engine's in that language.
+pub fn said(v: &Value, strings: &Value, say: impl Fn(&str) -> String) -> Option<String> {
+    let mut lacks = why(v)?;
+    if lacks.cause.is_none() {
+        lacks.reason = say(&lacks.reason);
+    }
     let t = |key: &str, english: &str| match sk(strings, key) {
         "" => english.to_string(),
         words => words.to_string(),

@@ -37,10 +37,10 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
   top: env(safe-area-inset-top, 0px); left: env(safe-area-inset-left, 0px);
   width: calc(100% - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
   height: calc(100% - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
-  --chrome: #f5f5f5; --text: #242424; --dim: #5c5c5c; --band: #f5e9d2; --line: #e1e1e1;
+  --chrome: #f5f5f5; --text: #242424; --dim: #5c5c5c; --band: #f5e9d2; --line: #e1e1e1; --canvas: #f0f0f0;
   font: 13px/18px "Segoe UI", system-ui, sans-serif; color: var(--text); touch-action: pan-y;
   -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none; }
-#bicraft_first[data-theme=dark] { --chrome: #262626; --text: #eee; --dim: #bbb; --band: #534222; --line: #484848; }
+#bicraft_first[data-theme=dark] { --chrome: #262626; --text: #eee; --dim: #bbb; --band: #534222; --line: #484848; --canvas: #1e1e1e; }
 #bicraft_first > * { flex: none; }
 #bicraft_first .bar { height: 48px; display: flex; align-items: center; gap: 12px; padding: 0 12px; background: var(--chrome); box-shadow: inset 0 -1px var(--line); }
 #bicraft_first .names { flex: 1; min-width: 0; display: flex; flex-direction: column; }
@@ -53,9 +53,12 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
 #bicraft_first .alone { position: absolute; z-index: 1; right: 8px; bottom: 9px; padding: 4px 10px; border-radius: 14px;
   background: var(--chrome); }
 #bicraft_first .band { display: flex; gap: 8px; padding: 6px 12px; line-height: 15.75px; font-weight: 600; background: var(--band); box-shadow: inset 0 -1px var(--line); }
+#bicraft_first .side { min-height: 34.5px; box-sizing: border-box; align-items: center; }
 #bicraft_first svg { flex: none; width: 16px; height: 16px; }
 #bicraft_first .page { flex: 1; min-height: 0; overflow: hidden auto; scrollbar-width: none; }
 #bicraft_first .sheet { position: relative; }
+#bicraft_first .lying { display: flex; align-items: center; justify-content: center; overflow: hidden; background: var(--canvas); }
+#bicraft_first .lying .sheet { flex: none; }
 #bicraft_first img { display: block; width: 100%; }
 #bicraft_first .foot { height: 58px; background: var(--chrome); box-shadow: inset 0 1px var(--line); }
 #bicraft_first .low { height: 48px; }
@@ -64,7 +67,7 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
 @keyframes bicraft-turn { to { transform: rotate(1turn); } }
 @keyframes bicraft-felt { to { opacity: .35; } }
 @media (prefers-reduced-motion: reduce) { #bicraft_first * , #bicraft_first .wait::before { animation: none; } }
-/* the report in words, for screen readers: the canvas gives them nothing (docs/dev/webui.md) */
+/* the report in words, for screen readers: the canvas gives them nothing (docs/dev/interface.md) */
 #bicraft_words { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden;
   clip-path: inset(50%); white-space: pre-line; pointer-events: none; }
 </style>

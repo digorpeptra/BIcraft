@@ -1,0 +1,19 @@
+expression DatabaseQuery =
+		let
+		    database = Sql.Database("lake.example.invalid", "warehouse")
+		in
+		    database
+	mAttributes: [Version = "1"]
+
+	extendedProperty xe = v
+
+	excludedArtifact
+		artifactType: 3
+		reference =
+			{
+			  "schema": "dbo",
+			  "name": "staging"
+			}
+
+	annotation a = 1
+

@@ -62,6 +62,10 @@ impl Source for CubeSource {
             fields: vec![("Id".into(), format!("{name}-1"))],
         }])
     }
+    fn fields(&self, _: &[String]) -> &'static [&'static str] {
+        &["Id"]
+    }
+
     fn columns(&mut self, _: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
         Ok(vec![
             col("city", RemoteType::Text),

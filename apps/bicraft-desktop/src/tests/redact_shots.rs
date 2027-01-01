@@ -83,7 +83,7 @@ fn redact_screenshots() {
         std::fs::create_dir_all(out.parent().unwrap()).unwrap();
         let o2 = out.clone();
         // the Save dialog answers at once (nothing is shown on screen)
-        app.shell.pick_save = Some(Box::new(move |_, _, _, _, slot| {
+        app.shell.pick_save = Some(Box::new(move |_, _, _, _, _, slot| {
             *slot.borrow_mut() = Some(Some(o2.clone()))
         }));
         app.open_path(&path);

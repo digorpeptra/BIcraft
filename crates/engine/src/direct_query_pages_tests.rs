@@ -1,4 +1,4 @@
-//! The pages of the built-in templates over DirectQuery tables, drawn by the evaluator and by the plan by
+//! The pages of the built-in templates over DirectQuery tables, drawn by the judge of the tests and by the plan by
 //! blocks (`testsupport/both_engines.rs`): their rows are those of a fake PostgreSQL server, which
 //! answers each engine's grouped queries, and the calculated tables stay imported beside them.
 
@@ -8,12 +8,8 @@ use bicraft_data::CellValue;
 
 use super::fold_tests::postgres::Source;
 use super::*;
-use crate::{SnapshotLimits, tempdir};
 
-#[path = "../../../testsupport/both_engines.rs"]
-mod both_engines;
-
-use both_engines::{Case, all, compare, run};
+use crate::both_engines::{Case, all, compare, run};
 
 /// The cells of a column as `table.rows` gives them, typed as the model has it.
 fn cell(v: &Value, ty: &str) -> CellValue {

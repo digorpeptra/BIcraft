@@ -5,7 +5,7 @@
 "use strict";
 
 import { nameIn } from "./room";
-import { widthUnits } from "./style";
+import { widthUnits, wordParts } from "./style";
 
 /** Most stretches of line and most points looked at for one drawing. */
 const MOST = 60000;
@@ -57,7 +57,7 @@ function crosses(s: number[], b: number[]): boolean {
     return !(at.every((v) => v > 0) || at.every((v) => v < 0));
 }
 
-/** `s` on at most `most` lines of `width` pixels, broken between its words (between any two letters of a language that writes no space); what is past the last line is cut with an ellipsis. Empty when too little of it is left to name anything. */
+/** `s` on at most `most` lines of `width` pixels, broken between its words (between the letters of a language that writes no space, `wordParts`); what is past the last line is cut with an ellipsis. Empty when too little of it is left to name anything. */
 export function wrapped(s: string, size: number, width: number, most: number): string[] {
     const one = size * 0.55;
     const fits = (t: string) => widthUnits(t) * one <= width + 0.01;
@@ -69,8 +69,7 @@ export function wrapped(s: string, size: number, width: number, most: number): s
         return whole();
     }
     const spaced = s.indexOf(" ") >= 0;
-    const letters = Array.from(s);
-    const words = spaced ? s.split(" ").filter((w) => w !== "") : widthUnits(s) > letters.length ? letters : [s];
+    const words = spaced ? s.split(" ").filter((w) => w !== "") : wordParts(s);
     const gap = spaced ? " " : "";
     const out: string[] = [];
     let line = "";

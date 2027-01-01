@@ -90,6 +90,30 @@ pub(crate) fn force(params: &Value) -> Result<bool, String> {
     Ok(opt_bool(params, "force")?.unwrap_or(false))
 }
 
+/// `p` with its `expression` laid out as `dax.format {style: formula}` does when `format_dax` is true: the
+/// formula bar's option to format a formula as it is saved. A formula that cannot be read stays as written.
+pub(crate) fn formatted(p: &Value) -> Result<Cow<'_, Value>, String> {
+    if p.get("format_dax").is_none() {
+        return Ok(Cow::Borrowed(p));
+    }
+    let on = opt_bool(p, "format_dax")?.unwrap_or(false);
+    let mut p = p.clone();
+    if let Some(o) = p.as_object_mut() {
+        o.remove("format_dax");
+        if on && let Some(Value::String(dax)) = o.get_mut("expression") {
+            let opts = bicraft_dax::FormatOptions {
+                max_width: 100,
+                indent: 4,
+                style: bicraft_dax::format::Style::Formula,
+            };
+            if let Ok(out) = bicraft_dax::format_dax(dax, &opts) {
+                *dax = out;
+            }
+        }
+    }
+    Ok(Cow::Owned(p))
+}
+
 /// `p` without its `expected_expression`, the text an editor wrote its new one from: refused when the
 /// object (`what`) has another one `now`, which the new text would replace unseen. `None`: there is
 /// no such object, which the command says itself. A null one is none.

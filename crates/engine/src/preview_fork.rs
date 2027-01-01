@@ -60,8 +60,9 @@ type AggHarvest = (
 /// How long an evaluation waits for a busy main state before it forks, whoever holds it.
 pub(crate) const FORK_AFTER: Duration = Duration::from_millis(50);
 /// How long an evaluation has held the main state when it is taken for a long one, which the
-/// others do not wait for.
-const HELD_LONG: Duration = Duration::from_millis(10);
+/// others do not wait for. (It was 10 ms while a fork started with nothing kept: 40 questions at once over 100,000 rows
+/// then took twice as long, G836.)
+const HELD_LONG: Duration = Duration::from_millis(1);
 /// Longest wait between two tries for the main state while waiting for it.
 const FREED_SLICE: Duration = Duration::from_millis(2);
 
@@ -108,6 +109,7 @@ pub(super) struct Seed {
     /// A read-only snapshot of the report-derived aggregations (plans and built tables, shared).
     aggs: Option<Arc<AggState>>,
     lent: Arc<general::storage::lent::Lent>,
+    emptied: u64,
     together: Arc<super::Together>,
     results: super::answers::Results,
     /// Of a state under roles: whose it is, the rows it keeps, and the columns of those rows.
@@ -136,6 +138,9 @@ pub(super) struct Beside {
     forks: AtomicU64,
     merged: AtomicU64,
     stale: AtomicU64,
+    /// Tests: the lists of columns written for a seed.
+    #[cfg(test)]
+    pub(super) listed: AtomicU64,
     /// Tests: an evaluation that finds the state busy forks at once.
     #[cfg(test)]
     hurried: std::sync::atomic::AtomicBool,
@@ -201,6 +206,8 @@ pub(super) struct Harvest {
     literal: Vec<(String, LiteralEntry)>,
     /// What its storage engine kept, when it is more than it was lent.
     storage: Option<general::storage::Store>,
+    /// The emptying of the session's caches it was kept after.
+    emptied: u64,
     /// The relationships' code maps, those of its seed among them.
     rels: general::rels::RelIndexes,
     /// Whether it made one the seed did not have.
@@ -311,6 +318,7 @@ impl PreviewCache {
         g.sync(s);
         let next = g.generation.wrapping_add(1);
         g.follow_clock(s, at, next);
+        g.follow_emptied();
         self.answers.follow(g.memory.budget(), g.memory.pool());
         self.beside.drain(self, &mut g);
         // forks of this revision may start while this evaluation runs
@@ -347,6 +355,7 @@ impl PreviewCache {
         match g {
             Some(mut g) => {
                 g.sync(s);
+                g.follow_emptied();
                 self.beside.drain(self, &mut g);
                 self.beside.apply(self, &mut g, h);
                 self.beside.publish(&g, None);
@@ -448,7 +457,9 @@ impl Beside {
         let Some(revision) = st.revision else { return };
         // (a session whose evaluations never met lends nothing, and pays nothing for it)
         if self.forks.load(Ordering::Relaxed) > 0 {
-            st.lent.lend(st.storage.as_ref());
+            // (what was kept before the caches were emptied is lent to nobody)
+            let now = st.emptied == st.results.answers.emptied();
+            st.lent.lend(st.storage.as_ref().filter(|_| now));
         }
         let shape = (
             st.columns.len().saturating_add(st.secured_columns.len()),
@@ -467,6 +478,7 @@ impl Beside {
                 && x.generation == st.generation
                 && x.shape == shape
                 && x.model_hash == st.model_hash
+                && x.emptied == st.emptied
                 && x.registry.as_ref().map(Arc::as_ptr) == st.registry.as_ref().map(Arc::as_ptr)
         }) {
             return;
@@ -477,13 +489,21 @@ impl Beside {
             };
             all.iter().filter_map(of).collect::<HashMap<_, _>>()
         };
-        // (a state under roles reads the columns of the main one too)
-        let mut columns = st
-            .inherited
+        // (an edit that leaves the columns leaves their list, which a model of many columns makes long to write)
+        let listed = seed
             .as_ref()
-            .map(|i| (*i.columns).clone())
-            .unwrap_or_default();
-        columns.extend(weakly(&st.columns));
+            .filter(|x| x.generation == st.generation && (x.shape.0, x.shape.1) == (shape.0, shape.1))
+            .filter(|x| x.secured.is_none() && of.is_none() && st.inherited.is_none())
+            .map(|x| Arc::clone(&x.columns));
+        let columns = listed.unwrap_or_else(|| {
+            #[cfg(test)]
+            self.listed.fetch_add(1, Ordering::Relaxed);
+            // (a state under roles reads the columns of the main one too)
+            let inherited = st.inherited.as_ref();
+            let mut columns = inherited.map(|i| (*i.columns).clone()).unwrap_or_default();
+            columns.extend(weakly(&st.columns));
+            Arc::new(columns)
+        });
         let secured = of.zip(st.security.as_ref()).map(|(of, security)| SecuredSeed {
             of: of.clone(),
             security: Arc::clone(security),
@@ -503,7 +523,7 @@ impl Beside {
             view: st.view.clone(),
             newest: st.newest.clone(),
             own: st.own.as_ref().map(|o| o.as_ref().map(Arc::downgrade)),
-            columns: Arc::new(columns),
+            columns,
             literal: st
                 .literal
                 .iter()
@@ -523,6 +543,7 @@ impl Beside {
             aggs: st.aggs.as_ref().map(|a| Arc::new(a.snapshot())),
             shape,
             lent: Arc::clone(&st.lent),
+            emptied: st.emptied,
             together: Arc::clone(&st.together),
             results: st.results.clone(),
             secured,
@@ -596,6 +617,7 @@ impl Beside {
             aggs_config: seed.aggs_config,
             activity: Arc::clone(&seed.activity),
             lent: Arc::clone(&seed.lent),
+            emptied: seed.emptied,
             // (those asked at another minute may compute other columns: they make theirs)
             together: match at.same(&seed.at, true) {
                 true => Arc::clone(&seed.together),
@@ -612,6 +634,7 @@ impl Beside {
             memory,
             ..State::default()
         };
+        st.follow_emptied();
         // (under roles the state is built again: the rows they keep may be of another time too)
         if secured.is_some() && !st.read_clock.holds(&at) {
             return None;
@@ -636,6 +659,29 @@ impl Beside {
         for h in list {
             self.apply(cache, st, h);
         }
+    }
+
+    /// Drops what was computed from the rows of each column of the state that an evaluation holds: how many there are.
+    pub(super) fn clear_derived(&self) -> usize {
+        let Some(seed) = locked(&self.seed).clone() else {
+            return 0;
+        };
+        seed.lent.end();
+        seed.together.scans.clear();
+        let own = seed.secured.iter().flat_map(|x| x.columns.values());
+        let columns = own.chain(seed.columns.values()).filter_map(Weak::upgrade);
+        let mut n = 0usize;
+        for c in columns {
+            c.derived.clear();
+            n = n.saturating_add(1);
+        }
+        for t in seed.literal.values().filter_map(|(_, t)| t.upgrade()) {
+            for c in t.ready() {
+                c.derived.clear();
+                n = n.saturating_add(1);
+            }
+        }
+        n
     }
 
     /// Forks made, and harvests (applied, dropped as stale).
@@ -688,6 +734,7 @@ pub(super) fn harvest(st: &mut State) -> Harvest {
             .collect(),
         // (counted by its own reservation until the main state takes it)
         storage: st.storage.take().filter(general::storage::Store::has_more),
+        emptied: st.emptied,
         // (a fork's indexes start at version 0)
         made_rels: st.rel_indexes.version() != 0,
         rels: std::mem::take(&mut st.rel_indexes),
@@ -736,12 +783,19 @@ impl Beside {
             // the main state's caller starts the builds the fork wished for
             cache.set_pending();
         }
-        if let Some(made) = h.storage {
+        // (what it kept before the caches were emptied goes)
+        if let Some(made) = h.storage.filter(|_| h.emptied == st.emptied) {
             st.take_storage(made);
         }
         if h.made_rels {
-            let kept = st.columns.values().flatten().map(|c| Arc::as_ptr(c) as usize);
-            let kept = kept.collect();
+            // (those of tables loaded in the session too: a project refreshed here, a model not saved yet)
+            let loaded = st.literal.values().filter_map(|(_, t)| t.as_ref().ok());
+            let own = st
+                .columns
+                .values()
+                .flatten()
+                .chain(loaded.flat_map(|t| t.ready()));
+            let kept = own.map(|c| Arc::as_ptr(c) as usize).collect();
             columns |= st.rel_indexes.absorb(h.rels, &kept);
         }
         if columns {

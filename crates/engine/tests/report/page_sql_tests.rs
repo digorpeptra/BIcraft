@@ -21,6 +21,27 @@ fn named(v: &Value, names: &HashMap<String, String>) -> Value {
     }
 }
 
+/// The columns `step` names ("$s:[Revenue]": of the visual `$s`) replaced by their places in its data, which a
+/// click gives.
+fn placed(s: &Session, page: &str, step: &Value, names: &HashMap<String, String>) -> Result<Value, String> {
+    let at = |v: &Value| -> Result<Value, String> {
+        let Some((visual, field)) = v.as_str().and_then(|v| v.strip_prefix('$')?.split_once(':')) else {
+            return Ok(v.clone());
+        };
+        let data = shown(s, page, names.get(visual).map_or("", String::as_str));
+        Ok(json!(columns(&json!([field]), &data["data"]["columns"])?[0]))
+    };
+    let mut step = named(step, names);
+    if !step["measure"].is_null() {
+        step["measure"] = at(&step["measure"])?;
+    }
+    let point = step.get_mut("point").and_then(Value::as_array_mut);
+    for p in point.into_iter().flatten() {
+        p["c"] = at(&p["c"])?;
+    }
+    Ok(step)
+}
+
 /// `v` of a page of the snapshot, once its data is there.
 fn shown(s: &Session, page: &str, visual: &str) -> Value {
     for _ in 0..100 {
@@ -88,6 +109,19 @@ fn apart(what: &str, want: &[Vec<Value>], got: &[Vec<Value>]) -> Result<(), Stri
     Ok(())
 }
 
+/// The rows `[member, step, value]` added up by member.
+fn added(rows: &[Vec<Value>]) -> Vec<Vec<Value>> {
+    let mut out: Vec<Vec<Value>> = Vec::new();
+    for r in rows {
+        let (member, x) = (&r[0], r[2].as_f64().unwrap_or(0.0));
+        match out.iter_mut().find(|o| o[0] == *member) {
+            Some(o) => o[1] = json!(o[1].as_f64().unwrap_or(0.0) + x),
+            None => out.push(vec![member.clone(), json!(x)]),
+        }
+    }
+    out
+}
+
 /// Rows without their order: by the texts of their first `keys` cells.
 fn unordered(mut rows: Vec<Vec<Value>>, keys: usize) -> Vec<Vec<Value>> {
     rows.sort_by_cached_key(|r| {
@@ -120,7 +154,8 @@ fn check(s: &mut Session, case: &Value) -> Result<(), String> {
     names.insert("p".to_string(), page.clone());
     run(s, "view.interact", &json!({"action": "page", "page": page}))?;
     for step in case["do"].as_array().into_iter().flatten() {
-        let r = run(s, step[0].as_str().unwrap_or_default(), &named(&step[1], &names))?;
+        let p = placed(s, &page, &step[1], &names)?;
+        let r = run(s, step[0].as_str().unwrap_or_default(), &p)?;
         if let (Some(k), Some(v)) = (step[2].as_str(), r["visual"].as_str()) {
             names.insert(k.to_string(), v.to_string());
         }
@@ -215,6 +250,8 @@ fn check(s: &mut Session, case: &Value) -> Result<(), String> {
                             .collect()
                     })
                     .collect(),
+                // a waterfall is given its columns where its steps do not add up to them
+                None if v["type"] == "waterfallChart" => added(&rows),
                 None => return Err(format!("{what} is not there")),
             }
         };
@@ -241,7 +278,7 @@ fn check(s: &mut Session, case: &Value) -> Result<(), String> {
             apart("rows of the window", &whole, &given)?;
         }
     }
-    if want["lines"].is_array() || want["drawn"].is_object() {
+    if want["lines"].is_array() || want["drawn"].is_object() || want["says"].is_array() {
         let p = json!({"page": page, "system_fonts": false, "text_dump": true});
         let drawn = run(s, "report.render", &p)?;
         let texts: Vec<Run> = drawn["pages"][0]["texts"]
@@ -254,6 +291,18 @@ fn check(s: &mut Session, case: &Value) -> Result<(), String> {
             matrix_lines(&want["lines"], &texts)?;
         }
         chart_words(&want["drawn"], &texts)?;
+        for x in want["says"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_f64)
+        {
+            let near = |(n, half): (f64, f64)| (n - x).abs() <= half + 1e-9 * x.abs();
+            if !texts.iter().filter_map(|r| short_number(&r.text)).any(near) {
+                let drawn: Vec<&str> = texts.iter().map(|r| r.text.as_str()).collect();
+                return Err(format!("SQL {x}, drawn {drawn:?}"));
+            }
+        }
     }
     if want["list"].is_array() {
         let list = shown(s, &page, &name("list"));
@@ -269,6 +318,14 @@ fn check(s: &mut Session, case: &Value) -> Result<(), String> {
             .map(|r| r.into_iter().take(1).collect())
             .collect();
         apart("items of the slicer", &one(&want["list"]), &got)?;
+    }
+    if want["tree"].is_array() {
+        let list = shown(s, &page, &name("list"));
+        apart(
+            "levels of the slicer",
+            &rows_of(&want["tree"]),
+            &rows_of(&list["data"]["rows"]),
+        )?;
     }
     Ok(())
 }
@@ -320,6 +377,24 @@ fn number(text: &str) -> Option<(f64, f64)> {
         x / unit,
         0.5000001 * 10f64.powi(-i32::try_from(places).ok()?) / unit,
     ))
+}
+
+/// A number a card, a gauge or a KPI writes: "1.2K", "$3.45M", "Goal: 12 (+3%)", its first number.
+fn short_number(text: &str) -> Option<(f64, f64)> {
+    let from = text.find(|c: char| c.is_ascii_digit() || c == '-')?;
+    let rest = text.get(from..)?;
+    let end = rest
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '-' | '.' | ',' | '%')))
+        .unwrap_or(rest.len());
+    let (x, half) = number(rest.get(..end)?)?;
+    let unit = match rest.get(end..)?.chars().next() {
+        Some('K') => 1e3,
+        Some('M') => 1e6,
+        Some('b' | 'B') => 1e9,
+        Some('T') => 1e12,
+        _ => 1.0,
+    };
+    Some((x * unit, half * unit))
 }
 
 /// The lines of a matrix: each member under the one before, its values from left to right.
@@ -408,17 +483,24 @@ fn columns(fields: &Value, columns: &Value) -> Result<Vec<usize>, String> {
         .flatten()
         .filter_map(|c| c["name"].as_str())
         .collect();
-    let mut out = Vec::new();
-    for (i, f) in fields.as_array().into_iter().flatten().enumerate() {
+    let mut out: Vec<Option<usize>> = Vec::new();
+    for f in fields.as_array().into_iter().flatten() {
         let f = f.as_str().unwrap_or_default();
         let plain = f.trim_end_matches([']', ')']).rsplit('[').next().unwrap_or(f);
         let at = names
             .iter()
             .zip(0..)
-            .find(|(n, at)| !out.contains(at) && **n == plain);
-        // an aggregation is named in the reader's words: it keeps its place
-        out.push(at.map_or(i, |(_, at)| at));
+            .find(|(n, at)| !out.contains(&Some(*at)) && !f.contains('(') && **n == plain);
+        out.push(at.map(|(_, at)| at));
     }
+    // an aggregation is named in the reader's words: those have the last places left, in their order, after the
+    // levels a drill went through
+    let left: Vec<usize> = (0..names.len()).filter(|i| !out.contains(&Some(*i))).collect();
+    let mut left = left.into_iter().skip(names.len().saturating_sub(out.len()));
+    let out: Vec<usize> = out
+        .into_iter()
+        .map(|at| at.or_else(|| left.next()).unwrap_or(names.len()))
+        .collect();
     if out.iter().any(|i| *i >= names.len()) {
         return Err(format!("columns {names:?} for {fields}"));
     }

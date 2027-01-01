@@ -23,7 +23,7 @@ const RUNTIME: &str = "visual_runtime";
 /// The modules the program writes, and the names they give what it puts there.
 const WRITTEN: [(&str, &[&str]); 3] = [
     ("src/runtime/identity_keys.ts", &["KEYS", "SECTIONS"]),
-    ("src/runtime/catalog.ts", &["CULTURES", "WORDS"]),
+    ("src/runtime/catalog.ts", &["CULTURES", "REGIONS", "WORDS"]),
     ("src/map_data.ts", &["MAP_DATA"]),
 ];
 /// The module that registers a visual.

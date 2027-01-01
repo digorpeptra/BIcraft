@@ -255,3 +255,143 @@ fn auto_date_time_writes_desktops_template_table_and_column_shape() {
     let r = run(&mut s, "model.set", json!({"auto_date_time": false}));
     assert_eq!(count(&s), 0, "{r}");
 }
+
+/// A column that leaves the rules gives its hidden table back, with its relationship and variation.
+#[test]
+fn a_column_that_is_no_longer_a_date_of_its_own_loses_its_date_table() {
+    let mut s = shop();
+    run(&mut s, "model.set", json!({"auto_date_time": true}));
+    let orders = local_table(model(&s), "Sales", "Order Date").unwrap();
+    let days = local_table(model(&s), "Ship", "Day").unwrap();
+    // the many side of a relationship
+    let r = run(
+        &mut s,
+        "relationship.add",
+        json!({"from": "Sales[Order Date]", "to": "Ship[Day]", "active": false}),
+    );
+    assert!(r.to_string().contains(&format!("`{orders}` was removed")), "{r}");
+    let m = model(&s);
+    assert!(m.table(&orders).is_none() && m.relationships.iter().all(|r| r.to_table != orders));
+    assert_eq!(local_table(m, "Sales", "Order Date"), None);
+    assert!(m.table(&days).is_some(), "the other column keeps its own");
+    assert_eq!(run(&mut s, "model.validate", json!({}))["valid"], true);
+    // one undo takes both back
+    run(&mut s, "edit.undo", json!({}));
+    assert!(model(&s).table(&orders).is_some());
+    // retyped, as the same edit
+    run(
+        &mut s,
+        "column.set",
+        json!({"table": "Sales", "name": "Order Date", "data_type": "string", "force": true}),
+    );
+    assert!(model(&s).table(&orders).is_none());
+}
+
+/// What a formula or a visual reads stays, and the answer says so.
+#[test]
+fn a_date_table_still_read_is_kept_and_said() {
+    for (by, id, p) in [
+        (
+            "a formula",
+            "measure.add",
+            json!({"table": "Sales", "name": "Years", "expression": "COUNTROWS(VALUES(Sales[Order Date].[Year]))"}),
+        ),
+        (
+            "the report",
+            "visual.add",
+            json!({"page": "Page 1", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200,
+                   "fields": [{"role": "Values", "field": "Sales[Amount]"}]}),
+        ),
+    ] {
+        let mut s = shop();
+        run(&mut s, "model.set", json!({"auto_date_time": true}));
+        run(&mut s, "report.new", json!({}));
+        let page = s.report.as_ref().unwrap().pages[0].name.clone();
+        run(
+            &mut s,
+            "page.rename",
+            json!({"page": page, "display_name": "Page 1"}),
+        );
+        run(&mut s, id, p);
+        if by == "the report" {
+            let variation = json!({"PropertyVariationSource": {"Expression": {"SourceRef": {"Entity": "Sales"}},
+                                                                "Name": "Variation", "Property": "Order Date"}});
+            let level = json!({"HierarchyLevel": {"Expression": {"Hierarchy": {"Expression": variation,
+                                                                               "Hierarchy": "Date Hierarchy"}}, "Level": "Year"}});
+            s.report.as_mut().unwrap().pages[0].visuals[0].fields[0].field =
+                bicraft_report::FieldRef::Other { raw: level };
+        }
+        let orders = local_table(model(&s), "Sales", "Order Date").unwrap();
+        let r = run(
+            &mut s,
+            "relationship.add",
+            json!({"from": "Sales[Order Date]", "to": "Ship[Day]", "active": false}),
+        );
+        assert!(
+            r.to_string().contains(by) && r.to_string().contains("it is kept"),
+            "{r}"
+        );
+        assert_eq!(local_table(model(&s), "Sales", "Order Date"), Some(orders));
+    }
+}
+
+/// A refresh that takes the queries' columns gives a column that became a date its table, and
+/// takes back those of a column retyped and of a column gone, in a project and in a PBIX.
+#[test]
+fn a_schema_refresh_follows_the_date_columns() {
+    for file in ["Shop.pbip", "Shop.pbix"] {
+        let dir = TempDir::new("auto-date-schema");
+        // the query types its columns as a file says: what another person's edit of it gives
+        let write = |flag: &str, row: &str| {
+            std::fs::write(dir.path().join("flag.txt"), flag).unwrap();
+            std::fs::write(dir.path().join("sales.csv"), format!("Order,Ship,Due\n{row}\n")).unwrap();
+        };
+        write("first", "2024-01-05,2024-02-06,7");
+        let at = |f: &str| dir.path().join(f).display().to_string();
+        let query = format!(
+            "let Flag = Text.FromBinary(File.Contents(\"{}\")), \
+             Source = Csv.Document(File.Contents(\"{}\"), [Delimiter=\",\"]), \
+             Headers = Table.PromoteHeaders(Source), \
+             First = Table.TransformColumnTypes(Headers, {{{{\"Order\", type date}}, {{\"Ship\", type date}}, {{\"Due\", Int64.Type}}}}, \"en-US\"), \
+             Then = Table.TransformColumnTypes(Table.RemoveColumns(Headers, {{\"Ship\"}}), {{{{\"Order\", type text}}, {{\"Due\", type date}}}}, \"en-US\") \
+             in if Flag = \"first\" then First else Then",
+            at("flag.txt"),
+            at("sales.csv")
+        );
+        let mut s = Session::new();
+        run(&mut s, "model.new", json!({"name": "Shop"}));
+        run(
+            &mut s,
+            "table.import",
+            json!({"name": "Sales", "data_root": dir.path(),
+                   "m": query}),
+        );
+        run(&mut s, "model.set", json!({"auto_date_time": true}));
+        run(&mut s, "report.new", json!({}));
+        let path = dir.path().join(file);
+        run(&mut s, "file.save_as", json!({"path": path}));
+        let (order, ship) = (
+            local_table(model(&s), "Sales", "Order").unwrap(),
+            local_table(model(&s), "Sales", "Ship").unwrap(),
+        );
+        write("then", "x,2024-02-06,2025-03-07");
+        let r = run(
+            &mut s,
+            "model.refresh",
+            json!({"schema": true, "data_root": dir.path(), "force": true}),
+        );
+        let m = model(&s);
+        let due = local_table(m, "Sales", "Due");
+        assert!(due.is_some(), "{file}: {r}");
+        assert!(
+            m.table(&order).is_none() && m.table(&ship).is_none(),
+            "{file}: {r}"
+        );
+        let years = run(
+            &mut s,
+            "dax.evaluate",
+            json!({"query": "EVALUATE ROW(\"y\", MAX(Sales[Due].[Year]))"}),
+        );
+        assert!(years.to_string().contains("2025"), "{file}: {years}");
+    }
+}

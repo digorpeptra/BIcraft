@@ -155,6 +155,46 @@ impl Driven {
 }
 
 #[test]
+fn a_window_nobody_sees_answers_an_agent() {
+    let root = egui::ViewportId::ROOT;
+    for (minimized, occluded) in [(false, true), (true, false)] {
+        let mut d = Driven::new();
+        let window = d.h.input_mut().viewports.get_mut(&root).unwrap();
+        window.minimized = Some(minimized);
+        window.occluded = Some(occluded);
+        // as the shell does: the logic alone, and a frame drawn only when the app asks for one
+        let ask = |d: &mut Driven, method: &str, params: Value| -> Value {
+            let t = d.send(method, params);
+            for _ in 0..400 {
+                let (ctx, input) = (d.h.ctx.clone(), d.h.input().clone());
+                let out = ctx.run_logic(&input, |ctx| d.h.state_mut().logic(ctx));
+                let asked = out.viewport_commands.get(&root).is_some_and(|c| {
+                    c.iter()
+                        .any(|c| matches!(c, egui::ViewportCommand::RequestPaintWhileHidden))
+                });
+                if let Some(r) = t.try_take() {
+                    return r;
+                }
+                if asked {
+                    d.h.step();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            panic!("no reply to {method}");
+        };
+        let s = ask(&mut d, "app.open", json!({"path": "shop.pbip"}));
+        assert_eq!(s["result"]["idle"], true, "{s}");
+        let detail = s["result"]["pages"][1]["name"].clone();
+        let s = ask(&mut d, "ui.set", json!({"page": "Detail"}));
+        assert_eq!(s["result"]["page"], detail, "{s}");
+        // nobody waits: nothing is drawn for nobody
+        let (ctx, input) = (d.h.ctx.clone(), d.h.input().clone());
+        let out = ctx.run_logic(&input, |ctx| d.h.state_mut().logic(ctx));
+        assert!(!out.viewport_commands.contains_key(&root));
+    }
+}
+
+#[test]
 fn an_agent_opens_a_file_and_drives_the_window() {
     let mut d = Driven::new();
     let s = d.ok("ui.inspect", json!({}));

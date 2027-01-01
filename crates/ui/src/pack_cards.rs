@@ -9,6 +9,8 @@
 //! measure as a rule on every data point (a data view wildcard selector), as Power BI does.
 //! Role: edit visual (ui)
 
+use std::borrow::Cow;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use egui::{Key, Ui};
@@ -68,6 +70,8 @@ pub struct Ctx<'a> {
     pub drawing: Option<&'a Value>,
     /// The images the report keeps as fills and grounds.
     pub images: &'a [crate::pattern_ui::Held],
+    /// The texts among the visual's values, for a motif of each.
+    pub values: &'a [String],
 }
 
 /// Most measures the fx picker lists.
@@ -116,13 +120,21 @@ pub fn fx_params(object: &str, prop: &str, measure: Option<(&str, &str)>, whole:
     json!({"objects": [edit]})
 }
 
-/// The phrase `en` or `fr` in language `l` (English when the French is missing).
-fn pick<'v>(l: Lang, en: &'v str, fr: &'v str) -> &'v str {
-    l.t(en, if fr.is_empty() { en } else { fr })
+/// The phrase `en` or `fr` in language `l` (English when the French is missing); in another language, as
+/// the visual's own format pane writes it, else as the app does.
+fn pick<'v>(l: Lang, en: &'v str, fr: &'v str) -> Cow<'v, str> {
+    let own = match l {
+        Lang::File(_) => bicraft_render::visual_words::translated(l.tag(), en, fr),
+        _ => None,
+    };
+    own.map_or_else(
+        || Cow::Borrowed(l.t(en, if fr.is_empty() { en } else { fr })),
+        Cow::Owned,
+    )
 }
 
 /// The phrase of `v` (its `en` and `fr` keys) in language `l`.
-fn word(v: &Value, l: Lang) -> &str {
+pub(crate) fn word(v: &Value, l: Lang) -> Cow<'_, str> {
     pick(l, s(v, "en"), s(v, "fr"))
 }
 
@@ -244,7 +256,7 @@ fn map_rows(v: &Value, cards: &mut [Value]) {
 }
 
 /// The English or the French of a pair.
-fn of_pair(v: Option<&Value>, l: Lang) -> &str {
+fn of_pair(v: Option<&Value>, l: Lang) -> Cow<'_, str> {
     let at = |i: usize| v.and_then(|v| v.get(i)).and_then(Value::as_str).unwrap_or("");
     pick(l, at(0), at(1))
 }
@@ -292,7 +304,7 @@ pub fn rules_of(v: &Value) -> Option<&Value> {
 
 /// Whether card `card` matches the search `q` (folded): its title or a row's name.
 pub fn matches(card: &Value, q: &str, l: Lang) -> bool {
-    let has = |v: &Value| crate::palette::fold(word(v, l)).contains(q);
+    let has = |v: &Value| crate::palette::fold(&word(v, l)).contains(q);
     has(card) || rows(card).iter().any(has)
 }
 
@@ -385,6 +397,7 @@ fn listed(cx: &Ctx<'_>, cards: &[Value]) -> Vec<Value> {
         if let Some(rows) = c.get_mut("props").and_then(Value::as_array_mut) {
             rows.retain(|r| r.get("said").is_none() || !current(cx, &object, s(r, "name")).is_null());
             rows.retain(|r| crate::pattern_ui::shows(&object, s(r, "name"), |k| current(cx, &object, k)));
+            rows.retain(|r| crate::motif_ui::shows(&object, s(r, "name"), |k| current(cx, &object, k)));
         }
     }
     out.retain(|c| !rows(c).is_empty());
@@ -498,16 +511,6 @@ pub fn ui(
 
 /// Under the rows of an image of one's own, how it is laid.
 fn sample_ui(ui: &mut Ui, cx: &Ctx<'_>, object: &str) {
-    let first = if object == "idFills" { "image1" } else { "image" };
-    let name = current(cx, object, first);
-    let Some(h) = cx.images.iter().find(|h| Some(h.name.as_str()) == name.as_str()) else {
-        return;
-    };
-    if !crate::pattern_ui::names_image(object, first)
-        || (object == "idFills" && current(cx, object, "kind") != json!("image"))
-    {
-        return;
-    }
     // (a slider moves the sample before it is let go)
     let get = |prop: &str| {
         let moving = cx
@@ -519,11 +522,32 @@ fn sample_ui(ui: &mut Ui, cx: &Ctx<'_>, object: &str) {
             None => current(cx, object, prop),
         }
     };
-    let color = |object: &str, prop: &str| current(cx, object, prop).as_str().and_then(crate::themes_ui::hex);
-    let ink = match current(cx, object, "color1").as_str() {
-        Some(c) if object == "idFills" => c.to_string(),
-        _ => cx.swatches.first().cloned().unwrap_or_else(|| "#1F1E1C".into()),
+    let first_color = || match current(cx, "idFills", "color1").as_str() {
+        Some(c) => c.to_string(),
+        None => cx.swatches.first().cloned().unwrap_or_else(|| "#1F1E1C".into()),
     };
+    if object == "idFills" && get("kind") == json!("motif") {
+        crate::motif_ui::sample(ui, cx.l, object, cx.images, get, &first_color());
+        return;
+    }
+    if object == "idGround" && !get("image").is_string() {
+        let paper = get("color");
+        let paper = paper.as_str().unwrap_or("#FFFFFF");
+        crate::motif_ui::sample(ui, cx.l, object, cx.images, get, paper);
+        return;
+    }
+    let first = if object == "idFills" { "image1" } else { "image" };
+    let name = current(cx, object, first);
+    let Some(h) = cx.images.iter().find(|h| Some(h.name.as_str()) == name.as_str()) else {
+        return;
+    };
+    if !crate::pattern_ui::names_image(object, first)
+        || (object == "idFills" && current(cx, object, "kind") != json!("image"))
+    {
+        return;
+    }
+    let color = |object: &str, prop: &str| current(cx, object, prop).as_str().and_then(crate::themes_ui::hex);
+    let ink = first_color();
     let paper = color("idGround", "color").unwrap_or(egui::Color32::WHITE);
     crate::pattern_ui::sample(ui, cx.l, h, get, &ink, paper);
 }
@@ -568,6 +592,14 @@ fn row_ui(ui: &mut Ui, cx: &mut Ctx<'_>, object: &str, title: &str, r: &Value) -
                 match crate::pattern_ui::row(ui, l, &key, &name, &cur, cx.images) {
                     Some(crate::pattern_ui::Picked::Kept(v)) => picked = Some(v),
                     Some(crate::pattern_ui::Picked::File) => file = true,
+                    None => {}
+                }
+                return;
+            }
+            if crate::motif_ui::is(object, prop) {
+                match crate::motif_ui::row(ui, l, object, &name, &cur, cx.images, cx.values) {
+                    Some(crate::motif_ui::Picked::Chosen(v)) => picked = Some(v),
+                    Some(crate::motif_ui::Picked::File) => file = true,
                     None => {}
                 }
                 return;

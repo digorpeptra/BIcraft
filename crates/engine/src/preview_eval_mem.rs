@@ -1,4 +1,5 @@
-//! One query's formula-engine memory (`docs/dev/beyond-ram.md`, lot 4): the tables, groupings, value
+//! One query's formula-engine memory (`docs/dev/memory-and-files.md`, "One query's memory"): the tables,
+//! groupings, value
 //! vectors, scan states, sort keys and answer rows an evaluation builds are counted against the
 //! query's cap, by bytes, so that a heavy query is refused cleanly instead of exhausting memory.
 //!
@@ -15,6 +16,8 @@
 //! - A refused query leaves nothing behind: charges are released when they drop (the engine
 //!   drops every one with the evaluation).
 
+#[cfg(test)]
+use super::Tab;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -22,8 +25,8 @@ use std::sync::{Arc, Weak};
 
 use super::super::Fail;
 use super::super::store::Miss;
+use super::V;
 use super::tuples::{Inner, Tuples};
-use super::{Ext, Tab, V};
 
 /// Tables smaller than this are not counted one by one (their number is bounded by the
 /// expression's nesting and the evaluation's own structures).
@@ -88,6 +91,7 @@ pub(super) fn text_bytes(v: &V) -> usize {
 }
 
 /// Bytes a table value holds (its rows; the columns' descriptions are small).
+#[cfg(test)]
 pub(super) fn tab_bytes(t: &Tab) -> usize {
     match t {
         Tab::Rows { rows, ext, .. } => {
@@ -165,19 +169,23 @@ impl Drop for Charge {
 
 /// What a held table is: kept alive by others, counted here while it lives.
 enum Alive {
+    #[cfg(test)]
     Rows(Weak<Vec<u32>>),
+    #[cfg(test)]
+    Ext(Weak<super::Ext>),
     Tuples(Weak<Inner>),
     Mask(Weak<Vec<bool>>),
-    Ext(Weak<Ext>),
 }
 
 impl Alive {
     fn alive(&self) -> bool {
         match self {
+            #[cfg(test)]
             Alive::Rows(w) => w.strong_count() > 0,
+            #[cfg(test)]
+            Alive::Ext(w) => w.strong_count() > 0,
             Alive::Tuples(w) => w.strong_count() > 0,
             Alive::Mask(w) => w.strong_count() > 0,
-            Alive::Ext(w) => w.strong_count() > 0,
         }
     }
 }
@@ -204,6 +212,8 @@ pub(super) struct QueryMem {
     results: Vec<Charge>,
     /// Refusals of this evaluation.
     pub(super) refused: u64,
+    /// The first of them: why an operator that misses what was refused has no answer.
+    pub(super) first: Option<Fail>,
     /// What it did without because it did not fit ([`super::Engine::keep_soft`]).
     pub(super) left_out: u64,
     /// What the query would have held with the last reservation refused.
@@ -329,14 +339,14 @@ impl QueryMem {
             && total > cap
         {
             (self.refused, self.wanted) = (self.refused.saturating_add(1), total);
-            return Err(Fail::Miss(Miss::Error(format!(
+            return Err(self.noted(format!(
                 "the query needs more memory than its cap: {} needs {}{}, over the query's cap of {} \
                  (dax.memory query_budget, BICRAFT_QUERY_BUDGET, or the memory budget)",
                 what(),
                 mb(bytes),
                 held_text(used),
                 mb(cap)
-            ))));
+            )));
         }
         let mut res = bicraft_mem::Reservation::default();
         if let (Some(pool), Some(class)) = (self.pool, self.class) {
@@ -345,12 +355,12 @@ impl QueryMem {
             if let Err(e) = res.grow(bytes, owner, local) {
                 self.prune();
                 (self.refused, self.wanted) = (self.refused.saturating_add(1), total);
-                return Err(Fail::Miss(Miss::Error(format!(
+                return Err(self.noted(format!(
                     "the query needs more memory than the process allows: {} needs {}{}, {e}",
                     what(),
                     mb(bytes),
                     held_text(used),
-                ))));
+                )));
             }
         }
         self.used.set(total);
@@ -376,7 +386,7 @@ impl QueryMem {
             (None, Some(limit)) => format!("the memory limit of {} (BICRAFT_MEMORY_LIMIT)", mb(limit)),
             (None, None) => "what it may hold".to_string(),
         };
-        Fail::Miss(Miss::Error(format!(
+        self.noted(format!(
             "the query needs more memory than {}: {what} needs {}{}, over {limit}",
             if cap.is_some() {
                 "its cap"
@@ -385,10 +395,18 @@ impl QueryMem {
             },
             mb(bytes),
             held_text(used)
-        )))
+        ))
+    }
+
+    /// The refusal `why`, which [`Self::first`] is when none came before it.
+    fn noted(&mut self, why: String) -> Fail {
+        let fail = Fail::Miss(Miss::Error(why));
+        self.first.get_or_insert_with(|| fail.clone());
+        fail
     }
 
     /// Counts a table value an expression built (`what` names it), while it lives.
+    #[cfg(test)]
     pub(super) fn hold(
         &mut self,
         t: &Tab,
@@ -612,6 +630,7 @@ impl super::Engine<'_, '_> {
     }
 
     /// Counts a table an expression built while it lives ([`QueryMem::hold`]).
+    #[cfg(test)]
     pub(super) fn hold_tab(&mut self, t: &Tab, what: &dyn Fn() -> String) -> Result<(), Fail> {
         if !self.mem.on() {
             return Ok(());

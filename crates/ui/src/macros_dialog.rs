@@ -62,6 +62,9 @@ pub struct Dialog {
     without: BTreeSet<u64>,
     /// The name patterns being typed, by step.
     patterns: BTreeMap<u64, String>,
+    /// The step whose values are shown, and what is typed for them.
+    open_step: Option<u64>,
+    typed: BTreeMap<String, String>,
     /// What the preview said.
     check: Option<Value>,
     problem: Option<String>,
@@ -239,7 +242,9 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
         Step::Edit => {
             let (unsaved, name) = (d.unsaved, std::mem::take(&mut d.name));
             let values = std::mem::take(&mut d.values);
+            let open = d.open_step;
             d.show(v, unsaved);
+            d.open_step = open;
             d.name = name;
             // what was typed stays, for the questions there still are
             for (id, x) in values {
@@ -291,6 +296,8 @@ impl Dialog {
             .collect();
         self.without.clear();
         self.patterns.clear();
+        self.typed.clear();
+        self.open_step = None;
         self.check = None;
         self.removing = false;
         self.unsaved = unsaved;
@@ -688,6 +695,25 @@ fn choices(app: &App, kind: &str) -> Vec<(String, String)> {
             .into_iter()
             .map(|t| (t.name.clone(), t.name))
             .collect(),
+        "hierarchy" => {
+            let all = |v: &Value, k: &str| v.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
+            let tables = snap
+                .pointer("/model")
+                .map(|m| all(m, "tables"))
+                .unwrap_or_default();
+            let of = tables.iter().flat_map(|t| {
+                let table = text(t, "name").to_string();
+                all(t, "hierarchies").into_iter().filter_map(move |h| {
+                    let h = h.as_str()?;
+                    let quoted = table.replace('\'', "''");
+                    Some((
+                        format!("'{quoted}'[{}]", h.replace(']', "]]")),
+                        format!("{table} › {h}"),
+                    ))
+                })
+            });
+            of.take(MAX_CHOICES).collect()
+        }
         "column" | "measure" => crate::conditional_dialog::field_choices(snap)
             .into_iter()
             .filter(|f| f.measure == (kind == "measure"))
@@ -721,6 +747,12 @@ fn questions(app: &App, ui: &mut Ui, d: &mut Dialog, shown: &Value) {
                 "measure" => {
                     crate::tr!(l, "Measure in place of {was}", "Mesure à la place de {was}", was)
                 }
+                "hierarchy" => crate::tr!(
+                    l,
+                    "Hierarchy in place of {was}",
+                    "Hiérarchie à la place de {was}",
+                    was
+                ),
                 _ => crate::tr!(l, "Value in place of {was}", "Valeur à la place de {was}", was),
             };
             let value = d.values.entry(id.to_string()).or_default();
@@ -822,7 +854,20 @@ fn steps(app: &App, ui: &mut Ui, d: &mut Dialog, shown: &Value, acts: &mut Acts)
                 if small("×", l.t("Remove this step", "Retirer cette étape"), true) {
                     asked = Some(json!({"step": i, "remove": true}));
                 }
+                let open = d.open_step == Some(i);
+                let name = crate::tr!(l, "Values of step {i}", "Valeurs de l'étape {i}", i);
+                let r = ui.selectable_label(open, l.t("Values", "Valeurs"));
+                r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, &name));
+                if r.clicked() {
+                    d.open_step = (!open).then_some(i);
+                    d.typed.clear();
+                }
             });
+            if d.open_step == Some(i)
+                && let Some(set) = values(ui, d, s, i, l)
+            {
+                asked = Some(json!({"step": i, "set": set}));
+            }
         }
     });
     if let Some(change) = asked {
@@ -830,6 +875,81 @@ fn steps(app: &App, ui: &mut Ui, d: &mut Dialog, shown: &Value, acts: &mut Acts)
         acts.calls.push(edit(d, change));
         d.unsaved |= copy;
     }
+}
+
+/// The values of step `i`, each to be changed: the change made, as `macro.edit`'s `set`.
+fn values(ui: &mut Ui, d: &mut Dialog, s: &Value, i: u64, l: Lang) -> Option<Value> {
+    let t = Tokens::get(ui.ctx());
+    // (a text left by a click on the box of another value: both changes)
+    let mut set = serde_json::Map::new();
+    for v in list(s, "values") {
+        let key = text(v, "name");
+        let Some(now) = v.get("value") else {
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                let words = crate::tr!(
+                    l,
+                    "{key}: too long to be changed here",
+                    "{key} : trop long pour être changé ici",
+                    key
+                );
+                ui.label(RichText::new(words).small().color(t.text_dim));
+            });
+            continue;
+        };
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            let shown = key.replace('_', " ");
+            let label = ui.add_sized(
+                [150.0, 20.0],
+                egui::Label::new(&shown).truncate().halign(egui::Align::LEFT),
+            );
+            let name = crate::tr!(l, "{key}, step {i}", "{key}, étape {i}", key = shown, i);
+            if let Value::Bool(on) = now {
+                let mut on = *on;
+                let r = ui.checkbox(&mut on, "");
+                r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, &name));
+                if r.changed() {
+                    set.insert(key.into(), json!(on));
+                }
+                return;
+            }
+            let written = match now {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            let typed = d.typed.entry(key.to_string()).or_insert_with(|| written.clone());
+            let r = ui
+                .add(crate::text_box::TextEdit::singleline(typed).desired_width(360.0))
+                .labelled_by(label.id);
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, &name));
+            let changed = *typed != written;
+            let new = match now {
+                Value::String(_) => Some(json!(typed)),
+                _ => serde_json::from_str::<Value>(typed).ok(),
+            };
+            if changed && new.is_none() {
+                ui.label(RichText::new(l.t("⚠ not a value", "⚠ pas une valeur")).color(t.warn));
+            }
+            if r.lost_focus()
+                && changed
+                && let Some(new) = new
+            {
+                set.insert(key.into(), new);
+            }
+        });
+    }
+    if list(s, "values").iter().any(|v| v.to_string().contains("{{")) {
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            let words = l.t(
+                "What stands between {{ }} is answered when the macro is played.",
+                "Ce qui est entre {{ }} reçoit sa réponse quand la macro est jouée.",
+            );
+            ui.label(RichText::new(words).small().color(t.text_dim));
+        });
+    }
+    (!set.is_empty()).then_some(Value::Object(set))
 }
 
 /// What step `i` is run on: the list of what it can be, and the pattern of the names.

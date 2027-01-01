@@ -11,6 +11,10 @@ use serde_json::{Map, Value, json};
 /// one was written from.
 pub const CHANGED_SINCE: &str = "changed since it was read";
 
+/// The parameter that says which revision a dialog's content was read at: the engine keeps what others changed since
+/// beside it, or refuses it where both changed the same thing.
+pub const READ_REVISION: &str = "read_revision";
+
 /// An engine command and its parameters.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Call {
@@ -83,18 +87,41 @@ pub fn file_convert(from: &str, to: &str, format: &str) -> Call {
     call("file.convert", json!({"from": from, "to": to, "format": format}))
 }
 
-/// Writes a redacted copy of the saved file `from` to `to` (`file.redact`), the stored text values
-/// too with `data`.
-pub fn file_redact(from: &str, to: &str, data: bool) -> Call {
-    call("file.redact", json!({"path": from, "out": to, "data": data}))
+/// What a redacted copy replaces on request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Redact {
+    /// The stored text values.
+    pub data: bool,
+    /// The texts that the report shows, by plain ones of their length.
+    pub texts: bool,
+    /// The report's pictures, by plain ones of their size.
+    pub pictures: bool,
+}
+
+/// Writes a redacted copy of the saved file `from` to `to` (`file.redact`).
+pub fn file_redact(from: &str, to: &str, asked: Redact) -> Call {
+    let Redact {
+        data,
+        texts,
+        pictures,
+    } = asked;
+    call(
+        "file.redact",
+        json!({"path": from, "out": to, "data": data, "texts": texts, "pictures": pictures}),
+    )
 }
 
 /// What a redacted copy of the saved file `from` would replace and where, nothing written
 /// (`file.redact {dry_run}`).
-pub fn file_redact_preview(from: &str, data: bool) -> Call {
+pub fn file_redact_preview(from: &str, asked: Redact) -> Call {
+    let Redact {
+        data,
+        texts,
+        pictures,
+    } = asked;
     call(
         "file.redact",
-        json!({"path": from, "data": data, "dry_run": true}),
+        json!({"path": from, "data": data, "texts": texts, "pictures": pictures, "dry_run": true}),
     )
 }
 
@@ -165,8 +192,11 @@ pub fn report_export_pdf(out: &str, pages: Value, hidden: bool, archive: bool, h
 
 /// `report.print`: the pages as [`report_export_pdf`] takes them; `out` only on a server (the
 /// workspace file the browser prints), else the engine picks a temporary file and opens it.
-pub fn report_print(pages: Value, hidden: bool, out: Option<&str>) -> Call {
+pub fn report_print(pages: Value, hidden: bool, high_contrast: bool, out: Option<&str>) -> Call {
     let mut p = json!({"pages": pages, "hidden": hidden});
+    if high_contrast {
+        p["high_contrast"] = json!(true);
+    }
     if let Some(o) = out {
         p["out"] = json!(o);
     }
@@ -222,8 +252,8 @@ pub fn view_export_pdf(pages: Value, hidden: bool, archive: bool, high_contrast:
 
 /// A viewer's Print (the browser on a server, [`crate::App::export_view`]): the PDF of
 /// [`view_export_pdf`], which the browser prints (or downloads when it cannot).
-pub fn view_print(pages: Value, hidden: bool) -> Value {
-    let mut a = view_export_pdf(pages, hidden, false, false);
+pub fn view_print(pages: Value, hidden: bool, high_contrast: bool) -> Value {
+    let mut a = view_export_pdf(pages, hidden, false, high_contrast);
     a["action"] = json!("print");
     a
 }
@@ -248,9 +278,14 @@ pub fn view_export_convert(format: &str) -> Value {
 }
 
 /// A viewer's Redact a copy (the browser on a server, [`crate::App::export_view`]): the saved
-/// file redacted (`data`: its stored text values too; a project comes as a ZIP), downloaded.
-pub fn view_export_redact(data: bool) -> Value {
-    json!({"action": "redact", "data": data})
+/// file redacted (a project comes as a ZIP), downloaded.
+pub fn view_export_redact(asked: Redact) -> Value {
+    let Redact {
+        data,
+        texts,
+        pictures,
+    } = asked;
+    json!({"action": "redact", "data": data, "texts": texts, "pictures": pictures})
 }
 
 /// `report.settings {export_data}`: the report's Export data setting.
@@ -382,7 +417,7 @@ mod tests {
             project_new("d", "n", "de"),
             report_render("p", "o.png"),
             report_export_pdf("o.pdf", json!("all"), false, false, false),
-            report_print(json!("current"), false, None),
+            report_print(json!("current"), false, false, None),
             visual_export_data("p", "v", "summarized", "o.csv"),
             report_export_setting("None"),
             page_add("P", 0),

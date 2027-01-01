@@ -135,6 +135,17 @@ fn controls(app: &App) -> Vec<Control> {
                     selected = Some(action.get("index").and_then(Value::as_u64) == Some(shown));
                     text
                 }
+                Some("key_influencers_sort") => {
+                    // "Sort by: Impact", the order shown selected
+                    let Some((by, order)) = h.tip.first() else {
+                        continue;
+                    };
+                    let shown = v()
+                        .and_then(|v| v.get("key_influencers"))
+                        .and_then(|k| k.get("sort"));
+                    selected = Some(action.get("by") == shown);
+                    clip(&format!("{by}: {order}"), 120)
+                }
                 Some("decomp_collapse") if is_cross(h) => {
                     let level = action.get("level").and_then(Value::as_u64).unwrap_or(0);
                     crate::tr!(

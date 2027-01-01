@@ -1,5 +1,5 @@
 // BIcraft Scatter+ (docs/formats/chart-pack.md "Scatter+"): the `IVisual` class. The roles
-// details, legend, x, y, size and the measures of thresholds; ./scatter lays out the points (or
+// details, legend, x, y, size, the measures of thresholds and those of the zones' names and colours; ./scatter lays out the points (or
 // the density cells), the marginal strips, the trend line, the quadrants, the zones and the labels. A point selects its row, a
 // density cell every row in it. With labels on the selected points, a selection redraws the
 // visual with their labels.
@@ -11,9 +11,10 @@ import IVisual = powerbi.extensibility.visual.IVisual;
 import { Bands, KINDS, MAX_THRESHOLDS, MAX_ZONES } from "./bands";
 import { Point, PackVisual, RoleColumn, cellOf, formatsOf, idOf, lineOptions, roleColumn, rowsOf, tipLine, tooltipColumns, tooltipLines } from "./base";
 import { Hit, Out, optNum } from "./kit";
+import { ownElement } from "./runtime/sheet";
 import { Look, bold, color as colorOf, mix } from "./runtime/style";
 import { TextShown } from "./runtime/textsettings";
-import { MAX_LABELS, MAX_POINTS, layoutScatter } from "./scatter";
+import { MANY, MAX_LABELS, MAX_POINTS, layoutScatter } from "./scatter";
 import { objectValue } from "./runtime/data";
 import { formatValue } from "./runtime/format";
 import { Card, Slice, card, color, colorRule, dropdown, group, number, textInput, toggle } from "./runtime/formatting";
@@ -25,6 +26,9 @@ const DETAILS = "Details";
 const X = "X axis";
 const Y = "Y axis";
 const POINTS = "Points";
+const MOST = "Most of them";
+/** The Drawing setting's choices. */
+const DRAWINGS: [string, string][] = [["auto", "Automatic"], ["off", "Points"], ["on", "Heat map"]];
 const ZONE = "Zone";
 /** The threshold a point on it does not cross: said in the format pane. */
 const RULE = "A point on a threshold belongs to the zone to its right, or above it.";
@@ -51,11 +55,11 @@ function items(list: [string, string][], locale: string): { value: string; displ
 }
 
 /** The values, row by row, of each measure of `role`. */
-function measuresOf(dv: any, role: string): any[][] {
+function measuresOf(dv: any, role: string, most: number = MAX_THRESHOLDS): any[][] {
     const cat = dv && dv.categorical ? dv.categorical : null;
     const vals: any[] = cat && cat.values && typeof cat.values.length === "number" ? cat.values : [];
     const out: any[][] = [];
-    for (let i = 0; i < vals.length && i < 64 && out.length < MAX_THRESHOLDS; i++) {
+    for (let i = 0; i < vals.length && i < 128 && out.length < most; i++) {
         const c = vals[i];
         if (c && c.source && c.source.roles && c.source.roles[role] && Array.isArray(c.values)) {
             out.push(c.values.slice(0, MAX_POINTS).map(cellOf));
@@ -103,6 +107,8 @@ export class Visual extends PackVisual implements IVisual {
     /** The selection the labels were drawn for. */
     private labelled = "";
     private drawing = false;
+    /** How the reader had the points drawn by a click, until the visual is closed. */
+    private asked: string | null = null;
 
     constructor(options: VisualConstructorOptions) {
         super(options, "bicraft-scatter");
@@ -153,7 +159,7 @@ export class Visual extends PackVisual implements IVisual {
     }
 
     protected input(dv: any): any {
-        this.cols = ["details", "legend", "x", "y", "size"].map((r) => roleColumn(dv, r));
+        this.cols = ["details", "legend", "x", "y", "size", "cellColors"].map((r) => roleColumn(dv, r));
         this.tips = tooltipColumns(dv);
         this.rows = rowsOf(this.cols);
         const sel = this.interactions.selection.selected;
@@ -169,14 +175,15 @@ export class Visual extends PackVisual implements IVisual {
             formats: formatsOf(this.cols),
             names: this.cols.map((c) => (c ? c.name : "")),
             selected,
-            limits: { x: measuresOf(dv, "xThresholds"), y: measuresOf(dv, "yThresholds") },
+            asks: true,
+            limits: { x: measuresOf(dv, "xThresholds"), y: measuresOf(dv, "yThresholds"), names: measuresOf(dv, "zoneNames", MAX_ZONES), colors: measuresOf(dv, "zoneColors", MAX_ZONES) },
             options: Object.assign(lineOptions(dv), zoneOptions(dv), {
                 markerSize: objectValue(dv, "markers", "size", NaN),
                 markerFill: objectValue(dv, "markers", "fill", true),
                 markerBorder: objectValue(dv, "markers", "border", true),
                 fillOpacity: objectValue(dv, "markers", "opacity", 70),
-                density: choice(dv, "density", "mode", ["auto", "on", "off"], "auto"),
-                densityThreshold: objectValue(dv, "density", "threshold", 2000),
+                density: this.asked || choice(dv, "density", "mode", ["auto", "on", "off"], "auto"),
+                densityThreshold: objectValue(dv, "density", "threshold", MANY),
                 hexSize: objectValue(dv, "density", "cellSize", 10),
                 marginals: choice(dv, "marginals", "kind", ["none", "histogram", "box"], "none"),
                 trendLine: objectValue(dv, "trend", "show", false),
@@ -201,11 +208,16 @@ export class Visual extends PackVisual implements IVisual {
                 xEnd: objectValue(dv, "categoryAxis", "end", NaN),
                 yStart: objectValue(dv, "valueAxis", "start", NaN),
                 yEnd: objectValue(dv, "valueAxis", "end", NaN),
+                xLog: objectValue(dv, "categoryAxis", "log", false),
+                xReversed: objectValue(dv, "categoryAxis", "reversed", false),
+                yLog: objectValue(dv, "valueAxis", "log", false),
+                yReversed: objectValue(dv, "valueAxis", "reversed", false),
                 markerBorderColor: objectValue(dv, "markers", "borderColor", ""),
                 markerColor: objectValue(dv, "markers", "color", ""),
                 densityColor: objectValue(dv, "density", "color", ""),
                 marginalColor: objectValue(dv, "marginals", "color", ""),
                 trendColor: objectValue(dv, "trend", "color", ""),
+                trendGroups: objectValue(dv, "trend", "groups", false),
                 quadrantColor: objectValue(dv, "quadrants", "lineColor", ""),
             }),
         };
@@ -219,13 +231,56 @@ export class Visual extends PackVisual implements IVisual {
         return layoutScatter(input, w, h);
     }
 
+    /** The words under the drawing that have the points drawn the other way. */
+    protected wired(svg: Element, out: Out, drawn: (Element | null)[]): void {
+        for (const hit of out.hits) {
+            const el = typeof hit.drawing === "string" && hit.prim < drawn.length ? ownElement(drawn[hit.prim]) : null;
+            if (!el) {
+                continue;
+            }
+            const turn = (e: Event) => {
+                e.stopPropagation();
+                e.preventDefault();
+                this.asked = hit.drawing === "points" ? "off" : "on";
+                this.draw();
+            };
+            el.setAttribute("tabindex", "0");
+            el.setAttribute("role", "button");
+            el.setAttribute("aria-label", word(this.locale, hit.say));
+            el.setAttribute("style", "cursor: pointer; text-decoration: underline");
+            el.addEventListener("click", turn);
+            el.addEventListener("keydown", (e: Event) => {
+                const k = (e as KeyboardEvent).key;
+                if (k === "Enter" || k === " ") {
+                    turn(e);
+                }
+            });
+        }
+    }
+
     protected point(hit: Hit): Point | null {
+        if (typeof hit.drawing === "string") {
+            return null;
+        }
         const [details, legend] = this.cols;
         let tip: TooltipItem[];
         let rows: number[];
         if (Array.isArray(hit.rows)) {
             rows = hit.rows.filter((r: any) => typeof r === "number" && r >= 0 && r < MAX_POINTS);
             tip = this.zoneLine(hit).concat({ displayName: word(this.locale, POINTS), value: formatValue(hit.n, "", this.locale) });
+            if (Array.isArray(hit.lead)) {
+                tip.push({ displayName: word(this.locale, MOST), value: `${hit.lead[0]} (${formatValue(hit.lead[1], "", this.locale)})` });
+            }
+            const colors = this.cols[5];
+            if (colors && typeof hit.value === "number") {
+                tip.push({ displayName: word(this.locale, "Average of {0}", colors.name), value: formatValue(hit.value, colors.format, this.locale) });
+            }
+            for (const [c, ends] of [[this.cols[2], hit.x], [this.cols[3], hit.y]] as [RoleColumn | null, number[]][]) {
+                if (c && Array.isArray(ends)) {
+                    const [a, b] = ends.map((v) => formatValue(v, c.format, this.locale));
+                    tip.push({ displayName: c.name, value: a === b ? a : `${a} – ${b}` });
+                }
+            }
         } else {
             rows = [hit.row];
             tip = [];
@@ -299,6 +354,12 @@ export class Visual extends PackVisual implements IVisual {
         return cards;
     }
 
+    /** An axis's range, and its scale. */
+    private scaleRows(object: string): Slice[] {
+        const on = (prop: string, name: string) => toggle(object, prop, word(this.locale, name), objectValue(this.dataView, object, prop, false));
+        return this.rangeRows(object).concat(on("log", "Logarithmic scale"), on("reversed", "Reverse the axis"));
+    }
+
     protected textShown(text: any, k: Look): { [part: string]: TextShown } {
         const input = this.input(this.dataView);
         const o = (input && input.options) || {};
@@ -326,10 +387,14 @@ export class Visual extends PackVisual implements IVisual {
                 color("markers", "borderColor", L("Border color"), objectValue(dv, "markers", "borderColor", mix(colorOf(k, 0), "#000000", 0.3))),
             ]),
         ]);
-        const density = card("density", L("Density"), [
-            group("density_group", L("Density"), [
-                dropdown("density", "mode", L("Mode"), choice(dv, "density", "mode", ["auto", "on", "off"], "auto"), items([["auto", "Automatic"], ["on", "On"], ["off", "Off"]], this.locale)),
-                number("density", "threshold", L("Points before density"), objectValue(dv, "density", "threshold", 2000), 100, MAX_POINTS),
+        const mode: any = dropdown("density", "mode", L("Drawing"), choice(dv, "density", "mode", ["auto", "on", "off"], "auto"), items(DRAWINGS, this.locale));
+        if (this.rows.length > MANY) {
+            mode.description = word(this.locale, "{0} points: slow to draw and hard to read", formatValue(this.rows.length, "#,0", this.locale));
+        }
+        const density = card("density", L("Drawing"), [
+            group("density_group", L("Drawing"), [
+                mode,
+                number("density", "threshold", L("Points before the heat map"), objectValue(dv, "density", "threshold", MANY), 100, MANY),
                 number("density", "cellSize", L("Cell size"), objectValue(dv, "density", "cellSize", 10), 4, 40),
                 color("density", "color", L("Color"), objectValue(dv, "density", "color", colorOf(k, 0))),
             ]),
@@ -343,6 +408,7 @@ export class Visual extends PackVisual implements IVisual {
         const trend = card("trend", L("Trend line"), [
             group("trend_group", L("Trend line"), [
                 toggle("trend", "show", L("Show"), objectValue(dv, "trend", "show", false)),
+                toggle("trend", "groups", L("One line per group"), objectValue(dv, "trend", "groups", false)),
                 color("trend", "color", L("Color"), objectValue(dv, "trend", "color", k.label)),
             ]),
         ]);
@@ -370,10 +436,10 @@ export class Visual extends PackVisual implements IVisual {
             group("legend_group", L("Legend"), [toggle("legend", "show", L("Show"), objectValue(dv, "legend", "show", true)), ...this.legendRows()]),
         ]);
         const valueAxis = card("valueAxis", L("Y axis"), [
-            group("valueAxis_range", L("Range|axis"), this.rangeRows("valueAxis")),
+            group("valueAxis_range", L("Range|axis"), this.scaleRows("valueAxis")),
             group("valueAxis_grid", L("Gridlines"), this.gridRows()),
         ]);
-        const categoryAxis = card("categoryAxis", L("X axis"), [group("categoryAxis_range", L("Range|axis"), this.rangeRows("categoryAxis"))]);
+        const categoryAxis = card("categoryAxis", L("X axis"), [group("categoryAxis_range", L("Range|axis"), this.scaleRows("categoryAxis"))]);
         return this.pane([markers, density, marginals, trend, quadrants, ...this.zoneCards(k), labels, legend, valueAxis, categoryAxis], [this.plotAreaCard()]) as any;
     }
 }

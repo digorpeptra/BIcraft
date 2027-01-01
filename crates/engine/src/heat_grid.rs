@@ -15,7 +15,8 @@
 //! - **Figures.** One ink (dark or white) reads at 4.5:1 or more on every colour between the ends,
 //!   so it holds whatever the data become; colours no ink reads on are refused with figures. Hidden
 //!   figures are written in the colour of their cell.
-//! - **Sizes.** The columns share the width right of the row labels, the rows the height.
+//! - **Sizes.** The columns share the width right of the row labels, the rows the height. They follow a
+//!   grid given another size ([`following`]) until somebody sets one of them by hand.
 //! - **Order.** Days, months and hours written as texts: [`crate::calendar_order`].
 
 use bicraft_model::SemanticModel;
@@ -613,14 +614,7 @@ pub(crate) fn visual_heat_grid(s: &mut Session, p: &Value) -> Result<Value, Stri
     if cells.truncated {
         notes.push(format!("the scale was chosen on the first {MAX_CELLS} cells"));
     }
-    // the totals take a row and a column
-    let shown = Cells {
-        rows: cells.rows.saturating_add(usize::from(totals)),
-        columns: cells.columns.saturating_add(usize::from(totals)),
-        // (the word at the head of the totals)
-        row_label: cells.row_label.max(if totals { 6 } else { 0 }),
-        ..*cells
-    };
+    let shown = with_totals(cells, totals);
     let names = shown_name(&row).chars().count();
     let title = opt_str(p, "title")?;
     let place = room(s, &v, title.is_some());
@@ -790,6 +784,144 @@ fn bindings(fields: [(FieldRef, Option<String>); 3]) -> Vec<FieldBinding> {
         .collect()
 }
 
+fn set(object: &str, property: &str, value: Value) -> Value {
+    json!({"object": object, "property": property, "value": value})
+}
+
+/// The settings that hold the sizes of the rows and of the texts.
+fn size_objects(z: &Sizes) -> Vec<Value> {
+    vec![
+        set("grid", "rowPadding", json!(z.padding)),
+        set("values", "fontSize", json!(z.font)),
+        set("rowHeaders", "fontSize", json!(z.font)),
+        set("columnHeaders", "fontSize", json!(z.font)),
+    ]
+}
+
+/// The matrix's settings that hold the sizes alone.
+fn size_props([row, _, value]: &[FieldRef; 3], z: &Sizes) -> Value {
+    json!({
+        "format": {"objects": size_objects(z)},
+        "series": [
+            {"target": field_text(row), "objects": [set("columnWidth", "value", json!(z.row_labels))]},
+            {"target": field_text(value), "objects": [set("columnWidth", "value", json!(z.cell))]},
+        ],
+    })
+}
+
+/// Most visuals of one command whose sizes follow.
+const MAX_FOLLOWED: usize = 20;
+
+/// The matrices of the report that may be heat grids: their pages, names, widths and heights.
+fn candidates(s: &Session) -> Vec<(String, String, f64, f64)> {
+    let Some(r) = s.report.as_ref() else {
+        return Vec::new();
+    };
+    let sized = |v: &&Visual| {
+        v.visual_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case(MATRIX))
+            && v.visual_extra
+                .get("objects")
+                .and_then(|o| o.get("columnWidth"))
+                .is_some()
+    };
+    r.pages
+        .iter()
+        .flat_map(|p| p.visuals.iter().filter(sized).map(move |v| (p, v)))
+        .map(|(p, v)| {
+            (
+                p.name.clone(),
+                v.name.clone(),
+                v.position.width,
+                v.position.height,
+            )
+        })
+        .collect()
+}
+
+/// Runs a command that may change the size of visuals, then gives the heat grids it resized the sizes of their
+/// new room: those whose sizes are still the ones [`visual_heat_grid`] gives. In the command's own undo step.
+pub(crate) fn following(
+    s: &mut Session,
+    p: &Value,
+    run: fn(&mut Session, &Value) -> Result<Value, String>,
+) -> Result<Value, String> {
+    let before = candidates(s);
+    let out = run(s, p)?;
+    if before.is_empty() {
+        return Ok(out);
+    }
+    let after = candidates(s);
+    let resized = before.into_iter().filter(|(page, name, w, h)| {
+        after
+            .iter()
+            .any(|a| a.0 == *page && a.1 == *name && (a.2 != *w || a.3 != *h))
+    });
+    for (page, name, w, h) in resized.take(MAX_FOLLOWED) {
+        refit(s, &page, &name, (w, h));
+    }
+    Ok(out)
+}
+
+/// The sizes of the grid `name` in its room, if those it has are the ones it was given when it was `w` by `h`.
+fn refit(s: &mut Session, page: &str, name: &str, (w, h): (f64, f64)) -> Option<()> {
+    let pi = page_index(report_ref(s).ok()?, page).ok()?;
+    let now = report_ref(s)
+        .ok()?
+        .pages
+        .get(pi)?
+        .visuals
+        .iter()
+        .find(|v| v.name == name)?
+        .clone();
+    let fields = three_of(&now).ok()?;
+    let [row, column, value] = &fields;
+    let format = format_of(s.model.as_ref(), value);
+    let cells = read_cells(s, pi, &now, [row, column, value], format.as_deref()).ok()?;
+    let mut was = now.clone();
+    (was.position.width, was.position.height) = (w, h);
+    let names = was
+        .fields
+        .iter()
+        .find(|b| crate::refs::same_field(&b.field, row))
+        .and_then(|b| b.display_name.as_deref())
+        .unwrap_or(shown_name(row))
+        .chars()
+        .count();
+    for totals in [false, true] {
+        let shown = with_totals(&cells, totals);
+        for figures in [None, Some(true), Some(false)] {
+            let z = sizes(&shown, room(s, &was, false), names, figures);
+            let mut same = now.clone();
+            crate::visual_props::apply_props(&mut same, &size_props(&fields, &z), s.model.as_ref()).ok()?;
+            if same != now {
+                continue;
+            }
+            // (its figures stay shown, or hidden)
+            let z = sizes(&shown, room(s, &now, false), names, Some(z.figures));
+            crate::visual_props::apply_props(&mut same, &size_props(&fields, &z), s.model.as_ref()).ok()?;
+            let (_, r) = parts(s).ok()?;
+            let visuals = &mut page_at_mut(r, pi).ok()?.visuals;
+            *visuals.iter_mut().find(|v| v.name == name)? = same;
+            s.report_dirty = true;
+            return Some(());
+        }
+    }
+    None
+}
+
+/// `cells` with the totals, which take a row and a column.
+fn with_totals(cells: &Cells, totals: bool) -> Cells {
+    Cells {
+        rows: cells.rows.saturating_add(usize::from(totals)),
+        columns: cells.columns.saturating_add(usize::from(totals)),
+        // (the word at the head of the totals)
+        row_label: cells.row_label.max(if totals { 6 } else { 0 }),
+        ..*cells
+    }
+}
+
 /// The matrix's settings, as `visual.format` and `report.apply` take them.
 fn props(
     [row, _, value]: &[&FieldRef; 3],
@@ -800,7 +932,6 @@ fn props(
     title: Option<&str>,
 ) -> Value {
     let (row, value) = (field_text(row), field_text(value));
-    let set = |object: &str, property: &str, value: Value| json!({"object": object, "property": property, "value": value});
     let fill = scale.rule(&value);
     let cf = |target: &str, rule: Value| json!({"target": target, "series": value, "apply_to": "values", "rule": rule});
     // one ink from end to end, or the cell's own colour
@@ -808,17 +939,15 @@ fn props(
         Some(ink) => json!({"gradient": {"field": value, "min": ink, "max": ink, "empty": "none"}}),
         None => fill.clone(),
     };
+    let mut objects = vec![
+        set("subTotals", "rowSubtotals", json!(totals)),
+        set("subTotals", "columnSubtotals", json!(totals)),
+        set("columnHeaders", "alignment", json!("Center")),
+    ];
+    objects.extend(size_objects(z));
     let mut out = json!({
         "sort": null,
-        "format": {"objects": [
-            set("subTotals", "rowSubtotals", json!(totals)),
-            set("subTotals", "columnSubtotals", json!(totals)),
-            set("grid", "rowPadding", json!(z.padding)),
-            set("values", "fontSize", json!(z.font)),
-            set("rowHeaders", "fontSize", json!(z.font)),
-            set("columnHeaders", "fontSize", json!(z.font)),
-            set("columnHeaders", "alignment", json!("Center")),
-        ]},
+        "format": {"objects": objects},
         "series": [
             {"target": row, "objects": [set("columnWidth", "value", json!(z.row_labels))]},
             {"target": value, "objects": [

@@ -1,7 +1,6 @@
 //! Sums of doubles without an error: the values are added as the whole multiples of a power of two they
 //! are, and the sum is rounded once, to the nearest double. It is then the same whatever the order of the
-//! values, the number of threads and the way they are grouped (`docs/dev/storage-engine.md`, "Sums of
-//! doubles"; G493, G772).
+//! values, the number of threads and the way they are grouped (`docs/dev/engine.md`, "Sums of doubles"; G493, G772).
 //!
 //! - [`RealSum`] adds any doubles one at a time: in 128 bits beside the first one, which nearly every
 //!   column stays within, else in as many bits as doubles span (the accumulator of Kulisch, in 32-bit digits
@@ -356,6 +355,26 @@ impl RealSum {
                 })
             }),
         });
+    }
+
+    /// Gives `each` whole numbers of a power of two (and whether they are negative) that add up to the sum; `false`: one of the
+    /// values is infinite, or no number.
+    pub(crate) fn each_part(&self, mut each: impl FnMut(u128, i32, bool)) -> bool {
+        each(self.held.unsigned_abs(), self.unit.unwrap_or(0), self.held < 0);
+        let Some(all) = &self.all else { return true };
+        // (its size: below zero, its last digit alone would say so, past what a reader has room for)
+        let mut digits = all.digits.clone();
+        digits.carry();
+        let negative = digits.digits.last().is_some_and(|d| *d < 0);
+        if negative {
+            digits = digits.opposite();
+        }
+        for (d, power) in digits.digits.iter().zip((LEAST..).step_by(DIGIT as usize)) {
+            if *d != 0 {
+                each(u128::from(d.unsigned_abs()), power, negative);
+            }
+        }
+        all.other == 0.0
     }
 
     /// The double nearest to the sum (the even one of two as near; 0 for a sum of nothing, or of zeros of any

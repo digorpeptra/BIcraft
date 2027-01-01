@@ -1,13 +1,14 @@
-# One file, several programs at once
+# One file, several programs: how
 
-A project or a PBIX open in BIcraft can change under it: another window, an agent over MCP, the command
-line, `serve`, Power BI Desktop, a Git checkout, a synchronised folder. The rule: **nobody's work is lost
-without being told, and nobody is asked for nothing.**
+What a person sees and does: [one file, several programs](../several-programs.md). What this page was before, with the trial of two versions side by side: [the history](../history/several-programs.md).
+Code: `crates/engine/src/take_changes.rs`, `disk.rs` and `watch.rs`, `crates/env/src/changes.rs` and `placed.rs`, `crates/ui/src/other_program.rs`.
+
+The rule: **nobody's work is lost without being told, and nobody is asked for nothing.**
 
 ## What happens
 
 - **Each program has its own copy.** An open file is read into memory; what the others do shows only once
-  they save. No program locks the file for the time it is open, so none stops another from saving.
+  they save.
 - **A save never goes over a change it has not seen.** `file.save`, and `model.refresh` of a PBIX, compare
   the file with what the session read or wrote last, and refuse ([recovery.md](recovery.md#saves-that-are-cut-short)).
   What it wrote is noted from the files as they were before they took their place (`crates/env/src/placed.rs`), never from
@@ -24,21 +25,15 @@ without being told, and nobody is asked for nothing.**
   changed in it part of the session. The unsaved edits stay, unsaved. Undo goes on taking back the session's
   own edits and leaves the other program's (`edit.undo {anyone: true}` takes those back too).
 - **What both changed is chosen.** `file.take_changes {keep: "mine"}`, `"theirs"`, or `{keep: {"<place>": "mine"}}` for each
-  thing, by the place the refusal names it: the rest of the other program's changes comes in. The window asks with two
-  buttons, Keep mine and Take theirs.
+  thing, by the place the refusal names it: the rest of the other program's changes comes in.
 - **It is refused, and nothing moves,** when both sides changed the same thing and nobody chose, when together they would not
-  hold (a measure edited here to use one removed there, a table named here like a query added there), or when the file does not read as it is now. The
-  message names the thing. What is left is to save under another name, to write over the file
-  (`file.save {overwrite: true}`), or to open it again without the edits.
+  hold (a measure edited here to use one removed there, a table named here like a query added there), or when the file does not read as it is now. The message names the thing.
 - **The rows of a large PBIX stay in its file.** When another program replaced it, the rows the session read are gone with
   it: saving under another name, or over the file, writes the session's model and report with the rows the file has now,
   and says so.
-- **The window does it by itself.** The app watches its files (every 150 ms, once they have been still for
-  300 ms), takes the changes in and says so in the status bar. It asks only when it was refused because both
-  changed the same thing: Keep mine, Take theirs, Save as, Write over the file, or Later. A file that does not read is told once, tried
-  again for about a minute, and read at its next change.
-- **Agents and the command line are told at the save,** whose refusal names `file.take_changes`;
-  `file.inspect` answers `changed_on_disk` before that.
+- **The window does it by itself.** The app looks at its files every 150 ms, every second once nothing has moved for a minute, and
+  waits until they have been still for 300 ms (`watch.rs`). It asks only when it was refused because both changed the same thing. A file that
+  does not read is told once, tried again for about a minute, and read at its next change.
 - **The files that count** are the project's own. `.pbi` (data kept on this machine), hidden files
   (`.git`, `.DS_Store`, an editor's swap file), `desktop.ini`, `Thumbs.db` and `~$…` are nobody's change.
 
@@ -79,14 +74,9 @@ without being told, and nobody is asked for nothing.**
 People who edit one workspace of `serve` together share one session, which is another matter:
 [web-deployment.md](web-deployment.md#concurrency-on-one-workspace).
 
-## Two versions at once (2026-12-28, G1050)
-
-0.15.2 and this version, one window each on the same `.pbix`, one home folder: three saves and a refresh by turns, each taken in by the other, both sides' edits in the file, the same figures. In turn on one project and one server folder: the same.
-What each keeps on the computer has its own names; this version removes what 0.15.2 kept (no version of now reads it), which makes it again.
-
 ## What is assumed or left
 
-- **Windows was not tried.** Assumed there: a file another program holds open without sharing refuses to be read or
+- **Windows** with Power BI Desktop holding the file was not tried. Assumed there: a file another program holds open without sharing refuses to be read or
   replaced; reading is tried again as above, a replacement for one second, after which the save fails with nothing
   changed. Power BI Desktop is expected to hold an open PBIX, so that BIcraft can neither replace it nor
   see it change until Desktop has saved.

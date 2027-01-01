@@ -272,8 +272,8 @@ impl LazyRows for FolderRows {
         for p in folders {
             let Some(name) = p
                 .strip_prefix(&self.prefix)
-                .map(|n| n.trim_end_matches('/'))
                 .filter(|n| !n.is_empty())
+                .map(|n| n.strip_suffix('/').unwrap_or(n))
             else {
                 continue;
             };

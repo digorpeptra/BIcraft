@@ -1,5 +1,5 @@
 //! How the window is drawn: the graphics interfaces wgpu may use on each system, and on Windows
-//! the graphics card, opened ahead of the window (docs/dev/ui-perf.md, "Starting the app").
+//! the graphics card, opened ahead of the window (docs/dev/checks.md, "Starting the app, and timing it").
 //!
 //! Role: load ui (gui)
 //!

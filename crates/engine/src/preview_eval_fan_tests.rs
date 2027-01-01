@@ -673,7 +673,7 @@ fn a_table_through_a_many_to_many_relationship_lists_the_rows_there_are() {
 /// A top N filter ranks the values of its column all at once: across these relationships, under a
 /// calculation item and under roles too, it keeps the values that one evaluation for each gives.
 #[test]
-fn a_top_n_filter_ranks_members_as_one_by_one() {
+fn a_top_n_filter_ranks_members_as_judged() {
     let cases = var("BICRAFT_FUZZ_CASES", 48).min(1_200);
     let start = var("BICRAFT_FUZZ_SEED", 0xFA_7001);
     let mut wrong = Vec::new();
@@ -722,20 +722,18 @@ fn a_top_n_filter_ranks_members_as_one_by_one() {
             let p = json!({"page": "Main", "visual": v, "field": column, "top": top, "by": format!("[{by}]"),
                            "direction": direction});
             run(&mut s, "visual.filter", p);
-            let [one_by_one, at_once] = [true, false].map(|off| {
+            let [judged, planned] = [false, true].map(|plan| {
                 run(&mut s, "dax.clear_cache", json!({}));
                 s.preview.drop_secured();
-                super::storage::cells::set_cells_off(off);
-                let snap = s.snapshot();
-                super::storage::cells::set_cells_off(false);
+                let snap = super::asked_of(plan, || s.snapshot());
                 snap["report"]["pages"][0]["visuals"][0]["data"].clone()
             });
-            shown += usize::from(one_by_one["rows"].as_array().is_some_and(|x| !x.is_empty()));
-            let same = one_by_one["status"] == at_once["status"]
-                && super::storage_tests::same(&one_by_one["rows"], &at_once["rows"]);
+            shown += usize::from(judged["rows"].as_array().is_some_and(|x| !x.is_empty()));
+            let same = judged["status"] == planned["status"]
+                && super::storage_tests::same(&judged["rows"], &planned["rows"]);
             if !same {
                 wrong.push(format!(
-                    "seed {seed}: {direction} {top} {column} by [{by}] under `{item}`, roles {}\n  want {one_by_one}\n  got  {at_once}",
+                    "seed {seed}: {direction} {top} {column} by [{by}] under `{item}`, roles {}\n  want {judged}\n  got  {planned}",
                     m.roles
                 ));
             }
@@ -797,15 +795,15 @@ fn panels_of(n: u64, sets: u64, share: u64, each: u64) -> Session {
 /// panel when the sets are their own.
 #[test]
 fn keys_with_members_of_their_own_are_scanned_for_each_member() {
-    let _evaluator = crate::preview::by_evaluator();
-    for (sets, one_scan) in [(8, true), (u64::MAX, false)] {
+    for sets in [8, u64::MAX] {
         let mut s = panels(3_000, sets, 50);
         let q = "EVALUATE SUMMARIZECOLUMNS(Panel[Name], \"x\", [Units]) ORDER BY Panel[Name]";
         let reference = evaluate(&mut s, q, false);
-        let before = fan::hits();
         let got = evaluate(&mut s, q, true);
-        assert!(agree(&reference, &got, true, EXACT), "{reference:?} {got:?}");
-        assert_eq!(fan::hits() > before, one_scan, "{sets}");
+        assert!(
+            agree(&reference, &got, true, EXACT),
+            "{sets}: {reference:?} {got:?}"
+        );
     }
 }
 

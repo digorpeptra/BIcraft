@@ -1,5 +1,5 @@
 //! `cargo xtask bench recent gen|run`: the speed of features that so far had only functional
-//! tests (docs/dev/benches.md, *Recent features (2026-12-02)*): PostgreSQL in DirectQuery and
+//! tests (docs/dev/benches.md, *Recent features*): PostgreSQL in DirectQuery and
 //! import, refresh per connector, the Power Query editor's step preview and column profile, and
 //! the PDF and data exports.
 //!
@@ -7,15 +7,18 @@
 //!   `Produit` 1,000, seeded), plus `Ventes.parquet`, `Ventes.json` and `Ventes.xlsx` with the
 //!   same rows (the last two when N fits a worksheet), `postgres.sql`, which loads `Ventes` and
 //!   `Produit` into a PostgreSQL database (`cd DIR && psql -d DB -f postgres.sql`), and
-//!   `mysql.sql`, the same for MySQL (`cd DIR && mysql --local-infile=1 -D DB < mysql.sql`).
-//! - `run --data DIR [--pg HOST:PORT/DB] [--mysql HOST:PORT/DB] [--runs 5] [--filter TEXT]
-//!   [--json PATH]`: each case in a fresh process (`one`), so its peak memory is its own: one
+//!   `mysql.sql`, the same for MySQL (`cd DIR && mysql --local-infile=1 -D DB < mysql.sql`), and
+//!   `sqlserver.sql`, for SQL Server (`sqlcmd -d DB -v DIR=FOLDER -i sqlserver.sql`, FOLDER being where the
+//!   server itself finds the CSV files).
+//! - `run --data DIR [--pg HOST:PORT/DB] [--mysql HOST:PORT/DB] [--sqlserver HOST:PORT/DB] [--runs 5]
+//!   [--filter TEXT] [--json PATH]`: each case in a fresh process (`one`), so its peak memory is its own: one
 //!   untimed warm-up, then `--runs` timed runs, median, minimum and maximum; a case fails when a
 //!   timed run is far faster than its warm-up, so did not redo its work (`check_runs` in
 //!   bench.rs), or a refresh loaded no rows. `navigate.excel`, whose process keeps what it
 //!   learnt of the sheet, runs each time in a process of its own. The PostgreSQL cases
-//!   run with `--pg` only, the MySQL ones with `--mysql` only; credentials come from
-//!   `BICRAFT_POSTGRESQL_USER` / `_PASSWORD` and `BICRAFT_MYSQL_USER` / `_PASSWORD`, the
+//!   run with `--pg` only, the MySQL ones with `--mysql` only, the SQL Server ones with
+//!   `--sqlserver` only; credentials come from `BICRAFT_POSTGRESQL_USER` / `_PASSWORD`,
+//!   `BICRAFT_MYSQL_USER` / `_PASSWORD` and `BICRAFT_SQLSERVER_USER` / `_PASSWORD`, the
 //!   certificate check from `…_CA_FILE` or `…_TRUST_SERVER_CERTIFICATE`, as for the engine.
 //!   Each case first waits up to `--quiet-wait` minutes (30) for a quiet machine: no compiler,
 //!   linker or test runner running and the CPU under 15 % over 10 s (`bench::wait_quiet`); a case
@@ -40,10 +43,11 @@ pub const USAGE: &str = "\
 usage: cargo xtask bench recent <step>   (docs/dev/benches.md, Recent features)
   gen --rows N --out DIR          star schema CSV files, Ventes.parquet, Ventes.json and
                                   Ventes.xlsx (up to 1,048,575 rows), postgres.sql (load with psql
-                                  from DIR), mysql.sql (load with mysql --local-infile=1 from DIR)
-  extra --out DIR                 Ventes.parquet and mysql.sql from an existing DIR/Ventes.csv
-  run --data DIR [--pg HOST:PORT/DB] [--mysql HOST:PORT/DB] [--app BIN_DIR] [--runs 5]
-      [--filter TEXT] [--json PATH] [--quiet-wait MINUTES] [--list]
+                                  from DIR), mysql.sql (load with mysql --local-infile=1 from DIR),
+                                  sqlserver.sql (load with sqlcmd -v DIR=the folder as the server sees it)
+  extra --out DIR                 Ventes.parquet, mysql.sql and sqlserver.sql from an existing DIR/Ventes.csv
+  run --data DIR [--pg HOST:PORT/DB] [--mysql HOST:PORT/DB] [--sqlserver HOST:PORT/DB]
+      [--app BIN_DIR] [--runs 5] [--filter TEXT] [--json PATH] [--quiet-wait MINUTES] [--list]
                                   every case in a fresh process: warm-up, then medians; --app:
                                   the folder of the release bicraft and bicraft-cli (startup
                                   cases; startup.pbix opens DIR/bench.pbix); each case waits up
@@ -93,6 +97,18 @@ const CASES: &[(&str, Need)] = &[
     ("dq.pg.grouped", Need::Pg),
     ("dq.pg.rows", Need::Pg),
     ("dq.pg.sumx", Need::Pg),
+    ("dq.pg.related", Need::Pg),
+    ("dq.pg.filter", Need::Pg),
+    ("dq.mysql.grouped", Need::MySql),
+    ("dq.mysql.rows", Need::MySql),
+    ("dq.mysql.sumx", Need::MySql),
+    ("dq.mysql.related", Need::MySql),
+    ("dq.mysql.filter", Need::MySql),
+    ("dq.sqlserver.grouped", Need::SqlServer),
+    ("dq.sqlserver.rows", Need::SqlServer),
+    ("dq.sqlserver.sumx", Need::SqlServer),
+    ("dq.sqlserver.related", Need::SqlServer),
+    ("dq.sqlserver.filter", Need::SqlServer),
     ("editor.csv.first", Need::Files),
     ("editor.csv.middle", Need::Files),
     ("editor.csv.last", Need::Files),
@@ -130,6 +146,7 @@ enum Need {
     Parquet,
     Pg,
     MySql,
+    SqlServer,
     App,
     AppPbix,
 }
@@ -149,7 +166,8 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
             let out = opt(rest, "--out").ok_or("extra: --out is required")?;
             let dir = crate::engine_bench::plain_dir(Path::new(out))?;
             write_parquet(&dir)?;
-            write_mysql_sql(&dir)
+            write_mysql_sql(&dir)?;
+            write_sqlserver_sql(&dir)
         }
         Some("run") => run(rest),
         Some("one") => one(rest),
@@ -176,13 +194,14 @@ fn gen_data(args: &[String]) -> Result<(), String> {
     let written = if rows <= SHEET_ROWS {
         write_json(&dir)?;
         write_xlsx(&dir)?;
-        "Ventes.parquet, Ventes.json, Ventes.xlsx, postgres.sql, mysql.sql"
+        "Ventes.parquet, Ventes.json, Ventes.xlsx, postgres.sql, mysql.sql, sqlserver.sql"
     } else {
         eprintln!("{rows} rows: no Ventes.json or Ventes.xlsx (more than a worksheet holds)");
-        "Ventes.parquet, postgres.sql, mysql.sql"
+        "Ventes.parquet, postgres.sql, mysql.sql, sqlserver.sql"
     };
     write_postgres_sql(&dir)?;
     write_mysql_sql(&dir)?;
+    write_sqlserver_sql(&dir)?;
     eprintln!(
         "{written} in {} ({:.1} s)",
         dir.display(),
@@ -451,6 +470,26 @@ ANALYZE TABLE produit, ventes;
     std::fs::write(dir.join("mysql.sql"), sql).map_err(|e| format!("mysql.sql: {e}"))
 }
 
+/// `sqlserver.sql`: the same in the schema `dbo`. The server reads the CSV files itself, in the folder `sqlcmd`
+/// is told (`-v DIR=…`).
+fn write_sqlserver_sql(dir: &Path) -> Result<(), String> {
+    let sql = "\
+DROP TABLE IF EXISTS dbo.ventes;
+DROP TABLE IF EXISTS dbo.produit;
+CREATE TABLE dbo.produit (ProduitKey int PRIMARY KEY, Produit nvarchar(200), Categorie nvarchar(200),
+  SousCategorie nvarchar(200), PrixCatalogue decimal(19,4));
+CREATE TABLE dbo.ventes ([Date] date, ProduitKey int, MagasinKey int, ClientKey int, Quantite int,
+  Montant decimal(19,4));
+BULK INSERT dbo.produit FROM '$(DIR)/Produit.csv'
+  WITH (FORMAT = 'CSV', FIRSTROW = 2, ROWTERMINATOR = '0x0a');
+BULK INSERT dbo.ventes FROM '$(DIR)/Ventes.csv'
+  WITH (FORMAT = 'CSV', FIRSTROW = 2, ROWTERMINATOR = '0x0a', TABLOCK);
+UPDATE STATISTICS dbo.produit;
+UPDATE STATISTICS dbo.ventes;
+";
+    std::fs::write(dir.join("sqlserver.sql"), sql).map_err(|e| format!("sqlserver.sql: {e}"))
+}
+
 // ---------------------------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------------------------
@@ -466,6 +505,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let data = crate::engine_bench::plain_dir(Path::new(data))?;
     let pg = opt(args, "--pg");
     let mysql = opt(args, "--mysql");
+    let sqlserver = opt(args, "--sqlserver");
     let app = opt(args, "--app");
     let runs = opt(args, "--runs").unwrap_or("5");
     let filter = opt(args, "--filter").map(str::to_ascii_lowercase);
@@ -483,6 +523,7 @@ fn run(args: &[String]) -> Result<(), String> {
         let missing = match need {
             Need::Pg if pg.is_none() => Some("no --pg"),
             Need::MySql if mysql.is_none() => Some("no --mysql"),
+            Need::SqlServer if sqlserver.is_none() => Some("no --sqlserver"),
             Need::Parquet if !data.join("Ventes.parquet").is_file() => Some("no Ventes.parquet"),
             Need::Excel if !data.join("Ventes.xlsx").is_file() => Some("no Ventes.xlsx"),
             Need::Json if !data.join("Ventes.json").is_file() => Some("no Ventes.json"),
@@ -503,6 +544,9 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             if let Some(mysql) = mysql {
                 c.args(["--mysql", mysql]);
+            }
+            if let Some(sqlserver) = sqlserver {
+                c.args(["--sqlserver", sqlserver]);
             }
             if let Some(app) = app {
                 c.args(["--app", app]);
@@ -556,7 +600,7 @@ fn run(args: &[String]) -> Result<(), String> {
             v["note"].as_str().or(v["error"].as_str()).unwrap_or("")
         );
     }
-    let summary = json!({"data": data, "pg": pg.is_some(), "mysql": mysql.is_some(), "machine": crate::bench::machine_info(),
+    let summary = json!({"data": data, "pg": pg.is_some(), "mysql": mysql.is_some(), "sqlserver": sqlserver.is_some(), "machine": crate::bench::machine_info(),
         "cases": results});
     if let Some(path) = opt(args, "--json") {
         let text = serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?;
@@ -632,6 +676,7 @@ fn one(args: &[String]) -> Result<(), String> {
     };
     let pg = server("--pg")?;
     let mysql = server("--mysql")?;
+    let sqlserver = server("--sqlserver")?;
     let work = data.join(format!("work-{}", std::process::id()));
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
     let ctx = Ctx {
@@ -639,6 +684,7 @@ fn one(args: &[String]) -> Result<(), String> {
         work: work.clone(),
         pg,
         mysql,
+        sqlserver,
         app: opt(args, "--app").map(PathBuf::from),
     };
     let result = run_case(&ctx, case, runs);
@@ -650,7 +696,7 @@ fn one(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// A database server (`--pg`, `--mysql`).
+/// A database server (`--pg`, `--mysql`, `--sqlserver`).
 struct Pg {
     server: String,
     db: String,
@@ -661,6 +707,7 @@ struct Ctx {
     work: PathBuf,
     pg: Option<Pg>,
     mysql: Option<Pg>,
+    sqlserver: Option<Pg>,
     /// The folder of the release `bicraft` and `bicraft-cli` binaries (`--app`).
     app: Option<PathBuf>,
 }
@@ -678,6 +725,12 @@ impl Ctx {
         self.mysql
             .as_ref()
             .ok_or_else(|| "this case needs --mysql".to_string())
+    }
+
+    fn sqlserver(&self) -> Result<&Pg, String> {
+        self.sqlserver
+            .as_ref()
+            .ok_or_else(|| "this case needs --sqlserver".to_string())
     }
 
     fn file(&self, name: &str) -> PathBuf {
@@ -737,7 +790,7 @@ fn type_list(cols: &[(&str, &str)]) -> String {
 }
 
 /// The import query of `Ventes` from one source (`csv`, `excel`, `json`, `parquet`, `pg`,
-/// `mysql`).
+/// `mysql`, `sqlserver`).
 fn ventes_m(ctx: &Ctx, source: &str) -> Result<String, String> {
     let file = |n: &str| m_quote(&ctx.file(n).display().to_string());
     Ok(match source {
@@ -764,6 +817,7 @@ fn ventes_m(ctx: &Ctx, source: &str) -> Result<String, String> {
         ),
         "pg" => pg_m(ctx.pg()?, "ventes"),
         "mysql" => mysql_m(ctx.mysql()?, "ventes"),
+        "sqlserver" => sqlserver_m(ctx.sqlserver()?, "ventes"),
         other => return Err(format!("unknown source {other}")),
     })
 }
@@ -789,10 +843,21 @@ fn mysql_m(my: &Pg, table: &str) -> String {
     )
 }
 
+/// The Navigator's query of a SQL Server table, whose port follows a comma.
+fn sqlserver_m(server: &Pg, table: &str) -> String {
+    format!(
+        "let\n    Source = Sql.Database(\"{}\", \"{}\"),\n    \
+         dbo_{table} = Source{{[Schema=\"dbo\",Item=\"{table}\"]}}[Data]\nin\n    dbo_{table}",
+        m_quote(&server.server.replace(':', ",")),
+        m_quote(&server.db)
+    )
+}
+
 fn connectors(source: &str) -> Value {
     match source {
         "pg" => json!(["postgresql"]),
         "mysql" => json!(["mysql"]),
+        "sqlserver" => json!(["sqlserver"]),
         _ => json!([]),
     }
 }
@@ -811,6 +876,7 @@ fn star_model(s: &mut Session, ctx: &Ctx, source: &str, magasin: bool) -> Result
     let produit = match source {
         "pg" => pg_m(ctx.pg()?, "produit"),
         "mysql" => mysql_m(ctx.mysql()?, "produit"),
+        "sqlserver" => sqlserver_m(ctx.sqlserver()?, "produit"),
         _ => crate::engine_bench::m_csv(&ctx.file("Produit.csv"), PRODUIT),
     };
     exec(
@@ -860,6 +926,11 @@ fn star_model(s: &mut Session, ctx: &Ctx, source: &str, magasin: bool) -> Result
         (
             "Total catalogue",
             "SUMX(Ventes, Ventes[Quantite] * RELATED(Produit[PrixCatalogue]))",
+        ),
+        // the rows an iterator takes are filtered: a `WHERE`, or a condition in the sum (G141)
+        (
+            "Total filtre",
+            "SUMX(FILTER(Ventes, Ventes[Quantite] >= 2), Ventes[Quantite] * Ventes[Montant])",
         ),
         // time intelligence over the fact's date column: the general evaluator's values for an
         // export's first rows (G142)
@@ -930,7 +1001,7 @@ fn run_case(ctx: &Ctx, case: &str, runs: usize) -> Result<Value, String> {
             })
         }
         ["refresh", src] => refresh(ctx, src, runs),
-        ["dq", "pg", path] => direct_query(ctx, path, runs),
+        ["dq", source, path] => direct_query(ctx, source, path, runs),
         ["editor", src, step] => editor(ctx, src, step, runs),
         ["profile", src] => profile(ctx, src, runs),
         ["export", "pdf"] => export_pdf(ctx, runs),
@@ -1018,19 +1089,22 @@ fn refresh(ctx: &Ctx, src: &str, runs: usize) -> Result<Value, String> {
 }
 
 /// A DirectQuery table visual (`Produit[Categorie]`, a sum of `Ventes[Montant]`, a visual filter
-/// `Ventes[Quantite] >= 3`) read live from PostgreSQL: `grouped` with `[Total]` (`SUM`, sent to
+/// `Ventes[Quantite] >= 3`) read live from `source`: `grouped` with `[Total]` (`SUM`, sent to
 /// the server as a `GROUP BY`), `rows` with `[Total rows]` (the same value through an `ISBLANK`
 /// per row, which is not sent, so the fact's rows are read back and summed in BIcraft), `sumx` with
-/// `[Total SUMX]` (`SUMX` of `Quantite * Montant`, sent as a `GROUP BY` since G141).
-fn direct_query(ctx: &Ctx, path: &str, runs: usize) -> Result<Value, String> {
+/// `[Total SUMX]` (`SUMX` of `Quantite * Montant`, sent as a `GROUP BY` since G141), `related` with `[Total catalogue]` (a `SUMX` that reads
+/// `RELATED(Produit[PrixCatalogue])`, sent as a join), `filter` with `[Total filtre]` (a `SUMX` over a `FILTER`).
+fn direct_query(ctx: &Ctx, source: &str, path: &str, runs: usize) -> Result<Value, String> {
     let measure = match path {
         "grouped" => "[Total]",
         "rows" => "[Total rows]",
         "sumx" => "[Total SUMX]",
+        "related" => "[Total catalogue]",
+        "filter" => "[Total filtre]",
         other => return Err(format!("dq: unknown path {other}")),
     };
     let mut s = Session::new();
-    star_model(&mut s, ctx, "pg", false)?;
+    star_model(&mut s, ctx, source, false)?;
     for t in ["Ventes", "Produit"] {
         exec(
             &mut s,
@@ -1061,7 +1135,7 @@ fn direct_query(ctx: &Ctx, path: &str, runs: usize) -> Result<Value, String> {
         exec(
             &mut s,
             "view.set_direct_query",
-            json!({"allow_connectors": ["postgresql"], "max_rows": 50_000_000}),
+            json!({"allow_connectors": connectors(source), "max_rows": 50_000_000}),
         )?;
         let t0 = Instant::now();
         let snap = s.snapshot_with(&limits);

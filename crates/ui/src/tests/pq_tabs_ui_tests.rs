@@ -313,6 +313,18 @@ fn add_column_tab_adds_index_conditional_and_extracted_columns() {
         rows.iter().map(|r| r[size].clone()).collect::<Vec<_>>(),
         [json!("small"), json!("small"), json!("big")]
     );
+    // its gear, and another column in place of the value of Else (G67)
+    click(&mut h, "Step settings");
+    click(&mut h, "Else: a column");
+    click(&mut h, "OK");
+    let p = last_sent(&h, "query.edit_step").unwrap();
+    let first = cols[0].clone();
+    assert_eq!(p["settings"]["otherwise"], json!({ "column": first }));
+    let (_, rows) = preview(&mut h);
+    assert_eq!(rows[0][size], rows[0][0]);
+    click(&mut h, "Step settings");
+    h.get_by_label("Else: a value");
+    click(&mut h, "Cancel");
     last(&mut h, "Day");
     click(&mut h, "Date");
     click(&mut h, "Name of month");

@@ -87,7 +87,7 @@ fn a_share_of_the_total_chosen_in_a_slicer_is_drawn_told_and_exported() {
     let out = crate::tempdir::TempPath::new("ui-share", "share.csv");
     let mut shell = engine_shell(Caps::DESKTOP, session);
     let to = out.to_path_buf();
-    shell.pick_save = Some(Box::new(move |_, _, _, _, slot| {
+    shell.pick_save = Some(Box::new(move |_, _, _, _, _, slot| {
         *slot.borrow_mut() = Some(Some(to.clone()))
     }));
     let mut app = App::new("en-US", shell).with_sync_render();

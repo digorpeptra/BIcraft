@@ -164,26 +164,7 @@ fn combine(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 
 /// `%XX` escapes decoded (invalid ones kept), `+` read as a space.
 fn unescape(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while let Some(&c) = b.get(i) {
-        let hex = |j: usize| b.get(j).and_then(|h| char::from(*h).to_digit(16));
-        match c {
-            b'%' => match (hex(i + 1), hex(i + 2)) {
-                (Some(h), Some(l)) => {
-                    out.push((h * 16 + l) as u8);
-                    i += 3;
-                    continue;
-                }
-                _ => out.push(c),
-            },
-            b'+' => out.push(b' '),
-            _ => out.push(c),
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8_lossy(&bicraft_env::encode::unpercent(&s.replace('+', " "))).into_owned()
 }
 
 fn default_port(scheme: &str) -> f64 {

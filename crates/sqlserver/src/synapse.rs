@@ -31,6 +31,7 @@ use bicraft_data::connect::{
     Arg, ConnectError, ConnectErrorKind, Connector, ForeignKey, NavEntry, RemoteColumn, RemoteQuery,
     RemoteRows, Source,
 };
+use bicraft_data::told::Told;
 use rustls::ClientConfig;
 use serde_json::Value;
 
@@ -98,9 +99,9 @@ impl Workspace {
     fn pools_path(&self) -> String {
         format!(
             "/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Synapse/workspaces/{}/sqlPools?api-version={SYNAPSE_VERSION}",
-            fabric::encode(&self.subscription),
-            fabric::encode(&self.group),
-            fabric::encode(&self.name)
+            bicraft_env::encode::url_part(&self.subscription),
+            bicraft_env::encode::url_part(&self.group),
+            bicraft_env::encode::url_part(&self.name)
         )
     }
 }
@@ -245,6 +246,12 @@ impl SynapseConnector {
     pub fn with_pool(self, pool: Pool) -> Self {
         Self(self.0.with_pool(pool))
     }
+
+    /// The connector asking for the workspaces, the tables and their columns only when `told` does not say.
+    #[must_use]
+    pub fn with_told(self, told: Option<Told>) -> Self {
+        Self(self.0.with_told(told))
+    }
 }
 
 impl Connector for SynapseConnector {
@@ -286,11 +293,13 @@ impl Connector for SynapseConnector {
                 &c.settings.arm_api,
                 &c.settings,
                 Arc::clone(&c.credentials),
-            )?,
+            )?
+            .with_told(c.told.clone()),
             settings: c.settings.clone(),
             credentials: Arc::clone(&c.credentials),
             tls: c.tls()?,
             pool: c.pool.clone(),
+            told: c.told.clone(),
             workspaces: None,
             pools: HashMap::new(),
             inner: HashMap::new(),
@@ -306,6 +315,7 @@ struct SynapseSource {
     credentials: CredentialProvider,
     tls: Arc<ClientConfig>,
     pool: Pool,
+    told: Option<Told>,
     workspaces: Option<Vec<Workspace>>,
     /// Dedicated SQL pools by workspace name.
     pools: HashMap<String, Vec<SqlPool>>,
@@ -339,7 +349,7 @@ impl SynapseSource {
         for s in subscriptions {
             let path = format!(
                 "/subscriptions/{}/providers/Microsoft.Synapse/workspaces?api-version={SYNAPSE_VERSION}",
-                fabric::encode(&s)
+                bicraft_env::encode::url_part(&s)
             );
             list.extend(self.client.list(&path)?.iter().filter_map(workspace));
             if list.len() > fabric::MAX_ENTRIES {
@@ -414,7 +424,7 @@ impl SynapseSource {
                 },
                 &self.settings,
                 &self.credentials,
-                (&self.tls, &self.pool),
+                (&self.tls, &self.pool, &self.told),
                 (ARM_API.product, ARM_API.domain.to_string()),
             );
             self.inner.insert(key.clone(), source);
@@ -520,6 +530,14 @@ impl Source for SynapseSource {
                 let (s, start) = self.split(path)?;
                 s.list(path.get(start..).unwrap_or_default())
             }
+        }
+    }
+
+    fn fields(&self, path: &[String]) -> &'static [&'static str] {
+        match path {
+            [_] => &["Status"],
+            [_, _, _] => &["Schema", "Item"],
+            _ => &[],
         }
     }
 

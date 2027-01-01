@@ -1,5 +1,5 @@
-//! What a screen reader says at each step of ordinary work, by keys only (G84, docs/dev/desktop.md
-//! "Heard with Orca"): the window's name, buttons that are not toggles, the palette's highlighted
+//! What a screen reader says at each step of ordinary work, by keys only (G84, docs/dev/interface.md
+//! "What a screen reader is told"): the window's name, buttons that are not toggles, the palette's highlighted
 //! row, a new measure and its error, a command and an error said once, panes opened from their
 //! rail, tables unrolled, places in a list. [`Ear`] listens to the accessibility tree as the
 //! system's adapters do: a live region speaks when it appears and when its text changes.

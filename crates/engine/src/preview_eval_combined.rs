@@ -2,17 +2,18 @@
 //! those of the tables it is related to, that its rows hold (the tasks of a job, the products of a
 //! customer): a bitmap of the combinations per group where they are few beside the rows, else the rows'
 //! combinations told apart by their hashes. One grouped scan serves every cell of a visual
-//! (`docs/dev/storage-engine.md`, "Combinations counted").
+//! (`docs/dev/engine.md`, "Distinct counts").
 //! Role: count table row (fast-path)
 
+use bicraft_model::NameCase;
 use std::sync::Arc;
 
 use bicraft_dax::ast::Expr;
 
 use super::fused::most_groups;
 use super::{
-    Acc, Agg, ColId, Engine, Entry, EntryKey, FCtx, FKind, Fail, Filter, Lut, MAX_ENTRY_BYTES, PredSet,
-    Scope, TabId, V, dense_distinct_limit, rel_key, scan, trace,
+    Acc, Agg, ColId, Engine, Entry, EntryKey, FCtx, Fail, Filter, Lut, MAX_ENTRY_BYTES, PredSet, Scope,
+    TabId, V, dense_distinct_limit, rel_key, scan, trace,
 };
 use crate::preview::bound;
 
@@ -48,7 +49,7 @@ impl Engine<'_, '_> {
         let [Some(Expr::Name { name, .. }), columns @ ..] = args else {
             return Ok(None);
         };
-        if columns.is_empty() || s.env.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+        if columns.is_empty() || s.env.iter().any(|(n, _)| n.same_name(name)) {
             return Ok(None);
         }
         let Some(t) = self.table_id(name) else {
@@ -133,63 +134,7 @@ impl Engine<'_, '_> {
         let Some(count) = self.cell_count(&entry, &codes)? else {
             return Ok(None);
         };
-        hit();
         Ok(Some(if count > 0 { V::Num(count as f64) } else { V::Blank }))
-    }
-
-    /// The rows of `VALUES(T[c])` or `DISTINCT(T[c])` in the context of `s`, for a table with a virtual blank
-    /// row (any other is a distinct count, [`Engine::direct_agg`]): the distinct count the cells
-    /// share, and that row where it is visible and its blank is not a value already. `None`: another path.
-    pub(in crate::preview::general) fn count_values(
-        &mut self,
-        e: &Expr,
-        s: &Scope,
-    ) -> Result<Option<V>, Fail> {
-        let Expr::Call { name, args, .. } = e else {
-            return Ok(None);
-        };
-        let values = name.eq_ignore_ascii_case("VALUES");
-        let [Some(column @ Expr::Column { .. })] = args.as_slice() else {
-            return Ok(None);
-        };
-        if self.store.is_none() || !(values || name.eq_ignore_ascii_case("DISTINCT")) {
-            return Ok(None);
-        }
-        let Ok(c) = self.col_arg(column, &[], "VALUES") else {
-            return Ok(None);
-        };
-        let t = self.col_table(c)?;
-        if !self.has_blank_row(t)? || self.tabs.iter().any(|x| x.hidden_blank) || !self.own_keys(c)? {
-            return Ok(None);
-        }
-        let count = self.aggregate(Agg::Distinct, c, s.fc)?;
-        if !values || !self.blank_row_visible(s.fc, t)? {
-            return Ok(Some(count));
-        }
-        let number = |v: &V| match v {
-            V::Num(n) => Some(*n),
-            V::Blank => Some(0.0),
-            _ => None,
-        };
-        let own = self.aggregate(Agg::DistinctNoBlank, c, s.fc)?;
-        let (Some(all), Some(own)) = (number(&count), number(&own)) else {
-            return Ok(None);
-        };
-        hit();
-        Ok(Some(V::Num(if all > own { all } else { all + 1.0 })))
-    }
-
-    /// Whether `t` has a virtual blank row that the filters of `fc` leave.
-    fn blank_row_visible(&mut self, fc: &FCtx, t: TabId) -> Result<bool, Fail> {
-        if !self.has_blank_row(t)? {
-            return Ok(false);
-        }
-        // (a cell of the table's own column, told without a list of its codes)
-        let kept = |f: &Filter| f.table == t && matches!(f.kind, FKind::Code(x) if x != 0);
-        if fc.filters.iter().any(kept) {
-            return Ok(false);
-        }
-        Ok(self.pred(fc, t)?.is_none_or(|p| p.blank))
     }
 
     /// The column `e` of a table that `t` is related to, each of its rows with one of it at most.
@@ -402,15 +347,8 @@ pub(super) fn counted(entry: &Entry, g: usize) -> Option<u64> {
     }
 }
 
-/// One more count of combinations, for one cell or for every cell of a grouping.
-pub(super) fn hit() {
-    #[cfg(test)]
-    COMBINED.with(|c| c.set(c.get().saturating_add(1)));
-}
-
 #[cfg(test)]
 thread_local! {
-    static COMBINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tests force the way of the rows' own combinations (0).
     static BITMAPS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
@@ -418,10 +356,4 @@ thread_local! {
 #[cfg(test)]
 pub(in crate::preview::general) fn set_bitmap_bytes(bytes: Option<usize>) {
     BITMAPS.with(|b| b.set(bytes));
-}
-
-/// Counts given so in this thread.
-#[cfg(test)]
-pub(in crate::preview::general) fn combined_counts() -> usize {
-    COMBINED.with(std::cell::Cell::get)
 }

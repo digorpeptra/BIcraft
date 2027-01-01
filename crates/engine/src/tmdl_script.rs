@@ -15,6 +15,7 @@ use crate::Session;
 use crate::commands::model;
 use crate::edit::{self, Edit};
 use crate::params::{allow, force, opt_bool, str_param};
+use crate::tmdl_nested::{Nested, Wanted};
 
 /// Largest script accepted.
 const MAX_SCRIPT_BYTES: usize = 64 * 1024 * 1024;
@@ -103,13 +104,13 @@ fn first_column(lines: &[&str], line: usize) -> usize {
 }
 
 /// A DAX expression of the script, to validate, with where it starts in the script.
-struct DaxCheck {
-    object: String,
-    expression: String,
-    table: Option<String>,
-    function: Option<String>,
+pub(crate) struct DaxCheck {
+    pub(crate) object: String,
+    pub(crate) expression: String,
+    pub(crate) table: Option<String>,
+    pub(crate) function: Option<String>,
     /// The line of the object's declaration.
-    line: usize,
+    pub(crate) line: usize,
 }
 
 /// 1-based line and column (in characters) of byte `at` of `text`, counted as a DAX diagnostic
@@ -154,7 +155,7 @@ fn locate(lines: &[&str], c: &DaxCheck, dline: usize, dcol: usize) -> (usize, us
     (l, indent.saturating_add(dcol))
 }
 
-fn name_eq(a: &str, b: &str) -> bool {
+pub(crate) fn name_eq(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
@@ -184,7 +185,7 @@ fn put_item(m: &mut SemanticModel, key: &str, item: Value) -> bool {
     }
 }
 
-fn replace_by_name<T: Clone>(list: &mut Vec<T>, item: &T, name: impl Fn(&T) -> &str) -> bool {
+pub(crate) fn replace_by_name<T: Clone>(list: &mut Vec<T>, item: &T, name: impl Fn(&T) -> &str) -> bool {
     let n = name(item).to_string();
     if let Some(slot) = list.iter_mut().find(|x| name_eq(name(x), &n)) {
         *slot = item.clone();
@@ -250,143 +251,190 @@ fn collection(kind: &str) -> Option<&'static str> {
     })
 }
 
-struct Merged {
-    applied: Vec<Value>,
-    checks: Vec<DaxCheck>,
+/// What a script's objects did to the model, and what is left to check.
+#[derive(Default)]
+pub(crate) struct Merged {
+    pub(crate) applied: Vec<Value>,
+    pub(crate) checks: Vec<DaxCheck>,
+    /// What nested objects name, looked for in the merged model.
+    pub(crate) wanted: Vec<Wanted>,
+    /// What cannot be applied, each at its line.
+    pub(crate) errors: Vec<(usize, String)>,
     notes: Vec<String>,
 }
 
-/// Merges the script's objects into `next`.
-fn merge(next: &mut SemanticModel, script: &bicraft_tmdl::Script, lines: &[&str]) -> Result<Merged, String> {
+/// Merges the script's objects into `next`; every one that cannot be, in the script's order, as problems.
+fn merge(
+    next: &mut SemanticModel,
+    script: &bicraft_tmdl::Script,
+    lines: &[&str],
+) -> Result<Merged, Vec<Problem>> {
+    let mut out = Merged::default();
+    let mut problems = Vec::new();
+    for e in &script.entries {
+        if let Err(message) = merge_entry(next, script, e, lines, &mut out) {
+            problems.push(problem_of(&message));
+        }
+    }
+    let missing: Vec<_> = out
+        .wanted
+        .iter()
+        .filter_map(|w| Some((w.line, w.missing(next)?)))
+        .collect();
+    let told = out.errors.drain(..).chain(missing);
+    problems.extend(told.map(|(line, message)| (line, first_column(lines, line), message)));
+    if problems.is_empty() {
+        return Ok(out);
+    }
+    problems.sort_by_key(|p| p.0);
+    Err(problems)
+}
+
+/// The problems of a script as one message, the first [`MAX_LISTED`] of them.
+fn listed(problems: &[Problem]) -> String {
+    let shown: Vec<String> = problems
+        .iter()
+        .take(MAX_LISTED)
+        .map(|(l, c, m)| format!("line {l}, column {c}: {m}"))
+        .collect();
+    match problems.len().saturating_sub(MAX_LISTED) {
+        0 => shown.join("; "),
+        more => format!("{}; and {more} more", shown.join("; ")),
+    }
+}
+
+/// Merges one object of the script into `next`.
+fn merge_entry(
+    next: &mut SemanticModel,
+    script: &bicraft_tmdl::Script,
+    e: &ScriptEntry,
+    lines: &[&str],
+    out: &mut Merged,
+) -> Result<(), String> {
     let at = |line: usize| format!("line {line}, column {}", first_column(lines, line));
     let sm = &script.model;
-    let mut out = Merged {
-        applied: Vec::new(),
-        checks: Vec::new(),
-        notes: Vec::new(),
-    };
     let action = |replaced: bool| if replaced { "replaced" } else { "added" };
-    for e in &script.entries {
-        let name = e.name.clone().unwrap_or_default();
-        match (e.kind.as_str(), e.is_ref) {
-            ("database" | "model", false) => {
-                let mut whole = sm.clone();
-                if e.kind == "model" {
-                    whole.name.clone_from(&next.name);
-                    whole.database_extra = next.database_extra.clone();
-                    if whole.compatibility_level.is_none() {
-                        whole.compatibility_level = next.compatibility_level;
-                    }
+    let name = e.name.clone().unwrap_or_default();
+    match (e.kind.as_str(), e.is_ref) {
+        ("database" | "model", false) => {
+            let mut whole = sm.clone();
+            if e.kind == "model" {
+                whole.name.clone_from(&next.name);
+                whole.database_extra = next.database_extra.clone();
+                if whole.compatibility_level.is_none() {
+                    whole.compatibility_level = next.compatibility_level;
                 }
-                *next = whole;
-                for t in &next.tables {
-                    table_checks(t, e.line, &mut out.checks, None);
-                }
-                out.applied
-                    .push(json!({"kind": e.kind, "name": name, "action": "replaced"}));
             }
-            ("table", false) => {
-                let t = sm
-                    .tables
-                    .iter()
-                    .find(|t| name_eq(&t.name, &name))
-                    .ok_or_else(|| format!("{}: internal: table `{name}` was not read", at(e.line)))?;
-                let replaced = replace_by_name(&mut next.tables, t, |t| &t.name);
+            *next = whole;
+            for t in &next.tables {
                 table_checks(t, e.line, &mut out.checks, None);
-                out.applied
-                    .push(json!({"kind": "table", "name": t.name, "action": action(replaced)}));
             }
-            ("table", true) if !e.members.is_empty() => merge_members(next, sm, e, lines, &mut out)?,
-            (_, true) => {}
-            ("relationship", false) => {
-                let r = sm
-                    .relationships
-                    .iter()
-                    .find(|r| name_eq(&r.name, &name))
-                    .ok_or_else(|| format!("{}: internal: relationship `{name}` was not read", at(e.line)))?;
-                let replaced = replace_by_name(&mut next.relationships, r, |r| &r.name);
-                out.applied
-                    .push(json!({"kind": "relationship", "name": name, "action": action(replaced)}));
-            }
-            ("expression", false) => {
-                let x = sm
-                    .expressions
-                    .iter()
-                    .find(|x| name_eq(&x.name, &name))
-                    .ok_or_else(|| format!("{}: internal: expression `{name}` was not read", at(e.line)))?;
-                let replaced = replace_by_name(&mut next.expressions, x, |x| &x.name);
-                out.applied
-                    .push(json!({"kind": "expression", "name": name, "action": action(replaced)}));
-            }
-            ("role", false) => {
-                let r = sm
-                    .roles
-                    .iter()
-                    .find(|r| name_eq(&r.name, &name))
-                    .ok_or_else(|| format!("{}: internal: role `{name}` was not read", at(e.line)))?;
-                for tp in &r.table_permissions {
-                    if let Some(f) = &tp.filter_expression {
-                        out.checks.push(DaxCheck {
-                            object: format!("row filter of role `{}` on `{}`", r.name, tp.table),
-                            expression: f.clone(),
-                            table: Some(tp.table.clone()),
-                            function: None,
-                            line: e.line,
-                        });
-                    }
+            out.applied
+                .push(json!({"kind": e.kind, "name": name, "action": "replaced"}));
+        }
+        ("table", false) => {
+            let t = sm
+                .tables
+                .iter()
+                .find(|t| name_eq(&t.name, &name))
+                .ok_or_else(|| format!("{}: internal: table `{name}` was not read", at(e.line)))?;
+            let replaced = replace_by_name(&mut next.tables, t, |t| &t.name);
+            table_checks(t, e.line, &mut out.checks, None);
+            out.applied
+                .push(json!({"kind": "table", "name": t.name, "action": action(replaced)}));
+        }
+        ("table", true) if !e.members.is_empty() => merge_members(next, sm, e, lines, out)?,
+        // (a `ref` with nothing under it only fixes an order)
+        (_, true) if e.members.is_empty() => {}
+        (_, true) => Nested { out }.entry(next, sm, e),
+        ("relationship", false) => {
+            let r = sm
+                .relationships
+                .iter()
+                .find(|r| name_eq(&r.name, &name))
+                .ok_or_else(|| format!("{}: internal: relationship `{name}` was not read", at(e.line)))?;
+            let replaced = replace_by_name(&mut next.relationships, r, |r| &r.name);
+            out.applied
+                .push(json!({"kind": "relationship", "name": name, "action": action(replaced)}));
+        }
+        ("expression", false) => {
+            let x = sm
+                .expressions
+                .iter()
+                .find(|x| name_eq(&x.name, &name))
+                .ok_or_else(|| format!("{}: internal: expression `{name}` was not read", at(e.line)))?;
+            let replaced = replace_by_name(&mut next.expressions, x, |x| &x.name);
+            out.applied
+                .push(json!({"kind": "expression", "name": name, "action": action(replaced)}));
+        }
+        ("role", false) => {
+            let r = sm
+                .roles
+                .iter()
+                .find(|r| name_eq(&r.name, &name))
+                .ok_or_else(|| format!("{}: internal: role `{name}` was not read", at(e.line)))?;
+            for tp in &r.table_permissions {
+                if let Some(f) = &tp.filter_expression {
+                    out.checks.push(DaxCheck {
+                        object: format!("row filter of role `{}` on `{}`", r.name, tp.table),
+                        expression: f.clone(),
+                        table: Some(tp.table.clone()),
+                        function: None,
+                        line: e.line,
+                    });
                 }
-                let replaced = replace_by_name(&mut next.roles, r, |r| &r.name);
-                out.applied
-                    .push(json!({"kind": "role", "name": name, "action": action(replaced)}));
             }
-            ("annotation", false) => {
-                let a = sm
-                    .annotations
-                    .iter()
-                    .find(|a| name_eq(&a.name, &name))
-                    .ok_or_else(|| format!("{}: internal: annotation `{name}` was not read", at(e.line)))?;
-                let replaced = replace_by_name(&mut next.annotations, a, |a| &a.name);
-                out.applied
-                    .push(json!({"kind": "annotation", "name": name, "action": action(replaced)}));
-            }
-            (kind, false) => {
-                let Some(key) = collection(kind) else {
-                    return Err(format!(
-                        "{}: `{kind}` objects cannot be applied at the top of a script (tables, columns, \
+            let replaced = replace_by_name(&mut next.roles, r, |r| &r.name);
+            out.applied
+                .push(json!({"kind": "role", "name": name, "action": action(replaced)}));
+        }
+        ("annotation", false) => {
+            let a = sm
+                .annotations
+                .iter()
+                .find(|a| name_eq(&a.name, &name))
+                .ok_or_else(|| format!("{}: internal: annotation `{name}` was not read", at(e.line)))?;
+            let replaced = replace_by_name(&mut next.annotations, a, |a| &a.name);
+            out.applied
+                .push(json!({"kind": "annotation", "name": name, "action": action(replaced)}));
+        }
+        (kind, false) => {
+            let Some(key) = collection(kind) else {
+                return Err(format!(
+                    "{}: `{kind}` objects cannot be applied at the top of a script (tables, columns, \
                          measures, hierarchies and partitions under `ref table`, functions, shared \
                          expressions, relationships, roles, perspectives, cultures, data sources, query \
                          groups, annotations, the model or the database)",
-                        at(e.line)
-                    ));
-                };
-                let item = sm
-                    .extra
-                    .get(key)
-                    .and_then(Value::as_array)
-                    .and_then(|a| a.iter().find(|v| name_eq(json_name(v), &name)))
-                    .cloned()
-                    .ok_or_else(|| format!("{}: internal: {kind} `{name}` was not read", at(e.line)))?;
-                if kind == "function" {
-                    if let Err(m) = crate::udf::check_function_name(&name) {
-                        return Err(format!("{}: {m}", at(e.line)));
-                    }
-                    if let Some(x) = item.get("expression").and_then(bicraft_dax::udf::expression_text) {
-                        out.checks.push(DaxCheck {
-                            object: format!("function `{name}`"),
-                            expression: x,
-                            table: None,
-                            function: Some(name.clone()),
-                            line: e.line,
-                        });
-                    }
+                    at(e.line)
+                ));
+            };
+            let item = sm
+                .extra
+                .get(key)
+                .and_then(Value::as_array)
+                .and_then(|a| a.iter().find(|v| name_eq(json_name(v), &name)))
+                .cloned()
+                .ok_or_else(|| format!("{}: internal: {kind} `{name}` was not read", at(e.line)))?;
+            if kind == "function" {
+                if let Err(m) = crate::udf::check_function_name(&name) {
+                    return Err(format!("{}: {m}", at(e.line)));
                 }
-                let replaced = put_item(next, key, item);
-                out.applied
-                    .push(json!({"kind": kind, "name": name, "action": action(replaced)}));
+                if let Some(x) = item.get("expression").and_then(bicraft_dax::udf::expression_text) {
+                    out.checks.push(DaxCheck {
+                        object: format!("function `{name}`"),
+                        expression: x,
+                        table: None,
+                        function: Some(name.clone()),
+                        line: e.line,
+                    });
+                }
             }
+            let replaced = put_item(next, key, item);
+            out.applied
+                .push(json!({"kind": kind, "name": name, "action": action(replaced)}));
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// A compatibility level a script needs and the model does not have.
@@ -490,17 +538,38 @@ fn merge_members(
         .find(|t| name_eq(&t.name, &name))
         .ok_or_else(|| format!("{}: internal: the members of `{name}` were not read", at(e.line)))?;
     for mem in &e.members {
-        if mem.is_ref {
-            merge_nested(next, ti, src, mem, lines, out)?;
+        let whole = ["measure", "column", "partition", "hierarchy", "calculationgroup"];
+        if mem.is_ref || !whole.contains(&mem.kind.as_str()) {
+            Nested { out }.member(edit::table_at(next, ti)?, src, mem);
             continue;
         }
+        if let Err(message) = merge_member(next, ti, src, mem, lines, out) {
+            let (line, _, message) = problem_of(&message);
+            out.errors.push((line, message));
+        }
+    }
+    Ok(())
+}
+
+/// One whole member of a table: replaced or added.
+fn merge_member(
+    next: &mut SemanticModel,
+    ti: usize,
+    src: &Table,
+    mem: &bicraft_tmdl::ScriptMember,
+    lines: &[&str],
+    out: &mut Merged,
+) -> Result<(), String> {
+    let at = |line: usize| format!("line {line}, column {}", first_column(lines, line));
+    let name = src.name.clone();
+    {
         let mname = mem.name.clone().unwrap_or_default();
         let replaced = match mem.kind.as_str() {
             "calculationgroup" => {
                 let g = src.extra.get("calculationGroup").cloned().ok_or_else(|| {
                     format!("{}: internal: the calculation group was not read", at(mem.line))
                 })?;
-                calc_item_checks(&name, &g, None, mem.line, &mut out.checks);
+                calc_item_checks(&name, &g, mem.line, &mut out.checks);
                 let t = edit::table_at(next, ti)?;
                 t.extra.insert("calculationGroup".into(), g).is_some()
             }
@@ -576,10 +645,7 @@ fn merge_members(
                 }
             }
             other => {
-                return Err(format!(
-                    "{}: `{other}` cannot be replaced under `ref table`: script the whole table",
-                    at(mem.line)
-                ));
+                return Err(format!("{}: internal: `{other}` is no member", at(mem.line)));
             }
         };
         out.applied.push(json!({
@@ -590,8 +656,8 @@ fn merge_members(
     Ok(())
 }
 
-/// The DAX of a calculation group's items (`only`: that item), to validate.
-fn calc_item_checks(table: &str, group: &Value, only: Option<&str>, line: usize, out: &mut Vec<DaxCheck>) {
+/// The DAX of a calculation group's items, to validate.
+fn calc_item_checks(table: &str, group: &Value, line: usize, out: &mut Vec<DaxCheck>) {
     for item in group
         .get("calculationItems")
         .and_then(Value::as_array)
@@ -599,212 +665,24 @@ fn calc_item_checks(table: &str, group: &Value, only: Option<&str>, line: usize,
         .flatten()
     {
         let iname = json_name(item);
-        if only.is_some_and(|o| !name_eq(o, iname)) {
-            continue;
-        }
-        if let Some(x) = item.get("expression").and_then(bicraft_dax::udf::expression_text) {
-            out.push(DaxCheck {
-                object: format!("calculation item `{iname}` of `{table}`"),
-                expression: x,
-                table: Some(table.to_string()),
-                function: None,
-                line,
-            });
-        }
-    }
-}
-
-/// Replaces (by name) or adds `item` in the JSON list `list`, keeping the replaced item's
-/// `ordinal`, or giving a new one the next. Whether it replaced.
-fn put_ordered(list: &mut Vec<Value>, mut item: Value) -> bool {
-    let name = json_name(&item).to_string();
-    let next_ordinal = list.len();
-    match list.iter_mut().find(|v| name_eq(json_name(v), &name)) {
-        Some(slot) => {
-            if let (Some(o), Some(ord)) = (item.as_object_mut(), slot.get("ordinal").cloned()) {
-                o.insert("ordinal".into(), ord);
+        let format = item
+            .get("formatStringDefinition")
+            .and_then(|f| f.get("expression"));
+        for (what, x) in [
+            ("calculation item", item.get("expression")),
+            ("format string of calculation item", format),
+        ] {
+            if let Some(x) = x.and_then(bicraft_dax::udf::expression_text) {
+                out.push(DaxCheck {
+                    object: format!("{what} `{iname}` of `{table}`"),
+                    expression: x,
+                    table: Some(table.to_string()),
+                    function: None,
+                    line,
+                });
             }
-            *slot = item;
-            true
-        }
-        None => {
-            if let Some(o) = item.as_object_mut() {
-                o.insert("ordinal".into(), json!(next_ordinal));
-            }
-            list.push(item);
-            false
         }
     }
-}
-
-/// The nested objects under a `ref measure`, `ref column`, `ref hierarchy` or `ref
-/// calculationGroup` of `ref table`: each is replaced or added alone, the member itself kept.
-fn merge_nested(
-    next: &mut SemanticModel,
-    ti: usize,
-    src: &Table,
-    mem: &bicraft_tmdl::ScriptMember,
-    lines: &[&str],
-    out: &mut Merged,
-) -> Result<(), String> {
-    let at = |line: usize| format!("line {line}, column {}", first_column(lines, line));
-    let mname = mem.name.clone().unwrap_or_default();
-    let table = next.tables.get(ti).map(|t| t.name.clone()).unwrap_or_default();
-    let missing = |what: &str| {
-        format!(
-            "{}: ref {what} `{mname}`: table `{table}` has no {what} `{mname}`",
-            at(mem.line)
-        )
-    };
-    let internal = |line: usize, what: &str| format!("{}: internal: {what} was not read", at(line));
-    for c in &mem.children {
-        let cname = c.name.clone().unwrap_or_default();
-        let replaced = match (mem.kind.as_str(), c.kind.as_str()) {
-            ("measure", "kpi") => {
-                let kpi = src
-                    .measures
-                    .iter()
-                    .find(|m| name_eq(&m.name, &mname))
-                    .and_then(|m| m.extra.get("kpi"))
-                    .cloned()
-                    .ok_or_else(|| internal(c.line, "the kpi"))?;
-                for key in ["targetExpression", "statusExpression", "trendExpression"] {
-                    if let Some(x) = kpi.get(key).and_then(bicraft_dax::udf::expression_text) {
-                        out.checks.push(DaxCheck {
-                            object: format!("{key} of the KPI of measure {}", edit::dax_measure(&mname)),
-                            expression: x,
-                            table: Some(table.clone()),
-                            function: None,
-                            line: c.line,
-                        });
-                    }
-                }
-                let t = edit::table_at(next, ti)?;
-                let m = t
-                    .measures
-                    .iter_mut()
-                    .find(|m| name_eq(&m.name, &mname))
-                    .ok_or_else(|| missing("measure"))?;
-                m.extra.insert("kpi".into(), kpi).is_some()
-            }
-            ("measure" | "column", "annotation") => {
-                let from = if mem.kind == "measure" {
-                    src.measures
-                        .iter()
-                        .find(|m| name_eq(&m.name, &mname))
-                        .map(|m| &m.annotations)
-                } else {
-                    src.columns
-                        .iter()
-                        .find(|m| name_eq(&m.name, &mname))
-                        .map(|m| &m.annotations)
-                };
-                let a = from
-                    .and_then(|list| list.iter().find(|a| name_eq(&a.name, &cname)))
-                    .cloned()
-                    .ok_or_else(|| internal(c.line, "the annotation"))?;
-                let t = edit::table_at(next, ti)?;
-                let list = if mem.kind == "measure" {
-                    t.measures
-                        .iter_mut()
-                        .find(|m| name_eq(&m.name, &mname))
-                        .map(|m| &mut m.annotations)
-                        .ok_or_else(|| missing("measure"))?
-                } else {
-                    t.columns
-                        .iter_mut()
-                        .find(|m| name_eq(&m.name, &mname))
-                        .map(|m| &mut m.annotations)
-                        .ok_or_else(|| missing("column"))?
-                };
-                replace_by_name(list, &a, |a| &a.name)
-            }
-            ("hierarchy", "level") => {
-                let level = src
-                    .extra
-                    .get("hierarchies")
-                    .and_then(Value::as_array)
-                    .and_then(|a| a.iter().find(|h| name_eq(json_name(h), &mname)))
-                    .and_then(|h| h.get("levels"))
-                    .and_then(Value::as_array)
-                    .and_then(|a| a.iter().find(|l| name_eq(json_name(l), &cname)))
-                    .cloned()
-                    .ok_or_else(|| internal(c.line, "the level"))?;
-                let t = edit::table_at(next, ti)?;
-                let column = level.get("column").and_then(Value::as_str).unwrap_or_default();
-                if !t.columns.iter().any(|x| name_eq(&x.name, column)) {
-                    return Err(format!(
-                        "{}: level `{cname}`: table `{table}` has no column `{column}`",
-                        at(c.line)
-                    ));
-                }
-                let h = t
-                    .extra
-                    .get_mut("hierarchies")
-                    .and_then(Value::as_array_mut)
-                    .and_then(|a| a.iter_mut().find(|h| name_eq(json_name(h), &mname)))
-                    .and_then(Value::as_object_mut)
-                    .ok_or_else(|| missing("hierarchy"))?;
-                if !h.get("levels").is_some_and(Value::is_array) {
-                    h.insert("levels".into(), Value::Array(Vec::new()));
-                }
-                let levels = h
-                    .get_mut("levels")
-                    .and_then(Value::as_array_mut)
-                    .ok_or_else(|| internal(c.line, "the levels"))?;
-                put_ordered(levels, level)
-            }
-            ("calculationgroup", "calculationitem") => {
-                let group = src
-                    .extra
-                    .get("calculationGroup")
-                    .ok_or_else(|| internal(c.line, "the calculation group"))?;
-                let item = group
-                    .get("calculationItems")
-                    .and_then(Value::as_array)
-                    .and_then(|a| a.iter().find(|i| name_eq(json_name(i), &cname)))
-                    .cloned()
-                    .ok_or_else(|| internal(c.line, "the calculation item"))?;
-                calc_item_checks(&table, group, Some(&cname), c.line, &mut out.checks);
-                let t = edit::table_at(next, ti)?;
-                let g = t
-                    .extra
-                    .get_mut("calculationGroup")
-                    .and_then(Value::as_object_mut)
-                    .ok_or_else(|| {
-                        format!(
-                            "{}: ref calculationGroup: table `{table}` is not a calculation group",
-                            at(mem.line)
-                        )
-                    })?;
-                if !g.get("calculationItems").is_some_and(Value::is_array) {
-                    g.insert("calculationItems".into(), Value::Array(Vec::new()));
-                }
-                let items = g
-                    .get_mut("calculationItems")
-                    .and_then(Value::as_array_mut)
-                    .ok_or_else(|| internal(c.line, "the calculation items"))?;
-                put_ordered(items, item)
-            }
-            (parent, child) => {
-                return Err(format!(
-                    "{}: a `{child}` under `ref {parent}` cannot be applied alone (kpi and annotations \
-                     of a measure, annotations of a column, levels of a hierarchy, calculation items of \
-                     a calculation group can): script the whole {parent}",
-                    at(c.line)
-                ));
-            }
-        };
-        let mut entry = json!({
-            "kind": c.kind, "table": table, "parent": {"kind": mem.kind, "name": mname},
-            "action": if replaced { "replaced" } else { "added" },
-        });
-        if let Some(n) = &c.name {
-            entry["name"] = json!(n);
-        }
-        out.applied.push(entry);
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1195,7 +1073,7 @@ fn apply_script(
     let renamed = run_renames(s, script)?;
     let before = model(s)?;
     let mut next = before.clone();
-    let mut merged = merge(&mut next, script, lines)?;
+    let mut merged = merge(&mut next, script, lines).map_err(|p| listed(&p))?;
     mark_renamed(&mut merged.applied, &renamed);
     if let Some(u) = Upgrade::of(text, &next) {
         if !upgrade {
@@ -1285,7 +1163,11 @@ fn scripted_of(a: &Value, old: bool) -> Option<Scripted> {
         s("name").unwrap_or_default()
     };
     let table = s("table").unwrap_or_default();
-    if let Some(parent) = a.get("parent") {
+    if let Some(mut parent) = a.get("parent") {
+        // (the outermost, whose text shows the change)
+        while let Some(p) = parent.get("parent") {
+            parent = p;
+        }
         let pk = parent.get("kind").and_then(Value::as_str)?;
         let pn = parent
             .get("name")
@@ -1296,6 +1178,14 @@ fn scripted_of(a: &Value, old: bool) -> Option<Scripted> {
             "measure" => Scripted::Measure { table, name: pn },
             "column" => Scripted::Column { table, name: pn },
             "hierarchy" => Scripted::Hierarchy { table, name: pn },
+            "partition" => Scripted::Partition { table, name: pn },
+            "relationship" => Scripted::Relationship(pn),
+            "expression" => Scripted::Expression(pn),
+            "function" => Scripted::Function(pn),
+            "role" => Scripted::Role(pn),
+            "perspective" => Scripted::Perspective(pn),
+            "cultureinfo" => Scripted::Culture(pn),
+            "model" | "datasource" | "querygroup" => return None,
             _ => Scripted::Table(table),
         });
     }
@@ -1342,15 +1232,17 @@ pub(crate) fn tmdl_check(s: &Session, p: &Value) -> Result<Value, String> {
         return Err(format!("the script is larger than {MAX_SCRIPT_BYTES} bytes"));
     }
     let lines: Vec<&str> = text.lines().collect();
-    let failed = |(line, column, message): Problem| {
-        json!({
-            "problems": [{"severity": "error", "line": line, "column": column, "message": message}],
-            "applies": false, "changes": [], "notes": [],
-        })
+    let failed = |problems: Vec<Problem>| {
+        let problems: Vec<Value> = problems
+            .iter()
+            .take(MAX_PREVIEWED)
+            .map(|(l, c, m)| json!({"severity": "error", "line": l, "column": c, "message": m}))
+            .collect();
+        json!({"problems": problems, "applies": false, "changes": [], "notes": []})
     };
     let script = match parse(text, &lines) {
         Ok(x) => x,
-        Err(p) => return Ok(failed(p)),
+        Err(p) => return Ok(failed(vec![p])),
     };
     let before = model(s)?;
     // the renames on a private session holding a copy of the model
@@ -1358,12 +1250,12 @@ pub(crate) fn tmdl_check(s: &Session, p: &Value) -> Result<Value, String> {
     scratch.model = Some(before.clone());
     let renamed = match run_renames(&mut scratch, &script) {
         Ok(r) => r,
-        Err(e) => return Ok(failed(problem_of(&e))),
+        Err(e) => return Ok(failed(vec![problem_of(&e)])),
     };
     let mut next = model(&scratch)?.clone();
     let mut merged = match merge(&mut next, &script, &lines) {
         Ok(m) => m,
-        Err(e) => return Ok(failed(problem_of(&e))),
+        Err(p) => return Ok(failed(p)),
     };
     mark_renamed(&mut merged.applied, &renamed);
     let after_renames = model(&scratch)?;

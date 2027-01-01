@@ -42,7 +42,13 @@ fn a_pass_gives_what_the_rows_add_up_to_one_by_one() {
     let amount = |c: u32| (!c.is_multiple_of(5)).then(|| (f64::from(c) * 37.0 - 9_000.0) / 100.0);
     let amounts: Vec<Option<f64>> = (0..700).map(amount).collect();
     let by_amount = RealValues::of_codes(RealValues::grid(&amounts, n).unwrap(), &amounts);
-    let in_parts = RealValues::beside(by_amount.grid_of(), &amounts, Col::Plain(&b), 4).unwrap();
+    let in_parts = RealValues::beside(
+        by_amount.grid_of(),
+        &amounts,
+        Col::Plain(&b),
+        RealValues::row_form(&amounts),
+    )
+    .unwrap();
     assert_eq!(in_parts.bytes(), n * 4);
     let made = |from: usize, out: &mut [f64]| out.copy_from_slice(&rows[from..from + out.len()]);
     for (card, threads, above) in [(3u32, 1, 4), (3, 4, 46), (200, 1, 46), (5_000, 4, 4), (3, 1, 49)] {

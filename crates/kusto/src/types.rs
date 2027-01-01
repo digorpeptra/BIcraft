@@ -11,7 +11,7 @@
 //!
 //! Role: parse value type
 
-use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue};
+use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue, ticks_below};
 use serde_json::Value;
 
 /// The M type of a Kusto column of type `kql_type` (or of the .NET type name `data_type` when
@@ -101,6 +101,7 @@ pub fn value(cell: &Value, ty: RemoteType) -> Result<RemoteValue, String> {
                 day,
                 millis,
             }
+            .finer(ticks_below(t))
         }
         RemoteType::Date | RemoteType::Time | RemoteType::DateTimeZone | RemoteType::Binary => {
             return Err(bad());
@@ -127,7 +128,7 @@ fn num<T: std::str::FromStr>(s: &str, len: usize) -> Option<T> {
 }
 
 /// `YYYY-MM-DD[(T| )hh:mm[:ss[.fffffff]]][Z]` (years 1 to 9999): the date and the
-/// milliseconds since midnight (finer ticks truncated).
+/// milliseconds since midnight (finer ticks left to [`ticks_below`]).
 fn datetime(s: &str) -> Option<(i32, u8, u8, u32)> {
     let s = s.strip_suffix('Z').unwrap_or(s);
     let (d, clock) = match s.split_once(['T', ' ']) {
@@ -208,6 +209,7 @@ mod tests {
                 day: 5,
                 millis: 37_230_123
             }
+            .finer(4567)
         );
         assert_eq!(
             v(json!({"a": [1, 2]}), RemoteType::Text).unwrap(),

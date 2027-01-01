@@ -19,6 +19,7 @@
 //! (`view.set_direct_query`, `direct_query.rs`); otherwise it shows "not evaluated: DirectQuery"
 //! in visuals (`preview.rs`). A table with an incremental refresh policy keeps its partitions.
 
+use bicraft_model::NameCase;
 use std::collections::{BTreeSet, HashSet};
 
 use bicraft_data::m::sources::{Arg, Form, ParamValue, Part, Role, parameter_info, source_calls};
@@ -43,6 +44,9 @@ fn model_default(m: &SemanticModel) -> &str {
         .filter(|v| !v.eq_ignore_ascii_case("default"))
         .unwrap_or("import")
 }
+
+/// The mode of a table queried from its source.
+pub(crate) const DIRECT: &str = "directQuery";
 
 /// A partition mode in TMSL's spelling (`None`: one BIcraft does not name).
 fn canonical(mode: &str) -> Option<&'static str> {
@@ -77,7 +81,7 @@ pub(crate) fn table_mode(m: &SemanticModel, t: &Table) -> &'static str {
 
 /// Whether a table holds no imported rows: every partition is DirectQuery.
 pub(crate) fn is_direct_query(m: &SemanticModel, t: &Table) -> bool {
-    !t.partitions.is_empty() && table_mode(m, t) == "directQuery"
+    !t.partitions.is_empty() && table_mode(m, t) == DIRECT
 }
 
 /// The reason a visual gives for a DirectQuery table the session cannot query (`why`, from
@@ -129,7 +133,7 @@ pub(crate) fn is_limited(m: &SemanticModel, r: &bicraft_model::Relationship) -> 
     if let Some(told) = r.extra.get(SETTLED).and_then(serde_json::Value::as_bool) {
         return told;
     }
-    let table = |name: &str| m.tables.iter().find(|t| t.name.eq_ignore_ascii_case(name));
+    let table = |name: &str| m.tables.iter().find(|t| t.name.same_name(name));
     let (Some(from), Some(to)) = (table(&r.from_table), table(&r.to_table)) else {
         return false;
     };
@@ -164,6 +168,19 @@ fn sources_of(m: &SemanticModel, t: &Table) -> Option<BTreeSet<(String, Vec<Stri
         }
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// Whether the queries of `t` read nothing outside of their text, as the rows typed in BIcraft; `false` where the text does
+/// not tell.
+pub(crate) fn reads_no_source(m: &SemanticModel, t: &Table) -> bool {
+    t.partitions.iter().all(|p| {
+        let texts = (p.expression.as_deref()).map(|e| crate::partition::texts_reached(m, e));
+        is_m(&p.source_type)
+            && texts.is_some_and(|all| {
+                all.iter()
+                    .all(|text| source_calls(text).is_ok_and(|c| c.is_empty()))
+            })
+    })
 }
 
 /// What the argument `a` of a source is, a parameter of `m` read as its value.
@@ -228,8 +245,8 @@ pub(crate) fn dual_candidates(m: &SemanticModel, table: &str) -> Vec<String> {
             if !seen.insert(one.to_lowercase()) {
                 continue;
             }
-            if let Some(t) = m.tables.iter().find(|t| t.name.eq_ignore_ascii_case(&one))
-                && table_mode(m, t) == "directQuery"
+            if let Some(t) = m.tables.iter().find(|t| t.name.same_name(&one))
+                && table_mode(m, t) == DIRECT
             {
                 out.push(t.name.clone());
             }
@@ -301,8 +318,8 @@ fn refusal(m: &SemanticModel, t: &Table, mode: &str, pbix: bool) -> Option<Strin
     if pbix && table_mode(m, t) == "import" {
         return Some(format!(
             "{name} is an Import table whose rows this PBIX stores; Power BI Desktop changes only \
-             a DirectQuery table's mode: {}",
-            crate::partition::PBIX_ADVICE
+             a DirectQuery table's mode: save it as a PBIP project (file.save_as {{path: \
+             \"out/Name.pbip\"}}) and change the mode there"
         ));
     }
     None
@@ -315,13 +332,8 @@ pub(crate) fn table_set_storage_mode(s: &mut Session, p: &Value) -> Result<Value
     let mode = parse_mode(p)?;
     let dual_related = opt_bool(p, "dual_related")?.unwrap_or(false);
     // (a table added since the last save has no rows there)
-    let added = crate::history::saved_model(s).is_some_and(|saved| {
-        !saved
-            .get()
-            .tables
-            .iter()
-            .any(|t| t.name.eq_ignore_ascii_case(table))
-    });
+    let added = crate::history::saved_model(s)
+        .is_some_and(|saved| !saved.get().tables.iter().any(|t| t.name.same_name(table)));
     let pbix = crate::partition::pbix_with_data(s) && !added;
     apply(s, p, |m| {
         let ti = table_index(m, table)?;
@@ -365,7 +377,7 @@ pub(crate) fn table_set_storage_mode(s: &mut Session, p: &Value) -> Result<Value
         let mode_of = |n: &str| {
             m.tables
                 .iter()
-                .find(|t| t.name.eq_ignore_ascii_case(n))
+                .find(|t| t.name.same_name(n))
                 .map_or("import", |t| table_mode(m, t))
         };
         let mut limited_rels = Vec::new();

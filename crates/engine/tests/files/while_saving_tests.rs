@@ -191,6 +191,43 @@ fn a_project_whose_folder_goes_while_it_is_opened_is_read_again() {
     assert!(s.report.unwrap().pages.is_empty());
 }
 
+/// Writes the files of the project of `from` over those of `to`, as a program that waits for nobody.
+fn written_over(from: &Path, to: &Path) {
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        let (theirs, ours) = (e.path(), to.join(e.file_name()));
+        if theirs.is_dir() {
+            std::fs::create_dir_all(&ours).unwrap();
+            written_over(&theirs, &ours);
+        } else {
+            std::fs::copy(theirs, ours).unwrap();
+        }
+    }
+    for e in std::fs::read_dir(to).unwrap().flatten() {
+        match e.path() {
+            kept if from.join(e.file_name()).exists() => drop(kept),
+            gone if gone.is_dir() => std::fs::remove_dir_all(gone).unwrap(),
+            gone => std::fs::remove_file(gone).unwrap(),
+        }
+    }
+}
+
+/// The model was read, the report was not yet: the two are never of two saves.
+#[test]
+fn a_project_written_over_between_its_model_and_its_report_is_read_again() {
+    let (dir, other_dir) = (TempDir::new("while-over"), TempDir::new("while-over-theirs"));
+    let (path, theirs) = (project(&dir), project(&other_dir));
+    let mut s = open(&theirs);
+    edit(&mut s, "theirs");
+    run(&mut s, "file.save", json!({}));
+    let (from, to) = (theirs, path.clone());
+    let other = meanwhile(OPENING[1], move || {
+        written_over(from.parent().unwrap(), to.parent().unwrap())
+    });
+    let mut s = open(&path);
+    answered(&other);
+    assert_eq!(edited(&mut s), "theirs");
+}
+
 /// What is read beside unsaved edits (`file.take_changes`) is one save whole too, and the edits stay.
 #[test]
 fn changes_taken_while_a_third_program_saves_are_whole() {

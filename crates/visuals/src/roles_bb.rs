@@ -487,6 +487,11 @@ pub(crate) fn roles_of(visual_type: &str) -> Option<Known> {
             min: 0,
             max: if drill { None } else { max },
             drill,
+            // (a bar has its place in time by them, docs/formats/gantt.md)
+            types: match (s.ty, name) {
+                ("ganttChart", "StartDate" | "EndDate") => vec![crate::ValueKind::Date],
+                _ => Vec::new(),
+            },
         })
         .collect();
     let conditions = s

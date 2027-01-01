@@ -58,7 +58,7 @@ impl SqlServerConnector {
             },
             &self.settings,
             &self.credentials,
-            (&self.tls()?, &self.pool),
+            (&self.tls()?, &self.pool, &self.told),
             (PRODUCT, sign_in),
         )))
     }

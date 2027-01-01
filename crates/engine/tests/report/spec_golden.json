@@ -1,4 +1,222 @@
 {
+  "zeros_scaled": [
+    {
+      "t": "line",
+      "x1": 44.0,
+      "y1": 174.0,
+      "x2": 292.0,
+      "y2": 174.0,
+      "stroke": "#E8E7E2",
+      "width": 1.0
+    },
+    {
+      "t": "line",
+      "x1": 44.0,
+      "y1": 140.8,
+      "x2": 292.0,
+      "y2": 140.8,
+      "stroke": "#E8E7E2",
+      "width": 1.0
+    },
+    {
+      "t": "line",
+      "x1": 44.0,
+      "y1": 107.6,
+      "x2": 292.0,
+      "y2": 107.6,
+      "stroke": "#E8E7E2",
+      "width": 1.0
+    },
+    {
+      "t": "line",
+      "x1": 44.0,
+      "y1": 74.4,
+      "x2": 292.0,
+      "y2": 74.4,
+      "stroke": "#E8E7E2",
+      "width": 1.0
+    },
+    {
+      "t": "line",
+      "x1": 44.0,
+      "y1": 41.2,
+      "x2": 292.0,
+      "y2": 41.2,
+      "stroke": "#E8E7E2",
+      "width": 1.0
+    },
+    {
+      "t": "line",
+      "x1": 44.0,
+      "y1": 8.0,
+      "x2": 292.0,
+      "y2": 8.0,
+      "stroke": "#E8E7E2",
+      "width": 1.0
+    },
+    {
+      "t": "rect",
+      "x": 52.27,
+      "y": 8.0,
+      "w": 66.13,
+      "h": 166.0,
+      "fill": "#FDE7E9",
+      "opacity": 1.0,
+      "rx": 3.0,
+      "sq": "b"
+    },
+    {
+      "t": "rect",
+      "x": 134.93,
+      "y": 8.0,
+      "w": 66.13,
+      "h": 166.0,
+      "fill": "#FDE7E9",
+      "opacity": 1.0,
+      "rx": 3.0,
+      "sq": "b"
+    },
+    {
+      "t": "rect",
+      "x": 217.6,
+      "y": 8.0,
+      "w": 66.13,
+      "h": 166.0,
+      "fill": "#FDE7E9",
+      "opacity": 1.0,
+      "rx": 3.0,
+      "sq": "b"
+    },
+    {
+      "t": "circle",
+      "cx": 85.33,
+      "cy": 8.0,
+      "r": 2.0,
+      "fill": "#EA5A28",
+      "opacity": 1.0,
+      "stroke": "#FFFFFF",
+      "sw": 1.5
+    },
+    {
+      "t": "circle",
+      "cx": 168.0,
+      "cy": 8.0,
+      "r": 2.0,
+      "fill": "#EA5A28",
+      "opacity": 1.0,
+      "stroke": "#FFFFFF",
+      "sw": 1.5
+    },
+    {
+      "t": "circle",
+      "cx": 250.67,
+      "cy": 8.0,
+      "r": 2.0,
+      "fill": "#EA5A28",
+      "opacity": 1.0,
+      "stroke": "#FFFFFF",
+      "sw": 1.5
+    },
+    {
+      "t": "text",
+      "x": 40.0,
+      "y": 174.0,
+      "text": "0.0",
+      "size": 11.0,
+      "fill": "#5F5E5A",
+      "anchor": "end",
+      "rotate": 0.0
+    },
+    {
+      "t": "text",
+      "x": 40.0,
+      "y": 140.8,
+      "text": "0.2",
+      "size": 11.0,
+      "fill": "#5F5E5A",
+      "anchor": "end",
+      "rotate": 0.0
+    },
+    {
+      "t": "text",
+      "x": 40.0,
+      "y": 107.6,
+      "text": "0.4",
+      "size": 11.0,
+      "fill": "#5F5E5A",
+      "anchor": "end",
+      "rotate": 0.0
+    },
+    {
+      "t": "text",
+      "x": 40.0,
+      "y": 74.4,
+      "text": "0.6",
+      "size": 11.0,
+      "fill": "#5F5E5A",
+      "anchor": "end",
+      "rotate": 0.0
+    },
+    {
+      "t": "text",
+      "x": 40.0,
+      "y": 41.2,
+      "text": "0.8",
+      "size": 11.0,
+      "fill": "#5F5E5A",
+      "anchor": "end",
+      "rotate": 0.0
+    },
+    {
+      "t": "text",
+      "x": 40.0,
+      "y": 8.0,
+      "text": "1.0",
+      "size": 11.0,
+      "fill": "#5F5E5A",
+      "anchor": "end",
+      "rotate": 0.0
+    },
+    {
+      "t": "line",
+      "x1": 44.0,
+      "y1": 174.0,
+      "x2": 292.0,
+      "y2": 174.0,
+      "stroke": "#C8C7C0",
+      "width": 1.0
+    },
+    {
+      "t": "text",
+      "x": 85.33,
+      "y": 183.0,
+      "text": "a",
+      "size": 11.0,
+      "fill": "#5F5E5A",
+      "anchor": "middle",
+      "rotate": 0.0
+    },
+    {
+      "t": "text",
+      "x": 168.0,
+      "y": 183.0,
+      "text": "b",
+      "size": 11.0,
+      "fill": "#5F5E5A",
+      "anchor": "middle",
+      "rotate": 0.0
+    },
+    {
+      "t": "text",
+      "x": 250.67,
+      "y": 183.0,
+      "text": "c",
+      "size": 11.0,
+      "fill": "#5F5E5A",
+      "anchor": "middle",
+      "rotate": 0.0
+    }
+  ],
   "own_formats": [
     {
       "t": "line",
@@ -2189,6 +2407,260 @@
       "x": 81.0,
       "y": 17.0,
       "text": "value.1",
+      "size": 12.0,
+      "fill": "#5F5E5A",
+      "anchor": "start",
+      "rotate": 0.0
+    }
+  ],
+  "combo_measures": [
+    {
+      "t": "line",
+      "x1": 44.0,
+      "y1": 214.0,
+      "x2": 392.0,
+      "y2": 214.0,
+      "stroke": "#E8E7E2",
+      "width": 1.0
+    },
+    {
+      "t": "line",
+      "x1": 44.0,
+      "y1": 156.33,
+      "x2": 392.0,
+      "y2": 156.33,
+      "stroke": "#E8E7E2",
+      "width": 1.0
+    },
+    {
+      "t": "line",
+      "x1": 44.0,
+      "y1": 98.67,
+      "x2": 392.0,
+      "y2": 98.67,
+      "stroke": "#E8E7E2",
+      "width": 1.0
+    },
+    {
+      "t": "line",
+      "x1": 44.0,
+      "y1": 41.0,
+      "x2": 392.0,
+      "y2": 41.0,
+      "stroke": "#E8E7E2",
+      "width": 1.0
+    },
+    {
+      "t": "rect",
+      "x": 55.6,
+      "y": 196.7,
+      "w": 92.8,
+      "h": 17.3,
+      "fill": "#4A5BE8",
+      "opacity": 1.0,
+      "rx": 3.0,
+      "sq": "b"
+    },
+    {
+      "t": "rect",
+      "x": 171.6,
+      "y": 185.17,
+      "w": 92.8,
+      "h": 28.83,
+      "fill": "#4A5BE8",
+      "opacity": 1.0,
+      "rx": 3.0,
+      "sq": "b"
+    },
+    {
+      "t": "rect",
+      "x": 287.6,
+      "y": 202.47,
+      "w": 92.8,
+      "h": 11.53,
+      "fill": "#4A5BE8",
+      "opacity": 1.0,
+      "rx": 3.0,
+      "sq": "b"
+    },
+    {
+      "t": "path",
+      "points": [
+        [
+          102.0,
+          41.0
+        ],
+        [
+          218.0,
+          156.33
+        ],
+        [
+          334.0,
+          98.67
+        ]
+      ],
+      "stroke": "#E07A1F",
+      "width": 2.5
+    },
+    {
+      "t": "circle",
+      "cx": 102.0,
+      "cy": 41.0,
+      "r": 3.5,
+      "fill": "#E07A1F",
+      "opacity": 1.0,
+      "stroke": "#FFFFFF",
+      "sw": 1.5
+    },
+    {
+      "t": "circle",
+      "cx": 218.0,
+      "cy": 156.33,
+      "r": 3.5,
+      "fill": "#E07A1F",
+      "opacity": 1.0,
+      "stroke": "#FFFFFF",
+      "sw": 1.5
+    },
+    {
+      "t": "circle",
+      "cx": 334.0,
+      "cy": 98.67,
+      "r": 3.5,
+      "fill": "#E07A1F",
+      "opacity": 1.0,
+      "stroke": "#FFFFFF",
+      "sw": 1.5
+    },
+    {
+      "t": "text",
+      "x": 40.0,
+      "y": 214.0,
+      "text": "0",
+      "size": 11.0,
+      "fill": "#5F5E5A",
+      "anchor": "end",
+      "rotate": 0.0
+    },
+    {
+      "t": "text",
+      "x": 40.0,
+      "y": 156.33,
+      "text": "10",
+      "size": 11.0,
+      "fill": "#5F5E5A",
+      "anchor": "end",
+      "rotate": 0.0
+    },
+    {
+      "t": "text",
+      "x": 40.0,
+      "y": 98.67,
+      "text": "20",
+      "size": 11.0,
+      "fill": "#5F5E5A",
+      "anchor": "end",
+      "rotate": 0.0
+    },
+    {
+      "t": "text",
+      "x": 40.0,
+      "y": 41.0,
+      "text": "30",
+      "size": 11.0,
+      "fill": "#5F5E5A",
+      "anchor": "end",
+      "rotate": 0.0
+    },
+    {
+      "t": "line",
+      "x1": 44.0,
+      "y1": 214.0,
+      "x2": 392.0,
+      "y2": 214.0,
+      "stroke": "#C8C7C0",
+      "width": 1.0
+    },
+    {
+      "t": "text",
+      "x": 102.0,
+      "y": 223.0,
+      "text": "A",
+      "size": 11.0,
+      "fill": "#5F5E5A",
+      "anchor": "middle",
+      "rotate": 0.0
+    },
+    {
+      "t": "text",
+      "x": 218.0,
+      "y": 223.0,
+      "text": "B",
+      "size": 11.0,
+      "fill": "#5F5E5A",
+      "anchor": "middle",
+      "rotate": 0.0
+    },
+    {
+      "t": "text",
+      "x": 334.0,
+      "y": 223.0,
+      "text": "C",
+      "size": 11.0,
+      "fill": "#5F5E5A",
+      "anchor": "middle",
+      "rotate": 0.0
+    },
+    {
+      "t": "rect",
+      "x": 8.0,
+      "y": 12.0,
+      "w": 10.0,
+      "h": 10.0,
+      "fill": "#4A5BE8",
+      "opacity": 1.0,
+      "rx": 2.0
+    },
+    {
+      "t": "text",
+      "x": 28.0,
+      "y": 17.0,
+      "text": "Sales",
+      "size": 12.0,
+      "fill": "#5F5E5A",
+      "anchor": "start",
+      "rotate": 0.0
+    },
+    {
+      "t": "path",
+      "points": [
+        [
+          73.0,
+          17.0
+        ],
+        [
+          89.0,
+          17.0
+        ]
+      ],
+      "stroke": "#E07A1F",
+      "width": 2.5
+    },
+    {
+      "t": "circle",
+      "cx": 81.0,
+      "cy": 17.0,
+      "r": 3.5,
+      "fill": "#E07A1F",
+      "opacity": 1.0,
+      "stroke": "#FFFFFF",
+      "sw": 1.5
+    },
+    {
+      "t": "text",
+      "x": 93.0,
+      "y": 17.0,
+      "text": "Margin",
       "size": 12.0,
       "fill": "#5F5E5A",
       "anchor": "start",
@@ -11131,7 +11603,7 @@
       "cx": 85.33,
       "cy": 64.65,
       "r": 4.0,
-      "fill": "#1F6F8B",
+      "fill": "#E07A1F",
       "opacity": 1.0
     },
     {
@@ -11139,7 +11611,7 @@
       "cx": 168.0,
       "cy": 122.55,
       "r": 4.0,
-      "fill": "#E07A1F",
+      "fill": "#1F6F8B",
       "opacity": 1.0
     },
     {
@@ -24737,6 +25209,29 @@
         ]
       ],
       "fill": "#4A5BE8",
+      "opacity": 0.14
+    },
+    {
+      "t": "poly",
+      "points": [
+        [
+          198.0,
+          214.0
+        ],
+        [
+          300.67,
+          202.47
+        ],
+        [
+          300.67,
+          214.0
+        ],
+        [
+          198.0,
+          214.0
+        ]
+      ],
+      "fill": "#4A5BE8",
       "opacity": 0.35
     },
     {
@@ -24753,6 +25248,37 @@
         [
           300.67,
           179.4
+        ],
+        [
+          300.67,
+          202.47
+        ],
+        [
+          198.0,
+          190.93
+        ],
+        [
+          95.33,
+          110.2
+        ]
+      ],
+      "fill": "#8A9099",
+      "opacity": 0.14
+    },
+    {
+      "t": "poly",
+      "points": [
+        [
+          95.33,
+          110.2
+        ],
+        [
+          198.0,
+          144.8
+        ],
+        [
+          300.67,
+          202.47
         ],
         [
           300.67,
@@ -24799,7 +25325,7 @@
         ]
       ],
       "fill": "#4C525B",
-      "opacity": 0.35
+      "opacity": 0.14
     },
     {
       "t": "path",
@@ -26205,10 +26731,10 @@
     "error": "marks[0].stack: true, false or \"percent\" (a 100 % stack)"
   },
   "bad_sort_stack": {
-    "error": "spec.x.sort.field: `stack` sorts by the stacked bars' total, and no mark has `stack`"
+    "error": "spec.x.sort.field: `stack` sorts by the total of the stack, and no mark has `stack`"
   },
   "bad_sort_field": {
-    "error": "spec.x.sort.field: `category`, `value`, `value.N` (N from 0 to 15) or `stack` (the stacked bars' total)"
+    "error": "spec.x.sort.field: `category`, `value`, `value.N` (N from 0 to 15) or `stack` (the total of the stack)"
   },
   "bad_text_size": {
     "error": "spec.text.labels.size: a number from 6 to 60 is needed"

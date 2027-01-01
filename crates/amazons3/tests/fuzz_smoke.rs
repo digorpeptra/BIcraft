@@ -1,6 +1,6 @@
 //! Fuzz smoke test: mutated Amazon S3 answers (the XML of ListBuckets and ListObjectsV2, error
 //! bodies) must give `Err` or items, never a panic, a hang or an unbounded allocation. Mirrors the
-//! `amazons3_answers` cargo-fuzz target (docs/dev/fuzzing.md).
+//! `amazons3_answers` cargo-fuzz target (docs/dev/checks.md, "The smoke tests").
 
 /// The readers over one input (shared logic with the fuzz target), at most 10 000 items.
 fn exercise(data: &[u8]) {

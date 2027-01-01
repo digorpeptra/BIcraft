@@ -325,3 +325,55 @@ fn any_text_and_any_cursor_answer_without_a_panic() {
     assert_eq!(char_of_byte("aé", 2), 2);
     assert_eq!(byte_of_char("ab", 9), 2);
 }
+
+/// Every byte is in one piece, in order, whatever the text; and each kind of word has its class (G67).
+#[test]
+fn the_pieces_of_a_text_cover_it_and_say_what_it_is() {
+    let text = "let\n  Source = Csv.Document(\"a.csv\", 1), // note\n  #\"Kept rows\" = Table.SelectRows(Source, each [Unit \
+                price] > 2 and true),\n  r = [a = 1]\nin #\"Kept rows\"";
+    let all = pieces(text);
+    let of = |w: &str| {
+        all.iter()
+            .find(|(r, _)| &text[r.clone()] == w)
+            .unwrap_or_else(|| panic!("no piece {w}"))
+            .1
+    };
+    assert_eq!(of("let"), Class::Keyword);
+    assert_eq!(of("each"), Class::Keyword);
+    assert_eq!(of("Source"), Class::Name);
+    assert_eq!(of("#\"Kept rows\""), Class::Name);
+    assert_eq!(of("Csv.Document"), Class::Function);
+    assert_eq!(of("\"a.csv\""), Class::Text);
+    assert_eq!(of("// note"), Class::Comment);
+    assert_eq!(of("[Unit price]"), Class::Field);
+    assert_eq!(of("2"), Class::Number);
+    let shown = same_name(text, text.rfind("Kept").unwrap());
+    assert_eq!(shown.len(), 2);
+    assert_eq!(same_name(text, text.rfind("Source").unwrap()).len(), 2);
+    assert!(same_name(text, text.find("Csv").unwrap() + 1).is_empty());
+    for bad in [
+        "",
+        "#",
+        "[",
+        "[a",
+        "#\"",
+        "\"",
+        "/*",
+        "é[ö]",
+        "let a = ",
+        "[]]",
+        "[#\"x\"]",
+        "😀 [😀]",
+    ] {
+        for t in [bad.to_string(), format!("{text}{bad}"), format!("{bad}{text}")] {
+            let mut at = 0;
+            for (r, _) in pieces(&t) {
+                assert_eq!(r.start, at, "{t}");
+                assert!(t.get(r.clone()).is_some());
+                at = r.end;
+            }
+            assert_eq!(at, t.len(), "{t}");
+            let _ = same_name(&t, at);
+        }
+    }
+}

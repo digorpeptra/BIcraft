@@ -2,7 +2,7 @@
 //! and the MCP calls of the README, `docs/` and `skills/` are run on synthetic files in a temporary
 //! folder, and the commands, options and parameters named in the text, in `bicraft-cli help` and in
 //! each command's own documentation are checked against what the program accepts, and the buttons
-//! named in the user guide against the interface (docs/dev/ci.md, "The documented commands").
+//! named in the user guide against the interface (docs/dev/checks.md, "The documented commands").
 //!
 //! Role: validate command (cli, mcp)
 
@@ -11,6 +11,7 @@ mod fixture;
 mod guide;
 mod mcp;
 mod run;
+mod server;
 mod shell;
 #[cfg(test)]
 mod tests;
@@ -169,6 +170,8 @@ struct Check<'a> {
     list: bool,
     ran: usize,
     checked: usize,
+    /// The server that the document's last `bicraft-cli serve` line started.
+    served: Option<server::Served>,
     /// Examples not run, by what they need.
     left: BTreeMap<String, usize>,
 }
@@ -204,6 +207,7 @@ impl<'a> Check<'a> {
             list,
             ran: 0,
             checked: 0,
+            served: None,
             left: BTreeMap::new(),
         })
     }
@@ -274,7 +278,7 @@ impl<'a> Check<'a> {
         let dir = self.scratch.join("doc");
         let runs = items
             .iter()
-            .any(|i| matches!(i.what, What::Cli { .. } | What::Steps(_)));
+            .any(|i| matches!(i.what, What::Cli { .. } | What::Curl { .. } | What::Steps(_)));
         if runs {
             copy(&self.scratch.join("files"), &dir)?;
             if doc.starts_with(guide::PAGES) {
@@ -284,6 +288,7 @@ impl<'a> Check<'a> {
         for i in &items {
             let done = match &i.what {
                 What::Cli { text, output } => self.cli(&dir, i, text, output.as_deref()),
+                What::Curl { text, answer } => self.curl(&dir, text, answer.as_deref()),
                 What::Steps(v) => self.steps(&dir, i, v),
                 What::CliMention(t) => self.mention(t),
                 What::Call { id, params } => self.call(id, params),
@@ -292,12 +297,13 @@ impl<'a> Check<'a> {
                 self.problems.push(format!("{doc}:{}: {e}", i.line));
             }
             if self.list
-                && let What::Cli { text, .. } = &i.what
+                && let What::Cli { text, .. } | What::Curl { text, .. } = &i.what
             {
                 let what = done.unwrap_or("FAILED");
                 println!("{doc}:{}: {what}: {}", i.line, text.replace('\n', " "));
             }
         }
+        self.served = None;
         if runs {
             std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
@@ -388,8 +394,20 @@ impl<'a> Check<'a> {
         let line = shell::parse(text)?;
         let cmd = self.line(&line.words)?;
         if let Some(n) = &item.needs {
-            *self.left.entry(format!("needs {n}")).or_default() += 1;
-            return Ok("not run");
+            let mut lacks = n.as_str();
+            if n == "server" && cmd == ["serve"] {
+                // the one before it goes first
+                self.served = None;
+                match server::arguments(&line.words) {
+                    Ok(args) => {
+                        self.served = Some(server::start(&self.run, dir, &args)?);
+                        self.ran += 1;
+                        return Ok("started");
+                    }
+                    Err(why) => lacks = why,
+                }
+            }
+            return Ok(self.leave(lacks));
         }
         if synopsis(&line.words) {
             self.checked += 1;
@@ -435,6 +453,28 @@ impl<'a> Check<'a> {
             }
         }
         Ok(if serves { "started" } else { "run" })
+    }
+
+    fn leave(&mut self, needs: &str) -> &'static str {
+        *self.left.entry(format!("needs {needs}")).or_default() += 1;
+        "not run"
+    }
+
+    /// Sends the line to the server started before it in the document.
+    fn curl(&mut self, dir: &Path, text: &str, answer: Option<&str>) -> Result<&'static str, String> {
+        let Some(served) = self.served.as_ref().filter(|_| server::is_here(text)) else {
+            return Ok(self.leave("a server on the network"));
+        };
+        let said = served.ask(dir, text).map_err(|e| format!("{text}\n    {e}"))?;
+        self.ran += 1;
+        let gone = answer.map_or_else(Vec::new, |a| missing(a, &said));
+        match gone.is_empty() {
+            true => Ok("run"),
+            false => Err(format!(
+                "the answer shown has {} and `{text}` does not give it: {said}",
+                gone.join(", ")
+            )),
+        }
     }
 
     /// Runs the steps as one batch on the shop's project, opened again for each block.
