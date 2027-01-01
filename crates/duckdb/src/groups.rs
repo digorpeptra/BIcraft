@@ -1,7 +1,7 @@
 //! A table read by row groups, each decoded by itself into typed columns, so that several threads
 //! may read one table: whole numbers, doubles, dates and decimals as one machine number per row, a
 //! text column as its distinct strings and one code per row, any other as its values
-//! (docs/formats/duckdb.md, *Table data*). The rows a `.wal` added come after the file's.
+//! (docs/formats/duckdb.md, *Serialization*). The rows a `.wal` added come after the file's.
 //!
 //! Role: parse duckdb table column
 
@@ -126,6 +126,38 @@ impl Column {
             data: ColumnValues::Values(values),
             valid: Vec::new(),
         }
+    }
+
+    /// The value of each row.
+    pub fn into_values(self) -> Vec<Value> {
+        let valid = self.valid;
+        let values: Vec<Value> = match self.data {
+            ColumnValues::Int(v) => v.into_iter().map(Value::Int).collect(),
+            ColumnValues::Double(v) => v.into_iter().map(Value::Double).collect(),
+            ColumnValues::Date(v) => v.into_iter().map(Value::Date).collect(),
+            ColumnValues::Decimal { values, scale } => {
+                let of = |v: i64| Value::Decimal {
+                    value: i128::from(v),
+                    scale,
+                };
+                values.into_iter().map(of).collect()
+            }
+            ColumnValues::Text { entries, codes } => {
+                let of = |code: Option<u32>| entries.get(code? as usize).cloned();
+                let text = |code| of(code).map_or(Value::Null, Value::Text);
+                codes.into_iter().map(text).collect()
+            }
+            ColumnValues::Values(v) => v,
+        };
+        let mut holds = valid.into_iter().chain(std::iter::repeat(true));
+        let held = |v| {
+            if holds.next() == Some(false) {
+                Value::Null
+            } else {
+                v
+            }
+        };
+        values.into_iter().map(held).collect()
     }
 
     pub fn len(&self) -> usize {

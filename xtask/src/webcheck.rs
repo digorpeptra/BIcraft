@@ -1,4 +1,4 @@
-//! `cargo xtask webcheck record|check`: regression checks of the web viewer (docs/webcheck.md,
+//! `cargo xtask webcheck record|check`: regression checks of the web viewer (docs/dev/checks.md, "Web viewer checks",
 //! ROADMAP M11.27) with Craft Anything, a local development aid (never a dependency).
 //!
 //! The command builds `bicraft` (debug), copies a synthetic fixture of ours (the layout-oracle
@@ -445,7 +445,7 @@ fn run_with(o: &Opts, tool: Option<PathBuf>) -> Result<(), String> {
 /// The note printed when the tool is missing.
 pub fn skip_note() -> String {
     "note: craft-anything-cli was not found (set BICRAFT_CRAFT_ANYTHING or put it on PATH); \
-     skipping the web viewer checks (docs/webcheck.md)"
+     skipping the web viewer checks (docs/dev/checks.md)"
         .into()
 }
 

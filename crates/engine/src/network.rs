@@ -1,4 +1,4 @@
-//! The proxy the network needs, as the user chose it (docs/proxy.md; G636): `source.proxy`, and the choice
+//! The proxy the network needs, as the user chose it (docs/dev/proxy.md; G636): `source.proxy`, and the choice
 //! read again when the app or the command line starts ([`follow_saved`]). A server's is its operator's
 //! (`bicraft-cli serve --proxy`).
 //!

@@ -12,6 +12,7 @@ keywords = ["parquet", "power-query", "columnar"]
 categories = ["parser-implementations"]
 
 [dependencies]
+bicraft-env.workspace = true
 thiserror.workspace = true
 # GZIP pages (already in the dependency tree through `zip`)
 flate2.workspace = true

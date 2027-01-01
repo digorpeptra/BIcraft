@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::app::{Popup, clip};
 use crate::i18n::Lang;
-use crate::widgets::Why;
+use crate::widgets::{self, Why};
 
 /// What the reader did in the list this frame.
 #[derive(Default)]
@@ -74,6 +74,15 @@ fn item(ui: &mut egui::Ui, rtl: bool, single: bool, on: bool, text: String) -> (
     .inner
 }
 
+/// The most a phone's sheet gives its rows: the page stays in sight above it, and its title and search are
+/// never cut, whatever the keyboard on screen leaves.
+fn sheet_height(ui: &egui::Ui) -> f32 {
+    let h = ui.ctx().content_rect().height();
+    (h * 0.5)
+        .min(h - 3.0 * crate::phone::THUMB)
+        .max(crate::phone::THUMB)
+}
+
 /// One row of the list: an item of the popup's spec, or a value not read yet.
 enum Row<'a> {
     Item(&'a Value),
@@ -92,10 +101,17 @@ pub fn list(
 ) -> Done {
     let mut done = Done::default();
     let single = p.spec.get("single").and_then(Value::as_bool).unwrap_or(false);
+    // in the sheet of a phone each row is as wide as it, and as high as a thumb
+    let sheet = widgets::thumb(ui);
     let edit = crate::text_box::TextEdit::singleline(&mut p.search)
         .char_limit(200)
         .hint_text(l.t("Search", "Rechercher"))
-        .desired_width(240.0);
+        .desired_width(if sheet { ui.available_width() } else { 240.0 });
+    let edit = if sheet {
+        edit.min_size(egui::Vec2::splat(crate::phone::THUMB))
+    } else {
+        edit
+    };
     let r = ui.add(edit);
     let name = l.t("Search the values", "Rechercher les valeurs");
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, name));
@@ -166,6 +182,10 @@ pub fn list(
         .filter(|s| s.is_object() && query.is_empty())
         .cloned();
     let lead = usize::from(select_all.is_some());
+    if sheet {
+        // a tap between two rows is on one of them
+        ui.spacing_mut().item_spacing.y = 0.0;
+    }
     let height = ui.spacing().interact_size.y;
     egui::ScrollArea::vertical()
         .id_salt((
@@ -173,11 +193,17 @@ pub fn list(
             p.spec.get("visual").map(Value::to_string),
             &query,
         ))
-        .max_height(320.0)
+        .max_height(if sheet { sheet_height(ui) } else { 320.0 })
+        .auto_shrink([!sheet, true])
         .show_rows(ui, height, count.saturating_add(lead), |ui, range| {
             if reads.further && local.is_none() {
                 done.scrolled = Some(range.start.saturating_sub(lead));
             }
+            let group = if sheet {
+                group.layout(egui::Layout::top_down_justified(egui::Align::Min))
+            } else {
+                group
+            };
             ui.scope_builder(group, |ui| {
                 for i in range {
                     if i < lead {
@@ -213,5 +239,11 @@ pub fn list(
                 }
             });
         });
+    if p.spec.get("cut").and_then(Value::as_bool) == Some(true) {
+        ui.label(l.t(
+            "Only the first values are listed.",
+            "Seules les premières valeurs sont listées.",
+        ));
+    }
     done
 }

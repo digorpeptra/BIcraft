@@ -1,5 +1,6 @@
 //! What each ribbon tab shows, in order: its groups, and in each group the big buttons, the
-//! columns of small ones and the menu buttons (docs/design.md §5). The order follows Power BI
+//! columns of small ones and the menu buttons (docs/dev/interface.md, "The window's layout"). The order follows
+//! Power BI
 //! Desktop's organisation; the engine's registry ([`crate::registry`]) gives every command its
 //! text, icon and first place, and this table may show a command on a second tab, or in the menu
 //! of a neighbour. [`crate::ribbon::show`] draws it, the key tips take their letters from it.
@@ -58,8 +59,12 @@ pub enum Own {
     ShowAsTable,
     Drill,
     DataGroups,
+    /// Record macro, Stop recording while one is recorded.
+    RecordMacro,
     MeasureName,
     MeasureFormat,
+    /// The Layout mode of a visual of ours.
+    Zones,
 }
 
 /// When a group shows.
@@ -280,6 +285,14 @@ const DESIGN: &[Group] = &[
             Item::Big("theme.set"),
             Item::Small(&["theme.import", "theme.export", "theme.remove"]),
             Item::Big("theme.customize"),
+            Item::Small(&["theme.from_visual"]),
+        ],
+    ),
+    g(
+        "Identity",
+        &[
+            Item::Big("identity.apply"),
+            Item::Small(&["identity.save", "identity.import", "identity.export"]),
         ],
     ),
     g("Customize page", &[Item::Big("page.format")]),
@@ -325,7 +338,7 @@ const VIEW: &[Group] = &[
     g("Page options", &[Item::Own(Own::PageOptions, &[])]).folds(Icon::Page),
     g("Show panes", &[Item::Own(Own::ShowPanes, &[])]).folds(Icon::Layers),
     g("Display", &[Item::Own(Own::Contrast, &[])]),
-    g("Reading", &[Item::Own(Own::Reading, &[])]),
+    g("Reading", &[Item::Own(Own::Reading, &[])]).folds(Icon::Eye),
     g(
         "Language",
         &[Item::Menu(&MenuButton {
@@ -343,9 +356,17 @@ const VIEW: &[Group] = &[
             en: "Preview",
             fr: "Aperçu",
             icon: Icon::Calendar,
-            ids: &["view.set_as_of", "view.set_direct_query"],
+            ids: &["view.set_as_of", "view.set_direct_query", "report.live_refresh"],
         })],
     ),
+    g(
+        "Macros",
+        &[
+            Item::Own(Own::RecordMacro, &["macro.record", "macro.stop"]),
+            Item::Big("macro.list"),
+        ],
+    )
+    .folds(Icon::Play),
 ];
 
 const OPTIMIZE: &[Group] = &[
@@ -383,6 +404,14 @@ const FORMAT: &[Group] = &[
             Item::Small(&["page.arrange", "visual.place"]),
         ],
     ),
+    g(
+        "Zones",
+        &[
+            Item::Own(Own::Zones, &[]),
+            Item::Small(&["zones.same", "zones.align"]),
+        ],
+    ),
+    g("Style", &[Item::Big("visual.icons")]),
 ];
 
 const VISUAL: &[Group] = &[

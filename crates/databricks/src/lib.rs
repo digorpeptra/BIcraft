@@ -18,7 +18,7 @@
 //! (`docs/formats/databricks-results.md`).
 //! Authentication is a personal access token (or any bearer token) the caller supplies through a
 //! [`TokenProvider`], read once, at the first request; it is never logged, displayed or written.
-//! See `docs/formats/data-sources.md`, *Databricks connector*.
+//! See `docs/formats/data-sources.md`, *Databricks*.
 
 #![deny(
     clippy::unwrap_used,
@@ -80,6 +80,10 @@ pub type TokenProvider = Arc<dyn Fn() -> Result<Token, String> + Send + Sync>;
 /// request before the [`TokenProvider`]: `None` for a host without one.
 pub type HostTokens = bicraft_data::remote_sql::HostTokens<Token>;
 
+/// Whether the results of a workspace host may come as files of its cloud storage
+/// ([`Settings::external_links`]), where that was chosen for it: `None` for a host without a choice.
+pub type HostLinks = Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>;
+
 /// The token, fetched once from its provider and shared by every client of a connector.
 pub(crate) type TokenCell = bicraft_data::remote_sql::TokenCell<Token>;
 
@@ -134,6 +138,7 @@ type ColumnCache = Arc<Mutex<HashMap<(String, Vec<String>), Vec<RemoteColumn>>>>
 pub struct DatabricksConnector {
     token: TokenCell,
     settings: Settings,
+    links: Option<HostLinks>,
     endpoint: Option<TestEndpoint>,
     log: Arc<Mutex<Vec<Executed>>>,
     clients: Mutex<HashMap<(String, String), Arc<api::Client>>>,
@@ -145,6 +150,7 @@ impl DatabricksConnector {
         Self {
             token: TokenCell::new(token),
             settings,
+            links: None,
             endpoint: None,
             log: Arc::new(Mutex::new(Vec::new())),
             clients: Mutex::new(HashMap::new()),
@@ -155,6 +161,12 @@ impl DatabricksConnector {
     /// Asks `tokens` for a workspace host's token at each request, before the provider.
     pub fn with_host_tokens(mut self, tokens: HostTokens) -> Self {
         self.token.set_hosts(tokens);
+        self
+    }
+
+    /// Asks `links` for each workspace host's choice, before [`Settings::external_links`].
+    pub fn with_host_links(mut self, links: HostLinks) -> Self {
+        self.links = Some(links);
         self
     }
 
@@ -183,13 +195,17 @@ impl DatabricksConnector {
             return Arc::clone(c);
         }
         let (base, loopback) = remote_sql::base_url(self.endpoint.as_ref(), host);
+        let mut settings = self.settings.clone();
+        if let Some(chosen) = self.links.as_ref().and_then(|f| f(host)) {
+            settings.external_links = chosen;
+        }
         let c = Arc::new(api::Client::new(
             host.to_string(),
             base,
             warehouse.to_string(),
             loopback,
             self.token.clone(),
-            self.settings.clone(),
+            settings,
             Arc::clone(&self.log),
         ));
         clients.insert(key, Arc::clone(&c));
@@ -471,6 +487,26 @@ impl Source for DbxSource {
 
     fn folds_group(&self) -> bool {
         true
+    }
+
+    fn folds_having(&self) -> bool {
+        true
+    }
+
+    fn folds_not(&self) -> bool {
+        self.folds_group()
+    }
+
+    fn folds_fractions(&self) -> bool {
+        self.folds_join()
+    }
+
+    fn named_within(&mut self, path: &[String]) -> Result<Option<String>, ConnectError> {
+        Ok(Some(sql::path(path)))
+    }
+
+    fn folds_any_case(&self) -> bool {
+        self.folds_upper_key()
     }
 
     fn folds_products(&self) -> bool {

@@ -137,7 +137,10 @@ impl Default for Settings {
 }
 
 /// Column lists by (host, table path), shared by the tables of one refresh.
-type ColumnCache = Arc<Mutex<HashMap<(String, Vec<String>), Vec<RemoteColumn>>>>;
+type ColumnCache = Arc<Mutex<HashMap<(String, Vec<String>), Described>>>;
+
+/// The columns of a table, and those of them that are decimals of whole numbers alone.
+type Described = (Vec<RemoteColumn>, Vec<String>);
 
 /// Clients by (host, warehouse, role).
 type Clients = Mutex<HashMap<(String, String, Option<String>), Arc<api::Client>>>;
@@ -298,6 +301,22 @@ struct SfSource {
     native: Option<sql::Statement>,
 }
 
+impl SfSource {
+    /// The columns of the table at `path`, asked for once.
+    fn described(&mut self, path: &[String]) -> Result<Described, ConnectError> {
+        let key = (self.client.host.clone(), path.to_vec());
+        if let Some(c) = self.columns.lock().ok().and_then(|m| m.get(&key).cloned()) {
+            return Ok(c);
+        }
+        let a = self.client.run(&sql::columns(path), 0)?;
+        let told = (a.columns, a.wholes);
+        if let Ok(mut m) = self.columns.lock() {
+            m.insert(key, told.clone());
+        }
+        Ok(told)
+    }
+}
+
 fn entry(name: String, kind: &str, leaf: bool) -> NavEntry {
     NavEntry {
         name,
@@ -393,15 +412,11 @@ impl Source for SfSource {
     }
 
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
-        let key = (self.client.host.clone(), path.to_vec());
-        if let Some(c) = self.columns.lock().ok().and_then(|m| m.get(&key).cloned()) {
-            return Ok(c);
-        }
-        let a = self.client.run(&sql::columns(path), 0)?;
-        if let Ok(mut m) = self.columns.lock() {
-            m.insert(key, a.columns.clone());
-        }
-        Ok(a.columns)
+        self.described(path).map(|(columns, _)| columns)
+    }
+
+    fn whole_decimals(&mut self, path: &[String]) -> Result<Vec<String>, ConnectError> {
+        self.described(path).map(|(_, wholes)| wholes)
     }
 
     fn fetch(&mut self, q: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
@@ -427,6 +442,14 @@ impl Source for SfSource {
 
     fn folds_group(&self) -> bool {
         true
+    }
+
+    fn folds_having(&self) -> bool {
+        true
+    }
+
+    fn folds_not(&self) -> bool {
+        self.folds_group()
     }
 
     fn folds_products(&self) -> bool {

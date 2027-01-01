@@ -10,7 +10,8 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use super::ast::{
-    AggMods, BinOp, Expr, FrameBound, IntervalUnit, Item, OrderItem, Query, Select, SetOp, TableRef, Window,
+    AggMods, BinOp, Expr, Frame, FrameBound, FrameExclude, FrameUnit, IntervalUnit, Item, Join, OrderItem,
+    Query, Select, SetOp, TableRef, Window,
 };
 use super::collate::{Coll, explicit};
 use super::funcs::Calendar;
@@ -49,6 +50,8 @@ pub(crate) struct ColMeta {
     pub fam: Fam,
     /// A DuckDB integer column's declared type, which holds even where the column is NULL.
     pub int: Option<IntTy>,
+    /// The digits after the point of a DuckDB `DECIMAL` column, where they are known.
+    pub dec: Option<u8>,
     /// A DuckDB expression without `AS` whose name BIcraft does not reproduce: the construct
     /// that keeps it from it (`Odbc.Query` refuses it; a view names it).
     pub unnamed: Option<Rc<str>>,
@@ -57,6 +60,8 @@ pub(crate) struct ColMeta {
     pub coll: Option<Coll>,
     /// The right side's copy of a `USING` column: named only with its table, and left out of `*`.
     pub merged: bool,
+    /// It holds the values of the other table of a join too, for the rows its own table has none for.
+    pub filled: bool,
 }
 
 /// Rows and their columns.
@@ -378,6 +383,8 @@ enum B {
     In(Box<B>, Vec<(B, Coerce)>, bool),
     Between(Box<B>, Box<B>, Box<B>, Coerce, Coerce, bool),
     Like(Box<B>, Box<B>, Fold, bool),
+    /// A DuckDB `DECIMAL` at the scale all its values have (a CASE's, a COALESCE's).
+    Scaled(Box<B>, u8),
     Case(Option<Box<B>>, Vec<(B, B, Coerce)>, Option<Box<B>>, Fam),
     Cast(Box<B>, String, Vec<u32>),
     /// A text as its collation compares it (sorting and grouping).
@@ -454,7 +461,7 @@ struct WinSpec {
     args: Vec<B>,
     partition: Vec<B>,
     order: Vec<(B, bool, Option<bool>)>,
-    frame: (bool, FrameBound, FrameBound),
+    frame: Frame,
     fam: Fam,
     /// The rows an aggregate's `FILTER` keeps.
     filter: Option<B>,
@@ -556,6 +563,8 @@ struct Bound {
     aff: char,
     /// A DuckDB integer column's declared type.
     int: Option<IntTy>,
+    /// The digits after the point of a DuckDB `DECIMAL`, where they are known.
+    dec: Option<u8>,
     /// The collation it gives a comparison, and whether by a `COLLATE` of the statement, which
     /// comes before a column's own.
     coll: Option<(Coll, bool)>,
@@ -569,6 +578,7 @@ impl Bound {
             fam: c.fam,
             aff: c.aff,
             int: c.int,
+            dec: c.dec,
             coll: Some((c.coll.unwrap_or(Coll::Binary), false)),
         }
     }
@@ -628,11 +638,21 @@ fn find_col<'c, C: AsRef<[ColMeta]> + 'c>(
                 if found.is_some() {
                     return fail(format!("The column name `{name}` is ambiguous."));
                 }
+                if c.filled && qualifier.is_some() {
+                    return completed(q, name);
+                }
                 found = Some((off + i, c));
             }
         }
     }
     Ok(found)
+}
+
+/// A column of the table `of` that a join holds the other table's values in too, asked for as its own.
+fn completed<T>(of: &str, name: &str) -> Res<T> {
+    refuse(format!(
+        "`{of}.{name}`, a column that a RIGHT or FULL JOIN with USING completes (name it without its table)"
+    ))
 }
 
 fn no_column<T>(qualifier: Option<&str>, name: &str) -> Res<T> {
@@ -850,7 +870,7 @@ impl Cx<'_> {
     fn query_body(&self, q: &Query, view: Option<&str>, depth: usize, probe: bool) -> Res<Rel> {
         let single = q.parts.len() == 1;
         // SQLite's set operators run from left to right; DuckDB's INTERSECT goes before the others
-        let mut done: Option<(Rel, SetOp, bool)> = None;
+        let mut done: Option<(Rel, SetOp, bool, bool)> = None;
         let mut term: Option<(Rel, SetOp, bool)> = None;
         let mut out: Option<Rel> = None;
         for (i, part) in q.parts.iter().enumerate() {
@@ -864,11 +884,17 @@ impl Cx<'_> {
                     term = Some((rel, *op, *all));
                 }
                 next => {
-                    if let Some((left, op, all)) = done.take() {
+                    if let Some((mut left, op, all, named)) = done.take() {
+                        if named {
+                            by_name(&mut left, &mut rel)?;
+                        }
                         rel = self.set_op(left, op, all, rel)?;
                     }
                     match next {
-                        Some((op, all)) => done = Some((rel, *op, *all)),
+                        Some((op, all)) => {
+                            let named = q.by_name.get(i).copied().unwrap_or(false);
+                            done = Some((rel, *op, *all, named));
+                        }
                         None => out = Some(rel),
                     }
                 }
@@ -1004,6 +1030,7 @@ impl Cx<'_> {
                         }
                     }
                 }
+                x.dec = one_scale(fam, [(x.fam, x.dec), (y.fam, y.dec)].into_iter());
                 x.fam = fam;
                 x.int = x.int.zip(y.int).map(|(s, t)| IntTy::combine(s, t));
             }
@@ -1249,46 +1276,65 @@ impl Cx<'_> {
             for j in &from.joins {
                 let right = self.source(&j.table, view, depth, probe)?;
                 let mut right = Source::new(&j.table, right);
-                if !j.using.is_empty() {
-                    let on = self.using(&j.using, &rels, &mut right, view, depth)?;
+                let common = self.common_names(j, &rels, &right)?;
+                if !common.is_empty() {
+                    let (on, pairs) = self.using(&common, &mut rels, &mut right, (view, depth), j.right)?;
                     rels.push(right);
-                    ons.push((j.left, on));
+                    ons.push((j, on, pairs));
                     continue;
                 }
                 rels.push(right);
                 let sc = scope_of(&rels, view, depth);
                 let on = self.bind(&j.on, &sc, &mut Vec::new(), &Mode::Row("ON"))?;
                 self.condition_fam(on.fam, "ON")?;
-                ons.push((j.left, on.b));
+                ons.push((j, on.b, Vec::new()));
             }
         }
         let mut rows: Vec<Vec<Val>> = if probe { Vec::new() } else { vec![Vec::new()] };
         if !probe && let Some(first) = rels.first() {
             rows = first.rel.rows.clone();
-            for ((left, on), right) in ons.iter().zip(rels.iter().skip(1)) {
+            let mut before = first.cols.len();
+            for ((j, on, pairs), right) in ons.iter().zip(rels.iter().skip(1)) {
                 let width = right.cols.len();
                 let mut out = Vec::new();
+                let mut met = vec![false; if j.right { right.rel.rows.len() } else { 0 }];
                 for l in &rows {
                     let mut matched = false;
-                    for r in &right.rel.rows {
+                    for (i, r) in right.rel.rows.iter().enumerate() {
                         self.tick(1)?;
                         let mut row = Vec::with_capacity(l.len() + width);
                         row.extend(l.iter().cloned());
                         row.extend(r.iter().cloned());
                         if self.truth(&self.eval(on, &row, None)?)? == Some(true) {
                             matched = true;
+                            if let Some(m) = met.get_mut(i) {
+                                *m = true;
+                            }
                             out.push(row);
                             self.check_rows(out.len())?;
                         }
                     }
-                    if *left && !matched {
+                    if j.left && !matched {
                         let mut row = l.clone();
                         row.resize(l.len() + width, Val::Null);
                         out.push(row);
                         self.check_rows(out.len())?;
                     }
                 }
+                // the rows on the right that none on the left goes with, their columns of USING with those
+                for (r, _) in right.rel.rows.iter().zip(&met).filter(|(_, met)| !**met) {
+                    let mut row = vec![Val::Null; before];
+                    row.extend(r.iter().cloned());
+                    for (l, i) in pairs {
+                        if let (Some(to), Some(v)) = (row.get_mut(*l), r.get(*i)) {
+                            *to = v.clone();
+                        }
+                    }
+                    out.push(row);
+                    self.check_rows(out.len())?;
+                }
                 rows = out;
+                before += width;
             }
         }
         let sc = scope_of(&rels, view, depth);
@@ -1308,10 +1354,16 @@ impl Cx<'_> {
         let mut items: Vec<(Option<&Expr>, ColMeta, Option<usize>)> = Vec::new();
         for it in &s.items {
             match it {
-                Item::Star { table: q, exclude } => {
+                Item::Star {
+                    table: q,
+                    exclude,
+                    replace,
+                    rename,
+                } => {
                     let mut any = false;
                     let before = items.len();
                     let mut absent: Vec<&String> = exclude.iter().collect();
+                    let mut replaced: Vec<&String> = Vec::new();
                     for (name, cols, off) in &sc.rels {
                         if q.as_deref().is_some_and(|q| !q.eq_ignore_ascii_case(name)) {
                             continue;
@@ -1321,17 +1373,41 @@ impl Cx<'_> {
                             if c.merged && q.is_none() {
                                 continue;
                             }
+                            if c.filled && q.is_some() {
+                                return completed(name, &c.name);
+                            }
                             if exclude.iter().any(|x| x.eq_ignore_ascii_case(&c.name)) {
                                 absent.retain(|x| !x.eq_ignore_ascii_case(&c.name));
                                 continue;
                             }
                             let mut c = c.clone();
                             c.merged = false;
+                            c.filled = false;
+                            if let Some((e, name)) =
+                                replace.iter().find(|(_, x)| x.eq_ignore_ascii_case(&c.name))
+                            {
+                                if replaced.contains(&name) {
+                                    // (DuckDB leaves the second one out)
+                                    return refuse(format!("REPLACE of `{name}`, which two tables have"));
+                                }
+                                replaced.push(name);
+                                items.push((Some(e), made_column(Rc::from(name.as_str()), None), None));
+                                continue;
+                            }
+                            if let Some((_, to)) =
+                                rename.iter().find(|(x, _)| x.eq_ignore_ascii_case(&c.name))
+                            {
+                                c.name = Rc::from(to.as_str());
+                            }
                             items.push((None, c, Some(off + i)));
                         }
                     }
                     if let Some(x) = absent.first().filter(|_| any) {
                         return fail(format!("There is no column `{x}` to EXCLUDE."));
+                    }
+                    let lacks = replace.iter().find(|(_, x)| !replaced.contains(&x));
+                    if let Some((_, x)) = lacks.filter(|_| any) {
+                        return fail(format!("There is no column `{x}` to REPLACE."));
                     }
                     if any && !exclude.is_empty() && items.len() == before {
                         return fail("EXCLUDE leaves no column of the *.".into());
@@ -1362,30 +1438,17 @@ impl Cx<'_> {
                         },
                         (None, _) => Rc::from(text.as_str()),
                     };
-                    items.push((
-                        Some(expr),
-                        ColMeta {
-                            name,
-                            ty: MType::any(),
-                            typed: false,
-                            aff: ' ',
-                            fam: Fam::Any,
-                            int: None,
-                            unnamed,
-                            coll: None,
-                            merged: false,
-                        },
-                        None,
-                    ));
+                    items.push((Some(expr), made_column(name, unnamed), None));
                 }
             }
         }
         let aggregate = !s.group.is_empty()
             || s.group_all
             || s.having.is_some()
-            || s.items
-                .iter()
-                .any(|i| matches!(i, Item::Expr { expr, .. } if has_aggregate(expr)))
+            || s.items.iter().any(|i| match i {
+                Item::Expr { expr, .. } => has_aggregate(expr),
+                Item::Star { replace, .. } => replace.iter().any(|(e, _)| has_aggregate(e)),
+            })
             || order.iter().any(|o| has_aggregate(&o.expr));
         // GROUP BY terms: a position or an alias names a result column
         let mut group_ast = Vec::new();
@@ -1464,6 +1527,7 @@ impl Cx<'_> {
                 (Some(e), None) => {
                     let b = self.bind(e, &sc, &mut specs, &mode)?;
                     meta.fam = b.fam;
+                    meta.dec = b.dec;
                     meta.aff = b.aff;
                     meta.coll = b.collation();
                     if let Expr::Column { qualifier, name } = e {
@@ -1801,12 +1865,32 @@ impl Cx<'_> {
             };
             // the frame of the row at p: its first and last positions (None when empty)
             let frame = |p: usize| -> Option<(usize, usize)> {
-                let (rows_frame, a, b) = w.frame;
+                let (a, b) = (w.frame.start, w.frame.end);
                 let at = |x: FrameBound, start: bool| -> Option<usize> {
                     match x {
+                        FrameBound::Preceding(n) | FrameBound::Following(n)
+                            if w.frame.unit == FrameUnit::Groups =>
+                        {
+                            let (g, last_group) = (*group.get(p)?, *group.last()?);
+                            let n = usize::try_from(n).unwrap_or(usize::MAX);
+                            let to = match x {
+                                FrameBound::Preceding(_) => match g.checked_sub(n) {
+                                    Some(to) => to,
+                                    None if start => 0,
+                                    None => return None,
+                                },
+                                _ => match g.saturating_add(n) {
+                                    to if to <= last_group => to,
+                                    _ if start => return None,
+                                    _ => last_group,
+                                },
+                            };
+                            let of = group.partition_point(|g| *g < to);
+                            if start { Some(of) } else { last.get(of).copied() }
+                        }
                         FrameBound::UnboundedPreceding => Some(0),
                         FrameBound::UnboundedFollowing => m.checked_sub(1),
-                        FrameBound::CurrentRow if !rows_frame => {
+                        FrameBound::CurrentRow if w.frame.unit != FrameUnit::Rows => {
                             if start {
                                 first.get(p).copied()
                             } else {
@@ -1828,7 +1912,18 @@ impl Cx<'_> {
                 let e = at(b, false)?.min(m.checked_sub(1)?);
                 (s <= e).then_some((s, e))
             };
-            let grows = w.frame.1 == FrameBound::UnboundedPreceding;
+            // whether the frame of the row at p leaves out the one at q
+            let out_of = |p: usize, q: usize| -> bool {
+                let equal = || first.get(p) == first.get(q);
+                match w.frame.exclude {
+                    FrameExclude::NoOthers => false,
+                    FrameExclude::CurrentRow => p == q,
+                    FrameExclude::Group => equal(),
+                    FrameExclude::Ties => p != q && equal(),
+                }
+            };
+            let grows =
+                w.frame.start == FrameBound::UnboundedPreceding && w.frame.exclude == FrameExclude::NoOthers;
             let mut running: Option<(Acc, usize)> = None;
             for p in 0..m {
                 let pos = |x: usize| int64(i64::try_from(x.saturating_add(1)).unwrap_or(i64::MAX));
@@ -1879,14 +1974,16 @@ impl Cx<'_> {
                             (_, None) => widen(arg(2, p)?, w.fam),
                         }
                     }
-                    WinFn::FirstValue => match frame(p) {
-                        Some((s, _)) => arg(0, s)?,
+                    WinFn::FirstValue => match frame(p).and_then(|(s, e)| (s..=e).find(|q| !out_of(p, *q))) {
+                        Some(q) => arg(0, q)?,
                         None => Val::Null,
                     },
-                    WinFn::LastValue => match frame(p) {
-                        Some((_, e)) => arg(0, e)?,
-                        None => Val::Null,
-                    },
+                    WinFn::LastValue => {
+                        match frame(p).and_then(|(s, e)| (s..=e).rev().find(|q| !out_of(p, *q))) {
+                            Some(q) => arg(0, q)?,
+                            None => Val::Null,
+                        }
+                    }
                     WinFn::Agg(f) => {
                         let fr = frame(p);
                         let step = |acc: &mut Acc, q: usize| -> Res<()> {
@@ -1932,7 +2029,7 @@ impl Cx<'_> {
                         } else {
                             let mut acc = Acc::new(f, w.coll);
                             if let Some((s, e)) = fr {
-                                for q in s..=e {
+                                for q in (s..=e).filter(|q| !out_of(p, *q)) {
                                     step(&mut acc, q)?;
                                 }
                             }
@@ -2052,11 +2149,16 @@ impl Cx<'_> {
 
     fn bound(&self, b: B, fam: Fam, aff: char) -> Bound {
         let fam = if self.d == Dialect::Sqlite { Fam::Any } else { fam };
+        let dec = match &b {
+            B::Lit(Val::Dec(_, s)) | B::Scaled(_, s) => Some(*s),
+            _ => None,
+        };
         Bound {
             b,
             fam,
             aff,
             int: None,
+            dec,
             coll: None,
         }
     }
@@ -2072,18 +2174,41 @@ impl Cx<'_> {
             .collect()
     }
 
+    /// The columns `j` joins by: those of `USING`, or in a `NATURAL` join those that both sides have.
+    fn common_names(&self, j: &Join, left: &[Source], right: &Source) -> Res<Vec<String>> {
+        if !j.natural {
+            return Ok(j.using.clone());
+        }
+        let has = |c: &&ColMeta| {
+            let mut all = left.iter().flat_map(|s| &s.cols);
+            all.any(|l| l.name.eq_ignore_ascii_case(&c.name))
+        };
+        let common: Vec<String> = right
+            .cols
+            .iter()
+            .filter(has)
+            .map(|c| c.name.to_string())
+            .collect();
+        if common.is_empty() && self.d == Dialect::Duckdb {
+            return fail("The tables of a NATURAL JOIN have no column of the same name.".into());
+        }
+        Ok(common)
+    }
+
     /// The condition of `JOIN right USING (names)`: each name's column on the left equal to the
-    /// one on the right, whose copy is then named only with its table.
+    /// one on the right, whose copy is then named only with its table. `completed`: the join keeps rows of the
+    /// right alone, whose values the columns on the left then hold; where these are, and those on the right.
     fn using(
         &self,
         names: &[String],
-        left: &[Source],
+        left: &mut [Source],
         right: &mut Source,
-        view: Option<&str>,
-        depth: usize,
-    ) -> Res<B> {
+        (view, depth): (Option<&str>, usize),
+        completed: bool,
+    ) -> Res<(B, Vec<(usize, usize)>)> {
         let sc = scope_of(left, view, depth);
         let mut on: Option<B> = None;
+        let mut pairs = Vec::new();
         for name in names {
             let missing = || format!("USING ({name}) needs a column `{name}` on both sides of the JOIN.");
             let same = |c: &ColMeta| c.name.eq_ignore_ascii_case(name);
@@ -2105,6 +2230,12 @@ impl Cx<'_> {
             let mut a = Bound::column(B::Col(lp), lc);
             let mut b = Bound::column(B::Col(sc.width() + ri), rc);
             rc.merged = true;
+            if completed {
+                if self.d == Dialect::Duckdb && (lc.fam != rc.fam || lc.int != rc.int) {
+                    return refuse("a RIGHT or FULL JOIN by columns of two types");
+                }
+                pairs.push((lp, ri));
+            }
             let co = self.coerce(&mut a, &mut b, "USING")?;
             let equal = B::Cmp(BinOp::Eq, Box::new(a.b), Box::new(b.b), co);
             on = Some(match on {
@@ -2112,8 +2243,20 @@ impl Cx<'_> {
                 None => equal,
             });
         }
+        for (at, _) in &pairs {
+            let mut at = *at;
+            for s in left.iter_mut() {
+                match s.cols.get_mut(at) {
+                    Some(c) => {
+                        c.filled = true;
+                        break;
+                    }
+                    None => at -= s.cols.len(),
+                }
+            }
+        }
         match on {
-            Some(on) => Ok(on),
+            Some(on) => Ok((on, pairs)),
             None => refuse("USING without a column"),
         }
     }
@@ -2232,6 +2375,7 @@ impl Cx<'_> {
                     fam: g.map_or(Fam::Any, |g| g.fam),
                     aff: g.map_or(' ', |g| g.aff),
                     int: g.and_then(|g| g.int),
+                    dec: g.and_then(|g| g.dec),
                     coll: g.and_then(|g| g.coll),
                 });
             }
@@ -2443,7 +2587,7 @@ impl Cx<'_> {
                     None => None,
                 };
                 let mut arms = Vec::with_capacity(whens.len());
-                let mut fams = Vec::new();
+                let (mut fams, mut scales) = (Vec::new(), Vec::new());
                 for (w, t) in whens {
                     let mut w = self.bind(w, sc, specs, mode)?;
                     let c = match &mut op {
@@ -2455,18 +2599,22 @@ impl Cx<'_> {
                     };
                     let t = self.bind(t, sc, specs, mode)?;
                     fams.push(t.fam);
+                    scales.push((t.fam, t.dec));
                     arms.push((w.b, t.b, c));
                 }
                 let otherwise = match otherwise {
                     Some(o) => {
                         let o = self.bind(o, sc, specs, mode)?;
                         fams.push(o.fam);
+                        scales.push((o.fam, o.dec));
                         Some(bx(o.b))
                     }
                     None => None,
                 };
                 let fam = self.common(&fams, "CASE")?;
-                self.bound(B::Case(op.map(|o| bx(o.b)), arms, otherwise, fam), fam, ' ')
+                let made = B::Case(op.map(|o| bx(o.b)), arms, otherwise, fam);
+                let scale = one_scale(fam, scales.into_iter());
+                self.bound(scaled(made, scale), fam, ' ')
             }
             Expr::Cast(x, ty) => {
                 let x = self.bind(x, sc, specs, mode)?;
@@ -2490,6 +2638,10 @@ impl Cx<'_> {
                     fam,
                     aff,
                     int: None,
+                    dec: match val::duck_type(&ty.name, &ty.args) {
+                        Some(val::DuckTy::Dec(_, s)) if d == Dialect::Duckdb => Some(s),
+                        _ => None,
+                    },
                     coll: x.coll,
                 }
             }
@@ -2699,10 +2851,12 @@ impl Cx<'_> {
                 o.nulls_first,
             ));
         }
-        let frame = match &w.frame {
-            Some(f) => (f.rows, f.start, f.end),
-            None => (false, FrameBound::UnboundedPreceding, FrameBound::CurrentRow),
-        };
+        let frame = w.frame.unwrap_or(Frame {
+            unit: FrameUnit::Range,
+            start: FrameBound::UnboundedPreceding,
+            end: FrameBound::CurrentRow,
+            exclude: FrameExclude::NoOthers,
+        });
         let filter = match mods {
             None => None,
             Some(m) if m.distinct => return refuse(format!("{upper}(DISTINCT …) over a window")),
@@ -3097,7 +3251,10 @@ impl Cx<'_> {
             }
             _ => return refuse(format!("the function {upper}()")),
         };
-        let b = B::Func(f, bound.into_iter().map(|b| b.b).collect(), fam);
+        let scale = matches!(f, Func::Coalesce | Func::Extreme(..))
+            .then(|| one_scale(fam, bound.iter().map(|b| (b.fam, b.dec))))
+            .flatten();
+        let b = scaled(B::Func(f, bound.into_iter().map(|b| b.b).collect(), fam), scale);
         Ok(self.bound(b, fam, ' '))
     }
 
@@ -3283,6 +3440,14 @@ impl Cx<'_> {
             B::Fold(x, c) => c.fold(self.eval(x, row, g)?),
             B::Cast(x, name, args) => v(val::cast(&self.eval(x, row, g)?, name, args, d))?,
             B::Func(f, args, fam) => self.func(*f, args, *fam, row, g)?,
+            B::Scaled(x, scale) => match self.eval(x, row, g)? {
+                Val::Dec(x, s) if s < *scale => {
+                    let k = val::pow10(u32::from(scale.saturating_sub(s)));
+                    let x = k.and_then(|k| x.checked_mul(k));
+                    Val::Dec(v(x.ok_or("a DECIMAL out of its range".to_string()))?, *scale)
+                }
+                x => x,
+            },
             B::Sub(p) => self.sub(p, row, g)?,
             B::Calendar(op, a, c) => {
                 let (a, c) = (self.eval(a, row, g)?, self.eval(c, row, g)?);
@@ -3588,6 +3753,63 @@ impl Source {
     }
 }
 
+/// A result column whose type its values give.
+fn made_column(name: Rc<str>, unnamed: Option<Rc<str>>) -> ColMeta {
+    ColMeta {
+        name,
+        ty: MType::any(),
+        typed: false,
+        aff: ' ',
+        fam: Fam::Any,
+        int: None,
+        dec: None,
+        unnamed,
+        coll: None,
+        merged: false,
+        filled: false,
+    }
+}
+
+/// Gives both sides of a `UNION BY NAME` the same columns: those of the left one, then those the right one has alone, a
+/// column a side lacks being NULL there.
+fn by_name(a: &mut Rel, b: &mut Rel) -> Res<()> {
+    for side in [&*a, &*b] {
+        for (i, c) in side.cols.iter().enumerate() {
+            if side
+                .cols
+                .iter()
+                .take(i)
+                .any(|d| d.name.eq_ignore_ascii_case(&c.name))
+            {
+                return fail(format!("UNION BY NAME of a query with two columns `{}`.", c.name));
+            }
+        }
+    }
+    let of = |cols: &[ColMeta], name: &str| cols.iter().position(|c| c.name.eq_ignore_ascii_case(name));
+    let more: Vec<ColMeta> = b
+        .cols
+        .iter()
+        .filter(|c| of(&a.cols, &c.name).is_none())
+        .cloned()
+        .collect();
+    let width = a.cols.len().saturating_add(more.len());
+    a.cols.extend(more);
+    a.rows.iter_mut().for_each(|r| r.resize(width, Val::Null));
+    let places: Vec<Option<usize>> = a.cols.iter().map(|c| of(&b.cols, &c.name)).collect();
+    for row in &mut b.rows {
+        let mut take = |at: &Option<usize>| match at.and_then(|at| row.get_mut(at)) {
+            Some(v) => std::mem::replace(v, Val::Null),
+            None => Val::Null,
+        };
+        let placed: Vec<Val> = places.iter().map(&mut take).collect();
+        *row = placed;
+    }
+    let placed = a.cols.iter().zip(&places);
+    let cols = placed.map(|(c, at)| at.and_then(|at| b.cols.get(at)).unwrap_or(c).clone());
+    b.cols = cols.collect();
+    Ok(())
+}
+
 fn scope_of<'a>(rels: &'a [Source], view: Option<&'a str>, depth: usize) -> Scope<'a> {
     let mut off = 0;
     let mut out = Vec::with_capacity(rels.len());
@@ -3692,6 +3914,24 @@ fn common_fam(fams: &[Fam]) -> Option<Fam> {
     } else {
         Fam::Null
     }))
+}
+
+/// The digits after the point that the values of `parts` have together as a DuckDB `DECIMAL`: the most of any, a
+/// whole number having none; `None` where one is not known, or for another type.
+fn one_scale(fam: Fam, parts: impl Iterator<Item = (Fam, Option<u8>)>) -> Option<u8> {
+    if fam != Fam::Dec {
+        return None;
+    }
+    let of = |(f, s): (Fam, Option<u8>)| if f == Fam::Dec { s } else { Some(0) };
+    parts.map(of).try_fold(0, |most, s| Some(most.max(s?)))
+}
+
+/// `b` with its decimals at `scale`, when that is known.
+fn scaled(b: B, scale: Option<u8>) -> B {
+    match scale {
+        Some(s) => B::Scaled(Box::new(b), s),
+        None => b,
+    }
 }
 
 /// A DuckDB number cast to the common family of its CASE, COALESCE or UNION ALL.

@@ -573,6 +573,8 @@ fn a_ranking_tells_ties_blanks_and_moves() {
     let first = texts(&low).into_iter().find(|x| ["Kyoto", "Gand"].contains(x));
     assert_eq!(first, Some("Gand"));
     assert!(texts(&low).iter().any(|x| x.starts_with('+')));
+    // the last column's title is whole while the names leave it the room
+    text(&low, "Écart avec le premier");
 }
 
 #[test]
@@ -637,9 +639,9 @@ fn the_quadrants_names_keep_off_the_points() {
         assert_eq!(under.count(), 0, "{p}");
     }
     assert!(texts(&l).iter().any(|t| t.starts_with("Dear and profitable · ")));
-    // a density view explains its colours, not the groups it does not show
+    // the cells of a heat map have the colour of the group of most of their points: both are explained
     let l = drawn("scatter_names_dense");
-    assert!(!texts(&l).contains(&"Bikes"));
+    text(&l, "Bikes");
     text(&l, "Points");
 }
 

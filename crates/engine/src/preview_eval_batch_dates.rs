@@ -1,4 +1,5 @@
-//! The functions of dates in the plan by blocks (`docs/batch-evaluation.md`, "Dates"): the days that each row of a
+//! The functions of dates in the plan by blocks (`docs/dev/engine.md`, "Functions of dates"): the days that each row
+//! of a
 //! frame sees are lists of the calendar's days, and a function of dates makes another list of each different one, by the
 //! evaluator's own arithmetic over days. As the filter of a `CALCULATE` they are a list of values (`preview_eval_batch_lists.rs`).
 //!
@@ -18,26 +19,43 @@ impl Run<'_, '_, '_> {
         let Some(codes) = self.eng.cols.get(d.col).and_then(|i| i.date_codes.clone()) else {
             return refuse("a function of dates over a column that holds more than dates");
         };
-        // (one number of intervals, and one end of the year, for the rows asked together)
-        let (mut shift, mut year_end, mut told) = (d.shift, d.year_end, None);
-        if let Some(x) = &d.count {
-            match self.one_value(x, f)? {
-                Ok(k) => match shift_of(&k) {
-                    Ok(k) => shift.0 = k,
-                    Err(e) => told = Some(carried(e)?),
-                },
-                Err(e) => told = Some(e),
-            }
+        // (the number of intervals and the end of the year: each different one of them moves the days of its rows)
+        let asked = [&d.count, &d.end];
+        let mut given = [None, None];
+        for (x, slot) in asked.iter().zip(&mut given) {
+            *slot = x.as_ref().map(|x| self.scalar(x, f)).transpose()?;
         }
-        if let Some(x) = &d.end {
-            match self.one_value(x, f)? {
-                Ok(v) => match self.eng.year_end_of(v) {
-                    Ok(end) => year_end = end,
-                    Err(e) => told = told.or(Some(carried(e)?)),
-                },
-                Err(e) => told = told.or(Some(e)),
+        let [by_count, by_end] = given;
+        let moves = |run: &mut Self, r: usize| -> Out<Moves> {
+            let mut made = Moves {
+                by: (d.shift, d.year_end),
+                wrong: None,
+            };
+            let read = |c: &Column| c.read(r).map(std::borrow::Cow::into_owned);
+            if let Some(c) = &by_count {
+                match read(c) {
+                    Ok(k) => match shift_of(&k) {
+                        Ok(k) => made.by.0.0 = k,
+                        Err(e) => made.wrong = Some(carried(e)?),
+                    },
+                    Err(e) => made.wrong = Some(e),
+                }
             }
-        }
+            if let Some(c) = &by_end {
+                let wrong = match read(c) {
+                    Ok(v) => match run.eng.year_end_of(v) {
+                        Ok(end) => {
+                            made.by.1 = end;
+                            None
+                        }
+                        Err(e) => Some(carried(e)?),
+                    },
+                    Err(e) => Some(e),
+                };
+                made.wrong = made.wrong.or(wrong);
+            }
+            Ok(made)
+        };
         // the places among all the dates of the days from `lo` to `hi`
         let within = |(lo, hi): (i64, i64)| {
             let from = all.partition_point(|(x, _)| *x < lo);
@@ -104,8 +122,39 @@ impl Run<'_, '_, '_> {
             let given = self.rel_column(&t.rel, 0)?;
             err = t.err.clone();
             let rows = lists(&t.cell, t.rel.n, t.count);
+            // (the days of each table, and by how many they move: each two once)
+            let told = |c: &&Column| f.n > 1 && (c.err.is_some() || !matches!(c.data, Data::Const(_)));
+            let differ: Vec<&Column> = [&by_count, &by_end].into_iter().flatten().filter(told).collect();
+            let (first, of): (Map, Map) = if differ.is_empty() {
+                (None, t.of.clone())
+            } else {
+                let mut parts = vec![(self.table_of_rows(&t, f.n), t.count)];
+                let mut apart = true;
+                for c in differ {
+                    apart = apart && self.told_apart(c, f.n, &mut parts);
+                }
+                if !apart {
+                    parts = vec![(Arc::new(pool::table(f.n, row_number)), f.n)];
+                }
+                self.step(f.n.saturating_mul(parts.len()), f.n.saturating_mul(8))?;
+                let g = self.combined(f.n, &parts)?;
+                (Some(Arc::new(g.first)), Some(Arc::new(g.of)))
+            };
+            let count = first.as_ref().map_or(t.count, |r| r.len());
+            // (the table of each)
+            let which: Vec<u32> = match &first {
+                None => (0..t.count).map(row_number).collect(),
+                Some(first) => gathered(&self.table_of_rows(&t, f.n), first),
+            };
+            if first.is_some() {
+                err = err.and_then(|e| e.at(&which));
+            }
+            let one = match first {
+                None => Some(moves(self, 0)?),
+                Some(_) => None,
+            };
             let mut wrong = Listing::default();
-            let mut failed = vec![0u32; t.count];
+            let mut failed = vec![0u32; count];
             // the place of each code among the dates; a value that is no date has none
             let mut place = vec![NONE; self.dict(d.col)?.len()];
             for (i, c) in codes.iter().enumerate() {
@@ -121,8 +170,19 @@ impl Run<'_, '_, '_> {
             }
             self.step(t.rel.n, t.rel.n.saturating_mul(8))?;
             let whole = self.eng.takes_no_hole(&d.up, d.col);
-            for i in 0..t.count {
-                let held = list(&rows, i).iter().filter_map(|r| given.get(*r as usize));
+            for (i, own) in which.iter().enumerate().looking() {
+                let more;
+                let by = match &one {
+                    Some(one) => one,
+                    None => {
+                        let r = first.as_ref().and_then(|r| r.get(i));
+                        more = moves(self, r.map_or(0, |r| *r as usize))?;
+                        &more
+                    }
+                };
+                let held = list(&rows, *own as usize)
+                    .iter()
+                    .filter_map(|r| given.get(*r as usize));
                 let held = held
                     .filter_map(|c| place.get(*c as usize).copied())
                     .filter(|p| *p != NONE);
@@ -137,16 +197,17 @@ impl Run<'_, '_, '_> {
                 {
                     *k = wrong.number(&carried(broken_off(&d.up))?);
                 }
-                push(i, moved(&d.up, (shift, year_end), &held, &all, &within));
+                if let (Some(e), Some(k)) = (&by.wrong, failed.get_mut(i).filter(|k| **k == 0)) {
+                    *k = wrong.number(e);
+                }
+                let days = moved(&d.up, by.by, &held, &all, &within);
+                push(i, days);
             }
             err = either(err, wrong.errors(failed));
-            (t.count, t.of.clone())
+            (count, of)
         };
         let n = out.len();
         self.step(n, n.saturating_mul(8))?;
-        if let Some(e) = told {
-            err = either(err, Some(Errors::everywhere(e, count)));
-        }
         Ok(Tables {
             rel: Rel {
                 n,
@@ -162,15 +223,10 @@ impl Run<'_, '_, '_> {
     }
 }
 
-impl Run<'_, '_, '_> {
-    /// The value of `x` where it is one for all the rows of `f`.
-    fn one_value(&mut self, x: &X, f: &Rc<Frame>) -> Out<Result<V, Wrong>> {
-        let c = self.scalar(x, f)?;
-        if f.n > 1 && !matches!(c.data, Data::Const(_)) {
-            return refuse("a period that differs by row");
-        }
-        Ok(c.read(0).map(std::borrow::Cow::into_owned))
-    }
+/// By how much the days of a table move: so many intervals, in years that end on a day; or why they do not.
+struct Moves {
+    by: ((i64, Interval), (i64, i64)),
+    wrong: Option<Wrong>,
 }
 
 /// The places of the dates that the function `up` gives for those at `held`, ascending, moved by so many intervals, in years that

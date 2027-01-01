@@ -14,7 +14,7 @@
 //!   2026-12-24; those bookmarks still apply to every page they name;
 //! - `sections[<page>].visualContainers[<visual>].singleVisual.display.mode`: `"hidden"` for a
 //!   visual hidden with the Selection pane (a visual left out shows), `"spotlight"` for the
-//!   reader's spotlight; a container-level `display` (which BIcraft wrote before 2026-11-19, not
+//!   reader's spotlight, `"maximize"` for the visual in focus mode; a container-level `display` (which BIcraft wrote before 2026-11-19, not
 //!   in the schema) is still read;
 //! - `singleVisual.orderBy`: the reader's sort of a visual (`view.interact` `sort`), as
 //!   semanticQuery sort clauses;
@@ -30,7 +30,7 @@
 //! `options` says what applying the bookmark changes, as Desktop's Data / Display / Current page
 //! checkboxes do: `suppressData`, `suppressDisplay`, `suppressActiveSection` (written only when
 //! true), and `applyOnlyToTargetVisuals` for a bookmark of some visuals ("Selected visuals").
-//! As Power BI Desktop 2.161.851.0 wrote them on 2026-12-18 (docs/interaction-oracle.md "Matrix
+//! As Power BI Desktop 2.161.851.0 wrote them on 2026-12-18 (docs/dev/interaction-oracle.md "Matrix
 //! cells, scatter points, bookmark options"), `targetVisualNames` names the visuals selected on
 //! the canvas when the bookmark was added (the visual whose data points are selected; `[]`
 //! without one, the visuals given for a bookmark of some visuals), `explorationState.version`
@@ -653,7 +653,7 @@ pub(crate) fn bookmark_apply(s: &mut Session, p: &Value) -> Result<Value, String
         s.report_dirty = true;
     }
     // the slicers it restored show the stored selection again, not a click made since
-    let mut view_changed = restore_highlights(s, &doc);
+    let mut view_changed = restore_view(s, &doc);
     if let Some(list) = out.get("slicers").and_then(Value::as_array) {
         for x in list {
             if let (Some(pg), Some(v)) = (x["page"].as_str(), x["visual"].as_str()) {
@@ -683,26 +683,24 @@ pub(crate) fn bookmark_apply(s: &mut Session, p: &Value) -> Result<Value, String
     }))
 }
 
-/// The data-point selections a bookmark document holds, restored in the session's view (its
-/// options' Data part, the pages it has sections for). True when the view changed.
-fn restore_highlights(s: &mut Session, doc: &Value) -> bool {
+/// What a bookmark document holds of the session's view, restored there: the sorts, the data points selected
+/// and the drill (its options' Data part, the pages it has sections for), the spotlight and the focus mode
+/// (their Display part). True when the view changed.
+fn restore_view(s: &mut Session, doc: &Value) -> bool {
     let opts = doc.get("options").cloned().unwrap_or(Value::Null);
-    if opts.get("suppressData").and_then(Value::as_bool) == Some(true) {
-        return false;
-    }
-    let targets: Option<Vec<String>> =
-        (opts.get("applyOnlyToTargetVisuals").and_then(Value::as_bool) == Some(true)).then(|| {
-            opts.get("targetVisualNames")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .take(MAX_TARGETS)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default()
-        });
+    let flag = |k: &str| opts.get(k).and_then(Value::as_bool) == Some(true);
+    let targets: Option<Vec<String>> = flag("applyOnlyToTargetVisuals").then(|| {
+        opts.get("targetVisualNames")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .take(MAX_TARGETS)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
     let Some(sections) = doc
         .pointer("/explorationState/sections")
         .and_then(Value::as_object)
@@ -713,12 +711,25 @@ fn restore_highlights(s: &mut Session, doc: &Value) -> bool {
         return false;
     };
     let mut changed = false;
-    for (name, sec) in sections.iter().take(MAX_BOOKMARKS) {
+    let in_targets = |v: &str| targets.as_ref().is_none_or(|t| t.iter().any(|x| x == v));
+    if !flag("suppressDisplay") {
+        let before = s.interactions.state_json();
+        crate::interact::bookmark::restore_display(&mut s.interactions, r, sections, in_targets);
+        changed = s.interactions.state_json() != before;
+    }
+    let data = sections.iter().take(MAX_BOOKMARKS);
+    for (name, sec) in data.filter(|_| !flag("suppressData")) {
         let Some(page) = r.pages.iter().find(|p| &p.name == name) else {
             continue;
         };
         let containers = sec.get("visualContainers").and_then(Value::as_object);
         let before = s.interactions.state_json();
+        if let Some(containers) = containers {
+            for v in page.visuals.iter().filter(|v| in_targets(&v.name)) {
+                let c = containers.get(&v.name);
+                crate::interact::bookmark::restore_sort(&mut s.interactions, page, v, c);
+            }
+        }
         crate::interact::highlight::restore(
             &mut s.interactions,
             page,
@@ -737,6 +748,9 @@ fn restore_highlights(s: &mut Session, doc: &Value) -> bool {
                 .filter(|v| targets.as_ref().is_none_or(|t| t.contains(&v.name))),
         );
         changed |= s.interactions.state_json() != before;
+    }
+    if changed {
+        s.interactions.touched();
     }
     changed
 }
@@ -916,6 +930,12 @@ fn state_of(
             };
             if v.is_hidden {
                 single.insert("display".into(), json!({"mode": "hidden"}));
+            } else if let Some(table) = view.focus_of(&pg.name, &v.name) {
+                let mut display = json!({"mode": "maximize"});
+                if table {
+                    display["maximizedOptions"] = json!({"dataTable": "normal"});
+                }
+                single.insert("display".into(), display);
             } else if view.spotlight() == Some((pg.name.as_str(), v.name.as_str())) {
                 single.insert("display".into(), json!({"mode": "spotlight"}));
             }

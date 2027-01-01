@@ -119,9 +119,9 @@ the token never appears in a message); a page's `error` (`errorName`, `message`)
 | `double` | double | number, `"NaN"`, `"Infinity"`, `"-Infinity"` | yes |
 | `real` | single | as `double` | no (single precision) |
 | `date` | date | `"yyyy-mm-dd"` (years 0000–9999) | yes |
-| `time(p)` | time | `"hh:mm:ss[.f…]"` (up to 12 digits, milliseconds kept) | no |
+| `time(p)` | time | `"hh:mm:ss[.f…]"` (up to 12 digits, seven kept) | no |
 | `timestamp(p)` | date-time | `"yyyy-mm-dd hh:mm:ss[.f…]"` | no |
-| `timestamp(p) with time zone` | date-time-zone | `"… UTC"` or `"… ±hh:mm"`; a named zone (`Europe/Paris`) is refused | no |
+| `timestamp(p) with time zone` | date-time-zone | `"… UTC"` or `"… ±hh:mm"`, asked at the value's own offset (below) | no |
 | `varbinary` | binary | base64 string | no |
 | `time with time zone`, `json`, `uuid`, `ipaddress`, intervals, `array`, `map`, `row`, others | text | the value's JSON text | no |
 | `unknown` (a `NULL` column) | any | `null` | no |
@@ -147,6 +147,7 @@ shared writer (`bicraft_data::sql_text`, `RowSql`). Trino's dialect, where it di
 | Empty `IN` | not allowed | `1 = 0` |
 | `SUM` of whole numbers | `bigint` already | the shared `CAST(… AS bigint)` kept |
 | Row limit | `LIMIT n` | `LIMIT n` |
+| A moment of a named zone | sent as `2020-10-25 02:30:00 Europe/Paris`, which does not say which of the two hours of a clock turned back it is | `at_timezone(c, substr(format_datetime(c, 'ZZ'), 1, 6)) AS c`: the same moment at its own offset, cut to the minute (`+00:09:21` in Paris before 1911) |
 
 The connector folds sorts, groupings, row expressions (products, Currency rounding) and left joins
 of tables of the same call (`folds_text_order` stays off). DirectQuery's grouped query was compared
@@ -171,6 +172,12 @@ replaces what `source.credentials` kept for the host. Kerberos and OAuth are not
 
 ## Tested
 
+**Trino 484 over TLS with a password file** (2026-12-31, G1307; `oracles/real-servers/trino.sh` starts it, tests in `crates/trino/tests/fake_trino/real_server.rs`): the certificate checked against a
+given one and refused without it, the sign-in, a wrong password told without showing it; catalogs, schemas, a table and a view; every type of the table above at its edges (38 digits, `0001-01-01`, a moment of 1850
+to the microsecond, the hour of October turned back in Paris, a time zone of -05:30, accents, an emoji, empty and null texts, a text of 600 KB) as Trino's own `to_iso8601` and casts show them; a million rows with a
+moment of a named zone; a table that is not there; a statement stopped at its command timeout and gone from `system.runtime.queries`. Random folded queries of seeds drawn that day, and a fixed list of steps on
+`NaN`, the infinities and `-0`, give what they give over the rows imported. Not met: Starburst Enterprise, an access token, `Role`, a catalog other than `memory`.
+
 Against a real Trino 484 (2026-12-23), when `BICRAFT_STARBURST_TEST_SERVER` and `_USER` are set: random folded
 queries over difficult tables of its `memory` catalog give what they give over the rows imported
 (`crates/trino/tests/fake_trino/real_server.rs`; [data-sources.md](data-sources.md), *Compared on real
@@ -193,9 +200,9 @@ token from `source.credentials`), the UI test the Get data entry; `tests/fuzz_sm
 
 ## Not done
 
-A real Starburst Enterprise, a password or TLS on a real server; a Get data entry and a Data source settings sign-in button for
+A real Starburst Enterprise; a Get data entry and a Data source settings sign-in button for
 *Starburst secured by Entra ID* (`source.navigate {kind: starburst_entra}` and `source.sign_in {kind:
 starburst}` run, the panels do not offer them yet); DirectQuery single sign-on; Kerberos, OAuth;
-`Role` compared with a real coordinator; named time zones in `timestamp with time zone`; the spooling protocol
+`Role` compared with a real coordinator; the spooling protocol
 (`X-Trino-Query-Data-Encoding`); session properties and the other `X-Trino-Set-*` answer headers
 (no other statement BIcraft sends changes the session); the Navigator's kinds and M compared with Desktop.

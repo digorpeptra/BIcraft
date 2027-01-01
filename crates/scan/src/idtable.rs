@@ -303,12 +303,6 @@ impl IdTable {
         }
     }
 
-    /// Each id's code, in place of it.
-    pub(crate) fn to_codes(&self, ids: &mut [u32]) {
-        self.places(ids);
-        self.codes_at(ids);
-    }
-
     /// Each place's code, in place of it.
     pub(crate) fn codes_at(&self, places: &mut [u32]) {
         // (each id is its own place then)

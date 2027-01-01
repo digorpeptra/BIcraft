@@ -1,9 +1,9 @@
-//! Request logs of `bicraft-cli serve` (docs/kubernetes.md, "Observability"): with
+//! Request logs of `bicraft-cli serve` (docs/dev/web-deployment.md, "Logs and metrics"): with
 //! [`LogFormat::Json`], one JSON line per request on stderr (or a [`LogSink`]), and the server's
 //! own events (start, idle, drain) as JSON lines too. The text format (the default) keeps the
 //! human messages and writes no per-request line.
 //!
-//! **Logs never carry model data** (docs/web-deployment.md): a request line holds the time, the
+//! **Logs never carry model data** (docs/dev/web-deployment.md): a request line holds the time, the
 //! route class, the HTTP method, the workspace id (an operator-chosen folder name, validated), the
 //! caller *kind* (`local`, `oidc`, `proxy`, `token`, `unauthenticated`, `none`), the JSON-RPC
 //! method and tool name and the engine command id (each from a fixed set, never the client's

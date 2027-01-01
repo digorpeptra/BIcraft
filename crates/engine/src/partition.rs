@@ -28,7 +28,9 @@ use serde_json::{Value, json};
 
 use crate::edit::{Edit, apply, check_name, dax_table, new_guid, table_index};
 use crate::mquery::{check_edit, is_m, query_names};
-use crate::params::{allow, change_str, force, opt_bool, opt_str, opt_text, str_param, unless_changed};
+use crate::params::{
+    allow, change_str, force, formatted, opt_bool, opt_str, opt_text, str_param, unless_changed,
+};
 use crate::{Session, Source};
 
 /// Partition modes TMSL knows.
@@ -105,11 +107,23 @@ fn expression_param(p: &Value) -> Result<&str, String> {
 
 /// Connector functions an M expression reaches, directly or through the model's queries.
 pub(crate) fn connectors(m: &SemanticModel, expression: &str) -> Vec<String> {
+    reached(m, expression).0
+}
+
+/// `expression` and the texts of the model's queries it reaches.
+pub(crate) fn texts_reached(m: &SemanticModel, expression: &str) -> Vec<String> {
+    reached(m, expression).1
+}
+
+/// [`connectors`] and [`texts_reached`] of `expression`.
+fn reached(m: &SemanticModel, expression: &str) -> (Vec<String>, Vec<String>) {
     let mut found = Vec::new();
+    let mut texts = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut todo = vec![expression.to_string()];
     while !todo.is_empty() && seen.len() < MAX_FOLLOWED {
         let batch = std::mem::take(&mut todo);
+        texts.extend(batch.iter().cloned());
         for a in analyze_all(batch, &Limits::default()) {
             for r in a.references {
                 if !seen.insert(r.name.clone()) {
@@ -123,7 +137,7 @@ pub(crate) fn connectors(m: &SemanticModel, expression: &str) -> Vec<String> {
             }
         }
     }
-    found
+    (found, texts)
 }
 
 /// The M text of a query of the model (an M table's first partition or a shared expression).
@@ -223,6 +237,11 @@ fn check_source(
 // ---------------------------------------------------------------------------------------------
 
 pub(crate) fn partition_set(s: &mut Session, p: &Value) -> Result<Value, String> {
+    let dax = opt_str(p, "kind")? == Some("calculated");
+    if !dax && p.get("format_dax").is_some() {
+        return Err("`format_dax` needs `kind`: \"calculated\" (a DAX expression)".into());
+    }
+    let p = &*formatted(p)?;
     let p = &*unless_changed(p, "the table's source", || {
         let table = p.get("table")?.as_str()?;
         let mut tables = s.model.as_ref()?.tables.iter();
@@ -557,6 +576,10 @@ fn set_source(s: &mut Session, p: &Value) -> Result<Value, String> {
                     let (added, removed, retyped) = rederive(m, ti, columns, expression)?;
                     if !removed.is_empty() {
                         edit = edit.breaking();
+                        edit.lost_columns = Some(crate::refs::ModelChange::ColumnsRemoved {
+                            table: table_name.clone(),
+                            columns: removed.clone(),
+                        });
                     }
                     edit.insert(
                         "columns",

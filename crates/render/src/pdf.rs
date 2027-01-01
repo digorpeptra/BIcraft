@@ -21,6 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
+use std::sync::Arc;
 
 use tiny_skia::{PathSegment, Pixmap, Transform};
 
@@ -68,6 +69,8 @@ struct Doc<'a> {
     /// Axial shadings by their end colours (top, bottom), from (0, 0) to (0, 1).
     shadings: BTreeMap<(Rgb, Rgb), String>,
     xobjects: Vec<(String, usize)>,
+    /// The images shapes are filled with, and their names among those.
+    pictures: Vec<(Arc<Pixmap>, String)>,
     resources: usize,
     helvetica: Option<usize>,
     /// The structure tree's elements (`elems[0]` is the `Document`).
@@ -249,6 +252,38 @@ fn num(x: f32) -> String {
     } else {
         s.to_string()
     }
+}
+
+/// Most times an image is drawn in one shape; past them the rest of the shape has none.
+const MAX_TILES: usize = 20_000;
+
+/// The places (columns and rows, from the first) of an image of `size` pixels, put in the path's space by
+/// `place`, that `path` may show: one when it does not repeat.
+fn tiles_over(
+    path: &tiny_skia::Path,
+    place: &Transform,
+    (w, h): (f32, f32),
+    repeat: bool,
+) -> Vec<(f32, f32)> {
+    if !repeat {
+        return vec![(0.0, 0.0)];
+    }
+    let Some(back) = place.invert() else {
+        return Vec::new();
+    };
+    let Some(b) = path.bounds().transform(back) else {
+        return Vec::new();
+    };
+    // (a shape that ends on an edge does not take the next image)
+    let ends = |a: f32, b: f32, side: f32| {
+        let (a, b) = ((a / side + 1e-3).floor(), (b / side - 1e-3).floor());
+        (a, (b - a).clamp(0.0, MAX_TILES as f32) as usize)
+    };
+    let ((x0, nx), (y0, ny)) = (ends(b.left(), b.right(), w), ends(b.top(), b.bottom(), h));
+    (0..=ny)
+        .flat_map(|j| (0..=nx).map(move |i| (x0 + i as f32, y0 + j as f32)))
+        .take(MAX_TILES)
+        .collect()
 }
 
 fn matrix(t: &Transform) -> String {
@@ -736,13 +771,36 @@ impl<'a> Doc<'a> {
                 self.fill(out, path, tf, *c, *alpha);
                 out.push_str("EMC\n");
             }
+            Op::Bands {
+                bands,
+                clip,
+                tf,
+                alpha,
+            } => {
+                self.open_graphic(out);
+                out.push_str("q ");
+                if !tf.is_identity() {
+                    let _ = write!(out, "{} cm ", matrix(tf));
+                }
+                self.with_gs(out, *alpha, 1.0);
+                if let Some(c) = clip {
+                    path_ops(out, c);
+                    out.push_str("W n ");
+                }
+                for (c, p) in bands {
+                    let _ = write!(out, "{} rg ", color(*c));
+                    path_ops(out, p);
+                    out.push_str("f* ");
+                }
+                out.push_str("Q\nEMC\n");
+            }
             Op::Gradient {
                 path,
                 tf,
                 top,
                 bottom,
-                y0,
-                y1,
+                from: (x0, y0),
+                to: (x1, y1),
                 alpha,
             } => {
                 self.open_graphic(out);
@@ -758,11 +816,55 @@ impl<'a> Doc<'a> {
                 }
                 self.with_gs(out, *alpha, 1.0);
                 path_ops(out, path);
-                let _ = writeln!(out, "W n 1 0 0 {} 0 {} cm /{name} sh Q", num(*y1 - *y0), num(*y0));
+                // (the shading goes up from 0 to 1: turned to go from one point to the other)
+                let (dx, dy) = (*x1 - *x0, *y1 - *y0);
+                let across = if dx == 0.0 { (1.0, 0.0) } else { (dy, -dx) };
+                let _ = writeln!(
+                    out,
+                    "W n {} {} {} {} {} {} cm /{name} sh Q",
+                    num(across.0),
+                    num(across.1),
+                    num(dx),
+                    num(dy),
+                    num(*x0),
+                    num(*y0)
+                );
                 out.push_str(
                     "EMC
 ",
                 );
+            }
+            Op::Picture {
+                path,
+                tf,
+                img,
+                place,
+                repeat,
+                alpha,
+            } => {
+                self.open_graphic(out);
+                out.push_str("q ");
+                if !tf.is_identity() {
+                    let _ = write!(out, "{} cm ", matrix(tf));
+                }
+                self.with_gs(out, *alpha, *alpha);
+                path_ops(out, path);
+                out.push_str("W n ");
+                let name = self.picture(img);
+                let (w, h) = (img.width() as f32, img.height() as f32);
+                for (i, j) in tiles_over(path, place, (w, h), *repeat) {
+                    // (an image stands on its foot in a PDF)
+                    let t = place.pre_concat(tiny_skia::Transform::from_row(
+                        w,
+                        0.0,
+                        0.0,
+                        -h,
+                        i * w,
+                        (j + 1.0) * h,
+                    ));
+                    let _ = write!(out, "q {} cm /{name} Do Q ", matrix(&t));
+                }
+                out.push_str("Q\nEMC\n");
             }
             Op::Stroke {
                 path,
@@ -792,7 +894,8 @@ impl<'a> Doc<'a> {
                     return;
                 }
                 if let Some(e) = self.open_text(out, t).and_then(|e| self.elems.get_mut(e)) {
-                    e.runs.push_str(t.whole.as_ref().unwrap_or(&t.text));
+                    e.runs
+                        .push_str(crate::bidi::unmarked(t.whole.as_ref().unwrap_or(&t.text)));
                     e.unlike |= t.whole.is_some() || crate::bidi::reorders(&t.text);
                 }
                 let link = self.stack.last().filter(|f| f.role == "Link" && !f.pass);
@@ -847,10 +950,19 @@ impl<'a> Doc<'a> {
                     num(*h)
                 );
                 match body {
-                    LayerBody::Raster(pm) => {
+                    LayerBody::Raster(pm, links) => {
                         self.open_graphic(out);
                         self.image(out, pm, 0.0, 0.0, *w, *h, *opacity);
                         out.push_str("EMC\n");
+                        // what it shows is a picture: a click still follows its links
+                        for (to, rect) in links {
+                            let link = Part::Link {
+                                to: to.clone(),
+                                rect: *rect,
+                            };
+                            self.op(out, &Op::Begin(link));
+                            self.op(out, &Op::End);
+                        }
                     }
                     LayerBody::Vector(inner) if *opacity >= 0.999 => self.ops(out, inner),
                     LayerBody::Vector(inner) => {
@@ -1038,9 +1150,13 @@ impl<'a> Doc<'a> {
             pass: true,
             ..top.clone()
         };
-        if let Part::Header { title } = part {
+        if let Part::Header { title, lang } = part {
             let role = if *title { "H2" } else { "P" };
-            let frame = self.front(role).map_or(pass, |e| Frame::new(e, role));
+            let e = self.front(role);
+            if let Some(e) = e.and_then(|e| self.elems.get_mut(e)) {
+                e.lang = *lang;
+            }
+            let frame = e.map_or(pass, |e| Frame::new(e, role));
             self.stack.push(frame);
             return;
         }
@@ -1105,11 +1221,36 @@ impl<'a> Doc<'a> {
         }
     }
 
+    /// The name of an image many shapes are filled with, written once.
+    fn picture(&mut self, img: &Arc<Pixmap>) -> String {
+        if let Some((_, name)) = self.pictures.iter().find(|p| Arc::ptr_eq(&p.0, img)) {
+            return name.clone();
+        }
+        let name = self.image_object(img);
+        self.pictures.push((Arc::clone(img), name.clone()));
+        name
+    }
+
     fn image(&mut self, out: &mut String, img: &Pixmap, x: f32, y: f32, w: f32, h: f32, opacity: f32) {
-        let (iw, ih) = (img.width(), img.height());
-        if iw == 0 || ih == 0 {
+        if img.width() == 0 || img.height() == 0 {
             return;
         }
+        let name = self.image_object(img);
+        out.push_str("q ");
+        self.with_gs(out, opacity, opacity);
+        let _ = writeln!(
+            out,
+            "{} 0 0 {} {} {} cm /{name} Do Q",
+            num(w),
+            num(-h),
+            num(x),
+            num(y + h)
+        );
+    }
+
+    /// Writes `img` among the shared resources; its name.
+    fn image_object(&mut self, img: &Pixmap) -> String {
+        let (iw, ih) = (img.width(), img.height());
         let px = img.pixels();
         let mut rgb = Vec::with_capacity(px.len().saturating_mul(3));
         let mut alpha = Vec::with_capacity(px.len());
@@ -1135,16 +1276,7 @@ impl<'a> Doc<'a> {
         let id = self.stream(&d, &rgb);
         let name = format!("X{}", self.xobjects.len());
         self.xobjects.push((name.clone(), id));
-        out.push_str("q ");
-        self.with_gs(out, opacity, opacity);
-        let _ = writeln!(
-            out,
-            "{} 0 0 {} {} {} cm /{name} Do Q",
-            num(w),
-            num(-h),
-            num(x),
-            num(y + h)
-        );
+        name
     }
 
     fn text(&mut self, out: &mut String, t: &TextOp) {
@@ -1570,6 +1702,7 @@ impl<'a> Writer<'a> {
             gstates: BTreeMap::new(),
             shadings: BTreeMap::new(),
             xobjects: Vec::new(),
+            pictures: Vec::new(),
             resources: 0,
             helvetica: None,
             elems: Vec::new(),
@@ -2076,5 +2209,24 @@ mod tests {
         assert!(long.ends_with("D83DDE00>"), "{}", long.len());
         let t = subset_tag(3, &[1u16, 2].into_iter().collect());
         assert!(t.len() == 6 && t.chars().all(|c| c.is_ascii_uppercase()));
+    }
+
+    /// An image that repeats is drawn where its shape is, once for each place, and once when it does not.
+    #[test]
+    fn a_repeated_image_covers_its_shape_and_no_more() {
+        let r = tiny_skia::Rect::from_xywh(40.0, 20.0, 100.0, 50.0).unwrap();
+        let path = tiny_skia::PathBuilder::from_rect(r);
+        let half = Transform::from_scale(0.5, 0.5);
+        // cells of 20 by 20 once placed: five across, from 40; 20 to 70 meets three rows
+        let l = tiles_over(&path, &half, (40.0, 40.0), true);
+        assert_eq!(l.len(), 15);
+        assert!(
+            l.iter()
+                .all(|(i, j)| (2.0..7.0).contains(i) && (1.0..4.0).contains(j)),
+            "{l:?}"
+        );
+        assert_eq!(tiles_over(&path, &half, (40.0, 40.0), false), [(0.0, 0.0)]);
+        let tiny = tiles_over(&path, &Transform::from_scale(1e-4, 1e-4), (1.0, 1.0), true);
+        assert!(tiny.len() <= MAX_TILES);
     }
 }

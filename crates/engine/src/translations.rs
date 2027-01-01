@@ -1116,6 +1116,47 @@ pub(crate) fn culture_add(s: &mut Session, p: &Value) -> Result<Value, String> {
     })
 }
 
+/// `culture.rename {name, new_name}`: the culture keeps its translations and its linguistic schema, whose
+/// `Language` follows.
+pub(crate) fn culture_rename(s: &mut Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["name", "new_name"])?;
+    let name = str_param(p, "name")?;
+    let new_name = str_param(p, "new_name")?;
+    crate::model_props::check_culture("new_name", new_name)?;
+    apply(s, p, |m| {
+        let ci = culture_index(m, name).ok_or_else(|| no_culture(m, name))?;
+        if let Some(other) = culture_index(m, new_name).filter(|i| *i != ci) {
+            let existing = cultures(m).get(other).map(name_of).unwrap_or_default();
+            return Err(format!("the model already has the culture `{existing}`"));
+        }
+        let own = m.culture.clone();
+        let c = m
+            .extra
+            .get_mut("cultures")
+            .and_then(Value::as_array_mut)
+            .and_then(|l| l.get_mut(ci))
+            .and_then(Value::as_object_mut)
+            .ok_or("internal: no culture")?;
+        let schema = c.get("linguisticMetadata").is_some_and(|l| !l.is_null());
+        if let Some(content) = c.get_mut("linguisticMetadata").and_then(|l| l.get_mut("content")) {
+            crate::synonyms::set_language(content, new_name).ok_or_else(|| {
+                format!(
+                    "the Q&A linguistic schema of culture `{name}` is not JSON: its language cannot follow"
+                )
+            })?;
+        }
+        let old = c.insert("name".into(), json!(new_name));
+        let old = old.as_ref().and_then(Value::as_str).unwrap_or(name).to_string();
+        let mut edit = Edit::new(json!({"culture": new_name, "old_name": old}));
+        if schema && own.as_deref().is_some_and(|x| eq(x, &old)) && !eq(&old, new_name) {
+            edit.notes.push(format!(
+                "`{old}` is the model's culture: its synonyms are now those of `{new_name}`"
+            ));
+        }
+        Ok(edit)
+    })
+}
+
 pub(crate) fn culture_remove(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(p, &["name"])?;
     let name = str_param(p, "name")?;

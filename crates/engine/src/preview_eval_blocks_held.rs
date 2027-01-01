@@ -1,5 +1,5 @@
 //! Columns of whole numbers or amounts with nearly as many values as rows, read by row expressions as one small number
-//! for each row ([`scan::ByValue`]; `docs/storage-engine.md`, "Row expressions by blocks"): a table of their values is
+//! for each row ([`scan::ByValue`]; `docs/dev/engine.md`, "Expressions computed by blocks"): a table of their values is
 //! past every cache, and each row would wait for its own place in it. The numbers stand in their order, so a comparison
 //! with a constant is a range of them and computes none.
 //!

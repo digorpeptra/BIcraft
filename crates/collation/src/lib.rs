@@ -27,6 +27,7 @@ mod identity;
 mod linguistic;
 mod tailoring;
 
+pub use alike::{Alike, Spellings};
 pub use identity::TextIdentity;
 pub use linguistic::{Collation, EquivalenceKey, SortKey};
 pub use tailoring::Tailoring;

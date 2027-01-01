@@ -1,9 +1,9 @@
-//! L4: renders report pages to PNG from a viewer snapshot (`docs/view-snapshot.md`) in pure
+//! L4: renders report pages to PNG from a viewer snapshot (`docs/dev/interface.md`, "The snapshot") in pure
 //! Rust, so agents can look at a page without Power BI Desktop (`report.render`,
 //! `bicraft-cli render`). The drawing is a port of the live viewer's (`crates/view/src/page.html`):
 //! same layout, theme, evaluated data, slicer selections, images, text boxes, titles, conditional
 //! formatting and backgrounds. Rasterization: tiny-skia; glyphs: skrifa over the system's
-//! fonts (Segoe UI…) with the bundled Selawik (SIL OFL) as fallback. See `docs/render.md`.
+//! fonts (Segoe UI…) with the bundled Selawik (SIL OFL) as fallback. See `docs/dev/render.md`.
 //!
 //! The renderer only reads JSON: it depends on no other bicraft crate.
 #![deny(
@@ -27,10 +27,12 @@ pub mod chart_pack;
 mod charts;
 mod clear;
 pub mod continents;
+pub mod crowd;
 pub mod cuts;
 mod data;
 pub mod decomp;
 pub mod direction;
+mod dots;
 mod error_text;
 pub mod face_server;
 pub mod fallback;
@@ -41,9 +43,11 @@ pub mod forecast;
 pub mod further;
 pub mod gantt;
 pub mod geo;
+mod heat;
 pub mod hits;
 pub mod hover;
 mod icc;
+pub mod identity;
 mod imgs;
 pub mod inks;
 mod item_scroll;
@@ -54,19 +58,25 @@ pub mod limits;
 pub mod lines;
 pub mod look;
 mod maps;
+pub mod motif;
 mod nothing;
 pub mod own_hits;
+mod own_words;
 mod parts;
 mod past;
 mod pdf;
 pub mod pdf_read;
 pub mod phone;
+pub mod phone_page;
+pub mod pictures;
 mod pie_labels;
 pub mod places;
 mod readable;
+pub mod recompose;
 pub mod regions;
 mod ribbon;
 mod room;
+pub mod row_set;
 mod runs;
 mod sampling;
 mod shapes;
@@ -75,14 +85,17 @@ mod slicers;
 pub mod spec;
 mod state;
 pub mod states;
+mod strips;
 mod tables;
 mod timeaxis;
 mod told;
 pub mod towns;
 mod ttf_subset;
+pub mod value_icons;
 pub mod visual_words;
 pub mod without;
 pub mod words;
+pub mod zones;
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -105,9 +118,10 @@ use crate::data::{Ctx, Fmt, PT, arr, auto_title, clampf, fit_of, get, img_of, ke
 pub use crate::data::{clip, mark_texts, sort_keys_of};
 pub use crate::fmt::{date_label, infinite_name, number_text_ungrouped, value_text, visual_date_format};
 pub use crate::fonts::{
-    BUNDLED_FALLBACKS, CARLITO_BOLD, CARLITO_BOLD_ITALIC, CARLITO_ITALIC, CARLITO_REGULAR, Font, FontBook,
-    NOTO_EMOJI, NOTO_SANS_BOLD, NOTO_SANS_MATH, NOTO_SANS_MONO, NOTO_SANS_REGULAR, NOTO_SANS_SYMBOLS,
-    NOTO_SANS_SYMBOLS2, SELAWIK_BOLD, SELAWIK_LIGHT, SELAWIK_REGULAR, SELAWIK_SEMIBOLD, system_font_dirs,
+    BUNDLED_FALLBACKS, BUNDLED_SCRIPTS, CARLITO_BOLD, CARLITO_BOLD_ITALIC, CARLITO_ITALIC, CARLITO_REGULAR,
+    Font, FontBook, NOTO_EMOJI, NOTO_SANS_BOLD, NOTO_SANS_MATH, NOTO_SANS_MONO, NOTO_SANS_REGULAR,
+    NOTO_SANS_SYMBOLS, NOTO_SANS_SYMBOLS2, SELAWIK_BOLD, SELAWIK_LIGHT, SELAWIK_REGULAR, SELAWIK_SEMIBOLD,
+    system_font_dirs,
 };
 /// The points a chart over a continuous axis draws, from which the engine cuts its rows
 /// (`visual.rows`, #35).
@@ -213,11 +227,11 @@ pub struct RenderOptions {
     pub raw: bool,
     /// Draw upright text with subpixel (LCD, RGB stripes) antialiasing where it lands on opaque
     /// pixels, for a page shown 1:1 on a screen of low DPI (the app's pages, `crates/ui`); off by
-    /// default: files, goldens and PDF keep grayscale text (docs/render.md, "Subpixel text").
+    /// default: files, goldens and PDF keep grayscale text (docs/dev/render.md, "Subpixel text").
     pub lcd_text: bool,
     /// Draw the page with the high-contrast palette (`Rgb::high_contrast`: black page, white
     /// text, bright series colours; images unchanged): the app's view-only option, never
-    /// written to a file (docs/render.md, "High contrast").
+    /// written to a file (docs/dev/render.md, "High contrast").
     pub high_contrast: bool,
     /// Where the reader's pointer is: that button, shape or navigator button is drawn in its
     /// hover (or press) state ([`states::Pointer`]); `None` for files and exports.
@@ -254,12 +268,17 @@ pub struct RenderOptions {
     /// The author's grid (the app's View › Gridlines): dots over the page background and image,
     /// under the visuals; `None` for files and exports, never written to a file.
     pub grid: Option<GridDots>,
+    /// Only this part of the page (its left, top, width and height in report pixels): what a window shows of a
+    /// page brought far nearer. The image is that part, and so are its hits' places; `None`: the whole page.
+    pub part: Option<[f32; 4]>,
     /// The picture is not drawn again as the reader scrolls (BIcraft's visuals in the HTML viewer): with
     /// `hits`, a legend out of room then has its "+7" but no scroll bar.
     pub still: bool,
     /// Leave the page's wallpaper, colour and image out: the picture is transparent where no visual
     /// draws (a visual's picture laid over a page drawn by others, the HTML viewer's).
     pub clear: bool,
+    /// The visuals of ours, by name, whose zones are told ([`PageImage::zones`]).
+    pub zones_of: Vec<String>,
 }
 
 /// The dots of the author's grid ([`RenderOptions::grid`]), in report pixels.
@@ -300,8 +319,10 @@ impl Default for RenderOptions {
             unread: HashMap::new(),
             today: None,
             grid: None,
+            part: None,
             still: false,
             clear: false,
+            zones_of: Vec::new(),
         }
     }
 }
@@ -309,12 +330,15 @@ impl Default for RenderOptions {
 /// How the note of a visual begins to say which of its filters could not be read.
 const FILTERS_IGNORED: &str = "filters ignored: ";
 
-/// Why visual `v` shows figures without some of its filters ([`VisualNote::unfiltered`]): in its data, or in the
-/// estimate of a key influencers visual.
+/// Why visual `v` shows figures without some of its filters ([`VisualNote::unfiltered`]): in its data, in the
+/// estimate of a key influencers visual, or in a text or a title that a measure gives.
 fn unfiltered(v: &Value) -> Option<String> {
+    let ignored = |d: &&Value| get(d, "filters_ignored") == &Value::Bool(true);
     [get(v, "data"), get(get(v, "key_influencers"), "estimate")]
         .into_iter()
-        .find(|d| sk(d, "status") == "ok" && get(d, "filters_ignored") == &Value::Bool(true))
+        .filter(|d| sk(d, "status") == "ok")
+        .chain([v])
+        .find(ignored)
         .map(|d| match sk(d, "filters_ignored_reason") {
             "" => "filters not applied".into(),
             why => data::clip(why, 600),
@@ -392,6 +416,8 @@ pub struct PageImage {
     pub hits: Vec<hits::Hit>,
     /// The line charts' plot areas, with their categories' tooltips ([`hover`]).
     pub plots: Vec<hover::Plot>,
+    /// Where the zones of the visuals asked for ([`RenderOptions::zones_of`]) stand on the page.
+    pub zones: Vec<zones::Zones>,
     /// Where the hits are, for a lookup at each move of the pointer ([`PageImage::hover`]).
     pub index: hover::Index,
     /// The tables' and matrices' body rows, drawn or scrolled out, when [`RenderOptions::hits`]
@@ -526,7 +552,7 @@ pub struct PdfDocument {
 
 /// Renders pages `pages` (indexes, in order) of `snapshot` to one PDF titled `title`: one PDF
 /// page per report page at its size, vector paths and real text with embedded font subsets
-/// (`docs/render.md`, "PDF"). `opts.scale` is the resolution of the images and of the parts
+/// (`docs/dev/render.md`, "PDF and printing"). `opts.scale` is the resolution of the images and of the parts
 /// placed as images (2 when 1 or less is given; at most 4).
 pub fn render_pdf(
     snapshot: &Value,
@@ -675,7 +701,7 @@ fn pdf_inner(
                         matches!(
                             o,
                             canvas::Op::Layer {
-                                body: canvas::LayerBody::Raster(_),
+                                body: canvas::LayerBody::Raster(..),
                                 ..
                             }
                         )
@@ -683,17 +709,21 @@ fn pdf_inner(
                     .count();
                 (ops, n)
             }
-            Some((canvas::LayerBody::Raster(pm), _)) => (
-                vec![canvas::Op::Image {
+            Some((canvas::LayerBody::Raster(pm, links), _)) => {
+                let mut ops = vec![canvas::Op::Image {
                     img: pm,
                     x: 0.0,
                     y: 0.0,
                     w: lw,
                     h: lh,
                     opacity: 1.0,
-                }],
-                1,
-            ),
+                }];
+                for (to, rect) in links {
+                    ops.push(canvas::Op::Begin(canvas::Part::Link { to, rect }));
+                    ops.push(canvas::Op::End);
+                }
+                (ops, 1)
+            }
             None => (Vec::new(), 0),
         };
         // the page's outline entry and structure element: its display name, else its name
@@ -814,7 +844,7 @@ const CHARTS: [&str; 25] = [
 /// Kinds whose body keeps its left and right in a visual that reads from right to left: a map's
 /// places, a picture, a shape or button with its own direction, a time line the app pans by its x.
 /// Their container (title, subtitle, padding) is turned all the same, and a text box aligns its
-/// paragraphs from the other side (docs/right-to-left.md).
+/// paragraphs from the other side (docs/dev/right-to-left.md).
 const UNTURNED: [&str; 9] = [
     "mapBubble",
     "mapFilled",
@@ -919,8 +949,14 @@ struct Drawn {
 }
 
 /// The page's wallpaper, background colour and image, under its visuals.
-fn page_ground(cv: &mut Canvas, page: &Value, ctx: &Ctx<'_>, images: &mut Images<'_>, (pw, ph): (f32, f32)) {
+fn page_ground(cv: &mut Canvas, page: &Value, ctx: &Ctx<'_>, images: &mut Images<'_>, of: &OfPage) {
+    let ((x0, y0), (pw, ph)) = ((-of.from.0, -of.from.1), of.whole);
     cv.fill(Rgb::WHITE, 1.0);
+    // high contrast: a black page under every visual. Its own colour could come out bright, and marks
+    // over the light cards of a picture would not show
+    if canvas::high_contrast_on() {
+        return;
+    }
     let wp = get(page, "wallpaper");
     let wp_alpha = opacity_of(get(wp, "transparency"));
     if let Some(c) = Rgb::from_value(get(wp, "color")) {
@@ -931,14 +967,14 @@ fn page_ground(cv: &mut Canvas, page: &Value, ctx: &Ctx<'_>, images: &mut Images
             && let Some(img) = images.get(&r.id)
         {
             let fit = fit_of(sk(v, "fit"));
-            image_layer(cv, &img, (r.w, r.h), fit, 0.0, 0.0, pw, ph, alpha);
+            image_layer(cv, &img, (r.w, r.h), fit, x0, y0, pw, ph, alpha);
         }
     };
     layer(cv, wp, wp_alpha);
     let page_bg = Rgb::from_value(get(page, "background")).unwrap_or(ctx.bg);
     cv.rect(
-        0.0,
-        0.0,
+        x0,
+        y0,
         pw,
         ph,
         page_bg,
@@ -946,6 +982,16 @@ fn page_ground(cv: &mut Canvas, page: &Value, ctx: &Ctx<'_>, images: &mut Images
     );
     let bi = get(page, "background_image");
     layer(cv, bi, opacity_of(get(bi, "transparency")));
+}
+
+/// Rows of premultiplied RGBA pixels (a part of [`PageImage::rgba`]) as a PNG `width` pixels wide; `None` when
+/// they are not whole rows.
+pub fn png_of(width: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    let row = usize::try_from(width).ok()?.checked_mul(4)?;
+    let rows = rgba.len().checked_div(row)?;
+    let size = tiny_skia::IntSize::from_wh(width, u32::try_from(rows).ok()?)?;
+    let pixels = tiny_skia::Pixmap::from_vec(rgba.to_vec(), size)?;
+    pixels.encode_png().ok()
 }
 
 fn render_inner(
@@ -989,6 +1035,7 @@ fn render_inner(
         index: hover::Index::new(&cv.hits, cv.w, cv.h),
         hits: std::mem::take(&mut cv.hits),
         plots: std::mem::take(&mut cv.plots),
+        zones: std::mem::take(&mut cv.told_zones),
         grids,
         rgba,
     })
@@ -1045,6 +1092,35 @@ fn with_data(v: &Value, data: &Value) -> Value {
     Value::Object(o)
 }
 
+/// What a canvas holds of its page.
+struct OfPage {
+    /// The page's size, and the place of it that is the canvas's corner.
+    whole: (f32, f32),
+    from: (f32, f32),
+}
+
+impl OfPage {
+    /// The page `whole`, or the `part` asked of it, and the size of its canvas.
+    fn new(whole: (f32, f32), part: Option<[f32; 4]>) -> (OfPage, (f32, f32)) {
+        let all = (
+            OfPage {
+                whole,
+                from: (0.0, 0.0),
+            },
+            whole,
+        );
+        let Some([x, y, w, h]) = part.filter(|p| p.iter().all(|n| n.is_finite())) else {
+            return all;
+        };
+        let from = (x.clamp(0.0, whole.0), y.clamp(0.0, whole.1));
+        let size = (w.min(whole.0 - from.0), h.min(whole.1 - from.1));
+        if size.0 < 1.0 || size.1 < 1.0 {
+            return all;
+        }
+        (OfPage { whole, from }, size)
+    }
+}
+
 fn draw_page(
     snap: &Value,
     index: usize,
@@ -1063,16 +1139,20 @@ fn draw_page(
     let ph = clampf(nk(page, "height", 720.0) as f32, 1.0, 20_000.0);
     let mut scale = clampf(opts.scale, 0.05, 8.0);
     let max_px = opts.max_pixels.clamp(1, 200_000_000) as f32;
-    if pw * ph * scale * scale > max_px {
+    let (of, (cw, ch)) = OfPage::new((pw, ph), opts.part);
+    if cw * ch * scale * scale > max_px {
         // a little under the cap: the canvas rounds its size up
-        scale = (max_px / (pw * ph)).sqrt() * 0.995;
+        scale = (max_px / (cw * ch)).sqrt() * 0.995;
     }
-    let mut cv = Canvas::new(pw, ph, scale).ok_or(RenderError::TooLarge)?;
+    let mut cv = Canvas::new(cw, ch, scale).ok_or(RenderError::TooLarge)?;
     cv.set_lcd_text(opts.lcd_text);
     let mut ctx = Ctx::new(snap, fonts, opts.culture.as_deref());
+    ctx.styled = get(get(get(snap, "report"), "identity"), "current").is_string();
+    ctx.assets = Some(assets);
     ctx.pointer = opts.pointer.clone();
     ctx.gantt = opts.gantt.clone();
     ctx.scroll = opts.scroll.clone();
+    ctx.zones_of.clone_from(&opts.zones_of);
     ctx.whole_trees = opts.whole_trees;
     ctx.read_further = opts.read_further.clone();
     ctx.still = opts.still;
@@ -1086,7 +1166,7 @@ fn draw_page(
     };
 
     if !opts.clear {
-        page_ground(&mut cv, page, &ctx, &mut images, (pw, ph));
+        page_ground(&mut cv, page, &ctx, &mut images, &of);
     }
     if let Some(g) = &opts.grid {
         grid_dots(&mut cv, g, pw, ph);
@@ -1221,7 +1301,15 @@ fn draw_page(
             }
         }
         let first_text = cv.texts.len();
-        let mut note = draw_visual(&mut cv, v, &ctx, &mut images, opts, sk(page, "name"), opacity);
+        let mut note = draw_visual(
+            &mut cv,
+            v,
+            &ctx,
+            &mut images,
+            opts,
+            (sk(page, "name"), &of),
+            opacity,
+        );
         if let Some(values) = told.values {
             cv.values(values);
         }
@@ -1255,7 +1343,7 @@ fn font_from(spec: &data::FontSpec, ctx: &Ctx<'_>, size: f32, default_weight: u1
 
 /// A KPI's title line box under the Fluent 2 base theme, by its text size: Power BI Desktop
 /// 2.161.732.0 drew 12, 16, 20, 24 and 32 px KPI titles on 14, 18, 22, 26.66 and 34.66 px lines
-/// (docs/render.md, *KPI title lines*), where other visuals' titles keep 1.42 times their size.
+/// (docs/dev/render.md, *Titles, subtitles and dividers*), where other visuals' titles keep 1.42 times their size.
 /// Between two measured sizes the line is interpolated, beyond them it keeps the nearest one's
 /// extra height.
 const FLUENT2_KPI_TITLE_LINES: [(f32, f32); 5] = [
@@ -1280,6 +1368,13 @@ fn fluent2_kpi_title_line(size: f32) -> f32 {
     prev.map_or(size, |(s, l)| size + (l - s))
 }
 
+/// A link to page `to` from page `from`, when it is another one.
+pub(crate) fn other_page(to: &str, from: &str) -> Option<canvas::LinkTo> {
+    (!to.is_empty() && to != from).then(|| canvas::LinkTo::Page(to.to_string()))
+}
+
+/// The title or subtitle `text` of a visual, in language `lang` when it is not the document's.
+#[allow(clippy::too_many_arguments)]
 fn draw_header_line(
     cv: &mut Canvas,
     ctx: &Ctx<'_>,
@@ -1290,6 +1385,7 @@ fn draw_header_line(
     left: f32,
     right: f32,
     default_weight: u16,
+    lang: Option<&'static str>,
 ) {
     let f = font_from(&t.font, ctx, t.size, default_weight);
     let s = ctx.fonts.fit(&f, text, (right - left).max(0.0));
@@ -1301,6 +1397,7 @@ fn draw_header_line(
     // the title is the heavier of the two
     cv.begin_part(canvas::Part::Header {
         title: default_weight >= 600,
+        lang,
     });
     cv.text(
         ctx.fonts,
@@ -1321,7 +1418,7 @@ fn draw_visual(
     ctx: &Ctx<'_>,
     images: &mut Images<'_>,
     opts: &RenderOptions,
-    page_name: &str,
+    (page_name, of): (&str, &OfPage),
     opacity: f32,
 ) -> VisualNote {
     let typ = sk(v, "type").to_string();
@@ -1336,11 +1433,12 @@ fn draw_visual(
         render_ms: None,
         texts: 0..0,
     };
-    let (pw, ph) = (page.w, page.h);
+    let (pw, ph) = of.whole;
     let w = clampf(nk(v, "width", 1.0) as f32, 1.0, (pw * 4.0).max(1.0));
     let h = clampf(nk(v, "height", 1.0) as f32, 1.0, (ph * 4.0).max(1.0));
-    let (x, y) = (nk(v, "x", 0.0) as f32, nk(v, "y", 0.0) as f32);
-    if x >= pw || y >= ph || x + w <= 0.0 || y + h <= 0.0 {
+    let x = nk(v, "x", 0.0) as f32 - of.from.0;
+    let y = nk(v, "y", 0.0) as f32 - of.from.1;
+    if x >= page.w || y >= page.h || x + w <= 0.0 || y + h <= 0.0 {
         note.status = "skipped";
         note.note = Some("outside the page".into());
         return note;
@@ -1352,6 +1450,9 @@ fn draw_visual(
     };
     let rtl = reads_rtl(v);
     cv.set_mirrored(rtl);
+    if !rtl {
+        cv.set_unturned();
+    }
     // high contrast: this visual's data colours, told apart by hatching, shape and dash
     let _marks = inks::MarkScope::new();
     ctx.ix.enter(page_name, v, ctx.identity);
@@ -1373,8 +1474,25 @@ fn draw_visual(
         // Desktop draws no title over a key influencers visual unless it has one
         f.title.show = false;
     }
-    // background, border
+    // shadow, background, border
     let radius = f.border.2;
+    if let Some((dx, dy, blur, ink, opacity)) = f.shadow
+        && !canvas::high_contrast_on()
+    {
+        let steps = if blur > 0.0 { 8 } else { 1 };
+        for k in 1..=steps {
+            let grow = if blur > 0.0 { blur * k as f32 / 8.0 } else { 0.0 };
+            page.round_rect(
+                x + dx - grow,
+                y + dy - grow,
+                w + 2.0 * grow,
+                h + 2.0 * grow,
+                radius + grow,
+                Some((ink, opacity / steps as f32)),
+                None,
+            );
+        }
+    }
     if f.bg_show {
         cv.round_rect(0.0, 0.0, w, h, radius, Some((f.bg, f.bg_alpha)), None);
         if let Some(r) = &f.bg_img
@@ -1384,14 +1502,15 @@ fn draw_visual(
         }
     }
     if f.border.0 {
+        let line = f.border_width;
         cv.round_rect(
-            0.5,
-            0.5,
-            w - 1.0,
-            h - 1.0,
+            line / 2.0,
+            line / 2.0,
+            w - line,
+            h - line,
             radius,
             None,
-            Some((f.border.1, 1.0, None)),
+            Some((f.border.1, line, None)),
         );
     }
     // container padding: the report's (or theme's), else the viewer's defaults
@@ -1409,18 +1528,19 @@ fn draw_visual(
     let mut hy = pt;
     // an automatic title over an empty subtitle, on a chart: the title keeps the values and the
     // subtitle takes "by Region", as Power BI Desktop 2.160.1233.0 drew its Fluent 2 base theme's
-    // charts (docs/render.md, "Fluent 2 base theme")
+    // charts (docs/dev/render.md, "Titles, subtitles and dividers")
     let auto = f.title.text.is_empty() && sk(v, "title").is_empty();
+    let own_words = told::written_in(ctx);
     let parts = (f.title.show && auto && f.sub.show && f.sub.text.is_empty() && CHARTS.contains(&kname))
         .then(|| data::auto_title_parts(v, &ctx.loc));
     // an automatic title without a "by" part ("Margin %", "Total and Goal" on a gauge) keeps no
     // subtitle: Power BI Desktop 2.161.732.0 drew none on gauges and a filled map under its
-    // Fluent 2 base theme (docs/render.md, "Desktop capture of the render test report")
+    // Fluent 2 base theme (docs/dev/render.md, "Titles, subtitles and dividers")
     let bare = parts.as_ref().is_some_and(|(_, by)| by.is_empty());
     let split = parts.filter(|(head, by)| !head.is_empty() && !by.is_empty());
     // a Fluent 2 table or matrix: its title shares the line of the action buttons, which keep
-    // their place, and the grid does not move (Power BI Desktop 2.161.732.0, docs/render.md "Line
-    // shapes, tables and slicers"); a subtitle or divider keeps the usual stacked header
+    // their place, and the grid does not move (Power BI Desktop 2.161.732.0, docs/dev/render.md "Titles, subtitles
+    // and dividers"); a subtitle or divider keeps the usual stacked header
     let band = ctx.fluent2 && !ctx.classic && matches!(kname, "table" | "matrix");
     let band_title = band && (!f.sub.show || f.sub.text.is_empty()) && !f.divider.0;
     if f.title.show && band_title {
@@ -1442,6 +1562,7 @@ fn draw_visual(
                 pl,
                 (w - pr - buttons).max(pl),
                 600,
+                own_words.filter(|_| auto),
             );
         }
     } else if f.title.show {
@@ -1472,6 +1593,7 @@ fn draw_visual(
                 pl,
                 w - pr,
                 600,
+                own_words.filter(|_| auto),
             );
             hy += th;
             top = hy;
@@ -1507,6 +1629,7 @@ fn draw_visual(
                 pl,
                 w - pr,
                 400,
+                own_words.filter(|_| f.sub.text.is_empty()),
             );
             hy += sh;
             top = hy;
@@ -1626,7 +1749,8 @@ fn draw_visual(
             // Power BI (docs/formats/spec-visual.md)
             None if get(v, "spec").is_object() => {
                 let ds = data::dataset(v, ctx);
-                match spec::spec_body(&mut body, v, &ds, b, ctx) {
+                let draw = |cv: &mut Canvas, b: Bx| spec::spec_body(cv, v, &ds, b, ctx);
+                match identity::within(&mut body, v, b, ctx, draw) {
                     // what it leaves out past its limits, as it says itself
                     Ok(left) => note.note = left,
                     Err(e) => {
@@ -1640,7 +1764,8 @@ fn draw_visual(
             // as their TypeScript draws them in Power BI (docs/formats/chart-pack.md)
             None if get(v, "chart_pack").is_object() => {
                 let ds = data::dataset(v, ctx);
-                match chart_pack::body(&mut body, v, &ds, b, ctx) {
+                let draw = |cv: &mut Canvas, b: Bx| chart_pack::body(cv, v, &ds, b, ctx);
+                match identity::within(&mut body, v, b, ctx, draw) {
                     // what it leaves out past its limits, as it says itself
                     Ok(left) => note.note = left,
                     Err(e) => {
@@ -1654,7 +1779,8 @@ fn draw_visual(
             // docs/formats/bicraft-visuals.md), laid out as their TypeScript lays them out
             None if get(v, "bicraft_visual").is_object() => {
                 let ds = data::dataset(v, ctx);
-                match bvis::body(&mut body, v, &ds, b, ctx) {
+                let draw = |cv: &mut Canvas, b: Bx| bvis::body(cv, v, &ds, b, ctx);
+                match identity::within(&mut body, v, b, ctx, draw) {
                     // what it leaves out past its limits, as it says itself
                     Ok(left) => note.note = left,
                     Err(e) => {
@@ -1704,7 +1830,7 @@ fn draw_visual(
                 if keyinf::key_influencers_body(&mut body, v, b, ctx) {
                     note.status = "estimate";
                     note.note = Some(
-                        "BIcraft's own estimate, not Power BI's result (docs/key-influencers.md)".into(),
+                        "BIcraft's own estimate, not Power BI's result (docs/dev/key-influencers.md)".into(),
                     );
                 } else {
                     note.status = "placeholder";
@@ -1754,6 +1880,7 @@ fn draw_visual(
                 let ds = data::dataset(v, ctx);
                 let mut unread = None;
                 let b = say_unread(&mut body, v, &ds, b, ctx, &mut unread);
+                let b = heat::line(&mut body, &ds, b, &f, ctx, false);
                 let out = if k == "mapShape" {
                     maps::shape_map(&mut body, v, &ds, b, &f, ctx)
                 } else {
@@ -1902,10 +2029,20 @@ fn draw_visual(
                 "PageNavigation" => Some(sk(b, "page"))
                     .filter(|p| !p.is_empty())
                     .map(|p| canvas::LinkTo::Page(p.to_string())),
+                // a file has no reader's state: the page where the bookmark or the details are, when it is another
+                "Drillthrough" => Some(sk(b, "page")).and_then(|p| other_page(p, page_name)),
+                "Bookmark" => {
+                    let named = sk(b, "bookmark");
+                    let to = ctx
+                        .bookmarks
+                        .iter()
+                        .find(|x| !named.is_empty() && x.name == named);
+                    to.and_then(|x| other_page(&x.page, page_name))
+                }
                 _ => None,
             });
         let (bw, bh) = (body.w, body.h);
-        cv.link(to, (pl, ly, bw, bh), |cv| cv.draw(&body, pl, ly, body_alpha));
+        cv.link(to, (pl, ly, bw, bh), |cv| cv.draw_once(body, pl, ly, body_alpha));
     }
     if empty_prompt {
         // under the title when there is one
@@ -1953,8 +2090,8 @@ fn draw_visual(
             );
         }
     }
-    page.draw(&cv, x, y, opacity);
-    note.faint_labels = std::mem::take(&mut cv.faint);
+    note.faint_labels.clone_from(&cv.faint);
+    page.draw_once(cv, x, y, opacity);
     note
 }
 
@@ -1997,6 +2134,7 @@ fn say_unread(
     ctx: &Ctx<'_>,
     note: &mut Option<String>,
 ) -> Bx {
+    add_note(note, ds.crowd.as_ref().and_then(heat::note));
     let why = ctx.unread_of().or_else(|| further::first_only(v, ds.truncated));
     let Some(u) = further::Unread::of(get(v, "data"), why) else {
         return b;
@@ -2015,7 +2153,8 @@ fn background_hit(cv: &mut Canvas, ctx: &Ctx<'_>, v: &Value, w: f32, h: f32) {
     let (page, visual) = ctx.ix.page_visual();
     let action = if get(get(v, "interaction"), "selected").is_object() {
         hits::HitAction::Send {
-            action: serde_json::json!({"action": "select", "page": page, "visual": visual, "point": null}),
+            action: serde_json::json!({"action": "select", "page": page, "visual": visual, "point": null})
+                .into(),
             ctrl: false,
         }
     } else {
@@ -2073,7 +2212,10 @@ fn draw_body(cv: &mut Canvas, ds: &data::Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>,
         "waterfall" => charts::waterfall_chart(cv, ds, b, f, ctx),
         "ribbon" => ribbon::ribbon_chart(cv, ds, b, f, ctx),
         "treemap" => parts::treemap_chart(cv, ds, b, f, ctx),
-        "scatter" => charts::scatter_chart(cv, ds, b, f, ctx),
+        "scatter" => {
+            let b = heat::line(cv, ds, b, f, ctx, true);
+            charts::scatter_chart(cv, ds, b, f, ctx)
+        }
         "decomp" => decomp::decomp_body(cv, v, ds, b, ctx),
         _ => bodies::placeholder(cv, v, b, ctx),
     }
@@ -2081,8 +2223,7 @@ fn draw_body(cv: &mut Canvas, ds: &data::Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>,
 
 /// A custom visual (the snapshot's `custom_visual`): BIcraft never runs a visual's JavaScript,
 /// so it draws the labelled box of [`bodies::placeholder`] with the package's icon above its
-/// display name, then a line per data role with the fields it holds (docs/render.md, "Custom
-/// visuals").
+/// display name, then a line per data role with the fields it holds (docs/dev/render.md, "Custom visuals").
 fn custom_visual_placeholder(
     cv: &mut Canvas,
     v: &Value,
@@ -2235,7 +2376,7 @@ fn button_fallback(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
 }
 
 /// Small multiples under the Fluent 2 base theme, as Power BI Desktop 2.161.732.0 drew them
-/// (docs/render.md "Third reading"): 25 px between two panels' plots, parted by a 1 px #D1D1D1
+/// (docs/dev/render.md "Small multiples"): 25 px between two panels' plots, parted by a 1 px #D1D1D1
 /// rule 12 px after the first, from 11 px above the panel titles to 11 px under the plots; the
 /// panel titles 12 px, 5 px into the panel.
 const SM_FLUENT2_GAP: f32 = 25.0;
@@ -2348,6 +2489,7 @@ fn small_multiples(cv: &mut Canvas, ds: &data::Dataset, b: Bx, f: &Fmt, ctx: &Ct
     let whole = data::Dataset {
         cols: without(&ds.cols, ci),
         rows: ds.rows.iter().map(|r| without(r, ci)).collect(),
+        multiples: ds.multiples.clone(),
         ..data::Dataset::default()
     };
     let cd = data::chart_data(
@@ -2505,8 +2647,7 @@ fn multiples_grid(cv: &mut Canvas, ds: &data::Dataset, b: Bx, f: &Fmt, ctx: &Ctx
     let shift = |c: usize| panel_col(ci, c);
     let mut sub = panel_format(f, ci);
     // the panels share one value scale and draw its labels once: beside each row's first panel,
-    // or under the last row for bars (Power BI Desktop 2.161.732.0, docs/render.md "Desktop
-    // capture of the render test report")
+    // or under the last row for bars (Power BI Desktop 2.161.732.0, docs/dev/render.md "Small multiples")
     let n_shown = end.saturating_sub(first);
     // a panel's error bars: the bounds of its own rows; none on a stacked chart, whose panels
     // would lose their one scale (`limits`: `error_multiples`)

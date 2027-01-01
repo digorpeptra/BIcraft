@@ -29,7 +29,7 @@ fn io(path: &Path, source: std::io::Error) -> Error {
 ///
 /// The tree is read one folder level at a time, the folders of a level by several threads (each
 /// lists its folders and reads their files): a PBIR report keeps every visual in a folder of its
-/// own, and on Windows each open costs far more than the bytes (docs/benchmarks.md, G23).
+/// own, and on Windows each open costs far more than the bytes (docs/history/benchmarks-log.md, G23).
 pub(crate) fn collect(root: &Path) -> Result<Vec<(String, Vec<u8>)>, Error> {
     let meta = std::fs::metadata(root).map_err(|e| io(root, e))?;
     if !meta.is_dir() {
@@ -54,6 +54,9 @@ pub(crate) fn collect(root: &Path) -> Result<Vec<(String, Vec<u8>)>, Error> {
             });
         }
         let mut next = Vec::new();
+        if depth == 2 {
+            bicraft_env::pause::here("the pages are listed, to be read");
+        }
         for listed in parallel_map(&level, |(dir, rel)| read_folder(dir, rel, &count)) {
             let listed = listed?;
             out.extend(listed.files);
@@ -127,9 +130,7 @@ fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Ve
     let workers = if items.len() < PARALLEL_MIN_ITEMS {
         1
     } else {
-        std::thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .min(MAX_WORKERS)
+        bicraft_env::threads::processors().min(MAX_WORKERS)
     };
     if workers <= 1 {
         return items.iter().map(&f).collect();
@@ -192,6 +193,7 @@ fn walk_names(dir: &Path, rel: &str, depth: usize, out: &mut Vec<String>) -> Res
         let child = format!("{rel}/{name}");
         let ty = entry.file_type().map_err(|e| io(&entry.path(), e))?;
         if ty.is_dir() {
+            bicraft_env::pause::here("a folder is listed, to be replaced");
             walk_names(&entry.path(), &child, depth + 1, out)?;
         } else if ty.is_file() {
             out.push(child);

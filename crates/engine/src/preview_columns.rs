@@ -192,6 +192,9 @@ thread_local! {
     pub(crate) static LOOKED_UP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// Microseconds of a day.
+const DAY_MICROS: i64 = 86_400_000_000;
+
 /// What tells a cell apart: what is written of it (two dates of one second are written alike).
 #[derive(Debug, PartialEq, Eq, Hash)]
 enum Ident<'a> {
@@ -199,7 +202,7 @@ enum Ident<'a> {
     Bool(bool),
     Whole(i64),
     Real(u64),
-    /// A date: twice its seconds since 1899-12-30, and one for a time under a second past them.
+    /// A date: its microseconds since 1899-12-30.
     Date(i64),
     Text(Cow<'a, str>),
 }
@@ -234,14 +237,8 @@ impl Ident<'_> {
             CellValue::Decimal(n) => Ident::number(*n as f64 / 10_000.0),
             CellValue::Bool(b) => Ident::Bool(*b),
             // (`ole_to_iso`)
-            CellValue::DateTime(x) if x.is_finite() && x.abs() <= 3_000_000.0 => {
-                let days = x.floor();
-                let ms = ((x - days) * 86_400_000.0).round() as i64;
-                let ms = (days as i64).saturating_mul(86_400_000).saturating_add(ms);
-                let half = i64::from(ms.rem_euclid(86_400_000) != 0);
-                Ident::Date(ms.div_euclid(1000).saturating_mul(2).saturating_add(half))
-            }
-            CellValue::DateTime(_) => Ident::Blank,
+            CellValue::DateTime(x) => bicraft_locale::calendar::moment_of_serial(*x)
+                .map_or(Ident::Blank, |(day, us)| Ident::Date(day * DAY_MICROS + us)),
         }
     }
 
@@ -267,7 +264,7 @@ impl Ident<'_> {
         match self {
             Ident::Whole(n) => Some(*n as f64),
             Ident::Real(bits) => Some(f64::from_bits(*bits)).filter(|x| x.is_finite()),
-            Ident::Date(half) => Some(half.div_euclid(2) as f64 / 86_400.0),
+            Ident::Date(us) => Some(*us as f64 / DAY_MICROS as f64),
             // (a text may be a date's)
             Ident::Text(t) => bicraft_render::place_of(&Value::String(t.to_string())),
             Ident::Blank | Ident::Bool(_) => None,
@@ -380,6 +377,25 @@ impl ColumnRows {
     pub(super) fn texts_only(&self, f: usize) -> bool {
         match self.fields.get(f) {
             Some(Cells::Values(_, values)) => super::texts_only(values.iter()),
+            _ => false,
+        }
+    }
+
+    /// The texts among the values of field `f` that write a date.
+    pub(super) fn dated_texts(&self, f: usize) -> std::collections::BTreeSet<&str> {
+        match self.fields.get(f) {
+            Some(Cells::Values(_, values)) => super::dated_texts(values.iter()),
+            _ => Default::default(),
+        }
+    }
+
+    /// Whether some value of field `f` is NaN.
+    pub(super) fn has_nan(&self, f: usize) -> bool {
+        match self.fields.get(f) {
+            Some(Cells::Numbers(n)) => n.numbers.iter().any(|x| x.is_nan()),
+            Some(Cells::Values(_, values)) => {
+                values.iter().any(|v| super::out_num(v).is_some_and(f64::is_nan))
+            }
             _ => false,
         }
     }
@@ -1190,6 +1206,42 @@ pub(super) fn column(values: impl Iterator<Item = Out>) -> Cells {
     let mut made = Made::default();
     values.for_each(|o| made.push(o));
     made.cells()
+}
+
+/// [`column`] of `n` rows whose values are those of `codes` different ones, `code` telling which each row has and
+/// `value` what it is: a text that rows share is made once.
+pub(super) fn coded(
+    n: usize,
+    codes: usize,
+    code: impl Fn(usize) -> u32,
+    value: impl Fn(u32) -> Out,
+) -> Cells {
+    let mut known = vec![u32::MAX; codes];
+    let (mut first, mut of) = (Vec::new(), Vec::with_capacity(n));
+    for i in 0..n {
+        let c = code(i);
+        let next = u32::try_from(first.len()).unwrap_or(u32::MAX);
+        let at = match known.get_mut(c as usize) {
+            Some(at) if *at != u32::MAX => *at,
+            Some(at) => {
+                *at = next;
+                first.push(c);
+                next
+            }
+            None => {
+                first.push(c);
+                next
+            }
+        };
+        of.push(at);
+    }
+    match column(first.iter().map(|c| value(*c))) {
+        Cells::Values(own, values) => {
+            let place = |at: &u32| own.get(*at as usize).copied().unwrap_or(u32::MAX);
+            Cells::Values(of.iter().map(place).collect(), values)
+        }
+        _ => column((0..n).map(|i| value(code(i)))),
+    }
 }
 
 #[cfg(test)]

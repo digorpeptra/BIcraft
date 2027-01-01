@@ -3,7 +3,7 @@
 //!
 //! A table by the town, the birth date and the name of ten million members reads the dates and names of the
 //! few members of its first towns: a map of every key to its date and its name cost more than the rest of
-//! the question (`docs/storage-engine.md`, "The first rows of many groups").
+//! the question (`docs/dev/engine.md`, "Relationships and big dimensions").
 //!
 //! Role: find column relationship (fast-path)
 

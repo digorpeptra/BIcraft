@@ -10,7 +10,7 @@
 //! same.
 //!
 //! Whether a button is enabled comes from the session: every snapshot carries the reasons the
-//! editor's disabled commands give (`commands.disabled`, `docs/view-snapshot.md`), computed by
+//! editor's disabled commands give (`commands.disabled`, `docs/dev/interface.md`, "What a snapshot holds"), computed by
 //! `Session::command_enabled` where the session runs (the desktop's engine, the server), and the
 //! UI adds the read-only role on top ([`enabled`]).
 
@@ -317,7 +317,7 @@ impl Cmd {
 }
 
 /// The registry's chords a browser never hands to a page (Ctrl+N opens a browser window), with
-/// the chord the app takes instead there (docs/webui.md, "Keyboard in the browser"). F5 is not
+/// the chord the app takes instead there (docs/dev/interface.md, "Keyboard in the browser"). F5 is not
 /// here: the browser shell stops the browser's reload, so F5 stays F5.
 pub const BROWSER_CHORDS: &[(&str, &str)] = &[("Ctrl+N", "Alt+N")];
 
@@ -360,6 +360,13 @@ pub struct Context<'a> {
     pub reader: bool,
 }
 
+/// The commands that tell what the session's editors do, which a server serves to no reader (`EDITORS_COMMANDS` of
+/// the server): a reader's palette has none of them.
+pub const EDITORS: &[&str] = &["edit.history", "recovery.list", "view.interactions"];
+
+/// Why a reader has none of [`EDITORS`].
+const NOT_A_READERS: &str = "read-only access: this command tells what the editors do";
+
 /// Whether command `id` can run now (`Ok`), or why not. The snapshot's `commands.disabled`
 /// (the session's own answer, `Session::command_enabled` for an editor) decides; a snapshot
 /// without it (an older server) falls back on the needs the snapshot shows. A reader is refused
@@ -372,6 +379,9 @@ pub fn enabled(id: &str, cx: Context<'_>) -> Result<(), String> {
         return Err("open a file first".to_string());
     }
     if cx.reader {
+        if EDITORS.contains(&id) {
+            return Err(NOT_A_READERS.into());
+        }
         match cmd.effect {
             Effect::Mutating => return Err("read-only access: this command changes the session".into()),
             Effect::Opens if dirty(cx.snap) => {
@@ -503,8 +513,13 @@ pub fn group_fr(group: &str) -> Option<&'static str> {
         "Tests" => "Tests",
         "Language" => "Langue",
         "Preview" => "Aperçu",
+        "Macros" => "Macros",
+        "Macros window" => "Fenêtre Macros",
         "Page view" => "Affichage de la page",
         "Themes" => "Thèmes",
+        "Identity" => "Identité",
+        "Zones" => "Zones",
+        "Style" => "Style",
         "Mobile layout" => "Disposition mobile",
         "Type" => "Type",
         "Arrange" => "Organiser",
@@ -580,6 +595,15 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "source.sign_out" => "Se déconnecter d'une source de données",
         "source.proxy" => "Proxy du réseau",
         "view.kept" => "Gardé sur cet ordinateur",
+        "macro.record" => "Enregistrer une macro",
+        "macro.stop" => "Arrêter l'enregistrement",
+        "macro.list" => "Macros",
+        "macro.get" => "Afficher une macro",
+        "macro.check" => "Aperçu d'une macro",
+        "macro.run" => "Exécuter une macro",
+        "macro.save" => "Ajouter un fichier de macro",
+        "macro.edit" => "Modifier une macro",
+        "macro.remove" => "Supprimer une macro",
         "table.enter_data" => "Entrer des données",
         "table.entered_data" => "Modifier les données",
         "table.import" => "Importer une table",
@@ -723,7 +747,18 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "view.set_culture" => "Afficher les traductions",
         "view.set_as_of" => "Date de référence",
         "view.set_direct_query" => "Sources DirectQuery",
+        "report.live_refresh" => "Actualisation en direct",
         "theme.get" => "Thème actuel",
+        "identity.list" => "Identités visuelles",
+        "identity.apply" => "Identité visuelle",
+        "visual.icons" => "Icônes des valeurs",
+        "visual.propose_icons" => "Proposer des icônes",
+        "zones.same" => "Mêmes zones que",
+        "zones.align" => "Même zone de graphique",
+        "identity.save" => "Enregistrer l'identité",
+        "identity.delete" => "Supprimer une identité",
+        "identity.import" => "Importer une identité",
+        "identity.export" => "Exporter une identité",
         "theme.import" => "Rechercher des thèmes",
         "theme.export" => "Enregistrer le thème actuel",
         "theme.remove" => "Réinitialiser le thème",
@@ -731,6 +766,7 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "theme.set_text_classes" => "Classes de texte",
         "theme.set_visual_style" => "Styles des visuels",
         "theme.customize" => "Personnaliser le thème actuel",
+        "theme.from_visual" => "Thème depuis le visuel",
         "visual.set_position" => "Position et taille",
         "visual.place" => "Caler sur la grille",
         "visual.order" => "Ordre des calques",
@@ -754,6 +790,7 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "visual.tooltip_page" => "Page d'info-bulle",
         "visual.series" => "Format des séries",
         "visual.conditional" => "Mise en forme conditionnelle",
+        "visual.heat_grid" => "Transformer en grille de chaleur",
         "visual.filter" => "Filtrer",
         "visual.clear_filters" => "Effacer les filtres",
         "page.filter" => "Filtre de page",
@@ -761,6 +798,7 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "report.filter" => "Filtre de rapport",
         "report.clear_filters" => "Effacer les filtres de rapport",
         "filter.order" => "Ordre des cartes de filtre",
+        "filter.move" => "Déplacer une carte de filtre",
         "visual.rename_field" => "Renommer pour ce visuel",
         "visual.show_value_as" => "Afficher la valeur comme",
         "visual.show_items_no_data" => "Afficher les éléments sans données",
@@ -782,6 +820,8 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "icon.set" => "Changer l'icône",
         "icon.search" => "Rechercher des icônes",
         "visual.set_action" => "Action",
+        "visual.set_events" => "Événements d'une table",
+        "visual.add_event" => "Ajouter un événement",
         "page.format" => "Format de la page",
         "page.format_filter_pane" => "Mettre en forme le volet Filtres",
         "visual.bind_hierarchy" => "Ajouter une hiérarchie",
@@ -833,9 +873,11 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "relationship.remove" => "Supprimer la relation",
         "role.remove" => "Supprimer le rôle",
         "role.rename" => "Renommer le rôle",
+        "role.duplicate" => "Dupliquer le rôle",
         "role.set" => "Propriétés du rôle",
         "role.check_filter" => "Vérifier le filtre du rôle",
         "culture.remove" => "Supprimer la culture",
+        "culture.rename" => "Renommer la culture",
         "session.revision" => "Révision de la session",
         "file.textconv" => "Forme texte d'un fichier",
         "rdl.outline" => "Plan d'un rapport paginé",
@@ -911,6 +953,7 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "recovery.discard" => "Abandonner les modifications récupérables",
         "visual.copy" => "Copier",
         "visual.paste" => "Coller",
+        "visual.replace_fields" => "Remplacer les champs",
         "visual.copy_format" => "Copier la mise en forme",
         "visual.cut" => "Couper",
         "visual.duplicate" => "Dupliquer",
@@ -1024,6 +1067,10 @@ const REASONS_FR: &[(&str, &str)] = &[
     (
         "read-only access: this command changes the session",
         "accès en lecture seule : cette commande modifie la session",
+    ),
+    (
+        "read-only access: this command tells what the editors do",
+        "accès en lecture seule : cette commande dit ce que font les éditeurs",
     ),
     (
         "read-only access: the open file has unsaved changes",

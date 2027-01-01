@@ -4,9 +4,10 @@
 //! Role: describe path error
 
 use std::io::{ErrorKind, Read as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use bicraft_visuals::suggest;
+use serde_json::Value;
 
 /// Most names of a folder looked at for the closest one.
 const MAX_NAMES: usize = 10_000;
@@ -24,6 +25,38 @@ pub fn advised(path: &Path, error: String) -> String {
         Some(a) if !error.contains("did you mean") && !error.contains(&a) => format!("{error}; {a}"),
         _ => error,
     }
+}
+
+/// `context`, the context of an M error ([`crate::m_error_context`]), with the file of a near name when the one a query
+/// reads is not in its folder (`closest`, and at the end of the suggestion's text). Only a folder that `roots` allow is
+/// looked in, and never for a caller a server gave model roles.
+pub(crate) fn near_file(mut context: Value, roots: &[PathBuf]) -> Value {
+    let Some(said) = context
+        .get_mut("suggestion")
+        .filter(|s| s.get("kind").and_then(Value::as_str) == Some("missing_file"))
+        .and_then(Value::as_object_mut)
+    else {
+        return context;
+    };
+    let near = said.get("path").and_then(Value::as_str).and_then(|p| {
+        let path = Path::new(p);
+        let path = match path.is_absolute() {
+            true => path.to_path_buf(),
+            false => roots.first()?.join(path),
+        };
+        // (as `File.Contents` reads: links resolved, inside an allowed folder)
+        let folder = std::fs::canonicalize(path.parent()?).ok()?;
+        let within = |r: &PathBuf| std::fs::canonicalize(r).is_ok_and(|r| folder.starts_with(r));
+        let allowed = roots.iter().any(within) && crate::call_scope::served_now().is_none();
+        (allowed && !path.exists()).then(|| closest(&path)).flatten()
+    });
+    if let Some(near) = near {
+        if let Some(Value::String(text)) = said.get_mut("text") {
+            text.push_str(&format!(" Did you mean `{near}`?"));
+        }
+        said.insert("closest".into(), Value::String(near));
+    }
+    context
 }
 
 /// The name in the same folder closest to a file that is not there, written as `path` is.

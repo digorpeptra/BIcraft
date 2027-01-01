@@ -1,5 +1,5 @@
 //! The least and the greatest value of a column by group, read from its data ids where these follow the order
-//! of its values (`docs/storage-engine.md`, "The least and the greatest by group"): a value-encoded column
+//! of its values (`docs/dev/engine.md`, "Least and greatest values"): a value-encoded column
 //! needs neither its dictionary's sort ranks nor a look into a table of as many entries as it has values. For
 //! another column the ranks are written by data id first, one table to look into and not two.
 //! Role: group column (fast-path)
@@ -113,6 +113,76 @@ impl Sink for Places {
 impl Ranged for Places {
     fn append(&mut self, others: Vec<Self>) {
         join(&mut self.ends, &others, |o| &o.ends);
+    }
+}
+
+/// The codes of the least and the greatest value of each group, found by comparing the values of its rows with those met so
+/// far: what puts a whole column in order first costs more, once. 0: none, as a blank.
+#[derive(Clone)]
+pub struct Compared<'a> {
+    /// Whether the value of the first code is before that of the second.
+    before: &'a (dyn Fn(u32, u32) -> bool + Sync),
+    pub least: Vec<u32>,
+    pub most: Vec<u32>,
+}
+
+impl<'a> Compared<'a> {
+    pub fn new(groups: usize, before: &'a (dyn Fn(u32, u32) -> bool + Sync)) -> Self {
+        Compared {
+            before,
+            least: vec![0; groups],
+            most: vec![0; groups],
+        }
+    }
+}
+
+impl Sink for Compared<'_> {
+    #[inline]
+    fn add(&mut self, group: usize, value: u32, _row: usize) {
+        let (Some(least), Some(most)) = (self.least.get_mut(group), self.most.get_mut(group)) else {
+            return;
+        };
+        if value == 0 || value == *least || value == *most {
+            return;
+        }
+        if *least == 0 {
+            (*least, *most) = (value, value);
+        } else if (self.before)(value, *least) {
+            *least = value;
+        } else if (self.before)(*most, value) {
+            *most = value;
+        }
+    }
+
+    fn merge(&mut self, others: &[Self]) -> Option<()> {
+        let before = self.before;
+        fold(
+            &mut self.least,
+            others,
+            |o| &o.least,
+            |a, b| {
+                if b != 0 && (*a == 0 || before(b, *a)) {
+                    *a = b;
+                }
+            },
+        )?;
+        fold(
+            &mut self.most,
+            others,
+            |o| &o.most,
+            |a, b| {
+                if b != 0 && (*a == 0 || before(*a, b)) {
+                    *a = b;
+                }
+            },
+        )
+    }
+}
+
+impl Ranged for Compared<'_> {
+    fn append(&mut self, others: Vec<Self>) {
+        join(&mut self.least, &others, |o| &o.least);
+        join(&mut self.most, &others, |o| &o.most);
     }
 }
 

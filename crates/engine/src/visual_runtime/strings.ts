@@ -1,4 +1,4 @@
-// BIcraft's visual runtime (docs/community-visuals.md "Runtime"): the words its visuals show and
+// BIcraft's visual runtime (docs/dev/community-visuals.md "Runtime"): the words its visuals show and
 // the marks and names of the culture they follow, chosen from the host's locale (`host.locale`, a
 // BCP 47 tag such as "fr-FR"). A phrase is asked for by its English text; its translations are in
 // the catalogue `./catalog`, which BIcraft writes from the one its own renderer reads
@@ -54,6 +54,18 @@ export interface Culture {
  * crates/render/src/visual_words.rs.
  */
 export function langOf(locale: string | undefined | null): string {
+    if (locale !== asked || asked === undefined) {
+        asked = locale;
+        answered = langIn(locale);
+    }
+    return answered;
+}
+
+/** The locale asked about last, and its language: a drawing asks for each of its texts. */
+let asked: string | undefined | null = undefined;
+let answered = "en";
+
+function langIn(locale: string | undefined | null): string {
     const parts = (typeof locale === "string" ? locale : "").trim().toLowerCase().split(/[-_]/);
     if (parts[0] === "zh" && parts.some((p) => p === "hant" || p === "tw" || p === "hk" || p === "mo")) {
         return "en";

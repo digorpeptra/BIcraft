@@ -627,14 +627,7 @@ pub fn finish(mut stream: impl Transport) {
 /// Whether the peer has closed its side of the connection, checked without consuming input and
 /// without blocking for more than `wait`. Data waiting to be read counts as open.
 pub fn peer_closed(stream: &TcpStream, wait: Duration) -> bool {
-    if stream
-        .set_read_timeout(Some(wait.max(Duration::from_millis(1))))
-        .is_err()
-    {
-        return true;
-    }
-    let mut probe = [0u8; 1];
-    match stream.peek(&mut probe) {
+    match peek_within(stream, wait) {
         Ok(0) => true,
         Ok(_) => false,
         Err(e) => !matches!(
@@ -642,6 +635,20 @@ pub fn peer_closed(stream: &TcpStream, wait: Duration) -> bool {
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
         ),
     }
+}
+
+/// Looks for bytes waiting on `stream` for `wait` at most, leaving them there; no time at all for a zero `wait`: for who
+/// looks at many connections by turns. Nobody else may use the connection then, whose handles share the mode.
+fn peek_within(stream: &TcpStream, wait: Duration) -> io::Result<usize> {
+    let mut probe = [0u8; 1];
+    if wait.is_zero() {
+        stream.set_nonblocking(true)?;
+        let seen = stream.peek(&mut probe);
+        stream.set_nonblocking(false)?;
+        return seen;
+    }
+    stream.set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
+    stream.peek(&mut probe)
 }
 
 // ---------------------------------------------------------------------------------------------

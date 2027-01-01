@@ -320,7 +320,7 @@ pub fn datetime(b: &[u8]) -> Result<RemoteValue, String> {
         u8::try_from(d).map_err(|_| "a day out of range")?,
     );
     let millis = u32::try_from(millis).map_err(|_| "a time out of range")?;
-    Ok(match offset {
+    let whole = match offset {
         Some(o) => RemoteValue::DateTimeZone {
             year,
             month,
@@ -334,7 +334,8 @@ pub fn datetime(b: &[u8]) -> Result<RemoteValue, String> {
             day,
             millis,
         },
-    })
+    };
+    Ok(whole.finer(u16::try_from(nanos % 1_000_000 / 100).unwrap_or(0)))
 }
 
 /// Text in the national character set `ncharset` (`NCHAR`, `NVARCHAR2`).
@@ -444,9 +445,9 @@ mod tests {
 
     #[test]
     fn dates_and_time_zones() {
-        // 2026-12-15 13:45:30.25
+        // 2026-12-15 13:45:30.250123456
         let mut ts = vec![120, 126, 12, 15, 14, 46, 31];
-        ts.extend_from_slice(&250_000_000u32.to_be_bytes());
+        ts.extend_from_slice(&250_123_456u32.to_be_bytes());
         assert_eq!(
             datetime(&ts).unwrap(),
             RemoteValue::DateTime {
@@ -455,8 +456,9 @@ mod tests {
                 day: 15,
                 millis: 49_530_250
             }
+            .finer(1234)
         );
-        // the same instant in UTC at +02:00 is 15:45:30.25 local
+        // the same instant in UTC at +02:00 is 15:45:30.250123456 local
         let mut tz = ts.clone();
         tz.extend_from_slice(&[22, 60]);
         assert_eq!(
@@ -468,6 +470,7 @@ mod tests {
                 millis: 56_730_250,
                 offset_minutes: 120
             }
+            .finer(1234)
         );
         // at -05:00 the local time is the day before
         let mut west = vec![120, 126, 12, 15, 2, 1, 1, 0, 0, 0, 0];

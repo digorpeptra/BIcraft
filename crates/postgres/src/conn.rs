@@ -352,12 +352,22 @@ pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
     Ok(c)
 }
 
+/// How often a server is asked to stop a statement, and how long it then has to say that it is over.
+const CANCELS: usize = 4;
+const SAYS_WITHIN: Duration = Duration::from_millis(150);
+
 impl Drop for Conn {
     fn drop(&mut self) {
-        if !self.idle {
+        if !self.idle && self.io.get_mut().timed().is_over() {
             // the server goes on with a statement whose connection is closed until it has rows to send
-            bicraft_env::deadline::tell_stopped(|| {
-                let _ = self.cancel.ask();
+            bicraft_env::deadline::tell(|| {
+                // (one that has not begun the statement yet passes over the request: it is asked until it says something)
+                for _ in 0..CANCELS {
+                    if self.cancel.ask().is_none() || self.says_something() || bicraft_env::deadline::passed()
+                    {
+                        break;
+                    }
+                }
             });
         }
         // a fresh clock: a connection idle in the pool still says goodbye
@@ -368,6 +378,12 @@ impl Drop for Conn {
 }
 
 impl Conn {
+    /// Whether the server says something, or closes the connection, soon.
+    fn says_something(&self) -> bool {
+        let own = self.io.get_ref().tcp();
+        own.set_read_timeout(Some(SAYS_WITHIN)).is_ok() && own.peek(&mut [0; 1]).is_ok()
+    }
+
     /// Starts a statement's clock: its answer must be read within the command timeout.
     fn begin(&mut self) {
         self.io.get_mut().timed().start(self.command_timeout);
@@ -933,9 +949,7 @@ impl Conn {
             std::panic::catch_unwind(AssertUnwindSafe(|| batch.decode(&maker, row)))
                 .unwrap_or_else(|_| Err(stopped()))
         };
-        let threads = std::thread::available_parallelism()
-            .map_or(1, |n| n.get() / 2)
-            .clamp(1, 4);
+        let threads = (bicraft_env::threads::processors() / 2).clamp(1, 4);
         let (work, given) = sync_channel::<(usize, Batch)>(threads);
         let given = Mutex::new(given);
         std::thread::scope(|scope| {

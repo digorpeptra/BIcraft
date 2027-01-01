@@ -1,4 +1,5 @@
-//! The parts the browser app loads when they are used (`bicraft_parts`, docs/webui.md): asks the
+//! The parts the browser app loads when they are used (`bicraft_parts`, docs/dev/interface.md, "Parts loaded when
+//! asked for"): asks the
 //! shell for the ones wanted, and says in their place that they are coming or that the server
 //! could not give them. The desktop app holds every part and asks for none.
 //!
@@ -42,6 +43,7 @@ pub(crate) fn follow(app: &mut App, ctx: &egui::Context) {
         app.error = Some(no_words(app.lang));
     }
     say_faceless(app, &bicraft_parts::CALIBRI_FACES);
+    say_faceless(app, bicraft_parts::OFFICE_FACES.as_flattened());
 }
 
 /// Says once that the server could not give one of `faces`: the pages stay in the next face.

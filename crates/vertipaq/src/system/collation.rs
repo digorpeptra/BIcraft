@@ -9,14 +9,14 @@ use std::collections::hash_map::{Entry, HashMap};
 use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use crate::CellValue;
 use crate::coded::{Prehashed, ascii_lowered};
 use crate::encode::on_threads;
 use crate::textpool::TextPool;
 use crate::texts::is_kept_whole;
+use crate::{CellValue, TextWanted};
 
 use bicraft_collation::TextIdentity;
-pub use bicraft_collation::{Collation, EquivalenceKey, SortKey, Tailoring};
+pub use bicraft_collation::{Alike, Collation, EquivalenceKey, SortKey, Spellings, Tailoring};
 
 /// Which strings count as the same value, as a hashable key: a [`Collation`] (linguistic
 /// equivalence) or a [`TextStorage`] (the engine's stored-text identity, which relationship keys
@@ -173,6 +173,32 @@ impl TextStorage {
             TextIdentity::Exact => Some(false),
             TextIdentity::AsciiCase => Some(true),
             TextIdentity::Collation(_) => None,
+        }
+    }
+
+    /// `text`, to be looked for among texts as they are stored; `None`: some are changed when they are.
+    pub fn wanted<'t>(&self, text: &'t str) -> Option<TextWanted<'t>> {
+        match self.identity {
+            _ if self.imported => None,
+            TextIdentity::Collation(c) => c.alike(text).map(|alike| TextWanted::in_language(text, alike)),
+            _ => Some(TextWanted::new(text, self.identity == TextIdentity::Exact)),
+        }
+    }
+
+    /// A hash that texts stored as one have alike, where a language says which are and the letters of `s` tell
+    /// ([`Collation::letters_hash`]).
+    pub fn letters_hash(&self, s: &str) -> Option<u64> {
+        match self.identity {
+            TextIdentity::Collation(c) if !self.imported => c.letters_hash(s),
+            _ => None,
+        }
+    }
+
+    /// What tells whether the texts stored as one all hold the letters `sought`, where a language says which are ([`Collation::spellings`]).
+    pub fn spellings(&self, sought: &[char]) -> Option<Spellings> {
+        match self.identity {
+            TextIdentity::Collation(c) if !self.imported => c.spellings(sought),
+            _ => None,
         }
     }
 

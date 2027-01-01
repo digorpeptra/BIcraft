@@ -331,6 +331,66 @@ fn bookmarks_carry_spotlight_and_reader_sort() {
     assert_eq!(run(&mut s, "view.interactions", json!({}))["sorts"], json!([]));
 }
 
+/// `bookmark.apply` gives back what `view.interact` `bookmark` does: the spotlight and the sort, in the
+/// session's view; the author's next sort is then the one shown.
+#[test]
+fn applying_a_bookmark_while_editing_restores_the_spotlight_and_the_sort() {
+    let (mut s, page, _, chart, _) = session();
+    capture(&mut s, &page, &chart);
+    assert_ne!(categories(&s, &chart), ["Toys", "Bikes", "Wheels"]);
+    let visuals = |s: &Session| s.report.as_ref().unwrap().pages[0].visuals.clone();
+    let before = visuals(&s);
+    let out = run(&mut s, "bookmark.apply", json!({"bookmark": "Lit"}));
+    assert_eq!(out["view_changed"], true, "{out}");
+    let lit = json!({"page": page, "visual": chart});
+    assert_eq!(interaction(&s)["spotlight"], lit);
+    assert_eq!(categories(&s, &chart), ["Toys", "Bikes", "Wheels"]);
+    assert_eq!(visuals(&s), before, "a view's sort is not the report's");
+    run(
+        &mut s,
+        "visual.set_sort",
+        json!({"page": page, "visual": chart, "field": "[Total]", "direction": "desc"}),
+    );
+    assert_eq!(categories(&s, &chart), ["Wheels", "Bikes", "Toys"]);
+}
+
+/// The focus mode, with its data table or without, is captured and restored by both ways of applying a
+/// bookmark; one captured without it leaves it.
+#[test]
+fn bookmarks_carry_the_focus_mode() {
+    for table in [false, true] {
+        let (mut s, page, _, chart, _) = session();
+        run(&mut s, "bookmark.capture", json!({"display_name": "Plain"}));
+        let mut p = json!({"action": "focus", "page": page, "visual": chart});
+        run(&mut s, "view.interact", p.clone());
+        if table {
+            p["action"] = json!("show_table");
+            run(&mut s, "view.interact", p);
+        }
+        run(&mut s, "bookmark.capture", json!({"display_name": "Large"}));
+        let doc = s.report.as_ref().unwrap().bookmarks[1].document.clone();
+        let containers = &doc["explorationState"]["sections"][&page]["visualContainers"];
+        let display = &containers[&chart]["singleVisual"]["display"];
+        assert_eq!(display["mode"], "maximize", "{display}");
+        assert_eq!(display.get("maximizedOptions").is_some(), table);
+        for id in ["bookmark.apply", "view.interact"] {
+            let mut apply = |name: &str| {
+                let p = match id {
+                    "bookmark.apply" => json!({"bookmark": name}),
+                    _ => json!({"action": "bookmark", "bookmark": name}),
+                };
+                run(&mut s, id, p);
+                interaction(&s)
+            };
+            assert_eq!(apply("Plain")["focus"], Value::Null, "{id}");
+            let seen = apply("Large");
+            let on = json!({"page": page, "visual": chart});
+            assert_eq!(seen["focus"], on, "{id}");
+            assert_eq!(seen["show_table"], json!(table), "{id}");
+        }
+    }
+}
+
 #[test]
 fn bookmarks_display_mode_under_single_visual_hides() {
     let (mut s, page, _, chart, _) = session();
@@ -387,4 +447,34 @@ fn spotlight_and_sort_bookmarks_round_trip_through_pbip_and_pbix() {
         run(&mut again, "file.open", json!({"path": path}));
         check_applied(&mut again, &page, &chart);
     }
+}
+
+/// A wall screen goes back to the report's own state under the roles it shows (`keep_roles`): nothing
+/// they hide comes with it.
+#[test]
+fn a_reset_that_keeps_the_roles_shows_nothing_more() {
+    let (mut s, page, _, _, card) = session();
+    run(&mut s, "role.add", json!({"name": "Bikes"}));
+    run(
+        &mut s,
+        "role.set_filter",
+        json!({"role": "Bikes", "table": "Sales", "filter_expression": "Sales[Category] = \"Bikes\""}),
+    );
+    let total = |s: &Session| {
+        let snap = s.snapshot();
+        let visuals = snap["report"]["pages"][0]["visuals"].as_array().unwrap().clone();
+        visuals.iter().find(|v| v["name"] == *card).unwrap()["data"]["rows"][0][0].clone()
+    };
+    let act = |s: &mut Session, a: Value| run(s, "view.interact", a);
+    act(&mut s, json!({"action": "view_as", "roles": ["Bikes"]}));
+    act(
+        &mut s,
+        json!({"action": "spotlight", "page": page, "visual": card}),
+    );
+    assert_eq!(total(&s), json!(40));
+    let r = act(&mut s, json!({"action": "reset", "keep_roles": true}));
+    assert_eq!(r["changed"], true, "{r}");
+    assert_eq!(total(&s), json!(40));
+    act(&mut s, json!({"action": "reset"}));
+    assert_eq!(total(&s), json!(145));
 }

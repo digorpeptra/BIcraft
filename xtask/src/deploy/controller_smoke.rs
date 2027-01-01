@@ -15,10 +15,13 @@
 //!    volume: `open_file` and the DAX query again);
 //! 8. a declarative workspace (`kubectl apply`) with `reclaimPolicy: Delete`; both deleted, the
 //!    retained volume stays, the other goes;
-//! 9. two controllers and read replicas ([`several`]): one leads; a workspace with two read
-//!    replicas serves its reader from them; the leader killed (SIGKILL), then stopped, another takes
-//!    over and the workspace's pods stay;
-//! 10. always (unless `--keep`): the cluster, the images and the build cache removed.
+//! 9. who sees what ([`super::reader_smoke`]): a reader held to a model role, and a report embedded in another
+//!    site, its workspace asleep and awake;
+//! 10. two controllers and read replicas ([`several`]): one leads; a workspace with two read
+//!     replicas serves its reader from them; the leader killed (SIGKILL), then stopped, another takes
+//!     over and the workspace's pods stay;
+//! 11. on several nodes ([`super::node_smoke`]): a volume shared by nodes, the leader's node lost;
+//! 12. always (unless `--keep`): the cluster, the images and the build cache removed.
 
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
@@ -31,14 +34,19 @@ use serde_json::{Value, json};
 
 use super::client::{self, Endpoint};
 use super::kind::{Cleanup, mem_available_mib, missing_tools, stream, tool, uid_gid};
+use super::node_smoke;
+use super::reader_smoke::{EMBED_SECRET, People, SITE, readers};
 
 const USAGE: &str = "\
 usage: cargo xtask deploy controller-smoke [--cluster NAME] [--image TAG] [--no-build] [--keep]
+                                        [--nodes N]
 
   --cluster NAME  kind cluster to create and delete (default bicraft-ctl-smoke)
   --image TAG     image tag (default bicraft:controller-smoke)
   --no-build      use the image TAG already built
   --keep          keep the cluster and the images afterwards
+  --nodes N       nodes of the cluster (default 3, the least but 1); 1 leaves out what needs several: a volume
+                  shared by nodes, the node of the leading controller lost
 ";
 
 const NAMESPACE: &str = "bicraft-ctl";
@@ -48,13 +56,14 @@ const RELEASE: &str = "ctl";
 const PROBE_BASE: &str = "busybox:1.36.1";
 const PROBE_IMAGE: &str = "bicraft-smoke-probe:1";
 /// Idle timeout of the test workspace.
-const IDLE_SECS: u64 = 20;
+pub(super) const IDLE_SECS: u64 = 20;
 
 struct Opts {
     cluster: String,
     image: String,
     build: bool,
     keep: bool,
+    nodes: usize,
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
@@ -63,6 +72,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         image: "bicraft:controller-smoke".into(),
         build: true,
         keep: false,
+        nodes: 3,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -71,6 +81,12 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--image" => o.image = it.next().ok_or("--image needs a tag")?.clone(),
             "--no-build" => o.build = false,
             "--keep" => o.keep = true,
+            "--nodes" => {
+                let n = it.next().and_then(|n| n.parse().ok());
+                o.nodes = n
+                    .filter(|n| *n == 1 || (3..=9).contains(n))
+                    .ok_or("--nodes needs 1, or a number from 3 to 9")?;
+            }
             "-h" | "--help" => return Err(USAGE.to_owned()),
             other => {
                 return Err(format!(
@@ -99,7 +115,7 @@ impl Drop for ExtraImages {
     }
 }
 
-fn step(s: &str) {
+pub(super) fn step(s: &str) {
     eprintln!("deploy controller-smoke: ok  {s}");
 }
 
@@ -169,6 +185,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
         "kind: NetworkPolicy",
         "- --require-bound-tokens",
         "- --proxy-cert-header",
+        "path: /oidc/backchannel-logout",
     ] {
         if !full.contains(needed) {
             return Err(format!("helm template with every option: `{needed}` missing"));
@@ -261,7 +278,7 @@ fn make_token(
 }
 
 /// Polls `f` every second until it returns `Some`, for at most `limit`.
-fn wait_until<T>(
+pub(super) fn wait_until<T>(
     limit: Duration,
     what: &str,
     mut f: impl FnMut() -> Option<T>,
@@ -321,14 +338,15 @@ fn flow(
     let (agent, agent_e) = make_token(&bicraft, "agent")?;
     let (other, other_e) = make_token(&bicraft, "other")?;
     let (viewer, viewer_e) = make_token(&bicraft, "viewer")?;
+    let (owner, owner_e) = make_token(&bicraft, "owner")?;
     let tokens_file = scratch.join("tokens.json");
     std::fs::write(
         &tokens_file,
-        format!("{{\"tokens\": [{admin_e}, {agent_e}, {other_e}, {viewer_e}]}}"),
+        format!("{{\"tokens\": [{admin_e}, {agent_e}, {other_e}, {viewer_e}, {owner_e}]}}"),
     )
     .map_err(|e| e.to_string())?;
     step(&format!(
-        "fixture ({} bytes zipped) and four API tokens made by the image",
+        "fixture ({} bytes zipped) and five API tokens made by the image",
         zip.len()
     ));
     let probe_dir = scratch.join("probe");
@@ -349,10 +367,20 @@ fn flow(
             return Err(format!("only {m} MiB available: a kind cluster needs about 2 GB"));
         }
     }
-    tool(
-        "kind",
-        &["create", "cluster", "--name", &o.cluster, "--wait", "180s"],
-    )?;
+    let mut create = vec!["create", "cluster", "--name", &o.cluster, "--wait", "180s"];
+    let shared = scratch.join("shared");
+    let config;
+    if o.nodes > 1 {
+        for name in ["data", "recovery"] {
+            let dir = shared.join(name);
+            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            // (no fsGroup reaches a hostPath: the pods' own user writes there)
+            tool("chmod", &["777", &dir.to_string_lossy()])?;
+        }
+        config = write_file(scratch, "kind.json", &node_smoke::config(o.nodes, &shared))?;
+        create.extend(["--config", &config]);
+    }
+    tool("kind", &create)?;
     cleanup.cluster = Some(o.cluster.clone());
     let ctx = format!("kind-{}", o.cluster);
     let k = |args: &[&str]| -> Result<String, String> {
@@ -391,16 +419,26 @@ fn flow(
         "tokens",
         &format!("--from-file=tokens.json={}", tokens_file.display()),
     ])?;
+    let key = bicraft(&["serve", "token", "embed-secret"])?;
+    let key = write_file(scratch, "embed-secret", key.trim())?;
+    k(&[
+        "create",
+        "secret",
+        "generic",
+        EMBED_SECRET,
+        &format!("--from-file=secret={key}"),
+    ])?;
     let (repo, tag) = o.image.rsplit_once(':').unwrap_or((o.image.as_str(), "latest"));
     let values = scratch.join("values.yaml");
     std::fs::write(
         &values,
         format!(
             "image:\n  repository: {repo}\n  tag: \"{tag}\"\n  pullPolicy: Never\n\
-             auth:\n  apiTokens:\n    existingSecret: tokens\n\
+             auth:\n  apiTokens:\n    existingSecret: tokens\n  ownerGrants: [\"token:owner=roles\"]\n\
              controller:\n  admins: [\"token:admin\"]\n  intervalSeconds: 2\n\
              workspaces:\n  defaultClass: tiny\n  classes:\n    tiny:\n      memoryLimitMiB: 448\n      cpu: 1\n      spillSize: 1Gi\n      volumeSize: 1Gi\n      maxVolumeSize: 2Gi\n\
-             \x20 defaultIdleTimeoutSeconds: {IDLE_SECS}\n  pod:\n    shutdownGraceSeconds: 10\n"
+             \x20 defaultIdleTimeoutSeconds: {IDLE_SECS}\n  pod:\n    shutdownGraceSeconds: 10\n    viewerLogins: true\n\
+             \x20   embed:\n      origins: [\"{SITE}\"]\n      existingSecret: {EMBED_SECRET}\n"
         ),
     )
     .map_err(|e| e.to_string())?;
@@ -752,12 +790,20 @@ fn flow(
         v["volume"]
     ));
     let cluster = Cluster {
+        svc: &svc,
         ctx: &ctx,
         k: &k,
         k_quiet: &k_quiet,
         probe: &probe,
     };
-    several(&cluster, chart, &values_s, &svc, &viewer)?;
+    let people = People {
+        owner: &owner,
+        editor: &agent,
+        reader: &viewer,
+        other: &other,
+    };
+    readers(&cluster, &adm, &people)?;
+    several(&cluster, chart, &values_s, &viewer, o.nodes > 1)?;
     let panics: Vec<String> = lrx.try_iter().filter(|l| l.contains("panicked")).collect();
     if !panics.is_empty() {
         return Err(format!("the controller panicked: {panics:?}"));
@@ -769,16 +815,19 @@ fn flow(
 type Probe<'a> = dyn Fn(&str, &str, Option<&str>) -> Result<(bool, String), String> + 'a;
 
 /// What a part of the smoke test drives the cluster with.
-struct Cluster<'a> {
+pub(super) struct Cluster<'a> {
+    /// The controller's Service, Deployment and Lease.
+    pub(super) svc: &'a str,
     ctx: &'a str,
-    k: &'a dyn Fn(&[&str]) -> Result<String, String>,
-    k_quiet: &'a dyn Fn(&[&str]) -> Option<String>,
+    pub(super) k: &'a dyn Fn(&[&str]) -> Result<String, String>,
+    pub(super) k_quiet: &'a dyn Fn(&[&str]) -> Option<String>,
     probe: &'a Probe<'a>,
 }
 
-/// Two controllers, one leader, and a workspace with two read replicas (docs/kubernetes.md).
-fn several(c: &Cluster<'_>, chart: &str, values: &str, svc: &str, viewer: &str) -> Result<(), String> {
+/// Two controllers, one leader, and a workspace with two read replicas (docs/dev/kubernetes.md).
+fn several(c: &Cluster<'_>, chart: &str, values: &str, viewer: &str, nodes: bool) -> Result<(), String> {
     let Cluster {
+        svc,
         ctx,
         k,
         k_quiet,
@@ -838,9 +887,9 @@ fn several(c: &Cluster<'_>, chart: &str, values: &str, svc: &str, viewer: &str) 
     wait_until(Duration::from_secs(30), "the workspace's objects", || {
         k_quiet(&["get", "deploy", "bwr-shared", "-o", "name"]).filter(|s| !s.is_empty())
     })?;
-    let read = |name: &str| -> Result<(), String> {
+    let read_of = |name: &str, workspace: &str| -> Result<(), String> {
         let bearer = format!("Authorization: Bearer {viewer}");
-        let url = format!("http://{svc}:7878/w/shared/files/");
+        let url = format!("http://{svc}:7878/w/{workspace}/files/");
         // the probe gives up before a workspace has woken: once more
         for n in 0..8 {
             if probe(&format!("{name}-{n}"), &url, Some(&bearer))?.0 {
@@ -849,6 +898,7 @@ fn several(c: &Cluster<'_>, chart: &str, values: &str, svc: &str, viewer: &str) 
         }
         Err(format!("{name}: the reader is not served"))
     };
+    let read = |name: &str| read_of(name, "shared");
     read("probe-wake")?;
     wait_until(Duration::from_secs(120), "two read replicas", || {
         k_quiet(&[
@@ -875,17 +925,17 @@ fn several(c: &Cluster<'_>, chart: &str, values: &str, svc: &str, viewer: &str) 
     step("a workspace with readReplicas 2: its pod and two read-only ones Ready on one ReadWriteOnce volume");
 
     // killed (its process, started again, may be the next to lead), then stopped in order: another leads, the workspace's pods are the same
-    let node = format!("{}-control-plane", ctx.trim_start_matches("kind-"));
     let mut gone = first;
     for how in ["killed", "stopped"] {
         let pod = gone.split('_').next().unwrap_or_default().to_owned();
         if how == "killed" {
-            // on the node: deleting a pod, even by force, lets it stop in order
+            // on its node: deleting a pod, even by force, lets it stop in order
+            let node = k(&["get", "pod", &pod, "-o", "jsonpath={.spec.nodeName}"])?;
             let kill = format!(
                 "kill -9 $(crictl inspect --output go-template --template '{{{{.info.pid}}}}' \
                  $(crictl ps -q --label io.kubernetes.pod.name={pod}))"
             );
-            tool("docker", &["exec", &node, "sh", "-c", &kill])?;
+            tool("docker", &["exec", node.trim(), "sh", "-c", &kill])?;
         } else {
             k(&["delete", "pod", pod.as_str(), "--wait=false"])?;
         }
@@ -942,6 +992,9 @@ fn several(c: &Cluster<'_>, chart: &str, values: &str, svc: &str, viewer: &str) 
         .filter(|p| p.is_empty())
     })?;
     step("the reader was served by a read replica; readReplicas 0 removes the pods, deletion the rest");
+    if nodes {
+        node_smoke::nodes(c, &leader, &read_of)?;
+    }
     Ok(())
 }
 

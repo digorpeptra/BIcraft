@@ -39,7 +39,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bicraft_dax::ast::{Define, EvaluateStatement, Expr, OrderKey, VisualShape};
+use bicraft_dax::ast::{Define, EvaluateStatement, Expr, OrderKey, Query, VisualShape};
 use bicraft_dax::{Context, Severity};
 use bicraft_locale::collation::TextOrder;
 use bicraft_model::{DataType, Measure, SemanticModel};
@@ -316,6 +316,18 @@ fn query_model<'m>(
             Ok((table.as_str(), name.as_str(), body))
         })
         .collect::<Result<_, String>>()?;
+    // (a table of the query alone is the home of its measures: empty here, the query's hides it once it is defined)
+    for d in defines {
+        if let Define::Table { name, .. } = d
+            && m.table(name).is_none()
+            && measures.iter().any(|(t, ..)| t.eq_ignore_ascii_case(name))
+        {
+            m.tables.push(bicraft_model::Table {
+                name: name.clone(),
+                ..Default::default()
+            });
+        }
+    }
     // Where each is the model's own definition, as a Define quick query writes it, there is nothing to replace. Beside one
     // that is not, the query's reads the query's.
     let same = |(table, name, body): &(&str, &str, &str)| {
@@ -607,6 +619,10 @@ fn evaluate(
             None => "no model is open (run file.open or model.new first)".into(),
         });
     };
+    let began = Instant::now();
+    let timeout = Duration::from_millis(timeout_ms);
+    #[cfg(test)]
+    let timeout = time_budget(timeout);
     // validated and parsed in one pass (the tree is the one `parse_query` returns), once for a text while
     // the model stays as it is; under a server's model roles, each time against the names they let the
     // caller know
@@ -618,7 +634,24 @@ fn evaluate(
     let q = match known {
         Some(q) => q,
         None => {
-            let q = Arc::new(checked(text, named.as_ref().unwrap_or(model))?);
+            let until = began.checked_add(timeout);
+            let until = [until, bicraft_env::deadline::until()]
+                .into_iter()
+                .flatten()
+                .min();
+            let within = bicraft_env::deadline::set(until);
+            let q = checked(text, named.as_ref().unwrap_or(model));
+            let late = bicraft_env::deadline::passed();
+            drop(within);
+            if late {
+                return Err(match s.is_cancelled() {
+                    true => crate::CANCELLED.to_string(),
+                    false => fail_text(Fail::Unsupported(super::TIME_CAP.into()), timeout_ms),
+                });
+            }
+            let mut q = q?;
+            bicraft_dax::put_definitions_in_order(&mut q, model);
+            let q = Arc::new(q);
             if named.is_none() {
                 s.preview.plans.keep(s, text, &q);
             }
@@ -633,9 +666,10 @@ fn evaluate(
         Some(t) => {
             owned = t;
             let (q2, diags) = bicraft_dax::parse_query(&owned);
-            let q2 = q2
+            let mut q2 = q2
                 .filter(|_| diags.iter().all(|d| d.severity != Severity::Error))
                 .ok_or("internal: the query with its user-defined functions expanded does not parse")?;
+            bicraft_dax::put_definitions_in_order(&mut q2, model);
             let qm2 = query_model(model, &owned, &q2.defines)?;
             (owned.as_str(), Arc::new(q2), qm2)
         }
@@ -644,9 +678,7 @@ fn evaluate(
     super::query_tables::check_hidden(&q, &qm, text, told)?;
 
     let started = Instant::now();
-    let timeout = Duration::from_millis(timeout_ms);
-    #[cfg(test)]
-    let timeout = time_budget(timeout);
+    let timeout = timeout.saturating_sub(began.elapsed());
     let limits = PreviewLimits {
         rows_per_visual: max_rows,
         top_rows: false,
@@ -700,6 +732,8 @@ fn evaluate(
         }
     };
     *hit = matches!(asked, Some(Asked::Hit(_)));
+    // (what is computed of the model's own tables does not follow the measures the query defines)
+    let defines = matches!(qm, Cow::Owned(_));
     let (text, q, qm, aggregated, names) = match asked {
         None => (Cow::Borrowed(text), q, qm, None, Vec::new()),
         Some(Asked::Miss(note)) => (Cow::Borrowed(text), q, qm, Some(note), Vec::new()),
@@ -708,9 +742,10 @@ fn evaluate(
                 None => (Cow::Borrowed(text), q),
                 Some(t) => {
                     let (q2, diags) = bicraft_dax::parse_query(&t);
-                    let q2 = q2
+                    let mut q2 = q2
                         .filter(|_| diags.iter().all(|d| d.severity != Severity::Error))
                         .ok_or("internal: the query over its aggregation table does not parse")?;
+                    bicraft_dax::put_definitions_in_order(&mut q2, model);
                     (Cow::Owned(t), Arc::new(q2))
                 }
             };
@@ -722,10 +757,109 @@ fn evaluate(
     let st: &mut State = if *hit {
         apart = super::super::dq::isolated(st);
         apart.dq_model = Some(Arc::new(qm.clone().into_owned()));
+        apart.dq_measures = defines;
         &mut apart
     } else {
         st
     };
+    let how = Evaluated {
+        limits: &limits,
+        timeout,
+        timeout_ms,
+        started,
+        detail,
+        blocked,
+        allow_abf,
+        max_rows,
+        as_text,
+        types: &[],
+    };
+    // over a live fact, the groups a visual of the same fields would ask (`preview_dq_query.rs`)
+    if aggregated.is_none() && !blocked && !detail {
+        let mut rows = Vec::new();
+        let mut ask = |st: &mut State, asked: &super::super::dq::Rewritten<'_>| {
+            let over = st.dq_model.clone()?;
+            let types = types_of(s, st, asked, &limits);
+            let how = Evaluated { types: &types, ..how };
+            let text = asked.text;
+            let (Some(q), wrong) = bicraft_dax::parse_query(text) else {
+                return None;
+            };
+            if wrong.iter().any(|d| d.severity == Severity::Error) {
+                return None;
+            }
+            st.dq_measures = true;
+            let told = over_tables(s, st, (model, &over), (&q, text), (None, &[]), &how).ok()?;
+            rows = told.rows;
+            Some(told.value)
+        };
+        let of = (q.as_ref(), text);
+        if let Some(value) = super::super::dq::query_from_groups(s, st, &qm, of, &limits, &mut ask) {
+            return Ok(Answer { value, rows });
+        }
+    }
+    over_tables(s, st, (model, &qm), (&q, text), (aggregated, &names), &how)
+}
+
+/// How a query is evaluated, and what its caller wants told.
+struct Evaluated<'a> {
+    limits: &'a PreviewLimits,
+    timeout: Duration,
+    timeout_ms: u64,
+    started: Instant,
+    detail: bool,
+    blocked: bool,
+    allow_abf: bool,
+    max_rows: usize,
+    as_text: bool,
+    /// The types of columns known otherwise than by their values, by name.
+    types: &'a [(String, DataType)],
+}
+
+/// The types of the values of `asked`, by the names of their columns.
+fn types_of(
+    s: &Session,
+    st: &mut State,
+    asked: &super::super::dq::Rewritten<'_>,
+    limits: &PreviewLimits,
+) -> Vec<(String, DataType)> {
+    let mut ctx = super::super::Ctx {
+        s,
+        st,
+        model: asked.model,
+        limits,
+    };
+    let mut eng = Engine::new(&mut ctx);
+    let mut out = Vec::new();
+    for (name, measure) in &asked.values {
+        let ty = eng.measure_def(None, measure).and_then(|m| eng.measure_type(&m));
+        out.extend(ty.map(|ty| (format!("[{name}]"), ty)));
+    }
+    out
+}
+
+/// The answer to `q`, written `text`, over the rows `st` has of the tables of `qm`, the model `model` with what the query
+/// defines; with the note of the aggregation tables it is read from, and the columns to name as it does.
+fn over_tables(
+    s: &Session,
+    st: &mut State,
+    (model, qm): (&SemanticModel, &SemanticModel),
+    (q, text): (&Query, &str),
+    (aggregated, names): (Option<Value>, &[(String, String)]),
+    how: &Evaluated<'_>,
+) -> Result<Answer, String> {
+    let Evaluated {
+        limits,
+        timeout,
+        timeout_ms,
+        started,
+        detail,
+        blocked,
+        allow_abf,
+        max_rows,
+        as_text,
+        types,
+    } = *how;
     // the DirectQuery tables this query reads from their sources (its `direct_query` entry)
     st.dq_used.clear();
     // the query detail (`preview_eval_trace.rs`): the column store's requests, recorded
@@ -733,13 +867,14 @@ fn evaluate(
     let mut ctx = super::super::Ctx {
         s,
         st,
-        model: &qm,
-        limits: &limits,
+        model: qm,
+        limits,
     };
     let shown = Shown {
         max_rows,
         as_text,
-        names: &names,
+        names,
+        types,
     };
     let mut turn: Option<bicraft_mem::Turn> = None;
     bicraft_mem::met_others();
@@ -762,13 +897,13 @@ fn evaluate(
         // ALLSELECTED restores the shadow filter context of the innermost iterator or
         // SUMMARIZECOLUMNS; tracking it costs a filter per iteration, so only when it is used.
         // (what the measures say is kept by the session for its own model)
-        eng.shadow = super::window::goes_back(text, || written(&q)) || eng.measure_facts().allselected;
+        eng.shadow = super::window::goes_back(text, || written(q)) || eng.measure_facts().allselected;
         bicraft_env::timings::mark("query: read");
-        let listed = eng.shown_alone(q.as_ref(), text);
+        let listed = eng.shown_alone(q, text);
         eng.ready_together(text, &[], &listed);
         bicraft_env::timings::mark("query: columns ready");
-        let named = eng.query_with_variables(&q);
-        let q = named.as_ref().unwrap_or(q.as_ref());
+        let named = eng.query_with_variables(q);
+        let q = named.as_ref().unwrap_or(q);
         let run = run_query(&mut eng, q, text, timeout_ms, blocked, &shown);
         drop(eng);
         // the detail is taken whatever happened: it never outlives the query
@@ -837,7 +972,15 @@ fn evaluate(
     }
     let used = std::mem::take(&mut ctx.st.dq_used);
     let mut value = Value::Object(o);
-    super::super::dq::note(s, model, &mut value, &used, &std::collections::HashMap::new());
+    let roles = ctx.st.security.as_deref();
+    super::super::dq::note(
+        s,
+        model,
+        &mut value,
+        &used,
+        &std::collections::HashMap::new(),
+        roles,
+    );
     crate::newest_rows::say(s, &mut value, &|| text.to_string());
     Ok(Answer { value, rows: texts })
 }
@@ -849,6 +992,8 @@ struct Shown<'a> {
     as_text: bool,
     /// Columns to name as the query does ([`super::super::user_aggs::QueryHit`]).
     names: &'a [(String, String)],
+    /// [`Evaluated::types`].
+    types: &'a [(String, DataType)],
 }
 
 /// The results of a query's `EVALUATE` statements.
@@ -909,6 +1054,7 @@ fn run_query(
                         env: env.clone(),
                         cell: std::cell::OnceCell::new(),
                         fact: None,
+                        rels: Vec::new(),
                     })))
                 } else if eng.is_table_expr(expr, &env) {
                     eng.table(expr, &scope).map(Bind::T)
@@ -1185,6 +1331,7 @@ pub(super) fn open_column(
     bicraft_dax::name_home_table(&mut expr, table);
     if let Some(s) = &mut eng.store {
         s.private = true;
+        s.beside = false;
     }
     let ci = eng.cols.len();
     eng.cols.push(ColInfo {
@@ -1242,13 +1389,30 @@ fn define_column(
     close_column(eng, &made, values, None)
 }
 
-/// Gives the column `of` its values, one a row; `rows`: the place of each row's value among them, when they are the
-/// different ones, in the order the rows meet them.
+/// Gives the column `of` the different texts `texts`, which the rows of the codes `codes` hold.
+pub(super) fn close_texts(
+    eng: &mut Engine<'_, '_>,
+    of: &Opened,
+    codes: Vec<u32>,
+    texts: crate::preview::store::Values,
+) {
+    let ty = eng.static_type(&of.expr, 0).unwrap_or(DataType::String);
+    eng.col_types.insert(of.col, ty);
+    eng.measure_types.clear();
+    eng.var_types.clear();
+    if let Some(info) = eng.cols.get_mut(of.col) {
+        info.data = Some(Arc::new(ColData::of_codes(codes, texts)));
+        info.date = false;
+    }
+}
+
+/// Gives the column `of` its values, one a row; `rows`: the code of each row and the place of each code's value among
+/// them, when they are the different ones, in the order the rows meet them.
 pub(super) fn close_column(
     eng: &mut Engine<'_, '_>,
     of: &Opened,
     mut values: Vec<CellValue>,
-    rows: Option<&[u32]>,
+    rows: Option<(Arc<Vec<u32>>, &[u32])>,
 ) -> Result<(), Fail> {
     let ci = of.col;
     let typed = eng.static_type(&of.expr, 0);
@@ -1287,7 +1451,7 @@ pub(super) fn close_column(
     let values = crate::datasrc::stored_values(eng.model, false, &values);
     let data = match rows {
         None => ColData::from_stored(values),
-        Some(rows) => ColData::from_met(values, rows),
+        Some((codes, place)) => ColData::from_met(values, codes, place),
     };
     let data = data.map_err(Fail::Miss)?;
     if let Some(info) = eng.cols.get_mut(ci) {
@@ -1537,16 +1701,26 @@ fn evaluate_statement(
     // column names and types
     let mut names: Vec<String> = Vec::with_capacity(cols.len());
     let mut types: Vec<&'static str> = Vec::with_capacity(cols.len());
+    // the names given, and the next number of each that several columns have
+    let mut given: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(cols.len());
     for (i, c) in cols.iter().enumerate() {
+        eng.tick_scan(rows.len())?;
         let mut name = super::super::user_aggs::named_as_asked(result_name(eng, c), shown.names);
-        let base = name.clone();
-        let mut n = 2usize;
-        while names.contains(&name) {
+        if let Some(next) = given.get(&name).copied() {
+            let base = name;
+            let mut n = next;
             name = format!("{base} ({n})");
-            n = n.saturating_add(1);
+            while given.contains_key(&name) {
+                n = n.saturating_add(1);
+                name = format!("{base} ({n})");
+            }
+            given.insert(base, n.saturating_add(1));
         }
+        given.insert(name.clone(), 2);
+        let told = shown.types.iter().find(|(n, _)| *n == name).map(|(_, t)| *t);
         names.push(name);
-        let declared = c.ty.or_else(|| c.lin.and_then(|l| eng.col_type(l)));
+        let declared = told.or(c.ty).or_else(|| c.lin.and_then(|l| eng.col_type(l)));
         types.push(match declared {
             Some(t) if t != DataType::Unknown => type_name(t),
             _ => type_of_values(&rows, i),
@@ -1581,6 +1755,7 @@ fn evaluate_statement(
     out.nothing &= taken().flatten().all(|v| matches!(v, V::Blank));
     let mut written = Rows::new(&names, take, shown.as_text);
     for r in taken() {
+        eng.tick_scan(r.len())?;
         written.push(r, &types);
     }
     let (written, text) = written.done();
