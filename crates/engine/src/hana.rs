@@ -8,44 +8,27 @@
 //!
 //! Role: connect connector
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bicraft_hana::{Credential, HanaConnector, Password, Settings};
 use serde_json::{Value, json};
 
 use crate::Session;
-use crate::params::{allow, opt_bool, opt_str, str_param};
+use crate::credentials_kept::{DATABASE, Kept, KeptBy, Most, UserAndPassword, only};
+use crate::params::{allow, opt_bool, str_param};
 
 /// Credentials by normalized server name, shared by the connectors of the session.
-#[derive(Clone, Default)]
-pub struct HanaCredentials(Arc<Mutex<HashMap<String, Credential>>>);
+pub type HanaCredentials = Kept<Servers>;
 
-impl std::fmt::Debug for HanaCredentials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let n = self.0.lock().map(|m| m.len()).unwrap_or(0);
-        write!(f, "HanaCredentials({n} servers)")
-    }
-}
+/// What [`HanaCredentials`] are kept by.
+pub struct Servers;
 
-impl HanaCredentials {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Credential>> {
-        match self.0.lock() {
-            Ok(m) => m,
-            Err(p) => p.into_inner(),
-        }
-    }
+impl KeptBy for Servers {
+    type Held = Credential;
+    const NAME: &'static str = "HanaCredentials";
 
-    pub fn set(&self, server: &str, c: Credential) {
-        self.map().insert(key(server), c);
-    }
-
-    pub fn clear(&self, server: &str) -> bool {
-        self.map().remove(&key(server)).is_some()
-    }
-
-    pub fn get(&self, server: &str) -> Option<Credential> {
-        self.map().get(&key(server)).cloned()
+    fn key(source: &str) -> String {
+        key(source)
     }
 }
 
@@ -82,17 +65,23 @@ pub(crate) fn connector(s: &Session) -> Result<Arc<HanaConnector>, String> {
         None => Settings::from_env()?,
     };
     let store = s.hana_credentials.clone();
-    Ok(Arc::new(HanaConnector::new(
-        Arc::new(move |server: &str| credential(&store, server)),
-        settings,
-    )))
+    let c = HanaConnector::new(Arc::new(move |server: &str| credential(&store, server)), settings);
+    Ok(Arc::new(c.with_told(crate::call_scope::told_now())))
 }
 
 /// `source.credentials {kind: saphana, server, user, password?, clear?}`.
 pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(
         p,
-        &["kind", "server", "authentication", "user", "password", "clear"],
+        &[
+            "kind",
+            "server",
+            "authentication",
+            "user",
+            "password",
+            "ca_file",
+            "clear",
+        ],
     )?;
     let server = str_param(p, "server")?;
     bicraft_hana::server::parse(server)?;
@@ -100,31 +89,23 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
         let cleared = s.hana_credentials.clear(server);
         return Ok(json!({"kind": "saphana", "server": key(server), "stored": false, "cleared": cleared}));
     }
-    match opt_str(p, "authentication")?
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        None | Some("database") => {}
-        Some(other) => {
-            return Err(format!(
-                "unknown `authentication` `{other}` for SAP HANA (expected database: a user name and password)"
-            ));
-        }
+    only(p, &["database"], "SAP HANA", DATABASE)?;
+    let (user, password) = UserAndPassword {
+        product: "SAP HANA",
+        user_is: "user name",
+        user: Most::Chars(255),
+        password: Most::Chars(1024),
+        required: true,
+        in_header: false,
     }
-    let user = str_param(p, "user")?;
-    if user.trim().is_empty() || user.chars().count() > 255 || user.contains('\0') {
-        return Err("`user` must be an SAP HANA user name of 1 to 255 characters".into());
-    }
-    let password = match p.get("password") {
-        None | Some(Value::Null) => "",
-        Some(Value::String(pw)) => pw.as_str(),
-        Some(_) => return Err("`password` must be text".into()),
-    };
-    if password.is_empty() {
-        return Err("`password` is required: SAP HANA signs in with a user name and its password".into());
-    }
-    if password.chars().count() > 1024 || password.contains('\0') {
-        return Err("`password` is longer than 1024 characters or holds a NUL character".into());
+    .read(p)?;
+    if let Some(roots) = crate::source_settings::authority(p)? {
+        let mut settings = match &s.hana_settings {
+            Some(st) => st.clone(),
+            None => Settings::from_env()?,
+        };
+        crate::source_settings::trust(&mut settings.extra_roots, roots);
+        s.hana_settings = Some(settings);
     }
     s.hana_credentials.set(
         server,
@@ -132,7 +113,7 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
             user: user.to_string(),
             password: Password::new(password),
         },
-    );
+    )?;
     Ok(json!({"kind": "saphana", "server": key(server), "authentication": "database", "stored": true}))
 }
 
@@ -151,7 +132,8 @@ mod tests {
                 user: "u".into(),
                 password: Password::new("hunter2"),
             },
-        );
+        )
+        .unwrap();
         assert!(c.get("SRV:30015").is_some());
         assert!(!format!("{c:?}").contains("hunter2"));
         assert!(c.clear("srv"));

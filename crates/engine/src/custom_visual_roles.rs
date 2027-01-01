@@ -20,7 +20,7 @@
 //! Role: parse visual type
 
 use bicraft_report::Report;
-use bicraft_visuals::{DataRole, RoleBound, RoleCondition, RoleKind, VisualType};
+use bicraft_visuals::{DataRole, RoleBound, RoleCondition, RoleKind, ValueKind, VisualType};
 use serde_json::{Value, json};
 
 /// Most data roles, mappings and conditions read of a package.
@@ -39,6 +39,9 @@ pub(crate) struct CustomRoles {
     pub visual_type: VisualType,
     /// What each role is called and what it says of itself, in the order of `data_roles`.
     texts: Vec<(Text, Option<Text>)>,
+    /// The kinds of values each role prefers (`preferredTypes`), in the same order: a field of another kind is
+    /// taken as well, so nothing is said of it.
+    preferred: Vec<Vec<ValueKind>>,
 }
 
 /// A text of the package in the languages it has it in.
@@ -106,6 +109,7 @@ impl CustomRoles {
             .unwrap_or_default();
         let mut data_roles: Vec<DataRole> = Vec::new();
         let mut texts = Vec::new();
+        let mut preferred = Vec::new();
         for r in capabilities.get("dataRoles")?.as_array()?.iter().take(MAX_ROLES) {
             let role = r.get("name").and_then(Value::as_str)?;
             crate::report::check_any_role(role).ok()?;
@@ -117,6 +121,7 @@ impl CustomRoles {
                     .and_then(Value::as_str)
                     .filter(|t| !t.trim().is_empty())
             };
+            preferred.push(types_of(r.get("preferredTypes")));
             texts.push((
                 Text::read(
                     text("displayName").unwrap_or(role),
@@ -134,6 +139,7 @@ impl CustomRoles {
                 drill: drills
                     .iter()
                     .any(|d| d.as_str().is_some_and(|d| d.eq_ignore_ascii_case(role))),
+                types: types_of(r.get("requiredTypes")),
             });
         }
         if data_roles.is_empty() {
@@ -169,6 +175,7 @@ impl CustomRoles {
                 required_roles: Vec::new(),
             },
             texts,
+            preferred,
         })
     }
 
@@ -179,7 +186,8 @@ impl CustomRoles {
             .data_roles
             .iter()
             .zip(&self.texts)
-            .map(|(r, (name, description))| {
+            .zip(&self.preferred)
+            .map(|((r, (name, description)), preferred)| {
                 let mut o = json!({
                     "name": r.name,
                     "kind": r.kind,
@@ -187,6 +195,11 @@ impl CustomRoles {
                     "drill": r.drill,
                     "display_name": name.in_language(tag),
                 });
+                for (key, types) in [("required_types", &r.types), ("preferred_types", preferred)] {
+                    if !types.is_empty() {
+                        o[key] = json!(types);
+                    }
+                }
                 if let Some(d) = description {
                     o["description"] = json!(d.in_language(tag));
                 }
@@ -204,6 +217,36 @@ fn kind_of(value: Option<&Value>) -> Option<RoleKind> {
         "GroupingOrMeasure" => Some(RoleKind::GroupingOrMeasure),
         _ => None,
     }
+}
+
+/// The kinds of values a list of type descriptors names (`[{"numeric": true}, {"dateTime": true}]`,
+/// `requiredTypes` and `preferredTypes` of the capabilities schema); empty, any, when one of them is no kind
+/// a column of the model has alone (a place, a picture).
+fn types_of(list: Option<&Value>) -> Vec<ValueKind> {
+    let mut out = Vec::new();
+    for d in list
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(MAX_ROLES)
+    {
+        let on = |k: &str| d.get(k).is_some_and(|v| v != &Value::Bool(false) && !v.is_null());
+        let kind = if on("text") {
+            ValueKind::Text
+        } else if on("numeric") || on("integer") {
+            ValueKind::Number
+        } else if on("dateTime") {
+            ValueKind::Date
+        } else if on("bool") {
+            ValueKind::Boolean
+        } else {
+            return Vec::new();
+        };
+        if !out.contains(&kind) {
+            out.push(kind);
+        }
+    }
+    out
 }
 
 /// The combinations of fields a visual with `mappings` (`dataViewMappings`) gets data for: those
@@ -318,6 +361,67 @@ mod tests {
 
     fn limits(c: &CustomRoles) -> Vec<(u32, Option<u32>)> {
         c.visual_type.data_roles.iter().map(|r| (r.min, r.max)).collect()
+    }
+
+    /// The kinds of values a role asks for: warned of when required, told only when preferred.
+    #[test]
+    fn a_role_says_the_kinds_of_values_it_takes() {
+        let c = read(json!({"dataRoles": [
+            {"name": "when", "kind": "Grouping", "requiredTypes": [{"dateTime": true}]},
+            {"name": "size", "kind": "Measure", "requiredTypes": [{"numeric": true}, {"integer": true}],
+             "preferredTypes": [{"integer": true}]},
+            {"name": "where", "kind": "Grouping", "requiredTypes": [{"geography": {"city": true}}, {"text": true}]},
+        ]}))
+        .unwrap();
+        let shown = c.json("en-US");
+        assert_eq!(shown[0]["required_types"], json!(["date"]));
+        assert_eq!(shown[1]["required_types"], json!(["number"]));
+        assert_eq!(shown[1]["preferred_types"], json!(["number"]));
+        assert_eq!(
+            shown[2].get("required_types"),
+            None,
+            "a place may be a text or a number"
+        );
+        let model = bicraft_model::SemanticModel {
+            tables: vec![bicraft_model::Table {
+                name: "T".into(),
+                columns: [
+                    ("Day", bicraft_model::DataType::DateTime),
+                    ("Town", bicraft_model::DataType::String),
+                ]
+                .map(|(name, data_type)| bicraft_model::Column {
+                    name: name.into(),
+                    data_type,
+                    ..Default::default()
+                })
+                .to_vec(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let said = |role: &str, column: &str| {
+            let field = bicraft_report::FieldBinding {
+                role: role.into(),
+                field: bicraft_report::FieldRef::Column {
+                    table: "T".into(),
+                    column: column.into(),
+                },
+                display_name: None,
+                show_as: None,
+            };
+            let typed = crate::roles::Typed {
+                name: Some("viz1"),
+                custom: Some(&c.visual_type),
+            };
+            crate::roles::check_bindings(Some(&model), typed, &[field])
+                .into_iter()
+                .filter(|i| i.message.contains("takes dates"))
+                .count()
+        };
+        assert_eq!(
+            (said("when", "Town"), said("when", "Day"), said("where", "Town")),
+            (1, 0, 0)
+        );
     }
 
     /// A role's limit is the most fields one of the conditions takes, and none when a mapping

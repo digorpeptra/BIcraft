@@ -14,7 +14,7 @@
 //! answer without authentication, and SIGTERM / SIGINT (Ctrl+C) drain the server gracefully:
 //! new requests get 503, running ones get `--shutdown-grace` seconds (default 30), nothing is saved
 //! implicitly. Exit code 0 when nothing was lost, 3 when requests were cancelled or sessions held
-//! unsaved changes (docs/dev/web-deployment.md, "Operating `bicraft-cli serve`").
+//! unsaved changes (docs/dev/web-deployment.md, "Stopping").
 //!
 //! `--read-only` serves every workspace read-only: every caller is a reader, nothing is written
 //! under the root, so several processes can serve the same folder (read replicas;
@@ -45,7 +45,8 @@ const DEFAULT_LISTEN: &str = "127.0.0.1:7878";
 const DEFAULT_GRACE_SECS: u64 = 30;
 /// Exit code of a shutdown that cancelled requests or discarded unsaved changes.
 const SHUTDOWN_LOST: u8 = 3;
-/// What a server that sizes itself leaves aside first (docs/dev/beyond-ram.md, "What a server holds beyond its limit").
+/// What a server that sizes itself leaves aside first (docs/dev/memory-and-files.md, "What a server holds beyond its
+/// limit").
 const SERVER_BASE: u64 = 256 << 20;
 /// The memory limit of a server whose system says nothing of its memory (Windows, macOS) and
 /// that was given none (docs/dev/server-mode.md, "Caps").
@@ -124,7 +125,7 @@ pub(crate) struct ServeOptions {
     pub log_format: Option<LogFormat>,
     /// `--no-viewer`: no live viewer at `/w/<id>/view/`.
     pub no_viewer: bool,
-    /// `--ui html|egui`: the page the viewer's address opens (docs/dev/webui.md).
+    /// `--ui html|egui`: the page the viewer's address opens (docs/dev/interface.md, "Serving").
     pub ui: Ui,
     /// `--viewer-copies N`: read-only copies of saved files kept for readers (default 1).
     pub viewer_copies: Option<usize>,
@@ -1061,7 +1062,7 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
     if o.viewer_control {
         if !bicraft_view::webui::available() {
             return Err(usage(
-                "--viewer-control: this bicraft was built without the browser app that takes the requests (docs/dev/webui.md)",
+                "--viewer-control: this bicraft was built without the browser app that takes the requests (docs/dev/interface.md)",
             ));
         }
         let given = env_var("BICRAFT_VIEWER_CONTROL_TOKEN").filter(|t| !t.trim().is_empty());

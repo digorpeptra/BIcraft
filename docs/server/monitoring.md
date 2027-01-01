@@ -7,6 +7,7 @@ token or a person's name.
 - [The figures](#the-figures)
 - [What to look at](#what-to-look-at)
 - [Every series](#every-series)
+- [The controller](#the-controller)
 
 ## The log
 
@@ -41,8 +42,8 @@ curl http://127.0.0.1:9090/metrics
 `/readyz`, and nothing else. `--metrics-tls` puts the server's certificate on it. `--metrics-workspace-label` adds series
 for each workspace, by its folder's name.
 
-A Grafana dashboard is ready in [`deploy/grafana/`](../../deploy/grafana/). On Kubernetes, the charts turn all this on
-([Kubernetes](kubernetes.md)).
+A Grafana dashboard is ready in [`deploy/grafana/`](../../deploy/grafana/). On Kubernetes, the chart of a workspace turns all
+this on ([Kubernetes](kubernetes.md)). [The controller](#the-controller) has figures of its own, and its workspaces give those below.
 
 ## What to look at
 
@@ -94,3 +95,25 @@ With `--metrics-workspace-label`, for 1,024 workspaces at most, each with `works
 `bicraft_workspace_tool_call_seconds_total`, `bicraft_workspace_document_views_open`,
 `bicraft_workspace_recovery_journals`, `bicraft_workspace_secured_states`, `bicraft_workspace_secured_state_bytes`, and
 `bicraft_workspace_storage_bytes` when `--workspace-quota` is set.
+
+## The controller
+
+`--set metrics.enabled=true` on the chart of [the controller](controller.md) opens port 9090 on the controller and on every workspace
+pod, without sign-in. `metrics.scrapeFrom` says who may read it: name your Prometheus there, or any pod of the cluster may. Each
+pod gives the series above; `bicraft-cli controller --metrics-listen` those below. None names a workspace or a person.
+
+| Series | Kind | Labels and meaning |
+|---|---|---|
+| `bicraft_gateway_requests_total` | counter | `route`: `workspace`, `api`, `sign_out`, `probe`, `other`; `code`: what the caller was sent, by the controller or by the pod (401: nobody signed in; 404: also a workspace they may not open) |
+| `bicraft_gateway_connections_open`, `bicraft_gateway_connections_max` | gauge | |
+| `bicraft_gateway_connections_refused_total` | counter | too many at once, in all or from one address |
+| `bicraft_gateway_page_streams_open` | gauge | pages open, for the most part |
+| `bicraft_controller_leading` | gauge | 1 for the one that works, of [two](controller.md#two-controllers) |
+| `bicraft_controller_workspaces` | gauge | `phase`: `Idle`, `Starting`, `Running`, `Failed` |
+| `bicraft_controller_pods` | gauge | `part`: `main`, `read`; `state`: `wanted`, `ready` |
+| `bicraft_controller_wakes_total` | counter | workspaces started for a request |
+| `bicraft_controller_passes_total`, `bicraft_controller_faults_total` | counter | looks at the cluster; what it refused |
+| `bicraft_controller_build_info`, `bicraft_controller_start_time_seconds` | gauge | the first has `version` |
+
+`bicraft_gateway_connections_refused_total` that grows behind an ingress: raise `controller.maxConnectionsPerAddress`. Pods wanted and
+not ready for minutes: `kubectl get bws` says why.

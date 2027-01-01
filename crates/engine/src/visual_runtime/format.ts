@@ -2,8 +2,8 @@
 // strings of the data view's columns (`source.format`), for tooltips and labels. Our own code for
 // the common custom number and date formats of Power BI's format strings (Microsoft Learn's
 // "Custom format strings" page): digit placeholders `0` and `#`, `.`, `,` (grouping, or ÷1000
-// before the decimal point, at the end of the digits or right after the last decimal), `%`, `‰`, exponents `E+0`/`E-0`, sections `positive;negative;zero`,
-// quoted and escaped literals; the date and time format strings of DAX `FORMAT` (`dd/mm/yyyy`,
+// before the decimal point, at the end of the digits or right after the last decimal), `%`, exponents `E+0`/`E-0`, sections `positive;negative;zero`,
+// quoted and escaped literals, as the DAX `FORMAT` rules of crates/locale/src/vb.rs read them; the date and time format strings of DAX `FORMAT` (`dd/mm/yyyy`,
 // `mmmm yyyy`, `hh:nn`, `AM/PM`, …) and the named formats General Number, Fixed, Standard,
 // Percent, Short Date, Long Date, General Date… The separators and names of each language's culture (`cultureOf`).
 "use strict";
@@ -13,7 +13,7 @@ import { Culture, cultureOf, word } from "./strings";
 /** Most characters of a format string read. */
 const MAX_FORMAT = 200;
 /** Most decimals written. */
-const MAX_DECIMALS = 15;
+const MAX_DECIMALS = 30;
 
 /** Writes `v` with `format` (a column's format string) in `locale`'s language. */
 export function formatValue(v: any, format?: string | null, locale?: string | null): string {
@@ -38,15 +38,18 @@ export function formatValue(v: any, format?: string | null, locale?: string | nu
 // ---------------------------------------------------------------------------------------------
 
 const NAMED_NUMBERS: { [name: string]: string } = {
-    "general number": "",
-    "g": "",
     "fixed": "0.00",
     "f": "0.00",
     "standard": "#,0.00",
     "n": "#,0.00",
     "percent": "0.00%",
     "p": "0.00%",
+    "scientific": "0.00E+00",
 };
+/** The names of a format written with at most 15 digits, as Power BI Desktop writes them (`G`) and as `FORMAT` does. */
+const GENERAL = ["", "g", "general", "general number"];
+/** Where the words of the `Yes/No` formats are in the culture's. */
+const WORDED: { [name: string]: number } = { "yes/no": 0, "true/false": 2, "on/off": 4 };
 
 /** Splits a format at its `;` section separators (not inside quotes or after `\`). */
 export function sections(f: string): string[] {
@@ -72,127 +75,179 @@ export function sections(f: string): string[] {
     return out;
 }
 
-/** A number section read: its literals around the digits and its digit rules. */
-interface NumPattern {
-    prefix: string;
-    suffix: string;
-    /** The section has a digit placeholder or a decimal point: without one its text stands alone. */
-    digits: boolean;
+/** Where the integer digits, the decimal point with its digits and the exponent go in a section. */
+const INT = 0;
+const FRAC = 1;
+const EXP = 2;
+
+/** A number section read (`Section` of crates/locale/src/vb.rs). */
+interface Section {
+    /** Literal texts, and INT, FRAC and EXP. */
+    tokens: (string | number)[];
     /** The literals between two integer placeholders (`# ##0`), each with the placeholders to its right. */
     between: [string, number][];
+    /** Those between the decimal point and a decimal placeholder, each with the decimal placeholders to its left. */
+    within: [string, number][];
     minInt: number;
     minDec: number;
     maxDec: number;
     group: boolean;
-    /** Powers of ten the value is multiplied by (`%` +2, `‰` +3, a scaling `,` −3). */
-    shift: number;
+    percent: boolean;
+    /** Scaling commas: ÷1000 each. */
+    scale: number;
     /** Exponent: its minimum digits and whether `+` is always written; null without one. */
     exp: { digits: number; plus: boolean; upper: boolean } | null;
 }
 
-function readPattern(s: string): NumPattern {
-    const p: NumPattern = { prefix: "", suffix: "", digits: false, between: [], minInt: 0, minDec: 0, maxDec: 0, group: false, shift: 0, exp: null };
-    let seenDigit = false;
-    let inDec = false;
-    let pendingCommas = 0;
+function readSection(text: string): Section {
+    const s = Array.from(text);
+    const out: Section = { tokens: [], between: [], within: [], minInt: 0, minDec: 0, maxDec: 0, group: false, percent: false, scale: 0, exp: null };
+    let lit = "";
     let places = 0;
+    let [placed, inDec] = [false, false];
+    const flush = () => {
+        if (lit !== "") {
+            out.tokens.push(lit);
+            lit = "";
+        }
+    };
     for (let i = 0; i < s.length; i++) {
         const c = s[i];
-        const lit = (text: string) => {
-            if (seenDigit) {
-                p.suffix += text;
-            } else {
-                p.prefix += text;
-            }
-        };
-        if (c === "\\" && i + 1 < s.length) {
-            lit(s[i + 1]);
-            i++;
-        } else if (c === "\"") {
-            const end = s.indexOf("\"", i + 1);
-            const stop = end < 0 ? s.length : end;
-            lit(s.slice(i + 1, stop));
-            i = stop;
-        } else if ((c === "0" || c === "#") && !p.exp) {
-            if (pendingCommas > 0 && !inDec) {
-                p.group = true;
-            }
-            pendingCommas = 0;
-            if (!inDec) {
-                if (p.suffix !== "") {
-                    p.between.push([p.suffix, places]);
-                    p.suffix = "";
-                }
-                places++;
-            }
-            seenDigit = true;
+        if ((c === "0" || c === "#") && !out.exp) {
             if (inDec) {
-                p.maxDec++;
-                if (c === "0") {
-                    p.minDec = p.maxDec;
+                if (lit !== "") {
+                    out.within.push([lit, out.maxDec]);
+                    lit = "";
                 }
-            } else if (c === "0") {
-                p.minInt++;
+                out.maxDec++;
+                out.minDec = c === "0" ? out.maxDec : out.minDec;
+                continue;
             }
-        } else if (c === "." && !inDec && !p.exp) {
-            p.shift -= 3 * pendingCommas;
-            pendingCommas = 0;
+            if (!placed) {
+                flush();
+                out.tokens.push(INT);
+                placed = true;
+            } else if (lit !== "") {
+                out.between.push([lit, places]);
+                lit = "";
+            }
+            places++;
+            out.group = out.group || out.scale > 0;
+            out.scale = 0;
+            out.minInt += c === "0" ? 1 : 0;
+        } else if (c === "." && !inDec && !out.exp) {
+            flush();
+            if (!placed) {
+                out.tokens.push(INT);
+                placed = true;
+            }
+            out.tokens.push(FRAC);
             inDec = true;
-            seenDigit = true;
-        } else if (c === "," && !inDec && !p.exp) {
-            if (seenDigit) {
-                pendingCommas++;
-            } else {
-                lit(c);
+        } else if (c === "," && placed && !inDec && !out.exp) {
+            out.scale++;
+        } else if (c === "," && inDec) {
+            // commas after the decimal point neither group nor scale
+        } else if ((c === "E" || c === "e") && placed && !out.exp) {
+            // without a sign the letter is dropped
+            if (s[i + 1] !== "+" && s[i + 1] !== "-") {
+                continue;
             }
-        } else if ((c === "E" || c === "e") && seenDigit && !p.exp && (s[i + 1] === "+" || s[i + 1] === "-") && s[i + 2] === "0") {
-            let j = i + 2;
             let digits = 0;
-            while (j < s.length && s[j] === "0") {
+            while (s[i + 2 + digits] === "0" || s[i + 2 + digits] === "#") {
                 digits++;
-                j++;
             }
-            p.exp = { digits, plus: s[i + 1] === "+", upper: c === "E" };
-            i = j - 1;
+            flush();
+            if (!inDec) {
+                out.tokens.push(FRAC);
+                inDec = true;
+            }
+            out.tokens.push(EXP);
+            out.exp = { digits, plus: s[i + 1] === "+", upper: c === "E" };
+            i += 1 + digits;
+        } else if (c === "\"") {
+            for (i++; i < s.length && s[i] !== "\""; i++) {
+                lit += s[i];
+            }
+        } else if (c === "\\") {
+            i++;
+            lit += i < s.length ? s[i] : "";
         } else {
-            if (c === "%") {
-                p.shift += 2;
-            } else if (c === "‰") {
-                p.shift += 3;
-            }
-            lit(c);
+            out.percent = out.percent || c === "%";
+            lit += c;
         }
     }
-    // commas after the last integer digit (and no decimal point) scale by 1000 each
-    if (!inDec) {
-        p.shift -= 3 * pendingCommas;
+    flush();
+    out.between = out.between.map(([l, before]) => [l, places - before] as [string, number]);
+    return out;
+}
+
+/** What a number format writes around the digits of a number that is not negative: a currency, a unit, a percent sign; whether the number is multiplied by 100, and how many times it is divided by 1,000 (`Shape` of crates/locale/src/vb.rs). */
+export interface Shape {
+    before: string;
+    after: string;
+    percent: boolean;
+    thousands: number;
+}
+
+/** The shape of format string `f`, its first section's; null for a date format, a general or a scientific one, one that writes something between the digits or no digit. */
+export function shapeOf(f: string, locale?: string | null): Shape | null {
+    const name = f.trim().toLowerCase();
+    if (GENERAL.indexOf(name) >= 0 || name === "scientific") {
+        return null;
     }
-    p.digits = seenDigit;
-    p.between = p.between.map(([text, before]) => [text, places - before] as [string, number]);
-    return p;
+    if (name === "currency") {
+        const [before, after] = cultureOf(locale).currency.positive;
+        return { before, after, percent: false, thousands: 0 };
+    }
+    const whole = name === "percent" || name === "p" ? "0%" : mended(f.trim());
+    if (isDateFormat(whole)) {
+        return null;
+    }
+    const s = readSection(sections(scaleCommas(whole))[0]);
+    const digits = s.tokens.findIndex((t) => typeof t === "number");
+    if (s.exp !== null || s.between.length + s.within.length > 0 || digits < 0) {
+        return null;
+    }
+    const text = (l: (string | number)[]) => l.filter((t) => typeof t === "string").join("");
+    return { before: text(s.tokens.slice(0, digits)), after: text(s.tokens.slice(digits)), percent: s.percent, thousands: s.scale };
+}
+
+/** The decimal digits of `|x|` from its first 15 (1.005 is 1.00499… in binary), rounded half away from zero to `d` decimals: [integer without leading zeros, fraction]. The twin of crates/locale/src/number.rs `fixed_digits`. */
+function fixedDigits(x: number, d: number): [string, string] {
+    const places = Math.max(0, Math.min(MAX_DECIMALS, Math.floor(d)));
+    if (x === 0 || !isFinite(x)) {
+        return ["", "0".repeat(places)];
+    }
+    const [mant, exp] = Math.abs(x).toExponential(14).split("e");
+    let digits = mant.replace(".", "");
+    // the digits before the decimal point
+    let point = Number(exp) + 1;
+    const keep = point + places;
+    if (keep < 0) {
+        return ["", "0".repeat(places)];
+    }
+    if (keep < digits.length) {
+        const up = digits[keep] >= "5";
+        digits = digits.slice(0, keep);
+        if (up) {
+            let i = keep - 1;
+            while (i >= 0 && digits[i] === "9") {
+                i--;
+            }
+            digits = (i < 0 ? "1" : digits.slice(0, i) + String(Number(digits[i]) + 1)) + "0".repeat(keep - 1 - i);
+            point += i < 0 ? 1 : 0;
+        }
+    }
+    digits = "0".repeat(Math.max(-point, 0)) + digits;
+    point = Math.max(point, 0);
+    digits += "0".repeat(Math.max(point + places - digits.length, 0));
+    return [digits.slice(0, point), digits.slice(point, point + places)];
 }
 
 /** The decimal digits of `x ≥ 0` rounded half away from zero to `d` decimals: [integer, fraction]. */
 export function roundDigits(x: number, d: number): [string, string] {
-    const dec = Math.max(0, Math.min(MAX_DECIMALS, Math.floor(d)));
-    if (!isFinite(x) || x < 0) {
-        return ["0", "0".repeat(dec)];
-    }
-    let text: string;
-    const scaled = x * Math.pow(10, dec);
-    if (scaled < 9e15) {
-        // toPrecision(15) drops the binary noise of x·10^d (1.005 × 100 = 100.49999…)
-        const n = scaled < 1e15 && Math.floor(scaled) === scaled ? scaled : Math.round(Number(scaled.toPrecision(15)));
-        text = String(n);
-        while (text.length <= dec) {
-            text = "0" + text;
-        }
-    } else if (x < 1e21) {
-        text = x.toFixed(dec).replace(".", "");
-    } else {
-        return [x.toExponential(), ""];
-    }
-    return [text.slice(0, text.length - dec), text.slice(text.length - dec)];
+    const [int, frac] = fixedDigits(Math.max(x, 0), d);
+    return [int || "0", frac];
 }
 
 function groupDigits(int: string, sep: string): string {
@@ -207,7 +262,7 @@ function groupDigits(int: string, sep: string): string {
 }
 
 /** The integer digits with their group separators and the literals of the format between them. */
-function placeDigits(int: string, p: NumPattern, c: Culture): string {
+function placeDigits(int: string, p: Section, c: Culture): string {
     if (p.between.length === 0) {
         return p.group ? groupDigits(int, c.group) : int;
     }
@@ -224,56 +279,72 @@ function placeDigits(int: string, p: NumPattern, c: Culture): string {
     return out;
 }
 
-function applyPattern(x: number, p: NumPattern, c: Culture): [string, boolean] {
-    let v = x * Math.pow(10, p.shift);
+/** The decimals with the literals of the format between them. */
+function placeDecimals(frac: string, p: Section): string {
+    if (p.within.length === 0) {
+        return frac;
+    }
+    const at = (test: (k: number) => boolean) => p.within.map(([text, k]) => (test(k) ? text : "")).join("");
+    return Array.from(frac).map((d, i) => at((k) => k === i) + d).join("") + at((k) => k >= frac.length);
+}
+
+/** `x ≥ 0` as section `p` shows it: a percentage, scaled. */
+function scaled(x: number, p: Section): number {
+    let v = p.percent ? x * 100 : x;
+    for (let i = 0; i < p.scale; i++) {
+        v /= 1000;
+    }
+    return v;
+}
+
+/** Whether `x ≥ 0` shows as zero in section `p`. */
+function showsZero(x: number, p: Section): boolean {
+    return p.exp ? x === 0 : /^0*$/.test(fixedDigits(scaled(x, p), p.maxDec).join(""));
+}
+
+/** `x` in section `p`, with the sign of a negative one when `sign`. */
+function writeIn(x: number, p: Section, sign: boolean, c: Culture): string {
+    let v = scaled(Math.abs(x), p);
     let expText = "";
     if (p.exp) {
+        const int = Math.max(p.minInt, 1);
         let e = 0;
-        if (v > 0) {
-            e = Math.floor(Math.log10(v)) - Math.max(p.minInt, 1) + 1;
-            v = v / Math.pow(10, e);
-            const [ri] = roundDigits(v, p.maxDec);
-            if (ri.length > Math.max(p.minInt, 1)) {
+        if (v !== 0) {
+            e = Math.floor(Math.log10(v)) - (int - 1);
+            // rounding may carry into another digit (9.995 is 10.0)
+            if (fixedDigits(v / Math.pow(10, e), p.maxDec)[0].length > int) {
                 e += 1;
-                v = v / 10;
             }
+            v /= Math.pow(10, e);
         }
-        const sign = e < 0 ? "-" : (p.exp.plus ? "+" : "");
-        let ed = String(Math.abs(e));
-        while (ed.length < p.exp.digits) {
-            ed = "0" + ed;
-        }
-        expText = (p.exp.upper ? "E" : "e") + sign + ed;
+        expText = (p.exp.upper ? "E" : "e") + (e < 0 ? "-" : p.exp.plus ? "+" : "") + pad2(Math.abs(e), p.exp.digits);
     }
-    let [int, frac] = roundDigits(v, p.maxDec);
-    const zero = /^0*$/.test(int) && /^0*$/.test(frac);
+    let [int, frac] = fixedDigits(v, p.maxDec);
     while (frac.length > p.minDec && frac.endsWith("0")) {
         frac = frac.slice(0, -1);
     }
-    int = int.replace(/^0+/, "");
     while (int.length < p.minInt) {
         int = "0" + int;
     }
-    int = placeDigits(int, p, c);
-    const body = p.digits ? int + (frac.length > 0 ? c.decimal + frac : "") + expText : "";
-    return [p.prefix + body + p.suffix, zero];
+    const minus = sign && x < 0 && !/^0*$/.test(int + frac) ? "-" : "";
+    const whole = placeDigits(int, p, c);
+    return minus + p.tokens.map((t) => (t === INT ? whole : t === FRAC ? c.decimal + placeDecimals(frac, p) : t === EXP ? expText : t)).join("");
 }
 
-/** The general form: at most 15 significant digits, no grouping. */
+/** The general form: at most 15 digits, no grouping, an exponent from 1E+15 on and under 0.0001. */
 function general(v: number, c: Culture): string {
     if (v === 0) {
         return "0";
     }
-    const a = Math.abs(v);
-    let s: string;
-    if (a >= 1e15 || a < 1e-5) {
-        s = Number(a.toPrecision(15)).toExponential().replace("e", "E");
-    } else {
-        const [int, fracRaw] = roundDigits(a, Math.max(0, Math.min(MAX_DECIMALS, 14 - Math.floor(Math.log10(a)))));
-        const frac = fracRaw.replace(/0+$/, "");
-        s = int + (frac.length > 0 ? c.decimal + frac : "");
+    const sign = v < 0 ? "-" : "";
+    const [mant, exp] = Math.abs(v).toExponential(14).split("e");
+    const e = Number(exp);
+    if (e < -4 || e >= 15) {
+        return sign + mant.replace(/\.?0+$/, "").replace(".", c.decimal) + "E" + (e < 0 ? "-" : "+") + pad2(Math.abs(e), 2);
     }
-    return (v < 0 ? "-" : "") + s;
+    const [int, frac] = fixedDigits(v, 14 - e);
+    const rest = frac.replace(/0+$/, "");
+    return sign + (int || "0") + (rest !== "" ? c.decimal + rest : "");
 }
 
 /** A section's text with the commas right after its last decimal placeholder moved before its decimal point. */
@@ -339,6 +410,81 @@ function scaleCommas(f: string): string {
     return out + scaleSection(sec);
 }
 
+/** Format string `f` without what `FORMAT` refuses: a quote is closed, a last `\` left out, an exponent without digits is text, and what comes after the third section is left out. The twin of crates/render/src/fmt.rs `mended`. */
+function mended(f: string): string {
+    const s = Array.from(f);
+    let [out, quoted, digit, parts] = ["", false, false, 1];
+    for (let i = 0; i < s.length; i++) {
+        const c = s[i];
+        if (c === "\"") {
+            quoted = !quoted;
+        } else if (!quoted && c === "\\") {
+            if (i + 1 < s.length) {
+                out += c + s[i + 1];
+            }
+            i++;
+            continue;
+        } else if (!quoted && c === ";") {
+            parts++;
+            digit = false;
+            if (parts > 3) {
+                break;
+            }
+        } else if (!quoted && (c === "0" || c === "#" || c === ".")) {
+            digit = true;
+        } else if (!quoted && digit && (c === "E" || c === "e") && (s[i + 1] === "+" || s[i + 1] === "-") && s[i + 2] !== "0" && s[i + 2] !== "#") {
+            out += "\\";
+        }
+        out += c;
+    }
+    return out + (quoted ? "\"" : "");
+}
+
+/** `s`, written under format `f`, without a decimal point no decimal follows: `FORMAT` gives `18.` for 18 under `#,0.###`, a visual shows `18`. The twin of crates/locale/src/cellformat.rs `without_bare_point`. */
+function withoutBarePoint(s: string, f: string, c: Culture): string {
+    const digit = (x: string | undefined) => x !== undefined && x >= "0" && x <= "9";
+    for (let i = 1; i < s.length && f.indexOf(".#") >= 0; i++) {
+        if (s[i] === c.decimal && digit(s[i - 1]) && !digit(s[i + 1])) {
+            return s.slice(0, i) + s.slice(i + 1);
+        }
+    }
+    return s;
+}
+
+/** The culture's currency format. */
+function currency(v: number, c: Culture): string {
+    const m = c.currency;
+    const [int, frac] = fixedDigits(v, m.digits);
+    const [before, after] = v < 0 && !/^0*$/.test(int + frac) ? m.negative : m.positive;
+    return before + groupDigits(int || "0", c.group) + (frac !== "" ? m.decimal + frac : "") + after;
+}
+
+/** A number read as a date under a date or time format (`h:mm` of 0.5 is 12:00), null when it is none. */
+function numberAsDate(v: number, f: string, c: Culture): string | null {
+    const p = datePartsOfMs(Math.round((v - OLE_1970) * MS_PER_DAY));
+    if (!p) {
+        return null;
+    }
+    switch (f.toLowerCase()) {
+        case "general date":
+            return generalDate(p, c);
+        case "long date":
+            return vbDate(p, "dddddd", c);
+        case "medium date":
+            return datePattern(p, c.mediumDate, c);
+        case "short date":
+            return vbDate(p, "ddddd", c);
+        case "long time":
+            return vbDate(p, "ttttt", c);
+        case "medium time":
+            return datePattern(p, c.mediumTime, c);
+        case "short time":
+            return datePattern(p, "HH:mm", c);
+        default:
+            return vbDate(p, sections(f)[0], c);
+    }
+}
+
 /** Writes a number with a custom or named number format. */
 export function formatNumber(v: number, format: string, locale?: string | null): string {
     const c = cultureOf(locale);
@@ -346,29 +492,37 @@ export function formatNumber(v: number, format: string, locale?: string | null):
         return isNaN(v) ? "NaN" : (v > 0 ? "∞" : "-∞");
     }
     let f = format.trim();
-    const named = NAMED_NUMBERS[f.toLowerCase()];
-    if (named !== undefined) {
-        f = named;
+    const name = f.toLowerCase();
+    if (GENERAL.indexOf(name) >= 0) {
+        return general(v, c);
     }
-    if (f === "" || f.toLowerCase() === "general") {
+    if (name === "currency") {
+        return currency(v, c);
+    }
+    if (Object.prototype.hasOwnProperty.call(WORDED, name)) {
+        return c.words[WORDED[name] + (v !== 0 ? 0 : 1)];
+    }
+    if (Object.prototype.hasOwnProperty.call(NAMED_NUMBERS, name)) {
+        f = NAMED_NUMBERS[name];
+    }
+    f = mended(f);
+    if (f === "") {
         return general(v, c);
     }
     if (isDateFormat(f)) {
-        // a date or time format reads the number as a date (`h:mm` of 0.5 is 12:00)
-        const p = datePartsOfMs(Math.round((v - OLE_1970) * MS_PER_DAY));
-        if (p) {
-            return vbDate(p, sections(f)[0], c);
-        }
+        const s = numberAsDate(v, f, c);
+        return s !== null ? s : general(v, c);
     }
-    const secs = sections(scaleCommas(f));
-    if (v < 0 && secs.length > 1 && secs[1] !== "") {
-        return applyPattern(-v, readPattern(secs[1]), c)[0];
+    const [pos, neg, zero] = sections(scaleCommas(f)).map(readSection);
+    let s: string;
+    if (neg === undefined) {
+        s = writeIn(v, pos, true, c);
+    } else {
+        // (one that shows as zero takes the zero section, or the positive one unsigned)
+        const own = v < 0 ? neg : pos;
+        s = showsZero(Math.abs(v), own) ? writeIn(0, zero || pos, true, c) : writeIn(Math.abs(v), own, false, c);
     }
-    if (v === 0 && secs.length > 2 && secs[2] !== "") {
-        return applyPattern(0, readPattern(secs[2]), c)[0];
-    }
-    const [text, zero] = applyPattern(Math.abs(v), readPattern(secs[0]), c);
-    return v < 0 && !zero ? "-" + text : text;
+    return withoutBarePoint(s, f, c);
 }
 
 
@@ -737,16 +891,13 @@ function vbDate(p: DateParts, f: string, c: Culture): string | null {
     return out;
 }
 
-/** Whether a format string is a date/time one: date or time tokens outside quotes and escapes, and no digit placeholders. */
+/** Whether a format string is a date/time one: date or time tokens outside quotes and escapes and no digit placeholders, or one before any digit placeholder or decimal point of its first section (`M 0` of 5 is `1 0`). */
 export function isDateFormat(f: string): boolean {
-    const lower = lowerAscii(f);
-    if (lower.indexOf("am/pm") >= 0 || lower.indexOf("a/p") >= 0 || lower.indexOf("ampm") >= 0) {
-        return true;
-    }
-    let quoted = false;
-    let date = false;
-    let digits = false;
-    const ch = Array.from(f);
+    const ch = Array.from(lowerAscii(f));
+    const at = (i: number, w: string) => ch.slice(i, i + w.length).join("") === w;
+    let [quoted, date, digits] = [false, false, false];
+    // in the first section: a digit placeholder or decimal point seen, a date token before one
+    let [first, numeric, leading] = [true, false, false];
     for (let i = 0; i < ch.length; i++) {
         const x = ch[i];
         if (x === "\"") {
@@ -755,13 +906,21 @@ export function isDateFormat(f: string): boolean {
             continue;
         } else if (x === "\\") {
             i++;
-        } else if ("dDmMyYhHnNsSqQwWcCtT".indexOf(x) >= 0) {
+        } else if (x === ";") {
+            first = false;
+        } else if (at(i, "am/pm") || at(i, "a/p") || at(i, "ampm")) {
             date = true;
-        } else if (x === "0" || x === "#") {
-            digits = true;
+            leading = leading || (first && !numeric);
+        } else if ("dmyhnsqwct".indexOf(x) >= 0) {
+            date = true;
+            // (a lone `t` is text, `ttttt` the long time)
+            leading = leading || (first && !numeric && (x !== "t" || at(i, "ttttt")));
+        } else if (x === "0" || x === "#" || x === ".") {
+            digits = digits || x !== ".";
+            numeric = numeric || first;
         }
     }
-    return date && !digits;
+    return digits ? leading : date;
 }
 
 /** A named date format as Power BI's visuals draw it (`General Date` with its time, midnight included; Desktop's `d`, `D`, `G`, `T`, `t`); undefined for another format. */

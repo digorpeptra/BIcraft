@@ -1066,8 +1066,8 @@ impl Composer<'_> {
             return Ok(shown);
         }
         let mut conditions = Vec::new();
-        // a group whose every value is blank has no row
-        if values.iter().all(|v| v.kind.blank) {
+        // a group whose every value is blank has no row; a group that only another year has lacks even its count
+        if !s.periods.is_empty() || values.iter().all(|v| v.kind.blank) {
             let some: Vec<String> = (0..values.len()).map(|i| format!("a{i} IS NOT NULL")).collect();
             conditions.push(if some.len() == 1 {
                 some.concat()
@@ -1276,6 +1276,36 @@ mod tests {
         assert_eq!(met.len(), 3, "{met:?}");
     }
 
+    /// A value for each member of a column that a filter pairs with another one: DAX and the SQL give two numbers.
+    #[test]
+    fn members_of_a_paired_filter_are_not_folded() {
+        let mut met = 0;
+        for (_, g) in grounds(1) {
+            let [key, member, other] = g.by[..3] else {
+                continue;
+            };
+            let fold = Fold {
+                how: Folding::SumOver(3),
+                member,
+                of: Agg::Rows,
+                by_rows: true,
+            };
+            let mut q = plain(&g, Value::Fold(fold));
+            assert_eq!(q.keys, [Key::Plain(key)]);
+            q.slicers.push(Slicer::Test(Test::In(member, vec![0])));
+            if sound(&q, &g).is_err() {
+                continue;
+            }
+            q.slicers = vec![Slicer::Either(
+                Test::In(member, vec![0]),
+                Test::In(other, vec![0]),
+            )];
+            assert!(sound(&q, &g).is_err());
+            met += 1;
+        }
+        assert!(met > 0);
+    }
+
     /// A blank is nothing in a sum and makes nothing of a product, and passes the conditions a zero does.
     #[test]
     fn the_sql_says_what_dax_does_with_a_blank() {
@@ -1306,6 +1336,31 @@ mod tests {
             }
         }
         assert_eq!(met, (true, true));
+    }
+
+    /// A month that only the year before has is a row of the periods with no value of its own, a count neither.
+    #[test]
+    fn a_group_of_another_year_alone_has_no_row_when_its_values_are_blank() {
+        let mut met = 0;
+        for (_, g) in grounds(1) {
+            let Some(c) = g.calendar else {
+                continue;
+            };
+            let last = Value::LastYear(Agg::Rows, Before::Plain);
+            let growing = Value::If(Box::new(Value::Agg(Agg::Rows)), 1, last.clone().into());
+            for (second, blank) in [(last, true), (growing, true), (Value::Agg(Agg::Rows), false)] {
+                let mut q = plain(&g, Value::Agg(Agg::Rows));
+                q.keys = vec![Key::Plain(c.month)];
+                q.values.push(second);
+                for d in Dialect::ALL {
+                    for t in texts(&q, &g, d).unwrap().all {
+                        assert_eq!(t.contains("(a0 IS NOT NULL OR a1 IS NOT NULL)"), blank, "{t}");
+                        met += 1;
+                    }
+                }
+            }
+        }
+        assert!(met > 0);
     }
 
     /// Two members of equal amounts have one rank: no text ranks them by floating-point sums, which others may use.

@@ -194,6 +194,8 @@ pub struct Script {
     /// Never end a query (a hostile server): its rows without the end, then an empty query block
     /// for each `CNTQRY`.
     pub endless: bool,
+    /// Bytes left out of the end of a query's data, which ends all the same (a hostile server).
+    pub cut: usize,
     /// Run the TLS handshake first, else speak DRDA on the bare connection (a listener without
     /// TLS, the port Db2's and Informix's DRDA listeners use by default).
     pub tls: bool,
@@ -215,6 +217,7 @@ impl Script {
             implicit_close: true,
             informix: false,
             endless: false,
+            cut: 0,
             tls: true,
             answer,
         }
@@ -738,6 +741,10 @@ fn serve(tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mutex<S
                     if script.endless {
                         let end = rows_data(little, columns, &[]).map_err(other)?.len();
                         data.truncate(data.len().saturating_sub(end));
+                    }
+                    if script.cut > 0 {
+                        let end = rows_data(little, columns, &[]).map_err(other)?.len();
+                        data.truncate(data.len().saturating_sub(end + script.cut));
                     }
                     open = Some(Open { rest: data });
                     let opened = rm(cp::OPNQRYRM, 0)

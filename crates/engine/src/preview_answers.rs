@@ -21,6 +21,7 @@
 //!   long each time, since each try takes all the time there is.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -28,7 +29,7 @@ use serde_json::{Value, json};
 
 use super::filters::Applied;
 use super::fork::StateRef;
-use super::rls::{Ident, Share};
+use super::rls::{Ident, Share, When};
 use super::{PreviewCache, PreviewLimits, Short, State, general, rls};
 use crate::Session;
 use crate::visual_rows::{Held, Wholes};
@@ -57,7 +58,23 @@ pub(super) struct Answers {
     /// The whole results of the visuals last read in windows (`visual.rows`), cut into windows
     /// without evaluating them again.
     wholes: Mutex<Wholes<Key>>,
+    /// How many times the caches of the session were emptied ([`super::emptied`]).
+    emptied: AtomicU64,
+    /// What the last save of the session left as it was.
+    saved: Mutex<Saved>,
 }
+
+/// The data and the model of the answers kept, over a save that changed no row ([`super::before_save`]).
+#[derive(Default)]
+struct Saved {
+    /// The fingerprint of the file it wrote.
+    file: Option<u64>,
+    /// The generation of the data and the hash of the model once they are saved, and those the answers are kept under.
+    same: Option<(Version, Version)>,
+}
+
+/// A generation of the data, and the hash of a model.
+pub(super) type Version = (u64, u64);
 
 #[derive(Default)]
 struct Kept {
@@ -173,13 +190,53 @@ impl Answers {
         self.wholes.try_lock().map_or(0, |mut w| w.release())
     }
 
+    fn saved(&self) -> MutexGuard<'_, Saved> {
+        self.saved.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The version whose answers are those of `now`: itself, or the one that the last save wrote.
+    pub(super) fn version_of(&self, now: Version) -> Version {
+        self.saved()
+            .same
+            .filter(|(saved, _)| *saved == now)
+            .map_or(now, |(_, kept)| kept)
+    }
+
+    /// The file of the fingerprint `file` holds the rows of the answers kept: reading it drops none.
+    pub(super) fn expect(&self, file: u64) {
+        self.saved().file = Some(file);
+    }
+
+    pub(super) fn expects(&self, file: u64) -> bool {
+        self.saved().file == Some(file)
+    }
+
+    /// `saved` is what `kept` was before the save.
+    pub(super) fn saved_as(&self, saved: Version, kept: Version) {
+        *self.saved() = Saved {
+            file: None,
+            same: Some((saved, kept)),
+        };
+    }
+
     pub(super) fn clear(&self) {
+        *self.saved() = Saved::default();
         self.wholes().clear();
         let mut g = self.lock();
         g.answers.clear();
         g.refused.clear();
         g.bytes = 0;
         g.res.set(0);
+    }
+
+    /// How many times the caches of the session were emptied: a state that saw fewer empties its own before it
+    /// answers ([`super::State::follow_emptied`]).
+    pub(super) fn emptied(&self) -> u64 {
+        self.emptied.load(Ordering::Acquire)
+    }
+
+    pub(super) fn empty(&self) {
+        self.emptied.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(super) fn len(&self) -> usize {
@@ -439,19 +496,24 @@ impl<'a> Asker<'a> {
 
     /// The generation of the data and the hash of the model, parts of every key.
     pub(super) fn data(&mut self) -> (u64, u64) {
-        if let Some(d) = self.data.or_else(|| self.s.preview.data_now(self.s)) {
+        let known = || {
+            let now = self.s.preview.data_now(self.s)?;
+            Some(self.s.preview.answers.version_of(now))
+        };
+        if let Some(d) = self.data.or_else(known) {
             self.data = Some(d);
             return d;
         }
         let s = self.s;
         // (the sources may answer without the state of the caller's roles, which is of the same data)
-        let d = if rls::groups::may(s) {
+        let now = if rls::groups::may(s) {
             let mut st = s.preview.acquire_raw(s);
             (st.generation, st.model_hash(s))
         } else {
             let st = self.state();
             (st.generation, st.model_hash(s))
         };
+        let d = s.preview.answers.version_of(now);
         self.data = Some(d);
         d
     }
@@ -471,6 +533,11 @@ impl<'a> Asker<'a> {
                 .answers
                 .insert(&self.rows(), key, Arc::new(answer.clone()));
         }
+    }
+
+    /// Whether the answer of `key` is kept.
+    pub(super) fn kept(&self, key: u64) -> bool {
+        self.results.answers.get(&self.rows(), key).is_some()
     }
 
     /// The answer kept under `key`; else the caller's turn to evaluate it (`None`: another caller's
@@ -551,6 +618,7 @@ impl PreviewCache {
                 who,
                 served,
                 share: Share::Own,
+                when: When::of(s),
             })
         })
     }
@@ -570,6 +638,7 @@ mod tests {
             who: Ok(v),
             served: true,
             share: Share::Roles,
+            when: When::default(),
         }))
     }
 

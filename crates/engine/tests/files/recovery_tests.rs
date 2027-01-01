@@ -633,6 +633,141 @@ fn a_replay_that_stops_leaves_the_journal() {
     assert!(!j.exists());
 }
 
+/// The names of the measures of the first table.
+fn measures(s: &Session) -> Vec<String> {
+    let t = &s.model.as_ref().unwrap().tables[0];
+    t.measures.iter().map(|m| m.name.clone()).collect()
+}
+
+/// The project of `dir` with a journal of four measures left by a crash, the second and the third not of this
+/// version; `import` starts it with a recovery copy.
+fn stopped_twice(dir: &TempDir, import: bool) -> (RecoveryConfig, PathBuf, PathBuf) {
+    let path = project(dir.path());
+    let cfg = cfg(dir.path());
+    let mut s = open(&cfg, &path);
+    if import {
+        run(&mut s, "table.import", json!({"name": "Other", "csv": "K\n1\n"}));
+    }
+    for name in ["One", "Two", "Three", "Four"] {
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "Sales", "name": name, "expression": "1"}),
+        );
+    }
+    let j = s.recovery_journal().unwrap();
+    drop(s);
+    let mut text = std::fs::read_to_string(&j).unwrap();
+    for name in ["Two", "Three"] {
+        let edit = format!("\"name\":\"{name}\"");
+        assert!(text.contains(&edit), "{text}");
+        text = text.replace(&edit, &format!("{edit},\"of_a_later_version\":1"));
+    }
+    std::fs::write(&j, text).unwrap();
+    (cfg, path, j)
+}
+
+/// A recovery that stopped goes on where it stopped, in the same session: what is offered is the edit refused and
+/// those after it, `skip` leaves that one out, and nothing is made twice.
+#[test]
+fn a_recovery_that_stopped_goes_on_from_there() {
+    for import in [false, true] {
+        let dir = TempDir::new("recovery-goes-on");
+        let (cfg, path, j) = stopped_twice(&dir, import);
+        let mut r = open(&cfg, &path);
+        let e = r.execute("recovery.apply", &json!({"skip": true})).unwrap_err();
+        assert!(e.contains("has not stopped"), "{e}");
+        run(&mut r, "recovery.apply", json!({}));
+        assert_eq!(measures(&r), ["Total", "One"]);
+        let o = offers(&r)[0].clone();
+        assert_eq!(
+            (&o["edits"], &o["copy"], &o["stopped"]["command"]),
+            (&json!(3), &json!(false), &json!("measure.add")),
+            "{o}"
+        );
+        // refused again as it is, then without it
+        assert_eq!(run(&mut r, "recovery.apply", json!({}))["applied"], 0);
+        assert_eq!(
+            run(&mut r, "recovery.apply", json!({"skip": true}))["complete"],
+            false
+        );
+        assert_eq!(offers(&r)[0]["edits"], 2);
+        let out = run(&mut r, "recovery.apply", json!({"skip": true}));
+        assert_eq!(
+            (&out["complete"], &out["applied"]),
+            (&json!(true), &json!(1)),
+            "{out}"
+        );
+        assert_eq!(measures(&r), ["Total", "One", "Four"]);
+        assert!(offers(&r).is_empty() && !j.exists());
+    }
+}
+
+/// Saved, the file holds the edits recovered: what is left of the journal waits for it as it now is. Undone or
+/// lost before a save, they are offered again.
+#[test]
+fn a_save_takes_the_recovered_edits_out_of_the_journal_that_stopped() {
+    for import in [false, true] {
+        let dir = TempDir::new("recovery-saved");
+        let (cfg, path, _) = stopped_twice(&dir, import);
+        let mut r = open(&cfg, &path);
+        let whole = offers(&r)[0]["edits"].clone();
+        run(&mut r, "recovery.apply", json!({}));
+        while r.dirty || r.report_dirty {
+            run(&mut r, "edit.undo", json!({}));
+        }
+        assert_eq!(offers_now(&mut r)[0]["edits"], whole, "undone");
+        run(&mut r, "recovery.apply", json!({}));
+        run(&mut r, "file.save", json!({}));
+        let left = |s: &Session| {
+            let o = offers(s);
+            assert_eq!(o.len(), 1, "{o:?}");
+            (o[0]["edits"].clone(), o[0]["base"].clone(), o[0]["copy"].clone())
+        };
+        let want = (json!(3), json!("same"), json!(false));
+        assert_eq!(left(&r), want);
+        drop(r);
+        let mut r = open(&cfg, &path);
+        assert_eq!(left(&r), want, "opened again");
+        run(&mut r, "recovery.apply", json!({"skip": true}));
+        let out = run(&mut r, "recovery.apply", json!({"skip": true}));
+        assert_eq!(out["complete"], true, "{out}");
+        assert_eq!(measures(&r), ["Total", "One", "Four"]);
+        run(&mut r, "file.save", json!({}));
+        assert!(offers(&r).is_empty());
+    }
+}
+
+/// The offers read again.
+fn offers_now(s: &mut Session) -> Vec<Value> {
+    run(s, "recovery.list", json!({"all": true}))["offers"]
+        .as_array()
+        .cloned()
+        .unwrap()
+}
+
+/// Saved under another name, what is left goes with the new file, and the old file, which got nothing, keeps all
+/// of its edits. A model never saved has one file only: the one it is saved in.
+#[test]
+fn save_as_takes_what_is_left_of_a_recovery_with_it() {
+    let dir = TempDir::new("recovery-save-as");
+    let (cfg, path, j) = stopped_twice(&dir, false);
+    let mut r = open(&cfg, &path);
+    run(&mut r, "recovery.apply", json!({}));
+    let other = dir.path().join("Other").join("Other.pbip");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    run(&mut r, "file.save_as", json!({"path": other}));
+    assert_eq!(offers(&r)[0]["edits"], 3);
+    drop(r);
+    assert!(j.exists());
+    assert_eq!(offers(&open(&cfg, &path))[0]["edits"], 4);
+    let mut r = open(&cfg, &other);
+    assert_eq!(offers(&r)[0]["base"], "same");
+    run(&mut r, "recovery.apply", json!({"skip": true}));
+    run(&mut r, "recovery.apply", json!({"skip": true}));
+    assert_eq!(measures(&r), ["Total", "One", "Four"]);
+}
+
 #[test]
 fn off_by_default_and_without_a_file() {
     let dir = TempDir::new("recovery-off");
@@ -880,6 +1015,7 @@ fn every_command_declares_how_it_is_journaled() {
             "visual.import_custom",
             "shape_map.set_map",
             "visual.format",
+            "visual.icons",
             "identity.apply",
             "visual.icons",
         ];

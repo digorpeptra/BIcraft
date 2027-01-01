@@ -321,9 +321,7 @@ fn keep_drill_writes_what_desktop_saved() {
             want["drill_filters"],
             "{name}: drill filters"
         );
-        if let Some(states) = want["expansionStates"].as_array()
-            && name != "matrix_collapse_all"
-        {
+        if let Some(states) = want["expansionStates"].as_array() {
             let got = v.visual_extra["expansionStates"]
                 .as_array()
                 .cloned()

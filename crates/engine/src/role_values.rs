@@ -1,6 +1,6 @@
 //! The values a report names, as a caller under a server's model roles may be told them
-//! (`docs/dev/auth.md`, "Model roles"). A report's author writes values of the model into the report:
-//! a filter's items, a slicer's selection, a bookmark's, the points excluded, a member's colour,
+//! (`docs/dev/auth.md`, "Values and sizes they are not told"). A report's author writes values
+//! of the model into the report: a filter's items, a slicer's selection, a bookmark's, the points excluded, a member's colour,
 //! the members expanded. The roles filter the rows of the model, not the text of the report, so
 //! such a value may be one of a row the caller does not see.
 //!
@@ -17,6 +17,7 @@
 //! number or a date is the author's rule, not a row's value: it stays.
 //! Role: filter report value (server)
 
+use bicraft_model::NameCase;
 use std::collections::HashMap;
 
 use bicraft_report::{FieldRef, Report, Visual};
@@ -80,10 +81,7 @@ impl<'a> Told<'a> {
         // (within what a fixed decimal number holds)
         const FAR: i64 = -922_337_203_685_477;
         let t = self.s.model.as_ref()?.table(&column.0)?;
-        let c = t
-            .columns
-            .iter()
-            .find(|c| c.name.eq_ignore_ascii_case(&column.1))?;
+        let c = t.columns.iter().find(|c| c.name.same_name(&column.1))?;
         let make: fn(i64) -> Value = match c.data_type {
             T::Int64 | T::Double | T::Decimal => |i| json!(FAR.saturating_add(i)),
             T::DateTime => |i| json!(format!("{:04}-12-30", 9_000_i64.saturating_add(i))),

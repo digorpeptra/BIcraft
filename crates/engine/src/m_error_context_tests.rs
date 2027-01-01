@@ -192,3 +192,44 @@ fn query_check_explains_a_failing_query_and_each_columns_error_values() {
     // without explain the call fails as before
     assert!(s.execute("query.check", &json!({"name": "Bad"})).is_err());
 }
+
+/// A file each reader refuses is said with what to do, whatever the part of its format that is wrong.
+#[test]
+fn a_damaged_file_is_said_with_what_to_do() {
+    let dir = crate::tempdir::TempDir::new("m-damaged");
+    // the first bytes of each kind, then nothing of use
+    for (name, head, read) in [
+        (
+            "a.parquet",
+            &b"PAR1"[..],
+            "Parquet.Document(File.Contents(\"a.parquet\"))",
+        ),
+        ("a.pdf", b"%PDF-1.7", "Pdf.Tables(File.Contents(\"a.pdf\"))"),
+        (
+            "a.xlsx",
+            b"PK\x03\x04",
+            "Excel.Workbook(File.Contents(\"a.xlsx\"))",
+        ),
+        (
+            "a.accdb",
+            b"\x00\x01\x00\x00Standard ACE DB",
+            "Access.Database(File.Contents(\"a.accdb\"))",
+        ),
+    ] {
+        let mut bytes = head.to_vec();
+        bytes.extend_from_slice(&[7; 400]);
+        std::fs::write(dir.path().join(name), bytes).unwrap();
+        let m = format!("let\n    Source = {read}\nin\n    Source");
+        let mut s = session(&[("Sales", m.as_str())]);
+        let e = explained(
+            &mut s,
+            json!({"name": "Sales", "data_root": dir.to_string_lossy()}),
+        );
+        let said = &e["context"]["suggestion"];
+        assert_eq!(said["kind"], "damaged_file", "{name}: {e}");
+        assert!(
+            said["text"].as_str().unwrap().contains("copy it again"),
+            "{name}: {e}"
+        );
+    }
+}

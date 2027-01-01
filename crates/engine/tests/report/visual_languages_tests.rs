@@ -93,6 +93,11 @@ fn the_catalogue_holds_the_phrases_the_visuals_ask_for() {
         std::fs::read_to_string(src.join("bvis.rs")).unwrap(),
     ));
     rust.extend(files(&src.join("table_pack"), ".rs"));
+    // (the table of events made in the model is named in its language)
+    rust.push((
+        "chart_events.rs".into(),
+        std::fs::read_to_string(src.join("chart_events.rs")).unwrap(),
+    ));
     let known = visual_words::phrases("fr").unwrap();
     let mut errors = Vec::new();
     for (name, text) in &ts {

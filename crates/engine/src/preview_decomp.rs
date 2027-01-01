@@ -76,6 +76,8 @@ pub(super) struct Spec {
     pub scroll: Vec<Option<usize>>,
     /// Levels scrolled out on the left of a tree wider than the visual (reader state only).
     pub shift: usize,
+    /// Its levels past [`MAX_LEVELS`], not drawn.
+    pub past: usize,
 }
 
 /// The `queryRef` of each field of `role` (`Table.Column` when the projection has none), with
@@ -200,13 +202,15 @@ impl Spec {
                 })
             });
         let mut levels = Vec::new();
+        let mut past = 0usize;
         let mut path = Vec::new();
         if let Some(e) = state {
             for l in e.get("levels").and_then(Value::as_array).into_iter().flatten() {
-                if levels.len() >= MAX_LEVELS {
-                    break;
-                }
                 if l.get("isPinned").and_then(Value::as_bool) != Some(true) {
+                    continue;
+                }
+                if levels.len() >= MAX_LEVELS {
+                    past = past.saturating_add(1);
                     continue;
                 }
                 let ai = match l
@@ -262,6 +266,7 @@ impl Spec {
             path,
             scroll: Vec::new(),
             shift: 0,
+            past,
         };
         // the reader changed the tree (`view.interact`, never saved)
         if let Some(t) = v.visual_extra.get(DECOMP_STATE) {
@@ -483,6 +488,21 @@ fn path_item(v: &Visual, field: usize, value: &Value, model: &bicraft_model::Sem
     }))
 }
 
+/// `v` as a table of the measure `m` by all its columns `explain`.
+fn with_columns(v: &Visual, explain: &[usize], m: &FieldBinding) -> Visual {
+    let by = explain.iter().filter_map(|i| v.fields.get(*i)).chain([m]);
+    sub_visual(v, by.cloned().collect())
+}
+
+/// The tree `v` as the table whose groups a filter on a measure keeps for its root.
+pub(super) fn grouped(v: &Visual) -> Visual {
+    let spec = Spec::of(v);
+    match spec.analyze.and_then(|i| v.fields.get(i)) {
+        Some(m) => with_columns(v, &spec.explain, m),
+        None => v.clone(),
+    }
+}
+
 /// The value of the root: the measure `m` alone. A filter on a measure is on the groups of all the columns
 /// `explain`, as in a table of them, and the root is the total of the groups it keeps, whatever levels are shown
 /// (Power BI Desktop 2.161.851.0, 2026-12-29, docs/dev/render.md "Decomposition tree").
@@ -501,8 +521,11 @@ fn root_of(
             .and_then(Value::as_array)
             .map_or(Value::Null, |r| last(r.clone())));
     }
-    let by = explain.iter().filter_map(|i| v.fields.get(*i)).chain([m]);
-    let all = sub_visual(v, by.cloned().collect());
+    let all = with_columns(v, explain, m);
+    if let Some(filters) = ctx.st.lit_root.take() {
+        let total = super::general::totals(ctx, &all, &filters)?;
+        return Ok(last(total.iter().map(super::out_json).collect()));
+    }
     run(ctx, &all, &plan.items, plan)?;
     let Some(kept) = ctx.st.kept_groups.take() else {
         // (its levels are shown all the same)
@@ -521,6 +544,13 @@ pub(super) fn compute(ctx: &mut Ctx<'_>, v: &Visual, plan: &Plan, notes: Vec<Str
         // Desktop shows its "no field to analyze" error (docs/formats/visual-roles-bb.md)
         return super::status("unsupported", "the decomposition tree has no field to analyze");
     };
+    if spec.past > 0 {
+        let why = format!(
+            "a decomposition tree draws its first {MAX_LEVELS} levels: {} more are left out",
+            spec.past
+        );
+        ctx.st.note_lack(Lacks::Items, why);
+    }
     let model = ctx.model;
     let root = match v.fields.get(analyze) {
         Some(m) => match root_of(ctx, v, m, &spec.explain, plan) {
@@ -727,6 +757,21 @@ fn to_json(
     );
     super::put_ignored(&mut o, notes);
     Value::Object(o)
+}
+
+/// The level of each row of a tree's `data`: 0 for the root, then 1 for the members of its first level, and
+/// on; empty for another visual. A blank member has the cells of the member above it (the root's for the
+/// first level), so the cells alone do not tell the two rows apart.
+pub(crate) fn row_levels(data: &Value) -> Vec<usize> {
+    let levels = data.get("decomp").and_then(|d| d.get("levels"));
+    let Some(levels) = levels.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let members = levels.iter().enumerate().flat_map(|(i, l)| {
+        let n = l.get("nodes").and_then(Value::as_array).map_or(0, Vec::len);
+        std::iter::repeat_n(i.saturating_add(1), n)
+    });
+    std::iter::once(0).chain(members).collect()
 }
 
 /// The formatting options the renderer reads (visual-options.md names), as plain JSON:

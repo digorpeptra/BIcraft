@@ -1,5 +1,6 @@
-//! What a refusal of memory says to a server's reader held to model roles (`docs/dev/auth.md`, "Model roles"):
-//! that there was not enough of it, without a size, a number of rows or a name.
+//! What a refusal of memory says to a server's reader held to model roles
+//! (`docs/dev/auth.md`, "Values and sizes they are not told"): that there was not enough of it, without
+//! a size, a number of rows or a name.
 //!
 //! The words the refusals are made with name the table and the column that did not fit, how much they take and
 //! what the others hold: rows the roles hide are counted in all of them. They serve the author, the caller without

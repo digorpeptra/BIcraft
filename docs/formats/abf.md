@@ -81,8 +81,8 @@ With `ErrorCode` false there are **no CRC markers**: directory offsets are conti
 (`offset[i] + Size[i] == offset[i+1]`), and the directory `Size` equals the BackupLog `Size`
 for every file. With `ErrorCode` true (Excel), the directory `Size` includes the marker and
 the BackupLog `Size` excludes it; the reader exposes both (`stored_size`, `size`) and returns
-only the payload. The marker's width and coverage are still unconfirmed (no Excel sample yet),
-so CRCs are not verified.
+only the payload. Each marker is a 4-byte CRC-32, seen in Excel's files ([powerpivot.md](powerpivot.md)); the reader drops it
+and does not verify it.
 
 ### BackupLog (files-section)
 
@@ -433,8 +433,7 @@ throughout, so files past 4 GiB are addressed normally (`pbix-package.md` §11, 
 
 ## Open questions
 
-1. **CRC markers**: width (presumably 4 bytes), byte order and coverage are unconfirmed; we
-   have no CRC-bearing (Excel) sample. The reader trusts BackupLog `Size` and does not verify.
+1. **CRC markers** (settled): their width, order and coverage were read in a workbook of Excel ([powerpivot.md](powerpivot.md)). The reader trusts BackupLog `Size` and does not verify.
    For writing Power BI files the question is moot: the engine and Desktop never set
    `ErrorCode` (every image seen), BIcraft writes it false, and the engine honours the flag:
    our backup with `ErrorCode` set to true and no markers fails to load (the BackupLog is then

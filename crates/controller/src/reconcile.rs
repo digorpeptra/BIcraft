@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use crate::config::{Config, KIND, VERSION};
 use crate::kube::{Kube, KubeError, Resource};
 use crate::leader::{Leader, Leased};
+use crate::metrics::{Metrics, Pods};
 use crate::render::{self, Part};
 use crate::spec::{
     Object, Workspace, claim_name, object_name, read_name, recovery_claim_name, resolve, rfc3339,
@@ -37,6 +38,8 @@ pub enum Phase {
 }
 
 impl Phase {
+    pub(crate) const ALL: [Phase; 4] = [Phase::Idle, Phase::Starting, Phase::Running, Phase::Failed];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Phase::Idle => "Idle",
@@ -60,6 +63,8 @@ pub struct WsState {
     pub message: String,
     applied: Option<(u64, Instant)>,
     status_wall: u64,
+    /// Its pods, for the figures.
+    pods: Pods,
 }
 
 /// The Deployments of one workspace as the cluster has them.
@@ -91,6 +96,8 @@ pub struct Controller {
     /// Addresses the workspace pods accept the gateway's identity headers from.
     pub trusted: Vec<String>,
     state: Mutex<BTreeMap<String, WsState>>,
+    /// What the gateway and the passes count.
+    pub metrics: Metrics,
     /// One reconciliation at a time (the loop, wake-ups and API calls).
     reconcile: Mutex<()>,
     kick: (Mutex<bool>, Condvar),
@@ -171,6 +178,7 @@ impl Controller {
             kube,
             trusted,
             state: Mutex::new(BTreeMap::new()),
+            metrics: Metrics::default(),
             reconcile: Mutex::new(()),
             kick: (Mutex::new(false), Condvar::new()),
             ready: AtomicBool::new(false),
@@ -188,6 +196,21 @@ impl Controller {
     /// cut off from the API it goes on forwarding to those that run.
     pub fn serves(&self) -> bool {
         self.leader.as_ref().is_none_or(|l| l.has_led())
+    }
+
+    /// Whether this controller acts now.
+    pub(crate) fn acts(&self) -> bool {
+        self.leads()
+    }
+
+    /// The phase and the pods of each workspace.
+    pub(crate) fn states(&self) -> Vec<(Phase, Pods)> {
+        self.lock().values().map(|w| (w.phase, w.pods)).collect()
+    }
+
+    /// The API as this controller may use it: its writes need the lease, when it is one of several.
+    pub fn kube(&self) -> Arc<dyn Kube> {
+        Arc::clone(&self.kube)
     }
 
     /// A standby reads nothing and remembers nothing: a new leader starts from what the cluster says.
@@ -267,6 +290,18 @@ impl Controller {
 
     /// One pass over every workspace.
     pub fn reconcile_all(&self, now: Instant, wall: u64) -> Result<Report, KubeError> {
+        let done = self.pass(now, wall);
+        if self.leads() {
+            let faults = done.as_ref().map_or(1, |r| r.errors.len());
+            self.metrics.passes.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .faults
+                .fetch_add(u64::try_from(faults).unwrap_or(u64::MAX), Ordering::Relaxed);
+        }
+        done
+    }
+
+    fn pass(&self, now: Instant, wall: u64) -> Result<Report, KubeError> {
         let _one = self.reconcile.lock().unwrap_or_else(|e| e.into_inner());
         self.must_lead()?;
         let objects = self.kube.list(Resource::Workspace, None)?;
@@ -345,6 +380,7 @@ impl Controller {
                 return Err(format!("workspace {name}: {}", w.message));
             }
             if w.awake != awake {
+                self.metrics.wakes.fetch_add(u64::from(awake), Ordering::Relaxed);
                 eprintln!(
                     "bicraft controller: workspace {name}: {}",
                     if awake { "waking up" } else { "stopping on request" }
@@ -385,7 +421,14 @@ impl Controller {
                 message: String::new(),
                 applied: None,
                 status_wall: 0,
+                pods: Pods::default(),
             });
+            w.pods = Pods {
+                main: observed_replicas,
+                main_ready: ready_replicas,
+                read: count(observed.read, "/spec/replicas"),
+                read_ready: count(observed.read, "/status/readyReplicas"),
+            };
             if let Ok(info) = &resolved {
                 if w.awake
                     && !info.suspend

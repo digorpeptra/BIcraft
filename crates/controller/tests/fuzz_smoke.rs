@@ -1,7 +1,7 @@
 //! Fuzz smoke test: the Kubernetes objects the controller reads (a `BicraftWorkspace` a user
 //! wrote, the Deployment the cluster reports) and its configuration must be reconciled or refused
 //! with a reason, never a panic or a hang. Mirrors the `kube_objects` cargo-fuzz target
-//! (docs/dev/fuzzing.md).
+//! (docs/dev/checks.md, "The smoke tests").
 
 #[path = "../../../testsupport/smoke.rs"]
 mod smoke;

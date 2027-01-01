@@ -5,7 +5,7 @@
 //! (`advancedSlicerVisual`) and the text slicer (`textSlicer`).
 //!
 //! Geometry and colours were measured on Desktop's own rendering (`oracles/render-oracle`, the
-//! slicer pages of `docs/dev/render.md`); positions are in body pixels, the body being the visual
+//! slicer pages of `docs/dev/render.md`, "Slicers"); positions are in body pixels, the body being the visual
 //! inside its container padding (5 px for slicers).
 
 use std::collections::HashSet;
@@ -20,6 +20,7 @@ use crate::data::{Col, Ctx, Dataset, Fmt, PT, SelKey, arr, clampf, cmp_raw, fin,
 use crate::fmt::{fmt_cell, is_iso_date, iso_days};
 use crate::fonts::Font;
 use crate::hits::{Check, HitAction, HitShape};
+use crate::slicer_levels::{Chosen, Node, Open};
 
 /// Most items a slicer lists (rows of a list, tiles, buttons): the rows the snapshot gives a
 /// visual (`SnapshotLimits::data_rows_per_visual`, 1,000), reached by scrolling (#35).
@@ -41,7 +42,8 @@ const SLIDER_VALUES: usize = 1000;
 const HEADER_C: Rgb = Rgb(0, 0, 0);
 const ITEM_C: Rgb = Rgb(0x66, 0x66, 0x66);
 const BOX_ON_C: Rgb = Rgb(0x21, 0x21, 0x21);
-/// A Fluent 2 slicer's unselected box or ring (Desktop 2.160.1233.0, docs/dev/render.md).
+/// A Fluent 2 slicer's unselected box or ring (Desktop 2.160.1233.0, docs/dev/render.md, "Line shapes, tables and
+/// slicers under Fluent 2").
 const FLUENT_BOX_C: Rgb = Rgb(0x79, 0x77, 0x75);
 const PARTIAL_C: Rgb = Rgb(0xc8, 0xc8, 0xc8);
 const INPUT_BORDER_C: Rgb = Rgb(0xea, 0xea, 0xea);
@@ -154,7 +156,7 @@ fn base_text(cv: &mut Canvas, ctx: &Ctx<'_>, s: &str, f: Font, c: Rgb, x: f32, y
     )
 }
 
-/// The slicer state the snapshot gives (`docs/dev/view-snapshot.md`, "slicer").
+/// The slicer state the snapshot gives (`docs/dev/interface.md`, "Slicer fields").
 struct State {
     mode: String,
     /// The mode was given by the snapshot (else guessed from the type, data and size).
@@ -176,6 +178,9 @@ struct State {
     /// A what-if parameter's default value (the single-value slider with nothing selected).
     default: Value,
     relative: Value,
+    /// Of a slicer of several fields: what is chosen and which items are open.
+    chosen: Chosen,
+    open: Open,
     /// The visual's format (its `slicer_items` and `slicer_header`).
     look: Value,
 }
@@ -210,11 +215,22 @@ fn state(v: &Value, default_mode: &str, ctx: &Ctx<'_>) -> State {
         domain: get(sl, "domain").clone(),
         default: get(sl, "default").clone(),
         relative: get(sl, "relative").clone(),
+        chosen: Chosen::of(
+            arr(get(sl, "paths")),
+            get(sl, "inverted") == &Value::Bool(true),
+            ctx.identity,
+        ),
+        open: Open::of(get(sl, "open"), ctx.identity),
         look: get(v, "format").clone(),
     }
 }
 
 impl State {
+    /// Whether nothing is chosen.
+    fn nothing(&self) -> bool {
+        self.sel.is_empty() && self.chosen.is_empty()
+    }
+
     fn is_on(&self, x: &Value) -> bool {
         !self.sel.is_empty() && self.sel.contains(&sel_key(self.identity, x)) != self.inverted
     }
@@ -240,6 +256,18 @@ fn distinct(rows: &[Vec<Value>], c: usize) -> Vec<Value> {
 /// field; a range, a relative date and a text box have none), as drawn: whether only one can be
 /// picked, and each value with its label and whether it is selected.
 pub(crate) fn choices(v: &Value, ds: &Dataset, ctx: &Ctx<'_>) -> Option<(bool, Vec<(Value, String, bool)>)> {
+    if ds.cols.len() != 1 {
+        return None;
+    }
+    first_level(v, ds, ctx)
+}
+
+/// [`choices`], and of a slicer of several fields the items of its first one, which are those it lists.
+pub(crate) fn first_level(
+    v: &Value,
+    ds: &Dataset,
+    ctx: &Ctx<'_>,
+) -> Option<(bool, Vec<(Value, String, bool)>)> {
     let default_mode = match sk(v, "type") {
         "listSlicer" => "list",
         "advancedSlicerVisual" => "tiles",
@@ -247,8 +275,22 @@ pub(crate) fn choices(v: &Value, ds: &Dataset, ctx: &Ctx<'_>) -> Option<(bool, V
         _ => return None,
     };
     let st = state(v, default_mode, ctx);
-    if ds.cols.len() != 1 || !matches!(st.mode.as_str(), "list" | "dropdown" | "tiles") {
+    if ds.cols.is_empty() || !matches!(st.mode.as_str(), "list" | "dropdown" | "tiles") {
         return None;
+    }
+    let single = st.single == Some(true) || st.strict;
+    if ds.cols.len() > 1 {
+        let mut st = st;
+        st.open = Open::of(&Value::Null, ctx.identity);
+        let items = level_items(ds, &st).into_iter().map(|n| {
+            let label = node_label(&n, ds, ctx);
+            (
+                n.path.first().cloned().unwrap_or(Value::Null),
+                label,
+                n.state == 1,
+            )
+        });
+        return Some((single, items.collect()));
     }
     let cf = ds.cols.first().map(|c| c.cf());
     let items = distinct(&ds.rows, 0)
@@ -260,7 +302,7 @@ pub(crate) fn choices(v: &Value, ds: &Dataset, ctx: &Ctx<'_>) -> Option<(bool, V
             (x, label, on)
         })
         .collect();
-    Some((st.single == Some(true) || st.strict, items))
+    Some((single, items))
 }
 
 /// A slicer's items: the values held (`vals`, with their `labels`), from place `offset` among
@@ -270,6 +312,8 @@ pub(crate) fn choices(v: &Value, ds: &Dataset, ctx: &Ctx<'_>) -> Option<(bool, V
 struct Items<'a> {
     vals: &'a [Value],
     labels: &'a [String],
+    /// Of a slicer of several fields: each item with its level and its state.
+    nodes: &'a [Node],
     offset: usize,
     all: usize,
 }
@@ -285,6 +329,77 @@ impl<'a> Items<'a> {
         let k = i.checked_sub(self.offset)?;
         Some((self.vals.get(k)?, self.labels.get(k)?))
     }
+
+    /// The item at place `i` of a slicer of several fields, when held.
+    fn node(&self, i: usize) -> Option<&'a Node> {
+        self.nodes.get(i.checked_sub(self.offset)?)
+    }
+
+    /// How the item `x` at place `i` is ticked (0: not, 1: it is, 2: in part).
+    fn state(&self, st: &State, i: usize, x: &Value) -> u8 {
+        self.node(i).map_or_else(|| u8::from(st.is_on(x)), |n| n.state)
+    }
+
+    /// The click that chooses the item `x` at place `i`.
+    fn act(&self, ctx: &Ctx<'_>, i: usize, x: &Value) -> HitAction {
+        match self.node(i) {
+            Some(n) => ctx.ix.slicer_item(n),
+            None => ctx.ix.slicer("slicer_toggle", Some(x)),
+        }
+    }
+}
+
+/// The items slicer `st` of several fields shows, from the rows held (`ds`).
+fn level_items(ds: &Dataset, st: &State) -> Vec<Node> {
+    let window = ds.cats.as_ref();
+    let whole = match window {
+        Some(w) => !w.in_part,
+        None => ds.total_rows.is_none_or(|n| n <= ds.rows.len()) && !ds.truncated,
+    };
+    let mut items = crate::slicer_levels::items(&ds.rows, ds.cols.len(), &st.open, &st.chosen, whole);
+    // (the items above the first row are in the window before)
+    items.drain(..window.map_or(0, |w| w.within).min(items.len()));
+    items.truncate(MAX_ITEMS);
+    items
+}
+
+/// The items slicer `v` of several fields shows, those of its open items under them, as
+/// [`choices`] gives those of one field. `more`: the items at every level, whichever are open.
+pub(crate) fn level_choices(
+    v: &Value,
+    ds: &Dataset,
+    ctx: &Ctx<'_>,
+    every: bool,
+) -> Option<(bool, Vec<(Node, String)>)> {
+    if ds.cols.len() < 2 {
+        return None;
+    }
+    let (single, _) = first_level(v, ds, ctx)?;
+    let mut st = state(v, "list", ctx);
+    if every {
+        let all = json!({"levels": vec![true; crate::slicer_levels::MAX_LEVELS]});
+        st.open = Open::of(&all, ctx.identity);
+    }
+    let items = level_items(ds, &st);
+    Some((
+        single,
+        items
+            .into_iter()
+            .map(|n| (n.clone(), node_label(&n, ds, ctx)))
+            .collect(),
+    ))
+}
+
+/// How item `n` reads: its own value, in the format of its level.
+fn node_label(n: &Node, ds: &Dataset, ctx: &Ctx<'_>) -> String {
+    let cf = ds.cols.get(n.path.len().saturating_sub(1)).map(|c| c.cf());
+    let t = fmt_cell(
+        n.path.last().unwrap_or(&Value::Null),
+        cf.as_ref(),
+        &ctx.loc,
+        false,
+    );
+    if t.is_empty() { ctx.blank() } else { t }
 }
 
 /// Draws a slicer body. `default_mode`: `slicer` (the classic slicer, whose snapshot gives the
@@ -299,14 +414,34 @@ pub fn slicer_v2(
     default_mode: &str,
 ) {
     let st = state(v, default_mode, ctx);
-    let vals = distinct(&ds.rows, 0);
     let col = ds.cols.first();
     let cf = col.map(|c| c.cf());
     let label = |x: &Value| {
         let t = fmt_cell(x, cf.as_ref(), &ctx.loc, false);
         if t.is_empty() { ctx.blank() } else { t }
     };
-    let labels: Vec<String> = vals.iter().map(label).collect();
+    let mut st = st;
+    if default_mode == "tiles" || st.mode == "tiles" {
+        // (tiles have no room for an arrow: those of the first field)
+        st.open = Open::of(&Value::Null, ctx.identity);
+    }
+    let nodes = if ds.cols.len() > 1 {
+        level_items(ds, &st)
+    } else {
+        Vec::new()
+    };
+    let (vals, labels): (Vec<Value>, Vec<String>) = if ds.cols.len() > 1 {
+        let last = |n: &Node| n.path.last().cloned().unwrap_or(Value::Null);
+        nodes.iter().map(|n| (last(n), node_label(n, ds, ctx))).unzip()
+    } else {
+        distinct(&ds.rows, 0)
+            .into_iter()
+            .map(|x| {
+                let t = label(&x);
+                (x, t)
+            })
+            .unzip()
+    };
     // one field's values: a window of them read further takes its place among all of them; a
     // hierarchy's top-level items, a window of them (`data.categories`, its items' rows)
     let window = ds.cats.as_ref().filter(|_| ds.cols.len() > 1);
@@ -315,6 +450,7 @@ pub fn slicer_v2(
     let items = Items {
         vals: &vals,
         labels: &labels,
+        nodes: &nodes,
         offset,
         all: match window {
             Some(w) => w.all.max(held),
@@ -411,10 +547,7 @@ pub fn slicer_v2(
             let fmt = |x: &Value| fmt_cell(x, dcf.as_ref(), &ctx.loc, false);
             relative(cv, ctx, b, top, &st, &fmt)
         }
-        _ => {
-            let level2 = ds.cols.len() > 1;
-            list(cv, ctx, b, top, &st, &items, level2)
-        }
+        _ => list(cv, ctx, b, top, &st, &items),
     }
 }
 
@@ -595,8 +728,30 @@ fn chevron_right(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, c: Rgb) {
     }
 }
 
+/// How much further an item of each level stands than the one above it.
+const LEVEL_INDENT: f32 = 18.0;
+
+/// The arrow before item `n` of a slicer of several fields, at (x, y): right when it is closed,
+/// down when it is open; a click on it, in the row at `row` (its top and height), opens or closes the item.
+fn level_arrow(cv: &mut Canvas, ctx: &Ctx<'_>, n: &Node, (x, y): (f32, f32), row: (f32, f32)) {
+    let Some(open) = n.open else { return };
+    if open {
+        chevron_down(cv, x - 2.5, y + 4.3, 9.6, 4.6, EXPAND_C, 1.0);
+    } else {
+        chevron_right(cv, x, y + 1.8, 4.6, 9.6, EXPAND_C);
+    }
+    let shape = HitShape::Rect {
+        x: (x - 8.0).max(0.0),
+        y: row.0,
+        w: 20.0,
+        h: row.1,
+    };
+    cv.hit(ctx.ix.hit(shape, ctx.ix.slicer_open(n), Vec::new()));
+}
+
 #[allow(clippy::too_many_arguments)]
-fn list(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, items: &Items<'_>, hierarchy: bool) {
+fn list(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, items: &Items<'_>) {
+    let hierarchy = !items.nodes.is_empty();
     let p = pal(ctx, st);
     let w = words(ctx);
     let fnt = Font::new(&ctx.font, p.item_px);
@@ -650,41 +805,55 @@ fn list(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, items: &Ite
     let (first, bar) = scrolled(cv, ctx, b, y, n, whole, pitch);
     let w_items = b.w - bar;
     let single = st.single == Some(true) || st.strict;
-    let row = |cv: &mut Canvas, y: f32, s: &str, state: u8, act: HitAction, index: usize| {
-        let check = Check {
-            label: s.to_string(),
-            state,
-            radio: single,
-            index,
-            count: n,
-            per_row: 1,
+    let row =
+        |cv: &mut Canvas, y: f32, s: &str, state: u8, act: HitAction, index: usize, node: Option<&Node>| {
+            let level = node.map(|n| (n.path.len(), n.open));
+            let indent = LEVEL_INDENT * level.map_or(0, |(l, _)| l.saturating_sub(1)) as f32;
+            let (cx, tx) = (cx + indent, tx + indent);
+            let check = Check {
+                label: s.to_string(),
+                state,
+                radio: single,
+                index,
+                count: n,
+                per_row: 1,
+                level,
+            };
+            // the whole row, box and label, is the click target; a cut label shows whole in its tooltip
+            let t = ctx.fonts.fit(&fnt, s, (w_items - tx - 2.0).max(0.0));
+            cv.hit(
+                ctx.ix
+                    .hit(
+                        HitShape::Rect {
+                            x: 0.0,
+                            y: y - (pitch - bs) / 2.0,
+                            w: w_items,
+                            h: pitch,
+                        },
+                        act,
+                        cut_tip(s, &t),
+                    )
+                    .map(|h| h.checked(check)),
+            );
+            if let Some(n) = node {
+                level_arrow(
+                    cv,
+                    ctx,
+                    n,
+                    (11.8 + indent, y + (bs - 13.3) / 2.0),
+                    (y - (pitch - bs) / 2.0, pitch),
+                );
+            } else if hierarchy {
+                // ("Select all")
+                chevron_right(cv, 11.8, y + 1.8, 4.6, 9.6, EXPAND_C);
+            }
+            if fluent && st.strict {
+                radio(cv, cx, y, bs, state == 1, p.item_box, p.on);
+            } else {
+                check_box(cv, cx, y, bs, state, p, ctx.classic);
+            }
+            base_text(cv, ctx, &t, fnt.clone(), p.item, tx, y + base, Anchor::Start);
         };
-        // the whole row, box and label, is the click target; a cut label shows whole in its tooltip
-        let t = ctx.fonts.fit(&fnt, s, (w_items - tx - 2.0).max(0.0));
-        cv.hit(
-            ctx.ix
-                .hit(
-                    HitShape::Rect {
-                        x: 0.0,
-                        y: y - (pitch - bs) / 2.0,
-                        w: w_items,
-                        h: pitch,
-                    },
-                    act,
-                    cut_tip(s, &t),
-                )
-                .map(|h| h.checked(check)),
-        );
-        if hierarchy {
-            chevron_right(cv, 11.8, y + 1.8, 4.6, 9.6, EXPAND_C);
-        }
-        if fluent && st.strict {
-            radio(cv, cx, y, bs, state == 1, p.item_box, p.on);
-        } else {
-            check_box(cv, cx, y, bs, state, p, ctx.classic);
-        }
-        base_text(cv, ctx, &t, fnt.clone(), p.item, tx, y + base, Anchor::Start);
-    };
     for k in (first..n).take(MAX_ITEMS) {
         if y + bs > b.h {
             break;
@@ -698,6 +867,7 @@ fn list(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, items: &Ite
                 state,
                 ctx.ix.slicer("slicer_select_all", None),
                 k,
+                None,
             );
         } else {
             let i = k.saturating_sub(usize::from(select_all));
@@ -711,9 +881,10 @@ fn list(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, items: &Ite
                 cv,
                 y,
                 s,
-                u8::from(st.is_on(x)),
-                ctx.ix.slicer("slicer_toggle", Some(x)),
+                items.state(st, i, x),
+                items.act(ctx, i, x),
                 k,
+                items.node(i),
             );
         }
         y += pitch;
@@ -727,6 +898,14 @@ fn list(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, items: &Ite
 /// each value it names is one of them.
 fn select_all_state(st: &State, items: &Items<'_>) -> u8 {
     let all = items.len();
+    if !items.nodes.is_empty() {
+        // the items of the first level tell those under them
+        let mut tops = items.nodes.iter().filter(|n| n.path.len() == 1).map(|n| n.state);
+        let first = tops.next().unwrap_or(0);
+        let here = if tops.all(|s| s == first) { first } else { 2 };
+        let every = items.offset == 0 && items.nodes.len() >= all;
+        return if every || st.nothing() { here } else { 2 };
+    }
     let on = if items.offset == 0 && items.vals.len() >= all {
         items.vals.iter().filter(|x| st.is_on(x)).count()
     } else if st.sel.is_empty() {
@@ -802,7 +981,7 @@ fn tiles(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, items: &It
             continue;
         };
         let tx = x0 + k as f32 * pitch;
-        let on = st.is_on(x);
+        let on = items.state(st, first.saturating_add(k), x) == 1;
         if on {
             cv.rect(tx + 0.8, y0, pitch - 1.6, th, TILE_ON_C, 1.0);
         } else if let Some(c) = p.item_bg {
@@ -821,10 +1000,11 @@ fn tiles(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, items: &It
             index: first.saturating_add(k),
             count,
             per_row: 1,
+            level: None,
         };
         cv.hit(
             ctx.ix
-                .hit(shape, ctx.ix.slicer("slicer_toggle", Some(x)), Vec::new())
+                .hit(shape, items.act(ctx, first.saturating_add(k), x), Vec::new())
                 .map(|h| h.checked(check)),
         );
         let t = ctx.fonts.fit(&fnt, s, (pitch - 12.0).max(0.0));
@@ -844,6 +1024,11 @@ fn tiles(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, items: &It
 
 // --- dropdown -----------------------------------------------------------------------------
 
+/// A value as it stands, when nothing says how it is written.
+fn raw_text(x: &Value) -> String {
+    x.as_str().map_or_else(|| x.to_string(), str::to_string)
+}
+
 /// A dropdown slicer's box, and its list for the app's popup: the items held (the snapshot's, or
 /// a window of them read further) with their place among all of them (`offset`, `all`), so the
 /// popup scrolls through every item (#35).
@@ -857,16 +1042,26 @@ fn dropdown(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, items: 
         .filter(|(x, _)| st.is_on(x))
         .map(|(_, s)| s)
         .collect();
-    let text = if st.sel.is_empty() {
+    let text = if st.nothing() {
         w.all.clone()
+    } else if !st.chosen.is_empty() {
+        // (a slicer of several fields: one item by its name, wherever it is)
+        match st.chosen.alone() {
+            Some(path) => items
+                .nodes
+                .iter()
+                .zip(labels)
+                .find(|(n, _)| st.chosen.is(&n.path))
+                .map_or_else(
+                    || path.iter().map(raw_text).collect::<Vec<_>>().join(", "),
+                    |(_, s)| s.clone(),
+                ),
+            None => w.multiple.clone(),
+        }
     } else if !st.inverted && st.sel.len() == 1 {
         match picked.first() {
             Some(s) => (*s).clone(),
-            None => st
-                .sel_raw
-                .first()
-                .map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x.to_string()))
-                .unwrap_or_default(),
+            None => st.sel_raw.first().map(raw_text).unwrap_or_default(),
         }
     } else {
         w.multiple.clone()
@@ -891,10 +1086,16 @@ fn dropdown(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, items: 
             .iter()
             .zip(labels)
             .take(MAX_ITEMS)
-            .map(|(x, s)| json!({"label": s, "value": x, "on": st.is_on(x)}))
+            .enumerate()
+            .map(|(k, (x, s))| match items.nodes.get(k) {
+                None => json!({"label": s, "value": x, "on": st.is_on(x)}),
+                // (`told`: what the click says beside the path)
+                Some(n) => json!({"label": s, "path": n.path, "on": n.state == 1, "state": n.state,
+                                  "open": n.open, "told": n.told()}),
+            })
             .collect();
         let select_all = (st.select_all && st.single != Some(true))
-            .then(|| json!({"label": w.select_all, "on": st.sel.is_empty()}));
+            .then(|| json!({"label": w.select_all, "on": st.nothing()}));
         let popup = ctx.ix.popup(
             "dropdown",
             json!({"items": list, "offset": items.offset, "all": items.len(), "select_all": select_all,
@@ -1053,7 +1254,7 @@ fn range(
 }
 
 /// A range slicer's slider under a Fluent 2 base theme (Power BI Desktop 2.161.732.0, a 300 px
-/// "between" slicer; docs/dev/render.md "Matrices, slicers and dividers"): round handles 24 px across
+/// "between" slicer; docs/dev/render.md "Line shapes, tables and slicers under Fluent 2"): round handles 24 px across
 /// with a 2 px outline in the text colour over the background, centred 23.5 px from the
 /// slicer's left and 15.7 px from its right, joined by a 3.5 px track in the text colour.
 const FLUENT2_RANGE_HANDLE: f32 = 24.0;
@@ -1062,6 +1263,42 @@ const FLUENT2_RANGE_START: f32 = 23.5;
 const FLUENT2_RANGE_END: f32 = 15.7;
 
 // --- single value (a what-if parameter) ------------------------------------------------------
+
+/// The values a single-value slider goes through, in order, and the one it is at.
+fn slid(rows: &[Vec<Value>], st: &State, ctx: &Ctx<'_>) -> (Vec<Value>, Value) {
+    let mut seen = HashSet::new();
+    let mut vals: Vec<Value> = Vec::new();
+    for r in rows {
+        if let Some(x) = r.first().filter(|x| x.as_f64().is_some_and(f64::is_finite))
+            && seen.insert(key_of(x))
+        {
+            vals.push(x.clone());
+            if vals.len() >= SLIDER_VALUES {
+                break;
+            }
+        }
+    }
+    vals.sort_by(|a, b| cmp_raw(ctx.order, a, b));
+    let num = |x: &Value| x.as_f64().filter(|x| x.is_finite());
+    let picked = match st.sel_raw.as_slice() {
+        [one] if !st.inverted && num(one).is_some() => Some(one.clone()),
+        _ => None,
+    };
+    let value = picked
+        .or_else(|| num(&st.default).map(|_| st.default.clone()))
+        .or_else(|| vals.first().cloned())
+        .unwrap_or(Value::Null);
+    (vals, value)
+}
+
+/// [`slid`] of slicer `v`; `None`: it is no single-value slider, or has no value.
+pub(crate) fn slider_values(v: &Value, ds: &Dataset, ctx: &Ctx<'_>) -> Option<(Vec<Value>, Value)> {
+    let st = state(v, "", ctx);
+    if sk(v, "type") != "slicer" || ds.cols.len() != 1 || st.mode != "single" {
+        return None;
+    }
+    Some(slid(&ds.rows, &st, ctx)).filter(|(all, _)| !all.is_empty())
+}
 
 /// The single-value slider of a what-if parameter (docs/formats/parameters.md): one value box and
 /// a slider with one handle at the value shown, the selected value, else the parameter's default,
@@ -1081,30 +1318,10 @@ fn single(
     fmt: &dyn Fn(&Value) -> String,
 ) {
     let p = pal(ctx, st);
-    let mut seen = HashSet::new();
-    let mut vals: Vec<Value> = Vec::new();
-    for r in rows {
-        if let Some(x) = r.first().filter(|x| x.as_f64().is_some_and(f64::is_finite))
-            && seen.insert(key_of(x))
-        {
-            vals.push(x.clone());
-            if vals.len() >= SLIDER_VALUES {
-                break;
-            }
-        }
-    }
-    vals.sort_by(|a, b| cmp_raw(ctx.order, a, b));
     let num = |x: &Value| x.as_f64().filter(|x| x.is_finite());
+    let (vals, value) = slid(rows, st, ctx);
     let lo = num(get(&st.domain, "min")).or_else(|| vals.first().and_then(num));
     let hi = num(get(&st.domain, "max")).or_else(|| vals.last().and_then(num));
-    let picked = match st.sel_raw.as_slice() {
-        [one] if !st.inverted && num(one).is_some() => Some(one.clone()),
-        _ => None,
-    };
-    let value = picked
-        .or_else(|| num(&st.default).map(|_| st.default.clone()))
-        .or_else(|| vals.first().cloned())
-        .unwrap_or(Value::Null);
     // the value box, sized to its text (at least 73 px)
     let fnt = Font::new(&ctx.font, p.item_px);
     let text = fmt(&value);
@@ -1363,37 +1580,53 @@ fn new_list(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, st: &State, items: &Items<'_>
             w: w_items,
             h: pitch,
         };
-        let on = st.is_on(x);
+        let state = items.state(st, k, x);
+        let on = state == 1;
+        let node = items.node(k);
+        // (an item of several levels has its arrow before its box)
+        let left = node.map_or(0.0, |n| {
+            18.0 + LEVEL_INDENT * n.path.len().saturating_sub(1) as f32
+        });
         let check = Check {
             label: s.clone(),
-            state: u8::from(on),
+            state,
             radio,
             index: k,
             count: items.len(),
             per_row: 1,
+            level: node.map(|n| (n.path.len(), n.open)),
         };
-        let t = ctx.fonts.fit(&fnt, s, (w_items - 30.0).max(0.0));
+        let t = ctx.fonts.fit(&fnt, s, (w_items - 30.0 - left).max(0.0));
         cv.hit(
             ctx.ix
-                .hit(shape, ctx.ix.slicer("slicer_toggle", Some(x)), cut_tip(s, &t))
+                .hit(shape, items.act(ctx, k, x), cut_tip(s, &t))
                 .map(|h| h.checked(check)),
         );
+        if let Some(n) = node {
+            level_arrow(cv, ctx, n, (left - 14.0, y + 1.3), (y - 9.0, pitch));
+        }
         if radio {
             cv.circle(
-                1.0 + d / 2.0,
+                left + 1.0 + d / 2.0,
                 y + d / 2.0,
                 d / 2.0 - 0.5,
                 None,
                 Some((text_c, 1.0)),
             );
             if on {
-                cv.circle(1.0 + d / 2.0, y + d / 2.0, d / 4.0, Some((text_c, 1.0)), None);
+                cv.circle(
+                    left + 1.0 + d / 2.0,
+                    y + d / 2.0,
+                    d / 4.0,
+                    Some((text_c, 1.0)),
+                    None,
+                );
             }
         } else if on {
-            cv.round_rect(1.0, y, d, d, 2.0, Some((text_c, 1.0)), None);
+            cv.round_rect(left + 1.0, y, d, d, 2.0, Some((text_c, 1.0)), None);
         } else {
             cv.round_rect(
-                1.5,
+                left + 1.5,
                 y + 0.5,
                 d - 1.0,
                 d - 1.0,
@@ -1401,6 +1634,9 @@ fn new_list(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, st: &State, items: &Items<'_>
                 None,
                 Some((text_c, 1.0, None)),
             );
+            if state == 2 {
+                cv.rect(left + 5.0, y + d / 2.0 - 1.0, d - 8.0, 2.0, text_c, 1.0);
+            }
         }
         base_text(
             cv,
@@ -1408,7 +1644,7 @@ fn new_list(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, st: &State, items: &Items<'_>
             &t,
             fnt.clone(),
             text_c,
-            25.0,
+            left + 25.0,
             y + d / 2.0 + 4.7,
             Anchor::Start,
         );
@@ -1450,7 +1686,7 @@ fn buttons(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, st: &State, items: &Items<'_>)
             w: bw,
             h: bh,
         };
-        let on = st.is_on(x);
+        let on = items.state(st, index, x) == 1;
         let check = Check {
             label: s.clone(),
             state: u8::from(on),
@@ -1458,11 +1694,12 @@ fn buttons(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, st: &State, items: &Items<'_>)
             index,
             count: items.len(),
             per_row: cols,
+            level: None,
         };
         let t = ctx.fonts.fit(&fnt, s, (bw - 26.0).max(0.0));
         cv.hit(
             ctx.ix
-                .hit(shape, ctx.ix.slicer("slicer_toggle", Some(x)), cut_tip(s, &t))
+                .hit(shape, items.act(ctx, index, x), cut_tip(s, &t))
                 .map(|h| h.checked(check)),
         );
         let fill = if on { Some((TILE_ON_C, 1.0)) } else { None };

@@ -84,7 +84,7 @@ People sign in at the controller: put a [sign-in proxy](identity-providers.md#a-
 
 ## Rights
 
-- `auth.grants` and `auth.readerGrants` of the chart hold for every workspace; `grants` and `readers` for one. The higher right counts.
+- `auth.grants`, `auth.readerGrants` and `auth.ownerGrants` of the chart hold for every workspace; `grants` and `readers` for one. The higher right counts.
 - An entry of `readers` written as an object **must name roles**. Without, or with a field misspelt, the workspace is `Failed` and closed
   to the people it names: never a reader who sees everything by mistake.
 - A change holds from the next request, for pages already open too.
@@ -118,13 +118,16 @@ again under the same name finds its reports; with `Delete` they go too.
 
 - Each has its own pod, volume, memory and network rule. Its pod lets in the controller alone, and believes no one else on who calls.
 - A reader held to roles is only sent to a pod that says it applies them: during an upgrade they may be told to wait.
-- The controller may make and change workspaces, their pods, volumes and rules in its own namespace. It cannot read Secrets or
-  pods, and has no right on the rest of the cluster.
+- The controller may make and change workspaces, their pods, volumes and rules in its own namespace. It cannot read pods, nor any
+  Secret but the one it keeps the sign-outs in, and has no right on the rest of the cluster.
+- Somebody signed out at your identity provider [stays out](identity-providers.md#when-someone-signs-out), also when the controller
+  restarts or another one takes over.
 - The first request that starts a workspace is always one of somebody who may open it, or carries a checked embed token.
 
 ## Limits
 
-- One controller serves at a time: all uploads and pages go through it.
+- One controller serves at a time: all uploads and pages go through it, 512 connections at once. An ingress is one address for it,
+  which may have 64, the open pages not counted: raise `controller.maxConnectionsPerAddress` for many readers.
 - Tried with tens of workspaces in mind, on a cluster of one node; not on a cloud's.
 - A workspace's own Databricks token comes from an `egressProfiles` entry; there is one secret for all for the
   [agents that drive windows](../agents/mcp.md#an-agent-and-the-window).

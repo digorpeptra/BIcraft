@@ -293,6 +293,23 @@ impl Tab {
         r["data"].as_str().unwrap().to_string()
     }
 
+    /// What a part of the page shows, as a PNG in base64: its left, its top, its width and its height.
+    pub fn part(&mut self, [x, y, width, height]: [f64; 4]) -> String {
+        let s = self.main.clone();
+        let clip = json!({"x": x, "y": y, "width": width, "height": height, "scale": 1});
+        let what = json!({"format": "png", "clip": clip});
+        let r = self.send(&s, "Page.captureScreenshot", what);
+        r["data"].as_str().unwrap().to_string()
+    }
+
+    /// The page as on a system with these settings (`prefers-contrast`, `forced-colors`…).
+    pub fn on_a_system(&mut self, settings: &[(&str, &str)]) {
+        let s = self.main.clone();
+        let all = settings.iter().map(|(k, v)| json!({"name": k, "value": v}));
+        let features = json!({"features": all.collect::<Vec<_>>()});
+        self.send(&s, "Emulation.setEmulatedMedia", features);
+    }
+
     /// Works the page with a finger instead of a mouse from now on, or no longer.
     pub fn takes_a_finger(&mut self, on: bool) {
         let s = self.main.clone();

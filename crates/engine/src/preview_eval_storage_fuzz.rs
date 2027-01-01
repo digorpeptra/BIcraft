@@ -1,4 +1,4 @@
-//! Randomized differential tests of the storage engine (`docs/dev/storage-engine.md`): star schemas
+//! Randomized differential tests of the storage engine (`docs/dev/engine.md`, "Tests of the store"): star schemas
 //! generated at random from a seed (a few thousand sales, segments of a few sizes, compressed
 //! columns, orphan keys, blanks, negative and whole numbers, Currency, doubles, an inactive and
 //! sometimes a bidirectional relationship), queries generated from the shapes of the engine bench
@@ -692,7 +692,7 @@ fn run(s: &mut Session, q: &str) -> String {
 #[test]
 fn storage_results_are_the_same_bits_on_any_number_of_threads() {
     // 300 k rows: several morsels, several workers; a column of doubles with many values (its
-    // sums are compensated, merged in row order)
+    // sums are exact, in whatever order)
     let mut s = model(&big_spec(), 7);
     for q in fixed_queries() {
         bicraft_scan::set_threads(Some(1));

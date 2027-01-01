@@ -11,7 +11,7 @@ use bicraft_data::retry::Throttle;
 use bicraft_env::authority::SELF_SIGNED;
 
 use crate::Settings;
-use crate::auth::{self, Credential, Lookup};
+use crate::auth::{self, Credential, Lookup, Secret};
 
 /// Longest URL a request takes, in bytes.
 pub const MAX_URL: usize = 64 * 1024;
@@ -44,36 +44,12 @@ fn kept(b: u8) -> bool {
 
 /// `text` percent-encoded for a query name or value (UTF-8, space as `%20`).
 pub fn encode(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for b in text.bytes() {
-        if kept(b) {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
+    bicraft_env::encode::percent(text, kept)
 }
 
 /// A percent-encoded URL component decoded (invalid UTF-8 replaced, a stray `%` kept).
 pub fn decode_component(text: &str) -> String {
-    let b = text.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while let Some(&c) = b.get(i) {
-        let hex = |j: usize| b.get(j).and_then(|x| char::from(*x).to_digit(16));
-        match (c, hex(i + 1), hex(i + 2)) {
-            (b'%', Some(h), Some(l)) => {
-                out.push(u8::try_from(h * 16 + l).unwrap_or(b'?'));
-                i += 3;
-            }
-            _ => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8_lossy(&bicraft_env::encode::unpercent(text)).into_owned()
 }
 
 /// `text` percent-encoded for a path segment (`/` kept: a relative path may hold several).
@@ -109,18 +85,12 @@ fn encode_path(text: &str) -> String {
 /// `url` as it is sent: spaces, characters outside ASCII and the few ASCII ones no URL holds
 /// percent-encoded (UTF-8), as a browser does; what is encoded already stays.
 pub fn escape(url: &str) -> String {
-    let mut out = String::with_capacity(url.len());
-    for c in url.trim().chars() {
-        if c == ' ' || !c.is_ascii() || matches!(c, '"' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}') {
-            let mut buf = [0u8; 4];
-            for b in c.encode_utf8(&mut buf).bytes() {
-                out.push_str(&format!("%{b:02X}"));
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
+    bicraft_env::encode::percent(url.trim(), |b| {
+        !matches!(
+            b,
+            b' ' | b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}'
+        )
+    })
 }
 
 /// `url` for a message: clipped, and without what stands before an `@` in its host part (a user
@@ -509,6 +479,76 @@ fn unknown_authority(e: &ureq::Error) -> bool {
     e.contains("UnknownIssuer") || e.contains("BadSignature") || e.contains(SELF_SIGNED)
 }
 
+/// A request as it is sent.
+struct Message<'a> {
+    url: &'a str,
+    headers: &'a [(String, String)],
+    body: Option<&'a [u8]>,
+    timeout: Option<Duration>,
+}
+
+type Answer = ureq::http::Response<ureq::Body>;
+
+impl Message<'_> {
+    /// `signed`: the value of `Authorization`.
+    fn send(&self, agent: &ureq::Agent, signed: Option<&str>) -> Result<Answer, ureq::Error> {
+        let own = signed.map(|v| ("Authorization", v));
+        let headers = self.headers.iter().map(|(n, v)| (n.as_str(), v.as_str()));
+        let headers = headers.filter(|(n, _)| signed.is_none() || !n.eq_ignore_ascii_case("authorization"));
+        macro_rules! dressed {
+            ($b:expr) => {{
+                let mut b = $b;
+                for (n, v) in headers.chain(own) {
+                    b = b.header(n, v);
+                }
+                if let Some(t) = self.timeout {
+                    b = b.config().timeout_global(Some(t)).build();
+                }
+                b
+            }};
+        }
+        match self.body {
+            Some(body) => dressed!(agent.post(self.url)).send(body),
+            None => dressed!(agent.get(self.url)).call(),
+        }
+    }
+
+    /// Sends it as a Windows account ([MS-NTHT]): NTLM's first message, the server's challenge, then the request
+    /// itself with the answer, on one connection of its own, as the connection is what is signed in: no other
+    /// request goes there. The first message goes with a GET without the body: a server that asks for no
+    /// sign-in reads the body once. A refused account is the server's answer, a 401.
+    fn by_ntlm(&self, agent: &ureq::Agent, user: &str, password: &Secret) -> Result<Answer, ureq::Error> {
+        let agent = bicraft_data::reach::http_agent(agent.config().clone());
+        let failed =
+            |why: String| ureq::Error::Other(format!("the Windows (NTLM) sign-in failed: {why}").into());
+        let uri: Option<ureq::http::Uri> = self.url.parse().ok();
+        let host = uri.as_ref().and_then(|u| u.host()).unwrap_or_default();
+        let mut ntlm = bicraft_env::authority::Ntlm::start(user, password.expose(), host).map_err(failed)?;
+        let first = Message { body: None, ..*self };
+        let mut answer = first.send(&agent, Some(&ntlm.header()))?;
+        if answer.status() != 401 {
+            return match self.body {
+                Some(_) => self.send(&agent, None),
+                None => Ok(answer),
+            };
+        }
+        let offered = answer.headers().get_all("www-authenticate");
+        let offered = bicraft_env::authority::ntlm_offer(offered.iter().filter_map(|v| v.to_str().ok()));
+        match offered.as_deref() {
+            None => return Err(failed("the server does not offer NTLM".into())),
+            Some("") => return Ok(answer),
+            Some(challenge) => ntlm.challenged(challenge).map_err(failed)?,
+        }
+        // read to its end, so that the connection is used again
+        let body = answer.body_mut().with_config().limit(MAX_REFUSAL);
+        body.read_to_vec()?;
+        self.send(&agent, Some(&ntlm.header()))
+    }
+}
+
+/// Longest page that comes with a server's challenge.
+const MAX_REFUSAL: u64 = 1024 * 1024;
+
 impl Client {
     pub fn new(settings: Settings) -> Self {
         Self::with_credentials(settings, None)
@@ -716,6 +756,7 @@ impl Client {
         let mut url = r.url.clone();
         let mut headers = r.headers.clone();
         let credential = self.credential(&r.url);
+        let mut windows = None;
         if r.api_key_name.is_some() && !matches!(credential, Credential::Key { .. }) {
             return Err(ConnectError::new(
                 ConnectErrorKind::Credentials,
@@ -733,10 +774,11 @@ impl Client {
                     "Authorization".into(),
                     format!(
                         "Basic {}",
-                        auth::base64(format!("{user}:{}", password.expose()).as_bytes())
+                        bicraft_env::encode::base64(format!("{user}:{}", password.expose()).as_bytes())
                     ),
                 ));
             }
+            Credential::Windows { user, password } => windows = Some((user, password)),
             Credential::Unavailable { reason } => {
                 return Err(ConnectError::new(ConnectErrorKind::Credentials, reason));
             }
@@ -768,28 +810,16 @@ impl Client {
         let limit = u64::try_from(max_bytes)
             .unwrap_or(u64::MAX)
             .min(self.settings.max_response_bytes);
-        let sent = self.over_tls(&r.url, |agent| match &r.body {
-            Some(body) => {
-                let mut b = agent.post(&url);
-                for (n, v) in &headers {
-                    b = b.header(n.as_str(), v.as_str());
-                }
-                if let Some(t) = r.timeout {
-                    b = b.config().timeout_global(Some(t)).build();
-                }
-                b.send(body.as_slice())
-            }
-            None => {
-                let mut b = agent.get(&url);
-                for (n, v) in &headers {
-                    b = b.header(n.as_str(), v.as_str());
-                }
-                if let Some(t) = r.timeout {
-                    b = b.config().timeout_global(Some(t)).build();
-                }
-                b.call()
-            }
-        });
+        let message = Message {
+            url: &url,
+            headers: &headers,
+            body: r.body.as_deref(),
+            timeout: r.timeout,
+        };
+        let sent = match &windows {
+            None => self.over_tls(&r.url, |agent| message.send(agent, None)),
+            Some((user, password)) => self.over_tls(&r.url, |agent| message.by_ntlm(agent, user, password)),
+        };
         // the URL may hold a key: messages name the request's own URL
         let resp = sent.map_err(|e| {
             let why = auth::scrub(&e.to_string(), &url);

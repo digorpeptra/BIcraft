@@ -646,32 +646,116 @@ fn previews_and_records_sort_over_the_whole_source() {
     }
 }
 
-/// A condition `not_applied` names is written out after the reason (docs/gaps.md G49).
-#[test]
-fn a_condition_not_applied_is_named() {
+/// `star` with a table of regions that no relationship joins, and a measure worth more in the north.
+fn star_and_regions() -> (Session, String, String) {
     let (mut s, page, visual) = star();
     let region = r#"#table(type table [Name = text], {{"North"}, {"South"}})"#;
-    run(
-        &mut s,
-        "table.add",
-        json!({"name": "Region", "partition": {"source_type": "m", "expression": region}}),
-    );
-    run(
-        &mut s,
-        "column.add",
-        json!({"table": "Region", "name": "Name", "data_type": "string"}),
-    );
-    // a measure and a column of a table the records' table cannot reach
+    for (id, p) in [
+        (
+            "table.add",
+            json!({"name": "Region", "partition": {"source_type": "m", "expression": region}}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Region", "name": "Name", "data_type": "string"}),
+        ),
+        (
+            "measure.add",
+            json!({"table": "Sales", "name": "There",
+                "expression": "SUM(Sales[Amount]) * IF(SELECTEDVALUE(Region[Name]) = \"North\", 2, 1)"}),
+        ),
+    ] {
+        run(&mut s, id, p);
+    }
+    (s, page, visual)
+}
+
+/// A condition on a measure that also reads a column the records' table cannot reach keeps the points for which some value of
+/// the column meets it: it was left out, and named (G49).
+#[test]
+fn a_measure_condition_over_a_column_out_of_reach_applies_to_the_points() {
+    let (mut s, page, visual) = star_and_regions();
     let total = json!({"Comparison": {"ComparisonKind": 1,
         "Left": {"Measure": {"Expression": {"SourceRef": {"Source": "s"}}, "Property": "Total"}},
         "Right": {"Literal": {"Value": "75D"}}}});
-    let cond = json!({"Or": {"Left": total, "Right": cmp("r", "Name", 0, "'North'")}});
-    set_visual_filter(&mut s, &visual, &[("s", "Sales"), ("r", "Region")], cond);
-    let v = run(&mut s, "visual.records", json!({"page": page, "visual": visual}));
-    let reasons = v["not_applied"].as_array().unwrap();
-    assert_eq!(reasons.len(), 1, "{v}");
-    let r = reasons[0].as_str().unwrap();
-    assert!(r.contains("'Region'[Name] = \"North\""), "{r}");
+    let (toys, all) = (vec![10.0, 30.0, 40.0], vec![10.0, 20.0, 30.0, 40.0, 50.0]);
+    // (the toys are 80, the games 70)
+    for (name, either, want) in [
+        ("'North'", true, &all),
+        ("'Nowhere'", true, &toys),
+        ("'South'", false, &toys),
+    ] {
+        let sides = json!({"Left": total.clone(), "Right": cmp("r", "Name", 0, name)});
+        let cond = if either {
+            json!({"Or": sides})
+        } else {
+            json!({"And": sides})
+        };
+        set_visual_filter(&mut s, &visual, &[("s", "Sales"), ("r", "Region")], cond);
+        let v = run(&mut s, "visual.records", json!({"page": page, "visual": visual}));
+        assert_eq!(v["not_applied"], json!([]), "{name}: {v}");
+        assert_eq!(amounts(&v), *want, "{name}: {v}");
+    }
+}
+
+/// On a visual grouped by a column that does not filter the records, a condition on its measure is that of the point clicked,
+/// not of any value of the column (G49).
+#[test]
+fn a_measure_filter_is_that_of_the_point_clicked() {
+    let (mut s, page, _) = star_and_regions();
+    let of = |s: &mut Session, fields: &[&str], least: i32, kind: &str| {
+        let role = |i: usize| match (kind, i) {
+            ("pivotTable", 0) => "Rows",
+            ("pivotTable", _) => "Columns",
+            _ => "Values",
+        };
+        let mut roles: Vec<Value> = fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| json!({"role": role(i), "field": f}))
+            .collect();
+        roles.push(json!({"role": "Values", "field": "[There]"}));
+        let v = run(
+            s,
+            "visual.add",
+            json!({"page": page, "visual_type": kind, "x": 0, "y": 320, "width": 400, "height": 200, "fields": roles}),
+        )["visual"]
+            .clone();
+        let filter = json!({"page": page, "visual": v, "field": "[There]", "op": ">", "value": least});
+        run(s, "visual.filter", filter);
+        v
+    };
+    let rows = |s: &mut Session, v: &Value, at: Value| {
+        let r = run(
+            s,
+            "visual.records",
+            json!({"page": page, "visual": v, "points": at}),
+        );
+        assert_eq!(r["not_applied"], json!([]), "{r}");
+        amounts(&r)
+    };
+    let all = vec![10.0, 20.0, 30.0, 40.0, 50.0];
+    // all the sales are 150, 300 in the north
+    let v = of(&mut s, &["Region[Name]"], 200, "tableEx");
+    let (north, south) = (json!([{"c": 0, "v": "North"}]), json!([{"c": 0, "v": "South"}]));
+    assert_eq!(rows(&mut s, &v, json!([north])), all);
+    assert!(rows(&mut s, &v, json!([south])).is_empty());
+    // the rows of two points alike are there once
+    assert_eq!(rows(&mut s, &v, json!([north, south])), all);
+    // beside a column that filters them: toys 80 and games 70, 160 and 140 in the north
+    let v = of(&mut s, &["Product[Category]", "Region[Name]"], 75, "tableEx");
+    let at = |c: &str, r: &str| json!([{"c": 0, "v": c}, {"c": 1, "v": r}]);
+    assert_eq!(rows(&mut s, &v, json!([at("Games", "North")])), vec![20.0, 50.0]);
+    assert!(rows(&mut s, &v, json!([at("Games", "South")])).is_empty());
+    assert_eq!(
+        rows(&mut s, &v, json!([at("Toys", "South")])),
+        vec![10.0, 30.0, 40.0]
+    );
+    // the rows of a matrix, which keep all their cells or none
+    let v = of(&mut s, &["Region[Name]", "Product[Category]"], 200, "pivotTable");
+    let at = |r: &str, c: &str| json!([{"c": 0, "v": r}, {"c": 1, "v": c}]);
+    assert_eq!(rows(&mut s, &v, json!([at("North", "Games")])), vec![20.0, 50.0]);
+    assert!(rows(&mut s, &v, json!([at("South", "Games")])).is_empty());
 }
 
 /// A condition over a table `RELATED` cannot reach, under `||` or `NOT`, keeps the records'

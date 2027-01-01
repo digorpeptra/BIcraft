@@ -7,13 +7,38 @@
 //! fault (<https://sourceware.org/bugzilla/show_bug.cgi?id=19951>, docs/dev/architecture.md).
 //! The threads started here end after their handle was dropped, so the two never meet; a handle kept is to
 //! be joined, also once its thread is finished ([`join_ended`]).
+//!
+//! And how many threads work together, for every reader, writer and scan ([`processors`]).
 
 use std::convert::Infallible;
 use std::io;
+use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{Builder, JoinHandle, Scope};
 
 use crate::seams::Around;
+
+/// The most threads one piece of work is shared by, whatever is asked for.
+const MOST: usize = 256;
+
+/// The processors BIcraft may keep at work: `BICRAFT_SCAN_THREADS`, else those the system gives this process, once for all.
+/// Everything that shares its work out asks this, never the system itself (`tests/processors.rs`).
+pub fn processors() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        let asked = crate::var("BICRAFT_SCAN_THREADS").ok();
+        told(asked.as_deref()).unwrap_or_else(|| {
+            let given = std::thread::available_parallelism();
+            given.map_or(1, std::num::NonZero::get).min(MOST)
+        })
+    })
+}
+
+/// The number of threads the variable's text asks for; `None` when it is none.
+fn told(text: Option<&str>) -> Option<usize> {
+    let asked = text?.trim().parse::<usize>().ok()?;
+    (asked >= 1).then(|| asked.min(MOST))
+}
 
 /// Keeps a thread from ending, by a panic too, until its handle was dropped.
 struct LetGo(Receiver<Infallible>);
@@ -106,6 +131,16 @@ mod tests {
             assert!(comes(|| handle.is_finished()));
             assert_eq!(handle.join().is_err(), panics);
         }
+    }
+
+    #[test]
+    fn a_number_of_threads_is_taken_as_asked() {
+        assert_eq!(told(Some(" 3 ")), Some(3));
+        assert_eq!(told(Some("100000")), Some(MOST));
+        for none in [None, Some(""), Some("0"), Some("-1"), Some("two")] {
+            assert_eq!(told(none), None, "{none:?}");
+        }
+        assert!((1..=MOST).contains(&processors()));
     }
 
     #[test]

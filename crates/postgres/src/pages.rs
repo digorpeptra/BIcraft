@@ -73,7 +73,7 @@ const AHEAD: usize = 8;
 
 /// How many connections this machine reads a table of `pages` pages by.
 pub(crate) fn connections(pages: u64) -> usize {
-    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let cores = bicraft_env::threads::processors();
     let ranges = usize::try_from(pages.div_ceil(RANGE)).unwrap_or(usize::MAX);
     cores.min(CONNECTIONS).min(ranges)
 }

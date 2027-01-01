@@ -37,7 +37,7 @@ fn icon_png() -> Vec<u8> {
 }
 
 fn b64(bytes: &[u8]) -> String {
-    bicraft_ui::rich::base64(bytes)
+    bicraft_env::encode::base64(bytes)
 }
 
 /// Our own tiny `.pbiviz`.

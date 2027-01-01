@@ -5,7 +5,7 @@
 "use strict";
 
 import { MAX_ROWS } from "./runtime/cuts";
-import { PAD, cellText, circle, dressed, est, fit, line, lookOfInput, optBool, optColor, optEnum, optNum, optionsOf, r2, rect, respelled, rowsOf, text } from "./kit";
+import { PAD, cellText, circle, dressed, est, fit, line, lookOfInput, optBool, optColor, optEnum, optNum, optText, optionsOf, r2, rect, respelled, rowsOf, text } from "./kit";
 import { bare } from "./runtime/icon_list";
 import { marked } from "./runtime/marks";
 import { Kept } from "./runtime/direction";
@@ -28,6 +28,16 @@ export function itemKey(v: any): string {
     return typeof v === "number" && isFinite(v) ? "n" + (v === 0 ? 0 : v) : typeof v === "string" ? "s" + v : typeof v === "boolean" ? "b" + v : "";
 }
 
+/** A text as a search reads it, without its accents and vowel marks (`crates/env/src/letters.rs` says the same). */
+export function searched(s: string): string {
+    const marks = /[\u0300-\u036f\u0591-\u05bd\u05bf\u05c1\u05c2\u05c4\u05c5\u05c7\u0610-\u061a\u0640\u064b-\u065f\u0670\u06d6-\u06dc\u06df-\u06e4\u06e7\u06e8\u06ea-\u06ed]/g;
+    const typed: { [letter: string]: string } = {
+        "\u0142": "l", "\u00f8": "o", "\u0111": "d", "\u0131": "i", "\u00e6": "ae", "\u0153": "oe", "\u00df": "ss", "\u0671": "\u0627",
+    };
+    const apart = s.toLowerCase().normalize("NFD").replace(marks, "");
+    return apart.replace(/[\u0142\u00f8\u0111\u0131\u00e6\u0153\u00df\u0671]/g, (c) => typed[c]);
+}
+
 /** The distinct values of the first column: the row each comes from, its identity and its text. */
 export interface Item {
     row: number;
@@ -47,7 +57,7 @@ export function itemsOf(input: any): Item[] {
             seen.add(key);
             const label = valueText(input, 0, rows[i][0], null);
             // (an icon may stand in the place of the name)
-            out.push({ row: i, key, label, find: (bare(label) || lineOf(cellText(rows[i][0]), 200)).toLowerCase() });
+            out.push({ row: i, key, label, find: searched(bare(label) || lineOf(cellText(rows[i][0]), 200)) });
         }
     }
     return out;
@@ -117,7 +127,7 @@ export function layoutSlicer(input: any, w: number, h: number): Drawn {
     const lit = bold(k) && !buttons;
     const all = itemsOf(input);
     const named = (input && Array.isArray(input.selected) ? input.selected : []).slice(0, MAX_ITEMS).map(itemKey);
-    const chosen = new Set<string>(respelled(named, all.map((i) => i.key)));
+    const chosen = new Set<string>(respelled(named, all.map((i) => i.key), optText(o, "modelLanguage", 35)));
     const inverted = !!input && input.inverted === true;
     const isOn = (i: Item) => chosen.size > 0 && chosen.has(i.key) !== inverted;
     let y = Math.max(heading(out, k, o, "start", w), PAD);
@@ -147,7 +157,7 @@ export function layoutSlicer(input: any, w: number, h: number): Drawn {
         out.hits.push({ row: -1, prim: at, with: s !== "" ? [t] : [], part: "search", item: -1, state: 0, label: say(input, "Search") });
         y += bh + 6;
     }
-    const q = query.toLowerCase();
+    const q = searched(query);
     const items = q === "" ? all : all.filter((i) => i.find.indexOf(q) >= 0);
     // "Select all" first, over every value
     const lead = optBool(o, "selectAll", false) && !single && q === "" ? 1 : 0;

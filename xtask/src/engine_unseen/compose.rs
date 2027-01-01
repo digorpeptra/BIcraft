@@ -874,6 +874,12 @@ pub fn sound(q: &Composed, g: &Ground) -> Result<(), String> {
             if plain.contains(&f.member) {
                 return Err("members of a key".into());
             }
+            // (each member takes the place of its column in a filter of two: what the other column kept for another
+            // member comes back, which no text of SQL says)
+            let paired = |s: &Slicer| matches!(s, Slicer::Either(a, b) if [a, b].iter().any(|t| t.column() == f.member));
+            if q.slicers.iter().any(paired) {
+                return Err("members of a column filtered with another one".into());
+            }
             if tests(&f.of).iter().any(|t| t.column() == f.member) {
                 return Err("a condition on the members".into());
             }

@@ -88,7 +88,7 @@ pub(crate) fn model_cases(
         return Ok(out);
     }
     if spec.validate {
-        out.extend(validate_cases(s));
+        out.extend(validate_cases(s, spec.values));
     }
     if let Some(b) = &spec.bpa {
         out.extend(bpa_cases(s, b, tests)?);
@@ -118,9 +118,9 @@ pub(crate) fn model_cases(
     Ok(out)
 }
 
-fn validate_cases(s: &Session) -> Vec<Case> {
+fn validate_cases(s: &Session, values: bool) -> Vec<Case> {
     let started = Instant::now();
-    let v = match crate::commands::model_validation(s) {
+    let v = match crate::commands::model_checked(s, values) {
         Ok(v) => v,
         Err(e) => return vec![Case::new("model", "validate", "model.validate", "validate").error(e)],
     };
@@ -203,6 +203,37 @@ fn validate_cases(s: &Session) -> Vec<Case> {
             )
         })
         .collect();
+    let references: Vec<Finding> = arr(&v["references"]["invalid"])
+        .iter()
+        .map(|r| {
+            Finding::new(
+                level(r["severity"].as_str()),
+                r["message"]
+                    .as_str()
+                    .map_or_else(|| r.to_string(), str::to_string),
+                Target::Model {
+                    kind: r["kind"].as_str().unwrap_or("model").replace(' ', "_"),
+                    table: r["table"].as_str().map(str::to_string),
+                    name: r["name"].as_str().unwrap_or_default().to_string(),
+                },
+            )
+        })
+        .collect();
+    let failing: Vec<Finding> = arr(&v["warnings"])
+        .iter()
+        .filter(|w| w["kind"] == "measure_fails")
+        .map(|w| {
+            Finding::new(
+                Level::Warning,
+                w["message"].as_str().unwrap_or_default().to_string(),
+                Target::Model {
+                    kind: "measure".into(),
+                    table: w["table"].as_str().map(str::to_string),
+                    name: w["measure"].as_str().unwrap_or_default().to_string(),
+                },
+            )
+        })
+        .collect();
     let ms = millis_since(started);
     let mut out = vec![
         conclude_mixed(
@@ -230,7 +261,33 @@ fn validate_cases(s: &Session) -> Vec<Case> {
             rel,
             "invalid relationships",
         ),
+        conclude_mixed(
+            Case::new(
+                "model",
+                "validate-references",
+                "What the model's objects name exists",
+                "validate",
+            ),
+            references,
+            "broken references",
+        ),
     ];
+    if values {
+        let case = Case::new(
+            "model",
+            "validate-values",
+            "Each measure gives a value",
+            "validate",
+        );
+        let unchecked = v["measures_not_evaluated"].as_u64().unwrap_or(0);
+        out.push(match v["measures_evaluated"].as_u64() {
+            // nothing was read: that is not a pass
+            Some(0) if unchecked > 0 => case.skip(format!(
+                "{unchecked} measures were not evaluated: their data is not loaded, or the time was spent"
+            )),
+            _ => conclude_mixed(case, failing, "measures give an error"),
+        });
+    }
     if let Some(c) = out.first_mut() {
         c.elapsed_ms = ms;
     }
@@ -704,8 +761,8 @@ struct Issue {
     page: Option<String>,
 }
 
-fn validation_issues(s: &Session) -> Result<Vec<Issue>, String> {
-    let v = crate::report::report_checked(s, false)?;
+fn validation_issues(s: &Session, values: bool) -> Result<Vec<Issue>, String> {
+    let v = crate::report::report_checked(s, values)?;
     let mut out = Vec::new();
     for i in v["schema_issues"].as_array().into_iter().flatten() {
         let path = i["path"].as_str().unwrap_or_default().to_string();
@@ -810,7 +867,10 @@ pub(crate) fn report_cases(s: &Session, spec: &ReportSpec) -> Vec<Case> {
             .any(|x| matches!(x.kind, ReportRuleKind::Validate(_)));
     let started = Instant::now();
     let issues = if needs_validation {
-        Some(validation_issues(s))
+        Some(validation_issues(
+            s,
+            spec.validate.as_ref().is_some_and(|v| v.values),
+        ))
     } else {
         None
     };

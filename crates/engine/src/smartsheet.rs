@@ -11,7 +11,7 @@
 //! `BICRAFT_SMARTSHEET_TOKEN`. The token is read when a request is sent. See
 //! docs/formats/smartsheet.md.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bicraft_webdata::SmartsheetConnector;
 use bicraft_webdata::auth::Secret;
@@ -20,6 +20,7 @@ use bicraft_webdata::smartsheet::{self as sm, ItemKind};
 use serde_json::{Value, json};
 
 use crate::Session;
+use crate::credentials_kept::KeptOne;
 use crate::params::{allow, opt_bool, opt_str};
 
 /// The environment variable holding a token when the session has none.
@@ -28,43 +29,7 @@ pub const TOKEN_ENV: &str = "BICRAFT_SMARTSHEET_TOKEN";
 const MAX_DEPTH: usize = 64;
 
 /// The session's Smartsheet token, shared by its connectors.
-#[derive(Clone, Default)]
-pub struct SmartsheetCredentials(Arc<Mutex<Option<Secret>>>);
-
-impl std::fmt::Debug for SmartsheetCredentials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "SmartsheetCredentials({})",
-            if self.has() { "a token" } else { "none" }
-        )
-    }
-}
-
-impl SmartsheetCredentials {
-    fn slot(&self) -> std::sync::MutexGuard<'_, Option<Secret>> {
-        match self.0.lock() {
-            Ok(m) => m,
-            Err(p) => p.into_inner(),
-        }
-    }
-
-    pub fn set(&self, t: Secret) {
-        *self.slot() = Some(t);
-    }
-
-    pub fn clear(&self) -> bool {
-        self.slot().take().is_some()
-    }
-
-    pub fn has(&self) -> bool {
-        self.slot().is_some()
-    }
-
-    fn get(&self) -> Option<Secret> {
-        self.slot().clone()
-    }
-}
+pub type SmartsheetCredentials = KeptOne<Secret>;
 
 /// The session's token, else the environment's.
 fn token(store: &SmartsheetCredentials) -> Result<Secret, String> {

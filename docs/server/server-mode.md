@@ -76,7 +76,8 @@ the workspace uses them. Results of Databricks over 25 MB come from another addr
 | requests of one person, failed sign-ins | **none** | `--rate-limit`, `--auth-failure-limit` | 429 |
 
 The server always has a memory limit: `none` is refused. A call may run a little past its time, until the piece of work it is
-in ends. From 80 % of its quota a workspace is warned in the answers and in the log.
+in ends. From 80 % of its quota a workspace is warned in the answers, in the log and in its editors' status bar;
+*File › Info* always says how full it is.
 
 ## What an answer tells
 
@@ -125,4 +126,4 @@ screen, which browsers do not let an address ask for; they keep the screen lit f
   [container](kubernetes.md).
 
 Each parameter that takes a path, and the tests: [the note for developers](../dev/server-mode.md); every threat and its answer:
-[the threat model](../dev/threat-model.md).
+[the threat model](../dev/security.md).

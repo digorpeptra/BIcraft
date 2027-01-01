@@ -273,7 +273,11 @@ fn business_central_lists_companies_and_reads_a_company_s_entities() {
         &listed("\"Production\", null, null, null", "Source"),
     )
     .unwrap();
-    assert_eq!(column(&companies, "Name"), ["CRONUS USA, Inc.", "My Company"]);
+    // (the fake gives two a page)
+    assert_eq!(
+        column(&companies, "Name"),
+        ["CRONUS USA, Inc.", "My Company", "Third Company"]
+    );
     let routes = load(
         &store,
         &srv,
@@ -396,6 +400,8 @@ fn navigator_items_load() {
             "CRONUS USA, Inc..items",
             "My Company.customers",
             "My Company.items",
+            "Third Company.customers",
+            "Third Company.items",
         ]
     );
     assert!(

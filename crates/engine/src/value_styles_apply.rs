@@ -25,6 +25,7 @@
 //! earlier rule set gave that value, kept in the annotation's `applied`; a conditional format
 //! from a generated measure), or `override: true`. The commands run as one undo step.
 
+use bicraft_model::NameCase;
 use std::collections::HashMap;
 
 use bicraft_model::{Annotation, Measure, SemanticModel};
@@ -408,7 +409,7 @@ fn column_tag<'a>(m: &'a SemanticModel, table: &str, column: &str) -> Option<&'a
     m.table(table)?
         .columns
         .iter()
-        .find(|c| c.name.eq_ignore_ascii_case(column))?
+        .find(|c| c.name.same_name(column))?
         .lineage_tag
         .as_deref()
 }
@@ -490,7 +491,7 @@ fn measure_name(m: &SemanticModel, column: &str, attr: Attr) -> String {
         m.measure(n).is_some()
             || m.tables
                 .iter()
-                .any(|t| t.columns.iter().any(|c| c.name.eq_ignore_ascii_case(n)))
+                .any(|t| t.columns.iter().any(|c| c.name.same_name(n)))
     };
     if !taken(&base) {
         return base;
@@ -583,11 +584,7 @@ fn update_model(
             }
             None if need.contains(&attr) => {
                 let name = measure_name(m, &st.column, attr);
-                let Some(t) = m
-                    .tables
-                    .iter_mut()
-                    .find(|t| t.name.eq_ignore_ascii_case(&st.table))
-                else {
+                let Some(t) = m.tables.iter_mut().find(|t| t.name.same_name(&st.table)) else {
                     continue;
                 };
                 t.measures.push(Measure {
@@ -625,11 +622,9 @@ fn update_model(
         }
     }
     if mode == Mode::Record
-        && let Some(c) = m.table_mut(&st.table).and_then(|t| {
-            t.columns
-                .iter_mut()
-                .find(|c| c.name.eq_ignore_ascii_case(&st.column))
-        })
+        && let Some(c) = m
+            .table_mut(&st.table)
+            .and_then(|t| t.columns.iter_mut().find(|c| c.name.same_name(&st.column)))
     {
         let mut styles = st.styles.clone();
         vs::record_applied(&mut styles);
@@ -1017,8 +1012,22 @@ pub(crate) fn apply(s: &mut Session, scope: &Scope) -> Result<Value, String> {
                     let stale: Vec<Value> = fills
                         .iter()
                         .filter(|f| {
-                            let sc = vs::value_scalar(&f.lit.to_json(), c.kind);
-                            f.color.as_ref().is_some_and(|e| owned(sc.as_ref(), e))
+                            // the value as the data spells it: a rule that is exact took that spelling
+                            let spelled = vals
+                                .iter()
+                                .find(|v| lit_of(v, kind).is_some_and(|l| l.same(&f.lit)))
+                                .or_else(|| {
+                                    vals.iter().find(|v| {
+                                        lit_of(v, kind).is_some_and(|l| f.lit.same_value(&l, &keys))
+                                    })
+                                });
+                            let own = f.lit.to_json();
+                            f.color.as_ref().is_some_and(|e| {
+                                [Some(&own), spelled]
+                                    .into_iter()
+                                    .flatten()
+                                    .any(|v| owned(vs::value_scalar(v, c.kind).as_ref(), e))
+                            })
                         })
                         .map(|f| fill_item(f.target.clone(), None))
                         .collect();
@@ -1304,7 +1313,7 @@ fn column_of<'a>(
     let c = t
         .columns
         .iter()
-        .find(|c| !c.is_row_number() && c.name.eq_ignore_ascii_case(column))
+        .find(|c| !c.is_row_number() && c.name.same_name(column))
         .ok_or_else(|| crate::not_found::column(t, column))?;
     Ok((t, c))
 }
@@ -1369,7 +1378,7 @@ pub(crate) fn column_set_value_styles(s: &mut Session, p: &Value) -> Result<Valu
     let mut measures = edit_model(s, |m, notes, checks| {
         if let Some(col) = m
             .table_mut(&tn)
-            .and_then(|t| t.columns.iter_mut().find(|c| c.name.eq_ignore_ascii_case(&cn)))
+            .and_then(|t| t.columns.iter_mut().find(|c| c.name.same_name(&cn)))
         {
             match col.annotations.iter_mut().find(|a| a.name == ANNOTATION) {
                 Some(a) => a.value.clone_from(&text),
@@ -1443,7 +1452,7 @@ pub(crate) fn column_set_value_styles(s: &mut Session, p: &Value) -> Result<Valu
             update_model(m, &gone, &[], Mode::Remove, None, notes, checks);
             if let Some(col) = m
                 .table_mut(&tn)
-                .and_then(|t| t.columns.iter_mut().find(|c| c.name.eq_ignore_ascii_case(&cn)))
+                .and_then(|t| t.columns.iter_mut().find(|c| c.name.same_name(&cn)))
             {
                 col.annotations.retain(|a| a.name != ANNOTATION);
             }

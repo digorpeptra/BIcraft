@@ -42,6 +42,11 @@ pub fn protocol(message: impl Into<String>) -> ConnectError {
     bicraft_data::wire::protocol(PRODUCT, message)
 }
 
+/// A limit met on this side, or what the connector does not do: `message` says it whole.
+pub fn stopped(message: impl Into<String>) -> ConnectError {
+    bicraft_data::wire::stopped(PRODUCT, message)
+}
+
 pub fn io_error(e: &std::io::Error) -> ConnectError {
     bicraft_data::wire::io_error(PRODUCT, e)
 }
@@ -145,7 +150,7 @@ pub fn password(text: &str) -> Result<Vec<u8>, ConnectError> {
 pub fn sasl_initial(mechanism: &str, data: &[u8]) -> Result<Vec<u8>, ConnectError> {
     let mut body = Vec::new();
     cstr(&mut body, mechanism, "SASL mechanism")?;
-    let n = i32::try_from(data.len()).map_err(|_| protocol("the SASL message is too long"))?;
+    let n = i32::try_from(data.len()).map_err(|_| stopped("the SASL message is too long"))?;
     body.extend_from_slice(&n.to_be_bytes());
     body.extend_from_slice(data);
     tagged(b'p', &body)
@@ -175,7 +180,7 @@ pub struct Param {
 pub fn parse(sql: &str, params: &[Param]) -> Result<Vec<u8>, ConnectError> {
     let mut body = vec![0];
     cstr(&mut body, sql, "query")?;
-    let n = i16::try_from(params.len()).map_err(|_| protocol("too many parameters"))?;
+    let n = i16::try_from(params.len()).map_err(|_| stopped("too many parameters"))?;
     body.extend_from_slice(&n.to_be_bytes());
     for p in params {
         body.extend_from_slice(&p.type_oid.to_be_bytes());
@@ -188,19 +193,19 @@ pub fn parse(sql: &str, params: &[Param]) -> Result<Vec<u8>, ConnectError> {
 pub fn bind(params: &[Param], formats: &[i16]) -> Result<Vec<u8>, ConnectError> {
     let mut body = vec![0, 0];
     body.extend_from_slice(&0i16.to_be_bytes()); // parameter formats: all text
-    let n = i16::try_from(params.len()).map_err(|_| protocol("too many parameters"))?;
+    let n = i16::try_from(params.len()).map_err(|_| stopped("too many parameters"))?;
     body.extend_from_slice(&n.to_be_bytes());
     for p in params {
         match &p.value {
             None => body.extend_from_slice(&(-1i32).to_be_bytes()),
             Some(v) => {
-                let len = i32::try_from(v.len()).map_err(|_| protocol("a parameter is too long"))?;
+                let len = i32::try_from(v.len()).map_err(|_| stopped("a parameter is too long"))?;
                 body.extend_from_slice(&len.to_be_bytes());
                 body.extend_from_slice(v);
             }
         }
     }
-    let n = i16::try_from(formats.len()).map_err(|_| protocol("too many result columns"))?;
+    let n = i16::try_from(formats.len()).map_err(|_| stopped("too many result columns"))?;
     body.extend_from_slice(&n.to_be_bytes());
     for f in formats {
         body.extend_from_slice(&f.to_be_bytes());

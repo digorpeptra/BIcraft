@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use bicraft_env::aside::FileBytes;
+use bicraft_env::aside::{FileBytes, Growing};
 
 /// A reader that can also seek.
 pub trait ReadSeek: Read + Seek + Send {}
@@ -37,6 +37,12 @@ pub trait ArchiveSource: Send + Sync + std::fmt::Debug {
         None
     }
 
+    /// The file the archive is in, by its name: what it holds goes when another file takes that name. `None`: it is
+    /// in no such file.
+    fn named(&self) -> Option<&FileSource> {
+        None
+    }
+
     /// Where the archive is, and what says that it is still the one opened: its length, its time and the system's own mark
     /// of it. `None`: nothing says it.
     fn identity(&self) -> Option<(&Path, String)> {
@@ -57,6 +63,7 @@ pub trait ReadAt: Send + Sync {
 }
 
 /// An open file, checked after each read to be the one its [`FileSource`] recorded.
+#[derive(Debug)]
 struct OpenFile {
     file: std::fs::File,
     source: FileSource,
@@ -155,6 +162,14 @@ impl FileSource {
         Ok(())
     }
 
+    /// The file, open for as long as the source is there: read as it is now whatever takes its name.
+    fn kept_open(&self) -> io::Result<OpenSource> {
+        Ok(OpenSource(Arc::new(OpenFile {
+            file: self.reopen()?,
+            source: self.clone(),
+        })))
+    }
+
     fn changed(&self) -> io::Error {
         io::Error::other(format!(
             "{} changed since it was opened; open it again",
@@ -185,6 +200,10 @@ impl ArchiveSource for FileSource {
         Some(self.reopen().map(open))
     }
 
+    fn named(&self) -> Option<&FileSource> {
+        Some(self)
+    }
+
     fn identity(&self) -> Option<(&Path, String)> {
         let written = self.modified?.duration_since(SystemTime::UNIX_EPOCH).ok()?;
         let state = format!("{}|{}|{:?}", self.len, written.as_nanos(), self.mark);
@@ -196,6 +215,31 @@ impl ArchiveSource for FileSource {
         std::fs::metadata(&self.path).is_ok_and(|now| {
             now.len() == self.len && now.modified().ok() == self.modified && mark(&now) != self.mark
         })
+    }
+}
+
+/// A file kept open ([`FileSource::kept_open`]).
+#[derive(Debug, Clone)]
+struct OpenSource(Arc<OpenFile>);
+
+impl ReadAt for OpenSource {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.0.read_exact_at(offset, buf)
+    }
+}
+
+impl ArchiveSource for OpenSource {
+    fn open(&self) -> io::Result<Box<dyn ReadSeek>> {
+        let read = Cursor {
+            len: self.0.source.len,
+            source: self.clone(),
+            at: 0,
+        };
+        Ok(Box::new(io::BufReader::with_capacity(1 << 16, read)))
+    }
+
+    fn positional(&self) -> Option<io::Result<Box<dyn ReadAt>>> {
+        Some(Ok(Box::new(self.clone())))
     }
 }
 
@@ -220,15 +264,16 @@ impl ReadAt for MemorySource {
     }
 }
 
-/// [`MemorySource`] read one piece after the other.
-struct Cursor {
-    source: MemorySource,
+/// `len` bytes of `source` read one piece after the other.
+struct Cursor<S> {
+    source: S,
+    len: u64,
     at: u64,
 }
 
-impl Read for Cursor {
+impl<S: ReadAt> Read for Cursor<S> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let left = (self.source.0.len() as u64).saturating_sub(self.at);
+        let left = self.len.saturating_sub(self.at);
         let n = usize::try_from(left).unwrap_or(usize::MAX).min(buf.len());
         self.source
             .read_exact_at(self.at, buf.get_mut(..n).unwrap_or_default())?;
@@ -237,12 +282,12 @@ impl Read for Cursor {
     }
 }
 
-impl Seek for Cursor {
+impl<S> Seek for Cursor<S> {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
         let at = match to {
             SeekFrom::Start(at) => Some(at),
             SeekFrom::Current(by) => self.at.checked_add_signed(by),
-            SeekFrom::End(by) => (self.source.0.len() as u64).checked_add_signed(by),
+            SeekFrom::End(by) => self.len.checked_add_signed(by),
         };
         self.at = at.ok_or(io::ErrorKind::InvalidInput)?;
         Ok(self.at)
@@ -252,6 +297,7 @@ impl Seek for Cursor {
 impl ArchiveSource for MemorySource {
     fn open(&self) -> io::Result<Box<dyn ReadSeek>> {
         let read = Cursor {
+            len: self.0.len() as u64,
             source: self.clone(),
             at: 0,
         };
@@ -296,6 +342,51 @@ impl Deferred {
     /// makes at most 258 bytes out of 2 bits (RFC 1951, 3.2.5), so 1,032 out of one.
     pub(crate) fn most_bytes(&self) -> usize {
         usize::try_from(self.compressed_size.saturating_mul(1032)).unwrap_or(usize::MAX)
+    }
+
+    /// The same bytes where they stay when another file takes the name of the one they are in: in that file, kept
+    /// open, where the system leaves one that was replaced to who has it open (Unix), else in a temporary file of the
+    /// folder `aside`. Never in the memory: an error when the disk does not take them.
+    pub fn outliving(&self, aside: &Path) -> io::Result<Deferred> {
+        self.outliving_by(aside, cfg!(unix))
+    }
+
+    fn outliving_by(&self, aside: &Path, open: bool) -> io::Result<Deferred> {
+        let Some(file) = self.source.named() else {
+            return Ok(self.clone());
+        };
+        if open {
+            return Ok(Deferred {
+                source: Arc::new(file.kept_open()?),
+                ..self.clone()
+            });
+        }
+        if bicraft_env::aside::is_in_memory(aside) {
+            return Err(io::Error::other("the temporary folder is in memory"));
+        }
+        let mut copy = Growing::new(aside.to_path_buf(), 0);
+        let mut from = self.raw_reader()?;
+        let mut piece = vec![0u8; 1 << 20];
+        loop {
+            bicraft_env::deadline::check()?;
+            let n = from.read(&mut piece)?;
+            if n == 0 {
+                break;
+            }
+            copy.put(piece.get(..n).unwrap_or_default())?;
+            if copy.is_refused() {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+        }
+        let bytes = copy.finish()?;
+        if bytes.len() as u64 != self.compressed_size {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(Deferred {
+            source: Arc::new(MemorySource::new(bytes)),
+            data_offset: 0,
+            ..self.clone()
+        })
     }
 
     /// The compressed bytes as stored in the archive.
@@ -424,6 +515,47 @@ mod tests {
             let now = written.renamed(&path);
             assert_eq!(now.path(), path);
             assert_eq!(now.open().is_ok(), theirs.is_none());
+        }
+    }
+
+    /// A part left in its file is read after another file took its name, from the file kept open or from a copy on the
+    /// disk; what was written over in place is told.
+    #[test]
+    fn a_part_outlives_the_file_it_is_in() {
+        let dir = crate::tempdir::TempDir::new("opc-outliving");
+        let bytes: Vec<u8> = (0..3_000_000u32)
+            .map(|i| (i.wrapping_mul(0x9E37_79B9) >> 24) as u8)
+            .collect();
+        for open in [cfg!(unix), false] {
+            let (path, tmp) = (dir.join("p.pbix"), dir.join("p.tmp"));
+            std::fs::write(&path, &bytes).unwrap();
+            let at = Deferred {
+                source: Arc::new(FileSource::new(&path).unwrap()),
+                data_offset: 1_000,
+                compressed_size: 2_900_000,
+                size: 2_900_000,
+                crc32: crc32fast::hash(&bytes[1_000..2_901_000]),
+            };
+            let stays = at.outliving_by(&dir, open).unwrap();
+            assert!(
+                at.outliving_by(&dir.join("none"), false).is_err(),
+                "never in the memory"
+            );
+            std::fs::write(&tmp, b"another").unwrap();
+            std::fs::rename(&tmp, &path).unwrap();
+            assert!(at.raw_reader().is_err());
+            let mut got = Vec::new();
+            stays.raw_reader().unwrap().read_to_end(&mut got).unwrap();
+            assert!(got == bytes[1_000..2_901_000]);
+            let mut some = [0; 7];
+            let file = stays.source.positional().unwrap().unwrap();
+            file.read_exact_at(stays.data_offset + 5, &mut some).unwrap();
+            assert_eq!(some, bytes[1_005..1_012]);
+            // (and again, which copies nothing)
+            assert!(Arc::ptr_eq(
+                &stays.outliving_by(&dir, open).unwrap().source,
+                &stays.source
+            ));
         }
     }
 

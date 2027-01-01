@@ -216,6 +216,22 @@ impl Finder {
         self.fold || !self.piece.iter().any(char::is_ascii_alphabetic)
     }
 
+    /// The characters it is made of, folded, without its wildcards; `None`: some are halves of one, or the case of a letter counts.
+    pub(super) fn letters(&self) -> Option<Vec<char>> {
+        let mut all = Vec::new();
+        for run in self.parts.iter().flat_map(|p| p.split(|p| *p == Pat::One)) {
+            let units = run.iter().filter_map(|p| match p {
+                Pat::Unit(c) => Some(*c),
+                _ => None,
+            });
+            for c in char::decode_utf16(units) {
+                all.push(c.ok()?);
+            }
+        }
+        let caseless = |c: &char| c.is_ascii() && !c.is_ascii_alphabetic();
+        (self.fold || all.iter().all(caseless)).then_some(all)
+    }
+
     /// `mark` of each text of `block` that holds it, by its place. They are searched at once by their bytes: which text an
     /// occurrence is in matters where there is one. `false`, and nothing is marked: they are to be searched one by one.
     pub(super) fn in_texts(&self, block: TextBlock<'_>, mark: impl FnMut(usize)) -> bool {

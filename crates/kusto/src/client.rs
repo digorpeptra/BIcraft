@@ -10,13 +10,17 @@
 //! the cluster the query names and nowhere else. The token goes only in the request's header and
 //! appears in no message, log or error.
 //!
+//! A query nobody waits for any more is stopped by `.cancel query` and its client request id (Microsoft Learn, *.cancel query
+//! command*), which is its own.
+//!
 //! Role: connect connector
 
 use std::io::{BufReader, Read};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bicraft_data::connect::{ConnectError, ConnectErrorKind, RemoteColumn, RemoteRows};
+use bicraft_env::deadline;
 use serde_json::{Map, Value, json};
 
 use crate::{Settings, Token, reply};
@@ -33,6 +37,8 @@ pub(crate) struct Client {
     timeout: Duration,
     /// The `ClientRequestIdPrefix` option.
     request_prefix: String,
+    /// What tells this client's requests from any other's.
+    own: String,
     sent: AtomicU64,
 }
 
@@ -84,14 +90,21 @@ impl Client {
             max_bytes: settings.max_response_bytes,
             timeout: settings.command_timeout,
             request_prefix,
+            own: bicraft_data::wire::statement_id().replacen('-', ";", 1),
             sent: AtomicU64::new(0),
         })
     }
 
-    /// Sends `csl` to `path`: the status and the body.
+    /// The client request id of the next request.
+    fn request_id(&self) -> String {
+        let n = self.sent.fetch_add(1, Ordering::Relaxed);
+        format!("{}{};{n}", self.request_prefix, self.own)
+    }
+
+    /// Sends `csl` to `path` as the request `id`: the status and the body.
     fn post(
         &self,
-        path: &str,
+        (path, id): (&str, &str),
         token: &Token,
         db: Option<&str>,
         csl: &str,
@@ -101,8 +114,6 @@ impl Client {
         if let (Some(db), Some(o)) = (db, body.as_object_mut()) {
             o.insert("db".into(), json!(db));
         }
-        let n = self.sent.fetch_add(1, Ordering::Relaxed);
-        let request_id = format!("{}{};{}", self.request_prefix, "bicraft", n);
         let url = format!("{}{path}", self.base);
         let sent = self
             .agent
@@ -115,7 +126,7 @@ impl Client {
                 "x-ms-client-version",
                 concat!("bicraft/", env!("CARGO_PKG_VERSION")),
             )
-            .header("x-ms-client-request-id", &request_id)
+            .header("x-ms-client-request-id", id)
             .send(body.to_string());
         let resp = sent.map_err(|e| {
             if matches!(e, ureq::Error::Timeout(_)) {
@@ -156,7 +167,28 @@ impl Client {
         max_rows: usize,
         row: &mut reply::RowSink<'_>,
     ) -> Result<Vec<RemoteColumn>, ConnectError> {
-        let (status, body) = self.post("/v2/rest/query", token, Some(db), csl, options)?;
+        let id = self.request_id();
+        let begun = Instant::now();
+        let read = self.answer(token, (db, csl, &id), options, max_rows, row);
+        if read.is_err() && (deadline::passed() || begun.elapsed() >= self.timeout) {
+            deadline::tell(|| {
+                let quoted = id.replace('\\', "\\\\").replace('"', "\\\"");
+                let _ = self.mgmt(token, Some(db), &format!(".cancel query \"{quoted}\""), 1);
+            });
+        }
+        read
+    }
+
+    /// The answer to the query `csl`, the request `id`, as [`Client::query`] hands it over.
+    fn answer(
+        &self,
+        token: &Token,
+        (db, csl, id): (&str, &str, &str),
+        options: &Map<String, Value>,
+        max_rows: usize,
+        row: &mut reply::RowSink<'_>,
+    ) -> Result<Vec<RemoteColumn>, ConnectError> {
+        let (status, body) = self.post(("/v2/rest/query", id), token, Some(db), csl, options)?;
         if !(200..300).contains(&status) {
             return Err(Self::failed(body, status));
         }
@@ -174,7 +206,7 @@ impl Client {
         csl: &str,
         max_rows: usize,
     ) -> Result<RemoteRows, ConnectError> {
-        let (status, body) = self.post("/v1/rest/mgmt", token, db, csl, &Map::new())?;
+        let (status, body) = self.post(("/v1/rest/mgmt", &self.request_id()), token, db, csl, &Map::new())?;
         if !(200..300).contains(&status) {
             return Err(Self::failed(body, status));
         }

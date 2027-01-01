@@ -5,7 +5,7 @@
 // (crates/render/src/visual_words/): one table by language, English for what a table lacks.
 "use strict";
 
-import { CULTURES, WORDS } from "./catalog";
+import { CULTURES, REGIONS, WORDS } from "./catalog";
 
 /** Month and weekday names (Sunday first). */
 export interface Names {
@@ -46,11 +46,15 @@ export interface Culture {
     /** First day of the week (0 = Sunday) and week-1 rule of `w` and `ww`. */
     firstDay: number;
     firstWeek: number;
+    /** What the `Currency` format writes before and after a positive and a negative amount, its decimals and their mark. */
+    currency: { positive: string[]; negative: string[]; digits: number; decimal: string };
+    /** Yes, No, True, False, On and Off, as the formats of these names write them. */
+    words: string[];
 }
 
 /**
- * The catalogue's language of a locale tag (`fr-CA` is `fr`, `zh-CN` is `zh`), `en` for one it
- * does not have, Chinese in traditional characters included. The twin of `lang_of` in
+ * The catalogue's language of a locale tag (`fr` of `fr-SN`, `zh` of `zh-CN`), `en` for one it
+ * does not have, Chinese in traditional characters included; a region with a culture of its own stays (`es-mx`). The twin of `lang_of` in
  * crates/render/src/visual_words.rs.
  */
 export function langOf(locale: string | undefined | null): string {
@@ -70,17 +74,35 @@ function langIn(locale: string | undefined | null): string {
     if (parts[0] === "zh" && parts.some((p) => p === "hant" || p === "tw" || p === "hk" || p === "mo")) {
         return "en";
     }
-    return Object.prototype.hasOwnProperty.call(CULTURES, parts[0]) ? parts[0] : "en";
+    const tag = parts.join("-");
+    if (has(REGIONS, tag)) {
+        return tag;
+    }
+    return has(CULTURES, parts[0]) ? parts[0] : "en";
 }
 
-/** The culture of a locale tag's language. */
+function has(table: { [key: string]: any }, key: string): boolean {
+    return Object.prototype.hasOwnProperty.call(table, key);
+}
+
+/** The cultures of the regions asked for: their language's, with what is their own. */
+const regional: { [tag: string]: Culture } = {};
+
+/** The culture of a locale tag: its region's, else its language's. */
 export function cultureOf(locale: string | undefined | null): Culture {
-    return CULTURES[langOf(locale)];
+    const lang = langOf(locale);
+    if (!has(REGIONS, lang)) {
+        return CULTURES[lang];
+    }
+    if (!has(regional, lang)) {
+        regional[lang] = Object.assign({}, CULTURES[lang.split("-")[0]], REGIONS[lang]);
+    }
+    return regional[lang];
 }
 
 /** The phrase `key` (its English text, and after a `|` its context) in the locale's language, `{0}`, `{1}`… replaced by `args`. */
 export function word(locale: string | undefined | null, key: string, ...args: (string | number)[]): string {
-    const table = WORDS[langOf(locale)];
+    const table = WORDS[langOf(locale).split("-")[0]];
     const text = table && Object.prototype.hasOwnProperty.call(table, key) ? table[key] : key.split("|")[0];
     return text.replace(/\{(\d)\}/g, (m: string, d: string) => {
         const i = Number(d);

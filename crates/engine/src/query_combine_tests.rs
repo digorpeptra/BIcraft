@@ -224,7 +224,12 @@ fn a_file_that_cannot_be_read_fails_or_is_left_out() {
 
 #[test]
 fn what_cannot_be_combined_says_why() {
-    let (dir, mut s) = folder(&[("a.csv", JANUARY), ("b.xyz", b"?"), ("c.zip", b"PK")]);
+    let (dir, mut s) = folder(&[
+        ("a.csv", JANUARY),
+        ("b.xyz", b"?"),
+        ("c.zip", b"PK"),
+        ("d.sqlite", b"?"),
+    ]);
     let refused = |s: &mut Session, more: Value, why: &str| {
         let e = combine(s, &dir, more.clone()).expect_err(why);
         assert!(e.contains(why), "{more}: {e}");
@@ -233,7 +238,8 @@ fn what_cannot_be_combined_says_why() {
     refused(&mut s, json!({"column": "None"}), "no column `None` of files");
     refused(&mut s, json!({"file": "d.csv"}), "no file `d.csv`");
     refused(&mut s, json!({"file": "b.xyz"}), "filter the list");
-    refused(&mut s, json!({"file": "c.zip"}), "not combined");
+    refused(&mut s, json!({"file": "c.zip"}), "archive");
+    refused(&mut s, json!({"file": "d.sqlite"}), "d.sqlite");
     refused(&mut s, json!({"item": "Sheet9"}), "no item `Sheet9`");
     let (empty, mut s) = folder(&[]);
     let e = combine(&mut s, &empty, json!({})).unwrap_err();
@@ -265,4 +271,100 @@ fn a_folder_list_loads_without_its_files_contents() {
     );
     let loaded = run(&mut s, "table.rows", json!({"table": "List"}));
     assert_eq!(loaded["rows"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_column_only_another_file_has_is_told_or_kept() {
+    let (dir, mut s) = folder(&[
+        ("a.csv", b"Day,Qty\n2024-01-05,3\n"),
+        ("b.csv", b"Day,Qty,Discount\n2024-02-05,4,9\n"),
+        ("c.csv", b"Day,qty,Discount\n2024-03-05,5,8\n"),
+        ("d.csv", b"Day,Qty\n2024-04-05,6\n"),
+    ]);
+    let v = combine(&mut s, &dir, json!({})).unwrap();
+    assert_eq!(v["other_columns"], json!(["Discount", "qty"]), "{v}");
+    assert_eq!(v["files_compared"], 3);
+    let told = |kind: &str| -> Vec<(String, usize)> {
+        let all = v["warnings"].as_array().unwrap().iter();
+        all.filter(|w| w["kind"] == kind)
+            .map(|w| {
+                let column = w["column"].as_str().unwrap().to_string();
+                assert!(w["message"].as_str().unwrap().contains(&column));
+                (column, w["files"].as_array().unwrap().len())
+            })
+            .collect()
+    };
+    assert_eq!(
+        told("left_out"),
+        [("Discount".to_string(), 2), ("qty".to_string(), 1)]
+    );
+    assert_eq!(told("blank"), [("Qty".to_string(), 1)]);
+
+    // kept: no value of any file is lost, and the names differ by more than their case
+    let v = combine(&mut s, &dir, json!({"all_columns": true})).unwrap();
+    assert!(!v["warnings"].to_string().contains("left_out"), "{v}");
+    let p = rows(&mut s, &dir, &v);
+    assert_eq!(names(&p), ["Source.Name", "Day", "Qty", "Discount", "qty.1"]);
+    assert_eq!(p["rows"][1][3], 9);
+    assert_eq!(
+        p["rows"][2].as_array().unwrap()[2..],
+        [Value::Null, json!(8), json!(5)]
+    );
+    applied(&mut s, &dir, &v);
+    let loaded = run(&mut s, "table.rows", json!({"table": "Files"}));
+    assert_eq!(loaded["rows"].as_array().unwrap().len(), 4);
+}
+
+#[test]
+fn files_past_the_limit_are_counted_as_not_compared() {
+    let many: Vec<String> = (0..crate::query_combine::COMPARED_FILES + 5)
+        .map(|i| format!("{i:04}.csv"))
+        .collect();
+    let files: Vec<(&str, &[u8])> = many.iter().map(|n| (n.as_str(), b"A\n1\n".as_slice())).collect();
+    let (dir, mut s) = folder(&files);
+    let v = combine(&mut s, &dir, json!({})).unwrap();
+    assert_eq!(v["files_compared"], crate::query_combine::COMPARED_FILES);
+    assert_eq!(v["warnings"][0]["kind"], "not_compared", "{v}");
+}
+
+/// Archives of a folder, each holding one file under a name of its own, and database files, which are read by
+/// their path: every one is read as the example, in the preview and in the model.
+#[test]
+fn archives_and_database_files_are_combined() {
+    let zip = |name: &str, csv: &[u8]| {
+        let mut p = bicraft_opc::Package::default();
+        p.put(name, csv.to_vec(), false);
+        p.to_bytes().unwrap()
+    };
+    let (one, two) = (zip("jan.csv", JANUARY), zip("other name.csv", FEBRUARY));
+    let (dir, mut s) = folder(&[("a.zip", &one), ("b.zip", &two)]);
+    let v = combine(&mut s, &dir, json!({})).unwrap();
+    assert_eq!(v["warnings"], json!([]), "{v}");
+    let p = rows(&mut s, &dir, &v);
+    assert_eq!(names(&p), ["Source.Name", "Day", "City", "Units"]);
+    assert_eq!(p["rows"][2][2], "Nice", "{p}");
+    applied(&mut s, &dir, &v);
+    let loaded = run(&mut s, "table.rows", json!({"table": "Files"}));
+    assert_eq!(loaded["rows"].as_array().unwrap().len(), 3);
+
+    let (dir, mut s) = folder(&[]);
+    // (a brace in the name, which a connection string writes twice)
+    for (file, more, city) in [("a.sqlite", "", "Lyon"), ("b}.sqlite", ", tax REAL", "Nice")] {
+        let con = rusqlite::Connection::open(dir.path().join(file)).unwrap();
+        let sql = format!("CREATE TABLE sales (city TEXT, units INTEGER{more});");
+        con.execute_batch(&sql).unwrap();
+        con.execute("INSERT INTO sales (city, units) VALUES (?1, 4)", [city])
+            .unwrap();
+    }
+    let v = combine(&mut s, &dir, json!({})).unwrap();
+    assert_eq!(v["item"], "sales");
+    assert_eq!(v["other_columns"], json!(["tax"]), "{v}");
+    let p = rows(&mut s, &dir, &v);
+    assert_eq!(
+        p["rows"],
+        json!([["a.sqlite", "Lyon", 4], ["b}.sqlite", "Nice", 4]])
+    );
+    applied(&mut s, &dir, &v);
+    let loaded = run(&mut s, "table.rows", json!({"table": "Files"}));
+    assert_eq!(loaded["rows"].as_array().unwrap().len(), 2);
 }

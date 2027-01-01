@@ -105,6 +105,50 @@ fn the_format_tab_formats_the_filters_pane_with_nothing_selected() {
     );
 }
 
+/// The width of the Filters pane as drawn: from its left edge to the Visualizations pane's.
+fn filters_width(h: &Harness<'_, App>) -> f32 {
+    use crate::keyboard::Region;
+    crate::keyboard::pane_rect(h.state(), Region::Filters)
+        .expect("the pane is drawn")
+        .width()
+}
+
+#[test]
+fn the_filters_pane_has_the_width_its_page_gives_it() {
+    let mut h = open_in("en-US");
+    let own = filters_width(&h);
+    let kept = h.state().prefs.panes.filters_width;
+    let name = page(&h)["name"].clone();
+    let set = |h: &mut Harness<'_, App>, width: Value| {
+        let params = json!({"page": name, "card": "pane", "width": width});
+        h.state_mut().run(
+            crate::actions::Call {
+                id: "page.format_filter_pane",
+                params,
+            },
+            crate::app::Then::Nothing,
+        );
+        steps(h, 4);
+    };
+    set(&mut h, json!(330));
+    assert!((filters_width(&h) - 330.0).abs() < 2.0, "{}", filters_width(&h));
+    set(&mut h, json!(280));
+    assert!((filters_width(&h) - 280.0).abs() < 2.0, "{}", filters_width(&h));
+    // dragged wider: it stays so, and neither the report nor the preference takes it
+    let edge = crate::keyboard::pane_rect(h.state(), crate::keyboard::Region::Filters)
+        .unwrap()
+        .left_center();
+    super::panes_ui_tests::drag(&mut h, edge, edge - egui::vec2(40.0, 0.0));
+    steps(&mut h, 4);
+    let dragged = filters_width(&h);
+    assert!(dragged > 300.0, "{dragged}");
+    assert_eq!(format(&h)["pane"]["width"], 280.0);
+    // without the page's width, the person's own comes back
+    set(&mut h, Value::Null);
+    assert!((filters_width(&h) - own).abs() < 2.0, "{}", filters_width(&h));
+    assert_eq!(h.state().prefs.panes.filters_width, kept);
+}
+
 #[test]
 fn the_page_cards_speak_french() {
     let mut h = open_in("fr-FR");

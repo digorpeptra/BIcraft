@@ -11,44 +11,27 @@
 //!
 //! Role: connect connector
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bicraft_db2::{Credential, Db2Connector, Password, Settings};
 use serde_json::{Value, json};
 
 use crate::Session;
-use crate::params::{allow, opt_bool, opt_str, str_param};
+use crate::credentials_kept::{DATABASE, Kept, KeptBy, Most, UserAndPassword, only};
+use crate::params::{allow, opt_bool, str_param};
 
 /// Credentials by normalized server name, shared by the connectors of the session.
-#[derive(Clone, Default)]
-pub struct Db2Credentials(Arc<Mutex<HashMap<String, Credential>>>);
+pub type Db2Credentials = Kept<Servers>;
 
-impl std::fmt::Debug for Db2Credentials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let n = self.0.lock().map(|m| m.len()).unwrap_or(0);
-        write!(f, "Db2Credentials({n} servers)")
-    }
-}
+/// What [`Db2Credentials`] are kept by.
+pub struct Servers;
 
-impl Db2Credentials {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Credential>> {
-        match self.0.lock() {
-            Ok(m) => m,
-            Err(p) => p.into_inner(),
-        }
-    }
+impl KeptBy for Servers {
+    type Held = Credential;
+    const NAME: &'static str = "Db2Credentials";
 
-    pub fn set(&self, server: &str, c: Credential) {
-        self.map().insert(key(server), c);
-    }
-
-    pub fn clear(&self, server: &str) -> bool {
-        self.map().remove(&key(server)).is_some()
-    }
-
-    pub fn get(&self, server: &str) -> Option<Credential> {
-        self.map().get(&key(server)).cloned()
+    fn key(source: &str) -> String {
+        key(source)
     }
 }
 
@@ -141,17 +124,26 @@ fn connector_of(s: &Session, drda: Drda) -> Result<Arc<Db2Connector>, String> {
     };
     let store = drda.store(s).clone();
     let credentials = Arc::new(move |server: &str| credential(drda, &store, server));
-    Ok(Arc::new(match drda {
+    let c = match drda {
         Drda::Db2 => Db2Connector::new(credentials, settings),
         Drda::Informix => Db2Connector::informix(credentials, settings),
-    }))
+    };
+    Ok(Arc::new(c.with_told(crate::call_scope::told_now())))
 }
 
 /// `source.credentials {kind: db2 | informix, server, user, password?, clear?}`.
 pub(crate) fn source_credentials(s: &mut Session, p: &Value, drda: Drda) -> Result<Value, String> {
     allow(
         p,
-        &["kind", "server", "authentication", "user", "password", "clear"],
+        &[
+            "kind",
+            "server",
+            "authentication",
+            "user",
+            "password",
+            "ca_file",
+            "clear",
+        ],
     )?;
     let (kind, label) = (drda.kind(), drda.label());
     let server = str_param(p, "server")?;
@@ -160,33 +152,23 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value, drda: Drda) -> Resu
         let cleared = drda.store(s).clear(server);
         return Ok(json!({"kind": kind, "server": key(server), "stored": false, "cleared": cleared}));
     }
-    match opt_str(p, "authentication")?
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        None | Some("database") => {}
-        Some(other) => {
-            return Err(format!(
-                "unknown `authentication` `{other}` for {label} (expected database: a user name and password)"
-            ));
-        }
+    only(p, &["database"], label, DATABASE)?;
+    let (user, password) = UserAndPassword {
+        product: label,
+        user_is: "user id",
+        user: Most::Chars(255),
+        password: Most::Chars(1024),
+        required: true,
+        in_header: false,
     }
-    let user = str_param(p, "user")?;
-    if user.trim().is_empty() || user.chars().count() > 255 || user.contains('\0') {
-        return Err(format!("`user` must be a {label} user id of 1 to 255 characters"));
-    }
-    let password = match p.get("password") {
-        None | Some(Value::Null) => "",
-        Some(Value::String(pw)) => pw.as_str(),
-        Some(_) => return Err("`password` must be text".into()),
-    };
-    if password.is_empty() {
-        return Err(format!(
-            "`password` is required: {label} signs in with a user id and its password"
-        ));
-    }
-    if password.chars().count() > 1024 || password.contains('\0') {
-        return Err("`password` is longer than 1024 characters or holds a NUL character".into());
+    .read(p)?;
+    if let Some(roots) = crate::source_settings::authority(p)? {
+        let mut settings = match &s.db2_settings {
+            Some(st) => st.clone(),
+            None => Settings::from_env()?,
+        };
+        crate::source_settings::trust(&mut settings.extra_roots, roots);
+        s.db2_settings = Some(settings);
     }
     drda.store(s).set(
         server,
@@ -194,7 +176,7 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value, drda: Drda) -> Resu
             user: user.to_string(),
             password: Password::new(password),
         },
-    );
+    )?;
     Ok(json!({"kind": kind, "server": key(server), "authentication": "database", "stored": true}))
 }
 
@@ -213,7 +195,8 @@ mod tests {
                 user: "u".into(),
                 password: Password::new("hunter2"),
             },
-        );
+        )
+        .unwrap();
         assert!(c.get("SRV:50000").is_some());
         assert!(!format!("{c:?}").contains("hunter2"));
         assert!(c.clear("srv"));

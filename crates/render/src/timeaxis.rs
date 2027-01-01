@@ -1,5 +1,5 @@
 //! Continuous date and numeric axes of column, bar, line and area charts (docs/dev/render.md
-//! "Continuous date axes" and "Continuous numeric axes"). Power BI's category axis type
+//! "Continuous date and number axes" and "Continuous numeric axes"). Power BI's category axis type
 //! (`categoryAxis.axisType`: `Scalar` is continuous, `Categorical` a band per value) chooses
 //! between the two; a date, date-time or number category is continuous unless set categorical,
 //! and an axis expanded down a hierarchy (several category levels) stays categorical, as does a
@@ -9,7 +9,7 @@
 //! weeks, months, quarters, years; 1, 2 or 5 × 10ⁿ) chosen so that they do not overlap. The
 //! axis `start` / `end` widen it and drop the categories outside. On a date axis the label
 //! texts, the eight-label limit and the room between labels follow Power BI Desktop
-//! 2.159.1231.0 (French UI, 2026-11-24, docs/dev/render.md "Continuous date axes"); the step lists
+//! 2.159.1231.0 (French UI, 2026-11-24, docs/dev/render.md "Continuous date and number axes"); the step lists
 //! and the numeric axes' labels are BIcraft's (d3 scale style), not measured against Desktop.
 
 use bicraft_locale::calendar::{civil_from_serial, serial_from_civil};

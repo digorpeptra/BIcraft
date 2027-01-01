@@ -1,5 +1,5 @@
 //! `cargo xtask work-counts`: what some sixty questions cost the DAX evaluator, against the reviewed
-//! counts (docs/dev/ci.md, "The engine's work, counted").
+//! counts (docs/dev/checks.md, "The engine's work, counted").
 //!
 //! - without option: the test of the ordinary suite, `work_counts` of `bicraft-engine-tests`;
 //! - `--accept`: writes what the questions cost now in `counts.txt`, for a reviewer to read;
@@ -66,7 +66,12 @@ pub fn counted_instructions(accept: bool) -> Result<String, String> {
     c.arg(format!("--toggle-collect={COUNTED}"));
     c.arg(format!("--dump-after={COUNTED}"));
     c.arg(format!("--callgrind-out-file={}", dir.join("out").display()));
-    c.arg(test).env("BICRAFT_WORK_COUNTS", "instructions");
+    // (alone: the other tests of that program have limits of time, which valgrind's pace goes past, and would be counted too)
+    c.arg(test).args([
+        "--exact",
+        "no_question_costs_a_tenth_more_than_the_reviewed_counts",
+    ]);
+    c.env("BICRAFT_WORK_COUNTS", "instructions");
     c.current_dir(crate::root().join("crates/engine-tests"));
     crate::run(c, "valgrind --tool=callgrind work_counts")?;
 
@@ -75,7 +80,9 @@ pub fn counted_instructions(accept: bool) -> Result<String, String> {
         let p = folder.join(name);
         std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))
     };
-    let names = questions(&read("counts.txt")?);
+    // (the file the test reads: that of the engine it asks)
+    let old = bicraft_env::var("BICRAFT_BATCH").is_ok_and(|v| v == "0");
+    let names = questions(&read(if old { "counts.txt" } else { "counts_by_blocks.txt" })?);
     let now = dumped(dir, names.len())?;
     let by = compiler()?;
     if accept {
@@ -139,7 +146,7 @@ fn compiler() -> Result<String, String> {
     Ok(format!("{} {}", version.trim(), std::env::consts::ARCH))
 }
 
-/// The questions of `counts.txt` in its order, each under its model.
+/// The questions of a file of counts in its order, each under its model.
 fn questions(counts: &str) -> Vec<String> {
     let mut model = "";
     let mut all = Vec::new();
@@ -173,8 +180,8 @@ fn dumped(dir: &Path, n: usize) -> Result<Vec<u64>, String> {
 
 fn written(by: &str, names: &[String], now: &[u64]) -> String {
     let mut out = format!(
-        "# The processor's instructions for each question of counts.txt, by cargo xtask work-counts\n\
-         # --instructions --accept (docs/dev/ci.md, \"The engine's work, counted\").\nby {by}\n\n"
+        "# The processor's instructions for each question of counts_by_blocks.txt, by cargo xtask work-counts\n\
+         # --instructions --accept (docs/dev/checks.md, \"The engine's work, counted\").\nby {by}\n\n"
     );
     for (name, n) in names.iter().zip(now) {
         out.push_str(&format!("{name}: {n}\n"));

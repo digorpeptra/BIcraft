@@ -1,4 +1,4 @@
-//! The mobile layout view (docs/dev/desktop.md, "Mobile layout"), as Power BI Desktop's View ›
+//! The mobile layout view (docs/dev/interface.md, "Mobile layout"), as Power BI Desktop's View ›
 //! Mobile layout: the page's phone canvas, portrait, 324 points wide and 3600 high with a grid of
 //! 18 × 20 cells, as Power BI Desktop 2.159.1231.0 draws it (docs/gaps.md G72), and the
 //! **Page visuals** pane in the Data pane's place, listing the page's visuals with their
@@ -24,7 +24,7 @@
 //!
 //! The phone canvas is drawn as focus mode draws its page ([`crate::focus`]): a derived snapshot,
 //! the page 324 wide with only the visuals placed on it, at their phone positions and with their
-//! phone format (`visuals[].mobile`, docs/dev/view-snapshot.md), which the renderer draws as any page
+//! phone format (`visuals[].mobile`, docs/dev/interface.md, "Mobile layout data"), which the renderer draws as any page
 //! and the canvas's helpers read while it is drawn.
 //!
 //! **Narrow windows** (in the reading views, and with View › Phone layout when narrow, a preference,
@@ -100,9 +100,26 @@ pub struct MobileUi {
     pub(crate) drawn: Option<u64>,
     /// The visual just placed on the phone canvas and selected, until a snapshot holds it there.
     placing: Option<String>,
+    /// What Ctrl+X took off the phone canvas, until something else is copied: pasting it puts it back.
+    pub(crate) cut: Option<Cut>,
+}
+
+/// Visuals cut from the phone canvas of a page, and where each was.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Cut {
+    page: String,
+    /// The rows of the `visual.mobile` that puts them back.
+    rows: Vec<Value>,
 }
 
 impl MobileUi {
+    /// What was built of snapshot `old` is that of `new`, whose page is the same ([`crate::same_page`]).
+    pub(crate) fn renumber(&mut self, old: u64, new: u64) {
+        if let Some((key, built)) = self.built.as_mut().filter(|(k, _)| k.0 == old) {
+            (key.0, built.seq) = (new, new);
+        }
+    }
+
     /// Lets go of the snapshot last built (a document closed).
     pub(crate) fn forget(&mut self) {
         self.built = None;
@@ -137,8 +154,7 @@ pub fn drawn(app: &App) -> bool {
 }
 
 /// The snapshot of the phone canvas last drawn.
-#[cfg(test)]
-pub(crate) fn built(app: &App) -> Option<&Value> {
+pub(crate) fn drawn_of(app: &App) -> Option<&Value> {
     app.mobile.built.as_ref().map(|(_, l)| l.snap.as_ref())
 }
 
@@ -166,9 +182,15 @@ pub(crate) fn names(app: &App) -> Option<Vec<&str>> {
     let mut all: Vec<&Value> = all.iter().take(MAX_VISUALS).collect();
     let at = |v: &Value| (num(v, "y").unwrap_or(0.0), num(v, "x").unwrap_or(0.0));
     if app.mobile.drawn != Some(VIEW_AGAIN) {
+        let tab = |v: &Value| v.get("tab_order").and_then(Value::as_i64).filter(|t| *t >= 0);
         all.sort_by(|a, b| {
+            let (ta, tb) = (tab(a), tab(b));
             let (a, b) = (at(a), at(b));
-            a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
+            tb.is_some()
+                .cmp(&ta.is_some())
+                .then(ta.cmp(&tb))
+                .then(a.0.total_cmp(&b.0))
+                .then(a.1.total_cmp(&b.1))
         });
     }
     Some(all.into_iter().filter_map(|v| v.get("name")?.as_str()).collect())
@@ -349,12 +371,68 @@ pub fn run_page(app: &mut App, id: &'static str) {
     );
 }
 
-/// The status text of Ctrl+X on the phone canvas.
-pub fn no_cut_text(l: Lang) -> &'static str {
-    l.t(
-        "Cut is not available on the phone canvas: copy, then remove from the mobile layout",
-        "Couper n'est pas disponible sur le canevas du téléphone : copiez, puis retirez de la disposition mobile",
-    )
+/// Ctrl+X on the phone canvas: the selection is copied and taken off the phone; the page keeps it.
+pub fn cut(app: &mut App) {
+    let sel = canvas::selection(app);
+    let Some(page) = app.cmd.visual.as_ref().map(|v| v.page.clone()) else {
+        // (says to select one)
+        canvas::copy(app);
+        return;
+    };
+    let rows: Vec<Value> = sel
+        .iter()
+        .filter_map(|name| {
+            let m = snap_entry(app, &page, name)?.get("mobile")?.clone();
+            let mut row = Map::new();
+            row.insert("visual".into(), json!(name));
+            for k in ["x", "y", "width", "height"] {
+                row.insert(k.into(), m.get(k)?.clone());
+            }
+            Some(Value::Object(row))
+        })
+        .collect();
+    if let Err(why) = ribbon::state(app, "visual.mobile") {
+        app.status = why;
+        return;
+    }
+    canvas::copy(app);
+    remove_selection(app);
+    app.mobile.cut = Some(Cut { page, rows });
+}
+
+/// Pastes `clip` where it was cut from: the visuals the page still has go back on its phone canvas,
+/// without a copy of them. False when `clip` is not what was cut there last.
+pub(crate) fn put_back(app: &mut App, page: &str, clip: &Value) -> bool {
+    let Some(cut) = app.mobile.cut.clone().filter(|c| c.page == page) else {
+        return false;
+    };
+    let names: Vec<String> = cut
+        .rows
+        .iter()
+        .filter_map(|r| r.get("visual")?.as_str().map(str::to_string))
+        .collect();
+    let copied = clip.get("visuals").and_then(Value::as_array);
+    let same = clip.pointer("/page/name").and_then(Value::as_str) == Some(page)
+        && copied.is_some_and(|l| {
+            l.len() == names.len()
+                && l.iter().all(|v| {
+                    names
+                        .iter()
+                        .any(|n| v.get("name").and_then(Value::as_str) == Some(n))
+                })
+        });
+    // still on the page, and off its phone canvas
+    let off = names
+        .iter()
+        .all(|n| snap_entry(app, page, n).is_some_and(|v| v.get("mobile").is_none_or(Value::is_null)));
+    if !same || !off || names.is_empty() {
+        return false;
+    }
+    app.mobile.cut = None;
+    app.mobile.placing = names.first().cloned();
+    canvas::select(app, page, &names);
+    send(app, json!({"page": page, "visuals": cut.rows}));
+    true
 }
 
 /// The status text of Ctrl+G on the phone canvas.
@@ -457,6 +535,11 @@ fn menu(app: &mut App, ui: &mut Ui) {
     );
     for (id, label, need) in [
         (
+            "visual.mobile",
+            l.t("Cut", "Couper"),
+            (!has).then_some(select_first),
+        ),
+        (
             "visual.copy",
             l.t("Copy", "Copier"),
             (!has).then_some(select_first),
@@ -478,6 +561,7 @@ fn menu(app: &mut App, ui: &mut Ui) {
         };
         if crate::menus::item(ui, label, &st, l) {
             match id {
+                "visual.mobile" => cut(app),
                 "visual.copy" => canvas::copy(app),
                 "visual.paste" => canvas::paste_command(app),
                 _ => canvas::duplicate(app),
@@ -1009,6 +1093,15 @@ pub fn format_edit(id: &str, params: &Value) -> Option<Value> {
             out.insert("series".into(), json!([item]));
         }
         "visual.series" => out.extend(o.clone()),
+        // the fx dialog's rule, one of the list
+        "visual.conditional" if o.contains_key("conditional") => out.extend(o.clone()),
+        "visual.conditional" => {
+            let mut item = o.clone();
+            for k in ["page", "visual"] {
+                item.shift_remove(k);
+            }
+            out.insert("conditional".into(), json!([item]));
+        }
         "visual.set_title" => {
             out.insert("title".into(), o.get("title").cloned().unwrap_or(Value::Null));
         }

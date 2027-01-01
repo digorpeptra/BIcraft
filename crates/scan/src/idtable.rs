@@ -10,7 +10,9 @@
 //!
 //! Role: index column (fast-path)
 
+use crate::pool::Once as _;
 use bicraft_env::seams::Seam;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Ids a table always has an entry for each of, held or not.
@@ -173,16 +175,31 @@ fn written_by_all(ids: &[u32], len: usize, code: &(impl Fn(usize, u32) -> u32 + 
 }
 
 /// The code of each data id (see the module documentation).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct IdTable {
-    /// The code of each place.
-    codes: Box<[u32]>,
+    /// The code of each place: made when somebody asks for all of them, for a table of [`IdTable::following`]. Four bytes a
+    /// value of a column of a hundred million are not held for the questions that look for some.
+    codes: OnceLock<Box<[u32]>>,
+    /// The places.
+    len: usize,
     /// `None`: an id is its own place.
     held: Option<Box<Far>>,
     /// `k` when the code of every id is what it is above `k` (0 up to it): a dictionary whose values are
     /// all used. No entry has to be read then.
     above: Option<u32>,
 }
+
+impl PartialEq for IdTable {
+    fn eq(&self, other: &IdTable) -> bool {
+        let told = |t: &IdTable| (t.len, t.above);
+        // (two that say the same of every id have the same entries)
+        told(self) == told(other)
+            && self.held == other.held
+            && (self.above.is_some() || self.codes() == other.codes())
+    }
+}
+
+impl Eq for IdTable {}
 
 impl From<Vec<u32>> for IdTable {
     /// The code of each id, one entry for each.
@@ -194,27 +211,35 @@ impl From<Vec<u32>> for IdTable {
                 .ok()
                 .and_then(|z| z.checked_sub(1))
                 .filter(|_| follow && zeros < codes.len() && codes.len() > NEAR_CODES.get()),
-            codes: codes.into_boxed_slice(),
+            len: codes.len(),
+            codes: OnceLock::from(codes.into_boxed_slice()),
             held: None,
         }
     }
 }
 
 impl IdTable {
-    /// The table of the ids below `len`, the code of each what it is above `below`, 0 up to it: written by every
-    /// thread, where [`IdTable::from`] writes and reads one entry after the other.
+    /// The table of the ids below `len`, the code of each what it is above `below`, 0 up to it: nothing is written for it
+    /// until somebody asks for [`IdTable::codes`].
     pub fn following(below: u32, len: usize) -> IdTable {
-        let codes = crate::pool::filled(len, |from, out: &mut [u32]| {
+        if len <= NEAR_CODES.get() || len <= (below as usize).saturating_add(1) {
+            return Self::entries_above(below, len).into();
+        }
+        IdTable {
+            above: Some(below),
+            len,
+            codes: OnceLock::new(),
+            held: None,
+        }
+    }
+
+    /// The entries of such a table, written by every thread.
+    fn entries_above(below: u32, len: usize) -> Vec<u32> {
+        crate::pool::filled(len, |from, out: &mut [u32]| {
             for (code, id) in out.iter_mut().zip(from..) {
                 *code = u32::try_from(id).unwrap_or(u32::MAX).saturating_sub(below);
             }
-        });
-        let told = len > NEAR_CODES.get() && len > (below as usize).saturating_add(1);
-        IdTable {
-            above: told.then_some(below),
-            codes: codes.into_boxed_slice(),
-            held: None,
-        }
+        })
     }
 
     /// Whether the table of `ids` distinct ids up to `max` numbers those held, not every one.
@@ -226,7 +251,8 @@ impl IdTable {
     /// [`IdTable::new`] of ids far apart, in ascending order, `codes` having 0, then that of each.
     pub(crate) fn of_ascending(ids: Vec<u32>, codes: Vec<u32>) -> IdTable {
         IdTable {
-            codes: codes.into_boxed_slice(),
+            len: codes.len(),
+            codes: OnceLock::from(codes.into_boxed_slice()),
             held: Some(Box::new(Far::of_ascending(ids))),
             above: None,
         }
@@ -267,9 +293,12 @@ impl IdTable {
         }
         let (far, from) = Far::new(ids, (len - 1) as u32);
         let of = |(id, k): (&u32, &u32)| code(*k as usize, *id);
-        let codes = std::iter::once(0).chain(far.ids.iter().zip(&from).map(of));
+        let codes: Box<[u32]> = std::iter::once(0)
+            .chain(far.ids.iter().zip(&from).map(of))
+            .collect();
         IdTable {
-            codes: codes.collect(),
+            len: codes.len(),
+            codes: OnceLock::from(codes),
             held: Some(Box::new(far)),
             above: None,
         }
@@ -277,7 +306,30 @@ impl IdTable {
 
     /// The code of each place.
     pub fn codes(&self) -> &[u32] {
-        &self.codes
+        self.codes.once(|| match self.above {
+            Some(below) => Self::entries_above(below, self.len).into_boxed_slice(),
+            None => Box::default(),
+        })
+    }
+
+    /// How many places there are.
+    pub fn places_len(&self) -> usize {
+        self.len
+    }
+
+    /// `k` when the code of every id is what it is above `k`, 0 up to it.
+    pub(crate) fn above(&self) -> Option<u32> {
+        self.above
+    }
+
+    /// The code of a place.
+    #[inline]
+    pub(crate) fn at(&self, place: u32) -> u32 {
+        match self.above {
+            Some(k) if (place as usize) < self.len => place.saturating_sub(k),
+            Some(_) => 0,
+            None => self.codes().get(place as usize).copied().unwrap_or(0),
+        }
     }
 
     /// Whether the places are not the ids themselves.
@@ -303,25 +355,20 @@ impl IdTable {
         }
     }
 
-    /// Each id's code, in place of it.
-    pub(crate) fn to_codes(&self, ids: &mut [u32]) {
-        self.places(ids);
-        self.codes_at(ids);
-    }
-
     /// Each place's code, in place of it.
     pub(crate) fn codes_at(&self, places: &mut [u32]) {
         // (each id is its own place then)
         if let Some(k) = self.above {
             // (an id past the table is no value's)
-            let last = u32::try_from(self.codes.len()).unwrap_or(u32::MAX);
+            let last = u32::try_from(self.len).unwrap_or(u32::MAX);
             for p in places {
                 *p = if *p < last { p.saturating_sub(k) } else { 0 };
             }
             return;
         }
+        let codes = self.codes();
         for p in places {
-            *p = self.codes.get(*p as usize).copied().unwrap_or(0);
+            *p = codes.get(*p as usize).copied().unwrap_or(0);
         }
     }
 
@@ -337,27 +384,27 @@ impl IdTable {
     /// The code of `id` (0 for one the column does not hold).
     #[inline]
     pub fn code(&self, id: u32) -> u32 {
-        self.codes.get(self.place(id) as usize).copied().unwrap_or(0)
+        self.at(self.place(id))
     }
 
     /// The ids that have an entry and their codes, ascending.
     pub fn iter(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
         let near = match self.held {
-            Some(_) => &[][..],
-            None => &self.codes[..],
+            Some(_) => 0,
+            None => self.len,
         };
         let far = self.held.iter().flat_map(|far| far.ids.iter().copied());
-        let far = far.zip(self.codes.iter().skip(1).copied());
-        (0u32..).zip(near.iter().copied()).chain(far)
+        let far = far.zip((1u32..).map(|place| self.at(place)));
+        (0u32..).take(near).map(|id| (id, self.at(id))).chain(far)
     }
 
-    /// Bytes held.
+    /// Bytes held, those of the entries not made yet among them: what holds a column asks once.
     pub fn bytes(&self) -> usize {
         let held = self
             .held
             .as_ref()
             .map_or(0, |far| far.ids.len().saturating_add(far.starts.len()));
-        self.codes.len().saturating_add(held).saturating_mul(4)
+        self.len.saturating_add(held).saturating_mul(4)
     }
 }
 

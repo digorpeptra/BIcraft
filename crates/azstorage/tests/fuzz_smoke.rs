@@ -2,7 +2,7 @@
 //! containers and blobs, the Data Lake service's JSON path listings, the Table service's JSON
 //! listings of tables and entities, error bodies) must give
 //! `Err` or items, never a panic, a hang or an unbounded allocation. Mirrors the
-//! `azstorage_answers` cargo-fuzz target (docs/dev/fuzzing.md).
+//! `azstorage_answers` cargo-fuzz target (docs/dev/checks.md, "The smoke tests").
 
 /// The readers over one input (shared logic with the fuzz target), at most 10 000 items.
 fn exercise(data: &[u8]) {

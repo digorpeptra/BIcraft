@@ -90,6 +90,13 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
             }
         }
     }
+    // the names of Microsoft's rules, which the engine reads from their file
+    let rules = std::fs::read_to_string(root.join(RULES)).map_err(|e| format!("{RULES}: {e}"))?;
+    let rules: Vec<serde_json::Value> = serde_json::from_str(&rules).map_err(|e| format!("{RULES}: {e}"))?;
+    for name in rules.iter().filter_map(|r| r.get("Name")?.as_str()) {
+        engine.push(HOLE);
+        engine.push_str(name);
+    }
     for f in SHOWN_AS_WRITTEN.iter().filter(|f| !written.contains(**f)) {
         problems.push(format!(
             "xtask/src/messages.rs: `{f}` shows no value as written any more: remove it from the list"
@@ -119,6 +126,9 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
     Err(format!("{} message(s) to correct", problems.len()))
 }
 
+/// Microsoft's best-practice rules, as they are embedded.
+const RULES: &str = "crates/bpa/rules/BPARules.json";
+
 /// The engine's messages the window translates.
 const PHRASES: &str = "crates/ui/src/engine_phrases.rs";
 
@@ -139,6 +149,17 @@ const GLUED: &[&str] = &[
     "measure name must not be empty",
     "page name must not be empty",
     "role name must not be empty",
+    "annotation name must not be empty",
+    "bookmark name must not be empty",
+    "bookmark group name must not be empty",
+    "calculation item name must not be empty",
+    "hierarchy name must not be empty",
+    "level name must not be empty",
+    "perspective name must not be empty",
+    "query name must not be empty",
+    "query group name must not be empty",
+    "shared expression name must not be empty",
+    "model name must not be empty",
     "unknown table or variable",
     "takes at least",
     "is a reserved word in DAX and cannot qualify a column without quotes (quote the table name",
