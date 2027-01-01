@@ -19,7 +19,7 @@ use super::table::{
 use super::waterfall::DECREASE;
 use super::{
     GRID_STYLES, Out, PAD, cell_num, circle, est, fit, grid_line, line, link_ink, look_of, opt_bool,
-    opt_color, opt_enum, opt_num, options_of, rect, styled_line, text_in,
+    opt_color, opt_enum, opt_num, opt_text, options_of, rect, styled_line, text_in,
 };
 use crate::inks::Ink;
 use crate::look::{mix, text_w};
@@ -103,6 +103,22 @@ struct Row<'a> {
     cells: &'a [Value],
     /// The cells' own format strings, where they are not their column's.
     formats: &'a [Value],
+}
+
+/// The widths of `text`, by the value they are of: `Sales = 120; Margin = 80`.
+fn widths_of(text: &str) -> HashMap<String, f64> {
+    let mut out = HashMap::new();
+    for part in text.split(';') {
+        let Some((name, digits)) = part.rsplit_once('=') else {
+            continue;
+        };
+        let (key, digits) = (name.trim().to_lowercase(), digits.trim());
+        let whole = (1..=4).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit());
+        if let (false, true, Ok(w)) = (key.is_empty(), whole, digits.parse::<f64>()) {
+            out.entry(key).or_insert(w.min(2000.0));
+        }
+    }
+    out
 }
 
 fn col_of(c: &Value) -> Col {
@@ -201,13 +217,10 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let named = names.len() > 1 || levels == 0;
     let heads = levels + usize::from(named);
     let y0 = top + heads as f64 * head_h;
-    let foot_row = n
-        .checked_sub(1)
-        .and_then(|i| body.get(i))
-        .map(|r| row_of(input, r))
-        .filter(|r| r.total);
-    let pinned = foot_row.is_some();
-    let m = n - usize::from(pinned);
+    // the grand total: the last row, or the last ones with the values on rows
+    let total = |r: &&Value| r.get("total") == Some(&Value::Bool(true));
+    let mut feet = body.iter().take(n).rev().take_while(total).count();
+    let mut m = n - feet;
     let cell = |r: &Row<'_>, c: usize| match (r.cells.get(c), cols.get(c)) {
         (Some(v), Some(col)) if values && !v.is_null() => {
             let own = r.formats.get(c).and_then(Value::as_str);
@@ -258,7 +271,13 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         .iter()
         .take(few)
         .map(|r| row_of(input, r))
-        .chain(pinned.then(|| body.get(m).map(|r| row_of(input, r))).flatten())
+        .chain(
+            body.iter()
+                .take(n)
+                .skip(m)
+                .take(MAX_VALUES + 1)
+                .map(|r| row_of(input, r)),
+        )
         .collect();
     let buttons = measured.iter().any(|r| !r.state.is_empty());
     // where a row's name starts
@@ -288,10 +307,23 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             c.path.last().cloned().unwrap_or_default()
         }
     };
-    let mut wide: Vec<f64> = shown
+    // the width set for the columns of a value, else for them all (0: automatic)
+    let each = widths_of(&opt_text(o, "columnWidths", 2000));
+    let fixed: Vec<f64> = shown
         .iter()
         .map(|s| {
-            if own > 0.0 {
+            let name = cols.get(s.at).map_or("", |c| name_of(c.v));
+            each.get(&name.trim().to_lowercase())
+                .copied()
+                .filter(|w| *w > 0.0)
+                .unwrap_or(own)
+        })
+        .collect();
+    let mut wide: Vec<f64> = shown
+        .iter()
+        .zip(&fixed)
+        .map(|(s, own)| {
+            if *own > 0.0 {
                 return own.max(8.0);
             }
             if !s.line.is_empty() {
@@ -311,12 +343,20 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     // the bars each take room the other then lacks
     let (mut down, mut across, mut vis, mut room) = (false, false, 0usize, 0.0);
     for _ in 0..3 {
-        let foot = if pinned { row_h } else { 0.0 };
+        let foot = feet as f64 * row_h;
         let bar = if across { BAR } else { 0.0 };
         vis = ((y1 - y0 - foot - bar) / row_h).floor().max(0.0) as usize;
         down = m > vis;
         room = inner - hw - if down { BAR } else { 0.0 };
         across = sum > room + 0.01;
+        // where the total alone has room, it gives way to the rows and comes last among them
+        let one = y1 - y0 - if across { BAR } else { 0.0 } >= row_h;
+        if vis == 0 && m > 0 && feet > 0 && one && !k.earlier {
+            (feet, m, vis) = (0, n, 1);
+            down = m > vis;
+            room = inner - hw - if down { BAR } else { 0.0 };
+            across = sum > room + 0.01;
+        }
     }
     // (only when nothing scrolls: higher rows never hide one)
     if fills && !down && !across && !o.get("rowPadding").is_some_and(Value::is_number) {
@@ -324,16 +364,19 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         row_h = row_h.max(each.min(row_h + ROOMIER));
     }
     // the width left is shared: the row names' column grows to two fifths at most, unless it is set
-    if fills && own <= 0.0 && sum > 0.0 && sum < room {
+    let kept = wide.iter().zip(&fixed).filter(|(_, f)| **f > 0.0);
+    let kept: f64 = kept.map(|(w, _)| w).sum();
+    if fills && sum > kept && sum < room {
         let set = opt_num(o, "rowHeadWidth", 0.0, 2000.0, 0.0) > 0.0;
         if !set && hw > 0.0 {
             let grown = (hw * (hw + room) / (hw + sum)).min(inner * 0.4).max(hw).floor();
             room -= grown - hw;
             hw = grown;
         }
-        for cw in &mut wide {
+        let free = sum - kept;
+        for (cw, _) in wide.iter_mut().zip(&fixed).filter(|(_, f)| **f <= 0.0) {
             // (rounded down: together they never pass the room)
-            *cw = (*cw * room / sum * 100.0).floor() / 100.0;
+            *cw = (*cw * (room - kept) / free * 100.0).floor() / 100.0;
         }
         sum = wide.iter().sum();
     }
@@ -623,10 +666,11 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         grid_line(&mut out.prims, o, &k, x0, y + row_h, right, y + row_h);
     }
     let foot = y0 + vis.min(m) as f64 * row_h;
-    if let Some(r) = &foot_row
-        && foot + row_h <= y1 + 0.01
-    {
-        draw(&mut out, r, m, foot);
+    let under = (((y1 + 0.01 - foot) / row_h).floor().max(0.0) as usize).min(feet);
+    for (i, r) in body.iter().skip(m).take(under).enumerate() {
+        draw(&mut out, &row_of(input, r), m + i, foot + i as f64 * row_h);
+    }
+    if under > 0 {
         // the total stands under a stroke
         let (ink, width) = if k.staged() {
             (opt_color(o, "axisColor", &k.label), 3.0)
@@ -639,12 +683,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     }
     if opt_bool(o, "verticalShow", false) {
         // between the row names and the values, and between two columns
-        let end = foot
-            + if pinned && foot + row_h <= y1 + 0.01 {
-                row_h
-            } else {
-                0.0
-            };
+        let end = foot + under as f64 * row_h;
         let c = opt_color(o, "gridColor", &k.grid);
         let width = opt_num(o, "gridWidth", 0.5, 10.0, 1.0);
         let style = opt_enum(o, "gridStyle", GRID_STYLES, "solid");

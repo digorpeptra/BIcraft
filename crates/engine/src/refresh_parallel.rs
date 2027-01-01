@@ -38,11 +38,7 @@ pub(crate) fn setting(m: &SemanticModel) -> Option<usize> {
 
 /// How many tables a refresh of `m` loads at once.
 pub(crate) fn width(m: &SemanticModel) -> usize {
-    setting(m).unwrap_or_else(|| {
-        std::thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .min(DEFAULT_MAX)
-    })
+    setting(m).unwrap_or_else(|| bicraft_env::threads::processors().min(DEFAULT_MAX))
 }
 
 /// What ends a refresh's loads before the last table. A refresh writes nothing unless every table

@@ -186,12 +186,10 @@ fn the_lines_of_a_long_axis_read_every_point_not_those_drawn() {
             &[("Category", axis), ("Y", "[Total]")],
             every_line(),
         );
-        let codes = window(&mut s, &v);
-        crate::preview::set_reduce_by_codes(false);
-        let rows = window(&mut s, &v);
-        crate::preview::set_reduce_by_codes(true);
+        let shown = window(&mut s, &v);
+        let judged = crate::preview::asked_of(false, || window(&mut s, &v));
         // the points drawn are each stretch's lowest and highest: their average is far off
-        let drawn: Vec<f64> = codes["rows"]
+        let drawn: Vec<f64> = shown["rows"]
             .as_array()
             .unwrap()
             .iter()
@@ -200,8 +198,8 @@ fn the_lines_of_a_long_axis_read_every_point_not_those_drawn() {
         assert!(drawn.len() <= 3_500, "{axis}: {}", drawn.len());
         let off = drawn.iter().sum::<f64>() / drawn.len() as f64;
         assert!(off > 2.0 * statistics(&ys)[0], "{axis}: {off}");
-        check(&codes["lines"][0], "axis", &ys, axis);
-        assert_eq!(codes, rows, "{axis}: the same from the codes as from the rows");
+        check(&shown["lines"][0], "axis", &ys, axis);
+        assert_eq!(shown, judged, "{axis}: as from the judge's rows");
         // and the drawing writes that average
         let label = format!("{:.0}", statistics(&ys)[0]);
         let ts = texts(&mut s);

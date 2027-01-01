@@ -1,6 +1,6 @@
 //! The shape visual's body (Insert â€º Shapes): the tile shapes of Microsoft's public report theme
 //! schema (`visual-shape`, `shape.tileShape`) with their fill, outline and rotation, from the
-//! snapshot's `shape` object (`docs/dev/view-snapshot.md`, "Visual details"). The geometry and the
+//! snapshot's `shape` object (`docs/dev/interface.md`, "Visual details"). The geometry and the
 //! defaults of the adjustments (slants, snips, roundings, arrowheads) are BIcraft's own reading
 //! of the property names, not measured against Desktop (`docs/gaps.md` G54).
 
@@ -255,8 +255,7 @@ pub fn shape_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
     let show_fill = get(sh, "show_fill").as_bool().unwrap_or(true);
     let is_line = tile == "line";
     // the outline: the fill darkened, by a quarter under a Fluent 2 base theme (Power BI Desktop
-    // 2.161.732.0 drew #0D6ABF round #118DFF, docs/dev/render.md "Desktop capture of the render test
-    // report")
+    // 2.161.732.0 drew #0D6ABF round #118DFF, docs/dev/render.md "Text boxes, shapes, buttons and navigators")
     let line_default = if is_line {
         base
     } else if ctx.fluent2 && !ctx.classic {
@@ -326,13 +325,36 @@ pub fn shape_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
     if show_line && line_a > 0.0 {
         cv.stroke(&path, line, line_a, weight, None);
     }
-    shape_text(cv, get(sh, "text"), b, ctx);
+    let text_angle = num(sh, "text_angle").unwrap_or(0.0);
+    shape_text(cv, get(sh, "text"), b, text_angle, ctx);
 }
 
-/// The text of a shape (Format > Style > Text): its lines in the box, upright, aligned as it says
+/// A text box turned by `angle` degrees about the middle of a box: the size the text is laid out in (the
+/// box's, its sides exchanged when the text runs nearer the vertical), and where a point of it goes.
+pub(crate) fn turned(b: Bx, angle: f32) -> (Bx, impl Fn(f32, f32) -> (f32, f32)) {
+    let (sin, cos) = angle.to_radians().sin_cos();
+    let laid = if sin.abs() > cos.abs() {
+        Bx { w: b.h, h: b.w }
+    } else {
+        Bx { w: b.w, h: b.h }
+    };
+    let (half, mid) = ((laid.w / 2.0, laid.h / 2.0), (b.w / 2.0, b.h / 2.0));
+    (laid, move |x, y| {
+        let (x, y) = (x - half.0, y - half.1);
+        (mid.0 + x * cos - y * sin, mid.1 + x * sin + y * cos)
+    })
+}
+
+/// The margins `[left, top, right, bottom]` of a text or an icon (`format` in px), `pad` for a side without.
+pub(crate) fn margins(m: &Value, pad: f32) -> [f32; 4] {
+    let side = |i: usize| m.get(i).and_then(Value::as_f64).map_or(pad, |x| x as f32);
+    [side(0), side(1), side(2), side(3)]
+}
+
+/// The text of a shape (Format > Style > Text): its lines in the box, turned by `angle`, aligned as it says
 /// (centred by default, as BIcraft chose: no Desktop default was observed), in its font colour
 /// (the theme's text colour by default), size (10 pt by default), bold and italic.
-fn shape_text(cv: &mut Canvas, t: &Value, b: Bx, ctx: &Ctx<'_>) {
+fn shape_text(cv: &mut Canvas, t: &Value, b: Bx, angle: f32, ctx: &Ctx<'_>) {
     use crate::canvas::{Anchor, Base, Text};
     let text = sk(t, "text");
     if text.is_empty() || get(t, "show_text") == &Value::Bool(false) {
@@ -350,23 +372,28 @@ fn shape_text(cv: &mut Canvas, t: &Value, b: Bx, ctx: &Ctx<'_>) {
     let lines: Vec<&str> = text.lines().take(50).collect();
     let lh = px * 1.3;
     let total = lh * lines.len() as f32;
-    let pad = 6.0_f32.min(b.w / 4.0);
+    let (b, at) = turned(b, angle);
+    let [left, above, right, under] = margins(get(t, "margins"), 6.0_f32.min(b.w / 4.0));
     let top = match sk(t, "valign") {
-        "top" => pad,
-        "bottom" => b.h - pad - total,
-        _ => (b.h - total) / 2.0,
+        "top" => above,
+        "bottom" => b.h - under - total,
+        _ => (b.h + above - under - total) / 2.0,
     };
     let (x, anchor) = match sk(t, "align") {
-        "left" => (pad, Anchor::Start),
-        "right" => (b.w - pad, Anchor::End),
-        _ => (b.w / 2.0, Anchor::Middle),
+        "left" => (left, Anchor::Start),
+        "right" => (b.w - right, Anchor::End),
+        _ => ((b.w + left - right) / 2.0, Anchor::Middle),
     };
     for (i, l) in lines.iter().enumerate() {
-        let s = ctx.fonts.fit(&f, l, (b.w - 2.0 * pad).max(0.0));
+        let s = ctx.fonts.fit(&f, l, (b.w - left - right).max(0.0));
         let y = top + lh * (i as f32 + 0.5);
+        let (x, y) = at(x, y);
         cv.text(
             ctx.fonts,
-            &Text::new(&s, f.clone(), color).anchor(anchor).base(Base::Central),
+            &Text::new(&s, f.clone(), color)
+                .anchor(anchor)
+                .base(Base::Central)
+                .rotate(angle),
             x,
             y,
         );

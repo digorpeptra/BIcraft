@@ -1,4 +1,4 @@
-//! Report images: PNG, JPEG, GIF (first frame), WebP and SVG, decoded in pure Rust with size caps.
+//! Report images: PNG, JPEG (turned as its camera was held), GIF (first frame), WebP, BMP and SVG, decoded in pure Rust with size caps.
 //! A decoding failure (or a panic inside a decoder) just leaves the image out.
 
 use std::io::Cursor;
@@ -216,13 +216,20 @@ fn decode_inner(b: &[u8]) -> Option<Image> {
         return Pixmap::decode_png(b).ok().map(Image::Raster);
     }
     if b.starts_with(&[0xff, 0xd8, 0xff]) {
-        return jpeg(b).map(Image::Raster);
+        let held = crate::photo::orientation(b);
+        return jpeg(b)
+            .and_then(|p| crate::photo::upright(p, held))
+            .map(Image::Raster);
     }
     if b.starts_with(b"GIF8") {
         return gif_first(b).map(Image::Raster);
     }
     if b.len() > 12 && b.get(0..4) == Some(b"RIFF") && b.get(8..12) == Some(b"WEBP") {
         return webp(b).map(Image::Raster);
+    }
+    if let Some((w, h)) = crate::bmp::size(b) {
+        check(w, h)?;
+        return crate::bmp::decode(b).map(Image::Raster);
     }
     let head = String::from_utf8_lossy(b.get(..b.len().min(4096))?).to_lowercase();
     if head.contains("<svg") {

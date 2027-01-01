@@ -1,4 +1,4 @@
-//! The first rows of a grouping of many groups (`preview_eval_topn_narrow.rs`) are those of the grouping
+//! The first rows of a grouping of many groups are those of the grouping
 //! made whole.
 
 use bicraft_locale::collation::TextOrder;
@@ -7,25 +7,17 @@ use super::V;
 use super::places::ordered;
 use super::same_tests::{agree, all_answers, random, session, size};
 use super::storage_fuzz::Rng;
-use super::subtotals::LEVEL_TOPS;
 use super::tables::sort_cmp;
-use super::topn::narrow::{NARROWED, SOME_ROWS};
 
 /// `TOPN` by grouping columns and values, over groupings of several tables with and without subtotals and
 /// filters, is the general evaluator's: the rows it keeps and those that tie with the last.
 #[test]
 fn the_first_rows_of_many_groups_are_those_of_all_of_them() {
-    let _evaluator = crate::preview::by_evaluator();
     let var = |name: &str, or: u64| {
         let own = bicraft_env::var(name).ok().and_then(|v| v.parse().ok());
         own.unwrap_or(or)
     };
     let (cases, seed) = (var("BICRAFT_FUZZ_CASES", 160), var("BICRAFT_FUZZ_SEED", 0x70FA));
-    let counts = || {
-        let of = |c: &'static std::thread::LocalKey<std::cell::Cell<usize>>| c.with(std::cell::Cell::get);
-        (of(&NARROWED), of(&LEVEL_TOPS), of(&SOME_ROWS))
-    };
-    let before = counts();
     let mut failures = Vec::new();
     for m in 0..cases.div_ceil(8) {
         let mut r = Rng(seed.wrapping_add(m));
@@ -48,10 +40,6 @@ fn the_first_rows_of_many_groups_are_those_of_all_of_them() {
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
-    let after = counts();
-    assert!(after.0 > before.0, "no grouping read the first values alone");
-    assert!(after.1 > before.1, "no grouping was read level by level");
-    assert!(after.2 > before.2, "no grouping of other values was made in part");
 }
 
 fn first_rows(r: &mut Rng) -> String {

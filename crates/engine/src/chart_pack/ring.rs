@@ -20,7 +20,7 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftRing3A7C5E9B1D8F2A6C4E0B7D",
     name: "bicraftRing",
     display_name: "BIcraft Ring",
-    version: "2.4.1.0",
+    version: "2.6.0.0",
     description: "Shares of a total as a ring or a pie: hole, gaps and rounded ends, names beside, inside or in the legend, a figure in the middle, the smallest parts under Other (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {
@@ -34,6 +34,18 @@ pub(crate) const DEF: Def = Def {
             kind: "Measure",
             display: "Value",
             required: true,
+        },
+        Role {
+            name: "around",
+            kind: "Grouping",
+            display: "Around",
+            required: false,
+        },
+        Role {
+            name: "multiples",
+            kind: "Grouping",
+            display: "Small multiples",
+            required: false,
         },
         super::TOOLTIPS,
     ],
@@ -135,7 +147,7 @@ pub(crate) const DEF: Def = Def {
 fn categorical() -> Value {
     json!({
         "categories": {
-            "select": [{"bind": {"to": "category"}}],
+            "select": [{"bind": {"to": "multiples"}}, {"bind": {"to": "category"}}, {"bind": {"to": "around"}}],
             "dataReductionAlgorithm": {"top": {"count": bicraft_render::chart_pack::ring::MAX_ROWS}}
         },
         "values": {"select": [{"bind": {"to": "value"}}, {"bind": {"to": "tooltips"}}]}

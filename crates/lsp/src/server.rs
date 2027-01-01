@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use crate::actions;
 use crate::bim;
 use crate::features::{self, Doc, Functions, Lang, Named};
+use crate::function_params;
 use crate::functions;
 use crate::outline;
 use crate::position::{self, Pos, range};
@@ -309,6 +310,9 @@ impl Server {
                 let (uri, pos) = self.at(params)?;
                 Ok(self
                     .with_doc(&uri, |d, _, f, p, home| {
+                        if let Some(parameter) = function_params::parameter_at(d, pos) {
+                            return Some(parameter.declaration(&uri)?.location());
+                        }
                         if let Some(name) = features::query_function_at(d, pos) {
                             let at = |b: usize| position::position(d.text, b);
                             let found = functions::declared_in_query(d.text, &name).into_iter().next()?;
@@ -346,7 +350,9 @@ impl Server {
                 let open = self.open_dax(&uri);
                 Ok(self
                     .with_doc(&uri, |d, _, f, p, home| {
-                        let found = if let Some(name) = features::query_function_at(d, pos) {
+                        let found = if let Some(parameter) = function_params::parameter_at(d, pos) {
+                            parameter.references(&uri, declaration)
+                        } else if let Some(name) = features::query_function_at(d, pos) {
                             functions::query_references(&uri, d.text, &name, declaration)
                         } else {
                             let p = p?;
@@ -369,6 +375,9 @@ impl Server {
                     .to_string();
                 let open = self.open_dax(&uri);
                 let answer = self.with_doc(&uri, |d, _, f, p, home| {
+                    if let Some(parameter) = function_params::parameter_at(d, pos) {
+                        return parameter.rename(&uri, &new_name, p.and_then(|p| p.session.model.as_ref()));
+                    }
                     if let Some(name) = features::query_function_at(d, pos) {
                         return functions::rename_in_query(&uri, d.text, &name, &new_name);
                     }

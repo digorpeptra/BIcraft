@@ -1,7 +1,7 @@
 //! The engine's report tests that need only its public API: the report commands and checks,
 //! repairs, bound values, usage, themes, interactions, filters and the snapshot. An integration
 //! test links the library already built instead of compiling it again under `cfg(test)`
-//! (docs/dev/ci.md, "Where engine tests go"). Each file keeps the module path it had inside the
+//! (docs/dev/checks.md, "Where engine tests go"). Each file keeps the module path it had inside the
 //! crate, so the test names do not change.
 //! `#[path = "."]` on an inline module keeps its files next to `main.rs` (a path through the
 //! module's missing directory, `module/../file.rs`, does not resolve on Linux).
@@ -15,6 +15,7 @@ mod tempdir;
 mod viewer_page;
 
 mod analyze_point_tests;
+mod axis_units_tests;
 mod blank_member_tests;
 mod bound_values_tests;
 mod builtin_visuals_tests;
@@ -46,6 +47,8 @@ mod many_rows_tests;
 mod map_tests;
 mod matrix_tests;
 mod measure_filter_tests;
+mod motifs_tests;
+mod near_tests;
 mod no_made_up_tests;
 mod ols_tests;
 mod optimize_tests;
@@ -57,13 +60,15 @@ mod own_stress_tests;
 mod own_visual_interactions_tests;
 mod page_sql_tests;
 mod page_view_tests;
-mod pages_both_ways_tests;
 mod patterns_tests;
 mod redraw_tests;
 mod report_lint_tests;
 mod report_look_checks_tests;
 mod report_settings_tests;
 mod report_tests;
+mod scatter_groups_tests;
+mod scatter_many_tests;
+mod scatter_scales_tests;
 mod scatter_zones_tests;
 mod schemas_tests;
 mod shape_map_tests;

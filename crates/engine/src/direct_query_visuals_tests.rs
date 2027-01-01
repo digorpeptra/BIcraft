@@ -578,6 +578,18 @@ fn visuals() -> Vec<Shown> {
             none(),
         ),
         (
+            "table, last year by client",
+            "tableEx",
+            &[(V, "Customer[Name]"), (V, "[Last Year]")],
+            none(),
+        ),
+        (
+            "table, growth by client in a year",
+            "tableEx",
+            &[(V, "Customer[Name]"), (V, "[Turnover]"), (V, "[Growth]")],
+            year(),
+        ),
+        (
             "table, clients last year",
             "tableEx",
             &[
@@ -707,6 +719,18 @@ const SHOP_ROLES: &[Kind] = &[
         &[&[("Sales", "Sales[Channel] = \"Web\"")]],
         true,
     ),
+    // (more keys than a statement names)
+    (
+        "many-customers",
+        &[&[("Customer", "Customer[Segment] IN {\"S1\", \"S2\"}")]],
+        false,
+    ),
+    (
+        "function",
+        &[&[("Sales", "LEFT(Sales[Channel], 1) = \"W\"")]],
+        false,
+    ),
+    ("decimal", &[&[("Sales", "Sales[Price] > 19.5")]], false),
     ("lines-both-ways", &[&[("Sales", "Sales[StoreId] = 7")]], true),
     (
         "two-roles",

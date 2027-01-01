@@ -23,6 +23,7 @@ use bicraft_data::m::steps::{self, Steps};
 use bicraft_data::m::transform::{Aggregate, ColumnType, FilterOp, JoinKind, Literal, Transform};
 use bicraft_data::m::transform_more::More;
 use bicraft_data::{DateKind, Limits};
+use bicraft_model::NameCase;
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -30,6 +31,7 @@ use crate::edit::check_name;
 use crate::mquery::{check_edit, is_m, query_names};
 use crate::params::{allow, opt_bool, opt_str, str_param};
 use crate::query_groups::Organize;
+use crate::refresh_policy::table_query;
 
 /// Longest M text, in bytes.
 const MAX_EXPRESSION: usize = 1 << 20;
@@ -135,15 +137,13 @@ pub(crate) fn query_list(s: &Session, p: &Value) -> Result<Value, String> {
     let model = crate::commands::model(s)?;
     let mut out = Vec::new();
     for t in &model.tables {
-        let Some(part) = t.partitions.iter().find(|x| is_m(&x.source_type)) else {
-            continue;
-        };
-        let Some(m) = &part.expression else { continue };
+        let Some(m) = table_query(t) else { continue };
+        let part = t.partitions.iter().find(|x| is_m(&x.source_type));
         out.push(json!({
             "name": t.name,
             "source": "table",
             "expression": m,
-            "partition": part.name,
+            "partition": part.map(|x| &x.name),
             "partitions": t.partitions.len(),
             "description": t.description,
             "hidden": t.is_hidden,
@@ -293,7 +293,7 @@ pub(crate) fn transform(v: &Value) -> Result<Transform, String> {
         "expand" => &["kind", "column", "columns", "prefix", "record"],
         "append" => &["kind", "others"],
         "add_column" => &["kind", "name", "formula", "type"],
-        "split_column" => &["kind", "column", "delimiter", "parts"],
+        "split_column" => &["kind", "column", "delimiter", "at", "parts", "rows"],
         "unpivot" => &["kind", "columns", "other"],
         "pivot" => &["kind", "column", "values", "aggregate"],
         other => {
@@ -377,12 +377,17 @@ pub(crate) fn transform(v: &Value) -> Result<Transform, String> {
                     ty,
                 ));
             }
-            let culture = opt_str(v, "culture")?.map(str::to_string);
-            if let Some(c) = &culture
-                && bicraft_locale::Locale::find(c).is_none()
-            {
-                return Err(format!("`{c}` is not a culture name like en-US"));
-            }
+            let culture = match opt_str(v, "culture")? {
+                None => None,
+                Some(c) => {
+                    let known = bicraft_locale::Locale::all()
+                        .iter()
+                        .find(|l| l.name.eq_ignore_ascii_case(c));
+                    let known =
+                        known.ok_or_else(|| format!("unknown culture `{c}` (expected one such as fr-FR)"))?;
+                    Some(known.name.to_string())
+                }
+            };
             Transform::ChangeType(r, culture)
         }
         "promote_headers" => Transform::PromoteHeaders,
@@ -477,19 +482,8 @@ pub(crate) fn transform(v: &Value) -> Result<Transform, String> {
         "split_column" => Transform::SplitColumn {
             column: str_param(v, "column")?.to_string(),
             delimiter: str_param(v, "delimiter")?.to_string(),
-            parts: match v.get("parts") {
-                None | Some(Value::Null) => 2,
-                Some(x) => x
-                    .as_u64()
-                    .and_then(|n| usize::try_from(n).ok())
-                    .filter(|n| (1..=bicraft_data::m::transform::MAX_PARTS).contains(n))
-                    .ok_or_else(|| {
-                        format!(
-                            "`parts` must be a whole number from 1 to {}",
-                            bicraft_data::m::transform::MAX_PARTS
-                        )
-                    })?,
-            },
+            at: crate::query_transforms::split_at(v)?,
+            to: crate::query_transforms::split_to(v)?,
         },
         "unpivot" => Transform::Unpivot {
             columns: list(v, "columns")?,
@@ -586,6 +580,12 @@ pub(crate) fn with_step(
     let name = steps::steps(text, &limits())?.free_name(&step_names::step_name(&t, lang));
     let out = steps::insert_step(text, Some(after), &name, &t.m(after)?, &limits())?;
     Ok((out, name))
+}
+
+/// The name of the last step of the query `text`.
+pub(crate) fn last_step(text: &str) -> Result<String, String> {
+    let st = steps::steps(text, &limits())?;
+    Ok(st.last().ok_or("the query has no steps")?.name.clone())
 }
 
 /// `query.apply_step`: one transform added after a step.
@@ -778,7 +778,7 @@ pub(crate) fn taken_names(s: &Session, p: &Value) -> Result<Vec<String>, String>
         model
             .tables
             .iter()
-            .filter(|t| !t.partitions.iter().any(|x| is_m(&x.source_type)))
+            .filter(|t| table_query(t).is_none())
             .map(|t| t.name.clone()),
     );
     Ok(out)
@@ -806,8 +806,15 @@ fn free_query_name(taken: &[String], of: Option<&str>) -> Result<String, String>
 /// `query.new`: a new query's name and M for the editor's draft (Blank query, Duplicate,
 /// Reference, Add as new query). Nothing in the model changes; `query.apply` loads it.
 pub(crate) fn query_new(s: &Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["kind", "of", "expression", "names", "step", "column"])?;
+    allow(
+        p,
+        &["kind", "of", "expression", "names", "step", "column", "new_name"],
+    )?;
     let kind = opt_str(p, "kind")?.unwrap_or("blank");
+    let wanted = opt_str(p, "new_name")?;
+    if kind != "blank" && wanted.is_some() {
+        return Err("`new_name` goes with kind blank".into());
+    }
     if kind != "column"
         && ["step", "column"]
             .iter()
@@ -832,7 +839,17 @@ pub(crate) fn query_new(s: &Session, p: &Value) -> Result<Value, String> {
                 }
                 None => BLANK.to_string(),
             };
-            (free_query_name(&taken, None)?, m)
+            let name = match wanted {
+                None => free_query_name(&taken, None)?,
+                Some(n) => {
+                    check_name("query", n)?;
+                    match is_taken(&taken, n) {
+                        true => free_query_name(&taken, Some(n))?,
+                        false => n.to_string(),
+                    }
+                }
+            };
+            (name, m)
         }
         "duplicate" | "reference" => {
             let of = str_param(p, "of")?;
@@ -1461,10 +1478,10 @@ fn target(s: &Session, name: &str) -> Result<(Target, String), String> {
         }
         return Ok((Target::Query, e.name.clone()));
     }
-    if let Some(t) = m.tables.iter().find(|t| t.name.eq_ignore_ascii_case(name)) {
+    if let Some(t) = m.tables.iter().find(|t| t.name.same_name(name)) {
         let ms = t.partitions.iter().filter(|x| is_m(&x.source_type)).count();
         let ranges = t.partitions.iter().filter(|x| is_range(x)).count();
-        if ms == 0 {
+        if table_query(t).is_none() {
             return Err(format!(
                 "table `{}` is not loaded by a Power Query (M) query",
                 t.name
@@ -1594,8 +1611,7 @@ fn apply_all(
                     .model
                     .as_ref()
                     .and_then(|m| m.tables.iter().find(|t| t.name == actual))
-                    .and_then(|t| t.partitions.iter().find(|x| is_m(&x.source_type)))
-                    .and_then(|x| x.expression.clone());
+                    .and_then(table_query);
                 if current.as_deref() == Some(e.m.as_str()) {
                     continue;
                 }
@@ -1628,7 +1644,11 @@ fn apply_all(
                              rows not reloaded"
                         ));
                     }
-                    crate::partition::partition_set(s, &call)?;
+                    // (of a table of ranges alone, the policy has the query)
+                    if call.get("partition").is_some() {
+                        crate::partition::partition_set(s, &call)?;
+                    }
+                    s.dirty = true;
                     set_policy_source(s, &actual, &e.m);
                     results
                         .push(json!({"name": actual, "source": "table", "changed": true, "reloaded": false}));
@@ -1663,14 +1683,16 @@ fn apply_all(
                 {
                     continue;
                 }
-                let uses = t.partitions.iter().any(|x| {
-                    is_m(&x.source_type)
-                        && x.expression.as_deref().is_some_and(|text| {
-                            changed_queries
-                                .iter()
-                                .any(|q| crate::partition::reaches(m, text, q))
-                        })
-                });
+                let reads = |text: &str| {
+                    let mut changed = changed_queries.iter();
+                    changed.any(|q| crate::partition::reaches(m, text, q))
+                };
+                let uses = t
+                    .partitions
+                    .iter()
+                    .filter(|x| is_m(&x.source_type))
+                    .any(|x| x.expression.as_deref().is_some_and(reads))
+                    || table_query(t).is_some_and(|text| reads(&text));
                 if uses {
                     reload.push(t.name.clone());
                 }
@@ -1839,12 +1861,13 @@ fn set_partition_text(s: &mut Session, name: &str, m: &str) -> Result<(), String
         .as_mut()
         .and_then(|x| x.tables.iter_mut().find(|t| t.name == name))
         .ok_or_else(|| format!("no table named `{name}`"))?;
-    let part = t
-        .partitions
-        .iter_mut()
-        .find(|x| is_m(&x.source_type))
-        .ok_or_else(|| format!("table `{name}` has no M partition"))?;
-    part.expression = Some(m.to_string());
+    let ranged = crate::refresh_ranges::ranged(t);
+    match t.partitions.iter_mut().find(|x| is_m(&x.source_type)) {
+        Some(part) => part.expression = Some(m.to_string()),
+        // (the policy has the query of a table of ranges alone)
+        None if ranged => {}
+        None => return Err(format!("table `{name}` has no M partition")),
+    }
     s.dirty = true;
     Ok(())
 }
@@ -1854,21 +1877,18 @@ fn set_partition_text(s: &mut Session, name: &str, m: &str) -> Result<(), String
 /// (the first last, so its columns' order and types win); they must give the same columns, and
 /// `rows` is their sum.
 fn reload_table(s: &mut Session, p: &Value, name: &str) -> Result<Value, String> {
-    let old = s
+    let table = s
         .model
         .as_ref()
         .and_then(|x| x.tables.iter().find(|t| t.name == name))
-        .map(|t| t.partitions.clone())
-        .filter(|parts| !parts.is_empty())
+        .filter(|t| !t.partitions.is_empty())
         .ok_or_else(|| format!("no table named `{name}`"))?;
+    let old = table.partitions.clone();
     let mut rows: u64 = 0;
     let mut first_columns: Option<(String, Vec<String>)> = None;
     let mut last = Value::Null;
     // the table's query, which its incremental refresh ranges run
-    let query = old
-        .iter()
-        .find(|x| is_m(&x.source_type))
-        .and_then(|x| x.expression.clone());
+    let query = table_query(table);
     for part in old.iter().rev() {
         let m = if is_range(part) {
             let q = query

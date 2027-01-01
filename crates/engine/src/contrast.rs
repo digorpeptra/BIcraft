@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use bicraft_render::hits::{Hit, HitShape};
 use bicraft_render::{FontBook, PageImage, RenderOptions, TextRun, VisualNote};
 use serde_json::{Value, json};
 
@@ -32,6 +33,8 @@ const MAX_RUNS: usize = 20_000;
 const MAX_TEXT_AREAS: usize = 2_000;
 /// Pairs kept for one check.
 const MAX_PAIRS: usize = 5_000;
+/// Data points looked at in one visual.
+const MAX_MARKS: usize = 500;
 /// Samples of a colour under which it is not a mark of its own: the blended edge of another.
 const MIN_SAMPLES: usize = 12;
 /// Report pixels of the band around a shape that shows what it lies on.
@@ -112,7 +115,7 @@ pub(crate) struct Pair {
     /// `text`, `large_text`, `shapes` or `series`: the limit it is held to.
     pub check: &'static str,
     /// What it is: `title`, `label`, `table`, `card`, `button`, `slicer`, `text box`, `shape`,
-    /// `series`; for a theme, the property (`textClasses.title`).
+    /// `series`, `mark` (the faintest point drawn in no data colour as it is, `count` of them under the limit); for a theme, the property (`textClasses.title`).
     pub part: String,
     /// The page's name and display name; `None` for a theme.
     pub page: Option<(String, String)>,
@@ -158,6 +161,8 @@ impl Pair {
         }
         if let Some(t) = &self.text {
             o["text"] = json!(t);
+        }
+        if self.text.is_some() || self.part == "mark" {
             o["count"] = json!(self.count);
         }
         o
@@ -241,7 +246,7 @@ pub(crate) fn theme_pairs(t: &Theme, limits: &Limits, out: &mut Found) {
         ));
         return;
     };
-    let mut add = |check, part: String, color: &str, min| match parse(color) {
+    let mut add = |check, part: String, color: &str, background, min| match parse(color) {
         Some(color) => out.push(Pair {
             check,
             part,
@@ -261,10 +266,15 @@ pub(crate) fn theme_pairs(t: &Theme, limits: &Limits, out: &mut Found) {
     for text in t.texts() {
         let large = text.size.is_some_and(|pt| is_large(pt * PX_PER_PT, text.bold));
         let (check, min) = text_limit(large, limits);
-        add(check, text.part, &text.color, min);
+        add(check, text.part, &text.color, background, min);
     }
     for (part, color) in t.marks() {
-        add("series", part, &color, limits.series);
+        add("series", part, &color, background, limits.series);
+    }
+    // (a style says no size for most of its texts: held to the limit of small ones)
+    for (part, color, behind) in t.styled_texts() {
+        let Some(behind) = parse(&behind) else { continue };
+        add("text", part, &color, behind, limits.text);
     }
 }
 
@@ -434,11 +444,23 @@ fn renderers_own(kind: &str, color: Color) -> bool {
         && (kind.eq_ignore_ascii_case("scatterChart") || kind.eq_ignore_ascii_case("funnel"))
 }
 
+/// Whether a region of the page is that of a data point: it has a tooltip, and is no cell, item of a list or line.
+fn is_mark(h: &Hit) -> bool {
+    !h.tip.is_empty()
+        && h.cell.is_none()
+        && h.item.is_none()
+        && h.check.is_none()
+        && h.stop.is_none()
+        && !matches!(h.shape, HitShape::Band { .. })
+}
+
 /// One drawn page and what the snapshot says of it.
 struct Drawn<'a> {
     page: (String, String),
     pixels: Pixels<'a>,
     texts: &'a [TextRun],
+    /// The regions of the data points drawn.
+    marks: Vec<&'a Hit>,
     /// The visuals drawn, back to front, each with its snapshot.
     visuals: Vec<(&'a VisualNote, &'a Value, Area)>,
 }
@@ -582,11 +604,73 @@ impl Drawn<'_> {
         let Some(background) = most(&rest) else {
             return;
         };
-        for c in colors {
-            if tally.get(&c).is_some_and(|n| *n >= MIN_SAMPLES) {
-                out.push(self.pair(note, "series", "series", c, background, limits.series));
+        let shown = |c: &Color| tally.get(c).is_some_and(|n| *n >= MIN_SAMPLES);
+        for c in colors.iter().filter(|c| shown(c)) {
+            out.push(self.pair(note, "series", "series", *c, background, limits.series));
+        }
+        if let Some((color, count)) = self.faintest_mark(note, &texts, &colors, background, limits) {
+            let mut p = self.pair(note, "series", "mark", color, background, limits.series);
+            p.count = count;
+            out.push(p);
+        }
+    }
+
+    /// The mark of a chart that shows least on `background` among those drawn in no data colour as it is: half
+    /// transparent, in a gradient, by a colour scale. With it, how many of them are under the limit. Each is
+    /// judged by its strongest tenth, which is what the eye follows in a gradient.
+    fn faintest_mark(
+        &self,
+        note: &VisualNote,
+        texts: &[Area],
+        colors: &[Color],
+        background: Color,
+        limits: &Limits,
+    ) -> Option<(Color, usize)> {
+        let mut faintest: Option<(f64, Color)> = None;
+        let mut under = 0usize;
+        let marks = self.marks.iter().filter(|h| h.visual == note.name);
+        for h in marks.take(MAX_MARKS) {
+            let (x, y, w, h_) = h.shape.bounds();
+            let area = Area {
+                x: f64::from(x),
+                y: f64::from(y),
+                w: f64::from(w),
+                h: f64::from(h_),
+            };
+            let tally = self.pixels.tally(area, |x, y| {
+                !h.shape.contains(x as f32, y as f32) || texts.iter().any(|t| t.holds(x, y))
+            });
+            let all: usize = tally.values().sum();
+            let mut ink: Vec<(f64, Color, usize)> = tally
+                .iter()
+                .filter(|(c, _)| **c != background)
+                .map(|(c, n)| (ratio(*c, background), *c, *n))
+                .collect();
+            let inked: usize = ink.iter().map(|i| i.2).sum();
+            // a region wider than its mark, or a mark as its data colour is: judged already
+            let plain = ink
+                .iter()
+                .any(|(_, c, n)| colors.contains(c) && n.saturating_mul(2) > inked);
+            if inked < MIN_SAMPLES || inked.saturating_mul(3) < all || plain {
+                continue;
+            }
+            ink.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            let mut left = inked / 10;
+            let Some((best, color, _)) = ink.iter().find(|(.., n)| {
+                let here = left < *n;
+                left = left.saturating_sub(*n);
+                here
+            }) else {
+                continue;
+            };
+            if *best < limits.series {
+                under = under.saturating_add(1);
+            }
+            if faintest.is_none_or(|(least, _)| *best < least) {
+                faintest = Some((*best, *color));
             }
         }
+        faintest.map(|(_, c)| (c, under.max(1)))
     }
 
     /// A shape's best colour (fill or outline: either shows it) on what surrounds it. A shape other
@@ -631,13 +715,25 @@ pub(crate) fn page_pairs(
     limits: &Limits,
     out: &mut Found,
 ) -> Result<(), String> {
-    let snap = s.snapshot_view_with(
+    let text = |page: &Value, k: &str| {
+        page.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let (snap, picked) = s.snapshot_picked(
         &crate::Interactions::untouched(s.view_as_now()),
         &SnapshotLimits {
             data_budget_ms: DATA_BUDGET_MS,
             ..SnapshotLimits::default()
         },
-    );
+        |undrawn| {
+            let pages = undrawn.pointer("/report/pages").and_then(Value::as_array);
+            let pages = pages.into_iter().flatten().enumerate();
+            let kept = pages.filter(|(_, p)| wanted(&text(p, "name"), &text(p, "display_name")));
+            Ok(kept.map(|(i, _)| i).collect())
+        },
+    )?;
     if let Some(e) = snap.get("error").and_then(Value::as_str) {
         return Err(e.to_string());
     }
@@ -650,6 +746,7 @@ pub(crate) fn page_pairs(
         badges: false,
         text_dump: true,
         raw: true,
+        hits: true,
         ..RenderOptions::default()
     };
     let palette: Vec<Color> = bicraft_render::data_colors(&snap)
@@ -662,16 +759,10 @@ pub(crate) fn page_pairs(
         .and_then(Value::as_array)
         .unwrap_or(&empty);
     for (i, page) in pages.iter().enumerate() {
-        let text = |k: &str| {
-            page.get(k)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string()
-        };
-        let (name, display) = (text("name"), text("display_name"));
-        if !wanted(&name, &display) {
+        if !picked.contains(&i) {
             continue;
         }
+        let (name, display) = (text(page, "name"), text(page, "display_name"));
         let img = bicraft_render::render_page(&snap, i, &assets, &fonts, &opts).map_err(|e| e.to_string())?;
         let by_name: HashMap<&str, &Value> = page
             .get("visuals")
@@ -720,6 +811,7 @@ pub(crate) fn page_pairs(
             page: (name, display.clone()),
             pixels: Pixels::of(&img),
             texts,
+            marks: img.hits.iter().filter(|h| is_mark(h)).collect(),
             visuals,
         };
         for (k, (note, v, area)) in drawn.visuals.iter().enumerate() {

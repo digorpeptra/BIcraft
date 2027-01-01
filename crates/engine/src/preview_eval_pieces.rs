@@ -117,7 +117,7 @@ pub(super) fn push_cased(upper: bool, t: &str, out: &mut String) {
 }
 
 /// `UPPER(t)` or `LOWER(t)`.
-pub(super) fn cased(upper: bool, t: &str) -> String {
+pub(crate) fn cased(upper: bool, t: &str) -> String {
     let mut out = String::with_capacity(t.len());
     push_cased(upper, t, &mut out);
     out

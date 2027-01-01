@@ -56,7 +56,8 @@ numbers, floats numbers (`NaN` and R's `NA` are null), booleans logicals, date-t
 objects dates and times, anything else text (its `str()` or `as.character()`). A column the
 script returns under the name of an input column gets that column's type back when every value
 fits it: whole numbers that became floats (pandas makes a whole-number column with a missing
-value float), dates that became date-times at midnight. Date-times keep the millisecond.
+value float), dates that became date-times at midnight. Date-times keep 100 ns to a script and from pandas, the microsecond a double holds from R, whose `format`
+cuts digits and does not round them: half a microsecond is added before. A `time` keeps the microsecond, all Python's has.
 
 ## Exchange
 
@@ -120,8 +121,9 @@ The step names are BIcraft's choice, not compared with Desktop.
 - **Stopping** (`crates/scripts/src/process.rs`). On Linux and macOS the interpreter leads a process
   group of its own, killed whole. As that group no longer hears the Ctrl+C typed at `bicraft-cli`,
   a small `/bin/sh` waits beside it and kills it when BIcraft ends, however it ends. On Windows
-  `taskkill /T` kills the interpreter and what is below it. A program that left the group
-  (`setsid`), or on Windows one whose starter has already ended, is not found (G1240).
+  the interpreter is put in a job object, which the system ends whole, when the script is stopped or when BIcraft ends; `taskkill /T`
+  also kills what is below the interpreter. On Linux and macOS, a program that left the group on purpose
+  (`setsid`) goes on.
 - **Output.** Nobody waits for the output to close: a program the script left may hold it. A script that
   ended is answered at once and the program it left goes on; only the error output of a failed
   script is waited for, half a second at most.

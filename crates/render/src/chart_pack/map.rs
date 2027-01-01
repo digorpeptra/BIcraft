@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 use super::map_data::{MapData, Pt, Raw, at, data, ring_of, world};
 use super::map_density::{self as density, Asked, Field, Grid, Scale};
+use super::map_own::{self, Own};
 use super::map_plan::{PLANS, Plan, Pose, Shape, great_circle, wrapped};
 use super::{
     Out, PAD, cell_label, cell_num, cell_text, circle, compact, fit, highlighted, hl_num, lang_of, legend,
@@ -28,8 +29,8 @@ use crate::direction::Kept;
 use crate::identity::Mark as Is;
 use crate::inks::Ink;
 use crate::legends::Key;
-use crate::look::{Look, mix, text_w, width_units};
-use crate::places::{self, Beside, Meaning, Place};
+use crate::look::{Look, Tint, contrast, mix, text_w, width_units};
+use crate::places::{self, Beside, Meaning, Miss, Place};
 use crate::regions::regions;
 use crate::spec::{Prim, TextOpts, dressed, r2, unit_text};
 
@@ -48,6 +49,8 @@ pub const STEPS: usize = 5;
 const NEAR: f64 = 70.0;
 /// The narrowest view a map fits to its data, in degrees, and the widest world it zooms to, in pixels.
 const LEAST_DEGREES: f64 = 8.0;
+/// The same over outlines of one's own, which may be those of a town.
+const LEAST_OWN: f64 = 0.4;
 const MOST_SIDE: f64 = 400_000.0;
 /// The part of the world's square the lands between 78° north and 57° south take.
 const LANDS: (f64, f64) = (0.14, 0.695);
@@ -69,6 +72,10 @@ const LATITUDE: usize = 1;
 const LONGITUDE: usize = 2;
 const DESTINATION: usize = 3;
 const LEGEND: usize = 4;
+/// The role whose fields say where a location is (its continent, country, region), from the widest.
+pub const WITHIN: &str = "within";
+/// The most fields of that role.
+pub const MAX_WITHIN: usize = 3;
 const VALUE: usize = 5;
 
 /// A finished map's view: what the reader moves (docs/formats/chart-pack.md "Map").
@@ -223,19 +230,33 @@ struct Spot {
 /// The locations that are on no place, and those that could be another, each once.
 #[derive(Debug, Default)]
 struct Doubts {
+    /// Several places have the name, and nothing says which.
+    several: Vec<String>,
+    /// A number alone, which is a department only beside its country.
+    numbers: Vec<String>,
     missing: Vec<String>,
     guessed: Vec<String>,
-    seen: HashSet<(bool, String)>,
+    seen: HashSet<(Doubt, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Doubt {
+    Several,
+    Number,
+    Missing,
+    Guessed,
 }
 
 impl Doubts {
-    fn add(&mut self, missing: bool, name: String) {
-        if self.seen.insert((missing, name.clone())) {
-            if missing {
-                self.missing.push(name);
-            } else {
-                self.guessed.push(name);
+    fn add(&mut self, why: Doubt, name: String) {
+        if self.seen.insert((why, name.clone())) {
+            match why {
+                Doubt::Several => &mut self.several,
+                Doubt::Number => &mut self.numbers,
+                Doubt::Missing => &mut self.missing,
+                Doubt::Guessed => &mut self.guessed,
             }
+            .push(name);
         }
     }
 }
@@ -258,9 +279,55 @@ fn spot(place: Place) -> Option<Spot> {
     })
 }
 
+/// Whether a text is the number of a department, a province or a canton, without its country.
+fn short_number(text: &str) -> bool {
+    let t = text.trim();
+    (1..=3).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// What the fields of the Country, region role say of each row, from the widest: the input's
+/// `within`, `{meaning, values}` for each (map.ts `withinOf`).
+fn within_of(input: &Value) -> Vec<(Meaning, Vec<String>)> {
+    let l = input.get("within").and_then(Value::as_array);
+    l.into_iter()
+        .flatten()
+        .take(MAX_WITHIN)
+        .map(|f| {
+            let said = f.get("meaning").and_then(Value::as_str).unwrap_or("");
+            let values = f.get("values").and_then(Value::as_array);
+            let texts = values.into_iter().flatten().map(|v| cell_text(Some(v)));
+            (Meaning::of(said), texts.take(MAX_ROWS).collect())
+        })
+        .collect()
+}
+
 /// The place of each row's column `k`, by name or code.
-fn placed(input: &Value, rows: &[&[Value]], k: usize, doubts: &mut Doubts) -> Vec<Option<Spot>> {
+fn placed(
+    input: &Value,
+    own: Option<&Own>,
+    rows: &[&[Value]],
+    k: usize,
+    doubts: &mut Doubts,
+) -> Vec<Option<Spot>> {
     let texts: Vec<String> = rows.iter().map(|r| cell_text(r.get(k))).collect();
+    // (outlines of one's own: a location is one of theirs, or is not found)
+    if let Some(own) = own {
+        return texts
+            .iter()
+            .zip(rows)
+            .map(|(t, r)| {
+                let found = own.find(t).and_then(|i| Some((i, own.at(i)?)));
+                if found.is_none() && !t.trim().is_empty() {
+                    doubts.add(Doubt::Missing, cell_label(input, k, r.get(k)));
+                }
+                found.map(|(i, geo)| Spot {
+                    at: world(geo.0, geo.1),
+                    geo,
+                    place: Some(Place::Own(i)),
+                })
+            })
+            .collect();
+    }
     // a legend of countries or of states says where the locations are
     let says = if k == LOCATION && named(input, LEGEND) {
         meaning(input, LEGEND)
@@ -273,18 +340,25 @@ fn placed(input: &Value, rows: &[&[Value]], k: usize, doubts: &mut Doubts) -> Ve
         Meaning::Any => places::all_countries(legends.iter().map(String::as_str)),
         _ => false,
     };
-    let mut read: HashMap<&str, Beside> = HashMap::new();
+    // (the fields above the location first, as a hierarchy's upper levels)
+    let above = if k == LOCATION {
+        within_of(input)
+    } else {
+        Vec::new()
+    };
+    let mut read: HashMap<Vec<&str>, Beside> = HashMap::new();
     let asked: Vec<(Option<&str>, Beside)> = texts
         .iter()
         .zip(&legends)
-        .map(|(t, l)| {
-            let by = if says {
-                *read
-                    .entry(l.as_str())
-                    .or_insert_with(|| places::beside([(l.as_str(), meaning(input, LEGEND))]))
-            } else {
-                Beside::default()
-            };
+        .enumerate()
+        .map(|(i, (t, l))| {
+            let mut said: Vec<&str> = Vec::with_capacity(above.len() + 1);
+            said.extend(above.iter().map(|(_, v)| v.get(i).map_or("", String::as_str)));
+            said.push(if says { l.as_str() } else { "" });
+            let by = *read.entry(said).or_insert_with_key(|said| {
+                let of = above.iter().map(|(m, _)| *m).chain([meaning(input, LEGEND)]);
+                places::beside(said.iter().copied().zip(of))
+            });
             (Some(t.as_str()), by)
         })
         .collect();
@@ -293,8 +367,14 @@ fn placed(input: &Value, rows: &[&[Value]], k: usize, doubts: &mut Doubts) -> Ve
         .zip(rows)
         .map(|(a, r)| {
             let found = a.and_then(|a| Some((spot(a.place.ok()?)?, a.guessed)));
-            if found.as_ref().is_none_or(|(_, guessed)| *guessed) {
-                doubts.add(found.is_none(), cell_label(input, k, r.get(k)));
+            let why = match &found {
+                Some((_, guessed)) => guessed.then_some(Doubt::Guessed),
+                None if a.is_some_and(|a| a.place == Err(Miss::Several)) => Some(Doubt::Several),
+                None if short_number(&cell_text(r.get(k))) => Some(Doubt::Number),
+                None => Some(Doubt::Missing),
+            };
+            if let Some(why) = why {
+                doubts.add(why, cell_label(input, k, r.get(k)));
             }
             found.map(|(s, _)| s)
         })
@@ -302,9 +382,9 @@ fn placed(input: &Value, rows: &[&[Value]], k: usize, doubts: &mut Doubts) -> Ve
 }
 
 /// The place of each row: its latitude and longitude, else what its location names.
-fn spots(input: &Value, rows: &[&[Value]], doubts: &mut Doubts) -> Vec<Option<Spot>> {
+fn spots(input: &Value, own: Option<&Own>, rows: &[&[Value]], doubts: &mut Doubts) -> Vec<Option<Spot>> {
     if !(named(input, LATITUDE) && named(input, LONGITUDE)) {
-        return placed(input, rows, LOCATION, doubts);
+        return placed(input, own, rows, LOCATION, doubts);
     }
     rows.iter()
         .map(|r| {
@@ -314,7 +394,7 @@ fn spots(input: &Value, rows: &[&[Value]], doubts: &mut Doubts) -> Vec<Option<Sp
                 .filter(|(a, b)| (-90.0..=90.0).contains(a) && (-180.0..=180.0).contains(b));
             if ok.is_none() {
                 doubts.add(
-                    true,
+                    Doubt::Missing,
                     if named(input, LOCATION) {
                         cell_label(input, LOCATION, r.get(LOCATION))
                     } else {
@@ -337,7 +417,12 @@ fn spots(input: &Value, rows: &[&[Value]], doubts: &mut Doubts) -> Vec<Option<Sp
 
 /// The bounds a place asks the view for, in the world's square: a country's main land, a region,
 /// a continent, a point.
-fn bounds(d: &MapData, m: &Mark) -> [f64; 4] {
+fn bounds(d: &MapData, own: Option<&Own>, m: &Mark) -> [f64; 4] {
+    if let Some(Place::Own(i)) = m.place
+        && let Some(b) = own.and_then(|o| o.bounds(i))
+    {
+        return b;
+    }
     let area = match m.place {
         Some(Place::Country(i)) => d.nations.get(i),
         Some(Place::Region(i)) => d.regions.get(i),
@@ -395,8 +480,14 @@ fn stretch(boxes: &[[f64; 4]], strict: bool) -> (f64, f64) {
 }
 
 /// The view of a map at (`x`, `y`), `w`×`h`: the reader's (the input's `view`), else the one that
-/// fits `boxes` with `pad` pixels around.
-fn frame(input: &Value, boxes: &[[f64; 4]], (x, y, w, h): (f64, f64, f64, f64), pad: f64) -> Frame {
+/// fits `boxes` with `pad` pixels around, `narrowest` degrees wide at least.
+fn frame(
+    input: &Value,
+    boxes: &[[f64; 4]],
+    (x, y, w, h): (f64, f64, f64, f64),
+    pad: f64,
+    narrowest: f64,
+) -> Frame {
     let least = w.min(h / (LANDS.1 - LANDS.0)).max(1.0).floor();
     let given: Vec<f64> = input
         .get("view")
@@ -418,7 +509,7 @@ fn frame(input: &Value, boxes: &[[f64; 4]], (x, y, w, h): (f64, f64, f64, f64), 
         (
             x0 + long / 2.0,
             (y0 + y1) / 2.0,
-            s.min(w / (LEAST_DEGREES / 360.0)),
+            s.min(w / (narrowest / 360.0)),
             true,
         )
     };
@@ -492,6 +583,7 @@ fn turned_frame(
     (boxes, lines): (&[[f64; 4]], &[Vec<Pt>]),
     (x, y, w, h): (f64, f64, f64, f64),
     pad: f64,
+    narrowest: f64,
 ) -> Frame {
     let (plan, top) = (t.plan, t.plan.top());
     // (a round world keeps its outline off the edges)
@@ -501,7 +593,7 @@ fn turned_frame(
         _ => (w - 8.0).min((h - 8.0) / (2.0 * top)),
     };
     let least = least.max(1.0).floor();
-    let mut f = frame(input, &[], (x, y, w, h), pad);
+    let mut f = frame(input, &[], (x, y, w, h), pad, narrowest);
     f.turned = Some(plan);
     f.least = least;
     if f.whole {
@@ -539,7 +631,7 @@ fn turned_frame(
         f.cy = 0.5 - (low + high) / 2.0;
         f.s = ((w - 2.0 * pad) / (2.0 * far).max(1e-9))
             .min((h - 2.0 * pad) / (high - low).max(1e-9))
-            .min(w / (LEAST_DEGREES / 360.0));
+            .min(w / (narrowest / 360.0));
         if plan == Plan::Globe {
             let lat = t.lat.unwrap_or(((low + high) * 180.0).clamp(-60.0, 60.0));
             (f.cy, f.s) = (0.5 - lat / 360.0, least);
@@ -745,6 +837,9 @@ fn cut_side(ring: &[Pt], up: bool, at: f64, more: bool) -> Vec<Pt> {
     out
 }
 
+/// How far a land goes over the meridian it is cut at, in pixels.
+const OVER: f64 = 0.6;
+
 /// Draws a ring of the world's square, its fill then its border, on each turn of the world in view;
 /// the primitives filled.
 fn land(out: &mut Vec<Prim>, f: &Frame, ring: &[Pt], fill: &str, border: &str, width: f64) -> Vec<usize> {
@@ -771,7 +866,16 @@ fn land(out: &mut Vec<Prim>, f: &Frame, ring: &[Pt], fill: &str, border: &str, w
         }
         let mut pts: Vec<Pt> = Vec::new();
         for p in ring {
-            let q = (sx(p.0), sy(p.1));
+            // (the two halves of a land cut at the 180th meridian go over it, so that no line of the
+            // sea shows between them)
+            let over = if p.0 <= 0.0 {
+                -OVER
+            } else if p.0 >= 1.0 {
+                OVER
+            } else {
+                0.0
+            };
+            let q = (sx(p.0) + over, sy(p.1));
             if pts
                 .last()
                 .is_none_or(|l| (l.0 - q.0).abs() + (l.1 - q.1).abs() >= SAME)
@@ -802,7 +906,14 @@ fn land(out: &mut Vec<Prim>, f: &Frame, ring: &[Pt], fill: &str, border: &str, w
         }
         // no border where the land is cut, nor along the 180th meridian and the pole
         let near = |a: f64, b: f64| (a - b).abs() < 0.01;
-        let edges = [sx(-turn), sx(1.0 - turn), sx(0.0), sx(1.0), c[0], c[2]];
+        let edges = [
+            sx(-turn),
+            sx(1.0 - turn),
+            sx(0.0) - OVER,
+            sx(1.0) + OVER,
+            c[0],
+            c[2],
+        ];
         let pole = sy(world(0.0, -85.0).1);
         let hidden = |a: &Pt, b: &Pt| {
             edges.iter().any(|e| near(a.0, *e) && near(b.0, *e))
@@ -833,6 +944,21 @@ fn land(out: &mut Vec<Prim>, f: &Frame, ring: &[Pt], fill: &str, border: &str, w
         push(&mut run);
     }
     filled
+}
+
+/// The look of what is drawn over a land of the reader's own colour (`""`: none), when it is dark
+/// in a light report or light in a dark one: inks that read on it, scales that start from it.
+fn over_land(k: &Look, land: &str) -> Look {
+    let mut l = k.clone();
+    let night = !land.is_empty() && contrast("#FFFFFF", land) >= contrast("#000000", land);
+    if land.is_empty() || night == k.night {
+        return l;
+    }
+    l.night = night;
+    l.surface = land.to_string();
+    l.label = Tint::new(if night { "#F0EFEC" } else { "#1F1E1C" });
+    l.text = Tint::new(&mix(&l.label, land, 0.2));
+    l
 }
 
 /// The colour of the land unless it is set, a shade paler under a density.
@@ -936,6 +1062,8 @@ fn meet(a: &Box4, b: &Box4) -> bool {
 /// The words over a map: none on another, none out of it.
 struct Words<'a> {
     taken: Vec<Box4>,
+    /// The bubbles: their middle and their radius.
+    discs: Vec<(Pt, f64)>,
     area: Box4,
     tl: &'a TextOpts,
     halo: String,
@@ -981,32 +1109,67 @@ impl Words<'_> {
             && !self.taken.iter().any(|t| meet(t, b))
     }
 
-    /// Writes `lines` beside the point `p`, `gap` pixels away, on the first side that is free.
+    /// How clearly box `b` is of the bubble at `p`: 2 when it is nearer to no other bubble, 1 when it is
+    /// nearer to `p` than to any other middle, else less, the more so the nearer another is.
+    fn clear_of_others(&self, p: Pt, b: &Box4) -> f64 {
+        let far = |c: Pt| {
+            let dx = (b[0] - c.0).max(c.0 - b[2]).max(0.0);
+            let dy = (b[1] - c.1).max(c.1 - b[3]).max(0.0);
+            (dx * dx + dy * dy).sqrt()
+        };
+        let own = far(p);
+        let others = || self.discs.iter().filter(|(c, _)| *c != p);
+        if others().all(|(c, r)| far(*c) >= r + GAP) {
+            return 2.0;
+        }
+        let least = others().map(|(c, _)| far(*c)).fold(f64::INFINITY, f64::min);
+        if least > own { 1.0 } else { least / own.max(1.0) }
+    }
+
+    /// Writes `lines` beside the point `p`, `gap` pixels away: on the free side that is the most
+    /// clearly its own (the first of equals), or in its own bubble where that holds them and no side is
+    /// nearer to no other.
     fn beside(&mut self, out: &mut Vec<Prim>, p: Pt, gap: f64, name: &str, value: &str) {
         let (lines, wide) = self.lines(name, value);
         let high = Self::high(&lines);
         if lines.is_empty() {
             return;
         }
-        for (anchor, x, y) in [
+        let (half, foot) = (wide / 2.0 + 1.0, 4.0 + high);
+        let own = gap - GAP;
+        let held = !self.discs.is_empty() && own > 0.0 && half * half + foot * foot <= own * own;
+        let mut best: Option<(f64, &'static str, Pt, Box4)> = None;
+        for (i, (anchor, x, y)) in [
             ("start", p.0 + gap, p.1),
             ("end", p.0 - gap, p.1),
             ("middle", p.0, p.1 - gap - high / 2.0),
             ("middle", p.0, p.1 + gap + high / 2.0),
-        ] {
+            ("middle", p.0, p.1 + 4.0 + high / 2.0),
+        ]
+        .into_iter()
+        .enumerate()
+        .take(if held { 5 } else { 4 })
+        {
             let left = match anchor {
                 "start" => x,
                 "end" => x - wide,
                 _ => x - wide / 2.0,
             };
             let b = [left - 1.0, y - high / 2.0, left + wide + 1.0, y + high / 2.0];
-            if self.free(&b) {
-                let halo = self.halo.clone();
-                let inks = (self.name.1.clone(), self.tl.set.color.clone());
-                self.write(out, &lines, (x, y), anchor, (&inks.0, &inks.1), &halo);
-                self.taken.push(b);
-                return;
+            if !self.free(&b) {
+                continue;
             }
+            // (the words in a bubble are its own, beside them those of another would do as well)
+            let clear = if i == 4 { 1.5 } else { self.clear_of_others(p, &b) };
+            if best.as_ref().is_none_or(|l| clear > l.0) {
+                best = Some((clear, anchor, (x, y), b));
+            }
+        }
+        if let Some((_, anchor, at, b)) = best {
+            let halo = self.halo.clone();
+            let inks = (self.name.1.clone(), self.tl.set.color.clone());
+            self.write(out, &lines, at, anchor, (&inks.0, &inks.1), &halo);
+            self.taken.push(b);
         }
     }
 
@@ -1038,6 +1201,9 @@ impl Words<'_> {
         }
     }
 }
+
+/// How far a name is from the edge of its bubble.
+const GAP: f64 = 3.0;
 
 /// Where a name is tried in its area, from the area's own point.
 const NUDGES: [Pt; 9] = [
@@ -1399,9 +1565,12 @@ fn drawn(input: &Value, d: &MapData, w: f64, h: f64) -> Out {
     }
     let sized = named(input, VALUE);
     let mut doubts = Doubts::default();
-    let from = spots(input, &rows, &mut doubts);
+    let given = o.get("outlines").and_then(Value::as_str).unwrap_or("");
+    let own = map_own::read(given);
+    let own = own.as_deref();
+    let from = spots(input, own, &rows, &mut doubts);
     let to = if style == "flows" {
-        placed(input, &rows, DESTINATION, &mut doubts)
+        placed(input, own, &rows, DESTINATION, &mut doubts)
     } else {
         Vec::new()
     };
@@ -1520,12 +1689,18 @@ fn drawn(input: &Value, d: &MapData, w: f64, h: f64) -> Out {
         && marks.len() > 1;
     out.cuts
         .sums(input, added || marks.iter().any(|m| m.rows.len() > 1));
+    out.cuts.named(
+        "Several places of this name, add the country: {0}",
+        doubts.several,
+    );
+    out.cuts
+        .named("Numbers alone, add the country: {0}", doubts.numbers);
     out.cuts.named("Places not found: {0}", doubts.missing);
     out.cuts.named("Places to check: {0}", doubts.guessed);
     let boxes: Vec<[f64; 4]> = marks
         .iter()
         .map(|m| {
-            let b = bounds(d, m);
+            let b = bounds(d, own, m);
             if style != "flows" {
                 return b;
             }
@@ -1545,9 +1720,10 @@ fn drawn(input: &Value, d: &MapData, w: f64, h: f64) -> Out {
         Some(t) if style == "flows" => marks.iter().map(|m| way_of(m, t.plan)).collect(),
         _ => Vec::new(),
     };
+    let narrowest = if own.is_some() { LEAST_OWN } else { LEAST_DEGREES };
     let framed = |area: (f64, f64, f64, f64), pad: f64| match &turned {
-        Some(t) => turned_frame(input, t, (&boxes, &lines), area, pad),
-        None => frame(input, &boxes, area, pad),
+        Some(t) => turned_frame(input, t, (&boxes, &lines), area, pad, narrowest),
+        None => frame(input, &boxes, area, pad, narrowest),
     };
     let most = marks.iter().fold(0.0f64, |a, m| a.max(m.value));
     let radius = opt_num(o, "bubbleSize", 10.0, 400.0, 100.0) / 100.0 * (w.min(h) * 0.07).clamp(5.0, 34.0);
@@ -1558,12 +1734,13 @@ fn drawn(input: &Value, d: &MapData, w: f64, h: f64) -> Out {
         _ => 22.0f64.min(short * 0.12),
     };
     k.push_card(&mut out.prims, w, h);
+    let lit = over_land(&k, &opt_color(o, "landColor", ""));
     let color = opt_color(o, "markColor", &k.color(0));
     let tl = text_in(
         input,
         "labels",
         opt_num(o, "fontSize", 8.0, 24.0, k.value),
-        &k.label,
+        &lit.label,
     );
     let tg = text_in(input, "legend", k.name, &k.label);
     let write = |v: f64, most: f64| unit_text(&tl, v, most, lang, compact(v, None, lang));
@@ -1606,7 +1783,7 @@ fn drawn(input: &Value, d: &MapData, w: f64, h: f64) -> Out {
             color: &color,
             own,
         };
-        Scale::new(&k, &asked, values, most)
+        Scale::new(&lit, &asked, values, most)
     });
     // the steps of colour of the areas and of the density
     let values: Vec<f64> = if style == "areas" && sized {
@@ -1636,16 +1813,17 @@ fn drawn(input: &Value, d: &MapData, w: f64, h: f64) -> Out {
                 })
             })
             .collect(),
-        None => ramp(&k, &color, steps.len() + 1),
+        None => ramp(&lit, &color, steps.len() + 1),
     };
     // the legend: the groups' colours, or the steps'
     let (names, colors) = if grouped {
+        let by_name = crate::named::Named::of(&k);
         let colors = (0..groups.len())
             .map(|i| {
                 if more > 0 && i + 1 == groups.len() {
                     other_ink(&k)
                 } else {
-                    k.color(i)
+                    by_name.ink(groups.get(i).map_or("", String::as_str), k.color(i))
                 }
             })
             .collect();
@@ -1680,6 +1858,7 @@ fn drawn(input: &Value, d: &MapData, w: f64, h: f64) -> Out {
     if show {
         let side = legend_aside(
             &mut out,
+            input,
             &k,
             place,
             &title,
@@ -1757,9 +1936,10 @@ fn drawn(input: &Value, d: &MapData, w: f64, h: f64) -> Out {
     let border = opt_color(o, "borderColor", &under);
     let mut words = Words {
         taken: Vec::new(),
+        discs: Vec::new(),
         area: [ax + 2.0, ay + 2.0, ax + aw - 2.0, ay + ah - 2.0],
         tl: &tl,
-        halo: mix(&k.surface, &ground, 0.5),
+        halo: mix(&lit.surface, &ground, 0.5),
         // a text of the reader's own size or ink keeps it
         name: (
             if k.id.is_some() && tl.set.size == k.value {
@@ -1767,8 +1947,8 @@ fn drawn(input: &Value, d: &MapData, w: f64, h: f64) -> Out {
             } else {
                 tl.set.size
             },
-            if k.id.is_some() && tl.set.color == *k.label {
-                k.text.to_string()
+            if k.id.is_some() && tl.set.color == *lit.label {
+                lit.text.to_string()
             } else {
                 tl.set.color.clone()
             },
@@ -1909,6 +2089,10 @@ fn drawn(input: &Value, d: &MapData, w: f64, h: f64) -> Out {
             painted(&mut out.prims, Some(Place::Region(*i)), ring, raw, 0.5);
         }
     }
+    // the outlines of one's own, those with data in their colour (a density covers the land)
+    for r in own.iter().flat_map(|o| &o.rings).filter(|_| !dense) {
+        painted(&mut out.prims, Some(Place::Own(r.area)), &r.square, &r.raw, 0.5);
+    }
     // the frame of a round world, over the lands that touch it
     if !edge_of_world.is_empty() {
         let l: Vec<(Pt, bool)> = edge_of_world.iter().map(|p| (*p, false)).collect();
@@ -1939,7 +2123,7 @@ fn drawn(input: &Value, d: &MapData, w: f64, h: f64) -> Out {
         "flows" => flows(
             &mut out,
             input,
-            &k,
+            &lit,
             &marks,
             &f,
             &colors,
@@ -2015,7 +2199,13 @@ fn drawn(input: &Value, d: &MapData, w: f64, h: f64) -> Out {
         }
         _ => {
             let order = largest(&marks);
-            let opacity = opt_num(o, "bubbleOpacity", 0.0, 100.0, if k.night { 45.0 } else { 30.0 }) / 100.0;
+            let opacity = opt_num(
+                o,
+                "bubbleOpacity",
+                0.0,
+                100.0,
+                if lit.night { 45.0 } else { 30.0 },
+            ) / 100.0;
             let size = |m: &Mark| {
                 if !sized || most <= 0.0 {
                     5.0
@@ -2057,12 +2247,13 @@ fn drawn(input: &Value, d: &MapData, w: f64, h: f64) -> Out {
                 for m in in_view.iter().take(4 * most_labels) {
                     let p = f.spot(m.at, m.geo);
                     words.taken.push([p.0 - 2.5, p.1 - 2.5, p.0 + 2.5, p.1 + 2.5]);
+                    words.discs.push((p, size(m)));
                 }
                 for m in in_view.into_iter().take(most_labels) {
                     words.beside(
                         &mut out.prims,
                         f.spot(m.at, m.geo),
-                        size(m) + 3.0,
+                        size(m) + GAP,
                         &m.name,
                         &label_value(m),
                     );
@@ -2071,7 +2262,7 @@ fn drawn(input: &Value, d: &MapData, w: f64, h: f64) -> Out {
         }
     }
     if buttons {
-        draw_buttons(&mut out, &k, bx, by, f.whole);
+        draw_buttons(&mut out, &lit, bx, by, f.whole);
     }
     out.kept.push(Kept {
         from: from_prim,
@@ -2327,6 +2518,21 @@ pub(super) fn add_input(input: &mut Value, ds: &crate::data::Dataset, ctx: &crat
                 .map_or("", |c| c.place.category())
         })
         .collect();
+    let above: Vec<Value> = ds
+        .cols
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.role.eq_ignore_ascii_case(WITHIN))
+        .take(MAX_WITHIN)
+        .map(|(i, c)| {
+            let of = ds.rows.iter().filter(|_| !ds.empty);
+            let values: Vec<Value> = of.map(|r| r.get(i).cloned().unwrap_or(Value::Null)).collect();
+            json!({"meaning": c.place.category(), "values": values})
+        })
+        .collect();
+    if !above.is_empty() {
+        input["within"] = json!(above);
+    }
     let keys = crate::hits::map_keys(&ctx.ix.page_visual().1);
     let held: Vec<usize> = keys.iter().filter_map(|k| ctx.scroll.get(k).copied()).collect();
     if held.len() == keys.len() && !ctx.ix.in_panel() {
@@ -2364,9 +2570,29 @@ pub(super) fn targets(
             if let Some(n) = h.get("n").and_then(Value::as_f64) {
                 tip.push((word(ctx, "Points"), num_text(ds, None, n, ctx)));
             } else {
-                for role in ["location", "destination", "legend", "latitude", "longitude"] {
-                    // (a position is said where nothing names it)
-                    if tip.is_empty() || !matches!(role, "latitude" | "longitude") {
+                let above: Vec<usize> = (0..ds.cols.len())
+                    .filter(|i| {
+                        ds.cols
+                            .get(*i)
+                            .is_some_and(|c| c.role.eq_ignore_ascii_case(WITHIN))
+                    })
+                    .take(MAX_WITHIN)
+                    .collect();
+                for role in [
+                    "location",
+                    WITHIN,
+                    "destination",
+                    "legend",
+                    "latitude",
+                    "longitude",
+                ] {
+                    if role == WITHIN {
+                        // (the nearest first, as an address is read)
+                        for c in above.iter().rev() {
+                            tip.extend(tip_line(ds, Some(*c), row, ctx));
+                        }
+                    } else if tip.is_empty() || !matches!(role, "latitude" | "longitude") {
+                        // (a position is said where nothing names it)
                         tip.extend(tip_line(ds, role_col(ds, role), row, ctx));
                     }
                 }
@@ -2399,8 +2625,8 @@ pub(super) fn region(cv: &mut crate::canvas::Canvas, out: &Out, ctx: &crate::dat
     use crate::hits::HitShape;
     let Some(v) = &out.view else { return };
     let [x, y, ..] = v.area.map(|n| n as f32);
-    if let Some(words) = crate::maps::details_missing(ctx.own_lang.starts_with("fr")) {
-        let t = crate::canvas::Text::new(words, crate::charts::font(ctx, 11.0), ctx.fg2);
+    if let Some(words) = crate::maps::details_missing(ctx) {
+        let t = crate::canvas::Text::new(&words, crate::charts::font(ctx, 11.0), ctx.fg2);
         cv.text(ctx.fonts, &t, x + 8.0, y + 12.0);
     }
     if ctx.ix.in_panel() {

@@ -181,3 +181,98 @@ fn ends_by_id_are_those_of_the_values() {
         }
     }
 }
+
+/// The ends of numbers held one a row are the codes of the least and the greatest of each group, in four bytes or in eight.
+#[test]
+fn ends_of_numbers_by_row_are_those_of_the_values() {
+    let mut r = 0xfade_u64;
+    for (rows, groups) in [
+        (5_000usize, 7usize),
+        (300_000, 1),
+        (300_000, 40),
+        (300_000, 30_000),
+    ] {
+        let card = rows as u64 / 2;
+        for divisor in [100.0, 7.0] {
+            let nums: Vec<Option<f64>> = (0..card)
+                .map(|c| (c > 0).then(|| (next(&mut r) % 4_000_000) as f64 / divisor - 9_000.0))
+                .collect();
+            let codes: Vec<u32> = (0..rows).map(|_| (next(&mut r) % card) as u32).collect();
+            let by: Vec<u32> = (0..rows).map(|_| (next(&mut r) % groups as u64) as u32).collect();
+            let mask: Vec<bool> = (0..rows).map(|_| !next(&mut r).is_multiple_of(5)).collect();
+            // (a group without a row)
+            let key = Key::new(vec![KeyPart {
+                codes: Col::Plain(&by),
+                lut: None,
+                card: groups + 1,
+            }])
+            .unwrap();
+            let grid = RealValues::grid(&nums, rows).unwrap();
+            let col = Col::Plain(&codes);
+            let held = RealValues::beside(grid, &nums, col, RealValues::row_form(&nums)).unwrap();
+            for filtered in [false, true] {
+                let mut sel = Selection::all(rows);
+                if filtered {
+                    sel.masks.push(&mask);
+                }
+                let mut want = vec![(f64::INFINITY, f64::NEG_INFINITY); groups + 1];
+                for i in (0..rows).filter(|i| !filtered || mask[*i]) {
+                    if let Some(x) = nums[codes[i] as usize] {
+                        let (least, most) = &mut want[by[i] as usize];
+                        (*least, *most) = (least.min(x), most.max(x));
+                    }
+                }
+                for threads in [1, 3] {
+                    crate::set_threads(Some(threads));
+                    let (least, most) = row_ends(&sel, &key, col, &held, usize::MAX).unwrap();
+                    crate::set_threads(None);
+                    for (g, (lo, hi)) in want.iter().enumerate() {
+                        let of = |code: u32| nums[code as usize];
+                        let want = (lo.is_finite().then_some(*lo), hi.is_finite().then_some(*hi));
+                        assert_eq!(
+                            (of(least[g]), of(most[g])),
+                            want,
+                            "{rows} rows, group {g} of {groups}"
+                        );
+                    }
+                }
+            }
+            assert!(
+                row_ends(
+                    &Selection::all(rows),
+                    &key,
+                    col,
+                    &RealValues::of_codes(grid, &nums),
+                    0
+                )
+                .is_none()
+            );
+        }
+    }
+}
+
+/// A worker that met no row of a group leaves the ends that the others found as they are, whichever comes first.
+#[test]
+fn a_worker_without_a_row_changes_no_end() {
+    let numbers = [4.0, -2.5, 9.0];
+    let of = |row: usize| numbers[row];
+    let none = [(f64::INFINITY, NO_ROW), (f64::NEG_INFINITY, NO_ROW)];
+    let state = |rows: &[usize]| {
+        let mut made = Reached {
+            of,
+            ends: vec![none; 2],
+        };
+        rows.iter().for_each(|row| made.add(0, 0, *row));
+        made
+    };
+    for (first, others) in [
+        (&[0, 1, 2][..], [&[][..], &[]]),
+        (&[], [&[2, 1], &[0]]),
+        (&[1], [&[], &[0, 2]]),
+    ] {
+        let mut all = state(first);
+        all.merge(&others.map(state)).unwrap();
+        assert_eq!(all.ends[0], [(-2.5, 1), (9.0, 2)], "{first:?} {others:?}");
+        assert_eq!(all.ends[1], none);
+    }
+}

@@ -9,7 +9,7 @@
 //! `--config FILE` or `BICRAFT_CONTROLLER_CONFIG`.
 //!
 //! With `--lease NAME`, several controllers run and the one that holds this `Lease` acts, the others
-//! standing by (docs/dev/web-deployment.md, "Two controllers, one leader").
+//! standing by (docs/dev/kubernetes.md, "Two controllers").
 
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;

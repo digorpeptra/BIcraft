@@ -1,5 +1,6 @@
-//! `NATURALINNERJOIN` and `NATURALLEFTOUTERJOIN` in the plan by blocks (`docs/dev/batch-evaluation.md`, "Functions of whole
-//! tables"): the rows of the two sides that are the same on the columns they share, once for all the cells, by the numbers of
+//! `NATURALINNERJOIN` and `NATURALLEFTOUTERJOIN` in the plan by blocks (`docs/dev/engine.md`, "Functions of whole
+//! tables"): the rows of the two sides that are the same on the columns they share, once for all the cells, by the
+//! numbers of
 //! their values.
 //!
 //! Role: join dax-expression table
@@ -47,7 +48,7 @@ impl Run<'_, '_, '_> {
         let needs = self.outer(s.rows, |r, n| {
             (s.keys.iter().chain(&s.led)).for_each(|x| r.needs_x(x, &HashSet::new(), n));
         });
-        let (inner, t) = self.opened(t, s.rows, f, &needs)?;
+        let (inner, t) = self.opened_alike(t, s.rows, f, &needs)?;
         let mut failing = None;
         let mut read = |xs: &[X]| -> Out<Vec<Column>> {
             let mut out = Vec::with_capacity(xs.len());
@@ -81,7 +82,7 @@ impl Run<'_, '_, '_> {
         let (n, m) = (x.rel.n, y.rel.n);
         let (mut left, mut right) = (Vec::new(), Vec::new());
         for (c, d) in a.keys.iter().zip(&b.keys) {
-            let (p, q) = self.same_numbers(c, n, d, m)?;
+            let (p, q) = self.matched_numbers(c, n, d, m)?;
             left.push(p);
             right.push(q);
         }
@@ -101,17 +102,33 @@ impl Run<'_, '_, '_> {
             false => pairs,
         };
         let mut cols = Vec::with_capacity(j.width);
+        // (a place for each, so that the others keep theirs)
+        let none = || Column::constant(V::Blank);
+        let unread = |i: usize| j.unread.get(i) == Some(&true);
         for i in 0..self.width(&x.rel) {
-            let c = self.rel_column(&x.rel, i)?;
-            cols.push(self.at(&c, &p)?);
+            cols.push(match unread(i) {
+                true => none(),
+                false => {
+                    let c = self.rel_column(&x.rel, i)?;
+                    self.at(&c, &p)?
+                }
+            });
         }
         for c in &a.led {
-            cols.push(self.at(c, &p)?);
+            cols.push(match unread(cols.len()) {
+                true => none(),
+                false => self.at(c, &p)?,
+            });
         }
         let mut more = Vec::with_capacity(j.keep.len());
-        for i in &j.keep {
-            more.push(self.rel_column(&y.rel, *i)?);
+        for (k, i) in j.keep.iter().enumerate() {
+            more.push(match unread(cols.len().saturating_add(k)) {
+                true => none(),
+                false => self.rel_column(&y.rel, *i)?,
+            });
         }
+        #[cfg(test)]
+        UNREAD.with(|n| n.set(n.get().saturating_add(j.unread.iter().filter(|u| **u).count())));
         let more = Rel {
             n: m,
             cols: more,
@@ -153,4 +170,10 @@ impl Run<'_, '_, '_> {
         };
         Ok(made.after(either(before, after), f.n))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The columns of natural joins that were not made, nobody reading them.
+    pub(in super::super) static UNREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

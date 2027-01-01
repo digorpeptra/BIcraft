@@ -6,7 +6,7 @@
 //! `cargo xtask oracle-gen overflow OUT.pbix CMDS.json LAYOUT.json`, then
 //! `bicraft-cli run --file CMDS.json` writes OUT.pbix (pages Num, Date, Legend, Few, Cats, Wide,
 //! Rows). Read it with `oracles/render-oracle/overflow.mjs`; what Desktop drew is in docs/dev/render.md
-//! ("Continuous axes past their points", "Categories past the plot's width", "Wide matrices")
+//! ("Continuous axes past their points", "Categories past the plot's width", "Tables and matrices")
 //! and `crates/engine/tests/desktop/overflow_g165.json`.
 
 use std::path::Path;

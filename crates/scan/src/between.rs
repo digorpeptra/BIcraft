@@ -4,8 +4,7 @@
 //! Role: filter row (fast-path)
 //!
 //! The groups' limits are known before the scan, so a row is read once, whatever the number of
-//! different values: no group of a value and a member is made (`docs/dev/storage-engine.md`, "Rows beside a
-//! value of their group").
+//! different values: no group of a value and a member is made (`docs/dev/engine.md`, "Ranks and places in a group").
 
 use crate::onepass::Added;
 use crate::wide::wide;
@@ -19,8 +18,8 @@ use bicraft_env::seams::Seam;
 pub enum Beside<'a> {
     /// By the codes of a column; a NaN is within no limits.
     Codes(Col<'a>, &'a [f64]),
-    /// One a row, as [`RealValues::by_rows`] has them; whether a row without one is compared as zero, or is within none.
-    Rows(&'a [f64], bool),
+    /// One a row ([`RealValues::in_rows`]); whether a row without one is compared as zero, or is within none.
+    Rows(&'a RealValues, bool),
     /// What the ids of a column stand for ([`Even`]).
     Even(Even<'a>),
 }
@@ -105,7 +104,7 @@ fn judged(
             }
         }
         Beside::Rows(values, blank) => {
-            let own = values.get(from..).unwrap_or(&[]);
+            let own = values.rows_at(from, out.len(), own);
             for ((kept, group), x) in out.iter_mut().zip(groups).zip(own) {
                 if let Some((least, most)) = limits.get(*group as usize) {
                     let some = blank | (x.to_bits() != RealValues::NONE.to_bits());
@@ -279,7 +278,7 @@ pub fn sums_between(
 mod tests {
     use super::*;
     use crate::sums::IdValues;
-    use crate::{ByValue, KeyPart, Span};
+    use crate::{ByValue, KeyPart, RowForm, Span};
 
     /// Rows over several morsels, each beside the limits of its group: what reading them one by one gives.
     #[test]
@@ -305,10 +304,19 @@ mod tests {
         let kept = rows_between(rows, &key, Beside::Codes(Col::Plain(&codes), &values), &limits).unwrap();
         // (the same one a row, the value that is none as a row without one)
         let none = |x: f64| if x.is_nan() { RealValues::NONE } else { x };
-        let each: Vec<f64> = codes.iter().map(|c| none(values[*c as usize])).collect();
-        let by_row = rows_between(rows, &key, Beside::Rows(&each, false), &limits).unwrap();
-        assert_eq!(by_row, kept);
-        let as_zero = rows_between(rows, &key, Beside::Rows(&each, true), &limits).unwrap();
+        let by_code: Vec<Option<f64>> = values.iter().map(|x| RealValues::present(none(*x))).collect();
+        let grid = RealValues::grid(&by_code, rows).unwrap();
+        let forms = [RealValues::row_form(&by_code), RowForm::WHOLE].into_iter();
+        let each = [4, 8].into_iter().zip(forms).map(|(bytes, form)| {
+            let made = RealValues::beside(grid, &by_code, Col::Plain(&codes), form).unwrap();
+            assert_eq!(made.bytes(), rows * bytes);
+            let by_row = rows_between(rows, &key, Beside::Rows(&made, false), &limits).unwrap();
+            assert_eq!(by_row, kept);
+            rows_between(rows, &key, Beside::Rows(&made, true), &limits).unwrap()
+        });
+        let each: Vec<Vec<bool>> = each.collect();
+        assert_eq!(each[0], each[1]);
+        let as_zero = &each[0];
         for ((k, code), group) in as_zero.iter().zip(&codes).zip(&groups) {
             let (x, (least, most)) = (values[*code as usize], limits[*group as usize]);
             let x = if x.is_nan() { 0.0 } else { x };

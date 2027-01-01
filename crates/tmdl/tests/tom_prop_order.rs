@@ -5,14 +5,19 @@
 //! model (built and serialized through TOM by the maintainers' development oracles;
 //! docs/formats/tmdl.md "Property order"). The writer must give the same bytes whatever order
 //! the properties arrive in: commands append keys to `extra` in the order they run.
+//!
+//! `fixtures/tom-preview` is what a newer public TOM library (NuGet package Microsoft.AnalysisServices
+//! 19.120.4, asked on 2026-12-31) writes for our synthetic model of compatibility level 1000000,
+//! `crates/metadata/tests/engine/preview.bim` with a query group, a hierarchy, annotations and extended and
+//! changed properties beside them: the objects 17.0.87.18 did not know (G16).
 
 use std::path::Path;
 
 use bicraft_model::{Column, DataType, Properties, SemanticModel, Table};
 use serde_json::{Value, json};
 
-/// `(relative path, CRLF text)` for every file of `tom-props`, sorted by path.
-fn fixture() -> Vec<(String, String)> {
+/// `(relative path, CRLF text)` for every file of the fixture `name`, sorted by path.
+fn fixture(name: &str) -> Vec<(String, String)> {
     fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -31,7 +36,9 @@ fn fixture() -> Vec<(String, String)> {
             }
         }
     }
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tom-props");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
     let mut out = Vec::new();
     walk(&root, &root, &mut out);
     out.sort();
@@ -97,17 +104,21 @@ fn reverse_model(m: &mut SemanticModel) {
 
 #[test]
 fn every_property_is_written_in_tom_order() {
-    let docs = fixture();
-    let model = bicraft_tmdl::read_documents(&docs).unwrap();
-    assert_same(&docs, &bicraft_tmdl::write_documents(&model));
+    for name in ["tom-props", "tom-preview"] {
+        let docs = fixture(name);
+        let model = bicraft_tmdl::read_documents(&docs).unwrap();
+        assert_same(&docs, &bicraft_tmdl::write_documents(&model));
+    }
 }
 
 #[test]
 fn property_order_does_not_depend_on_input_order() {
-    let docs = fixture();
-    let mut model = bicraft_tmdl::read_documents(&docs).unwrap();
-    reverse_model(&mut model);
-    assert_same(&docs, &bicraft_tmdl::write_documents(&model));
+    for name in ["tom-props", "tom-preview"] {
+        let docs = fixture(name);
+        let mut model = bicraft_tmdl::read_documents(&docs).unwrap();
+        reverse_model(&mut model);
+        assert_same(&docs, &bicraft_tmdl::write_documents(&model));
+    }
 }
 
 /// The order a session gives: `column.add {hidden: true}`, then `column.set {is_key: true}` and

@@ -27,10 +27,11 @@ use crate::clear::Clear;
 use crate::inks::Ink;
 use crate::legends::Key;
 use crate::look::{Look, contrast, dim, mix, text_w};
+use crate::named::Named;
 use crate::room;
 use crate::spec::{
     Domain, Prim, TextOpts, civil_from_days, date_text, domain, dressed, fmt_fixed, inside, local_num,
-    parse_iso, r2, tick_decimals, unit_text,
+    parse_iso, r2, tick_decimals,
 };
 use crate::timeaxis::{MAX_TICKS, STEPS, Unit, approx_days, steps_of};
 use crate::visual_words;
@@ -230,6 +231,21 @@ fn pct_decimals(v: f64) -> u32 {
     if (v - v.round()).abs() < 0.05 { 0 } else { 1 }
 }
 
+/// The places of `xs` half a pixel or more after the one kept before.
+fn apart(xs: &[Vec<f64>]) -> HashSet<u64> {
+    let mut all: Vec<f64> = xs.iter().flatten().copied().collect();
+    all.sort_by(f64::total_cmp);
+    let mut last = f64::NEG_INFINITY;
+    all.retain(|x| {
+        let keep = x - last >= 0.5;
+        if keep {
+            last = *x;
+        }
+        keep
+    });
+    all.into_iter().map(f64::to_bits).collect()
+}
+
 fn path_p(points: &[(f64, f64)], stroke: &str, width: f64) -> Prim {
     Prim::Path {
         points: points.iter().map(|(x, y)| (r2(*x), r2(*y))).collect(),
@@ -254,7 +270,7 @@ fn shade(
     sy: &dyn Fn(f64) -> f64,
     color_of: &dyn Fn(i32) -> Option<String>,
     opacity: f64,
-    signed: bool,
+    inks: [Ink; 2],
 ) {
     let mut top: Vec<(f64, f64)> = Vec::new();
     let mut bot: Vec<(f64, f64)> = Vec::new();
@@ -269,10 +285,8 @@ fn shade(
             let mut shape = top.clone();
             shape.extend(bot.iter().rev().copied());
             let m = poly(&shape, &c, opacity);
-            p.push(match (signed, *sign > 0) {
-                (false, _) => m,
-                (true, up) => m.inked(Ink::Veil(if up { 1 } else { 2 })),
-            });
+            let [up, down] = inks;
+            p.push(m.inked(if *sign > 0 { up } else { down }));
         }
         top.clear();
         bot.clear();
@@ -332,6 +346,10 @@ fn emit(
     if dashed {
         dashes(p, pp, stroke, pens.2, 6.0, 4.0);
     } else {
+        let ink = match (ink, ruled) {
+            (Ink::Dash(n), Some(r)) => Ink::Ruled(n, r),
+            _ => ink,
+        };
         p.push(path_p(pp, stroke, pens.2).inked(ink));
     }
 }
@@ -682,6 +700,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         Kind::Number => bands::number(s),
         Kind::Category => {
             let name = respelled(
+                o,
                 std::slice::from_ref(&s.to_string()),
                 cats.iter().map(String::as_str),
             )
@@ -713,7 +732,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         None
     } else {
         // a name typed in another case is the same series (a measure's name too)
-        let name = respelled(std::slice::from_ref(&chosen), series.iter().map(String::as_str)).pop();
+        let name = respelled(
+            o,
+            std::slice::from_ref(&chosen),
+            series.iter().map(String::as_str),
+        )
+        .pop();
         series.iter().position(|s| Some(s) == name.as_ref())
     };
     // one series in colour, the others in grey: the one named, else the one that changed most
@@ -741,6 +765,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         Some(at) if story => k.led_at(at, !at_ends),
         _ => k.led_by(series.iter().map(String::as_str)),
     };
+    let by_name = Named::of(&k);
     // a series' own colour (`seriesColor1`…), else the line colour of one unnamed series, else
     // the palette's
     let colors: Vec<String> = (0..series.len())
@@ -753,7 +778,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             } else {
                 k.color(i)
             };
-            opt_color(o, &format!("seriesColor{}", i + 1), &def)
+            let own = opt_color(o, &format!("seriesColor{}", i + 1), &def);
+            by_name.ink(series.get(i).map_or("", String::as_str), own)
         })
         .collect();
     k.push_card(&mut out.prims, w, h);
@@ -764,6 +790,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         let size = (w, h);
         legend_aside(
             &mut out,
+            input,
             &k,
             place,
             &lg_title,
@@ -801,13 +828,16 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         );
         top = PAD + legend_row;
     }
+    let format = super::waterfall::format_at(input, 2);
+    let unit = super::unit_of(input, &format, lang);
+    let short = |v: f64| unit.short(v, &format, lang);
     // a value as its label writes it
     let written = |v: f64, own: Option<&String>| {
         if percent {
             pct_text(v, pct_decimals(v), lang)
         } else {
-            let auto = || own.cloned().unwrap_or_else(|| compact(v, None, lang));
-            unit_text(&tl, v, max_abs, lang, auto())
+            let auto = || own.cloned().unwrap_or_else(|| short(v));
+            unit.label(&tl, v, max_abs, lang, auto())
         }
     };
     // which series is in colour, and why when the author named none
@@ -898,13 +928,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             if percent {
                 pct_text(*t, tick_decimals(yd.step), lang)
             } else {
-                unit_text(
-                    &ty,
-                    *t,
-                    max_abs,
-                    lang,
-                    compact(*t, Some(tick_decimals(yd.step)), lang),
-                )
+                unit.tick(&ty, *t, yd.step, max_abs, lang, true)
             }
         })
         .collect();
@@ -1123,6 +1147,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     events.draw(
         p,
         &mut hits,
+        &mut out.events,
         &mut clear,
         pts.len(),
         (&k, input, lang),
@@ -1131,7 +1156,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         mid,
     );
     // shading beyond the threshold and between the two measures
-    for t in &thresholds {
+    for (i, t) in thresholds.iter().enumerate() {
         for (si, l) in pts.iter().enumerate() {
             let a: Vec<Option<f64>> = l.iter().map(|q| q.v).collect();
             let b: Vec<Option<f64>> = l.iter().map(|_| Some(t.v)).collect();
@@ -1145,7 +1170,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 &sy,
                 &|s| (if above { s > 0 } else { s < 0 }).then(|| tc.clone()),
                 0.25,
-                false,
+                [Ink::Veil(5 + i); 2],
             );
         }
     }
@@ -1161,7 +1186,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 &sy,
                 &|s| Some(if s > 0 { band_up.clone() } else { band_down.clone() }),
                 band_opacity,
-                true,
+                [Ink::Veil(1), Ink::Veil(2)],
             );
         }
     }
@@ -1376,7 +1401,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         let s = if percent {
             pct_text(t.v, pct_decimals(t.v), lang)
         } else {
-            compact(t.v, None, lang)
+            short(t.v)
         };
         if k.earlier {
             p.push(text(
@@ -1464,7 +1489,30 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
         _ => None,
     };
-    out.plot = hit_points.then_some((x0, y0, x1 - x0, y1 - y0));
+    out.plot = Some((x0, y0, x1 - x0, y1 - y0));
+    if !hit_points {
+        // what the pointer reads between them: one category every half pixel is enough
+        let seen = apart(&xs);
+        for (si, l) in pts.iter().enumerate() {
+            for (i, q) in l.iter().enumerate() {
+                let (Some(v), Some(x)) = (q.v, xs_of(si).get(i).filter(|x| seen.contains(&x.to_bits())))
+                else {
+                    continue;
+                };
+                let mut hit = json!({"row": q.row, "prim": 0, "series": si, "point": i});
+                if is_other(si) {
+                    hit["other"] = json!(true);
+                    hit["value"] = json!(q.sum);
+                }
+                out.near.push(super::Near {
+                    x: x - x0,
+                    y: sy(v) - y0,
+                    color: color_of(si),
+                    hit,
+                });
+            }
+        }
+    }
     for (si, l) in pts.iter().enumerate() {
         if !hit_points {
             if let (Some(Some(fp)), Some(q)) = (first_prim.get(si), l.first()) {
@@ -1785,94 +1833,58 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     out
 }
 
-/// Records the plot `area` of a drawn Line / Area+ whose points are `out`'s hits, one target
-/// each, so that any height of it reads the point nearest in x (G332, [`crate::hover`]): the axis
-/// value as the head, then each series' value there. Each target takes its stop.
+/// Records the plot `area` of a drawn Line / Area+ so that any height of it reads the point nearest in x (G332,
+/// [`crate::hover`]): the axis value as the head, then each series' value there. Its points are `out`'s hits, one
+/// target each, which takes its stop; past [`MAX_HIT_POINTS`] they are `out.near`, and a target is a whole line.
 pub(super) fn stops(
     cv: &mut crate::canvas::Canvas,
-    out: &Out,
+    (kind, input, out): (&str, &Value, &Out),
     area: (f64, f64, f64, f64),
     targets: &mut [crate::own_hits::Target],
     ds: &crate::data::Dataset,
     ctx: &crate::data::Ctx<'_>,
 ) {
-    use crate::hover::{MAX_ROWS as MAX_TIP, Plot, Stop};
+    use crate::hover::{LINE, LinePoint};
     use crate::own_hits::role_col;
-    let axis = role_col(ds, "axis");
-    let named = role_col(ds, "series").is_some();
-    let mut at: Vec<(f32, usize)> = Vec::new();
-    // (a mark of events is over the plot, not a point of a line)
-    let events: HashSet<u64> = out
-        .hits
-        .iter()
-        .filter(|h| h.get("events").is_some())
-        .filter_map(|h| h.get("prim").and_then(Value::as_u64))
-        .collect();
-    for (t, target) in targets.iter().enumerate() {
-        if target
-            .prims
-            .first()
-            .is_some_and(|p| events.contains(&(*p as u64)))
-        {
-            continue;
+    let kinds = (role_col(ds, "axis").is_some(), role_col(ds, "series").is_some());
+    let wide = (area.0 as f32, area.1 as f32, area.2 as f32, area.3 as f32);
+    if !out.near.is_empty() {
+        let read = Out {
+            hits: out.near.iter().map(|q| q.hit.clone()).collect(),
+            ..Out::default()
+        };
+        let read = super::row_targets(kind, input, &read, ds, ctx);
+        let points = out.near.iter().enumerate().filter_map(|(of, q)| {
+            Some(LinePoint {
+                x: (area.0 + q.x) as f32,
+                y: (area.1 + q.y) as f32,
+                color: crate::canvas::Rgb::from_value(&json!(q.color))?,
+                of,
+            })
+        });
+        let plot = u32::try_from(cv.plots.len()).ok();
+        let tip = |of: usize| read.get(of).map_or(&[][..], |t| t.tip.as_slice());
+        crate::hover::record_points(cv, ctx, wide, points.collect(), &tip, kinds);
+        for t in targets.iter_mut().filter(|t| t.event.is_none()) {
+            t.stop = plot.map(|p| (p, LINE));
         }
-        let point = target.prims.first().and_then(|p| out.prims.get(*p));
-        if let Some((x, _, _)) = point.and_then(mark_at) {
-            at.push((x, t));
-        }
-    }
-    at.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let Ok(plot) = u32::try_from(cv.plots.len()) else {
         return;
-    };
-    let mut stops: Vec<Stop> = Vec::new();
-    for (x, t) in at {
-        let Some(target) = targets.get_mut(t) else {
-            continue;
-        };
-        let mark = target.prims.first().and_then(|p| out.prims.get(*p));
-        let Some((_, y, color)) = mark.and_then(mark_at) else {
-            continue;
-        };
-        if stops.last().is_none_or(|s| (s.x - x).abs() > 0.05) {
-            stops.push(Stop {
-                x,
-                head: target.tip.first().filter(|_| axis.is_some()).map(|l| l.1.clone()),
-                ..Stop::default()
-            });
-        }
-        let k = stops.len().saturating_sub(1);
-        let Some(stop) = stops.get_mut(k) else { continue };
-        target.stop = u32::try_from(k).ok().map(|k| (plot, k));
-        let painted = color.shown();
-        stop.dots.push((y, [painted.0, painted.1, painted.2]));
-        // the point's lines after its axis value; its series' name stands for the measure's
-        let mut lines: Vec<(String, String)> = target
-            .tip
-            .iter()
-            .skip(usize::from(axis.is_some()))
-            .cloned()
-            .collect();
-        if named && lines.len() > 1 {
-            let name = lines.remove(0).1;
-            if let Some(l) = lines.first_mut() {
-                l.0 = name;
-            }
-        }
-        for (n, l) in lines.into_iter().enumerate() {
-            if stop.rows.len() >= MAX_TIP {
-                break;
-            }
-            stop.rows.push(l);
-            stop.marks.push((n == 0).then_some([color.0, color.1, color.2]));
+    }
+    // (a mark of events is over the plot, not a point of a line)
+    let points = targets.iter().enumerate().filter(|(_, t)| t.event.is_none());
+    let points: Vec<LinePoint> = points
+        .filter_map(|(of, t)| {
+            let (x, y, color) = mark_at(out.prims.get(*t.prims.first()?)?)?;
+            Some(LinePoint { x, y, color, of })
+        })
+        .collect();
+    let tip = |of: usize| targets.get(of).map_or(&[][..], |t| t.tip.as_slice());
+    let at = crate::hover::record_points(cv, ctx, wide, points, &tip, kinds);
+    for (of, stop) in at {
+        if let Some(t) = targets.get_mut(of) {
+            t.stop = Some(stop);
         }
     }
-    cv.plot(Plot {
-        visual: ctx.ix.page_visual().1,
-        area: (area.0 as f32, area.1 as f32, area.2 as f32, area.3 as f32),
-        guide: [0; 3],
-        stops,
-    });
 }
 
 /// A point's mark: its centre and its colour.

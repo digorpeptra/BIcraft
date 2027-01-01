@@ -522,9 +522,9 @@ const AXIS_KEYS: &[&str] = &[
     "color",
     "invert",
     "type",
-    "label_angle",
-    "ticks",
 ];
+/// Settings asked for that an axis of Power BI Desktop does not have.
+const NOT_OF_AXES: &[&str] = &["label_angle", "ticks"];
 const DISPLAY_UNITS: &[(&str, f64)] = &[
     ("auto", 0.0),
     ("none", 1.0),
@@ -629,6 +629,17 @@ fn axis_props(at: &AxisAt) -> Vec<String> {
     out
 }
 
+/// Refuses what Power BI Desktop has no setting for, with why.
+fn no_such_setting(o: &Map<String, Value>, what: &str) -> Result<(), String> {
+    match o.keys().find(|k| NOT_OF_AXES.contains(&k.as_str())) {
+        Some(k) => Err(format!(
+            "{what}.{k}: Power BI Desktop has no such axis setting (axis labels rotate automatically and tick \
+             marks are not configurable)"
+        )),
+        None => Ok(()),
+    }
+}
+
 fn parse_axis(
     vt: Option<&str>,
     axis: &str,
@@ -642,6 +653,7 @@ fn parse_axis(
         return Ok((at, ops));
     }
     let o = as_object(spec, &what)?;
+    no_such_setting(o, &what)?;
     check_keys(o, AXIS_KEYS, &what)?;
     let mut ops: Vec<PropOp> = Vec::new();
     let integer = |p: &str, d: bool| integer_prop(vt, at.object, p, d);
@@ -851,13 +863,7 @@ fn parse_axis(
                         .transpose()?,
                 );
             }
-            // `label_angle`, `ticks`
-            _ => {
-                return Err(format!(
-                    "{w}: Power BI Desktop has no such axis setting (axis labels rotate automatically \
-                     and tick marks are not configurable)"
-                ));
-            }
+            _ => return Err(format!("{w}: not a setting of an axis")),
         }
     }
     check_ops(vt, at.object, &ops)?;
@@ -2217,6 +2223,9 @@ fn rest(p: &Value, drop: &[&str]) -> Map<String, Value> {
 pub(crate) fn visual_axis(s: &mut Session, p: &Value) -> Result<Value, String> {
     let mut allowed = vec!["page", "visual", "axis", "clear"];
     allowed.extend_from_slice(AXIS_KEYS);
+    if let Some(o) = p.as_object() {
+        no_such_setting(o, "visual.axis")?;
+    }
     allow(p, &allowed)?;
     let axis = str_param(p, "axis")?.to_ascii_lowercase();
     let clear = opt_bool(p, "clear")?.unwrap_or(false);
@@ -3185,8 +3194,14 @@ pub(crate) fn visual_rename_group(s: &mut Session, p: &Value) -> Result<Value, S
 
 /// `visual.tab_order`: the keyboard (tab) order of the visuals listed, in that order.
 pub(crate) fn visual_tab_order(s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["page", "visuals"])?;
+    allow(p, &["page", "visuals", "layout"])?;
     let key = str_param(p, "page")?;
+    let phone = match p.get("layout") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(l)) if l == "desktop" => false,
+        Some(Value::String(l)) if l == "mobile" => true,
+        Some(_) => return Err("`layout` must be \"desktop\" or \"mobile\"".into()),
+    };
     let Some(Value::Array(list)) = p.get("visuals") else {
         return Err("missing `visuals`: the visual names in tab order".into());
     };
@@ -3203,7 +3218,9 @@ pub(crate) fn visual_tab_order(s: &mut Session, p: &Value) -> Result<Value, Stri
     }
     let (_, r) = parts(s)?;
     let pi = page_index(r, key)?;
-    let (page_name, changed, out) = {
+    let (page_name, changed, out) = if phone {
+        mobile::tab_order(r, pi, &names)?
+    } else {
         let page = page_at_mut(r, pi)?;
         let page_name = page.name.clone();
         let mut idx = Vec::with_capacity(names.len());
@@ -3237,8 +3254,8 @@ mod mobile;
 #[cfg(test)]
 pub(crate) use mobile::mobile_position;
 pub(crate) use mobile::{
-    clip_mobile, clip_mobile_docs, merged_visual, mobile_doc, mobile_snapshot, place_pasted, visual_mobile,
-    visual_mobile_auto, visual_mobile_format, visual_mobile_remove_all,
+    clip_mobile, clip_mobile_docs, conditional_on_phone, merged_visual, mobile_doc, mobile_snapshot,
+    place_pasted, visual_mobile, visual_mobile_auto, visual_mobile_format, visual_mobile_remove_all,
 };
 
 #[path = "visual_extras_bars.rs"]

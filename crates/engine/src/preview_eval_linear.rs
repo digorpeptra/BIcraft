@@ -1,5 +1,5 @@
-//! Row iterators whose expression is a sum of exact products (`docs/dev/storage-engine.md`, "Grouped
-//! row iterators"): `SUMX(T, T[a] - T[q] * RELATED(P[b]))`, with parentheses, signs, constants and
+//! Row iterators whose expression is a sum of exact products (`docs/dev/engine.md`, "Expressions computed by
+//! blocks"): `SUMX(T, T[a] - T[q] * RELATED(P[b]))`, with parentheses, signs, constants and
 //! more terms, computed as one grouped scan per term instead of once per combination of the
 //! values the expression reads.
 //!
@@ -42,10 +42,8 @@ use bicraft_scan::pool::Once as _;
 
 use super::super::Bind;
 use super::super::currency::Kind;
-use super::iterx::{Fused, KPart, Kept, MAX_CELLS, hit, off};
-use super::{
-    Acc, Agg, ColId, Engine, Entry, EntryKey, FCtx, Fail, PredSet, Scope, TabId, V, folds, rel_key, trace,
-};
+use super::iterx::{Fused, KPart, Kept, MAX_CELLS, off};
+use super::{Acc, Agg, ColId, Engine, Entry, EntryKey, FCtx, Fail, PredSet, Scope, TabId, V, rel_key, trace};
 use crate::preview::bound;
 
 /// Most terms of an expression.
@@ -53,10 +51,6 @@ const MAX_TERMS: usize = 8;
 
 /// Most columns of a term.
 const MAX_FACTORS: usize = 8;
-
-/// Most groups of one term's scan shared by cells evaluated one by one: beyond, the filter on the
-/// column with the most codes restricts the scan instead of grouping it.
-const MAX_SHARED_GROUPS: usize = 1 << 22;
 
 /// Rows for each group of a term's scan that make it cost less than computing the expression on vectors, and
 /// groups that are few whatever the rows.
@@ -325,56 +319,6 @@ impl Engine<'_, '_> {
         }))
     }
 
-    /// `f(T, e)` (or `f(FILTER(T, p), e)`, `p` reading the one column `pred` gives) in the filter
-    /// context of `s`, `e` a sum of terms: from sums grouped by the columns the context filters,
-    /// shared with the other cells of a visual. `None`: another path.
-    pub(super) fn terms_total(
-        &mut self,
-        f: &str,
-        body: &Expr,
-        pred: Option<(&Expr, ColId)>,
-        t: TabId,
-        s: &Scope,
-    ) -> Result<Option<V>, Fail> {
-        let Some(agg) = terms_agg(f).filter(|_| !off()) else {
-            return Ok(None);
-        };
-        let Some(terms) = self.linear_terms(body, t, s, s.fc, 0)? else {
-            return Ok(None);
-        };
-        let Some(c) = column_of(&terms) else {
-            return Ok(None);
-        };
-        let keep = match pred {
-            None => None,
-            Some((pe, c)) => match self.keep_codes(pe, t, c, s, s.fc)? {
-                Some(k) => Some((c, Arc::new(k))),
-                None => return Ok(None),
-            },
-        };
-        let (mut keys, mut base) = self.split_filters(s.fc, t, 0)?;
-        let n = self.rows(t)?;
-        let cells = loop {
-            let cells: Vec<KPart> = keys.iter().map(|(g, _, l, _)| (*g, Arc::clone(l))).collect();
-            if folds(&keys, 1, n) && self.terms_fit(&terms, t, s.fc, &cells)? {
-                break cells;
-            }
-            if !self.drop_largest(&mut keys, &mut base) {
-                return Ok(None);
-            }
-        };
-        let rows = Kept { t, n, base, keep };
-        let Some(e) = self.terms_entry(agg, &terms, &rows, s.fc, &cells)? else {
-            return Ok(None);
-        };
-        let sets: Vec<Vec<u32>> = keys.into_iter().map(|(_, set, _, _)| set).collect();
-        let groups = e.groups_of(&sets);
-        self.tick(groups.len().max(1))?;
-        let d = self.col(c)?;
-        hit(2);
-        self.fold(agg, c, &d, &e, &groups).map(Some)
-    }
-
     /// Whether no term's scan has more than `most` groups: past as many as rows, most rows meet a group of
     /// their own, and reading them by blocks costs less.
     pub(super) fn terms_are_few(
@@ -388,23 +332,6 @@ impl Engine<'_, '_> {
         for x in terms {
             let groups = self.term_key(x, t, fc, cells)?.and_then(|(_, f)| f.groups());
             if groups.is_none_or(|g| g > most) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    /// Whether the cells and every term's groups are few enough to share.
-    fn terms_fit(&mut self, terms: &[Term], t: TabId, fc: &FCtx, cells: &[KPart]) -> Result<bool, Fail> {
-        if cell_count(cells, 0).is_none() {
-            return Ok(false);
-        }
-        for x in terms {
-            let fits = self
-                .term_key(x, t, fc, cells)?
-                .and_then(|(_, f)| f.groups())
-                .is_some_and(|g| g <= bound(MAX_SHARED_GROUPS, 8));
-            if !fits {
                 return Ok(false);
             }
         }

@@ -1,5 +1,5 @@
 //! A filter table over columns of several tables whose rows are not every combination of their values
-//! (`docs/dev/storage-engine.md`, "Values kept together"; G491): the ranges and years a visual
+//! (`docs/dev/engine.md`, "Filters on several columns together"; G491): the ranges and years a visual
 //! filtered by a measure keeps, `TREATAS({("A", 2024), ("B", 2025)}, Product[Range], 'Date'[Year])`.
 //! Role: filter table column
 //!
@@ -104,6 +104,8 @@ impl Together {
         match &self.kept {
             Kept::Listed(kept) => kept.clone(),
             Kept::Numbered(kept) => {
+                #[cfg(test)]
+                WRITTEN.with(|n| n.set(n.get().saturating_add(1)));
                 let columns = kept.columns();
                 let row = |i: usize| columns.iter().filter_map(|c| c.get(i).copied()).collect();
                 (0..kept.len()).map(row).collect()
@@ -788,12 +790,14 @@ impl GroupsHeld {
 fn filters_over(fc: &FCtx, groups: &[ColId]) -> Vec<(Vec<usize>, Together)> {
     let mut filters = Vec::new();
     for f in &fc.filters {
-        if let FKind::Together(k) = &f.kind {
+        let FKind::Together(k) = &f.kind else {
+            continue;
+        };
+        // (one of them, or none, says nothing of these together: its combinations are not gone through)
+        if k.cols.iter().filter(|c| groups.contains(c)).count() > 1 {
             let part = k.part(|c| groups.contains(c));
-            if part.cols.len() > 1 {
-                let at = |c: &ColId| groups.iter().position(|g| g == c);
-                filters.push((part.cols.iter().filter_map(at).collect(), part));
-            }
+            let at = |c: &ColId| groups.iter().position(|g| g == c);
+            filters.push((part.cols.iter().filter_map(at).collect(), part));
         }
     }
     filters
@@ -803,4 +807,6 @@ fn filters_over(fc: &FCtx, groups: &[ColId]) -> Vec<(Vec<usize>, Together)> {
 thread_local! {
     /// How many filter tables were read as codes on this thread.
     pub(super) static CODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many filters that are numbers had their combinations written out on this thread.
+    pub(super) static WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

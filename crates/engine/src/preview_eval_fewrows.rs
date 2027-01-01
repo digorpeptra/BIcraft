@@ -1,5 +1,5 @@
 //! A few rows of a table, read alone: the codes they give the columns of a grouping, the groups they make
-//! and the aggregations of those (`docs/dev/storage-engine.md`, "The first rows of many groups").
+//! and the aggregations of those (`docs/dev/engine.md`, "Lists of rows").
 //!
 //! The first groups of a table visual are held by a few thousand rows of ten million. Each scan under the
 //! filters that leave them reads every row again to find them, and the combinations of a dimension's columns

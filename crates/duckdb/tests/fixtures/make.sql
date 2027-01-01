@@ -560,7 +560,7 @@ USE memory;
 DETACH f;
 -- moretypes.duckdb and moretypes.duckdb.wal: TIME_NS, TIME WITH TIME ZONE, BIT and BIGNUM, alone
 -- and inside a LIST and a STRUCT, over two row groups with default compressions, then edge rows
--- left in the .wal; tables geo and var, a GEOMETRY and a VARIANT column BIcraft does not read. The answers
+-- left in the .wal; tables geo and var, a GEOMETRY and a VARIANT column. The answers
 -- DuckDB gives for every row of m are written to moretypes.csv. Runs after the wal section, whose
 -- settings (no checkpoint on shutdown) it keeps.
 ATTACH 'moretypes.duckdb' AS f (BLOCK_SIZE 16384, STORAGE_VERSION 'v1.5.0', ROW_GROUP_SIZE 2048);

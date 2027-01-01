@@ -94,9 +94,22 @@ fn literal(v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
         Literal::Int(n) => n.to_string(),
+        Literal::DateTime {
+            year,
+            month,
+            day,
+            millis,
+            offset_minutes: None,
+        } => {
+            let (s, ms) = (millis / 1000, millis % 1000);
+            let (h, mi, s) = (s / 3600, s / 60 % 60, s % 60);
+            format!("make_timestamp({year}, {month}, {day}, {h}, {mi}, {s}.{ms:03})")
+        }
         Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) => {
             return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into());
         }
+        Literal::Fraction { digits, float: true } => format!("'{digits}'::float8"),
+        Literal::Fraction { digits, .. } => digits.clone(),
         Literal::Text(t) => text_literal(t)?,
         Literal::Date { year, month, day } => format!("make_date({year}, {month}, {day})"),
     })
@@ -158,6 +171,18 @@ impl Dialect for Pg {
     fn scope(&mut self, columns: &[RemoteColumn]) {
         let may = |c: &&RemoteColumn| matches!(c.ty, RemoteType::Double | RemoteType::Decimal);
         self.may_be_nan = columns.iter().filter(may).map(|c| c.name.clone()).collect();
+    }
+
+    fn scoped(
+        &mut self,
+        columns: &[RemoteColumn],
+        write: &mut dyn FnMut(&mut dyn Dialect) -> Result<String, String>,
+    ) -> Option<Result<String, String>> {
+        let before = std::mem::take(&mut self.may_be_nan);
+        self.scope(columns);
+        let written = write(self);
+        self.may_be_nan = before;
+        Some(written)
     }
 
     fn ordered(&self, column: &str, op: CmpOp, comparison: String) -> String {
@@ -473,6 +498,11 @@ fn grouped<D: Dialect>(
                     Texts::Redshift => redshift_text(t),
                     Texts::Vertica => chr_text(t, "Vertica"),
                 };
+                let date = |v: &Literal| match texts {
+                    Texts::Pg => literal(v),
+                    Texts::Redshift => Redshift.literal(v),
+                    Texts::Vertica => Vertica.literal(v),
+                };
                 let w = RowSql {
                     ident: &ident,
                     value: &value,
@@ -484,6 +514,8 @@ fn grouped<D: Dialect>(
                     function: &|f| f,
                     text: &text,
                     text_column: &text_column,
+                    date: &date,
+                    date_column: &|c: &RemoteColumn| ident(&c.name),
                     nan: match texts {
                         // (Vertica compares NaN as M does; Redshift has not been asked)
                         Texts::Pg => "'NaN'",
@@ -709,6 +741,43 @@ mod tests {
             sql_text::predicate(&mut Pg::default(), &p).unwrap(),
             "CASE WHEN (UPPER(RTRIM(\"c\") COLLATE \"C\") IN ('O''NEIL') OR (\"c\" COLLATE \"C\") ~ '[^ -~]') THEN 0 ELSE 1 END = 1"
         );
+    }
+
+    /// The key of a row that a condition keeps of another table, a number that is not whole, a moment.
+    #[test]
+    fn keys_of_another_table_fractions_and_moments() {
+        let at = |column: &str, value| Pred::Compare {
+            column: column.into(),
+            op: CmpOp::Ge,
+            value,
+        };
+        let fraction = |digits: &str, float| Literal::Fraction {
+            digits: digits.into(),
+            float,
+        };
+        let among = Pred::Among {
+            column: "k".into(),
+            table: "T".into(),
+            key: "id".into(),
+            columns: Vec::new(),
+            filter: vec![Pred::NotNull("id".into()), at("w", fraction("2.5", true))],
+        };
+        let moment = Literal::DateTime {
+            year: 2024,
+            month: 2,
+            day: 29,
+            millis: 45_296_007,
+            offset_minutes: None,
+        };
+        let sql = sql_text::predicate(&mut Pg::default(), &among).unwrap();
+        assert_eq!(
+            sql,
+            "\"k\" IN (SELECT \"id\" FROM T WHERE \"id\" IS NOT NULL AND \"w\" >= '2.5'::float8)"
+        );
+        let sql = sql_text::predicate(&mut Pg::default(), &at("a", fraction("2.5", false))).unwrap();
+        assert_eq!(sql, "\"a\" >= 2.5");
+        let sql = sql_text::predicate(&mut Pg::default(), &at("m", moment)).unwrap();
+        assert_eq!(sql, "\"m\" >= make_timestamp(2024, 2, 29, 12, 34, 56.007)");
     }
 
     #[test]

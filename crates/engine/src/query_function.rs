@@ -1,5 +1,5 @@
 //! Create function tied to its sample query, as Power BI Desktop 2.161.851.0 (Store) writes it
-//! (gap G190; docs/formats/data-sources.md, *Create function*; corpus
+//! (gap G190; docs/formats/model-objects.md, *Power Query: Create function*; corpus
 //! `crates/engine/tests/desktop/pq_g67.json`).
 //! Role: create m-expression query parameter
 //!
@@ -10,6 +10,7 @@
 //! - When the sample changes (Close & Apply), the function is written anew from it; a rename of
 //!   the sample follows into the binding; a function whose own text is changed loses it.
 
+use bicraft_model::NameCase;
 use bicraft_model::{NamedExpression, SemanticModel};
 use serde_json::{Value, json};
 
@@ -90,7 +91,7 @@ pub(crate) fn query_m<'m>(m: &'m SemanticModel, name: &str) -> Option<&'m str> {
     }
     m.tables
         .iter()
-        .find(|t| t.name.eq_ignore_ascii_case(name))?
+        .find(|t| t.name.same_name(name))?
         .partitions
         .iter()
         .find(|p| crate::mquery::is_m(&p.source_type))?

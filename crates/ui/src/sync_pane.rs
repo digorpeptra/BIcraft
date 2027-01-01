@@ -76,7 +76,9 @@ fn rows(app: &App) -> Option<Vec<Seg>> {
             .into_iter()
             .flatten()
         {
-            if v.get("type").and_then(Value::as_str) != Some("slicer") {
+            // the engine's rule (`preview::filters::is_slicer`): every kind of slicer, BIcraft's too
+            let kind = v.get("type").and_then(Value::as_str).unwrap_or_default();
+            if !kind.to_ascii_lowercase().contains("slicer") {
                 continue;
             }
             let Some(visual) = v.get("name").and_then(Value::as_str) else {

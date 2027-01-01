@@ -1,4 +1,4 @@
-//! Measure-bound visual properties (`docs/dev/view-snapshot.md`, "Bound values"): the dynamic values
+//! Measure-bound visual properties (`docs/dev/interface.md`, "Values bound to a measure"): the dynamic values
 //! of text box runs, a button's text and fill, a visual's title and subtitle, the conditional
 //! (fx) destination and tooltip of a button's, image's or shape's action. Desktop evaluates
 //! each measure in the visual's filter context (report, page and visual filters, slicers) without
@@ -11,7 +11,7 @@
 //! `preview` instead of drawing it as if it were complete.
 
 use bicraft_model::SemanticModel;
-use bicraft_report::{FieldBinding, FieldRef, Visual};
+use bicraft_report::{FieldBinding, FieldRef, Report, Visual};
 use serde_json::{Map, Value, json};
 
 /// Most bound values read for one visual.
@@ -262,6 +262,20 @@ pub(crate) fn x_ends(v: &Visual) -> Vec<(&'static str, FieldRef)> {
     ends.collect()
 }
 
+/// [`fields`] of `v` on page `page`, then the measures that only its phone layout binds
+/// (`visual.mobile_format`): what one evaluation gives both.
+pub(crate) fn fields_shown(r: &Report, page: &str, v: &Visual) -> Vec<(Slot, FieldRef)> {
+    let mut out = fields(v);
+    if let Some(doc) = crate::visual_extras::mobile_doc(r, page, &v.name) {
+        for (slot, f) in fields(&crate::visual_extras::merged_visual(v, &doc)) {
+            if out.len() < MAX_BOUND && !out.iter().any(|(_, x)| *x == f) {
+                out.push((slot, f));
+            }
+        }
+    }
+    out
+}
+
 /// The distinct fields of `bound`, in order (the columns of the synthetic visual).
 fn distinct(bound: &[(Slot, FieldRef)]) -> Vec<FieldRef> {
     let mut out: Vec<FieldRef> = Vec::new();
@@ -370,10 +384,12 @@ fn display(v: &Value, fmt: Option<&str>, loc: &bicraft_locale::Locale) -> String
 }
 
 /// Puts the bound values of `v` (`data`: the synthetic visual's `visual.data`, `None` when it
-/// was not computed) into its snapshot object `o`.
+/// was not computed) into its snapshot object `o`. `asked`: the values `data` was asked for, those of
+/// `v` among them ([`fields`], [`fields_shown`]).
 pub(crate) fn apply(
     o: &mut Map<String, Value>,
     v: &Visual,
+    asked: &[(Slot, FieldRef)],
     data: Option<&Value>,
     model: Option<&SemanticModel>,
 ) {
@@ -381,7 +397,7 @@ pub(crate) fn apply(
     if bound.is_empty() {
         return;
     }
-    let columns = distinct(&bound);
+    let columns = distinct(asked);
     if data.is_none() {
         // left to a later snapshot (`watch::data_pending`)
         o.insert("bound_pending".into(), json!(true));

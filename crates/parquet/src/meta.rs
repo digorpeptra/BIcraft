@@ -56,6 +56,8 @@ pub struct SchemaElement {
     pub converted: Option<i32>,
     pub scale: Option<i32>,
     pub precision: Option<i32>,
+    /// The number its writer gave the field.
+    pub field_id: Option<i32>,
     pub logical: Option<Logical>,
 }
 
@@ -231,6 +233,7 @@ fn schema_element(r: &mut Reader, t: u8) -> Result<SchemaElement> {
             6 => e.converted = Some(r.int_field(t)?),
             7 => e.scale = Some(r.int_field(t)?),
             8 => e.precision = Some(r.int_field(t)?),
+            9 => e.field_id = Some(r.int_field(t)?),
             10 => e.logical = logical(r, t)?,
             _ => r.skip(t)?,
         }

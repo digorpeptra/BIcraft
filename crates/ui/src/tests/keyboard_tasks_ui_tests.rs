@@ -1,5 +1,5 @@
-//! A report made with the keyboard alone (docs/dev/desktop.md, "Keyboard navigation and screen
-//! readers"), task by task: open a file, load a CSV file, add a visual and its fields, move, size and
+//! A report made with the keyboard alone (docs/dev/interface.md, "Moving the focus"), task by task: open a file,
+//! load a CSV file, add a visual and its fields, move, size and
 //! sort it, write its title, a measure, a filter, change page, use the panes, run a command by the
 //! palette, undo, save. Key presses only, never a pointer; after each one the focus is on a control
 //! of the window, in sight, with its ring ([`Keys::press`]).
@@ -566,4 +566,119 @@ fn a_button_that_greys_itself_gives_the_focus_to_its_neighbour() {
     let n = k.snap("/report/pages").as_array().map_or(0, Vec::len);
     assert!(n < 3, "undone");
     assert!(!k.on().starts_with("Undo ("), "{}", k.on());
+}
+
+/// G84: what a drag from a well to another does.
+#[test]
+fn a_field_goes_to_another_well_from_its_menu() {
+    let mut k = open(|| {
+        let mut s = shop();
+        let page = s.report.as_ref().unwrap().pages[0].clone();
+        let old = json!({"page": page.name, "visual": page.visuals[0].name});
+        s.execute("visual.remove", &old).unwrap();
+        let p = json!({"page": page.name, "visual_type": "clusteredColumnChart", "x": 20, "y": 20,
+                       "width": 400, "height": 300,
+                       "fields": [{"role": "Category", "field": "Sales[Product]"},
+                                  {"role": "Y", "field": "Sum(Sales[Amount])"}]});
+        s.execute("visual.add", &p).unwrap();
+        s
+    });
+    to_visual(&mut k);
+    k.section("Visualizations pane");
+    k.to(Key::Tab, "Product in X-axis");
+    k.press(Key::F10, Modifiers::SHIFT);
+    k.to(Key::ArrowDown, "Move to");
+    k.key(Key::Enter);
+    k.to(Key::ArrowDown, "Legend");
+    k.key(Key::Enter);
+    let fields = k.visual()["fields"].clone();
+    let roles: Vec<&str> = fields
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["role"].as_str())
+        .collect();
+    assert!(
+        roles.contains(&"Series") && !roles.contains(&"Category"),
+        "{fields}"
+    );
+}
+
+/// G84: a card of the model's diagram is reached, moved, and its menu opened.
+#[test]
+fn a_card_of_the_diagram_moves_by_the_arrows() {
+    let mut k = open(|| {
+        let mut s = shop();
+        let m = "#table(type table [Product = text, Kind = text], {{\"Bike\", \"Land\"}})";
+        s.execute("table.import", &json!({"name": "Kinds", "m": m}))
+            .unwrap();
+        s
+    });
+    k.section("Views");
+    k.to(Key::Tab, "Model view");
+    k.key(Key::Enter);
+    k.section("View");
+    k.to(Key::Tab, "Kinds");
+    assert_eq!(k.role(), Some(Role::Figure));
+    let at = |k: &Keys| {
+        let all = k.h.root().children_recursive();
+        let card = all.filter(|n| n.accesskit_node().role() == Role::Figure);
+        let mut card = card.filter(|n| n.accesskit_node().label().as_deref() == Some("Kinds"));
+        card.next().unwrap().rect().min
+    };
+    let before = at(&k);
+    k.key(Key::ArrowRight);
+    k.key(Key::ArrowDown);
+    assert_eq!(k.on(), "Kinds", "the focus stays on the card");
+    let after = at(&k);
+    assert!(after.x > before.x && after.y > before.y, "{before:?} {after:?}");
+    let saved = k.snap("/model/diagram");
+    assert!(saved.to_string().contains("Kinds"), "{saved}");
+    k.press(Key::F10, Modifiers::SHIFT);
+    assert!(egui::Popup::is_any_open(&k.h.ctx), "the menu of the table");
+    k.key(Key::Escape);
+    assert_eq!(k.on(), "Kinds");
+}
+
+/// G84: the steps of a query, walked, shown and moved in the Power Query editor.
+#[test]
+fn the_steps_of_a_query_are_shown_and_moved() {
+    let mut k = open(|| {
+        let mut s = empty();
+        let m = "let Source = #table(type table [Product = text, Amount = number], {{\"Bike\", 100}, {\"Car\", 5}}), \
+                 Sorted = Table.Sort(Source, {{\"Amount\", Order.Ascending}}), \
+                 Kept = Table.SelectRows(Sorted, each [Amount] > 1) in Kept";
+        s.execute("table.import", &json!({"name": "Sales", "m": m}))
+            .unwrap();
+        s
+    });
+    k.palette("Transform data");
+    let steps_of = |k: &Keys| -> Vec<String> {
+        let e = k.h.state().cmd.pq.as_ref();
+        let e = e.unwrap_or_else(|| k.lost("the editor is not open"));
+        let q = e.selected.and_then(|i| e.queries.get(i));
+        let rows = q.and_then(|q| q.steps.clone()).unwrap_or_default();
+        rows.into_iter().map(|r| r.name).collect()
+    };
+    for _ in 0..200 {
+        if !steps_of(&k).is_empty() {
+            break;
+        }
+        steps(&mut k.h, 2);
+    }
+    assert_eq!(steps_of(&k), ["Source", "Sorted", "Kept"]);
+    k.to(Key::Tab, "Sorted");
+    k.key(Key::Enter);
+    let shown = k.h.state().cmd.pq.as_ref().and_then(|e| e.step.clone());
+    assert_eq!(shown.as_deref(), Some("Sorted"));
+    k.press(Key::F10, Modifiers::SHIFT);
+    k.to(Key::ArrowDown, "Move down");
+    k.key(Key::Enter);
+    for _ in 0..200 {
+        if steps_of(&k) == ["Source", "Kept", "Sorted"] {
+            break;
+        }
+        steps(&mut k.h, 2);
+    }
+    assert_eq!(steps_of(&k), ["Source", "Kept", "Sorted"]);
 }

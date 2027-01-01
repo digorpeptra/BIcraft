@@ -1,4 +1,4 @@
-//! The DAX query view's quick queries as commands (G190, docs/dev/desktop.md "Right-click menus"):
+//! The DAX query view's quick queries as commands (G190, docs/dev/interface.md "Right-click menus"):
 //! `daxq.quick_query` writes the query a table's, a column's or a measure's menu in the view's
 //! Data pane runs (a table's first 100 rows, a column's distinct values, a measure's value, a
 //! table's measures defined, a measure defined with the measures it references), and
@@ -12,6 +12,7 @@
 
 use bicraft_daxlang::{bracket, column_ref, quote_table};
 use bicraft_model::DataType;
+use bicraft_model::NameCase;
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -42,7 +43,7 @@ fn find(
     let t = m
         .tables
         .iter()
-        .find(|t| t.name.eq_ignore_ascii_case(table))
+        .find(|t| t.name.same_name(table))
         .ok_or_else(|| crate::not_found::table(m, table))?;
     let col = match column {
         None => None,

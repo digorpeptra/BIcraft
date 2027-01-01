@@ -99,7 +99,7 @@ fn percent_decode(text: &str) -> String {
 /// The path a report part's name stands for: a package holds part names as URIs, so a file
 /// `my logo.png` is the part `my%20logo.png` ([`report::encode_part_name`]). A name whose decoded form
 /// is no path a folder can hold stays as it is.
-pub(crate) fn report_path(name: &str) -> String {
+pub fn report_path(name: &str) -> String {
     let path = percent_decode(name);
     let fits = |segment: &str| {
         !matches!(segment, "" | "." | "..")
@@ -402,7 +402,7 @@ pub const MAX_DATA_MODEL_RATIO: usize = 1000;
 /// Default [`DataModelLimits::min_allowance`]: 64 MiB.
 pub const MIN_DATA_MODEL_ALLOWANCE: usize = 64 << 20;
 
-/// Caps on decompressing a `DataModel` part (docs/dev/fuzzing.md, F3). The sizes declared by the
+/// Caps on decompressing a `DataModel` part (docs/dev/checks.md, "What the readers cap", F3). The sizes declared by the
 /// XPress9 chunk envelopes are checked against [`DataModelLimits::limit_for`] before anything
 /// is decoded, so a small part cannot make the reader allocate gigabytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

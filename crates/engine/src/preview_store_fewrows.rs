@@ -1,4 +1,4 @@
-//! Columns read in a few rows alone (docs/dev/storage-engine.md, "Lists of rows"): a list of a hundred rows is ordered by one
+//! Columns read in a few rows alone (docs/dev/engine.md, "Lists of rows"): a list of a hundred rows is ordered by one
 //! column and shows others, of which it needs a hundred ids and as many values. The blocks they are in are
 //! decompressed; no segment is copied, no id is numbered, and no dictionary is opened.
 //!
@@ -50,6 +50,9 @@ struct Reading<'l> {
     parts: Vec<Part>,
 }
 
+/// Bytes read of the backup, by where they are.
+type Read = Vec<(Range<usize>, Vec<u8>)>;
+
 struct Part {
     idf: Range<usize>,
     meta: ColumnMeta,
@@ -100,7 +103,13 @@ impl VertipaqStore {
         let files: Vec<Range<usize>> = left.iter().flat_map(|(_, r)| r.blocks()).collect();
         let ahead = Ahead::of(&ranged, &files);
         bicraft_env::timings::mark("few rows: blocks decoded");
-        let ids: Vec<Option<Vec<u32>>> = left.iter().map(|(_, r)| self.ids(r)).collect();
+        let mut read = files.clone();
+        read.sort_unstable_by_key(|r| (r.start, r.end));
+        read.dedup();
+        let bytes = super::read_each_unsettled(&self.abf, &read).unwrap_or_default();
+        let read: Read = read.into_iter().zip(bytes).collect();
+        let ids: Vec<Option<Vec<u32>>> = left.iter().map(|(_, r)| self.ids(r, &read)).collect();
+        drop(read);
         drop(ahead);
         for ((i, r), ids) in left.iter().zip(ids) {
             let few = ids.and_then(|ids| self.values_of(r.loc, &ids)).map(|values| {
@@ -147,12 +156,20 @@ impl VertipaqStore {
         left.peek().is_none().then_some(Reading { loc, parts })
     }
 
-    /// The data ids of the rows of `r`.
-    fn ids(&self, r: &Reading<'_>) -> Option<Vec<u32>> {
+    /// The data ids of the rows of `r`; `read` holds the bytes most of them are in.
+    fn ids(&self, r: &Reading<'_>, read: &Read) -> Option<Vec<u32>> {
         let mut out = Vec::new();
         for part in &r.parts {
             let bytes = |at: Range<u64>| -> Option<Vec<u8>> {
                 let at = within(&part.idf, &at)?;
+                let before = read.partition_point(|(r, _)| r.start <= at.start).checked_sub(1);
+                if let Some((r, bytes)) = before.and_then(|i| read.get(i))
+                    && at.end <= r.end
+                {
+                    return bytes
+                        .get(at.start - r.start..at.end - r.start)
+                        .map(<[u8]>::to_vec);
+                }
                 read_unsettled(&self.abf, &at, |b| Ok(b.into_owned())).ok()
             };
             let mut word = |at: u64| -> Option<u64> {

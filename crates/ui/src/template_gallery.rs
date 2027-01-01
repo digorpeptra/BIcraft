@@ -32,6 +32,15 @@ const GAP: f32 = 12.0;
 /// once more, for the catalogue of the other languages. The reports themselves are in English or
 /// French.
 const NAMES: &[(&str, &str, &str)] = &[
+    (
+        "annual-letter",
+        "Letter to shareholders",
+        "Lettre aux actionnaires",
+    ),
+    ("city-air", "City air", "L’air de la ville"),
+    ("coffee", "From the farm to the cup", "De la ferme à la tasse"),
+    ("marathon", "Marathon", "Marathon"),
+    ("museum", "A museum’s season", "La saison d’un musée"),
     ("care", "Hospital operations", "Activité hospitalière"),
     ("cash-flow", "Cash and receivables", "Trésorerie et créances"),
     ("charity", "Donations and grants", "Dons et subventions"),
@@ -57,6 +66,31 @@ const NAMES: &[(&str, &str, &str)] = &[
     ("support", "Customer support", "Support client"),
 ];
 const DESCRIPTIONS: &[(&str, &str, &str)] = &[
+    (
+        "annual-letter",
+        "The year of a company told to those who own it: the result step by step, the regions, the dividend.",
+        "L’année d’une entreprise racontée à ses propriétaires : le résultat étape par étape, les régions, le dividende.",
+    ),
+    (
+        "city-air",
+        "A year of a city’s air: the good days, the bad ones, and what the wind and the cold do to it.",
+        "Un an d’air d’une ville : les bons jours, les mauvais, et ce qu’y font le vent et le froid.",
+    ),
+    (
+        "coffee",
+        "Coffee from eight countries: where it comes from, what is lost on the way and what it tastes of.",
+        "Le café de huit pays : d’où il vient, ce qui se perd en chemin et le goût qu’il a.",
+    ),
+    (
+        "marathon",
+        "Forty thousand runners in one morning: the finish minute by minute, the wall and the districts.",
+        "Quarante mille coureurs en une matinée : l’arrivée minute par minute, le mur et les quartiers.",
+    ),
+    (
+        "museum",
+        "Four exhibitions of a museum: who came, for which one, who came back, and the people behind.",
+        "Quatre expositions d’un musée : qui est venu, pour laquelle, qui est revenu, et l’équipe derrière.",
+    ),
     (
         "care",
         "Emergency arrivals and waits against the four-hour standard, bed occupancy and discharges.",
@@ -135,6 +169,7 @@ const DESCRIPTIONS: &[(&str, &str, &str)] = &[
 ];
 /// The names of [`bicraft_templates::CATEGORIES`], for the same reason.
 const CATEGORIES: &[(&str, &str, &str)] = &[
+    ("showcase", "Showcase", "Vitrine"),
     ("sales", "Sales and marketing", "Ventes et marketing"),
     ("finance", "Finance", "Finance"),
     ("operations", "Operations", "Opérations"),

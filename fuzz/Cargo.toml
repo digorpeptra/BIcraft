@@ -3,7 +3,7 @@ name = "bicraft-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2024"
-description = "cargo-fuzz targets for every bicraft reader (M7.3); see docs/dev/fuzzing.md"
+description = "cargo-fuzz targets for every bicraft reader (M7.3); see docs/dev/checks.md"
 
 [package.metadata]
 cargo-fuzz = true

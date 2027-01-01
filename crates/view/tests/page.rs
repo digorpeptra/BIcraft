@@ -1117,7 +1117,8 @@ fn server_mode_uses_relative_urls_a_private_view_and_a_download_link() {
         assert!(!s.contains(absolute), "absolute URL {absolute}");
     }
     assert!(s.contains("new EventSource('api/events' + VQ)"));
-    assert!(s.contains("fetch('api/state' + VQ,"));
+    assert!(s.contains("const DRAWN = VQ && VQ + '&drawn=1';"));
+    assert!(s.contains("fetch('api/state' + DRAWN,"));
     assert!(s.contains("const VQ = VIEW_ID ? '?v=' + VIEW_ID : '';"));
     assert_eq!(
         PAGE.matches(r#"<meta name="bicraft-view-id" content="">"#)
@@ -2003,7 +2004,7 @@ fn a_scrolled_table_of_the_page_keeps_its_longest_values_whole() {
 }
 
 /// A pie draws the first rows, a chart its first 60 series, a matrix its first 60 column members
-/// and 2,000 rows: the page says what is left out (docs/dev/drawing-limits.md).
+/// and 2,000 rows: the page says what is left out (docs/dev/render.md, "Limits of the built-in charts").
 #[test]
 fn the_page_says_what_its_limits_leave_out() {
     let none = serde_json::json!({});

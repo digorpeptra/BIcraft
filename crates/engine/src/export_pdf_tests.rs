@@ -240,6 +240,13 @@ fn print_writes_the_pages_to_a_pdf_and_hands_it_to_the_os() {
     let info = bicraft_render::pdf_read::inspect(&std::fs::read(&o).unwrap()).unwrap();
     let titles: Vec<&str> = info.outline.iter().map(|e| e.title.as_str()).collect();
     assert_eq!(titles, ["Overview", "Last"]);
+    // in the high-contrast palette on request: another picture of the same pages
+    let contrasted = json!({"out": o.display().to_string(), "dry_run": true, "high_contrast": true});
+    let plain = std::fs::read(&o).unwrap();
+    run(&mut s, "report.print", contrasted);
+    let info = bicraft_render::pdf_read::inspect(&std::fs::read(&o).unwrap()).unwrap();
+    assert_eq!(info.outline.len(), 2);
+    assert_ne!(std::fs::read(&o).unwrap(), plain);
     // the opener's error is the command's
     s.external_opener = Some(crate::desktop_open::ExternalOpener(std::sync::Arc::new(|_| {
         Err("no PDF application".to_string())
@@ -521,4 +528,47 @@ fn a_table_is_as_wide_as_the_texts_its_reader_sees() {
     let (short, long) = (r#"{"E", 7}"#, r#"{"East of everything there is", 7000000}"#);
     assert!(drawn(short, false) != drawn(long, false), "the rows are drawn");
     assert!(drawn(short, true) == drawn(long, true), "a hidden row is told");
+}
+
+/// A report in French exported without a language: the words BIcraft writes are French as the document is. Where a language was
+/// chosen, they are in it, and the structure says so.
+#[test]
+fn an_automatic_title_is_in_the_documents_language_or_says_its_own() {
+    let mut s = session();
+    s.model.as_mut().unwrap().culture = Some("fr-FR".into());
+    let chart = json!({"page": "Last", "visual_type": "clusteredColumnChart", "x": 20, "y": 330, "width": 500, "height": 300,
+                       "fields": [{"role": "Category", "field": "Sales[Region]"}, {"role": "Y", "field": "[Total]"}]});
+    run(&mut s, "visual.add", chart);
+    let title = |s: &mut Session, more: Value| {
+        let out = tmp("words.pdf");
+        let mut p = json!({"out": out.display().to_string(), "pages": "Last", "system_fonts": false});
+        p.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        run(s, "report.export_pdf", p);
+        let info = bicraft_render::pdf_read::inspect(&std::fs::read(&out).unwrap()).unwrap();
+        // (the title and the subtitle of a Fluent 2 chart: "Total", "by Region")
+        let at = |role: &str, text: &str| {
+            let mut all = info.structure.iter();
+            let n = all.find(|n| n.role == role && n.text.starts_with(text));
+            n.unwrap_or_else(|| panic!("no {role} {text}: {:?}", info.structure))
+        };
+        let head = at("H2", "Total");
+        let by = ["by ", "par ", "nach "].iter().find_map(|w| {
+            let mut all = info.structure.iter();
+            all.find(|n| n.role == "P" && n.text.starts_with(w))
+        });
+        assert!(by.is_none_or(|by| by.lang == head.lang));
+        let by = by.map_or(String::new(), |by| format!(" {}", by.text));
+        (format!("{}{by}", head.text), head.lang.clone())
+    };
+    let french = ("Total par Region".to_string(), None);
+    let english = ("Total by Region".to_string(), Some("en".to_string()));
+    assert_eq!(title(&mut s, json!({})), french);
+    assert_eq!(title(&mut s, json!({"ui_language": "en"})), english);
+    // the numbers written in another culture: the document is in that one
+    let german = title(&mut s, json!({"format_culture": "de-DE"}));
+    assert_eq!(german, ("Total nach Region".to_string(), None));
+    run(&mut s, "view.set_language", json!({"ui_language": "en-US"}));
+    assert_eq!(title(&mut s, json!({})), english);
 }

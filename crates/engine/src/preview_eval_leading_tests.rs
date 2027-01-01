@@ -3,14 +3,12 @@
 
 use bicraft_vertipaq::CellValue;
 
-use super::leading::{MOST_TRIES, PARTS};
 use super::same_tests::{Few, agree, all_answers, session, text};
-use super::storage::fewrows::LED;
 use super::storage::numbered::AS_ONE;
 
 /// The answers of `q` over sales of three tags, each with the quantities given, a sale of each: the general
-/// evaluator's, then those of the other ways, which read `parts` parts at least between them.
-fn first_rows(q: &str, tags: [std::ops::Range<i64>; 3], parts: usize) {
+/// evaluator's, then those of the other ways.
+fn first_rows(q: &str, tags: [std::ops::Range<i64>; 3]) {
     let mut few = Few::new();
     for (tag, quantities) in ["a", "b", "c"].into_iter().zip(tags) {
         for n in quantities {
@@ -18,9 +16,7 @@ fn first_rows(q: &str, tags: [std::ops::Range<i64>; 3], parts: usize) {
         }
     }
     let mut s = session(&few.0);
-    let before = PARTS.with(std::cell::Cell::get);
     let answers = all_answers(&mut s, q);
-    let read = PARTS.with(std::cell::Cell::get) - before;
     let (_, reference) = &answers[0];
     for (way, got) in &answers {
         assert!(
@@ -28,7 +24,6 @@ fn first_rows(q: &str, tags: [std::ops::Range<i64>; 3], parts: usize) {
             "{q}, {way}:\n  {reference:?}\n  {got:?}"
         );
     }
-    assert!(read >= parts, "{q}: {read} parts");
 }
 
 fn top(n: usize, way: &str) -> String {
@@ -42,24 +37,21 @@ fn top(n: usize, way: &str) -> String {
 /// together are not cut by the next column, as one that has them alone is.
 #[test]
 fn the_rows_of_two_values_keep_their_order() {
-    let _evaluator = crate::preview::by_evaluator();
-    first_rows(&top(5, "ASC"), [100..115, 0..70, 0..200], 1);
+    first_rows(&top(5, "ASC"), [100..115, 0..70, 0..200]);
 }
 
 /// The first value has many rows by itself: only its first quantities are read.
 #[test]
 fn a_value_of_many_rows_is_cut_by_the_next_column() {
-    let _evaluator = crate::preview::by_evaluator();
-    first_rows(&top(5, "DESC"), [0..15, 0..70, 0..200], 1);
+    first_rows(&top(5, "DESC"), [0..15, 0..70, 0..200]);
 }
 
 /// The first values give too few rows under a condition: more parts are read, up to the last value.
 #[test]
 fn more_parts_are_read_until_there_are_enough_rows() {
-    let _evaluator = crate::preview::by_evaluator();
     let q = "EVALUATE TOPN(5, FILTER(SUMMARIZECOLUMNS(Sales[Qty], Sales[Tag], \"n\", SUM(Sales[Qty])), \
              [n] > 150), Sales[Qty], ASC, Sales[Tag], ASC) ORDER BY Sales[Qty], Sales[Tag]";
-    first_rows(q, [0..70, 0..70, 0..200], 2);
+    first_rows(q, [0..70, 0..70, 0..200]);
 }
 
 /// Sales of the first few of many products, each of its own name, the others without any; most sales have no
@@ -85,7 +77,6 @@ fn mostly_without() -> Few {
 /// listed.
 #[test]
 fn members_without_a_value_are_not_listed() {
-    let _evaluator = crate::preview::by_evaluator();
     let q = "EVALUATE TOPN(5, SUMMARIZECOLUMNS(Prod[Name], Prod[Id], \"n\", SUM(Sales[Qty])), \
              Prod[Name], ASC, Prod[Id], ASC) ORDER BY Prod[Name], Prod[Id]";
     let few = mostly_without();
@@ -110,7 +101,6 @@ fn members_without_a_value_are_not_listed() {
 /// texts, blanks, values that are not blank without one, and rows that tie by the order's columns.
 #[test]
 fn rows_read_alone_give_the_values_of_the_grouping() {
-    let _evaluator = crate::preview::by_evaluator();
     let few = mostly_without();
     let values = [
         "SUM(Sales[Qty])",
@@ -125,8 +115,6 @@ fn rows_read_alone_give_the_values_of_the_grouping() {
         "[Amt]",
         "DIVIDE([Amt], [Units])",
     ];
-    let led = || LED.with(std::cell::Cell::get);
-    let before = led();
     let mut s = session(&few.0);
     for value in values {
         for keys in [
@@ -154,7 +142,6 @@ fn rows_read_alone_give_the_values_of_the_grouping() {
             }
         }
     }
-    assert!(led() > before, "no rows were read alone");
 }
 
 /// Columns read through one key are combined for the keys the filters leave, under one filter and then another.
@@ -187,7 +174,6 @@ fn a_filter_leaves_few_keys_to_combine() {
 /// enough rows or none is left.
 #[test]
 fn the_next_names_are_tried_when_few_of_the_first_have_rows() {
-    let _evaluator = crate::preview::by_evaluator();
     let mut few = Few::new();
     for p in 0..200 {
         let name = text(format!("p{p:03}"));
@@ -210,12 +196,9 @@ fn the_next_names_are_tried_when_few_of_the_first_have_rows() {
             "EVALUATE TOPN({n}, SUMMARIZECOLUMNS(Prod[Name], Sales[Tag], \"n\", SUM(Sales[Qty])), \
              Prod[Name], {way}, Sales[Tag], ASC) ORDER BY Prod[Name] {way}, Sales[Tag]"
         );
-        MOST_TRIES.with(|t| t.set(0));
         let answers = all_answers(&mut s, &q);
         for (how, got) in &answers {
             assert!(agree(&answers[0].1, got, true, 1.0), "{q}, {how}: {got:?}");
         }
-        let tries = MOST_TRIES.with(std::cell::Cell::get);
-        assert!(n > 6 || tries > 1, "{q}: {tries} tries");
     }
 }

@@ -472,6 +472,86 @@ fn nested_objects_are_applied_alone() {
     assert_ne!(list[0]["ordinal"], list[1]["ordinal"]);
 }
 
+/// G98: what a table, a partition, a level, a perspective, a role and the model hold is applied alone too, at
+/// any depth, and the objects that hold it stay as they are.
+#[test]
+fn every_nested_object_is_applied_alone() {
+    let mut s = shop();
+    let whole = "createOrReplace\n\tref table Sales\n\t\thierarchy H\n\t\t\tlevel Amount\n\t\t\t\tcolumn: Amount\n\n\tperspective Lite\n\t\tperspectiveTable Sales\n\t\t\tperspectiveMeasure Total\n\n\trole Reader\n\t\tmodelPermission: read\n";
+    run(&mut s, "tmdl.apply", json!({"script": whole}));
+    let partition = s.model.as_ref().unwrap().tables[0].partitions[0].clone();
+    let script = format!(
+        "createOrReplace\n\tref table Sales\n\t\tannotation OnTable = t\n\n\t\tref partition '{}'\n\t\t\tannotation OnPartition = p\n\n\t\tref hierarchy H\n\t\t\tannotation OnHierarchy = h\n\n\t\t\tref level Amount\n\t\t\t\tannotation OnLevel = l\n\n\t\tref measure Total\n\t\t\textendedProperty Extra = {{ \"a\": 1 }}\n\n\t\t\tdetailRowsDefinition = Sales\n\n\tref perspective Lite\n\t\tref perspectiveTable Sales\n\t\t\tperspectiveColumn Amount\n\n\tref role Reader\n\t\ttablePermission Sales = [Amount] > 1\n\n\tref model Model\n\t\tannotation OnModel = m\n",
+        partition.name
+    );
+    let c = run(&mut s, "tmdl.check", json!({"script": script}));
+    assert_eq!(c["applies"], true, "{c}");
+    let r = run(&mut s, "tmdl.apply", json!({"script": script}));
+    assert_eq!(r["applied"].as_array().unwrap().len(), 9, "{r}");
+    let m = s.model.as_ref().unwrap();
+    let t = &m.tables[0];
+    assert_eq!(t.annotations.last().unwrap().value, "t");
+    let p = &t.partitions[0];
+    assert_eq!(p.expression, partition.expression, "the partition itself is kept");
+    assert_eq!(p.extra["annotations"][0]["value"], "p");
+    let h = &t.extra["hierarchies"][0];
+    assert_eq!(h["annotations"][0]["name"], "OnHierarchy");
+    assert_eq!(h["levels"][0]["column"], "Amount");
+    assert_eq!(h["levels"][0]["annotations"][0]["value"], "l");
+    let total = t.measures.iter().find(|x| x.name == "Total").unwrap();
+    assert_eq!(total.extra["extendedProperties"][0]["name"], "Extra");
+    assert_eq!(total.extra["detailRowsDefinition"]["expression"], "Sales");
+    let lite = &m.extra["perspectives"][0]["tables"][0];
+    assert_eq!(lite["columns"][0]["name"], "Amount");
+    assert_eq!(lite["measures"][0]["name"], "Total", "the measure stays");
+    let role = &m.roles[0];
+    assert_eq!(role.model_permission.as_deref(), Some("read"));
+    assert_eq!(
+        role.table_permissions[0].filter_expression.as_deref(),
+        Some("[Amount] > 1")
+    );
+    assert_eq!(m.annotations.last().unwrap().name, "OnModel");
+    // one step takes it all back
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.model.as_ref().unwrap().tables[0].partitions[0], partition);
+}
+
+/// G98: everything a script cannot apply is told, each at its line, not the first alone.
+#[test]
+fn every_object_that_cannot_be_applied_is_told() {
+    let mut s = shop();
+    let script = "createOrReplace\n\tref table Nope\n\t\tmeasure X = 1\n\n\tref table Sales\n\t\tref measure Gone\n\t\t\tannotation A = 1\n\n\t\tref column Amount\n\t\t\tkpi\n\t\t\t\ttargetExpression = 1\n\n\tref perspective None\n\t\tperspectiveTable Sales\n";
+    let c = run(&mut s, "tmdl.check", json!({"script": script}));
+    let lines: Vec<u64> = c["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(lines, [2, 6, 10, 13], "{c}");
+    assert_eq!(c["applies"], false);
+    let e = s.execute("tmdl.apply", &json!({"script": script})).unwrap_err();
+    for line in lines {
+        assert!(e.contains(&format!("line {line}, ")), "{e}");
+    }
+    // a perspective's column the table does not have, and one the same script adds after it
+    run(
+        &mut s,
+        "tmdl.apply",
+        json!({"script": "createOrReplace\n\tperspective Lite\n\t\tperspectiveTable Sales\n"}),
+    );
+    let names = |c: &str| {
+        format!(
+            "createOrReplace\n\tref perspective Lite\n\t\tref perspectiveTable Sales\n\t\t\tperspectiveMeasure {c}\n\n\tref table Sales\n\t\tmeasure Later = 1\n"
+        )
+    };
+    let e = s
+        .execute("tmdl.apply", &json!({"script": names("Never")}))
+        .unwrap_err();
+    assert!(e.contains("line 4") && e.contains("Never"), "{e}");
+    run(&mut s, "tmdl.apply", json!({"script": names("Later")}));
+}
+
 /// G98: the script tabs are saved in a PBIP project's TMDLScripts folder and read back.
 #[test]
 fn script_tabs_are_saved_in_the_project() {

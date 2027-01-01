@@ -11,6 +11,8 @@ export interface TooltipItem {
     displayName: string;
     value: string;
     color?: string;
+    /** What the lines are of, over the first of them. */
+    header?: string;
 }
 
 /** The lines of row `row`: the category, then each value column, written with its format. */

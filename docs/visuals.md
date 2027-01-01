@@ -19,7 +19,7 @@ download a file, import it, and the visual joins the others in the Visualization
 | [BIcraft Marimekko](#bicraft-marimekko) | Shows two shares at once: each column is as wide as its part of the total and is split by a second column. |
 | [BIcraft Calendar Heatmap](#bicraft-calendar-heatmap) | Colours each day of the year by its value, so busy days, quiet weeks and seasons stand out. |
 | [BIcraft Sankey](#bicraft-sankey) | Shows how amounts flow from one step to the next, with ribbons as wide as the amount. |
-| [BIcraft Scatter+](#bicraft-scatter) | Compares two measures for many items, up to 10,000 points, and shows density when the points are too many to tell apart. |
+| [BIcraft Scatter+](#bicraft-scatter) | Compares two measures for many items: a point each up to 10,000, and a heat map of more, however many they are. |
 | [BIcraft Line / Area+](#bicraft-line--area) | Draws values over time as lines or areas, with limits, a forecast part and the names at the end of the lines. |
 | [BIcraft Waterfall+](#bicraft-waterfall) | Explains how a total is reached, step by step, with subtotals and a target. |
 | [BIcraft Gauge / KPI+](#bicraft-gauge--kpi) | Shows one key figure against its target, as a dial, a bar or a card with its trend. |
@@ -41,6 +41,7 @@ An agent or a script calls [`visual.heat_grid`](agents/commands.md#visualheat_gr
 - **Colours:** from pale to strong, or from orange to blue around 0 when the values have both signs. A cell
   without a value stays empty. The two colours stay apart for the usual forms of colour blindness.
 - **Figures:** shown when they fit, always readable on their cell.
+- **Size:** make the grid larger or smaller, and its columns, rows and texts share the new room. Set a column's width or the row padding yourself, and yours is kept.
 - **Totals:** off. When they are on, they are not coloured and do not weaken the other colours.
 - **Order:** days, months and hours written as texts follow the calendar. If the model does not know
   that order, BIcraft adds two hidden columns for it and says so.
@@ -72,6 +73,33 @@ theme holds: colours, fonts and background.
 
 **Format › Lay out by hand** moves and sizes a visual's title, legend and chart, with the mouse, a finger or the arrows; the Format pane
 takes exact numbers. **Same chart zone** lines up the axes of the charts you selected.
+
+## A colour for each name
+
+Give North its orange once, and it keeps it: whatever the filter, the order or the page's selection. In the Format pane, **Fill › Colors by name** takes
+a list such as `North = #D9820B; South = #117568`. It names the series, groups or categories a visual tells apart by colour: the lines, the parts of a ring, the
+segments of a Marimekko, the groups of a Scatter+ or a map, the sets of a Venn diagram, the nodes of a Sankey, the steps of a waterfall, the branches of
+an organization chart, the marks of a Spec visual. Capital and small letters are the same.
+
+## Bring a report's visuals to the newest version
+
+A report carries its visuals, and Power BI draws with the ones it carries. An option that came later has no effect until they are updated: the Format pane
+says so above the options, and **Update BIcraft's visuals** (also in **Insert › More visuals**) brings every BIcraft visual of the report to the version of your BIcraft.
+Your settings stay; the look may change, since a version can draw differently by default. **Undo** takes it back.
+
+## A small motif on a colour
+
+Keep plain colours and let a small icon, or your logo, come back over them: a sun on Solar, a cup on Coffee.
+
+![A ring whose parts have a wind turbine, a sun, a drop and a flame, columns with a logo and a Marimekko with a cup, a leaf and a slice of cake](images/visuals/motifs.png)
+
+1. Select the visual, then **Format › Visual › Fill**, and choose **Small motif on the color** as the fill.
+2. Beside **Motifs**, choose an icon, or a file for your logo; **+** adds one for the next colour. **One for each value** finds an icon by the words of your values.
+3. Set the size, the space, the rows and the turn if you wish. The ink is the one that reads best on each colour, and just strong enough to be seen; you can
+   choose white, dark, a lighter or a darker tone, or a colour of yours, and its strength.
+
+**Background and lines** has the same settings for the ground of the visual, or of its chart alone. A motif stops around the figures written in a mark, and every name keeps its contrast.
+[Every setting](formats/visual-identity.md#a-small-motif-on-a-colour).
 
 ## Add one to a report
 
@@ -111,6 +139,8 @@ report and choose your own fields.
   only when its reader clicks the event, in the browser and through Power BI, which asks first.
 - **Free and open source.** The licence is [MIT](../LICENSE-MIT) or [Apache 2.0](../LICENSE-APACHE), as you
   prefer. You can use the visuals at work and share them.
+- **Units are kept.** Axes and short labels have the currency, the unit or the percent sign of the measure (`$100K`, `40%`). Display units such as Millions apply to amounts, not to percentages.
+- **Lines are easy to read.** Over the Line / Area+ or the lines of a Spec, the tooltip shows the values nearest to the pointer, wherever it is in the chart.
 - **Sums are told.** A visual that would add up a ratio, an average or a distinct count says that its sum may not be the true total, and
   names the measure.
 - **Checked files.** `SHA256SUMS`, on the [release page](https://github.com/digorpeptra/BIcraft/releases/latest),
@@ -348,7 +378,7 @@ Shows how amounts flow from one step to the next, with ribbons as wide as the am
 
 ## BIcraft Scatter+
 
-Compares two measures for many items, up to 10,000 points, and shows density when the points are too many to tell apart.
+Compares two measures for many items: a point each up to 10,000, and a heat map of more, however many they are.
 
 ![BIcraft Scatter+: “Rain keeps a third of the riders at home”. A dot for each day of the year: rides and temperature](images/visuals/BIcraft-ScatterPlus.png)
 
@@ -361,13 +391,24 @@ Compares two measures for many items, up to 10,000 points, and shows density whe
 | X axis | measure | the horizontal value |
 | Y axis | measure | the vertical value |
 | Size | measure | the size of the points (optional) |
+| Cell colors | measure | the colour of a heat map's cells: its average in each (optional) |
 | X thresholds | measure | where the coloured zones are cut across, one number for the whole chart (optional) |
 | Y thresholds | measure | where they are cut up the chart, one number for the whole chart (optional) |
+| Zone names | measures | the names of the zones, one measure a zone, each the same text for the whole chart (optional) |
+| Zone colors | measures | their colours, one measure a zone, such as `"#2E7D32"` (optional) |
 | Tooltips | measure | more values in the tooltip (optional) |
 
-**Main options:** density view with the scale of its colours, histograms or boxes along the axes, trend line, four named quadrants, zones coloured by thresholds, labels on the top points.
+**Main options:** points or a heat map with the scale of its colours, histograms or boxes along the axes, a trend line for all or for each group, four named quadrants, zones coloured by thresholds, labels on the top points or on those you select, a logarithmic or a reversed scale on each axis.
+
+**Many points:** past 10,000 the chart turns into a heat map by itself, since more points cannot be told apart. Each cell says how many points it holds and where they are; click it to select them all. Points far from the others stay points, so that you still see them.
+**Show the points**, under the chart, draws them one by one until you close the report; Format › Drawing keeps that choice, or the heat map, for good. Averages, thresholds, shares and the trend line are always those of every point.
+Power BI's own scatter chart does the same in BIcraft, where its Points card has the same choice. In Power BI, the visual is given 30,000 points at most, and says so when there are more.
 
 **Zones by thresholds:** switch on Threshold zones, then give up to four thresholds on each axis: a value, the average, the median, a percentile or a measure. Each zone has its colour, its name and its share of the points; click a name to select them.
+A name or a colour can come from a measure: the first measure of **Zone names** is for zone 1, the second for zone 2.
+The names stand in the zones, or in a legend on the side of your choice.
+
+**Values from one to a million:** Format › X axis or Y axis › Logarithmic scale gives each power of ten the same room. Points of zero or less have no place on it; a line under the chart counts them. **Reverse the axis** puts the low values at the right or at the top, for a rank or a price where less is better.
 
 ![BIcraft Scatter+: discount against margin, cut in zones from red to green, each with its name and its share of the products](images/visuals/BIcraft-ScatterPlus-zones.png)
 
@@ -406,7 +447,7 @@ two dates (a season, works in a street), with a name. An end left empty is the e
 ![Visitors by month, a green band between 70 and 85 thousand and a grey one from September to December 2024](images/visuals/BIcraft-LineAreaPlus-zones.png)
 
 **What happened that day:** a price rise, a campaign, an outage. Right-click the curve at a date and choose *Add an event*: BIcraft
-keeps it in a small table of the model, "Events", made the first time. To show a table you already have, choose *Events from a
+keeps it in a small table of the model, "Events", made the first time. Right-click its mark to correct it or remove it. To show a table you already have, choose *Events from a
 table* in the same menu, or run `visual.set_events` with its columns of dates and titles, and if you like those of ends, kinds,
 details and links. Each event is a thin line under a mark; one that lasts is a shaded band; events close together are one mark with
 their number. The pointer or the keyboard on a mark tells the rest. The report's filters and the model's roles apply to them, once
@@ -467,7 +508,7 @@ Shows one key figure against its target, as a dial, a bar or a card with its tre
 | Small multiples | column | one gauge per item (optional) |
 | Tooltips | measure | more values in the tooltip (optional) |
 
-**Main options:** dial, bar, card or trend, compare with the target or the previous value, lower is better, needle, colours of the bands.
+**Main options:** dial, bar, card or trend, compare with the target or the previous value, lower is better, needle, colours of the bands, the same scale in all small multiples.
 
 **Is this figure normal for us?** With a field in Trend, the style **Trend over its usual range** (**Gauge** card) draws the
 figures over the band where they usually are, and says in a sentence whether the latest is in it, and since when it is not. Points out of the band
@@ -496,6 +537,8 @@ With a category, each of its items has a card with all its figures; when the car
 | Tooltips | measure | more values in the tooltip (optional) |
 
 **Main options:** cards per row, alignment, a title, the place of the labels, display units and decimals, fonts and colours, reading direction (**Style** card).
+
+**A colour by a measure:** **Cards › Color of the value** takes a colour, or a measure that gives one: red under the target, green above. With a category, each card has its own.
 
 **Cards as a ranking:** switch on the **Ranking** card. Each item has a row with its rank, the places won or lost since the previous
 value, its figure and its gap to the first; the highest is first, or the lowest. Equal figures share a rank (`4=`), an item without a
@@ -542,6 +585,8 @@ Drag the edge of a header to change the widths. The picture shows it read from t
 
 The columns share the whole width (**Fill the width**, **Column widths** card).
 
+- **Values on rows** (**Values** card): the values stand one under the other in each row instead of side by side, which suits a statement with few columns and many figures. Bars in the cells need the values in columns.
+- **Width of the columns of a value** (**Column widths** card): `Sales = 120; Margin = 80` sets the columns of these values, in pixels; the others share what is left.
 - **Bars in the cells**: a bar beside the figures of one value, chosen by its name (the first value when none is given). Values under zero go the other way,
   in another colour.
 - **Line for each row**: put a date last in **Columns** and turn it on; the dates become one small line for each row, beside its total. Each line has its own
@@ -567,6 +612,7 @@ map service, and the places in your data are sent nowhere.
 | Longitude | column | see Latitude |
 | Destination | column | where each flow goes (the Flows style) |
 | Legend | column | the groups that take a colour each (bubbles and flows) |
+| Country, region | column | the country or the region of each place, which tells two towns of one name apart (optional) |
 | Value | measure | the size of the bubbles, the width of the flows, the shade of the areas (optional) |
 | Tooltips | measures | more figures shown over a place |
 
@@ -600,8 +646,14 @@ When areas are coloured on the familiar map, the Format pane offers **Compare ar
 ![BIcraft Map: bubbles, flows, coloured areas and density, each on the familiar map, with areas compared fairly, balanced, and on a globe, from three centres](images/visuals/BIcraft-Map-plans.png)
 
 Zoom with the wheel, two fingers, the buttons or `+` and `-`; drag to move, or hold Shift and press an arrow. The last button, or `0`, goes back to the whole map.
-A place that is not found is counted and named under the map. The outlines and the places are those of
-[Natural Earth](https://www.naturalearthdata.com/), in the public domain. They make this visual larger than the others: about 0.8 MB in each report that uses it.
+A location is a country, a region, a town of more than 5,000 people or so, or a postal code (23 countries; the start of the code is enough in the United Kingdom or Canada). A place that is not found is counted and named under the map, and so is a name that
+several places have, or a department's number alone, with what to add: the country, in the Country, region well, or after a comma (`33, France`). That well takes up to three fields, the widest first: the country, then the state, tell Paris in Texas from Paris in France, and the tooltip says them.
+On a dark land of your choice under a light theme, and the other way round, the names, the shades and the buttons take the inks that read on it. A name stands on the side of its bubble where it cannot be taken for a neighbour's.
+
+Your own areas (sales areas, communes, catchment areas) take the place of countries and regions: Format pane › Outlines of your own…, with a TopoJSON or GeoJSON file in longitudes and latitudes. Each location is matched with any name the file gives an area, or with the one property you choose;
+the areas are kept with the report, made lighter when the file is heavy, and the form can remove them.
+
+The outlines and the larger towns are those of [Natural Earth](https://www.naturalearthdata.com/), in the public domain; the smaller towns and the postal codes are those of [GeoNames](https://www.geonames.org/), under CC BY 4.0. They make this visual larger than the others: about 1.8 MB in each report that uses it.
 
 **Main options:** style, world map, center, colours of the marks, the land, the borders and the sea, size and transparency of the bubbles, width of the flows, drawing, colours and size of the density, number of labels, legend, zoom buttons.
 
@@ -609,7 +661,7 @@ A place that is not found is counted and named under the map. The outlines and t
 
 ## BIcraft Ring
 
-Shows each category's share of a total, as a ring with a figure in the middle or as a pie. The largest part comes first; past a number of parts the smallest are one, named Other with how many it holds.
+Shows each category's share of a total, as a ring with a figure in the middle or as a pie. The largest part comes first; past a number of parts the smallest are one, named Other with how many it holds. Point at Other to see its five largest, click it to select them all.
 
 ![BIcraft Ring: “A third of the island's power is wind”. The total inside, the shares around](images/visuals/BIcraft-Ring.png)
 
@@ -619,6 +671,8 @@ Shows each category's share of a total, as a ring with a figure in the middle or
 |---|---|---|
 | Category | column | what the total is split by |
 | Value | measure | the total to split; values below zero are left out and counted under the drawing |
+| Around | column | splits each part again, in a ring around the first (optional) |
+| Small multiples | column | a ring for each of its values, with the same colours (optional) |
 | Tooltips | measures | more figures shown over a part |
 
 - **Labels** beside the ring, in the parts or in the legend: the names, and the share, the value or both. In a narrow place those beside the ring go to the legend.

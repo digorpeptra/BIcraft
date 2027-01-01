@@ -1100,28 +1100,44 @@ pub(crate) fn page_set_display_option(s: &mut Session, p: &Value) -> Result<Valu
 // visual.*
 // ---------------------------------------------------------------------------------------------
 
-/// `[{role, field}]` → `(role, field text)`.
-fn parse_field_list(v: &Value) -> Result<Vec<(String, String)>, String> {
+/// What `fields` of `visual.add` asks to bind.
+#[derive(Default)]
+struct Asked {
+    /// `{role, field}` → `(role, field text)`.
+    fields: Vec<(String, String)>,
+    /// `{role, hierarchy, table?}`, as `visual.bind_hierarchy` takes them.
+    hierarchies: Vec<Value>,
+}
+
+/// `[{role, field} | {role, hierarchy, table?}]`.
+fn parse_field_list(v: &Value) -> Result<Asked, String> {
     let items = v
         .as_array()
         .ok_or("`fields` must be an array of {role, field} objects")?;
     if items.len() > MAX_FIELDS {
         return Err(format!("at most {MAX_FIELDS} fields can be bound at once"));
     }
-    items
-        .iter()
-        .enumerate()
-        .map(|(i, item)| {
-            if !item.is_object() {
-                return Err(format!("fields[{i}] must be an object {{role, field}}"));
-            }
-            allow(item, &["role", "field"]).map_err(|e| format!("fields[{i}]: {e}"))?;
-            let role = str_param(item, "role").map_err(|e| format!("fields[{i}]: {e}"))?;
-            check_any_role(role).map_err(|e| format!("fields[{i}]: {e}"))?;
-            let field = str_param(item, "field").map_err(|e| format!("fields[{i}]: {e}"))?;
-            Ok((role.to_string(), field.to_string()))
-        })
-        .collect()
+    let mut asked = Asked::default();
+    for (i, item) in items.iter().enumerate() {
+        let at = |e: String| format!("fields[{i}]: {e}");
+        if !item.is_object() {
+            return Err(format!("fields[{i}] must be an object {{role, field}}"));
+        }
+        if item.get("hierarchy").is_some() {
+            allow(item, &["role", "hierarchy", "table"]).map_err(at)?;
+            check_any_role(str_param(item, "role").map_err(at)?).map_err(at)?;
+            str_param(item, "hierarchy").map_err(at)?;
+            opt_str(item, "table").map_err(at)?;
+            asked.hierarchies.push(item.clone());
+            continue;
+        }
+        allow(item, &["role", "field"]).map_err(at)?;
+        let role = str_param(item, "role").map_err(at)?;
+        check_any_role(role).map_err(at)?;
+        let field = str_param(item, "field").map_err(at)?;
+        asked.fields.push((role.to_string(), field.to_string()));
+    }
+    Ok(asked)
 }
 
 /// A warning when `pos` sticks out of `page` by more than [`crate::layout::TOLERANCE`], saying by
@@ -1205,9 +1221,13 @@ pub(crate) fn visual_add(s: &mut Session, p: &Value) -> Result<Value, String> {
     let width = check_size("width", num(p, "width")?)?;
     let height = check_size("height", num(p, "height")?)?;
     let requested = match p.get("fields") {
-        None | Some(Value::Null) => Vec::new(),
+        None | Some(Value::Null) => Asked::default(),
         Some(v) => parse_field_list(v)?,
     };
+    let Asked {
+        fields: requested,
+        hierarchies,
+    } = requested;
     let force = force(p)?;
     let (model, r) = parts(s)?;
     let pi = page_index(r, key)?;
@@ -1320,6 +1340,7 @@ pub(crate) fn visual_add(s: &mut Session, p: &Value) -> Result<Value, String> {
         fields,
         ..Default::default()
     };
+    crate::visual_props::gantt_sort(&mut visual);
     // a visual Desktop adds takes the report's "Drilling filters other visuals" (2.161.851.0)
     new_visual_drill_filter(&mut visual, r);
     // a Spec visual starts with visual.spec_template's spec for its fields
@@ -1339,6 +1360,24 @@ pub(crate) fn visual_add(s: &mut Session, p: &Value) -> Result<Value, String> {
     let (_, r) = parts(s)?;
     page_at_mut(r, pi)?.visuals.push(visual);
     s.report_dirty = true;
+    for asked in hierarchies {
+        let mut at = asked;
+        if let Some(o) = at.as_object_mut() {
+            o.insert("page".into(), out.get("page").cloned().unwrap_or_default());
+            o.insert("visual".into(), out.get("visual").cloned().unwrap_or_default());
+            o.insert("force".into(), json!(force));
+        }
+        // (a command that fails leaves nothing behind: `history::after`)
+        let bound = crate::visual_fields::visual_bind_hierarchy(s, &at)?;
+        if let Some(o) = out.as_object_mut() {
+            o.insert("fields".into(), bound.get("fields").cloned().unwrap_or_default());
+            if let (Some(Value::Array(all)), Some(Value::Array(more))) =
+                (o.get_mut("warnings"), bound.get("warnings"))
+            {
+                all.extend(more.iter().cloned());
+            }
+        }
+    }
     if let Some(title) = title {
         let at = json!({"page": out.get("page"), "visual": out.get("visual"), "title": title});
         if let Err(e) = crate::visual_props::visual_set_title(s, &at) {
@@ -1480,6 +1519,9 @@ pub(crate) fn visual_bind(s: &mut Session, p: &Value) -> Result<Value, String> {
     let added = crate::roles::new_issues(&before, crate::roles::check_bindings(model, typed, &after));
     role_verdict(added, force, &mut warnings)?;
     v.fields = after;
+    if role.eq_ignore_ascii_case("StartDate") {
+        crate::visual_props::gantt_sort(v);
+    }
     let out = json!({
         "page": page.name,
         "visual": v.name,
@@ -1603,6 +1645,9 @@ pub(crate) fn visual_unbind(s: &mut Session, p: &Value) -> Result<Value, String>
         .filter(|(i, _)| !doomed.contains(i))
         .map(|(_, b)| b)
         .collect();
+    if role.eq_ignore_ascii_case("StartDate") {
+        crate::visual_props::gantt_sort(v);
+    }
     let out = json!({
         "page": page.name,
         "visual": v.name,

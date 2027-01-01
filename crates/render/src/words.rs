@@ -1,6 +1,6 @@
 //! The visuals of a page in words: each one's values as a table of texts, its columns named and its
 //! cells formatted as the renderer draws them. What a screen reader reads where the drawing is only
-//! pixels (`docs/dev/webui.md`, "Screen readers").
+//! pixels (`docs/dev/interface.md`, "Screen readers in the browser").
 //! Role: format visual text accessibility
 
 use std::collections::HashMap;
@@ -106,7 +106,8 @@ fn totals(v: &Value, ds: &Dataset, ctx: &Ctx<'_>, skip: usize, max: usize) -> Ve
 }
 
 /// The figure visual `v` of `snap` shows, as it is written on the page: a card's, a new card's that has only
-/// one, or the words of a text box. `None`: another visual, or one without its data.
+/// one, a KPI's indicator, the first of a multi-row card or of a BIcraft Card without a category, or the words
+/// of a text box. `None`: another visual, or one without its data.
 pub fn figure(snap: &Value, v: &Value, fonts: &FontBook, culture: Option<&str>) -> Option<String> {
     let ctx = Ctx::new(snap, fonts, culture);
     let ty = sk(v, "type");
@@ -118,6 +119,14 @@ pub fn figure(snap: &Value, v: &Value, fonts: &FontBook, culture: Option<&str>) 
         }
         let ds = dataset(v, &ctx);
         match ty {
+            _ if sk(get(v, "chart_pack"), "kind") == "card" => crate::chart_pack::card_figure(v, &ds, &ctx)?,
+            "kpi" => {
+                let all = ds.total_rows.is_none_or(|n| n <= ds.rows.len());
+                let f = crate::data::vis_format(v, "kpi", &ctx);
+                // (its value is the last step's, which rows cut short do not have)
+                all.then(|| crate::parts::kpi_figure(&ds, &f, &ctx)).flatten()?
+            }
+            "multiRowCard" => crate::bodies::multi_row_figure(&ds, &ctx)?,
             "card" => crate::bodies::card_figure(&ds, get(v, "format"), &ctx).1,
             "cardVisual" => crate::bodies::new_card_figure(&ds, get(v, "format"), &ctx)?,
             _ => return None,
@@ -127,7 +136,8 @@ pub fn figure(snap: &Value, v: &Value, fonts: &FontBook, culture: Option<&str>) 
 }
 
 /// The items a reader picks in slicer `v` of `snap`, at most `max` ([`Choices`]), and whether it has more
-/// than those. `None`: a slicer of a range, of dates or of a text, or one without its data.
+/// than those; of a slicer of several fields, the items of the first. `None`: a slicer of a range, of dates or
+/// of a text, or one without its data.
 pub fn slicer_items(
     snap: &Value,
     v: &Value,
@@ -140,7 +150,7 @@ pub fn slicer_items(
     }
     let ctx = Ctx::new(snap, fonts, culture);
     let ds = dataset(v, &ctx);
-    let (single, items) = crate::slicers::choices(v, &ds, &ctx)?;
+    let (single, items) = crate::slicers::first_level(v, &ds, &ctx)?;
     let more = items.len() > max
         || ds.total_rows.is_some_and(|n| n > ds.rows.len())
         || get(get(v, "data"), "truncated").as_bool() == Some(true);
@@ -154,6 +164,16 @@ pub fn slicer_items(
         })
         .collect();
     Some((Choices { single, items }, more))
+}
+
+/// The values the slider of slicer `v` of `snap` goes through (a what-if parameter's, one at a time), in order,
+/// and the one it is at. `None`: it is another slicer, or has no value.
+pub fn slider_values(snap: &Value, v: &Value, fonts: &FontBook) -> Option<(Vec<Value>, Value)> {
+    if sk(get(v, "data"), "status") != "ok" {
+        return None;
+    }
+    let ctx = Ctx::new(snap, fonts, None);
+    crate::slicers::slider_values(v, &dataset(v, &ctx), &ctx)
 }
 
 /// The values of the visuals of page `page` of `snap` that have some, by visual name, at most

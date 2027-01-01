@@ -42,6 +42,15 @@ fn real() -> Option<Real> {
 impl Real {
     /// Runs one statement, outside the connector, which only reads.
     fn run(&self, statement: &str) {
+        let (ok, text) = self.answer(statement);
+        assert!(ok, "{statement}: {text}");
+    }
+
+    fn succeeds(&self, statement: &str) -> bool {
+        self.answer(statement).0
+    }
+
+    fn answer(&self, statement: &str) -> (bool, String) {
         let scheme = if self.settings.encrypt { "https" } else { "http" };
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .proxy(None)
@@ -55,7 +64,7 @@ impl Real {
             .send(statement)
             .unwrap();
         let text = answer.body_mut().read_to_string().unwrap();
-        assert!(answer.status().is_success(), "{statement}: {text}");
+        (answer.status().is_success(), text)
     }
 
     fn options(&self) -> SourceOptions {
@@ -94,4 +103,33 @@ fn folded_queries_are_those_of_the_rows_imported() {
         name: &|t| format!("`{db}`.`{t}`"),
         run: &|statement| srv.run(statement),
     });
+}
+
+/// Statements stopped at moments all along them: each ends at once and the server runs none of them any more.
+#[test]
+fn a_statement_of_a_real_server_stops_at_any_moment() {
+    let Some(srv) = real() else { return };
+    let db = srv.database.clone();
+    srv.run(&format!("DROP VIEW IF EXISTS `{db}`.`bicraft_slow`"));
+    srv.run(&format!(
+        "CREATE VIEW `{db}`.`bicraft_slow` AS SELECT sum(sipHash64(number)) AS n FROM numbers_mt(1000000000000)"
+    ));
+    let m = format!(
+        "{FUNCTION}(\"{}\", {}){{[Name=\"{db}\",Kind=\"Database\"]}}[Data]{{[Name=\"bicraft_slow\",Kind=\"View\"]}}[Data]",
+        srv.host, srv.port
+    );
+    for after in (0..16).map(|i| Duration::from_millis(i * i * 4)) {
+        let o = srv.options();
+        let (r, on) =
+            bicraft_data::wire::fake::cancelled_after(after, || bicraft_data::m::load_m_with(&m, &o));
+        assert!(r.is_err() && on < Duration::from_secs(2), "{after:?}: {on:?}");
+    }
+    let begun = std::time::Instant::now();
+    let running = "SELECT throwIf(count() > 0) FROM system.processes WHERE query LIKE '%bicraft_slow%' \
+                   AND query_id LIKE 'bicraft-%'";
+    while !srv.succeeds(running) {
+        assert!(begun.elapsed() < Duration::from_secs(5), "left running");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    srv.run(&format!("DROP VIEW `{db}`.`bicraft_slow`"));
 }

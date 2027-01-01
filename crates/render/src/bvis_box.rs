@@ -9,11 +9,12 @@ use std::collections::HashMap;
 use super::bullet::{LEFT, SEEN};
 use super::{
     Data, Opts, PAD, Units, axis_domain, density, gutter_extra, label_width, lang_in, names_of, path,
-    plot_back, poly, room_for, row_extra, scale, text_at, value_text, x_axis, x_grid, y_grid, y_labels,
+    plot_back, poly, room_for, row_extra, scale, text_at, unit_of_roles, value_text, x_axis, x_grid, y_grid,
+    y_labels,
 };
 use crate::item_scroll::{Reader, SIDE, View};
 use crate::look::{clip_to, mix};
-use crate::spec::{Prim, dressed, est, inside, line, text, unit_text};
+use crate::spec::{Prim, dressed, est, inside, line, text};
 
 /// Most boxes in view: the others scroll.
 pub const MAX_BOXES: usize = 100;
@@ -152,6 +153,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         u.cuts.nothing(false);
         return;
     }
+    u.things = Some(boxes.len());
     // (an earlier version of the visual knows its boxes alone)
     match k.since(o.choice("box", "shape", &SHAPES), "boxes") {
         "ranges" => return super::spread::ranges(d, o, &k, &boxes, &fill, w, h, out, u),
@@ -204,6 +206,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let ax = o.axis(true);
     let dom = axis_domain(&ax, &vals, false);
     let most = dom.lo.abs().max(dom.hi.abs());
+    let unit = unit_of_roles(d, &k, &["value"], lang);
     // the axis titles: the values' name at the left and the categories' below, or the other way
     // round when horizontal
     let vt = o
@@ -223,7 +226,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let left = if horizontal {
         PAD + side.h + lw
     } else {
-        PAD + side.h + 36.0 + gutter_extra(&k, &ty, &dom, lang, "")
+        PAD + side.h + 36.0 + gutter_extra(&k, &ty, &dom, lang, &unit)
     };
     // the bar's room, at the right
     let edge = if horizontal && view.bar { w - SIDE } else { w };
@@ -369,7 +372,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         }
         if labels {
             // clear of the box (or violin) and of the next one, else left out
-            let s2 = unit_text(
+            let s2 = unit.label(
                 &tl,
                 s.median,
                 most,
@@ -403,7 +406,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let size = tx.set.size;
     let area = [0.0, 0.0, w, h];
     if horizontal {
-        x_axis(out, &k, &ln.axis, &dom, left, right, bottom, w, &ty, lang, "");
+        x_axis(out, &k, &ln.axis, &dom, left, right, bottom, w, &ty, lang, &unit);
         foot.below(out, &k, left, right, h - PAD);
         side.beside(out, &k, top, bottom);
         if show_x {
@@ -416,7 +419,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         u.scroll = view.down(out, &k, "categories", step, [w, top, bottom], area);
         return;
     }
-    y_labels(out, &k, &dom, left - 4.0, top, bottom, &ty, lang, "");
+    y_labels(out, &k, &dom, left - 4.0, top, bottom, &ty, lang, &unit);
     side.beside(out, &k, top, bottom);
     foot.below(out, &k, left, right, h - PAD);
     out.push(line(left, bottom, right, bottom, &ln.axis, 1.0));

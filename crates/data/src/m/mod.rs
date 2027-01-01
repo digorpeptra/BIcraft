@@ -28,9 +28,11 @@ mod decimal;
 mod described;
 pub mod entered;
 mod eval;
+mod fastcell;
 mod fastcombine;
 mod fastcsv;
 mod fastdb;
+mod fastdelta;
 pub use fastcsv::Sink;
 mod fastexcel;
 mod fastjson;
@@ -299,7 +301,13 @@ fn chunked(
                         trace.unread(columns.columns().iter().map(|c| c.name.as_str()), errors);
                     }
                 };
-                if let Some(r) = try_fast(&main, &mut interp, &opts, Some(&mut counted), packed) {
+                if let Some(r) = try_fast(
+                    (expression, &main),
+                    &mut interp,
+                    &opts,
+                    Some(&mut counted),
+                    packed,
+                ) {
                     let (columns, rows) = r?;
                     told(&columns, &errors);
                     return Ok(Chunked::Streamed { columns, rows });
@@ -545,7 +553,13 @@ pub fn load_m_streamed_counting(
                     let restart = std::mem::take(&mut first);
                     sink(t.into_table()?, errors, restart)
                 };
-                if let Some(r) = try_fast(&main, &mut interp, &streamed, Some(&mut chunks), false) {
+                if let Some(r) = try_fast(
+                    (expression, &main),
+                    &mut interp,
+                    &streamed,
+                    Some(&mut chunks),
+                    false,
+                ) {
                     return r;
                 }
                 drop(interp);
@@ -642,7 +656,7 @@ type FastPath = fn(
 /// The fast paths (CSV, Parquet, Excel, JSON, database files) for `main`, when one has its shape. `packed`:
 /// whether the Parquet one may hand packed columns ([`load_m_chunks`]).
 fn try_fast(
-    main: &ast::Expr,
+    (text, main): (&str, &ast::Expr),
     interp: &mut eval::Interp,
     opts: &SourceOptions,
     mut sink: Option<fastcsv::CountSink<'_>>,
@@ -669,7 +683,7 @@ fn try_fast(
         return parquet;
     }
     let combined = fastcombine::try_load_into(
-        main,
+        (text, main),
         interp,
         opts,
         sink.as_mut().map(|s| &mut **s as fastcsv::CountSink<'_>),
@@ -677,6 +691,16 @@ fn try_fast(
     );
     if combined.is_some() {
         return combined;
+    }
+    let delta = fastdelta::try_load_into(
+        main,
+        interp,
+        opts,
+        sink.as_mut().map(|s| &mut **s as fastcsv::CountSink<'_>),
+        packed,
+    );
+    if delta.is_some() {
+        return delta;
     }
     let paths: [FastPath; 3] = [
         fastexcel::try_load_into,
@@ -979,7 +1003,7 @@ fn evaluate_with(expression: &str, opts: &SourceOptions, fast: bool) -> Result<T
     let (main, shared) = parsed(expression, opts)?;
     if fast {
         let mut interp = eval::Interp::new(opts, shared.clone());
-        if let Some(r) = try_fast(&main, &mut interp, opts, None, false) {
+        if let Some(r) = try_fast((expression, &main), &mut interp, opts, None, false) {
             let (t, _) = r?;
             let zoned = |i| t.date_kind(i) == Some(crate::DateKind::DateTimeZone);
             if !opts.moments || !(0..t.columns().len()).any(zoned) {
@@ -1345,6 +1369,8 @@ mod tests_duckdb;
 mod tests_edges;
 #[cfg(test)]
 mod tests_error_details;
+#[cfg(test)]
+mod tests_fastcell;
 #[cfg(test)]
 mod tests_fastcsv;
 #[cfg(test)]

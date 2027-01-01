@@ -2,7 +2,8 @@
 
 Status: implemented 2026-12-13 (G21) from the sources below, and tested against the scripted HTTP server of
 `crates/clickhouse/src/fake.rs`; run against a real ClickHouse 26.12.5.12 (the public container image, plain
-HTTP) since 2026-12-23 (G482, *Tested*). ClickHouse Cloud was not reached.
+HTTP) since 2026-12-23 (G482, *Tested*), and 26.12.13.5 since 2027-01-01. ClickHouse Cloud was not reached. Each statement has a `query_id` of its own, by which one
+nobody waits for is stopped (`KILL QUERY`): the server goes on with a statement whose client has gone.
 `ClickHouse.Database(server, port [, database [, options]])` in BIcraft's Power Query evaluator,
 over ClickHouse's HTTP interface, HTTPS unless the caller turns encryption off, signing in with a
 user name and password. Opt-in like the other database connectors ([data-sources.md](data-sources.md),

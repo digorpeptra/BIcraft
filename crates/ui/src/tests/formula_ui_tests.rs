@@ -577,6 +577,15 @@ fn the_completion_describes_the_selected_function() {
         crate::formula::function_detail(&func, crate::i18n::Lang::Fr),
         format!("DIVIDE(a, b)\n{fr}")
     );
+    // in the five other languages too, every function
+    let all = Session::new().execute("dax.functions", &json!({})).unwrap();
+    for tag in ["de", "es", "pt-BR", "ja", "zh-Hans"] {
+        let l = crate::i18n::Lang::from_tag(tag);
+        for f in all["functions"].as_array().unwrap() {
+            let en = f["description"].as_str().unwrap();
+            assert_ne!(l.t(en, ""), en, "{tag}, {}", f["name"]);
+        }
+    }
     let bare = crate::dax_text::Func {
         description: (en.clone(), String::new()),
         ..func
@@ -1074,4 +1083,96 @@ fn damaged_snapshots_never_break_the_bar() {
         crate::formula::pick(&h.ctx, Kind::Table, Some("'"), "", false);
         steps(&mut h, 3);
     }
+}
+
+/// Find goes to a match out of sight: the bar scrolls to it.
+#[test]
+fn find_brings_the_match_in_sight() {
+    let long: Vec<String> = (0..200).map(|i| format!("+ {i}")).collect();
+    let long = format!("0\n{}\n+ 777777", long.join("\n"));
+    let mut h = open_with(Caps::DESKTOP, false, move || {
+        session_with(Some(("Long", long.clone())))
+    });
+    h.get_by_label("Long").click();
+    until(&mut h, "the whole text", |a| a.formula.text.contains("777777"));
+    h.state_mut().formula.expanded = true;
+    steps(&mut h, 3);
+    // where the text's first line is drawn: above the bar once it scrolled
+    let top = |h: &Harness<'_, App>| {
+        h.output()
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with("Long = 0") => Some(t.pos.y),
+                _ => None,
+            })
+            .expect("the text is drawn")
+    };
+    let before = top(&h);
+    crate::formula::open_find(&h.ctx.clone(), &mut h.state_mut().formula);
+    steps(&mut h, 2);
+    type_text(&mut h, "777777");
+    press(&mut h, Key::Enter, Modifiers::NONE);
+    steps(&mut h, 40);
+    let row = h.ctx.fonts_mut(|f| f.row_height(&crate::formula::mono()));
+    assert!(before - top(&h) > 150.0 * row, "{before} then {}", top(&h));
+}
+
+/// With the option on, a formula is laid out as it is saved, in the one undo step of the save; one that
+/// cannot be read is saved as typed.
+#[test]
+fn a_formula_is_formatted_when_saved_if_asked() {
+    let mut h = open(false);
+    h.state_mut().prefs.format_on_commit = true;
+    pick_total(&mut h);
+    focus_end(&mut h);
+    type_text(&mut h, "+sum(Sales[Amount])");
+    press(&mut h, Key::Enter, Modifiers::NONE);
+    steps(&mut h, 4);
+    let laid = "SUM ( Sales[Amount] ) + SUM ( Sales[Amount] )";
+    assert_eq!(expression(&h, "Total").as_deref(), Some(laid));
+    until(&mut h, "the bar", |a| a.formula.text == format!("Total = {laid}"));
+    assert!(!h.state().formula.dirty());
+    focus_end(&mut h);
+    type_text(&mut h, " + sum(");
+    assert!(h.state().formula.completion.is_none());
+    press(&mut h, Key::Enter, Modifiers::NONE);
+    steps(&mut h, 4);
+    assert_eq!(expression(&h, "Total"), Some(format!("{laid} + sum(")));
+}
+
+/// G45: a chevron folds a block of the formula, whose text stays; the cursor going there unfolds it, and
+/// Ctrl+Shift+[ folds it from inside.
+#[test]
+fn a_block_folds_from_its_chevron_and_from_the_keyboard() {
+    let text = "0\n+ VAR a =\n    CALCULATE (\n        [Total]\n    )\nRETURN a";
+    let mut h = open_with(Caps::DESKTOP, false, move || {
+        session_with(Some(("Blocks", text.to_string())))
+    });
+    h.get_by_label("Blocks").click();
+    until(&mut h, "the whole text", |a| a.formula.text.contains("RETURN"));
+    h.state_mut().formula.expanded = true;
+    steps(&mut h, 3);
+    let whole = h.state().formula.text.clone();
+    h.get_by_label("Fold lines 2 to 5").click();
+    steps(&mut h, 2);
+    assert!(h.state().formula.folding.hides(3), "folded");
+    assert_eq!(h.state().formula.text, whole, "nothing of the text goes");
+    // the cursor sent to the measure inside: the block opens
+    let chars = |what: &str| whole[..whole.find(what).unwrap()].chars().count();
+    focus_end(&mut h);
+    h.state_mut().formula.cursor_to = Some(chars("[Total]"));
+    steps(&mut h, 3);
+    assert!(!h.state().formula.folding.hides(3), "the cursor is in sight");
+    press(&mut h, Key::OpenBracket, Modifiers::COMMAND | Modifiers::SHIFT);
+    steps(&mut h, 3);
+    let folding = &h.state().formula.folding;
+    assert!(
+        folding.hides(3) && !folding.hides(2),
+        "the innermost block: {folding:?}"
+    );
+    press(&mut h, Key::CloseBracket, Modifiers::COMMAND | Modifiers::SHIFT);
+    steps(&mut h, 3);
+    assert!(!h.state().formula.folding.hides(3));
+    assert_eq!(h.state().formula.text, whole);
 }
