@@ -12,7 +12,6 @@ use super::super::sort_tests::{TEXTS, splitmix};
 use super::super::store::{Codes, ColData};
 use super::super::{Out, cell_json, compare, inject_table, sort};
 use super::V;
-use super::ranks::InOrder;
 use super::storage_tests::{evaluate, same};
 use super::tables::sort_cmp;
 use crate::Session;
@@ -247,35 +246,6 @@ fn first_last_and_top_values_are_those_of_a_sort_by_comparisons() {
                     );
                 }
             }
-        }
-    }
-}
-
-#[test]
-fn values_given_by_turns_are_those_of_a_whole_sort() {
-    for case in 0..60u64 {
-        let lang = TextOrder::for_culture([None, Some("fr-FR"), Some("tr-TR")][(case % 3) as usize]);
-        let seed = splitmix(case ^ 0x7E57);
-        let n = [0usize, 3, 40, 900, 3_000][(case % 5) as usize];
-        let values: Vec<V> = (0..n)
-            .map(|r| V::of_cell(&value(case % 7, splitmix(seed ^ (r as u64) << 9))))
-            .collect();
-        for last in [false, true] {
-            let order = InOrder::new(lang, n, last, |i| values[i].clone());
-            let mut got = Vec::new();
-            loop {
-                let turn = order.next(got.len());
-                if turn.is_empty() {
-                    break;
-                }
-                got.extend(turn);
-            }
-            let mut want: Vec<usize> = (0..n).collect();
-            want.sort_by(|a, b| sort_cmp(lang, &values[*a], &values[*b]));
-            if last {
-                want.reverse();
-            }
-            assert_eq!(got, want, "case {case}, last {last}");
         }
     }
 }

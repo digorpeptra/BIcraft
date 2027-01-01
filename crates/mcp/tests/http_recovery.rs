@@ -200,6 +200,74 @@ fn an_expired_view_keeps_its_edits_and_the_file_offers_them_back() {
     );
 }
 
+/// Whoever opens a file while the session that kept its edits is not gone yet is offered nothing. The edits are
+/// offered whole at the next opening, and a save made in between does not erase them.
+#[test]
+fn edits_not_offered_at_once_are_offered_at_the_next_opening() {
+    for save in [false, true] {
+        let (dir, root) = workspace("recovery-missed-offer");
+        let clock = IdleClock::default();
+        let server = start(
+            &root,
+            HttpConfig {
+                view_idle: Duration::from_secs(60),
+                idle_clock: Some(clock.clone()),
+                ..config(&dir)
+            },
+        );
+        let a = server.addr();
+        let v = view(a, "", "two.bim");
+        add_measure(a, "", &v, "Unsaved one");
+        add_measure(a, "", &v, "Unsaved two");
+        clock.advance(Duration::from_secs(240));
+        assert_eq!(state(a, "", &v).status, 404, "the dirty view never expired");
+        // the journal held as by the session that goes
+        let files = |d: &std::path::Path| -> Vec<PathBuf> {
+            std::fs::read_dir(d).map_or_else(|_| Vec::new(), |d| d.map(|e| e.unwrap().path()).collect())
+        };
+        // (a folder for each workspace)
+        let journals: Vec<PathBuf> = files(&dir.path().join("recovery"))
+            .iter()
+            .flat_map(|d| files(d))
+            .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
+            .collect();
+        let [journal] = &journals[..] else {
+            panic!("{journals:?}");
+        };
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(journal)
+            .unwrap();
+        held.lock().unwrap();
+        let missed = view(a, "", "two.bim");
+        drop(held);
+        let list = ok(on_view(a, "", &missed, "recovery.list", json!({})));
+        assert_eq!(list["offers"], json!([]), "{list}");
+        if save {
+            add_measure(a, "", &missed, "Saved since");
+            ok(on_view(a, "", &missed, "file.save", json!({})));
+        }
+        clock.advance(Duration::from_secs(240));
+        assert_eq!(state(a, "", &missed).status, 404, "the clean view never expired");
+        let next = view(a, "", "two.bim");
+        eventually("the edits are offered", || {
+            let list = ok(on_view(a, "", &next, "recovery.list", json!({"all": true})));
+            list["offers"].as_array().unwrap().len() == 1
+        });
+        let list = ok(on_view(a, "", &next, "recovery.list", json!({"all": true})));
+        assert_eq!(list["offers"][0]["edits"], 2, "{list}");
+        assert_eq!(list["offers"][0]["base"], if save { "changed" } else { "same" });
+        let out = ok(on_view(a, "", &next, "recovery.apply", json!({})));
+        assert_eq!(out["complete"], true, "{out}");
+        let now = state(a, "", &next).text();
+        for name in ["Unsaved one", "Unsaved two"] {
+            assert!(measures(&now, name), "{name}, a save in between: {save}");
+        }
+        assert_eq!(measures(&now, "Saved since"), save);
+    }
+}
+
 #[test]
 fn a_server_restart_loses_nothing() {
     let (dir, root) = workspace("recovery-restart");

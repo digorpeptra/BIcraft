@@ -611,7 +611,7 @@ fn at_the_limits(r: &mut Rng, d: &mut Data, v: &Server) {
 const APART: &[(&str, &str)] = &[("É", "é"), ("straße", "strasse"), ("ﬁ", "fi")];
 
 /// A constant of a DAX expression, or of a filter's comparison, is compared with an imported column by how the model stores texts, with a DirectQuery one
-/// by DAX's `=` (docs/formats/model-objects.md, "DirectQuery and imported texts"): either the data has one
+/// by DAX's `=` (docs/formats/model-objects.md, "Composite measures from the groups"): either the data has one
 /// spelling of such texts, or (`constants`) the questions have none.
 fn one_spelling(d: &mut Data) {
     for v in d
@@ -970,7 +970,10 @@ impl Asked {
                     total_past_a_currency(&mut a, &b);
                     for o in [&mut a, &mut b].into_iter().filter_map(Value::as_object_mut) {
                         without_totals_cut(o);
-                        o.retain(|k, _| !k.starts_with("totals") && !k.starts_with("subtotals"));
+                        // (nor does a matrix count a row that only a total gives: a year without a sale, G1096)
+                        o.retain(|k, _| {
+                            !k.starts_with("totals") && !k.starts_with("subtotals") && k != "body"
+                        });
                         for c in o
                             .get_mut("columns")
                             .and_then(Value::as_array_mut)
@@ -1018,8 +1021,9 @@ impl Asked {
         if agree(&a, &b, ordered, size) {
             return None;
         }
+        let columns = [&a, &b].map(|v| v.as_ref().map(|v| v["results"][0]["columns"].to_string()));
         let (a, b) = apart(&a, &b, size);
-        Some(format!("imported {a}\n  source   {b}\n  {note}"))
+        Some(format!("imported {a}\n  source   {b}\n  {columns:?}\n  {note}"))
     }
 }
 
@@ -1310,8 +1314,18 @@ fn compared(servers: &[Server], start: u64, cases: u64, plain: bool, next: &dyn 
 /// [`compared`], the rows grouped and counted however few they are (`counted`).
 fn compared_by(
     servers: &[Server],
-    (start, cases): (u64, u64),
+    range: (u64, u64),
     (plain, counted): (bool, bool),
+    next: &dyn Fn(&mut Draw, u64) -> Asked,
+) {
+    compared_with(servers, range, (plain, counted, false), next);
+}
+
+/// [`compared_by`], every model with calculation groups (`items`).
+fn compared_with(
+    servers: &[Server],
+    (start, cases): (u64, u64),
+    (plain, counted, items): (bool, bool, bool),
     next: &dyn Fn(&mut Draw, u64) -> Asked,
 ) {
     let cases = var("BICRAFT_FUZZ_CASES", cases);
@@ -1342,6 +1356,7 @@ fn compared_by(
                 d.secured_both = false;
                 d.both &= r.chance(30);
             }
+            d.calc |= items;
             let constants = r.chance(50);
             if !constants {
                 one_spelling(&mut d);
@@ -1448,6 +1463,13 @@ fn of_rows(r: &mut Draw) -> Asked {
         "VAR t = FILTER(Sales, Sales[Qty] > 1) RETURN COUNTROWS(t) + SUMX(t, Sales[Qty] * Sales[Qty])",
         "SUMX(VALUES(Prod[Name]), MEDIAN({n}))",
         "COUNTROWS(TOPN(3, Sales, Sales[Qty]))",
+        // (what the source may count for each cell, the total of several years a year before among them)
+        "CALCULATE(DISTINCTCOUNT(Sales[Tag]), SAMEPERIODLASTYEAR(Cal[Date]))",
+        "[Buyers] - CALCULATE([Buyers], SAMEPERIODLASTYEAR(Cal[Date]))",
+        "CALCULATE(DISTINCTCOUNT(Sales[Prod]), DATEADD(Cal[Date], -1, MONTH))",
+        "COUNTROWS(SUMMARIZE(Sales, Sales[Tag], Sales[Prod]))",
+        "AVERAGEX(SUMMARIZE(Sales, Sales[Prod]), [Units])",
+        "AVERAGEX(SUMMARIZE(Sales, Sales[Tag]), [Amt])",
     ];
     let (v, own) = match grouped(r) {
         Asked::Measured(v, own) => (v, own),
@@ -1475,6 +1497,220 @@ fn of_rows(r: &mut Draw) -> Asked {
         })
         .collect();
     Asked::Measured(v, own)
+}
+
+/// A visual of [`grouped`] or of [`of_rows`] in a model with calculation groups: by their items, under a filter on them, with a
+/// measure that chooses one, or beside them.
+fn itemed(r: &mut Draw) -> Asked {
+    let (mut v, mut own) = match if r.chance(70) { grouped(r) } else { of_rows(r) } {
+        Asked::Measured(v, own) => (v, own),
+        Asked::Visual(v) => (v, Vec::new()),
+        other => return other,
+    };
+    let all: Vec<(&str, &str)> = ITEMS.iter().map(|(g, n, _)| (*g, *n)).collect();
+    for _ in 0..1 + r.below(2) {
+        let (g, n) = *r.pick::<(&str, &str)>(&all);
+        let name = format!("{g}[Name]");
+        match r.below(5) {
+            0 | 1 => {
+                let fields = v.add["fields"].as_array_mut().unwrap();
+                if !fields.iter().any(|f| f["field"] == name.as_str()) {
+                    fields.insert(0, json!({"role": "Values", "field": name}));
+                }
+            }
+            2 => v
+                .then
+                .push(("visual.filter", json!({"field": name, "op": "=", "value": n}))),
+            3 => {
+                let more = all.iter().find(|(x, m)| *x == g && *m != n).map(|(_, m)| *m);
+                v.then
+                    .push(("visual.filter", json!({"field": name, "in": [n, more]})));
+            }
+            _ => {
+                let chosen = Part::leaf(Kind::Number, format!("CALCULATE([Units], {name} = \"{n}\")"));
+                if let Some(first) = own.first_mut() {
+                    *first = chosen;
+                }
+            }
+        }
+    }
+    v.what = format!("tableEx {} then {:?}", v.add["fields"], v.then);
+    match own.is_empty() {
+        true => Asked::Visual(v),
+        false => Asked::Measured(v, own),
+    }
+}
+
+#[test]
+fn calculation_items_of_a_source_answer_as_over_its_rows_imported() {
+    let next = &|r: &mut Draw, _: u64| itemed(r);
+    compared_with(&servers(), (0x1096_6001, 96), (true, false, true), next);
+    compared_with(&servers(), (0x1096_7001, 48), (false, true, true), next);
+    compared_with(&[Server::fake()], (0x1096_8001, 96), (true, true, true), next);
+}
+
+/// In a model with a calculation group, a visual that names none is asked as in a model without, and one by its items, or
+/// under one of them, asks for its groups too.
+#[test]
+fn calculation_items_are_answered_from_groups() {
+    let mut d = a_sale_a_day();
+    // (`Few` gives what applies to nothing selected to a model of an odd number of sales)
+    d.row(
+        "Sales",
+        &[("Prod", CellValue::Int(1)), ("Qty", CellValue::Int(1))],
+    );
+    assert_eq!(d.0.sales() % 2, 0);
+    d.0.calc = true;
+    let fake = Server::fake();
+    let mut p = over(&fake, &d.0);
+    let under = |q: Asked, item: &str| match q {
+        Asked::Measured(mut v, own) => {
+            let filter = json!({"field": "Calc[Name]", "op": "=", "value": item});
+            v.then.push(("visual.filter", filter));
+            Asked::Measured(v, own)
+        }
+        q => q,
+    };
+    let by_year = |own: &str| drawn("lineChart", &[("Category", "Cal[Year]"), ("Y", "[Own A]")], own);
+    let by_item = |own: &str| {
+        let fields = [
+            ("Rows", "Cal[Year]"),
+            ("Columns", "Calc[Name]"),
+            ("Values", "[Own A]"),
+        ];
+        drawn("pivotTable", &fields, own)
+    };
+    for q in [
+        by_year("[Units]"),
+        by_year("DISTINCTCOUNT(Sales[Tag])"),
+        by_item("[Units]"),
+        under(by_year("[Units]"), "To date"),
+        under(by_year("[Mean]"), "Part"),
+        under(by_year("DISTINCTCOUNT(Sales[Tag])"), "Now"),
+        under(by_year("[Units]"), "Tagged"),
+        by_year("CALCULATE([Units], Calc[Name] = \"Twice\")"),
+    ] {
+        // (an item of the group reads the length of a text, for which the different rows are asked for)
+        let counted = q.what().contains("Columns") || q.what().contains("Calc[");
+        let why = q.differs(&mut p, (false, false, false, counted), 1.0, &mut Seen::default());
+        assert_eq!(why, None, "{}", q.what());
+        let again = json!({"allow_connectors": ["postgresql"]});
+        run(&mut p.dq, "view.set_direct_query", again);
+        let note = q.answer(&mut p.dq).unwrap()["direct_query"].clone();
+        let tables = note["tables"].as_array().unwrap();
+        let sales = tables.iter().find(|t| t["table"] == "Sales").unwrap();
+        assert_eq!(sales["path"], "aggregate", "{}: {note:#}", q.what());
+    }
+}
+
+/// A query that a visual could ask.
+fn shaped(r: &mut Draw) -> Asked {
+    const LISTS: &[&str] = &[
+        "TREATAS({2020, 2021}, Cal[Year])",
+        "TREATAS({\"ab\", \"x\", BLANK()}, Sales[Tag])",
+        "TREATAS({\"AB\", \"é\"}, Prod[Name])",
+        "KEEPFILTERS(TREATAS({1, 3}, Sales[Qty]))",
+        "FILTER(ALL(Cal[Month]), Cal[Month] > 3 || Cal[Month] = 1)",
+        "FILTER(KEEPFILTERS(VALUES(Prod[Name])), NOT Prod[Name] = \"ab\")",
+    ];
+    const VALUES: &[&str] = &[
+        "[Units]",
+        "[Amt]",
+        "[Held]",
+        "[Buyers]",
+        "[Before]",
+        "[Units] + 1",
+        "SUM(Sales[Qty])",
+        "COUNTROWS(Sales)",
+        "MAX(Sales[Date])",
+        "DIVIDE([Amt], [Units])",
+        "CALCULATE([Units], ALL(Prod))",
+        "SUMX(FILTER(Sales, Sales[Qty] > 1), Sales[Qty] * 2)",
+        "CALCULATE(DISTINCTCOUNT(Sales[Tag]), SAMEPERIODLASTYEAR(Cal[Date]))",
+    ];
+    let mut parts: Vec<String> = Vec::new();
+    for _ in 0..r.below(4) {
+        let g = r.pick::<&str>(GROUPS).to_string();
+        if !parts.contains(&g) {
+            parts.push(g);
+        }
+    }
+    let grouped = parts.join(", ");
+    for _ in 0..r.below(3) {
+        parts.push(r.pick::<&str>(LISTS).to_string());
+    }
+    let n = 1 + r.below(3);
+    let values = (0..n).map(|i| format!("\"v{i}\", {}", r.pick::<&str>(VALUES)));
+    parts.extend(values.collect::<Vec<_>>());
+    let mut q = format!("SUMMARIZECOLUMNS({})", parts.join(", "));
+    if r.chance(25) {
+        q = format!("TOPN(3, {q}, [v0], DESC)");
+    }
+    if r.chance(40) {
+        return Asked::Text(format!("EVALUATE {}", listed(r)));
+    }
+    let by = if r.chance(50) && !grouped.is_empty() {
+        format!(" ORDER BY {grouped}")
+    } else {
+        String::new()
+    };
+    Asked::Text(format!("EVALUATE {q}{by}"))
+}
+
+/// The combinations of columns, or the values of some, with values beside them, as queries written by hand have them.
+fn listed(r: &mut Draw) -> String {
+    const VALUES: &[&str] = &[
+        "[Units]",
+        "[Amt]",
+        "[Buyers]",
+        "[Before]",
+        "[Units] + 1",
+        "DIVIDE([Amt], [Lines])",
+        "CALCULATE(SUM(Sales[Qty]), ALL(Prod))",
+        "CALCULATE(COUNTROWS(Sales), TREATAS({2020, 2021}, Cal[Year]))",
+        "CALCULATE(DISTINCTCOUNT(Sales[Tag]))",
+    ];
+    let mut by: Vec<String> = Vec::new();
+    for _ in 0..1 + r.below(3) {
+        // (`SUMMARIZE` takes no column of a table related one to one)
+        let g = r.pick::<&str>(GROUPS).to_string();
+        if !by.contains(&g) && !g.starts_with("Info") {
+            by.push(g);
+        }
+    }
+    if by.is_empty() {
+        by.push("Prod[Name]".into());
+    }
+    let n = 1 + r.below(3);
+    let values: Vec<String> = (0..n)
+        .map(|i| format!("\"v{i}\", {}", r.pick::<&str>(VALUES)))
+        .collect();
+    let values = values.join(", ");
+    let of = by.join(", ");
+    let q = match r.below(4) {
+        0 => format!("SUMMARIZE(Sales, {of}, {values})"),
+        1 => format!("ADDCOLUMNS(SUMMARIZE(Sales, {of}), {values})"),
+        2 => format!("ADDCOLUMNS(VALUES({}), {values})", by[0]),
+        _ => {
+            let of: Vec<String> = by.iter().map(|c| format!("VALUES({c})")).collect();
+            match of.len() {
+                1 => format!("ADDCOLUMNS(DISTINCT({}), {values})", by[0]),
+                _ => format!("ADDCOLUMNS(CROSSJOIN({}), {values})", of.join(", ")),
+            }
+        }
+    };
+    match r.below(4) {
+        0 => format!("FILTER({q}, [v0] > 1)"),
+        1 => format!("CALCULATETABLE({q}, Prod[Name] <> \"ab\")"),
+        _ => q,
+    }
+}
+
+#[test]
+fn queries_from_groups_of_a_source_answer_as_over_its_rows_imported() {
+    let next = &|r: &mut Draw, _: u64| shaped(r);
+    compared_by(&servers(), (0x1005_0001, 96), (true, true), next);
+    compared_by(&[Server::fake()], (0x1005_1001, 96), (true, true), next);
 }
 
 #[test]
@@ -1728,6 +1964,190 @@ fn as_many_rows_are_not_the_same_rows() {
     is_counted(&mut p, &q);
 }
 
+/// The total of several years a year before is counted by the source, and by product; so are the years a filter keeps, whose
+/// condition stays here.
+#[test]
+fn a_total_of_several_years_is_counted_a_year_before() {
+    let d = a_sale_a_day();
+    let fake = Server::fake();
+    let mut p = over(&fake, &d.0);
+    let before = "CALCULATE(DISTINCTCOUNT(Sales[Tag]), SAMEPERIODLASTYEAR(Cal[Date]))";
+    let both = format!("DISTINCTCOUNT(Sales[Tag]) - {before}");
+    let years = json!({"field": "Cal[Year]", "in": [2021, 2022]});
+    let filtered = [("visual.filter", years)];
+    for own in [before, both.as_str()] {
+        for by in [
+            ["Cal[Year]"].as_slice(),
+            &["Prod[Name]"],
+            &["Prod[Name]", "Cal[Year]"],
+            &["Cal[Month]"],
+        ] {
+            for then in [&[][..], &filtered] {
+                let fields: Vec<_> = by.iter().chain(&["[Own A]"]).map(|f| ("Values", *f)).collect();
+                let mut q = drawn("tableEx", &fields, own);
+                if let Asked::Measured(v, _) = &mut q {
+                    v.then = then.to_vec();
+                }
+                assert!(is_counted(&mut p, &q), "{own} by {by:?}, {then:?}");
+            }
+        }
+    }
+}
+
+/// The groups of a measure that moves the dates by years, or by months, are by year or by month and not by day, whether or not
+/// the visual shows them; a measure that reads the days, or moves them by one, has the days themselves.
+#[test]
+fn dates_moved_by_whole_periods_are_grouped_by_them() {
+    let d = a_sale_a_day();
+    let fake = Server::fake();
+    let mut p = over(&fake, &d.0);
+    let of = |filter: &str| format!("CALCULATE(SUM(Sales[Qty]), {filter})");
+    let year = of("SAMEPERIODLASTYEAR(Cal[Date])");
+    // (a tag has sales in the three years at most)
+    for (own, by, most) in &[
+        (year.clone(), ["Sales[Tag]", "Cal[Year]"].as_slice(), true),
+        (year.clone(), &["Sales[Tag]"], true),
+        (
+            format!("SUM(Sales[Qty]) - {}", of("PREVIOUSYEAR(Cal[Date])")),
+            &["Prod[Name]", "Cal[Year]"],
+            true,
+        ),
+        (of("DATESYTD(Cal[Date])"), &["Cal[Year]", "Cal[Month]"], true),
+        (
+            of("DATEADD(Cal[Date], -3, MONTH)"),
+            &["Cal[Year]", "Cal[Month]"],
+            true,
+        ),
+        (of("DATEADD(Cal[Date], -1, DAY)"), &["Cal[Year]"], false),
+        (
+            of("DATESYTD(Cal[Date], \"06-15\")"),
+            &["Cal[Year]", "Cal[Month]"],
+            false,
+        ),
+        (
+            format!("{year} + COUNTROWS(VALUES(Cal[Date]))"),
+            &["Cal[Year]"],
+            false,
+        ),
+        (year, &["Cal[Date]"], false),
+    ] {
+        let fields: Vec<_> = by.iter().chain(&["[Own A]"]).map(|f| ("Values", *f)).collect();
+        let q = drawn("tableEx", &fields, own);
+        is_counted(&mut p, &q);
+        let again = json!({"allow_connectors": ["postgresql"]});
+        run(&mut p.dq, "view.set_direct_query", again);
+        let source = fake.fake.as_ref().unwrap();
+        source.asked();
+        q.answer(&mut p.dq).unwrap();
+        let asked = source.asked();
+        let groups = asked
+            .iter()
+            .filter(|(q, _)| q.contains("SUM("))
+            .map(|(_, n)| *n)
+            .max();
+        let groups = groups.unwrap_or_else(|| panic!("{own} by {by:?}: {asked:#?}"));
+        assert_eq!(groups <= 60, *most, "{own} by {by:?}: {groups} groups");
+    }
+}
+
+/// Measures that move the dates in every way, by every column of the calendar and under its filters, over a calendar whose days
+/// are all there: each day, or from the 15th of its first month, where the first period is no whole one.
+#[test]
+fn dates_moved_in_every_way_answer_as_the_rows_imported() {
+    const MOVES: &[&str] = &[
+        "SAMEPERIODLASTYEAR(Cal[Date])",
+        "DATEADD(Cal[Date], -1, YEAR)",
+        "DATEADD(Cal[Date], 1, YEAR)",
+        "DATEADD(Cal[Date], -5, MONTH)",
+        "DATEADD(Cal[Date], -1, QUARTER)",
+        "DATEADD(Cal[Date], -7, DAY)",
+        "PARALLELPERIOD(Cal[Date], -1, YEAR)",
+        "PARALLELPERIOD(Cal[Date], 2, MONTH)",
+        "PREVIOUSYEAR(Cal[Date])",
+        "PREVIOUSMONTH(Cal[Date])",
+        "NEXTQUARTER(Cal[Date])",
+        "DATESYTD(Cal[Date])",
+        "DATESQTD(Cal[Date])",
+        "DATESMTD(Cal[Date])",
+        "DATESINPERIOD(Cal[Date], MAX(Cal[Date]), -2, MONTH)",
+        "DATEADD(DATESYTD(Cal[Date]), -1, YEAR)",
+    ];
+    const VALUES: &[&str] = &[
+        "[Units]",
+        "COUNTROWS(Sales)",
+        "DISTINCTCOUNT(Sales[Tag])",
+        "MAX(Sales[Qty])",
+    ];
+    let cases = var("BICRAFT_FUZZ_CASES", 96);
+    let mut r = Rng(var("BICRAFT_FUZZ_SEED", 0x0238_0001));
+    for whole in [true, false] {
+        let mut d = a_sale_a_day();
+        if !whole {
+            for t in d.0.tables.iter_mut().filter(|t| t.name == "Cal") {
+                for c in &mut t.columns {
+                    c.values = c.values.iter().skip(14).cloned().collect();
+                }
+            }
+        }
+        let fake = Server::fake();
+        let mut p = over(&fake, &d.0);
+        for _ in 0..cases / 2 {
+            let mut fields = Vec::new();
+            for f in ["Prod[Name]", "Sales[Tag]", "Cal[Year]", "Cal[Month]"] {
+                if r.chance(45) {
+                    fields.push(("Values", f));
+                }
+            }
+            fields.push(("Values", "[Own A]"));
+            let of = format!("CALCULATE({}, {})", r.pick::<&str>(VALUES), r.pick::<&str>(MOVES));
+            let own = match r.below(4) {
+                0 => format!("TOTALYTD({}, Cal[Date])", r.pick::<&str>(VALUES)),
+                1 => format!("{} - {of}", r.pick::<&str>(VALUES)),
+                2 => format!("CALCULATE({of}, Cal[Month] = 3)"),
+                _ => of,
+            };
+            let mut q = drawn("tableEx", &fields, &own);
+            if let Asked::Measured(v, _) = &mut q {
+                let of = match r.below(5) {
+                    0 => json!({"field": "Cal[Year]", "op": "=", "value": 2021}),
+                    1 => json!({"field": "Cal[Year]", "in": [2021, 2022]}),
+                    2 => json!({"field": "Cal[Date]", "op": ">=", "value": "2021-05-20"}),
+                    3 => json!({"field": "Cal[Month]", "op": "<", "value": 5}),
+                    _ => json!({"field": "Prod[Name]", "op": "=", "value": "a"}),
+                };
+                if r.chance(60) {
+                    v.then = vec![("visual.filter", of)];
+                }
+            }
+            is_counted(&mut p, &q);
+        }
+    }
+}
+
+/// The first of a column the visual does not show, by a value the source does not order by, are told by a table of that column: the
+/// visual's own groups have no key for each.
+#[test]
+fn the_first_by_a_difference_are_told_before_the_visual() {
+    let d = a_sale_a_day();
+    let fake = Server::fake();
+    let mut p = over(&fake, &d.0);
+    let mut q = drawn(
+        "tableEx",
+        &[("Values", "Cal[Year]"), ("Values", "[Own A]")],
+        "SUM(Sales[Qty])",
+    );
+    if let Asked::Measured(v, _) = &mut q {
+        let first = json!({"field": "Sales[Tag]", "top": 3, "by": "[Net]", "direction": "top"});
+        v.then = vec![("visual.filter", first)];
+    }
+    let why = q.differs(&mut p, (false, true, false, false), 1.0, &mut Seen::default());
+    assert_eq!(why, None);
+    let again = json!({"allow_connectors": ["postgresql"]});
+    run(&mut p.dq, "view.set_direct_query", again);
+    let note = q.answer(&mut p.dq).unwrap()["direct_query"].clone();
+    assert!(note["top_n"].is_array(), "{note}");
+}
+
 /// Under a filter on a measure, the first of a total are those of what the filter keeps: a list of the first of every row,
 /// which the source tells, gives another total.
 #[test]
@@ -1738,7 +2158,7 @@ fn the_first_under_a_filter_on_a_measure_are_told_for_the_total_too() {
     let mut apart = 0;
     for direction in ["top", "bottom"] {
         for bound in [500, 700, 800, 850, 900] {
-            for by in ["[Units]", "[Lines]"] {
+            for by in ["[Units]", "[Net]"] {
                 let mut q = drawn(
                     "tableEx",
                     &[("Values", "Cal[Year]"), ("Values", "[Own A]")],
@@ -1759,6 +2179,190 @@ fn the_first_under_a_filter_on_a_measure_are_told_for_the_total_too() {
         }
     }
     assert!(apart > 0, "no total here tells the two apart");
+}
+
+/// Two facts by a column of a dimension of a dimension, facts whose relationships filter both ways, and a relationship on
+/// moments are asked as groups.
+#[test]
+fn facts_beside_each_other_have_their_groups() {
+    for (both, moments) in [(false, false), (true, false), (false, true)] {
+        let mut d = a_sale_a_day();
+        for (key, name) in [("k", "kept"), ("l", "left")] {
+            d.row("Cat", &[("Key", text(key)), ("Name", text(name))]);
+        }
+        for t in &mut d.0.tables {
+            for c in &mut t.columns {
+                if (t.name, c.name) == ("Prod", "Cat") {
+                    c.values = vec![text("k"), text("l"), CellValue::Null];
+                }
+                if moments && matches!(c.name, "Date" | "Ship") {
+                    for v in &mut c.values {
+                        if let CellValue::DateTime(x) = v {
+                            *x += 0.25;
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..1_200i64 {
+            let day = CellValue::DateTime(43_831.0 + (i % 1_096) as f64 + if moments { 0.25 } else { 0.0 });
+            let level = CellValue::Int(i % 11);
+            d.row(
+                "Stock",
+                &[
+                    ("Prod", CellValue::Int(1 + i % 3)),
+                    ("Date", day),
+                    ("Level", level),
+                ],
+            );
+        }
+        d.0.both = both;
+        let fake = Server::fake();
+        let mut p = over(&fake, &d.0);
+        for by in ["Cat[Name]", "Prod[Name]", "Cal[Year]"] {
+            for own in ["SUM(Stock[Level])", "DIVIDE([Units], SUM(Stock[Level]))"] {
+                let q = drawn(
+                    "tableEx",
+                    &[("Values", by), ("Values", "[Units]"), ("Values", "[Own A]")],
+                    own,
+                );
+                is_counted(&mut p, &q);
+                let note = q.answer(&mut p.dq).unwrap()["direct_query"].clone();
+                assert!(
+                    note.to_string().contains("aggregate"),
+                    "both {both}, moments {moments}, {own} by {by}: {note}"
+                );
+            }
+        }
+    }
+}
+
+/// A query that a visual could ask has the groups of its source, its lists sent with them, and the values of the rows imported;
+/// any other reads the rows.
+#[test]
+fn queries_a_visual_could_ask_have_their_groups() {
+    let d = a_sale_a_day();
+    let fake = Server::fake();
+    let mut p = over(&fake, &d.0);
+    let year = "TREATAS({2021}, Cal[Year])";
+    for (q, grouped) in [
+        (
+            "EVALUATE SUMMARIZECOLUMNS(Prod[Name], Cal[Year], $, \"u\", [Units], \"n\", COUNTROWS(Sales)) ORDER BY [u], Prod[Name]",
+            true,
+        ),
+        (
+            "EVALUATE TOPN(3, SUMMARIZECOLUMNS(Sales[Tag], \"u\", SUM(Sales[Qty]) + 1), [u], DESC) ORDER BY [u], Sales[Tag]",
+            true,
+        ),
+        (
+            "DEFINE MEASURE Sales[Mine] = [Units] * 2 EVALUATE ROW(\"a\", [Mine], \"b\", DISTINCTCOUNT(Sales[Tag]))",
+            true,
+        ),
+        (
+            "EVALUATE SUMMARIZECOLUMNS(Cal[Year], FILTER(ALL(Prod[Name]), Prod[Name] = \"a\"), \"b\", [Before]) ORDER BY Cal[Year]",
+            true,
+        ),
+        (
+            "EVALUATE SUMMARIZECOLUMNS(Cal[Year], FILTER(Sales, Sales[Qty] > 3), \"u\", [Units]) ORDER BY Cal[Year]",
+            false,
+        ),
+        ("EVALUATE TOPN(2, Sales, Sales[Date], ASC, Sales[Tag])", false),
+        // what a visual does not ask so: the combinations of the sales' columns, the values of columns
+        (
+            "EVALUATE SUMMARIZE(Sales, Prod[Name], Cal[Year], \"u\", SUM(Sales[Qty])) ORDER BY Prod[Name], Cal[Year]",
+            true,
+        ),
+        (
+            "EVALUATE ADDCOLUMNS(SUMMARIZE(Sales, Sales[Tag]), \"u\", [Units], \"m\", DIVIDE([Units], [Lines])) ORDER BY Sales[Tag]",
+            true,
+        ),
+        (
+            "EVALUATE FILTER(ADDCOLUMNS(VALUES(Prod[Name]), \"n\", CALCULATE(COUNTROWS(Sales), $)), [n] <> 1) ORDER BY Prod[Name]",
+            true,
+        ),
+        (
+            "EVALUATE ADDCOLUMNS(VALUES(Prod[Name]), \"all\", SUM(Sales[Qty])) ORDER BY Prod[Name]",
+            false,
+        ),
+        (
+            "EVALUATE SUMMARIZE(Sales, Cal[Year], \"u\", [Units]) ORDER BY Cal[Year] EVALUATE ROW(\"n\", COUNTROWS(Sales))",
+            false,
+        ),
+    ] {
+        let q = q.replace('$', year);
+        fresh(&mut p.dq);
+        // (a table read whole for the question before would answer this one)
+        let again = json!({"allow_connectors": ["postgresql"]});
+        run(&mut p.dq, "view.set_direct_query", again);
+        p.dq.direct_query.counted = true;
+        let got = p.dq.execute("dax.evaluate", &json!({"query": q})).unwrap();
+        let want = p.imported.execute("dax.evaluate", &json!({"query": q})).unwrap();
+        assert_eq!(got["results"], want["results"], "{q}");
+        let sent = got["direct_query"].to_string();
+        assert_eq!(sent.contains("aggregate"), grouped, "{q}: {sent}");
+        let moved = q.contains("CALCULATE(");
+        assert!(
+            moved || sent.contains("(2021)") == q.contains("2021"),
+            "{q}: {sent}"
+        );
+        // (the sales' other columns are not read where no row is asked for)
+        let whole = q.contains("TOPN(2, Sales");
+        assert_eq!(sent.contains("Weight"), whole, "{q}: {sent}");
+    }
+}
+
+/// A median is asked by the values of each group where the rows are more than the source may send, though these groups are not
+/// known to be few.
+#[test]
+fn a_median_of_more_rows_than_may_come_is_asked_by_its_values() {
+    let d = a_sale_a_day();
+    let fake = Server::fake();
+    let mut p = over(&fake, &d.0);
+    let few = json!({"allow_connectors": ["postgresql"], "max_rows": 400});
+    run(&mut p.dq, "view.set_direct_query", few);
+    let fields = [("Values", "Prod[Name]"), ("Values", "[Own A]")];
+    let q = drawn("tableEx", &fields, "MEDIAN(Sales[Qty])");
+    let got = q.answer(&mut p.dq).unwrap();
+    assert_eq!(got["rows"], q.answer(&mut p.imported).unwrap()["rows"]);
+    assert!(got["rows"].as_array().is_some_and(|r| r.len() > 1), "{got}");
+}
+
+/// The combinations of columns of the sales, and the average of what each adds up to, are counted for each cell by the
+/// source: a tag whose sales have no quantity has no part in the average.
+#[test]
+fn combinations_are_counted_by_the_source() {
+    let mut d = a_sale_a_day();
+    d.row(
+        "Sales",
+        &[
+            ("Date", CellValue::DateTime(44_600.0)),
+            ("Ship", CellValue::DateTime(44_600.0)),
+            ("Prod", CellValue::Int(3)),
+            ("Tag", text("nothing")),
+        ],
+    );
+    let fake = Server::fake();
+    let mut p = over(&fake, &d.0);
+    for own in [
+        "COUNTROWS(SUMMARIZE(Sales, Sales[Tag], Sales[Prod]))",
+        "AVERAGEX(SUMMARIZE(Sales, Sales[Tag]), [Units])",
+        "AVERAGEX(SUMMARIZE(Sales, Sales[Tag], Sales[Ship]), CALCULATE(COUNTROWS(Sales)))",
+        // (named by the tables of their keys)
+        "COUNTROWS(SUMMARIZE(Sales, Prod[Id], Cal[Date]))",
+        "AVERAGEX(SUMMARIZE(Sales, Prod[Id], Sales[Tag]), [Units])",
+    ] {
+        for by in [["Cal[Year]"].as_slice(), &["Prod[Name]"], &[]] {
+            let fields: Vec<_> = by.iter().chain(&["[Own A]"]).map(|f| ("Values", *f)).collect();
+            assert!(
+                is_counted(&mut p, &drawn("tableEx", &fields, own)),
+                "{own} by {by:?}"
+            );
+        }
+    }
+    // (every row's, for each combination)
+    let own = "AVERAGEX(SUMMARIZE(Sales, Sales[Tag]), COUNTROWS(Sales))";
+    let fields = [("Values", "Cal[Year]"), ("Values", "[Own A]")];
+    is_counted(&mut p, &drawn("tableEx", &fields, own));
 }
 
 /// What a chart draws without its legend or its breakdown is counted by the source too: a distinct count there is not told by
@@ -1997,6 +2601,121 @@ fn a_fake_source_answers_as_its_rows_imported() {
     for (start, plain) in [(0x0593_A001, true), (0x0593_B001, false)] {
         compared(&fake, start, 48, plain, &|r, _| Asked::Visual(list(r)));
     }
+}
+
+/// Tables loaded from a database by a refresh, as they wait to be numbered and once they are, beside the same rows put in
+/// memory: every query and visual has the same answer (G285).
+fn loaded(servers: &[Server], (start, cases): (u64, u64)) {
+    let cases = var("BICRAFT_FUZZ_CASES", cases);
+    let start = var("BICRAFT_FUZZ_SEED", start);
+    for v in servers {
+        let (mut answered, mut refused, mut wrong) = (0u64, 0u64, Vec::new());
+        for seed in (0..cases.div_ceil(PER_MODEL)).map(|m| start.wrapping_add(m)) {
+            let mut r = Rng(seed);
+            let mut d = data(&mut r, true);
+            at_the_limits(&mut r, &mut d, v);
+            if v.fake.is_some() {
+                // (it holds days and no times)
+                let columns = d.tables.iter_mut().flat_map(|t| &mut t.columns);
+                for x in columns.flat_map(|c| &mut c.values) {
+                    if let CellValue::DateTime(x) = x {
+                        *x = x.floor();
+                    }
+                }
+            }
+            let mut typed = Typed::of(&mut r, format!("loaded_{}_{seed}", std::process::id()));
+            typed.apart = false;
+            typed.modes.clear();
+            let mut p = Pair::new(v, typed.clone(), &d);
+            let mut held = Session::new();
+            for (id, p) in steps(&d, false) {
+                run(&mut held, id, p);
+            }
+            run(&mut held, "report.new", json!({}));
+            let page = held.report.as_ref().map(|r| r.pages[0].name.clone());
+            run(
+                &mut held,
+                "page.rename",
+                json!({"page": page, "display_name": "Main"}),
+            );
+            inject(&held, &d);
+            let mut r = Draw::of(r, &d);
+            for k in 0..PER_MODEL {
+                let q = match k % 4 {
+                    0 => Asked::Visual(visual(&mut r)),
+                    1 => Asked::Visual(list(&mut r)),
+                    _ => Asked::Query(query(&mut r)),
+                };
+                let secured = k % 3 != 0;
+                view(&mut held, &d, secured);
+                view(&mut p.imported, &d, secured);
+                fresh(&mut held);
+                let want = q.answer(&mut held);
+                match &want {
+                    Ok(_) => answered += 1,
+                    Err(_) => refused += 1,
+                }
+                let text = q.what();
+                let ordered = text.contains("ORDER BY") || text.contains("EVALUATE ROW");
+                // (the first time as the load left the columns, the second as the first left them)
+                for time in ["at first", "again"] {
+                    fresh(&mut p.imported);
+                    let got = q.answer(&mut p.imported);
+                    let note = |a: &Answer| {
+                        a.clone().map(|mut v| {
+                            for k in ["data_source", "warnings"] {
+                                v.as_object_mut().map(|o| o.remove(k));
+                            }
+                            spelt(&v)
+                        })
+                    };
+                    let (want, got) = (note(&want), note(&got));
+                    let right = match (&q, &want, &got) {
+                        (Asked::Visual(_), Ok(a), Ok(b)) => close(a, b, EXACT),
+                        _ => agree(&want, &got, ordered, EXACT),
+                    };
+                    if !right {
+                        let (a, b) = match (&q, &want, &got) {
+                            (Asked::Visual(_), Ok(a), Ok(b)) => {
+                                let (a, b) = parted(a, b, EXACT);
+                                (a.to_string(), b.to_string())
+                            }
+                            _ => apart(&want, &got, EXACT),
+                        };
+                        let cut = |t: String| t.chars().take(900).collect::<String>();
+                        wrong.push(format!(
+                            "seed {seed} number {k} {time}: {text}\n  held   {}\n  loaded {}",
+                            cut(a),
+                            cut(b)
+                        ));
+                        break;
+                    }
+                }
+            }
+            typed.drop(v, &d);
+            if wrong.len() >= 6 {
+                break;
+            }
+        }
+        println!("{}: {answered} answered, {refused} refused", v.connector);
+        assert!(
+            wrong.is_empty(),
+            "{} differ:\n{}",
+            wrong.len(),
+            wrong.join("\n\n")
+        );
+        assert!(answered > refused * 2, "{answered} answered, {refused} refused");
+    }
+}
+
+#[test]
+fn rows_loaded_from_a_fake_source_answer_as_the_same_rows_held() {
+    loaded(&[Server::fake()], (0x0285_E001, 96));
+}
+
+#[test]
+fn rows_loaded_from_a_source_answer_as_the_same_rows_held() {
+    loaded(&servers(), (0x0285_F001, 96));
 }
 
 /// What each member asks of the others, and one time in three a filter on pairs.

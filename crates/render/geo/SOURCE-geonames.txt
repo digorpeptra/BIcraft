@@ -1,0 +1,81 @@
+geonames.bin: the smaller towns and the postal codes of the maps
+(crates/render/src/geonames.rs), made by `cargo xtask geo-bundle --geonames DIR`
+(xtask/src/geo_names.rs) from GeoNames.
+
+Upstream:  GeoNames (https://www.geonames.org/), its towns of more than 5,000 people and its
+           postal codes
+Read from: geonamescache 3.0.2 (PyPI, MIT): geonamescache/data/cities5000.json
+           cities.json 1.1.67 (npm, CC BY 4.0): admin1.json
+           @worldkit/postal-data 2.0.0 (npm, code MIT, data CC BY 4.0): countries/*.mjs
+           Natural Earth, as SOURCE-places.txt: the towns left out, the countries' codes
+Sources:
+           cities5000.json (29665391 bytes)
+             SHA-256 6f65c327a0f7374cb7ee629ed6e5128d6d3a2a4d92ed98fc7629690f5074ed55
+           admin1.json (150386 bytes)
+             SHA-256 5f4623943a4ef606aca8635cad56aa04911c449a5c128b6168e36a4d0d646e86
+           ne_10m_populated_places.geojson (19359003 bytes)
+             SHA-256 9b8e3de09048ef00dfc70357dbb9fa324493f214b5e0ae4daf1aa79a8d10116b
+           ne_10m_admin_0_countries.geojson (13287234 bytes)
+             SHA-256 239eec57ac17f100a11e2536cffc56752c318b50ae765b0918ff7aab4ce8f255
+           AT.mjs (378141 bytes)
+             SHA-256 02917adfabc1ccbc105357896a1c3be4491f6e11b4076c724befc3a576d3edb6
+           AU.mjs (433814 bytes)
+             SHA-256 7b63df859cffd555f804c25c4e9117408b8024352c4ac23af26677980286eea3
+           BE.mjs (78601 bytes)
+             SHA-256 cca0f5499c4d9291aa49f94918207919e40c525ee5e89605edb06ac8637a34f5
+           CA.mjs (106955 bytes)
+             SHA-256 9a59f3681e4f930fa36b874b0a77de2770d0b641d852113d8d70bb6807f808f5
+           CH.mjs (186975 bytes)
+             SHA-256 2b1c9a43954c34376e4d4481c7628a75ac97e5b6f38bbe2686d70faf755443e1
+           CZ.mjs (333791 bytes)
+             SHA-256 c097db92946b25901544375c7671eacee01a6a0cf4c453a5aa2942614f1bb0ea
+           DE.mjs (857003 bytes)
+             SHA-256 9a5945b771eed32dca33ed1302f9f738926a75fd7ba7d7403efc00c0cabe3bae
+           DK.mjs (58609 bytes)
+             SHA-256 66c12718c97a8dfbb211938d9d5220c12a86952ae1312ed7422d95d24d792ab0
+           ES.mjs (1137031 bytes)
+             SHA-256 e30ece0b94e37edd6eb54b16fd7be01a2a4654e8e992019afa68395e81e99c77
+           FI.mjs (173743 bytes)
+             SHA-256 9dcb4978fada41c143acc995e933d045e28d9fc135e4934327d1b6b83bdb7bcf
+           FR.mjs (1634944 bytes)
+             SHA-256 295ac11aaefd6952afdd3ec81ce745e93f7bfcb9aaabb7b4f6660e42082d3cc8
+           GB.mjs (515625 bytes)
+             SHA-256 c8ad3938eb4373f789eaca0df4a4a8da2e5a74abd0e4c4fbc2925eb0f6f8695d
+           GF.mjs (4092 bytes)
+             SHA-256 45df3c31cc6a4e1de85fc47cbfc170d7eb8c2477eeccf26c81c68fbab62d4d92
+           GP.mjs (5999 bytes)
+             SHA-256 0135ce31389321822498d4a7208ab505e49bb48a86698fbfd48770f29792e224
+           IE.mjs (6492 bytes)
+             SHA-256 25f6b184be41d683010dc6143b02c24912af4d15d697f12cc11fad5a2e3fe6db
+           IT.mjs (458209 bytes)
+             SHA-256 c45b2e5564248239153dc2449b4d0db1f0cfe85243a704b2b01f3fe917e91b9e
+           JP.mjs (8385182 bytes)
+             SHA-256 87637a13d2f62167b798dad855981980d380f8906d18d23b3d5db3ac92e2d516
+           LU.mjs (220279 bytes)
+             SHA-256 ed4b1c56a4958a1e3a697abb7d9128ce13a56d61f3be009a2a9a97519400b36e
+           MQ.mjs (5636 bytes)
+             SHA-256 8da1905c82b3f584e0b6d9a75cc0cb8591c1024a00cf2f4869a80d4e4804f8e8
+           NL.mjs (207464 bytes)
+             SHA-256 df8e9a858b1d6c2aa84aabd8b11e1898bde5b30fc625cdfe0fd5efc0a375368f
+           NO.mjs (245874 bytes)
+             SHA-256 3b0de744e9b0728828a0eccdbffbadca32d1cf5fa1e53921ee4a7c44ffe35e5f
+           NZ.mjs (83419 bytes)
+             SHA-256 32a7a7866b9d4be4192b732ce455fd574952d4fe52914a4a3ef54d029efd50b2
+           PL.mjs (1813953 bytes)
+             SHA-256 600c7b8b4341537fa43f0ff06d4ffe5a8204b3b7e94f1925a884dcee622ae86d
+           PT.mjs (10859316 bytes)
+             SHA-256 6b77bc77cd1beb1c26bb51391cd6bf6a595478e9c5a8477536c883cc68e7d216
+           RE.mjs (8643 bytes)
+             SHA-256 63b2fbdc48fa988b7f79215bb84b0f9450a05582564444a33007907165f28971
+           SE.mjs (936238 bytes)
+             SHA-256 be08e8aa4493681ba8fabf5b9b6961b385efcfd27a6371713ce0904fe7bce66e
+           US.mjs (2161751 bytes)
+             SHA-256 61316c6cbcfaccd7bb4069ae3acba05df11072ff1d81a86ba64b6de49fa25ed8
+           YT.mjs (1554 bytes)
+             SHA-256 927ff977b6e48631853c73f230e377dd73d0884f3dc20208739c9a97245ba329
+Licence:   Creative Commons Attribution 4.0 (https://creativecommons.org/licenses/by/4.0/)
+Changes:   towns Natural Earth has too left out; positions to 0.01 degree, population in
+           thousands; postal codes without the French CEDEX, cut in Portugal and Japan, a
+           position for each code (the middle of its places)
+Output:    55023 towns, 152959 postal codes of 28 countries and territories, 1772773 bytes
+           SHA-256 c07ccaa67fa2aeb26e6d22929f30edf7175589dd79fa7185ef8b8518148e4810

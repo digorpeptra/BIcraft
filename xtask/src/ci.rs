@@ -1,4 +1,4 @@
-//! `cargo xtask ci`: the gate (docs/dev/ci.md), and `cargo xtask heavy`, its nightly complement.
+//! `cargo xtask ci`: the gate (docs/dev/checks.md, "The gate"), and `cargo xtask heavy`, its nightly complement.
 //!
 //! The gate runs in groups so the GitHub jobs can run them side by side:
 //!
@@ -56,7 +56,10 @@ const STEPS: &[(&str, Group, StepFn)] = &[
     ("messages", Group::Lint, |_| crate::messages::cmd(&[])),
     ("assets", Group::Lint, |_| crate::assets::cmd()),
     ("lang", Group::Lint, |_| crate::lang::cmd(&["--check".into()])),
-    ("profiles", Group::Lint, |_| crate::profiles::check()),
+    ("profiles", Group::Lint, |_| {
+        crate::profiles::check()?;
+        crate::doctest_crates::check()
+    }),
     ("clippy", Group::Lint, |_| {
         crate::run_cargo(&[
             "clippy",
@@ -69,7 +72,7 @@ const STEPS: &[(&str, Group, StepFn)] = &[
         ])
     }),
     // `fuzz/` is its own workspace, outside the clippy step: check that its targets still compile
-    // against the crates and that its lock file still matches them (docs/dev/fuzzing.md).
+    // against the crates and that its lock file still matches them (docs/dev/checks.md, "The cargo-fuzz targets").
     ("fuzz", Group::Lint, |_| {
         crate::run_cargo(&[
             "check",
@@ -286,7 +289,8 @@ fn doctests(o: &Options) -> Result<(), String> {
 }
 
 /// `cargo xtask heavy [--list | --filter-out | --part N/M]`: the heavy tests only, then the desktop's
-/// screenshot tests when a GPU adapter is there (docs/dev/ci.md, nightly workflow). `--part` runs one
+/// screenshot tests when a GPU adapter is there (docs/dev/checks.md, "The nightly run", nightly workflow). `--part`
+/// runs one
 /// share of it ([`heavy::share`]). `--list` prints them; `--filter-out` prints the nextest filter of every other test (the MSRV job of ci.yml
 /// runs nextest itself).
 pub fn cmd_heavy(args: &[String]) -> Result<(), String> {

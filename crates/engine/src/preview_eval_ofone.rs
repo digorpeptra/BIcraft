@@ -67,18 +67,6 @@ impl<'t> Item<'t> {
         if date { Item::Date(x) } else { Item::Num(x) }
     }
 
-    /// [`Item::of`], a text staying where it is.
-    pub(super) fn of_value(v: &'t V) -> Option<Item<'t>> {
-        match v {
-            V::Text(t) => Some(Item::Text(Cow::Borrowed(t))),
-            v => Item::of(v.clone()),
-        }
-    }
-
-    pub(super) fn cell(&self) -> CellValue {
-        self.v().to_cell()
-    }
-
     pub(super) fn of_cell(v: &'t CellValue) -> Option<Item<'t>> {
         match v {
             CellValue::Text(t) => Some(Item::Text(Cow::Borrowed(t))),
@@ -183,7 +171,6 @@ enum Node {
 #[derive(Debug)]
 pub(super) struct OfOne {
     root: Node,
-    two: bool,
     lang: TextOrder,
 }
 
@@ -243,11 +230,6 @@ fn stored(n: &Node, cells: &Cells<'_>) -> bool {
 type Cells<'t> = [Item<'t>; 2];
 
 impl OfOne {
-    /// Whether it reads two columns.
-    pub(super) fn of_two(&self) -> bool {
-        self.two
-    }
-
     /// Gives `keep` its value for the value `v` of the column; `None`: the evaluator is to be asked. `room`: a
     /// text a thread uses again.
     pub(super) fn of<'t, R>(
@@ -543,8 +525,6 @@ pub(super) type Reads<'r, 'c, 'a> = &'r mut dyn FnMut(&mut Engine<'c, 'a>, &Expr
 struct Names {
     known: Vec<String>,
     env: Env,
-    /// Whether a second column was read.
-    two: bool,
 }
 
 impl<'c, 'a> Engine<'c, 'a> {
@@ -559,12 +539,10 @@ impl<'c, 'a> Engine<'c, 'a> {
         let mut names = Names {
             known: Vec::new(),
             env: s.env.clone(),
-            two: false,
         };
         let root = self.of_one_node(e, s, reads, &mut names, 0)?;
         Ok(root.map(|root| OfOne {
             root,
-            two: names.two,
             lang: self.lang,
         }))
     }
@@ -589,14 +567,13 @@ impl<'c, 'a> Engine<'c, 'a> {
         }
         if self.reads_no_row(e, &names.env, &Bound::default(), 0) {
             let env = names.env.clone();
-            return match self.once_for_all(e, &Scope { env: &env, ..*s }) {
+            return match self.value_once(e, &Scope { env: &env, ..*s }) {
                 Ok(v) => Ok(Some(Node::Const(v))),
                 Err(f) if stops(&f) => Err(f),
                 Err(_) => Ok(None),
             };
         }
         if let Some(second) = reads(self, e) {
-            names.two |= second;
             return Ok(Some(Node::Cell(second)));
         }
         macro_rules! at {

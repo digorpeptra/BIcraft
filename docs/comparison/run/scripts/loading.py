@@ -60,6 +60,7 @@ class BIcraft:
         said = self.request("tools/call", {"name": "run_command", "arguments": {"command": command, "params": params}})
         if said.get("isError"):
             raise RuntimeError(said["content"][0]["text"][:400])
+        return said.get("structuredContent")
 
     def still(self):
         """Waits until the session does nothing more by itself; the seconds of processor it took."""

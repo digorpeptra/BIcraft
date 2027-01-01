@@ -78,6 +78,34 @@ fn changed() -> Session {
     s
 }
 
+/// A ring of three energies, one of which no icon has a word of.
+fn energies() -> Session {
+    let mut s = Session::new();
+    let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    run(&mut s, "model.new", json!({"name": "Power"}));
+    let columns = json!([{"name": "Source", "type": "text"}, {"name": "Share", "type": "whole"}]);
+    let rows = json!([["Wind", 50], ["Solar", 30], ["Zorglub", 20]]);
+    run(
+        &mut s,
+        "table.enter_data",
+        json!({"name": "Energy", "columns": columns, "rows": rows}),
+    );
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "Energy", "name": "Power", "expression": "SUM(Energy[Share])"}),
+    );
+    run(&mut s, "report.new", json!({}));
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    run(
+        &mut s,
+        "visual.add",
+        json!({"page": page, "visual_type": "bicraftRing", "x": 40, "y": 40, "width": 400, "height": 300,
+               "fields": [{"role": "category", "field": "Energy[Source]"}, {"role": "value", "field": "[Power]"}]}),
+    );
+    s
+}
+
 fn open(lang: &str) -> Harness<'static, App> {
     open_on(lang, session)
 }
@@ -218,7 +246,32 @@ fn settings_changed_one_by_one_are_drawn() {
     let Ok(dir) = bicraft_env::var("BICRAFT_FRAME_SHOTS") else {
         return;
     };
-    let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, changed)).with_sync_render();
+    shot(
+        &dir,
+        "identity-pane.png",
+        changed,
+        &["idBars", "idFills", "idEdges"],
+    );
+    shot(&dir, "motif-pane.png", motifs, &["idFills", "idGround"]);
+}
+
+/// The ring of energies with a motif for each and one on its ground.
+fn motifs() -> Session {
+    let mut s = energies();
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let visual = s.report.as_ref().unwrap().pages[0].visuals[0].name.clone();
+    let of = json!({"marks": ["zap"], "of": {"Wind": "wind", "Solar": "sun"}});
+    let p = json!({"page": page, "visual": visual, "objects": [
+        {"object": "idFills", "property": "kind", "value": "motif"},
+        {"object": "idFills", "property": "motifs", "value": of},
+        {"object": "idGround", "property": "motifs", "value": "zap"}]});
+    s.execute("visual.format", &p).unwrap();
+    s
+}
+
+/// Writes in `dir` the window with the Format pane's `cards` open beside the visual of the report `make` gives.
+fn shot(dir: &str, file: &str, make: fn() -> Session, cards: &[&str]) {
+    let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, make)).with_sync_render();
     app.open_path(Path::new("orders.pbip"));
     let mut o = crate::offscreen::Offscreen::new(egui::vec2(1500.0, 950.0), 2.0).unwrap();
     for _ in 0..60 {
@@ -231,7 +284,7 @@ fn settings_changed_one_by_one_are_drawn() {
         visual: name.as_str().unwrap().into(),
     });
     app.panes.format.tab = crate::format_pane::Tab::Format;
-    for c in ["idBars", "idFills", "idEdges"] {
+    for c in cards {
         app.panes.format.open.insert(format!("pack:{c}"));
     }
     let mut out = o.frame(&mut app);
@@ -246,7 +299,7 @@ fn settings_changed_one_by_one_are_drawn() {
         .unwrap()
         .encode_png()
         .unwrap();
-    std::fs::write(Path::new(&dir).join("identity-pane.png"), png).unwrap();
+    std::fs::write(Path::new(dir).join(file), png).unwrap();
 }
 
 /// An image of one's own from the pane (docs/formats/visual-identity.md "An image of one's own"): its
@@ -292,4 +345,67 @@ fn an_image_is_chosen_in_the_pane_and_laid_as_it_is_set() {
     steps(&mut h, 6);
     assert_eq!(set(&h, "fills", "image1"), Value::Null);
     assert_eq!(crate::pattern_ui::held(h.state()).len(), 1, "it stays at hand");
+}
+
+/// A small motif from the pane (docs/formats/visual-identity.md "A small motif on a colour"): its settings show
+/// once the fill is one, an icon is chosen in the list, each value gets its own by its words, and the sample
+/// follows a setting.
+#[test]
+fn a_motif_is_chosen_in_the_pane_by_colour_and_by_value() {
+    let mut h = open_on("en-US", energies);
+    cards(&mut h, "Visual cards");
+    open_card(&mut h, "Fill");
+    let button = "Fill Motifs Add a motif";
+    assert!(h.query_by_label(button).is_none(), "no motif is asked yet");
+    let page = h.state().page_names()[0].0.clone();
+    let name = h.state().loaded.as_ref().unwrap().snap["report"]["pages"][0]["visuals"][0]["name"].clone();
+    let format = |h: &mut Harness<'_, App>, property: &str, value: Value| {
+        let p = json!({"page": page, "visual": name, "objects": [{"object": "idFills", "property": property, "value": value}]});
+        let c = crate::registry::find("visual.format").unwrap();
+        crate::ribbon::send(h.state_mut(), c, p);
+        steps(h, 6);
+    };
+    let kept = |h: &Harness<'_, App>| -> Value {
+        serde_json::from_str(set(h, "fills", "motifs").as_str().unwrap_or("null")).unwrap()
+    };
+    format(&mut h, "kind", json!("motif"));
+    assert!(crate::motif_ui::shown(&h.ctx).is_none(), "nothing to show yet");
+    h.get_by_label(button).scroll_to_me();
+    steps(&mut h, 3);
+    h.get_by_label(button).click();
+    steps(&mut h, 4);
+    let first = bicraft_lucide::search("")[0].name.clone();
+    h.get_by_role_and_label(egui::Role::Button, &first).click();
+    steps(&mut h, 8);
+    assert_eq!(
+        kept(&h)["marks"],
+        json!([{"icon": first}]),
+        "{:?}",
+        h.state().error
+    );
+    assert!(kept(&h)["art"][&first].is_string());
+    let before = crate::motif_ui::shown(&h.ctx).unwrap();
+    format(&mut h, "motifSize", json!(24));
+    assert_ne!(crate::motif_ui::shown(&h.ctx).unwrap(), before);
+    let left = |name: &str| h.get_by_label(name).rect().left();
+    assert!(
+        left(&format!("Fill Motifs Motif 1: {first}")) < left(button),
+        "the one for the next colour comes after"
+    );
+    h.get_by_label("One for each value").click();
+    steps(&mut h, 8);
+    let l = kept(&h);
+    assert_eq!(
+        l["of"]["Wind"]["icon"],
+        bicraft_lucide::propose("Wind").unwrap().name,
+        "{l}"
+    );
+    assert!(
+        l["of"]["Zorglub"].is_null() && l["marks"][0]["icon"] == json!(first),
+        "{l}"
+    );
+    h.get_by_label("Not by value").click();
+    steps(&mut h, 8);
+    let l = kept(&h);
+    assert!(l["of"].is_null() && l["marks"][0]["icon"] == json!(first), "{l}");
 }

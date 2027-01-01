@@ -1,5 +1,6 @@
-//! `PERCENTILE.INC` and `PERCENTILE.EXC` of a column of numbers by group (`docs/dev/storage-engine.md`,
-//! "Percentiles"; G490): one scan gives the rows of each value in every group, as for `MEDIAN`, and
+//! `PERCENTILE.INC` and `PERCENTILE.EXC` of a column of numbers by group (`docs/dev/engine.md`,
+//! "Rows per value, medians and percentiles"; G490): one scan gives the rows of each value in every group, as for
+//! `MEDIAN`, and
 //! each group's percentile is selected among its values, which are not sorted.
 //! Role: aggregate column value (fast-path)
 //!
@@ -9,7 +10,7 @@
 
 use bicraft_dax::ast::Expr;
 
-use super::{Agg, ColId, Engine, Fail, Miss, Scope, V, dax_error, num, number_order};
+use super::{Agg, ColId, Engine, Fail, V, dax_error, num, number_order};
 use crate::preview::Nth;
 
 impl Nth {
@@ -42,7 +43,8 @@ impl Nth {
             if k < 1.0 / (n + 1.0) || k > n / (n + 1.0) {
                 return None;
             }
-            k * (n + 1.0) - 1.0
+            // (1/49 * 49 is just under 1: the first row, not one before it)
+            (k * (n + 1.0) - 1.0).max(0.0)
         } else {
             k * (n - 1.0)
         };
@@ -155,51 +157,6 @@ impl Engine<'_, '_> {
     /// Whether the column holds whole, Currency and decimal numbers only (blanks aside).
     fn has_numbers(&mut self, c: ColId) -> bool {
         self.col(c).is_ok_and(|d| d.only_numbers())
-    }
-
-    /// `up` of the column `c` in the context of `s` through the grouped scans, at `k`;
-    /// `None`: the general evaluator answers, with its errors.
-    pub(super) fn percentile_stored(
-        &mut self,
-        up: &str,
-        c: ColId,
-        k: &Expr,
-        s: &Scope,
-    ) -> Result<Option<V>, Fail> {
-        if self.store.is_none() || !self.has_numbers(c) {
-            return Ok(None);
-        }
-        // (evaluated here before the values are read, there after: only what gives the same)
-        let k = match written(k) {
-            Some(k) => k,
-            None if self.pure_exprs(&[k]) => match self.scalar(k, s) {
-                Ok(v) => match num(&v) {
-                    Ok(k) => k.unwrap_or(0.0),
-                    Err(_) => return Ok(None),
-                },
-                Err(Fail::Miss(Miss::Error(_))) => return Ok(None),
-                Err(e) => return Err(e),
-            },
-            None => return Ok(None),
-        };
-        match self.aggregate_storage(Agg::Percentile(Nth::new(up, k)), c, s.fc) {
-            Err(Fail::Miss(Miss::Error(_))) => Ok(None),
-            r => r,
-        }
-    }
-
-    /// The column `PERCENTILEX`'s expression `body` is when its table `src` is the column's whole
-    /// table.
-    pub(super) fn percentile_column(&mut self, src: &Expr, body: &Expr, s: &Scope) -> Option<ColId> {
-        let Expr::Name { name, .. } = src else {
-            return None;
-        };
-        if s.env.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
-            return None;
-        }
-        let t = self.table_id(name)?;
-        // (its blank row has no number)
-        self.own_column(body, t)
     }
 }
 

@@ -162,8 +162,8 @@ pub struct List {
 /// `os`'s names. A row matches when its keys (as shown or as declared) or its text hold the query
 /// (case ignored).
 pub fn rows(l: Lang, browser: bool, query: &str, os: OperatingSystem) -> (Vec<Row>, Vec<Row>) {
-    let q = query.trim().to_lowercase();
-    let has = |s: &str| s.to_lowercase().contains(&q);
+    let q = bicraft_env::letters::searched(query.trim());
+    let has = |s: &str| bicraft_env::letters::searched(s).contains(&q);
     let row = |k: &str, t: &str| -> Option<Row> {
         let shown = (shown_keys(k, l, os), chord_label::label(t, os));
         (q.is_empty() || has(k) || has(&shown.0) || has(&shown.1)).then_some(shown)

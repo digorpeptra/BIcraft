@@ -1,8 +1,9 @@
 //! The places of a column's values in a visual's order, of all of them or of those that its first rows hold: putting the ten
 //! million different texts of a table of its own rows in order takes seconds, and the first rows, in the order of a number, read
-//! a few hundred of them (`docs/dev/batch-evaluation.md`, "The first rows of many groups").
+//! a few hundred of them (`docs/dev/engine.md`, "The first rows of many groups").
 //! Role: sort column value (fast-path)
 
+use bicraft_model::NameCase;
 use std::sync::Arc;
 
 use super::{
@@ -146,7 +147,7 @@ impl Ranks {
 pub(super) fn dear(ctx: &Ctx<'_>, (table, name, data, _): &Column) -> bool {
     let sorted_by_itself = || {
         let table = model_table(ctx.model, table);
-        let column = table.and_then(|t| t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name)));
+        let column = table.and_then(|t| t.columns.iter().find(|c| c.name.same_name(name)));
         column.is_none_or(|c| c.sort_by_column.is_none())
     };
     let lang = ctx.text_order();

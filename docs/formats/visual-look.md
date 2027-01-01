@@ -221,21 +221,24 @@ part of the golden files. A test holds the marks of both drawers equal.
 
 | Mark | Drawn as | Where |
 |---|---|---|
-| `hatch` n | plain, two diagonals, level, upright, crossed, dots, grid; wider from the ninth | Marimekko, Spec bars and stacked areas; a fall of the Waterfall+ (1) |
-| `veil` n | the same, see-through, over an outline | Venn sets, areas that overlap, the band between two values |
+| `hatch` n | plain, two diagonals, level, upright, crossed, dots, grid; wider from the ninth | Marimekko, Spec bars and stacked areas; a fall of the Waterfall+ (1), its steps by category, those under its rule's value (1) |
+| `veil` n | the same, see-through, over an outline | Venn sets, areas that overlap, the band between two values (1, 2), the side beyond each threshold (5, 6, 7) |
 | `dash` n | solid and five dash patterns; wider from the seventh | lines, a dumbbell's stem (0) |
+| `ruled` n, rule | the line's dashes, 2, 2.8 or 3.6 times as thick by the rule | a stretch of a line that a colour rule paints |
 | `shape` n | disc, square, triangle, diamond, each full then hollow | Scatter+, Spec points |
 | `hollow` | a ring | a dumbbell's start |
 | `size` t | a square of 30 to 100 % of its cell | calendar days, Spec tiles by value, density cells |
 | `rise` t | a stripe 12 to 100 % of its band high, from its foot | a calendar's stripes |
 | `empty` | an outline; a line: the page's colour | the full mark behind its highlighted part, an org chart's card; the edge under a histogram's curve |
 
+In Power BI a point that the selection leaves out is a dashed outline; the renderer draws it paler.
+
 A legend's swatch takes the mark of its series. In Power BI everything is in the host's foreground and
 background, texts with an edge of the background colour; BIcraft's renderer keeps its bright colours by
 hue as well and clears the page under a text.
 
 The renderer's own charts (columns, lines, pies, maps…) take the same drawings from the same module
-([render.md](../dev/render.md), "High contrast").
+([render.md](../dev/render.md#high-contrast), "High contrast").
 
 ## Motion
 
@@ -288,8 +291,7 @@ base theme):
   Préréglage with Affirmé, Couleurs with Thème du rapport, Coins arrondis, Dégradé, Ombre,
   Animation, Fond en carte, Pastilles de valeur). Turning Fond en carte off removed the card;
   Desktop's save is drawn the same by `bicraft-cli render` (the Spec visual without its card). The
-  combo template's legend reads "First measure" and "Second measure" in both, the template's
-  own field names.
+  combo template's legend read "First measure" and "Second measure" in both; from version 2.6.0.0 it names the measures drawn.
 - **Dark theme.** Inside their frames the ten draw the dark-surface tokens as `bicraft-cli render`
   does (dark card, light text, grid and axes). Desktop kept the page canvas and each visual's
   container and title area white, the titles grey, where `bicraft-cli render` paints the page and

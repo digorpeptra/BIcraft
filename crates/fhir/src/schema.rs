@@ -14,7 +14,7 @@
 //!
 //! Role: parse schema column
 
-use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue};
+use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue, ticks_below};
 use serde_json::{Map, Value};
 
 use crate::bundle::{self, MAX_COLUMNS, REFERENCE_ID};
@@ -220,13 +220,14 @@ fn date_time(s: &str) -> Option<RemoteValue> {
             sign * i16::try_from(oh * 60 + om).ok()?
         }
     };
-    Some(RemoteValue::DateTimeZone {
+    let whole = RemoteValue::DateTimeZone {
         year,
         month,
         day,
         millis: ((h * 60 + mi) * 60 + sec) * 1000 + millis,
         offset_minutes,
-    })
+    };
+    Some(whole.finer(ticks_below(rest)))
 }
 
 /// A value of an element of `kind`, typed when it has the element's form.
@@ -347,7 +348,7 @@ mod tests {
             );
         }
         assert_eq!(
-            typed(Kind::DateTime, json!("2020-01-02T03:04:05.6+02:00")).unwrap(),
+            typed(Kind::DateTime, json!("2020-01-02T03:04:05.600123+02:00")).unwrap(),
             RemoteValue::DateTimeZone {
                 year: 2020,
                 month: 1,
@@ -355,6 +356,7 @@ mod tests {
                 millis: (3 * 3600 + 4 * 60 + 5) * 1000 + 600,
                 offset_minutes: 120
             }
+            .finer(1230)
         );
         for partial in [
             "2020-01-02",

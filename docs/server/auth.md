@@ -135,7 +135,8 @@ back to the report as saved. It is theirs alone, and does not follow them under 
 this too. A report whose settings forbid saved filters opens as its author left it.
 
 A restart forgets it, and signs every browser out, unless `--viewer-logins-dir DIR` names a folder outside `--root`. What is
-written there holds no usable secret: the sign-ins as SHA-256, and the values picked, without a name.
+written there holds no usable secret: the sign-ins as SHA-256, and the values picked, without a name. Several servers given the
+same folder share the sign-ins: who signs in or out at one does at all of them, within about a second.
 
 ## When a right ends
 
@@ -184,7 +185,7 @@ refused. The options and variables are in [every setting](settings.md#people-and
 ## Limits
 
 - Rights change in the settings only: an owner cannot give them from the app.
-- Each server process counts requests, and keeps sign-ins, for itself.
+- Each server process counts requests for itself, and keeps sign-ins for itself unless several share a `--viewer-logins-dir`.
 - Whoever is held to no role sees every row: roles are yours to give.
 - Checked with Keycloak, Dex and oauth2-proxy; not yet with a cloud provider.
 

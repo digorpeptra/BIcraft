@@ -507,6 +507,65 @@ pub(crate) fn with_century(t: &str, culture: &Culture) -> Option<String> {
     Some(format!("{start}{:04}{time}", year + culture.year_offset))
 }
 
+/// Parses `13:45[:00[.5]]` or `1:45 PM` → ms of day.
+pub(crate) fn time_of_day(t: &str) -> Option<i64> {
+    let upper = t.trim().to_ascii_uppercase();
+    let (clock, pm) = if let Some(c) = upper.strip_suffix("PM") {
+        (c.trim_end(), Some(true))
+    } else if let Some(c) = upper.strip_suffix("AM") {
+        (c.trim_end(), Some(false))
+    } else {
+        (upper.as_str(), None)
+    };
+    let ms = parse_time(clock)?;
+    let Some(pm) = pm else { return Some(ms) };
+    let h = ms / 3_600_000;
+    if !(1..=12).contains(&h) {
+        return None;
+    }
+    let base = ms % (12 * 3_600_000);
+    Some(if pm { base + 12 * 3_600_000 } else { base })
+}
+
+/// `t` with the halves of the day `am` and `pm`, as a culture writes them after a time (`1:45 p. m.`; with or
+/// without its points, spaces and capitals), written `AM` and `PM`; `None` when it ends with neither.
+pub(crate) fn half_day(t: &str, am: &str, pm: &str) -> Option<String> {
+    let letters = |s: &str| -> String {
+        let kept = s.chars().filter(|c| c.is_alphabetic());
+        kept.flat_map(char::to_lowercase).collect()
+    };
+    let (at, last) = t.char_indices().rfind(|(_, c)| c.is_ascii_digit())?;
+    let (clock, half) = t.split_at_checked(at + last.len_utf8())?;
+    let half = letters(half);
+    let word = match half.as_str() {
+        "" => return None,
+        h if h == letters(am) => "AM",
+        h if h == letters(pm) => "PM",
+        _ => return None,
+    };
+    Some(format!("{clock} {word}"))
+}
+
+/// A date written with the signs of Chinese and Japanese (`2026年1月5日`) or of Korean (`2026년 1월 5일`), as
+/// `2026-01-05`, what follows it kept; `None` for any other text.
+pub(crate) fn signed_date(t: &str) -> Option<String> {
+    let of = |signs: [char; 3]| {
+        let [year, month, day] = signs;
+        let (y, rest) = t.split_once(year)?;
+        let (m, rest) = rest.split_once(month)?;
+        let (d, rest) = rest.split_once(day)?;
+        let (y, m, d) = (
+            digits(y.trim(), 4, 4)?,
+            digits(m.trim(), 1, 2)?,
+            digits(d.trim(), 1, 2)?,
+        );
+        let time = rest.trim();
+        let gap = if time.is_empty() { "" } else { " " };
+        Some(format!("{y:04}-{m:02}-{d:02}{gap}{time}"))
+    };
+    of(['年', '月', '日']).or_else(|| of(['년', '월', '일']))
+}
+
 /// Parses a culture short date (`31/12/2026`, `12-31-2026`, `31.12.2026`,
 /// `2026/12/31`) with an optional time (`13:45[:00]`, or `1:45 PM`); its year is of the culture's
 /// calendar.
@@ -528,28 +587,7 @@ pub(crate) fn parse_culture_datetime(s: &str, culture: Culture) -> Option<f64> {
     let day = ole_date(calendar::gregorian_year(y, culture.year_offset), m, d).ok()?;
     let ms = match time {
         None => 0,
-        Some(t) => {
-            let upper = t.to_ascii_uppercase();
-            let (clock, pm) = if let Some(c) = upper.strip_suffix("PM") {
-                (c.trim_end().to_string(), Some(true))
-            } else if let Some(c) = upper.strip_suffix("AM") {
-                (c.trim_end().to_string(), Some(false))
-            } else {
-                (upper, None)
-            };
-            let ms = parse_time(&clock)?;
-            match pm {
-                None => ms,
-                Some(pm) => {
-                    let h = ms / 3_600_000;
-                    if !(1..=12).contains(&h) {
-                        return None;
-                    }
-                    let base = ms % (12 * 3_600_000);
-                    if pm { base + 12 * 3_600_000 } else { base }
-                }
-            }
-        }
+        Some(t) => time_of_day(t)?,
     };
     Some(ole_value(day, ms))
 }

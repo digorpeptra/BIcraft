@@ -39,6 +39,7 @@ pub const SILENT: &[&str] = &[
     "perf.results",
     "perf.start",
     "perf.refresh",
+    "perf.measures",
     "perf.stop",
     "perf.clear",
     "perf.render",
@@ -170,12 +171,14 @@ const DONE: &[(&str, &str, &str)] = &[
     ("role.set_filter", "Role changed", "Rôle modifié"),
     ("role.set_permission", "Role changed", "Rôle modifié"),
     ("role.rename", "Role renamed", "Rôle renommé"),
+    ("role.duplicate", "Role duplicated", "Rôle dupliqué"),
     ("role.remove", "Role deleted", "Rôle supprimé"),
     ("perspective.add", "Perspective added", "Perspective ajoutée"),
     ("perspective.set", "Perspective changed", "Perspective modifiée"),
     ("perspective.remove", "Perspective deleted", "Perspective supprimée"),
     ("culture.add", "Culture added", "Culture ajoutée"),
     ("culture.remove", "Culture deleted", "Culture supprimée"),
+    ("culture.rename", "Culture renamed", "Culture renommée"),
     ("translation.set", "Translation saved", "Traduction enregistrée"),
     ("translations.import", "Translations imported", "Traductions importées"),
     ("visual.import_custom", "Visual imported", "Visuel importé"),
@@ -183,6 +186,7 @@ const DONE: &[(&str, &str, &str)] = &[
     ("visual.scaffold", "Visual project created", "Projet de visuel créé"),
     ("visual.build", "Visual compiled", "Visuel compilé"),
     ("visual.pack", "Visual packaged", "Visuel empaqueté"),
+    ("report.update_visuals", "BIcraft's visuals updated", "Visuels BIcraft mis à jour"),
     ("visual.export_bicraft_visual", "Visual exported", "Visuel exporté"),
     ("report.repair", "Report repaired", "Rapport réparé"),
     ("report.rebind", "Field reconnected", "Champ relié"),
@@ -194,6 +198,7 @@ const DONE: &[(&str, &str, &str)] = &[
     ("report.apply", "Specification applied", "Spécification appliquée"),
     ("report.print", "Sent to print", "Envoyé à l'impression"),
     ("report.settings", "Report settings saved", "Paramètres du rapport enregistrés"),
+    ("report.live_refresh", "Live refresh changed", "Actualisation en direct modifiée"),
     ("report.query_reduction", "Report settings saved", "Paramètres du rapport enregistrés"),
     ("report.refresh_visuals", "Visuals refreshed", "Visuels actualisés"),
     ("page.add", "Page added", "Page ajoutée"),
@@ -243,6 +248,8 @@ const DONE: &[(&str, &str, &str)] = &[
     ("visual.set_action", "Visual changed", "Visuel modifié"),
     ("visual.set_events", "Visual changed", "Visuel modifié"),
     ("visual.add_event", "Event added", "Événement ajouté"),
+    ("visual.edit_event", "Event changed", "Événement modifié"),
+    ("visual.remove_event", "Event removed", "Événement supprimé"),
     ("visual.set_title", "Visual changed", "Visuel modifié"),
     ("visual.set_sort", "Visual changed", "Visuel modifié"),
     ("visual.format", "Visual changed", "Visuel modifié"),
@@ -252,6 +259,7 @@ const DONE: &[(&str, &str, &str)] = &[
     ("visual.tooltip_page", "Visual changed", "Visuel modifié"),
     ("visual.series", "Visual changed", "Visuel modifié"),
     ("visual.conditional", "Visual changed", "Visuel modifié"),
+    ("visual.group_dates", "Visual changed", "Visuel modifié"),
     ("visual.group_points", "Visual changed", "Visuel modifié"),
     ("visual.include", "Visual changed", "Visuel modifié"),
     ("visual.exclude", "Visual changed", "Visuel modifié"),
@@ -283,6 +291,7 @@ const DONE: &[(&str, &str, &str)] = &[
     ("page.clear_filters", "Filters cleared", "Filtres effacés"),
     ("report.clear_filters", "Filters cleared", "Filtres effacés"),
     ("filter.order", "Filters reordered", "Filtres réordonnés"),
+    ("filter.move", "Filter moved", "Filtre déplacé"),
     ("slicer.set_sync", "Slicer sync changed", "Synchronisation des segments modifiée"),
     ("bookmark.capture", "Bookmark added", "Signet ajouté"),
     ("bookmark.update", "Bookmark updated", "Signet mis à jour"),
@@ -307,6 +316,7 @@ const DONE: &[(&str, &str, &str)] = &[
     ("theme.set_text_classes", "Theme changed", "Thème modifié"),
     ("theme.set_visual_style", "Theme changed", "Thème modifié"),
     ("theme.customize", "Theme changed", "Thème modifié"),
+    ("theme.from_visual", "Theme changed", "Thème modifié"),
     ("theme.export", "Theme saved to a file", "Thème enregistré dans un fichier"),
     ("dax.apply_define", "Model updated", "Modèle mis à jour"),
     ("dax.clear_cache", "Cache cleared", "Cache vidé"),
@@ -331,6 +341,8 @@ pub struct Said {
     at_ms: u64,
     id: String,
     ok: bool,
+    /// It kept a formula that has a mistake.
+    mistake: bool,
     /// When the command told about ran (`at_ms`) and why it failed.
     ran: (u64, String),
     until: f64,
@@ -357,7 +369,7 @@ pub fn when_and_why(last: Option<&Value>) -> (u64, String) {
 
 impl Said {
     /// At time `now` (seconds), for the `last_command` of a snapshot of `doc`: the words to show,
-    /// whether it succeeded, and the seconds they have left.
+    /// whether it succeeded, and the seconds they have left. See also [`Said::mistake`].
     pub fn words(
         &mut self,
         doc: &Origin,
@@ -377,18 +389,20 @@ impl Said {
             let at_ms = last.get("at_ms").and_then(Value::as_u64).unwrap_or(0);
             let ok = last.get("ok").and_then(Value::as_bool).unwrap_or(true);
             // a preview or a check did nothing: there is nothing to say
+            let mistake = last.get("mistake").and_then(Value::as_bool).unwrap_or(false);
             let dry = last.get("dry").and_then(Value::as_bool).unwrap_or(false);
             // (a clock set back: the times start again from there)
             if at_ms > self.at_ms || self.at_ms - at_ms > CLOCK_SET_BACK_MS {
                 self.at_ms = at_ms;
-                if let Some(words) = text(id, ok, l).filter(|_| !dry) {
-                    let same = ok && self.ok && text(&self.id, self.ok, l) == Some(words);
+                if let Some(words) = text(id, ok, mistake, l).filter(|_| !dry) {
+                    let same = ok && self.ok && text(&self.id, self.ok, self.mistake, l) == Some(words);
                     if !same || now - self.told_at > ONE_GESTURE {
                         self.told = self.told.wrapping_add(1);
                     }
                     self.told_at = now;
                     self.id = id.to_string();
                     self.ok = ok;
+                    self.mistake = mistake;
                     self.ran = when_and_why(Some(last));
                     self.until = now + SHOWN_SECS;
                 }
@@ -396,8 +410,14 @@ impl Said {
         }
         let left = self.until - now;
         (left > 0.0)
-            .then(|| text(&self.id, self.ok, l).map(|words| (words, self.ok, left)))
+            .then(|| text(&self.id, self.ok, self.mistake, l).map(|words| (words, self.ok, left)))
             .flatten()
+    }
+
+    /// Whether the command [`Said::words`] tells about was done but kept a formula with a mistake: neither a success
+    /// nor a failure.
+    pub fn mistake(&self) -> bool {
+        self.ok && self.mistake
     }
 
     /// Changes each time there is something new to tell, the same words said again included.
@@ -412,10 +432,20 @@ impl Said {
 }
 
 /// What the status bar says of command `id`: the change, or "Failed: …" for a command that would
-/// have changed something.
-fn text(id: &str, ok: bool, l: Lang) -> Option<String> {
+/// have changed something; a formula kept with a mistake is said with the change.
+fn text(id: &str, ok: bool, mistake: bool, l: Lang) -> Option<String> {
     if ok {
-        return done(id, l).map(str::to_string);
+        let done = done(id, l)?;
+        return Some(if mistake {
+            crate::tr!(
+                l,
+                "{done}, with a mistake in the formula",
+                "{done}, avec une erreur dans la formule",
+                done
+            )
+        } else {
+            done.to_string()
+        });
     }
     let c = registry::find(id).filter(|c| c.effect != Effect::ReadOnly && !SILENT.contains(&c.id))?;
     Some(crate::tr!(

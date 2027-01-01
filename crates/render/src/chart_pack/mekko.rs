@@ -14,8 +14,10 @@ use crate::clear::wrapped;
 use crate::inks::Ink;
 use crate::legends::Key;
 use crate::look::text_w;
+use crate::named::Named;
 use crate::room;
 use crate::spec::{Prim, TextOpts, dressed};
+use crate::whole;
 
 pub use crate::cuts::MAX_ROWS;
 /// Most columns, and most series; past them the last one, Other, adds up the rest, so that every
@@ -65,12 +67,17 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let rows = rows_of(input, MAX_ROWS);
     let (cat_ix, more_cats) = places_of(rows.iter().map(|r| cell_text(r.first())), MAX_CATEGORIES);
     let (ser_ix, more_series) = places_of(rows.iter().map(|r| cell_text(r.get(1))), MAX_SERIES);
+    // (of more rows than are drawn, what the engine says of them all)
+    let whole = super::whole_of(input);
+    let more_cats = whole::told(whole, "across").unwrap_or(more_cats);
+    let more_series = whole::told(whole, "series").unwrap_or(more_series);
     let other = |more: usize, i: usize, most: usize| more > 0 && i + 1 == most;
     let other_name = crate::visual_words::word(lang, "Other");
     out.cuts.add("Categories grouped as Other: {0}", more_cats);
     out.cuts.add("Series grouped as Other: {0}", more_series);
     // the values below zero, and whether there is a value
-    let (mut negative, mut any) = (0, false);
+    let mut negative = whole::told(whole, "below").unwrap_or(0);
+    let mut any = negative > 0;
     let several = rows.len() > 1;
     let mut cats: Vec<String> = Vec::new();
     let mut series: Vec<String> = Vec::new();
@@ -100,7 +107,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 cell_label(input, 1, r.get(1))
             });
         }
-        let v = cell_num(r.get(2));
+        let v = whole::sum_told(whole, i, 0, cell_num(r.get(2)));
         let Some(row) = cell.get_mut(ci) else { continue };
         if row.len() <= si {
             row.resize(si + 1, None);
@@ -128,6 +135,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         return out;
     }
     let k = k.led_by(series.iter().map(String::as_str));
+    let by_name = Named::of(&k);
     // a series takes the look's palette colour (the theme's or BIcraft's), or its colour option
     // when one is set
     // over them, the default colour when set
@@ -137,11 +145,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 return other_ink(&k);
             }
             let base = opt_color(o, "segmentFill", &k.color(i));
-            if i < SERIES_COLORS {
+            let own = if i < SERIES_COLORS {
                 opt_color(o, &format!("color{}", i + 1), &base)
             } else {
                 base
-            }
+            };
+            by_name.ink(series.get(i).map_or("", String::as_str), own)
         })
         .collect();
     k.push_card(&mut out.prims, w, h);
@@ -157,6 +166,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         let size = (w, h);
         legend_aside(
             &mut out,
+            input,
             &k,
             place,
             &lg_title,

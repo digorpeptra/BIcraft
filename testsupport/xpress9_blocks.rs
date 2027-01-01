@@ -1,5 +1,5 @@
 //! The blocks of a `DataModel` whose headers pass their checks whatever was changed in them: the body of the
-//! `xpress9_blocks` cargo-fuzz target and of its smoke test (docs/dev/fuzzing.md), and its seeds.
+//! `xpress9_blocks` cargo-fuzz target and of its smoke test (docs/dev/checks.md, "Fuzzing"), and its seeds.
 //!
 //! XPress9 checks a block's header alone, so a changed header stops at its CRC-32 and nothing past it is tried. Here
 //! the CRC-32 of every header is made right first: sizes, table lengths, flags and numbers that lie reach the

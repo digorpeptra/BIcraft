@@ -4,7 +4,11 @@
 //!
 //! Role: parse font
 
+use std::collections::HashMap;
+
+use super::encoding::glyph_text;
 use super::object::{Lexer, Tok};
+use super::truetype;
 
 /// Most glyphs looked at.
 const MAX_GLYPHS: usize = 65_535;
@@ -83,9 +87,10 @@ fn dict(d: &[u8]) -> Option<Vec<(u8, Vec<i64>)>> {
     while let Some(&b) = d.get(i) {
         let next = |k: usize| d.get(i + k).map(|b| i64::from(*b));
         let (value, len) = match b {
-            // (an operator of two bytes: none is looked for)
+            // (an operator of two bytes: its second one is kept)
             12 => {
                 operands.clear();
+                out.push((12, vec![next(1)?]));
                 i += 2;
                 continue;
             }
@@ -124,61 +129,133 @@ fn dict(d: &[u8]) -> Option<Vec<(u8, Vec<i64>)>> {
     Some(out)
 }
 
-/// The encoding of the Compact Font Format program `data`, an OpenType file or its table alone.
-pub(crate) fn cff(data: &[u8]) -> Option<Own> {
-    let d = match data.starts_with(b"OTTO") {
-        false => data,
-        true => {
-            let tables = number(data, 4, 2)?;
-            let at = (0..tables.min(64))
-                .map(|i| 12 + 16 * i)
-                .find(|at| data.get(*at..at + 4) == Some(b"CFF ".as_slice()))?;
-            data.get(number(data, at + 8, 4)?..)?
-        }
-    };
-    let (_, at) = index(d, number(d, 2, 1)?)?;
-    let (tops, at) = index(d, at)?;
-    let (strings, _) = index(d, at)?;
-    let &(from, to) = tops.first()?;
-    let top = dict(d.get(from..to)?)?;
-    let of = |op: u8| {
-        let (_, v) = top.iter().find(|(o, _)| *o == op)?;
-        usize::try_from(*v.last()?).ok()
-    };
-    let glyphs = number(d, of(17)?, 2)?.min(MAX_GLYPHS);
-    // the name of each glyph, by the number of its string
-    let charset = of(15).unwrap_or(0);
-    let mut sids: Vec<usize> = vec![0];
-    match charset {
-        0 => sids = (0..glyphs.min(229)).collect(),
-        1 | 2 => return None,
-        at => {
-            let format = number(d, at, 1)?;
-            let mut at = at + 1;
-            while sids.len() < glyphs {
-                let first = number(d, at, 2)?;
-                let (left, size) = match format {
-                    0 => (0, 2),
-                    1 => (number(d, at + 2, 1)?, 3),
-                    2 => (number(d, at + 2, 2)?, 4),
-                    _ => return None,
-                };
-                sids.extend((first..=first + left).take(glyphs - sids.len()));
-                at += size;
+/// The encoding of the TrueType program `data`: a code's glyph by the name its character has, `uni0041`.
+pub(crate) fn truetype(data: &[u8]) -> Option<Own> {
+    let names = truetype::codes(data)?.into_iter().map(|(code, text)| {
+        let name = match text {
+            Ok(text) => {
+                let all: Vec<String> = text.chars().map(|c| format!("u{:04X}", u32::from(c))).collect();
+                all.join("_")
             }
+            Err(glyph) => format!("number {glyph}"),
+        };
+        (code, name)
+    });
+    Some(Own::Table(names.collect()))
+}
+
+/// The encoding of a `FontFile3` program: a Compact Font Format one, in an OpenType file or alone, or the
+/// TrueType outlines of an OpenType file.
+pub(crate) fn opentype(data: &[u8]) -> Option<Own> {
+    cff(data).or_else(|| truetype(data))
+}
+
+/// The text of each glyph of a `FontFile3` program, by its number.
+pub(crate) fn glyph_texts(data: &[u8]) -> HashMap<u32, String> {
+    let mut texts = truetype::texts(data);
+    for (glyph, name) in (0u32..).zip(cff_names(data).unwrap_or_default()) {
+        if !texts.contains_key(&glyph)
+            && let Some(text) = glyph_text(&name)
+        {
+            texts.insert(glyph, text);
         }
     }
-    let standard: Vec<&str> = NAMES.split(' ').collect();
-    let named = |sid: usize| -> String {
-        let own = sid.checked_sub(standard.len()).and_then(|i| strings.get(i));
-        let own = own.and_then(|(a, b)| d.get(*a..*b));
-        match (standard.get(sid), own) {
+    texts
+}
+
+/// The Compact Font Format table of `data`, an OpenType file or the table alone.
+fn cff_table(data: &[u8]) -> Option<&[u8]> {
+    match data.starts_with(b"OTTO") {
+        false => Some(data),
+        true => truetype::table(data, b"CFF "),
+    }
+}
+
+/// The names of the glyphs of a Compact Font Format program; `None` for one whose glyphs have numbers only
+/// (`ROS`, a CID-keyed font).
+fn cff_names(data: &[u8]) -> Option<Vec<String>> {
+    Some(Program::read(cff_table(data)?)?.names())
+}
+
+/// A Compact Font Format program's glyphs.
+struct Program<'a> {
+    data: &'a [u8],
+    strings: Vec<(usize, usize)>,
+    /// The name of each glyph, by the number of its string.
+    sids: Vec<usize>,
+    encoding: usize,
+    standard: Vec<&'static str>,
+}
+
+impl<'a> Program<'a> {
+    fn read(d: &'a [u8]) -> Option<Self> {
+        let (_, at) = index(d, number(d, 2, 1)?)?;
+        let (tops, at) = index(d, at)?;
+        let (strings, _) = index(d, at)?;
+        let &(from, to) = tops.first()?;
+        let top = dict(d.get(from..to)?)?;
+        // a CID-keyed program: its glyphs have numbers, not names
+        if top.iter().any(|(op, v)| *op == 12 && v.as_slice() == [30]) {
+            return None;
+        }
+        let of = |op: u8| {
+            let (_, v) = top.iter().find(|(o, _)| *o == op)?;
+            usize::try_from(*v.last()?).ok()
+        };
+        let glyphs = number(d, of(17)?, 2)?.min(MAX_GLYPHS);
+        let charset = of(15).unwrap_or(0);
+        let mut sids: Vec<usize> = vec![0];
+        match charset {
+            0 => sids = (0..glyphs.min(229)).collect(),
+            1 | 2 => return None,
+            at => {
+                let format = number(d, at, 1)?;
+                let mut at = at + 1;
+                while sids.len() < glyphs {
+                    let first = number(d, at, 2)?;
+                    let (left, size) = match format {
+                        0 => (0, 2),
+                        1 => (number(d, at + 2, 1)?, 3),
+                        2 => (number(d, at + 2, 2)?, 4),
+                        _ => return None,
+                    };
+                    sids.extend((first..=first + left).take(glyphs - sids.len()));
+                    at += size;
+                }
+            }
+        }
+        Some(Program {
+            data: d,
+            strings,
+            sids,
+            encoding: of(16).unwrap_or(0),
+            standard: NAMES.split(' ').collect(),
+        })
+    }
+
+    fn named(&self, sid: usize) -> String {
+        let own = sid
+            .checked_sub(self.standard.len())
+            .and_then(|i| self.strings.get(i));
+        let own = own.and_then(|(a, b)| self.data.get(*a..*b));
+        match (self.standard.get(sid), own) {
             (Some(name), _) => (*name).to_string(),
             (None, Some(name)) => String::from_utf8_lossy(name).into_owned(),
             (None, None) => format!("SID{sid}"),
         }
-    };
-    let encoding = of(16).unwrap_or(0);
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.sids.iter().map(|sid| self.named(*sid)).collect()
+    }
+}
+
+/// The encoding of the Compact Font Format program `data`, an OpenType file or its table alone.
+pub(crate) fn cff(data: &[u8]) -> Option<Own> {
+    let d = cff_table(data)?;
+    let program = Program::read(d)?;
+    let (sids, named) = (&program.sids, |sid: usize| program.named(sid));
+    let encoding = program.encoding;
     let mut out: Names = Vec::new();
     match encoding {
         0 => return Some(Own::Standard),

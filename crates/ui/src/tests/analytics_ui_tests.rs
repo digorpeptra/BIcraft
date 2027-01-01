@@ -164,7 +164,7 @@ fn analytics(h: &Harness<'_, App>, sel: &VisualSel) -> Value {
 fn analytics_tab(h: &mut Harness<'_, App>, sel: &VisualSel) {
     h.state_mut().cmd.visual = Some(sel.clone());
     steps(h, 3);
-    h.get_by_role_and_label(Role::Button, "Analytics").click();
+    h.get_by_role_and_label(Role::Tab, "Analytics").click();
     settle(h);
     assert_eq!(h.state().panes.format.tab, Tab::Analytics);
 }
@@ -284,7 +284,7 @@ fn readers_have_no_analytics_tab() {
     let col = visual_of(&h, "clusteredColumnChart");
     h.state_mut().cmd.visual = Some(col);
     steps(&mut h, 3);
-    assert!(h.query_by_role_and_label(Role::Button, "Analytics").is_none());
+    assert!(h.query_by_role_and_label(Role::Tab, "Analytics").is_none());
     h.state_mut().panes.format.tab = Tab::Analytics;
     steps(&mut h, 3);
     assert_eq!(h.state().panes.format.tab, Tab::Build);
@@ -357,4 +357,16 @@ fn a_card_says_what_its_analytics_do_not_show() {
     assert_eq!(analytics(&h, &line)[0]["kind"], "forecast");
     // the axis is a text column: the card says there is no forecast, and why
     h.get_by_label_contains(why);
+}
+
+/// G56: what the Analytics pane says a chart does not show is in every language of the window.
+#[test]
+fn every_limit_is_said_in_every_language() {
+    use crate::i18n::Lang;
+    for l in Lang::all().into_iter().filter(|l| *l != Lang::En) {
+        for limit in bicraft_render::limits::Limit::all() {
+            let (en, fr) = (limit.text(false), limit.text(true));
+            assert_ne!(l.t(en, fr), en, "{}: {}", l.tag(), limit.code);
+        }
+    }
 }

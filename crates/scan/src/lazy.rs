@@ -1,4 +1,5 @@
-//! Segments read on demand (`docs/dev/beyond-ram.md`, lot 3): a column too large to keep in memory
+//! Segments read on demand (`docs/dev/memory-and-files.md`, "Segments on demand"): a column too large to keep
+//! in memory
 //! keeps only its segments' statistics and the id table; each segment's data is read from its
 //! source (the backup's temporary file) when a scan reaches it, and kept in a [`SegCache`]
 //! shared by the columns of a session, bounded in bytes.
@@ -12,7 +13,7 @@
 //! blank ids; the caller checks the count around an evaluation and fails it (never an answer
 //! computed from a failed read).
 //!
-//! **Scan resistance** (`docs/dev/beyond-ram.md`, "Re-reads below the working set"). Under plain LRU a
+//! **Scan resistance** (`docs/dev/memory-and-files.md`, "Segments on demand"). Under plain LRU a
 //! scan repeated over more segments than the cache holds finds none of them (each pass evicts the
 //! segments the next pass needs first). The cache is split in two parts, as in 2Q / segmented LRU:
 //! - a *protected* part, at most three quarters of the bound: a segment enters it when it is used

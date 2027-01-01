@@ -1,4 +1,4 @@
-//! `bicraft-cli ui`: the client of the UI control channel (ROADMAP M11.6, docs/dev/desktop.md "Control
+//! `bicraft-cli ui`: the client of the UI control channel (ROADMAP M11.6, docs/dev/interface.md "The control
 //! channel"), so agents, scripts and tests drive a running app and look at it:
 //!
 //! ```text
@@ -383,7 +383,8 @@ fn save_png(reply: &mut Value, path: &Path) -> Result<(), Failure> {
     let Some(b64) = reply.pointer("/result/png").and_then(Value::as_str) else {
         return Ok(());
     };
-    let png = unbase64(b64).ok_or((INVALID, "ui: the screenshot is not base64".to_string()))?;
+    let png = bicraft_env::encode::unbase64(b64)
+        .ok_or((INVALID, "ui: the screenshot is not base64".to_string()))?;
     crate::files::write_whole(path, &png).map_err(|e| (USAGE_ERROR, format!("{}: {e}", path.display())))?;
     if let Some(r) = reply.get_mut("result").and_then(Value::as_object_mut) {
         r.insert(
@@ -392,24 +393,6 @@ fn save_png(reply: &mut Value, path: &Path) -> Result<(), Failure> {
         );
     }
     Ok(())
-}
-
-/// Standard base64 (RFC 4648 §4), padding optional.
-fn unbase64(s: &str) -> Option<Vec<u8>> {
-    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let s = s.trim_end_matches('=');
-    let mut out = Vec::with_capacity(s.len().saturating_mul(3) / 4);
-    let (mut acc, mut bits) = (0u32, 0u32);
-    for c in s.bytes() {
-        let v = u32::try_from(B64.iter().position(|x| *x == c)?).ok()?;
-        acc = (acc << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(u8::try_from((acc >> bits) & 0xff).ok()?);
-        }
-    }
-    Some(out)
 }
 
 #[cfg(test)]
@@ -523,8 +506,8 @@ mod tests {
         assert_eq!(r["ok"], false);
         assert!(http_reply(b"HTTP/1.1 502 Bad\r\n\r\n<html>").is_err());
         assert!(http_reply(b"garbage").is_err());
-        assert_eq!(unbase64("Zm9vYmFy").unwrap(), b"foobar");
-        assert!(unbase64("**").is_none());
+        assert_eq!(bicraft_env::encode::unbase64("Zm9vYmFy").unwrap(), b"foobar");
+        assert!(bicraft_env::encode::unbase64("**").is_none());
         let dir = crate::tempdir::TempDir::new("ui-cmd");
         let out = dir.join("shot.png");
         let mut reply = json!({"ok": true, "result": {"png": "iVBORw==", "width": 1}});

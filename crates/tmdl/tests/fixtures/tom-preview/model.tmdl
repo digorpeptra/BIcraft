@@ -1,0 +1,43 @@
+model Model
+	culture: en-US
+	defaultPowerBIDataSourceVersion: powerBI_V3
+	directLakeBehavior: directQueryOnly
+	metadataAccessPolicy: calculationDefinitions
+	defaultDirectLakeIndexingBehavior: full
+
+analyticsAIMetadata Insights
+	measureAnalysisDefinition =
+		{
+		  "measures": [
+		    "Total"
+		  ],
+		  "version": 1
+		}
+
+queryGroup G
+
+	annotation q = 1
+
+extendedProperty xp = v
+
+excludedArtifact
+	artifactType: 7
+	reference =
+		{
+		  "name": "Sales_Local"
+		}
+
+/// binding hint
+bindingInfo 'Warehouse binding'
+	type: dataBindingHint
+	connectionId: 00000000-0000-0000-0000-0000000000aa
+
+	annotation BindNote = b
+
+annotation Provenance = BIcraft: synthetic model (G16 preview features)
+
+ref table Sales
+ref table Local
+
+ref perspective Explore
+

@@ -42,7 +42,8 @@ pub use merge::{
 };
 pub use parse::{Document, Node, ValueKind, parse};
 pub use script::{
-    CREATE_OR_REPLACE, Script, ScriptEntry, ScriptMember, Scripted, format_script, read_script, script,
+    CREATE_OR_REPLACE, NestedKind, Script, ScriptEntry, ScriptMember, Scripted, format_script, nested_kind,
+    read_script, script,
 };
 pub use write::quote_name;
 

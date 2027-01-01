@@ -49,6 +49,7 @@ pub struct Differ<'o> {
     pub out: &'o mut Vec<Prop>,
     /// Differences beyond [`MAX_PROPS`].
     pub dropped: usize,
+    /// Keys of the compared objects that are left out.
     pub ignore: &'o [&'o str],
 }
 
@@ -80,11 +81,13 @@ impl<'o> Differ<'o> {
         }
     }
 
-    fn skip(&self, key: &str) -> bool {
-        NOISE.contains(&key) || self.ignore.contains(&key)
+    /// `ignore` names keys of the compared object itself (what the caller compares on its own), not
+    /// the same words deeper down, but for the tags that pair objects.
+    fn skip(&self, key: &str, depth: usize) -> bool {
+        NOISE.contains(&key) || self.ignore.contains(&key) && (depth == 0 || key == "lineageTag")
     }
 
-    /// Compares two maps key by key (keys in `ignore` and [`NOISE`] skipped).
+    /// Compares two maps key by key (keys in `ignore` and, at any depth, [`NOISE`] skipped).
     pub fn maps(&mut self, prefix: &str, a: &Map<String, Value>, b: &Map<String, Value>) {
         self.maps_at(prefix, a, b, 0);
     }
@@ -92,7 +95,7 @@ impl<'o> Differ<'o> {
     fn maps_at(&mut self, prefix: &str, a: &Map<String, Value>, b: &Map<String, Value>, depth: usize) {
         let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
         for k in keys {
-            if self.skip(k) {
+            if self.skip(k, depth) {
                 continue;
             }
             let path = join(prefix, k);
@@ -189,7 +192,8 @@ pub fn keyed(items: &[Value]) -> Option<BTreeMap<&str, &Value>> {
 }
 
 /// Formatting objects (`{card: [{properties: {prop: expr}, selector?}]}`) flattened to
-/// `card.prop` (with `[selector]` when the entry has one) → value, literals unwrapped.
+/// `card.prop` (with `[selector]` when the entry has one) → value, literals unwrapped. What an entry
+/// holds besides, or one of another shape, is kept under `card[place]`.
 pub fn flatten_objects(objects: Option<&Value>) -> BTreeMap<String, Value> {
     let mut out = BTreeMap::new();
     let Some(Value::Object(cards)) = objects else {
@@ -200,7 +204,14 @@ pub fn flatten_objects(objects: Option<&Value>) -> BTreeMap<String, Value> {
             Value::Array(v) => v.iter().collect(),
             other => vec![other],
         };
-        for entry in entries {
+        for (i, entry) in entries.into_iter().enumerate() {
+            let mut rest = entry.clone();
+            if let Some(m) = rest.as_object_mut() {
+                m.retain(|k, x| k != "selector" && !(k == "properties" && x.is_object()));
+            }
+            if !rest.as_object().is_some_and(Map::is_empty) {
+                out.insert(format!("{card}[{i}]"), clip(&rest));
+            }
             let selector = entry.get("selector").map(selector_label);
             let Some(Value::Object(props)) = entry.get("properties") else {
                 continue;

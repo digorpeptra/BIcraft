@@ -14,6 +14,7 @@
 use bicraft_locale::calendar;
 use bicraft_render::FontBook;
 pub use bicraft_render::phone_page::day;
+use bicraft_render::slicer_levels::Node;
 use bicraft_render::visual_words;
 use serde_json::{Value, json};
 
@@ -59,12 +60,23 @@ pub enum Kind {
         single: bool,
         always: bool,
     },
+    /// The items of a slicer of several fields, a level under another; a choice is paths
+    /// ([`bicraft_render::slicer_levels`]). `always`: never none.
+    Levels {
+        items: bicraft_render::words::Levels,
+        always: bool,
+    },
     /// Numbers between two ends, of which the slicer sets one or both.
     Range { ends: (f64, f64), sets: (bool, bool) },
     /// Days (serials) between two ends.
     Period { ends: (i64, i64), sets: (bool, bool) },
     /// Days counted from today.
     Relative,
+    /// One value of a parameter, slid along them (`items`, in order); `rests`: its place while nothing is
+    /// chosen.
+    Slide { items: Vec<Item>, rests: usize },
+    /// A text the values hold.
+    Text,
     /// Said, and cleared, but not changed here.
     Said,
 }
@@ -84,6 +96,8 @@ pub enum Pick {
     Days(Option<i64>, Option<i64>),
     /// A place in [`RELATIVE`].
     Relative(usize),
+    /// What the values hold.
+    Text(String),
     /// Another condition, as it is written.
     Other(String),
 }
@@ -244,7 +258,11 @@ impl Choice {
 
     /// Whether a reader may take its condition away.
     pub fn clears(&self) -> bool {
-        !self.locked && !matches!(self.kind, Kind::List { always: true, .. })
+        !self.locked
+            && !matches!(
+                self.kind,
+                Kind::List { always: true, .. } | Kind::Levels { always: true, .. }
+            )
     }
 
     /// Whether item `v` is on under `pick`.
@@ -295,9 +313,63 @@ impl Choice {
         }
     }
 
+    /// The paths of `pick` in a slicer of several fields, and whether they are those left out. Nothing chosen in
+    /// a short one is every item on, as the switches of a list of one field ([`crate::phone_filters::switches`]).
+    pub fn level_paths<'a>(&self, pick: &'a Pick) -> (&'a [Value], bool) {
+        match (pick, &self.kind) {
+            (Pick::Values { list, not }, _) => (list.as_slice(), *not),
+            (_, Kind::Levels { items, .. }) => {
+                let few = || items.items(Some(&[]), &[], false).len() <= crate::phone_filters::SWITCHES;
+                (&[], !items.single && !items.more && few())
+            }
+            _ => (&[], false),
+        }
+    }
+
+    /// `pick` once item `n` of a slicer of several fields was touched.
+    pub fn level_touched(&self, pick: &Pick, n: &Node) -> Pick {
+        let Kind::Levels { items, always } = &self.kind else {
+            return pick.clone();
+        };
+        if items.single {
+            return match n.state == 1 && !always {
+                true => Pick::All,
+                false => Pick::Values {
+                    list: vec![Value::from(n.path.clone())],
+                    not: false,
+                },
+            };
+        }
+        let (list, not) = self.level_paths(pick);
+        let (list, not) = items.touched(list, not, n);
+        // (nothing left ticked is no choice either: a page of nothing)
+        let none = || {
+            items
+                .items(Some(&[]), &list, not)
+                .iter()
+                .all(|(n, _)| n.state == 0)
+        };
+        match list.is_empty() || none() {
+            true => Pick::All,
+            false => Pick::Values { list, not },
+        }
+    }
+
     /// Value `v` as the page writes it.
     pub fn label(&self, v: &Value, l: Lang) -> String {
-        if let Kind::List { items, .. } = &self.kind
+        if let (Kind::Levels { items, .. }, Value::Array(path)) = (&self.kind, v) {
+            // (an item under another says both: two years have a January)
+            let one = |k: usize| {
+                let here = path.get(..=k).unwrap_or_default();
+                let last = here.last().unwrap_or(&Value::Null);
+                match items.label(here) {
+                    Some(t) => t.to_string(),
+                    None => filters_pane::value_text(last, l),
+                }
+            };
+            return (0..path.len()).map(one).collect::<Vec<_>>().join(" / ");
+        }
+        if let Kind::List { items, .. } | Kind::Slide { items, .. } = &self.kind
             && let Some(i) = items.iter().find(|i| same_value(&i.value, v))
         {
             return i.label.clone();
@@ -326,6 +398,7 @@ impl Choice {
         Some(match pick {
             Pick::All => return None,
             Pick::Values { list, not } => {
+                // (what is left out of the first item is not one more)
                 let first = clip(self.label(list.first()?, l));
                 let n = list.len() - 1;
                 match (not, n) {
@@ -350,6 +423,7 @@ impl Choice {
             Pick::Days(None, Some(b)) => format!("≤ {}", self.day_label(*b)),
             Pick::Numbers(None, None) | Pick::Days(None, None) => return None,
             Pick::Relative(i) => relative_words(*i, l).to_string(),
+            Pick::Text(t) => clip(format!("\u{201c}{t}\u{201d}")),
             Pick::Other(t) => clip(t.clone()),
         })
     }
@@ -389,6 +463,7 @@ impl Choice {
                     Pick::Days(a, b) => {
                         json!({"action": "slicer_range", "from": a.map(iso), "to": b.map(iso)})
                     }
+                    Pick::Text(t) => json!({"action": "slicer_text", "text": t}),
                     Pick::Relative(i) => {
                         let (range, n, unit) = RELATIVE.get(*i)?;
                         json!({"action": "slicer_relative", "range": range, "duration": n, "period": period(unit)})
@@ -493,15 +568,14 @@ fn written(snap: &Value, table: &str, name: &str) -> (String, String, String) {
     )
 }
 
-/// The choice of slicer `v` of page `page`; `None`: it has none a phone offers (several fields, no data).
+/// The choice of slicer `v` of page `page`; `None`: it has none a phone offers (no data).
 fn of_slicer(snap: &Value, page: &str, v: &Value, fonts: &FontBook) -> Option<Choice> {
     if !bicraft_render::phone_page::piled(snap, v, fonts) {
         return None;
     }
     let sl = v.get("slicer")?;
-    let [field] = list(v, "fields") else {
-        return None;
-    };
+    let fields = list(v, "fields");
+    let field = fields.first()?;
     let header = Some(s(sl, "header_text")).filter(|t| !t.trim().is_empty());
     let title = v
         .pointer("/format/title/show")
@@ -509,14 +583,24 @@ fn of_slicer(snap: &Value, page: &str, v: &Value, fonts: &FontBook) -> Option<Ch
         .filter(|on| *on)
         .and_then(|_| v.get("title")?.as_str())
         .filter(|t| !t.trim().is_empty());
-    let label = Some(s(field, "label")).filter(|t| !t.is_empty());
-    let name = header.or(title).or(label).unwrap_or(s(field, "name")).to_string();
+    // (of several fields, as the slicer's own header names them)
+    let named = |f: &Value| match s(f, "label") {
+        "" => s(f, "name").to_string(),
+        t => t.to_string(),
+    };
+    let own = || fields.iter().take(8).map(named).collect::<Vec<_>>().join(", ");
+    let name = header.or(title).map_or_else(own, str::to_string);
     let written = written(snap, s(field, "table"), s(field, "name"));
     let dates = written.1.eq_ignore_ascii_case("dateTime");
     let end = |of: &str, k: &str| sl.get(of).and_then(|r| r.get(k)).filter(|x| !x.is_null());
     let days = |of: &str, k: &str| end(of, k).and_then(Value::as_str).and_then(day);
     let numbers = |of: &str, k: &str| end(of, k).and_then(Value::as_f64).filter(|x| x.is_finite());
-    let selected = list(sl, "selected");
+    let paths = list(sl, "paths");
+    let selected = if paths.is_empty() {
+        list(sl, "selected")
+    } else {
+        paths
+    };
     // (a longer selection is cut in the snapshot: changed from here, it would lose the rest)
     let picked = match selected.len() {
         0 => match Some(s(sl, "search")).filter(|t| !t.is_empty()) {
@@ -530,6 +614,32 @@ fn of_slicer(snap: &Value, page: &str, v: &Value, fonts: &FontBook) -> Option<Ch
         },
     };
     let (kind, now) = match s(sl, "mode") {
+        _ if s(v, "type") == "textSlicer" => {
+            let now = match s(sl, "search") {
+                "" => Pick::All,
+                t => Pick::Text(t.to_string()),
+            };
+            (Kind::Text, now)
+        }
+        "single" => {
+            let (values, at) = bicraft_render::words::slider_values(snap, v, fonts)?;
+            let rests = |x: &Value| values.iter().position(|v| same_value(v, x));
+            let kind = Kind::Slide {
+                rests: sl
+                    .get("default")
+                    .and_then(rests)
+                    .or_else(|| rests(&at))
+                    .unwrap_or(0),
+                items: values
+                    .iter()
+                    .map(|v| Item {
+                        label: bicraft_render::value_text(v, &written.0, "column", &written.1, &written.2),
+                        value: v.clone(),
+                    })
+                    .collect(),
+            };
+            (kind, picked)
+        }
         mode @ ("between" | "before" | "after") => {
             let sets = (mode != "before", mode != "after");
             if dates {
@@ -569,6 +679,12 @@ fn of_slicer(snap: &Value, page: &str, v: &Value, fonts: &FontBook) -> Option<Ch
                 }
             };
             (Kind::Relative, now)
+        }
+        _ if fields.len() > 1
+            && let Some(items) = bicraft_render::words::slicer_levels(snap, v, fonts, None) =>
+        {
+            let always = is(sl, "strict_single");
+            (Kind::Levels { items, always }, picked)
         }
         _ => {
             let (c, more) = bicraft_render::words::slicer_items(snap, v, fonts, None, MAX_ITEMS)?;
@@ -741,7 +857,7 @@ fn of_card(
         let kind = Kind::List {
             items: items.collect(),
             more: more || all.len() > MAX_ITEMS,
-            single: false,
+            single: c.single,
             always: false,
         };
         let now = if c.ty == "basic" && !picked.is_empty() {

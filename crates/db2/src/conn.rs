@@ -595,6 +595,9 @@ impl Conn {
             }
             let used = fd.pos;
             pending.drain(..used.min(pending.len()));
+            if closed && !ended && !pending.is_empty() {
+                return Err(protocol("a message ended early"));
+            }
             if ended || closed {
                 break;
             }

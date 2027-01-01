@@ -3,7 +3,6 @@
 //! `Uri.EscapeDataString`, `Uri.BuildQueryString` and `Guid.From`. Their behaviour is noted in our
 //! own words in docs/formats/data-sources.md, "Added in G108".
 
-use std::fmt::Write as _;
 use std::rc::Rc;
 
 use super::datetime::clock;
@@ -357,24 +356,10 @@ fn datetimezone_from_file_time(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 // ---------------------------------------------------------------------------
 // URIs and GUIDs.
 
-/// Percent-encodes every UTF-8 byte except the unreserved characters of RFC 3986
-/// (letters, digits, `-`, `.`, `_`, `~`).
-fn escape(t: &str) -> String {
-    let mut out = String::with_capacity(t.len());
-    for byte in t.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-    out
-}
-
 fn escape_data_string(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let t = text(arg(a, 0))?;
     interp.check_text(t.len().saturating_mul(3))?;
-    Ok(Value::text(escape(t)))
+    Ok(Value::text(bicraft_env::encode::url_part(t)))
 }
 
 /// `name=value` pairs joined by `&`, both escaped; a list value repeats its name.
@@ -387,7 +372,11 @@ fn build_query_string(interp: &mut Interp, a: &[Value]) -> Res<Value> {
             one => vec![one],
         };
         for x in values {
-            parts.push(format!("{}={}", escape(name), escape(text(&x)?)));
+            parts.push(format!(
+                "{}={}",
+                bicraft_env::encode::url_part(name),
+                bicraft_env::encode::url_part(text(&x)?)
+            ));
         }
     }
     let out = parts.join("&");

@@ -912,3 +912,188 @@ fn include_and_exclude_filter_the_point_of_several_fields() {
         .unwrap_err();
     assert!(e.contains("selected"), "{e}");
 }
+
+/// G72: conditional formats and the tab order given on the phone's layout are the phone's alone.
+#[test]
+fn the_phone_has_its_own_conditional_formats_and_tab_order() {
+    let mut s = shop();
+    let main = s
+        .report
+        .as_ref()
+        .unwrap()
+        .pages
+        .iter()
+        .position(|p| p.display_name == "Main");
+    let main = main.expect("the page Main");
+    let fields = json!([{"role": "Values", "field": "Sales[Product]"}, {"role": "Values", "field": "Sum(Sales[Qty])"}]);
+    let a = add_visual(&mut s, "tableEx", fields.clone());
+    let b = add_visual(&mut s, "tableEx", fields);
+    for (v, y) in [(&a, 0), (&b, 300)] {
+        run(
+            &mut s,
+            "visual.mobile",
+            json!({"page": "Main", "visual": v, "x": 0, "y": y, "width": 300, "height": 200}),
+        );
+    }
+    run(
+        &mut s,
+        "visual.mobile_format",
+        json!({"page": "Main", "visual": a, "conditional": [{"series": "Sum(Sales[Qty])",
+               "rule": {"gradient": {"field": "Sum(Sales[Qty])", "min": "#000000", "max": "#FFFFFF"}}}]}),
+    );
+    let desktop = |s: &Session| -> Vec<Value> {
+        let orders = |v: &bicraft_report::Visual| json!([v.name, v.position.tab_order]);
+        s.report.as_ref().unwrap().pages[main]
+            .visuals
+            .iter()
+            .map(orders)
+            .collect()
+    };
+    let before = desktop(&s);
+    run(
+        &mut s,
+        "visual.tab_order",
+        json!({"page": "Main", "visuals": [b, a], "layout": "mobile"}),
+    );
+    assert_eq!(desktop(&s), before, "the page of the computer keeps its order");
+    let snap = s.snapshot();
+    let entry = |name: &str| {
+        let all = snap["report"]["pages"][main]["visuals"].as_array().unwrap();
+        all.iter().find(|v| v["name"] == name).unwrap().clone()
+    };
+    let (ea, eb) = (entry(&a), entry(&b));
+    let styled = &ea["mobile"]["data"]["cell_styles"];
+    assert!(
+        styled
+            .as_array()
+            .is_some_and(|l| l.iter().any(|c| c["bg"] == "#FFFFFF")),
+        "{ea}"
+    );
+    assert!(
+        ea["data"].get("cell_styles").is_none(),
+        "the computer's page: {ea}"
+    );
+    assert!(eb["mobile"].get("data").is_none(), "nothing of its own: {eb}");
+    assert!(eb["mobile"]["tab_order"].as_i64() < ea["mobile"]["tab_order"].as_i64());
+    // a visual that is not on the phone changes nothing
+    let c = add_visual(
+        &mut s,
+        "card",
+        json!([{"role": "Values", "field": "Sum(Sales[Qty])"}]),
+    );
+    let e = s
+        .execute(
+            "visual.tab_order",
+            &json!({"page": "Main", "visuals": [a, c], "layout": "mobile"}),
+        )
+        .unwrap_err();
+    assert!(e.contains("not on the mobile layout"), "{e}");
+    let snap = s.snapshot();
+    let all = snap["report"]["pages"][main]["visuals"].as_array().unwrap();
+    let order = all.iter().find(|v| v["name"] == a).unwrap()["mobile"]["tab_order"].clone();
+    assert_eq!(order, 1000, "as it was");
+}
+
+/// What the phone's layout says in a text box and how a button is written there are drawn on the phone: its
+/// own words and sizes, with the values of its own measures (G1450).
+#[test]
+fn the_phone_has_the_words_and_sizes_given_to_it() {
+    let mut s = shop();
+    for (name, dax) in [("Sold", "SUM(Sales[Qty])"), ("Receipts", "COUNTROWS(Sales)")] {
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "Sales", "name": name, "expression": dax, "format_string": "0"}),
+        );
+    }
+    let words = |text: &str, field: &str, size: f64| json!([{"runs": [{"text": text, "font_size": size}, {"value": field, "font_size": size}]}]);
+    let text = run(
+        &mut s,
+        "textbox.add",
+        json!({"page": "Main", "x": 0, "y": 0, "width": 600, "height": 80, "paragraphs": words("All we sold: ", "[Sold]", 36.0)}),
+    )["visual"]
+        .clone();
+    let button = run(
+        &mut s,
+        "button.add",
+        json!({"page": "Main", "kind": "blank", "x": 0, "y": 100}),
+    )["visual"]
+        .clone();
+    let size = |x: f64| json!([{"object": "text", "property": "fontSize", "value": x}]);
+    let said = json!([{"object": "text", "property": "show", "value": true}, {"object": "text", "property": "text", "value": "Open"}]);
+    run(
+        &mut s,
+        "visual.format",
+        json!({"page": "Main", "visual": button, "objects": said}),
+    );
+    run(
+        &mut s,
+        "visual.format",
+        json!({"page": "Main", "visual": button, "objects": size(20.0)}),
+    );
+    for (v, y) in [(&text, 0), (&button, 60)] {
+        run(
+            &mut s,
+            "visual.mobile",
+            json!({"page": "Main", "visual": v, "x": 0, "y": y, "width": 300, "height": 50}),
+        );
+    }
+    run(
+        &mut s,
+        "visual.mobile_format",
+        json!({"page": "Main", "visual": text, "paragraphs": words("In ", "[Receipts]", 12.0)}),
+    );
+    run(
+        &mut s,
+        "visual.mobile_format",
+        json!({"page": "Main", "visual": button, "objects": size(9.0)}),
+    );
+    let mut snap = s.snapshot();
+    for _ in 0..200 {
+        if !bicraft_engine::watch::data_pending(&snap) {
+            break;
+        }
+        s.background_work();
+        snap = s.snapshot();
+    }
+    let pages = snap["report"]["pages"].as_array().unwrap();
+    let page = pages.iter().position(|p| p["display_name"] == "Main").unwrap();
+    let phone = bicraft_render::phone_page::read(&snap, page).unwrap();
+    let drawn = |snap: &Value, visual: &Value| -> (String, f32) {
+        let all = snap["report"]["pages"][page]["visuals"].as_array().unwrap();
+        let v = all.iter().find(|v| v["name"] == *visual).unwrap();
+        let opts = bicraft_render::RenderOptions {
+            system_fonts: false,
+            text_dump: true,
+            ..Default::default()
+        };
+        let fonts = bicraft_render::FontBook::bundled_only();
+        let none = std::collections::HashMap::<String, std::sync::Arc<[u8]>>::new();
+        let img = bicraft_render::render_page(snap, page, &none, &fonts, &opts).unwrap();
+        let d = img.visuals.iter().find(|d| v["name"] == d.name.as_str()).unwrap();
+        let runs = &img.texts[d.texts.clone()];
+        let words: Vec<&str> = runs.iter().map(|t| t.text.trim()).collect();
+        (
+            words.join(" ").split_whitespace().collect::<Vec<_>>().join(" "),
+            runs[0].size,
+        )
+    };
+    let value = |s: &mut Session, m: &str| {
+        let r = run(
+            s,
+            "dax.evaluate",
+            json!({"query": format!("EVALUATE ROW(\"v\", {m})")}),
+        );
+        r["results"][0]["rows"][0]["[v]"].to_string()
+    };
+    let (sold, lines) = (value(&mut s, "[Sold]"), value(&mut s, "[Receipts]"));
+    assert_ne!(sold, lines);
+    let (page_text, large) = drawn(&snap, &text);
+    let (phone_text, small) = drawn(&phone, &text);
+    assert_eq!(page_text, format!("All we sold: {sold}"));
+    assert_eq!(phone_text, format!("In {lines}"));
+    assert!(small < large, "{small} {large}");
+    let (on_page, on_phone) = (drawn(&snap, &button), drawn(&phone, &button));
+    assert_eq!((on_page.0.as_str(), on_phone.0.as_str()), ("Open", "Open"));
+    assert!(on_phone.1 < on_page.1, "{on_phone:?} {on_page:?}");
+}

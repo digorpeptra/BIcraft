@@ -175,6 +175,7 @@ fn the_focus_layout_fills_the_page() {
         visual: "chart".into(),
         table: false,
         beside: false,
+        series: false,
     };
     let s = crate::focus::snapshot(&snap, 0, &f).unwrap();
     let vs = s["report"]["pages"][0]["visuals"].as_array().unwrap();
@@ -246,6 +247,38 @@ fn the_focus_layout_fills_the_page() {
         snap["report"]["pages"][0]["visuals"].as_array().map(Vec::len),
         Some(2)
     );
+}
+
+/// Zoomed until the page is wider than its place, the header stays over the canvas: not on the panes beside
+/// it, for the visual enlarged as for one of the page.
+#[test]
+fn a_header_stays_off_the_panes_when_the_page_is_wider_than_its_place() {
+    use crate::keyboard::{Region, pane_rect};
+    let mut h = app();
+    select(&mut h, "card");
+    h.state_mut().view_zoom = Some(crate::app::ViewZoom::Percent(200));
+    steps(&mut h, 4);
+    let edge = |h: &Harness<'_, App>| {
+        [Region::Filters, Region::Build, Region::Data]
+            .into_iter()
+            .filter_map(|r| pane_rect(h.state(), r))
+            .map(|r| r.left())
+            .fold(f32::INFINITY, f32::min)
+    };
+    assert!(edge(&h).is_finite());
+    let over = |h: &Harness<'_, App>| {
+        h.query_all_by_label("More options")
+            .filter(|n| n.rect().right() > edge(h) + 1.0)
+            .count()
+    };
+    assert_eq!(over(&h), 0, "the card's header");
+    let page = page(&h);
+    crate::focus::enter(h.state_mut(), &page, "chart", false);
+    steps(&mut h, 4);
+    let placed = h.state().placed.unwrap().rect;
+    assert!(placed.right() > edge(&h), "the page goes on past its place");
+    h.get_by_label("More options");
+    assert_eq!(over(&h), 0, "the header of the visual enlarged");
 }
 
 #[test]

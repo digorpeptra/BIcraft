@@ -1,5 +1,6 @@
-//! How many members are in sets made of others, for every cell at once (`docs/dev/batch-evaluation.md`, "Members of a
-//! period"): those a cell sees and an earlier one does not, those of both, those whose own number is within the cell's
+//! How many members are in sets made of others, for every cell at once (`docs/dev/engine.md`, "Members of a
+//! period"): those a cell sees and an earlier one does not, those of both, those whose own number is within the
+//! cell's
 //! limits. The members of each group of a scan are bits; a set is the union of some groups, and what is asked of the sets is
 //! worked out word by word. The members are taken a stretch at a time, small enough for a processor's cache, so that lists of
 //! members ([`SparseDistinct`]) are only ever bits for one stretch.
@@ -96,6 +97,8 @@ impl<'a> Ranked<'a> {
         let at = |x: f64| narrow(cuts.partition_point(|c| *c < x));
         let cells = w.limits.iter().map(|(lo, hi)| match lo <= hi {
             // (cut `k` is of the numbers from `cuts[k - 1]` on, before `cuts[k]`)
+            // (nothing follows an infinity: it is within too)
+            true if *hi == f64::INFINITY => (at(*lo).saturating_add(1), narrow(cuts.len()).saturating_add(1)),
             true => (at(*lo).saturating_add(1), at(hi.next_up()).saturating_add(1)),
             false => (0, 0),
         });

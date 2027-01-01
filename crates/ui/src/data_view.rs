@@ -1,5 +1,6 @@
-//! The Data view (Power BI Desktop's table view; docs/dev/design.md §5 and §12, docs/dev/desktop.md "Data
-//! view"): a table's rows in a virtualized grid next to Report and Model, the same in both shells.
+//! The Data view (Power BI Desktop's table view; docs/dev/interface.md, "Data view" and §12,
+//! docs/dev/interface.md "Data view"): a table's rows in a virtualized grid next to Report and Model, the same in
+//! both shells.
 //!
 //! - The **Data** pane at the right lists the model's tables (a click shows its rows; its columns
 //!   under it select a column) and its Power Query queries (a click previews the query).
@@ -932,7 +933,7 @@ fn pane_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
             l.t("Search the tables", "Rechercher les tables"),
         )
     });
-    let q = app.cmd.data.search.trim().to_lowercase();
+    let q = bicraft_env::letters::searched(app.cmd.data.search.trim());
     let list = tables(app);
     let qs = queries(app);
     let ctx = ui.ctx().clone();
@@ -954,8 +955,10 @@ fn pane_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
             ui.label(RichText::new(l.t("Tables", "Tables")).small().color(t.text_dim));
             for (name, hidden, cols) in &list {
                 let hit = q.is_empty()
-                    || name.to_lowercase().contains(&q)
-                    || cols.iter().any(|c| c.0.to_lowercase().contains(&q));
+                    || bicraft_env::letters::searched(name).contains(&q)
+                    || cols
+                        .iter()
+                        .any(|c| bicraft_env::letters::searched(&c.0).contains(&q));
                 if !hit {
                     continue;
                 }
@@ -1007,7 +1010,9 @@ fn pane_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
                             .unwrap_or_default()
                     };
                     let shows = |c: &str| {
-                        q.is_empty() || c.to_lowercase().contains(&q) || name.to_lowercase().contains(&q)
+                        q.is_empty()
+                            || bicraft_env::letters::searched(c).contains(&q)
+                            || bicraft_env::letters::searched(name).contains(&q)
                     };
                     let mut order: Vec<PaneRow> = Vec::new();
                     for (path, depth) in tv
@@ -1090,7 +1095,7 @@ fn pane_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
                         .color(t.text_dim),
                 );
                 for name in &qs {
-                    if !q.is_empty() && !name.to_lowercase().contains(&q) {
+                    if !q.is_empty() && !bicraft_env::letters::searched(name).contains(&q) {
                         continue;
                     }
                     let r = row(ui, Icon::List, name, false, false, 0.0, &t);
@@ -2081,7 +2086,7 @@ fn menu_ui(app: &mut App, ctx: &egui::Context) {
                         ui.label(RichText::new(clip(e, 200)).color(t.err_text));
                     }
                     Some((Ok(vals), cut)) => {
-                        let q = m.search.trim().to_lowercase();
+                        let q = bicraft_env::letters::searched(m.search.trim());
                         let all =
                             m.checked.is_empty() || vals.iter().all(|v| m.checked.contains(&v.to_string()));
                         let mut all_box = all;
@@ -2103,7 +2108,7 @@ fn menu_ui(app: &mut App, ctx: &egui::Context) {
                                 } else {
                                     s
                                 };
-                                if !q.is_empty() && !shown.to_lowercase().contains(&q) {
+                                if !q.is_empty() && !bicraft_env::letters::searched(&shown).contains(&q) {
                                     continue;
                                 }
                                 let key = v.to_string();

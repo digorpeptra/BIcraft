@@ -16,6 +16,7 @@ use super::super::{Env, Frame, Interp, blocks, lib};
 use super::{Carry, Join, Joining, Node, PIECE_ROWS, Shared, Step};
 use crate::m::ast::{Expr, ListItem};
 use crate::m::check::free_references;
+use crate::m::lib::delta_prune::Condition;
 use crate::m::remote;
 use crate::m::value::{Flow, Func, Value};
 
@@ -86,6 +87,10 @@ pub(super) struct Planner {
     /// The scopes of the `let`s read, by their bindings: made once, however often the tree is.
     frames: HashMap<*const Steps, Rc<Frame>>,
     pub(super) slots: Vec<(Rc<Frame>, usize)>,
+    /// The names of the columns of the steps the arguments ask them of; `None`: the step is evaluated whole.
+    heads: HashMap<*const Expr, Option<Value>>,
+    /// The Delta tables opened, by their folders, with the arguments.
+    deltas: HashMap<*const Expr, (Vec<Value>, Rc<lib::delta::Opened>)>,
     stages: usize,
     /// The bytes of the files read in pieces, and whether files are read one after the other.
     bytes: u64,
@@ -175,9 +180,101 @@ impl Planner {
         Ok(())
     }
 
+    /// `e` with the names of a step's columns in the place of `Table.ColumnNames(step)`: a few of its rows give them,
+    /// so that the step is not evaluated whole for them. `None`: there is none, or not where it is looked for.
+    fn with_heads(&mut self, interp: &mut Interp, e: &Expr, env: &Env) -> Planned<Option<Expr>> {
+        if self.connected || self.depth >= MAX_DEPTH {
+            return Ok(None);
+        }
+        self.depth += 1;
+        let made = self.with_heads_inner(interp, e, env);
+        self.depth -= 1;
+        made
+    }
+
+    fn with_heads_inner(&mut self, interp: &mut Interp, e: &Expr, env: &Env) -> Planned<Option<Expr>> {
+        if let Expr::Call(f, args) = e
+            && let (Expr::Ident(name), [Expr::Ident(step)]) = (&**f, args.as_slice())
+            && **name == *"Table.ColumnNames"
+            && blocks::unbound(interp, env, name)
+        {
+            return self.head_names(interp, step, env);
+        }
+        let mut one = |e: &Expr| self.with_heads(interp, e, env);
+        Ok(match e {
+            Expr::Call(f, args) => {
+                let made = args.iter().map(&mut one).collect::<Planned<Vec<_>>>()?;
+                made.iter().any(Option::is_some).then(|| {
+                    let args = made.into_iter().zip(args);
+                    Expr::Call(
+                        f.clone(),
+                        args.map(|(m, a)| m.unwrap_or_else(|| a.clone())).collect(),
+                    )
+                })
+            }
+            Expr::List(items) => {
+                let mut any = false;
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(match item {
+                        ListItem::One(x) => match one(x)? {
+                            Some(x) => {
+                                any = true;
+                                ListItem::One(x)
+                            }
+                            None => item.clone(),
+                        },
+                        ListItem::Range(..) => item.clone(),
+                    });
+                }
+                any.then_some(Expr::List(out))
+            }
+            Expr::Binary(op, a, b) => match (one(a)?, one(b)?) {
+                (None, None) => None,
+                (x, y) => {
+                    let or = |made: Option<Expr>, was: &Expr| Box::new(made.unwrap_or_else(|| was.clone()));
+                    Some(Expr::Binary(*op, or(x, a), or(y, b)))
+                }
+            },
+            Expr::Item(list, at, opt) => one(list)?.map(|list| Expr::Item(Box::new(list), at.clone(), *opt)),
+            // (its parameters could hide the step's name: the body of `each` has none of a step)
+            Expr::Func(params, body) if params.iter().all(|p| *p.name == *"_") => {
+                one(body)?.map(|body| Expr::Func(Rc::clone(params), Rc::new(body)))
+            }
+            _ => None,
+        })
+    }
+
+    /// The names of the columns of the step `step`, as a list.
+    fn head_names(&mut self, interp: &mut Interp, step: &Rc<str>, env: &Env) -> Planned<Option<Expr>> {
+        let Some((frame, i)) = interp.pending(env, step) else {
+            return Ok(None);
+        };
+        let Some(x) = Interp::pending_expr(&frame, i) else {
+            return Ok(None);
+        };
+        let at = Rc::as_ptr(&x);
+        if let Some(names) = self.heads.get(&at) {
+            return Ok(names.clone().map(Expr::Const));
+        }
+        // (one that raises does it as the step it is)
+        let names = match interp.eval_first_rows(&Expr::Ident(Rc::clone(step)), env, 1) {
+            Ok((Value::Table(t), _)) => {
+                let names = t.columns.iter().map(|c| Value::Text(Rc::clone(&c.name)));
+                Some(Value::list(names.collect()))
+            }
+            Ok(_) | Err(Flow::Err(_)) => None,
+            Err(Flow::Fatal(_)) => return Err(Unplanned::Other),
+        };
+        self.heads.insert(at, names.clone());
+        Ok(names.map(Expr::Const))
+    }
+
     fn values(&mut self, interp: &mut Interp, args: &[&Expr], env: &Env) -> Planned<Vec<Value>> {
         let mut out = Vec::with_capacity(args.len());
         for a in args {
+            let read = self.with_heads(interp, a, env)?;
+            let a = read.as_ref().unwrap_or(a);
             self.names_of(interp, a, env, self.connected)?;
             out.push(interp.eval(a, env)?);
         }
@@ -323,6 +420,31 @@ impl Planner {
                     keep: None,
                 }))
             }
+            ("DeltaLake.Table", [folder, options @ ..]) if !self.connected => {
+                let at: *const Expr = folder;
+                let opened = match self.deltas.get(&at) {
+                    Some(opened) => opened.clone(),
+                    None => {
+                        let mut vals = self.values(interp, &[folder], env)?;
+                        vals.extend(self.values(interp, &options.iter().collect::<Vec<_>>(), env)?);
+                        let table = Rc::new(lib::delta::Opened::of(interp, &vals)?);
+                        self.deltas.insert(at, (vals.clone(), Rc::clone(&table)));
+                        (vals, table)
+                    }
+                };
+                self.names(interp, folder, env)?;
+                let (args, table) = opened;
+                self.bytes = self.bytes.saturating_add(table.bytes().saturating_mul(3));
+                let stage = self.stage();
+                Ok(Some(Node::Delta {
+                    stage,
+                    f,
+                    args,
+                    table,
+                    keep: None,
+                    files: None,
+                }))
+            }
             ("Table.Combine", [Expr::List(items), columns @ ..]) if !items.is_empty() => {
                 let one = |i: &ListItem| match i {
                     ListItem::One(e) => Some(e.clone()),
@@ -441,7 +563,13 @@ impl Planner {
                             file,
                             promote: Some(step),
                         },
-                        of => Node::Whole(step, Box::new(of)),
+                        of => Node::Step(
+                            Step {
+                                carry: Carry::Named(None),
+                                ..step
+                            },
+                            Box::new(of),
+                        ),
                     }));
                 }
                 let made = carry(&vals);
@@ -636,6 +764,8 @@ pub(super) fn of_connector(e: &Expr, interp: &mut Interp) -> Option<(Node, Plann
             whole: p.whole,
             twice: p.twice,
             frames: p.frames,
+            heads: p.heads,
+            deltas: p.deltas,
             connected: true,
             asks_metadata,
             ..Planner::default()
@@ -757,6 +887,8 @@ fn plan_of(
             whole: p.whole,
             twice: p.twice,
             frames: p.frames,
+            heads: p.heads,
+            deltas: p.deltas,
             asks_metadata,
             ..Planner::default()
         };
@@ -770,8 +902,101 @@ fn plan_of(
     None
 }
 
-/// Reads of a Parquet file the columns a group above it uses, when each step between says which it reads.
-pub(super) fn prune(node: &mut Node, interp: &Interp) {
+/// Leaves out of a Delta table the data files that no row a filter above it keeps is in. `above`: the filters met on
+/// the way down, each with the names of the columns that are still, there, those of the table under it.
+fn leave_files(node: &mut Node, interp: &mut Interp, above: &mut Vec<Condition>) {
+    match node {
+        Node::Delta { table, files, .. } => {
+            let names = table.names();
+            for (_, own) in above.iter_mut() {
+                own.retain(|n| names.contains(n));
+            }
+            // (an error is the evaluation's to tell)
+            if let Ok(some @ Some(_)) = lib::delta_prune::kept(interp, table, above) {
+                *files = some;
+            }
+        }
+        Node::Step(step, of) => {
+            let text = |v: Option<&Value>| match v {
+                Some(Value::Text(t)) => vec![Rc::clone(t)],
+                _ => Vec::new(),
+            };
+            // the names the step gives other values to; `None`: any
+            let changed = match step.name {
+                "Table.SelectRows" => {
+                    let columns = names_of(of);
+                    if let (Some(f), Some(columns)) = (step.args.first(), columns) {
+                        above.push((f.clone(), columns));
+                    }
+                    Some(Vec::new())
+                }
+                "Table.SelectColumns" | "Table.RemoveColumns" | "Table.ReorderColumns" => Some(Vec::new()),
+                "Table.AddColumn" | "Table.DuplicateColumn" => Some(text(
+                    step.args.get(usize::from(step.name == "Table.DuplicateColumn")),
+                )),
+                "Table.TransformColumnTypes" => step.args.first().and_then(|v| {
+                    let pairs = lib::table::pairs(v).ok()?;
+                    Some(pairs.iter().flat_map(|p| text(p.first())).collect())
+                }),
+                _ => None,
+            };
+            match changed {
+                Some(changed) => {
+                    for (_, names) in above.iter_mut() {
+                        names.retain(|n| !changed.contains(n));
+                    }
+                }
+                None => above.clear(),
+            }
+            leave_files(of, interp, above);
+        }
+        Node::Whole(_, of) | Node::Group(_, of) | Node::Distinct(_, of) => {
+            leave_files(of, interp, &mut Vec::new())
+        }
+        Node::Combine { of, .. } => of
+            .iter_mut()
+            .for_each(|n| leave_files(n, interp, &mut Vec::new())),
+        Node::Join(j) => {
+            leave_files(&mut j.left, interp, &mut Vec::new());
+            leave_files(&mut j.right, interp, &mut Vec::new());
+        }
+        Node::Shared(of) => {
+            if let Shared::Of(node) = &mut *of.borrow_mut() {
+                leave_files(node, interp, &mut Vec::new());
+            }
+        }
+        Node::Csv { .. }
+        | Node::Parquet { .. }
+        | Node::Remote { .. }
+        | Node::Base { .. }
+        | Node::Files { .. } => {}
+    }
+}
+
+/// The names of the columns of `node`, of a Delta table through steps that keep its rows' values; those a step adds or
+/// renames may lack: a name not said is one nothing is known of.
+fn names_of(node: &Node) -> Option<Vec<Rc<str>>> {
+    match node {
+        Node::Delta { table, .. } => Some(table.names()),
+        Node::Step(_, of) => names_of(of),
+        _ => None,
+    }
+}
+
+/// Leaves unread what the steps above a file say they do not need: the data files of a Delta table, columns.
+pub(super) fn prune(node: &mut Node, interp: &mut Interp) {
+    leave_files(node, interp, &mut Vec::new());
+    leave_columns(node, interp);
+}
+
+/// Reads of a Parquet file or a Delta table the columns the steps above it use, when each step between says which it reads.
+fn leave_columns(node: &mut Node, interp: &Interp) {
+    if let Node::Step(..) = node
+        && let Some(names) = names_under(node)
+    {
+        narrow(node, &names, names.clone());
+        return;
+    }
     match node {
         Node::Group(step, of) => {
             let mut called = vec![Value::Null];
@@ -784,16 +1009,17 @@ pub(super) fn prune(node: &mut Node, interp: &Interp) {
                     return;
                 }
             }
-            prune(of, interp);
+            leave_columns(of, interp);
         }
-        Node::Step(_, of) | Node::Whole(_, of) | Node::Distinct(_, of) => prune(of, interp),
-        Node::Combine { of, .. } => of.iter_mut().for_each(|n| prune(n, interp)),
+        Node::Step(_, of) | Node::Whole(_, of) | Node::Distinct(_, of) => leave_columns(of, interp),
+        Node::Combine { of, .. } => of.iter_mut().for_each(|n| leave_columns(n, interp)),
         Node::Join(j) => {
-            prune(&mut j.left, interp);
-            prune(&mut j.right, interp);
+            leave_columns(&mut j.left, interp);
+            leave_columns(&mut j.right, interp);
         }
         Node::Csv { .. }
         | Node::Parquet { .. }
+        | Node::Delta { .. }
         | Node::Remote { .. }
         | Node::Base { .. }
         | Node::Shared(_)
@@ -805,12 +1031,18 @@ pub(super) fn prune(node: &mut Node, interp: &Interp) {
 fn names_under(node: &Node) -> Option<Vec<Rc<str>>> {
     match node {
         Node::Parquet { names, .. } => Some(names.clone()),
+        Node::Delta { table, .. } => Some(table.names()),
         Node::Step(step, of) => {
             let mut names = names_under(of)?;
             match (step.name, step.args.as_slice()) {
                 ("Table.SelectRows", [_]) => {}
                 ("Table.AddColumn", [Value::Text(n), ..]) => names.push(Rc::clone(n)),
                 ("Table.SelectColumns", [v]) => names = lib::names(v).ok()?,
+                ("Table.RemoveColumns", [v]) => {
+                    let gone = lib::names(v).ok()?;
+                    gone.iter().all(|n| names.contains(n)).then_some(())?;
+                    names.retain(|n| !gone.contains(n));
+                }
                 ("Table.TransformColumnTypes", [v] | [v, Value::Null]) => {
                     let known = lib::table::pairs(v).ok()?;
                     let text =
@@ -830,7 +1062,7 @@ fn names_under(node: &Node) -> Option<Vec<Rc<str>>> {
 /// Leaves out of `node`, whose columns are `names`, those that are not in `read`.
 fn narrow(node: &mut Node, names: &[Rc<str>], read: Vec<Rc<str>>) {
     match node {
-        Node::Parquet { keep, .. } => {
+        Node::Parquet { keep, .. } | Node::Delta { keep, .. } => {
             let places = (0..).zip(names).filter(|(_, n)| read.contains(n));
             let places: Vec<usize> = places.map(|(i, _)| i).collect();
             // (a table without a column has no rows)
@@ -879,6 +1111,14 @@ fn narrow(node: &mut Node, names: &[Rc<str>], read: Vec<Rc<str>>) {
                         Some(under) => below = under,
                         None => return,
                     }
+                }
+                "Table.RemoveColumns" => {
+                    match names_under(of) {
+                        Some(under) => below = under,
+                        None => return,
+                    }
+                    // (`MissingField.Ignore`: those not read are not there to remove)
+                    step.args.push(Value::num(1.0));
                 }
                 _ => return,
             }

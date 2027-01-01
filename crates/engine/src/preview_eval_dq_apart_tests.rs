@@ -421,6 +421,7 @@ fn a_list_of_texts_in_a_condition_written_in_dax_keeps_its_own() {
                 fact: "Sales",
                 groups: &[],
                 model: &model,
+                clicked: &[],
             };
             let arg = crate::preview::records::cond_arg(&cond, Some(&scope)).unwrap();
             let q = format!("EVALUATE ROW(\"n\", COUNTROWS(CALCULATETABLE(Sales, {arg})))");

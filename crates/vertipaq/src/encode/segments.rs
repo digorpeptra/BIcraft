@@ -27,29 +27,34 @@ type Entry = (u32, u32);
 /// `original_min_segment_data_id` of a hash-encoded segment holding only blanks (observed).
 pub(crate) const ONLY_BLANKS_ORIGINAL_MIN: u32 = 0x8000_0000;
 
-/// Encodes the rows `from..from + rows` of those given by the code of each and the data id of each code,
-/// as hybrid RLE segments: one task a segment on `run`, put together in order.
+/// Encodes the rows of each of `ranges` (`from`, `rows`) of those given by the code of each and the data id of each code,
+/// as hybrid RLE segments of their own: one task a segment on `run`, put together in order.
 pub(super) fn encode_hybrid(
-    (codes, from, rows): (&Codes, usize, usize),
+    (codes, ranges): (&Codes, &[(usize, usize)]),
     by_code: &[u32],
     value_encoded: bool,
     options: &EncodeOptions,
     run: Runner<'_>,
-) -> Result<Encoded, Error> {
+) -> Result<Vec<Encoded>, Error> {
     let seg_rows = usize::try_from(options.segment_rows).unwrap_or(usize::MAX).max(1);
-    // (a column without rows has one segment)
-    let segments = rows.div_ceil(seg_rows).max(1);
-    let done: Vec<OnceLock<Result<Writer, Error>>> = (0..segments).map(|_| OnceLock::new()).collect();
+    // (rows without one have one segment)
+    let count = |rows: usize| rows.div_ceil(seg_rows).max(1);
+    let mut segments: Vec<(usize, usize)> = Vec::new();
+    for &(from, rows) in ranges {
+        segments.extend((0..count(rows)).map(|i| {
+            let first = i.saturating_mul(seg_rows);
+            let here = seg_rows.min(rows.saturating_sub(first));
+            (from.saturating_add(first), here)
+        }));
+    }
+    let done: Vec<OnceLock<Result<Writer, Error>>> = segments.iter().map(|_| OnceLock::new()).collect();
     // (the ids of a dictionary made of the codes' values follow the codes: nothing to look up)
     let following = by_code.iter().zip(NULL_DATA_ID..).all(|(id, next)| *id == next);
     let most = u32::try_from(by_code.len()).unwrap_or(u32::MAX);
-    let finished = run(segments, &|i| {
-        let Some(slot) = done.get(i) else {
+    let finished = run(segments.len(), &|i| {
+        let (Some(slot), Some(&(from, here))) = (done.get(i), segments.get(i)) else {
             return;
         };
-        let first = i.saturating_mul(seg_rows);
-        let here = seg_rows.min(rows.saturating_sub(first));
-        let rows = from.saturating_add(first);
         let ids: Vec<u32> = if following {
             let id = |c: u32| {
                 if c < most {
@@ -58,29 +63,31 @@ pub(super) fn encode_hybrid(
                     NULL_DATA_ID
                 }
             };
-            codes.map_range(rows, here, id)
+            codes.map_range(from, here, id)
         } else {
             let id = |c: u32| by_code.get(c as usize).copied().unwrap_or(NULL_DATA_ID);
-            codes.map_range(rows, here, id)
+            codes.map_range(from, here, id)
         };
         let mut w = Writer::default();
         let _ = slot.set(w.hybrid(&ids, value_encoded, options).map(|()| w));
     });
-    let mut w = Writer::default();
-    // (grown by doubling, a long column's file would be held twice, and keep the room it did not fill)
-    let bytes = done
-        .iter()
-        .filter_map(|s| s.get()?.as_ref().ok())
-        .map(|w| w.idf.len());
-    let bytes = bytes.fold(0, usize::saturating_add);
-    if done.len() > 1 {
-        w.idf.reserve_exact(bytes);
-    }
-    for slot in done {
-        let part = slot.into_inner().filter(|_| finished);
-        w.append(part.ok_or_else(|| Error::LimitExceeded("a segment was not encoded".into()))??);
-    }
-    Ok(w.finish())
+    let mut done = done.into_iter();
+    let whole = |&(_, rows): &(usize, usize)| {
+        let parts: Vec<_> = done.by_ref().take(count(rows)).collect();
+        let mut w = Writer::default();
+        // (grown by doubling, a long column's file would be held twice, and keep the room it did not fill)
+        let bytes = parts.iter().filter_map(|s| s.get()?.as_ref().ok());
+        let bytes = bytes.map(|w| w.idf.len()).fold(0, usize::saturating_add);
+        if parts.len() > 1 {
+            w.idf.reserve_exact(bytes);
+        }
+        for slot in parts {
+            let part = slot.into_inner().filter(|_| finished);
+            w.append(part.ok_or_else(|| Error::LimitExceeded("a segment was not encoded".into()))??);
+        }
+        Ok(w.finish())
+    };
+    ranges.iter().map(whole).collect()
 }
 
 /// Encodes a RowNumber column partition: XM123 segments counting up from id

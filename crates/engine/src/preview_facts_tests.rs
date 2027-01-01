@@ -10,7 +10,7 @@ use super::{GIVEN, MAGIC, TEST_ON, TOLD, fill_now, load, write};
 use crate::Session;
 use crate::preview::Agg;
 use crate::preview::general::V;
-use crate::preview::general::{set_by_blocks, storage::aggs::disk::set_test_dir};
+use crate::preview::general::storage::aggs::disk::set_test_dir;
 use crate::tempdir::TempDir;
 
 /// The numbers a test draws.
@@ -48,7 +48,6 @@ impl Using {
 impl Drop for Using {
     fn drop(&mut self) {
         TEST_ON.with(|t| t.set(None));
-        set_by_blocks(false);
         set_test_dir(None, None);
     }
 }
@@ -231,7 +230,6 @@ fn facts_answer_as_the_rows_whatever_changes_between_the_questions() {
             let [(), ()] = answers;
             let ask = |s: &mut Session, on: bool| {
                 TEST_ON.with(|t| t.set(Some(on)));
-                set_by_blocks(blocks);
                 let _scope = crate::call_scope::served_roles(held.then(|| crate::call_scope::ServedRoles {
                     roles: vec!["North".into()],
                     user: "a@test".into(),
@@ -341,7 +339,6 @@ fn another_session_answers_without_reading_the_column() {
     kept.asked();
     for blocks in [false, true] {
         TEST_ON.with(|t| t.set(Some(false)));
-        set_by_blocks(blocks);
         let median = "EVALUATE ROW(\"m\", MEDIAN(Sales[Real]), \"n\", COUNT(Sales[Real]), \"k\", COUNTBLANK(Sales[Qty]))";
         let mut s = kept.open();
         let want = [answer(&mut s, TOTALS), answer(&mut s, median)];
@@ -356,6 +353,48 @@ fn another_session_answers_without_reading_the_column() {
         TEST_ON.with(|t| t.set(Some(false)));
         assert_eq!(got, answer(&mut kept.open(), q));
     }
+}
+
+/// A command that asks one question and ends keeps what it found, without the work behind.
+#[test]
+fn a_session_that_ends_after_its_answer_keeps_what_it_found() {
+    let _using = Using::facts(true);
+    let kept = Kept::new();
+    let mut s = kept.open();
+    let want = answer(&mut s, TOTALS);
+    s.keep_what_was_found();
+    drop(s);
+    let mut s = kept.open();
+    assert_eq!(answer(&mut s, TOTALS), want);
+    assert_eq!(columns_read(&s), 0);
+}
+
+/// Making the facts of a column behind stops for whoever asks for something, and is done again after.
+#[test]
+fn facts_made_behind_give_way_in_the_middle_of_a_column() {
+    let _using = Using::facts(true);
+    let mut s = model(&mut Rng(12), 300);
+    TEST_ON.with(|t| t.set(Some(false)));
+    let q = "EVALUATE ROW(\"a\", SUM(Sales[Qty]), \"b\", MEDIAN(Sales[Qty]))";
+    let want = answer(&mut s, q);
+    TEST_ON.with(|t| t.set(Some(true)));
+    let st = s.preview.lock();
+    let of = st
+        .columns_read()
+        .into_iter()
+        .find(|c| c.data.upgrade().is_some_and(|d| d.only_numbers()));
+    let (column, pool) = (of.unwrap(), st.memory.pool());
+    drop(st);
+    let looks = std::cell::Cell::new(0);
+    // (idle, but for a moment once the work has begun)
+    let idle = || {
+        looks.set(looks.get() + 1);
+        looks.get() != 3
+    };
+    assert!(column.fill(&idle, pool));
+    assert!(looks.get() > 5, "{} looks", looks.get());
+    run(&mut s, "dax.clear_cache", json!({}));
+    assert_eq!(answer(&mut s, q), want);
 }
 
 /// The facts of a file are of its rows and its model: under a role, after an edit, or for other rows, the rows are read.
@@ -589,6 +628,8 @@ fn an_import_at_rest_knows_what_it_adds_up_to() {
         )
     };
     assert!(!tables.is_empty());
+    // (as `State::make_ready` does: the columns no question had numbered, then what is known of them)
+    super::super::store::make_ready(tables.clone(), || true);
     super::fill_tables(&tables, &|| true, pool);
     run(&mut s, "dax.clear_cache", json!({}));
     given();
@@ -705,7 +746,6 @@ fn groups_told_by_one_column_are_those_of_the_rows() {
             _ => format!("EVALUATE SUMMARIZECOLUMNS({by}, \"a\", {measure})"),
         };
         let (blocks, held) = (r.below(2) == 0, r.below(5) == 0);
-        set_by_blocks(blocks);
         let _scope = crate::call_scope::served_roles(held.then(|| crate::call_scope::ServedRoles {
             roles: vec!["Some".into()],
             user: "a@test".into(),
@@ -765,7 +805,6 @@ fn an_applied_step_lets_go_of_the_facts_of_its_table_alone() {
         (v, given())
     };
     for blocks in [false, true] {
-        set_by_blocks(blocks);
         let mut s = Session::new();
         run(&mut s, "file.open", json!({"path": path}));
         for (table, total) in [("A", 19_900), ("B", 59_700)] {

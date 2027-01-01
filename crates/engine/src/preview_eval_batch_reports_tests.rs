@@ -77,6 +77,47 @@ fn read(path: &str) -> Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
+/// The columns of `visual` as it is shown, its levels drilled, once its data is there.
+fn shown_columns(s: &Session, visual: &str) -> Vec<Value> {
+    for _ in 0..100 {
+        let snap = s.snapshot();
+        let pages = snap["report"]["pages"].as_array().unwrap();
+        let mut visuals = pages.iter().flat_map(|p| p["visuals"].as_array().unwrap());
+        let found = visuals.find(|v| v["name"] == visual).unwrap();
+        if let Some(columns) = found["data"]["columns"].as_array() {
+            return columns.clone();
+        }
+    }
+    panic!("no data for {visual}")
+}
+
+/// A click whose columns are named ("$v:Store[Country]": of the visual `$v`), with their places in the data of the visual; a
+/// total made on the spot, which is named otherwise there, is the last one.
+fn placed(s: &Session, mut step: Value, names: &[(String, String)]) -> Value {
+    let at = |v: &mut Value| {
+        let Some((of, field)) = v.as_str().and_then(|v| v.split_once(':')) else {
+            return;
+        };
+        let name = &names.iter().find(|(k, _)| k == of).unwrap().1;
+        let columns = shown_columns(s, name);
+        let plain = field.trim_end_matches(']').rsplit('[').next().unwrap();
+        let found = columns.iter().position(|c| c["name"] == plain);
+        *v = json!(found.unwrap_or(columns.len() - 1));
+    };
+    if step["measure"].is_string() {
+        at(&mut step["measure"]);
+    }
+    for p in step
+        .get_mut("point")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        at(&mut p["c"]);
+    }
+    step
+}
+
 /// Every source, with the session its questions are asked of.
 fn sources(mut each: impl FnMut(&'static str, &mut Session, Vec<Asked>)) {
     for name in [
@@ -124,11 +165,8 @@ fn sources(mut each: impl FnMut(&'static str, &mut Session, Vec<Asked>)) {
                 for (k, v) in &names {
                     p = p.replace(&format!("\"{k}\""), &json!(v).to_string());
                 }
-                let made = run(
-                    &mut s,
-                    step[0].as_str().unwrap(),
-                    serde_json::from_str(&p).unwrap(),
-                );
+                let p = placed(&s, serde_json::from_str(&p).unwrap(), &names);
+                let made = run(&mut s, step[0].as_str().unwrap(), p);
                 if let (Some(k), Some(v)) = (step[2].as_str(), made["visual"].as_str()) {
                     names.push((format!("${k}"), v.to_string()));
                 }

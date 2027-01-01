@@ -9,7 +9,7 @@
 //! `--config FILE` or `BICRAFT_CONTROLLER_CONFIG`.
 //!
 //! With `--lease NAME`, several controllers run and the one that holds this `Lease` acts, the others
-//! standing by (docs/dev/web-deployment.md, "Two controllers, one leader").
+//! standing by (docs/dev/kubernetes.md, "Two controllers").
 
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
@@ -21,7 +21,9 @@ use bicraft_auth::acl::Acl;
 use bicraft_auth::{Authenticator, Grant};
 use bicraft_controller::leader::{self, Step};
 use bicraft_controller::spec::read_name;
-use bicraft_controller::{Config, Controller, Gateway, GatewayConfig, HttpKube, Kube, Leader, Upstream};
+use bicraft_controller::{
+    Config, Controller, Gateway, GatewayConfig, HttpKube, Kube, Leader, SignOuts, Upstream,
+};
 use bicraft_mcp::{HostPolicy, ShutdownSignal};
 
 use super::serve_cmd::{AuthFlags, auth_config, auth_flag, env_var, host_policy};
@@ -45,6 +47,13 @@ pub(crate) struct ControllerOptions {
     pub interval_secs: Option<u64>,
     pub grace_secs: Option<u64>,
     pub lease: Option<String>,
+    /// `--sign-outs NAME`: the Secret that keeps the sessions ended at their provider.
+    pub sign_outs: Option<String>,
+    /// `--max-connections N`, `--max-connections-per-address N`: the gateway's open connections at most.
+    pub max_connections: Option<usize>,
+    pub max_connections_per_address: Option<usize>,
+    /// `--metrics-listen IP:PORT`: the controller's figures for Prometheus.
+    pub metrics_listen: Option<SocketAddr>,
     pub auth: AuthFlags,
 }
 
@@ -55,6 +64,12 @@ pub(crate) fn parse(args: &[String]) -> Result<ControllerOptions, Failure> {
             .ok()
             .filter(|n| *n <= max)
             .ok_or_else(|| usage(format!("{flag} needs seconds (0 to {max}), not `{v}`")))
+    };
+    let number = |flag: &str, v: &str| -> Result<usize, Failure> {
+        v.parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| usage(format!("{flag} needs a positive number, not `{v}`")))
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -80,6 +95,28 @@ pub(crate) fn parse(args: &[String]) -> Result<ControllerOptions, Failure> {
                     )));
                 }
                 o.lease = Some(v.to_string());
+            }
+            "--sign-outs" => {
+                let v = value(&mut it, flag)?;
+                if !bicraft_controller::config::dns_subdomain(v) {
+                    return Err(usage(format!(
+                        "--sign-outs needs the name of a Kubernetes Secret, not `{v}`"
+                    )));
+                }
+                o.sign_outs = Some(v.to_string());
+            }
+            "--metrics-listen" => {
+                let v = value(&mut it, flag)?;
+                let addr = v.parse::<SocketAddr>().map_err(|_| {
+                    usage(format!(
+                        "--metrics-listen needs IP:PORT (loopback or the pod address), not `{v}`"
+                    ))
+                })?;
+                o.metrics_listen = Some(addr);
+            }
+            "--max-connections" => o.max_connections = Some(number(flag, value(&mut it, flag)?)?),
+            "--max-connections-per-address" => {
+                o.max_connections_per_address = Some(number(flag, value(&mut it, flag)?)?);
             }
             "--shutdown-grace" => o.grace_secs = Some(secs(flag, value(&mut it, flag)?, 86_400)?),
             other => {
@@ -251,6 +288,14 @@ pub(crate) fn controller(args: &[String]) -> Result<u8, Failure> {
     });
     gw_cfg.hosts = hosts;
     gw_cfg.allowed_origins = allowed_origins;
+    if let Some(n) = o.max_connections {
+        gw_cfg.max_connections = n;
+    }
+    if let Some(n) = o.max_connections_per_address {
+        gw_cfg.max_per_ip = Some(n);
+    }
+    gw_cfg.metrics_listen = o.metrics_listen;
+    gw_cfg.sign_outs = o.sign_outs.as_deref().map(|name| SignOuts::new(ctl.kube(), name));
 
     let stop = Arc::new(AtomicBool::new(false));
     let interval = Duration::from_secs(o.interval_secs.unwrap_or(DEFAULT_INTERVAL_SECS));
@@ -274,6 +319,13 @@ pub(crate) fn controller(args: &[String]) -> Result<u8, Failure> {
         admin_subjects.len(),
         trusted.join(", ")
     );
+
+    if let Some(m) = gateway.metrics_addr() {
+        errln!(
+            "bicraft controller: metrics at http://{m}/metrics (Prometheus text format; no authentication on that \
+             port, and no name in the figures)"
+        );
+    }
 
     let signal = ShutdownSignal::new();
     let handler_signal = Arc::clone(&signal);
@@ -616,6 +668,25 @@ mod tests {
         let l = parse(&args(&["--lease", "bi-ctl"])).unwrap();
         assert_eq!(l.lease.as_deref(), Some("bi-ctl"));
         assert!(parse(&args(&["--lease", "Not a name"])).is_err());
+        let l = parse(&args(&[
+            "--sign-outs",
+            "bi-ended",
+            "--max-connections-per-address",
+            "400",
+        ]))
+        .unwrap();
+        assert_eq!(l.sign_outs.as_deref(), Some("bi-ended"));
+        assert_eq!(
+            (l.max_connections, l.max_connections_per_address),
+            (None, Some(400))
+        );
+        assert!(parse(&args(&["--metrics-listen", "9090"])).is_err());
+        let m = parse(&args(&["--metrics-listen", "0.0.0.0:9090"])).unwrap();
+        assert_eq!(m.metrics_listen.map(|a| a.port()), Some(9090));
+        assert!(
+            parse(&args(&["--sign-outs", "a/b"])).is_err()
+                && parse(&args(&["--max-connections", "0"])).is_err()
+        );
         assert!(parse(&args(&["--bogus"])).is_err());
         assert!(parse(&args(&["--admin"])).is_err());
         let env = |k: &str| (k == "BICRAFT_CONTROLLER_ADMINS").then(|| "group:ops; token:ci".to_string());
@@ -653,6 +724,11 @@ mod tests {
         use bicraft_controller::{config::SecretKey, render, spec};
         let mut cfg = Config::from_json(CONFIG).unwrap();
         cfg.pod.allow_autosave = true;
+        cfg.metrics = Some(bicraft_controller::config::PodMetrics {
+            port: 9090,
+            pod_annotations: true,
+            scrape_from: Vec::new(),
+        });
         cfg.pod.viewer_logins = true;
         cfg.pod.viewer_control = Some(SecretKey {
             name: "ctl".into(),
