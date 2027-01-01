@@ -1,4 +1,4 @@
-//! Report-derived aggregations (`docs/storage-engine.md`, "Aggregations"): the derivation, the
+//! Report-derived aggregations (`docs/dev/storage-engine.md`, "Aggregations"): the derivation, the
 //! planner's exactness against the fact (fixed and random queries, cold and warm), and one
 //! invalidation test per change that must drop them (data, measure, column, relationship,
 //! report visual and filter).
@@ -1252,6 +1252,66 @@ fn aggregations_of_a_column_computed_here_go_with_the_measure_it_reads() {
     assert_eq!(thrice, want);
 }
 
+/// The files of a project written again under the size and the time they had are other data: what was kept is not theirs.
+#[cfg(unix)]
+#[test]
+fn a_project_written_again_under_its_former_time_is_other_data() {
+    let dir = kept_dir("marks");
+    drop(sales(&dir));
+    let identity = |s: &Session| {
+        let mut st = s.preview.lock();
+        st.sync(s);
+        crate::preview::data_identity(s, &mut st)
+    };
+    let opened = || {
+        let mut s = Session::new();
+        run(&mut s, "file.open", json!({"path": dir.join("p.pbip")}));
+        run(
+            &mut s,
+            "dax.evaluate",
+            json!({"query": "EVALUATE ROW(\"n\", COUNTROWS(Sales))"}),
+        );
+        s
+    };
+    let (s, known) = (opened(), opened());
+    let was = identity(&known).unwrap();
+    assert_eq!(identity(&opened()), Some(was));
+    let files = crate::preview::project_files(&s);
+    assert!(!files.is_empty());
+    for f in &files {
+        let (bytes, at) = (
+            std::fs::read(f).unwrap(),
+            std::fs::metadata(f).unwrap().modified().unwrap(),
+        );
+        std::fs::remove_file(f).unwrap();
+        std::fs::write(f, bytes).unwrap();
+        let again = std::fs::File::options().append(true).open(f).unwrap();
+        again.set_modified(at).unwrap();
+    }
+    assert!(identity(&opened()).is_some_and(|id| id != was));
+    // the session that read the rows before cannot tell whose they are
+    assert_eq!(identity(&s), None);
+}
+
+/// Two threads that keep the same file at once write each its own, and the last one done stays, whole.
+#[test]
+fn two_writers_of_one_kept_file_do_not_share_it() {
+    use super::storage::aggs::disk::Place;
+    let dir = kept_dir("two-writers");
+    let place = Place::of(&Session::new(), &dir, 1, 2, "sales");
+    place
+        .put(|mine| {
+            std::fs::write(mine, "the first, begun")?;
+            place.put(|other| std::fs::write(other, "the second"))?;
+            assert_eq!(std::fs::read_to_string(&place.path)?, "the second");
+            assert_eq!(std::fs::read_to_string(mine)?, "the first, begun");
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&place.path).unwrap(), "the first, begun");
+    assert_eq!(files_in(&dir).len(), 1);
+}
+
 /// A file of aggregations damaged anywhere, its CRC-32 made right as no damage does: each question has an answer, never a
 /// fault, whatever the numbers in it.
 #[test]
@@ -1619,5 +1679,48 @@ fn aggregations_leave_sums_of_many_real_values_to_the_fact() {
         hists.iter().all(|h| !h.to_string().contains("Poids")),
         "rows per code kept for a column of many values: {a}"
     );
+    set_test_aggregations(None, None, false);
+}
+
+/// Nothing is begun in the background while a file is written: it would hold the columns whose room the save needs.
+#[test]
+fn a_session_is_not_idle_while_it_writes() {
+    let p: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
+    p.set_limit(Some(1 << 20));
+    let activity = super::storage::aggs::Activity::default();
+    while !activity.is_idle(p) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let writing = p.enter_write();
+    assert!(!activity.is_idle(p));
+    drop(writing);
+    assert!(activity.is_idle(p));
+}
+
+/// The aggregations hold none of the columns they were made of: these are let go of for a question or a save that lacks room, and
+/// the aggregations answer all the same. Held, they left a session refused the save that one just opened did.
+#[test]
+fn aggregations_let_go_of_the_columns_they_were_made_of() {
+    let sp = Spec {
+        rows: 20_000,
+        ..big_spec()
+    };
+    let mut s = model(&sp, 57);
+    add_report(&mut s);
+    let q = "EVALUATE SUMMARIZECOLUMNS(Magasin[Region], \"m\", [CA], \"l\", MIN(Ventes[Montant])) ORDER BY Magasin[Region]";
+    assert_same(&mut s, q, "answered from the aggregations");
+    let a = aggs(&mut s);
+    assert!(a.to_string().contains("\"built\":true"), "{a}");
+    let st = s.preview.lock();
+    let (_, Ok(table)) = &st.literal["ventes"] else {
+        panic!("the table has no rows")
+    };
+    let column = &table.columns["montant"];
+    assert_eq!(
+        std::sync::Arc::strong_count(column),
+        1,
+        "held by the session alone"
+    );
+    drop(st);
     set_test_aggregations(None, None, false);
 }

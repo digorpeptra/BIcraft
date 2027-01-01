@@ -62,7 +62,7 @@ pub(super) fn handles(up: &str) -> bool {
     )
 }
 
-/// A statistic of the numbers `xs`, added in their order.
+/// A statistic of the numbers `xs`: a product multiplies them in their order, a sum is rounded once.
 pub(super) fn statistic(up: &str, xs: &[f64]) -> Result<V, Fail> {
     let n = xs.len() as f64;
     match up {
@@ -78,23 +78,47 @@ pub(super) fn statistic(up: &str, xs: &[f64]) -> Result<V, Fail> {
             if xs.iter().any(|x| *x <= 0.0) {
                 return dax_error(format!("{up}() of a number that is not positive"));
             }
-            Ok(V::Num(
-                (xs.iter().looking().map(|x| x.ln()).sum::<f64>() / n).exp(),
-            ))
+            let mut logs = bicraft_scan::RealSum::NEW;
+            xs.iter().looking().for_each(|x| logs.add(x.ln()));
+            Ok(V::Num((logs.value() / n).exp()))
         }
         "STDEVX.S" | "STDEVX.P" | "VARX.S" | "VARX.P" => {
             let population = up.ends_with('P');
-            // (a sample of one: zero by zero, which is not a number)
-            if xs.is_empty() {
-                return Ok(V::Blank);
-            }
-            let mean = xs.iter().sum::<f64>() / n;
-            let ss: f64 = xs.iter().map(|x| (x - mean) * (x - mean)).sum();
-            let var = ss / if population { n } else { n - 1.0 };
-            Ok(V::Num(if up.starts_with("STDEV") { var.sqrt() } else { var }))
+            let var = bicraft_scan::variance_of(xs.iter().map(|x| (*x, 1)), !population);
+            Ok(deviated(up.starts_with("STDEV"), var))
         }
         _ => unsupported(format!("{up}() is not evaluated by the preview")),
     }
+}
+
+/// The variance `var` (`None`: of no number), or its root for a standard deviation (`root`).
+pub(super) fn deviated(root: bool, var: Option<f64>) -> V {
+    var.map_or(V::Blank, |x| V::Num(if root { x.sqrt() } else { x }))
+}
+
+/// The deviation or the variance `up` of values that are all amounts, blanks aside, from their units: a decimal number.
+/// `None`: another statistic, or other values.
+pub(super) fn amounts_spread<'v>(up: &str, vals: impl Iterator<Item = &'v V>) -> Option<V> {
+    if !matches!(up, "STDEVX.S" | "STDEVX.P" | "VARX.S" | "VARX.P") {
+        return None;
+    }
+    let mut units = bicraft_scan::Moments::default();
+    for v in vals.looking() {
+        match v {
+            V::Blank => {}
+            V::Cur(n) => units.add_times(i128::from(*n), 1),
+            _ => return None,
+        }
+    }
+    of_units(up, &units)
+}
+
+/// The deviation or the variance `up` of amounts from the moments of their units; `None`: there are none.
+pub(super) fn of_units(up: &str, units: &bicraft_scan::Moments) -> Option<V> {
+    (units.count() > 0).then(|| {
+        let var = crate::preview::currency::of_squares(units.variance_in(0, !up.ends_with('P')));
+        deviated(up.starts_with("STDEV"), Some(var))
+    })
 }
 
 /// The values sorted, blanks aside, when all are whole numbers and a double may not hold one.
@@ -181,6 +205,9 @@ pub(super) fn of_listed(
     {
         let xs: Vec<(i64, u64)> = xs.into_iter().map(|x| (x, 1)).collect();
         return Ok(whole_median(&xs, xs.len() as u64));
+    }
+    if let Some(v) = amounts_spread(up, vals.iter()) {
+        return Ok(v);
     }
     let mut xs = numbers_of(up, vals, iterator)?;
     match up {

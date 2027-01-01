@@ -29,7 +29,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use bicraft_data::csv::{CsvOptions, read_csv_remarked};
+use bicraft_data::csv::{CsvOptions, read_csv_of};
 use bicraft_data::{Chunk, Culture, DataType, TableData, Values};
 use bicraft_model::{Column, Partition, SemanticModel, Table};
 use bicraft_opc::{FileBytes, Package};
@@ -427,6 +427,7 @@ impl<'a> Load<'a> {
             o.trace = Some(trace);
         }
         o.cancel = self.halt.map(crate::refresh_parallel::Halt::cancel);
+        o.rows_read = self.told.as_ref().map(|told| told.rows_of(table));
         o
     }
 
@@ -2600,7 +2601,7 @@ fn import_source(
     table: &str,
     model: &SemanticModel,
     ld: Load<'_>,
-    stored: Option<&[u8]>,
+    (s, stored): (&Session, Option<&[u8]>),
     csv_file: Option<&Path>,
     reading: &mut Option<Reading>,
 ) -> Result<Imported, String> {
@@ -2643,6 +2644,7 @@ fn import_source(
             };
             let mut opts = CsvOptions::with_culture(Culture::from_name(opt_str(p, "culture")?.unwrap_or("")));
             opts.limits = limits;
+            opts.code_page = crate::get_data::code_page(p)?;
             if let Some(d) = opt_str(p, "delimiter")? {
                 let mut chars = d.chars();
                 match (chars.next(), chars.next()) {
@@ -2661,7 +2663,13 @@ fn import_source(
                 Some(_) => return Err("`types` must be an object {column: type}".into()),
             }
             let told = opt_str(p, "culture")?.is_some_and(|c| !c.trim().is_empty());
-            let (data, doubts) = read_csv_remarked(&bytes, &opts, told).map_err(|e| format!("csv: {e}"))?;
+            let reader = crate::datasrc::query_culture(model).unwrap_or_default();
+            let reader = match told {
+                true => opt_str(p, "culture")?.unwrap_or(""),
+                false => reader.as_str(),
+            };
+            let found = read_csv_of(&bytes, &opts, reader, told).map_err(|e| format!("csv: {e}"))?;
+            let data = found.data;
             let m = m_literal(&data)?;
             // The literal must load back as the same data.
             let back =
@@ -2674,7 +2682,13 @@ fn import_source(
             }
             // The literal's column types (`date` for date-only columns) come with it.
             let rows = back.row_count();
-            let remarks = doubts.iter().map(bicraft_data::Doubt::message).collect();
+            let mut remarks: Vec<String> = found.doubts.iter().map(bicraft_data::Doubt::message).collect();
+            remarks.extend(found.code_page.map(|page| {
+                format!(
+                    "the text is not Unicode: it is read as code page {page}; give `encoding` when its accents \
+                     or letters are not right"
+                )
+            }));
             Ok(Imported::query(back, rows, partition("m", m), remarks))
         }
         "m" => {
@@ -2694,7 +2708,7 @@ fn import_source(
                     Ok(())
                 };
                 let read = bicraft_data::m::load_m_chunks(&m, &opts, &mut sink);
-                remarks.extend(crate::refresh_cache::rounded_remark(table, &trace));
+                remarks.extend(crate::refresh_cache::remarks(table, &trace));
                 read.and_then(|r| match r {
                     bicraft_data::m::Chunked::Streamed { columns, rows } => Ok((columns, rows)),
                     bicraft_data::m::Chunked::Whole(data) => {
@@ -2724,7 +2738,7 @@ fn import_source(
                 Ok(data) => (data, Vec::new()),
                 // Beyond literal tables: the DAX evaluator over the model and its data.
                 Err(bicraft_data::Error::UnsupportedSource(_)) => {
-                    eval_dax_table(stored, model, &dax, root).map_err(|e| format!("dax: {e}"))?
+                    eval_dax_table(s, stored, model, &dax, root).map_err(|e| format!("dax: {e}"))?
                 }
                 Err(e) => return Err(format!("dax: {e}")),
             };
@@ -2738,10 +2752,11 @@ fn import_source(
 }
 
 /// A calculated table expression evaluated by the DAX evaluator in an empty filter context,
-/// over `stored` (the open file's data) and the tables bicraft can load (M queries, literal
+/// over `stored` (the open file's data), the rows a project keeps and the tables bicraft can load (M queries, literal
 /// tables); column types come from lineage, else from the values. Beside each column, the model column it
 /// comes from (`Table[Column]`), when it has one.
 fn eval_dax_table(
+    s: &Session,
     stored: Option<&[u8]>,
     model: &SemanticModel,
     dax: &str,
@@ -2749,6 +2764,7 @@ fn eval_dax_table(
 ) -> Result<(TableData, Vec<Option<String>>), String> {
     let mut ev = StructEval::new(stored, model.clone(), MAX_ROWS);
     ev.set_data_root(root.map(Path::to_path_buf));
+    let _held = crate::newest_rows::provide(s, model, &mut ev)?;
     let result = ev.table(dax)?;
     let mut columns = Vec::with_capacity(result.columns.len());
     for (name, data_type, values) in result.columns {
@@ -2779,6 +2795,7 @@ pub(crate) fn declare_calculated(s: &mut Session, name: &str) -> Result<usize, S
         let stored = crate::preview::stored_backup(s);
         let mut ev = StructEval::new(stored.as_deref(), m.clone(), MAX_ROWS);
         ev.set_data_root(s.data_root.clone());
+        let _held = crate::newest_rows::provide(s, &m, &mut ev)?;
         ev.table(&expression)?
     };
     let (rows, _) = calculated_table(&mut m, name, result.columns, &result.sources)?;
@@ -2796,6 +2813,7 @@ pub(crate) fn table_import(s: &mut Session, p: &Value) -> Result<Value, String> 
             "m",
             "dax",
             "culture",
+            "encoding",
             "delimiter",
             "types",
             "replace",
@@ -2804,6 +2822,7 @@ pub(crate) fn table_import(s: &mut Session, p: &Value) -> Result<Value, String> 
             "data_root",
             "allow_connectors",
             "load",
+            "external_links",
         ],
     )?;
     let replace = opt_bool(p, "replace")?.unwrap_or(false);
@@ -2829,6 +2848,7 @@ pub(crate) fn table_set_data(s: &mut Session, p: &Value) -> Result<Value, String
             "m",
             "dax",
             "culture",
+            "encoding",
             "delimiter",
             "types",
             "data_root",
@@ -2843,7 +2863,7 @@ pub(crate) fn import(s: &mut Session, p: &Value, replace: bool, must_exist: bool
     let given_root = crate::datasrc::data_root_param(p)?;
     let root = crate::datasrc::effective_root(&given_root, s.data_root.as_deref());
     let allow_list = crate::refresh::string_list(p, "allow_connectors")?.unwrap_or_default();
-    let (connectors, _) = crate::refresh::connectors(s, &allow_list, false)?;
+    let (connectors, _) = crate::refresh::connectors(s, &allow_list, opt_bool(p, "external_links")?)?;
     let mut reading = s
         .server
         .is_none()
@@ -2876,7 +2896,7 @@ pub(crate) fn import(s: &mut Session, p: &Value, replace: bool, must_exist: bool
                 privacy: s.privacy.clone(),
                 ..Load::default()
             },
-            backup.as_deref(),
+            (s, backup.as_deref()),
             csv_file.as_deref(),
             &mut reading,
         )?

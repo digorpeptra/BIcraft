@@ -456,19 +456,34 @@ fn columns_remove_keep_rename_type() {
     assert_eq!(names(&t), ["Name", "Quantity \"n\"", "City", "Tags"]);
     let t = apply(
         T,
-        &Transform::ChangeType(vec![
-            ("Qty".into(), ColumnType::Text),
-            ("Name".into(), ColumnType::Text),
-        ]),
+        &Transform::ChangeType(
+            vec![
+                ("Qty".into(), ColumnType::Text),
+                ("Name".into(), ColumnType::Text),
+            ],
+            None,
+        ),
     );
     assert_eq!(col(&t, "Qty")[1], s("5"));
     assert_eq!(t.columns()[1].data_type, DataType::String);
     for ty in ColumnType::ALL {
-        assert!(
-            Transform::ChangeType(vec![("Qty".into(), ty)])
+        // and the step's settings read back, with the culture it reads texts in
+        for culture in [None, Some("fr-FR".to_string())] {
+            let m = Transform::ChangeType(vec![("Qty".into(), ty)], culture.clone())
                 .m("Source")
-                .is_ok()
-        );
+                .unwrap();
+            let (from, v) = super::transform_parse::settings(&m, &Limits::default()).unwrap();
+            assert_eq!(
+                (from.as_str(), &v["kind"]),
+                ("Source", &serde_json::json!("change_type"))
+            );
+            assert_eq!(
+                v["columns"],
+                serde_json::json!([{"column": "Qty", "type": ty.name()}]),
+                "{m}"
+            );
+            assert_eq!(v.get("culture").and_then(|c| c.as_str()), culture.as_deref());
+        }
     }
 }
 

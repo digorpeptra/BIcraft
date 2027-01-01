@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "note": "Queries of the big-dimension variant of the engine bench (`engine-bench gen --variant bigdim`; docs/benchmarks.md, section \"Big dimension and skewed data\"): the standard star schema plus a Client dimension of millions of rows (Client, Segment, Ville, Pays, TrancheAge, Fidelite) related to Ventes[ClientKey]. Shapes of report visuals filtered by the dimension's attributes, as Desktop writes them. Every query has a full ORDER BY, or a single row.",
+  "note": "Queries of the big-dimension variant of the engine bench (`engine-bench gen --variant bigdim`; docs/dev/benches.md, section \"Big dimension and skewed data\"): the standard star schema plus a Client dimension of millions of rows (Client, Segment, Ville, Pays, TrancheAge, Fidelite) related to Ventes[ClientKey]. Shapes of report visuals filtered by the dimension's attributes, as Desktop writes them. Every query has a full ORDER BY, or a single row.",
   "queries": [
     {"id": "B01", "kind": "slicer", "title": "Segment slicer (TREATAS) on a bar by category", "dax": "DEFINE VAR __DS0FilterTable = TREATAS({\"Segment2\"}, Client[Segment]) EVALUATE SUMMARIZECOLUMNS(Produit[Categorie], __DS0FilterTable, \"CA\", [CA], \"Qte\", [Qte]) ORDER BY Produit[Categorie]"},
     {"id": "B02", "kind": "card", "title": "CALCULATE with a filter on a dimension attribute", "dax": "EVALUATE ROW(\"CA\", CALCULATE([CA], Client[Pays] = \"Pays07\"))"},

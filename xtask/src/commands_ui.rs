@@ -1,5 +1,5 @@
-//! `cargo xtask commands-ui [--check]`: writes `docs/commands-ui.md`, the placement table of every
-//! engine command (ROADMAP M11.1): its ribbon tab and group, the title row, its context menu or
+//! `cargo xtask commands-ui [--check]`: writes `docs/agents/commands-ui.md`, the placement table of every
+//! engine command (ROADMAP M11.1), and [`command_reference`]'s page of their parameters: its ribbon tab and group, the title row, its context menu or
 //! pane or the palette, UI label, icon, shortcut and what it needs to be enabled. The table is read from the
 //! `COMMANDS` rows of `crates/engine/src/commands.rs` (their `place`, `shortcut` and `enabled`
 //! fields), so xtask does not have to build the engine; the engine's test `the_placement_doc_matches_the_registry`
@@ -8,8 +8,10 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::command_reference;
+
 const COMMANDS: &str = "crates/engine/src/commands.rs";
-const DOC: &str = "docs/commands-ui.md";
+const DOC: &str = "docs/agents/commands-ui.md";
 
 /// The ribbon tabs in tab-row order (`command_ui::Tab::ALL`), and whether each is contextual.
 const TABS: &[(&str, bool)] = &[
@@ -62,16 +64,18 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
         _ => return Err("usage: cargo xtask commands-ui [--check]".into()),
     };
     if check {
-        let problems = self::check(&root);
+        let mut problems = self::check(&root);
+        problems.extend(command_reference::check(&root));
         if problems.is_empty() {
-            eprintln!("commands-ui: {DOC} is up to date");
+            eprintln!("commands-ui: {DOC} and {} are up to date", command_reference::DOC);
             return Ok(());
         }
         return Err(problems.join("\n"));
     }
     let text = render(&read_rows(&root)?);
     std::fs::write(root.join(DOC), text).map_err(|e| format!("{DOC}: {e}"))?;
-    eprintln!("commands-ui: wrote {DOC}");
+    command_reference::write(&root)?;
+    eprintln!("commands-ui: wrote {DOC} and {}", command_reference::DOC);
     Ok(())
 }
 
@@ -357,8 +361,8 @@ fn render(rows: &[Row]) -> String {
          the command palette only (Ctrl+Shift+P), with a short UI label and an icon; an optional shortcut; and what the session needs before the button is enabled. \
          The palette lists every command the session's role and server policy allow, whatever its place. \
          `list_commands` and `bicraft-cli describe` show the same fields (`place`, `shortcut`, `needs`, `form`; \
-         with a session also `enabled` and `disabled_reason`), see [mcp.md](mcp.md). The types are in \
-         `crates/engine/src/command_ui.rs`; the tabs follow docs/design.md §5 and Power BI \
+         with a session also `enabled` and `disabled_reason`), see [commands.md](commands.md) for their parameters. The types are in \
+         `crates/engine/src/command_ui.rs`; the tabs follow docs/dev/design.md §5 and Power BI \
          Desktop's ribbon (File backstage, Home, Insert, then Model (shown as Modeling), Design, Analyze, View and Optimize, plus the \
          contextual Format, Visual, Table and Measure tabs that appear with a selection). A ribbon may show a \
          command on a second tab too, or in the menu of a neighbour (`crates/ui/src/ribbon_layout.rs`); the \
@@ -435,7 +439,7 @@ fn render(rows: &[Row]) -> String {
         *icons.entry(r.icon.as_str()).or_default() += 1;
     }
     s.push_str(
-        "## Icons\n\nThe icon names the commands use (kebab-case, drawn in code by the UI; docs/design.md §6). \
+        "## Icons\n\nThe icon names the commands use (kebab-case, drawn in code by the UI; docs/dev/design.md §6). \
          A name the UI does not draw yet falls back to a generic icon until it is added.\n\n",
     );
     let list: Vec<String> = icons.iter().map(|(i, n)| format!("`{i}` ({n})")).collect();

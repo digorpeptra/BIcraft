@@ -1,4 +1,4 @@
-//! Stable-Rust fuzz smoke test of the Access reader (docs/fuzzing.md): random bytes, random pages
+//! Stable-Rust fuzz smoke test of the Access reader (docs/dev/fuzzing.md): random bytes, random pages
 //! behind a real header, and the fixture databases with bytes changed or cut, never panic, and
 //! what reads stays within the caps.
 

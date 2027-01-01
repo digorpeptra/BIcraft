@@ -1,16 +1,20 @@
 //! Per-call state that lives on the calling thread instead of in the [`Session`], so that
 //! several read-only commands can run on one shared `&Session` at once
-//! ([`Session::execute_shared`], `docs/web-deployment.md` "Concurrency"):
+//! ([`Session::execute_shared`], `docs/dev/web-deployment.md` "Concurrency"):
 //!
 //! - the call's **cancel flag**, seen by [`Session::is_cancelled`] next to the session's own;
 //! - the **view overrides** of `report.render {ui_language, culture, as_of}`: the render draws
 //!   under them without writing them into the session (it used to swap the session's fields and
 //!   put them back, which needs `&mut Session`);
 //! - the **reader's language**: the language a server's reader sees the report's words in
-//!   ([`reader_language`], `docs/server-mode.md` "The reader's language"), under a render's own;
+//!   ([`reader_language`], `docs/dev/server-mode.md` "The reader's language"), under a render's own;
 //! - the **served roles**: the model roles a server gives the caller ([`ServedRoles`],
-//!   `docs/auth.md` "Model roles"), which every evaluation of the call applies and View as can
+//!   `docs/dev/auth.md` "Model roles"), which every evaluation of the call applies and View as can
 //!   only narrow ([`Session::security_now`]);
+//! - the **scripts run**: what each Python or R script the command started left
+//!   ([`scripts_kept`]), so that its evaluations start a script once (`scripting.rs`);
+//! - what the databases read live **told** of their tables while one question is answered ([`question`]), so that its
+//!   evaluations do not ask for the same description again (`preview_dq.rs`);
 //! - the **author**: which of a shared session's editors makes the call ([`author`]), whose own
 //!   steps `edit.undo` takes back (`history.rs`).
 //!
@@ -25,7 +29,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use bicraft_data::told::Told;
 use bicraft_scan::pool::Stop;
+use bicraft_scripts::run::Runs;
 
 use crate::{Session, UiLanguage};
 
@@ -52,9 +58,15 @@ struct Scope {
     served: Option<ServedRoles>,
     /// Who makes this call's edits ([`author`]).
     author: Option<Arc<str>>,
+    /// The scripts the running command started, and when it began ([`scripts_kept`]).
+    scripts: Option<(Arc<Runs>, i64)>,
+    /// What the sources told of their tables since the question began ([`question`]).
+    told: Option<Told>,
+    /// A connector made now reads a live table ([`live_table`]).
+    live: bool,
 }
 
-/// The model roles a server gives a signed-in reader (`docs/auth.md`, "Model roles"), and the
+/// The model roles a server gives a signed-in reader (`docs/dev/auth.md`, "Model roles"), and the
 /// user `USERPRINCIPALNAME()` and `USERNAME()` return for it. Every evaluation of a call made
 /// under them ([`served_roles`]) reads the data through those roles' row filters and object
 /// security, as View as does; View as can only narrow them, and cannot change the user.
@@ -75,6 +87,20 @@ pub struct ServedScope {
 
 thread_local! {
     static SCOPE: RefCell<Scope> = RefCell::new(Scope::default());
+}
+
+/// The scope of a call, for the threads that work for it.
+#[derive(Clone)]
+pub(crate) struct Carried(Scope);
+
+/// The scope of this thread's call.
+pub(crate) fn here() -> Carried {
+    Carried(SCOPE.with(|s| s.borrow().clone()))
+}
+
+/// Until the guard is dropped, this thread works for the call of `of`.
+pub(crate) fn within(of: &Carried) -> Guard {
+    Guard(Some(SCOPE.with(|s| s.replace(of.0.clone()))))
 }
 
 /// Restores the scope it replaced when dropped.
@@ -141,6 +167,56 @@ pub(crate) fn view(
             s.as_of = as_of;
         }
     })
+}
+
+/// The scripts a command runs are kept for the guard's lifetime; those of the command it is part
+/// of, when one runs already.
+pub(crate) fn scripts_kept() -> Guard {
+    change(|s| {
+        s.scripts
+            .get_or_insert_with(|| (Arc::default(), crate::refresh::now().0));
+    })
+}
+
+/// A question of its own begins, for the guard's lifetime: the sources are asked again what they told another.
+pub(crate) fn question() -> Guard {
+    change(|s| s.told = Some(Told::default()))
+}
+
+/// What is asked for the guard's lifetime is part of the question under way, or is one.
+pub(crate) fn part_of_question() -> Guard {
+    change(|s| {
+        s.told.get_or_insert_default();
+    })
+}
+
+/// The connectors made for the guard's lifetime read a live table for the question under way.
+pub(crate) fn live_table() -> Guard {
+    change(|s| s.live = true)
+}
+
+/// What the sources told since the question began, for a connector that reads a live table: a refresh, or the editor of
+/// queries, asks for itself.
+pub(crate) fn told_now() -> Option<Told> {
+    SCOPE.with(|s| {
+        let s = s.borrow();
+        s.told.clone().filter(|_| s.live)
+    })
+}
+
+/// The time the clock functions of a query read: when the running command began, so that each of
+/// its evaluations has the same values (a script given them is not run again).
+pub(crate) fn began() -> i64 {
+    SCOPE
+        .with(|s| s.borrow().scripts.as_ref().map(|(_, at)| *at))
+        .unwrap_or_else(|| crate::refresh::now().0)
+}
+
+/// The scripts the running command started (none known outside a command).
+pub(crate) fn scripts_now() -> Arc<Runs> {
+    SCOPE
+        .with(|s| s.borrow().scripts.as_ref().map(|(runs, _)| Arc::clone(runs)))
+        .unwrap_or_default()
 }
 
 /// The `dax.cancel` epoch a `dax.evaluate` started at, for the guard's lifetime.

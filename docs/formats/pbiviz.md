@@ -58,13 +58,13 @@ visual, unless `force`. Saving a PBIP removes the `CustomVisuals/<name>/` folder
 `CustomVisual` package the report on disk registered and the new report no longer writes
 (2026-11-23; before, the files stayed and the reopened report listed them as unregistered); a
 folder no package registered is left alone. BIcraft's own visuals are listed even when not
-embedded and are embedded on first use (docs/community-visuals.md "Built in by default").
+embedded and are embedded on first use (docs/dev/community-visuals.md "Built in by default").
 
 **BIcraft never runs a custom visual's JavaScript.** The Visualizations pane lists each embedded
 visual with the icon from its `.pbiviz.json` (`content.iconBase64`); a visual of that type is drawn
 as a labelled placeholder: the icon above the visual's display name, its title and the fields it
-holds, a line per data role (`bicraft_render`, docs/render.md). The snapshot carries them (`report.custom_visuals`, a visual's `custom_visual`,
-docs/view-snapshot.md). The BIcraft Spec visual is the exception: BIcraft wrote its script and draws its
+holds, a line per data role (`bicraft_render`, docs/dev/render.md). The snapshot carries them (`report.custom_visuals`, a visual's `custom_visual`,
+docs/dev/view-snapshot.md). The BIcraft Spec visual is the exception: BIcraft wrote its script and draws its
 spec with the renderer's own layout ([spec-visual.md](spec-visual.md)).
 
 Not checked against Desktop: a package whose `.pbiviz.json` is not named `<guid>.pbiviz.json` (its
@@ -105,7 +105,7 @@ script for it:
   not limit it.
 - `visual.add`, `visual.bind`, `visual.move_field`, `visual.set_aggregation`,
   `visual.bind_hierarchy` and `report.apply` check a binding as for a built-in visual
-  (docs/mcp.md "Roles"): an unknown role, a measure in a `Grouping` role, or more fields than any
+  (docs/dev/mcp.md "Roles"): an unknown role, a measure in a `Grouping` role, or more fields than any
   condition takes are refused unless `force`; too few are a warning. `visual.set_type` moves the
   fields to the roles that take them. The query and the projections are written as a built-in
   visual's.
@@ -197,7 +197,7 @@ The host page runs the package's script, which registers the visual in
   of the module itself, an `import("…")` of a file or a package, an import cycle,
   a `.tsx` file, LESS, a path in `pbiviz.json` that leaves the folder. An entry that does not
   export the class is refused too.
-- `minify` and `source_map` (off by default, as BIcraft's own packages are written) are the
+- `minify` and `source_map` (off by default; BIcraft's own packages are written with `minify` since 2026-12-31) are the
   counterparts of the `pbiviz` tool's `--no-minify` and of its `inline-source-map`:
   - **`minify`** (`crates/tsbuild/src/minify.rs`): local names become one or two letters
     (the `name` of a function or class changes with it); comments, line ends and spaces go. Global names, property names and what a direct `eval` or a `with` could
@@ -228,7 +228,7 @@ The host page runs the package's script, which registers the visual in
   `visual.add` would embed, and the capabilities validate against `powerbi-visuals-api` 5.3.0's
   schema (`builtin_visuals_tests.rs`). `bicraft-cli visual export NAME... | --all [--out F|DIR]` and
   Insert › Visuals › Export a BIcraft visual run it. The release archives carry the nine files
-  under `visuals/` (docs/releasing.md); their TypeScript is in this repository.
+  under `visuals/` (docs/dev/releasing.md); their TypeScript is in this repository.
 
 ### Seen in Desktop
 

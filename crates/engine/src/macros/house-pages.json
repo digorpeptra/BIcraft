@@ -1,0 +1,85 @@
+{
+  "bicraft_macro": 1,
+  "name": "House pages",
+  "description": "Sets the report's colours and adds a cover and a page of notes",
+  "steps": [
+    {
+      "command": "theme.set_colors",
+      "params": {
+        "data_colors": [
+          "#1F3A5F",
+          "#2F7F79",
+          "#B4632A",
+          "#7A5195",
+          "#5B6B7B",
+          "#A23B52"
+        ],
+        "foreground": "#1B2430",
+        "background": "#FFFFFF",
+        "table_accent": "#1F3A5F"
+      }
+    },
+    {
+      "command": "page.add",
+      "params": {
+        "display_name": "Cover"
+      },
+      "makes": [
+        "new_page"
+      ]
+    },
+    {
+      "command": "page.format",
+      "params": {
+        "page": "{{new_page}}",
+        "background_color": "#F4F6F9",
+        "background_transparency": 0
+      }
+    },
+    {
+      "command": "textbox.add",
+      "params": {
+        "page": "{{new_page}}",
+        "x": 60,
+        "y": 60,
+        "width": 900,
+        "height": 90,
+        "text": "What this report answers"
+      },
+      "makes": [
+        "new_textbox"
+      ]
+    },
+    {
+      "command": "page.add",
+      "params": {
+        "display_name": "Notes"
+      },
+      "makes": [
+        "new_page_2"
+      ]
+    },
+    {
+      "command": "page.format",
+      "params": {
+        "page": "{{new_page_2}}",
+        "background_color": "#F4F6F9",
+        "background_transparency": 0
+      }
+    },
+    {
+      "command": "textbox.add",
+      "params": {
+        "page": "{{new_page_2}}",
+        "x": 60,
+        "y": 60,
+        "width": 900,
+        "height": 90,
+        "text": "Where the figures come from"
+      },
+      "makes": [
+        "new_textbox_2"
+      ]
+    }
+  ]
+}

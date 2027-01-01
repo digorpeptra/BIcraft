@@ -123,6 +123,10 @@ impl Dialect for Statement {
     fn literal(&mut self, v: &Literal) -> Result<String, String> {
         literal(self, v)
     }
+
+    fn beyond_ascii(&self, operand: &str) -> Option<String> {
+        Some(format!("({operand}) RLIKE '[^ -~]'"))
+    }
 }
 
 /// `SELECT … FROM catalog.schema.table [WHERE …] [LIMIT n]`; `columns` are those a grouping's
@@ -182,6 +186,8 @@ fn group_list(st: &mut Statement, g: &Grouping, columns: &[RemoteColumn]) -> Res
                     function: &|f| f,
                     text: &text,
                     text_column: &|c: &RemoteColumn| sql_text::key(&**st.borrow(), c),
+                    nan: "",
+                    wide_int: "",
                 };
                 format!("{}({})", f.sql(), e.sql_typed(kind, columns, &w, &int)?)
             }
@@ -360,6 +366,21 @@ mod tests {
                 json!({"name": "p0", "value": "x' OR 1=1 --", "type": "STRING"}),
                 json!({"name": "p1", "value": "2026-01-02", "type": "DATE"}),
             ]
+        );
+    }
+
+    /// A text in any case, whatever is beyond ASCII with it, and the rows a condition does not keep.
+    #[test]
+    fn texts_in_any_case_and_contraries() {
+        let p = Pred::Not(Box::new(Pred::AnyCase {
+            column: "c".into(),
+            values: vec!["O'Neil".into()],
+            collation: None,
+        }));
+        assert_eq!(
+            sel(&q(None, vec![p], None)).sql,
+            "SELECT * FROM `main`.`comptes`.`v``x` WHERE CASE WHEN (UPPER(RTRIM(`c`)) IN (:p0) OR (`c`) RLIKE '[^ -~]') \
+             THEN 0 ELSE 1 END = 1"
         );
     }
 

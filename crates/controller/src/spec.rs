@@ -45,7 +45,7 @@ impl Serialize for Reclaim {
     }
 }
 
-/// One entry of `spec.readers`: a subject, or a subject held to model roles (docs/auth.md, "Model
+/// One entry of `spec.readers`: a subject, or a subject held to model roles (docs/dev/auth.md, "Model
 /// roles"): `{"subject": "group:west", "modelRoles": ["West"], "customData": "tenant-7"}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReaderSpec {
@@ -152,7 +152,7 @@ pub struct WorkspaceSpec {
     /// Subjects with editor access.
     #[serde(default)]
     pub grants: Vec<String>,
-    /// Subjects with reader access (read-only commands and file downloads, docs/auth.md "Roles"),
+    /// Subjects with reader access (read-only commands and file downloads, docs/dev/auth.md "Roles"),
     /// each held to model roles or not.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub readers: Vec<ReaderSpec>,
@@ -199,7 +199,7 @@ pub fn read_name(ws: &str) -> String {
 pub fn claim_name(ws: &str) -> String {
     format!("bws-{ws}-data")
 }
-/// The claim of the workspace's recovery journals (docs/recovery.md).
+/// The claim of the workspace's recovery journals (docs/dev/recovery.md).
 pub fn recovery_claim_name(ws: &str) -> String {
     format!("bws-{ws}-recovery")
 }

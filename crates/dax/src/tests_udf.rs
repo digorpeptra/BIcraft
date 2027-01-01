@@ -539,3 +539,29 @@ fn a_variable_that_hides_a_parameter_is_checked_as_a_variable() {
     assert!(v.valid, "{:?}", v.diagnostics);
     assert!(v.diagnostics.iter().any(|d| d.code == "argument-type"));
 }
+
+/// Two functions that both call the two below them have as many paths as doubled at each level: each is read once.
+#[test]
+fn a_cycle_is_looked_for_in_each_function_once() {
+    let mut m = model();
+    let mut all = vec![
+        json!({"name": "A0", "expression": "(x) => x"}),
+        json!({"name": "B0", "expression": "(x) => x"}),
+    ];
+    for i in 1..60 {
+        let below = i - 1;
+        for n in ["A", "B"] {
+            all.push(
+                json!({"name": format!("{n}{i}"), "expression": format!("(x) => A{below}(x) + B{below}(x)")}),
+            );
+        }
+    }
+    m.extra.insert("functions".into(), json!(all));
+    assert_eq!(call_cycle(&m, "Top", "(x) => A59(x) + B59(x)"), None);
+    // a cycle as long as they are is found
+    let cycle = call_cycle(&m, "A0", "(x) => A59(x)").unwrap();
+    assert_eq!(
+        (cycle.len(), cycle.first(), cycle.last()),
+        (61, Some(&"A0".into()), Some(&"A0".into()))
+    );
+}

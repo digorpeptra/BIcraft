@@ -61,10 +61,12 @@ pub(crate) fn apply(
 ) -> Result<StructuralEdit, Error> {
     let model = &*crate::normalize_spellings(model);
     let orig = crate::build::build(base)?;
+    // `base` has every table
+    let others: crate::apply::OtherIds<'_> = &|| Ok(Vec::new());
     let mut diff = Diff::new(&orig, model);
     diff.replace_columns(&orig, model, data);
     if diff.is_empty() {
-        let tables = crate::apply::apply(base, model, now)?;
+        let tables = crate::apply::apply(base, model, now, Some(others))?;
         let model = crate::build::build(&tables)?;
         return Ok(StructuralEdit {
             tables,
@@ -125,7 +127,7 @@ pub(crate) fn apply(
             }
         }
     }
-    let tables = crate::apply::apply_fresh(&tables, &written, now, &diff.added_tables)?;
+    let tables = crate::apply::apply_fresh(&tables, &written, now, &diff.added_tables, Some(others))?;
     self_check(base, &tables, &plan)?;
     // What was written, generated values included (lineage tags of new measures too).
     let model = crate::build::build(&tables)?;

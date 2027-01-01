@@ -1,7 +1,7 @@
 //! The engine's report tests that need only its public API: the report commands and checks,
 //! repairs, bound values, usage, themes, interactions, filters and the snapshot. An integration
 //! test links the library already built instead of compiling it again under `cfg(test)`
-//! (docs/ci.md, "Where engine tests go"). Each file keeps the module path it had inside the
+//! (docs/dev/ci.md, "Where engine tests go"). Each file keeps the module path it had inside the
 //! crate, so the test names do not change.
 //! `#[path = "."]` on an inline module keeps its files next to `main.rs` (a path through the
 //! module's missing directory, `module/../file.rs`, does not resolve on Linux).
@@ -27,15 +27,23 @@ mod custom_visual_tests;
 mod cuts_tests;
 mod direction_tests;
 mod dynamic_format_tests;
+mod field_swap_tests;
 mod filter_order_tests;
 mod filter_pane_format_tests;
 mod format_painter_tests;
 mod gantt_tests;
+mod heat_grid_tests;
 mod icons_tests;
+mod identity_drawing_tests;
+mod identity_tests;
+mod inspiration_tests;
 mod item_scroll_tests;
+mod kept_once_tests;
 mod legend_scroll_tests;
 mod look_earlier_tests;
 mod look_minimal_tests;
+mod many_rows_tests;
+mod map_tests;
 mod matrix_tests;
 mod measure_filter_tests;
 mod no_made_up_tests;
@@ -50,17 +58,22 @@ mod own_visual_interactions_tests;
 mod page_sql_tests;
 mod page_view_tests;
 mod pages_both_ways_tests;
+mod patterns_tests;
+mod redraw_tests;
 mod report_lint_tests;
 mod report_look_checks_tests;
 mod report_settings_tests;
 mod report_tests;
+mod scatter_zones_tests;
 mod schemas_tests;
 mod shape_map_tests;
 mod spec_visual_tests;
+mod sums_tests;
 mod table_pack_tests;
 mod templates_checks_tests;
 mod templates_tests;
 mod usage_tests;
+mod value_icons_tests;
 mod value_styles_tests;
 mod viewer_templates_tests;
 mod visual_contrast_tests;
@@ -71,6 +84,8 @@ mod visual_runtime_tests;
 mod waterfall_gauge_tests;
 mod wider_as_desktop_tests;
 mod wider_tests;
+mod zones_drawing_tests;
+mod zones_tests;
 
 #[path = "."]
 mod interact {
@@ -123,5 +138,7 @@ mod theme_edit {
 }
 
 mod buttons_tests;
+mod events_tests;
 mod rich_tests;
+mod ring_tests;
 mod story_tests;

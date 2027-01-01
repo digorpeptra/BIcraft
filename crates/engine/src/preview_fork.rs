@@ -1,4 +1,4 @@
-//! Concurrent evaluations on one session (`docs/web-deployment.md`, "Concurrency").
+//! Concurrent evaluations on one session (`docs/dev/web-deployment.md`, "Concurrency").
 //!
 //! The preview state ([`State`]) is one mutex, held for a whole evaluation: its caches (decoded
 //! columns, storage-engine caches, aggregations, memory accounting) are updated as the query
@@ -76,6 +76,7 @@ const SEED_WAIT: Duration = Duration::from_millis(10);
 pub(super) struct Seed {
     revision: u64,
     source_fp: u64,
+    source_marks: Option<u64>,
     generation: u64,
     literal_inputs: Option<u64>,
     model_hash: Option<u64>,
@@ -491,6 +492,7 @@ impl Beside {
         *seed = Some(Arc::new(Seed {
             revision,
             source_fp: st.source_fp.unwrap_or(0),
+            source_marks: st.source_marks,
             generation: st.generation,
             literal_inputs: st.literal_inputs,
             model_hash: st.model_hash,
@@ -567,6 +569,7 @@ impl Beside {
             storage,
             revision: Some(seed.revision),
             source_fp: Some(seed.source_fp),
+            source_marks: seed.source_marks,
             generation: seed.generation,
             store,
             view: seed.view.clone(),

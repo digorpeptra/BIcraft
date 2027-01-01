@@ -693,6 +693,8 @@ fn the_filters_pane_draws_the_same_frames_in_both_shells() {
                     h.state_mut().set_theme(crate::theme::Brightness::Dark);
                 }
                 h.state_mut().cmd.visual = sel.clone();
+                // a window this wide starts without it
+                h.state_mut().prefs.panes.filters_chosen = true;
                 let page = chart.page.clone();
                 h.state_mut()
                     .filters

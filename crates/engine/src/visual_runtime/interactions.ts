@@ -1,4 +1,4 @@
-// BIcraft's visual runtime (docs/community-visuals.md "Runtime"): one object per visual that
+// BIcraft's visual runtime (docs/dev/community-visuals.md "Runtime"): one object per visual that
 // wires its drawn data points to the host. Hover shows the point's tooltip; a click selects its
 // category value (Ctrl or ⌘ adds or removes it) and the host cross-filters the page's other
 // visuals; a click on the background clears; the context menu is the host's; Tab reaches each
@@ -17,7 +17,7 @@ import { TooltipItem, Tooltips } from "./tooltips";
 /** A drawn element of a data point (`row`: its category value's index). */
 export interface Target {
     row: number;
-    el: Element;
+    el: any;
     /** An invisible hit area (a line's vertex): drawn as a ring when selected. */
     hit?: boolean;
     /** Drawn dimmed: another visual's selection highlights none of its rows. */
@@ -26,8 +26,8 @@ export interface Target {
 
 /** What a visual hands over after drawing. */
 export interface Wiring {
-    /** The element that holds the points (an `svg`). */
-    container: Element;
+    /** What holds the points (an `svg`). */
+    container: any;
     targets: Target[];
     /** One selection id per row (empty: no selection). */
     ids: any[];
@@ -111,27 +111,36 @@ export class Interactions {
      */
     private refocus(): void {
         const prev: any = this.focused;
-        if (!prev || prev.isConnected !== false) {
+        if (!prev) {
+            return;
+        }
+        // the element that had it may stand for another row now
+        const at = this.focusRows.indexOf(this.focusedRow);
+        const el: any = at >= 0 ? this.focusable[at] : null;
+        if (prev.isConnected !== false && (el === prev || rowOf(prev) === this.focusedRow)) {
             return;
         }
         try {
             const doc: any = (this.root as any).ownerDocument;
             const active = doc ? doc.activeElement : null;
-            const lost = !active || active === doc.body;
+            const lost = !active || active === doc.body || active === prev;
             const has = doc && typeof doc.hasFocus === "function" ? doc.hasFocus() : false;
-            const at = this.focusRows.indexOf(this.focusedRow);
-            const el: any = at >= 0 ? this.focusable[at] : null;
             if (lost && has && el && typeof el.focus === "function") {
                 el.focus();
                 this.focused = el;
+            } else if (active === prev && typeof prev.blur === "function") {
+                prev.blur();
             }
         } catch (e) {
             // no document to focus in
         }
     }
 
-    /** Takes the points just drawn; the host's current selection is shown on them. */
-    public wire(w: Wiring): void {
+    /**
+     * Takes the points just drawn; the host's current selection is shown on them. With `show`, the
+     * container and the targets are shapes (./sheet), which `show` then puts in the page.
+     */
+    public wire(w: Wiring, show?: () => void): void {
         this.wiring = w;
         this.hot = -1;
         this.focusable = [];
@@ -139,7 +148,7 @@ export class Interactions {
         this.marks = new Map();
         this.shown = [];
         this.edges = w.contrast ? w.targets.map((tg) => [tg.el.getAttribute("stroke"), tg.el.getAttribute("stroke-width")]) : [];
-        const seen: { [row: number]: boolean } = {};
+        const seen = new Set<number>();
         const selectable = w.ids.length > 0;
         w.container.setAttribute("role", selectable ? "listbox" : "list");
         if (selectable) {
@@ -147,18 +156,12 @@ export class Interactions {
         }
         for (const tg of w.targets) {
             tg.el.setAttribute("data-row", String(tg.row));
-            const own = this.marks.get(tg.row);
-            if (own) {
-                own.push(tg.el);
-            } else {
-                this.marks.set(tg.row, [tg.el]);
-            }
             const fo = tg.el.getAttribute("fill-opacity");
             if (fo !== null) {
                 tg.el.setAttribute("data-fo", fo);
             }
-            if (!seen[tg.row]) {
-                seen[tg.row] = true;
+            if (!seen.has(tg.row)) {
+                seen.add(tg.row);
                 tg.el.setAttribute("tabindex", "0");
                 tg.el.setAttribute("focusable", "true");
                 tg.el.setAttribute("role", selectable ? "option" : "listitem");
@@ -166,6 +169,30 @@ export class Interactions {
                 tg.el.setAttribute("class", ((tg.el.getAttribute("class") || "") + " bicraft-point").trim());
                 this.focusable.push(tg.el);
                 this.focusRows.push(tg.row);
+            }
+        }
+        if (show) {
+            // the marks are made as nothing selected shows them, so that only those chosen are written on again
+            w.targets.forEach((tg, i) => {
+                if (!tg.fade) {
+                    this.shown[i] = "plain";
+                    if (selectable && tg.el.getAttribute("tabindex") !== null) {
+                        tg.el.setAttribute("aria-selected", "false");
+                    }
+                }
+            });
+            // from here on, the elements the shapes became
+            show();
+            w.container = w.container.el;
+            w.targets.forEach((tg) => (tg.el = tg.el.el));
+            this.focusable = this.focusable.map((x: any) => x.el);
+        }
+        for (const tg of w.targets) {
+            const own = this.marks.get(tg.row);
+            if (own) {
+                own.push(tg.el);
+            } else {
+                this.marks.set(tg.row, [tg.el]);
             }
         }
         this.selection.setIds(w.ids);

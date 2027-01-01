@@ -1083,8 +1083,8 @@ impl Backup {
         }
     }
 
-    /// Reads the documents of the new backup back, as [`Backup::over`] does with the whole.
-    pub fn check(&self, original: ReadOriginal<'_>) -> Result<(), Error> {
+    /// Reads the documents of the new backup back, as [`Backup::over`] does with the whole: its files.
+    pub fn check(&self, original: ReadOriginal<'_>) -> Result<Vec<FileEntry>, Error> {
         let get = |offset: u64, size: u64| {
             let from = usize::try_from(offset).map_err(|_| too_large())?;
             let size = usize::try_from(size).map_err(|_| too_large())?;
@@ -1094,7 +1094,8 @@ impl Backup {
         let directory = get(header.directory_offset, header.directory_size)?;
         let (at, size) = streamed_log_range(&header, &directory).map_err(unparsed)?;
         let index = streamed_index(header, &directory, &get(at, size)?).map_err(unparsed)?;
-        self.check.files(&index.files)
+        self.check.files(&index.files)?;
+        Ok(index.files)
     }
 
     /// The new backup, made from `original`, the bytes the writer was made from: in place when

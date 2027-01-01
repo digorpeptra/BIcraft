@@ -12,7 +12,7 @@ readme = "../../README.md"
 keywords = ["power-bi", "pbix", "pbip", "dax", "mcp"]
 categories = ["command-line-utilities", "parser-implementations", "development-tools"]
 # Every test binary links all the crate uses again, so the files of `tests/` are modules of `it`
-# (docs/ci.md, "Fewer test binaries"). A file no binary holds fails `every_test_file_is_in_a_binary`.
+# (docs/dev/ci.md, "Fewer test binaries"). A file no binary holds fails `every_test_file_is_in_a_binary`.
 autotests = false
 
 [[test]]
@@ -35,7 +35,7 @@ bicraft-locale = { workspace = true, features = ["clock"] }
 bicraft-mcp.workspace = true
 # `suggest`, the "did you mean" of a mistyped subcommand or option.
 bicraft-visuals.workspace = true
-# `bicraft-cli lsp`: the language server for a project's DAX, M and TMDL files (docs/lsp.md)
+# `bicraft-cli lsp`: the language server for a project's DAX, M and TMDL files (docs/dev/lsp.md)
 bicraft-lsp.workspace = true
 bicraft-auth.workspace = true
 bicraft-mem.workspace = true
@@ -61,7 +61,7 @@ ctrlc = { version = "3.5", features = ["termination"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The allocator (src/main.rs; MIT, `licenses/mimalloc`): it gives back to the system what queries free,
-# which glibc's keeps for each thread and musl's makes every thread wait for (docs/beyond-ram.md).
+# which glibc's keeps for each thread and musl's makes every thread wait for (docs/dev/beyond-ram.md).
 mimalloc = "3.7"
 
 [dev-dependencies]
