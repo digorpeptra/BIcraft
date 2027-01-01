@@ -294,6 +294,123 @@ fn drag_and_drop_edits_the_selected_visual() {
     assert_eq!(fields(&h, &slicer), pairs(&[("Values", "Sales[Category]")]));
 }
 
+/// A field dropped on a full well, or on a visual whose only well is full, takes the place of the one there, and one
+/// undo brings it back (G1345).
+#[test]
+fn a_field_dropped_on_a_full_well_takes_the_place_of_the_one_there() {
+    let mut h = open(false);
+    let card = visual_named(&h, "card");
+    select(&mut h, &card);
+    expand_sales(&mut h);
+    let sum = pairs(&[("Values", "Sum(Sales[Amount])")]);
+    for onto_the_page in [false, true] {
+        let to = match onto_the_page {
+            true => on_canvas(&h, &card),
+            false => center(&h, "Total in Fields"),
+        };
+        let from = center(&h, "Amount");
+        drag(&mut h, from, to);
+        assert_eq!(fields(&h, &card), sum, "{:?}", h.state().status);
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        steps(&mut h, 4);
+        assert_eq!(fields(&h, &card), pairs(&[("Values", "[Total]")]));
+    }
+}
+
+/// Escape closes the menu of a well and keeps the visual selected; pressed again, it lets go of it (G1345).
+#[test]
+fn escape_closes_the_menu_of_a_well_and_no_more() {
+    let mut h = open(false);
+    let chart = visual_named(&h, "clusteredColumnChart");
+    select(&mut h, &chart);
+    let at = center(&h, "Total in Y-axis");
+    super::backstage_tests::right_click(&mut h, at);
+    steps(&mut h, 2);
+    assert!(h.query_by_label("Remove field").is_some());
+    h.key_press(Key::Escape);
+    steps(&mut h, 3);
+    assert!(h.query_by_label("Remove field").is_none());
+    assert_eq!(h.state().cmd.visual.as_ref(), Some(&chart));
+    h.key_press(Key::Escape);
+    steps(&mut h, 2);
+    assert_eq!(h.state().cmd.visual, None);
+}
+
+/// An axis with a moment for each row offers the day and the month; one click shows the days, one undo brings the
+/// moments back. Dates without a time offer nothing (G1345).
+#[test]
+fn an_axis_of_moments_offers_the_day_and_the_month() {
+    let session = |step: i64| {
+        move || {
+            let mut s = Session::new();
+            let m = format!(
+                "let n = List.Numbers(0, 400), rows = List.Transform(n, each {{#datetime(2024, 1, 1, 0, 0, 0) + \
+                 #duration(0, 0, _ * {step}, 0), 1}}) in #table(type table [At = datetime, Fare = number], rows)"
+            );
+            for (id, p) in [
+                ("model.new", json!({"name": "Trips"})),
+                (
+                    "table.add",
+                    json!({"name": "Trips", "partition": {"source_type": "m", "expression": m}}),
+                ),
+                (
+                    "column.add",
+                    json!({"table": "Trips", "name": "At", "data_type": "dateTime"}),
+                ),
+                (
+                    "column.add",
+                    json!({"table": "Trips", "name": "Fare", "data_type": "double"}),
+                ),
+                ("report.new", json!({})),
+            ] {
+                s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+            }
+            let page = s.report.as_ref().unwrap().pages[0].name.clone();
+            let fields = json!([{"role": "Category", "field": "Trips[At]"}, {"role": "Y", "field": "Sum(Trips[Fare])"}]);
+            let p = json!({"page": page, "visual_type": "lineChart", "x": 0, "y": 0, "width": 400,
+                           "height": 300, "fields": fields});
+            s.execute("visual.add", &p).unwrap();
+            s
+        }
+    };
+    let shown = |step: i64| {
+        let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, session(step))).with_sync_render();
+        app.open_path(Path::new("trips.pbip"));
+        let mut h = harness(app, (1400.0, 860.0));
+        steps(&mut h, 8);
+        let chart = visual_named(&h, "lineChart");
+        select(&mut h, &chart);
+        steps(&mut h, 4);
+        (h, chart)
+    };
+    let (mut h, chart) = shown(7);
+    h.get_by_label("400 different moments: show by");
+    h.get_by_label("Month");
+    h.get_by_label("Day").click();
+    steps(&mut h, 5);
+    assert_eq!(
+        fields(&h, &chart)[0].1,
+        "Trips[At (day)]",
+        "{:?}",
+        h.state().error
+    );
+    assert!(h.query_by_label_contains("different moments").is_none());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    steps(&mut h, 5);
+    assert_eq!(fields(&h, &chart)[0].1, "Trips[At]");
+    h.get_by_label("Keep them").click();
+    steps(&mut h, 3);
+    assert!(h.query_by_label_contains("different moments").is_none());
+    // the field's menu has it all the same
+    let at = center(&h, "At in X-axis");
+    super::backstage_tests::right_click(&mut h, at);
+    steps(&mut h, 2);
+    assert!(h.query_by_label_contains("Show dates by").is_some());
+
+    let (h, _) = shown(24 * 60);
+    assert!(h.query_by_label_contains("different moments").is_none());
+}
+
 #[test]
 fn the_box_of_a_field_adds_it_to_the_default_role_and_removes_it() {
     let mut h = open(false);
@@ -1488,4 +1605,41 @@ fn the_data_pane_search_of_a_large_model_works_per_keystroke() {
     h.key_press(Key::ArrowDown);
     steps(&mut h, 3);
     assert!(h.get_by_label("Needle margin").is_focused(), "Down arrow");
+}
+
+/// A search that keeps 5,000 fields draws those in view only, wherever the list is; the arrow keys go past the
+/// last one in view, which comes into view, and the first match takes the focus from the bottom of the list.
+#[test]
+fn a_search_of_a_large_model_draws_the_rows_in_view() {
+    let mut app = App::new("en-US", fixed(Caps::DESKTOP, None));
+    app.loaded = Some(loaded(large_model()));
+    app.panes.search = "col".into();
+    let mut h = harness(app, (1400.0, 900.0));
+    steps(&mut h, 4);
+    let per_frame = |h: &mut egui_kittest::Harness<'_, App>| {
+        let before = crate::panes::rows_drawn();
+        steps(h, 1);
+        crate::panes::rows_drawn() - before
+    };
+    let top = per_frame(&mut h);
+    assert!((10..200).contains(&top), "{top} rows drawn");
+    assert!(h.query_by_label("Col 000 00").is_some() && h.query_by_label("Col 150 00").is_none());
+    h.get_by_label("Col 000 00").focus();
+    steps(&mut h, 2);
+    for _ in 0..60 {
+        h.key_press(egui::Key::ArrowDown);
+        steps(&mut h, 1);
+    }
+    steps(&mut h, 4);
+    assert!(
+        h.query_by_label("Col 000 00").is_none(),
+        "the list followed the keyboard"
+    );
+    assert!(h.query_by_label("Col 002 00").is_some());
+    assert!(per_frame(&mut h) < 200);
+    h.get_by_label("Search the fields").click();
+    steps(&mut h, 2);
+    h.key_press(egui::Key::Enter);
+    steps(&mut h, 6);
+    assert!(h.get_by_label("Col 000 00").is_focused());
 }

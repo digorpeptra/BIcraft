@@ -7,6 +7,8 @@
 //!
 //! Role: render visual
 
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 
 use crate::chart_pack::{est, fit, text};
@@ -638,8 +640,8 @@ fn solve<T: Drawing>(
 }
 
 /// Draws legend `key` in box `b`: one item a row in a `column`, else side by side on as many rows as the
-/// box holds, `align` along its side. A single row that overflows scrolls (its view); more count what
-/// is left out.
+/// box holds, `align` along its side. What overflows scrolls (its view): a single row by its items, more by
+/// their lines, and a column under its title.
 #[allow(clippy::too_many_arguments)]
 fn push_key(
     out: &mut Vec<Prim>,
@@ -677,13 +679,12 @@ fn push_key(
     let long = |n: &String| reach + est(n, size);
     let title = fit(&key.title, size, if column { wide } else { wide.min(140.0) });
     // the items of each row, the title in the first
-    let mut lines: Vec<(f64, Vec<(f64, usize)>)> = Vec::new();
-    if column {
-        if !title.is_empty() {
-            lines.push((est(&title, size), Vec::new()));
+    let wrapped = |wide: f64| -> Vec<(f64, Vec<(f64, usize)>)> {
+        let mut lines = Vec::new();
+        if column {
+            lines.extend(names.iter().enumerate().map(|(i, n)| (long(n), vec![(0.0, i)])));
+            return lines;
         }
-        lines.extend(names.iter().enumerate().map(|(i, n)| (long(n), vec![(0.0, i)])));
-    } else {
         let mut x = if title.is_empty() {
             0.0
         } else {
@@ -700,24 +701,36 @@ fn push_key(
             x += long(n) + 14.0;
         }
         lines.push(line);
-    }
+        lines
+    };
+    let mut lines = wrapped(wide);
+    // a column's title has a line of its own, which stays in place
+    let mut pinned = usize::from(column && !title.is_empty());
     let extra = (size - k.name).max(0.0);
     if !column && rows == 1 && lines.len() > 1 {
         // one row: the reader scrolls it
         let cy = b[1] + b[3] / 2.0;
         let from = out.len();
-        let at = Place {
-            x0: crate::chart_pack::title_before(out, k, &key.title, x0, cy, right, t),
-            right,
-            top: cy - 9.0 - extra / 2.0,
-            height: 20.0 + extra,
-            bar: cy + 7.0 + extra / 2.0,
-            gap: 14.0,
-            size,
-            key: reach,
-        };
         let names = fitted(140.0);
-        let row = crate::legends::row(&names, &|s| fit(s, size, 140.0), at, first, &k.text);
+        let rowed = |out: &mut Vec<Prim>, title: &str| {
+            let at = Place {
+                x0: crate::chart_pack::title_before(out, k, title, x0, cy, right, t),
+                right,
+                top: cy - 9.0 - extra / 2.0,
+                height: 20.0 + extra,
+                bar: cy + 7.0 + extra / 2.0,
+                gap: 14.0,
+                size,
+                key: reach,
+            };
+            crate::legends::row(&names, &|s| fit(s, size, 140.0), at, first, &k.text)
+        };
+        let mut row = rowed(out, &key.title);
+        if row.squeezed && !k.earlier && !key.title.is_empty() {
+            // the title left too little room for the entries: the entries alone
+            out.truncate(from);
+            row = rowed(out, "");
+        }
         for (i, x, name) in row.entries {
             if let Some((_, c, ink)) = key.items.get(i) {
                 key.key.push(out, k, x, cy, c, *ink);
@@ -730,43 +743,62 @@ fn push_key(
         crate::legends::settle(out, from, row.end, right, k);
         return row.view;
     }
+    let mut titled = !title.is_empty();
     let mut left = 0;
-    if lines.len() > rows {
-        // the last row says how many are left out
-        let shown = if column { rows - 1 } else { rows };
-        left = lines.iter().skip(shown).map(|l| l.1.len()).sum();
-        lines.truncate(shown);
+    let mut whole = None;
+    if lines.len() + pinned > rows {
+        // the last row says how many are out of view, where every row leaves it its place
         if column {
-            lines.push((est(&format!("+{left}"), size), Vec::new()));
-        } else if let Some(last) = lines.last_mut() {
-            while last.0 + 14.0 + est(&format!("+{left}"), size) > wide
-                && let Some((x, _)) = last.1.pop()
-            {
-                left += 1;
-                last.0 = (x - 14.0).max(0.0);
+            if rows < 2 + pinned {
+                (pinned, titled) = (0, false);
             }
+        } else {
+            lines = wrapped(wide - 14.0 - est(&format!("+{}", names.len()), size));
         }
+        let shown = rows.saturating_sub(if column { 1 + pinned } else { 0 });
+        let count = lines.len();
+        let first = if shown == 0 {
+            0
+        } else {
+            first.min(count.saturating_sub(shown))
+        };
+        titled &= column || first == 0;
+        lines = lines.into_iter().skip(first).take(shown).collect();
+        let seen: HashSet<usize> = lines.iter().flat_map(|l| l.1.iter().map(|x| x.1)).collect();
+        left = names.len().saturating_sub(seen.len());
+        whole = (shown > 0).then_some((first, shown, count, seen));
     }
-    let count = lines.len();
+    let count = pinned + lines.len() + usize::from(left > 0 && column);
     let used = count as f64 * step - 6.0;
     let mut cy = if column {
         b[1] + (b[3] - high) / 2.0 + (high - used) * align
     } else {
         b[1] + (b[3] - used) / 2.0
     } + tall / 2.0;
+    let written = |s: String, x: f64, y: f64| dressed(text(x, y, s, size, &key.ink, "start"), t);
+    let named = |x: f64, y: f64| dressed(text_w(x, y, title.clone(), size, &k.label, "start", 0.0, 600), t);
+    if pinned > 0 {
+        out.push(named(x0, cy));
+        cy += step;
+    }
+    let top = cy - tall / 2.0;
+    let more = if left > 0 {
+        format!("+{left}")
+    } else {
+        String::new()
+    };
+    let (last, mut mark) = (lines.len().saturating_sub(1), [0.0; 4]);
     for (n, (end, items)) in lines.iter().enumerate() {
-        let mark = left > 0 && n + 1 == count;
-        let more = if mark { format!("+{left}") } else { String::new() };
-        let gap = if *end > 0.0 && !column { 14.0 } else { 0.0 };
-        let total = if mark && !column {
+        let marked = left > 0 && !column && n == last;
+        let gap = if *end > 0.0 { 14.0 } else { 0.0 };
+        let total = if marked {
             end + gap + est(&more, size)
         } else {
             *end
         };
         let x = if column { x0 } else { x0 + (wide - total) * align };
-        if n == 0 && !title.is_empty() {
-            let p = text_w(x, cy, title.clone(), size, &k.label, "start", 0.0, 600);
-            out.push(dressed(p, t));
+        if n == 0 && titled && !column {
+            out.push(named(x, cy));
         }
         for (dx, i) in items {
             if let Some(((_, c, ink), name)) = key.items.get(*i).zip(names.get(*i)) {
@@ -776,18 +808,29 @@ fn push_key(
                 };
                 shape.push(out, k, x + dx, cy, c, *ink);
                 if !name.is_empty() {
-                    out.push(dressed(
-                        text(x + dx + reach, cy, name.clone(), size, &key.ink, "start"),
-                        t,
-                    ));
+                    out.push(written(name.clone(), x + dx + reach, cy));
                 }
             }
         }
-        if mark {
-            let at = if column { x0 } else { x + end + gap };
-            out.push(dressed(text(at, cy, more, size, &key.ink, "start"), t));
+        if marked {
+            mark = [x + end + gap, cy - tall / 2.0 - 3.0, est(&more, size), step];
         }
         cy += step;
     }
-    None
+    if left > 0 && column {
+        mark = [x0, cy - tall / 2.0 - 3.0, est(&more, size), step];
+    }
+    if left > 0 {
+        out.push(written(more, mark[0], mark[1] + tall / 2.0 + 3.0));
+    }
+    let (first, shown, count, seen) = whole?;
+    let foot = top + shown as f64 * step - 6.0;
+    let rest = key.items.iter().enumerate().filter(|(i, _)| !seen.contains(i));
+    crate::legends::lines(
+        (first, shown, count),
+        step,
+        [b, crate::legends::strip(b[0] + b[2] - 2.0, top, foot), mark],
+        &k.text,
+        rest.map(|(_, (n, _, _))| n.as_str()),
+    )
 }

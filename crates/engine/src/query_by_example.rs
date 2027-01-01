@@ -12,6 +12,7 @@
 use bicraft_data::DateKind;
 use bicraft_data::m::by_example::{self, Cell, close};
 use bicraft_data::m::transform::ColumnType;
+use bicraft_model::NameCase;
 use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};
 
@@ -392,7 +393,7 @@ pub(crate) fn query_column_from_examples(s: &Session, p: &Value) -> Result<Value
     }
     let new_name = new_name.map_or_else(
         || {
-            let taken = |n: &str| cols.iter().any(|c| c.name.eq_ignore_ascii_case(n));
+            let taken = |n: &str| cols.iter().any(|c| c.name.same_name(n));
             (0..=cols.len())
                 .map(|i| {
                     if i == 0 {

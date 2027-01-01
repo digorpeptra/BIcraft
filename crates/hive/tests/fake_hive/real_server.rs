@@ -335,42 +335,76 @@ fn a_million_rows_are_read() {
     }
 }
 
-/// How many statements the server at `status` (its status page) runs.
-fn running(status: &str) -> usize {
+/// The page `path` of the web server at `status`.
+fn page(status: &str, path: &str) -> String {
     let agent: ureq::Agent = ureq::Agent::config_builder().proxy(None).build().into();
-    let get = |path: &str| {
-        let mut a = agent
-            .get(format!("{status}/api/v1/applications{path}"))
-            .call()
-            .unwrap();
-        a.body_mut().read_to_string().unwrap()
-    };
-    let apps = get("");
-    let id = apps
-        .split("\"id\" : \"")
-        .nth(1)
-        .unwrap()
-        .split('"')
-        .next()
-        .unwrap();
-    get(&format!("/{id}/jobs?status=running"))
-        .matches("\"jobId\"")
-        .count()
+    let mut a = agent.get(format!("{status}{path}")).call().unwrap();
+    a.body_mut().read_to_string().unwrap()
 }
+
+/// How many statements the server runs: of Spark and Impala their status page says it, Hive a statement.
+fn running(srv: &Real) -> usize {
+    let status = || {
+        let name = if srv.http {
+            "TEST_HTTP_STATUS"
+        } else {
+            "TEST_STATUS"
+        };
+        std::env::var(srv.flavor.env_var(name)).unwrap()
+    };
+    match srv.flavor {
+        Flavor::Spark => {
+            let api = "/api/v1/applications";
+            let apps = page(&status(), api);
+            let id = apps.split("\"id\" : \"").nth(1).unwrap();
+            let id = id.split('"').next().unwrap();
+            let jobs = page(&status(), &format!("{api}/{id}/jobs?status=running"));
+            jobs.matches("\"jobId\"").count()
+        }
+        Flavor::Impala => {
+            let all = page(&status(), "/queries?json");
+            // (those in flight come first, then those that ended)
+            let on = all.split("\"completed_queries\"").next().unwrap();
+            on.matches(MARK).count()
+        }
+        _ => {
+            // (it does not say their text, nor itself)
+            let on = srv.sql("SHOW PROCESSLIST").unwrap();
+            let states = &on.column("State").unwrap().values;
+            states
+                .iter()
+                .filter(|s| **s == CellValue::Text("RUNNING".into()))
+                .count()
+        }
+    }
+}
+
+/// What the slow statement is known by.
+const MARK: &str = "bicraft_slow";
 
 /// A statement past its command timeout, and one whose user gives it up, end on the server too.
 fn stops(srv: &Real) {
-    const SLOW: &str = "SELECT count(*) AS n FROM range(100000000) a CROSS JOIN range(100000000) b WHERE a.id % 7 < b.id % 5";
-    let m = format!("Value.NativeQuery({}, \"{SLOW}\")", srv.source());
-    let status = std::env::var(srv.flavor.env_var(if srv.http {
-        "TEST_HTTP_STATUS"
-    } else {
-        "TEST_STATUS"
-    }))
-    .unwrap();
+    let slow = match srv.flavor {
+        Flavor::Spark => {
+            "SELECT count(*) AS n FROM range(100000000) a CROSS JOIN range(100000000) b WHERE a.id % 7 < b.id % 5"
+        }
+        _ => {
+            srv.run("DROP TABLE IF EXISTS bicraft_slow");
+            srv.run("DROP TABLE IF EXISTS bicraft_ten");
+            srv.run("CREATE TABLE bicraft_ten (v INT) STORED AS PARQUET");
+            srv.run("INSERT INTO bicraft_ten VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)");
+            srv.run(
+                "CREATE TABLE bicraft_slow STORED AS PARQUET AS SELECT a.v + b.v AS v FROM bicraft_ten a CROSS JOIN \
+                 bicraft_ten b CROSS JOIN bicraft_ten c CROSS JOIN bicraft_ten d",
+            );
+            "SELECT count(*) AS n FROM bicraft_slow a CROSS JOIN bicraft_slow b CROSS JOIN bicraft_slow c \
+             WHERE a.v * b.v < c.v"
+        }
+    };
+    let m = format!("Value.NativeQuery({}, \"{slow}\")", srv.source());
     let ended = |how: &str| {
         let started = Instant::now();
-        while running(&status) > 0 {
+        while running(srv) > 0 {
             assert!(
                 started.elapsed() < Duration::from_secs(8),
                 "{how}: the server still runs it"
@@ -390,17 +424,21 @@ fn stops(srv: &Real) {
 
     let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let raise = Arc::clone(&flag);
-    let page = status.clone();
-    let user = std::thread::spawn(move || {
-        while running(&page) == 0 {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        raise.store(true, std::sync::atomic::Ordering::Relaxed);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while running(srv) == 0 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            raise.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let _stop = bicraft_env::deadline::stop_with(vec![flag]);
+        srv.load(&m).unwrap_err();
     });
-    let _stop = bicraft_env::deadline::stop_with(vec![flag]);
-    srv.load(&m).unwrap_err();
     ended("given up");
-    user.join().unwrap();
+    if srv.flavor != Flavor::Spark {
+        srv.run("DROP TABLE bicraft_slow");
+        srv.run("DROP TABLE bicraft_ten");
+    }
 }
 
 /// G1307: a statement past its time is stopped, a wrong password, a certificate nobody signed, a table that
@@ -408,9 +446,7 @@ fn stops(srv: &Real) {
 #[test]
 fn stops_and_refusals_are_told() {
     for srv in servers() {
-        if srv.flavor == Flavor::Spark {
-            stops(&srv);
-        }
+        stops(&srv);
         let e = srv
             .load(&srv.m("bicraft_not_there", "Table", "T"))
             .unwrap_err()
@@ -440,5 +476,89 @@ fn stops_and_refusals_are_told() {
             println!("an unknown certificate: {e}");
             assert!(e.to_lowercase().contains("certificate"), "{e}");
         }
+    }
+}
+
+/// G1307: texts filtered, grouped and joined at the source are those of the rows: of unlike cases, with spaces at their end,
+/// of a `CHAR`, which a server fills with spaces, and, on Spark, under a collation that finds unlike texts equal.
+#[test]
+fn texts_are_compared_as_those_of_the_rows() {
+    for srv in servers() {
+        let what = format!("{:?}{}", srv.flavor, if srv.http { " over HTTP" } else { "" });
+        let spark = srv.flavor == Flavor::Spark;
+        let (loose, using) = if spark {
+            (" COLLATE UNICODE_CI", "USING PARQUET")
+        } else {
+            ("", "STORED AS PARQUET")
+        };
+        srv.run("DROP TABLE IF EXISTS bicraft_texts");
+        srv.run(&format!(
+            "CREATE TABLE bicraft_texts (id INT, s STRING, v VARCHAR(6), c CHAR(6), d CHAR(3), k STRING{loose}) {using}"
+        ));
+        let texts = ["a", "A", "a ", "\u{e9}", "e", "", "it''s", "x%", "\u{1F600}"];
+        let rows = texts.iter().enumerate().map(|(i, t)| {
+            let (short, t) = (t.chars().take(1).collect::<String>(), t.replace("''", "\\'"));
+            format!("({i}, '{t}', CAST('{t}' AS VARCHAR(6)), CAST('{t}' AS CHAR(6)), CAST('{short}' AS CHAR(3)), '{t}')")
+        });
+        let rows: Vec<String> = rows
+            .chain(["(99, NULL, NULL, NULL, NULL, NULL)".to_string()])
+            .collect();
+        srv.run(&format!("INSERT INTO bicraft_texts VALUES {}", rows.join(", ")));
+        let (mut wrong, mut folded) = (Vec::new(), Vec::new());
+        for column in ["s", "v", "c", "d", "k"] {
+            for step in [
+                "Table.SelectRows(T, each [$] = \"a\")",
+                "Table.SelectRows(T, each [$] = \"a     \")",
+                "Table.SelectRows(T, each [$] <> \"a\")",
+                "Table.SelectRows(T, each List.Contains({\"a\", \"\u{e9}\", \"it's\", \"a  \"}, [$]))",
+                "Table.SelectRows(T, each [$] = \"\")",
+                "Table.Group(T, {\"$\"}, {{\"n\", each Table.RowCount(_)}})",
+                "Table.Group(T, {\"id\"}, {{\"n\", each List.Sum(Table.TransformRows(_, each \
+                 if List.Contains({\"a\", \"x%\"}, [$]) then [id] else null))}})",
+                "Table.Group(Table.ExpandTableColumn(Table.NestedJoin(T, {\"$\"}, Table.SelectRows(T, each [s] <> null), \
+                 {\"s\"}, \"j\", JoinKind.LeftOuter), \"j\", {\"id\"}, {\"other\"}), {\"id\"}, {{\"n\", each List.Sum([other])}})",
+            ] {
+                let step = step.replace('$', column);
+                let of = |buffer: &str| {
+                    let t = srv.m("bicraft_texts", "Table", "T");
+                    let m = format!("let T = {buffer}({t}) in {step}");
+                    let sent = bicraft_data::m::folding::probe(&m, &srv.options()).map(|p| p.native);
+                    let shown = match srv.load(&m) {
+                        Ok(t) => {
+                            let row = |r: usize| {
+                                t.columns()
+                                    .iter()
+                                    .map(|c| format!("{:?}", c.values[r]))
+                                    .collect::<Vec<_>>()
+                            };
+                            let mut rows: Vec<String> =
+                                (0..t.row_count()).map(|r| row(r).join(" ")).collect();
+                            rows.sort();
+                            rows.join("\n")
+                        }
+                        Err(e) => e.to_string(),
+                    };
+                    (shown, sent.unwrap())
+                };
+                let ((source, sent), (rows, _)) = (of(""), of("Table.Buffer"));
+                folded.extend(sent.is_some().then_some(column));
+                if source != rows {
+                    wrong.push(format!("{what}, {step}\n sent {sent:?}\n{source}\n rows\n{rows}"));
+                }
+            }
+        }
+        srv.run("DROP TABLE bicraft_texts");
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        let of = |c: &str| folded.iter().filter(|f| **f == c).count();
+        println!(
+            "{what}: {} of 8 steps sent of a string, {} of a char",
+            of("s"),
+            of("c")
+        );
+        assert!(of("s") == 8 && of("v") == 8, "{what}: {folded:?}");
+        assert!(
+            !spark || of("k") == 0,
+            "a collated text compared at the source: {folded:?}"
+        );
     }
 }

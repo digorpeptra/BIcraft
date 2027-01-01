@@ -2,8 +2,8 @@
 // crates/render/src/bvis_histogram.rs.
 "use strict";
 
-import { Prim, domain, dressed, est, fmtAuto, localNum, shownOr, unitText } from "./spec";
-import { Data, Out, axisDomain, axisOf, fade, PAD, col, density, gutterExtra, langIn, linesOf, namesOf, num, optColor, optFlag, optInt, optNum, outlined, path, plotBack, rowExtra, rows, scale, textAt, titleBelow, titleBeside, titleOf, titleWithin, xAxis, yGrid, yLabels } from "./common";
+import { FormatUnit, Prim, domain, dressed, est, fmtAuto, localNum, shownOr, unitText } from "./spec";
+import { unitOfRoles, Data, Out, axisDomain, axisOf, fade, PAD, col, density, gutterExtra, langIn, linesOf, namesOf, num, optColor, optFlag, optInt, optNum, outlined, path, plotBack, rowExtra, rows, scale, textAt, titleBelow, titleBeside, titleOf, titleWithin, xAxis, yGrid, yLabels } from "./common";
 import { cut, nothing, sums } from "./runtime/cuts";
 import { Taken, every } from "./runtime/room";
 import { inked } from "./runtime/contrast";
@@ -182,7 +182,7 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     // the axis titles: the values' name below, what the bars measure at the left
     const xt = titleWithin(titleOf(o, "xTitle", "x", k, namesOf(d, ["values"]), ax.title), h);
     const yt = titleWithin(titleOf(o, "yTitle", "y", k, heightName(d, dens, cumulative, lang), false), h);
-    const left = PAD + yt.h + 36 + gutterExtra(k, ty, yd, lang);
+    const left = PAD + yt.h + 36 + gutterExtra(k, ty, yd, new FormatUnit("", lang));
     const right = w - PAD;
     const top = PAD + 6;
     const bottom = h - PAD - 18 - rowExtra(k, tx) - xt.h;
@@ -253,8 +253,8 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         }
         prims.push(path(pts, curveC, width));
     }
-    yLabels(prims, k, yd, left - 4, top, bottom, ty, lang);
-    xAxis(prims, k, ln.axis, xd, left, right, bottom, w, tx, lang);
+    yLabels(prims, k, yd, left - 4, top, bottom, ty, new FormatUnit("", lang));
+    xAxis(prims, k, ln.axis, xd, left, right, bottom, w, tx, unitOfRoles(d, ["values"], lang));
     titleBelow(prims, k, xt, left, right, h - PAD);
     titleBeside(prims, k, yt, top, bottom);
     return prims;

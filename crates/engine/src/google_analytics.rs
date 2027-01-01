@@ -10,7 +10,7 @@
 //! scope; without one it reads `BICRAFT_GOOGLE_ANALYTICS_TOKEN`. The token is read when a request
 //! is sent. See docs/formats/google-analytics.md.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bicraft_webdata::GoogleAnalyticsConnector;
 use bicraft_webdata::auth::Secret;
@@ -19,6 +19,7 @@ use bicraft_webdata::google_sheets::TokenProvider;
 use serde_json::{Value, json};
 
 use crate::Session;
+use crate::credentials_kept::KeptOne;
 use crate::params::{allow, opt_bool, opt_str};
 
 /// The environment variable holding a token when the session has none.
@@ -31,43 +32,7 @@ pub const DATA_ROOT_ENV: &str = "BICRAFT_GOOGLE_ANALYTICS_DATA_ROOT";
 const MAX_PICKED: usize = 64;
 
 /// The session's Google Analytics token, shared by its connectors.
-#[derive(Clone, Default)]
-pub struct GoogleAnalyticsCredentials(Arc<Mutex<Option<Secret>>>);
-
-impl std::fmt::Debug for GoogleAnalyticsCredentials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "GoogleAnalyticsCredentials({})",
-            if self.has() { "a token" } else { "none" }
-        )
-    }
-}
-
-impl GoogleAnalyticsCredentials {
-    fn slot(&self) -> std::sync::MutexGuard<'_, Option<Secret>> {
-        match self.0.lock() {
-            Ok(m) => m,
-            Err(p) => p.into_inner(),
-        }
-    }
-
-    pub fn set(&self, t: Secret) {
-        *self.slot() = Some(t);
-    }
-
-    pub fn clear(&self) -> bool {
-        self.slot().take().is_some()
-    }
-
-    pub fn has(&self) -> bool {
-        self.slot().is_some()
-    }
-
-    fn get(&self) -> Option<Secret> {
-        self.slot().clone()
-    }
-}
+pub type GoogleAnalyticsCredentials = KeptOne<Secret>;
 
 /// The session's token, else the environment's.
 fn token(store: &GoogleAnalyticsCredentials) -> Result<Secret, String> {

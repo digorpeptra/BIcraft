@@ -259,7 +259,7 @@ fn units_of(t: &str) -> u64 {
 pub fn text_places(texts: &TextPool, collation: &Collation) -> Vec<u32> {
     let run = sorted_texts(texts, collation);
     let mut places = Vec::with_capacity(run.len().saturating_add(1));
-    places.extend(run.into_iter().map(|(_, place)| place));
+    places.extend(run.into_iter().map(|(.., place)| place));
     places
 }
 
@@ -847,6 +847,31 @@ mod tests {
             entries.push((900, CellValue::Int(1)));
             assert_eq!(text_order(&entries, &c), None);
         }
+    }
+
+    /// Texts alike in the part that is held of their keys are told apart by the part that follows, not by their whole
+    /// keys made again for each comparison.
+    #[test]
+    fn texts_alike_for_long_are_not_keyed_at_each_comparison() {
+        // (two starts: the texts of each wait together, beyond what the first window says)
+        let of = |i: u32| {
+            format!(
+                "{}{}{:03}",
+                ["a", "b"][i as usize % 2],
+                "c".repeat(60),
+                i * 7919 % 1000
+            )
+        };
+        let entries: Vec<(u32, CellValue)> = (0..400).map(|i| (3 + i, text(&of(i)))).collect();
+        let c = Collation::for_culture("en-US");
+        let before = super::super::sorting::WHOLE.get();
+        let order = text_order(&entries, &c).unwrap();
+        let made = super::super::sorting::WHOLE.get() - before;
+        assert!(made < entries.len(), "{made} keys made");
+        assert_eq!(
+            order,
+            sorted_order(&entries, &c, &AttributeHierarchyOptions::default())
+        );
     }
 
     fn by_number(entries: &[(u32, CellValue)]) -> Option<Vec<usize>> {

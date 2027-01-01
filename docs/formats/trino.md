@@ -119,7 +119,7 @@ the token never appears in a message); a page's `error` (`errorName`, `message`)
 | `double` | double | number, `"NaN"`, `"Infinity"`, `"-Infinity"` | yes |
 | `real` | single | as `double` | no (single precision) |
 | `date` | date | `"yyyy-mm-dd"` (years 0000–9999) | yes |
-| `time(p)` | time | `"hh:mm:ss[.f…]"` (up to 12 digits, milliseconds kept) | no |
+| `time(p)` | time | `"hh:mm:ss[.f…]"` (up to 12 digits, seven kept) | no |
 | `timestamp(p)` | date-time | `"yyyy-mm-dd hh:mm:ss[.f…]"` | no |
 | `timestamp(p) with time zone` | date-time-zone | `"… UTC"` or `"… ±hh:mm"`, asked at the value's own offset (below) | no |
 | `varbinary` | binary | base64 string | no |

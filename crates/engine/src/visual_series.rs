@@ -444,7 +444,7 @@ pub(crate) fn apply_ops_in(
 /// The visual's projections: `(field, queryRef)`, in role then projection order.
 pub(crate) fn projections(v: &Visual) -> Vec<(FieldRef, String)> {
     let mut out = Vec::new();
-    let query = bicraft_report::query::effective(v);
+    let query = bicraft_report::query::current(v);
     let Some(state) = query
         .as_ref()
         .and_then(|q| q.get("queryState"))
@@ -475,7 +475,7 @@ pub(crate) fn projections(v: &Visual) -> Vec<(FieldRef, String)> {
 
 /// The `queryRef`s bound to a combo chart's line values (role `Y2`).
 fn line_values(v: &Visual) -> Vec<String> {
-    let query = bicraft_report::query::effective(v);
+    let query = bicraft_report::query::current(v);
     let y2 = query
         .as_ref()
         .and_then(|q| q.get("queryState"))
@@ -590,7 +590,7 @@ pub(crate) fn sole_series(v: &Visual) -> Option<String> {
     if !SINGLE_SERIES_CHARTS.contains(&vt) {
         return None;
     }
-    let query = bicraft_report::query::effective(v)?;
+    let query = bicraft_report::query::current(v)?;
     let state = query.get("queryState")?.as_object()?;
     let projections = |role: &str| {
         state
@@ -1219,6 +1219,7 @@ pub(crate) fn parse(
         return Ok(ops);
     }
     let ctx = Ctx::new(visual, model);
+    let mut by_name = ByName::of(visual);
     let sole = sole_series(visual);
     let (no_colors, no_items) = (Map::new(), Vec::new());
     if let Some(colors) = props.get("colors") {
@@ -1233,6 +1234,10 @@ pub(crate) fn parse(
         for (k, c) in map {
             let what = format!("colors[{k}]");
             let target = parse_target(&json!(k), &ctx, &what)?;
+            if let Some(n) = by_name.as_mut() {
+                n.set(&target, c, &what)?;
+                continue;
+            }
             let selectors = color_selectors(&target, sole.as_deref())?;
             ops.push(color_op(c, &selectors, &target, &target.label(), &what)?);
         }
@@ -1252,14 +1257,124 @@ pub(crate) fn parse(
         }
         let mut seen: Vec<SeriesTarget> = Vec::new();
         for (i, item) in items.iter().enumerate() {
-            let t = series_item(item, i, &ctx, sole.as_deref(), &mut ops)?;
+            // a color by name goes to the visual's own setting, the rest of the item to its target
+            let mut item = std::borrow::Cow::Borrowed(item);
+            if let Some(n) = by_name.as_mut()
+                && let Some(c) = item.get("color").cloned()
+            {
+                let what = format!("series[{i}]");
+                let t = item
+                    .get("target")
+                    .ok_or_else(|| format!("{what}.target is missing"))?;
+                let target = parse_target(t, &ctx, &format!("{what}.target"))?;
+                n.set(&target, &c, &format!("{what}.color"))?;
+                if let Some(o) = item.to_mut().as_object_mut() {
+                    o.shift_remove("color");
+                }
+            }
+            let t = series_item(&item, i, &ctx, sole.as_deref(), &mut ops)?;
             if seen.iter().any(|s| same_target(s, &t)) {
                 return Err(format!("series[{i}] targets {} again", t.label()));
             }
             seen.push(t);
         }
     }
+    ops.extend(by_name.and_then(ByName::op));
     Ok(ops)
+}
+
+/// The colors by name of one of BIcraft's visuals (`idFills.named`, `bicraft_render::named`), which read no
+/// `dataPoint`: the names as they stand and what the edits make of them.
+struct ByName {
+    before: String,
+    pairs: Vec<(String, String)>,
+}
+
+impl ByName {
+    /// Those of `v`; none for a visual whose colors do not tell values apart.
+    fn of(v: &Visual) -> Option<Self> {
+        let kind = crate::identity::kind_of(v.visual_type.as_deref()?)?;
+        if !bicraft_render::identity::NAMED.contains(&kind) {
+            return None;
+        }
+        let before = crate::chart_pack::prop_value(v, "idFills", "named")
+            .and_then(crate::visual_props::decode_literal)
+            .and_then(|l| match l {
+                Lit::Text(t) => Some(t),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let pairs = bicraft_render::named::pairs(&before);
+        Some(Self { before, pairs })
+    }
+
+    /// Gives `target` the color `c`, or takes its own away (`null`).
+    fn set(&mut self, target: &SeriesTarget, c: &Value, what: &str) -> Result<(), String> {
+        let name = match target {
+            SeriesTarget::Field {
+                field: FieldRef::Measure { measure, .. },
+                ..
+            } => measure.clone(),
+            SeriesTarget::Value { lit, .. } => match lit {
+                Lit::Text(t) => t.clone(),
+                Lit::Whole(n) => n.to_string(),
+                Lit::Num(n, _) => n.to_string(),
+                _ => {
+                    return Err(format!(
+                        "{what}: a BIcraft visual takes its colors by the text it draws: give idFills.named \
+                         that text, `text = #RRGGBB`"
+                    ));
+                }
+            },
+            SeriesTarget::Field { .. } => {
+                return Err(format!(
+                    "{what}: a BIcraft visual takes a color for a measure or for a value (`Product[Name]=Bikes`)"
+                ));
+            }
+        };
+        let key = bicraft_render::value_icons::key_of(&name);
+        let is = |n: &str| bicraft_render::value_icons::key_of(n) == key;
+        match c {
+            Value::Null => {
+                self.pairs.retain(|(n, _)| !is(n));
+                Ok(())
+            }
+            Value::String(s) if s.len() == 7 && is_color(s) => {
+                let color = s.to_ascii_uppercase();
+                match self.pairs.iter_mut().find(|(n, _)| is(n)) {
+                    Some((_, c)) => *c = color,
+                    None => self.pairs.push((name, color)),
+                }
+                Ok(())
+            }
+            _ => Err(format!("{what} must be a color like #118DFF (#RRGGBB), or null")),
+        }
+    }
+
+    /// The edit that writes them; none when nothing changed.
+    fn op(self) -> Option<EntryOp> {
+        if self.pairs == bicraft_render::named::pairs(&self.before) {
+            return None;
+        }
+        let (object, prop) = ("idFills".to_string(), "named".to_string());
+        if self.pairs.is_empty() {
+            return Some(EntryOp::Remove {
+                object,
+                selectors: vec![Value::Null],
+                prop: Some(prop),
+                label: "idFills.named removed".into(),
+            });
+        }
+        let text = bicraft_render::named::text_of(&self.pairs);
+        Some(EntryOp::Set {
+            object,
+            selectors: vec![Value::Null],
+            prop,
+            label: format!("idFills.named = {text}"),
+            value: literal(crate::visual_props::quote(&text)),
+            check: Check::Value,
+        })
+    }
 }
 
 /// The same target by its very text: two spellings of one value may both be there, as in a file that
@@ -1463,5 +1578,6 @@ pub(crate) fn visual_series(s: &mut crate::Session, p: &Value) -> Result<Value, 
     if props.is_empty() {
         return Err("nothing to do: pass a target with color, labels, line, objects or clear; or series: [...]; or colors: {...}".into());
     }
-    crate::visual_props::edit_visual(s, p, |_, _| Ok(Value::Object(props)))
+    let out = crate::visual_props::edit_visual(s, p, |_, _| Ok(Value::Object(props)))?;
+    Ok(crate::visual_versions::with_warning(s, p, out))
 }

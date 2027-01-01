@@ -16,22 +16,14 @@
 //! there are. So from [`DEEP`] levels down, a value is also kept by what its filter context holds
 //! ([`Met`]), and [`Told`] says what else the measure reads.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use bicraft_dax::ast::Expr;
 
 use super::once::inside;
 use super::storage::RelKey;
-use super::{ColId, Engine, FCtx, Fail, MeasureDef, V, window};
-
-/// How many measures deep values are kept by what their filter context holds. Above it, everyday
-/// measures pay nothing for it, and paths are few.
-const DEEP: usize = 4;
-/// Most values kept so: past that they are forgotten, and evaluated again.
-const MAX_MET: usize = 1 << 15;
-/// Bytes of the longest text kept so.
-const MAX_MET_TEXT: usize = 256;
+use super::{ColId, Engine, FCtx, Fail, MeasureDef, window};
 
 /// What the expression of a measure, those of the measures it reads and those of the calculation
 /// items read besides the filter context.
@@ -77,107 +69,7 @@ pub(super) struct Met {
     groups: Vec<ColId>,
 }
 
-/// What a measure's value depends on besides its filter context.
-#[derive(Debug, Clone, PartialEq)]
-struct Around {
-    /// The filters `ALLSELECTED` restores: where they are, how many, the relationships' too.
-    outer: (usize, usize, usize, usize, usize),
-    /// How many measures are selected (`SELECTEDMEASURE`), and the last one.
-    selected: (usize, usize),
-    rolled: usize,
-    hidden_blank: bool,
-    visual: bool,
-}
-
-/// The values of the measures read in one filter context.
-pub(super) struct Shared {
-    fc: *const FCtx,
-    around: Around,
-    /// By definition (held, so that its address stays its own) and whether a measure of the model
-    /// reads it: `INFO` functions fail inside one.
-    values: HashMap<(usize, bool), (Rc<MeasureDef>, V)>,
-}
-
 impl Engine<'_, '_> {
-    fn around(&self) -> Around {
-        Around {
-            outer: (
-                self.outer.filters.as_ptr().addr(),
-                self.outer.filters.len(),
-                self.outer.rels.as_ptr().addr(),
-                self.outer.rels.len(),
-                self.outer.untold.len(),
-            ),
-            selected: (
-                self.selected.len(),
-                self.selected.last().map_or(0, |d| Rc::as_ptr(d).addr()),
-            ),
-            rolled: self.rolled.len(),
-            hidden_blank: self.show_hidden_blank,
-            visual: self.outer.visual,
-        }
-    }
-
-    /// The value of `def`, read `depth` measures deep, in `fc`, computed by `body` unless the
-    /// measures being evaluated already read it there.
-    pub(super) fn measure_once(
-        &mut self,
-        def: &Rc<MeasureDef>,
-        fc: &FCtx,
-        depth: usize,
-        body: impl FnOnce(&mut Self) -> Result<V, Fail>,
-    ) -> Result<V, Fail> {
-        let around = self.around();
-        let here = std::ptr::from_ref(fc);
-        let at = self.shared.iter().rposition(|s| std::ptr::eq(s.fc, here));
-        let key = (Rc::as_ptr(def).addr(), self.in_model_measure > 0);
-        let same = |s: &&mut Shared| s.around == around;
-        if let Some((_, v)) = at
-            .and_then(|at| self.shared.get_mut(at))
-            .filter(same)
-            .and_then(|s| s.values.get(&key))
-        {
-            return Ok(v.clone());
-        }
-        let met = match depth >= DEEP {
-            true => self.met_key(def, fc)?,
-            false => None,
-        };
-        let known = met.as_ref().and_then(|m| self.met.get(m));
-        if let Some((_, v)) = known {
-            return Ok(v.clone());
-        }
-        let drawn = self.drawn;
-        let v = match at {
-            Some(_) => body(self)?,
-            None => {
-                self.shared.push(Shared {
-                    fc: here,
-                    around: around.clone(),
-                    values: HashMap::new(),
-                });
-                let v = body(self);
-                self.shared.pop();
-                v?
-            }
-        };
-        if self.drawn != drawn {
-            return Ok(v);
-        }
-        if let Some(s) = at.and_then(|at| self.shared.get_mut(at)).filter(same) {
-            s.values.insert(key, (Rc::clone(def), v.clone()));
-        }
-        if let Some(m) = met
-            && !matches!(&v, V::Text(t) if t.len() > MAX_MET_TEXT)
-        {
-            if self.met.len() >= MAX_MET {
-                self.met.clear();
-            }
-            self.met.insert(m, (Rc::clone(def), v.clone()));
-        }
-        Ok(v)
-    }
-
     /// What the value of `def` in `fc` is kept by; `None`: it is not, or not worth it (a measure that
     /// reads no other is as quick to evaluate: its scans are kept).
     fn met_key(&mut self, def: &Rc<MeasureDef>, fc: &FCtx) -> Result<Option<Met>, Fail> {
@@ -460,7 +352,6 @@ mod tests {
 
     #[test]
     fn a_measure_many_read_is_evaluated_once() {
-        let _evaluator = crate::preview::by_evaluator();
         const DEPTH: usize = 20;
         let mut s = chain(DEPTH);
         // the same recurrence, by hand
@@ -480,7 +371,6 @@ mod tests {
 
     #[test]
     fn a_measure_many_read_in_the_same_filters_is_evaluated_once() {
-        let _evaluator = crate::preview::by_evaluator();
         // every reference makes a filter context of its own, with one of three filters
         let add = |s: &mut Session, name: &str, e: &str| {
             s.execute(
@@ -568,7 +458,7 @@ mod tests {
             "D0".into(),
             "CALCULATE([M0], Calc[Name] IN {\"a\", \"b\"})".into(),
         );
-        for i in 1..=super::DEEP + 1 {
+        for i in 1..=8 {
             add(format!("D{i}"), format!("[D{}]", i - 1));
         }
         // the largest value over the groups, for a row that is one of them or that a filter names: the same filters, of which
@@ -581,7 +471,7 @@ mod tests {
         };
         let shallow = ask(0);
         assert_eq!(shallow, json!({"[all]": 3, "[one]": 1}));
-        assert_eq!(ask(super::DEEP + 1), shallow);
+        assert_eq!(ask(8), shallow);
     }
 
     /// A measure deep in others that goes back to what is selected, asked for the same rows under the same filters where that is
@@ -617,7 +507,7 @@ mod tests {
     }
 
     /// Measures that each read the one before twice, under an item: a value is made once, whatever else than the filters it
-    /// reads, by the plan and by the evaluator.
+    /// reads.
     #[test]
     fn measures_that_read_twice_under_an_item_are_evaluated_once() {
         let evaluated = |item: &str, read: &str, depth: usize| {
@@ -657,12 +547,13 @@ mod tests {
                     s.execute("dax.evaluate", &json!({"query": q})).unwrap()["results"][0]["rows"].clone();
                 (v, RUN.with(std::cell::Cell::get))
             };
-            let ((planned, by_plan), left) = super::super::batch::by_plan(&mut ask);
-            let _evaluator = crate::preview::by_evaluator();
-            let (value, by_evaluator) = ask();
-            assert_eq!(left, None);
-            assert_eq!(planned, value, "{item}, {read}, {depth}");
-            [by_plan, by_evaluator]
+            let (planned, made) = ask();
+            // (the judge evaluates each one every time it is read)
+            if depth <= 8 {
+                let (value, _) = crate::preview::asked_of(false, ask);
+                assert_eq!(planned, value, "{item}, {read}, {depth}");
+            }
+            made
         };
         for (item, read) in [
             ("SELECTEDMEASURE() + 1", "[D]"),
@@ -676,12 +567,10 @@ mod tests {
             ("SELECTEDMEASURE() + IF(ISINSCOPE(T[k]), 1, 2)", "[D]"),
         ] {
             let (short, long) = (evaluated(item, read, 8), evaluated(item, read, 14));
-            for (way, (short, long)) in ["plan", "evaluator"].iter().zip(short.iter().zip(&long)) {
-                assert!(
-                    *short > 0 && *long < 4 * short,
-                    "{item}, {read}, {way}: {short} for 8 levels, {long} for 14"
-                );
-            }
+            assert!(
+                short > 0 && long < 4 * short,
+                "{item}, {read}: {short} for 8 levels, {long} for 14"
+            );
         }
     }
 }

@@ -1,11 +1,11 @@
-//! `SUMMARIZECOLUMNS` in the plan by blocks (`docs/dev/batch-evaluation.md`, "Subtotals"): the cells of each level of
+//! `SUMMARIZECOLUMNS` in the plan by blocks (`docs/dev/engine.md`, "Subtotals"): the cells of each level of
 //! subtotals are a frame, whose filter context lacks the columns the level rolls up and tells which columns are in scope;
 //! the levels' rows come one after the other, the detail first. A level's sums are added up from the finer level's scan by the store where the aggregation allows it.
 //!
 //! Role: evaluate dax-expression cell
 
 use super::super::cols::some_value;
-use super::super::plan::{Cells, Level};
+use super::super::plan::{Calc, Cells, Keeps, Kept, Level, Shape};
 use super::*;
 use bicraft_env::seams::Seam;
 
@@ -613,6 +613,20 @@ impl Run<'_, '_, '_> {
         inner.scope = Rc::new(active);
         self.asked_together(&c.values.iter().collect::<Vec<_>>(), &ctx.base, &cols)?;
         let cells = Frame::new(n, Some((home, None)), Rc::new(inner));
+        self.level_told((c, l), &cells, (&cols, &codes), cell)
+    }
+
+    /// The rows of the level `l` of `c`, whose cells are `cells`, each of the row of a frame that `cell` tells: the codes `codes` in the
+    /// columns `cols`. `None`: a value is an error.
+    fn level_told(
+        &mut self,
+        (c, l): (&Cells, &Level),
+        cells: &Rc<Frame>,
+        (cols, codes): (&[ColId], &[Codes]),
+        cell: Codes,
+    ) -> Out<Option<(Rel, Codes)>> {
+        let n = cells.n;
+        let rolled = |i: usize| l.rolled.contains(&i);
         let width = (c.groups.len())
             .saturating_add(c.flags.len())
             .saturating_add(c.values.len());
@@ -629,7 +643,7 @@ impl Run<'_, '_, '_> {
         }
         let mut values = Vec::with_capacity(c.values.len());
         for x in &c.values {
-            let v = self.scalar(x, &cells)?;
+            let v = self.scalar(x, cells)?;
             // (which row's error is told is the evaluator's to say, a row after the other)
             if v.fails() {
                 return Ok(None);
@@ -648,6 +662,179 @@ impl Run<'_, '_, '_> {
             model: None,
         };
         Ok(Some((self.rel_at(&all, &kept)?, self.moved(&cell, &kept)?)))
+    }
+
+    /// The cells of `c` in each row of `f`, from the rows of the facts that each of these sees: whatever filters tell the rows of `f`
+    /// apart, lists of values and rows among them, and where the filters of `c` differ by row. `None`: a value is there without a
+    /// row of the facts, a column that rows of the facts do not lead to one value of, or an error.
+    pub(super) fn cells_by_rows(&mut self, c: &Cells, f: &Rc<Frame>) -> Out<Option<Tables>> {
+        let hidden = self.eng.tabs.iter().any(|t| t.hidden_blank);
+        if f.n < 2 || c.values.is_empty() || c.ignored.contains(&true) || self.eng.shadow || hidden {
+            return Ok(None);
+        }
+        let (mut parts, mut cells) = (Vec::with_capacity(c.levels.len()), Vec::new());
+        for l in &c.levels {
+            let all: Vec<&Same> = c.filters.iter().chain(&l.filters).collect();
+            let Some(g) = self.under_filters_of(&all, f)? else {
+                return Ok(None);
+            };
+            let Some((rel, cell)) = self.level_by_rows(c, l, &g)? else {
+                return Ok(None);
+            };
+            cells.extend_from_slice(&cell);
+            parts.push(rel);
+        }
+        let rel = match parts.len() {
+            1 => parts.pop().unwrap_or_else(Rel::none),
+            _ => self.one_after_another(&parts)?,
+        };
+        #[cfg(test)]
+        IN_CELLS.with(|n| n.set(n.get().saturating_add(1)));
+        Ok(Some(Tables {
+            rel,
+            cell: Some(Arc::new(cells)),
+            count: f.n,
+            of: None,
+            err: None,
+            order: Order::Same,
+        }))
+    }
+
+    /// The rows of `f` under the filters `all` of a grouping, each a table for each row. `None`: one takes filters away, or is an error.
+    fn under_filters_of(&mut self, all: &[&Same], f: &Rc<Frame>) -> Out<Option<Rc<Frame>>> {
+        if all.is_empty() {
+            return Ok(Some(Rc::clone(f)));
+        }
+        let (mut calc, mut tables) = (Calc::default(), Vec::with_capacity(all.len()));
+        for x in all {
+            let Some(of) = x.table.as_ref().filter(|_| x.frees.is_none()) else {
+                return Ok(None);
+            };
+            let shape = Shape {
+                cols: of.1.clone(),
+                model: None,
+            };
+            let keeps = super::single::whole_of(self.eng, &shape)?;
+            if matches!(keeps, Keeps::Nothing) {
+                return Ok(None);
+            }
+            let t = self.as_an_argument(f, |run, f| run.table(&of.0, f))?;
+            if t.err.is_some() {
+                return Ok(None);
+            }
+            tables.push(t);
+            calc.places.kept.push(calc.kept.len());
+            // (its table is given)
+            calc.kept.push(Kept {
+                table: T::Slot(Slot::MAX),
+                keeps,
+                keep: x.keep,
+                dates: false,
+            });
+        }
+        let given = self.given.len();
+        self.give(&calc, f, tables);
+        let made = self.calculated(&calc, f);
+        self.given.truncate(given);
+        let (made, err) = made?;
+        Ok(err.is_none().then_some(made))
+    }
+
+    /// The rows of a level of `c` in each row of `f`, and whose each is, as [`Run::cells_by_rows`] says.
+    fn level_by_rows(&mut self, c: &Cells, l: &Level, f: &Rc<Frame>) -> Out<Option<(Rel, Codes)>> {
+        let active: Vec<ColId> = (c.groups.iter().enumerate())
+            .filter(|(i, _)| !l.rolled.contains(i))
+            .map(|(_, c)| *c)
+            .collect();
+        let items = c.written.iter().map(CellItem::Expr);
+        let Some(facts) = self.eng.rows_behind(items, &self.env, &f.ctx.base, &active) else {
+            return Ok(None);
+        };
+        for g in &active {
+            let home = self.eng.col_table(*g)?;
+            if self.eng.loses_blank(home)? || self.blank_between(&facts, g, &f.ctx)? {
+                return Ok(None);
+            }
+            for t in &facts {
+                if self.led(&f.ctx.base, *t, *g)?.is_none() {
+                    return Ok(None);
+                }
+            }
+        }
+        let (mut cell, mut codes) = (Vec::new(), vec![Vec::new(); active.len()]);
+        if active.is_empty() {
+            cell = (0..f.n).map(row_number).collect();
+        } else {
+            // the combinations that the rows of each table have, each once for a row of `f`
+            for t in &facts {
+                let (n, rows, of) = self.seen(f, *t, self.most)?;
+                let mut own = Vec::with_capacity(active.len());
+                for g in &active {
+                    own.push(self.led_once(&f.ctx.base, *t, *g, &rows)?);
+                }
+                let mut parts: Vec<(Codes, usize)> = own.iter().map(|k| (Arc::clone(k), 0)).collect();
+                parts.extend(of.iter().map(|of| (Arc::clone(of), f.n)));
+                self.step(n.saturating_mul(parts.len()), n.saturating_mul(8))?;
+                let first = self.combined(n, &parts)?.first;
+                // (rows that every row of `f` sees alike)
+                let times = if of.is_some() { 1 } else { f.n };
+                let total = first.len().saturating_mul(times);
+                if total > self.most {
+                    return refuse(TOO_MANY);
+                }
+                self.step(
+                    total,
+                    total
+                        .saturating_mul(active.len().saturating_add(1))
+                        .saturating_mul(8),
+                )?;
+                for i in 0..times {
+                    match &of {
+                        Some(of) => cell.extend(gathered(of, &first)),
+                        None => cell.extend(std::iter::repeat_n(row_number(i), first.len())),
+                    }
+                    for (all, k) in codes.iter_mut().zip(&own) {
+                        all.extend(gathered(k, &first));
+                    }
+                }
+            }
+            // (in the order of the cells, then of the columns; those of several tables, once)
+            let mut order: Vec<u32> = (0..cell.len()).map(row_number).collect();
+            let key = |r: &u32| {
+                let at = |k: &Vec<u32>| k.get(*r as usize).copied().unwrap_or(0);
+                std::iter::once(at(&cell))
+                    .chain(codes.iter().map(at))
+                    .collect::<Vec<u32>>()
+            };
+            order.sort_by_cached_key(key);
+            order.dedup_by_key(|r| key(r));
+            let sorted = codes.iter().map(|k| gathered(k, &order)).collect();
+            cell = gathered(&cell, &order);
+            codes = sorted;
+        }
+        let (n, cell) = (cell.len(), Arc::new(cell));
+        let codes: Vec<Codes> = codes.into_iter().map(Arc::new).collect();
+        let home = Frame::new(
+            n,
+            Some((Rc::clone(f), Some(Arc::clone(&cell)))),
+            Rc::clone(&f.ctx),
+        );
+        let mut inner = f.ctx.child();
+        for (g, k) in active.iter().zip(&codes) {
+            let new = By {
+                col: *g,
+                at: Rc::clone(&home),
+                codes: Arc::clone(k),
+                none: None,
+                cols: None,
+                from: None,
+                parts: None,
+            };
+            self.meet(new, &home, &mut inner.by, &mut inner.among)?;
+        }
+        inner.scope = Rc::new(active.clone());
+        let cells = Frame::new(n, Some((home, None)), Rc::new(inner));
+        self.level_told((c, l), &cells, (&active, &codes), cell)
     }
 
     /// The filter on the values `codes` of `col`; `cols`: the rows that have them, a filter on these columns.
@@ -823,7 +1010,18 @@ impl Run<'_, '_, '_> {
         let told = match untold.is_empty() && every {
             true => {
                 let sieve = self.sieve.take().filter(|s| s.is_of(c));
-                self.every_group(&c.values, &active, &listed, (behind.as_deref(), sieve))?
+                // (the first cells alone are asked for, by a value first)
+                let led = first.filter(|first| first.kept.is_none() && l.rolled.is_empty());
+                let led = led.and_then(|first| {
+                    let (key, desc) = first.keys.first().copied()?;
+                    Some(super::plain::Led {
+                        by: key.checked_sub(c.groups.len())?,
+                        desc,
+                        take: first.take,
+                    })
+                });
+                let led = led.filter(|_| c.flags.is_empty() && !c.ignored.contains(&true));
+                self.every_group(&c.values, &active, &listed, (behind.as_deref(), sieve, led))?
             }
             false => None,
         };

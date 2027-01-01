@@ -3,7 +3,7 @@
 //! "Negative values not drawn: 3"). The line is drawn alike by the visual in Power BI
 //! (`crates/engine/src/visual_runtime/cuts.ts`, the TypeScript twin); the same words in English are
 //! the visual's note in `report.render`'s answer. A visual with nothing to draw says why in its
-//! middle ("No values to draw."). Every limit is in docs/dev/drawing-limits.md.
+//! middle ("No values to draw."). Every limit is in docs/dev/render.md, "Limits of BIcraft's own visuals".
 //! Role: format visual warning
 
 use serde_json::{Value, json};
@@ -23,9 +23,11 @@ pub const ROW: f64 = 14.0;
 const LEAST: f64 = 72.0;
 /// From the visual's edges to the line.
 const PAD: f64 = 8.0;
-/// The smallest visual that draws its data whatever they are (docs/dev/drawing-limits.md "In a small
-/// place"): one under it that draws none of them says that it has no room.
+/// The smallest visual that draws its data whatever they are (docs/dev/render.md "In a small place"): one under it
+/// that draws none of them says that it has no room.
 const SMALLEST: [f64; 2] = [120.0, 80.0];
+/// The smallest text the words are written in.
+const LEAST_TEXT: f64 = 7.0;
 /// From a line of the words in the middle to the next, in text sizes.
 const LINE: f64 = 1.3;
 
@@ -70,7 +72,7 @@ fn lines(s: &str, size: f64, room: f64) -> Option<Vec<String>> {
     let words: Vec<String> = if spaced {
         s.split(' ').map(str::to_string).collect()
     } else {
-        s.chars().map(String::from).collect()
+        crate::breaks::parts(s).into_iter().map(String::from).collect()
     };
     let wide = |s: &str| width_units(s) as f64 * size * 0.55 > room;
     let mut out = Vec::new();
@@ -81,8 +83,7 @@ fn lines(s: &str, size: f64, room: f64) -> Option<Vec<String>> {
         }
         let gap = if spaced && !line.is_empty() { " " } else { "" };
         let next = format!("{line}{gap}{w}");
-        // (a full stop does not begin a line)
-        if wide(&next) && w != "。" {
+        if wide(&next) {
             out.push(std::mem::replace(&mut line, w));
         } else {
             line = next;
@@ -303,7 +304,9 @@ impl Cuts {
             };
             (vec![s], k.tick)
         });
-        if l.iter().all(String::is_empty) || h < size + 2.0 {
+        // (under a title of two lines there may be ten pixels: the words are as small as can be read)
+        let (size, least) = k.since((size.min(h - 2.0), LEAST_TEXT), (size, size));
+        if l.iter().all(String::is_empty) || size < least || h + 0.001 < size + 2.0 {
             return;
         }
         k.push_card(prims, w, h);

@@ -207,12 +207,27 @@ fn asked(s: &Session, p: &Value) -> Result<Macro, String> {
     }
 }
 
+/// Longest value of a step given to be changed, in bytes of JSON.
+const MAX_SHOWN: usize = 4_000;
+
 /// A step as the list of steps shows it.
 fn step_json(step: &Step, index: usize, ask: &[Ask]) -> Value {
     let label = find_command(&step.command).map_or(step.command.as_str(), |c| c.place.label);
     let details: Vec<Value> = details(&step.params, ask)
         .into_iter()
         .map(|(name, value)| json!({"name": name, "value": value}))
+        .collect();
+    // each value as it is written, to be changed (a picture or a pasted visual is not read by people)
+    let values: Vec<Value> = step
+        .params
+        .iter()
+        .map(|(k, v)| {
+            let mut one = json!({"name": k});
+            if v.to_string().len() <= MAX_SHOWN {
+                one["value"] = v.clone();
+            }
+            one
+        })
         .collect();
     let choices: Vec<Value> = choices(step)
         .into_iter()
@@ -223,6 +238,7 @@ fn step_json(step: &Step, index: usize, ask: &[Ask]) -> Value {
         .collect();
     json!({
         "step": index, "command": step.command, "label": label, "sentence": step.say(ask), "details": details,
+        "values": values,
         "target": step.target.as_ref().map(Target::json), "targets": choices,
     })
 }
@@ -484,6 +500,7 @@ pub(crate) fn edit(s: &mut Session, p: &Value) -> Result<Value, String> {
             "macro",
             "step",
             "target",
+            "set",
             "move_to",
             "remove",
             "question",
@@ -508,7 +525,7 @@ pub(crate) fn edit(s: &mut Session, p: &Value) -> Result<Value, String> {
     let was = m.name.clone();
     if let Some(i) = place(p, "step", m.steps.len())? {
         edit_step(&mut m, i, p)?;
-    } else if ["target", "move_to", "remove"]
+    } else if ["target", "set", "move_to", "remove"]
         .iter()
         .any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
     {
@@ -556,9 +573,42 @@ fn edit_step(m: &mut Macro, i: usize, p: &Value) -> Result<(), String> {
         let step = m.steps.get_mut(i).ok_or("no such step")?;
         retarget(step, to)?;
     }
+    if let Some(set) = p.get("set").filter(|v| !v.is_null()) {
+        let set = set
+            .as_object()
+            .ok_or("`set` is {parameter: its new value, or null to leave it out}")?;
+        let step = m.steps.get_mut(i).ok_or("no such step")?;
+        set_values(step, set)?;
+    }
     if let Some(to) = place(p, "move_to", m.steps.len())? {
         let step = m.steps.remove(i);
         m.steps.insert(to, step);
+    }
+    Ok(())
+}
+
+/// Gives parameters of a step other values. What the step is run on is changed by `target`; the macro is
+/// checked whole afterwards.
+fn set_values(step: &mut Step, set: &Map<String, Value>) -> Result<(), String> {
+    let cmd = allowed(&step.command)?;
+    let on = step.target.as_ref().map_or_else(Vec::new, |t| given_by(cmd, t));
+    for (k, v) in set {
+        if on.contains(&k.as_str()) {
+            return Err(format!("`{k}` is what the step is run on: `target` changes it"));
+        }
+        if !cmd.form.iter().any(|p| p.name == k) && !step.params.contains_key(k) {
+            let of: Vec<&str> = cmd.form.iter().map(|p| p.name).collect();
+            return Err(format!(
+                "`{}` takes no `{k}` (it takes: {})",
+                step.command,
+                of.join(", ")
+            ));
+        }
+        if v.is_null() {
+            step.params.shift_remove(k);
+        } else {
+            step.params.insert(k.clone(), v.clone());
+        }
     }
     Ok(())
 }

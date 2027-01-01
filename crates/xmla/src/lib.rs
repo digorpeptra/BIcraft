@@ -880,6 +880,10 @@ impl Source for XmlaSource {
         Ok(out)
     }
 
+    fn fields(&self, path: &[String]) -> &'static [&'static str] {
+        if self.split(path).is_some() { &["Id"] } else { &[] }
+    }
+
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
         if self.query.is_none() {
             let (db, view) = self.view(path)?;
@@ -968,6 +972,10 @@ impl Source for AtScaleSource {
 
     fn list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
         self.0.list(path).map_err(relabel)
+    }
+
+    fn fields(&self, path: &[String]) -> &'static [&'static str] {
+        self.0.fields(path)
     }
 
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {

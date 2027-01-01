@@ -52,6 +52,7 @@ const ANSWERED: &[(&str, &str)] = &[
     ("source.load", crate::large_results::TOO_LARGE),
     ("query.preview", crate::file_access::REFUSED[0]),
     ("query.preview", crate::file_access::REFUSED[1]),
+    ("query.preview", crate::large_results::TOO_LARGE),
 ];
 
 /// A phrase cut at its parameters: the text before the first, then each with the text after it.

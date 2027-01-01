@@ -15,8 +15,9 @@ import { TextShown } from "./runtime/textsettings";
 import { MAX_SERIES, layoutLineArea } from "./linearea";
 import { MAX_ROWS } from "./runtime/cuts";
 import { formatValue } from "./runtime/format";
-import { objectValue } from "./runtime/data";
+import { modelLanguage, objectValue } from "./runtime/data";
 import { Slice, card, color, dropdown, group, number, textInput, toggle } from "./runtime/formatting";
+import { Reading } from "./runtime/near";
 import { ownElement } from "./runtime/sheet";
 import { word } from "./runtime/strings";
 import { TooltipItem } from "./runtime/tooltips";
@@ -81,6 +82,7 @@ export class Visual extends PackVisual implements IVisual {
         this.tips = tooltipColumns(dv);
         this.rows = rowsOf(this.cols);
         const options: any = Object.assign(lineOptions(dv), {
+            modelLanguage: modelLanguage(dv),
             lineColor: objectValue(dv, "lines", "color", ""),
             lineWidth: numberOrNull(dv, "lines", "width"),
             markers: objectValue(dv, "lines", "markers", false),
@@ -212,6 +214,18 @@ export class Visual extends PackVisual implements IVisual {
         const ids = rows.map((r) => idOf(this.host, [axis, series], r)).filter((id) => id !== undefined);
         const id = ids.length === 0 ? undefined : ids.length === 1 ? ids[0] : ids;
         return { id, tip };
+    }
+
+    protected reading(hit: Hit): Reading {
+        const pt = this.point(hit);
+        const lines = pt ? pt.tip.slice() : [];
+        const head = this.cols[0] && lines.length > 0 ? (lines.shift() as TooltipItem).value : "";
+        if (this.cols[1] && lines.length > 1) {
+            // the series' name stands for the measure's
+            const name = (lines.shift() as TooltipItem).value;
+            lines[0] = Object.assign({}, lines[0], { displayName: name });
+        }
+        return { row: hit.series * MAX_ROWS + hit.point, id: pt ? pt.id : undefined, head, lines };
     }
 
     /** A mark of an event with a link opens it: a click, or Enter on it (the host asks first). */

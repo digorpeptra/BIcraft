@@ -140,7 +140,7 @@ What happens past each is in [what a session may reach](server-mode.md#limits-on
 | `BICRAFT_SPILL_DIR` | the temporary folder | where data goes when memory is short: a real disk |
 | `BICRAFT_MEMORY_BUDGET` | half of the limit | what a session keeps ready between questions |
 | `BICRAFT_QUERY_BUDGET` | from the limit | what one question may take |
-| `BICRAFT_SCAN_THREADS` | the processors | how many a question uses |
+| `BICRAFT_SCAN_THREADS` | the processors | how many BIcraft keeps at work: a question, the loading of files, a save |
 | `BICRAFT_AGG_THREADS` | a quarter of them | how many prepare sums beside |
 | `BICRAFT_AGGREGATIONS` | on | `0`: no sums prepared for the reports |
 

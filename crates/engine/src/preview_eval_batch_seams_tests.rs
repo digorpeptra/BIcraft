@@ -18,10 +18,11 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use bicraft_env::seams::{self, Draw as Cuts};
+use bicraft_vertipaq::CellValue;
 
 use super::super::same_tests::{
-    Answer, Data, Draw, EXACT, apart, inject_waiting, query, session, shown, var, view_as_reader,
-    whole_of_them, wider_of_rows,
+    Answer, Data, Draw, EXACT, Few, apart, inject_waiting, query, run, session, shown, steps, var,
+    view_as_reader, whole_of_them, wider_of_rows,
 };
 use super::super::storage_fuzz::Rng;
 use super::super::storage_tests::evaluate;
@@ -34,7 +35,7 @@ use super::loose_tests::LOOSE;
 use super::members_tests::members_of_periods;
 use super::refused_tests::REFUSED;
 use super::standing_tests::{pages, place, ranked};
-use super::tests::{EVERY, Family, by_blocks, within_the_plan};
+use super::tests::{EVERY, Family, by_blocks};
 use crate::preview::store::{Codes, ColData};
 
 /// Questions of a model.
@@ -57,18 +58,9 @@ fn plainly(a: &Answer, q: &str) -> Result<(String, Vec<String>), String> {
     Ok((of["columns"].to_string(), rows))
 }
 
-/// Who answers.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum By {
-    /// The plan by blocks.
-    Blocks,
-    /// The engine as it is.
-    Present,
-}
-
 /// The answer under the cuts of `cuts` on `threads` threads, of a session made under them.
 /// `waiting`: its columns are as an import leaves them, their rows numbered by whoever asks first.
-fn answered(d: &Data, q: &str, by: By, cuts: &Arc<Cuts>, threads: usize, waiting: bool) -> Answer {
+fn answered(d: &Data, q: &str, cuts: &Arc<Cuts>, threads: usize, waiting: bool) -> Answer {
     struct Real;
     impl Drop for Real {
         fn drop(&mut self) {
@@ -83,10 +75,9 @@ fn answered(d: &Data, q: &str, by: By, cuts: &Arc<Cuts>, threads: usize, waiting
         if waiting {
             inject_waiting(&s, d, &mut Rng(q.len() as u64), 1);
         }
-        match by {
-            By::Blocks if var("BICRAFT_FUZZ_ROWS", 0) > 0 => within_seconds(&mut s, q),
-            By::Blocks => by_blocks(&mut s, q).0,
-            By::Present => evaluate(&mut s, q, true),
+        match var("BICRAFT_FUZZ_ROWS", 0) > 0 {
+            true => within_seconds(&mut s, q),
+            false => by_blocks(&mut s, q).0,
         }
     })
 }
@@ -94,10 +85,7 @@ fn answered(d: &Data, q: &str, by: By, cuts: &Arc<Cuts>, threads: usize, waiting
 /// The plan's answer, or that ten seconds were not enough: a question of large tables may join each of its cells with every row.
 fn within_seconds(s: &mut crate::Session, q: &str) -> Answer {
     let p = serde_json::json!({"query": q, "max_rows": 1_000_000, "timeout_ms": 10_000});
-    super::set_by_blocks(true);
-    let a = s.execute("dax.evaluate", &p);
-    super::set_by_blocks(false);
-    a
+    s.execute("dax.evaluate", &p)
 }
 
 /// The cuts that make the answers differ: every other one real, they still do.
@@ -131,10 +119,14 @@ pub(super) fn fewest(cuts: &Cuts, differs: impl Fn(&Arc<Cuts>) -> bool) -> Vec<(
 /// The cuts of `seed`, but those that `BICRAFT_FUZZ_REAL` names.
 fn drawn(seed: u64) -> Cuts {
     let mut cuts = Cuts::of(seed);
-    // (one of two shares every loop, however short: three cuts would have to be small together)
+    // (one of two shares every loop, however short, in the least parts: five cuts would have to be so together)
     if seed.is_multiple_of(2) {
         cuts.fixed.insert("scan::PARALLEL_MIN_ROWS".into(), 2);
         cuts.fixed.insert("scan::ROWS_PER_THREAD".into(), 1);
+        cuts.fixed.insert("scan::MORSEL".into(), 2_048);
+        for own in ["scan::SINK_BUDGET", "scan::SINK_BYTES_PER_ROW"] {
+            cuts.real.insert(own.into());
+        }
     }
     // (and one of three cuts the joins down to a row alone, which few sizes do beside the others)
     if seed.is_multiple_of(3) {
@@ -160,7 +152,6 @@ fn rows(r: &mut Rng) -> u64 {
 
 /// `draws` draws of the cuts for each question of `cases`.
 fn compared(
-    by: By,
     (cases, draws): (u64, u64),
     model: impl Fn(&mut Rng) -> Data,
     draw: impl Fn(&mut Draw, u64) -> String,
@@ -183,7 +174,7 @@ fn compared(
         let mut r = Draw::of(r, &d);
         for i in 0..PER_MODEL {
             let q = draw(&mut r, m * PER_MODEL + i);
-            let plain = answered(&d, &q, by, &whole, 1, false);
+            let plain = answered(&d, &q, &whole, 1, false);
             let want = plainly(&plain, &q);
             for k in 0..draws {
                 let mut cuts = drawn(seed.wrapping_mul(31).wrapping_add(i * 7 + k));
@@ -194,7 +185,7 @@ fn compared(
                 }
                 let cuts = Arc::new(cuts);
                 let waiting = k % 2 == 1;
-                let got = answered(&d, &q, by, &cuts, threads, waiting);
+                let got = answered(&d, &q, &cuts, threads, waiting);
                 let over = |a: &Answer| matches!(a, Err(e) if e.contains(OVER));
                 if large && (over(&plain) || over(&got)) {
                     continue;
@@ -204,11 +195,11 @@ fn compared(
                     continue;
                 }
                 let of = fewest(&cuts, |c| {
-                    plainly(&answered(&d, &q, by, c, threads, waiting), &q) != want
+                    plainly(&answered(&d, &q, c, threads, waiting), &q) != want
                 });
                 let (a, b) = apart(&plain, &got, EXACT);
                 wrong.push(format!(
-                    "seed {seed} query {i}, {rows} rows, {threads} threads, {by:?}, waiting {waiting}, cuts {of:?}\n  {q}\n  plain {a}\n  got   {b}"
+                    "seed {seed} query {i}, {rows} rows, {threads} threads, waiting {waiting}, cuts {of:?}\n  {q}\n  plain {a}\n  got   {b}"
                 ));
                 println!("{}", wrong.last().unwrap());
                 if wrong.len() >= most {
@@ -253,9 +244,7 @@ pub(super) const OTHERS: &[Family] = &[
 #[test]
 fn the_plan_answers_the_same_wherever_its_loops_are_cut() {
     let all: Vec<&Family> = [EVERY, OTHERS, LOOSE, REFUSED].into_iter().flatten().collect();
-    compared(By::Blocks, (240, 2), at_the_edges, |r, i| {
-        all[i as usize % all.len()].1(r)
-    });
+    compared((240, 2), at_the_edges, |r, i| all[i as usize % all.len()].1(r));
 }
 
 /// Values under relationships turned on, off or both ways, by a measure or on the spot, in cells and rows whose filters are rows
@@ -321,13 +310,13 @@ fn turned(r: &mut Draw) -> String {
 #[test]
 fn a_relationship_turned_on_is_kept_wherever_a_join_is_cut() {
     for model in [at_the_edges as fn(&mut Rng) -> Data, whole_of_them] {
-        compared(By::Blocks, (160, 3), model, |r, _| turned(r));
+        compared((160, 3), model, |r, _| turned(r));
     }
 }
 
 /// The families of one of those comparisons, over its own models (`BICRAFT_FUZZ_CUTS`).
 pub(super) fn the_same_under_cuts(model: fn(&mut Rng) -> Data, families: &[Family], draws: u64) {
-    compared(By::Blocks, (240, draws), model, |r, i| {
+    compared((240, draws), model, |r, i| {
         families[i as usize % families.len()].1(r)
     });
 }
@@ -335,17 +324,256 @@ pub(super) fn the_same_under_cuts(model: fn(&mut Rng) -> Data, families: &[Famil
 /// The questions of every other comparison.
 #[test]
 fn any_question_is_answered_the_same_wherever_the_loops_are_cut() {
-    compared(By::Blocks, (240, 2), at_the_edges, |r, _| query(r).text());
+    compared((240, 2), at_the_edges, |r, _| query(r).text());
 }
 
-/// The engine as it is, whose store the plan shares. (It asks a row at a time what no form of its own takes.)
-#[test]
-fn the_engine_answers_the_same_wherever_its_loops_are_cut() {
-    let short = |r: &mut Rng| {
-        let rows = rows(r).min(400);
-        wider_of_rows(r, rows)
+/// The questions `asked` of `d` saved as a file and opened, whole or by ranges, `draws` draws of the cuts for it: what differs from the
+/// plainest way is added to `wrong`.
+fn opened_compared(d: &Data, asked: &[String], (seed, draws): (u64, u64), wrong: &mut Vec<String>) {
+    let dir = crate::tempdir::TempDir::new("seams-opened");
+    let path = dir.join("asked.pbix");
+    let mut whole = Cuts::whole();
+    whole.fixed.insert("scan::wide::BITS".into(), 128);
+    let whole = Arc::new(whole);
+    let mut written = crate::Session::new();
+    for (id, p) in steps(d, true) {
+        run(&mut written, id, p);
+    }
+    run(&mut written, "file.save_as", serde_json::json!({"path": path}));
+    drop(written);
+    // (`first`: the question that finds no column read)
+    let answers = |cuts: &Arc<Cuts>, threads: usize, by_ranges: bool, first: usize| -> Vec<Answer> {
+        bicraft_scan::set_threads(Some(threads));
+        let all = seams::with(Some(Arc::clone(cuts)), || {
+            if by_ranges {
+                crate::preview::set_ranged_min(0);
+            }
+            let mut s = crate::Session::new();
+            run(&mut s, "file.open", serde_json::json!({"path": path}));
+            crate::preview::set_ranged_min(crate::preview::RANGED_FROM);
+            view_as_reader(&mut s, d);
+            let order = (0..asked.len()).map(|i| (first + i) % asked.len());
+            let mut all: Vec<Answer> = order.map(|i| by_blocks(&mut s, &asked[i]).0).collect();
+            all.rotate_right(first);
+            all
+        });
+        bicraft_scan::set_threads(None);
+        all
     };
-    compared(By::Present, (120, 2), short, |r, _| query(r).text());
+    let plain = answers(&whole, 1, false, 0);
+    for k in 0..draws {
+        let cuts = Arc::new(drawn(seed.wrapping_mul(31).wrapping_add(k)));
+        let threads = THREADS[1 + ((seed + k) % 3) as usize];
+        let got = answers(&cuts, threads, k % 2 == 1, (k * 3) as usize % asked.len());
+        for ((q, want), got) in asked.iter().zip(&plain).zip(&got) {
+            if plainly(want, q) != plainly(got, q) {
+                let (a, b) = apart(want, got, EXACT);
+                wrong.push(format!(
+                    "seed {seed} draw {k}, {threads} threads: {q}\n  plain {a}\n  got   {b}"
+                ));
+            }
+        }
+    }
+}
+
+/// A file just opened, whole or by ranges: its columns are read from it, several at once, by threads that have the sizes drawn for the
+/// question, and the answers are those of the plainest way.
+#[test]
+fn a_file_just_opened_answers_the_same_wherever_its_loops_are_cut() {
+    use crate::preview::general::readied::READ_DRAWN;
+    use std::sync::atomic::Ordering;
+    let cases = var("BICRAFT_FUZZ_CASES", 96);
+    let start = var("BICRAFT_FUZZ_SEED", 0x0919_3001);
+    let read = READ_DRAWN.load(Ordering::Relaxed);
+    let mut wrong: Vec<String> = Vec::new();
+    for m in 0..cases.div_ceil(PER_MODEL) {
+        let seed = start.wrapping_mul(1_000).wrapping_add(m);
+        let mut r = Rng(seed);
+        let d = at_the_edges(&mut r);
+        let mut r = Draw::of(r, &d);
+        let asked: Vec<String> = (0..PER_MODEL)
+            .map(|i| match i % 2 {
+                0 => EVERY[r.below(EVERY.len() as u64) as usize].1(&mut r),
+                _ => query(&mut r).text(),
+            })
+            .collect();
+        opened_compared(&d, &asked, (seed, 4), &mut wrong);
+        if wrong.len() > 4 {
+            break;
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n\n"));
+    let read = READ_DRAWN.load(Ordering::Relaxed) - read;
+    assert!(
+        read as u64 > cases / 8,
+        "{read} threads read columns under the sizes drawn"
+    );
+}
+
+/// Cuts of ways that only columns of thousands of values take: questions written for them, which drawn ones do not meet.
+#[test]
+fn the_cuts_of_columns_of_many_values_change_no_answer() {
+    const ASKED: &[&str] = &[
+        "ROW(\"m\", MEDIANX(Sales, Sales[Weight]), \"p\", PERCENTILEX.INC(Sales, Sales[Weight], 0.9))",
+        "ADDCOLUMNS(VALUES(Sales[Prod]), \"m\", CALCULATE(MEDIAN(Sales[Weight])), \"p\", CALCULATE(PERCENTILE.EXC(Sales[Weight], 0.3)))",
+        "ROW(\"n\", COUNTROWS(FILTER(Sales, LEFT(Sales[Tag], 9) = \"article 1\")), \"s\", SUMX(Sales, LEN(MID(Sales[Tag], 9, 2)) + VALUE(RIGHT(Sales[Tag], 1))))",
+        "ROW(\"n\", COUNTROWS(FILTER(Sales, LEFT(Sales[Tag], 9) = \"article 1\" && RIGHT(Sales[Tag], 1) > \"4\")), \"o\", CALCULATE([Lines], LEFT(Sales[Tag], 9) = \"article 2\" || RIGHT(Sales[Tag], 2) = \"07\"))",
+        "ROW(\"n\", CALCULATE([Lines], CONTAINSSTRING(Sales[Tag], \"cle 12\")), \"s\", CALCULATE([Lines], SEARCH(\"99\", Sales[Tag], 1, 0) > 0))",
+        "GROUPBY(Sales, Sales[Tag], \"s\", SUMX(CURRENTGROUP(), Sales[Weight]))",
+        "SUMMARIZECOLUMNS(Sales[Tag], \"s\", SUM(Sales[Weight]), \"n\", DISTINCTCOUNT(Sales[Weight]))",
+        "SUMMARIZECOLUMNS(Sales[Tag], Sales[Prod], \"s\", SUM(Sales[Weight]), \"n\", [Lines])",
+        "SUMMARIZECOLUMNS(Sales[Prod], \"n\", COUNTROWS(SUMMARIZE(Sales, Sales[Tag], Sales[Weight])), \"t\", DISTINCTCOUNT(Sales[Tag]))",
+        "SUMMARIZECOLUMNS(Prod[Cat], \"n\", COUNTROWS(FILTER(VALUES(Sales[Tag]), [Units] > 60)), \"v\", AVERAGEX(VALUES(Sales[Tag]), [Units]))",
+        "SUMMARIZECOLUMNS(Prod[Cat], \"n\", SUMX(VALUES(Sales[Prod]), VAR w = CALCULATE(AVERAGE(Sales[Weight])) RETURN CALCULATE(SUM(Sales[Weight]), KEEPFILTERS(Sales[Weight] > w))))",
+        "SUMMARIZECOLUMNS(Prod[Cat], TREATAS({\"article 1207\", \"article 0033\"}, Sales[Tag]), \"n\", [Lines], \"d\", DISTINCTCOUNT(Sales[Weight]), \"m\", MAX(Sales[Tag]))",
+        "TOPN(7, SUMMARIZECOLUMNS(Sales[Tag], \"n\", [Units]), [n], DESC, Sales[Tag], ASC)",
+        "TOPN(9, VALUES(Sales[Tag]), Sales[Tag], DESC)",
+        "SUMMARIZECOLUMNS(Cal[Year], \"new\", COUNTROWS(EXCEPT(VALUES(Sales[Tag]), CALCULATETABLE(VALUES(Sales[Tag]), FILTER(ALL(Cal), Cal[Date] < MIN(Cal[Date]))))))",
+        "SUMMARIZECOLUMNS(Cal[Date], \"y\", CALCULATE(DISTINCTCOUNT(Sales[Tag]), DATESINPERIOD(Cal[Date], MAX(Cal[Date]), -5, DAY)))",
+        "ADDCOLUMNS(VALUES(Sales[Prod]), \"r\", RANKX(ALL(Sales[Prod]), [Units]), \"q\", CALCULATE(DISTINCTCOUNT(Sales[Tag]), Sales[Qty] > 30))",
+        "ROW(\"m\", MEDIANX(Sales, Sales[Weight] * 2 + Sales[Qty]), \"p\", PERCENTILEX.INC(Sales, Sales[Weight] * Sales[Qty], 0.3))",
+        "TOPNSKIP(5, 1100, Sales, Sales[Weight] * 2, ASC)",
+        "GROUPBY(ADDCOLUMNS(Sales, \"g\", LEFT(Sales[Tag], 9)), [g], \"n\", COUNTX(CURRENTGROUP(), 1), \"s\", SUMX(CURRENTGROUP(), Sales[Weight]))",
+        "SUMMARIZECOLUMNS(Sales[Prod], \"n\", COUNTROWS(SUMMARIZE(Sales, Sales[Date], Sales[Qty])), \"t\", COUNTROWS(SUMMARIZE(Sales, Sales[Tag], Sales[Qty])))",
+        "SUMMARIZECOLUMNS(Sales[Prod], \"v\", VAR w = CALCULATE(AVERAGE(Sales[Weight])) RETURN CALCULATE(SUM(Sales[Weight]), KEEPFILTERS(Sales[Weight] > w)))",
+        "ROW(\"n\", COUNTROWS(FILTER(Sales, CALCULATE([Units], ALLEXCEPT(Sales, Sales[Prod])) > 2500)), \"t\", COUNTROWS(FILTER(Sales, CALCULATE([Units], ALLEXCEPT(Sales, Sales[Tag], Sales[Prod])) > 30)))",
+        "SUMMARIZECOLUMNS(Cal[Date], \"new\", COUNTROWS(FILTER(VALUES(Sales[Tag]), CALCULATE(MIN(Sales[Date]), ALL(Cal)) >= MIN(Cal[Date]))))",
+        "TOPN(7, SUMMARIZECOLUMNS(Sales[Tag], Prod[Cat], \"n\", [Units], \"w\", SUM(Sales[Weight])), Sales[Tag], ASC, Prod[Cat], ASC)",
+        "TOPN(30, SUMMARIZECOLUMNS(Sales[Tag], \"n\", [Units]), Sales[Tag], ASC)",
+    ];
+    let model = |r: &mut Rng| {
+        let mut d = Few::new();
+        let rows = 2_500 + r.below(1_500);
+        for k in 0..40i64 {
+            let cells = [
+                ("Id", CellValue::Int(k)),
+                ("Cat", CellValue::Text(format!("K{}", k % 3))),
+            ];
+            d.row("Prod", &cells);
+        }
+        let day = |k: u64| CellValue::DateTime(44_500.0 + k as f64);
+        for k in 0..60 {
+            d.row(
+                "Cal",
+                &[("Date", day(k)), ("Year", CellValue::Int(2021 + k as i64 / 40))],
+            );
+        }
+        for k in 0..rows {
+            let cells = [
+                (
+                    "Tag",
+                    CellValue::Text(format!("article {:04}", r.below(rows / 2))),
+                ),
+                ("Weight", CellValue::Real(r.below(1 << 30) as f64 / 7.0)),
+                ("Prod", CellValue::Int(r.below(40) as i64)),
+                ("Qty", CellValue::Int(r.below(70) as i64)),
+                ("Date", day(k * 60 / rows)),
+            ];
+            d.row("Sales", &cells);
+        }
+        d.0
+    };
+    let asked: Vec<String> = ASKED.iter().map(|q| format!("EVALUATE {q}")).collect();
+    let mut wrong = Vec::new();
+    opened_compared(
+        &model(&mut Rng(0x0919_4001)),
+        &asked,
+        (0x0919_4001, 6),
+        &mut wrong,
+    );
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n\n"));
+    compared((ASKED.len() as u64 * 2, 3), model, |_, i| {
+        format!("EVALUATE {}", ASKED[i as usize % ASKED.len()])
+    });
+}
+
+/// The limits past which the plan refuses a question, each made small: a question gives the answer it has without, or the words of
+/// that limit, never another answer nor another error; nothing stays held, and the same session answers it once the limit is as it was.
+#[test]
+fn a_question_past_a_limit_says_which_and_gives_no_other_answer() {
+    const LIMITS: [(&str, &[usize], &str); 3] = [
+        (
+            "batch::run::MAX_PAIRS",
+            &[1, 2, 5, 12, 40, 150, 600],
+            "rows made by the query itself",
+        ),
+        (
+            "batch::plan::MOST_READ",
+            &[1, 2, 5, 12, 40, 150, 600],
+            "an expression too long with the measures it reads",
+        ),
+        // (few measures are referred to rather than written out)
+        (
+            "batch::refer::REFERRED",
+            &[0, 1, 2],
+            "measures under too many calculation items",
+        ),
+    ];
+    let cases = var("BICRAFT_FUZZ_CASES", 160);
+    let start = var("BICRAFT_FUZZ_SEED", 0x0919_4001);
+    let (mut refused, mut right) = ([0usize; 3], 0usize);
+    let mut wrong: Vec<String> = Vec::new();
+    'models: for m in 0..cases.div_ceil(PER_MODEL) {
+        let seed = start.wrapping_mul(1_000).wrapping_add(m);
+        let mut r = Rng(seed);
+        // (a measure is referred to where items of calculation groups read it)
+        let d = match m % 2 {
+            0 => at_the_edges(&mut r),
+            _ => whole_of_them(&mut r),
+        };
+        let mut s = session(&d);
+        let held = pool();
+        s.preview.lock().memory.pool = Some(held);
+        view_as_reader(&mut s, &d);
+        let mut r = Draw::of(r, &d);
+        for i in 0..PER_MODEL {
+            let q = match i % 2 {
+                0 => EVERY[r.below(EVERY.len() as u64) as usize].1(&mut r),
+                _ => query(&mut r).text(),
+            };
+            let mut ask = |cuts: Cuts| {
+                s.execute("dax.clear_cache", &serde_json::json!({})).unwrap();
+                seams::with(Some(Arc::new(cuts)), || by_blocks(&mut s, &q).0)
+            };
+            let whole = ask(Cuts::whole());
+            let want = plainly(&whole, &q);
+            for (kind, (name, sizes, words)) in LIMITS.into_iter().enumerate() {
+                let size = *r.pick(sizes);
+                let mut cuts = Cuts::whole();
+                cuts.fixed.insert(name.into(), size);
+                let got = ask(cuts);
+                if got.as_ref().is_err_and(|e| e.contains(words)) {
+                    refused[kind] += 1;
+                } else if plainly(&got, &q) == want {
+                    right += 1;
+                } else {
+                    let (a, b) = apart(&whole, &got, EXACT);
+                    wrong.push(format!(
+                        "seed {seed} query {i}, {name} = {size}: {q}\n  without {a}\n  under   {b}"
+                    ));
+                }
+                let left = held.stats().class(bicraft_mem::Class::Query);
+                if left > 0 {
+                    wrong.push(format!("seed {seed} query {i}, {name}: {left} bytes held\n  {q}"));
+                }
+            }
+            let again = ask(Cuts::whole());
+            if plainly(&again, &q) != want {
+                wrong.push(format!(
+                    "seed {seed} query {i}: another answer after the limits\n  {q}"
+                ));
+            }
+            if wrong.len() > 4 {
+                break 'models;
+            }
+        }
+    }
+    println!("refused {refused:?}, {right} right");
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n\n"));
+    assert!(
+        refused.iter().all(|n| *n > 3) && right > 50,
+        "{refused:?}, {right}"
+    );
 }
 
 /// The smallest questions that a cut once answered otherwise: the seed of their model, the cut.
@@ -395,7 +623,7 @@ fn the_cuts_that_answered_otherwise_answer_as_the_general_evaluator() {
         let rows = rows(&mut r);
         let d = wider_of_rows(&mut r, rows);
         let want = evaluate(&mut session(&d), &q, false);
-        let got = answered(&d, &q, By::Blocks, &Arc::new(Cuts::one(name, size)), 1, false);
+        let got = answered(&d, &q, &Arc::new(Cuts::one(name, size)), 1, false);
         if plainly(&got, &q) != plainly(&want, &q) {
             wrong.push(format!("{q}\n  want {}\n  got  {}", shown(&want), shown(&got)));
         }
@@ -539,16 +767,8 @@ fn asked_under_cuts() {
     for q in std::env::var("BICRAFT_MICRO_QUERY").unwrap_or_default().lines() {
         println!("{rows} rows: {q}");
         println!("  reference {}", shown(&evaluate(&mut session(&d), q, false)));
-        for by in [By::Blocks, By::Present] {
-            println!(
-                "  {by:?}, plain  {}",
-                shown(&answered(&d, q, by, &plain, 1, false))
-            );
-            println!(
-                "  {by:?}, cut    {}",
-                shown(&answered(&d, q, by, &cuts, threads, waiting))
-            );
-        }
+        println!("  plain  {}", shown(&answered(&d, q, &plain, 1, false)));
+        println!("  cut    {}", shown(&answered(&d, q, &cuts, threads, waiting)));
     }
 }
 
@@ -583,19 +803,14 @@ fn asked_over_many_rows() {
     let whole = Arc::new(Cuts::whole());
     for q in std::env::var("BICRAFT_MICRO_QUERY").unwrap_or_default().lines() {
         println!("{} rows: {q}", d.sales() * times);
-        for by in [By::Present, By::Blocks] {
-            let asked = std::time::Instant::now();
-            let a = seams::with(Some(Arc::clone(&whole)), || match by {
-                By::Blocks => within_the_plan(|| evaluate(&mut s, q, true)),
-                By::Present => evaluate(&mut s, q, true),
-            });
-            println!("  {by:?} {:?}: {}", asked.elapsed(), shown(&a));
-        }
+        let asked = std::time::Instant::now();
+        let a = seams::with(Some(Arc::clone(&whole)), || evaluate(&mut s, q, true));
+        println!("  {:?}: {}", asked.elapsed(), shown(&a));
     }
 }
 
 /// The sum of a column of doubles, by month, is that of its rows added here one by one: of a table longer than the program's own
-/// sizes, as an import leaves it or with its codes, by the plan or not, on one thread and on several (G1363).
+/// sizes, as an import leaves it or with its codes, on one thread and on several (G1363).
 #[test]
 fn a_sum_of_a_large_table_is_that_of_its_rows() {
     use bicraft_vertipaq::CellValue as Cell;
@@ -624,21 +839,19 @@ fn a_sum_of_a_large_table_is_that_of_its_rows() {
     assert!(want.len() > 1, "{want:?}");
     let q = "EVALUATE SUMMARIZECOLUMNS(Cal[Month], \"v\", SUM(Sales[Weight]), \"n\", COUNTROWS(Sales))";
     let whole = Arc::new(Cuts::whole());
-    for by in [By::Blocks, By::Present] {
-        for (threads, waiting) in THREADS.into_iter().flat_map(|n| [(n, false), (n, true)]) {
-            let answer = answered(&d, q, by, &whole, threads, waiting).unwrap();
-            let got = answer["results"][0]["rows"].as_array().unwrap();
-            let same = |(month, (sum, rows)): (&i64, &(f64, u64))| {
-                got.iter().any(|row| {
-                    row["Cal[Month]"].as_i64() == Some(*month)
-                        && row["[n]"].as_u64() == Some(*rows)
-                        && row["[v]"]
-                            .as_f64()
-                            .is_some_and(|v| (v - sum).abs() <= sum.abs() * 1e-9)
-                })
-            };
-            let told = format!("{by:?}, {threads} threads, waiting {waiting}: {got:?} for {want:?}");
-            assert!(got.len() == want.len() && want.iter().all(same), "{told}");
-        }
+    for (threads, waiting) in THREADS.into_iter().flat_map(|n| [(n, false), (n, true)]) {
+        let answer = answered(&d, q, &whole, threads, waiting).unwrap();
+        let got = answer["results"][0]["rows"].as_array().unwrap();
+        let same = |(month, (sum, rows)): (&i64, &(f64, u64))| {
+            got.iter().any(|row| {
+                row["Cal[Month]"].as_i64() == Some(*month)
+                    && row["[n]"].as_u64() == Some(*rows)
+                    && row["[v]"]
+                        .as_f64()
+                        .is_some_and(|v| (v - sum).abs() <= sum.abs() * 1e-9)
+            })
+        };
+        let told = format!("{threads} threads, waiting {waiting}: {got:?} for {want:?}");
+        assert!(got.len() == want.len() && want.iter().all(same), "{told}");
     }
 }

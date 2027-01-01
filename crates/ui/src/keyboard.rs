@@ -1,5 +1,5 @@
 //! Keyboard navigation of the app's chrome, after Microsoft Learn's "Keyboard shortcuts in
-//! Power BI Desktop" (docs/dev/desktop.md, "Keyboard navigation"):
+//! Power BI Desktop" (docs/dev/interface.md, "Moving the focus"):
 //!
 //! - **Sections.** Ctrl+F6 moves the focus to the next section of the window (the ribbon and
 //!   title rows, the view rail, the formula bar, the view in the middle, each side pane, the
@@ -226,6 +226,20 @@ pub fn pane(app: &mut App, ui: &egui::Ui, region: Region, rect: Rect) {
     }
 }
 
+/// Where pane `region` was drawn.
+#[cfg(test)]
+pub(crate) fn pane_rect(app: &App, region: Region) -> Option<Rect> {
+    let drawn = app.keyboard.regions.iter().find(|(r, ..)| *r == region);
+    drawn.map(|(.., rect)| *rect)
+}
+
+/// Whether the pointer is over pane `region`.
+pub(crate) fn over_pane(app: &App, ctx: &egui::Context, region: Region) -> bool {
+    let pos = ctx.input(|i| i.pointer.interact_pos());
+    let drawn = app.keyboard.regions.iter().find(|(r, ..)| *r == region);
+    pos.zip(drawn).is_some_and(|(p, (.., rect))| rect.contains(p))
+}
+
 /// Notes the rail's icon `resp`, which opens pane `region`: the focus goes from one to the other as
 /// the pane opens and closes.
 pub fn rail_icon(app: &mut App, region: Region, resp: &egui::Response) {
@@ -314,6 +328,8 @@ pub fn context_menu<R>(
     add: impl FnOnce(&mut egui::Ui) -> R,
 ) -> Option<egui::InnerResponse<R>> {
     let ctx = &resp.ctx;
+    #[cfg(test)]
+    with_menu::note(resp);
     let popup_id = egui::Popup::default_response_id(resp);
     let mut m = key_menu(ctx);
     let mut popup = egui::Popup::context_menu(resp);
@@ -986,6 +1002,18 @@ fn current(app: &App, ctx: &Context) -> Option<usize> {
     section_at(app, layer, r.center())
 }
 
+/// Where the keyboard enters section `i`: its first control, but the formula bar on its text, not on
+/// Cancel and Save before it.
+fn way_in(app: &App, ctx: &Context, i: usize) -> Option<Id> {
+    let all = controls(app, ctx, i);
+    let formula = matches!(app.keyboard.sections.get(i), Some((Section::Formula, _, _)));
+    let text = crate::formula::editor_id();
+    if formula && all.contains(&text) {
+        return Some(text);
+    }
+    all.first().copied()
+}
+
 /// Moves the focus to the next (or previous) section that has a control.
 fn move_section(app: &mut App, ctx: &Context, back: bool) -> bool {
     let order = cycle(app);
@@ -1002,7 +1030,7 @@ fn move_section(app: &mut App, ctx: &Context, back: bool) -> bool {
             (None, true) => n - step,
         };
         let Some(&i) = order.get(k) else { continue };
-        if let Some(&first) = controls(app, ctx, i).first() {
+        if let Some(first) = way_in(app, ctx, i) {
             ctx.memory_mut(|m| m.request_focus(first));
             announce_section(app, i);
             return true;
@@ -1530,6 +1558,10 @@ fn keep_dialog_focus(app: &mut App, ctx: &Context) {
     }
     let now = ctx.memory(|m| m.focused());
     if let Some((id, (layer, rect))) = now.and_then(|id| Some((id, widget(ctx, id)?))) {
+        // an item of a menu that is closing is no place to come back to
+        if layer.order == Order::Foreground && layer != top {
+            return;
+        }
         app.keyboard.dialog_place = Some(Place {
             id,
             layer,
@@ -1692,4 +1724,31 @@ pub(crate) fn focused(ctx: &Context) -> Option<(LayerId, Rect)> {
 #[cfg(test)]
 pub(crate) fn sections(app: &App) -> Vec<(Section, Rect)> {
     app.keyboard.sections.iter().map(|&(s, _, r)| (s, r)).collect()
+}
+
+/// The controls of the last frame with a right-click menu, for the test of every surface.
+#[cfg(test)]
+pub(crate) mod with_menu {
+    use egui::{Context, Id, Response};
+
+    type Kept = (u64, Vec<Id>);
+
+    fn id() -> Id {
+        Id::unique("bicraft-with-menu")
+    }
+
+    pub(super) fn note(resp: &Response) {
+        let pass = resp.ctx.cumulative_pass_nr();
+        resp.ctx.data_mut(|d| {
+            let kept = d.get_temp_mut_or_default::<Kept>(id());
+            if kept.0 != pass {
+                *kept = (pass, Vec::new());
+            }
+            kept.1.push(resp.id);
+        });
+    }
+
+    pub(crate) fn last(ctx: &Context) -> Vec<Id> {
+        ctx.data(|d| d.get_temp::<Kept>(id())).unwrap_or_default().1
+    }
 }

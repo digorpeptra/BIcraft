@@ -2,10 +2,13 @@
 //! the table the M function reference describes.
 
 use super::steps::{self, insert_step};
-use super::transform::{FilterOp, Literal, Transform};
-use super::transform_more::{Argument, Arithmetic, COLUMN_OPS, ColumnOp, More, OpArgs, Rule, Transition};
+use super::transform::{FilterOp, Literal, SplitAt, SplitTo, Transform};
+use super::transform_more::{
+    Argument, Arithmetic, COLUMN_OPS, ColumnOp, More, OpArgs, Operand, Rule, Transition,
+};
 use super::*;
 use CellValue::{Int, Null, Real, Text};
+use serde_json::json;
 
 fn lim() -> Limits {
     Limits::default()
@@ -156,20 +159,35 @@ fn merge_and_conditional_columns() {
                 Rule {
                     column: "Qty".into(),
                     op: FilterOp::Greater,
-                    value: Literal::Number(2.0),
-                    output: Literal::Text("big".into()),
+                    value: Operand::Value(Literal::Number(2.0)),
+                    output: Operand::Value(Literal::Text("big".into())),
                 },
                 Rule {
                     column: "City".into(),
                     op: FilterOp::Equals,
-                    value: Literal::Text("Paris".into()),
-                    output: Literal::Text("paris".into()),
+                    value: Operand::Value(Literal::Text("Paris".into())),
+                    output: Operand::Value(Literal::Text("paris".into())),
                 },
             ],
-            otherwise: Literal::Null,
+            otherwise: Operand::Value(Literal::Null),
         },
     );
     assert_eq!(col(&t, "Size"), [s("paris"), Null, s("big"), Null, s("big")]);
+    // another column as the result, and as what is compared (G67)
+    let t = apply(
+        T,
+        More::ConditionalColumn {
+            name: "Where".into(),
+            rules: vec![Rule {
+                column: "Name".into(),
+                op: FilterOp::Equals,
+                value: Operand::Column("Name".into()),
+                output: Operand::Column("City".into()),
+            }],
+            otherwise: Operand::Column("Name".into()),
+        },
+    );
+    assert_eq!(col(&t, "Where"), col(&t, "City"));
 }
 
 fn op(name: &str, a: OpArgs) -> ColumnOp {
@@ -738,7 +756,8 @@ fn counting_listing_and_splitting_by_length() {
     let split = More::SplitLength {
         column: "Code".into(),
         length: 2,
-        parts: 3,
+        at: SplitAt::Each,
+        to: SplitTo::Columns(3),
     };
     let t = apply(q, split.clone());
     assert_eq!(names(&t), ["Code.1", "Code.2", "Code.3"]);
@@ -766,6 +785,7 @@ fn splitting_by_positions_and_where_characters_change_kind() {
     let split = More::SplitPositions {
         column: "C".into(),
         positions: vec![0, 6, 14],
+        rows: false,
     };
     let t = apply(q, split.clone());
     assert_eq!(names(&t), ["C.1", "C.2", "C.3"]);
@@ -782,7 +802,7 @@ fn splitting_by_positions_and_where_characters_change_kind() {
         let x = More::SplitTransition {
             column: "C".into(),
             transition,
-            parts,
+            to: SplitTo::Columns(parts),
         };
         let t = apply(q, x.clone());
         let row = |i: usize| -> Vec<CellValue> {
@@ -837,7 +857,7 @@ fn a_split_where_digits_end_asks_its_function_once_for_each_character() {
         More::SplitTransition {
             column: "C".into(),
             transition: Transition::NonDigitToDigit,
-            parts: 2,
+            to: SplitTo::Columns(2),
         },
     );
     let mut opts = SourceOptions::default();
@@ -902,4 +922,147 @@ fn operations_between_columns_and_invoked_functions() {
         },
     );
     assert_eq!(col(&t, "Net"), [Int(5), Int(10)]);
+}
+
+/// Every way to cut a text, into columns and into rows: what is made of it, and the step read back.
+#[test]
+fn every_split_goes_into_columns_or_rows_and_reads_back() {
+    let q = "let Source = #table({\"Id\", \"C\"}, {{1, \"a-b-cd\"}, {2, \"\"}, {3, null}, {4, \"xyz\"}}) in Source";
+    let cuts = [
+        (json!({"kind": "split_column", "delimiter": "-"}), "a|b|cd", "xyz"),
+        (
+            json!({"kind": "split_column", "delimiter": "-", "at": "first"}),
+            "a|b-cd",
+            "xyz",
+        ),
+        (
+            json!({"kind": "split_column", "delimiter": "-", "at": "last"}),
+            "a-b|cd",
+            "xyz",
+        ),
+        (json!({"kind": "split_length", "length": 4}), "a-b-|cd", "xyz"),
+        (
+            json!({"kind": "split_length", "length": 2, "at": "each_from_end"}),
+            "a-|b-|cd",
+            "x|yz",
+        ),
+        (
+            json!({"kind": "split_length", "length": 1, "at": "first"}),
+            "a|-b-cd",
+            "x|yz",
+        ),
+        (
+            json!({"kind": "split_length", "length": 1, "at": "last"}),
+            "a-b-c|d",
+            "xy|z",
+        ),
+        (
+            json!({"kind": "split_positions", "positions": [0, 2]}),
+            "a-|b-cd",
+            "xy|z",
+        ),
+        (
+            json!({"kind": "split_transition", "transition": "lower_to_upper"}),
+            "a-b-cd",
+            "xyz",
+        ),
+    ];
+    let transform = |v: &serde_json::Value, to: SplitTo| {
+        let at = v["at"]
+            .as_str()
+            .map_or(SplitAt::Each, |a| SplitAt::from_name(a).unwrap());
+        let column = "C".to_string();
+        match v["kind"].as_str().unwrap() {
+            "split_column" => Transform::SplitColumn {
+                column,
+                delimiter: v["delimiter"].as_str().unwrap().into(),
+                at,
+                to,
+            },
+            "split_length" => Transform::More(More::SplitLength {
+                column,
+                length: v["length"].as_u64().unwrap(),
+                at,
+                to,
+            }),
+            "split_positions" => Transform::More(More::SplitPositions {
+                column,
+                positions: vec![0, 2],
+                rows: to == SplitTo::Rows,
+            }),
+            _ => Transform::More(More::SplitTransition {
+                column,
+                transition: Transition::LowerToUpper,
+                to,
+            }),
+        }
+    };
+    for (cut, first, last) in cuts {
+        for to in [SplitTo::Rows, SplitTo::Columns(2)] {
+            let x = transform(&cut, to);
+            let step = x.m("Source").unwrap();
+            let mut want = cut.clone();
+            want["column"] = json!("C");
+            match to {
+                SplitTo::Rows => want["rows"] = json!(true),
+                SplitTo::Columns(_) if cut["kind"] == "split_positions" => {}
+                SplitTo::Columns(n) => want["parts"] = json!(n),
+            }
+            let back = super::transform_parse::settings(&step, &lim());
+            assert_eq!(back, Some(("Source".to_string(), want)), "{step}");
+            let m = format!("let\n    P = {q},\n    S = {}\nin\n    S", x.m("P").unwrap());
+            let t = load_m(&m, &lim()).unwrap_or_else(|e| panic!("{e}\n{m}"));
+            if to != SplitTo::Rows {
+                assert_eq!(names(&t), ["Id", "C.1", "C.2"]);
+                assert_eq!(col(&t, "C.1")[0], s(first.split('|').next().unwrap()), "{step}");
+                continue;
+            }
+            assert_eq!(names(&t), ["Id", "C"]);
+            let of = |id: i64| -> String {
+                let rows = col(&t, "Id").into_iter().zip(col(&t, "C"));
+                let parts = rows.filter(|(i, _)| *i == Int(id)).map(|(_, c)| match c {
+                    Text(t) => t,
+                    c => format!("{c:?}"),
+                });
+                parts.collect::<Vec<_>>().join("|")
+            };
+            assert_eq!((of(1).as_str(), of(4).as_str()), (first, last), "{step}");
+            // no row is lost: an empty text and a null keep one at least, and nothing is made up in it
+            assert!(
+                col(&t, "Id").contains(&Int(2)) && col(&t, "Id").contains(&Int(3)),
+                "{step}"
+            );
+            assert!(
+                ["", "Null"].contains(&of(2).trim_matches('|')),
+                "{step}: {}",
+                of(2)
+            );
+            assert_eq!(of(3), "Null", "{step}");
+        }
+    }
+}
+
+/// A custom column whose formula is what a window writes, but of another type, keeps its type: it is read back as
+/// the custom column it is.
+#[test]
+fn a_custom_column_of_another_type_is_not_read_as_a_windows() {
+    let kind = |step: &str| {
+        let (_, v) = super::transform_parse::settings(step, &lim()).unwrap_or_else(|| panic!("{step}"));
+        (v["kind"].as_str().unwrap().to_string(), v["type"].clone())
+    };
+    let custom = |ty: &str| ("add_column".to_string(), json!(ty));
+    for (formula, window) in [
+        ("[Id] * 2", "column_op"),
+        ("if [Id] > 1 then \"a\" else \"b\"", "conditional_column"),
+        ("Text.Combine({Text.From([Id])}, \"-\")", "merge_columns"),
+    ] {
+        let step = |ty: &str| format!("Table.AddColumn(Source, \"New\", each {formula}{ty})");
+        let own = match window {
+            "column_op" => ", type number",
+            "merge_columns" => ", type text",
+            _ => "",
+        };
+        assert_eq!(kind(&step(own)).0, window);
+        assert_eq!(kind(&step(", Int64.Type")), custom("whole"));
+    }
 }

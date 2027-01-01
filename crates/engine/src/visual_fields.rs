@@ -1,4 +1,4 @@
-//! The field wells of a visual, as the app's Build pane edits them (docs/dev/design.md §12):
+//! The field wells of a visual, as the app's Build pane edits them (docs/dev/interface.md, "The window's layout"):
 //! `visual.move_field` (reorder inside a role, or move to another role), `visual.set_aggregation`
 //! (how a column is summarized) and `visual.set_type` (change the visual's type, its fields moved
 //! to the new type's roles). `visual.bind` and `visual.unbind` are in `report.rs`.
@@ -27,6 +27,63 @@ fn role_positions(v: &Visual, role: &str) -> Vec<usize> {
         .filter(|(_, b)| b.role.eq_ignore_ascii_case(role))
         .map(|(i, _)| i)
         .collect()
+}
+
+/// The bindings of a visual once `new` enters `role` at position `at` of `base` (`was` without the field that moves,
+/// when one does), and what left. A role that has no room is refused; with `replace`, the field at `at` leaves it, or
+/// the last one when `at` is past them: what a field dropped on a full well of the app does, in one step.
+pub(crate) struct Entering<'a> {
+    pub was: &'a [FieldBinding],
+    pub base: Vec<FieldBinding>,
+    pub new: Vec<FieldBinding>,
+    pub role: &'a str,
+    pub at: usize,
+    pub replace: bool,
+    pub force: bool,
+}
+
+impl Entering<'_> {
+    pub(crate) fn run(
+        self,
+        model: Option<&bicraft_model::SemanticModel>,
+        typed: Typed<'_>,
+        warnings: &mut Vec<String>,
+    ) -> Result<(Vec<FieldBinding>, Option<String>), String> {
+        // judged on what the field adds: issues the visual already had are not this command's
+        let before = crate::roles::check_bindings(model, typed, self.was);
+        let added = |after: &[FieldBinding]| {
+            crate::roles::new_issues(&before, crate::roles::check_bindings(model, typed, after))
+        };
+        let with = |mut base: Vec<FieldBinding>, at: usize| {
+            let at = at.min(base.len());
+            base.splice(at..at, self.new.iter().cloned());
+            base
+        };
+        let after = with(self.base.clone(), self.at);
+        let issues = added(&after);
+        if self.replace && issues.iter().any(|i| i.error) {
+            let in_role = |i: usize| {
+                self.base
+                    .get(i)
+                    .is_some_and(|b| b.role.eq_ignore_ascii_case(self.role))
+            };
+            let out = Some(self.at)
+                .filter(|&i| in_role(i))
+                .or_else(|| self.at.checked_sub(1).filter(|&i| in_role(i)));
+            if let Some(out) = out {
+                let mut base = self.base.clone();
+                let gone = base.remove(out);
+                let replaced = with(base, out);
+                let issues = added(&replaced);
+                if !issues.iter().any(|i| i.error) {
+                    role_verdict(issues, self.force, warnings)?;
+                    return Ok((replaced, Some(field_text(&gone.field))));
+                }
+            }
+        }
+        role_verdict(issues, self.force, warnings)?;
+        Ok((after, None))
+    }
 }
 
 /// The position in `v.fields` of the binding `p` names in `role`: by `field` text, else by
@@ -70,14 +127,15 @@ pub(crate) fn source_position(v: &Visual, p: &Value, role: &str) -> Result<usize
     }
 }
 
-/// `visual.move_field {page, visual, role, field | index, to_role?, to_index?, force?}`.
+/// `visual.move_field {page, visual, role, field | index, to_role?, to_index?, replace?, force?}`.
 pub(crate) fn visual_move_field(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(
         p,
         &[
-            "page", "visual", "role", "field", "index", "to_role", "to_index", "force",
+            "page", "visual", "role", "field", "index", "to_role", "to_index", "replace", "force",
         ],
     )?;
+    let replace = opt_bool(p, "replace")?.unwrap_or(false);
     let key = str_param(p, "page")?;
     let visual = str_param(p, "visual")?;
     let role = str_param(p, "role")?;
@@ -144,28 +202,32 @@ pub(crate) fn visual_move_field(s: &mut Session, p: &Value) -> Result<Value, Str
             .map_or(from.min(after.len()), |&l| l.saturating_add(1)),
     };
     let text = field_text(&moving.field);
-    after.insert(
-        at,
-        FieldBinding {
+    let mut warnings = Vec::new();
+    let (after, replaced) = Entering {
+        was: &v.fields,
+        base: after,
+        new: vec![FieldBinding {
             display_name: moving.display_name,
             show_as: moving.show_as,
             role: role_name.clone(),
             field: moving.field,
-        },
-    );
+        }],
+        role: to_role,
+        at,
+        replace,
+        force,
+    }
+    .run(model, typed, &mut warnings)?;
     if after == v.fields {
         return Err(format!("{text} is already there"));
     }
-    let mut warnings = Vec::new();
-    let before = crate::roles::check_bindings(model, typed, &v.fields);
-    let added = crate::roles::new_issues(&before, crate::roles::check_bindings(model, typed, &after));
-    role_verdict(added, force, &mut warnings)?;
     v.fields = after;
     let out = json!({
         "page": page.name,
         "visual": v.name,
         "field": text,
         "role": role_name,
+        "replaced": replaced,
         "fields": bindings_json(&v.fields),
         "warnings": warnings,
     });
@@ -719,7 +781,7 @@ pub(crate) fn visual_show_items_no_data(s: &mut Session, p: &Value) -> Result<Va
     Ok(out)
 }
 
-/// `visual.bind_hierarchy {page, visual, role, hierarchy, table?, levels?, index?, force?}`.
+/// `visual.bind_hierarchy {page, visual, role, hierarchy, table?, levels?, index?, replace?, force?}`.
 pub(crate) fn visual_bind_hierarchy(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(
         p,
@@ -731,9 +793,11 @@ pub(crate) fn visual_bind_hierarchy(s: &mut Session, p: &Value) -> Result<Value,
             "table",
             "levels",
             "index",
+            "replace",
             "force",
         ],
     )?;
+    let replace = opt_bool(p, "replace")?.unwrap_or(false);
     let key = str_param(p, "page")?;
     let visual = str_param(p, "visual")?;
     let role = str_param(p, "role")?;
@@ -858,15 +922,17 @@ pub(crate) fn visual_bind_hierarchy(s: &mut Session, p: &Value) -> Result<Value,
         }
         _ => in_role.last().map_or(v.fields.len(), |&l| l.saturating_add(1)),
     };
-    let mut after = v.fields.clone();
-    for (k, b) in new.into_iter().enumerate() {
-        let pos = at.saturating_add(k).min(after.len());
-        after.insert(pos, b);
-    }
     let mut warnings = Vec::new();
-    let before = crate::roles::check_bindings(Some(model), typed, &v.fields);
-    let added = crate::roles::new_issues(&before, crate::roles::check_bindings(Some(model), typed, &after));
-    role_verdict(added, force, &mut warnings)?;
+    let (after, replaced) = Entering {
+        was: &v.fields,
+        base: v.fields.clone(),
+        new,
+        role,
+        at,
+        replace,
+        force,
+    }
+    .run(Some(model), typed, &mut warnings)?;
     // the query, written now: a drill role marks its active level (Desktop: the first one when
     // none was active, the others not)
     let mut query = bicraft_report::query::regenerate(v.visual_extra.get("query"), &after);
@@ -907,6 +973,7 @@ pub(crate) fn visual_bind_hierarchy(s: &mut Session, p: &Value) -> Result<Value,
         "table": t_name,
         "hierarchy": h_name,
         "levels": levels,
+        "replaced": replaced,
         "fields": bindings_json(&v.fields),
         "warnings": warnings,
     });

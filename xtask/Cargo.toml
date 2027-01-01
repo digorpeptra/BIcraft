@@ -2,6 +2,7 @@
 name = "xtask"
 version = "0.0.0"
 edition.workspace = true
+repository.workspace = true
 publish = false
 
 [dependencies]
@@ -39,6 +40,12 @@ zopfli = { version = "0.8", default-features = false, features = ["gzip", "std"]
 # The same as browsers take it over HTTPS (`cargo xtask webui`): a quarter smaller (BSD-3-Clause AND MIT, pure
 # Rust; its decompressor is in the tree through the Parquet reader).
 brotli = { version = "9", default-features = false, features = ["std"] }
+# The places of the builder's machine, looked for in a whole program (dist/paths.rs; Unlicense OR MIT, already in
+# the tree).
+memchr = "2"
+# The sums of a `.zsync` file (dist/updates.rs; MIT OR Apache-2.0), in the versions the tree's `digest` has.
+md4 = { version = "0.10", default-features = false }
+sha1 = { version = "0.10", default-features = false }
 # Rust source parsing of `cargo xtask map` (the code map and its `--dupes` report): already in
 # the tree through the workspace's proc macros; MIT OR Apache-2.0.
 # `span-locations` gives the line numbers of functions and statements.

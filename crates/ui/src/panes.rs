@@ -1,4 +1,5 @@
-//! The Report view's task panes on the right, as in Power BI Desktop (docs/dev/design.md §5, §12):
+//! The Report view's task panes on the right, as in Power BI Desktop (docs/dev/interface.md, "The window's layout"
+//! §5, §12):
 //!
 //! - **Data** (the rightmost): a search box, a toggle for hidden objects, and the model's tables
 //!   with their columns, measures (the calculator glyph), hierarchies and levels, grouped by
@@ -116,6 +117,8 @@ pub struct PanesUi {
     pub open: BTreeSet<String>,
     /// A well's field being renamed.
     pub renaming: Option<Rename>,
+    /// How many moments the date columns on an axis have.
+    pub moments: crate::date_axis::Moments,
     /// The Data pane's display folder being renamed (its name field in the tree).
     pub folder_edit: Option<FolderEdit>,
     /// A display folder's New folder or Rename dialog ([`crate::folder_menu`]).
@@ -136,6 +139,9 @@ pub struct PanesUi {
     /// preferences keep the other panes').
     perf_width: Option<f32>,
     problems_width: Option<f32>,
+    /// The width the page gives its Filters pane, and the one the person dragged it to instead: for the
+    /// session, and until the page's own changes.
+    filters_dragged: Option<(f32, f32)>,
     /// The reader opened the Filters pane on a page without a filter ([`pane_open`]).
     pub filters_asked: bool,
     /// The window is narrower than [`FILTERS_FROM_WIDTH`] ([`pane_open`]).
@@ -177,6 +183,8 @@ struct DataTrees {
 std::thread_local! {
     /// The Data pane's tree work: nodes built or compared with the search (the tests count it).
     static TREE_WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The rows of the tree drawn (the tests count them).
+    static DRAWN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 fn tree_work(n: usize) {
@@ -189,6 +197,12 @@ pub(crate) fn tree_work_done() -> u64 {
     TREE_WORK.with(std::cell::Cell::get)
 }
 
+/// The rows of the Data pane drawn on this thread so far.
+#[cfg(test)]
+pub(crate) fn rows_drawn() -> u64 {
+    DRAWN.with(std::cell::Cell::get)
+}
+
 impl DataTrees {
     /// Brings the trees up to snapshot `snap` and the search `query` (folded).
     fn update(&mut self, snap: &std::sync::Arc<Value>, show_hidden: bool, query: &str) {
@@ -198,11 +212,18 @@ impl DataTrees {
             .is_some_and(|x| std::sync::Arc::ptr_eq(x, snap))
             && self.show_hidden == show_hidden;
         if !fresh {
+            let measures_only = measures_only(snap.get("model"));
             let mut tables: Vec<(usize, String, Vec<Node>)> = arr(snap.pointer("/model/tables"))
                 .iter()
                 .take(MAX_ITEMS)
                 .enumerate()
-                .map(|(i, tv)| (i, s(tv, "name").unwrap_or_default(), table_tree(tv, show_hidden)))
+                .map(|(i, tv)| {
+                    (
+                        i,
+                        s(tv, "name").unwrap_or_default(),
+                        table_tree(tv, show_hidden, measures_only),
+                    )
+                })
                 .collect();
             tables.sort_by_key(|x| x.1.to_lowercase());
             self.tables = tables;
@@ -287,6 +308,8 @@ pub struct Field {
     pub summarize: Option<String>,
     /// The column's data category (`City`, `Country`…), when the model says.
     pub category: Option<String>,
+    /// The model discourages implicit measures: the column takes no total of its own.
+    pub measures_only: bool,
 }
 
 /// A field bound to a visual, dragged out of its well.
@@ -482,6 +505,9 @@ pub fn items_of(v: &Value) -> Vec<Item> {
 /// The aggregation `summarize_by` asks for a number column going to a value well (`None`: the
 /// column itself).
 fn summarized(f: &Field) -> Option<&'static str> {
+    if f.measures_only {
+        return None;
+    }
     match f.summarize.as_deref().map(str::to_ascii_lowercase).as_deref() {
         Some("none") => None,
         Some("average") => Some("Avg"),
@@ -543,7 +569,7 @@ pub fn default_target(roles: &[Role], bound: &[(String, String)], f: &Field) -> 
         tries.extend(
             roles
                 .iter()
-                .filter(|r| r.kind == RoleKind::Measure)
+                .filter(|r| r.kind == RoleKind::Measure && !f.measures_only)
                 .map(|r| (r, agg("Count"))),
         );
     }
@@ -801,17 +827,24 @@ fn is_bound(v: &Value, f: &Field) -> Vec<(String, Option<String>, usize)> {
 }
 
 /// Binds `f` to visual `sel` (whose snapshot entry is `v`) in its default role; says why in the
-/// status bar when no role has room.
+/// status bar when no role has room. In a visual of one well (a card), it takes the place of the field there.
 fn bind_default(app: &mut App, sel: &VisualSel, v: &Value, f: &Field) {
     let roles = roles_of(v);
     let bound: Vec<(String, String)> = items_of(v).into_iter().map(|i| (i.role, i.text)).collect();
-    match default_target(&roles, &bound, f) {
+    let target = default_target(&roles, &bound, f).or_else(|| match roles.as_slice() {
+        [_] => default_target(&roles, &[], f).filter(|t| !bound.contains(t)),
+        _ => None,
+    });
+    match target {
         Some((role, text)) => {
             exec(
                 app,
                 "visual.bind",
-                json!({"page": sel.page, "visual": sel.visual, "role": role, "field": text}),
+                json!({"page": sel.page, "visual": sel.visual, "role": role, "field": text, "replace": true}),
             );
+        }
+        None if f.measures_only && !f.measure && roles.iter().any(|r| r.kind == RoleKind::Measure) => {
+            app.status = no_implicit(app.lang).to_string();
         }
         None => {
             app.status = app
@@ -823,6 +856,14 @@ fn bind_default(app: &mut App, sel: &VisualSel, v: &Value, f: &Field) {
                 .to_string();
         }
     }
+}
+
+/// Why a column takes no total in a model that discourages implicit measures.
+fn no_implicit(l: Lang) -> &'static str {
+    l.t(
+        "This model discourages implicit measures: create a measure for the total of this column.",
+        "Ce modèle déconseille les mesures implicites : créez une mesure pour le total de cette colonne.",
+    )
 }
 
 /// The pointer's position this frame.
@@ -1118,13 +1159,22 @@ fn on_rail(app: &App, pane: Pane) -> bool {
     }
 }
 
+/// The width the page shown gives its Filters pane (`page.format_filter_pane {width}`).
+fn page_filters_width(app: &App) -> Option<f32> {
+    crate::filter_pane_ui::active_style(app).pane.width
+}
+
 /// The width `pane` was given.
 fn pane_width(app: &App, pane: Pane) -> f32 {
     let p = &app.prefs.panes;
     match pane {
         Pane::Data => p.data_width,
         Pane::Build => p.build_width,
-        Pane::Filters => p.filters_width,
+        Pane::Filters => match (page_filters_width(app), app.panes.filters_dragged) {
+            (Some(page), Some((from, to))) if from == page => to,
+            (Some(page), _) => page,
+            (None, _) => p.filters_width,
+        },
         Pane::Selection => p.selection_width,
         Pane::Bookmarks => p.bookmarks_width,
         Pane::Sync => p.sync_width,
@@ -1149,7 +1199,13 @@ fn panel(app: &App, pane: Pane, name: &'static str) -> egui::Panel {
             .resizable(false)
             .exact_size(max)
     } else {
-        egui::Panel::right(name)
+        // egui keeps the width of a panel by its name: a page's own width has one of its own
+        let own = page_filters_width(app).filter(|_| pane == Pane::Filters);
+        let panel = match own {
+            Some(w) => egui::Panel::right((name, "page", w.to_bits())),
+            None => egui::Panel::right(name),
+        };
+        panel
             .resizable(true)
             .default_size(w)
             .size_range(*PANE_WIDTHS.start()..=max)
@@ -1359,7 +1415,16 @@ fn keep_width(app: &mut App, ui: &Ui, w: f32, pane: Pane) {
     if !w.is_finite() || app.panes.spare < 0.0 || ui.input(|i| i.pointer.any_down()) {
         return;
     }
-    let w = w.clamp(*PANE_WIDTHS.start(), *PANE_WIDTHS.end()).round();
+    let w = crate::prefs::pane_width(w).round();
+    if pane == Pane::Filters
+        && let Some(page) = page_filters_width(app)
+    {
+        // the page's width is the report's: a drag is not the person's own preference
+        if (pane_width(app, pane) - w).abs() >= 1.0 {
+            app.panes.filters_dragged = Some((page, w));
+        }
+        return;
+    }
     let kept = match pane {
         Pane::Data => &mut app.prefs.panes.data_width,
         Pane::Build => &mut app.prefs.panes.build_width,
@@ -1478,8 +1543,13 @@ fn sort_nodes(nodes: &mut [Node]) {
     }
 }
 
-/// A snapshot table's field tree (hidden objects only with `show_hidden`).
-fn table_tree(t: &Value, show_hidden: bool) -> Vec<Node> {
+/// Whether snapshot model `model` discourages implicit measures: its columns' totals are asked of measures.
+fn measures_only(model: Option<&Value>) -> bool {
+    model.and_then(|m| m.get("discourage_implicit_measures")) == Some(&Value::Bool(true))
+}
+
+/// A snapshot table's field tree (hidden objects only with `show_hidden`; `measures_only`: [`measures_only`]).
+fn table_tree(t: &Value, show_hidden: bool, measures_only: bool) -> Vec<Node> {
     let table = s(t, "name").unwrap_or_default();
     let mut nodes = Vec::new();
     let hidden = |v: &Value| v.get("hidden").and_then(Value::as_bool) == Some(true);
@@ -1498,6 +1568,7 @@ fn table_tree(t: &Value, show_hidden: bool) -> Vec<Node> {
             numeric: numeric(c.get("data_type").and_then(Value::as_str)),
             summarize: s(c, "summarize_by"),
             category: s(c, "data_category"),
+            measures_only,
         };
         place(
             &mut nodes,
@@ -1519,6 +1590,7 @@ fn table_tree(t: &Value, show_hidden: bool) -> Vec<Node> {
             numeric: true,
             summarize: None,
             category: None,
+            measures_only,
         };
         place(
             &mut nodes,
@@ -1554,6 +1626,7 @@ fn table_tree(t: &Value, show_hidden: bool) -> Vec<Node> {
                     ),
                     summarize: info.as_ref().and_then(|c| s(c, "summarize_by")),
                     category: info.as_ref().and_then(|c| s(c, "data_category")),
+                    measures_only,
                 })
             })
             .collect();
@@ -1671,7 +1744,7 @@ fn all_keys(snap: &Value, show_hidden: bool) -> BTreeSet<String> {
     for tv in arr(snap.pointer("/model/tables")).iter().take(MAX_ITEMS) {
         let table = s(tv, "name").unwrap_or_default();
         out.insert(format!("t:{table}"));
-        tree_keys(&table_tree(tv, show_hidden), 1, &table, &mut out);
+        tree_keys(&table_tree(tv, show_hidden, false), 1, &table, &mut out);
     }
     out
 }
@@ -1781,23 +1854,25 @@ fn data_pane(app: &mut App, ui: &mut Ui) {
                 let q = &cx.query;
                 let key = format!("t:{table}");
                 let expanded = open.contains(&key) || !q.is_empty();
-                let r = tree_row(ui, 0, Icon::Table, &table, expanded, hidden, true, false);
-                if r.clicked() || keyboard::tree_toggle(ui, &r, expanded) {
-                    toggle_open(open, &key);
-                }
-                crate::keyboard::context_menu(&r, |ui| {
-                    let kind = TableKind {
-                        hidden,
-                        entered,
-                        calculated,
-                    };
-                    table_menu(ui, &table, kind, &menu_states, cx.lang, &mut acts);
-                    table_more(ui, tv, calculated, &menu_states, cx.lang, &mut acts);
-                    let sel = crate::model_view::Sel::Table(table.clone());
-                    if let Some(x) = crate::object_menus::properties_item(ui, sel, cx.lang) {
-                        acts.push(Act::Extra(x));
+                let row = tree_row(ui, 0, Icon::Table, &table, expanded, hidden, true, false);
+                if let Some(r) = row {
+                    if r.clicked() || keyboard::tree_toggle(ui, &r, expanded) {
+                        toggle_open(open, &key);
                     }
-                });
+                    crate::keyboard::context_menu(&r, |ui| {
+                        let kind = TableKind {
+                            hidden,
+                            entered,
+                            calculated,
+                        };
+                        table_menu(ui, &table, kind, &menu_states, cx.lang, &mut acts);
+                        table_more(ui, tv, calculated, &menu_states, cx.lang, &mut acts);
+                        let sel = crate::model_view::Sel::Table(table.clone());
+                        if let Some(x) = crate::object_menus::properties_item(ui, sel, cx.lang) {
+                            acts.push(Act::Extra(x));
+                        }
+                    });
+                }
                 if expanded {
                     let tree_cx = TreeCx {
                         tv,
@@ -1849,7 +1924,31 @@ fn toggle_open(open: &mut BTreeSet<String>, key: &str) {
     }
 }
 
-/// A table, folder or hierarchy row: chevron, icon, name. Click toggles it.
+/// Rows drawn above and below those in view: the arrow keys go from the last one in view to the next.
+const ROWS_AROUND: f32 = 4.0;
+
+/// Passes the place of the next row of the tree, of identifier `id`, when it is out of view: a search in a
+/// large model keeps thousands of rows. The row that has the focus is drawn wherever it is.
+fn passed(ui: &mut Ui, id: Id) -> bool {
+    let top = ui.cursor().min.y;
+    let view = ui.clip_rect();
+    let around = ROWS_AROUND * ROW_H;
+    let near = top + ROW_H >= view.min.y - around && top <= view.max.y + around;
+    if near || ui.memory(|m| m.has_focus(id)) || ui.ctx().is_being_dragged(id) {
+        return false;
+    }
+    ui.allocate_space(vec2(ui.available_width(), ROW_H));
+    true
+}
+
+/// Brings the row of `resp` into view when the keyboard just reached it.
+fn reveal_focused(ui: &Ui, resp: &egui::Response) {
+    if resp.gained_focus() && !ui.clip_rect().contains_rect(resp.rect) {
+        resp.scroll_to_me(None);
+    }
+}
+
+/// A table, folder or hierarchy row: chevron, icon, name. Click toggles it. `None`: out of view.
 #[allow(clippy::too_many_arguments)]
 fn tree_row(
     ui: &mut Ui,
@@ -1860,7 +1959,12 @@ fn tree_row(
     hidden: bool,
     strong: bool,
     drag: bool,
-) -> egui::Response {
+) -> Option<egui::Response> {
+    let id = ui.next_auto_id();
+    if passed(ui, id) {
+        return None;
+    }
+    DRAWN.with(|c| c.set(c.get().saturating_add(1)));
     let t = Tokens::get(ui.ctx());
     let sense = if drag {
         Sense::click_and_drag()
@@ -1868,6 +1972,7 @@ fn tree_row(
         Sense::click()
     };
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), sense);
+    reveal_focused(ui, &resp);
     if resp.hovered() {
         ui.painter().rect_filled(rect, CornerRadius::same(4), t.hover);
     }
@@ -1903,7 +2008,7 @@ fn tree_row(
     );
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TreeItem, true, name));
     widgets::unrolled(ui.ctx(), resp.id, open);
-    resp
+    Some(resp)
 }
 
 /// What a table's tree rows read: the snapshot table, the pane's state and the menus' states.
@@ -1942,8 +2047,8 @@ fn nodes_ui(
                 let renaming = edit.as_ref().is_some_and(|x| x.table == table && x.path == path);
                 if renaming {
                     folder_field(ui, depth, tcx, edit, acts);
-                } else {
-                    let r = tree_row(ui, depth, Icon::Folder, name, expanded, false, false, false);
+                } else if let Some(r) = tree_row(ui, depth, Icon::Folder, name, expanded, false, false, false)
+                {
                     if r.clicked() || keyboard::tree_toggle(ui, &r, expanded) {
                         toggle_open(open, &key);
                     }
@@ -1957,7 +2062,7 @@ fn nodes_ui(
             Node::Hierarchy { name, hidden, levels } => {
                 let key = format!("h:{table}/{name}");
                 let expanded = open.contains(&key) || !q.is_empty();
-                let r = tree_row(
+                let row = tree_row(
                     ui,
                     depth,
                     Icon::Hierarchy,
@@ -1967,34 +2072,36 @@ fn nodes_ui(
                     false,
                     cx.bind.is_ok(),
                 );
-                if r.clicked() || keyboard::tree_toggle(ui, &r, expanded) {
-                    toggle_open(open, &key);
+                if let Some(r) = row {
+                    if r.clicked() || keyboard::tree_toggle(ui, &r, expanded) {
+                        toggle_open(open, &key);
+                    }
+                    if r.drag_started() && cx.bind.is_ok() {
+                        DragAndDrop::set_payload(
+                            ui.ctx(),
+                            Drag::Hierarchy(Hier {
+                                table: table.to_string(),
+                                name: name.clone(),
+                            }),
+                        );
+                    }
+                    crate::keyboard::context_menu(&r, |ui| {
+                        let p = json!({"table": table, "name": name});
+                        let mut hp = p.clone();
+                        hp["hidden"] = json!(!*hidden);
+                        menu_rows(
+                            ui,
+                            cx.lang,
+                            states,
+                            acts,
+                            &[
+                                ("measure.add", json!({"table": table}), None),
+                                ("hierarchy.set", p, Some(cx.lang.t("Rename", "Renommer"))),
+                                ("hierarchy.set", hp, Some(hide_text(*hidden, cx.lang))),
+                            ],
+                        );
+                    });
                 }
-                if r.drag_started() && cx.bind.is_ok() {
-                    DragAndDrop::set_payload(
-                        ui.ctx(),
-                        Drag::Hierarchy(Hier {
-                            table: table.to_string(),
-                            name: name.clone(),
-                        }),
-                    );
-                }
-                crate::keyboard::context_menu(&r, |ui| {
-                    let p = json!({"table": table, "name": name});
-                    let mut hp = p.clone();
-                    hp["hidden"] = json!(!*hidden);
-                    menu_rows(
-                        ui,
-                        cx.lang,
-                        states,
-                        acts,
-                        &[
-                            ("measure.add", json!({"table": table}), None),
-                            ("hierarchy.set", p, Some(cx.lang.t("Rename", "Renommer"))),
-                            ("hierarchy.set", hp, Some(hide_text(*hidden, cx.lang))),
-                        ],
-                    );
-                });
                 if expanded {
                     for f in levels {
                         field_row(ui, depth + 1, f, *hidden, cx, states, acts);
@@ -2182,11 +2289,15 @@ fn field_row(
     states: &[(&'static str, Result<(), String>)],
     acts: &mut Vec<Act>,
 ) {
+    let id = Id::unique(("bicraft-field", &f.table, &f.name, f.measure, depth));
+    if !cx.focus_first.get() && passed(ui, id) {
+        return;
+    }
+    DRAWN.with(|c| c.set(c.get().saturating_add(1)));
     let t = Tokens::get(ui.ctx());
     // with nothing selected, the box makes a new visual (Desktop)
     let can = cx.bind.is_ok();
     let checked = cx.sel.as_ref().is_some_and(|(_, v)| !is_bound(v, f).is_empty());
-    let id = Id::unique(("bicraft-field", &f.table, &f.name, f.measure, depth));
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
     let sense = if cx.bind.is_ok() {
         Sense::click_and_drag()
@@ -2198,6 +2309,7 @@ fn field_row(
         resp.request_focus();
         resp.scroll_to_me(None);
     }
+    reveal_focused(ui, &resp);
     if resp.hovered() {
         ui.painter().rect_filled(rect, CornerRadius::same(4), t.hover);
     }
@@ -2689,7 +2801,7 @@ fn group_note(app: &mut App, ui: &mut Ui, sel: &VisualSel) {
 /// bound to the visual's default role.
 fn toggle_field(app: &mut App, f: &Field) {
     let Some((sel, v)) = selected(app) else {
-        new_visual(app, f, None);
+        new_visual(app, new_visual_for(f), None);
         return;
     };
     let hits = is_bound(&v, f);
@@ -2806,6 +2918,9 @@ fn build_pane(app: &mut App, ui: &mut Ui) {
     let items = items_of(&v);
     let model = app.loaded.as_ref().map(|x| x.snap.clone());
     let mut renaming = app.panes.renaming.take();
+    crate::date_axis::ask(app, &vtype, &items);
+    let moments = app.panes.moments.clone();
+    let mut kept = None;
     let payload = dragging(ui.ctx());
     let mut act: Option<(&'static str, Value)> = None;
     egui::ScrollArea::vertical()
@@ -2820,34 +2935,50 @@ fn build_pane(app: &mut App, ui: &mut Ui) {
                     .color(t.text_dim),
                 );
             }
-            for role in &roles {
+            let wells: Vec<(String, String)> = roles
+                .iter()
+                .map(|r| {
+                    let cap = r.label.clone();
+                    (r.name.clone(), cap.unwrap_or_else(|| caption(&vtype, &r.name, l)))
+                })
+                .collect();
+            for (role, (_, cap)) in roles.iter().zip(&wells) {
                 let in_role: Vec<&Item> = items
                     .iter()
                     .filter(|i| i.role.eq_ignore_ascii_case(&role.name))
                     .collect();
-                let cap = role
-                    .label
-                    .clone()
-                    .unwrap_or_else(|| caption(&vtype, &role.name, l));
                 let well = Well {
                     sel: &sel,
                     role,
-                    cap: &cap,
+                    cap,
                     items: &in_role,
                     edit: &edit,
                     agg: &agg_state,
                     payload: payload.as_ref(),
                     model: model.as_deref(),
                     vtype: &vtype,
+                    wells: &wells,
                     lang: l,
                 };
                 if let Some(a) = well_ui(ui, &well, &mut renaming) {
                     act = Some(a);
                 }
+                if edit.is_ok() && role.name.eq_ignore_ascii_case("Category") {
+                    for (i, it) in in_role.iter().enumerate() {
+                        match crate::date_axis::offer(ui, &moments, &sel, it, i, l) {
+                            Some(Ok(p)) => act = Some((crate::date_axis::COMMAND, p)),
+                            Some(Err(column)) => kept = Some(column),
+                            None => {}
+                        }
+                    }
+                }
                 ui.add_space(6.0);
             }
         });
     app.panes.renaming = renaming;
+    if let Some(column) = kept {
+        crate::date_axis::keep(app, column);
+    }
     match act {
         // the sparkline dialog is the command's form
         Some((id @ ("visual.add_sparkline" | "visual.edit_sparkline"), p)) => crate::form::open(app, id, p),
@@ -2979,7 +3110,8 @@ pub fn visual_label(app: &App, v: &Value) -> String {
         })
         .unwrap_or_else(|| l.t("Custom visual", "Visuel personnalisé").to_string());
     match items_of(v).into_iter().next() {
-        Some(f) if ty.to_lowercase().ends_with("slicer") || ty == "advancedSlicerVisual" => {
+        // (BIcraft's own has its word in the middle of its type)
+        Some(f) if ty.to_lowercase().contains("slicer") => {
             crate::tr!(l, "{name}: {field}", "{name} : {field}", name, field = f.label)
         }
         _ => name,
@@ -3318,6 +3450,8 @@ struct Well<'a> {
     model: Option<&'a Value>,
     /// The visual's type (a matrix offers column and row totals).
     vtype: &'a str,
+    /// Every well of the visual, by its role and its name.
+    wells: &'a [(String, String)],
     lang: Lang,
 }
 
@@ -3526,8 +3660,10 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
             let mut menu_spark = false;
             let mut menu_remove = false;
             let mut menu_move: Option<usize> = None;
+            let mut menu_well: Option<&str> = None;
             let mut menu_cf: Option<(&'static str, &'static str)> = None;
             let mut menu_quick = false;
+            let mut menu_dates: Option<Value> = None;
             let value = matches!(it.kind.as_str(), "measure" | "aggregation");
             let category = matches!(it.kind.as_str(), "column" | "hierarchy_level");
             // Desktop's "Add a sparkline" on a table's or matrix's value, "Edit sparkline" on one
@@ -3555,6 +3691,22 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
                     ui.close();
                 }
                 menu_move = move_items(ui, l, i, w.items.len());
+                // what a drag between two wells does
+                let others = w.wells.iter().filter(|(r, _)| !r.eq_ignore_ascii_case(&it.role));
+                if w.wells.len() > 1 {
+                    ui.menu_button(l.t("Move to", "Déplacer vers"), |ui| {
+                        ui.set_min_width(150.0);
+                        for (role, cap) in others {
+                            if ui.button(cap).clicked() {
+                                menu_well = Some(role);
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+                if w.role.kind != RoleKind::Measure && crate::date_axis::offered(w.model, it) {
+                    menu_dates = crate::date_axis::menu(ui, w.sel, it, i, l);
+                }
                 // Desktop's "Show value as" (a value) and "Show items with no data" (a category)
                 if value {
                     ui.separator();
@@ -3657,6 +3809,9 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
                            "series": it.text, "name": name}),
                 ));
             }
+            if let Some(p) = menu_dates {
+                act = Some((crate::date_axis::COMMAND, p));
+            }
             if menu_quick && let Some(base) = quick_base(it) {
                 act = Some((crate::quick_dialog::QUICK, json!({"base": base})));
             }
@@ -3685,6 +3840,12 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
                 target(&mut p);
                 act = Some(("visual.unbind", p));
             }
+            if let Some(to) = menu_well {
+                let mut p = json!({"page": w.sel.page, "visual": w.sel.visual, "role": it.role,
+                                   "to_role": to, "replace": true});
+                target(&mut p);
+                act = Some(("visual.move_field", p));
+            }
             if let Some(to) = menu_move {
                 let mut p = json!({"page": w.sel.page, "visual": w.sel.visual, "role": it.role,
                                    "to_index": to});
@@ -3693,7 +3854,7 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
             }
         }
         if w.edit.is_ok() {
-            if resp.drag_started() {
+            if resp.dragged() && crate::press::drags(ui.ctx()) {
                 DragAndDrop::set_payload(
                     ui.ctx(),
                     Drag::Bound(Bound {
@@ -3746,12 +3907,18 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
                             .as_deref()
                             .unwrap_or("none")
                             .eq_ignore_ascii_case(code);
-                        let ok = !*numbers || numeric;
+                        // a total the visual already has stays; another is a measure's
+                        let own = on || *code == "none" || !measures_only(w.model);
+                        let ok = own && (!*numbers || numeric);
                         let r = ui.add_enabled(ok, egui::Button::selectable(on, l.t(en, fr)));
-                        let why = l.t(
-                            "the column holds no numbers",
-                            "la colonne ne contient pas de nombres",
-                        );
+                        let why = if own {
+                            l.t(
+                                "the column holds no numbers",
+                                "la colonne ne contient pas de nombres",
+                            )
+                        } else {
+                            no_implicit(l)
+                        };
                         if reason(r, l, &need(Ok(()), ok, why)).clicked() && !on {
                             let mut p = json!({"page": w.sel.page, "visual": w.sel.visual, "role": it.role,
                                                "aggregation": code});
@@ -3773,6 +3940,7 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
     let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), slot_h), Sense::hover());
     let well_rect = Rect::from_min_max(pos2(slot.min.x, top), slot.max);
     let can_take = match w.payload {
+        Some(Drag::Field(f)) if f.measures_only && !f.measure && w.role.kind == RoleKind::Measure => false,
         Some(Drag::Field(f)) => w.edit.is_ok() && (!f.measure || w.role.kind != RoleKind::Grouping),
         Some(Drag::Bound(b)) => {
             w.edit.is_ok()
@@ -3823,14 +3991,31 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
         );
     }
     if hovered && let Some(pos) = pointer(ui) {
-        let slot_i = rows.iter().filter(|r| r.center().y < pos.y).count();
-        let y = rows
-            .get(slot_i)
-            .map_or_else(|| rows.last().map_or(slot.min.y, |r| r.max.y), |r| r.min.y);
-        ui.painter().line_segment(
-            [pos2(well_rect.min.x, y), pos2(well_rect.max.x, y)],
-            Stroke::new(2.0, t.ring),
-        );
+        // a field of this well only changes places there; any other takes the place of one when it is full
+        let own = matches!(w.payload, Some(Drag::Bound(b)) if b.role.eq_ignore_ascii_case(&w.role.name));
+        let under = rows.iter().take_while(|r| r.max.y < pos.y).count();
+        let (slot_i, leaves) = match rows.get(under).or(rows.last()) {
+            Some(r) if full && !own => (under.min(rows.len().saturating_sub(1)), Some(*r)),
+            _ => (rows.iter().filter(|r| r.center().y < pos.y).count(), None),
+        };
+        if let Some(r) = leaves {
+            ui.painter().rect_stroke(
+                r,
+                CornerRadius::same(4),
+                Stroke::new(2.0, t.ring),
+                StrokeKind::Inside,
+            );
+            ui.painter()
+                .hline(r.shrink(6.0).x_range(), r.center().y, Stroke::new(1.5, t.ring));
+        } else {
+            let y = rows
+                .get(slot_i)
+                .map_or_else(|| rows.last().map_or(slot.min.y, |r| r.max.y), |r| r.min.y);
+            ui.painter().line_segment(
+                [pos2(well_rect.min.x, y), pos2(well_rect.max.x, y)],
+                Stroke::new(2.0, t.ring),
+            );
+        }
         if released(ui)
             && let Some(d) = DragAndDrop::take_payload::<Drag>(ui.ctx())
         {
@@ -3861,7 +4046,8 @@ fn move_items(ui: &mut Ui, l: Lang, index: usize, len: usize) -> Option<usize> {
     to
 }
 
-/// The command a drop on well `w` at position `slot` runs.
+/// The command a drop on well `w` at position `slot` runs: on a full one, what is dropped takes the place of the
+/// field there (the engine knows when a well has no room, a legend beside two values included).
 fn drop_on_well(w: &Well<'_>, d: &Drag, slot: usize) -> Option<(&'static str, Value)> {
     match d {
         Drag::Field(f) => {
@@ -3869,7 +4055,7 @@ fn drop_on_well(w: &Well<'_>, d: &Drag, slot: usize) -> Option<(&'static str, Va
             Some((
                 "visual.bind",
                 json!({"page": w.sel.page, "visual": w.sel.visual, "role": w.role.name, "field": text,
-                       "index": slot.min(w.items.len())}),
+                       "index": slot.min(w.items.len()), "replace": true}),
             ))
         }
         Drag::Bound(b) => {
@@ -3880,7 +4066,7 @@ fn drop_on_well(w: &Well<'_>, d: &Drag, slot: usize) -> Option<(&'static str, Va
                 return None;
             }
             let mut p = json!({"page": b.page, "visual": b.visual, "role": b.role,
-                               "to_role": w.role.name, "to_index": to});
+                               "to_role": w.role.name, "to_index": to, "replace": true});
             match &b.field {
                 Some(f) => p["field"] = json!(f),
                 None => p["index"] = json!(b.index),
@@ -3890,7 +4076,7 @@ fn drop_on_well(w: &Well<'_>, d: &Drag, slot: usize) -> Option<(&'static str, Va
         Drag::Hierarchy(h) => Some((
             "visual.bind_hierarchy",
             json!({"page": w.sel.page, "visual": w.sel.visual, "role": w.role.name, "hierarchy": h.name,
-                   "table": h.table, "index": slot.min(w.items.len())}),
+                   "table": h.table, "index": slot.min(w.items.len()), "replace": true}),
         )),
     }
 }
@@ -3910,8 +4096,12 @@ pub fn canvas(app: &mut App, ui: &Ui, resp: &egui::Response, rect: Rect, zoom: f
     let (x, y) = ((pos.x - rect.min.x) / zoom, (pos.y - rect.min.y) / zoom);
     let t = Tokens::of(app.prefs.theme);
     let Some(sel) = crate::menus::visual_at(app, x, y) else {
-        // an empty part of the page: a field makes a new visual there
-        let Drag::Field(f) = d else { return };
+        // an empty part of the page: what is dropped makes a new visual there
+        let made = match d {
+            Drag::Field(f) => new_visual_for(&f),
+            Drag::Hierarchy(h) => new_visual_for_hierarchy(&h),
+            Drag::Bound(_) => return,
+        };
         if ribbon::state(app, "visual.add").is_err() {
             return;
         }
@@ -3923,7 +4113,7 @@ pub fn canvas(app: &mut App, ui: &Ui, resp: &egui::Response, rect: Rect, zoom: f
             StrokeKind::Outside,
         );
         if released(ui) && DragAndDrop::take_payload::<Drag>(ui.ctx()).is_some() {
-            new_visual(app, &f, Some((x, y)));
+            new_visual(app, made, Some((x, y)));
         }
         return;
     };
@@ -3951,7 +4141,7 @@ pub fn canvas(app: &mut App, ui: &Ui, resp: &egui::Response, rect: Rect, zoom: f
                             app,
                             "visual.bind_hierarchy",
                             json!({"page": sel.page, "visual": sel.visual, "role": role.name,
-                                   "hierarchy": h.name, "table": h.table}),
+                                   "hierarchy": h.name, "table": h.table, "replace": true}),
                         );
                     }
                     None => {
@@ -3992,13 +4182,14 @@ pub const NEW_SIZE: (f32, f32) = (400.0, 300.0);
 /// The visual Desktop makes from one field, with nothing selected (Microsoft Learn, "Add
 /// visuals to a report"; black-box checks): a measure or a summarized number column → a
 /// clustered column chart with it as its value, a geography column → a map with it as its
-/// location, any other column → a table. Returns (visual type, role, field text).
-pub fn new_visual_for(f: &Field) -> (&'static str, &'static str, String) {
+/// location, any other column → a table. Returns (visual type, the item of `visual.add`'s `fields`).
+pub fn new_visual_for(f: &Field) -> (&'static str, Value) {
+    let of = |ty, role: &str, text: &str| (ty, json!({"role": role, "field": text}));
     if f.measure {
-        return ("clusteredColumnChart", "Y", f.text.clone());
+        return of("clusteredColumnChart", "Y", &f.text);
     }
     if let Some(function) = summarized(f) {
-        return ("clusteredColumnChart", "Y", format!("{function}({})", f.text));
+        return of("clusteredColumnChart", "Y", &format!("{function}({})", f.text));
     }
     let geo = f.category.as_deref().is_some_and(|c| {
         matches!(
@@ -4014,9 +4205,17 @@ pub fn new_visual_for(f: &Field) -> (&'static str, &'static str, String) {
         )
     });
     if geo {
-        return ("map", "Category", f.text.clone());
+        return of("map", "Category", &f.text);
     }
-    ("tableEx", "Values", f.text.clone())
+    of("tableEx", "Values", &f.text)
+}
+
+/// The visual made from a whole hierarchy: a table with one column per level, as a text column makes a table.
+fn new_visual_for_hierarchy(h: &Hier) -> (&'static str, Value) {
+    (
+        "tableEx",
+        json!({"role": "Values", "hierarchy": h.name, "table": h.table}),
+    )
 }
 
 /// Where a new visual goes on page `page` (a snapshot page) when no point is given, and its size: the first free
@@ -4062,9 +4261,8 @@ pub fn free_place(page: &Value, w: f32, h: f32) -> Rect {
     least.1
 }
 
-/// Makes a new visual from field `f` (Desktop's choice of type, [`new_visual_for`]) on the page
-/// shown, at `at` (report pixels) or the first free spot; it is selected once made.
-fn new_visual(app: &mut App, f: &Field, at: Option<(f32, f32)>) {
+/// Makes a new visual, its type and field as [`new_visual_for`] gives them, on the page shown, at `at` (report pixels) or the first free spot; it is selected once made.
+fn new_visual(app: &mut App, (ty, field): (&str, Value), at: Option<(f32, f32)>) {
     if let Err(why) = ribbon::state(app, "visual.add") {
         app.status = crate::tr!(app.lang, "Unavailable: {why}", "Indisponible : {why}", why);
         return;
@@ -4082,9 +4280,8 @@ fn new_visual(app: &mut App, f: &Field, at: Option<(f32, f32)>) {
         Some((x, y)) => Rect::from_min_size(pos2(x, y), vec2(w, h)),
         None => free_place(&page, w, h),
     };
-    let (ty, role, text) = new_visual_for(f);
     let p = json!({"page": name, "visual_type": ty, "x": r.min.x.round(), "y": r.min.y.round(),
-                   "width": r.width(), "height": r.height(), "fields": [{"role": role, "field": text}]});
+                   "width": r.width(), "height": r.height(), "fields": [field]});
     app.run(
         Call {
             id: "visual.add",
@@ -4107,6 +4304,13 @@ pub fn finish(app: &mut App, ctx: &egui::Context) {
                 None => p["index"] = json!(b.index),
             }
             exec(app, "visual.unbind", p);
+        } else if let Drag::Field(f) = d
+            && f.measures_only
+            && !f.measure
+            && keyboard::over_pane(app, ctx, keyboard::Region::Build)
+        {
+            // a well of values left it: say why
+            app.status = no_implicit(app.lang).to_string();
         }
         return;
     }
@@ -4154,6 +4358,7 @@ mod tests {
             numeric,
             summarize: summarize.map(str::to_string),
             category: None,
+            measures_only: false,
         }
     }
 
@@ -4166,7 +4371,40 @@ mod tests {
             numeric: true,
             summarize: None,
             category: None,
+            measures_only: false,
         }
+    }
+
+    /// In a model that discourages implicit measures, a number column groups or lists its values and never
+    /// takes a total; a measure goes where it went.
+    #[test]
+    fn a_column_takes_no_total_where_implicit_measures_are_discouraged() {
+        let of = |f: Field| Field {
+            measures_only: true,
+            ..f
+        };
+        let amount = of(column("Amount", true, Some("sum")));
+        let chart = [
+            role("Category", RoleKind::Grouping, None),
+            role("Y", RoleKind::Measure, None),
+        ];
+        let none: Vec<(String, String)> = Vec::new();
+        assert_eq!(
+            default_target(&chart, &none, &amount),
+            Some(("Category".into(), "Sales[Amount]".into()))
+        );
+        assert_eq!(
+            default_target(&chart, &none, &of(measure("Total"))),
+            Some(("Y".into(), "[Total]".into()))
+        );
+        let card = [role("Values", RoleKind::Measure, Some(1))];
+        assert_eq!(default_target(&card, &none, &amount), None);
+        assert_eq!(
+            default_target(&card, &none, &of(column("City", false, None))),
+            None
+        );
+        assert_eq!(new_visual_for(&amount).0, "tableEx");
+        assert_eq!(new_visual_for(&amount).1["field"], "Sales[Amount]");
     }
 
     /// Desktop's default wells: a column chart takes a text column on its axis and a number in
@@ -4234,7 +4472,7 @@ mod tests {
             {"name": "h", "data_type": "string", "hidden": true}],
             "measures": [{"name": "Total", "display_folder": "Money"}],
             "hierarchy_levels": [{"name": "H", "levels": [{"name": "L", "column": "b"}]}]});
-        let tree = table_tree(&t, false);
+        let tree = table_tree(&t, false, false);
         let names: Vec<(u8, String)> = tree.iter().map(Node::sort_key).collect();
         assert_eq!(
             names,
@@ -4246,14 +4484,14 @@ mod tests {
         };
         assert!(matches!(kids.first(), Some(Node::Folder(n, _)) if n == "Raw"));
         assert!(tree.iter().any(|n| n.matches("total")));
-        assert_eq!(table_tree(&t, true).len(), 4);
+        assert_eq!(table_tree(&t, true, false).len(), 4);
         // hostile input: nothing breaks
         for bad in [
             json!(null),
             json!({"columns": 3}),
             json!({"name": 1, "hierarchy_levels": [{}]}),
         ] {
-            let _ = table_tree(&bad, true);
+            let _ = table_tree(&bad, true, false);
         }
     }
 
@@ -4307,6 +4545,7 @@ mod tests {
             payload: None,
             model: None,
             vtype: "clusteredColumnChart",
+            wells: &[],
             lang: Lang::En,
         };
         let bound = |index: usize| {
@@ -4330,6 +4569,6 @@ mod tests {
         let (id, p) = drop_on_well(&w, &Drag::Field(column("Amount", true, None)), 1).unwrap();
         assert_eq!(id, "visual.bind");
         assert_eq!(p["field"], "Sum(Sales[Amount])");
-        assert_eq!(p["index"], 1);
+        assert_eq!((&p["index"], &p["replace"]), (&json!(1), &json!(true)));
     }
 }

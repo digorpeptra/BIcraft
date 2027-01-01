@@ -1263,7 +1263,7 @@ fn an_xlsx_export_starts_with_the_applied_filters_row() {
 /// The file of an answer without `out`: `data` in base64.
 fn inline(r: &Value) -> Vec<u8> {
     assert!(r.get("path").is_none(), "{r}");
-    crate::images::base64(r["data"].as_str().unwrap()).unwrap()
+    bicraft_env::encode::unbase64(r["data"].as_str().unwrap()).unwrap()
 }
 
 #[test]
@@ -3202,7 +3202,6 @@ fn an_export_sorted_by_a_value_beside_time_intelligence_writes_the_rows_the_visu
 
 #[test]
 fn an_export_sorted_by_a_value_past_the_grouping_caps_writes_its_first_rows() {
-    let _evaluator = crate::preview::by_evaluator();
     let _deadline = SlowMachine::lift_deadline();
     // the general evaluator takes over 1 ms a group: 3,000 rows are written (more than one block
     // of groups, and than the first rows held), not the 30,000 of a CSV file (the other exports
@@ -3213,10 +3212,8 @@ fn an_export_sorted_by_a_value_past_the_grouping_caps_writes_its_first_rows() {
         .and_then(|v| v.parse::<u32>().ok())
         .map_or(3_000, |n| n.clamp(1, 30_000));
     super::CSV_LIMIT.with(|c| c.set(Some(limit as usize)));
-    // 60,000 groups sorted by their sum of K, beside a measure only the general evaluator
-    // computes (its filter replaces the group's K): refused before; descending, the largest K
-    // first; ascending, every K has a sum, so the rows are counted. Both measures computed over
-    // every cell at once (`preview_eval_cells.rs`), the whole result is held and counted
+    // 60,000 groups sorted by their sum of K, beside a measure whose filter replaces the group's K: descending, the
+    // largest K first; all the rows are counted
     let mut s = shop();
     add_scrambled(&mut s, "Huge", 60_000);
     add_measure(&mut s, "Huge", "SumK", "SUM(Huge[K])");
@@ -3230,12 +3227,7 @@ fn an_export_sorted_by_a_value_past_the_grouping_caps_writes_its_first_rows() {
             {"role": "Values", "field": "[OfK1]"},
         ]),
     );
-    for (dir, cells, total) in [
-        ("desc", false, None),
-        ("asc", false, Some(60_000)),
-        ("desc", true, Some(60_000)),
-    ] {
-        crate::preview::set_cells_off(!cells);
+    for dir in ["desc", "asc"] {
         run(
             &mut s,
             "visual.set_sort",
@@ -3254,7 +3246,7 @@ fn an_export_sorted_by_a_value_past_the_grouping_caps_writes_its_first_rows() {
                 r["truncated"].as_bool(),
                 r["total_rows"].as_u64()
             ),
-            (Some(u64::from(limit)), Some(true), total),
+            (Some(u64::from(limit)), Some(true), Some(60_000)),
             "{dir}: {r}"
         );
         let ks: Vec<u32> = (0..limit)
@@ -3266,7 +3258,6 @@ fn an_export_sorted_by_a_value_past_the_grouping_caps_writes_its_first_rows() {
             .collect();
         assert!(read_csv(&out)[1..] == want[..], "{dir}: the first rows differ");
     }
-    crate::preview::set_cells_off(false);
     super::CSV_LIMIT.with(|c| c.set(None));
 }
 
@@ -3336,24 +3327,20 @@ fn an_export_lists_the_blank_row_in_the_cells_of_its_blank_group() {
             "visual.set_sort",
             json!({"page": "Main", "visual": v, "field": "[Bought]", "direction": dir}),
         );
-        let [at_once, one_by_one] = [false, true].map(|off| {
-            let out = tmp(&format!("blank_group_{dir}_{off}.csv"));
+        let [shown, judged] = [true, false].map(|plan| {
+            let out = tmp(&format!("blank_group_{dir}_{plan}.csv"));
             run(&mut s, "dax.clear_cache", json!({}));
             crate::preview::set_export_caps(Some(1), None);
-            crate::preview::set_cells_off(off);
-            let r = s.execute(
-                "visual.export_data",
-                &json!({"visual": v, "out": out.display().to_string()}),
-            );
-            crate::preview::set_cells_off(false);
+            let p = json!({"visual": v, "out": out.display().to_string()});
+            let r = crate::preview::asked_of(plan, || s.execute("visual.export_data", &p));
             crate::preview::set_export_caps(None, None);
             r.unwrap_or_else(|e| panic!("{dir}: {e}"));
             read_csv(&out)
         });
         let blank = |rows: &[Vec<String>]| rows.iter().find(|r| r[0].is_empty()).cloned();
-        assert!(blank(&one_by_one).is_some());
-        assert_eq!(blank(&at_once), blank(&one_by_one), "{dir}");
-        assert_eq!(at_once, one_by_one, "{dir}");
+        assert!(blank(&judged).is_some());
+        assert_eq!(blank(&shown), blank(&judged), "{dir}");
+        assert_eq!(shown, judged, "{dir}");
     }
 }
 
@@ -3413,78 +3400,6 @@ fn an_ascending_export_past_the_grouping_caps_finds_its_blank_values_among_every
         })
         .collect();
     assert!(read_csv(&out)[1..] == want[..], "the first rows differ");
-}
-
-/// The same by the plan by blocks, which makes every group at once: the first rows both ways, and all of them counted.
-#[test]
-fn an_export_sorted_by_a_value_writes_its_first_rows_by_blocks() {
-    super::CSV_LIMIT.with(|c| c.set(Some(200)));
-    let mut s = shop();
-    add_scrambled(&mut s, "Huge", 60_000);
-    add_measure(&mut s, "Huge", "SumK", "SUM(Huge[K])");
-    add_measure(&mut s, "Huge", "OfK1", "CALCULATE(SUM(Huge[K]), Huge[K] = 1)");
-    let fields = ["Huge[K]", "[SumK]", "[OfK1]"].map(|f| json!({"role": "Values", "field": f}));
-    let v = add_visual(&mut s, "tableEx", json!(fields));
-    for (dir, first) in [("desc", 59_999i64), ("asc", 0)] {
-        let sort = json!({"page": "Main", "visual": v, "field": "[SumK]", "direction": dir});
-        run(&mut s, "visual.set_sort", sort);
-        let out = tmp(&format!("huge_by_blocks_{dir}.csv"));
-        let p = json!({"visual": v, "out": out.display().to_string()});
-        crate::preview::by_blocks(|| {
-            let r = run(&mut s, "visual.export_data", p);
-            assert_eq!(
-                (&r["rows"], &r["total_rows"]),
-                (&json!(200), &json!(60_000)),
-                "{dir}: {r}"
-            );
-        });
-        let way = if first == 0 { 1 } else { -1 };
-        for (i, row) in (0i64..).zip(&read_csv(&out)[1..]) {
-            let k = (first + way * i).to_string();
-            assert_eq!(row, &[k.clone(), k, "1".into()], "{dir}: row {i}");
-        }
-    }
-    super::CSV_LIMIT.with(|c| c.set(None));
-}
-
-#[test]
-fn an_export_stops_evaluating_its_groups_at_its_time_budget() {
-    let _evaluator = crate::preview::by_evaluator();
-    // a budget of no time: the first row is made, then the export stops and says so, instead of
-    // evaluating every group
-    let mut s = shop();
-    add_scrambled(&mut s, "Huge", 60_000);
-    add_measure(&mut s, "Huge", "OfK1", "CALCULATE(SUM(Huge[K]), Huge[K] = 1)");
-    let v = add_visual(
-        &mut s,
-        "tableEx",
-        json!([{"role": "Values", "field": "Huge[K]"}, {"role": "Values", "field": "[OfK1]"}]),
-    );
-    let out = tmp("stopped.csv");
-    // group by group: computed over every cell at once, the measure needs no such budget
-    crate::preview::set_cells_off(true);
-    crate::preview::set_export_caps(None, Some(std::time::Duration::ZERO));
-    let r = s.execute(
-        "visual.export_data",
-        &json!({"visual": v, "out": out.display().to_string()}),
-    );
-    crate::preview::set_export_caps(None, None);
-    crate::preview::set_cells_off(false);
-    let r = r.unwrap_or_else(|e| panic!("{e}"));
-    let rows = r["rows"].as_u64().unwrap();
-    assert!((1..30_000).contains(&rows), "{r}");
-    assert_eq!(r["truncated"].as_bool(), Some(true), "{r}");
-    assert!(r["total_rows"].is_null(), "{r}");
-    assert!(
-        r["warnings"][0].as_str().unwrap().contains("took more than 0 s"),
-        "{r}"
-    );
-    // the rows written are the first ones: K from 0, each K's value 1
-    let csv = read_csv(&out);
-    assert_eq!(csv.len() as u64, rows + 1);
-    for (k, row) in csv[1..].iter().enumerate() {
-        assert_eq!(row, &vec![k.to_string(), "1".to_string()]);
-    }
 }
 
 #[test]
@@ -3899,8 +3814,7 @@ fn first_underlying(measures: &[&str], rows: usize, cap: Option<usize>) -> (Vec<
     super::set_rows(Some(rows));
     crate::preview::set_export_caps(cap, None);
     crate::preview::rows_made();
-    let mut r = Err(String::new());
-    crate::preview::by_blocks(|| r = s.execute("visual.export_data", &p));
+    let r = s.execute("visual.export_data", &p);
     crate::preview::set_export_caps(None, None);
     super::set_rows(None);
     let made = crate::preview::rows_made();
@@ -3964,4 +3878,74 @@ fn a_file_being_written_stops_when_its_caller_left() {
         stopped: &left,
     };
     assert_eq!(super::xlsx(&sheet).err().as_deref(), Some(crate::CANCELLED));
+}
+
+/// Moments that differ by a fraction of a second, or by their time on one day: each is written with its fraction in the data and
+/// in the files, and a click on one filters by that one (G532).
+#[test]
+fn a_moment_keeps_its_fraction_of_a_second() {
+    let mut s = shop();
+    let runs = "#table({\"At\", \"Ms\"}, {{#datetime(2024, 1, 31, 23, 59, 59.5), 1}, {#datetime(2024, 1, 31, 23, 59, 59.25), 2}, \
+                {#datetime(2024, 1, 31, 8, 0, 0), 4}, {#datetime(2024, 1, 31, 8, 0, 0.123), 8}, {#datetime(2024, 1, 31, 0, 0, 0), 16}})";
+    let table = json!({"name": "Runs", "partition": {"source_type": "m", "expression": runs}});
+    run(&mut s, "table.add", table);
+    for (name, ty) in [("At", "dateTime"), ("Ms", "int64")] {
+        run(
+            &mut s,
+            "column.add",
+            json!({"table": "Runs", "name": name, "data_type": ty}),
+        );
+    }
+    add_measure(&mut s, "Runs", "Sum", "SUM(Runs[Ms])");
+    let fields = json!([{"role": "Values", "field": "Runs[At]"}, {"role": "Values", "field": "[Sum]"}]);
+    let v = add_visual(&mut s, "tableEx", fields);
+    let slicer = add_visual(&mut s, "slicer", json!([{"role": "Values", "field": "Runs[At]"}]));
+    let card = add_visual(&mut s, "card", json!([{"role": "Values", "field": "[Sum]"}]));
+
+    let want = [
+        ("2024-01-31", 16),
+        ("2024-01-31T08:00:00", 4),
+        ("2024-01-31T08:00:00.123", 8),
+        ("2024-01-31T23:59:59.250", 2),
+        ("2024-01-31T23:59:59.500", 1),
+    ];
+    let mut rows: Vec<Value> = shown(&s, &v)["rows"].as_array().unwrap().clone();
+    rows.sort_by_key(|r| r[0].as_str().unwrap().to_string());
+    assert_eq!(json!(rows), json!(want));
+
+    let file = |s: &mut Session, name: &str| {
+        let out = tmp(name);
+        run(
+            s,
+            "visual.export_data",
+            json!({"visual": v, "out": out.display().to_string()}),
+        );
+        out
+    };
+    let csv = read_csv(&file(&mut s, "moments.csv"));
+    let of = |sum: &str| csv.iter().find(|r| r[1] == sum).unwrap()[0].clone();
+    assert_eq!(of("1"), "2024-01-31 23:59:59.500");
+    assert_eq!(of("4"), "2024-01-31 08:00:00");
+    let book = read_xlsx(&file(&mut s, "moments.xlsx"));
+    let of = |sum: &str| {
+        book.iter().find(|r| r[1] == sum).unwrap()[0]
+            .parse::<f64>()
+            .unwrap()
+    };
+    let apart = (of("1") - of("2")) * 86_400.0;
+    assert!((apart - 0.25).abs() < 1e-3, "{apart}");
+
+    for (at, sum) in want {
+        let toggle = json!({"action": "slicer_toggle", "page": "Main", "visual": slicer, "value": at});
+        run(&mut s, "view.interact", toggle);
+        assert_eq!(shown(&s, &card)["rows"], json!([[sum]]), "{at}");
+    }
+    let clear = json!({"action": "slicer_clear", "page": "Main", "visual": slicer});
+    run(&mut s, "view.interact", clear);
+    // the records behind a point are read by a DAX literal of the moment
+    for (at, sum) in want {
+        let point = json!({"page": "Main", "visual": v, "point": [{"c": 0, "v": at}]});
+        let r = run(&mut s, "visual.records", point);
+        assert_eq!(r["row_count"], 1, "{at} {sum}: {r}");
+    }
 }

@@ -2,7 +2,7 @@
 
 BIcraft reads files from anyone and, with `bicraft-cli serve`, answers requests from a network. We
 treat both as hostile ([AGENTS.md](AGENTS.md) §3), and we want to hear about every way around
-that. [docs/dev/threat-model.md](docs/dev/threat-model.md) says which threats BIcraft handles, how,
+that. [security.md](docs/dev/security.md) says which threats BIcraft handles, how,
 and what it leaves out.
 
 ## Reporting a vulnerability
@@ -16,7 +16,7 @@ and what it leaves out.
   small as you can. **Never send client files or real Power BI files authored by others**, even
   privately; describe their shape instead.
 - If you found the problem with a fuzzer, include the input and the target (`fuzz/`,
-  [docs/dev/fuzzing.md](docs/dev/fuzzing.md)).
+  [docs/dev/checks.md](docs/dev/checks.md#where-a-crash-goes)).
 
 We aim to acknowledge a report within a week, agree a fix and a disclosure date with you, and
 credit you in the advisory unless you prefer not to be named. Please give us a reasonable time to

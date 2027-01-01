@@ -21,7 +21,7 @@ use bicraft_engine::{Session, batch_refs};
 use serde_json::{Map, Value, json};
 
 /// Gives back to the system the memory queries free, which the system's allocator keeps
-/// (docs/dev/beyond-ram.md, "What the allocator keeps").
+/// (docs/dev/memory-and-files.md, "What the allocator keeps").
 #[cfg(target_os = "linux")]
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -55,6 +55,7 @@ mod refresh_cmd;
 mod render_cmd;
 mod serve_cmd;
 mod setup;
+mod stop;
 #[cfg(test)]
 #[path = "../../../testsupport/tempdir.rs"]
 mod tempdir;
@@ -92,7 +93,7 @@ fn hint(args: &[String], msg: &str) -> String {
 }
 
 /// Has the allocator of a server give back what is freed sooner than a program of one user needs: a second after, not four, and
-/// by pages of 4 KiB, not of 2 MiB alone (docs/dev/beyond-ram.md, "What the allocator keeps").
+/// by pages of 4 KiB, not of 2 MiB alone (docs/dev/memory-and-files.md, "What the allocator keeps").
 fn keep_little() {
     #[cfg(target_os = "linux")]
     {
@@ -213,7 +214,10 @@ fn dispatch(args: &[String]) -> u8 {
         bicraft_engine::network::follow_saved();
     }
     let result = match cli_args::check(args) {
-        Ok(cli_args::Asked::Run) => run_subcommand(args, rest),
+        Ok(cli_args::Asked::Run) => {
+            let name = args.first().map_or("", String::as_str);
+            stop::run(name, || run_subcommand(args, rest))
+        }
         Ok(cli_args::Asked::Help(of)) => {
             outln!("{}", cli_args::help(&of));
             Ok(OK)
@@ -447,6 +451,7 @@ fn run(args: &[String]) -> Result<u8, Failure> {
     match session.batch_with_refs(steps, &names, atomic) {
         Ok(results) => {
             print_json(&json!({"results": results}));
+            session.keep_what_was_found();
             Ok(OK)
         }
         Err((i, e, results)) => {
@@ -603,6 +608,7 @@ fn dax_query(args: &[String]) -> Result<u8, Failure> {
         .execute("dax.evaluate", &Value::Object(params))
         .map_err(|e| (INVALID, e))?;
     print_json(&v);
+    session.keep_what_was_found();
     Ok(OK)
 }
 

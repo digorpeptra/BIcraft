@@ -8,7 +8,7 @@ use std::path::Path;
 use bicraft_engine::Session;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::{Value, json};
 
 use super::backstage_tests::{engine_shell, steps};
@@ -280,7 +280,7 @@ fn insert_an_image_through_the_dialog_and_the_workspace() {
     let (id, p) = last_sent(&h);
     assert_eq!(id, "image.add");
     assert_eq!(p["name"], "logo.png");
-    assert_eq!(p["data"], crate::rich::base64(PNG));
+    assert_eq!(p["data"], bicraft_env::encode::base64(PNG));
     let img = find(&h, "image").unwrap();
     assert_eq!(
         h.state().cmd.visual.as_ref().unwrap().visual,
@@ -329,6 +329,93 @@ fn insert_an_image_through_the_dialog_and_the_workspace() {
     let (id, p) = last_sent(&b);
     assert_eq!((id, p["path"].as_str()), ("image.add", Some(path.as_str())));
     assert_eq!(p["name"], "brand.png");
+    // or a file of the user's computer, sent from the page (G52); a dialog the browser closed without a word does not
+    // keep the next one from opening
+    let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+    let times = asked.clone();
+    b.state_mut().shell.upload = Some(Box::new(move |_, _, exts, _, slot| {
+        assert!(exts.contains(&"png"));
+        times.set(times.get() + 1);
+        if times.get() > 1 {
+            let (name, bytes) = ("mine.png".to_string(), PNG.to_vec());
+            *slot.borrow_mut() = Some(crate::shell::Picked::File { name, bytes });
+        }
+    }));
+    for _ in 0..2 {
+        b.get_all_by_role(egui::accesskit::Role::Button)
+            .find(|n| n.accesskit_node().label().as_deref() == Some("Image"))
+            .unwrap()
+            .click();
+        steps(&mut b, 3);
+        b.get_by_label("From this computer…").click();
+        steps(&mut b, 3);
+    }
+    steps(&mut b, 3);
+    assert_eq!(asked.get(), 2);
+    let (id, p) = last_sent(&b);
+    assert_eq!((id, p["name"].as_str()), ("image.add", Some("mine.png")));
+    assert_eq!(p["data"], crate::rich::base64(PNG));
+}
+
+/// A button's picture, from the card of the Format pane: chosen, scaled, taken away, in the state
+/// the pane edits.
+#[test]
+fn a_button_is_given_a_picture_of_ones_own() {
+    let mut h = open_with(Caps::DESKTOP, |app| {
+        app.shell.pick_image = Some(Box::new(|_, slot| {
+            *slot.borrow_mut() = Some(Some(Ok(("star.png".to_string(), PNG.to_vec()))));
+        }));
+    });
+    tab(&mut h, "Insert");
+    h.get_by_label("Buttons").click();
+    steps(&mut h, 3);
+    h.get_by_label("Blank").click();
+    steps(&mut h, 3);
+    until(&mut h, "the button", |a| {
+        a.loaded
+            .as_ref()
+            .is_some_and(|l| l.snap.to_string().contains("\"actionButton\""))
+    });
+    let sel = h.state().cmd.visual.clone().unwrap();
+    crate::rich::open_button_image(h.state_mut(), &sel, "icon", "hover");
+    steps(&mut h, 3);
+    assert!(h.query_by_label("Remove image").is_none(), "there is none yet");
+    h.get_by_label("Choose image…").click();
+    steps(&mut h, 3);
+    let icon = |a: &App| {
+        let snap = &a.loaded.as_ref()?.snap;
+        let pages = snap.pointer("/report/pages")?.as_array()?;
+        let all = pages
+            .iter()
+            .flat_map(|p| p["visuals"].as_array().into_iter().flatten());
+        let b = all.into_iter().find(|v| v["type"] == "actionButton")?;
+        b.pointer("/button/states/hover/icon_image/fit")?
+            .as_str()
+            .map(str::to_string)
+    };
+    until(&mut h, "the icon", |a| icon(a).is_some());
+    let (id, p) = last_sent(&h);
+    assert_eq!(id, "image.set");
+    assert_eq!(
+        (&p["part"], &p["state"], &p["name"]),
+        (&json!("icon"), &json!("hover"), &json!("star.png"))
+    );
+    crate::rich::open_button_image(h.state_mut(), &sel, "icon", "hover");
+    steps(&mut h, 3);
+    h.get_by_label("Remove image").click();
+    steps(&mut h, 3);
+    until(&mut h, "no icon", |a| icon(a).is_none());
+    assert_eq!(last_sent(&h).1["remove"], true);
+    // the pane has the row on both cards of a button, and on no navigator
+    for (vtype, n) in [("actionButton", 2), ("pageNavigator", 0)] {
+        let cards = crate::format_pane::visual_cards(vtype);
+        let rows = cards
+            .iter()
+            .flat_map(|c| c.sections.iter())
+            .flat_map(|s| s.props.iter());
+        let runs = rows.filter(|p| matches!(p.ctl, crate::format_pane::Ctl::RunWith("image.set", ..)));
+        assert_eq!(runs.count(), n, "{vtype}");
+    }
 }
 
 #[test]
@@ -472,7 +559,7 @@ fn page_background_and_size() {
     steps(&mut h, 3);
     let (id, p) = last_sent(&h);
     assert_eq!((id, p["page"].as_str()), ("page.format", Some(page.as_str())));
-    assert_eq!(p["background_image"], crate::rich::base64(PNG));
+    assert_eq!(p["background_image"], bicraft_env::encode::base64(PNG));
 }
 
 /// The editor's toolbar and the windows draw the same frames in the desktop and the browser.
@@ -605,7 +692,7 @@ fn insert_shapes_menu_and_the_shape_cards() {
         "the new shape is selected"
     );
     // the Format visual tab: the shape's own cards
-    h.get_by_role_and_label(Role::Button, "Format visual").click();
+    h.get_by_role_and_label(Role::Tab, "Format visual").click();
     steps(&mut h, 3);
     h.get_by_label("Visual cards").click();
     steps(&mut h, 6);

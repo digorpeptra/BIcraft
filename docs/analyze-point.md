@@ -49,7 +49,8 @@ names the `page`, the `visual` and the `point`, such as `[{"c": 0, "v": "North"}
 
 Power BI's **Key influencers** visual is computed by Power BI's own models. BIcraft shows its outline and says that it
 does not reproduce the figures. `bicraft-cli render Sales.pbix --key-influencers estimate --out pages/` draws BIcraft's
-own estimate in its place, marked as such.
+own estimate in its place, marked as such. When the visual's counts are on, **Sort by** under the list puts the influencers in
+the order of their impact or of their count.
 
 ## Limits
 

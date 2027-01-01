@@ -2,7 +2,7 @@
 //! does, so a native front end (`apps/bicraft-desktop`) behaves like the live viewer. The
 //! regions and their actions are the ones `crates/view/src/page.html` registers (`ixHit`,
 //! `ixMark`, `ixRect`, `slActs`): the same `view.interact` actions
-//! (`docs/dev/view-snapshot.md`, "Interactions"), the same tooltip rows. Rules stay in the engine:
+//! (`docs/dev/interface.md`, "Selecting data points"), the same tooltip rows. Rules stay in the engine:
 //! a hit only says what was clicked.
 
 use std::cell::RefCell;
@@ -301,11 +301,13 @@ pub enum HitAction {
     Send { action: Arc<Value>, ctrl: bool },
     /// The front end asks for more first: `{"kind": "dropdown" | "range" | "relative" |
     /// "text", "page", "visual", …}` (the viewer's popups: `slDropPopup`, `slRangePopup`,
-    /// `slRelativePopup`, `slTextPopup`).
+    /// `slRelativePopup`, `slTextPopup`); `"sort"` and `"filters"`, the buttons over a table: its sort menu, and
+    /// the Filters pane on it.
     Popup(Value),
     /// No click action of its own; a right click opens a menu about it: `{"kind": "matrix_row",
     /// "page", "visual", "path": [values], "open": bool|null}` (a matrix row header); `"kind":
-    /// "event", "link": string}`: a mark of events over a line chart and the web address it opens.
+    /// "event", "link": string, "events": [{"title", "date", …}]}`: a mark of events over a line chart, the web address it
+    /// opens and the events it stands for.
     Menu(Value),
 }
 
@@ -401,10 +403,10 @@ impl Hit {
         }
     }
 
-    pub(crate) fn moved(&self, dx: f32, dy: f32) -> Hit {
+    pub(crate) fn moved(self, dx: f32, dy: f32) -> Hit {
         Hit {
             shape: self.shape.moved(dx, dy),
-            ..self.clone()
+            ..self
         }
     }
 
@@ -443,6 +445,12 @@ impl Hit {
                 m.insert(k.into(), x);
             }
         }
+        // the app lays a Gantt's controls where its body is drawn
+        if let HitAction::Menu(Value::Object(m)) = &mut action
+            && m.get("kind").and_then(Value::as_str) == Some("gantt_view")
+        {
+            m.insert("reversed".into(), Value::Bool(true));
+        }
         Hit {
             shape: self.shape.mirrored(axis),
             action,
@@ -465,8 +473,8 @@ impl Hit {
         }
     }
 
-    /// The hit as the live viewer's page reads it (`drawing.hits`, docs/dev/view-snapshot.md
-    /// "BIcraft visuals"): its shape (`rect`, `circle` or `poly`; a sector as its bounds), the
+    /// The hit as the live viewer's page reads it (`drawing.hits`, docs/dev/interface.md
+    /// "The older HTML page"): its shape (`rect`, `circle` or `poly`; a sector as its bounds), the
     /// `view.interact` action of a click and whether Ctrl adds, the tooltip rows, and a slicer
     /// item's `check` (G175). A `scroll_view` region (#35) comes as its shape and its `scroll`
     /// data, where the page lays its scroll bar, and a slicer's box as its `popup`, which the page
@@ -598,6 +606,10 @@ pub struct Scope {
     pub selected: Vec<Point>,
     /// The keys of their values ([`sel_key`], by `identity`).
     selected_keys: Vec<Vec<(usize, SelKey)>>,
+    /// The data rows they match, and the parts of a heat map they came from (`interaction.selected`): a
+    /// scatter chart's points and cells are told by them. `None` without a selection.
+    pub(crate) selected_rows: Option<std::sync::Arc<std::collections::HashSet<usize>>>,
+    pub(crate) selected_parts: Option<Vec<Value>>,
     /// Which texts are one value in the model's language.
     identity: TextIdentity,
     /// The small-multiple panel being drawn: the visual's split data column and the panel's
@@ -664,6 +676,15 @@ impl Ix {
                     .collect()
             })
             .collect();
+        let selected = get(get(v, "interaction"), "selected");
+        s.selected_rows = get(selected, "rows")
+            .as_array()
+            .filter(|_| !s.selected.is_empty())
+            .map(|l| {
+                let of = |r: &Value| r.as_u64().and_then(|r| usize::try_from(r).ok());
+                std::sync::Arc::new(l.iter().filter_map(of).collect())
+            });
+        s.selected_parts = (!s.selected.is_empty()).then(|| arr(get(selected, "parts")).to_vec());
         s.identity = identity;
         s.selected_keys = s.selected.iter().map(|p| keys_of(identity, p)).collect();
     }
@@ -717,6 +738,15 @@ impl Ix {
                     Some((_, pv)) => pv == v,
                 })
         }))
+    }
+
+    /// The first `most` data rows the visual's own selection holds, in their order.
+    pub(crate) fn rows_selected(&self, most: usize) -> Vec<usize> {
+        let s = self.scope.borrow();
+        let mut rows: Vec<usize> = s.selected_rows.iter().flat_map(|r| r.iter().copied()).collect();
+        rows.sort_unstable();
+        rows.truncate(most);
+        rows
     }
 
     /// The opacity of a data point: [`DIM`] when the selection leaves it out.
@@ -1064,7 +1094,7 @@ pub fn cd_tip(cd: &ChartData, i: usize, j: usize, ctx: &Ctx<'_>) -> Vec<(String,
     };
     rows.push((label, fmt(se.vals.get(i).copied().flatten())));
     if let Some(h) = se.hvals.as_ref().map(|h| h.get(i).copied().flatten()) {
-        rows.push((highlighted(ctx), fmt(h)));
+        rows.push((ctx.own("highlighted"), fmt(h)));
     }
     rows.extend(err_tip(se, i, ctx));
     rows
@@ -1083,18 +1113,11 @@ fn err_tip(se: &crate::data::Series, i: usize, ctx: &Ctx<'_>) -> Vec<(String, St
     let (up, down) = crate::error_text::texts(how, v, u, l, &|x| cell_as(&json!(x), &se.cf(i), ctx), &|x| {
         ctx.loc.percent(x, 0, 1)
     });
-    let fr = ctx.ui_lang == "fr";
     let ranged = how == crate::error_text::BoundFormat::Range && u.is_some() && l.is_some();
-    let upper = match (ranged, fr) {
-        (true, false) => "Error range",
-        (true, true) => "Plage d'erreur",
-        (false, false) => "Upper bound",
-        (false, true) => "Borne supérieure",
-    };
-    let lower = if fr { "Borne inférieure" } else { "Lower bound" };
-    [(upper, up), (lower, down)]
+    let upper = if ranged { "error_range" } else { "error_upper" };
+    [(upper, up), ("error_lower", down)]
         .into_iter()
-        .filter_map(|(name, t)| Some((name.to_string(), t?)))
+        .filter_map(|(name, t)| Some((ctx.own(name), t?)))
         .collect()
 }
 
@@ -1120,7 +1143,8 @@ pub fn line_tip(
             break;
         }
         rows.push((se.name.clone(), cell_as(&json!(x), &se.cf(i), ctx)));
-        marks.push(Some([se.color.0, se.color.1, se.color.2]));
+        let color = se.color.shown();
+        marks.push(Some([color.0, color.1, color.2]));
         for row in err_tip(se, i, ctx) {
             if rows.len() >= max {
                 break;
@@ -1132,21 +1156,11 @@ pub fn line_tip(
             && rows.len() < max
         {
             let part = h.map_or_else(|| ctx.blank(), |h| cell_as(&json!(h), &se.cf(i), ctx));
-            rows.push((highlighted(ctx), part));
+            rows.push((ctx.own("highlighted"), part));
             marks.push(None);
         }
     }
     (head, rows, marks)
-}
-
-/// The label of a tooltip's highlighted part.
-fn highlighted(ctx: &Ctx<'_>) -> String {
-    if ctx.ui_lang == "fr" {
-        "Surligné"
-    } else {
-        "Highlighted"
-    }
-    .to_string()
 }
 
 /// A cell as the viewer's `fmtCell` writes it.

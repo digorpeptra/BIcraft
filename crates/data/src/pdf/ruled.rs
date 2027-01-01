@@ -825,7 +825,7 @@ impl Sheet<'_> {
         for (key, held) in groups {
             if enforce {
                 for line in layout::lines(held) {
-                    line.cells.iter().for_each(|c| put(key, &c.text));
+                    line.in_order().for_each(|c| put(key, &c.text));
                 }
                 continue;
             }
@@ -833,7 +833,7 @@ impl Sheet<'_> {
             let one_row = self.lines_of_one_row(&lines);
             for line in &lines {
                 let y = Glyph::middle_height(line.y, line.size);
-                for run in &line.cells {
+                for run in line.in_order() {
                     let Some(cell) = at(run.first, y) else { continue };
                     let cell = self.cell_of(cell, line.cells.len() == 1, &cells);
                     // the top of a cell merged over rows

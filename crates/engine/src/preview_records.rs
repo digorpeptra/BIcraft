@@ -41,6 +41,7 @@
 //! reach) is named in `not_applied`, the condition written out after the reason.
 
 use bicraft_daxlang::{column_ref, quote_table, text_literal};
+use bicraft_model::NameCase;
 use bicraft_model::SemanticModel;
 use bicraft_report::{Page, Report, Visual};
 
@@ -81,24 +82,7 @@ fn literal(v: &Val) -> Option<String> {
         Val::Num(_) => return None,
         Val::Text(t) => text_literal(t),
         Val::Bool(b) => if *b { "TRUE()" } else { "FALSE()" }.to_string(),
-        Val::Date(d) => {
-            if !d.is_finite() || d.abs() > 3_000_000.0 {
-                return None;
-            }
-            let days = d.floor();
-            let secs = ((d - days) * 86_400.0).round() as i64;
-            let (y, m, dd) = bicraft_locale::calendar::civil_from_serial(days as i64);
-            if secs == 0 {
-                format!("DATE({y}, {m}, {dd})")
-            } else {
-                format!(
-                    "(DATE({y}, {m}, {dd}) + TIME({}, {}, {}))",
-                    secs / 3600,
-                    secs / 60 % 60,
-                    secs % 60
-                )
-            }
-        }
+        Val::Date(d) => return super::filters::date_dax(*d),
     })
 }
 
@@ -228,9 +212,9 @@ pub(crate) fn reaches(model: &SemanticModel, from: &str, to: &str) -> bool {
                 |r: &&bicraft_model::Relationship| r.is_active && !crate::storage_mode::is_limited(model, r);
             for r in model.relationships.iter().filter(regular) {
                 // the many (from) side reads the one (to) side; a one-to-one both ways
-                let step = if r.from_table.eq_ignore_ascii_case(t) && !is(&r.to_cardinality, "many") {
+                let step = if r.from_table.same_name(t) && !is(&r.to_cardinality, "many") {
                     Some(r.to_table.as_str())
-                } else if r.to_table.eq_ignore_ascii_case(t)
+                } else if r.to_table.same_name(t)
                     && is(&r.from_cardinality, "one")
                     && !is(&r.to_cardinality, "many")
                 {
@@ -241,7 +225,7 @@ pub(crate) fn reaches(model: &SemanticModel, from: &str, to: &str) -> bool {
                 if let Some(n) = step
                     && !seen.iter().any(|x| x.eq_ignore_ascii_case(n))
                 {
-                    if n.eq_ignore_ascii_case(to) {
+                    if n.same_name(to) {
                         return true;
                     }
                     seen.push(n);
@@ -268,9 +252,9 @@ fn filters(model: &SemanticModel, from: &str, to: &str) -> bool {
         for r in model.relationships.iter().filter(|r| r.is_active) {
             let both = is(&r.cross_filtering_behavior, "bothDirections")
                 || is(&r.from_cardinality, "one") && !is(&r.to_cardinality, "many");
-            let next = if r.to_table.eq_ignore_ascii_case(t) {
+            let next = if r.to_table.same_name(t) {
                 r.from_table.as_str()
-            } else if both && r.from_table.eq_ignore_ascii_case(t) {
+            } else if both && r.from_table.same_name(t) {
                 r.to_table.as_str()
             } else {
                 continue;
@@ -386,9 +370,16 @@ fn members(rows: &[Vec<Val>]) -> Option<String> {
     Some(rows.iter().map(row).collect::<Option<Vec<_>>>()?.join(", "))
 }
 
+/// The list of values `c` as a filter table; `None`: another condition, or too long a list.
+pub(super) fn listed(c: &Cond) -> Option<String> {
+    let Cond::In { exprs, rows } = c else { return None };
+    let columns: Vec<String> = exprs.iter().map(plain).collect::<Result<_, _>>().ok()?;
+    Some(format!("TREATAS({{{}}}, {})", members(rows)?, columns.join(", ")))
+}
+
 /// Whether table `t` is read live from its source.
 pub(crate) fn is_live(model: &SemanticModel, t: &str) -> bool {
-    let table = model.tables.iter().find(|x| x.name.eq_ignore_ascii_case(t));
+    let table = model.tables.iter().find(|x| x.name.same_name(t));
     table.is_some_and(|x| crate::storage_mode::is_direct_query(model, x))
 }
 
@@ -872,8 +863,8 @@ fn describe(c: &Cond) -> String {
 /// Longest condition text in a `not_applied` reason, in characters.
 const MAX_DESCRIBED: usize = 300;
 
-/// What a top N filter ranks by.
-fn by_expr(o: &Operand) -> Result<String, String> {
+/// The value of a measure or of an aggregation: what a top N filter ranks by.
+pub(super) fn by_expr(o: &Operand) -> Result<String, String> {
     Ok(match o {
         Operand::Measure { name, .. } => format!("[{}]", name.replace(']', "]]")),
         Operand::Agg {

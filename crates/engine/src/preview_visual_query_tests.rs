@@ -10,6 +10,17 @@ use super::grid_tests::{add, run};
 use super::said_tests::{asked, fields};
 use crate::Session;
 
+#[path = "preview_visual_query_clicks_tests.rs"]
+mod clicks;
+#[path = "preview_visual_query_kinds_tests.rs"]
+mod kinds;
+#[path = "preview_visual_query_live_tests.rs"]
+mod live;
+#[path = "preview_visual_query_long_tests.rs"]
+mod long;
+#[path = "preview_visual_query_models_tests.rs"]
+mod models;
+
 /// Columns a visual groups by.
 const GROUPS: [&[&str]; 7] = [
     &["Cal[Month]"],
@@ -51,6 +62,23 @@ const MEASURES: [(&str, &str); 17] = [
     ("Words", "IF(ISBLANK([Total]), \"none\", \"some\")"),
 ];
 
+/// A number that the nightly run sets (`BICRAFT_FUZZ_CASES`: how many times the cases of the quick check;
+/// `BICRAFT_FUZZ_SEED`: the rows, and which cases).
+fn asked_for(name: &str) -> Option<usize> {
+    bicraft_env::var(name).ok()?.parse().ok()
+}
+
+/// Whether the case of the number `of` is compared: one of `step` in the quick check, more and others in the nightly run.
+fn is_drawn(of: usize, step: usize) -> bool {
+    let times = asked_for("BICRAFT_FUZZ_CASES").unwrap_or(1).max(1);
+    (of + asked_for("BICRAFT_FUZZ_SEED").unwrap_or(0)).is_multiple_of((step / times).max(1))
+}
+
+/// What the rows are drawn from.
+fn seed() -> u32 {
+    asked_for("BICRAFT_FUZZ_SEED").map_or(7, |x| x as u32)
+}
+
 /// Three months of sales in five lands, one without a sale, some months without one in a land.
 fn sold() -> Session {
     let mut s = Session::new();
@@ -65,7 +93,7 @@ fn sold() -> Session {
             cal += &format!("2024-0{m}-{d},2024-0{m}\n");
         }
     }
-    let mut seed = 7_u32;
+    let mut seed = seed();
     let mut next = |n: u32| {
         seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
         (seed >> 16) % n
@@ -119,11 +147,12 @@ fn filters(by: &[&str]) -> Vec<(&'static str, Vec<Value>, Vec<String>)> {
     ]
 }
 
-/// Rows in one order, 13 and 13.0 the same figure.
+/// Rows in one order, 13 and 13.0 the same figure, a date and its midnight the same day.
 fn told<'a>(rows: impl Iterator<Item = Vec<&'a Value>>) -> Vec<String> {
+    // (a date is written with its midnight or without)
     let cell = |v: &Value| match v.as_f64() {
         Some(x) => format!("{x:.6}"),
-        None => v.to_string(),
+        None => v.to_string().replace("T00:00:00", ""),
     };
     let mut out: Vec<String> = rows
         .map(|r| r.into_iter().map(cell).collect::<Vec<_>>().join(" | "))

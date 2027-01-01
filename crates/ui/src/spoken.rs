@@ -1,5 +1,6 @@
 //! What a screen reader is told in the browser, where eframe drops the accessibility tree egui
-//! builds (docs/dev/webui.md, "Screen readers"): the control the keyboard moved to (its name, what it
+//! builds (docs/dev/interface.md, "Screen readers in the browser"): the control the keyboard moved to (its name,
+//! what it
 //! is, its state and value, its place, the dialog it is in when that is a new one), the state a
 //! key changed there, and the live regions whose text changed. [`Speaker`] reads it from each
 //! frame's accessibility tree, so every pane, dialog and grid is told as the desktop app gives it
@@ -163,6 +164,9 @@ fn state(l: Lang, n: &Node) -> String {
         Some(Toggled::False) if boxed => out.push(l.t("not checked", "non cochée").into()),
         Some(Toggled::Mixed) if boxed => out.push(l.t("partly checked", "partiellement cochée").into()),
         Some(Toggled::True) => out.push(l.t("selected", "sélectionné").into()),
+        _ if n.role() == Role::Tab && n.is_selected() == Some(true) => {
+            out.push(l.t("selected", "sélectionné").into());
+        }
         _ => {}
     }
     match n.is_expanded() {

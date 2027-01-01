@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use bicraft_dax::ModelIndex;
 use bicraft_dax::ast::Expr;
+use bicraft_locale::calendar;
 use bicraft_model::{DataType, SemanticModel};
 use bicraft_vertipaq::CellValue;
 use serde_json::{Map, json};
@@ -38,6 +39,8 @@ struct Columns<'s> {
     until: Instant,
     /// The texts of a column by what a comparison takes of them ([`folded`]); `None`: no data.
     texts: HashMap<(String, String), Option<HashMap<String, String>>>,
+    /// The numbers, or the dates, of a column ([`exact`]); `None`: no data.
+    numbers: HashMap<(String, String), Option<HashSet<u64>>>,
     unread: Vec<String>,
 }
 
@@ -74,6 +77,27 @@ impl Columns<'_> {
         self.texts.get(&key)?.as_ref()
     }
 
+    fn numbers(&mut self, table: &str, column: &str) -> Option<&HashSet<u64>> {
+        let key = (table.to_lowercase(), column.to_lowercase());
+        if !self.numbers.contains_key(&key) {
+            let found = self.read(table, column, |values| {
+                let number = |v: &CellValue| match v {
+                    CellValue::Int(n) => Some(*n as f64),
+                    CellValue::Real(x) | CellValue::DateTime(x) => Some(*x),
+                    CellValue::Decimal(n) => Some(*n as f64 / 10_000.0),
+                    CellValue::Null | CellValue::Text(_) | CellValue::Bool(_) => None,
+                };
+                values
+                    .iter()
+                    .filter_map(number)
+                    .map(exact)
+                    .collect::<HashSet<u64>>()
+            });
+            self.numbers.insert(key.clone(), found.filter(|n| !n.is_empty()));
+        }
+        self.numbers.get(&key)?.as_ref()
+    }
+
     /// Says in `out` which columns `rule` did not read.
     fn say(&mut self, rule: &'static str, out: &mut Lint) {
         if self.unread.is_empty() {
@@ -95,11 +119,47 @@ fn folded(t: &str) -> String {
     t.trim_end().to_lowercase()
 }
 
+/// A number as equality takes it: both zeros are one.
+fn exact(x: f64) -> u64 {
+    (x + 0.0).to_bits()
+}
+
+/// The number or the date that `e` writes, and the words to say it.
+fn constant(e: &Expr, dax: &str) -> Option<(f64, bool, String)> {
+    let said = || {
+        let s = e.span();
+        dax.get(s.start..s.end).map(|t| t.trim().to_string())
+    };
+    match e {
+        Expr::Number { text, .. } => Some((text.parse().ok()?, false, said()?)),
+        Expr::Unary { op, operand, .. } if op == "-" => match &**operand {
+            Expr::Number { text, .. } => Some((-text.parse::<f64>().ok()?, false, said()?)),
+            _ => None,
+        },
+        Expr::Date { serial, .. } => Some((*serial, true, said()?)),
+        Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("DATE") => {
+            let part = |i: usize| match args.get(i)?.as_ref()? {
+                Expr::Number { text, .. } => text.parse::<i64>().ok(),
+                _ => None,
+            };
+            // (a year of two digits, a month past 12: DATE counts on, which is not done here)
+            let y = part(0).filter(|y| *y >= 1900)?;
+            Some((
+                calendar::serial_of_valid(y, part(1)?, part(2)?)? as f64,
+                true,
+                said()?,
+            ))
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn findings(s: &Session, m: &SemanticModel, out: &mut Lint) {
     let mut columns = Columns {
         s,
         until: Instant::now().checked_add(BUDGET).unwrap_or_else(Instant::now),
         texts: HashMap::new(),
+        numbers: HashMap::new(),
         unread: Vec::new(),
     };
     keys(m, &mut columns, out);
@@ -181,46 +241,64 @@ fn keys(m: &SemanticModel, columns: &mut Columns<'_>, out: &mut Lint) {
     }
 }
 
-/// The texts DAX compares a column with that the column does not hold.
+/// What one expression compares a column with.
+#[derive(Default)]
+struct Compared {
+    texts: Vec<String>,
+    /// Numbers, or dates (`true`), with the words that write them.
+    numbers: Vec<(f64, bool, String)>,
+}
+
+/// The texts, numbers and dates DAX compares a column with that the column does not hold. A number or a
+/// date is said only when the column holds none of those it is compared with in the expression: a list of
+/// years often goes past those loaded. Zero is not: comparing with it is how DAX guards a division.
 fn values(m: &SemanticModel, columns: &mut Columns<'_>, out: &mut Lint) {
     let names = ModelIndex::new(m);
     for o in crate::commands::dax_objects(m) {
-        if !o.expression.contains('"') {
+        if !o.expression.contains(['"', '=', '{']) {
             continue;
         }
         let (Some(e), _) = bicraft_dax::parse_expression(o.expression) else {
             continue;
         };
-        // (table, column) as the model spells them: the texts compared with, in order
-        let mut compared: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+        // (table, column) as the model spells them: what it is compared with, in order
+        let mut compared: BTreeMap<(String, String), Compared> = BTreeMap::new();
         walk(&e, MAX_DEPTH, &mut |left, right| {
-            let Some((t, c)) = column_of(&names, left, o.table, o.label) else {
+            let Some((t, c, ty)) = column_of(&names, left, o.table, o.label) else {
                 return;
             };
-            let Expr::Str { value, .. } = right else { return };
-            if !value.trim().is_empty() {
-                compared.entry((t, c)).or_default().push(value.clone());
+            if let Expr::Str { value, .. } = right {
+                if ty == DataType::String && !value.trim().is_empty() {
+                    compared.entry((t, c)).or_default().texts.push(value.clone());
+                }
+                return;
+            }
+            let numeric = matches!(ty, DataType::Int64 | DataType::Double | DataType::Decimal);
+            // (the greatest or the least of a column compared with a number asks how far it goes)
+            let whole = !matches!(left, Expr::Call { name, .. } if ["MAX", "MIN"].iter().any(|f| f.eq_ignore_ascii_case(name)));
+            if let Some((x, date, said)) = constant(right, o.expression)
+                && whole
+                && x != 0.0
+                && (if date { ty == DataType::DateTime } else { numeric })
+            {
+                compared.entry((t, c)).or_default().numbers.push((x, date, said));
             }
         });
-        for ((t, c), texts) in compared {
-            let Some(there) = columns.texts(&t, &c) else {
+        for ((t, c), with) in compared {
+            let missing = missing_text(columns, &t, &c, &with.texts)
+                .or_else(|| missing_number(columns, &t, &c, &with.numbers));
+            let Some((first, hint, near)) = missing else {
                 continue;
             };
-            let missing: Vec<&String> = texts.iter().filter(|x| !there.contains_key(&folded(x))).collect();
-            let Some(first) = missing.first() else { continue };
-            let near = crate::report_lint::near(first, there.values().map(String::as_str));
             let what = if o.label == "measure" {
                 dax_measure(o.name)
             } else {
                 format!("{} {}", o.label, dax_column(o.table, o.name))
             };
-            let mut message = format!(
-                "{what} compares {} with \"{first}\", which is none of its values: nothing is kept",
+            let message = format!(
+                "{what} compares {} with {first}, which is none of its values: nothing is kept{hint}",
                 dax_column(&t, &c)
             );
-            if let Some(n) = near {
-                message.push_str(&format!("; did you mean \"{n}\"?"));
-            }
             let mut location = Map::from_iter([("table".to_string(), json!(o.table))]);
             if o.label == "measure" {
                 location.insert("measure".into(), json!(o.name));
@@ -233,7 +311,7 @@ fn values(m: &SemanticModel, columns: &mut Columns<'_>, out: &mut Lint) {
                     table: Some(o.table.to_string()),
                     location,
                     message,
-                    suggestion: near.map(str::to_string),
+                    suggestion: near,
                     fix: None,
                 },
             );
@@ -241,8 +319,52 @@ fn values(m: &SemanticModel, columns: &mut Columns<'_>, out: &mut Lint) {
     }
 }
 
-/// The text column of the model `e` is, or gives the value of.
-fn column_of(names: &ModelIndex<'_>, e: &Expr, home: &str, label: &str) -> Option<(String, String)> {
+/// The first of `texts` that `t[c]` does not hold, as a message says it, what to add to the message and
+/// the closest value.
+fn missing_text(
+    columns: &mut Columns<'_>,
+    t: &str,
+    c: &str,
+    texts: &[String],
+) -> Option<(String, String, Option<String>)> {
+    if texts.is_empty() {
+        return None;
+    }
+    let there = columns.texts(t, c)?;
+    let first = texts.iter().find(|x| !there.contains_key(&folded(x)))?;
+    let near = crate::report_lint::near(first, there.values().map(String::as_str)).map(str::to_string);
+    let hint = near.as_ref().map(|n| format!("; did you mean \"{n}\"?"));
+    Some((format!("\"{first}\""), hint.unwrap_or_default(), near))
+}
+
+/// [`missing_text`] for the numbers or the dates compared with `t[c]`, when it holds none of them.
+fn missing_number(
+    columns: &mut Columns<'_>,
+    t: &str,
+    c: &str,
+    numbers: &[(f64, bool, String)],
+) -> Option<(String, String, Option<String>)> {
+    let (first, date, said) = numbers.first()?;
+    let there = columns.numbers(t, c)?;
+    if numbers.iter().any(|(x, ..)| there.contains(&exact(*x))) {
+        return None;
+    }
+    // a day compared with moments of it
+    let moments = *date && there.iter().any(|x| f64::from_bits(*x).floor() == *first);
+    let hint = match moments {
+        true => "; its values on that day have a time: compare from that day to the next",
+        false => "",
+    };
+    Some((said.clone(), hint.to_string(), None))
+}
+
+/// The column of the model `e` is, or gives the value of, and its type.
+fn column_of(
+    names: &ModelIndex<'_>,
+    e: &Expr,
+    home: &str,
+    label: &str,
+) -> Option<(String, String, DataType)> {
     let e = match e {
         Expr::Call { name, args, .. }
             if ["SELECTEDVALUE", "MAX", "MIN", "RELATED", "VALUES"]
@@ -269,7 +391,7 @@ fn column_of(names: &ModelIndex<'_>, e: &Expr, home: &str, label: &str) -> Optio
         None => return None,
     };
     let (t, c) = names.column(table, name)?;
-    (c.data_type == DataType::String).then(|| (t.name.clone(), c.name.clone()))
+    Some((t.name.clone(), c.name.clone(), c.data_type))
 }
 
 /// `f` on both sides of each equality of `e`, and on the left side of an `IN` with each value of its

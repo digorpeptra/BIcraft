@@ -18,7 +18,7 @@ use crate::tempdir::TempDir;
 /// The process's clock, one test at a time; put back when dropped.
 static CLOCK: Mutex<()> = Mutex::new(());
 
-struct Clock {
+pub(crate) struct Clock {
     _turn: MutexGuard<'static, ()>,
 }
 
@@ -27,6 +27,14 @@ impl Clock {
         Self {
             _turn: CLOCK.lock().unwrap_or_else(PoisonError::into_inner),
         }
+    }
+
+    /// The time stopped at `utc`, in the default zone, until dropped.
+    pub(crate) fn stopped(utc: &str) -> Self {
+        let clock = Self::take();
+        let ms = utc.parse::<jiff::Timestamp>().unwrap().as_millisecond();
+        set_utc_clock(Some(Arc::new(move || ms)));
+        clock
     }
 
     /// Sets the time (`2026-03-29T01:00Z`) and the zone.

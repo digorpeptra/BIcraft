@@ -7,17 +7,18 @@
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
-import { Point, PackVisual, RoleColumn, formatsOf, idOf, outlineOptions, roleColumn, rowsOf } from "./base";
+import { Point, PackVisual, RoleColumn, categoriesOf, formatsOf, idOf, outlineOptions, roleColumn, rowsOf } from "./base";
 import { Hit, Out, cellText, optNum } from "./kit";
 import { joinSpellings } from "./spellings";
 import { TextShown } from "./runtime/textsettings";
 import { FIXED_LINK, MAX_NAMED_COLORS, MAX_STEPS, NODE_COLORS, layoutSankey, namedColors, Paths, pathOf, pathsOf } from "./sankey";
 import { MAX_ROWS } from "./runtime/cuts";
-import { objectValue } from "./runtime/data";
+import { modelLanguage, objectValue } from "./runtime/data";
 import { formatValue } from "./runtime/format";
 import { Slice, card, color, group, number, toggle } from "./runtime/formatting";
 import { Look, bold, color as colorOf } from "./runtime/style";
 import { word } from "./runtime/strings";
+import { fillsOfView } from "./runtime/fills";
 import { TooltipItem } from "./runtime/tooltips";
 
 const SOURCE = "Source";
@@ -46,24 +47,6 @@ function dropdown(objectName: string, propertyName: string, displayName: string,
         displayName,
         control: { type: "Dropdown", properties: { descriptor: { objectName, propertyName }, value: current, items } },
     };
-}
-
-/** The category columns of the `steps` role, in the data view's order (at most MAX_STEPS). */
-function stepColumns(dv: any): RoleColumn[] {
-    const cats: any[] = dv && dv.categorical && Array.isArray(dv.categorical.categories) ? dv.categorical.categories : [];
-    const out: RoleColumn[] = [];
-    for (const c of cats) {
-        if (out.length < MAX_STEPS && c && c.source && c.source.roles && c.source.roles.steps) {
-            const src = c.source;
-            out.push({
-                name: typeof src.displayName === "string" ? src.displayName : "",
-                format: typeof src.format === "string" ? src.format : "",
-                values: Array.isArray(c.values) ? c.values.slice(0, MAX_ROWS) : [],
-                source: c,
-            });
-        }
-    }
-    return out;
 }
 
 /**
@@ -124,10 +107,10 @@ export class Visual extends PackVisual implements IVisual {
     protected input(dv: any): any {
         // the steps' cells after the weight (the layout's input: source, destination, weight, step…)
         this.cols = [roleColumn(dv, "source"), roleColumn(dv, "destination"), roleColumn(dv, "weight")];
-        for (const c of stepColumns(dv)) {
+        for (const c of categoriesOf(dv, "steps", MAX_STEPS)) {
             this.cols.push(c);
         }
-        this.rows = joinSpellings(rowsOf(this.cols), [0, 3, 4, 5, 6, 1], [0, 3, 4, 5, 6, 1]);
+        this.rows = joinSpellings(rowsOf(this.cols), [0, 3, 4, 5, 6, 1], [0, 3, 4, 5, 6, 1], modelLanguage(dv));
         // each node's first cell, and each node's own colour: the `colors` property of its place
         // in a row that Power BI gives that row (saved with the row's identity as its selector)
         const nodeColors: any[] = [];
@@ -163,7 +146,7 @@ export class Visual extends PackVisual implements IVisual {
         if (nodeColors.length > 0) {
             options.nodeColors = nodeColors;
         }
-        return { rows: this.rows, formats: formatsOf(this.cols), options };
+        return { rows: this.rows, formats: formatsOf(this.cols), options, fills: fillsOfView(dv, MAX_ROWS) };
     }
 
     protected layout(input: any, w: number, h: number): Out {

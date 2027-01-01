@@ -1,4 +1,5 @@
-//! A total that could not be computed is not the sum of the rows (docs/dev/drawing-limits.md "What was cut short"): what a
+//! A total that could not be computed is not the sum of the rows (docs/dev/render.md "A total that is not there"):
+//! what a
 //! table or a matrix writes when the time or the memory ends at each of its questions, or in the middle of one, is
 //! what it writes when nothing ends, or that it was not computed. And the totals of a visual filtered by a measure.
 
@@ -349,23 +350,17 @@ fn a_group_that_a_measure_filter_leaves_out_stays_out_beside_any_measure() {
             // (the filter is on a value shown, and on one that is not)
             for both in [true, false] {
                 if both && *name != "Total" {
-                    // (a line with a legend takes one value)
-                    if kind == "lineChart" {
-                        continue;
-                    }
-                    of.push((roles[2], "[Total]"));
+                    // (a line chart with a legend takes one value, and others in its tooltips)
+                    of.push((if kind == "lineChart" { "Tooltips" } else { roles[2] }, "[Total]"));
                 }
                 let v = add(&mut s, "Main", kind, fields(&of));
                 of.truncate(3);
                 let filter = json!({"page": "Main", "visual": v, "field": "[Total]", "op": ">", "value": 19});
                 run(&mut s, "visual.filter", filter);
                 let d = asked(&s, &v);
-                // (alone, a measure that has a value on the first day shows no other)
-                let (rows, members) = match *name == "First" && !both {
-                    true => (&want[..2], 1),
-                    false => (&want[..], 3),
-                };
-                assert_eq!(pairs(&d), rows, "{kind} {name} {both}: {d}");
+                // (a group where nothing shown has a value is no row: the first day alone has one)
+                let shown = if *name == "First" && !both { 2 } else { want.len() };
+                assert_eq!(pairs(&d), want[..shown], "{kind} {name} {both}: {d}");
                 let days = d["subtotals"]
                     .as_array()
                     .into_iter()
@@ -374,7 +369,7 @@ fn a_group_that_a_measure_filter_leaves_out_stays_out_beside_any_measure() {
                 for l in days {
                     assert_eq!(
                         l["data"].as_array().unwrap().len(),
-                        members,
+                        if shown == 2 { 1 } else { 3 },
                         "{kind} {name} {both}: {d}"
                     );
                 }

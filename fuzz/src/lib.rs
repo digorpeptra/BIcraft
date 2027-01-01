@@ -1,6 +1,7 @@
 //! What each cargo-fuzz target does with its input. The stable-Rust smoke tests
 //! (`crates/*/tests/fuzz_smoke.rs`) run the same logic and the same input encodings, so a
-//! reproducer found here replays there with `BICRAFT_FUZZ_REPLAY=<file>` (see docs/dev/fuzzing.md).
+//! reproducer found here replays there with `BICRAFT_FUZZ_REPLAY=<file>` (see docs/dev/checks.md, "The cargo-fuzz
+//! targets").
 //!
 //! Every function must return normally for every input: a panic, a timeout or an out-of-memory
 //! is a finding.
@@ -1158,7 +1159,7 @@ pub fn odata_payloads(data: &[u8]) {
         for s in text.split('"').take(1000) {
             let _ = odata::date(s);
             let _ = odata::time(s);
-            let _ = odata::base64(s);
+            let _ = bicraft_env::encode::unbase64(s);
             let _ = odata::duration(s);
         }
     }
@@ -1566,11 +1567,37 @@ pub fn data_snapshot(data: &[u8]) {
     let _ = bicraft_data::store::read_snapshot(data, &limits);
     let _ = bicraft_data::store::read_head(data);
     let packed = miniz_oxide::deflate::compress_to_vec(data, 1);
-    let mut file = b"BICRAFT-DATA\0\0\0\0\x01\0\0\0".to_vec();
-    file.extend_from_slice(&(packed.len() as u64).to_le_bytes());
-    file.extend_from_slice(&packed);
+    for version in [1u8, 2] {
+        let mut file = b"BICRAFT-DATA\0\0\0\0".to_vec();
+        file.extend_from_slice(&[version, 0, 0, 0]);
+        file.extend_from_slice(&(packed.len() as u64).to_le_bytes());
+        file.extend_from_slice(&packed);
+        let _ = bicraft_data::store::read_snapshot(&file, &limits);
+        let _ = bicraft_data::store::read_head(&file[..]);
+    }
+    // the rows of one piece, in a file whose directory says how long it is
+    let text = |t: &str| [&(t.len() as u32).to_le_bytes()[..], t.as_bytes()].concat();
+    let directory = [
+        &text("t")[..],
+        &text("p"),
+        &0u32.to_le_bytes(),
+        &65_536u32.to_le_bytes(),
+        &1u32.to_le_bytes(),
+        &text("T"),
+        &7u64.to_le_bytes(),
+        &text("m"),
+        &3u64.to_le_bytes(),
+        &1u32.to_le_bytes(),
+        &text("c"),
+        &[8],
+        &(packed.len() as u64).to_le_bytes(),
+        &(data.len() as u64).to_le_bytes(),
+    ];
+    let directory = miniz_oxide::deflate::compress_to_vec(&directory.concat(), 1);
+    let length = (directory.len() as u64).to_le_bytes();
+    let magic = &b"BICRAFT-DATA\0\0\0\0\x02\0\0\0"[..];
+    let file = [magic, &length, &directory, &packed].concat();
     let _ = bicraft_data::store::read_snapshot(&file, &limits);
-    let _ = bicraft_data::store::read_head(&file[..]);
 }
 
 const FILE_QUERIES: &[(&str, &str)] = &[

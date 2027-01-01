@@ -417,7 +417,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     out
 }
 
-/// The slicer's own input: the selection the snapshot gives (`slicer`, docs/dev/view-snapshot.md).
+/// The slicer's own input: the selection the snapshot gives (`slicer`, docs/dev/interface.md, "Slicer fields").
 pub(crate) fn add_input(input: &mut Value, v: &Value) {
     let sl = get(v, "slicer");
     input["selected"] = get(sl, "selected").clone();

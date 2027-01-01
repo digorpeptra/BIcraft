@@ -317,7 +317,7 @@ fn highlighted_ribbons_combo_lines_and_pie_labels_draw_as_desktop() {
         }
         // the ribbon chart's value axis, drawn as a column chart's: its last tick 2K over a
         // tallest column of 2 020, as Desktop drew it on this page (G196, docs/dev/render.md
-        // "Highlights in ribbon charts, combo lines and pies")
+        // "Highlights and selections")
         let top_tick = img
             .texts
             .iter()

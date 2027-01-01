@@ -171,6 +171,17 @@ pub(crate) const NO_FIRST_ITEM: &str = "bicraft_no_first_item";
 pub(crate) const LIT: &str = "bicraft_lit";
 
 impl Applied {
+    /// These filters without what a click in another visual lights up.
+    pub(super) fn unlit(&self) -> Applied {
+        let items = self.items.iter().enumerate();
+        let of = items.filter(|(i, _)| !self.lit.contains(i));
+        Applied {
+            items: of.map(|(_, it)| it.clone()).collect(),
+            lit: 0..0,
+            ..self.clone()
+        }
+    }
+
     /// The filters under which the first N of a filter are told: those on columns, without what a click lights up.
     pub(super) fn under_first(&self) -> Vec<Item> {
         let items = self.items.iter().enumerate();
@@ -971,7 +982,7 @@ fn civil(x: i64) -> (i64, i64, i64) {
 }
 
 /// `YYYY-MM-DD[Thh:mm[:ss[.fff]]]` as a day number.
-pub(super) fn parse_date(s: &str) -> Option<f64> {
+pub(crate) fn parse_date(s: &str) -> Option<f64> {
     let num = |r: std::ops::Range<usize>| s.get(r).and_then(|x| x.parse::<i64>().ok());
     let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) || s.get(4..5) != Some("-") {
@@ -981,9 +992,26 @@ pub(super) fn parse_date(s: &str) -> Option<f64> {
     if s.len() >= 16 {
         let (hh, mm) = (num(11..13)?, num(14..16)?);
         let ss = if s.len() >= 19 { num(17..19)? } else { 0 };
-        x += (hh * 3600 + mm * 60 + ss) as f64 / 86_400.0;
+        x += match s.get(11..).and_then(bicraft_locale::calendar::day_part) {
+            Some(day) => day,
+            None => (hh * 3600 + mm * 60 + ss) as f64 / 86_400.0,
+        };
     }
     Some(x)
+}
+
+/// Days since 1899-12-30 as `DATE(y, m, d)`, plus `TIME(h, m, s)` when there is a time of day, and the fraction of a second
+/// beside the time: added to it first, the sum is the double the moment is stored as. `None`: no date.
+pub(crate) fn date_dax(x: f64) -> Option<String> {
+    let (days, us) = bicraft_locale::calendar::moment_of_serial(x)?;
+    let (y, m, d) = civil(days);
+    let (s, part) = (us / 1_000_000, us % 1_000_000);
+    let time = format!("TIME({}, {}, {})", s / 3600, s / 60 % 60, s % 60);
+    Some(match (us, part) {
+        (0, _) => format!("DATE({y}, {m}, {d})"),
+        (_, 0) => format!("(DATE({y}, {m}, {d}) + {time})"),
+        _ => format!("(DATE({y}, {m}, {d}) + ({time} + {part} / 86400000000))"),
+    })
 }
 
 fn add_months(x: f64, k: i64) -> f64 {

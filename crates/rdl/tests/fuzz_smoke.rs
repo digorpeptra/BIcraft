@@ -1,4 +1,4 @@
-//! Stable-Rust fuzz smoke test of the report definition reader (docs/dev/fuzzing.md): mutations of
+//! Stable-Rust fuzz smoke test of the report definition reader (docs/dev/checks.md, "The smoke tests"): mutations of
 //! the hand-written fixtures never panic.
 
 fn xorshift(state: &mut u64) -> u64 {

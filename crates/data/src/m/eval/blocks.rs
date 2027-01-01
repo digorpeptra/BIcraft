@@ -2678,7 +2678,7 @@ pub(crate) fn fields_read(f: &Value, t: &Table) -> Option<Vec<bool>> {
 
 /// Marks the fields `e` reads of the record named `param`; `false` when it may use the record
 /// otherwise. A name bound again inside `e` is taken for the parameter: more is marked, never less.
-fn fields_of(e: &Expr, param: &str, t: &Table, used: &mut [bool]) -> bool {
+pub(crate) fn fields_of(e: &Expr, param: &str, t: &Table, used: &mut [bool]) -> bool {
     let mut all = |xs: Vec<&Expr>| xs.into_iter().all(|x| fields_of(x, param, t, used));
     match e {
         Expr::Field(of, name, opt) if matches!(&**of, Expr::Ident(p) if **p == *param) => {
@@ -2691,7 +2691,15 @@ fn fields_of(e: &Expr, param: &str, t: &Table, used: &mut [bool]) -> bool {
                 None => *opt,
             }
         }
-        Expr::Ident(name) | Expr::Inclusive(name) => **name != *param && !name.starts_with('#'),
+        Expr::Ident(name) | Expr::Inclusive(name) => {
+            let made = |n: &str| {
+                matches!(
+                    n,
+                    "#date" | "#datetime" | "#datetimezone" | "#duration" | "#time" | "#infinity" | "#nan"
+                )
+            };
+            **name != *param && (!name.starts_with('#') || made(name))
+        }
         Expr::Const(_) | Expr::NotImplemented | Expr::StepCycle => true,
         Expr::If(a, b, c) => all(vec![&**a, &**b, &**c]),
         Expr::Unary(_, x) | Expr::Error(x) | Expr::Field(x, _, _) | Expr::Project(x, _, _) => all(vec![&**x]),

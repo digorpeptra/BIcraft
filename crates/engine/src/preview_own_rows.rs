@@ -3,6 +3,7 @@
 //!
 //! Role: store table (incremental)
 
+use bicraft_model::NameCase;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use bicraft_data::store::{Snapshot, StoredColumn};
@@ -63,7 +64,7 @@ impl OwnRows {
     pub(crate) fn table(&self, name: &str) -> Option<&OwnTable> {
         let mut all = self.tables.iter();
         let exact = all.find(|t| t.name == name);
-        exact.or_else(|| self.tables.iter().find(|t| t.name.eq_ignore_ascii_case(name)))
+        exact.or_else(|| self.tables.iter().find(|t| t.name.same_name(name)))
     }
 }
 

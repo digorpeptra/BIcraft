@@ -998,6 +998,61 @@ fn dropdown_app(n: usize) -> Harness<'static, App> {
     })
 }
 
+/// A click on the button of kind `kind` over the table's rows.
+fn press_band(h: &mut Harness<'_, App>, kind: &str) {
+    let at = {
+        let app = h.state();
+        let (Some(placed), Some((_, Ok(img)))) = (app.placed, app.shown.as_ref()) else {
+            panic!("not drawn");
+        };
+        let of = |a: &HitAction| matches!(a, HitAction::Popup(p) if p["kind"] == kind);
+        let hit = img
+            .hits
+            .iter()
+            .find(|x| x.visual == "rows" && of(&x.action))
+            .unwrap_or_else(|| panic!("no {kind} button"));
+        let (x, y, w, hh) = hit.shape.bounds();
+        placed.rect.min + egui::vec2(x + w / 2.0, y + hh / 2.0) * placed.zoom
+    };
+    h.hover_at(at);
+    h.step();
+    for pressed in [true, false] {
+        h.event(Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        h.step();
+    }
+    steps(h, 3);
+}
+
+/// The buttons over a table open what they name (G146): Sort its sort menu, whose entries sort it and which Escape
+/// closes, Filter the Filters pane.
+#[test]
+fn the_buttons_over_a_table_sort_and_filter_it() {
+    let mut h = app(50);
+    press_band(&mut h, "sort");
+    h.get_by_label("Sort descending");
+    h.key_press(Key::Escape);
+    steps(&mut h, 3);
+    assert!(h.query_by_label("Sort descending").is_none(), "still open");
+    press_band(&mut h, "sort");
+    h.get_by_label("Sort descending").click();
+    settle(&mut h);
+    assert!(h.query_by_label("Sort descending").is_none(), "still open");
+    let sorted = crate::focus::visual_of(h.state(), "rows").map(|v| v["sort"].clone());
+    assert_eq!(
+        sorted.as_ref().and_then(|s| s.pointer("/0/descending")),
+        Some(&json!(true)),
+        "{sorted:?}"
+    );
+    assert!(!h.state().prefs.panes.filters);
+    press_band(&mut h, "filters");
+    assert!(h.state().prefs.panes.filters);
+}
+
 /// Opens slicer `d`'s list, as a click on its box does.
 fn open_list(h: &mut Harness<'_, App>) {
     let spec = {

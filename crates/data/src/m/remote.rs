@@ -628,7 +628,21 @@ pub(crate) fn force(interp: &mut Interp, r: &Remote) -> Res<Rc<Table>> {
             interp.tick(entries.len() as u64)?;
             let none: Vec<(String, String)>;
             let fields = match entries.first() {
-                Some(e) => e.fields.as_slice(),
+                Some(e) => {
+                    // (a list that holds none says the same: every connector whose tests list something is checked)
+                    debug_assert!(
+                        (e.fields.iter().map(|f| f.0.as_str())).eq(r
+                            .source
+                            .borrow()
+                            .fields(&r.path)
+                            .iter()
+                            .copied()),
+                        "`Source::fields` of {} at {:?} are not those it lists",
+                        r.connector,
+                        r.path
+                    );
+                    e.fields.as_slice()
+                }
                 None => {
                     let names = r.source.borrow().fields(&r.path);
                     none = names.iter().map(|n| ((*n).into(), String::new())).collect();
@@ -1157,6 +1171,18 @@ pub(crate) fn m_value(interp: &Interp, connector: &'static str, v: RemoteValue) 
         },
         RemoteValue::Time { millis } if millis < 86_400_000 => Value::Time(i64::from(millis) * TICKS_PER_MS),
         RemoteValue::Time { .. } => return err("DataFormat.Error", "Invalid time of day."),
+        RemoteValue::Ticks { .. } => {
+            let Some((whole, below)) = v.coarse() else {
+                return Ok(Value::Null);
+            };
+            let below = i64::from(below);
+            match m_value(interp, connector, whole)? {
+                Value::DateTime(t) => Value::DateTime(t.saturating_add(below)),
+                Value::DateTimeZone(t, offset) => Value::DateTimeZone(t.saturating_add(below), offset),
+                Value::Time(t) => Value::Time(t.saturating_add(below)),
+                other => other,
+            }
+        }
         RemoteValue::Binary(b) => {
             interp.check_text(b.len())?;
             Value::bytes(b)
@@ -1198,10 +1224,7 @@ pub(crate) fn m_value(interp: &Interp, connector: &'static str, v: RemoteValue) 
             }))
         }
         RemoteValue::Entity(e) => Value::Deferred(Rc::new(super::value::DeferredRecord::new(e.0, connector))),
-        RemoteValue::Duration { millis } => match millis.checked_mul(TICKS_PER_MS) {
-            Some(t) => Value::Duration(t),
-            None => return err("DataFormat.Error", "The duration is out of range."),
-        },
+        RemoteValue::Duration { ticks } => Value::Duration(ticks),
         RemoteValue::List(items) => {
             interp.check_rows(items.len())?;
             let mut values = Vec::with_capacity(items.len());
@@ -2045,6 +2068,9 @@ fn over_rows(r: &Remote, plan: &Plan, change: Option<Change>) -> Res<Option<Plan
     }
     let rows = Over { plan: inner, change };
     let columns: Vec<String> = over_columns(r, &rows)?.into_iter().map(|c| c.name).collect();
+    if same_in_any_case(&columns) {
+        return Ok(None);
+    }
     Ok(Some(Plan {
         columns: Some(columns),
         sort: plan.sort.clone(),
@@ -2052,6 +2078,13 @@ fn over_rows(r: &Remote, plan: &Plan, change: Option<Change>) -> Res<Option<Plan
         rows: Some(Box::new(rows)),
         ..Plan::default()
     }))
+}
+
+/// Whether two of `names` differ by their case alone: a source that knows none (SQL Server, MySQL)
+/// refuses a table with both.
+fn same_in_any_case(names: &[String]) -> bool {
+    let mut seen = std::collections::HashSet::with_capacity(names.len());
+    !names.iter().all(|n| seen.insert(n.to_lowercase()))
 }
 
 /// The columns of the rows of `plan`: its groups', or the visible ones.
@@ -2273,9 +2306,9 @@ const MAX_UNPIVOT: usize = 256;
 /// `Table.Unpivot` and `Table.UnpivotOtherColumns` of columns of one kind, whose values the source
 /// writes in one column as they are, of rows in no order (M keeps theirs, then the columns').
 fn fold_unpivot(r: &Remote, plan: &Plan, name: &str, args: &[Value]) -> Res<Option<Plan>> {
-    if r.source.borrow().folds_rows().is_none() || !plan.sort.is_empty() {
+    let Some(folds) = r.source.borrow().folds_rows().filter(|_| plan.sort.is_empty()) else {
         return Ok(None);
-    }
+    };
     let (Some(named), Some(Value::Text(attribute)), Some(Value::Text(value))) =
         (names_arg(args.get(1)), args.get(2), args.get(3))
     else {
@@ -2295,6 +2328,7 @@ fn fold_unpivot(r: &Remote, plan: &Plan, name: &str, args: &[Value]) -> Res<Opti
     };
     let alike = match of.first().map(|c| c.ty) {
         None => false,
+        Some(RemoteType::Decimal) if !folds.mixed_decimals => of.len() == 1,
         Some(RemoteType::Double | RemoteType::Decimal | RemoteType::Date) => {
             of.iter().all(|c| Some(c.ty) == of.first().map(|f| f.ty))
         }
@@ -3098,7 +3132,8 @@ fn sort_keys(v: Option<&Value>) -> Option<Vec<SortKey>> {
 
 /// `Table.Sort` by some of `columns`, those of the rows so far.
 fn fold_sort(r: &Remote, plan: &Plan, args: &[Value], columns: &[RemoteColumn]) -> Option<Plan> {
-    if plan.is_cut() || !r.source.borrow().folds_sort() {
+    // (a source that sorts groups says so apart: `fold_groups`)
+    if plan.is_cut() || !(plan.group.is_some() || r.source.borrow().folds_sort()) {
         return None;
     }
     let keys = sort_keys(args.get(1))?;
@@ -3131,7 +3166,11 @@ fn fold_groups(
     name: &str,
     args: &[Value],
 ) -> Res<Option<Plan>> {
-    if !r.source.borrow().folds_having() {
+    let names: Vec<String> = (g.keys.iter())
+        .chain(g.aggregates.iter().map(|a| &a.name))
+        .cloned()
+        .collect();
+    if !r.source.borrow().folds_having() || same_in_any_case(&names) {
         return Ok(None);
     }
     Ok(match name {
@@ -3252,15 +3291,18 @@ fn fold_group(interp: &mut Interp, r: &Remote, plan: &Plan, args: &[Value]) -> R
         return Ok(Some(counted));
     }
     let columns = visible(r, plan)?;
+    // (a model holds a moment less finely than a source: a group more of the same moment changes none of its values)
+    let moment = |c: &RemoteColumn| interp.stored_text && c.ty == RemoteType::DateTime;
     if !keys.iter().all(|k| {
         columns
             .iter()
-            .any(|c| c.name == *k && groupable(c, interp.stored_text))
+            .any(|c| c.name == *k && (groupable(c, interp.stored_text) || moment(c)))
     }) {
         return Ok(None);
     }
     let mut aggregates: Vec<Aggregate> = Vec::with_capacity(specs.len());
     let mut given = Vec::with_capacity(specs.len());
+    interp.whole_decimals = whole_decimals(r, plan, &columns)?;
     for spec in specs.iter() {
         let Value::List(items) = spec else {
             return Ok(None);
@@ -3285,7 +3327,10 @@ fn fold_group(interp: &mut Interp, r: &Remote, plan: &Plan, args: &[Value]) -> R
         let Some(function) = function else {
             return Ok(None);
         };
-        if ty.as_ref().is_some_and(|t| !may_give(t, &function, &columns)) {
+        let taken = |p: &Pred| r.source.borrow().folds_filter(p);
+        if ty.as_ref().is_some_and(|t| !may_give(t, &function, &columns))
+            || !function.dates().iter().all(taken)
+        {
             return Ok(None);
         }
         given.push(ty);
@@ -3303,6 +3348,24 @@ fn fold_group(interp: &mut Interp, r: &Remote, plan: &Plan, args: &[Value]) -> R
         computed: Vec::new(),
         ..plan.clone()
     }))
+}
+
+/// The decimals of `columns`, those of the rows of `plan`, that hold whole numbers alone, under their names in it.
+fn whole_decimals(r: &Remote, plan: &Plan, columns: &[RemoteColumn]) -> Res<Vec<String>> {
+    let decimal = |c: &RemoteColumn| c.ty == RemoteType::Decimal;
+    if plan.rows.is_some() || !plan.union.is_empty() || !columns.iter().any(decimal) {
+        return Ok(Vec::new());
+    }
+    let mut source = r.source.borrow_mut();
+    let mut out = source.whole_decimals(&r.path).map_err(flow)?;
+    // (a joined column may take the name of one of the table's that is not kept)
+    out.retain(|c| !plan.joins.iter().any(|j| j.columns.iter().any(|(_, n)| n == c)));
+    for j in &plan.joins {
+        let of = source.whole_decimals(&j.table).map_err(flow)?;
+        let named = j.columns.iter().filter(|(c, _)| of.contains(c));
+        out.extend(named.map(|(_, n)| n.clone()));
+    }
+    Ok(out)
 }
 
 /// `Table.Group` whose aggregates each count distinct rows, `Table.RowCount(Table.Distinct(_))` (the
@@ -3448,6 +3511,22 @@ fn row_of(
             };
             RowExpr::Div(Box::new(a), Box::new(b))
         }
+        // `Int64.From([c])` of whole numbers
+        Expr::Call(callee, args) if builtin(interp, callee, param, env) == Some("Int64.From") => {
+            let [c] = args.as_slice() else {
+                return None;
+            };
+            let c = field_of(c, param)?;
+            match columns.iter().find(|x| x.name == c)?.ty {
+                RemoteType::Int8 | RemoteType::Int16 | RemoteType::Int32 | RemoteType::Int64 => {
+                    RowExpr::Column(c.to_string())
+                }
+                RemoteType::Decimal if interp.whole_decimals.iter().any(|x| x == c) => {
+                    RowExpr::Whole(c.to_string())
+                }
+                _ => return None,
+            }
+        }
         // `Double.From(e * 10000)`: a decimal's ten-thousandths as a double
         Expr::Call(callee, args) if builtin(interp, callee, param, env) == Some("Double.From") => {
             let [Expr::Binary(BinOp::Mul, e, scale)] = args.as_slice() else {
@@ -3477,6 +3556,41 @@ fn row_of(
             }
             RowExpr::Round(Box::new(row_of(interp, e, param, env, columns)?))
         }
+        // `Record.FieldOrDefault([a = 1, …], [c] ?? "", n)`: the number that goes with a text
+        Expr::Call(callee, args) if builtin(interp, callee, param, env) == Some("Record.FieldOrDefault") => {
+            let [record, name, other] = args.as_slice() else {
+                return None;
+            };
+            let c = or_empty(name, param)?;
+            let col = columns.iter().find(|x| x.name == c)?;
+            if col.ty != RemoteType::Text
+                || !groupable(col, interp.stored_text)
+                || mentions(record, param)
+                || mentions(other, param)
+            {
+                return None;
+            }
+            let Ok(Value::Record(fields)) = interp.eval(record, env).and_then(Value::check) else {
+                return None;
+            };
+            let number = |v: Value| match v.check() {
+                Ok(Value::Number(n)) => whole(n.f()),
+                _ => None,
+            };
+            let other = number(interp.eval(other, env).ok()?)?;
+            if fields.names.len() > MAX_IN_VALUES {
+                return None;
+            }
+            let mut of = Vec::with_capacity(fields.names.len());
+            for (name, v) in fields.names.iter().zip(fields.values.iter()) {
+                of.push((name.to_string(), number(v.clone())?));
+            }
+            RowExpr::Rank {
+                column: c.to_string(),
+                of,
+                other,
+            }
+        }
         Expr::Call(callee, args) if builtin(interp, callee, param, env) == Some("List.Sum") => {
             let [Expr::List(items)] = args.as_slice() else {
                 return None;
@@ -3498,8 +3612,8 @@ fn row_of(
 }
 
 /// The condition `e` stands for: `and`, `or`, `not`, comparisons, `x <> null`,
-/// `List.Contains({whole numbers}, x)` and `List.Contains({texts}, [c])` of a text column the
-/// source compares as M does ([`RowCond`]).
+/// `List.Contains({whole numbers}, x)`, `List.Contains({texts}, [c])` of a text column the
+/// source compares as M does and a comparison of a column of dates with a date ([`RowCond`]).
 fn cond_of(
     interp: &mut Interp,
     e: &Expr,
@@ -3534,6 +3648,14 @@ fn cond_of(
         }
         Expr::Binary(op, a, b) => {
             if let Some(c) = text_cmp(interp, *op, a, b, param, env, columns) {
+                return Some(c);
+            }
+            if let Some(c) = date_cmp(interp, *op, a, b, param, env, columns) {
+                return Some(c);
+            }
+            if *op == BinOp::Eq
+                && let Some(c) = same_texts(interp, a, b, param, columns)
+            {
                 return Some(c);
             }
             Some(RowCond::Compare(
@@ -3617,6 +3739,56 @@ fn text_cmp(
         return None;
     };
     Some(RowCond::TextCmp(c.to_string(), op, t.to_string()))
+}
+
+/// The column `c` of `[c] ?? ""`, `param` being the row.
+fn or_empty<'e>(e: &'e Expr, param: &str) -> Option<&'e str> {
+    match e {
+        Expr::Binary(BinOp::Coalesce, c, empty) if matches!(&**empty, Expr::Const(Value::Text(t)) if t.is_empty()) => {
+            field_of(c, param)
+        }
+        _ => None,
+    }
+}
+
+/// `([a] ?? "") = ([b] ?? "")` of two text columns the source compares as M does, both under their own
+/// collation or under one that is explicit: a [`RowCond::SameTexts`].
+fn same_texts(interp: &Interp, a: &Expr, b: &Expr, param: &str, columns: &[RemoteColumn]) -> Option<RowCond> {
+    let of = |e| {
+        let c = or_empty(e, param)?;
+        let col = columns.iter().find(|x| x.name == c)?;
+        (col.ty == RemoteType::Text && groupable(col, interp.stored_text)).then_some(col)
+    };
+    let (a, b) = (of(a)?, of(b)?);
+    (a.binary_collation == b.binary_collation).then(|| RowCond::SameTexts(a.name.clone(), b.name.clone()))
+}
+
+/// `[c] op #date(y, m, d)` (or the other way round) of a column of dates the source compares as M
+/// does: a [`RowCond::DateCmp`].
+fn date_cmp(
+    interp: &mut Interp,
+    op: BinOp,
+    a: &Expr,
+    b: &Expr,
+    param: &str,
+    env: &Env,
+    columns: &[RemoteColumn],
+) -> Option<RowCond> {
+    let op = cmp_op(op)?;
+    let (c, other, op) = match (field_of(a, param), field_of(b, param)) {
+        (Some(c), None) => (c, b, op),
+        (None, Some(c)) => (c, a, flip(op)),
+        _ => return None,
+    };
+    let col = columns.iter().find(|x| x.name == c)?;
+    if col.ty != RemoteType::Date || mentions(other, param) {
+        return None;
+    }
+    let value = interp.eval(other, env).and_then(Value::check).ok()?;
+    match atom(col, op, &value, false, false)? {
+        Pred::Compare { value, .. } => Some(RowCond::DateCmp(c.to_string(), op, value)),
+        _ => None,
+    }
 }
 
 /// The name of the library function `callee` evaluates to, when it does not depend on the row.
@@ -3783,11 +3955,20 @@ fn rows_pred(
     let any_case = std::mem::replace(&mut interp.any_case, any_case);
     let not = interp.stored_text && r.source.borrow().folds_not();
     let not = std::mem::replace(&mut interp.folds_not, not);
-    let pred = predicate(interp, body, &param.name, env, &columns, clock_tests);
+    let moments = interp.stored_text && r.source.borrow().folds_moments();
+    let moments = std::mem::replace(&mut interp.folds_moments, moments);
+    let pred = predicate(interp, r, body, &param.name, env, &columns, clock_tests);
     interp.text_order = saved;
     interp.any_case = any_case;
     interp.folds_not = not;
-    Ok(pred.filter(|p| !p.compares(&Literal::is_datetime) || r.source.borrow().folds_datetime()))
+    interp.folds_moments = moments;
+    let fraction = |v: &Literal| matches!(v, Literal::Fraction { .. });
+    Ok(pred.filter(|p| {
+        let source = r.source.borrow();
+        let moments = source.folds_datetime() || interp.stored_text && source.folds_moments();
+        (!p.compares(&Literal::is_datetime) || moments)
+            && (!p.compares(&fraction) || r.source.borrow().folds_fractions())
+    }))
 }
 
 /// The columns of a cube's view, under their names in it, typed and compared as the source's
@@ -3814,6 +3995,7 @@ fn cube_columns(r: &Remote, view: &[CubeColumn]) -> Res<Vec<RemoteColumn>> {
 /// [`clock_test`]).
 fn predicate(
     interp: &mut Interp,
+    r: &Remote,
     e: &Expr,
     param: &str,
     env: &Env,
@@ -3822,15 +4004,15 @@ fn predicate(
 ) -> Option<Pred> {
     match e {
         Expr::Binary(BinOp::And, a, b) => {
-            let a = predicate(interp, a, param, env, columns, clock_tests)?;
-            let b = predicate(interp, b, param, env, columns, clock_tests)?;
+            let a = predicate(interp, r, a, param, env, columns, clock_tests)?;
+            let b = predicate(interp, r, b, param, env, columns, clock_tests)?;
             Some(Pred::And(vec![a, b]))
         }
         // `a or b`, for a caller that stores text as a model does (its runs of texts)
         Expr::Binary(BinOp::Or, a, b) if interp.stored_text => {
             let mut parts = Vec::new();
             for x in [a, b] {
-                match predicate(interp, x, param, env, columns, clock_tests)? {
+                match predicate(interp, r, x, param, env, columns, clock_tests)? {
                     Pred::Or(v) => parts.extend(v),
                     p => parts.push(p),
                 }
@@ -3843,7 +4025,7 @@ fn predicate(
                 && matches!(&**t, Expr::Const(Value::Logical(true)))
                 && field_of(p, param).is_none() =>
         {
-            let p = predicate(interp, p, param, env, columns, clock_tests)?;
+            let p = predicate(interp, r, p, param, env, columns, clock_tests)?;
             Some(Pred::Not(Box::new(p)))
         }
         Expr::Binary(op, a, b) => {
@@ -3858,6 +4040,16 @@ fn predicate(
             }
             let col = columns.iter().find(|c| c.name == column)?;
             let value = interp.eval(other, env).ok()?;
+            if let Value::DateTime(t) = value
+                && interp.folds_moments
+                && col.ty == RemoteType::DateTime
+            {
+                return Some(Pred::Compare {
+                    column: col.name.clone(),
+                    op,
+                    value: datetime_literal(t, None)?,
+                });
+            }
             atom(col, op, &value, interp.stored_text, interp.text_order)
         }
         // `List.Contains({…}, [column])`, the library function itself
@@ -3882,6 +4074,11 @@ fn predicate(
                 return None;
             }
             let col = columns.iter().find(|c| c.name == column)?;
+            if let Expr::Call(of, args) = list
+                && builtin(interp, of, param, env) == Some("Table.Column")
+            {
+                return among(interp, r, col, args, env);
+            }
             let Ok(Value::List(items)) = interp.eval(list, env) else {
                 return None;
             };
@@ -3919,6 +4116,42 @@ fn predicate(
         }
         _ => None,
     }
+}
+
+/// `List.Contains(Table.Column(rows, key), [column])`, `args` being those of `Table.Column` and `rows` a table of the
+/// connection of `r` with nothing but conditions, which keep no null key: a [`Pred::Among`].
+fn among(interp: &mut Interp, r: &Remote, col: &RemoteColumn, args: &[Expr], env: &Env) -> Option<Pred> {
+    let [rows, Expr::Const(Value::Text(key))] = args else {
+        return None;
+    };
+    let Ok(Value::Remote(of)) = interp.eval(rows, env) else {
+        return None;
+    };
+    let Node::Table(plan) = &of.node else {
+        return None;
+    };
+    let plain = !plan.is_cut()
+        && !plan.fixed
+        && plan.group.is_none()
+        && plan.rows.is_none()
+        && plan.pending.is_none()
+        && plan.joins.is_empty()
+        && plan.union.is_empty()
+        && plan.cube.is_empty()
+        && plan.computed.is_empty();
+    if !plain || !r.same_connection(&of) || !plan.filter.iter().any(|p| refuses_null(p, key)) {
+        return None;
+    }
+    let columns = r.source.borrow_mut().columns(&of.path).ok()?;
+    joinable(col, columns.iter().find(|c| *c.name == **key)?, false)?;
+    let table = r.source.borrow_mut().named_within(&of.path).ok()??;
+    Some(Pred::Among {
+        column: col.name.clone(),
+        table,
+        key: key.to_string(),
+        columns,
+        filter: plan.filter.clone(),
+    })
 }
 
 /// Whether `e` is the library's `Comparer.OrdinalIgnoreCase`.
@@ -4109,7 +4342,14 @@ fn atom(col: &RemoteColumn, op: CmpOp, value: &Value, stored_text: bool, text_or
             if x.is_nan() || x.abs() > MAX_EXACT {
                 return None;
             }
-            Literal::Int(whole(x)?)
+            match whole(x) {
+                Some(n) => Literal::Int(n),
+                None if stored_text && x.is_finite() => Literal::Fraction {
+                    digits: format!("{x:?}"),
+                    float: col.ty == RemoteType::Double,
+                },
+                None => return None,
+            }
         }
         (RemoteType::Date, Value::Date(d)) => {
             let (y, m, dd) = crate::value::civil_from_days(d.checked_add(crate::value::OLE_EPOCH)?);
@@ -4183,7 +4423,8 @@ fn mentions(e: &Expr, name: &str) -> bool {
         Expr::Let(b, body) => b.iter().any(|(_, x)| m(x)) || m(body),
         Expr::Record(b) => b.iter().any(|(_, x)| m(x)),
         Expr::If(c, t, f) => m(c) || m(t) || m(f),
-        Expr::Func(_, body) => m(body),
+        // (a parameter of that name hides it)
+        Expr::Func(params, body) => params.iter().all(|p| *p.name != *name) && m(body),
         Expr::Call(f, args) => m(f) || args.iter().any(m),
         Expr::Field(t, ..) | Expr::Project(t, ..) => m(t),
         Expr::Item(a, b, _) | Expr::Meta(a, b) => m(a) || m(b),

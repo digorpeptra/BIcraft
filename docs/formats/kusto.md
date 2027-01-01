@@ -110,7 +110,7 @@ The headers are:
 - `Authorization: Bearer <token>`;
 - `Accept: application/json`;
 - `Content-Type: application/json; charset=utf-8`;
-- `x-ms-client-request-id: <prefix>bicraft;<n>`;
+- `x-ms-client-request-id: <prefix>bicraft;<drawn for this connection>;<n>`, by which a query nobody waits for is cancelled;
 - `x-ms-app: bicraft`;
 - `x-ms-client-version`.
 
@@ -165,7 +165,7 @@ reads as `long`, and so on).
 | `real` | number | yes |
 | `decimal` | decimal | yes |
 | `string` | text | `==`, `!=` and `in` only (case-sensitive); no order |
-| `datetime` | datetime (milliseconds kept, years 1 to 9999) | no |
+| `datetime` | datetime (to 100 ns, years 1 to 9999) | no |
 | `timespan`, `guid` | text | no |
 | `dynamic` | text (the JSON text) | no |
 
@@ -199,7 +199,7 @@ comparisons. These read the rows.
 - **`<>`**: Kusto's `!=` is false against null, but M's `<>` is true, so it is written
   `(c != v or isnull(c))`.
 - **Sorts** are written `asc nulls first` and `desc nulls last` (M's order). A sort with a limit is
-  `top n by …`. A limit alone is `take n`. `project` comes last.
+  `top n by …`, or `sort by …` and `take n` over several keys (`top` takes one). A limit alone is `take n`. `project` comes last.
 - **Sums**: `sum()` ignores nulls, so each sum comes with `countif(isnotnull(c))`. The result is
   `iff(n == 0, long(null), sum)` (`real(null)` or `decimal(null)` by type), which makes a sum over
   blanks alone a blank, as in DAX and M. Counts of values are `countif(isnotnull(c))`, and rows are

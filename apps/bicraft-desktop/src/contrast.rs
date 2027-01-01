@@ -2,8 +2,8 @@
 //! when it is on at start, a window without a theme preference starts in the high-contrast
 //! theme with the report pages in high contrast
 //! ([`bicraft_ui::shell::Shell::system_high_contrast`]); when it changes while the app runs, the
-//! window follows ([`bicraft_ui::shell::Shell::system_contrast`], [`watch`]; docs/dev/desktop.md,
-//! "High contrast").
+//! window follows ([`bicraft_ui::shell::Shell::system_contrast`], [`watch`]; docs/dev/interface.md,
+//! "High contrast asked by the system").
 //!
 //! Windows keeps the setting of Settings › Accessibility › Contrast themes in the per-user value
 //! `HKCU\Control Panel\Accessibility\HighContrast` `Flags`, a decimal number whose bit 0 is the
@@ -12,7 +12,8 @@
 //! only, so the setting is the XDG desktop portal's `org.freedesktop.appearance` `contrast`
 //! (the Settings interface of the portal documentation: 1 asks for higher contrast), read over
 //! the session bus with `zbus` (already in the Linux build through AccessKit); without a portal
-//! or that key it reads as off.
+//! or that key it reads as off. macOS: "Increase contrast" of System Settings › Accessibility › Display, which
+//! AppKit tells every application (`accessibilityDisplayShouldIncreaseContrast` of `NSWorkspace`).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -79,7 +80,12 @@ impl Reader {
         }
     }
 
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    fn read(&mut self) -> bool {
+        objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldIncreaseContrast()
+    }
+
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     fn read(&mut self) -> bool {
         false
     }

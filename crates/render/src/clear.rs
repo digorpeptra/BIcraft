@@ -73,8 +73,8 @@ fn crosses(s: &[f64; 4], b: &[f64; 4]) -> bool {
     !(at.iter().all(|v| *v > 0.0) || at.iter().all(|v| *v < 0.0))
 }
 
-/// `s` on at most `most` lines of `width` pixels, broken between its words (between any two letters of
-/// a language that writes no space); what is past the last line is cut with an ellipsis. Empty when
+/// `s` on at most `most` lines of `width` pixels, broken between its words (between the letters of a
+/// language that writes no space, [`crate::breaks`]); what is past the last line is cut with an ellipsis. Empty when
 /// too little of it is left to name anything.
 pub(crate) fn wrapped(s: &str, size: f64, width: f64, most: usize) -> Vec<String> {
     let one = size * 0.55;
@@ -89,10 +89,8 @@ pub(crate) fn wrapped(s: &str, size: f64, width: f64, most: usize) -> Vec<String
             .filter(|w| !w.is_empty())
             .map(str::to_string)
             .collect()
-    } else if width_units(s) > s.chars().count() {
-        s.chars().map(String::from).collect()
     } else {
-        vec![s.to_string()]
+        crate::breaks::parts(s).into_iter().map(String::from).collect()
     };
     let gap = if spaced { " " } else { "" };
     let mut out: Vec<String> = Vec::new();
