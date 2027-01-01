@@ -22,7 +22,9 @@ use skrifa::{FontRef, GlyphId, MetadataProvider};
 use tiny_skia::{Path as SkPath, PathBuilder};
 
 use crate::bidi;
-use crate::fallback::Fallback;
+use crate::canvas::Rgb;
+use crate::emoji::{self, Picture};
+use crate::fallback::{self, Fallback};
 use crate::runs::Runs;
 
 /// The bundled Selawik faces (SIL OFL 1.1, `crates/render/fonts/OFL-Selawik.txt`), shared with the
@@ -60,17 +62,100 @@ pub static CARLITO_BOLD_ITALIC: &[u8] = include_bytes!("../fonts/carlito/Carlito
 /// The family name of the bundled Carlito subsets in the book.
 const METRIC_SANS: &str = "bicraft metric sans";
 
+/// A font file the program holds and the browser app does not: its server gives it.
+macro_rules! native {
+    ($file:literal) => {{
+        #[cfg(not(target_arch = "wasm32"))]
+        let bytes: Option<&'static [u8]> = Some(include_bytes!($file));
+        #[cfg(target_arch = "wasm32")]
+        let bytes: Option<&'static [u8]> = None;
+        bytes
+    }};
+}
+
+/// The bundled stand-ins for Arial, Times New Roman, Courier New, Cambria and Georgia (SIL OFL 1.1,
+/// `crates/render/fonts/office/`): glyph subsets of fonts with their advance widths, made by
+/// `cargo xtask font-subset office`, as the faces of Calibri. In the order of
+/// [`bicraft_parts::OFFICE_FACES`]: regular, bold, italic, bold italic.
+const OFFICE: [(&str, [Option<&'static [u8]>; 4]); 5] = [
+    (
+        "bicraft arimo",
+        [
+            native!("../fonts/office/Arimo-Regular-subset.ttf"),
+            native!("../fonts/office/Arimo-Bold-subset.ttf"),
+            native!("../fonts/office/Arimo-Italic-subset.ttf"),
+            native!("../fonts/office/Arimo-BoldItalic-subset.ttf"),
+        ],
+    ),
+    (
+        "bicraft tinos",
+        [
+            native!("../fonts/office/Tinos-Regular-subset.ttf"),
+            native!("../fonts/office/Tinos-Bold-subset.ttf"),
+            native!("../fonts/office/Tinos-Italic-subset.ttf"),
+            native!("../fonts/office/Tinos-BoldItalic-subset.ttf"),
+        ],
+    ),
+    (
+        "bicraft cousine",
+        [
+            native!("../fonts/office/Cousine-Regular-subset.ttf"),
+            native!("../fonts/office/Cousine-Bold-subset.ttf"),
+            native!("../fonts/office/Cousine-Italic-subset.ttf"),
+            native!("../fonts/office/Cousine-BoldItalic-subset.ttf"),
+        ],
+    ),
+    (
+        "bicraft caladea",
+        [
+            native!("../fonts/office/Caladea-Regular-subset.ttf"),
+            native!("../fonts/office/Caladea-Bold-subset.ttf"),
+            native!("../fonts/office/Caladea-Italic-subset.ttf"),
+            native!("../fonts/office/Caladea-BoldItalic-subset.ttf"),
+        ],
+    ),
+    (
+        "bicraft gelasio",
+        [
+            native!("../fonts/office/Gelasio-Regular-subset.ttf"),
+            native!("../fonts/office/Gelasio-Bold-subset.ttf"),
+            native!("../fonts/office/Gelasio-Italic-subset.ttf"),
+            native!("../fonts/office/Gelasio-BoldItalic-subset.ttf"),
+        ],
+    ),
+];
+
+/// The bundled colour emoji (SIL OFL 1.1, `crates/render/fonts/emoji/`): every glyph of Noto Color Emoji, its
+/// tables packed with zlib by `cargo xtask font-subset emoji`. The browser app asks its server for it when a
+/// text needs it ([`FaceSource::Part`]).
+const COLOUR_EMOJI: &str = "bicraft noto color emoji";
+const COLOUR_EMOJI_FILE: Option<&[u8]> = native!("../fonts/emoji/NotoColorEmoji-Regular.ttf.zz");
+
+/// The font file `bytes` hold, unpacked when it is a packed one; kept for the next book.
+fn colour_emoji(bytes: &'static [u8]) -> Option<Arc<Vec<u8>>> {
+    static KEPT: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
+    KEPT.get_or_init(|| {
+        let mut font = Vec::new();
+        let packed = flate2::read::ZlibDecoder::new(bytes).take(MAX_FONT_FILE);
+        { packed }.read_to_end(&mut font).ok()?;
+        Some(Arc::new(font))
+    })
+    .clone()
+}
+
 /// Families a missing family is replaced by, in order: faces with the same advance widths, as
 /// LibreOffice and the Linux font configurations substitute them, so text measures and wraps as
-/// with the font asked for. Only Carlito is bundled (as [`METRIC_SANS`]); the others are used
-/// when installed (Linux distributions ship the Liberation fonts, Caladea and Gelasio).
+/// with the font asked for: the installed ones first (Linux distributions ship the Liberation fonts,
+/// Caladea and Gelasio), then the bundled one. Segoe UI's is here so that the generic families a CSS
+/// list ends with (`'Segoe UI', helvetica, arial, sans-serif`) do not come before it.
 const METRIC_TWINS: &[(&str, &[&str])] = &[
     ("calibri", &["carlito", METRIC_SANS]),
-    ("arial", &["liberation sans", "arimo"]),
-    ("times new roman", &["liberation serif", "tinos"]),
-    ("courier new", &["liberation mono", "cousine"]),
-    ("cambria", &["caladea"]),
-    ("georgia", &["gelasio"]),
+    ("segoe ui", &["selawik"]),
+    ("arial", &["liberation sans", "arimo", "bicraft arimo"]),
+    ("times new roman", &["liberation serif", "tinos", "bicraft tinos"]),
+    ("courier new", &["liberation mono", "cousine", "bicraft cousine"]),
+    ("cambria", &["caladea", "bicraft caladea"]),
+    ("georgia", &["gelasio", "bicraft gelasio"]),
 ];
 
 /// The family names of the bundled fallback faces, in chain order (each face's `bytes`, weight).
@@ -83,6 +168,26 @@ pub const BUNDLED_FALLBACKS: &[(&str, &[u8], u16)] = &[
     ("bicraft noto sans symbols", NOTO_SANS_SYMBOLS, 400),
     ("bicraft noto emoji", NOTO_EMOJI, 400),
 ];
+
+/// The bundled faces of other scripts (SIL OFL 1.1, `crates/render/fonts/thai/`): Noto Sans Thai whole,
+/// as its marks are placed by its layout tables. Not in the browser app, whose server sends their
+/// glyphs like those of any face it finds ([`crate::fallback::search`]).
+pub const BUNDLED_SCRIPTS: &[(&str, &[u8], u16)] = if cfg!(target_arch = "wasm32") {
+    &[]
+} else {
+    &[
+        (
+            "bicraft noto sans thai",
+            include_bytes!("../fonts/thai/NotoSansThai-Regular.ttf"),
+            400,
+        ),
+        (
+            "bicraft noto sans thai",
+            include_bytes!("../fonts/thai/NotoSansThai-Bold.ttf"),
+            700,
+        ),
+    ]
+};
 
 /// Advance of the box drawn for a character no face has (ems).
 const TOFU_ADVANCE: f32 = 0.6;
@@ -112,6 +217,8 @@ const MAX_HINTED_GLYPHS: usize = 8192;
 pub(crate) const HINT_PPEM: std::ops::RangeInclusive<f32> = 2.0..=48.0;
 /// Hinted sizes are quantised to 1/64 pixel (as FreeType's 26.6 sizes).
 const HINT_STEPS: f32 = 64.0;
+/// Glyphs in colours kept painted per face; emptied when full.
+const MAX_PICTURES: usize = 256;
 /// Shaped lines cached per render.
 const MAX_SHAPES: usize = 16_384;
 /// Longest text (bytes) whose shaping is cached.
@@ -161,6 +268,24 @@ pub(crate) struct LoadedFace {
     hinters: RefCell<HashMap<u32, Option<HintingInstance>>>,
     /// Hinted outlines (pixels, y up) per glyph and quantised pixel size.
     hinted: RefCell<HashMap<(u16, u32), Option<SkPath>>>,
+    /// Whether the face has glyphs in colours ([`emoji`]), those it has, and how they look per glyph, size and
+    /// colour of the text.
+    colours: bool,
+    coloured: RefCell<HashMap<u16, bool>>,
+    pictures: RefCell<HashMap<PictureKey, Option<Picture>>>,
+}
+
+/// A glyph, its size in pixels per em and the colour of the text.
+type PictureKey = (u16, u32, [u8; 3]);
+
+/// What a glyph of a shaped text says of it ([`LoadedFace::what_each_says`]).
+#[derive(Clone, Copy, PartialEq)]
+enum Says<'t> {
+    /// The letter its face gives it for.
+    OwnLetter,
+    Letters(&'t str, f32),
+    /// Nothing: another glyph says the letters they draw together.
+    Nothing,
 }
 
 /// The hinting of raster text: vertical only ("light", as Chromium with DirectWrite or FreeType's
@@ -222,6 +347,7 @@ impl LoadedFace {
                 )
             }
         };
+        let colours = face.colr().is_ok() && face.cpal().is_ok();
         Some(Self {
             upem,
             ascent: f32::from(asc) / upem,
@@ -232,6 +358,9 @@ impl LoadedFace {
             advances: RefCell::new(HashMap::new()),
             hinters: RefCell::new(HashMap::new()),
             hinted: RefCell::new(HashMap::new()),
+            colours,
+            coloured: RefCell::new(HashMap::new()),
+            pictures: RefCell::new(HashMap::new()),
         })
     }
 
@@ -245,12 +374,100 @@ impl LoadedFace {
             && self
                 .shape(c.encode_utf8(&mut [0; 4]), None, "")
                 .is_some_and(|s| !s.is_empty())
-            && (c.is_whitespace() || self.outline(g).is_some())
+            && (c.is_whitespace() || self.outline(g).is_some() || self.is_coloured(g))
+    }
+
+    /// Whether glyph `g` has colours of its own ([`emoji`]).
+    fn is_coloured(&self, g: u16) -> bool {
+        if !self.colours {
+            return false;
+        }
+        if let Some(x) = self.coloured.borrow().get(&g) {
+            return *x;
+        }
+        // (the readers are not panic-free on every hostile face, see `outline`)
+        let has = || self.face().is_some_and(|f| emoji::has(&f, g));
+        let has = catch_unwind(AssertUnwindSafe(has)).unwrap_or(false);
+        let mut m = self.coloured.borrow_mut();
+        if m.len() < MAX_GLYPHS {
+            m.insert(g, has);
+        }
+        has
+    }
+
+    /// Glyph `g` in its colours, at `em` pixels per em, beside text of colour `ink`.
+    fn picture(&self, g: u16, em: f32, ink: Rgb) -> Option<Picture> {
+        let key = (g, em.to_bits(), [ink.0, ink.1, ink.2]);
+        if let Some(p) = self.pictures.borrow().get(&key) {
+            return p.clone();
+        }
+        let draw = || {
+            let face = self.face()?;
+            let wide = face.hmtx().ok().and_then(|h| h.advance(GlyphId::from(g)));
+            let wide = f32::from(wide.unwrap_or(0)) / self.upem;
+            let at = |em| emoji::picture(&face, g, em, (wide, self.ascent, self.descent), ink);
+            // (one too long to paint at that size is painted smaller)
+            at(em).or_else(|| at(em.min(256.0) / 4.0))
+        };
+        let p = catch_unwind(AssertUnwindSafe(draw)).ok().flatten();
+        let mut m = self.pictures.borrow_mut();
+        if m.len() >= MAX_PICTURES {
+            m.clear();
+        }
+        m.insert(key, p.clone());
+        p
     }
 
     /// The face's bytes.
     pub fn bytes(&self) -> Vec<u8> {
         self.data.to_vec()
+    }
+
+    /// What each of `glyphs`, `text` shaped, says in a file whose text can be copied ([`VecGlyph::text`]).
+    fn what_each_says<'t>(&self, text: &'t str, glyphs: &[(u16, f32, f32, f32, usize)]) -> Vec<Says<'t>> {
+        // (a glyph for each letter, as nearly every text has)
+        if text.is_ascii() && glyphs.len() == text.len() {
+            return Vec::new();
+        }
+        let mut starts: Vec<usize> = glyphs.iter().map(|g| g.4).collect();
+        starts.sort_unstable();
+        starts.dedup();
+        let mut out = Vec::with_capacity(glyphs.len());
+        for together in glyphs.chunk_by(|a, b| a.4 == b.4) {
+            let Some(first) = together.first() else { continue };
+            let end = starts.get(starts.partition_point(|c| *c <= first.4));
+            let of = text
+                .get(first.4..end.copied().unwrap_or(text.len()))
+                .unwrap_or("");
+            if of.is_empty() || together.len() == 1 && self.is_letters_own(first.0, of) {
+                out.extend(together.iter().map(|_| Says::OwnLetter));
+                continue;
+            }
+            let wide = |g: &(u16, f32, f32, f32, usize)| g.1;
+            let widest = together.iter().map(wide).fold(f32::NEG_INFINITY, f32::max);
+            let base = together.iter().position(|g| g.1 >= widest).unwrap_or(0);
+            let after: f32 = together.iter().skip(base).map(wide).sum();
+            let says = |(i, _)| {
+                if i == base {
+                    Says::Letters(of, after)
+                } else {
+                    Says::Nothing
+                }
+            };
+            out.extend(together.iter().enumerate().map(says));
+        }
+        out
+    }
+
+    /// Whether `glyph` is the one the face gives for the one letter `text` is, or for its mirrored bracket.
+    fn is_letters_own(&self, glyph: u16, text: &str) -> bool {
+        let mut chars = text.chars().filter(|c| !is_ignorable(*c));
+        let (Some(c), None) = (chars.next(), chars.next()) else {
+            return false;
+        };
+        [c, bidi::mirrored(c)]
+            .iter()
+            .any(|c| self.glyph(*c).is_some_and(|(g, _)| g == glyph))
     }
 
     /// Every character the face maps, with its glyph.
@@ -354,23 +571,16 @@ impl LoadedFace {
         )
     }
 
+    /// The outline of glyph `g`; none for one that has colours, drawn apart ([`LoadedFace::picture`]).
     fn outline(&self, g: u16) -> Option<SkPath> {
         if let Some(p) = self.glyphs.borrow().get(&g) {
             return p.clone();
         }
         // skrifa and read-fonts are not panic-free on every hostile outline (a simple glyph with
         // flags but no points indexes an empty array): such a glyph is drawn as nothing
-        let p = catch_unwind(AssertUnwindSafe(|| {
-            self.face().and_then(|f| {
-                let glyph = f.outline_glyphs().get(GlyphId::from(g))?;
-                let mut b = Outline(PathBuilder::new());
-                let unscaled = DrawSettings::unhinted(Size::unscaled(), LocationRef::default());
-                glyph.draw(unscaled, &mut b).ok()?;
-                b.0.finish()
-            })
-        }))
-        .ok()
-        .flatten();
+        let p = catch_unwind(AssertUnwindSafe(|| self.face().and_then(|f| outline_of(&f, g))))
+            .ok()
+            .flatten();
         let mut m = self.glyphs.borrow_mut();
         if m.len() < MAX_GLYPHS {
             m.insert(g, p.clone());
@@ -435,6 +645,15 @@ impl LoadedFace {
     fn hint_cache_sizes(&self) -> (usize, usize) {
         (self.hinters.borrow().len(), self.hinted.borrow().len())
     }
+}
+
+/// The outline of glyph `g` of `face` in font units. May panic on a hostile face.
+pub(crate) fn outline_of(face: &FontRef<'_>, g: u16) -> Option<SkPath> {
+    let glyph = face.outline_glyphs().get(GlyphId::from(g))?;
+    let mut b = Outline(PathBuilder::new());
+    let unscaled = DrawSettings::unhinted(Size::unscaled(), LocationRef::default());
+    glyph.draw(unscaled, &mut b).ok()?;
+    b.0.finish()
 }
 
 struct Outline(PathBuilder);
@@ -559,8 +778,16 @@ pub(crate) struct Glyph {
     pub hinted: bool,
 }
 
+/// The letters a glyph stands for ([`VecGlyph::text`]), and how far the glyphs that draw them go from it
+/// (ems).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Said {
+    pub letters: Arc<str>,
+    pub wide: f32,
+}
+
 /// One glyph of a run laid out for vector output ([`FontBook::layout_vector`]).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct VecGlyph {
     /// The face (an index in the book); `None` for the missing-glyph box.
     pub face: Option<usize>,
@@ -568,8 +795,14 @@ pub(crate) struct VecGlyph {
     /// Pen position and vertical offset (pixels from the run start, y up).
     pub x: f32,
     pub y: f32,
-    /// What it stands for ([`stands_for`]).
-    pub chars: [char; 2],
+    /// The letters it stands for, when it is not the glyph its face gives for one letter: a joined letter, a
+    /// ligature, the widest of the glyphs that draw some letters together. In the order the line is drawn, as
+    /// the glyphs are: readers of a PDF turn a run from right to left letter by letter.
+    pub text: Option<Said>,
+    /// It is another of those glyphs (the dots of a letter, a mark over it).
+    pub within: bool,
+    /// It has colours of its own ([`FontBook::picture`]).
+    pub coloured: bool,
 }
 
 /// Families tried after the requested ones, in order: Segoe UI and its metric-compatible Selawik,
@@ -589,17 +822,7 @@ const FALLBACK_FAMILIES: &[&str] = &[
     "leelawadee ui",
     "ebrima",
     "gadugi",
-    "microsoft yahei",
-    "microsoft jhenghei",
-    "yu gothic ui",
-    "malgun gothic",
-    "noto sans cjk sc",
-    "noto sans cjk jp",
-    "noto sans cjk kr",
-    "ipaexgothic",
-    "ipapgothic",
-    "ipagothic",
-    "vl gothic",
+    CJK,
     "noto sans arabic",
     "noto sans hebrew",
     "noto sans devanagari",
@@ -608,16 +831,20 @@ const FALLBACK_FAMILIES: &[&str] = &[
     "noto sans symbols2",
     "noto emoji",
     "noto color emoji",
-    "droid sans fallback",
-    "wenquanyi micro hei",
     // the bundled fallback faces: last, so the system's own fonts win where they are installed
     "bicraft noto sans",
     "bicraft noto sans mono",
     "bicraft noto sans symbols 2",
     "bicraft noto sans math",
     "bicraft noto sans symbols",
+    COLOUR_EMOJI,
     "bicraft noto emoji",
+    "bicraft noto sans thai",
 ];
+
+/// Stands in [`FALLBACK_FAMILIES`] for the families that write Chinese characters, in the order of the
+/// report's language ([`fallback::cjk_families`]).
+const CJK: &str = "";
 
 /// The faces available to one render.
 pub struct FontBook {
@@ -628,6 +855,9 @@ pub struct FontBook {
     /// Faces for the characters no face of the book has ([`FontBook::with_fallback`]), and those
     /// it gave so far by name, at the indices from [`FOUND`], of its generation `found_at`.
     fallback: Option<Arc<Fallback>>,
+    /// The report's languages, which choose the face of Chinese characters
+    /// ([`FontBook::set_language`]).
+    languages: RefCell<Vec<String>>,
     found: RefCell<Vec<(String, Option<Arc<LoadedFace>>)>>,
     found_at: std::cell::Cell<u64>,
     /// The answers there were for the app's parts when text was last shaped (`None`: no face of
@@ -661,26 +891,20 @@ struct ShapedGlyph {
     gid: u16,
     x: f32,
     y: f32,
-    chars: [char; 2],
-}
-
-/// The first two characters a glyph of a line with text written from right to left stands for (a
-/// joined letter, a ligature), `\0` where there is none; `clusters`: where each glyph's text starts,
-/// sorted. The glyph of a letter that joins its neighbours is not the one its face gives for the letter
-/// alone, so a PDF can only learn it here.
-pub(crate) fn stands_for(text: &str, clusters: &[usize], at: usize) -> [char; 2] {
-    let next = clusters.partition_point(|c| *c <= at);
-    let end = clusters.get(next).copied().unwrap_or(text.len());
-    let part = text.get(at..end).unwrap_or("");
-    let mut chars = part.chars();
-    [(); 2].map(|()| chars.next().unwrap_or('\0'))
+    /// The place in [`Shaped::texts`] of what it stands for, from 1 (0: [`VecGlyph::text`] is `None`).
+    text: u32,
+    within: bool,
+    coloured: bool,
 }
 
 /// A shaped line: its glyphs and total advance (ems).
 #[derive(Debug, Default)]
 struct Shaped {
     glyphs: Vec<ShapedGlyph>,
+    texts: Vec<Said>,
     width: f32,
+    /// Some of the glyphs have colours of their own.
+    coloured: bool,
 }
 
 /// A shaped line told apart from others by its place in memory, which it keeps while it is held: a
@@ -773,6 +997,21 @@ impl std::fmt::Debug for FontBook {
     }
 }
 
+/// The faces with the widths of an Office font, their family, weight and whether they are italic.
+fn office_faces() -> impl Iterator<Item = (&'static str, FaceSource, u16, bool)> {
+    let styles = [(400, false), (700, false), (400, true), (700, true)];
+    OFFICE
+        .iter()
+        .zip(bicraft_parts::OFFICE_FACES)
+        .flat_map(move |((family, faces), parts)| {
+            let faces = faces.iter().zip(parts).zip(styles);
+            faces.map(move |((bytes, part), (weight, italic))| {
+                let source = bytes.map_or(FaceSource::Part(part), FaceSource::Bundled);
+                (*family, source, weight, italic)
+            })
+        })
+}
+
 /// The faces with Calibri's widths, their weight and whether they are italic; the bytes are not in
 /// the browser's module.
 fn calibri_faces() -> [(FaceSource, u16, bool); 4] {
@@ -799,11 +1038,19 @@ fn bundled() -> Vec<FaceEntry> {
     .into_iter()
     .map(|(b, w)| ("selawik", FaceSource::Bundled(b), w, false))
     .chain(calibri_faces().map(|(s, w, italic)| (METRIC_SANS, s, w, italic)))
+    .chain(office_faces())
     .chain(
         BUNDLED_FALLBACKS
             .iter()
+            .chain(BUNDLED_SCRIPTS)
             .map(|(f, b, w)| (*f, FaceSource::Bundled(b), *w, false)),
     )
+    .chain([(
+        COLOUR_EMOJI,
+        COLOUR_EMOJI_FILE.map_or(FaceSource::Part(bicraft_parts::EMOJI), FaceSource::Bundled),
+        400,
+        false,
+    )])
     .map(|(f, source, w, italic)| FaceEntry {
         families: vec![f.into()],
         weight: w,
@@ -1207,6 +1454,7 @@ impl FontBook {
             resolved: RefCell::new(HashMap::new()),
             shapes: RefCell::new(HashMap::new()),
             fallback: None,
+            languages: RefCell::new(Vec::new()),
             found: RefCell::new(Vec::new()),
             found_at: std::cell::Cell::new(0),
             runs: RefCell::new(Runs::default()),
@@ -1245,9 +1493,16 @@ impl FontBook {
         }
     }
 
-    /// The fallback's face for `c`, when it has one.
-    fn found_face(&self, c: char) -> Option<usize> {
-        let face = self.fallback.as_ref()?.face(c)?;
+    /// The fallback's face for `c` in text of `weight`, when it has one.
+    fn found_face(&self, c: char, weight: u16) -> Option<usize> {
+        // (the emoji in colours have them all: they are on their way)
+        if emoji::is_emoji(c)
+            && bicraft_parts::asked(bicraft_parts::EMOJI) == Some(bicraft_parts::State::Loading)
+        {
+            return None;
+        }
+        let bold = fallback::is_bold(weight);
+        let face = self.fallback.as_ref()?.face(c, bold)?;
         let mut found = self.found.borrow_mut();
         let k = found
             .iter()
@@ -1260,6 +1515,17 @@ impl FontBook {
         drop(found);
         let i = FOUND.checked_add(k)?;
         self.has_glyph(i, c).then_some(i)
+    }
+
+    /// The language of the report drawn (a culture name): one Chinese character is written differently
+    /// in Chinese, Japanese and Korean. A [`Fallback`] has its own languages.
+    pub(crate) fn set_language(&self, culture: &str) {
+        if self.languages.borrow().iter().eq([culture]) {
+            return;
+        }
+        self.languages.replace(vec![culture.to_string()]);
+        self.resolved.borrow_mut().clear();
+        self.shapes.borrow_mut().clear();
     }
 
     /// Turns the hinting of raster text on or off (on by default). Off, glyphs are the unhinted
@@ -1287,7 +1553,13 @@ impl FontBook {
             FaceSource::Bundled(b) if e.families.iter().any(|f| f == "selawik") => {
                 LoadedFace::new(Arc::new(crate::font_mend::glyph_at_its_bearing(b, '„')), 0)
             }
+            FaceSource::Bundled(b) if e.families.iter().any(|f| f == COLOUR_EMOJI) => {
+                LoadedFace::new(colour_emoji(b)?, 0)
+            }
             FaceSource::Bundled(b) => LoadedFace::new(Arc::new(b.to_vec()), 0),
+            FaceSource::Part(bicraft_parts::EMOJI) => {
+                LoadedFace::new(colour_emoji(bicraft_parts::get(bicraft_parts::EMOJI)?)?, 0)
+            }
             // not remembered as missing: it may come
             FaceSource::Part(name) => LoadedFace::new(Arc::new(bicraft_parts::get(name)?.to_vec()), 0),
             FaceSource::File(p, idx) => {
@@ -1374,13 +1646,23 @@ impl FontBook {
             }
             if fam == "din" && direct.is_none() {
                 // Power BI's DIN (card callouts) is not a system font: Segoe UI stands in.
-                push(self.best_in("segoe ui", font.weight, font.italic), &mut out);
+                let segoe = ["segoe ui", "selawik"];
+                let face = segoe
+                    .iter()
+                    .find_map(|f| self.best_in(f, font.weight, font.italic));
+                push(face, &mut out);
             }
             fallback_weight.get_or_insert(used);
         }
         let fw = fallback_weight.unwrap_or(font.weight);
         for fam in FALLBACK_FAMILIES {
-            push(self.best_in(fam, fw, font.italic), &mut out);
+            if *fam == CJK {
+                for fam in fallback::cjk_families(&self.languages.borrow()) {
+                    push(self.best_in(fam, fw, font.italic), &mut out);
+                }
+            } else {
+                push(self.best_in(fam, fw, font.italic), &mut out);
+            }
         }
         if out.is_empty() {
             let selawik = self
@@ -1440,6 +1722,11 @@ impl FontBook {
             Some(f) => (f.ascent * size, f.descent * size),
             None => (size * 0.93, size * 0.23),
         }
+    }
+
+    /// The pixel size text of this font is drawn at.
+    pub(crate) fn drawn_size(&self, font: &Font) -> f32 {
+        self.size_px(font)
     }
 
     /// The pixel size the faces are drawn at: the font's, scaled for the DIN stand-in.
@@ -1515,11 +1802,20 @@ impl FontBook {
     }
 
     /// Splits `text` into runs of one face each (per-character fallback along the font's chain:
-    /// a character the first faces lack comes from the next face that has it, as browsers do).
-    fn face_runs(&self, chain: &[usize], text: &str) -> Vec<(Option<usize>, String)> {
+    /// a character the first faces lack comes from the next face that has it, as browsers do; an
+    /// emoji from the first that has it in colours).
+    fn face_runs(&self, chain: &[usize], weight: u16, text: &str) -> Vec<(Option<usize>, String)> {
         let mut found: HashMap<char, Option<usize>> = HashMap::new();
         let mut runs: Vec<(Option<usize>, String)> = Vec::new();
-        for c in text.chars().take(MAX_LINE_CHARS) {
+        let mut chars = text.chars().take(MAX_LINE_CHARS).peekable();
+        while let Some(c) = chars.next() {
+            if let Some(run) = self.emoji_run(chain, c, chars.peek().copied(), runs.last()) {
+                match runs.last_mut() {
+                    Some((Some(f), s)) if *f == run => s.push(c),
+                    _ => runs.push((Some(run), c.to_string())),
+                }
+                continue;
+            }
             let c = match c {
                 '\u{a0}' | '\u{202f}' | '\t' => ' ',
                 c if c.is_control() => continue,
@@ -1558,13 +1854,15 @@ impl FontBook {
             // marks, joiners and variation selectors stay with the run they follow when its face
             // has them; spaces too
             let face = match cur {
-                Some(f) if (is_mark_like(c) || c == ' ') && self.has_glyph(f, c) => Some(f),
+                Some(f) if (is_mark_like(c) || c == ' ' && !self.has_colours(f)) && self.has_glyph(f, c) => {
+                    Some(f)
+                }
                 _ => *found.entry(c).or_insert_with(|| {
                     chain
                         .iter()
                         .copied()
                         .find(|&i| self.has_glyph(i, c))
-                        .or_else(|| self.found_face(c))
+                        .or_else(|| self.found_face(c, weight))
                 }),
             };
             match runs.last_mut() {
@@ -1573,6 +1871,45 @@ impl FontBook {
             }
         }
         runs
+    }
+
+    /// The face that draws `c`, before `next` and after the run `last`, in colours of its own, when it is asked
+    /// for as an emoji: one of its own, a flag, a part of one made of several joined, a digit in its key.
+    fn emoji_run(
+        &self,
+        chain: &[usize],
+        c: char,
+        next: Option<char>,
+        last: Option<&(Option<usize>, String)>,
+    ) -> Option<usize> {
+        // (nearly every letter)
+        if u32::from(c) < 0x2000 && next != Some('\u{fe0f}') {
+            return None;
+        }
+        // what goes with the emoji before it: the next of a joined sequence, a tag, the frame of a key
+        if let Some((Some(f), s)) = last
+            && self.has_colours(*f)
+            && (s.ends_with('\u{200d}') || matches!(c, '\u{20e3}' | '\u{e0020}'..='\u{e007f}'))
+            && self.has_glyph(*f, c)
+        {
+            return Some(*f);
+        }
+        if !emoji::asked(c, next) {
+            return None;
+        }
+        // (a digit has a glyph without colours there, for its key)
+        chain.iter().copied().find(|&i| {
+            self.has_colours(i)
+                && self.load(i).is_some_and(|f| {
+                    let glyph = f.glyph(c);
+                    glyph.is_some_and(|(g, _)| f.is_coloured(g) || c.is_ascii())
+                })
+        })
+    }
+
+    /// Whether face `i` has glyphs in colours.
+    fn has_colours(&self, i: usize) -> bool {
+        self.load(i).is_some_and(|f| f.colours)
     }
 
     /// Shapes `text`, run of one face by run of one face. With text written from right to left in
@@ -1588,14 +1925,14 @@ impl FontBook {
                 .collect();
             for run in bidi::visual_runs(&text, None) {
                 let rtl = run.right_to_left;
-                let mut faces = self.face_runs(&chain, text.get(run.range).unwrap_or(""));
+                let mut faces = self.face_runs(&chain, font.weight, text.get(run.range).unwrap_or(""));
                 if rtl {
                     faces.reverse();
                 }
                 runs.extend(faces.into_iter().map(|(f, s)| (f, s, Some(rtl))));
             }
         } else {
-            let faces = self.face_runs(&chain, text);
+            let faces = self.face_runs(&chain, font.weight, text);
             runs.extend(faces.into_iter().map(|(f, s)| (f, s, None)));
         }
         let mut out = Shaped::default();
@@ -1606,7 +1943,9 @@ impl FontBook {
                 gid: 0,
                 x: *x,
                 y: 0.0,
-                chars: ['\0'; 2],
+                text: 0,
+                within: false,
+                coloured: false,
             });
             *x += TOFU_ADVANCE;
             let mut m = self.missing.borrow_mut();
@@ -1616,19 +1955,15 @@ impl FontBook {
         };
         for (face, s, rtl) in runs {
             let shaped = face.and_then(|i| {
-                self.load(i)
-                    .and_then(|f| f.shape(&s, rtl, font.figures))
-                    .map(|g| (i, g))
+                let f = self.load(i)?;
+                let g = f.shape(&s, rtl, font.figures)?;
+                Some((i, f, g))
             });
             match shaped {
-                Some((i, glyphs)) => {
-                    let mut clusters: Vec<usize> = match rtl {
-                        Some(_) => glyphs.iter().map(|g| g.4).collect(),
-                        None => Vec::new(),
-                    };
-                    clusters.sort_unstable();
-                    clusters.dedup();
+                Some((i, loaded, glyphs)) => {
+                    let mut said = loaded.what_each_says(&s, &glyphs).into_iter();
                     for (gid, adv, dx, dy, cluster) in glyphs {
+                        let says = said.next().unwrap_or(Says::OwnLetter);
                         if gid == 0 {
                             // the face's .notdef: a box like any missing character
                             let c = s
@@ -1640,14 +1975,26 @@ impl FontBook {
                             }
                             continue;
                         }
+                        let coloured = loaded.is_coloured(gid);
+                        out.coloured |= coloured;
                         out.glyphs.push(ShapedGlyph {
+                            coloured,
                             face: i,
                             gid,
                             x: x + dx,
                             y: dy,
-                            chars: match rtl {
-                                Some(_) => stands_for(&s, &clusters, cluster),
-                                None => ['\0'; 2],
+                            within: says == Says::Nothing,
+                            text: match says {
+                                Says::Letters(t, wide) => {
+                                    let drawn = match rtl {
+                                        Some(true) => t.chars().rev().collect(),
+                                        _ => t.to_string(),
+                                    };
+                                    let letters = Arc::from(drawn);
+                                    out.texts.push(Said { letters, wide });
+                                    u32::try_from(out.texts.len()).unwrap_or(0)
+                                }
+                                _ => 0,
                             },
                         });
                         x += if adv > 0.0 { adv + spacing } else { adv };
@@ -1686,7 +2033,7 @@ impl FontBook {
             } else {
                 c
             };
-            if !chain.iter().any(|&i| self.has_glyph(i, c)) && self.found_face(c).is_none() {
+            if !chain.iter().any(|&i| self.has_glyph(i, c)) && self.found_face(c, font.weight).is_none() {
                 out.push(c);
             }
         }
@@ -1721,6 +2068,9 @@ impl FontBook {
                     .then(|| (d, (ppem * HINT_STEPS).round() as u32))
             });
         for g in &shaped.glyphs {
+            if g.coloured {
+                continue;
+            }
             if g.face == TOFU {
                 if let Some(path) = tofu_path() {
                     out.push(Glyph {
@@ -1771,10 +2121,42 @@ impl FontBook {
                 gid: g.gid,
                 x: g.x * size,
                 y: g.y * size,
-                chars: g.chars,
+                text: usize::try_from(g.text)
+                    .ok()
+                    .and_then(|i| shaped.texts.get(i.checked_sub(1)?).cloned()),
+                within: g.within,
+                coloured: g.coloured,
             })
             .collect();
         (glyphs, size)
+    }
+
+    /// The glyphs of `text` that have colours of their own ([`emoji`]), painted for `device` pixels per logical
+    /// pixel, each with its pen position (pixels from the run start, y down).
+    pub(crate) fn pictures(
+        &self,
+        font: &Font,
+        text: &str,
+        device: f32,
+        ink: Rgb,
+    ) -> Vec<(Picture, f32, f32)> {
+        let shaped = self.shaped(font, text);
+        if !shaped.coloured {
+            return Vec::new();
+        }
+        let size = self.size_px(font);
+        let coloured = shaped.glyphs.iter().filter(|g| g.coloured);
+        coloured
+            .filter_map(|g| {
+                let p = self.picture(Some(g.face), g.gid, size * device, ink)?;
+                Some((p, g.x * size, -g.y * size))
+            })
+            .collect()
+    }
+
+    /// Glyph `gid` of `face` in its colours, at `em` pixels per em, beside text of colour `ink`.
+    pub(crate) fn picture(&self, face: Option<usize>, gid: u16, em: f32, ink: Rgb) -> Option<Picture> {
+        self.load(face?)?.picture(gid, em, ink)
     }
 
     /// The bytes of face `i` and its index in its collection file.
@@ -1833,6 +2215,7 @@ impl FontBook {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tempdir::TempDir;
 
     /// A German title's „ starts inside its own place, not over the space before it (G553).
     #[test]
@@ -1864,6 +2247,34 @@ mod tests {
         let (g, adv) = b.layout(&f, "Ab");
         assert_eq!(g.len(), 2);
         assert!((adv - b.measure(&f, "Ab")).abs() < 1e-3);
+    }
+
+    /// With the computer's fonts, a report's own language chooses how its Chinese characters are
+    /// written, in a page as in a file.
+    #[test]
+    fn the_reports_language_chooses_the_face_of_chinese_characters() {
+        let dir = TempDir::new("cjk-language");
+        for (file, family, like) in [
+            ("sc.ttf", "Noto Sans CJK SC", 'i'),
+            ("ja.ttf", "Noto Sans CJK JP", 'W'),
+        ] {
+            let face = fallback::stand_in(family, &['\u{4e2d}'], like).unwrap();
+            std::fs::write(dir.path().join(file), face).unwrap();
+        }
+        let b = FontBook::with(vec![dir.path().to_path_buf()], false);
+        let font = Font::new("Segoe UI", 20.0);
+        let width = |culture: &str| {
+            let snap = serde_json::json!({"model": {"culture": culture}});
+            crate::data::Ctx::new(&snap, &b, None);
+            b.measure(&font, "\u{4e2d}")
+        };
+        let (chinese, japanese) = (width("zh-CN"), width("ja-JP"));
+        assert!(japanese > chinese, "{japanese} {chinese}");
+        assert_eq!(
+            width("fr-FR"),
+            chinese,
+            "without a language that writes them, as before"
+        );
     }
 
     /// The width of `text` at `px` from a face's own advance widths (no kerning).
@@ -2017,8 +2428,45 @@ mod tests {
         }
         // a family without a twin keeps its chain
         assert!(first("Segoe UI").is_some_and(|f| f.iter().any(|x| x == "selawik")));
-        // and a twin that is not installed is skipped
-        assert!(first("Times New Roman").is_some_and(|f| f.iter().any(|x| x == "selawik")));
+        // the bundled twin of a family without an installed one
+        assert_eq!(first("Times New Roman"), Some(vec!["bicraft tinos".to_string()]));
+        // the generic families that end a list do not come before Segoe UI's own stand-in
+        for list in [
+            "'Segoe UI', helvetica, arial, sans-serif",
+            "wf_segoe-ui_semibold, arial",
+            "DIN, arial",
+        ] {
+            assert_eq!(first(list), Some(vec!["selawik".to_string()]), "{list}");
+        }
+    }
+
+    /// Text in an Office font the computer lacks keeps that font's widths: 1,000ths of an em read in
+    /// the published metrics of Helvetica, Times and Courier, which Arial, Times New Roman and Courier New
+    /// share, and a serif face where a serif is asked for.
+    #[test]
+    fn office_fonts_have_bundled_stand_ins_of_their_widths() {
+        let b = FontBook::bundled_only();
+        let width = |family: &str, weight: u16, c: &str| {
+            b.measure(&Font::new(family, 1000.0).weight(weight), c).round()
+        };
+        for (family, weight, c, want) in [
+            ("Arial", 400, "A", 667.0),
+            ("Arial", 400, "m", 833.0),
+            ("Arial", 700, "a", 556.0),
+            ("Times New Roman", 400, "A", 722.0),
+            ("Times New Roman", 400, "m", 778.0),
+            ("Times New Roman", 700, "0", 500.0),
+            ("Courier New", 400, "i", 600.0),
+            ("Courier New", 700, "W", 600.0),
+        ] {
+            assert_eq!(width(family, weight, c), want, "{family} {weight} {c}");
+        }
+        for family in ["Arial", "Times New Roman", "Courier New", "Cambria", "Georgia"] {
+            let segoe = width("Segoe UI", 400, "Ventes 2026");
+            assert_ne!(width(family, 400, "Ventes 2026"), segoe, "{family}");
+            let italic = Font::new(family, 12.0).italic(true);
+            assert!(!b.needs_oblique(&italic), "{family} has its own italics");
+        }
     }
 
     #[test]
@@ -2168,7 +2616,7 @@ mod tests {
         b.set_hinting(true);
         let _ = b.layout_at(&f, "H", Some(0.68));
         let (vg, _) = b.layout_vector(&f, "H");
-        let g0 = vg.first().copied().unwrap();
+        let g0 = vg.first().cloned().unwrap();
         let (path, upem) = b.glyph_outline(g0.face, g0.gid).unwrap();
         let face = b.load(g0.face.unwrap()).unwrap();
         assert_eq!(upem, face.upem);
@@ -2250,5 +2698,103 @@ mod tests {
     fn missing_font_dir_is_ignored() {
         let b = FontBook::with(vec![PathBuf::from("/definitely/not/here")], false);
         assert!(b.measure(&Font::new("Nope", 10.0), "abc") > 0.0);
+    }
+
+    /// An emoji has its own colours whatever the colour of the text, and a character that is one only when asked
+    /// (`⚠` and `⚠️`) follows what is asked; a flag, a family and a digit in its key are one drawing each.
+    #[test]
+    fn an_emoji_is_drawn_in_its_own_colours() {
+        let fonts = FontBook::bundled_only();
+        let font = Font::new("Segoe UI", 40.0);
+        let ink = crate::canvas::Rgb(20, 40, 200);
+        // the share of the coloured pixels that are of the text's own hue
+        let blue = |text: &str| {
+            let mut cv = crate::canvas::Canvas::new(80.0, 60.0, 1.0).unwrap();
+            cv.fill(crate::canvas::Rgb::WHITE, 1.0);
+            cv.text(
+                &fonts,
+                &crate::canvas::Text::new(text, font.clone(), ink),
+                4.0,
+                45.0,
+            );
+            let drawn: Vec<_> = cv
+                .pm
+                .pixels()
+                .iter()
+                .filter(|p| p.green() < 250 || p.red() < 250)
+                .collect();
+            assert!(drawn.len() > 100, "{text}");
+            drawn
+                .iter()
+                .filter(|p| p.blue() > p.red() && p.blue() > p.green())
+                .count() as f32
+                / drawn.len() as f32
+        };
+        for emoji in ["\u{1f7e2}", "\u{1f534}", "\u{2b50}", "\u{26a0}\u{fe0f}"] {
+            assert!(blue(emoji) < 0.1, "{emoji}: {}", blue(emoji));
+        }
+        for text in ["\u{26a0}", "\u{2714}", "\u{2b50}\u{fe0e}", "1"] {
+            assert!(blue(text) > 0.9, "{text}: {}", blue(text));
+        }
+        let wide = |text: &str| fonts.measure(&font, text);
+        let one = wide("\u{1f534}");
+        for joined in [
+            "\u{1f1eb}\u{1f1f7}",
+            "\u{1f469}\u{200d}\u{1f4bb}",
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            "\u{1f44d}\u{1f3fd}",
+            "\u{2764}\u{fe0f}\u{200d}\u{1f525}",
+            "1\u{fe0f}\u{20e3}",
+        ] {
+            assert!(
+                (wide(joined) - one).abs() < 0.1,
+                "{joined}: {} {one}",
+                wide(joined)
+            );
+        }
+        // the space after one is the text's
+        assert!((wide("\u{1f534} a") - one - wide(" a")).abs() < 0.1);
+        assert!(fonts.missing_glyphs().is_empty());
+    }
+
+    /// A face with colours that lie is drawn without them, or not at all.
+    #[test]
+    fn a_hostile_face_of_emoji_draws_what_it_can() {
+        let whole = colour_emoji(COLOUR_EMOJI_FILE.unwrap()).unwrap();
+        let face = FontRef::new(&whole).unwrap();
+        let tables: Vec<(usize, usize)> = [b"COLR", b"CPAL"]
+            .iter()
+            .map(|t| {
+                let r = face.table_directory().table_records().iter();
+                let r = r.clone().find(|r| r.tag().to_be_bytes() == **t).unwrap();
+                (r.offset() as usize, r.length() as usize)
+            })
+            .collect();
+        let mut seed = 1u64;
+        let mut draw = move |n: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        for _ in 0..40 {
+            let mut bytes = whole.to_vec();
+            for (at, len) in &tables {
+                // the first of each table says where the rest is
+                for _ in 0..4 {
+                    bytes[at + draw(len.min(&64).to_owned())] = draw(256) as u8;
+                    bytes[at + draw(*len)] = draw(256) as u8;
+                }
+            }
+            let Some(f) = LoadedFace::new(Arc::new(bytes), 0) else {
+                continue;
+            };
+            for c in ['\u{1f534}', '\u{1f680}', '\u{1f3c6}'] {
+                if let Some((g, _)) = f.glyph(c) {
+                    let p = f.picture(g, 64.0, crate::canvas::Rgb(0, 0, 0));
+                    assert!(p.is_none_or(|p| p.img.width() <= 1024 && p.img.height() <= 1024));
+                }
+            }
+        }
     }
 }

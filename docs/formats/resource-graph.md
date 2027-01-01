@@ -62,7 +62,7 @@ objects' property names in the order they first appear, untyped.
 | `integer` | `Int64.Type` | JSON numbers that fit 64 bits |
 | `number` | number | JSON numbers |
 | `boolean` | logical | JSON logicals |
-| `datetime` | datetime | ISO 8601 text, on UTC's clock, to the millisecond (a value without offset is read as UTC) |
+| `datetime` | datetime | ISO 8601 text, on UTC's clock, to 100 ns (a value without offset is read as UTC) |
 | `object`, another or none | any | objects as records, arrays as lists, scalars as themselves, at most 64 levels |
 
 `null` is `null` in every column; any other value that does not match its column's type is a

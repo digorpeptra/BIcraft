@@ -14,6 +14,7 @@
 //! **All or nothing.** The whole spec is parsed, resolved against the model, placed and planned
 //! on a shared borrow of the report; the report is only touched once the plan holds no error.
 
+use bicraft_model::NameCase;
 use std::collections::{HashMap, HashSet};
 
 use bicraft_model::SemanticModel;
@@ -209,9 +210,14 @@ enum FieldText<'a> {
     Raw(&'a Value),
 }
 
+/// The key of a spec for [`Spec::turned`].
+const TURNED: &str = "turn_for_desktop";
+
 struct Spec<'a> {
     pages: Vec<PageSpec<'a>>,
     active_page: Option<&'a str>,
+    /// Whether a save writes the report turned for Power BI Desktop (`crate::turn`).
+    turned: Option<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -274,7 +280,7 @@ fn ident<'a>(v: &'a Value, at: &str) -> Result<Ident<'a>, String> {
 }
 
 fn parse_spec(spec: &Value) -> Result<Spec<'_>, String> {
-    let spec = object_at(spec, "spec", &["pages", "active_page"])?;
+    let spec = object_at(spec, "spec", &["pages", "active_page", TURNED])?;
     let active_page = s_str(spec, "active_page", "spec")?;
     let pages_v = match s_value(spec, "pages") {
         None => &[][..],
@@ -356,7 +362,11 @@ fn parse_spec(spec: &Value) -> Result<Spec<'_>, String> {
             at,
         });
     }
-    Ok(Spec { pages, active_page })
+    Ok(Spec {
+        pages,
+        active_page,
+        turned: s_bool(spec, TURNED, "spec")?,
+    })
 }
 
 fn s_direction(v: &Value, at: &str) -> Result<Option<&'static str>, String> {
@@ -502,6 +512,7 @@ struct Plan {
     /// Pages left out are removed.
     order: Vec<usize>,
     active_page: Option<String>,
+    turned: Option<bool>,
     change_count: usize,
     changes: Vec<Value>,
     error_count: usize,
@@ -751,6 +762,13 @@ fn make_plan(report: &Report, spec: &Spec<'_>, ctx: &Ctx<'_>) -> Plan {
     {
         plan.change(json!({"action": "set_active", "kind": "report", "page": w}));
         plan.active_page = Some(w);
+    }
+    if let Some(on) = spec.turned.filter(|on| *on != crate::turn::on(report)) {
+        if on {
+            check_direction(&mut plan, ctx, "spec");
+        }
+        plan.change(json!({"action": "update", "kind": "report", "properties": [TURNED]}));
+        plan.turned = Some(on);
     }
     plan
 }
@@ -1154,7 +1172,7 @@ fn build_visual(
             custom: v
                 .visual_type
                 .as_deref()
-                .and_then(|t| ctx.customs.iter().find(|c| c.name.eq_ignore_ascii_case(t))),
+                .and_then(|t| ctx.customs.iter().find(|c| c.name.same_name(t))),
         };
         crate::roles::normalize_roles(typed, &mut new);
         // BIcraft's visuals: their own roles, spelled as they declare them (visual.add's check)
@@ -1197,6 +1215,7 @@ fn build_visual(
         }
         crate::visual_fields::role_by_role(&mut new);
         v.fields = new;
+        crate::visual_props::gantt_sort(&mut v);
     }
 
     if let Some(d) = vs.direction
@@ -1415,6 +1434,9 @@ fn execute(report: &mut Report, plan: Plan) {
     if let Some(a) = plan.active_page {
         report.active_page = Some(a);
     }
+    if let Some(on) = plan.turned {
+        crate::turn::set_on(report, on);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1589,6 +1611,9 @@ pub(crate) fn report_extract(s: &Session, p: &Value) -> Result<Value, String> {
         && let Some(a) = &r.active_page
     {
         spec.insert("active_page".into(), json!(a));
+    }
+    if only.is_none() && crate::turn::on(r) {
+        spec.insert(TURNED.into(), json!(true));
     }
     Ok(Value::Object(spec))
 }

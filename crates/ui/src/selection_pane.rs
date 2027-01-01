@@ -64,6 +64,16 @@ fn rows(app: &App) -> Option<(String, Vec<Row>)> {
         .take(MAX_ROWS)
         .filter(|v| v.is_object())
         .collect();
+    // while the phone's layout is edited, the Tab order is the phone's, of the visuals on it
+    let phone = crate::mobile::editing(app) && app.selection.tab_order;
+    let tab_of = |v: &Value| match phone {
+        true => v.pointer("/mobile/tab_order").and_then(Value::as_i64),
+        false => v.get("tab_order").and_then(Value::as_i64),
+    };
+    let place = |v: &Value| {
+        let n = |k: &str| v.pointer(k).and_then(Value::as_f64).unwrap_or(0.0);
+        (n("/mobile/y"), n("/mobile/x"))
+    };
     let selected = canvas::selection(app);
     let lower = |s: &str| s.to_lowercase();
     // Children of each parent (a visual group's name), front to back.
@@ -105,26 +115,33 @@ fn rows(app: &App) -> Option<(String, Vec<Row>)> {
             foldable: children.contains_key(&lower(&name)),
             depth,
             selected: selected.iter().any(|s| s.eq_ignore_ascii_case(&name)),
-            tab: v.get("tab_order").and_then(Value::as_i64),
+            tab: tab_of(v),
             name,
         })
     };
     let mut out = Vec::new();
     if app.selection.tab_order {
         // Keyboard order: a flat list by tabOrder (visuals without one last).
-        let mut flat: Vec<usize> = (0..visuals.len()).collect();
+        let on_phone = |v: &&Value| v.get("mobile").is_some_and(Value::is_object);
+        let mut flat: Vec<usize> = (0..visuals.len())
+            .filter(|i| !phone || visuals.get(*i).is_some_and(on_phone))
+            .collect();
+        if phone {
+            // (those without one: from top to bottom, as the Tab key takes them)
+            let at = |i: usize| visuals.get(i).map_or((0.0, 0.0), |v| place(v));
+            flat.sort_by(|&a, &b| {
+                let (a, b) = (at(b), at(a));
+                a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
+            });
+        }
+        let stands: HashMap<usize, usize> = flat.iter().enumerate().map(|(k, i)| (*i, k)).collect();
         flat.sort_by(|&a, &b| {
-            let t = |i: usize| {
-                visuals
-                    .get(i)
-                    .and_then(|v| v.get("tab_order"))
-                    .and_then(Value::as_i64)
-            };
+            let t = |i: usize| visuals.get(i).and_then(|v| tab_of(v));
             t(a).is_some_and(|x| x >= 0)
                 .cmp(&t(b).is_some_and(|x| x >= 0))
                 .reverse()
                 .then(t(a).unwrap_or(i64::MAX).cmp(&t(b).unwrap_or(i64::MAX)))
-                .then(b.cmp(&a))
+                .then(stands.get(&b).cmp(&stands.get(&a)))
         });
         for i in flat {
             if let Some(row) = make(i, 0) {
@@ -322,7 +339,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         false,
                     );
                     if reason(r, l, &tab_order).clicked() {
-                        act = Some(("visual.tab_order", json!({"page": page, "visuals": names})));
+                        let mut params = json!({"page": page, "visuals": names});
+                        if crate::mobile::editing(app) {
+                            params["layout"] = json!("mobile");
+                        }
+                        act = Some(("visual.tab_order", params));
                     }
                 };
                 step(-1, ui);

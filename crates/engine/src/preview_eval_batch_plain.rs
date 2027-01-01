@@ -1,11 +1,13 @@
-//! Arithmetic, comparisons and branches of the numbers of one group (`docs/dev/batch-evaluation.md`, "Every group"), where each of them
+//! Arithmetic, comparisons and branches of the numbers of one group (`docs/dev/engine.md`, "Every group in one
+//! reading"), where each of them
 //! is a decimal number far from what a double may not hold: asked once for each of millions of groups, on whatever thread met it. Anything else
 //! (a blank, an amount, a division by zero) gives no answer here, and the group is computed the general way.
 //!
 //! Role: evaluate number (fast-path)
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use super::super::func::{Kernel, is_division};
 use super::*;
@@ -74,6 +76,39 @@ impl Plain {
             _ => return None,
         };
         Some(Plain::Holds(than, Box::new([a, b])))
+    }
+
+    /// How many times it takes each of `count` leaves, where it adds them and takes them from one another alone; `None`: another
+    /// expression.
+    pub(super) fn times(&self, count: usize) -> Option<Vec<f64>> {
+        let constant = |x: &Plain| match x {
+            Plain::Const(k) => Some(*k),
+            _ => None,
+        };
+        match self {
+            Plain::Of(x) => x.times(count),
+            Plain::Leaf(i) => {
+                let mut times = vec![0.0; count];
+                *times.get_mut(*i)? = 1.0;
+                Some(times)
+            }
+            Plain::Makes(Made::Product, xs) => {
+                let [a, b] = xs.as_ref();
+                let (k, of) = match (constant(a), constant(b)) {
+                    (Some(k), None) => (k, b),
+                    (None, Some(k)) => (k, a),
+                    _ => return None,
+                };
+                Some(of.times(count)?.into_iter().map(|x| x * k).collect())
+            }
+            Plain::Makes(how @ (Made::Sum | Made::Difference), xs) => {
+                let [a, b] = xs.as_ref();
+                let sign = if matches!(how, Made::Sum) { 1.0 } else { -1.0 };
+                let sides = a.times(count)?.into_iter().zip(b.times(count)?);
+                Some(sides.map(|(a, b)| a + sign * b).collect())
+            }
+            _ => None,
+        }
     }
 
     /// The function `k` of `of`; `None`: it is none of those here.
@@ -341,6 +376,112 @@ impl Sieve {
     /// Whether a cell of the values `of` is surely left out.
     pub(super) fn drops(&self, of: &impl Fn(usize) -> Option<f64>) -> bool {
         self.tests.iter().any(|t| t.get(of) == Some(Got::Truth(false)))
+    }
+}
+
+/// The cells that may be among the first ones of a grouping by one of its values, told as they are made: those that enough others
+/// are already before are left out.
+pub(super) struct Leading {
+    /// Each value, of the aggregations it is made of.
+    values: Vec<Plain>,
+    /// The one that orders them, and whether from the largest.
+    by: usize,
+    desc: bool,
+    /// How many are asked for, and the best numbers met so far, some more than these.
+    take: usize,
+    best: Mutex<Vec<f64>>,
+    /// The bits of the number that as many cells are at, or past.
+    bound: AtomicU64,
+}
+
+/// The first cells asked for of a grouping.
+#[derive(Clone, Copy)]
+pub(super) struct Led {
+    /// The value that orders them, by its place, and whether from the largest.
+    pub(super) by: usize,
+    pub(super) desc: bool,
+    pub(super) take: usize,
+}
+
+/// Most first cells looked for so: past them what is left out is little beside what is kept.
+const MOST_LEADING: usize = 1 << 14;
+
+impl Leading {
+    /// The first ones `led` of a grouping by its `values`, whose aggregations `leaf` tells the places of. `None`: one of them may be an error
+    /// that would have to be told, or is made of something else than numbers.
+    pub(super) fn of(
+        values: &[X],
+        Led { by, desc, take }: Led,
+        leaf: &dyn Fn(&X) -> Option<usize>,
+    ) -> Option<Leading> {
+        if by >= values.len() || !(1..=MOST_LEADING).contains(&take) {
+            return None;
+        }
+        let values = values.iter().map(|x| Plain::of(x, leaf, 0));
+        Some(Leading {
+            values: values.collect::<Option<_>>()?,
+            by,
+            desc,
+            take,
+            best: Mutex::default(),
+            bound: AtomicU64::new(f64::NEG_INFINITY.to_bits()),
+        })
+    }
+
+    /// Which of `n` more cells may be among the first, by the columns `of` of their aggregations: a NaN for one that is missing, or that
+    /// only the value made of it alone may read (`alone` has these).
+    pub(super) fn keeps(&self, of: &[&[f64]], alone: &[&[f64]], n: usize) -> Vec<bool> {
+        let all = || vec![true; n];
+        // (a cell without a plain number for each value is the general way's to judge)
+        let mut plain = vec![true; n];
+        let mut own = Vec::new();
+        for (i, x) in self.values.iter().enumerate() {
+            let of = if matches!(x, Plain::Leaf(_)) { alone } else { of };
+            let made = match x.many(of, n) {
+                Some(Many::Numbers(v)) => v.into_owned(),
+                Some(Many::One(x)) => vec![x; n],
+                _ => return all(),
+            };
+            plain.iter_mut().zip(&made).for_each(|(p, x)| *p &= !x.is_nan());
+            if i == self.by {
+                own = made;
+            }
+        }
+        // (the first ones have the largest numbers)
+        if !self.desc {
+            own.iter_mut().for_each(|x| *x = -*x);
+        }
+        let bound = f64::from_bits(self.bound.load(Ordering::Relaxed));
+        let told = own
+            .iter()
+            .zip(&plain)
+            .filter(|(x, plain)| **plain && **x >= bound);
+        let mut more: Vec<f64> = told.map(|(x, _)| *x).collect();
+        self.cut(&mut more);
+        let bound = {
+            let mut best = self.best.lock().unwrap_or_else(PoisonError::into_inner);
+            best.append(&mut more);
+            if let Some(last) = self.cut(&mut best) {
+                self.bound.store(last.to_bits(), Ordering::Relaxed);
+            }
+            f64::from_bits(self.bound.load(Ordering::Relaxed))
+        };
+        // (numbers that DAX may take for the same tie with the last one)
+        let least = bound - bound.abs() * 1e-12;
+        let kept = own
+            .iter()
+            .zip(&plain)
+            .map(|(x, plain)| !*plain || bound.is_infinite() || *x >= least);
+        kept.collect()
+    }
+
+    /// Leaves the largest of `of`, as many as asked for; the last of them, when there are so many.
+    fn cut(&self, of: &mut Vec<f64>) -> Option<f64> {
+        let last = self.take.checked_sub(1).filter(|i| *i < of.len())?;
+        let (_, x, _) = of.select_nth_unstable_by(last, |a, b| b.total_cmp(a));
+        let x = *x;
+        of.truncate(self.take);
+        Some(x)
     }
 }
 

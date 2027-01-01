@@ -1,0 +1,47 @@
+table Sales
+	directLakeIndexingBehavior: explicit
+
+	measure Total = SUM(Sales[Amount])
+
+	column Amount
+		dataType: int64
+		lineageTag: c-amount
+		sourceColumn: amount
+
+	column Region
+		dataType: string
+		sourceColumn: region
+
+	hierarchy H
+
+		level L
+			column: Region
+
+	partition Sales = entity
+		mode: directQuery
+		source
+			entityName: sales
+			schemaName: dbo
+			expressionSource: DatabaseQuery
+
+	extendedProperty xt = v
+
+	changedProperty = IsHidden
+
+	excludedArtifact
+		artifactType: 4
+		reference =
+			{
+			  "name": "Discount"
+			}
+
+	excludedArtifact
+		artifactType: 8
+		reference =
+			{
+			  "name": "Margin",
+			  "reason": "test"
+			}
+
+	annotation a = 1
+

@@ -99,7 +99,7 @@ row count makes the data frame an error saying which.
 | character | text, decoded from its mark (Latin-1, UTF-8, ASCII; bytes when valid UTF-8) or the native encoding (UTF-8, Latin-1, Windows-1252; undeclared in version 2: valid UTF-8). Text in another encoding (ASCII text excepted) makes the column an error naming it |
 | integer with class `factor` or `ordered` | text: the level of each code (1-based), `NA` null; a code outside the levels makes the column an error |
 | double or integer with class `Date` | date: days since 1970-01-01, a fraction of a day dropped; not finite: an error in its cell |
-| double or integer with class `POSIXct` | datetimezone at +00:00: seconds since 1970-01-01T00:00:00 UTC, to the millisecond; the `tzone` attribute is not applied; not finite: an error in its cell |
+| double or integer with class `POSIXct` | datetimezone at +00:00: seconds since 1970-01-01T00:00:00 UTC, to the microsecond (the last digit such a double holds); the `tzone` attribute is not applied; not finite: an error in its cell |
 | double with class `integer64` | an error column (64-bit integers stored in doubles' bits are not read) |
 | other classes | the values of the underlying type, the class ignored |
 | list, complex, raw, a matrix (a `dim` attribute), other items | an error column saying why |

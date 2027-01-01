@@ -6,7 +6,7 @@
 //! Role: describe visual (desktop-compatible)
 
 use bicraft_model::SemanticModel;
-use bicraft_report::{FieldRef, Page, Report, Visual};
+use bicraft_report::{FieldRef, Page, Visual};
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -69,9 +69,8 @@ fn whole(t: &str) -> Option<(&'static str, Option<&'static str>)> {
         | "lineStackedColumnComboChart"
         | "lineClusteredColumnComboChart"
         | "textbox" => return None,
-        // drawn from left to right by BIcraft too: a map, a time line
-        "map" | "filledMap" | "shapeMap" | "azureMap" | "ganttChart" | "bookmarkNavigator"
-        | "pageNavigator" => {
+        // drawn from left to right by BIcraft too: a map
+        "map" | "filledMap" | "shapeMap" | "azureMap" | "bookmarkNavigator" | "pageNavigator" => {
             return None;
         }
         _ if rules::own(t) || crate::direction::same_both_ways(t) => return None,
@@ -113,6 +112,9 @@ fn parts(v: &Visual, model: Option<&SemanticModel>) -> Vec<&'static str> {
         if v.fields.len() > 1 && v.fields.last().is_some_and(|f| measure(&f.field)) {
             out.push("the word Total, which goes as the first column holds a measure");
         }
+    }
+    if rules::rules(v, model).any(|r| r.follows(v)) {
+        out.push("a setting of a side that a measure or a rule gives");
     }
     let multiples = crate::visual_extras::SMALL_MULTIPLES_ROLE;
     if t != "pivotTable" && v.fields.iter().any(|f| f.role.eq_ignore_ascii_case(multiples)) {
@@ -178,14 +180,9 @@ pub(crate) fn json(list: &[Left]) -> Value {
     list.iter().take(MAX_LISTED).map(one).collect()
 }
 
-/// Whether a bookmark or a phone layout of `r` keeps places and sorts of its own.
-fn own_places(r: &Report) -> bool {
-    !r.bookmarks.is_empty() || r.resources.iter().any(|x| x.path.ends_with("mobile.json"))
-}
-
 /// What a save says of a report written turned: one line per visual Desktop leaves as it is, then one
 /// for the small parts of the others.
-pub(crate) fn warnings(s: &Session, count: usize, list: &[Left]) -> Vec<String> {
+pub(crate) fn warnings(count: usize, list: &[Left]) -> Vec<String> {
     let mut out = Vec::new();
     if count == 0 {
         return out;
@@ -220,13 +217,6 @@ pub(crate) fn warnings(s: &Session, count: usize, list: &[Left]) -> Vec<String> 
              lists them by visual",
             parts.join("; ")
         ));
-    }
-    if s.report.as_ref().is_some_and(own_places) {
-        out.push(
-            "bookmarks and phone layouts are written as they are: what they keep of a visual (its sort, its \
-             formatting, its place on a phone) is not turned for Power BI Desktop"
-                .into(),
-        );
     }
     out
 }

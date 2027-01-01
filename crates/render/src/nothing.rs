@@ -1,6 +1,7 @@
 //! What an ordinary visual without anything to draw says: that it has no value, none above zero where
 //! only those are drawn, no item, no room, or not the fields it needs, in its middle
-//! (docs/dev/drawing-limits.md). BIcraft's own visuals say it from their layouts (`cuts.rs`), in the
+//! (docs/dev/render.md, "A visual with nothing to draw"). BIcraft's own visuals say it from their layouts
+//! (`cuts.rs`), in the
 //! same words; the HTML viewer's page as here (`page.html`, `whyNothing`).
 //! Role: format visual warning
 
@@ -65,6 +66,10 @@ fn charted(k: &str) -> bool {
 /// Why visual `k` has nothing to draw of `ds`; `None` when it has something, or says so itself (a
 /// card's "(Blank)"). `lists`: the items of a slicer are drawn as a list, not as a box or a range.
 pub(crate) fn why(k: &str, ds: &Dataset, lists: bool) -> Option<Why> {
+    // (a heat map is made of cells; its rows, if any, are of the points far from the others)
+    if ds.crowd.as_ref().is_some_and(|c| c.heat.is_some()) {
+        return None;
+    }
     if ds.rows.is_empty() {
         return match k {
             "card" | "cardNew" | "gauge" | "kpi" | "decomp" => None,
@@ -146,23 +151,38 @@ const LINE: f32 = 16.0;
 
 /// `words` on lines `w` wide, a language that writes no space broken between its letters.
 pub(crate) fn lines(ctx: &Ctx<'_>, f: &Font, words: &str, w: f32) -> Vec<String> {
-    if words.contains(' ') || ctx.fonts.measure(f, words) <= w {
+    let unspaced = |c: char| ('\u{3000}'..='\u{9fff}').contains(&c) || ('\u{ff00}'..='\u{ffef}').contains(&c);
+    if !words.chars().any(unspaced) || ctx.fonts.measure(f, words) <= w {
         return crate::keyinf::wrap(ctx, f, words, w.max(10.0));
     }
+    // a name or a number in other letters stays whole, and a line starts with no closing mark
+    let mut parts: Vec<String> = Vec::new();
+    let mut before = ' ';
+    for c in words.chars().take(400) {
+        let breaks = before == ' ' || unspaced(before) || unspaced(c);
+        match parts.last_mut() {
+            Some(p) if !breaks || c == ' ' || CLOSING.contains(c) => p.push(c),
+            _ => parts.push(c.to_string()),
+        }
+        before = c;
+    }
     let mut out = vec![String::new()];
-    for c in words.chars().take(200) {
+    for part in parts {
         let wide = out
             .last()
-            .is_some_and(|l| !l.is_empty() && c != '。' && ctx.fonts.measure(f, &format!("{l}{c}")) > w);
+            .is_some_and(|l| !l.is_empty() && ctx.fonts.measure(f, format!("{l}{part}").trim_end()) > w);
         if wide {
             out.push(String::new());
         }
         if let Some(l) = out.last_mut() {
-            l.push(c);
+            l.push_str(&part);
         }
     }
-    out
+    out.iter().map(|l| l.trim_end().to_string()).collect()
 }
+
+/// The marks that close: none starts a line.
+const CLOSING: &str = "。、，：；！？）」』】”";
 
 /// Draws `words` in the middle of the strip `(top, high)` of a body `w` wide, over a chip of the
 /// page's colour when `chip`; those without room are cut on the last line that has some.

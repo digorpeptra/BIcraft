@@ -19,8 +19,8 @@ use crate::params::allow;
 /// Rows a DirectQuery table may bring back by default, and at most.
 pub(crate) const DEFAULT_MAX_ROWS: usize = 1_000_000;
 pub(crate) const MAX_MAX_ROWS: usize = 50_000_000;
-/// The longest age of the rows kept that can be asked for, in seconds: a day.
-const MAX_MAX_AGE: u64 = 86_400;
+/// The longest age of the rows kept that can be asked for, in seconds.
+const MAX_MAX_AGE: u64 = crate::live_refresh::MAX_SECONDS;
 /// How long the error of a source that the network failed is told before the source is asked again: a network that is down makes
 /// whoever asks wait each time.
 const RETRY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
@@ -39,10 +39,13 @@ pub(crate) struct Settings {
     /// Bumped by every change, by `model.refresh` and by the settings of the sources
     /// ([`changes_sources`]): the rows kept from the sources are read again.
     pub epoch: u64,
-    /// Oldest the rows kept may be when something is asked, in seconds (0: until a refresh).
-    pub max_age: u64,
+    /// Oldest the rows kept may be when something is asked, in seconds (0: until a refresh; `None`: as the report says,
+    /// [`crate::live_refresh`]).
+    pub max_age: Option<u64>,
     /// How many times sources that failed were left to be asked again ([`renew`]).
     pub retries: u64,
+    /// The sign-ins that had ended when the rows were last dropped ([`crate::signin::SignIns::ended`]).
+    pub signed_in: u64,
     /// Visuals read the tables' rows even when their source could group them
     /// (`preview_dq_agg.rs`): tests compare both paths with it.
     pub rows_only: bool,
@@ -76,24 +79,84 @@ impl Settings {
     }
 }
 
-/// Before a command: the rows kept from the sources are read again when they are older than the session lets them be
-/// ([`Settings::max_age`]), and a source that the network failed is asked again after [`RETRY`]. Whether it did either.
-pub(crate) fn renew(s: &mut Session) -> bool {
+/// What of the values kept from the sources is to be read again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Due {
+    Nothing,
+    /// What the sources that failed did not tell.
+    Failures,
+    All,
+}
+
+/// How long the values kept from the sources still hold: until they are as old as the session or the report lets them be, or
+/// as `every`, how often the page shown asks again; until a source that failed is asked again; no more once a sign-in ended. `None`:
+/// until a refresh.
+pub(crate) fn holds(s: &Session, every: Option<Duration>) -> Option<Duration> {
     if s.direct_query.allow.is_empty() {
-        return false;
+        return None;
     }
-    let most = s.direct_query.max_age;
-    if most > 0 && s.preview.dq_older_than(Duration::from_secs(most)) {
-        s.direct_query.invalidate();
-        s.preview.dq_clear();
-        return true;
+    if s.sign_ins.ended() != s.direct_query.signed_in {
+        return Some(Duration::ZERO);
     }
-    if s.preview.dq_failed_since(RETRY) {
-        s.direct_query.retries = s.direct_query.retries.wrapping_add(1);
-        s.preview.dq_forget_failures();
-        return true;
+    let retry = s.preview.dq_retry_in();
+    // (a source that does not answer makes each visual wait: a page does not ask it at each of its intervals)
+    let every = every.filter(|_| retry.is_none());
+    let most = [max_age(s), every].into_iter().flatten().min();
+    let age = most.and_then(|most| s.preview.dq_old_in(most));
+    [retry, age].into_iter().flatten().min()
+}
+
+/// The oldest the values may be: as the session was told, else as the report says.
+fn max_age(s: &Session) -> Option<Duration> {
+    let told = match s.direct_query.max_age {
+        Some(n) => Some(n),
+        None => s.report.as_ref().and_then(crate::live_refresh::of_report),
+    };
+    told.filter(|n| *n > 0).map(Duration::from_secs)
+}
+
+/// What [`holds`] says is over.
+pub(crate) fn due(s: &Session, every: Option<Duration>) -> Due {
+    if holds(s, every) != Some(Duration::ZERO) {
+        return Due::Nothing;
     }
-    false
+    let failures = s.preview.dq_retry_in() == Some(Duration::ZERO);
+    let old = max_age(s).and_then(|most| s.preview.dq_old_in(most)) == Some(Duration::ZERO);
+    if failures && !old && s.sign_ins.ended() == s.direct_query.signed_in {
+        Due::Failures
+    } else {
+        Due::All
+    }
+}
+
+/// Drops what is `due`: the next question reads it again.
+pub(crate) fn renew(s: &mut Session, due: Due) {
+    match due {
+        Due::Nothing => {}
+        Due::Failures => {
+            s.direct_query.retries = s.direct_query.retries.wrapping_add(1);
+            s.preview.dq_forget_failures();
+        }
+        Due::All => read_again(s),
+    }
+}
+
+/// Nothing kept from the sources is shown any more.
+pub(crate) fn read_again(s: &mut Session) {
+    s.direct_query.signed_in = s.sign_ins.ended();
+    s.direct_query.invalidate();
+    s.preview.dq_clear();
+}
+
+/// How long the error of a source is told before the source is asked again, for one that answered nothing for `took`, the
+/// network having failed it or not; `None`: until a refresh (it refused, and would again).
+pub(crate) fn retry_after(network: bool, took: Duration, most: Duration) -> Option<Duration> {
+    if took >= most {
+        // (as long as it was given: a statement too heavy for its source is not sent to it again and again)
+        Some(most)
+    } else {
+        network.then_some(RETRY)
+    }
 }
 
 /// Whether the command `id` changes how the sources are read: as whom, through what, or how their data
@@ -159,6 +222,7 @@ pub(crate) fn view_set_direct_query(s: &mut Session, p: &Value) -> Result<Value,
         Some(v) => v
             .as_u64()
             .filter(|n| *n <= MAX_MAX_AGE)
+            .map(Some)
             .ok_or_else(|| format!("`max_age_seconds` must be a whole number from 0 to {MAX_MAX_AGE}"))?,
     };
     if !ordered.is_empty() {
@@ -168,14 +232,18 @@ pub(crate) fn view_set_direct_query(s: &mut Session, p: &Value) -> Result<Value,
     s.direct_query.max_rows = max_rows;
     s.direct_query.links = links;
     s.direct_query.max_age = max_age;
-    s.direct_query.invalidate();
-    s.preview.dq_clear();
+    read_again(s);
     Ok(json!({
         "allow_connectors": s.direct_query.allow,
         "max_rows": max_rows,
-        "max_age_seconds": max_age,
+        "max_age_seconds": max_age_told(s),
         "tables": tables(s),
     }))
+}
+
+/// [`max_age`] in seconds, 0 for none.
+fn max_age_told(s: &Session) -> u64 {
+    max_age(s).map_or(0, |d| d.as_secs())
 }
 
 /// Every DirectQuery table of the model, with the connectors its query calls and whether the

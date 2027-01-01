@@ -13,6 +13,8 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash, RandomState};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::connect::Arg;
+
 /// Most answers kept: past them the server is asked, as without a [`Told`].
 const MOST: usize = 10_000;
 
@@ -69,6 +71,38 @@ impl Told {
         let answer = ask()?;
         *told = Some(Arc::new(answer.clone()));
         Ok(answer)
+    }
+}
+
+/// A [`Told`] for the source that one call of a connector opened.
+#[derive(Clone, Debug)]
+pub struct Asks {
+    told: Told,
+    call: u64,
+}
+
+impl Told {
+    /// For the source of `function` called with `args`: they name the server, the database, the options and the native
+    /// query. Two connectors of one question have the same settings.
+    pub fn of_call(&self, function: &str, args: &[Arg]) -> Asks {
+        // (an argument is no key: a double has no hash but its text's)
+        let call = self.key(&(function, format!("{args:?}")));
+        Asks {
+            told: self.clone(),
+            call,
+        }
+    }
+}
+
+impl Asks {
+    /// [`Told::ask`] for `account`, which signs the source in: its name and its secret, of which only a hash is kept.
+    pub fn ask<T: Clone + Send + Sync + 'static, E>(
+        &self,
+        account: &impl Hash,
+        what: &str,
+        ask: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.told.ask(self.told.key(&(self.call, account)), what, ask)
     }
 }
 

@@ -2,7 +2,7 @@
 
 Status: implemented 2026-11-23 (G106), checked against Power BI Desktop 2.159.1231.0 the same
 day and changed to write what it writes. Two field options of a visual that Power BI Desktop
-2.159.1231.0 offers (seen in its UI inventory, [../parity-checklist.md](../parity-checklist.md)
+2.159.1231.0 offers (seen in its UI inventory, [../standing.md](../standing.md)
 "Desktop UI inventory"): the Format pane's **General › Data format** card and **Add a
 sparkline** in a table or matrix. What is left is in [../gaps.md](../gaps.md) G106.
 

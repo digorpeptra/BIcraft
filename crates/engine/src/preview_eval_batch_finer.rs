@@ -1,5 +1,6 @@
-//! A level of subtotals added up from a finer one in the plan by blocks (`docs/dev/batch-evaluation.md`, "Levels from one
-//! reading"): the cells of each level are asked the same expressions. What an expression depends on is compared between the cells of the
+//! A level of subtotals added up from a finer one in the plan by blocks (`docs/dev/engine.md`, "Levels made of finer
+//! ones"): the cells of each level are asked the same expressions. What an expression depends on is compared between
+//! the cells of the
 //! level and those of a finer one: where only the columns rolled up differ, and each row the expression goes through is
 //! in one of the finer cells, its value is made of theirs, before they were rounded; where nothing differs, it is theirs. No row is read
 //! again.

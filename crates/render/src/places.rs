@@ -1,6 +1,7 @@
 //! What place each location of a map means (docs/formats/maps.md "Which place a name means"):
 //! a country, a region or state, a city or a continent of the bundled Natural Earth data
-//! ([`crate::regions`], [`crate::towns`], [`crate::continents`]), never an online service.
+//! ([`crate::regions`], [`crate::towns`], [`crate::continents`]), a smaller town or a postal code
+//! of GeoNames ([`crate::geonames`]), never an online service.
 //!
 //! A name is read as its column says: the data category (Country, State or Province, City…), the
 //! countries and states beside it (a hierarchy's upper levels, a legend, the level drilled into)
@@ -13,6 +14,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::continents;
+use crate::geonames::{Postal, SMALLER, postals, postals_named};
 use crate::regions::regions;
 use crate::towns::{City, cities_named, towns};
 
@@ -27,6 +29,14 @@ pub enum Place {
     City(usize),
     /// A continent of [`continents`].
     Continent(usize),
+    /// An index of `postals().all`.
+    Postal(usize),
+    /// An area of the outlines a BIcraft Map is given, which knows its name and its place.
+    Own(usize),
+}
+
+fn postal(i: usize) -> Option<&'static Postal> {
+    postals().all.get(i)
 }
 
 fn city(i: usize) -> Option<&'static City> {
@@ -43,7 +53,20 @@ impl Place {
                 let c = city(i)?;
                 regions().nations.iter().position(|n| n.adm0 == c.adm0)
             }
-            Place::Continent(_) => None,
+            Place::Continent(_) | Place::Own(_) => None,
+            Place::Postal(i) => {
+                let of = postals().blocks.get(postal(i)?.block)?;
+                regions().nations.iter().position(|n| n.adm0 == of.adm0)
+            }
+        }
+    }
+
+    /// Whether it is one GeoNames gives, whose credit the map carries.
+    pub(crate) fn of_geonames(self) -> bool {
+        match self {
+            Place::City(i) => city(i).is_some_and(|c| c.rank == SMALLER),
+            Place::Postal(_) => true,
+            _ => false,
         }
     }
 
@@ -54,6 +77,8 @@ impl Place {
             Place::Region(i) => regions().regions.get(i).map(|r| r.label),
             Place::City(i) => city(i).map(|c| (c.lon, c.lat)),
             Place::Continent(i) => continents::label(i),
+            Place::Postal(i) => postal(i).map(|p| (p.lon, p.lat)),
+            Place::Own(_) => None,
         }
     }
 
@@ -94,6 +119,8 @@ impl Place {
                 ]
             }
             Place::Continent(i) => vec![continents::name(i, french)],
+            Place::Postal(i) => vec![postal(i).map_or("", |p| p.code.as_str()), country],
+            Place::Own(_) => Vec::new(),
         };
         let mut out: Vec<&str> = Vec::new();
         for p in parts {
@@ -117,8 +144,9 @@ pub enum Meaning {
     City,
     Latitude,
     Longitude,
-    /// Addresses and postal codes: only an online service knows where they are.
+    /// Addresses: only an online service knows where they are.
     Address,
+    Postal,
     Continent,
 }
 
@@ -130,7 +158,8 @@ impl Meaning {
             "city" => Meaning::City,
             "latitude" => Meaning::Latitude,
             "longitude" => Meaning::Longitude,
-            "address" | "postalcode" => Meaning::Address,
+            "address" => Meaning::Address,
+            "postalcode" => Meaning::Postal,
             "continent" => Meaning::Continent,
             _ => Meaning::Any,
         }
@@ -146,6 +175,7 @@ impl Meaning {
             Meaning::Latitude => "Latitude",
             Meaning::Longitude => "Longitude",
             Meaning::Address => "Address",
+            Meaning::Postal => "PostalCode",
             Meaning::Continent => "Continent",
         }
     }
@@ -158,7 +188,7 @@ pub enum Miss {
     Unknown,
     /// Several places have it, and nothing says which.
     Several,
-    /// An address or a postal code.
+    /// An address.
     Address,
     /// No area of a shape map's custom map has it as a key.
     NoArea,
@@ -192,9 +222,12 @@ const COUNTRY: usize = 0;
 const CITY: usize = 1;
 const REGION: usize = 2;
 const CONTINENT: usize = 3;
+const POSTAL: usize = 4;
+/// How many kinds there are.
+const KINDS: usize = 5;
 
 /// The places a text may mean, by kind.
-type Found = [Vec<Place>; 4];
+type Found = [Vec<Place>; KINDS];
 
 fn is_code(key: &str) -> bool {
     key.ends_with('.') || !key.chars().any(char::is_lowercase)
@@ -223,7 +256,9 @@ fn within(p: Place, r: usize) -> bool {
         return false;
     };
     match p {
-        Place::Country(_) | Place::Continent(_) => false,
+        Place::Country(_) | Place::Continent(_) | Place::Own(_) => false,
+        // (a code is one place in its country: the state beside it says no more)
+        Place::Postal(_) => p.nation() == Some(region.nation),
         Place::Region(i) if i == r => true,
         Place::Region(i) => all
             .regions
@@ -246,6 +281,7 @@ fn places_of(key: &str, nation: Option<usize>) -> Found {
             .map(Place::Continent)
             .into_iter()
             .collect(),
+        postals_named(key, false).into_iter().map(Place::Postal).collect(),
     ]
 }
 
@@ -352,25 +388,47 @@ pub fn place_all(texts: &[(Option<&str>, Beside)], meaning: Meaning) -> Vec<Opti
                 Meaning::Address | Meaning::Latitude | Meaning::Longitude => Found::default(),
                 Meaning::Continent => {
                     let c = continents::find(t, true).map(Place::Continent);
-                    [Vec::new(), Vec::new(), Vec::new(), c.into_iter().collect()]
+                    let mut f = Found::default();
+                    if let Some(f) = f.get_mut(CONTINENT) {
+                        f.extend(c);
+                    }
+                    f
+                }
+                Meaning::Postal => {
+                    let mut f = candidates(t, *by);
+                    if let Some(f) = f.get_mut(POSTAL).filter(|f| f.is_empty()) {
+                        f.extend(postals_named(t, true).into_iter().map(Place::Postal));
+                        f.retain(|p| by.nation.is_none_or(|n| p.nation() == Some(n)));
+                    }
+                    f
                 }
                 _ => candidates(t, *by),
             });
         }
     }
     // how many locations each reading of the column explains
-    let mut kinds = [0usize; 4];
-    let mut nations: [HashMap<usize, usize>; 4] = Default::default();
+    let mut kinds = [0usize; KINDS];
+    let mut nations: [HashMap<usize, usize>; KINDS] = Default::default();
     let mut levels: HashMap<(usize, u8), usize> = HashMap::new();
     for found in read.values() {
         for (k, places) in found.iter().enumerate() {
             let (Some(kind), Some(nations)) = (kinds.get_mut(k), nations.get_mut(k)) else {
                 continue;
             };
-            *kind += usize::from(!places.is_empty());
+            // (nor is a small town a reason to take a department for it: Mayenne, Vienne)
+            let of_a_wider = k == CITY
+                && places.iter().all(|p| p.of_geonames())
+                && [COUNTRY, REGION]
+                    .iter()
+                    .any(|w| found.get(*w).is_some_and(|w| !w.is_empty()));
+            *kind += usize::from(!places.is_empty() && !of_a_wider);
             // a town far smaller than its namesake says nothing of the column: London, Athens and
             // Rome are not three towns of the United States
-            let of = places.iter().filter(|p| !dwarfed(**p, places));
+            // (nor one of GeoNames' beside a larger one's: Hamilton in Ohio, with Toronto)
+            let larger = k == CITY && places.iter().any(|p| !p.of_geonames());
+            let of = places
+                .iter()
+                .filter(|p| !dwarfed(**p, places) && !(larger && p.of_geonames()));
             for n in of.filter_map(|p| p.nation()).collect::<HashSet<_>>() {
                 *nations.entry(n).or_default() += 1;
             }
@@ -390,8 +448,9 @@ pub fn place_all(texts: &[(Option<&str>, Beside)], meaning: Meaning) -> Vec<Opti
         Meaning::Region => vec![REGION],
         Meaning::City => vec![CITY],
         Meaning::Continent => vec![CONTINENT],
+        Meaning::Postal => vec![POSTAL],
         _ => {
-            let mut o = vec![COUNTRY, CITY, REGION, CONTINENT];
+            let mut o = vec![COUNTRY, CITY, REGION, CONTINENT, POSTAL];
             o.sort_by_key(|k| std::cmp::Reverse(kinds.get(*k).copied().unwrap_or(0)));
             o
         }
@@ -457,8 +516,8 @@ fn level(p: Place) -> Option<(usize, u8)> {
 
 /// What the whole column says of its names: how many each kind, country and level explains.
 struct Votes {
-    kinds: [usize; 4],
-    nations: [HashMap<usize, usize>; 4],
+    kinds: [usize; KINDS],
+    nations: [HashMap<usize, usize>; KINDS],
     levels: HashMap<(usize, u8), usize>,
 }
 
@@ -521,6 +580,15 @@ impl Votes {
         }
         // cities: the most populous comes first
         guessed |= rivals(&places);
+        // GeoNames has a town for nearly every word: one that is not of the column's kind, or not
+        // of the country most of its names are in, is to check (`Hillside` beside Lyon and Nice)
+        if places.first().is_some_and(|p| p.of_geonames()) {
+            let of = self.nations.get(kind);
+            let own = places.first().and_then(|p| p.nation());
+            let own = own.and_then(|n| of?.get(&n).copied()).unwrap_or(0);
+            guessed |= of.is_some_and(|m| m.values().any(|v| *v > own))
+                || order.iter().any(|k| votes(*k) > votes(kind));
+        }
         match places.first() {
             Some(p) => Answer {
                 place: Ok(*p),
@@ -612,9 +680,11 @@ mod tests {
     fn a_country_or_state_beside_the_name_settles_it_or_leaves_it_out() {
         let by = |t: &str, by: Vec<&str>| beside_place(&[(t, by)], Meaning::City).remove(0);
         assert_eq!(by("Paris", vec!["France"]), sure("Paris, Île-de-France, France"));
-        // the Paris of Texas is not bundled: it is never put in France
-        assert_eq!(by("Paris", vec!["United States", "Texas"]), sure("Unknown"));
-        assert_eq!(by("Paris", vec!["TX"]), sure("Unknown"));
+        let texan = format!("Paris, Texas, {US}");
+        assert_eq!(by("Paris", vec!["United States", "Texas"]), sure(&texan));
+        assert_eq!(by("Paris", vec!["TX"]), sure(&texan));
+        // no Paris is known in Oregon: it is never put in France
+        assert_eq!(by("Paris", vec!["Oregon"]), sure("Unknown"));
         assert_eq!(
             by("Vancouver", vec!["USA", "WA"]),
             (format!("Vancouver, Washington, {US}"), false)
@@ -641,7 +711,7 @@ mod tests {
         assert_eq!(city("Texas, USA"), format!("Texas, {US}"));
         for nowhere in [
             "Paris, Japan",
-            "Paris, Texas",
+            "Paris, Oregon",
             "Paris, Nowhere",
             "North depot",
             "a,b,c,d,e,f",
@@ -705,6 +775,39 @@ mod tests {
         );
         assert_eq!(ontario[0].0, "London, Ontario, Canada");
         assert_eq!(one("London, ON", Meaning::Any), ontario[0]);
+    }
+
+    #[test]
+    fn a_small_town_does_not_take_the_place_of_a_wider_one() {
+        // the departments, though Mayenne, Vienne and Aube are towns too
+        let all = place(&["Mayenne", "Vienne", "Sarthe", "Vendée"], Meaning::Any);
+        for (a, name) in all.iter().zip(["Mayenne", "Vienne", "Sarthe", "Vendée"]) {
+            assert_eq!(a, &sure(&format!("{name}, France")));
+        }
+        assert_eq!(one("Lebanon", Meaning::Any), sure("Lebanon"));
+        // the towns, in a column of towns
+        let all = place(&["Mayenne", "Laval", "Le Mans", "Angers"], Meaning::City);
+        assert!(all[0].0.starts_with("Mayenne, ") && all[0].0.ends_with("France") && !all[0].1);
+    }
+
+    #[test]
+    fn a_postal_code_is_of_the_country_most_codes_are_in() {
+        // (10115, 20095 and 80331 alone could be of several)
+        let all = place(&["10115", "20095", "80331", "01067", "04109"], Meaning::Postal);
+        for (a, code) in all.iter().zip(["10115", "20095", "80331", "01067", "04109"]) {
+            assert_eq!(a.0, format!("{code}, Germany"));
+        }
+        let by = |t: &str, by: &str| beside_place(&[(t, vec![by])], Meaning::Postal).remove(0);
+        assert_eq!(by("10115", "Germany"), sure("10115, Germany"));
+        assert_eq!(by("75001", "France"), sure("75001, France"));
+        assert_eq!(by("75001", "Texas"), sure(&format!("75001, {US}")));
+        assert_eq!(
+            by("1000", "France"),
+            sure("01000, France"),
+            "a number's lost zero"
+        );
+        assert_eq!(one("75001, France", Meaning::Any), sure("75001, France"));
+        assert_eq!(one("75001", Meaning::City), sure("Unknown"));
     }
 
     #[test]

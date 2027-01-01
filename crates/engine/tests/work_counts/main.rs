@@ -1,9 +1,8 @@
 //! What a question costs the DAX evaluator, counted and compared with a reviewed file
-//! (`docs/dev/ci.md`, "The engine's work, counted"): a change that makes the engine slower is seen
+//! (`docs/dev/checks.md`, "The engine's work, counted"): a change that makes the engine slower is seen
 //! before it is merged, on machines too busy to time anything.
 //!
-//! `counts_by_blocks.txt`, and `counts.txt` for the old evaluator (`BICRAFT_BATCH=0`), holds some sixty questions, over the sales star of the engine bench and three models
-//! drawn from a seed (`xtask/src/engine_unseen/models.rs`), with the scans, passes over a column, blocks
+//! `counts.txt` holds some sixty questions, over the sales star of the engine bench and three models drawn from a seed (`xtask/src/engine_unseen/models.rs`), with the scans, passes over a column, blocks
 //! and values read, rows scanned, steps of the evaluator, rows it took one by one and bytes allocated of
 //! each. More than a tenth over one of them fails; `cargo xtask work-counts --accept` writes the new counts, for a
 //! reviewer to read.
@@ -11,18 +10,15 @@
 //! Each question is asked twice with the caches emptied before: the first answer reads what is kept with
 //! a column whatever the caches, and tells the requests made to the column store; the second one is
 //! counted. The scans run on the thread that asks: the counts are those of a machine of any number of
-//! processors.
+//! processors. Each is then asked by several threads, which read no more values than one does: what two of
+//! them read twice is seen. What the files cost, loaded, saved, opened and refreshed, is counted by `files.rs`.
 //!
 //! A binary of its own: `allocation-counter` puts its allocator in place of the system's.
 
-/// The file of the counts: that of the engine that is asked, for they do not read the same rows as often.
+/// The file of the counts.
 fn counts() -> String {
-    let file = match std::env::var("BICRAFT_BATCH").as_deref() {
-        Ok("0") => "counts.txt",
-        _ => "counts_by_blocks.txt",
-    };
     format!(
-        "{}/../engine/tests/work_counts/{file}",
+        "{}/../engine/tests/work_counts/counts.txt",
         env!("CARGO_MANIFEST_DIR")
     )
 }
@@ -30,6 +26,7 @@ fn counts() -> String {
 #[path = "../../../../xtask/src/engine_unseen/asks.rs"]
 #[allow(dead_code)]
 mod asks;
+mod files;
 mod held;
 #[path = "../../../../xtask/src/engine_unseen/models.rs"]
 #[allow(dead_code)]
@@ -237,11 +234,44 @@ fn cost_of(s: &mut Session, q: &Question) -> Cost {
     }
 }
 
-/// Every question of `m` with what it costs now.
-fn counted(m: &Model) -> Vec<Cost> {
-    let (mut s, _dir) = opened(m);
+/// Every question of `m` with what it costs now, and its session.
+fn counted(m: &Model) -> (Vec<Cost>, Session, TempDir) {
+    let (mut s, dir) = opened(m);
     bicraft_scan::set_threads(Some(1));
-    m.questions.iter().map(|q| cost_of(&mut s, q)).collect()
+    let all = m.questions.iter().map(|q| cost_of(&mut s, q)).collect();
+    (all, s, dir)
+}
+
+/// Threads that share the work of a question, whatever the machine has.
+const SEVERAL: usize = 4;
+
+/// The questions that read over a tenth more values when several threads share them than `alone`, in words.
+fn read_twice(m: &Model, alone: &[Cost], s: &mut Session) -> Vec<String> {
+    let mut all = Vec::new();
+    let (at, slack) = COUNTED
+        .iter()
+        .enumerate()
+        .find(|(_, c)| c.0 == "values")
+        .map(|(i, c)| (i, c.1))
+        .unwrap();
+    for (q, alone) in m.questions.iter().zip(alone) {
+        let values = |s: &mut Session| {
+            s.execute("dax.clear_cache", &json!({})).unwrap();
+            bicraft_scan::count::take();
+            s.execute("dax.evaluate", &asked(&q.dax, false))
+                .unwrap_or_else(|e| panic!("{}: {e}\n{}", q.name, q.dax));
+            bicraft_scan::count::take().values
+        };
+        let now = values(s);
+        if over(alone.counts[at], now, slack) {
+            let (alone, name) = (alone.counts[at], &q.name);
+            all.push(format!(
+                "{}, {name}: {alone} values read by one thread, {now} by {SEVERAL}",
+                m.title()
+            ));
+        }
+    }
+    all
 }
 
 /// More than a tenth over `was`, and more than `slack`.
@@ -279,10 +309,22 @@ fn no_question_costs_a_tenth_more_than_the_reviewed_counts() {
         });
         return;
     }
-    let now: Vec<Vec<Cost>> = std::thread::scope(|s| {
+    let mut now: Vec<(Vec<Cost>, Session, TempDir)> = std::thread::scope(|s| {
         let all: Vec<_> = models.iter().map(|m| s.spawn(|| counted(m))).collect();
         all.into_iter().map(|t| t.join().unwrap()).collect()
     });
+    bicraft_scan::set_threads(Some(SEVERAL));
+    let twice = models.iter().zip(&mut now);
+    let twice: Vec<String> = twice
+        .flat_map(|(m, (alone, s, _))| read_twice(m, alone, s))
+        .collect();
+    bicraft_scan::set_threads(Some(1));
+    assert!(
+        twice.is_empty(),
+        "several threads do work twice:\n{}",
+        twice.join("\n")
+    );
+    let now = now.into_iter().map(|(costs, ..)| costs);
     let (mut red, mut less) = (Vec::new(), 0usize);
     for (m, now) in models.iter_mut().zip(now) {
         let title = m.title();

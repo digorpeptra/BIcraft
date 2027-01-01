@@ -3,6 +3,8 @@
 //! - `/healthz`, `/readyz`: probes (no authentication, before the `Host` check).
 //! - `/.well-known/oauth-protected-resource[/w/<id>/mcp]`: the protected resource metadata
 //!   (RFC 9728), answered here so it never wakes a workspace.
+//! - `POST /oidc/backchannel-logout`: a provider says that a session ended (docs/dev/auth.md, "A
+//!   sign-out at the provider"): its access tokens are refused here from then on.
 //! - `/api/v1/workspaces[/<id>[/wake|/stop]]`: the admin and agent API.
 //! - `/w/<id>/…`: the workspace's MCP endpoint and files, forwarded to its pod after
 //!   authentication and the workspace's grants; a workspace at zero replicas is woken up and the
@@ -37,7 +39,7 @@ use std::time::{Duration, Instant};
 
 use bicraft_auth::acl::{Access, Acl};
 use bicraft_auth::scope::{ENFORCES_HEADER, ENFORCES_SCOPE};
-use bicraft_auth::{Authenticator, Denial, GatewayScope, Identity};
+use bicraft_auth::{Authenticator, Denial, GatewayScope, Identity, logout};
 use bicraft_http::{
     Conn, Connections, Handler, Head, Limits, Patience, ReadError, Status, accept_loop, finish, head_end,
     parse_head, read_body, respond_status, write_response,
@@ -349,6 +351,11 @@ fn handle(ctx: &Arc<Ctx>, mut stream: TcpStream, peer: SocketAddr) {
         finish(stream);
         return;
     }
+    if head.path == logout::PATH {
+        sign_out(ctx, &mut stream, &head, rest);
+        finish(stream);
+        return;
+    }
     if let Some((ws, tail)) = workspace_of(&head.path) {
         match embed_request(ctx, &head, ws, tail) {
             Some(Ok(EmbedRequest::Page)) => {
@@ -402,6 +409,34 @@ fn handle(ctx: &Arc<Ctx>, mut stream: TcpStream, peer: SocketAddr) {
     } else {
         error(&mut stream, Status::NotFound, "not found");
         finish(stream);
+    }
+}
+
+/// `POST /oidc/backchannel-logout`, as `bicraft-cli serve` answers it: 200 once the session ended, 400
+/// for a token that is refused, 404 when no issuer's logouts are taken.
+fn sign_out(ctx: &Ctx, stream: &mut TcpStream, head: &Head, rest: Vec<u8>) {
+    if !ctx.cfg.auth.takes_logouts() {
+        return error(stream, Status::NotFound, "not found");
+    }
+    if head.method != "POST" {
+        return respond_status(stream, Status::MethodNotAllowed, &[("Allow", "POST")]);
+    }
+    let length = head.content_length.unwrap_or(0);
+    if length > logout::MAX_BODY {
+        return error(stream, Status::PayloadTooLarge, "the body is too large");
+    }
+    let body = match read_body(stream, rest, length, API_BODY_DEADLINE) {
+        Ok(b) => b,
+        Err(s) => return respond_status(stream, s, &[]),
+    };
+    match ctx.cfg.auth.logout(&logout::token_of(&body)) {
+        Ok(_) => json_response(stream, Status::Ok, &json!({}), &[]),
+        Err(why) => json_response(
+            stream,
+            Status::BadRequest,
+            &json!({"error": "invalid_request", "error_description": why}),
+            &[],
+        ),
     }
 }
 
@@ -1394,6 +1429,40 @@ mod tests {
             .map(|(_, b)| b.to_string())
             .unwrap_or_default();
         (status, body)
+    }
+
+    /// A person signs out at the provider, which tells the gateway: the session's access token opens no
+    /// workspace any more, another session's still does. Without a client listed there is no route.
+    #[test]
+    fn a_sign_out_at_the_provider_ends_the_sessions_access_token() {
+        use crate::idp::{Idp, Key, now};
+        let (key, forger) = (Key::ec("k"), Key::ec("k"));
+        let idp = Idp::start(&[&key]);
+        let gateway = |clients: &[&str]| {
+            let mut issuer = bicraft_auth::IssuerConfig::new(idp.issuer.clone());
+            issuer.audiences = vec!["bicraft".into()];
+            issuer.logout_clients = clients.iter().map(|c| c.to_string()).collect();
+            env_with(|_, ac| ac.issuers = vec![issuer])
+        };
+        let of = |sid: &str| {
+            let mut c = idp.claims("bicraft");
+            c["sid"] = json!(sid);
+            key.token(&c)
+        };
+        let ends = |e: &Env, method: &str, by: &Key| {
+            let claims = json!({"iss": idp.issuer, "aud": "app", "iat": now(), "exp": now() + 60,
+                "jti": "j", "sid": "s1", "events": {"http://schemas.openid.net/event/backchannel-logout": {}}});
+            let body = format!("logout_token={}", by.token(&claims));
+            send(&e.gw, method, "/oidc/backchannel-logout", None, "", &body).0
+        };
+        let e = gateway(&["app"]);
+        let lists = |token: &str| send(&e.gw, "GET", "/api/v1/workspaces", Some(token), "", "").0;
+        let (gone, stays) = (of("s1"), of("s2"));
+        assert_eq!((ends(&e, "GET", &key), ends(&e, "POST", &forger)), (405, 400));
+        assert_eq!((lists(&gone), lists(&stays)), (200, 200));
+        assert_eq!(ends(&e, "POST", &key), 200);
+        assert_eq!((lists(&gone), lists(&stays)), (401, 200));
+        assert_eq!(ends(&gateway(&[]), "POST", &key), 404);
     }
 
     #[test]

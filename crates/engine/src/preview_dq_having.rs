@@ -19,13 +19,14 @@
 
 use bicraft_data::CellValue;
 use bicraft_locale::collation::TextOrder;
+use bicraft_model::NameCase;
 use bicraft_model::{Column, DataType, SemanticModel, Table};
 use bicraft_report::{FieldBinding, FieldRef, Visual};
 
 use super::super::super::filters::{Applied, CmpOp, Cond, Item, Operand, TopN, Val};
 use super::super::super::general::{CCond, Matched, V};
 use super::super::super::store::model_table;
-use super::super::super::{State, operand_field, plan, untotalled};
+use super::super::super::{PreviewLimits, State, operand_field, plan, untotalled};
 use super::super::{MAX_EXACT, MAX_LISTED, Pushed, conjuncts, m_text, pushable, single_column, texts};
 use super::{
     Agg, Func, Grouped, MAX_READ_WHOLE, Reading, SLOW_JOINS, Way, answer, cell, data_column, dax_ref,
@@ -35,7 +36,18 @@ use crate::Session;
 
 /// The connectors that filter, sort and cut the groups of a statement
 /// (`bicraft_data::connect::Source::folds_having`).
-const CONNECTORS: &[&str] = &["postgresql", "mysql", "mariadb"];
+const CONNECTORS: &[&str] = &[
+    "postgresql",
+    "mysql",
+    "mariadb",
+    "sqlserver",
+    "clickhouse",
+    "starburst",
+    "db2",
+    "bigquery",
+    "snowflake",
+    "databricks",
+];
 
 /// Fewest values of a dimension for which a top N filter is a query of its own.
 const MANY_VALUES: usize = 1_000;
@@ -125,7 +137,7 @@ fn value_of<'g>(g: &'g Grouped<'_>, o: &Operand) -> Option<&'g Agg> {
                 "Max" => Func::Max,
                 _ => return None,
             };
-            if !g.table.name.eq_ignore_ascii_case(table) {
+            if !g.table.name.same_name(table) {
                 return None;
             }
             let c = data_column(g.table, column)?;
@@ -227,9 +239,7 @@ fn single_groups(
     }
     let mut out = Vec::new();
     for (t, c, alias) in keys {
-        let is = |table: &str, column: &str| {
-            t.name.eq_ignore_ascii_case(table) && c.name.eq_ignore_ascii_case(column)
-        };
+        let is = |table: &str, column: &str| t.name.same_name(table) && c.name.same_name(column);
         let shown = v
             .fields
             .iter()
@@ -340,10 +350,11 @@ pub(super) fn of(
 /// keeps, and the statements sent for them; `None` when there is none.
 pub(in super::super) fn tops(
     s: &Session,
-    st: &State,
+    st: &mut State,
     model: &SemanticModel,
     v: &Visual,
     applied: &Applied,
+    limits: &PreviewLimits,
 ) -> Option<(Applied, Vec<String>)> {
     // (under a filter on a value the first of a total are told again, among what that filter keeps)
     if !plan(applied).values.is_empty() {
@@ -363,12 +374,109 @@ pub(in super::super) fn tops(
     for it in &mut out.items {
         if let Item::TopN(t) = it
             && let Some((cond, sent)) = top_values(s, st, model, v, &under, t)
+                .or_else(|| told_here(s, st, model, v, &under, t, limits))
         {
             queries.extend(sent);
             *it = Item::Cond(cond);
         }
     }
     (!queries.is_empty()).then_some((out, queries))
+}
+
+/// The table of the column of `t` and of the value it orders by.
+fn by_value(t: &TopN) -> Visual {
+    let bound = |field: FieldRef| FieldBinding {
+        role: "Values".into(),
+        field,
+        ..FieldBinding::default()
+    };
+    Visual {
+        name: "bicraft_dq_top".into(),
+        visual_type: Some("tableEx".into()),
+        fields: vec![
+            bound(FieldRef::Column {
+                table: t.table.clone(),
+                column: t.column.clone(),
+            }),
+            bound(operand_field(&t.by)),
+        ],
+        ..Visual::default()
+    }
+}
+
+/// [`top_values`] where the source does not order them itself, for a column of many values that `v` does not show: they are those
+/// of a table of the column and the value, answered from groups of its own. The visual then has no group for each value.
+fn told_here(
+    s: &Session,
+    st: &mut State,
+    model: &SemanticModel,
+    v: &Visual,
+    under: &Applied,
+    t: &TopN,
+    limits: &PreviewLimits,
+) -> Option<(Cond, Vec<String>)> {
+    let only = Applied {
+        items: vec![Item::TopN(t.clone())],
+        ..Applied::default()
+    };
+    let column = data_column(model_table(model, &t.table)?, &t.column)?;
+    if t.n == 0
+        || t.n > MAX_LISTED
+        || !matches!(
+            column.data_type,
+            DataType::String | DataType::Int64 | DataType::Boolean
+        )
+        || !keyed_by_more(
+            s,
+            model,
+            v,
+            &only,
+            if s.direct_query.sent { 0 } else { MANY_KEPT },
+        )
+    {
+        return None;
+    }
+    let mut under = under.clone();
+    under.items.extend(only.items);
+    let limits = PreviewLimits {
+        rows_per_visual: MAX_LISTED.saturating_mul(2),
+        top_rows: false,
+        offset: 0,
+        reduce: false,
+        ..*limits
+    };
+    let mut why = None;
+    let told = super::compute(s, st, model, &by_value(t), &under, &limits, &mut why)?;
+    let rows = told["rows"].as_array()?;
+    if rows.len() >= limits.rows_per_visual || told["truncated"] == true {
+        return None;
+    }
+    let listed = rows.iter().map(|r| match r.get(0)? {
+        serde_json::Value::String(t) if !t.is_empty() => Some(vec![Val::Text(t.clone())]),
+        serde_json::Value::Bool(true) => Some(vec![Val::Bool(true)]),
+        serde_json::Value::Number(n) => {
+            let n = n.as_i64().filter(|n| *n != 0 && n.unsigned_abs() < (1 << 53))?;
+            Some(vec![Val::Num(n as f64)])
+        }
+        // (a blank in a list is 0 and an empty text too)
+        _ => None,
+    });
+    let kept = Cond::In {
+        exprs: vec![Operand::Col {
+            table: t.table.clone(),
+            column: t.column.clone(),
+        }],
+        rows: listed.collect::<Option<_>>()?,
+    };
+    let tables = told["direct_query"]["tables"].as_array().into_iter().flatten();
+    let sent = tables.flat_map(|t| t["queries"].as_array().into_iter().flatten());
+    let mut queries: Vec<String> = Vec::new();
+    for q in sent.filter_map(|q| q.as_str()) {
+        if !queries.iter().any(|x| x == q) {
+            queries.push(q.to_string());
+        }
+    }
+    (!queries.is_empty()).then_some((kept, queries))
 }
 
 /// The values top N filter `t` keeps under the filters `under`, as a condition on its column, and
@@ -387,23 +495,7 @@ fn top_values(
     }
     let table = model_table(model, &t.table)?;
     let column = data_column(table, &t.column)?;
-    let bound = |field: FieldRef| FieldBinding {
-        role: "Values".into(),
-        field,
-        ..FieldBinding::default()
-    };
-    let by_value = Visual {
-        name: "bicraft_dq_top".into(),
-        visual_type: Some("tableEx".into()),
-        fields: vec![
-            bound(FieldRef::Column {
-                table: t.table.clone(),
-                column: t.column.clone(),
-            }),
-            bound(operand_field(&t.by)),
-        ],
-        ..Visual::default()
-    };
+    let by_value = by_value(t);
     let mut why = None;
     let mut g = grouped(
         s,
@@ -429,7 +521,7 @@ fn top_values(
     {
         let keys = counts.get(j).copied().flatten()?;
         let alone = v.fields.iter().all(|f| match &f.field {
-            FieldRef::Column { table: x, .. } => table.name.eq_ignore_ascii_case(x),
+            FieldRef::Column { table: x, .. } => table.name.same_name(x),
             _ => true,
         });
         if keys <= MANY_VALUES || (alone && keys <= MAX_READ_WHOLE) {
@@ -508,6 +600,11 @@ fn top_values(
 /// groups by more than [`MANY_KEPT`] values of a column visual `v` does not show: a group per
 /// customer and year for the sales by year of the ten best customers.
 pub(super) fn crowded(s: &Session, model: &SemanticModel, v: &Visual, applied: &Applied) -> bool {
+    keyed_by_more(s, model, v, applied, MANY_KEPT)
+}
+
+/// [`crowded`], of more than `most` values.
+fn keyed_by_more(s: &Session, model: &SemanticModel, v: &Visual, applied: &Applied, most: usize) -> bool {
     applied.items.iter().any(|it| {
         let Item::TopN(t) = it else { return false };
         let shown = v.fields.iter().any(|f| {
@@ -518,7 +615,7 @@ pub(super) fn crowded(s: &Session, model: &SemanticModel, v: &Visual, applied: &
             let table = model_table(model, &t.table)?;
             others::keys(s, model, table, data_column(table, &t.column)?)
         };
-        !shown && values().is_none_or(|v| v.len() > MANY_KEPT)
+        !shown && values().is_none_or(|v| v.len() > most)
     })
 }
 

@@ -353,11 +353,15 @@ impl Conv {
     /// A column of M type `mtype` (its type in the table), converted by the type step to `to`
     /// when that names it. `None` for a type that does not load (the evaluator reports it).
     pub(super) fn new(name: String, mtype: &MType, to: Option<MType>) -> Option<Self> {
-        // a step to the type the column has changes nothing
+        // a step to the type the column has changes nothing, but to one of numbers that rounds or refuses some
         let same = |t: &MType| {
             (t.kind, t.facet) == (mtype.kind, mtype.facet) && t.fields.is_none() && t.ext.is_none()
         };
-        let to = to.filter(|t| !same(t) || t.kind == Kind::Any);
+        let holds_all = |t: &MType| {
+            let whole = matches!(t.facet, Facet::Int64 | Facet::Int32);
+            t.kind != Kind::Number || whole || matches!(t.facet, Facet::None | Facet::Double | Facet::Single)
+        };
+        let to = to.filter(|t| !same(t) || t.kind == Kind::Any || !holds_all(t));
         let mtype = to.as_ref().unwrap_or(mtype);
         let declared = super::column_type(mtype).ok()?;
         let kind = mtype.date_kind();

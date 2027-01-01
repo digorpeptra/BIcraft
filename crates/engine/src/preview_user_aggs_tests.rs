@@ -792,3 +792,68 @@ fn what_reads_a_tables_rows_reads_the_detail_table() {
         assert!(e.contains("DirectQuery"), "{t}: {e}");
     }
 }
+
+/// A role on the table that both the sales and their aggregation table lead to: the aggregation table answers, with the sums of
+/// the rows the role keeps. It does not where its key is not said to be that of the sales, for a role on the sales themselves,
+/// which does not reach it, nor for a server's reader, whom it is closed to.
+#[test]
+fn an_aggregation_table_answers_under_a_role_that_filters_both() {
+    let dir = TempDir::new("engine-user-aggs-roles");
+    let mut account = account();
+    let south = ROWS.iter().enumerate().filter(|(_, r)| r.2 == "South");
+    let south: Vec<usize> = south.map(|(i, _)| i).collect();
+    account.filtered.insert("\"REGION\" IN (?)|South".into(), south);
+    let server = FakeServer::start(account);
+    let field = |f: &str| json!({"role": "Values", "field": f});
+    let fields = |a: &str, b: &str| Value::Array(vec![field(a), field(b)]);
+    let (mut s, names) = session(
+        &dir,
+        &[
+            fields("Regions[REGION]", "[Total]"),
+            fields("Regions[REGION]", "[Avg]"),
+        ],
+    );
+    for (role, table, filter) in [
+        ("South", "Regions", "Regions[REGION] = \"South\""),
+        ("Low", "Orders", "Orders[QTY] <= 5"),
+    ] {
+        run(&mut s, "role.add", json!({"name": role}));
+        let p = json!({"role": role, "table": table, "filter_expression": filter});
+        run(&mut s, "role.set_filter", p);
+    }
+    connect(&mut s, &server);
+    aggregate(&mut s, "Agg", 0, &[]);
+    let view = |s: &mut Session, role: &str| {
+        run(s, "view.interact", json!({"action": "view_as", "roles": [role]}));
+    };
+    view(&mut s, "South");
+    for (name, want) in names.iter().zip([json!([["South", 70]]), json!([["South", 35]])]) {
+        let d = data(&s, name);
+        assert_eq!(rows(&d), want, "{d}");
+        assert_eq!(d["aggregations"]["tables"], json!(["Agg"]), "{d}");
+        assert!(d.get("direct_query").is_none(), "{d}");
+    }
+    let missed = |s: &Session, want: Value| {
+        let d = data(s, &names[0]);
+        assert_eq!(rows(&d), want, "{d}");
+        assert_ne!(d["aggregations"]["hit"], true, "{d}");
+        assert!(!d["direct_query"].is_null(), "{d}");
+    };
+    aggregate(&mut s, "Agg", 0, &["AggRegion"]);
+    missed(&s, json!([["South", 70]]));
+    aggregate(&mut s, "Agg", 0, &[]);
+    view(&mut s, "Low");
+    missed(&s, json!([["North", 30], ["South", 30]]));
+    run(&mut s, "view.interact", json!({"action": "view_as", "roles": []}));
+    let _reader = crate::call_scope::served_roles(Some(crate::call_scope::ServedRoles {
+        roles: vec!["South".into()],
+        user: "ana@test".into(),
+        custom_data: None,
+    }));
+    let d = data(&s, &names[0]);
+    assert_eq!(rows(&d), json!([["South", 70]]), "{d}");
+    assert!(
+        d.get("aggregations").is_none() && !d.to_string().contains("Agg"),
+        "{d}"
+    );
+}

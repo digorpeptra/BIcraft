@@ -4,6 +4,7 @@
 //!
 //! Role: group text layout
 
+use super::reading;
 use super::turn::{Glyph, Upright, turned_lines};
 
 /// A gap wider than this many font sizes separates words.
@@ -30,6 +31,19 @@ pub(crate) struct Line {
     pub(crate) y: f64,
     pub(crate) size: f64,
     pub(crate) cells: Vec<Cell>,
+    /// Whether the page is read from right to left.
+    pub(crate) from_right: bool,
+}
+
+impl Line {
+    /// Its cells in the order they are read in.
+    pub(crate) fn in_order(&self) -> impl Iterator<Item = &Cell> {
+        let (left, right) = match self.from_right {
+            true => (None, Some(self.cells.iter().rev())),
+            false => (Some(self.cells.iter()), None),
+        };
+        left.into_iter().flatten().chain(right.into_iter().flatten())
+    }
 }
 
 /// The page's text as rows of cells, every row as wide as the widest (`None`: no text there);
@@ -70,6 +84,7 @@ pub(crate) fn cut_lines(glyphs: Vec<&Glyph>, edges: &[f64]) -> Vec<Line> {
                 y,
                 size,
                 cells: found,
+                from_right: line.first().is_some_and(|g| g.from_right),
             })
         })
         .collect()
@@ -118,13 +133,13 @@ pub(crate) fn bands(rows: &[Line]) -> Vec<(f64, f64)> {
 
 /// The rows' cells in the columns `bands` (one column when there is none): a cell goes to the
 /// first band it overlaps, else the last band that starts before it; two cells in one band are
-/// joined by a space.
+/// joined by a space, in the order they are read in.
 pub(crate) fn place(rows: Vec<Line>, bands: &[(f64, f64)]) -> Vec<Vec<Option<String>>> {
     let width = bands.len().max(1);
     rows.into_iter()
         .map(|r| {
             let mut out: Vec<Option<String>> = vec![None; width];
-            for c in r.cells {
+            for c in r.in_order() {
                 let i = bands
                     .iter()
                     .position(|b| c.x0 <= b.1 && c.x1 >= b.0)
@@ -136,7 +151,7 @@ pub(crate) fn place(rows: Vec<Line>, bands: &[(f64, f64)]) -> Vec<Vec<Option<Str
                             t.push(' ');
                             t.push_str(&c.text);
                         }
-                        None => *slot = Some(c.text),
+                        None => *slot = Some(c.text.clone()),
                     }
                 }
             }
@@ -147,7 +162,7 @@ pub(crate) fn place(rows: Vec<Line>, bands: &[(f64, f64)]) -> Vec<Vec<Option<Str
 
 /// One row's glyphs, left to right, as cells, which a gap of `edge_gap` font sizes ends around one of
 /// `edges`; white space separates words and is not kept, a glyph drawn again over itself (a bold
-/// effect) is read once.
+/// effect) is read once. Text that runs from right to left is put in the order it is read in ([`reading`]).
 fn cells(line: &[&Glyph], edges: &[f64], edge_gap: f64) -> Vec<Cell> {
     let at_edge = |a: f64, b: f64| {
         let i = edges.partition_point(|e| *e < a);
@@ -156,6 +171,9 @@ fn cells(line: &[&Glyph], edges: &[f64], edge_gap: f64) -> Vec<Cell> {
     let mut out: Vec<Cell> = Vec::new();
     let mut prev: Option<&Glyph> = None;
     let mut space_before = false;
+    // the glyphs' texts of each cell, when some are to be put in another order
+    let runs_left = line.iter().any(|g| reading::runs_left(&g.text));
+    let mut pieces: Vec<Vec<&str>> = Vec::new();
     for &g in line {
         if g.is_blank() {
             space_before = true;
@@ -174,21 +192,39 @@ fn cells(line: &[&Glyph], edges: &[f64], edge_gap: f64) -> Vec<Cell> {
             || (gap < CELL_GAP * size && !prev.is_some_and(|p| at_edge(p.middle().0, middle)));
         match out.last_mut() {
             Some(cell) if same => {
-                if space_before || gap > WORD_GAP * size {
+                let space = space_before || gap > WORD_GAP * size;
+                if space {
                     cell.text.push(' ');
+                }
+                if let Some(of) = pieces.last_mut() {
+                    of.extend(space.then_some(" "));
+                    of.push(&g.text);
                 }
                 cell.text.push_str(&g.text);
                 cell.x1 = cell.x1.max(g.x1);
             }
-            _ => out.push(Cell {
-                x0: g.x0,
-                x1: g.x1,
-                first: middle,
-                text: g.text.clone(),
-            }),
+            _ => {
+                if runs_left {
+                    pieces.push(vec![&g.text]);
+                }
+                out.push(Cell {
+                    x0: g.x0,
+                    x1: g.x1,
+                    first: middle,
+                    text: g.text.clone(),
+                });
+            }
         }
         prev = Some(g);
         space_before = false;
+    }
+    let from_right = line.first().is_some_and(|g| g.from_right);
+    for (i, cell) in out.iter_mut().enumerate() {
+        if let Some(of) = pieces.get(i).filter(|_| reading::runs_left(&cell.text)) {
+            cell.text = reading::logical(of, from_right);
+        } else if from_right && let Some(text) = reading::numbers(&cell.text) {
+            cell.text = text;
+        }
     }
     out
 }
@@ -206,6 +242,7 @@ mod tests {
                 y,
                 size: 10.0,
                 text: c.to_string(),
+                from_right: false,
             })
             .collect()
     }

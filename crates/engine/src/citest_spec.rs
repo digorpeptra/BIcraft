@@ -225,6 +225,8 @@ pub(crate) struct ModelRule {
 #[derive(Debug)]
 pub(crate) struct ModelSpec {
     pub validate: bool,
+    /// Each measure is evaluated too.
+    pub values: bool,
     pub bpa: Option<BpaSpec>,
     pub rules: Vec<ModelRule>,
 }
@@ -234,6 +236,8 @@ pub(crate) const CATEGORIES: &[&str] = &["schema", "structure", "fields", "filte
 
 #[derive(Debug)]
 pub(crate) struct ValidateSpec {
+    /// The visuals not evaluated yet are evaluated.
+    pub values: bool,
     pub categories: Vec<&'static str>,
 }
 
@@ -860,8 +864,17 @@ fn model(v: &Value, ids: &mut Ids) -> Result<Option<ModelSpec>, String> {
         .enumerate()
         .map(|(i, r)| model_rule(r, i, ids))
         .collect::<Result<_, _>>()?;
+    let (validate, values) = match o.get("validate") {
+        Some(v) if v.is_object() => {
+            let w = obj(v, "model.validate")?;
+            w.allow(&["enabled", "values"])?;
+            (w.enabled()?, w.boolean("values")?.unwrap_or(false))
+        }
+        _ => (o.boolean("validate")?.unwrap_or(true), false),
+    };
     Ok(Some(ModelSpec {
-        validate: o.boolean("validate")?.unwrap_or(true),
+        validate,
+        values,
         bpa,
         rules,
     }))
@@ -1076,14 +1089,16 @@ fn report(v: &Value, ids: &mut Ids) -> Result<Option<ReportSpec>, String> {
     }
     let validate = match o.get("validate") {
         None | Some(Value::Bool(true)) => Some(ValidateSpec {
+            values: false,
             categories: CATEGORIES.to_vec(),
         }),
         Some(Value::Bool(false)) => None,
         Some(v) => {
             let w = obj(v, "report.validate")?;
-            w.allow(&["enabled", "include", "exclude"])?;
+            w.allow(&["enabled", "include", "exclude", "values"])?;
             if w.enabled()? {
                 Some(ValidateSpec {
+                    values: w.boolean("values")?.unwrap_or(false),
                     categories: categories(&w)?,
                 })
             } else {

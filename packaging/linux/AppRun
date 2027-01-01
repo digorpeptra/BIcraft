@@ -1,5 +1,5 @@
 #!/bin/sh
-# AppRun of BIcraft's AppImage (`cargo xtask dist`, docs/dev/desktop.md): starts the desktop app
+# AppRun of BIcraft's AppImage (`cargo xtask dist`, docs/dev/interface.md): starts the desktop app
 # `bicraft`, or the CLI `bicraft-cli` when the AppImage is called by that name (a link named
 # bicraft-cli) or with `cli` as its first argument (`BIcraft.AppImage cli mcp`).
 # The AppImage runtime sets APPDIR (the mounted or extracted image) and ARGV0 (the name it was

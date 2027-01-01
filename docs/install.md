@@ -45,13 +45,17 @@ The programs are not signed, so macOS refuses them the first time. In Terminal:
 tar xzf bicraft-0.16.2-macos-arm64.tar.gz
 cd bicraft-0.16.2-macos-arm64
 xattr -dr com.apple.quarantine .
-bin/bicraft
+./install.sh
 ```
 
-The third line tells macOS that you trust this folder. Without Terminal: try to open the program, then **System
-Settings › Privacy & Security › Open Anyway**.
+The third line tells macOS that you trust this folder. The last one puts **BIcraft** in the Applications folder of your
+account, where Launchpad and Spotlight find it, and `bicraft-cli` under `~/.local`.
 
-There is no icon to put in Applications yet: the app is started from Terminal.
+Without Terminal: open the archive, drag `BIcraft.app` to Applications and open it; macOS refuses, then **System
+Settings › Privacy & Security › Open Anyway** lets it start.
+
+To open a report, drop it on the window or use **File › Open**: a double click on it in Finder does not bring it to
+BIcraft yet.
 
 ## Linux
 
@@ -70,7 +74,7 @@ cd bicraft-0.16.2-linux-x64
 ./install.sh
 ```
 
-Both need glibc 2.35 or later (Ubuntu 22.04 or newer, for instance), a graphical session, and a Vulkan or OpenGL
+Both need glibc 2.34 or later (Ubuntu 22.04, Debian 12 or Red Hat Enterprise Linux 9 and newer, for instance), a graphical session, and a Vulkan or OpenGL
 driver.
 
 ## Keep everything in one folder
@@ -94,13 +98,14 @@ you. With the AppImage, write `cli` first:
 |---|---|
 | A blank or broken window | `bicraft --renderer gl` |
 | The AppImage speaks of FUSE | `./bicraft-0.16.2-x86_64.AppImage --appimage-extract-and-run` |
-| Linux: the name of a missing library | install the package it names |
+| Linux: a box that names a missing library or graphics driver | install the package it names |
+| Chinese, Japanese or Korean text as boxes | install a font that has it, such as Noto Sans CJK (`fonts-noto-cjk` on Debian and Ubuntu), or name its folder in `BICRAFT_FONT_DIRS`; [in a container](server/kubernetes.md#the-image) |
 | macOS: "Library not loaded" | the app needs macOS 11 or later; the Intel `bicraft-cli` has also run on macOS 10.12 |
 
 ## Update or remove it
 
 To update, replace the folder by the new one: your settings are [elsewhere](desktop.md#where-settings-live). To remove
-it, delete the folder; on Windows, run `bicraft.exe --unregister` first if you had registered it.
+it, delete the folder, and on a Mac `BIcraft.app` in Applications; on Windows, run `bicraft.exe --unregister` first if you had registered it.
 
 BIcraft can also be [built from source](../README.md#documentation). What each file holds and how it is made:
-[the archives](dev/install.md) and [releasing](dev/releasing.md).
+[releasing](dev/releasing.md#what-is-inside).

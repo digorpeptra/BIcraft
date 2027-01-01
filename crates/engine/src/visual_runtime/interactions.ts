@@ -10,6 +10,7 @@
 
 import { Contrast } from "./contrast";
 import { KeyAction, keyAction, moveFocus } from "./keys";
+import { Near, NearReader } from "./near";
 import { Selection } from "./selection";
 import { word } from "./strings";
 import { TooltipItem, Tooltips } from "./tooltips";
@@ -38,6 +39,8 @@ export interface Wiring {
     contrast: Contrast | null;
     /** The visual is drawn from right to left (the Left and Right keys follow). */
     rtl?: boolean;
+    /** The plots read at any height (lines and areas). */
+    near?: Near;
 }
 
 /** Opacity of points that are not selected while others are. */
@@ -54,6 +57,13 @@ function rowOf(target: any): number {
     return Number.isInteger(n) && n >= 0 ? n : -1;
 }
 
+/** The ends of a piece of a curve (a flow of a map): flat while it is dimmed, since two round ends one over the other show as a dark bead. */
+function ends(el: Element, cap: string): void {
+    if (el.tagName === "polyline" && (el.getAttribute("points") || "").split(" ").length === 2) {
+        el.setAttribute("stroke-linecap", cap);
+    }
+}
+
 /** Sets attribute `name`, or removes it when it had no value. */
 function edge(el: Element, name: string, value: string | null): void {
     if (value === null) {
@@ -68,6 +78,7 @@ export class Interactions {
     private readonly tooltips: Tooltips;
     private readonly locale: string;
     private wiring: Wiring | null = null;
+    private near: NearReader | null = null;
     /** The focusable element of each row, in row order. */
     private focusable: Element[] = [];
     private focusRows: number[] = [];
@@ -93,6 +104,9 @@ export class Interactions {
         root.addEventListener("mouseleave", () => {
             this.tooltips.hide(false);
             this.emphasize(-1);
+            if (this.near) {
+                this.near.clear();
+            }
         });
         root.addEventListener("click", (e: MouseEvent) => this.click(e));
         root.addEventListener("contextmenu", (e: MouseEvent) => this.contextMenu(e));
@@ -147,7 +161,7 @@ export class Interactions {
         this.focusRows = [];
         this.marks = new Map();
         this.shown = [];
-        this.edges = w.contrast ? w.targets.map((tg) => [tg.el.getAttribute("stroke"), tg.el.getAttribute("stroke-width")]) : [];
+        this.edges = w.contrast ? w.targets.map((tg) => [tg.el.getAttribute("stroke"), tg.el.getAttribute("stroke-width"), tg.el.getAttribute("stroke-dasharray")]) : [];
         const seen = new Set<number>();
         const selectable = w.ids.length > 0;
         w.container.setAttribute("role", selectable ? "listbox" : "list");
@@ -187,6 +201,7 @@ export class Interactions {
             w.targets.forEach((tg) => (tg.el = tg.el.el));
             this.focusable = this.focusable.map((x: any) => x.el);
         }
+        this.near = w.near && w.near.plots.length > 0 ? new NearReader(w.near, w.container) : null;
         for (const tg of w.targets) {
             const own = this.marks.get(tg.row);
             if (own) {
@@ -238,10 +253,13 @@ export class Interactions {
                     el.setAttribute("fill-opacity", "0");
                     el.setAttribute("stroke", c.foreground);
                     el.setAttribute("stroke-width", "1");
+                    // (a whole ring is the start of a pair)
+                    el.setAttribute("stroke-dasharray", "2 2");
                 } else {
                     if (fo !== null) {
                         el.setAttribute("fill-opacity", fo);
                     }
+                    edge(el, "stroke-dasharray", (this.edges[i] || [null, null, null])[2]);
                     if (on) {
                         el.setAttribute("stroke", c.selected);
                         el.setAttribute("stroke-width", "2");
@@ -253,8 +271,10 @@ export class Interactions {
                 }
             } else if (dim) {
                 el.setAttribute("opacity", String(DIM_OPACITY));
+                ends(el, "butt");
             } else {
                 el.removeAttribute("opacity");
+                ends(el, "round");
             }
             if (el.getAttribute("tabindex") !== null && w.ids.length > 0) {
                 el.setAttribute("aria-selected", on ? "true" : "false");
@@ -265,6 +285,15 @@ export class Interactions {
     private hover(e: MouseEvent): void {
         const w = this.wiring;
         const row = rowOf(e.target);
+        if (this.near) {
+            const read = this.near.through(row) ? this.near.at(e.clientX, e.clientY, row >= 0) : null;
+            if (read) {
+                this.emphasize(-1);
+                this.tooltips.show(read.items, read.id, e.clientX, e.clientY, false);
+                return;
+            }
+            this.near.clear();
+        }
         this.emphasize(row);
         if (!w || row < 0) {
             this.tooltips.hide(false);
@@ -308,8 +337,17 @@ export class Interactions {
             this.selection.clear();
             return;
         }
+        this.focusOn(row, e.target);
         this.selection.click(row, e.ctrlKey || e.metaKey);
         e.stopPropagation();
+    }
+
+    /** The keyboard goes on from the point clicked: a browser gives it to the mark under the pointer only when that is the one of the point's marks that takes it. */
+    private focusOn(row: number, on: any): void {
+        const el: any = this.focusable[this.focusRows.indexOf(row)];
+        if (el && el !== on && typeof el.focus === "function") {
+            el.focus({ preventScroll: true });
+        }
     }
 
     private contextMenu(e: MouseEvent): void {

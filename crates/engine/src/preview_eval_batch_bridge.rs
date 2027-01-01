@@ -1,5 +1,5 @@
-//! Rows that lead to several members, in the plan by blocks (`docs/dev/batch-evaluation.md`, "Rows that lead to
-//! several members"): the rows of a table with the rows of a frame that see them, where a filter reaches the
+//! Rows that lead to several members, in the plan by blocks (`docs/dev/engine.md`, "Rows that lead to several
+//! members"): the rows of a table with the rows of a frame that see them, where a filter reaches the
 //! table through a many-to-many relationship or one filtered both ways. The store's lists of members
 //! (`preview_eval_fan.rs`) are the bridge of a join; where it has none, each different filter context is asked.
 //!
@@ -180,7 +180,7 @@ impl Run<'_, '_, '_> {
     ) -> Out<Reached> {
         let ctx = Rc::clone(&f.ctx);
         // (one row is dealt with in no parts)
-        let most = if f.n > 1 { most } else { MAX_PAIRS };
+        let most = if f.n > 1 { most } else { MAX_PAIRS.get() };
         let several = self.several(f, t)?;
         let fans = match several.is_empty() {
             true => None,

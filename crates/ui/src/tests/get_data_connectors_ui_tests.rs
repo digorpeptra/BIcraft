@@ -1256,10 +1256,14 @@ fn synapse_app(
             &json!({"kind": "resourcegraph", "token": ARM_TOKEN}),
         )
         .unwrap();
-        s.sql_credentials.set(
-            &held,
-            bicraft_engine::SqlCredential::AccessToken(bicraft_engine::SqlPassword::new(SYNAPSE_SQL_TOKEN)),
-        );
+        s.sql_credentials
+            .set(
+                &held,
+                bicraft_engine::SqlCredential::AccessToken(bicraft_engine::SqlPassword::new(
+                    SYNAPSE_SQL_TOKEN,
+                )),
+            )
+            .unwrap();
     });
     (srv, api, h)
 }
@@ -1816,10 +1820,12 @@ fn datamart_app(lang: &str) -> (bicraft_sqlserver::fake::FakeServer, Harness<'st
             extra_roots: bicraft_sqlserver::tls::pem_certificates(fake::CA_PEM).unwrap(),
             ..bicraft_engine::SqlSettings::default()
         });
-        s.sql_credentials.set(
-            &endpoint,
-            bicraft_engine::SqlCredential::AccessToken(bicraft_engine::SqlPassword::new(DATAMART_TOKEN)),
-        );
+        s.sql_credentials
+            .set(
+                &endpoint,
+                bicraft_engine::SqlCredential::AccessToken(bicraft_engine::SqlPassword::new(DATAMART_TOKEN)),
+            )
+            .unwrap();
     });
     (srv, h)
 }

@@ -301,6 +301,11 @@ fn date_variation_columns_are_resolved() {
     );
     assert_eq!(find(&all, "bookmark bm", "has no column `Day`").0, "warning");
     assert!(!all.iter().any(|(_, _, m)| m.contains("`Year`")), "{all:#?}");
+    // the one that resolves is said too: it is not the form that draws
+    assert_eq!(
+        find(&all, "query", "Sales[Date].[Year] is bound as a plain column").0,
+        "warning"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

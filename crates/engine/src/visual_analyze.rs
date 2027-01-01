@@ -19,6 +19,7 @@
 //! Bounded: at most [`MAX_CANDIDATES`] fields, [`MAX_MEMBERS`] members each, [`MAX_ROWS`] rows a
 //! query, and a time budget ([`BUDGET`]); what is left out is listed in `skipped`.
 
+use bicraft_model::NameCase;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -150,10 +151,10 @@ fn column_type(model: &SemanticModel, f: &FieldRef) -> Option<DataType> {
     model
         .tables
         .iter()
-        .find(|t| t.name.eq_ignore_ascii_case(table))?
+        .find(|t| t.name.same_name(table))?
         .columns
         .iter()
-        .find(|c| c.name.eq_ignore_ascii_case(column))
+        .find(|c| c.name.same_name(column))
         .map(|c| c.data_type)
 }
 
@@ -173,9 +174,9 @@ fn measure_columns(model: &SemanticModel, measure: &FieldRef) -> Vec<FieldRef> {
             let Some(expr) = model
                 .tables
                 .iter()
-                .filter(|t| t.name.eq_ignore_ascii_case(table))
+                .filter(|t| t.name.same_name(table))
                 .flat_map(|t| t.measures.iter())
-                .find(|m| m.name.eq_ignore_ascii_case(measure))
+                .find(|m| m.name.same_name(measure))
                 .map(|m| compact(&m.expression))
             else {
                 return Vec::new();

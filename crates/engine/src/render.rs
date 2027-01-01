@@ -18,27 +18,6 @@ const MAX_INLINE_BYTES: usize = 24 << 20;
 /// Time the data evaluation may take for one render (the viewer uses 1 s per snapshot).
 const DATA_BUDGET_MS: u64 = 60_000;
 
-pub(crate) fn base64(bytes: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for c in bytes.chunks(3) {
-        let b = [
-            c.first().copied().unwrap_or(0),
-            c.get(1).copied().unwrap_or(0),
-            c.get(2).copied().unwrap_or(0),
-        ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        for (i, shift) in [18u32, 12, 6, 0].into_iter().enumerate() {
-            if i <= c.len() {
-                out.push(char::from(T[((n >> shift) & 63) as usize]));
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
 /// A file-name-safe page label.
 fn slug(s: &str) -> String {
     let t: String = s
@@ -221,20 +200,22 @@ fn render_on(
     // the windows below are read under the same overrides as the snapshot
     let _view = crate::call_scope::view(ui_language, display, as_of);
     let _ki = crate::call_scope::key_influencers(key_influencers);
-    let snap = match view {
-        Some(v) => s.snapshot_view_with(v, &limits),
-        None => s.snapshot_with(&limits),
-    };
-    let pages: Vec<usize> = match &page_sel {
-        Some(sel) => vec![
-            bicraft_render::find_page(&snap, sel)
-                .ok_or_else(|| format!("no page `{sel}` (use a page name, display name or 0-based index)"))?,
-        ],
-        None => (0..bicraft_render::page_count(&snap)).collect(),
+    let shown = view.unwrap_or(&s.interactions);
+    let (snap, pages) = match &page_sel {
+        Some(sel) => s.snapshot_picked(shown, &limits, |undrawn| {
+            let i = bicraft_render::find_page(undrawn, sel)
+                .ok_or_else(|| format!("no page `{sel}` (use a page name, display name or 0-based index)"))?;
+            Ok(vec![i])
+        })?,
+        None => {
+            let snap = s.snapshot_view_with(shown, &limits);
+            let every = (0..bicraft_render::page_count(&snap)).collect();
+            (snap, every)
+        }
     };
     // each visual drawn as on screen: from the reader's scroll position, its rows past the
     // snapshot's read as the app reads them (#35)
-    let drawn = crate::export_windows::windows(s, view.unwrap_or(&s.interactions), &snap, &pages, &scroll);
+    let drawn = crate::export_windows::windows(s, shown, &snap, &pages, &scroll);
     let assets: HashMap<String, Arc<[u8]>> =
         s.snapshot_assets().into_iter().map(|a| (a.id, a.bytes)).collect();
     let fonts = FontBook::with(dirs, system);
@@ -328,7 +309,8 @@ fn render_on(
                 if view.is_some() {
                     pngs.push((label.clone(), img.png));
                 } else {
-                    r["image"] = json!({"mime": "image/png", "base64": base64(&img.png)});
+                    r["image"] =
+                        json!({"mime": "image/png", "base64": bicraft_env::encode::base64(&img.png)});
                 }
             }
         }
@@ -373,7 +355,7 @@ fn render_on(
     if !lacking.is_empty() {
         r["fonts_missing"] = json!(lacking);
     }
-    // characters no font has: drawn as boxes, listed once per render (docs/dev/render.md, "Text")
+    // characters no font has: drawn as boxes, listed once per render (docs/dev/render.md, "Characters no face has")
     let missing = fonts.missing_glyphs();
     if !missing.is_empty() {
         let shown: Vec<String> = missing
@@ -497,11 +479,11 @@ mod tests {
 
     #[test]
     fn base64_and_slug() {
-        assert_eq!(base64(b""), "");
-        assert_eq!(base64(b"f"), "Zg==");
-        assert_eq!(base64(b"fo"), "Zm8=");
-        assert_eq!(base64(b"foo"), "Zm9v");
-        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(bicraft_env::encode::base64(b""), "");
+        assert_eq!(bicraft_env::encode::base64(b"f"), "Zg==");
+        assert_eq!(bicraft_env::encode::base64(b"fo"), "Zm8=");
+        assert_eq!(bicraft_env::encode::base64(b"foo"), "Zm9v");
+        assert_eq!(bicraft_env::encode::base64(b"foobar"), "Zm9vYmFy");
         assert_eq!(slug("Sales / Overview"), "Sales___Overview");
         assert_eq!(slug("///"), "page");
         assert_eq!(slug("aux"), "_aux");

@@ -13,6 +13,7 @@
 //! more slowly than it sends them. How many different rows there may be is told by the number of values of each column, a
 //! relationship's by the rows of the table it leads to.
 
+use bicraft_model::NameCase;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -73,7 +74,7 @@ fn number(s: &Session, model: &SemanticModel, t: &Table, text: &str) -> Option<u
     if let Some(n) = known {
         return n;
     }
-    let n = first_column(s, model, t, text).and_then(|n| n.first().and_then(counted));
+    let n = first_column(s, model, t, text, None).and_then(|n| n.first().and_then(counted));
     learn(s, |c| c.counts.insert(key, n));
     n
 }
@@ -87,7 +88,7 @@ pub(super) fn values(s: &Session, model: &SemanticModel, t: &Table, c: &Column) 
     let to = model
         .relationships
         .iter()
-        .filter(|r| r.from_table.eq_ignore_ascii_case(&t.name) && r.from_column.eq_ignore_ascii_case(&c.name))
+        .filter(|r| r.from_table.same_name(&t.name) && r.from_column.same_name(&c.name))
         .filter_map(|r| model_table(model, &r.to_table))
         .find(|to| one_side(model, to) && super::agg::readable(s, model, to));
     if let Some(n) = to.and_then(|to| rows(s, model, to)) {

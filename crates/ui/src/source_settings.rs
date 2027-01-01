@@ -1088,6 +1088,7 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens) {
                     .color(t.text_dim),
                 );
             }
+            crate::get_data::authority_row(ui, &mut e.ca_file, false, l);
             ui.label(
                 RichText::new(l.t(
                     "An organizational account (Azure SQL): use Sign in….",
@@ -1836,34 +1837,19 @@ fn save(app: &mut App) {
             }
             calls.push((CREDENTIALS, p));
         }
-        "sqlserver" if e.sql_auth == SqlAuth::WindowsCurrent => {
-            calls.push((
-                CREDENTIALS,
-                json!({"kind": "sqlserver", "server": r.source, "authentication": "windows"}),
-            ));
-        }
-        "sqlserver" if e.sql_auth == SqlAuth::WindowsAccount && !e.sql_user.trim().is_empty() => {
-            calls.push((
-                CREDENTIALS,
-                json!({
-                    "kind": "sqlserver",
-                    "server": r.source,
-                    "authentication": "windows",
-                    "user": e.sql_user.trim(),
-                    "password": std::mem::take(&mut e.sql_password).0,
-                }),
-            ));
-        }
-        "sqlserver" if e.sql_auth == SqlAuth::Login && !e.sql_user.trim().is_empty() => {
-            calls.push((
-                CREDENTIALS,
-                json!({
-                    "kind": "sqlserver",
-                    "server": r.source,
-                    "user": e.sql_user.trim(),
-                    "password": std::mem::take(&mut e.sql_password).0,
-                }),
-            ));
+        "sqlserver" if e.sql_auth == SqlAuth::WindowsCurrent || !e.sql_user.trim().is_empty() => {
+            let mut p = json!({"kind": "sqlserver", "server": r.source});
+            if e.sql_auth != SqlAuth::Login {
+                p["authentication"] = json!("windows");
+            }
+            if e.sql_auth != SqlAuth::WindowsCurrent {
+                p["user"] = json!(e.sql_user.trim());
+                p["password"] = json!(std::mem::take(&mut e.sql_password).0);
+            }
+            if !e.ca_file.trim().is_empty() {
+                p["ca_file"] = json!(e.ca_file.trim());
+            }
+            calls.push((CREDENTIALS, p));
         }
         _ => {}
     }

@@ -77,7 +77,7 @@ fn err(status: Status, message: impl AsRef<str>) -> Reject {
     Reject::plain(status, FILE_ERROR, message.as_ref())
 }
 
-/// A reader under model roles (docs/dev/auth.md, "Model roles"): the files hold every row, so no
+/// A reader under model roles (docs/dev/auth.md, "What a held reader may ask"): the files hold every row, so no
 /// file route is served to it.
 pub(super) fn refused_under_model_roles() -> Reject {
     err(
@@ -90,21 +90,7 @@ pub(super) fn refused_under_model_roles() -> Reject {
 /// Decodes `%XX` escapes; `None` for a broken escape, bytes that are not UTF-8, or control
 /// characters.
 pub(super) fn percent_decode(raw: &str) -> Option<String> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while let Some(&b) = bytes.get(i) {
-        if b == b'%' {
-            let hex = bytes.get(i.checked_add(1)?..i.checked_add(3)?)?;
-            let s = std::str::from_utf8(hex).ok()?;
-            out.push(u8::from_str_radix(s, 16).ok()?);
-            i = i.checked_add(3)?;
-        } else {
-            out.push(b);
-            i = i.checked_add(1)?;
-        }
-    }
-    let s = String::from_utf8(out).ok()?;
+    let s = bicraft_env::encode::unpercent_strict(raw)?;
     (!s.chars().any(char::is_control)).then_some(s)
 }
 
@@ -311,14 +297,7 @@ fn content_disposition(name: &str) -> String {
             }
         })
         .collect();
-    let mut encoded = String::new();
-    for b in name.bytes() {
-        if b.is_ascii_alphanumeric() || b"._-".contains(&b) {
-            encoded.push(char::from(b));
-        } else {
-            encoded.push_str(&format!("%{b:02X}"));
-        }
-    }
+    let encoded = bicraft_env::encode::percent(name, |b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
     format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
 }
 
@@ -579,11 +558,13 @@ fn before_act(
     if !targets.iter().any(|t| touches_open(&open, t)) {
         return Ok((false, None));
     }
-    if session.dirty || session.report_dirty {
+    if session.holds_unsaved() {
         if !merge {
             return Err(err(Status::Conflict, refused));
         }
         let pending = match Reopen::of(session) {
+            // (the text of its tabs goes to the new session by itself, [`merge_into`])
+            Some(_) if !session.dirty && !session.report_dirty => Ok(PendingEdits::none()),
             Some(_) => session.recovery_pending(),
             None => Err("the open file is not a workspace file".into()),
         };
@@ -649,6 +630,7 @@ fn merge_into(
         return fail(e);
     }
     let mut out = fresh.recovery_rebase(session, pending);
+    fresh.take_tabs(session);
     std::mem::swap(session, &mut fresh);
     drop(fresh);
     *w.reopen.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -684,10 +666,12 @@ fn commit(
     let mut session_closed = false;
     let workspace = state.checkout_open(id);
     let _queued = workspace.as_ref().map(|w| Queued(&w.pending));
+    // the questions that run give way, and wait for the new file: a copy of the old one would hold it
+    let _replacing = workspace.as_ref().map(|w| w.replaces_file());
     let mut guard = match &workspace {
         Some(w) => Some(
             w.session
-                .write_within(Some(state.config.commit_wait))
+                .write_command(Some(state.config.commit_wait), None, &|| false)
                 .ok_or_else(|| {
                     let mut r = err(
                         Status::Unavailable,
@@ -788,7 +772,7 @@ fn commit(
         }
     }
     if let Some(v) = &views {
-        v.disk_changed();
+        v.disk_changed(None);
     }
     drop(doc_guards);
     drop(guard);

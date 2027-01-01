@@ -5,7 +5,7 @@
 
 use serde_json::Value;
 
-use super::shell;
+use super::{server, shell};
 
 /// The word of a fence's info string that keeps a block from being run (a reader sees only the
 /// block): `needs-server`, `needs-database`, `needs-app`, `needs-files`. Its commands and options
@@ -19,6 +19,8 @@ const OUTPUT_OF: &str = "<!-- output of: ";
 pub enum What {
     /// A `bicraft-cli` line of a fenced block, with the output shown under it (`$ bicraft-cli …`).
     Cli { text: String, output: Option<String> },
+    /// A `curl` line of a block that needs a server, with the answer written beside it or under it.
+    Curl { text: String, answer: Option<String> },
     /// The JSON of a tool call or of engine steps, in a fenced block (`null`: it does not parse).
     Steps(Value),
     /// `bicraft-cli …` in the text.
@@ -104,7 +106,10 @@ fn block(info: &str, output_of: Option<&str>, first: usize, body: &[&str], out: 
     while let Some(l) = body.get(at) {
         let line = first + at + 1;
         at += 1;
-        let Some(start) = command_of(l) else { continue };
+        let asks = needs.as_deref() == Some("server") && l.starts_with("curl ");
+        let Some(start) = command_of(l).or(asks.then_some(*l)) else {
+            continue;
+        };
         let mut text = start.to_owned();
         while let Some(next) = body.get(at) {
             if let Some(t) = text.strip_suffix('\\') {
@@ -115,6 +120,15 @@ fn block(info: &str, output_of: Option<&str>, first: usize, body: &[&str], out: 
                 break;
             }
             at += 1;
+        }
+        if asks {
+            let answer = server::answer(&text, body.get(at).copied());
+            out.push(Item {
+                line,
+                what: What::Curl { text, answer },
+                needs: needs.clone(),
+            });
+            continue;
         }
         let mut output = None;
         if l.trim_start().starts_with("$ ") {

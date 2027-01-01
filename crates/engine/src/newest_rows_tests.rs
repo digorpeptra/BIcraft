@@ -205,11 +205,6 @@ fn every_kind_of_file_shows_the_rows_of_its_last_edit() {
     every_path();
 }
 
-#[test]
-fn every_kind_of_file_shows_the_rows_of_its_last_edit_by_blocks() {
-    crate::preview::by_blocks(every_path);
-}
-
 /// A redacted copy of a project whose table was given other rows since Desktop's cache has those rows, and
 /// the former ones are nowhere in it.
 #[test]

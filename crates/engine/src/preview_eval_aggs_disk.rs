@@ -1,4 +1,4 @@
-//! Report-derived aggregations kept between sessions (`docs/dev/storage-engine.md`, "Kept between
+//! Report-derived aggregations kept between sessions (`docs/dev/memory-and-files.md`, "Aggregations kept between
 //! sessions"): the aggregations built for one fact are written to one file of a per-user cache
 //! folder, named by the identity of the data (the `DataModel` part's size and CRC-32, or the
 //! project's data files), the model's structure (tables, columns, relationships: not its

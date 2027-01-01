@@ -208,7 +208,8 @@ choices**, not compared with Desktop's drawing pixel for pixel.
   line and the reader's first line (`RenderOptions::gantt`, the app's view state, never in the
   file or the snapshot) says where the list starts; it is clamped so that the last line ends the
   list. A static render (`report.render`, PNG, PDF) shows the first lines; its note counts the
-  lines it does not draw.
+  lines it does not draw. A list of columns wider than its panel has a bar of its own under it, in a visual high
+  enough for it, and the first column in view is kept the same way.
 - **Zoom**: the reader's zoom (1 to 512 times, the window at least a day wide) shows a window of
   the time line at a position from 0 (its start) to 1 (its end); auto-scale picks the unit again
   for the window, and a bar under the rows shows the window within the whole time line. This is
@@ -216,7 +217,8 @@ choices**, not compared with Desktop's drawing pixel for pixel.
   slider) are read by neither the drawing nor the app, since what they hold was not observed.
 - **The app's controls** (`crates/ui/src/gantt_ui.rs`, desktop and browser): each category's
   icon is a labelled button (Expand or Collapse and the member); the rows' scroll bar takes the
-  arrows, Page Up / Page Down, Home and End, a click on its track and a drag; the time line band
+  arrows, Page Up / Page Down, Home and End, a click on its track and a drag; so does the columns' bar, with the
+  left and right arrows; the time line band
   is a zoom slider (+ and -, the left and right arrows, Home or a double click for all of it);
   the window's bar is dragged; the mouse wheel scrolls the rows (the page once the rows are at
   their end), a horizontal scroll moves the window, Ctrl+wheel zooms. page.html does not draw the
@@ -248,8 +250,6 @@ choices**, not compared with Desktop's drawing pixel for pixel.
 - Desktop names month labels in its UI language ("janv." in French); BIcraft uses the model's
   culture. Desktop draws lines at year boundaries across the rows, and headers an implicit
   aggregation as the bare column name ("Pct") and left-aligns numbers; BIcraft does neither.
-- Left from G155: a list cut by `columnPanel.width` has no horizontal scroll bar, and `visual.bind`
-  writes no `sortDefinition` on the start as Desktop's own Build pane does.
 - Whether Desktop draws a today line, and how, was not observed (the today line above is
   BIcraft's own). The Format pane offers no custom dash arrays (`gridlineDashArray`,
   `dividerDashArray`).

@@ -14,6 +14,7 @@
 use bicraft_dax::types::{ScalarType, ValueType};
 use bicraft_dax::{ExprKind, Severity, Validation, Validator};
 use bicraft_daxlang::quote_table;
+use bicraft_model::NameCase;
 use bicraft_model::{Measure, SemanticModel, Table};
 use bicraft_report::{FieldRef, Report, Resource};
 use serde_json::{Map, Value, json};
@@ -220,7 +221,7 @@ pub(crate) fn binding(m: &ReportMeasure) -> FieldRef {
 fn find<'a>(measures: &'a [ReportMeasure], table: Option<&str>, name: &str) -> Option<&'a ReportMeasure> {
     measures
         .iter()
-        .find(|m| m.name.eq_ignore_ascii_case(name) && table.is_none_or(|t| m.entity.eq_ignore_ascii_case(t)))
+        .find(|m| m.name.same_name(name) && table.is_none_or(|t| m.entity.eq_ignore_ascii_case(t)))
 }
 
 /// Resolves a `[Name]` or `Table[Name]` field string to a report measure's binding.
@@ -241,9 +242,11 @@ pub(crate) fn extended_model(model: &SemanticModel, measures: &[ReportMeasure]) 
         if ext.measure(&m.name).is_some() {
             continue;
         }
+        let text = |k: &str| m.raw.get(k).and_then(Value::as_str).map(str::to_string);
         let measure = Measure {
             name: m.name.clone(),
             expression: m.expression.clone(),
+            format_string: text("formatString"),
             ..Default::default()
         };
         match ext.table_mut(&m.entity) {
@@ -256,6 +259,14 @@ pub(crate) fn extended_model(model: &SemanticModel, measures: &[ReportMeasure]) 
         }
     }
     ext
+}
+
+/// The session's model with the measures of its report that the model does not hide; `None`: it has none.
+pub(crate) fn beside(s: &Session) -> Option<SemanticModel> {
+    let model = s.model.as_ref()?;
+    let mut own = report_measures(s.report.as_ref()?);
+    own.retain(|m| !hidden(model, m));
+    (!own.is_empty()).then(|| extended_model(model, &own))
 }
 
 /// Validates every report measure's DAX against the model and the other report measures.
@@ -726,7 +737,7 @@ pub(crate) fn report_measure_add(s: &mut Session, p: &Value) -> Result<Value, St
         expression: expression.to_string(),
         raw: Value::Null,
     };
-    if measures.iter().any(|m| m.name.eq_ignore_ascii_case(name)) {
+    if measures.iter().any(|m| m.name.same_name(name)) {
         return Err(format!("a report measure {} already exists", dax_measure(name)));
     }
     let validation = validate_candidate(model, measures, None, candidate, force, &mut warnings)?;
@@ -871,9 +882,9 @@ pub(crate) fn report_measure_set(s: &mut Session, p: &Value) -> Result<Value, St
     };
     let at = locate(store, &doc, table, name)?;
     let measures = measures_of(store, &doc);
-    let index = measures.iter().position(|m| {
-        m.name.eq_ignore_ascii_case(name) && table.is_none_or(|t| m.entity.eq_ignore_ascii_case(t))
-    });
+    let index = measures
+        .iter()
+        .position(|m| m.name.same_name(name) && table.is_none_or(|t| m.entity.eq_ignore_ascii_case(t)));
     let mut warnings = Vec::new();
     let mut validation = None;
     if let (Some(expr), Some(i)) = (expression, index) {
@@ -969,7 +980,7 @@ pub(crate) fn report_measure_remove(s: &mut Session, p: &Value) -> Result<Value,
     let measures = measures_of(store, &doc);
     let removed = measures
         .iter()
-        .find(|m| m.name.eq_ignore_ascii_case(name) && table.is_none_or(|t| m.entity.eq_ignore_ascii_case(t)))
+        .find(|m| m.name.same_name(name) && table.is_none_or(|t| m.entity.eq_ignore_ascii_case(t)))
         .cloned()
         .ok_or("internal: measure not found")?;
     {

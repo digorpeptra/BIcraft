@@ -11,7 +11,7 @@ use super::super::super::super::storage::cells::percell::fold::AS_MET;
 use super::super::super::super::storage_fuzz::Rng;
 use super::super::super::seams_tests::fewest;
 use super::super::super::tests::{as_the_reference, by_blocks};
-use super::MADE;
+use super::{KEPT, MADE};
 use crate::Session;
 
 fn var(name: &str, or: u64) -> u64 {
@@ -119,11 +119,20 @@ fn of_every_group(r: &mut Rng) -> String {
             format!("EVALUATE ROW(\"n\", {fold}(SUMMARIZE(F, {by}), DIVIDE(CALCULATE({a}), CALCULATE({b}))))")
         }
         10 => format!("EVALUATE ADDCOLUMNS(SUMMARIZE(F, {by}), \"a\", CALCULATE({a}))"),
-        _ => format!(
-            "EVALUATE TOPN({}, {cells}, [a], DESC, {})",
-            1 + r.below(30),
-            by.replace(", ", ", ASC, ") + ", ASC"
-        ),
+        _ => {
+            // (by any number made of the values, from the largest or from the least)
+            let made = match r.below(4) {
+                0 => format!("DIVIDE({a}, {b})"),
+                1 => format!("IF({a} > {than}, {a}, {b}) - {than}"),
+                _ => a.to_string(),
+            };
+            format!(
+                "EVALUATE TOPN({}, SUMMARIZECOLUMNS({by}{filter}, \"a\", {made}, \"b\", {b}), [a], {}, {})",
+                1 + r.below(30),
+                r.pick::<&str>(&["ASC", "DESC"]),
+                by.replace(", ", ", ASC, ") + ", ASC"
+            )
+        }
     }
 }
 
@@ -208,13 +217,7 @@ fn the_rows_shown_are_the_first_ones_of_the_whole_answer() {
             }
             let shown = 1 + r.below(40);
             let mut ask = |rows: u64| {
-                let mut told = None;
-                super::super::super::by_blocks(|| {
-                    told = Some(
-                        s.execute("dax.evaluate", &json!({"query": q, "max_rows": rows}))
-                            .unwrap(),
-                    );
-                });
+                let told = s.execute("dax.evaluate", &json!({"query": q, "max_rows": rows}));
                 told.unwrap()["results"][0].clone()
             };
             let (all, few) = (ask(100_000), ask(shown));
@@ -315,11 +318,11 @@ fn the_first_groups_are_those_the_general_evaluator_orders() {
     assert!(made * 2 > asked, "{made} of {asked}");
 }
 
-/// The best groups by a value, a dimension's column among those that tell them apart, are found in one reading of the facts: no bound
-/// of what each member may hold is read before, for the groups alone or for those that a condition on their values keeps.
-#[test]
-fn the_best_groups_by_a_value_read_the_facts_once() {
-    const ROWS: u64 = 20_000;
+/// Rows of [`many_orders`].
+const ROWS: u64 = 20_000;
+
+/// Orders of two rows, of customers and products drawn.
+fn many_orders() -> Session {
     let mut r = Rng(0x1072_0003);
     let mut s = Session::new();
     let facts: Vec<String> = (0..ROWS)
@@ -350,6 +353,14 @@ fn the_best_groups_by_a_value_read_the_facts_once() {
     ] {
         s.execute(id, &p).unwrap();
     }
+    s
+}
+
+/// The best groups by a value, a dimension's column among those that tell them apart, are found in one reading of the facts: no bound
+/// of what each member may hold is read before, for the groups alone or for those that a condition on their values keeps.
+#[test]
+fn the_best_groups_by_a_value_read_the_facts_once() {
+    let mut s = many_orders();
     let of = |filter: &str| format!("SUMMARIZECOLUMNS(D[Town], F[Ord]{filter}, \"a\", SUM(F[Qty]))");
     let few = of(", FILTER(ALL(F[Prod]), F[Prod] = 7)");
     let top = |of: &str| format!("EVALUATE TOPN(10, {of}, [a], DESC, D[Town], ASC, F[Ord], ASC)");
@@ -362,14 +373,9 @@ fn the_best_groups_by_a_value_read_the_facts_once() {
         let listed = Draw::one("batch::firsts::LEAST", usize::MAX);
         let (want, _) = with(Some(Arc::new(listed)), || by_blocks(&mut s, &q));
         s.execute("dax.clear_cache", &json!({})).unwrap();
-        let mut told = None;
-        super::super::super::by_blocks(|| {
-            told = Some(
-                s.execute("dax.evaluate", &json!({"query": q, "detail": true}))
-                    .unwrap(),
-            );
-        });
-        let told = told.unwrap();
+        let told = s
+            .execute("dax.evaluate", &json!({"query": q, "detail": true}))
+            .unwrap();
         let requests = told["detail"]["requests"].as_array().unwrap();
         let read: u64 = requests.iter().filter_map(|r| r["rows_scanned"].as_u64()).sum();
         assert!(read <= ROWS, "{read} rows read of {ROWS}: {q}\n{requests:#?}");
@@ -380,5 +386,38 @@ fn the_best_groups_by_a_value_read_the_facts_once() {
             "{q}\n{why:?} {:?}",
             apart(&want, &got, EXACT)
         );
+    }
+}
+
+/// The first groups by the least or the greatest of their rows, or by a number made of several of their values, are cut as they are
+/// met: the others are never written.
+#[test]
+fn the_first_groups_by_any_number_leave_the_others_out() {
+    let mut s = many_orders();
+    for value in [
+        "MAX(F[Qty])",
+        "MIN(F[Qty])",
+        "DIVIDE(SUM(F[Qty]), COUNTROWS(F))",
+        "SUM(F[Qty]) - MIN(F[Prod])",
+    ] {
+        for way in ["ASC", "DESC"] {
+            let q = format!(
+                "EVALUATE TOPN(10, SUMMARIZECOLUMNS(F[Ord], F[K], \"a\", {value}), [a], {way}, F[Ord], ASC, F[K], ASC)"
+            );
+            s.execute("dax.clear_cache", &json!({})).unwrap();
+            KEPT.with(|k| k.set((0, 0)));
+            let (got, why) = by_blocks(&mut s, &q);
+            let (met, kept) = KEPT.with(std::cell::Cell::get);
+            assert!(met > 15_000 && kept * 2 < met, "{kept} kept of {met}: {q}");
+            let listed = Draw::one("batch::firsts::LEAST", usize::MAX);
+            s.execute("dax.clear_cache", &json!({})).unwrap();
+            let (want, _) = with(Some(Arc::new(listed)), || by_blocks(&mut s, &q));
+            let alike = want.is_ok() && as_the_reference(&want, &got, false);
+            assert!(
+                why.is_none() && alike,
+                "{q}\n{why:?} {:?}",
+                apart(&want, &got, EXACT)
+            );
+        }
     }
 }

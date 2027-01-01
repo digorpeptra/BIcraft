@@ -21,7 +21,7 @@ written (G584).
 **BIcraft's own visuals: yes.** The seventeen draw at 246 x 170 px under Desktop's subtitle: the calendar has its year, the
 dumbbell its three items of three. The wheel scrolls the bullet, the dumbbell, the box plot and the gauge (small multiples),
 and the line under each follows. Four small points, none of which holds the release, are in
-[G1016](../gaps-open.md#g1016-bicrafts-own-visuals-in-small-places-2026-12-28). High contrast was not seen: Desktop takes it
+[G1016](../history/gaps-done.md#g1016-bicrafts-own-visuals-in-small-places-2026-12-28-closed-2027-01-01). High contrast was not seen: Desktop takes it
 from Windows, whose settings were left alone.
 
 **Figures that may be wrong**, asked of synthetic models; BIcraft at a46560462. The figures, the questions and the rules are in each entry.
@@ -71,7 +71,7 @@ there are read by BIcraft with the same values. Nothing was published to the ser
 | The large file | its seven values | |
 | Good to have | `AVERAGE` of G560, G611, three of G584, two of G571, G526, G841 (two) | `AVERAGEX` of G560, G656, G545, two of G584, G571 (days with holes), G772, G442, G516 (three) |
 
-**Followed since** (2026-12-28, branch `claude/desktop-filters`): of the right-hand column, G771, G893, G924, G892, G888, G967, G901, G872, G742 and G571, and the four of the last table below; of
+**Followed**: of the right-hand column, G771, G893, G924, G892, G888, G967, G901, G872, G742 and G571, and the four of the last table below; of
 what was looked at, V4, V5 and V7. Their answers are asked of every way of the engine by `crates/engine/tests/documented/desktop.json`, and the "BIcraft" columns here say what it gave before
 ([the rules](../formats/dax-functions.md#filters-windows-and-roles-as-desktop-answers-2026-12-28); [the next questions](../history/gaps-done.md#g986-filters-windows-and-roles-the-next-questions-for-desktop-2026-12-28-closed-2026-12-31)).
 
@@ -81,7 +81,7 @@ the filter, G355) and V8 (a total gone round, G820). `publish-2` was not done, a
 ([G985](../history/gaps-done.md#g985-a-page-read-without-a-second-click-is-kept-without-its-values-2026-12-28-closed-2026-12-28), corrected since).
 On **Own visuals** the seventeen draw. In visuals that low, the calendar has no room for its year and the
 dumbbell shows one item of three: Desktop writes a subtitle by itself, which takes height. Corrected since, not seen
-there again ([G1016](../gaps-open.md#g1016-bicrafts-own-visuals-in-small-places-2026-12-28)).
+there again ([G1016](../history/gaps-done.md#g1016-bicrafts-own-visuals-in-small-places-2026-12-28-closed-2027-01-01)).
 
 **The page Under a role** cannot be exported as written: one of its measures is refused under the role, so
 the whole table is. Its questions were asked one by one on a connection with the role.
@@ -181,7 +181,7 @@ version.
 ## What each result means for the release
 
 - **`open-1`, `open-2` or `open-3` is "no"**: no release. The new blocks are refused
-  ([G950](../gaps-open.md#g950-blocks-that-say-their-checksum-and-blocks-read-at-once-to-be-opened-in-desktop-2026-12-28)).
+  ([G950](../history/gaps-done.md#g950-blocks-that-say-their-checksum-and-blocks-read-at-once-to-be-opened-in-desktop-2026-12-28-closed-2027-01-01)).
   Turn off `says_sums` in `datamodel.rs`, make the files again, open; then `EVEN_FROM` in
   `enc_lz77.rs`. One of the two is the cause, or neither. The questions can still be asked: after
   a Refresh the project has its rows.

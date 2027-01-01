@@ -44,7 +44,7 @@ fn file_new_lists_the_templates_and_creates_one() {
     let mut h = app(|| report_session(1));
     h.get_by_label("Report templates");
     let all = english();
-    assert_eq!(all.len(), 15);
+    assert_eq!(all.len(), 20);
     for t in &all {
         assert!(shows(&h, t), "{} missing", t.name);
     }

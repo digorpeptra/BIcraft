@@ -26,13 +26,17 @@
 //! Under View as or a server's model roles the functions list only what the roles may see: no
 //! object hidden by object-level security, no measure reading one (`role_metadata.rs`).
 
+#[cfg(test)]
+use super::Scope;
+#[cfg(test)]
 use bicraft_dax::ast::Expr;
+use bicraft_model::NameCase;
 use bicraft_model::{Column, DataType, SemanticModel, Table};
 use serde_json::Value;
 
 use super::super::Fail;
 use super::tables::parse_date_text;
-use super::{Engine, Scope, TCol, Tab, V, dax_error, equal_vals, text_of};
+use super::{Engine, TCol, Tab, V, dax_error, equal_vals, text_of};
 use crate::refresh_info::{RefreshInfo, TableRefresh};
 
 /// Most rows an INFO function returns (one per object of the model).
@@ -168,7 +172,7 @@ fn summarize_by(c: &Column) -> (&'static str, i64) {
     let given = c.summarize_by.as_deref().unwrap_or("default");
     NAMES
         .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case(given))
+        .find(|(n, _)| n.same_name(given))
         .copied()
         .unwrap_or(("Default", 1))
 }
@@ -287,10 +291,7 @@ impl Times {
     /// `t`'s partitions when the snapshot holds its rows by the ranges of its refresh policy: a row
     /// of `INFO.PARTITIONS` each, numbered from `first`.
     fn range_rows(&self, t: &Table, table: &V, first: usize) -> Option<Vec<Vec<V>>> {
-        let (_, state) = self
-            .ranges
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(&t.name))?;
+        let (_, state) = self.ranges.iter().find(|(n, _)| n.same_name(&t.name))?;
         let row = |(n, h): (usize, &crate::refresh_ranges::Held)| {
             let at = parse_date_text(h.refreshed.trim_end_matches('Z')).map_or(V::Blank, V::Date);
             let mut row = vec![V::Blank; 23];
@@ -344,12 +345,7 @@ struct Ids<'m> {
 
 impl Ids<'_> {
     fn table(&self, name: &str) -> V {
-        match self
-            .model
-            .tables
-            .iter()
-            .position(|t| t.name.eq_ignore_ascii_case(name))
-        {
+        match self.model.tables.iter().position(|t| t.name.same_name(name)) {
             Some(p) => id(p),
             None => V::Blank,
         }
@@ -360,7 +356,7 @@ impl Ids<'_> {
         let mut n = 0usize;
         for t in &self.model.tables {
             for c in &t.columns {
-                if t.name.eq_ignore_ascii_case(table) && c.name.eq_ignore_ascii_case(column) {
+                if t.name.same_name(table) && c.name.same_name(column) {
                     return id(n);
                 }
                 n = n.saturating_add(1);
@@ -782,6 +778,7 @@ fn restriction_matches(cell: &V, want: &V) -> bool {
 
 impl Engine<'_, '_> {
     /// The INFO functions of this module; `None` for the others.
+    #[cfg(test)]
     pub(super) fn info_table(
         &mut self,
         up: &str,
@@ -836,7 +833,7 @@ impl Engine<'_, '_> {
                 Some(v) => text_of(v),
                 None => return dax_error(format!("{up}(): a restriction without a name")),
             };
-            let Some(pos) = layout.iter().position(|(n, _)| n.eq_ignore_ascii_case(&name)) else {
+            let Some(pos) = layout.iter().position(|(n, _)| n.same_name(&name)) else {
                 return dax_error(format!("{up}(): `{name}` is not a restriction of this function"));
             };
             let value = pair.get(1).cloned().flatten().unwrap_or(V::Blank);

@@ -29,7 +29,7 @@ const MAX_ROWS: usize = 8;
 /// The window's recovery state.
 #[derive(Default)]
 pub struct RecoveryUi {
-    /// Journals answered in the prompt (Recover, Discard or Later): not asked again here.
+    /// Journals answered in the prompt (Recover, Discard or Later), as [`asked`] names them: not asked again here.
     pub seen: HashSet<String>,
     /// The recoverable journals for the File view, and when they were read (egui time); the
     /// revision of the session they were asked from.
@@ -95,6 +95,24 @@ fn offer_detail(l: Lang, o: &Value) -> String {
         (_, false) => edits_text(l, n),
     };
     format!("{s} · {}", fmt_date(at))
+}
+
+/// The edit a recovery stopped at, and why it was refused.
+fn refused_edit(o: &Value) -> Option<(String, String)> {
+    let of = |k: &str| {
+        let text = o.get("stopped").and_then(|s| s.get(k)).and_then(Value::as_str);
+        text.map(str::to_string)
+    };
+    Some((of("command")?, of("error").unwrap_or_default()))
+}
+
+/// What the prompt asks of an offer: again, of one that stopped further on.
+fn asked(o: &Value) -> String {
+    let id = o.get("id").and_then(Value::as_str).unwrap_or("");
+    match refused_edit(o) {
+        Some(_) => format!("{id}/{}", o.get("edits").and_then(Value::as_u64).unwrap_or(0)),
+        None => id.to_string(),
+    }
 }
 
 /// Why an offer cannot be (or can only partly be) recovered, in the window's language.
@@ -167,13 +185,14 @@ pub fn prompt(app: &mut App, ctx: &egui::Context) {
     if app.confirm.is_some() || app.form.is_some() || app.palette.is_some() {
         return;
     }
-    let Some(offer) = offers(app).into_iter().find(|o| {
-        o.get("id")
-            .and_then(Value::as_str)
-            .is_some_and(|id| !app.recovery.seen.contains(id))
-    }) else {
+    let Some(offer) = offers(app)
+        .into_iter()
+        .find(|o| !app.recovery.seen.contains(&asked(o)))
+    else {
         return;
     };
+    let question = asked(&offer);
+    let stopped = refused_edit(&offer);
     let id = offer.get("id").and_then(Value::as_str).unwrap_or("").to_string();
     let l = app.lang;
     let t = Tokens::of(app.prefs.theme);
@@ -195,7 +214,13 @@ pub fn prompt(app: &mut App, ctx: &egui::Context) {
         .show(ctx, |ui| {
             widgets::dialog_width(ui, 440.0);
             widgets::dialog_body(ui, "bicraft-recovery-body", |ui| {
+            if let Some((edit, why)) = &stopped {
+                ui.label(crate::tr!(l, "An edit of “{label}” could not be made again ({edit}): {why}", "Une modification de “{label}” n'a pas pu être refaite ({edit}) : {why}", label = clip(&label, 80), edit = clip(edit, 80), why = clip(why, 400)));
+                ui.add_space(4.0);
+                ui.label(RichText::new(l.t("Leave it out to recover those after it.", "Laissez-la de côté pour récupérer les suivantes.")).color(t.text_dim));
+            } else {
             ui.label(crate::tr!(l, "BIcraft kept edits to “{label}” that were not saved (the app or the tab closed before a save).", "BIcraft a gardé des modifications de “{label}” qui n'ont pas été enregistrées (l'application ou l'onglet s'est fermé avant un enregistrement).", label = clip(&label, 80)));
+            }
             ui.add_space(4.0);
             ui.label(RichText::new(offer_detail(l, &offer)).color(t.text_dim));
             if let Some(note) = offer_note(l, &offer) {
@@ -209,7 +234,10 @@ pub fn prompt(app: &mut App, ctx: &egui::Context) {
             }
             });
             let primary = widgets::Primary {
-                label: l.t("Recover", "Récupérer"),
+                label: match stopped {
+                    Some(_) => l.t("Leave it out and go on", "La laisser et continuer"),
+                    None => l.t("Recover", "Récupérer"),
+                },
                 enabled: recoverable,
                 why: if reader {
                     l.t("read-only access", "accès en lecture seule")
@@ -227,19 +255,20 @@ pub fn prompt(app: &mut App, ctx: &egui::Context) {
             later |= footer.cancel.clicked();
         });
     if recover {
-        app.recovery.seen.insert(id.clone());
-        app.run(
-            call("recovery.apply", json!({"id": id})),
-            Then::Recovery("recovery.apply"),
-        );
+        app.recovery.seen.insert(question);
+        let params = match stopped {
+            Some(_) => json!({"id": id, "skip": true}),
+            None => json!({"id": id}),
+        };
+        app.run(call("recovery.apply", params), Then::Recovery("recovery.apply"));
     } else if discard {
-        app.recovery.seen.insert(id.clone());
+        app.recovery.seen.insert(question);
         app.run(
             call("recovery.discard", json!({"id": id})),
             Then::Recovery("recovery.discard"),
         );
     } else if later {
-        app.recovery.seen.insert(id);
+        app.recovery.seen.insert(question);
     }
 }
 

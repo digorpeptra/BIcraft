@@ -20,10 +20,12 @@ pub const MAX_PAGE: u64 = 64 << 20;
 pub const MAX_COLUMNS: usize = 10_000;
 
 pub(crate) fn protocol(message: impl Into<String>) -> ConnectError {
-    ConnectError::new(
-        ConnectErrorKind::Network,
-        format!("Starburst: {}", message.into()),
-    )
+    bicraft_data::wire::protocol("Starburst", message)
+}
+
+/// A limit met on this side, or what the connector does not do: `message` says it whole.
+pub(crate) fn stopped(message: impl Into<String>) -> ConnectError {
+    bicraft_data::wire::stopped("Starburst", message)
 }
 
 /// One page of an answer.
@@ -72,7 +74,7 @@ pub fn page(doc: Value) -> Result<Page, ConnectError> {
         None | Some(Value::Null) => {}
         Some(Value::Array(cols)) => {
             if cols.len() > MAX_COLUMNS {
-                return Err(protocol(format!("more than {MAX_COLUMNS} columns")));
+                return Err(stopped(format!("more than {MAX_COLUMNS} columns")));
             }
             let mut list = Vec::with_capacity(cols.len());
             for c in cols {
@@ -211,7 +213,7 @@ pub fn read_answer(bytes: &[u8], max_rows: usize) -> Result<RemoteRows, ConnectE
             });
         }
     }
-    Err(protocol(format!("more than {MAX_PAGES} pages")))
+    Err(stopped(format!("more than {MAX_PAGES} pages")))
 }
 
 #[cfg(test)]

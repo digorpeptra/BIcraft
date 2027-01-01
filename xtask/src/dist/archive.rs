@@ -58,8 +58,9 @@ pub fn zip(top: &str, entries: &[Entry]) -> Result<Vec<u8>, String> {
     Ok(cursor.into_inner())
 }
 
-/// A gzip-compressed ustar archive with everything under `top/`.
-pub fn tar_gz(top: &str, entries: &[Entry]) -> Result<Vec<u8>, String> {
+/// A gzip-compressed ustar archive with everything under `top/`. `links` are symbolic ones, each with what it
+/// leads to from its own folder, which an entry has made.
+pub fn tar_gz(top: &str, entries: &[Entry], links: &[(&str, &str)]) -> Result<Vec<u8>, String> {
     let mut tar = Vec::new();
     for d in folders(top, entries) {
         tar.extend_from_slice(&header(&d, 0, 0o755, b'5')?);
@@ -71,6 +72,15 @@ pub fn tar_gz(top: &str, entries: &[Entry]) -> Result<Vec<u8>, String> {
         tar.extend_from_slice(&e.data);
         let pad = (512 - e.data.len() % 512) % 512;
         tar.resize(tar.len() + pad, 0);
+    }
+    for (path, target) in links {
+        let mut h = header(&format!("{top}/{path}"), 0, 0o777, b'2')?;
+        h.get_mut(157..257)
+            .and_then(|field| field.get_mut(..target.len()))
+            .ok_or_else(|| format!("tar: the link {path} leads too far: {target}"))?
+            .copy_from_slice(target.as_bytes());
+        checksum(&mut h);
+        tar.extend_from_slice(&h);
     }
     // End of archive: two zero blocks.
     tar.resize(tar.len() + 1024, 0);
@@ -121,12 +131,16 @@ pub(super) fn header(path: &str, size: u64, mode: u32, kind: u8) -> Result<[u8; 
     h[257..263].copy_from_slice(b"ustar\0");
     h[263..265].copy_from_slice(b"00");
     h[345..345 + prefix.len()].copy_from_slice(prefix);
-    // Checksum: sum of the header bytes with the checksum field read as spaces.
+    checksum(&mut h);
+    Ok(h)
+}
+
+/// Writes the sum of the header's bytes, its own field read as spaces.
+fn checksum(h: &mut [u8; 512]) {
     h[148..156].copy_from_slice(b"        ");
     let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
     let s = format!("{sum:06o}\0 ");
     h[148..156].copy_from_slice(s.as_bytes());
-    Ok(h)
 }
 
 #[cfg(test)]
@@ -142,7 +156,7 @@ mod tests {
                 exec: true,
             },
             Entry {
-                path: "docs/mcp.md".into(),
+                path: "docs/guide.md".into(),
                 data: vec![b'x'; 1000],
                 exec: false,
             },
@@ -151,19 +165,19 @@ mod tests {
 
     #[test]
     fn folders_parents_first_once() {
-        assert_eq!(folders("top", &sample()), ["top/", "top/docs/"]);
+        assert_eq!(folders("top", &sample()), ["top/", "top/docs/", "top/docs/dev/"]);
     }
 
     #[test]
     fn tar_layout_and_checksum() {
-        let gz = tar_gz("top", &sample()).unwrap();
+        let gz = tar_gz("top", &sample(), &[]).unwrap();
         let mut tar = Vec::new();
         flate2::read::GzDecoder::new(&gz[..])
             .read_to_end(&mut tar)
             .unwrap();
-        // 2 folders + header + 1 block + header + 2 blocks + 2 end blocks.
-        assert_eq!(tar.len(), 512 * 9);
-        let h = &tar[512 * 2..512 * 3];
+        // 3 folders + header + 1 block + header + 2 blocks + 2 end blocks.
+        assert_eq!(tar.len(), 512 * 10);
+        let h = &tar[512 * 3..512 * 4];
         assert_eq!(&h[..11], b"top/bicraft");
         assert_eq!(&h[100..108], b"0000755\0");
         assert_eq!(&h[124..136], b"00000000022\0");
@@ -173,10 +187,10 @@ mod tests {
         let sum: u32 = copy.iter().map(|&b| u32::from(b)).sum();
         let stored = std::str::from_utf8(&h[148..154]).unwrap();
         assert_eq!(u32::from_str_radix(stored, 8).unwrap(), sum);
-        assert_eq!(&tar[512 * 3..512 * 3 + 9], b"#!/bin/sh");
-        assert!(tar[512 * 7..].iter().all(|&b| b == 0));
+        assert_eq!(&tar[512 * 4..512 * 4 + 9], b"#!/bin/sh");
+        assert!(tar[512 * 8..].iter().all(|&b| b == 0));
         // Byte-stable.
-        assert_eq!(gz, tar_gz("top", &sample()).unwrap());
+        assert_eq!(gz, tar_gz("top", &sample(), &[]).unwrap());
     }
 
     #[test]
@@ -199,7 +213,7 @@ mod tests {
         }
         let mut z = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
         let names: Vec<String> = z.file_names().map(|n| n.unwrap().into_owned()).collect();
-        assert!(names.contains(&"top/docs/mcp.md".to_owned()));
+        assert!(names.contains(&"top/docs/guide.md".to_owned()));
         let mut f = z.by_name("top/bicraft").unwrap();
         assert_eq!(f.unix_mode().map(|m| m & 0o777), Some(0o755));
         let mut s = String::new();

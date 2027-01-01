@@ -95,13 +95,19 @@ seen doing it; where it says no, the behaviour is BIcraft's own.
 | Sparkline in a table or matrix | a strip per point, the cell's height | the strips cover the cell; 5 px past a thin one | no |
 | Table and matrix cell | the cell | nothing | no |
 | Card, multi-row card, Gantt row | the card or the row | nothing, unless under 12 px high | no |
-| BIcraft Line / Area+ | the drawn marker, at least 4 px in radius | nearest category, from left or right; past 3,000 points each line is one mark and only it is read | own visual |
-| BIcraft Spec visual | each mark, a 5 px disc per line point, 3 px either side of a line | 5 px when small | own visual |
+| BIcraft Line / Area+ | the drawn marker, at least 4 px in radius; past 3,000 points each line is one mark | nearest category, from left or right; past 3,000 points one category every half pixel | own visual |
+| BIcraft Spec visual | each mark, a 5 px disc per line point, 3 px either side of a line | its lines and areas: nearest category, each row with its whole tooltip; 5 px for the other marks when small | own visual |
 | BIcraft's twelve other visuals | each mark, 3 px either side of a line | 5 px when small | own visual |
 
 The HTML viewer (`crates/view/src/page.html`) does the same with its own drawing (`ixRead`), except
-that a thin slice lying askew is not caught from beside it: it measures a mark by its box. In
-Power BI, BIcraft's visuals keep the tooltips of their TypeScript: on the mark only.
+that a thin slice lying askew is not caught from beside it: it measures a mark by its box.
+
+In Power BI, the Line / Area+ and the Spec visual read their lines the same way (`visual_runtime/near.ts`): the host's
+tooltip with the category as its header and a colour per line, the line down the plot and the dots drawn by the visual.
+The small marks of the others are read on the mark.
+
+In high contrast the app writes the tooltip white on black with a white edge, its dots in the colours the lines are
+painted in; its size stays the theme's. In Power BI the box is the host's.
 
 Not yet compared: a visual's own `visualTooltip` overrides, line charts split by a legend, combo
 charts' line points, and the long date form of a date category (BIcraft heads with the category

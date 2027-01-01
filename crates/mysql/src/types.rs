@@ -16,7 +16,7 @@
 
 use std::fmt::Write as _;
 
-use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue, ValueWriter};
+use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue, ValueWriter, ticks_below};
 
 use crate::proto::{Column, Rd};
 
@@ -272,7 +272,8 @@ fn parse_time(t: &str) -> Result<RemoteValue, String> {
     match parse_duration(t) {
         Some((false, ms)) if ms < 86_400_000 => Ok(RemoteValue::Time {
             millis: u32::try_from(ms).map_err(|_| "a time out of range".to_string())?,
-        }),
+        }
+        .finer(ticks_below(t))),
         Some(_) => Err(format!(
             "the TIME value `{}` is not a time of day (00:00:00 to 23:59:59); CAST it in the query",
             short(t.as_bytes())
@@ -292,12 +293,13 @@ fn parse_datetime(t: &str) -> Option<RemoteValue> {
         // a zero date
         return Some(RemoteValue::Null);
     };
-    Some(RemoteValue::DateTime {
+    let whole = RemoteValue::DateTime {
         year,
         month,
         day,
         millis: u32::try_from(millis).ok()?,
-    })
+    };
+    Some(whole.finer(ticks_below(time)))
 }
 
 fn decimal(t: &str) -> bool {
@@ -732,6 +734,7 @@ mod tests {
                 day: 2,
                 millis: 49_530_123
             }
+            .finer(4560)
         );
         assert_eq!(
             d(Kind::DateTime, "0000-00-00 00:00:00").unwrap(),
