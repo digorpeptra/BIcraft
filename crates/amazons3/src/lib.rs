@@ -312,23 +312,7 @@ fn bad_url(text: &str) -> String {
 
 /// A percent-encoded URL path decoded (invalid UTF-8 replaced, a stray `%` kept).
 fn decode(text: &str) -> String {
-    let b = text.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while let Some(&c) = b.get(i) {
-        let hex = |j: usize| b.get(j).and_then(|x| char::from(*x).to_digit(16));
-        match (c, hex(i.saturating_add(1)), hex(i.saturating_add(2))) {
-            (b'%', Some(h), Some(l)) => {
-                out.push(u8::try_from(h * 16 + l).unwrap_or(b'?'));
-                i = i.saturating_add(3);
-            }
-            _ => {
-                out.push(c);
-                i = i.saturating_add(1);
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8_lossy(&bicraft_env::encode::unpercent(text)).into_owned()
 }
 
 /// A folder path as a prefix: decoded, ending with `/` unless empty.

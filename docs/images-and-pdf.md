@@ -5,7 +5,7 @@ BIcraft draws the pages itself, on any system, without Power BI and without a sc
 ## In the app
 
 **File › Export** has **Export to PDF**, **Print** and **Render the page to PNG**. For a PDF, choose all the pages, the
-current one, or the ones you type (`1-3, 5`).
+current one, or the ones you type (`1-3, 5`). The **Print** window has a box to print in high contrast.
 
 To save the figures of one visual, use its `⋯` menu, **Export data**.
 
@@ -21,8 +21,16 @@ bicraft-cli export-pdf Sales.pbix --pages 1-2 --out part.pdf
 A project has its figures only if its data was loaded. If its files are beside it, add `--data-root` with their
 folder.
 
-In the PDF, text can be searched and copied, links work, each page has a bookmark, and a screen reader can read
-tables and charts.
+In the PDF, text can be searched and copied, and each page has a bookmark. Links work: web addresses, buttons that go to
+a page, and buttons that apply a bookmark or open details, which go to the page these are on. A PDF has no filters, so
+the page is shown as it was exported. **Back** buttons do nothing: use your PDF reader's own.
+
+A screen reader can read tables and charts. Each chart says its highest and lowest values, its average, trend and other lines,
+its forecast and how many anomalies it marks, then gives its values as a table with a column for each series. Decomposition
+trees, key influencers and Gantt charts are told the same way.
+
+Words that BIcraft writes, such as "Sales **by** Region", are in the language of the report. In the app they are in the language
+of the app. Choose another with `--lang`.
 
 ## Settings
 
@@ -32,7 +40,7 @@ tables and charts.
 | `--pages all`, `current`, `2-4`, NAMES | which pages, from 1 | – | yes |
 | `--hidden` | hidden pages too | – | yes |
 | `--scale N` | points of the picture for one of the page; 2 for a sharp screen | yes | for its pictures |
-| `--lang TAG` | the language of words such as "Total" | yes | yes |
+| `--lang TAG` | the language of words such as "Total"; for a PDF, the report's when you leave it out | yes | yes |
 | `--format-culture NAME` | how numbers and dates are written, such as `fr-FR` | yes | yes |
 | `--as-of YYYY-MM-DD` | the day that counts as today | yes | yes |
 | `--high-contrast` | black page, white text, bright colours | yes | yes |
@@ -45,8 +53,8 @@ A PDF can be made for archives (PDF/A-2b): tick **Archival PDF (PDF/A-2b)** in t
 
 ## Limits
 
-- Text in Chinese, Japanese, Korean, Thai, Hindi or Arabic needs a font of the computer, or one given with `--font-dir`.
-- Maps are drawn without the internet: countries, regions and large towns, no street map.
+- Text in Chinese, Japanese, Korean, Hindi or Arabic needs a font of the computer, or one given with `--font-dir`.
+- Maps are drawn without the internet: countries, regions, 62,000 towns and postal codes, no street map.
 - A custom visual made by others is drawn as its name and fields.
 - A font whose licence forbids it is drawn in the PDF as shapes, with its text still found by a search.
 - A chart smaller than Power BI Desktop draws is still drawn here.

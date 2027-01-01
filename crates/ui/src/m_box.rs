@@ -4,23 +4,27 @@
 //! query's steps, the window's queries and, inside `[ ]`, the preview's columns (typing, or
 //! Ctrl+Space; ↑/↓ and Enter or Tab to accept, Esc to close the list); the signature of the
 //! library call being typed with its parameter underlined; and what a name is when the pointer
-//! rests on it. Enter adds a line while no list is open. The text stays the window's draft: the
+//! rests on it. Its words, texts, numbers, comments, steps and fields have the colours of the DAX ones, and the step
+//! under the cursor is marked wherever the text names it. Enter adds a line while no list is open. The text stays the window's draft: the
 //! engine checks it when the user applies it.
 
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::sync::Arc;
 
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat};
-use egui::{Id, Key, Modifiers, RichText, Stroke, Ui, vec2};
+use egui::{Galley, Id, Key, Modifiers, RichText, Stroke, Ui, vec2};
 
 use bicraft_mlang::{Item, ItemKind};
 
 use crate::bidi_code::Code;
+use crate::dax_text::Class;
 use crate::formula;
 use crate::i18n::Lang;
 use crate::theme::Tokens;
 
-/// The editor's list and pending cursor move.
-#[derive(Debug, Clone, Default, PartialEq)]
+/// The editor's list and pending cursor move, and its text laid out.
+#[derive(Debug, Clone, Default)]
 pub struct MAssist {
     /// The autocomplete list, when open: its items, the one selected, the bytes it replaces.
     pub completion: Option<(Vec<Item>, usize, Range<usize>)>,
@@ -28,6 +32,37 @@ pub struct MAssist {
     pub cursor_to: Option<usize>,
     /// Take the keyboard on the next frame.
     pub focus: bool,
+    galley: Option<crate::laid_text::LaidText>,
+}
+
+impl PartialEq for MAssist {
+    fn eq(&self, o: &Self) -> bool {
+        self.completion == o.completion && self.cursor_to == o.cursor_to && self.focus == o.focus
+    }
+}
+
+/// The longest text, in bytes, where the step under the cursor is looked for at every frame.
+const MARKED: usize = 200_000;
+
+/// The colours of M are those of DAX: a step is written as a table, a field as a column.
+fn pieces(text: &str) -> Vec<(Range<usize>, Class)> {
+    use bicraft_mlang::Class as M;
+    bicraft_mlang::pieces(text)
+        .into_iter()
+        .map(|(r, c)| {
+            let c = match c {
+                M::Keyword => Class::Keyword,
+                M::Function => Class::Function,
+                M::Text => Class::String,
+                M::Number => Class::Number,
+                M::Comment => Class::Comment,
+                M::Name => Class::Table,
+                M::Field => Class::Column,
+                M::Plain => Class::Plain,
+            };
+            (r, c)
+        })
+        .collect()
 }
 
 /// The names in scope the text does not tell.
@@ -112,12 +147,48 @@ pub fn show(
             st.focus = false;
         }
     }
+    // the step under the cursor, wherever the text names it
+    let cursor = (focused && text.len() <= MARKED)
+        .then(|| {
+            egui::text_edit::TextEditState::load(&ctx, id)?
+                .cursor
+                .char_range()
+        })
+        .flatten()
+        .map(|r| bicraft_mlang::byte_of_char(text, r.primary.index.0));
+    let marks: Vec<formula::Mark> = cursor
+        .map(|at| bicraft_mlang::same_name(text, at))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|range| formula::Mark {
+            range,
+            background: t.accent_soft,
+            line: t.accent,
+        })
+        .collect();
+    let cache = &mut st.galley;
+    let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| -> Arc<Galley> {
+        let s = buf.as_str();
+        // a text typed in this frame: its names are looked for at the next one
+        let marks = if marks.iter().all(|m| s.get(m.range.clone()).is_some()) {
+            marks.as_slice()
+        } else {
+            &[]
+        };
+        let mut hs = std::collections::hash_map::DefaultHasher::new();
+        (s, wrap.to_bits(), t.dark, marks).hash(&mut hs);
+        crate::laid_text::layout(ui, cache, hs.finish(), || {
+            formula::job_pieces(s, pieces(s), &t, None, wrap, marks)
+        })
+    };
     let out = ui
         .add_enabled_ui(enabled, |ui| {
             let edit = crate::text_box::TextEdit::multiline(text)
                 .id(id)
                 .code_editor()
+                .font(formula::mono())
                 .code(Code::M)
+                .layouter(&mut layouter)
                 .lock_focus(false)
                 .desired_rows(rows.max(1))
                 .desired_width(w)

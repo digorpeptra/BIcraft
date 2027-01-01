@@ -610,6 +610,44 @@ fn a_moving_period_adds_a_row_of_several_days_once() {
     assert_eq!(of("[n]"), [10, 20, 30, 30, 30]);
 }
 
+/// A table without a key, related many-to-many, as a filter: what it keeps is kept beside the group a cell is of. Where it
+/// filtered the sales and they not it, each tag had the sales of all the tags of the teams.
+#[test]
+fn a_table_related_many_to_many_as_a_filter_keeps_the_group() {
+    for both in [false, true] {
+        let mut d = Few::new();
+        d.0.many = Some(both);
+        // (two teams that are the same: the table has no key)
+        for tag in ["x", "x", "ab"] {
+            d.row("Team", &[("Tag", text(tag)), ("Size", CellValue::Int(3))]);
+        }
+        for (tag, qty) in [("x", 1), ("x", 2), ("ab", 1), ("zz", 1)] {
+            d.row("Sales", &[("Tag", text(tag)), ("Qty", CellValue::Int(qty))]);
+        }
+        let mut s = session(&d.0);
+        let mut each = |q: &str| {
+            let plan = super::super::batch::by_plan(|| evaluate(&mut s, q, true))
+                .0
+                .unwrap();
+            assert_eq!(rows_of(&plan), all_ways(&mut s, q), "{q}, both {both}");
+            rows_of(&plan).to_vec()
+        };
+        for team in ["Team", "FILTER(Team, Team[Size] = 3)"] {
+            let q = format!(
+                "EVALUATE ADDCOLUMNS(VALUES(Sales[Tag]), \"n\", CALCULATE(COUNTROWS(Sales), {team})) ORDER BY Sales[Tag]"
+            );
+            let row = |tag: &str, n: Value| json!({"Sales[Tag]": tag, "[n]": n});
+            let want = [row("ab", json!(1)), row("x", json!(2)), row("zz", json!(null))];
+            assert_eq!(each(&q), want, "{team}, both {both}");
+            let q = format!(
+                "EVALUATE ADDCOLUMNS(VALUES(Sales[Qty]), \"n\", CALCULATE(COUNTROWS(Sales), {team})) ORDER BY Sales[Qty]"
+            );
+            let row = |qty: i64, n: i64| json!({"Sales[Qty]": qty, "[n]": n});
+            assert_eq!(each(&q), [row(1, 2), row(2, 1)], "{team}, both {both}");
+        }
+    }
+}
+
 /// A sum of whole numbers past the greatest of 64 bits is a decimal number; read by each row of an iterator, it was
 /// taken for that greatest one when it was the next, 2^63.
 #[test]

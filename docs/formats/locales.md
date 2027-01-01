@@ -40,7 +40,7 @@ names, `Medium Date`/`Medium Time` patterns, `w`/`ww` week rules, Yes/No words) 
    grouping digits, percent layout, compact display units, first day of the week; names where
    nothing was observed. Unicode License v3 (`THIRD_PARTY_NOTICES.md`).
    CLDR 49 (October 2026) writes the thousands of Galician with a no-break space where 48 has a dot (`common/main/gl.xml`,
-   tags `release-48` and `release-49`): BIcraft keeps 48's, the HTML viewer's page writes what its browser does (G841).
+   tags `release-48` and `release-49`): BIcraft keeps 48's, and the HTML viewer's page takes them from the snapshot (`model.number_marks`).
 2. **The engine's results** for our `FORMAT` corpus (`crates/locale/tests/oracle/expected.json`,
    recorded against the Analysis Services engine of Desktop): number separators,
    currency layout, date/time patterns (derived from formatted samples and checked against
@@ -131,7 +131,7 @@ BIcraft's choices, which only Desktop can confirm:
   default of ar-SA, which Power Query's date functions follow when they are given a `Format`
   ([data-sources.md](data-sources.md)). `FORMAT` of Desktop writes a Saudi date with its Gregorian year (2026-12-28).
 - CLDR's invisible direction marks are left out, or a text written would not be read back: the renderer orders
-  signs and amounts itself ([render.md](../dev/render.md#text-written-from-right-to-left-2026-12-22)). The one kept is
+  signs and amounts itself ([render.md](../dev/render.md#text-written-from-right-to-left)). The one kept is
   before `₪`, which no letter tells to read from the right.
 
 **Reading `٢٦`, `١٬٦٣٤٫٣٢` and `٠٣/٠١/٢٠٢٥`.** `table.import` with a CSV file takes the digits of Arabic, Persian and
@@ -407,7 +407,7 @@ drawing of these formats in cells and tooltips is not checked yet. The HTML view
 ## UI phrases
 
 The text BIcraft generates for a visual in the session's UI language (auto titles, implicit-measure
-names, "(Blank)", "Total", slicer texts; `crates/engine/src/ui_lang.rs`, `docs/dev/view-snapshot.md`
+names, "(Blank)", "Total", slicer texts; `crates/engine/src/ui_lang.rs`, `docs/dev/interface.md`
 "UI language") is drawn by the viewer, the renderer and the PDF export, never written into a Power BI file. The English
 and French phrases were compared with what Desktop shows. The German, Spanish, Italian, Dutch,
 Portuguese, Japanese and Simplified Chinese phrases are BIcraft's own translations, made from the meaning of the

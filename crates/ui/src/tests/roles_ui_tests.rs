@@ -398,3 +398,94 @@ fn manage_security_roles_is_as_wide_as_a_small_window() {
         heading.right()
     );
 }
+
+fn dialog<'a>(h: &'a Harness<'_, App>) -> &'a crate::roles_dialog::Dialog {
+    h.state().cmd.roles.as_ref().expect("the dialog")
+}
+
+/// A filter typed and not saved is there when its table, its role or the dialog comes back, and is marked
+/// meanwhile; once saved it is no draft any more.
+#[test]
+fn a_filter_not_saved_is_kept_when_another_table_or_role_is_chosen() {
+    let mut h = open("en-US");
+    click(&mut h, "Switch to DAX editor");
+    steps(&mut h, 3);
+    press(&mut h, Key::A, Modifiers::COMMAND);
+    type_text(&mut h, "[Region] = \"W\"");
+    let typed = editor(&h).dax.text;
+    assert_eq!(typed, "[Region] = \"W\"");
+    click(&mut h, "Table Product");
+    assert_eq!(editor(&h).table, "Product");
+    assert!(h.query_all_by_label("not saved").count() > 0);
+    click(&mut h, "Table Sales");
+    assert_eq!(editor(&h).dax.text, typed);
+    assert!(dialog(&h).drafts.is_empty());
+    // another role, then the dialog closed and opened
+    click(&mut h, "Duplicate");
+    steps(&mut h, 6);
+    assert_eq!(
+        last_sent(&h, "role.duplicate"),
+        Some(json!({"name": "Readers", "new_name": "Readers 2"}))
+    );
+    assert_eq!(dialog(&h).role.as_deref(), Some("Readers 2"));
+    assert_eq!(filter(&h, "Readers 2", "Sales"), "[Region] = \"E\"");
+    assert_eq!(editor(&h).saved, "[Region] = \"E\"");
+    click(&mut h, "Close");
+    assert!(h.state().cmd.roles.is_none());
+    crate::roles_dialog::open(h.state_mut(), Some("Readers"));
+    steps(&mut h, 4);
+    assert_eq!(editor(&h).dax.text, typed);
+    click(&mut h, "Save filter Sales");
+    steps(&mut h, 6);
+    assert_eq!(filter(&h, "Readers", "Sales"), typed);
+    click(&mut h, "Table Product");
+    assert!(dialog(&h).drafts.is_empty());
+    assert_eq!(h.query_all_by_label("not saved").count(), 0);
+}
+
+/// The signature of the call being typed shows under the cursor, as in the formula bar.
+#[test]
+fn the_dax_editor_shows_the_signature_of_the_call() {
+    let mut h = open("en-US");
+    click(&mut h, "Switch to DAX editor");
+    steps(&mut h, 3);
+    press(&mut h, Key::A, Modifiers::COMMAND);
+    type_text(&mut h, "CONTAINSSTRING([Region], \"E\"");
+    steps(&mut h, 6);
+    let text = editor(&h).dax.text;
+    assert_eq!(text, "CONTAINSSTRING([Region], \"E\"");
+    let shown = h.query_all_by_label_contains("CONTAINSSTRING(");
+    assert!(shown.count() > 0, "no signature");
+}
+
+/// On a server, where others edit the same session, what a dialog sends says at which revision it was opened, until it is closed: the
+/// engine keeps what they changed since.
+#[test]
+fn a_dialog_of_a_shared_session_says_when_it_was_read() {
+    for shared in [false, true] {
+        let mut h = app_with("en-US", roles_session);
+        h.state_mut().shell.workspace = shared.then(|| "ws".to_string());
+        steps(&mut h, 2);
+        let opened = h.state().loaded.as_ref().unwrap().snap["revision"].clone();
+        explorer_menu(&mut h, "Roles (1)", "Manage roles");
+        let add = |h: &mut Harness<'_, App>, name: &str| {
+            let call = crate::actions::Call {
+                id: "role.add",
+                params: json!({"name": name}),
+            };
+            h.state_mut().run(call, crate::app::Then::Nothing);
+            until(h, "the role", |a| {
+                a.loaded.as_ref().unwrap().snap["model"]["security"]
+                    .as_array()
+                    .is_some_and(|r| r.iter().any(|r| r["name"] == name))
+            });
+            h.state().sent.last().unwrap().params["read_revision"].clone()
+        };
+        let said = if shared { opened } else { Value::Null };
+        assert_eq!(add(&mut h, "One"), said);
+        assert_eq!(add(&mut h, "Two"), said, "the dialog is still open");
+        h.state_mut().cmd.roles = None;
+        steps(&mut h, 2);
+        assert_eq!(add(&mut h, "Three"), Value::Null);
+    }
+}

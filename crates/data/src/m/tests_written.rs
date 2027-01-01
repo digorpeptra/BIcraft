@@ -119,6 +119,18 @@ fn forms_read_at_once_are_those_read_the_long_way() {
         .collect();
     assert!(cultures.len() > 50);
     let types = [Facet::None, Facet::Int64, Facet::Currency].map(|f| MType::facet(value::Kind::Number, f));
+    // rounded at the 28th decimal, nothing but zeros is left after the 15th
+    for s in [
+        "1.0000000000000002e-15",
+        "-1.0000000000000499e-15",
+        "0.0000000000071000000000000001",
+        "3e-15",
+    ] {
+        let c = &CultureInfo::from_name("en-US");
+        if let Some(n) = c.forms.number(s).and_then(|w| w.num()) {
+            assert!(same(Some(n), convert::any_number(s, c)), "{s}: {n:?}");
+        }
+    }
     let mut rng = Rng(0x51ed_270b_3f2a_9c11);
     let mut read = [0usize; 3];
     for i in 0..400_000 {

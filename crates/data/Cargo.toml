@@ -11,6 +11,10 @@ exclude.workspace = true
 keywords = ["power-bi", "power-query", "m-language", "csv"]
 categories = ["parser-implementations"]
 
+[lib]
+# no example in its doc comments: no rustdoc run (`cargo xtask ci`, xtask/src/doctest_crates.rs)
+doctest = false
+
 [features]
 # The wire-protocol SQL connectors' TLS client (`wire::tls`).
 tls = ["dep:rustls", "bicraft-env/authority"]

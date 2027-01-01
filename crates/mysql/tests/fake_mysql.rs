@@ -163,7 +163,7 @@ fn all_orders() -> String {
     format!("SELECT {} FROM {ORDERS}", cols.join(", "))
 }
 
-const FOLDED: &str = "SELECT `id`, `qty` FROM `shop`.`orders` WHERE `qty` >= 2 AND `day` >= DATE '2026-01-01' \
+const FOLDED: &str = "SELECT `id`, `qty` FROM `shop`.`orders` WHERE `qty` >= 2 AND (`day` >= DATE '2026-01-01' AND TO_DAYS(`day`) >= 366) \
      AND (`id` <> 5 OR `id` IS NULL) ORDER BY `qty` DESC, `id` ASC LIMIT 2";
 
 const NATIVE: &str = "SET @x = 1; SELECT 42 AS n, 'é' AS t; SELECT 2 AS other";
@@ -1959,7 +1959,8 @@ fn folded_queries_of_a_real_server_are_those_of_its_rows_imported() {
     });
 }
 
-/// G612: a zero date, null for M, counts, groups and compares as a null where a real server holds one.
+/// G612, G482: a zero date, or one whose month or day is zero, null for M, counts, groups, compares and sorts as a null
+/// where a real server holds one.
 #[test]
 fn zero_dates_of_a_real_server_are_nulls() {
     let var = |n: &str| std::env::var(n).ok();
@@ -1977,7 +1978,9 @@ fn zero_dates_of_a_real_server_are_nulls() {
         CREATE TABLE bicraft_zero_dates (id INT, g INT, d DATE, t DATETIME, s TIMESTAMP NULL); \
         INSERT INTO bicraft_zero_dates VALUES (1, 1, 0, 0, 0), (2, 1, '2026-01-05', '2026-01-05 10:00:00', \
         '2026-01-05 10:00:00'), (3, 2, 0, 0, 0), (4, 2, NULL, NULL, NULL), (5, 3, '1999-12-31', \
-        '1999-12-31 00:00:00', '1999-12-31 00:00:00'); SELECT 1 AS ok";
+        '1999-12-31 00:00:00', '1999-12-31 00:00:00'), (6, 3, '2020-00-10', '2020-00-10 08:00:00', NULL), \
+        (7, 1, '2035-05-00', '2035-05-00 00:00:00', NULL), (8, 4, '2035-00-00', '2035-00-00 00:00:00', NULL); \
+        SELECT 1 AS ok";
     let args = |query: &str| {
         let query = Arg::Record(vec![("Query".into(), Arg::Text(query.into()))]);
         [Arg::Text(server.clone()), Arg::Text(db.clone()), query]
@@ -1996,6 +1999,10 @@ fn zero_dates_of_a_real_server_are_nulls() {
             "Table.SelectRows(T, each [$] <> null)",
             "Table.SelectRows(T, each [d] < #date(2020, 1, 1))",
             "Table.SelectRows(T, each [d] <> #date(1999, 12, 31))",
+            "Table.SelectRows(T, each [d] > #date(2020, 1, 1))",
+            "Table.SelectRows(T, each [d] >= #date(1999, 12, 31) and [g] < 9)",
+            "Table.SelectColumns(Table.FirstN(Table.Sort(T, {{\"$\", Order.Ascending}}), 6), {\"$\"})",
+            "Table.SelectColumns(Table.FirstN(Table.Sort(T, {{\"$\", Order.Descending}}), 3), {\"$\"})",
         ] {
             let of = |rows: &str| {
                 let m = format!(

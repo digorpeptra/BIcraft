@@ -11,6 +11,7 @@ use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};
 
 use super::super::store::ColData;
+use super::batch::own_types;
 use super::storage_fuzz::Rng;
 use super::storage_tests::evaluate;
 use crate::Session;
@@ -648,6 +649,100 @@ pub(super) fn var(name: &str, or: u64) -> u64 {
     set.unwrap_or(or)
 }
 
+/// The answer of the general evaluator to `q`, which asks for `dax`. What `COALESCE` gives has one type there as well: the `2` of
+/// `COALESCE(T[C], 2)` is an amount, and divided by zero an error, where that evaluator leaves it a whole number (G656). The plan is
+/// to have its very answer with each result left so; the answer is then that of the plan.
+fn typed(s: &mut Session, dax: &str, q: &str, numbers: bool) -> Answer {
+    let judged = answer(s, q, false);
+    if !dax.contains("COALESCE") {
+        return judged;
+    }
+    let as_is = {
+        let _own = own_types();
+        answer(s, q, true)
+    };
+    match agree(&judged, &as_is, numbers) {
+        true => answer(s, q, true),
+        false => judged,
+    }
+}
+
+/// What the random comparison found, each way asked: an amount past 64 bits divided by an amount that is zero or blank, an average of
+/// amounts whose sum is past 128 bits, and the number that stands in for a blank amount.
+#[test]
+fn an_amount_of_any_size_divided_by_zero_is_an_error_every_way() {
+    let currency = CellValue::Decimal;
+    let blank = || vec![CellValue::Null; 2];
+    let row = |c: [CellValue; 2], p: [CellValue; 2]| {
+        vec![
+            ("G", vec![CellValue::Int(1); 2]),
+            ("W", blank()),
+            ("C", c.to_vec()),
+            ("R", vec![CellValue::Real(1e19); 2]),
+            ("D", blank()),
+            ("S", blank()),
+            ("P", p.to_vec()),
+            ("N", blank()),
+        ]
+    };
+    let dax = [
+        "SUMX(T, (9007199254740993 + T[C]) / T[P])",
+        "MINX(T, (9007199254740993 + T[C]) / (T[P] + T[N]))",
+        "SUM(T[R]) * 10 * MAX(T[C]) / MIN(T[P])",
+        "AVERAGEX(T, T[C] * T[R])",
+        "AVERAGEX(T, COALESCE(T[C], 2) / T[P])",
+    ];
+    let mut s = session(COLUMNS);
+    let of = visuals(&mut s, CHART, &dax.map(str::to_string));
+    let (one, zero, most) = (currency(10_000), currency(0), currency(i64::MAX));
+    let mut wrong = Vec::new();
+    for (c, p, want) in [
+        // (a divisor that is zero, then a blank one)
+        (
+            [one.clone(), one.clone()],
+            [one.clone(), zero.clone()],
+            [Some(BY_ZERO), Some(BY_ZERO), Some(BY_ZERO), None, Some(BY_ZERO)],
+        ),
+        (
+            [one.clone(), one.clone()],
+            [one.clone(), CellValue::Null],
+            [Some(BY_ZERO), Some(BY_ZERO), None, None, Some(BY_ZERO)],
+        ),
+        // (the number that stands in for a blank)
+        (
+            [one.clone(), CellValue::Null],
+            [one.clone(), zero],
+            [Some(BY_ZERO), Some(BY_ZERO), Some(BY_ZERO), None, Some(BY_ZERO)],
+        ),
+        // (each row's product is held in 128 bits, and the sum of the two is not)
+        (
+            [most.clone(), most],
+            [one.clone(), one],
+            [None, None, Some(TOO_LARGE), Some(TOO_LARGE), None],
+        ),
+    ] {
+        inject(&s, row(c.clone(), p.clone()));
+        run(&mut s, "dax.clear_cache", json!({}));
+        for (i, ((dax, want), v)) in dax.iter().zip(want).zip(&of).enumerate() {
+            let q = format!("EVALUATE SUMMARIZECOLUMNS(T[G], \"v\", [M{i}])");
+            let mut ways = vec![("query", Some(answer(&mut s, &q, true)))];
+            for by_row in [false, true] {
+                ways.push((
+                    if by_row { "by row" } else { "visual" },
+                    seen(&shown(&mut s, v, by_row)),
+                ));
+            }
+            for (way, got) in ways {
+                let told = got.as_ref().map(|a| a.as_ref().err().map(String::as_str));
+                if told != Some(want) {
+                    wrong.push(format!("{dax}, {c:?} by {p:?}, {way}: {got:?}, not {want:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn every_way_gives_the_same_error_for_the_same_cell() {
     const PER_MODEL: u64 = 12;
@@ -667,14 +762,14 @@ fn every_way_gives_the_same_error_for_the_same_cell() {
             let grouped = format!("EVALUATE SUMMARIZECOLUMNS(T[G], \"v\", [M{i}]) ORDER BY T[G]");
             let each = format!("EVALUATE ADDCOLUMNS(VALUES(T[G]), \"v\", [M{i}]) ORDER BY T[G]");
             let total = format!("EVALUATE ROW(\"v\", [M{i}])");
-            let want = answer(&mut s, &grouped, false);
-            let all = answer(&mut s, &total, false);
+            // (at the edges a sum of doubles keeps few digits, in an order of its own; dates are texts)
+            let numbered = tame && !dax.contains("T[D]");
+            let want = typed(&mut s, dax, &grouped, numbered);
+            let all = typed(&mut s, dax, &total, numbered);
             match &want {
                 Ok(_) => numbers += 1,
                 Err(_) => errors += 1,
             }
-            // (at the edges a sum of doubles keeps few digits, in an order of its own; dates are texts)
-            let numbered = tame && !dax.contains("T[D]");
             let mut check = |way: &str, want: &Answer, got: &Answer| {
                 // (of several errors, the row-by-row evaluator may meet another one first)
                 let both = way == "by row" && want.is_err() && got.is_err();

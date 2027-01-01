@@ -31,6 +31,9 @@ mod forms;
 #[path = "../../../xtask/src/engine_unseen/ground.rs"]
 #[allow(dead_code)]
 mod ground;
+#[path = "../../../xtask/src/engine_unseen/mixed.rs"]
+#[allow(dead_code)]
+mod mixed;
 #[path = "../../../xtask/src/engine_unseen/models.rs"]
 #[allow(dead_code)]
 mod models;
@@ -86,7 +89,14 @@ fn composed(m: &models::Model, seed: u64) -> Vec<(String, String)> {
         let dax = compose::text(q, &g).unwrap_or_else(|e| panic!("{} {q:?}: {e}", m.kind));
         (compose::pieces(q, &g).join("; "), dax)
     });
-    written.collect()
+    let mut all: Vec<(String, String)> = written.collect();
+    // what the composer leaves out: medians, several facts, subtotals, lists
+    let more = mixed::draw(m.kind, &m.views, seed);
+    all.extend(
+        more.iter()
+            .map(|q| (mixed::pieces(q).join("; "), mixed::text(q, &m.views[0]))),
+    );
+    all
 }
 
 /// Every query of the model of `kind`: the general evaluator's answer, then the storage engine's from
@@ -206,7 +216,9 @@ fn unseen_composed_questions_bind() {
             let mut s = opened(&m, &dir);
             for seed in [seed, seed + 1, seed + 2] {
                 let asked = composed(&m, seed);
-                assert_eq!(asked.len(), compose::QUESTIONS, "{kind}, seed {seed}");
+                let more = mixed::draw(m.kind, &m.views, seed).len();
+                assert!(more > 0, "{kind}, seed {seed}");
+                assert_eq!(asked.len(), compose::QUESTIONS + more, "{kind}, seed {seed}");
                 for (what, q) in asked {
                     if let Err(e) = ask(&mut s, &q, true, 60) {
                         wrong.push(format!("{kind}, {what}: {e}\n    {q}"));
@@ -224,13 +236,13 @@ fn unseen_composed_questions_bind() {
 }
 
 /// The rows of a table as its file holds them: texts, an empty one a blank. Two texts equal but for
-/// their case are one value.
+/// the case of their ASCII letters are one value, as in the model (`TextStorage`): `Thème` and `THÈME` are two.
 fn cells(t: &models::Table) -> Vec<Vec<String>> {
     (0..t.rows)
         .map(|k| {
             let mut line = String::new();
             t.write_row(k, &mut line);
-            line.to_lowercase().split(',').map(str::to_string).collect()
+            line.to_ascii_lowercase().split(',').map(str::to_string).collect()
         })
         .collect()
 }

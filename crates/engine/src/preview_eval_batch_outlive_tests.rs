@@ -1,13 +1,12 @@
-//! What the tests of the old evaluator knew of right answers, asked of the plan by blocks (`docs/dev/evaluator-tests.md`): each
+//! What the tests of the old evaluator knew of right answers, asked of the plan by blocks (`docs/dev/engine.md`,
+//! "Answers from outside"): each
 //! question has its answer written beside it, worked out from the rows below by a program apart from BIcraft or by hand. They
 //! need no evaluator, and stay when it leaves (G1010); [`plan_differs`] is for the tests that still name it, and goes with them.
 
 use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};
 
-use super::super::same_tests::{
-    Answer, Few, agree, apart as differ, gave_up, inject_waiting, run, session, text, unanswered,
-};
+use super::super::same_tests::{Few, inject_waiting, run, session, text};
 use super::super::storage_fuzz::Rng;
 use super::tests::by_blocks;
 use crate::Session;
@@ -176,40 +175,6 @@ fn ask_of(d: &Few, questions: &[(&str, Value)]) {
         .filter_map(|(q, want)| apart(&mut s, q, want).map(|got| format!("{q}\n  {got}\n  want {want}")))
         .collect();
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
-}
-
-/// The question `q` of a test that has the evaluator answer ([`super::by_evaluator`]) asked of the plan too, whose answer is to
-/// be `want`, the general evaluator's; `Some`: what it is instead. On a thread of its own, so that what the test counts of the
-/// evaluator's ways is not the plan's. Nothing is asked where the plan answers the test already.
-pub(in crate::preview) fn plan_differs(s: &Session, q: &str, want: &Answer, size: f64) -> Option<String> {
-    if super::on() || unanswered(want) {
-        return None;
-    }
-    let p = json!({"query": q, "max_rows": 1_000_000, "timeout_ms": 600_000});
-    let ask = || super::super::query::without_time_budget(|| s.execute_shared("dax.evaluate", &p, None));
-    let by_plan = |own: bool| {
-        let asked = move || {
-            let _own = own.then(super::own_types);
-            super::by_plan(ask)
-        };
-        std::thread::scope(|t| t.spawn(asked).join().unwrap())
-    };
-    let (got, left) = by_plan(false);
-    if matches!(&got, Err(e) if e.starts_with("the query is not valid")) || gave_up(want) && got.is_ok() {
-        return None;
-    }
-    let ordered = q.contains("ORDER BY") || q.contains("EVALUATE ROW");
-    // (which of two errors is said depends on the order of the work)
-    let right = |got: &Answer| got.is_err() && want.is_err() || agree(want, got, ordered, size);
-    // (the plan gives what is chosen the type of its expression, the evaluator its own: with each left as it is, they are to
-    // agree to the digit, G656)
-    if left.is_none() && (right(&got) || right(&by_plan(true).0)) {
-        return None;
-    }
-    let (want, got) = differ(want, &got, size);
-    Some(format!(
-        "{q}\n  the plan, left {left:?}\n  reference {want}\n  got       {got}"
-    ))
 }
 
 /// Places among all the members, among those a condition keeps, within each group, and of rows that are equal.

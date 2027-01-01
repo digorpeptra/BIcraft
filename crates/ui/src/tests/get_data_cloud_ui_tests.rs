@@ -267,6 +267,27 @@ fn a_databricks_result_too_large_asks_and_loads_once_allowed() {
     let c = last_sent(&h, "source.credentials").unwrap();
     assert_eq!(c["external_links"], true, "{c}");
     assert!(crate::large_results::shown(h.state(), DB_HOST));
+
+    // the query editor's preview, refused the same way, offers the same (G856)
+    let off = json!({"kind": "databricks", "server": DB_HOST, "external_links": false});
+    let call = crate::actions::Call {
+        id: "source.credentials",
+        params: off,
+    };
+    h.state_mut().run(call, crate::app::Then::Nothing);
+    steps(&mut h, 4);
+    crate::pq_editor::open(h.state_mut(), Vec::new(), None);
+    until(&mut h, "the refusal", |a| {
+        let e = a.cmd.pq.as_ref();
+        e.is_some_and(|e| matches!(&e.preview, Some(Err(x)) if crate::large_results::too_large(x)))
+    });
+    steps(&mut h, 2);
+    click(&mut h, "Allow large results…");
+    click(&mut h, "Allow and start again");
+    until(&mut h, "the rows", |a| {
+        let e = a.cmd.pq.as_ref();
+        a.cmd.large_results.is_none() && e.is_some_and(|e| matches!(&e.preview, Some(Ok(_))))
+    });
 }
 
 const BQ_TOKEN: &str = "ui-bigquery-token-0000";

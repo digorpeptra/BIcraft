@@ -8,7 +8,7 @@
 //!
 //! Role: write sql
 
-use bicraft_data::connect::{Literal, RemoteColumn, RemoteQuery};
+use bicraft_data::connect::{Literal, RemoteColumn, RemoteQuery, RemoteType};
 use bicraft_data::sql_text::{self, Dialect};
 
 /// `"name"`.
@@ -25,7 +25,7 @@ fn literal(v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(b) => if *b { "true" } else { "false" }.to_string(),
         Literal::Int(n) => n.to_string(),
-        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) => {
+        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) | Literal::Fraction { .. } => {
             return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into());
         }
         Literal::Text(t) if t.contains('\0') => {
@@ -51,7 +51,13 @@ fn literal(v: &Literal) -> Result<String, String> {
     })
 }
 
-struct Athena;
+/// The dialect of [`sql_text`]. The engine is Trino's, which sorts `NaN` first both ways (`crates/trino/src/sql.rs`), where M
+/// puts it after every number.
+#[derive(Default)]
+struct Athena {
+    /// The columns that may hold `NaN` (`double`).
+    may_be_nan: Vec<String>,
+}
 
 impl Dialect for Athena {
     fn ident(&self, name: &str) -> String {
@@ -65,6 +71,20 @@ impl Dialect for Athena {
     fn never(&self) -> &'static str {
         "1 = 0"
     }
+
+    fn scope(&mut self, columns: &[RemoteColumn]) {
+        let may = |c: &&RemoteColumn| c.ty == RemoteType::Double;
+        self.may_be_nan = columns.iter().filter(may).map(|c| c.name.clone()).collect();
+    }
+
+    fn sort_key(&self, column: &str, _descending: bool, word: &str) -> String {
+        let c = ident(column);
+        if self.may_be_nan.iter().any(|x| x == column) {
+            format!("is_nan({c}) {word}, {c} {word}")
+        } else {
+            format!("{c} {word}")
+        }
+    }
 }
 
 /// `SELECT … FROM table [WHERE …] [ORDER BY …] [LIMIT n]` over `table` (a quoted name) whose
@@ -74,7 +94,7 @@ pub fn select(q: &RemoteQuery, table: &str, columns: &[RemoteColumn]) -> Result<
         return Err("Amazon Athena folds no grouping or join".into());
     }
     sql_text::select_limit(
-        &mut Athena,
+        &mut Athena::default(),
         q,
         table,
         columns,
@@ -87,7 +107,7 @@ pub fn select(q: &RemoteQuery, table: &str, columns: &[RemoteColumn]) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bicraft_data::connect::{CmpOp, Pred, RemoteType, SortKey};
+    use bicraft_data::connect::{CmpOp, Pred, SortKey};
 
     #[test]
     fn a_folded_select() {
@@ -131,6 +151,31 @@ mod tests {
             select(&nul, "t", &cols)
                 .unwrap()
                 .ends_with("= U&'a\\0000' ORDER BY \"id\" DESC NULLS LAST LIMIT 5")
+        );
+    }
+
+    /// The engine sorts `NaN` first both ways, M after every number.
+    #[test]
+    fn a_nan_sorts_after_every_number() {
+        let x = RemoteColumn {
+            name: "x".into(),
+            ty: RemoteType::Double,
+            comparable: true,
+            padded_text: false,
+            binary_collation: None,
+        };
+        let q = RemoteQuery {
+            sort: vec![SortKey {
+                column: "x".into(),
+                descending: true,
+            }],
+            limit: Some(5),
+            ..RemoteQuery::default()
+        };
+        let sql = select(&q, "t", &[x]).unwrap();
+        assert!(
+            sql.contains("ORDER BY is_nan(\"x\") DESC NULLS LAST, \"x\" DESC NULLS LAST LIMIT 5"),
+            "{sql}"
         );
     }
 }

@@ -414,3 +414,85 @@ fn odbc_connection_strings_of_the_clickhouse_driver_run_through_the_connector() 
     assert!(e.to_string().contains("port=…"), "{e}");
     assert_eq!(srv.seen().targets.len(), before);
 }
+
+/// A statement nobody waits for any more is stopped on its server, by its own id, asked again while the server does not
+/// know it; one that ends by itself, or in error, is not.
+#[test]
+fn a_statement_given_up_is_stopped_at_the_server() {
+    let kills = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let asked = Arc::clone(&kills);
+    let slow = move |q: &str| {
+        if q.starts_with("KILL QUERY") {
+            // (the first comes before the statement has begun)
+            let known = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0;
+            let rows = known.then(|| vec![json!("waiting")]);
+            return Reply::rows(&[("kill_status", "String")], &Vec::from_iter(rows));
+        }
+        if q.contains("'slow'") {
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        answer(q)
+    };
+    let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(slow))).unwrap();
+    let c = connector(PASSWORD, plain());
+    let read = |q: &RemoteQuery| open(&c, &srv, vec![]).fetch(q, 10);
+    assert!(read(&table("orders")).is_ok() && read(&table("broken")).is_err());
+    assert_eq!(kills.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let q = RemoteQuery {
+        filter: vec![Pred::Compare {
+            column: "name".into(),
+            op: CmpOp::Eq,
+            value: Literal::Text("slow".into()),
+        }],
+        ..table("orders")
+    };
+    let (r, on) = bicraft_data::wire::fake::cancelled_after(Duration::from_millis(300), || read(&q));
+    assert!(r.is_err() && on < Duration::from_secs(2), "{on:?} {r:?}");
+    let seen = srv.seen();
+    let at = seen.queries.iter().position(|q| q.contains("'slow'")).unwrap();
+    let id = seen.targets[at]
+        .split("query_id=")
+        .nth(1)
+        .and_then(|t| t.split('&').next());
+    let kill = format!("KILL QUERY WHERE query_id = '{}' ASYNC", id.unwrap());
+    assert_eq!(seen.queries[at + 1..], [kill.clone(), kill]);
+}
+
+#[path = "../../../testsupport/told.rs"]
+mod told;
+
+/// Sources of one question, each with a connector of its own, ask the server for a table once between them.
+#[test]
+fn sources_of_a_question_ask_for_a_table_once() {
+    let srv = server();
+    told::a_question_describes_a_table_once(
+        &|told, right| {
+            let password = if right { PASSWORD } else { "not the password" };
+            open(&connector(password, plain()).with_told(told), &srv, vec![])
+        },
+        &["shop", "orders"],
+        &|| srv.seen().queries.len(),
+    );
+}
+
+/// An error in the middle of an answer is asked not to come as a row of it; a server too old to know that setting is
+/// asked without it.
+#[test]
+fn an_error_is_never_asked_as_a_row() {
+    const SETTING: &str = "http_write_exception_in_output_format";
+    for unknown in [None, Some(SETTING)] {
+        let mut script = Script::new(USER, PASSWORD, Arc::new(answer));
+        script.unknown_setting = unknown;
+        let srv = fake::start(script).unwrap();
+        let mut s = open(&connector(PASSWORD, plain()), &srv, vec![]);
+        s.fetch(&table("orders"), 1000).unwrap();
+        s.fetch(&table("orders"), 1000).unwrap();
+        let told = |t: &String| t.contains(&format!("&{SETTING}=0"));
+        let targets = srv.seen().targets;
+        match unknown {
+            None => assert!(targets.iter().all(told), "{targets:?}"),
+            // (told once)
+            Some(_) => assert_eq!(targets.iter().filter(|t| told(t)).count(), 1, "{targets:?}"),
+        }
+    }
+}

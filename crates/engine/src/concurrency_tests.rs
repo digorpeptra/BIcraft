@@ -245,6 +245,42 @@ fn a_relationships_codes_are_made_once_for_all() {
     );
 }
 
+/// The same between tables loaded in the session, those of a model that no save has written: what a fork makes of their
+/// relationship comes back (G836).
+#[test]
+fn a_relationship_of_loaded_tables_is_read_once_for_all() {
+    let mut s = Session::new();
+    let rows = |n: u64, of: &dyn Fn(u64) -> String| (0..n).map(of).collect::<Vec<_>>().join(", ");
+    let sales = rows(300, &|i| format!("{{{}, {i}}}", i % 7));
+    let kinds = rows(6, &|k| format!("{{{k}, \"K{}\"}}", k % 2));
+    let m = |columns: &str, rows: &str| format!("#table(type table [{columns}], {{{rows}}})");
+    let sales = m("Kind = Int64.Type, Qty = Int64.Type", &sales);
+    let kinds = m("Kind = Int64.Type, Name = text", &kinds);
+    run(&mut s, "model.new", json!({"name": "M"}));
+    run(&mut s, "table.import", json!({"name": "Sales", "m": sales}));
+    run(&mut s, "table.import", json!({"name": "Kinds", "m": kinds}));
+    run(
+        &mut s,
+        "relationship.add",
+        json!({"from": "Sales[Kind]", "to": "Kinds[Kind]"}),
+    );
+    let builds = |s: &Session| s.preview.lock().rel_indexes.builds;
+    shared(
+        &s,
+        "EVALUATE ROW(\"n\", SUM(Sales[Qty]), \"k\", COUNTROWS(Kinds))",
+    )
+    .unwrap();
+    assert_eq!(builds(&s), 0);
+    // (a table of the query's own: nothing kept answers)
+    let q = "DEFINE TABLE T = ROW(\"x\", 1) EVALUATE SUMMARIZECOLUMNS(Kinds[Name], \"q\", SUM(Sales[Qty]))";
+    let right = beside_the_main_state(&s, "loaded", || shared(&s, q).unwrap());
+    shared(&s, "EVALUATE ROW(\"x\", 1)").unwrap();
+    let made = builds(&s);
+    assert!(made > 0, "the query follows a relationship");
+    assert_eq!(shared(&s, q).unwrap(), right);
+    assert_eq!(builds(&s), made, "the main state made again what a fork had made");
+}
+
 /// What the storage engine keeps serves whoever asks: a question the main state answered reads no row on a
 /// fork, and one a fork answered reads none on the main state.
 #[test]
@@ -280,6 +316,107 @@ fn kept_scans_answer() {
     let cleared = beside_the_main_state(&s, "kept-c", || scanned(&s, warm));
     assert_eq!(cleared.0, right);
     assert!(cleared.1 > 0, "it was dropped");
+}
+
+/// The rows that the filters of a page keep, found by an evaluation beside the main state, are lent to the next ones
+/// (G730, G836). The list of columns that forks start from is not written again after an edit that leaves them (G784).
+#[test]
+fn the_rows_known_and_the_columns_read_serve_the_next_ones() {
+    let dir = TempDir::new("conc-rows");
+    let mut s = open(&dir);
+    run(&mut s, "dax.evaluate", json!({"query": QUERIES[0]}));
+    beside_the_main_state(&s, "rows-a", || shared(&s, "EVALUATE ROW(\"x\", 1)").unwrap());
+    let known = |s: &Session| {
+        let lent = s.preview.lent.borrow(bicraft_mem::Reservation::default());
+        lent.map_or(0, |l| l.rows_known())
+    };
+    assert_eq!(known(&s), 0);
+    let q = "EVALUATE SUMMARIZECOLUMNS(Sales[Store], FILTER(ALL(Sales[Qty]), Sales[Qty] > 2), \"q\", SUM(Sales[Amount]))";
+    let right = beside_the_main_state(&s, "rows-b", || shared(&s, q).unwrap());
+    assert_eq!(
+        shared(&s, "EVALUATE ROW(\"x\", 2)").unwrap()[0]["rows"],
+        json!([{"[x]": 2}])
+    );
+    assert!(known(&s) > 0, "the rows that the filter keeps are not lent");
+    assert_eq!(
+        beside_the_main_state(&s, "rows-c", || shared(&s, q).unwrap()),
+        right
+    );
+
+    let listed = |s: &Session| s.preview.beside.listed.load(std::sync::atomic::Ordering::Relaxed);
+    shared(&s, QUERIES[0]).unwrap();
+    let before = listed(&s);
+    let measure = json!({"table": "Sales", "name": "Other", "expression": "1"});
+    run(&mut s, "measure.add", measure);
+    let beside = beside_the_main_state(&s, "rows-d", || shared(&s, q).unwrap());
+    assert_eq!(beside, right);
+    assert_eq!(
+        listed(&s),
+        before,
+        "written again though the columns are the same"
+    );
+}
+
+/// The caches are emptied while others ask (G836), those of roles too (G285): nobody is waited for, the one who holds a
+/// state ends with its answer, and whoever asks next, beside it or after it, reads the rows again.
+#[test]
+fn the_caches_are_emptied_while_others_ask() {
+    use crate::call_scope::{ServedRoles, served_roles};
+    let scans = Draw::one("batch::firsts::LEAST", usize::MAX);
+    with(Some(Arc::new(scans)), || {
+        let dir = TempDir::new("conc-clear");
+        let mut s = open(&dir);
+        run(&mut s, "role.add", json!({"name": "Red"}));
+        let red = json!({"role": "Red", "table": "Sales", "filter_expression": "Sales[Color] = \"red\""});
+        run(&mut s, "role.set_filter", red);
+        let ask = |role: bool, q: &str| {
+            let of = ServedRoles {
+                roles: vec!["Red".into()],
+                user: "ana@test".into(),
+                custom_data: None,
+            };
+            let _roles = role.then(|| served_roles(Some(of)));
+            read_by(&s, q, None).unwrap()
+        };
+        let clear = || {
+            s.execute_shared("dax.clear_cache", &json!({}), None).unwrap();
+        };
+        let q = QUERIES[2];
+        for role in [false, true] {
+            let (right, _) = ask(role, q);
+            assert_eq!(ask(role, q), (right.clone(), 0), "kept");
+            clear();
+            let (again, read) = ask(role, q);
+            assert_eq!(again, right);
+            assert!(read > 0, "not emptied (a role: {role})");
+            let gate: &'static str = if role { "clear-role" } else { "clear" };
+            let hold = Gate::new(gate, usize::MAX);
+            std::thread::scope(|sc| {
+                let holder = sc.spawn(|| ask(role, &format!("{q} // gate:{gate}")));
+                while hold.arrived() == 0 {
+                    std::thread::yield_now();
+                }
+                assert_eq!(
+                    ask(role, q),
+                    (right.clone(), 0),
+                    "kept beside the one who holds it"
+                );
+                clear();
+                let (beside, read) = ask(role, q);
+                assert_eq!(beside, right);
+                assert!(read > 0, "lent after it was emptied (a role: {role})");
+                assert!(!hold.timed_out(), "it waited for the question going on");
+                // (what is read from now on is kept)
+                clear();
+                hold.open();
+                assert_eq!(holder.join().unwrap().0, right);
+            });
+            remove(&hold);
+            let (after, read) = ask(role, q);
+            assert_eq!(after, right);
+            assert!(read > 0, "kept by the one who held it (a role: {role})");
+        }
+    });
 }
 
 /// After a panic the state numbers its data from zero again: what was lent under the old numbers, which the

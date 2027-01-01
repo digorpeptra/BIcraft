@@ -125,6 +125,41 @@ fn the_messages_of_everyday_mistakes_are_said_in_every_language() {
     );
 }
 
+/// The names of the rules that the checks of a model and a report give, Microsoft's and BIcraft's, are said in
+/// every language: a rule added is said too.
+#[test]
+fn the_names_of_every_rule_are_said_in_every_language() {
+    let dir = TempDir::new("ui-engine-rules");
+    let mut s = shop(dir.path());
+    let v = s.execute("model.analyze", &json!({"all_rules": true})).unwrap();
+    let rules = v["rules"].as_array().unwrap();
+    assert!(rules.len() > 90, "{}", rules.len());
+    let mut english = Vec::new();
+    for l in Lang::all().into_iter().filter(|l| *l != Lang::En) {
+        for r in rules {
+            let name = r["rule_name"].as_str().unwrap();
+            if said(l, name) == name {
+                english.push(format!("{}: {name}", l.tag()));
+            }
+        }
+    }
+    assert!(english.is_empty(), "{}", english.join("\n"));
+}
+
+/// An error of DAX drawn in place of a visual's values is in the window's language.
+#[test]
+fn a_visuals_dax_error_is_drawn_in_the_windows_language() {
+    let error = "measure [Total]: cannot convert value 'a' of type Text to type Number";
+    let v = json!({"fields": [{"name": "Total"}], "data": {"status": "error", "reason": error}});
+    let told = bicraft_render::without::said(&v, &json!({}), |e| crate::engine_words::in_visual("fr", e));
+    let told = told.unwrap();
+    assert!(
+        told.contains("mesure [Total]") && !told.contains("cannot"),
+        "{told}"
+    );
+    assert_eq!(crate::engine_words::in_visual("en", error), error);
+}
+
 fn french(e: &str) -> String {
     said(Lang::Fr, e).into_owned()
 }
@@ -356,4 +391,41 @@ fn shots(to: &Path, heard: &[String], arabic: &str) {
             .unwrap();
         std::fs::write(to.join(format!("engine-words-{name}.png")), png).unwrap();
     }
+}
+
+/// An undo that could not give a table its rows back says so where errors are said, by the table's name and that of the
+/// file that still has them (G478).
+#[test]
+fn an_undo_without_the_rows_says_it_in_the_window() {
+    let dir = TempDir::new("ui-undo-rows");
+    let mut s = shop(dir.path());
+    let pbix = dir.path().join("Shop.pbix");
+    s.execute("file.save_as", &json!({"path": pbix})).unwrap();
+    drop(s);
+    let path = pbix.clone();
+    let shell = engine_shell(Caps::DESKTOP, move || {
+        let mut s = Session::new();
+        let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+        run("file.open", json!({"path": path}));
+        run("table.remove", json!({"name": "Orders", "force": true}));
+        run("file.save", json!({}));
+        // (no room for the rows, and for the step)
+        let held = run("edit.history", json!({}))["bytes"].as_u64().unwrap();
+        s.set_history_limits(bicraft_engine::HistoryLimits {
+            max_bytes: held as usize - 1,
+            ..Default::default()
+        });
+        s
+    });
+    let mut app = App::new("fr-FR", shell).with_sync_render();
+    app.open_path(&pbix);
+    let mut h = super::harness(app, (1400.0, 1000.0));
+    steps(&mut h, 10);
+    crate::ribbon::invoke(h.state_mut(), "edit.undo", json!({}));
+    steps(&mut h, 8);
+    let said = h.state().error.clone().unwrap_or_default();
+    assert!(
+        said.contains("sans leurs lignes") && said.contains(": Orders.") && said.contains("Shop.pbix.bak"),
+        "{said}"
+    );
 }

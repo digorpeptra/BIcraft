@@ -10,62 +10,28 @@
 //!
 //! Role: connect connector
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bicraft_fhir::{Credential, FhirConnector, Settings, Token};
 use serde_json::{Value, json};
 
 use crate::Session;
+use crate::credentials_kept::{Kept, KeptBy};
 use crate::params::{allow, opt_bool, opt_str, str_param};
 
-/// Most servers a session keeps a token for.
-const MAX_SERVERS: usize = 1000;
-
 /// Bearer tokens by server, shared by the connectors of the session.
-#[derive(Clone, Default)]
-pub struct FhirTokens(Arc<Mutex<HashMap<String, Token>>>);
+pub type FhirTokens = Kept<Servers>;
 
-impl std::fmt::Debug for FhirTokens {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let n = self.0.lock().map(|m| m.len()).unwrap_or(0);
-        write!(f, "FhirTokens({n} servers)")
-    }
-}
+/// What [`FhirTokens`] are kept by.
+pub struct Servers;
 
-impl FhirTokens {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Token>> {
-        match self.0.lock() {
-            Ok(m) => m,
-            Err(p) => p.into_inner(),
-        }
-    }
+impl KeptBy for Servers {
+    type Held = Token;
+    const NAME: &'static str = "FhirTokens";
+    const WHAT: &'static str = "tokens";
 
-    /// Keeps `token` for the server `url`.
-    pub fn set(&self, url: &str, token: Token) -> Result<(), String> {
-        let mut m = self.map();
-        let k = bicraft_fhir::key(url);
-        if m.len() >= MAX_SERVERS && !m.contains_key(&k) {
-            return Err(format!("tokens are kept for {MAX_SERVERS} servers at most"));
-        }
-        m.insert(k, token);
-        Ok(())
-    }
-
-    pub fn clear(&self, url: &str) -> bool {
-        self.map().remove(&bicraft_fhir::key(url)).is_some()
-    }
-
-    /// The token of a server by its key ([`bicraft_fhir::key`]).
-    pub fn get(&self, key: &str) -> Option<Token> {
-        self.map().get(key).cloned()
-    }
-
-    /// The servers a token is kept for (their keys), sorted.
-    pub fn sources(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.map().keys().cloned().collect();
-        v.sort();
-        v
+    fn key(source: &str) -> String {
+        bicraft_fhir::key(source)
     }
 }
 

@@ -1,4 +1,4 @@
-//! Report images for the live viewer (M8, `docs/dev/view-snapshot.md`, "Images").
+//! Report images for the live viewer (M8, `docs/dev/interface.md`, "Images").
 //!
 //! The snapshot names each image by a content hash (`{id, mime, width, height}`); the bytes are
 //! served apart by the viewer ([`Session::snapshot_assets`]), never inlined in the snapshot.
@@ -14,10 +14,11 @@
 //!
 //! A `url` is a `ResourcePackageItem` (a file under `StaticResources/<package>/`, found through
 //! `report.json` `resourcePackages`) or a `data:` URL literal. Other URLs (web links) are not
-//! fetched. The type comes from the bytes (PNG, JPEG, GIF, WebP, SVG), never from the name.
+//! fetched. The type comes from the bytes (PNG, JPEG, GIF, WebP, BMP, SVG), never from the name.
 //!
 //! Results are cached per session, keyed by `revision` and a fingerprint of the report.
 
+use bicraft_model::NameCase;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -44,7 +45,7 @@ const ID_HEX: usize = 32;
 pub struct SnapshotAsset {
     /// The first 32 hex digits of the SHA-256 of `bytes`.
     pub id: String,
-    /// `image/png`, `image/jpeg`, `image/gif`, `image/webp` or `image/svg+xml`.
+    /// `image/png`, `image/jpeg`, `image/gif`, `image/webp`, `image/bmp` or `image/svg+xml`.
     pub mime: &'static str,
     pub bytes: Arc<[u8]>,
 }
@@ -153,8 +154,14 @@ struct BicraftVisual {
     earlier: bool,
     /// Its version, embedded or not, draws a visual identity (`builtin_visuals::draws_identity`).
     identity: bool,
+    /// And small motifs over its colours (`builtin_visuals::draws_motifs`).
+    pub motifs: bool,
     /// And icons beside its values (`builtin_visuals::draws_icons`).
     icons: bool,
+    /// And the lit part of an area (`builtin_visuals::parts_areas`).
+    parted: bool,
+    /// The package the report holds, when its version is an earlier one: what it does not read is not drawn.
+    older: Option<crate::visual_versions::Earlier>,
     icon: Option<Arc<ImageInfo>>,
 }
 
@@ -319,7 +326,7 @@ pub(crate) fn page_fields(
 /// (the snapshot's `roles` of a visual).
 pub(crate) fn custom_roles(v: &Visual, images: Option<&ReportImages>, tag: &str) -> Option<Value> {
     let ty = v.visual_type.as_deref()?;
-    let c = images?.custom.iter().find(|c| c.name.eq_ignore_ascii_case(ty))?;
+    let c = images?.custom.iter().find(|c| c.name.same_name(ty))?;
     Some(c.roles.as_ref()?.json(tag))
 }
 
@@ -348,6 +355,19 @@ pub(crate) fn visual_fields(
             c
         });
     let own = themed.as_ref().unwrap_or(v);
+    // Power BI gives an earlier package no setting it does not declare: neither do we
+    let older = v.visual_type.as_deref().filter(|_| own_visual).and_then(|ty| {
+        let b = images?.bicraft.iter().find(|b| b.guid.eq_ignore_ascii_case(ty))?;
+        Some((b.older.as_ref()?, crate::builtin_visuals::find(b.guid)?))
+    });
+    if let Some((held, b)) = older {
+        o.insert(
+            "earlier_version".into(),
+            crate::visual_versions::snapshot(held, b, own),
+        );
+    }
+    let read = older.and_then(|(held, b)| held.as_read(b, own));
+    let own = read.as_ref().unwrap_or(own);
     // the BIcraft Spec visual: its spec, drawn by the renderer (docs/formats/spec-visual.md)
     crate::spec_visual::snapshot_fields(o, own);
     // BIcraft's chart pack: its layout's kind and options (docs/formats/chart-pack.md)
@@ -371,6 +391,12 @@ pub(crate) fn visual_fields(
                 .any(|b| !draws(b) && b.guid.eq_ignore_ascii_case(ty))
         })
     };
+    if v.visual_type
+        .as_deref()
+        .is_some_and(|t| own_visual && without(t, |b| b.parted))
+    {
+        o.insert("whole_areas".into(), json!(true));
+    }
     if let Some((ty, mut id)) = v
         .visual_type
         .as_deref()
@@ -381,6 +407,9 @@ pub(crate) fn visual_fields(
             && let Some(sections) = id.as_object_mut()
         {
             sections.shift_remove("icons");
+        }
+        if without(ty, |b| b.motifs) {
+            crate::motifs::take_out(&mut id);
         }
         let named = crate::patterns::names_of(&id);
         let held: Map<String, Value> = images
@@ -398,7 +427,7 @@ pub(crate) fn visual_fields(
     }
     // a custom visual: drawn as a labelled placeholder with its own icon and name
     if let (Some(ty), Some(i)) = (v.visual_type.as_deref(), images)
-        && let Some(c) = i.custom.iter().find(|c| c.name.eq_ignore_ascii_case(ty))
+        && let Some(c) = i.custom.iter().find(|c| c.name.same_name(ty))
     {
         o.insert("custom_visual".into(), c.json());
     }
@@ -614,10 +643,7 @@ impl<'a> Collector<'a> {
         }
         let (mime, size) = sniff(bytes)?;
         let digest = sha256(bytes);
-        let mut id = String::with_capacity(ID_HEX);
-        for b in digest.iter().take(ID_HEX / 2) {
-            id.push_str(&format!("{b:02x}"));
-        }
+        let id = bicraft_env::encode::hex(digest.get(..ID_HEX / 2)?);
         if let Some(found) = self.by_id.get(&id) {
             return Some(Arc::clone(found));
         }
@@ -772,6 +798,9 @@ fn collect(r: &Report, theme: Option<&Theme>) -> ReportImages {
             earlier: embedded && crate::builtin_visuals::draws_earlier(r, b),
             identity: !embedded || crate::builtin_visuals::draws_identity(r, b),
             icons: !embedded || crate::builtin_visuals::draws_icons(r, b),
+            motifs: !embedded || crate::builtin_visuals::draws_motifs(r, b),
+            parted: !embedded || crate::builtin_visuals::parts_areas(r, b),
+            older: embedded.then(|| crate::builtin_visuals::earlier(r, b)).flatten(),
             icon,
         });
     }
@@ -863,7 +892,15 @@ pub(crate) fn sniff(b: &[u8]) -> Option<(&'static str, Option<(u32, u32)>)> {
         return Some(("image/gif", le16(6).zip(le16(8)).and_then(|(w, h)| sane(w, h))));
     }
     if b.starts_with(b"\xFF\xD8\xFF") {
-        return Some(("image/jpeg", jpeg_size(b).and_then(|(w, h)| sane(w, h))));
+        let held = bicraft_render::photo::orientation(b);
+        let size = jpeg_size(b).map(|(w, h)| {
+            if bicraft_render::photo::on_its_side(held) {
+                (h, w)
+            } else {
+                (w, h)
+            }
+        });
+        return Some(("image/jpeg", size.and_then(|(w, h)| sane(w, h))));
     }
     if b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP") {
         let size = match b.get(12..16) {
@@ -888,6 +925,9 @@ pub(crate) fn sniff(b: &[u8]) -> Option<(&'static str, Option<(u32, u32)>)> {
             _ => None,
         };
         return Some(("image/webp", size.and_then(|(w, h)| sane(w, h))));
+    }
+    if let Some((w, h)) = bicraft_render::bmp::size(b) {
+        return Some(("image/bmp", sane(w, h)));
     }
     is_svg(b).then_some(("image/svg+xml", None))
 }
@@ -962,7 +1002,7 @@ fn is_svg(b: &[u8]) -> bool {
 }
 
 /// The bytes of a `data:` URL (`;base64` or percent-encoded).
-fn decode_data_url(url: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_data_url(url: &str) -> Option<Vec<u8>> {
     if url.len() > MAX_DATA_URL_CHARS {
         return None;
     }
@@ -972,57 +1012,10 @@ fn decode_data_url(url: &str) -> Option<Vec<u8>> {
         .next()
         .is_some_and(|p| p.trim().eq_ignore_ascii_case("base64"))
     {
-        base64(data)
+        bicraft_env::encode::unbase64(data)
     } else {
-        Some(percent_decode(data))
+        Some(bicraft_env::encode::unpercent(data))
     }
-}
-
-pub(crate) fn base64(text: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(text.len() / 4 * 3);
-    let mut acc = 0u32;
-    let mut bits = 0u32;
-    for c in text.bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            b'=' => break,
-            b' ' | b'\t' | b'\r' | b'\n' => continue,
-            _ => return None,
-        };
-        acc = (acc << 6 | u32::from(v)) & 0xFF_FFFF;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((acc >> bits) & 0xFF) as u8);
-        }
-    }
-    Some(out)
-}
-
-fn percent_decode(text: &str) -> Vec<u8> {
-    let b = text.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0usize;
-    while let Some(&c) = b.get(i) {
-        let hex = |x: u8| (x as char).to_digit(16);
-        if c == b'%'
-            && let (Some(h), Some(l)) = (
-                b.get(i + 1).and_then(|x| hex(*x)),
-                b.get(i + 2).and_then(|x| hex(*x)),
-            )
-        {
-            out.push((h << 4 | l) as u8);
-            i += 3;
-            continue;
-        }
-        out.push(c);
-        i += 1;
-    }
-    out
 }
 
 /// SHA-256 (FIPS 180-4).
@@ -1191,7 +1184,7 @@ mod tests {
         assert_eq!(decode_data_url("data:image/svg+xml,%3Csvg%3E").unwrap(), b"<svg>");
         assert_eq!(decode_data_url("data:;base64,@@"), None);
         assert_eq!(decode_data_url("data:nocomma"), None);
-        assert_eq!(percent_decode("%zz%4"), b"%zz%4");
+        assert_eq!(bicraft_env::encode::unpercent("%zz%4"), b"%zz%4");
     }
 }
 

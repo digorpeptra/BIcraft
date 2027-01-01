@@ -13,8 +13,8 @@ use bicraft_xpress9::datamodel::{
 };
 use bicraft_xpress9::{
     CompressionMode, Encoder, EncoderParams, Error, FramingPlan, Layout, NewBackup, PartReader, PartSource,
-    RangedDataModel, compress_datamodel, decompress_datamodel, decompress_datamodel_reference,
-    inspect_datamodel, recompress_datamodel,
+    RangedDataModel, StoredBytes, compress_datamodel, decompress_datamodel, decompress_datamodel_reference,
+    inspect_datamodel, recompress_datamodel, recompress_datamodel_to,
 };
 use common::{generate, manifest, read_vector, synthetic_banner};
 
@@ -183,7 +183,7 @@ fn bad_plans_are_errors() {
     assert!(compress_with_plan(&input, &plan).is_err());
 }
 
-/// F3 (docs/dev/fuzzing.md): the sizes the chunk envelopes declare are checked against the limit
+/// F3 (docs/dev/checks.md, "What the readers cap"): the sizes the chunk envelopes declare are checked against the limit
 /// before anything is decoded, so a small part claiming a huge backup fails at once.
 #[test]
 fn declared_sizes_are_checked_before_decoding() {
@@ -842,7 +842,7 @@ fn a_stored_part_that_changed_is_an_error() {
 #[test]
 fn drawn_parts_read_back_around_every_limit() {
     let mut round = 0u64;
-    let mut check = |len: usize, noise: u64, chunk_size: usize, says: bool| {
+    let mut check = |len: usize, noise: u64, chunk_size: usize| {
         round += 1;
         let what = format!("{len} bytes, noise {noise}, chunks of {chunk_size}");
         let input = blocks::drawn(len, noise, 1_000 + round);
@@ -862,24 +862,165 @@ fn drawn_parts_read_back_around_every_limit() {
             "ranges: {what}"
         );
         assert!(ranged.read(0..len).unwrap() == input, "the whole range: {what}");
-        assert_eq!(ranged.said_right(), says, "checksums: {what}");
+        assert!(ranged.said_right(), "checksums: {what}");
     };
     // literals of eight bits each: from 64 KiB on, by how much the bytes compress
     for len in [0, 1, 255, 65_535, 65_536, 65_537, 65_791, 65_792, 65_793] {
         for noise in [0, 150, 185, 200, 215, 256] {
-            check(len, noise, DEFAULT_CHUNK_SIZE, true);
+            check(len, noise, DEFAULT_CHUNK_SIZE);
         }
     }
-    // a chunk compressed on its own, or after the one before it; the chunks around their size
-    let alone = 1 << 20;
-    for (chunk, says) in [
-        (alone - 1, false),
-        (alone, true),
-        (alone + 1, true),
-        (MAX_CHUNK_SIZE, true),
-    ] {
+    // the chunks around their size, whatever it is: that of the file replaced may be small (G950)
+    let large = 1 << 20;
+    for chunk in [64 << 10, 200_000, large - 1, large, large + 1, MAX_CHUNK_SIZE] {
         for len in [chunk - 1, chunk, chunk + 1, chunk + 65_536] {
-            check(len, 120 + 130 * (len as u64 % 2), chunk, says);
+            check(len, 120 + 130 * (len as u64 % 2), chunk);
+        }
+    }
+}
+
+/// The files of a backup that stay and move as tables are given new rows: what moved is copied too, every reader gives the
+/// new bytes back, and the version after that one copies them again where they now are.
+#[test]
+fn files_that_moved_are_copied_where_they_go() {
+    const CHUNK: usize = 64 << 10;
+    let mut seed = 77u64;
+    let mut next = |n: usize| {
+        seed = seed
+            .wrapping_mul(0x5851_f42d_4c95_7f2d)
+            .wrapping_add(0x1405_7b7e_f767_814f);
+        (seed >> 33) as usize % n
+    };
+    let kinds = ["random", "struct", "mixed"];
+    let file = |next: &mut dyn FnMut(usize) -> usize| {
+        let size = 1 + next(9 * CHUNK);
+        generate(kinds[next(3)], size, next(1 << 20) as u64)
+    };
+    let mut files: Vec<(usize, Vec<u8>)> = (0..12).map(|i| (i, file(&mut next))).collect();
+    let whole = |files: &[(usize, Vec<u8>)]| files.iter().flat_map(|(_, b)| b.clone()).collect::<Vec<u8>>();
+    let places = |files: &[(usize, Vec<u8>)]| {
+        let mut at = 0;
+        let place = |(id, b): &(usize, Vec<u8>)| {
+            at += b.len();
+            (*id, at - b.len()..at)
+        };
+        files.iter().map(place).collect::<Vec<_>>()
+    };
+    let plan = FramingPlan {
+        chunk_size: CHUNK,
+        ..FramingPlan::new(None)
+    };
+    let mut part = compress_with_plan(&whole(&files), &plan).unwrap();
+    let mut moved_and_copied = 0;
+    for round in 0..14 {
+        let before = places(&files);
+        // (one round in three changes a file where it is, as a metadata save does: nothing moves)
+        if round % 3 == 2 {
+            let at = files.len() - 1;
+            let size = files[at].1.len();
+            files[at] = (1_000 + round, generate("random", size, round as u64));
+        } else {
+            files.remove(next(files.len() / 2));
+            files.push((1_000 + round, file(&mut next)));
+        }
+        let (mut same, mut moved) = (Vec::new(), Vec::new());
+        for (id, now) in places(&files) {
+            match before.iter().find(|(b, _)| *b == id) {
+                Some((_, was)) if *was == now => same.push(now),
+                Some((_, was)) => moved.push((now.start, was.clone())),
+                None => {}
+            }
+        }
+        // (the ranges that follow one another are one, as a caller gives them)
+        same = same
+            .into_iter()
+            .fold(Vec::new(), |mut all: Vec<std::ops::Range<usize>>, r| {
+                match all.last_mut() {
+                    Some(last) if last.end == r.start => last.end = r.end,
+                    _ => all.push(r),
+                }
+                all
+            });
+        moved = moved.into_iter().fold(
+            Vec::new(),
+            |mut all: Vec<(usize, std::ops::Range<usize>)>, (at, r)| {
+                match all.last_mut() {
+                    Some((from, last)) if last.end == r.start && *from + last.len() == at => last.end = r.end,
+                    _ => all.push((at, r)),
+                }
+                all
+            },
+        );
+        let new = whole(&files);
+        let info = inspect_datamodel(&part).unwrap();
+        let give = |moved: &[(usize, std::ops::Range<usize>)]| {
+            let mut out = Vec::new();
+            let stored = StoredBytes { same: &same, moved };
+            let ends = Ends::default();
+            let copied = recompress_datamodel_to(
+                &part,
+                &info,
+                NewBackup::Whole(&new),
+                &stored,
+                None,
+                &ends,
+                &mut out,
+            );
+            (out, copied.unwrap())
+        };
+        let (out, (copied, chunks)) = give(&moved);
+        check_round_trip(&out, &new);
+        assert!(
+            decompress_datamodel_reference(&out, new.len()).unwrap() == new,
+            "round {round}"
+        );
+        let ranged = RangedDataModel::new(out.as_slice()).unwrap();
+        assert!(ranged.read(new.len() / 3..new.len()).unwrap() == new[new.len() / 3..]);
+        assert_one_session(&out);
+        let info = inspect_datamodel(&out).unwrap();
+        assert!(info.chunks.iter().all(|c| c.uncompressed_size as usize <= CHUNK));
+        assert_eq!(FramingPlan::new(Some(&info)).chunk_size, CHUNK);
+        // at most the chunks at the two ends of what moved, and those of the file that came
+        let came = files.last().unwrap().1.len().div_ceil(CHUNK);
+        if round % 3 == 2 {
+            assert!(
+                chunks - copied <= came + 1,
+                "round {round}: {copied} copied of {chunks}"
+            );
+        }
+        moved_and_copied += copied - give(&[]).1.0;
+        drop(ranged);
+        part = out;
+    }
+    assert!(
+        moved_and_copied > 100,
+        "{moved_and_copied} chunks copied that had moved"
+    );
+}
+
+/// G438: a last chunk of one byte, or of a few, reads back whatever comes before it.
+#[test]
+fn a_last_chunk_of_one_byte_is_one_byte() {
+    for mode in [
+        CompressionMode::Exact,
+        CompressionMode::Balanced,
+        CompressionMode::Fast,
+    ] {
+        let plan = FramingPlan {
+            chunk_size: 64 << 10,
+            ..FramingPlan::new(None).with_mode(mode)
+        };
+        for kind in ["zeros", "struct", "random"] {
+            let input = match kind {
+                "zeros" => vec![0; (128 << 10) + 9],
+                kind => generate(kind, (128 << 10) + 9, 5),
+            };
+            for more in 0..9 {
+                let input = &input[..(128 << 10) + more];
+                let part = compress_with_plan(input, &plan).unwrap();
+                check_round_trip(&part, input);
+                assert!(decompress_datamodel_reference(&part, input.len()).unwrap() == input);
+            }
         }
     }
 }

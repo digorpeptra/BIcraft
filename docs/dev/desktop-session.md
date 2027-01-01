@@ -2,11 +2,49 @@
 
 Everything that waits for Power BI Desktop, in one sitting on Windows: **three openings**,
 ten grids to paste, some twenty things to look at. About an hour (estimated). It was done on
-2026-12-28 ([what it said](#done-on-2026-12-28)) and again on 2026-12-29 ([what it said](#done-on-2026-12-29)) for 0.16.0.
+2026-12-28 ([what it said](#done-on-2026-12-28)) and again on 2026-12-29 ([what it said](#done-on-2026-12-29)) for 0.16.0,
+and in part on 2027-01-01 ([what it said](#done-on-2027-01-01)) before 0.16.3.
 
 The files are synthetic. A command writes them, with the `bicraft-cli` that is to be released.
 They are not committed, and neither is anything Desktop saves or says
 ([interoperability.md](interoperability.md#black-box-testing)).
+
+## Done on 2027-01-01
+
+Power BI Desktop 2.161.851.0, in French, on Windows; files made by d67e91121, then with the corrections below. Questions were
+asked through the public client on Desktop's local port, not pasted in its DAX query view.
+
+**BIcraft's own visuals: every page opens and every visual draws**: coffee, city-air, marathon, museum, annual-letter
+and Inspiration in French and English, the examples of motifs, patterns, icons, stories and shapes, and a map, a ring with
+small multiples and with a second circle, a line with an event and 50,000 points. A report with the packages of 0.16.0 draws after
+`report.update_visuals`. Motifs, patterns and icons saved by Desktop and read again by BIcraft are the same report.
+Two identities for a whole report (Comic, Night) draw as here; saved by Desktop, the report goes back to Plain. With `report.turn_for_desktop`, the pages of
+Inspiration and all our visuals read from right to left.
+A click filters the page, a slicer filters the visuals, the format pane lists every card, colours by name stay with their name under a slicer.
+
+| Entry | Seen |
+|---|---|
+| [G1490](../gaps-open.md#g1490-the-reports-base-theme-changes-bicrafts-own-visuals-in-power-bi-desktop-over-the-identity-2027-01-01) | the base theme changed our visuals over the identity (legend, gridlines, label colours): corrected, and seen right; without an identity it still does |
+| [G1491](../history/gaps-done.md#g1491-bicrafts-visuals-do-not-say-in-power-bi-desktop-that-rows-are-missing-past-30000-2027-01-01-closed-2027-01-01) | past 30,000 rows the visuals did not say that rows are missing: corrected, and seen right |
+| [G1492](../history/gaps-done.md#g1492-a-second-click-on-a-part-that-holds-others-does-not-clear-the-selection-2027-01-01-closed-2027-01-01) | a second click on an inner part of a ring did not clear: corrected, and seen right |
+| [G1493](../gaps-open.md#g1493-small-differences-of-the-showcase-reports-in-power-bi-desktop-2027-01-01) | text boxes too low, and other small things of the showcase reports |
+| [G114](../gaps-open.md#g114-bicrafts-look-left-2026-11-24), [G1500](../gaps-open.md#g1500-a-page-given-a-colour-is-lighter-in-power-bi-desktop-2027-01-01) | a dark theme leaves the page light there; a page given a colour alone is lighter |
+| Corrected | a colour given to one value of a visual with several category columns; the order of equal nodes of a Sankey; the accent bar and the bold of a card; the needle over the "%" of a gauge |
+
+**Figures**
+
+| Entry | As ours | To correct |
+|---|---|---|
+| [G1487](../history/gaps-done.md#g1487-a-filter-on-pairs-of-columns-of-two-tables-is-undone-by-allselected-of-one-of-them-where-the-query-has-groups-2027-01-01-closed-2027-01-01) | `ALLSELECTED()`, running totals over `ALL` and `TOTALYTD` | **`ALLSELECTED(table)` under pairs of two tables; days of pairs not kept** |
+| [G584](../gaps-open.md#g584-every-dax-function-at-its-edges-what-only-desktop-can-settle-2026-12-24), [G442](../gaps-open.md#g442-dax-functions-still-refused-2026-12-23) | most of both lists | twelve edges and twelve functions, each with its value |
+| [G1056](../gaps-open.md#g1056-the-type-of-coalesce-divide-and-lookupvalue-of-two-number-types-2026-12-28), [G1166](../gaps-open.md#g1166-the-comparison-with-other-engines-prepared-to-be-published-2026-12-29) | 5 and 7; three sums | one type for an expression; the sum of halves of amounts |
+| [G545](../gaps-open.md#g545-two-readings-of-the-all-functions-not-observed-2026-12-24), [G571](../gaps-open.md#g571-time-functions-what-only-desktop-can-settle-2026-12-24), [G1053](../gaps-open.md#g1053-roles-and-rows-without-a-match-the-questions-for-desktop-2026-12-28) | the filter over two tables; starts with a time | a list by `ALLSELECTED` of two columns; three year ends; a blank family under a role |
+| [G286](../gaps-open.md#g286-whole-numbers-past-253-are-doubles-in-queries-2026-12-23) | five of six | (a sum past 64 bits goes round there: kept as ours) |
+| [G592](../gaps-open.md#g592-calculation-groups-everywhere-what-is-left-2026-12-24), [G1062](../gaps-open.md#g1062-what-allselected-goes-back-to-when-it-is-another-calculation-item-2026-12-29) | all that was asked | |
+| [G404](../history/gaps-done.md#g404-a-querys-own-tables-what-is-left-2026-12-23-closed-2027-01-01), [G526](../history/gaps-done.md#g526-everyday-measures-against-another-engine-2026-12-24-closed-2027-01-01), [G956](../history/gaps-done.md#g956-the-stored-verdicts-and-the-public-pages-asked-of-the-plan-by-blocks-what-is-left-2026-12-28-closed-2027-01-01) | all: closed | |
+
+**Not done**: high contrast and the animation setting (Windows settings were left alone), three forms of
+[G592](../gaps-open.md#g592-calculation-groups-everywhere-what-is-left-2026-12-24), the other lines of the sittings.
 
 ## Done on 2026-12-29
 
@@ -21,7 +59,7 @@ written (G584).
 **BIcraft's own visuals: yes.** The seventeen draw at 246 x 170 px under Desktop's subtitle: the calendar has its year, the
 dumbbell its three items of three. The wheel scrolls the bullet, the dumbbell, the box plot and the gauge (small multiples),
 and the line under each follows. Four small points, none of which holds the release, are in
-[G1016](../gaps-open.md#g1016-bicrafts-own-visuals-in-small-places-2026-12-28). High contrast was not seen: Desktop takes it
+[G1016](../history/gaps-done.md#g1016-bicrafts-own-visuals-in-small-places-2026-12-28-closed-2027-01-01). High contrast was not seen: Desktop takes it
 from Windows, whose settings were left alone.
 
 **Figures that may be wrong**, asked of synthetic models; BIcraft at a46560462. The figures, the questions and the rules are in each entry.
@@ -71,7 +109,7 @@ there are read by BIcraft with the same values. Nothing was published to the ser
 | The large file | its seven values | |
 | Good to have | `AVERAGE` of G560, G611, three of G584, two of G571, G526, G841 (two) | `AVERAGEX` of G560, G656, G545, two of G584, G571 (days with holes), G772, G442, G516 (three) |
 
-**Followed since** (2026-12-28, branch `claude/desktop-filters`): of the right-hand column, G771, G893, G924, G892, G888, G967, G901, G872, G742 and G571, and the four of the last table below; of
+**Followed**: of the right-hand column, G771, G893, G924, G892, G888, G967, G901, G872, G742 and G571, and the four of the last table below; of
 what was looked at, V4, V5 and V7. Their answers are asked of every way of the engine by `crates/engine/tests/documented/desktop.json`, and the "BIcraft" columns here say what it gave before
 ([the rules](../formats/dax-functions.md#filters-windows-and-roles-as-desktop-answers-2026-12-28); [the next questions](../history/gaps-done.md#g986-filters-windows-and-roles-the-next-questions-for-desktop-2026-12-28-closed-2026-12-31)).
 
@@ -81,7 +119,7 @@ the filter, G355) and V8 (a total gone round, G820). `publish-2` was not done, a
 ([G985](../history/gaps-done.md#g985-a-page-read-without-a-second-click-is-kept-without-its-values-2026-12-28-closed-2026-12-28), corrected since).
 On **Own visuals** the seventeen draw. In visuals that low, the calendar has no room for its year and the
 dumbbell shows one item of three: Desktop writes a subtitle by itself, which takes height. Corrected since, not seen
-there again ([G1016](../gaps-open.md#g1016-bicrafts-own-visuals-in-small-places-2026-12-28)).
+there again ([G1016](../history/gaps-done.md#g1016-bicrafts-own-visuals-in-small-places-2026-12-28-closed-2027-01-01)).
 
 **The page Under a role** cannot be exported as written: one of its measures is refused under the role, so
 the whole table is. Its questions were asked one by one on a connection with the role.
@@ -181,7 +219,7 @@ version.
 ## What each result means for the release
 
 - **`open-1`, `open-2` or `open-3` is "no"**: no release. The new blocks are refused
-  ([G950](../gaps-open.md#g950-blocks-that-say-their-checksum-and-blocks-read-at-once-to-be-opened-in-desktop-2026-12-28)).
+  ([G950](../history/gaps-done.md#g950-blocks-that-say-their-checksum-and-blocks-read-at-once-to-be-opened-in-desktop-2026-12-28-closed-2027-01-01)).
   Turn off `says_sums` in `datamodel.rs`, make the files again, open; then `EVEN_FROM` in
   `enc_lz77.rs`. One of the two is the cause, or neither. The questions can still be asked: after
   a Refresh the project has its rows.

@@ -1,0 +1,126 @@
+diff --git a/crates/mcp/src/http.rs b/crates/mcp/src/http.rs
+index 6612d4bc3..406896d2a 100644
+--- a/crates/mcp/src/http.rs
++++ b/crates/mcp/src/http.rs
+@@ -2390,7 +2390,7 @@ fn call(
+     }
+     let cancel = Arc::new(AtomicBool::new(false));
+     // the drain raises every running call's flag when the grace period ends
+-    let _registered = ops::Running::register(state, Arc::clone(&cancel));
++    let registered = ops::Running::register(state, Arc::clone(&cancel));
+     let keepalive = sse.then_some(state.config.keepalive);
+     let token = stdio::progress_token(params).filter(|_| sse);
+     let doing = stdio::Doing::default();
+@@ -2413,8 +2413,6 @@ fn call(
+     let mut ran: Option<Duration> = None;
+     let mut changed = false;
+     let mut refused = false;
+-    // its caller stopped it while it ran beside the session: they are still told so
+-    let mut stopped = false;
+     let mut revision = 0u64;
+     // the file the call wrote, where it is one
+     let mut written: Option<String> = None;
+@@ -2480,6 +2478,10 @@ fn call(
+         workspace.warned.store(false, Ordering::SeqCst);
+         if !cancel.load(Ordering::SeqCst) {
+             begins();
++            // (a stop that comes while it passes from the session to another one finds it too)
++            if shared && tools::runs_query(name, &args) {
++                registered.asks(id, who);
++            }
+             let before = session.session().revision;
+             let t = Instant::now();
+             let (r, was_refused) = match session {
+@@ -2602,15 +2604,12 @@ fn call(
+                     Some(aside) => {
+                         // (the command that waits takes the session)
+                         drop(guard.take());
+-                        let asked = ops::Running::query(state, Arc::clone(&cancel), id, who);
+-                        let answer = aside.answer(state, dir, ask).or_else(|| {
++                        aside.answer(state, dir, ask).or_else(|| {
+                             // the file changed meanwhile: asked of the session as it is then, which it keeps
+                             state.reopen_first(id, &workspace).ok()?;
+                             let s = workspace.session.read_until(waiting, &left, None)?;
+                             Some(ask(&s))
+-                        });
+-                        stopped = asked.stopped();
+-                        answer
++                        })
+                     }
+                     // another question is beside the session: this one keeps it
+                     None => Some(ask(session.session())),
+@@ -2626,7 +2625,8 @@ fn call(
+         workspace.last_used.store(state.now_ms(), Ordering::SeqCst);
+         watcher.finish();
+     });
+-    let cancelled = cancel.load(Ordering::SeqCst) && !stopped;
++    // (its caller stopped it: they are still told so)
++    let cancelled = cancel.load(Ordering::SeqCst) && !registered.stopped();
+     if let Some(took) = ran {
+         let outcome = match &result {
+             _ if cancelled => metrics::Outcome::Cancelled,
+diff --git a/crates/mcp/src/http/ops.rs b/crates/mcp/src/http/ops.rs
+index b00af4280..c97c471eb 100644
+--- a/crates/mcp/src/http/ops.rs
++++ b/crates/mcp/src/http/ops.rs
+@@ -99,6 +99,14 @@ impl<'a> Running<'a> {
+         Self { state, key, stopped }
+     }
+ 
++    /// The call is a query of `who` on workspace `id` from now on, which [`stop_queries`] finds.
++    pub(super) fn asks(&self, id: &str, who: &str) {
++        let mut running = self.state.running.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some(call) = running.get_mut(&self.key) {
++            call.query = Some((id.to_string(), who.to_string()));
++        }
++    }
++
+     /// Its caller stopped it ([`stop_queries`]): it is still told so.
+     pub(super) fn stopped(&self) -> bool {
+         self.stopped.load(Ordering::SeqCst)
+diff --git a/crates/mcp/tests/http_viewer/held.rs b/crates/mcp/tests/http_viewer/held.rs
+index cd25b875a..ddc77b7b4 100644
+--- a/crates/mcp/tests/http_viewer/held.rs
++++ b/crates/mcp/tests/http_viewer/held.rs
+@@ -98,6 +98,41 @@ fn a_long_question_holds_neither_a_command_nor_the_others() {
+     assert!(said.contains("isError\":true"), "{said}");
+ }
+ 
++/// A question stopped while a command waits for it is stopped, whichever session it runs on by then.
++#[test]
++fn a_question_stopped_as_it_gives_way_does_not_go_on() {
++    let dir = workspace("stopped");
++    let t = tokens();
++    let server = start(&dir, config(&t));
++    let a = server.addr();
++    shop(a, &t.editor);
++    let shows = |what: &str| server.metrics_text().contains(&format!("\n{what}"));
++    let mut long = ask(
++        a,
++        &t.editor,
++        "evaluate_dax_query",
++        json!({"query": LONG, "timeout_ms": 600_000}),
++    );
++    until("the long question never ran", || {
++        shows("bicraft_concurrent_reads 1")
++    });
++    let edit = json!({"command": "measure.add",
++                      "params": {"table": "Sales", "name": "Other", "expression": "1"}});
++    let mut edit = ask(a, &t.editor, "run_command", edit);
++    until("the command never waited", || {
++        !shows("bicraft_tool_calls_queued 0")
++    });
++    let stop = json!({"command": "dax.cancel", "params": {}});
++    ok(a, &t.editor, "run_command", stop);
++    until("the question went on", || shows("bicraft_concurrent_reads 0"));
++    let mut said = String::new();
++    let _ = long.read_to_string(&mut said);
++    assert!(said.contains("isError\":true"), "{said}");
++    said.clear();
++    let _ = edit.read_to_string(&mut said);
++    assert!(said.contains("isError\":false"), "{said}");
++}
++
+ /// What an editor's question answers beside the session is what the session said when it was asked: its unsaved edits, none made
+ /// since.
+ #[test]

@@ -2,7 +2,8 @@
 //! a line from left to right whatever they are, so once a pass is over the texts painted in it are
 //! laid out again, each line in its visual order ([`bicraft_render::bidi`]). Labels, buttons,
 //! lists, menus and tooltips need nothing for it. A text box ([`crate::text_box`]) asks for its
-//! layout itself ([`editable`]), with every character where it is drawn, and is left alone here.
+//! layout itself ([`editable`]), with every character where it is drawn, and is left alone here. A
+//! formula is ordered as in its editor, wherever it is shown ([`Code::shown`]).
 //!
 //! Role: sort text (egui)
 
@@ -109,7 +110,7 @@ fn reorder(fonts: &mut FontsView<'_>, shape: &mut Shape, boxes: &[Rect], ordered
         Shape::Text(t) if !t.galley.rows.is_empty() && bidi::reorders(t.galley.text()) => {
             let at = t.visual_bounding_rect();
             if !ordered.has(&t.galley) && !selected(&t.galley) && !boxes.iter().any(|b| b.intersects(at)) {
-                let (job, _) = visual(fonts, &t.galley, None);
+                let (job, _) = visual(fonts, &t.galley, Code::shown(&t.galley.job));
                 t.galley = fonts.layout_job(job);
             }
         }
@@ -574,10 +575,12 @@ mod tests {
                     ui.ctx().add_font(FontInsert {
                         name: "letters".into(),
                         data: FontData::from_owned(stand_in_each("Letters", &LETTERS).unwrap()),
-                        families: vec![InsertFontFamily {
-                            family: FontFamily::Proportional,
-                            priority: FontPriority::Lowest,
-                        }],
+                        families: [FontFamily::Proportional, FontFamily::Monospace]
+                            .map(|family| InsertFontFamily {
+                                family,
+                                priority: FontPriority::Lowest,
+                            })
+                            .to_vec(),
                     });
                     ui.ctx().request_repaint();
                 } else {
@@ -635,6 +638,28 @@ mod tests {
         });
         let drawn: Vec<String> = texts(&h).iter().flat_map(|g| lines(g)).collect();
         let want: Vec<&str> = cases.iter().flat_map(|c| [c.1; 3]).collect();
+        assert_eq!(drawn, want);
+    }
+
+    /// A formula in a label is ordered as in its editor: its names and its strings alone turn, and what
+    /// stands around them stays from left to right.
+    #[test]
+    fn a_formula_in_a_label_is_drawn_as_in_its_editor() {
+        let cases = [
+            ("SUM('אב'[גד]) + 1", "SUM('ba'[dc]) + 1"),
+            ("[אב] - [גד]", "[ba] - [dc]"),
+            ("let אב = 1 in אב", "let ba = 1 in ba"),
+        ];
+        let h = window(|ui| {
+            for (text, _) in cases {
+                ui.label(RichText::new(text).monospace());
+            }
+            ui.label("[אב] - [גד]");
+        });
+        let drawn: Vec<String> = texts(&h).iter().flat_map(|g| lines(g)).collect();
+        let mut want: Vec<&str> = cases.iter().map(|c| c.1).collect();
+        // the same characters in a sentence are read from right to left
+        want.push("[dc] - [ba]");
         assert_eq!(drawn, want);
     }
 

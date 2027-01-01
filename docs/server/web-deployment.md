@@ -91,6 +91,14 @@ What each open page costs, and which setting follows:
   role's filter instead.
 - One caller never takes every place, so a long question of an agent does not stop the readers. `--max-dax-timeout`
   (120 s) bounds it.
+- **An edit does not wait for a long question.** After a quarter of a second the question gives the report up and begins again beside
+  it: a reader's on the saved file, an editor's on a copy with the edits not saved yet, so it answers what they saw. While a report is
+  refreshed, its editors go on reading it as it was before. Either takes the memory of a second copy for as long as it lasts; without that
+  room, the edit waits.
+- **Two people who edit one report** lose nothing of each other's. A dialog that writes back a whole list (the filters of a role, a format by
+  rules, a TMDL script) keeps what the other changed since it was opened, or says that both changed the same thing and changes nothing.
+- **Reports over a database read live** (DirectQuery) are asked again after the time their author chose, for the whole report or for a page
+  left open (*View › Preview › Live refresh*). One page asks for everybody, so ten readers cost the database one reading.
 - `BICRAFT_AGG_CACHE`, a folder, keeps the sums a server has made from one start to the next: worth it for one that starts often.
 
 ## Memory, processors and disk
@@ -104,7 +112,7 @@ What each open page costs, and which setting follows:
   model unpacked. A save needs the room of the file it replaces: keep `--workspace-quota` below the size of the volume
   by your largest file.
 - `--idle-timeout 3600` closes a workspace nobody used for an hour, and opens it again at the next request. One with unsaved
-  work stays open.
+  work stays open, be it only the text of a query tab.
 
 ## Nothing unsaved is lost, if you ask for it
 
@@ -112,6 +120,8 @@ By default a server keeps unsaved work in memory only, and **never saves by itse
 edit there: after a crash, a restart or a tab closed too early, whoever opens the file is offered the edits. Put `DIR` on a
 disk that lasts, outside `--root`; it holds people's formulas and names. `--viewer-logins-dir DIR` does the same for who is
 signed in and what readers left in their reports ([what is kept](auth.md#what-a-reader-finds-again)).
+
+With either folder, each workspace also opens its last report again after a restart: readers do not wait for an editor to open it.
 
 ## Is it well?
 
@@ -158,7 +168,8 @@ lives in its memory): most proxies call this a sticky session.
 ## Limits
 
 - A server given many reports at once holds 64 open workspaces at most.
-- Rate limits, sign-ins and open pages belong to one process: several servers do not share them.
+- Rate limits and open pages belong to one process: several servers do not share them, and share sign-ins only with the same
+  `--viewer-logins-dir`.
 - `DateTime.LocalNow` in a query is in UTC on a server, as in the Power BI service, unless `TZ` or
   `--local-offset` gives a time zone, `Europe/Paris` for instance.
-- What was measured, on which machine: [the figures](../dev/web-deployment.md#many-readers).
+- What was measured, on which machine: [the figures](../history/web-deployment.md#many-readers).

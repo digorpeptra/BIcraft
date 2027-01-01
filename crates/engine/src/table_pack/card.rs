@@ -23,7 +23,7 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftCard6B1E9D3A7C5F2084E1D6A9B3C7F",
     name: "bicraftCard",
     display_name: "BIcraft Card",
-    version: "2.4.1.0",
+    version: "2.6.1.0",
     description: "A value with its label, or a card per field, or one per category value with its fields side by side, read from left to right or from right to left (BIcraft, docs/formats/table-pack.md)",
     roles: &[
         Role {
@@ -62,6 +62,7 @@ pub(crate) const DEF: Def = Def {
             display: "Cards",
             props: &[
                 fill("background", "Background color", "cardFill"),
+                fill("valueColor", "Color of the value", "valueColor"),
                 switch("accentShow", "Accent bar", "accentShow"),
                 fill("accentColor", "Color of the accent bar", "accentColor"),
                 numeric("spacing", "Spacing", "cardGap"),

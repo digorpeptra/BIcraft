@@ -66,7 +66,7 @@ pub(crate) fn follows_model(r: &Report) -> bool {
     on(r)
 }
 
-fn set_on(r: &mut Report, value: bool) {
+pub(crate) fn set_on(r: &mut Report, value: bool) {
     if value != on(r) {
         drop_annotation(&mut r.extra, OPTION, true);
         if value {
@@ -104,31 +104,9 @@ pub(crate) fn drop_annotation(extra: &mut Properties, name: &str, whole: bool) {
 
 /// `text` with every character but letters, digits and `.-_` of ASCII as `%XX`.
 fn escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_') {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
-fn unescape(text: &str) -> Option<String> {
-    let mut out = Vec::with_capacity(text.len());
-    let mut bytes = text.bytes();
-    while let Some(b) = bytes.next() {
-        if b != b'%' {
-            out.push(b);
-            continue;
-        }
-        let digit = |b: Option<u8>| char::from(b?).to_digit(16);
-        let high = digit(bytes.next())?;
-        let low = digit(bytes.next())?;
-        out.push(u8::try_from(high.checked_mul(16)?.checked_add(low)?).ok()?);
-    }
-    String::from_utf8(out).ok()
+    bicraft_env::encode::percent(text, |b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')
+    })
 }
 
 /// The entries that hold `record` in ids; none when it is too long.
@@ -179,7 +157,7 @@ fn marked(list: &[Value]) -> Option<String> {
     if !whole {
         return None;
     }
-    unescape(&parts.iter().map(|(.., t)| *t).collect::<String>())
+    bicraft_env::encode::unpercent_strict(&parts.iter().map(|(.., t)| *t).collect::<String>())
 }
 
 /// Writes `record`, with what it makes in the file added to it: `a`, a new list of annotations; `m`,
@@ -299,7 +277,7 @@ impl At<'_> {
     }
 }
 
-fn expr(value: &str) -> Value {
+pub(crate) fn expr(value: &str) -> Value {
     json!({"expr": {"Literal": {"Value": value}}})
 }
 
@@ -908,14 +886,26 @@ fn restore_visual(v: &mut Visual, record: &Map<String, Value>) {
 }
 
 /// The other side of the page for a visual at `x`.
-fn across(page: f64, x: f64, width: f64) -> f64 {
+pub(crate) fn across(page: f64, x: f64, width: f64) -> f64 {
     // a file's numbers, without the tail a subtraction leaves
     let x = ((page - x - width) * 1e6).round() / 1e6;
     if x == 0.0 { 0.0 } else { x }
 }
 
+/// In a page's record: its places on a phone are turned too.
+const PHONE: &str = "phone";
+/// In a visual's record: what its phone layout and the bookmarks keep of it is turned too, the sort of
+/// the bookmarks with it (2) or not (1). Files written before 2027-01-01 have neither.
+const STATES: &str = "b";
+
+/// What a report keeps of its visuals outside of them ([`crate::turn_state`]).
+struct Kept<'a> {
+    files: &'a mut [bicraft_report::Resource],
+    bookmarks: &'a mut [bicraft_report::NamedDocument],
+}
+
 /// Turns the page's visuals that read from right to left, and their places when the page does.
-fn turn_page(page: &mut Page, theme: Option<&Theme>, model: Option<&SemanticModel>) {
+fn turn_page(page: &mut Page, kept: &mut Kept<'_>, theme: Option<&Theme>, model: Option<&SemanticModel>) {
     let culture = model.and_then(|m| m.culture.as_deref());
     let mirrored = crate::direction::page_rtl(page, culture) && page.width.is_finite() && page.width > 0.0;
     let turned: Vec<bool> = page
@@ -925,8 +915,13 @@ fn turn_page(page: &mut Page, theme: Option<&Theme>, model: Option<&SemanticMode
         .collect();
     let width = page.width;
     for (v, turned) in page.visuals.iter_mut().zip(turned) {
+        crate::turn_state::phone(kept.files, &page.name, v, turned, mirrored);
         let mut record = if turned {
-            turn_visual(v, theme, model)
+            let sorted = rules::sorted(v, model);
+            crate::turn_state::bookmarks(kept.bookmarks, &page.name, v, sorted);
+            let mut record = turn_visual(v, theme, model);
+            record.insert(STATES.into(), json!(if sorted { 2 } else { 1 }));
+            record
         } else {
             Map::new()
         };
@@ -950,7 +945,7 @@ fn turn_page(page: &mut Page, theme: Option<&Theme>, model: Option<&SemanticMode
             Some(&mut annotations),
             Some(&mut page.extra),
             PAGE_MARK,
-            Map::new(),
+            Map::from_iter([(PHONE.to_string(), json!(1))]),
         );
         if let Some(a) = annotations.shift_remove("annotations") {
             page.extra.insert("annotations".into(), a);
@@ -959,12 +954,14 @@ fn turn_page(page: &mut Page, theme: Option<&Theme>, model: Option<&SemanticMode
 }
 
 /// Turns a page read from a file back; whether anything in it was turned.
-fn restore_page(page: &mut Page) -> bool {
+fn restore_page(page: &mut Page, kept: &mut Kept<'_>) -> bool {
     let mut annotations = Properties::new();
     if let Some(a) = page.extra.get("annotations") {
         annotations.insert("annotations".into(), a.clone());
     }
-    let mirrored = take(&mut annotations, &mut page.extra, PAGE_MARK).is_some();
+    let page_record = take(&mut annotations, &mut page.extra, PAGE_MARK);
+    let mirrored = page_record.is_some();
+    let phone = page_record.is_some_and(|r| r.contains_key(PHONE));
     if mirrored {
         match annotations.shift_remove("annotations") {
             Some(a) => page.extra.insert("annotations".into(), a),
@@ -979,6 +976,14 @@ fn restore_page(page: &mut Page) -> bool {
         if let Some(record) = &record {
             restore_visual(v, record);
         }
+        let states = record
+            .as_ref()
+            .and_then(|r| r.get(STATES))
+            .and_then(Value::as_u64);
+        if let Some(how) = states {
+            crate::turn_state::bookmarks(kept.bookmarks, &page.name, v, how == 2);
+        }
+        crate::turn_state::phone(kept.files, &page.name, v, states.is_some(), phone);
         if mirrored {
             let x = across(width, v.position.x, v.position.width);
             let author = record
@@ -999,8 +1004,12 @@ pub(crate) fn for_file<'a>(r: &'a Report, model: Option<&SemanticModel>) -> Cow<
     }
     let theme = crate::theme::resolve(r);
     let mut out = r.clone();
+    let mut kept = Kept {
+        files: &mut out.resources,
+        bookmarks: &mut out.bookmarks,
+    };
     for page in &mut out.pages {
-        turn_page(page, theme.as_ref(), model);
+        turn_page(page, &mut kept, theme.as_ref(), model);
     }
     Cow::Owned(out)
 }
@@ -1009,8 +1018,12 @@ pub(crate) fn for_file<'a>(r: &'a Report, model: Option<&SemanticModel>) -> Cow<
 /// on, whatever Desktop did of the report's annotation.
 pub(crate) fn from_file(mut r: Report) -> Report {
     let mut any = false;
+    let mut kept = Kept {
+        files: &mut r.resources,
+        bookmarks: &mut r.bookmarks,
+    };
     for page in &mut r.pages {
-        any |= restore_page(page);
+        any |= restore_page(page, &mut kept);
     }
     if any {
         set_on(&mut r, true);

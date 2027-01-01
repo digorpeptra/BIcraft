@@ -597,7 +597,7 @@ fn map_packed_rows(
     f: &mut dyn FnMut(&str) -> Option<String>,
 ) -> Result<Option<String>, Error> {
     let bad = |why: &str| Error::InvalidTable(format!("an Enter data block {why}"));
-    let packed = super::lib::misc::base64_decode(b64).ok_or_else(|| bad("is not base64"))?;
+    let packed = bicraft_env::encode::unbase64(b64).ok_or_else(|| bad("is not base64"))?;
     let raw = miniz_oxide::inflate::decompress_to_vec_with_limit(&packed, limits.max_bytes)
         .map_err(|_| bad("does not inflate (or is too large)"))?;
     let mut rows: serde_json::Value =
@@ -622,7 +622,7 @@ fn map_packed_rows(
     }
     let json = serde_json::to_string(&rows).map_err(|_| bad("cannot be written again"))?;
     let packed = miniz_oxide::deflate::compress_to_vec(json.as_bytes(), 9);
-    Ok(Some(super::lib::misc::base64_encode(&packed)))
+    Ok(Some(bicraft_env::encode::base64(&packed)))
 }
 
 fn is_keyword(s: &str) -> bool {

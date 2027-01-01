@@ -332,6 +332,7 @@ impl Reports<'_> {
             true,
             roles,
             &limits,
+            None,
         );
         let pages = built.snap.pointer("/report/pages")?.as_array()?;
         let active = built.snap.pointer("/report/active_page").and_then(Value::as_str);

@@ -1,5 +1,5 @@
 //! A minimal Kubernetes API client: the calls the controller needs (list, get, create,
-//! server-side apply of an object or its status, delete; a conditional update for the lease) on six resource types, over `ureq` with
+//! server-side apply of an object or its status, delete; a conditional update for the lease and the sessions ended) on seven resource types, over `ureq` with
 //! rustls. In a cluster it verifies the API server against the service account's CA and sends the
 //! projected service-account token, re-read from its file (the kubelet rotates it). Outside a
 //! cluster it talks to a URL such as `kubectl proxy`'s.
@@ -36,6 +36,8 @@ pub enum Resource {
     Claim,
     /// The lease the controller's replicas elect a leader by ([`crate::leader`]).
     Lease,
+    /// The one that keeps the sessions ended at their provider ([`crate::signouts`]).
+    Secret,
 }
 
 impl Resource {
@@ -50,6 +52,7 @@ impl Resource {
             }
             Resource::Claim => format!("/api/v1/namespaces/{ns}/persistentvolumeclaims"),
             Resource::Lease => format!("/apis/coordination.k8s.io/v1/namespaces/{ns}/leases"),
+            Resource::Secret => format!("/api/v1/namespaces/{ns}/secrets"),
         }
     }
 }
@@ -250,7 +253,7 @@ impl HttpKube {
         let mut u = format!("{}{}", self.base, r.collection(&self.group, &self.namespace));
         if let Some(n) = name {
             u.push('/');
-            u.push_str(&encode(n));
+            u.push_str(&bicraft_env::encode::url_part(n));
         }
         u.push_str(sub);
         if !query.is_empty() {
@@ -346,19 +349,6 @@ fn strip(url: &str) -> &str {
     url.find("/api").and_then(|i| url.get(i..)).unwrap_or(url)
 }
 
-/// Percent-encodes a query value or a path segment (unreserved characters kept).
-pub fn encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 const APPLY: &str = "application/apply-patch+yaml";
 
 impl Kube for HttpKube {
@@ -369,11 +359,11 @@ impl Kube for HttpKube {
             let mut q = String::from("limit=500");
             if let Some(s) = selector {
                 q.push_str("&labelSelector=");
-                q.push_str(&encode(s));
+                q.push_str(&bicraft_env::encode::url_part(s));
             }
             if !cont.is_empty() {
                 q.push_str("&continue=");
-                q.push_str(&encode(&cont));
+                q.push_str(&bicraft_env::encode::url_part(&cont));
             }
             let (_, v) = self.call("GET", &self.url(r, None, "", &q), None)?;
             if let Some(items) = v.get("items").and_then(Value::as_array) {
@@ -675,7 +665,7 @@ mod tests {
             "/api/v1/namespaces/bi/persistentvolumeclaims"
         );
         assert_eq!(
-            encode("app.kubernetes.io/managed-by=x"),
+            bicraft_env::encode::url_part("app.kubernetes.io/managed-by=x"),
             "app.kubernetes.io%2Fmanaged-by%3Dx"
         );
         let k = HttpKube::with_url("http://127.0.0.1:8001/", "bicraft.dev", "bi").unwrap();

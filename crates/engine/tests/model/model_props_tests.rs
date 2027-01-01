@@ -765,7 +765,7 @@ fn pbix_save_round_trip() {
         json!({"table": "Month", "name": "Quarter", "sort_by_column": "No"}),
     );
     assert!(e.contains("more than one"), "{e}");
-    // removal of the dynamic format string and the annotations, then a culture change (refused)
+    // removal of the dynamic format string and the annotations, then another culture
     run(
         &mut back,
         "measure.set",
@@ -787,7 +787,12 @@ fn pbix_save_round_trip() {
     assert!(model(&again).annotations.iter().all(|a| a.name != "Owner"));
     let mut again = again;
     let out = run(&mut again, "model.set", json!({"culture": "fr-FR"}));
-    assert!(out["warnings"].to_string().contains("culture"), "{out}");
+    assert!(out["warnings"].to_string().contains("next save"), "{out}");
+    run(&mut again, "file.save", json!({"backup": false}));
+    assert_eq!(model(&reopen(&path)).culture.as_deref(), Some("fr-FR"));
+    // a language without an identifier has no order to store them in
+    let out = run(&mut again, "model.set", json!({"culture": "tlh-Latn"}));
+    assert!(out["warnings"].to_string().contains("refuses"), "{out}");
     let e = fails(&mut again, "file.save", json!({"backup": false}));
     assert!(e.contains("culture"), "{e}");
 }

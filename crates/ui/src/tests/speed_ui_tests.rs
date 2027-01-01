@@ -1,4 +1,4 @@
-//! UI speed (docs/dev/ui-perf.md): the window driven as the desktop runs it, the engine session on a
+//! UI speed (docs/dev/checks.md, "What is measured"): the window driven as the desktop runs it, the engine session on a
 //! worker thread and the pages rendered on the render thread, over a generated report (a fact
 //! table of many rows, pages of tables, matrices, charts, cards and slicers). Each scenario
 //! measures the window's frames (egui's layout and the tessellation of what it draws; no GPU) and
@@ -28,7 +28,7 @@
 //!
 //! Budgets are generous (the test profile, a machine shared with builds): they catch a frame
 //! that becomes seconds, not a few per cent. The numbers are printed (`--nocapture`); the
-//! measured ones are in docs/dev/ui-perf.md. The gate runs [`ROWS`]; the nightly path
+//! measured ones are in docs/history/ui-perf.md. The gate runs [`ROWS`]; the nightly path
 //! (`cargo xtask heavy`) runs [`HEAVY_ROWS`].
 
 use std::path::Path;
@@ -76,7 +76,7 @@ static INTERNAL_ERRORS: AtomicUsize = AtomicUsize::new(0);
 const WAIT: Duration = Duration::from_secs(180);
 
 /// Budgets: generous bounds (the test profile on a loaded machine), each several times what
-/// docs/dev/ui-perf.md measured.
+/// docs/history/ui-perf.md measured.
 pub(super) struct Budget {
     /// From the first frame to the first page drawn with its data.
     pub(super) open: Duration,
@@ -869,7 +869,7 @@ fn run(rows: usize, b: &Budget) -> Report {
     });
     idle(&mut h, 3);
     let t = Instant::now();
-    h.get_by_role_and_label(Role::Button, "Format visual").click();
+    h.get_by_role_and_label(Role::Tab, "Format visual").click();
     let (_, f) = until(&mut h, "the Format pane read", |a| {
         a.panes.format.tab == crate::format_pane::Tab::Format
             && a.panes.format.own.is_some()

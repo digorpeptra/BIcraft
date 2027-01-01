@@ -380,10 +380,14 @@ fn a_field_makes_a_new_visual_of_desktops_type() {
         numeric: true,
         summarize: None,
         category: None,
+        measures_only: false,
     };
     assert_eq!(
         crate::panes::new_visual_for(&f),
-        ("clusteredColumnChart", "Y", "Sum(Sales[Amount])".into())
+        (
+            "clusteredColumnChart",
+            json!({"role": "Y", "field": "Sum(Sales[Amount])"})
+        )
     );
     let city = crate::panes::Field {
         numeric: false,
@@ -391,6 +395,65 @@ fn a_field_makes_a_new_visual_of_desktops_type() {
         ..f
     };
     assert_eq!(crate::panes::new_visual_for(&city).0, "map");
+}
+
+#[test]
+fn a_column_dropped_in_a_well_of_values_is_refused_where_implicit_measures_are_discouraged() {
+    let mut h = open();
+    h.state_mut().run(
+        crate::actions::Call {
+            id: "model.set",
+            params: json!({"discourage_implicit_measures": true}),
+        },
+        crate::app::Then::Nothing,
+    );
+    steps(&mut h, 4);
+    let chart = visual_named(&h, "clusteredColumnChart");
+    select(&mut h, &chart);
+    expand_sales(&mut h);
+    let before = fields(&h, &chart);
+    let sent = h.state().sent.len();
+    let (from, to) = (center(&h, "Amount"), center(&h, "Y-axis"));
+    drag(&mut h, from, to);
+    assert_eq!(h.state().sent.len(), sent, "nothing is bound");
+    assert_eq!(fields(&h, &chart), before);
+    assert!(
+        h.state()
+            .status
+            .starts_with("This model discourages implicit measures"),
+        "{}",
+        h.state().status
+    );
+    // a measure still goes there, and the column still groups
+    let (from, to) = (center(&h, "Amount"), center(&h, "X-axis"));
+    drag(&mut h, from, to);
+    assert!(fields(&h, &chart).contains(&("Category".into(), "Sales[Amount]".into())));
+}
+
+#[test]
+fn a_hierarchy_dropped_on_an_empty_part_of_the_page_makes_a_table_of_its_levels() {
+    let mut h = open();
+    expand_sales(&mut h);
+    let before = page(&h)["visuals"].as_array().unwrap().len();
+    let placed = h.state().placed.unwrap();
+    let to = placed.rect.min + egui::vec2(700.0, 420.0) * placed.zoom;
+    let from = center(&h, "Geo");
+    drag(&mut h, from, to);
+    let (id, p) = last_sent(&h);
+    assert_eq!((id, p["visual_type"].clone()), ("visual.add", json!("tableEx")));
+    let visuals = page(&h)["visuals"].as_array().unwrap().clone();
+    assert_eq!(visuals.len(), before + 1);
+    let made = visuals.last().unwrap();
+    let levels: Vec<&Value> = made["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["role"] == "Values" && f["kind"] == "hierarchy_level")
+        .collect();
+    assert_eq!(levels.len(), 2, "{made}");
+    assert_eq!(made["data"]["status"], "ok", "{}", made["data"]);
+    let sel = h.state().cmd.visual.clone().expect("the new visual is selected");
+    assert_eq!(sel.visual, made["name"].as_str().unwrap());
 }
 
 #[test]
@@ -1152,4 +1215,98 @@ fn include_and_exclude_cards_list_their_points_and_go_by_their_name() {
             .all(|c| c["type"] != "exclude")
     );
     h.get_by_label("Included (1) Games (Category)");
+}
+
+/// A card dragged to another section goes there with its condition (`filter.move`), as its menu's Move to all
+/// pages does; a measure's stays on its visual.
+#[test]
+fn a_card_goes_to_another_section_by_a_drag_or_its_menu() {
+    let mut h = open();
+    let run = |h: &mut Harness<'_, App>, id: &'static str, params: Value| {
+        h.state_mut()
+            .run(crate::actions::Call { id, params }, crate::app::Then::Nothing);
+        steps(h, 4);
+    };
+    let name = page(&h)["name"].clone();
+    run(
+        &mut h,
+        "page.filter",
+        json!({"page": name, "field": "Sales[Product]", "in": ["Bike"]}),
+    );
+    let (from, to) = (
+        center(&h, "Product is Bike"),
+        center(&h, "Add data fields here (Filters on all pages)"),
+    );
+    drag(&mut h, from, to);
+    let (id, p) = last_sent(&h);
+    assert_eq!(id, "filter.move", "from {from:?} to {to:?}: {}", h.state().status);
+    assert_eq!((&p["level"], &p["to_level"]), (&json!("page"), &json!("report")));
+    assert_eq!(page(&h)["filters"], json!([]));
+    assert_eq!(
+        snap(&h)["report"]["filters"][0]["condition"],
+        json!({"in": ["Bike"]})
+    );
+    // back by the menu, with the keyboard's or the right click
+    h.get_by_label("Product is Bike").click_secondary();
+    steps(&mut h, 3);
+    click(&mut h, "Move to this page");
+    assert_eq!(last_sent(&h).0, "filter.move");
+    assert_eq!(page(&h)["filters"][0]["condition"], json!({"in": ["Bike"]}));
+    assert_eq!(snap(&h)["report"]["filters"], json!([]));
+    // a measure's filter: the other sections do not take it
+    let chart = visual_named(&h, "clusteredColumnChart");
+    select(&mut h, &chart);
+    run(
+        &mut h,
+        "visual.filter",
+        json!({"page": name, "visual": chart.visual, "field": "[Total]", "op": ">", "value": 10}),
+    );
+    let sent = h.state().sent.len();
+    let label = label_with(&h, egui::accesskit::Role::Button, &["Total", "10"]);
+    let (from, to) = (
+        center(&h, &label),
+        center(&h, "Add data fields here (Filters on this page)"),
+    );
+    drag(&mut h, from, to);
+    assert!(h.state().sent[sent..].iter().all(|c| c.id != "filter.move"));
+}
+
+/// Require single selection: the values are one choice, the first of those chosen kept.
+#[test]
+fn a_card_with_a_single_selection_takes_one_value() {
+    let mut h = open();
+    let name = page(&h)["name"].clone();
+    h.state_mut().run(
+        crate::actions::Call {
+            id: "page.filter",
+            params: json!({"page": name, "field": "Sales[Product]", "in": ["Car", "Bike"]}),
+        },
+        crate::app::Then::Nothing,
+    );
+    steps(&mut h, 4);
+    let head = label_with(&h, egui::accesskit::Role::Button, &["Product", "Bike", "Car"]);
+    click(&mut h, &head);
+    steps(&mut h, 6);
+    h.get_by_label("Select all");
+    click(&mut h, "Require single selection (Product)");
+    let card = |h: &Harness<'_, App>| page(h)["filters"][0].clone();
+    assert_eq!(card(&h)["single_select"], true);
+    assert_eq!(
+        card(&h)["condition"],
+        json!({"in": ["Bike"]}),
+        "the first of the list"
+    );
+    assert!(h.query_by_label("Select all").is_none());
+    click(&mut h, "Chess");
+    assert_eq!(last_sent(&h).1["in"], json!(["Chess"]));
+    assert_eq!(card(&h)["condition"], json!({"in": ["Chess"]}));
+    // the one chosen again changes nothing
+    let sent = h.state().sent.len();
+    click(&mut h, "Chess");
+    assert_eq!(h.state().sent.len(), sent);
+    // off: check boxes again
+    click(&mut h, "Require single selection (Product)");
+    h.get_by_label("Select all");
+    click(&mut h, "Bike");
+    assert_eq!(card(&h)["condition"], json!({"in": ["Chess", "Bike"]}));
 }

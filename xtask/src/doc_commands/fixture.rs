@@ -8,7 +8,7 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
-use super::{Runner, copy};
+use super::{Runner, copy, server};
 
 /// The folder of the source files: what the examples give as `--data-root`.
 const DATA: &str = "data";
@@ -137,17 +137,20 @@ pub fn write(run: &Runner, dir: &Path) -> Result<(), String> {
         "Sales.pbix",
         "old.pbix",
         "a.pbix",
+        "base.pbix",
+        "theirs.pbix",
         "Sales.pbit",
         "old.pbit",
         "model.bim",
     ] {
         cli(&["convert", "Sales.pbip", old, "--data-root", DATA])?;
     }
+    served(run, dir)?;
     file("change.json", &change().to_string())?;
     for project in ["Sales.pbip", "Sales/Sales.pbip"] {
         cli(&["run", "--open", project, "--file", "change.json", "--save"])?;
     }
-    for new in ["new.pbix", "b.pbix", "new.pbit"] {
+    for new in ["new.pbix", "b.pbix", "mine.pbix", "new.pbit"] {
         cli(&["convert", "Sales.pbip", new, "--data-root", DATA])?;
     }
     git(&["checkout", "--quiet", "-b", "change"])?;
@@ -156,6 +159,33 @@ pub fn write(run: &Runner, dir: &Path) -> Result<(), String> {
     let theme = r##"theme.set={"theme": {"name": "Corporate", "dataColors": ["#1F6FB2"]}}"##;
     let template = r#"file.save_as={"path": "Template.pbip"}"#;
     cli(&["run", "--open", "Sales.pbip", "--cmd", theme, "--cmd", template])
+}
+
+/// What the examples of a server read: its workspaces under `reports`, the readers' tokens, an embed secret.
+fn served(run: &Runner, dir: &Path) -> Result<(), String> {
+    let file =
+        |name: &str, text: &str| std::fs::write(dir.join(name), text).map_err(|e| format!("{name}: {e}"));
+    for (workspace, name) in [
+        ("shop", "Shop.pbix"),
+        ("sales", "Sales.pbix"),
+        ("stock", "Stock.pbix"),
+    ] {
+        let to = dir.join("reports").join(workspace);
+        std::fs::create_dir_all(&to).map_err(|e| format!("{workspace}: {e}"))?;
+        std::fs::copy(dir.join("Sales.pbix"), to.join(name)).map_err(|e| format!("{name}: {e}"))?;
+    }
+    let (mut entries, mut token) = (Vec::new(), String::new());
+    for name in ["agent", "portal", "ci", "ana"] {
+        let said = run.ok(dir, &["serve", "token", "create", "--name", name])?;
+        let after = |key: &str| said.lines().find_map(|l| l.strip_prefix(key)).map(str::trim);
+        let entry = after("entry:").ok_or("serve token create: no entry")?;
+        entries.push(serde_json::from_str::<Value>(entry).map_err(|e| e.to_string())?);
+        token = after("token:").ok_or("serve token create: no token")?.to_owned();
+    }
+    file(server::TOKENS, &json!({"tokens": entries}).to_string())?;
+    file(server::TOKEN, &token)?;
+    let secret = run.ok(dir, &["serve", "token", "embed-secret"])?;
+    file(server::SECRET, secret.trim())
 }
 
 fn git(run: &Runner, dir: &Path, args: &[&str]) -> Result<(), String> {

@@ -184,26 +184,7 @@ fn resolve(base: &str, reference: &str) -> Option<(String, String)> {
 
 /// URI fragments may percent-encode pointer characters (`%25` for `%`, `%22` …).
 fn percent_decode(s: &str) -> String {
-    if !s.contains('%') {
-        return s.to_string();
-    }
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while let Some(&b) = bytes.get(i) {
-        let hex = |j: usize| bytes.get(j).and_then(|c| (*c as char).to_digit(16));
-        match (b, hex(i + 1), hex(i + 2)) {
-            (b'%', Some(h), Some(l)) => {
-                out.push((h * 16 + l) as u8);
-                i += 3;
-            }
-            _ => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+    String::from_utf8(bicraft_env::encode::unpercent(s)).unwrap_or_else(|_| s.to_string())
 }
 
 fn escape_pointer(key: &str) -> String {

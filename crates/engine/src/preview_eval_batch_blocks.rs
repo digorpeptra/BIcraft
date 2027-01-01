@@ -1,4 +1,5 @@
-//! An expression of values computed some rows at a time (`docs/dev/batch-evaluation.md`): each operation gives the values
+//! An expression of values computed some rows at a time (`docs/dev/engine.md`, "Texts and dates made in a
+//! question"): each operation gives the values
 //! of a block of rows before the next one reads them. Numbers are arrays of numbers; a text is the place it is stored
 //! at, or a piece of it; texts that are made are written one after the other, not each in memory of its own.
 //!
@@ -20,7 +21,7 @@ use super::super::pieces::{self, Moment};
 use super::super::stack::walk;
 use super::super::text::{self, week_part};
 use super::super::textof::Finder;
-use super::super::tuples::Numbers;
+use super::super::tuples::BLANK;
 use super::super::{V, date_part, dax_error, num, text_of, truth, whole};
 use super::cols::{Args, Codes, Column, Data, Errors, Wrong, caught, of_measure, whole_as_is};
 use super::func::{Kernel, Known, count, endless};
@@ -74,7 +75,7 @@ impl<'a> Got<'a> {
 enum Of<'t> {
     /// The same in each.
     One(Item<'t>),
-    /// Numbers, or dates (`true`); [`Numbers::BLANK`]: a blank.
+    /// Numbers, or dates (`true`); [`BLANK`]: a blank.
     Nums(bool, Vec<f64>),
     /// Whole numbers, some of which a double may not hold; the rows that are blank.
     Wholes(Vec<i64>, Vec<bool>),
@@ -132,7 +133,7 @@ impl Wrongs {
 }
 
 fn is_blank(x: f64) -> bool {
-    x.to_bits() == Numbers::BLANK
+    x.to_bits() == BLANK
 }
 
 impl<'t> Cells<'t> {
@@ -453,7 +454,7 @@ impl<'t> Build<'t> {
     #[inline]
     fn double(&mut self, p: usize, date: bool, x: f64) {
         if self.of.is_none() {
-            self.of = Some(Of::Nums(date, vec![f64::from_bits(Numbers::BLANK); self.n]));
+            self.of = Some(Of::Nums(date, vec![f64::from_bits(BLANK); self.n]));
         }
         match &mut self.of {
             Some(Of::Nums(d, v)) if *d == date && !is_blank(x) => {
@@ -931,7 +932,7 @@ impl<'t> Block<'t> {
             if d.values.numbers(self.from, &mut all) {
                 for k in blanks {
                     if let Some(x) = k.checked_sub(self.from).and_then(|k| all.get_mut(k)) {
-                        *x = f64::from_bits(Numbers::BLANK);
+                        *x = f64::from_bits(BLANK);
                     }
                 }
                 out.of = Some(Of::Nums(*date, all));
@@ -944,7 +945,7 @@ impl<'t> Block<'t> {
             let mut own = vec![0u32; self.n];
             ids.fill_ids(self.from, &mut own);
             let value = |id: &u32| match *id < first {
-                true => f64::from_bits(Numbers::BLANK),
+                true => f64::from_bits(BLANK),
                 // (each is one a double holds: who reads them so has seen it)
                 false => base.wrapping_add(step.wrapping_mul(i64::from(*id))) as f64,
             };
@@ -1080,7 +1081,7 @@ impl<'t> Block<'t> {
                         self.short.set(true);
                     }
                     lost.push(p as u32);
-                    out.push(f64::from_bits(Numbers::BLANK));
+                    out.push(f64::from_bits(BLANK));
                 }
             }
         }
@@ -1480,7 +1481,7 @@ impl<'t> Block<'t> {
         }
         if let (Op::Moment(_, part), None, Of::Nums(_, v), true) =
             (op, asked, &first.of, first.err.is_empty())
-            && let Some(all) = part.of_all(v, Numbers::BLANK)
+            && let Some(all) = part.of_all(v, BLANK)
         {
             out.of = Some(Of::Nums(false, all));
             return;

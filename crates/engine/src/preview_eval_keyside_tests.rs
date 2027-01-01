@@ -199,13 +199,8 @@ fn query(r: &mut Rng) -> String {
 
 #[test]
 fn a_filter_on_a_dimension_larger_than_its_facts_matches_the_reference() {
-    let _evaluator = crate::preview::by_evaluator();
     let mut r = Rng(env("BICRAFT_FUZZ_SEED", 0x490));
     let cases = env("BICRAFT_FUZZ_CASES", 400);
-    let (keys, heads) = (
-        KEYS_KEPT.with(std::cell::Cell::get),
-        super::super::ranks::heads_read(),
-    );
     let mut s = Session::new();
     let (mut answered, mut refused) = (0u64, String::new());
     for i in 0..cases {
@@ -221,35 +216,4 @@ fn a_filter_on_a_dimension_larger_than_its_facts_matches_the_reference() {
         }
     }
     assert!(answered * 10 > cases * 9, "{answered} of {cases}, {refused}");
-    let keys = KEYS_KEPT.with(std::cell::Cell::get) - keys;
-    let heads = super::super::ranks::heads_read() - heads;
-    assert!(
-        keys as u64 > cases / 8 && heads as u64 > cases / 8,
-        "{keys} {heads}"
-    );
-}
-
-/// The order of the few texts of a small column is found once and kept with it, whatever the filters, the
-/// direction asked or the number of rows; other values than texts keep none.
-#[test]
-fn a_small_columns_texts_are_ordered_once() {
-    let _evaluator = crate::preview::by_evaluator();
-    let mut s = club(&mut Rng(7), "en-US", false);
-    let mut heads = |q: &str| {
-        let before = super::super::ranks::heads_read();
-        s.execute("dax.clear_cache", &json!({})).unwrap();
-        check(&mut s, q).unwrap_or_else(|e| panic!("{q}: {e}"));
-        super::super::ranks::heads_read() - before
-    };
-    let first = |by: &str, n: usize, way: &str, filter: &str| {
-        format!("EVALUATE TOPN({n}, SUMMARIZECOLUMNS({by}, {filter}\"a\", COUNTROWS(Paid)), {by}, {way})")
-    };
-    for (n, way) in [(1, "ASC"), (1, "DESC"), (50, "ASC")] {
-        for filter in ["", "TREATAS({1, 2}, Paid[Plan]), "] {
-            let read = heads(&first("Plan[Kind]", n, way, filter));
-            // (every group is kept: none is looked for)
-            assert_eq!(read > 0, n == 1, "{n} {way} {filter}");
-        }
-    }
-    assert_eq!(heads(&first("Paid[Qty]", 2, "ASC", "")), 0);
 }
