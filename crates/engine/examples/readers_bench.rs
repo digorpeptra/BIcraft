@@ -1,7 +1,7 @@
 //! Questions asked at once on one session, from an empty cache (`docs/dev/web-deployment.md`, "Concurrency on one
 //! workspace"): how long each waits, and whether its answer is the one it has alone.
 //! `cargo run --release -p bicraft-engine --example readers_bench -- FILE.pbix [ROWS] [WAVES]` makes FILE of synthetic
-//! rows when it is not there; `BICRAFT_BATCH=1` asks the plan by blocks, `BICRAFT_SCAN_THREADS` and `taskset` give fewer
+//! rows when it is not there; `BICRAFT_SCAN_THREADS` and `taskset` give fewer
 //! processors.
 //!
 //! Role: measure query session (cli)

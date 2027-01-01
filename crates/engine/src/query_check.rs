@@ -2,7 +2,7 @@
 //! `query.preview` does, and compares its output with an expected shape: the columns (names,
 //! types, order), row-count bounds, the values of chosen cells and no error cells. It returns
 //! every difference, so an agent can test the M it wrote and a test suite can keep a query from
-//! drifting (docs/dev/mcp.md "Query checks"). Nothing is loaded or changed.
+//! drifting (docs/dev/mcp.md "Power Query editor", `query.check`). Nothing is loaded or changed.
 
 use serde_json::{Map, Value, json};
 

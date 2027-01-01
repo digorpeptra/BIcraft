@@ -1489,3 +1489,40 @@ fn the_data_pane_search_of_a_large_model_works_per_keystroke() {
     steps(&mut h, 3);
     assert!(h.get_by_label("Needle margin").is_focused(), "Down arrow");
 }
+
+/// A search that keeps 5,000 fields draws those in view only, wherever the list is; the arrow keys go past the
+/// last one in view, which comes into view, and the first match takes the focus from the bottom of the list.
+#[test]
+fn a_search_of_a_large_model_draws_the_rows_in_view() {
+    let mut app = App::new("en-US", fixed(Caps::DESKTOP, None));
+    app.loaded = Some(loaded(large_model()));
+    app.panes.search = "col".into();
+    let mut h = harness(app, (1400.0, 900.0));
+    steps(&mut h, 4);
+    let per_frame = |h: &mut egui_kittest::Harness<'_, App>| {
+        let before = crate::panes::rows_drawn();
+        steps(h, 1);
+        crate::panes::rows_drawn() - before
+    };
+    let top = per_frame(&mut h);
+    assert!((10..200).contains(&top), "{top} rows drawn");
+    assert!(h.query_by_label("Col 000 00").is_some() && h.query_by_label("Col 150 00").is_none());
+    h.get_by_label("Col 000 00").focus();
+    steps(&mut h, 2);
+    for _ in 0..60 {
+        h.key_press(egui::Key::ArrowDown);
+        steps(&mut h, 1);
+    }
+    steps(&mut h, 4);
+    assert!(
+        h.query_by_label("Col 000 00").is_none(),
+        "the list followed the keyboard"
+    );
+    assert!(h.query_by_label("Col 002 00").is_some());
+    assert!(per_frame(&mut h) < 200);
+    h.get_by_label("Search the fields").click();
+    steps(&mut h, 2);
+    h.key_press(egui::Key::Enter);
+    steps(&mut h, 6);
+    assert!(h.get_by_label("Col 000 00").is_focused());
+}

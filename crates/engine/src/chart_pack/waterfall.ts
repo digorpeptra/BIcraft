@@ -1,4 +1,4 @@
-// BIcraft Waterfall+ (docs/formats/chart-pack.md "Waterfall+"): a running total drawn step by
+// BIcraft Waterfall+ (docs/formats/waterfall-gauge.md "Waterfall+"): a running total drawn step by
 // step, each step a bar floating from the total before it to the total after it, with subtotal
 // bars (after each group of the group role, after a row whose subtotal flag is set, or after
 // every N steps) and a final total; upright, lying, or lying as an income statement (every name
@@ -14,6 +14,7 @@
 import { GRID_STYLES, Out, PAD, axisInk, cellLabel, cellNum, cellText, compact, dressed, est, fit, fmtAuto, fmtFixed, gridLine, highlighted, legend, legendAside, legendFoot, legendPlace, legendRow, legendTitle, line, langOf, ownFormat, lookOfInput, optBool, optColor, optEnum, optNum, optNumOrNull, optionsOf, outlined, plotBack, Prim, r2, rect, rowsOf, shownOr, styledLine, text, textIn, unitText, linkInk, twoLines } from "./kit";
 import { TextOpts, domain, localNum, percentText, tickDecimals } from "./spec";
 import { Look, bar, color, dim, minimal, mix, part, pushCard, valueLabel, bold, ledBy, seen, targetWidth, textW } from "./runtime/style";
+import { namedInks } from "./runtime/named";
 import { inked } from "./runtime/contrast";
 import { bandNames, every, everyTick, meets, titled } from "./runtime/room";
 import { word } from "./runtime/strings";
@@ -273,8 +274,13 @@ function itemsOf(input: any, o: any, lang: string, most: number, cuts: Cut[]): I
     return items;
 }
 
+/** Whether a measure gives the steps their colour. */
+function ruled(input: any): boolean {
+    return !!input && !!input.fills && typeof input.fills === "object" && Object.keys(input.fills).some((f) => f.indexOf("colors.") === 0);
+}
+
 /** The fill of an item (a step's colour by sign from a measure, row by row, when one is bound). */
-function fillOf(input: any, k: Look, o: any, it: Item, statement: boolean): string {
+function fillOf(input: any, k: Look, o: any, it: Item, statement: boolean, byName: (label: string, other: string) => string): string {
     // a statement keeps the colours for what goes up and down
     const total = optColor(o, "totalFill", statement ? mix(k.label, k.surface, 0.42) : color(k, bold(k) ? 2 : 0));
     if (it.kind === "total") {
@@ -282,6 +288,11 @@ function fillOf(input: any, k: Look, o: any, it: Item, statement: boolean): stri
     }
     if (it.kind === "sub") {
         return optColor(o, "subtotalFill", statement ? total : mix(total, "#FFFFFF", 0.35));
+    }
+    // a step named has its colour however the others are coloured, but where a measure gives each its own
+    const own = byName(it.label, "");
+    if (own !== "" && !ruled(input)) {
+        return own;
     }
     const by = o.colorBy;
     if (by === "category") {
@@ -381,8 +392,7 @@ function hitOf(it: Item, i: number, prim: number): any {
 /** The legend's items where a colour tells a rise from a fall (not one by category or by rule, nor set by a measure row by row): the kinds of bar there are, their colours and what tells them apart in high contrast (0: plain, 1: a fall's hatching). */
 function legendItems(input: any, k: Look, o: any, items: Item[], lang: string, statement: boolean): { names: string[]; colors: string[]; inks: number[] } {
     const out: { names: string[]; colors: string[]; inks: number[] } = { names: [], colors: [], inks: [] };
-    const fills = input && input.fills && typeof input.fills === "object" ? Object.keys(input.fills).filter((f) => f.indexOf("colors.") === 0) : [];
-    if (o.colorBy === "category" || o.colorBy === "rule" || fills.length > 0) {
+    if (o.colorBy === "category" || o.colorBy === "rule" || ruled(input)) {
         return out;
     }
     const totals = items.filter((i) => i.kind !== "step");
@@ -394,7 +404,8 @@ function legendItems(input: any, k: Look, o: any, items: Item[], lang: string, s
     for (const [name, ink, item] of kinds) {
         if (item) {
             out.names.push(name);
-            out.colors.push(fillOf(input, k, o, item, statement));
+            // (the colour of the kind, not that of a step with one of its own)
+            out.colors.push(fillOf(input, k, o, item, statement, (_, other) => other));
             out.inks.push(ink);
         }
     }
@@ -420,6 +431,7 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
     const most = Math.min(Math.floor(Math.max((horizontal ? h - 48 : w - 60) / (statement ? row : LEAST), statement ? 3 : 8)), MAX_STEPS);
     const items = itemsOf(input, o, lang, most, cuts);
     k = ledBy(k, o.colorBy === "category" ? items.filter((i) => i.kind === "step").map((i) => i.label) : ["Increase", "Decrease", "Total"].map((s) => word(lang, s)));
+    const byName = namedInks(k);
     if (items.length === 0) {
         nothing(cuts, false);
         return out;
@@ -492,7 +504,7 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
     const { names, colors, inks } = legendItems(input, k, o, items, lang, statement);
     const lgTitle = legendTitle(input, 0);
     const listed = names.length > 0 && place !== "" && shownOr(tg, !statement);
-    const side = listed ? legendAside(out, k, place, lgTitle, names, colors, w, h, tg, "hatch", 0, "bar", inks) : 0;
+    const side = listed ? legendAside(out, input, k, place, lgTitle, names, colors, w, h, tg, "hatch", 0, "bar", inks) : 0;
     w -= side;
     const rowH = listed && side === 0 ? legendRow(k, tg) : 0;
     const below = place === "Bottom";
@@ -594,7 +606,7 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
             const b = yOf(it.end);
             const y = Math.min(a, b);
             const bh = Math.max(Math.abs(a - b), 1);
-            const fill = fillOf(input, k, o, it, statement);
+            const fill = fillOf(input, k, o, it, statement, byName);
             // its free end rounded: the top of a rise, the foot of a fall
             const sq = it.value >= 0 ? "b" : "t";
             const hit = hitOf(it, i, p.length);
@@ -701,7 +713,7 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
         const b = xOf(it.end);
         const x = Math.min(a, b);
         const bw = Math.max(Math.abs(a - b), 1);
-        const fill = fillOf(input, k, o, it, statement);
+        const fill = fillOf(input, k, o, it, statement, byName);
         const sq = it.value >= 0 ? "l" : "r";
         const hit = hitOf(it, i, p.length);
         out.hits.push(hit);

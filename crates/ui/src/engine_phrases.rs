@@ -33,6 +33,61 @@ pub(crate) const SAID: &[(&str, &str)] = &[
         "it would break what another editor did since: {name}",
         "cela casserait ce qu'une autre personne a fait depuis : {name}",
     ),
+    (
+        "nothing was changed, read it again: {why}",
+        "rien n'a été modifié, rouvrez-le : {why}",
+    ),
+    // What a check of the contrast did not judge.
+    (
+        "page '{page}', {kind} {visual}: not judged ({detail})",
+        "page “{page}”, {kind} {visual} : non jugé ({detail})",
+    ),
+    ("no field bound", "aucun champ associé"),
+    (
+        "a visual BIcraft does not draw",
+        "un visuel que BIcraft ne dessine pas",
+    ),
+    (
+        "page '{page}', {kind} {visual}: without data, only what it draws empty is judged",
+        "page “{page}”, {kind} {visual} : sans données, seul ce qu'il dessine à vide est jugé",
+    ),
+    (
+        "page '{page}', {kind} {visual}: {n} axis texts not judged, in the grey BIcraft draws them whatever their colour is set to",
+        "page “{page}”, {kind} {visual} : {n} textes d'axe non jugés, dans le gris où BIcraft les dessine quelle que soit la couleur choisie",
+    ),
+    (
+        "page '{page}': {n} texts, the first {max} judged",
+        "page “{page}” : {n} textes, les {max} premiers jugés",
+    ),
+    (
+        "the theme's background `{color}` is not a hexadecimal colour: the theme is not judged",
+        "le fond du thème, “{color}”, n'est pas une couleur hexadécimale : le thème n'est pas jugé",
+    ),
+    (
+        "the theme's {part} `{color}` is not a hexadecimal colour: not judged",
+        "la valeur {part} du thème, “{color}”, n'est pas une couleur hexadécimale : non jugée",
+    ),
+    // Why a measure is slow.
+    (
+        "FILTER reads the whole table {table} row by row and filters by all its columns: a condition given to {name} reads only the columns it names",
+        "FILTER lit toute la table {table} ligne par ligne et filtre par toutes ses colonnes : une condition donnée à {name} ne lit que les colonnes qu'elle nomme",
+    ),
+    (
+        "FILTER reads the whole table {table} row by row and filters by all its columns: a condition given to {name} reads only the columns it names; here the figure can change, as the whole table also keeps the filters of the tables it is related to: try it and compare",
+        "FILTER lit toute la table {table} ligne par ligne et filtre par toutes ses colonnes : une condition donnée à {name} ne lit que les colonnes qu'elle nomme ; ici le résultat peut changer, car la table entière garde aussi les filtres des tables auxquelles elle est liée : essayez et comparez",
+    ),
+    (
+        "FILTER makes a copy of the rows of {table} that {name} then goes through: a condition given to CALCULATE reads only the columns it names",
+        "FILTER copie les lignes de {table}, que {name} parcourt ensuite : une condition donnée à CALCULATE ne lit que les colonnes qu'elle nomme",
+    ),
+    (
+        "{name} goes through {table} row by row for one column: {other} reads the column alone",
+        "{name} parcourt {table} ligne par ligne pour une seule colonne : {other} ne lit que la colonne",
+    ),
+    (
+        "{name} is computed again for each row of {table}, with all its columns as filters: go through the values it depends on instead, as VALUES of a column or SUMMARIZE of a few",
+        "{name} est recalculé à chaque ligne de {table}, avec toutes ses colonnes comme filtres : parcourez plutôt les valeurs dont il dépend, par VALUES d'une colonne ou SUMMARIZE de quelques-unes",
+    ),
     ("nothing to undo", "rien à annuler"),
     ("nothing to redo", "rien à rétablir"),
     (
@@ -924,5 +979,127 @@ pub(crate) const SAID: &[(&str, &str)] = &[
     (
         "the sign-in to {source} failed ({detail}): sign in again (Data source settings)",
         "la connexion à {source} a échoué ({detail}) : connectez-vous de nouveau dans Paramètres de source de données",
+    ),
+    // Combine files: what its files do not have in common.
+    (
+        "the column `{column}` of `{file}` is left out: the example file does not have it",
+        "la colonne “{column}” de “{file}” est laissée de côté : le fichier d'exemple ne l'a pas",
+    ),
+    (
+        "the column `{column}` of `{file}` and {n} more is left out: the example file does not have it",
+        "la colonne “{column}” de “{file}” (et autres fichiers : {n}) est laissée de côté : le fichier d'exemple ne l'a pas",
+    ),
+    (
+        "the column `{column}` is blank for the rows of `{file}`, which does not have it",
+        "la colonne “{column}” est vide pour les lignes de “{file}”, qui ne l'a pas",
+    ),
+    (
+        "the column `{column}` is blank for the rows of `{file}` and {n} more, which does not have it",
+        "la colonne “{column}” est vide pour les lignes de “{file}” (et autres fichiers : {n}), qui ne l'ont pas",
+    ),
+    (
+        "{n} more columns are not in every file",
+        "d'autres colonnes ne sont pas dans tous les fichiers : {n}",
+    ),
+    (
+        "the columns of {n} more files were not compared with the example's: a column only they have is left out",
+        "les colonnes d'autres fichiers ({n}) n'ont pas été comparées à celles de l'exemple : une colonne qu'ils sont seuls à avoir est laissée de côté",
+    ),
+    (
+        "the columns of the other files were not compared with the example's: {detail}",
+        "les colonnes des autres fichiers n'ont pas été comparées à celles de l'exemple : {detail}",
+    ),
+    // What a chart's analytics do not show, under its card (`bicraft_render::limits`).
+    (
+        "This line reads the first rows only: the result was cut before a visual calculation or \"Show value as\" was applied.",
+        "Cette ligne ne lit que les premières lignes : le résultat a été coupé avant d'appliquer un calcul visuel ou « Afficher la valeur comme ».",
+    ),
+    (
+        "Anomalies are not found on a line chart with a legend: remove the Legend field.",
+        "Les anomalies ne sont pas recherchées sur un graphique en courbes avec légende : retirez le champ Légende.",
+    ),
+    (
+        "Anomalies are found on a line chart with one value and no secondary value.",
+        "Les anomalies sont recherchées sur un graphique en courbes à une seule valeur, sans valeur secondaire.",
+    ),
+    (
+        "Anomalies are not found in small multiples.",
+        "Les anomalies ne sont pas recherchées dans les petits multiples.",
+    ),
+    (
+        "Too few values to find anomalies: at least four are needed.",
+        "Trop peu de valeurs pour rechercher les anomalies : il en faut au moins quatre.",
+    ),
+    (
+        "Too many points to find anomalies (over 100,000): use a coarser axis.",
+        "Trop de points pour rechercher les anomalies (plus de 100 000) : choisissez un axe moins fin.",
+    ),
+    (
+        "Anomalies are estimated from the first rows only: the result was cut.",
+        "Les anomalies sont estimées sur les premières lignes seulement : le résultat a été coupé.",
+    ),
+    (
+        "No forecast in small multiples.",
+        "Pas de prévision dans les petits multiples.",
+    ),
+    (
+        "A forecast needs one date or number field on a continuous X axis.",
+        "Une prévision demande un seul champ date ou nombre sur un axe X continu.",
+    ),
+    (
+        "No forecast: only a length in points is supported, and the file sets another unit.",
+        "Pas de prévision : seule une durée en points est prise en charge, et le fichier utilise une autre unité.",
+    ),
+    (
+        "No forecast: its settings in the file are not ones BIcraft reads.",
+        "Pas de prévision : ses réglages dans le fichier ne sont pas de ceux que BIcraft lit.",
+    ),
+    (
+        "Too few values to forecast: five, or two whole seasons and five more than a season.",
+        "Trop peu de valeurs pour une prévision : il en faut cinq, ou deux saisons entières et cinq de plus qu'une saison.",
+    ),
+    (
+        "Too many points to forecast (over 100,000): use a coarser axis.",
+        "Trop de points pour une prévision (plus de 100 000) : choisissez un axe moins fin.",
+    ),
+    (
+        "No forecast: the X axis' values are not at even steps, or too many are missing.",
+        "Pas de prévision : les valeurs de l'axe X ne sont pas à pas réguliers, ou il en manque trop.",
+    ),
+    (
+        "No forecast: the result was cut before its last rows.",
+        "Pas de prévision : le résultat a été coupé avant ses dernières lignes.",
+    ),
+    (
+        "Some legend series have no forecast: too few values, or values not at even steps.",
+        "Certaines séries de la légende n'ont pas de prévision : trop peu de valeurs, ou des valeurs à pas irréguliers.",
+    ),
+    (
+        "Only the first 12 legend series have a forecast.",
+        "Seules les 12 premières séries de la légende ont une prévision.",
+    ),
+    (
+        "The forecast stops at 1,000 points.",
+        "La prévision s'arrête à 1 000 points.",
+    ),
+    (
+        "No error bars on stacked bars in small multiples.",
+        "Pas de barres d'erreur sur des barres empilées dans les petits multiples.",
+    ),
+    (
+        "Error bars left out: their bounds could not be evaluated.",
+        "Barres d'erreur omises : leurs bornes n'ont pas pu être évaluées.",
+    ),
+    (
+        "No trend line on stacked bars, columns and areas.",
+        "Pas de courbe de tendance sur des barres, colonnes ou aires empilées.",
+    ),
+    (
+        "A constant line on the value axis is not drawn on a 100% chart.",
+        "Une ligne constante sur l'axe des valeurs n'est pas dessinée sur un graphique 100 %.",
+    ),
+    (
+        "A constant line on the X axis is drawn on a scatter chart, or on a line, area or column chart with a continuous number axis.",
+        "Une ligne constante sur l'axe X est dessinée sur un nuage de points, ou sur des courbes, aires ou colonnes à axe numérique continu.",
     ),
 ];

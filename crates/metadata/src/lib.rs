@@ -64,6 +64,7 @@ mod row_shape;
 mod scalars;
 mod spec;
 mod structural;
+mod unknown;
 mod write;
 
 use bicraft_model::SemanticModel;
@@ -80,9 +81,9 @@ pub use structural::data::{
 pub use structural::rename::Renames;
 pub use structural::{ROW_NUMBER_NAME, StructuralEdit, UserHierarchyDef, is_file_of_table, user_hierarchies};
 pub use write::{
-    COMMIT_MARKERS, DATA_CHANGE_MARKER, SqliteRows, StructuralWrite, tables_to_rows, write_sqlitedb,
-    write_sqlitedb_at, write_structural_sqlitedb, write_structural_sqlitedb_at,
-    write_structural_sqlitedb_renamed_at,
+    COMMIT_MARKERS, DATA_CHANGE_MARKER, SqliteRows, StructuralWrite, reculture_at, restate_queries_at,
+    tables_to_rows, write_sqlitedb, write_sqlitedb_at, write_structural_sqlitedb,
+    write_structural_sqlitedb_at, write_structural_sqlitedb_renamed_at,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -197,7 +198,9 @@ pub fn column_available_in_mdx(extra: &bicraft_model::Properties) -> bool {
 
 /// Maps metadata rows to a [`SemanticModel`].
 pub fn build_model(tables: &MetadataTables) -> Result<SemanticModel, Error> {
-    build::build(tables)
+    let mut model = build::build(tables)?;
+    model.unread.0 = unknown::codes(tables);
+    Ok(model)
 }
 
 /// Loads the [`TABLES`] of a `metadata.sqlitedb` image. Tables absent from the file are skipped;

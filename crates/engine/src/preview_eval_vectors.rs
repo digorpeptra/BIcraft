@@ -1,6 +1,7 @@
-//! Row expressions computed on vectors of one type, inside the grouped scan (`docs/dev/storage-engine.md`,
-//! "Row expressions on vectors"): the usual bodies and conditions of an iterator, `IF`, `SWITCH`,
-//! `DIVIDE`, comparisons, logic and arithmetic on whole numbers, Currency and doubles.
+//! Row expressions computed on vectors of one type, inside the grouped scan (`docs/dev/engine.md`,
+//! "Expressions computed by blocks"): the usual bodies and conditions of an iterator, `IF`, `SWITCH`,
+//! `DIVIDE`, comparisons, logic and arithmetic on whole numbers, Currency and doubles; the functions of these and of dates
+//! are in `preview_eval_vectors_functions.rs`.
 //!
 //! Role: evaluate dax-expression vector (fast-path)
 //!
@@ -34,6 +35,11 @@ use super::held::{Held, Within};
 use super::{Ar, BLANK_BITS, BLANK_UNITS, BLOCK, Iterated, Op, P, Program, Source, Table, Way};
 use crate::preview::seam;
 use crate::preview::store::{ColData, Flat};
+
+#[path = "preview_eval_vectors_functions.rs"]
+mod functions;
+use functions::Fun;
+pub(in crate::preview::general) use functions::{places, units_to};
 
 /// Most rows of a task, and tasks run before the clock is looked at.
 const TASK: usize = 1 << 16;
@@ -148,7 +154,8 @@ enum Do {
     SubCur(usize, usize),
     /// An amount times a whole number, or times or over any (a result below [`ROUNDED`]).
     Times(usize, usize),
-    TimesReal(usize, usize),
+    /// `true`: one past that is computed alone ([`Typed::wide`]).
+    TimesReal(usize, usize, bool),
     OverCur(usize, usize),
     /// An amount as a double, a whole number in units, a whole number among amounts.
     Double(usize),
@@ -175,6 +182,8 @@ enum Do {
     Else([usize; 4], bool),
     /// The second, failed where the first is.
     After(usize, usize),
+    /// A function of one register (given twice) or two, and their kinds.
+    Fun(Fun, (usize, Kd), (usize, Kd)),
 }
 
 impl Do {
@@ -211,14 +220,15 @@ impl Do {
             | Do::SubCur(a, b)
             | Do::Times(a, b)
             | Do::MulLong(a, b)
-            | Do::TimesReal(a, b)
+            | Do::TimesReal(a, b, _)
             | Do::OverCur(a, b)
             | Do::Compare(_, a, b)
             | Do::And(a, b)
             | Do::Or(a, b)
             | Do::Both(a, b)
             | Do::Coalesce(a, b, _)
-            | Do::After(a, b) => (Some(a), Some(b), None, None),
+            | Do::After(a, b)
+            | Do::Fun(_, (a, _), (b, _)) => (Some(a), Some(b), None, None),
             Do::If(a, b, c, _) | Do::IfFlag(a, b, c) => (Some(a), Some(b), Some(c), None),
             Do::Else([a, b, c, d], _) => (Some(a), Some(b), Some(c), Some(d)),
         };
@@ -256,6 +266,8 @@ pub(super) struct Typed {
     kept: Option<usize>,
     /// Operations of the condition, which run first.
     first: usize,
+    /// Amounts times a decimal number may be larger than [`ROUNDED`], up to what 64 bits hold.
+    wide: bool,
 }
 
 /// The values of a column by code; `None`: other values than numbers and blanks, or amounts and
@@ -265,6 +277,29 @@ pub(super) fn flat_of(d: &ColData) -> Option<Flat> {
     let cur = all_cur && !all_int;
     let bits = d.values.each(|v| bits_of(P::of(&V::of_cell(v)), cur));
     flat(bits, cur)
+}
+
+/// The dates of a column by code, as the numbers they are; `None`: other values than dates and blanks.
+pub(super) fn flat_dates(d: &ColData) -> Option<Flat> {
+    if d.values.texts() || d.only_numbers() {
+        return None;
+    }
+    let dates = d
+        .values
+        .each(|v| bits_of(date_number(P::of(&V::of_cell(v))), false));
+    Some(Flat {
+        date: true,
+        ..flat(dates, false)?
+    })
+}
+
+/// The number of a date, or a blank; `None`: another value.
+fn date_number(p: Option<P>) -> Option<P> {
+    match p {
+        Some(P::Date(x)) => Some(P::Num(x)),
+        Some(P::Blank) => p,
+        _ => None,
+    }
 }
 
 fn bits_of(p: Option<P>, cur: bool) -> u64 {
@@ -323,6 +358,7 @@ fn flat(bits: Vec<u64>, cur: bool) -> Option<Flat> {
         (a.0 | b.0, a.1 | b.1, a.2 | b.2, a.3.max(b.3))
     });
     (!all.0).then_some(Flat {
+        date: false,
         bits,
         cur,
         blank: all.1,
@@ -335,6 +371,13 @@ fn flat(bits: Vec<u64>, cur: bool) -> Option<Flat> {
 
 /// [`flat_of`] of values by code.
 pub(super) fn flat_values(vals: &[P]) -> Option<Flat> {
+    if vals.iter().any(|p| matches!(p, P::Date(_))) {
+        let dates = vals.iter().map(|p| bits_of(date_number(Some(*p)), false));
+        return Some(Flat {
+            date: true,
+            ..flat(dates.collect(), false)?
+        });
+    }
     let cur = vals.iter().any(|p| matches!(p, P::Cur(_)));
     flat(vals.iter().map(|p| bits_of(Some(*p), cur)).collect(), cur)
 }
@@ -346,7 +389,10 @@ pub(super) fn flat_through(of: &Flat, map: &[u32]) -> Option<Flat> {
         let code = map.get(i).copied().unwrap_or(u32::MAX);
         of.bits.get(code as usize).copied().unwrap_or(none)
     };
-    flat(scan::pool::table(map.len(), at), of.cur)
+    Some(Flat {
+        date: of.date,
+        ..flat(scan::pool::table(map.len(), at), of.cur)?
+    })
 }
 
 /// The value of `bits`.
@@ -381,7 +427,7 @@ fn added_as(ty: Ty, whole: bool, rows: usize) -> Option<How> {
         Kd::Num if ty.whole && (whole || most < whole::FROM as f64) => Some(How::Whole),
         Kd::Long if whole => Some(How::Whole),
         // (decimal numbers, by their type: added as doubles however large)
-        Kd::Num if !whole => Some(How::Doubles),
+        Kd::Num | Kd::Date if !whole => Some(How::Doubles),
         _ => None,
     }
 }
@@ -423,7 +469,12 @@ impl Typed {
     /// The body `of`, and the condition `kept`, over a table of `rows` rows; `None`: an operation that is
     /// not typed.
     pub(super) fn of(of: &Program, kept: Option<&Program>, rows: usize) -> Option<Typed> {
+        Typed::made(of, kept, rows, false)
+    }
+
+    fn made(of: &Program, kept: Option<&Program>, rows: usize, wide: bool) -> Option<Typed> {
         let mut t = Typed {
+            wide,
             cols: Vec::new(),
             ops: Vec::new(),
             used: Vec::new(),
@@ -595,8 +646,12 @@ impl Typed {
                         // (code 0 is blank, or leads to what no row does)
                         let first = f.bits.first().is_none_or(|b| value_of(*b, f.cur) == P::Blank);
                         let ty = Ty {
-                            kd: if f.cur { Kd::Cur } else { Kd::Num },
-                            whole: f.whole,
+                            kd: match f.cur {
+                                true => Kd::Cur,
+                                false if f.date => Kd::Date,
+                                false => Kd::Num,
+                            },
+                            whole: f.whole && !f.date,
                             most: f.most,
                             st: f.blank || first && d.codes.known_blank() != Some(false),
                         };
@@ -610,21 +665,6 @@ impl Typed {
                         )
                     }
                     Table::Any(v) => {
-                        let date = |p: &P| match p {
-                            P::Date(x) => Some(P::Num(*x)),
-                            P::Blank => Some(P::Blank),
-                            _ => None,
-                        };
-                        if v.iter().any(|p| matches!(p, P::Date(_))) {
-                            let f = flat_values(&v.iter().map(date).collect::<Option<Vec<P>>>()?)?;
-                            let ty = Ty {
-                                kd: Kd::Date,
-                                whole: false,
-                                most: f.most,
-                                st: f.blank || d.codes.known_blank() != Some(false),
-                            };
-                            return Some(self.push(Do::Nums(col, Arc::new(f)), ty));
-                        }
                         // (a condition on one column, known for each of its values)
                         let flag = |p: &P| match p {
                             P::Bool(b) => Some(u8::from(*b)),
@@ -643,6 +683,12 @@ impl Typed {
             Op::Const(k) => self.constant(k)?,
             Op::Arith(op, a, b, of) => {
                 let (a, b) = (reg(a)?, reg(b)?);
+                if matches!(op, Ar::Pow) {
+                    return self.function(p, Op::Arith(op, a, b, of), (a, b));
+                }
+                if self.ty(a)?.kd == Kd::Date || self.ty(b)?.kd == Kd::Date {
+                    return self.dated(op, (a, b), of);
+                }
                 // (whole numbers by their type are computed as such where a double may not hold the result)
                 let long = match of {
                     (Some(Kind::Int), Some(Kind::Int)) => self.long_of(op, a, b),
@@ -653,12 +699,13 @@ impl Typed {
                     None => self.arith(op, a, b, (told(op, of), decimal(of)))?,
                 }
             }
+            Op::Cmp(Cmp::StrictEq, a, b) => self.same(reg(a)?, reg(b)?)?,
             Op::Cmp(cmp, a, b) => self.compare(Rel::of(cmp)?, reg(a)?, reg(b)?)?,
             Op::Case(v, c) => {
                 let (v, c) = (reg(v)?, reg(c)?);
                 let (tv, tc) = (self.ty(v)?, self.ty(c)?);
-                // (a condition is the truth it is compared with)
-                if matches!(self.ops.get(v), Some((Do::Flag(true), _))) && tc.kd == Kd::Bool && !tc.st {
+                // (a condition is the truth it is compared with; one is never blank, and fails where it does)
+                if matches!(self.ops.get(v), Some((Do::Flag(true), _))) && tc.kd == Kd::Bool {
                     return Some(c);
                 }
                 // (a blank is a case of its own)
@@ -756,14 +803,11 @@ impl Typed {
                 }
                 self.push(Do::After(a, b), Ty { st: true, ..tb })
             }
-            Op::Whole(..)
-            | Op::Round(..)
-            | Op::Extreme(..)
-            | Op::Iterate(..)
-            | Op::One(..)
-            | Op::Two(..)
-            | Op::Join(..)
-            | Op::Text(..) => return None,
+            Op::Whole(_, a) | Op::One(_, _, a) => self.function(p, op, (reg(a)?, reg(a)?))?,
+            Op::Round(a, b) | Op::Extreme(_, a, b, _) | Op::Two(_, _, a, b) => {
+                self.function(p, op, (reg(a)?, reg(b)?))?
+            }
+            Op::Iterate(..) | Op::Join(..) | Op::Text(..) => return None,
         })
     }
 
@@ -1008,7 +1052,12 @@ impl Typed {
                     if tx.whole && most < HELD {
                         self.push(Do::Times(c, x), Ty::cur(most, st))
                     } else if tc.most < ROUNDED {
-                        self.push(Do::TimesReal(c, x), Ty::cur(most.min(ROUNDED), st))
+                        let most = if self.wide {
+                            most.min(HELD / 2.0)
+                        } else {
+                            most.min(ROUNDED)
+                        };
+                        self.push(Do::TimesReal(c, x, self.wide), Ty::cur(most, st))
                     } else {
                         return None;
                     }
@@ -1070,6 +1119,9 @@ fn decimal(of: super::Sides) -> bool {
 /// How the ids the column `d` is stored as say its values, when `f` holds them: each is `a + b` times its
 /// id, exactly in the doubles or units it is computed in.
 fn line(d: &ColData, f: &Arc<Flat>) -> Option<(i64, i64)> {
+    if f.date {
+        return None;
+    }
     let own = d.derived.get();
     let own = own.flat.get()?.as_ref()?;
     let (packed, a, b) = d.codes.affine().filter(|_| Arc::ptr_eq(own, f))?;
@@ -1466,7 +1518,7 @@ fn step(op: &Do, ty: Ty, k: usize, codes: &[Vec<u32>], done: &[Reg], out: &mut R
                 cleared(&mut out.units, &out.st);
             }
         }
-        Do::TimesReal(c, x) => {
+        Do::TimesReal(c, x, wide) => {
             let (c, x) = (at(c), at(x));
             two(&c.units, &x.nums, &mut out.nums, |n, x| n as f64 * x);
             if ty.st {
@@ -1474,6 +1526,19 @@ fn step(op: &Do, ty: Ty, k: usize, codes: &[Vec<u32>], done: &[Reg], out: &mut R
                 cleared(&mut out.nums, &out.st);
             }
             one(&out.nums, &mut out.units, rounded);
+            let small = |y: &f64| y.abs() < ROUNDED;
+            if wide && !out.nums.iter().fold(true, |h, y| h & small(y)) {
+                let sides = c.units.iter().zip(&x.nums);
+                for ((o, y), (n, x)) in out.units.iter_mut().zip(&out.nums).zip(sides) {
+                    if !small(y) {
+                        match currency::times(*n, *x).filter(|n| (*n as f64).abs() < HELD / 2.0) {
+                            Some(n) => *o = n,
+                            None => return false,
+                        }
+                    }
+                }
+                return true;
+            }
             // (NaN too)
             return out.nums.iter().fold(true, |h, y| h & (y.abs() < ROUNDED));
         }
@@ -1637,6 +1702,7 @@ fn step(op: &Do, ty: Ty, k: usize, codes: &[Vec<u32>], done: &[Reg], out: &mut R
             fail_with(under, out);
             fail_with(at(over), out);
         }
+        Do::Fun(f, (a, ka), (b, kb)) => return functions::step(f, ty, k, (at(a), ka), (at(b), kb), out),
         Do::After(a, b) => {
             let (a, b) = (at(a), at(b));
             out.nums.clone_from(&b.nums);
@@ -1695,6 +1761,8 @@ pub(in crate::preview::general) struct Total {
     units: i128,
     /// Of doubles.
     sum: scan::RealSum,
+    /// The least or the greatest number ([`How::End`]).
+    end: f64,
 }
 
 impl Total {
@@ -1703,6 +1771,7 @@ impl Total {
         numbers: 0,
         units: 0,
         sum: scan::RealSum::NEW,
+        end: 0.0,
     };
 
     /// The sum of its whole numbers, when it has no other value.
@@ -1729,6 +1798,10 @@ enum How {
     /// Whole numbers.
     Whole,
     Doubles,
+    /// The least (`true`) or the greatest of numbers, or (the second) of amounts.
+    End(bool, bool),
+    /// Numbers, or (`true`) amounts as units, and their squares.
+    Squares(bool),
 }
 
 /// What a scan added up for each cell.
@@ -1751,6 +1824,17 @@ impl Totals {
             .map_or(Total::NEW, |a| a.total(i, self.lanes, self.sums.wide))
     }
 
+    /// The variance of the cell `i`, or its root, as `agg` says ([`How::Squares`]).
+    pub(super) fn spread(&self, i: usize, agg: Agg) -> V {
+        let of = self.all.as_ref().and_then(|a| a.squares.as_ref());
+        let var = of.and_then(|s| s.variance(i, agg.of_a_sample()));
+        let var = match self.sums.how {
+            How::Squares(true) => var.map(currency::of_squares),
+            _ => var,
+        };
+        super::super::super::more::deviated(agg.is_root(), var)
+    }
+
     /// The aggregation of cell `t`; `None`: a result too large, or whole numbers a double may not hold.
     pub(in crate::preview::general) fn value(&self, t: &Total, agg: Agg) -> Option<V> {
         let n = t.count;
@@ -1764,6 +1848,10 @@ impl Totals {
         Some(match agg {
             _ if n == 0 => V::Blank,
             Agg::Count => V::Num(n as f64),
+            _ if let How::End(_, cur) = self.sums.how => match cur {
+                true => V::amount(t.units),
+                false => V::Num(t.end),
+            },
             Agg::Avg if amounts => V::amount_of(currency::div_wide(t.units, i128::from(n))).ok()?,
             _ if amounts => V::amount_of(Some(t.units)).ok()?,
             Agg::Avg if numbers => V::Num(mean(t.whole_units() as f64, n)),
@@ -1807,6 +1895,56 @@ impl Slot {
     }
 }
 
+/// Least and greatest values: `units` or `sum` is the one so far, once there is a `count`.
+impl Slot {
+    /// Keeps the amount `n` or the number `x` of `row`, when there is none before it in the order `how`.
+    #[inline(always)]
+    fn keep(&mut self, how: How, (n, x): (i64, f64), row: u64) {
+        let How::End(least, cur) = how else { return };
+        let better = match (cur, least) {
+            (true, true) => n < self.units,
+            (true, false) => n > self.units,
+            (false, true) => x < self.sum,
+            (false, false) => x > self.sum,
+        };
+        if better || self.count == 0 {
+            (self.units, self.sum) = (n, x);
+        }
+        if !cur && x == 0.0 {
+            // (0 and -0 are equal: the first row's is told)
+            let first = !(row << 1 | u64::from(x.is_sign_negative()));
+            self.numbers = self.numbers.max(first);
+        }
+        self.count = self.count.wrapping_add(1);
+    }
+
+    /// Keeps what another place of the cell has.
+    fn end_with(&mut self, o: &Slot, how: How) {
+        if o.count == 0 {
+            return;
+        }
+        let (count, zeros) = (self.count, self.numbers.max(o.numbers));
+        self.keep(how, (o.units, o.sum), 0);
+        self.numbers = zeros;
+        self.count = count.wrapping_add(o.count);
+    }
+
+    /// The number it keeps.
+    fn end(&self) -> f64 {
+        let negative = !self.numbers & 1 == 1;
+        match self.sum == 0.0 {
+            true => {
+                if negative {
+                    -0.0
+                } else {
+                    0.0
+                }
+            }
+            false => self.sum,
+        }
+    }
+}
+
 /// What a thread reuses from block to block.
 struct Hand {
     unpacked: Vec<u32>,
@@ -1820,6 +1958,11 @@ struct Hand {
     keep: Vec<u8>,
     /// Whole numbers as such.
     whole: Vec<i64>,
+    /// Amounts as the numbers of their units.
+    real: Vec<f64>,
+    /// The first row of the block, and whether only those of `picks` are held.
+    from: usize,
+    sparse: bool,
 }
 
 impl Hand {
@@ -1836,6 +1979,9 @@ impl Hand {
             cell: Vec::with_capacity(BLOCK),
             keep: Vec::with_capacity(BLOCK),
             whole: Vec::with_capacity(BLOCK),
+            real: Vec::new(),
+            from: 0,
+            sparse: false,
         }
     }
 }
@@ -1845,15 +1991,21 @@ struct Adder {
     /// Counts, units and whole numbers.
     slots: Vec<Slot>,
     doubles: Option<scan::CellSums>,
+    squares: Option<scan::CellSquares>,
+    /// [`How::End`], when that is what is looked for.
+    end: Option<How>,
 }
 
 impl Adder {
     /// `cells` without a value.
     fn new(cells: usize, how: How) -> Adder {
         let doubles = how == How::Doubles;
+        let squares = matches!(how, How::Squares(_));
         Adder {
-            slots: vec![Slot::default(); if doubles { 0 } else { cells }],
+            slots: vec![Slot::default(); if doubles || squares { 0 } else { cells }],
+            squares: squares.then(|| scan::CellSquares::new(cells)),
             doubles: doubles.then(|| scan::CellSums::new(cells)),
+            end: matches!(how, How::End(..)).then_some(how),
         }
     }
 
@@ -1861,6 +2013,10 @@ impl Adder {
     fn bytes(how: How) -> (usize, usize) {
         match how {
             How::Doubles => (scan::CellSums::CELL, scan::CellSums::CELL_MOST),
+            How::Squares(_) => (
+                scan::CellSums::CELL.saturating_mul(3),
+                scan::CellSquares::CELL_MOST,
+            ),
             _ => (size_of::<Slot>(), size_of::<Slot>()),
         }
     }
@@ -1868,6 +2024,18 @@ impl Adder {
     /// The total of the cell `i`, of `lanes` places; `wide`: its units may pass 64 bits.
     fn total(&self, i: usize, lanes: usize, wide: bool) -> Total {
         let mut t = Total::NEW;
+        if let Some(how @ How::End(_, cur)) = self.end {
+            let from = i.saturating_mul(lanes);
+            let all = self.slots.get(from..from.saturating_add(lanes)).unwrap_or(&[]);
+            let all = all.iter().fold(Slot::default(), |mut all, s| {
+                all.end_with(s, how);
+                all
+            });
+            t.count = all.count;
+            t.units = if cur { i128::from(all.units) } else { 0 };
+            t.end = all.end();
+            return t;
+        }
         if let Some(d) = &self.doubles {
             (t.sum, t.count) = d.sum(i);
             return t;
@@ -1966,6 +2134,7 @@ impl Rows<'_> {
             }
         }
         let sparse = shown.saturating_mul(SPARSE.get()) < len;
+        (h.from, h.sparse) = (from, sparse);
         let k = if sparse { shown } else { len };
         let body = t.first..t.ops.len();
         let held = if sparse {
@@ -2073,21 +2242,47 @@ impl Engine<'_, '_> {
         agg: Agg,
         it: &Iterated,
         p: Option<&PredSet>,
+        cells: (&[KPart], usize),
+    ) -> Result<Option<Totals>, Fail> {
+        // (larger amounts are looked for once some are met: nearly no question has any)
+        let mut met = false;
+        match self.totals_of_type(agg, it, p, cells, (false, &mut met))? {
+            None if met => self.totals_of_type(agg, it, p, cells, (true, &mut met)),
+            made => Ok(made),
+        }
+    }
+
+    /// [`Engine::totals_by_vectors`], with amounts as large as [`Typed::wide`] says; `met`: it gave up where such amounts may be why.
+    fn totals_of_type(
+        &mut self,
+        agg: Agg,
+        it: &Iterated,
+        p: Option<&PredSet>,
         (cells, count): (&[KPart], usize),
+        (wide, met): (bool, &mut bool),
     ) -> Result<Option<Totals>, Fail> {
         let (of, kept) = (&it.of, it.kept.as_ref());
         let n = self.rows(it.t)?;
-        if off() || !adds(agg) {
+        let spread = agg.is_deviation();
+        if off() || !adds(agg) && !spread && !matches!(agg, Agg::Min | Agg::Max) {
             return Ok(None);
         }
-        let Some(typed) = Typed::of(of, kept, n) else {
+        let Some(typed) = Typed::made(of, kept, n, wide) else {
             return Ok(None);
         };
         let Some(ty) = typed.ty(typed.body) else {
             return Ok(None);
         };
         let how = match ty.kd {
-            Kd::Num | Kd::Cur | Kd::Mix | Kd::Long if agg == Agg::Count => Some(How::Counted),
+            Kd::Num | Kd::Cur | Kd::Mix | Kd::Long | Kd::Date if agg == Agg::Count => Some(How::Counted),
+            Kd::Num | Kd::Date if spread => Some(How::Squares(false)),
+            // (each amount is a double as such)
+            Kd::Cur if spread && ty.most <= 2.0 * ROUNDED => Some(How::Squares(true)),
+            _ if spread => None,
+            // (whole numbers of an expression of amounts are amounts: the program's)
+            Kd::Num if !adds(agg) && !it.currency => Some(How::End(agg == Agg::Min, false)),
+            Kd::Cur if !adds(agg) => Some(How::End(agg == Agg::Min, true)),
+            _ if !adds(agg) => None,
             _ => added_as(ty, of.whole, n),
         };
         // (numbers that may be whole or not, of an amount by its type: the values tell)
@@ -2095,7 +2290,7 @@ impl Engine<'_, '_> {
         let Some(how) = how else {
             return Ok(None);
         };
-        let past = ty.most * n as f64 >= whole::FROM as f64 * currency::SCALE;
+        let past = adds(agg) && ty.most * n as f64 >= whole::FROM as f64 * currency::SCALE;
         let sums = Sums {
             how,
             wide: matches!(how, How::Whole | How::Units) && ty.most * n as f64 >= HELD,
@@ -2103,7 +2298,7 @@ impl Engine<'_, '_> {
             long: ty.kd == Kd::Long,
         };
         // (doubles have places of their own)
-        let lanes = if count <= FEW_CELLS && how != How::Doubles {
+        let lanes = if count <= FEW_CELLS && !matches!(how, How::Doubles | How::Squares(_)) {
             LANES
         } else {
             1
@@ -2137,6 +2332,7 @@ impl Engine<'_, '_> {
             count: dropped,
         };
         let all = self.added_by_thread(&rows, n, (sums, lanes))?;
+        *met = all.is_none() && typed.ops.iter().any(|(op, _)| matches!(op, Do::TimesReal(..)));
         Ok(all.map(|all| made(Some(all))))
     }
 
@@ -2183,8 +2379,8 @@ impl Engine<'_, '_> {
                         let Some(k) = rows.block(from, len, h) else {
                             return held.store(false, Atomic::Relaxed);
                         };
-                        if k > 0 {
-                            own.add(rows, h, lanes, sums);
+                        if k > 0 && !own.add(rows, h, lanes, sums) {
+                            return held.store(false, Atomic::Relaxed);
                         }
                     }
                 }
@@ -2225,10 +2421,10 @@ struct Sums {
 }
 
 impl Adder {
-    /// Adds the rows of the block `h` holds, each cell in `lanes` places.
-    fn add(&mut self, rows: &Rows<'_>, h: &mut Hand, lanes: usize, sums: Sums) {
+    /// Adds the rows of the block `h` holds, each cell in `lanes` places; `false`: a value that has no order.
+    fn add(&mut self, rows: &Rows<'_>, h: &mut Hand, lanes: usize, sums: Sums) -> bool {
         let Some(r) = h.regs.get(rows.typed.body) else {
-            return;
+            return false;
         };
         if let Some(d) = &mut self.doubles {
             // (a row without a value is in no cell)
@@ -2236,11 +2432,46 @@ impl Adder {
                 *c = if s & BLANK != 0 { u32::MAX } else { *c };
             }
             d.add(&h.cell, &r.nums);
-            return;
+            return true;
         }
         let at = (h.cell.as_slice(), r.st.as_slice());
+        if let Some(squares) = &mut self.squares {
+            for (c, s) in h.cell.iter_mut().zip(&r.st) {
+                *c = if s & BLANK != 0 { u32::MAX } else { *c };
+            }
+            if sums.how == How::Squares(false) {
+                return squares.add(&h.cell, &r.nums);
+            }
+            // (under 2^51, each as such)
+            h.real.clear();
+            h.real.extend(r.units.iter().map(|n| *n as f64));
+            return squares.add(&h.cell, &h.real);
+        }
         let slots = &mut self.slots;
         match sums.how {
+            How::End(_, cur) => {
+                if r.nums.iter().fold(false, |any, x| any | x.is_nan()) {
+                    return false;
+                }
+                let row = |i: usize| match h.sparse {
+                    true => h.picks.get(i).map_or(0, |p| *p as usize),
+                    false => i,
+                };
+                let turn = lanes.saturating_sub(1);
+                for (i, c) in h.cell.iter().enumerate() {
+                    if r.st.get(i).is_some_and(|s| s & BLANK != 0) {
+                        continue;
+                    }
+                    let place = (*c as usize).wrapping_mul(lanes).wrapping_add(i & turn);
+                    let v = match cur {
+                        true => (r.units.get(i).copied().unwrap_or(0), 0.0),
+                        false => (0, r.nums.get(i).copied().unwrap_or(0.0)),
+                    };
+                    if let Some(s) = slots.get_mut(place) {
+                        s.keep(sums.how, v, h.from.wrapping_add(row(i)) as u64);
+                    }
+                }
+            }
             How::Counted => add_all(slots, at, &h.cell, lanes, |_, _| {}),
             // (their sum may pass 64 bits: [`Slot::whole`])
             How::Units | How::Whole if sums.wide && (sums.long || sums.how == How::Units) => {
@@ -2272,12 +2503,22 @@ impl Adder {
                 s.sum += x;
             }),
         }
+        true
     }
 
     /// Adds the same cells of other rows.
     fn merge(&mut self, mut other: Adder, wide: bool) {
         if let (Some(a), Some(b)) = (&mut self.doubles, &mut other.doubles) {
             a.merge(b);
+        }
+        if let (Some(a), Some(b)) = (&mut self.squares, &mut other.squares) {
+            a.merge(b);
+        }
+        if let Some(how) = self.end {
+            for (a, b) in self.slots.iter_mut().zip(&other.slots) {
+                a.end_with(b, how);
+            }
+            return;
         }
         for (a, b) in self.slots.iter_mut().zip(&other.slots) {
             a.units = a.units.wrapping_add(b.units);

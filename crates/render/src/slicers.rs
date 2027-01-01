@@ -5,7 +5,7 @@
 //! (`advancedSlicerVisual`) and the text slicer (`textSlicer`).
 //!
 //! Geometry and colours were measured on Desktop's own rendering (`oracles/render-oracle`, the
-//! slicer pages of `docs/dev/render.md`); positions are in body pixels, the body being the visual
+//! slicer pages of `docs/dev/render.md`, "Slicers"); positions are in body pixels, the body being the visual
 //! inside its container padding (5 px for slicers).
 
 use std::collections::HashSet;
@@ -41,7 +41,8 @@ const SLIDER_VALUES: usize = 1000;
 const HEADER_C: Rgb = Rgb(0, 0, 0);
 const ITEM_C: Rgb = Rgb(0x66, 0x66, 0x66);
 const BOX_ON_C: Rgb = Rgb(0x21, 0x21, 0x21);
-/// A Fluent 2 slicer's unselected box or ring (Desktop 2.160.1233.0, docs/dev/render.md).
+/// A Fluent 2 slicer's unselected box or ring (Desktop 2.160.1233.0, docs/dev/render.md, "Line shapes, tables and
+/// slicers under Fluent 2").
 const FLUENT_BOX_C: Rgb = Rgb(0x79, 0x77, 0x75);
 const PARTIAL_C: Rgb = Rgb(0xc8, 0xc8, 0xc8);
 const INPUT_BORDER_C: Rgb = Rgb(0xea, 0xea, 0xea);
@@ -154,7 +155,7 @@ fn base_text(cv: &mut Canvas, ctx: &Ctx<'_>, s: &str, f: Font, c: Rgb, x: f32, y
     )
 }
 
-/// The slicer state the snapshot gives (`docs/dev/view-snapshot.md`, "slicer").
+/// The slicer state the snapshot gives (`docs/dev/interface.md`, "Slicer fields").
 struct State {
     mode: String,
     /// The mode was given by the snapshot (else guessed from the type, data and size).
@@ -240,6 +241,18 @@ fn distinct(rows: &[Vec<Value>], c: usize) -> Vec<Value> {
 /// field; a range, a relative date and a text box have none), as drawn: whether only one can be
 /// picked, and each value with its label and whether it is selected.
 pub(crate) fn choices(v: &Value, ds: &Dataset, ctx: &Ctx<'_>) -> Option<(bool, Vec<(Value, String, bool)>)> {
+    if ds.cols.len() != 1 {
+        return None;
+    }
+    first_level(v, ds, ctx)
+}
+
+/// [`choices`], and of a slicer of several fields the items of its first one, which are those it lists.
+pub(crate) fn first_level(
+    v: &Value,
+    ds: &Dataset,
+    ctx: &Ctx<'_>,
+) -> Option<(bool, Vec<(Value, String, bool)>)> {
     let default_mode = match sk(v, "type") {
         "listSlicer" => "list",
         "advancedSlicerVisual" => "tiles",
@@ -247,7 +260,7 @@ pub(crate) fn choices(v: &Value, ds: &Dataset, ctx: &Ctx<'_>) -> Option<(bool, V
         _ => return None,
     };
     let st = state(v, default_mode, ctx);
-    if ds.cols.len() != 1 || !matches!(st.mode.as_str(), "list" | "dropdown" | "tiles") {
+    if ds.cols.is_empty() || !matches!(st.mode.as_str(), "list" | "dropdown" | "tiles") {
         return None;
     }
     let cf = ds.cols.first().map(|c| c.cf());
@@ -1053,7 +1066,7 @@ fn range(
 }
 
 /// A range slicer's slider under a Fluent 2 base theme (Power BI Desktop 2.161.732.0, a 300 px
-/// "between" slicer; docs/dev/render.md "Matrices, slicers and dividers"): round handles 24 px across
+/// "between" slicer; docs/dev/render.md "Line shapes, tables and slicers under Fluent 2"): round handles 24 px across
 /// with a 2 px outline in the text colour over the background, centred 23.5 px from the
 /// slicer's left and 15.7 px from its right, joined by a 3.5 px track in the text colour.
 const FLUENT2_RANGE_HANDLE: f32 = 24.0;
@@ -1062,6 +1075,42 @@ const FLUENT2_RANGE_START: f32 = 23.5;
 const FLUENT2_RANGE_END: f32 = 15.7;
 
 // --- single value (a what-if parameter) ------------------------------------------------------
+
+/// The values a single-value slider goes through, in order, and the one it is at.
+fn slid(rows: &[Vec<Value>], st: &State, ctx: &Ctx<'_>) -> (Vec<Value>, Value) {
+    let mut seen = HashSet::new();
+    let mut vals: Vec<Value> = Vec::new();
+    for r in rows {
+        if let Some(x) = r.first().filter(|x| x.as_f64().is_some_and(f64::is_finite))
+            && seen.insert(key_of(x))
+        {
+            vals.push(x.clone());
+            if vals.len() >= SLIDER_VALUES {
+                break;
+            }
+        }
+    }
+    vals.sort_by(|a, b| cmp_raw(ctx.order, a, b));
+    let num = |x: &Value| x.as_f64().filter(|x| x.is_finite());
+    let picked = match st.sel_raw.as_slice() {
+        [one] if !st.inverted && num(one).is_some() => Some(one.clone()),
+        _ => None,
+    };
+    let value = picked
+        .or_else(|| num(&st.default).map(|_| st.default.clone()))
+        .or_else(|| vals.first().cloned())
+        .unwrap_or(Value::Null);
+    (vals, value)
+}
+
+/// [`slid`] of slicer `v`; `None`: it is no single-value slider, or has no value.
+pub(crate) fn slider_values(v: &Value, ds: &Dataset, ctx: &Ctx<'_>) -> Option<(Vec<Value>, Value)> {
+    let st = state(v, "", ctx);
+    if sk(v, "type") != "slicer" || ds.cols.len() != 1 || st.mode != "single" {
+        return None;
+    }
+    Some(slid(&ds.rows, &st, ctx)).filter(|(all, _)| !all.is_empty())
+}
 
 /// The single-value slider of a what-if parameter (docs/formats/parameters.md): one value box and
 /// a slider with one handle at the value shown, the selected value, else the parameter's default,
@@ -1081,30 +1130,10 @@ fn single(
     fmt: &dyn Fn(&Value) -> String,
 ) {
     let p = pal(ctx, st);
-    let mut seen = HashSet::new();
-    let mut vals: Vec<Value> = Vec::new();
-    for r in rows {
-        if let Some(x) = r.first().filter(|x| x.as_f64().is_some_and(f64::is_finite))
-            && seen.insert(key_of(x))
-        {
-            vals.push(x.clone());
-            if vals.len() >= SLIDER_VALUES {
-                break;
-            }
-        }
-    }
-    vals.sort_by(|a, b| cmp_raw(ctx.order, a, b));
     let num = |x: &Value| x.as_f64().filter(|x| x.is_finite());
+    let (vals, value) = slid(rows, st, ctx);
     let lo = num(get(&st.domain, "min")).or_else(|| vals.first().and_then(num));
     let hi = num(get(&st.domain, "max")).or_else(|| vals.last().and_then(num));
-    let picked = match st.sel_raw.as_slice() {
-        [one] if !st.inverted && num(one).is_some() => Some(one.clone()),
-        _ => None,
-    };
-    let value = picked
-        .or_else(|| num(&st.default).map(|_| st.default.clone()))
-        .or_else(|| vals.first().cloned())
-        .unwrap_or(Value::Null);
     // the value box, sized to its text (at least 73 px)
     let fnt = Font::new(&ctx.font, p.item_px);
     let text = fmt(&value);

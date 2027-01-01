@@ -79,6 +79,8 @@ enum Carry {
     Skip(usize),
     /// `Table.FillDown`: the last row given.
     Fill(Option<Rc<Table>>),
+    /// `Table.PromoteHeaders`: the columns the first row names.
+    Named(Option<Vec<Column>>),
 }
 
 enum Node {
@@ -95,6 +97,15 @@ enum Node {
         file: Value,
         names: Vec<Rc<str>>,
         keep: Option<Vec<usize>>,
+    },
+    /// `DeltaLake.Table`, the columns and the data files read of it when not all are.
+    Delta {
+        stage: usize,
+        f: Value,
+        args: Vec<Value>,
+        table: Rc<lib::delta::Opened>,
+        keep: Option<Vec<usize>>,
+        files: Option<Vec<usize>>,
     },
     /// A connector's table and the steps its source takes: read as the source gives its rows.
     Remote {
@@ -211,7 +222,7 @@ impl Joining {
 struct Cx<'i> {
     interp: &'i mut Interp,
     /// The first error in the evaluator's order: its step, what it is, and the file being read.
-    failed: Option<(usize, Rc<MError>, Option<Rc<str>>)>,
+    failed: Option<(usize, Halt)>,
     /// The file being read, of several.
     file: Option<Rc<str>>,
 }
@@ -219,7 +230,7 @@ struct Cx<'i> {
 impl Cx<'_> {
     /// Whether the step `stage` still matters: an error before it is the query's.
     fn runs(&self, stage: usize) -> bool {
-        self.failed.as_ref().is_none_or(|(at, ..)| stage < *at)
+        self.failed.as_ref().is_none_or(|(at, _)| stage < *at)
     }
 
     /// `f` as the step `stage`; `None` when it raises, or one before it did.
@@ -230,14 +241,18 @@ impl Cx<'_> {
         match self.interp.check_stop().and_then(|()| f(self.interp)) {
             Ok(v) => Ok(Some(v)),
             Err(Flow::Err(e)) => {
-                self.failed = Some((stage, e, self.file.clone()));
+                self.failed = Some((stage, Halt::Raised(e, self.file.clone())));
                 Ok(None)
             }
             // a source refused beside another is refused by the evaluator, which names its step
             Err(Flow::Fatal(_)) if self.interp.is_split() => Err(Halt::Back),
-            // what is not supported ends the query, but a step before it may raise an error on a row to come
-            Err(Flow::Fatal(Error::UnsupportedSource(_))) => Err(Halt::Back),
-            Err(Flow::Fatal(e)) => Err(Halt::Fail(e)),
+            // (what ends the evaluation itself)
+            Err(Flow::Fatal(e @ Error::LimitExceeded(_))) => Err(Halt::Fail(e)),
+            // what is refused has its place among the errors, as a step before may raise one at a later row
+            Err(Flow::Fatal(e)) => {
+                self.failed = Some((stage, Halt::Fail(e)));
+                Ok(None)
+            }
         }
     }
 
@@ -326,6 +341,16 @@ impl Step {
                 *n -= skipped;
                 return Ok(Some(part(&t, skipped..t.rows.len())));
             }
+            Carry::Named(Some(named)) if named.len() == t.columns.len() => {
+                return Ok(Some(Rc::new(Table {
+                    columns: named.clone(),
+                    ..lib::table::with_rows(&t, t.rows.clone())
+                })));
+            }
+            // the first row may be in the next piece
+            Carry::Named(None) if t.rows.is_empty() => return Err(Halt::Back),
+            Carry::Named(None) => {}
+            Carry::Named(Some(_)) => return Err(Halt::Back),
             Carry::Fill(last) => {
                 if let Some(last) = last {
                     let width = t.columns.len();
@@ -341,6 +366,9 @@ impl Step {
         let Some(mut out) = cx.call(self.stage, &self.f, vals)? else {
             return Ok(None);
         };
+        if let Carry::Named(named) = &mut self.carry {
+            *named = Some(out.columns.clone());
+        }
         if let Carry::Fill(last) = &mut self.carry {
             let n = out.rows.len();
             if n > 0 {
@@ -394,6 +422,7 @@ impl Node {
                 file: Value::Binary(b),
                 ..
             } => Some(b.file_path()?.metadata().ok()?.len().saturating_mul(3)),
+            Node::Delta { table, .. } => Some(table.bytes().saturating_mul(3)),
             Node::Step(_, of) | Node::Whole(_, of) => of.size(),
             Node::Combine { of, .. } => of.iter().map(Node::size).sum(),
             Node::Shared(of) => match &*of.borrow() {
@@ -412,7 +441,11 @@ impl Node {
             Node::Combine { of, .. } => of.iter().any(Node::joins),
             Node::Files { base, .. } => base.joins(),
             Node::Shared(of) => matches!(&*of.borrow(), Shared::Of(node) if node.joins()),
-            Node::Csv { .. } | Node::Parquet { .. } | Node::Remote { .. } | Node::Base { .. } => false,
+            Node::Csv { .. }
+            | Node::Parquet { .. }
+            | Node::Delta { .. }
+            | Node::Remote { .. }
+            | Node::Base { .. } => false,
         }
     }
 
@@ -491,6 +524,38 @@ impl Node {
                     }
                 }
                 Ok(())
+            }
+            Node::Delta {
+                stage,
+                table,
+                keep,
+                files,
+                ..
+            } => {
+                if !cx.runs(*stage) {
+                    return Ok(());
+                }
+                // what stops the steps stops the read too, and is told in its place
+                let mut halted = None;
+                let failed = &mut cx.failed;
+                let file = cx.file.clone();
+                let read = table.pieces(cx.interp, keep.as_deref(), files.as_deref(), &mut |interp, v| {
+                    let mut cx = Cx {
+                        interp,
+                        failed: failed.take(),
+                        file: file.clone(),
+                    };
+                    let done = self::table(v).and_then(|t| {
+                        cx.interp.read_rows(t.rows.len());
+                        out(&mut cx, t)
+                    });
+                    *failed = cx.failed.take();
+                    Ok(done.map_err(|h| halted = Some(h)).is_ok())
+                });
+                match (halted, read) {
+                    (Some(h), _) => Err(h),
+                    (None, read) => cx.at(*stage, |_| read).map(|_| ()),
+                }
             }
             Node::Shared(of) => {
                 Shared::made(of, cx)?;
@@ -619,6 +684,12 @@ impl Node {
             Node::Parquet { stage, f, file, .. } => {
                 cx.interp.row_hint = Some(FEW);
                 let t = cx.call(*stage, f, vec![file.clone()]);
+                cx.interp.row_hint = None;
+                t
+            }
+            Node::Delta { stage, f, args, .. } => {
+                cx.interp.row_hint = Some(FEW);
+                let t = cx.call(*stage, f, args.clone());
                 cx.interp.row_hint = None;
                 t
             }
@@ -809,7 +880,7 @@ fn run(
     }
     match failed {
         None => Ok(()),
-        Some((_, e, file)) => Err(Halt::Raised(e, file)),
+        Some((_, halt)) => Err(halt),
     }
 }
 

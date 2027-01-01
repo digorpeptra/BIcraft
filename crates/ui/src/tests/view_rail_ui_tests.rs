@@ -70,14 +70,14 @@ const EDGE: f32 = 80.0;
 
 /// The rail's buttons named `label` (buttons at the window's left edge).
 fn rail_buttons(h: &Harness<'_, App>, label: &str) -> Vec<Rect> {
-    h.get_all_by_role_and_label(Role::Button, label)
+    h.get_all_by_role_and_label(Role::Tab, label)
         .map(|n| n.rect())
         .filter(|r| r.max.x <= EDGE)
         .collect()
 }
 
 fn selected(h: &Harness<'_, App>, label: &str) -> bool {
-    h.get_all_by_role_and_label(Role::Button, label)
+    h.get_all_by_role_and_label(Role::Tab, label)
         .filter(|n| n.rect().max.x <= EDGE)
         .any(|n| {
             let a = n.accesskit_node();
@@ -113,7 +113,7 @@ fn each_rail_button_shows_its_view_and_says_it_is_selected() {
             let label = if lang == "fr-FR" { fr } else { en };
             let at = rail_buttons(&h, label);
             assert_eq!(at.len(), 1, "{lang}: one rail button `{label}`");
-            h.get_all_by_role_and_label(Role::Button, label)
+            h.get_all_by_role_and_label(Role::Tab, label)
                 .find(|n| n.rect().max.x <= EDGE)
                 .unwrap()
                 .click();
@@ -136,7 +136,7 @@ fn the_rail_replaces_the_status_bar_view_icons() {
     let h = app("en-US");
     for (_, label, _) in VIEWS {
         let all: Vec<Rect> = h
-            .get_all_by_role_and_label(Role::Button, label)
+            .get_all_by_role_and_label(Role::Tab, label)
             .map(|n| n.rect())
             .collect();
         assert_eq!(all.len(), 1, "`{label}`: only the rail's button, at {all:?}");
@@ -186,7 +186,7 @@ fn the_keyboard_reaches_the_rail_and_runs_its_buttons() {
 #[test]
 fn the_modeling_tab_keeps_its_commands_and_the_view_shown() {
     let mut h = app("en-US");
-    h.get_by_role_and_label(Role::Button, "Modeling").click();
+    h.get_by_role_and_label(Role::Tab, "Modeling").click();
     steps(&mut h, 4);
     assert_eq!(h.state().ribbon_tab, RTab::Model);
     assert_eq!(h.state().tab, Tab::Report, "the tab does not switch the view");

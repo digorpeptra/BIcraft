@@ -40,6 +40,8 @@ pub(crate) const MAP_KINDS: &[&str] = &["mapBubble", "mapFilled", "mapAzure", "m
 
 /// Most bubbles and shapes drawn.
 const MAX_MARKS: usize = 5000;
+/// Most areas of a map file drawn: as many as the engine reads of one.
+const MAX_SHAPES: usize = 10_000;
 /// Most points of one ring in a hit region.
 const MAX_HIT_POINTS: usize = 400;
 /// Most rings of one shape in a hit region.
@@ -65,10 +67,6 @@ fn drawn(note: Option<String>) -> MapOut {
         status: "drawn",
         note,
     }
-}
-
-fn fr(ctx: &Ctx<'_>) -> bool {
-    ctx.ui_lang == "fr"
 }
 
 fn placeholder(cv: &mut Canvas, b: Bx, ctx: &Ctx<'_>, lines: &[String], note: String) -> MapOut {
@@ -260,13 +258,78 @@ fn union(a: Option<(f64, f64, f64, f64)>, b: (f64, f64, f64, f64)) -> (f64, f64,
     }
 }
 
-/// The base map's colours, from the theme's text and background (light and dark): the sea a
-/// tint of the first data colour, the land near the background, the borders between.
-fn base_colors(ctx: &Ctx<'_>) -> (Rgb, Rgb, Rgb) {
-    let sea = ctx.band.mix(ctx.color(0), 0.14);
-    let land = ctx.fg.mix(ctx.bg, 0.96);
-    let border = ctx.fg.mix(ctx.bg, 0.7);
-    (sea, land, border)
+/// What a base map is drawn in.
+struct Ground {
+    sea: Rgb,
+    land: Rgb,
+    /// The borders between countries and regions.
+    border: Rgb,
+    /// The cities' names, and the rings round the points.
+    ink: Rgb,
+    ring: Rgb,
+    /// Whether the cities are drawn (`mapStyles.showLabels`).
+    cities: bool,
+}
+
+/// The base map of a visual (`format.map`). Without a theme of its own, from the report's text and background
+/// (light and dark): the sea a tint of the first data colour, the land near the background, the borders
+/// between. Power BI's map themes are an online service's pictures: ours are Natural Earth's shapes in
+/// colours of the same character, the aerial one without a photograph.
+fn ground(f: &Fmt, ctx: &Ctx<'_>) -> Ground {
+    let map = get(&f.raw, "map");
+    let cities = get(map, "labels") != &Value::Bool(false);
+    let of = |sea, land, border, ink, ring| Ground {
+        sea,
+        land,
+        border,
+        ink,
+        ring,
+        cities,
+    };
+    match sk(map, "theme").to_ascii_lowercase().as_str() {
+        "aerial" => of(
+            Rgb(0x0F, 0x2A, 0x43),
+            Rgb(0x3F, 0x5B, 0x3A),
+            Rgb(0x8C, 0x9C, 0x7C),
+            Rgb::WHITE,
+            Rgb::WHITE,
+        ),
+        "canvasdark" => of(
+            Rgb(0x1B, 0x1E, 0x24),
+            Rgb(0x35, 0x3A, 0x42),
+            Rgb(0x6A, 0x70, 0x7A),
+            Rgb(0xD5, 0xD9, 0xE0),
+            Rgb(0x1B, 0x1E, 0x24),
+        ),
+        "canvaslight" => of(
+            Rgb(0xE3, 0xE7, 0xEA),
+            Rgb(0xFA, 0xFA, 0xF9),
+            Rgb(0xB4, 0xB8, 0xBC),
+            Rgb(0x55, 0x59, 0x5E),
+            Rgb::WHITE,
+        ),
+        "grayscale" => of(
+            Rgb(0xD6, 0xD6, 0xD6),
+            Rgb(0xF2, 0xF2, 0xF2),
+            Rgb(0x9A, 0x9A, 0x9A),
+            Rgb(0x50, 0x50, 0x50),
+            Rgb::WHITE,
+        ),
+        "road" => of(
+            Rgb(0xAA, 0xD3, 0xE8),
+            Rgb(0xF7, 0xF4, 0xEC),
+            Rgb(0xB5, 0xA9, 0x96),
+            Rgb(0x50, 0x50, 0x50),
+            Rgb::WHITE,
+        ),
+        _ => of(
+            ctx.band.mix(ctx.color(0), 0.14),
+            ctx.fg.mix(ctx.bg, 0.96),
+            ctx.fg.mix(ctx.bg, 0.7),
+            ctx.muted,
+            ctx.bg,
+        ),
+    }
 }
 
 /// The pixel rings of a country's polygons in `view` (polygons out of view left out).
@@ -372,8 +435,17 @@ struct Fills {
 
 /// The offline base map in `view`: the sea, parallels and meridians, then every country's land
 /// and borders with the `fills`.
-fn base_map(cv: &mut Canvas, ctx: &Ctx<'_>, view: &View, fills: &Fills, avoid: &[(f32, f32, f32)]) {
-    let (sea, land, border) = base_colors(ctx);
+fn base_map(
+    cv: &mut Canvas,
+    ctx: &Ctx<'_>,
+    view: &View,
+    fills: &Fills,
+    on: &Ground,
+    avoid: &[(f32, f32, f32, f32)],
+) {
+    let Ground {
+        sea, land, border, ..
+    } = *on;
     let (w, h) = (view.w as f32, view.h as f32);
     cv.rect(0.0, 0.0, w, h, sea, 1.0);
     // parallels and meridians, about four across
@@ -382,7 +454,7 @@ fn base_map(cv: &mut Canvas, ctx: &Ctx<'_>, view: &View, fills: &Fills, avoid: &
         .into_iter()
         .find(|s| span_deg / s <= 6.0)
         .unwrap_or(60.0);
-    let grid = sea.mix(ctx.bg, 0.5);
+    let grid = sea.mix(on.ring, 0.5);
     let shown = view.shown();
     let mut lon = (shown.0.to_degrees() / step).floor() * step;
     for _ in 0..40 {
@@ -504,8 +576,8 @@ fn base_map(cv: &mut Canvas, ctx: &Ctx<'_>, view: &View, fills: &Fills, avoid: &
             }
         }
     }
-    if span_deg < CITY_DEG {
-        cities(cv, ctx, view, land, avoid);
+    if span_deg < CITY_DEG && on.cities {
+        cities(cv, ctx, view, on, avoid);
     }
 }
 
@@ -538,9 +610,9 @@ fn line_path(pts: &[(f64, f64)], b: (f64, f64, f64, f64), view: &View) -> Option
 
 /// The cities of the view: a dot and the name on a veil of the land colour (readable over
 /// filled countries), the larger first (Natural Earth's `scalerank`, then population), names
-/// never overlapping each other or the circles `avoid` (x, y, radius: the data's bubbles),
+/// never overlapping each other or the boxes `avoid` (the data's bubbles and their names),
 /// about one per 16,000 square pixels.
-fn cities(cv: &mut Canvas, ctx: &Ctx<'_>, view: &View, land: Rgb, avoid: &[(f32, f32, f32)]) {
+fn cities(cv: &mut Canvas, ctx: &Ctx<'_>, view: &View, on: &Ground, avoid: &[(f32, f32, f32, f32)]) {
     let (w, h) = (view.w as f32, view.h as f32);
     let shown = view.shown();
     let mut cand: Vec<&City> = towns()
@@ -554,11 +626,8 @@ fn cities(cv: &mut Canvas, ctx: &Ctx<'_>, view: &View, land: Rgb, avoid: &[(f32,
     cand.sort_by_key(|c| (c.rank, std::cmp::Reverse(c.pop)));
     let most = ((w * h) / 16_000.0).clamp(2.0, 40.0) as usize;
     let px = (ctx.chart_px * 0.85).max(6.0);
-    let dot = ctx.fg.mix(ctx.bg, 0.45);
-    let mut taken: Vec<(f32, f32, f32, f32)> = avoid
-        .iter()
-        .map(|&(x, y, r)| (x - r, y - r, x + r, y + r))
-        .collect();
+    let dot = on.ink.mix(on.land, 0.25);
+    let mut taken = avoid.to_vec();
     let mut placed = 0usize;
     for c in cand {
         if placed >= most {
@@ -592,10 +661,10 @@ fn cities(cv: &mut Canvas, ctx: &Ctx<'_>, view: &View, land: Rgb, avoid: &[(f32,
             Anchor::End => (tx_x - nw - 1.0, nw + 2.0),
             _ => (tx_x - 1.0, nw + 2.0),
         };
-        cv.rect(lx, y - px * 0.6, lw, px * 1.2, land, 0.7);
+        cv.rect(lx, y - px * 0.6, lw, px * 1.2, on.land, 0.7);
         let rad = if c.capital { 2.2 } else { 1.7 };
-        cv.circle(x, y, rad, Some((dot, 1.0)), Some((ctx.bg, 0.8)));
-        tx(cv, ctx, tx_x, y, name, px, ctx.muted, anchor);
+        cv.circle(x, y, rad, Some((dot, 1.0)), Some((on.ring, 0.8)));
+        tx(cv, ctx, tx_x, y, name, px, on.ink, anchor);
     }
 }
 
@@ -684,23 +753,14 @@ impl Doubts {
 
     /// The counts at the bottom left of a map, their tooltip naming the locations.
     fn mark(&self, cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx) {
-        let fr = fr(ctx);
         let (n, g) = (self.missed.len(), self.guessed.len());
         let mut text = Vec::new();
         if n > 0 {
-            text.push(match (fr, n) {
-                (false, 1) => "1 place not found".to_string(),
-                (false, _) => format!("{n} places not found"),
-                (true, 1) => "1 lieu introuvable".to_string(),
-                (true, _) => format!("{n} lieux introuvables"),
-            });
+            let words = ctx.own(if n == 1 { "map_missed_one" } else { "map_missed" });
+            text.push(words.replace("{n}", &n.to_string()));
         }
         if g > 0 {
-            text.push(if fr {
-                format!("{g} à vérifier")
-            } else {
-                format!("{g} to check")
-            });
+            text.push(ctx.own("map_check").replace("{n}", &g.to_string()));
         }
         if text.is_empty() {
             return;
@@ -716,25 +776,18 @@ impl Doubts {
         if !ctx.ix.on() {
             return;
         }
-        let why = |m: Miss| match (m, fr) {
-            (Miss::Unknown, false) => "not found",
-            (Miss::Unknown, true) => "introuvable",
-            (Miss::NoArea, false) => "on no area of the map",
-            (Miss::NoArea, true) => "sur aucune zone de la carte",
-            (Miss::Several, false) => "several places: add the country",
-            (Miss::Several, true) => "plusieurs lieux : ajoutez le pays",
-            (Miss::Address, false) => "needs an online map service",
-            (Miss::Address, true) => "nécessite un service de cartes en ligne",
+        let why = |m: Miss| {
+            ctx.own(match m {
+                Miss::Unknown => "map_unknown",
+                Miss::NoArea => "map_no_area",
+                Miss::Several => "map_several",
+                Miss::Address => "map_address",
+            })
         };
         let more = |n: usize| {
             (n > MAX_NAMED).then(|| {
-                let left = n - MAX_NAMED;
-                let t = if fr {
-                    format!("et {left} de plus")
-                } else {
-                    format!("and {left} more")
-                };
-                ("\u{2026}".to_string(), t)
+                let left = (n - MAX_NAMED).to_string();
+                ("\u{2026}".to_string(), ctx.own("map_more").replace("{n}", &left))
             })
         };
         let mut tip: Vec<(String, String)> = Vec::new();
@@ -742,7 +795,7 @@ impl Doubts {
             self.missed
                 .iter()
                 .take(MAX_NAMED)
-                .map(|(t, m)| (t.clone(), why(*m).to_string())),
+                .map(|(t, m)| (t.clone(), why(*m))),
         );
         tip.extend(more(n));
         tip.extend(self.guessed.iter().take(MAX_NAMED).cloned());
@@ -834,7 +887,7 @@ impl Location {
 
 /// Why the detailed maps are not here: the browser app is still waiting for them, or its server
 /// could not give them.
-pub(crate) fn details_missing(fr: bool) -> Option<&'static str> {
+pub(crate) fn details_missing(ctx: &Ctx<'_>) -> Option<String> {
     #[cfg(target_arch = "wasm32")]
     {
         let states = [
@@ -844,26 +897,110 @@ pub(crate) fn details_missing(fr: bool) -> Option<&'static str> {
         ]
         .map(bicraft_parts::asked);
         if states.contains(&Some(bicraft_parts::State::Failed)) {
-            return Some(if fr {
-                "Le serveur n'a pas pu donner la carte détaillée : rechargez la page"
-            } else {
-                "The server could not give the detailed map: reload the page"
-            });
+            return Some(ctx.own("map_failed"));
         }
         if states.contains(&Some(bicraft_parts::State::Loading)) {
-            return Some(if fr {
-                "Chargement de la carte\u{2026}"
-            } else {
-                "Loading the map\u{2026}"
-            });
+            return Some(ctx.own("map_loading"));
         }
     }
-    let _ = fr;
+    let _ = ctx;
     None
 }
 
 /// A map of bubbles at their latitude and longitude, or at the place a location names; a filled
 /// map's countries and regions filled.
+/// The names of a map's places (`categoryLabels`), each where it has room.
+struct Names {
+    px: f32,
+    ink: Option<Rgb>,
+    /// The box under each name: its colour and opacity; `None`: a veil of the land.
+    box_: Option<(Rgb, f32)>,
+    /// Each name with its left edge, its middle height and its width.
+    at: Vec<(String, f32, f32, f32)>,
+}
+
+/// The names of the places `at` (row, x, y, radius; 0 for an area) on a map of this `size`: under the
+/// point, over it, or beside it, the largest first, none over another nor over a bubble (`taken`, which they join).
+fn point_names(
+    ds: &Dataset,
+    column: Option<usize>,
+    f: &Fmt,
+    ctx: &Ctx<'_>,
+    size: (f32, f32),
+    at: &[(usize, f32, f32, f32)],
+    taken: &mut Vec<(f32, f32, f32, f32)>,
+) -> Names {
+    let set = get(&f.raw, "category_labels");
+    let px =
+        fin(get(set, "font_size")).map_or(ctx.chart_px, |p| (p as f32).clamp(6.0, 40.0) * crate::data::PT);
+    let veil =
+        1.0 - fin(get(set, "background_transparency")).map_or(0.0, |t| t.clamp(0.0, 100.0)) as f32 / 100.0;
+    let mut out = Names {
+        px,
+        ink: Rgb::from_value(get(set, "color")),
+        box_: (get(set, "background") == &Value::Bool(true)).then(|| {
+            (
+                Rgb::from_value(get(set, "background_color")).unwrap_or(ctx.bg),
+                veil,
+            )
+        }),
+        at: Vec::new(),
+    };
+    let Some(column) = column.filter(|_| get(set, "show") == &Value::Bool(true)) else {
+        return out;
+    };
+    let mut order: Vec<&(usize, f32, f32, f32)> = at.iter().collect();
+    order.sort_by(|a, b| b.3.total_cmp(&a.3));
+    let half = px * 0.6;
+    let shape = ds.cols.get(column).map(|c| c.cf());
+    for &&(row, x, y, r) in order.iter().take(MAX_MARKS) {
+        let value = rows(ds)
+            .get(row)
+            .and_then(|r| r.get(column))
+            .unwrap_or(&Value::Null);
+        let name = crate::fmt::fmt_cell(value, shape.as_ref(), &ctx.loc, false);
+        let name = crate::charts::fit(ctx, &name, size.0 * 0.4, px);
+        let w = tw(ctx, &name, px);
+        if name.is_empty() || name == "…" {
+            continue;
+        }
+        let places = if r > 0.0 {
+            vec![
+                (x - w / 2.0, y + r + half + 1.0),
+                (x - w / 2.0, y - r - half - 1.0),
+                (x + r + 3.0, y),
+                (x - r - 3.0 - w, y),
+            ]
+        } else {
+            vec![(x - w / 2.0, y)]
+        };
+        let free = |&(x0, mid): &(f32, f32)| {
+            let q = (x0 - 1.0, mid - half, x0 + w + 1.0, mid + half);
+            let inside = q.0 >= 0.0 && q.1 >= 0.0 && q.2 <= size.0 && q.3 <= size.1;
+            inside
+                && taken
+                    .iter()
+                    .all(|t| q.2 <= t.0 || q.0 >= t.2 || q.3 <= t.1 || q.1 >= t.3)
+        };
+        if let Some((x0, mid)) = places.into_iter().find(free) {
+            taken.push((x0 - 1.0, mid - half, x0 + w + 1.0, mid + half));
+            out.at.push((name, x0, mid, w));
+        }
+    }
+    out
+}
+
+impl Names {
+    fn draw(&self, cv: &mut Canvas, ctx: &Ctx<'_>, on: &Ground) {
+        let (fill, alpha) = self.box_.unwrap_or((on.land, 0.7));
+        for (name, x, y, w) in &self.at {
+            cv.rect(x - 1.0, y - self.px * 0.6, w + 2.0, self.px * 1.2, fill, alpha);
+            let ink = self.ink.unwrap_or(on.ink);
+            tx(cv, ctx, *x, *y, name, self.px, ink, Anchor::Start);
+        }
+    }
+}
+
 pub(crate) fn bubble_map(
     cv: &mut Canvas,
     v: &Value,
@@ -914,25 +1051,14 @@ pub(crate) fn bubble_map(
     let doubts = if latlon.is_some() && !filled {
         Doubts::default()
     } else {
-        Doubts::of(&texts, &answers, fr(ctx))
+        Doubts::of(&texts, &answers, ctx.ui_lang == "fr")
     };
     if latlon.is_none() && !(0..answers.len()).any(|i| place(i).is_some()) && !rows(ds).is_empty() {
-        let mut lines = if fr(ctx) {
-            vec![
-                "Carte".to_string(),
-                "Hors ligne, seuls les pays, les régions et les grandes villes".to_string(),
-                "sont placés ; pour les autres lieux, ajoutez".to_string(),
-                "Latitude et Longitude".to_string(),
-            ]
-        } else {
-            vec![
-                "Map".to_string(),
-                "Offline, only countries, regions and major cities are placed;".to_string(),
-                "for other places, add Latitude and Longitude".to_string(),
-            ]
-        };
-        if let Some(why) = details_missing(fr(ctx)) {
-            lines = vec![lines.swap_remove(0), why.to_string()];
+        let words = ctx.own("map_offline");
+        let mut lines: Vec<String> = words.lines().map(str::to_string).collect();
+        if let Some(why) = details_missing(ctx) {
+            lines.truncate(1);
+            lines.push(why);
         }
         let out = placeholder(
             cv,
@@ -1002,11 +1128,6 @@ pub(crate) fn bubble_map(
         }
     }
     // the attribution Natural Earth suggests (its data is public domain)
-    let off = if fr(ctx) {
-        "Réalisé avec Natural Earth"
-    } else {
-        "Made with Natural Earth"
-    };
     // the view: 15 % around the bubbles at latitude and longitude or at cities (at least 6°
     // across, so that a lone bubble shows its surroundings), 5 % around the countries and regions
     let view = if latlon.is_some() && !filled && !pts.is_empty() {
@@ -1080,12 +1201,24 @@ pub(crate) fn bubble_map(
         Some(z) if zmax > 0.0 => 3.0 + ((z.abs() / zmax).sqrt() as f32) * (rmax - 3.0),
         _ => 5.0,
     };
-    // city names keep clear of the bubbles
-    let avoid: Vec<(f32, f32, f32)> = pts
+    let on = ground(f, ctx);
+    // the points' names, then the cities', keep clear of the bubbles
+    let mut avoid: Vec<(f32, f32, f32, f32)> = pts
         .iter()
         .map(|p| (view.px(p.1), view.py(p.2), radius(p.3)))
+        .map(|(x, y, r)| (x - r, y - r, x + r, y + r))
         .collect();
-    base_map(&mut layer, ctx, &view, &fills, &avoid);
+    let mut at: Vec<(usize, f32, f32, f32)> = pts
+        .iter()
+        .map(|p| (p.0, view.px(p.1), view.py(p.2), radius(p.3)))
+        .collect();
+    at.extend(firsts.iter().filter_map(|(p, i)| {
+        let (lon, lat) = p.point()?;
+        let (x, y) = mercator(lon, lat);
+        Some((*i, view.px(x), view.py(y), 0.0))
+    }));
+    let names = point_names(ds, ci, f, ctx, (b.w, h), &at, &mut avoid);
+    base_map(&mut layer, ctx, &view, &fills, &on, &avoid);
     if ctx.ix.on() {
         for (p, i) in &firsts {
             let Some(r) = rows(ds).get(*i) else { continue };
@@ -1151,7 +1284,7 @@ pub(crate) fn bubble_map(
         let pt = point(r, &groups);
         let alpha = ctx.ix.alpha(&pt);
         let (x, y) = (view.px(x), view.py(y));
-        layer.circle(x, y, rad, Some((c, 0.85 * alpha)), Some((ctx.bg, 1.0)));
+        layer.circle(x, y, rad, Some((c, 0.85 * alpha)), Some((on.ring, 1.0)));
         if ctx.ix.on() {
             let t = tip(ds, r, &[], ctx);
             layer.hit(ctx.ix.hit(
@@ -1165,9 +1298,15 @@ pub(crate) fn bubble_map(
             ));
         }
     }
+    names.draw(&mut layer, ctx, &on);
     cv.draw(&layer, 0.0, top, 1.0);
     let whole = Bx { w: b.w, h: top + h };
-    offline_mark(cv, ctx, whole, details_missing(fr(ctx)).unwrap_or(off));
+    offline_mark(
+        cv,
+        ctx,
+        whole,
+        &details_missing(ctx).unwrap_or_else(|| ctx.own("map_made")),
+    );
     doubts.mark(cv, ctx, whole);
     if !placed {
         return drawn(Some(doubts.note().unwrap_or_else(|| {
@@ -1260,33 +1399,21 @@ fn rings_of(shape: &Value) -> Vec<Vec<(f64, f64)>> {
 /// A shape map's areas, coloured by its data.
 pub(crate) fn shape_map(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) -> MapOut {
     let sm = get(v, "shape_map");
-    let title = if fr(ctx) { "Carte de formes" } else { "Shape map" }.to_string();
+    let title = ctx.own("shape_map");
     let shapes = arr(get(sm, "shapes"));
     if shapes.is_empty() {
         let err = sk(sm, "error");
         let (line, note) = match sk(sm, "source") {
             "custom" => (
-                if fr(ctx) {
-                    format!("La carte personnalisée est illisible : {}", clip(err, 80))
-                } else {
-                    format!("The custom map cannot be read: {}", clip(err, 80))
-                },
+                ctx.own("shape_map_unreadable").replace("{why}", &clip(err, 80)),
                 format!("the custom map cannot be read: {}", clip(err, 300)),
             ),
             "url" => (
-                if fr(ctx) {
-                    "Les cartes chargées depuis une URL ne sont pas récupérées hors ligne".to_string()
-                } else {
-                    "Maps from a URL are not fetched offline".to_string()
-                },
+                ctx.own("shape_map_url"),
                 "the map comes from a URL: not fetched".to_string(),
             ),
             _ => (
-                if fr(ctx) {
-                    "Choisissez Pays du monde (Natural Earth) ou ajoutez une carte personnalisée".to_string()
-                } else {
-                    "Choose World countries (Natural Earth) or add a custom map".to_string()
-                },
+                ctx.own("shape_map_choose"),
                 "Desktop's built-in shape maps are Microsoft's map data, not part of BIcraft: choose World \
                  countries (Natural Earth) or add a custom TopoJSON or GeoJSON map (shape_map.set_map)"
                     .to_string(),
@@ -1294,6 +1421,15 @@ pub(crate) fn shape_map(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, f: &Fmt
         };
         return placeholder(cv, b, ctx, &[title, line], note);
     }
+    // areas past those drawn: said under the map
+    let past = shapes.len().saturating_sub(MAX_SHAPES);
+    let b = match past {
+        0 => b,
+        _ => {
+            let count = (title.clone(), format!("{MAX_SHAPES} / {}", shapes.len()));
+            crate::past::warned(cv, ctx, b, &ctx.t("lacks_items", "Items missing"), &[count])
+        }
+    };
     let cols = &ds.cols;
     let ci = cols.iter().position(|c| c.rc == Rc::Cat);
     let li = col_at(cols, "Series");
@@ -1324,7 +1460,7 @@ pub(crate) fn shape_map(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, f: &Fmt
     };
     let (top, h) = (lt, (b.h - lt - lb).max(1.0));
     // projection: degrees when every coordinate is a longitude and a latitude
-    let all: Vec<Vec<Vec<(f64, f64)>>> = shapes.iter().take(MAX_MARKS).map(rings_of).collect();
+    let all: Vec<Vec<Vec<(f64, f64)>>> = shapes.iter().take(MAX_SHAPES).map(rings_of).collect();
     let geo = all
         .iter()
         .flatten()
@@ -1357,7 +1493,7 @@ pub(crate) fn shape_map(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, f: &Fmt
     // each shape's row: the first of its keys that a location matches
     let shape_rows: Vec<Option<usize>> = shapes
         .iter()
-        .take(MAX_MARKS)
+        .take(MAX_SHAPES)
         .map(|shape| {
             arr(get(shape, "keys"))
                 .iter()
@@ -1483,7 +1619,7 @@ pub(crate) fn shape_map(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, f: &Fmt
     // the locations that are on no area
     let keys: std::collections::HashSet<String> = shapes
         .iter()
-        .take(MAX_MARKS)
+        .take(MAX_SHAPES)
         .flat_map(|s| arr(get(s, "keys")))
         .filter_map(Value::as_str)
         .map(|k| k.trim().to_lowercase())

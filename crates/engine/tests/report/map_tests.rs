@@ -898,7 +898,7 @@ fn the_packaged_map_moves_and_selects() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let got: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
     let want = json!({
-        "landing": ["BIcraft Map", "Add fields to Location to draw this visual."],
+        "landing": ["BIcraft Map", "No data yet. This visual is drawn from fields in Location."],
         "labels": ["Place: France, Sales: 11", "Place: Spain, Sales: 7"],
         "buttons": ["Zoom in", "Zoom out"], "wheel": [true, false],
         "moved_buttons": ["Back to the whole map", "Zoom in", "Zoom out"],

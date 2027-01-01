@@ -977,3 +977,43 @@ fn type_steps_over_a_parquet_file_give_the_evaluators_values() {
     assert!(&fast == slow);
     assert_eq!(slow.last(), Some(&CellValue::Null));
 }
+
+/// Files read side by side give their rows, and tell what was read, in the order of the list; an error in one of them is
+/// the evaluator's.
+#[test]
+fn many_small_files_are_combined_in_their_order() {
+    let dir = TempDir::new("many-small");
+    let mut names = Vec::new();
+    for i in 0..40 {
+        let name = dir.join(format!("{:02}.csv", (i * 7) % 40));
+        // (one of them is not small)
+        let rows = if i == 11 { 900 } else { i % 5 };
+        let text: String = (0..rows).map(|row| format!("{}\n", i * 1000 + row)).collect();
+        std::fs::write(&name, format!("N\n{text}")).unwrap();
+        names.push(name);
+    }
+    let table = |p: &std::path::PathBuf| {
+        let p = p.to_string_lossy().replace('\\', "/");
+        format!("Table.PromoteHeaders(Csv.Document(File.Contents(\"{p}\")))")
+    };
+    let tables: Vec<String> = names.iter().map(table).collect();
+    let q = format!(
+        "Table.TransformColumnTypes(Table.Combine({{{}}}), {{{{\"N\", Int64.Type}}}})",
+        tables.join(", ")
+    );
+    let trace = crate::stamp::Trace::new();
+    let mut opts = small_caps(&dir);
+    opts.trace = Some(trace.clone());
+    let mut got = Vec::new();
+    let mut sink = |chunk: crate::Chunk| -> Result<(), Error> {
+        got.extend(chunk.into_columns().remove(0).values.into_cells());
+        Ok(())
+    };
+    let read = fast_chunks(&q, &opts, &mut sink).unwrap();
+    assert!(matches!(read, Chunked::Streamed { rows: 979, .. }), "{read:?}");
+    let rows = |i: i64| if i == 11 { 900 } else { i % 5 };
+    let expected = (0..40).flat_map(|i| (0..rows(i)).map(move |row| CellValue::Int(i * 1000 + row)));
+    assert_eq!(got, expected.collect::<Vec<_>>());
+    let told: Vec<_> = trace.sources().into_iter().map(|(_, path, _)| path).collect();
+    assert_eq!(told, names);
+}

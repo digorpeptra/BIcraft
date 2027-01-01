@@ -399,7 +399,7 @@ fn two_branches_of_a_project_are_tried_then_merged_by_git() {
     let place = |key: &str, to: u32| {
         format!(r#"visual.set_position={{"page":"Page 1","visual":"{name}","{key}":{to}}}"#)
     };
-    // the lines of docs/dev/diff.md, "Set up git"
+    // the lines of docs/diff.md, "Merge two branches"
     std::fs::write(
         dir.join(".gitattributes"),
         "*.tmdl merge=bicraft\n**/*.Report/**/*.json merge=bicraft\n",
@@ -457,7 +457,7 @@ fn two_branches_of_a_project_are_tried_then_merged_by_git() {
         "{out}"
     );
     assert_eq!(status(), "", "the repository is only read");
-    // the same position on both branches, and a measure under a name the other branch changed
+    // the same position on both branches, and a measure that reads one the other branch renamed
     edit(
         &project,
         &[
@@ -468,15 +468,14 @@ fn two_branches_of_a_project_are_tried_then_merged_by_git() {
     commit("main again");
     let (code, out, err) = tried(&["-o", "merged"]);
     assert_eq!(code, Some(1), "{out}{err}");
-    for want in [
-        "visual.json: position: x",
-        "    ours:   90",
-        "    theirs: 40",
-        "bicraft: ERROR after the merge: measure `Double` of table `Sales`",
-        "ours renamed measure 'Sales'[Total] to measure 'Sales'[Revenue]",
-    ] {
+    for want in ["visual.json: position: x", "    ours:   90", "    theirs: 40"] {
         assert!(err.contains(want), "{want} in\n{err}");
     }
+    assert!(!err.contains("ERROR after the merge"), "{err}");
+    assert!(
+        out.contains("followed: ours renamed measure 'Sales'[Total] to measure 'Sales'[Revenue]"),
+        "{out}"
+    );
     assert!(dir.join("merged/Shop.Report").is_dir());
     std::fs::remove_dir_all(dir.join("merged")).unwrap();
     let (code, out, _) = tried(&["--json", "--on-conflict", "ours"]);

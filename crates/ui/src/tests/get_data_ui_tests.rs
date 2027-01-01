@@ -21,7 +21,7 @@ use crate::registry::Tab as RTab;
 use crate::shell::Caps;
 
 /// A folder of our own with a CSV file and a JSON file.
-fn sources(tag: &str) -> crate::tempdir::TempDir {
+pub(super) fn sources(tag: &str) -> crate::tempdir::TempDir {
     let dir = crate::tempdir::TempDir::new(&format!("ui-get-data-{tag}"));
     std::fs::write(dir.join("sales.csv"), "Product,Amount\nBike,100\nCar,1000\n").unwrap();
     std::fs::write(
@@ -2747,6 +2747,7 @@ fn tree_app(lang: &str) -> Harness<'static, App> {
         cube_source: Value::Null,
         cubes: Default::default(),
         focus_first: false,
+        expand_records: false,
     });
     steps(&mut h, 3);
     h

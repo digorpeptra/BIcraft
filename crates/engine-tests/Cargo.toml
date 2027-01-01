@@ -9,9 +9,9 @@ repository.workspace = true
 rust-version.workspace = true
 # The files are in `crates/engine/tests/`. A profile sets one optimisation level for a whole package:
 # in `bicraft-engine`, which the tests need optimised, the code of the tests themselves was too, for
-# three times the processor time (docs/dev/ci.md, "The engine's tests, a package of their own").
+# three times the processor time (docs/dev/checks.md, "The engine's tests are a package of their own").
 # Every binary links the whole engine again (130 MB each), so the small files of `tests/` are
-# modules of the binaries below (docs/dev/ci.md, "Where engine tests go"). A file no binary holds fails
+# modules of the binaries below (docs/dev/checks.md, "Where engine tests go"). A file no binary holds fails
 # `every_test_file_is_in_a_binary` (tests/commands/binaries_tests.rs).
 autotests = false
 

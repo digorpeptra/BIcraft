@@ -1,4 +1,4 @@
-# Nightly: what the gate leaves out to stay near ten minutes (docs/ci.md).
+# Nightly: what the gate leaves out to stay near ten minutes (docs/dev/checks.md).
 #
 # - heavy (Linux, Windows): `cargo xtask heavy`, the heavy tests of xtask/src/heavy.rs (big-volume
 #   variants of gate tests) and the gate's fuzz and differential loops run longer, in three parts;

@@ -16,7 +16,7 @@ import { boundRoles, flagOf, mayNotAdd, objectValue, rowFormat } from "./runtime
 import { turnRoot } from "./runtime/direction";
 import { formatValue } from "./runtime/format";
 import { Interactions, Target } from "./runtime/interactions";
-import { landingText, showLanding, showMessage } from "./runtime/landing";
+import { landingText, noDataText, showLanding, showMessage } from "./runtime/landing";
 import { Framed, autoTitle } from "./runtime/frame";
 import { LegendScroll } from "./runtime/legend";
 import { HostTheme, decorate, freshData, hostTheme, iconElement, lookSvg, motionAllowed, runOf, runShape, svgOf } from "./runtime/paint";
@@ -30,7 +30,7 @@ import { TooltipItem, tooltipText } from "./runtime/tooltips";
 import { Unchanged } from "./runtime/unchanged";
 
 /** Most elements drawn. */
-const MAX_PRIMS = 20000;
+const MAX_PRIMS = 40000;
 
 /** A role's column of the categorical data view. */
 export interface RoleColumn {
@@ -453,7 +453,7 @@ export abstract class PackVisual {
     protected pane(cards: Card[], tail?: Card[]): any {
         const k = this.look();
         const all = withText(cards, this.locale, this.textShown(this.text(), k)).concat(tail || []);
-        return model(withLook(all, this.locale, k, this.paletteOption(), objectValue(this.dataView, "style", "direction", "")));
+        return model(withLook(all, this.locale, k, this.paletteOption(), objectValue(this.dataView, "style", "direction", ""), this.frame.lost));
     }
 
     /** Called with each update before drawing. */
@@ -477,7 +477,7 @@ export abstract class PackVisual {
             this.sheet.none();
         }
         if (bound.length === 0) {
-            showLanding(this.root, this.title(), landingText(this.locale, this.required().map((r) => word(this.locale, r.label))));
+            showLanding(this.root, this.title(), noDataText(this.locale, this.required().map((r) => word(this.locale, r.label))));
             return;
         }
         if (missing.length > 0) {
@@ -506,6 +506,7 @@ export abstract class PackVisual {
         input.unread = unreadOf(this.dataView);
         input.notAdding = notAdding(this.dataView);
         const out = this.turn(input, said(input, this.w, this.h, this.maxRows(), (i, w, h) => this.layout(i, w, h)));
+        this.frame.told(out.zones);
         const shape = svgOf(this.w, this.h, this.sheet.name);
         lookSvg(shape, motionAllowed(lookFlat(input.options, input.theme).motion, contrast !== null), this.fresh, out.prims.length, rtl);
         this.fresh = false;

@@ -121,6 +121,59 @@ fn a_project_saves_and_reopens_its_query_tabs_byte_for_byte() {
     );
 }
 
+/// G81: a report over a published model keeps the tabs in its own folder; its project has no model whose
+/// scripts could be kept, so those are told and nothing else of the save is lost.
+#[test]
+fn a_report_over_a_published_model_keeps_its_query_tabs_in_its_own_folder() {
+    let tmp = TempDir::new("engine-dax-queries-thin");
+    let mut s = shop();
+    let path = tmp.join("Shop.pbip");
+    run(
+        &mut s,
+        "file.save_as",
+        json!({"path": path, "format": "pbip-tmdl"}),
+    );
+    std::fs::remove_dir_all(tmp.join("Shop.SemanticModel")).unwrap();
+    std::fs::write(
+        tmp.join("Shop.Report/definition.pbir"),
+        r#"{"version": "4.0", "datasetReference": {"byConnection": {"connectionString": "semanticmodelid=x"}}}"#,
+    )
+    .unwrap();
+    let dir = tmp.join("Shop.Report/DAXQueries");
+    std::fs::create_dir_all(dir.join(".pbi")).unwrap();
+    std::fs::write(dir.join("Totals.dax"), "EVALUATE {1}").unwrap();
+    std::fs::write(dir.join("Query 2.dax"), "EVALUATE {2}").unwrap();
+    std::fs::write(
+        dir.join(".pbi/daxQueries.json"),
+        r#"{"version": "1.0.0", "tabOrder": ["Totals", "Query 2"], "defaultTab": "Query 2"}"#,
+    )
+    .unwrap();
+
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": path}));
+    let q = run(&mut s, "dax.queries", json!({}));
+    assert_eq!(q["tabs"][0], json!({"name": "Totals", "text": "EVALUATE {1}"}));
+    assert_eq!(q["default_tab"], "Query 2");
+    assert_eq!(q["saved_in"], "project");
+
+    run(&mut s, "dax.set_queries", tabs());
+    let r = run(
+        &mut s,
+        "tmdl.set_scripts",
+        json!({"tabs": [{"name": "One", "text": "createOrReplace"}]}),
+    );
+    assert_eq!(r["saved_in"], "session");
+    let r = run(&mut s, "file.save", json!({}));
+    assert!(
+        r["warnings"].to_string().contains("TMDL scripts tabs are kept"),
+        "{r}"
+    );
+    assert_eq!(s.snapshot()["dirty"]["queries"], false);
+    assert_eq!(files(&dir)[1].1, b"EVALUATE\r\n    Sales\r\n");
+    assert!(!tmp.join("Shop.SemanticModel").exists());
+    assert!(!tmp.join("Shop.Report/TMDLScripts").exists());
+}
+
 #[test]
 fn a_package_keeps_its_query_tabs_for_the_session() {
     let tmp = TempDir::new("engine-dax-queries-pbix");

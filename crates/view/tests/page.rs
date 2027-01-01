@@ -2003,7 +2003,7 @@ fn a_scrolled_table_of_the_page_keeps_its_longest_values_whole() {
 }
 
 /// A pie draws the first rows, a chart its first 60 series, a matrix its first 60 column members
-/// and 2,000 rows: the page says what is left out (docs/dev/drawing-limits.md).
+/// and 2,000 rows: the page says what is left out (docs/dev/render.md, "Limits of the built-in charts").
 #[test]
 fn the_page_says_what_its_limits_leave_out() {
     let none = serde_json::json!({});

@@ -14,6 +14,8 @@
 
 import { Out, PAD, cellLabel, cellNum, cellText, dressed, fit, highlighted, hlNum, langOf, lookOfInput, optBool, optColor, optNum, optionsOf, outlined, poly, rect, rowsOf, shownOr, text, textIn, est } from "./kit";
 import { block, bold, color as colorOf, dim, part, pushCard, textW, ledBy } from "./runtime/style";
+import { namedInks } from "./runtime/named";
+import { inked } from "./runtime/contrast";
 import { Cut, MAX_ROWS, cut, nothing, sums } from "./runtime/cuts";
 import { snug, wholeOrCut, wide, wrapped } from "./runtime/clear";
 import { nameIn } from "./runtime/room";
@@ -583,12 +585,13 @@ export function layoutSankey(input: any, w: number, h: number): Out {
     // twelve), else the look's palette colour by its order seen; its links coloured by it follow
     const named = namedColors(o);
     k = ledBy(k, nodes.map((n) => n.label));
+    const byName = namedInks(k);
     const color = (i: number) => {
         const n = nodes[i];
         if (n && n.name in named) {
             return named[n.name];
         }
-        return i < NODE_COLORS ? optColor(o, "nodeColor" + (i + 1), colorOf(k, i)) : colorOf(k, i);
+        return byName(n ? n.label : "", i < NODE_COLORS ? optColor(o, "nodeColor" + (i + 1), colorOf(k, i)) : colorOf(k, i));
     };
     pushCard(p, k, w, h);
     // each ribbon's column-to-column pieces, their bounding boxes first: the labels keep clear
@@ -658,11 +661,12 @@ export function layoutSankey(input: any, w: number, h: number): Out {
             continue;
         }
         // highlighted: the full ribbon dimmed and its highlighted part along its top edge
-        p.push(dim(full));
+        // (in high contrast the one an outline, the other filled)
+        p.push(inked(dim(full), "empty"));
         const hv = part(l.value, l.hl);
         if (hv !== null) {
             out.hits.push(Object.assign({}, hit, { prim: p.length }));
-            p.push(poly(ribbon(hv * ky), fill, opacity));
+            p.push(inked(poly(ribbon(hv * ky), fill, opacity), "hatch", 0));
         }
     }
     for (const i of drawn) {

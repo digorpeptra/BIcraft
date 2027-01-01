@@ -1,5 +1,5 @@
 //! What the aggregations that need every value of a group (a median, a percentile, a deviation, a
-//! sum of doubles) read from the rows of each value (`docs/dev/storage-engine.md`, "Rows per value";
+//! sum of doubles) read from the rows of each value (`docs/dev/engine.md`, "Rows per value, medians and percentiles";
 //! G490): a histogram, or lists where most of its places would be empty.
 //! Role: aggregate column value (fast-path)
 //!

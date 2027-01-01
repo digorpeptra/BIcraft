@@ -13,6 +13,7 @@
 //! from, else one made on the first use.
 
 use bicraft_dax::TokenKind;
+use bicraft_model::NameCase;
 use bicraft_model::{Annotation, DataType, Measure, SemanticModel, Table};
 use bicraft_report::FieldRef;
 use serde_json::{Map, Value, json};
@@ -91,7 +92,7 @@ fn column<'a>(t: &'a Table, p: &Value, key: &str, usual: &str) -> Result<Option<
     let named = |n: &str| {
         t.columns
             .iter()
-            .find(|c| !c.is_row_number() && c.name.eq_ignore_ascii_case(n))
+            .find(|c| !c.is_row_number() && c.name.same_name(n))
     };
     match opt_str(p, key)? {
         Some(n) => {
@@ -124,7 +125,7 @@ fn calendar(m: &SemanticModel, axis: Option<&FieldRef>, p: &Value) -> Result<(St
         Some(FieldRef::Column { table, column }) => Some((table, column)),
         _ => None,
     };
-    let of = |table: &str| m.tables.iter().find(|t| t.name.eq_ignore_ascii_case(table));
+    let of = |table: &str| m.tables.iter().find(|t| t.name.same_name(table));
     let dated = |table: &str, column: &str| {
         of(table)
             .and_then(|t| t.column(column))
@@ -469,7 +470,7 @@ fn add_event(s: &mut Session, p: &Value) -> Result<Value, String> {
             let base = opt_str(p, "table")?.map_or("Events", str::trim).to_string();
             let name = std::iter::once(base.clone())
                 .chain((2..1000).map(|i| format!("{base} {i}")))
-                .find(|n| !m.tables.iter().any(|t| t.name.eq_ignore_ascii_case(n)))
+                .find(|n| !m.tables.iter().any(|t| t.name.same_name(n)))
                 .ok_or("every name for the table of events is taken")?;
             (name, PARTS.map(|(k, c)| (k, c.to_string())).to_vec())
         }

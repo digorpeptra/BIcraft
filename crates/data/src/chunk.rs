@@ -466,6 +466,19 @@ impl Chunk {
         self.columns
     }
 
+    /// The columns as a table without a row, as a load whose rows went to a sink gives them.
+    pub fn without_rows(&self) -> Result<TableData, Error> {
+        let columns = self.columns.iter().map(|c| ColumnData {
+            name: c.name.clone(),
+            data_type: c.data_type,
+            values: Vec::new(),
+        });
+        let mut table = TableData::new(columns.collect())?;
+        table.set_date_kinds(self.date_kinds.clone());
+        table.set_left_out(self.left_out.clone());
+        Ok(table)
+    }
+
     /// The same rows as a [`TableData`], one cell per row.
     pub fn into_table(self) -> Result<TableData, Error> {
         let columns: Vec<ColumnData> = self

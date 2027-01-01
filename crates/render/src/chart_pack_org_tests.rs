@@ -393,3 +393,29 @@ fn a_tree_of_too_many_nodes_keeps_its_top() {
         "{note}"
     );
 }
+
+/// What an org chart writes in a box goes with it when another selection dims the box: its texts, its bar and its
+/// avatar (G114); its button stays.
+#[test]
+fn a_box_is_dimmed_with_its_texts() {
+    let rows = json!([["a", null, "Ada", 5], ["b", "a", "Bo", 3], ["c", "a", "Cy", 2]]);
+    let out = super::layout(
+        "org",
+        &json!({"rows": rows, "highlights": [5, 3, null]}),
+        500.0,
+        300.0,
+    );
+    for (name, row) in [("Ada", 0), ("Bo", 1), ("Cy", 2)] {
+        let at = out
+            .prims
+            .iter()
+            .position(|p| p.json()["text"] == name)
+            .unwrap_or_else(|| panic!("no {name}"));
+        let hit = out.hits.iter().find(|h| h["row"] == row && h["toggle"].is_null());
+        let hit = hit.unwrap_or_else(|| panic!("no box of {name}"));
+        assert!(
+            hit["more"].as_array().is_some_and(|l| l.contains(&json!(at))),
+            "{name}, primitive {at}: {hit}"
+        );
+    }
+}

@@ -119,6 +119,19 @@ pub(super) fn scrub(v: &mut Value, prefixes: &[String]) {
     }
 }
 
+/// Whether [`scrub`] may have something to rewrite in the value whose compact JSON is `json`: one of its strings
+/// holds a prefix, as it is or written in a JSON text of its own.
+pub(super) fn named_in(json: &str, prefixes: &[String]) -> bool {
+    prefixes.iter().any(|p| {
+        let doubled = p.replace('\\', "\\\\");
+        [p, &doubled].into_iter().any(|t| {
+            let written = serde_json::to_string(t).unwrap_or_default();
+            let inside = written.strip_prefix('"').and_then(|w| w.strip_suffix('"'));
+            inside.is_none_or(|w| json.contains(w))
+        })
+    })
+}
+
 /// The workspace folder's spellings, then the server root's.
 pub(super) fn workspace_prefixes(dir: &Path, root: &Path) -> Vec<String> {
     let mut p = prefixes(dir);
@@ -154,6 +167,18 @@ mod tests {
         assert_eq!(v["list"][2], "demo2\\x");
         assert_eq!(v["k"], 1);
         assert_eq!(v["n"], 3);
+        // what is told of the compact JSON is what each text says
+        for (text, named) in [
+            (r"C:\srv\root\demo\a.bim", true),
+            ("see C:/srv/root/demo", true),
+            (r#"{"saved":"C:\\srv\\root\\demo"}"#, true),
+            (r"C:\srv\ro", false),
+            ("", false),
+        ] {
+            let of = |v: Value| named_in(&serde_json::to_string(&v).unwrap(), &p);
+            assert_eq!(of(json!({"rows": [[text]]})), named, "{text}");
+            assert_eq!(of(json!({ text: 1 })), named, "{text}");
+        }
         // a tool result's text: JSON with escaped backslashes
         let inner = json!({"saved": r"C:\srv\root\demo\out\a.bim"});
         let mut v =

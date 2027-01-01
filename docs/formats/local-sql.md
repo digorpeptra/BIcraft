@@ -48,8 +48,10 @@ One statement, one trailing `;` allowed, `--` and `/* */` comments:
 | DuckDB's `FROM t`, `FROM t SELECT …` | the `FROM` first, `*` when there is no list (2026-12-23) |
 | DuckDB's `database.schema.table`, `CREATE OR REPLACE VIEW`, a view naming its first columns only | as people type views, which DuckDB records as typed ([duckdb.md](duckdb.md#as-a-data-source); 2026-12-23) |
 | `UNION [ALL]`, `INTERSECT`, `EXCEPT`; DuckDB's `INTERSECT ALL`, `EXCEPT ALL` | parts in parentheses too, as DuckDB records views ([Set operators](#set-operators); 2026-12-23) |
+| DuckDB's `UNION [ALL] BY NAME` | the columns put together by their names, letter case aside, those of the first part first; NULL where a part has none; each name once in a part |
 | DuckDB's `QUALIFY` | a condition on window functions, which may name the results; not in an aggregate query (2026-12-23) |
 | DuckDB's `* EXCLUDE (a, b)`, `t.* EXCLUDE a` | an error when a name is not a column (2026-12-23) |
+| DuckDB's `* REPLACE (expr AS a)`, `* RENAME (a AS b)` | in this order after `EXCLUDE`; the column keeps its place, a replaced one the name as written in the list; refused: `REPLACE` of a name two tables of the query have |
 | DuckDB's `ORDER BY ALL [DESC] [NULLS …]` | every result column, left to right (2026-12-23) |
 | SQLite's `x COLLATE name` | `BINARY`, `NOCASE`, `RTRIM` ([Collations](#collations); 2026-12-23) |
 | `ORDER BY … [ASC \| DESC] [NULLS FIRST \| LAST]` | expressions, result positions, result names |
@@ -63,15 +65,15 @@ One statement, one trailing `;` allowed, `--` and `/* */` comments:
 | Literals | numbers, `'text'`, `NULL`, `TRUE`, `FALSE`; DuckDB's `DATE '…'`, `TIME '…'`, `TIMESTAMP '…'` (a `CAST` of the text) and `INTERVAL` ([INTERVAL arithmetic](#interval-arithmetic)) |
 
 Refused by name: other statements, `WITH RECURSIVE` (and a `WITH` name its own query names),
-SQLite's `EXCEPT ALL` and `INTERSECT ALL` (no such syntax there), `UNION BY NAME`, `LATERAL`, a subquery of more than one column in `IN` or as a value, row
+SQLite's `EXCEPT ALL` and `INTERSECT ALL` (no such syntax there), `LATERAL`, a subquery of more than one column in `IN` or as a value, row
 values, a correlated subquery in an aggregate query's result or `HAVING`, window functions outside
 the result, `ORDER BY` and `QUALIFY` of a query without aggregates, `RANGE` frames with offsets,
 `IGNORE NULLS`, `DISTINCT` and `ORDER BY` inside an aggregate over a window, `GROUP BY ALL` in
-SQLite or over `*`, `* REPLACE`, `* RENAME`, `COLLATE` in DuckDB, `ESCAPE`, `GLOB`, `REGEXP`, `IS`
+SQLite or over `*`, `COLLATE` in DuckDB, `ESCAPE`, `GLOB`, `REGEXP`, `IS`
 other than `IS [NOT] NULL`, parameters, table functions, other functions and casts, blob and escaped
 string literals, typed literals in SQLite, `LIMIT a, b`, and, in an aggregate query, a column neither
 grouped nor aggregated (SQLite would take it from an arbitrary row). A DuckDB `Odbc.Query` result
-column without `AS` that holds a window function, a subquery, a number with an exponent or another
+column without `AS` that holds a number with an exponent or another
 construct whose printing is not listed in [Names](#names) is refused naming it; a view's columns
 take the names DuckDB recorded for the view.
 
@@ -212,7 +214,7 @@ and in DuckDB by the expression printed back as DuckDB v1.5.6 prints it (its ans
 | `-x`, `+x` | `-(x)`, `+(x)`; a sign before a sign refused |
 | `a op b` | `(a op b)`, with `<>` as `!=` and `==` as `=`; `LIKE`, `NOT LIKE`, `ILIKE`, `NOT ILIKE` as `~~`, `!~~`, `~~*`, `!~~*` |
 | `a AND b AND c`, `OR` alike | flat: `(a AND b AND c)` |
-| `NOT x`, `x IS [NOT] NULL` | `(NOT x)`, `(x IS NULL)`, `(x IS NOT NULL)` |
+| `NOT x`, `x IS [NOT] NULL` | `(NOT x)`, `(x IS NULL)`, `(x IS NOT NULL)`; `NOT` of a comparison is the comparison turned round: `NOT a = b` as `(a != b)`, `NOT a < b` as `(a >= b)`, `NOT (a IN (1))` as `(a NOT IN (1))` |
 | `x [NOT] IN (a, b)` | `(x IN (a, b))`, `(x NOT IN (a, b))` |
 | `x [NOT] BETWEEN a AND b` | `(x BETWEEN a AND b)`, `(NOT (x BETWEEN a AND b))` |
 | `CASE WHEN c THEN v … [ELSE e] END` | `CASE  WHEN (c) THEN (v) … ELSE e END` (two spaces, `ELSE NULL` when left out); `CASE x WHEN y` as `WHEN ((x = y))` |
@@ -221,8 +223,12 @@ and in DuckDB by the expression printed back as DuckDB v1.5.6 prints it (its ans
 | `DATE 'text'`, `TIMESTAMP 'text'` | `CAST('text' AS "DATE")`, `CAST('text' AS TIMESTAMP)` |
 | `INTERVAL n unit` | the function DuckDB makes of it: `to_days(CAST(trunc(CAST(n AS DOUBLE)) AS INTEGER))` (`to_millennia`, `to_centuries`, `to_decades`, `to_years`, `to_quarters`, `to_months`, `to_weeks` alike), `AS BIGINT` for `to_hours`, `to_minutes` and `to_microseconds`, `to_seconds(CAST(n AS DOUBLE))` and `to_milliseconds` alike; `INTERVAL 'text'` as `CAST('text' AS INTERVAL)` |
 | functions | `name(arg, …)`, the name lower-cased, except `COALESCE` (also for `IFNULL`), `"nullif"`, `"replace"`, `"year"`, `"month"`, `"day"`, `main."substring"`, `main."trim"` and `count_star()` for `COUNT(*)` |
+| `f(x) OVER (…)` | `f(x) OVER (PARTITION BY a ORDER BY b DESC frame)`: `ASC` and `NULLS …` only as written, `count()` for `COUNT(*)`, the default frame left out, a `RANGE` frame over everything as `ROWS`, a window named in `WINDOW` written out |
+| `(query)`, `EXISTS (query)` | the query printed whole in parentheses: keywords in capitals, `INNER JOIN … ON ((…))`, conditions in parentheses |
+| `x IN (query)`, `x NOT IN (query)` | `(x = ANY(query))`, `(NOT (x = ANY(query)))` |
 
-A window function or a subquery without `AS` is refused naming it. A SQLite view's column list
+The rows of windows and queries were checked with `localsql-queries10.sql`; one in a `*` that changes
+several columns is refused. A SQLite view's column list
 renames its columns; a DuckDB view's columns are named as DuckDB recorded them. Two result
 columns with one name are an error (M tables need distinct names).
 
@@ -403,4 +409,6 @@ same way, are in `localsql-answers4.json`, which the answer test reads too.
 `localsql-queries6.sql` and `localsql-queries7.sql` (2026-12-23) add the set operators, `USING`,
 `QUALIFY`, `EXCLUDE`, `ORDER BY ALL`, what an aggregate takes, INTERVAL values and typed literals,
 their answers recorded the same way. The SQLite statements with set operators, collations and the
-rest run in SQLite 3.55.0 at test time as the others do.
+rest run in SQLite 3.55.0 at test time as the others do. `localsql-queries10.sql` adds `BY NAME`,
+`* REPLACE`, `* RENAME` and the names of windows, subqueries and `NOT`; its answers were recorded by
+the v1.5.6 package of PyPI.

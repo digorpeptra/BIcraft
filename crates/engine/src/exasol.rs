@@ -82,10 +82,8 @@ pub(crate) fn connector(s: &Session) -> Result<Arc<ExasolConnector>, String> {
         None => Settings::from_env()?,
     };
     let store = s.exasol_credentials.clone();
-    Ok(Arc::new(ExasolConnector::new(
-        Arc::new(move |server: &str| credential(&store, server)),
-        settings,
-    )))
+    let c = ExasolConnector::new(Arc::new(move |server: &str| credential(&store, server)), settings);
+    Ok(Arc::new(c.with_told(crate::call_scope::told_now())))
 }
 
 /// `source.credentials {kind: exasol, server, user, password?, authentication?, clear?}`.

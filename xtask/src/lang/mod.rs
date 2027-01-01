@@ -36,6 +36,9 @@ const SOURCES: &[&str] = &[
     "apps/bicraft-web/src",
 ];
 
+/// What each DAX function does, shown beside its name as a formula is typed.
+const FUNCTIONS: &str = "crates/dax/src/catalog/descriptions.rs";
+
 /// A phrase of the interface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Phrase {
@@ -270,6 +273,8 @@ fn sources(root: &Path) -> Result<Vec<(String, String)>, String> {
             }
         }
     }
+    let text = std::fs::read_to_string(root.join(FUNCTIONS)).map_err(|e| format!("{FUNCTIONS}: {e}"))?;
+    out.push((FUNCTIONS.to_string(), text));
     out.sort();
     Ok(out)
 }

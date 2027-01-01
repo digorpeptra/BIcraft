@@ -341,6 +341,10 @@ impl Source for KeptSource {
         self.inner.may_hold_binary()
     }
 
+    fn whole_decimals(&mut self, path: &[String]) -> Result<Vec<String>, ConnectError> {
+        self.once("whole decimals", &path, |s| s.whole_decimals(path))
+    }
+
     fn durations(&mut self, path: &[String]) -> Result<Vec<String>, ConnectError> {
         self.once("durations", &path, |s| s.durations(path))
     }
@@ -464,6 +468,18 @@ impl Source for KeptSource {
 
     fn folds_not(&self) -> bool {
         self.inner.folds_not()
+    }
+
+    fn folds_moments(&self) -> bool {
+        self.inner.folds_moments()
+    }
+
+    fn folds_fractions(&self) -> bool {
+        self.inner.folds_fractions()
+    }
+
+    fn named_within(&mut self, path: &[String]) -> Result<Option<String>, ConnectError> {
+        self.once("within", &path, |s| s.named_within(path))
     }
 
     fn folds_union(&self) -> bool {

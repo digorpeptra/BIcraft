@@ -1,6 +1,6 @@
 //! Fuzz smoke test (M7.3): mutated `metadata.sqlitedb` images, and fixture rows edited at random,
 //! must give `Err` or a model, never a panic, a hang or an unbounded allocation. Mirrors the
-//! `metadata_sqlitedb` and `metadata_rows` cargo-fuzz targets (docs/dev/fuzzing.md).
+//! `metadata_sqlitedb` and `metadata_rows` cargo-fuzz targets (docs/dev/checks.md, "The smoke tests").
 
 use bicraft_metadata::{
     MetaValue, MetadataTables, apply_model_at, build_model, read_sqlitedb, tables_from_sqlitedb,

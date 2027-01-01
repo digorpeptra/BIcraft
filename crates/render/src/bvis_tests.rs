@@ -179,3 +179,28 @@ fn dumbbell_labels_follow_the_format_string() {
         "{t:?}"
     );
 }
+
+/// Where nothing can be drawn, a box plot counts its boxes: the values each is of are no thing the reader would
+/// see (G1016).
+#[test]
+fn a_box_plot_without_room_counts_its_boxes() {
+    use crate::own_sizes::{Data, TINY, input};
+    let v = input(
+        "box_plot",
+        Data {
+            items: 30,
+            long: false,
+            mixed: false,
+        },
+        false,
+        false,
+    );
+    let data = super::Data::from_json(&v["data"]);
+    let said: Vec<String> = TINY
+        .iter()
+        .flat_map(|[w, h]| layout_units("box_plot", &data, &v["opts"], *w, *h).unwrap().0)
+        .filter_map(|p| p.json()["text"].as_str().map(str::to_string))
+        .collect();
+    assert!(said.iter().any(|t| t.contains("30")), "{said:?}");
+    assert!(!said.iter().any(|t| t.contains("180")), "{said:?}");
+}

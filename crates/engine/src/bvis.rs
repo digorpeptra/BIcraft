@@ -602,12 +602,15 @@ pub const ROW_COLORS: &[(&str, &str, &str)] = &[
     ("gauge", "colors", "value"),
     ("gauge", "colors", "good"),
     ("gauge", "colors", "bad"),
+    ("ring", "colors", "default"),
+    ("card", "cards", "valueColor"),
     // what stands out in a visual identity, by a measure's rule (`identity::RULED`)
     ("bullet", "idAccent", "color"),
     ("dumbbell", "idAccent", "color"),
     ("waterfall", "idAccent", "color"),
     ("mekko", "idAccent", "color"),
     ("scatter", "idAccent", "color"),
+    ("ring", "idAccent", "color"),
 ];
 
 /// The colour properties a measure may set for the whole visual, evaluated once without its
@@ -619,6 +622,7 @@ const WHOLE_COLORS: &[(&str, &str, &str)] = &[
     ("gauge", "colors", "value"),
     ("gauge", "colors", "good"),
     ("gauge", "colors", "bad"),
+    ("card", "cards", "valueColor"),
 ];
 
 /// Whether a measure may set colour `object.property` of a visual of kind `kind` as a whole.

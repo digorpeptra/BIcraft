@@ -1,5 +1,6 @@
 //! The variance of numbers from their count, their sum and the sum of their squares, none of which has an error
-//! (`docs/dev/storage-engine.md`, "Deviations"; G1122): `n Σx² − (Σx)²` is a whole number of units, rounded once, then
+//! (`docs/dev/engine.md`, "Variances and deviations"; G1122): `n Σx² − (Σx)²` is a whole number of units, rounded
+//! once, then
 //! divided. It is the same whatever the order of the values, the number of threads and the way they are grouped, and the
 //! groups of one scan add up to those of another.
 //!
@@ -10,7 +11,7 @@
 //!
 //! Role: aggregate number (fast-path)
 
-use crate::exact::{Cut, Grid, parts};
+use crate::exact::{CellSums, Cut, Grid, RealSum, parts};
 use crate::pool;
 use crate::reals::{FEW_GROUPS, Held, RealValues, TURNS, blocks, counted_first};
 use crate::{
@@ -336,6 +337,109 @@ impl Spans {
         let sum: [u64; WIDE] = size_of_digits(&mut self.sum);
         let squares: [u64; WIDEST] = size_of_digits(&mut self.squares);
         variance::<WIDEST>(self.count, &sum, &squares, LEAST, sample)
+    }
+}
+
+/// Magnitudes between which the square of a number is two doubles ([`square`]); 0 is one of them.
+const SQUARED_FROM: f64 = 1.0e-130;
+const SQUARED_TO: f64 = 1.0e150;
+
+/// The square of `x` and what its rounding left: their sum is exact (Dekker, "A floating-point technique for extending the
+/// available precision", 1971).
+#[inline(always)]
+fn square(x: f64) -> (f64, f64) {
+    // (2^27 + 1: two halves of at most 26 bits)
+    const HALVES: f64 = 134_217_729.0;
+    let p = x * x;
+    let c = HALVES * x;
+    let high = c - (c - x);
+    let low = x - high;
+    (p, ((high * high - p) + 2.0 * (high * low)) + low * low)
+}
+
+/// The count, the sum and the sum of the squares of the numbers of many cells, without an error, of rows given a block at a
+/// time: what an expression gives, whose numbers nobody knows before.
+#[derive(Debug, Clone)]
+pub struct CellSquares {
+    sums: CellSums,
+    /// The sums of the squares, and of what their roundings left.
+    squares: [CellSums; 2],
+    made: [Vec<f64>; 2],
+}
+
+impl CellSquares {
+    /// Bytes a cell takes at most, but for values too far apart for 128 bits.
+    pub const CELL_MOST: usize = 3 * CellSums::CELL_MOST;
+
+    /// `cells` without a value.
+    pub fn new(cells: usize) -> CellSquares {
+        CellSquares {
+            sums: CellSums::new(cells),
+            squares: [CellSums::new(cells), CellSums::new(cells)],
+            made: [Vec::new(), Vec::new()],
+        }
+    }
+
+    /// Adds each of `values` to its cell of `cells`; one of a cell past the last is not counted. `false`: a value is no
+    /// number, or its square is out of range, and nothing was added.
+    pub fn add(&mut self, cells: &[u32], values: &[f64]) -> bool {
+        let [squares, rests] = &mut self.made;
+        squares.resize(values.len(), 0.0);
+        rests.resize(values.len(), 0.0);
+        let held = crate::wide::wide(
+            #[inline(always)]
+            || {
+                let mut held = true;
+                for ((x, p), e) in values.iter().zip(squares.iter_mut()).zip(rests.iter_mut()) {
+                    (*p, *e) = square(*x);
+                    let size = x.abs();
+                    held &= (size == 0.0) | ((size > SQUARED_FROM) & (size < SQUARED_TO));
+                }
+                held
+            },
+        );
+        if held {
+            self.sums.add(cells, values);
+            for (sums, made) in self.squares.iter_mut().zip(&self.made) {
+                sums.add(cells, made);
+            }
+        }
+        held
+    }
+
+    /// Adds the rows `other`, of as many cells, was given.
+    pub fn merge(&mut self, other: &mut CellSquares) {
+        self.sums.merge(&mut other.sums);
+        for (a, b) in self.squares.iter_mut().zip(&mut other.squares) {
+            a.merge(b);
+        }
+    }
+
+    /// The variance of the numbers of the cell `cell`, or that of a `sample` of others; `None`: there are none.
+    pub fn variance(&self, cell: usize, sample: bool) -> Option<f64> {
+        let (sum, count) = self.sums.sum(cell);
+        if count == 0 {
+            return None;
+        }
+        let mut all = Spans::new();
+        all.count = count;
+        let mut finite = sum.each_part(|size, power, less| {
+            put(
+                &mut all.sum,
+                size,
+                power.saturating_sub(LEAST).max(0) as usize,
+                less,
+            );
+        });
+        for of in &self.squares {
+            let squares: RealSum = of.sum(cell).0;
+            finite &= squares.each_part(|size, power, less| {
+                let by = power.saturating_sub(LEAST).saturating_sub(LEAST).max(0) as usize;
+                put(&mut all.squares, size, by, less);
+            });
+        }
+        // (the values were looked at as they came)
+        finite.then(|| all.variance(sample))
     }
 }
 

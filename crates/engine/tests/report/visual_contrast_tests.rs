@@ -40,22 +40,73 @@ fn both_drawers_mark_series_and_values_alike() {
 }
 
 #[test]
-fn both_drawers_mark_the_pairs_of_a_dumbbell_alike() {
-    let mut cases = Vec::new();
-    let mut rust = Vec::new();
-    for (name, kind, data, opts, w, h) in crate::bvis_tests::cases() {
-        if kind != "dumbbell" {
-            continue;
+fn both_drawers_mark_the_pairs_of_a_dumbbell_and_the_parts_of_a_bullet_alike() {
+    for (kind, mark) in [("dumbbell", "hollow"), ("bullet", "empty")] {
+        let mut cases = Vec::new();
+        let mut rust = Vec::new();
+        for (name, k, data, opts, w, h) in crate::bvis_tests::cases() {
+            if k != kind {
+                continue;
+            }
+            let (prims, _) = bvis::layout_units(kind, &bvis::Data::from_json(&data), &opts, w, h).unwrap();
+            rust.push((name.to_string(), inks(&prims)));
+            cases.push(json!({"data": data, "opts": opts, "w": w, "h": h}));
         }
-        let (prims, _) = bvis::layout_units(kind, &bvis::Data::from_json(&data), &opts, w, h).unwrap();
-        rust.push((name.to_string(), inks(&prims)));
-        cases.push(json!({"data": data, "opts": opts, "w": w, "h": h}));
+        assert!(rust.iter().any(|(_, v)| v.to_string().contains(mark)), "{kind}");
+        let lib = bicraft_engine::bvis::layout_script(kind).unwrap();
+        let body = "return M.layoutSaid(M.layout, M.dataFromJson(c.data), c.opts, c.w, c.h, {units: [], hits: []}).map(M.inkOf);";
+        if let Some(ts) = node(&lib, body, &cases) {
+            compare(&ts, &rust);
+        }
     }
-    assert!(rust.iter().any(|(_, v)| v.to_string().contains("hollow")));
-    let lib = bicraft_engine::bvis::layout_script("dumbbell").unwrap();
-    let body = "return M.layoutSaid(M.layout, M.dataFromJson(c.data), c.opts, c.w, c.h, {units: [], hits: []}).map(M.inkOf);";
-    if let Some(ts) = node(&lib, body, &cases) {
-        compare(&ts, &rust);
+}
+
+/// The part of a mark that another visual's selection highlights lies over the whole of it, dimmed. High contrast has no
+/// dimmed ink: there the whole is an outline, whatever the visual (G367). (A gauge says it by its own two lists, and a
+/// scatter's points have no part: those left out are outlined when they are wired.)
+#[test]
+fn a_highlighted_part_is_told_from_the_whole_without_colour() {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut errors = Vec::new();
+    let mut look = |name: &str, kind: &str, prims: &[spec::Prim]| {
+        let j: Vec<Value> = prims.iter().map(spec::Prim::json).collect();
+        for (i, two) in j.windows(2).enumerate() {
+            let opacity = |v: &Value| v["opacity"].as_f64().unwrap_or(-1.0);
+            let (whole, part) = (&two[0], &two[1]);
+            let over = whole["t"] == part["t"]
+                && whole["fill"].is_string()
+                && whole["fill"] == part["fill"]
+                && opacity(whole) > 0.0
+                && (opacity(whole) - 0.4 * opacity(part)).abs() < 0.011;
+            if !over {
+                continue;
+            }
+            seen.insert(kind.to_string());
+            let ink = |k: usize| prims[k].ink().json()["kind"].clone();
+            if ink(i) != "empty" || ink(i + 1) == "empty" {
+                errors.push(format!("{name}, {i}: {} then {}", ink(i), ink(i + 1)));
+            }
+        }
+    };
+    for (name, kind, input, w, h) in crate::chart_pack_tests::cases()
+        .into_iter()
+        .chain(crate::waterfall_gauge_tests::cases())
+    {
+        if !matches!(kind, "gauge" | "scatter") && !input["highlights"].is_null() {
+            look(name, kind, &chart_pack::layout(kind, &input, w, h).prims);
+        }
+    }
+    for (name, kind, data, opts, w, h) in crate::bvis_tests::cases() {
+        let data = bvis::Data::from_json(&data);
+        look(
+            name,
+            kind,
+            &bvis::layout_units(kind, &data, &opts, w, h).unwrap().0,
+        );
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+    for kind in ["bullet", "sankey", "mekko", "waterfall"] {
+        assert!(seen.contains(kind), "no highlighted part of a {kind}: {seen:?}");
     }
 }
 

@@ -44,12 +44,22 @@ looks wrong, this is where to find which source to check.
 You can change a formula inside the query and run it as often as you like: the report does not change. When
 you are happy with it, click the button above that formula, and it replaces the measure in the report.
 
+## Find out why it is slow
+
+Open **Optimize › Performance analyzer** and click **Time the measures**. Each measure of the file is
+calculated on its own, those no visual shows too, and the slowest comes first. Those marked *can be faster*
+unroll to the part of the formula that takes the time, and to what to write instead when one text gives the
+same figure: `SUM(Orders[Cost])` for `SUMX(Orders, Orders[Cost])`, for instance. Copy it, put it in the
+formula, and compare the figures before you save.
+
 ## The same with commands
 
 ```sh
 bicraft-cli run --file workbook.json
 bicraft-cli validate-dax "DIVIDE([Sales] - SUM(Orders[Cost]), [Sales])" --model Stores.pbip
 bicraft-cli usage Stores.pbip "[Sales]"
+bicraft-cli run --open Stores.pbip --cmd perf.measures
 ```
 
-The second command checks a formula without writing it anywhere. The third says where a measure is used.
+The second command checks a formula without writing it anywhere. The third says where a measure is used, the last
+how long each takes and what to write instead.

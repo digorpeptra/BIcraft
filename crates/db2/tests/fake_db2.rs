@@ -1070,3 +1070,28 @@ fn a_table_with_a_large_object_loads_its_other_columns() {
     assert_eq!(col(&t, "ID"), [CellValue::Int(7)]);
     assert_eq!(t.left_out(), ["DOC"]);
 }
+
+#[path = "../../../testsupport/told.rs"]
+mod told;
+
+/// Sources of one question, each with a connector of its own, ask the server for a table once between them.
+#[test]
+fn sources_of_a_question_ask_for_a_table_once() {
+    let srv = start();
+    told::a_question_describes_a_table_once(
+        &|told, right| {
+            let password = if right { PASSWORD } else { "not the password" };
+            let c = Arc::try_unwrap(connector(USER, password))
+                .ok()
+                .unwrap()
+                .with_told(told);
+            c.open(
+                "DB2.Database",
+                &[Arg::Text(srv.server()), Arg::Text(DATABASE.into())],
+            )
+            .unwrap()
+        },
+        &["SHOP.ORDERS"],
+        &|| srv.seen().queries.len(),
+    );
+}

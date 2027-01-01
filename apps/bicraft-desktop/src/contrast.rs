@@ -2,8 +2,8 @@
 //! when it is on at start, a window without a theme preference starts in the high-contrast
 //! theme with the report pages in high contrast
 //! ([`bicraft_ui::shell::Shell::system_high_contrast`]); when it changes while the app runs, the
-//! window follows ([`bicraft_ui::shell::Shell::system_contrast`], [`watch`]; docs/dev/desktop.md,
-//! "High contrast").
+//! window follows ([`bicraft_ui::shell::Shell::system_contrast`], [`watch`]; docs/dev/interface.md,
+//! "High contrast asked by the system").
 //!
 //! Windows keeps the setting of Settings › Accessibility › Contrast themes in the per-user value
 //! `HKCU\Control Panel\Accessibility\HighContrast` `Flags`, a decimal number whose bit 0 is the

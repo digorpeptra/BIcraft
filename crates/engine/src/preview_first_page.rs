@@ -8,6 +8,7 @@
 //!
 //! Role: decompress column (incremental)
 
+use bicraft_model::NameCase;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -84,8 +85,8 @@ fn columns_of(model: &SemanticModel, report: &Report) -> Vec<(String, String)> {
         if read.len() >= MOST_EXPRESSIONS || !read.insert(key) {
             continue;
         }
-        let of = model.tables.iter().find(|t| t.name.eq_ignore_ascii_case(&table));
-        let Some(m) = of.and_then(|t| t.measures.iter().find(|m| m.name.eq_ignore_ascii_case(&name))) else {
+        let of = model.tables.iter().find(|t| t.name.same_name(&table));
+        let Some(m) = of.and_then(|t| t.measures.iter().find(|m| m.name.same_name(&name))) else {
             continue;
         };
         let objects = names.as_ref().map(|n| n.of(&m.expression, Some(&table), false));

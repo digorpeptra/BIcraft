@@ -1,7 +1,8 @@
 //! The DAX query view's tabs in a project (`docs/formats/dax-queries.md`): one
 //! `<Name>.SemanticModel/DAXQueries/<tab name>.dax` file per tab, and
 //! `DAXQueries/.pbi/daxQueries.json` with the tab order and the tab shown
-//! (`{"version": "1.0.0", "tabOrder": [names], "defaultTab": name}`).
+//! (`{"version": "1.0.0", "tabOrder": [names], "defaultTab": name}`). A project without a semantic
+//! model of its own (a report over a published one) has them in its report's folder.
 //!
 //! The TMDL view's script tabs are kept the same way (`docs/formats/tmdl-view.md`): one
 //! `TMDLScripts/<tab name>.tmdl` file per tab and `TMDLScripts/.pbi/tmdlscripts.json`.
@@ -18,7 +19,7 @@ use bicraft_env::changes::Changes;
 use crate::save::write_all;
 use crate::{Error, Project, read_capped};
 
-/// The folder, relative to the semantic model folder.
+/// The folder, relative to the semantic model folder, or to the report folder of a project without a model.
 pub const DAX_QUERIES: &str = "DAXQueries";
 /// The settings file, relative to [`DAX_QUERIES`].
 pub const DAX_QUERIES_JSON: &str = ".pbi/daxQueries.json";
@@ -64,6 +65,8 @@ struct Kind {
     ext: &'static str,
     too_many: &'static str,
     same_name: &'static str,
+    /// In the report's folder when the project has no semantic model.
+    beside_report: bool,
 }
 
 const DAX: Kind = Kind {
@@ -72,6 +75,7 @@ const DAX: Kind = Kind {
     ext: ".dax",
     too_many: "more than 1000 DAX query files",
     same_name: "two query tabs have this name",
+    beside_report: true,
 };
 
 const TMDL: Kind = Kind {
@@ -80,6 +84,7 @@ const TMDL: Kind = Kind {
     ext: ".tmdl",
     too_many: "more than 1000 TMDL script files",
     same_name: "two script tabs have this name",
+    beside_report: false,
 };
 
 /// Why `name` cannot be a tab name: it becomes a file name, so it must be one on Windows,
@@ -113,7 +118,14 @@ pub fn same_tab(a: &str, b: &str) -> bool {
 }
 
 fn folder(project: &Project, kind: &Kind) -> Option<PathBuf> {
-    project.semantic_model.as_ref().map(|d| d.join(kind.folder))
+    let report = project.report.as_ref().filter(|_| kind.beside_report);
+    let item = project.semantic_model.as_ref().or(report)?;
+    Some(item.join(kind.folder))
+}
+
+/// Whether the project has a place for the TMDL view's tabs: they are about a model of its own.
+pub fn keeps_tmdl_scripts(project: &Project) -> bool {
+    folder(project, &TMDL).is_some()
 }
 
 /// The tab files (`.dax`, `.tmdl`) directly in the folder: (tab name, path), sorted by name.

@@ -50,4 +50,4 @@ For an agent or a script, `batch` runs a list of commands: all of them, or none
 - What nothing uses is searched in this model and its report. Name the other reports that read the model, or their
   fields look unused.
 
-Every option of these commands: [bulk editing, for developers](dev/bulk-editing.md).
+Every option of these commands: [all the commands](agents/commands.md).

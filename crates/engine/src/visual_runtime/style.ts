@@ -529,6 +529,38 @@ function unitsOf(c: string): number {
     return p >= 0x1100 && WIDE.some((r) => p >= r[0] && p <= r[1]) ? 2 : 1;
 }
 
+/** Marks no line starts with, and marks no line ends with (breaks.rs `CLOSING`, `OPENING`). */
+const CLOSING = ")]}｝）］〕〉》」』】〙〗〟’”»｠、。，．・：；！？!?,.:;‼⁇⁈⁉…‥ー々〻ヽヾゝゞ〜～‐–%％℃‰ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿ";
+const OPENING = "([{｛（［〔〈《「『【〘〖〝‘“«｟$€£¥￥＄￡";
+
+function unspaced(c: string): boolean {
+    const n = c.codePointAt(0) || 0;
+    return (n >= 0x2e80 && n <= 0x312f) || (n >= 0x3190 && n <= 0x4dbf) || (n >= 0x4e00 && n <= 0x9fff) || (n >= 0xac00 && n <= 0xd7a3)
+        || (n >= 0xf900 && n <= 0xfaff) || (n >= 0xff00 && n <= 0xffef) || (n >= 0x20000 && n <= 0x3ffff);
+}
+
+/** Whether a character stays with the one it follows: a voicing mark, a joiner, a variation selector. */
+function follows(c: string): boolean {
+    const n = c.codePointAt(0) || 0;
+    return n === 0x3099 || n === 0x309a || n === 0x200d || (n >= 0x302a && n <= 0x302d) || (n >= 0xfe00 && n <= 0xfe0f) || (n >= 0xe0100 && n <= 0xe01ef);
+}
+
+/** The parts of a word no line is cut in: a line may be cut between two letters of Chinese, Japanese or Korean, never before a closing mark nor after an opening one (breaks.rs `parts`). */
+export function wordParts(s: string): string[] {
+    const out: string[] = [];
+    let last = "";
+    for (const c of Array.from(s)) {
+        const cut = last !== "" && (unspaced(last) || unspaced(c)) && OPENING.indexOf(last) < 0 && CLOSING.indexOf(c) < 0 && !follows(last) && !follows(c);
+        if (cut || out.length === 0) {
+            out.push(c);
+        } else {
+            out[out.length - 1] += c;
+        }
+        last = c;
+    }
+    return out;
+}
+
 /** A text's length in average letters (0.55 of its size each): a Japanese or Chinese character counts two. */
 export function widthUnits(s: string): number {
     // (asked of every name of the data: letters below U+0080 are one each, and nothing is made for them)

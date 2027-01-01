@@ -1,4 +1,4 @@
-//! BIcraft Waterfall+ (docs/formats/chart-pack.md "Waterfall+"): a running total drawn step by
+//! BIcraft Waterfall+ (docs/formats/waterfall-gauge.md "Waterfall+"): a running total drawn step by
 //! step, each step a bar floating from the total before it to the total after it, with subtotal
 //! bars (after each group of the group role, after a row whose subtotal flag is set, or after
 //! every N steps) and a final total; upright, lying, or lying as an income statement (every name
@@ -23,6 +23,7 @@ use crate::data::{Ctx, Dataset};
 use crate::inks::Ink;
 use crate::legends::Key;
 use crate::look::{Look, dim, mix, part, text_w};
+use crate::named::Named;
 use crate::own_hits::{Target, num_text, role_col, tip_line, word};
 use crate::room;
 use crate::spec::{
@@ -352,8 +353,16 @@ fn items_of(input: &Value, o: &Value, lang: &str, most: usize, cuts: &mut Cuts) 
     items
 }
 
+/// Whether a measure gives the steps their colour.
+fn ruled(input: &Value) -> bool {
+    input
+        .get("fills")
+        .and_then(Value::as_object)
+        .is_some_and(|f| f.keys().any(|k| k.starts_with("colors.")))
+}
+
 /// The fill of an item (a step's colour by sign from a measure, row by row, when one is bound).
-fn fill_of(input: &Value, k: &Look, o: &Value, it: &Item, statement: bool) -> String {
+fn fill_of(input: &Value, k: &Look, o: &Value, it: &Item, statement: bool, by_name: &Named) -> String {
     // a statement keeps the colours for what goes up and down
     let own = if statement {
         mix(&k.label, &k.surface, 0.42)
@@ -366,6 +375,11 @@ fn fill_of(input: &Value, k: &Look, o: &Value, it: &Item, statement: bool) -> St
         "sub" if statement => return opt_color(o, "subtotalFill", &total),
         "sub" => return opt_color(o, "subtotalFill", &mix(&total, "#FFFFFF", 0.35)),
         _ => {}
+    }
+    // a step named has its colour however the others are coloured, but where a measure gives each its own
+    let own = by_name.ink(&it.label, String::new());
+    if !own.is_empty() && !ruled(input) {
+        return own;
     }
     match o.get("colorBy").and_then(Value::as_str) {
         Some("category") => k.color(it.index),
@@ -560,11 +574,7 @@ fn legend_items(
 ) -> (Vec<String>, Vec<String>, Vec<Ink>) {
     let mut out = (Vec::new(), Vec::new(), Vec::new());
     let by = o.get("colorBy").and_then(Value::as_str);
-    let ruled = input
-        .get("fills")
-        .and_then(Value::as_object)
-        .is_some_and(|f| f.keys().any(|k| k.starts_with("colors.")));
-    if matches!(by, Some("category" | "rule")) || ruled {
+    if matches!(by, Some("category" | "rule")) || ruled(input) {
         return out;
     }
     let step = |i: &&Item| i.kind == "step";
@@ -584,7 +594,8 @@ fn legend_items(
     for (name, ink, item) in kinds {
         if let Some(it) = item {
             out.0.push(visual_words::word(lang, name).to_string());
-            out.1.push(fill_of(input, k, o, it, statement));
+            // (the colour of the kind, not that of a step with one of its own)
+            out.1.push(fill_of(input, k, o, it, statement, &Named::default()));
             out.2.push(ink);
         }
     }
@@ -630,6 +641,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         ),
         _ => k.led_by(["Increase", "Decrease", "Total"].map(|w| visual_words::word(lang, w))),
     };
+    let by_name = Named::of(&k);
     let Some(last) = items.last() else {
         out.cuts.nothing(false);
         return out;
@@ -737,6 +749,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let side = if listed {
         legend_aside(
             &mut out,
+            input,
             &k,
             place,
             &title,
@@ -922,7 +935,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             let b = y_of(it.end);
             let y = a.min(b);
             let bh = (a - b).abs().max(1.0);
-            let fill = fill_of(input, &k, o, it, statement);
+            let fill = fill_of(input, &k, o, it, statement, &by_name);
             // its free end rounded: the top of a rise, the foot of a fall
             let sq = if k.earlier && it.kind == "step" {
                 ""
@@ -1100,7 +1113,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         let b = x_of(it.end);
         let x = a.min(b);
         let bw = (a - b).abs().max(1.0);
-        let fill = fill_of(input, &k, o, it, statement);
+        let fill = fill_of(input, &k, o, it, statement, &by_name);
         let sq = if k.earlier && it.kind == "step" {
             ""
         } else if it.value >= 0.0 {

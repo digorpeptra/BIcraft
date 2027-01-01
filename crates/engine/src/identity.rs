@@ -51,7 +51,7 @@ pub(crate) fn add_objects(objects: &mut Map<String, Value>, kind: &str) {
                 Kind::Color => json!({"fill": {"solid": {"color": true}}}),
                 Kind::Number(..) => json!({"numeric": true}),
                 Kind::Flag => json!({"bool": true}),
-                Kind::Text | Kind::List => json!({"text": true}),
+                Kind::Text | Kind::List | Kind::Names => json!({"text": true}),
                 Kind::Family => json!({"formatting": {"fontFamily": true}}),
                 Kind::Choice(l) => json!({"enumeration": l
                     .iter()
@@ -86,6 +86,7 @@ pub(crate) fn keys_ts(kind: &str) -> String {
                 Kind::Flag => json!("flag"),
                 Kind::Text => json!("text"),
                 Kind::List => json!("list"),
+                Kind::Names => json!("names"),
                 Kind::Family => json!("family"),
                 Kind::Choice(l) => json!(l),
             };
@@ -313,12 +314,19 @@ fn saved(k: &Map<String, Value>) -> Vec<Named> {
         .collect()
 }
 
-/// The snapshot's `report.identity`: `{current, kept: [name]}`; `None` for a report without one.
+/// The snapshot's `report.identity`: `{current, kept: [name], font?: the names' families}`; `None` for a report without
+/// one.
 pub(crate) fn report_json(r: &Report) -> Option<Value> {
     let k = kept(r);
     let names: Vec<String> = saved(&k).into_iter().map(|i| i.name).collect();
     let current = k.get("current").filter(|c| c.is_string());
-    (current.is_some() || !names.is_empty()).then(|| json!({"current": current, "kept": names}))
+    (current.is_some() || !names.is_empty()).then(|| {
+        let mut o = json!({"current": current, "kept": names});
+        if let Some(f) = k.get("font").filter(|f| f.is_string()) {
+            o["font"] = f.clone();
+        }
+        o
+    })
 }
 
 fn same_name(a: &str, b: &str) -> bool {
@@ -417,6 +425,50 @@ fn props_of(settings: &Value, kind: &str, section: &str) -> Map<String, Value> {
         .collect()
 }
 
+/// The settings of the ground that are the container's when every visual of the report has the identity.
+const OF_CONTAINER: [&str; 5] = ["edgeColor", "edgeWidth", "shadow", "shadowColor", "shadowSize"];
+
+/// The outline and the shadow of the containers in identity `i`, as a report theme writes them: the same for every
+/// visual, so that the tiles of a page line up.
+fn container(i: &Named) -> Vec<(&'static str, Value)> {
+    let get = |k: &str| i.settings.get("ground").and_then(|s| s.get(k));
+    let num = |k: &str| get(k).and_then(Value::as_f64).unwrap_or(0.0);
+    let text = |k: &str| get(k).and_then(Value::as_str);
+    let mut out = Vec::new();
+    if num("corner") > 0.0 || num("edgeWidth") > 0.0 {
+        let color = text("edgeColor").or(text("color")).unwrap_or("#808080");
+        let mut border = json!({"show": true, "color": solid(color), "radius": num("corner")});
+        if num("edgeWidth") > 0.0 {
+            border["width"] = json!(num("edgeWidth"));
+        }
+        out.push(("border", border));
+    } else if text("color").is_some() {
+        out.push(("border", json!({"show": false})));
+    }
+    if let Some(kind) = text("shadow").filter(|s| *s != "none") {
+        let size = get("shadowSize").and_then(Value::as_f64).unwrap_or(8.0).round();
+        let color = text("shadowColor").unwrap_or("#101828");
+        let mut o = json!({"show": true, "color": solid(color), "position": "Outer", "preset": "Custom", "shadowSpread": 0});
+        let own = if kind == "hard" {
+            // as far across as down
+            json!({"angle": 45, "shadowDistance": (size * std::f64::consts::SQRT_2).round(), "shadowBlur": 0, "transparency": 0})
+        } else {
+            json!({"angle": 90, "shadowDistance": (size / 3.0).round(), "shadowBlur": size, "transparency": 84})
+        };
+        if let (Some(o), Value::Object(own)) = (o.as_object_mut(), own) {
+            o.extend(own);
+        }
+        out.push(("dropShadow", o));
+    }
+    out
+}
+
+/// Whether identity `i` put on a whole report gives every visual, BIcraft's and the others, one container.
+fn shares_tiles(i: &Named, native: bool) -> bool {
+    let ground = i.settings.get("ground");
+    native && ground.and_then(|g| g.get("color")).is_some_and(Value::is_string)
+}
+
 /// Writes identity `i` in the theme `doc`: its settings under each of BIcraft's visuals, by the
 /// `visualStyles` a report theme gives custom visuals, and for the others what the theme format has:
 /// the data colours, the ground, the fonts and colours of the texts.
@@ -427,8 +479,10 @@ fn write(doc: &mut Map<String, Value>, i: &Named, native: bool, before: &mut Vec
     let back = ground.map(|c| json!([{"show": true, "color": solid(c), "transparency": 0}]));
     let some = |k: &str| get("ground", k).and_then(Value::as_f64).unwrap_or(0.0) > 0.0;
     let cast = text("ground", "shadow").filter(|s| *s != "none");
-    // the visual draws a card of its own, on the page
-    let card = some("corner") || cast.is_some();
+    // one container for every visual; else ours draws a card of its own, on the page
+    let shared = shares_tiles(i, native);
+    let card = !shared && (some("corner") || cast.is_some());
+    let frame = container(i);
     let own_title = get("title", "show") == Some(&json!(true));
     let mut title = Map::new();
     if let Some(f) = text("title", "family") {
@@ -440,7 +494,10 @@ fn write(doc: &mut Map<String, Value>, i: &Named, native: bool, before: &mut Vec
     for b in crate::builtin_visuals::VISUALS {
         let Some(kind) = kind_of(b.guid) else { continue };
         for (section, _) in SECTIONS {
-            let props = props_of(&i.settings, kind, section);
+            let mut props = props_of(&i.settings, kind, section);
+            if shared && section == "ground" {
+                props.retain(|k, _| !OF_CONTAINER.contains(&k.as_str()));
+            }
             if !props.is_empty() {
                 let object = object_of(section);
                 put(
@@ -460,11 +517,13 @@ fn write(doc: &mut Map<String, Value>, i: &Named, native: bool, before: &mut Vec
             put(doc, &["visualStyles", b.guid, "*", "background"], own, before);
         }
         if back.is_some() {
-            // it keeps its own margin
+            // it keeps its own margin, inside the outline
+            let edge = get("ground", "edgeWidth").and_then(Value::as_f64);
+            let edge = edge.filter(|_| shared).unwrap_or(0.0);
             put(
                 doc,
                 &["visualStyles", b.guid, "*", "padding"],
-                json!([{"top": 0, "bottom": 0, "left": 0, "right": 0}]),
+                json!([{"top": edge, "bottom": edge, "left": edge, "right": edge}]),
                 before,
             );
         }
@@ -501,10 +560,6 @@ fn write(doc: &mut Map<String, Value>, i: &Named, native: bool, before: &mut Vec
     }
     if let Some(back) = back {
         put(doc, &["visualStyles", "*", "*", "background"], back, before);
-        if !some("corner") && !some("edgeWidth") {
-            let none = json!([{"show": false}]);
-            put(doc, &["visualStyles", "*", "*", "border"], none, before);
-        }
     }
     // the texts the classes below do not name: legends, axes, subtitles
     if let Some(c) = text("names", "color") {
@@ -512,48 +567,11 @@ fn write(doc: &mut Map<String, Value>, i: &Named, native: bool, before: &mut Vec
             put(doc, &[key], json!(c), before);
         }
     }
-    if some("corner") || some("edgeWidth") {
-        let color = text("ground", "edgeColor").or(ground).unwrap_or("#808080");
-        let mut border = json!({"show": true, "color": solid(color), "radius": 0});
-        for (key, from) in [("radius", "corner"), ("width", "edgeWidth")] {
-            if let Some(n) = get("ground", from).and_then(Value::as_f64).filter(|n| *n > 0.0) {
-                border[key] = json!(n);
-            }
-        }
-        let border = json!([border]);
-        put(doc, &["visualStyles", "*", "*", "border"], border, before);
+    for (object, x) in &frame {
+        put(doc, &["visualStyles", "*", "*", object], json!([x]), before);
         for b in crate::builtin_visuals::VISUALS {
-            put(
-                doc,
-                &["visualStyles", b.guid, "*", "border"],
-                json!([{"show": false}]),
-                before,
-            );
-        }
-    }
-    if let Some(kind) = cast {
-        let size = get("ground", "shadowSize")
-            .and_then(Value::as_f64)
-            .unwrap_or(8.0)
-            .round();
-        let color = text("ground", "shadowColor").unwrap_or("#101828");
-        let shadow = if kind == "hard" {
-            json!({"angle": 45, "shadowDistance": size, "shadowBlur": 0, "transparency": 0})
-        } else {
-            json!({"angle": 90, "shadowDistance": (size / 3.0).round(), "shadowBlur": size, "transparency": 84})
-        };
-        let mut o = json!({"show": true, "color": solid(color), "position": "Outer", "preset": "Custom", "shadowSpread": 0});
-        if let (Some(o), Value::Object(s)) = (o.as_object_mut(), shadow) {
-            o.extend(s);
-        }
-        put(doc, &["visualStyles", "*", "*", "dropShadow"], json!([o]), before);
-        for b in crate::builtin_visuals::VISUALS {
-            put(
-                doc,
-                &["visualStyles", b.guid, "*", "dropShadow"],
-                json!([{"show": false}]),
-                before,
-            );
+            let own = if shared { x.clone() } else { json!({"show": false}) };
+            put(doc, &["visualStyles", b.guid, "*", object], json!([own]), before);
         }
     }
     if let Some(c) = text("ground", "page") {
@@ -658,6 +676,72 @@ fn write_visual(v: &mut Visual, kind: &str, i: &Named) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The objects of a container that an identity writes, but its title.
+const TILE: [&str; 4] = ["background", "border", "dropShadow", "padding"];
+
+/// What the container of visual `v` says itself of [`TILE`].
+fn tile_of(v: &Visual) -> Value {
+    let all = v.visual_extra.get("visualContainerObjects");
+    let held = |k: &&str| Some(((*k).to_string(), all?.get(*k)?.clone()));
+    Value::Object(TILE.iter().filter_map(held).collect())
+}
+
+/// Gives the container of `v` the objects `tile` has of [`TILE`], and no other of them.
+fn set_tile(v: &mut Visual, tile: &Value) {
+    let all = v.visual_extra.entry("visualContainerObjects");
+    let all = all.or_insert_with(|| json!({}));
+    let Some(o) = all.as_object_mut() else { return };
+    o.retain(|k, _| !TILE.contains(&k.as_str()));
+    for (k, x) in tile.as_object().into_iter().flatten() {
+        o.insert(k.clone(), x.clone());
+    }
+    if o.is_empty() {
+        v.visual_extra.shift_remove("visualContainerObjects");
+    }
+}
+
+/// Visual `v` draws the card of identity `i` itself: the container that the report's identity gives the others is not
+/// drawn round it.
+fn without_tile(v: &mut Visual, i: &Named) -> Result<(), String> {
+    use crate::rich::{bool_lit, color_lit, num_lit};
+    let get = |k: &str| i.settings.get("ground").and_then(|g| g.get(k));
+    let card = get("corner").and_then(Value::as_f64).unwrap_or(0.0) > 0.0
+        || get("shadow").and_then(Value::as_str).is_some_and(|s| s != "none");
+    set_tile(v, &json!({}));
+    for object in TILE {
+        let list = crate::rich::object_list(v, "visualContainerObjects", object)?;
+        let props = crate::rich::plain_props(list)?;
+        match (object, get("color").and_then(Value::as_str)) {
+            ("padding", _) => {
+                for side in ["top", "bottom", "left", "right"] {
+                    props.insert(side.into(), num_lit(0.0));
+                }
+            }
+            ("background", Some(c)) if !card => {
+                props.insert("show".into(), bool_lit(true));
+                props.insert("color".into(), color_lit(c));
+                props.insert("transparency".into(), num_lit(0.0));
+            }
+            _ => {
+                props.insert("show".into(), bool_lit(false));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The container of `v`, visual of `page`, as it was before an identity of its own ([`without_tile`]), from `framed`:
+/// `[page, visual, before, written]` of each. One changed since by hand stays as it is.
+fn tile_back(v: &mut Visual, page: &str, framed: &[Value]) {
+    let now = tile_of(v);
+    let named = |f: &&Value| f[0] == json!(page) && f[1] == json!(v.name);
+    // (a copy of such a visual has its container under another name)
+    let at = framed.iter().find(named).filter(|f| f[3] == now);
+    if let Some(f) = at.or_else(|| framed.iter().find(|f| f[3] == now)) {
+        set_tile(v, &f[2]);
+    }
 }
 
 /// What the container's title of visual `v` says itself: whether it is shown and its text.
@@ -855,7 +939,13 @@ pub(crate) fn identity_list(s: &Session, p: &Value) -> Result<Value, String> {
                 Kind::Number(lo, hi) => o["value"] = json!([lo, hi]),
                 Kind::Flag => o["value"] = json!("true or false"),
                 Kind::Text | Kind::Family => o["value"] = json!("text"),
-                Kind::List => o["value"] = json!("the icons of the values (visual.icons writes them)"),
+                Kind::Names => o["value"] = json!("a color for each name: North = #D9820B; South = #117568"),
+                Kind::List if k.section == "icons" => {
+                    o["value"] = json!("the icons of the values (visual.icons writes them)");
+                }
+                Kind::List => {
+                    o["value"] = json!("an icon's name, {image: name}, a list of up to 4 (one for each color in order) or {marks, of: {value: icon}}");
+                }
                 Kind::Choice(l) => o["value"] = json!(l.iter().map(|(v, _)| *v).collect::<Vec<_>>()),
             }
             o
@@ -988,6 +1078,9 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value, String> {
     let titled = i.settings.get("title").and_then(|t| t.get("show")) == Some(&json!(true));
     let (_, r) = parts(s)?;
     let was = k.shift_remove("titles");
+    let framed = k.shift_remove("framed");
+    let framed = framed.as_ref().and_then(Value::as_array);
+    let framed = framed.map_or(&[][..], Vec::as_slice);
     let mut visuals = 0usize;
     let mut titles = Vec::new();
     for page in &mut r.pages {
@@ -997,6 +1090,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value, String> {
             }
             visuals = visuals.saturating_add(1);
             clear_visual(v);
+            tile_back(v, &page.name, framed);
             let hidden = was.as_ref().and_then(Value::as_array).and_then(|l| {
                 l.iter()
                     .find(|t| t[0] == json!(page.name) && t[1] == json!(v.name))
@@ -1009,9 +1103,18 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value, String> {
             }
         }
     }
-    k.shift_remove("current");
+    for key in ["current", "font", "tiles"] {
+        k.shift_remove(key);
+    }
     if !plain {
         k.insert("current".into(), json!(i.name));
+        let family = i.settings.get("names").and_then(|n| n.get("family"));
+        if let Some(f) = family.filter(|_| others) {
+            k.insert("font".into(), f.clone());
+        }
+        if shares_tiles(&i, others) {
+            k.insert("tiles".into(), json!(true));
+        }
         k.insert("before".into(), json!(steps));
         if created || !had {
             k.insert("created".into(), json!(true));
@@ -1058,16 +1161,38 @@ fn apply_to_one(
         .ok_or("internal: the visual is not registered")?;
     let updated = crate::builtin_visuals::ensure(s, b)?;
     let (_, r) = parts(s)?;
+    let mut k = kept(r);
     let pg = page_at_mut(r, pi)?;
     let at = visual_index(pg, visual)?;
+    let page = pg.name.clone();
     let v = pg
         .visuals
         .get_mut(at)
         .ok_or("internal: visual index out of range")?;
     clear_visual(v);
+    let list = k.shift_remove("framed");
+    let mut framed = list
+        .as_ref()
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    tile_back(v, &page, &framed);
+    framed.retain(|f| f[0] != json!(page) || f[1] != json!(v.name));
     write_visual(v, kind, i)?;
+    let ground = i.settings.get("ground").and_then(Value::as_object);
+    if k.get("tiles") == Some(&json!(true)) && ground.is_some_and(|g| !g.is_empty()) {
+        let before = tile_of(v);
+        without_tile(v, i)?;
+        framed.push(json!([page, v.name, before, tile_of(v)]));
+    }
     if i.settings.get("title").and_then(|t| t.get("show")) == Some(&json!(true)) {
         switch_title(v, true)?;
+    }
+    if !framed.is_empty() {
+        k.insert("framed".into(), json!(framed));
+    }
+    if list.is_some() || !framed.is_empty() {
+        keep(r, &k);
     }
     s.report_dirty = true;
     Ok(json!({

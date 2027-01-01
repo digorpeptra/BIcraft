@@ -1,4 +1,4 @@
-//! `bicraft-cli ui`: the client of the UI control channel (ROADMAP M11.6, docs/dev/desktop.md "Control
+//! `bicraft-cli ui`: the client of the UI control channel (ROADMAP M11.6, docs/dev/interface.md "The control
 //! channel"), so agents, scripts and tests drive a running app and look at it:
 //!
 //! ```text

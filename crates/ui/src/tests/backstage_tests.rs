@@ -1237,3 +1237,34 @@ fn copy_diagnostics_puts_the_report_lines_on_the_clipboard() {
         h.state().status
     );
 }
+
+/// How full a server's workspace is: on the Info page always, in the status bar when it is nearly full, nowhere without a quota.
+#[test]
+fn an_editor_sees_how_full_the_workspace_is() {
+    for (used, warning, bar) in [
+        (1u64 << 20, Value::Null, false),
+        (9 << 20, json!("nearly full"), true),
+    ] {
+        let mut h = engine_app(1, (1280.0, 860.0));
+        assert_eq!(
+            crate::backstage::storage(&h.state().loaded.as_ref().unwrap().snap, h.state().lang),
+            None
+        );
+        let told = |h: &mut Harness<'_, App>| {
+            let l = h.state_mut().loaded.as_mut().unwrap();
+            let mut snap = (*l.snap).clone();
+            snap["view"]["storage"] = json!({"used": used, "quota": 10u64 << 20, "warning": warning});
+            l.snap = std::sync::Arc::new(snap);
+            steps(h, 2);
+        };
+        told(&mut h);
+        let shown = |h: &Harness<'_, App>, what: &str| h.query_all_by_label_contains(what).count();
+        assert_eq!(shown(&h, "storage nearly full") > 0, bar);
+        h.state_mut().backstage = Some(crate::backstage::Backstage::new(Page::Info));
+        steps(&mut h, 3);
+        // (the page asks the engine, whose answer comes with a snapshot of its own)
+        told(&mut h);
+        let percent = format!("({}%)", (used * 10) >> 20);
+        assert!(shown(&h, &percent) > 0, "{percent}");
+    }
+}

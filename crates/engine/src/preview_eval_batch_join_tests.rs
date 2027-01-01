@@ -5,8 +5,13 @@
 //! `BICRAFT_FUZZ_CASES`, `BICRAFT_FUZZ_SEED`, `BICRAFT_FUZZ_FAILURES` and `BICRAFT_FUZZ_LEFT` as for
 //! `preview_eval_batch_tests.rs`.
 
-use super::super::same_tests::{Draw, plain, whole_of_them, wider};
-use super::tests::compared;
+use super::super::same_tests::{
+    Draw, EXACT, agree, inject, of_rows, plain, reference, session, tagged, whole_of_them, wider,
+};
+use super::super::storage_fuzz::Rng;
+use super::run::AMONG;
+use super::run::join::UNREAD;
+use super::tests::{by_blocks, compared};
 
 /// A side of a join whose columns are among those of the others.
 fn side(r: &mut Draw) -> String {
@@ -168,6 +173,100 @@ fn cells(r: &mut Draw) -> String {
         _ => format!("MAXX(SUMMARIZECOLUMNS({by}{filter}, \"@x\", {value}), [@x])"),
     };
     placed(r, &x)
+}
+
+/// What reads the rows of a join reads some of its columns: the others are not made, and the answer is the same.
+#[test]
+fn columns_of_a_join_that_nobody_reads_are_not_made() {
+    let mut s = session(&plain(&mut Rng(12_053)));
+    for (left, x) in [
+        (
+            true,
+            "SUMX(NATURALINNERJOIN(Sales, Prod), Prod[Price] * Sales[Qty])",
+        ),
+        (true, "COUNTROWS(NATURALLEFTOUTERJOIN(Sales, Prod))"),
+        (
+            true,
+            "MAXX(NATURALLEFTOUTERJOIN(Prod, SUMMARIZE(Sales, Prod[Id], \"n\", COUNTROWS(Sales))), [n])",
+        ),
+        // (a measure is computed for the whole row)
+        (
+            false,
+            "SUMX(NATURALINNERJOIN(VALUES(Prod[Id]), VALUES(Prod[Id])), [Units])",
+        ),
+    ] {
+        let q = format!("EVALUATE SUMMARIZECOLUMNS(Cal[Year], \"v\", {x})");
+        let before = UNREAD.with(std::cell::Cell::get);
+        let (got, why) = by_blocks(&mut s, &q);
+        assert!(why.is_none(), "{why:?}: {q}");
+        assert_eq!(UNREAD.with(std::cell::Cell::get) > before, left, "{q}");
+        assert!(agree(&reference(&mut s, &q), &got, false, EXACT), "{q}");
+    }
+}
+
+/// The texts of the longer side of a join are looked for among those of the shorter, whatever their case and the language of the
+/// model; signs that no letter's place tells, by their keys.
+#[test]
+fn the_texts_of_a_long_side_are_looked_for_among_the_few_of_the_other() {
+    for (culture, letters, told) in [
+        ("en-US", ["Ab", "aB", "à", "À"], true),
+        ("fr-FR", ["Ab", "aB", "à", "À"], true),
+        ("fr-FR", ["Ab", "aB", "e\u{301}", "é"], false),
+    ] {
+        let d = tagged(of_rows(&mut Rng(40_053), 900), |i| match i % 50 {
+            7 => String::new(),
+            _ => format!("{}{}", letters[i % 4], i / 8),
+        });
+        let mut s = session(&d);
+        s.model.as_mut().unwrap().culture = Some(culture.into());
+        inject(&s, &d);
+        let long = "SELECTCOLUMNS(Sales, \"k\", Sales[Tag] & \"\", \"q\", Sales[Qty])";
+        let few = "SELECTCOLUMNS(TOPN(9, VALUES(Sales[Tag]), Sales[Tag], ASC), \"k\", UPPER(Sales[Tag]) & \"\", \"n\", 1)";
+        for join in [
+            format!("NATURALINNERJOIN({long}, {few})"),
+            format!("NATURALINNERJOIN({few}, {long})"),
+            format!("NATURALLEFTOUTERJOIN({long}, {few})"),
+        ] {
+            let q = format!("EVALUATE ROW(\"n\", COUNTROWS({join}), \"v\", SUMX({join}, [q] * (1 + [n])))");
+            let before = AMONG.with(std::cell::Cell::get);
+            let (got, why) = by_blocks(&mut s, &q);
+            assert!(why.is_none(), "{why:?}: {q}");
+            assert_eq!(AMONG.with(std::cell::Cell::get) > before, told, "{culture}: {q}");
+            assert!(
+                agree(&reference(&mut s, &q), &got, false, EXACT),
+                "{culture}: {q}"
+            );
+        }
+    }
+}
+
+/// Amounts beside numbers and beside each other, computed a block at a time in tables that the question makes.
+#[test]
+fn amounts_of_a_made_table_answer_as_the_general_evaluator() {
+    let mut s = session(&plain(&mut Rng(12_053)));
+    let t = "SUMMARIZE(Sales, Sales[Tag], Sales[Qty], \"q\", SUM(Sales[Qty]), \"s\", SUM(Sales[Amount]), \"w\", SUM(Sales[Weight]))";
+    for x in [
+        "[s] * [w]",
+        "[w] * [s] * 3",
+        "[s] * [s]",
+        "[s] - [s] * 0.37",
+        "IF([s] > [w], [s], [s] * 2)",
+        "IF([s] * [w] > 7 || [s] = 0, [w], 1)",
+        "[s] + CURRENCY(1.25) - [s] * [w]",
+        "ROUND([w], 1) + ROUND([w] * 7, -1)",
+        "ROUND([s], 1) - ROUND([s] * [w], 6)",
+        "ROUND([s] * 3, -1) + INT([s])",
+        "INT([w] * 3) - INT([w]) * 2",
+        "ROUND([w], BLANK()) * ROUND([w], 2.9)",
+        "DATE(1990 + [w], [q], 3 - [q]) - DATE([q], 1, 1)",
+    ] {
+        for f in ["SUMX", "MINX", "AVERAGEX"] {
+            let q = format!("EVALUATE SUMMARIZECOLUMNS(Cal[Year], \"v\", {f}({t}, {x}))");
+            let (got, why) = by_blocks(&mut s, &q);
+            assert!(why.is_none(), "{why:?}: {q}");
+            assert!(agree(&reference(&mut s, &q), &got, false, EXACT), "{q}");
+        }
+    }
 }
 
 #[test]

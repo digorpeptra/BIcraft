@@ -1,44 +1,17 @@
-# Semantic diff
+# Compare and merge: how
 
-`bicraft-cli diff` compares two Power BI files of any format and reports what changed in the
-model and the report. A PBIX is compared with a PBIP project, a PBIT, a TMSL or TMDL project,
-or a `model.bim`.
+How to use `bicraft-cli diff` and `merge`, their options, and how to set Git up: [compare and merge reports](../diff.md). What this page was before: [the history](../history/diff.md).
 
-- **PBIX and PBIT** are ZIP archives, so git cannot diff them.
-- **PBIP, TMDL and PBIR** text diffs are noisy. Arrays get reordered, folder names are
-  generated, `$schema` and version numbers change, and tab orders churn.
-- **Across formats**, PBIX against PBIP or BIM against TMDL, a text diff is impossible.
+Both read their files into the format-neutral model and report (`bicraft-model`, `bicraft-report`) and compare objects there, so a PBIX is compared with a project, or TMDL with TMSL.
 
-The diff reads both files into the format-neutral model and report (`bicraft-model`,
-`bicraft-report`) and compares objects there (crate `bicraft-diff`, engine command
-`file.diff`).
-
-## Use it
-
-```sh
-bicraft-cli diff Sales.pbix Sales/Sales.pbip              # text (the default)
-bicraft-cli diff old.pbix new.pbix --markdown > comment.md    # for a pull-request comment
-bicraft-cli diff old.pbit new.pbit --json                 # structured
-bicraft-cli diff a.pbix b.pbix --model-only --ignore-whitespace --exit-code   # CI gate
-bicraft-cli diff --git main HEAD Sales.pbip               # a project between two revisions
-bicraft-cli diff --git HEAD Sales.pbip                    # last commit vs working tree
-```
-
-| Option | Effect |
+| Part | Where |
 |---|---|
-| `--text` (default), `--markdown`, `--json` | Output form |
-| `--model-only`, `--report-only` | Compare one half (`scope`) |
-| `--ignore-formatting` | Leave out visual, page and report formatting (`objects`, `visualContainerObjects`), theme and theme-file changes |
-| `--ignore-positions` | Leave out visual positions, sizes, z-order and tab order, and page sizes |
-| `--ignore-whitespace` | Leave out DAX and M changes that only touch whitespace, comments or (in DAX) name case |
-| `--exit-code` | Exit 1 when the files differ, as `git diff --exit-code` does. Errors exit 2 |
+| the comparison, the three-way merge of JSON | crate `bicraft-diff` |
+| the three-way merge of TMDL | `crates/tmdl/src/merge.rs` |
+| commands `file.diff`, `file.textconv`, `file.merge` | `crates/engine/src/diff.rs`, `merge.rs`, `merge_project.rs`, `merge_check.rs` |
+| what runs git | `apps/bicraft-cli/src/diff_cmd.rs`, `merge_cmd.rs` |
 
-Over MCP, the tool `diff_files` (command `file.diff`) takes `{a, b, scope?, ignore_formatting?,
-ignore_positions?, ignore_whitespace?, format?}`. `format: "text"` or `"markdown"` adds the
-rendering next to the JSON. `a` or `b` may be `null` for "nothing", which covers a file added
-or deleted. The command only reads, so a reader may run it (`docs/dev/auth.md`). In server mode both
-paths follow the workspace sandbox (`docs/dev/server-mode.md`), and the answer shows paths relative
-to the workspace.
+`file.diff` only reads, so a reader may run it. `a` or `b` may be `null`, for a file added or deleted. On a server the paths stay in the workspace ([server-mode.md](server-mode.md#path-rules)).
 
 ## What is compared
 
@@ -60,8 +33,9 @@ to the workspace.
 
 - Pages: display name, size, display option, visibility, formatting, filters.
 - Visuals: type, position and size, z-order and tab order, group, hidden flag, the fields
-  bound to each role (added, removed, reordered), filters, sorting and other query
-  properties, and formatting.
+  bound to each role (added, removed, reordered) with what the visual says of each (its name
+  there, "Show value as", its format, the expression of a visual calculation), "Show items with no
+  data", filters, sorting and other query properties, and formatting.
 - Report-level: page order, filters, theme, settings and other properties, formatting.
 - Bookmarks.
 - Static resources. A JSON resource such as a custom theme is compared property by property.
@@ -103,7 +77,10 @@ change. Visuals are matched by id, then by content within the page, then by id a
 - Timestamps: `modifiedTime`, `structureModifiedTime`, `refreshedTime`, `lastUpdate`,
   `lastSchemaUpdate`, `lastProcessed`, `createdTimestamp`.
 - The database name and id.
-- The active page.
+- The active page, and the drill level a visual opens on (`active`).
+- Lineage tags, which pair objects, and the names made for a field in a visual's query
+  (`queryRef`, `nativeQueryRef`).
+- The size of a page of the old dynamic kind: PBIR holds none.
 - The order of tables, columns, measures, relationships, roles, pages, visuals, filters and
   named JSON arrays.
 - Generated partition and relationship names.
@@ -152,177 +129,31 @@ The JSON form:
 - Changes are sorted by area, then section (tables with their members, relationships, roles,
   …; pages with their visuals), then id. Only byte comparisons are used, so the JSON, text and
   Markdown are byte-identical on Windows and Linux.
-
-The text form, as the CLI prints it:
-
-<!-- output of: bicraft-cli diff old.pbix new.pbix -->
-```text
-a: old.pbix
-b: new/Sales.pbip
-
-Model
-  ~ measure 'Sales'[Total]
-      expression:
-        - SUM(Sales[Amount])
-        + SUMX(Sales, Sales[Qty] * Sales[Price])
-  > measure 'Sales'[Revenue] (renamed from measure 'Sales'[Sales Amount], same lineage tag)
-  ~ measure 'Sales'[Avg]
-      expression: whitespace, comments or case only
-
-Report
-  ~ visual 3f2a on page "Overview" [clusteredColumnChart (Sales[Total], Date[Year])]
-      position: "10,20 300x200" -> "10,40 300x200"
-      fields Y: + Sales[Margin]
-      formatting legend.show: "true" -> "false"
-
-1 added, 0 removed, 3 changed, 1 renamed, 0 moved
-```
+- A change of an expression that is only layout has `cosmetic: true`; the text form writes `whitespace, comments or case only`.
 
 The Markdown form has a summary table, one bullet per change, and a `diff` code block for
 each expression. Its fences are longer than any backtick run in the content.
 
 ## Git
 
-### PBIX and PBIT in `git diff` (textconv)
+`bicraft-cli diff` with git's seven arguments of an external diff (`path old-file old-hex old-mode new-file new-hex new-mode`) shows an added or deleted file as everything added or removed, and exits 0
+on differences, so that `git diff` goes on to the next file. A file whose extension git dropped is still recognised as a package by its ZIP signature.
 
-`bicraft-cli diff --textconv FILE` (command `file.textconv`) prints a canonical text form of one
-file. Objects are sorted by name, there is one property per line, expressions are indented
-blocks, and noise is left out. Git then diffs these texts line by line:
+`bicraft-cli diff --textconv FILE` (`file.textconv`) is the other way, a line diff: a canonical text of one file, objects sorted by name, one property a line, expressions as indented blocks, noise left
+out. Set it with `git config diff.bicraft.textconv "bicraft-cli diff --textconv"`; when both are set, `command` wins.
 
-```gitattributes
-# .gitattributes
-*.pbix diff=bicraft
-*.pbit diff=bicraft
-```
+`--git REV1 [REV2] PATH` reads the repository and nothing else: `git rev-parse`, `git cat-file -t`, `git ls-tree` and `git cat-file --batch`, with `GIT_OPTIONAL_LOCKS=0`. `PATH` is a `.pbip` with its
+`.SemanticModel` and `.Report` folders, a project folder, or a `.pbix`, `.pbit` or `.bim`. Blobs are streamed into a temporary folder that is removed afterwards; `.pbi/` is never copied. Revisions that
+start with `-` are refused; unsafe names, links and submodules are refused or skipped; a revision holds 100,000 files and 8 GiB at most.
 
-```sh
-git config diff.bicraft.textconv "bicraft-cli diff --textconv"
-git config diff.bicraft.cachetextconv true     # optional: cache per blob
-```
-
-### A semantic diff driver
-
-The textconv text is still a line diff. To get the semantic diff, with renames and cosmetic
-changes recognised, as git's external diff:
-
-```sh
-git config diff.bicraft.command "bicraft-cli diff"
-```
-
-Git calls it with its 7 arguments (`path old-file old-hex old-mode new-file new-hex new-mode`).
-An added or deleted file shows as everything added or removed. Differences exit 0, so
-`git diff` goes on to the next file. Use `git diff --ext-diff` or `git log -p --ext-diff`
-where git does not use external drivers by default. When both `textconv` and `command` are set,
-`command` wins.
-
-### difftool
-
-```sh
-git config difftool.bicraft.cmd 'bicraft-cli diff "$LOCAL" "$REMOTE"'
-git difftool -t bicraft -- '*.pbix'
-```
-
-This works for `.pbix`, `.pbit` and `model.bim`. Git's temporary copies keep the file name.
-A file whose extension git dropped is still recognised as a package by its ZIP signature.
-
-### A PBIP project between revisions
-
-```sh
-bicraft-cli diff --git REV1 REV2 path/to/Sales.pbip
-bicraft-cli diff --git REV1 path/to/Sales.pbip  # REV1 against the working tree
-```
-
-`PATH` can be a `.pbip` file, a project folder, or a `.pbix`/`.pbit`/`.bim` in the
-repository. For a `.pbip` file, its `<Name>.SemanticModel` and `<Name>.Report` siblings are
-copied too. Files under `.pbi/` are never copied.
-
-The CLI only reads the repository. It runs `git rev-parse`, `git cat-file -t`, `git ls-tree`
-and `git cat-file --batch`, with `GIT_OPTIONAL_LOCKS=0`. Blobs are streamed into a temporary
-folder that is removed afterwards. The index, worktree, refs and config are never touched.
-
-Revisions starting with `-` are refused. Unsafe file names, links and submodules are refused
-or skipped. A revision is capped at 100,000 files and 8 GiB.
-
-`--git` and the external-diff form run git. They exist only in the CLI: no engine command
-spawns git, so they cannot be reached over MCP or HTTP.
+Whatever runs git exists in the CLI only: no engine command spawns git, so MCP and HTTP cannot reach it.
 
 ## Merging branches
 
-Git merges text line by line. Two branches of a PBIP project that change different objects of
-one file then conflict: two measures added to the same table's `.tmdl` file, two visuals of a
-page moved in a legacy `report.json`, a visual moved on one branch and retitled on the other, or a
-save that only changed the order of objects. `bicraft-cli merge` merges by object and by property
-instead, one file as git's merge driver, or a whole project (crate `bicraft-tmdl` for TMDL,
-`bicraft-diff` for JSON; engine command `file.merge`).
+One file, as git's merge driver, or a whole project. For one file the format comes from its name, which `--path NAME` gives when the files are temporary copies.
 
-```sh
-bicraft-cli merge BASE OURS THEIRS                     # three projects: tried, nothing written
-bicraft-cli merge BASE OURS THEIRS -o OUT              # ... written to a new folder, or over OURS
-bicraft-cli merge --git main feature Sales.pbip        # a project of two branches, tried
-bicraft-cli merge a.tmdl b.tmdl c.tmdl                 # three versions of one file, to stdout
-bicraft-cli merge-driver %O %A %B %P                   # as git's merge driver
-```
-
-`BASE` is the common ancestor and `OURS` and `THEIRS` are the two versions: project folders,
-`.pbip` files, or versions of one file. For one file the format comes from its name, which
-`--path NAME` gives when the files are temporary copies.
-
-| Option | Effect |
-|---|---|
-| `-o OUT` | Where the merge goes: a file; for a project a folder without that project, or ours' own |
-| `--on-conflict markers` (default), `ours`, `theirs` | What is written where both sides changed one value: both between git's conflict markers, or one side's |
-| `--report FILE` | The conflicts and problems as JSON |
-| `--json` | The whole answer as JSON on stdout |
-| `--git OURS THEIRS PATH` | The versions of `PATH` at two revisions and at their common ancestor; the repository is only read, as by `diff --git` |
-
-The exit code is 0 when the merge is clean and 1 when conflicts are left or the merged model or report
-has an error that neither side had ([below](#what-is-checked)); usage errors exit 2.
-
-### Set up git
-
-```gitattributes
-# .gitattributes
-*.tmdl merge=bicraft
-*.bim merge=bicraft
-*.pbip merge=bicraft
-*.pbir merge=bicraft
-*.pbism merge=bicraft
-.platform merge=bicraft
-# the JSON files of the projects; keep other JSON files out of these patterns
-**/*.Report/**/*.json merge=bicraft
-**/*.SemanticModel/**/*.json merge=bicraft
-```
-
-```sh
-git config merge.bicraft.name "BIcraft merge by object"
-git config merge.bicraft.driver "bicraft-cli merge-driver %O %A %B %P"
-git config merge.bicraft.recursive binary
-```
-
-The first file is committed with the project; the configuration is each person's own (`--global`
-sets it for every repository). `recursive` says how git merges two common ancestors into one, when
-there are several: `binary` takes one of them, where the driver could leave markers inside the
-base.
-
-Git then calls the driver for each of these files that changed on both branches. The driver
-writes the result into `%A` and lists the conflicts on stderr, both values under each. When it
-cannot merge a file by object, it merges it line by line with `git merge-file` and says so on
-stderr. This happens for another kind of file, or for a version that does not read. Git always
-gets a result.
-
-Git hands its driver one file at a time, so what holds between files is not checked during
-`git merge`. Two ways to have it checked:
-
-- before: `bicraft-cli merge --git main feature Sales.pbip` merges the whole project aside and says
-  what conflicts and what breaks, for a person or for a CI job (exit code 1);
-- after: `bicraft-cli validate-model Sales.pbip` and `bicraft-cli validate-report Sales.pbip` on the
-  merged tree, by hand or in a `pre-merge-commit` hook, which git runs before it commits a merge
-  without conflicts.
-
-A PBIP project merged from two branches (a measure added on each, a visual moved on one and retitled
-on the other, a page added on one) opened in Power BI Desktop 2.161.851.0 (Store edition, French UI), 2026-12-22
-with no message, every visual drew its data, and the project Desktop saved differed from the
-merged one only by what Desktop adds to any file (its base theme, its linguistic schema).
+The driver writes the result into `%A` and lists the conflicts on stderr. When it cannot merge a file by object (another kind of file, a version that does not read), it merges it line by line with
+`git merge-file` and says so: git always gets a result. `merge.bicraft.recursive` is `binary`, which takes one of several common ancestors, where the driver could leave markers inside the base.
 
 ### What is merged by object
 
@@ -406,10 +237,31 @@ nothing is written: merge again. A merge that would not read is never written ov
 none of the three projects is never replaced. The three versions must keep the model in one format (TMDL or `model.bim`) and the
 report in one format (PBIR or `report.json`); convert one first otherwise.
 
+### Names one side changed
+
+Before the files are merged, what one side renamed (a table, a column, a measure, a query) or moved (a measure, to
+another table) is done in the base and in the other side too, by the commands that rename and move
+(`crates/engine/src/merge_names.rs`): their formulas, fields, filters and queries then say the new name, and a value both
+wrote with it is the same value. An object is known by its lineage tag. The commands run on the versions read whole;
+what they change in the documents is merged into the files by object, so that everything else stays as it was
+written. A table the measure moves into, which only one side has, is given to the others, without its measures. Left
+alone: a name both sides changed, one the other side has taken, one that waits for another in a circle (`A` to `B` and `B`
+to `A`), and all of them when a version does not read. The answer's `followed` lists them: `[{from, to, by}]`.
+
+One `.tmdl` file merged alone, as git's driver does, does not know the other files: its names are not followed.
+
+### Merging a package
+
+Three `.pbix` or `.pbit` are put in projects in a temporary folder and merged as those are
+(`crates/engine/src/merge_package.rs`). The result is saved into ours, so it keeps the rows ours has; a table whose
+source does not run here is written without rows, and a warning says so. With conflicts, a package is written only with
+`on_conflict` ours or theirs; `not_written` says why it was not. `out` may also be a folder, for a project. git's copies of
+the versions have no extension: `path` gives it.
+
 ### What is checked
 
 Two changes that touch nothing in common can still break each other: a measure that reads a
-column the other side deleted, or a measure under a name the other side changed. The merged
+column the other side deleted, or one under a name both sides changed. The merged
 project (with ours' value in each conflict, or theirs' with `--on-conflict theirs`) is read, and the
 checks of `model.validate`, `model.analyze` (the model's own rules) and `report.validate` run on
 it: DAX and M, relationships and their columns, sort-by columns, hierarchy levels, row filters,
@@ -460,15 +312,10 @@ A JSON file is marked the same way:
     >>>>>>> theirs
       "y": 20,
 
-Keep one part of each conflict, remove the markers, then `git add` the file: every editor and
-merge tool that knows git's markers does it. Ours' part of every conflict, or theirs', leaves a file
-that reads, commas included. An object one side deleted is there between the markers on one side
+Ours' part of every conflict, or theirs', leaves a file that reads, commas included. An object one side deleted is there between the markers on one side
 and absent on the other. A file, a page or a visual that one side deleted and the other changed
 has no lines to mark: the changed version is left in the tree, as git leaves it, and the conflict is
 in the report. A conflict inside a legacy report's `config` marks its whole line.
-
-`--on-conflict ours` (or `theirs`) writes one side's value instead, so that the file or the project
-reads at once; the conflicts are reported all the same.
 
 Over MCP, `file.merge` takes `{base, ours, theirs, path?, out?, report?, on_conflict?}`. Without
 `out`, the answer carries the merged `text` of one file, or what would change in a project, and nothing
@@ -477,10 +324,9 @@ project may hold no link.
 
 ### Limits
 
-- A PBIX or a PBIT is not merged: save the versions as projects first (`bicraft-cli convert`).
-- DAX and report fields that use a name the other side changed are reported, not rewritten.
-- A measure moved to another table on one side and changed on the other is a conflict (deleted
-  against changed), not followed. So is a page or visual folder renamed by hand.
+Those a user meets are in [compare and merge reports](../diff.md#limits). Beyond them:
+
+- A page or visual folder renamed by hand is not followed: deleted on one side, changed on the other.
 - Both versions of a `.tmdl` file are expected to use the same indentation (Desktop writes
   tabs). A merge that would not read back is refused, and the driver then merges the file line
   by line.

@@ -679,6 +679,12 @@ const FRESH_FILES: &[Piece] = &[
     ),
     (
         "file",
+        "Shop.Report/DAXQueries/Query 1.dax",
+        "EVALUATE ROW(\"a\", \"§\")",
+        &["DAXQueries"],
+    ),
+    (
+        "file",
         "Shop.SemanticModel/TMDLScripts/one.tmdl",
         "createOrReplace\n\n\texpression Quux = \"§\"\n",
         &["one.tmdl"],

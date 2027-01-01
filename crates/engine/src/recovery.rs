@@ -541,6 +541,8 @@ pub(crate) struct Recovery {
     tx_base: bool,
     /// Journals of the open file left by other sessions, found at open.
     offers: Vec<Value>,
+    /// The journal whose replay stopped here, and how far it came.
+    stopped: Option<Stopped>,
     /// The last journal write error (the snapshot shows it).
     error: Option<String>,
     /// An edit is missing from the journal since that error: the next one writes a copy.
@@ -555,6 +557,18 @@ impl Recovery {
     fn name(&self) -> Option<String> {
         self.base.as_ref().map(|b| format!("{}-{}", b.key, self.sid))
     }
+}
+
+/// A journal replayed up to an edit that was refused.
+#[derive(Debug, Clone)]
+struct Stopped {
+    id: String,
+    /// Its entries that are in the session, or were left out.
+    done: usize,
+    /// Whether the session holds something of it.
+    applied: bool,
+    /// The edit refused, `{command, error}`.
+    refused: Value,
 }
 
 /// What [`before`] saw.
@@ -692,6 +706,18 @@ pub(crate) fn tx_begin(s: &mut Session) {
     }
 }
 
+/// What the batch made was merged with what others did (`merged`): its commands alone would not make it again.
+pub(crate) fn tx_merged(s: &mut Session, merged: bool) {
+    s.recovery.tx_copy |= merged;
+}
+
+/// The command just run was merged with what others did: it alone would not make it again.
+pub(crate) fn merged(pre: &mut Option<Pre>) {
+    if let Some(pre) = pre.as_mut().filter(|p| p.replay == Replay::Exact) {
+        pre.replay = Replay::Copy;
+    }
+}
+
 /// The batch committed: one line (or a copy).
 pub(crate) fn tx_commit(s: &mut Session) {
     let Some(steps) = s.recovery.tx.take() else { return };
@@ -745,16 +771,19 @@ fn base_changed(s: &mut Session, id: &str, was_dirty: bool) {
         s.recovery.tx_copy = false;
     }
     let was_untitled = untitled_base(s);
+    let stopped = s.recovery.stopped.clone();
     match id {
         "file.save" => {
             drop_writer(s, true);
             set_base(s);
+            carry(s, stopped);
         }
         "recovery.discard" => {}
         // the edits now live in the new file (a new model's too, in its new project)
         "file.save_as" => {
             drop_writer(s, true);
             set_base(s);
+            carry(s, stopped);
         }
         // the edits are now made on the file as it is, with what the other program changed
         "file.take_changes" => {
@@ -762,11 +791,13 @@ fn base_changed(s: &mut Session, id: &str, was_dirty: bool) {
             let read = read.and_then(|(source, d)| d.identity_of(source).cloned());
             if read.is_some() && read.as_ref() != s.recovery.base.as_ref().map(|b| &b.identity) {
                 moved_on(s);
+                s.recovery.stopped = stopped;
             }
         }
         "project.new" if was_untitled => {
             drop_writer(s, true);
             set_base(s);
+            carry(s, stopped);
         }
         // the old file's unsaved edits stay recoverable
         _ => {
@@ -782,6 +813,7 @@ fn set_base(s: &mut Session) {
     s.recovery.sid = new_sid();
     s.recovery.seq = 0;
     s.recovery.lost = false;
+    s.recovery.stopped = None;
     s.recovery.floor = crate::history::entry_floor(s);
     s.recovery.view = None;
     s.recovery.data = None;
@@ -841,7 +873,76 @@ fn clean(s: &mut Session) {
     s.recovery.sid = new_sid();
     s.recovery.seq = 0;
     s.recovery.lost = false;
+    // the edits recovered were taken back: their journal is offered whole again
+    s.recovery.stopped = s.recovery.stopped.take().filter(|x| !x.applied);
     s.recovery.floor = crate::history::entry_floor(s);
+}
+
+/// After a save: what the file now holds of a journal whose replay stopped leaves it, the edit refused and
+/// those after it wait for this file. One of another file (Save As) keeps its edits there too.
+fn carry(s: &Session, stopped: Option<Stopped>) {
+    let (Some(st), Some(cfg), Some(base)) = (stopped, &s.recovery.cfg, &s.recovery.base) else {
+        return;
+    };
+    if !st.applied && st.done == 0 {
+        return;
+    }
+    let path = cfg.dir.join(format!("{}{JOURNAL_EXT}", st.id));
+    let read = || -> Result<String, String> {
+        let mut f = File::open(&path).map_err(|e| e.to_string())?;
+        lock_left(&f)?;
+        read_bounded(&mut f, MAX_READ_BYTES)
+    };
+    // (left as it was when it cannot be read or written: all of it is offered again)
+    let Some(rest) = read().ok().and_then(|text| rest_of(&text, &st, base)) else {
+        return;
+    };
+    let here = st.id.starts_with(&base.key);
+    let to = match here {
+        true => path,
+        false => cfg.dir.join(format!("{}-{}{JOURNAL_EXT}", base.key, new_sid())),
+    };
+    if bicraft_env::files::replace(&to, &rest).is_err() {
+        return;
+    }
+    if here {
+        remove_copies(&cfg.dir, &st.id, None);
+    } else if st.id.starts_with(&untitled_key()) {
+        remove_journal(cfg, &st.id);
+    }
+}
+
+/// The journal `text` without its copy and its first entries (`st.done`), of the file `base`.
+fn rest_of(text: &str, st: &Stopped, base: &Base) -> Option<Vec<u8>> {
+    let mut lines = text.split('\n').filter(|l| !l.trim().is_empty());
+    let mut header: Value = lines.next().and_then(|l| serde_json::from_str(l).ok())?;
+    let h = header.as_object_mut()?;
+    h.insert("path".into(), json!(base.path.to_string_lossy()));
+    h.insert("key".into(), json!(base.key));
+    h.insert("base".into(), json!(base.identity));
+    h.insert("stopped".into(), st.refused.clone());
+    h.shift_remove("label");
+    let mut out = line_bytes(&header).ok()?;
+    let head = out.len();
+    let mut passed = 0usize;
+    for line in lines {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            break;
+        };
+        if v.get("copy").is_some() {
+            out.truncate(head);
+            passed = 0;
+            continue;
+        }
+        let entry = v.get("cmd").is_some() || v.get("batch").is_some();
+        if v.get("saving").is_some() || (entry && passed < st.done) {
+            passed = passed.saturating_add(usize::from(entry));
+            continue;
+        }
+        out.extend_from_slice(line.as_bytes());
+        out.push(b'\n');
+    }
+    Some(out)
 }
 
 /// Closes the journal; with `delete`, removes it and its copy.
@@ -1334,6 +1435,7 @@ impl Entry {
     }
 }
 
+#[derive(Default)]
 struct Parsed {
     header: Value,
     copy: Option<String>,
@@ -1614,9 +1716,26 @@ fn offer_json(s_root: Option<&Path>, f: &Found, current: Option<&Identity>) -> V
         "data_root": data_root.map(|p| shown_path(s_root, p)),
         "cache_abf": cache_abf.map(|p| shown_path(s_root, p)),
         "data_missing": data_missing,
+        // its first edits are in the file already; this one was refused
+        "stopped": h.get("stopped"),
         // the instance that wrote it, gone (a live one holds its journal locked)
         "instance": instance_json(h, false),
     })
+}
+
+/// [`offer_json`] in session `s`: a journal whose replay stopped here offers what is left of it.
+fn offer_here(s: &Session, f: &Found, current: Option<&Identity>) -> Value {
+    let mut o = offer_json(server_root(s).as_deref(), f, current);
+    if let Some(st) = s.recovery.stopped.as_ref().filter(|x| x.id == f.id) {
+        let left = f.parsed.entries.iter().skip(st.done);
+        o["edits"] = json!(left.map(|(e, _)| e.edits()).sum::<usize>());
+        o["copy"] = json!(false);
+        o["merges"] = json!(false);
+        o["recoverable"] = json!(true);
+        o["why"] = Value::Null;
+        o["stopped"] = st.refused.clone();
+    }
+    o
 }
 
 /// A path as a listing shows it: relative to a server's workspace root (nothing outside it).
@@ -1746,18 +1865,23 @@ fn in_root(root: Option<&Path>, f: &Found) -> bool {
 /// The offers for the open file, read again (none for a new model: those are listed with
 /// `recovery.list {all}` and recovered by id).
 fn refresh_offers(s: &mut Session) {
-    if s.recovery.cfg.is_none() || s.recovery.base.is_none() || untitled_base(s) {
+    let (Some(cfg), Some(base)) = (&s.recovery.cfg, &s.recovery.base) else {
         s.recovery.offers.clear();
         return;
-    }
-    let (Some(cfg), Some(base)) = (&s.recovery.cfg, &s.recovery.base) else {
-        return;
+    };
+    // (of a model never saved, only what is left of the journal it comes from)
+    let key = match &s.recovery.stopped {
+        Some(st) if base.untitled() => &st.id,
+        None if base.untitled() => {
+            s.recovery.offers.clear();
+            return;
+        }
+        _ => &base.key,
     };
     let own = s.recovery.name();
-    let root = server_root(s);
-    let offers = scan(cfg, Some(&base.key), own.as_deref())
+    let offers = scan(cfg, Some(key), own.as_deref())
         .iter()
-        .map(|f| offer_json(root.as_deref(), f, Some(&base.identity)))
+        .map(|f| offer_here(s, f, Some(&base.identity)))
         .collect();
     s.recovery.offers = offers;
 }
@@ -1827,7 +1951,7 @@ pub(crate) fn recovery_list(s: &Session, p: &Value) -> Result<Value, String> {
                     .as_ref()
                     .filter(|b| !b.untitled() && f.id.starts_with(&b.key))
                     .map(|b| &b.identity);
-                offer_json(root.as_deref(), f, current)
+                offer_here(s, f, current)
             })
             .collect();
         if let Some(o) = out.as_object_mut() {
@@ -1918,25 +2042,52 @@ fn lock_left(f: &File) -> Result<(), String> {
     Err("these edits are open in another session".into())
 }
 
-/// `recovery.apply {id?}`: replays a journal of the open file. Runs outside the command's own
+/// Where a replay starts, and whether it goes on in the session it stopped in.
+struct From {
+    entry: usize,
+    here: bool,
+}
+
+/// Where `recovery.apply` of `parsed` starts: after what the session already has of it and, with `skip`,
+/// after the edit refused.
+fn start_of(s: &Session, id: &str, parsed: &Parsed, skip: bool) -> Result<From, String> {
+    let st = s.recovery.stopped.as_ref().filter(|x| x.id == id);
+    if skip && st.is_none() && parsed.header.get("stopped").is_none() {
+        return Err("`skip` leaves out the edit a recovery stopped at: this one has not stopped".into());
+    }
+    if st.is_none() && dirty(s) {
+        return Err(
+            "the open file has unsaved changes: save them or reopen the file before recovering".into(),
+        );
+    }
+    Ok(From {
+        entry: st.map_or(0, |x| x.done).saturating_add(usize::from(skip)),
+        here: st.is_some(),
+    })
+}
+
+/// `recovery.apply {id?, skip?}`: replays a journal of the open file. Runs outside the command's own
 /// history step ([`Session::execute`] calls it directly): every replayed command is its own
 /// step, journaled again in this session's journal.
 pub(crate) fn recovery_apply(s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["id"])?;
+    allow(p, &["id", "skip"])?;
+    let skip = opt_bool(p, "skip")?.unwrap_or(false);
     let Some(cfg) = s.recovery.cfg.clone() else {
         return Err("auto-recovery is off for this session".into());
     };
-    if let Some(id) = opt_str(p, "id")?
+    let stopped = s.recovery.stopped.as_ref().map(|x| x.id.clone());
+    let given = opt_str(p, "id")?.map(str::to_string).or(stopped);
+    if let Some(id) = &given
         && valid_id(id)
         && id.starts_with(&untitled_key())
     {
-        return apply_untitled(s, &cfg, id);
+        return apply_untitled(s, &cfg, id, skip);
     }
     let Some(base) = s.recovery.base.clone() else {
         return Err("open the file whose edits to recover first".into());
     };
-    let id = match opt_str(p, "id")? {
-        Some(id) if valid_id(id) => id.to_string(),
+    let id = match given {
+        Some(id) if valid_id(&id) => id,
         Some(_) => return Err("parameter `id` must be a journal id from recovery.list".into()),
         None => {
             refresh_offers(s);
@@ -1955,11 +2106,6 @@ pub(crate) fn recovery_apply(s: &mut Session, p: &Value) -> Result<Value, String
     if Some(&id) == s.recovery.name().as_ref() {
         return Err("that is this session's own journal".into());
     }
-    if dirty(s) {
-        return Err(
-            "the open file has unsaved changes: save them or reopen the file before recovering".into(),
-        );
-    }
     let jpath = cfg.dir.join(format!("{id}{JOURNAL_EXT}"));
     let mut f = File::open(&jpath).map_err(|e| format!("journal {id}: {e}"))?;
     lock_left(&f)?;
@@ -1967,6 +2113,7 @@ pub(crate) fn recovery_apply(s: &mut Session, p: &Value) -> Result<Value, String
     if parsed.header.get("owner").and_then(Value::as_str) != cfg.owner.as_deref() {
         return Err("that journal is not yours".into());
     }
+    let from = start_of(s, &id, &parsed, skip)?;
     let recorded: Option<Identity> = parsed
         .header
         .get("base")
@@ -1980,9 +2127,13 @@ pub(crate) fn recovery_apply(s: &mut Session, p: &Value) -> Result<Value, String
     if parsed.untitled() {
         return Err("that journal belongs to another file: open it first".into());
     }
-    let mut out = replay(s, &parsed, copy_path.as_deref(), same)?;
+    let state = copy_path
+        .filter(|_| !from.here)
+        .map(|p| read_copy(&p))
+        .transpose()?;
+    let mut out = replay_from(s, &parsed, state, same, from.entry)?;
     drop(f);
-    applied(&cfg, &id, &mut out);
+    applied(s, &cfg, &id, &from, &mut out);
     refresh_offers(s);
     if let Some(o) = out.as_object_mut() {
         o.insert("id".into(), json!(id));
@@ -1994,14 +2145,9 @@ pub(crate) fn recovery_apply(s: &mut Session, p: &Value) -> Result<Value, String
 /// `recovery.apply {id}` of a model never saved: the session starts a new model (as
 /// `model.new`), the recovery copy replaces it, then the lines after the copy replay. The
 /// session must have no unsaved edits; it needs no open file.
-fn apply_untitled(s: &mut Session, cfg: &RecoveryConfig, id: &str) -> Result<Value, String> {
+fn apply_untitled(s: &mut Session, cfg: &RecoveryConfig, id: &str, skip: bool) -> Result<Value, String> {
     if Some(id) == s.recovery.name().as_deref() {
         return Err("that is this session's own journal".into());
-    }
-    if dirty(s) {
-        return Err(
-            "the open file has unsaved changes: save them or reopen the file before recovering".into(),
-        );
     }
     let jpath = cfg.dir.join(format!("{id}{JOURNAL_EXT}"));
     let mut f = File::open(&jpath).map_err(|e| format!("journal {id}: {e}"))?;
@@ -2022,19 +2168,24 @@ fn apply_untitled(s: &mut Session, cfg: &RecoveryConfig, id: &str) -> Result<Val
             );
         }
     };
-    // read before the session changes: a bad copy leaves it as it was
-    let state = read_copy(&copy_path)?;
-    let name = state
-        .model
-        .as_ref()
-        .map(|m| m.name.clone())
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| "Model".into());
-    s.execute("model.new", &json!({"name": name}))
-        .or_else(|_| s.execute("model.new", &json!({"name": "Model"})))?;
-    let mut out = replay_from(s, &parsed, Some(state), true)?;
+    let from = start_of(s, id, &parsed, skip)?;
+    let mut state = None;
+    if !from.here {
+        // read before the session changes: a bad copy leaves it as it was
+        let copy = read_copy(&copy_path)?;
+        let name = copy
+            .model
+            .as_ref()
+            .map(|m| m.name.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "Model".into());
+        s.execute("model.new", &json!({"name": name}))
+            .or_else(|_| s.execute("model.new", &json!({"name": "Model"})))?;
+        state = Some(copy);
+    }
+    let mut out = replay_from(s, &parsed, state, true, from.entry)?;
     drop(f);
-    applied(cfg, id, &mut out);
+    applied(s, cfg, id, &from, &mut out);
     refresh_offers(s);
     if let Some(o) = out.as_object_mut() {
         o.insert("id".into(), json!(id));
@@ -2044,29 +2195,40 @@ fn apply_untitled(s: &mut Session, cfg: &RecoveryConfig, id: &str) -> Result<Val
 }
 
 /// After a replay: the journal goes once all of it applied. One that stopped on the way stays, `kept` in the answer: the
-/// edits after the one refused are nowhere else, and the version that wrote them may still replay them.
-fn applied(cfg: &RecoveryConfig, id: &str, out: &mut Value) {
+/// edits after the one refused are nowhere else. The session remembers how far it came, to go on from there.
+fn applied(s: &mut Session, cfg: &RecoveryConfig, id: &str, from: &From, out: &mut Value) {
+    let before = s.recovery.stopped.take().filter(|x| from.here && x.id == id);
     if out.get("complete").and_then(Value::as_bool) == Some(true) {
         remove_journal(cfg, id);
-    } else if let Some(o) = out.as_object_mut() {
+        return;
+    }
+    let number = |p: &str| out.pointer(p).and_then(Value::as_u64).unwrap_or(0);
+    s.recovery.stopped = Some(Stopped {
+        id: id.to_string(),
+        done: usize::try_from(number("/failed/index")).unwrap_or(from.entry),
+        applied: before.is_some_and(|x| x.applied)
+            || number("/applied") > 0
+            || out.get("copy").and_then(Value::as_bool) == Some(true),
+        refused: json!({
+            "command": out.pointer("/failed/command"),
+            "error": out.pointer("/failed/error"),
+        }),
+    });
+    if let Some(o) = out.as_object_mut() {
         o.insert("kept".into(), json!(id));
     }
 }
 
-/// Replays a parsed journal: its recovery copy (`copy`), its lines, then its view settings. `same`: the file is
-/// the one the edits were made on.
-fn replay(s: &mut Session, parsed: &Parsed, copy: Option<&Path>, same: bool) -> Result<Value, String> {
-    let state = copy.map(read_copy).transpose()?;
-    replay_from(s, parsed, state, same)
-}
-
+/// Replays a parsed journal from entry `from`: its recovery copy (`state`), its lines, then its view settings.
+/// `same`: the file is the one the edits were made on.
 fn replay_from(
     s: &mut Session,
     parsed: &Parsed,
     state: Option<CopyState>,
     same: bool,
+    from: usize,
 ) -> Result<Value, String> {
-    let total: usize = parsed.entries.iter().map(|(e, _)| e.edits()).sum();
+    let total: usize = parsed.entries.iter().skip(from).map(|(e, _)| e.edits()).sum();
     let mut used_copy = false;
     let mut over = None;
     if let Some(state) = state {
@@ -2075,7 +2237,7 @@ fn replay_from(
     }
     let mut applied = 0usize;
     let mut failed = Value::Null;
-    for (i, (e, by)) in parsed.entries.iter().enumerate() {
+    for (i, (e, by)) in parsed.entries.iter().enumerate().skip(from) {
         // a line of one person's session is the caller's
         let _by = by.clone().map(|by| crate::call_scope::author_key(Some(by)));
         let r = match e {
@@ -2410,7 +2572,7 @@ impl Session {
     /// edits that did not apply are not lost. Answers `{applied, total, complete, failed,
     /// not_applied, kept, view, dirty, report_dirty}`.
     pub fn recovery_rebase(&mut self, old: &mut Session, pending: &PendingEdits) -> Value {
-        let mut out = replay_from(self, &pending.parsed, None, false)
+        let mut out = replay_from(self, &pending.parsed, None, false, 0)
             .unwrap_or_else(|e| json!({"applied": 0, "complete": false, "failed": {"index": 0, "error": e}}));
         let complete = out.get("complete").and_then(Value::as_bool) == Some(true);
         let failed_at = out
@@ -2466,6 +2628,13 @@ pub struct PendingEdits {
 }
 
 impl PendingEdits {
+    /// No edit: a session with nothing unsaved but the text of its tabs, which no journal keeps.
+    pub fn none() -> Self {
+        Self {
+            parsed: Parsed::default(),
+        }
+    }
+
     /// How many edits (a batch counts its steps).
     pub fn len(&self) -> usize {
         self.parsed.entries.iter().map(|(e, _)| e.edits()).sum()

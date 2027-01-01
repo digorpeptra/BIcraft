@@ -1,4 +1,5 @@
-//! The columns of the plan by blocks (`docs/dev/batch-evaluation.md`): values held once for each different one
+//! The columns of the plan by blocks (`docs/dev/engine.md`, "Columns and exact sums"): values held once for each
+//! different one
 //! while they can be, else as arrays, with marks for the rows whose value is an error; functions of them,
 //! the numbers of their groups and the places of their order.
 //!
@@ -28,9 +29,8 @@ pub(super) type Codes = Arc<Vec<u32>>;
 #[path = "preview_eval_batch_errors.rs"]
 mod errors;
 
-pub(super) use errors::{
-    Errors, Listing, Wrong, carried, caught, either, joined as joined_errors, of_measure,
-};
+pub(super) use errors::{Errors, Listing, caught, either, joined as joined_errors, of_measure};
+pub(in super::super) use errors::{Wrong, carried};
 
 /// The arguments of a function in one row: values, or why there is none. A function that does not read one is not
 /// given its error.
@@ -1180,6 +1180,156 @@ where
 /// Bytes that [`first_rows`] takes for each row and pass, then for each row whose key is its own.
 pub(super) const FIRST_ROWS: (usize, usize) = (15, 8);
 
+/// The text of a row, compared where it is; its hash stands for it in a table.
+#[derive(Clone, Copy)]
+struct TextAt<'c> {
+    of: (&'c Column, &'c TextStorage),
+    row: usize,
+    hash: u64,
+}
+
+impl<'c> TextAt<'c> {
+    /// `None`: neither its bytes nor its letters tell which texts it is one with.
+    fn new(c: &'c Column, row: usize, keys: &'c TextStorage) -> Option<TextAt<'c>> {
+        let hash: BuildHasherDefault<Mixed> = BuildHasherDefault::default();
+        let hash = match (keys.by_bytes(), c.text(row)) {
+            (Some(_), _) => hash.hash_one(Spelled::of(c, row, keys)),
+            (None, Some(text)) => keys.letters_hash(&text)?,
+            (None, None) => u64::MAX,
+        };
+        Some(TextAt {
+            of: (c, keys),
+            row,
+            hash,
+        })
+    }
+}
+
+impl PartialEq for TextAt<'_> {
+    fn eq(&self, other: &TextAt<'_>) -> bool {
+        if self.hash != other.hash {
+            return false;
+        }
+        let ((a, keys), (b, _)) = (self.of, other.of);
+        match (a.text(self.row), b.text(other.row)) {
+            (Some(a), Some(b)) => keys.equivalent(&a, &b),
+            (a, b) => a.is_none() && b.is_none(),
+        }
+    }
+}
+
+impl Eq for TextAt<'_> {}
+
+impl Hash for TextAt<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
+
+/// The first row of each of the numbers `codes`, all below `card`, in order, or in any where they are only counted.
+pub(super) fn first_codes(codes: &[u32], card: usize, counted: bool) -> Vec<u32> {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    let task = TASK.get().max(1);
+    // (numbers that rise from row to row: each row's is its own)
+    let rising = |t: usize| {
+        let from = t.saturating_mul(task).saturating_sub(1);
+        let to = t.saturating_add(1).saturating_mul(task).min(codes.len());
+        codes.get(from..to).unwrap_or(&[]).is_sorted_by(|a, b| a < b)
+    };
+    if rising(0)
+        && pool::map(codes.len().div_ceil(task), rising).is_some_and(|all| all.into_iter().all(|one| one))
+    {
+        return pool::table(codes.len(), |i| u32::try_from(i).unwrap_or(u32::MAX));
+    }
+    let mut first: Vec<AtomicU32> = Vec::new();
+    first.resize_with(card, || AtomicU32::new(u32::MAX));
+    let one = |t: usize| {
+        let from = t.saturating_mul(task);
+        for (i, k) in (from..).zip(codes.get(from..).unwrap_or(&[]).iter().take(task)) {
+            let i = u32::try_from(i).unwrap_or(u32::MAX);
+            // (read first: most are met already, and a write takes the line from the other threads)
+            if let Some(f) = first.get(*k as usize)
+                && f.load(Relaxed) > i
+            {
+                f.fetch_min(i, Relaxed);
+            }
+        }
+    };
+    let tasks = codes.len().div_ceil(task);
+    if pool::map(tasks, one).is_none() {
+        (0..tasks).for_each(one);
+    }
+    let rows = first.into_iter().map(AtomicU32::into_inner);
+    let mut rows: Vec<u32> = rows.filter(|r| *r != u32::MAX).collect();
+    if !counted {
+        pool::sort(&mut rows);
+    }
+    rows
+}
+
+/// Numbers for the `n` texts of `few` and the `m` ones of `many`, far more, the same for those that are one: a number that no text
+/// of `few` has is that of all the others. `None`: other values, or a text that the key of its language alone tells apart.
+pub(super) fn numbered_among(
+    (few, n): (&Column, usize),
+    (many, m): (&Column, usize),
+    keys: &TextStorage,
+) -> Option<(Vec<u32>, Vec<u32>)> {
+    if !only_texts(few, n) || !only_texts(many, m) {
+        return None;
+    }
+    let groups = grouped_by_letters(n, keys, |i| (few, i))?;
+    // (the first row of each group, by its hash: several have one seldom)
+    let mut met: HashMap<u64, Vec<(u32, TextAt<'_>)>, BuildHasherDefault<Mixed>> = HashMap::default();
+    for (group, row) in (0u32..).zip(&groups.first) {
+        let text = TextAt::new(few, *row as usize, keys)?;
+        met.entry(text.hash).or_default().push((group, text));
+    }
+    let other = u32::try_from(groups.first.len()).ok()?;
+    let untold = std::sync::atomic::AtomicBool::new(false);
+    let found = pool::table(m, |i| match TextAt::new(many, i, keys) {
+        Some(t) => {
+            let alike = met.get(&t.hash).map_or(&[][..], Vec::as_slice);
+            alike
+                .iter()
+                .find(|(_, of)| *of == t)
+                .map_or(other, |(group, _)| *group)
+        }
+        None => {
+            untold.store(true, std::sync::atomic::Ordering::Relaxed);
+            other
+        }
+    });
+    (!untold.into_inner()).then_some((groups.of, found))
+}
+
+/// Whether the `n` rows of `c` are texts that an expression made, or blanks.
+pub(super) fn made_texts(c: &Column, n: usize) -> bool {
+    matches!(c.data, Data::Vals(_) | Data::Texts(_)) && only_texts(c, n)
+}
+
+/// The groups of `n` texts by what the letters of each tell ([`TextAt`]), `of` giving the column and the row of each. `None`: the key
+/// of its language alone tells one of them.
+fn grouped_by_letters<'c>(
+    n: usize,
+    keys: &'c TextStorage,
+    of: impl Fn(usize) -> (&'c Column, usize) + Sync,
+) -> Option<Groups> {
+    let untold = std::sync::atomic::AtomicBool::new(false);
+    let groups = grouped::<_, Mixed>(n, |i| {
+        // (past the first one that is not told, nothing is read of the others any more)
+        if untold.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let (c, row) = of(i);
+        let told = TextAt::new(c, row, keys);
+        if told.is_none() {
+            untold.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        told
+    });
+    (!untold.into_inner()).then_some(groups)
+}
+
 /// The first row of each different value of `c`, a column of numbers, among `n` rows ([`first_rows`]); `None`: another column.
 pub(super) fn first_numbers(c: &Column, n: usize, passes: usize, counted: bool) -> Option<Vec<u32>> {
     let blank = |b: &Option<Arc<Vec<bool>>>, i: usize| b.as_ref().is_some_and(|b| b.get(i) == Some(&true));
@@ -1199,6 +1349,13 @@ pub(super) fn first_numbers(c: &Column, n: usize, passes: usize, counted: bool) 
 /// A number for each row, the same for the rows whose values are one to a grouping, and one more than the
 /// largest; `None`: every row has the same value.
 pub(super) fn numbers(c: &Column, n: usize, keys: &TextStorage) -> Option<(Arc<Vec<u32>>, usize)> {
+    if keys.by_bytes().is_none()
+        && made_texts(c, n)
+        && !matches!(&c.data, Data::Texts(t) if keys.tells_apart(t))
+        && let Some(g) = grouped_by_letters(n, keys, |i| (c, i))
+    {
+        return Some((Arc::new(g.of), g.first.len()));
+    }
     match &c.data {
         Data::Const(_) => None,
         Data::Coded(Dict::Own(_, len, true), codes) => Some((Arc::clone(codes), *len)),
@@ -1913,6 +2070,15 @@ pub(super) fn numbered_together(
             None => Spelled::of(a, i, keys),
             Some(i) => Spelled::of(b, i, keys),
         });
+    }
+    if only_texts(a, n)
+        && only_texts(b, m)
+        && let Some(g) = grouped_by_letters(all, keys, |i| match i.checked_sub(n) {
+            None => (a, i),
+            Some(i) => (b, i),
+        })
+    {
+        return g;
     }
     grouped::<_, DefaultHasher>(all, |i| match i.checked_sub(n) {
         None => a.get(i).stored_key(keys),

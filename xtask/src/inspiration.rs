@@ -421,8 +421,18 @@ impl Batch<'_> {
         );
         let visual = format!("@step:{n}");
         // as many lines as the phone, narrower than the page, asks for
-        let letter = size * if title { 0.82 } else { 0.72 };
+        let letter = if title { 0.82 } else { 0.72 };
         let room = Phone::WIDTH - 2.0 * Phone::INSET;
+        // (and smaller there when one word is wider than the phone)
+        let longest = words.split_whitespace().map(|w| w.chars().count()).max();
+        let widest = longest.unwrap_or(0) as f64 * (letter + 0.1);
+        let page_size = size;
+        let size = if size * widest > room {
+            (room / widest * 2.0).floor() / 2.0
+        } else {
+            size
+        };
+        let letter = size * letter;
         let (mut lines, mut filled) = (1.0, 0.0);
         for w in words.split_whitespace() {
             let wide = w.chars().count() as f64 * letter;
@@ -438,6 +448,12 @@ impl Batch<'_> {
             "textbox.set",
             json!({"page": page, "visual": visual, "paragraphs": [{"runs": [run]}]}),
         );
+        if size < page_size {
+            run["font_size"] = json!(size);
+            self.phone
+                .formats
+                .push(json!({"page": page, "visual": visual, "paragraphs": [{"runs": [run]}]}));
+        }
         self.add(
             "visual.format",
             json!({"page": page, "visual": visual, "background": false, "border": false, "padding": 0}),
@@ -467,7 +483,8 @@ impl Batch<'_> {
         let visual = format!("@step:{n}");
         self.phone.put_button(&visual);
         let tile = filled && !chip;
-        if to.chars().count() > if tile { 9 } else { 22 } {
+        let long = to.chars().count() > if tile { 9 } else { 22 };
+        if long {
             let size = if tile { 11.5 } else { 8.5 };
             let small = json!([{"object": "text", "property": "fontSize", "value": size}]);
             self.phone
@@ -478,7 +495,18 @@ impl Batch<'_> {
         let mut objects = vec![
             ("text", "show", json!(true)),
             ("text", "text", json!(to)),
-            ("text", "fontSize", json!(if tile { 15.0 } else { 10.0 })),
+            // (in the widest fonts of the looks, a long name has its room too)
+            (
+                "text",
+                "fontSize",
+                json!(if tile && long {
+                    12.5
+                } else if tile {
+                    15.0
+                } else {
+                    10.0
+                }),
+            ),
             ("text", "fontColor", ink.clone()),
             ("text", "horizontalAlignment", json!("center")),
             ("icon", "show", json!(false)),

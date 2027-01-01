@@ -1,5 +1,5 @@
 //! `visual.records`: "See records" of a data point, as Power BI Desktop's right-click on a point
-//! shows the rows behind it (docs/dev/mcp.md "See records"). The point is what the renderer's hit
+//! shows the rows behind it (docs/dev/mcp.md "Data view reads"). The point is what the renderer's hit
 //! map gives a click (`[{c, v}]`: a data column of the visual and its value, as `view.interact`
 //! `select` takes it); the rows are those of the table the visual summarizes (the table its first
 //! measure's expression reads, [`measure_table`], else that measure's home table; else the table
@@ -19,6 +19,7 @@
 //! selection cross-highlights the visual, its filters come from the highlight report (the
 //! selection added): the rows of the highlighted part, `cross_highlight` naming the source.
 
+use bicraft_model::NameCase;
 use std::collections::HashSet;
 
 use bicraft_daxlang::{column_ref, quote_table};
@@ -61,20 +62,7 @@ fn literal(v: &Value, ty: DataType) -> Result<Option<String>, String> {
             let serial =
                 crate::preview::filters::parse_as_of(s).map_err(|_| format!("`{s}` is not a date"))?;
             // the serial date: DAX reads a number as a date where a date is compared
-            let days = serial.floor();
-            let secs = ((serial - days) * 86_400.0).round();
-            let (y, m, d) = bicraft_locale::calendar::civil_from_serial(days as i64);
-            if secs == 0.0 {
-                format!("DATE({y}, {m}, {d})")
-            } else {
-                let s = secs as i64;
-                format!(
-                    "DATE({y}, {m}, {d}) + TIME({}, {}, {})",
-                    s / 3600,
-                    s / 60 % 60,
-                    s % 60
-                )
-            }
+            crate::preview::filters::date_dax(serial).ok_or_else(|| format!("`{s}` is not a date"))?
         }
         Value::String(s) => format!("\"{}\"", s.replace('"', "\"\"")),
         _ => return Err("a point value must be text, a number, true/false or null".into()),
@@ -129,7 +117,7 @@ fn measure_table(model: &SemanticModel, measure: &str) -> Option<String> {
         model.tables.iter().find_map(|t| {
             t.measures
                 .iter()
-                .find(|m| m.name.eq_ignore_ascii_case(name))
+                .find(|m| m.name.same_name(name))
                 .map(|m| (t.name.as_str(), m))
         })
     };
@@ -248,7 +236,7 @@ fn detail_expression(
         .tables
         .iter()
         .flat_map(|t| &t.measures)
-        .find(|m| m.name.eq_ignore_ascii_case(name))?;
+        .find(|m| m.name.same_name(name))?;
     let e = m.extra.get("detailRowsDefinition")?.get("expression")?;
     // a TMSL expression may be an array of lines
     let text = match e {
@@ -277,7 +265,7 @@ fn fact_table(
                 model
                     .tables
                     .iter()
-                    .find(|t| t.measures.iter().any(|m| m.name.eq_ignore_ascii_case(measure)))
+                    .find(|t| t.measures.iter().any(|m| m.name.same_name(measure)))
                     .map(|t| t.name.clone())
             })
             .or_else(|| (!table.is_empty()).then(|| table.to_string()))
@@ -646,10 +634,10 @@ fn grouping_columns(v: &bicraft_report::Visual, model: &SemanticModel) -> Vec<(S
         if b.role.eq_ignore_ascii_case("Tooltips") {
             continue;
         }
-        let Some(t) = model.tables.iter().find(|t| t.name.eq_ignore_ascii_case(table)) else {
+        let Some(t) = model.tables.iter().find(|t| t.name.same_name(table)) else {
             continue;
         };
-        let Some(c) = t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column)) else {
+        let Some(c) = t.columns.iter().find(|c| c.name.same_name(column)) else {
             continue;
         };
         let key = (t.name.clone(), c.name.clone());
@@ -665,7 +653,7 @@ fn model_table_columns<'m>(model: &'m SemanticModel, name: &str) -> Vec<&'m bicr
     model
         .tables
         .iter()
-        .find(|t| t.name.eq_ignore_ascii_case(name))
+        .find(|t| t.name.same_name(name))
         .map(|t| t.columns.iter().filter(|c| !c.is_row_number()).collect())
         .unwrap_or_default()
 }

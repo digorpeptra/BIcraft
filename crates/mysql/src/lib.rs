@@ -892,6 +892,11 @@ impl MySqlSource {
     /// ([`RemoteQuery::rows`]; none for a grouping with aggregates, which none reads).
     fn select_columns(&mut self, q: &RemoteQuery) -> Result<(String, Vec<RemoteColumn>), ConnectError> {
         let failed = |e: String| ConnectError::new(ConnectErrorKind::DataSource, e);
+        let one = sql::one_level(q);
+        let (q, distinct) = match &one {
+            Some((q, column)) => (q, Some(column.as_str())),
+            None => (q, None),
+        };
         let (mut name, all) = match &q.rows {
             Some(r) => {
                 let (text, columns) = self.select_columns(&r.query)?;
@@ -917,7 +922,7 @@ impl MySqlSource {
             let c = self.table_columns(&n)?;
             joined.push((n, c));
         }
-        let text = sql::select(q, &name, &cols, &joined).map_err(failed)?;
+        let text = sql::select_distinct(q, &name, &cols, &joined, distinct).map_err(failed)?;
         let read = q.group.as_ref().is_none_or(|g| g.aggregates.is_empty());
         let columns = if read {
             sql_text::output(q, &cols, &joined).map_err(failed)?
@@ -1105,6 +1110,21 @@ impl Source for MySqlSource {
         self.folds_group()
     }
 
+    fn folds_moments(&self) -> bool {
+        self.folds_fractions()
+    }
+
+    fn folds_fractions(&self) -> bool {
+        self.folds_join()
+    }
+
+    fn named_within(&mut self, path: &[String]) -> Result<Option<String>, ConnectError> {
+        if !(self.folds_join()) {
+            return Ok(None);
+        }
+        self.table(path).map(Some)
+    }
+
     fn folds_any_case(&self) -> bool {
         self.folds_upper_key()
     }
@@ -1136,6 +1156,7 @@ impl Source for MySqlSource {
     fn folds_rows(&self) -> Option<RowsFolding> {
         (self.query.is_none() && !self.singlestore).then_some(RowsFolding {
             average: true,
+            mixed_decimals: true,
             ..RowsFolding::default()
         })
     }
