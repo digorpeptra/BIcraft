@@ -20,6 +20,7 @@ use bicraft_duckdb::{Database, Error as DuckError, TableInfo, Type, ViewInfo};
 
 use super::conv_err;
 use super::files::{database_companion, database_contents, file_to_stream};
+use super::generated;
 use super::misc::binary;
 use super::odbc::{as_data_error, view_error};
 use super::parquet::{UNIX_DAY, ranged};
@@ -30,7 +31,7 @@ use crate::m::eval::{Interp, TICKS_PER_DAY};
 use crate::m::local_sql::ast::TableRef;
 use crate::m::local_sql::collate::Coll;
 use crate::m::local_sql::exec::{
-    Catalog, ColMeta, Fam, Found, Rel, RowsOf, TableKey, ViewDef, query_table, view_table,
+    Catalog, ColMeta, Fam, Found, Rel, RowsOf, TableKey, ViewDef, query_table, to_table, view_table,
 };
 use crate::m::local_sql::val::{IntTy, Val};
 use crate::m::local_sql::{Dialect, parse, parse_view, view_path};
@@ -161,8 +162,8 @@ pub(in crate::m) fn m_type(t: &Type) -> MType {
         Type::Uuid | Type::Enum(_) | Type::Bit | Type::Geometry => MType::prim(Kind::Text),
         Type::List(_) | Type::Array(..) | Type::Map(..) => MType::prim(Kind::List),
         Type::Struct(_) => MType::prim(Kind::Record),
-        // a UNION's members may each have their own type
-        Type::Union(_) | Type::Unsupported(_) => MType::any(),
+        // a UNION's members, a VARIANT's rows may each have their own type
+        Type::Union(_) | Type::Variant | Type::Unsupported(_) => MType::any(),
     }
 }
 
@@ -322,6 +323,10 @@ fn read_err<T>(table: &str, e: DuckError) -> Res<T> {
 /// A table's rows as an M table, typed by its columns; a column BIcraft does not read keeps its
 /// place, each cell an error that says why.
 fn read_table(interp: &mut Interp, db: &Database, t: &TableInfo) -> Res<Rc<Table>> {
+    if t.columns.iter().any(|c| c.generated.is_some()) {
+        let rel = read_rel(interp, db, t)?;
+        return to_table(interp, rel);
+    }
     let shown = format!("{}.{}", t.schema, t.name);
     let readable: Vec<usize> = (0..t.columns.len())
         .filter(|&i| t.columns.get(i).is_some_and(|c| c.unsupported.is_none()))
@@ -469,6 +474,7 @@ fn sql_value(v: bicraft_duckdb::Value, t: &Type) -> Res<Val> {
     let other = |v: D, name: &'static str| -> Res<Val> { Ok(Val::Other(m_value(v)?, name)) };
     Ok(match (v, t) {
         (D::Null, _) => Val::Null,
+        (v, Type::Variant) => other(v, "VARIANT")?,
         (D::Bool(b), _) => Val::Bool(b),
         (D::Int(i), t) => Val::Int(i128::from(i), int_ty(t), false),
         (D::UInt(u), t) => Val::Int(i128::from(u), int_ty(t), false),
@@ -478,6 +484,8 @@ fn sql_value(v: bicraft_duckdb::Value, t: &Type) -> Res<Val> {
             Err(_) => return other(D::UInt128(u), "UHUGEINT"),
         },
         (D::Float(x), _) => Val::Float(x),
+        // (a row group gives its FLOATs so)
+        (D::Double(x), Type::Float) => Val::Float(x as f32),
         (D::Double(x), _) => Val::Real(x),
         (D::Decimal { value, scale }, _) => Val::Dec(value, scale),
         (D::Text(s), Type::Enum(_)) => other(D::Text(s), "ENUM")?,
@@ -515,23 +523,26 @@ fn sql_rows<'d>(db: &'d Database, t: &'d TableInfo) -> Res<impl Iterator<Item = 
         Ok(r) => r,
         Err(e) => return read_err(&shown, e),
     };
-    Ok(rows.map(move |row| {
-        let mut cells = match row {
-            Ok(r) => r.into_iter(),
-            Err(e) => return read_err(&shown, e),
-        };
-        let mut values = Vec::with_capacity(t.columns.len());
-        for c in &t.columns {
-            values.push(match &c.unsupported {
-                Some(why) => Val::Other(
-                    cell_error(format!("BIcraft does not read this DuckDB column: {why}.")),
-                    "unreadable",
-                ),
-                None => sql_value(cells.next().unwrap_or_default(), &c.ty)?,
-            });
-        }
-        Ok(values)
+    Ok(rows.map(move |row| match row {
+        Ok(r) => placed(t, r),
+        Err(e) => read_err(&shown, e),
     }))
+}
+
+/// A row of the columns read, each in its place among the table's.
+fn placed(t: &TableInfo, row: Vec<bicraft_duckdb::Value>) -> Res<Vec<Val>> {
+    let mut cells = row.into_iter();
+    let mut values = Vec::with_capacity(t.columns.len());
+    for c in &t.columns {
+        values.push(match &c.unsupported {
+            Some(why) => Val::Other(
+                cell_error(format!("BIcraft does not read this DuckDB column: {why}.")),
+                "unreadable",
+            ),
+            None => sql_value(cells.next().unwrap_or_default(), &c.ty)?,
+        });
+    }
+    Ok(values)
 }
 
 /// A table's rows and columns for the SQL evaluator.
@@ -544,7 +555,46 @@ fn read_rel(interp: &mut Interp, db: &Database, t: &TableInfo) -> Res<Rel> {
         interp.tick(width.max(1))?;
         rows.push(row);
     }
-    Ok(Rel { cols: metas(t), rows })
+    compute(interp, t, Rel { cols: metas(t), rows })
+}
+
+/// The places of the columns whose values are in the file and read.
+pub(in crate::m) fn stored(t: &TableInfo) -> Vec<usize> {
+    let places = t.columns.iter().enumerate();
+    places
+        .filter(|(_, c)| c.unsupported.is_none())
+        .map(|(at, _)| at)
+        .collect()
+}
+
+/// Rows of the [`stored`] columns of a table, with its other columns computed or error cells, as [`read_rel`] has them.
+pub(in crate::m) fn computed_rows(
+    interp: &mut Interp,
+    t: &TableInfo,
+    rows: Vec<Vec<bicraft_duckdb::Value>>,
+) -> Res<Rel> {
+    let rows = rows.into_iter().map(|row| placed(t, row));
+    let rows = rows.collect::<Res<_>>()?;
+    compute(interp, t, Rel { cols: metas(t), rows })
+}
+
+/// Fills the generated columns of `t`'s rows.
+fn compute(interp: &mut Interp, t: &TableInfo, rel: Rel) -> Res<Rel> {
+    let computed = t.columns.iter().enumerate().filter_map(|(at, c)| {
+        // (DuckDB gives the column the type it declares)
+        let sql = c.generated.as_ref()?.as_ref().map_err(Clone::clone);
+        Some(generated::Generated {
+            at,
+            name: &c.name,
+            sql: sql.map(|sql| format!("CAST({sql} AS {})", c.ty.name())),
+        })
+    });
+    generated::compute(interp, Dialect::Duckdb, computed.collect(), rel, &|_, v| Ok(v))
+}
+
+/// Whether a column has values: in the file, or computed.
+pub(in crate::m) fn has_values(c: &bicraft_duckdb::ColumnInfo) -> bool {
+    c.unsupported.is_none() || c.generated.is_some() && c.ty.is_supported()
 }
 
 /// A table's columns for the SQL evaluator.
@@ -556,14 +606,10 @@ fn metas(t: &TableInfo) -> Vec<ColMeta> {
             ty: m_type(&c.ty),
             typed: true,
             aff: ' ',
-            fam: if c.unsupported.is_some() {
-                Fam::Other
-            } else {
-                fam(&c.ty)
-            },
-            int: (c.unsupported.is_none() && fam(&c.ty) == Fam::Int).then(|| int_ty(&c.ty)),
+            fam: if has_values(c) { fam(&c.ty) } else { Fam::Other },
+            int: (has_values(c) && fam(&c.ty) == Fam::Int).then(|| int_ty(&c.ty)),
             dec: match &c.ty {
-                Type::Decimal { scale, .. } if c.unsupported.is_none() => Some(*scale),
+                Type::Decimal { scale, .. } if has_values(c) => Some(*scale),
                 _ => None,
             },
             unnamed: None,
@@ -684,6 +730,10 @@ impl Catalog for DuckCatalog {
 
     fn rows(&self, key: &TableKey) -> Option<RowsOf<'_>> {
         let t = self.db.table(&key.schema, &key.name).ok()?;
+        // (computed on rows that are held)
+        if t.columns.iter().any(|c| c.generated.is_some()) {
+            return None;
+        }
         Some(Box::new(sql_rows(&self.db, t).ok()?))
     }
 }

@@ -17,8 +17,10 @@
 //! the old rows under the new query. So on a PBIX with data, `file.save` reloads a table whose
 //! partitions changed (bicraft's M and DAX evaluators), and a source bicraft cannot run (a
 //! connector) is refused up front, with the advice to edit a PBIP. Another text for a shared
-//! expression that a loaded table depends on is refused for the same reason.
+//! expression that a loaded table depends on is refused for the same reason. A DirectQuery table stores no
+//! rows: its query, and what that query reads, change freely.
 
+use bicraft_model::NameCase;
 use std::collections::HashSet;
 
 use bicraft_data::Limits;
@@ -28,7 +30,10 @@ use serde_json::{Value, json};
 
 use crate::edit::{Edit, apply, check_name, dax_table, new_guid, table_index};
 use crate::mquery::{check_edit, is_m, query_names};
-use crate::params::{allow, change_str, force, opt_bool, opt_str, opt_text, str_param, unless_changed};
+use crate::params::{
+    allow, change_str, force, formatted, opt_bool, opt_str, opt_text, str_param, unless_changed,
+};
+use crate::storage_mode::{DIRECT, is_direct_query, partition_mode};
 use crate::{Session, Source};
 
 /// Partition modes TMSL knows.
@@ -43,8 +48,27 @@ pub(crate) fn pbix_with_data(s: &Session) -> bool {
             && package.get(bicraft_pbix::DATA_MODEL_SCHEMA).is_none())
 }
 
-pub(crate) const PBIX_ADVICE: &str = "save it as a PBIP project (file.save_as {path: \"out/Name.pbip\"}), edit the \
-                           project, and refresh it in Power BI Desktop";
+/// What to do instead of changing a PBIX's stored rows: `functions` are the connector functions the new
+/// query calls, whose kinds `model.refresh` is to be allowed.
+pub(crate) fn pbix_advice(functions: &[String]) -> String {
+    let mut kinds: Vec<&str> = functions
+        .iter()
+        .filter_map(|f| crate::refresh::family_of(f))
+        .collect();
+    kinds.sort_unstable();
+    kinds.dedup();
+    let load = match kinds.as_slice() {
+        [] => "load its rows with model.refresh".to_string(),
+        k => format!(
+            "load its rows with model.refresh {{allow_connectors: {}}}",
+            json!(k)
+        ),
+    };
+    format!(
+        "save it as a PBIP project (file.save_as {{path: \"out/Name.pbip\"}}), edit the project, and {load} \
+         or in Power BI Desktop"
+    )
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -171,8 +195,9 @@ fn pbix_source_check(
     Err(format!(
         "{what}: this PBIX stores the rows its queries loaded, so file.save reloads a table whose \
          source changed, and a save reads no external source ({}); keeping the old rows under \
-         the new query would be wrong (Power BI Desktop never does that). To change it, {PBIX_ADVICE}",
-        found.join(", ")
+         the new query would be wrong (Power BI Desktop never does that). To change it, {}",
+        found.join(", "),
+        pbix_advice(&found)
     ))
 }
 
@@ -212,19 +237,38 @@ fn has_data_columns(t: &Table) -> bool {
         .any(|c| c.expression.is_none() && c.extra.get("type").and_then(Value::as_str) != Some("rowNumber"))
 }
 
+/// Whether every partition of `t` is DirectQuery once `mode` is given to its partition `index` (`None`: a
+/// partition added).
+fn live_with(m: &SemanticModel, t: &Table, index: Option<usize>, mode: Option<&str>) -> bool {
+    let of = |p: &Partition| partition_mode(m, p) == DIRECT;
+    let given = Partition {
+        mode: Some(mode.unwrap_or("import").to_string()),
+        ..Default::default()
+    };
+    let mut others = t.partitions.iter().enumerate();
+    match index.and_then(|i| t.partitions.get(i)) {
+        Some(p) if mode.is_none() => of(p) && others.all(|(_, p)| of(p)),
+        _ => of(&given) && others.all(|(i, p)| Some(i) == index || of(p)),
+    }
+}
+
 /// Checks a partition source: M (analyzed, never run) or DAX (bound by `apply`). Returns the M
 /// diagnostics.
+/// `live`: the table is queried from its source, and stores no rows.
 fn check_source(
     s: &Session,
     edit_what: &str,
     kind: Kind,
     expression: &str,
     force: bool,
+    live: bool,
 ) -> Result<Vec<Value>, String> {
     let m = crate::commands::model(s)?;
     if kind == Kind::M {
         let (diags, _) = check_edit(edit_what, expression, &query_names(m), force)?;
-        pbix_source_check(s, m, edit_what, kind, expression)?;
+        if !live {
+            pbix_source_check(s, m, edit_what, kind, expression)?;
+        }
         return Ok(diags);
     }
     Ok(Vec::new())
@@ -235,10 +279,15 @@ fn check_source(
 // ---------------------------------------------------------------------------------------------
 
 pub(crate) fn partition_set(s: &mut Session, p: &Value) -> Result<Value, String> {
+    let dax = opt_str(p, "kind")? == Some("calculated");
+    if !dax && p.get("format_dax").is_some() {
+        return Err("`format_dax` needs `kind`: \"calculated\" (a DAX expression)".into());
+    }
+    let p = &*formatted(p)?;
     let p = &*unless_changed(p, "the table's source", || {
         let table = p.get("table")?.as_str()?;
         let mut tables = s.model.as_ref()?.tables.iter();
-        let t = tables.find(|t| t.name.eq_ignore_ascii_case(table))?;
+        let t = tables.find(|t| t.name.same_name(table))?;
         let partition = p.get("partition").and_then(Value::as_str);
         let i = partition_index(t, partition).ok()??;
         t.partitions.get(i)?.expression.clone()
@@ -310,7 +359,7 @@ fn rename_params(s: &Session, p: &Value) -> Result<Option<Value>, String> {
         .tables
         .iter()
         .enumerate()
-        .find(|(j, t)| *j != i && t.name.eq_ignore_ascii_case(new_name))
+        .find(|(j, t)| *j != i && t.name.same_name(new_name))
     {
         return Err(format!("a table named `{}` already exists", other.name));
     }
@@ -415,7 +464,7 @@ fn rederive(
             .or_else(|| {
                 t.columns
                     .iter()
-                    .position(|c| free(c) && c.name.eq_ignore_ascii_case(&d.name))
+                    .position(|c| free(c) && c.name.same_name(&d.name))
             });
         match at.and_then(|i| t.columns.get_mut(i)) {
             Some(c) => {
@@ -429,7 +478,7 @@ fn rederive(
                 kept.push(c.name.clone());
             }
             None => {
-                if t.columns.iter().any(|c| c.name.eq_ignore_ascii_case(&d.name)) {
+                if t.columns.iter().any(|c| c.name.same_name(&d.name)) {
                     // a calculated column of that name stays; the result column is not added
                     continue;
                 }
@@ -469,7 +518,7 @@ fn set_source(s: &mut Session, p: &Value) -> Result<Value, String> {
     let kind_given = parse_kind(p)?;
     let mode = parse_mode(p)?;
     let force = force(p)?;
-    let (table_name, index, kind, current_expression) = {
+    let (table_name, index, kind, current_expression, live) = {
         let m = crate::commands::model(s)?;
         let t = m
             .tables
@@ -508,10 +557,11 @@ fn set_source(s: &mut Session, p: &Value) -> Result<Value, String> {
                 t.name
             ));
         }
-        (t.name.clone(), index, kind, current_expression)
+        let live = live_with(m, t, index, mode.as_deref());
+        (t.name.clone(), index, kind, current_expression, live)
     };
     let what = format!("the partition of table `{table_name}`");
-    let m_diagnostics = check_source(s, &what, kind, expression, force)?;
+    let m_diagnostics = check_source(s, &what, kind, expression, force, live)?;
     // a calculated table's new expression gives its columns, as Desktop re-derives them
     let derived = (kind == Kind::Calculated && current_expression.as_deref() != Some(expression))
         .then(|| derived_columns(s, expression));
@@ -586,7 +636,7 @@ fn set_source(s: &mut Session, p: &Value) -> Result<Value, String> {
                 None => {}
             }
         }
-        if pbix && changed {
+        if pbix && changed && !live {
             edit.notes.push(PBIX_NOTE.into());
         }
         Ok(edit)
@@ -600,7 +650,7 @@ pub(crate) fn partition_add(s: &mut Session, p: &Value) -> Result<Value, String>
     let kind_given = parse_kind(p)?;
     let mode = parse_mode(p)?;
     let force = force(p)?;
-    let (table_name, kind, name) = {
+    let (table_name, kind, name, live) = {
         let m = crate::commands::model(s)?;
         let t = m
             .tables
@@ -654,10 +704,10 @@ pub(crate) fn partition_add(s: &mut Session, p: &Value) -> Result<Value, String>
                 n
             }
         };
-        (t.name.clone(), kind, name)
+        (t.name.clone(), kind, name, live_with(m, t, None, mode.as_deref()))
     };
     let what = format!("partition `{name}` of table `{table_name}`");
-    let m_diagnostics = check_source(s, &what, kind, expression, force)?;
+    let m_diagnostics = check_source(s, &what, kind, expression, force, live)?;
     let pbix = pbix_with_data(s);
     apply(s, p, |m| {
         let ti = table_index(m, &table_name)?;
@@ -683,7 +733,7 @@ pub(crate) fn partition_add(s: &mut Session, p: &Value) -> Result<Value, String>
         } else if first {
             crate::desktop_defaults::m_table(t, expression);
         }
-        if pbix {
+        if pbix && !live {
             edit.notes.push(PBIX_NOTE.into());
         }
         Ok(edit)
@@ -730,7 +780,7 @@ fn expression_index(m: &SemanticModel, name: &str) -> Result<usize, String> {
 
 /// Query names are unique across tables and shared expressions (case-insensitive).
 fn check_query_name_free(m: &SemanticModel, name: &str, except: Option<usize>) -> Result<(), String> {
-    if let Some(t) = m.tables.iter().find(|t| t.name.eq_ignore_ascii_case(name)) {
+    if let Some(t) = m.tables.iter().find(|t| t.name.same_name(name)) {
         return Err(format!("a table named `{}` already exists", t.name));
     }
     if let Some((_, e)) = m
@@ -890,9 +940,10 @@ pub(crate) fn expression_set(s: &mut Session, p: &Value) -> Result<Value, String
                     if !users.is_empty() {
                         return Err(format!(
                             "shared expression `{}` feeds the stored rows of {}: on a PBIX the data \
-                             would no longer match its query. To change it, {PBIX_ADVICE}",
+                             would no longer match its query. To change it, {}",
                             e.name,
-                            users.join(", ")
+                            users.join(", "),
+                            pbix_advice(&connectors(m, x))
                         ));
                     }
                 }
@@ -932,10 +983,11 @@ pub(crate) fn expression_set(s: &mut Session, p: &Value) -> Result<Value, String
     })
 }
 
-/// The tables whose M partitions use `name`, directly or through other queries.
-fn loaded_users(m: &SemanticModel, name: &str) -> Vec<String> {
+/// The tables that store rows whose M partitions use `name`, directly or through other queries.
+pub(crate) fn loaded_users(m: &SemanticModel, name: &str) -> Vec<String> {
     m.tables
         .iter()
+        .filter(|t| !is_direct_query(m, t))
         .filter(|t| {
             t.partitions
                 .iter()
@@ -979,6 +1031,7 @@ pub(crate) fn expression_rename(s: &mut Session, p: &Value) -> Result<Value, Str
         let users: Vec<&Partition> = m
             .tables
             .iter()
+            .filter(|t| !is_direct_query(m, t))
             .flat_map(|t| &t.partitions)
             .filter(|x| is_m(&x.source_type))
             .filter(|x| x.expression.as_deref().is_some_and(|e| reaches(m, e, name)))

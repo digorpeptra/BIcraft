@@ -56,6 +56,15 @@ fn list_functions() {
         "2.5",
     );
     eq("List.Percentile({}, 0.5)", "null");
+    // (49 * (1/49) is just under 1, and the first place there is)
+    eq(
+        "List.Percentile({1..48}, 1/49, [PercentileMode = PercentileMode.ExcelExc])",
+        "1",
+    );
+    eq(
+        "List.Percentile({1..48}, 1/50, [PercentileMode = PercentileMode.ExcelExc])",
+        "null",
+    );
     // List.MaxN, List.MinN.
     eq("List.MaxN({3, 4, 5, -1, 7, 8, 2}, 5)", "{8, 7, 5, 4, 3}");
     eq(

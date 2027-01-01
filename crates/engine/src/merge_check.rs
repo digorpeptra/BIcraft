@@ -17,7 +17,7 @@ use crate::Session;
 const MAX_LISTED: usize = 1000;
 
 /// The model and the report of one version.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Content {
     pub model: Option<SemanticModel>,
     pub report: Option<Report>,
@@ -140,7 +140,7 @@ fn problems(session: &Session) -> Problems {
     out
 }
 
-fn session(c: Content) -> Session {
+pub(crate) fn session(c: Content) -> Session {
     Session {
         model: c.model,
         report: c.report,

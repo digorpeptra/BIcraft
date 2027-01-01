@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
-use bicraft_report::{Page, Report, Visual};
+use bicraft_report::{FieldRef, Page, Report, Visual};
 use serde_json::Value;
 
 use super::whole;
@@ -171,6 +171,17 @@ pub(crate) const NO_FIRST_ITEM: &str = "bicraft_no_first_item";
 pub(crate) const LIT: &str = "bicraft_lit";
 
 impl Applied {
+    /// These filters without what a click in another visual lights up.
+    pub(super) fn unlit(&self) -> Applied {
+        let items = self.items.iter().enumerate();
+        let of = items.filter(|(i, _)| !self.lit.contains(i));
+        Applied {
+            items: of.map(|(_, it)| it.clone()).collect(),
+            lit: 0..0,
+            ..self.clone()
+        }
+    }
+
     /// The filters under which the first N of a filter are told: those on columns, without what a click lights up.
     pub(super) fn under_first(&self) -> Vec<Item> {
         let items = self.items.iter().enumerate();
@@ -238,7 +249,11 @@ const MAX_SELECTED: usize = 1000;
 /// from `today`; `None` when nothing is selected or the
 /// selection has another shape.
 pub(crate) fn selection_json(v: &Visual, today: f64) -> Option<Value> {
-    let mut out = slicer_filter(v).and_then(|f| condition_json(f, today));
+    let levels = (v.fields.len() > 1).then_some(v);
+    let mut out = slicer_filter(v).and_then(|f| {
+        let paths = levels.and_then(|v| paths_json(v, f, today));
+        paths.or_else(|| condition_json(f, today))
+    });
     if let Some(search) = slicer_self_filter(v)
         .and_then(|f| condition_json(f, today))
         .filter(|s| s.get("search").is_some())
@@ -251,6 +266,85 @@ pub(crate) fn selection_json(v: &Visual, today: f64) -> Option<Value> {
         }
     }
     out
+}
+
+/// What slicer `v` of several fields chooses by filter `f`: `{paths: [[value…]…], inverted?}`, each path the
+/// values of an item, top level first, one under another left out of it
+/// (`crates/engine/src/interact_levels.rs`, which writes this shape). `None`: a condition of another shape.
+fn paths_json(v: &Visual, f: &Value, today: f64) -> Option<Value> {
+    let mut p = Parser {
+        now: today,
+        relative: false,
+        fine: false,
+    };
+    let items = p.filter(f).ok()?;
+    let [Item::Cond(c)] = items.as_slice() else {
+        return None;
+    };
+    // (a level of a hierarchy is named by its column: the field itself is not compared)
+    let is_level = |i: usize, e: &Operand| match (v.fields.get(i).map(|b| &b.field), e) {
+        (Some(FieldRef::Column { table: t, column: c }), Operand::Col { table, column }) => {
+            t.eq_ignore_ascii_case(table) && c.eq_ignore_ascii_case(column)
+        }
+        (Some(FieldRef::Other { .. }), Operand::Col { .. }) => true,
+        _ => false,
+    };
+    fn read(c: &Cond, is_level: &dyn Fn(usize, &Operand) -> bool) -> Option<Vec<Vec<Value>>> {
+        match c {
+            Cond::In { exprs, rows } if exprs.iter().enumerate().all(|(i, e)| is_level(i, e)) => {
+                Some(rows.iter().map(|r| r.iter().map(val_json).collect()).collect())
+            }
+            Cond::Cmp {
+                op: CmpOp::Eq,
+                left,
+                right,
+            } if is_level(0, left) => Some(vec![vec![val_json(right)]]),
+            Cond::Or(a, b) => {
+                let mut all = read(a, is_level)?;
+                all.extend(read(b, is_level)?);
+                Some(all)
+            }
+            Cond::And(a, b) => {
+                let Cond::Not(out) = b.as_ref() else {
+                    return None;
+                };
+                let (mut all, out) = (read(a, is_level)?, read(out, is_level)?);
+                let heads: std::collections::HashSet<String> =
+                    all.iter().map(|p| Value::from(p.clone()).to_string()).collect();
+                let is_under = |p: &Vec<Value>| {
+                    (1..p.len()).any(|k| {
+                        let head = p.get(..k).unwrap_or_default().to_vec();
+                        heads.contains(&Value::from(head).to_string())
+                    })
+                };
+                if !out.iter().all(is_under) {
+                    return None;
+                }
+                all.extend(out);
+                Some(all)
+            }
+            _ => None,
+        }
+    }
+    let (c, inverted) = match c {
+        Cond::Not(inner) => (inner.as_ref(), true),
+        other => (other, false),
+    };
+    let paths: Vec<Value> = read(c, &is_level)?.into_iter().map(Value::from).collect();
+    // (who draws the first level alone reads its items there)
+    let mut tops: Vec<Value> = Vec::new();
+    for top in paths.iter().filter_map(|p| p.get(0)) {
+        if tops.len() < MAX_SELECTED && tops.last() != Some(top) {
+            tops.push(top.clone());
+        }
+    }
+    let mut o = serde_json::Map::new();
+    o.insert("selected".into(), Value::Array(tops));
+    o.insert("paths".into(), Value::Array(paths));
+    if inverted {
+        o.insert("inverted".into(), Value::Bool(true));
+    }
+    Some(Value::Object(o))
 }
 
 /// One slicer filter as viewer JSON (see [`selection_json`]).
@@ -971,7 +1065,7 @@ fn civil(x: i64) -> (i64, i64, i64) {
 }
 
 /// `YYYY-MM-DD[Thh:mm[:ss[.fff]]]` as a day number.
-pub(super) fn parse_date(s: &str) -> Option<f64> {
+pub(crate) fn parse_date(s: &str) -> Option<f64> {
     let num = |r: std::ops::Range<usize>| s.get(r).and_then(|x| x.parse::<i64>().ok());
     let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) || s.get(4..5) != Some("-") {
@@ -981,9 +1075,26 @@ pub(super) fn parse_date(s: &str) -> Option<f64> {
     if s.len() >= 16 {
         let (hh, mm) = (num(11..13)?, num(14..16)?);
         let ss = if s.len() >= 19 { num(17..19)? } else { 0 };
-        x += (hh * 3600 + mm * 60 + ss) as f64 / 86_400.0;
+        x += match s.get(11..).and_then(bicraft_locale::calendar::day_part) {
+            Some(day) => day,
+            None => (hh * 3600 + mm * 60 + ss) as f64 / 86_400.0,
+        };
     }
     Some(x)
+}
+
+/// Days since 1899-12-30 as `DATE(y, m, d)`, plus `TIME(h, m, s)` when there is a time of day, and the fraction of a second
+/// beside the time: added to it first, the sum is the double the moment is stored as. `None`: no date.
+pub(crate) fn date_dax(x: f64) -> Option<String> {
+    let (days, us) = bicraft_locale::calendar::moment_of_serial(x)?;
+    let (y, m, d) = civil(days);
+    let (s, part) = (us / 1_000_000, us % 1_000_000);
+    let time = format!("TIME({}, {}, {})", s / 3600, s / 60 % 60, s % 60);
+    Some(match (us, part) {
+        (0, _) => format!("DATE({y}, {m}, {d})"),
+        (_, 0) => format!("(DATE({y}, {m}, {d}) + {time})"),
+        _ => format!("(DATE({y}, {m}, {d}) + ({time} + {part} / 86400000000))"),
+    })
 }
 
 fn add_months(x: f64, k: i64) -> f64 {

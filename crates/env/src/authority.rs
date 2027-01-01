@@ -18,6 +18,8 @@
 //! another way.
 
 mod route;
+mod sign_in;
+mod socks;
 
 use std::io::Read as _;
 use std::sync::{Arc, OnceLock};
@@ -35,6 +37,7 @@ use ureq::unversioned::resolver::Resolver;
 use ureq::unversioned::transport::{Connector, NextTimeout, Transport};
 
 pub use route::{Lookup, Names};
+pub use sign_in::{Ntlm, ntlm_challenge_is_sound, ntlm_offer};
 
 /// The variable that names the PEM file of the organization's authorities.
 pub const CA_FILE: &str = "BICRAFT_CA_FILE";

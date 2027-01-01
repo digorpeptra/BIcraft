@@ -2,7 +2,7 @@
 //! answers of commands, files and sessions, the event stream, relayed control requests, a new
 //! embed token) must be read or refused, never a panic or a hang. The browser app, the desktop's
 //! remote mode and its control channel read them with the same functions. Mirrors the
-//! `viewer_answers` cargo-fuzz target (docs/dev/fuzzing.md).
+//! `viewer_answers` cargo-fuzz target (docs/dev/checks.md, "The smoke tests").
 
 #[path = "../../../testsupport/smoke.rs"]
 mod smoke;
@@ -49,7 +49,7 @@ fn exercise(data: &[u8]) {
         let _ = p::control_reply(seq, &control::ok(&request.id, Value::Null));
     }
     let _ = control::parse(body);
-    let _ = control::unbase64(&text);
+    let _ = bicraft_env::encode::unbase64(&text);
     let _ = p::embed_token(&text).as_deref().map(p::embed_scope);
     let _ = p::workspace_of(&text);
     let _ = p::file_url("ws", &text);

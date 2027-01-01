@@ -48,19 +48,6 @@ fn answer_error(e: AnswerError, shown: &str) -> ConnectError {
     }
 }
 
-/// A path segment percent-encoded (RFC 3986 unreserved bytes kept).
-fn segment(t: &str) -> String {
-    let mut out = String::with_capacity(t.len());
-    for b in t.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 /// A pre-signed URL as errors show it: without its query string, which holds its signature.
 fn shown_url(url: &str) -> String {
     url.split(['?', '#'])
@@ -104,7 +91,7 @@ impl Store {
         let mut u = self.server.base.clone();
         for s in segments {
             u.push('/');
-            u.push_str(&segment(s));
+            u.push_str(&bicraft_env::encode::url_part(s));
         }
         u
     }
@@ -118,7 +105,7 @@ impl Store {
         let mut page_token: Option<String> = None;
         for _ in 0..self.settings.max_pages {
             let url = match &page_token {
-                Some(t) => format!("{base}?pageToken={}", segment(t)),
+                Some(t) => format!("{base}?pageToken={}", bicraft_env::encode::url_part(t)),
                 None => base.clone(),
             };
             let body = self
@@ -541,7 +528,7 @@ mod tests {
 
     #[test]
     fn segments_and_shown_urls() {
-        assert_eq!(segment("a b/c"), "a%20b%2Fc");
+        assert_eq!(bicraft_env::encode::url_part("a b/c"), "a%20b%2Fc");
         assert_eq!(
             shown_url("https://b.s3.x/f.parquet?X-Amz-Signature=abc"),
             "https://b.s3.x/f.parquet"

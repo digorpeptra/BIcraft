@@ -1,29 +1,17 @@
-# Analyze a data point (`visual.analyze`)
+# Explain a figure (`visual.analyze`)
 
-Power BI Desktop can explain why a data point went up or down and show where a point's
-distribution is different. BIcraft has its own analysis for the same two questions. It is BIcraft's
-method, described here in our own words; it does not try to reproduce Desktop's algorithm and its
-ranking can differ from Desktop's. The answer says so in its `estimate` field.
+Code: `crates/engine/src/visual_analyze.rs`; the anomalies are found by `crates/render/src/anomaly.rs`. What it is for, the menus, the settings and the limits a user meets:
+[explain a figure](../analyze-point.md). What this page was before: [the history](../history/analyze-point.md).
 
-## Where it runs
-
-- **App** (desktop and browser): right-click a data point of a visual, then **Analyze this
-  point** (French: *Analyser ce point*). The entry shows only when the right click landed on a data
-  point. The answer window lists the ranked fields as a grid (sortable, copy as TSV) with the
-  point, the change or the value and the skipped fields. From the palette or the visual's More options menu,
-  the command opens its form, where `kind`, `fields`, `measure`, `pairs`, `bins` and `top` can be
-  set. **Add the explanation as a visual** (French: *Ajouter l'explication en visuel*), in the
-  same right-click menu, adds the best explanation to the page (see below).
-- **MCP and CLI**: `run_command {command: "visual.analyze", params: {page, visual, point, kind?,
-  fields?, measure?, pairs?, bins?, top?}}`. `point` is what the renderer's hit map gives a click,
-  as `view.interact` `select` takes it (`[{c, v}]`). The command is read-only, allowed in server
-  mode and to readers.
+The method is BIcraft's own, not Desktop's: every answer says so in `estimate`. `point` is what the renderer's hit map gives a click, as `view.interact` `select` takes it (`[{c, v}]`).
+The commands `visual.analyze` and `visual.explain_anomaly` are read-only, open to readers and to server mode; `visual.add_analysis` edits the report. The window shows their menu entries only where the
+right-click landed on a data point, or on a point the detection flags.
 
 ## What is compared
 
 The measure is `measure` when given (any measure or aggregated column of the model), else the
 visual's first measure or aggregated column outside its tooltips. Every number comes from
-grouped queries through BIcraft's preview evaluator. The report's, the page's and the visual's
+grouped queries through the engine that answers visuals. The report's, the page's and the visual's
 filters apply, as do the reader's slicer selections and the model's relationships, so a column of
 a related table is a candidate like a column of the fact table. The point's other columns (a
 legend value) stay fixed.
@@ -41,8 +29,7 @@ is skipped and listed in `skipped` with the reason. So is a field past the first
 ### Numeric columns in bins (`bins`)
 
 A decimal column, and a whole-number column with more than 100 values under the points, is cut
-into `bins` equal ranges (default 5; 2 to 20; `bins: 0` turns this off and leaves decimal columns
-out, as before). The ranges go from the column's smallest to its largest value under the visual's
+into `bins` equal ranges (2 to 20; `bins: 0` leaves decimal columns out). The ranges go from the column's smallest to its largest value under the visual's
 filters. The measure of each range is evaluated with that range as one more filter on the visual
 (at least the lower edge and below the upper edge; the last range includes its upper edge), so a
 measure that does not add up (an average, a distinct count) is still right. Each range is one
@@ -133,19 +120,8 @@ column (one with `GroupingMetadata`) is never cut into bins again when it is its
 
 ## Explain an anomaly
 
-A line chart with Find anomalies on (`visual.analytics` `anomaly_detection`) marks the points
-outside BIcraft's expected range (`crates/render/src/anomaly.rs`). `visual.explain_anomaly` says
-which fields account for one of them. This is BIcraft's own method too, built on the change score
-above. It does not reproduce Power BI's explanations, and its answer says so in `estimate`.
-
-- **App**: right-click an anomaly's marker, then **Explain the anomaly** (French: *Expliquer
-  l'anomalie*). The entry shows only on a point the detection flags. The answer window lists the
-  ranked fields. From the palette or the visual's More options menu, the form takes `point`,
-  `compare`, `fields` and `top`.
-- **MCP and CLI**: `run_command {command: "visual.explain_anomaly", params: {page, visual, point?,
-  compare?, fields?, top?}}`. Without `point`, the anomaly furthest outside its range (its distance
-  from the expected value over half the range's width) is explained. Read-only, allowed in server
-  mode and to readers.
+`visual.explain_anomaly` says which fields account for a point outside the range that Find anomalies expects (`visual.analytics` `anomaly_detection`), with the change score above.
+Without `point`, it takes the anomaly furthest outside its range (its distance from the expected value over half the range's width).
 
 The line is evaluated by the visual's axis column, in axis order, and run through the same
 detection at the visual's sensitivity, so the anomalies are the ones the chart draws. A point the
@@ -169,12 +145,6 @@ estimate}`. `anomalies` lists the axis values the detection flags, at most 100.
 
 ## Not done
 
-- No comparison with Desktop's own results, for a point or an anomaly (rankings, the charts
-  Desktop adds, whether it bins numbers or pairs fields the same way). An anomaly's
-  explanations are not kept in the report (Desktop's Explain by fields are not modelled), and a
-  left click on its marker selects the point as on any line.
-- A binned explanation's visual takes the bin column's ranges over the whole column, not the
-  analysis's ranges under the visual's filters; `visual.explain_anomaly` takes columns only,
-  without bins, pairs or measures.
-- A date axis's values are passed to the added visual's filter as the analysis gives them; only
-  number and text axes are covered by tests.
+- Nothing was compared with Desktop's own explanations. An anomaly's are not kept in the report (Desktop's Explain by fields are not modelled).
+- `visual.explain_anomaly` takes columns only, without bins, pairs or measures.
+- A date axis's values are passed to the added visual's filter as the analysis gives them; only number and text axes are covered by tests.

@@ -217,6 +217,14 @@ pub fn user_function(name: &str, definition: &str, doc: &str) -> Func {
     Func {
         name: name.to_string(),
         signature,
+        // `c: ColumnRef`
+        takes: texts
+            .iter()
+            .map(|t| match t.to_ascii_lowercase().contains("columnref") {
+                true => crate::Takes::Column,
+                false => crate::Takes::Any,
+            })
+            .collect(),
         params,
         description: (describe("Returns: "), describe("Renvoie : ")),
     }

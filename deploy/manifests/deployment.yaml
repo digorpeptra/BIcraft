@@ -49,7 +49,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: bicraft
-          image: bicraft:0.16.2
+          image: bicraft:0.16.3
           imagePullPolicy: IfNotPresent
           args:
             - --root
@@ -98,7 +98,7 @@ spec:
                   fieldPath: status.podIP
             - name: TMPDIR
               value: /tmp
-            # One JSON line per request (no model data: docs/dev/kubernetes.md, "Observability").
+            # One JSON line per request (no model data: docs/dev/web-deployment.md, "Logs and metrics").
             - name: BICRAFT_LOG_FORMAT
               value: json
             - name: BICRAFT_SPILL_DIR

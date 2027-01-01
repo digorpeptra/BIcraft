@@ -30,7 +30,7 @@ fn later_shell(origins: Rc<RefCell<Vec<Origin>>>, asked: &Asked) -> Shell {
     let a = Rc::clone(asked);
     shell.pick_file = Some(Box::new(move |_, slot| a.borrow_mut().push(slot)));
     let a = Rc::clone(asked);
-    shell.pick_save = Some(Box::new(move |_, _, _, _, slot| a.borrow_mut().push(slot)));
+    shell.pick_save = Some(Box::new(move |_, _, _, _, _, slot| a.borrow_mut().push(slot)));
     shell
 }
 
@@ -138,4 +138,42 @@ fn save_as_completes_when_the_save_dialog_answers_later() {
     *slot.borrow_mut() = Some(Some(PathBuf::from("copy.pbix")));
     steps(&mut h, 3);
     assert_eq!(saves(&h), vec![json!("copy.pbix")]);
+}
+
+/// Where the system has no file dialog, Ctrl+O asks for the path by hand: a path that is not there is said, one that is
+/// opens, and Cancel answers as a dialog cancelled does (G84).
+#[test]
+fn without_a_file_dialog_the_path_is_typed() {
+    let dir = crate::tempdir::TempDir::new("ui-typed-path");
+    let file = dir.join("Shop.pbip");
+    std::fs::write(&file, "{}").unwrap();
+    let origins = Rc::new(RefCell::new(Vec::new()));
+    let asked = Asked::default();
+    let mut shell = later_shell(Rc::clone(&origins), &asked);
+    shell.no_dialogs = Some(Box::new(|| true));
+    let mut h = harness(App::new("en-US", shell), (1000.0, 700.0));
+    steps(&mut h, 3);
+    let key = |h: &mut Harness<'_, App>, k: egui::Key, m: egui::Modifiers| {
+        h.key_press_modifiers(m, k);
+        steps(h, 3);
+    };
+    let typed = |h: &mut Harness<'_, App>, text: &str| {
+        h.event(egui::Event::Text(text.into()));
+        steps(h, 2);
+    };
+    key(&mut h, egui::Key::O, egui::Modifiers::COMMAND);
+    assert!(asked.borrow().is_empty(), "no dialog was started");
+    h.get_by_label("Cancel").click();
+    steps(&mut h, 3);
+    assert!(!h.state().dialog_open() && opened(&origins).is_empty());
+
+    key(&mut h, egui::Key::O, egui::Modifiers::COMMAND);
+    typed(&mut h, &dir.join("Nothing.pbip").display().to_string());
+    key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    h.get_by_label_contains("There is no such file.");
+    key(&mut h, egui::Key::A, egui::Modifiers::COMMAND);
+    typed(&mut h, &file.display().to_string());
+    key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    steps(&mut h, 3);
+    assert_eq!(opened(&origins), [file]);
 }

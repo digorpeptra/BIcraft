@@ -1,5 +1,5 @@
 //! A table's data: its statistics, its row groups, each column's segments and NULL mask, and
-//! the rows deleted since (docs/formats/duckdb.md, *Table data*). Rows come out one row group
+//! the rows deleted since (docs/formats/duckdb.md, *Serialization*). Rows come out one row group
 //! at a time, with the changes a replayed `.wal` made applied.
 //!
 //! Role: parse duckdb table
@@ -13,7 +13,8 @@ use crate::catalog::TableInfo;
 use crate::compress::{self, Entries, Segment};
 use crate::geometry::{self, Layout};
 use crate::serial::{C, De, K, Node};
-use crate::value::{Phys, Ty, Type, Value, string_cell};
+use crate::value::{Phys, Ty, Type, Value, string_cell, ty_of};
+use crate::variant;
 use crate::wal::{Changes, Slot, convert, patched, text_bytes};
 use crate::{MAX_ROW_GROUP_ROWS, Result, corrupt, unsupported};
 
@@ -31,7 +32,7 @@ struct Stats {
 }
 
 /// A segment as a data pointer describes it.
-struct Pointer {
+pub(crate) struct Pointer {
     count: u64,
     block: i64,
     offset: u64,
@@ -107,6 +108,7 @@ fn stats(de: &mut De, ty: Option<&Ty>, depth: u32) -> Result<Stats> {
 
 fn typed_stats(de: &mut De, ty: Option<&Ty>, out: &mut Stats, depth: u32) -> Result<()> {
     let phys = ty.map(|t| t.phys);
+    let mut shredded = None;
     while let Some(id) = de.field_id()? {
         match (phys, id) {
             // numeric: 200 holds the minimum, 201 the maximum, each {100 has_value, 101 value}
@@ -188,6 +190,18 @@ fn typed_stats(de: &mut De, ty: Option<&Ty>, out: &mut Stats, depth: u32) -> Res
             }
             (Some(Phys::Geometry), 302) => {
                 de.varint()?;
+            }
+            // VARIANT (`variant_stats.cpp`): whether parts have columns of their own, the store's, the type of
+            // those parts and theirs
+            (Some(Phys::Variant), 200) => {
+                de.varint()?;
+            }
+            (Some(Phys::Variant), 225) => {
+                stats(de, Some(variant::store_ty()), depth + 1)?;
+            }
+            (Some(Phys::Variant), 230) => shredded = Some(ty_of(&de.object(C::LogicalType)?)),
+            (Some(Phys::Variant), 235) => {
+                stats(de, shredded.as_ref(), depth + 1)?;
             }
             (Some(Phys::Other), _) => return Err(unsupported("statistics of this column's type")),
             _ => return Err(unknown(id, "typed column statistics")),
@@ -287,9 +301,11 @@ fn pointer(de: &mut De, ty: Option<&Ty>) -> Result<Pointer> {
 /// A column's stored parts: its segments, its NULL mask's segments, and its children's (a
 /// LIST's, MAP's or ARRAY's elements, a STRUCT's or UNION's fields).
 pub(crate) struct ColumnData {
-    data: Vec<Pointer>,
-    validity: Vec<Pointer>,
-    children: Vec<ColumnData>,
+    pub(crate) data: Vec<Pointer>,
+    pub(crate) validity: Vec<Pointer>,
+    pub(crate) children: Vec<ColumnData>,
+    /// The type of the parts of a VARIANT that have columns of their own: its second child, after the store.
+    pub(crate) shredded: Option<Ty>,
     /// How a GEOMETRY column's values are stored.
     layout: Option<Layout>,
 }
@@ -309,7 +325,20 @@ fn geometry_layout(de: &mut De, what: &str) -> Result<Layout> {
     Ok(layout)
 }
 
-/// PersistentColumnData: {99 extra data (a GEOMETRY's layout), 100 segments, 101 the NULL mask's column data, 102 a
+/// A VARIANT column's extra data: {100 its kind, 1, 101 the type of the parts in columns of their own}.
+fn shredded_type(de: &mut De, what: &str) -> Result<Ty> {
+    let mut ty = None;
+    while let Some(f) = de.field_id()? {
+        match f {
+            100 if de.varint()? == 1 => {}
+            101 => ty = Some(ty_of(&de.object(C::LogicalType)?)),
+            _ => return Err(unknown(f, &format!("the extra data of {what}"))),
+        }
+    }
+    ty.ok_or_else(|| corrupt(format!("the type of the parts of {what}")))
+}
+
+/// PersistentColumnData: {99 extra data (a GEOMETRY's layout, the type of a VARIANT's parts), 100 segments, 101 the NULL mask's column data, 102 a
 /// LIST's or ARRAY's element column, or a STRUCT's field columns}. `ty` is `None` for a NULL
 /// mask.
 pub(crate) fn column_data(de: &mut De, ty: Option<&Ty>, what: &str, depth: u32) -> Result<ColumnData> {
@@ -320,6 +349,7 @@ pub(crate) fn column_data(de: &mut De, ty: Option<&Ty>, what: &str, depth: u32) 
         data: Vec::new(),
         validity: Vec::new(),
         children: Vec::new(),
+        shredded: None,
         layout: ty.filter(|t| t.phys == Phys::Geometry).map(|_| Layout::Spatial),
     };
     // the coordinates' type, when a GEOMETRY is stored as columns of them
@@ -329,6 +359,10 @@ pub(crate) fn column_data(de: &mut De, ty: Option<&Ty>, what: &str, depth: u32) 
         match id {
             99 => {
                 if de.r.u8()? != 0 {
+                    if ty.is_some_and(|t| t.phys == Phys::Variant) {
+                        out.shredded = Some(shredded_type(de, what)?);
+                        continue;
+                    }
                     if out.layout.is_none() {
                         return Err(unsupported(format!("extra column data in {what}")));
                     }
@@ -375,8 +409,17 @@ pub(crate) fn column_data(de: &mut De, ty: Option<&Ty>, what: &str, depth: u32) 
                         out.children.push(column_data(de, Some(child), what, depth + 1)?);
                     }
                 }
+                Some(Ty {
+                    phys: Phys::Variant, ..
+                }) => out
+                    .children
+                    .push(column_data(de, Some(variant::store_ty()), what, depth + 1)?),
                 _ => return Err(unknown(id, "column data")),
             },
+            103 if out.shredded.is_some() => {
+                let part = column_data(de, out.shredded.as_ref(), what, depth + 1)?;
+                out.children.push(part);
+            }
             _ => return Err(unknown(id, "column data")),
         }
     }
@@ -535,15 +578,16 @@ pub(crate) fn cell(ty: &Ty, raw: u128, what: &str) -> Result<Value> {
         | Type::Struct(_)
         | Type::Map(..)
         | Type::Union(_)
+        | Type::Variant
         | Type::Unsupported(_) => Value::Null,
     })
 }
 
 /// What one column of one row group may still decode to: the values (nested ones included) and
 /// the bytes of text.
-struct Budget {
-    values: usize,
-    text: usize,
+pub(crate) struct Budget {
+    pub(crate) values: usize,
+    pub(crate) text: usize,
 }
 
 /// A MAP entry, stored as STRUCT(key, value).
@@ -637,7 +681,7 @@ const PARALLEL_VALUES: usize = if cfg!(test) { 2 } else { 1 << 16 };
 
 /// The threads that read a row group's columns when its groups are read one after the other.
 fn column_threads() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get().min(32))
+    bicraft_env::threads::processors().min(32)
 }
 
 /// `one(i)` for each `i` in `0..n`, on at most `threads` threads: the results in order, or the error
@@ -934,7 +978,7 @@ pub(crate) struct ColumnSource<'p> {
 }
 
 /// `values`, which must be one per row.
-fn whole<T>(values: Vec<T>, what: &str, rows: usize) -> Result<Vec<T>> {
+pub(crate) fn whole<T>(values: Vec<T>, what: &str, rows: usize) -> Result<Vec<T>> {
     if values.len() != rows {
         return Err(corrupt(format!(
             "{what} holds {} values where {rows} are expected",
@@ -1035,7 +1079,7 @@ impl<'a> Decode<'a> {
 
     /// The `rows` values of a column (or of a nested column's elements or fields), NULL where
     /// its mask says so.
-    fn values(
+    pub(crate) fn values(
         &self,
         data: &ColumnData,
         ty: &Ty,
@@ -1061,6 +1105,7 @@ impl<'a> Decode<'a> {
             Phys::List => self.lists(data, ty, what, &valid, budget, depth)?,
             Phys::Array => self.arrays(data, ty, what, &valid, budget, depth)?,
             Phys::Struct => self.structs(data, ty, what, &valid, budget, depth)?,
+            Phys::Variant => self.variants(data, what, &valid, budget)?,
             _ => self.flat(data, ty, what, &valid, budget)?,
         };
         if let Some(name) = geometry {
@@ -1078,7 +1123,7 @@ impl<'a> Decode<'a> {
     }
 
     /// Which of `rows` rows hold a value; all of them when the column has no NULL mask.
-    fn validity(&self, pointers: &[Pointer], what: &str, rows: usize) -> Result<Vec<bool>> {
+    pub(crate) fn validity(&self, pointers: &[Pointer], what: &str, rows: usize) -> Result<Vec<bool>> {
         if pointers.is_empty() {
             return Ok(vec![true; rows]);
         }
@@ -1097,7 +1142,7 @@ impl<'a> Decode<'a> {
     }
 
     /// Fixed-size values as raw bit patterns, from a column's segments.
-    fn raw(&self, pointers: &[Pointer], phys: Phys, what: &str, rows: usize) -> Result<Vec<u128>> {
+    pub(crate) fn raw(&self, pointers: &[Pointer], phys: Phys, what: &str, rows: usize) -> Result<Vec<u128>> {
         let mut out = Vec::with_capacity(rows);
         for p in pointers {
             let seg = self.segment(p, rows, out.len())?;

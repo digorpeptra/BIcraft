@@ -789,6 +789,5 @@ no-role xtask/src/rcmp/mod.rs
 no-role xtask/src/rcmp/text.rs
 no-role xtask/src/schema_watch.rs
 no-role xtask/src/uilang.rs
-no-role xtask/src/webcheck.rs
 no-role xtask/src/webui.rs
 no-role xtask/src/wsl.rs

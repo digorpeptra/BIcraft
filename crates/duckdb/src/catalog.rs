@@ -1,5 +1,5 @@
 //! The catalog of a DuckDB database: its schemas, its tables with their columns, and its views
-//! (docs/formats/duckdb.md, *Catalog*). A view whose query is `SELECT * FROM` one table is
+//! (docs/formats/duckdb.md, *Serialization*). A view whose query is `SELECT * FROM` one table is
 //! read as that table; other views are listed but BIcraft does not run their SQL.
 //!
 //! Role: parse duckdb table column
@@ -23,6 +23,8 @@ pub struct ColumnInfo {
     pub unsupported: Option<String>,
     /// The collation a VARCHAR column declares (`COLLATE NOCASE`), which DuckDB compares it by.
     pub collation: Option<String>,
+    /// The expression of a generated column as SQL, or what of it is not printed.
+    pub generated: Option<std::result::Result<String, String>>,
     pub(crate) ty_full: Ty,
     /// The column's position among the stored columns (generated columns are not stored).
     pub(crate) stored: Option<usize>,
@@ -97,9 +99,8 @@ pub(crate) fn column(node: &Node, stored: &mut usize) -> ColumnInfo {
         ));
     }
     let position = if generated {
-        unsupported.get_or_insert_with(|| {
-            format!("column {name} is a generated column, which BIcraft does not compute")
-        });
+        unsupported
+            .get_or_insert_with(|| format!("column {name} is a generated column, which is not stored"));
         None
     } else {
         let at = *stored;
@@ -119,6 +120,10 @@ pub(crate) fn column(node: &Node, stored: &mut usize) -> ColumnInfo {
     ColumnInfo {
         name,
         collation,
+        generated: generated.then(|| match node.field(102) {
+            Some(e) => crate::expr::sql(e),
+            None => Err("an expression that is not there".into()),
+        }),
         ty: ty_full.ty.clone(),
         unsupported,
         ty_full,

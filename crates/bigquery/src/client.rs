@@ -30,19 +30,6 @@ fn net(message: impl Into<String>) -> ConnectError {
     ConnectError::new(ConnectErrorKind::Network, message.into())
 }
 
-/// `text` as a URL path segment or query component.
-fn encode(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 /// The limits one statement or listing runs under.
 struct Budget {
     deadline: Instant,
@@ -133,6 +120,13 @@ impl Client {
         };
         *slot = Some((t.clone(), renew_at));
         Ok(t)
+    }
+
+    /// Whose answers these are: the token the provider gives, before any exchange.
+    pub(crate) fn account(&self) -> Result<String, String> {
+        match &self.auth {
+            Auth::Google(p) | Auth::Entra(p, _) => p().map(|t| t.text().to_string()),
+        }
     }
 
     fn budget(&self) -> Budget {
@@ -228,7 +222,7 @@ impl Client {
             let mut p = format!("{path}?maxResults=1000");
             if let Some(t) = &token {
                 p.push_str("&pageToken=");
-                p.push_str(&encode(t));
+                p.push_str(&bicraft_env::encode::url_part(t));
             }
             let v = self.call(Method::Get, &p, &mut budget)?;
             let (items, next) = reply::listing(&v, key)?;
@@ -262,7 +256,11 @@ impl Client {
     /// The datasets of `project`.
     pub(crate) fn datasets(&self, project: &str, max: usize) -> Result<Vec<String>, ConnectError> {
         Ok(self
-            .list(&format!("projects/{}/datasets", encode(project)), "datasets", max)?
+            .list(
+                &format!("projects/{}/datasets", bicraft_env::encode::url_part(project)),
+                "datasets",
+                max,
+            )?
             .iter()
             .filter_map(|i| reply::item_name(i, "/datasetReference/datasetId"))
             .collect())
@@ -278,7 +276,11 @@ impl Client {
     ) -> Result<Vec<(String, bool)>, ConnectError> {
         Ok(self
             .list(
-                &format!("projects/{}/datasets/{}/tables", encode(project), encode(dataset)),
+                &format!(
+                    "projects/{}/datasets/{}/tables",
+                    bicraft_env::encode::url_part(project),
+                    bicraft_env::encode::url_part(dataset)
+                ),
                 "tables",
                 max,
             )?
@@ -306,9 +308,9 @@ impl Client {
             Method::Get,
             &format!(
                 "projects/{}/datasets/{}/tables/{}",
-                encode(project),
-                encode(dataset),
-                encode(table)
+                bicraft_env::encode::url_part(project),
+                bicraft_env::encode::url_part(dataset),
+                bicraft_env::encode::url_part(table)
             ),
             &mut budget,
         )?;
@@ -340,10 +342,12 @@ impl Client {
             "useLegacySql": false,
             "maxResults": page_rows,
             "timeoutMs": wait(&budget)?,
+            // (else a TIMESTAMP comes as a double of seconds, which loses digits in far years)
+            "formatOptions": {"useInt64Timestamp": true},
         });
         let first = self.call(
             Method::Post(&body),
-            &format!("projects/{}/queries", encode(project)),
+            &format!("projects/{}/queries", bicraft_env::encode::url_part(project)),
             &mut budget,
         )?;
         let mut page = reply::page(first)?;
@@ -355,16 +359,16 @@ impl Client {
             let Some(job) = &job else { return };
             let mut p = format!(
                 "projects/{}/jobs/{}/cancel",
-                encode(if job.project.is_empty() {
+                bicraft_env::encode::url_part(if job.project.is_empty() {
                     project
                 } else {
                     &job.project
                 }),
-                encode(&job.id)
+                bicraft_env::encode::url_part(&job.id)
             );
             if let Some(l) = &job.location {
                 p.push_str("?location=");
-                p.push_str(&encode(l));
+                p.push_str(&bicraft_env::encode::url_part(l));
             }
             let mut budget = Budget {
                 deadline: Instant::now() + TELL_FOR,
@@ -391,22 +395,22 @@ impl Client {
                 .as_ref()
                 .ok_or_else(|| reply::protocol("an incomplete or paged query names no job"))?;
             let mut p = format!(
-                "projects/{}/queries/{}?maxResults={page_rows}&timeoutMs={}",
-                encode(if job.project.is_empty() {
+                "projects/{}/queries/{}?maxResults={page_rows}&formatOptions.useInt64Timestamp=true&timeoutMs={}",
+                bicraft_env::encode::url_part(if job.project.is_empty() {
                     project
                 } else {
                     &job.project
                 }),
-                encode(&job.id),
+                bicraft_env::encode::url_part(&job.id),
                 wait(&budget)?
             );
             if let Some(l) = &job.location {
                 p.push_str("&location=");
-                p.push_str(&encode(l));
+                p.push_str(&bicraft_env::encode::url_part(l));
             }
             if let Some(t) = token {
                 p.push_str("&pageToken=");
-                p.push_str(&encode(&t));
+                p.push_str(&bicraft_env::encode::url_part(&t));
             }
             page = reply::page(self.call(Method::Get, &p, &mut budget)?)?;
         }

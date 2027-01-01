@@ -246,19 +246,6 @@ pub fn key(text: &str) -> String {
     bicraft_data::privacy::normalize("cosmosdb", text)
 }
 
-/// `text` percent-encoded as one URL path segment (RFC 3986 unreserved characters kept).
-pub fn encode_segment(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 fn unsupported(message: impl Into<String>) -> ConnectError {
     ConnectError::new(ConnectErrorKind::Unsupported, message)
 }

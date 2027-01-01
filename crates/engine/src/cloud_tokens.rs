@@ -1,5 +1,6 @@
 //! The tokens of the Snowflake and Databricks connectors for this session (G58): kept by
-//! `source.credentials {kind: snowflake | databricks, server, token}` in memory only (never
+//! `source.credentials {kind: snowflake | databricks, server, token}` (or a user and their private key, for
+//! Snowflake) in memory only (never
 //! written to a file, a journal, a log or an answer), keyed by the account or workspace host, and
 //! asked by the connectors at each request before the environment's token (`refresh::connectors`,
 //! `BICRAFT_SNOWFLAKE_TOKEN`, `BICRAFT_DATABRICKS_TOKEN`). See docs/formats/data-sources.md,
@@ -121,8 +122,9 @@ impl CloudTokens {
 /// Databricks `external_links?`, alone or with a token.
 pub(crate) fn source_credentials(s: &mut Session, p: &Value, kind: &'static str) -> Result<Value, String> {
     let mut known = vec!["kind", "server", "authentication", "token", "clear"];
-    if kind == "databricks" {
-        known.push("external_links");
+    match kind {
+        "databricks" => known.push("external_links"),
+        _ => known.extend(["user", "private_key_file"]),
     }
     allow(p, &known)?;
     let server = str_param(p, "server")?;
@@ -138,16 +140,16 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value, kind: &'static str)
         };
         return Ok(json!({"kind": kind, "server": h, "stored": false, "cleared": cleared}));
     }
-    match opt_str(p, "authentication")?
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
+    let method = opt_str(p, "authentication")?.map(str::to_ascii_lowercase);
+    let by_key = kind == "snowflake" && method.as_deref() == Some("key_pair");
+    match method.as_deref() {
         None | Some("token") => {}
+        Some("key_pair") if by_key => {}
         Some(other) => {
             return Err(format!(
                 "unknown `authentication` `{other}` for {kind} (expected token: a {})",
                 if kind == "snowflake" {
-                    "programmatic access token"
+                    "programmatic access token, or key_pair: a user and their private key"
                 } else {
                     "personal access token"
                 }
@@ -169,6 +171,21 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value, kind: &'static str)
             return Ok(json!({"kind": kind, "server": h, "external_links": on, "stored": stored}));
         }
     }
+    if by_key {
+        if p.get("token").is_some_and(|t| !t.is_null()) {
+            return Err("a key pair takes no `token`: give `user` and `private_key_file`".into());
+        }
+        let file = str_param(p, "private_key_file")?;
+        let pair =
+            bicraft_snowflake::Token::from_key_file(str_param(p, "user")?, std::path::Path::new(file))?;
+        keep(&tokens.snowflake, &h, pair, kind)?;
+        return Ok(json!({"kind": kind, "server": h, "authentication": "key_pair", "stored": true}));
+    }
+    for name in ["user", "private_key_file"] {
+        if p.get(name).is_some_and(|v| !v.is_null()) {
+            return Err(format!("`{name}` goes with `authentication`: \"key_pair\""));
+        }
+    }
     let text = match p.get("token") {
         Some(Value::String(t)) => t.as_str(),
         None | Some(Value::Null) => return Err("`token` must hold the access token".into()),
@@ -179,29 +196,14 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value, kind: &'static str)
             "`token` is longer than {MAX_TOKEN} bytes or holds a control character"
         ));
     }
-    let full = |n: usize| {
-        if n >= MAX_HOSTS {
-            Err(format!("this session already keeps {MAX_HOSTS} {kind} tokens"))
-        } else {
-            Ok(())
-        }
-    };
     match kind {
         "snowflake" => {
             let t = bicraft_snowflake::Token::new(text).ok_or("`token` is empty")?;
-            let mut m = lock(&tokens.snowflake);
-            if !m.contains_key(&h) {
-                full(m.len())?;
-            }
-            m.insert(h.clone(), t);
+            keep(&tokens.snowflake, &h, t, kind)?;
         }
         _ => {
             let t = bicraft_databricks::Token::new(text).ok_or("`token` is empty")?;
-            let mut m = lock(&tokens.databricks);
-            if !m.contains_key(&h) {
-                full(m.len())?;
-            }
-            m.insert(h.clone(), t);
+            keep(&tokens.databricks, &h, t, kind)?;
         }
     }
     let mut out = json!({"kind": kind, "server": h, "authentication": "token", "stored": true});
@@ -209,6 +211,16 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value, kind: &'static str)
         out["external_links"] = json!(on);
     }
     Ok(out)
+}
+
+/// Keeps `token` for `host`, in place of the one it had.
+fn keep<T>(all: &Mutex<HashMap<String, T>>, host: &str, token: T, kind: &str) -> Result<(), String> {
+    let mut all = lock(all);
+    if all.len() >= MAX_HOSTS && !all.contains_key(host) {
+        return Err(format!("this session already keeps {MAX_HOSTS} {kind} tokens"));
+    }
+    all.insert(host.to_string(), token);
+    Ok(())
 }
 
 /// Tests of other crates (the UI's kittests): a connector's requests for `host` go to a fake on
@@ -267,6 +279,20 @@ mod tests {
                 json!({"server": "a.snowflakecomputing.com", "token": " "}),
             ),
             ("snowflake", json!({"server": "a.snowflakecomputing.com"})),
+            (
+                "snowflake",
+                json!({"server": "a.snowflakecomputing.com", "token": "t", "user": "u"}),
+            ),
+            (
+                "snowflake",
+                json!({"server": "a.snowflakecomputing.com", "authentication": "key_pair", "user": "u",
+                       "private_key_file": "/no/such/file"}),
+            ),
+            (
+                "databricks",
+                json!({"server": "h.example.com", "authentication": "key_pair", "user": "u",
+                       "private_key_file": "/no/such/file"}),
+            ),
             ("databricks", json!({"server": "h.example.com/x", "token": "t"})),
             ("databricks", json!({"server": "h.example.com", "token": "a\nb"})),
             (

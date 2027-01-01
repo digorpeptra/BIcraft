@@ -24,9 +24,11 @@ be put together by the user, `Table.FillDown` or `Table.Group`). The codes of th
 `ZapfDingbats` fonts (Annex D.5, D.6) were taken from ReportLab 5.2.0's tables (BSD-3-Clause) and their
 characters from the Adobe Glyph List as fontTools 4.69.1 carries it (BSD-3-Clause); the widths of the
 standard fonts were measured on Liberation Sans and Serif 2.1.5 (SIL OFL 1.1), drawn to the same
-metrics: of 224 codes they agree with ReportLab's but for five signs (`¯`, `±`, `µ`, `·`, `÷`). No PDF
+metrics: of 224 codes they agree with ReportLab's but for five signs (`¯`, `±`, `µ`, `·`, `÷`). The numbers
+of the one-byte codes of the predefined CMaps are those of Adobe's open CMap resources (BSD-3-Clause), as
+pdfminer.six 20221105 carries them. No PDF
 library's code was read; no crate is used beyond `miniz_oxide` (already a dependency) for
-`FlateDecode`.
+`FlateDecode`. The plain letters of joined forms are the compatibility mappings of the Unicode Character Database.
 
 ## What is read
 
@@ -50,8 +52,9 @@ library's code was read; no crate is used beyond `miniz_oxide` (already a depend
   `StandardEncoding`, `WinAnsiEncoding`, `MacRomanEncoding`, `Differences` by glyph name (the Latin
   set, the `Symbol` font's names, the `ff` ligatures); the standard fonts `Symbol` and `ZapfDingbats`
   by their own encodings; a non-symbolic font without an encoding uses `StandardEncoding`.
-  Composite fonts (`Type0`) with `Identity-H` or an embedded CMap (`cidrange`, `cidchar`) split codes
-  by their code space and take widths from `W` and `DW`. A simple font without `Widths` nor
+  Composite fonts (`Type0`) with `Identity-H`, an embedded CMap (`cidrange`, `cidchar`, over the one that
+  `usecmap` or `UseCMap` names) or a predefined one split codes by their code space and take widths from
+  `W` and `DW`. A simple font without `Widths` nor
   `MissingWidth` (the 14 standard fonts may leave them out, and common libraries do) is given its own
   widths: Courier's 600, Helvetica's and Times' by character, 500 for what these do not have.
 - **Ruled lines.** Paths built with `m`, `l`, `h` and `re` (curves `c`, `v`, `y` only move the
@@ -69,6 +72,18 @@ library's code was read; no crate is used beyond `miniz_oxide` (already a depend
 **The encoding a font program carries** (2026-12-31, `builtin.rs`): when the file names no base encoding, that of the embedded
 program, as TeX's fonts need: the `Encoding` array of a Type 1 program (Adobe Type 1 Font Format, 2.2), or the encoding and
 charset of a Compact Font Format one (Adobe Technical Note 5176, sections 12 and 13). `Differences` go over it.
+A symbolic TrueType font (`truetype.rs`) is read as §9.6.6.4 says: a code's glyph by the (3, 0) subtable of `cmap`, at the code
+or at `0xF000`, `0xF100`, `0xF200` more, else by the (1, 0) one; and the glyph's character, which that section does not give, by a
+Unicode subtable, else by the glyph's name in `post` (OpenType specification, `cmap` and `post`). A composite font without
+`ToUnicode` has its glyphs named the same way, or by the charset of a Compact Font Format program whose glyphs have names;
+`CIDToGIDMap` tells which glyph a CID is. A program that names nothing leaves the page refused.
+
+**The predefined CMaps of Chinese, Japanese and Korean** (`cjk.rs`; ISO 32000-1, table 118) are read by the character set their names say:
+UTF-16 for `Uni…`, else the code page (`codepage.rs`). None of Adobe's tables is in BIcraft. Each code was compared once with those of its
+open CMap resources (BSD-3-Clause): the other characters are forms of the same one (`‖` and `∥`, an older and a newer form of a
+character), and none of the widths of one-byte codes is another's. A code of two bytes has the width of a full character, `DW`, its CID not being
+known. In `83pv-RKSJ`, `90pv-RKSJ`, `Add-RKSJ`, `Ext-RKSJ`, `RKSJ` and `KSCpc-EUC` only the rows of the national standard are read, as makers put
+characters of their own in the others; `CNS-EUC` and `KSC-Johab` are not read.
 
 **Text nobody sees is left out** (2026-12-31): outside the crop and media boxes, outside the clipping path (the rectangle around it), in a layer that
 is off when the file opens (§8.11), or white with nothing painted under it. A page whose text is all white keeps it: its ground was not seen. Text
@@ -86,8 +101,26 @@ The Learn page does not say how a page's text becomes its table; these rules are
   (overlapping cells merge bands); a cell goes to the first band it overlaps, else the last band
   that starts before it; two cells in one band are joined by a space. A page without such rows
   is one column. A title or a paragraph line therefore lands in the band where it starts.
+- Text of Arabic, Hebrew and the other scripts written from right to left is put in the order it is read in, as below.
 - Every cell is text, an empty one null; columns are `Column1`, `Column2`, …; a page without text
   (and without images) is an empty table.
+
+### Text from right to left
+
+A page draws such letters by their place on the paper, so a line taken from the left has its words reversed. `reading.rs`
+undoes the order in which the Unicode Bidirectional Algorithm (UAX #9) shows a line:
+
+- a page most of whose letters run from right to left is read from the right: its words, the cells of one line joined in
+  a band or a ruled cell, and the numbers of a cell without letters, whose sign is at the left end on paper (`15.2-` is `-15.2`);
+- a Latin name and a number keep their order inside (`12/05/2026`, `1,234.50`, `Excel 2016`), a per cent or currency sign
+  its number; after an Arabic letter these signs are on the other side of the number, as the algorithm has it;
+- elsewhere each stretch of right-to-left letters is turned where it stands;
+- a bracket drawn for its opposite is the one written, whichever of the two the file names;
+- joined forms (U+FB1D to U+FBFF, U+FE70 to U+FEFC) are plain letters, and a mark follows its letter.
+
+The columns stay those of the paper, from left to right. A name and a number side by side on a line may have been written in
+either order: both draw the same. Tried on 2027-01-01 on tables in Hebrew and Arabic printed by LibreOffice and by
+Chromium 159: every cell is the text that was written, but for an Arabic per cent sign typed before its number.
 
 ## Tables in pages (BIcraft's rules)
 
@@ -216,9 +249,9 @@ BIcraft's choice: **not compared with Desktop's PDF Navigator**.
   `Implementation` is an error, and any other option refused by name. `EndPage` before `StartPage`,
   and a `MultiPageTables` or `EnforceBorderLines` that is not a logical, are errors.
 - **A page whose text cannot be known** gives an error in its `Data` (the other pages still read),
-  never text that may be wrong: a composite font without `ToUnicode`, the built-in
-  encoding of a symbolic TrueType font, `MacExpertEncoding`, a glyph name
-  with no known character, an encoding CMap built on another (`usecmap`), vertical writing
+  never text that may be wrong: a composite font without `ToUnicode` or a symbolic TrueType font whose
+  program does not name its glyphs, `MacExpertEncoding`, a glyph name with no known character, an
+  encoding CMap built on one that is not read, a character a file adds to a predefined CMap, vertical writing
   (`Identity-V`, `WMode 1`), a damaged content stream (the text after the damage would be
   lost), a font the page does not define.
 - **A page with images and no text** (a scanned page) gives an error in its `Data`: BIcraft does not

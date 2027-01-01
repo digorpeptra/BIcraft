@@ -172,7 +172,7 @@ fn a_day_of_two_editors_and_five_readers() {
     };
     let mut hands = [editor(&t.editor, "Ada", 77), editor(&second, "Bob", 4_242)];
     let (refused, looks) = (AtomicUsize::new(0), AtomicUsize::new(0));
-    for morning in [true, false] {
+    for (morning, before) in [(true, 0), (false, 14)] {
         let a = server.addr();
         let over = AtomicBool::new(false);
         std::thread::scope(|sc| {
@@ -193,9 +193,16 @@ fn a_day_of_two_editors_and_five_readers() {
             let work: Vec<_> = hands
                 .iter_mut()
                 .map(|h| {
-                    let (refused, page_name) = (&refused, &page_name);
+                    let (refused, looks, page_name) = (&refused, &looks, &page_name);
                     sc.spawn(move || {
-                        for _ in 0..ACTS {
+                        for n in 0..ACTS {
+                            // (on a machine with few cores, the readers have their turn all along the day)
+                            let begun = std::time::Instant::now();
+                            while looks.load(Ordering::SeqCst) < before + n * 14 / ACTS
+                                && begun.elapsed() < Duration::from_secs(2)
+                            {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
                             if !h.act(a, page_name) {
                                 refused.fetch_add(1, Ordering::SeqCst);
                             }

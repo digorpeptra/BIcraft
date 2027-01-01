@@ -35,6 +35,8 @@ pub enum Ink {
     Empty,
     /// A line by series.
     Dash(usize),
+    /// A stretch of line `0` that a colour rule (`1`) paints: as the line, and thicker by the rule.
+    Ruled(usize, usize),
     /// A point by series.
     Shape(usize),
     /// A value from 0 to 1 as the size of its mark in its cell.
@@ -54,6 +56,7 @@ impl Ink {
             Ink::Hollow => json!({"kind": "hollow", "n": 0}),
             Ink::Empty => json!({"kind": "empty", "n": 0}),
             Ink::Dash(n) => json!({"kind": "dash", "n": n}),
+            Ink::Ruled(n, r) => json!({"kind": "ruled", "n": n, "rule": r}),
             Ink::Shape(n) => json!({"kind": "shape", "n": n}),
             Ink::Size(t) => json!({"kind": "size", "n": t}),
             Ink::Rise(t) => json!({"kind": "rise", "n": t}),
@@ -298,9 +301,12 @@ fn closed(ring: &[Pt]) -> Option<Path> {
     b.finish()
 }
 
-/// A shape's fill (`None`: see-through) and edge.
-fn area(cv: &mut Canvas, ring: &[Pt], fill: Option<Rgb>, edge: Rgb, width: f32, alpha: f32) {
-    let Some(p) = closed(ring) else { return };
+/// A shape's fill (`None`: see-through) and edge; `rings` its outline, and its hole's if it has one.
+fn area(cv: &mut Canvas, rings: &[Vec<Pt>], fill: Option<Rgb>, edge: Rgb, width: f32, alpha: f32) {
+    let all = rings.iter().map(|r| r.iter().map(|p| at(*p)).collect());
+    let Some(p) = crate::canvas::rings_path(all) else {
+        return;
+    };
     if let Some(c) = fill {
         cv.fill_plain(&p, c, alpha);
     }
@@ -355,6 +361,11 @@ fn dashed(points: &[Pt], pattern: &[f32]) -> Vec<(Pt, Pt)> {
     out
 }
 
+/// How much thicker the stretches of a line under its colour rule `rule` are (0: the first).
+fn thicker(rule: usize) -> f64 {
+    2.0 + 0.8 * rule.min(2) as f64
+}
+
 /// Draws series `n`'s line through `points`.
 fn stroke_line(cv: &mut Canvas, points: &[Pt], n: usize, c: Rgb, width: f64, alpha: f32) {
     let wider = if (n / DASHES.len()) % 2 == 1 { 1.6 } else { 1.0 };
@@ -393,7 +404,7 @@ fn point(cv: &mut Canvas, (cx, cy): Pt, r: f64, n: usize, c: Rgb, alpha: f32) {
     } else {
         (PAGE, c, 1.5)
     };
-    area(cv, &ring, Some(fill), edge, width, alpha);
+    area(cv, &[ring], Some(fill), edge, width, alpha);
 }
 
 /// Draws `p` with its ink at opacity `alpha` (its selection's); `false` when it has none or high
@@ -474,6 +485,16 @@ pub(crate) fn draw(cv: &mut Canvas, p: &Prim, alpha: f32) -> bool {
             stroke_line(cv, &[(*x1, *y1), (*x2, *y2)], *n, c, *width, alpha);
             return true;
         }
+        Prim::Path {
+            points,
+            stroke,
+            width,
+            ink: Ink::Ruled(n, rule),
+        } => {
+            let c = bright(Rgb::parse(stroke).unwrap_or(Rgb(0, 0, 0)));
+            stroke_line(cv, points, *n, c, width * thicker(*rule), alpha);
+            return true;
+        }
         // the edge under a line, in the page's colour
         Prim::Path {
             points,
@@ -487,19 +508,28 @@ pub(crate) fn draw(cv: &mut Canvas, p: &Prim, alpha: f32) -> bool {
         _ => return false,
     };
     let c = bright(Rgb::parse(color).unwrap_or(Rgb(0, 0, 0)));
+    // (a ring that is one part: its outline, then its hole's)
+    let hole = match p {
+        Prim::Poly { deco, .. } => deco.hole,
+        _ => 0,
+    };
+    let rings = match ring.split_at_checked(hole) {
+        Some((outer, inner)) if hole > 0 => vec![outer.to_vec(), inner.to_vec()],
+        _ => vec![ring.clone()],
+    };
     match ink {
         Ink::Plain => return false,
-        Ink::Hatch(0) => area(cv, &ring, Some(c), PAGE, 1.0, alpha),
+        Ink::Hatch(0) => area(cv, &rings, Some(c), PAGE, 1.0, alpha),
         Ink::Hatch(n) => {
-            area(cv, &ring, Some(PAGE), c, 1.0, alpha);
-            hatch(cv, &[ring], n, c, alpha, 1.0);
+            area(cv, &rings, Some(PAGE), c, 1.0, alpha);
+            hatch(cv, &rings, n, c, alpha, 1.0);
         }
         Ink::Veil(n) => {
-            area(cv, &ring, None, c, 1.0, alpha);
-            hatch(cv, &[ring], n, c, alpha, 1.0);
+            area(cv, &rings, None, c, 1.0, alpha);
+            hatch(cv, &rings, n, c, alpha, 1.0);
         }
-        Ink::Hollow => area(cv, &ring, Some(PAGE), c, 2.0, alpha),
-        Ink::Empty => area(cv, &ring, Some(PAGE), c, 1.0, alpha),
+        Ink::Hollow => area(cv, &rings, Some(PAGE), c, 2.0, alpha),
+        Ink::Empty => area(cv, &rings, Some(PAGE), c, 1.0, alpha),
         // a legend's swatch is a sample of the line
         Ink::Dash(n) => stroke_line(
             cv,
@@ -509,6 +539,8 @@ pub(crate) fn draw(cv: &mut Canvas, p: &Prim, alpha: f32) -> bool {
             2.5,
             alpha,
         ),
+        // (only a path is ruled)
+        Ink::Ruled(..) => return false,
         Ink::Shape(n) => point(cv, (cx, cy), half, n, c, alpha),
         Ink::Size(v) => {
             let t = LEAST + (1.0 - LEAST) * v.clamp(0.0, 1.0);

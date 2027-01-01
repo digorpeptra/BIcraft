@@ -51,6 +51,8 @@ struct Event {
     kind: String,
     detail: String,
     link: String,
+    /// Its parts as its table gives them, for who corrects it there.
+    told: Value,
 }
 
 /// The events of a drawing, in the order of the axis.
@@ -66,6 +68,16 @@ pub(crate) struct Events {
 fn field(record: &str, i: usize, most: usize) -> String {
     let t = record.split('\t').nth(i).unwrap_or("").trim();
     t.chars().take(most).collect()
+}
+
+/// The parts of an event as its table gives them, by the names `visual.edit_event` takes.
+fn told(record: &str) -> Value {
+    let keys = ["title", "date", "end", "kind", "detail", "link"];
+    let parts = keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| ((*k).to_string(), json!(field(record, i, 2000))));
+    Value::Object(parts.collect())
 }
 
 /// A day, or a moment, as a tooltip writes it: in the axis's format when it has the day, else ISO.
@@ -176,6 +188,7 @@ impl Events {
                 kind,
                 detail: field(&r.record, 4, 500),
                 link: field(&r.record, 5, 1000),
+                told: told(&r.record),
             };
             if time {
                 let from = start.or(key).unwrap_or(lo);
@@ -246,6 +259,7 @@ impl Events {
         &self,
         p: &mut Vec<Prim>,
         hits: &mut Vec<(i64, usize, Value)>,
+        marked: &mut HashMap<usize, Value>,
         clear: &mut Clear,
         of: usize,
         (k, input, lang): (&Look, &Value, &str),
@@ -302,6 +316,10 @@ impl Events {
                 said["link"] = json!(e.link);
             }
             hits.push((-1, p.len(), said));
+            marked.insert(
+                p.len(),
+                l.iter().take(MAX_NAMED).map(|e| e.told.clone()).collect(),
+            );
             if l.len() > 1 {
                 let mut m = rect(x - half, mid - 7.0, 2.0 * half, 14.0, &k.text, 1.0);
                 if let Prim::Rect { deco, .. } = &mut m {

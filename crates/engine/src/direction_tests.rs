@@ -267,6 +267,42 @@ fn a_spec_carries_the_directions() {
     assert!(e.contains("unknown direction"), "{e}");
 }
 
+/// A spec of the whole report says that it is turned for Power BI Desktop, when it is, and gives that to
+/// another report; one that says nothing of it changes nothing.
+#[test]
+fn a_spec_carries_the_turn_for_desktop() {
+    let (mut s, _) = report("ar-SA");
+    let plain = run(&mut s, "report.extract", json!({}));
+    run(&mut s, "report.turn_for_desktop", json!({"on": true}));
+    let spec = run(&mut s, "report.extract", json!({}));
+    assert_eq!(
+        (&plain["turn_for_desktop"], &spec["turn_for_desktop"]),
+        (&Value::Null, &json!(true))
+    );
+    for (given, changes) in [(&plain, 0), (&spec, 0)] {
+        let out = run(&mut s, "report.apply", json!({"spec": given}));
+        assert_eq!(out["change_count"], json!(changes), "{out}");
+    }
+    let (mut other, _) = report("ar-SA");
+    let on = |s: &mut Session| run(s, "report.turn_for_desktop", json!({}))["on"].clone();
+    let out = run(
+        &mut other,
+        "report.apply",
+        json!({"spec": {"turn_for_desktop": true}}),
+    );
+    assert_eq!(
+        (&out["change_count"], on(&mut other)),
+        (&json!(1), json!(true)),
+        "{out}"
+    );
+    run(
+        &mut other,
+        "report.apply",
+        json!({"spec": {"turn_for_desktop": false}}),
+    );
+    assert_eq!(on(&mut other), json!(false));
+}
+
 /// Another tool's annotations stay, in their order, and a value BIcraft does not know
 /// sets nothing.
 #[test]

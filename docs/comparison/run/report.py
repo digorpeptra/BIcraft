@@ -30,18 +30,18 @@ FAMILIES = {
     "charts and tables by one to four columns": "by one column|by two columns|by three columns|by four columns|two facts|every table joined, most of them filtered|"
         "inactive relationship|members through both directions|many to many|a dimension reached by two ways|under a parent|blanks counted|"
         "least, largest, average|standard deviation|ratio of two sums|measures three deep|members without a row|"
-        "SUMX of a product|SUMX with RELATED|SUMX of an IF|SUMX of a FILTER",
+        "the least text and the average length|SUMX of a product|SUMX with RELATED|SUMX of an IF|SUMX of a FILTER",
     "the same under slicers": "list slicer|range slicer|two slicers|all but some values|not blank|a condition on one table or another|two ranges, a box on a map",
     "matrices with totals": "matrix with its totals",
     "last year, year to date, running totals": "last year|year to date|running total|running total by month and its share|rolling 28 days|last value of the month",
-    "how many different customers, products…, in a chart": "distinct count by a column|distinct count by month",
+    "how many different customers, products…, in a chart": "distinct count by a column|distinct count by month|members of one fact that another has, or lacks",
     "rankings and top 10": "rank|rank among some members|top 10 filter|table by many values, largest first|a page deep in a ranking|the three best of each group|"
         "filter on a measure|groups kept by their count, the largest",
     "shares, medians, averages of averages": "share of the total|average per member|median, percentile|rows above the average of their group|how many members have n rows",
     "search box": "text that contains|text that does not contain|text looked for in an identifier",
     "long tables, the first 500 rows": "table of columns of many values",
     "30 to 90 measures in one table": "30 to 90 measures at once",
-    "one order or customer looked up by its number": "one identifier, added up|one identifier, its rows",
+    "one order or customer looked up by its number": "one identifier, added up|one identifier, its rows|one identifier, every column of its rows",
     "lists of rows": "detail rows|rows past a number|largest rows|largest rows under a slicer|a page deep in a list of rows",
     GROUP: "by the first letters of a text|by a text in upper case|by a piece between two marks|by the hour of a moment|by the domain of an address",
 }

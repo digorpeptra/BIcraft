@@ -1,5 +1,5 @@
 //! Operations of `bicraft-cli serve`: the probes, the graceful drain, the idle close of workspaces
-//! and the lazy reopen of their file (`docs/dev/web-deployment.md`, "Operating `bicraft-cli serve`").
+//! and the lazy reopen of their file (`docs/dev/web-deployment.md`, "Probes, stop and idle close").
 //!
 //! - `GET /healthz` (liveness) answers 200 while the accept loop dispatches connections, and
 //!   `GET /readyz` (readiness) 200 unless the server drains (or, with
@@ -97,6 +97,14 @@ impl<'a> Running<'a> {
             .unwrap_or_else(|e| e.into_inner())
             .insert(key, call);
         Self { state, key, stopped }
+    }
+
+    /// The call is a query of `who` on workspace `id` from now on, which [`stop_queries`] finds.
+    pub(super) fn asks(&self, id: &str, who: &str) {
+        let mut running = self.state.running.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(call) = running.get_mut(&self.key) {
+            call.query = Some((id.to_string(), who.to_string()));
+        }
     }
 
     /// Its caller stopped it ([`stop_queries`]): it is still told so.
@@ -279,7 +287,7 @@ impl Reopen {
         &self.path
     }
 
-    /// The file a reader's `file.open` names (`docs/dev/auth.md`, "Roles": a reader's open is
+    /// The file a reader's `file.open` names (`docs/dev/auth.md`, "What readers read": its open is
     /// private), each path resolved by the workspace sandbox exactly as `file.open` would, so the
     /// key matches [`Reopen::of`] of a session that opened it. Unknown parameters and paths the
     /// sandbox refuses are errors (nothing is read yet).
@@ -317,8 +325,8 @@ impl Reopen {
         })
     }
 
-    /// [`Reopen::apply`] with `file.open`'s answer or error.
-    pub(super) fn apply_result(self, session: &mut Session) -> Result<Value, String> {
+    /// The parameters of the `file.open` that opens it.
+    pub(super) fn params(&self) -> Value {
         let mut params = json!({"path": self.path});
         if let Some(d) = &self.data_root {
             params["data_root"] = Value::String(d.clone());
@@ -326,7 +334,12 @@ impl Reopen {
         if let Some(c) = &self.cache_abf {
             params["cache_abf"] = Value::String(c.clone());
         }
-        let v = session.execute("file.open", &params)?;
+        params
+    }
+
+    /// [`Reopen::apply`] with `file.open`'s answer or error.
+    pub(super) fn apply_result(self, session: &mut Session) -> Result<Value, String> {
+        let v = session.execute("file.open", &self.params())?;
         if let Some(language) = self.ui_language {
             session.ui_language = language;
         }
@@ -373,15 +386,25 @@ pub(super) fn touches_open(open: &[(PathBuf, bool)], target: &Path) -> bool {
 // ---------------------------------------------------------------------------------------------
 // Idle close
 
-/// The idle reaper's loop: checks every quarter of `timeout` (between 10 ms and 30 s) until the
-/// server stops.
-pub(super) fn idle_loop(state: &State, timeout: Duration) {
-    let period = (timeout / 4).clamp(Duration::from_millis(10), Duration::from_secs(30));
+/// The idle reaper's loop, until the server stops: every quarter of `timeout` (between 10 ms and 30 s) the
+/// sessions nobody uses are closed, and with or without one what was kept for the readers of a quiet
+/// workspace goes, its copies and its document views, which otherwise leave at the next request only.
+pub(super) fn idle_loop(state: &State, timeout: Option<Duration>) {
+    const MOST: Duration = Duration::from_secs(30);
+    let period = timeout.map_or(MOST, |t| (t / 4).clamp(Duration::from_millis(10), MOST));
+    // (how soon it sees that the server stops: without a timeout, a quiet server is woken less)
+    let look = Duration::from_millis(if timeout.is_some() { 10 } else { 100 });
     let mut last = Instant::now();
+    let mut last_ms = state.now_ms();
     while !state.stop.load(Ordering::SeqCst) {
-        thread::sleep(Duration::from_millis(10).min(period));
-        if last.elapsed() >= period {
-            reap_idle(state, timeout);
+        thread::sleep(look);
+        // (a test moves the server's clock itself)
+        let moved = Duration::from_millis(state.now_ms().saturating_sub(last_ms));
+        if last.elapsed() >= period || moved >= period {
+            last_ms = state.now_ms();
+            if let Some(timeout) = timeout {
+                reap_idle(state, timeout);
+            }
             let now = state.now_ms();
             let views: Vec<_> = state
                 .views
@@ -419,7 +442,7 @@ pub(super) fn reap_idle(state: &State, timeout: Duration) {
             let Some(session) = w.session.try_write() else {
                 continue;
             };
-            if session.dirty || session.report_dirty {
+            if session.holds_unsaved() {
                 if !w.warned.swap(true, Ordering::SeqCst) {
                     state.log(
                         "warn",
@@ -437,6 +460,10 @@ pub(super) fn reap_idle(state: &State, timeout: Duration) {
             state.note_revision(&id, session.revision);
             drop(session);
             if let Some(w) = map.remove(&id) {
+                // (its credentials go with it: a copy shares them)
+                if let Some(views) = state.views_if_any(&id) {
+                    views.drop_live_copies();
+                }
                 state.metrics.idle_closes.fetch_add(1, Ordering::Relaxed);
                 if let Some(r) = reopen {
                     state
@@ -603,7 +630,7 @@ impl HttpServer {
         for (id, w) in workspaces {
             match w.session.write_within(Some(CLOSE_WAIT)) {
                 Some(session) => {
-                    if session.dirty || session.report_dirty {
+                    if session.holds_unsaved() {
                         report.unsaved.push(id);
                     }
                 }
@@ -629,7 +656,7 @@ impl HttpServer {
                 .doc_sessions()
                 .iter()
                 .any(|w| match w.session.write_within(Some(CLOSE_WAIT)) {
-                    Some(s) => s.dirty || s.report_dirty,
+                    Some(s) => s.holds_unsaved(),
                     None => true,
                 });
             if unsaved && !report.unsaved.contains(id) {

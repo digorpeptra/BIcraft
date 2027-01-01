@@ -1,4 +1,5 @@
-//! A total that could not be computed is not the sum of the rows (docs/dev/drawing-limits.md "What was cut short"): what a
+//! A total that could not be computed is not the sum of the rows (docs/dev/render.md "A total that is not there"):
+//! what a
 //! table or a matrix writes when the time or the memory ends at each of its questions, or in the middle of one, is
 //! what it writes when nothing ends, or that it was not computed. And the totals of a visual filtered by a measure.
 
@@ -349,17 +350,18 @@ fn a_group_that_a_measure_filter_leaves_out_stays_out_beside_any_measure() {
             // (the filter is on a value shown, and on one that is not)
             for both in [true, false] {
                 if both && *name != "Total" {
-                    // (a line with a legend takes one value)
-                    if kind == "lineChart" {
-                        continue;
-                    }
-                    of.push((roles[2], "[Total]"));
+                    // (a line chart with a legend takes one value, and others in its tooltips)
+                    of.push((if kind == "lineChart" { "Tooltips" } else { roles[2] }, "[Total]"));
                 }
-                let v = add(&mut s, "Main", kind, fields(&of));
+                // (two values beside a legend: a file may hold them, though a new visual does not take them)
+                let new = json!({"page": "Main", "visual_type": kind, "x": 0, "y": 0, "width": 300, "height": 200,
+                    "fields": fields(&of), "force": true});
+                let v = run(&mut s, "visual.add", new)["visual"].clone();
+                let v = v.as_str().unwrap();
                 of.truncate(3);
                 let filter = json!({"page": "Main", "visual": v, "field": "[Total]", "op": ">", "value": 19});
                 run(&mut s, "visual.filter", filter);
-                let d = asked(&s, &v);
+                let d = asked(&s, v);
                 // (alone, a measure that has a value on the first day shows no other)
                 let (rows, members) = match *name == "First" && !both {
                     true => (&want[..2], 1),
@@ -464,6 +466,118 @@ fn a_measure_filter_of_a_matrix_is_on_its_rows() {
     assert!(years.contains(&311.0) && years.contains(&389.0), "{years:?}");
     let d = asked(&s, &chart);
     assert_eq!(d["rows"].as_array().unwrap().len(), 6, "{d}");
+}
+
+/// Sales by day and country of two tables, two of the pairs without a sale and several of no more than 19.
+fn by_two_tables() -> Session {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Two"}));
+    let mut table = |name: &str, e: String| {
+        let made = json!({"source_type": "calculated", "expression": e});
+        run(&mut s, "table.add", json!({"name": name, "partition": made}));
+    };
+    let days: Vec<String> = (1..=6).map(|d| format!("{{{d}}}")).collect();
+    let days = format!("DATATABLE(\"Day\", INTEGER, {{{}}})", days.join(", "));
+    table("Calendar", days);
+    let of = "DATATABLE(\"Country\", STRING, {{\"Chad\"}, {\"Mali\"}, {\"Peru\"}})";
+    table("Countries", of.into());
+    // (the first day: two countries, one of a few; the fourth: none)
+    let mut sales = vec!["{1, \"Chad\", 30}".to_string(), "{1, \"Mali\", 5}".into()];
+    for d in [2, 3, 5, 6] {
+        for (i, c) in ["Chad", "Mali", "Peru"].iter().enumerate() {
+            sales.push(format!("{{{d}, \"{c}\", {}}}", (d * 7 + i * 13) % 40 + 4));
+        }
+    }
+    let of = "\"Day\", INTEGER, \"Country\", STRING, \"Amount\", INTEGER";
+    table("Sales", format!("DATATABLE({of}, {{{}}})", sales.join(", ")));
+    for (column, to) in [("Day", "Calendar[Day]"), ("Country", "Countries[Country]")] {
+        let of = json!({"from": format!("Sales[{column}]"), "to": to});
+        run(&mut s, "relationship.add", of);
+    }
+    for (name, e) in [("Total", "SUM(Sales[Amount])")].iter().chain(&BACK) {
+        let of = json!({"table": "Sales", "name": name, "expression": e});
+        run(&mut s, "measure.add", of);
+    }
+    run(&mut s, "report.new", json!({}));
+    let first = s.report.as_ref().unwrap().pages[0].name.clone();
+    run(
+        &mut s,
+        "page.rename",
+        json!({"page": first, "display_name": "Main"}),
+    );
+    s
+}
+
+/// Measures that go back to what the visual is filtered by.
+const BACK: [(&str, &str); 7] = [
+    (
+        "First",
+        "IF(MIN(Calendar[Day]) = CALCULATE(MIN(Calendar[Day]), ALLSELECTED(Calendar)), 1)",
+    ),
+    ("Last", "CALCULATE(MAX(Calendar[Day]), ALLSELECTED(Calendar))"),
+    ("Share", "DIVIDE([Total], CALCULATE([Total], ALLSELECTED()))"),
+    ("Of days", "CALCULATE([Total], ALLSELECTED(Calendar))"),
+    (
+        "Of countries",
+        "CALCULATE([Total], ALLSELECTED(Countries[Country]))",
+    ),
+    ("Rank", "RANKX(ALLSELECTED(Countries[Country]), [Total])"),
+    ("Countries shown", "COUNTROWS(ALLSELECTED(Countries))"),
+];
+
+/// A visual filtered by a measure, over columns of two tables, shows the groups the filter keeps and no other, whatever goes back
+/// to them by `ALLSELECTED`: a measure with a value where the filter's has none brought two of them back (G1328). The figures
+/// are those of the query that Power BI writes for the visual.
+#[test]
+fn a_group_left_out_by_a_measure_filter_stays_out_beside_allselected() {
+    let mut s = by_two_tables();
+    let kinds = [
+        ("tableEx", ["Values", "Values", "Values"]),
+        ("lineChart", ["Category", "Series", "Y"]),
+    ];
+    let mut wrong = Vec::new();
+    for (kind, [a, b, y]) in kinds {
+        for (name, _) in BACK {
+            let measure = format!("[{name}]");
+            // (a chart with a legend has one value: the filter's is hidden)
+            let mut of = vec![
+                (a, "Calendar[Day]"),
+                (b, "Countries[Country]"),
+                (y, measure.as_str()),
+            ];
+            let table = kind == "tableEx";
+            if table {
+                of.insert(2, (y, "[Total]"));
+            }
+            let total = if table { "\"t\", [Total], " } else { "" };
+            let v = add(&mut s, "Main", kind, fields(&of));
+            let by = json!({"page": "Main", "visual": v, "field": "[Total]", "op": ">", "value": 19});
+            run(&mut s, "visual.filter", by);
+            let query = format!(
+                "DEFINE VAR Kept = FILTER(KEEPFILTERS(SUMMARIZECOLUMNS(Calendar[Day], Countries[Country], \"t\", [Total])), [t] > 19)\n\
+                 EVALUATE SUMMARIZECOLUMNS(Calendar[Day], Countries[Country], Kept, {total}\"x\", {measure})"
+            );
+            let q = run(&mut s, "dax.evaluate", json!({"query": query}));
+            let sorted = |rows: &Value| {
+                // (a query's row names its values, a visual's has them in order)
+                let values = |r: &Value| match r {
+                    Value::Object(o) => Value::Array(o.values().cloned().collect()).to_string(),
+                    r => r.to_string(),
+                };
+                let mut rows: Vec<String> = rows.as_array().unwrap().iter().map(values).collect();
+                rows.sort();
+                rows
+            };
+            let want = sorted(&q["results"][0]["rows"]);
+            let d = asked(&s, &v);
+            let got = sorted(&d["rows"]);
+            assert!(!want.is_empty() && want.len() < 14, "{q}");
+            if got != want {
+                wrong.push(format!("{kind} {name}:\n  {got:?}\n  {want:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// A measure that only formats a list of columns neither adds a row nor takes one out (Power BI Desktop 2.161.851.0, G986).

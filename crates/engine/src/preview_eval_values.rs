@@ -6,6 +6,7 @@
 //! Role: evaluate dax-expression scalar
 
 use bicraft_dax::ast::Expr;
+use bicraft_model::NameCase;
 
 use super::outer::{pairs, sorted};
 use super::{
@@ -24,26 +25,6 @@ pub(super) trait Reads<'c, 'a: 'c> {
     fn eng(&mut self) -> &mut Engine<'c, 'a>;
 }
 
-impl<'c, 'a: 'c> Reads<'c, 'a> for Engine<'c, 'a> {
-    #[inline]
-    fn scalar(&mut self, e: &Expr, s: &Scope) -> Result<V, Fail> {
-        Engine::scalar(self, e, s)
-    }
-
-    fn listed(&mut self, f: &str, e: &Expr, s: &Scope) -> Result<Vec<Vec<V>>, Fail> {
-        let t = self.table(e, s)?;
-        if self.tab_cols(&t).len() > 1 {
-            return dax_error(format!("{f}(): the holidays must be a table of one column"));
-        }
-        Ok(self.tab_values(&t)?.to_vec())
-    }
-
-    #[inline]
-    fn eng(&mut self) -> &mut Engine<'c, 'a> {
-        self
-    }
-}
-
 /// Arguments that are known: variables, by name, each a value or the error it is, and constants.
 pub(super) struct Given<'x, 'c, 'a: 'c> {
     pub(super) eng: &'x mut Engine<'c, 'a>,
@@ -53,12 +34,7 @@ pub(super) struct Given<'x, 'c, 'a: 'c> {
 impl<'c, 'a: 'c> Reads<'c, 'a> for Given<'_, 'c, 'a> {
     fn scalar(&mut self, e: &Expr, _: &Scope) -> Result<V, Fail> {
         match e {
-            Expr::Name { name, .. } => match self
-                .values
-                .iter()
-                .rev()
-                .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            {
+            Expr::Name { name, .. } => match self.values.iter().rev().find(|(n, _)| n.same_name(name)) {
                 Some((_, v)) => v.clone(),
                 None => unsupported(format!("`{name}` is not a value the preview evaluates")),
             },
@@ -139,8 +115,6 @@ pub(super) fn of_given(
         fc: &fc,
         rc: &[],
         env: &env,
-        depth: 0,
-        mdepth: 0,
     };
     function(&mut Given { eng, values }, &up, args, &s)
 }
@@ -243,34 +217,11 @@ pub(super) fn function<'c, 'a: 'c>(
             round(&v, &digits)
         }
         "DATE" => {
-            // Arguments are rounded half away from zero; years 0–49 are 2000–2049, 50–99 are
-            // 1950–1999 and negative years count back from 1900; months and days out of range
-            // carry into the next or previous ones, but a day of 0 is an error, and so is a
-            // result after 9999 (Desktop 2.159).
             let mut part = [0i64; 3];
             for (i, slot) in part.iter_mut().enumerate() {
-                let x = num(&r.scalar(need(args, i, up)?, s)?)?.unwrap_or(0.0);
-                if !x.is_finite() || x.abs() > 1.0e6 {
-                    return dax_error("DATE() argument out of range");
-                }
-                *slot = x.round() as i64;
+                *slot = date_number(&r.scalar(need(args, i, up)?, s)?)?;
             }
-            let [y, m, d] = part;
-            let y = match y {
-                0..=49 => y + 2000,
-                50..=99 => y + 1900,
-                _ if y < 0 => y + 1900,
-                _ => y,
-            };
-            if d == 0 || !(1..=9999).contains(&y) {
-                return dax_error("an argument of DATE() is out of range");
-            }
-            let mi = y * 12 + m - 1;
-            let x = month_start(mi) + d - 1;
-            if ymd(x).0 > 9999 || x < -657_434 {
-                return dax_error("an argument of DATE() is out of range");
-            }
-            Ok(V::Date(x as f64))
+            date_of_numbers(part)
         }
         "YEAR" | "MONTH" | "DAY" | "QUARTER" => date_part(up, &r.scalar(need(args, 0, up)?, s)?),
         "EOMONTH" | "EDATE" => {
@@ -312,4 +263,34 @@ fn datediff<'c, 'a: 'c>(r: &mut impl Reads<'c, 'a>, args: &[Option<Expr>], s: &S
         return unsupported("DATEDIFF() with an interval that is not a keyword");
     };
     date_diff(&unit, &a, &b)
+}
+
+/// An argument of `DATE`, rounded half away from zero (Desktop 2.159).
+pub(super) fn date_number(v: &V) -> Result<i64, Fail> {
+    let x = num(v)?.unwrap_or(0.0);
+    if !x.is_finite() || x.abs() > 1.0e6 {
+        return dax_error("DATE() argument out of range");
+    }
+    Ok(x.round() as i64)
+}
+
+/// `DATE` of a year, a month and a day. Years 0–49 are 2000–2049, 50–99 are 1950–1999 and negative years count back from
+/// 1900; months and days out of range carry into the next or previous ones, but a day of 0 is an error, and so is a result
+/// after 9999 (Desktop 2.159).
+pub(super) fn date_of_numbers([y, m, d]: [i64; 3]) -> Result<V, Fail> {
+    let y = match y {
+        0..=49 => y + 2000,
+        50..=99 => y + 1900,
+        _ if y < 0 => y + 1900,
+        _ => y,
+    };
+    if d == 0 || !(1..=9999).contains(&y) {
+        return dax_error("an argument of DATE() is out of range");
+    }
+    let mi = y * 12 + m - 1;
+    let x = month_start(mi) + d - 1;
+    if ymd(x).0 > 9999 || x < -657_434 {
+        return dax_error("an argument of DATE() is out of range");
+    }
+    Ok(V::Date(x as f64))
 }

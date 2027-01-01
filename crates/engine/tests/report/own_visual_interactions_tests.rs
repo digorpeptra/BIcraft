@@ -383,15 +383,16 @@ fn sum_of(rows: &[Value], column: usize) -> f64 {
     rows.iter().filter_map(|r| r[column].as_f64()).sum()
 }
 
+/// The rows of a visual whose total has a lit part; of one that shows a count alone, whose count has (a target that no row
+/// changes is lit in every row, as the query of a highlight gives it).
 fn lit_rows(s: &Session, visual: &str) -> usize {
     let d = visual_json(&s.snapshot(), visual)["data"].clone();
+    let columns = d["columns"].as_array().unwrap();
+    let of = |name: &str| columns.iter().position(|c| c["name"] == name);
+    let at = of("Total").or_else(|| of("Rows")).unwrap();
     d["highlights"]
         .as_array()
-        .map(|l| {
-            l.iter()
-                .filter(|r| r.as_array().is_some_and(|c| c.iter().any(Value::is_number)))
-                .count()
-        })
+        .map(|l| l.iter().filter(|r| r[at].is_number()).count())
         .unwrap_or(0)
 }
 

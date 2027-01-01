@@ -6,10 +6,12 @@
 //!
 //! Role: write path
 
+use std::cell::RefCell;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use crate::placed::{self, Placed, Stamp};
@@ -24,7 +26,7 @@ pub const WAIT: Duration = Duration::from_secs(30);
 
 /// A path held while it is written (or read whole). Let go when dropped, or with the process.
 #[derive(Debug)]
-pub struct Lock(pub(crate) Option<File>);
+pub struct Lock(pub(crate) Option<Arc<File>>);
 
 impl Lock {
     /// Whether the path is really held: `false` where the lock file cannot be made (a temporary
@@ -66,12 +68,28 @@ pub fn fnv(bytes: &[u8]) -> u64 {
     })
 }
 
-/// Lock files, at most: two paths may share one, and then their writers wait for each other.
+/// Lock files, at most: two paths may share one, and then their writers wait for each other, but for a thread
+/// that has one of the two itself ([`MINE`]).
 const LOCK_FILES: u64 = 1024;
 
 /// The lock file of `path`: in the temporary folder, never next to the user's file, and never
 /// removed (removing it would let two processes hold two files of one name).
-fn lock_file(path: &Path) -> Option<File> {
+fn lock_file(path: &Path) -> Option<(u64, String, File)> {
+    let (slot, text) = lock_name(path)?;
+    let dir = std::env::temp_dir().join("bicraft-locks");
+    std::fs::create_dir_all(&dir).ok()?;
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(format!("{slot:03x}")))
+        .ok()?;
+    Some((slot, text, file))
+}
+
+/// The number of `path`'s lock file, and the one spelling of `path`.
+fn lock_name(path: &Path) -> Option<(u64, String)> {
     let absolute = std::path::absolute(path).ok()?;
     let real = std::fs::canonicalize(&absolute).ok().or_else(|| {
         let parent = std::fs::canonicalize(absolute.parent()?).ok()?;
@@ -84,21 +102,30 @@ fn lock_file(path: &Path) -> Option<File> {
     } else {
         text
     };
-    let dir = std::env::temp_dir().join("bicraft-locks");
-    std::fs::create_dir_all(&dir).ok()?;
-    OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(dir.join(format!("{:03x}", fnv(text.as_bytes()) % LOCK_FILES)))
-        .ok()
+    Some((fnv(text.as_bytes()) % LOCK_FILES, text))
+}
+
+thread_local! {
+    /// The lock files this thread has taken, each with the path it was for. A project's folder is held while the
+    /// files in it are written: where both share a lock file, the thread would wait for itself.
+    static MINE: RefCell<Vec<(u64, String, Weak<File>)>> = const { RefCell::new(Vec::new()) };
 }
 
 fn take(path: &Path, wait: Duration, shared: bool) -> io::Result<Lock> {
-    let Some(file) = lock_file(path) else {
+    let Some((slot, text, file)) = lock_file(path) else {
         return Ok(Lock(None));
     };
+    // (an ending thread has no list any more)
+    let mine = MINE.try_with(|m| {
+        let mut m = m.borrow_mut();
+        m.retain(|(.., f)| f.strong_count() > 0);
+        m.iter()
+            .find(|(s, t, _)| *s == slot && *t != text)
+            .and_then(|(.., f)| f.upgrade())
+    });
+    if let Ok(Some(file)) = mine {
+        return Ok(Lock(Some(file)));
+    }
     let start = Instant::now();
     loop {
         let got = if shared {
@@ -107,7 +134,11 @@ fn take(path: &Path, wait: Duration, shared: bool) -> io::Result<Lock> {
             file.try_lock()
         };
         match got {
-            Ok(()) => return Ok(Lock(Some(file))),
+            Ok(()) => {
+                let file = Arc::new(file);
+                let _ = MINE.try_with(|m| m.borrow_mut().push((slot, text, Arc::downgrade(&file))));
+                return Ok(Lock(Some(file)));
+            }
             Err(TryLockError::Error(_)) => return Ok(Lock(None)),
             Err(TryLockError::WouldBlock) if start.elapsed() >= wait => {
                 return Err(busy());
@@ -331,6 +362,8 @@ pub struct Replacement {
     file: Option<File>,
     /// Keeps the temporary file marked until it has its place ([`mark`]).
     marked: Option<File>,
+    /// The new content has its place: a file at `tmp` is another writer's by now.
+    placed: bool,
     _lock: Lock,
 }
 
@@ -344,6 +377,11 @@ impl Replacement {
         };
         not_read_only(&target)?;
         let lock = lock(&target, WAIT)?;
+        Self::begin_held(path, target, lock)
+    }
+
+    /// The same once the path is held, or cannot be.
+    fn begin_held(path: &Path, target: PathBuf, lock: Lock) -> io::Result<Replacement> {
         let tmp = sibling(&target, TMP_SUFFIX)?;
         let file = Self::made(&tmp)?;
         let marked = if cfg!(unix) { file.try_clone().ok() } else { None };
@@ -353,6 +391,7 @@ impl Replacement {
             tmp,
             file: Some(file),
             marked,
+            placed: false,
             _lock: lock,
         };
         // the owner's access to the file stays what it was
@@ -464,15 +503,18 @@ impl Ready {
         self.file.temp_path()
     }
 
-    pub fn put(self) -> io::Result<()> {
+    pub fn put(mut self) -> io::Result<()> {
         // (the caller may have looked for a while)
         crate::deadline::check()?;
         crate::pause::here("a step of a save");
-        let r = &self.file;
-        if let Some(backup) = &self.backup {
+        if let Some(backup) = self.backup.take() {
+            // (dropped here, while the temporary file still keeps away the writers who share no lock)
             rename(&backup.tmp, &backup.bak)?;
         }
-        rename(&r.tmp, &r.target)?;
+        rename(&self.file.tmp, &self.file.target)?;
+        self.file.placed = true;
+        crate::pause::here("a written file has its place");
+        let r = &self.file;
         placed::note(self.stamp.map(|now| Placed {
             path: r.asked.clone(),
             now: Some(now),
@@ -488,8 +530,9 @@ impl Drop for Replacement {
     fn drop(&mut self) {
         // closed first: Windows does not remove an open file
         self.file = None;
-        // gone already after a commit
-        let _ = std::fs::remove_file(&self.tmp);
+        if !self.placed {
+            let _ = std::fs::remove_file(&self.tmp);
+        }
         self.marked = None;
     }
 }
@@ -612,12 +655,9 @@ pub fn remove_left(path: &Path) -> bool {
             left.push(p);
         }
     }
-    // Windows frees the locks of a killed process a moment after its end
-    let wait = if cfg!(windows) {
-        Duration::from_secs(1)
-    } else {
-        Duration::ZERO
-    };
+    // Windows frees the locks of a killed process a moment after its end; elsewhere whoever only looks at the
+    // locks, to remove the old ones, has this one for an instant
+    let wait = Duration::from_millis(if cfg!(windows) { 1000 } else { 100 });
     if left.is_empty() || !lock(path, wait).is_ok_and(|l| l.held()) {
         return false;
     }
@@ -767,6 +807,25 @@ mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    /// A project's folder is held while the files in it are written: two paths of one thread that share a lock file
+    /// do not wait for each other, and another thread still waits for both.
+    #[test]
+    fn a_thread_never_waits_for_itself() {
+        let dir = TempDir::new("env-one-lock-file");
+        let held = lock(&dir, WAIT).unwrap();
+        let same = (0..100_000)
+            .map(|i| dir.join(format!("{i}.txt")))
+            .find(|p| lock_name(p).unwrap().0 == lock_name(&dir).unwrap().0)
+            .unwrap();
+        let inner = lock(&same, Duration::ZERO).unwrap();
+        assert!(inner.held());
+        let free = |wait| std::thread::scope(|s| s.spawn(|| lock(&dir, wait).is_ok()).join().unwrap());
+        drop(held);
+        assert!(!free(Duration::ZERO), "held for the other path still");
+        drop(inner);
+        assert!(free(WAIT));
     }
 
     /// A file whose command is cancelled is the one of before, at any piece of its writing, and the folders made
@@ -939,6 +998,56 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// Once a file has its place, one of its temporary name is that of the next writer, who shares no lock: it was
+    /// taken away, and that writer's save refused.
+    #[cfg(all(unix, feature = "test-pauses"))]
+    #[test]
+    fn what_the_next_writer_began_is_not_taken_away() {
+        let dir = TempDir::new("env-next");
+        let path = dir.join("a.txt");
+        std::fs::write(&path, b"old").unwrap();
+        let bak = dir.join("a.bak");
+        let r = Replacement::begin(&path).unwrap();
+        write_whole(r.file().unwrap(), b"new").unwrap();
+        let begun = [r.temp_path().to_path_buf(), sibling(&bak, TMP_SUFFIX).unwrap()];
+        let next = begun.clone();
+        crate::pause::then("a written file has its place", move || {
+            for tmp in next {
+                std::fs::write(tmp, b"next").unwrap();
+            }
+        });
+        r.commit(Some(&bak)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::read(&bak).unwrap(), b"old");
+        for tmp in begun {
+            assert_eq!(std::fs::read(tmp).unwrap(), b"next");
+        }
+    }
+
+    /// Nor does one remove what another is writing once its own file has its place: the next save then found its
+    /// temporary file gone, and said that the file was not there (G1372). With a backup, whose own temporary name
+    /// both use too.
+    #[cfg(unix)]
+    #[test]
+    fn writers_who_share_no_lock_all_save() {
+        let dir = TempDir::new("env-apart-saves");
+        let (path, bak) = (dir.join("a.txt"), dir.join("a.txt.bak"));
+        std::fs::write(&path, b"old").unwrap();
+        std::thread::scope(|scope| {
+            for who in 0..4u8 {
+                let (path, bak) = (&path, &bak);
+                scope.spawn(move || {
+                    for i in 0..150 {
+                        let r = Replacement::begin_held(path, path.clone(), Lock(None)).unwrap();
+                        write_whole(r.file().unwrap(), &[b'a' + who; 40]).unwrap();
+                        r.commit((i % 2 == 0).then_some(bak.as_path())).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(names(&dir), ["a.txt", "a.txt.bak"]);
     }
 
     #[cfg(windows)]

@@ -494,12 +494,29 @@ pub(crate) fn parse_chunk<T>(
     }
 }
 
-/// Worker threads for parsing: the machine's parallelism, at most 32.
+/// Worker threads for parsing: those BIcraft may keep at work, at most 32.
 pub(crate) fn threads() -> usize {
-    std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1)
-        .clamp(1, 32)
+    if ALONE.with(std::cell::Cell::get) {
+        return 1;
+    }
+    bicraft_env::threads::processors().min(32)
+}
+
+thread_local! {
+    /// Whether this thread reads a file by itself ([`alone`]).
+    static ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f`, whose readers take one thread each: others read other files meanwhile.
+pub(crate) fn alone<R>(f: impl FnOnce() -> R) -> R {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            ALONE.with(|a| a.set(self.0));
+        }
+    }
+    let _back = Back(ALONE.with(|a| a.replace(true)));
+    f()
 }
 
 /// Smallest chunk worth a thread (tiny in tests, so small inputs exercise the chunking).

@@ -1,4 +1,4 @@
-//! Report images: PNG, JPEG, GIF (first frame), WebP and SVG, decoded in pure Rust with size caps.
+//! Report images: PNG, JPEG (turned as its camera was held), GIF (first frame), WebP, BMP and SVG, decoded in pure Rust with size caps.
 //! A decoding failure (or a panic inside a decoder) just leaves the image out.
 
 use std::io::Cursor;
@@ -76,9 +76,9 @@ pub fn from_data_url(url: &str) -> Option<Image> {
     let (head, data) = url.split_once(',')?;
     let svg = head.eq_ignore_ascii_case("data:image/svg+xml;utf8");
     let bytes = if svg {
-        percent_decode(data.split('#').next().unwrap_or(""))
+        bicraft_env::encode::unpercent(data.split('#').next().unwrap_or(""))
     } else if head.eq_ignore_ascii_case("data:image/png;base64") {
-        base64(data)?
+        bicraft_env::encode::unbase64(data)?
     } else {
         return None;
     };
@@ -93,7 +93,7 @@ pub fn from_data_url(url: &str) -> Option<Image> {
 /// a browser reads them whatever type the URL names, but never an SVG.
 pub(crate) fn picture(url: &str) -> Option<Pixmap> {
     let (_, data) = url.split_once(',')?;
-    match decode(&base64(data)?)? {
+    match decode(&bicraft_env::encode::unbase64(data)?)? {
         Image::Raster(p) => Some(p),
         Image::Svg(_) => None,
     }
@@ -165,49 +165,6 @@ fn averaged(img: &Pixmap, left: u32, top: u32, square: u32, side: u32) -> Option
     Some(out)
 }
 
-fn percent_decode(text: &str) -> Vec<u8> {
-    let b = text.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0usize;
-    while let Some(&c) = b.get(i) {
-        let hex = |x: &u8| (*x as char).to_digit(16);
-        if c == b'%'
-            && let (Some(h), Some(l)) = (b.get(i + 1).and_then(hex), b.get(i + 2).and_then(hex))
-        {
-            out.push((h << 4 | l) as u8);
-            i += 3;
-            continue;
-        }
-        out.push(c);
-        i += 1;
-    }
-    out
-}
-
-fn base64(text: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(text.len() / 4 * 3);
-    let (mut acc, mut bits) = (0u32, 0u32);
-    for c in text.bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => break,
-            b' ' | b'\t' | b'\r' | b'\n' => continue,
-            _ => return None,
-        };
-        acc = (acc << 6 | u32::from(v)) & 0xFF_FFFF;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((acc >> bits) & 0xFF) as u8);
-        }
-    }
-    Some(out)
-}
-
 fn decode_inner(b: &[u8]) -> Option<Image> {
     if b.starts_with(b"\x89PNG\r\n\x1a\n") {
         let w = u32::from_be_bytes(b.get(16..20)?.try_into().ok()?);
@@ -216,13 +173,20 @@ fn decode_inner(b: &[u8]) -> Option<Image> {
         return Pixmap::decode_png(b).ok().map(Image::Raster);
     }
     if b.starts_with(&[0xff, 0xd8, 0xff]) {
-        return jpeg(b).map(Image::Raster);
+        let held = crate::photo::orientation(b);
+        return jpeg(b)
+            .and_then(|p| crate::photo::upright(p, held))
+            .map(Image::Raster);
     }
     if b.starts_with(b"GIF8") {
         return gif_first(b).map(Image::Raster);
     }
     if b.len() > 12 && b.get(0..4) == Some(b"RIFF") && b.get(8..12) == Some(b"WEBP") {
         return webp(b).map(Image::Raster);
+    }
+    if let Some((w, h)) = crate::bmp::size(b) {
+        check(w, h)?;
+        return crate::bmp::decode(b).map(Image::Raster);
     }
     let head = String::from_utf8_lossy(b.get(..b.len().min(4096))?).to_lowercase();
     if head.contains("<svg") {

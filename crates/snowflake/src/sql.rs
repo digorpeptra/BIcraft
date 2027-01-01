@@ -6,10 +6,11 @@
 //! binding read by `TO_DATE(?, 'YYYY-MM-DD')`; a logical is `TRUE` or `FALSE`.
 
 use bicraft_data::connect::{
-    AggFn, Arg, Grouping, Literal, RemoteColumn, RemoteQuery, RemoteType, RowKind, RowSql,
+    AggFn, Arg, CmpOp, Grouping, Literal, RemoteColumn, RemoteQuery, RemoteType, RowKind, RowSql,
+    TypedColumns,
 };
 #[cfg(test)]
-use bicraft_data::connect::{CmpOp, Join, Pred};
+use bicraft_data::connect::{Join, Pred};
 use bicraft_data::sql_text::{self, Dialect};
 use serde_json::{Map, Value, json};
 
@@ -105,7 +106,7 @@ pub(crate) fn path(names: &[String]) -> String {
 fn literal(st: &mut Statement, v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
-        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) => {
+        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) | Literal::Fraction { .. } => {
             return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into());
         }
         Literal::Int(n) => st.bind("FIXED", n.to_string()).to_string(),
@@ -117,13 +118,34 @@ fn literal(st: &mut Statement, v: &Literal) -> Result<String, String> {
     })
 }
 
-impl Dialect for Statement {
+/// The dialect of [`sql_text`], whose constants are bound in the statement.
+struct Snowflake {
+    st: Statement,
+    /// The columns in scope that hold doubles.
+    doubles: Vec<String>,
+}
+
+impl Dialect for Snowflake {
     fn ident(&self, name: &str) -> String {
         ident(name)
     }
 
     fn literal(&mut self, v: &Literal) -> Result<String, String> {
-        literal(self, v)
+        literal(&mut self.st, v)
+    }
+
+    fn scope(&mut self, columns: &[RemoteColumn]) {
+        self.doubles = sql_text::doubles(columns);
+    }
+
+    /// `NaN` is over every number there and equal to itself (Snowflake, "Numeric data types", *Special values*), and
+    /// over none for M.
+    fn ordered(&self, column: &str, op: CmpOp, comparison: String) -> String {
+        if self.doubles.iter().any(|c| c == column) {
+            sql_text::over_numbers(op, comparison, || format!("{} <> 'NaN'::FLOAT", ident(column)))
+        } else {
+            comparison
+        }
     }
 
     /// Snowflake's `COLLATE` function, whose collation outranks the column's (Snowflake,
@@ -133,13 +155,16 @@ impl Dialect for Statement {
     }
 }
 
-/// `SELECT … FROM "database"."schema"."table" [WHERE …] [LIMIT n]`; `columns` are those a
-/// grouping's keys and row expressions may read ([`RemoteQuery::row_columns`]): a key under a
-/// [`RemoteColumn::binary_collation`] is grouped and selected as `COLLATE(key, 'utf8')`.
-pub fn select(q: &RemoteQuery, columns: &[RemoteColumn]) -> Result<Statement, String> {
-    let mut st = Statement::plain("");
-    st.sql = sql_text::select_bound(&mut st, q, columns, |st, g| group_list(st, g, columns))?;
-    Ok(st)
+/// `SELECT … FROM "database"."schema"."table" [WHERE …] [LIMIT n]`; `columns` are those of its tables
+/// ([`RemoteQuery::typed`]): a key under a [`RemoteColumn::binary_collation`] is grouped and selected as
+/// `COLLATE(key, 'utf8')`.
+pub fn select(q: &RemoteQuery, columns: &TypedColumns) -> Result<Statement, String> {
+    let mut d = Snowflake {
+        st: Statement::plain(""),
+        doubles: Vec::new(),
+    };
+    d.st.sql = sql_text::select_bound(&mut d, q, columns, |d, g| group_list(d, g, &columns.rows))?;
+    Ok(d.st)
 }
 
 /// The select list of a grouping: the keys, then each aggregate under its name. A row
@@ -147,15 +172,16 @@ pub fn select(q: &RemoteQuery, columns: &[RemoteColumn]) -> Result<Statement, St
 /// numbers and decimals, no overflow below 38 digits), or in `DOUBLE` when a double is among its
 /// parts: then every column and constant is cast to `DOUBLE` (a constant such as `2.5` is a
 /// `NUMBER(2, 1)` in Snowflake).
-fn group_list(st: &mut Statement, g: &Grouping, columns: &[RemoteColumn]) -> Result<String, String> {
+fn group_list(d: &mut Snowflake, g: &Grouping, columns: &[RemoteColumn]) -> Result<String, String> {
     // a row expression's texts are bound, the select list being the first text bound
-    let st = std::cell::RefCell::new(st);
-    let text = |t: &str| literal(&mut st.borrow_mut(), &Literal::Text(t.to_string()));
+    let d = std::cell::RefCell::new(d);
+    let text = |t: &str| d.borrow_mut().literal(&Literal::Text(t.to_string()));
+    let date = |v: &Literal| d.borrow_mut().literal(v);
     let mut items: Vec<String> = g
         .keys
         .iter()
         .map(|k| match columns.iter().find(|c| c.name == *k) {
-            Some(c) => sql_text::key_item(&**st.borrow(), c),
+            Some(c) => sql_text::key_item(&**d.borrow(), c),
             None => ident(k),
         })
         .collect();
@@ -187,9 +213,12 @@ fn group_list(st: &mut Statement, g: &Grouping, columns: &[RemoteColumn]) -> Res
                     ten_thousandth: "0.0001",
                     function: &|f| f,
                     text: &text,
-                    text_column: &|c: &RemoteColumn| sql_text::key(&**st.borrow(), c),
+                    text_column: &|c: &RemoteColumn| sql_text::key(&**d.borrow(), c),
+                    date: &date,
+                    date_column: &|c: &RemoteColumn| ident(&c.name),
                     nan: "",
                     wide_int: "",
+                    wide_decimal: "",
                 };
                 format!("{}({})", f.sql(), e.sql(kind, columns, &w)?)
             }
@@ -276,7 +305,7 @@ mod tests {
 
     /// [`select`] of a query without row expressions.
     pub(super) fn sel(q: &RemoteQuery) -> Statement {
-        select(q, &[]).unwrap()
+        select(q, &TypedColumns::default()).unwrap()
     }
 
     const Q: &str = "q\"ty";
@@ -297,6 +326,35 @@ mod tests {
                 agg("r", AggFn::Rows),
             ],
         }
+    }
+
+    /// `NaN` is over every number in Snowflake and over none in M.
+    #[test]
+    fn no_condition_keeps_what_is_no_number() {
+        let over = |column: &str, op| Pred::Compare {
+            column: column.into(),
+            op,
+            value: Literal::Int(5),
+        };
+        let col = |name: &str, ty| RemoteColumn {
+            name: name.into(),
+            ty,
+            comparable: true,
+            padded_text: false,
+            binary_collation: None,
+        };
+        let rows = vec![col("X", RemoteType::Double), col("N", RemoteType::Decimal)];
+        let columns = TypedColumns {
+            table: rows.clone(),
+            joined: Vec::new(),
+            rows,
+        };
+        let filter = vec![over("X", CmpOp::Ge), over("X", CmpOp::Lt), over("N", CmpOp::Gt)];
+        let sql = select(&q(None, filter, None), &columns).unwrap().sql;
+        assert!(
+            sql.ends_with("WHERE (\"X\" >= ? AND \"X\" <> 'NaN'::FLOAT) AND \"X\" < ? AND \"N\" > ?"),
+            "{sql}"
+        );
     }
 
     #[test]

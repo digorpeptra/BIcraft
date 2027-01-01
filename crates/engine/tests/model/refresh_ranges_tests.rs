@@ -334,6 +334,132 @@ fn the_partitions_are_those_of_the_documented_example() {
     assert_eq!(names(&v), ["2019", "2020", "2021", "2022Q10101"]);
 }
 
+/// A policy with the latest data in real time (G590): complete periods in their partitions, and every row after them
+/// in a last one that each refresh reads again, said in its warnings.
+#[test]
+fn the_latest_rows_of_a_real_time_policy_are_read_at_each_refresh() {
+    for file in ["Shop.pbip", "Shop.pbix"] {
+        let dir = TempDir::new("ranges-latest");
+        let source = Source::start();
+        let row = |id: i64, day: Day| Row {
+            id,
+            day,
+            amount: 10 * id,
+            changed: 0,
+        };
+        source.rows.lock().unwrap().extend([
+            row(1, Day(2026, 5, 5)),
+            row(2, Day(2027, 1, 2)),
+            row(3, Day(2027, 1, 3)),
+            row(4, Day(2027, 1, 20)),
+        ]);
+        let mut s = build(&dir, file, &source, &policy((1, YEAR), (1, DAY)));
+        let mut p = policy((1, YEAR), (1, DAY)).params();
+        p["realtime"] = json!(true);
+        p["only_complete_periods"] = json!(true);
+        run(&mut s, "table.set_refresh_policy", p);
+        run(&mut s, "file.save", json!({}));
+        let v = refresh(&mut s, Day(2027, 1, 3), json!({})).unwrap();
+        assert!(
+            v["warnings"].to_string().contains("from 2027-01-03 on"),
+            "{file}: {v}"
+        );
+        let (parts, rows) = seen(&mut s);
+        assert_eq!(rows, [(1, 10), (2, 20), (3, 30), (4, 40)], "{file}: {parts:?}");
+        let last = parts.last().unwrap();
+        assert_eq!(
+            (last.0.as_str(), last.1.as_str()),
+            ("2027Q10103", "2027-01-03"),
+            "{file}"
+        );
+
+        // the next day: the complete day and what comes after it, nothing else
+        source.rows.lock().unwrap().push(row(5, Day(2027, 1, 4)));
+        source.taken();
+        refresh(&mut s, Day(2027, 1, 4), json!({})).unwrap();
+        let read = source.taken();
+        assert_eq!(read.len(), 2, "{file}: {read:?}");
+        assert_eq!(read[0], (Day(2027, 1, 3), Day(2027, 1, 4)), "{file}");
+        assert_eq!(read[1].0, Day(2027, 1, 4), "{file}");
+        assert_eq!(seen(&mut s).1.len(), 5, "{file}");
+        // read back from the file, the ranges and the rows are the same
+        let before = seen(&mut s);
+        let mut s = Session::new();
+        run(&mut s, "file.open", json!({"path": dir.path().join(file)}));
+        assert_eq!(seen(&mut s), before, "{file}");
+        // the policy stays the one Power BI applies
+        let t = &s.model.as_ref().unwrap().tables[0];
+        assert_eq!(t.extra["refreshPolicy"]["mode"], "hybrid", "{file}");
+    }
+}
+
+/// A project saved as a PBIX, and that PBIX as a project, keep the ranges their rows were read by (G590): the next
+/// refresh reads the refresh period alone.
+#[test]
+fn a_converted_file_keeps_its_ranges() {
+    let dir = TempDir::new("ranges-converted");
+    let source = Source::start();
+    source.rows.lock().unwrap().extend([2, 3].map(|id| Row {
+        id: i64::from(id),
+        day: Day(2027, 1, id),
+        amount: 10,
+        changed: 0,
+    }));
+    let mut s = build(&dir, "Shop.pbip", &source, &policy((1, YEAR), (1, DAY)));
+    refresh(&mut s, Day(2027, 1, 3), json!({})).unwrap();
+    let want = seen(&mut s);
+    assert!(want.0.len() > 1, "{want:?}");
+    for file in ["Other.pbix", "Again.pbip"] {
+        let path = dir.path().join(file);
+        run(&mut s, "file.save_as", json!({"path": path}));
+        s = Session::new();
+        run(&mut s, "file.open", json!({"path": path}));
+        assert_eq!(seen(&mut s), want, "{file}");
+        source.taken();
+        refresh(&mut s, Day(2027, 1, 3), json!({})).unwrap();
+        assert_eq!(source.taken(), [(Day(2027, 1, 3), Day(2027, 1, 4))], "{file}");
+    }
+}
+
+/// `schema: true` reads the columns of a table whose partitions are ranges too (G590): a new one is there with its
+/// values in every range, those not refreshed any more included.
+#[test]
+fn a_new_column_reaches_every_range() {
+    for file in ["Shop.pbip", "Shop.pbix"] {
+        let dir = TempDir::new("ranges-schema");
+        let source = Source::start();
+        let day = |id: i64, day: Day| Row {
+            id,
+            day,
+            amount: 10 * id,
+            changed: 0,
+        };
+        let days = [day(1, Day(2026, 5, 5)), day(2, Day(2027, 1, 3))];
+        source.rows.lock().unwrap().extend(days);
+        let mut s = build(&dir, file, &source, &policy((1, YEAR), (1, DAY)));
+        refresh(&mut s, Day(2027, 1, 3), json!({})).unwrap();
+        let more = format!(
+            "let Q = {} in Table.AddColumn(Q, \"Twice\", each [Amount] * 2, Int64.Type)",
+            source.query()
+        );
+        run(
+            &mut s,
+            "query.apply",
+            json!({"queries": [{"name": "Sales", "expression": more}], "refresh": false}),
+        );
+        run(&mut s, "file.save", json!({}));
+        let v = refresh(&mut s, Day(2027, 1, 3), json!({"schema": true})).unwrap();
+        assert_eq!(v["schema"]["tables"][0]["added"], json!(["Twice"]), "{file}: {v}");
+        let v = run(
+            &mut s,
+            "dax.evaluate",
+            json!({"query": "EVALUATE ROW(\"t\", SUM(Sales[Twice]))"}),
+        );
+        assert_eq!(v["results"][0]["rows"][0]["[t]"], 60, "{file}: {v}");
+        assert!(seen(&mut s).0.len() > 1, "{file}");
+    }
+}
+
 /// A refresh that is not asked to apply a policy never applied loads what Desktop loads, and says so;
 /// once applied, the next ones follow it, a changed query included.
 #[test]
@@ -520,6 +646,128 @@ fn undo_and_unsaved_edits_keep_the_partitions_of_a_refreshed_pbix() {
     assert_eq!(want.0.last().unwrap().0, "2027Q10106", "{want:?}");
     measure(&mut s, "Fourth");
     assert_eq!(saved(&mut s, "failed batch"), want);
+}
+
+/// Rows of `days.csv`: Id, Day, Amount, Note, Rate.
+fn write_days(dir: &TempDir, days: std::ops::RangeInclusive<u32>) {
+    let mut text = String::from("Id,Day,Amount,Note,Rate\n");
+    for d in days {
+        text.push_str(&format!("{d},2027-01-{d:02},{},note {d},{d}.5\n", 10 * d));
+    }
+    std::fs::write(dir.path().join("days.csv"), text).unwrap();
+}
+
+/// A refreshed `Shop.pbix` whose table `Sales` holds six days of `days.csv` in the ranges of its policy.
+fn ranges_over_a_file(dir: &TempDir) -> Session {
+    write_days(dir, 1..=6);
+    let source = Source::start();
+    let mut s = build(dir, "Shop.pbip", &source, &policy((1, YEAR), (2, DAY)));
+    let query = format!(
+        "let\n    Source = Csv.Document(File.Contents(\"{}\"), [Delimiter=\",\", Encoding=65001]),\n    \
+         Headers = Table.PromoteHeaders(Source),\n    \
+         Typed = Table.TransformColumnTypes(Headers, {{{{\"Id\", Int64.Type}}, {{\"Day\", type datetime}}, \
+         {{\"Amount\", Int64.Type}}, {{\"Note\", type text}}, {{\"Rate\", type number}}}}),\n    \
+         Rows = Table.SelectRows(Typed, each [Day] >= RangeStart and [Day] < RangeEnd)\nin\n    Rows",
+        dir.path()
+            .join("days.csv")
+            .display()
+            .to_string()
+            .replace('\\', "\\\\")
+    );
+    run(
+        &mut s,
+        "column.remove",
+        json!({"table": "Sales", "name": "Changed"}),
+    );
+    run(
+        &mut s,
+        "partition.set",
+        json!({"table": "Sales", "expression": query}),
+    );
+    let path = dir.path().join("Shop.pbix");
+    run(
+        &mut s,
+        "file.save_as",
+        json!({"path": path, "empty_tables": true}),
+    );
+    let mut s = Session::new();
+    run(
+        &mut s,
+        "file.open",
+        json!({"path": path, "data_root": dir.path()}),
+    );
+    refresh(&mut s, Day(2027, 1, 6), json!({"data_root": dir.path()})).unwrap();
+    assert!(seen(&mut s).0.len() > 2, "{:?}", seen(&mut s));
+    s
+}
+
+/// The table's rows as the saved file gives them, sorted.
+fn file_rows(dir: &TempDir, columns: &str) -> Vec<String> {
+    let mut o = Session::new();
+    run(&mut o, "file.open", json!({"path": dir.path().join("Shop.pbix")}));
+    let v = run(
+        &mut o,
+        "dax.evaluate",
+        json!({"query": format!("EVALUATE SELECTCOLUMNS(Sales, \"i\", [Id], {columns}) ORDER BY [i]")}),
+    );
+    let rows = v["results"][0]["rows"].as_array().unwrap();
+    rows.iter().map(|r| r["[x]"].to_string()).collect()
+}
+
+/// The table of an applied policy takes a new column, and a column another type, at the save: its ranges are
+/// read again from the source, each row's value beside the row stored.
+#[test]
+fn a_table_of_ranges_takes_a_new_and_a_retyped_column_at_the_save() {
+    let dir = TempDir::new("ranges-columns");
+    let mut s = ranges_over_a_file(&dir);
+    let before = seen(&mut s);
+    run(
+        &mut s,
+        "column.add",
+        json!({"table": "Sales", "name": "Remark", "data_type": "string", "source_column": "Note"}),
+    );
+    run(
+        &mut s,
+        "column.set",
+        json!({"table": "Sales", "name": "Amount", "data_type": "string"}),
+    );
+    run(&mut s, "file.save", json!({}));
+    let want: Vec<String> = (1..=6)
+        .map(|d| json!(format!("note {d}/{}", 10 * d)).to_string())
+        .collect();
+    assert_eq!(file_rows(&dir, "\"x\", [Remark] & \"/\" & [Amount]"), want);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "file.save", json!({}));
+    let mut o = Session::new();
+    run(&mut o, "file.open", json!({"path": dir.path().join("Shop.pbix")}));
+    assert_eq!(seen(&mut o), before, "the partitions and the rows");
+}
+
+/// A row of the archive the source no longer has keeps its value of another type, and no new column can be
+/// read for it: the save says so, and never sends the user to a refresh that would leave the edit out.
+#[test]
+fn an_archive_the_source_forgot_is_retyped_and_takes_no_new_column() {
+    let dir = TempDir::new("ranges-forgotten");
+    let mut s = ranges_over_a_file(&dir);
+    write_days(&dir, 3..=6);
+    run(
+        &mut s,
+        "column.set",
+        json!({"table": "Sales", "name": "Amount", "data_type": "double"}),
+    );
+    run(&mut s, "file.save", json!({}));
+    assert_eq!(
+        file_rows(&dir, "\"x\", [Amount] / 4"),
+        ["2.5", "5.0", "7.5", "10.0", "12.5", "15.0"]
+    );
+    run(
+        &mut s,
+        "column.add",
+        json!({"table": "Sales", "name": "Remark", "data_type": "string", "source_column": "Note"}),
+    );
+    let e = s.execute("file.save", &json!({})).unwrap_err();
+    assert!(e.contains("returns 4 rows, the file stores 6"), "{e}");
+    assert!(!e.contains("model.refresh"), "{e}");
 }
 
 /// Once a refresh applied the policy to a PBIX, the table's query is in the policy alone. What reads or

@@ -834,3 +834,29 @@ fn a_bound_text_says_that_a_filter_was_left_out() {
     s.revision += 1;
     assert_eq!(shown(&mut s), (json!(true), json!(1)));
 }
+
+/// A paused report keeps the text a measure last gave on every page, those that a drawing of another page alone leaves
+/// (G776).
+#[test]
+fn a_page_drawn_alone_leaves_the_bound_values_of_the_others() {
+    let mut s = model();
+    add_raw(
+        &mut s,
+        "bt",
+        "actionButton",
+        json!({"text": [{"properties": {"text": measure("Period")}, "selector": {"id": "default"}}]}),
+    );
+    run(&mut s, "page.add", json!({"display_name": "Other"}));
+    let shown = visual(&s, "bt");
+    assert!(shown.to_string().contains("January 2024"), "{shown}");
+    run(&mut s, "report.pause_visuals", json!({"paused": true}));
+    let other = json!({"table": "Sales", "name": "Period", "expression": "\"later\""});
+    run(&mut s, "measure.set", other);
+    run(
+        &mut s,
+        "report.render",
+        json!({"page": "Other", "system_fonts": false}),
+    );
+    let kept = visual(&s, "bt");
+    assert!(kept.to_string().contains("January 2024"), "{kept}");
+}

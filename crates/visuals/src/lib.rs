@@ -163,6 +163,20 @@ pub struct DataRole {
     pub max: Option<u32>,
     /// A drill-down role (`drilldown.roles`).
     pub drill: bool,
+    /// The kinds of values the role takes; empty: any. A field of another kind is bound all the same, and
+    /// the visual shows nothing for it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub types: Vec<ValueKind>,
+}
+
+/// A kind of values a data role asks for (a custom visual's `requiredTypes`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ValueKind {
+    Text,
+    Number,
+    Date,
+    Boolean,
 }
 
 /// A bound on the number of fields in one role.

@@ -1,7 +1,9 @@
-//! Every surface of the app looked at (docs/dev/design.md §7, "Every surface"): the window each command
+//! Every surface of the app looked at (docs/dev/interface.md, "What a change of the UI must respect", "Every
+//! surface"): the window each command
 //! of the registry opens and its form, the dialogs of [`super::dialog_footer_ui_tests::dialogs`],
-//! the views, the panes, the File view, the Options pages, the ribbon's tabs and their menus and
-//! drop-downs, at the smallest window, in a large one and on a screen at 150 %, in the three themes
+//! the views, the panes, the File view, the Options pages, the ribbon's tabs, the menus and
+//! drop-downs of each and their menus in a menu, the menus of a right click (each control that has
+//! one declares it: `keyboard::with_menu`) and the tooltips, at the smallest window, in a large one and on a screen at 150 %, in the three themes
 //! and the languages the app offers. In each: no text cut or drawn over another, no control outside its window, the
 //! contrast of texts and controls, a name for each control (the `Named` plugin of the test
 //! windows), Escape closes it, and what scrolls scrolls from the keyboard.
@@ -243,6 +245,47 @@ fn ribbon(h: &mut Harness<'_, App>, tab: RTab) {
     h.state_mut().ribbon_tab = tab;
 }
 
+/// What opens over a surface: the place in the accessibility tree of the control that opens it, its name,
+/// and whether it is the menu of a right click on it (else of a press).
+type Way = (usize, String, bool);
+
+/// Opens `way`.
+fn go(h: &mut Harness<'_, App>, way: &Way) {
+    let (at, _, right) = way;
+    if !right {
+        push(h, *at);
+        return;
+    }
+    if let Some(n) = h.root().children_recursive().nth(*at) {
+        n.focus();
+    }
+    steps(h, 2);
+    for pressed in [true, false] {
+        let e = Event::Key {
+            key: Key::F10,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::SHIFT,
+        };
+        h.event_modifiers(e, Modifiers::SHIFT);
+    }
+    steps(h, 3);
+}
+
+/// What the menu or the list open over the window offers.
+pub(super) fn offered(h: &Harness<'_, App>) -> Vec<String> {
+    let Some(top) = over(h).into_iter().rfind(|l| l.order == Order::Foreground) else {
+        return Vec::new();
+    };
+    let names = ids(h, |r| egui::accessibility::is_input(r) && r != Role::ScrollBar);
+    h.ctx.viewport(|v| {
+        let mine = v.prev_pass.widgets.get_layer(top);
+        mine.filter_map(|w| names.get(&w.id.value()).map(|n| n.1.clone()))
+            .collect()
+    })
+}
+
 /// Presses the `at`th control of the window in the order of the accessibility tree.
 fn push(h: &mut Harness<'_, App>, at: usize) {
     if let Some(n) = h.root().children_recursive().nth(at) {
@@ -252,8 +295,14 @@ fn push(h: &mut Harness<'_, App>, at: usize) {
 }
 
 /// Where the menus and drop-downs of `s` are: the place of each control that opens one, found by
-/// pressing them in the English window.
-fn menus(h: &mut Harness<'_, App>, s: &Surface, loaded: &Loaded) -> Vec<(usize, String)> {
+/// pressing them in the English window; and the menus of a right click there, one of each kind (by what it
+/// offers, `kinds`: a row's is that of every row).
+fn menus(
+    h: &mut Harness<'_, App>,
+    s: &Surface,
+    loaded: &Loaded,
+    kinds: &mut BTreeSet<Vec<String>>,
+) -> Vec<Way> {
     let show = |h: &mut Harness<'_, App>| {
         restore(h, loaded);
         (s.show)(h);
@@ -276,14 +325,37 @@ fn menus(h: &mut Harness<'_, App>, s: &Surface, loaded: &Loaded) -> Vec<(usize, 
         let opens = a.role() == Role::ComboBox
             || (a.role() == Role::Button && (named.contains(name.as_str()) || name.ends_with(" options")));
         if opens && !a.is_disabled() {
-            out.push((i, name));
+            out.push((i, name, false));
+        }
+    }
+    let with: HashSet<u64> = crate::keyboard::with_menu::last(&h.ctx)
+        .into_iter()
+        .map(|id| id.value())
+        .collect();
+    let mut of_role: HashMap<Role, usize> = HashMap::new();
+    for (i, n) in h.root().children_recursive().enumerate() {
+        let a = n.accesskit_node();
+        if !with.contains(&a.locate().0.0) {
+            continue;
+        }
+        // (the rows of a long list have one menu: the first of them are asked)
+        let seen = of_role.entry(a.role()).or_default();
+        *seen += 1;
+        if *seen <= 12 {
+            out.push((
+                i,
+                format!("right click on {}", a.label().unwrap_or_default()),
+                true,
+            ));
         }
     }
     let mut kept = Vec::new();
-    for (i, name) in out {
-        push(h, i);
+    for way in out {
+        go(h, &way);
         if egui::Popup::is_any_open(&h.ctx) {
-            kept.push((i, name));
+            if !way.2 || kinds.insert(offered(h)) {
+                kept.push(way);
+            }
             egui::Popup::close_all(&h.ctx);
             steps(h, 1);
         } else {
@@ -324,7 +396,7 @@ fn arrows(h: &Harness<'_, App>) -> Vec<Rect> {
 }
 
 /// The texts of the last frame that are cut or drawn over another.
-fn texts(h: &Harness<'_, App>) -> BTreeSet<String> {
+pub(super) fn texts(h: &Harness<'_, App>) -> BTreeSet<String> {
     let page = h.state().placed.map(|p| p.rect);
     let shapes = flat(h);
     let strips = arrows(h);
@@ -426,7 +498,7 @@ fn texts(h: &Harness<'_, App>) -> BTreeSet<String> {
 
 /// The controls cut at the side by what holds them, or that stand outside their window or menu,
 /// and the windows outside the app. What a scroll area moves is not cut.
-fn outside(h: &Harness<'_, App>) -> BTreeSet<String> {
+pub(super) fn outside(h: &Harness<'_, App>) -> BTreeSet<String> {
     let screen = h.ctx.content_rect();
     let page = h.state().placed.map(|p| p.rect);
     let layers = over(h);
@@ -540,22 +612,110 @@ struct What {
     keys: bool,
 }
 
+/// The texts cut in a menu that opens from the menu over the window, and that menu out of the window: each item
+/// under the pointer in turn, none pressed.
+fn menus_in(h: &mut Harness<'_, App>) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let layers = |h: &Harness<'_, App>| {
+        let all = over(h).into_iter();
+        all.filter(|l| l.order == Order::Foreground).collect::<Vec<_>>()
+    };
+    let before = layers(h);
+    let Some(top) = before.last().copied() else {
+        return out;
+    };
+    let items: Vec<Rect> = h.ctx.viewport(|v| {
+        let mine = v.prev_pass.widgets.get_layer(top);
+        mine.filter(|w| w.sense.senses_click() && w.interact_rect.is_positive())
+            .map(|w| w.interact_rect)
+            .take(40)
+            .collect()
+    });
+    for r in items {
+        h.hover_at(r.center());
+        steps(h, 2);
+        if layers(h).len() > before.len() {
+            out.extend(texts(h));
+            out.extend(outside(h));
+        }
+    }
+    out
+}
+
+/// The tooltip of each control in sight, that is cut or out of the window.
+fn tips(h: &mut Harness<'_, App>) -> BTreeSet<String> {
+    h.ctx.all_styles_mut(|s| {
+        s.interaction.tooltip_delay = 0.0;
+        s.interaction.show_tooltips_only_when_still = false;
+    });
+    let page = h.state().placed.map(|p| p.rect);
+    let controls: Vec<Rect> = h.ctx.viewport(|v| {
+        let all = v.prev_pass.widgets.layers().flat_map(|(_, w)| w.iter());
+        all.filter(|w| w.sense.senses_click() && w.interact_rect.is_positive())
+            .map(|w| w.interact_rect)
+            .filter(|r| page.is_none_or(|p| !p.contains(r.center())))
+            .collect()
+    });
+    let screen = h.ctx.content_rect();
+    let mut out = BTreeSet::new();
+    for r in controls {
+        h.hover_at(r.center());
+        steps(h, 2);
+        let shown = |h: &Harness<'_, App>| -> Vec<Rect> {
+            let ids: Vec<_> = h.ctx.viewport(|v| {
+                let layers = v.prev_pass.widgets.layers();
+                // (egui keeps the name of a layer it no longer draws)
+                let tips = layers.filter(|(l, all)| l.order == Order::Tooltip && !all.is_empty());
+                tips.map(|(l, _)| l.id).collect()
+            });
+            let place = |id| h.ctx.memory(|m| m.area_rect(id));
+            ids.into_iter().filter_map(place).collect()
+        };
+        let mut over = shown(h);
+        // a tooltip takes its place once its size is known
+        if over.iter().any(|tip| !screen.expand(1.0).contains_rect(*tip)) {
+            steps(h, 2);
+            over = shown(h);
+        }
+        for tip in over {
+            let shapes = flat(h);
+            // its own texts, drawn after its ground: not those it lies over
+            let ground = shapes.iter().rposition(|(_, s)| match s {
+                Shape::Rect(g) => tip.expand(2.0).contains_rect(g.rect) && g.rect.width() > tip.width() - 4.0,
+                _ => false,
+            });
+            let mut said = shapes
+                .iter()
+                .skip(ground.unwrap_or_default())
+                .filter_map(|(clip, s)| match s {
+                    Shape::Text(t) if tip.contains_rect(t.visual_bounding_rect().intersect(*clip)) => Some(t),
+                    _ => None,
+                });
+            let text = said
+                .clone()
+                .next()
+                .map_or(String::new(), |t| short(t.galley.text()));
+            if !screen.expand(1.0).contains_rect(tip) {
+                out.insert(format!("a tooltip out of the app: {text:?} at {tip:?} for {r:?}"));
+            }
+            if said.any(|t| t.galley.elided) {
+                out.insert(format!("a tooltip cut: {text:?}"));
+            }
+        }
+    }
+    out
+}
+
 /// Shows `s` (and its menu at `menu`), and notes what is wrong with it.
-fn look(
-    h: &mut Harness<'_, App>,
-    s: &Surface,
-    menu: Option<&(usize, String)>,
-    what: What,
-    loaded: &Loaded,
-) -> Found {
+fn look(h: &mut Harness<'_, App>, s: &Surface, menu: Option<&Way>, what: What, loaded: &Loaded) -> Found {
     restore(h, loaded);
     h.ctx.all_styles_mut(|s| s.animation_time = 0.0);
     (s.show)(h);
     steps(h, 6);
     let mut name = s.name.clone();
-    if let Some((at, label)) = menu {
-        push(h, *at);
-        name = format!("{name} › {label}");
+    if let Some(way) = menu {
+        go(h, way);
+        name = format!("{name} › {}", way.1);
     }
     let mut out = Found::new();
     if what.words {
@@ -564,7 +724,14 @@ fn look(
                 |(place, start, _): &&(&str, &str, &str)| name.starts_with(place) && x.starts_with(start);
             KNOWN.iter().any(|k| hit(&k))
         };
-        for x in texts(h).into_iter().chain(outside(h)).filter(|x| !known(x)) {
+        let mut found = texts(h);
+        found.extend(outside(h));
+        if menu.is_some() {
+            found.extend(menus_in(h));
+        } else if !s.name.ends_with("(form)") {
+            found.extend(tips(h));
+        }
+        for x in found.into_iter().filter(|x| !known(x)) {
             out.insert(x, name.clone());
         }
     }
@@ -682,28 +849,23 @@ fn window(lang: Lang, theme: Brightness, size: Size, loaded: &Loaded) -> Harness
 }
 
 /// Every surface, with the menus of the places, found in the English window of `size`.
-fn surfaces(size: Size, loaded: &Loaded) -> Vec<(Surface, Vec<(usize, String)>)> {
+fn surfaces(size: Size, loaded: &Loaded) -> Vec<(Surface, Vec<Way>)> {
     let mut h = window(Lang::En, Brightness::Light, size, loaded);
     // the title row's and the Home tab's menus are the same everywhere
     let mut seen = BTreeSet::new();
+    let mut kinds = BTreeSet::new();
+    let of_dialogs = dialogs()
+        .into_iter()
+        .map(|d| surface(d.name, true, move |h| (d.open)(h.state_mut())));
     let mut out: Vec<_> = places()
         .into_iter()
+        .chain(of_dialogs)
         .map(|s| {
-            let mut m = if s.closes {
-                Vec::new()
-            } else {
-                menus(&mut h, &s, loaded)
-            };
-            m.retain(|(_, name)| name == "More options" || seen.insert(name.clone()));
+            let mut m = menus(&mut h, &s, loaded, &mut kinds);
+            m.retain(|(_, name, right)| *right || name == "More options" || seen.insert(name.clone()));
             (s, m)
         })
         .collect();
-    for d in dialogs() {
-        out.push((
-            surface(d.name, true, move |h| (d.open)(h.state_mut())),
-            Vec::new(),
-        ));
-    }
     out.extend(commands(&mut h, loaded).into_iter().map(|s| (s, Vec::new())));
     out
 }
@@ -719,7 +881,7 @@ fn said(e: &(dyn std::any::Any + Send)) -> String {
 /// Looks at the surfaces of `all` that `take` keeps (their place in the list), in `lang` and
 /// `theme`; a panic (a control without a name) is a finding.
 fn walk(
-    all: &[(Surface, Vec<(usize, String)>)],
+    all: &[(Surface, Vec<Way>)],
     size: Size,
     lang: Lang,
     theme: Brightness,
@@ -881,5 +1043,61 @@ fn the_palettes_commands_are_told_apart_in_every_language() {
         crate::palette::toggle(h.state_mut());
         steps(&mut h, 4);
         assert!(!over(&h).is_empty(), "{}: the palette is open", lang.tag());
+    }
+}
+
+/// G470: the pages of the File view with a list of their own fit the smallest window: the list is folded over
+/// its task, and nothing scrolls sideways.
+#[test]
+fn the_file_views_lists_fold_in_the_smallest_window() {
+    use crate::backstage::{Backstage, Page, Task};
+    let loaded = shop_snapshot();
+    for lang in Lang::all() {
+        let mut h = window(lang, Brightness::Light, SMALL, &loaded);
+        let open = Backstage::new(Page::Open);
+        let tasks = Task::ALL.map(|task| {
+            let mut bs = Backstage::new(Page::Export);
+            bs.task = task;
+            bs
+        });
+        for bs in std::iter::once(open).chain(tasks) {
+            let what = format!("{} {:?} {:?}", lang.tag(), bs.page, bs.task);
+            restore(&mut h, &loaded);
+            h.state_mut().backstage = Some(bs);
+            steps(&mut h, 4);
+            let all = h.root().children_recursive();
+            let bars = all.filter(|n| n.accesskit_node().role() == Role::ScrollBar);
+            let across = bars.map(|n| n.rect()).find(|r| r.width() > r.height());
+            let wide: Vec<_> = h
+                .root()
+                .children_recursive()
+                .filter(|n| n.accesskit_node().raw_bounds().is_some() && n.rect().right() > SMALL.0 - 36.0)
+                .map(|n| (n.accesskit_node().role(), n.accesskit_node().label(), n.rect()))
+                .collect();
+            assert_eq!(across, None, "{what}: {wide:?}");
+        }
+        // the list picks a task, as the rows of a wide window do
+        let list = h.state().lang.t("Export", "Exporter");
+        let at = |h: &Harness<'_, App>, name: &str| {
+            let mut all = h.root().children_recursive().enumerate();
+            let role = |r: Role| matches!(r, Role::ComboBox | Role::Button);
+            all.position(|(_, n)| {
+                let a = n.accesskit_node();
+                role(a.role()) && a.label().as_deref() == Some(name)
+            })
+        };
+        let combo = h
+            .root()
+            .children_recursive()
+            .position(|n| {
+                let a = n.accesskit_node();
+                a.role() == Role::ComboBox && a.label().as_deref() == Some(list)
+            })
+            .unwrap_or_else(|| panic!("{}: no list", lang.tag()));
+        push(&mut h, combo);
+        let first = Task::ALL[0].label(h.state().lang);
+        let row = at(&h, first).unwrap_or_else(|| panic!("{}: no `{first}`", lang.tag()));
+        push(&mut h, row);
+        assert_eq!(h.state().backstage.as_ref().map(|b| b.task), Some(Task::ALL[0]));
     }
 }

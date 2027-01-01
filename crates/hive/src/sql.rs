@@ -3,17 +3,18 @@
 //! references document alike: backtick identifiers (a backtick doubled), `'…'` literals with
 //! backslash escapes, `DATE 'yyyy-mm-dd'`, `TRUE`/`FALSE`, `LIMIT n`, `ORDER BY … NULLS
 //! FIRST`/`NULLS LAST`, left joins of subqueries and `GROUP BY` with `SUM`, `MIN`, `MAX` and
-//! `COUNT`. Text columns never fold a comparison (BIcraft does not compare text as these
-//! engines do in every case). See docs/formats/hiveserver2.md.
+//! `COUNT`. They compare texts by their bytes, as M does, but for a `CHAR`, and for a column of Spark with a
+//! collation ([`plain_texts`]). See docs/formats/hiveserver2.md.
 //!
 //! Role: write sql
 
 #[cfg(test)]
 use bicraft_data::connect::Pred;
 use bicraft_data::connect::{
-    AggFn, CmpOp, Grouping, ListFn, Literal, RemoteColumn, RemoteQuery, RemoteType, RowKind, RowSql,
+    AggFn, CmpOp, Grouping, ListFn, Literal, RemoteColumn, RemoteQuery, RemoteType, RemoteValue, RowKind,
+    RowSql,
 };
-use bicraft_data::sql_text::{self, Dialect, find_column};
+use bicraft_data::sql_text::{self, Dialect, find_column, one_zero};
 
 use crate::Flavor;
 
@@ -40,7 +41,7 @@ fn literal(v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
         Literal::Int(n) => n.to_string(),
-        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) => {
+        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) | Literal::Fraction { .. } => {
             return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into());
         }
         Literal::Text(t) => text_literal(t)?,
@@ -58,11 +59,24 @@ struct Hive {
     flavor: Flavor,
     /// The columns in scope that hold doubles.
     doubles: Vec<String>,
+    /// Those that hold texts.
+    texts: Vec<String>,
+}
+
+/// The text `operand` as it is for Spark, which compares a `CHAR` with a shorter constant, or a shorter `CHAR`, as if that
+/// one were filled with spaces, and does not say which columns are one.
+fn as_it_is(operand: &str) -> String {
+    format!("concat({operand}, '')")
 }
 
 impl Hive {
     fn double(&self, column: &str) -> bool {
         self.doubles.iter().any(|c| c == column)
+    }
+
+    /// Whether `column` may be a `CHAR` of Spark ([`as_it_is`]).
+    fn padded(&self, column: &str) -> bool {
+        self.flavor == Flavor::Spark && self.texts.iter().any(|c| c == column)
     }
 
     /// Whether `column` holds a double of Hive, whose `-0.0` is not `0.0` for a sort or a group, and whose extremes pass a `NaN` over or keep it by the way they are computed
@@ -74,12 +88,6 @@ impl Hive {
     /// Whether the extremes of the double `column` are written so that they take `NaN` as M does.
     fn extremes(&self, column: &str) -> bool {
         self.flavor != Flavor::Spark && self.double(column)
-    }
-
-    /// The double `column` with one zero (Hive's optimiser takes `x + 0` for `x`).
-    fn one_zero(column: &str) -> String {
-        let c = ident(column);
-        format!("CASE WHEN ABS({c}) = 0 THEN CAST(0 AS DOUBLE) ELSE {c} END")
     }
 
     /// Whether the double `column` is no number.
@@ -108,8 +116,9 @@ impl Dialect for Hive {
     }
 
     fn scope(&mut self, columns: &[RemoteColumn]) {
-        let double = |c: &&RemoteColumn| c.ty == RemoteType::Double;
-        self.doubles = columns.iter().filter(double).map(|c| c.name.clone()).collect();
+        self.doubles = sql_text::doubles(columns);
+        let texts = columns.iter().filter(|c| c.ty == RemoteType::Text);
+        self.texts = texts.map(|c| c.name.clone()).collect();
     }
 
     /// Hive refuses to compare a `BIGINT` with a `DOUBLE` (4.2.1, `hive.strict.checks.type.safety`, on by
@@ -127,37 +136,68 @@ impl Dialect for Hive {
     /// only zero is `-0.0` (observed on 2026-12-31).
     fn operand(&self, column: &str, value: &Literal) -> String {
         match value {
-            Literal::Int(0) if self.double(column) => Self::one_zero(column),
+            Literal::Int(0) if self.double(column) => one_zero(&ident(column)),
             _ => ident(column),
+        }
+    }
+
+    /// (The bare comparison beside the exact one is what the source skips parts of its files by.)
+    fn equal(&self, column: &str, operand: &str, constant: &str) -> String {
+        if self.padded(column) {
+            format!("({operand} = {constant} AND {} = {constant})", as_it_is(operand))
+        } else {
+            format!("{operand} = {constant}")
+        }
+    }
+
+    fn unlike(&self, column: &str, operand: &str) -> String {
+        if self.padded(column) {
+            as_it_is(operand)
+        } else {
+            operand.to_string()
+        }
+    }
+
+    fn joined_key(&self, key: String, ty: RemoteType) -> String {
+        match (self.flavor, ty) {
+            (Flavor::Spark, RemoteType::Text) => as_it_is(&key),
+            // (Hive joins no `-0.0` with a `0.0`: 4.2.1, observed on 2027-01-01)
+            (Flavor::HiveLlap | Flavor::AzureHiveLlap, RemoteType::Double) => one_zero(&key),
+            _ => key,
         }
     }
 
     fn one_of(&self, column: &str, operand: &str, constants: &[String]) -> String {
         let zero = self.double(column) && constants.iter().any(|c| c == "0");
         let operand = if zero {
-            Self::one_zero(column)
+            one_zero(&ident(column))
         } else {
             operand.to_string()
         };
-        format!("{operand} IN ({})", constants.join(", "))
+        let list = constants.join(", ");
+        if self.padded(column) {
+            format!("({operand} IN ({list}) AND {} IN ({list}))", as_it_is(&operand))
+        } else {
+            format!("{operand} IN ({list})")
+        }
     }
 
     /// `NaN` is over every number there (observed on Spark 4.3.0 and Hive 4.2.1), and over none for M.
     fn ordered(&self, column: &str, op: CmpOp, comparison: String) -> String {
-        if matches!(op, CmpOp::Gt | CmpOp::Ge) && self.double(column) {
-            format!("({comparison} AND NOT {})", self.no_number(column))
+        if self.double(column) {
+            sql_text::over_numbers(op, comparison, || format!("NOT {}", self.no_number(column)))
         } else {
             comparison
         }
     }
 
     fn grouped_as(&self, column: &str) -> Option<String> {
-        self.odd(column).then(|| Self::one_zero(column))
+        self.odd(column).then(|| one_zero(&ident(column)))
     }
 
     fn sort_key(&self, column: &str, _descending: bool, word: &str) -> String {
         if self.odd(column) {
-            format!("{} {word}", Self::one_zero(column))
+            format!("{} {word}", one_zero(&ident(column)))
         } else if self.flavor == Flavor::Impala && self.double(column) {
             // (Impala 4.5.3 puts `NaN` before every number)
             format!("{} {word}, {} {word}", self.no_number(column), ident(column))
@@ -184,6 +224,7 @@ pub fn select(
         &mut Hive {
             flavor,
             doubles: Vec::new(),
+            texts: Vec::new(),
         },
         &unlimited,
         table,
@@ -202,7 +243,7 @@ pub fn select(
 /// `SELECT keys, aggregates FROM table [WHERE …] GROUP BY keys`: sums of `TINYINT`, `SMALLINT`
 /// and `INT` columns are taken as `BIGINT`; without keys, `HAVING COUNT(*) > 0` (no row for no
 /// rows, as M). A row expression computes in `BIGINT`, in `DOUBLE` when a double is among its
-/// parts, or in exact decimals.
+/// parts, or in exact decimals; those of M's own sums never in `BIGINT` ([`RemoteQuery::wide_sums`]).
 fn grouped(
     d: &mut Hive,
     q: &RemoteQuery,
@@ -224,6 +265,9 @@ fn grouped(
                 let c = find_column(columns, c)?;
                 if matches!(c.ty, RemoteType::Int8 | RemoteType::Int16 | RemoteType::Int32) {
                     format!("SUM(CAST({} AS BIGINT))", ident(&c.name))
+                } else if q.wide_sums && c.ty == RemoteType::Int64 {
+                    // (a sum of `BIGINT` past one is an error of Spark, and another number of Hive and Impala)
+                    format!("SUM(CAST({} AS DECIMAL(38, 0)))", ident(&c.name))
                 } else {
                     format!("SUM({})", ident(&c.name))
                 }
@@ -250,6 +294,11 @@ fn grouped(
                 let kind = e
                     .kind(&|c| columns.iter().find(|x| x.name == c).map(|x| x.ty))
                     .ok_or("a row expression the source would not compute as the model does")?;
+                // M computes whole numbers as doubles, which overflow nothing
+                let kind = match kind {
+                    RowKind::Whole if q.wide_sums => RowKind::Double,
+                    kind => kind,
+                };
                 let value = |c: &str, ty: RemoteType, kind: RowKind| match (kind, ty) {
                     (RowKind::Double, _) => format!("CAST({} AS DOUBLE)", ident(c)),
                     (_, RemoteType::Decimal) => ident(c),
@@ -271,9 +320,12 @@ fn grouped(
                     ten_thousandth: "0.0001",
                     function: &|f| f,
                     text: &text_literal,
-                    text_column: &|c: &RemoteColumn| ident(&c.name),
+                    text_column: &|c: &RemoteColumn| d.unlike(&c.name, &ident(&c.name)),
+                    date: &literal,
+                    date_column: &|c: &RemoteColumn| ident(&c.name),
                     nan: "",
                     wide_int: "",
+                    wide_decimal: "",
                 };
                 let e = format!("{}({})", f.sql(), e.sql_typed(kind, columns, &w, &int)?);
                 if kind == RowKind::Whole && *f == ListFn::Sum {
@@ -314,10 +366,26 @@ pub fn columns(table: &str) -> String {
     format!("SELECT * FROM {table} LIMIT 0")
 }
 
+/// The statement by which Spark (3.0 and later) says the types of a table's columns as they are written: `string`, or
+/// `string collate UNICODE_CI`, which the description of an answer does not tell apart.
+pub fn types(table: &str) -> String {
+    format!("DESCRIBE QUERY SELECT * FROM {table}")
+}
+
+/// The names of the columns that `rows`, the answer to [`types`], says are texts compared by their bytes.
+pub fn plain_texts(rows: &[Vec<RemoteValue>]) -> Vec<&str> {
+    rows.iter()
+        .filter_map(|row| match row.as_slice() {
+            [RemoteValue::Text(name), RemoteValue::Text(ty), ..] if ty == "string" => Some(name.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bicraft_data::connect::{Aggregate, Join, JoinKey, SortKey};
+    use bicraft_data::connect::{Aggregate, Join, JoinKey, RowExpr, SortKey};
 
     fn col(name: &str, ty: RemoteType) -> RemoteColumn {
         RemoteColumn {
@@ -382,6 +450,40 @@ mod tests {
         assert!(hive.ends_with(&format!("GROUP BY {zero}")), "{hive}");
     }
 
+    /// A sum that M makes past 64 bits is a number, where Spark fails and the others give another one.
+    #[test]
+    fn wide_sums_are_not_cut_to_64_bits() {
+        let product = RowExpr::Mul(
+            Box::new(RowExpr::Column("n".into())),
+            Box::new(RowExpr::Column("n".into())),
+        );
+        let agg = |name: &str, function: AggFn| Aggregate {
+            name: name.into(),
+            function,
+        };
+        let mut q = RemoteQuery {
+            group: Some(Grouping {
+                keys: vec![],
+                aggregates: vec![
+                    agg("s", AggFn::Sum("n".into())),
+                    agg("p", AggFn::Row(ListFn::Sum, product)),
+                ],
+            }),
+            wide_sums: true,
+            ..Default::default()
+        };
+        let sql =
+            |q: &RemoteQuery| select(Flavor::Spark, q, "t", &[col("n", RemoteType::Int64)], &[]).unwrap();
+        let wide = sql(&q);
+        assert!(wide.contains("SUM(CAST(`n` AS DECIMAL(38, 0)))"), "{wide}");
+        assert!(
+            wide.contains("SUM(CAST(`n` AS DOUBLE) * CAST(`n` AS DOUBLE))"),
+            "{wide}"
+        );
+        q.wide_sums = false;
+        assert!(sql(&q).starts_with("SELECT SUM(`n`) AS `s`, CAST(SUM(CAST(`n` AS BIGINT) *"));
+    }
+
     /// Hive compares no `BIGINT` with a `DOUBLE`.
     #[test]
     fn a_large_whole_constant_beside_a_double_is_one() {
@@ -439,7 +541,7 @@ mod tests {
         assert_eq!(
             select(Flavor::Spark, &q, "`s`.`t`", &cols(), &[]).unwrap(),
             "SELECT `day`, `id` FROM `s`.`t` WHERE (`id` <> -3 OR `id` IS NULL) AND `day` >= DATE '2026-01-02' \
-             AND `na``me` IN ('O\\'B\\\\') ORDER BY `day` DESC NULLS LAST LIMIT 10"
+             AND (`na``me` IN ('O\\'B\\\\') AND concat(`na``me`, '') IN ('O\\'B\\\\')) ORDER BY `day` DESC NULLS LAST LIMIT 10"
         );
         let none = RemoteQuery {
             limit: Some(0),

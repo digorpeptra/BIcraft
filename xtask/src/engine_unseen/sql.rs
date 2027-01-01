@@ -18,6 +18,8 @@
 pub mod added;
 #[path = "compose_sql.rs"]
 pub mod composed;
+#[path = "mixed_sql.rs"]
+pub mod mixed;
 
 use std::collections::BTreeMap;
 
@@ -1194,7 +1196,8 @@ impl Writer<'_> {
         );
         let order = format!("a0 DESC NULLS LAST, {}", by_keys(&shown));
         // `TOPN` keeps every row equal to its last one. Where the columns shown can tell the rows apart there is none;
-        // elsewhere the rows down to the number of the last one are ranked
+        // elsewhere the rows down to the number of the last one are ranked, or all of them when that one is blank: a
+        // filter can leave fewer numbers than rows asked for
         let mut kinds = 1u64;
         for c in shown.iter().chain([&x]) {
             kinds = kinds.saturating_mul(Model::distinct_of(self.table(c.0)?, self.column(*c)?));
@@ -1203,10 +1206,16 @@ impl Writer<'_> {
             return Ok(format!("{rows} ORDER BY {order} LIMIT {most}"));
         }
         let keys: String = (0..shown.len()).map(|i| format!("g{i}, ")).collect();
+        let c = self.column(x)?;
+        let blank = if a.kind != Kind::RowsOver && (c.blanks > 0 || c.blanks_by.is_some()) {
+            format!(" OR (SELECT COUNT(a0) FROM f) < {most}")
+        } else {
+            String::new()
+        };
         Ok(format!(
             "WITH f AS ({rows}) SELECT {keys}a0 FROM (SELECT {keys}a0, RANK() OVER (ORDER BY {order}) AS n FROM f \
-             WHERE a0 >= (SELECT MIN(a0) FROM (SELECT a0 FROM f ORDER BY a0 DESC NULLS LAST LIMIT {most}) AS t)) AS r \
-             WHERE n <= {most} ORDER BY {order}"
+             WHERE a0 >= (SELECT MIN(a0) FROM (SELECT a0 FROM f ORDER BY a0 DESC NULLS LAST LIMIT {most}) AS t){blank}) \
+             AS r WHERE n <= {most} ORDER BY {order}"
         ))
     }
 
@@ -1855,6 +1864,39 @@ mod tests {
         (a.kind, a.id) = (Kind::TopRows, 0);
         let all = texts(&m, 0, &a, Dialect::DuckDb).unwrap().all;
         assert!(all.iter().any(|t| t.contains("RANK()")));
+    }
+
+    /// `TOPN` gives the rows without a number too when fewer have one than it is asked for: the text that ranks
+    /// must not stop at the least number there.
+    #[test]
+    fn the_largest_rows_keep_the_blank_ones_when_numbers_are_few() {
+        let mut seen = [0; 2];
+        for m in models::KINDS.iter().filter_map(|k| models::model(k, 5, 100_000)) {
+            for (at, v) in m.views.iter().enumerate() {
+                for num in 0..v.nums.len() {
+                    let w = Writer {
+                        m: &m,
+                        dialect: Dialect::DuckDb,
+                        early: Early::Never,
+                        listed: false,
+                    };
+                    let c = w.column(w.place(&v.nums[num].column).unwrap()).unwrap();
+                    let blank = c.blanks > 0 || c.blanks_by.is_some();
+                    let mut a = asks::queries(m.kind, &m.views, 5).remove(0).1;
+                    (a.kind, a.num) = (Kind::TopRows, num);
+                    for d in Dialect::ALL {
+                        let all = texts(&m, at, &a, d).unwrap().all;
+                        let ranked: Vec<_> = all.iter().filter(|t| t.contains("RANK()")).collect();
+                        assert!(!ranked.is_empty(), "{all:?}");
+                        for t in ranked {
+                            assert_eq!(t.contains("COUNT(a0)"), blank, "{}: {t}", m.kind);
+                            seen[usize::from(blank)] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(seen.iter().all(|n| *n > 0), "{seen:?}");
     }
 
     /// The facts of a member its table lacks have to stay, under the blank: only an outer join keeps

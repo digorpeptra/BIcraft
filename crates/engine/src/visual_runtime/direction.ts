@@ -49,6 +49,16 @@ export function baseDirection(s: string): "ltr" | "rtl" {
     return "ltr";
 }
 
+/**
+ * A text read from right to left with the sign of each number at its left (`-1.50 ج.م.`): a browser
+ * takes a sign that no digit comes before for punctuation and puts it after the digits, unless an
+ * invisible mark comes first, as in CLDR's Arabic and Hebrew number patterns. The renderer does the
+ * same (crates/render/src/bidi.rs `signs`).
+ */
+export function signsKept(s: string): string {
+    return s.replace(/(^|[^\p{L}\p{N}])([-+\u2212](?=[0-9#°‰\p{Sc}]))/gu, "$1\u200e$2");
+}
+
 /** A primitive of a visual `w` pixels wide on the other side of it. */
 function mirrored(p: any, w: number): any {
     const q: any = Object.assign({}, p);
@@ -58,6 +68,10 @@ function mirrored(p: any, w: number): any {
             q.x = flip(p.x + p.w);
             if (p.sq === "l" || p.sq === "r") {
                 q.sq = p.sq === "l" ? "r" : "l";
+                // (a hard shadow stays short of the value, on its new side)
+                if (p.cast && !(p.cast.b > 0)) {
+                    q.cast = Object.assign({}, p.cast, { x: q.sq === "l" ? Math.min(p.cast.x, 0) : Math.max(p.cast.x, 0) });
+                }
             }
             break;
         case "line":

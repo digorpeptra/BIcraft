@@ -56,3 +56,36 @@ fn the_evaluations_between_start_and_stop_are_recorded() {
     let v = run(&mut s, "query.start_diagnostics", json!({}));
     assert_eq!(v["evaluations"], json!([]));
 }
+
+/// A refresh records each query it runs, in a project and in a PBIX: a partition of a table that has
+/// several by its name, a failure with its reason, and nothing once stopped.
+#[test]
+fn a_refresh_records_the_queries_it_runs() {
+    let dir = crate::tempdir::TempDir::new("refresh-diagnostics");
+    for file in ["project/Sales.pbip", "Sales.pbix"] {
+        let path = dir.path().join(file);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let mut s = Session::new();
+        run(&mut s, "model.new", json!({"name": "M"}));
+        run(
+            &mut s,
+            "query.apply",
+            json!({"queries": [{"name": "Sales", "expression": M}], "loads": [{"name": "Sales", "load": true}]}),
+        );
+        run(&mut s, "file.save_as", json!({"path": path}));
+        run(&mut s, "query.start_diagnostics", json!({}));
+        run(&mut s, "model.refresh", json!({"full": true}));
+        let v = run(&mut s, "query.stop_diagnostics", json!({}));
+        let e = v["evaluations"].as_array().unwrap();
+        assert_eq!(e.len(), 1, "{file}: {v}");
+        assert_eq!(
+            (&e[0]["for"], &e[0]["query"], &e[0]["partition"], &e[0]["rows"]),
+            (&json!("refresh"), &json!("Sales"), &Value::Null, &json!(2)),
+            "{file}"
+        );
+        run(&mut s, "model.refresh", json!({"full": true}));
+        assert_eq!(run(&mut s, "query.diagnostics", json!({})), v);
+    }
+}

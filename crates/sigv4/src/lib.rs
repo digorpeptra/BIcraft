@@ -54,7 +54,7 @@ const MAX_HEADERS: usize = 64;
 
 /// AWS access key credentials: the access key id, the secret access key and, for temporary
 /// credentials, the session token. `Debug` shows none of them.
-#[derive(Clone)]
+#[derive(Clone, Hash)]
 pub struct AccessKey {
     id: Arc<str>,
     secret: Arc<str>,
@@ -121,36 +121,14 @@ impl std::fmt::Debug for AccessKey {
 /// `text` URI-encoded as SigV4 asks: every byte but `A-Z a-z 0-9 - . _ ~` as `%XX` (upper-case
 /// hex), `/` kept unless `encode_slash` (kept in an object key's path, encoded in a query value).
 pub fn uri_encode(text: &str, encode_slash: bool) -> String {
-    let mut out = String::with_capacity(text.len());
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') || (b == b'/' && !encode_slash)
-        {
-            out.push(char::from(b));
-        } else {
-            out.push('%');
-            out.push(hex_digit(b >> 4));
-            out.push(hex_digit(b & 0x0f));
-        }
-    }
-    out
-}
-
-fn hex_digit(n: u8) -> char {
-    char::from(if n < 10 { b'0' + n } else { b'A' + (n - 10) })
-}
-
-/// `bytes` as lower-case hex.
-pub fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
-    for b in bytes {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
+    bicraft_env::encode::percent(text, |b| {
+        bicraft_env::encode::unreserved(b) || (b == b'/' && !encode_slash)
+    })
 }
 
 /// The lower-case hex SHA-256 of `bytes` (a payload's hash).
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    hex(digest::digest(&digest::SHA256, bytes).as_ref())
+    bicraft_env::encode::hex(digest::digest(&digest::SHA256, bytes).as_ref())
 }
 
 /// One request to sign.
@@ -340,7 +318,7 @@ pub struct Signed {
 pub fn sign(key: &AccessKey, scope: &Scope<'_>, req: &Request<'_>) -> Result<Signed, String> {
     let (canonical, signed_headers) = canonical_request(req)?;
     let sts = string_to_sign(scope, &canonical)?;
-    let signature = hex(&mac(&signing_key(key, scope)?, &sts));
+    let signature = bicraft_env::encode::hex(&mac(&signing_key(key, scope)?, &sts));
     Ok(Signed {
         authorization: format!(
             "{ALGORITHM} Credential={}/{},SignedHeaders={signed_headers},Signature={signature}",

@@ -1,4 +1,4 @@
-//! A report that turns its pages by itself (docs/dev/desktop.md, "Pages that turn by themselves"), for a
+//! A report that turns its pages by itself (docs/dev/interface.md, "Pages that turn by themselves"), for a
 //! screen on a wall: the report alone, full screen where the system lets it, its pages one after the
 //! other in a loop. Started from the View tab or the reading view, with Ctrl+Shift+F, by the address
 //! (`?play=20s`, [`from_query`]), `bicraft --play` or `bicraft-cli view --play`.

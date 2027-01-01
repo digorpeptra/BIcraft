@@ -20,7 +20,7 @@
 
 use base64::Engine;
 use bicraft_data::connect::{
-    ConnectError, ConnectErrorKind, RemoteColumn, RemoteRows, RemoteType, RemoteValue,
+    ConnectError, ConnectErrorKind, RemoteColumn, RemoteRows, RemoteType, RemoteValue, ticks_below,
 };
 use roxmltree::Node;
 
@@ -219,6 +219,7 @@ pub fn value(text: &str, ty: RemoteType, xsi: Option<&str>) -> Result<RemoteValu
                 day,
                 millis: time(clock.strip_suffix('Z').unwrap_or(clock)).ok_or_else(bad)?,
             }
+            .finer(ticks_below(clock))
         }
         RemoteType::Date => {
             let (year, month, day) = date(t.strip_suffix('Z').unwrap_or(t)).ok_or_else(bad)?;
@@ -226,11 +227,12 @@ pub fn value(text: &str, ty: RemoteType, xsi: Option<&str>) -> Result<RemoteValu
         }
         RemoteType::Time => RemoteValue::Time {
             millis: time(t.strip_suffix('Z').unwrap_or(t)).ok_or_else(bad)?,
-        },
+        }
+        .finer(ticks_below(t)),
         RemoteType::Binary => {
             let compact: String = t.chars().filter(|c| !c.is_ascii_whitespace()).collect();
             let bytes = if xsi.is_some_and(|x| x.ends_with("hexBinary")) {
-                hex(&compact).ok_or_else(bad)?
+                bicraft_env::encode::unhex(&compact).ok_or_else(bad)?
             } else {
                 base64::engine::general_purpose::STANDARD
                     .decode(compact.as_bytes())
@@ -240,16 +242,6 @@ pub fn value(text: &str, ty: RemoteType, xsi: Option<&str>) -> Result<RemoteValu
         }
         RemoteType::DateTimeZone => return Err(bad()),
     })
-}
-
-fn hex(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
-        return None;
-    }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| s.get(i..i + 2).and_then(|b| u8::from_str_radix(b, 16).ok()))
-        .collect()
 }
 
 fn num<T: std::str::FromStr>(s: &str, len: usize) -> Option<T> {

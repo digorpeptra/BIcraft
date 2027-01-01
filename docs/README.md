@@ -54,8 +54,8 @@ A preview: read [the limits](limits.md) first.
 |---|---|
 | [Contributing](../CONTRIBUTING.md) | How do I build, check and send a change? |
 | [Architecture](dev/architecture.md) | Which part does what? |
-| [`dev/`](dev/) | How do the engine, the drawing, the interface and the checks work? |
+| [The code, in order](dev/README.md) | How do the engine, the memory, the interface, the drawing and the checks work? Ten facts to know first. |
 | [`formats/`](formats/) | What is in each file format and data source? |
-| [Roadmap](../ROADMAP.md) and [known gaps](gaps.md) | What comes next, and what is missing? |
+| [Roadmap](../ROADMAP.md), [our own ideas](own-ideas.md), [where BIcraft stands](standing.md) and [known gaps](gaps.md), [each in full](gaps-open.md) | What comes next, how near is Power BI Desktop, and what is missing? |
 | [Translating](dev/translating.md) | How do I correct or add a language? |
 | [Changelog](../CHANGELOG.md) and [`history/`](history/) | What changed, and when? |

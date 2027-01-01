@@ -17,7 +17,6 @@ use bicraft_data::m::sources::{Form, Part, source_calls};
 use serde_json::{Value, json};
 
 use crate::Session;
-use crate::mquery::is_m;
 use crate::params::{allow, opt_bool, str_param};
 
 /// Most queries in one graph.
@@ -44,12 +43,7 @@ fn model_queries(s: &Session) -> Result<Vec<Q>, String> {
     let model = crate::commands::model(s)?;
     let mut out = Vec::new();
     for t in &model.tables {
-        if let Some(m) = t
-            .partitions
-            .iter()
-            .find(|x| is_m(&x.source_type))
-            .and_then(|x| x.expression.clone())
-        {
+        if let Some(m) = crate::refresh_policy::table_query(t) {
             out.push(Q {
                 name: t.name.clone(),
                 m,

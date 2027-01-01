@@ -423,6 +423,107 @@ fn a_line_area_plus_is_read_from_anywhere_in_its_plot() {
     }
 }
 
+/// Past the points drawn one by one, the lines are read between them all the same: the day nearest in x, each
+/// series' value there; and in high contrast the tooltip's dots have the colours the lines are painted in.
+#[test]
+fn a_line_of_thousands_of_points_is_read_between_them() {
+    let rows: Vec<Value> = (0..4_000)
+        .map(|i| json!([i, if i % 2 == 0 { "A" } else { "B" }, i]))
+        .collect();
+    let v = |direction: &str| {
+        json!({"name": "c", "type": "bicraftLineArea", "x": 10, "y": 10, "width": 640, "height": 360,
+            "chart_pack": {"kind": "linearea", "options": {"styleDirection": direction}},
+            "data": {"status": "ok", "columns": [
+                {"name": "Day", "role": "axis", "kind": "column", "data_type": "int64"},
+                {"name": "Site", "role": "series", "kind": "column", "data_type": "string"},
+                {"name": "Sales", "role": "value", "kind": "measure"}], "rows": rows}})
+    };
+    for direction in ["ltr", "rtl"] {
+        let img = drawn(json!([v(direction)]));
+        let (x, y, w, h) = img.plots[0].area;
+        let at = |share: f32, down: f32| -> (i64, usize) {
+            let read = img.hover(x + w * share, y + h * down).unwrap();
+            let (head, rows, _) = read.tip();
+            assert!(!rows.is_empty() && !read.stop.unwrap().1.dots.is_empty());
+            (head.unwrap().replace(',', "").parse().unwrap(), rows.len())
+        };
+        let (a, b) = (at(0.25, 0.1).0, at(0.75, 0.9).0);
+        let (a, b) = if direction == "ltr" { (a, b) } else { (b, a) };
+        assert!(
+            (800..1_200).contains(&a) && (2_800..3_200).contains(&b),
+            "{direction} {a} {b}"
+        );
+        // (one category every half pixel, not each of the four thousand)
+        let n = img.plots[0].stops.len();
+        assert!(n > 300 && n < 2_000, "{n}");
+    }
+    let s = json!({"version": 1, "model": {"tables": []}, "report": {"theme": null, "pages": [
+        {"name": "p1", "width": 700, "height": 400, "visuals": [v("ltr"), two_lines("lineChart")]}]}});
+    for plot in &page(&s, true).plots {
+        for stop in &plot.stops {
+            let marks: Vec<_> = stop.marks.iter().flatten().copied().collect();
+            assert_eq!(marks, stop.dots.iter().map(|d| d.1).collect::<Vec<_>>());
+        }
+    }
+}
+
+/// The Spec visual's lines and areas are read from anywhere in their plot, each small multiple in its own; a bar
+/// keeps its own tooltip.
+#[test]
+fn a_specs_lines_are_read_from_anywhere_in_their_plot() {
+    let v = |marks: Value, facet: bool, style: Value| {
+        let mut columns = json!([{"name": "Month", "role": "category", "kind": "column", "data_type": "string"},
+            {"name": "Sales", "role": "values", "kind": "measure"}, {"name": "Goal", "role": "values", "kind": "measure"}]);
+        let mut rows = json!([["Jan", 1, 4], ["Feb", 2, 5], ["Mar", 3, 6]]);
+        if facet {
+            columns = json!([columns[0], {"name": "Site", "role": "facet", "kind": "column", "data_type": "string"}, columns[1], columns[2]]);
+            rows = json!([
+                ["Jan", "A", 1, 4],
+                ["Feb", "A", 2, 5],
+                ["Jan", "B", 7, 4],
+                ["Feb", "B", 8, 5]
+            ]);
+        }
+        json!({"name": "s", "type": "bicraftSpecVisual7F3A9C2E5B1D4E6F8A0C2B4D", "x": 10, "y": 10, "width": 640, "height": 360,
+            "spec": {"version": 1, "marks": marks, "style": style},
+            "data": {"status": "ok", "columns": columns, "rows": rows}})
+    };
+    let lines = json!([{"type": "line", "y": "value", "name": "Sales"}, {"type": "area", "y": "value.1", "name": "Goal"}]);
+    for (direction, near) in [("ltr", "Jan"), ("rtl", "Mar")] {
+        let img = drawn(json!([v(lines.clone(), false, json!({"direction": direction}))]));
+        assert_eq!(img.plots.len(), 1, "{direction}");
+        let (_, rows) = read_at(&img, 0, 0, 0.4);
+        let want = [("Month", near), ("Sales", if near == "Jan" { "1" } else { "3" })];
+        assert_eq!(
+            rows[..2],
+            want.map(|(a, b)| (a.to_string(), b.to_string())),
+            "{direction}"
+        );
+        let stop = &img.plots[0].stops[0];
+        assert_eq!((rows.len(), stop.dots.len()), (3, 2), "{direction}");
+        let (x, y, w, h) = img.plots[0].area;
+        assert!(
+            stop.x > x && stop.x < x + w && stop.dots.iter().all(|d| d.0 >= y - 0.5 && d.0 <= y + h + 0.5)
+        );
+    }
+    let img = drawn(json!([v(lines, true, json!({}))]));
+    assert_eq!(img.plots.len(), 2);
+    for (p, want) in [(0, "2"), (1, "8")] {
+        let (_, rows) = read_at(&img, p, 0, 0.7);
+        assert!(rows.contains(&("Sales".into(), want.into())), "{rows:?}");
+    }
+    let both = json!([{"type": "bar", "y": "value.1", "name": "Goal"}, {"type": "line", "y": "value", "name": "Sales"}]);
+    let img = drawn(json!([v(both, false, json!({}))]));
+    let bar = img
+        .hits
+        .iter()
+        .find(|h| matches!(h.shape, HitShape::Rect { .. }) && !h.tip.is_empty())
+        .unwrap();
+    let (bx, by, bw, bh) = bar.shape.bounds();
+    assert!(img.hover(bx + bw / 2.0, by + bh * 0.9).unwrap().stop.is_none());
+    assert!(img.hover(bx + bw + 3.0, by + bh * 0.9).unwrap().stop.is_some());
+}
+
 /// A chart turned from right to left (G256) is read where it is drawn: its first category at the
 /// right, each point's own region on its category's line.
 #[test]
@@ -511,4 +612,77 @@ fn a_long_line_keeps_what_it_selects_once() {
             "{share}"
         );
     }
+}
+
+/// Over ten thousand points the pointer looks at the few around it, and finds the one on top: counted, not timed.
+#[test]
+fn the_pointer_looks_at_the_points_around_it_alone() {
+    let rows: Vec<Value> = (0..10_000)
+        .map(|i| json!([format!("P{i}"), i * 7919 % 10_007, i * 104_729 % 9_973]))
+        .collect();
+    let columns = json!([
+        {"name": "K", "role": "Category", "kind": "column", "data_type": "string"},
+        {"name": "X", "role": "X", "kind": "measure", "data_type": "double"},
+        {"name": "Y", "role": "Y", "kind": "measure", "data_type": "double"}
+    ]);
+    let img = drawn(json!([chart("scatterChart", columns, json!(rows))]));
+    let marks = |h: &&Hit| matches!(h.shape, HitShape::Circle { .. });
+    assert_eq!(img.hits.iter().filter(marks).count(), 10_000);
+    let index = Index::new(&img.hits, img.width as f32, img.height as f32);
+    let mut most = 0;
+    for h in img.hits.iter().filter(marks).step_by(97) {
+        let HitShape::Circle { cx, cy, .. } = h.shape else {
+            continue;
+        };
+        let looked = index.cell(cx, cy).len() + index.wide.len();
+        most = most.max(looked);
+        assert_eq!(index.hit_at(&img.hits, cx, cy), hit_at(&img.hits, cx, cy));
+    }
+    // (spread evenly, a cell of the index and the points that reach it are a small part of the plot)
+    assert!(most > 0 && most < 10_000 / 20, "{most} regions looked at");
+}
+
+/// Points asked for one by one are all drawn, past the most rows another visual reads.
+#[test]
+fn every_point_asked_for_is_drawn() {
+    let n = crate::cuts::MAX_ROWS + 500;
+    let rows: Vec<Value> = (0..n)
+        .map(|i| json!([format!("P{i}"), i * 7919 % 10_007, i * 104_729 % 9_973]))
+        .collect();
+    let columns = json!([
+        {"name": "K", "role": "Category", "kind": "column", "data_type": "string"},
+        {"name": "X", "role": "X", "kind": "measure", "data_type": "double"},
+        {"name": "Y", "role": "Y", "kind": "measure", "data_type": "double"}
+    ]);
+    let mut v = chart("scatterChart", columns, json!(rows));
+    v["data"]["scatter"] = json!({"mode": "points", "points": n, "x": 1, "y": 2});
+    let img = drawn(json!([v]));
+    // (points drawn over others answer the pointer: the last of all among them)
+    let last = json!(format!("P{}", n - 1));
+    let of =
+        |h: &&Hit| matches!(&h.action, HitAction::Send { action, .. } if action["point"][0]["v"] == last);
+    let h = img.hits.iter().find(of).unwrap();
+    let HitShape::Circle { cx, cy, .. } = h.shape else {
+        panic!("{:?}", h.shape)
+    };
+    assert_eq!(hit_at(&img.hits, cx, cy).map(|h| &h.action), Some(&h.action));
+    // no more of them than can be told apart: each has its words, and the last ones are not left out
+    let marks = |h: &&Hit| matches!(h.shape, HitShape::Circle { .. });
+    let held = img.hits.iter().filter(marks).count();
+    assert!(held > crate::crowd::MANY && held < n, "{held}");
+}
+
+/// A heat map whose points are all in its cells has no row of its own, and is drawn.
+#[test]
+fn a_heat_map_without_a_point_apart_is_drawn() {
+    let v = crate::pdf_tests::heat_map();
+    let cells = |rows: Value| {
+        let mut v = v.clone();
+        v["data"]["rows"] = rows;
+        let img = drawn(json!([v]));
+        let cell = |h: &&Hit| matches!(&h.action, HitAction::Send { action, .. } if action["points"]["cell"].is_array());
+        img.hits.iter().filter(cell).count()
+    };
+    assert_eq!(cells(json!([])), 2);
+    assert_eq!(cells(json!([["P", 80, 45]])), 2);
 }

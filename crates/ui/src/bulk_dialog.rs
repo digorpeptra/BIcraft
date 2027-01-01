@@ -805,7 +805,7 @@ fn template_fields(ui: &mut Ui, d: &mut Template, all: &[String], l: Lang, t: &T
             let title = crate::tr!(l, "Base measures ({count} ticked)", "Mesures de base ({count} cochées)", count = d.measures.len());
             ui.label(RichText::new(title).font(theme::bold(13.0)));
             text_row(ui, l.t("Filter", "Filtrer"), &mut d.filter, 160.0);
-            let f = d.filter.to_lowercase();
+            let f = bicraft_env::letters::searched(&d.filter);
             egui::ScrollArea::vertical()
                 .id_salt("bicraft-measure-template-bases")
                 .max_height(LIST_HEIGHT)
@@ -813,7 +813,7 @@ fn template_fields(ui: &mut Ui, d: &mut Template, all: &[String], l: Lang, t: &T
                     if all.is_empty() {
                         ui.label(RichText::new(l.t("The model has no measure.", "Le modèle n'a aucune mesure.")).color(t.text_dim));
                     }
-                    for n in all.iter().filter(|n| f.is_empty() || n.to_lowercase().contains(&f)) {
+                    for n in all.iter().filter(|n| f.is_empty() || bicraft_env::letters::searched(n).contains(&f)) {
                         let mut on = d.measures.contains(n);
                         if ui.checkbox(&mut on, clip(n, 60)).changed() {
                             if on {

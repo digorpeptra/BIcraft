@@ -12,7 +12,7 @@
 //! ([`kept_of`]).
 
 use std::cmp::Ordering;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use super::Collation;
 use crate::encode::{on_threads, threads};
@@ -41,9 +41,17 @@ pub(super) fn kept_of(texts: usize) -> usize {
     (KEY_BYTES / texts.max(1)).max(LEAST_KEY)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The whole keys made on this thread by [`by_whole_keys`].
+    pub(super) static WHOLE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The order of texts `x` and `y` by their whole keys.
 pub(super) fn by_whole_keys(x: &str, y: &str, collation: &Collation) -> Ordering {
     let whole = |t: &str| {
+        #[cfg(test)]
+        WHOLE.with(|n| n.set(n.get() + 1));
         let mut bytes = Vec::new();
         collation.sort_bytes(t, &mut bytes);
         bytes
@@ -53,6 +61,12 @@ pub(super) fn by_whole_keys(x: &str, y: &str, collation: &Collation) -> Ordering
 
 /// A word that orders a value and the value's place.
 pub(super) type Placed = (u64, u32);
+
+/// The next bits of a word, and the place: what orders a text among all. No larger than a [`Placed`] is once aligned.
+type Among = (u64, u32, u32);
+
+/// Texts looked at for where all start to differ and by which bits, before any is given its word (few in tests).
+const SAMPLE: usize = if cfg!(test) { 12 } else { 1 << 14 };
 
 /// Sorts `items` in place, on several threads when they are many.
 pub(crate) fn sort_on_threads<T: Ord + Send>(items: &mut [T]) {
@@ -84,9 +98,11 @@ fn share<T: Send>(parts: Vec<T>, work: impl Fn(T) + Sync) {
     });
 }
 
-/// Some texts, each with its id, and their keys one after the other, at most `most` bytes of each.
+/// Some texts, each with its id, and their keys one after the other, at most `most` bytes of each from byte `from`,
+/// before which they are all alike.
 struct Keys<'a> {
     texts: Vec<(&'a str, u32)>,
+    from: usize,
     most: usize,
     collation: &'a Collation,
     bytes: Vec<u8>,
@@ -117,24 +133,25 @@ fn words(key: &[u8], at: usize) -> [u64; WORDS] {
 }
 
 /// Bits of a key's words: `mask` once the word at `word` is shifted by `shift`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Bits {
     word: usize,
     shift: u32,
     mask: u64,
 }
 
-/// The first bits that differ between some keys, at most 64, from their most significant on. Keys
+/// The first bits that differ between some keys, at most 64 or 96, from their most significant on. Keys
 /// are in the order of these bits, those that have the same ones being the same for `covered` bytes.
+#[derive(Debug, PartialEq, Eq)]
 struct Window {
     bits: Vec<Bits>,
     covered: usize,
 }
 
 impl Window {
-    /// The window of keys whose words differ in the bits of `differ`.
-    fn of(differ: [u64; WORDS]) -> Self {
+    /// The window, of at most `room` bits, of keys whose words differ in the bits of `differ`.
+    fn of(differ: [u64; WORDS], mut room: u32) -> Self {
         let mut bits = Vec::new();
-        let mut room = 64u32;
         for (word, mut left) in differ.into_iter().enumerate() {
             while left != 0 {
                 // the highest bits that differ side by side
@@ -158,10 +175,14 @@ impl Window {
 
     /// These bits of a key, given its words.
     fn word(&self, words: [u64; WORDS]) -> u64 {
+        self.wide(words) as u64
+    }
+
+    /// The same of more than 64 bits.
+    fn wide(&self, words: [u64; WORDS]) -> u128 {
         self.bits.iter().fold(0, |out, b| {
             let bits = words.get(b.word).copied().unwrap_or(0) >> b.shift & b.mask;
-            // (all 64 of them can be side by side)
-            out.checked_shl(b.mask.count_ones()).unwrap_or(0) | bits
+            (out << b.mask.count_ones()) | u128::from(bits)
         })
     }
 }
@@ -179,6 +200,7 @@ impl<'a> Keys<'a> {
     fn new(collation: &'a Collation) -> Self {
         Self {
             texts: Vec::new(),
+            from: 0,
             most: LEAST_KEY,
             collation,
             bytes: Vec::new(),
@@ -186,13 +208,18 @@ impl<'a> Keys<'a> {
         }
     }
 
-    /// Holds `texts` and their keys instead of those it held.
-    fn fill(&mut self, texts: impl Iterator<Item = (&'a str, u32)>) {
+    /// Holds `texts` and the bytes of their keys from `from` on instead of those it held.
+    fn fill(&mut self, texts: impl Iterator<Item = (&'a str, u32)>, from: usize) {
         self.texts.clear();
         self.bytes.clear();
         self.ends.clear();
+        self.from = from;
+        let (to, mut key) = (from.saturating_add(self.most), Vec::new());
         for (text, id) in texts {
-            self.collation.sort_bytes_start(text, self.most, &mut self.bytes);
+            key.clear();
+            self.collation.sort_bytes_start(text, to, &mut key);
+            let end = key.len().min(to);
+            self.bytes.extend(key.get(from..end).unwrap_or_default());
             self.ends.push(self.bytes.len());
             self.texts.push((text, id));
         }
@@ -224,8 +251,9 @@ impl<'a> Keys<'a> {
         })
     }
 
-    /// Sorts `run`, whose keys are the same up to `at`; `depth`: the times they were told apart before.
-    fn sort(&self, run: &mut [Placed], at: usize, depth: usize) {
+    /// Sorts `run`, whose first is the one at `start` among these and whose keys are the same up to `at`; `depth`: the
+    /// times they were told apart before. Those alike in all that is held of their keys go to `alike` instead.
+    fn sort(&self, run: &mut [Placed], start: usize, (at, depth): (usize, usize), alike: &mut Vec<Alike>) {
         let Some((_, first)) = run.first().copied() else {
             return;
         };
@@ -238,7 +266,18 @@ impl<'a> Keys<'a> {
             .unwrap_or(0);
         let at = at.saturating_add(skipped);
         let ended = |(_, i): &Placed| self.key(*i).len() <= at;
-        if run.len() <= FEW || depth >= DEEPEST || run.iter().all(ended) {
+        let all_ended = run.iter().all(ended);
+        let longer = |(_, i): &Placed| self.key(*i).len() >= self.most;
+        if all_ended && depth < DEEPEST && run.iter().any(longer) {
+            alike.push(Alike {
+                start,
+                len: run.len(),
+                at: self.from.saturating_add(at.min(self.most)),
+                depth: depth.saturating_add(1),
+            });
+            return;
+        }
+        if run.len() <= FEW || depth >= DEEPEST || all_ended {
             run.sort_unstable_by(|a, b| self.compare(a.1, b.1, at));
             return;
         }
@@ -246,21 +285,29 @@ impl<'a> Keys<'a> {
         let differ = run.iter().fold([0; WORDS], |differ, (_, i)| {
             differing(differ, words(self.key(*i), at), first)
         });
-        let window = Window::of(differ);
+        let window = Window::of(differ, 64);
         for (next, i) in run.iter_mut() {
             *next = window.word(words(self.key(*i), at));
         }
         sort_on_threads(run);
         let at = at.saturating_add(window.covered);
-        for tie in ties(run) {
-            self.sort(tie, at, depth.saturating_add(1));
+        let mut next = start;
+        for tie in run.chunk_by_mut(|a, b| a.0 == b.0) {
+            let start = next;
+            next = next.saturating_add(tie.len());
+            if tie.len() > 1 {
+                self.sort(tie, start, (at, depth.saturating_add(1)), alike);
+            }
         }
     }
 }
 
-/// The parts of `run`, sorted, whose words are the same.
-fn ties(run: &mut [Placed]) -> impl Iterator<Item = &mut [Placed]> {
-    run.chunk_by_mut(|a, b| a.0 == b.0).filter(|tie| tie.len() > 1)
+/// Texts side by side whose keys are the same up to byte `at` and go on: more of them is needed for their order.
+struct Alike {
+    start: usize,
+    len: usize,
+    at: usize,
+    depth: usize,
 }
 
 /// Texts by place, each with its id.
@@ -291,6 +338,22 @@ impl Texts for TextPool {
             self.get(place).unwrap_or_default(),
             id.saturating_add(FIRST_DATA_ID),
         )
+    }
+}
+
+/// Some of other texts, `step` places apart.
+struct Sampled<'t, T: ?Sized> {
+    texts: &'t T,
+    step: usize,
+}
+
+impl<T: Texts + ?Sized> Texts for Sampled<'_, T> {
+    fn count(&self) -> usize {
+        self.texts.count().div_ceil(self.step)
+    }
+
+    fn at(&self, place: usize) -> (&str, u32) {
+        self.texts.at(place.saturating_mul(self.step))
     }
 }
 
@@ -328,18 +391,13 @@ fn block_of(b: usize, count: usize) -> std::ops::Range<usize> {
     from..from.saturating_add(KEYED).min(count)
 }
 
-/// The places of `texts`, each with its id, in the order of `collation`, then of their UTF-16 units
-/// and their ids.
-pub(super) fn sorted_texts<T: Texts + ?Sized>(texts: &T, collation: &Collation) -> Vec<Placed> {
-    let mut first = Vec::new();
-    if texts.count() > 0 {
-        collation.sort_bytes(texts.at(0).0, &mut first);
-    }
-    // (the words of ten million keys are not held to be looked at twice: the keys are made again)
-    let (mut at, mut differ) = compared(texts, collation, &first, 0);
+/// The byte from which the keys of `texts` are to be looked at, all alike before it, and the bits in which their words
+/// from there differ from those of `first`, the key of one of them.
+fn start_of<T: Texts + ?Sized>(texts: &T, collation: &Collation, first: &[u8]) -> (usize, [u64; WORDS]) {
+    let (mut at, differ) = compared(texts, collation, first, 0);
     // (texts that start alike further than the words: how far)
     while at > 0 && at.is_multiple_of(8 * WORDS) && at < first.len() {
-        let (further, _) = compared(texts, collation, &first, at);
+        let (further, _) = compared(texts, collation, first, at);
         if further == at {
             break;
         }
@@ -347,31 +405,81 @@ pub(super) fn sorted_texts<T: Texts + ?Sized>(texts: &T, collation: &Collation) 
     }
     // (a short common start costs no bit of the window)
     if at < 8 * WORDS / 2 {
-        at = 0;
+        (0, differ)
     } else {
-        differ = compared(texts, collation, &first, at).1;
+        (at, compared(texts, collation, first, at).1)
     }
-    let window = Window::of(differ);
-    let mut run: Vec<Placed> = vec![(0, 0); texts.count()];
+}
+
+/// Each of `texts` with its bits of `window`, from byte `at` of its key on, and what [`compared`] says of them from there.
+fn placed<T: Texts + ?Sized>(
+    texts: &T,
+    collation: &Collation,
+    first: &[u8],
+    (at, window): (usize, &Window),
+) -> (Vec<Among>, usize, [u64; WORDS]) {
+    let mut run: Vec<Among> = vec![(0, 0, 0); texts.count()];
     let parts = run.chunks_mut(KEYED).enumerate().collect();
     let most = at.saturating_add(8 * WORDS);
-    share(parts, |(b, run): (usize, &mut [Placed])| {
-        let mut key = Vec::new();
+    let own = words(first, at);
+    let all = Mutex::new((first.len(), [0u64; WORDS]));
+    share(parts, |(b, run): (usize, &mut [Among])| {
+        let (mut key, mut least, mut differ) = (Vec::new(), first.len(), [0u64; WORDS]);
         for (placed, place) in run.iter_mut().zip(block_of(b, texts.count())) {
             key.clear();
             collation.sort_bytes_start(texts.at(place).0, most, &mut key);
+            let next = words(&key, at);
+            let bits = window.wide(next);
             *placed = (
-                window.word(words(&key, at)),
+                (bits >> 32) as u64,
+                bits as u32,
                 u32::try_from(place).unwrap_or(u32::MAX),
             );
+            differ = differing(differ, next, own);
+            least = least.min(common(first, &key));
         }
+        let mut all = all.lock().unwrap_or_else(PoisonError::into_inner);
+        all.0 = all.0.min(least);
+        all.1.iter_mut().zip(differ).for_each(|(a, d)| *a |= d);
     });
+    let (least, differ) = all.into_inner().unwrap_or_else(PoisonError::into_inner);
+    (run, least, differ)
+}
+
+/// The places of `texts`, each with its id, in the order of `collation`, then of their UTF-16 units
+/// and their ids: the last of each three.
+///
+/// A key is made from its text, which takes longer than to sort it: some of the texts say where the others are to be looked
+/// at, and the keys are made again only when one of them differs elsewhere.
+pub(super) fn sorted_texts<T: Texts + ?Sized>(texts: &T, collation: &Collation) -> Vec<Among> {
+    const BITS: u32 = 96;
+    let mut first = Vec::new();
+    if texts.count() > 0 {
+        collation.sort_bytes(texts.at(0).0, &mut first);
+    }
+    let step = (texts.count() / SAMPLE).max(1);
+    let (mut at, differ) = start_of(&Sampled { texts, step }, collation, &first);
+    let mut window = Window::of(differ, BITS);
+    let (mut run, least, differ) = placed(texts, collation, &first, (at, &window));
+    let all = Window::of(differ, BITS);
+    if least < at || all != window {
+        // (their start is as short as `least` says, whatever it is)
+        (at, window) = match least < at {
+            true => {
+                let (at, differ) = start_of(texts, collation, &first);
+                (at, Window::of(differ, BITS))
+            }
+            false => (at, all),
+        };
+        run = placed(texts, collation, &first, (at, &window)).0;
+    }
     sort_on_threads(&mut run);
     let at = at.saturating_add(window.covered);
     // the texts of one word: several ties a part, so that a thread is not asked for each
-    let mut parts: Vec<Vec<&mut [Placed]>> = Vec::new();
+    let mut parts: Vec<Vec<&mut [Among]>> = Vec::new();
     let mut held = usize::MAX;
-    for tie in ties(&mut run) {
+    let alike = run.chunk_by_mut(|a, b| (a.0, a.1) == (b.0, b.1));
+    for tie in alike.filter(|tie| tie.len() > 1) {
         if held >= APART / 4 {
             parts.push(Vec::new());
             held = 0;
@@ -383,24 +491,34 @@ pub(super) fn sorted_texts<T: Texts + ?Sized>(texts: &T, collation: &Collation) 
     }
     share(parts, |part| {
         let mut keys = Keys::new(collation);
-        let (mut own, mut sorted) = (Vec::<Placed>::new(), Vec::<u32>::new());
-        for tie in part {
-            let text = |(_, i): &Placed| texts.at(*i as usize);
+        let (mut own, mut sorted, mut alike) = (Vec::<Placed>::new(), Vec::<u32>::new(), Vec::new());
+        let mut left: Vec<(&mut [Among], usize, usize)> = part.into_iter().map(|tie| (tie, at, 1)).collect();
+        while let Some((tie, at, depth)) = left.pop() {
+            let text = |(.., i): &Among| texts.at(*i as usize);
             // (a thread holds the keys of these texts alone)
             keys.most = kept_of(tie.len().saturating_mul(threads()));
-            keys.fill(tie.iter().map(text));
+            keys.fill(tie.iter().map(text), at);
             own.clear();
             own.extend(tie.iter().zip(0u32..).map(|(_, i)| (0, i)));
-            keys.sort(&mut own, at, 1);
+            keys.sort(&mut own, 0, (0, depth), &mut alike);
             // places among these texts, then among all
             sorted.clear();
             sorted.extend(
                 own.iter()
                     .filter_map(|(_, i)| tie.get(*i as usize))
-                    .map(|(_, i)| *i),
+                    .map(|(.., i)| *i),
             );
             for (placed, i) in tie.iter_mut().zip(&sorted) {
-                placed.1 = *i;
+                placed.2 = *i;
+            }
+            // those alike in what was held of their keys: with what follows
+            let (mut rest, mut passed) = (tie, 0usize);
+            for a in alike.drain(..) {
+                let before = a.start.saturating_sub(passed).min(rest.len());
+                let (_, from) = rest.split_at_mut(before);
+                let (these, after) = from.split_at_mut(a.len.min(from.len()));
+                left.push((these, a.at, a.depth));
+                (rest, passed) = (after, a.start.saturating_add(a.len));
             }
         }
     });
@@ -429,7 +547,7 @@ pub(super) fn text_order(entries: &[(u32, CellValue)], collation: &Collation) ->
     let run = sorted_texts(texts.as_slice(), collation);
     order.extend(
         run.iter()
-            .filter_map(|(_, i)| places.get(*i as usize))
+            .filter_map(|(.., i)| places.get(*i as usize))
             .map(|&p| p as usize),
     );
     Some(order)

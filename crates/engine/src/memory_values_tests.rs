@@ -1,5 +1,5 @@
-//! Columns that keep their values as the backup stores them (`docs/dev/beyond-ram.md`, "Values read
-//! when a query needs them"), on a star of our own whose order numbers are nearly all distinct:
+//! Columns that keep their values as the backup stores them (`docs/dev/memory-and-files.md`, "Values read when a
+//! query needs them"), on a star of our own whose order numbers are nearly all distinct:
 //! what counts, groups or sums reads no value; what needs values reads them one at a time; a
 //! dictionary that cannot be read, or not within the limit, is an error of the query that needs
 //! it, and the session goes on.
@@ -621,21 +621,24 @@ fn the_row_by_row_evaluator_keeps_to_the_memory_limit() {
 /// kept before it still answer.
 #[test]
 fn a_large_grouping_leaves_the_small_results_kept() {
-    let _evaluator = crate::preview::by_evaluator();
     let dir = TempDir::new("values-cache");
     let path = dir.join("orders.pbix");
     build(&path);
     let mut s = open(&path);
     // the cache takes a quarter of it, less than the sums of every order number (24 bytes each)
     memory(&mut s, json!({ "budget": ORDERS * 60, "query_budget": 0 }));
-    let small = |g: usize| {
-        format!("EVALUATE ROW(\"a\", CALCULATE(SUM(Orders[Amount]), Customer[Segment] = \"G{g}\"))")
+    let small = |name: &str| {
+        format!("EVALUATE ROW(\"{name}\", CALCULATE(SUM(Orders[Amount]), Customer[Segment] = \"G2\"))")
     };
-    rows(&mut s, &small(1)).unwrap();
+    rows(&mut s, &small("before")).unwrap();
     let large = "EVALUATE ROW(\"n\", COUNTROWS(FILTER(SUMMARIZECOLUMNS(Orders[Order], \"a\", SUM(Orders[Amount])), [a] >= 0)))";
     let orders: std::collections::HashSet<String> = (0..ORDERS).map(order).collect();
     assert_eq!(rows(&mut s, large).unwrap(), json!([{ "[n]": orders.len() }]));
-    let v = run(&mut s, "dax.evaluate", json!({"query": small(2), "detail": true}));
+    let v = run(
+        &mut s,
+        "dax.evaluate",
+        json!({"query": small("a"), "detail": true}),
+    );
     let of: usize = (0..ORDERS).filter(|i| customer(*i) % 4 == 2).map(amount).sum();
     assert_eq!(v["results"][0]["rows"], json!([{ "[a]": of }]));
     let requests = v["detail"]["requests"].as_array().unwrap();

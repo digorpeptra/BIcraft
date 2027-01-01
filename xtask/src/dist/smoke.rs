@@ -164,6 +164,18 @@ fn checks(t: Target, archive: &Path, scratch: &Path, top: &str, version: &str) -
         }
     }
     if matches!(t, Target::MacArm64 | Target::MacX64) {
+        // the application, in the archive and installed: the program Finder starts, then what describes it
+        for at in [&dir, &dest.join("Applications")] {
+            let program = at.join(super::macapp::PROGRAM);
+            let said = stdout_of(Command::new(&program).arg("--version"), "BIcraft.app --version")?;
+            if said != app_line {
+                return Err(format!("smoke: {} --version printed `{said}`", program.display()));
+            }
+            let mut c = Command::new("plutil");
+            c.arg("-lint")
+                .arg(at.join(super::macapp::BUNDLE).join("Contents/Info.plist"));
+            expect_ok(c, "plutil -lint")?;
+        }
         for f in ["share/doc/bicraft/README.md", "share/bicraft/visuals/README.md"] {
             if !dest.join(f).is_file() {
                 return Err(format!("smoke: the install script did not install {f}"));
@@ -348,15 +360,15 @@ fn appimage_windows(root: &Path, scratch: &Path) -> Result<(), String> {
 }
 
 /// An X server without a screen, stopped when dropped.
-struct Xvfb {
+pub(crate) struct Xvfb {
     child: std::process::Child,
     /// Its `DISPLAY`.
-    display: String,
+    pub(crate) display: String,
 }
 
 impl Xvfb {
     /// `None` when there is no `Xvfb` on `PATH`.
-    fn start() -> Result<Option<Xvfb>, String> {
+    pub(crate) fn start() -> Result<Option<Xvfb>, String> {
         let spawned = Command::new("Xvfb")
             .args([
                 "-displayfd",
@@ -401,7 +413,7 @@ impl Drop for Xvfb {
 }
 
 /// Set to `1` where a window can be shown (the macOS release jobs): the smoke test then starts
-/// the desktop app in a real window (docs/dev/ci.md "macOS").
+/// the desktop app in a real window (docs/dev/checks.md "The desktop app in a real window").
 const WINDOW_VAR: &str = "BICRAFT_SMOKE_WINDOW";
 /// How long the app may take to write its control file.
 const WINDOW_START: Duration = Duration::from_secs(60);

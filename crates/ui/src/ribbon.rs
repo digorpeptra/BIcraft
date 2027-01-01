@@ -1,4 +1,5 @@
-//! The ribbon (ROADMAP M11, docs/dev/design.md §5): the tab row's tabs (Home, Insert, Modeling,
+//! The ribbon (ROADMAP M11, docs/dev/interface.md, "The window's layout"): the tab row's tabs (Home, Insert,
+//! Modeling,
 //! Design, Analyze, View, Optimize, then the contextual Format, Visual, Table and Measure tabs a
 //! selection shows), each tab's named groups as [`crate::ribbon_layout`] orders them, every
 //! command as a button or a menu's item (label in the UI's language, icon, tooltip with the
@@ -152,8 +153,12 @@ pub struct DocUi {
     pub rels: Option<crate::relationships_dialog::Manage>,
     /// The Create / Edit relationship window, while it is open.
     pub rel_edit: Option<crate::relationships_dialog::Editor>,
+    /// The revision at which the dialog open now read what it writes back ([`DocUi::writes_back`]).
+    pub read_at: Option<u64>,
     /// The Manage roles dialog, while it is open ([`crate::roles_dialog`]).
     pub roles: Option<crate::roles_dialog::Dialog>,
+    /// The filters typed there and not saved, for when it opens again.
+    pub role_drafts: Vec<crate::roles_dialog::Editor>,
     /// The Manage perspectives dialog, while it is open ([`crate::perspective_dialog`]).
     pub perspective: Option<crate::perspective_dialog::Dialog>,
     /// The Customize theme dialog, while it is open ([`crate::theme_dialog`]).
@@ -192,6 +197,39 @@ pub struct DocUi {
     pub dax_query: crate::dax_query::QueryView,
     /// The TMDL view's script tabs (`crate::tmdl_view`): pure view state, kept per document.
     pub tmdl: crate::tmdl_view::TmdlView,
+}
+
+impl DocUi {
+    /// Whether a dialog is open that writes back what it read when it opened: what it sends says at which revision
+    /// ([`crate::actions::READ_REVISION`]).
+    pub fn writes_back(&self) -> bool {
+        self.viscalc.is_some()
+            || self.parameter.is_some()
+            || self.date_table.is_some()
+            || self.mark_date.is_some()
+            || self.value_icons.is_some()
+            || self.group.is_some()
+            || self.fields.is_some()
+            || self.quick.is_some()
+            || self.bulk_replace.is_some()
+            || self.bulk_template.is_some()
+            || self.translations_import.is_some()
+            || self.value_styles.is_some()
+            || self.autodetect.is_some()
+            || self.param_edit.is_some()
+            || self.rels.is_some()
+            || self.rel_edit.is_some()
+            || self.roles.is_some()
+            || self.perspective.is_some()
+            || self.theme.is_some()
+            || self.refresh_policy.is_some()
+            || self.aggs.is_some()
+            || self.enter_data.is_some()
+            || self.rich.editor.is_some()
+            || self.rich.action.is_some()
+            || self.rich.image.is_some()
+            || self.rich.page_format.is_some()
+    }
 }
 
 /// The tabs the tab row shows now: the fixed ones, then the contextual ones the selection asks
@@ -249,6 +287,9 @@ pub fn tab_of(view: View) -> Tab {
 /// Whether command `id` can run now on the active document (`Ok`), or why not in the window's
 /// language. The one answer the ribbon, the menus, the palette and the form all use.
 pub fn state(app: &App, id: &str) -> Result<(), String> {
+    if app.runs_alone(id) {
+        return Ok(());
+    }
     if let Some(why) = crate::reading::frame_refusal(app, id) {
         return Err(why.to_string());
     }
@@ -1224,6 +1265,14 @@ pub fn result_ui(app: &mut App, ctx: &egui::Context) {
         Some(Ok(v)) => crate::readable::of(app, id, v),
         _ => None,
     };
+    let policy_left: Vec<String> = answer
+        .as_ref()
+        .and_then(|r| r.as_ref().ok()?.get("policy_not_applied")?.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.as_str().map(str::to_string))
+        .collect();
+    let mut policy = false;
     let developer = app.prefs.developer;
     let mut picked = None;
     let mut open = true;
@@ -1270,6 +1319,7 @@ pub fn result_ui(app: &mut App, ctx: &egui::Context) {
                             // a refresh: one line, then its per-table results as a grid
                             let v = if id == "model.refresh" {
                                 ui.label(RichText::new(refresh_summary(v, l)).color(t.ok));
+                                refresh_warnings(ui, v, &policy_left, l);
                                 v.get("tables").unwrap_or(v)
                             } else {
                                 v
@@ -1337,16 +1387,39 @@ pub fn result_ui(app: &mut App, ctx: &egui::Context) {
                 enabled: ticked.as_ref().is_some_and(|o| !o.is_empty()),
                 why: l.t("Tick an object first", "Cochez d'abord un objet"),
             });
+            // a refresh that left an incremental refresh policy aside offers to apply it
+            let apply = !policy_left.is_empty();
+            let primary = primary.or_else(|| {
+                apply.then(|| crate::widgets::Primary {
+                    label: l.t(
+                        "Apply the refresh policy",
+                        "Appliquer la stratégie d'actualisation",
+                    ),
+                    enabled: true,
+                    why: "",
+                })
+            });
             let cancel = match primary {
                 Some(_) => l.t("Cancel", "Annuler"),
                 None => l.t("Close", "Fermer"),
             };
             let footer = crate::widgets::dialog_footer(ui, primary, cancel, |_| {});
             if footer.ok() {
+                policy = apply;
                 act = ticked.take().map(crate::analyze_ui::Act::Remove);
             }
             close |= footer.cancel.clicked();
         });
+    if policy && let Some(c) = registry::find(id) {
+        let mut params = app.cmd.refreshed.clone();
+        if !params.is_object() {
+            params = json!({});
+        }
+        params["tables"] = json!(policy_left);
+        params["apply_refresh_policy"] = json!(true);
+        send(app, c, params);
+        return;
+    }
     if !open || close || picked.is_some() || crate::keyboard::escape(ctx) {
         app.cmd.view = None;
     } else {
@@ -1357,6 +1430,30 @@ pub fn result_ui(app: &mut App, ctx: &egui::Context) {
     }
     if let Some(go) = picked {
         crate::readable::apply(app, go);
+    }
+}
+
+/// What a refresh warns of, under its line. `left`: the tables whose refresh policy was not applied, which the
+/// window's button applies.
+fn refresh_warnings(ui: &mut Ui, v: &Value, left: &[String], l: Lang) {
+    /// Most of them shown; the answer has them all.
+    const MOST: usize = 20;
+    for table in left.iter().take(MOST) {
+        ui.label(crate::tr!(
+            l,
+            "⚠ {table}: its incremental refresh policy was not applied. The rows are those from RangeStart to RangeEnd.",
+            "⚠ {table} : sa stratégie d'actualisation incrémentielle n'a pas été appliquée. Les lignes sont celles de RangeStart à RangeEnd.",
+            table
+        ));
+    }
+    let said = v.get("warnings").and_then(Value::as_array).into_iter().flatten();
+    // (those of the policies are the lines above)
+    let others = said
+        .filter_map(Value::as_str)
+        .filter(|w| left.is_empty() || !w.contains("apply_refresh_policy: true"));
+    for w in others.take(MOST) {
+        let w = crate::engine_words::said(l, w);
+        ui.label(format!("⚠ {}", crate::app::clip(&w, 1000)));
     }
 }
 

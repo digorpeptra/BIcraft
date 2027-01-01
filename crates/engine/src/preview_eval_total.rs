@@ -1,5 +1,5 @@
 //! The total of several groups of a scan, one added after another: what an aggregation over a period
-//! holds, and what a running total carries from a day to the next (`preview_eval_sweep.rs`).
+//! holds, and what a running total carries from a day to the next.
 //! Role: aggregate number
 
 use super::super::{Scale, V, currency, deviation, spread};

@@ -5,7 +5,7 @@
 //!
 //! Role: check token (server)
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
 
 use serde_json::{Map, Value, json};
@@ -17,10 +17,23 @@ use crate::oidc::now_secs;
 const EVENT: &str = "http://schemas.openid.net/event/backchannel-logout";
 /// Ended sessions remembered per issuer at most (the oldest go first), and how long: an access
 /// token that lives longer is accepted again.
-const MAX_ENDED: usize = 4096;
+pub(crate) const MAX_ENDED: usize = 4096;
 const KEEP_SECS: i64 = 24 * 3600;
 /// Longest `sub` or `sid` (bytes).
 const MAX_ID: usize = 1024;
+
+/// Where a server takes a provider's logout tokens, and the largest body it reads there (a token is
+/// at most 16 KiB).
+pub const PATH: &str = "/oidc/backchannel-logout";
+pub const MAX_BODY: usize = 32 * 1024;
+
+/// The logout token of a request's form (§2.5); empty when it has none.
+pub fn token_of(body: &[u8]) -> String {
+    crate::signin::pairs(&String::from_utf8_lossy(body))
+        .into_iter()
+        .find_map(|(k, v)| (k == "logout_token").then_some(v))
+        .unwrap_or_default()
+}
 
 /// The session at its provider a caller's access token came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,7 +77,7 @@ fn id(claims: &Map<String, Value>, name: &str) -> Option<String> {
 }
 
 /// What a logout token ends: one session, or every session of a person.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Ended {
     issuer: String,
     subject: Option<String>,
@@ -74,6 +87,26 @@ pub struct Ended {
 }
 
 impl Ended {
+    pub(crate) fn issuer(&self) -> &str {
+        &self.issuer
+    }
+
+    pub(crate) fn to_json(&self) -> Value {
+        json!({"issuer": self.issuer, "sub": self.subject, "sid": self.session, "at": self.at})
+    }
+
+    /// What [`Ended::to_json`] wrote; `None` for anything else.
+    pub(crate) fn from_json(v: &Value) -> Option<Self> {
+        let o = v.as_object()?;
+        let ended = Self {
+            issuer: o.get("issuer")?.as_str()?.to_string(),
+            subject: id(o, "sub"),
+            session: id(o, "sid"),
+            at: o.get("at")?.as_i64()?,
+        };
+        (ended.subject.is_some() || ended.session.is_some()).then_some(ended)
+    }
+
     /// Whether `s` ended: the session named, or, when either side names none, the person's
     /// sessions begun until then.
     pub fn ends(&self, s: &ProviderSession) -> bool {
@@ -138,6 +171,24 @@ impl EndedList {
             list.pop_front();
         }
         list.push_back(e);
+    }
+
+    /// Those remembered now, the oldest first.
+    pub(crate) fn all(&self) -> Vec<Ended> {
+        let list = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        list.iter().cloned().collect()
+    }
+
+    /// Adds what another process was told, in the order of their times.
+    pub(crate) fn merge(&self, others: impl Iterator<Item = Ended>) {
+        let mut list = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let old = now_secs().saturating_sub(KEEP_SECS);
+        let known: HashSet<Ended> = list.iter().cloned().collect();
+        list.extend(others.filter(|e| !known.contains(e)));
+        list.retain(|e| e.at > old);
+        list.make_contiguous().sort_by_key(|e| e.at);
+        let extra = list.len().saturating_sub(MAX_ENDED);
+        list.drain(..extra);
     }
 
     pub(crate) fn holds(&self, s: &ProviderSession) -> bool {
