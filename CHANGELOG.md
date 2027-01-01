@@ -14,6 +14,8 @@ files.
 
 ### Fixed: figures that were wrong, or shown without a warning
 
+- **A visual by columns of several tables, filtered by a measure, has the rows and the figures of its query** whatever measure it shows. Beside one that reads `ALLSELECTED`, or that has a value without a row, the groups left out came back: 11 rows for 4, and running totals of
+  other rows. The same of a click on several marks of two tables. Every kind of group, filter and measure is now compared with its query in the tests (G1328).
 - **A column of merged tables changed by a formula** in Power Query (`Table.TransformColumns` with a function of one's own) could give the formula a blank in place of the table, in the forms that are not compiled (G1044).
 - **The first load of a table says what it left blank**, as a refresh does, and both name a column where `1,5` was read as 15, whichever row it is in. A refresh that empties a table says so, with the rows it had (G632, G530, G518).
 - **Importing a CSV text or file** reads the encoding and the culture it was written in instead of refusing or taking 5 January for 1 May: the model's culture when it reads as many columns. A column that `NA` or `-` turned into text is told (G632, G530).
