@@ -461,7 +461,7 @@ Prose mentioning `assets/prose.svg` is not a row.
             "crates/view/src/webui/boot.js",
             "crates/scripts/src/wrapper.py",
             "xtask/src/main.rs",
-            "docs/dev/ci.md",
+            "docs/dev/checks.md",
         ]);
         assert_eq!(stray_scripts(&placed), Vec::<String>::new());
     }

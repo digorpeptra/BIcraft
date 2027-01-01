@@ -217,8 +217,8 @@ fn tool(ui: &mut Ui, small: bool, icon: Icon, label: &str, enabled: bool, on: bo
     }
 }
 
-/// What a server keeps of this reader's view between visits (`view.kept`, docs/dev/auth.md, "The
-/// viewer in a browser"); `None` where nothing is kept.
+/// What a server keeps of this reader's view between visits (`view.kept`, docs/dev/auth.md, "What
+/// a reader finds again"); `None` where nothing is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Kept {
     /// The view differs from the report's own state.
@@ -392,7 +392,7 @@ fn run(app: &mut App, act: Act, phone: bool) {
         Act::Task(task) if app.shell.view_exports && phone => {
             let pages = json!(frame_page_names(app));
             let action = if matches!(task, crate::backstage::Task::Print) {
-                crate::actions::view_print(pages, false)
+                crate::actions::view_print(pages, false, false)
             } else {
                 crate::actions::view_export_pdf(pages, false, false, false)
             };
@@ -775,7 +775,7 @@ pub fn frame_toolbar(app: &mut App, ui: &mut Ui) {
                         why.unwrap_or(l.t("Print the pages chosen", "Imprimer les pages choisies")),
                     );
                 if let Some(pages) = pages.filter(|_| r.clicked() && ready) {
-                    action = Some(crate::actions::view_print(pages, false));
+                    action = Some(crate::actions::view_print(pages, false, false));
                 }
                 if names.len() > 1 {
                     page_choice(l, ui, &mut choice, names.len());
@@ -916,7 +916,7 @@ pub(crate) fn tabs(app: &mut App, ui: &mut Ui, high: f32) {
                     let (_, rect) = ui.allocate_space(size);
                     let id = ui.scope_id().with(("bicraft-reading-tab", &p.name));
                     let resp = ui.interact(rect, id, egui::Sense::click());
-                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &p.label));
+                    crate::widgets::is_tab(&resp, on, &p.label);
                     if on && moved {
                         resp.scroll_to_me(None);
                     }

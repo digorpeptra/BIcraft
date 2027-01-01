@@ -40,7 +40,7 @@ another click brings it back.
 | Open a file | Ctrl+O, or drop it on the window |
 | Start a report | **File › Home**: a blank report, a [template](templates.md), or a `.pbit` file |
 | Load data | **Home › Get data** (type in **Search sources** to find one), or drop a CSV, Excel or Parquet file on an open report |
-| Prepare data | **Home › Transform data** opens the Power Query editor; nothing changes in the report before Close & Apply |
+| Prepare data | **Home › Transform data** opens the Power Query editor; nothing changes in the report before Close & Apply. [Combine files, split, types of another country](guide/files.md) |
 | Read the data again | **Home › Refresh**, or F5 |
 | Add a visual | click a type in the **Visualizations** pane with nothing selected, then drag fields into it |
 | Change a visual | select it, then the brush (**Format visual**) at the top of the same pane |
@@ -73,12 +73,28 @@ it.
 filters them without changing the report. **The DAX query view** runs a query with Ctrl+Enter. **The TMDL view** edits
 the model as text.
 
+## Change a report and its model
+
+- **Fields.** Drag a field onto a visual, or onto an empty part of the page to make one; a whole hierarchy gives a table
+  of its levels. In a model that asks for measures only, a column dropped where a value goes is refused, and the message says why.
+- **Filters.** Drag a card by its header to another section of the pane, or take **Move to…** in its menu. **Require
+  single selection** leaves one value at a time.
+- **Formulas.** The chevron beside a block folds it. A right click on **Format DAX** has *Format each formula when it is
+  saved*.
+- **The diagram.** Ctrl+click selects several relationships, which are then changed or deleted together. The menu of a
+  table selects its columns or its measures, and adds its neighbours to the layout.
+- **Roles.** What you typed for a role waits while you look at another; **Duplicate** starts a role from one that exists.
+- **The theme.** Give a visual the look you want, then **Design › Theme from visual**: the others of its type follow.
+- **The phone.** With **View › Mobile layout** on, Ctrl+X takes a visual off the phone only and Ctrl+V puts it back. The
+  Selection pane then sets the order of the Tab key on the phone, and the formats you choose are the phone's.
+
 ## Read a report
 
 - A click on a bar, a slice or a row filters the other visuals; Ctrl+click adds another. Escape lets go.
 - The arrows at the top of a visual go down into the detail and back up.
 - **Focus mode**, at the top right of a visual, shows it alone. Its `⋯` menu has **Show as a table**, **Sort axis**,
-  **Spotlight** and **Export data** (150,000 rows in `.xlsx`, 30,000 in `.csv`).
+  **Spotlight** and **Export data** (150,000 rows in `.xlsx`, 30,000 in `.csv`). In the table, a right click on a row has
+  the menu of that value, and **One column per series** lays a legend out in columns.
 - A right click on a value shows the records behind it, or [explains it](analyze-point.md).
 - **Modeling › View as** shows the report as the members of a role see it.
 - **View › Play pages** (Ctrl+Shift+F) turns the pages by themselves, for a screen on a wall: 20 seconds each, or
@@ -114,7 +130,10 @@ The whole window works without a mouse:
 | Tab, the arrows | move inside that part |
 | Alt or F10 | show a letter on each tab and button; type it to press the button |
 | Shift+F10, or the Menu key | open the menu of a right click |
-| Ctrl+Right, then the arrows | go through the points of a visual; Enter selects one |
+| Shift+F10 on a field of a visual, **Move to** | put it in another well |
+| Tab to a table of the Model view, then the arrows | move it; faster with Shift |
+| Ctrl+Right, then the arrows | go through the points of a visual, in focus mode too; Enter selects one |
+| Ctrl+Shift+[ and Ctrl+Shift+] in a formula | fold the block the cursor is in, unfold it |
 
 Screen readers get a name for every control. The app was heard with Orca on Linux, not yet with Narrator, NVDA,
 JAWS or VoiceOver.
@@ -130,11 +149,12 @@ nothing changes before **OK**.
 | Language of the window | Global › Regional settings | the system's; English when there is no translation |
 | Save automatically, for `.pbip` projects | Global › Save and recover | off |
 | Proxy | Global › Network | the system's ([a company's proxy](guide/proxy.md)) |
-| What is kept to open faster, and how to remove it | Global › Kept on this computer | on |
+| What is kept to open faster, how to remove it, and what else is on the disk | Global › Kept on this computer | on |
 | Style of the logo | Global › Appearance | Modern |
 | Relationships found by themselves, date tables | Current file › Data load | as the file says |
 | Privacy between sources | Current file › Privacy | as the file says |
 | Fewer queries while filtering | Current file › Query reduction | as the file says |
+| Formulas laid out as they are saved | Global › Report settings | off |
 | What readers may export | Current file › Report settings | as the file says |
 
 An option of Power BI Desktop that BIcraft does not apply is listed as a note on its page, with the reason.
@@ -178,18 +198,18 @@ bicraft Sales.pbix --render window.png --size 1440x900   # a picture of the wind
 | `--play TIME` | turns the pages by themselves (`20s`, `2m`, `1h`) |
 | `--render FILE.png` | draws the window into a picture; with `--size WxH`, `--scale N` |
 | `--renderer gl` | draws with OpenGL, for a graphics card that shows a blank or broken window |
-| `--control PORT` | lets a script or an agent drive the window ([how](dev/desktop.md#control-channel-agents-drive-the-running-app)) |
+| `--control PORT` | lets a script or an agent drive the window ([how](dev/interface.md#the-control-channel)) |
 | `--register`, `--unregister` | Windows: adds or removes the Start menu entry and "Open with" |
 
 ## Each system
 
 - **Windows 10 or later.** `bicraft --register`, run once from the folder where the program stays, adds it to the Start
   menu and to "Open with". It never replaces Power BI Desktop as the program that opens `.pbix` files.
-- **Linux**, with glibc 2.35 or later: Ubuntu 22.04 and newer, Debian 13, Fedora 45 and Arch were tried. `install.sh`,
+- **Linux**, with glibc 2.34 or later: Ubuntu 22.04 and newer, Debian 13, Fedora 45, Arch and Rocky Linux 9 were tried. `install.sh`,
   in the archive, adds the menu entry and the file types. If the AppImage does not start for want of FUSE, give it
   `--appimage-extract-and-run`. A minimal system may lack a few
-  [packages](dev/desktop.md#what-each-distribution-needs), which the app then names.
-- **macOS 11 or later.** The first start has to be [allowed once](install.md).
+  [packages](dev/interface.md#what-each-distribution-needs), which the app then names.
+- **macOS 11 or later.** The first start has to be [allowed once](install.md). A double click on a report in Finder does not open it in BIcraft: drop it on the window, or use File › Open.
 
 ## Limits
 
@@ -198,4 +218,4 @@ bicraft Sales.pbix --render window.png --size 1440x900   # a picture of the wind
 - There is no version for Linux without glibc (Alpine).
 - What differs from Power BI Desktop is in [what is not finished](limits.md).
 
-How the app is built, each pane in detail and its automation: [the app, for developers](dev/desktop.md).
+How the app is built, each pane in detail and its automation: [the app, for developers](dev/interface.md#one-interface-two-shells).

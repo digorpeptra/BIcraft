@@ -271,7 +271,7 @@ fn plain(v: &Value) -> Value {
 }
 
 /// Without the storage engine, with it, then with each fast path that has a switch turned off.
-const WAYS: [&str; 5] = ["reference", "storage", "no facts", "no cells", "no iterx"];
+const WAYS: [&str; 4] = ["reference", "storage", "no facts", "no iterx"];
 
 /// What `a` answers otherwise than expected.
 fn wrong(ask: &Ask, by: &[&str], a: &Result<Value, String>) -> Option<String> {
@@ -354,7 +354,7 @@ fn compare_over(model: &str, live: Option<(&Source, &[&str])>) {
             if limited {
                 ask.want.retain(|k, _| !k.contains("null"));
             }
-            // (in the gate one question of five, two ways of the five, in turn)
+            // (in the gate one question of five, two ways of the four, in turn)
             n += 1;
             if !every && !n.is_multiple_of(5) {
                 continue;
@@ -362,7 +362,7 @@ fn compare_over(model: &str, live: Option<(&Source, &[&str])>) {
             asked += 1;
             let mut ways: Vec<&str> = match every {
                 true => WAYS.to_vec(),
-                false => vec![WAYS[asked % 5], WAYS[(asked / 5) % 5]],
+                false => vec![WAYS[asked % 4], WAYS[(asked / 4) % 4]],
             };
             // (once when its two turns are the same way)
             ways.dedup();
@@ -372,11 +372,9 @@ fn compare_over(model: &str, live: Option<(&Source, &[&str])>) {
             for way in ways {
                 s.execute("dax.clear_cache", &json!({})).unwrap();
                 super::factrows::set_facts_off(way == "no facts");
-                super::storage::cells::set_cells_off(way == "no cells");
                 super::storage::iterx::set_iterx_off(way == "no iterx");
                 let a = evaluate(&mut s, &ask.query, way != "reference");
                 super::factrows::set_facts_off(false);
-                super::storage::cells::set_cells_off(false);
                 super::storage::iterx::set_iterx_off(false);
                 if let Some(e) = wrong(&ask, &by, &a) {
                     failures.push(format!("{way}: {}\n    {e}", ask.query));

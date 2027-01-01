@@ -109,9 +109,11 @@ pub(crate) static KINDS: &[Kind] = &[
             "automaticAggregationOptions",
         ],
         children: &[
+            "analyticsAIMetadata",
             "queryGroup",
             "*",
             "extendedProperty",
+            "excludedArtifact",
             "bindingInfo",
             "changedProperty",
             "annotation",
@@ -145,6 +147,7 @@ pub(crate) static KINDS: &[Kind] = &[
             "*",
             "extendedProperty",
             "changedProperty",
+            "excludedArtifact",
             "annotation",
         ],
         ..kind("table", "tables")
@@ -257,8 +260,8 @@ pub(crate) static KINDS: &[Kind] = &[
         props: &["type", "connectionId", "*"],
         ..kind("bindingInfo", "bindingInfoCollection")
     },
-    // G16, compatibility level 1000000 (shapes from the engine's TOM 17.0.87.18; Desktop
-    // 2.158's client TOM does not know them, so the TMDL spelling follows TOM's naming rules).
+    // G16, compatibility level 1000000: shapes from the engine's TOM 17.0.87.18, spelling and order from
+    // the public TOM 19.120.4 (`tests/fixtures/tom-preview`).
     // Excluded artifacts are nameless; TMSL keeps the collection names as they are.
     Kind {
         name_key: None,
@@ -407,6 +410,13 @@ pub(crate) static KINDS: &[Kind] = &[
             "parameterValuesColumn",
             "expressionSource",
             "*",
+        ],
+        children: &[
+            "*",
+            "extendedProperty",
+            "changedProperty",
+            "excludedArtifact",
+            "annotation",
         ],
         ..kind("expression", "expressions")
     },

@@ -47,6 +47,33 @@ fn identities() -> Vec<(&'static str, Value)> {
             "images": images.clone()
         }),
     ));
+    let art = |n: &str| bicraft_lucide::get(n).unwrap().outline().unwrap();
+    let motifs = json!({
+        "marks": [{"icon": "sun"}, {"image": "leaf"}, {"icon": "gone"}],
+        "of": {"North": {"icon": "wind"}, "a": {"icon": "wind"}},
+        "art": {"sun": art("sun"), "wind": art("wind")}
+    });
+    all.push((
+        "motifs",
+        json!({
+            "fills": {"kind": "motif", "color1": "#3D405B", "motifs": motifs.to_string()},
+            "ground": {"color": "#FFF8EE", "motifs": motifs.to_string(), "motifWhere": "chart", "margin": 6},
+            "title": {"show": true}, "values": {"place": "inside"},
+            "images": images.clone()
+        }),
+    ));
+    all.push(("named", json!({"fills": {"named": every_name()}})));
+    all.push((
+        "motifs, turned",
+        json!({
+            "fills": {"kind": "motif", "motifs": motifs.to_string(), "motifInk": "darker", "motifSize": 9, "motifGap": 5,
+                "motifTurn": 30, "motifStrength": 60, "motifRows": "straight"},
+            "ground": {"color": "#102030", "to": "#305070", "motifs": motifs.to_string(), "motifStrength": 70,
+                "corner": 9, "shadow": "soft"},
+            "title": {"show": true}, "accent": {"on": "largest"}, "edges": {"width": 1},
+            "images": images.clone()
+        }),
+    ));
     all.push((
         "stencils",
         json!({
@@ -57,6 +84,136 @@ fn identities() -> Vec<(&'static str, Value)> {
         }),
     ));
     all
+}
+
+/// A colour of its own, by its name, for every text of the golden cases (`bicraft_render::named`).
+fn every_name() -> String {
+    fn texts(v: &Value, out: &mut std::collections::BTreeSet<String>) {
+        match v {
+            Value::String(s)
+                if !s.trim().is_empty() && s.chars().count() < 40 && !s.chars().any(char::is_control) =>
+            {
+                out.insert(s.trim().to_string());
+            }
+            Value::Array(l) => l.iter().for_each(|x| texts(x, out)),
+            Value::Object(o) => o.values().for_each(|x| texts(x, out)),
+            _ => {}
+        }
+    }
+    let mut all = std::collections::BTreeSet::new();
+    for (_, _, input, ..) in packs(&Value::Null) {
+        for k in ["rows", "names"] {
+            texts(&input[k], &mut all);
+        }
+    }
+    for (_, _, data, ..) in crate::spec_visual_tests::cases() {
+        texts(&data, &mut all);
+    }
+    // (not the days and the numbers, which would fill the list)
+    let pairs: Vec<(String, String)> = all
+        .into_iter()
+        .filter(|n| !n.starts_with(|c: char| c.is_ascii_digit() || c == '-'))
+        .take(900)
+        .map(|n| (n, NAMED.to_string()))
+        .collect();
+    let text = bicraft_render::named::text_of(&pairs);
+    assert!(text.len() < 30_000, "{}", text.len());
+    text
+}
+
+const NAMED: &str = "#1C7A3E";
+
+/// A colour given to a name reaches the marks of that name in every visual whose colours tell values apart, moves
+/// no mark (a text is placed again where it has room and reads), and no other visual takes one (G151).
+#[test]
+fn a_colour_by_name_reaches_every_visual_that_tells_values_apart() {
+    let named = json!({"fills": {"named": every_name()}});
+    let shape = |prims: &[Value]| -> Vec<Value> {
+        let mut l = prims.to_vec();
+        for p in &mut l {
+            if let Some(o) = p.as_object_mut() {
+                let text = o["t"] == "text";
+                o.retain(|k, _| {
+                    !(text && (k == "x" || k == "y"))
+                        && !matches!(
+                            k.as_str(),
+                            "fill" | "stroke" | "grad" | "color" | "ink" | "plate" | "size"
+                        )
+                });
+            }
+        }
+        l
+    };
+    let mut took = std::collections::BTreeSet::new();
+    for (a, b) in drawings(&Value::Null).iter().zip(drawings(&named)) {
+        let kind = a.0.split(' ').next().unwrap();
+        if Value::Array(b.1.clone()).to_string().contains(NAMED) {
+            took.insert(kind.to_string());
+            assert!(bicraft_render::identity::NAMED.contains(&kind), "{}", a.0);
+        }
+        assert_eq!(shape(&a.1), shape(&b.1), "{}", a.0);
+    }
+    let map = crate::map_tests::cases().into_iter().any(|(_, mut input, w, h)| {
+        let mut names = Vec::new();
+        for r in input["rows"].as_array().unwrap() {
+            names.extend(
+                r.as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| (s.to_string(), NAMED.to_string())),
+            );
+        }
+        names.truncate(400);
+        input["theme"] = themed(
+            &input["theme"],
+            &json!({"fills": {"named": bicraft_render::named::text_of(&names)}}),
+        );
+        chart_pack::layout("map", &input, w, h).json()["prims"]
+            .to_string()
+            .contains(NAMED)
+    });
+    if map {
+        took.insert("map".into());
+    }
+    for kind in bicraft_render::identity::NAMED {
+        assert!(took.contains(kind), "no colour by name in a {kind}: {took:?}");
+    }
+}
+
+/// A filter that takes away the first rows leaves each value its colour, where the colours by place go to others: a
+/// Sankey's nodes, a ring's parts (G113, G151).
+#[test]
+fn a_name_keeps_its_colour_when_the_rows_before_it_leave() {
+    let ring = |rows: Value| {
+        let mut input = json!({"rows": rows, "options": {"sort": "data"}, "lang": "en"});
+        input["theme"] = themed(&Value::Null, &json!({"fills": {"named": "south = #1C7A3E"}}));
+        let out = chart_pack::layout("ring", &input, 400.0, 300.0);
+        let at = |name: &str| {
+            let row = input["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|r| r[0] == name)?;
+            let hit = out.hits.iter().find(|h| h["row"] == json!(row))?;
+            Some(out.prims[hit["prim"].as_u64()? as usize].json()["fill"].clone())
+        };
+        (at("South"), at("East"))
+    };
+    let all = ring(json!([["North", 5], ["South", 4], ["East", 3]]));
+    let less = ring(json!([["South", 4], ["East", 3]]));
+    assert_eq!(all.0, Some(json!(NAMED)));
+    assert_eq!(less.0, all.0, "the named one");
+    assert_ne!(less.1, all.1, "one by place takes another's");
+    let sankey = |rows: Value| {
+        let mut input = json!({"rows": rows, "options": {}, "lang": "en"});
+        input["theme"] = themed(&Value::Null, &json!({"fills": {"named": "C = #1C7A3E"}}));
+        let out = chart_pack::layout("sankey", &input, 500.0, 300.0);
+        let hit = out.hits.iter().find(|h| h["label"] == "C").unwrap().clone();
+        out.prims[hit["prim"].as_u64().unwrap() as usize].json()["fill"].clone()
+    };
+    assert_eq!(sankey(json!([["A", "C", 5], ["B", "C", 4]])), NAMED);
+    assert_eq!(sankey(json!([["B", "C", 4]])), NAMED);
 }
 
 /// Identities with icons for every value: in each place, by rules, on a disc, as pictograms.
@@ -386,6 +543,10 @@ fn a_bar_keeps_its_value_in_every_shape() {
     ] {
         let mut seen = 0;
         for ((name, was, ..), (_, now, ..)) in plain.iter().zip(drawings(&id)) {
+            // (a drawing without a bar: a ring, whose thicker edges leave room for fewer figures)
+            if !was.iter().any(|a| a["sq"].is_string()) {
+                continue;
+            }
             assert_eq!(was.len(), now.len(), "{name}");
             for (a, b) in was.iter().zip(&now) {
                 let Some(sq) = a["sq"].as_str().filter(|_| a["t"] == "rect") else {
@@ -560,4 +721,120 @@ fn the_accent_is_on_the_row_it_names() {
         lit(json!({"on": "none"}), json!([color, null, color])),
         [true, false, true]
     );
+}
+
+/// A flow of a Sankey and a day of a calendar stand out by their value, their name or a measure's
+/// rule; so does a place of a map by a rule.
+#[test]
+fn flows_days_and_places_stand_out() {
+    let color = "#AA0011";
+    let lit = |kind: &str, rows: &Value, accent: Value, rule: Value| -> Vec<Value> {
+        // (a map's latitude and longitude are not bound)
+        let names = json!([
+            "A",
+            if kind == "map" { "" } else { "B" },
+            if kind == "map" { "" } else { "C" },
+            "",
+            "",
+            "F"
+        ]);
+        let input = json!({"rows": rows, "names": names, "options": {}, "lang": "en",
+            "fills": {"idAccent.color": rule}, "theme": themed(&Value::Null, &json!({"accent": accent}))});
+        let out = chart_pack::layout(kind, &input, 600.0, 320.0);
+        let fill = |h: &Value| out.prims[h["prim"].as_u64().unwrap() as usize].json()["fill"].clone();
+        out.hits.iter().filter(|h| fill(h) == color).cloned().collect()
+    };
+    let none = json!([null, null, null]);
+    let of = |on: &str, name: &str| json!({"on": on, "name": name, "color": color});
+    let flows = json!([["A", "X", 5], ["A", "Y", 9], ["B", "X", 2]]);
+    let ends = |l: Vec<Value>| -> Vec<String> {
+        l.iter()
+            .map(|h| match h["link"].is_number() {
+                true => format!(
+                    "{}-{}",
+                    h["source"].as_str().unwrap(),
+                    h["target"].as_str().unwrap()
+                ),
+                false => h["name"].as_str().unwrap().to_string(),
+            })
+            .collect()
+    };
+    assert_eq!(
+        ends(lit("sankey", &flows, of("largest", ""), none.clone())),
+        ["A-Y"]
+    );
+    assert_eq!(
+        ends(lit("sankey", &flows, of("smallest", ""), none.clone())),
+        ["B-X"]
+    );
+    assert_eq!(ends(lit("sankey", &flows, of("last", ""), none.clone())), ["B-X"]);
+    assert_eq!(
+        ends(lit("sankey", &flows, of("named", "b"), none.clone())),
+        ["B-X", "B"]
+    );
+    let rule = json!([color, null, null]);
+    assert_eq!(ends(lit("sankey", &flows, of("none", ""), rule.clone())), ["A-X"]);
+
+    let days = json!([["2026-03-02", 4], ["2026-03-03", 9], ["2026-03-04", 1]]);
+    let value = |l: Vec<Value>| l.iter().map(|h| h["value"].as_f64().unwrap()).collect::<Vec<_>>();
+    assert_eq!(
+        value(lit("calendar", &days, of("largest", ""), none.clone())),
+        [9.0]
+    );
+    assert_eq!(
+        value(lit("calendar", &days, of("smallest", ""), none.clone())),
+        [1.0]
+    );
+    assert_eq!(value(lit("calendar", &days, of("none", ""), rule.clone())), [4.0]);
+
+    let places = json!([
+        ["Paris", null, null, null, null, 4],
+        ["Madrid", null, null, null, null, 9],
+        ["Rome", null, null, null, null, 2]
+    ]);
+    assert_eq!(value(lit("map", &places, of("none", ""), rule)), [4.0]);
+}
+
+/// Every visual whose colour that stands out may come from a rule is given the rule's colours.
+#[test]
+fn a_rule_is_offered_where_it_is_drawn() {
+    for kind in bicraft_render::identity::RULED {
+        assert!(
+            bicraft_engine::bvis::ROW_COLORS.contains(&(kind, "idAccent", "color")),
+            "{kind}"
+        );
+    }
+}
+
+/// The eight first colours of a palette are an identity's to give, and a hard shadow does not go
+/// past the value at the end of its bar.
+#[test]
+fn eight_colors_and_a_shadow_that_stops_at_the_value() {
+    let fills: Value = (1..=8)
+        .map(|i| (format!("color{i}"), json!(format!("#0{i}0{i}0{i}"))))
+        .collect::<serde_json::Map<_, _>>()
+        .into();
+    let k = look::Look::of(None, Some(&themed(&json!({}), &json!({"fills": fills}))));
+    let got: Vec<String> = (0..8).map(|i| k.color(i)).collect();
+    assert_eq!(got[7], "#080808");
+    assert_eq!(got[4], "#050505");
+    let id = json!({"edges": {"shadow": "hard", "shadowX": 4, "shadowY": -4}});
+    let mut bars = 0;
+    for (tag, prims, _, _) in drawings(&id) {
+        for p in prims
+            .iter()
+            .filter(|p| p["cast"].is_object() && p["sq"].is_string())
+        {
+            bars += 1;
+            let (x, y) = (num(&p["cast"], "x"), num(&p["cast"], "y"));
+            let past = match p["sq"].as_str().unwrap() {
+                "l" => x > 0.0,
+                "r" => x < 0.0,
+                "b" => y < 0.0,
+                _ => y > 0.0,
+            };
+            assert!(!past, "{tag}: {p}");
+        }
+    }
+    assert!(bars > 20, "{bars}");
 }

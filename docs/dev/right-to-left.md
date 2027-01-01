@@ -12,7 +12,7 @@ lists that start from the right. Power BI Desktop has no such setting, so the wo
    turned, with a note of the author's order ([below](#stage-2-the-file-turned-for-desktop)).
 
 The order of the letters inside a text is another matter, done in G254
-([render.md](render.md#text-written-from-right-to-left-2026-12-22)).
+([render.md](render.md#text-written-from-right-to-left)).
 
 ## The direction
 
@@ -62,9 +62,9 @@ and the command refuses such a report and says to convert it first.
 **The command.** `page.set_direction {page, direction, visual? | visuals?}` ([mcp.md](mcp.md)), one undo step;
 in the app, the Reading direction card of the Format pane's General tab (one visual or several) and the
 page's Format tab, where "Not set" says what is then drawn. `report.extract` writes the directions set and
-`report.apply` takes them (`direction`, on a page or a visual; left out, nothing changes). The snapshot
+`report.apply` takes them (`direction`, on a page or a visual; left out, nothing changes), with `turn_for_desktop` for the whole report. The snapshot
 carries `direction` (what is set) and `rtl: true` (what it comes to), and everything that draws or answers
-keys reads `rtl` only ([view-snapshot.md](view-snapshot.md)).
+keys reads `rtl` only ([interface.md](interface.md#what-a-snapshot-holds)).
 
 ## A report with a direction in Desktop (2026-12-23)
 
@@ -113,7 +113,7 @@ text anchored at the left being anchored at the right. So:
 
 **Left means start.** An alignment set to left is drawn at the right and the reverse, as the settings of
 the sides are: an author who asked for numbers against the end of their column keeps them there. Numbers whose
-alignment nobody set stay at the right of their column (since 2026-12-31): their digits are read from left to right in Arabic and
+alignment nobody set stay at the right of their column: their digits are read from left to right in Arabic and
 Hebrew too, so units stay under units. This is
 what a mirrored page means; a side that must not move calls for `ltr` on that visual.
 
@@ -124,9 +124,8 @@ right on screen (`crates/ui/src/`: `visual_scroll.rs`, `value_slider.rs`, `point
 `cell_select.rs`). In a tooltip the names are at the right of the values. A PDF of a page read from right to
 left lists its visuals from the right when they have no tab order.
 
-**What keeps its left and right.** Maps, images, shapes, buttons and the Gantt chart (`UNTURNED`,
-`crates/render/src/lib.rs`): a map turned would be wrong, a picture or an arrow has its own direction, and
-the Gantt chart's time line is moved by its x in the app. Their title and frame are turned. A text box
+**What keeps its left and right.** Maps, images, shapes and buttons (`UNTURNED`,
+`crates/render/src/lib.rs`): a map turned would be wrong, a picture or an arrow has its own direction. Their title and frame are turned. A text box
 aligns its paragraphs from the right. An icon of a conditional format moves with its cell but is not
 reflected (an arrow up to the right stays so).
 
@@ -134,7 +133,7 @@ reflected (an arrow up to the right stays so).
 
 **The plain HTML page** (`bicraft-cli view`, `page.html`; 2026-12-24) draws with its own code, from left to right, so it
 takes a turned visual from the renderer: the page drawn by the server (`api/drawn/<page>`), of which each visual's
-box shows its part with its own regions ([view-snapshot.md](view-snapshot.md#visuals-read-from-right-to-left-2026-12-24)).
+box shows its part with its own regions ([interface.md](interface.md#the-older-html-page)).
 The box keeps its buttons (drill, More options), focus and scroll bars, and a slicer opens its list, range, period or
 search. Where the server draws no page, the visuals stay from left to right and the page says so.
 
@@ -145,9 +144,8 @@ search. Where the server draws no page, the visuals stay from left to right and 
 
 ## What is left in stage 1
 
-- The Gantt chart's body.
 - The app's boxes for a range and a period that open over the page. A dropdown slicer's list has its boxes at the right
-  since 2026-12-24 (`crates/ui/src/slicer_dropdown.rs`), a label cut at the width of the search box.
+  (`crates/ui/src/slicer_dropdown.rs`), a label cut at the width of the search box.
 
 ## Stage 2: the file turned for Desktop
 
@@ -190,6 +188,10 @@ one, in files made for that.
    the file and read back without them; one that holds such marks already is left alone. Names from the data are never touched. A text box's paragraphs are
    aligned from the other side.
 
+8. **What the report keeps of a visual elsewhere** (`crates/engine/src/turn_state.rs`): on a turned page its place on a phone goes to the other side of the phone; its formatting there, and its sort and
+   formatting in each bookmark, are turned with the same rules. Turning twice gives the same back, so what Desktop adds to the turned file is read like the rest. A mark in the record
+   says that it was done: in a file written before 2027-01-01 they are read as they are.
+
 **What Desktop leaves from left to right** is listed by the command and by every save, visual by visual (`not_turned`), and nothing is
 replaced: the message says which visual turns.
 
@@ -205,14 +207,15 @@ replaced: the message says which visual turns.
 | Clustered columns on a continuous axis, or in a combo | order of the columns of one category | |
 | Table | the word "Total" when its first column becomes a measure; the scroll bar | |
 | Small multiples | their order | |
-| Bookmarks, phone layouts | what they keep of a visual: its sort, its formatting, its place on a phone | |
+| Gantt chart | everything but its title | |
+| Bookmarks | a setting the bookmark takes away, which then shows Desktop's own | |
 
 The order of the runs in a text of several scripts stays too, in all that comes from the data (G272); it is not listed at the save.
-Maps, Gantt charts, images, shapes and buttons are drawn alike by BIcraft and are not listed.
+Maps, images, shapes and buttons are drawn alike by BIcraft and are not listed.
 
 **Limits.** The place of a member of a group, saved relative to it, can differ from the author's file in its last
-digits once the file has been turned and read back. A measure is taken for a number, and its column aligned so, unless the model says it is a
-text. A setting that follows a rule or a measure is not turned.
+digits once the file has been turned and read back. A measure is taken for a number, and its column aligned so, unless the model or its DAX says it is a
+text. A setting that follows a rule or a measure is not turned, and `not_turned` names it.
 
 **To see in Desktop.** A whole file written so, saved and read back; the record in several ids; `growToFit`; several fields in a
 table's sort; the opposite sort on stacked columns, areas and combos; dates; categories that scroll (a turned chart may open on its

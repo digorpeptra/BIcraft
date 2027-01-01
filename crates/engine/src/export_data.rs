@@ -1,5 +1,5 @@
 //! `visual.export_data`: a visual's data to CSV or XLSX, as Power BI's "More options (...) >
-//! Export data" does (`docs/dev/mcp.md`), and the report setting that allows it
+//! Export data" does (`docs/formats/export-data.md`), and the report setting that allows it
 //! (`report.settings {export_data}`: `report.json` `settings.exportDataMode`, the PBIR report
 //! schema's values).
 //!
@@ -1383,7 +1383,7 @@ fn fits_a_number(n: i64) -> bool {
 }
 
 /// The places a text takes on its widest line, a Chinese or Japanese character two.
-fn places(s: &str) -> usize {
+pub(crate) fn places(s: &str) -> usize {
     let line = |l: &str| {
         l.chars()
             .take(100)
@@ -1726,7 +1726,7 @@ pub fn is_view_export(action: &Value) -> bool {
     )
 }
 
-/// The command and parameters of a viewer page's export (docs/dev/view-snapshot.md, "Exports"):
+/// The command and parameters of a viewer page's export (docs/dev/interface.md, "Exports from the viewer"):
 /// `{action: "export_data", page?, visual, kind?, format?: "csv"|"xlsx", format_culture?}` is
 /// `visual.export_data`, `{action: "export_pdf", page?, pages?, hidden?, pdf_a?, high_contrast?, scroll?}`
 /// is `report.export_pdf` of the page given (or the active one) for `pages` `"current"` or none,

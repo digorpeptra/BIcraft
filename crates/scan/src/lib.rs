@@ -1,4 +1,4 @@
-//! L0: the kernels of bicraft's storage engine (`docs/dev/storage-engine.md`).
+//! L0: the kernels of bicraft's storage engine (`docs/dev/engine.md`, "The column store").
 //!
 //! The DAX evaluator (`bicraft-engine`, the formula engine) turns the "scan, filter, group,
 //! aggregate" parts of a query into storage requests, and these kernels run them over the
@@ -10,7 +10,7 @@
 //!   columns, through a code lookup table when the column is on a dimension reached by
 //!   many-to-one relationships (fact foreign-key code → dimension column code);
 //! - a [`Sink`] accumulates one group's state per selected row (counts, exact integer sums,
-//!   compensated double sums, min / max ranks, distinct-code bitmaps, code histograms).
+//!   min / max ranks, distinct-code bitmaps, code histograms).
 //!
 //! Execution is morsel-driven (Leis et al., SIGMOD 2014): the rows are cut into morsels that the
 //! worker threads take from a shared counter, each worker filters a block of rows at a time into a
@@ -59,7 +59,6 @@ mod members;
 pub mod membersets;
 mod moments;
 mod onepass;
-mod ordered;
 mod packed;
 pub mod placed;
 pub mod pool;
@@ -75,21 +74,20 @@ pub use blocks_of::{RowBlock, row_blocks};
 pub use combined::Combined;
 pub use counts::{ValueCounts, value_counts};
 pub use distinct::{distinct_bits, distinct_bits_bytes, distinct_lists, distinct_own, distinct_own_bytes};
-pub use ends::{END_BYTES, Ends, id_ends, rank_ends};
+pub use ends::{Compared, END_BYTES, Ends, ROW_END_BYTES, id_ends, rank_ends, row_ends};
 pub use every::{Ahead, Every, Group, Groups, Made, Together, every, every_bytes};
 pub use exact::{CellSums, Grid, RealSum};
 pub use firstmet::{Extents, FirstMet, Numbering, extents, first_met, follow, may_follow};
-pub use firsts::{Asked, Firsts, Sum, firsts, firsts_bytes, told_apart};
-pub use grouped::{GroupedValues, grouped_values, nth};
+pub use firsts::{Asked, Firsts, Sum, Then, firsts, firsts_bytes, told_apart};
+pub use grouped::{GroupedValues, grouped_values, kept_values, nth, nth_counted, nth_of};
 pub use idset::IdSet;
 pub use idtable::IdTable;
 pub use keep::{ByValue, Found, RowSet, rows_of_groups};
 pub use members::{Alone, MemberValues, Members, NONE as NO_MEMBER_VALUE};
-pub use moments::{MOMENTS_BYTES, Moments, moments_bytes, real_moments, variance_of, variances};
+pub use moments::{CellSquares, MOMENTS_BYTES, Moments, moments_bytes, real_moments, variance_of, variances};
 pub use onepass::{Added, Cell, Fill, Kept, OnePass, Part, Total};
-pub use ordered::{FloatTotals, float_sums, float_sums_bytes};
 pub use packed::{Col, Ids, Packed, Run, SegData, SegStats, Segment, ZONE_ROWS};
-pub use reals::{REAL_BYTES, RealRange, RealValues, real_sums};
+pub use reals::{REAL_BYTES, RealRange, RealValues, RowForm, real_sums};
 pub use routed::{scan_routed, scan_routed_bytes};
 pub use sums::{IdValues, SumScan, Sums, ValueTable};
 pub use tells::told;
@@ -452,8 +450,12 @@ fn test_each(ok: &mut [bool], codes: &[u32], table: &[bool], bits: &[u32]) {
     }
 }
 
+/// Entries from which a table of booleans is past the caches near the processor, and its bits are read sooner on vectors of 256
+/// bits too: a third of the time at two millions, where they took as long, or longer, below a few hundred thousand.
+const FAR_TABLE: usize = 1 << 19;
+
 /// [`test_each`] through a table of `N` words of 32 bits where the processor reads sixteen of them at
-/// once.
+/// once, or where the table itself is far.
 fn test_bits<const N: usize>(ok: &mut [bool], codes: &[u32], table: &[bool], bits: &[u32]) {
     let Some(words) = bits.first_chunk::<N>() else {
         return test_table(ok, codes, table);
@@ -462,6 +464,7 @@ fn test_bits<const N: usize>(ok: &mut [bool], codes: &[u32], table: &[bool], bit
         #[inline(always)]
         |vectors| match vectors {
             512 => test_words(ok, codes, words),
+            256 if N >= FAR_BITS && table.len() >= FAR_TABLE => test_words(ok, codes, words),
             _ => test_table(ok, codes, table),
         },
     );
@@ -600,10 +603,9 @@ impl Allowed {
 /// `f` of the code of each place of a data id of `column` ([`IdTable`]).
 fn by_id<T: Copy + Default + Send>(column: &Packed, f: impl Fn(u32) -> T + Sync) -> Vec<T> {
     column.number();
-    let lut = column.lut();
-    pool::filled(lut.len(), |from, out| {
-        for (o, code) in out.iter_mut().zip(lut.get(from..).unwrap_or(&[])) {
-            *o = f(*code);
+    pool::filled(column.places(), |from, out| {
+        for (o, place) in out.iter_mut().zip(from..) {
+            *o = f(column.code_at(u32::try_from(place).unwrap_or(u32::MAX)));
         }
     })
 }
@@ -616,7 +618,7 @@ fn allowed_ids(column: &Packed, codes: &[bool]) -> Vec<bool> {
         && let Some((blank, codes)) = codes.split_first()
     {
         column.number();
-        let mut table = vec![*blank; column.lut().len()];
+        let mut table = vec![*blank; column.places()];
         let after = table.get_mut(first..).unwrap_or(&mut []);
         let (told, others) = after.split_at_mut(codes.len().min(after.len()));
         told.copy_from_slice(codes.get(..told.len()).unwrap_or(&[]));
@@ -1661,6 +1663,8 @@ trait Values: Copy + Send + Sync {
     fn gather(&self, start: usize, len: usize, rows: &[u32], out: &mut Vec<u32>);
     /// Before a scan that reads most of the rows, on the thread that starts it.
     fn ready(&self) {}
+    /// The same before a scan that reads some.
+    fn ready_when_worn(&self) {}
 }
 
 impl Values for Col<'_> {
@@ -1668,6 +1672,12 @@ impl Values for Col<'_> {
     fn ready(&self) {
         if let Col::Packed(p) = self {
             p.number();
+        }
+    }
+
+    fn ready_when_worn(&self) {
+        if let Col::Packed(p) = self {
+            p.number_when_worn();
         }
     }
 
@@ -1689,6 +1699,10 @@ struct DataIds<'a>(&'a Packed);
 impl Values for DataIds<'_> {
     fn ready(&self) {
         self.0.number();
+    }
+
+    fn ready_when_worn(&self) {
+        self.0.number_when_worn();
     }
 
     #[inline]
@@ -2027,7 +2041,8 @@ pub fn scan_groups<S: Ranged>(
 }
 
 /// [`scan_groups`] whose radix-partitioned path holds at most about `max_routed` bytes of routed
-/// rows (`docs/dev/beyond-ram.md`, lot 4): the rows go by windows of whole morsels, each routed then
+/// rows (`docs/dev/memory-and-files.md`, "One query's memory"): the rows go by windows of whole morsels, each
+/// routed then
 /// added to the partitions' states, which carry from one window to the next. The sinks are
 /// order-insensitive (the workers already route their morsels in any order), so the result is
 /// the same whatever the window.
@@ -2055,7 +2070,7 @@ pub fn scan_groups_within<S: Ranged>(
 
 /// [`scan_groups_within`] keeping only the groups `lo..lo + len` of `key` (clamped to its
 /// groups), numbered from 0 in the sink made by `make(len)`; the rows of other groups are skipped
-/// (`docs/dev/beyond-ram.md`, "Groupings by ranges"). The workers' states hold at most about
+/// (`docs/dev/memory-and-files.md`, "Groupings by ranges"). The workers' states hold at most about
 /// `max_states` bytes together (fewer workers, at least one). Each group's state is the one
 /// [`scan_groups_within`] gives it: a group's state only depends on its own rows, and every sink
 /// is order-insensitive.
@@ -2328,8 +2343,10 @@ fn scan_in<S: Sink, const RANGE: bool, W: Values>(
     groups: usize,
     make: impl Fn() -> S + Sync,
 ) -> Option<S> {
-    if let Some(v) = values.filter(|_| distinct::reads_most(sel)) {
-        v.ready();
+    match values {
+        Some(v) if distinct::reads_most(sel) => v.ready(),
+        Some(v) => v.ready_when_worn(),
+        None => {}
     }
     let plan = Plan::new(sel, key);
     let states = morsels(
@@ -2386,77 +2403,6 @@ fn scan_in<S: Sink, const RANGE: bool, W: Values>(
         },
     )?;
     merged(states.into_iter().map(|(s, _)| s).collect())?
-}
-
-/// [`scan`] whose result does not depend on how the rows are split among threads: each morsel
-/// of [`MORSEL`] rows (always the same, whatever the threads) fills its own sink, and the sinks
-/// are merged in row order. For sinks whose merge is not associative (sums of doubles): the
-/// result is the same bits on 1 or 20 threads. `None`: a worker failed.
-pub fn scan_ordered<S: Sink>(
-    sel: &Selection<'_>,
-    key: &Key<'_>,
-    values: Option<Col<'_>>,
-    threads: usize,
-    make: impl Fn() -> S + Sync,
-) -> Option<S> {
-    scan_ordered_in::<S, false>(sel, key, values, threads, 0, usize::MAX, make)
-}
-
-/// [`scan_ordered`] keeping only the groups `lo..lo + len` of `key`, numbered from 0 in the
-/// sinks `make` gives (`docs/dev/beyond-ram.md`, "Groupings by ranges"). The morsels are the same
-/// and merged in the same order, and a group's state in a morsel only depends on its own rows,
-/// so each group's result is the same bits as [`scan_ordered`]'s.
-pub fn scan_ordered_range<S: Sink>(
-    sel: &Selection<'_>,
-    key: &Key<'_>,
-    values: Option<Col<'_>>,
-    threads: usize,
-    lo: usize,
-    len: usize,
-    make: impl Fn() -> S + Sync,
-) -> Option<S> {
-    let len = len.min(key.groups().saturating_sub(lo));
-    scan_ordered_in::<S, true>(sel, key, values, threads, lo, len, make)
-}
-
-fn scan_ordered_in<S: Sink, const RANGE: bool>(
-    sel: &Selection<'_>,
-    key: &Key<'_>,
-    values: Option<Col<'_>>,
-    threads: usize,
-    lo: usize,
-    groups: usize,
-    make: impl Fn() -> S + Sync,
-) -> Option<S> {
-    let plan = Plan::new(sel, key);
-    let states = morsels(
-        sel.rows,
-        threads,
-        || (Vec::new(), Scratch::default()),
-        |(done, scr): &mut (Vec<(usize, S)>, Scratch), start, end| {
-            let mut sink = make();
-            let mut at = start;
-            while at < end {
-                pool::read(BLOCK);
-                let len = (end - at).min(BLOCK);
-                each_selected(&plan, values, at, len, scr, |row, g, v| {
-                    if let Some(g) = in_range::<RANGE>(g, lo, groups) {
-                        sink.add(g, v, row);
-                    }
-                });
-                at = at.saturating_add(len);
-            }
-            done.push((start, sink));
-        },
-    )?;
-    let mut all: Vec<(usize, S)> = states.into_iter().flat_map(|(d, _)| d).collect();
-    all.sort_by_key(|(start, _)| *start);
-    merged(all.into_iter().map(|(_, s)| s).collect())?.or_else(|| Some(make()))
-}
-
-/// Morsels of a scan of `rows` rows (what [`scan_ordered`] keeps one sink for).
-pub fn morsel_count(rows: usize) -> usize {
-    rows.div_ceil(MORSEL.get()).max(1)
 }
 
 /// [`scan`] over a list of rows (`rows`, in order) instead of a selection: each listed row is fed
@@ -2824,14 +2770,6 @@ impl Ranged for IntSums<'_> {
     }
 }
 
-impl Ranged for FloatSums<'_> {
-    fn append(&mut self, others: Vec<Self>) {
-        join(&mut self.sums, &others, |o| &o.sums);
-        join(&mut self.comp, &others, |o| &o.comp);
-        join(&mut self.counts, &others, |o| &o.counts);
-    }
-}
-
 impl Ranged for Ranks<'_> {
     fn append(&mut self, others: Vec<Self>) {
         join(&mut self.min, &others, |o| &o.min);
@@ -3038,84 +2976,6 @@ impl Sink for IntSums<'_> {
             |o| &o.sums,
             |a, b| *a = a.saturating_add(b),
         )?;
-        fold(
-            &mut self.counts,
-            others,
-            |o| &o.counts,
-            |a, b| *a = a.wrapping_add(b),
-        )
-    }
-}
-
-/// Compensated (Neumaier) sums of double values and their counts per group.
-#[derive(Debug, Clone)]
-pub struct FloatSums<'a> {
-    pub per_code: &'a [Option<f64>],
-    pub sums: Vec<f64>,
-    pub comp: Vec<f64>,
-    pub counts: Vec<u64>,
-}
-
-impl<'a> FloatSums<'a> {
-    pub fn new(groups: usize, per_code: &'a [Option<f64>]) -> Self {
-        FloatSums {
-            per_code,
-            sums: vec![0.0; groups],
-            comp: vec![0.0; groups],
-            counts: vec![0; groups],
-        }
-    }
-
-    /// The sum of one group.
-    pub fn total(&self, g: usize) -> f64 {
-        let at = |v: &[f64]| v.get(g).copied().unwrap_or(0.0);
-        compensated(at(&self.sums), at(&self.comp))
-    }
-}
-
-/// One step of Neumaier's compensated summation: `sum + comp` is the running total.
-pub fn neumaier(sum: &mut f64, comp: &mut f64, x: f64) {
-    let t = *sum + x;
-    if sum.abs() >= x.abs() {
-        *comp += (*sum - t) + x;
-    } else {
-        *comp += (x - t) + *sum;
-    }
-    *sum = t;
-}
-
-/// The total [`neumaier`]'s steps gave: past the largest double it is the infinity (or NaN) that
-/// adding the values gives, which has no error to correct (`comp` is then infinity minus itself).
-pub fn compensated(sum: f64, comp: f64) -> f64 {
-    if sum.is_finite() { sum + comp } else { sum }
-}
-
-impl Sink for FloatSums<'_> {
-    #[inline]
-    fn add(&mut self, group: usize, value: u32, _row: usize) {
-        if let Some(Some(x)) = self.per_code.get(value as usize)
-            && let (Some(s), Some(c), Some(n)) = (
-                self.sums.get_mut(group),
-                self.comp.get_mut(group),
-                self.counts.get_mut(group),
-            )
-        {
-            neumaier(s, c, *x);
-            *n = n.wrapping_add(1);
-        }
-    }
-
-    fn merge(&mut self, others: &[Self]) -> Option<()> {
-        let part = |from: usize, (sums, comp): (&mut [f64], &mut [f64])| {
-            for o in others {
-                let of = o.sums.iter().zip(&o.comp).skip(from);
-                for ((s, c), (os, oc)) in sums.iter_mut().zip(comp.iter_mut()).zip(of) {
-                    neumaier(s, c, *os);
-                    *c += oc;
-                }
-            }
-        };
-        pool::parts_of_two(&mut self.sums, &mut self.comp, others.len(), part)?;
         fold(
             &mut self.counts,
             others,

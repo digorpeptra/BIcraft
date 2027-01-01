@@ -1,4 +1,4 @@
-# CI: the gate of a local `cargo xtask ci` (docs/ci.md), split into jobs that run side by side:
+# CI: the gate of a local `cargo xtask ci` (docs/dev/checks.md), split into jobs that run side by side:
 #
 # - lint (Linux): fmt --check, conflicts, layers, docs, assets, profiles, clippy -D warnings, the
 #   fuzz-target check (`cargo xtask ci lint`);
@@ -12,7 +12,7 @@
 #
 # Windows, macOS and the MSRV run for a version (its pull request comes from `publish/...`), for a push to
 # main and by hand; any other pull request has Linux alone, the same tests in about 20 minutes. What it
-# brings is met by the other systems before the version that holds it is published (docs/ci.md, "Quick").
+# brings is met by the other systems before the version that holds it is published (docs/dev/checks.md, "Quick runs and full runs").
 #
 # The planning documents are checked apart, by .github/workflows/plan-check.yml
 # (`cargo xtask plan-check`), so a docs failure never hides a code result.
@@ -120,7 +120,7 @@ jobs:
       - name: cargo deny check
         run: cargo deny --all-features --locked check
 
-  # The tests, in parts that run side by side on machines of their own (tests.yml, docs/ci.md "The tests in
+  # The tests, in parts that run side by side on machines of their own (tests.yml, docs/dev/checks.md "The tests in
   # parts"). `main` is protected by the names of the checks: each system keeps the one it had, which
   # is green only when every part passed. A part that failed, was cancelled or did not run makes it red:
   # it runs always, since a check that is skipped counts as passed.

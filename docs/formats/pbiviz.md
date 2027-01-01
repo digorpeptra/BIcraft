@@ -64,7 +64,7 @@ embedded and are embedded on first use (docs/dev/community-visuals.md "Built in 
 visual with the icon from its `.pbiviz.json` (`content.iconBase64`); a visual of that type is drawn
 as a labelled placeholder: the icon above the visual's display name, its title and the fields it
 holds, a line per data role (`bicraft_render`, docs/dev/render.md). The snapshot carries them (`report.custom_visuals`, a visual's `custom_visual`,
-docs/dev/view-snapshot.md). The BIcraft Spec visual is the exception: BIcraft wrote its script and draws its
+docs/dev/interface.md). The BIcraft Spec visual is the exception: BIcraft wrote its script and draws its
 spec with the renderer's own layout ([spec-visual.md](spec-visual.md)).
 
 Not checked against Desktop: a package whose `.pbiviz.json` is not named `<guid>.pbiviz.json` (its
@@ -105,7 +105,7 @@ script for it:
   not limit it.
 - `visual.add`, `visual.bind`, `visual.move_field`, `visual.set_aggregation`,
   `visual.bind_hierarchy` and `report.apply` check a binding as for a built-in visual
-  (docs/dev/mcp.md "Roles"): an unknown role, a measure in a `Grouping` role, or more fields than any
+  (docs/dev/mcp.md "Fields and roles"): an unknown role, a measure in a `Grouping` role, or more fields than any
   condition takes are refused unless `force`; too few are a warning. `visual.set_type` moves the
   fields to the roles that take them. The query and the projections are written as a built-in
   visual's.
@@ -114,7 +114,8 @@ script for it:
   names do not read, is not checked.
 - `report.custom_visuals` lists `roles` and `role_conditions` of each embedded visual.
 
-`requiredTypes` and `preferredTypes` (a value of another type becomes null) are not read.
+`requiredTypes` and `preferredTypes` are read as text, number, date or boolean: a field of another type than the
+required ones, whose values become null, is bound with a warning; a role that also takes a place or a picture is not held to them.
 
 ## Visual projects
 
@@ -201,8 +202,8 @@ The host page runs the package's script, which registers the visual in
   counterparts of the `pbiviz` tool's `--no-minify` and of its `inline-source-map`:
   - **`minify`** (`crates/tsbuild/src/minify.rs`): local names become one or two letters
     (the `name` of a function or class changes with it); comments, line ends and spaces go. Global names, property names and what a direct `eval` or a `with` could
-    read stay, and so do the comments of `externalJS` that state a licence (`/*!`, `@license`,
-    `@preserve`, a copyright line). No code is dropped or rewritten, unlike with Terser. A library
+    read stay, and so do the comments that state a licence (`/*!`, `@license`,
+    `@preserve`, a copyright line): those of `externalJS` in their place, those of the project's files above its script. No code is dropped or rewritten, unlike with Terser. A library
     that is no smaller for it is kept as it is. The style sheet loses its comments and spaces
     (`css.rs`) and the package's JSON its indentation. Three libraries of 1.31 MB put before a
     small visual (d3 7.9.0, lodash 4.17.21, moment 2.30.1) make a script of 0.43 MB (measured
@@ -227,7 +228,7 @@ The host page runs the package's script, which registers the visual in
   `<guid>.<version>.pbiviz`. `visual.import_custom` reads every exported file back as the package
   `visual.add` would embed, and the capabilities validate against `powerbi-visuals-api` 5.3.0's
   schema (`builtin_visuals_tests.rs`). `bicraft-cli visual export NAME... | --all [--out F|DIR]` and
-  Insert › Visuals › Export a BIcraft visual run it. The release archives carry the nine files
+  Insert › Visuals › Export a BIcraft visual run it. The release archives carry all of them
   under `visuals/` (docs/dev/releasing.md); their TypeScript is in this repository.
 
 ### Seen in Desktop

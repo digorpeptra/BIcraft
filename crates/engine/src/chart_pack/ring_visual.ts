@@ -1,13 +1,14 @@
 // BIcraft Ring (docs/formats/chart-pack.md "Ring"): the `IVisual` class. The roles category and
-// value; ./ring lays out the parts. A part selects its category; Other stands for several and
-// selects none.
+// value; ./ring lays out the parts. A part selects its category; Other, which stands for
+// several, selects them all and names the largest in its tooltip.
 "use strict";
 
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
-import { Point, PackVisual, RoleColumn, cellOf, formatsOf, idOf, namesOfColumns, roleColumn, rowsOf, tipLine, tooltipColumns, tooltipLines } from "./base";
-import { Hit, Out, cellText, optNum } from "./kit";
+import { Point, PackVisual, RoleColumn, cellOf, formatsOf, idOf, namesOfColumns, roleColumn, rowsOf, styleOptions, tipLine, tooltipColumns, tooltipLines } from "./base";
+import { Hit, Out, cellText, optNum, turnedInput } from "./kit";
+import { GridOut, turnGrid } from "./multiples";
 import { COLORS, FIGURES, HOLE, MIDDLES, PARTS, PLACES, layoutRing, legendSide } from "./ring";
 import { TextShown } from "./runtime/textsettings";
 import { MAX_ROWS } from "./runtime/cuts";
@@ -16,6 +17,7 @@ import { formatNumber, formatValue } from "./runtime/format";
 import { card, color, colorRule, dropdown, group, number, textInput, toggle } from "./runtime/formatting";
 import { fillsOfView } from "./runtime/fills";
 import { roundingOf } from "./runtime/identity";
+import { ItemScroll, ScrollPoint } from "./runtime/scroll";
 import { word } from "./runtime/strings";
 import { Look, color as colorOf, minimal } from "./runtime/style";
 
@@ -23,13 +25,17 @@ import { Look, color as colorOf, minimal } from "./runtime/style";
 const PLACED = ["Beside the ring", "In the parts", "In the legend"];
 const FIGURED = ["Share", "Value", "Value and share", "None"];
 const MIDDLED = ["Total", "Share of the largest"];
+/** The categories of Other its tooltip names, the largest first. */
+const NAMED = 5;
 
 export class Visual extends PackVisual implements IVisual {
     private cols: (RoleColumn | null)[] = [];
     private tips: RoleColumn[] = [];
+    private readonly scroll: ItemScroll;
 
     constructor(options: VisualConstructorOptions) {
         super(options, "bicraft-ring");
+        this.scroll = new ItemScroll(this.root, this.locale, () => this.draw());
     }
 
     protected measureRole(): string | null {
@@ -48,7 +54,7 @@ export class Visual extends PackVisual implements IVisual {
     }
 
     protected input(dv: any): any {
-        this.cols = [roleColumn(dv, "category"), roleColumn(dv, "value")];
+        this.cols = ["category", "value", "around", "multiples"].map((r) => roleColumn(dv, r));
         this.tips = tooltipColumns(dv);
         const options: any = {
             innerRadius: objectValue(dv, "ring", "innerRadius", NaN),
@@ -77,27 +83,56 @@ export class Visual extends PackVisual implements IVisual {
             options["color" + i] = objectValue(dv, "colors", "part" + i, "");
         }
         // the colours a measure sets row by row (the format pane's fx)
-        return { rows: rowsOf(this.cols), formats: formatsOf(this.cols), names: namesOfColumns(this.cols), options, fills: fillsOfView(dv, MAX_ROWS) };
+        // (and the first small multiple in view, as the reader scrolled)
+        return { rows: rowsOf(this.cols), $first: this.scroll.first, formats: formatsOf(this.cols), names: namesOfColumns(this.cols), options, fills: fillsOfView(dv, MAX_ROWS) };
     }
 
     protected layout(input: any, w: number, h: number): Out {
         return layoutRing(input, w, h);
     }
 
+    protected turn(input: any, out: Out): Out {
+        return turnGrid(input, out, this.w);
+    }
+
+    protected wired(svg: Element, out: Out, drawn: (Element | null)[]): void {
+        const points: ScrollPoint[] = [];
+        for (const hit of out.hits) {
+            const el = drawn[hit.prim];
+            if (el) {
+                const first = Array.isArray(hit.rows) && hit.rows.length > 0 ? hit.rows[0] : hit.row;
+                points.push({ key: `${first} ${hit.around || ""}`, el });
+            }
+        }
+        this.scroll.show(svg, (out as GridOut).scroll, points, turnedInput({ options: styleOptions(this.dataView), locale: this.locale }));
+    }
+
     protected point(hit: Hit): Point | null {
-        const [category, value] = this.cols;
+        const [category, value, around, multiple] = this.cols;
+        const grouping = [category, around, multiple].filter((c) => c !== null);
         const share = { displayName: word(this.locale, "Share of the total"), value: formatNumber(hit.share, "0.0%", this.locale) };
+        const name = (c: RoleColumn | null, en: string) => (c && c.name !== "" ? c.name : word(this.locale, en));
+        const of: number[] = Array.isArray(hit.rows) ? hit.rows : [];
+        const sum = { displayName: name(value, "Value"), value: formatValue(hit.value, value ? value.format : "", this.locale) };
+        if (around && hit.other === undefined) {
+            // a part split around, or one of those around, stands for several rows
+            const ids = of.map((r) => idOf(this.host, grouping, r)).filter((id) => id !== undefined);
+            const own = hit.around === undefined ? tipLine(category, hit.row, this.locale) : [{ displayName: name(category, "Category"), value: hit.of }, { displayName: name(around, "Around"), value: hit.around }];
+            return { id: ids.length === 0 ? undefined : ids.length === 1 ? ids[0] : ids, tip: tipLine(multiple, of[0], this.locale).concat(own, [sum, share], hit.row < 0 ? [] : tooltipLines(this.tips, hit.row, this.locale)) };
+        }
         if (hit.row < 0) {
-            const name = (c: RoleColumn | null, en: string) => (c && c.name !== "" ? c.name : word(this.locale, en));
             const tip = [
                 { displayName: name(category, "Category"), value: hit.other },
-                { displayName: name(value, "Value"), value: formatValue(hit.value, value ? value.format : "", this.locale) },
+                sum,
             ];
-            return { id: undefined, tip: tip.concat([share]) };
+            const rows = of;
+            const named = rows.slice(0, NAMED).map((r) => ({ displayName: tipLine(category, r, this.locale)[0].value, value: (tipLine(value, r, this.locale)[0] || { value: "" }).value }));
+            const ids = rows.map((r) => idOf(this.host, grouping, r)).filter((id) => id !== undefined);
+            return { id: ids.length === 0 ? undefined : ids.length === 1 ? ids[0] : ids, tip: tipLine(multiple, rows.length > 0 ? rows[0] : -1, this.locale).concat(tip, [share], named) };
         }
         return {
-            id: idOf(this.host, [category], hit.row),
-            tip: tipLine(category, hit.row, this.locale).concat(tipLine(value, hit.row, this.locale), [share], tooltipLines(this.tips, hit.row, this.locale)),
+            id: idOf(this.host, grouping, hit.row),
+            tip: tipLine(multiple, hit.row, this.locale).concat(tipLine(category, hit.row, this.locale), tipLine(value, hit.row, this.locale), [share], tooltipLines(this.tips, hit.row, this.locale)),
         };
     }
 

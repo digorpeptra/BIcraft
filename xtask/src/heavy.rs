@@ -1,4 +1,4 @@
-//! The nightly test path (`cargo xtask heavy`, `.github/workflows/nightly.yml`; docs/dev/ci.md):
+//! The nightly test path (`cargo xtask heavy`, `.github/workflows/nightly.yml`; docs/dev/checks.md, "The nightly run"):
 //!
 //! - [`HEAVY`]: tests left out of `cargo xtask ci` because they are big-volume variants of a
 //!   behaviour a gate test already covers at a smaller size;
@@ -7,7 +7,8 @@
 //! - then the desktop app's screenshot tests (`--features gpu-tests`) when wgpu finds an adapter
 //!   (`crate::ci`, `gpu_shots`).
 //!
-//! docs/dev/ci.md lists both; a unit test below checks that the lists and the doc agree. A test goes
+//! docs/dev/checks.md, "The nightly run" lists both; a unit test below checks that the lists and the doc agree. A
+//! test goes
 //! into [`HEAVY`] only when the gate keeps failing on any regression it would catch.
 
 /// One heavy test: its package and its full libtest name (module path included).
@@ -26,7 +27,7 @@ pub const HEAVY: &[Heavy] = &[
     Heavy {
         package: "bicraft-ui",
         test: "tests::speed_ui_tests::a_million_row_report_stays_responsive",
-        why: "the UI speed scenarios over a 1,000,000-row report (docs/dev/ui-perf.md)",
+        why: "the UI speed scenarios over a 1,000,000-row report (docs/dev/checks.md)",
         covered_by: "tests::speed_ui_tests::a_large_report_stays_responsive (100,000 rows)",
     },
     Heavy {
@@ -190,10 +191,10 @@ pub const LONG_RUNS: &[LongRun] = &[
         filter: "all()",
         env: &[("BICRAFT_TABLE_READ_BACK", "1")],
     },
-    // The pages of every report, and more drawn from a seed, by the evaluator and by the plan by blocks, each
+    // The pages of every report, and more drawn from a seed, by the judge of the tests and by the plan by blocks, each
     // gesture on every visual (gate: on the first of each page).
     LongRun {
-        package: "bicraft-engine-tests",
+        package: "bicraft-engine",
         filter: "test(/^pages_both_ways_tests::/)",
         env: &[("BICRAFT_BOTH", "all"), ("BICRAFT_FUZZ_CASES", "36")],
     },
@@ -253,13 +254,13 @@ pub const LONG_RUNS: &[LongRun] = &[
         filter: "test(/rows_past_what_is_held_at_once_are_in_their_groups$/)",
         env: &[("BICRAFT_SCAN_ROWS", "34000000")],
     },
-    // The UI soak of seeded random input (docs/dev/ui-perf.md; gate: 150 actions).
+    // The UI soak of seeded random input (docs/dev/checks.md, "What is measured"; gate: 150 actions).
     LongRun {
         package: "bicraft-ui",
         filter: "test(=tests::speed_ui_tests::random_input_keeps_the_window_responsive)",
         env: &[("BICRAFT_UI_SOAK_ACTIONS", "1500")],
     },
-    // The desktop app's window left open for days (docs/dev/ui-perf.md; gate: 6 rounds).
+    // The desktop app's window left open for days (docs/dev/checks.md, "Long runs of the app"; gate: 6 rounds).
     LongRun {
         package: "bicraft-desktop",
         filter: "test(=a_window_open_for_days_holds_no_more_than_on_the_first)",
@@ -389,6 +390,87 @@ pub const LONG_RUNS: &[LongRun] = &[
         filter: "binary(fuzz_smoke)",
         env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "200000")],
     },
+    // The storage engine and aggregations against the reference evaluator on random models
+    // (gate: 240 and 120 cases).
+    LongRun {
+        package: "bicraft-engine",
+        filter: "test(=preview::general::storage_fuzz::storage_fuzz_matches_the_reference_evaluator) \
+                 | test(=preview::general::aggs_tests::aggregations_fuzz_matches_the_fact)",
+        env: &[("BICRAFT_FUZZ_CASES", "2400")],
+    },
+    // Every fast path against the general evaluator, saved and opened again, and a visual's rows
+    // made every way (gate: 240, 96 and 60 cases).
+    LongRun {
+        package: "bicraft-engine",
+        filter: "test(/^preview::general::same_tests::/)",
+        env: &[("BICRAFT_FUZZ_CASES", "2400")],
+    },
+    // CSV and Parquet files read into packed columns against the value-by-value load (gate: 200
+    // and 150 files).
+    LongRun {
+        package: "bicraft-data",
+        filter: "test(/^m::tests_same::/)",
+        env: &[("BICRAFT_FUZZ_CASES", "6000")],
+    },
+    // The storage engine, the TOPN paths and a sorted export at full size (gate: 300 products for
+    // the rankings, 10,000 sales for the TOPN tests, 6,000 rows exported).
+    LongRun {
+        package: "bicraft-engine",
+        filter: "test(/^preview::general::(storage_tests::storage_engine_matches_the_reference_|mem_tests::topn_over_a_grouping_)/) \
+                 | test(=export_data::tests::an_export_sorted_by_a_value_past_the_grouping_caps_writes_its_first_rows)",
+        env: &[
+            ("BICRAFT_RANK_PRODUCTS", "1000"),
+            ("BICRAFT_TOPN_ROWS", "30000"),
+            ("BICRAFT_EXPORT_ROWS", "30000"),
+        ],
+    },
+    // The scan kernel against a naive loop on random shapes (gate: 64 cases).
+    LongRun {
+        package: "bicraft-scan",
+        filter: "test(=kernel_tests::kernel_matches_a_naive_loop_on_random_shapes)",
+        env: &[("BICRAFT_KERNEL_CASES", "640")],
+    },
+    // Generated models and reports written in every format and read back (gate: 12 to 400 cases).
+    LongRun {
+        package: "bicraft-tmdl",
+        filter: "binary(generated)",
+        env: &[("BICRAFT_GENERATED_CASES", "5000")],
+    },
+    LongRun {
+        package: "bicraft-tmsl",
+        filter: "binary(generated)",
+        env: &[("BICRAFT_GENERATED_CASES", "20000")],
+    },
+    LongRun {
+        package: "bicraft-pbir",
+        filter: "binary(generated)",
+        env: &[("BICRAFT_GENERATED_CASES", "1500")],
+    },
+    LongRun {
+        package: "bicraft-layout",
+        filter: "binary(generated)",
+        env: &[("BICRAFT_GENERATED_CASES", "3000")],
+    },
+    LongRun {
+        package: "bicraft-diff",
+        filter: "binary(generated)",
+        env: &[("BICRAFT_GENERATED_CASES", "6000")],
+    },
+    LongRun {
+        package: "bicraft-pbip",
+        filter: "binary(generated)",
+        env: &[("BICRAFT_GENERATED_CASES", "1000")],
+    },
+    LongRun {
+        package: "bicraft-pbix",
+        filter: "binary(generated)",
+        env: &[("BICRAFT_GENERATED_CASES", "600")],
+    },
+    LongRun {
+        package: "bicraft-pbixwriter",
+        filter: "binary(generated)",
+        env: &[("BICRAFT_GENERATED_CASES", "2000")],
+    },
 ];
 
 /// What part `n` of `of` runs: its long runs, dealt in turn among the parts before the last, and whether it runs the rest (the
@@ -480,14 +562,14 @@ mod tests {
         }
     }
 
-    /// docs/dev/ci.md names every heavy test and every long run's package and variable.
+    /// docs/dev/checks.md names every heavy test and every long run's package and variable.
     #[test]
     fn the_doc_lists_the_nightly_path() {
-        let doc = std::fs::read_to_string(crate::root().join("docs/dev/ci.md")).unwrap();
+        let doc = std::fs::read_to_string(crate::root().join("docs/dev/checks.md")).unwrap();
         for t in HEAVY {
             assert!(
                 doc.contains(&format!("`{}`", t.test)),
-                "docs/dev/ci.md does not list `{}`",
+                "docs/dev/checks.md does not list `{}`",
                 t.test
             );
         }
@@ -495,7 +577,7 @@ mod tests {
             for (k, v) in r.env {
                 assert!(
                     doc.contains(&format!("`{}`", r.package)) && doc.contains(&format!("{k}={v}")),
-                    "docs/dev/ci.md does not list the long run of `{}` ({k}={v})",
+                    "docs/dev/checks.md does not list the long run of `{}` ({k}={v})",
                     r.package
                 );
             }

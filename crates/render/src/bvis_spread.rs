@@ -8,15 +8,15 @@
 use super::box_plot::{CENTERS, MAX_BOXES, Stats};
 use super::bullet::{LEFT, SEEN};
 use super::{
-    Data, Opts, PAD, Title, Units, axis_domain, density, fit, label_width, lang_in, names_of, path,
-    plot_back, poly, room_for, row_extra, scale, text_at, value_text, x_axis, x_grid,
+    Data, FormatUnit, Opts, PAD, Title, Units, axis_domain, density, fit, label_width, lang_in, names_of,
+    path, plot_back, poly, room_for, row_extra, scale, text_at, unit_of_roles, value_text, x_axis, x_grid,
 };
 use crate::chart_pack::lerp_color;
 use crate::inks::Ink;
 use crate::item_scroll::{Reader, SIDE, View};
 use crate::look::{Look, clip_to, contrast, mix};
 use crate::room::SCALE;
-use crate::spec::{Deco, Domain, Prim, TextOpts, dressed, est, inside, line, r2, text, unit_text};
+use crate::spec::{Deco, Domain, Prim, TextOpts, dressed, est, inside, line, r2, text};
 use crate::visual_words::word;
 
 /// A category: its name, its statistics, its rows and its values.
@@ -48,6 +48,7 @@ struct Frame<'a> {
     boxes: &'a [Group],
     names: Vec<String>,
     lang: &'a str,
+    unit: FormatUnit,
     /// The names', the figures' and the scale's texts.
     tx: TextOpts,
     tl: TextOpts,
@@ -81,6 +82,7 @@ impl<'a> Frame<'a> {
             boxes,
             names: boxes.iter().map(|b| clip_to(&b.0, 40)).collect(),
             lang: lang_in(d),
+            unit: unit_of_roles(d, k, &["value"], lang_in(d)),
             show_x: d.col("category", 0).is_some() && tx.shown(true),
             tx,
             tl: text_at(o.0, "labels", k.value, &k.label),
@@ -108,7 +110,7 @@ impl<'a> Frame<'a> {
 
     fn figure(&self, v: f64, most: f64) -> String {
         let s = value_text(self.d, &["value"], v, self.lang);
-        unit_text(&self.tl, v, most, self.lang, s)
+        self.unit.label(&self.tl, v, most, self.lang, s)
     }
 
     /// The height of the key over the rows (0: none).
@@ -413,7 +415,9 @@ pub(super) fn ranges(
     }
     f.row_names(out, &view, from, from - PAD - side.h, &mid);
     if numbers {
-        x_axis(out, k, &ln.axis, &dom, left, right, bottom, w, &f.ty, f.lang, "");
+        x_axis(
+            out, k, &ln.axis, &dom, left, right, bottom, w, &f.ty, f.lang, &f.unit,
+        );
     }
     foot.below(out, k, left, right, h - PAD);
     side.beside(out, k, top, bottom);
@@ -567,7 +571,9 @@ pub(super) fn values(
         let marks: Vec<usize> = (first..out.len()).collect();
         u.unit(rows.clone(), stats_of(s), &marks);
     }
-    x_axis(out, k, &ln.axis, &dom, left, right, bottom, w, &f.ty, f.lang, "");
+    x_axis(
+        out, k, &ln.axis, &dom, left, right, bottom, w, &f.ty, f.lang, &f.unit,
+    );
     let mid = |g: usize| top + step * (g as f64 + 0.5);
     f.row_names(out, &view, left, left - PAD - side.h, &mid);
     foot.below(out, k, left, right, h - PAD);

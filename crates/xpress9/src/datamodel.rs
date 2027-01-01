@@ -565,20 +565,14 @@ pub enum CompressionMode {
     Balanced,
     /// [`CompressionMode::Balanced`] with a lookup depth of at most 1, which also selects
     /// upstream's small 2^12-entry hash table: several times faster again per thread, for a
-    /// part a few percent larger. A chunk of [`ALONE_FROM`] bytes or more is not primed: it decodes
+    /// part a few percent larger. Its chunks are not primed: each decodes
     /// without those before it. The default.
     #[default]
     Fast,
 }
 
-/// [`CompressionMode::Balanced`] and [`CompressionMode::Fast`]: bytes of preceding input each
-/// chunk's encoder is primed with (capped at half the window).
+/// [`CompressionMode::Balanced`]: bytes of preceding input each chunk's encoder is primed with (capped at half the window).
 pub const PARALLEL_HISTORY: usize = 256 << 10;
-
-/// Bytes from which a chunk of [`CompressionMode::Fast`] is compressed as if it were the first. Reading a column
-/// then decodes its own chunks and no other, on every thread at once; primed, each led to the one before it. A chunk
-/// of 2 MiB is less than 0.1 % larger for it (docs/formats/xpress9.md §6.1).
-pub(crate) const ALONE_FROM: usize = 1 << 20;
 
 /// [`FramingPlan::threads`] = 0 uses the machine's parallelism, capped at this many threads
 /// (each worker holds an encoder of about `9 * 2^window` bytes).
@@ -617,7 +611,8 @@ impl FramingPlan {
     /// - encoder: [`EncoderParams::power_bi_desktop`], with the window size, MTF entry count and
     ///   minimum match lengths of the sample's first block header (the lookup depth and the
     ///   lazy evaluation are not recorded in a stream);
-    /// - chunk size: the first chunk's size of a single-threaded sample with several chunks, the
+    /// - chunk size: the largest chunk's size of a single-threaded sample with several chunks (some are shorter,
+    ///   where files that moved were copied: [`crate::recompress_datamodel_to`]), the
     ///   `chunk_uncompressed_size` of a multithreaded sample, else [`DEFAULT_CHUNK_SIZE`]
     ///   ([`FINE_CHUNK_SIZE`] is that of a chunk of [`FramingPlan::fine`], whose others have the default);
     /// - mode: [`CompressionMode::Fast`], with an automatic thread count.
@@ -648,7 +643,7 @@ impl FramingPlan {
             }
             let sampled = match (info.layout, info.multithreaded_header) {
                 (Layout::SingleThreaded, _) if info.chunks.len() > 1 => {
-                    info.chunks.first().map(|c| u64::from(c.uncompressed_size))
+                    info.chunks.iter().map(|c| u64::from(c.uncompressed_size)).max()
                 }
                 (Layout::MultiThreaded, Some(h)) => Some(h.chunk_uncompressed_size),
                 _ => None,
@@ -730,9 +725,12 @@ impl FramingPlan {
         plan
     }
 
-    /// Bytes of the input before a chunk that its encoder of the parallel modes is primed with.
+    /// Bytes of the input before a chunk that its encoder of the parallel modes is primed with. None for
+    /// [`CompressionMode::Fast`]: reading a column then decodes its own chunks and no other, on every thread at once, where
+    /// each primed one leads to the one before it, and a chunk says its checksum. A chunk of 2 MiB is less than 0.1 %
+    /// larger for it (docs/formats/xpress9.md §6.1).
     fn history(&self) -> usize {
-        if self.mode == CompressionMode::Fast && self.chunk_size >= ALONE_FROM {
+        if self.mode == CompressionMode::Fast {
             0
         } else {
             PARALLEL_HISTORY
@@ -947,9 +945,7 @@ pub(crate) fn renumber_blocks(
 /// The worker count for `chunks` chunks.
 fn worker_count(plan: &FramingPlan, chunks: usize) -> usize {
     let wanted = if plan.threads == 0 {
-        std::thread::available_parallelism()
-            .map_or(1, std::num::NonZero::get)
-            .min(MAX_AUTO_THREADS)
+        bicraft_env::threads::processors().min(MAX_AUTO_THREADS)
     } else {
         plan.threads
     };

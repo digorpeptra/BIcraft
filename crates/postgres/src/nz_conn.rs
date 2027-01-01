@@ -18,7 +18,7 @@ use bicraft_data::wire::{self, Timed};
 use rustls::ClientConfig;
 
 use crate::conn::{Inner, ResultSet, RowSink};
-use crate::nz_proto::{self as p, PRODUCT, auth, op, protocol};
+use crate::nz_proto::{self as p, PRODUCT, auth, op, protocol, stopped};
 
 /// What [`open`] needs.
 pub struct Target<'a> {
@@ -314,7 +314,7 @@ impl NzConn {
                 }
             }
         }
-        Err(protocol("the sign-in did not finish"))
+        Err(stopped("the sign-in did not finish"))
     }
 
     /// The rest of a message whose tag was read: the command number, then the length and body (a
@@ -542,7 +542,7 @@ fn value_error(e: &str) -> ConnectError {
 
 fn unexpected(tag: u8) -> ConnectError {
     match tag {
-        b'u' | b'U' | b'l' | b'e' | b'x' => protocol("external table transfers are not supported"),
+        b'u' | b'U' | b'l' | b'e' | b'x' => stopped("external table transfers are not supported"),
         other => protocol(format!("unexpected message 0x{other:02X} in an answer")),
     }
 }

@@ -8,6 +8,7 @@
 //! decompress in memory are streamed. How each figure is derived, and how it compares with the
 //! engine's storage DMVs, is in `docs/formats/vertipaq-stats.md`.
 
+use bicraft_model::NameCase;
 use std::collections::HashMap;
 
 use bicraft_sqlite::Value as Sql;
@@ -672,7 +673,7 @@ pub(crate) fn storage_stats(s: &Session, params: &Value) -> Result<Value, String
     let with_row_number = opt_bool(params, "row_number")?.unwrap_or(false);
     let st = load(s)?;
     if let Some(name) = only
-        && !st.tables.iter().any(|t| t.name.eq_ignore_ascii_case(name))
+        && !st.tables.iter().any(|t| t.name.same_name(name))
     {
         return Err(format!("no stored table named '{name}'"));
     }
@@ -684,7 +685,7 @@ pub(crate) fn storage_stats(s: &Session, params: &Value) -> Result<Value, String
     let tables: Vec<Value> = st
         .tables
         .iter()
-        .filter(|t| only.is_none_or(|n| t.name.eq_ignore_ascii_case(n)))
+        .filter(|t| only.is_none_or(|n| t.name.same_name(n)))
         .map(|t| {
             let size = st.table_size(t);
             let mut v = json!({

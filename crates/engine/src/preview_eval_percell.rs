@@ -1,9 +1,9 @@
-//! Members folded in the cells of a grouping (`docs/dev/storage-engine.md`, "Members folded by cell"):
+//! Members folded in the cells of a grouping (`docs/dev/engine.md`, "Measures computed for all the cells"):
 //! `AVERAGEX(VALUES(Sales[Customer]), [Total])` by day, `MAXX`, `SUMX`, `COUNTX`, and
 //! `COUNTROWS(FILTER(VALUES(…), [Total] > 100))`.
 //! Role: evaluate measure (fast-path)
 //!
-//! [`super::over`] lists the members of each cell, then reads the measure of each. Here the scan
+//! Nothing lists the members of each cell, nor reads the measure of each. The scan
 //! grouped by the cells' columns and the members' is the list: a member without a value counts for
 //! nothing in these iterators, and one with a value has rows in the cell, so it is among the members
 //! the cell sees. The groups are folded by cell, from a scan already kept when there is one, else from a
@@ -12,22 +12,17 @@
 //!
 //! What this takes: the values of columns (one, or several of a `SUMMARIZE` or `CROSSJOIN`), one
 //! aggregation for each, conditions that compare it with a value the same in every cell, iterators
-//! nested in one another. Anything else is left to [`super::over`], and so is a cell whose numbers a
+//! nested in one another. Anything else is left to the caller, and so is a cell whose numbers a
 //! double may not add up exactly.
 
 use bicraft_env::seams::Seam;
-use std::rc::Rc;
 use std::sync::Arc;
 
-use bicraft_dax::ast::Expr;
-
-use super::super::super::{NONE, compares, currency, hops_to, mean, need, reads_data, whole};
+use super::super::super::{NONE, compares, currency, hops_to, mean, whole};
 use super::super::fan::Through;
 use super::super::numbered::{self, Work};
 use super::super::{Acc, EntryKey, Lut, PredSet, Quick, rel_key, trace};
-use super::{
-    Agg, At, Cells, ColData, ColId, Done, Engine, FCtx, FKind, Halt, Node, Scope, TabId, V, VecPlan, scan,
-};
+use super::{Agg, ColData, ColId, Done, Engine, FCtx, FKind, Halt, TabId, V, VecPlan, scan};
 use crate::preview::{bound, seam};
 
 #[path = "preview_eval_percell_fold.rs"]
@@ -44,8 +39,6 @@ const ROWS_PER_PAIR: Seam = Seam::new("percell::ROWS_PER_PAIR", 4);
 const TASK: Seam = Seam::new("percell::TASK", 1 << 16);
 /// Most groups whose values are made one by one.
 const MAX_MADE: usize = 1 << 20;
-/// Contexts of a `CALCULATE` from which their cells share scans the way of [`super::over`].
-const MAX_PARTS: usize = 2;
 /// Iterators in one another.
 const MAX_NESTED: usize = 3;
 /// Most folds kept, and most cells of one.
@@ -317,346 +310,7 @@ impl Pairs {
 }
 
 impl Engine<'_, '_> {
-    /// `f(args)` in each cell, its members' values read from one grouped scan.
-    pub(super) fn per_cell(
-        &mut self,
-        f: &str,
-        args: &[Option<Expr>],
-        at: &At,
-        cells: &mut Cells<'_>,
-    ) -> Done<Node> {
-        if at.row.is_some() || at.level.parts > MAX_PARTS || self.mem.on() && self.mem.room() < 1 << 20 {
-            return Err(Halt::Leave);
-        }
-        let shape = self.shape(f, args, at)?;
-        let mut axes = Vec::new();
-        let t = self.col_table(shape.leaf.1)?;
-        let lean = self.lean_level(&at.level, t)?;
-        let level = lean.as_ref().unwrap_or(&at.level);
-        let reach = self.reach(&level.fc, t)?;
-        for (c, p) in &level.axes {
-            if reach.get(self.col_table(*c)?).copied().unwrap_or(true) {
-                axes.push((*c, *p));
-            }
-        }
-        let cols: Vec<ColId> = axes.iter().map(|(c, _)| *c).collect();
-        let (cards, folded) = self.folded_members(&shape, &[], &level.fc, &cols)?;
-        let mut seen: Vec<usize> = axes.iter().map(|(_, p)| *p).collect();
-        seen.sort_unstable();
-        let keys = self.keys(&seen, cells)?;
-        self.tick(keys.count)?;
-        let mut out = Vec::with_capacity(keys.count);
-        for k in 0..keys.count {
-            let i = keys.a_cell(k).ok_or(Halt::Leave)?;
-            let combo = cells.combos.get(i).ok_or(Halt::Leave)?;
-            let mut cell = Some(0u64);
-            for ((_, p), card) in axes.iter().zip(&cards) {
-                let code = combo.get(*p).copied().unwrap_or(0) as usize;
-                cell = cell
-                    .filter(|_| code < *card)
-                    .and_then(|c| c.checked_mul(*card as u64)?.checked_add(code as u64));
-            }
-            out.push(self.member_result(f, &folded, cell)?);
-        }
-        hit();
-        Ok(Node::Values(out, Some(Rc::clone(&keys))))
-    }
-
-    /// [`Engine::per_cell`] in the one filter context of `s`. `None`: the members are listed.
-    pub(in crate::preview::general) fn per_context(
-        &mut self,
-        f: &str,
-        args: &[Option<Expr>],
-        s: &Scope,
-    ) -> Result<Option<V>, super::Fail> {
-        // (a filter on one value is that of a cell or of a row: its likes share a scan elsewhere)
-        let one = |k: &FKind| matches!(k, FKind::Code(_) | FKind::Row(..));
-        if super::off()
-            || self.store.is_none()
-            || !self.groups.is_empty()
-            || !s.rc.is_empty()
-            || s.fc.filters.iter().any(|f| one(&f.kind))
-            || self.reads_a_source()
-        {
-            return Ok(None);
-        }
-        let at = At {
-            level: Rc::new(super::Level {
-                fc: s.fc.child(),
-                axes: Vec::new(),
-                rows: Vec::new(),
-                parts: 1,
-            }),
-            names: Rc::new(super::Names {
-                env: s.env.clone(),
-                slots: vec![None; s.env.len()],
-            }),
-            depth: s.depth,
-            mdepth: s.mdepth,
-            in_model: false,
-            row: None,
-            own: Rc::default(),
-        };
-        let (work, refused) = (self.work, self.mem.refused);
-        let mut run = || {
-            let shape = self.shape(f, args, &at)?;
-            let (_, folded) = self.folded_members(&shape, &[], s.fc, &[])?;
-            self.member_result(f, &folded, Some(0))
-        };
-        match run() {
-            Ok(v) => {
-                hit();
-                Ok(Some(v))
-            }
-            Err(Halt::Stop(f)) => Err(f),
-            Err(Halt::Leave) => {
-                self.work = work;
-                self.mem.refused = refused;
-                Ok(None)
-            }
-        }
-    }
-
-    fn member_result(&self, f: &str, folded: &Folded, cell: Option<u64>) -> Done<V> {
-        let met = cell.and_then(|c| folded.binary_search_by_key(&c, |(k, _)| *k).ok());
-        match met.and_then(|i| folded.get(i)) {
-            None => Ok(V::Blank),
-            Some((_, m)) => m.result(f).map(shown).ok_or(Halt::Leave),
-        }
-    }
-
     // --- the shape ----------------------------------------------------------------------------
-
-    /// The iterators of `f(args)` and the aggregation under them.
-    fn shape(&mut self, f: &str, args: &[Option<Expr>], at: &At) -> Done<Shape> {
-        let mut each: Vec<Each> = Vec::new();
-        let (mut f, mut args) = (f.to_string(), args.to_vec());
-        loop {
-            if each.len() >= MAX_NESTED {
-                return Err(Halt::Leave);
-            }
-            let src = need(&args, 0, &f)?.clone();
-            let body = match f.as_str() {
-                "COUNTROWS" => None,
-                _ => Some(need(&args, 1, &f)?.clone()),
-            };
-            let (table, keep) = match &src {
-                Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("FILTER") => {
-                    (need(args, 0, "FILTER")?, Some(need(args, 1, "FILTER")?))
-                }
-                x => (x, None),
-            };
-            let (cols, of) = self.members_of(table, at)?;
-            let mut tests = Vec::new();
-            let mut tested = None;
-            if let Some(keep) = keep {
-                self.tests_of(keep, at, &mut tests, &mut tested)?;
-            }
-            // (a member without a value must not count)
-            if body.is_none()
-                && !tests
-                    .iter()
-                    .any(|t| compares(self.lang, &t.op, &V::Blank, &t.with) == Some(false))
-            {
-                return Err(Halt::Leave);
-            }
-            let known = |c: &ColId| each.iter().any(|e: &Each| e.cols.contains(c));
-            if cols.iter().any(known) || at.level.axes.iter().any(|(c, _)| cols.contains(c)) {
-                return Err(Halt::Leave);
-            }
-            let leaf = match &body {
-                None => tested,
-                Some(b) => self.moved_agg(b, at),
-            };
-            if let Some(leaf) = leaf {
-                if tested.is_some_and(|t| t != leaf) {
-                    return Err(Halt::Leave);
-                }
-                each.push(Each {
-                    f,
-                    cols,
-                    tests,
-                    made: None,
-                    decimals: false,
-                    codes: false,
-                    many: None,
-                });
-                let shape = Shape { each, leaf };
-                if of.is_some_and(|x| x != self.col_table(leaf.1).unwrap_or(x)) {
-                    return Err(Halt::Leave);
-                }
-                self.members_seen(&shape, &at.level.fc)?;
-                return Ok(shape);
-            }
-            // an iterator in the rows of this one
-            if keep.is_some() || of.is_some() {
-                return Err(Halt::Leave);
-            }
-            let (inner, inner_args) = self.iterator_in(&body.ok_or(Halt::Leave)?, at)?;
-            each.push(Each {
-                f,
-                cols,
-                tests,
-                made: None,
-                decimals: false,
-                codes: false,
-                many: None,
-            });
-            (f, args) = (inner, inner_args);
-        }
-    }
-
-    /// The columns whose values `e` lists, and the table whose rows must hold them (none: the values
-    /// of each column, with a blank row's).
-    fn members_of(&mut self, e: &Expr, at: &At) -> Done<(Vec<ColId>, Option<TabId>)> {
-        let Expr::Call { name, args, .. } = e else {
-            return Err(Halt::Leave);
-        };
-        let up = name.to_ascii_uppercase();
-        let mut cols = Vec::new();
-        let mut of = None;
-        match (up.as_str(), args.as_slice()) {
-            ("VALUES", [Some(c)]) => cols.push(self.col_ref(c).ok_or(Halt::Leave)?),
-            // (without the blank row: the facts' own column has none)
-            ("DISTINCT", [Some(c)]) => {
-                let c = self.col_ref(c).ok_or(Halt::Leave)?;
-                of = Some(self.col_table(c)?);
-                cols.push(c);
-            }
-            ("SUMMARIZE", [Some(Expr::Name { name, .. }), by @ ..]) if !by.is_empty() => {
-                if at.names.env.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
-                    return Err(Halt::Leave);
-                }
-                of = Some(self.table_id(name).ok_or(Halt::Leave)?);
-                for c in by {
-                    let c = c.as_ref().and_then(|c| self.col_ref(c)).ok_or(Halt::Leave)?;
-                    if cols.contains(&c) {
-                        return Err(Halt::Leave);
-                    }
-                    cols.push(c);
-                }
-            }
-            ("CROSSJOIN", tables) if tables.len() > 1 => {
-                for t in tables {
-                    let Some(Expr::Call { name, args, .. }) = t else {
-                        return Err(Halt::Leave);
-                    };
-                    let [Some(c)] = args.as_slice() else {
-                        return Err(Halt::Leave);
-                    };
-                    let c = self.col_ref(c).ok_or(Halt::Leave)?;
-                    if !name.eq_ignore_ascii_case("VALUES") || cols.contains(&c) {
-                        return Err(Halt::Leave);
-                    }
-                    cols.push(c);
-                }
-            }
-            _ => return Err(Halt::Leave),
-        }
-        Ok((cols, of))
-    }
-
-    /// The comparisons of one aggregation (`of`) with constants that `e` asks for together.
-    fn tests_of(
-        &mut self,
-        e: &Expr,
-        at: &At,
-        out: &mut Vec<Test>,
-        of: &mut Option<(Agg, ColId)>,
-    ) -> Done<()> {
-        let Expr::Binary { op, lhs, rhs, .. } = e else {
-            return Err(Halt::Leave);
-        };
-        if op == "&&" {
-            self.tests_of(lhs, at, out, of)?;
-            return self.tests_of(rhs, at, out, of);
-        }
-        let turned = match op.as_str() {
-            "=" | "==" | "<>" => op.as_str(),
-            "<" => ">",
-            "<=" => ">=",
-            ">" => "<",
-            ">=" => "<=",
-            _ => return Err(Halt::Leave),
-        };
-        let (leaf, op, with) = match (self.moved_agg(lhs, at), self.moved_agg(rhs, at)) {
-            (Some(l), None) => (l, op.as_str(), rhs),
-            (None, Some(l)) => (l, turned, lhs),
-            _ => return Err(Halt::Leave),
-        };
-        if of.is_some_and(|o| o != leaf) || at.names.in_expr(with) || reads_data(with, &at.names.env, 0) {
-            return Err(Halt::Leave);
-        }
-        *of = Some(leaf);
-        let s = Scope {
-            fc: &at.level.fc,
-            rc: &[],
-            env: &at.names.env,
-            depth: at.depth,
-            mdepth: at.mdepth,
-        };
-        let with = self.scalar(with, &s)?;
-        // (a text or a truth value is another comparison, or an error)
-        if !matches!(with, V::Num(_) | V::Cur(_) | V::Whole(_) | V::Blank) {
-            return Err(Halt::Leave);
-        }
-        out.push(Test {
-            op: op.to_string(),
-            with,
-        });
-        Ok(())
-    }
-
-    /// `e` as an aggregation in the context a row makes: a measure, or a `CALCULATE` without filters.
-    fn moved_agg(&mut self, e: &Expr, at: &At) -> Option<(Agg, ColId)> {
-        let e = match e {
-            Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("CALCULATE") => {
-                match args.as_slice() {
-                    [Some(x)] => x,
-                    _ => return None,
-                }
-            }
-            Expr::Column { .. } => e,
-            _ => return None,
-        };
-        if at.names.in_expr(e) {
-            return None;
-        }
-        self.direct_agg(e, &at.names.env, 0)
-    }
-
-    /// The iterator `e` is, alone or as the expression of a measure.
-    fn iterator_in(&mut self, e: &Expr, at: &At) -> Done<(String, Vec<Option<Expr>>)> {
-        let of_measure;
-        let mut e = e;
-        if let Expr::Call { name, args, .. } = e
-            && name.eq_ignore_ascii_case("CALCULATE")
-            && let [Some(x)] = args.as_slice()
-        {
-            e = x;
-        }
-        if let Expr::Column { table, name, .. } = e {
-            let def = self.measure_def(table.as_deref(), name).ok_or(Halt::Leave)?;
-            of_measure = def.expr.clone().ok_or(Halt::Leave)?;
-            // (it sees no variable, and one would hide a table)
-            if !at.names.env.is_empty() {
-                return Err(Halt::Leave);
-            }
-            e = &of_measure;
-        }
-        match e {
-            Expr::Call { name, args, .. } => {
-                let up = name.to_ascii_uppercase();
-                match up.as_str() {
-                    "SUMX" | "AVERAGEX" | "MINX" | "MAXX" | "COUNTX" | "COUNTAX" | "COUNTROWS" => {
-                        Ok((up, args.clone()))
-                    }
-                    _ => Err(Halt::Leave),
-                }
-            }
-            _ => Err(Halt::Leave),
-        }
-    }
 
     /// Whether each member with a value in a cell is one the cell's table lists, and its row makes the
     /// context the scan's groups are.
@@ -933,9 +587,15 @@ impl Engine<'_, '_> {
             let mut out = Folded::new();
             let mut codes = vec![0u32; plan.pos.len()];
             let mut w = Work::default();
-            for g in first..first.saturating_add(TASK.get()).min(groups) {
+            let end = first.saturating_add(TASK.get()).min(groups);
+            let mut ends = Vec::new();
+            if let Some(e) = &extremes {
+                ends.resize(end.saturating_sub(first), None);
+                e.of_groups(plan, first, &mut ends);
+            }
+            for g in first..end {
                 let v = match &extremes {
-                    Some(e) => e.at(plan, g)?,
+                    Some(_) => ends.get(g.wrapping_sub(first)).copied().flatten()?,
                     None => plan.quick(Some(g))?,
                 };
                 if matches!(v, Quick::Blank) || !keeps(v)? {
@@ -1106,10 +766,6 @@ impl Engine<'_, '_> {
             }
         }
         let met = |(_, m): &(u64, Met)| m.n > 0 || m.refused || m.seen > 0;
-        #[cfg(test)]
-        MET.with(|n| n.set(n.get().saturating_add(1)));
-        #[cfg(test)]
-        ALONE.with(|n| n.set(n.get().saturating_add(usize::from(alone))));
         Ok(Some((0u64..).zip(all).filter(met).collect()))
     }
 
@@ -1286,31 +942,4 @@ fn keeps(lang: super::super::super::TextOrder, tests: &[Test], v: Quick) -> Opti
         }
     }
     Some(true)
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Iterators folded so far on this thread, and those whose groups were not held.
-    static HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static MET: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Those of [`MET`] whose members were the rows.
-    static ALONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Iterators folded so far on this thread whose members were the rows.
-#[cfg(test)]
-pub(in crate::preview::general) fn alone_hits() -> usize {
-    ALONE.with(std::cell::Cell::get)
-}
-
-/// Iterators folded so far on this thread, and those whose groups were not held.
-#[cfg(test)]
-pub(in crate::preview::general) fn per_cell_hits() -> (usize, usize) {
-    (HITS.with(std::cell::Cell::get), MET.with(std::cell::Cell::get))
-}
-
-/// One more iterator.
-fn hit() {
-    #[cfg(test)]
-    HITS.with(|h| h.set(h.get().saturating_add(1)));
 }

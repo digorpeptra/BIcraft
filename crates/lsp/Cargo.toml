@@ -11,6 +11,10 @@ exclude.workspace = true
 keywords = ["lsp", "power-bi", "dax", "tmdl", "power-query"]
 categories = ["development-tools"]
 
+[lib]
+# no example in its doc comments: no rustdoc run (`cargo xtask ci`, xtask/src/doctest_crates.rs)
+doctest = false
+
 [dependencies]
 # the references to an object in DAX text, resolved as `model.usage` and the renames resolve them;
 # the `DEFINE` items of a `.dax` query

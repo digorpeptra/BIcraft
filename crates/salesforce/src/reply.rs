@@ -27,10 +27,7 @@ pub const MAX_COLUMNS: usize = 5_000;
 pub const MAX_NEXT_URL: usize = 2048;
 
 pub(crate) fn protocol(message: impl Into<String>) -> ConnectError {
-    ConnectError::new(
-        ConnectErrorKind::Network,
-        format!("{PRODUCT}: {}", message.into()),
-    )
+    bicraft_data::wire::protocol(PRODUCT, message)
 }
 
 fn clip(s: &str, n: usize) -> String {

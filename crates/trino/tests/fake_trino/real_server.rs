@@ -338,3 +338,34 @@ fn stops_and_refusals_are_told() {
         assert!(e.to_lowercase().contains("certificate"), "{e}");
     }
 }
+
+/// Statements stopped at moments all along them: each ends at once and the coordinator runs none of them any more.
+#[test]
+fn a_statement_of_a_real_server_stops_at_any_moment() {
+    let Some(srv) = real() else { return };
+    let schema = format!("{}.default", srv.catalog);
+    srv.run(&format!("DROP VIEW IF EXISTS {schema}.bicraft_slow"));
+    let many = "UNNEST(sequence(1, 10000)) AS a(i) CROSS JOIN UNNEST(sequence(1, 10000)) AS b(j) \
+                CROSS JOIN UNNEST(sequence(1, 10000)) AS c(k)";
+    srv.run(&format!(
+        "CREATE VIEW {schema}.bicraft_slow AS SELECT sum(i * j % (k + 1)) AS n FROM {many}"
+    ));
+    let m = srv.m("bicraft_slow", "View", "T");
+    for after in (0..12).map(|i| Duration::from_millis(i * i * 10)) {
+        let o = srv.options();
+        let (r, on) = bicraft_data::wire::fake::cancelled_after(after, || load_m_with(&m, &o));
+        assert!(r.is_err() && on < Duration::from_secs(2), "{after:?}: {on:?}");
+    }
+    let running = "SELECT query_id FROM system.runtime.queries WHERE state NOT IN ('FINISHED', 'FAILED') \
+                   AND source = 'bicraft'";
+    let begun = std::time::Instant::now();
+    loop {
+        let left = srv.run(running);
+        if left.is_empty() {
+            break;
+        }
+        assert!(begun.elapsed() < Duration::from_secs(5), "left running: {left:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    srv.run(&format!("DROP VIEW {schema}.bicraft_slow"));
+}

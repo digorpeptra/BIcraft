@@ -144,11 +144,12 @@ pub(crate) fn connector(s: &Session, flavor: Flavor) -> Result<Arc<HiveConnector
         None => Settings::from_env(flavor)?,
     };
     let store = s.hive_credentials.clone();
-    Ok(Arc::new(HiveConnector::new(
+    let c = HiveConnector::new(
         flavor,
         Arc::new(move |server: &str| credential(&store, flavor, server)),
         settings,
-    )))
+    );
+    Ok(Arc::new(c.with_told(crate::call_scope::told_now())))
 }
 
 /// `source.credentials {kind: spark | impala | hivellap | azurehivellap, server, user?, password?,

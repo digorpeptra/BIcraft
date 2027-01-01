@@ -5,11 +5,12 @@
 // The TypeScript twin of crates/render/src/chart_pack/calendar.rs.
 "use strict";
 
-import { MS_PER_DAY, Out, PAD, Prim, beside, cellNum, civilFromDays, daysFromCivil, dressed, est, fit, fmtAuto, highlighted, localNum, hlNum, langOf, legendPlace, legendTitle, ownText, lerpColor, lookOfInput, optBool, optColor, optNum, optionsOf, parseIso, r2, rowsOf, shownOr, text, textOpts, titleBefore, unitText } from "./kit";
+import { MS_PER_DAY, Out, PAD, Prim, beside, cellNum, civilFromDays, daysFromCivil, describe, dressed, est, fit, fmtAuto, highlighted, localNum, hlNum, langOf, legendPlace, legendTitle, ownText, lerpColor, lookOfInput, optBool, optColor, optNum, optionsOf, parseIso, r2, rowsOf, shownOr, text, textOpts, titleBefore, unitText } from "./kit";
 import { TextOpts } from "./spec";
 import { LEGACY_PALETTE, Look, bold, color, dim, minimal, mix, onColor, part, pushCard, textW, tile } from "./runtime/style";
 import { inked } from "./runtime/contrast";
 import { shift } from "./runtime/direction";
+import { marked } from "./runtime/marks";
 import { aside, sideHolds, sideLeft, sideTitle, sideWidth, settleSide, sideRoom } from "./runtime/side_legend";
 import { Cut, MAX_ROWS, cut, nothing, sums } from "./runtime/cuts";
 import { cultureOf, word } from "./runtime/strings";
@@ -186,7 +187,8 @@ function dayValue(out: Out, lk: Look, b: number[], c: string, z: number, v: numb
 function dayCell(out: Out, lk: Look, b: number[], c: string, scale: number, corner: number, z: number, row: number, v: number, parts: Map<number, number> | null, values: Values | null): void {
     const [x, y, w, h] = b;
     out.hits.push({ row, prim: out.prims.length, day: z, value: v });
-    const t = tile(lk, x, y, w, h, c, corner, false);
+    const cell = (y: number, h: number) => marked(tile(lk, x, y, w, h, c, corner, false), "flow");
+    const t = cell(y, h);
     if (!parts) {
         out.prims.push(inked(t, "size", scale));
         if (values) {
@@ -200,7 +202,7 @@ function dayCell(out: Out, lk: Look, b: number[], c: string, scale: number, corn
     if (p !== null) {
         const ph = (h * p) / v;
         out.hits.push({ row, prim: out.prims.length, day: z, value: v });
-        out.prims.push(tile(lk, x, y + h - ph, w, ph, c, corner, false));
+        out.prims.push(cell(y + h - ph, ph));
     }
 }
 
@@ -404,6 +406,9 @@ function stripes(out: Out, s: Stripes, days: Map<number, number[]>, w: number, h
             gaps = gaps || !days.has(z);
         }
     }
+    if (s.showLegend) {
+        scaleKey(out, lk, s.place, s.title, [lo, hi], [low, high], flat, s.lang, tg, gaps ? missing : "");
+    }
     const rowed = s.showLegend && h >= SCALED && (side === 0 || gaps);
     const row = rowed ? tg.set.size + 13 : 0;
     const above = rowed && side === 0 && s.place !== "Bottom";
@@ -448,7 +453,7 @@ function stripes(out: Out, s: Stripes, days: Map<number, number[]>, w: number, h
             const c = shade(lk, low, high, at);
             // a little over the next day's stroke, so that no light shows between the two
             const wide = one + (days.has(z + 1) && z < z1 ? 0.4 : 0);
-            const stroke = (y: number, high: number) => tile(lk, x(z), y, wide, high, c, 0, false);
+            const stroke = (y: number, high: number) => marked(tile(lk, x(z), y, wide, high, c, 0, false), "flow");
             out.hits.push({ row: d[1], prim: p.length, day: z, value: v });
             if (!s.parts) {
                 p.push(inked(stroke(t, highBand), "rise", at));
@@ -483,6 +488,18 @@ function stripes(out: Out, s: Stripes, days: Map<number, number[]>, w: number, h
         const y = above ? PAD + tg.set.size / 2 + 1 : h - PAD - tg.set.size / 2 - 1;
         stripesKey(p, s, tg, [lo, hi], [low, high], flat, gaps ? missing : "", side, left, right, y);
     }
+}
+
+/** Describes the scale for a zone of its own: its five steps, the lowest and the highest value beside the first and the last, and what the dash of a day without data (`missing`: its colour) stands for. */
+function scaleKey(out: Out, lk: Look, place: string, title: string, values: string[], colors: string[], flat: boolean, lang: string, t: TextOpts, missing: string): void {
+    const steps = flat ? [1] : [0, 1, 2, 3, 4].map((i) => i / 4);
+    const names = steps.map((_, i) => (i === steps.length - 1 ? values[1] : i === 0 ? values[0] : ""));
+    const inks = steps.map((s) => shade(lk, colors[0], colors[1], s));
+    if (missing !== "") {
+        names.push(word(lang, "Day without data"));
+        inks.push(missing);
+    }
+    describe(out, lk, place === "" ? "Bottom" : place, title, names, inks, t, "bar", (i) => (i < steps.length ? { kind: "size", n: steps[i] } : { kind: "empty", n: 0 }));
 }
 
 /** The scale of the colours at the right of a row, the lowest and the highest value at its ends, and at its left what the dash of a day without data (`missing`: its colour) stands for. */
@@ -647,7 +664,8 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     const low = optColor(o, "low", tintOf(lk, high));
     const empty = optColor(o, "empty", lk.empty);
     const text9 = input ? input.text : undefined;
-    const showLegend = shownOr(textOpts(text9, "legend", 9, lk.text), optBool(o, "showLegend", true));
+    // (in a zone of its own, the scale is drawn there: `scaleKey`)
+    const showLegend = lk.pass !== "chart" && shownOr(textOpts(text9, "legend", 9, lk.text), optBool(o, "showLegend", true));
     const tx9 = textOpts(text9, "x", 9, lk.text);
     const tg9 = textOpts(text9, "legend", 9, lk.text);
     const showX9 = shownOr(tx9, true);
@@ -664,6 +682,11 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     const lang = langOf(input);
     const cuts: Cut[] = [];
     const out: Out = { prims: [], hits: [], cuts };
+    // (the cells are all of one size: a day is told by its value)
+    out.items = (l) => {
+        const of = new Map((out.hits as any[]).map((h): [number, number] => [h.row, h.value]));
+        return l.map((r) => Object.assign({}, r, { value: of.get(r.row) }));
+    };
     // the value (summed) and first row of each day, and its highlighted part
     const days = new Map<number, number[]>();
     const own = new Map<number, string | null>();
@@ -764,6 +787,9 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     const hi = localNum(fmtAuto(vmax), lang);
     const flat = vmax <= vmin;
     const scaled = minimal(lk) ? tg9 : textOpts(text9, "legend", lk.tick, lk.text);
+    if (showLegend) {
+        scaleKey(out, lk, place, title, [lo, hi], [low, high], flat, lang, scaled, "");
+    }
     const side = showLegend ? scaleWidth(place, title, lo, hi, scaled.set.size, minimal(lk) ? 12 : 15, w, h) : 0;
     const least = minimal(lk) ? 2 : 3;
     // a year alone goes on several rows of whole months where that makes its days much larger

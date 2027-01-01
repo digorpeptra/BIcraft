@@ -34,16 +34,16 @@ A reference to look things up in. How to run a command is in [MCP server](mcp.md
 | **TMDL scripts** `tmdl.` | [script](#tmdlscript), [format](#tmdlformat), [apply](#tmdlapply), [check](#tmdlcheck), [scripts](#tmdlscripts), [set_scripts](#tmdlset_scripts) |
 | **Data sources of a file** `sources.` | [list](#sourceslist), [rebase](#sourcesrebase) |
 | **Test and production** `env.` | [apply](#envapply), [list](#envlist), [check](#envcheck) |
-| **Visuals** `visual.` | [group_points](#visualgroup_points), [include](#visualinclude), [exclude](#visualexclude), [export_data](#visualexport_data), [expand](#visualexpand), [toggle_node](#visualtoggle_node), [set_events](#visualset_events), [add_event](#visualadd_event), [import_custom](#visualimport_custom), [remove_custom](#visualremove_custom), [scaffold](#visualscaffold), [build](#visualbuild), [pack](#visualpack), [export_bicraft_visual](#visualexport_bicraft_visual), [set_spec](#visualset_spec), [spec_template](#visualspec_template), [set_bicraft_visual](#visualset_bicraft_visual), [fix_query_refs](#visualfix_query_refs), [add](#visualadd), [set_position](#visualset_position), [place](#visualplace), [bind](#visualbind), [unbind](#visualunbind), [move_field](#visualmove_field), [set_aggregation](#visualset_aggregation), [set_type](#visualset_type), [rename_field](#visualrename_field), [show_value_as](#visualshow_value_as), [show_items_no_data](#visualshow_items_no_data), [set_data_format](#visualset_data_format), [add_sparkline](#visualadd_sparkline), [edit_sparkline](#visualedit_sparkline), [calculation.add](#visualcalculationadd), [calculation.set](#visualcalculationset), [calculation.remove](#visualcalculationremove), [bind_hierarchy](#visualbind_hierarchy), [set_action](#visualset_action), [remove](#visualremove), [set_title](#visualset_title), [set_sort](#visualset_sort), [records](#visualrecords), [rows](#visualrows), [analyze](#visualanalyze), [add_analysis](#visualadd_analysis), [explain_anomaly](#visualexplain_anomaly), [filter](#visualfilter), [clear_filters](#visualclear_filters), [format](#visualformat), [props](#visualprops), [axis](#visualaxis), [analytics](#visualanalytics), [small_multiples](#visualsmall_multiples), [tooltip_page](#visualtooltip_page), [refresh](#visualrefresh), [drill_filter](#visualdrill_filter), [order](#visualorder), [set_hidden](#visualset_hidden), [rename_group](#visualrename_group), [tab_order](#visualtab_order), [copy](#visualcopy), [cut](#visualcut), [paste](#visualpaste), [replace_fields](#visualreplace_fields), [copy_format](#visualcopy_format), [duplicate](#visualduplicate), [move](#visualmove), [align](#visualalign), [group](#visualgroup), [ungroup](#visualungroup), [mobile](#visualmobile), [mobile_format](#visualmobile_format), [mobile_auto](#visualmobile_auto), [mobile_remove_all](#visualmobile_remove_all), [series](#visualseries), [conditional](#visualconditional), [heat_grid](#visualheat_grid), [options](#visualoptions), [icons](#visualicons), [propose_icons](#visualpropose_icons) |
+| **Visuals** `visual.` | [group_points](#visualgroup_points), [include](#visualinclude), [exclude](#visualexclude), [export_data](#visualexport_data), [expand](#visualexpand), [toggle_node](#visualtoggle_node), [set_events](#visualset_events), [add_event](#visualadd_event), [edit_event](#visualedit_event), [remove_event](#visualremove_event), [import_custom](#visualimport_custom), [remove_custom](#visualremove_custom), [scaffold](#visualscaffold), [build](#visualbuild), [pack](#visualpack), [export_bicraft_visual](#visualexport_bicraft_visual), [set_spec](#visualset_spec), [spec_template](#visualspec_template), [set_bicraft_visual](#visualset_bicraft_visual), [fix_query_refs](#visualfix_query_refs), [add](#visualadd), [set_position](#visualset_position), [place](#visualplace), [bind](#visualbind), [unbind](#visualunbind), [move_field](#visualmove_field), [set_aggregation](#visualset_aggregation), [set_type](#visualset_type), [rename_field](#visualrename_field), [show_value_as](#visualshow_value_as), [show_items_no_data](#visualshow_items_no_data), [set_data_format](#visualset_data_format), [add_sparkline](#visualadd_sparkline), [edit_sparkline](#visualedit_sparkline), [calculation.add](#visualcalculationadd), [calculation.set](#visualcalculationset), [calculation.remove](#visualcalculationremove), [bind_hierarchy](#visualbind_hierarchy), [set_action](#visualset_action), [remove](#visualremove), [set_title](#visualset_title), [set_sort](#visualset_sort), [records](#visualrecords), [rows](#visualrows), [analyze](#visualanalyze), [add_analysis](#visualadd_analysis), [explain_anomaly](#visualexplain_anomaly), [filter](#visualfilter), [clear_filters](#visualclear_filters), [format](#visualformat), [props](#visualprops), [axis](#visualaxis), [analytics](#visualanalytics), [small_multiples](#visualsmall_multiples), [tooltip_page](#visualtooltip_page), [refresh](#visualrefresh), [drill_filter](#visualdrill_filter), [order](#visualorder), [set_hidden](#visualset_hidden), [rename_group](#visualrename_group), [tab_order](#visualtab_order), [copy](#visualcopy), [cut](#visualcut), [paste](#visualpaste), [replace_fields](#visualreplace_fields), [copy_format](#visualcopy_format), [duplicate](#visualduplicate), [move](#visualmove), [align](#visualalign), [group](#visualgroup), [ungroup](#visualungroup), [mobile](#visualmobile), [mobile_format](#visualmobile_format), [mobile_auto](#visualmobile_auto), [mobile_remove_all](#visualmobile_remove_all), [series](#visualseries), [conditional](#visualconditional), [heat_grid](#visualheat_grid), [options](#visualoptions), [icons](#visualicons), [propose_icons](#visualpropose_icons) |
 | **Hierarchies** `hierarchy.` | [add](#hierarchyadd), [remove](#hierarchyremove), [set](#hierarchyset) |
 | **Calculation groups** `calculation_group.` | [add](#calculation_groupadd), [set](#calculation_groupset), [remove](#calculation_groupremove) |
 | **Items of a calculation group** `calculation_item.` | [add](#calculation_itemadd), [set](#calculation_itemset), [remove](#calculation_itemremove) |
 | **The model's diagram** `diagram.` | [move](#diagrammove), [add](#diagramadd), [rename](#diagramrename), [remove](#diagramremove), [remove_tables](#diagramremove_tables), [set](#diagramset) |
-| **Roles** `role.` | [add](#roleadd), [set_filter](#roleset_filter), [remove](#roleremove), [rename](#rolerename), [set](#roleset), [check_filter](#rolecheck_filter), [set_permission](#roleset_permission) |
+| **Roles** `role.` | [add](#roleadd), [set_filter](#roleset_filter), [remove](#roleremove), [rename](#rolerename), [duplicate](#roleduplicate), [set](#roleset), [check_filter](#rolecheck_filter), [set_permission](#roleset_permission) |
 | **Perspectives** `perspective.` | [add](#perspectiveadd), [set](#perspectiveset), [remove](#perspectiveremove) |
-| **Reports: read, check, draw, export** `report.` | [new](#reportnew), [summary](#reportsummary), [render](#reportrender), [export_pdf](#reportexport_pdf), [print](#reportprint), [custom_visuals](#reportcustom_visuals), [validate](#reportvalidate), [contrast](#reportcontrast), [repair](#reportrepair), [rebind](#reportrebind), [remove_reference](#reportremove_reference), [apply](#reportapply), [check](#reportcheck), [extract](#reportextract), [turn_for_desktop](#reportturn_for_desktop), [filter](#reportfilter), [clear_filters](#reportclear_filters), [settings](#reportsettings), [pause_visuals](#reportpause_visuals), [refresh_visuals](#reportrefresh_visuals), [query_reduction](#reportquery_reduction), [add_apply_all_slicers](#reportadd_apply_all_slicers) |
+| **Reports: read, check, draw, export** `report.` | [new](#reportnew), [summary](#reportsummary), [render](#reportrender), [export_pdf](#reportexport_pdf), [print](#reportprint), [live_refresh](#reportlive_refresh), [custom_visuals](#reportcustom_visuals), [update_visuals](#reportupdate_visuals), [validate](#reportvalidate), [contrast](#reportcontrast), [repair](#reportrepair), [rebind](#reportrebind), [remove_reference](#reportremove_reference), [apply](#reportapply), [check](#reportcheck), [extract](#reportextract), [turn_for_desktop](#reportturn_for_desktop), [filter](#reportfilter), [clear_filters](#reportclear_filters), [settings](#reportsettings), [pause_visuals](#reportpause_visuals), [refresh_visuals](#reportrefresh_visuals), [query_reduction](#reportquery_reduction), [add_apply_all_slicers](#reportadd_apply_all_slicers) |
 | **What the report shows** `view.` | [set_language](#viewset_language), [set_culture](#viewset_culture), [set_as_of](#viewset_as_of), [kept](#viewkept), [set_direct_query](#viewset_direct_query), [interact](#viewinteract), [interactions](#viewinteractions), [keep_drill](#viewkeep_drill) |
-| **Languages of a model** `culture.` | [add](#cultureadd), [remove](#cultureremove) |
+| **Languages of a model** `culture.` | [add](#cultureadd), [remove](#cultureremove), [rename](#culturerename) |
 | **Translations of an object** `translation.` | [set](#translationset), [list](#translationlist) |
 | **Translations, all at once** `translations.` | [export](#translationsexport), [import](#translationsimport) |
 | **Measures of a report** `report_measure.` | [list](#report_measurelist), [add](#report_measureadd), [set](#report_measureset), [remove](#report_measureremove) |
@@ -54,14 +54,14 @@ A reference to look things up in. How to run a command is in [MCP server](mcp.md
 | **Buttons** `button.` | [add](#buttonadd) |
 | **Shapes** `shape.` | [add](#shapeadd) |
 | **Icons** `icon.` | [add](#iconadd), [set](#iconset), [search](#iconsearch) |
-| **Filters** `filter.` | [order](#filterorder) |
+| **Filters** `filter.` | [order](#filterorder), [move](#filtermove) |
 | **Slicers** `slicer.` | [sync_list](#slicersync_list), [set_sync](#slicerset_sync) |
 | **Bookmarks** `bookmark.` | [list](#bookmarklist), [capture](#bookmarkcapture), [update](#bookmarkupdate), [set](#bookmarkset), [remove](#bookmarkremove), [group](#bookmarkgroup), [ungroup](#bookmarkungroup), [rename_group](#bookmarkrename_group), [apply](#bookmarkapply) |
-| **Themes** `theme.` | [get](#themeget), [set](#themeset), [import](#themeimport), [export](#themeexport), [remove](#themeremove), [set_colors](#themeset_colors), [set_text_classes](#themeset_text_classes), [set_visual_style](#themeset_visual_style), [customize](#themecustomize) |
+| **Themes** `theme.` | [get](#themeget), [set](#themeset), [import](#themeimport), [export](#themeexport), [remove](#themeremove), [set_colors](#themeset_colors), [set_text_classes](#themeset_text_classes), [set_visual_style](#themeset_visual_style), [from_visual](#themefrom_visual), [customize](#themecustomize) |
 | **Visual identity** `identity.` | [list](#identitylist), [apply](#identityapply), [save](#identitysave), [delete](#identitydelete), [import](#identityimport), [export](#identityexport) |
 | **Zones of a page** `zones.` | [same](#zonessame), [align](#zonesalign) |
 | **Saved DAX queries** `daxq.` | [quick_query](#daxqquick_query), [column_statistics](#daxqcolumn_statistics) |
-| **Performance analyzer** `perf.` | [results](#perfresults), [start](#perfstart), [refresh](#perfrefresh), [stop](#perfstop), [clear](#perfclear), [render](#perfrender), [export](#perfexport) |
+| **Performance analyzer** `perf.` | [results](#perfresults), [start](#perfstart), [refresh](#perfrefresh), [measures](#perfmeasures), [stop](#perfstop), [clear](#perfclear), [render](#perfrender), [export](#perfexport) |
 | **Undo and redo** `edit.` | [undo](#editundo), [redo](#editredo), [history](#edithistory) |
 | **Macros** `macro.` | [record](#macrorecord), [stop](#macrostop), [list](#macrolist), [get](#macroget), [check](#macrocheck), [run](#macrorun), [save](#macrosave), [edit](#macroedit), [remove](#macroremove) |
 | **About BIcraft** `about.` | [licenses](#aboutlicenses), [diagnostics](#aboutdiagnostics) |
@@ -186,19 +186,19 @@ a .pbix/.pbit/.pbip/model.bim or project folder, read metadata only; returns {ki
 
 ### file.merge
 
-**Reads.** Merge two versions of a PBIP project, or of one of its files, by object, as git's merge driver does.
+**Reads.** Merge two versions of a project, a PBIX or one file by object, as git's merge driver does.
 
 - `base`
 - `ours`
-- `theirs: string`: the common ancestor and the two versions: three project folders or .pbip files, or three versions of one file
+- `theirs: string`: the common ancestor and the two versions: three project folders or .pbip files, three .pbix or .pbit, or three versions of one file
 - `path?: string`: one file: its real name, which picks the format; default `ours`
-- `out?: string`: write the merge there: a file, or for a project an empty folder or ours' own; without it the answer carries a file's `text`, and a project is only tried
+- `out?: string`: write the merge there: a file, or for a project an empty folder or ours' own; for a package, a package, which keeps ours' rows, or a folder for a project; without it the answer carries a file's `text`, and a project is only tried
 - `report?: string`: write the conflicts and problems there as JSON
 - `on_conflict?: markers|ours|theirs`: what is written where both sides changed one value: both between git's conflict markers, the default, or one side's
 
-a three-way merge by object of a .tmdl file, a .bim (model.bim), a JSON file of a project, or every file of a project; any other single file is refused. Objects are matched by kind and name, then by lineageTag (a rename on one side follows the object, and a renamed table its file); a property changed on one side takes that side's value, changed on both to different values is a conflict; added on one side is kept; deleted on one side and unchanged on the other is deleted, changed on the other is a conflict (a page or a visual as one object); order changes alone are not changes but for pages, a visual's fields, hierarchy levels and calculation items, and ours' order and text are kept for everything theirs did not change. The merged project or model.bim is read and its references resolved: `problems` lists what neither side had.
+a three-way merge by object of a .tmdl file, a .bim (model.bim), a JSON file of a project, or every file of a project or a package; any other single file is refused. What one side renamed, and a measure it moved to another table, is followed in what the other wrote: `followed`. Objects are matched by kind and name, then by lineageTag (a rename on one side follows the object, and a renamed table its file); a property changed on one side takes that side's value, changed on both to different values is a conflict; added on one side is kept; deleted on one side and unchanged on the other is deleted, changed on the other is a conflict (a page or a visual as one object); order changes alone are not changes but for pages, a visual's fields, hierarchy levels and calculation items, and ours' order and text are kept for everything theirs did not change. The merged project or model.bim is read and its references resolved: `problems` lists what neither side had. A package with conflicts is written only with on_conflict ours or theirs (`not_written` says so).
 
-Returns {kind: tmdl|tmsl|pbir|json|project, clean (no conflict and no error among the problems), conflicts: [{file?, path, property, base, ours, theirs}], problems?: [{severity, object, message, renamed?: [{from, to, by}]}], changes?: [{file, change}] (a project: what changes in ours), out?, report?, text?} (docs/diff.md, "Merging branches"). Also `bicraft-cli merge` and `bicraft-cli merge-driver %O %A %B %P`
+Returns {kind: tmdl|tmsl|pbir|json|project|package, clean (no conflict and no error among the problems), conflicts: [{file?, path, property, base, ours, theirs}], problems?: [{severity, object, message, renamed?: [{from, to, by}]}], changes?: [{file, change}] (a project: what changes in ours), followed?: [{from, to, by}], not_written?, out?, report?, text?} (docs/diff.md, "Merging branches"). Also `bicraft-cli merge` and `bicraft-cli merge-driver %O %A %B %P`
 
 ### file.open_in_desktop
 
@@ -216,7 +216,7 @@ Returns {path, opened, unsaved, warning?}; unsaved edits are not in the opened f
 
 **Reads.** The session's revision (optimistic concurrency) and unsaved-changes flags.
 
-returns {revision, dirty, report_dirty}. The revision goes up by one after every command that may have changed the session (model, report, open file, settings); read-only commands leave it alone. run_command and batch take `expected_revision` to run only on that revision (docs/dev/web-deployment.md, "Concurrency")
+returns {revision, dirty, report_dirty}. The revision goes up by one after every command that may have changed the session (model, report, open file, settings); read-only commands leave it alone. run_command and batch take `expected_revision` to run only on that revision, and every command takes `read_revision` in its params, the revision its content was read at: what another editor changed since stays, or the command is refused where both changed the same thing (docs/dev/web-deployment.md, "Concurrency")
 
 ## Paginated reports
 
@@ -309,7 +309,7 @@ returns {passed, exit_code (0 passed, 1 a failed or errored test reaches fail_on
 - `selection_expression_behavior?: automatic|visual|nonVisual`
 - `force?: bool`
 
-a PBIX with data refuses a culture change on save. auto_date_time (File > Options > Data load) sets the annotation __PBI_TimeIntelligenceEnabled and applies it: on, every date column of an import table that is not the many side of a relationship and has no variation gets a hidden calculated LocalDateTable_\<guid> (Date, Year, MonthNo, Month, QuarterNo, Quarter, Day, Date Hierarchy), a datePartOnly relationship and a default variation, so 'T'[Date].[Year] reads it, and while it stays on later edits and table.import give new date columns theirs; off removes every auto date table, its relationships and the variations that point to it (refused while DAX uses one unless force).
+a PBIX with data stores its texts again in the order of the new culture at its save (one BIcraft does not know is refused). auto_date_time (File > Options > Data load) sets the annotation __PBI_TimeIntelligenceEnabled and applies it: on, every date column of an import table that is not the many side of a relationship and has no variation gets a hidden calculated LocalDateTable_\<guid> (Date, Year, MonthNo, Month, QuarterNo, Quarter, Day, Date Hierarchy), a datePartOnly relationship and a default variation, so 'T'[Date].[Year] reads it, and while it stays on later edits and table.import give new date columns theirs; off removes every auto date table, its relationships and the variations that point to it (refused while DAX uses one unless force).
 
 Returns auto_date_time and auto_date_tables {added: [{table, column, date_table}]} or {removed, removed_relationships, used_by}. The relationship options (File > Options > Data load) are the editor settings a PBIP keeps in \<Name>.SemanticModel/.pbi/editorSettings.json (relationshipImportEnabled, relationshipRefreshEnabled, autodetectRelationships; other properties kept; a new file starts with Desktop's defaults; a PBIX keeps them in its Settings part, QueriesSettings and ReportSettings), applied by a project's model.refresh: relationship_import on makes the foreign keys SQL Server, PostgreSQL and MySQL sources hold among the tables it loads for the first time relationships (many-to-one, single direction; composite keys and tables already related passed over), relationship_refresh on makes later refreshes update or delete the relationships imported so as their keys change. autodetect_relationships on (also when no file sets it, as Desktop starts a new file; a project file without it reads as off) makes source.load and query.apply run relationship.autodetect on the tables they add and add what it finds, in their undo step; a refresh never does, as in Desktop 2.160. parallel_loading (File > Options > Data load > Parallel loading of tables): 0 for BIcraft's default (the machine's cores, at most 8), 1 for one table at a time, up to 64 for at most that many; kept in the model's maxParallelismPerRefresh, and 1 also turns parallelQueryLoading off in the editor settings (a PBIX's ReportSettings.IsParallelQueryLoadingEnabled), as Desktop writes "One". selection_expression_behavior is what a calculation group without a multiple_or_empty_selection_expression (calculation_group.set) gives when several of its items are selected: visual a blank, nonVisual the measure without the group; automatic, the default, is nonVisual today. Every result also returns the three relationship options (null: not set) and parallel_loading
 
@@ -374,6 +374,8 @@ needs stored data, as model.storage_stats; returns {path, bytes, tables, total_s
 ### model.validate
 
 **Reads.** Validate every DAX object of the open model (measures, calculated columns and tables, row filters): types, evaluation contexts and circular dependencies; and the M of partitions and shared expressions (`m`: syntax, undefined names); and relationships Power BI Desktop does not open (`relationships.invalid`: a one-to-one relationship with single-direction cross filtering); and warnings (`format_strings`) for a visual's own date format of a field whose lowercase m Power BI's visuals read as minutes.
+
+- `values?: bool`: default false; true evaluates each measure alone too, for 10 s at most, and warns of those that fail, shown by a visual or not: measures_evaluated, measures_not_evaluated
 
 returns {valid, invalid_count, checked_count, objects_with_diagnostics, cycles, m, relationships, format_strings, warnings? (what is valid but gives wrong totals: active many-to-many relationships, relationships whose keys mostly find no match in the loaded rows, time intelligence over a column of a table that is not a date table; each with `next`, how to repair it), next? (some DAX names what the model lacks)}
 
@@ -487,13 +489,13 @@ Returns {table, source, expression, start, end, rows, columns, culture, first_da
 
 ### model.set_properties
 
-**Changes.** Set the same properties on one or several tables, columns, measures and hierarchies (the Properties pane's multi-selection, the Data pane's Unhide all).
+**Changes.** Set the same properties on one or several tables, columns, measures and hierarchies, or relationships (the Properties pane's multi-selection, the Data pane's Unhide all).
 
-- `objects: [{table} | {table, column} | {table, measure} | {table, hierarchy}]`: 1 to 10000, each once
-- `props: {description?: string|null, hidden?: bool, synonyms?: [string] (Q&A terms in the model culture's linguistic schema; not hierarchies), display_folder? (columns, measures and hierarchies), format_string? (columns and measures), data_category?: string|null, summarize_by?, sort_by_column?: string|null (columns), storage_mode?: import|directQuery|dual (tables)}`
+- `objects: [{table} | {table, column} | {table, measure} | {table, hierarchy} | {relationship: its name}]`: 1 to 10000, each once
+- `props: {description?: string|null, hidden?: bool, synonyms?: [string] (Q&A terms in the model culture's linguistic schema; not hierarchies), display_folder? (columns, measures and hierarchies), format_string? (columns and measures), data_category?: string|null, summarize_by?, sort_by_column?: string|null (columns), storage_mode?: import|directQuery|dual (tables), active?: bool, cross_filter?: single|both, security_filtering?: single|both|none (relationships)}`
 - `force?: bool`
 
-every object gets the same values through its own setter (table.set, column.set, measure.set, hierarchy.set, table.set_storage_mode), so their checks apply; a property that does not apply to one of the objects is refused. All or nothing, one undo step.
+every object gets the same values through its own setter (table.set, column.set, measure.set, hierarchy.set, table.set_storage_mode, relationship.set), so their checks apply; a property that does not apply to one of the objects is refused. All or nothing, one undo step.
 
 Returns {objects, props, warnings}
 
@@ -533,7 +535,7 @@ Returns {preview, objects: [{kind, table, name, measure?, label, matches, before
 - `partitions?: [names]`: with one table in `tables`: these ranges of its policy are read again whole, the others kept
 - `hold?: bool`: default false; a project or a PBIX: the rows of tables it has none of are held in memory, where questions read them at once, and file.save writes them
 
-A model in no file always holds the rows of its databases so (`held: true`), and a save writes them. A table read by a policy has `policy: {effective_date, partitions: [{name, start, end, granularity, rows, refreshed_at, read: [[start, end]]}], removed}` in its `tables` entry. On a PBIX the new rows are written into its DataModel as Power BI Desktop's Refresh writes them (VertiPaq storage, partitions Ready with the refresh time): every import and calculated table, or the `tables` named plus the calculated tables and columns that read them (a table whose calculated columns read them keeps its stored rows and gets those columns recomputed, origin `stored`); the other tables keep their storage byte for byte. Nothing is written unless every table loads; the file is written to a temporary sibling, reopened with bicraft's reader, then replaced atomically; the rows are reserved against the memory limit (BICRAFT_MEMORY_LIMIT) as they load. A PBIX returns {path, format: pbix, refreshed_at, tables: [{table, origin (m|dax|stored), rows, columns, partitions, ms}], kept, reused (tables whose storage was kept, their sources unchanged since this session's last refresh of the file), written (false: every table was reused, the file is left as it was), skipped, stale: [{table, column, reason}], connectors, statements, bytes, previous_bytes, backup, verified, phases_ms: {load, encode, write_verify}, elapsed_ms, warnings}. On a PBIP project: M partitions run in bicraft's Power Query evaluator (column selections, simple row filters and row limits fold into the source query; DateTimeZone.UtcNow() is the refresh time), then calculated tables and columns in its DAX evaluator. A Snowflake or Databricks token source.credentials keeps for the query's host is used first; else the Databricks token is read from the environment variable BICRAFT_DATABRICKS_TOKEN (the CLI asks for it, masked, when unset), the Snowflake programmatic access token from BICRAFT_SNOWFLAKE_TOKEN or the file BICRAFT_SNOWFLAKE_TOKEN_FILE names (the CLI also asks), when the first request is made; a token is never written, logged or returned. SQL Server credentials come from source.credentials (this session, in memory) or BICRAFT_SQLSERVER_USER / BICRAFT_SQLSERVER_PASSWORD, read when a connection opens, never written, logged or returned. PostgreSQL credentials likewise come from source.credentials {kind: postgresql} or BICRAFT_POSTGRESQL_USER / BICRAFT_POSTGRESQL_PASSWORD. MySQL credentials from source.credentials {kind: mysql} or BICRAFT_MYSQL_USER / BICRAFT_MYSQL_PASSWORD. MariaDB credentials from source.credentials {kind: mariadb} or BICRAFT_MARIADB_USER / BICRAFT_MARIADB_PASSWORD. Vertica credentials from source.credentials {kind: vertica} or BICRAFT_VERTICA_USER / BICRAFT_VERTICA_PASSWORD. Data Virtuality credentials from source.credentials {kind: datavirtuality} or BICRAFT_DATAVIRTUALITY_USER / BICRAFT_DATAVIRTUALITY_PASSWORD. Db2 credentials from source.credentials {kind: db2} or BICRAFT_DB2_USER / BICRAFT_DB2_PASSWORD. Informix credentials from source.credentials {kind: informix} or BICRAFT_INFORMIX_USER / BICRAFT_INFORMIX_PASSWORD. SAP HANA credentials from source.credentials {kind: saphana} or BICRAFT_SAPHANA_USER / BICRAFT_SAPHANA_PASSWORD. ClickHouse credentials from source.credentials {kind: clickhouse} or BICRAFT_CLICKHOUSE_USER / BICRAFT_CLICKHOUSE_PASSWORD. Azure Data Explorer tokens from source.sign_in or source.credentials {kind: kusto}, else BICRAFT_KUSTO_TOKEN. Azure Storage credentials from source.credentials or source.sign_in {kind: azurestorage}, else BICRAFT_AZURE_STORAGE_KEY or BICRAFT_AZURE_STORAGE_TOKEN. Azure Cosmos DB keys from source.credentials {kind: cosmosdb}, else BICRAFT_COSMOSDB_KEY. Azure Resource Graph tokens from source.sign_in or source.credentials {kind: resourcegraph}, else BICRAFT_RESOURCE_GRAPH_TOKEN. Active Directory credentials from source.credentials {kind: activedirectory} or BICRAFT_ACTIVEDIRECTORY_USER / BICRAFT_ACTIVEDIRECTORY_PASSWORD. Amazon S3 access keys from source.credentials {kind: amazons3}, else BICRAFT_AMAZON_S3_ACCESS_KEY_ID / BICRAFT_AMAZON_S3_SECRET_ACCESS_KEY. Amazon Athena access keys from source.credentials {kind: amazonathena}, else BICRAFT_AMAZON_ATHENA_ACCESS_KEY_ID / BICRAFT_AMAZON_ATHENA_SECRET_ACCESS_KEY, else the DSN's. Delta Sharing bearer tokens from source.credentials {kind: deltasharing}, else BICRAFT_DELTA_SHARING_TOKEN or the profile file BICRAFT_DELTA_SHARING_PROFILE. FHIR organizational account tokens from source.credentials {kind: fhir}, else anonymous access. Exasol credentials from source.credentials {kind: exasol} or BICRAFT_EXASOL_USER / BICRAFT_EXASOL_PASSWORD. IBM Netezza credentials from source.credentials {kind: netezza} or BICRAFT_NETEZZA_USER / BICRAFT_NETEZZA_PASSWORD. Oracle credentials from source.credentials {kind: oracle} or BICRAFT_ORACLE_USER / BICRAFT_ORACLE_PASSWORD. The Google BigQuery token from source.credentials {kind: bigquery} or BICRAFT_BIGQUERY_TOKEN. The Google Sheets token from source.credentials {kind: googlesheets} or BICRAFT_GOOGLE_SHEETS_TOKEN. The Google Analytics token from source.credentials {kind: googleanalytics} or BICRAFT_GOOGLE_ANALYTICS_TOKEN. The Smartsheet token from source.credentials {kind: smartsheet} or BICRAFT_SMARTSHEET_TOKEN. Starburst credentials from source.credentials {kind: starburst} or BICRAFT_STARBURST_USER / BICRAFT_STARBURST_PASSWORD. OpenSearch credentials from source.credentials {kind: opensearch}, else BICRAFT_OPENSEARCH_\*, else anonymous. Spark, Impala and Hive LLAP credentials from source.credentials {kind: spark | impala | hivellap | azurehivellap} or BICRAFT_SPARK_USER / _PASSWORD, BICRAFT_IMPALA_USER / _PASSWORD, BICRAFT_HIVELLAP_USER / _PASSWORD, BICRAFT_AZUREHIVELLAP_USER / _PASSWORD. Writes \<Name>.SemanticModel/.pbi/bicraft-data.bin (bicraft's own format; .pbi/cache.abf is never written or copied) only when every import table loads; with `tables`, the other tables of the previous snapshot are kept. dax.evaluate, report.render and the viewer then show, for each table, the newest rows of that file and of the project's cache.abf, unless an explicit cache_abf is set.
+A model in no file always holds the rows of its databases so (`held: true`), and a save writes them. A table read by a policy has `policy: {effective_date, partitions: [{name, start, end, granularity, rows, refreshed_at, read: [[start, end]]}], removed}` in its `tables` entry; one with the latest data in real time has the rows after its periods in a last partition, read at each refresh. `policy_not_applied` lists the tables whose policy was left aside. On a PBIX the new rows are written into its DataModel as Power BI Desktop's Refresh writes them (VertiPaq storage, partitions Ready with the refresh time): every import and calculated table, or the `tables` named plus the calculated tables and columns that read them (a table whose calculated columns read them keeps its stored rows and gets those columns recomputed, origin `stored`); the other tables keep their storage byte for byte. Nothing is written unless every table loads; the file is written to a temporary sibling, reopened with bicraft's reader, then replaced atomically; the rows are reserved against the memory limit (BICRAFT_MEMORY_LIMIT) as they load. A PBIX returns {path, format: pbix, refreshed_at, tables: [{table, origin (m|dax|stored), rows, columns, partitions, ms}], kept, reused (tables whose storage was kept, their sources unchanged since this session's last refresh of the file), written (false: every table was reused, the file is left as it was), skipped, stale: [{table, column, reason}], connectors, statements, bytes, previous_bytes, backup, verified, phases_ms: {load, encode, write_verify}, elapsed_ms, warnings}. On a PBIP project: M partitions run in bicraft's Power Query evaluator (column selections, simple row filters and row limits fold into the source query; DateTimeZone.UtcNow() is the refresh time), then calculated tables and columns in its DAX evaluator. A Snowflake or Databricks token source.credentials keeps for the query's host is used first; else the Databricks token is read from the environment variable BICRAFT_DATABRICKS_TOKEN (the CLI asks for it, masked, when unset), the Snowflake programmatic access token from BICRAFT_SNOWFLAKE_TOKEN or the file BICRAFT_SNOWFLAKE_TOKEN_FILE names (the CLI also asks), when the first request is made; a token is never written, logged or returned. SQL Server credentials come from source.credentials (this session, in memory) or BICRAFT_SQLSERVER_USER / BICRAFT_SQLSERVER_PASSWORD, read when a connection opens, never written, logged or returned. PostgreSQL credentials likewise come from source.credentials {kind: postgresql} or BICRAFT_POSTGRESQL_USER / BICRAFT_POSTGRESQL_PASSWORD. MySQL credentials from source.credentials {kind: mysql} or BICRAFT_MYSQL_USER / BICRAFT_MYSQL_PASSWORD. MariaDB credentials from source.credentials {kind: mariadb} or BICRAFT_MARIADB_USER / BICRAFT_MARIADB_PASSWORD. Vertica credentials from source.credentials {kind: vertica} or BICRAFT_VERTICA_USER / BICRAFT_VERTICA_PASSWORD. Data Virtuality credentials from source.credentials {kind: datavirtuality} or BICRAFT_DATAVIRTUALITY_USER / BICRAFT_DATAVIRTUALITY_PASSWORD. Db2 credentials from source.credentials {kind: db2} or BICRAFT_DB2_USER / BICRAFT_DB2_PASSWORD. Informix credentials from source.credentials {kind: informix} or BICRAFT_INFORMIX_USER / BICRAFT_INFORMIX_PASSWORD. SAP HANA credentials from source.credentials {kind: saphana} or BICRAFT_SAPHANA_USER / BICRAFT_SAPHANA_PASSWORD. ClickHouse credentials from source.credentials {kind: clickhouse} or BICRAFT_CLICKHOUSE_USER / BICRAFT_CLICKHOUSE_PASSWORD. Azure Data Explorer tokens from source.sign_in or source.credentials {kind: kusto}, else BICRAFT_KUSTO_TOKEN. Azure Storage credentials from source.credentials or source.sign_in {kind: azurestorage}, else BICRAFT_AZURE_STORAGE_KEY or BICRAFT_AZURE_STORAGE_TOKEN. Azure Cosmos DB keys from source.credentials {kind: cosmosdb}, else BICRAFT_COSMOSDB_KEY. Azure Resource Graph tokens from source.sign_in or source.credentials {kind: resourcegraph}, else BICRAFT_RESOURCE_GRAPH_TOKEN. Active Directory credentials from source.credentials {kind: activedirectory} or BICRAFT_ACTIVEDIRECTORY_USER / BICRAFT_ACTIVEDIRECTORY_PASSWORD. Amazon S3 access keys from source.credentials {kind: amazons3}, else BICRAFT_AMAZON_S3_ACCESS_KEY_ID / BICRAFT_AMAZON_S3_SECRET_ACCESS_KEY. Amazon Athena access keys from source.credentials {kind: amazonathena}, else BICRAFT_AMAZON_ATHENA_ACCESS_KEY_ID / BICRAFT_AMAZON_ATHENA_SECRET_ACCESS_KEY, else the DSN's. Delta Sharing bearer tokens from source.credentials {kind: deltasharing}, else BICRAFT_DELTA_SHARING_TOKEN or the profile file BICRAFT_DELTA_SHARING_PROFILE. FHIR organizational account tokens from source.credentials {kind: fhir}, else anonymous access. Exasol credentials from source.credentials {kind: exasol} or BICRAFT_EXASOL_USER / BICRAFT_EXASOL_PASSWORD. IBM Netezza credentials from source.credentials {kind: netezza} or BICRAFT_NETEZZA_USER / BICRAFT_NETEZZA_PASSWORD. Oracle credentials from source.credentials {kind: oracle} or BICRAFT_ORACLE_USER / BICRAFT_ORACLE_PASSWORD. The Google BigQuery token from source.credentials {kind: bigquery} or BICRAFT_BIGQUERY_TOKEN. The Google Sheets token from source.credentials {kind: googlesheets} or BICRAFT_GOOGLE_SHEETS_TOKEN. The Google Analytics token from source.credentials {kind: googleanalytics} or BICRAFT_GOOGLE_ANALYTICS_TOKEN. The Smartsheet token from source.credentials {kind: smartsheet} or BICRAFT_SMARTSHEET_TOKEN. Starburst credentials from source.credentials {kind: starburst} or BICRAFT_STARBURST_USER / BICRAFT_STARBURST_PASSWORD. OpenSearch credentials from source.credentials {kind: opensearch}, else BICRAFT_OPENSEARCH_\*, else anonymous. Spark, Impala and Hive LLAP credentials from source.credentials {kind: spark | impala | hivellap | azurehivellap} or BICRAFT_SPARK_USER / _PASSWORD, BICRAFT_IMPALA_USER / _PASSWORD, BICRAFT_HIVELLAP_USER / _PASSWORD, BICRAFT_AZUREHIVELLAP_USER / _PASSWORD. Writes \<Name>.SemanticModel/.pbi/bicraft-data.bin (bicraft's own format; .pbi/cache.abf is never written or copied) only when every import table loads; with `tables`, the other tables of the previous snapshot are kept. dax.evaluate, report.render and the viewer then show, for each table, the newest rows of that file and of the project's cache.abf, unless an explicit cache_abf is set.
 
 Returns {path, refreshed_at, bytes, tables: [{table, origin (m|dax), rows, columns, ms, statements: [{host, sql, rows, ms}], reused}], kept, reused (tables whose rows were read back from the previous snapshot, their sources unchanged), new_tables (tables loaded for the first time: not in the previous snapshot), written (false: every table in scope was reused and nothing is computed over them, the snapshot is left as it was), skipped, not_computed: [{table, column, reason}], connectors, elapsed_ms, warnings, source_relationships?: {added, removed, updated: [{before, after}], passed: [{table, to_table?, reason}]} (with model.set {relationship_import: true} and new tables, or {relationship_refresh: true} and relationships imported before: the sources' foreign keys applied in the same undo step, the imported ones recorded in the snapshot)}. A project's import tables load in parallel, at most model.set {parallel_loading} at once (one at a time while a Databricks or Snowflake connector logs its statements); the results and errors keep the model's table order
 
@@ -646,7 +648,7 @@ a calculated partition's expression is validated as DAX and evaluated at once, a
 **Changes.** Enter data: a table typed in as a grid of typed columns, stored as Power BI Desktop's Enter data query.
 
 - `name`
-- `columns: [string | {name, type?: auto|text|whole|number|fixed|percentage|date|datetime|logical}]`: auto, the default: detected from the cells as Power Query does
+- `columns: [string | {name, type?: auto|text|whole|number|fixed|percentage|date|datetime|time|logical}]`: auto, the default: detected from the cells as Power Query does
 - `rows: [[text | number | true/false | null]]`: shorter rows end in nulls; an empty text is a null outside text columns
 - `culture?: string`: how the texts are written, e.g. fr-FR; default the model's query culture
 - `replace?: bool`: give an existing table these rows, Edit data
@@ -894,6 +896,7 @@ returns {table, column, data_type, kind, styles: {rules, fallback?, auto} | null
 - `is_available_in_mdx?`
 - `is_key?`
 - `data_category?`
+- `and format_dax?`: as measure.add
 
 ### column.group
 
@@ -925,6 +928,7 @@ Returns {table, column, grouped_column, kind, expression, data_type, other?, bin
 - `source_column?`: data columns
 - `expression?`: calculated columns
 - `expected_expression?`: as measure.set
+- `format_dax?`: as measure.add
 - `format_string?`
 - `display_folder?`
 - `summarize_by?`
@@ -1008,6 +1012,7 @@ Returns {preview, created: [{table, measure, base, expression, format_string, di
 - `format_string_definition?: string`: dynamic format string, validated as a scalar DAX expression
 - `data_category?: string`: as column.set: ImageUrl, WebUrl, Barcode…; an unknown one is kept with a warning
 - `force?: bool`
+- `format_dax?: bool`: the expression laid out as dax.format's formula style
 
 ### measure.quick
 
@@ -1031,6 +1036,7 @@ Returns {table, measure, kind, expression, format_string, warnings (incl. a date
 - `new_name?`
 - `expression?`
 - `expected_expression?: string`: the formula the new one was written from: refused, changing nothing, when it is another by now
+- `format_dax?: bool`: as measure.add
 - `format_string?`
 - `display_folder?`
 - `description?`: string, or null to clear
@@ -1105,7 +1111,7 @@ returns the name. Refused (codes): same_table, duplicate, one_to_many, security_
 
 **Changes.** Remove a relationship.
 
-{name} or {from: "Table[Column]", to: "Table[Column]"}
+{name} or {from: "Table[Column]", to: "Table[Column]"} or {names: [string]} (several, all or none, one undo step)
 
 ### relationship.set
 
@@ -1217,7 +1223,7 @@ every dax.evaluate of this session that started before this call stops at its ne
 
 **Reads.** The DAX query view's tabs of the open file.
 
-returns {tabs: [{name, text}], default_tab, saved_in: project|session, dirty, generation, error}: what file.open read from a PBIP project's DAXQueries folder (one .dax file per tab, .pbi/daxQueries.json for the order and the tab shown; docs/formats/dax-queries.md), as dax.set_queries changed it. `saved_in` is session for a PBIX, PBIT or model.bim (the tabs are not written into those); `generation` changes with every file.open
+returns {tabs: [{name, text}], default_tab, saved_in: project|session, dirty, generation, error}: what file.open read from a PBIP project's DAXQueries folder (its report's when it has no semantic model; one .dax file per tab, .pbi/daxQueries.json for the order and the tab shown; docs/formats/dax-queries.md), as dax.set_queries changed it. `saved_in` is session for a PBIX, PBIT or model.bim (the tabs are not written into those); `generation` changes with every file.open
 
 ### dax.set_queries
 
@@ -1234,7 +1240,7 @@ Returns {tabs, changed, dirty, saved_in}
 
 **Changes.** Drop what DAX queries and the viewer keep between them, keeping the open data and its decoded columns.
 
-clears the storage engine's cache (grouped scans, lookup tables, kept tables and iterator results), what it computed from the rows of each column (rows per code) and the viewer's cached results, as Analysis Services' ClearCache leaves the data and its dictionaries in memory and the caches empty; the next query runs cold.
+clears the storage engine's cache (grouped scans, lookup tables, kept tables and iterator results), what it computed from the rows of each column (rows per code) and the viewer's cached results, as Analysis Services' ClearCache leaves the data and its dictionaries in memory and the caches empty; the next query runs cold, under the roles of a reader too. The questions being answered go on, and nobody waits for them.
 
 Returns {columns, results}: the columns cleared and the results dropped
 
@@ -1523,7 +1529,7 @@ returns {name, steps: [{name, elapsed_ms (BIcraft's own, the steps before it inc
 
 **Changes.** Start query diagnostics: record every evaluation of a Power Query query from now on, with BIcraft's own time, rows and the requests sent to its sources.
 
-a new recording (an earlier one is dropped): each query.preview, query.profile, query.step_diff, query.expand_columns, query.export or query.column_from_examples of the session is recorded until query.stop_diagnostics (not query.diagnose, which answers by itself, nor model.refresh).
+a new recording (an earlier one is dropped): each query.preview, query.profile, query.step_diff, query.expand_columns, query.export or query.column_from_examples of the session is recorded until query.stop_diagnostics, and each query model.refresh runs or a page needs (not query.diagnose, which answers by itself).
 
 Returns query.diagnostics's answer. The model and the file are not changed
 
@@ -1539,7 +1545,7 @@ Returns query.diagnostics's answer; the recording is kept until the next start
 
 **Changes.** The query diagnostics recorded between Start diagnostics and Stop diagnostics.
 
-returns {recording, elapsed_ms, evaluations: [{seq, at_ms, query, step, elapsed_ms (BIcraft's own), rows, error, kept_steps, evaluated_steps, requests: [{connector, kind: list | query | keys, text, rows, elapsed_ms}], requests_total}], dropped (evaluations past the 2000 kept), measured_by: "BIcraft"}
+returns {recording, elapsed_ms, evaluations: [{seq, at_ms, for: preview | refresh | page, query, partition (of a table that has several), step, elapsed_ms (BIcraft's own), rows, error, kept_steps, evaluated_steps, requests: [{connector, kind: list | query | keys, text, rows, elapsed_ms}], requests_total}], dropped (evaluations past the 2000 kept), measured_by: "BIcraft"}
 
 ### query.dependencies
 
@@ -1578,7 +1584,7 @@ returns {name, source, expression, is_let, steps: [{name, expression (the step's
 - `step_name?`: default the editor's: Filtered Rows, Changed Type1…
 - `ui_language?`: a language tag: fr names the step in BIcraft's own French, Lignes filtrées, Type modifié1…; default English
 
-kinds: filter_rows {column, op: equals|not_equals|greater|greater_or_equal|less|less_or_equal|contains|not_contains|begins_with|ends_with|is_null|is_not_null, value: text|number|true/false|null, and?: {op, value} (a second condition on the column, joined by and)}; filter_values {column, values: [text|number|true/false|null], exclude? (default false: keep the rows with one of the values; true: drop them)} (a column filter menu's value list); remove_columns|keep_columns|remove_duplicates {columns} (remove_duplicates without columns: whole rows); rename_columns {renames: [{column, new_name}]}; change_type {columns: [{column, type: text|whole|decimal|currency|percentage|date|datetime|datetimezone|time|duration|logical|any}], culture? (the one its texts are read in)}; promote_headers {}; sort {columns: [{column, descending?}]}; replace_values {columns, find, replace}; group_by {keys, aggregations: [{name, op: count|count_distinct|sum|average|median|min|max|all_rows, column?}]}; merge {other (a query), keys, other_keys, join?: left_outer|right_outer|full_outer|inner|left_anti|right_anti, column? (default other)}; expand {column, columns, prefix? (default true: Other.Column), record? (default false: a column of tables; true: a column of records, Table.ExpandRecordColumn; query.expand_columns lists the names)}; append {others: [query]}; add_column {name, formula (M for each row, e.g. [Qty] \* 2), type?}; split_column {column, delimiter, parts? (default 2)}; unpivot {columns, other? (default true: unpivot the other columns)}; pivot {column, values, aggregate?: none|count|sum|average|median|min|max}; custom {} (Insert step after: = the step before); remove_top_rows|remove_bottom_rows|keep_top_rows|keep_bottom_rows {count}; keep_range {first? (1-based, default 1), count}; remove_alternate_rows {first?, remove?, keep?}; remove_blank_rows {}; remove_errors|keep_errors {columns? (none: any column)}; replace_errors {columns, value}; fill_down|fill_up {columns}; reverse_rows|transpose|demote_headers {}; reorder_columns {columns (the new order)}; duplicate_column {column, name? (default `C - Copy`)}; add_index {name? (Index), start? (0), step? (1)}; merge_columns {columns, delimiter?, name? (Merged), add? (true: a new column, the columns kept)}; count_rows {} (the query's value then: the number of rows); to_list {column} (Convert to list, Drill down: the query's value then: the column's values); split_length {column, length (characters), parts? (default 2)}; split_positions {column, positions: [0, 6, 14] (where each part starts, from 0, going up: a column for each)}; split_transition {column, transition: lower_to_upper|upper_to_lower|digit_to_non_digit|non_digit_to_digit (cut between such a character and the next), parts? (default 2)}; conditional_column {name?, rules: [{column, op (as filter_rows), value, output}], otherwise?}; column_op {op: lower|upper|proper|trim|clean|prefix|suffix (text)|length|first_chars|last_chars (count)|text_range (start, count)|before_delimiter|after_delimiter (text)|between_delimiters (text: start delimiter, end: end delimiter)|year|month|day|quarter|month_name|day_name|day_of_week|week_of_year|day_of_year|start_of_month|end_of_month|start_of_year|end_of_year|start_of_quarter|end_of_quarter|start_of_week|end_of_week|start_of_day|end_of_day|days_in_month|week_of_month|age|date_only|time_only|hour|minute|second|start_of_hour|end_of_hour|duration_days|duration_hours|duration_minutes|duration_seconds|total_years|total_days|total_hours|total_minutes|total_seconds|round (count: decimal places)|round_up|round_down|abs|square_root|exponent|log10|ln|factorial|sin|cos|tan|asin|acos|atan|is_even|is_odd|sign|add|subtract|multiply|divide|integer_divide|modulo|percentage|percent_of|power (number)|parse_json|parse_xml, columns, add? (true: a new column `name` from the first column, else in place)}; statistics {op: sum|min|max|median|average|standard_deviation|count|count_distinct, columns, add? (false: of one column, the query's value then (preview it with scalar: true); true: a new column `name` with the statistic of each row's values in the columns)}; column_arithmetic {op: add|multiply (two columns or more)|subtract|divide|integer_divide|modulo|percentage|percent_of (two columns, in order), columns, name?, skip_blanks? (default false: blank where a value is; true, as the kind calculate: add and multiply leave blanks out)} (Standard over several columns: a new column); invoke_function {function (a function query, query.functions), arguments: [{column} | {value}] (in its parameters' order), name? (default the function's)} (a new column: the function called for each row). A value may be {"date": "YYYY-MM-DD"} or {"datetime": "YYYY-MM-DDTHH:MM:SS"} (#date, #datetime). The step reads `after`; the step that read `after` next (or the result) reads the new step. The rest of the text is kept as written. Nothing in the model changes (query.apply writes it).
+kinds: filter_rows {column, op: equals|not_equals|greater|greater_or_equal|less|less_or_equal|contains|not_contains|begins_with|ends_with|is_null|is_not_null, value: text|number|true/false|null, and?: {op, value} (a second condition on the column, joined by and)}; filter_values {column, values: [text|number|true/false|null], exclude? (default false: keep the rows with one of the values; true: drop them)} (a column filter menu's value list); remove_columns|keep_columns|remove_duplicates {columns} (remove_duplicates without columns: whole rows); rename_columns {renames: [{column, new_name}]}; change_type {columns: [{column, type: text|whole|decimal|currency|percentage|date|datetime|datetimezone|time|duration|logical|any}], culture? (Using locale: the culture the texts are written in, such as fr-FR; default the model's)}; promote_headers {}; sort {columns: [{column, descending?}]}; replace_values {columns, find, replace}; group_by {keys, aggregations: [{name, op: count|count_distinct|sum|average|median|min|max|all_rows, column?}]}; merge {other (a query), keys, other_keys, join?: left_outer|right_outer|full_outer|inner|left_anti|right_anti, column? (default other)}; expand {column, columns, prefix? (default true: Other.Column), record? (default false: a column of tables; true: a column of records, Table.ExpandRecordColumn; query.expand_columns lists the names)}; append {others: [query]}; add_column {name, formula (M for each row, e.g. [Qty] \* 2), type?}; split_column {column, delimiter, at?: each|first|last (default each), rows? (default false; true: a row for each part, the other columns repeated), parts? (columns, default 2)}; unpivot {columns, other? (default true: unpivot the other columns)}; pivot {column, values, aggregate?: none|count|sum|average|median|min|max}; custom {} (Insert step after: = the step before); remove_top_rows|remove_bottom_rows|keep_top_rows|keep_bottom_rows {count}; keep_range {first? (1-based, default 1), count}; remove_alternate_rows {first?, remove?, keep?}; remove_blank_rows {}; remove_errors|keep_errors {columns? (none: any column)}; replace_errors {columns, value}; fill_down|fill_up {columns}; reverse_rows|transpose|demote_headers {}; reorder_columns {columns (the new order)}; duplicate_column {column, name? (default `C - Copy`)}; add_index {name? (Index), start? (0), step? (1)}; merge_columns {columns, delimiter?, name? (Merged), add? (true: a new column, the columns kept)}; count_rows {} (the query's value then: the number of rows); to_list {column} (Convert to list, Drill down: the query's value then: the column's values); split_length {column, length (characters), at?: each|each_from_end|first|last (default each), rows?, parts? (default 2)}; split_positions {column, positions: [0, 6, 14] (where each part starts, from 0, going up: a column for each), rows?}; split_transition {column, transition: lower_to_upper|upper_to_lower|digit_to_non_digit|non_digit_to_digit (cut between such a character and the next), rows?, parts? (default 2)}; conditional_column {name?, rules: [{column, op (as filter_rows), value, output}], otherwise?}; column_op {op: lower|upper|proper|trim|clean|prefix|suffix (text)|length|first_chars|last_chars (count)|text_range (start, count)|before_delimiter|after_delimiter (text)|between_delimiters (text: start delimiter, end: end delimiter)|year|month|day|quarter|month_name|day_name|day_of_week|week_of_year|day_of_year|start_of_month|end_of_month|start_of_year|end_of_year|start_of_quarter|end_of_quarter|start_of_week|end_of_week|start_of_day|end_of_day|days_in_month|week_of_month|age|date_only|time_only|hour|minute|second|start_of_hour|end_of_hour|duration_days|duration_hours|duration_minutes|duration_seconds|total_years|total_days|total_hours|total_minutes|total_seconds|round (count: decimal places)|round_up|round_down|abs|square_root|exponent|log10|ln|factorial|sin|cos|tan|asin|acos|atan|is_even|is_odd|sign|add|subtract|multiply|divide|integer_divide|modulo|percentage|percent_of|power (number)|parse_json|parse_xml, columns, add? (true: a new column `name` from the first column, else in place)}; statistics {op: sum|min|max|median|average|standard_deviation|count|count_distinct, columns, add? (false: of one column, the query's value then (preview it with scalar: true); true: a new column `name` with the statistic of each row's values in the columns)}; column_arithmetic {op: add|multiply (two columns or more)|subtract|divide|integer_divide|modulo|percentage|percent_of (two columns, in order), columns, name?, skip_blanks? (default false: blank where a value is; true, as the kind calculate: add and multiply leave blanks out)} (Standard over several columns: a new column); invoke_function {function (a function query, query.functions), arguments: [{column} | {value}] (in its parameters' order), name? (default the function's)} (a new column: the function called for each row). A value may be {"date": "YYYY-MM-DD"} or {"datetime": "YYYY-MM-DDTHH:MM:SS"} (#date, #datetime). The step reads `after`; the step that read `after` next (or the result) reads the new step. The rest of the text is kept as written. Nothing in the model changes (query.apply writes it).
 
 Returns query.steps's answer for the new text, with step (the new step's name) and kind
 
@@ -1634,6 +1640,7 @@ Returns query.steps's answer with step (the step moved)
 - `column?`
 - `step?`: kind column; default the result
 - `expression?: its M`: duplicate, column: the editor's draft; default the model's; blank: the new query's M, e.g. a query pasted, checked as M
+- `new_name?`: kind blank: its name, numbered when it is taken
 - `names?: [the names already taken]`: default the model's queries
 
 returns {name (Query1, Query2… for a blank query; the column's; `of (2)`, `of (3)`… otherwise), expression (blank: the M given, else let Source = "" in Source; reference: let Source = of in Source), kind}. Nothing in the model changes: query.apply loads it
@@ -1719,6 +1726,7 @@ Returns {name, step, rows_read, columns, tried, found: true, formula, type, new_
 - `item?: what is read in each file`
 - one of the answer's `items`: a workbook's sheet or table, a JSON file's list; default the first
 - `skip_errors?`: default false; true: a file that cannot be read is left out, else it fails the query
+- `all_columns?`: default false; true: the columns only other files have are kept too, those of `other_columns`
 - `delimiter?`
 - `encoding?`
 - `culture?`: as source.navigate
@@ -1732,7 +1740,7 @@ Returns {name, step, rows_read, columns, tried, found: true, formula, type, new_
 
 the query must give a list of files (Folder.Files, SharePoint.Files…) with its Name column.
 
-Returns query.steps' answer for the query with its new steps, and queries: [{name, expression, group, load: false, function_of?}] (Parameter1, Sample File, Transform File, the function called for each file, and Transform Sample File, the query to change: the function follows it), files, file, items: [{name, kind, error}], item, example: {columns, rows (the first 20), truncated}, warnings. The columns are those of the example: one that only another file has is left out, one a file lacks is blank there. Nothing in the model changes: query.apply writes the query and `queries` (their function_of, loads and moves to their groups)
+Returns query.steps' answer for the query with its new steps, and queries: [{name, expression, group, load: false, function_of?}] (Parameter1, Sample File, Transform File, the function called for each file, and Transform Sample File, the query to change: the function follows it), files, file, items: [{name, kind, error}], item, example: {columns, rows (the first 20), truncated}, other_columns: [the columns only other files have], files_compared, warnings. The columns are those of the example: one that only another file has is left out, one a file lacks is blank there, and `warnings` names both with their files (at most 200 files and 32 MB are read for it, 10 files of a server). Nothing in the model changes: query.apply writes the query and `queries` (their function_of, loads and moves to their groups)
 
 ### query.rename
 
@@ -1926,11 +1934,11 @@ kind oracle {server: string (host, host:port/service_name or tcps://host:port/se
 
 kind clickhouse {server: string (host or host:port), port?: int (default: the server text's, else 8443), database?: string}: the tables and views of each database (of `database` alone when given; name database.table) through the ClickHouse connector (its HTTP interface, HTTPS unless BICRAFT_CLICKHOUSE_ENCRYPT=0), each `m` ClickHouse.Database(server, port[, database]) then Source{[Name, Kind="Database"]}[Data] and db{[Name, Kind="Table" or "View"]}[Data], with the credentials of source.credentials {kind: clickhouse} (else BICRAFT_CLICKHOUSE_USER / _PASSWORD); preview and load with allow_connectors ["clickhouse"].
 
-kind kusto {server: string (an Azure Data Explorer cluster: its URL or host), database?: string}: the databases, then each database's tables (of `database` alone when given; name database.table), through the Azure Data Explorer connector (its REST API, HTTPS unless BICRAFT_KUSTO_ENCRYPT=0), each `m` AzureDataExplorer.Databases(cluster) or AzureDataExplorer.Contents(cluster, database) navigated by Name, with the access token of source.sign_in or source.credentials {kind: kusto} (else BICRAFT_KUSTO_TOKEN); preview and load with allow_connectors ["kusto"].
+kind kusto {server: string (an Azure Data Explorer cluster: its URL or host), database?: string}: the databases, then each database's tables (of `database` alone when given; name database.table), through the Azure Data Explorer connector (its REST API, HTTPS unless BICRAFT_KUSTO_ENCRYPT=0), each `m` AzureDataExplorer.Databases(cluster) or AzureDataExplorer.Contents(cluster, database) navigated by Name, with the access token of source.sign_in or source.credentials {kind: kusto} (else BICRAFT_KUSTO_TOKEN); preview and load with allow_connectors ["kusto"]; kind kql_database {server: string (its query URI), database: string}: the tables of a KQL database of Fabric, each `m` AzureDataExplorer.KqlDatabase(server, database) navigated by Name, signed in as kind kusto.
 
 kind cosmosdb {url: string (an Azure Cosmos DB account's endpoint, https://\<account>.documents.azure.com:443/), database?: string}: the databases, then each database's collections (of `database` alone when given; name database.collection), through the Azure Cosmos DB connector (its REST API, HTTPS unless BICRAFT_COSMOSDB_ENCRYPT=0), each `m` DocumentDB.Contents(url, database, collection) (one Document record per document), with the key of source.credentials {kind: cosmosdb} (else BICRAFT_COSMOSDB_KEY); preview and load with allow_connectors ["cosmosdb"].
 
-kind fabric_sql {workspace: string, database: string (a workspace id and a SQL database id of the Fabric REST API)}: the tables and views of that SQL database in Fabric, each `m` FabricSql.Contents(){[workspaceId]}[Data]{[sqlDatabaseId]}[Data]{[Schema, Item]}[Data]; kind fabric_sql_analytics {workspace: string (a workspace id), database: string (an item's name), artifact_type: string (Lakehouse or Warehouse)}: the tables and views of that item's SQL analytics endpoint, each `m` OneLake.SqlAnalytics(workspace, database, artifact_type){[Schema, Item]}[Data]; both signed in as the Warehouse entry (source.sign_in {kind: sqlserver} for servers api.fabric.microsoft.com and fabric.microsoft.com); preview and load with allow_connectors ["sqlserver"].
+kind fabric_warehouse or fabric_lakehouse {workspace?: string (a workspace id), database?: string (the id of a warehouse or lakehouse of it)}: without them the workspaces the account reaches, then a workspace's warehouses or lakehouses, each entry with a `navigate` that lists what it holds, then the item's tables and views, each `m` Fabric.Warehouse() or Lakehouse.Contents() {[workspaceId]}[Data]{[warehouseId or lakehouseId]}[Data]{[Schema, Item]}[Data]; kind fabric_sql {workspace: string, database: string (a workspace id and a SQL database id of the Fabric REST API)}: the tables and views of that SQL database in Fabric, each `m` FabricSql.Contents(){[workspaceId]}[Data]{[sqlDatabaseId]}[Data]{[Schema, Item]}[Data]; kind fabric_sql_analytics {workspace: string (a workspace id), database: string (an item's name), artifact_type: string (Lakehouse or Warehouse)}: the tables and views of that item's SQL analytics endpoint, each `m` OneLake.SqlAnalytics(workspace, database, artifact_type){[Schema, Item]}[Data]; both signed in as the Warehouse entry (source.sign_in {kind: sqlserver} for servers api.fabric.microsoft.com and fabric.microsoft.com); preview and load with allow_connectors ["sqlserver"].
 
 kind synapse_workspace {workspace?: string, pool?: string (a SQL pool, Built-in for the serverless one), database?: string (a database of the pool; a dedicated pool's is the pool, the default)}: one level of an Azure Synapse Analytics workspace (docs/formats/synapse-workspace.md): without workspace its workspaces, with a workspace alone its pools (each with its status; a dedicated pool not Online with an error naming it), with Built-in and no database its databases, each such entry with no `m` and a `navigate` (the parameters that list what it holds); else the tables and views of that database, each `m` Synapse.Contents(){[Name=workspace]}[Data]{[Name=pool]}[Data]{[Name=database]}[Data]{[Schema, Item]}[Data]; the workspaces and pools are listed on Azure Resource Manager with the Azure Resource Graph token (source.sign_in {kind: resourcegraph}), the pool read over TDS with a Microsoft Entra sign-in to the endpoint or to sql.azuresynapse.net (source.sign_in {kind: sqlserver}); preview and load with allow_connectors ["synapse"].
 
@@ -2162,7 +2170,7 @@ kind databricks {server: string (the workspace host), token: string (a personal 
 
 kind odbc {connection_string: string (as source.navigate {kind: odbc} takes it), user: string, password?: string, clear?: bool}: the user name and password of the database the connection string reaches through a driver BIcraft stands in for, kept as that connector's credentials for its server (the `credentials` {kind, server} source.navigate {kind: odbc} answers; Snowflake's and Databricks' drivers take a token under their own kind instead); returns that kind's answer.
 
-kind web (the default when `url`, `key`, `header` or `token` is given; odata and sharepoint name the same store) {url: string (http or https: the level the credential applies to; a request uses the credential of the longest stored prefix of its URL, whole path segments), authentication?: anonymous (default) | basic {user, password?} | key {key, header?: string (the header the key is sent in when the query has no ApiKeyName; with Web.Contents' ApiKeyName the key goes in that query parameter)} | bearer {token: string (an access token obtained elsewhere; source.sign_in signs in itself)}; windows is refused, clear?: bool}: for Web.Contents, OData.Feed and SharePoint.\* (allow_connectors ["web"], ["odata"], ["sharepoint"]); a redirect never carries a credential to a URL it does not cover.
+kind web (the default when `url`, `key`, `header` or `token` is given; odata and sharepoint name the same store) {url: string (http or https: the level the credential applies to; a request uses the credential of the longest stored prefix of its URL, whole path segments), authentication?: anonymous (default) | basic {user, password?} | windows {user: string (DOMAIN\\user or user@domain), password: string}: a Windows account, by NTLM, whose password is never sent | key {key, header?: string (the header the key is sent in when the query has no ApiKeyName; with Web.Contents' ApiKeyName the key goes in that query parameter)} | bearer {token: string (an access token obtained elsewhere; source.sign_in signs in itself)}, clear?: bool}: for Web.Contents, OData.Feed and SharePoint.\* (allow_connectors ["web"], ["odata"], ["sharepoint"]); a redirect never carries a credential to a URL it does not cover.
 
 Returns {kind: web, url (normalized), authentication, stored, cleared?}. Kept in this session's memory only, never written to a file, the recovery journal, a log or an answer. With `user`, kinds sqlserver, postgresql, mysql and mariadb take ca_file?: string (a PEM file of certificate authorities their connector trusts beside the system's in this session, for a server whose certificate no public authority signed; the certificate and the server's name stay checked). Not available in server mode (a shared session would lend them to every user)
 
@@ -2247,6 +2255,7 @@ Returns {sources: [{kind: web|sqlserver|file, source, key (normalized), function
 - `data_root?: string`: the folder file functions may read, kept for the session as table.import does; pass source.navigate's
 - `allow_connectors?: ["sqlserver" | "synapse" | "postgresql" | "mysql" | "mariadb" | "vertica" | "datavirtuality" | "db2" | "informix" | "saphana" | "clickhouse" | "kusto" | "analysisservices" | "atscale" | "azurestorage" | "cosmosdb" | "resourcegraph" | "costmanagement" | "activedirectory" | "amazons3" | "amazonathena" | "deltasharing" | "fhir" | "exasol" | "netezza" | "oracle" | "bigquery" | "salesforce" | "starburst" | "opensearch" | "elasticsearch" | "spark" | "impala" | "hivellap" | "azurehivellap" | "web" | "odata" | "sharepoint" | "hdfs" | "googlesheets" | "googleanalytics" | "smartsheet" | "sdmx"]`: pass source.navigate's for a SQL Server, PostgreSQL, MySQL, MariaDB, Db2, Informix, SAP HANA, ClickHouse, Exasol, BigQuery, Starburst, Spark, Impala, Web, OData, SharePoint, HDFS, Google Sheets or Google Analytics source
 - `external_links?: bool`: as model.refresh
+- `expand_records?: bool`: default false; true: a column that holds records in the first 1000 rows becomes a column for each of their fields, `Column.field`, and those inside them, three levels at most; else a load leaves it out or refuses it
 
 table.import {name, m} for each, all or nothing (one edit.undo step; a failing table leaves the model as it was and names itself). With autodetect after load on (model.set {autodetect_relationships}), the relationships relationship.autodetect finds with a loaded table at one end are added in the same step, as Desktop's Load does.
 
@@ -2342,6 +2351,7 @@ Returns {dry_run, changed, parameters: [{name, type, before, after, m_before, m_
 - `new_name?: string`
 - `update_report?: bool`
 - `update_dax?: bool`
+- `format_dax?: bool`: kind calculated; as measure.add
 
 M is checked without running it (m.validate: syntax errors and undefined names refuse unless force; connectors are fine), DAX is bound as a calculated table. The partition keeps its name. An M table's columns are not changed; a calculated table's new expression gives its columns, as Power BI Desktop re-derives them (evaluated over the session's data: a column of the same source or name keeps its properties, others are added, data columns the expression no longer gives are removed with their relationships; `columns: {added, removed, retyped}`; kept, with a note, when the expression cannot be evaluated). `new_name` also renames the table as table.rename does, in the same undo step (`renamed`). On a PBIX with data, file.save reloads the table with the new source, so a source bicraft cannot run (a connector) is refused: edit a PBIP instead.
 
@@ -2510,7 +2520,7 @@ Returns {script, changed}. Read-only
 - `force?: bool`
 - `upgrade?: bool`: default true
 
-the script starts with `createOrReplace`; each object it declares replaces the model's object of that kind and name with all its descendants, or is added; members under `ref table T` replace or add T's columns, measures, hierarchies and partitions. A script that does not parse, an unknown `ref` table, or DAX that does not validate (unless force), and a relationship, a sort-by column, a hierarchy level or a role the script would leave without its table or column, change nothing: the error lists `line L, column C: message` positions in the script.
+the script starts with `createOrReplace`; each object it declares replaces the model's object of that kind and name with all its descendants, or is added; members under `ref table T` replace or add T's columns, measures, hierarchies and partitions, and what is under any other `ref` is applied alone (a KPI, an annotation, a perspective's column). What cannot be applied, all of it told, a script that does not parse, an unknown `ref` table, or DAX that does not validate (unless force), and a relationship, a sort-by column, a hierarchy level or a role the script would leave without its table or column, change nothing: the error lists `line L, column C: message` positions in the script.
 
 Returns {applied: [{kind, name, table?, action: added|replaced|renamed}], removed? (the objects a replaced parent no longer has), warnings, diagnostics}. A script holding objects the model's compatibility level does not know raises it (said in warnings); with `upgrade` false it is refused, naming them
 
@@ -2724,6 +2734,40 @@ a row of the table entered as data that the visual's events come from, else of t
 
 Returns {page, visual, table, created_table, events, measure?}
 
+### visual.edit_event
+
+**Changes.** Correct an event on the curve of a BIcraft Line / Area+.
+
+- `page`
+- `visual`
+- `event: its title`
+- `on?: its day`: "2025-03-10"
+- `needed when several have that title`
+- `date?`
+- `title?`
+- `end?`
+- `kind?`
+- `detail?`
+- `link?: what changes`: "" takes a part away; the date and the title stay
+
+corrects the row of the table entered as data that the event comes from, for every visual that shows it. One undo step. Refused when the events come from a table loaded from a source.
+
+Returns {page, visual, table, events}
+
+### visual.remove_event
+
+**Changes.** Remove an event from the curve of a BIcraft Line / Area+.
+
+- `page`
+- `visual`
+- `event: its title`
+- `on?: its day`: "2025-03-10"
+- `needed when several have that title`
+
+removes the row of the table entered as data that the event comes from, for every visual that shows it. One undo step. Refused when the events come from a table loaded from a source.
+
+Returns {page, visual, table, events}
+
 ### visual.import_custom
 
 **Changes.** Import a custom visual from a .pbiviz file (Visualizations pane › … › Import a visual from a file).
@@ -2857,10 +2901,10 @@ Returns {renamed: [{role, field, from, to}], kept, references_updated}
 - `height`
 - `z?`
 - `title?: string`
-- `fields?: [{role, field}]`
+- `fields?: [{role, field} | {role, hierarchy, table?}]`
 - `force?: bool`
 
-a field is "Table[Column]", "[Measure]" or "Sum(Table[Column])" (Sum, Avg, Count, Min, Max, CountNonNull, Median, StandardDeviation, Variance), resolved against the model (unknown fields are rejected unless force); roles are the visual's data roles (Values, Category, Y, Legend, Rows...). One of BIcraft's visuals (`bicraftSpec`; report.custom_visuals `bicraft` lists them) is named or given by its guid: the visual carries the guid, its roles are checked and its package is embedded on first use (a missing or older build replaced, `installed`; PBIR reports only); a Spec visual starts with visual.spec_template's bar spec, which draws each value bound as its own series (`spec_template`).
+`hierarchy` binds every level of a hierarchy, after the role's other fields; a field is "Table[Column]", "[Measure]" or "Sum(Table[Column])" (Sum, Avg, Count, Min, Max, CountNonNull, Median, StandardDeviation, Variance), resolved against the model (unknown fields are rejected unless force); roles are the visual's data roles (Values, Category, Y, Legend, Rows...). One of BIcraft's visuals (`bicraftSpec`; report.custom_visuals `bicraft` lists them) is named or given by its guid: the visual carries the guid, its roles are checked and its package is embedded on first use (a missing or older build replaced, `installed`; PBIR reports only); a Spec visual starts with visual.spec_template's bar spec, which draws each value bound as its own series (`spec_template`).
 
 Returns the generated visual name; with `key?`, the name report.apply gives that key on that page
 
@@ -3272,7 +3316,7 @@ Returns {page, visual, compare, measure, anomaly: {axis, at, value, expected, lo
 
 **Changes.** Add or replace a visual-level filter on a field.
 
-{page, visual, field, then one of: in: [values] | not_in: [values] (basic, columns) | op: "="|"\<>"|">"|">="|"\<"|"\<="|"contains"|"not_contains"|"starts_with"|"not_starts_with", value (advanced; value null = blank) | conditions: [{op, value}] (up to 2), logic?: "and"|"or" | top: N, by: "[Measure]"|"Sum(T[C])", direction?: "top"|"bottom" (top N) | relative: {range: last|next|this, count?, unit: days|weeks|months|years|calendar_weeks|calendar_months|calendar_years|minutes|hours, include_today?} (relative date or time, date columns); hidden?, locked? (in view mode; without a condition they set the card's lock and eye, the condition kept)} or {page, visual, card, hidden?, locked?} (the lock and eye of the card named card, also one without a field: Include and Exclude): values are typed by the column's data type; dates as 2024-01-31. Replaces the visual's filter on the same field; without a condition, an empty filter card on the field (Filters pane)
+{page, visual, field, then one of: in: [values] | not_in: [values] (basic, columns) | op: "="|"\<>"|">"|">="|"\<"|"\<="|"contains"|"not_contains"|"starts_with"|"not_starts_with", value (advanced; value null = blank) | conditions: [{op, value}] (up to 2), logic?: "and"|"or" | top: N, by: "[Measure]"|"Sum(T[C])", direction?: "top"|"bottom" (top N) | relative: {range: last|next|this, count?, unit: days|weeks|months|years|calendar_weeks|calendar_months|calendar_years|minutes|hours, include_today?} (relative date or time, date columns); hidden?, locked? (in view mode; without a condition they set the card's lock and eye, the condition kept), single_select?: bool (the card takes one value at a time)} or {page, visual, card, hidden?, locked?} (the lock and eye of the card named card, also one without a field: Include and Exclude): values are typed by the column's data type; dates as 2024-01-31. Replaces the visual's filter on the same field; without a condition, an empty filter card on the field (Filters pane)
 
 ### visual.clear_filters
 
@@ -3303,7 +3347,7 @@ without field, every visual-level filter goes; automatic filter cards of bound f
 - `x_axis? / y_axis?: bool|{show?, title?: bool, font_size?, color?}`
 - `objects?: [{object, property, value, selector?, state?, target?: "visual"|"container"}]`
 
-null removes a property (or a whole group); generic values are bool, number (12D), string ('text'), {color}, {literal: "12L"} or a PBIR {expr}/{solid} value. Stateful objects (new card, new slicers, buttons, navigators, shapes) go to the `default` state entry (selector {id: "default"}), the one Desktop draws; state: "hover"|"press"|… targets another state, "none" the entry without selector. visuals?: [names] formats those visuals of the page too, in one step (all or none). images?: [paths] | image_data?: [{name, data: base64}] (PNG, JPEG, WebP, SVG): kept in the report, 8 at most, each named as its file, for idFills.image1 to image4 (idFills.kind: "image") and idGround.image of a BIcraft visual; the answer's `images` says their size there
+null removes a property (or a whole group); generic values are bool, number (12D), string ('text'), {color}, {literal: "12L"} or a PBIR {expr}/{solid} value. drawing?: "auto"|"points"|"heat" (a scatter chart, Power BI's or BIcraft Scatter+: points one by one up to 10,000 and a heat map of more, or always one of them; kept for Power BI's in an annotation it does not read, while objects general.dataVolume is how many points Power BI itself shows, 3,500 by default). Stateful objects (new card, new slicers, buttons, navigators, shapes) go to the `default` state entry (selector {id: "default"}), the one Desktop draws; state: "hover"|"press"|… targets another state, "none" the entry without selector. visuals?: [names] formats those visuals of the page too, in one step (all or none). images?: [paths] | image_data?: [{name, data: base64}] (PNG, JPEG, WebP, SVG): kept in the report, 8 at most, each named as its file, for idFills.image1 to image4 (idFills.kind: "image") and idGround.image of a BIcraft visual; the answer's `images` says their size there. A small motif over the colours of a BIcraft visual: idFills.kind "motif" and idFills.motifs, over its ground: idGround.motifs, each an icon's name (icon.search), {image: name}, a list of up to 4 (one for each colour in order) or {marks, of: {value: icon}}; motifSize, motifGap, motifRows, motifTurn, motifInk, motifColor, motifStrength say how it looks
 
 ### visual.props
 
@@ -3444,8 +3488,9 @@ Returns {page, group, display_name, changed}
 
 - `page`
 - `visuals: [names, in tab order]`
+- `layout?: desktop|mobile`
 
-keyboard order (Tab), written as tabOrder 0, 1000, 2000…; unlisted visuals keep theirs.
+keyboard order (Tab), written as tabOrder 0, 1000, 2000…; unlisted visuals keep theirs. mobile: the order on the page's phone layout, whose visuals only it takes.
 
 Returns {page, changed, tab_order: [{visual, tab_order}]}
 
@@ -3458,7 +3503,7 @@ Returns {page, changed, tab_order: [{visual, tab_order}]}
 
 a group is copied with its members.
 
-Returns {page, count, images, clip, warnings}, where `clip` is {bicraft: "visuals", version: 1, page: {name, display_name, width, height}, visuals: [the visuals' records: position, type, fields, formatting, filters], fields?: [{field, kind, type?, roles}], images?: [{name, data: base64}] (the report images the visuals show, at most 4 MB; those left out are named in `warnings`)}; the app puts it on the clipboard as JSON text; the clip also holds `mobile`, the copied visuals' phone layout documents by name, when some are on it, and `patterns` the images its fills and grounds name
+Returns {page, count, images, clip, warnings}, where `clip` is {bicraft: "visuals", version: 1, page: {name, display_name, width, height}, visuals: [the visuals' records: position, type, fields, formatting, filters], fields?: [{field, kind, type?, roles}], images?: [{name, data: base64}] (the report images the visuals show, at most 4 MB; those left out are named in `warnings`)}; the app puts it on the clipboard as JSON text; the clip also holds `mobile`, the copied visuals' phone layout documents by name, when some are on it, and `patterns` the images its fills and grounds name, and `definitions` the formulas of the measures shown, with those they are made of
 
 ### visual.cut
 
@@ -3482,7 +3527,7 @@ Returns {page, count, clip, removed}
 
 the visuals get new names and go on top of the page, kept on it when they fit; groups keep their members. Fields the model lacks are kept as broken references and listed in `warnings`. The clip's images are added to the report (one with the same name and bytes is reused, another gets a file of its own). The clip is checked (at most 500 visuals, types, positions, sizes, images as image.add checks them).
 
-Returns {page, visuals, top, selectable, offset, warnings}. mobile?: true (a paste on the phone canvas) also places them on the page's mobile layout, on top: at the copied phone place (moved one 18 × 20 grid cell while taken) with the copied mobile formatting, else under the layout, as wide as the phone at most; groups stay off it. The answer adds `mobile: [{visual, mobile}]`. fields?: [{from, to}]: the model's own fields in place of the copied ones, as visual.replace_fields takes them. BIcraft's own visuals bring their package (`installed`). The answer's `missing`: [{field, kind, type?, roles, suggestion}] lists the fields shown that the model lacks
+Returns {page, visuals, top, selectable, offset, warnings}. mobile?: true (a paste on the phone canvas) also places them on the page's mobile layout, on top: at the copied phone place (moved one 18 × 20 grid cell while taken) with the copied mobile formatting, else under the layout, as wide as the phone at most; groups stay off it. The answer adds `mobile: [{visual, mobile}]`. fields?: [{from, to}]: the model's own fields in place of the copied ones, as visual.replace_fields takes them. BIcraft's own visuals bring their package (`installed`). The answer's `missing`: [{field, kind, type?, roles, suggestion}] lists the fields shown that the model lacks; one with `definition` can come along: bring?: true (every such measure) or a list of them ([Total sales]) makes it in this model, in the table bring_to? (default: the one of the same name, else that of its first column), with the measures it is made of; `needs` lists the columns its formula names that the model lacks, chosen in `fields` too. The answer's `brought`: [{measure, table, expression}]
 
 ### visual.replace_fields
 
@@ -3492,9 +3537,9 @@ Returns {page, visuals, top, selectable, offset, warnings}. mobile?: true (a pas
 - `visual? | visuals?: [names]`
 - `fields: [{from, to}]`
 
-each field `from` the visuals show (Sales[Region], [Total sales]) is replaced by `to`, a field of the model, or taken out (`to`: null). It keeps its place, and the formatting, sorts and lines that name it follow; the filters on it and its name in the visual go. A column that groups is replaced by a column; a value by a measure, an aggregation (Sum(Sales[Amount])) or a column alone, added up when it holds numbers, else counted. Two fields can be exchanged.
+each field `from` the visuals show (Sales[Region], [Total sales], a level Shop[Places].[Town], a visual calculation [Running total]) is replaced by `to`, a field of the model, or taken out (`to`: null). It keeps its place, and the formatting, sorts and lines that name it follow, in the bookmarks too, as the visual calculations follow the new names; the filters on it, what a slicer on it has selected and its name in the visual go. A column that groups is replaced by a column; a value by a measure, an aggregation (Sum(Sales[Amount])) or a column alone, added up when it holds numbers, else counted. Two fields can be exchanged. bring?, bring_to?: as at visual.paste, with the definitions? its answer gave. with_paste?: true makes one undo step with the paste just before.
 
-Returns {page, visuals, replaced: [{from, to, filters_removed?}], missing}
+Returns {page, visuals, replaced: [{from, to, filters_removed?, values? (values of the old field that a colour or another format names: it shows only where the new one has them), calculations? (those that computed with a field taken out)}], missing, brought?, bookmarks? (how many followed)}
 
 ### visual.copy_format
 
@@ -3584,7 +3629,7 @@ Returns {page, ungrouped, members}
 
 **Changes.** Format a visual on the page's mobile (phone) layout only, or clear its mobile formatting.
 
-{page, visual, \<visual.format's settings>, title?: {…}|null, axes?: {x?, y?, y2?}, tooltip_page?} | {page, visual, clear: true}: the visual must be on the mobile layout (visual.mobile); writes the objects and visualContainerObjects of its mobile.json, which the phone layout draws over the visual's own; clear: true removes them all (the visual follows its desktop formatting again)
+{page, visual, \<visual.format's settings>, title?: {…}|null, axes?: {x?, y?, y2?}, tooltip_page?, paragraphs? (a text box: its words on the phone, as textbox.set)} | {page, visual, clear: true}: the visual must be on the mobile layout (visual.mobile); writes the objects and visualContainerObjects of its mobile.json, which the phone layout draws over the visual's own; clear: true removes them all (the visual follows its desktop formatting again)
 
 ### visual.mobile_auto
 
@@ -3627,7 +3672,7 @@ Returns {page, changed, removed: [names]}
 - `columns`
 - `measure`
 
-adds one, {page, visual} turns a visual of two columns and one value (a table, a matrix, a chart) into one; x?, y?, width?, height?, title?. rows and columns are "Table[Column]", measure "[Measure]" or "Sum(Table[Column])". scale?: auto|one|two (auto: two directions around 0 when the cells have both signs, else one), low?, middle?, high?: #hex, middle_value?: number, figures?: auto|shown|hidden (auto: shown when they fit in the cells), totals?: bool (false). order?: auto|keep: auto puts days of the week, months and hours written as texts in calendar order, by a number column of their table or two hidden calculated columns it adds; week_start?: auto|monday|sunday|saturday (auto: the culture's). The result is a plain matrix with its own conditional format, which Power BI Desktop edits as any other.
+adds one, {page, visual} turns a visual of two columns and one value (a table, a matrix, a chart) into one; x?, y?, width?, height?, title?. rows and columns are "Table[Column]", measure "[Measure]" or "Sum(Table[Column])". scale?: auto|one|two (auto: two directions around 0 when the cells have both signs, else one), low?, middle?, high?: #hex, middle_value?: number, figures?: auto|shown|hidden (auto: shown when they fit in the cells), totals?: bool (false). order?: auto|keep: auto puts days of the week, months and hours written as texts in calendar order, by a number column of their table or two hidden calculated columns it adds; week_start?: auto|monday|sunday|saturday (auto: the culture's). The result is a plain matrix with its own conditional format, which Power BI Desktop edits as any other; its sizes follow when it is given another size, until one is set by hand.
 
 Returns {page, visual, scale, scale_reason, colors, figures, contrast, cells, sizes, model_changes: [{message, …}] (each change made to the model: tell the person), notes}
 
@@ -3888,6 +3933,17 @@ unique, case ignored, no comma (as Desktop's Manage security roles refuses one);
 
 Returns {role, old_name}. One undo step
 
+### role.duplicate
+
+**Changes.** Duplicate a security role with its filters and permissions.
+
+- `name`
+- `new_name?: string`: default: the name with a number
+
+a copy with its row filters, hidden tables and columns, model permission and description, without its members.
+
+Returns {role, copied_from}. One undo step
+
 ### role.set
 
 **Changes.** Change a security role's description or model permission.
@@ -4037,16 +4093,39 @@ one PDF page per report page at its size (0.75 pt per report pixel), drawn as re
 - `dry_run?: bool`: write the PDF, open nothing
 - `ui_language?: string`
 - `scroll?: {visual name: number}`: as report.render
+- `high_contrast?: bool`: as report.render; default false
 
 writes the PDF as report.export_pdf does (outline, tagged structure), then opens it with the default application for .pdf files (explorer.exe on Windows, open on macOS, xdg-open elsewhere; no shell), where it is printed; on a server nothing is opened (the browser prints the workspace file).
 
 Returns report.export_pdf's answer and {opened}
+
+### report.live_refresh
+
+**Changes.** Keep with the report how fresh the values queried live must be: for a page, how often it asks its sources again while it is shown.
+
+- `seconds: int`: 0 to 86400
+- `page?`: name or display name
+
+for the tables whose sources are queried live (DirectQuery; view.set_direct_query allows their connectors, in each session). With `page`, that page, while it is shown, asks its sources again so many seconds after its values came, by itself: in the app, `view` and a server's pages; 0: not by itself. Without `page`, the oldest the report's live values may be: what was read before is read again by the next command, or the next question on a server; 0: until a refresh. view.set_direct_query's own max_age_seconds wins over it for the session. Kept as the `BIcraft_LiveRefresh` annotation of the page or of the report (PBIR reports only). Power BI Desktop does not read it: its own Page refresh card stays as it is, and is followed here where it says an interval and this command says nothing.
+
+Returns {seconds, page?, changed, note?}
 
 ### report.custom_visuals
 
 **Reads.** List the report's custom visuals: embedded ones (CustomVisuals/ files and their report.json package), AppSource and organization references, and the visuals that use each.
 
 returns {embedded: [{name, guid, display_name, version, api_version, author, data_roles, roles: [{name, kind, max, drill, display_name, description?}] and role_conditions (as its capabilities declare them), registered, items, metadata_file, files, used_by, issues, bicraft}], public: [{name, used_by}], organization: [{name, path, disabled, used_by}], count, bicraft: [{name, guid, display_name, version, embedded, embedded_version, current, roles, used_by}] (BIcraft's own visuals, embedded or not; a save drops the package of one no visual uses)}; read-only
+
+### report.update_visuals
+
+**Changes.** Bring the BIcraft visuals a report holds to this version of BIcraft.
+
+- `visuals?: [names or guids of BIcraft's visuals]`: default: all the report uses
+- `dry_run?: bool`: say it, change nothing
+
+a report carries the package of each of BIcraft's visuals, and Power BI draws with it; a setting that came later has no effect until the package is replaced (visual.format warns of it). Replaces the packages of an earlier version, or of another build of this one; a newer one is kept. The visuals keep their settings, and may look different: a version can change what is drawn by default. One undo step. A legacy report is refused.
+
+Returns {updated: [{name, display_name, from, to, used_by, take_effect?: [{visual, settings}]}], current, newer, dry_run}
 
 ### report.validate
 
@@ -4112,7 +4191,7 @@ Returns {field | query_ref | visual, place, at, removed}
 
 **Changes.** Make the report match a declarative spec (pages and visuals); re-applying is a no-op.
 
-- `spec: {pages: [{key | name, display_name?, width?, height?, display_option?, hidden?, direction?, layout?, visuals?: [{key | name, type, x?, y?, width?, height?, z?, place?, hidden?, direction?, fields?: [{role, field} | {role, raw}], props?}]}], active_page?}`
+- `spec: {pages: [{key | name, display_name?, width?, height?, display_option?, hidden?, direction?, layout?, visuals?: [{key | name, type, x?, y?, width?, height?, z?, place?, hidden?, direction?, fields?: [{role, field} | {role, raw}], props?}]}], active_page?, turn_for_desktop?}`
 - `prune?: true|"visuals"|"all"`
 - `dry_run?: bool`
 - `force?: bool`
@@ -4160,6 +4239,7 @@ Returns {on, changed, right_to_left (how many visuals), not_turned: [{page, visu
 - `as visual.filter; without a condition`
 - `an empty filter card on the field`: (Desktop's field dropped on the Filters pane); hidden?
 - `locked?`: in view mode; without a condition they set the card's lock and eye
+- `single_select?: bool`: one value at a time
 
 columns only (measures and top N are filtered on a visual, as in Desktop). Replaces the filter on the same field.
 
@@ -4286,15 +4366,15 @@ returns {as_of}; for reproducible previews; the model and report are not changed
 
 **Changes.** Say, limit or remove what BIcraft keeps on this computer between sessions.
 
-- `kind?: tables | aggregations | last_state | checked_files`: default: all four
+- `kind?: tables | aggregations | last_state | checked_files | refreshes`: default: all
 - `keep?: bool`: this user's setting; false also removes what is kept
 - `forget?: bool`: (default false): removes what is kept
-- `limit_mb?: int`: (1 to 1048576; this user's setting, 8192 without one): the most all four take together
+- `limit_mb?: int`: (1 to 1048576; this user's setting, 8192 without one): the most they all take together
 - `those used longest ago go first`
 
-without parameters, only reads. tables: rows of tables loaded from local files; aggregations: sums and counts made ahead for a report; last_state: the page, the slicers and the values a window on a report last showed (no command ever gives one); checked_files: checksums of the files read whole and found right. All in this user's cache folder, never in a report or a project; what a project keeps beside it is model.forget_data's.
+without parameters, only reads. tables: rows of tables loaded from local files; aggregations: sums and counts made ahead for a report; last_state: the page, the slicers and the values a window on a report last showed (no command ever gives one); checked_files: checksums of the files read whole and found right; refreshes: which files the tables of a refreshed .pbix were read from, so that the next refresh runs only the queries whose files changed. All in this user's cache folder, never in a report or a project; what a project keeps beside it is model.forget_data's.
 
-Returns {limit_mb, limit_by: setting | variable | default, files, bytes, kinds: [{kind, for, keep, why_not: setting | variable | portable | git | no_folder | null, folder, files, bytes}], removed?: {files, bytes}}. Not available in server mode
+Returns {limit_mb, limit_by: setting | variable | default, files, bytes, kinds: [{kind, for, keep, why_not: setting | variable | portable | git | no_folder | null, folder, files, bytes}], removed?: {files, bytes}, elsewhere: [{what: unsaved_edits | project_rows (of the open project) | sign_ins, for, folder, files (null: not known), bytes?, removed_by: the command that removes it}]: what else is on the disk, which no limit removes}. Not available in server mode
 
 ### view.set_direct_query
 
@@ -4303,9 +4383,9 @@ Returns {limit_mb, limit_by: setting | variable | default, files, bytes, kinds: 
 - `allow_connectors: ["databricks" | "snowflake" | "sqlserver" | "synapse" | "postgresql" | "mysql" | "mariadb" | "vertica" | "datavirtuality" | "db2" | "informix" | "saphana" | "clickhouse" | "kusto" | "analysisservices" | "atscale" | "azurestorage" | "cosmosdb" | "resourcegraph" | "costmanagement" | "activedirectory" | "amazons3" | "amazonathena" | "deltasharing" | "fhir" | "exasol" | "netezza" | "oracle" | "bigquery" | "salesforce" | "starburst" | "opensearch" | "elasticsearch" | "spark" | "impala" | "hivellap" | "azurehivellap" | "web" | "odata" | "sharepoint" | "hdfs"]`: [] stops
 - `external_links?: bool`: as model.refresh
 - `max_rows?: int`: 1 to 50000000, default 1000000: most rows one source query may return
-- `max_age_seconds?: int`: (0 to 86400, default 0: until a refresh): rows kept longer than that are read again by the next command
+- `max_age_seconds?: int`: (0 to 86400, 0: until a refresh; by default what the report says, report.live_refresh): rows kept longer than that are read again by the next command
 
-}: for this session only (never saved or journaled). A DirectQuery table whose query calls only allowed connectors is read from its source when a visual, dax.evaluate or report.render needs it: its M query runs in bicraft's Power Query evaluator with the model's columns selected and, for a visual whose measures do not remove filters, its filters on whole-number and logical columns of that table sent along (query folding turns both into the source query where it can); DAX is then evaluated over the rows as over imported ones. More rows than max_rows are refused ("too many rows for DirectQuery evaluation"), never cut. The rows are kept for the session until this command or model.refresh runs again, a query changes or max_age_seconds is over; a source the network failed is asked again 30 s later. A visual or query that read one has a `direct_query` entry {live: true, note, read_at (ISO-8601 UTC, the oldest), tables: [{table, connectors, path (rows; counted: the rows that are alike once each, with their number; aggregate: a row for each group), rows, queries (the native queries sent), filters_sent, ms, read_at, role_filters_kept_here? (under View as: the parts of the roles' filters the source was not sent)}]}. Without its connector allowed a DirectQuery table stays "not evaluated: DirectQuery" with the reason. Credentials and tokens come from where model.refresh reads them. Naming a connector is refused in server mode unless the server allows network access.
+}: for this session only (never saved or journaled). A DirectQuery table whose query calls only allowed connectors is read from its source when a visual, dax.evaluate or report.render needs it: its M query runs in bicraft's Power Query evaluator with the model's columns selected and, for a visual whose measures do not remove filters, its filters on whole-number and logical columns of that table sent along (query folding turns both into the source query where it can); DAX is then evaluated over the rows as over imported ones. More rows than max_rows are refused ("too many rows for DirectQuery evaluation"), never cut. The rows are kept for the session until this command or model.refresh runs again, a query changes or max_age_seconds is over, or a page of report.live_refresh asks again, or a sign-in in the browser ends; a source the network failed is asked again 30 s later, one that did not answer in its five minutes five minutes later. A visual or query that read one has a `direct_query` entry {live: true, note, read_at (ISO-8601 UTC, the oldest), tables: [{table, connectors, path (rows; counted: the rows that are alike once each, with their number; aggregate: a row for each group), rows, queries (the native queries sent), filters_sent, ms, read_at, role_filters_kept_here? (under View as: the parts of the roles' filters the source was not sent)}]}. Without its connector allowed a DirectQuery table stays "not evaluated: DirectQuery" with the reason. Credentials and tokens come from where model.refresh reads them. Naming a connector is refused in server mode unless the server allows network access.
 
 Returns {allow_connectors, max_rows, max_age_seconds, tables: [{table, connectors, queried, reason?}]}
 
@@ -4313,9 +4393,9 @@ Returns {allow_connectors, max_rows, max_age_seconds, tables: [{table, connector
 
 **Changes.** Act on the report as a reader in the live viewer: click slicer items, select data points (cross-filtering), change page, click buttons.
 
-- `action: "page" {page} | "back" | "slicer_toggle" {page, visual, value, ctrl?} | "slicer_select_all" {page, visual} | "slicer_set" {page, visual, values: [], inverted?} | "slicer_clear" {page, visual} | "slicer_range" {page, visual, from?, to?}`: (numbers, or ISO dates for a date column; null: open) | "slicer_text" {page, visual, text} | "slicer_relative" {page, visual, range: last|next|this, duration, period: days|weeks|calendar weeks|months|calendar months|years|calendar years} | "select" {page, visual, point: [{c, v}] (data column, value) | null, points?: [[{c, v}]] (several points selected together, point their first), ctrl?, measure?: the data column of the value clicked (a matrix cell: its bookmark names only that measure; a step of BIcraft Waterfall+ beside other measures: that step alone is selected, the other visuals are given its point only, and point [] is the measure alone, which filters nothing)} | "clear_selection" {page} | "clear_slicers" {page} | "apply_slicers" {page} | "slicer_apply" {page, visual} (a slicer's own Apply button, with query reduction's isSlicerSelectionsButtonEnabled: its pending selection and its synced copies' become the applied ones) | "button" {page, visual, destination? (a conditional (fx) destination: the page, bookmark or URL the snapshot evaluated, interaction.button.destination; refused for a fixed one)} (the button's visualLink: PageNavigation, Back, ApplyAllSlicers, ClearAllSlicers, Drillthrough, WebUrl, Bookmark; a drillthrough button needs one selected data point, interaction.button.enabled) | "bookmark" {bookmark} (name or display name; in this view only: its page unless suppressActiveSection, its hidden and shown visuals unless suppressDisplay, its report, page and visual filters unless suppressData; a bookmark navigator's buttons send it) | "bookmark_deselect" (a bookmark navigator with Allow deselection and no deselection bookmark: no bookmark shows as selected) | "decomp_path" {page, visual, level, value, path?} | "decomp_expand" {page, visual, level, value, column | ai: high|low, path?, columns?} | "decomp_collapse" {page, visual, level} | "decomp_scroll" {page, visual, level, start} | {page, visual, shift} (decomposition trees: move the selected path, add a level, remove a level, show a level's members from `start` on (its scroll arrows), scroll a tree wider than the visual by `shift` levels; a new path or level resets the scroll of the levels below) | "key_influencers" {mode: "estimate"|"placeholder"} (key influencers visuals show BIcraft's estimate or the placeholder; kept by reset) | "key_influencers_select" {page, visual, index: 0-99 | null} (drill into the influencer of that rank in BIcraft's estimate: its row highlighted and its detail card drawn; null: the first; the snapshot's key_influencers.selected; reset clears it) | "drill_down" {page, visual, point?, role?} (without `point`: the one point selected in the visual, the header's drill down on the selection) | "drill_up" {page, visual, role?} | "drill_next" {page, visual, role?} (go to the next level) | "drill_expand" {page, visual, role?} (expand all down one level) | "drill_mode" {page, visual, on?} (a click on a point drills into it) | "matrix_expand" / "matrix_collapse" {page, visual, path: [values, top level shown first] | level: n | all: true, role?} (a matrix's +/-, entire level, all) | "drillthrough" {page, visual, point, target, report?} (opens the drillthrough page filtered on the point: a field used as category takes the point's value, a summarized one (asAggregation, a measure) the point's grouping values; Keep all filters carries the visual's filters; with `report` (another report's file, the snapshot's interaction.drillthrough[].report) the session is unchanged and the answer's `cross_report` {report, page, values, point, context, source} is the handoff to open there; needs report.settings cross_report_drillthrough) | "drillthrough_apply" {target, values: [{name, filter}], point?, context?, source?} (in the target report's session: applies a cross_report handoff, filters naming tables or columns the model lacks dropped; its Back answers `cross_back` {report, page}) | "tooltip" {page, visual, point | null} (the report-page tooltip of the hovered point; null hides it) | "focus" {page, visual | null} (focus mode: the visual shown alone; null leaves it; a page change leaves it too) | "show_table" {page, visual, on?: bool (default true), layout?: under|beside} (Show as a table: the visual in focus with its data as a table under it or beside it; the layout is kept for the next visual; off keeps the focus) | "records" {page, visual, point, points?, measure?, limit?, sort?} (See records of the point under this view's state, as visual.records answers it, in `records`; the state does not change) | "rows" {page, visual, offset?, limit?, search?, after?, bound?} (a window of the visual's rows under this view's state, as visual.rows answers it, in `rows`; the state does not change) | "spotlight" {page, visual | null} (Spotlight: the page's other visuals fade; null ends it; a page change and reset too; a bookmark captures and applies it) | "sort" {page, visual, field | null, direction?: asc|desc, then?: [{field, direction?}]} (the reader's sort, as visual.set_sort takes it, the report unchanged; null goes back to the report's sort; reset drops it; a bookmark carries it as orderBy) | "tree_toggle" {page, visual, id} (a BIcraft Org Chart node's collapse button: the reader's toggled nodes replace the stored tree.toggled in this view; visual.toggle_node saves them) | "gantt_toggle" {page, visual, path: [the category's members, top level first], collapsed: bool} (a Gantt's expand/collapse icon: the category's tasks hidden or shown in this view, over the saved row state) | "filter" {page?, visual?, field, then in | not_in | op, value | conditions, logic? | relative | top, by, direction: top|bottom (visual only), as visual.filter takes them} (the reader changes a filter card the author did not lock or hide: of the visual with page and visual, of the page with page, of every page with neither; a bound field of a visual counts as a card; changing the card's type needs report.settings allow_change_filter_types; this view only, the report unchanged; reset drops it) | "filter_clear" {page?, visual?, field} (the reader clears that card's condition, the card kept) | "view_as" {roles: [role names] | null, user?: string} (Modeling › View as: every evaluation applies the roles' row filters, united, through the relationships; USERPRINCIPALNAME() and USERNAME() return `user`; an unknown role is an error; roles null without user stops; cleared by reset) | "reset" {keep_roles?: bool (default false: View as ends too)}
+- `action: "page" {page} | "back" | "slicer_toggle" {page, visual, value, ctrl?} | "slicer_select_all" {page, visual} | "slicer_set" {page, visual, values: [], inverted?} | "slicer_clear" {page, visual} | "slicer_range" {page, visual, from?, to?}`: (numbers, or ISO dates for a date column; null: open) | "slicer_text" {page, visual, text} | "slicer_relative" {page, visual, range: last|next|this, duration, period: days|weeks|calendar weeks|months|calendar months|years|calendar years} | "select" {page, visual, point: [{c, v}] (data column, value) | null, points?: [[{c, v}]] (several points selected together, point their first), ctrl?, measure?: the data column of the value clicked (a matrix cell: its bookmark names only that measure; a step of BIcraft Waterfall+ beside other measures: that step alone is selected, the other visuals are given its point only, and point [] is the measure alone, which filters nothing)} | "clear_selection" {page} | "clear_slicers" {page} | "apply_slicers" {page} | "slicer_apply" {page, visual} (a slicer's own Apply button, with query reduction's isSlicerSelectionsButtonEnabled: its pending selection and its synced copies' become the applied ones) | "button" {page, visual, destination? (a conditional (fx) destination: the page, bookmark or URL the snapshot evaluated, interaction.button.destination; refused for a fixed one)} (the button's visualLink: PageNavigation, Back, ApplyAllSlicers, ClearAllSlicers, Drillthrough, WebUrl, Bookmark; a drillthrough button needs one selected data point, interaction.button.enabled) | "bookmark" {bookmark} (name or display name; in this view only: its page unless suppressActiveSection, its hidden and shown visuals unless suppressDisplay, its report, page and visual filters unless suppressData; a bookmark navigator's buttons send it) | "bookmark_deselect" (a bookmark navigator with Allow deselection and no deselection bookmark: no bookmark shows as selected) | "decomp_path" {page, visual, level, value, path?} | "decomp_expand" {page, visual, level, value, column | ai: high|low, path?, columns?} | "decomp_collapse" {page, visual, level} | "decomp_scroll" {page, visual, level, start} | {page, visual, shift} (decomposition trees: move the selected path, add a level, remove a level, show a level's members from `start` on (its scroll arrows), scroll a tree wider than the visual by `shift` levels; a new path or level resets the scroll of the levels below) | "key_influencers" {mode: "estimate"|"placeholder"} (key influencers visuals show BIcraft's estimate or the placeholder; kept by reset) | "key_influencers_select" {page, visual, index: 0-99 | null} (drill into the influencer of that rank in BIcraft's estimate: its row highlighted and its detail card drawn; null: the first; the snapshot's key_influencers.selected; reset clears it) | "key_influencers_sort" {page, visual, by: impact|count|null} (the influencers of a visual that counts its rows, those of the largest effects or of most rows first, in this view; null: the report's order) | "drill_down" {page, visual, point?, role?} (without `point`: the one point selected in the visual, the header's drill down on the selection) | "drill_up" {page, visual, role?} | "drill_next" {page, visual, role?} (go to the next level) | "drill_expand" {page, visual, role?} (expand all down one level) | "drill_mode" {page, visual, on?} (a click on a point drills into it) | "matrix_expand" / "matrix_collapse" {page, visual, path: [values, top level shown first] | level: n | all: true, role?} (a matrix's +/-, entire level, all) | "drillthrough" {page, visual, point, target, report?} (opens the drillthrough page filtered on the point: a field used as category takes the point's value, a summarized one (asAggregation, a measure) the point's grouping values; Keep all filters carries the visual's filters; with `report` (another report's file, the snapshot's interaction.drillthrough[].report) the session is unchanged and the answer's `cross_report` {report, page, values, point, context, source} is the handoff to open there; needs report.settings cross_report_drillthrough) | "drillthrough_apply" {target, values: [{name, filter}], point?, context?, source?} (in the target report's session: applies a cross_report handoff, filters naming tables or columns the model lacks dropped; its Back answers `cross_back` {report, page}) | "tooltip" {page, visual, point | null, points?, measure?} (the report-page tooltip of the hovered mark, named as its click names it; point null hides it) | "focus" {page, visual | null} (focus mode: the visual shown alone; null leaves it; a page change leaves it too) | "show_table" {page, visual, on?: bool (default true), layout?: under|beside} (Show as a table: the visual in focus with its data as a table under it or beside it; the layout is kept for the next visual; off keeps the focus) | "records" {page, visual, point, points?, measure?, limit?, sort?} (See records of the point under this view's state, as visual.records answers it, in `records`; the state does not change) | "rows" {page, visual, offset?, limit?, search?, after?, bound?} (a window of the visual's rows under this view's state, as visual.rows answers it, in `rows`; the state does not change) | "spotlight" {page, visual | null} (Spotlight: the page's other visuals fade; null ends it; a page change and reset too; a bookmark captures and applies it) | "sort" {page, visual, field | null, direction?: asc|desc, then?: [{field, direction?}]} (the reader's sort, as visual.set_sort takes it, the report unchanged; null goes back to the report's sort; reset drops it; a bookmark carries it as orderBy) | "tree_toggle" {page, visual, id} (a BIcraft Org Chart node's collapse button: the reader's toggled nodes replace the stored tree.toggled in this view; visual.toggle_node saves them) | "gantt_toggle" {page, visual, path: [the category's members, top level first], collapsed: bool} (a Gantt's expand/collapse icon: the category's tasks hidden or shown in this view, over the saved row state) | "scatter_drawing" {page, visual, drawing: "auto"|"points"|"heat"|null} (a scatter chart's points one by one or as a heat map, in this view; null: as the chart is saved; visual.format {drawing} saves it) | "filter" {page?, visual?, field, then in | not_in | op, value | conditions, logic? | relative | top, by, direction: top|bottom (visual only), as visual.filter takes them} (the reader changes a filter card the author did not lock or hide: of the visual with page and visual, of the page with page, of every page with neither; a bound field of a visual counts as a card; changing the card's type needs report.settings allow_change_filter_types; this view only, the report unchanged; reset drops it) | "filter_clear" {page?, visual?, field} (the reader clears that card's condition, the card kept) | "choices" {actions: [{action, …}]} (several slicer and filter actions as one: the view changes once, or not at all when one is refused) | "view_as" {roles: [role names] | null, user?: string} (Modeling › View as: every evaluation applies the roles' row filters, united, through the relationships; USERPRINCIPALNAME() and USERNAME() return `user`; an unknown role is an error; roles null without user stops; cleared by reset) | "reset" {keep_roles?: bool (default false: View as ends too)}
 
-Power BI Desktop's click rules (docs/dev/view-snapshot.md, Interactions); returns {action, changed, state}. The snapshot shows the report under this state; the model, the report and the files are never changed
+Power BI Desktop's click rules (docs/dev/interface.md, Interactions); returns {action, changed, state}. The snapshot shows the report under this state; the model, the report and the files are never changed
 
 ### view.interactions
 
@@ -4351,6 +4431,17 @@ an empty culture; fill it with translation.set
 - `name`
 
 returns {removed, translations_removed, linguistic_metadata_removed}
+
+### culture.rename
+
+**Changes.** Rename a culture, its translations and synonyms kept.
+
+- `name`
+- `new_name: string`: e.g. fr-CA
+
+a culture the model does not have yet. Its Q&A linguistic schema follows (its Language).
+
+Returns {culture, old_name}. One undo step
 
 ## Translations of an object
 
@@ -4557,7 +4648,7 @@ Returns `arranged` [{visual, position, previous}] and overlap `warnings`; `dry_r
 - `height?`: custom
 - `vertical_alignment?: top|middle`
 
-written as the page's objects.background, outspace and displayArea and its width and height; images are checked and stored as for image.add. background_mosaic?: {size?, unit?: percent|points, repeat?: side|bricks|mirror|whole|cover, gap?, turn?, ink?: #RRGGBB (a stencil), opacity?} lays the image given with it over the page and stores that one picture, since a page of Power BI repeats none.
+written as the page's objects.background, outspace and displayArea and its width and height; images are checked and stored as for image.add. background_mosaic?: {size?, unit?: percent|points, repeat?: side|bricks|mirror|whole|cover, gap?, turn?, ink?: #RRGGBB (a stencil), opacity?} lays the image given with it over the page and stores that one picture, since a page of Power BI repeats none. background_motif?: icon|{icon?, size? (28 px), gap? (56), rows?: bricks|straight, turn?, ink?: auto|white|dark|lighter|darker|own, color?, strength? (0-100)} repeats a small icon, or the image given with it in one ink, over the page's colour, in the same way.
 
 Returns {page, width, height, images, changed, warnings}
 
@@ -4596,6 +4687,7 @@ Returns {page, card, changed, changes, format: {pane, available, applied}}
 - `as visual.filter; without a condition`
 - `an empty filter card on the field`: (Desktop's field dropped on the Filters pane); hidden?
 - `locked?`: in view mode; without a condition they set the card's lock and eye
+- `single_select?: bool`: one value at a time
 
 columns only (measures and top N are filtered on a visual, as in Desktop). Replaces the filter on the same field.
 
@@ -4685,21 +4777,24 @@ Returns {visual, paragraphs, values, changed, warnings}
 - `height?`
 - `scaling?: normal|fit|fill`
 
-PNG, JPEG, GIF, WebP or SVG by content, at most 16 MB, decoded before it is stored; it becomes a RegisteredResources item (StaticResources/RegisteredResources/\<name>\<digits>.\<ext>) the image visual names. Default size: the natural size within half the page, centred.
+PNG, JPEG, GIF, WebP, BMP or SVG by content, at most 16 MB, decoded before it is stored; it becomes a RegisteredResources item (StaticResources/RegisteredResources/\<name>\<digits>.\<ext>) the image visual names. Default size: the natural size within half the page, centred.
 
 Returns {page, visual, resource, mime, image_size, position, warnings}
 
 ### image.set
 
-**Changes.** Replace an image visual's picture or change its scaling.
+**Changes.** Replace an image visual's picture or a button's, or change its scaling.
 
 - `page`
 - `visual`
 - `path? | data?`
 - `name?`
 - `scaling?: normal|fit|fill`
+- `part?: fill|icon`
+- `state?: default|hover|press|disabled`
+- `remove?`
 
-a new picture is checked and stored as for image.add; the old one is dropped when nothing else shows it.
+a new picture is checked and stored as for image.add; the old one is dropped when nothing else shows it. `part` is for a button, and needed there: the picture behind its text or its icon, in `state` (default: the default one); `remove` takes it away.
 
 Returns {visual, resource, changed, warnings}
 
@@ -4707,7 +4802,7 @@ Returns {visual, resource, changed, warnings}
 
 ### shape_map.set_map
 
-**Changes.** Add a custom map to a shape map (Format › Map settings › Add a map type).
+**Changes.** Add a custom map to a shape map or a BIcraft Map (Format › Map settings › Add a map type).
 
 - `page`
 - `visual`
@@ -4716,7 +4811,7 @@ Returns {visual, resource, changed, warnings}
 - `name?`: the file name shown
 - `remove?: bool`
 
-the map is checked (at most 16 MB, 10,000 shapes, 2 million points; polygons and multipolygons) and stored as a ShapeMap item of the RegisteredResources package; the visual's `shape` object names it (`map.geoJson`, `datasourceType` file_upload). remove: true drops the custom map. Locations match a shape's id or any of its property values, ignoring case (docs/formats/maps.md).
+the map is checked (at most 16 MB, 10,000 shapes, 2 million points; polygons and multipolygons) and stored as a ShapeMap item of the RegisteredResources package; the visual's `shape` object names it (`map.geoJson`, `datasourceType` file_upload). remove: true drops the custom map. A BIcraft Map keeps the outer outlines among its own settings (`map.outlines`), made lighter until they have at most 60,000 points (`precision_degrees` says how much), and draws them in place of countries and regions. Locations match a shape's id or any of its property values, ignoring case (docs/formats/maps.md).
 
 Returns {visual, resource, shapes, points, keys (the first key of the first 50 shapes), properties: [{name, areas, values, samples}] (what `key` can be), matching: {locations, matched, unmatched, areas, areas_with_data, repeated_keys} (the visual's locations against the areas, 20 names per list; null without a location or data), changed}
 
@@ -4830,6 +4925,22 @@ written as filterConfig.filterSortOrder (Ascending, Descending, Custom) and, in 
 
 Returns {changed, changes, filters: [cards in their new order]}
 
+### filter.move
+
+**Changes.** Move a filter card to another section of the Filters pane: from a visual to its page, to every page, or back.
+
+- `level: visual|page|report`
+- `page?`
+- `visual?`
+- `field`
+- `to_level: visual|page|report`
+- `to_page?`
+- `to_visual?`: page and visual when not given
+
+the card on that field goes with its condition, lock, eye and single selection; an empty card there gives it its place, a filter there refuses it. A measure, an aggregation and a top N stay on a visual. The visual's own card of a field it shows stays, empty.
+
+Returns {changed, field, from, to}, each with {changes, filters: [cards]}. One undo step
+
 ## Slicers
 
 ### slicer.sync_list
@@ -4895,10 +5006,11 @@ Returns {bookmark, changed, page}
 - `display?`
 - `current_page?`
 - `visuals?: [names]|null`
+- `own_page_only?: bool`
 - `group?: group name or null`: out of its group
 - `index?: 0-based position`
 
-the document's display name and options, and the bookmark's place in bookmarks.json.
+the document's display name and options, and the bookmark's place in bookmarks.json. `own_page_only` takes out of it the state of the other pages, which applying it then leaves alone (BIcraft once saved every page in a bookmark).
 
 Returns {bookmark, changed}
 
@@ -5048,6 +5160,18 @@ null removes a property or a whole class
 
 checked against the visual catalog when it knows the type and against the report theme schema
 
+### theme.from_visual
+
+**Changes.** Make a visual's formatting the theme's for every visual of its type.
+
+- `page`
+- `visual`
+- `force?: bool`
+
+the formatting the visual sets for itself (not its title's text, its data colours by value, its axes' ends, its units) goes to the theme's visualStyles of its type, so the visuals of that type that set nothing else follow; the visual keeps its own. Creates the custom theme when missing.
+
+Returns {visual_type, set: [{object, property, state}], left_out: [{object, property, state, why}] (a measure's or a rule's value, a picture), changed, warnings}. One undo step
+
 ### theme.customize
 
 **Changes.** Customize the current theme: its name, colors, text classes and visual styles in one step.
@@ -5191,7 +5315,7 @@ Returns {table, column, statistics (the figures' names, in order), query}; nothi
 
 - `requests?: bool`: default false: each event's detail gives its totals and the five slowest storage requests; true: every request
 
-returns {recording, elapsed_ms, events: [{seq, at_ms, page, visual, visual_type, cause: "refresh"|"view"|"window" (`visual.rows`' whole result), evaluation_ms, render_ms|null, total_ms, status, reason?, rows, query|null, query_notes, detail? (as dax.evaluate {detail: true}, requests_omitted)}], dropped, clock: "monotonic", measured_by: "BIcraft"}. Times are BIcraft's own (its evaluator, its renderer), in milliseconds from a monotonic clock
+returns {recording, elapsed_ms, events: [{seq, at_ms, page, visual, visual_type, cause: "refresh"|"view"|"highlight" (the part a selection highlights, beside the whole)|"window" (`visual.rows`' whole result), evaluation_ms, render_ms|null, total_ms, status, reason?, rows, query|null, query_notes, detail? (as dax.evaluate {detail: true}, requests_omitted)}], dropped, clock: "monotonic", measured_by: "BIcraft"}. Times are BIcraft's own (its evaluator, its renderer), in milliseconds from a monotonic clock
 
 ### perf.start
 
@@ -5208,6 +5332,17 @@ while recording, every visual the viewer computes for the page it shows (not ans
 - `requests?: bool`: as perf.results
 
 needs a recording (perf.start); the visuals are evaluated under the viewer's slicer selections and cross-filters, decoded columns staying cached; returns {page, visuals: [events as perf.results lists them]}
+
+### perf.measures
+
+**Changes.** Time the measures: each measure evaluated alone, the slowest first, with why it is slow and what to write instead.
+
+- `table?: string`: only its measures
+- `measure?: string`: only this one
+- `top?: integer`: measures listed, default 20
+- `timeout_ms?: integer`: for each, default 2000
+
+no recording needed; each measure is evaluated at its grand total, those no visual shows too, for 30 s in all at most; returns {measures: [{table, measure, evaluation_ms, visuals (how many show it), status, reason?, advice?: [{measure (whose formula holds it), kind, found, instead?, message}]}], evaluated, not_evaluated}; store what `instead` says with model.replace_dax {find, replace}
 
 ### perf.stop
 
@@ -5345,6 +5480,7 @@ Returns what macro.get returns, and `file`
 
 - `name: string | macro: object`: changed and returned, not kept
 - `step?: integer`: (from 1) with target?: object|null (one of its `targets`, a table's or a column's `name` may be a pattern with \* and ?; null: what was recorded)
+- `set?: {parameter: value | null}`: other values for its parameters, as `values` lists them; null leaves one out
 - `move_to?: integer or remove?: bool; question?: string`: (its id) with label?
 - `default? or fixed?: bool`: (ask it no more: what was recorded); new_name?
 - `description?`
@@ -5383,17 +5519,18 @@ returns {product, version, build: debug|release, os, arch, family, session: {kin
 
 - `all?: bool`
 
-returns {enabled, journaled, edits, copy, error, offers: [{id, path, label, edits, copy, at_ms, created_ms, base: "same"|"changed"|"missing"|"untitled", recoverable, why, data_root, cache_abf, data_missing, instance: {pid, started_ms, alive: false} | null}], held: [{id, path, label, base, held: {pid, started_ms, alive: true, this_instance}, recoverable: false, why}]}: the journals of the open file left by a crash, a closed view or a file opened over unsaved edits (with `all`, every file's, of the same user). `base` compares the file with what it was when the edits started; a changed file is recoverable only from a recovery copy. `data_root` and `cache_abf` are where the edits read their tables' data from; `data_missing` names those gone (a recovered session cannot get them back). `held` lists the journals a running session holds, with that instance (process id and start time). `enabled` is false when the host keeps no journal (docs/recovery.md)
+returns {enabled, journaled, edits, copy, error, offers: [{id, path, label, edits, copy, at_ms, created_ms, base: "same"|"changed"|"missing"|"untitled", recoverable, why, data_root, cache_abf, data_missing, stopped: {command, error} | null, instance: {pid, started_ms, alive: false} | null}], held: [{id, path, label, base, held: {pid, started_ms, alive: true, this_instance}, recoverable: false, why}]}: the journals of the open file left by a crash, a closed view or a file opened over unsaved edits (with `all`, every file's, of the same user). `base` compares the file with what it was when the edits started; a changed file is recoverable only from a recovery copy. `data_root` and `cache_abf` are where the edits read their tables' data from; `data_missing` names those gone (a recovered session cannot get them back). `held` lists the journals a running session holds, with that instance (process id and start time). `stopped` is the edit a recovery was refused: `edits` counts that one and those after it. `enabled` is false when the host keeps no journal (docs/recovery.md)
 
 ### recovery.apply
 
 **Changes.** Recover unsaved edits: replay a journal of the open file through the normal commands.
 
 - `id?: string`: from recovery.list; default: the newest recoverable one
+- `skip?: bool`
 
 the open file must have no unsaved edits. A recovery copy, when the journal has one, replaces the model and report first; then each journaled command runs again (each its own undo step), stopping at the first failure.
 
-Returns {id, applied, total, complete, failed: {index, command, error} | null, copy, base, view: {applied, errors}, data: {restored, kept, errors}}; the journal's view settings (visual text language, captions' culture, as-of date, page) are put back after the edits, and its data sources (data_root, cache_abf) where the session has none of its own (`kept`: the session's stay; a folder or file gone is an error). A model never saved (`base: "untitled"` in recovery.list {all}) is recovered by `id` in any session without unsaved edits: a new model, its recovery copy, then its lines. The journal is removed: the recovered edits are journaled again in this session's own
+Returns {id, applied, total, complete, failed: {index, command, error} | null, copy, base, view: {applied, errors}, data: {restored, kept, errors}}; the journal's view settings (visual text language, captions' culture, as-of date, page) are put back after the edits, and its data sources (data_root, cache_abf) where the session has none of its own (`kept`: the session's stay; a folder or file gone is an error). A model never saved (`base: "untitled"` in recovery.list {all}) is recovered by `id` in any session without unsaved edits: a new model, its recovery copy, then its lines. The journal is removed once all of it applied: the recovered edits are journaled again in this session's own. After a failure it is `kept`, and goes on from the edit refused, in the same session or once the file is saved; `skip` leaves that edit out
 
 ### recovery.discard
 

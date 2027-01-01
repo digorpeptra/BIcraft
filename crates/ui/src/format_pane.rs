@@ -663,7 +663,7 @@ const DATA_FORMAT: Card = Card {
 // The cards below are built from `bicraft_visuals`: an object and each of its rows are offered
 // only when the catalog gives that object and property to the type, so the presence of a card
 // follows the type exactly. A card's title is the catalog's own object name, normalised and then
-// translated from its meaning (docs/dev/design.md §5).
+// translated from its meaning (docs/dev/interface.md, "The look").
 
 /// One row of a generated Visual card: one property of its object, in Desktop's order.
 struct Row {
@@ -3070,6 +3070,54 @@ const CELL_ELEMENTS: Card = Card {
     }]),
 };
 
+/// How the points of a scatter chart are drawn (G1403): (value, EN, FR).
+const DRAWINGS: &[(&str, &str, &str)] = &[
+    ("auto", "Automatic", "Automatique"),
+    ("points", "Points", "Points"),
+    ("heat", "Heat map", "Carte thermique"),
+];
+
+/// A scatter chart's points: BIcraft's own way of drawing many of them, and how many Power BI shows.
+const POINTS: Card = Card {
+    key: "scatterPoints",
+    en: "Points",
+    fr: "Points",
+    group: Group::Visual,
+    switch: None,
+    sections: Cow::Borrowed(&[Section {
+        title: None,
+        switch: None,
+        props: Cow::Borrowed(&[
+            p(
+                "drawing",
+                "Drawing",
+                "Dessin",
+                Ctl::Choice(DRAWINGS),
+                To::Whole("drawing"),
+                Def::Str("auto"),
+            ),
+            p(
+                "dataVolume",
+                "Points shown",
+                "Points affichés",
+                Ctl::Number(1.0, bicraft_render::crowd::MANY as f64),
+                To::Object("general", "dataVolume"),
+                Def::Num(bicraft_render::crowd::USUAL as f64),
+            ),
+        ]),
+    }]),
+};
+
+/// How many points scatter chart `v` (its snapshot entry) has, when it is asked for more of them one by one than
+/// can be read.
+fn too_many_points(v: &Value) -> Option<u64> {
+    let many = v
+        .pointer("/data/scatter")
+        .filter(|s| s.get("mode").and_then(Value::as_str) != Some("heat"))?;
+    let n = many.get("points")?.as_u64()?;
+    (n > bicraft_render::crowd::MANY as u64).then_some(n)
+}
+
 /// A matrix's Column subtotals and Row subtotals cards (Microsoft Learn, "Create a matrix visual
 /// in Power BI": the Format pane's Row subtotals and Column subtotals, each with "Per row level" /
 /// "Per column level"): the `subTotals` switch, the per-level switch, the row subtotals'
@@ -3503,11 +3551,21 @@ pub fn visual_cards(vtype: &str) -> Vec<Card> {
     // gives them to the type (Grid layout, Pages, Bookmarks, then Style's Text, Icon, Fill,
     // Border, Accent bar; then the buttons' Shape, Glow and Shadow, G55)
     if matches!(vtype, "actionButton" | "pageNavigator" | "bookmarkNavigator") {
-        return NAV_OBJECTS
+        let mut out: Vec<Card> = NAV_OBJECTS
             .iter()
             .chain(NAV_SHAPE.iter())
             .filter_map(|spec| card_for(vtype, spec))
             .collect();
+        // a button's picture, behind its text or as its icon, in the state the pane edits
+        for (key, prop) in [("fill", BUTTON_IMAGE), ("icon", BUTTON_ICON)] {
+            if vtype == "actionButton"
+                && let Some(card) = out.iter_mut().find(|c| c.key == key)
+                && let Some(sec) = card.sections.to_mut().first_mut()
+            {
+                sec.props.to_mut().push(prop);
+            }
+        }
+        return out;
     }
     let mut out: Vec<Card> = VISUAL_OBJECTS
         .iter()
@@ -3522,6 +3580,9 @@ pub fn visual_cards(vtype: &str) -> Vec<Card> {
     }
     if matches!(vtype, "tableEx" | "pivotTable") {
         out.push(CELL_ELEMENTS.clone());
+    }
+    if vtype == "scatterChart" {
+        out.insert(0, POINTS.clone());
     }
     // a shape map's Map settings: Add a map type (a custom TopoJSON or GeoJSON map), first
     if vtype == "shapeMap"
@@ -3549,6 +3610,24 @@ const WORLD_MAP: Prop = p(
         "Pays du monde (Natural Earth)",
     ),
     To::Object("shape", "map"),
+    Def::None,
+);
+
+/// Format › Fill › Image, and Icon › Image, of a button (`image.set {part, state}`).
+const BUTTON_IMAGE: Prop = p(
+    "image",
+    "Image",
+    "Image",
+    Ctl::RunWith("image.set", "part", "fill", "Image…", "Image…"),
+    To::Object("fill", "image"),
+    Def::None,
+);
+const BUTTON_ICON: Prop = p(
+    "image",
+    "Image",
+    "Image",
+    Ctl::RunWith("image.set", "part", "icon", "Image…", "Image…"),
+    To::Object("icon", "image"),
     Def::None,
 );
 
@@ -3770,6 +3849,7 @@ pub fn current(own: Option<&Value>, snap: &Value, to: To) -> Option<Value> {
                 ("padding", Some(Value::Object(m))) => m.get("top").cloned(),
                 (_, Some(v)) if !v.is_null() => Some(v),
                 ("padding", _) => fmt.pointer("/padding/top").cloned(),
+                ("drawing", _) => fmt.pointer("/scatter/drawing").cloned(),
                 _ => None,
             }
         }
@@ -4457,7 +4537,7 @@ fn icon_tab(ui: &mut Ui, icon: Icon, label: &str, on: bool) -> egui::Response {
             t.accent,
         );
     }
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, label));
+    widgets::is_tab(&resp, on, label);
     resp.on_hover_text(label)
 }
 
@@ -4484,7 +4564,7 @@ fn group_tab(ui: &mut Ui, label: &str, a11y: &str, on: bool) -> egui::Response {
             t.accent,
         );
     }
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, a11y));
+    widgets::is_tab(&resp, on, a11y);
     resp
 }
 
@@ -4748,6 +4828,7 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value, more: &[(Str
     if group == Group::Visual && query.is_empty() && !multi && crate::pack_cards::cards_of(v).is_some() {
         crate::zones_ui::switch(app, ui, false);
         crate::zones_ui::pane_note(app, ui, sel, v);
+        crate::earlier_visual::note(app, ui, v);
         ui.add_space(4.0);
     }
     let pending = std::mem::take(&mut app.panes.format.pending);
@@ -4846,6 +4927,7 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value, more: &[(Str
                     .map(|why| crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why))
                     .unwrap_or_default();
                 let rules = crate::pack_cards::rules_of(v);
+                let values = crate::value_icons_ui::values_of(v);
                 let mut pcx = crate::pack_cards::Ctx {
                     l,
                     own: cx.own,
@@ -4859,6 +4941,7 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value, more: &[(Str
                     rules,
                     drawing: v.get("identity"),
                     images: &images,
+                    values: &values,
                 };
                 for e in crate::pack_cards::ui(ui, &mut pcx, &cards, &mut open, &query) {
                     if let Some((object, prop)) = e.file {
@@ -4884,6 +4967,17 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value, more: &[(Str
                     );
                     if crate::panes::reason(r, l, &st).clicked() {
                         cx.acts.push(Act::Invoke("visual.icons"));
+                    }
+                }
+                // the areas of a file of one's own, in the place of countries and regions
+                let outlines = l.t("Outlines of your own…", "Contours à vous…");
+                if v.pointer("/chart_pack/kind").and_then(Value::as_str) == Some("map")
+                    && (query.is_empty() || crate::palette::fold(outlines).contains(&query))
+                {
+                    let st = cx.state("shape_map.set_map");
+                    let r = ui.add_enabled(st.is_ok(), egui::Button::new(outlines));
+                    if crate::panes::reason(r, l, &st).clicked() {
+                        cx.acts.push(Act::Invoke("shape_map.set_map"));
                     }
                 }
                 // a ranking with nothing to compare its places with
@@ -5006,6 +5100,14 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value, more: &[(Str
     }
     for a in acts {
         match a {
+            Act::Edit {
+                id: "image.set",
+                ref params,
+                ..
+            } if params.get("part").is_some() => {
+                let part = params.get("part").and_then(Value::as_str).unwrap_or("fill");
+                crate::rich::open_button_image(app, sel, part, &state);
+            }
             Act::Edit {
                 key,
                 shown,
@@ -5200,6 +5302,18 @@ fn card_ui(ui: &mut Ui, cx: &mut Cx<'_>, card: &Card, open: bool) -> bool {
             if open {
                 for s in card.sections.iter() {
                     section_ui(ui, cx, card, s);
+                }
+                if card.key == POINTS.key
+                    && let Some(n) = too_many_points(cx.snap)
+                {
+                    let n = crate::i18n::grouped(n, l);
+                    let said = crate::tr!(
+                        l,
+                        "{n} points: slow to draw and hard to read",
+                        "{n} points : lents à dessiner et difficiles à lire",
+                        n
+                    );
+                    ui.label(egui::RichText::new(format!("⚠ {said}")).small().color(t.text_dim));
                 }
                 if card.key == "dataPoint" {
                     series_ui(ui, cx, card);

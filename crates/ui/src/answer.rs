@@ -1,4 +1,5 @@
-//! A command's answer drawn for reading (docs/dev/webui.md, "Command answers"): lists of records as
+//! A command's answer drawn for reading (docs/dev/interface.md, "Command palette, forms and answers"): lists of
+//! records as
 //! a grid (sortable columns, copy as TSV, only the visible rows drawn, so 100 000 rows scroll as
 //! fast as 100), objects as a key/value tree, and a JSON toggle that shows the raw answer. The
 //! parameters form's inline answer and the ribbon's answer window both use it, in both shells.

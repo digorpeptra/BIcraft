@@ -331,6 +331,8 @@ pub struct Replacement {
     file: Option<File>,
     /// Keeps the temporary file marked until it has its place ([`mark`]).
     marked: Option<File>,
+    /// The new content has its place: a file at `tmp` is another writer's by now.
+    placed: bool,
     _lock: Lock,
 }
 
@@ -353,6 +355,7 @@ impl Replacement {
             tmp,
             file: Some(file),
             marked,
+            placed: false,
             _lock: lock,
         };
         // the owner's access to the file stays what it was
@@ -464,15 +467,18 @@ impl Ready {
         self.file.temp_path()
     }
 
-    pub fn put(self) -> io::Result<()> {
+    pub fn put(mut self) -> io::Result<()> {
         // (the caller may have looked for a while)
         crate::deadline::check()?;
         crate::pause::here("a step of a save");
-        let r = &self.file;
-        if let Some(backup) = &self.backup {
+        if let Some(backup) = self.backup.take() {
+            // (dropped here, while the temporary file still keeps away the writers who share no lock)
             rename(&backup.tmp, &backup.bak)?;
         }
-        rename(&r.tmp, &r.target)?;
+        rename(&self.file.tmp, &self.file.target)?;
+        self.file.placed = true;
+        crate::pause::here("a written file has its place");
+        let r = &self.file;
         placed::note(self.stamp.map(|now| Placed {
             path: r.asked.clone(),
             now: Some(now),
@@ -488,8 +494,9 @@ impl Drop for Replacement {
     fn drop(&mut self) {
         // closed first: Windows does not remove an open file
         self.file = None;
-        // gone already after a commit
-        let _ = std::fs::remove_file(&self.tmp);
+        if !self.placed {
+            let _ = std::fs::remove_file(&self.tmp);
+        }
         self.marked = None;
     }
 }
@@ -939,6 +946,32 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// Once a file has its place, one of its temporary name is that of the next writer, who shares no lock: it was
+    /// taken away, and that writer's save refused.
+    #[cfg(all(unix, feature = "test-pauses"))]
+    #[test]
+    fn what_the_next_writer_began_is_not_taken_away() {
+        let dir = TempDir::new("env-next");
+        let path = dir.join("a.txt");
+        std::fs::write(&path, b"old").unwrap();
+        let bak = dir.join("a.bak");
+        let r = Replacement::begin(&path).unwrap();
+        write_whole(r.file().unwrap(), b"new").unwrap();
+        let begun = [r.temp_path().to_path_buf(), sibling(&bak, TMP_SUFFIX).unwrap()];
+        let next = begun.clone();
+        crate::pause::then("a written file has its place", move || {
+            for tmp in next {
+                std::fs::write(tmp, b"next").unwrap();
+            }
+        });
+        r.commit(Some(&bak)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::read(&bak).unwrap(), b"old");
+        for tmp in begun {
+            assert_eq!(std::fs::read(tmp).unwrap(), b"next");
+        }
     }
 
     #[cfg(windows)]

@@ -14,7 +14,7 @@ is in [the log](../history/benchmarks-log.md).
 | `cargo xtask csv-bench` | a CSV file into columns |
 | `cargo xtask small-machine` | commands on large files with little memory and few cores |
 | `cargo xtask concurrency-bench`, `load`, `readers` | a server under several readers ([web-deployment.md](web-deployment.md)) |
-| `cargo xtask ui-speed`, `visuals-speed` | the window ([ui-perf.md](ui-perf.md)), the drawing of each visual ([visuals-speed.md](visuals-speed.md)) |
+| `cargo xtask ui-speed`, `visuals-speed` | the window ([ui-perf.md](../history/ui-perf.md)), the drawing of each visual ([visuals-speed.md](visuals-speed.md)) |
 
 All of them make their own data. Each command without a step, or with a wrong one, prints its options.
 
@@ -64,7 +64,7 @@ cargo xtask bench [--quick] [--real] [--real-file PATH] [--filter TEXT] [--json 
 The harness is `xtask/src/bench.rs`, the cases `xtask/src/bench/inproc.rs`, the generators `bench/synth.rs` and
 `bench/vertipaq.rs`. The cases that call the crates need the `bench` feature, which `cargo xtask bench` turns on by
 starting itself again, so that the other `xtask` commands do not build the whole workspace. On Linux they run with the
-allocator of the released programs since 2026-12-31: figures taken before do not compare with those after. A case runs once untimed,
+allocator of the released programs: figures taken before 2026-12-31, with the system's, do not compare with later ones. A case runs once untimed,
 then up to its number of runs within 20 seconds (4 with `--quick`); what it changes is made anew outside the timed part.
 
 ## Recent features

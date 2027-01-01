@@ -43,6 +43,19 @@ fn cells(i: i64, version: i64) -> Vec<Option<String>> {
     ]
 }
 
+/// The columns and rows of `public.wide`, whose numbers are all different: over 1 MiB a column, the least a refresh sets aside.
+const WIDE: i64 = 24;
+const WIDE_ROWS: i64 = 160_000;
+
+/// The number in row `i` of column `c` of `public.wide`: seven bytes that no compressor makes shorter.
+fn number(i: i64, c: i64) -> i64 {
+    // (the steps of splitmix64)
+    let mut z = ((i * WIDE + c + 1) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((z ^ (z >> 31)) >> 8) as i64
+}
+
 const COLUMNS: [(&str, u32); 7] = [
     ("id", oid::INT8),
     ("name", oid::TEXT),
@@ -69,7 +82,17 @@ impl Database {
             if q == sql::OBJECTS {
                 let columns = ["nspname", "relname", "relkind"].map(|n| (n, oid::TEXT));
                 let of = |t| [Some("public"), Some(t), Some("r")];
-                return Reply::rows(&columns, &[&of("old"), &of("sales")]);
+                return Reply::rows(&columns, &[&of("old"), &of("sales"), &of("wide")]);
+            }
+            if q.contains("\"wide\"") {
+                let rows = if q.ends_with("LIMIT 0") { 0 } else { WIDE_ROWS };
+                let cell = |i: i64, c: i64| Some(number(i, c).to_string());
+                return Reply::Rows {
+                    columns: (0..WIDE).map(|c| (format!("c{c}"), oid::INT8)).collect(),
+                    rows: (0..rows)
+                        .map(|i| (0..WIDE).map(|c| cell(i, c)).collect())
+                        .collect(),
+                };
             }
             let rows = if q.ends_with("LIMIT 0") { 0 } else { ROWS };
             if rows > 0 && failing.load(Ordering::SeqCst) {
@@ -494,4 +517,87 @@ fn the_rows_held_stay_when_their_writing_is_cancelled() {
     let mut other = Session::new();
     run(&mut other, "file.open", json!({"path": path}));
     assert_eq!(total(&mut other), first);
+}
+
+/// G854: a save of the rows held makes its own of some columns at a time: it takes less beside them than they do. One column
+/// sorted by another is written with it.
+#[test]
+fn a_save_of_the_rows_held_does_not_hold_them_twice() {
+    let db = Database::start();
+    let dir = TempDir::new("fetched-turns");
+    let pool: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
+    pool.set_limit(Some(1 << 30));
+    let mut s = db.session();
+    s.preview.set_memory_pool(pool);
+    let path = dir.path().join("wide.pbix");
+    // (into a file that is there: what is saved is then counted in the session's pool)
+    run(
+        &mut s,
+        "file.save_as",
+        json!({"path": path, "empty_tables": true}),
+    );
+    let wide = json!({"name": "Wide", "m": db.query("wide"), "allow_connectors": ["postgresql"]});
+    run(&mut s, "table.import", wide);
+    let sorted = json!({"table": "Wide", "name": "c1", "sort_by_column": "c20"});
+    run(&mut s, "column.set", sorted);
+    let hold = json!({"allow_connectors": ["postgresql"], "tables": ["Wide"], "hold": true});
+    run(&mut s, "model.refresh", hold);
+    let held = pool.stats().used;
+    // (no room for all of them a second time, eight bytes a number)
+    let again = usize::try_from(WIDE * WIDE_ROWS * 8).unwrap();
+    pool.set_limit(Some(held + again / 4 * 3));
+    run(&mut s, "file.save", json!({}));
+    let mut back = Session::new();
+    run(&mut back, "file.open", json!({"path": path}));
+    let there = |c: i64| format!("COUNTROWS(FILTER(Wide, Wide[c{c}] = {}))", number(c * 1_000, c));
+    let q = format!(
+        "EVALUATE ROW(\"n\", COUNTROWS(Wide), \"c1\", {}, \"c23\", {})",
+        there(1),
+        there(23)
+    );
+    let got = run(&mut back, "dax.evaluate", json!({"query": q}))["results"][0]["rows"][0].clone();
+    assert_eq!(got, json!({"[n]": WIDE_ROWS, "[c1]": 1, "[c23]": 1}));
+}
+
+/// G438: a temporary folder that is in memory frees none, and the save and the refresh that put rows there say so.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_temporary_folder_in_memory_is_told() {
+    let shared = Path::new("/dev/shm");
+    if !bicraft_env::aside::is_in_memory(shared) {
+        eprintln!("not run: no folder in memory here");
+        return;
+    }
+    let db = Database::start();
+    let dir = TempDir::new("fetched-told");
+    for (format, folder) in [
+        ("pbix", shared),
+        ("pbix", dir.path()),
+        ("pbip", shared),
+        ("pbip", dir.path()),
+    ] {
+        crate::preview::memory::TEST_SPILL_DIR.with(|d| *d.borrow_mut() = Some(folder.to_path_buf()));
+        let mut s = db.session();
+        run(&mut s, "table.remove", json!({"name": "Sales"}));
+        let path = dir.path().join(format!("{}.{format}", folder == shared));
+        run(&mut s, "file.save_as", json!({"path": path}));
+        let wide = json!({"name": "Wide", "m": db.query("wide"), "allow_connectors": ["postgresql"]});
+        run(&mut s, "table.import", wide);
+        let refresh =
+            |hold: bool| json!({"allow_connectors": ["postgresql"], "tables": ["Wide"], "hold": hold});
+        run(&mut s, "model.refresh", refresh(true));
+        let saved = run(&mut s, "file.save", json!({}));
+        let refreshed = run(&mut s, "model.refresh", refresh(false));
+        for (what, out) in [("refresh", refreshed), ("save", saved)] {
+            let told = out["warnings"].to_string().contains("BICRAFT_SPILL_DIR");
+            // (a folder of temporary files may itself be in memory where the tests run)
+            assert_eq!(
+                told,
+                bicraft_env::aside::is_in_memory(folder),
+                "{format}, {what}, {}: {out}",
+                folder.display()
+            );
+        }
+    }
+    crate::preview::memory::TEST_SPILL_DIR.with(|d| *d.borrow_mut() = None);
 }

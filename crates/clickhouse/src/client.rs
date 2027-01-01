@@ -3,7 +3,8 @@
 //! (`default_format=JSONCompactEachRowWithNamesAndTypes`) and the settings of [`sql::SETTINGS`]
 //! as URL parameters, signed in with the `X-ClickHouse-User` and `X-ClickHouse-Key` headers.
 //! The answer is read line by line as it arrives ([`reply`]), so a large one is never held
-//! whole.
+//! whole. Each statement has a `query_id`: one nobody waits for any more is stopped by `KILL QUERY` (ClickHouse
+//! documentation, *KILL Statements*: a user may stop their own), since the server goes on when its client hangs up.
 //!
 //! Every exchange is bounded: one deadline from the connection to the last byte of the body
 //! (the command timeout), the body's bytes, each line's bytes and the rows. No proxy, no
@@ -13,14 +14,19 @@
 //! Role: connect connector
 
 use std::io::BufReader;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bicraft_data::connect::{ConnectError, ConnectErrorKind, RemoteColumn};
+use bicraft_env::deadline;
 
 use crate::{Credential, Settings, reply, sql};
 
 /// The format every statement answers in.
 pub const FORMAT: &str = "JSONCompactEachRowWithNamesAndTypes";
+
+/// How often a server is asked to stop a statement it does not know yet, and the time in between.
+const KILLS: usize = 4;
+const BETWEEN_KILLS: Duration = Duration::from_millis(100);
 
 /// A server's address and how it is reached.
 #[derive(Debug, Clone)]
@@ -96,9 +102,9 @@ impl Client {
         })
     }
 
-    /// The URL of a statement: the format, the database and the settings.
-    fn url(&self) -> String {
-        let mut url = format!("{}?default_format={FORMAT}", self.base);
+    /// The URL of the statement `id`: the format, the database and the settings.
+    fn url(&self, id: &str) -> String {
+        let mut url = format!("{}?default_format={FORMAT}&query_id={id}", self.base);
         if let Some(db) = self.database.as_deref() {
             url.push_str("&database=");
             url.push_str(&encode(db));
@@ -118,10 +124,47 @@ impl Client {
         max_rows: usize,
         row: &mut reply::RowSink<'_>,
     ) -> Result<Vec<RemoteColumn>, ConnectError> {
-        let url = self.url();
+        let id = bicraft_data::wire::statement_id();
+        let begun = Instant::now();
+        let read = self.answer(credential, (&id, statement), max_rows, row);
+        if read.is_err() && (deadline::passed() || begun.elapsed() >= self.timeout) {
+            deadline::tell(|| self.stop(credential, &id));
+        }
+        read
+    }
+
+    /// Asks the server to stop the statement `id`, again while it does not know it: it may not have begun it.
+    fn stop(&self, credential: &Credential, id: &str) {
+        let kill = format!("KILL QUERY WHERE query_id = '{id}' ASYNC");
+        for _ in 0..KILLS {
+            let mut stopped = false;
+            let _ = self.answer(
+                credential,
+                (&bicraft_data::wire::statement_id(), &kill),
+                1,
+                &mut |_, _| {
+                    stopped = true;
+                    Ok(())
+                },
+            );
+            if stopped || deadline::passed() {
+                return;
+            }
+            deadline::sleep(BETWEEN_KILLS);
+        }
+    }
+
+    /// The answer to the statement `id`, as [`Client::run`] hands it over.
+    fn answer(
+        &self,
+        credential: &Credential,
+        (id, statement): (&str, &str),
+        max_rows: usize,
+        row: &mut reply::RowSink<'_>,
+    ) -> Result<Vec<RemoteColumn>, ConnectError> {
         let sent = self
             .agent
-            .post(&url)
+            .post(&self.url(id))
             .header("X-ClickHouse-User", &credential.user)
             .header("X-ClickHouse-Key", credential.password.text())
             .header("Content-Type", "text/plain; charset=utf-8")

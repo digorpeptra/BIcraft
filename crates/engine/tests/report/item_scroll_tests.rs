@@ -1,5 +1,5 @@
 //! The scroll of the items without room in the bullet, the dumbbell, the box plot and the gauge's
-//! small multiples (docs/formats/bicraft-visuals.md "Scroll"), as Power BI runs them: packaged, run
+//! small multiples (docs/formats/bicraft-visuals.md "The visuals"), as Power BI runs them: packaged, run
 //! under Node with a stand-in host and document, scrolled by the wheel, a finger, the bar and the
 //! keys of the bar and of the points. And what a picture drawn once shows of them. Prints a note and
 //! passes when Node is not on the PATH.
@@ -90,6 +90,13 @@ Object.keys(CASES).forEach(function (name) {
     key(bar(), "Home");
     r.finger_past = finger(points()[0], -fwd[0], -fwd[1]);
     r.finger_aside = finger(points()[0], fwd[1], fwd[0]);
+    // a click gives the keys to the point, whichever of its marks is under it, and beside the points to the bar
+    key(bar(), "Home"); host.sel = [];
+    var other = svg().querySelectorAll("[data-row]").filter(function (e) { return e.attrs.tabindex === undefined; })[0];
+    document.activeElement = null;
+    if (other) { fire(other, "click"); r.click_row = document.activeElement ? document.activeElement.attrs["data-row"] === other.attrs["data-row"] : false; key(document.activeElement || other, "End"); r.click_mark = now(); }
+    key(bar(), "Home"); document.activeElement = null;
+    fire(svg(), "click"); r.click_bar = document.activeElement === bar(); key(document.activeElement || svg(), "End"); r.click_beside = now();
     size(6000, 5000); r.wide = bar() ? 1 : 0;
     out[name + "_" + direction] = r;
   });
@@ -105,6 +112,8 @@ fn items_scroll_by_wheel_finger_bar_and_keys_in_the_packaged_visuals() {
     }
     let out = node("item-scroll", &format!("{DOM}{}{CASES}", plugins()), None);
     let mut errors = Vec::new();
+    // the visuals whose points have several marks
+    let mut others = 0;
     for (name, r) in out.as_object().unwrap() {
         let mut check = |what: &str, ok: bool| {
             if !ok {
@@ -150,6 +159,13 @@ fn items_scroll_by_wheel_finger_bar_and_keys_in_the_packaged_visuals() {
             n(&r["next"][1]) == n(&r["next"][0]) + 1 && n(&r["next"][2]) > 0
         });
         check("End on a point", r["point_end"] == json!([39, max]));
+        check("End after a click on another of a point's marks", {
+            r["click_mark"].is_null() || (n(&r["click_mark"]) == max && r["click_row"] == true)
+        });
+        check("End after a click beside the points", {
+            n(&r["click_beside"]) == max && r["click_bar"] == true
+        });
+        others += usize::from(!r["click_mark"].is_null());
         check("Page Up on a point", n(&r["point_page"]) < max);
         check("Home on a point", r["point_home"] == json!([0, 0]));
         check("the wheel keeps the focus's item", r["focus"][0] == r["focus"][1]);
@@ -173,6 +189,7 @@ fn items_scroll_by_wheel_finger_bar_and_keys_in_the_packaged_visuals() {
         // (36 gauges are in view at most)
         check("no bar when all fit", r["wide"] == i64::from(gauge));
     }
+    assert!(others > 0, "no point has two marks");
     assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
 

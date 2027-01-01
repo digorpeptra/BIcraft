@@ -55,14 +55,14 @@ golden case moved).
 | Visual | Object | Properties |
 |---|---|---|
 | all | `heading`, and each text's own (`cardTitle`, `categoryLabels`, `items`, `columnHeaders`, `rowHeaders`) | `bold`, `italic`, `underline` |
-| Card | `cards` | `background`; `accentShow`, `accentColor`: a 4 px bar at the start side of each card; `spacing` between cards (0 to 40 px, default 8); `padding` inside them (0 to 60 px, default 8) |
+| Card | `cards` | `background`; `valueColor`: the colour of the value, or a measure's, card by card with a category, once without; `accentShow`, `accentColor`: a 4 px bar at the start side of each card; `spacing` between cards (0 to 40 px, default 8); `padding` inside them (0 to 60 px, default 8) |
 | Card | `ranking` | `show`, `first` (`highest`, `lowest`), `wonColor`, `lostColor`: [Ranking](#ranking) |
 | Card | `outline` | `show`, `color`, `width` (0.5 to 10 px): each card's border |
 | List slicer | `items` | `chosenText`; `background`, `borderColor` (the buttons' when not chosen); `spacing` (default 6 between buttons, 0 in a list); `rowPadding` (default 16 for buttons, 14 in a list) |
-| Matrix | `labels` | `background` of the values; `align`: `auto` (at the end), `start`, `center`, `end` |
+| Matrix | `labels` | `background` of the values; `onRows`: [values on rows](#matrix); `align`: `auto` (at the end), `start`, `center`, `end` |
 | Matrix | `columnHeaders` | `align`: `auto` (a member over several columns in their middle, the others at the end), `start`, `center`, `end` |
 | Matrix | `rowHeaders` | `background`; `indent` of each level (0 to 60 px, default 14) |
-| Matrix | `widths` | `fill` (since G1214) |
+| Matrix | `widths` | `fill` (since G1214); `byValue`: a width for the columns of each value, `Sales = 120; Margin = 80` |
 | Matrix | `bars` | `show`, `value`, `color`, `negative` (since G1214) |
 | Matrix | `rowLine` | `show`, `color` (since G1214) |
 | Matrix | `subTotals` | `color`: the text of the grand total and of the totals' columns |
@@ -70,7 +70,7 @@ golden case moved).
 
 A shaded row is one from edge to edge, unless the row headers have a background of their own. Left: colours
 from a measure on a value of the three (Microsoft Learn's conditional formatting page says table and matrix
-visuals do not support it; the card's could), values as rows, a total's own font.
+visuals do not support it), a total's own font.
 
 Bold, since 2.0.0.0 (each only where its own option is unset): the card's name on a band of the palette's first
 colour, or without a name an accent bar beside it, figures up to 44 px (84 alone); the matrix's
@@ -114,7 +114,7 @@ rows of a ranking by the first field of Values, the highest first (`ranking.firs
 - **Items**: the distinct values of the field in the order the data gives, as a list of check boxes, or as buttons
   in columns (`items.mode`; as many columns as fit at 110 px, or `items.columns`). A whole number without a format
   string has no thousands separators (a year). At most 30,000 items, the most a data view may ask for.
-- **Choice**, as the built-in slicer's ([view-snapshot.md](../dev/view-snapshot.md), Interactions): a click chooses that
+- **Choice**, as the built-in slicer's ([interface.md](../dev/interface.md#slicers-and-the-apply-button), Interactions): a click chooses that
   item alone, or clears the choice when it was the only one; Ctrl adds or takes away;
   with `selection.singleSelect` off a plain click does. `selection.strictSingleSelect` allows one item only: radio
   buttons, no Select all, and one item stays chosen once there is one. Select all, over every value, clears the choice;
@@ -152,6 +152,11 @@ rows of a ranking by the first field of Values, the highest first (`ranking.firs
   kept, and so is a matrix wider than its visual. A report that holds a version before 2.0.0.0 keeps its
   narrow columns, and its total on a grey ground: in this build the total stands under a 2 px stroke, and has a ground
   only when `subTotals.background` is set.
+- **A width by value** (`widths.byValue`): `Sales = 120; Margin = 80`, pixels, by the values' names in any case. These columns keep their width; the others share what is left.
+- **Values on rows** (`labels.onRows`, off by default): with several values, each member's row is followed by one row for each value, a level further in, and each column member has one column.
+  The rows of the grand total stand together at the foot. It is made of the data read, before the layout (`on_rows` in `pivot.rs`, `turnValues` in `matrix_visual.ts`), so clicks, tooltips
+  and keys are those of any row. No bars in the cells there: they would set side by side what is not on one scale.
+- **In a low visual** where the total alone would have room, the rows come first and the total is the last of them.
 - **Bars in the cells** (`bars`: `show`, `value`, `color`, `negative`; off by default, since G1214): the value named
   `value` (the first one when empty; since 2026-12-31 the Format pane lists the matrix's values, in BIcraft and in Power
   BI, where the name was typed) has a bar beside its figures, on one scale down all its columns, the totals'
@@ -182,7 +187,7 @@ rows of a ranking by the first field of Values, the highest first (`ranking.firs
 - A click selects: a row's name its members, a column header its own, a cell both. The arrows go from cell to cell
   (past blank ones); on a row's name the arrow that goes on expands it, the other collapses it.
 - At most 30,000 rows, 1,000 columns, 8 levels a side and 32 values. Rows and columns past them are counted under the
-  drawing since 1.0.3.0 ([drawing-limits.md](../dev/drawing-limits.md)); levels and values are not
+  drawing since 1.0.3.0 ([render.md](../dev/render.md#limits-of-bicrafts-own-visuals)); levels and values are not
   ([G546](../gaps-open.md#g546-limits-still-without-a-word-2026-12-24)).
 
 ## Checks

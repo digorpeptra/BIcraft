@@ -231,7 +231,7 @@ fn embed_images(id: &str, cmd: &str, o: &mut Map<String, Value>) -> Result<(), S
     Ok(())
 }
 
-/// A `visual` written `@step:N` (in a step's params, in the objects of a list in them, as
+/// A `visual`, or the `source` and `target` of a rule of `page.interactions`, written `@step:N` (in a step's params, in the objects of a list in them, as
 /// `visual.mobile {visuals}`, or as a text of that list, as `visual.tab_order {visuals}`) is the
 /// visual step `N` added: its name is drawn when it is added.
 fn resolve_added(params: &mut Value, done: &[Value]) -> Result<(), String> {
@@ -239,7 +239,7 @@ fn resolve_added(params: &mut Value, done: &[Value]) -> Result<(), String> {
         return Ok(());
     };
     for (k, v) in o.iter_mut() {
-        if k == "visual" {
+        if matches!(k.as_str(), "visual" | "source" | "target") {
             resolve_name(v, done)?;
         } else if let Value::Array(a) = v {
             for x in a.iter_mut() {

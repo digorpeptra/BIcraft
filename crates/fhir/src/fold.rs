@@ -200,6 +200,7 @@ fn fold_one(pred: &Pred, elements: &[Element], params: &[Param], out: &mut Vec<(
         | Pred::Or(_)
         | Pred::Not(_)
         | Pred::AnyCase { .. }
+        | Pred::Among { .. }
         | Pred::Collated { .. } => {}
     }
 }

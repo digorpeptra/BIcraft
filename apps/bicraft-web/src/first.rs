@@ -1,4 +1,4 @@
-//! From the picture of a phone's first page to the page itself (docs/dev/webui.md, "The first page on a phone").
+//! From the picture of a phone's first page to the page itself (docs/dev/interface.md, "The first page on a phone").
 //! `boot.js` shows the picture the server drew while the app is on its way; here the app takes what came with
 //! it (the view, the snapshot), then stands in its place: scrolled as the reader left the picture, the last
 //! touch on it given to the page, and the picture taken off once the page is as sharp.

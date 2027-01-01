@@ -1,4 +1,4 @@
-# The gate's tests on one system, in parts that run side by side (docs/ci.md "The tests in parts"):
+# The gate's tests on one system, in parts that run side by side (docs/dev/checks.md "The tests in parts"):
 # called by ci.yml for each system and for the oldest Rust. Each part compiles its own crates and
 # what is below them and runs their tests with cargo-nextest, one of them the doctests too
 # (`cargo xtask ci test --part NAME`; the parts are in xtask/src/parts.rs).
@@ -87,7 +87,7 @@ jobs:
         run: cargo check --workspace --examples --locked
 
       # Public issue #29: the desktop app in a real window with the native Open dialog up, the
-      # event loop woken for 10 s (docs/ci.md "The desktop app in a real window"). Exit 0 passes;
+      # event loop woken for 10 s (docs/dev/checks.md "The desktop app in a real window"). Exit 0 passes;
       # an abort or a signal fails the step. A runner with no GPU surface says so. By nextest and with
       # the part's own build: `cargo test -p` asks for other features and builds the engine again.
       - name: macOS window test (issue 29)

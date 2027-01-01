@@ -793,7 +793,13 @@ fn chosen_map(p: &Value) -> Result<Option<(Vec<u8>, String)>, String> {
     })
 }
 
-/// The shape map `visual` names on `page`: their places, and the visual.
+/// Whether a visual is a BIcraft Map, which keeps the outlines it is given among its own settings.
+fn is_ours(v: &Visual) -> bool {
+    let d = v.visual_type.as_deref().and_then(crate::chart_pack::def_of_type);
+    d.is_some_and(|d| d.kind == "map")
+}
+
+/// The shape map or the BIcraft Map `visual` names on `page`: their places, and the visual.
 fn shape_map_of<'a>(r: &'a Report, page: &str, visual: &str) -> Result<(usize, usize, &'a Visual), String> {
     let pi = page_index(r, page)?;
     let page = r.pages.get(pi).ok_or("internal: page index out of range")?;
@@ -802,13 +808,13 @@ fn shape_map_of<'a>(r: &'a Report, page: &str, visual: &str) -> Result<(usize, u
         .visuals
         .get(vi)
         .ok_or("internal: visual index out of range")?;
-    if !v
+    let shape_map = v
         .visual_type
         .as_deref()
-        .is_some_and(|t| t.eq_ignore_ascii_case("shapeMap"))
-    {
+        .is_some_and(|t| t.eq_ignore_ascii_case("shapeMap"));
+    if !shape_map && !is_ours(v) {
         return Err(format!(
-            "visual `{visual}` is a {}, not a shape map",
+            "visual `{visual}` is a {}, not a shape map or a BIcraft Map",
             v.visual_type.as_deref().unwrap_or("group")
         ));
     }
@@ -836,7 +842,11 @@ pub(crate) fn map_properties(s: &Session, p: &Value) -> Result<Value, String> {
     let areas = parse_map(&bytes)?.shapes.len();
     let page = r.pages.get(pi).map(|p| p.name.clone()).unwrap_or_default();
     let v = v.clone();
-    let locations = if v.fields.iter().any(|f| f.role == "Category") {
+    let locations = if v
+        .fields
+        .iter()
+        .any(|f| crate::shape_map_keys::is_location(&f.role))
+    {
         crate::shape_map_keys::locations(&crate::preview::visual_data(s, &page, &v))
     } else {
         None
@@ -896,9 +906,14 @@ pub(crate) fn set_map(s: &mut Session, p: &Value) -> Result<Value, String> {
     };
     let (_, r) = parts(s)?;
     let (pi, vi, v) = shape_map_of(r, page_key, visual)?;
+    let ours = is_ours(v);
+    let outlines = match &map {
+        Some(m) if ours => Some(crate::map_outlines::text_of(m)?),
+        _ => None,
+    };
     let old = custom_item(v).map(|(i, _)| i);
     let before = r.clone();
-    let item = match file {
+    let item = match file.filter(|_| !ours) {
         Some((bytes, from)) => {
             let shown = name
                 .map(str::to_string)
@@ -924,9 +939,17 @@ pub(crate) fn set_map(s: &mut Session, p: &Value) -> Result<Value, String> {
         .visuals
         .get_mut(vi)
         .ok_or("internal: visual index out of range")?;
-    let list = crate::rich::object_list(v, "objects", "shape")?;
+    let list = crate::rich::object_list(v, "objects", if ours { "map" } else { "shape" })?;
     let props = crate::rich::plain_props(list)?;
     match &item {
+        _ if ours => match &outlines {
+            Some((text, _)) => {
+                props.insert("outlines".into(), crate::rich::text_lit(text));
+            }
+            None => {
+                props.remove("outlines");
+            }
+        },
         Some((item, shown)) => {
             props.insert("datasourceType".into(), crate::rich::text_lit("file_upload"));
             props.insert(
@@ -960,7 +983,11 @@ pub(crate) fn set_map(s: &mut Session, p: &Value) -> Result<Value, String> {
     let matching = map
         .as_ref()
         .zip(shown)
-        .filter(|(_, (_, v))| v.fields.iter().any(|f| f.role == "Category"))
+        .filter(|(_, (_, v))| {
+            v.fields
+                .iter()
+                .any(|f| crate::shape_map_keys::is_location(&f.role))
+        })
         .and_then(|(m, (page, v))| {
             crate::shape_map_keys::matching(m, &crate::preview::visual_data(s, &page, &v))
         });
@@ -982,6 +1009,8 @@ pub(crate) fn set_map(s: &mut Session, p: &Value) -> Result<Value, String> {
         "keys": keys,
         "properties": properties,
         "matching": matching,
+        // (a BIcraft Map's are made lighter until they fit among its settings)
+        "precision_degrees": outlines.map(|(_, grid)| grid),
         "changed": changed,
     }))
 }

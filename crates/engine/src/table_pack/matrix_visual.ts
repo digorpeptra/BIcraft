@@ -29,6 +29,8 @@ interface Line {
     nodes: any[];
     texts: string[];
     drawn: any;
+    /** With the values on rows, the value this row is of (undefined: a member's own row). */
+    v?: number;
 }
 
 function childrenOf(node: any): any[] {
@@ -58,6 +60,8 @@ export class Visual extends TableVisual implements IVisual {
     /** The columns past MAX_COLS, and whether rows are left past MAX_ROWS. */
     private colsLeft = 0;
     private more = false;
+    /** The values stand on rows, one under the other, in the place of columns. */
+    private onRows = false;
     private values: any[] = [];
     private rowSources: any[] = [];
     private columnSources: any[] = [];
@@ -113,6 +117,50 @@ export class Visual extends TableVisual implements IVisual {
         this.columnSources = at.slice(0, Math.max(deep, 0)).map((l: any, i: number) => sourcesOf(at, i)[0] || {});
         this.cols = this.columnsOf(m.columns ? m.columns.root : null, at, Math.max(deep, 0));
         this.rows = this.rowsOf(m.rows ? m.rows.root : null, levels);
+        this.onRows = this.values.length > 1 && this.value("labels", "onRows", false);
+        if (this.onRows) {
+            this.turnValues();
+        }
+    }
+
+    /** The values on rows: each member's row, then one for each value under it, and one column for each column member. */
+    private turnValues(): void {
+        const groups: { first: Line; at: number[] }[] = [];
+        const ix = new Map<string, number>();
+        this.cols.forEach((c, i) => {
+            const key = c.drawn.ids.join() + "|" + c.drawn.path.length;
+            let g = ix.get(key);
+            if (g === undefined) {
+                g = groups.length;
+                ix.set(key, g);
+                groups.push({ first: c, at: [] });
+            }
+            groups[g].at[c.drawn.v] = i;
+        });
+        const out: Line[] = [];
+        for (const r of this.rows) {
+            const d = r.drawn;
+            const lead = d.label !== "" || d.state !== "";
+            if (out.length + this.values.length + 1 > MAX_ROWS) {
+                this.more = true;
+                break;
+            }
+            if (lead) {
+                out.push({ nodes: r.nodes, texts: r.texts, drawn: Object.assign({}, d, { cells: [], formats: [] }) });
+            }
+            this.values.forEach((s, v) => {
+                const own = groups.map((g) => (g.at[v] === undefined ? null : d.formats[g.at[v]]) || (typeof s.format === "string" ? s.format : ""));
+                const cells = groups.map((g) => (g.at[v] === undefined ? null : d.cells[g.at[v]]));
+                out.push({ nodes: r.nodes, texts: r.texts, v, drawn: { depth: d.depth + (lead ? 1 : 0), label: s.displayName, state: "", total: d.total, cells, formats: own } });
+            });
+        }
+        this.rows = out;
+        this.cols = groups.map((g) => ({ nodes: g.first.nodes, texts: g.first.texts, drawn: Object.assign({}, g.first.drawn, { v: 0 }) }));
+    }
+
+    /** The value a cell is of. */
+    private valueOf(r: Line, c: Line): any {
+        return this.values[r.v !== undefined ? r.v : c.drawn.v] || {};
     }
 
     /** The columns, in the order of the rows' values: the leaves of the column members' tree. */
@@ -206,14 +254,16 @@ export class Visual extends TableVisual implements IVisual {
             cols: this.cols.map((c) => c.drawn),
             colsLeft: this.colsLeft,
             unread: this.more ? { all: null } : undefined,
-            names: this.values.map((s) => s.displayName),
+            // (on rows, the values' names are the rows')
+            names: this.onRows ? [""] : this.values.map((s) => s.displayName),
             formats: this.values.map((s) => (typeof s.format === "string" ? s.format : "")),
             rowName: this.rowSources.length > 0 ? this.rowSources[0].displayName : "",
             options: {
                 rowHeadWidth: this.widths.rowHead || this.value("widths", "rowHead", 0),
                 columnWidth: this.widths.column || this.value("widths", "column", 0),
                 fillWidth: this.value("widths", "fill", true),
-                barsShow: this.value("bars", "show", false),
+                columnWidths: this.value("widths", "byValue", ""),
+                barsShow: !this.onRows && this.value("bars", "show", false),
                 barsValue: this.value("bars", "value", ""),
                 barsColor: this.value("bars", "color", ""),
                 barsNegative: this.value("bars", "negative", ""),
@@ -283,7 +333,8 @@ export class Visual extends TableVisual implements IVisual {
 
     protected keyOf(hit: Hit): string {
         const r = this.rows[hit.r];
-        return [hit.part, hit.c, hit.part === "col" ? hit.level : r && !r.drawn.total ? r.texts.join("\u001f") : "=" + (r ? "total" : "")].join("|");
+        const of = r && r.v !== undefined ? [r.v] : [];
+        return [hit.part, hit.c, ...of, hit.part === "col" ? hit.level : r && !r.drawn.total ? r.texts.join("\u001f") : "=" + (r ? "total" : "")].join("|");
     }
 
     protected point(hit: Hit): Point {
@@ -303,7 +354,7 @@ export class Visual extends TableVisual implements IVisual {
         }
         if (hit.part === "line" && r && c) {
             // a line's cell: its first and its last value, each under its date
-            const s = this.values[c.drawn.v] || {};
+            const s = this.valueOf(r, c);
             const f = typeof s.format === "string" ? s.format : "";
             tip.push({ displayName: "", value: typeof s.displayName === "string" ? s.displayName : "" });
             for (const at of hit.from === hit.to ? [hit.to] : [hit.from, hit.to]) {
@@ -311,7 +362,7 @@ export class Visual extends TableVisual implements IVisual {
                 line(texts[texts.length - 1], formatValue(r.drawn.cells[at], r.drawn.formats[at] || f, this.locale));
             }
         } else if (hit.part === "cell" && r && c) {
-            const s = this.values[c.drawn.v] || {};
+            const s = this.valueOf(r, c);
             line(s.displayName, formatValue(r.drawn.cells[hit.c], r.drawn.formats[hit.c] || (typeof s.format === "string" ? s.format : ""), this.locale));
         } else if (hit.part === "col" && c && tip.length === 0) {
             line("", String(hit.label));
@@ -508,6 +559,7 @@ export class Visual extends TableVisual implements IVisual {
                 group("labels_cells", this.say("Values"), [
                     color("labels", "background", this.say("Background color"), this.value("labels", "background", k.surface)),
                     dropdown("labels", "align", this.say("Alignment"), this.value("labels", "align", "auto"), this.items(ALIGN)),
+                    toggle("labels", "onRows", this.say("Values on rows"), this.value("labels", "onRows", false)),
                 ]),
             ]),
             card("subTotals", this.say("Subtotals and totals"), [
@@ -524,6 +576,7 @@ export class Visual extends TableVisual implements IVisual {
                     toggle("widths", "fill", this.say("Fill the width"), this.value("widths", "fill", true)),
                     number("widths", "rowHead", this.say("Row headers (0: automatic)"), this.value("widths", "rowHead", 0), 0, 2000),
                     number("widths", "column", this.say("Value columns (0: automatic)"), this.value("widths", "column", 0), 0, 2000),
+                    textInput("widths", "byValue", this.say("Width of the columns of a value"), this.value("widths", "byValue", ""), "Sales = 120; Margin = 80"),
                 ]),
             ]),
             card("bars", this.say("Bars in the cells"), [

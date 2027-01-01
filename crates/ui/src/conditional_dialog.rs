@@ -391,6 +391,11 @@ pub fn target_of(vtype: &str, object: &str, prop: &str) -> Option<&'static str> 
         ("kpi", "status", "goodColor") => "good_color",
         ("kpi", "status", "neutralColor") => "neutral_color",
         ("kpi", "status", "badColor") => "bad_color",
+        ("cardVisual", "value", "fontColor") => "card_value_color",
+        ("cardVisual", "label", "fontColor") => "card_label_color",
+        ("cardVisual", "fillCustom", "fillColor") => "card_fill_color",
+        ("cardVisual", "outline", "lineColor") => "card_outline_color",
+        ("cardVisual", "accentBar", "color") => "card_bar_color",
         _ => return None,
     };
     bicraft_visuals::property(vtype, object, prop)
@@ -641,6 +646,18 @@ fn bound_fields(v: &Value) -> Vec<(String, bool)> {
 }
 
 /// The three rules an icon set fills: high from `hi`, medium between, low under `lo`.
+/// The word of `words` that `rule` gives for `key`, else `usual`.
+fn one_of(
+    rule: &Value,
+    key: &str,
+    words: &[(&'static str, &str, &str)],
+    usual: &'static str,
+) -> &'static str {
+    let said = rule.get(key).and_then(Value::as_str);
+    said.and_then(|x| words.iter().find(|(v, ..)| v.eq_ignore_ascii_case(x)))
+        .map_or(usual, |(v, ..)| *v)
+}
+
 fn icon_set_cases(icons: &[&str; 3], lo: &str, hi: &str) -> Vec<Case> {
     let [high, medium, low] = *icons;
     vec![
@@ -790,14 +807,15 @@ impl CfDialog {
                 self.set_field(f);
             }
             self.cases = cases(r, "icon");
-            let pick = |k: &str, t: &[(&'static str, &str, &str)], d: &'static str| {
-                r.get(k)
-                    .and_then(Value::as_str)
-                    .and_then(|x| t.iter().find(|(v, ..)| v.eq_ignore_ascii_case(x)))
-                    .map_or(d, |(v, ..)| *v)
-            };
-            self.layout = pick("position", LAYOUTS, "before");
-            self.align = pick("align", ALIGNS, "top");
+            self.layout = one_of(r, "position", LAYOUTS, "before");
+            self.align = one_of(r, "align", ALIGNS, "top");
+        } else if let Some(r) = rule.get("icon_url") {
+            self.style = Style::FieldValue;
+            if let Some(f) = r.get("field").and_then(Value::as_str) {
+                self.set_field(f);
+            }
+            self.layout = one_of(r, "position", LAYOUTS, "before");
+            self.align = one_of(r, "align", ALIGNS, "middle");
         } else if let Some(b) = rule.get("data_bars") {
             let color = |k: &str, d: &str| {
                 b.get(k)
@@ -823,11 +841,10 @@ impl CfDialog {
         }
     }
 
-    /// Whether the field list is for numbers (gradient, rules, icons).
+    /// Whether the field list is for numbers (gradient, rules, icons by rules).
     fn numbers_only(&self) -> bool {
         match self.kind() {
-            Kind::Color => self.style != Style::FieldValue,
-            Kind::Icons => true,
+            Kind::Color | Kind::Icons => self.style != Style::FieldValue,
             Kind::Text | Kind::Url | Kind::Bars => false,
         }
     }
@@ -963,6 +980,11 @@ impl CfDialog {
                 return Ok(json!({ "data_bars": o }));
             }
             Kind::Url => return Ok(json!({"web_url": {"field": field}})),
+            Kind::Icons if self.style == Style::FieldValue => {
+                return Ok(
+                    json!({"icon_url": {"field": field, "position": self.layout, "align": self.align}}),
+                );
+            }
             Kind::Icons => {
                 let cases = self.cases_json("icon", l)?;
                 return Ok(json!({"icons": {"field": field, "cases": cases,
@@ -1686,10 +1708,11 @@ fn body(
             ui.vertical(|ui| {
                 let name = l.t("Format style", "Style de mise en forme");
                 caption(ui, name);
-                // a title's text: Field value only, as Desktop's "Title text" dialog; icons by rules
+                // a title's text: Field value only, as Desktop's "Title text" dialog; icons by rules or
+                // each the picture a field gives
                 let styles: &[Style] = match kind {
                     Kind::Text => &[Style::FieldValue],
-                    Kind::Icons => &[Style::Rules],
+                    Kind::Icons => &[Style::Rules, Style::FieldValue],
                     _ => &Style::ALL,
                 };
                 if let Some(Some(s)) = combo(ui, "style", d.style.label(l), 120.0, name, |ui| {
@@ -1792,7 +1815,8 @@ fn body(
         },
     }
     d.drafts = drafts;
-    if !matches!(kind, Kind::Text | Kind::Url) {
+    let pictures = kind == Kind::Icons && d.style == Style::FieldValue;
+    if !matches!(kind, Kind::Text | Kind::Url) && !pictures {
         ui.add_space(8.0);
         preview_ui(ui, d, l);
     }
@@ -2248,6 +2272,9 @@ fn icons_ui(ui: &mut Ui, d: &mut CfDialog, l: Lang) {
                 d.align = x;
             }
         });
+        if d.style == Style::FieldValue {
+            return;
+        }
         ui.vertical(|ui| {
             let name = l.t("Style", "Style");
             caption(ui, name);
@@ -2275,6 +2302,18 @@ fn icons_ui(ui: &mut Ui, d: &mut CfDialog, l: Lang) {
         });
     });
     ui.add_space(6.0);
+    if d.style == Style::FieldValue {
+        let t = Tokens::get(ui.ctx());
+        ui.label(
+            RichText::new(l.t(
+                "The field's text is each icon's picture: a data:image address (a measure or a column).",
+                "Le texte du champ est l'image de chaque icône : une adresse data:image (une mesure ou une colonne).",
+            ))
+            .small()
+            .color(t.text_dim),
+        );
+        return;
+    }
     let mut none = |_: &mut Ui, _: &str, _: &str, _: &str| None;
     rows_ui(ui, d, true, &mut none, l);
     ui.horizontal(|ui| {
@@ -2439,6 +2478,21 @@ mod tests {
             Some("category_color")
         );
         assert_eq!(target_of("slicer", "dataPoint", "fill"), None);
+        for path in [
+            "value.fontColor",
+            "label.fontColor",
+            "fillCustom.fillColor",
+            "outline.lineColor",
+            "accentBar.color",
+        ] {
+            let (object, prop) = path.split_once('.').unwrap();
+            assert!(target_of("cardVisual", object, prop).is_some(), "{path}");
+            assert_eq!(
+                target_of("advancedSlicerVisual", object, prop),
+                None,
+                "{object}.{prop}"
+            );
+        }
         assert_eq!(container_target("title", "color"), Some("title_color"));
         assert_eq!(container_target("title", "text"), Some("title_text"));
         assert_eq!(container_target("subtitle", "color"), Some("subtitle_color"));
@@ -2582,6 +2636,26 @@ mod tests {
         assert!(d.rule(&fields, Lang::En).is_err());
         d.max.number = Some("40".into());
         assert!(d.rule(&fields, Lang::En).is_err());
+    }
+
+    /// Each icon a picture that a field gives: written, and read back in the dialog.
+    #[test]
+    fn icons_by_field_value() {
+        let fields = fields();
+        let mut d = CfDialog::new(&sel(), &table(), None, "icon", "Icons".into(), &[]);
+        d.style = Style::FieldValue;
+        d.field = "Product[Category]".into();
+        d.layout = "after";
+        let r = d.rule(&fields, Lang::En).unwrap();
+        let want = json!({"icon_url": {"field": "Product[Category]", "position": "after", "align": "top"}});
+        assert_eq!(r, want);
+        let props = json!({"conditional": [{"target": "icon", "series": "[Total]", "rule": r}]});
+        let back = CfDialog::new(&sel(), &table(), Some(&props), "icon", String::new(), &[]);
+        assert_eq!(
+            (back.style, back.field.as_str()),
+            (Style::FieldValue, "Product[Category]")
+        );
+        assert_eq!((back.layout, back.align), ("after", "top"));
     }
 
     #[test]

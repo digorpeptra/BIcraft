@@ -3,7 +3,7 @@
 `cargo xtask dist` builds BIcraft's two release binaries and packs them into versioned archives,
 on this machine:
 
-- `bicraft` (`bicraft.exe`), the desktop app (`apps/bicraft-desktop`, [desktop.md](desktop.md));
+- `bicraft` (`bicraft.exe`), the desktop app (`apps/bicraft-desktop`, [interface.md](interface.md));
 - `bicraft-cli` (`bicraft-cli.exe`), the command-line tool and MCP server (`apps/bicraft-cli`,
   [mcp.md](mcp.md)).
 
@@ -22,7 +22,7 @@ What only Power BI Desktop can show is seen first, in one sitting on Windows:
    take it from there; `bicraft-cli --version` prints it with the git commit the binary was built
    from, `bicraft --version` prints `bicraft <version>`.
 2. Before the release, on an idle machine, compare the window's speed with the previous release's:
-   `cargo xtask ui-speed --base <its commit or tag>` ([ui-perf.md](ui-perf.md#comparing-two-builds)),
+   `cargo xtask ui-speed --base <its commit or tag>` ([checks.md](checks.md#comparing-two-builds)),
    and look into every measure marked `SLOWER` (`--runs 5` to confirm one).
 3. On Windows, from the repository:
 
@@ -53,7 +53,7 @@ on Apple silicon, `x86_64-apple-darwin` on Intel). The maintainers have no Mac, 
 licence rules out building macOS binaries on other hardware, so the macOS archives are built only
 by the release workflow on GitHub's macOS runners ([below](#github-release-workflow)).
 
-Every release `bicraft-cli` embeds the browser app ([webui.md](webui.md)): `cargo xtask dist`
+Every release `bicraft-cli` embeds the browser app ([interface.md](interface.md#building-and-embedding)): `cargo xtask dist`
 first runs `cargo xtask webui` (needs the `wasm32-unknown-unknown` target and the wasm-bindgen
 CLI of Cargo.lock's version, `BICRAFT_WEBUI_TOOLS`), or takes a bundle with `--webui DIR`,
 builds with `BICRAFT_WEBUI_DIR` and `BICRAFT_REQUIRE_WEBUI=1`, and refuses a binary whose
@@ -64,6 +64,14 @@ The build uses the `dist` profile of the workspace `Cargo.toml`: the `release` p
 codegen unit, symbols stripped) with fat LTO instead of thin. The binaries land in
 `<target-dir>/<triple>/dist/`. `--locked` refuses a `Cargo.lock` that does not match the
 manifests.
+
+### The paths of the building machine
+
+A program holds the path of each source that can panic, and the crates' sources are under the home folder of whoever builds. `dist` has rustc write neutral places instead (`--remap-path-prefix`, `xtask/src/dist/paths.rs`):
+`/cargo`, `/bicraft`, `/build` and `/builder`, in the two programs and in the browser app inside them. It then looks for those folders in what it packs: on Linux one that is left stops it; on Windows and macOS, where the C code of
+a crate may still name one, it is told and the release goes on.
+
+`dist` gives rustc its options by `CARGO_ENCODED_RUSTFLAGS`, with those of your own `RUSTFLAGS` first.
 
 ### Memory of a release build
 
@@ -85,18 +93,18 @@ Each archive holds one folder, `bicraft-<version>-<os>-<arch>/` (`windows-x64`, 
 | `bicraft-cli.exe` | the CLI and MCP server |
 | `install.ps1` | from `packaging/windows/`: copies both programs to `%LOCALAPPDATA%\bicraft\bin` (or `-Destination DIR`), runs `bicraft-cli.exe --version`, and prints how to add the folder to `PATH` and register the MCP server. It never changes `PATH`, the registry or client configurations, and does not run `--register`. |
 | `README.md` | generated: version line, requirements, contents, install, MCP client configuration, checksum check |
-| `docs/dev/mcp.md` | MCP tools reference and client configuration (this repository's file) |
+| `docs/mcp.md`, `docs/commands.md` | the pages for agents ([mcp.md](../agents/mcp.md), [commands.md](../agents/commands.md)); a link to a page that is not in the archive leads to this version in the public repository |
 | `visuals/` | BIcraft's Power BI visuals (below) |
 | `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, `licenses/`, `THIRD_PARTY_CRATES.md` | the licences and notices (below) |
 
 **Windows, portable** (`bicraft-<version>-windows-x64-portable.zip`, built by `release.yml`
 only): the same files plus an empty `portable` next to the programs, so they keep their
-settings, journals and cache in a `data` folder beside them ([desktop.md](desktop.md#where-settings-live)).
+settings, journals and cache in a `data` folder beside them ([interface.md](interface.md#where-settings-live)).
 It is listed in `SHA256SUMS` with the other archives.
 
 **Bill of materials** (`bicraft-<version>.cdx.json`, built by `release.yml` only): the CycloneDX
 1.5 SBOM of `bicraft` and `bicraft-cli` that `cargo xtask sbom` writes from the tagged tree, dated
-by its commit ([ci.md](ci.md#assets-and-dependencies)); listed in `SHA256SUMS` too.
+by its commit ([checks.md](checks.md#assets-and-dependencies)); listed in `SHA256SUMS` too.
 
 **Linux** (`bicraft-<version>-linux-x64.tar.gz`), laid out as an installation prefix:
 
@@ -109,7 +117,7 @@ by its commit ([ci.md](ci.md#assets-and-dependencies)); listed in `SHA256SUMS` t
 | `share/icons/hicolor/<size>/apps/io.github.digorpeptra.bicraft.png` | the app icon at 16, 24, 32, 48, 64, 128 and 256 px, drawn by `dist` from `assets/logo/bicraft-icon.svg`, at 16 and 24 px from `bicraft-icon-small.svg` (as the icon the Windows executable embeds); `scalable/apps/io.github.digorpeptra.bicraft.svg` is the first file |
 | `share/mime/packages/io.github.digorpeptra.bicraft.xml` | the file types the app opens (`packaging/linux/bicraft-mime.xml`): `application/x-pbix` (`*.pbix`, a ZIP), `application/x-pbit` (`*.pbit`, a ZIP), `application/x-pbip` (`*.pbip`, JSON) |
 | `share/metainfo/io.github.digorpeptra.bicraft.metainfo.xml` | the AppStream metadata (`packaging/linux/bicraft.metainfo.xml`, the release version filled in by `dist`) |
-| `share/doc/bicraft/` | `README.md` (generated, as on Windows), `mcp.md` (the MCP reference), `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, `licenses/`, `THIRD_PARTY_CRATES.md` |
+| `share/doc/bicraft/` | `README.md` (generated, as on Windows), `mcp.md` and `commands.md` (as on Windows), `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, `licenses/`, `THIRD_PARTY_CRATES.md` |
 | `share/bicraft/visuals/` | BIcraft's Power BI visuals (below) |
 
 `io.github.digorpeptra.bicraft` is the app's freedesktop id, after the public repository
@@ -128,16 +136,19 @@ checked, as are the nine Ubuntu packages of the libraries). The same files give 
 listed in `SHA256SUMS`; the runtime and each library are components of the bill of materials. The
 smoke test needs the system's libX11 (`libx11-6`) to load them, and for the window, skipped without
 `Xvfb`, also `xvfb`, `libx11-xcb1`, `libegl1` and `libgl1-mesa-dri`. How `AppRun` picks the program, the libraries and the FUSE fallback:
-[desktop.md](desktop.md#the-appimage).
+[interface.md](interface.md#linux-and-the-appimage).
 
 **macOS** (`bicraft-<version>-macos-arm64.tar.gz`, `bicraft-<version>-macos-x64.tar.gz`): the
-Linux layout without the freedesktop files: `bin/bicraft`, `bin/bicraft-cli`, `share/doc/bicraft/`
-and `share/bicraft/visuals/`, and `install.sh` from `packaging/macos/`, which copies `bin/` and
-`share/` under a prefix (default `~/.local`), runs `bicraft-cli --version` and prints how to add
-`PREFIX/bin` to `PATH`. No `.app` bundle: the desktop app starts from a terminal. The binaries are
-not signed with a Developer ID nor notarized (there is no Apple developer account); the README in
+`BIcraft.app` (below), `bin/bicraft`, a link to its program, `bin/bicraft-cli`, `share/doc/bicraft/`
+and `share/bicraft/visuals/`, and `install.sh` from `packaging/macos/`, which copies the application to
+`~/Applications` and the rest under `~/.local` (or all of it under the prefix it is given), runs `bicraft-cli --version` and prints how to add
+`PREFIX/bin` to `PATH`. The binaries are not signed with a Developer ID nor notarized (there is no Apple developer account); the README in
 the archive says how to allow their first run (`xattr -dr com.apple.quarantine .` in the extracted
 folder, or System Settings › Privacy & Security › Open Anyway).
+
+**The macOS application** (`xtask/src/dist/macapp.rs`): `Info.plist`, the program and its icon (`bicraft.icns`, drawn from the same pictures as the others). On a Mac, `dist` closes the bundle with a signature that names nobody
+(`codesign --sign -`), without which macOS calls a downloaded application damaged and offers no way to open it; where `codesign` fails, the release goes on without it and says so. The bundle declares no file type: macOS gives a
+double-clicked file to an application by an event that winit does not pass on, so the app would open without the file.
 
 Common to all:
 
@@ -168,6 +179,12 @@ platform crates. The license texts are read from each crate's folder in the carg
 
 Archives are byte-stable for the same inputs: entries in a fixed order, timestamps fixed at
 1980-01-01, no owner names, executables mode 755.
+
+## Updates of the AppImage
+
+`cargo xtask dist --updates` writes in the AppImage where its next version is (`.upd_info`: the latest release of the public repository) and, beside it, `bicraft-<version>-x86_64.AppImage.zsync`, by which a tool such as
+AppImageUpdate downloads only what changed (`xtask/src/dist/updates.rs`). It is an option because the two go together: an AppImage that names a file the release does not hold would offer updates that fail. `release.yml` does not
+use it: it has to pass `--updates` and attach `*.AppImage.zsync`, with its line in `SHA256SUMS`.
 
 ## Checksums
 
@@ -212,7 +229,7 @@ and a local release build, package and smoke-test the same archives:
 
 - **windows** on `windows-latest` (MSVC);
 - **linux** on `ubuntu-22.04`, so the binaries need only the glibc of that release (2.35) or
-  older; `x86_64-unknown-linux-gnu` needs no system development package: the window libraries
+  older (2.34, [below](#binary-sizes-and-portability)); `x86_64-unknown-linux-gnu` needs no system development package: the window libraries
   (Wayland, X11, xkbcommon) and the graphics drivers (Vulkan, OpenGL) are loaded at run time, and
   the file dialog talks to the XDG desktop portal over D-Bus in Rust;
 - **macos** twice: on `macos-latest` (Apple silicon, `aarch64-apple-darwin`) and on
@@ -229,7 +246,7 @@ creates a **draft** release for the tag; a maintainer publishes it.
 
 ## crates.io
 
-`bicraft-cli` and the 43 library crates it uses are publishable to crates.io, all at the
+Nothing is published there yet. `bicraft-cli` and the 43 library crates it uses are publishable to crates.io, all at the
 workspace version (the internal dependencies in the workspace `Cargo.toml` carry it next to
 their `path`; move both together). `bicraft-desktop`, `bicraft-ui`, `bicraft-web`, `xtask` and
 `fuzz/` set `publish = false`, and no published crate depends on them. Packages leave out
@@ -297,9 +314,10 @@ fresh Windows may lack.
 **Linux.** The archive is built for `x86_64-unknown-linux-gnu`: both binaries link glibc
 dynamically, as DeckCraft's do. `dist` reads the highest `GLIBC_x.y` symbol version the binaries
 name and writes it into the archive's README as the oldest glibc they run on; musl-based
-distributions (Alpine) are not supported. The release promises glibc 2.35 or later, that of
-Ubuntu 22.04, which the release workflow builds on: `dist` refuses programs, and AppImage
-libraries, that need a newer one (`GLIBC` in `xtask/src/dist/mod.rs`). `--any-glibc` accepts them, for an archive of your
+distributions (Alpine) are not supported. The release promises glibc 2.34 or later, that of Red Hat Enterprise Linux 9. Built on
+Ubuntu 22.04 (2.35), as the release workflow does, the programs ask for 2.35 for `hypot` and `hypotf` alone, which got a new version there when they stopped calling an
+error handler; `dist` writes the version before it in the program's table, which every later glibc has. It refuses programs, and AppImage
+libraries, that need a newer one (`xtask/src/dist/glibc.rs`). `--any-glibc` accepts them, for an archive of your
 own; the build in WSL passes it. A local `dist` on a newer Ubuntu needs that Ubuntu's glibc or close to it (single
 precision math such as `atan2f` and `acosf` got new symbol versions in glibc 2.43, and the linker
 binds the newest one). Until 2026-11-27 the Linux archive held only a static musl CLI; the
@@ -308,13 +326,13 @@ container image still builds its own static musl `bicraft-cli` ([kubernetes.md](
 The desktop app needs a graphical session at run time: Wayland or X11 with libxkbcommon, and a
 Vulkan or OpenGL (EGL) driver, which it loads when it starts; any desktop distribution has them.
 What Debian, Ubuntu, Fedora, Arch and Alpine need, and what was run on them:
-[desktop.md](desktop.md#what-each-distribution-needs).
+[interface.md](interface.md#what-each-distribution-needs).
 
 ## Not done
 
 - No Linux arm64 archive.
 - macOS: built and smoke-tested on GitHub's runners; by hand, only the Intel command-line tool
   has run on a Mac (the desktop app needs macOS 11 and has not); not signed nor notarized, no
-  `.app` bundle, no Homebrew formula (gap G133).
+  Homebrew formula (gap G133).
 - No code signing of the Windows binaries (SmartScreen may warn on first run).
 - No distribution package (`.deb`, `.rpm`, Flatpak): the Linux archive and its `install.sh` only.

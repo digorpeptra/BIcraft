@@ -7,6 +7,8 @@
 use std::ops::Range;
 
 use bicraft_render::bidi::{self, Run};
+use egui::FontFamily;
+use egui::epaint::text::{LayoutJob, LayoutSection};
 
 /// How the text of an editor is read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +17,24 @@ pub(crate) enum Code {
     Dax,
     /// Power Query: `[…]` may hold a record as well as a field, and `'` quotes nothing.
     M,
+}
+
+impl Code {
+    /// The language of a text that is shown, not edited: the app writes its formulas and its scripts in the
+    /// monospace face, and nothing else with letters to put in order.
+    pub(crate) fn shown(job: &LayoutJob) -> Option<Code> {
+        let mono = |s: &LayoutSection| s.format.font_id.family == FontFamily::Monospace;
+        if job.sections.is_empty() || !job.sections.iter().all(mono) {
+            return None;
+        }
+        let text = job.text.trim_start();
+        let query = text.starts_with("let ") || text.starts_with("let\n") || text.contains("#\"");
+        Some(if query || text.contains("=>") {
+            Code::M
+        } else {
+            Code::Dax
+        })
+    }
 }
 
 /// The bytes of `text` in a string, a name or a comment written with Hebrew or Arabic letters,

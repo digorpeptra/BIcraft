@@ -985,13 +985,16 @@ fn the_rows_a_refresh_by_ranges_holds_are_counted() {
         .data
         .len();
     let e = editor(&path);
-    let one: usize = ["Day", "Amount"]
-        .iter()
-        .map(|c| e.column_coded("Days", c).unwrap().heap_bytes())
-        .sum();
+    // the rows as they are stored, and those kept of them beside
+    let (mut stored, mut kept) = (0, 0);
+    for c in ["Day", "Amount"] {
+        let rows = e.column_coded("Days", c).unwrap();
+        stored += rows.heap_bytes();
+        kept += rows.range(0, 100_000).unwrap().heap_bytes();
+    }
     let pool: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
     // room for the rows once, not for both
-    let limit = part * 2 + one + one / 2;
+    let limit = part * 2 + stored + kept / 2;
     pool.set_limit(Some(limit));
     s.preview.set_memory_pool(pool);
     let refused = s.execute("model.refresh", &on("2027-01-02")).unwrap_err();

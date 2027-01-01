@@ -177,6 +177,8 @@ enum Stored<'s> {
     Whole {
         info: bicraft_xpress9::DataModelInfo,
         abf: Vec<u8>,
+        /// Its files, read once for every question.
+        list: bicraft_abf::AbfList,
         base: Box<SemanticModel>,
     },
     /// Read where it is.
@@ -190,11 +192,11 @@ enum Original<'s> {
 }
 
 impl Stored<'_> {
-    fn original(&self) -> Result<Original<'_>, Error> {
-        Ok(match self {
-            Stored::Whole { abf, .. } => Original::Whole(Box::new(bicraft_abf::Abf::parse(abf)?)),
+    fn original(&self) -> Original<'_> {
+        match self {
+            Stored::Whole { abf, list, .. } => Original::Whole(Box::new(bicraft_abf::Abf::listed(abf, list))),
             Stored::Ranged(m) => Original::Ranged(m),
-        })
+        }
     }
 }
 
@@ -214,6 +216,9 @@ impl<'s> Original<'s> {
     }
 }
 
+/// The stored model with the texts it is taken to have, and these: (table, text).
+type Restated = (Box<SemanticModel>, Vec<(String, String)>);
+
 /// A stored `DataModel` part, ready for structural writes.
 pub struct DataModelEditor<'s> {
     stored: Stored<'s>,
@@ -229,6 +234,8 @@ pub struct DataModelEditor<'s> {
     aside: Option<Arc<SetAside>>,
     /// The bytes of the new part that stay in memory all the same.
     part_held: usize,
+    /// [`DataModelEditor::with_restated`]: the stored model with the new texts, and them.
+    restated: Option<Restated>,
     /// The metadata as stored, read when first asked for: what follows asks once for each column.
     tables: OnceLock<MetadataTables>,
 }
@@ -585,6 +592,7 @@ impl<'s> DataModelEditor<'s> {
             encoded: Vec::new(),
             aside: None,
             part_held: 0,
+            restated: None,
             tables: OnceLock::new(),
         }
     }
@@ -609,14 +617,16 @@ impl<'s> DataModelEditor<'s> {
     pub fn open(part: &[u8], limits: &DataModelLimits) -> Result<Self, Error> {
         let info = bicraft_xpress9::inspect_datamodel(part)?;
         let abf = decompress_data_model(part, limits)?;
-        let base = {
+        let (base, list) = {
             let parsed = bicraft_abf::Abf::parse(&abf)?;
             let sqlitedb = parsed.metadata_sqlitedb().ok_or(Error::NoMetadata)?;
-            crate::model_from_sqlitedb(sqlitedb, parsed.compatibility_level())?
+            let base = crate::model_from_sqlitedb(sqlitedb, parsed.compatibility_level())?;
+            (base, parsed.list())
         };
         Ok(Self::of(Stored::Whole {
             info,
             abf,
+            list,
             base: Box::new(base),
         }))
     }
@@ -638,8 +648,29 @@ impl<'s> DataModelEditor<'s> {
         self
     }
 
+    /// Takes the calculated tables `texts` names, by their stored names, as stored with these expressions: the
+    /// caller knows that they give the rows stored (a rename of what they read). They then keep their rows, their
+    /// numbers and their places.
+    pub fn with_restated(mut self, texts: Vec<(String, String)>) -> Self {
+        if texts.is_empty() {
+            return self;
+        }
+        let mut base = self.base().clone();
+        for (table, text) in &texts {
+            let found = base.tables.iter_mut().find(|t| t.name == *table);
+            for p in found.into_iter().flat_map(|t| &mut t.partitions) {
+                p.expression = Some(text.clone());
+            }
+        }
+        self.restated = Some((Box::new(base), texts));
+        self
+    }
+
     /// The stored model.
     pub fn base(&self) -> &SemanticModel {
+        if let Some((base, _)) = &self.restated {
+            return base;
+        }
         match &self.stored {
             Stored::Whole { base, .. } => base,
             Stored::Ranged(m) => m.base(),
@@ -688,7 +719,7 @@ impl<'s> DataModelEditor<'s> {
     /// Rows of each stored partition of `table`, in storage order (`None` when it has no
     /// stored data).
     pub fn partition_rows(&self, table: &str) -> Result<Option<Vec<u64>>, Error> {
-        let abf = self.stored.original()?;
+        let abf = self.stored.original();
         let sqlitedb = abf.sqlitedb()?;
         let t = self.tables(sqlitedb)?;
         Ok(Store::new(t, &abf, &HashMap::new()).partition_rows(table))
@@ -697,7 +728,7 @@ impl<'s> DataModelEditor<'s> {
     /// The name and rows of each stored partition of `table`, in storage order: the order of the
     /// rows [`column_rows`](Self::column_rows) gives.
     pub fn stored_partitions(&self, table: &str) -> Result<Vec<(String, u64)>, Error> {
-        let abf = self.stored.original()?;
+        let abf = self.stored.original();
         let sqlitedb = abf.sqlitedb()?;
         let t = self.tables(sqlitedb)?;
         Ok(Store::new(t, &abf, &HashMap::new())
@@ -727,7 +758,7 @@ impl<'s> DataModelEditor<'s> {
             theirs.fold(0usize, |n, f| n.saturating_add(f.size))
         };
         let gone = match &self.stored {
-            Stored::Whole { abf, .. } => bicraft_abf::Abf::parse(abf).map_or(0, |abf| of_tables(abf.files())),
+            Stored::Whole { abf, list, .. } => of_tables(bicraft_abf::Abf::listed(abf, list).files()),
             Stored::Ranged(m) => of_tables(m.files()),
         };
         self.backup_len().saturating_sub(gone)
@@ -746,7 +777,7 @@ impl<'s> DataModelEditor<'s> {
 
     /// Rows stored for `table` (sum of its partitions), `None` when it has no stored data.
     pub fn row_count(&self, table: &str) -> Result<Option<u64>, Error> {
-        let abf = self.stored.original()?;
+        let abf = self.stored.original();
         let sqlitedb = abf.sqlitedb()?;
         let t = self.tables(sqlitedb)?;
         Ok(Store::new(t, &abf, &HashMap::new()).table_rows(table))
@@ -754,7 +785,7 @@ impl<'s> DataModelEditor<'s> {
 
     /// The stored values of a column, one per row (partitions in storage order).
     pub fn column_values(&self, table: &str, column: &str) -> Result<Vec<CellValue>, Error> {
-        let abf = self.stored.original()?;
+        let abf = self.stored.original();
         let sqlitedb = abf.sqlitedb()?;
         let t = self.tables(sqlitedb)?;
         let overlay = HashMap::new();
@@ -768,7 +799,7 @@ impl<'s> DataModelEditor<'s> {
     /// [`column_values`](Self::column_values) as distinct values and row codes, without a value per
     /// row.
     pub fn column_coded(&self, table: &str, column: &str) -> Result<CodedColumn, Error> {
-        let abf = self.stored.original()?;
+        let abf = self.stored.original();
         let sqlitedb = abf.sqlitedb()?;
         let t = self.tables(sqlitedb)?;
         Store::new(t, &abf, &HashMap::new()).coded(table, column)
@@ -776,7 +807,7 @@ impl<'s> DataModelEditor<'s> {
 
     /// Whether the order of a stored column's members is stored, which a level of a user hierarchy needs.
     pub fn has_hierarchy(&self, table: &str, column: &str) -> Result<bool, Error> {
-        let abf = self.stored.original()?;
+        let abf = self.stored.original();
         let sqlitedb = abf.sqlitedb()?;
         let t = self.tables(sqlitedb)?;
         let overlay = HashMap::new();
@@ -790,7 +821,7 @@ impl<'s> DataModelEditor<'s> {
     /// until it loads the table itself (docs/formats/export-data.md, "A stored text column's own
     /// sort").
     pub fn column_sort_order(&self, table: &str, column: &str) -> Result<Vec<CellValue>, Error> {
-        let abf = self.stored.original()?;
+        let abf = self.stored.original();
         let sqlitedb = abf.sqlitedb()?;
         let t = self.tables(sqlitedb)?;
         let overlay = HashMap::new();
@@ -875,7 +906,9 @@ impl<'s> DataModelEditor<'s> {
 
     /// The kept columns that have to be written again with the values they have, beside those of `data`:
     /// one becomes the end of a relationship whose index cannot be built over the ids it is stored with
-    /// ([`Store::needs_dictionary`]). Written with the relationship, it gets a dictionary.
+    /// ([`Store::needs_dictionary`]). Written with the relationship, it gets a dictionary. `texts`: the model takes
+    /// another language, whose order and equality every text, and every column sorted by one, follow.
+    #[allow(clippy::too_many_arguments)]
     fn encoded_again(
         &self,
         model: &SemanticModel,
@@ -883,8 +916,10 @@ impl<'s> DataModelEditor<'s> {
         data: &StructuralData,
         abf: &Original<'_>,
         sqlitedb: &[u8],
+        texts: bool,
     ) -> Result<Vec<NewColumnValues>, Error> {
-        if changes.added_relationships.is_empty()
+        if !texts
+            && changes.added_relationships.is_empty()
             && changes.replaced_tables.is_empty()
             && data.replaced_columns.is_empty()
         {
@@ -904,6 +939,22 @@ impl<'s> DataModelEditor<'s> {
                     .any(|n| is((&n.table, &n.column), t, c))
         };
         let mut found: Vec<(&String, &String)> = Vec::new();
+        for t in model.tables.iter().filter(|_| texts) {
+            // (a table without rows, as a DirectQuery one, stores no text)
+            if store.table_rows(&t.name).is_none_or(|n| n == 0) {
+                continue;
+            }
+            let is_text = |name: &str| {
+                let c = find(&t.columns, name, |c| &c.name);
+                c.is_some_and(|c| c.data_type == bicraft_model::DataType::String)
+            };
+            for c in t.columns.iter().filter(|c| !is_row_number(c)) {
+                let follows = is_text(&c.name) || c.sort_by_column.as_deref().is_some_and(is_text);
+                if follows && !written(&t.name, &c.name) {
+                    found.push((&t.name, &c.name));
+                }
+            }
+        }
         // (a column written again has every index of its relationships built again)
         loop {
             let before = found.len();
@@ -961,12 +1012,33 @@ impl<'s> DataModelEditor<'s> {
         refresh: &[String],
         now: Option<i64>,
     ) -> Result<Edits, Error> {
-        let abf = self.stored.original()?;
-        let sqlitedb = abf.sqlitedb()?;
+        let abf = self.stored.original();
+        let stored = abf.sqlitedb()?;
+        let sqlitedb = match &self.restated {
+            Some((_, texts)) => {
+                let now = now.map_or_else(filetime_now, Ok)?;
+                Cow::Owned(md::restate_queries_at(stored, texts, now).map_err(metadata_error)?)
+            }
+            None => Cow::Borrowed(stored),
+        };
         let model = settled(self.base(), model);
         let model = model.as_ref();
+        // (a language without an identifier is refused with the metadata)
+        let language = model
+            .culture
+            .as_deref()
+            .filter(|c| self.base().culture.as_deref() != Some(c))
+            .and_then(|c| Some((c, bicraft_locale::lcid(c)?)));
+        let sqlitedb = match language {
+            Some((culture, lcid)) => {
+                let now = now.map_or_else(filetime_now, Ok)?;
+                Cow::Owned(md::reculture_at(&sqlitedb, culture, lcid, now).map_err(metadata_error)?)
+            }
+            None => sqlitedb,
+        };
+        let sqlitedb = sqlitedb.as_ref();
         let changes = self.changes_refreshing(model, refresh);
-        let again = self.encoded_again(model, &changes, &data, &abf, sqlitedb)?;
+        let again = self.encoded_again(model, &changes, &data, &abf, sqlitedb, language.is_some())?;
         let mut data = data;
         if !again.is_empty() {
             data.to_mut().replaced_columns.extend(again);
@@ -1087,6 +1159,7 @@ impl<'s> DataModelEditor<'s> {
             removes,
             adds,
             level: model.compatibility_level,
+            language: language.map(|(_, lcid)| lcid),
         })
     }
 }
@@ -2048,7 +2121,7 @@ impl<'e> Encoder<'e> {
     ) -> Result<&mut Encoded, Error> {
         let key = cache_key(table, c);
         if !self.cache.contains_key(&key) {
-            let out = self.encoded(table, c, values, Some(store), false)?;
+            let out = self.encoded(table, c, values, Some(store), &[])?;
             self.cache.insert(key.clone(), out);
         }
         self.cache
@@ -2098,8 +2171,7 @@ impl<'e> Encoder<'e> {
         })
     }
 
-    /// [`Self::encoded`], its rows split at once between the partitions of `counts` rows each (none: the
-    /// table has one): neither the rows nor the files of the whole column wait for the other columns.
+    /// [`Self::encoded`], without the ids that only a later split between partitions asks for.
     fn encoded_in_parts(
         &self,
         table: &str,
@@ -2108,12 +2180,7 @@ impl<'e> Encoder<'e> {
         counts: &[u64],
         store: Option<&Store<'_>>,
     ) -> Result<Encoded, Error> {
-        let mut e = self.encoded(table, c, values, store, !counts.is_empty())?;
-        if let Some(storage) = e.storage.take_if(|_| !counts.is_empty()) {
-            let (data, parts) = self.split_partitions(table, c, values, counts, storage, &e.ids)?;
-            e.storage = Some(data);
-            e.split = Some(parts);
-        }
+        let mut e = self.encoded(table, c, values, store, counts)?;
         if e.members.is_none() {
             e.ids = Vec::new();
         }
@@ -2197,15 +2264,15 @@ impl<'e> Encoder<'e> {
         }
     }
 
-    /// The column encoded: [`Self::encode`] without the cache. `split`: the rows of the whole column are
-    /// only checked, each partition having its own ([`Self::split_partitions`]).
+    /// The column encoded: [`Self::encode`] without the cache. `counts`: the rows of each partition, for a table of several,
+    /// each then having segments of its own ([`Encoded::split`]) as [`Self::split_partitions`] makes them.
     fn encoded(
         &self,
         table: &str,
         c: &Column,
         values: &CodedColumn,
         store: Option<&Store<'_>>,
-        split: bool,
+        counts: &[u64],
     ) -> Result<Encoded, Error> {
         let object = format!("column '{table}'[{}]", c.name);
         let fail = |e: &dyn std::fmt::Display| structural(format!("{object}: {e}"));
@@ -2242,23 +2309,53 @@ impl<'e> Encoder<'e> {
         if texts.is_some_and(|t| t.text_bytes() > self.room / 4) {
             bicraft_mem::give_back();
         }
-        let enc = encode_aside(values, texts, logical, &options, &on_pool, self.aside);
+        let parts: Option<Vec<usize>> = counts.iter().map(|n| usize::try_from(*n).ok()).collect();
+        let parts = parts.ok_or_else(|| fail(&"partition too large"))?;
+        let enc = encode_aside(values, texts, logical, &options, &parts, &on_pool, self.aside);
         let mut enc = enc.map_err(|e| fail(&e))?;
         let ids = std::mem::take(&mut enc.ids);
         let s = &enc.stats;
         // Read the written column back: every row must have the data id of its value.
-        let meta = parse_idfmeta(&enc.idfmeta).map_err(|e| fail(&e))?;
         let limits = bicraft_vertipaq::Limits {
             max_rows: MAX_ROWS as u64,
             ..bicraft_vertipaq::Limits::default()
         };
-        let same_ids =
-            rows_read_back(&enc.idf, &meta, &limits, values.codes(), &ids).map_err(|e| fail(&e))?;
-        let idf = std::mem::take(&mut enc.idf);
-        let idf = match split {
-            true => FileBytes::from(Vec::new()),
-            false => kept(self.aside, idf),
+        let back = |idf: &[u8], idfmeta: &[u8], rows: std::ops::Range<usize>| {
+            let meta = parse_idfmeta(idfmeta).map_err(|e| fail(&e))?;
+            rows_read_back(idf, &meta, &limits, (values.codes(), rows), &ids).map_err(|e| fail(&e))
         };
+        let (idf, idfmeta) = (std::mem::take(&mut enc.idf), std::mem::take(&mut enc.idfmeta));
+        let mut same_ids = counts.len() == enc.partitions.len();
+        let first: md::PartitionSegments;
+        let mut split = None;
+        if counts.is_empty() {
+            same_ids = back(&idf, &idfmeta, 0..values.len())?;
+            first = md::PartitionSegments {
+                idf: kept(self.aside, idf),
+                idfmeta: idfmeta.into(),
+                segment_count: to_i64(s.segment_count()),
+                rows: to_i64(s.rows),
+            };
+        } else {
+            let mut made = Vec::with_capacity(counts.len());
+            let mut from = 0usize;
+            for (p, rows) in std::mem::take(&mut enc.partitions).into_iter().zip(parts) {
+                let to = from.saturating_add(rows);
+                same_ids = same_ids && back(&p.idf, &p.idfmeta, from..to)?;
+                from = to;
+                made.push(md::PartitionSegments {
+                    idf: kept(self.aside, p.idf),
+                    idfmeta: p.idfmeta.into(),
+                    segment_count: to_i64(p.segments.len() as u64),
+                    rows: to_i64(rows as u64),
+                });
+            }
+            first = made
+                .first()
+                .cloned()
+                .ok_or_else(|| fail(&"no partition was encoded"))?;
+            split = Some(made);
+        }
         let encoding = match s.kind {
             EncodingKind::Hash => ColumnEncoding::hash(s.storage_type),
             _ => ColumnEncoding::value(s.base_id, s.magnitude, s.storage_type),
@@ -2395,19 +2492,19 @@ impl<'e> Encoder<'e> {
             dictionary.file = None;
         }
         let storage = md::ColumnStorageData {
-            segment_count: to_i64(s.segment_count()),
+            segment_count: first.segment_count,
             dictionary,
             statistics: statistics(s),
             hierarchy,
-            idf,
-            idfmeta: enc.idfmeta.into(),
+            idf: first.idf,
+            idfmeta: first.idfmeta,
         };
         Ok(Encoded {
             storage: Some(storage),
             keys,
             ids,
             members,
-            split: None,
+            split,
             encoding,
         })
     }
@@ -2901,21 +2998,21 @@ fn row_ids(values: &CodedColumn, ids: &[u32]) -> Vec<u32> {
     values.codes().map_range(0, values.len(), id)
 }
 
-/// Whether an encoded column gives each row the data id (`ids`) of its code (`codes`): the
+/// Whether the segments `idf` give each of the rows `rows` of `codes` the data id (`ids`) of its code: the
 /// segments are decoded on the scan pool, each one's rows compared and dropped.
 fn rows_read_back(
     idf: &[u8],
     meta: &bicraft_vertipaq::ColumnMeta,
     limits: &bicraft_vertipaq::Limits,
-    codes: &Codes,
+    (codes, rows): (&Codes, std::ops::Range<usize>),
     ids: &[u32],
 ) -> Result<bool, bicraft_vertipaq::Error> {
-    if meta.row_count() != Some(codes.len() as u64) {
+    if meta.row_count() != Some(rows.len() as u64) {
         return Ok(false);
     }
     let blocks = bicraft_vertipaq::split_idf(idf, meta)?;
     let mut parts = Vec::with_capacity(blocks.len());
-    let mut from = 0usize;
+    let mut from = rows.start;
     for (seg, block) in meta.segments.iter().zip(&blocks) {
         let n = usize::try_from(seg.records).unwrap_or(usize::MAX);
         parts.push((seg, block, from, n));
@@ -2933,7 +3030,7 @@ fn rows_read_back(
         return Ok(false);
     };
     same.into_iter()
-        .try_fold(from == codes.len(), |all, one| Ok(all && one?))
+        .try_fold(from == rows.end, |all, one| Ok(all && one?))
 }
 
 /// The `.dictionary` file `file` back when it holds `texts`, each at the data id its code has in `ids`; `None`
@@ -3455,7 +3552,7 @@ mod tests {
         let pkg = crate::synthetic::pbix(&crate::synthetic::storage_database().unwrap()).unwrap();
         let part = pkg.get(crate::DATA_MODEL).unwrap();
         let editor = DataModelEditor::open(&part.data, &DataModelLimits::default()).unwrap();
-        let original = editor.stored.original().unwrap();
+        let original = editor.stored.original();
         let tables = md::tables_from_sqlitedb_all(original.sqlitedb().unwrap()).unwrap();
         let overlay = HashMap::new();
         let store = Store::new(&tables, &original, &overlay);
@@ -3664,8 +3761,9 @@ mod tests {
             let limits = bicraft_vertipaq::Limits::default();
             let ids = decode_data_ids(&enc.idf, &meta, &limits).unwrap();
             assert_eq!(row_ids(&values, &enc.ids), ids);
-            let rows_same =
-                |codes: &Codes, ids: &[u32]| rows_read_back(&enc.idf, &meta, &limits, codes, ids).unwrap();
+            let rows_same = |codes: &Codes, ids: &[u32]| {
+                rows_read_back(&enc.idf, &meta, &limits, (codes, 0..codes.len()), ids).unwrap()
+            };
             assert!(rows_same(values.codes(), &enc.ids));
             let dictionary = enc.dictionary.as_ref().map(|d| parse_dictionary(d).unwrap());
             let encoding = match enc.stats.kind {

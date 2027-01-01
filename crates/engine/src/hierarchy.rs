@@ -2,6 +2,7 @@
 //! a column from a calculated table. On a PBIX, `file.save` writes a new hierarchy's `U$` node
 //! table (`bicraft_pbix::structural`); on PBIP/PBIT it is an ordinary model edit.
 
+use bicraft_model::NameCase;
 use bicraft_model::{SemanticModel, Table};
 use serde_json::{Map, Value, json};
 
@@ -137,7 +138,7 @@ pub(crate) fn hierarchy_add(s: &mut Session, p: &Value) -> Result<Value, String>
             let c = t
                 .columns
                 .iter()
-                .find(|c| !c.is_row_number() && c.name.eq_ignore_ascii_case(column))
+                .find(|c| !c.is_row_number() && c.name.same_name(column))
                 .ok_or_else(|| crate::not_found::column(t, column))?;
             if !available_in_mdx(c) {
                 return Err(format!(
@@ -228,11 +229,7 @@ pub(crate) fn calculated_table_without(t: &Table, column: &str) -> Option<String
     let inferred = |c: &bicraft_model::Column| {
         c.extra.get("type").and_then(Value::as_str) == Some("calculatedTableColumn")
     };
-    if !t
-        .columns
-        .iter()
-        .any(|c| inferred(c) && c.name.eq_ignore_ascii_case(column))
-    {
+    if !t.columns.iter().any(|c| inferred(c) && c.name.same_name(column)) {
         return None;
     }
     let expression = p.expression.as_deref()?.trim();
@@ -240,7 +237,7 @@ pub(crate) fn calculated_table_without(t: &Table, column: &str) -> Option<String
     for c in t
         .columns
         .iter()
-        .filter(|c| inferred(c) && !c.name.eq_ignore_ascii_case(column))
+        .filter(|c| inferred(c) && !c.name.same_name(column))
     {
         let source = c
             .source_column

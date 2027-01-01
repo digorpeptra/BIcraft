@@ -4,7 +4,7 @@
 //! included), the same errors in cells, the same error that stops the query and the same count of
 //! evaluation steps. Blocks are tiny in tests, so these small tables cross many of them.
 
-mod pieces;
+pub(in crate::m) mod pieces;
 mod rowwise;
 
 use std::sync::{Arc, Mutex};

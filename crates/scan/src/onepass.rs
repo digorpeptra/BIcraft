@@ -1,5 +1,6 @@
-//! Rows filtered, dealt out to cells and added up in one pass over their blocks (`docs/dev/batch-evaluation.md`,
-//! "One pass"). The cell of a row is told by tables from what each column holds to a small number, its numbers by
+//! Rows filtered, dealt out to cells and added up in one pass over their blocks (`docs/dev/engine.md`,
+//! "One pass over the rows"). The cell of a row is told by tables from what each column holds to a small number, its
+//! numbers by
 //! tables or as they follow one another: nothing as long as the rows is written. Each worker has cells of its own,
 //! added together at the end; sums are exact, so that they do not depend on who read what.
 //!
@@ -27,6 +28,9 @@ const RARE: Seam = Seam::new("scan::onepass::RARE", 3).among(&[0, 1, 2, 4]);
 
 /// Where fewer than one row in so many is kept, the kept ones alone are unpacked.
 const ALONE: Seam = Seam::new("scan::onepass::ALONE", 8);
+
+/// Where no more than one row in so many is kept, the numbers that are made are made for each of them alone.
+const MADE_ALONE: Seam = Seam::new("scan::onepass::MADE_ALONE", 64);
 
 /// Small numbers by the place of a column's data ids, in as few bytes as they need.
 #[derive(Debug)]
@@ -322,6 +326,20 @@ impl<'a> Added<'a> {
                     rows.iter()
                         .map(|r| own.get(*r as usize).map_or(Added::NO_REAL, |x| x.to_bits())),
                 );
+            }
+            Added::MadeWhole(fill, _) if rows.len().saturating_mul(MADE_ALONE.get()) <= len => {
+                out.extend(rows.iter().map(|r| {
+                    let mut one = [Added::NO_WHOLE];
+                    fill(from.saturating_add(*r as usize), &mut one);
+                    one[0] as u64
+                }));
+            }
+            Added::Made(fill) if rows.len().saturating_mul(MADE_ALONE.get()) <= len => {
+                out.extend(rows.iter().map(|r| {
+                    let mut one = [0f64];
+                    fill(from.saturating_add(*r as usize), &mut one);
+                    one[0].to_bits()
+                }));
             }
             Added::MadeWhole(fill, _) => {
                 let mut some = [Added::NO_WHOLE; BLOCK];

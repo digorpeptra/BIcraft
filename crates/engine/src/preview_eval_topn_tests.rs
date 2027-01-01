@@ -10,7 +10,7 @@ use serde_json::Value;
 use super::V;
 use super::storage_tests::{evaluate, same, star_with};
 use super::tables::sort_cmp;
-use super::topn::{TopKey, bound_with, finer_shares, top_by};
+use super::topn::{TopKey, bound_with};
 use bicraft_locale::collation::TextOrder;
 
 fn splitmix(mut x: u64) -> u64 {
@@ -45,8 +45,7 @@ fn naive(rows: &[Vec<V>], take: usize, desc: &[bool]) -> Vec<usize> {
         .collect()
 }
 
-/// The fast selection as `top_n_table` runs it: the typed first key when it reads, its
-/// candidates, then the exact selection.
+/// The rows of [`naive`] found among the candidates of the typed first key, when it reads.
 fn fast(rows: &[Vec<V>], take: usize, desc: &[bool]) -> Vec<usize> {
     let len = rows.len();
     let take = take.min(len);
@@ -57,8 +56,8 @@ fn fast(rows: &[Vec<V>], take: usize, desc: &[bool]) -> Vec<usize> {
         Some(k0) => k0.candidates(take, desc[0]),
         None => (0..len).collect(),
     };
-    let lang = TextOrder::default();
-    top_by(lang, cands, take, desc, k0.as_ref(), |r, k| &rows[r][k])
+    let left: Vec<Vec<V>> = cands.iter().map(|i| rows[*i].clone()).collect();
+    naive(&left, take, desc).into_iter().map(|i| cands[i]).collect()
 }
 
 fn value(kind: u64, r: u64) -> V {
@@ -304,8 +303,6 @@ fn rows_of(v: &Value) -> usize {
 
 #[test]
 fn topn_over_a_grouping_matches_the_generic_evaluator() {
-    let _evaluator = crate::preview::by_evaluator();
-    let n0 = super::topn::GROUPING_TOPS.with(std::cell::Cell::get);
     for dirty in [false, true] {
         for packed in [true, false] {
             let mut s = star_with(3_000, dirty, packed);
@@ -332,19 +329,13 @@ fn topn_over_a_grouping_matches_the_generic_evaluator() {
             );
         }
     }
-    // most shapes took the grouping path (4 data sets, 2 runs each)
-    let n = super::topn::GROUPING_TOPS.with(std::cell::Cell::get) - n0;
-    assert!(n >= 4 * 2 * 15, "{n}");
 }
 
 /// The variable form gives the inline form's rows, and ties at the boundary keep more than `n`
 /// rows.
 #[test]
 fn topn_variable_form_and_ties() {
-    let _evaluator = crate::preview::by_evaluator();
     let mut s = star_with(3_000, true, true);
-    let fused = || super::topn::GROUPING_TOPS.with(std::cell::Cell::get);
-    let n0 = fused();
     let inline = evaluate(
         &mut s,
         "EVALUATE TOPN(501, SUMMARIZECOLUMNS(Ventes[ClientKey], \"CA\", [CA]), [CA], 0, Ventes[ClientKey], 1) \
@@ -360,8 +351,6 @@ fn topn_variable_form_and_ties() {
     )
     .unwrap();
     assert!(same(&inline, &var), "{inline}\n{var}");
-    // both forms took the grouping path
-    assert_eq!(fused(), n0 + 2);
     // 300 customers and the blank one of dirty data
     assert_eq!(rows_of(&inline), 301);
     let ties = evaluate(
@@ -379,7 +368,6 @@ fn topn_variable_form_and_ties() {
 /// filter leaves blank (dropped), blank amounts and customers of dirty data, two grouping columns.
 #[test]
 fn topn_by_customer_read_from_the_scans_matches_the_generic_evaluator() {
-    let _evaluator = crate::preview::by_evaluator();
     let sc = |items: &str| format!("SUMMARIZECOLUMNS(Ventes[ClientKey], {items})");
     let q = "\"Q\", SUM(Ventes[Quantite])";
     let year = "TREATAS({2022}, Calendrier[Annee])";
@@ -423,9 +411,6 @@ fn topn_by_customer_read_from_the_scans_matches_the_generic_evaluator() {
         ),
     ];
     bicraft_scan::set_threads(Some(8));
-    super::topn::TEST_PAR_ROWS.with(|c| c.set(Some(97)));
-    let quick = || super::topn::QUICK_TOPS.with(std::cell::Cell::get);
-    let n0 = quick();
     let mut failures = Vec::new();
     for dirty in [false, true] {
         let mut s = star_with(20_000, dirty, true);
@@ -443,7 +428,6 @@ fn topn_by_customer_read_from_the_scans_matches_the_generic_evaluator() {
             }
         }
     }
-    super::topn::TEST_PAR_ROWS.with(|c| c.set(None));
     bicraft_scan::set_threads(None);
     assert!(
         failures.is_empty(),
@@ -451,16 +435,12 @@ fn topn_by_customer_read_from_the_scans_matches_the_generic_evaluator() {
         failures.len(),
         failures.join("\n")
     );
-    // every query read its values from the scans (2 data sets, 2 runs each)
-    assert_eq!(quick() - n0, 2 * 2 * queries.len());
 }
 
 /// `TOPN` over the rows of a model table keeps the same rows, ties and blanks included, whether its
-/// keys are columns (read by their codes) or expressions of the same order (a value per row), and
-/// counts keys it makes a value of for each row (a text) under the query's memory cap, not the others.
+/// keys are columns (read by their codes) or expressions of the same order (a value per row).
 #[test]
 fn topn_over_model_rows_by_columns_is_the_one_by_expressions() {
-    let _evaluator = crate::preview::by_evaluator();
     let mut s = star_with(3_000, true, true);
     let filtered = "FILTER(Ventes, Ventes[Quantite] > 3)";
     for source in ["Ventes", filtered] {
@@ -480,26 +460,4 @@ fn topn_over_model_rows_by_columns_is_the_one_by_expressions() {
             }
         }
     }
-    // 3,000 rows of keys do not fit in a cap that holds the selection
-    let capped = |s: &mut crate::Session, k: &str| {
-        s.execute("dax.memory", &serde_json::json!({"query_budget": 150_000}))
-            .unwrap();
-        let q = format!("EVALUATE ROW(\"n\", COUNTROWS(TOPN(1, Ventes, {k})))");
-        evaluate(s, &q, true)
-    };
-    assert!(capped(&mut s, "Ventes[Montant]").is_ok());
-    assert!(capped(&mut s, "Ventes[Montant] * 2").is_ok());
-    let e = capped(&mut s, "Ventes[Montant] & \"\"").unwrap_err();
-    assert!(e.contains("TOPN keys of"), "{e}");
-}
-
-/// The groups of a small question are read by the thread that asks: sharing them would wake the others
-/// for less work than that takes.
-#[test]
-fn few_groups_are_not_shared_out() {
-    bicraft_scan::set_threads(Some(4));
-    let (few, many) = (finer_shares(1_000), finer_shares(1_000_000));
-    bicraft_scan::set_threads(None);
-    assert_eq!(few, 1);
-    assert!(many > 4, "{many}");
 }

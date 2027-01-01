@@ -23,7 +23,7 @@ that a model has no place for (its producer, its dates, the kinds of its connect
 The app says the same: the status bar gives the number of notes, and the **Import notes** dialog
 lists them with the places left out, in the window's language. It opens by itself once the file is
 read (after Get data for a `.pbids`) and again from the status bar or File › Info
-(`crates/ui/src/import_notes.rs`, from the snapshot's `import`, [view-snapshot.md](../dev/view-snapshot.md)).
+(`crates/ui/src/import_notes.rs`, from the snapshot's `import`, [interface.md](../dev/interface.md#names-and-lists-for-the-forms-and-the-panes)).
 `objects.import` answers with the same of its source (`source_read`), which the dialog lists too.
 
 A folder opens as the `model.json` or `queryMetadata.json` it holds, when it holds no Power BI
