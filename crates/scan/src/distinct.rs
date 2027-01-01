@@ -1,4 +1,4 @@
-//! The distinct values of each group (`docs/dev/storage-engine.md`, "Distinct counts"), three ways:
+//! The distinct values of each group (`docs/dev/engine.md`, "Distinct counts"), three ways:
 //!
 //! - [`distinct_bits`]: a bitmap of the column's values per group. A compressed column is read by
 //!   its data ids, without looking up each row's code. Bitmaps too large for a worker's cache are
@@ -223,11 +223,11 @@ fn lists(
     most: usize,
 ) -> Option<SparseDistinct> {
     if let Col::Packed(p) = values
-        && p.lut().len() <= card.saturating_mul(2).saturating_add(64)
+        && p.places() <= card.saturating_mul(2).saturating_add(64)
         && let Some(held) = p.value_ids()
     {
         // (one more: an id past the table, which reads as a blank)
-        let card = p.lut().len().saturating_add(1);
+        let card = p.places().saturating_add(1);
         let mut s = lists_in(sel, key, DataIds(p), card, most)?;
         s.blank_first(held);
         return Some(s);
@@ -604,11 +604,11 @@ const MARKED_ROWS: Seam =
 /// value of its own ([`Distinct::ids`]), of its codes otherwise. `None`: a worker failed.
 pub fn distinct_bits(sel: &Selection<'_>, key: &Key<'_>, values: Col<'_>, card: usize) -> Option<Distinct> {
     if let Col::Packed(p) = values
-        && p.lut().len() <= card.saturating_mul(2).saturating_add(64)
+        && p.places() <= card.saturating_mul(2).saturating_add(64)
         && let Some(held) = p.value_ids()
     {
         // (one more: an id past the table, which reads as a blank)
-        let mut d = marked(sel, key, DataIds(p), p.lut().len().saturating_add(1))?;
+        let mut d = marked(sel, key, DataIds(p), p.places().saturating_add(1))?;
         d.blank_first(held);
         return Some(d);
     }

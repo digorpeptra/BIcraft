@@ -14,7 +14,7 @@
 use std::time::Instant;
 
 use super::eval::Interp;
-use super::value::{Flow, Value};
+use super::value::Value;
 use super::{on_eval_thread, parsed, remote};
 use crate::{Error, SourceOptions, TableData};
 
@@ -130,16 +130,6 @@ fn checked(expression: &str, opts: &SourceOptions) -> Result<(), Error> {
     Ok(())
 }
 
-fn error(f: Flow) -> Error {
-    match f {
-        Flow::Fatal(e) => e,
-        Flow::Err(e) => Error::Evaluation {
-            reason: e.reason.clone(),
-            message: e.told(),
-        },
-    }
-}
-
 /// The folding of `expression` (the query at one step); `Err`: [`Folding::Unknown`], with the
 /// evaluation's error.
 pub fn probe(expression: &str, opts: &SourceOptions) -> Result<Probe, Error> {
@@ -169,7 +159,7 @@ pub fn probe(expression: &str, opts: &SourceOptions) -> Result<Probe, Error> {
                 native: None,
                 reason: Some("no source that folds: BIcraft's evaluator runs the query".into()),
             }),
-            Err(f) => Err(error(f)),
+            Err(f) => Err(super::flow_error(f)),
         }
     })
 }

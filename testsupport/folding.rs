@@ -1450,7 +1450,21 @@ fn window_step(r: &mut Rng, q: &mut Query, usable: &[Col]) -> bool {
         .iter()
         .filter(|c| matches!(c.kind, Kind::Whole | Kind::Id))
         .collect();
-    match r.below(7) {
+    match r.below(8) {
+        7 => {
+            let keys = q.sorted.iter().flat_map(|(k, _)| k).cloned().collect::<Vec<_>>();
+            let rest = usable.iter().filter(|c| !keys.contains(&c.name));
+            let of: Vec<Col> = rest.filter(|_| r.chance(60)).cloned().collect();
+            if of.is_empty() || !q.total() {
+                return false;
+            }
+            let named: Vec<String> = of.iter().map(|c| c.name.clone()).collect();
+            let way = if r.chance(50) { "Down" } else { "Up" };
+            q.steps.push(format!("Table.Fill{way}(@, {})", names(&named)));
+            for c in &of {
+                retype(q, &c.name, c.kind);
+            }
+        }
         0 | 1 => {
             // (few columns: rows that repeat)
             let mut kept: Vec<Col> = Vec::new();
@@ -1626,6 +1640,17 @@ fn join(r: &mut Rng, q: &mut Query, usable: &[Col]) -> bool {
         let k = constant(r, Kind::Whole);
         right = format!("Table.SelectRows({right}, each [rv] {} {k})", r.pick(COMPARISONS));
     }
+    // rows that are another query's
+    if r.chance(30) {
+        right = match r.below(4) {
+            0 => format!("Table.FirstN(Table.Sort({right}, {{{{\"rid\", Order.Descending}}}}), 90)"),
+            1 => format!("Table.ReplaceValue({right}, null, 7, Replacer.ReplaceValue, {{\"rv\"}})"),
+            2 => format!(
+                "Table.FillDown(Table.Sort({right}, {{{{\"rid\", Order.Ascending}}}}), {{\"rv\", \"rday\"}})"
+            ),
+            _ => format!("Table.Sort({right}, {{{{\"rv\", Order.Descending}}}})"),
+        };
+    }
     // the rows a join keeps or drops, and adds nothing to
     let keeps = r.chance(25);
     let kind = match r.below(if keeps { 4 } else { 9 }) {
@@ -1635,6 +1660,7 @@ fn join(r: &mut Rng, q: &mut Query, usable: &[Col]) -> bool {
         // (MySQL and MariaDB have none)
         1 if !q.plain || q.dialect == Dialect::Postgres => "JoinKind.FullOuter",
         1 => "JoinKind.Inner",
+        2 if r.chance(40) => "JoinKind.RightAnti",
         2 => "JoinKind.RightOuter",
         _ => "JoinKind.LeftOuter",
     };
@@ -1646,6 +1672,24 @@ fn join(r: &mut Rng, q: &mut Query, usable: &[Col]) -> bool {
     ));
     if keeps {
         q.steps.push("Table.RemoveColumns(@, {\"j\"})".into());
+        q.sorted = None;
+        return true;
+    }
+    if (kind.ends_with("LeftOuter") || kind.ends_with("Inner")) && r.chance(25) {
+        q.steps.push(
+                "Table.AggregateTableColumn(@, \"j\", {{\"rv\", List.Sum, \"Sum of rv\"}, {\"rv\", List.NonNullCount, \"values\"}, \
+                 {\"rid\", List.Count, \"rows\"}, {\"rday\", List.Max, \"last\"}, {\"rm\", List.Min, \"least\"}})"
+                    .into(),
+            );
+        for (n, kind) in [
+            ("Sum of rv", Kind::Whole),
+            ("values", Kind::Whole),
+            ("rows", Kind::Whole),
+            ("last", Kind::Date),
+            ("least", Kind::Decimal),
+        ] {
+            q.cols.push(Col::new(n, kind, None));
+        }
         q.sorted = None;
         return true;
     }
@@ -1770,7 +1814,8 @@ fn same_cell(a: &CellValue, b: &CellValue, apart: f64) -> bool {
         (CellValue::DateTime(x), CellValue::DateTime(y)) => x == y,
         // the comparison comes first where one side holds a whole number, the other a double
         _ if apart > 0.0 => match (number(a), number(b)) {
-            (Some(x), Some(y)) => (x - y).abs() <= apart,
+            // (the last digits of two large ones are as far apart as they are large)
+            (Some(x), Some(y)) => (x - y).abs() <= apart.max(x.abs().max(y.abs()) * 1e-15),
             (None, None) => a == b,
             _ => false,
         },
@@ -1925,9 +1970,6 @@ const fn but(but: &'static [Dialect], d: Dialog) -> Dialog {
     Dialog { but, ..d }
 }
 
-/// Only PostgreSQL, MySQL and MariaDB read the rows of a query as a table.
-const ROWS: &[Dialect] = &[Dialect::SqlServer];
-
 const fn ordered(d: Dialog) -> Dialog {
     Dialog { ordered: true, ..d }
 }
@@ -2008,19 +2050,16 @@ const DIALOGS: &[Dialog] = &[
         Some(false),
         &["Table.Group(@, {\"n\"}, {{\"R\", each List.Sum([d]), Currency.Type}})"],
     ),
-    but(
-        &[Dialect::SqlServer],
-        apart(
-            &[("Mean", 1e-9), ("Mean m", 1e-2), ("Mean d", 1e-6)],
-            dialog(
-                "group by: average",
-                Some(true),
-                &[
-                    "Table.Group(@, {\"day\"}, {{\"Mean\", each List.Average([s]), type nullable number}, \
-                   {\"Mean m\", each List.Average([m]), type nullable number}, \
-                   {\"Mean d\", each List.Average([d]), type nullable number}})",
-                ],
-            ),
+    apart(
+        &[("Mean", 1e-9), ("Mean m", 1e-2), ("Mean d", 1e-6)],
+        dialog(
+            "group by: average",
+            Some(true),
+            &[
+                "Table.Group(@, {\"day\"}, {{\"Mean\", each List.Average([s]), type nullable number}, \
+               {\"Mean m\", each List.Average([m]), type nullable number}, \
+               {\"Mean d\", each List.Average([d]), type nullable number}})",
+            ],
         ),
     ),
     // its last digits are the source's, which a load to currency would round
@@ -2043,16 +2082,13 @@ const DIALOGS: &[Dialog] = &[
             ],
         ),
     ),
-    but(
-        ROWS,
-        dialog(
-            "group by: count distinct rows",
-            Some(true),
-            &[
-                "Table.SelectColumns(@, {\"n\", \"s\"})",
-                "Table.Group(@, {\"n\"}, {{\"Count\", each Table.RowCount(Table.Distinct(_)), Int64.Type}})",
-            ],
-        ),
+    dialog(
+        "group by: count distinct rows",
+        Some(true),
+        &[
+            "Table.SelectColumns(@, {\"n\", \"s\"})",
+            "Table.Group(@, {\"n\"}, {{\"Count\", each Table.RowCount(Table.Distinct(_)), Int64.Type}})",
+        ],
     ),
     dialog(
         "group by: all rows, expanded",
@@ -2064,28 +2100,22 @@ const DIALOGS: &[Dialog] = &[
         ],
     ),
     // (the window writes no condition on the keys: two nulls match in M)
-    but(
-        ROWS,
-        dialog(
-            "merge, left outer",
-            Some(true),
-            &[
-                "Table.NestedJoin(@, {\"n\"}, $B, {\"rn\"}, \"j\", JoinKind.LeftOuter)",
-                "Table.ExpandTableColumn(@, \"j\", {\"rid\", \"rv\"}, {\"j.rid\", \"j.rv\"})",
-            ],
-        ),
+    dialog(
+        "merge, left outer",
+        Some(true),
+        &[
+            "Table.NestedJoin(@, {\"n\"}, $B, {\"rn\"}, \"j\", JoinKind.LeftOuter)",
+            "Table.ExpandTableColumn(@, \"j\", {\"rid\", \"rv\"}, {\"j.rid\", \"j.rv\"})",
+        ],
     ),
-    but(
-        ROWS,
-        dialog(
-            "merge, a column named as one removed",
-            Some(true),
-            &[
-                "Table.SelectColumns(@, {\"id\", \"n\"})",
-                "Table.NestedJoin(@, {\"n\"}, Table.SelectRows($B, each [rn] <> null), {\"rn\"}, \"j\", JoinKind.LeftOuter)",
-                "Table.ExpandTableColumn(@, \"j\", {\"rv\"}, {\"s\"})",
-            ],
-        ),
+    dialog(
+        "merge, a column named as one removed",
+        Some(true),
+        &[
+            "Table.SelectColumns(@, {\"id\", \"n\"})",
+            "Table.NestedJoin(@, {\"n\"}, Table.SelectRows($B, each [rn] <> null), {\"rn\"}, \"j\", JoinKind.LeftOuter)",
+            "Table.ExpandTableColumn(@, \"j\", {\"rv\"}, {\"s\"})",
+        ],
     ),
     dialog(
         "merge, the other table without its null keys",
@@ -2104,19 +2134,16 @@ const DIALOGS: &[Dialog] = &[
             "Table.Group(@, {\"j.rv\"}, {{\"Count\", each Table.RowCount(_), Int64.Type}, {\"Sum\", each List.Sum([s]), type nullable number}})",
         ],
     ),
-    but(
-        ROWS,
-        dialog(
-            "merge, inner",
-            Some(true),
-            &[
-                "Table.NestedJoin(@, {\"day\"}, $B, {\"rday\"}, \"j\", JoinKind.Inner)",
-                "Table.ExpandTableColumn(@, \"j\", {\"rid\"}, {\"j.rid\"})",
-            ],
-        ),
+    dialog(
+        "merge, inner",
+        Some(true),
+        &[
+            "Table.NestedJoin(@, {\"day\"}, $B, {\"rday\"}, \"j\", JoinKind.Inner)",
+            "Table.ExpandTableColumn(@, \"j\", {\"rid\"}, {\"j.rid\"})",
+        ],
     ),
     but(
-        &[Dialect::SqlServer, Dialect::MySql, Dialect::MariaDb],
+        &[Dialect::MySql, Dialect::MariaDb],
         dialog(
             "merge, full outer",
             Some(true),
@@ -2126,47 +2153,71 @@ const DIALOGS: &[Dialog] = &[
             ],
         ),
     ),
-    but(
-        ROWS,
-        dialog(
-            "merge, left anti",
-            Some(true),
-            &[
-                "Table.NestedJoin(@, {\"n\"}, $B, {\"rn\"}, \"j\", JoinKind.LeftAnti)",
-                "Table.RemoveColumns(@, {\"j\"})",
-            ],
-        ),
+    dialog(
+        "merge, left anti",
+        Some(true),
+        &[
+            "Table.NestedJoin(@, {\"n\"}, $B, {\"rn\"}, \"j\", JoinKind.LeftAnti)",
+            "Table.RemoveColumns(@, {\"j\"})",
+        ],
     ),
-    but(
-        ROWS,
-        dialog(
-            "merge, right outer, after a filter",
-            Some(true),
-            &[
-                "Table.SelectRows(@, each [s] > 0)",
-                "Table.NestedJoin(@, {\"n\"}, $B, {\"rn\"}, \"j\", JoinKind.RightOuter)",
-                "Table.ExpandTableColumn(@, \"j\", {\"rid\", \"rn\"}, {\"j.rid\", \"j.rn\"})",
-            ],
-        ),
+    dialog(
+        "merge, right anti",
+        Some(true),
+        &[
+            "Table.NestedJoin(@, {\"n\"}, Table.SelectRows($B, each [rn] <> null), {\"rn\"}, \"j\", JoinKind.RightAnti)",
+            "Table.ExpandTableColumn(@, \"j\", {\"rid\", \"rn\"}, {\"j.rid\", \"j.rn\"})",
+        ],
     ),
-    but(
-        ROWS,
-        dialog(
-            "a filter and a grouping of the first rows",
-            Some(true),
-            &[
-                "Table.FirstN(@, 1000)",
-                "Table.SelectRows(@, each [s] > 0)",
-                "Table.Group(@, {\"n\"}, {{\"Rows\", each Table.RowCount(_), Int64.Type}, {\"Sum\", each List.Sum([s]), type number}})",
-            ],
-        ),
+    dialog(
+        "group by, then a total removed",
+        Some(true),
+        &[
+            "Table.Group(@, {\"n\"}, {{\"Rows\", each Table.RowCount(_), Int64.Type}, {\"Sum\", each List.Sum([s]), type number}})",
+            "Table.RemoveColumns(@, {\"Rows\"})",
+        ],
+    ),
+    dialog(
+        "merge, right outer, after a filter",
+        Some(true),
+        &[
+            "Table.SelectRows(@, each [s] > 0)",
+            "Table.NestedJoin(@, {\"n\"}, $B, {\"rn\"}, \"j\", JoinKind.RightOuter)",
+            "Table.ExpandTableColumn(@, \"j\", {\"rid\", \"rn\"}, {\"j.rid\", \"j.rn\"})",
+        ],
+    ),
+    dialog(
+        "a filter and a grouping of the first rows",
+        Some(true),
+        &[
+            "Table.FirstN(@, 1000)",
+            "Table.SelectRows(@, each [s] > 0)",
+            "Table.Group(@, {\"n\"}, {{\"Rows\", each Table.RowCount(_), Int64.Type}, {\"Sum\", each List.Sum([s]), type number}})",
+        ],
     ),
     dialog(
         "merge, aggregated",
-        Some(false),
+        Some(true),
         &[
             "Table.NestedJoin(@, {\"n\"}, $B, {\"rn\"}, \"j\", JoinKind.LeftOuter)",
             "Table.AggregateTableColumn(@, \"j\", {{\"rv\", List.Sum, \"Sum of rv\"}, {\"rid\", List.NonNullCount, \"Count of rid\"}})",
+        ],
+    ),
+    dialog(
+        "merge with groups",
+        Some(true),
+        &[
+            "Table.NestedJoin(@, {\"n\"}, Table.Group($B, {\"rn\"}, {{\"Rows\", each Table.RowCount(_), Int64.Type}, {\"Sum\", each List.Sum([rv]), type nullable number}}), {\"rn\"}, \"j\", JoinKind.LeftOuter)",
+            "Table.ExpandTableColumn(@, \"j\", {\"Rows\", \"Sum\"}, {\"j.Rows\", \"j.Sum\"})",
+        ],
+    ),
+    dialog(
+        "group by, then a merge",
+        Some(true),
+        &[
+            "Table.Group(@, {\"n\"}, {{\"Rows\", each Table.RowCount(_), Int64.Type}, {\"Sum\", each List.Sum([s]), type number}})",
+            "Table.NestedJoin(@, {\"n\"}, $B, {\"rn\"}, \"j\", JoinKind.LeftOuter)",
+            "Table.ExpandTableColumn(@, \"j\", {\"rid\", \"rday\"}, {\"j.rid\", \"j.rday\"})",
         ],
     ),
     dialog("append", Some(true), &["Table.Combine({@, $C})"]),
@@ -2190,14 +2241,23 @@ const DIALOGS: &[Dialog] = &[
              List.Distinct(Table.TransformColumnTypes(@, {{\"n\", type text}}, \"en-US\")[n]), \"n\", \"s\")",
         ],
     ),
+    dialog(
+        "unpivot columns",
+        Some(true),
+        &[
+            "Table.SelectColumns(@, {\"id\", \"n\", \"s\"})",
+            "Table.Unpivot(@, {\"n\", \"s\"}, \"Attribute\", \"Value\")",
+        ],
+    ),
+    // (SQL Server gives decimals of several scales one, which rounds them)
     but(
-        ROWS,
+        &[Dialect::SqlServer],
         dialog(
-            "unpivot columns",
+            "unpivot decimals",
             Some(true),
             &[
-                "Table.SelectColumns(@, {\"id\", \"n\", \"s\"})",
-                "Table.Unpivot(@, {\"n\", \"s\"}, \"Attribute\", \"Value\")",
+                "Table.SelectColumns(@, {\"id\", \"m\", \"w\"})",
+                "Table.Unpivot(@, {\"m\", \"w\"}, \"Attribute\", \"Value\")",
             ],
         ),
     ),
@@ -2217,32 +2277,23 @@ const DIALOGS: &[Dialog] = &[
             "Table.FirstN(@, 7)",
         ],
     )),
-    ordered(but(
-        ROWS,
-        dialog(
-            "keep bottom rows",
-            Some(true),
-            &["Table.Sort(@, {{\"id\", Order.Ascending}})", "Table.LastN(@, 7)"],
-        ),
+    ordered(dialog(
+        "keep bottom rows",
+        Some(true),
+        &["Table.Sort(@, {{\"id\", Order.Ascending}})", "Table.LastN(@, 7)"],
     )),
-    ordered(but(
-        ROWS,
-        dialog(
-            "keep a range of rows",
-            Some(true),
-            &[
-                "Table.Sort(@, {{\"id\", Order.Ascending}})",
-                "Table.Range(@, 4, 9)",
-            ],
-        ),
+    ordered(dialog(
+        "keep a range of rows",
+        Some(true),
+        &[
+            "Table.Sort(@, {{\"id\", Order.Ascending}})",
+            "Table.Range(@, 4, 9)",
+        ],
     )),
-    ordered(but(
-        ROWS,
-        dialog(
-            "remove top rows",
-            Some(true),
-            &["Table.Sort(@, {{\"id\", Order.Ascending}})", "Table.Skip(@, 150)"],
-        ),
+    ordered(dialog(
+        "remove top rows",
+        Some(true),
+        &["Table.Sort(@, {{\"id\", Order.Ascending}})", "Table.Skip(@, 150)"],
     )),
     ordered(dialog(
         "remove alternate rows",
@@ -2254,25 +2305,22 @@ const DIALOGS: &[Dialog] = &[
     )),
     // (MySQL's logical columns hold numbers, which two of them may differ by)
     but(
-        &[Dialect::SqlServer, Dialect::MySql, Dialect::MariaDb],
+        &[Dialect::MySql, Dialect::MariaDb],
         dialog(
             "remove duplicates",
             Some(true),
             &["Table.SelectColumns(@, {\"n\", \"ok\"})", "Table.Distinct(@)"],
         ),
     ),
-    but(
-        ROWS,
-        dialog(
-            "remove duplicates, then a filter and a sort",
-            Some(true),
-            &[
-                "Table.SelectColumns(@, {\"n\", \"day\"})",
-                "Table.Distinct(@)",
-                "Table.SelectRows(@, each [n] <> 7)",
-                "Table.Sort(@, {{\"n\", Order.Descending}})",
-            ],
-        ),
+    dialog(
+        "remove duplicates, then a filter and a sort",
+        Some(true),
+        &[
+            "Table.SelectColumns(@, {\"n\", \"day\"})",
+            "Table.Distinct(@)",
+            "Table.SelectRows(@, each [n] <> 7)",
+            "Table.Sort(@, {{\"n\", Order.Descending}})",
+        ],
     ),
     ordered(dialog(
         "remove duplicates of a column",
@@ -2284,7 +2332,7 @@ const DIALOGS: &[Dialog] = &[
     )),
     dialog(
         "keep duplicates",
-        Some(false),
+        Some(true),
         &[
             "let columnNames = {\"n\", \"s\"}, addCount = Table.Group(@, columnNames, {{\"Count\", Table.RowCount, type number}}), \
              selectDuplicates = Table.SelectRows(addCount, each [Count] > 1), \
@@ -2317,25 +2365,30 @@ const DIALOGS: &[Dialog] = &[
         Some(false),
         &["Table.ReplaceValue(@, \"a\", \"o\", Replacer.ReplaceText, {\"t\", \"e\"})"],
     ),
-    but(
-        ROWS,
-        dialog(
-            "replace a value",
-            Some(true),
-            &["Table.ReplaceValue(@, null, 0, Replacer.ReplaceValue, {\"n\", \"m\"})"],
-        ),
+    dialog(
+        "replace a value",
+        Some(true),
+        &["Table.ReplaceValue(@, null, 0, Replacer.ReplaceValue, {\"n\", \"m\"})"],
     ),
     ordered(dialog(
         "fill down",
-        Some(false),
+        Some(true),
         &[
             "Table.Sort(@, {{\"id\", Order.Ascending}})",
-            "Table.FillDown(@, {\"n\", \"t\", \"day\"})",
+            "Table.FillDown(@, {\"n\", \"day\", \"m\"})",
+        ],
+    )),
+    ordered(dialog(
+        "fill down a text",
+        None,
+        &[
+            "Table.Sort(@, {{\"id\", Order.Descending}})",
+            "Table.FillDown(@, {\"t\", \"e\", \"ok\", \"f\"})",
         ],
     )),
     ordered(dialog(
         "fill up",
-        Some(false),
+        Some(true),
         &[
             "Table.Sort(@, {{\"id\", Order.Ascending}})",
             "Table.FillUp(@, {\"s\", \"m\"})",
@@ -2355,11 +2408,12 @@ const DIALOGS: &[Dialog] = &[
 /// those the documentation says it does; what differs.
 pub fn dialogs(server: &Server<'_>) -> Vec<String> {
     let mut failed = Vec::new();
-    // (a date of a SQLite file is a text)
-    let dates = |d: &Dialog| d.steps.iter().any(|s| s.contains("type nullable date"));
+    // (a date of a SQLite file is a text, and it has no decimal)
+    let beyond = |s: &&str| s.contains("type nullable date") || s.contains("\"w\"");
+    let beyond_sqlite = |d: &Dialog| d.steps.iter().any(beyond);
     for d in DIALOGS
         .iter()
-        .filter(|d| server.dialect != Dialect::Sqlite || !dates(d))
+        .filter(|d| server.dialect != Dialect::Sqlite || !beyond_sqlite(d))
     {
         let cols = d.apart.iter().map(|(name, by)| Col {
             apart: *by,
@@ -2438,6 +2492,13 @@ fn odd_doubles(server: &Server<'_>) -> Vec<String> {
             false,
         ));
     }
+    // (each row with the rows of an equal double: two zeros are one key)
+    steps.push((
+        "Table.Group(Table.ExpandTableColumn(Table.NestedJoin(@, {\"x\"}, Table.SelectRows(@, each [x] <> null), {\"x\"}, \
+         \"j\", JoinKind.LeftOuter), \"j\", {\"id\"}, {\"other\"}), {\"id\"}, {{\"Rows\", each Table.RowCount(_), Int64.Type}})"
+            .into(),
+        false,
+    ));
     let mut failed = Vec::new();
     for (step, ordered) in steps {
         let q = Query {

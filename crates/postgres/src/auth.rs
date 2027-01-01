@@ -31,11 +31,7 @@ pub fn md5_password(user: &str, password: &str, salt: [u8; 4]) -> String {
 }
 
 fn sha512_hex(data: &[u8]) -> String {
-    digest::digest(&digest::SHA512, data)
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    bicraft_env::encode::hex(digest::digest(&digest::SHA512, data).as_ref())
 }
 
 /// Vertica's SHA-512 answer (its authentication codes `65536` and `66048`; vertica-python,

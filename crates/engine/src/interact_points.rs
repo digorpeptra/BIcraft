@@ -25,7 +25,12 @@ pub(crate) fn listed(s: &Session, view: &Interactions, p: &Value) -> Result<Opti
     if s.conceals(v) {
         return Err(crate::snapshot::CONCEALED.into());
     }
-    let data = crate::preview::shown_data(s, report, page, v);
+    // (a part of a visual of many points: its rows are among those the data does not give)
+    let part = crate::preview::scatter::part_rows(s, report, page, v, set);
+    let (named, data) = match part {
+        Some((named, d)) => (Some(named), std::sync::Arc::new(d)),
+        None => (None, crate::preview::shown_data(s, report, page, v)),
+    };
     if data.get("status").and_then(Value::as_str) != Some("ok") {
         let why = data.get("reason").and_then(Value::as_str).unwrap_or_default();
         return Err(format!("the rows of the mark could not be read again: {why}"));
@@ -35,17 +40,57 @@ pub(crate) fn listed(s: &Session, view: &Interactions, p: &Value) -> Result<Opti
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
-    // (the renderer reads no more of them)
-    let rows = rows.get(..bicraft_render::cuts::MAX_ROWS).unwrap_or(rows);
-    let points = bicraft_render::row_set::points(set, rows)?;
+    let points = match &named {
+        Some(_) => part_points(&data, v, rows),
+        // (the renderer reads no more of them)
+        None => {
+            let rows = rows.get(..bicraft_render::cuts::MAX_ROWS).unwrap_or(rows);
+            bicraft_render::row_set::points(set, rows)?
+        }
+    };
     if points.is_empty() {
         return Err("the mark stands for no row".into());
     }
     let mut out = p.clone();
     if let Some(o) = out.as_object_mut() {
+        if let (Some(named), Some(first)) = (&named, points.first()) {
+            o.insert("point".into(), first.clone());
+            o.insert("part".into(), named.clone());
+        }
         o.insert("points".into(), Value::Array(points));
     }
     Ok(Some(out))
+}
+
+/// The points of `rows`, the rows of a part of scatter chart or histogram `v`: their values in its grouping columns but X, Y
+/// and Size, a point once.
+fn part_points(data: &Value, v: &bicraft_report::Visual, rows: &[Value]) -> Vec<Value> {
+    let columns = data.get("columns").and_then(Value::as_array);
+    let groups: Vec<usize> = columns
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, c)| c.get("kind").and_then(Value::as_str) == Some("column"))
+        .map(|(i, _)| i)
+        .filter(|i| {
+            let role = v
+                .fields
+                .get(*i)
+                .map(|b| b.role.to_ascii_lowercase())
+                .unwrap_or_default();
+            !["x", "y", "size"].contains(&role.as_str())
+        })
+        .collect();
+    let mut seen = HashSet::new();
+    let point = |r: &Value| -> Value {
+        let of = |c: &usize| serde_json::json!({"c": c, "v": r.get(*c).cloned().unwrap_or(Value::Null)});
+        groups.iter().map(of).collect()
+    };
+    rows.iter()
+        .filter(|_| !groups.is_empty())
+        .map(point)
+        .filter(|p| seen.insert(p.to_string()))
+        .collect()
 }
 
 /// What tells a value of a point from another, as [`super::same_value`] compares them.

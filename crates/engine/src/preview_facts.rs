@@ -1,4 +1,4 @@
-//! What is known of a column until its data change (`docs/dev/storage-engine.md`, "Facts of a column", G952): what it
+//! What is known of a column until its data change (`docs/dev/engine.md`, "Facts of a column", G952): what it
 //! adds up to over every row, its average, its median, how many values and blanks it has. Imported data change
 //! only when they are refreshed, so a question over the whole column is answered once.
 //!
@@ -376,6 +376,18 @@ impl State {
         read.chain(loaded).collect()
     }
 
+    /// Writes the facts of the stored data that the session's questions found, for a command that ends after its answer:
+    /// it reads what they were found of no further.
+    pub(super) fn write_facts(&mut self, s: &Session) {
+        if !on() || self.security.is_some() || self.dq_model.is_some() {
+            return;
+        }
+        let earlier = self
+            .earlier_facts(s)
+            .filter(|_| matches!(self.store_unchecked(), Some(None)));
+        save(earlier.as_deref(), &self.columns_read());
+    }
+
     /// Makes the facts of the columns read since the last time and writes those of the stored data, on a thread that
     /// gives way to every question.
     pub(super) fn work_on_facts(&mut self, s: &Session) {
@@ -421,16 +433,34 @@ impl Read {
                 .upgrade()
                 .is_some_and(|d| !d.derived.facts().filled.load(Ordering::Relaxed))
         };
-        while waits() && !idle() {
-            std::thread::sleep(PAUSE);
+        loop {
+            while waits() && !idle() {
+                std::thread::sleep(PAUSE);
+            }
+            let Some(d) = self.data.upgrade() else {
+                return false;
+            };
+            let facts = d.derived.facts();
+            if facts.filled.swap(true, Ordering::Relaxed) {
+                return false;
+            }
+            if let Some(new) = self.fill_while(&d, &facts, idle, memory) {
+                return new;
+            }
+            // (somebody asks for something: begun again after it)
+            facts.filled.store(false, Ordering::Relaxed);
         }
-        let Some(d) = self.data.upgrade() else {
-            return false;
-        };
-        let facts = d.derived.facts();
-        if facts.filled.swap(true, Ordering::Relaxed) {
-            return false;
-        }
+    }
+
+    /// [`Read::fill`] as long as the session is idle, looked at every few thousand rows: neither a frame of the window
+    /// nor a question waits for a whole column. `None`: it is not any more.
+    fn fill_while(
+        &self,
+        d: &ColData,
+        facts: &Facts,
+        idle: &impl Fn() -> bool,
+        memory: &'static bicraft_mem::Pool,
+    ) -> Option<bool> {
         let values = d.values.len_at_most();
         // (values nobody read yet are not read for this, nor segments read on demand to spare the memory)
         let packed = d.codes.as_packed();
@@ -439,15 +469,15 @@ impl Read {
             || d.values.unread() > 0
             || !d.only_numbers()
         {
-            return false;
+            return Some(false);
         }
         let mut held = memory.empty(bicraft_mem::Class::Background);
         if held.grow(values.saturating_mul(24), None, &mut |_| 0).is_err() {
-            return false;
+            return Some(false);
         }
-        pool::set_background(Some(bicraft_scan::configured_threads()));
+        let mut goes_on = || idle();
         let counts = match packed {
-            Some(packed) => packed.counts_parallel(d.values.len(), bicraft_scan::configured_threads()),
+            Some(packed) => packed.counts_while(d.values.len(), &mut goes_on)?,
             None => {
                 let mut counts = vec![0u64; d.values.len()];
                 for code in d.codes.iter() {
@@ -458,16 +488,17 @@ impl Read {
                 counts
             }
         };
-        let found = facts_of_counts(&d, &counts);
+        pool::set_background(Some(bicraft_scan::configured_threads()));
+        let found = facts_of_counts(d, &counts, &mut goes_on);
         pool::set_background(None);
+        let found = found?;
         // (its values could not be read: nothing is known)
         if d.values.failure().is_some() || counts.iter().fold(0u64, |a, n| a.saturating_add(*n)) != self.rows
         {
-            return false;
+            return Some(false);
         }
-        found
-            .into_iter()
-            .fold(false, |new, (agg, v)| facts.hold(agg, v) || new)
+        let hold = |new, (agg, v)| facts.hold(agg, v) || new;
+        Some(found.into_iter().fold(false, hold))
     }
 }
 
@@ -489,6 +520,28 @@ pub(super) fn fill_tables(
     for c in columns.collect::<Vec<_>>() {
         c.fill(idle, memory);
     }
+}
+
+/// Writes what is known of a column whose rows are kept with it ([`super::kept`]).
+pub(super) fn write_with(w: &mut Out<impl std::io::Write>, d: &ColData) -> std::io::Result<()> {
+    let known = d.derived.facts().lock().clone();
+    write_known(w, if on() { &known } else { &[] })
+}
+
+/// What [`write_with`] wrote of a column of `rows` rows.
+pub(super) fn read_with(r: &mut In<impl std::io::Read>, rows: usize) -> Option<Vec<(Agg, V)>> {
+    read_known(r, rows as u64)
+}
+
+/// Has the column `d`, just read back, know `known` again.
+pub(super) fn know_again(d: &ColData, known: Vec<(Agg, V)>) {
+    let facts = d.derived.facts();
+    // (those made behind end with this one)
+    let filled = known.iter().any(|(agg, _)| *agg == Agg::CountBlank);
+    for (agg, v) in known {
+        facts.hold(agg, v);
+    }
+    facts.filled.store(filled, Ordering::Relaxed);
 }
 
 /// Writes the facts of `columns` with those an earlier session kept, when there are new ones. A failure only means
@@ -543,29 +596,35 @@ fn write_to(path: &Path, place: &Place, columns: &Columns) -> std::io::Result<()
     w.bytes(MAGIC)?;
     w.u64(columns.len() as u64)?;
     for ((table, column), (rows, facts)) in columns {
-        // (an amount past the largest one is added up again)
-        let facts: Vec<_> = facts.iter().filter(|(_, v)| !matches!(v, V::Large(_))).collect();
         w.str(table)?;
         w.str(column)?;
         w.u64(*rows)?;
-        w.u64(facts.len() as u64)?;
-        for (agg, v) in facts {
-            let (tag, k) = tag_of(*agg);
-            w.u64(tag)?;
-            w.u64(k)?;
-            let (tag, bits) = match v {
-                V::Num(x) => (1, x.to_bits()),
-                V::Whole(n) => (2, *n as u64),
-                V::Cur(n) => (3, *n as u64),
-                V::Date(x) => (4, x.to_bits()),
-                V::Bool(b) => (5, u64::from(*b)),
-                V::Blank | V::Text(_) | V::Large(_) => (0, 0),
-            };
-            w.u64(tag)?;
-            w.u64(bits)?;
-        }
+        write_known(&mut w, facts)?;
     }
     w.finish()?.flush()
+}
+
+/// Writes the facts of one column.
+fn write_known(w: &mut Out<impl std::io::Write>, facts: &[(Agg, V)]) -> std::io::Result<()> {
+    // (an amount past the largest one is added up again)
+    let facts: Vec<_> = facts.iter().filter(|(_, v)| !matches!(v, V::Large(_))).collect();
+    w.u64(facts.len() as u64)?;
+    for (agg, v) in facts {
+        let (tag, k) = tag_of(*agg);
+        w.u64(tag)?;
+        w.u64(k)?;
+        let (tag, bits) = match v {
+            V::Num(x) => (1, x.to_bits()),
+            V::Whole(n) => (2, *n as u64),
+            V::Cur(n) => (3, *n as u64),
+            V::Date(x) => (4, x.to_bits()),
+            V::Bool(b) => (5, u64::from(*b)),
+            V::Blank | V::Text(_) | V::Large(_) => (0, 0),
+        };
+        w.u64(tag)?;
+        w.u64(bits)?;
+    }
+    Ok(())
 }
 
 /// The facts kept at `path`; `None`: there is no such file, or it is not what was written, and is removed.
@@ -601,41 +660,47 @@ fn read_from(r: &mut In<impl std::io::Read>) -> Option<Columns> {
     for _ in 0..n {
         let key = (r.str()?, r.str()?);
         let rows = r.u64()?;
-        let count = r.count(32).filter(|n| *n <= MOST)?;
-        let mut facts: Vec<(Agg, V)> = Vec::with_capacity(count);
-        for _ in 0..count {
-            let agg = agg_of(r.u64()?, r.u64()?)?;
-            let (tag, bits) = (r.u64()?, r.u64()?);
-            let finite = |x: f64| x.is_finite().then_some(x);
-            let v = match tag {
-                0 if bits == 0 => V::Blank,
-                1 => V::Num(finite(f64::from_bits(bits))?),
-                2 => V::whole(bits as i64),
-                3 => V::Cur(bits as i64),
-                4 => V::Date(finite(f64::from_bits(bits))?),
-                5 if bits < 2 => V::Bool(bits == 1),
-                _ => return None,
-            };
-            // (rows are counted: no more than there are)
-            let counts = matches!(
-                agg,
-                Agg::Count | Agg::CountBlank | Agg::Distinct | Agg::DistinctNoBlank | Agg::CountRows
-            );
-            let fits = match &v {
-                V::Blank => true,
-                V::Num(x) => *x >= 1.0 && x.fract() == 0.0 && *x <= rows as f64,
-                _ => false,
-            };
-            if (counts && !fits) || facts.iter().any(|(a, _)| *a == agg) {
-                return None;
-            }
-            facts.push((agg, v));
-        }
+        let facts = read_known(r, rows)?;
         if columns.insert(key, (rows, facts)).is_some() {
             return None;
         }
     }
     Some(columns)
+}
+
+/// The facts of one column of `rows` rows, as [`write_known`] wrote them.
+fn read_known(r: &mut In<impl std::io::Read>, rows: u64) -> Option<Vec<(Agg, V)>> {
+    let count = r.count(32).filter(|n| *n <= MOST)?;
+    let mut facts: Vec<(Agg, V)> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let agg = agg_of(r.u64()?, r.u64()?)?;
+        let (tag, bits) = (r.u64()?, r.u64()?);
+        let finite = |x: f64| x.is_finite().then_some(x);
+        let v = match tag {
+            0 if bits == 0 => V::Blank,
+            1 => V::Num(finite(f64::from_bits(bits))?),
+            2 => V::whole(bits as i64),
+            3 => V::Cur(bits as i64),
+            4 => V::Date(finite(f64::from_bits(bits))?),
+            5 if bits < 2 => V::Bool(bits == 1),
+            _ => return None,
+        };
+        // (rows are counted: no more than there are)
+        let counts = matches!(
+            agg,
+            Agg::Count | Agg::CountBlank | Agg::Distinct | Agg::DistinctNoBlank | Agg::CountRows
+        );
+        let fits = match &v {
+            V::Blank => true,
+            V::Num(x) => *x >= 1.0 && x.fract() == 0.0 && *x <= rows as f64,
+            _ => false,
+        };
+        if (counts && !fits) || facts.iter().any(|(a, _)| *a == agg) {
+            return None;
+        }
+        facts.push((agg, v));
+    }
+    Some(facts)
 }
 
 /// What tells an aggregation in a file: its number, and the place of a percentile.

@@ -1,4 +1,5 @@
-//! What the plan by blocks leaves behind it, question after question (docs/dev/fuzzing.md, "Hostile questions"): the memory and
+//! What the plan by blocks leaves behind it, question after question (docs/dev/checks.md, "Hostile questions"): the
+//! memory and
 //! the turns it was lent after each error, no old figure once a model is edited, no lock nor turn kept by a question left.
 //!
 //! `BICRAFT_HOSTILE_CASES` and `BICRAFT_HOSTILE_SEED` ask more or others.
@@ -12,9 +13,9 @@ use serde_json::{Value, json};
 
 use super::super::same_tests::{Answer, Draw, query, run, session, tagged, var, wider_of_rows};
 use super::super::storage_fuzz::Rng;
+use super::STOP_AT;
 use super::hostile_tests::{Asked, met, spliced, watch};
 use super::tests::{EVERY, by_blocks_shared};
-use super::{ON, STOP_AT};
 use crate::Session;
 
 fn pool(limit: usize) -> &'static Pool {
@@ -178,11 +179,8 @@ fn no_old_figure_is_shown_as_new_whoever_leaves_or_edits() {
                                     flag.store(true, Ordering::Relaxed);
                                 });
                             }
-                            ON.with(|o| o.set(true));
                             let p = json!({"query": ASKED[i], "max_rows": 1_000});
-                            let a = g.0.execute_shared("dax.evaluate", &p, Some(flag));
-                            ON.with(|o| o.set(false));
-                            a
+                            g.0.execute_shared("dax.evaluate", &p, Some(flag))
                         });
                         asked.fetch_add(1, Ordering::Relaxed);
                         match answer {
@@ -360,7 +358,7 @@ fn a_file_replaced_while_questions_run_gives_none_of_its_new_figures() {
 /// several threads. `BICRAFT_HOSTILE_ROWS`, `BICRAFT_HOSTILE_LIMIT` (bytes), `BICRAFT_HOSTILE_THREADS`, `BICRAFT_HOSTILE_AT_ONCE`,
 /// `BICRAFT_HOSTILE_WATCHED=1`: with the watch a server has on what its process holds.
 #[test]
-#[ignore = "a tool: measures the whole process, alone (docs/dev/fuzzing.md, Hostile questions)"]
+#[ignore = "a tool: measures the whole process, alone (docs/dev/checks.md, Hostile questions)"]
 fn what_a_question_takes_is_what_it_reserved() {
     let rows = var("BICRAFT_HOSTILE_ROWS", 400_000);
     let limit = usize::try_from(var("BICRAFT_HOSTILE_LIMIT", 64 << 20)).unwrap();
@@ -402,11 +400,8 @@ fn what_a_question_takes_is_what_it_reserved() {
                     let s = &s;
                     sc.spawn(move || {
                         bicraft_scan::set_threads(Some(threads));
-                        ON.with(|o| o.set(true));
                         let p = json!({"query": q, "max_rows": 1_000, "timeout_ms": 10_000});
-                        let a = s.execute_shared("dax.evaluate", &p, None);
-                        ON.with(|o| o.set(false));
-                        a
+                        s.execute_shared("dax.evaluate", &p, None)
                     })
                 })
                 .collect();

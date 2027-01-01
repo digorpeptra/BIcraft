@@ -361,7 +361,8 @@ pub fn encode_value(out: &mut Vec<u8>, col: &Col, value: Option<&str>) -> Result
         (LONGDATE, None) => out.extend_from_slice(&types::LONGDATE_NULL.to_le_bytes()),
         (LONGDATE, Some(t)) => {
             let (days, ms) = stamp(t)?;
-            out.extend_from_slice(&((days * 86_400_000 + ms) * 10_000 + 1).to_le_bytes());
+            let below = i64::from(bicraft_data::connect::ticks_below(t));
+            out.extend_from_slice(&((days * 86_400_000 + ms) * 10_000 + below + 1).to_le_bytes());
         }
         (SECONDDATE, None) => out.extend_from_slice(&types::SECONDDATE_NULL.to_le_bytes()),
         (SECONDDATE, Some(t)) => {

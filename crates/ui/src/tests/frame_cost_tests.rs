@@ -1,4 +1,4 @@
-//! What a frame of the window costs (docs/dev/ui-perf.md, "Where the time of a frame goes"), on six
+//! What a frame of the window costs (docs/dev/checks.md, "Where the time of a frame goes"), on six
 //! documents unlike each other: a page of sixty visuals, the Data view over a table of many rows,
 //! the Model view of hundreds of tables, a measure of ten thousand lines in the formula bar, a
 //! page and a model written in Arabic, and a report whose data keeps changing.
@@ -7,7 +7,7 @@
 //! the app's), as [`crate::offscreen`] does, the engine and the pages on their own threads. A
 //! frame is timed in two parts: the pass (layout, text and our code) and the tessellation of what
 //! it drew. Which part of the pass is text, egui's layout or ours, a sampling profiler says over
-//! the same test (`BICRAFT_FRAME_SECS`, docs/dev/ui-perf.md).
+//! the same test (`BICRAFT_FRAME_SECS`, docs/dev/checks.md, "Where the time of a frame goes").
 //!
 //! - `BICRAFT_FRAME_DOCS=sixty,rtl` runs these documents only;
 //! - `BICRAFT_FRAME_FULL=1` the sizes of docs/history/benchmarks-log.md (a million rows, five hundred tables, ten

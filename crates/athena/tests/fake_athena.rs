@@ -380,3 +380,34 @@ fn a_table_with_a_binary_column_loads_the_others() {
     let t = bicraft_data::m::load_m_with(m, &opts).unwrap();
     assert_eq!((t.row_count(), t.left_out()), (1, &["raw".to_string()][..]));
 }
+
+#[path = "../../../testsupport/told.rs"]
+mod told;
+
+/// The sources of one question list a database's tables once between them; the next question asks again.
+#[test]
+fn sources_of_a_question_ask_for_a_table_once() {
+    let days = Table {
+        name: "days".into(),
+        columns: vec![Column::new("id", "bigint"), Column::new("day", "date")],
+        rows: vec![vec![s("7"), s("2026-12-01")]],
+        ..Table::default()
+    };
+    let tables = vec![("AwsDataCatalog".into(), vec![("sales".into(), vec![days])])];
+    let srv = fake::start(Script::new(KEY_ID, SECRET, tables)).unwrap();
+    let ini = odbc_ini(&srv, SECRET);
+    told::a_question_describes_a_table_once(
+        &|told, right| {
+            let key = (!right).then(|| AccessKey::new(KEY_ID, "not-the-secret", None).unwrap());
+            let c = AthenaConnector::new(Arc::new(move |_: &str| Ok(key.clone())), settings(&ini));
+            let c = c.with_told(told);
+            c.open(FUNCTION, &[Arg::Text("Sales".into())]).unwrap()
+        },
+        &["AwsDataCatalog", "sales", "days"],
+        // (a query is asked for its state and its pages too)
+        &|| {
+            let seen = srv.seen();
+            seen.queries.len() + seen.count("ListTableMetadata")
+        },
+    );
+}

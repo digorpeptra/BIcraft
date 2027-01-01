@@ -98,11 +98,38 @@ pub struct Recording {
     pub evaluations: Vec<Evaluation>,
 }
 
+/// What a query was run for, beside the editor's own evaluations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Load {
+    Refresh,
+    Page,
+}
+
+impl Evaluation {
+    /// The step evaluated, or what the whole query was run for.
+    fn place(&self, l: Lang) -> String {
+        let what = match self.load {
+            Some(Load::Refresh) => l.t("refresh", "actualisation"),
+            Some(Load::Page) => l.t("rows for a page", "lignes pour une page"),
+            None if self.step.is_empty() => "—",
+            None => return clip(&self.step, 60),
+        };
+        match &self.partition {
+            Some(p) => format!("{} ({what})", clip(p, 60)),
+            None => what.to_string(),
+        }
+    }
+}
+
 /// One evaluation of the recording.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Evaluation {
     pub query: String,
     pub step: String,
+    /// The partition read, of a table that has several.
+    pub partition: Option<String>,
+    /// Run by a refresh of the model, or for a page, not by the editor.
+    pub load: Option<Load>,
     pub elapsed_ms: u64,
     pub rows: Option<u64>,
     pub error: Option<String>,
@@ -348,6 +375,12 @@ impl Recording {
                 .map(|x| Evaluation {
                     query: text(x, "query"),
                     step: text(x, "step"),
+                    partition: x.get("partition").and_then(Value::as_str).map(str::to_string),
+                    load: match text(x, "for").as_str() {
+                        "refresh" => Some(Load::Refresh),
+                        "page" => Some(Load::Page),
+                        _ => None,
+                    },
                     elapsed_ms: uint(x, "elapsed_ms"),
                     rows: x.get("rows").and_then(Value::as_u64),
                     error: x.get("error").and_then(Value::as_str).map(str::to_string),
@@ -655,7 +688,7 @@ pub fn recording_ui(ui: &mut Ui, r: &Recording, l: Lang, t: &Tokens) -> bool {
                         "{query} › {step} · {ms} ms · rows: {rows} · source requests: {requests}",
                         "{query} › {step} · {ms} ms · lignes : {rows} · requêtes à la source : {requests}",
                         query = clip(&x.query, 60),
-                        step = if x.step.is_empty() { "—".to_string() } else { clip(&x.step, 60) },
+                        step = x.place(l),
                         ms = x.elapsed_ms,
                         rows,
                         requests = x.requests_total

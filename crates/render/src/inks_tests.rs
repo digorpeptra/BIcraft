@@ -650,3 +650,60 @@ fn bands_have_holes_and_one_smooth_edge() {
         hc(true)
     );
 }
+
+/// What a colour alone told is told without it: the stretches that a line's colour rules paint, the side beyond each
+/// threshold, and the steps of a waterfall coloured by category or by a rule.
+#[test]
+fn rules_thresholds_and_categories_are_told_without_colour() {
+    let _on = ContrastScope::new(true);
+    let rows: Vec<Value> = (0..12)
+        .map(|i| json!([format!("M{i:02}"), null, 100 + (i * 37) % 90]))
+        .collect();
+    let options = json!({"colorRule": "above", "ruleValue": 160, "colorRule2": "below", "ruleValue2": 120,
+        "threshold": true, "thresholdValue": 170, "threshold2": true, "thresholdValue2": 110, "thresholdSide2": "below"});
+    let out = layout(
+        "linearea",
+        &json!({"rows": rows, "options": options}),
+        500.0,
+        300.0,
+    );
+    let inks: Vec<Ink> = out.prims.iter().map(Prim::ink).collect();
+    for ink in [
+        Ink::Dash(0),
+        Ink::Ruled(0, 0),
+        Ink::Ruled(0, 1),
+        Ink::Veil(5),
+        Ink::Veil(6),
+    ] {
+        assert!(inks.contains(&ink), "{ink:?} in {inks:?}");
+    }
+    let lines = [
+        Ink::Dash(0),
+        Ink::Ruled(0, 0),
+        Ink::Ruled(0, 1),
+        Ink::Ruled(1, 0),
+        Ink::Dash(1),
+    ];
+    let drawn: BTreeSet<Vec<u8>> = lines.iter().map(|i| pixels(&wire(*i))).collect();
+    assert_eq!(drawn.len(), lines.len());
+
+    let steps = [("A", 30), ("B", 12), ("C", -8), ("D", 40)];
+    let steps: Vec<Value> = steps
+        .iter()
+        .map(|(n, v)| json!([n, null, null, null, v]))
+        .collect();
+    let hatched = |options: Value| -> Vec<Ink> {
+        let out = layout(
+            "waterfall",
+            &json!({"rows": steps, "options": options}),
+            500.0,
+            300.0,
+        );
+        let bar = |h: &Value| out.prims.get(h["prim"].as_u64()? as usize).map(Prim::ink);
+        out.hits.iter().filter_map(bar).take(4).collect()
+    };
+    let by_category = hatched(json!({"colorBy": "category"}));
+    assert_eq!(by_category, [0, 1, 2, 3].map(Ink::Hatch));
+    let by_rule = hatched(json!({"colorBy": "rule", "ruleValue": 20}));
+    assert_eq!(by_rule, [Ink::Plain, Ink::Hatch(1), Ink::Hatch(1), Ink::Plain]);
+}

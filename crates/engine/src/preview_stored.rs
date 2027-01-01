@@ -17,6 +17,7 @@
 //!
 //! Role: map table column (import-mode)
 
+use bicraft_model::NameCase;
 use std::collections::HashSet;
 
 use bicraft_model::{Column, SemanticModel, Table};
@@ -134,7 +135,7 @@ impl View {
         for t in &now.tables {
             let table = lower(&t.name);
             if v.defined.contains(&table) {
-                if saved.tables.iter().any(|o| o.name.eq_ignore_ascii_case(&t.name)) {
+                if saved.tables.iter().any(|o| o.name.same_name(&t.name)) {
                     v.other_tables.push(table);
                 }
                 continue;
@@ -156,7 +157,7 @@ impl View {
                             v.columns.push((table.clone(), lower(&x.name), lower(&c.name)));
                         }
                         Some(_) => {}
-                        None if o.columns.iter().any(|x| x.name.eq_ignore_ascii_case(&c.name)) => {
+                        None if o.columns.iter().any(|x| x.name.same_name(&c.name)) => {
                             v.other_columns.push((table.clone(), lower(&c.name)));
                         }
                         None => {}
@@ -183,7 +184,7 @@ impl View {
                         if c.expression.is_none() {
                             v.incomplete.insert(table.clone());
                         }
-                        if o.columns.iter().any(|x| x.name.eq_ignore_ascii_case(&c.name)) {
+                        if o.columns.iter().any(|x| x.name.same_name(&c.name)) {
                             v.other_columns.push((table.clone(), lower(&c.name)));
                         }
                     }
@@ -209,6 +210,18 @@ pub(crate) fn keeps_rows(old: &SemanticModel, new: &SemanticModel) -> bool {
 pub(crate) fn not_held(saved: &SemanticModel, now: &SemanticModel) -> usize {
     let v = View::of(saved, now);
     v.defined.len().saturating_add(v.incomplete.len())
+}
+
+/// The tables of `now`, loaded from a source and not from their own text, that a file holding `saved` has no rows of, or not all their columns.
+pub(crate) fn loaded_not_held(saved: &SemanticModel, now: &SemanticModel) -> Vec<String> {
+    let v = View::of(saved, now);
+    let missing = |t: &&Table| {
+        let name = t.name.to_lowercase();
+        v.defined.contains(&name) || v.incomplete.contains(&name)
+    };
+    let loaded = |t: &&Table| imported(t) && !crate::storage_mode::reads_no_source(now, t);
+    let tables = now.tables.iter().filter(missing).filter(loaded);
+    tables.map(|t| t.name.clone()).collect()
 }
 
 /// Whether every partition of `t` is a Power Query query.

@@ -291,11 +291,11 @@ pub fn binary_items(
     opts: &SourceOptions,
     nav: &NavOptions,
 ) -> Result<Listed, Error> {
-    if let Some(k @ (NavKind::Sqlite | NavKind::DuckDb | NavKind::Zip)) = NavKind::from_extension(file) {
-        return Err(Error::UnsupportedSource(format!(
-            "files of kind {} are not combined: open each one with Get data",
-            k.name()
-        )));
+    let kind = NavKind::from_extension(file);
+    if database_file(file) {
+        return Err(Error::UnsupportedSource(
+            "a database is read from a file of its own only: give its path".into(),
+        ));
     }
     if NavKind::from_extension(file).is_none() {
         return Err(Error::UnsupportedSource(
@@ -305,9 +305,54 @@ pub fn binary_items(
     let (binary, file, opts, nav) = (binary.to_string(), file.to_string(), opts.clone(), nav.clone());
     super::on_eval_thread(move || {
         let (_, v) = value_of(&binary, &opts)?;
+        if kind == Some(NavKind::Zip) {
+            return archive::items_of_each(&binary, &file, &v, (&opts, &nav));
+        }
         let head = bytes_head(&v, SNIFF_BYTES)?;
         archive::items_of(&binary, &file, &head, (&opts, &nav))
     })
+}
+
+/// Whether `file` is a database that a driver reads where it is, not from its bytes.
+pub fn database_file(file: &str) -> bool {
+    matches!(
+        NavKind::from_extension(file),
+        Some(NavKind::Sqlite | NavKind::DuckDb)
+    )
+}
+
+/// The items of the database file `path`, their queries reading the path that the M expression `given` is
+/// (Combine files: the function's parameter).
+pub fn database_file_items(
+    given: &str,
+    path: &str,
+    opts: &SourceOptions,
+    nav: &NavOptions,
+) -> Result<Listed, Error> {
+    let kind = NavKind::from_extension(path);
+    let (connection, drivers, fallback) = match kind {
+        Some(NavKind::Sqlite) => (
+            sqlite_connection(path),
+            super::sources::SQLITE_DRIVERS,
+            "SQLite3 ODBC Driver",
+        ),
+        Some(NavKind::DuckDb) => (
+            duckdb_connection(path),
+            super::sources::DUCKDB_DRIVERS,
+            "DuckDB Driver",
+        ),
+        _ => return Err(Error::UnsupportedSource("not a database file".into())),
+    };
+    let written = m_literal(&connection);
+    let driver = drivers.first().copied().unwrap_or(fallback);
+    let start = m_literal(&format!("driver={{{driver}}};database={{"));
+    let read = format!("{start} & Text.Replace({given}, \"}}\", \"}}}}\") & \"}}\"");
+    let mut listed = list(kind.unwrap_or(NavKind::Sqlite), path, opts, nav)?;
+    let items = listed.items.iter_mut().map(|i| &mut i.m);
+    for m in items.chain(listed.blanked.iter_mut().map(|(_, b)| &mut b.m)) {
+        *m = m.replacen(&written, &read, 1);
+    }
+    Ok(listed)
 }
 
 fn run(kind: NavKind, path: &str, opts: &SourceOptions, nav: &NavOptions) -> Result<Listed, Error> {
@@ -3034,6 +3079,69 @@ pub fn fabric_sql(workspace: &str, database: &str, opts: &SourceOptions) -> Resu
     database_items(fabric_sql_source(workspace, database), false, opts)
 }
 
+/// A kind of item of a Fabric workspace whose tables Get data lists (docs/formats/fabric.md, *Navigation*).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FabricItem {
+    Warehouse,
+    Lakehouse,
+}
+
+impl FabricItem {
+    /// The connector's function, and the column of an item's id.
+    fn names(self) -> (&'static str, &'static str) {
+        match self {
+            FabricItem::Warehouse => ("Fabric.Warehouse", "warehouseId"),
+            FabricItem::Lakehouse => ("Lakehouse.Contents", "lakehouseId"),
+        }
+    }
+}
+
+/// The items of the workspace `workspace` (its id), or without it the workspaces, that the signed-in account
+/// reaches: (name, id, kind) each. The listing runs through the connector `opts.connectors` holds.
+pub fn fabric_level(
+    of: FabricItem,
+    workspace: Option<&str>,
+    opts: &SourceOptions,
+) -> Result<Vec<(String, String, String)>, Error> {
+    let (function, item) = of.names();
+    let (source, id) = match workspace {
+        None => (format!("{function}()"), "workspaceId"),
+        Some(w) => (
+            format!("{function}(){{[workspaceId={}]}}[Data]", m_literal(w)),
+            item,
+        ),
+    };
+    let t = super::load_m_with(
+        &format!("Table.SelectColumns({source}, {{\"Name\", \"{id}\", \"Kind\"}})"),
+        opts,
+    )?;
+    let text = |name: &str, i: usize| match t.column(name).and_then(|c| c.values.get(i)) {
+        Some(crate::CellValue::Text(s)) => s.clone(),
+        _ => String::new(),
+    };
+    let rows = 0..t.row_count().min(MAX_ITEMS);
+    Ok(rows
+        .map(|i| (text("Name", i), text(id, i), text("Kind", i)))
+        .collect())
+}
+
+/// The Navigator of a warehouse or a lakehouse of Fabric, the workspace and the item by their REST API ids: its
+/// tables and views, as [`sql_server`]'s.
+pub fn fabric_tables(
+    of: FabricItem,
+    workspace: &str,
+    item: &str,
+    opts: &SourceOptions,
+) -> Result<Vec<NavItem>, Error> {
+    let (function, id) = of.names();
+    let source = format!(
+        "{function}(){{[workspaceId={}]}}[Data]{{[{id}={}]}}[Data]",
+        m_literal(workspace),
+        m_literal(item)
+    );
+    database_items(source, false, opts)
+}
+
 /// The Navigator of a Fabric item's SQL analytics endpoint, as [`sql_server`]'s over
 /// `OneLake.SqlAnalytics(workspace, database, artifactType)` (the workspace id, the item's name
 /// and type). The listing runs through the connector `opts.connectors` holds.
@@ -3240,7 +3348,7 @@ pub fn informix_source(server: &str, database: &str, query: Option<&str>) -> Str
     }
 }
 
-/// The Navigator of an IBM Informix database (docs/formats/db2.md, *Informix*): as [`db2`]'s,
+/// The Navigator of an IBM Informix database (docs/formats/db2.md, *IBM Informix*): as [`db2`]'s,
 /// over `Informix.Database`. The listing runs through the connector `opts.connectors` holds (it
 /// must handle `Informix.Database`).
 pub fn informix(
@@ -3965,6 +4073,21 @@ fn name_step(of: &str, name: &str) -> String {
     format!("{of}{{[Name={}]}}[Data]", m_literal(name))
 }
 
+/// The Navigator of a KQL database of Fabric (docs/formats/fabric.md): as [`kusto`]'s of one database, over
+/// `AzureDataExplorer.KqlDatabase(query URI, database)`, the function of Power Query's KQL Database connector.
+pub fn kql_database(
+    cluster: &str,
+    database: &str,
+    opts: &SourceOptions,
+) -> Result<(Vec<NavItem>, bool), Error> {
+    let source = format!(
+        "AzureDataExplorer.KqlDatabase({}, {})",
+        m_literal(cluster),
+        m_literal(database)
+    );
+    kusto_items(source, Some(database), opts)
+}
+
 /// The Navigator of an Azure Data Explorer cluster (docs/formats/kusto.md), navigated by `Name`:
 /// the tables of each database (of `database` alone when given), named `database.table`, each
 /// with a `Source` step, a `<database>_Database` step when the cluster's databases are listed,
@@ -3977,7 +4100,14 @@ pub fn kusto(
     database: Option<&str>,
     opts: &SourceOptions,
 ) -> Result<(Vec<NavItem>, bool), Error> {
-    let source = kusto_source(cluster, database);
+    kusto_items(kusto_source(cluster, database), database, opts)
+}
+
+fn kusto_items(
+    source: String,
+    database: Option<&str>,
+    opts: &SourceOptions,
+) -> Result<(Vec<NavItem>, bool), Error> {
     let databases: Vec<String> = match database {
         Some(d) => vec![d.to_string()],
         None => nav_rows(&source, opts)?

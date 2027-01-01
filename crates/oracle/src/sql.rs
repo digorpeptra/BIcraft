@@ -12,7 +12,7 @@
 //!
 //! Role: write sql
 
-use bicraft_data::connect::{Literal, RemoteColumn, RemoteQuery};
+use bicraft_data::connect::{CmpOp, Literal, RemoteColumn, RemoteQuery};
 use bicraft_data::sql_text::{self, Dialect};
 
 /// `"name"`.
@@ -40,7 +40,7 @@ fn literal(v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(_) => return Err("Oracle SQL has no logical constant before 23ai".into()),
         Literal::Int(n) => n.to_string(),
-        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) => {
+        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) | Literal::Fraction { .. } => {
             return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into());
         }
         Literal::Text(t) => text_literal(t)?,
@@ -54,7 +54,11 @@ fn literal(v: &Literal) -> Result<String, String> {
 }
 
 /// The dialect of [`sql_text`].
-struct Oracle;
+#[derive(Default)]
+struct Oracle {
+    /// The columns in scope that hold doubles.
+    doubles: Vec<String>,
+}
 
 impl Dialect for Oracle {
     fn ident(&self, name: &str) -> String {
@@ -68,6 +72,19 @@ impl Dialect for Oracle {
     fn never(&self) -> &'static str {
         "1 = 0"
     }
+
+    fn scope(&mut self, columns: &[RemoteColumn]) {
+        self.doubles = sql_text::doubles(columns);
+    }
+
+    /// `NaN` is over every number there (Oracle, SQL Language Reference, "Floating-Point Numbers"), and over none for M.
+    fn ordered(&self, column: &str, op: CmpOp, comparison: String) -> String {
+        if self.doubles.iter().any(|c| c == column) {
+            sql_text::over_numbers(op, comparison, || format!("{} IS NOT NAN", ident(column)))
+        } else {
+            comparison
+        }
+    }
 }
 
 /// `SELECT … FROM table [WHERE …] [ORDER BY …] [FETCH FIRST n ROWS ONLY]` over `table` (a quoted
@@ -80,7 +97,7 @@ pub fn select(q: &RemoteQuery, table: &str, columns: &[RemoteColumn]) -> Result<
     let mut unlimited = q.clone();
     unlimited.limit = None;
     let sql = sql_text::select_limit(
-        &mut Oracle,
+        &mut Oracle::default(),
         &unlimited,
         table,
         columns,
@@ -122,7 +139,7 @@ pub fn is_view(kind: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bicraft_data::connect::{CmpOp, Pred, RemoteType, SortKey};
+    use bicraft_data::connect::{Pred, RemoteType, SortKey};
 
     fn col(name: &str, ty: RemoteType) -> RemoteColumn {
         RemoteColumn {
@@ -140,6 +157,30 @@ mod tests {
             col("na\"me", RemoteType::Text),
             col("DAY", RemoteType::DateTime),
         ]
+    }
+
+    /// `NaN` is over every number in Oracle and over none in M.
+    #[test]
+    fn no_condition_keeps_what_is_no_number() {
+        let over = |column: &str| Pred::Compare {
+            column: column.into(),
+            op: CmpOp::Gt,
+            value: Literal::Int(5),
+        };
+        let q = RemoteQuery {
+            filter: vec![over("X"), over("ID")],
+            ..Default::default()
+        };
+        let sql = select(
+            &q,
+            "T",
+            &[col("X", RemoteType::Double), col("ID", RemoteType::Decimal)],
+        )
+        .unwrap();
+        assert!(
+            sql.ends_with("WHERE (\"X\" > 5 AND \"X\" IS NOT NAN) AND \"ID\" > 5"),
+            "{sql}"
+        );
     }
 
     #[test]

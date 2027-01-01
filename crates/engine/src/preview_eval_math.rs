@@ -1129,15 +1129,12 @@ impl Engine<'_, '_> {
     fn whole_day(&mut self, v: &V) -> Result<i64, Fail> {
         let x = match v {
             V::Text(t) => match text_date(t, self.culture(None)?) {
-                Some(x) => x,
+                Some(x) => V::Num(x),
                 None => return dax_error(format!("cannot convert value '{t}' of type Text to type Date")),
             },
-            other => num(other)?.unwrap_or(0.0),
+            other => return day_number(other),
         };
-        if !x.is_finite() || x.abs() > 3.0e6 {
-            return dax_error("date out of range");
-        }
-        Ok(x.floor() as i64)
+        day_number(&x)
     }
 
     /// `NETWORKDAYS` between two days, the week's end being that of `code`, the first column of `closed` the holidays.
@@ -1151,33 +1148,129 @@ impl Engine<'_, '_> {
             return Ok(V::Blank);
         }
         let (a, b) = (self.whole_day(from)?, self.whole_day(to)?);
-        let code = code.trunc() as i64;
-        let Some(weekend) = weekend_days(code) else {
-            return dax_error("NETWORKDAYS(): the weekend code is not valid");
-        };
+        let weekend = weekend_of(code)?;
         let mut holidays = Vec::new();
         for r in closed {
             if let Some(x) = r.first().map(num).transpose()?.flatten() {
-                holidays.push(x.floor() as i64);
+                holidays.push(x);
             }
         }
-        let (lo, hi, sign) = if a <= b { (a, b, 1.0) } else { (b, a, -1.0) };
-        self.tick(usize::try_from(hi - lo).unwrap_or(usize::MAX))?;
-        let mut n = 0i64;
-        for d in lo..=hi {
-            let w = usize::try_from((d + 6).rem_euclid(7)).unwrap_or(0);
-            if !weekend.get(w).copied().unwrap_or(false) && !holidays.contains(&d) {
-                n += 1;
-            }
-        }
-        Ok(V::Num(n as f64 * sign))
+        self.tick(holidays.len())?;
+        Ok(Closed::of(holidays).worked(a, b, weekend))
     }
+}
+
+/// The days of the week's end that the number `code` names.
+fn weekend_of(code: f64) -> Result<[bool; 7], Fail> {
+    match weekend_days(code.trunc() as i64) {
+        Some(days) => Ok(days),
+        None => dax_error("NETWORKDAYS(): the weekend code is not valid"),
+    }
+}
+
+/// The days of a list of holidays.
+pub(super) struct Closed {
+    /// In order, none twice.
+    days: Vec<i64>,
+    /// How many of those before each place, and after the last, fall on each day of the week.
+    before: Vec<[u32; 7]>,
+}
+
+impl Closed {
+    /// The days that the numbers `dates` fall on.
+    pub(super) fn of(dates: Vec<f64>) -> Closed {
+        let mut days: Vec<i64> = dates.into_iter().map(|x| x.floor() as i64).collect();
+        days.sort_unstable();
+        days.dedup();
+        let mut all = [0u32; 7];
+        let mut before = vec![all];
+        for d in &days {
+            if let Some(n) = all.get_mut(day_of_week(*d)) {
+                *n = n.saturating_add(1);
+            }
+            before.push(all);
+        }
+        Closed { days, before }
+    }
+
+    /// The days from `a` to `b`, both with them, that are neither of the `weekend` nor one of these; below 0 when `b` comes
+    /// first.
+    fn worked(&self, a: i64, b: i64, weekend: [bool; 7]) -> V {
+        let (lo, hi, sign) = if a <= b { (a, b, 1.0) } else { (b, a, -1.0) };
+        let at = |d: i64| {
+            let place = self.days.partition_point(|x| *x < d);
+            self.before.get(place).copied().unwrap_or_default()
+        };
+        let (from, to) = (at(lo), at(hi.saturating_add(1)));
+        let days = hi.saturating_sub(lo).saturating_add(1);
+        let first = day_of_week(lo) as i64;
+        let mut n = 0i64;
+        for (w, (from, to)) in (0i64..).zip(from.into_iter().zip(to)) {
+            if usize::try_from(w).ok().and_then(|w| weekend.get(w)) == Some(&false) {
+                // (whole weeks, and one more where it is among the days left)
+                let rest = i64::from((w - first).rem_euclid(7) < days % 7);
+                n = n.saturating_add(days / 7).saturating_add(rest);
+                n = n.saturating_sub(i64::from(to.saturating_sub(from)));
+            }
+        }
+        V::Num(n as f64 * sign)
+    }
+
+    /// [`Engine::working_days`] between two dates that are no texts.
+    pub(super) fn between(&self, [from, to]: [&V; 2], code: f64) -> Result<V, Fail> {
+        if from.is_blank() && to.is_blank() {
+            return Ok(V::Blank);
+        }
+        let (a, b) = (day_number(from)?, day_number(to)?);
+        Ok(self.worked(a, b, weekend_of(code)?))
+    }
+}
+
+/// 0 (Sunday) to 6, of the day number `d`.
+fn day_of_week(d: i64) -> usize {
+    usize::try_from(d.saturating_add(6).rem_euclid(7)).unwrap_or(0)
+}
+
+/// The day a date or a number falls on (blank: day 0, 1899-12-30).
+fn day_number(v: &V) -> Result<i64, Fail> {
+    let x = num(v)?.unwrap_or(0.0);
+    if !x.is_finite() || x.abs() > 3.0e6 {
+        return dax_error("date out of range");
+    }
+    Ok(x.floor() as i64)
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::serial;
     use super::{Locale, number_text, text_date, year_frac};
+
+    /// The working days between two dates are those counted one by one, whatever the week's end and the holidays.
+    #[test]
+    fn working_days_are_those_counted_one_by_one() {
+        let holidays = [7, 8, 8, 15, 21, 22, 40, 41, 100];
+        let closed = super::Closed::of(holidays.iter().map(|d| *d as f64 + 0.25).collect());
+        for code in (1..=7).chain(11..=17) {
+            let weekend = super::weekend_days(code).unwrap();
+            for from in -9i64..30 {
+                for to in -9i64..110 {
+                    let (lo, hi, sign) = if from <= to {
+                        (from, to, 1.0)
+                    } else {
+                        (to, from, -1.0)
+                    };
+                    // (day 1, 1899-12-31, is a Sunday)
+                    let open = |d: &i64| !weekend[(d - 1).rem_euclid(7) as usize] && !holidays.contains(d);
+                    let want = (lo..=hi).filter(open).count() as f64 * sign;
+                    assert_eq!(
+                        closed.worked(from, to, weekend),
+                        super::V::Num(want),
+                        "{code}: {from} to {to}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn year_fractions() {

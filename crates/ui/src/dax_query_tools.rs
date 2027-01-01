@@ -1045,8 +1045,8 @@ pub fn data_pane(app: &mut App, ui: &mut Ui, snap: Option<&Value>) {
     )
     .widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, name));
     ui.add_space(4.0);
-    let needle = pane.search.trim().to_lowercase();
-    let hit = |n: &str| needle.is_empty() || n.to_lowercase().contains(&needle);
+    let needle = bicraft_env::letters::searched(pane.search.trim());
+    let hit = |n: &str| needle.is_empty() || bicraft_env::letters::searched(n).contains(&needle);
     let tables: Vec<&Value> = snap
         .and_then(|s| s.get("model"))
         .map(|m| named(m, "tables").collect())

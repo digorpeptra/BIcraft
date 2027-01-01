@@ -25,10 +25,38 @@ pub const TOO_LARGE: &str = ": the result is over the 25 MB the workspace sends 
 pub struct Ask {
     /// The workspace.
     pub host: String,
-    /// `model.refresh`'s parameters to start again with; `None`: Get data's Load, whose dialog is open.
-    refresh: Option<Value>,
+    again: Again,
     /// Allowed, the answer awaited.
     sent: bool,
+}
+
+/// What starts again once it is allowed.
+#[derive(Debug, Clone, PartialEq)]
+enum Again {
+    /// `model.refresh` with these parameters.
+    Refresh(Value),
+    /// Get data's Load, whose dialog is open.
+    Load,
+    /// The preview of the query editor.
+    Preview,
+}
+
+/// Whether `error`, what the query editor says of a preview, is that of a result too large.
+pub fn too_large(error: &str) -> bool {
+    host(error).is_some()
+}
+
+/// Opens the question for the preview of the query editor, which `error` refused.
+pub fn ask_for_query(app: &mut App, error: &str) {
+    if crate::ribbon::state(app, CREDENTIALS).is_ok()
+        && let Some(host) = host(error)
+    {
+        app.cmd.large_results = Some(Ask {
+            host,
+            again: Again::Preview,
+            sent: false,
+        });
+    }
 }
 
 /// The workspace the engine's message `error` names.
@@ -47,17 +75,17 @@ pub fn refused(app: &mut App, id: &str, answer: &Result<Value, String>) -> bool 
         return false;
     }
     let Some(host) = host(e) else { return false };
-    let refresh = match id {
+    let again = match id {
         REFRESH => {
             app.cmd.result = None;
-            Some(std::mem::take(&mut app.cmd.refreshed))
+            Again::Refresh(std::mem::take(&mut app.cmd.refreshed))
         }
-        crate::get_data::LOAD => None,
+        crate::get_data::LOAD => Again::Load,
         _ => return false,
     };
     app.cmd.large_results = Some(Ask {
         host,
-        refresh,
+        again,
         sent: false,
     });
     true
@@ -95,18 +123,20 @@ pub fn answer(app: &mut App, r: Result<Value, String>) {
     let Some(ask) = app.cmd.large_results.take() else {
         return;
     };
-    match (r, ask.refresh) {
-        (Err(e), Some(_)) => {
+    match (r, ask.again) {
+        (Err(e), Again::Refresh(_)) => {
             app.cmd.view = None;
             app.cmd.result = Some((CREDENTIALS, Some(Err(e))));
         }
-        (Err(e), None) => crate::get_data::problem(app, &e),
-        (Ok(_), Some(params)) => {
+        (Err(e), Again::Load) => crate::get_data::problem(app, &e),
+        (Err(e), Again::Preview) => crate::pq_editor::problem(app, &e),
+        (Ok(_), Again::Preview) => crate::pq_editor::refresh_preview(app),
+        (Ok(_), Again::Refresh(params)) => {
             if let Some(c) = crate::registry::find(REFRESH) {
                 crate::ribbon::send(app, c, params);
             }
         }
-        (Ok(_), None) => crate::get_data::load(app),
+        (Ok(_), Again::Load) => crate::get_data::load(app),
     }
 }
 

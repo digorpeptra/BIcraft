@@ -20,5 +20,5 @@ asked.bim: small tables, each made for one doubt about what Power BI answers, as
 (xtask/src/desktop_session/model.rs, without the tables of the questions on numbers); a role, `Reader`.
 desktop.json: questions of docs/dev/desktop-session.md on filters, windows, blank members and roles, with what Power BI Desktop
 2.161.851.0 answered on 2026-12-28 (`rows`), or `error` where it refused, then a part of our own message; `columns`: the names
-of the columns, where the answer has no row; `role`: read as that role. Asked by
+of the columns, where the answer has no row; `count`: how many rows, where there are too many to list; `role`: read as that role. Asked by
 `what_desktop_answered_is_answered_so_in_every_way`, same file.

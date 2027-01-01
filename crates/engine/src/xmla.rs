@@ -20,62 +20,28 @@
 //!
 //! Role: connect connector
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bicraft_xmla::{Credential, Secret, Settings, XmlaConnector};
 use serde_json::{Value, json};
 
 use crate::Session;
+use crate::credentials_kept::{Kept, KeptBy};
 use crate::params::{allow, opt_bool, opt_str, str_param};
 
-/// Most endpoints a session keeps a credential for.
-const MAX_ENDPOINTS: usize = 1000;
-
 /// Credentials by endpoint, shared by the connectors of the session.
-#[derive(Clone, Default)]
-pub struct XmlaCredentials(Arc<Mutex<HashMap<String, Credential>>>);
+pub type XmlaCredentials = Kept<Endpoints>;
 
-impl std::fmt::Debug for XmlaCredentials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let n = self.0.lock().map(|m| m.len()).unwrap_or(0);
-        write!(f, "XmlaCredentials({n} endpoints)")
-    }
-}
+/// What [`XmlaCredentials`] are kept by.
+pub struct Endpoints;
 
-impl XmlaCredentials {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Credential>> {
-        match self.0.lock() {
-            Ok(m) => m,
-            Err(p) => p.into_inner(),
-        }
-    }
+impl KeptBy for Endpoints {
+    type Held = Credential;
+    const NAME: &'static str = "XmlaCredentials";
+    const SOURCES: &'static str = "endpoints";
 
-    pub fn set(&self, server: &str, c: Credential) -> Result<(), String> {
-        let mut m = self.map();
-        let k = bicraft_xmla::key(server);
-        if m.len() >= MAX_ENDPOINTS && !m.contains_key(&k) {
-            return Err(format!(
-                "credentials are kept for {MAX_ENDPOINTS} endpoints at most"
-            ));
-        }
-        m.insert(k, c);
-        Ok(())
-    }
-
-    pub fn clear(&self, server: &str) -> bool {
-        self.map().remove(&bicraft_xmla::key(server)).is_some()
-    }
-
-    pub fn get(&self, server: &str) -> Option<Credential> {
-        self.map().get(&bicraft_xmla::key(server)).cloned()
-    }
-
-    /// The endpoints a credential is kept for (their keys), sorted.
-    pub fn sources(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.map().keys().cloned().collect();
-        v.sort();
-        v
+    fn key(source: &str) -> String {
+        bicraft_xmla::key(source)
     }
 }
 

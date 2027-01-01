@@ -89,6 +89,48 @@ pub(crate) fn apply_fresh(
     d.ed.finish()
 }
 
+/// The rows of `base` for a model of another `culture`, whose identifier is `lcid`: the columns are then stored
+/// under it. Their texts are the caller's to write again, in its order.
+pub(crate) fn reculture(
+    base: &MetadataTables,
+    culture: &str,
+    lcid: u32,
+    now: i64,
+) -> Result<MetadataTables, Error> {
+    let mut ed = Editor::new(base, now, None)?;
+    for (pos, _) in sorted(base, "Model") {
+        ed.set("Model", pos, "Culture", culture.into())?;
+    }
+    for (pos, r) in sorted(base, "ColumnStorage") {
+        if r.int("Locale").is_some_and(|l| l != 0) {
+            ed.set("ColumnStorage", pos, "Locale", i64::from(lcid).into())?;
+        }
+    }
+    ed.finish()
+}
+
+/// The rows of `base` with other texts for the queries of the partitions of the tables named: (table, text).
+pub(crate) fn restate(
+    base: &MetadataTables,
+    texts: &[(String, String)],
+    now: i64,
+) -> Result<MetadataTables, Error> {
+    let mut ed = Editor::new(base, now, None)?;
+    for (table, text) in texts {
+        let named = |r: &Row<'_>| r.string("Name").is_some_and(|n| n == *table);
+        let id = sorted(base, "Table").into_iter().find(|(_, r)| named(r));
+        let id = id.and_then(|(_, r)| r.id());
+        let id = id.ok_or_else(|| Error::Invalid(format!("table `{table}` is not in the metadata")))?;
+        for (pos, _) in sorted(base, "Partition")
+            .into_iter()
+            .filter(|(_, r)| r.int("TableID") == Some(id))
+        {
+            ed.set("Partition", pos, "QueryDefinition", text.as_str().into())?;
+        }
+    }
+    ed.finish()
+}
+
 // ---------------------------------------------------------------------------------------------
 // Index: base row positions aligned with the collections of `build(base)`.
 

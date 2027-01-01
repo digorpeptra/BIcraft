@@ -182,10 +182,6 @@ fn encode(t: &str, slash: bool) -> String {
     out
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn mac(key: &[u8], data: &str) -> Vec<u8> {
     hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), data.as_bytes())
         .as_ref()
@@ -297,13 +293,13 @@ fn check(
         "AWS4-HMAC-SHA256\n{date_time}\n{}/{}/s3/aws4_request\n{}",
         auth.date,
         auth.region,
-        hex(digest::digest(&digest::SHA256, canonical.as_bytes()).as_ref())
+        bicraft_env::encode::hex(digest::digest(&digest::SHA256, canonical.as_bytes()).as_ref())
     );
     let k = mac(format!("AWS4{}", script.secret).as_bytes(), &auth.date);
     let k = mac(&k, &auth.region);
     let k = mac(&k, "s3");
     let k = mac(&k, "aws4_request");
-    if hex(&mac(&k, &sts)) == auth.signature {
+    if bicraft_env::encode::hex(&mac(&k, &sts)) == auth.signature {
         (None, auth.region)
     } else {
         (Some("SignatureDoesNotMatch"), auth.region)

@@ -2,8 +2,8 @@
 // crates/render/src/bvis_box.rs.
 "use strict";
 
-import { Prim, dressed, est, inside, line, shownOr, text, unitText } from "./spec";
-import { Data, Out, axisDomain, axisOf, fade, PAD, col, density, fit, gutterExtra, labelOf, labelWidth, langIn, linesOf, namesOf, num, optChoice, optColor, optFlag, path, plotBack, poly, roomFor, rowExtra, rows, scale, textAt, textOf, titleBelow, titleBeside, titleOf, titleWithin, valueText, xAxis, xGrid, yGrid, yLabels } from "./common";
+import { Prim, dressed, est, inside, line, shownOr, text } from "./spec";
+import { unitOfRoles, Data, Out, axisDomain, axisOf, fade, PAD, col, density, fit, gutterExtra, labelOf, labelWidth, langIn, linesOf, namesOf, num, optChoice, optColor, optFlag, path, plotBack, poly, roomFor, rowExtra, rows, scale, textAt, textOf, titleBelow, titleBeside, titleOf, titleWithin, valueText, xAxis, xGrid, yGrid, yLabels } from "./common";
 import { ranges, values } from "./box_spread";
 import { cut, nothing } from "./runtime/cuts";
 import { bandNames } from "./runtime/room";
@@ -151,6 +151,9 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         nothing(cuts, false);
         return prims;
     }
+    if (out) {
+        out.things = boxes.length;
+    }
     const shape = optChoice(o, "box", "shape", SHAPES);
     if (shape === "ranges") {
         return ranges(d, o, k, boxes, fill, w, h, out);
@@ -196,6 +199,7 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const ax = axisOf(o);
     const dom = axisDomain(ax, vals, false);
     const most = Math.max(Math.abs(dom.lo), Math.abs(dom.hi));
+    const unit = unitOfRoles(d, ["value"], lang);
     // the axis titles: the values' name at the left and the categories' below, or the other way round when horizontal
     const vt = titleWithin(titleOf(o, "yTitle", "y", k, namesOf(d, ["value"]), ax.title), h);
     const ct = titleWithin(titleOf(o, "xTitle", "x", k, namesOf(d, ["category"]), false), h);
@@ -204,7 +208,7 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     // horizontal: the category names in a column on the left, the values along the bottom
     const names = boxes.map((b) => clipTo(b.g.name, 24));
     const lw = horizontal && showX ? labelWidth(names, tx.set.size, (w - 2 * PAD) * 0.4) : 0;
-    const left = horizontal ? PAD + side.h + lw : PAD + side.h + 36 + gutterExtra(k, ty, dom, lang);
+    const left = horizontal ? PAD + side.h + lw : PAD + side.h + 36 + gutterExtra(k, ty, dom, unit);
     // the bar's room, at the right
     const edge = horizontal && view.bar ? w - SIDE : w;
     const right = edge - PAD;
@@ -301,7 +305,7 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         }
         if (labels) {
             // clear of the box (or violin) and of the next one, else left out
-            const s2 = unitText(tl, s.median, most, lang, valueText(d, ["value"], s.median, lang));
+            const s2 = unit.label(tl, s.median, most, valueText(d, ["value"], s.median, lang));
             const wide = est(s2, tl.set.size);
             const half2 = (violin ? vw : bw) / 2;
             const at = pt(s.median, c + half2 + 4);
@@ -325,7 +329,7 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     }
     const size = tx.set.size;
     if (horizontal) {
-        xAxis(prims, k, ln.axis, dom, left, right, bottom, w, ty, lang);
+        xAxis(prims, k, ln.axis, dom, left, right, bottom, w, ty, unit);
         titleBelow(prims, k, foot, left, right, h - PAD);
         titleBeside(prims, k, side, top, bottom);
         if (showX) {
@@ -339,7 +343,7 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         }
         return prims;
     }
-    yLabels(prims, k, dom, left - 4, top, bottom, ty, lang);
+    yLabels(prims, k, dom, left - 4, top, bottom, ty, unit);
     titleBeside(prims, k, side, top, bottom);
     titleBelow(prims, k, foot, left, right, h - PAD);
     prims.push(line(left, bottom, right, bottom, ln.axis, 1));

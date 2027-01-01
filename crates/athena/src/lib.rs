@@ -54,6 +54,7 @@ use bicraft_data::connect::{
     Arg, Chunks, ConnectError, ConnectErrorKind, Connector, NavEntry, RemoteColumn, RemoteQuery, RemoteRows,
     RemoteValue, Source,
 };
+use bicraft_data::told::{Asks, Told};
 use serde_json::{Value, json};
 
 pub use answer::{read_catalogs, read_databases, read_error, read_results, read_status, read_tables};
@@ -211,6 +212,7 @@ fn arguments(args: &[Arg]) -> Result<&str, ConnectError> {
 pub struct AthenaConnector {
     credentials: CredentialProvider,
     settings: Settings,
+    told: Option<Told>,
 }
 
 impl AthenaConnector {
@@ -218,7 +220,15 @@ impl AthenaConnector {
         Self {
             credentials,
             settings,
+            told: None,
         }
+    }
+
+    /// The connector asking for the tables and their columns only when `told` does not say.
+    #[must_use]
+    pub fn with_told(mut self, told: Option<Told>) -> Self {
+        self.told = told;
+        self
     }
 }
 
@@ -261,6 +271,7 @@ impl Connector for AthenaConnector {
             credentials: Arc::clone(&self.credentials),
             listings: HashMap::new(),
             tables: HashMap::new(),
+            told: self.told.as_ref().map(|t| t.of_call(function, args)),
         }))
     }
 }
@@ -286,6 +297,8 @@ struct AthenaSource {
     listings: HashMap<Vec<String>, Vec<NavEntry>>,
     /// The tables of a database, by `[catalog, database]`.
     tables: HashMap<Vec<String>, Vec<answer::Table>>,
+    /// What the service said to the other sources of the question ([`AthenaSource::shared`]).
+    told: Option<Asks>,
 }
 
 fn entry(name: String, kind: &str, leaf: bool) -> NavEntry {
@@ -302,6 +315,23 @@ fn bad_answer(op: &str, m: String) -> ConnectError {
 }
 
 impl AthenaSource {
+    /// The answer of the service to `what`: the one another source of the same question had for the same call and account,
+    /// else that of `ask`.
+    fn shared<T: Clone + Send + Sync + 'static>(
+        &mut self,
+        what: &str,
+        ask: impl FnOnce(&mut Self) -> Result<T, ConnectError>,
+    ) -> Result<T, ConnectError> {
+        let Some(told) = self.told.clone() else {
+            return ask(self);
+        };
+        // (without credentials, `ask` says so)
+        let Ok(account) = self.access_key() else {
+            return ask(self);
+        };
+        told.ask(&account, what, || ask(self))
+    }
+
     /// The access key requests are signed with: the caller's for the DSN, else the DSN's.
     fn access_key(&self) -> Result<AccessKey, ConnectError> {
         if let Some(k) = (self.credentials)(&key(&self.dsn.name))
@@ -366,12 +396,14 @@ impl AthenaSource {
     fn database_tables(&mut self, catalog: &str, database: &str) -> Result<&[answer::Table], ConnectError> {
         let k = vec![catalog.to_string(), database.to_string()];
         if !self.tables.contains_key(&k) {
-            let t = self.pages(
-                "ListTableMetadata",
-                json!({"CatalogName": catalog, "DatabaseName": database, "MaxResults": LISTING_PAGE,
-                       "WorkGroup": self.dsn.workgroup}),
-                answer::read_tables,
-            )?;
+            let t = self.shared(&format!("tables of {k:?}"), |s| {
+                s.pages(
+                    "ListTableMetadata",
+                    json!({"CatalogName": catalog, "DatabaseName": database, "MaxResults": LISTING_PAGE,
+                           "WorkGroup": s.dsn.workgroup}),
+                    answer::read_tables,
+                )
+            })?;
             self.tables.insert(k.clone(), t);
         }
         Ok(self.tables.get(&k).map_or(&[], Vec::as_slice))
@@ -564,7 +596,7 @@ fn request_token() -> Result<String, ConnectError> {
     aws_lc_rs::rand::SystemRandom::new()
         .fill(&mut b)
         .map_err(|_| net(format!("{PRODUCT}: no random bytes for the request token")))?;
-    Ok(bicraft_sigv4::hex(&b))
+    Ok(bicraft_env::encode::hex(&b))
 }
 
 impl Source for AthenaSource {
@@ -588,20 +620,24 @@ impl Source for AthenaSource {
         }
         let out: Vec<NavEntry> = match path {
             [] => self
-                .pages(
-                    "ListDataCatalogs",
-                    json!({"MaxResults": LISTING_PAGE, "WorkGroup": self.dsn.workgroup}),
-                    answer::read_catalogs,
-                )?
+                .shared("catalogs", |s| {
+                    s.pages(
+                        "ListDataCatalogs",
+                        json!({"MaxResults": LISTING_PAGE, "WorkGroup": s.dsn.workgroup}),
+                        answer::read_catalogs,
+                    )
+                })?
                 .into_iter()
                 .map(|n| entry(n, "Database", false))
                 .collect(),
             [catalog] => self
-                .pages(
-                    "ListDatabases",
-                    json!({"CatalogName": catalog, "MaxResults": LISTING_PAGE, "WorkGroup": self.dsn.workgroup}),
-                    answer::read_databases,
-                )?
+                .shared(&format!("databases of {catalog}"), |s| {
+                    s.pages(
+                        "ListDatabases",
+                        json!({"CatalogName": catalog, "MaxResults": LISTING_PAGE, "WorkGroup": s.dsn.workgroup}),
+                        answer::read_databases,
+                    )
+                })?
                 .into_iter()
                 .map(|n| entry(n, "Schema", false))
                 .collect(),

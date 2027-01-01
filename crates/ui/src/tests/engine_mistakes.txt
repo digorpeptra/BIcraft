@@ -185,3 +185,25 @@ visual.add {"page": "Page 1", "visual_type": "card", "x": 0, "y": 0, "width": 20
 model.refresh {}
 model.new {"name": "Empty"}
 table.remove {"name": "Orders"}
+dax.evaluate {"query": "EVALUATE {SQRT(-1)}"}
+dax.evaluate {"query": "EVALUATE {MOD(1, 0)}"}
+dax.evaluate {"query": "EVALUATE {\"a\" < 1}"}
+dax.evaluate {"query": "EVALUATE {DATE(99999, 1, 1)}"}
+dax.evaluate {"query": "EVALUATE {FIND(\"z\", \"abc\")}"}
+dax.evaluate {"query": "EVALUATE {RANDBETWEEN(3, 1)}"}
+dax.evaluate {"query": "EVALUATE GENERATESERIES(1, 5, 0)"}
+measure.set_annotation {"measure": "Total", "name": "", "value": "x"}
+bookmark.capture {"display_name": ""}
+hierarchy.add {"table": "Orders", "name": "", "levels": ["Product"]}
+hierarchy.add {"table": "Orders", "name": "H", "levels": [{"name": "", "column": "Product"}]}
+perspective.add {"name": ""}
+query.new {"kind": "blank", "new_name": ""}
+expression.add {"name": "", "expression": "1"}
+calculation_group.add {"name": "CG"}
+calculation_item.add {"group": "CG", "name": "", "expression": "SELECTEDMEASURE()"}
+macro.stop {}
+culture.add {"name": "fr-FR"}
+culture.add {"name": "fr-FR"}
+visual.exclude {"page": "Page 1", "visual": "none", "points": []}
+function.add {"name": "1st", "expression": "(x) => x"}
+function.add {"name": "two words", "expression": "(x) => x"}

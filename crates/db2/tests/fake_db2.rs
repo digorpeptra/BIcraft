@@ -1070,3 +1070,52 @@ fn a_table_with_a_large_object_loads_its_other_columns() {
     assert_eq!(col(&t, "ID"), [CellValue::Int(7)]);
     assert_eq!(t.left_out(), ["DOC"]);
 }
+
+#[path = "../../../testsupport/told.rs"]
+mod told;
+
+/// Sources of one question, each with a connector of its own, ask the server for a table once between them.
+#[test]
+fn sources_of_a_question_ask_for_a_table_once() {
+    let srv = start();
+    told::a_question_describes_a_table_once(
+        &|told, right| {
+            let password = if right { PASSWORD } else { "not the password" };
+            let c = Arc::try_unwrap(connector(USER, password))
+                .ok()
+                .unwrap()
+                .with_told(told);
+            c.open(
+                "DB2.Database",
+                &[Arg::Text(srv.server()), Arg::Text(DATABASE.into())],
+            )
+            .unwrap()
+        },
+        &["SHOP.ORDERS"],
+        &|| srv.seen().queries.len(),
+    );
+}
+
+/// An answer that the server ends in the middle of a row is an error, not the rows before it.
+#[test]
+fn an_answer_that_ends_within_a_row_is_an_error() {
+    let srv = fake::start(Script { cut: 3, ..script() }).unwrap();
+    let got = source(&srv, Some(MANY)).fetch(&RemoteQuery::default(), MANY_ROWS);
+    let e = got.map(|r| r.rows.len()).unwrap_err();
+    assert!(e.message.contains("ended early"), "{e:?}");
+}
+
+/// A server without a table: a key matches no row, rather than a column being missing.
+#[test]
+fn a_server_without_tables_has_no_row_for_a_key() {
+    let none = |q: &str| match q {
+        sql::OBJECTS_LUW => Reply::rows(
+            &["TABSCHEMA", "TABNAME", "TYPE"].map(|n| Col::new(n, sqltype::VARCHAR).not_null()),
+            &[],
+        ),
+        q => answer(q),
+    };
+    let srv = fake::start(Script::new(USER, PASSWORD, DATABASE, Arc::new(none))).unwrap();
+    let e = load(&srv, "\nin\n    SHOP_ORDERS").unwrap_err().to_string();
+    assert!(e.contains("The key didn't match any rows"), "{e}");
+}

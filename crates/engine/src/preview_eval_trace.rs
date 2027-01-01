@@ -3,9 +3,7 @@
 //! visible rows, `ALL` tables: [`super::storage`]) are listed in the order they start, each with
 //! its table and columns, the filters pushed into it, the rows it scanned and returned, its time
 //! and whether a cache answered it; the rest of the time is the evaluator's own work over the
-//! values those requests return. A chart's whole range over a continuous axis also says whether
-//! its points were chosen from the column store's codes or from the evaluated rows, and why
-//! (`continuous_axis`, G212).
+//! values those requests return.
 //!
 //! Role: measure query vertipaq
 //!
@@ -57,9 +55,6 @@ pub(in crate::preview) enum Kind {
     Rows,
     /// Every combination of columns (`ALL`).
     All,
-    /// A `SUMMARIZECOLUMNS` table whose items are all aggregations, kept whole by an earlier
-    /// query with the same text and filters.
-    Table,
 }
 
 impl Kind {
@@ -73,7 +68,6 @@ impl Kind {
             Kind::Values => "values",
             Kind::Rows => "rows",
             Kind::All => "all",
-            Kind::Table => "table",
         }
     }
 }
@@ -166,9 +160,6 @@ pub(in crate::preview) struct Trace {
     code_labels: HashMap<(ColId, u32), Arc<str>>,
     names: HashMap<ColId, Arc<str>>,
     tables: HashMap<TabId, Arc<str>>,
-    /// How a chart's whole range over a continuous axis chose its points (G212): `None` from
-    /// the column store's codes, else from the evaluated rows, for this reason.
-    continuous_axis: Option<Option<String>>,
 }
 
 impl Default for Trace {
@@ -197,14 +188,7 @@ impl Trace {
             code_labels: HashMap::new(),
             names: HashMap::new(),
             tables: HashMap::new(),
-            continuous_axis: None,
         }
-    }
-
-    /// Records how a chart's whole range over a continuous axis chose its points: from the
-    /// column store's codes (`why` `None`), or from the evaluated rows, `why` not the codes.
-    pub(in crate::preview) fn continuous_axis(&mut self, why: Option<&str>) {
-        self.continuous_axis = Some(why.map(|w| clip(w.to_string()).to_string()));
     }
 
     /// An evaluation ends, after `work` steps.
@@ -304,7 +288,7 @@ impl Trace {
             o.insert("answered".into(), json!(r.answered));
             list.push(Value::Object(o));
         }
-        let mut detail = json!({
+        json!({
             "total_ms": ms(total),
             "storage_ms": ms(storage),
             "evaluation_ms": ms(total.saturating_sub(storage)),
@@ -317,19 +301,7 @@ impl Trace {
             "rows_one_by_one": self.one_by_one,
             "requests": list,
             "requests_dropped": self.dropped,
-        });
-        if let (Some(why), Some(o)) = (&self.continuous_axis, detail.as_object_mut()) {
-            let mut a = Map::new();
-            a.insert(
-                "points_from".into(),
-                json!(if why.is_some() { "rows" } else { "codes" }),
-            );
-            if let Some(w) = why {
-                a.insert("reason".into(), json!(w));
-            }
-            o.insert("continuous_axis".into(), Value::Object(a));
-        }
-        detail
+        })
     }
 }
 
@@ -530,31 +502,6 @@ impl Engine<'_, '_> {
     pub(super) fn trace_end_if_worked(&mut self, answered: bool) {
         if let Some(tr) = self.ctx.st.trace.as_mut() {
             tr.end_if_worked(answered);
-        }
-    }
-
-    /// A `SUMMARIZECOLUMNS` table of `rows` rows answered whole from the kept tables: one
-    /// request, a cache hit.
-    pub(super) fn trace_kept_table(&mut self, rows: usize) {
-        let level = self.ctx.st.trace.as_ref().map_or(0, |tr| tr.open.len());
-        if let Some(tr) = self.ctx.st.trace.as_mut() {
-            tr.begin(Request {
-                level,
-                kind: Kind::Table,
-                table: Arc::from(""),
-                columns: Vec::new(),
-                group_by: Vec::new(),
-                filters: Vec::new(),
-                rows_scanned: 0,
-                rows_returned: None,
-                elapsed: Duration::ZERO,
-                cache: Cache::None,
-                answered: false,
-            });
-            if let Some(o) = tr.open.last_mut() {
-                o.cache = Cache::Hit;
-            }
-            tr.end(true, Some(rows as u64));
         }
     }
 

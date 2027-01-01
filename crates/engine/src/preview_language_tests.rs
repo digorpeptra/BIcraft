@@ -252,6 +252,31 @@ fn a_column_already_sorted_follows_a_new_language() {
     }
 }
 
+/// A text looked up in a column of an opened PBIX is found again once the model's language changed: the
+/// table of its values' keys was made for the language before.
+#[test]
+fn a_text_already_looked_up_is_found_in_a_new_language() {
+    let dir = crate::tempdir::TempDir::new("engine-new-language-keys");
+    let path = dir.path().join("words.pbix");
+    let mut made = session("en-US", &["a", "b", "cote", "coté", "côte"]);
+    run(
+        &mut made,
+        "file.save_as",
+        json!({"path": path, "overwrite": true}),
+    );
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": path}));
+    for culture in ["en-US", "fr-FR", "en-US"] {
+        run(&mut s, "model.set", json!({"culture": culture}));
+        for filter in ["TREATAS({\"cote\"}, W[Word])", "W[Word] = \"cote\""] {
+            let q = format!("EVALUATE ROW(\"x\", CALCULATE(COUNTROWS(W), {filter}))");
+            let out = run(&mut s, "dax.evaluate", json!({"query": q}));
+            let got = out["results"][0]["rows"][0]["[x]"].as_f64();
+            assert_eq!(got, Some(1.0), "{culture} {filter}");
+        }
+    }
+}
+
 /// Two texts that are two values of a column keep each its own place, whatever names them: a
 /// sort-by column, a filter of the Data view.
 #[test]

@@ -192,7 +192,7 @@ fn map_settings_add_a_map_type_opens_its_form_and_draws_the_map() {
     let sm = visual_named(&h, "shapeMap");
     assert_eq!(snap_visual(&h, &sm.visual)["shape_map"]["source"], "builtin");
     select(&mut h, &sm);
-    h.get_by_role_and_label(Role::Button, "Format visual").click();
+    h.get_by_role_and_label(Role::Tab, "Format visual").click();
     steps(&mut h, 3);
     assert_eq!(h.state().panes.format.tab, Tab::Format);
     h.get_by_label("Visual cards").click();
@@ -285,7 +285,7 @@ fn map_settings_world_countries_writes_the_built_in_map_and_draws_it() {
     let mut h = open(true);
     let sm = visual_named(&h, "shapeMap");
     select(&mut h, &sm);
-    h.get_by_role_and_label(Role::Button, "Format visual").click();
+    h.get_by_role_and_label(Role::Tab, "Format visual").click();
     steps(&mut h, 3);
     h.get_by_label("Visual cards").click();
     settle(&mut h);

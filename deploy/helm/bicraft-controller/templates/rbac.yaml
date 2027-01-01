@@ -6,7 +6,7 @@ metadata:
     {{- include "bicraft-controller.labels" . | nindent 4 }}
 ---
 # Least privilege, in the release namespace only. No delete on the owned objects (the garbage
-# collector removes them with their workspace), no access to pods, secrets or anything else.
+# collector removes them with their workspace), no access to pods, other secrets or anything else.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -29,6 +29,13 @@ rules:
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
     verbs: ["get", "list", "create", "patch"]
+  {{- if include "bicraft-controller.keepsSignOuts" . }}
+  # The sessions ended at their provider (sign-outs.yaml makes the Secret, so nothing may create one).
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: [{{ include "bicraft-controller.signOutsName" . | quote }}]
+    verbs: ["get", "update"]
+  {{- end }}
   {{- if gt (int .Values.controller.replicas) 1 }}
   # The lease by which the replicas elect the one that acts. Creating cannot be limited to a name
   # (the object has none yet when it is checked); reading and renewing are, to this one.

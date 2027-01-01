@@ -1,5 +1,5 @@
 //! What each signed-in reader left in a report, given back on their next visit (docs/dev/auth.md,
-//! "The viewer in a browser"): the page, the slicers and the filters they changed
+//! "What a reader finds again"): the page, the slicers and the filters they changed
 //! ([`bicraft_engine::Session::kept_state`]).
 //!
 //! Role: write session report filter (server)

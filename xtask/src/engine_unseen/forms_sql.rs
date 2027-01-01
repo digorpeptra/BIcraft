@@ -188,7 +188,7 @@ impl Writer<'_> {
                 };
                 vec![of(false)?, of(true)?]
             }
-            Form::RowsOfId => {
+            Form::RowsOfId | Form::WholeRows => {
                 let filters = self.slicers(&a.slicers)?;
                 let filters: Vec<&Filter> = filters.iter().collect();
                 let columns = by.iter().enumerate();
@@ -241,6 +241,51 @@ impl Writer<'_> {
                 let g = self.grouped(fact, &by, &[other.on], &[sum, rows], &[either], false)?;
                 vec![shown(&g, &by)]
             }
+            Form::InBoth(second) => {
+                let other = self.m.views.iter().find(|v| v.fact == *second);
+                let other = self.fact(other.ok_or("no second facts")?)?;
+                let (here, there) = (
+                    self.groups(fact, &by, &[], &[])?,
+                    self.groups(other, &by, &[], &[])?,
+                );
+                let count =
+                    |how: &str| format!("(SELECT NULLIF(COUNT(*), 0) FROM (({here}) {how} ({there})) AS m)");
+                let side = |g: &str, a: u8, b: u8| format!("SELECT g0, {a} AS a, {b} AS b FROM ({g}) AS g");
+                let only = |b: u8| format!("NULLIF(SUM(CASE WHEN a = 1 AND b = {b} THEN 1 ELSE 0 END), 0)");
+                vec![
+                    format!(
+                        "SELECT {} AS a0, {} AS a1 FROM (SELECT g0, MAX(a) AS a, MAX(b) AS b FROM ({} UNION ALL {}) \
+                         AS u GROUP BY g0) AS m",
+                        only(1),
+                        only(0),
+                        side(&here, 1, 0),
+                        side(&there, 0, 1)
+                    ),
+                    format!("SELECT {} AS a0, {} AS a1", count("INTERSECT"), count("EXCEPT")),
+                ]
+            }
+            Form::Lengths => {
+                let (g, t) = (first()?, *by.get(1).ok_or("no text")?);
+                let n = name(t);
+                let text = if self.dialect == Dialect::Polars {
+                    format!("CAST({n} AS VARCHAR)")
+                } else {
+                    n
+                };
+                // (`LEN` of a blank is a blank, which the average leaves out)
+                let length = format!("LENGTH({text})");
+                let mean = Made::new(
+                    format!("AVG({length})"),
+                    &[format!("SUM({length})"), format!("COUNT({length})")],
+                    "CAST(SUM({0}) AS DOUBLE) / NULLIF(SUM({1}), 0)",
+                );
+                let values = [Made::extreme("MIN", &text), mean];
+                let keys = [g];
+                vec![shown(
+                    &self.grouped(fact, &keys, &[], &values, &[], false)?,
+                    &keys,
+                )]
+            }
             Form::OverMean => {
                 let k = name(first()?);
                 let real = v.nums.get(a.num % v.nums.len().max(1)).is_some_and(|n| n.real);
@@ -268,7 +313,7 @@ impl Writer<'_> {
     }
 
     /// The filters of a question.
-    fn slicers(&self, all: &[Slicer]) -> Result<Vec<Filter>, String> {
+    pub(super) fn slicers(&self, all: &[Slicer]) -> Result<Vec<Filter>, String> {
         let of = |s: &Slicer| {
             if s.kind == Kind::List && s.from.from == s.from.to {
                 let on = self.place(&s.on.name)?;
@@ -466,7 +511,7 @@ mod tests {
         };
         let all = drawn();
         let every = titles(&mut all.iter().flat_map(|(_, _, q)| q.iter().map(|(_, a)| &a.form)));
-        assert_eq!(every.len(), 19, "{every:?}");
+        assert_eq!(every.len(), 22, "{every:?}");
         for seed in [1, 2, 3, 77] {
             let mut has = std::collections::BTreeSet::new();
             for (_, m, asked) in all.iter().filter(|(s, ..)| *s == seed) {

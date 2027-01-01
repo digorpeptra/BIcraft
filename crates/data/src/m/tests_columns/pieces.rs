@@ -139,7 +139,7 @@ fn differ(what: &str, got: &str, wanted: &str) -> String {
 
 /// Compares the ways to evaluate `query`; how many pieces it had, and whether it gave a table. `Err`: how they
 /// differ.
-fn compared(query: &str, opts: &SourceOptions) -> Result<Option<(usize, bool)>, String> {
+pub(in crate::m) fn compared(query: &str, opts: &SourceOptions) -> Result<Option<(usize, bool)>, String> {
     let (rows, whole) = whole(query, opts);
     let (load, _) = loaded(query, opts);
     if load != whole {
@@ -451,6 +451,37 @@ fn a_file_larger_than_what_may_be_held_is_read_in_pieces() {
     let wanted = load_m_with(&sorted, &opts).unwrap();
     opts.limits.max_bytes = 20_000;
     assert_eq!(load_m_with(&sorted, &opts).unwrap(), wanted);
+}
+
+/// The names of a step's columns are read from a few of its rows, and headers promoted under rows skipped are
+/// those of the first piece: no step is held whole for them.
+#[test]
+fn names_of_columns_are_read_without_the_rows() {
+    let dir = TempDir::new("pieces-names");
+    let opts = folder(dir.path(), 2, None);
+    let rows: String = (0..400).map(|i| format!("{i},{}\n", i % 7)).collect();
+    std::fs::write(dir.path().join("in/part0.csv"), format!("Id,Key\n{rows}")).unwrap();
+    let file = "Csv.Document(File.Contents(\"in/part0.csv\"))";
+    let typed = "Table.TransformColumnTypes(Table.PromoteHeaders(File), {{\"Id\", Int64.Type}})";
+    for step in [
+        "Table.FillDown(T, Table.ColumnNames(T))",
+        "Table.ReplaceErrorValues(T, List.Transform(Table.ColumnNames(T), each {_, null}))",
+        "Table.ReplaceValue(T, \"1\", \"x\", Replacer.ReplaceValue, List.Skip(Table.ColumnNames(T)))",
+        "Table.SelectColumns(T, List.Select(Table.ColumnNames(T), each _ <> \"Key\"))",
+        "Table.RenameColumns(T, {{Table.ColumnNames(T){0}, \"First\"}, {\"Key\", \"K\" & Text.From(1)}})",
+        // the names after a step that changes them, and of another table
+        "Table.TransformColumnNames(Table.SelectColumns(T, List.FirstN(Table.ColumnNames(U), 1)), Text.Upper)",
+        "Table.PromoteHeaders(Table.Skip(File, 3))",
+        "Table.TransformColumnNames(Table.PromoteHeaders(Table.Skip(File, 3)), each \"c\" & _)",
+    ] {
+        let query = format!(
+            "let File = {file}, T = {typed}, U = Table.DuplicateColumn(T, \"Id\", \"Again\") in\n  {step}"
+        );
+        match compared(&query, &opts) {
+            Ok(Some((pieces, true))) if pieces > 1 => {}
+            other => panic!("{step}: {other:?}"),
+        }
+    }
 }
 
 /// A step that two others read is evaluated once, for both; one that a function names is evaluated whole, and the
@@ -889,4 +920,30 @@ fn letters_that_look_like_a_mark_are_read_as_letters() {
         shown.contains("\u{FF}\u{FE}") && shown.contains("\u{FE}\u{FF}"),
         "{shown:.300}"
     );
+}
+
+/// The error is the one of the innermost step though a step after it was refused at a row before.
+#[test]
+fn a_step_refused_early_leaves_its_place_to_an_error_before_it() {
+    let dir = TempDir::new("pieces-refused");
+    let rows: String = (0..400).map(|i| format!("{i},2026-01-05\n")).collect();
+    std::fs::write(dir.join("t.csv"), format!("Id,Day\n{rows}")).unwrap();
+    let opts = SourceOptions {
+        file_roots: vec![dir.path().to_path_buf()],
+        ..SourceOptions::default()
+    };
+    for (table, told) in [
+        ("5", "We cannot convert the value 5 to type Table"),
+        ("#table({\"a\"}, {})", "explicit offset"),
+    ] {
+        let query = format!(
+            "let T = Table.PromoteHeaders(Csv.Document(File.Contents(\"t.csv\"))), \
+             A = Table.AddColumn(T, \"More\", each if [Id] = \"390\" then {table} else #table({{\"a\"}}, {{{{1}}}})), \
+             E = Table.ExpandTableColumn(A, \"More\", {{\"a\"}}) in\n\
+             Table.TransformColumnTypes(E, {{{{\"Day\", type datetimezone}}}})"
+        );
+        let wanted = whole(&query, &opts).1;
+        assert!(wanted.contains(told), "{wanted}");
+        assert_eq!(compared(&query, &opts), Ok(Some((0, false))), "{query}");
+    }
 }

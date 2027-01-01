@@ -209,3 +209,130 @@ require("fs").writeFileSync(process.argv[2], JSON.stringify({ gauge: [gauge(50),
         "{got}"
     );
 }
+
+/// Ten thousand points are drawn again without an element made anew; one more is a heat map of some hundreds of
+/// marks that add up to them, and a click under it draws each point.
+#[test]
+fn a_scatter_of_ten_thousand_points_is_changed_in_place_and_one_more_is_a_heat_map() {
+    if !has_node() {
+        eprintln!("note: node is not on the PATH; the marks are not counted (development check)");
+        return;
+    }
+    let script = r##"
+function l(n, f) { var out = []; for (var i = 0; i < n; i++) { out.push(f(i)); } return out; }
+function view(n, size) { return dataView([col("Name", "details", l(n, function (i) { return "p" + i; }))], [col("X", "x", l(n, function (i) { return i * 7919 % 1009; })), col("Y", "y", l(n, function (i) { return i * 104729 % 997; }))],
+  { style: { animation: false }, markers: { size: size } }); }
+function run(n) {
+  var one = made("scatter"), out = { made: [] };
+  function count(t) { return one.root.all(t).length; }
+  [3, 4].forEach(function (size) { MADE = 0; one.v.update({ dataViews: [view(n, size)], viewport: { width: 600, height: 400 }, type: 2 }); out.made.push(MADE); });
+  out.circles = count("circle"); out.cells = count("polygon");
+  out.says = one.root.all("text").map(function (e) { return e.textContent; }).filter(function (s) { return /points/.test(s); });
+  var way = one.root.all("text").filter(function (e) { return e.attrs.role === "button"; })[0];
+  if (way) { fire(way, "click", {}); out.after = count("circle");
+    out.back = one.root.all("text").filter(function (e) { return e.attrs.role === "button"; }).map(function (e) { return e.textContent; }); }
+  return out;
+}
+require("fs").writeFileSync(process.argv[2], JSON.stringify([run(10000), run(10001)]));
+"##;
+    let got = node(
+        "redraw-scatter",
+        &format!("{DOM}{PAGE}{}{script}", plugins()),
+        None,
+    );
+    let n = |i: usize, f: &str| got[i][f].as_u64().unwrap();
+    assert_eq!(
+        (n(0, "circles"), &got[0]["made"][1]),
+        (10_000, &json!(0)),
+        "{}",
+        got[0]
+    );
+    assert!(got[0]["says"].as_array().unwrap().is_empty());
+    assert!(
+        n(1, "cells") > 100 && n(1, "cells") < 2_000 && n(1, "circles") < 300,
+        "{}",
+        got[1]
+    );
+    assert_eq!(
+        got[1]["says"],
+        json!(["Show the points", "Heat map of 10,001 points"])
+    );
+    assert_eq!(
+        (n(1, "after"), &got[1]["back"]),
+        (10_001, &json!(["Show the heat map"]))
+    );
+}
+
+/// The zone that had no room as set is said in Power BI's Format pane, on its card, until it has it (G1273).
+#[test]
+fn a_zone_without_room_is_said_on_its_card() {
+    if !has_node() {
+        eprintln!("note: node is not on the PATH; the format pane is not read (development check)");
+        return;
+    }
+    let script = r##"
+var out = {};
+Object.keys(CASES).forEach(function (name) {
+  var c = CASES[name], one = made(c.plugin || name);
+  var zones = { idChartZone: { x: 0, y: 0, width: 4, height: 4 } }, objects = Object.assign({}, c.objects || {}, zones);
+  var view = c.matrix ? matrixView(objects) : dataView(c.cats, c.vals, objects), plain = c.matrix ? matrixView(c.objects || {}) : dataView(c.cats, c.vals, c.objects || {});
+  function says(v) {
+    one.v.update({ dataViews: [v], viewport: { width: 300, height: 200 }, type: 2 });
+    return one.v.getFormattingModel().cards.filter(function (c) { return /not enough room/.test(c.displayName); }).map(function (c) { return c.displayName; });
+  }
+  out[name] = [says(view), says(plain)];
+});
+require("fs").writeFileSync(process.argv[2], JSON.stringify(out));
+"##;
+    let got = node(
+        "zones-lost",
+        &format!("{DOM}{PAGE}{}{VIEWS}{script}", plugins()),
+        None,
+    );
+    for (name, r) in got.as_object().unwrap() {
+        let said = r[0].as_array().unwrap();
+        assert!(
+            said.contains(&json!("Chart zone (not enough room)")),
+            "{name}: {r}"
+        );
+        assert_eq!(r[1], json!([]), "{name}, once it has the room");
+    }
+}
+
+/// While a visual's question runs, or once it failed, the host gives no column: no visual then asks for fields
+/// it may have, first or after a drawing, whatever form the empty update takes (G1016).
+#[test]
+fn a_visual_without_data_asks_for_no_field_it_may_have() {
+    if !has_node() {
+        eprintln!("note: node is not on the PATH; the empty updates are not tried (development check)");
+        return;
+    }
+    let script = r##"
+var out = {};
+Object.keys(CASES).forEach(function (name) {
+  var c = CASES[name], one = made(c.plugin || name), full = c.matrix ? matrixView(c.objects || {}) : dataView(c.cats, c.vals, c.objects || {});
+  function says(views) { one.v.update({ dataViews: views, viewport: { width: 600, height: 300 }, type: 2 }); return one.root.all("p").map(function (p) { return p.textContent; }).join("|"); }
+  out[name] = [says([{ metadata: { columns: [] } }]), says(undefined), says([full]), says([{ metadata: { columns: [] } }]), says([]), says([undefined])];
+});
+require("fs").writeFileSync(process.argv[2], JSON.stringify(out));
+"##;
+    let got = node(
+        "redraw-empty",
+        &format!("{DOM}{PAGE}{}{VIEWS}{script}", plugins()),
+        None,
+    );
+    let all = got.as_object().unwrap();
+    assert!(all.len() >= 19, "{}", all.len());
+    for (name, r) in all {
+        for (i, text) in r.as_array().unwrap().iter().enumerate() {
+            let text = text.as_str().unwrap();
+            assert!(!text.contains("Add "), "{name}, update {i}: {text}");
+            // (with its data it draws, and says nothing)
+            assert_eq!(
+                text.contains("No data yet."),
+                i != 2,
+                "{name}, update {i}: {text}"
+            );
+        }
+    }
+}

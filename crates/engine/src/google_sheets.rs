@@ -10,7 +10,7 @@
 //! spreadsheet; without one it reads `BICRAFT_GOOGLE_SHEETS_TOKEN`. The token is read when a
 //! spreadsheet is exported. See docs/formats/google-sheets.md.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bicraft_webdata::GoogleSheetsConnector;
 use bicraft_webdata::auth::Secret;
@@ -18,6 +18,7 @@ use bicraft_webdata::google_sheets::{self as sheets, TokenProvider};
 use serde_json::{Value, json};
 
 use crate::Session;
+use crate::credentials_kept::KeptOne;
 use crate::params::{allow, opt_bool, opt_str};
 
 /// The environment variable holding a token when the session has none.
@@ -26,43 +27,7 @@ pub const TOKEN_ENV: &str = "BICRAFT_GOOGLE_SHEETS_TOKEN";
 pub const API_ROOT_ENV: &str = "BICRAFT_GOOGLE_SHEETS_API_ROOT";
 
 /// The session's Google Sheets token, shared by its connectors.
-#[derive(Clone, Default)]
-pub struct GoogleSheetsCredentials(Arc<Mutex<Option<Secret>>>);
-
-impl std::fmt::Debug for GoogleSheetsCredentials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "GoogleSheetsCredentials({})",
-            if self.has() { "a token" } else { "none" }
-        )
-    }
-}
-
-impl GoogleSheetsCredentials {
-    fn slot(&self) -> std::sync::MutexGuard<'_, Option<Secret>> {
-        match self.0.lock() {
-            Ok(m) => m,
-            Err(p) => p.into_inner(),
-        }
-    }
-
-    pub fn set(&self, t: Secret) {
-        *self.slot() = Some(t);
-    }
-
-    pub fn clear(&self) -> bool {
-        self.slot().take().is_some()
-    }
-
-    pub fn has(&self) -> bool {
-        self.slot().is_some()
-    }
-
-    fn get(&self) -> Option<Secret> {
-        self.slot().clone()
-    }
-}
+pub type GoogleSheetsCredentials = KeptOne<Secret>;
 
 /// The session's token, else the environment's.
 fn token(store: &GoogleSheetsCredentials) -> Result<Secret, String> {

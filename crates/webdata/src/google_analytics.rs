@@ -945,6 +945,10 @@ impl Source for AnalyticsSource {
         }
     }
 
+    fn fields(&self, _: &[String]) -> &'static [&'static str] {
+        &["Id"]
+    }
+
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
         let property = self.property(path)?;
         let m = self.metadata(&property)?;

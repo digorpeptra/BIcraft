@@ -48,12 +48,14 @@ pub enum EnteredType {
     Date,
     /// Date/time (`type datetime`).
     DateTime,
+    /// Time (`type time`): the time of a day, without the day.
+    Time,
     /// True/false (`type logical`).
     Logical,
 }
 
 impl EnteredType {
-    pub const ALL: [EnteredType; 8] = [
+    pub const ALL: [EnteredType; 9] = [
         EnteredType::Text,
         EnteredType::Whole,
         EnteredType::Number,
@@ -61,11 +63,12 @@ impl EnteredType {
         EnteredType::Percent,
         EnteredType::Date,
         EnteredType::DateTime,
+        EnteredType::Time,
         EnteredType::Logical,
     ];
 
     /// The name in commands (`text`, `whole`, `number`, `fixed`, `percentage`, `date`, `datetime`,
-    /// `logical`).
+    /// `time`, `logical`).
     pub fn name(self) -> &'static str {
         match self {
             EnteredType::Text => "text",
@@ -75,6 +78,7 @@ impl EnteredType {
             EnteredType::Percent => "percentage",
             EnteredType::Date => "date",
             EnteredType::DateTime => "datetime",
+            EnteredType::Time => "time",
             EnteredType::Logical => "logical",
         }
     }
@@ -90,6 +94,7 @@ impl EnteredType {
             "percentage" | "percent" => EnteredType::Percent,
             "date" => EnteredType::Date,
             "datetime" => EnteredType::DateTime,
+            "time" => EnteredType::Time,
             "logical" | "boolean" | "bool" => EnteredType::Logical,
             _ => return None,
         })
@@ -105,6 +110,7 @@ impl EnteredType {
             EnteredType::Percent => "Percentage.Type",
             EnteredType::Date => "type date",
             EnteredType::DateTime => "type datetime",
+            EnteredType::Time => "type time",
             EnteredType::Logical => "type logical",
         }
     }
@@ -121,7 +127,7 @@ impl EnteredType {
             EnteredType::Whole => DataType::Int64,
             EnteredType::Number | EnteredType::Percent => DataType::Double,
             EnteredType::Fixed => DataType::Decimal,
-            EnteredType::Date | EnteredType::DateTime => DataType::DateTime,
+            EnteredType::Date | EnteredType::DateTime | EnteredType::Time => DataType::DateTime,
             EnteredType::Logical => DataType::Boolean,
         }
     }
@@ -137,6 +143,7 @@ impl EnteredType {
             DataType::Boolean => EnteredType::Logical,
             DataType::DateTime => match date_kind {
                 Some(DateKind::Date) => EnteredType::Date,
+                Some(DateKind::Time) => EnteredType::Time,
                 Some(_) => EnteredType::DateTime,
                 None if values
                     .iter()
@@ -174,7 +181,7 @@ pub struct Entered {
 }
 
 /// The type a column of texts is given: whole number, decimal number, fixed decimal number (with
-/// the culture's currency symbol), date, date/time, true/false, else text (empty texts are skipped; a
+/// the culture's currency symbol), date, date/time, time, true/false, else text (empty texts are skipped; a
 /// column of empty texts is text). Numbers may have groups, a per cent sign or brackets
 /// (`textforms`). Looks at the first [`DETECT_ROWS`] texts.
 pub fn infer_texts<'a>(texts: impl IntoIterator<Item = &'a str>, culture: Culture) -> EnteredType {
@@ -206,6 +213,7 @@ pub fn infer_texts<'a>(texts: impl IntoIterator<Item = &'a str>, culture: Cultur
                 EnteredType::DateTime
             }
         }
+        _ if !texts.is_empty() && texts.iter().all(|t| textforms::clock(t).is_some()) => EnteredType::Time,
         _ => EnteredType::Text,
     }
 }
@@ -220,15 +228,27 @@ pub(super) fn converted(text: &str, ty: EnteredType, culture: &CultureInfo) -> O
         EnteredType::Percent => MType::facet(Kind::Number, Facet::Percentage),
         EnteredType::Date => MType::prim(Kind::Date),
         EnteredType::DateTime => MType::prim(Kind::DateTime),
+        EnteredType::Time => MType::prim(Kind::Time),
         EnteredType::Logical => MType::prim(Kind::Logical),
     };
     Some(match convert::text_to(text, &t, culture)?.ok()?? {
         Value::Number(n) => CellValue::Real(n.f()),
         Value::Logical(b) => CellValue::Bool(b),
         Value::Date(d) => CellValue::DateTime(d as f64),
+        Value::Time(ticks) => CellValue::DateTime(convert::ticks_to_days(ticks)),
         Value::DateTime(ticks) => CellValue::DateTime(convert::ticks_to_days(ticks)),
         _ => return None,
     })
+}
+
+/// `text` as a value of type `ty`, in any form a file has.
+fn typed_text(text: &str, ty: EnteredType, culture: Culture) -> Result<CellValue, String> {
+    if ty == EnteredType::Time {
+        return textforms::clock(text)
+            .map(CellValue::DateTime)
+            .ok_or_else(|| format!("cannot read `{text}` as a time"));
+    }
+    textforms::read(text, ty.data_type(), culture)
 }
 
 /// Whether `Table.TransformColumnTypes` reads each of `texts` as [`infer_texts`] did. It does not
@@ -241,7 +261,7 @@ fn converts(texts: &[&str], ty: EnteredType, name: &str, culture: Culture) -> bo
 fn converts_cleaned(texts: &[&str], chars: &[char], ty: EnteredType, name: &str, culture: Culture) -> bool {
     let info = CultureInfo::from_name(name);
     texts.iter().filter(|t| !t.trim().is_empty()).all(|t| {
-        let ours = textforms::read(t, ty.data_type(), culture).ok();
+        let ours = typed_text(t, ty, culture).ok();
         match (converted(&cleaned(t, chars), ty, &info), ours) {
             (Some(CellValue::Real(a)), Some(CellValue::Real(b))) => a == b,
             (Some(CellValue::Real(a)), Some(CellValue::Int(b))) => a == b as f64,
@@ -355,7 +375,8 @@ pub fn infer_column(
         ),
         DataType::DateTime => Some(match date_kind {
             // a date/time at midnight everywhere is a date (an Excel date cell)
-            Some(DateKind::DateTimeZone | DateKind::Time) => EnteredType::DateTime,
+            Some(DateKind::Time) => EnteredType::Time,
+            Some(DateKind::DateTimeZone) => EnteredType::DateTime,
             _ => EnteredType::of_column(data_type, None, head)?,
         }),
         other => EnteredType::of_column(other, date_kind, head),
@@ -380,17 +401,23 @@ pub fn cell_text(v: &CellValue, ty: EnteredType, culture: Culture) -> Option<Str
         (CellValue::Decimal(n), _) => cv::format_decimal(*n, sep),
         (CellValue::Bool(b), _) => if *b { "true" } else { "false" }.to_string(),
         (CellValue::DateTime(x), EnteredType::Date) => cv::format_datetime(x.floor()),
+        (CellValue::DateTime(x), EnteredType::Time) => {
+            let text = cv::format_datetime(1.0 + x.rem_euclid(1.0));
+            text.split_once('T')
+                .map_or("00:00:00", |(_, time)| time)
+                .to_string()
+        }
         (CellValue::DateTime(x), _) => cv::format_datetime(*x),
     })
 }
 
 /// The typed value of `cell` in a column of type `ty`, reading text with `culture`.
 fn typed(cell: &Cell, ty: EnteredType, culture: Culture) -> Result<CellValue, String> {
-    let to = ty.data_type();
     let v = match cell {
         Cell::Null => return Ok(CellValue::Null),
         Cell::Text(t) if ty == EnteredType::Text => return Ok(CellValue::Text(t.clone())),
-        Cell::Text(t) => textforms::read(t, to, culture)?,
+        Cell::Text(t) if t.trim().is_empty() => textforms::read(t, ty.data_type(), culture)?,
+        Cell::Text(t) => typed_text(t, ty, culture)?,
         Cell::Number(x) if !x.is_finite() => return Err(format!("{x} is not a number a cell can hold")),
         Cell::Number(x) => match ty {
             EnteredType::Text => {
@@ -405,7 +432,7 @@ fn typed(cell: &Cell, ty: EnteredType, culture: Culture) -> Result<CellValue, St
                 Some(n) => CellValue::Decimal(n),
                 None => return Err(format!("{x} is out of the fixed decimal range")),
             },
-            EnteredType::Date | EnteredType::DateTime | EnteredType::Logical => {
+            EnteredType::Date | EnteredType::DateTime | EnteredType::Time | EnteredType::Logical => {
                 return Err(format!("{x} is a number, not a {}", ty.name()));
             }
         },
@@ -634,7 +661,7 @@ pub fn write(columns: &[(String, EnteredType)], texts: &[Vec<Option<String>>]) -
     }
     json.push(']');
     let packed = miniz_oxide::deflate::compress_to_vec(json.as_bytes(), 6);
-    let b64 = super::lib::misc::base64_encode(&packed);
+    let b64 = bicraft_env::encode::base64(&packed);
     let fields: Vec<String> = columns
         .iter()
         .map(|(n, _)| format!("{} = _t", m_field(n)))

@@ -74,6 +74,8 @@ pub struct Account {
     /// The accepted programmatic access token (others get HTTP 401).
     pub token: String,
     pub warehouse: String,
+    /// The user who may sign in with a key pair, as a token names them (`MYORG-ACCT.USER`).
+    pub key_user: Option<String>,
     /// `DATABASE.SCHEMA.TABLE` → table.
     pub tables: HashMap<String, FakeTable>,
     /// Polls answered HTTP 202 before the result.
@@ -90,6 +92,8 @@ pub struct Account {
     pub never_finish: bool,
     /// How long each partition after the first takes to be answered (a slow server).
     pub partition_delay: Duration,
+    /// How long the server takes to say the handle of a statement it runs already.
+    pub submit_delay: Duration,
     /// Answers every `SELECT` (but the `INFORMATION_SCHEMA` listing) in place of the tables.
     pub answer: Option<SqlAnswer>,
 }
@@ -293,10 +297,20 @@ fn respond(req: &Req, state: &Mutex<State>) -> Reply {
                 .into_bytes(),
         );
     }
-    let expected = format!("Bearer {}", st.acct.token);
-    if req.header("authorization") != Some(expected.as_str())
-        || req.header("x-snowflake-authorization-token-type") != Some("PROGRAMMATIC_ACCESS_TOKEN")
-    {
+    let said = req
+        .header("authorization")
+        .and_then(|h| h.strip_prefix("Bearer "));
+    let known = match req.header("x-snowflake-authorization-token-type") {
+        Some("PROGRAMMATIC_ACCESS_TOKEN") => said == Some(st.acct.token.as_str()),
+        // (its signature is checked by the connector's own tests)
+        Some("KEYPAIR_JWT") => said
+            .and_then(|jwt| jwt.split('.').nth(1))
+            .and_then(|c| bicraft_env::encode::unbase64(&c.replace('-', "+").replace('_', "/")))
+            .and_then(|c| serde_json::from_slice::<Value>(&c).ok())
+            .is_some_and(|c| c["sub"].as_str().map(str::to_string) == st.acct.key_user),
+        _ => false,
+    };
+    if !known {
         return api_error(401, "390303", "Invalid OAuth access token.");
     }
     let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
@@ -338,6 +352,9 @@ fn respond(req: &Req, state: &Mutex<State>) -> Reply {
             },
         );
         let acct = st.acct.clone();
+        drop(st);
+        std::thread::sleep(acct.submit_delay);
+        let mut st = state.lock().unwrap();
         return statement(&id, st.stmts.get_mut(&id).unwrap(), &acct);
     }
     if let Some(rest) = path.strip_prefix("/api/v2/statements/") {

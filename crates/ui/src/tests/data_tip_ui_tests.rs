@@ -209,6 +209,45 @@ fn the_tooltip_follows_the_nearest_category_anywhere_in_the_plot() {
     assert!(guides(&h).0.is_empty());
 }
 
+/// With the page in high contrast the tooltip is white on black, with an edge that tells it from the page.
+#[test]
+fn a_tooltip_over_a_high_contrast_page_has_its_colours() {
+    let mut h = app();
+    let (p, _) = between(&h, 0.4, 0.5);
+    hover(&mut h, p);
+    let boxes = |h: &Harness<'_, App>| -> Vec<(egui::Color32, bool)> {
+        let Some(at) = h.query_by_label("Northwind").map(|n| n.rect().center()) else {
+            return Vec::new();
+        };
+        // (a frame with a shadow is several shapes in one)
+        let mut all: Vec<&egui::Shape> = h.output().shapes.iter().map(|c| &c.shape).collect();
+        let mut out = Vec::new();
+        while let Some(shape) = all.pop() {
+            match shape {
+                egui::Shape::Vec(l) => all.extend(l),
+                egui::Shape::Rect(r) if r.rect.contains(at) && r.rect.width() < 400.0 => out.push((
+                    r.fill,
+                    r.stroke.width > 0.0 && r.stroke.color == egui::Color32::WHITE,
+                )),
+                _ => {}
+            }
+        }
+        out
+    };
+    let high = (egui::Color32::BLACK, true);
+    assert!(
+        !boxes(&h).is_empty() && !boxes(&h).contains(&high),
+        "{:?}",
+        boxes(&h)
+    );
+    h.state_mut().prefs.report_contrast = true;
+    for _ in 0..20 {
+        h.step();
+    }
+    hover(&mut h, p);
+    assert!(boxes(&h).contains(&high), "{:?}", boxes(&h));
+}
+
 /// A viewer that takes no click reads the chart the same way.
 #[test]
 fn a_viewer_only_window_reads_the_plot() {
@@ -349,4 +388,42 @@ fn the_left_arrow_goes_to_the_next_data_point_from_right_to_left() {
     h.key_press(egui::Key::ArrowRight);
     steps(&mut h, 2);
     assert_eq!(at(&h), Some(0));
+}
+
+/// G1091, G332: the order of the visuals and the points of a chart are listed once for a snapshot and its
+/// drawing, and again when either changes.
+#[test]
+fn the_keyboards_lists_are_made_once_for_what_is_shown() {
+    use std::sync::Arc;
+    let mut h = app();
+    let order = |h: &Harness<'_, App>| crate::visual_focus::order(h.state()).unwrap().1;
+    let first = order(&h);
+    let name = first[0].name.clone();
+    let points = crate::point_keys::targets(h.state(), &name);
+    assert!(!points.is_empty());
+    steps(&mut h, 3);
+    assert!(Arc::ptr_eq(&first, &order(&h)));
+    assert!(Arc::ptr_eq(
+        &points,
+        &crate::point_keys::targets(h.state(), &name)
+    ));
+    h.state_mut().lang = crate::i18n::Lang::Fr;
+    assert!(
+        !Arc::ptr_eq(&first, &order(&h)),
+        "its names are in the window's language"
+    );
+    h.state_mut().lang = crate::i18n::Lang::En;
+    let page = h.state().loaded.as_ref().unwrap().snap["report"]["pages"][0]["name"].clone();
+    crate::panes::exec(
+        h.state_mut(),
+        "visual.set_title",
+        json!({"page": page, "visual": name, "title": "Renamed"}),
+    );
+    steps(&mut h, 12);
+    let stop = order(&h).iter().find(|s| s.name == name).cloned();
+    assert!(stop.unwrap().label.starts_with("Renamed"));
+    assert!(!Arc::ptr_eq(
+        &points,
+        &crate::point_keys::targets(h.state(), &name)
+    ));
 }
