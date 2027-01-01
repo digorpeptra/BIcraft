@@ -1,4 +1,4 @@
-//! A page without a mobile layout, laid out again for a phone (docs/dev/desktop.md, "On a phone"): one
+//! A page without a mobile layout, laid out again for a phone (docs/dev/interface.md, "On a phone"): one
 //! column as wide as the phone canvas, in the order one reads the page, small figures side by side, each
 //! visual as high as its content needs, the decoration left out. A derived snapshot, as focus mode's page:
 //! nothing is written in the report.
@@ -275,6 +275,12 @@ fn tiles(v: &Value) -> usize {
         .filter(|c| text(c, "kind") != "column")
         .count()
         .max(1)
+}
+
+/// Whether a column of `v` groups its rows.
+fn groups(v: &Value) -> bool {
+    let all = list(v, "/data/columns");
+    all.is_empty() || all.iter().any(|c| text(c, "kind") == "column")
 }
 
 /// Whether `v` or a group it is in is hidden.
@@ -758,16 +764,29 @@ fn follows(v: &Value, culture: &str) -> bool {
 }
 
 /// Has the names under chart `v` lie flat on a phone, fewer of them where they follow one another, before any is
-/// turned.
+/// turned; those turned all the same take the room they need, and leave the rest to the drawing.
 pub fn flat_names(v: &mut Value, culture: &str) {
-    if !follows(v, culture) {
+    let (stands, follows) = (stands(v), follows(v, culture));
+    if !stands && !follows {
         return;
     }
     if let Some(f) = v.as_object_mut().and_then(format_of)
         && let Some(x) = f.entry("x_axis").or_insert_with(|| json!({})).as_object_mut()
     {
-        x.insert("fewer_labels".into(), json!(true));
+        if stands {
+            x.insert("close_labels".into(), json!(true));
+        }
+        if follows {
+            x.insert("fewer_labels".into(), json!(true));
+        }
     }
+}
+
+/// Whether chart `v` has the names of its categories under it.
+fn stands(v: &Value) -> bool {
+    let ty = text(v, "type").to_ascii_lowercase();
+    let across = ["line", "area", "column", "ribbon", "waterfall"];
+    !ty.starts_with("bicraft") && across.iter().any(|k| ty.contains(k))
 }
 
 /// The culture of the model of `snap`.
@@ -798,9 +817,7 @@ pub fn legible(v: &mut Value) {
 /// Gives the categories of chart `v`, `width` wide, the room to stand all in sight rather than scroll, when
 /// they are not too many.
 pub fn whole(v: &mut Value, width: f64) {
-    let ty = text(v, "type").to_ascii_lowercase();
-    let across = ["line", "area", "column", "ribbon", "waterfall"];
-    if ty.starts_with("bicraft") || !across.iter().any(|k| ty.contains(k)) {
+    if !stands(v) {
         return;
     }
     let n = distinct(v, "Category");
@@ -1390,6 +1407,11 @@ pub fn says_figure(v: &Value) -> bool {
     match text(v, "type") {
         "card" => true,
         "cardVisual" => tiles(v) <= 1,
+        // (its own trend is its category)
+        "kpi" => true,
+        // one card: it groups by nothing
+        "multiRowCard" => !groups(v),
+        _ if text(v.get("chart_pack").unwrap_or(&Value::Null), "kind") == "card" => !groups(v),
         "textbox" => {
             let bound = |p: &Value| list(p, "/runs").iter().any(|r| !text(r, "bound").is_empty());
             is_number(v) && list(v, "/text/paragraphs").iter().any(bound)

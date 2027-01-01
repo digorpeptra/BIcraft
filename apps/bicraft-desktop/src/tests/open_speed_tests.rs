@@ -1,4 +1,4 @@
-//! Opening a file from disk as the desktop opens it (docs/dev/ui-perf.md, "Opening a file"): a
+//! Opening a file from disk as the desktop opens it (docs/dev/checks.md, "Opening a file"): a
 //! `.pbix` and a `.pbip` that BIcraft wrote itself, opened through the window's real path (the
 //! Open command's `App::open_path`, the local source of `src/local.rs` on its worker thread, the
 //! render thread), and the same file taken apart stage by stage on the test's thread to see

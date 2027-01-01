@@ -1,4 +1,4 @@
-//! BIcraft Gauge / KPI+ (docs/formats/chart-pack.md "Gauge / KPI+"): one value against its
+//! BIcraft Gauge / KPI+ (docs/formats/waterfall-gauge.md "Gauge / KPI+"): one value against its
 //! range (minimum, up to three thresholds, maximum, each from a role or the format pane), the
 //! range drawn as free colour bands, a target marker and the variance from the target or the
 //! previous value, in four styles: a radial arc, a linear bullet, a KPI card, or the trend over its
@@ -11,7 +11,7 @@ use std::f64::consts::PI;
 
 use serde_json::{Value, json};
 
-use super::table::BAR;
+use super::multiples::{Cells, GAP, groups, put};
 use super::waterfall::{fmt_num, format_at, pct_text, signed};
 use super::{
     Out, PAD, axis_ink, cell_label, cell_num, circle, est, fit, highlighted, hl_num, lang_of, line, look_of,
@@ -20,10 +20,9 @@ use super::{
 use crate::data::{Ctx, Dataset};
 use crate::direction::Kept;
 use crate::inks::Ink;
-use crate::item_scroll::{Reader, View};
 use crate::look::{Look, dim, mix, part, text_w};
 use crate::own_hits::{Target, num_text, role_col, tip_line, word};
-use crate::spec::{Prim, TextOpts, domain, dressed, inside, r2, unit_text};
+use crate::spec::{Prim, TextOpts, domain, dressed, inside, r2};
 use crate::visual_words;
 
 /// Most rows (trend points) read.
@@ -32,14 +31,8 @@ pub use crate::cuts::MAX_ROWS;
 pub const MAX_DOTS: usize = 60;
 /// Values beyond this size are not read.
 pub const MAX_ABS: f64 = 1e15;
-/// Most small multiples in view at once (a gauge each); the others scroll.
-pub const MAX_CELLS: usize = 36;
 /// The input cell of the `multiples` role.
 const MULTIPLES: usize = 9;
-/// The space between two small multiples.
-const GAP: f64 = 8.0;
-/// The least width of a small multiple.
-const LEAST_W: f64 = 64.0;
 /// The band colours' bases, worst to best (drawn softened unless a band colour is set).
 pub const BAND_BASES: [&str; 4] = ["#D64545", "#E0A100", "#2E9E5B", "#1C7A45"];
 /// The bases each band count takes, worst to best.
@@ -128,23 +121,18 @@ pub(crate) fn full_format(v: f64, f: &str, loc: &crate::fmt::Locale) -> Option<S
     if g.trim().is_empty() || !v.is_finite() {
         return None;
     }
-    let s = bicraft_locale::vb::format(
-        bicraft_locale::vb::Value::Number(v),
-        &scale_commas(g.trim()),
-        loc.culture,
-    )?;
+    written(v, &scale_commas(g.trim()), loc)
+}
+
+/// `v` as BIcraft's DAX `FORMAT` writes it under format string `f`, grouped with the culture's display
+/// separator; `None` for a format it refuses.
+pub(crate) fn written(v: f64, f: &str, loc: &crate::fmt::Locale) -> Option<String> {
+    let s = bicraft_locale::vb::format(bicraft_locale::vb::Value::Number(v), f, loc.culture)?;
     let vb = loc.culture.group;
     Some(match loc.group {
         Some(g) if g != vb => s.replace(vb, &g.to_string()),
         _ => s,
     })
-}
-
-/// A value of the gauge written with its field's format string ([`full_format`]); without one,
-/// or with one `FORMAT` refuses, as the pack writes numbers.
-fn fmt_value(v: f64, f: &str, lang: &str) -> String {
-    let loc = crate::fmt::Locale::new(visual_words::culture_of(lang).name);
-    full_format(v, f, &loc).unwrap_or_else(|| fmt_num(v, f, lang))
 }
 
 /// sin and cos of `t` in [0, π] by their series (the same arithmetic as the TypeScript, so both
@@ -202,6 +190,8 @@ struct G {
     target: Option<f64>,
     min: f64,
     max: f64,
+    /// The lowest and the highest value of all the small multiples, when they share one scale.
+    seen: Option<(f64, f64)>,
     edges: Vec<f64>,
     bands: Vec<String>,
     value_fill: String,
@@ -276,12 +266,85 @@ fn label_opts(o: &Value, prefix: &str, size: f64, ink: &str) -> TextOpts {
 /// The difference `diff` of two percentages in points (`-8 pts`): in percent it would read as the
 /// relative change. `None` when format `f` writes no percentage.
 fn points_text(diff: f64, f: &str, lang: &str) -> Option<String> {
-    let s = signed(diff, fmt_value(diff, f, lang));
+    let s = signed(diff, fmt_num(diff, f, lang));
     let n = s.trim_end().strip_suffix('%')?.trim_end();
     Some(visual_words::fill(lang, "{0} pts", &[n]))
 }
 
-fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
+/// The ends of the scale of a gauge whose latest row is `r`, its value `val`: the fields' or the options', else from
+/// zero, or from under the value and its target when one is below it, to a round number over them and the thresholds.
+fn range_of(o: &Value, r: &[Value], val: f64) -> (f64, f64) {
+    let at = |c: usize, key: &str| num_of(r.get(c)).or_else(|| num_of(o.get(key)));
+    let target = at(2, "target");
+    let min = at(3, "min").unwrap_or_else(|| {
+        let mut vals = vec![val];
+        vals.extend(target);
+        if vals.iter().any(|v| *v < 0.0) {
+            domain(&vals, true, None, None, 4.0).lo
+        } else {
+            0.0
+        }
+    });
+    let max = match at(4, "max") {
+        Some(m) if m > min => m,
+        _ => {
+            let mut vals = vec![min, val];
+            vals.extend(thresholds(o, r));
+            vals.extend(target);
+            let hi = if min < 0.0 && at(3, "min").is_none() {
+                domain(&vals, true, None, None, 4.0).hi
+            } else {
+                domain(&vals, false, Some(min), None, 4.0).hi
+            };
+            if hi > min { hi } else { min + 1.0 }
+        }
+    };
+    (min, max)
+}
+
+/// The thresholds of a gauge whose latest row is `r`, in the order given.
+fn thresholds(o: &Value, r: &[Value]) -> Vec<f64> {
+    (0..3)
+        .filter_map(|j| num_of(r.get(5 + j)).or_else(|| num_of(o.get(format!("threshold{}", j + 1)))))
+        .collect()
+}
+
+/// What the small multiples share when one scale is asked for all.
+#[derive(Debug, Clone, Copy)]
+struct Shared {
+    /// The ends of the widest scale.
+    ends: (f64, f64),
+    /// The lowest and the highest of their values and targets.
+    seen: (f64, f64),
+}
+
+/// The scale of all the small multiples `groups`, those out of view too, so that it stays while they scroll.
+fn shared(input: &Value, rows: &[&[Value]], groups: &[(String, Vec<usize>)]) -> Option<Shared> {
+    let o = options_of(input);
+    let wider =
+        |a: Option<(f64, f64)>, lo: f64, hi: f64| Some(a.map_or((lo, hi), |(x, y)| (x.min(lo), y.max(hi))));
+    let (mut ends, mut seen) = (None, None);
+    for (_, keep) in groups {
+        let mut last = None;
+        for r in keep.iter().filter_map(|i| rows.get(*i)) {
+            let Some(v) = num_of(r.get(1)) else { continue };
+            seen = wider(seen, v, v);
+            last = Some((r, v));
+        }
+        let Some((r, v)) = last else { continue };
+        let (lo, hi) = range_of(o, r, v);
+        ends = wider(ends, lo, hi);
+        if let Some(t) = num_of(r.get(2)).or_else(|| num_of(o.get("target"))) {
+            seen = wider(seen, t, t);
+        }
+    }
+    Some(Shared {
+        ends: ends?,
+        seen: seen?,
+    })
+}
+
+fn prepare(input: &Value, k: &Look, keep: &[usize], shared: Option<Shared>) -> Option<G> {
     let o = options_of(input);
     let lang = lang_of(input);
     // the value's text: the Data labels card (its size -1 when not set)
@@ -303,34 +366,11 @@ fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
     let val = cur.v;
     let at = |c: usize, key: &str| num_of(r.get(c)).or_else(|| num_of(o.get(key)));
     let target = at(2, "target");
-    let given: Vec<f64> = (0..3)
-        .filter_map(|j| at(5 + j, &format!("threshold{}", j + 1)))
+    let (min, max) = shared.map_or_else(|| range_of(o, r, val), |s| s.ends);
+    let mut ts: Vec<f64> = thresholds(o, r)
+        .into_iter()
+        .filter(|t| *t > min && *t < max)
         .collect();
-    // from zero, or from under the value and its target when one is below it
-    let min = at(3, "min").unwrap_or_else(|| {
-        let mut vals = vec![val];
-        vals.extend(target);
-        if vals.iter().any(|v| *v < 0.0) {
-            domain(&vals, true, None, None, 4.0).lo
-        } else {
-            0.0
-        }
-    });
-    let max = match at(4, "max") {
-        Some(m) if m > min => m,
-        _ => {
-            let mut vals = vec![min, val];
-            vals.extend(&given);
-            vals.extend(target);
-            let hi = if min < 0.0 && at(3, "min").is_none() {
-                domain(&vals, true, None, None, 4.0).hi
-            } else {
-                domain(&vals, false, Some(min), None, 4.0).hi
-            };
-            if hi > min { hi } else { min + 1.0 }
-        }
-    };
-    let mut ts: Vec<f64> = given.into_iter().filter(|t| *t > min && *t < max).collect();
     ts.sort_by(f64::total_cmp);
     let mut edges = vec![min];
     for t in ts {
@@ -405,7 +445,7 @@ fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
         let diff = val - rf;
         let points = points_text(diff, &scale_f, lang).filter(|_| !k.earlier);
         let in_points = points.is_some();
-        let diff_text = points.unwrap_or_else(|| signed(diff, fmt_value(diff, &scale_f, lang)));
+        let diff_text = points.unwrap_or_else(|| signed(diff, fmt_num(diff, &scale_f, lang)));
         var_text = diff_text.clone();
         if rf != 0.0 && !in_points {
             var_text.push_str(&format!(" ({})", pct_text(diff / rf.abs(), lang)));
@@ -434,7 +474,7 @@ fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
         } else {
             "Previous: {0}"
         };
-        ref_text = visual_words::fill(lang, named, &[&fmt_value(rf, &ref_f, lang)]);
+        ref_text = visual_words::fill(lang, named, &[&fmt_num(rf, &ref_f, lang)]);
         var_texts = vec![var_text.clone(), bare, diff_text];
     }
     let lit = highlighted(input);
@@ -443,7 +483,7 @@ fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
         .get(1..edges.len().saturating_sub(1))
         .unwrap_or(&[])
         .iter()
-        .map(|t| (*t, fmt_value(*t, &scale_f, lang)))
+        .map(|t| (*t, fmt_num(*t, &scale_f, lang)))
         .collect();
     let lo = pts.iter().map(|p| p.v).fold(f64::INFINITY, f64::min);
     let hi = pts.iter().map(|p| p.v).fold(f64::NEG_INFINITY, f64::max);
@@ -456,13 +496,14 @@ fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
     let scale_ink = opt_color(o, "scaleColor", &k.text);
     Some(G {
         ticks,
-        spark_lo: (lo, fmt_value(lo, &scale_f, lang)),
-        spark_hi: (hi, fmt_value(hi, &scale_f, lang)),
+        spark_lo: (lo, fmt_num(lo, &scale_f, lang)),
+        spark_hi: (hi, fmt_num(hi, &scale_f, lang)),
         row,
         val,
         target,
         min,
         max,
+        seen: shared.map(|s| s.seen),
         edges,
         bands,
         value_fill,
@@ -476,14 +517,14 @@ fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
         trend_ink,
         axis_ink: axis_ink(o, k),
         val_text: if tl.shown(true) {
-            unit_text(&tl, val, val.abs(), lang, fmt_value(val, &f, lang))
+            super::unit_of(input, &f, lang).label(&tl, val, val.abs(), lang, fmt_num(val, &f, lang))
         } else {
             String::new()
         },
         vs_own: (tl.set.size > 0.0).then_some(tl.set.size),
         tl,
-        min_text: fmt_value(min, &scale_f, lang),
-        max_text: fmt_value(max, &scale_f, lang),
+        min_text: fmt_num(min, &scale_f, lang),
+        max_text: fmt_num(max, &scale_f, lang),
         scale_f,
         judged,
         var_text,
@@ -574,6 +615,12 @@ fn spark(out: &mut Out, k: &Look, g: &G, input: &Value, x0: f64, y0: f64, x1: f6
         let faded = g.lit && part(q.v, hl_num(input, q.row)).is_none();
         out.prims.push(if faded { dim(d) } else { d });
     }
+}
+
+/// The most width the figure `s` takes in a bold face of wide letters ([`est`] is that of a plain one, which the
+/// needle would run over): 0.72 em a character, a quarter more for a percent sign.
+fn broad(s: &str, size: f64) -> f64 {
+    est(s, size) * (0.72 / 0.55) + s.matches('%').count() as f64 * size * 0.25
 }
 
 /// Where a ray from (`cx`, `cy`) along (`dx`, `dy`) leaves the boxes it crosses (`(x0, y0, x1,
@@ -746,12 +793,13 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
         // the needle (option `needle`): from the middle, or from past the value and variance
         // texts when they are in its way, to the band, at the value
         let mut boxes = Vec::new();
+        let broad = if k.earlier { est } else { broad };
         if !s.is_empty() {
-            let sw = est(&s, vs) / 2.0;
+            let sw = broad(&s, vs) / 2.0;
             boxes.push((cx - sw, vy - vs / 2.0, cx + sw, vy + vs / 2.0));
         }
         if let Some((v, size)) = pick {
-            let (vw, y) = (est(v, size) / 2.0, var_y(size));
+            let (vw, y) = (broad(v, size) / 2.0, var_y(size));
             boxes.push((cx - vw, y - size / 2.0, cx + vw, y + size / 2.0));
         }
         let (sn, cs) = sin_cos(PI * (1.0 - fv));
@@ -1200,7 +1248,7 @@ fn zone_style(out: &mut Out, k: &Look, g: &G, input: &Value, w: f64, h: f64) {
         let mut used = 0.0;
         let row = y + k.tick / 2.0 + 2.0;
         if let Some(z) = zone {
-            let bounds = zone_text(z.lo, z.hi, lang, |v| fmt_value(v, &g.scale_f, lang));
+            let bounds = zone_text(z.lo, z.hi, lang, |v| fmt_num(v, &g.scale_f, lang));
             let named = if z.found {
                 "Usual range, from the past: {0}"
             } else {
@@ -1235,6 +1283,9 @@ fn zone_style(out: &mut Out, k: &Look, g: &G, input: &Value, w: f64, h: f64) {
     let others = [zone.and_then(|z| z.lo), zone.and_then(|z| z.hi), g.target];
     for v in others.into_iter().flatten() {
         (lo, hi) = (lo.min(v), hi.max(v));
+    }
+    if let Some((a, b)) = g.seen {
+        (lo, hi) = (lo.min(a), hi.max(b));
     }
     let air = if hi > lo { (hi - lo) * 0.08 } else { 1.0 };
     (lo, hi) = (lo - air, hi + air);
@@ -1363,86 +1414,6 @@ fn draw_one(out: &mut Out, k: &Look, g: &G, input: &Value, w: f64, h: f64) {
     }
 }
 
-/// The rows of each small multiple, by the `multiples` cell's text in the order first seen, a blank
-/// one named `(Blank)`; `None` when no row has a `multiples` value (one gauge of every row).
-fn multiples(input: &Value, rows: &[&[Value]]) -> Option<Vec<(String, Vec<usize>)>> {
-    if !rows
-        .iter()
-        .any(|r| r.get(MULTIPLES).is_some_and(|v| !v.is_null()))
-    {
-        return None;
-    }
-    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
-    let mut places: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for (i, r) in rows.iter().enumerate() {
-        let mut name = cell_label(input, MULTIPLES, r.get(MULTIPLES));
-        if name.is_empty() {
-            name = visual_words::word(lang_of(input), "(Blank)").to_string();
-        }
-        match places.get(&name).and_then(|g| groups.get_mut(*g)) {
-            Some(g) => g.1.push(i),
-            None => {
-                places.insert(name.clone(), groups.len());
-                groups.push((name, vec![i]));
-            }
-        }
-    }
-    Some(groups)
-}
-
-/// The grid of `n` cells in a `w`×`h` visual: its columns, and each cell's width and height.
-/// The columns give the largest of a cell's width and 1.5 times its height, whichever is the
-/// smaller (the fewest columns on a tie).
-fn grid(n: usize, w: f64, h: f64) -> (usize, f64, f64) {
-    let size = |c: usize| {
-        let r = n.div_ceil(c.max(1));
-        (
-            (w - GAP * (c as f64 - 1.0)) / c as f64,
-            (h - GAP * (r as f64 - 1.0)) / r as f64,
-        )
-    };
-    let mut best = (1, f64::NEG_INFINITY);
-    for c in 1..=n.max(1) {
-        let (cw, ch) = size(c);
-        let s = cw.min(ch * 1.5);
-        if s > best.1 {
-            best = (c, s);
-        }
-    }
-    let (cw, ch) = size(best.0);
-    (best.0, cw, ch)
-}
-
-/// Primitive `p` moved by (`dx`, `dy`).
-fn shifted(mut p: Prim, dx: f64, dy: f64) -> Prim {
-    let mv = |x: &mut f64, d: f64| *x = r2(*x + d);
-    match &mut p {
-        // (a gauge draws none)
-        Prim::Bands { .. } | Prim::Icon { .. } => {}
-        Prim::Rect { x, y, .. } | Prim::Text { x, y, .. } => {
-            mv(x, dx);
-            mv(y, dy);
-        }
-        Prim::Line { x1, y1, x2, y2, .. } => {
-            mv(x1, dx);
-            mv(y1, dy);
-            mv(x2, dx);
-            mv(y2, dy);
-        }
-        Prim::Path { points, .. } | Prim::Poly { points, .. } => {
-            for (x, y) in points.iter_mut() {
-                mv(x, dx);
-                mv(y, dy);
-            }
-        }
-        Prim::Circle { cx, cy, .. } => {
-            mv(cx, dx);
-            mv(cy, dy);
-        }
-    }
-    p
-}
-
 /// Lays out `{rows: [[trend, value, target, min, max, threshold1, threshold2, threshold3,
 /// previous, multiples]], formats, options}` in a `w`×`h` visual: one gauge, or with a
 /// `multiples` field a grid of gauges, one per value, each named above it.
@@ -1453,9 +1424,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let large = |r: &&&[Value]| cell_num(r.get(1)).is_some_and(|v| v.abs() > MAX_ABS);
     out.cuts
         .add("Values too large to draw: {0}", rows.iter().filter(large).count());
-    let Some(groups) = multiples(input, &rows) else {
+    let Some(groups) = groups(input, &rows, MULTIPLES) else {
         let all: Vec<usize> = (0..rows.len()).collect();
-        let Some(g) = prepare(input, &k, &all) else {
+        let Some(g) = prepare(input, &k, &all, None) else {
             out.cuts.nothing(false);
             return out;
         };
@@ -1480,36 +1451,22 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         out.cuts.nothing(false);
         return out;
     }
-    let all = groups.len();
-    // the largest grid of at most `n` cells that have that room in `w` pixels
-    let fitting = |n: usize, w: f64| {
-        let fits = |n: &usize| {
-            let (_, cw, ch) = grid(*n, w, h);
-            cw >= LEAST_W && ch >= least
-        };
-        let n = (2..=n).rev().find(fits).unwrap_or(1);
-        (n, grid(n, w, h))
-    };
-    let reader = Reader::of(input);
-    let (mut shown, (mut cols, mut cw, mut ch)) = fitting(all.min(MAX_CELLS), w);
-    // with a scroll bar at its right, whole rows of cells
-    let mut view = View::new(reader, all, shown, 1);
-    if view.bar {
-        (shown, (cols, cw, ch)) = fitting(all.min(MAX_CELLS), w - BAR);
-        shown = shown.div_ceil(cols) * cols;
-        view = View::new(reader, all, shown, cols);
-    }
+    let cells = Cells::of(input, groups.len(), (w, h), least);
+    let (view, cw, ch) = (cells.view, cells.wide, cells.high);
     view.count_in(
         &mut out.cuts,
         "Small multiples not drawn: {0}",
         "Small multiples {0}–{1} of {2}",
     );
+    let one = opt_bool(options_of(input), "sameScale", false)
+        .then(|| shared(input, &rows, &groups))
+        .flatten();
     let gauges: Vec<(String, Option<G>)> = groups
         .into_iter()
         .skip(view.first)
-        .take(shown)
+        .take(cells.shown)
         .map(|(name, keep)| {
-            let g = prepare(input, &k, &keep);
+            let g = prepare(input, &k, &keep, one);
             (name, g)
         })
         .collect();
@@ -1519,8 +1476,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     k.push_card(&mut out.prims, w, h);
     // the name's band over each gauge
     for (j, (name, g)) in gauges.iter().enumerate() {
-        let ox = (j % cols) as f64 * (cw + GAP);
-        let oy = (j / cols) as f64 * (ch + GAP);
+        let (ox, oy) = cells.at(j);
         let s = crate::room::name(name, k.name, cw - 2.0 * PAD);
         if !s.is_empty() && ch >= band {
             out.prims.push(text_w(
@@ -1548,21 +1504,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 out.cuts.add(need, usize::from(one.cuts.has(need)));
             }
         }
-        let base = out.prims.len();
-        out.kept.extend(one.kept.iter().map(|x| Kept {
-            from: x.from + base,
-            to: x.to + base,
-            cx: x.cx + ox,
-        }));
-        let base = base as u64;
-        out.prims
-            .extend(one.prims.into_iter().map(|p| shifted(p, ox, oy + band)));
-        for mut hit in one.hits {
-            if let Some(p) = hit.get("prim").and_then(Value::as_u64) {
-                hit["prim"] = json!(p + base);
-            }
-            out.hits.push(hit);
-        }
+        put(&mut out, one, ox, oy + band);
     }
     let area = [0.0, 0.0, w, h];
     let bar = view.down(&mut out.prims, &k, "multiples", ch + GAP, [w, 0.0, h], area);
@@ -1588,11 +1530,10 @@ pub(crate) fn targets(out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> Vec<Target> {
         own.map_or_else(|| field_f(c), |f| f.fmt)
     };
     let write = |x: f64, fmt: String| {
-        if fmt.trim().is_empty() && x.is_finite() {
-            // without a format string, as the labels write numbers (`1 490` in French)
-            fmt_num(x, "", lang)
+        if x.is_finite() {
+            fmt_num(x, &fmt, lang)
         } else {
-            full_format(x, &fmt, &ctx.loc).unwrap_or_else(|| num_text(ds, vc, x, ctx))
+            num_text(ds, vc, x, ctx)
         }
     };
     let value_name = vc
@@ -1707,7 +1648,9 @@ mod tests {
 
     fn edges(input: Value) -> Vec<f64> {
         let k = look_of(&input);
-        prepare(&input, &k, &[0]).map(|g| g.edges).unwrap_or_default()
+        prepare(&input, &k, &[0], None)
+            .map(|g| g.edges)
+            .unwrap_or_default()
     }
 
     /// The range: roles before the format pane, a maximum above every value when none is given,
@@ -1939,6 +1882,35 @@ mod tests {
     /// With `needle` the arc points a needle at the value: its tip on the value's angle near
     /// the band, never over the value or variance texts, its hub at the middle when no text is
     /// in its way; a value of the visual's data point.
+    /// The hub of the needle stays off a percentage set in a bold serif: 0.71 em a digit, 0.95 em its sign (G1485).
+    #[test]
+    fn the_needle_starts_past_a_figure_of_wide_letters() {
+        for i in 0..60 {
+            let v = [0.89, 0.97, 0.75, 0.62, 0.08][i % 5];
+            let (w, h) = (200.0 + 20.0 * (i / 5) as f64, 180.0 + 10.0 * (i / 5) as f64);
+            let input =
+                json!({"rows": [[null, v, null, 0, 1]], "formats": ["", "0%"], "options": {"needle": true}});
+            let out = layout(&input, w, h);
+            let hub = out.prims.iter().find_map(|p| match p {
+                Prim::Circle { cx, cy, r, .. } => Some((*cx, *cy, *r)),
+                _ => None,
+            });
+            let figure = format!("{}%", (v * 100.0f64).round());
+            let text = out.prims.iter().find_map(|p| match p {
+                Prim::Text { x, y, text, size, .. } if *text == figure => Some((*x, *y, *size)),
+                _ => None,
+            });
+            let (Some((hx, hy, r)), Some((x, y, size))) = (hub, text) else {
+                panic!("{v} {w}x{h}: no hub or no {figure}");
+            };
+            let half = ((figure.len() - 1) as f64 * 0.71 + 0.95) * size / 2.0;
+            assert!(
+                (hx - x).abs() >= half + r || (hy - y).abs() >= size / 2.0 + r,
+                "{v} {w}x{h}: the hub at ({hx}, {hy}), {r} wide, is on {figure} ({x}, {y}), {half} each side"
+            );
+        }
+    }
+
     #[test]
     fn the_needle_points_at_the_value_clear_of_the_texts() {
         for (v, w, h) in [

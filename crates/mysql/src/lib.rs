@@ -726,9 +726,9 @@ impl MySqlSource {
 
     /// The `TINYINT(1)` columns read as `logical` that the answer of `q` does not say are
     /// ([`conn::Reading::logical`]): those of the tables a union reads, or of the rows of another
-    /// query.
+    /// query, joined or not.
     fn logical(&mut self, q: &RemoteQuery) -> Result<Vec<String>, ConnectError> {
-        if q.rows.is_some() {
+        if q.rows.is_some() || !q.join_rows.is_empty() {
             let (_, columns) = self.select_columns(q)?;
             let logical = columns.into_iter().filter(|c| c.ty == RemoteType::Logical);
             return Ok(logical.map(|c| c.name).collect());
@@ -888,10 +888,15 @@ impl MySqlSource {
         self.select_columns(q).map(|(text, _)| text)
     }
 
-    /// The statement of a folded query, and the columns of its rows where another reads them
-    /// ([`RemoteQuery::rows`]; none for a grouping with aggregates, which none reads).
+    /// The statement of a folded query, and the columns of its rows, which another may read
+    /// ([`RemoteQuery::rows`], [`RemoteQuery::join_rows`]).
     fn select_columns(&mut self, q: &RemoteQuery) -> Result<(String, Vec<RemoteColumn>), ConnectError> {
         let failed = |e: String| ConnectError::new(ConnectErrorKind::DataSource, e);
+        let one = sql::one_level(q);
+        let (q, distinct) = match &one {
+            Some((q, column)) => (q, Some(column.as_str())),
+            None => (q, None),
+        };
         let (mut name, all) = match &q.rows {
             Some(r) => {
                 let (text, columns) = self.select_columns(&r.query)?;
@@ -912,18 +917,21 @@ impl MySqlSource {
             name = sql::union(q, &names).map_err(failed)?;
         }
         let mut joined = Vec::with_capacity(q.joins.len());
-        for j in &q.joins {
-            let n = self.table(&j.table)?;
-            let c = self.table_columns(&n)?;
-            joined.push((n, c));
+        for (at, j) in q.joins.iter().enumerate() {
+            joined.push(match q.joined_rows(at) {
+                Some(r) => {
+                    let (text, columns) = self.select_columns(&r.query)?;
+                    sql::rows(&text, &columns, r.change.as_ref()).map_err(failed)?
+                }
+                None => {
+                    let n = self.table(&j.table)?;
+                    let c = self.table_columns(&n)?;
+                    (n, c)
+                }
+            });
         }
-        let text = sql::select(q, &name, &cols, &joined).map_err(failed)?;
-        let read = q.group.as_ref().is_none_or(|g| g.aggregates.is_empty());
-        let columns = if read {
-            sql_text::output(q, &cols, &joined).map_err(failed)?
-        } else {
-            Vec::new()
-        };
+        let text = sql::select_distinct(q, &name, &cols, &joined, distinct).map_err(failed)?;
+        let columns = sql_text::output(q, &cols, &joined).map_err(failed)?;
         Ok((text, columns))
     }
 
@@ -1105,6 +1113,25 @@ impl Source for MySqlSource {
         self.folds_group()
     }
 
+    fn folds_moments(&self) -> bool {
+        self.folds_fractions()
+    }
+
+    fn folds_columns(&self) -> bool {
+        self.folds_fractions()
+    }
+
+    fn folds_fractions(&self) -> bool {
+        self.folds_join()
+    }
+
+    fn named_within(&mut self, path: &[String]) -> Result<Option<String>, ConnectError> {
+        if !(self.folds_join()) {
+            return Ok(None);
+        }
+        self.table(path).map(Some)
+    }
+
     fn folds_any_case(&self) -> bool {
         self.folds_upper_key()
     }
@@ -1136,8 +1163,14 @@ impl Source for MySqlSource {
     fn folds_rows(&self) -> Option<RowsFolding> {
         (self.query.is_none() && !self.singlestore).then_some(RowsFolding {
             average: true,
+            mixed_decimals: true,
             ..RowsFolding::default()
         })
+    }
+
+    /// From MySQL 8.0 and MariaDB 10.2, which have window functions.
+    fn folds_fill(&mut self) -> Result<bool, ConnectError> {
+        Ok(self.connect()?.has_windows())
     }
 
     fn table_keys(&mut self, path: &[String]) -> Result<TableKeys, ConnectError> {

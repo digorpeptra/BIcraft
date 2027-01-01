@@ -28,7 +28,7 @@ use yaml_rust2::{Yaml, YamlLoader};
 const SERVER_PAGES: &str = "docs/server";
 
 /// The memory of a pod in MiB for `limit`, its `BICRAFT_MEMORY_LIMIT`: half as much again, and 256 MiB. Measured with 1 to 16
-/// askers at once (docs/dev/beyond-ram.md, "What a server holds beyond its limit").
+/// askers at once (docs/dev/memory-and-files.md, "What a server holds beyond its limit").
 pub fn pod_memory_mib(limit: u64) -> u64 {
     limit.saturating_add(limit / 2).saturating_add(256)
 }
@@ -137,7 +137,8 @@ pub fn run(root: &Path) -> Result<Summary, Vec<String>> {
                 check_flag(&rel, &flag, &known_flags, &mut errors);
                 s.flags.insert(flag);
             }
-            // the image's wasm-bindgen CLI must be the crate version of Cargo.lock (docs/dev/webui.md)
+            // the image's wasm-bindgen CLI must be the crate version of Cargo.lock (docs/dev/interface.md, "Building
+            // and embedding")
             let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap_or_default();
             let want = crate::webui::locked_version(&lock, "wasm-bindgen").unwrap_or_default();
             if !text.contains(&format!(
@@ -879,6 +880,10 @@ fn check_controller_values(v: &Yaml, errors: &mut Vec<String>) {
     }
 }
 
+/// The one right the controller has on Secrets: to read and replace, by its name, the one that the chart makes
+/// empty for the sessions ended at their provider (`crates/controller/src/signouts.rs`).
+const OWN_SECRET: &str = "resources: [\"secrets\"]\n    resourceNames: [{{ include \"bicraft-controller.signOutsName\" . | quote }}]\n    verbs: [\"get\", \"update\"]";
+
 /// The controller chart's hard-coded invariants: the pod's security context, least-privilege RBAC
 /// and a CRD whose group follows `crd.group`.
 fn check_controller_templates(deployment: &str, rbac: &str, crd: &str, errors: &mut Vec<String>) {
@@ -917,6 +922,13 @@ fn check_controller_templates(deployment: &str, rbac: &str, crd: &str, errors: &
             "{CTL}/templates/deployment.yaml: runAsNonRoot and seccomp must be set on the pod and the container"
         ));
     }
+    let whole = rbac;
+    let rbac = &rbac.replacen(OWN_SECRET, "", 1);
+    if rbac == whole {
+        errors.push(format!(
+            "{CTL}/templates/rbac.yaml: the right on the Secret of the sign-outs must name it, with `get` and `update` alone"
+        ));
+    }
     for banned in [
         "kind: ClusterRole",
         "\"secrets\"",
@@ -933,15 +945,15 @@ fn check_controller_templates(deployment: &str, rbac: &str, crd: &str, errors: &
     }
     check_controller_lease(deployment, rbac, errors);
     let deletes = rbac.lines().filter(|l| l.contains("\"delete\"")).count();
-    let rules = rbac.lines().filter(|l| l.contains("resources:")).count();
+    let rules = whole.lines().filter(|l| l.contains("resources:")).count();
     let delete_ok = deletes == 1
         && rbac
             .lines()
             .zip(rbac.lines().skip(1))
             .any(|(a, b)| a.contains("[\"bicraftworkspaces\"]") && b.contains("\"delete\""));
-    if !delete_ok || rules != 7 {
+    if !delete_ok || rules != 8 {
         errors.push(format!(
-            "{CTL}/templates/rbac.yaml: `delete` only on bicraftworkspaces (the garbage collector deletes the rest), five rules and two for the lease"
+            "{CTL}/templates/rbac.yaml: `delete` only on bicraftworkspaces (the garbage collector deletes the rest), five rules, one for the sign-outs and two for the lease"
         ));
     }
     for needed in [
@@ -1358,7 +1370,8 @@ fn check_dockerfile(rel: &str, text: &str, errors: &mut Vec<String>) -> Vec<Stri
     if !text.contains("TMPDIR=/tmp") {
         err("TMPDIR must be set".into());
     }
-    // Every release binary embeds the browser app (docs/dev/webui.md): built and required in the
+    // Every release binary embeds the browser app (docs/dev/interface.md, "Building and embedding"): built and
+    // required in the
     // build stage, checked on the binary that goes into the image (prebuilt ones too).
     for (needle, why) in [
         ("cargo xtask webui", "the build must run `cargo xtask webui`"),
@@ -1462,6 +1475,23 @@ mod tests {
         let mut e = Vec::new();
         check_controller_templates(&d, &wider, &c, &mut e);
         assert!(e.iter().any(|m| m.contains("secrets")), "{e:?}");
+        // the Secret of the sign-outs: every Secret, or more than reading and replacing it
+        for (from, to) in [
+            (
+                "    resourceNames: [{{ include \"bicraft-controller.signOutsName\" . | quote }}]\n",
+                "",
+            ),
+            (
+                ".signOutsName\" . | quote }}]\n    verbs: [\"get\"",
+                ".signOutsName\" . | quote }}]\n    verbs: [\"list\", \"get\"",
+            ),
+        ] {
+            let wider = r.replace(from, to);
+            assert_ne!(wider, r);
+            let mut e = Vec::new();
+            check_controller_templates(&d, &wider, &c, &mut e);
+            assert!(e.iter().any(|m| m.contains("secrets")), "{e:?}");
+        }
         let deleting = r.replace(
             "verbs: [\"get\", \"list\", \"create\", \"patch\"]\n  - apiGroups: [\"\"]",
             "verbs: [\"get\", \"list\", \"create\", \"patch\", \"delete\"]\n  - apiGroups: [\"\"]",

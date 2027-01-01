@@ -146,11 +146,11 @@ fn a_control_used_in_words_does_what_a_click_does_and_is_not_said_twice() {
     assert!(after(&p) > rolled, "{:#?}", p.copy);
     assert!(!p.said.iter().any(|s| s.contains("Sales")), "{:?}", p.said);
     // on the control that has the window's focus too, whose new state its element says
-    p.h.get_by_role_and_label(Role::Button, "Insert").focus();
+    p.h.get_by_role_and_label(Role::Tab, "Insert").focus();
     p.steps(4);
     p.said.clear();
     p.use_control("Insert");
-    assert_eq!(attribute(p.control("Insert"), "aria-pressed"), Some("true"));
+    assert_eq!(attribute(p.control("Insert"), "aria-current"), Some("true"));
     assert!(p.said.is_empty(), "{:?}", p.said);
     // a visual's heading gives it the keyboard, and says that it is the one selected
     let chart = |e: &&Element| e.tag == "h3" && e.children[0].text.contains("column chart");

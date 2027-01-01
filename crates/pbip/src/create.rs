@@ -53,7 +53,7 @@ impl ProjectIds {
         Self {
             semantic_model_logical_id: guid_v4(random_bytes()),
             report_logical_id: guid_v4(random_bytes()),
-            page_name: hex(page.get(..10).unwrap_or_default()),
+            page_name: bicraft_env::encode::hex(page.get(..10).unwrap_or_default()),
         }
     }
 
@@ -459,7 +459,7 @@ fn random_bytes() -> [u8; 16] {
 fn guid_v4(mut bytes: [u8; 16]) -> String {
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let h = hex(&bytes);
+    let h = bicraft_env::encode::hex(&bytes);
     let part = |a: usize, b: usize| h.get(a..b).unwrap_or_default();
     format!(
         "{}-{}-{}-{}-{}",
@@ -469,10 +469,6 @@ fn guid_v4(mut bytes: [u8; 16]) -> String {
         part(16, 20),
         part(20, 32)
     )
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn is_guid(text: &str) -> bool {

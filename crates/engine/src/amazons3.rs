@@ -9,62 +9,30 @@
 //!
 //! Role: connect connector
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bicraft_amazons3::{AccessKey, AmazonS3Connector, Settings};
 use serde_json::{Value, json};
 
 use crate::Session;
+use crate::credentials_kept::{Kept, KeptBy};
 use crate::params::{allow, opt_bool, opt_str, str_param};
 
-/// Most sources a session keeps an access key for.
-const MAX_SOURCES: usize = 1000;
+/// Access keys by source, shared by the connectors of the session (an empty one: the buckets of a
+/// call without a URL).
+pub type AmazonS3Credentials = Kept<Sources>;
 
-/// Access keys by source, shared by the connectors of the session.
-#[derive(Clone, Default)]
-pub struct AmazonS3Credentials(Arc<Mutex<HashMap<String, AccessKey>>>);
+/// What [`AmazonS3Credentials`] are kept by.
+pub struct Sources;
 
-impl std::fmt::Debug for AmazonS3Credentials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let n = self.0.lock().map(|m| m.len()).unwrap_or(0);
-        write!(f, "AmazonS3Credentials({n} sources)")
-    }
-}
+impl KeptBy for Sources {
+    type Held = AccessKey;
+    const NAME: &'static str = "AmazonS3Credentials";
+    const WHAT: &'static str = "access keys";
+    const SOURCES: &'static str = "sources";
 
-impl AmazonS3Credentials {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, AccessKey>> {
-        match self.0.lock() {
-            Ok(m) => m,
-            Err(p) => p.into_inner(),
-        }
-    }
-
-    /// Keeps `key` for the source `url` (`None`: the buckets of a call without a URL).
-    pub fn set(&self, url: Option<&str>, key: AccessKey) -> Result<(), String> {
-        let mut m = self.map();
-        let k = bicraft_amazons3::key(url);
-        if m.len() >= MAX_SOURCES && !m.contains_key(&k) {
-            return Err(format!("access keys are kept for {MAX_SOURCES} sources at most"));
-        }
-        m.insert(k, key);
-        Ok(())
-    }
-
-    pub fn clear(&self, url: Option<&str>) -> bool {
-        self.map().remove(&bicraft_amazons3::key(url)).is_some()
-    }
-
-    /// The access key of a source by its key ([`bicraft_amazons3::key`]).
-    pub fn get(&self, key: &str) -> Option<AccessKey> {
-        self.map().get(key).cloned()
-    }
-
-    /// The sources an access key is kept for (their keys), sorted.
-    pub fn sources(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.map().keys().cloned().collect();
-        v.sort();
-        v
+    fn key(source: &str) -> String {
+        bicraft_amazons3::key(Some(source))
     }
 }
 
@@ -138,7 +106,7 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
     let url = url_param(p)?;
     let shown = bicraft_amazons3::key(url);
     if opt_bool(p, "clear")?.unwrap_or(false) {
-        let cleared = s.amazons3_credentials.clear(url);
+        let cleared = s.amazons3_credentials.clear(url.unwrap_or_default());
         return Ok(json!({"kind": "amazons3", "url": shown, "stored": false, "cleared": cleared}));
     }
     match opt_str(p, "authentication")?
@@ -159,7 +127,7 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
         opt_str(p, "session_token")?,
     )?;
     let temporary = key.session_token().is_some();
-    s.amazons3_credentials.set(url, key)?;
+    s.amazons3_credentials.set(url.unwrap_or_default(), key)?;
     Ok(json!({
         "kind": "amazons3",
         "url": shown,
@@ -178,9 +146,9 @@ mod tests {
     fn keys_by_source_and_debug() {
         let c = AmazonS3Credentials::default();
         let k = AccessKey::new("AKIAFAKES3TESTKEY01", "a-secret-of-the-test", None).unwrap();
-        c.set(Some("https://Sales.s3.eu-west-1.amazonaws.com/2026/"), k.clone())
+        c.set("https://Sales.s3.eu-west-1.amazonaws.com/2026/", k.clone())
             .unwrap();
-        c.set(None, k).unwrap();
+        c.set("", k).unwrap();
         assert!(
             c.get(&bicraft_amazons3::key(Some(
                 "https://sales.s3.eu-west-1.amazonaws.com"
@@ -195,7 +163,7 @@ mod tests {
             .is_none()
         );
         assert!(!format!("{c:?}").contains("a-secret"));
-        assert!(c.clear(None));
+        assert!(c.clear(""));
         assert_eq!(c.sources(), ["https://sales.s3.eu-west-1.amazonaws.com"]);
     }
 }

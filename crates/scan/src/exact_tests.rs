@@ -270,11 +270,6 @@ fn exact_micro() {
             println!("kind {kind}, {way}: {:.3} ns a value", best * 1e9 / n as f64);
         };
         time("one after another, rounded", &|| values.iter().sum());
-        time("with a correction", &|| {
-            let (mut s, mut c) = (0.0, 0.0);
-            values.iter().for_each(|x| crate::neumaier(&mut s, &mut c, *x));
-            s + c
-        });
         time("exact, one by one", &|| {
             let mut s = RealSum::NEW;
             values.iter().for_each(|x| s.add(*x));

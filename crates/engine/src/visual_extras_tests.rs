@@ -1218,6 +1218,44 @@ fn a_refused_list_of_phone_places_changes_nothing() {
 }
 
 #[test]
+fn a_text_box_has_smaller_words_of_its_own_on_the_phone() {
+    let mut s = session();
+    let pg = page(&s);
+    let words = |size: u32| json!([{"runs": [{"text": "38,911 runners", "font_size": size}]}]);
+    let params = json!({"page": pg, "x": 0, "y": 0, "width": 700, "height": 200, "paragraphs": words(96)});
+    let v = run(&mut s, "textbox.add", params)["visual"].clone();
+    run(
+        &mut s,
+        "visual.mobile",
+        json!({"page": pg, "visual": v, "x": 0, "y": 0, "width": 320, "height": 90}),
+    );
+    let small = json!({"page": pg, "visual": v, "paragraphs": words(40)});
+    assert_eq!(
+        run(&mut s, "visual.mobile_format", small.clone())["changed"],
+        true
+    );
+    idempotent(&mut s, "visual.mobile_format", small);
+    assert_pbir_ok(&mut s);
+    let snap = s.snapshot();
+    let text = snap["report"]["pages"][0]["visuals"].to_string();
+    assert!(text.contains("96"), "the page keeps its size: {text}");
+    let doc = crate::visual_extras::mobile_doc(report(&s), &pg, v.as_str().unwrap()).unwrap();
+    assert!(doc["objects"]["general"].to_string().contains("40pt"), "{doc}");
+    // the words of a chart are its title: no paragraphs
+    let c = chart(&mut s, "clusteredColumnChart");
+    run(
+        &mut s,
+        "visual.mobile",
+        json!({"page": pg, "visual": c, "x": 0, "y": 100, "width": 320, "height": 200}),
+    );
+    fails(
+        &mut s,
+        "visual.mobile_format",
+        json!({"page": pg, "visual": c, "paragraphs": words(40)}),
+    );
+}
+
+#[test]
 fn mobile_format_overrides_the_visuals_own_on_the_phone_only() {
     let mut s = session();
     let v = chart(&mut s, "clusteredColumnChart");

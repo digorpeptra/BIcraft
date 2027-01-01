@@ -3,6 +3,10 @@
 use super::super::text::{position, wild_position};
 use super::*;
 
+/// Whether several spellings are looked for at once: the vectors that do it are those of these processors. Elsewhere each text is
+/// searched in its turn.
+const TOGETHER: bool = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
+
 /// Characters a search folds, takes as wildcards or counts by two units.
 const LETTERS: &[&str] = &[
     "a",
@@ -130,7 +134,7 @@ fn texts_searched_together_are_those_that_hold_it() {
         if !finder.in_texts(block, |i| held[i] += 1) {
             assert!(held.iter().all(|h| *h == 0));
             assert!(
-                !finder.is_sought() || all.contains(['\u{ff9e}', '\u{ff9f}']),
+                !TOGETHER || !finder.is_sought() || all.contains(['\u{ff9e}', '\u{ff9f}']),
                 "{find:?}"
             );
             continue;
@@ -185,7 +189,11 @@ fn every_spelling_of_a_character_is_looked_for() {
         for find in alike.chars().filter(|c| !matches!(c, '?' | '*' | '~')) {
             let finder = Finder::new(&format!("{find}Y"), true).unwrap();
             let mut met = Vec::new();
-            assert!(finder.in_texts(block, |i| met.push(i)));
+            let sought = finder.in_texts(block, |i| met.push(i));
+            assert_eq!(sought, sought || TOGETHER, "{find:?} is not looked for");
+            if !sought {
+                continue;
+            }
             let want: Vec<usize> = (0..texts.len())
                 .filter(|i| finder.position(&texts[*i], 0).is_some())
                 .collect();
@@ -211,4 +219,57 @@ fn letters_that_stand_apart_are_found_as_no_mark() {
         kept += 1;
     }
     assert!(kept > 10_000 && !stands_apart('－') && !stands_apart('\u{301}'));
+}
+
+/// Of the texts a language takes for one, those said to agree on some letters have them all or none: each character beside those
+/// it is one with, as a search finds it.
+#[test]
+fn spellings_that_agree_hold_the_same_letters() {
+    use bicraft_vertipaq::system::TextStorage;
+    let mut mixed = 0;
+    for culture in [
+        "fr-FR",
+        "cs-CZ",
+        "tr-TR",
+        "ro-RO",
+        "pl-PL",
+        "kk-KZ",
+        "sr-Cyrl-RS",
+        "th-TH",
+        "ja-JP",
+    ] {
+        let keys = TextStorage::for_culture(culture, false);
+        let mut one: std::collections::HashMap<_, Vec<char>> = std::collections::HashMap::new();
+        for c in (0..0xFFFF).filter_map(char::from_u32) {
+            if keys.letters_hash(&c.to_string()).is_some() {
+                one.entry(keys.equivalence_key(&c.to_string()))
+                    .or_default()
+                    .push(c);
+            }
+        }
+        let folded = |c: char| char::from_u32(fold_unit(c as u16, true).into()).unwrap_or(c);
+        for same in one.values() {
+            let mut found: Vec<char> = same.iter().map(|c| folded(*c)).collect();
+            found.sort_unstable();
+            found.dedup();
+            if found.len() == 1 {
+                continue;
+            }
+            mixed += 1;
+            for sought in found {
+                let spellings = keys.spellings(&[sought]).unwrap();
+                for c in same.iter().filter(|c| !c.is_ascii()) {
+                    assert!(
+                        !spellings.agree(c.to_string().as_bytes()),
+                        "{culture}: {sought} in {same:?}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(mixed > 5, "{mixed}");
+    // (a character that weighs nothing stands anywhere in texts that are one)
+    let keys = TextStorage::for_culture("fr-FR", false);
+    let spellings = keys.spellings(&['a', 'b']).unwrap();
+    assert!(spellings.agree("Été à Paris".as_bytes()) && !spellings.agree("a\u{AD}b".as_bytes()));
 }

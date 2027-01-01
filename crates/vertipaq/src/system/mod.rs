@@ -26,7 +26,9 @@ pub use attribute::{
     build_attribute_hierarchy_with, build_ordered_hierarchy, build_text_hierarchy, compare_values,
     number_members, text_places,
 };
-pub use collation::{Collation, EquivalenceKey, SortKey, Tailoring, TextEquivalence, TextStorage};
+pub use collation::{
+    Alike, Collation, EquivalenceKey, SortKey, Spellings, Tailoring, TextEquivalence, TextStorage,
+};
 pub use relationship::{FromKeys, RelationshipIndex, ToRows, build_index_of, build_relationship_index};
 pub use user_hierarchy::{UserHierarchy, UserHierarchyLevel, build_user_hierarchy};
 

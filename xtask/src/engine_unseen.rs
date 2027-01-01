@@ -27,6 +27,8 @@ pub mod compose;
 pub mod forms;
 #[path = "engine_unseen/ground.rs"]
 pub mod ground;
+#[path = "engine_unseen/mixed.rs"]
+pub mod mixed;
 #[path = "engine_unseen/models.rs"]
 pub mod models;
 #[path = "engine_unseen/profile.rs"]

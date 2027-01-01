@@ -133,6 +133,7 @@ pub(crate) fn render(args: &[String]) -> Result<u8, Failure> {
         .execute("report.render", &Value::Object(params))
         .map_err(|e| (USAGE_ERROR, crate::hints::closest_name(&session, &page, e)))?;
     print_json(&v);
+    session.keep_what_was_found();
     // --fail-on-empty: the JSON and PNGs are still written; the exit code says a visual had
     // no data (no_rows, blank_values or not_evaluated, `docs/dev/render.md`, "Data states")
     let empty: u64 = v["pages"]
@@ -246,5 +247,6 @@ pub(crate) fn export_pdf(args: &[String]) -> Result<u8, Failure> {
         .execute("report.export_pdf", &Value::Object(params))
         .map_err(|e| (USAGE_ERROR, crate::hints::closest_name(&session, &page, e)))?;
     print_json(&v);
+    session.keep_what_was_found();
     Ok(OK)
 }

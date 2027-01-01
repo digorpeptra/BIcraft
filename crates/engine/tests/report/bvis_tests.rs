@@ -654,6 +654,15 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, Value, f64, f64
             150.0,
         ),
         ("hist_too_small", "histogram", distinct, json!({}), 40.0, 30.0),
+        // more bins of the size asked than are drawn: widened by whole steps (G1407)
+        (
+            "hist_widened",
+            "histogram",
+            json!({"columns": [col("values", "N", json!((0..=300).collect::<Vec<i32>>()))]}),
+            json!({"bins": {"size": 1}}),
+            600.0,
+            200.0,
+        ),
         (
             "hist_cumulative",
             "histogram",

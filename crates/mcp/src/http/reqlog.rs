@@ -1,4 +1,4 @@
-//! Request logs of `bicraft-cli serve` (docs/dev/kubernetes.md, "Observability"): with
+//! Request logs of `bicraft-cli serve` (docs/dev/web-deployment.md, "Logs and metrics"): with
 //! [`LogFormat::Json`], one JSON line per request on stderr (or a [`LogSink`]), and the server's
 //! own events (start, idle, drain) as JSON lines too. The text format (the default) keeps the
 //! human messages and writes no per-request line.

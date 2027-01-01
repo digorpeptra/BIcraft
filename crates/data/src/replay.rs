@@ -329,6 +329,10 @@ impl Source for KeptSource {
         self.memory.once(key, size, || inner.list(path))
     }
 
+    fn fields(&self, path: &[String]) -> &'static [&'static str] {
+        self.inner.fields(path)
+    }
+
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
         self.once("columns", &path, |s| s.columns(path))
     }
@@ -339,6 +343,10 @@ impl Source for KeptSource {
 
     fn may_hold_binary(&self) -> bool {
         self.inner.may_hold_binary()
+    }
+
+    fn whole_decimals(&mut self, path: &[String]) -> Result<Vec<String>, ConnectError> {
+        self.once("whole decimals", &path, |s| s.whole_decimals(path))
     }
 
     fn durations(&mut self, path: &[String]) -> Result<Vec<String>, ConnectError> {
@@ -446,6 +454,10 @@ impl Source for KeptSource {
         self.inner.folds_rows()
     }
 
+    fn folds_fill(&mut self) -> Result<bool, ConnectError> {
+        self.once("fill", &(), |s| s.folds_fill())
+    }
+
     fn table_keys(&mut self, path: &[String]) -> Result<TableKeys, ConnectError> {
         self.once("keys", &path, |s| s.table_keys(path))
     }
@@ -464,6 +476,22 @@ impl Source for KeptSource {
 
     fn folds_not(&self) -> bool {
         self.inner.folds_not()
+    }
+
+    fn folds_moments(&self) -> bool {
+        self.inner.folds_moments()
+    }
+
+    fn folds_columns(&self) -> bool {
+        self.inner.folds_columns()
+    }
+
+    fn folds_fractions(&self) -> bool {
+        self.inner.folds_fractions()
+    }
+
+    fn named_within(&mut self, path: &[String]) -> Result<Option<String>, ConnectError> {
+        self.once("within", &path, |s| s.named_within(path))
     }
 
     fn folds_union(&self) -> bool {

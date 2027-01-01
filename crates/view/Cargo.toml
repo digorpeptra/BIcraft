@@ -9,13 +9,19 @@ repository.workspace = true
 rust-version.workspace = true
 exclude.workspace = true
 
+[lib]
+# no example in its doc comments: no rustdoc run (`cargo xtask ci`, xtask/src/doctest_crates.rs)
+doctest = false
+
 [dependencies]
 bicraft-env.workspace = true
 bicraft-http.workspace = true
-# `GET /api/contrast/<page>`: a page drawn in high contrast by the renderer (docs/dev/view-snapshot.md).
+# `GET /api/contrast/<page>`: a page drawn in high contrast by the renderer (docs/dev/interface.md, "The older HTML
+# page").
 bicraft-render.workspace = true
 serde_json.workspace = true
-# The browser app (`/app/`, docs/dev/webui.md) is embedded gzip-compressed; a client that does not
+# The browser app (`/app/`, docs/dev/interface.md, "Building and embedding") is embedded gzip-compressed; a client
+# that does not
 # accept gzip gets it inflated on the fly.
 flate2.workspace = true
 

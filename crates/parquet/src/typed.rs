@@ -12,7 +12,9 @@
 
 use std::sync::Arc;
 
-use crate::column::{Conv, Leaf, Target, decimal_bytes, half, int96, page_phys, time, to_millis, uuid};
+use crate::column::{
+    Conv, Leaf, TICKS_PER_MS, Target, decimal_bytes, half, int96, page_phys, time, to_ticks, uuid,
+};
 use crate::encoding::{self as enc, Cur, Phys, PhysType};
 use crate::few::{self, Few, Kept, Of, Over, Raw, Wholes, each_width};
 use crate::meta::Unit;
@@ -419,14 +421,14 @@ pub enum ColumnValues {
         days: Vec<i32>,
         valid: Validity,
     },
-    /// Milliseconds since midnight.
+    /// Ticks of 100 ns since midnight.
     Time {
-        millis: Vec<i64>,
+        ticks: Vec<i64>,
         valid: Validity,
     },
-    /// Milliseconds since 1970-01-01T00:00 (UTC for a timestamp adjusted to UTC).
+    /// Ticks of 100 ns since 1970-01-01T00:00 (UTC for a timestamp adjusted to UTC).
     Timestamp {
-        millis: Vec<i64>,
+        ticks: Vec<i64>,
         valid: Validity,
     },
     Text(TextValues),
@@ -471,7 +473,7 @@ fn in_full(numbers: &Wholes, of: Of, valid: Validity) -> ColumnValues {
             valid,
         },
         Of::Moment(_) => ColumnValues::Timestamp {
-            millis: numbers.map(whole),
+            ticks: numbers.map(whole),
             valid,
         },
         Of::Decimal { scale, times } => ColumnValues::Decimal {
@@ -511,12 +513,12 @@ impl ColumnValues {
                 days: decoded(&days, &codes),
                 valid,
             },
-            ColumnValues::Time { millis, .. } => ColumnValues::Time {
-                millis: decoded(&millis, &codes),
+            ColumnValues::Time { ticks, .. } => ColumnValues::Time {
+                ticks: decoded(&ticks, &codes),
                 valid,
             },
-            ColumnValues::Timestamp { millis, .. } => ColumnValues::Timestamp {
-                millis: decoded(&millis, &codes),
+            ColumnValues::Timestamp { ticks, .. } => ColumnValues::Timestamp {
+                ticks: decoded(&ticks, &codes),
                 valid,
             },
             ColumnValues::Decimal { unscaled, scale, .. } => ColumnValues::Decimal {
@@ -611,11 +613,11 @@ impl ColumnValues {
             ColumnValues::Date { days, valid } => {
                 for_each(days, valid, rows, |v| Value::Date(*v), &mut out);
             }
-            ColumnValues::Time { millis, valid } => {
-                for_each(millis, valid, rows, |v| Value::Time(*v), &mut out);
+            ColumnValues::Time { ticks, valid } => {
+                for_each(ticks, valid, rows, |v| Value::Time(*v), &mut out);
             }
-            ColumnValues::Timestamp { millis, valid } => {
-                for_each(millis, valid, rows, |v| Value::Timestamp(*v), &mut out);
+            ColumnValues::Timestamp { ticks, valid } => {
+                for_each(ticks, valid, rows, |v| Value::Timestamp(*v), &mut out);
             }
             ColumnValues::Text(TextValues::Dictionary {
                 entries,
@@ -1237,6 +1239,16 @@ fn emptied<T>(v: &mut Vec<T>) -> bool {
     true
 }
 
+/// A moment, so many units of which make a thousandth of a second, as thousandths of a second. One with digits below them is made
+/// one that is no whole second, which [`Raw::Moment`] refuses: its column keeps them.
+#[inline]
+fn whole_millis(v: i64, each: i64) -> i64 {
+    match v.checked_rem(each) {
+        Some(0) => v / each,
+        _ => 1,
+    }
+}
+
 /// The typed target of a column chunk's pages.
 pub(crate) struct AsTyped {
     phys: PhysType,
@@ -1675,8 +1687,8 @@ impl AsTyped {
                     enc::fixed_into(cur, nn, out, i32::from_le_bytes).map(|()| true)
                 }
                 (Buffers::Timestamp(out), PhysType::Int64, Conv::Timestamp(unit)) => {
-                    let millis = |b| to_millis(i64::from_le_bytes(b), unit);
-                    enc::fixed_into(cur, nn, out, millis).map(|()| true)
+                    let ticks = |b| to_ticks(i64::from_le_bytes(b), unit);
+                    enc::fixed_into(cur, nn, out, ticks).map(|()| true)
                 }
                 (Buffers::Decimal { unscaled, .. }, PhysType::Int32, _) => {
                     enc::fixed_into(cur, nn, unscaled, |b| i128::from(i32::from_le_bytes(b))).map(|()| true)
@@ -1917,8 +1929,11 @@ impl AsTyped {
             (PhysType::Int64, Conv::Timestamp(Unit::Micros)) => {
                 wholes!(8, Raw::Moment(1_000), |b| i64::from_le_bytes(*b))
             }
-            (PhysType::Int64, Conv::Timestamp(unit)) => {
-                wholes!(8, Raw::Moment(1), |b| to_millis(i64::from_le_bytes(*b), unit))
+            (PhysType::Int64, Conv::Timestamp(Unit::Nanos)) => {
+                wholes!(8, Raw::Moment(1), |b| whole_millis(
+                    i64::from_le_bytes(*b),
+                    1_000_000
+                ))
             }
             (PhysType::Int32, Conv::Decimal(scale)) => {
                 wholes!(4, decimal(scale), |b| i64::from(i32::from_le_bytes(*b)))
@@ -1968,7 +1983,9 @@ impl AsTyped {
         let entries = self.placed.get_or_insert_with(|| {
             let mut all = few.of_room(0);
             let kept = match (dict, conv) {
-                (Dict::Ints(d), Conv::Timestamp(_) | Conv::Int96) => all.wholes(d, &Raw::Moment(1), |v| *v),
+                (Dict::Ints(d), Conv::Timestamp(_) | Conv::Int96) => {
+                    all.wholes(d, &Raw::Moment(1), |v| whole_millis(*v, TICKS_PER_MS))
+                }
                 (Dict::Ints(d), Conv::Int | Conv::UInt32) => all.wholes(d, &Raw::Whole(Of::Whole), |v| *v),
                 (Dict::Days(d), _) => all.wholes(d, &Raw::Whole(Of::Day), |v| i64::from(*v)),
                 (Dict::Doubles(d), _) => all.reals(d, |v| *v),
@@ -2001,7 +2018,7 @@ impl AsTyped {
         let decimal = |scale: u32| Raw::Whole(Of::Decimal { scale, times: 1 });
         let kept = match &mut self.buffers {
             Buffers::Int(v) => few.wholes(v, &Raw::Whole(Of::Whole), |v| *v) && emptied(v),
-            Buffers::Timestamp(v) => few.wholes(v, &moment, |v| *v) && emptied(v),
+            Buffers::Timestamp(v) => few.wholes(v, &moment, |v| whole_millis(*v, TICKS_PER_MS)) && emptied(v),
             Buffers::Date(v) => few.wholes(v, &Raw::Whole(Of::Day), |v| i64::from(*v)) && emptied(v),
             Buffers::Double(v) => few.reals(v, |v| *v) && emptied(v),
             Buffers::Decimal { unscaled, wide } => {
@@ -2146,7 +2163,7 @@ impl AsTyped {
                 let Conv::Timestamp(unit) = conv else {
                     return None;
                 };
-                whole(enc::delta_into(cur, nn, out, |v| to_millis(v, unit)))
+                whole(enc::delta_into(cur, nn, out, |v| to_ticks(v, unit)))
             }
             (enc::BYTE_STREAM_SPLIT, Buffers::Double(out), PhysType::Double) => {
                 enc::split_into(cur, nn, out, f64::from_le_bytes)
@@ -2343,8 +2360,8 @@ impl AsTyped {
                 valid,
             },
             Buffers::Date(days) => ColumnValues::Date { days, valid },
-            Buffers::Time(millis) => ColumnValues::Time { millis, valid },
-            Buffers::Timestamp(millis) => ColumnValues::Timestamp { millis, valid },
+            Buffers::Time(ticks) => ColumnValues::Time { ticks, valid },
+            Buffers::Timestamp(ticks) => ColumnValues::Timestamp { ticks, valid },
             Buffers::Text(t) => ColumnValues::Text(match t.entries {
                 Some(entries) if t.few.is_some() => TextValues::Few {
                     entries,
@@ -2699,7 +2716,7 @@ fn timestamp_at(p: &Phys, i: usize, conv: Conv) -> Result<i64> {
             };
             Ok(ms)
         }
-        Conv::Timestamp(unit) => Ok(to_millis(int_at(p, i, conv)?, unit)),
+        Conv::Timestamp(unit) => Ok(to_ticks(int_at(p, i, conv)?, unit)),
         _ => Err(bad("a timestamp of another type")),
     }
 }

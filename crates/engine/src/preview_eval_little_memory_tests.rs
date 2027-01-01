@@ -11,6 +11,13 @@ use super::storage_fuzz::Rng;
 use crate::Session;
 use crate::tempdir::TempDir;
 
+/// A limit that nothing here meets: 1 TiB, and 1 GiB where a size has 32 bits.
+const WIDE: usize = if usize::BITS > 32 {
+    1 << (usize::BITS * 5 / 8)
+} else {
+    1 << 30
+};
+
 fn pool(limit: Option<usize>) -> &'static bicraft_mem::Pool {
     let p: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
     p.set_limit(limit);
@@ -72,7 +79,7 @@ fn random_models_answer_alike_at_every_limit() {
         let free = open_in(&path, pool(None));
         let alone = asked(&free, &queries, 1).remove(0);
         // (what it holds at its most, where nothing is refused nor let go of)
-        let wide = pool(Some(1 << 40));
+        let wide = pool(Some(WIDE));
         asked(&open_in(&path, wide), &queries, 1);
         let holds = wide.stats().peak;
         for (times, readers) in [(8, 1), (4, 1), (2, 1), (1, 1), (4, 2), (4, 4), (1, 2), (1, 4)] {
@@ -144,7 +151,7 @@ fn a_short_answer_has_one_order_whichever_step_has_no_room() {
             );
         }
         let alone = asked(&open_in(&path, pool(None)), &queries, 1).remove(0);
-        let mut s = open_in(&path, pool(Some(1 << 40)));
+        let mut s = open_in(&path, pool(Some(WIDE)));
         for (q, want) in queries.iter().zip(&alone) {
             for count in [1, 2, 4] {
                 let (mut from, mut steps) = (0, 1);
@@ -223,7 +230,12 @@ fn deep_measures_under_a_budget_note_what_is_held_in_proportion() {
 /// limit; where even these do not fit they are refused, without asking the levels under each level again.
 #[test]
 fn deep_measures_take_the_stack_there_is_room_for() {
-    const LEVELS: usize = 2000;
+    // (a level takes half as much where an address has 32 bits)
+    const LEVELS: usize = if cfg!(target_pointer_width = "32") {
+        4000
+    } else {
+        2000
+    };
     let deep = |budget: &str| {
         let mut s = chain(LEVELS);
         run(&mut s, "dax.memory", json!({"budget": budget}));
@@ -279,4 +291,46 @@ fn a_small_want_leaves_the_small_results_kept() {
     assert!(after > 0, "every result went, of {before} bytes, for 100");
     s.preview.lock().evict_kept(usize::MAX);
     assert_eq!(held(&s), 0);
+}
+
+/// A calculated column or table refused for want of memory is computed once there is some again, with no edit between
+/// (G1445).
+#[test]
+fn what_was_refused_for_want_of_memory_is_computed_when_there_is_some() {
+    for (what, question) in [
+        (
+            (
+                "column.add",
+                json!({"table": "T", "name": "Calc", "data_type": "string", "expression": "T[K] & \"-\" & T[V] * 3"}),
+            ),
+            "EVALUATE ROW(\"n\", DISTINCTCOUNT(T[Calc]))",
+        ),
+        (
+            (
+                "table.import",
+                json!({"name": "Made", "dax": "SELECTCOLUMNS(T, \"Calc\", T[K] & \"-\" & T[V] * 3)"}),
+            ),
+            "EVALUATE ROW(\"n\", DISTINCTCOUNT(Made[Calc]))",
+        ),
+    ] {
+        let p = pool(None);
+        let mut s = Session::new();
+        s.preview.lock().memory.pool = Some(p);
+        run(&mut s, "model.new", json!({"name": "M"}));
+        let rows: String = (0..20_000).map(|i| format!("k{i},{}\n", i % 977)).collect();
+        run(
+            &mut s,
+            "table.import",
+            json!({"name": "T", "csv": format!("K,V\n{rows}")}),
+        );
+        run(&mut s, what.0, what.1);
+        // (what the question reads is there: the memory is wanted for what is computed)
+        ask(&s, "EVALUATE ROW(\"k\", DISTINCTCOUNT(T[K]), \"v\", SUM(T[V]))").unwrap();
+        p.set_limit(Some(p.stats().used + (300 << 10)));
+        let refused = ask(&s, question);
+        assert!(of_memory(&refused), "{} {refused:?}", what.0);
+        p.set_limit(None);
+        let got = ask(&s, question).unwrap_or_else(|e| panic!("{}: {e}", what.0));
+        assert!(got.to_string().contains("20000"), "{}: {got}", what.0);
+    }
 }

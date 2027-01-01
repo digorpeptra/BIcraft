@@ -156,7 +156,7 @@ pub fn cmd(dir: &str) -> Result<(), String> {
 }
 
 /// A name nearly as the renderer matches it (`geo::fold`): a name kept for nothing costs bytes only.
-fn fold(s: &str) -> String {
+pub(crate) fn fold(s: &str) -> String {
     s.to_lowercase()
         .chars()
         .map(|c| match c {
@@ -175,7 +175,7 @@ fn fold(s: &str) -> String {
 }
 
 /// A column's text, without the direction marks some names end with.
-fn text<'a>(p: &'a Value, k: &str) -> &'a str {
+pub(crate) fn text<'a>(p: &'a Value, k: &str) -> &'a str {
     p.get(k)
         .and_then(Value::as_str)
         .unwrap_or("")

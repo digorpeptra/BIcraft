@@ -15,7 +15,9 @@
 //!
 //! Role: read response
 
-use bicraft_data::connect::{ConnectError, ConnectErrorKind, RemoteColumn, RemoteType, RemoteValue};
+use bicraft_data::connect::{
+    ConnectError, ConnectErrorKind, RemoteColumn, RemoteType, RemoteValue, ticks_below,
+};
 use serde_json::Value;
 
 use crate::Dialect;
@@ -28,10 +30,12 @@ pub const MAX_CURSOR: usize = 64 << 10;
 const MAX_NAME: usize = 4096;
 
 pub(crate) fn protocol(d: Dialect, message: impl Into<String>) -> ConnectError {
-    ConnectError::new(
-        ConnectErrorKind::Network,
-        format!("{}: {}", d.product(), message.into()),
-    )
+    bicraft_data::wire::protocol(d.product(), message)
+}
+
+/// A limit met on this side, or what the connector does not do: `message` says it whole.
+pub(crate) fn stopped(d: Dialect, message: impl Into<String>) -> ConnectError {
+    bicraft_data::wire::stopped(d.product(), message)
 }
 
 /// One page of an answer.
@@ -84,7 +88,7 @@ pub fn read_page_of(d: Dialect, bytes: &[u8], max_rows: usize) -> Result<Page, C
         None | Some(Value::Null) => None,
         Some(Value::Array(cols)) => {
             if cols.len() > MAX_COLUMNS {
-                return Err(protocol(
+                return Err(stopped(
                     d,
                     format!("the answer has more than {MAX_COLUMNS} columns"),
                 ));
@@ -332,10 +336,12 @@ pub fn value(ty: RemoteType, os_type: &str, v: &Value) -> Result<RemoteValue, St
                 day,
                 millis,
             }
+            .finer(ticks_below(v.as_str().unwrap_or_default()))
         }
         RemoteType::Time => RemoteValue::Time {
             millis: v.as_str().and_then(time).ok_or_else(bad)?,
-        },
+        }
+        .finer(ticks_below(v.as_str().unwrap_or_default())),
         _ => {
             return Err(format!(
                 "the type `{}` is not read by BIcraft (remove the column before loading)",

@@ -378,7 +378,7 @@ fn pane(app: &mut App, ui: &mut Ui) {
                 let r = ui.push_id(("problem", i), |ui| {
                     let r = ui.add(egui::Button::selectable(false, text).wrap());
                     match rule {
-                        Some(rule) => r.on_hover_text(rule),
+                        Some(rule) => r.on_hover_text(crate::engine_words::said(l, rule)),
                         None => r,
                     }
                 });

@@ -904,3 +904,95 @@ fn shapes_are_inserted_formatted_and_round_trip() {
         assert_eq!(snap_visual(&back, &name)["shape"], sh, "{file}");
     }
 }
+
+/// A picture behind a button's text and one as its icon, by state: kept in the report, drawn, saved,
+/// read back, replaced and taken away.
+#[test]
+fn a_button_takes_a_picture_and_an_icon_of_ones_own() {
+    let mut s = session();
+    let main = page(&s, 0);
+    let made = run(&mut s, "button.add", json!({"page": main, "kind": "blank"}));
+    let name = made["visual"].as_str().unwrap().to_string();
+    let set = |s: &mut Session, more: Value| {
+        let mut p = json!({"page": main, "visual": name});
+        for (k, v) in more.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        s.execute("image.set", &p)
+    };
+    let png = PNG;
+    let fill = set(
+        &mut s,
+        json!({"part": "fill", "data": png, "name": "back.png", "scaling": "fill"}),
+    )
+    .unwrap();
+    let icon = set(
+        &mut s,
+        json!({"part": "icon", "state": "hover", "data": b64(SVG.as_bytes()), "name": "star.svg"}),
+    );
+    let (fill, icon) = (fill["resource"].clone(), icon.unwrap()["resource"].clone());
+    let dir = temp("button-image");
+    let mut back = reopened(&mut s, &dir, "Shop.pbip");
+    let b = snap_visual(&back, &name)["button"].clone();
+    assert_eq!(b["fill_image"]["mime"], "image/png", "{b:#}");
+    assert_eq!(b["fill_image"]["fit"], "fill");
+    assert_eq!(
+        b["states"]["hover"]["icon_image"]["mime"], "image/svg+xml",
+        "{b:#}"
+    );
+    assert_eq!(b["states"]["hover"]["icon"], "custom");
+    assert!(b["icon_image"].is_null());
+    let v = run(&mut back, "report.validate", json!({}));
+    assert_eq!(v["error_count"], 0, "{v:#}");
+    // the other scaling, then the picture gone with its file
+    set(&mut s, json!({"part": "fill", "scaling": "fit"})).unwrap();
+    assert_eq!(snap_visual(&s, &name)["button"]["fill_image"]["fit"], "fit");
+    let held = |s: &Session, item: &Value| {
+        let end = item.as_str().unwrap().to_string();
+        report(s).resources.iter().any(|r| r.path.ends_with(&end))
+    };
+    assert!(held(&s, &fill) && held(&s, &icon));
+    set(&mut s, json!({"part": "fill", "remove": true})).unwrap();
+    assert!(!held(&s, &fill) && held(&s, &icon));
+    assert!(snap_visual(&s, &name)["button"]["fill_image"].is_null());
+    assert_eq!(
+        set(&mut s, json!({"part": "fill", "remove": true})).unwrap()["changed"],
+        false
+    );
+    for (more, said) in [
+        (json!({"data": png}), "its `part`"),
+        (json!({"part": "text", "data": png}), "fill or icon"),
+        (
+            json!({"part": "icon", "state": "asleep", "data": png}),
+            "default, hover",
+        ),
+        (json!({"part": "icon", "scaling": "fit"}), "no image"),
+        (json!({"part": "icon", "remove": true, "data": png}), "not both"),
+    ] {
+        let e = set(&mut s, more.clone()).unwrap_err();
+        assert!(e.contains(said), "{more}: {e}");
+    }
+}
+
+/// A bitmap is an image of the report as the others are, and a photo has the size it is seen in.
+#[test]
+fn bitmaps_are_read_and_photos_stand_upright() {
+    // three pixels by one, 24 bits each
+    let mut bmp = b"BM\0\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0\x03\0\0\0\x01\0\0\0\x01\0\x18\0".to_vec();
+    bmp.extend([0; 24]);
+    bmp.extend([0, 0, 255, 0, 255, 0, 255, 0, 0, 0, 0, 0]);
+    let mut s = session();
+    let main = page(&s, 0);
+    let r = run(
+        &mut s,
+        "image.add",
+        json!({"page": main, "data": b64(&bmp), "name": "scan.bmp"}),
+    );
+    assert_eq!(r["mime"], "image/bmp");
+    assert_eq!(r["image_size"], json!({"width": 3.0, "height": 1.0}));
+    assert!(r["resource"].as_str().unwrap().ends_with(".bmp"));
+    let name = r["visual"].as_str().unwrap();
+    let dir = temp("bitmap");
+    let back = reopened(&mut s, &dir, "Shop.pbix");
+    assert_eq!(snap_visual(&back, name)["image"]["mime"], "image/bmp");
+}

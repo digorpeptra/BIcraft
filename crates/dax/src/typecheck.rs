@@ -31,7 +31,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use bicraft_model::{Column, DataType, SemanticModel, Table};
+use bicraft_model::{Column, DataType, NameCase, SemanticModel, Table};
 
 use crate::ast::Expr;
 use crate::binder::{Resolved, Scope, collect_declared_columns, resolve};
@@ -292,11 +292,7 @@ struct Checker<'s, 'm> {
 }
 
 fn object_key(prefix: char, table: &str, name: &str) -> String {
-    format!(
-        "{prefix}:{}\u{0}{}",
-        table.to_ascii_uppercase(),
-        name.to_ascii_uppercase()
-    )
+    format!("{prefix}:{}\u{0}{}", table.name_key(), name.name_key())
 }
 
 #[path = "typecheck_modifiers.rs"]
@@ -353,7 +349,7 @@ impl<'s, 'm> Checker<'s, 'm> {
     fn root(&mut self, expr: &Expr) -> ValueType {
         if matches!(self.kind, ExprKind::CalculatedColumn | ExprKind::RowFilter) {
             let base = match self.home.and_then(|h| self.sh.names?.table(h)) {
-                Some(t) => Row::Table(t.name.to_ascii_uppercase()),
+                Some(t) => Row::Table(t.name.name_key()),
                 None => Row::Unknown,
             };
             self.rows.push(base);
@@ -682,7 +678,7 @@ impl<'s, 'm> Checker<'s, 'm> {
         reference: &str,
         span: Span,
     ) {
-        let upper = t.name.to_ascii_uppercase();
+        let upper = t.name.name_key();
         if let Some(Row::Filter { tables, .. }) = self.rows.last_mut() {
             if !tables.contains(&upper) {
                 tables.push(upper.clone());
@@ -704,8 +700,8 @@ impl<'s, 'm> Checker<'s, 'm> {
             );
             return;
         }
-        let column = c.name.to_ascii_uppercase();
-        let base = base.map(|(bt, bc)| (bt.name.to_ascii_uppercase(), bc.name.to_ascii_uppercase()));
+        let column = c.name.name_key();
+        let base = base.map(|(bt, bc)| (bt.name.name_key(), bc.name.name_key()));
         let covers = |rt: &String, cols: Option<&Vec<String>>| {
             (*rt == upper && cols.is_none_or(|cs| cs.contains(&column)))
                 || base
@@ -942,7 +938,7 @@ impl<'s, 'm> Checker<'s, 'm> {
     }
 
     fn call(&mut self, name: &str, args: &[Option<Expr>], span: Span) -> Info {
-        let up = name.to_ascii_uppercase();
+        let up = name.name_key();
         self.call_context_rules(&up, args, span);
         self.placement_rules(&up, args, span);
         self.modifier_rules(&up, args, span);
@@ -1109,7 +1105,7 @@ impl<'s, 'm> Checker<'s, 'm> {
                 None => return,
             }
         }
-        let goal = target.name.to_ascii_uppercase();
+        let goal = target.name.name_key();
         if sources.iter().any(|s| reaches_one_side(model.model(), s, &goal)) {
             return;
         }
@@ -1146,9 +1142,7 @@ impl<'s, 'm> Checker<'s, 'm> {
         let (Some(a), Some(b)) = (column(model, args.first()), column(model, args.get(1))) else {
             return;
         };
-        let same = |t: &str, c: &str, (xt, xc): (&str, &str)| {
-            t.eq_ignore_ascii_case(xt) && c.eq_ignore_ascii_case(xc)
-        };
+        let same = |t: &str, c: &str, (xt, xc): (&str, &str)| t.same_name(xt) && c.same_name(xc);
         let exists = model.model().relationships.iter().any(|r| {
             (same(&r.from_table, &r.from_column, a) && same(&r.to_table, &r.to_column, b))
                 || (same(&r.from_table, &r.from_column, b) && same(&r.to_table, &r.to_column, a))
@@ -1274,7 +1268,7 @@ impl<'s, 'm> Checker<'s, 'm> {
                 let Some((t, _)) = self.model_column(arg) else {
                     continue;
                 };
-                let name = t.name.to_ascii_uppercase();
+                let name = t.name.name_key();
                 match &first {
                     None => first = Some(name),
                     Some(f) if *f != name => {
@@ -1300,12 +1294,12 @@ impl<'s, 'm> Checker<'s, 'm> {
                 t.columns
                     .iter()
                     .filter(|c| !c.is_row_number())
-                    .map(|c| c.name.to_ascii_uppercase()),
+                    .map(|c| c.name.name_key()),
             );
         }
         for (arg, kind) in args.iter().zip(kinds) {
             if let (Some(Expr::Str { value, span }), Some(ParamKind::NewColumnName)) = (arg, kind) {
-                let upper = value.to_ascii_uppercase();
+                let upper = value.name_key();
                 if !names.insert(upper) {
                     self.error(
                         "duplicate-column-name",
@@ -1338,7 +1332,7 @@ impl<'s, 'm> Checker<'s, 'm> {
                         Some(Expr::Column { name, span, .. }) => (name.clone(), *span, 1),
                         _ => break,
                     };
-                    let upper = name.to_ascii_uppercase();
+                    let upper = name.name_key();
                     if !seen.insert(upper) {
                         self.error(
                             "duplicate-column-name",
@@ -1396,7 +1390,7 @@ impl<'s, 'm> Checker<'s, 'm> {
             t.columns
                 .iter()
                 .filter(|c| !c.is_row_number())
-                .map(|c| (t.name.to_ascii_uppercase(), c.name.to_ascii_uppercase()))
+                .map(|c| (t.name.name_key(), c.name.name_key()))
                 .collect::<Vec<_>>()
         };
         let mut cur = e;
@@ -1409,7 +1403,7 @@ impl<'s, 'm> Checker<'s, 'm> {
                     return model.table(name).map(all);
                 }
                 Expr::Call { name, args, .. } => {
-                    let up = name.to_ascii_uppercase();
+                    let up = name.name_key();
                     match up.as_str() {
                         "VALUES" | "DISTINCT" | "ALL" | "ALLNOBLANKROW" | "ALLSELECTED" => {
                             if let Some(Row::Columns(t, cols)) = self.columns_row(args) {
@@ -1460,7 +1454,7 @@ impl<'s, 'm> Checker<'s, 'm> {
             let Some(tbl) = model.table(t).filter(|x| x.column(name).is_some()) else {
                 continue;
             };
-            let target = tbl.name.to_ascii_uppercase();
+            let target = tbl.name.name_key();
             if target != base && !reaches_one_side(model.model(), &base, &target) {
                 self.error(
                     "no-relationship",
@@ -1805,7 +1799,7 @@ impl<'s, 'm> Checker<'s, 'm> {
                         return Row::Unknown;
                     }
                     return match self.sh.names.and_then(|m| m.table(name)) {
-                        Some(t) => Row::Table(t.name.to_ascii_uppercase()),
+                        Some(t) => Row::Table(t.name.name_key()),
                         None => Row::Unknown,
                     };
                 }
@@ -1814,12 +1808,12 @@ impl<'s, 'm> Checker<'s, 'm> {
                         return Row::Unknown;
                     }
                     return match self.sh.names.and_then(|m| m.table(t)) {
-                        Some(t) => Row::Table(t.name.to_ascii_uppercase()),
+                        Some(t) => Row::Table(t.name.name_key()),
                         None => Row::Unknown,
                     };
                 }
                 Expr::Call { name, args, .. } => {
-                    let up = name.to_ascii_uppercase();
+                    let up = name.name_key();
                     if matches!(
                         up.as_str(),
                         "VALUES" | "DISTINCT" | "ALL" | "ALLNOBLANKROW" | "ALLSELECTED" | "ALLCROSSFILTERED"
@@ -1880,9 +1874,9 @@ impl<'s, 'm> Checker<'s, 'm> {
                 return None;
             }
             table = Some(tbl);
-            cols.push(col.name.to_ascii_uppercase());
+            cols.push(col.name.name_key());
         }
-        table.map(|t| Row::Columns(t.name.to_ascii_uppercase(), cols))
+        table.map(|t| Row::Columns(t.name.name_key(), cols))
     }
 
     fn is_boolean_filter(&self, fname: &str, arg: &Expr) -> bool {
@@ -2026,7 +2020,7 @@ impl<'s, 'm> Checker<'s, 'm> {
         else {
             return;
         };
-        if allowed.iter().any(|k| k.eq_ignore_ascii_case(name)) || self.var(name).is_some() {
+        if allowed.iter().any(|k| k.same_name(name)) || self.var(name).is_some() {
             return;
         }
         // Names that are neither keywords nor tables are already reported by the binder.
@@ -2208,7 +2202,7 @@ fn refine_return(up: &str, ty: ValueType, args: &[Option<Expr>], infos: &[Option
             _ => ty,
         },
         "CONVERT" => match args.get(1) {
-            Some(Some(Expr::Name { name, .. })) => match name.to_ascii_uppercase().as_str() {
+            Some(Some(Expr::Name { name, .. })) => match name.name_key().as_str() {
                 "INTEGER" => ValueType::Scalar(ScalarType::Integer),
                 "DOUBLE" => ValueType::Scalar(ScalarType::Decimal),
                 "CURRENCY" => ValueType::Scalar(ScalarType::Currency),
@@ -2253,12 +2247,12 @@ fn common_type(types: impl Iterator<Item = ValueType>) -> ValueType {
 /// Whether `from` reaches `goal` (upper-case names) through relationships towards their one side
 /// (both ways for one-to-one). The table itself does not count: RELATED needs a relationship.
 fn reaches_one_side(model: &SemanticModel, from: &str, goal: &str) -> bool {
-    let is = |c: &Option<String>, v: &str| c.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(v));
+    let is = |c: &Option<String>, v: &str| c.as_deref().is_some_and(|c| c.same_name(v));
     let mut seen: HashSet<String> = HashSet::new();
-    let mut stack = vec![from.to_ascii_uppercase()];
+    let mut stack = vec![from.name_key()];
     while let Some(t) = stack.pop() {
         for r in &model.relationships {
-            let (rf, rt) = (r.from_table.to_ascii_uppercase(), r.to_table.to_ascii_uppercase());
+            let (rf, rt) = (r.from_table.name_key(), r.to_table.name_key());
             // `to` is the one side unless declared many; `from` is one only when declared so.
             let next = if rf == t && !is(&r.to_cardinality, "many") {
                 Some(rt)
@@ -2291,10 +2285,7 @@ fn first_non_constant(data: &Expr) -> Option<Span> {
             Expr::Unary { op, operand, .. }
                 if (op == "-" || op == "+") && matches!(**operand, Expr::Number { .. }) => {}
             Expr::Call { name, args, .. }
-                if args.is_empty()
-                    && ["BLANK", "TRUE", "FALSE"]
-                        .iter()
-                        .any(|n| n.eq_ignore_ascii_case(name)) => {}
+                if args.is_empty() && ["BLANK", "TRUE", "FALSE"].iter().any(|n| n.same_name(name)) => {}
             other => return Some(other.span()),
         }
     }

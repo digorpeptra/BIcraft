@@ -4,13 +4,14 @@
 //! every reference they meet. [`SemanticModel::measure`] and friends scan the model, which is fine
 //! for one expression but quadratic when a whole model is validated. A [`ModelIndex`] hashes every
 //! name once; [`Names`] lets the same code run on either a plain model (scans, nothing built) or an
-//! index. Both answer exactly the same: DAX compares names ASCII case-insensitively and the first
+//! index. Both answer exactly the same: DAX compares names whatever the case of their
+//! letters ([`NameCase`]) and the first
 //! match in model order wins.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
-use bicraft_model::{Column, Measure, SemanticModel, Table};
+use bicraft_model::{Column, Measure, NameCase, SemanticModel, Table};
 
 /// Every table, column and measure name of one model, upper-cased. Build it once per model
 /// snapshot and reuse it for every expression checked against that snapshot.
@@ -33,10 +34,12 @@ struct TableNames {
     measures: HashMap<String, usize>,
 }
 
-/// `map[name.to_ascii_uppercase()]`, without allocating for names of up to 64 bytes.
+/// `map[name.name_key()]`, without allocating for ASCII names of up to 64 bytes.
 fn get<'a, V>(map: &'a HashMap<String, V>, name: &str) -> Option<&'a V> {
     let mut buf = [0u8; 64];
-    if let Some(b) = buf.get_mut(..name.len()) {
+    if name.is_ascii()
+        && let Some(b) = buf.get_mut(..name.len())
+    {
         b.copy_from_slice(name.as_bytes());
         b.make_ascii_uppercase();
         // ASCII case mapping keeps UTF-8 valid, so this always succeeds.
@@ -44,11 +47,11 @@ fn get<'a, V>(map: &'a HashMap<String, V>, name: &str) -> Option<&'a V> {
             return map.get(upper);
         }
     }
-    map.get(&name.to_ascii_uppercase())
+    map.get(&name.name_key())
 }
 
 fn first<V>(map: &mut HashMap<String, V>, name: &str, value: V) {
-    if let Entry::Vacant(e) = map.entry(name.to_ascii_uppercase()) {
+    if let Entry::Vacant(e) = map.entry(name.name_key()) {
         e.insert(value);
     }
 }
@@ -133,7 +136,7 @@ impl<'m> ModelIndex<'m> {
     }
 }
 
-/// The variables in scope, innermost last, found by name (ASCII case-insensitive) at once: a long
+/// The variables in scope, innermost last, found by name (whatever its case) at once: a long
 /// measure has thousands, and every table name is first looked up among them.
 #[derive(Debug, Clone)]
 pub(crate) struct Variables<T> {
@@ -157,7 +160,7 @@ impl<T> Variables<T> {
     }
 
     pub fn push(&mut self, name: &str, value: T) {
-        let up = name.to_ascii_uppercase();
+        let up = name.name_key();
         self.at.entry(up.clone()).or_default().push(self.stack.len());
         self.stack.push((up, value));
     }
@@ -224,14 +227,14 @@ impl<'m> Names<'m> {
                 .tables
                 .iter()
                 .enumerate()
-                .find(|(_, t)| t.name.eq_ignore_ascii_case(name))
+                .find(|(_, t)| t.name.same_name(name))
                 .map(|(idx, table)| TableAt { idx, table }),
             Names::Index(ix) => ix.table_at(name),
             Names::Overlay(m, extra) => Names::Scan(m).table_at(name).or_else(|| {
                 extra
                     .iter()
                     .enumerate()
-                    .find(|(_, t)| t.name.eq_ignore_ascii_case(name))
+                    .find(|(_, t)| t.name.same_name(name))
                     .map(|(i, table)| TableAt {
                         idx: m.tables.len().saturating_add(i),
                         table,
