@@ -2413,7 +2413,7 @@ fn call(
     let mut ran: Option<Duration> = None;
     let mut changed = false;
     let mut refused = false;
-    // its caller stopped it while it ran beside the session: they are still told so
+    // its caller stopped it while it ran: they are still told so
     let mut stopped = false;
     let mut revision = 0u64;
     // the file the call wrote, where it is one
@@ -2480,6 +2480,9 @@ fn call(
         workspace.warned.store(false, Ordering::SeqCst);
         if !cancel.load(Ordering::SeqCst) {
             begins();
+            // (a stop that comes while it passes from the session to another one finds it too)
+            let asked = (shared && tools::runs_query(name, &args))
+                .then(|| ops::Running::query(state, Arc::clone(&cancel), id, who));
             let before = session.session().revision;
             let t = Instant::now();
             let (r, was_refused) = match session {
@@ -2602,15 +2605,12 @@ fn call(
                     Some(aside) => {
                         // (the command that waits takes the session)
                         drop(guard.take());
-                        let asked = ops::Running::query(state, Arc::clone(&cancel), id, who);
-                        let answer = aside.answer(state, dir, ask).or_else(|| {
+                        aside.answer(state, dir, ask).or_else(|| {
                             // the file changed meanwhile: asked of the session as it is then, which it keeps
                             state.reopen_first(id, &workspace).ok()?;
                             let s = workspace.session.read_until(waiting, &left, None)?;
                             Some(ask(&s))
-                        });
-                        stopped = asked.stopped();
-                        answer
+                        })
                     }
                     // another question is beside the session: this one keeps it
                     None => Some(ask(session.session())),
@@ -2619,6 +2619,7 @@ fn call(
             } else {
                 (r, was_refused)
             };
+            stopped = asked.is_some_and(|a| a.stopped());
             result = Some(r);
             refused = was_refused;
             ran = Some(t.elapsed());

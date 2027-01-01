@@ -98,6 +98,41 @@ fn a_long_question_holds_neither_a_command_nor_the_others() {
     assert!(said.contains("isError\":true"), "{said}");
 }
 
+/// A question stopped while a command waits for it is stopped, whichever session it runs on by then.
+#[test]
+fn a_question_stopped_as_it_gives_way_does_not_go_on() {
+    let dir = workspace("stopped");
+    let t = tokens();
+    let server = start(&dir, config(&t));
+    let a = server.addr();
+    shop(a, &t.editor);
+    let shows = |what: &str| server.metrics_text().contains(&format!("\n{what}"));
+    let mut long = ask(
+        a,
+        &t.editor,
+        "evaluate_dax_query",
+        json!({"query": LONG, "timeout_ms": 600_000}),
+    );
+    until("the long question never ran", || {
+        shows("bicraft_concurrent_reads 1")
+    });
+    let edit = json!({"command": "measure.add",
+                      "params": {"table": "Sales", "name": "Other", "expression": "1"}});
+    let mut edit = ask(a, &t.editor, "run_command", edit);
+    until("the command never waited", || {
+        !shows("bicraft_tool_calls_queued 0")
+    });
+    let stop = json!({"command": "dax.cancel", "params": {}});
+    ok(a, &t.editor, "run_command", stop);
+    until("the question went on", || shows("bicraft_concurrent_reads 0"));
+    let mut said = String::new();
+    let _ = long.read_to_string(&mut said);
+    assert!(said.contains("isError\":true"), "{said}");
+    said.clear();
+    let _ = edit.read_to_string(&mut said);
+    assert!(said.contains("isError\":false"), "{said}");
+}
+
 /// What an editor's question answers beside the session is what the session said when it was asked: its unsaved edits, none made
 /// since.
 #[test]
