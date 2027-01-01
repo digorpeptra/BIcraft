@@ -24,6 +24,9 @@ and connectors (GPL) were not read; no GPL code or crate is used. The tests run 
 scripted server of our own (`crates/mysql/src/fake.rs`) and once against a real MySQL server
 (below).
 
+**A statement given up** (2026-12-29, G1096). When whoever asked leaves (a cancelled visual, a command whose time is over), the connection is closed and the server is asked on another one, signed in the same way, to end it: `KILL CONNECTION <id>`, the
+identifier being the one of the handshake (MySQL Reference Manual, *KILL Statement*: a user may end its own threads). `KILL QUERY` passes over a statement the server has not begun. Tried on MariaDB 10.11.14.
+
 ## The function
 
 `MySQL.Database(server, database [, options])`:
@@ -107,8 +110,8 @@ with bytes that arrived; a result over the evaluator's `max_rows` is an error; a
 order, cut short, a row with more values than columns, a column count outside 1–4096 or an
 invalid length-encoded integer is an error and the connection is dropped, never reused. A
 statement must be answered within `CommandTimeout` however slowly the server sends, the sign-in
-within the connect and command timeouts ([fuzzing.md](../fuzzing.md#servers-that-never-stop-database-clients)). The
-fuzz smoke test `mysql_packets` ([fuzzing.md](../fuzzing.md)) runs mutated handshakes, sign-ins,
+within the connect and command timeouts ([fuzzing.md](../dev/fuzzing.md#servers-that-never-stop-database-clients)). The
+fuzz smoke test `mysql_packets` ([fuzzing.md](../dev/fuzzing.md)) runs mutated handshakes, sign-ins,
 `COM_STMT_PREPARE_OK`s and result sets (text and binary rows) through the parsers and every
 decoder.
 
@@ -133,7 +136,7 @@ flags, the collation id (63 is binary) and the length. Values come as text, `BIT
 | `BIT(1)` | `logical` | none |
 | `BIT(2)`–`BIT(63)` | `Int64.Type` | none |
 | `BIT(64)` | `Decimal.Type` | none |
-| `DATE` | `date`; a zero date (`0000-00-00`, a zero month or day) is null, and `0000-00-00` counts, groups and compares as one in folded queries (`CASE WHEN c >= DATE '0001-01-01' THEN c END`, `AND c >= …`; 2026-12-24, G612) | all (`DATE 'YYYY-MM-DD'`) |
+| `DATE` | `date`; a zero date (`0000-00-00`, a zero month or day) is null, and `0000-00-00` counts, groups and compares as one in folded queries (`CASE WHEN c >= DATE '0001-01-01' THEN c END`, `AND c >= …`; 2026-12-24, G612), and sorts with the nulls where other columns follow in the order (2026-12-31, G482; observed on MariaDB 10.11.14) | all (`DATE 'YYYY-MM-DD'`) |
 | `DATETIME`, `TIMESTAMP` | `datetime` (milliseconds; `TIMESTAMP` in the session's time zone); a zero date is null | none |
 | `TIME` | `time`; a value outside 00:00:00–23:59:59 (MySQL's `TIME` spans ±838 hours) is an error naming the column | none |
 | `CHAR`, `VARCHAR`, `TEXT` types, `ENUM`, `SET`, `JSON` | `text` | none (see below) |
@@ -286,8 +289,13 @@ refused): `mariadb_contents_runs_over_the_mysql_client` (`tests/fake_mysql.rs`: 
 shapes, `server;database`, folding, the sign-in without a database), the engine test
 `mariadb_from_get_data_to_refresh`, the DirectQuery fold test
 `mariadb_iterators_and_text_conditions_are_sent_in_the_group_by` and the Get data UI test
-`the_mariadb_entry_lists_every_database_and_loads_rows`. `MariaDB.Contents` was
-not tried on a real server; MariaDB 10.11.14 was read through `MySQL.Database` (2026-12-23).
+`the_mariadb_entry_lists_every_database_and_loads_rows`. MariaDB 10.11.14 was read through `MySQL.Database` (2026-12-23, without TLS).
+
+**On MariaDB 11.8.10 over TLS only** (2026-12-31, G1307; `require_secure_transport`, a certificate of an authority of our own; `oracles/real-servers/mariadb.sh` starts it, tests in
+`crates/mysql/tests/fake_mysql/mariadb_server.rs`), through `MariaDB.Contents`, with and without a database, and through `MySQL.Database`: the authority given by `BICRAFT_MYSQL_CA_FILE` and an unknown one refused;
+a wrong password, a connection without TLS and an account of `ed25519` told plainly; a table, a view; `UUID` and `INET6` as texts, `DECIMAL(65,0)`, `DECIMAL(38,38)`, `BIGINT UNSIGNED`, a moment of 1850, `JSON`, `ENUM`, `SET`, `BIT(1)`, a text of 600 KB;
+binary and geometry columns left out of a load; zero dates; a million rows; statements stopped at 24 moments each and gone from the server. Random folded queries of seeds drawn that day, under the server's default collation
+`utf8mb4_uca1400_ai_ci`, and the steps on doubles, give what they give over the rows imported.
 
 ## SingleStore (2026-12-15, G21)
 
@@ -369,6 +377,6 @@ text folding on columns whose collation could not be read; prepared statements
 against a real server (the bound values, the binary rows and how a server reads a `BLOB`-typed
 value as bytes are tested against the fake server only); cursors and `COM_STMT_SEND_LONG_DATA`
 (a value goes in the execution's packets);
-MariaDB-specific sign-in methods (`ed25519`, `parsec`), a test against a real MariaDB server and
+MariaDB-specific sign-in methods (`ed25519`, `parsec`) and
 the MariaDB Navigator's M against Desktop's; compression;
 the error texts, the navigation shape and the type mapping against Desktop's connector.

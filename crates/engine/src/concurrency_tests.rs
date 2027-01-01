@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use bicraft_env::seams::{Draw, with};
 use serde_json::{Value, json};
 
 use super::memory_budget_tests::{AMOUNTS, QUERIES, answers, build, memory, run};
@@ -248,6 +249,12 @@ fn a_relationships_codes_are_made_once_for_all() {
 /// fork, and one a fork answered reads none on the main state.
 #[test]
 fn kept_scans_answer_beside_the_main_state_and_come_back_to_it() {
+    // (groups added up as they are told apart are kept by nobody: these are few in a program, and scans of them are kept)
+    let scans = Draw::one("batch::firsts::LEAST", usize::MAX);
+    with(Some(Arc::new(scans)), kept_scans_answer);
+}
+
+fn kept_scans_answer() {
     let dir = TempDir::new("conc-kept");
     let scanned = |s: &Session, q: &str| {
         let v = s
@@ -568,9 +575,16 @@ fn a_column_missed_at_once_is_read_once() {
     assert!(s.preview.dedup_count() >= 2, "{}", s.preview.dedup_count());
 }
 
+/// `f` with the groups that a scan has a place for being as many as in a program: few groups are read from scans that are
+/// shared and kept, where more are added up as they are told apart by whoever asks.
+fn few_groups<R>(f: impl FnOnce() -> R) -> R {
+    with(Some(Arc::new(Draw::one("batch::firsts::PLACES", 1 << 19))), f)
+}
+
 /// Rows read by the scans of `q`, and its answer.
 fn read_by(s: &Session, q: &str, stop: Option<Arc<AtomicBool>>) -> Result<(Value, u64), String> {
-    let v = s.execute_shared("dax.evaluate", &json!({"query": q, "detail": true}), stop)?;
+    let asked = json!({"query": q, "detail": true});
+    let v = few_groups(|| s.execute_shared("dax.evaluate", &asked, stop))?;
     let read = v["detail"]["requests"].as_array().unwrap().iter();
     let rows = read.map(|r| r["rows_scanned"].as_u64().unwrap_or(0)).sum();
     Ok((v["results"].clone(), rows))
@@ -839,7 +853,7 @@ fn nobody_waits_for_a_scan_of_the_one_who_waits_for_their_room() {
             let _turn = p.first(&mut || false).unwrap();
             let asked = json!({"query": format!("{q} // scans:room"), "timeout_ms": 8_000});
             let start = std::time::Instant::now();
-            let got = s.execute_shared("dax.evaluate", &asked, None);
+            let got = few_groups(|| s.execute_shared("dax.evaluate", &asked, None));
             (got.map(|v| v["results"].clone()), start.elapsed())
         });
         assert!(soon(|| gate.arrived() > 0));
@@ -850,7 +864,7 @@ fn nobody_waits_for_a_scan_of_the_one_who_waits_for_their_room() {
             "{held} EVALUATE ROW(\"n\", COUNTROWS(FILTER(t, [x] > 9))) {q} EVALUATE TOPN(1, t, [x], ASC)"
         );
         let shop = &s;
-        let beside = sc.spawn(move || shared(shop, &held));
+        let beside = sc.spawn(move || few_groups(|| shared(shop, &held)));
         let waits = soon(|| beside.is_finished() || scans.scans.waiting_and_taken().0 > 0);
         assert!(waits && !beside.is_finished(), "nobody waits for the scan");
         let both = p.stats().class(bicraft_mem::Class::Query);

@@ -105,7 +105,7 @@ named `AzureResourceGraph` (privacy levels key it `azureresourcegraph`). Its tok
 2. the organizational sign-in `source.sign_in {kind: resourcegraph}` (no `server`, `account` or
    `url`), whose access token's scope defaults to Azure Resource Manager's,
    `https://management.azure.com/.default` (the endpoint's own URL when
-   `BICRAFT_RESOURCE_GRAPH_ENDPOINT` names another cloud), renewed when due ([sign-in](../sign-in.md));
+   `BICRAFT_RESOURCE_GRAPH_ENDPOINT` names another cloud), renewed when due ([sign-in](../dev/sign-in.md));
 3. `BICRAFT_RESOURCE_GRAPH_TOKEN`.
 
 `BICRAFT_RESOURCE_GRAPH_ENDPOINT` (default `https://management.azure.com`),

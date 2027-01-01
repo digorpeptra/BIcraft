@@ -348,7 +348,7 @@ fn see_records_of_several_points_lists_every_points_rows() {
     for bad in [
         json!({"page": page, "visual": visual, "points": "Toys"}),
         json!({"page": page, "visual": visual, "points": [[{"c": 9, "v": "Toys"}]]}),
-        json!({"page": page, "visual": visual, "points": vec![toys.clone(); 1001]}),
+        json!({"page": page, "visual": visual, "points": vec![toys.clone(); 100_001]}),
     ] {
         assert!(s.execute("visual.records", &bad).is_err(), "{bad}");
     }

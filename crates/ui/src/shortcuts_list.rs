@@ -43,6 +43,11 @@ const NAVIGATION: &[(&str, &str, &str)] = &[
     ),
     ("F6", "Selection pane", "Volet Sélection"),
     (
+        "Ctrl+Shift+F",
+        "Play pages (then arrows turn the page, Space pauses or goes on, Escape ends)",
+        "Défilement des pages (puis les flèches tournent la page, Espace met en pause ou reprend, Échap arrête)",
+    ),
+    (
         "Tab, Shift+Tab",
         "Next or previous control of the section",
         "Contrôle suivant ou précédent de la section",

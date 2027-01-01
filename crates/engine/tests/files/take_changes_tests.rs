@@ -1,5 +1,5 @@
 //! A file another program changes while it is open here (`file.take_changes`, `take_changes.rs`,
-//! docs/several-programs.md): what comes in, what is refused, and what is on the disk at the end.
+//! docs/dev/several-programs.md): what comes in, what is refused, and what is on the disk at the end.
 
 use std::path::{Path, PathBuf};
 
@@ -557,5 +557,68 @@ fn names_that_cannot_stand_together_are_refused() {
         assert_eq!(s.model, before);
         std::fs::remove_dir_all(dir.path()).unwrap();
         std::fs::create_dir_all(dir.path()).unwrap();
+    }
+}
+
+/// G684: whose version stays is said thing by thing, by the places the refusal names; the rest comes together.
+#[test]
+fn what_both_changed_is_chosen_thing_by_thing() {
+    let dir = TempDir::new("take-choose");
+    for path in files(&dir) {
+        let mut s = open(&path);
+        for name in ["One", "Two", "Three"] {
+            run(
+                &mut s,
+                "measure.add",
+                json!({"table": "Sales", "name": name, "expression": "0"}),
+            );
+        }
+        run(&mut s, "file.save", json!({}));
+        let change = |s: &mut Session, to: &str| {
+            for name in ["One", "Two"] {
+                run(s, "measure.set", json!({"name": name, "expression": to}));
+            }
+        };
+        let mut theirs = open(&path);
+        change(&mut theirs, "20");
+        // one side removes what the other changes
+        run(&mut theirs, "measure.remove", json!({"name": "Three"}));
+        run(
+            &mut theirs,
+            "measure.add",
+            json!({"table": "Sales", "name": "Four", "expression": "5"}),
+        );
+        run(&mut theirs, "file.save", json!({}));
+        change(&mut s, "10");
+        run(
+            &mut s,
+            "measure.set",
+            json!({"name": "Three", "expression": "10"}),
+        );
+        let formulas = |s: &Session| {
+            let all = s.model.iter().flat_map(|m| &m.tables).flat_map(|t| &t.measures);
+            let of: std::collections::BTreeMap<_, _> =
+                all.map(|m| (m.name.clone(), m.expression.clone())).collect();
+            ["One", "Two", "Three", "Four"].map(|n| of.get(n).cloned().unwrap_or_default())
+        };
+        let why = s.execute("file.take_changes", &json!({})).unwrap_err();
+        let (one, two, three) = (
+            "tables[Sales].measures[One].expression",
+            "tables[Sales].measures[Two].expression",
+            "tables[Sales].measures[Three]",
+        );
+        assert!([one, two, three].iter().all(|p| why.contains(p)), "{why}");
+        // what is not named is refused still, and nothing moves
+        let part = json!({"keep": {one: "mine", three: "theirs"}});
+        let why = s.execute("file.take_changes", &part).unwrap_err();
+        assert!(why.contains(two) && !why.contains(one), "{why}");
+        assert_eq!(formulas(&s), ["10", "10", "10", ""]);
+        assert!(s.execute("file.take_changes", &json!({"keep": "both"})).is_err());
+
+        let all = json!({"keep": {one: "mine", two: "theirs", three: "theirs"}});
+        run(&mut s, "file.take_changes", all);
+        assert_eq!(formulas(&s), ["10", "20", "", "5"]);
+        run(&mut s, "file.save", json!({}));
+        assert_eq!(formulas(&open(&path)), ["10", "20", "", "5"]);
     }
 }

@@ -1,4 +1,4 @@
-//! The members of the cells of a grouping, counted in place of being listed (`docs/storage-engine.md`,
+//! The members of the cells of a grouping, counted in place of being listed (`docs/dev/storage-engine.md`,
 //! "Members counted in the cells"): the average sale of each customer, the new customers of a month.
 //! Role: evaluate measure row (fast-path)
 //!

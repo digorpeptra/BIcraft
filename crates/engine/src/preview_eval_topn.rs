@@ -1825,7 +1825,7 @@ impl Engine<'_, '_> {
     }
 
     /// [`Engine::grouping_top_blocks`] when the grouped scans' states for every group do not fit
-    /// in what the query may use (`docs/beyond-ram.md`, "Groupings by ranges"): the group numbers
+    /// in what the query may use (`docs/dev/beyond-ram.md`, "Groupings by ranges"): the group numbers
     /// are cut into ranges whose states (every item's, plus one scan's working memory) fit in half
     /// of it; per range, one grouped scan per item restricted to the range's groups, then every
     /// combination whose group falls in the range is offered to the heap, by its position. Each
@@ -2380,4 +2380,6 @@ pub(super) struct Lazy {
     pub(super) cell: OnceCell<Tab>,
     /// A fact table's rows held as what selects them, already evaluated (`preview_eval_factrows.rs`).
     pub(super) fact: Option<super::factrows::FactVar>,
+    /// The relationships turned on or off where it is defined: its rows are a filter by these (Power BI Desktop 2.161.851.0, G942).
+    pub(super) rels: Vec<super::RelOverride>,
 }

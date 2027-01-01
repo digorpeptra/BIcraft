@@ -150,7 +150,7 @@ const QUERIES: &[(&str, &str)] = &[
 /// The queries BIcraft answers without reading a row once the columns are decoded, from what it
 /// keeps with each column (its segments' statistics, the size of its dictionary):
 /// `dax.clear_cache` keeps both, so these times are no scan's and are compared with none
-/// (docs/storage-engine.md).
+/// (docs/dev/storage-engine.md).
 const PRECOMPUTED: &[&str] = &["Q01", "Q06"];
 /// The queries of the `start` part.
 const START: &[&str] = &["Q03", "Q05", "Q06", "Q10", "Q15", "Q17"];
@@ -652,7 +652,7 @@ fn file_sizes(dir: &Path) -> Value {
 }
 
 /// Drops the clean pages of a file from the page cache (GNU `dd`'s `nocache`, no privilege).
-fn evict(file: &Path) -> Result<(), String> {
+pub(crate) fn evict(file: &Path) -> Result<(), String> {
     let mut c = Command::new("dd");
     c.arg(format!("of={}", file.display()));
     c.args([

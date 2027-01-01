@@ -38,6 +38,12 @@ pub trait Dialect {
     fn trim_end(&self, operand: &str) -> String {
         format!("RTRIM({operand})")
     }
+    /// Whether the text `operand`, under a binary collation, holds a character that is not printable
+    /// ASCII; `None`: not written in this dialect ([`crate::connect::Source::folds_any_case`]).
+    fn beyond_ascii(&self, operand: &str) -> Option<String> {
+        let _ = operand;
+        None
+    }
     /// The constant `v` a condition compares `column` with: [`Dialect::literal`].
     fn compared(&mut self, column: &str, v: &Literal) -> Result<String, String> {
         let _ = column;
@@ -78,6 +84,10 @@ pub trait Dialect {
     fn read(&self, column: &str) -> String {
         self.ident(column)
     }
+    /// `column` in the list of a `SELECT`, for a dialect that has to send some values otherwise.
+    fn selected(&self, column: &str) -> String {
+        self.ident(column)
+    }
     /// Whether two values of the type `ty` are equal or both null, as M's keys match, written so
     /// that the source need not compare every pair of rows.
     fn same(&self, a: &str, b: &str, ty: RemoteType) -> String {
@@ -88,6 +98,11 @@ pub trait Dialect {
     fn sort_key(&self, column: &str, descending: bool, word: &str) -> String {
         let _ = descending;
         format!("{} {word}", self.ident(column))
+    }
+    /// The decimal join key `key`, for a source that does not compare decimals of unlike scales:
+    /// both sides are written so.
+    fn decimal_key(&self, key: String) -> String {
+        key
     }
     /// A table's (or a schema's) quoted path: its names quoted and joined with `.`.
     fn path(&self, names: &[String]) -> String {
@@ -123,6 +138,38 @@ pub fn predicate<D: Dialect + ?Sized>(d: &mut D, p: &Pred) -> Result<String, Str
             // through `dyn`, so a nested one does not instantiate this function again
             let c: &mut dyn Dialect = &mut Collating { d, collation };
             predicate(c, pred)?
+        }
+        Pred::Not(p) => format!("CASE WHEN {} THEN 0 ELSE 1 END = 1", predicate(d, p)?),
+        Pred::AnyCase {
+            column,
+            values,
+            collation,
+        } => {
+            let any = Literal::Text(String::new());
+            let text = match collation {
+                Some(c) => d.collate(&d.ident(column), c),
+                None => d.operand(column, &any),
+            };
+            let odd = d
+                .beyond_ascii(&text)
+                .ok_or("this source does not say whether a text is ASCII")?;
+            if values.is_empty() {
+                return Ok(odd);
+            }
+            // (one side in capitals and the other so written: the comparison is the collation's, binary)
+            let upper = d.upper(&d.trim_end(&match collation {
+                Some(_) => text,
+                None => d.ident(column),
+            }));
+            let upper = match collation {
+                Some(c) => d.collate(&upper, c),
+                None => upper,
+            };
+            let listed: Vec<String> = values
+                .iter()
+                .map(|v| d.literal(&Literal::Text(v.to_ascii_uppercase())))
+                .collect::<Result<_, _>>()?;
+            format!("({upper} IN ({}) OR {odd})", listed.join(", "))
         }
         Pred::Compare { column, op, value } => {
             let c = d.operand(column, value);
@@ -167,6 +214,9 @@ impl<D: Dialect + ?Sized> Dialect for Collating<'_, D> {
     }
     fn trim_end(&self, operand: &str) -> String {
         self.d.trim_end(operand)
+    }
+    fn beyond_ascii(&self, operand: &str) -> Option<String> {
+        self.d.beyond_ascii(operand)
     }
     fn compared(&mut self, column: &str, v: &Literal) -> Result<String, String> {
         self.d.compared(column, v)
@@ -228,13 +278,14 @@ pub fn left_join<D: Dialect + ?Sized>(
     from: &str,
     flatten: bool,
 ) -> Result<String, String> {
-    let (table, on) = joined_table(d, i, j, from, flatten, None, &[])?;
+    let (table, on) = joined_table(d, i, j, from, flatten, None, (&[], &[]))?;
     Ok(format!(" LEFT JOIN {table} ON {on}"))
 }
 
 /// The table and the condition of [`left_join`], of a table cut to its first `limit` rows
 /// ([`RemoteQuery::join_limits`]); `same` holds, for each key whose nulls match
-/// ([`JoinRule::nulls`]), its index, the left key as M reads it and its type.
+/// ([`JoinRule::nulls`]), its index, the left key as M reads it and its type, and `decimals` the
+/// keys of which a side is a decimal ([`Dialect::decimal_key`]).
 fn joined_table<D: Dialect + ?Sized>(
     d: &mut D,
     i: usize,
@@ -242,8 +293,12 @@ fn joined_table<D: Dialect + ?Sized>(
     from: &str,
     flatten: bool,
     limit: Option<u64>,
-    same: &[(usize, String, RemoteType)],
+    (same, decimals): (&[(usize, String, RemoteType)], &[usize]),
 ) -> Result<(String, String), String> {
+    let exact = |d: &D, at: usize, key: String| match decimals.contains(&at) {
+        true => d.decimal_key(key),
+        false => key,
+    };
     let nulls = |at: usize| same.iter().find(|(k, ..)| *k == at);
     let mut items: Vec<String> = j
         .keys
@@ -254,7 +309,7 @@ fn joined_table<D: Dialect + ?Sized>(
                 Some(_) => d.read(&k.right),
                 None => key_operand(d, &k.right, k),
             };
-            format!("{key} AS {}", d.ident(&k.alias))
+            format!("{} AS {}", exact(d, at, key), d.ident(&k.alias))
         })
         .collect();
     items.extend(
@@ -268,13 +323,17 @@ fn joined_table<D: Dialect + ?Sized>(
         .iter()
         .enumerate()
         .map(|(at, k)| match (nulls(at), k.collation) {
-            (Some((_, left, ty)), _) => d.same(left, &d.ident(&k.alias), *ty),
+            (Some((_, left, ty)), _) => d.same(&exact(d, at, left.clone()), &d.ident(&k.alias), *ty),
             (None, Some(c)) => format!(
                 "{} = {}",
                 d.collate(&key_operand(d, &k.left, k), c),
                 d.collate(&d.ident(&k.alias), c)
             ),
-            (None, None) => format!("{} = {}", key_operand(d, &k.left, k), d.ident(&k.alias)),
+            (None, None) => format!(
+                "{} = {}",
+                exact(d, at, key_operand(d, &k.left, k)),
+                d.ident(&k.alias)
+            ),
         })
         .collect();
     let table = format!(
@@ -472,14 +531,25 @@ pub fn union_all<D: Dialect + ?Sized>(
     ))
 }
 
-/// ` ORDER BY a ASC, b DESC …` with the dialect's words for each direction, or nothing.
+/// ` ORDER BY a ASC, b DESC …` with the dialect's words for each direction, or nothing. A key that
+/// others follow is read as M reads it ([`Dialect::read`]): the rows it is null for are ordered by
+/// those, whichever null the source holds.
 pub fn order_by<D: Dialect + ?Sized>(d: &D, sort: &[SortKey], asc: &str, desc: &str) -> String {
     if sort.is_empty() {
         return String::new();
     }
     let keys: Vec<String> = sort
         .iter()
-        .map(|k| d.sort_key(&k.column, k.descending, if k.descending { desc } else { asc }))
+        .enumerate()
+        .map(|(i, k)| {
+            let word = if k.descending { desc } else { asc };
+            let read = d.read(&k.column);
+            if i.saturating_add(1) < sort.len() && read != d.ident(&k.column) {
+                format!("{read} {word}")
+            } else {
+                d.sort_key(&k.column, k.descending, word)
+            }
+        })
         .collect();
     format!(" ORDER BY {}", keys.join(", "))
 }
@@ -617,8 +687,19 @@ pub fn select_limit<D: Dialect + ?Sized>(
                 same.push((*at, d.read(&k.left), find_column(&left, &k.left)?.ty));
             }
         }
-        for k in &j.keys {
-            find_column(cols, &k.right)?;
+        let mut decimals = Vec::new();
+        for (at, k) in j.keys.iter().enumerate() {
+            let right = find_column(cols, &k.right)?.ty;
+            let left = columns.iter().chain(&added).find(|c| c.name == k.left);
+            let exact = |ty: RemoteType| {
+                use RemoteType::{Decimal, Int8, Int16, Int32, Int64};
+                matches!(ty, Int8 | Int16 | Int32 | Int64 | Decimal)
+            };
+            if left
+                .is_some_and(|l| exact(l.ty) && exact(right) && [l.ty, right].contains(&RemoteType::Decimal))
+            {
+                decimals.push(at);
+            }
         }
         for (c, n) in &j.columns {
             let mut col = find_column(cols, c)?.clone();
@@ -627,7 +708,7 @@ pub fn select_limit<D: Dialect + ?Sized>(
         }
         let limit = q.join_limits.iter().find(|(at, _)| *at == i).map(|(_, n)| *n);
         d.scope(cols);
-        let (table, on) = joined_table(d, i, j, name, true, limit, &same)?;
+        let (table, on) = joined_table(d, i, j, name, true, limit, (&same, &decimals))?;
         let word = match rule.kind {
             JoinKind::Left => "LEFT",
             JoinKind::Inner => "INNER",
@@ -674,15 +755,15 @@ pub fn select_limit<D: Dialect + ?Sized>(
         return of_groups(d, q, g, groups, (asc, desc));
     }
     let mut list: Vec<String> = match &q.columns {
-        None => all.iter().map(|c| d.ident(&c.name)).collect(),
-        Some(names) if names.is_empty() => all.iter().map(|c| d.ident(&c.name)).collect(),
+        None => all.iter().map(|c| d.selected(&c.name)).collect(),
+        Some(names) if names.is_empty() => all.iter().map(|c| d.selected(&c.name)).collect(),
         Some(names) => names
             .iter()
-            .map(|n| find_column(&all, n).map(|c| d.ident(&c.name)))
+            .map(|n| find_column(&all, n).map(|c| d.selected(&c.name)))
             .collect::<Result<_, _>>()?,
     };
     if q.columns.as_ref().is_some_and(|c| !c.is_empty()) && !q.joins.is_empty() {
-        list.extend(added.iter().map(|c| d.ident(&c.name)));
+        list.extend(added.iter().map(|c| d.selected(&c.name)));
     }
     let mut sql = format!(
         "SELECT {} FROM {from}",

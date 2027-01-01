@@ -109,3 +109,53 @@ pub(crate) enum Expr {
     /// catch (set by `m::mark_step_cycles`, evaluation only; Power BI Desktop 2.160.1233.0).
     StepCycle,
 }
+
+impl Expr {
+    /// Whether the expression may read a name `ours` holds for, one bound outside it. A name bound again
+    /// by a `let` or a record inside is taken for the one outside: more is said to be read, never less.
+    pub fn reads_name(&self, ours: &dyn Fn(&str) -> bool) -> bool {
+        let any = |es: &[&Expr]| es.iter().any(|e| e.reads_name(ours));
+        let inside = |params: &[Param], body: &Expr| {
+            let bound = |n: &str| params.iter().any(|p| *p.name == *n);
+            body.reads_name(&|n| !bound(n) && ours(n))
+        };
+        match self {
+            Expr::Const(_) | Expr::NotImplemented | Expr::StepCycle => false,
+            Expr::Ident(n) | Expr::Inclusive(n) => ours(n),
+            Expr::HidesOwnName(x) | Expr::Field(x, ..) | Expr::Project(x, ..) => any(&[x]),
+            Expr::Unary(_, x) | Expr::Error(x) => any(&[x]),
+            Expr::If(a, b, c) => any(&[a, b, c]),
+            Expr::Item(a, b, _) | Expr::Binary(_, a, b) | Expr::Meta(a, b) => any(&[a, b]),
+            Expr::Let(bindings, body) => any(&[body]) || bindings.iter().any(|(_, x)| x.reads_name(ours)),
+            Expr::Record(fields) => fields.iter().any(|(_, x)| x.reads_name(ours)),
+            Expr::Func(params, body) => inside(params, body),
+            Expr::Call(f, args) => any(&[f]) || args.iter().any(|a| a.reads_name(ours)),
+            Expr::List(items) => items.iter().any(|i| match i {
+                ListItem::One(x) => any(&[x]),
+                ListItem::Range(a, b) => any(&[a, b]),
+            }),
+            Expr::Is(x, t) | Expr::As(x, t) => any(&[x]) || t.reads_name(ours),
+            Expr::Type(t) => t.reads_name(ours),
+            Expr::Try(x, handler) => {
+                any(&[x])
+                    || match handler {
+                        Handler::None => false,
+                        Handler::Otherwise(o) => any(&[o]),
+                        Handler::Catch(params, body) => inside(params, body),
+                    }
+            }
+        }
+    }
+}
+
+impl TypeExpr {
+    fn reads_name(&self, ours: &dyn Fn(&str) -> bool) -> bool {
+        match self {
+            TypeExpr::Prim(_) => false,
+            TypeExpr::Nullable(t) | TypeExpr::List(t) | TypeExpr::Table(t) => t.reads_name(ours),
+            TypeExpr::Record(fields, _) => fields.iter().any(|(_, t, _)| t.reads_name(ours)),
+            TypeExpr::Function(params, returns) => params.reads_name(ours) || returns.reads_name(ours),
+            TypeExpr::Expr(e) => e.reads_name(ours),
+        }
+    }
+}

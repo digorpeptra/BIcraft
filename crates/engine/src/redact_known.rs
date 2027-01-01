@@ -362,6 +362,11 @@ impl Known {
         self.names.contains(s)
     }
 
+    /// Whether `s` is a placeholder this redaction wrote.
+    pub(crate) fn is_issued(&self, s: &str) -> bool {
+        self.issued.contains(s)
+    }
+
     /// Whether `s` is a name as the storage writes it, its marks replaced.
     pub(crate) fn is_stored_name(&self, s: &str) -> bool {
         self.names.contains(s) || self.plain.contains(&letters(s))

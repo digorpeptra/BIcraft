@@ -1,7 +1,7 @@
 # Settings that turn a visual from right to left
 
 Power BI Desktop has no reading direction. This note says which of its settings turn each visual, for a
-file written so that Desktop shows it from right to left ([right-to-left.md](../right-to-left.md)).
+file written so that Desktop shows it from right to left ([right-to-left.md](../dev/right-to-left.md)).
 
 Sources: Power BI Desktop 2.161.851.0 (Store, French interface), black box, 2026-12-23: three synthetic
 reports of ours (PBIX, model in `he-IL`, names in Arabic, Hebrew and Latin letters), most visuals drawn

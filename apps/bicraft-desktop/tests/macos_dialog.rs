@@ -7,7 +7,7 @@
 //!
 //! A `harness = false` test, since eframe needs the main thread. It runs only on macOS with
 //! `BICRAFT_MACOS_GUI_TEST=1` (a session that can show a window: CI's macOS test job,
-//! docs/ci.md "macOS"); anywhere else it prints a note and exits 0.
+//! docs/dev/ci.md "macOS"); anywhere else it prints a note and exits 0.
 //!
 //! The nested run needs AppKit calls that Rust reaches only through `unsafe`, which the workspace
 //! forbids. So the test writes a small Objective-C library ([`NESTED`]), builds it with `clang`

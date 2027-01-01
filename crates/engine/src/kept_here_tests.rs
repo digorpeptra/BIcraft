@@ -438,6 +438,22 @@ fn a_folder_an_older_version_left_open_to_a_group_is_closed_and_used() {
     assert!(super::private(&dir) && !planted.exists());
 }
 
+/// A folder that belongs to another user, who alone may write in it: what they left there is not read. (Only an
+/// administrator may give a folder away: elsewhere the test stops there.)
+#[cfg(unix)]
+#[test]
+fn a_folder_of_another_user_is_not_believed() {
+    let dir = TempDir::new("kept-theirs");
+    let own = dir.join("own");
+    super::create_private(&own).unwrap();
+    assert!(super::private(&own));
+    if std::os::unix::fs::chown(&own, Some(54_321), None).is_err() {
+        println!("skipped: this user may not give a folder to another");
+        return;
+    }
+    assert!(!super::private(&own));
+}
+
 /// 0.15.2 kept the sums of the data in the folder of a portable copy, where no command of this version reaches them.
 #[test]
 fn what_an_older_version_kept_in_a_portable_copy_goes() {

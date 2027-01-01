@@ -61,6 +61,18 @@ struct Later {
 /// The maintainers' choice of 2026-12-28 (G951): sooner, and never from bytes that were not checked.
 const BY_DEFAULT: &str = "known,read";
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: what `BICRAFT_CHECK_LATER` says to this thread's sessions, which read the variable once per process.
+    static SAID: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: `BICRAFT_CHECK_LATER` is `said` for the files this thread opens (`None`: what the process has).
+#[cfg(test)]
+pub(crate) fn set_check_later(said: Option<&'static str>) {
+    SAID.with(|s| s.set(said));
+}
+
 impl Later {
     fn of(value: &str) -> Later {
         let named = |name: &str| value.split(',').any(|v| v.trim().eq_ignore_ascii_case(name));
@@ -72,6 +84,10 @@ impl Later {
     }
 
     fn set() -> Later {
+        #[cfg(test)]
+        if let Some(said) = SAID.with(std::cell::Cell::get) {
+            return Later::of(said);
+        }
         static LATER: OnceLock<Later> = OnceLock::new();
         let said = || bicraft_env::var("BICRAFT_CHECK_LATER").ok();
         *LATER.once(|| Later::of(said().as_deref().unwrap_or(BY_DEFAULT)))

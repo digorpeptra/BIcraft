@@ -1,7 +1,7 @@
 //! Detailed reads of the model (M9.3): `model.get`, `table.get`, `column.get`, `measure.get`,
 //! `relationship.list`. Read-only.
 //!
-//! Every object comes out in one stable, snake_case shape (documented in `docs/mcp.md`, "Model
+//! Every object comes out in one stable, snake_case shape (documented in `docs/dev/mcp.md`, "Model
 //! reads"): each property the model holds is a key, present even when unset (`null`, or the
 //! TMSL default for booleans), whether bicraft keeps it as a typed field or in the object's
 //! unmodelled TMSL properties. What has no key of its own stays under `extra`, keyed by its TMSL
@@ -68,6 +68,13 @@ impl Props {
             Value::Object(o) => o.get("expression").cloned().map_or(Value::Null, text_of),
             other => text_of(other),
         }
+    }
+
+    /// The format string expression that the expression object `key` holds.
+    fn format_of(&self, key: &str) -> Value {
+        let format = self.extra.get(key).and_then(|d| d.get("formatStringDefinition"));
+        let text = format.and_then(|f| f.get("expression")).cloned();
+        text.map_or(Value::Null, text_of)
     }
 
     fn annotations(&mut self) -> Value {
@@ -401,6 +408,9 @@ fn calculation_group_json(v: &Value) -> Value {
                 .collect()
         })
         .unwrap_or_default();
+    // (read before the expressions, which take the objects that hold them)
+    let several_format = p.format_of("multipleOrEmptySelectionExpression");
+    let none_format = p.format_of("noSelectionExpression");
     let out = obj(vec![
         ("precedence", p.take("precedence", "precedence")),
         ("description", p.text("description", "description")),
@@ -412,9 +422,14 @@ fn calculation_group_json(v: &Value) -> Value {
             ),
         ),
         (
+            "multiple_or_empty_selection_format_string_expression",
+            several_format,
+        ),
+        (
             "no_selection_expression",
             p.expression("no_selection_expression", "noSelectionExpression"),
         ),
+        ("no_selection_format_string_expression", none_format),
         ("items", Value::Array(items)),
         ("annotations", p.annotations()),
     ]);
@@ -580,6 +595,10 @@ pub(crate) fn model_full(m: &SemanticModel) -> Value {
                 "discourageImplicitMeasures",
                 false,
             ),
+        ),
+        (
+            "selection_expression_behavior",
+            p.take("selection_expression_behavior", "selectionExpressionBehavior"),
         ),
         (
             "source_query_culture",

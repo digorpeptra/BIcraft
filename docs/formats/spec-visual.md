@@ -29,9 +29,9 @@ every `bicraft-cli` binary. The layout exists twice, in `crates/render/src/spec.
 | display name | BIcraft Spec |
 | version | 2.0.0.0 (plain by default, Bold, legends: [visual-look.md](visual-look.md), G1212, 2026-12-30); before it 1.16.0.0 (1.16.0.0, small multiples without room are counted, "Small multiples" below, G1016, 2026-12-28, and a visual without a value or without room for one says so, G1065, 2026-12-29; 1.15.0.0, how it gives way in a small place, and its marks' values: "Values and small places" below, G1016, 2026-12-28; 1.14.0.0, how the gridlines and the axis line are drawn, the plot area, the marks' border, the legend's title and sides, G151, 2026-12-28; 1.13.0.0, what it leaves out is said under the drawing (G462), 2026-12-24; 1.12.0.0, each value's own dynamic format string (G345), 2026-12-23; 1.11.0.0, G315, a legend that scrolls and says how many entries are out of view; stacked areas and lines, G105, a broken spec explained in the reader's language and wide Japanese and Chinese characters (G311), 2026-12-23; 1.10.0.0, G311 seven languages, G312 marks in high contrast, 2026-12-23; 1.9.0.0 adds the Y axis card's range and gridlines and the legend's position, G151, 2026-12-23; 1.8.0.0 adds the reading direction, `style.direction`, G274, 2026-12-23; raised with every change of its TypeScript, of the runtime it bundles or of its package icon; 1.4.1.0 changed only the icon, G111; 1.5.0.0 adds the text cards, a series for every bound measure and numbers in the report's language, G119; 1.5.1.0, 2026-11-27, only the runtime's scaling commas after the decimals; 1.5.2.0, 2026-12-02, only the runtime it bundles, whose text cards now join a visual's own cards, G119; 1.6.0.0, 2026-12-02, stacked bars and sorted bands, G105; 1.7.0.0, 2026-12-02, small multiples, the right axis, 100 % stacks and sorting by the stack, G105) |
 | data roles | `category` (Grouping, at most 1), `values` (Measure, at most 16) and, since 1.7.0.0, `facet` (Grouping, at most 1; Small multiples, Petits multiples) |
-| data view | categorical: categories from `category` and `facet` (one `select`, top 1,000 rows; since 1.13.0.0 a line under the drawing says when there are more, [drawing-limits.md](../drawing-limits.md)), values bound to `values`; the visual finds each categories column by its role |
+| data view | categorical: categories from `category` and `facet` (one `select`, top 1,000 rows; since 1.13.0.0 a line under the drawing says when there are more, [drawing-limits.md](../dev/drawing-limits.md)), values bound to `values`; the visual finds each categories column by its role |
 | format objects | `spec`, property `json` (text): the spec; since 1.5.0.0 the text cards `labels`, `categoryAxis`, `valueAxis`, `legend` ("Text" below); `style` (the look) |
-| sources | `src/visual.ts` (the `IVisual` class: data view in, SVG out), `src/spec.ts` (parsing and layout), `src/runtime/*.ts` (BIcraft's visual runtime, [community-visuals.md](../community-visuals.md) "Runtime"), `style/visual.css` (with the runtime's styles) |
+| sources | `src/visual.ts` (the `IVisual` class: data view in, SVG out), `src/spec.ts` (parsing and layout), `src/runtime/*.ts` (BIcraft's visual runtime, [community-visuals.md](../dev/community-visuals.md) "Runtime"), `style/visual.css` (with the runtime's styles) |
 | capabilities | also `privileges: []`, `tooltips` (default, canvas), `supportsLandingPage`, `supportsEmptyDataView`, `supportsKeyboardFocus`; `supportsHighlight` since 1.4.0.0 |
 
 `visual.set_spec` turns the visual it is given into this one: its first grouping field goes to
@@ -179,7 +179,7 @@ with the bar's own `y` from 0.35 to 0.65 keeps an 8 px thin bar).
 Since 1.15.0.0 (G1016) the marks' values are written after every mark. One is left out where it would lie over a bar, a
 value written before, the value axis's numbers or the category names; the value of a bar that reaches the visual's top is
 inside the bar, in the ink read on it. In a low place the axis titles go, then the legend's row
-([drawing-limits.md](../drawing-limits.md#in-a-small-place)); small multiples keep theirs.
+([drawing-limits.md](../dev/drawing-limits.md#in-a-small-place)); small multiples keep theirs.
 
 ## Stacked bars
 
@@ -411,7 +411,7 @@ and drew in italic.
 ## Runtime
 
 Since 1.1.0.0 (ROADMAP M12.2) the visual imports BIcraft's visual runtime
-([community-visuals.md](../community-visuals.md) "Runtime"); 1.1.1.0 (2026-11-23) bundles the
+([community-visuals.md](../dev/community-visuals.md) "Runtime"); 1.1.1.0 (2026-11-23) bundles the
 runtime that also selects units made of several category values, for BIcraft's chart visuals
 ([bicraft-visuals.md](bicraft-visuals.md)), and exports the layout helpers they reuse from
 `spec.ts`; the Spec visual's own behaviour and layout are unchanged:
@@ -497,7 +497,7 @@ BIcraft's renderer draws the visual unselected.
   (ROADMAP M12.4): `visual.add {visual_type: "bicraftSpec"}` and `visual.set_type` embed it on
   first use, an older embedded build is replaced and a newer one kept (also by
   `visual.set_spec`), and a save drops the package once no visual uses it
-  (docs/community-visuals.md "Built in by default").
+  (docs/dev/community-visuals.md "Built in by default").
 - `spec_visual_tests.rs`: `visual.set_spec` embeds the package (listed by `report.custom_visuals` as
   registered), converts a column chart's fields, the snapshot carries `spec`, `report.render` and
   `report.export_pdf` report the visual `drawn`, and the package, type and spec survive PBIP and
@@ -548,7 +548,7 @@ distance. Minimal draws what 1.2.0.0 drew. Not yet seen in Desktop.
 
 Version 1.1.2.0 (2026-11-24) bundles the runtime that keeps the keyboard focus across the redraw
 Desktop makes after a selection; its tooltips, cross-filtering, context menu and keyboard focus
-were seen in Desktop 2.159.1231.0 that day ([community-visuals.md](../community-visuals.md)
+were seen in Desktop 2.159.1231.0 that day ([community-visuals.md](../dev/community-visuals.md)
 Runtime, "Seen in Desktop"); its landing page and high contrast were not checked there. The same
 run measured the visual's frame under Desktop's classic title at (5, 21), the visual's size less
 10 × 26 px; the renderer now lays the spec out there (it was 4 px lower).

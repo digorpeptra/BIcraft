@@ -1,5 +1,5 @@
 //! Outside data labels of pies and donuts under the Fluent 2 base theme, placed as Power BI
-//! Desktop 2.161.732.0 placed them on our synthetic pies (docs/render.md "Pie and donut labels",
+//! Desktop 2.161.732.0 placed them on our synthetic pies (docs/dev/render.md "Pie and donut labels",
 //! `tests/desktop/rendertest.json` `fluent2_layout.pie_labels`): a leader from just outside the
 //! arc, bent outward and then run across, the text after it; a label that does not fit at its
 //! slice's middle moves a quarter of the slice along, wraps onto two lines, is cut with "…" at the

@@ -267,7 +267,7 @@ fn parse_groups(p: &Value) -> Result<Vec<Group>, String> {
     Ok(out)
 }
 
-/// What tells two listed values apart: texts as the model stores them (docs/text-order.md).
+/// What tells two listed values apart: texts as the model stores them (docs/dev/text-order.md).
 #[derive(PartialEq, Eq, Hash)]
 enum ValueKey {
     Text(EquivalenceKey),

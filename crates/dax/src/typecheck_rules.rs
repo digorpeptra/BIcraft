@@ -1,5 +1,5 @@
 //! Definition-time rules of specific functions, found by probing the engine (see
-//! `docs/dax-oracle.md`): window-function relations and clauses, `GROUPBY`/`CURRENTGROUP`, the
+//! `docs/dev/dax-oracle.md`): window-function relations and clauses, `GROUPBY`/`CURRENTGROUP`, the
 //! time-intelligence `dates` argument, natural joins, the column names of calculated tables and
 //! `CALENDARAUTO`. Each rule only fires when the shapes involved are statically known.
 //!

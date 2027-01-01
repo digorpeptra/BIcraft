@@ -428,6 +428,14 @@ impl Source for OracleSource {
         }
     }
 
+    fn fields(&self, path: &[String]) -> &'static [&'static str] {
+        if path.is_empty() && !self.hierarchical {
+            &["Schema", "Item"]
+        } else {
+            &[]
+        }
+    }
+
     fn may_hold_binary(&self) -> bool {
         true
     }
