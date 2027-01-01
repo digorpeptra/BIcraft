@@ -48,6 +48,27 @@ fn arrow_tables_round_trip_with_their_types() {
     );
 }
 
+/// The digits of a second below the millisecond are written, in the unit that has them, and read back.
+#[test]
+fn arrow_keeps_times_to_the_tick() {
+    for digits in ["5.123", "5.123456", "5.1234567"] {
+        let t = format!(
+            "#table({{\"D\", \"Z\", \"T\", \"S\"}}, {{{{#datetime(1961, 5, 3, 1, 2, {digits}), \
+             #datetimezone(2024, 5, 3, 1, 2, {digits}, 0, 0), #time(1, 2, {digits}), \
+             #duration(-1, 0, 0, {digits})}}, {{null, null, null, null}}}})"
+        );
+        eq(
+            &format!("Table.ToRows(Arrow.Document(Arrow.ToBinary({t})))"),
+            &format!("Table.ToRows({t})"),
+        );
+    }
+    // past the years nanoseconds hold, a microsecond is the last digit
+    eq(
+        "Arrow.Document(Arrow.ToBinary(#table({\"D\"}, {{#datetime(9999, 5, 3, 1, 2, 5.1234567)}}))){0}[D]",
+        "#datetime(9999, 5, 3, 1, 2, 5.123456)",
+    );
+}
+
 #[test]
 fn untyped_columns_take_their_values_kind() {
     eq(

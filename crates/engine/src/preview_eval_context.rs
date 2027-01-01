@@ -27,6 +27,17 @@ impl Engine<'_, '_> {
     /// The context `fc` after the filter arguments whose effects are `effects`.
     pub(super) fn with_effects(&mut self, effects: Vec<ArgEff>, mut fc: FCtx) -> Result<FCtx, Fail> {
         self.check_rel_args(&effects, &fc)?;
+        // (a filter on columns that `ALLSELECTED` names and on others is not cut in two: `preview_eval_apart.rs`)
+        let whole = self.whole_under(&mut fc.filters, &effects);
+        let (mut freed, mut named) = (None, HashSet::new());
+        if !whole.is_empty() {
+            freed = self.freed_in(&effects, &fc);
+            let of = effects.iter().filter_map(|e| match e {
+                ArgEff::Back(cols, _) => cols.as_ref(),
+                _ => None,
+            });
+            named.extend(of.flatten().copied());
+        }
         for eff in &effects {
             match eff {
                 ArgEff::RemoveAll => {
@@ -104,10 +115,11 @@ impl Engine<'_, '_> {
                     self.reset_groups(&mut fc, &mut cols.into_iter());
                     fc.filters.extend(filters);
                 }
-                ArgEff::Back(_, filters) => fc.filters.extend(filters),
+                ArgEff::Back(cols, back) => fc.filters.extend(self.of_back(back, cols.as_ref(), &whole)?),
                 _ => {}
             }
         }
+        fc.filters.extend(self.left_whole(whole, freed, &named)?);
         Ok(fc)
     }
 
@@ -334,10 +346,9 @@ impl Engine<'_, '_> {
     fn every_row(&mut self, up: &str, t: TabId, fc: &FCtx) -> Result<Tab, Fail> {
         let n = self.rows(t)?;
         let outer = match up == "ALLSELECTED" {
-            true => self.back_of(fc),
+            true => self.back_for_rows(fc, &self.expanded_cols(t))?,
             false => FCtx::default(),
         };
-        Self::check_told(&outer, None)?;
         let (mut rows, blank) = if !outer.filters.is_empty() {
             // the rows that what it goes back to leaves
             let rows = self.visible_rows(&outer, t)?;

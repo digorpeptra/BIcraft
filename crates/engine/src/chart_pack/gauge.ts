@@ -1,4 +1,4 @@
-// BIcraft Gauge / KPI+ (docs/formats/chart-pack.md "Gauge / KPI+"): one value against its range
+// BIcraft Gauge / KPI+ (docs/formats/waterfall-gauge.md "Gauge / KPI+"): one value against its range
 // (minimum, up to three thresholds, maximum, each from a role or the format pane), the range
 // drawn as free colour bands, a target marker and the variance from the target or the previous
 // value, in four styles: a radial arc, a linear bullet, a KPI card, or the trend over its usual
@@ -8,17 +8,17 @@
 // (docs/formats/visual-look.md). The TypeScript twin of crates/render/src/chart_pack/gauge.rs.
 "use strict";
 
-import { Out, PAD, Prim, axisInk, cellLabel, cellNum, circle, dressed, est, fit, fmtAuto, fmtFixed, hlNum, highlighted, line, langOf, ownFormat, lookOfInput, optBool, optColor, optNum, optionsOf, poly, r2, rect, rowsOf, shownOr, styledLine, text, textIn, turn, turnedInput, unitText } from "./kit";
+import { FormatUnit, Out, PAD, Prim, axisInk, cellLabel, cellNum, circle, dressed, est, fit, fmtAuto, fmtFixed, hlNum, highlighted, line, langOf, ownFormat, lookOfInput, optBool, optColor, optNum, optionsOf, poly, r2, rect, rowsOf, shownOr, styledLine, text, textIn } from "./kit";
 import { TextOpts, domain, inside, localNum, percentText, textOpts } from "./spec";
 import { Look, band, bar, bold, color, dim, dot, lineWidth, mix, part, pushCard, targetWidth, textW, minimal } from "./runtime/style";
 import { marked } from "./runtime/marks";
 import { inked } from "./runtime/contrast";
 import { Cut, MAX_ROWS, cut, nothing } from "./runtime/cuts";
 import { nameIn } from "./runtime/room";
-import { BAR, Bar, LEFT_MULTIPLES, SEEN_MULTIPLES, View, mirrorBar } from "./runtime/scroll";
+import { LEFT_MULTIPLES, SEEN_MULTIPLES } from "./runtime/scroll";
 import { word } from "./runtime/strings";
-import { Kept } from "./runtime/direction";
 import { sinCos } from "./arcs";
+import { Cells, GAP, GridOut, groups, put } from "./multiples";
 import { formatNumber } from "./runtime/format";
 import { rowColorIn } from "./runtime/fills";
 
@@ -26,14 +26,8 @@ import { rowColorIn } from "./runtime/fills";
 export const MAX_DOTS = 60;
 /** Values beyond this size are not read. */
 export const MAX_ABS = 1e15;
-/** Most small multiples in view at once (a gauge each); the others scroll. */
-export const MAX_CELLS = 36;
 /** The input cell of the `multiples` role. */
 const MULTIPLES = 9;
-/** The space between two small multiples. */
-const GAP = 8;
-/** The least width of a small multiple. */
-const LEAST_W = 64;
 /** The band colours' bases, worst to best (drawn softened unless a band colour is set). */
 export const BAND_BASES = ["#D64545", "#E0A100", "#2E9E5B", "#1C7A45"];
 /** The bases each band count takes, worst to best. */
@@ -99,6 +93,8 @@ interface G {
     target: number | null;
     min: number;
     max: number;
+    /** The lowest and the highest value of all the small multiples, when they share one scale. */
+    seen: number[];
     edges: number[];
     bands: string[];
     valueFill: string;
@@ -161,7 +157,71 @@ function stagedBand(k: Look, j: number): string {
     return mix(k.label, k.surface, 0.76 + 0.06 * Math.min(j, 3));
 }
 
-function prepare(input: any, k: Look, keep: number[]): G | null {
+/** Number `key` of the gauge whose latest row is `r`: its field's in column `c`, else the option's. */
+function numAt(o: any, r: any[], c: number, key: string): number | null {
+    const x = numOf(r[c]);
+    return x !== null ? x : optVal(o, key);
+}
+
+/** The thresholds of a gauge whose latest row is `r`, in the order given. */
+function thresholds(o: any, r: any[]): number[] {
+    return [0, 1, 2].map((j) => numAt(o, r, 5 + j, "threshold" + (j + 1))).filter((t): t is number => t !== null);
+}
+
+/** The ends of the scale of a gauge whose latest row is `r`, its value `val`: the fields' or the options', else from zero, or from under the value and its target when one is below it, to a round number over them and the thresholds. */
+function rangeOf(o: any, r: any[], val: number): [number, number] {
+    const target = numAt(o, r, 2, "target");
+    const lo = numAt(o, r, 3, "min");
+    const ends = [val].concat(target !== null ? [target] : []);
+    const under = lo === null && ends.some((v) => v < 0);
+    const min = lo !== null ? lo : under ? domain(ends, true, null, null, 4).lo : 0;
+    const max = numAt(o, r, 4, "max");
+    if (max !== null && max > min) {
+        return [min, max];
+    }
+    const vals = [min, val].concat(thresholds(o, r), target !== null ? [target] : []);
+    const hi = under ? domain(vals, true, null, null, 4).hi : domain(vals, false, min, null, 4).hi;
+    return [min, hi > min ? hi : min + 1];
+}
+
+/** What the small multiples share when one scale is asked for all: the ends of the widest, and the lowest and the highest of their values and targets. */
+interface Shared {
+    ends: [number, number];
+    seen: [number, number];
+}
+
+/** The scale of all the small multiples `groups`, those out of view too, so that it stays while they scroll. */
+function shared(input: any, rows: any[][], groups: [string, number[]][]): Shared | null {
+    const o = optionsOf(input);
+    const ends: [number, number] = [Infinity, -Infinity];
+    const seen: [number, number] = [Infinity, -Infinity];
+    const widen = (a: [number, number], lo: number, hi: number) => {
+        a[0] = Math.min(a[0], lo);
+        a[1] = Math.max(a[1], hi);
+    };
+    for (const [, keep] of groups) {
+        let last = -1;
+        for (const i of keep) {
+            const v = numOf(rows[i][1]);
+            if (v !== null) {
+                widen(seen, v, v);
+                last = i;
+            }
+        }
+        if (last >= 0) {
+            const r = rows[last];
+            const [lo, hi] = rangeOf(o, r, numOf(r[1]) as number);
+            widen(ends, lo, hi);
+            const t = numAt(o, r, 2, "target");
+            if (t !== null) {
+                widen(seen, t, t);
+            }
+        }
+    }
+    return seen[0] <= seen[1] ? { ends, seen } : null;
+}
+
+function prepare(input: any, k: Look, keep: number[], same: Shared | null): G | null {
     const o = optionsOf(input);
     const lang = langOf(input);
     // the value's text: the Data labels card (its size -1 when not set)
@@ -183,33 +243,9 @@ function prepare(input: any, k: Look, keep: number[]): G | null {
     const cur = pts[pts.length - 1];
     const r = rows[cur.row];
     const val = cur.v;
-    const at = (c: number, key: string): number | null => {
-        const x = numOf(r[c]);
-        return x !== null ? x : optVal(o, key);
-    };
-    const target = at(2, "target");
-    const lo = at(3, "min");
-    const given: number[] = [];
-    for (let j = 0; j < 3; j++) {
-        const t = at(5 + j, "threshold" + (j + 1));
-        if (t !== null) {
-            given.push(t);
-        }
-    }
-    // from zero, or from under the value and its target when one is below it
-    const ends = [val].concat(target !== null ? [target] : []);
-    const under = lo === null && ends.some((v) => v < 0);
-    const min = lo !== null ? lo : under ? domain(ends, true, null, null, 4).lo : 0;
-    let max = at(4, "max");
-    if (max === null || !(max > min)) {
-        const vals = [min, val].concat(given, target !== null ? [target] : []);
-        max = under ? domain(vals, true, null, null, 4).hi : domain(vals, false, min, null, 4).hi;
-        if (!(max > min)) {
-            max = min + 1;
-        }
-    }
-    const hi = max;
-    const ts = given.filter((t) => t > min && t < hi).sort((a, b) => a - b);
+    const target = numAt(o, r, 2, "target");
+    const [min, max] = same !== null ? same.ends : rangeOf(o, r, val);
+    const ts = thresholds(o, r).filter((t) => t > min && t < max).sort((a, b) => a - b);
     const edges = [min];
     for (const t of ts) {
         if (t !== edges[edges.length - 1]) {
@@ -303,6 +339,7 @@ function prepare(input: any, k: Look, keep: number[]): G | null {
         target,
         min,
         max,
+        seen: same !== null ? same.seen : [],
         edges,
         bands,
         valueFill,
@@ -315,7 +352,7 @@ function prepare(input: any, k: Look, keep: number[]): G | null {
         rt: labelOpts(o, "targetLabel", k.tick, scaleInk),
         trendInk: optColor(o, "trendColor", valueFill),
         axisInk: axisInk(o, k),
-        valText: !shownOr(tl, true) ? "" : unitText(tl, val, Math.abs(val), lang, fmtNum(val, f, lang)),
+        valText: !shownOr(tl, true) ? "" : new FormatUnit(f, lang).label(tl, val, Math.abs(val), fmtNum(val, f, lang)),
         tl,
         vsOwn: tl.set.size > 0 ? tl.set.size : null,
         minText: fmtNum(min, scaleF, lang),
@@ -368,6 +405,11 @@ function spark(out: Out, k: Look, g: G, input: any, x0: number, y0: number, x1: 
         const d = dot(k, xs(i), ys(q.v), i === n - 1 ? 3.5 : 2.5, g.trendInk, 1);
         p.push(g.lit && part(q.v, hlNum(input, q.row)) === null ? dim(d) : d);
     }
+}
+
+/** The most width the figure `s` takes in a bold face of wide letters (`est` is that of a plain one, which the needle would run over): 0.72 em a character, a quarter more for a percent sign. */
+function broad(s: string, size: number): number {
+    return est(s, size) * (0.72 / 0.55) + (s.split("%").length - 1) * size * 0.25;
 }
 
 /** Where a ray from (`cx`, `cy`) along (`dx`, `dy`) leaves the boxes it crosses (`[x0, y0, x1, y1]` each): the largest exit distance, 0 when it crosses none. */
@@ -510,11 +552,11 @@ function arcStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
         // texts when they are in its way, to the band, at the value
         const boxes: number[][] = [];
         if (s !== "") {
-            const sw = est(s, vs) / 2;
+            const sw = broad(s, vs) / 2;
             boxes.push([cx - sw, vy - vs / 2, cx + sw, vy + vs / 2]);
         }
         if (pick !== null) {
-            const vw = est(pick[0], pick[1]) / 2;
+            const vw = broad(pick[0], pick[1]) / 2;
             const y = varY(pick[1]);
             boxes.push([cx - vw, y - pick[1] / 2, cx + vw, y + pick[1] / 2]);
         }
@@ -785,7 +827,7 @@ function zoneStyle(out: Out, k: Look, g: G, input: any, w: number, h: number): v
     }
     let lo = g.sparkLo[0];
     let hi = g.sparkHi[0];
-    for (const v of [zone ? zone.lo : null, zone ? zone.hi : null, g.target]) {
+    for (const v of [zone ? zone.lo : null, zone ? zone.hi : null, g.target].concat(g.seen)) {
         if (v !== null) {
             lo = Math.min(lo, v);
             hi = Math.max(hi, v);
@@ -888,92 +930,20 @@ function drawOne(out: Out, k: Look, g: G, input: any, w: number, h: number): voi
     }
 }
 
-/** The rows of each small multiple, by the `multiples` cell's text in the order first seen, a blank one named (Blank); null when no row has a `multiples` value (one gauge of every row). */
-function multiples(input: any, rows: any[][]): [string, number[]][] | null {
-    if (!rows.some((r) => r.length > MULTIPLES && r[MULTIPLES] !== null && r[MULTIPLES] !== undefined)) {
-        return null;
-    }
-    const groups = new Map<string, number[]>();
-    for (let i = 0; i < rows.length; i++) {
-        let name = cellLabel(input, MULTIPLES, rows[i][MULTIPLES]);
-        if (name === "") {
-            name = word(langOf(input), "(Blank)");
-        }
-        const g = groups.get(name);
-        if (g) {
-            g.push(i);
-        } else {
-            groups.set(name, [i]);
-        }
-    }
-    return Array.from(groups.entries());
-}
-
-/** The grid of `n` cells in a `w`×`h` visual: its columns, and each cell's width and height. The columns give the largest of a cell's width and 1.5 times its height, whichever is the smaller (the fewest columns on a tie). */
-function grid(n: number, w: number, h: number): number[] {
-    const size = (c: number) => {
-        const r = Math.ceil(n / Math.max(c, 1));
-        return [(w - GAP * (c - 1)) / c, (h - GAP * (r - 1)) / r];
-    };
-    let best = 1;
-    let score = -Infinity;
-    for (let c = 1; c <= Math.max(n, 1); c++) {
-        const s = size(c);
-        const v = Math.min(s[0], s[1] * 1.5);
-        if (v > score) {
-            best = c;
-            score = v;
-        }
-    }
-    const s = size(best);
-    return [best, s[0], s[1]];
-}
-
-/** Primitive `p` moved by (`dx`, `dy`). */
-function shifted(p: Prim, dx: number, dy: number): Prim {
-    const q: Prim = Object.assign({}, p);
-    const mv = (key: string, d: number) => {
-        if (typeof q[key] === "number") {
-            q[key] = r2(q[key] + d);
-        }
-    };
-    if (q.t === "line") {
-        mv("x1", dx);
-        mv("y1", dy);
-        mv("x2", dx);
-        mv("y2", dy);
-    } else if (q.t === "circle") {
-        mv("cx", dx);
-        mv("cy", dy);
-    } else if (Array.isArray(q.points)) {
-        q.points = q.points.map((pt: number[]) => [r2(pt[0] + dx), r2(pt[1] + dy)]);
-    } else {
-        mv("x", dx);
-        mv("y", dy);
-    }
-    return q;
-}
-
-/** What the gauge's layout gives besides: the scroll bar of its small multiples. */
-export interface GaugeOut extends Out {
-    scroll?: Bar | null;
-}
-
 /** Lays out `{rows: [[trend, value, target, min, max, threshold1, threshold2, threshold3, previous, multiples]], formats, options}` in a `w`×`h` visual: one gauge, or with a `multiples` field a grid of gauges, one per value, each named above it. */
-export function layoutGauge(input: any, w: number, h: number): GaugeOut {
+export function layoutGauge(input: any, w: number, h: number): GridOut {
     const k = lookOfInput(input);
-    const kept: Kept[] = [];
     const cuts: Cut[] = [];
-    const out: GaugeOut = { prims: [], hits: [], kept, cuts };
+    const out: GridOut = { prims: [], hits: [], cuts };
     const rows = rowsOf(input, MAX_ROWS);
     cut(cuts, "Values too large to draw: {0}", rows.filter((r) => Math.abs(cellNum(r[1]) || 0) > MAX_ABS).length);
-    const found = multiples(input, rows);
+    const found = groups(input, rows, MULTIPLES);
     if (found === null) {
         const all: number[] = [];
         for (let i = 0; i < rows.length; i++) {
             all.push(i);
         }
-        const g = prepare(input, k, all);
+        const g = prepare(input, k, all, null);
         if (!g) {
             nothing(cuts, false);
             return out;
@@ -993,24 +963,11 @@ export function layoutGauge(input: any, w: number, h: number): GaugeOut {
         nothing(cuts, false);
         return out;
     }
-    // the largest grid that has that room in `wide` pixels: its cells, columns, and a cell's sides
-    const fitting = (wide: number): number[] => {
-        for (let n = Math.min(found.length, MAX_CELLS); ; n--) {
-            const cell = grid(n, wide, h);
-            if (n <= 1 || (cell[1] >= LEAST_W && cell[2] >= least)) {
-                return [n].concat(cell);
-            }
-        }
-    };
-    let [n, cols, cw, ch] = fitting(w);
-    // with a scroll bar at its right, whole rows of cells
-    let view = new View(input, found.length, n, 1);
-    if (view.bar) {
-        [n, cols, cw, ch] = fitting(w - BAR);
-        view = new View(input, found.length, Math.ceil(n / cols) * cols, cols);
-    }
+    const cells = new Cells(input, found.length, w, h, least);
+    const [view, cw, ch] = [cells.view, cells.wide, cells.high];
     view.countIn(cuts, LEFT_MULTIPLES, SEEN_MULTIPLES, langOf(input));
-    const gauges: [string, G | null][] = found.slice(view.first, view.end).map((x) => [x[0], prepare(input, k, x[1])] as [string, G | null]);
+    const same = optBool(optionsOf(input), "sameScale", false) ? shared(input, rows, found) : null;
+    const gauges: [string, G | null][] = found.slice(view.first, view.end).map((x) => [x[0], prepare(input, k, x[1], same)] as [string, G | null]);
     if (!(w >= 24 && h >= 24)) {
         return out;
     }
@@ -1019,8 +976,7 @@ export function layoutGauge(input: any, w: number, h: number): GaugeOut {
     for (let j = 0; j < gauges.length; j++) {
         const name = gauges[j][0];
         const g = gauges[j][1];
-        const ox = (j % cols) * (cw + GAP);
-        const oy = Math.floor(j / cols) * (ch + GAP);
+        const [ox, oy] = cells.at(j);
         const s = nameIn(name, k.name, cw - 2 * PAD);
         if (s !== "" && ch >= band) {
             out.prims.push(textW(ox + cw / 2, oy + 3 + k.name / 2, s, k.name, k.label, "middle", 0, 600));
@@ -1034,27 +990,8 @@ export function layoutGauge(input: any, w: number, h: number): GaugeOut {
         for (const c of j === 0 ? one.cuts || [] : []) {
             cuts.push(c);
         }
-        const base = out.prims.length;
-        for (const x of one.kept || []) {
-            kept.push({ from: x.from + base, to: x.to + base, cx: x.cx + ox });
-        }
-        out.hollow = (out.hollow || []).concat((one.hollow || []).map((i) => i + base));
-        out.solid = (out.solid || []).concat((one.solid || []).map((i) => i + base));
-        for (const p of one.prims) {
-            out.prims.push(shifted(p, ox, oy + band));
-        }
-        for (const hit of one.hits) {
-            out.hits.push(Object.assign({}, hit, { prim: hit.prim + base }));
-        }
+        put(out, one, ox, oy + band);
     }
     out.scroll = view.down(out.prims, k, "multiples", ch + GAP, w, 0, h, [0, 0, w, h]);
-    return out;
-}
-
-/** A finished gauge in its input's reading direction (kit.ts `turn`), its scroll bar with it. */
-export function turnGauge(input: any, given: GaugeOut, w: number): GaugeOut {
-    const out: GaugeOut = turn(input, given, w);
-    const bar = out.prims.length > 0 ? given.scroll : null;
-    out.scroll = bar && turnedInput(input) ? mirrorBar(bar, w) : bar;
     return out;
 }

@@ -242,11 +242,14 @@ Register-ArgumentCompleter -Native -CommandName 'bicraft-cli', 'bicraft-cli.exe'
         $place = $next
     }
     $found = $places[$place]
+    $files = $place -and -not $wordToComplete.StartsWith('-')
     if ($typed.Count -gt 0 -and $places.ContainsKey("$place $($typed[-1])")) {
         $found = $places["$place $($typed[-1])"]
+        $files = $false
     }
     # no result: PowerShell completes file names
     $found | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
         [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
     }
+    if ($files) { [System.Management.Automation.CompletionCompleters]::CompleteFilename($wordToComplete) }
 }"#;

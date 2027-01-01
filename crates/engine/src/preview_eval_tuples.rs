@@ -1,5 +1,5 @@
 //! The rows of a table of values ([`super::Tab::Tuples`]), held by column while nothing reads
-//! them as rows (`docs/dev/storage-engine.md`, "Sets of customers"). `VALUES(Client[ClientKey])`, a
+//! them as rows (`docs/dev/engine.md`, "Relationships and big dimensions"). `VALUES(Client[ClientKey])`, a
 //! `FILTER`, `EXCEPT` or `INTERSECT` of it and the columns `ADDCOLUMNS` gives it are the codes of
 //! the model column and one list per added column: counting them, filtering them and turning them
 //! into a filter builds no value, hashes none and looks none up. The rows are built once when
@@ -13,6 +13,9 @@ use std::sync::{Arc, OnceLock, Weak};
 use super::super::store::ColData;
 use super::{ColId, V};
 use bicraft_scan::pool::{Looking as _, Once as _};
+
+/// What stands for a blank among doubles: a NaN no computation gives.
+pub(super) const BLANK: u64 = 0x7FF4_B1A2_0000_0001;
 
 /// One column of such a table.
 #[derive(Debug, Clone)]
@@ -29,48 +32,6 @@ pub(super) enum Held {
         codes: Arc<Vec<u32>>,
     },
     Vals(Arc<Vec<V>>),
-    Numbers(Arc<Numbers>),
-    /// One value on that many rows.
-    One(V, usize),
-}
-
-/// What the bits of [`Numbers`] are.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum NumbersOf {
-    Num,
-    Date,
-    Cur,
-}
-
-/// Numbers of one kind, 8 bytes each: the bits of a double, or the units of a Currency.
-#[derive(Debug, Clone)]
-pub(super) struct Numbers {
-    pub of: NumbersOf,
-    pub bits: Vec<u64>,
-}
-
-impl Numbers {
-    /// What stands for a blank among doubles: a NaN no computation gives.
-    pub const BLANK: u64 = 0x7FF4_B1A2_0000_0001;
-    /// The same among units: an amount no column holds.
-    pub const BLANK_UNITS: u64 = i64::MIN as u64;
-
-    pub fn blank(of: NumbersOf) -> u64 {
-        match of {
-            NumbersOf::Cur => Numbers::BLANK_UNITS,
-            _ => Numbers::BLANK,
-        }
-    }
-
-    /// The value of `bits`.
-    pub fn value(of: NumbersOf, bits: u64) -> V {
-        match of {
-            _ if bits == Numbers::blank(of) => V::Blank,
-            NumbersOf::Num => V::Num(f64::from_bits(bits)),
-            NumbersOf::Date => V::Date(f64::from_bits(bits)),
-            NumbersOf::Cur => V::Cur(bits as i64),
-        }
-    }
 }
 
 impl Held {
@@ -78,8 +39,6 @@ impl Held {
         match self {
             Held::Codes { codes, .. } | Held::Made { codes, .. } => codes.len(),
             Held::Vals(v) => v.len(),
-            Held::Numbers(v) => v.bits.len(),
-            Held::One(_, n) => *n,
         }
     }
 
@@ -89,8 +48,6 @@ impl Held {
                 codes.get(row).map_or(V::Blank, |c| V::of_code(&data.values, *c))
             }
             Held::Vals(v) => v.get(row).cloned().unwrap_or(V::Blank),
-            Held::Numbers(v) => v.bits.get(row).map_or(V::Blank, |b| Numbers::value(v.of, *b)),
-            Held::One(v, _) => v.clone(),
         }
     }
 
@@ -98,8 +55,6 @@ impl Held {
     fn bytes(&self) -> Option<usize> {
         match self {
             Held::Codes { codes, .. } | Held::Made { codes, .. } => Some(codes.len().saturating_mul(4)),
-            Held::Numbers(v) => Some(v.bits.len().saturating_mul(8)),
-            Held::One(..) => Some(0),
             Held::Vals(_) => None,
         }
     }
@@ -118,11 +73,6 @@ impl Held {
             Held::Vals(v) => Held::Vals(Arc::new(
                 picked.iter().filter_map(|i| v.get(*i).cloned()).collect(),
             )),
-            Held::Numbers(v) => Held::Numbers(Arc::new(Numbers {
-                of: v.of,
-                bits: picked.iter().filter_map(|i| v.bits.get(*i).copied()).collect(),
-            })),
-            Held::One(v, n) => Held::One(v.clone(), picked.iter().filter(|i| *i < n).count()),
         }
     }
 }
@@ -202,6 +152,7 @@ impl Tuples {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -262,14 +213,6 @@ impl Tuples {
         }
     }
 
-    /// Column `at`, when the rows are held by column.
-    pub(super) fn held(&self, at: usize) -> Option<&Held> {
-        match self.0.rows.get() {
-            Some(_) if self.0.cols.is_empty() => None,
-            _ => self.0.cols.get(at),
-        }
-    }
-
     /// Whether nothing read them as rows yet.
     pub(super) fn by_column(&self) -> bool {
         !self.0.cols.is_empty() && self.0.rows.get().is_none()
@@ -278,7 +221,7 @@ impl Tuples {
     /// Bytes of its columns when some hold a number a row or less, made to be read by column; `None`: they are
     /// counted as the rows they may become.
     pub(super) fn column_bytes(&self) -> Option<usize> {
-        let made = |c: &Held| matches!(c, Held::Made { .. } | Held::Numbers(_) | Held::One(..));
+        let made = |c: &Held| matches!(c, Held::Made { .. });
         if !self.by_column() || !self.0.cols.iter().any(made) {
             return None;
         }
@@ -287,19 +230,6 @@ impl Tuples {
             .iter()
             .map(Held::bytes)
             .try_fold(0usize, |n, b| Some(n.saturating_add(b?)))
-    }
-
-    /// These rows with the columns `added` at their end.
-    pub(super) fn with_held(&self, added: Vec<Held>) -> Tuples {
-        let mut cols = match self.0.cols.is_empty() {
-            true => {
-                let width = self.first().map_or(0, Vec::len);
-                (0..width).map(|at| Held::Vals(self.vals(at))).collect()
-            }
-            false => self.0.cols.clone(),
-        };
-        cols.extend(added);
-        Tuples::of_cols(cols)
     }
 
     /// The values of column `at`.
@@ -325,6 +255,7 @@ impl Tuples {
     }
 
     /// These rows with the columns `added` at their end, one value per row each.
+    #[cfg(test)]
     pub(super) fn with(&self, added: Vec<Vec<V>>) -> Tuples {
         if self.0.cols.is_empty() {
             let mut rows: Vec<Vec<V>> = self.to_vec();
@@ -341,6 +272,7 @@ impl Tuples {
     }
 
     /// The rows on their own, moved when nothing else holds them.
+    #[cfg(test)]
     pub(super) fn into_rows(self) -> Vec<Vec<V>> {
         let _ = self.deref();
         match Arc::try_unwrap(self.0) {

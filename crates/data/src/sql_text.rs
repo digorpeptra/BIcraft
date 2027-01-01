@@ -8,7 +8,7 @@
 
 use crate::connect::{
     Branch, Change, CmpOp, Grouping, Join, JoinKind, JoinRule, Literal, Pred, RemoteColumn, RemoteQuery,
-    RemoteType, SortKey,
+    RemoteType, SortKey, TypedColumns,
 };
 
 /// How one SQL dialect writes names and constants.
@@ -49,6 +49,16 @@ pub trait Dialect {
         let _ = column;
         self.literal(v)
     }
+    /// Whether `operand`, `column` as the comparison reads it, equals `constant`.
+    fn equal(&self, column: &str, operand: &str, constant: &str) -> String {
+        let _ = column;
+        format!("{operand} = {constant}")
+    }
+    /// `operand`, `column` as the comparison reads it, where the rows wanted are those of another value.
+    fn unlike(&self, column: &str, operand: &str) -> String {
+        let _ = column;
+        operand.to_string()
+    }
     /// Whether `operand`, `column` as a list reads it, is one of `constants` (one or more):
     /// `operand IN (…)`.
     fn one_of(&self, column: &str, operand: &str, constants: &[String]) -> String {
@@ -59,6 +69,16 @@ pub trait Dialect {
     /// them by a column's type.
     fn scope(&mut self, columns: &[RemoteColumn]) {
         let _ = columns;
+    }
+    /// What `write` writes in this dialect where the columns in scope are `columns`, those of a table that a condition
+    /// names within ([`Pred::Among`]); `None`: this dialect writes none.
+    fn scoped(
+        &mut self,
+        columns: &[RemoteColumn],
+        write: &mut dyn FnMut(&mut dyn Dialect) -> Result<String, String>,
+    ) -> Option<Result<String, String>> {
+        let _ = (columns, write);
+        None
     }
     /// `comparison`, the order comparison `op` of `column` with a constant, as it keeps the rows
     /// M keeps: a dialect whose order puts a value that is no number after every number adds a
@@ -104,6 +124,29 @@ pub trait Dialect {
     fn decimal_key(&self, key: String) -> String {
         key
     }
+    /// The join key `key` of the type `ty`, for a source that does not match what M finds equal, or matches more: two zeros,
+    /// texts of unlike lengths.
+    fn joined_key(&self, key: String, ty: RemoteType) -> String {
+        let _ = ty;
+        key
+    }
+    /// What follows `SELECT` in a statement cut to its first `limit` rows after `skip`: nothing, the
+    /// cut being at its end ([`Dialect::cut`]).
+    fn top(&self, limit: Option<u64>, skip: u64) -> String {
+        let _ = (limit, skip);
+        String::new()
+    }
+    /// The end of a statement cut to its first `limit` rows after `skip`, `sorted` when an `ORDER BY`
+    /// is before it: ` LIMIT n OFFSET m`, or nothing.
+    fn cut(&self, limit: Option<u64>, skip: u64, sorted: bool) -> String {
+        let _ = sorted;
+        match (limit, skip) {
+            (None, 0) => String::new(),
+            (Some(n), 0) => format!(" LIMIT {n}"),
+            // (MySQL has no `OFFSET` without a `LIMIT`)
+            (n, skip) => format!(" LIMIT {} OFFSET {skip}", n.unwrap_or(i64::MAX as u64)),
+        }
+    }
     /// A table's (or a schema's) quoted path: its names quoted and joined with `.`.
     fn path(&self, names: &[String]) -> String {
         names.iter().map(|n| self.ident(n)).collect::<Vec<_>>().join(".")
@@ -140,6 +183,27 @@ pub fn predicate<D: Dialect + ?Sized>(d: &mut D, p: &Pred) -> Result<String, Str
             predicate(c, pred)?
         }
         Pred::Not(p) => format!("CASE WHEN {} THEN 0 ELSE 1 END = 1", predicate(d, p)?),
+        Pred::Among {
+            column,
+            table,
+            key,
+            columns,
+            filter,
+        } => {
+            // (each name inside is one of the table's own columns, so none is taken for one outside)
+            let rows = d
+                .scoped(columns, &mut |d| {
+                    let mut kept = Vec::with_capacity(filter.len());
+                    for p in filter {
+                        kept.push(predicate(d, p)?);
+                    }
+                    let when = if kept.is_empty() { "" } else { " WHERE " };
+                    let kept = kept.join(" AND ");
+                    Ok(format!("SELECT {} FROM {table}{when}{kept}", d.ident(key)))
+                })
+                .ok_or("this source takes no condition on the rows of another table")??;
+            format!("{} IN ({rows})", d.ident(column))
+        }
         Pred::AnyCase {
             column,
             values,
@@ -175,8 +239,8 @@ pub fn predicate<D: Dialect + ?Sized>(d: &mut D, p: &Pred) -> Result<String, Str
             let c = d.operand(column, value);
             let v = d.compared(column, value)?;
             match op {
-                CmpOp::Eq => format!("{c} = {v}"),
-                CmpOp::Ne => format!("({c} <> {v} OR {} IS NULL)", d.ident(column)),
+                CmpOp::Eq => d.equal(column, &c, &v),
+                CmpOp::Ne => format!("({} <> {v} OR {} IS NULL)", d.unlike(column, &c), d.ident(column)),
                 CmpOp::Lt => d.ordered(column, *op, format!("{c} < {v}")),
                 CmpOp::Le => d.ordered(column, *op, format!("{c} <= {v}")),
                 CmpOp::Gt => d.ordered(column, *op, format!("{c} > {v}")),
@@ -223,6 +287,12 @@ impl<D: Dialect + ?Sized> Dialect for Collating<'_, D> {
     }
     fn one_of(&self, column: &str, operand: &str, constants: &[String]) -> String {
         self.d.one_of(column, operand, constants)
+    }
+    fn equal(&self, column: &str, operand: &str, constant: &str) -> String {
+        self.d.equal(column, operand, constant)
+    }
+    fn unlike(&self, column: &str, operand: &str) -> String {
+        self.d.unlike(column, operand)
     }
     fn ordered(&self, column: &str, op: CmpOp, comparison: String) -> String {
         self.d.ordered(column, op, comparison)
@@ -282,10 +352,13 @@ pub fn left_join<D: Dialect + ?Sized>(
     Ok(format!(" LEFT JOIN {table} ON {on}"))
 }
 
+/// The types of the key columns of a join, each side's.
+type KeyTypes<'a> = &'a [(RemoteType, RemoteType)];
+
 /// The table and the condition of [`left_join`], of a table cut to its first `limit` rows
 /// ([`RemoteQuery::join_limits`]); `same` holds, for each key whose nulls match
-/// ([`JoinRule::nulls`]), its index, the left key as M reads it and its type, and `decimals` the
-/// keys of which a side is a decimal ([`Dialect::decimal_key`]).
+/// ([`JoinRule::nulls`]), its index, the left key as M reads it and its type, and `types` those of the two sides of
+/// each key, when they are known ([`Dialect::decimal_key`], [`Dialect::joined_key`]).
 fn joined_table<D: Dialect + ?Sized>(
     d: &mut D,
     i: usize,
@@ -293,11 +366,19 @@ fn joined_table<D: Dialect + ?Sized>(
     from: &str,
     flatten: bool,
     limit: Option<u64>,
-    (same, decimals): (&[(usize, String, RemoteType)], &[usize]),
+    (same, types): (&[(usize, String, RemoteType)], KeyTypes<'_>),
 ) -> Result<(String, String), String> {
-    let exact = |d: &D, at: usize, key: String| match decimals.contains(&at) {
-        true => d.decimal_key(key),
-        false => key,
+    let whole = |ty: RemoteType| {
+        use RemoteType::{Decimal, Int8, Int16, Int32, Int64};
+        matches!(ty, Int8 | Int16 | Int32 | Int64 | Decimal)
+    };
+    let exact = |d: &D, at: usize, key: String, right_side: bool| match types.get(at) {
+        // (a decimal beside another of an unlike scale, or a whole number)
+        Some((l, r)) if whole(*l) && whole(*r) && [*l, *r].contains(&RemoteType::Decimal) => {
+            d.decimal_key(key)
+        }
+        Some((l, r)) => d.joined_key(key, if right_side { *r } else { *l }),
+        None => key,
     };
     let nulls = |at: usize| same.iter().find(|(k, ..)| *k == at);
     let mut items: Vec<String> = j
@@ -309,7 +390,7 @@ fn joined_table<D: Dialect + ?Sized>(
                 Some(_) => d.read(&k.right),
                 None => key_operand(d, &k.right, k),
             };
-            format!("{} AS {}", exact(d, at, key), d.ident(&k.alias))
+            format!("{} AS {}", exact(d, at, key, true), d.ident(&k.alias))
         })
         .collect();
     items.extend(
@@ -323,7 +404,7 @@ fn joined_table<D: Dialect + ?Sized>(
         .iter()
         .enumerate()
         .map(|(at, k)| match (nulls(at), k.collation) {
-            (Some((_, left, ty)), _) => d.same(&exact(d, at, left.clone()), &d.ident(&k.alias), *ty),
+            (Some((_, left, ty)), _) => d.same(&exact(d, at, left.clone(), false), &d.ident(&k.alias), *ty),
             (None, Some(c)) => format!(
                 "{} = {}",
                 d.collate(&key_operand(d, &k.left, k), c),
@@ -331,7 +412,7 @@ fn joined_table<D: Dialect + ?Sized>(
             ),
             (None, None) => format!(
                 "{} = {}",
-                exact(d, at, key_operand(d, &k.left, k)),
+                exact(d, at, key_operand(d, &k.left, k), false),
                 d.ident(&k.alias)
             ),
         })
@@ -343,16 +424,6 @@ fn joined_table<D: Dialect + ?Sized>(
         d.ident(&format!("bicraft_join{i}")),
     );
     Ok((table, on.join(" AND ")))
-}
-
-/// ` LIMIT n OFFSET m` of a query's [`RemoteQuery::limit`] and [`RemoteQuery::skip`], or nothing.
-fn cut(q: &RemoteQuery) -> String {
-    match (q.limit, q.skip) {
-        (None, 0) => String::new(),
-        (Some(n), 0) => format!(" LIMIT {n}"),
-        // (MySQL has no `OFFSET` without a `LIMIT`)
-        (n, skip) => format!(" LIMIT {} OFFSET {skip}", n.unwrap_or(i64::MAX as u64)),
-    }
 }
 
 /// The columns the rows of `q` have, `columns` being those of its table and `joined` its joined
@@ -635,13 +706,50 @@ fn of_groups<D: Dialect + ?Sized>(
         .map(|n| d.ident(n))
         .collect();
     Ok(format!(
-        "SELECT {} FROM ({groups}) AS {}{}{}{}",
+        "SELECT {}{} FROM ({groups}) AS {}{}{}{}",
+        d.top(q.limit, q.skip),
         items.join(", "),
         d.ident("bicraft_groups"),
         where_clause(d, &q.having, true)?,
         order_by(d, &q.sort, asc, desc),
-        cut(q),
+        d.cut(q.limit, q.skip, !q.sort.is_empty()),
     ))
+}
+
+/// The columns of the groups of `g` over rows of `columns`, under their names: a key as it is, an aggregate of a
+/// column of its type (a sum of doubles may be no number too).
+fn groups_columns(g: &Grouping, columns: &[RemoteColumn]) -> Vec<RemoteColumn> {
+    let keys = g.keys.iter();
+    keys.filter_map(|k| columns.iter().find(|c| c.name == *k).cloned())
+        .chain(g.aggregates.iter().map(|a| RemoteColumn {
+            name: a.name.clone(),
+            ty: a.function.column_type(columns),
+            comparable: true,
+            padded_text: false,
+            binary_collation: None,
+        }))
+        .collect()
+}
+
+/// The names of the doubles among `columns`, those a source may hold `NaN` in.
+pub fn doubles(columns: &[RemoteColumn]) -> Vec<String> {
+    let double = columns.iter().filter(|c| c.ty == RemoteType::Double);
+    double.map(|c| c.name.clone()).collect()
+}
+
+/// `comparison`, the order comparison `op`, of a source that puts `NaN` over every number, where M has it over none:
+/// with `number`, the condition that the column is one.
+pub fn over_numbers(op: CmpOp, comparison: String, number: impl FnOnce() -> String) -> String {
+    match op {
+        CmpOp::Gt | CmpOp::Ge => format!("({comparison} AND {})", number()),
+        _ => comparison,
+    }
+}
+
+/// The double `operand` with one zero: what Spark and Hive read where a comparison with 0 skips the parts of a file whose
+/// only zero is `-0.0` (and Hive's optimiser takes `x + 0` for `x`).
+pub fn one_zero(operand: &str) -> String {
+    format!("CASE WHEN ABS({operand}) = 0 THEN CAST(0 AS DOUBLE) ELSE {operand} END")
 }
 
 /// The column named `n`.
@@ -687,19 +795,11 @@ pub fn select_limit<D: Dialect + ?Sized>(
                 same.push((*at, d.read(&k.left), find_column(&left, &k.left)?.ty));
             }
         }
-        let mut decimals = Vec::new();
-        for (at, k) in j.keys.iter().enumerate() {
+        let mut types = Vec::with_capacity(j.keys.len());
+        for k in &j.keys {
             let right = find_column(cols, &k.right)?.ty;
             let left = columns.iter().chain(&added).find(|c| c.name == k.left);
-            let exact = |ty: RemoteType| {
-                use RemoteType::{Decimal, Int8, Int16, Int32, Int64};
-                matches!(ty, Int8 | Int16 | Int32 | Int64 | Decimal)
-            };
-            if left
-                .is_some_and(|l| exact(l.ty) && exact(right) && [l.ty, right].contains(&RemoteType::Decimal))
-            {
-                decimals.push(at);
-            }
+            types.push((left.map_or(RemoteType::Any, |c| c.ty), right));
         }
         for (c, n) in &j.columns {
             let mut col = find_column(cols, c)?.clone();
@@ -708,7 +808,7 @@ pub fn select_limit<D: Dialect + ?Sized>(
         }
         let limit = q.join_limits.iter().find(|(at, _)| *at == i).map(|(_, n)| *n);
         d.scope(cols);
-        let (table, on) = joined_table(d, i, j, name, true, limit, (&same, &decimals))?;
+        let (table, on) = joined_table(d, i, j, name, true, limit, (&same, &types))?;
         let word = match rule.kind {
             JoinKind::Left => "LEFT",
             JoinKind::Inner => "INNER",
@@ -737,21 +837,7 @@ pub fn select_limit<D: Dialect + ?Sized>(
             return Err("a grouping reads the rows of an anti join as a table".into());
         }
         let groups = grouped(d, g, &from, &all)?;
-        // the groups' columns under their names: a key as it is, an aggregate of a column of
-        // its type (a sum of doubles may be no number too)
-        let of: Vec<RemoteColumn> = g
-            .keys
-            .iter()
-            .filter_map(|k| all.iter().find(|c| c.name == *k).cloned())
-            .chain(g.aggregates.iter().map(|a| RemoteColumn {
-                name: a.name.clone(),
-                ty: a.function.column_type(&all),
-                comparable: true,
-                padded_text: false,
-                binary_collation: None,
-            }))
-            .collect();
-        d.scope(&of);
+        d.scope(&groups_columns(g, &all));
         return of_groups(d, q, g, groups, (asc, desc));
     }
     let mut list: Vec<String> = match &q.columns {
@@ -766,7 +852,8 @@ pub fn select_limit<D: Dialect + ?Sized>(
         list.extend(added.iter().map(|c| d.selected(&c.name)));
     }
     let mut sql = format!(
-        "SELECT {} FROM {from}",
+        "SELECT {}{} FROM {from}",
+        d.top(q.limit, q.skip),
         if list.is_empty() {
             "*".to_string()
         } else {
@@ -775,19 +862,20 @@ pub fn select_limit<D: Dialect + ?Sized>(
     );
     sql.push_str(&filtered(d)?);
     sql.push_str(&order_by(d, &q.sort, asc, desc));
-    sql.push_str(&cut(q));
+    sql.push_str(&d.cut(q.limit, q.skip, !q.sort.is_empty()));
     Ok(sql)
 }
 
 /// `SELECT … FROM path [LEFT JOIN …] [WHERE …] [GROUP BY … | LIMIT n]` of a statement API, whose
 /// tables are named by their path ([`Dialect::path`]) and whose constants the dialect binds, in
 /// the order of the text: the select list's first (a grouping's, written by `group_list`, which
-/// may bind the texts of its row expressions), then the joins', then the filter's. A join's
-/// filter is not flattened. A grouping's keys are among `columns` ([`group_by`]).
+/// may bind the texts of its row expressions), then the joins', then the filter's, then those of the
+/// conditions on the groups ([`RemoteQuery::having`]). A join's filter is not flattened. A grouping's keys
+/// are among `columns`' ([`group_by`]), which are in scope of the conditions on them ([`Dialect::scope`]).
 pub fn select_bound<D: Dialect + ?Sized>(
     d: &mut D,
     q: &RemoteQuery,
-    columns: &[RemoteColumn],
+    columns: &TypedColumns,
     group_list: impl FnOnce(&mut D, &Grouping) -> Result<String, String>,
 ) -> Result<String, String> {
     // with joins and no column list, the table's own columns under an alias: a bare `*` would
@@ -795,6 +883,7 @@ pub fn select_bound<D: Dialect + ?Sized>(
     let own = (q.group.is_none() && !q.joins.is_empty() && q.columns.as_ref().is_none_or(|c| c.is_empty()))
         .then(|| d.ident("bicraft_table"));
     let star = own.as_ref().map_or("*".to_string(), |a| format!("{a}.*"));
+    d.scope(&columns.rows);
     let cols = match (&q.group, &q.columns) {
         (Some(g), _) => group_list(d, g)?,
         (None, None) => star,
@@ -816,6 +905,7 @@ pub fn select_bound<D: Dialect + ?Sized>(
         d.path(&q.table)
     } else {
         let names: Vec<String> = q.union.iter().map(|b| d.path(&b.table)).collect();
+        d.scope(&columns.table);
         union_all(d, &q.union, &names, true)?
     };
     let mut sql = format!("SELECT {cols} FROM {from}");
@@ -824,11 +914,15 @@ pub fn select_bound<D: Dialect + ?Sized>(
     }
     for (i, j) in q.joins.iter().enumerate() {
         let from = d.path(&j.table);
+        d.scope(columns.joined.get(i).map_or(&[], Vec::as_slice));
         sql.push_str(&left_join(d, i, j, &from, false)?);
     }
+    d.scope(&columns.rows);
     sql.push_str(&where_clause(d, &q.filter, true)?);
     if let Some(g) = &q.group {
-        sql.push_str(&group_by(d, &g.keys, columns, "COUNT(*)"));
+        sql.push_str(&group_by(d, &g.keys, &columns.rows, "COUNT(*)"));
+        d.scope(&groups_columns(g, &columns.rows));
+        return of_groups(d, q, g, sql, ("ASC NULLS FIRST", "DESC NULLS LAST"));
     } else if let Some(n) = q.limit {
         sql.push_str(&format!(" LIMIT {n}"));
     }

@@ -16,7 +16,7 @@
 //!
 //! Role: connect connector
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bicraft_data::connect::Arg;
 use bicraft_resourcegraph::cost::{self, CostManagementConnector};
@@ -24,42 +24,11 @@ use bicraft_resourcegraph::{ResourceGraphConnector, Settings, Token};
 use serde_json::{Value, json};
 
 use crate::Session;
+use crate::credentials_kept::KeptOne;
 use crate::params::{allow, opt_bool, opt_str, str_param};
 
 /// The session's token, shared by the connectors of the session.
-#[derive(Clone, Default)]
-pub struct ResourceGraphTokens(Arc<Mutex<Option<Token>>>);
-
-impl std::fmt::Debug for ResourceGraphTokens {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "ResourceGraphTokens(stored: {})", self.has())
-    }
-}
-
-impl ResourceGraphTokens {
-    fn slot(&self) -> std::sync::MutexGuard<'_, Option<Token>> {
-        match self.0.lock() {
-            Ok(m) => m,
-            Err(p) => p.into_inner(),
-        }
-    }
-
-    pub fn set(&self, t: Token) {
-        *self.slot() = Some(t);
-    }
-
-    pub fn clear(&self) -> bool {
-        self.slot().take().is_some()
-    }
-
-    pub fn get(&self) -> Option<Token> {
-        self.slot().clone()
-    }
-
-    pub fn has(&self) -> bool {
-        self.slot().is_some()
-    }
-}
+pub type ResourceGraphTokens = KeptOne<Token>;
 
 /// The source's name as sign-ins, credentials and privacy levels key it.
 pub(crate) fn key() -> String {

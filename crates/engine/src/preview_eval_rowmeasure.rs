@@ -1,6 +1,5 @@
 //! A measure in a condition over the rows of a fact table (`FILTER(Sales, [Amount] > 1000)`), as
-//! an expression over the row's own columns (`docs/dev/storage-engine.md`, "Filters over the fact
-//! table"; G239).
+//! an expression over the row's own columns (`docs/dev/engine.md`, "Conditions over the rows of a fact"; G239).
 //! Role: convert dax-expression row
 //!
 //! In a row of `Sales` the measure sees that row alone: the context transition filters every
@@ -15,6 +14,7 @@
 //! its value by key ([`Engine::by_key`]). It gives up on anything else, and the general path runs.
 
 use bicraft_env::seams::Seam;
+use bicraft_model::NameCase;
 use std::sync::Arc;
 
 use bicraft_dax::Span;
@@ -329,7 +329,7 @@ impl Engine<'_, '_> {
         let Expr::Name { name, .. } = src else {
             return Ok(None);
         };
-        if self.table_id(name) != Some(t) || s.env.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+        if self.table_id(name) != Some(t) || s.env.iter().any(|(n, _)| n.same_name(name)) {
             return Ok(None);
         }
         let at = At {

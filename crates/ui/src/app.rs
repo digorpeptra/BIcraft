@@ -1,4 +1,4 @@
-//! The window, in DeckCraft's chrome (docs/dev/design.md): a title row, the command registry's tabs
+//! The window, in DeckCraft's chrome (docs/dev/interface.md, "The look"): a title row, the command registry's tabs
 //! over a ribbon card (`crate::ribbon`), the page on its canvas with the page tabs under it, a status bar.
 //! Every click on the page goes through the renderer's hit map ([`bicraft_render::hits`]) to
 //! the `view.interact` action the live viewer would send; the source runs it and sends the next
@@ -108,7 +108,7 @@ impl Popup {
         let range = spec
             .get("range")
             .and_then(Value::as_str)
-            .filter(|r| ["last", "next", "this"].contains(r))
+            .filter(|r| RANGES.contains(r))
             .unwrap_or("last")
             .to_string();
         let duration = spec
@@ -183,6 +183,9 @@ impl Popup {
         a
     }
 }
+
+/// The sides of today `slicer_relative` takes.
+pub(crate) const RANGES: [&str; 3] = ["last", "next", "this"];
 
 /// The relative-date periods `slicer_relative` takes (the viewer's list).
 pub const PERIODS: [&str; 7] = [
@@ -287,6 +290,8 @@ pub enum Then {
     Clipboard,
     /// Select what `visual.paste` or `visual.duplicate` made ([`crate::canvas::pasted`]).
     SelectPasted,
+    /// What the fields chosen for visuals changed is said ([`crate::fields_dialog::replaced`]).
+    FieldsReplaced,
     /// The answer of one of the Data view's commands ([`crate::data_view::answer`]).
     Data(crate::data_view::Step),
     /// A window of a table's rows past the snapshot's ([`crate::visual_rows::answer`]).
@@ -368,6 +373,8 @@ pub enum Then {
     QuickMade,
     /// The values of the Quick measures dialog's filter column ([`crate::quick_dialog::values_answer`]).
     QuickValues(String),
+    /// How many moments a date column of an axis has ([`crate::date_axis::answer`]).
+    Moments(String, String),
     /// The answer of the DAX query view's Run or Update model ([`crate::dax_query::answer`]).
     DaxQuery(crate::dax_query::Step),
     /// The answer of the TMDL view's Script or Apply ([`crate::tmdl_view::answer`]).
@@ -561,6 +568,8 @@ pub struct App {
     pub(crate) opening: Option<crate::shell::OpenSlot>,
     /// The commands sent and not answered yet: (tag, id, what to do with the answer).
     calls: Vec<(u64, &'static str, Then)>,
+    /// The answers of what ran without a document ([`App::runs_alone`]), taken in at the next frame.
+    alone: Vec<Update>,
     /// The Info page's `file.inspect` and the revision it was read at.
     pub info: Option<Result<Value, String>>,
     info_rev: Option<u64>,
@@ -647,7 +656,11 @@ pub struct App {
     pub words: crate::outline::Places,
     pub placed: Option<Placed>,
     /// What the pointer went down on, until the frame after its release ([`crate::press`]).
+    /// The part in sight of a page brought far nearer.
+    pub(crate) near: crate::near_part::Near,
     pub(crate) press: Option<crate::press::Press>,
+    /// The last frame showed the drawing of something else than the page wanted ([`App::shows_other`]).
+    pub(crate) stands_in: bool,
     /// Where the reader's pointer is over a button, shape or navigator button (hovered or
     /// pressed): the page is drawn with it in that state (`bicraft_render::states`).
     pub pointer: Option<bicraft_render::states::Pointer>,
@@ -718,9 +731,18 @@ pub struct App {
     pub(crate) faceless: bool,
     /// The shell dialog the window waits on ([`crate::dialogs`]).
     pub(crate) asked: std::cell::RefCell<Option<crate::dialogs::Asked>>,
+    /// The path asked for by hand, where the system has no dialog.
+    pub(crate) typed_path: std::cell::RefCell<Option<crate::typed_path::Typed>>,
+    /// The keyboard's order of the page's visuals ([`crate::visual_focus::order`]).
+    pub(crate) stops: std::cell::RefCell<crate::visual_focus::KeptOrder>,
+    /// The data points of the page's visuals ([`crate::point_keys::targets`]).
+    pub(crate) points: std::cell::RefCell<crate::point_keys::KeptTargets>,
     /// New project's name and template while its folder dialog is up.
     new_project_folder: Option<(String, Option<PathBuf>)>,
 }
+
+/// How long a status message stays when nothing else happens, in seconds.
+const LONGEST_STATUS_SECS: f64 = 30.0;
 
 impl App {
     /// A window in language `lang_tag` (also the session's UI language) in `shell`, or in the
@@ -737,6 +759,9 @@ impl App {
             kept if !shell.lang_given && Lang::find(kept).is_some() => kept.to_string(),
             _ => lang_tag.to_string(),
         };
+        if let Some(tell) = &shell.tell_language {
+            tell(&tag);
+        }
         let faces = crate::faces::Faces::new(&shell);
         // the Validation view is gone: a window that was left on it opens the Problems pane
         let problems_wanted = Tab::from_name(&prefs.tab) == Tab::Validation;
@@ -765,6 +790,7 @@ impl App {
             signing_out: None,
             opening: None,
             calls: Vec::new(),
+            alone: Vec::new(),
             info: None,
             info_rev: None,
             output: None,
@@ -807,7 +833,9 @@ impl App {
             shown: None,
             words: Default::default(),
             placed: None,
+            near: crate::near_part::Near::default(),
             press: None,
+            stands_in: false,
             pointer: None,
             gantt: crate::pages::GanttViews::new(),
             scroll: crate::pages::Scrolls::new(),
@@ -840,6 +868,9 @@ impl App {
             wordless: None,
             faceless: false,
             asked: std::cell::RefCell::new(None),
+            typed_path: std::cell::RefCell::new(None),
+            stops: std::cell::RefCell::default(),
+            points: std::cell::RefCell::default(),
             new_project_folder: None,
         }
     }
@@ -1190,6 +1221,11 @@ impl App {
         self.calls.iter().find(|c| among.contains(&c.1)).map(|c| c.0)
     }
 
+    /// The command sent and not answered yet whose answer goes to `then`.
+    pub(crate) fn call_for(&self, then: &Then) -> Option<u64> {
+        self.calls.iter().find(|c| c.2 == *then).map(|c| c.0)
+    }
+
     /// Stops the command `tag` sent, when it can be stopped (`source::CallFlags`): it answers
     /// that it was cancelled.
     pub(crate) fn cancel_call(&self, tag: u64) {
@@ -1198,9 +1234,35 @@ impl App {
         }
     }
 
+    /// Whether command `id` runs without a document, in a session of its own ([`crate::shell::Shell::without_file`]).
+    pub(crate) fn runs_alone(&self, id: &str) -> bool {
+        [crate::options_dialog::NETWORK_PROXY, crate::kept_page::KEPT].contains(&id)
+            && self.worker.is_none()
+            && self.shell.without_file.is_some()
+    }
+
+    /// The snapshot's revision, where others may edit the same session: a server's workspace.
+    pub fn shared_revision(&self) -> Option<u64> {
+        self.workspace()?;
+        self.loaded.as_ref()?.snap.get("revision")?.as_u64()
+    }
+
     /// Runs an engine command on the active document's source; `then` says what to do with the
     /// answer. False when no document is open.
     pub fn run(&mut self, c: Call, then: Then) -> bool {
+        if self.runs_alone(c.id)
+            && let Some(run) = &self.shell.without_file
+        {
+            self.tag = self.tag.saturating_add(1);
+            let result = run(c.id, &c.params);
+            self.calls.push((self.tag, c.id, then));
+            // (answered in the next frame, as a session answers: whoever asked waits for the tag)
+            self.alone.push(Update::Ran {
+                tag: self.tag,
+                result,
+            });
+            return true;
+        }
         if self.worker.is_none() {
             self.error = Some(
                 self.lang
@@ -1213,6 +1275,13 @@ impl App {
         if matches!(c.id, "file.save" | "file.save_as" | "project.new") {
             crate::dax_query::flush(self);
             crate::tmdl_view::flush(self);
+        }
+        let mut c = c;
+        // (what a dialog writes back is what it read when it opened: others may have edited since)
+        if let (Some(read), Some(o)) = (self.cmd.read_at, c.params.as_object_mut())
+            && !o.contains_key(actions::READ_REVISION)
+        {
+            o.insert(actions::READ_REVISION.into(), Value::from(read));
         }
         let Some(w) = &self.worker else {
             return false;
@@ -1235,7 +1304,6 @@ impl App {
         if self.sent.len() >= MAX_SENT {
             self.sent.remove(0);
         }
-        let mut c = c;
         // a password, key or token goes to the session, never into this history
         if [crate::get_data::CREDENTIALS, crate::options_dialog::NETWORK_PROXY].contains(&c.id) {
             for k in ["password", "key", "token", "secret_access_key", "session_token"] {
@@ -1471,6 +1539,7 @@ impl App {
                     self.kept.keep(&l.snap);
                     self.kept.keep(&l.assets);
                 }
+                crate::same_page::keep(self, &l);
                 if let Some(l) = crate::play::hold(self, l) {
                     self.loaded = Some(l);
                 }
@@ -1542,7 +1611,6 @@ impl App {
                     // the viewer's refused-action message: `✕ reason`
                     self.error = Some(format!("✕ {}", said(self.lang, &e)));
                 }
-                crate::phone_filters::answered(self);
             }
             Update::Files(r) => self.files = Some(r),
             Update::Limits { views_per_user } => {
@@ -1586,6 +1654,18 @@ impl App {
                     && let Ok(v) = &result
                 {
                     crate::import_notes::imported(self, v);
+                }
+                // the save would refuse it, much later
+                if let Ok(v) = &result
+                    && let Some(edits) = v.pointer("/legacy_layout/edits").and_then(Value::as_array)
+                {
+                    let edits: Vec<&str> = edits.iter().filter_map(Value::as_str).collect();
+                    self.error = Some(crate::tr!(
+                        self.lang,
+                        "⚠ This file keeps its report in the older layout, which has no place for this edit: saving will be refused. Undo it, or use Save As: the report is then converted. ({edits})",
+                        "⚠ Ce fichier garde son rapport dans l'ancienne mise en page, qui n'a pas de place pour cette modification : l'enregistrement sera refusé. Annulez-la, ou utilisez Enregistrer sous : le rapport est alors converti. ({edits})",
+                        edits = clip(&edits.join("; "), 300)
+                    ));
                 }
                 // what a heat grid changed in the model is said, wherever it was asked
                 if id == crate::heat_grid_ui::COMMAND
@@ -1703,6 +1783,7 @@ impl App {
                     (Then::Macros(step), r) => crate::macros_dialog::answer(self, step, r),
                     (Then::ValueStyles(step), r) => crate::value_styles_dialog::answer(self, step, r),
                     (Then::GroupValues, r) => crate::group_dialog::values_answer(self, r),
+                    (Then::Moments(table, column), r) => crate::date_axis::answer(self, table, column, r),
                     (Then::QuickValues(column), r) => crate::quick_dialog::values_answer(self, column, r),
                     (Then::GetData(step), r) => crate::get_data::answer(self, step, r),
                     (Then::SourceSettings(step), r) => crate::source_settings::answer(self, step, r),
@@ -1742,6 +1823,13 @@ impl App {
                         self.failed = Some((id, text.clone()));
                         self.error = Some(text);
                     }
+                    // tables that came back without their rows
+                    (Then::Nothing, Ok(v)) if matches!(id, "edit.undo" | "edit.redo") => {
+                        let first = v.get("warnings").and_then(|w| w.get(0));
+                        if let Some(why) = first.and_then(Value::as_str) {
+                            self.error = Some(format!("⚠ {}", clip(&said(self.lang, why), 600)));
+                        }
+                    }
                     // the file holds what BIcraft alone draws (G256, docs/dev/right-to-left.md)
                     (Then::Nothing, Ok(v)) if id == "file.save" && self.turned_for_desktop() => {
                         self.status = crate::filter_pane_ui::saved_turned(self.lang, &v);
@@ -1758,6 +1846,7 @@ impl App {
                     (Then::Nothing, Ok(_)) => {}
                     (Then::Clipboard, Ok(v)) => crate::canvas::copied(self, &v),
                     (Then::SelectPasted, Ok(v)) => crate::canvas::pasted(self, &v),
+                    (Then::FieldsReplaced, Ok(v)) => crate::fields_dialog::replaced(self, &v),
                     (Then::QuickMade, Ok(v)) => crate::quick_dialog::made(self, &v),
                     (Then::SelectVisual, Ok(v)) => {
                         if let (Some(page), Some(visual)) = (
@@ -1928,7 +2017,7 @@ impl App {
         if !self.fonts {
             crate::fonts::install(ctx);
             ctx.add_plugin(crate::egui_names::Names);
-            ctx.add_plugin(crate::press::Held::default());
+            ctx.add_plugin(crate::press::Held::new(self.shell.hand.take()));
             #[cfg(test)]
             {
                 ctx.add_plugin(crate::tests::greyed::Greyed::default());
@@ -1966,7 +2055,7 @@ impl App {
             }
         }
         let updates = self.worker.as_ref().map(Worker::poll).unwrap_or_default();
-        for u in updates {
+        for u in std::mem::take(&mut self.alone).into_iter().chain(updates) {
             self.handle(u);
         }
         if self.loaded.is_none() {
@@ -2061,8 +2150,9 @@ impl App {
         }
     }
 
-    /// A status message tells of the document as it was when it came ("Saved automatically"): it
-    /// goes once the document has changed since, but not before it could be read.
+    /// A status message tells of the document as it was when it came ("Saved automatically"): it goes once the document
+    /// has changed since or the user does something else, but not before it could be read, and after a while by itself.
+    /// What a command says of its own progress stays as long as it runs.
     fn age_status(&mut self, ctx: &egui::Context) {
         if self.status.is_empty() {
             self.status_seen = None;
@@ -2080,10 +2170,30 @@ impl App {
                 return;
             }
         };
-        if then == revision {
+        if then == revision && !self.calls.is_empty() {
             return;
         }
-        let left = since + crate::action_words::SHOWN_SECS - now;
+        // (the line of a refresh has a button beside it)
+        let told = self
+            .cmd
+            .told
+            .as_ref()
+            .is_some_and(|(line, _)| *line == self.status);
+        let acts = !told
+            && ctx.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::PointerButton { pressed: true, .. }
+                            | egui::Event::Key { pressed: true, .. }
+                    )
+                })
+            });
+        let stays = match then == revision && !acts {
+            true => LONGEST_STATUS_SECS,
+            false => crate::action_words::SHOWN_SECS,
+        };
+        let left = since + stays - now;
         if left <= 0.0 {
             self.status.clear();
             self.status_seen = None;
@@ -2388,6 +2498,11 @@ impl App {
 
     /// The menus, windows and dialogs over the view.
     fn dialogs(&mut self, ui: &mut egui::Ui) {
+        self.cmd.read_at =
+            match self.cmd.writes_back() || self.form.is_some() || self.panes.format.cf.is_some() {
+                true => self.cmd.read_at.or_else(|| self.shared_revision()),
+                false => None,
+            };
         crate::panes::finish(self, ui.ctx());
         self.popup_ui(ui.ctx());
         crate::rich::windows(self, ui.ctx());
@@ -2476,7 +2591,7 @@ impl App {
                         let w = tw + 24.0 + 22.0 + if *dirty { 12.0 } else { 0.0 };
                         let (r, resp) =
                             ui.allocate_exact_size(Vec2::new(w, DOC_TABS_H - 4.0), Sense::click());
-                        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, name));
+                        crate::widgets::is_tab(&resp, on, name);
                         let p = ui.painter();
                         let shape = CornerRadius {
                             nw: 6,
@@ -2580,6 +2695,7 @@ impl App {
 
     /// The confirmation dialog (DeckCraft's dialog: primary then Cancel, Enter, Escape).
     fn confirm_ui(&mut self, ctx: &egui::Context) {
+        crate::typed_path::show(self, ctx);
         let l = self.lang;
         let Some(c) = self.confirm.clone() else { return };
         let (title, text, ok) = match &c {
@@ -2863,11 +2979,17 @@ impl App {
                 // right to left: search, the theme and Settings, the saved file
                 // the command palette is the editor's (the reading views run no command)
                 if !self.chrome.reading() {
+                    // (Firefox keeps the first for a private window)
+                    let mut shortcut = crate::chord_label::keys("Ctrl+Shift+P", l, right.ctx().os());
+                    if self.caps().reserved_keys {
+                        let also = crate::chord_label::keys("Alt+Q", l, right.ctx().os());
+                        shortcut = format!("{shortcut}, {also}");
+                    }
                     let search = crate::tr!(
                         l,
                         "Search commands ({shortcut})",
                         "Rechercher une commande ({shortcut})",
-                        shortcut = crate::chord_label::keys("Ctrl+Shift+P", l, right.ctx().os())
+                        shortcut
                     );
                     if widgets::icon_toggle(&mut right, Icon::Search, &search, true, self.palette.is_some())
                         .clicked()
@@ -3271,6 +3393,17 @@ impl App {
                     if let Some(s) = crate::canvas::status(self).filter(|_| !narrow) {
                         ui.label(RichText::new(s).font(theme::font(12.0)).color(t.text));
                     }
+                    // a server's workspace nearly full: the next export or upload may be refused
+                    let storage = self.loaded.as_ref().and_then(|x| backstage::storage(&x.snap, l));
+                    if let Some((said, true)) = storage {
+                        let said = crate::tr!(
+                            l,
+                            "Workspace storage nearly full: {said}",
+                            "Stockage de l'espace de travail presque plein : {said}",
+                            said
+                        );
+                        ui.label(RichText::new(said).font(theme::font(12.0)).color(t.text));
+                    }
                     // values read from DirectQuery sources live, not from stored data
                     if self.tab == Tab::Report
                         && !narrow
@@ -3570,7 +3703,12 @@ impl App {
         if !ok && !error.is_empty() {
             tip.push(clip(&error, 300));
         }
-        let text = format!("{} {label}", if ok { "✓" } else { "✕" });
+        let (mark, colour) = match ok {
+            true if !self.prefs.developer && self.said.mistake() => ("⚠", t.warn),
+            true => ("✓", t.ok),
+            false => ("✕", t.err),
+        };
+        let text = format!("{mark} {label}");
         // the mark is for the eye: the words say it (a failure begins with "Failed")
         let label = if self.prefs.developer && !ok {
             crate::tr!(self.lang, "Failed: {what}", "Échec : {what}", what = label)
@@ -3584,7 +3722,7 @@ impl App {
         };
         let place = ("bicraft-last-action", self.said.told());
         let r = crate::keyboard::live_place(ui, place, |ui| {
-            let r = widgets::pill(ui, &text, Some(if ok { t.ok } else { t.err }), false);
+            let r = widgets::pill(ui, &text, Some(colour), false);
             crate::keyboard::live_region(ui.ctx(), r.id, &spoken);
             r
         });
@@ -3714,6 +3852,7 @@ impl App {
         if self.backstage.is_some() {
             let dialog = self.confirm.is_some()
                 || self.connect.is_some()
+                || self.typed_path.borrow().is_some()
                 || self.backstage.as_ref().is_some_and(|b| b.new_name.is_some());
             if dialog {
                 return;
@@ -3743,7 +3882,9 @@ impl App {
         crate::canvas::keys(self, ui);
         // the registry's chords (F5 is `model.refresh`, Delete a selected visual's)
         crate::ribbon::shortcuts(self, ui);
-        let (open, esc) = ui.input(|i| (chord(i, K::O, |m| m.command), i.key_pressed(egui::Key::Escape)));
+        let open = ui.input(|i| chord(i, K::O, |m| m.command));
+        // an open menu or list takes Escape for itself: what is selected stays
+        let esc = crate::keyboard::escape(ui.ctx());
         if open && self.shell.caps.open_files {
             self.keyboard.keyboard = true;
             self.pick_and_open();
@@ -3931,11 +4072,20 @@ impl App {
             .collect()
     }
 
-    /// Whether `visual` of the page shown reads from right to left (the snapshot's `rtl`): what the
-    /// keys and the tooltips call forward is then at the left.
+    /// Whether `visual` of the page shown reads from right to left (the snapshot's `rtl`, or the
+    /// Reading direction of one of BIcraft's visuals): what the keys and the tooltips call forward is
+    /// then at the left.
     pub fn reads_rtl(&self, visual: &str) -> bool {
-        self.rtl_visuals(Some(self.active_page()))
-            .any(|v| v.get("name").and_then(Value::as_str) == Some(visual))
+        let Some(snap) = self.loaded.as_ref().map(|l| &l.snap) else {
+            return false;
+        };
+        let locale = snap.pointer("/ui/language").and_then(Value::as_str);
+        snap.pointer(&format!("/report/pages/{}/visuals", self.active_page()))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|v| v.get("name").and_then(Value::as_str) == Some(visual))
+            .is_some_and(|v| bicraft_render::direction::drawn_turned(v, locale.unwrap_or_default()))
     }
 
     /// Whether a report read from right to left is written turned for Power BI Desktop.
@@ -3950,19 +4100,17 @@ impl App {
 
     /// Whether a visual of the report does.
     fn any_rtl(&self) -> bool {
-        self.rtl_visuals(None).next().is_some()
+        self.rtl_visuals().next().is_some()
     }
 
-    /// The visuals of page `page` (`None`: every page) that read from right to left.
-    fn rtl_visuals(&self, page: Option<usize>) -> impl Iterator<Item = &Value> {
+    /// The visuals of the report that BIcraft's own setting reads from right to left.
+    fn rtl_visuals(&self) -> impl Iterator<Item = &Value> {
         self.loaded
             .as_ref()
             .and_then(|l| l.snap.pointer("/report/pages")?.as_array())
             .into_iter()
             .flatten()
-            .enumerate()
-            .filter(move |(i, _)| page.is_none_or(|p| p == *i))
-            .filter_map(|(_, p)| p.get("visuals")?.as_array())
+            .filter_map(|p| p.get("visuals")?.as_array())
             .flatten()
             .filter(|v| v.get("rtl") == Some(&Value::Bool(true)))
     }
@@ -4056,9 +4204,11 @@ impl App {
         if whole {
             crate::phone_visual::around(self, ui);
         }
-        let focused = crate::focus::loaded(self);
+        let mut focused = crate::focus::loaded(self);
         if focused.is_some() && !whole {
             crate::focus::bar(self, ui);
+            // its buttons change what is drawn in this very frame
+            focused = crate::focus::loaded(self);
         }
         // the phone canvas (View › Mobile layout, or a narrow window): a derived page too
         // (crate::mobile)
@@ -4128,6 +4278,13 @@ impl App {
                 crate::mobile::bezel(ui, rect);
             }
             this.placed = Some(Placed { rect, zoom });
+            // a drawing of something else stands in: the pointer and the controls laid over the page have
+            // nothing to read on it
+            let wanted = live.as_ref().map_or_else(|| this.view_now(), |l| l.1);
+            let shown = this.shown.as_ref();
+            let other = shown.is_some_and(|(k, _)| this.shows_other(k, page, wanted));
+            this.stands_in = other;
+            let aside = this.shown.take_if(|_| other);
             crate::flash::paint(this, ui, rect, zoom);
             crate::last_state::paint(this, ui, rect, zoom);
             this.page_input(ui, &resp, rect, zoom);
@@ -4140,6 +4297,9 @@ impl App {
             if real.is_none() {
                 crate::rich::canvas(this, ui, &resp, rect, zoom);
                 crate::empty_state::page(this, ui, rect);
+            }
+            if this.shown.is_none() {
+                this.shown = aside;
             }
             if let Some(r) = real {
                 this.loaded = r;
@@ -4287,6 +4447,21 @@ impl App {
         ));
     }
 
+    /// The view the page is drawn as: the focus mode's or the phone layout's, 0 for the page itself.
+    fn view_now(&self) -> u64 {
+        crate::focus::view_key(self)
+            .or_else(|| crate::mobile::view_key(self))
+            .unwrap_or(0)
+    }
+
+    /// Whether the drawing `k` is of something else than page `page` as `view`: another page, or the page
+    /// where a visual is enlarged or the phone layout is wanted, or the reverse. A resize's live drawing is
+    /// the page itself.
+    fn shows_other(&self, k: &Key, page: usize, view: u64) -> bool {
+        let itself = |v: u64| v == 0 || crate::canvas::is_live_view(self, v);
+        k.page != page || (k.view != view && !(itself(k.view) && itself(view)))
+    }
+
     fn draw_page(&mut self, ui: &egui::Ui, loaded: &Loaded, page: usize, rect: Rect, scale: f32) {
         self.draw_page_view(ui, loaded, page, rect, scale, None);
     }
@@ -4314,10 +4489,7 @@ impl App {
                 shadow,
             );
         }
-        let view = view
-            .or_else(|| crate::focus::view_key(self))
-            .or_else(|| crate::mobile::view_key(self))
-            .unwrap_or(0);
+        let view = view.unwrap_or_else(|| self.view_now());
         // a phone's page is one long picture: no higher than its graphics take
         let whole_scale = scale;
         let scale = if crate::phone::reads(self, ui.ctx()) {
@@ -4334,6 +4506,15 @@ impl App {
         } else {
             scale
         };
+        // a page far larger than the window, where nothing else draws it: whole as the window would hold it, then
+        // sharp where it is read
+        let near = crate::near_part::base(
+            self,
+            ui,
+            rect,
+            rect.size() * ui.ctx().pixels_per_point() / whole_scale,
+        );
+        let scale = near.map_or(scale, |s| scale.min(s));
         let pointer = self.pointer.clone();
         // the tables' rows past the snapshot's: the windows the reader scrolled to (#35)
         let further = crate::visual_rows::update(self, page);
@@ -4438,16 +4619,24 @@ impl App {
                     let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
                     let at = if k == key && scale == whole_scale {
                         texel_rect(rect, [img.width, img.height], ui.ctx().pixels_per_point())
+                    } else if self.shows_other(&k, page, view) {
+                        let own = own_shape(rect, [img.width, img.height]);
+                        if own != rect {
+                            ui.painter().rect_filled(rect, 0.0, ground_of(&img));
+                        }
+                        own
                     } else {
                         rect
                     };
                     ui.painter().image(t.id(), at, uv, Color32::WHITE);
                 }
-                if k == key && crate::phone_tiles::wanted(self, ui) {
-                    let sharp = Key::new(key.seq, key.page, whole_scale);
+                let tiles = crate::phone_tiles::wanted(self, ui);
+                if near.is_none() {
+                    self.near = crate::near_part::Near::default();
+                }
+                if k == key && (tiles || near.is_some()) {
                     let sharp = Key {
-                        scale_milli: sharp.scale_milli,
-                        pointer: 0,
+                        scale_milli: Key::new(key.seq, key.page, whole_scale).scale_milli,
                         ..key
                     };
                     let with = crate::phone_tiles::With {
@@ -4455,7 +4644,12 @@ impl App {
                         scroll: &scroll,
                         further: &further,
                     };
-                    crate::phone_tiles::draw(self, ui, loaded, sharp, rect, &with);
+                    if tiles {
+                        let sharp = Key { pointer: 0, ..sharp };
+                        crate::phone_tiles::draw(self, ui, loaded, sharp, rect, &with);
+                    } else {
+                        crate::near_part::draw(self, ui, loaded, sharp, rect, &with);
+                    }
                 }
                 // a black page on the black high-contrast canvas: its edge outlined
                 if self.prefs.theme == Brightness::HighContrast {
@@ -4550,6 +4744,17 @@ impl App {
             }
             // (the list of a visual of a page left since the press has nowhere to open)
             HitAction::Popup(_) if crate::press::page_left(self) => None,
+            // the Filter button over a table: the Filters pane, on that table
+            HitAction::Popup(spec) if spec.get("kind").and_then(Value::as_str) == Some("filters") => {
+                let of = |k: &str| spec.get(k).and_then(Value::as_str).map(str::to_string);
+                if crate::panes::filters_offered(self)
+                    && let (Some(page), Some(visual)) = (of("page"), of("visual"))
+                {
+                    self.cmd.visual = Some(crate::ribbon::VisualSel { page, visual });
+                    crate::panes::open_pane(self, crate::panes::Pane::Filters);
+                }
+                None
+            }
             HitAction::Popup(spec) => {
                 self.popup = Some(Popup::new(spec.clone(), screen));
                 None
@@ -4697,6 +4902,10 @@ impl App {
                 crate::focus::end_spotlight(self);
                 return;
             }
+            // a finger that stopped the page is no tap on what was under it
+            if crate::phone::stopped(self) {
+                return;
+            }
             if crate::phone_visual::tapped(self, ui.ctx(), pos) {
                 return;
             }
@@ -4717,14 +4926,25 @@ impl App {
 
     fn popup_ui(&mut self, ctx: &egui::Context) {
         let l = self.lang;
+        // the sort menu of a table, whose entries the visual's own menu has
+        let sorts = self.popup.as_mut().and_then(|p| {
+            let sort = p.spec.get("kind").and_then(Value::as_str) == Some("sort");
+            let visual = p.spec.get("visual").and_then(Value::as_str).filter(|_| sort)?;
+            Some((visual.to_string(), p.at, std::mem::take(&mut p.fresh)))
+        });
+        if let Some((visual, at, fresh)) = sorts {
+            if !crate::focus::sort_popup(self, ctx, &visual, at, fresh) {
+                self.popup = None;
+            }
+            return;
+        }
         crate::phone::listed(self);
         // (in a window as narrow as a phone: a sheet at its foot, for a thumb)
         let sheet = crate::phone::reads(self, ctx);
         // a dropdown slicer's list is a group named after the slicer (G173)
         let slicer_name = self.popup.as_ref().and_then(|p| {
             let v = p.spec.get("visual").and_then(Value::as_str)?;
-            let (_, stops) = crate::visual_focus::order(self)?;
-            Some(stops.into_iter().find(|s| s.name == v)?.label)
+            crate::visual_focus::label_of(self, v)
         });
         // a dropdown slicer's list: its items as the page drawn last gives them (the windows of
         // values read since it opened), and what the app reads of the slicer
@@ -4850,10 +5070,11 @@ impl App {
                     "relative" => {
                         ui.horizontal(|ui| {
                             egui::ComboBox::from_id_salt("bicraft-rel-range")
-                                .selected_text(p.range.clone())
+                                .selected_text(crate::outline::range(l, &p.range))
                                 .show_ui(ui, |ui| {
-                                    for r in ["last", "next", "this"] {
-                                        ui.selectable_value(&mut p.range, r.to_string(), r);
+                                    for r in RANGES {
+                                        let said = crate::outline::range(l, r);
+                                        ui.selectable_value(&mut p.range, r.to_string(), said);
                                     }
                                 })
                                 .response
@@ -4863,10 +5084,11 @@ impl App {
                             )
                             .accessible_name(l.t("How many", "Combien"));
                             egui::ComboBox::from_id_salt("bicraft-rel-period")
-                                .selected_text(p.period.clone())
+                                .selected_text(crate::outline::period(l, &p.period))
                                 .show_ui(ui, |ui| {
                                     for r in PERIODS {
-                                        ui.selectable_value(&mut p.period, r.to_string(), r);
+                                        let said = crate::outline::period(l, r);
+                                        ui.selectable_value(&mut p.period, r.to_string(), said);
                                     }
                                 })
                                 .response
@@ -4922,8 +5144,11 @@ impl App {
         }
         if let Some(a) = send {
             // a sheet stays for the next value: it is closed by its button, or a tap beside it
-            let stays = sheet && a.get("action").and_then(Value::as_str) == Some("slicer_toggle");
-            if !stays || single {
+            let did = a.get("action").and_then(Value::as_str);
+            // (an item opened or closed chooses nothing: the list stays to choose in it)
+            let opened = did == Some("slicer_open");
+            let stays = sheet && did == Some("slicer_toggle");
+            if !opened && (!stays || single) {
                 self.popup = None;
             }
             self.interact(a);
@@ -5096,6 +5321,25 @@ pub fn clip(s: &str, n: usize) -> String {
         let mut t: String = s.chars().take(n.saturating_sub(1)).collect();
         t.push('…');
         t
+    }
+}
+
+/// The largest place in `rect` with the shape of a picture of `px` pixels, at its middle; `rect` itself
+/// when that is its shape, but for the pixels a side is rounded to.
+fn own_shape(rect: Rect, px: [u32; 2]) -> Rect {
+    let size = Vec2::new(px[0].max(1) as f32, px[1].max(1) as f32);
+    let (x, y) = (rect.width() / size.x, rect.height() / size.y);
+    if (x / y - 1.0).abs() < 0.02 {
+        return rect;
+    }
+    Rect::from_center_size(rect.center(), size * x.min(y))
+}
+
+/// The colour at the corner of a page's picture: the page's own.
+fn ground_of(img: &bicraft_render::PageImage) -> Color32 {
+    match img.rgba.first_chunk::<4>() {
+        Some([r, g, b, a]) => Color32::from_rgba_premultiplied(*r, *g, *b, *a),
+        None => Color32::WHITE,
     }
 }
 

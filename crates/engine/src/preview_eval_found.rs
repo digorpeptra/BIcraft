@@ -1,5 +1,5 @@
 //! What the aggregations that need every value of a group (a median, a percentile, a deviation, a
-//! sum of doubles) read from the rows of each value (`docs/dev/storage-engine.md`, "Rows per value";
+//! sum of doubles) read from the rows of each value (`docs/dev/engine.md`, "Rows per value, medians and percentiles";
 //! G490): a histogram, or lists where most of its places would be empty.
 //! Role: aggregate column value (fast-path)
 //!
@@ -95,48 +95,124 @@ impl Numbers {
     }
 
     pub(super) fn held(&self, g: usize) -> usize {
-        self.values.group(g).len()
+        self.values.held(g)
     }
 
-    /// The median or the percentile `agg` of group `g`, as [`spread`] computes it.
-    fn result(&self, agg: Agg, g: usize) -> Result<V, Fail> {
-        let held = self.values.group(g);
-        if held.is_empty() {
-            return Ok(V::Blank);
-        }
-        let two = |k: usize| scan::nth(held, k);
-        match agg {
-            Agg::Median => {
-                let odd = held.len() % 2 == 1;
-                let Some((a, b)) = two(held.len().saturating_sub(1) / 2) else {
-                    return super::internal();
-                };
-                if self.currency {
-                    let x = match odd {
-                        true => Some(i128::from(a)),
-                        false => currency::div_wide(i128::from(a).saturating_add(i128::from(b)), 2),
-                    };
-                    return Ok(V::amount_of(x)?);
-                }
-                let (a, b) = (of_ordered_bits(a), of_ordered_bits(b));
-                Ok(V::Num(if odd { a } else { (a + b) / 2.0 }))
-            }
-            Agg::Percentile(nth) => {
-                let Some((row, part)) = nth.place(held.len() as u64) else {
-                    return nth.out_of_range();
-                };
-                let Some((a, b)) = usize::try_from(row).ok().and_then(two) else {
-                    return nth.out_of_range();
-                };
-                let number = |x: i64| match self.currency {
-                    true => as_num(&CellValue::Decimal(x)).unwrap_or(0.0),
-                    false => of_ordered_bits(x),
-                };
-                Ok(V::Num(Nth::between(number(a), number(b), part)))
-            }
-            _ => super::internal(),
-        }
+    /// The median or the percentile `agg` of the groups `of` together, as [`spread`] computes it.
+    pub(super) fn result(&self, agg: Agg, of: &[usize]) -> Result<V, Fail> {
+        let mut lists: Vec<&[i64]> = Vec::with_capacity(of.len());
+        of.iter().for_each(|g| self.values.lists(*g, &mut lists));
+        let held = lists.iter().map(|l| l.len()).sum::<usize>() as u64;
+        let two = placed(agg, held)?.and_then(|k| scan::nth_of(&lists, usize::try_from(k).ok()?));
+        told(agg, self.currency, held, two)
     }
+}
+
+/// Among `rows` rows in the order of their numbers, the place of the one that the median or the percentile `agg` is at, or just
+/// after; `None`: there are no rows.
+fn placed(agg: Agg, rows: u64) -> Result<Option<u64>, Fail> {
+    match agg {
+        _ if rows == 0 => Ok(None),
+        Agg::Median => Ok(Some(rows.saturating_sub(1) / 2)),
+        Agg::Percentile(nth) => match nth.place(rows) {
+            Some((row, _)) => Ok(Some(row)),
+            None => nth.out_of_range(),
+        },
+        _ => super::internal(),
+    }
+}
+
+/// The median or the percentile `agg` of `rows` rows, `two` the number at its place ([`placed`]) and the one after it: amounts in
+/// units (`currency`), or doubles ([`ordered_bits`]).
+fn told(agg: Agg, currency: bool, rows: u64, two: Option<(i64, i64)>) -> Result<V, Fail> {
+    if rows == 0 {
+        return Ok(V::Blank);
+    }
+    match agg {
+        Agg::Median => {
+            let odd = rows % 2 == 1;
+            let Some((a, b)) = two else {
+                return super::internal();
+            };
+            if currency {
+                let x = match odd {
+                    true => Some(i128::from(a)),
+                    false => currency::div_wide(i128::from(a).saturating_add(i128::from(b)), 2),
+                };
+                return Ok(V::amount_of(x)?);
+            }
+            let (a, b) = (of_ordered_bits(a), of_ordered_bits(b));
+            Ok(V::Num(if odd { a } else { (a + b) / 2.0 }))
+        }
+        Agg::Percentile(nth) => {
+            let (Some((_, part)), Some((a, b))) = (nth.place(rows), two) else {
+                return nth.out_of_range();
+            };
+            let number = |x: i64| match currency {
+                true => as_num(&CellValue::Decimal(x)).unwrap_or(0.0),
+                false => of_ordered_bits(x),
+            };
+            Ok(V::Num(Nth::between(number(a), number(b), part)))
+        }
+        _ => super::internal(),
+    }
+}
+
+/// Codes of a column from which the median of the rows counted for each is looked for by every worker.
+const MANY_CODES: usize = limit(1 << 16, 64);
+
+/// [`spread`] of the rows that `counts` has for each code: a median or a percentile over many of them is selected on every
+/// thread, without a list of them all.
+pub(in crate::preview::general) fn spread_of(
+    agg: Agg,
+    d: &ColData,
+    nums: Option<&[Option<f64>]>,
+    counts: &[u64],
+) -> Result<V, Fail> {
+    let part = match agg {
+        Agg::Median => Some(0.5),
+        Agg::Percentile(nth) => Some(f64::from_bits(nth.k)),
+        _ => None,
+    };
+    let Some(part) = part.filter(|_| counts.len() >= MANY_CODES) else {
+        return spread(agg, d, nums, held_codes(counts));
+    };
+    // (a number whose place or sum these integers do not tell, as in [`Engine::numbers_by_group`])
+    let (other, whole) = (AtomicBool::new(false), d.kinds().2);
+    let item = |code: usize| {
+        let rows = counts.get(code).copied().filter(|n| *n > 0)?;
+        let x = match nums {
+            Some(nums) => {
+                let x = nums.get(code).copied().flatten()?;
+                if is_other(x, whole) {
+                    other.store(true, Relaxed);
+                }
+                ordered_bits(x)
+            }
+            None => match d.values.cell(code).as_ref() {
+                CellValue::Decimal(x) => *x,
+                CellValue::Null => return None,
+                _ => {
+                    other.store(true, Relaxed);
+                    return None;
+                }
+            },
+        };
+        Some((x, rows))
+    };
+    let place = |rows: u64| placed(agg, rows).ok().flatten();
+    let found = scan::nth_counted(counts.len(), item, part, place);
+    if other.into_inner() {
+        return spread(agg, d, nums, held_codes(counts));
+    }
+    let (rows, two) = found.ok_or_else(|| Fail::Unsupported("a storage scan failed".into()))?;
+    told(agg, nums.is_none(), rows, two)
+}
+
+/// Whether the integers that order doubles ([`ordered_bits`]) do not tell the place of `x` or its sum with another number: a NaN, a negative
+/// zero, a whole number past 2^52 where the column holds some (`whole`).
+fn is_other(x: f64, whole: bool) -> bool {
+    x.is_nan() || (x == 0.0 && x.is_sign_negative()) || (whole && x.abs() > WHOLE)
 }
 
 /// Whether lists of the values each group holds cost less than a histogram of `groups` groups by
@@ -217,12 +293,31 @@ impl Engine<'_, '_> {
             scan::grouped_values(sel, key, d.codes.col(), |code| {
                 of.get(code as usize).copied().flatten()
             })
+        } else if groups == 1
+            && let Some(held) = d.derived.get().reals.get().cloned().flatten()
+            && held.rows() == rows
+            && held.keeps_every_row()
+            && (!whole || held.under(52))
+        {
+            // (one cell of numbers that their sums read one a row: no table of the column's values is looked into)
+            scan::kept_values(sel, |from, len, some, out| {
+                let mut numbers = Vec::with_capacity(len);
+                let read = match some {
+                    None => held.rows_at(from, len, &mut numbers),
+                    Some(some) => {
+                        held.gather_rows(from, len, some, &mut numbers);
+                        numbers.as_slice()
+                    }
+                };
+                let present = read.iter().filter_map(|x| scan::RealValues::present(*x));
+                out.extend(present.map(ordered_bits));
+            })
         } else {
             let of = self.nums(c)?;
             let other = AtomicBool::new(false);
             let values = scan::grouped_values(sel, key, d.codes.col(), |code| {
                 let x = of.get(code as usize).copied().flatten()?;
-                if x.is_nan() || (x == 0.0 && x.is_sign_negative()) || (whole && x.abs() > WHOLE) {
+                if is_other(x, whole) {
                     other.store(true, Relaxed);
                 }
                 Some(ordered_bits(x))
@@ -412,7 +507,7 @@ impl Engine<'_, '_> {
                 *c = c.saturating_add(n);
             }
         }
-        spread(agg, d, nums, held_codes(&counts))
+        spread_of(agg, d, nums, &counts)
     }
 }
 
@@ -447,9 +542,9 @@ fn result(agg: Agg, d: &ColData, nums: Option<&[Option<f64>]>, acc: &Acc, g: usi
         Acc::Hist(h, _) if agg.is_deviation() && nums.is_some() => {
             spread(agg, d, nums, (0u32..).zip(h.group(g).iter().copied()))
         }
-        Acc::Hist(h, _) => spread(agg, d, nums, held_codes(h.group(g))),
+        Acc::Hist(h, _) => spread_of(agg, d, nums, h.group(g)),
         Acc::Counts(k, _) => spread(agg, d, nums, k.group(g)),
-        Acc::Numbers(x, _) => x.result(agg, g),
+        Acc::Numbers(x, _) => x.result(agg, &[g]),
         _ => super::internal(),
     }
 }

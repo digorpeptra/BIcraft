@@ -49,6 +49,33 @@ pub struct Client {
     pub access: String,
 }
 
+/// The language of the window, which a server writes the words of the visuals in (docs/dev/server-mode.md, "The
+/// reader's language"): said with every request, as the browser app says its reader's.
+static LANGUAGE: Mutex<String> = Mutex::new(String::new());
+
+/// The window speaks the language of `tag`.
+pub fn say_language(tag: &str) {
+    let plain = tag.len() <= 40 && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let mut l = LANGUAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    l.clear();
+    if plain {
+        l.push_str(tag);
+    }
+}
+
+/// `r` with the window's language, when it has one.
+fn in_language<B>(r: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
+    let tag = LANGUAGE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if tag.is_empty() {
+        r
+    } else {
+        r.header("X-Bicraft-Language", tag)
+    }
+}
+
 fn agent(timeout: Option<Duration>) -> ureq::Agent {
     bicraft_env::authority::http_agent(config(timeout))
 }
@@ -174,7 +201,7 @@ impl Client {
     }
 
     fn get(&self, url: &str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
-        let r = self.agent.get(url);
+        let r = in_language(self.agent.get(url));
         match &self.auth {
             Some(a) => r.header("Authorization", a),
             None => r,
@@ -186,7 +213,7 @@ impl Client {
     }
 
     fn post_on(&self, agent: &ureq::Agent, url: &str) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
-        let r = agent.post(url);
+        let r = in_language(agent.post(url));
         match &self.auth {
             Some(a) => r.header("Authorization", a),
             None => r,
@@ -216,7 +243,7 @@ impl Client {
     }
 
     /// [`Client::command`], stopped when `stop` is raised: its connection, its own, is closed, the
-    /// server stops that command (docs/dev/web-deployment.md, "Cancellation") and the answer is
+    /// server stops that command (docs/dev/web-deployment.md, "Cancelling and progress") and the answer is
     /// [`bicraft_engine::CANCELLED`].
     pub fn command_until(&self, id: &str, params: &Value, stop: &AtomicBool) -> Result<Value, String> {
         let stopped = || Err(bicraft_engine::CANCELLED.to_string());

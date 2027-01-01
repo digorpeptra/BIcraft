@@ -338,6 +338,9 @@ impl Scale {
         if magnitude == 1.0 {
             return Ok(Scale::One);
         }
+        if let Some(power) = power_of_ten(magnitude) {
+            return Ok(Scale::Multiply(power));
+        }
         let inverse = 1.0 / magnitude;
         let rounded = inverse.round();
         if magnitude < 1.0 && (inverse - rounded).abs() <= 1e-9 * rounded && rounded < 1e18 {
@@ -375,6 +378,13 @@ impl Scale {
             (Some(r), _) => CellValue::Real(r),
         })
     }
+}
+
+/// The power of ten that `magnitude` is one divided by (1 / 1e-18 as doubles is not 10^18).
+pub(crate) fn power_of_ten(magnitude: f64) -> Option<i64> {
+    (1..=18)
+        .map(|k| 10i64.pow(k))
+        .find(|p| 1.0 / *p as f64 == magnitude)
 }
 
 /// Converts a physical value to the column's logical type.

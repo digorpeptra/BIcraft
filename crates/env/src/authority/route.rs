@@ -7,14 +7,14 @@
 //! asked for in absolute form (RFC 9112, 3.2.2), as curl does: proxies often open tunnels to port 443
 //! only. When the client's resolver gave the addresses to ask for (a server's connectors, whose rule is on
 //! addresses: `bicraft_data::reach`), the tunnel goes to one of them, for `http` too, so the proxy does
-//! not look the name up again. The sign-in is sent to the proxy alone, never to the server.
+//! not look the name up again. The sign-in ([`super::sign_in`]) is sent to the proxy alone, never to the
+//! server. A SOCKS proxy ([`super::socks`]) opens a connection for `http` as for `https`.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::sync::Arc;
 use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use ureq::config::Config;
@@ -27,16 +27,23 @@ use ureq::unversioned::transport::{
     Transport, TransportAdapter,
 };
 
-use super::{client_config, hint, in_time, narrow_config};
+use super::sign_in::{Again, SignIn};
+use super::{client_config, hint, in_time, narrow_config, socks};
 use crate::deadline;
-use crate::proxy::{self, PASSWORD, Proxy, USER};
+use crate::proxy::{self, Proxy, Socks};
 
 /// Longest answer to a `CONNECT` and longest first line of a request (bytes).
 const MAX_HEAD: usize = 64 * 1024;
 /// Most addresses of one name a proxy is asked for.
 const MAX_ASKED: usize = 3;
+/// Most times a request is sent for its sign-in on a proxy: the plain one, NTLM's two messages, or a
+/// Digest nonce renewed.
+const MAX_ROUNDS: usize = 4;
+/// Longest request kept to be sent again after a proxy asked for a sign-in, and longest text it says so with.
+const MAX_AGAIN: usize = 8 * 1024 * 1024;
+const MAX_REFUSAL: usize = 1024 * 1024;
 
-fn other(why: impl Into<String>) -> ureq::Error {
+pub(super) fn other(why: impl Into<String>) -> ureq::Error {
     ureq::Error::Other(why.into().into())
 }
 
@@ -100,7 +107,22 @@ impl Resolver for Names {
         if set.of(https, uri.host().unwrap_or_default()).is_some() {
             return Ok(self.empty());
         }
-        self.0.resolve(uri, config, timeout)
+        self.0.resolve(uri, config, timeout).map_err(unscripted)
+    }
+}
+
+/// `e`, of a server reached without a proxy, with what to do where the system names its proxy by a script. What ran out
+/// of time stays what it is: its caller tells it apart.
+fn unscripted(e: ureq::Error) -> ureq::Error {
+    let (kind, text) = match &e {
+        ureq::Error::Io(io) => (io.kind(), io.to_string()),
+        ureq::Error::HostNotFound => (ErrorKind::NotFound, e.to_string()),
+        ureq::Error::ConnectionFailed => (ErrorKind::ConnectionRefused, e.to_string()),
+        _ => return e,
+    };
+    match crate::system_proxy::script() {
+        Some(why) => ureq::Error::Io(std::io::Error::new(kind, format!("{text} ({why})"))),
+        None => e,
     }
 }
 
@@ -154,7 +176,10 @@ impl Route {
             false => proxy::current().map_err(other)?,
         };
         let tcp = match set.of(https, details.uri.host().unwrap_or_default()) {
-            None => socket(details)?,
+            None => socket(details).map_err(|e| match self.direct {
+                true => e,
+                false => unscripted(e),
+            })?,
             Some(p) => through(p, details)?,
         };
         if !https {
@@ -210,6 +235,33 @@ fn with<'a>(
         run_connector: Arc::clone(&details.run_connector),
         register_shutdown: Arc::clone(&details.register_shutdown),
     }
+}
+
+/// Makes another connection to the proxy, once the first one's `details` are gone.
+type Dial = Box<dyn Fn(NextTimeout) -> Result<Box<dyn Transport>, ureq::Error> + Send + Sync>;
+
+fn dial_later(p: &Proxy, d: &ConnectionDetails) -> Dial {
+    let (p, uri, config) = (p.clone(), d.uri.clone(), d.config.clone());
+    let (request_level, now) = (d.request_level, d.now);
+    let current_time = Arc::clone(&d.current_time);
+    let run_connector = Arc::clone(&d.run_connector);
+    let register_shutdown = Arc::clone(&d.register_shutdown);
+    Box::new(move |timeout| {
+        let resolver = DefaultResolver::default();
+        let details = ConnectionDetails {
+            uri: &uri,
+            addrs: resolver.empty(),
+            config: &config,
+            request_level,
+            resolver: &resolver,
+            now,
+            timeout,
+            current_time: Arc::clone(&current_time),
+            run_connector: Arc::clone(&run_connector),
+            register_shutdown: Arc::clone(&register_shutdown),
+        };
+        dial(&p, &details)
+    })
 }
 
 /// A socket to one of the addresses of `details`, whose waits end when the command does.
@@ -292,25 +344,44 @@ impl Transport for Looking {
 fn through(p: &Proxy, details: &ConnectionDetails) -> Result<Box<dyn Transport>, ureq::Error> {
     let host = details.uri.host().unwrap_or_default();
     let port = details.uri.port_u16();
-    if !details.needs_tls() && details.addrs.is_empty() {
+    if !details.needs_tls() && details.addrs.is_empty() && p.socks.is_none() {
         let at = port.map_or_else(|| host.to_string(), |port| format!("{host}:{port}"));
         return Ok(Box::new(Forward {
             inner: dial(p, details)?,
-            head: Some(Head {
-                origin: format!("http://{at}"),
-                sign_in: sign_in(p),
-            }),
+            origin: format!("http://{at}"),
+            sign_in: SignIn::new(p)?,
+            request: Vec::new(),
+            started: false,
             heard: false,
+            rounds: 1,
             proxy: p.clone(),
+            dial: dial_later(p, details),
         }));
     }
     let port = port.unwrap_or(if details.needs_tls() { 443 } else { 80 });
-    if details.addrs.is_empty() {
-        return tunnel(p, &format!("{host}:{port}"), details).map_err(|(e, _)| e);
+    let open = |host: &str, port: u16| match p.socks {
+        Some(_) => by_socks(p, host, port, details),
+        None => tunnel(p, &format!("{host}:{port}"), details),
+    };
+    let looked_up;
+    let addrs = match p.socks {
+        // `socks5://`: this machine finds the name, as curl does
+        Some(Socks { finds_names: false }) if details.addrs.is_empty() && proxy::literal(host).is_none() => {
+            looked_up = Lookup::default().resolve(details.uri, details.config, details.timeout)?;
+            &looked_up
+        }
+        _ => &details.addrs,
+    };
+    if addrs.is_empty() {
+        return open(host, port).map_err(|(e, _)| e);
     }
     let mut last = ureq::Error::HostNotFound;
-    for a in details.addrs.iter().take(MAX_ASKED) {
-        match tunnel(p, &a.to_string(), details) {
+    for a in addrs.iter().take(MAX_ASKED) {
+        let ip = match a.ip() {
+            std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+            ip => ip.to_string(),
+        };
+        match open(&ip, a.port()) {
             Ok(t) => return Ok(t),
             Err((e, again)) => {
                 last = e;
@@ -350,12 +421,86 @@ fn dial(p: &Proxy, details: &ConnectionDetails) -> Result<Box<dyn Transport>, ur
     Ok(Box::new(Tunnel(tls)))
 }
 
-/// `Proxy-Authorization`'s line (RFC 7617, UTF-8), when there is a sign-in.
-fn sign_in(p: &Proxy) -> String {
-    p.login.as_ref().map_or_else(String::new, |l| {
-        let pair = base64::prelude::BASE64_STANDARD.encode(format!("{}:{}", l.user, l.password));
-        format!("Proxy-Authorization: Basic {pair}\r\n")
-    })
+/// The connection to `host` that the SOCKS proxy `p` opens; an error with whether another address of the name
+/// may do.
+fn by_socks(
+    p: &Proxy,
+    host: &str,
+    port: u16,
+    details: &ConnectionDetails,
+) -> Result<Box<dyn Transport>, (ureq::Error, bool)> {
+    let mut io = TransportAdapter::new(
+        dial(p, details).map_err(|e| (e, false))?,
+        Arc::clone(&details.current_time),
+    );
+    io.set_timeout(details.timeout);
+    match socks::connect(&mut io, p.login.as_ref(), host, port) {
+        Ok(()) => Ok(Box::new(Tunnel(io.into_inner()))),
+        Err(e) => {
+            // (a cancelled command, or its time over, stays what it is)
+            let ours = matches!(
+                e.kind(),
+                ErrorKind::InvalidData | ErrorKind::HostUnreachable | ErrorKind::UnexpectedEof
+            );
+            if !ours {
+                return Err((e.into(), false));
+            }
+            let again = e.kind() == ErrorKind::HostUnreachable;
+            let why = match e.kind() {
+                ErrorKind::UnexpectedEof => "it ended the conversation".to_string(),
+                _ => e.to_string(),
+            };
+            let at = p.at();
+            Err((
+                other(format!(
+                    "no connection to {host}:{port} through the proxy {at} ({why})"
+                )),
+                again,
+            ))
+        }
+    }
+}
+
+/// The head of an answer, read a byte at a time from the transport's buffer: what follows it is not taken.
+fn read_head(io: &mut TransportAdapter, p: &Proxy) -> Result<String, ureq::Error> {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut byte = [0u8];
+        let n = io.read(&mut byte)?;
+        if n == 0 || head.len() >= MAX_HEAD {
+            return Err(other(format!(
+                "the proxy {} that {} names did not answer as an HTTP proxy does",
+                p.at(),
+                p.setting
+            )));
+        }
+        head.extend_from_slice(&byte);
+    }
+    Ok(String::from_utf8_lossy(&head).into_owned())
+}
+
+/// The value of a header in the head of an answer.
+fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines()
+        .filter_map(|l| l.split_once(':'))
+        .find_map(|(n, v)| n.trim().eq_ignore_ascii_case(name).then(|| v.trim()))
+}
+
+/// The length of the text after a 407's head, when the connection goes on after it.
+fn goes_on(head: &str, p: &Proxy) -> Result<usize, ureq::Error> {
+    let closes = ["connection", "proxy-connection"]
+        .iter()
+        .filter_map(|n| header(head, n))
+        .any(|v| v.to_ascii_lowercase().contains("close"));
+    header(head, "content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| !closes && *n <= MAX_REFUSAL)
+        .ok_or_else(|| {
+            other(format!(
+                "the proxy {} ends the connection its NTLM sign-in began on",
+                p.at()
+            ))
+        })
 }
 
 /// A tunnel to `target` (`host:port`); an error with whether another address of the name may do.
@@ -365,44 +510,54 @@ fn tunnel(
     details: &ConnectionDetails,
 ) -> Result<Box<dyn Transport>, (ureq::Error, bool)> {
     let stop = |e: ureq::Error| (e, false);
-    let mut io = TransportAdapter::new(dial(p, details).map_err(stop)?, Arc::clone(&details.current_time));
-    io.set_timeout(details.timeout);
-    let ask = format!(
-        "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{}\r\n",
-        sign_in(p)
-    );
-    io.write_all(ask.as_bytes()).map_err(|e| stop(e.into()))?;
-    let mut head = Vec::new();
-    // a byte at a time from the transport's buffer: what follows the head is the server's
-    while !head.ends_with(b"\r\n\r\n") {
-        let mut byte = [0u8];
-        let n = io.read(&mut byte).map_err(|e| stop(e.into()))?;
-        if n == 0 || head.len() >= MAX_HEAD {
-            return Err(stop(other(format!(
-                "the proxy {} that {} names did not answer as an HTTP proxy does",
-                p.at(),
-                p.setting
-            ))));
+    let connection = || -> Result<TransportAdapter, ureq::Error> {
+        let mut io = TransportAdapter::new(dial(p, details)?, Arc::clone(&details.current_time));
+        io.set_timeout(details.timeout);
+        Ok(io)
+    };
+    let mut io = connection().map_err(stop)?;
+    let mut sign_in = SignIn::new(p).map_err(stop)?;
+    for _ in 0..MAX_ROUNDS {
+        let line = sign_in.line("CONNECT", target).map_err(stop)?;
+        let ask = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{line}\r\n");
+        io.write_all(ask.as_bytes()).map_err(|e| stop(e.into()))?;
+        let head = read_head(&mut io, p).map_err(stop)?;
+        match status(head.as_bytes()) {
+            Some(200..=299) => return Ok(Box::new(Tunnel(io.into_inner()))),
+            Some(407) => match sign_in.refused(&head).map_err(stop)? {
+                Again::Anywhere => io = connection().map_err(stop)?,
+                Again::Here => {
+                    let n = goes_on(&head, p).map_err(stop)?;
+                    let mut text = vec![0u8; n];
+                    io.read_exact(&mut text).map_err(|e| stop(e.into()))?;
+                }
+            },
+            Some(s @ 502..=504) => {
+                return Err((
+                    other(format!(
+                        "the proxy {} could not reach {target} (HTTP {s})",
+                        p.at()
+                    )),
+                    true,
+                ));
+            }
+            Some(s) => return Err(stop(refused(p, target, s, details))),
+            None => {
+                return Err(stop(other(format!(
+                    "the proxy {} did not answer in HTTP",
+                    p.at()
+                ))));
+            }
         }
-        head.extend_from_slice(&byte);
     }
-    let head = String::from_utf8_lossy(&head);
-    match status(head.as_bytes()) {
-        Some(200..=299) => Ok(Box::new(Tunnel(io.into_inner()))),
-        Some(407) => Err(stop(wants_sign_in(p, &head))),
-        Some(s @ 502..=504) => Err((
-            other(format!(
-                "the proxy {} could not reach {target} (HTTP {s})",
-                p.at()
-            )),
-            true,
-        )),
-        Some(s) => Err(stop(refused(p, target, s, details))),
-        None => Err(stop(other(format!(
-            "the proxy {} did not answer in HTTP",
-            p.at()
-        )))),
-    }
+    Err(stop(asks_again(p)))
+}
+
+fn asks_again(p: &Proxy) -> ureq::Error {
+    other(format!(
+        "the proxy {} asks for its sign-in again and again",
+        p.at()
+    ))
 }
 
 /// The proxy will not open a tunnel to `target`.
@@ -430,54 +585,24 @@ fn status(head: &[u8]) -> Option<u16> {
     std::str::from_utf8(digits).ok()?.parse().ok()
 }
 
-/// The proxy answered 407: what sign-in it wants, and where that is set.
-fn wants_sign_in(p: &Proxy, head: &str) -> ureq::Error {
-    let schemes: Vec<&str> = head
-        .lines()
-        .filter_map(|l| l.split_once(':'))
-        .filter(|(name, _)| name.eq_ignore_ascii_case("proxy-authenticate"))
-        .filter_map(|(_, v)| v.split_whitespace().next())
-        .take(4)
-        .collect();
-    let at = p.at();
-    if !schemes.is_empty() && !schemes.iter().any(|s| s.eq_ignore_ascii_case("basic")) {
-        let known = |s: &&&str| s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-        let schemes: Vec<&str> = schemes.iter().filter(known).copied().collect();
-        return other(format!(
-            "the proxy {at} asks for a sign-in BIcraft does not have ({}): it signs in with a user name and a \
-             password (Basic)",
-            schemes.join(", ")
-        ));
-    }
-    let what = match &p.login {
-        Some(_) => "did not accept the user name and password",
-        None => "asks for a user name and a password",
-    };
-    let place = match p.setting.as_str() {
-        s if s.contains(' ') => "they are set beside its address".to_string(),
-        _ => format!("{USER} and {PASSWORD} hold them"),
-    };
-    other(format!("the proxy {at} {what}: {place}"))
-}
-
-/// What the first line of a request through the proxy becomes.
-#[derive(Debug)]
-struct Head {
-    origin: String,
-    sign_in: String,
-}
-
 /// A connection to a proxy that carries one `http` request, its address in absolute form.
 struct Forward {
     inner: Box<dyn Transport>,
-    /// Until the request's first line is sent.
-    head: Option<Head>,
+    /// `http://host`, before the request's own path.
+    origin: String,
+    sign_in: SignIn,
+    /// What was sent, as the client wrote it: sent again when the proxy asks for another sign-in. Empty once it is
+    /// too long.
+    request: Vec<u8>,
+    started: bool,
     /// Whether the answer's first bytes were looked at.
     heard: bool,
+    rounds: usize,
     proxy: Proxy,
+    dial: Dial,
 }
 
-// (the head holds the sign-in)
+// (the request may hold a server's sign-in)
 impl std::fmt::Debug for Forward {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Forward")
@@ -485,21 +610,74 @@ impl std::fmt::Debug for Forward {
 }
 
 /// The start of a request, `GET /path HTTP/1.1\r\n…`, as a proxy takes it.
-fn absolute(request: &[u8], head: &Head) -> Option<Vec<u8>> {
-    let end = request.windows(2).position(|w| w == b"\r\n")?;
-    let (line, rest) = request.split_at_checked(end.checked_add(2)?)?;
-    let space = line.iter().position(|b| *b == b' ')?;
-    let (method, path) = line.split_at_checked(space.checked_add(1)?)?;
-    Some(
-        [
-            method,
-            head.origin.as_bytes(),
-            path,
-            head.sign_in.as_bytes(),
-            rest,
-        ]
-        .concat(),
-    )
+fn absolute(request: &[u8], origin: &str, sign_in: &mut SignIn) -> Result<Vec<u8>, ureq::Error> {
+    // (ureq writes whole lines)
+    let none = || other("the request has no first line");
+    let end = request.windows(2).position(|w| w == b"\r\n").ok_or_else(none)?;
+    let (line, rest) = request.split_at_checked(end).ok_or_else(none)?;
+    let line = std::str::from_utf8(line).map_err(|_| none())?;
+    let mut parts = line.splitn(3, ' ');
+    let (Some(method), Some(path), Some(version)) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(none());
+    };
+    let target = format!("{origin}{path}");
+    let signed = sign_in.line(method, &target)?;
+    let first = format!("{method} {target} {version}\r\n{signed}");
+    let rest = rest.get(2..).unwrap_or_default();
+    Ok([first.as_bytes(), rest].concat())
+}
+
+/// Sends `bytes` through the buffer of `to`.
+fn send(to: &mut dyn Transport, mut bytes: &[u8], timeout: NextTimeout) -> Result<(), ureq::Error> {
+    while !bytes.is_empty() {
+        let out = to.buffers().output();
+        let n = bytes.len().min(out.len());
+        let (now, later) = bytes.split_at(n);
+        match out.get_mut(..n) {
+            Some(out) if n > 0 => out.copy_from_slice(now),
+            _ => return Err(other("no room to send the request")),
+        }
+        to.transmit_output(n, timeout)?;
+        bytes = later;
+    }
+    Ok(())
+}
+
+impl Forward {
+    /// Sends the request again, signed as the proxy asks in `head`, whose text begins at `after` in the buffer.
+    fn again(&mut self, head: &str, after: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        let how = self.sign_in.refused(head)?;
+        self.rounds = self.rounds.saturating_add(1);
+        if self.rounds > MAX_ROUNDS {
+            return Err(asks_again(&self.proxy));
+        }
+        if self.request.is_empty() {
+            return Err(other(format!(
+                "the proxy {} asked for its sign-in after a request too long to be sent twice: try again",
+                self.proxy.at()
+            )));
+        }
+        match how {
+            Again::Anywhere => self.inner = (self.dial)(timeout)?,
+            Again::Here => {
+                let mut left = goes_on(head, &self.proxy)?;
+                self.inner.buffers().input_consume(after);
+                while left > 0 {
+                    let n = self.inner.buffers().input().len().min(left);
+                    self.inner.buffers().input_consume(n);
+                    left = left.saturating_sub(n);
+                    if left > 0 && !self.inner.await_input(timeout)? {
+                        return Err(other(format!(
+                            "the proxy {} ended the connection its sign-in began on",
+                            self.proxy.at()
+                        )));
+                    }
+                }
+            }
+        }
+        let request = absolute(&self.request, &self.origin, &mut self.sign_in)?;
+        send(self.inner.as_mut(), &request, timeout)
+    }
 }
 
 impl Transport for Forward {
@@ -508,40 +686,48 @@ impl Transport for Forward {
     }
 
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
-        let Some(head) = self.head.take() else {
-            return self.inner.transmit_output(amount, timeout);
-        };
-        let request = self.inner.buffers().output().get(..amount).unwrap_or_default();
-        // (ureq writes whole lines)
-        let sent = absolute(request, &head).ok_or_else(|| other("the request has no first line"))?;
-        let mut rest = sent.as_slice();
-        while !rest.is_empty() {
-            let out = self.inner.buffers().output();
-            let n = rest.len().min(out.len());
-            let (now, later) = rest.split_at(n);
-            match out.get_mut(..n) {
-                Some(out) if n > 0 => out.copy_from_slice(now),
-                _ => return Err(other("no room to send the request")),
+        let part = self.inner.buffers().output().get(..amount).unwrap_or_default();
+        if !self.started || !self.request.is_empty() {
+            if self.request.len().saturating_add(part.len()) > MAX_AGAIN {
+                self.request = Vec::new();
+            } else {
+                self.request.extend_from_slice(part);
             }
-            self.inner.transmit_output(n, timeout)?;
-            rest = later;
         }
-        Ok(())
+        if self.started {
+            return self.inner.transmit_output(amount, timeout);
+        }
+        self.started = true;
+        let sent = absolute(part, &self.origin, &mut self.sign_in)?;
+        send(self.inner.as_mut(), &sent, timeout)
     }
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
-        let more = self.inner.await_input(timeout)?;
-        if !self.heard {
+        loop {
+            let more = self.inner.await_input(timeout)?;
+            if self.heard {
+                return Ok(more);
+            }
             let input = self.inner.buffers().input();
-            if input.windows(4).any(|w| w == b"\r\n\r\n") || !more || input.len() > MAX_HEAD {
+            let end = input.windows(4).position(|w| w == b"\r\n\r\n");
+            if status(input).is_some_and(|s| s != 407) || (more && end.is_none() && input.len() > MAX_HEAD) {
                 self.heard = true;
-                if status(input) == Some(407) {
-                    let head = String::from_utf8_lossy(input).into_owned();
-                    return Err(wants_sign_in(&self.proxy, &head));
+                return Ok(more);
+            }
+            match end {
+                // (whole or not, a 407 is not the server's answer)
+                Some(end) if status(input) == Some(407) => {
+                    let after = end.saturating_add(4);
+                    let head = String::from_utf8_lossy(input.get(..after).unwrap_or_default()).into_owned();
+                    self.again(&head, after, timeout)?;
                 }
+                _ if !more || end.is_some() => {
+                    self.heard = true;
+                    return Ok(more);
+                }
+                _ => {}
             }
         }
-        Ok(more)
     }
 
     /// One request each: the next one's first line would have to be changed too.

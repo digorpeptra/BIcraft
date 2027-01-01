@@ -1,4 +1,4 @@
-//! The legends of BIcraft's visuals that scroll (docs/dev/render.md "When room or data run short",
+//! The legends of BIcraft's visuals that scroll (docs/dev/render.md "Legends",
 //! G315), as Power BI runs them: a chart pack visual, the dumbbell and the Spec visual, packaged and
 //! run under Node with a stand-in host and document, scrolled by the wheel, the keys and the bar.
 //! And the legend each layout says is out of view, in the TypeScript as in the Rust. Both print a
@@ -171,6 +171,9 @@ fn the_typescript_legends_match_the_rust_ones() {
                 .to_vec();
             let wide = json!({"categories": wide, "values": [[1, 2, 3, 4]], "legendFirst": first});
             cases.push(json!({"kind": "spec", "spec": spec_of(json!({"style": style})), "data": wide, "w": 400, "h": 200}));
+            // in a column at one side, with the title that stays
+            let side = json!({"style": style, "legendPosition": "right", "legendTitle": {"show": true, "text": "Kinds"}});
+            cases.push(json!({"kind": "spec", "spec": spec_of(side), "data": rows, "w": 320, "h": 110}));
             let mut panels = rows.clone();
             panels["facets"] = json!(["x", "x", "x", "x", "y", "y", "y", "y", "y"]);
             let below = json!({"style": style, "legendPosition": "bottom", "text": {"legend": {"size": 14}}});
@@ -212,6 +215,60 @@ fn the_typescript_legends_match_the_rust_ones() {
         }
     }
     assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+/// A legend at one side with more entries than its column holds scrolls down in Power BI: the wheel over it, the keys,
+/// and the thumb dragged down; its bar says that it stands (G1273, G315).
+#[test]
+fn a_legend_in_a_column_scrolls_down_in_the_packaged_visuals() {
+    if !has_node() {
+        eprintln!("note: node is not on the PATH; the visuals' legends are not scrolled (development check)");
+        return;
+    }
+    let script = r##"
+var NAMES = []; for (var i = 0; i < 20; i++) { NAMES.push("Kind " + String.fromCharCode(65 + i)); }
+var SPEC = JSON.stringify({ marks: [{ type: "bar", y: "value", color: { field: "category" } }] });
+var one = NAMES.map(function () { return "a"; }), sales = [col("Sales", "value", NAMES.map(function () { return 10; }))];
+var CASES = {
+  mekko: { cats: [col("Kind", "category", one), col("Part", "series", NAMES)], vals: sales, objects: { legend: { position: "Right" } } },
+  "mekko, zone": { cats: [col("Kind", "category", one), col("Part", "series", NAMES)], vals: sales, objects: { idLegendZone: { side: "right", size: 30 } } },
+  spec: { cats: [col("Kind", "category", NAMES)], vals: [col("Sales", "values", NAMES.map(function () { return 10; }))], objects: { spec: { json: SPEC }, legend: { position: "Right" } } }
+};
+document.activeElement = null; document.on = {};
+El.prototype.focus = function () { document.activeElement = this; };
+document.addEventListener = function (t, f) { document.on[t] = f; };
+document.removeEventListener = function (t) { delete document.on[t]; };
+var out = {};
+Object.keys(CASES).forEach(function (name) {
+  ["ltr", "rtl"].forEach(function (direction) {
+    var c = CASES[name], root = new El("div"), host = makeHost("en-US"); host.cats = c.cats;
+    var v = PLUGINS[name.split(",")[0]].create({ element: root, host: host });
+    var view = dataView(c.cats, c.vals, Object.assign({ style: { direction: direction } }, c.objects));
+    v.update({ dataViews: [view], viewport: { width: 500, height: 260 } });
+    var svg = function () { return root.all("svg")[0]; };
+    var bar = function () { return svg().all("rect").filter(function (e) { return e.attrs.role === "scrollbar"; })[0]; };
+    var shown = function () { var b = bar(); return svg().all("text").filter(function (t) { return /^Kind [A-Z]$/.test(t.textContent) && Math.abs(+t.attrs.x - b.attrs.x) < (/zone/.test(name) ? 170 : 70); }).map(function (t) { return t.textContent; }); };
+    var r = out[name + " " + direction] = { bar: bar() ? 1 : 0 };
+    if (!bar()) { return; }
+    r.stands = [bar().attrs["aria-orientation"], +bar().attrs.height > 4 * +bar().attrs.width];
+    r.first = shown()[0];
+    var entry = svg().all("text").filter(function (t) { return t.textContent === "Kind B"; })[0], over = { clientX: 1 + (+entry.attrs.x), clientY: 2 + (+bar().attrs.y) + 20, deltaX: 0, deltaMode: 0, preventDefault: function () {} };
+    fire(root.children[0], "wheel", Object.assign({}, over, { deltaY: 5000 })); r.wheel = shown().pop();
+    bar().focus(); fire(bar(), "keydown", { key: "Home" }); fire(bar(), "keydown", { key: "ArrowDown" }); r.down = shown()[0];
+    fire(bar(), "keydown", { key: "Home" });
+    var thumb = svg().all("rect").filter(function (e) { return e.attrs["pointer-events"] === "none" && e.attrs.x === bar().attrs.x; })[0];
+    var y = 2 + (+thumb.attrs.y) - (+bar().attrs.y) + 1;
+    fire(bar(), "mousedown", { clientX: 1, clientY: y }); document.on.mousemove({ clientX: 1, clientY: y + 1000 }); document.on.mouseup(); r.drag = shown().pop();
+  });
+});
+require("fs").writeFileSync(process.argv[2], JSON.stringify(out));
+"##;
+    let got = node("legend-column", &format!("{DOM}{}{script}", plugins()), None);
+    let want = json!({"bar": 1, "stands": ["vertical", true], "first": "Kind A", "wheel": "Kind T", "down": "Kind B", "drag": "Kind T"});
+    assert_eq!(got.as_object().unwrap().len(), 6);
+    for (name, r) in got.as_object().unwrap() {
+        assert_eq!(r, &want, "{name}");
+    }
 }
 
 /// The HTML viewer shows BIcraft's visuals as a picture drawn once: a legend out of room says how many

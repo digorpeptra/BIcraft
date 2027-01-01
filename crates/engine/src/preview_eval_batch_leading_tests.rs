@@ -15,7 +15,7 @@ fn value(r: &mut Draw) -> String {
     let own = *r.pick(&[
         "[Units]", "[Amt]", "[Mass]", "[Lines]", "[Net]", "[Mean]", "[Buyers]",
     ]);
-    match r.below(14) {
+    match r.below(17) {
         0 => format!("CALCULATE({own}, Sales[Tag] = {})", text_literal(r)),
         1 => format!("CALCULATE({own}, KEEPFILTERS(Sales[Qty] > {}))", r.below(5)),
         2 => format!("CALCULATE({own}, KEEPFILTERS(Prod[Name] <> {}))", text_literal(r)),
@@ -32,6 +32,9 @@ fn value(r: &mut Draw) -> String {
         ),
         11 => format!("RANKX(ALL(Prod[Name]), {own})"),
         12 => format!("CALCULATE({own}, SAMEPERIODLASTYEAR(Cal[Date]))"),
+        13 => format!("IF({own} > {}, \"high\", IF({own} < 1, \"low\"))", r.below(9)),
+        14 => format!("SWITCH(TRUE(), {own} > 6, \"high\", {own} > 2, 2)"),
+        15 => format!("ROUND(DIVIDE({own}, 3), {})", r.below(3)),
         _ => own.to_string(),
     }
 }
@@ -143,6 +146,9 @@ fn largest(r: &mut Draw) -> String {
         "[Mass]",
         "COUNT(Sales[Qty])",
         "[Mean]",
+        "[Buyers]",
+        "MIN(Sales[Qty])",
+        "MAX(Sales[Weight])",
     ]);
     let more = if r.chance(50) {
         format!(", \"v1\", {}", value(r))
@@ -254,6 +260,15 @@ fn values_that_read_other_rows_are_those_of_the_whole_grouping() {
             "[s], DESC, Prod[Name], ASC, [t], DESC, Sales[Qty], ASC",
         ),
         ("Prod[Name], Sales[Qty], \"a\", [Lines]".into(), "[a], DESC"),
+        // (bounded by the greatest value of a product's sales, and by how many it has)
+        (
+            "Prod[Name], Sales[Tag], \"a\", AVERAGE(Sales[Qty])".into(),
+            "[a], DESC",
+        ),
+        (
+            "Prod[Name], Sales[Tag], \"a\", DISTINCTCOUNT(Sales[Qty])".into(),
+            "[a], DESC",
+        ),
         (
             "Prod[Name], Sales[Qty], \"a\", SUM(Sales[Weight])".into(),
             "Prod[Name], ASC",
@@ -276,6 +291,27 @@ fn values_that_read_other_rows_are_those_of_the_whole_grouping() {
                 apart(&want, &got, 1.0)
             );
         }
+    }
+}
+
+/// A word told by a condition, one of several values, or a number rounded, is an error in no group: its first groups are made alone.
+/// Every group was made (G992).
+#[test]
+fn words_told_by_conditions_are_made_for_the_first_groups_alone() {
+    let mut s = session(&sales().0);
+    for value in [
+        "IF([Lines] > 1, \"many\", BLANK())",
+        "SWITCH(TRUE(), [Lines] > 2, \"many\", [Lines] > 1, \"some\")",
+        "SWITCH([Lines], 1, 10, 2, 20)",
+        "ROUND(DIVIDE([Lines], 3), 1)",
+    ] {
+        let q = format!(
+            "EVALUATE TOPN(4, SUMMARIZECOLUMNS(Prod[Name], Sales[Tag], \"a\", {value}), Prod[Name], ASC, Sales[Tag], ASC)"
+        );
+        let before = leading_hits()[0];
+        let got = by_first_values(|| by_blocks(&mut s, &q).0);
+        assert!(leading_hits()[0] > before, "made whole: {q}");
+        assert!(as_the_reference(&reference(&mut s, &q), &got, false), "{q}");
     }
 }
 

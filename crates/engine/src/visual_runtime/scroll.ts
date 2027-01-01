@@ -145,6 +145,7 @@ export class ItemScroll {
     constructor(private readonly root: HTMLElement, private readonly locale: string, private readonly redraw: () => void) {
         root.addEventListener("wheel", (e: WheelEvent) => this.wheel(e), { passive: false } as any);
         root.addEventListener("touchstart", (e: TouchEvent) => this.touch(e), { passive: true } as any);
+        root.addEventListener("click", (e: MouseEvent) => this.beside(e));
         // before the runtime's own listener, which moves between the points drawn
         root.addEventListener("keydown", (e: KeyboardEvent) => this.key(e), true);
     }
@@ -169,7 +170,7 @@ export class ItemScroll {
         }
         const [x, y, width, height] = bar.bar;
         const attrs: { [k: string]: any } = {
-            x, y, width, height, fill: "#000000", "fill-opacity": 0, tabindex: 0, focusable: "true", role: "scrollbar", class: "bicraft-point", "aria-orientation": bar.across ? "horizontal" : "vertical",
+            x, y, width, height, fill: "#000000", "fill-opacity": 0, tabindex: 0, focusable: "true", role: "scrollbar", class: "bicraft-point bicraft-bar", "aria-orientation": bar.across ? "horizontal" : "vertical",
             "aria-valuemin": 0, "aria-valuemax": this.last(bar), "aria-valuenow": bar.first, "aria-valuetext": says, "aria-label": word(this.locale, bar.across ? "Scroll sideways" : "Scroll"),
         };
         const strip = document.createElementNS(SVG, "rect");
@@ -212,7 +213,16 @@ export class ItemScroll {
 
     private focus(el: any): void {
         if (el && typeof el.focus === "function") {
-            el.focus();
+            el.focus({ preventScroll: true });
+        }
+    }
+
+    /** A click beside the points: the bar takes the keys, which a browser then gives to nothing. */
+    private beside(e: MouseEvent): void {
+        const on: any = e.target;
+        const point = on && typeof on.getAttribute === "function" && on.getAttribute("data-row") !== null;
+        if (this.strip !== null && !point && on !== this.strip) {
+            this.focus(this.strip);
         }
     }
 

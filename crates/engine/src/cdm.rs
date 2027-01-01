@@ -8,6 +8,7 @@
 //! (docs/formats/import-sources.md). Every documented field is read; one the model has no place
 //! for is returned in `about` or listed as not used (`unread.rs`).
 
+use bicraft_model::NameCase;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -239,12 +240,7 @@ fn read_value(name: &str, v: &Value) -> Result<Imported, String> {
             m_table(&mut out.model, e.name, &m, "import", cols);
         }
         let notes = annotations(e.value, "entities[]", &mut out.unread);
-        if let Some(t) = out
-            .model
-            .tables
-            .iter_mut()
-            .find(|t| t.name.eq_ignore_ascii_case(e.name))
-        {
+        if let Some(t) = out.model.tables.iter_mut().find(|t| t.name.same_name(e.name)) {
             if let Some(d) = text(e.value, "description") {
                 t.description = Some(d.to_string());
             }

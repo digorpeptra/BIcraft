@@ -5,7 +5,8 @@
 //! optional settings (real time with DirectQuery, only complete periods, detect data changes),
 //! and the review sentences. Apply runs `table.set_refresh_policy`, or
 //! `table.remove_refresh_policy` when the switch is turned off. The dialog reads the snapshot's
-//! `refresh_policy`, `range_filtered` and `model.incremental_refresh` (docs/dev/view-snapshot.md).
+//! `refresh_policy`, `range_filtered` and `model.incremental_refresh` (docs/dev/interface.md, "Names and lists for
+//! the forms and the panes").
 
 use egui::{RichText, Ui};
 use serde_json::{Value, json};

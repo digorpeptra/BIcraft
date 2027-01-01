@@ -65,9 +65,39 @@ fn bins_by_count_and_by_size() {
     assert_eq!((b.start, b.size, b.counts), (3.5, 1.0, vec![2.0]));
     // too many bins of the size asked: at most MAX_BINS
     let b = histogram::bins(&[(0.0, 1.0), (1e9, 1.0)], 10, 1.0).unwrap();
-    assert_eq!(b.counts.len(), histogram::MAX_BINS);
+    assert!(b.counts.len() <= histogram::MAX_BINS);
     assert_eq!(b.counts.iter().sum::<f64>(), 2.0);
     assert!(histogram::bins(&[], 10, 0.0).is_none());
+}
+
+/// Bins that are too many are widened by whole steps of the size asked: each holds as many of whole numbers in a row as the
+/// next, but the last. A range cut in 200 gave every other one twice as many (G1407).
+#[test]
+fn widened_bins_fall_on_the_steps_asked() {
+    for (from, to, size) in [
+        (0, 300, 1.0),
+        (7, 2_000, 1.0),
+        (-950, 1_333, 2.0),
+        (3, 5_003, 5.0),
+    ] {
+        let v: Vec<(f64, f64)> = (from..=to).map(|x| (f64::from(x), 1.0)).collect();
+        let b = histogram::bins(&v, 10, size).unwrap();
+        let steps = b.size / size;
+        assert!(steps > 1.0 && steps.fract() == 0.0, "{from} {to}: {}", b.size);
+        assert!(b.counts.len() <= histogram::MAX_BINS);
+        let inner = &b.counts[1..b.counts.len() - 1];
+        assert!(inner.iter().all(|c| *c == b.size), "{from} {to}: {inner:?}");
+        // the least that does
+        let n = |s: f64| (f64::from(to) / s).floor() - (f64::from(from) / s).floor() + 1.0;
+        assert!(
+            n(b.size - size) > histogram::MAX_BINS as f64,
+            "{from} {to}: {}",
+            b.size
+        );
+    }
+    // a size far under the range still makes few enough
+    let b = histogram::bins(&[(-3.0, 1.0), (1e12 + 0.5, 1.0)], 10, 0.001).unwrap();
+    assert!(b.counts.len() <= histogram::MAX_BINS && b.counts.iter().sum::<f64>() == 2.0);
 }
 
 #[test]
@@ -178,4 +208,29 @@ fn dumbbell_labels_follow_the_format_string() {
         t.iter().any(|s| s.contains("39.8") && !s.contains("39.81")),
         "{t:?}"
     );
+}
+
+/// Where nothing can be drawn, a box plot counts its boxes: the values each is of are no thing the reader would
+/// see (G1016).
+#[test]
+fn a_box_plot_without_room_counts_its_boxes() {
+    use crate::own_sizes::{Data, TINY, input};
+    let v = input(
+        "box_plot",
+        Data {
+            items: 30,
+            long: false,
+            mixed: false,
+        },
+        false,
+        false,
+    );
+    let data = super::Data::from_json(&v["data"]);
+    let said: Vec<String> = TINY
+        .iter()
+        .flat_map(|[w, h]| layout_units("box_plot", &data, &v["opts"], *w, *h).unwrap().0)
+        .filter_map(|p| p.json()["text"].as_str().map(str::to_string))
+        .collect();
+    assert!(said.iter().any(|t| t.contains("30")), "{said:?}");
+    assert!(!said.iter().any(|t| t.contains("180")), "{said:?}");
 }

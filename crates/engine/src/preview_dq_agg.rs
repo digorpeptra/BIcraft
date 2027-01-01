@@ -120,6 +120,7 @@
 //! tables of two connections, …) or a failing grouped query takes the row path of
 //! `preview_dq.rs`.
 
+use bicraft_model::NameCase;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -152,6 +153,10 @@ pub(super) mod having;
 mod levels;
 #[path = "preview_dq_others.rs"]
 pub(super) mod others;
+#[path = "preview_dq_periods.rs"]
+mod periods;
+#[path = "preview_dq_query.rs"]
+pub(super) mod query;
 #[path = "preview_dq_row.rs"]
 mod row;
 
@@ -195,7 +200,15 @@ struct Simple {
     bare: bool,
     /// `CALCULATE(…, USERELATIONSHIP(a, b))` around it: the two columns, `(table, column)` each.
     activates: Option<Box<[(String, String); 2]>>,
+    /// The columns of the table whose combinations are counted ([`COMBINATIONS`], [`MEAN`]).
+    over: Vec<String>,
 }
+
+/// `COUNTROWS(SUMMARIZE(t, t[a], t[b]))`: how many combinations the rows of `t` hold.
+const COMBINATIONS: &str = "COUNT OF COMBINATIONS";
+/// `AVERAGEX(SUMMARIZE(t, t[a]), SUM(t[x]))`: what the rows of a combination add up to, on average. The average of the sums is
+/// the sum of all by the number of the combinations that have one.
+const MEAN: &str = "MEAN OF COMBINATIONS";
 
 /// `SUMX(table, e)` or `SUMX(FILTER(table, c), e)` (also `MINX`, `MAXX`, `COUNTX`,
 /// `AVERAGEX`), read as the matching aggregate of `e`: of a column of the table (qualified or
@@ -230,6 +243,7 @@ fn iterator_of(e: &bicraft_dax::ast::Expr) -> Option<Simple> {
             row: Some(Box::new((one, Some(c.clone())))),
             bare: false,
             activates: None,
+            over: Vec::new(),
         });
     }
     let func = match name.to_ascii_uppercase().as_str() {
@@ -267,6 +281,7 @@ fn iterator_of(e: &bicraft_dax::ast::Expr) -> Option<Simple> {
             row: None,
             bare: t.is_none(),
             activates: None,
+            over: Vec::new(),
         });
     }
     Some(Simple {
@@ -276,6 +291,7 @@ fn iterator_of(e: &bicraft_dax::ast::Expr) -> Option<Simple> {
         row: Some(Box::new((body.clone(), filter))),
         bare: false,
         activates: None,
+        over: Vec::new(),
     })
 }
 
@@ -332,6 +348,7 @@ fn simple(expr: &str) -> Option<Simple> {
         row: None,
         bare: false,
         activates: None,
+        over: Vec::new(),
     })
 }
 
@@ -388,6 +405,7 @@ fn activated(expr: &str) -> Option<Simple> {
                 row: None,
                 bare: false,
                 activates: None,
+                over: Vec::new(),
             },
             [Some(Expr::Name { name: t, .. })] => Simple {
                 func: name.to_ascii_uppercase(),
@@ -396,6 +414,7 @@ fn activated(expr: &str) -> Option<Simple> {
                 row: None,
                 bare: false,
                 activates: None,
+                over: Vec::new(),
             },
             _ => iterator_of(inner)?,
         },
@@ -457,6 +476,8 @@ struct Dim<'m> {
     keyless: bool,
     /// Joined as its first [`JOINED_ROWS`] rows, which are all of them ([`joins`]).
     cut: bool,
+    /// Its days as the groups stand on them, the first of each period (`preview_dq_periods.rs`).
+    periods: Option<Arc<periods::Periods>>,
 }
 
 impl<'m> Dim<'m> {
@@ -605,8 +626,8 @@ struct Grouped<'m> {
     held: Vec<(&'m Table, Vec<&'m Column>)>,
     /// The way the visual is answered.
     way: Way,
-    /// The columns whose distinct values the source counts for each cell ([`Way::Counts`]), each with its leaf.
-    distinct: Vec<(usize, &'m Column)>,
+    /// The columns whose distinct values the source counts for each cell ([`Way::Counts`]), each with what reads it.
+    distinct: Vec<levels::Asked<'m>>,
     /// The columns of the fact whose values the measures count or weigh, group keys for that.
     seen: Vec<&'m Column>,
     levels: Vec<levels::Level>,
@@ -907,7 +928,7 @@ fn infinite(func: &str, expr: &str, pos: &str, neg: &str, nan: &str) -> Option<S
 fn data_column<'m>(t: &'m Table, name: &str) -> Option<&'m Column> {
     t.columns
         .iter()
-        .find(|c| c.expression.is_none() && c.name.eq_ignore_ascii_case(name))
+        .find(|c| c.expression.is_none() && c.name.same_name(name))
 }
 
 /// Whether a relationship from `fk` to `key` may be joined at the source: on whole numbers, on
@@ -1395,6 +1416,7 @@ fn joinable<'m>(
         key_read: false,
         keyless: false,
         cut: false,
+        periods: None,
     })
 }
 
@@ -1476,7 +1498,7 @@ const UNTOLD: &str = "a value every item has, beside a relationship whose keys t
 
 /// Why: the groups would be about as many as the rows ([`spread`]).
 const SPREAD: &str = "the measures need about as many groups as the table has rows (each customer's \
-                      days, for last year's value by customer): the rows are read";
+                      days, for the last thirty of them by customer): the rows are read";
 
 /// Why: a top N filter would make too many groups ([`having::crowded`]).
 const CROWDED: &str = "a top N filter over many values of a column the visual does not show, which the \
@@ -1610,7 +1632,7 @@ fn grouped<'m>(
     if s.direct_query.allow.is_empty() || s.direct_query.rows_only || v.fields.is_empty() {
         return None;
     }
-    if st.security.is_some() {
+    if st.held_to_roles() {
         *why = Some(SECURED);
         return None;
     }
@@ -1683,7 +1705,7 @@ fn grouped<'m>(
             .tables
             .iter()
             .flat_map(|t| t.measures.iter())
-            .any(|x| x.name.eq_ignore_ascii_case(c))
+            .any(|x| x.name.same_name(c))
     };
     if parts
         .leaves
@@ -1950,6 +1972,7 @@ fn grouped<'m>(
                 key_read: false,
                 keyless: false,
                 cut: false,
+                periods: None,
             });
             continue;
         }
@@ -1990,6 +2013,7 @@ fn grouped<'m>(
                                     key_read: false,
                                     keyless: false,
                                     cut: false,
+                                    periods: None,
                                 })
                             }
                             None => None,
@@ -2022,6 +2046,7 @@ fn grouped<'m>(
                                 key_read: false,
                                 keyless: false,
                                 cut: false,
+                                periods: None,
                             }
                         }
                     };
@@ -2073,10 +2098,14 @@ fn grouped<'m>(
                 column,
                 function,
             } => {
-                if !t.name.eq_ignore_ascii_case(table) {
+                if !t.name.same_name(table) {
                     continue;
                 }
                 let c = data_column(t, column)?;
+                if way == Way::Counts && function == "Count" {
+                    g.distinct.push(levels::Asked::of(levels::Reads::Field(i), c));
+                    continue;
+                }
                 if let Some((expr, what, data_type)) = g.aggregation(function, c)? {
                     g.swap(i, expr, format!("{what} of {}", c.name), data_type);
                 }
@@ -2090,7 +2119,7 @@ fn grouped<'m>(
             column,
             function,
         } = o
-            && t.name.eq_ignore_ascii_case(table)
+            && t.name.same_name(table)
             && !g.operands.iter().any(|(x, _)| x == *o)
             && let Some(expr) = g.operand(function, data_column(t, column)?)?
         {
@@ -2120,7 +2149,7 @@ fn grouped<'m>(
     *why = Some(MEASURES);
     let mut nan_reads: Vec<String> = Vec::new();
     for ((leaf, m), a) in measures.iter().enumerate().zip(&activations) {
-        if !(way.apart() || same(*a, over)) || !t.name.eq_ignore_ascii_case(&m.table) {
+        if !(way.apart() || same(*a, over)) || !t.name.same_name(&m.table) {
             continue;
         }
         // the copy keeps the model's relationships: an activating measure still activates its
@@ -2190,6 +2219,7 @@ fn grouped<'m>(
                                                     key_read: false,
                                                     keyless: false,
                                                     cut: false,
+                                                    periods: None,
                                                 }
                                             }
                                         };
@@ -2213,7 +2243,24 @@ fn grouped<'m>(
                 let source = c.source_column.clone().unwrap_or_else(|| c.name.clone());
                 super::texts(s, model, x, &source)
             };
-            let b = row::bind(model, t, value, filter.as_ref(), &mut related, &mut texts)?;
+            let dates = |x: &'m Table, c: &'m Column| {
+                let source = c.source_column.as_ref().unwrap_or(&c.name);
+                super::schema(s, model, x).is_some_and(|x| x.get(source).is_some_and(|c| c.date))
+            };
+            let tells = runs_on(s, t, &["sqlserver", "snowflake"]);
+            let wide = |x: &'m Table, c: &'m Column| {
+                let source = c.source_column.as_ref().unwrap_or(&c.name);
+                let held = || super::schema(s, model, x)?.get(source).copied();
+                tells && held().is_some_and(|c| c.ty != DataType::Int64)
+            };
+            let mut asked = row::Asked {
+                related: &mut related,
+                texts: &mut texts,
+                dates: &dates,
+                wide: &wide,
+                ordered: orders_texts(s, t),
+            };
+            let b = row::bind(model, t, value, filter.as_ref(), &mut asked)?;
             let mut of =
                 |func: Func, m: &str, kind: row::Kind| dax_ref(&t.name, &g.hidden_row(func, m, kind));
             let expr = match (m.func.as_str(), &b.cur) {
@@ -2226,7 +2273,7 @@ fn grouped<'m>(
                     let count = of(Func::Count, &b.m, b.kind);
                     format!("DIVIDE(SUM({sum}), SUM({count}))")
                 }
-                // rows mixing a Currency with whole numbers: a Currency; with another kind: the Currency aggregate of the
+                // rows of a Currency and of a double: the Currency aggregate of the
                 // Currency values where every value of the group is one, else the double one of
                 // every value (`iterate_agg`); a minimum or maximum keeps the winning row's type
                 // in the evaluator, which no column of the groups follows: the rows
@@ -2235,12 +2282,7 @@ fn grouped<'m>(
                     let curs = of(Func::Count, cur, row::Kind::Currency);
                     let double = of(Func::Sum, &b.m, b.kind);
                     let currency = of(Func::Sum, cur, row::Kind::Currency);
-                    if b.amounts && m.func == "SUM" {
-                        format!("CURRENCY(SUM({double}))")
-                    } else if b.amounts {
-                        // (an amount by a count: rounded from its ten-thousandths, on a half too)
-                        format!("DIVIDE(CURRENCY(SUM({double})), SUM({all}))")
-                    } else if m.func == "SUM" {
+                    if m.func == "SUM" {
                         format!("IF(SUM({all}) > SUM({curs}), SUM({double}), SUM({currency}))")
                     } else {
                         format!(
@@ -2338,7 +2380,23 @@ fn grouped<'m>(
                 format!("DIVIDE(SUM({sum}), SUM({count}))")
             }
             ("DISTINCTCOUNT", Some(c)) if way == Way::Counts => {
-                g.distinct.push((leaf, c));
+                g.distinct.push(levels::Asked::of(levels::Reads::Leaf(leaf), c));
+                continue;
+            }
+            (COMBINATIONS | MEAN, _) if way == Way::Counts => {
+                let over = m.over.iter().map(|c| data_column(t, c));
+                let (valued, mean) = match (m.func.as_str(), col) {
+                    (MEAN, Some(c)) if numeric(c.data_type) => (Some(c), Some(sum_of(&mut g, Func::Sum))),
+                    (MEAN, Some(_)) => return None,
+                    (MEAN, None) => (None, Some(sum_of(&mut g, Func::Rows))),
+                    _ => (None, None),
+                };
+                g.distinct.push(levels::Asked {
+                    read: levels::Reads::Leaf(leaf),
+                    columns: over.collect::<Option<_>>()?,
+                    valued,
+                    mean,
+                });
                 continue;
             }
             ("DISTINCTCOUNT", Some(c)) => {
@@ -2400,12 +2458,12 @@ fn grouped<'m>(
     }
     // names the copy adds: never one the model has
     let taken = |n: &str| {
-        t.columns.iter().any(|c| c.name.eq_ignore_ascii_case(n))
+        t.columns.iter().any(|c| c.name.same_name(n))
             || model
                 .tables
                 .iter()
                 .flat_map(|x| x.measures.iter())
-                .any(|m| m.name.eq_ignore_ascii_case(n))
+                .any(|m| m.name.same_name(n))
     };
     let dim_names = g.dims.iter().enumerate().flat_map(|(j, d)| {
         std::iter::once(dim_key(d.pass, j))
@@ -2413,7 +2471,7 @@ fn grouped<'m>(
             .chain((0..d.vals.len()).map(move |k| dim_val(d.pass, j, k)))
     });
     if g.aggs.iter().any(|a| {
-        g.keys.iter().any(|k| k.name.eq_ignore_ascii_case(&a.target))
+        g.keys.iter().any(|k| k.name.same_name(&a.target))
             || (a.target == a.alias && taken(&a.alias))
     }) || g.added.iter().any(|(n, _)| taken(n))
         || dim_names.into_iter().any(|n| taken(&n))
@@ -2583,7 +2641,9 @@ fn joined_query(
         .find(|(x, _)| std::ptr::eq(*x, g.table))
         .map_or(&[], |(_, c)| c.as_slice());
     // a many-to-many dimension is not joined ([`Dim::apart`])
-    if !g.dims.iter().enumerate().any(|d| joined(&d)) {
+    // (and the columns only the conditions read are left out by a step of its own)
+    let every = how.only.is_none_or(|only| read.iter().all(|c| only.contains(c)));
+    if every && !g.dims.iter().enumerate().any(|d| joined(&d)) {
         return Some(wrap(expr, Some(read), conds, Some(group)));
     }
     let source = |c: &Column| c.source_column.clone().unwrap_or_else(|| c.name.clone());
@@ -2677,20 +2737,22 @@ fn joined_query(
     Some(out)
 }
 
-/// The first column of the answer to `text`, a query over `t`'s, when the source runs it whole.
+/// The first column of the answer to `text`, a query over `t`'s, when the source runs it whole and gives at most `most` rows.
 pub(super) fn first_column(
     s: &Session,
     model: &SemanticModel,
     t: &Table,
     text: &str,
+    most: Option<usize>,
 ) -> Option<Vec<CellValue>> {
     let expr = crate::direct_query::source_query(t)?;
-    let opts = options(s, model, t, &expr, text).ok()?;
+    let mut opts = options(s, model, t, &expr, text).ok()?;
     let folded = asking(s, || bicraft_data::m::folding::probe(text, &opts))
         .is_ok_and(|p| p.folding == bicraft_data::m::folding::Folding::Folded);
     if !folded {
         return None;
     }
+    opts.limits.max_rows = most.map_or(opts.limits.max_rows, |n| opts.limits.max_rows.min(n));
     let data = asking(s, || bicraft_data::m::folding::diagnose(text, &opts))
         .ok()?
         .result
@@ -2737,6 +2799,23 @@ fn runs_on(s: &Session, t: &Table, names: &[&str]) -> bool {
     !used.is_empty() && used.iter().all(|c| names.contains(c))
 }
 
+/// Whether the source of `t` orders the texts it compares exactly ([`bicraft_data::connect::Source::folds_text_order`]).
+fn orders_texts(s: &Session, t: &Table) -> bool {
+    const ORDERED: &[&str] = &[
+        "postgresql",
+        "vertica",
+        "mysql",
+        "mariadb",
+        "sqlserver",
+        "snowflake",
+        "databricks",
+        "bigquery",
+    ];
+    // (Redshift, whose order is not documented, is read by the connector of PostgreSQL)
+    let redshift = |q: String| q.contains("AmazonRedshift.Database");
+    runs_on(s, t, ORDERED) && !crate::direct_query::source_query(t).is_some_and(redshift)
+}
+
 /// How many combinations of the columns read of `d` its rows `rows` hold.
 fn combinations(d: &Dim<'_>, rows: &LiteralTable) -> usize {
     let cols: Vec<&ColData> = d
@@ -2748,6 +2827,15 @@ fn combinations(d: &Dim<'_>, rows: &LiteralTable) -> usize {
         .map(|r| cols.iter().map(|c| c.codes.get(r)).collect())
         .collect();
     distinct.len()
+}
+
+/// How many groups dimension `d`, whose rows are `rows`, makes of one row of the fact for each.
+fn groups_of(d: &Dim<'_>, rows: &LiteralTable) -> usize {
+    match &d.periods {
+        Some(p) => p.count(),
+        None if d.keyless => combinations(d, rows),
+        None => rows.rows,
+    }
 }
 
 /// `n` as a factor of a number of groups, at least 1.
@@ -2775,7 +2863,8 @@ fn fewer_joins(
         1.0
     };
     if let [Some(keys)] = counts {
-        if *keys <= MAX_READ_WHOLE
+        if g.dims.first().is_some_and(|d| d.periods.is_none())
+            && *keys <= MAX_READ_WHOLE
             && !(factor(*keys) * own > MAX_SPLIT && joined_fewer(s, model, g, *keys, own, pushed))
         {
             g.apart(0);
@@ -2789,7 +2878,9 @@ fn fewer_joins(
         let Some(keys) = keys.filter(|k| *k <= MAX_READ_WHOLE && d.keyed && d.after.is_none()) else {
             return;
         };
-        let read = if d.key_read {
+        let read = if let Some(p) = &d.periods {
+            p.count()
+        } else if d.key_read {
             keys
         } else {
             let Some((rows, _)) = whole(s, model, d, pushed) else {
@@ -2798,7 +2889,7 @@ fn fewer_joins(
             combinations(d, &rows)
         };
         groups *= factor(read);
-        if d.vals.is_empty() {
+        if d.vals.is_empty() && d.periods.is_none() {
             adds.push((j, factor(keys) / factor(read)));
         }
     }
@@ -2923,11 +3014,7 @@ fn spread(
             let Some((rows, _)) = whole(s, model, d, pushed) else {
                 return true;
             };
-            more *= factor(if d.keyless {
-                combinations(d, &rows)
-            } else {
-                rows.rows
-            });
+            more *= factor(groups_of(d, &rows));
         }
         return !super::counted::spares(s, model, g.table, &g.keys, more);
     }
@@ -2939,11 +3026,7 @@ fn spread(
         let Some((rows, _)) = whole(s, model, d, pushed) else {
             return false;
         };
-        many *= factor(if d.keyless {
-            combinations(d, &rows)
-        } else {
-            rows.rows
-        });
+        many *= factor(groups_of(d, &rows));
     }
     many >= MANY_COMBINATIONS
         && fact_rows(s, model, g, pushed)
@@ -2970,7 +3053,7 @@ fn fact_rows(
     if let Some(n) = known {
         return n;
     }
-    let n = first_column(s, model, g.table, &text).and_then(|n| n.first().and_then(counted));
+    let n = first_column(s, model, g.table, &text, None).and_then(|n| n.first().and_then(counted));
     learn(s, |c| c.counts.insert(key, n));
     n
 }
@@ -3013,7 +3096,7 @@ pub(super) fn held_once(s: &Session, model: &SemanticModel, t: &Table, key: &Col
     if let Some(u) = known {
         return u;
     }
-    let read = |text: &str| first_column(s, model, t, text);
+    let read = |text: &str| first_column(s, model, t, text, None);
     let unique = match (read(&rows), read(&distinct)) {
         (Some(n), Some(keys)) => {
             let n = n.first().map_or(Some(0), counted);
@@ -3237,12 +3320,23 @@ fn answer(
             read.push(name);
         }
     }
+    // (the first day of a period is known here)
+    let stood: Vec<String> = g
+        .dims
+        .iter()
+        .enumerate()
+        .flat_map(|(j, d)| periods::left_out(j, d))
+        .collect();
+    let sent: Vec<Column> = fetched
+        .iter()
+        .filter(|c| !c.source_column.as_ref().is_some_and(|k| stood.contains(k)))
+        .cloned()
+        .collect();
     let mut keys: Vec<String> = g.keys.iter().map(|c| m_text(&source(c))).collect();
     for (j, d) in g.dims.iter().enumerate().filter(|(_, d)| d.keyed && !d.apart) {
-        if !d.keyless {
-            keys.push(m_text(&dim_key(d.pass, j)));
-        }
-        keys.extend((0..d.cols.len()).map(|k| m_text(&dim_col(d.pass, j, k))));
+        let own = std::iter::once(dim_key(d.pass, j)).filter(|_| !d.keyless);
+        let read = own.chain((0..d.cols.len()).map(|k| dim_col(d.pass, j, k)));
+        keys.extend(read.filter(|k| !stood.contains(k)).map(|k| m_text(&k)));
     }
     let aggs: Vec<String> = g
         .aggs
@@ -3287,7 +3381,7 @@ fn answer(
     }
     // two visuals may send one statement and read a column of it by two names: an implicit sum as
     // the fact's own column, a measure's as a hidden one
-    let names: Vec<(&str, Option<&str>)> = fetched
+    let names: Vec<(&str, Option<&str>)> = sent
         .iter()
         .map(|c| (c.name.as_str(), c.source_column.as_deref()))
         .collect();
@@ -3297,7 +3391,7 @@ fn answer(
         Some(f) => f,
         None => {
             let shape = Shape {
-                fetched: &fetched,
+                fetched: &sent,
                 absent: &absent,
                 zero_blank: &zero_blank,
                 path: "aggregate",
@@ -3307,6 +3401,9 @@ fn answer(
             f
         }
     };
+    if !stood.is_empty() {
+        f = Arc::new(periods::stand(model, g, &f, &fetched)?);
+    }
     let data = &f.data;
     // a row the source did not compute as DAX does (a division by 0, a Currency out of range):
     // the rows
@@ -3617,15 +3714,18 @@ pub(super) fn compute(
     why: &mut Option<&'static str>,
 ) -> Option<Value> {
     if s.direct_query.allow.is_empty() || s.direct_query.rows_only || !formats::has_any(model, v) {
-        return each_way(s, st, model, v, applied, limits, why);
+        return each_way(s, st, model, v, applied, (limits, None), why);
     }
     *why = Some(MEASURES);
     if !st.dq_formats {
         return None;
     }
     let with = formats::with_measures(model, v)?;
-    each_way(s, st, &with, v, applied, limits, why)
+    each_way(s, st, &with, v, applied, (limits, None), why)
 }
+
+/// What evaluates a query over a state that holds the groups, in place of the visual made of it ([`query`]).
+type Asking<'a> = dyn FnMut(&mut State) -> Option<Value> + 'a;
 
 /// The data of `v` by the first of [`WAYS`] that gives it; `why` says what stopped the first.
 fn each_way(
@@ -3634,12 +3734,13 @@ fn each_way(
     model: &SemanticModel,
     v: &Visual,
     applied: &Applied,
-    limits: &PreviewLimits,
+    (limits, mut ask): (&PreviewLimits, Option<&mut Asking<'_>>),
     why: &mut Option<&'static str>,
 ) -> Option<Value> {
     for way in WAYS {
         let mut stopped = None;
-        let told = from_groups(s, st, model, v, applied, limits, (way, &mut stopped));
+        let asking = ask.as_deref_mut();
+        let told = from_groups(s, st, model, v, applied, (limits, asking), (way, &mut stopped));
         if told.is_some() {
             *why = None;
             return told;
@@ -3663,7 +3764,7 @@ fn from_groups(
     model: &SemanticModel,
     v: &Visual,
     applied: &Applied,
-    limits: &PreviewLimits,
+    (limits, mut ask): (&PreviewLimits, Option<&mut Asking<'_>>),
     (way, why): (Way, &mut Option<&'static str>),
 ) -> Option<Value> {
     let first = grouped(s, st, model, v, applied, (way, 0), why)?;
@@ -3681,6 +3782,7 @@ fn from_groups(
     let pushed = pushable(s, st, model, v, applied);
     for g in &mut gs {
         let counts = joins(s, model, g, why)?;
+        periods::find(s, model, g, (v, applied), &pushed);
         if (passes == 1 || several) && !s.direct_query.joined && way != Way::Counts {
             fewer_joins(s, model, g, &counts, &pushed);
         }
@@ -4015,23 +4117,34 @@ fn from_groups(
     // the values may be too many one by one, and not all at once
     let answered = |d: &Value| d.get("status").and_then(Value::as_str) == Some("ok");
     *why = Some(UNEVALUATED);
-    let mut d = compute_visual(s, &mut iso, visual, applied, limits);
+    let mut evaluated = |iso: &mut State| match ask.as_deref_mut() {
+        Some(ask) => match ask(iso) {
+            Some(d) => (d, true),
+            None => (Value::Null, false),
+        },
+        None => {
+            let d = compute_visual(s, iso, visual, applied, limits);
+            let ok = answered(&d);
+            (d, ok)
+        }
+    };
+    let (mut d, mut ok) = evaluated(&mut iso);
     // too many cells one by one: all at once, which may read a table no measure filters (none
     // here activates a relationship, so the tables filtered are held)
-    if !answered(&d)
+    if !ok
         && gs
             .iter()
             .flat_map(|g| &g.parts.leaves)
             .all(|l| l.simple.activates.is_none())
     {
         iso.dq_groups = true;
-        d = compute_visual(s, &mut iso, visual, applied, limits);
+        (d, ok) = evaluated(&mut iso);
     }
     if iso.dq_short {
         // (a function that reads whole rows: each is needed)
         return None;
     }
-    if !answered(&d) {
+    if !ok {
         return None;
     }
     *why = None;
@@ -4050,7 +4163,7 @@ fn from_groups(
     }
     let mut metas = std::collections::HashMap::new();
     let mut used = iso.dq_used.clone();
-    used.retain(|t| !others.blank.iter().any(|x| x.name.eq_ignore_ascii_case(t)));
+    used.retain(|t| !others.blank.iter().any(|x| x.name.same_name(t)));
     for t in &facts {
         // one note for every pass's statement
         let of: Vec<(&Grouped<'_>, &Meta)> = gs
@@ -4185,6 +4298,7 @@ mod tests {
             row: None,
             bare: false,
             activates: None,
+            over: Vec::new(),
         };
         assert_eq!(
             simple(" sum ( Orders[AMOUNT] ) "),
@@ -4216,6 +4330,7 @@ mod tests {
             row: None,
             bare,
             activates: None,
+            over: Vec::new(),
         };
         assert_eq!(
             iterator("MINX(Sales, Sales[Qty])"),

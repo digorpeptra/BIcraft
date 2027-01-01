@@ -215,15 +215,7 @@ fn column(name: &str, s: Shape) -> RemoteColumn {
 
 /// `text` percent-encoded as one path segment.
 fn segment(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'=') {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
+    bicraft_env::encode::percent(text, |b| b == b'=' || bicraft_env::encode::unreserved(b))
 }
 
 /// A JSON value of a complex property or collection as an M value: objects as records, arrays

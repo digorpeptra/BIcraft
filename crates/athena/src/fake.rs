@@ -192,10 +192,6 @@ pub fn start(script: Script) -> std::io::Result<FakeServer> {
     Ok(FakeServer { port, state })
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn mac(key: &[u8], data: &str) -> Vec<u8> {
     hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), data.as_bytes())
         .as_ref()
@@ -256,17 +252,17 @@ fn check(script: &Script, headers: &[(String, String)], body: &[u8]) -> (Option<
     canonical.push_str(&format!(
         "\n{}\n{}",
         signed.join(";"),
-        hex(digest::digest(&digest::SHA256, body).as_ref())
+        bicraft_env::encode::hex(digest::digest(&digest::SHA256, body).as_ref())
     ));
     let sts = format!(
         "AWS4-HMAC-SHA256\n{date_time}\n{date}/{region}/athena/aws4_request\n{}",
-        hex(digest::digest(&digest::SHA256, canonical.as_bytes()).as_ref())
+        bicraft_env::encode::hex(digest::digest(&digest::SHA256, canonical.as_bytes()).as_ref())
     );
     let k = mac(format!("AWS4{}", script.secret).as_bytes(), date);
     let k = mac(&k, &region);
     let k = mac(&k, "athena");
     let k = mac(&k, "aws4_request");
-    if hex(&mac(&k, &sts)) == signature {
+    if bicraft_env::encode::hex(&mac(&k, &sts)) == signature {
         (None, region)
     } else {
         (Some("InvalidSignatureException"), region)

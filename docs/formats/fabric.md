@@ -98,6 +98,11 @@ type (`Lakehouse` or `Warehouse`, any case), and the call's value is the item's 
 item type before any request. `ConnectionTimeout` is a duration or a number of seconds (0 keeps
 the connector's bounded default).
 
+`source.navigate {kind: fabric_warehouse | fabric_lakehouse, workspace?, database?}` lists one level: the workspaces, a workspace's items, then an item's
+tables with their queries (`Fabric.Warehouse(){[workspaceId="…"]}[Data]{[warehouseId="…"]}[Data]{[Schema="…",Item="…"]}[Data]`); an entry above the tables has a
+`navigate`, the parameters of the next. `{kind: kql_database, server, database}` lists the tables of a KQL database at its query URI
+(`AzureDataExplorer.KqlDatabase(server, database){[Name="…"]}[Data]`). The three are entries of Get data since 2026-12-31.
+
 `source.navigate {kind: fabric_sql, workspace, database}` (ids) and `{kind: fabric_sql_analytics,
 workspace, database, artifact_type}` list one item's tables with their queries.
 

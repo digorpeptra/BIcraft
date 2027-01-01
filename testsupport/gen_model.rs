@@ -340,7 +340,11 @@ pub fn as_tmdl(model: &SemanticModel) -> SemanticModel {
         match v {
             Value::String(s) => {
                 if s.contains('\r') {
-                    let lines: Vec<&str> = s.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+                    let lines: Vec<&str> = s
+                        .split('\n')
+                        // (a carriage return alone ends a line for Microsoft's reader)
+                        .flat_map(|l| l.trim_end_matches('\r').split('\r'))
+                        .collect();
                     *s = lines.join("\n");
                 }
                 if s.split('\n').any(|l| l.trim() == "```") {

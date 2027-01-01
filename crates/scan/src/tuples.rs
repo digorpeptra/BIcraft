@@ -1,6 +1,6 @@
 //! How many combinations of several columns' values the rows of each group hold (the rows of
 //! `SUMMARIZE` over columns of the facts and of the tables they are related to;
-//! `docs/dev/storage-engine.md`, "Distinct counts"), two ways:
+//! `docs/dev/engine.md`, "Distinct counts"), two ways:
 //!
 //! - [`combination_bits`]: a bitmap of every combination the columns could make per group, marked
 //!   as [`distinct_bits`](crate::distinct_bits) marks the values of one column;

@@ -11,6 +11,10 @@ use serde_json::{Map, Value, json};
 /// one was written from.
 pub const CHANGED_SINCE: &str = "changed since it was read";
 
+/// The parameter that says which revision a dialog's content was read at: the engine keeps what others changed since
+/// beside it, or refuses it where both changed the same thing.
+pub const READ_REVISION: &str = "read_revision";
+
 /// An engine command and its parameters.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Call {
@@ -165,8 +169,11 @@ pub fn report_export_pdf(out: &str, pages: Value, hidden: bool, archive: bool, h
 
 /// `report.print`: the pages as [`report_export_pdf`] takes them; `out` only on a server (the
 /// workspace file the browser prints), else the engine picks a temporary file and opens it.
-pub fn report_print(pages: Value, hidden: bool, out: Option<&str>) -> Call {
+pub fn report_print(pages: Value, hidden: bool, high_contrast: bool, out: Option<&str>) -> Call {
     let mut p = json!({"pages": pages, "hidden": hidden});
+    if high_contrast {
+        p["high_contrast"] = json!(true);
+    }
     if let Some(o) = out {
         p["out"] = json!(o);
     }
@@ -222,8 +229,8 @@ pub fn view_export_pdf(pages: Value, hidden: bool, archive: bool, high_contrast:
 
 /// A viewer's Print (the browser on a server, [`crate::App::export_view`]): the PDF of
 /// [`view_export_pdf`], which the browser prints (or downloads when it cannot).
-pub fn view_print(pages: Value, hidden: bool) -> Value {
-    let mut a = view_export_pdf(pages, hidden, false, false);
+pub fn view_print(pages: Value, hidden: bool, high_contrast: bool) -> Value {
+    let mut a = view_export_pdf(pages, hidden, false, high_contrast);
     a["action"] = json!("print");
     a
 }
@@ -382,7 +389,7 @@ mod tests {
             project_new("d", "n", "de"),
             report_render("p", "o.png"),
             report_export_pdf("o.pdf", json!("all"), false, false, false),
-            report_print(json!("current"), false, None),
+            report_print(json!("current"), false, false, None),
             visual_export_data("p", "v", "summarized", "o.csv"),
             report_export_setting("None"),
             page_add("P", 0),

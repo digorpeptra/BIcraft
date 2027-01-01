@@ -9,7 +9,9 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use bicraft_env::aside::FileBytes;
 use bicraft_env::changes::Changes;
+use bicraft_env::files;
 
 use crate::save::write_all;
 use crate::{Error, Project, ReportFormat, locate, read_capped};
@@ -52,12 +54,23 @@ pub fn read_cache_abf(project: &Project) -> Result<Option<Vec<u8>>, Error> {
     std::fs::read(&path).map(Some).map_err(|e| Error::Io(path, e))
 }
 
-/// Writes `bytes` as the project's `.pbi/cache.abf` (through a temporary sibling and a rename).
-pub fn write_cache_abf(project: &Project, bytes: &[u8]) -> Result<(), Error> {
+/// Writes `bytes` as the project's `.pbi/cache.abf` (through a temporary sibling and a rename), a piece at a time: they
+/// may be in a file, and more than the memory takes.
+pub fn write_cache_abf(project: &Project, bytes: &FileBytes) -> Result<(), Error> {
+    const PIECE: usize = 1 << 20;
     let path = cache_abf_path(project).ok_or_else(|| Error::NoModel(project.root.clone()))?;
-    let mut c = Changes::new();
-    c.write(path, bytes.to_vec());
-    write_all(project, c)
+    let write = || -> std::io::Result<()> {
+        let _made = path.parent().map(files::create_dirs).transpose()?;
+        let new = files::Replacement::begin(&path)?;
+        let mut from = 0usize;
+        while from < bytes.len() {
+            let to = from.saturating_add(PIECE).min(bytes.len());
+            files::write_whole(new.file()?, &bytes.read_range(from..to)?)?;
+            from = to;
+        }
+        new.commit(None)
+    };
+    write().map_err(|e| Error::Io(path.clone(), e))
 }
 
 /// The project's `diagramLayout.json` text, or `None` when it has none.
@@ -357,7 +370,7 @@ mod tests {
         };
         let project = create_project(&root, "Shop", &model, ModelFormat::Tmsl).unwrap();
         assert_eq!(read_cache_abf(&project).unwrap(), None);
-        write_cache_abf(&project, &[1, 2, 3]).unwrap();
+        write_cache_abf(&project, &vec![1, 2, 3].into()).unwrap();
         assert_eq!(read_cache_abf(&project).unwrap(), Some(vec![1, 2, 3]));
         assert!(root.join("Shop.SemanticModel/.pbi/cache.abf").is_file());
         assert_eq!(read_diagram_layout(&project).unwrap(), None);

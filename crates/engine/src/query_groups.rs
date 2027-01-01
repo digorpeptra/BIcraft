@@ -40,11 +40,17 @@ fn same(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
-/// The group of table `t`: its first M partition's `queryGroup`.
+/// Whether a query loads `p`: M, or a range of the refresh policy that holds the table's.
+fn of_query(p: &bicraft_model::Partition) -> bool {
+    is_m(&p.source_type) || p.source_type.eq_ignore_ascii_case("policyRange")
+}
+
+/// The group of table `t`: its first M partition's `queryGroup`, or its first range's.
 pub(crate) fn table_group(t: &bicraft_model::Table) -> Option<&str> {
     t.partitions
         .iter()
         .find(|p| is_m(&p.source_type))
+        .or_else(|| t.partitions.iter().find(|p| of_query(p)))
         .and_then(|p| p.extra.get("queryGroup"))
         .and_then(Value::as_str)
 }
@@ -479,7 +485,7 @@ pub(crate) fn query_set_group(s: &mut Session, p: &Value) -> Result<Value, Strin
         }
         false
     } else if let Some(t) = m.tables.iter().find(|t| same(&t.name, name)) {
-        if !t.partitions.iter().any(|x| is_m(&x.source_type)) {
+        if !t.partitions.iter().any(of_query) {
             return Err(format!(
                 "table `{}` is not loaded by a Power Query (M) query",
                 t.name
@@ -519,7 +525,7 @@ pub(crate) fn query_set_group(s: &mut Session, p: &Value) -> Result<Value, Strin
                 .iter_mut()
                 .find(|t| same(&t.name, name))
                 .ok_or("internal: table not found")?;
-            for part in t.partitions.iter_mut().filter(|x| is_m(&x.source_type)) {
+            for part in t.partitions.iter_mut().filter(|x| of_query(x)) {
                 set(&mut part.extra);
             }
             t.name.clone()
@@ -553,7 +559,7 @@ fn group_of(m: &SemanticModel, name: &str) -> Result<Option<String>, String> {
     match m
         .tables
         .iter()
-        .find(|t| same(&t.name, name) && t.partitions.iter().any(|x| is_m(&x.source_type)))
+        .find(|t| same(&t.name, name) && t.partitions.iter().any(of_query))
     {
         Some(t) => Ok(table_group(t).map(str::to_string)),
         None => Err(format!("the model has no Power Query (M) query `{name}`")),
@@ -718,7 +724,7 @@ fn load_off(s: &mut Session, name: &str) -> Result<Value, String> {
 fn load_on(s: &mut Session, p: &Value, name: &str) -> Result<Value, String> {
     let m = crate::commands::model(s)?;
     if let Some(t) = m.tables.iter().find(|t| same(&t.name, name)) {
-        if t.partitions.iter().any(|x| is_m(&x.source_type)) {
+        if t.partitions.iter().any(of_query) {
             return Ok(json!({"query": t.name, "load": true, "changed": false}));
         }
         return Err(format!(

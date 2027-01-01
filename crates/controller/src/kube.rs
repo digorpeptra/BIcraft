@@ -250,7 +250,7 @@ impl HttpKube {
         let mut u = format!("{}{}", self.base, r.collection(&self.group, &self.namespace));
         if let Some(n) = name {
             u.push('/');
-            u.push_str(&encode(n));
+            u.push_str(&bicraft_env::encode::url_part(n));
         }
         u.push_str(sub);
         if !query.is_empty() {
@@ -346,19 +346,6 @@ fn strip(url: &str) -> &str {
     url.find("/api").and_then(|i| url.get(i..)).unwrap_or(url)
 }
 
-/// Percent-encodes a query value or a path segment (unreserved characters kept).
-pub fn encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 const APPLY: &str = "application/apply-patch+yaml";
 
 impl Kube for HttpKube {
@@ -369,11 +356,11 @@ impl Kube for HttpKube {
             let mut q = String::from("limit=500");
             if let Some(s) = selector {
                 q.push_str("&labelSelector=");
-                q.push_str(&encode(s));
+                q.push_str(&bicraft_env::encode::url_part(s));
             }
             if !cont.is_empty() {
                 q.push_str("&continue=");
-                q.push_str(&encode(&cont));
+                q.push_str(&bicraft_env::encode::url_part(&cont));
             }
             let (_, v) = self.call("GET", &self.url(r, None, "", &q), None)?;
             if let Some(items) = v.get("items").and_then(Value::as_array) {
@@ -675,7 +662,7 @@ mod tests {
             "/api/v1/namespaces/bi/persistentvolumeclaims"
         );
         assert_eq!(
-            encode("app.kubernetes.io/managed-by=x"),
+            bicraft_env::encode::url_part("app.kubernetes.io/managed-by=x"),
             "app.kubernetes.io%2Fmanaged-by%3Dx"
         );
         let k = HttpKube::with_url("http://127.0.0.1:8001/", "bicraft.dev", "bi").unwrap();

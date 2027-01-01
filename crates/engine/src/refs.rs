@@ -269,6 +269,9 @@ pub(crate) fn field_text(f: &FieldRef) -> String {
             let (table, column) = bicraft_report::query::group_ref(raw).unwrap_or_default();
             dax_column(&table, &column)
         }
+        FieldRef::Other { raw } if bicraft_report::query::hierarchy_level(raw).is_some() => {
+            crate::report_fix::level_text(&bicraft_report::query::hierarchy_level(raw).unwrap_or_default())
+        }
         FieldRef::Other { .. } => match bicraft_report::query::visual_calc(f) {
             Some(c) => format!("visual calculation [{}]", c.name),
             None => match bicraft_report::query::sparkline(f) {
@@ -425,6 +428,8 @@ pub(crate) struct Site<'a> {
     /// `SourceRef.Schema` is `extension`: a report-level object (`reportExtensions.json`), not a
     /// model object.
     pub extension: bool,
+    /// The date hierarchy of the column (`PropertyVariationSource`), not the column itself.
+    pub variation: bool,
 }
 
 pub(crate) enum Action {
@@ -476,7 +481,7 @@ fn visit_at(
                 ("GroupRef", SiteKind::Column),
             ] {
                 if let Some(Value::Object(inner)) = o.get_mut(key) {
-                    field_site(inner, kind, scope, f);
+                    field_site(inner, (kind, key == "PropertyVariationSource"), scope, f);
                 }
             }
             let action = match o.get("Entity") {
@@ -486,6 +491,7 @@ fn visit_at(
                     property: "",
                     direct: true,
                     extension: o.get("Schema").and_then(Value::as_str) == Some("extension"),
+                    variation: false,
                 })),
                 _ => None,
             };
@@ -504,7 +510,7 @@ fn visit_at(
 /// `{Expression: {SourceRef: {Entity | Source, Schema?}}, Property}`.
 fn field_site(
     inner: &mut Map<String, Value>,
-    kind: SiteKind,
+    (kind, variation): (SiteKind, bool),
     scope: &[(String, String)],
     f: &mut dyn FnMut(&Site<'_>) -> Action,
 ) {
@@ -517,6 +523,7 @@ fn field_site(
         property: &property,
         direct,
         extension,
+        variation,
     });
     match action {
         Action::Keep => {}
@@ -606,11 +613,11 @@ fn find_refs_at(v: &Value, scope: &mut Vec<(String, String)>, depth: usize, f: &
                     }
                 }
             }
-            for (found, kind) in [
-                (column, SiteKind::Column),
-                (measure, SiteKind::Measure),
-                (variation, SiteKind::Column),
-                (group, SiteKind::Column),
+            for (found, kind, variation) in [
+                (column, SiteKind::Column, false),
+                (measure, SiteKind::Measure, false),
+                (variation, SiteKind::Column, true),
+                (group, SiteKind::Column, false),
             ] {
                 if let Some(Value::Object(inner)) = found
                     && let Some((entity, property, direct, extension)) = field_parts(inner, scope)
@@ -621,6 +628,7 @@ fn find_refs_at(v: &Value, scope: &mut Vec<(String, String)>, depth: usize, f: &
                         property: &property,
                         direct,
                         extension,
+                        variation,
                     });
                 }
             }
@@ -631,6 +639,7 @@ fn find_refs_at(v: &Value, scope: &mut Vec<(String, String)>, depth: usize, f: &
                     property: "",
                     direct: true,
                     extension: schema.and_then(Value::as_str) == Some("extension"),
+                    variation: false,
                 });
             }
             for child in o.values() {
@@ -937,8 +946,8 @@ impl ModelChange {
         }
     }
 
-    /// The rewrite for a matching site, `None` when it cannot be rewritten in place (a measure
-    /// moved but referenced through a `From` alias that other references share).
+    /// The rewrite for a matching site, `None` when it cannot be rewritten in place (a field of another
+    /// table referenced through a `From` alias, which [`leave_alias`] rewrites first).
     fn site_action(&self, s: &Site<'_>) -> Option<Action> {
         match self {
             Self::TableRenamed { new, .. } => Some(Action::SetEntity(new.clone())),
@@ -1049,6 +1058,44 @@ fn follow_levels(
     n
 }
 
+/// The references of `doc` to a field that `change` gives another table, where a query's alias names their
+/// table: rewritten with an alias of their own. Returns how many.
+fn leave_alias(doc: &mut Value, change: &ModelChange) -> usize {
+    let (key, table, name, to_table, to_name) = match change {
+        ModelChange::Rebound {
+            measure,
+            table,
+            name,
+            to_table,
+            to_name,
+        } => {
+            let key = if *measure { "Measure" } else { "Column" };
+            (key, table, name, to_table, to_name)
+        }
+        ModelChange::MeasureMoved { from, measure, to } => ("Measure", from, measure, to, measure),
+        _ => return 0,
+    };
+    if table.eq_ignore_ascii_case(to_table) {
+        return 0;
+    }
+    crate::query_alias::split(doc, table, to_table, &mut |o, old, new| {
+        let Some(Value::Object(f)) = o.get_mut(key) else {
+            return false;
+        };
+        let named = f.get("Property").and_then(Value::as_str);
+        if !named.is_some_and(|n| n.eq_ignore_ascii_case(name))
+            || f.get("Expression")
+                .and_then(|e| e.pointer("/SourceRef/Schema"))
+                .is_some()
+            || !crate::query_alias::repoint(f.get_mut("Expression"), old, new)
+        {
+            return false;
+        }
+        f.insert("Property".into(), json!(to_name));
+        true
+    })
+}
+
 /// Finds what `change` affects in `report`, and rewrites it when `update` is set (only for
 /// [`ModelChange::rewritable`] changes). Returns the JSON for the edit result and whether the
 /// report was modified.
@@ -1093,7 +1140,8 @@ pub(crate) fn apply_change(report: &mut Report, change: &ModelChange, update: bo
     let mut other_count = 0usize;
     let mut not_updated = 0usize;
     for (loc, doc) in raw_documents(report) {
-        let mut count = 0usize;
+        let mut count = if update { leave_alias(doc, change) } else { 0 };
+        modified |= count > 0;
         visit(doc, &mut |site| {
             if !change.matches_site(site) {
                 return Action::Keep;

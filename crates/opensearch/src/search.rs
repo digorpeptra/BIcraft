@@ -208,15 +208,7 @@ fn segment(index: &str) -> Result<String, ConnectError> {
             index.chars().take(80).collect::<String>()
         )));
     }
-    let mut out = String::with_capacity(index.len());
-    for b in index.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    Ok(out)
+    Ok(bicraft_env::encode::url_part(index))
 }
 
 /// Reads `index` through a point in time, `size` hits a page, handing each page's hits to

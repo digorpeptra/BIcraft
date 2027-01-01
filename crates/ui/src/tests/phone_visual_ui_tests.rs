@@ -85,7 +85,7 @@ pub(super) fn session() -> Session {
 
 /// The visuals of the page drawn: their type and place (report pixels), in the order they are read.
 fn seen(h: &Harness<'_, App>) -> Vec<(String, String, Rect)> {
-    let d = crate::mobile::built(h.state()).unwrap();
+    let d = crate::mobile::drawn_of(h.state()).unwrap();
     let all = d["report"]["pages"][0]["visuals"].as_array().unwrap().clone();
     let n = |v: &Value, k: &str| v[k].as_f64().unwrap() as f32;
     all.iter()
@@ -322,7 +322,7 @@ fn a_visual_keeps_the_colour_it_stood_on_and_the_title_written_over_it() {
         s
     };
     let mut h = reader((390.0, 780.0), make);
-    let d = crate::mobile::built(h.state()).unwrap().clone();
+    let d = crate::mobile::drawn_of(h.state()).unwrap().clone();
     let all = d["report"]["pages"][0]["visuals"].as_array().unwrap();
     let at = |v: &Value| v["y"].as_f64().unwrap()..v["y"].as_f64().unwrap() + v["height"].as_f64().unwrap();
     let panel = all
@@ -360,7 +360,7 @@ fn a_phone_layout_keeps_its_places_and_takes_the_colours_of_the_pages_picture() 
         own["background_image"]["image"].is_object(),
         "a picture for the wide page"
     );
-    let drawn = crate::mobile::built(h.state()).unwrap();
+    let drawn = crate::mobile::drawn_of(h.state()).unwrap();
     let p = &drawn["report"]["pages"][0];
     assert!(p["background_image"].is_null());
     let all = p["visuals"].as_array().unwrap();

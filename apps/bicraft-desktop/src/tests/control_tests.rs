@@ -317,7 +317,7 @@ fn drive(gpu: bool) {
         return;
     }
     assert_eq!(shot["ok"], true, "{shot}");
-    let png = bicraft_ui::control::unbase64(shot["result"]["png"].as_str().unwrap()).unwrap();
+    let png = bicraft_env::encode::unbase64(shot["result"]["png"].as_str().unwrap()).unwrap();
     let pm = tiny_skia::Pixmap::decode_png(&png).unwrap();
     assert!(
         pm.width() >= 1280 && pm.height() >= 800,

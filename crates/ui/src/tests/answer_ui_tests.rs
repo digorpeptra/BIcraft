@@ -406,11 +406,14 @@ fn optional_booleans_show_their_default() {
     steps(&mut h, 3);
     let toggled = |h: &Harness<'_, App>, name: &str| h.get_by_label(name).accesskit_node().toggled();
     assert_eq!(
-        toggled(&h, "kept"),
+        toggled(&h, "List what is kept, and why"),
         Some(egui::accesskit::Toggled::True),
         "default true"
     );
-    assert_eq!(toggled(&h, "keep metadata"), Some(egui::accesskit::Toggled::True));
+    assert_eq!(
+        toggled(&h, "Translations and perspectives count as uses"),
+        Some(egui::accesskit::Toggled::True)
+    );
     assert_eq!(h.query_all_by_label("(default)").count(), 2);
     let f = h.state().form.as_ref().unwrap();
     assert_eq!(
@@ -419,7 +422,7 @@ fn optional_booleans_show_their_default() {
         "defaults are left out"
     );
     // touched: sent; Reset: left out again
-    h.get_by_label("kept").click();
+    h.get_by_label("List what is kept, and why").click();
     steps(&mut h, 2);
     let f = h.state().form.as_ref().unwrap();
     assert_eq!(form::params(f, crate::i18n::Lang::En), Ok(json!({"kept": false})));
@@ -427,7 +430,10 @@ fn optional_booleans_show_their_default() {
     steps(&mut h, 2);
     let f = h.state().form.as_ref().unwrap();
     assert_eq!(form::params(f, crate::i18n::Lang::En), Ok(json!({})));
-    assert_eq!(toggled(&h, "kept"), Some(egui::accesskit::Toggled::True));
+    assert_eq!(
+        toggled(&h, "List what is kept, and why"),
+        Some(egui::accesskit::Toggled::True)
+    );
     // a default false
     h.state_mut().form = None;
     form::open(h.state_mut(), "table.add", json!({}));
@@ -683,6 +689,12 @@ fn the_palette_has_a_second_chord_in_a_browser() {
         h.key_press_modifiers(Modifiers::ALT, Key::Q);
         steps(&mut h, 3);
         assert_eq!(h.state().palette.is_some(), takes);
+        // the button that opens it names both
+        assert_eq!(
+            h.query_by_label("Search commands (Ctrl+Shift+P, Alt+Q)")
+                .is_some(),
+            takes
+        );
         let os = egui::os::OperatingSystem::Windows;
         let (_, keys) = crate::shortcuts_list::rows(crate::i18n::Lang::En, takes, "palette", os);
         assert_eq!(keys.iter().any(|(k, _)| k == "Alt+Q"), takes, "{keys:?}");

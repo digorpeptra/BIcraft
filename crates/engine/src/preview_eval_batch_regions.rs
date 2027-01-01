@@ -1,4 +1,5 @@
-//! Groups that the memory of a query does not hold together, by parts (`docs/dev/batch-evaluation.md`, "Groups past memory"): each
+//! Groups that the memory of a query does not hold together, by parts (`docs/dev/engine.md`, "Groups past memory"):
+//! each
 //! part has the groups of a range of the values of one of their columns, as if a filter that nothing shows were on it, and what is
 //! asked of the groups is made of each part in turn: the rows a condition keeps, the first ones, one value for each group.
 //! What was made of a part is let go before the next one. The first cells alone of one grouping, or the rows shown of an answer,

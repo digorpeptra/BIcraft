@@ -120,7 +120,7 @@ const FINDINGS_HEAD: &str = "\
 const INSIDE_LABEL: &str = "an automatic inside data label takes the theme's background colour on every fill";
 
 /// Text and background colours under 4.5:1 that Power BI Desktop 2.161.732.0 draws itself on this
-/// report (docs/dev/render.md, "Desktop capture of the render test report"): BIcraft keeps them, so
+/// report (docs/dev/render.md, "Render test report"): BIcraft keeps them, so
 /// the report looks as it does in Power BI, and the contrast check accepts them, each for its
 /// reason: (text, background, reason).
 const DESKTOP_COLOURS: [(&str, &str, &str); 6] = [

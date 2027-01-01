@@ -37,6 +37,7 @@ pub(crate) fn database(doc: &Value) -> Result<SemanticModel, Error> {
         annotations: m.annotations(),
         database_extra: d.extra(),
         extra: m.extra(),
+        unread: bicraft_model::Unread::default(),
     })
 }
 

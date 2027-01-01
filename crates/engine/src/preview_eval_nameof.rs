@@ -20,6 +20,7 @@
 
 use bicraft_dax::ast::Expr;
 use bicraft_daxlang::{bracket, quote_table};
+use bicraft_model::NameCase;
 
 use super::super::Fail;
 use super::{Engine, Scope, V, arg, dax_error, keyword, need, unsupported};
@@ -122,7 +123,7 @@ impl Engine<'_, '_> {
                         .tables
                         .iter()
                         .find(|t| match table {
-                            Some(q) => t.name.eq_ignore_ascii_case(q),
+                            Some(q) => t.name.same_name(q),
                             None => t.measures.iter().any(|m| m.name.to_lowercase() == lower),
                         })
                         .map(|t| t.name.clone());
