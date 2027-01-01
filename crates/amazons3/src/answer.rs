@@ -219,7 +219,7 @@ pub fn read_error(body: &[u8]) -> Option<S3Error> {
 }
 
 /// An ISO 8601 date of S3 (`2011-02-26T01:56:20.000Z`, `2024-11-14T23:32:47+00:00`) as a UTC
-/// datetime, to the millisecond; null when it does not read.
+/// datetime, to 100 ns; null when it does not read.
 pub fn iso_date(text: Option<&str>) -> RemoteValue {
     let Some(ts) = text.and_then(|t| t.trim().parse::<jiff::Timestamp>().ok()) else {
         return RemoteValue::Null;
@@ -238,6 +238,7 @@ pub fn iso_date(text: Option<&str>) -> RemoteValue {
         day,
         millis,
     }
+    .finer(u16::try_from(dt.subsec_nanosecond() % 1_000_000 / 100).unwrap_or(0))
 }
 
 #[cfg(test)]

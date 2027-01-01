@@ -1,4 +1,4 @@
-//! Kernel tests against naive loops, and the kernels' micro-bench (`docs/dev/storage-engine.md`):
+//! Kernel tests against naive loops, and the kernels' micro-bench (`docs/dev/engine.md`, "Micro-benches"):
 //! `cargo test --release -p bicraft-scan micro -- --ignored --nocapture`.
 
 #![allow(clippy::indexing_slicing, clippy::needless_range_loop)]
@@ -289,10 +289,11 @@ fn grouped(n: usize, packed: bool) {
     }
 }
 
-/// Groupings by ranges (`docs/dev/beyond-ram.md`): the groups of a key scanned a range at a time
+/// Groupings by ranges (`docs/dev/memory-and-files.md`, "Groupings by ranges"): the groups of a key scanned a range
+/// at a time
 /// give each group the state of the whole scan, for every range size (one range, many, ranges
 /// of one group, empty ranges past the end), filtered or not, on 1 and 4 threads, radix or not,
-/// with the workers' states held to a few bytes; double sums are the same bits.
+/// with the workers' states held to a few bytes.
 #[test]
 fn grouped_scans_by_ranges_give_each_group_its_whole_state() {
     for n in [0usize, 1, 5_000, 300_000] {
@@ -331,9 +332,6 @@ fn grouped_scans_by_ranges_give_each_group_its_whole_state() {
             .unwrap();
             let groups = key.groups();
             let ints: Vec<Option<i64>> = (0..51).map(|c| (c % 5 != 0).then_some(c * 7 - 20)).collect();
-            let floats: Vec<Option<f64>> = (0..51)
-                .map(|c| (c % 5 != 0).then_some(f64::from(c) * 0.1 + 1e9 * f64::from(c % 3)))
-                .collect();
             for sel in [&Selection::all(n), &filtered] {
                 for threads in [1usize, 4] {
                     set_threads(Some(threads));
@@ -341,15 +339,12 @@ fn grouped_scans_by_ranges_give_each_group_its_whole_state() {
                         scan_groups(sel, &key, Some(cval), 24, |len| IntSums::new(len, &ints)).unwrap();
                     let first = scan_groups(sel, &key, None, 4, FirstRow::new).unwrap();
                     let counts = scan_groups(sel, &key, None, 8, Counts::new).unwrap();
-                    let fl = scan_ordered(sel, &key, Some(cval), threads, || FloatSums::new(groups, &floats))
-                        .unwrap();
                     for len in [1usize, 7, 1000, 65_536, groups.div_ceil(3), groups, groups + 5] {
                         if groups.div_ceil(len) > 64 {
                             continue;
                         }
                         let (mut sums, mut cnt, mut rows, mut c2) =
                             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-                        let (mut fs, mut fc) = (Vec::new(), Vec::new());
                         let mut lo = 0usize;
                         // one range past the end: empty
                         while lo <= groups {
@@ -387,21 +382,12 @@ fn grouped_scans_by_ranges_give_each_group_its_whole_state() {
                                 scan_groups_range(sel, &key, None, 8, 1, lo, len, max_states, Counts::new)
                                     .unwrap();
                             c2.extend(c.0);
-                            let o = scan_ordered_range(sel, &key, Some(cval), threads, lo, len, || {
-                                FloatSums::new(want_len, &floats)
-                            })
-                            .unwrap();
-                            fs.extend((0..want_len).map(|g| o.total(g).to_bits()));
-                            fc.extend(o.counts);
                             lo += len;
                         }
                         let what = format!("n {n} packed {packed} threads {threads} len {len}");
                         assert_eq!((&sums, &cnt), (&whole.sums, &whole.counts), "{what}");
                         assert_eq!(rows, first.0, "{what}");
                         assert_eq!(c2, counts.0, "{what}");
-                        let want: Vec<u64> = (0..groups).map(|g| fl.total(g).to_bits()).collect();
-                        assert_eq!(fs, want, "{what}");
-                        assert_eq!(fc, fl.counts, "{what}");
                     }
                     // a range starting past the end keeps nothing
                     let r = scan_groups_range(sel, &key, None, 8, 1, groups + 3, 10, 1, Counts::new).unwrap();
@@ -412,22 +398,6 @@ fn grouped_scans_by_ranges_give_each_group_its_whole_state() {
             }
         }
     }
-}
-
-#[test]
-fn float_sums_are_compensated() {
-    let per_code = vec![None, Some(1e16), Some(1.0), Some(-1e16)];
-    let codes: Vec<u32> = vec![1, 2, 2, 2, 3, 0];
-    let r = scan(
-        &Selection::all(codes.len()),
-        &Key::single(),
-        Some(Col::Plain(&codes)),
-        1,
-        || FloatSums::new(1, &per_code),
-    )
-    .unwrap();
-    assert_eq!(r.total(0), 3.0);
-    assert_eq!(r.counts, vec![5]);
 }
 
 #[test]

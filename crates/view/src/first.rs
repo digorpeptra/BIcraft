@@ -1,5 +1,5 @@
 //! `GET /api/first`: the page a phone opens on, drawn by the server while the browser app is still on its way
-//! (docs/dev/webui.md, "The first page on a phone"). It is drawn from the snapshot of the reader who asks, the one
+//! (docs/dev/interface.md, "The first page on a phone"). It is drawn from the snapshot of the reader who asks, the one
 //! their app is given next, laid out as the app lays it out ([`bicraft_render::phone_page`]) at the size of
 //! their screen: the app takes its place without anything moving.
 //!
@@ -19,10 +19,15 @@ use bicraft_render::fallback::Fallback;
 use bicraft_render::{FontBook, RenderOptions, phone_page, words};
 use serde_json::{Value, json};
 
+/// The height of the band that says that roles are applied, on one line (`crates/ui/src/view_as.rs`).
+const BAND: f64 = 34.5;
 /// The route.
 pub const ROUTE: &str = "/api/first";
 /// A window this wide or wider (CSS pixels) is no phone held upright (`bicraft-ui`, `phone::NARROW`).
 const NARROW: f64 = 600.0;
+/// A screen for fingers lower than this is a phone on its side (`bicraft-ui`, `phone::LOW`), and the widest one.
+const LOW: f64 = 480.0;
+const WIDEST: f64 = 1200.0;
 /// The sharpest a page is drawn (device pixels per CSS pixel): past it a phone's eye sees nothing more.
 const DENSEST: f64 = 3.0;
 /// How far under what is in sight the page is drawn, in screens.
@@ -38,30 +43,36 @@ const MAX_IMAGES: usize = 2 << 20;
 /// Under this many device pixels for a report pixel the app draws text by subpixel (`pages::LCD_TEXT_BELOW`).
 const LCD_BELOW: f64 = 1.75;
 
-/// The screen the page is drawn for: the window's width, the height in sight of the page, and device pixels
-/// per CSS pixel.
+/// The screen the page is drawn for: the window's width, the height in sight of the page, device pixels
+/// per CSS pixel, and whether it is a phone's on its side, which shows the computer's page whole.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Screen {
     width: f64,
     height: f64,
     density: f64,
+    lying: bool,
 }
 
 impl Screen {
-    /// Reads the query's `w`, `h` and `d`; `None` for anything but a phone held upright.
-    pub fn of(w: Option<&str>, h: Option<&str>, d: Option<&str>) -> Option<Screen> {
+    /// Reads the query's `w`, `h` and `d`, of a screen `lying` on its side or not; `None` for anything but a
+    /// phone.
+    pub fn of(w: Option<&str>, h: Option<&str>, d: Option<&str>, lying: bool) -> Option<Screen> {
         let number = |t: Option<&str>| {
             let t = t.filter(|t| t.len() <= 16)?;
             t.parse::<f64>().ok().filter(|n| n.is_finite())
         };
         let (width, height, density) = (number(w)?, number(h)?, number(d)?);
-        ((200.0..NARROW).contains(&width) && (100.0..=2000.0).contains(&height) && density > 0.0).then_some(
-            Screen {
-                width,
-                height,
-                density: density.clamp(1.0, DENSEST),
-            },
-        )
+        let phone = if lying {
+            (NARROW..=WIDEST).contains(&width) && (100.0..LOW).contains(&height)
+        } else {
+            (200.0..NARROW).contains(&width) && (100.0..=2000.0).contains(&height)
+        };
+        (phone && density > 0.0).then_some(Screen {
+            width,
+            height,
+            density: density.clamp(1.0, DENSEST),
+            lying,
+        })
     }
 }
 
@@ -128,15 +139,29 @@ pub fn draw(
     let p = snap.pointer(&format!("/report/pages/{page}"))?;
     let found = Fallback::new();
     let fonts = FontBook::bundled_only().with_fallback(Arc::clone(&found));
-    let (slicers, pills) = phone_page::pills(snap, page, &fonts);
-    let own = phone_page::has_layout(snap, page);
-    let mut laid = phone_page::for_reader(snap, page, assets, &fonts, own, &slicers, pills)?;
+    let mut laid = if screen.lying {
+        // (a page without a visual is no page to wait for)
+        list(p, "visuals").first()?;
+        snap.clone()
+    } else {
+        let (slicers, pills) = phone_page::pills(snap, page, &fonts);
+        let own = phone_page::has_layout(snap, page);
+        phone_page::for_reader(snap, page, assets, &fonts, own, &slicers, pills)?
+    };
     let at = format!("/report/pages/{page}");
     // (the whole page in words, further than it is drawn)
     let words = told(&laid, page, &fonts);
     let of = laid.pointer_mut(&at)?;
     let (width, whole) = (num(of, "width").max(1.0), num(of, "height").max(1.0));
-    let zoom = screen.width / width;
+    // (on its side the whole page is in sight, `phone::page`)
+    let zoom = if screen.lying {
+        // (less the band that says that roles are applied, on one line)
+        let band = if roles(snap) > 0 { BAND } else { 0.0 };
+        let room = (screen.height - band).max(1.0);
+        (screen.width / width).min(room / whole).clamp(0.05, 8.0)
+    } else {
+        screen.width / width
+    };
     let scale = zoom * screen.density;
     // what is far under the screen waits for the app
     let high = whole.min((screen.height * (1.0 + UNDER) / zoom).ceil());
@@ -156,10 +181,14 @@ pub fn draw(
         ..RenderOptions::default()
     };
     let mut image = bicraft_render::render_page(&laid, page, assets, &fonts, &options).ok()?;
-    if let Some(ask) = faces.and_then(|_| found.take()) {
+    // the characters of regular text, then those of bold text
+    for _ in 0..2 {
+        let Some(ask) = faces.and_then(|_| found.take()) else {
+            break;
+        };
         let answer = faces.and_then(|f| f.answer(&face_server::path(&ask)));
         if let Some(answer) = answer
-            .and_then(|b| face_server::decode(&b))
+            .and_then(|b| face_server::decode_for(&b, ask.bold))
             .filter(|a| !a.is_empty())
         {
             found.provide(&ask, answer);
@@ -168,7 +197,11 @@ pub fn draw(
     }
     let row = usize::try_from(image.width).ok()?.checked_mul(4)?;
     let rows = usize::try_from(image.height).ok()?;
-    let sight = ((screen.height * screen.density).ceil() as usize).clamp(1, rows.max(1));
+    let sight = if screen.lying {
+        rows
+    } else {
+        ((screen.height * screen.density).ceil() as usize).clamp(1, rows.max(1))
+    };
     let cut = sight.checked_mul(row)?.min(image.rgba.len());
     let (seen, under) = image.rgba.split_at(cut);
     let pictures = [
@@ -184,16 +217,23 @@ pub fn draw(
         said: json!({
             "page": text(p, "display_name"),
             "report": report_name(snap),
-            "width": screen.width,
+            "width": if screen.lying { width * zoom } else { screen.width },
+            "lying": screen.lying,
             "heights": [css(sight), css(rows.saturating_sub(sight))],
             "whole": whole * zoom,
             "ground": ground,
             "bar": bar(snap, alone),
-            "roles": snap.pointer("/view/model_roles").and_then(Value::as_array).map_or(0, Vec::len),
+            "roles": roles(snap),
             "words": words,
         }),
         pictures,
     })
+}
+
+/// How many roles of the model the server applies to what is shown.
+fn roles(snap: &Value) -> usize {
+    let all = snap.pointer("/view/model_roles").and_then(Value::as_array);
+    all.map_or(0, Vec::len)
 }
 
 /// The visuals of the page in words, from its top: `{name, text, columns, rows}` of each, for a screen reader.
@@ -273,7 +313,7 @@ mod tests {
     use super::*;
 
     fn screen(w: &str, h: &str, d: &str) -> Option<Screen> {
-        Screen::of(Some(w), Some(h), Some(d))
+        Screen::of(Some(w), Some(h), Some(d), false)
     }
 
     fn blocks(mut body: &[u8]) -> Vec<Vec<u8>> {
@@ -299,7 +339,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_phone_held_upright_has_a_picture() {
+    fn only_a_phone_has_a_picture() {
         assert!(screen("390", "738", "3").is_some());
         for (w, h, d) in [
             ("600", "738", "3"),
@@ -318,7 +358,42 @@ mod tests {
             screen("390", "738", "40"),
             "no denser than an eye"
         );
-        assert_eq!(Screen::of(None, Some("738"), Some("3")), None);
+        assert_eq!(Screen::of(None, Some("738"), Some("3"), false), None);
+        let lying = |w: &str, h: &str| Screen::of(Some(w), Some(h), Some("3"), true).is_some();
+        assert!(lying("844", "342"));
+        assert!(!lying("390", "342") && !lying("844", "700") && !lying("1280", "342"));
+    }
+
+    /// On its side a phone shows the computer's page, whole, whatever its shape.
+    #[test]
+    fn a_phone_on_its_side_has_the_whole_page() {
+        let snap = report(json!([text_box("low", 590, "At the foot")]));
+        for (w, h) in [("844", "342"), ("1100", "150")] {
+            let screen = Screen::of(Some(w), Some(h), Some("2"), true).unwrap();
+            let first = draw(&snap, &HashMap::new(), None, screen, false).unwrap();
+            let png = &first.pictures[0];
+            let at = |i: usize| f64::from(u32::from_be_bytes(png[i..i + 4].try_into().unwrap()));
+            let (wide, high) = (at(16) / 2.0, at(20) / 2.0);
+            assert!(wide <= screen.width + 1.0 && high <= screen.height + 1.0);
+            assert!(
+                (wide / high - 1280.0 / 720.0).abs() < 0.02,
+                "the page keeps its shape: {wide} x {high}"
+            );
+            assert!(first.pictures[1].is_empty(), "nothing is under it");
+            assert!((first.said["width"].as_f64().unwrap() - wide).abs() <= 1.0);
+            assert!(first.said["words"].to_string().contains("At the foot"));
+        }
+        // under the band that says that roles are applied, where the app shows it
+        let phone = Screen::of(Some("844"), Some("342"), Some("2"), true).unwrap();
+        let mut served = snap.clone();
+        served["view"] = json!({"model_roles": ["East"]});
+        let high = |snap: &Value| {
+            let first = draw(snap, &HashMap::new(), None, phone, false).unwrap();
+            first.said["whole"].as_f64().unwrap()
+        };
+        assert!(high(&snap) > phone.height - 1.0 && high(&served) <= phone.height - BAND);
+        let bare = Screen::of(Some("844"), Some("342"), Some("2"), true).unwrap();
+        assert!(draw(&report(json!([])), &HashMap::new(), None, bare, false).is_none());
     }
 
     /// The two pictures are the page from its top, one under the other, as wide as the screen; the words are

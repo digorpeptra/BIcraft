@@ -865,37 +865,43 @@ fn scatter_draws_every_point_up_to_the_cap_and_notes_the_rest() {
     let points = out.hits.iter().filter(|h| h.get("group").is_some()).count();
     assert_eq!(points, 1500, "every point drawn, none sampled");
     assert!(!texts(&out).iter().any(|t| t.starts_with("First")));
-    let many = layout(
-        "scatter",
-        &scatter_input(12_000, json!({"density": "off"})),
-        600.0,
-        400.0,
-    );
-    let points = many.hits.iter().filter(|h| h.get("group").is_some()).count();
-    assert_eq!(points, scatter::MAX_POINTS);
-    assert!(
-        texts(&many).iter().any(|t| t == "First 10,000 of 12,000 points"),
-        "{:?}",
-        texts(&many)
-    );
+    // asked for one by one where they are too many: drawn, with a warning
+    for (n, drawn, said) in [
+        (12_000, 12_000, "12,000 points: slow to draw and hard to read"),
+        (102_000, scatter::MAX_POINTS, "First 100,000 of 102,000 points"),
+    ] {
+        let many = layout(
+            "scatter",
+            &scatter_input(n, json!({"density": "off"})),
+            900.0,
+            400.0,
+        );
+        // (each is the pointer's, or under one that is)
+        let points = many.hits.iter().filter(|h| h.get("group").is_some()).count();
+        assert_eq!(points + many.under.len(), drawn);
+        assert!(points > drawn / 10, "{points}");
+        assert!(
+            texts(&many).iter().any(|t| t.starts_with(said)),
+            "{:?}",
+            texts(&many)
+        );
+    }
 }
 
 #[test]
 fn scatter_switches_to_density_cells_above_the_threshold() {
-    let below = layout("scatter", &scatter_input(1500, json!({})), 600.0, 400.0);
+    let below = layout("scatter", &scatter_input(10_000, json!({})), 600.0, 400.0);
     assert!(below.hits.iter().all(|h| h.get("cell").is_none()));
-    let above = layout("scatter", &scatter_input(2500, json!({})), 600.0, 400.0);
+    let above = layout("scatter", &scatter_input(10_001, json!({})), 600.0, 400.0);
     let cells: Vec<&Value> = above.hits.iter().filter(|h| h.get("cell").is_some()).collect();
     assert!(!cells.is_empty());
-    assert!(
-        above.hits.iter().all(|h| h.get("group").is_none()),
-        "no single points"
-    );
     let n: u64 = cells.iter().map(|h| h["n"].as_u64().unwrap()).sum();
-    assert_eq!(n, 2500, "every point counted in one cell");
+    // (a point far from the others is a point)
+    let alone = above.hits.iter().filter(|h| h.get("group").is_some()).count();
+    assert_eq!(n + alone as u64, 10_001, "every point counted in one cell");
     let rows: usize = cells.iter().map(|h| h["rows"].as_array().unwrap().len()).sum();
-    assert_eq!(rows, 2500, "a click on a cell selects every point of it");
-    assert!(texts(&above).iter().any(|t| t.contains("density view")));
+    assert_eq!(rows as u64, n, "a click on a cell selects every point of it");
+    assert!(texts(&above).iter().any(|t| t == "Heat map of 10,001 points"));
     // forced off: points again; a lower threshold: cells
     let off = layout(
         "scatter",
@@ -1313,5 +1319,164 @@ fn small_scatters_and_venns_write_nothing_over_something_else() {
             "{:?}",
             texts(&out)
         );
+    }
+}
+
+/// A matrix with room for one row under its headers shows its first row, not its total alone, and the reader
+/// scrolls to the total (G1016).
+#[test]
+fn a_low_matrix_shows_its_rows_before_its_total() {
+    let mut body: Vec<Value> = (0..6)
+        .map(|i| json!({"depth": 0, "label": format!("Row {i}"), "state": "", "total": false, "cells": [i]}))
+        .collect();
+    body.push(json!({"depth": 0, "label": "Total", "state": "", "total": true, "cells": [15]}));
+    let at = |first: usize, h: f64| {
+        let input = json!({"body": body, "cols": [{"path": ["2024"], "ids": [0], "v": 0}], "names": ["Sales"],
+                           "formats": ["#,0"], "rowName": "Item", "first": first});
+        texts(&layout("matrix", &input, 300.0, h))
+    };
+    let one = (30..200)
+        .map(|h| at(0, f64::from(h)))
+        .find(|t| t.iter().any(|x| x.starts_with("Row") || x == "Total"))
+        .unwrap();
+    assert!(one.contains(&"Row 0".to_string()), "{one:?}");
+    let h = (30..200)
+        .map(f64::from)
+        .find(|h| at(0, *h).contains(&"Row 0".to_string()))
+        .unwrap();
+    assert!(at(6, h).contains(&"Total".to_string()), "{:?}", at(6, h));
+    // with room for more, the total stays in place under them
+    let high = at(0, 200.0);
+    assert!(
+        high.contains(&"Row 0".to_string()) && high.contains(&"Total".to_string()),
+        "{high:?}"
+    );
+}
+
+/// The rows a Venn diagram cannot place, without an item or without a set, are counted (G534).
+#[test]
+fn a_venn_says_how_many_rows_have_no_item_or_no_set() {
+    let notes = |rows: Value| layout("venn", &json!({"rows": rows}), 400.0, 300.0).cuts.note();
+    let whole = json!([["1", "A"], ["2", "A"], ["2", "B"]]);
+    assert_eq!(notes(whole), None);
+    let blank = json!([
+        ["1", "A"],
+        ["2", "A"],
+        ["2", "B"],
+        [null, "A"],
+        ["3", null],
+        ["", "B"]
+    ]);
+    assert_eq!(
+        notes(blank).as_deref(),
+        Some("Rows left out, blank item or set: 3")
+    );
+}
+
+/// A legend's title gives way to its entries where both have no room (G151).
+#[test]
+fn a_legend_without_room_for_its_title_keeps_its_entries() {
+    let long = "The regions of the north, of the south and of the islands, by the store that sold";
+    let named = |w: f64| {
+        let input = json!({"rows": [["N", "Red", 3], ["N", "Blue", 2], ["S", "Red", 1]],
+            "options": {"legendPosition": "Top", "legendTitleShow": true, "legendTitle": long}});
+        texts(&layout("mekko", &input, w, 260.0))
+    };
+    let narrow = named(200.0);
+    assert!(narrow.iter().any(|t| t == "Red"), "{narrow:?}");
+    let wide = named(1200.0);
+    assert!(
+        wide.iter().any(|t| t == "Red") && wide.iter().any(|t| t.starts_with("The regions")),
+        "{wide:?}"
+    );
+}
+
+/// A card's value takes the colour a measure gives its row, else the one set, else its text's (G151); its name and
+/// the other cards keep theirs, in the ranking too.
+#[test]
+fn a_cards_value_takes_its_own_colour() {
+    for rank in [false, true] {
+        let ink = |fills: Value, options: Value| -> Vec<(String, String)> {
+            let mut options = options;
+            options["rankShow"] = json!(rank);
+            let input = json!({"rows": [["North", 10], ["South", 20]], "categoryName": "Region", "names": ["Sales"],
+                               "formats": ["", "#,0"], "fills": fills, "options": options});
+            let l = prims("card", input, 420.0, 260.0);
+            ["10", "20", "North", "South"]
+                .iter()
+                .map(|t| {
+                    let p = l.iter().find(|p| p["text"] == *t);
+                    let p = p.unwrap_or_else(|| panic!("no {t}, ranking {rank}: {l:?}"));
+                    (t.to_string(), p["fill"].as_str().unwrap().to_string())
+                })
+                .collect()
+        };
+        let plain = ink(Value::Null, json!({}));
+        let set = ink(Value::Null, json!({"valueColor": "#AA0000"}));
+        assert_eq!((set[0].1.as_str(), set[1].1.as_str()), ("#AA0000", "#AA0000"));
+        assert_eq!(set[2..], plain[2..]);
+        let rule = ink(
+            json!({"cards.valueColor": ["#00AA00", null]}),
+            json!({"valueColor": "#AA0000"}),
+        );
+        assert_eq!((rule[0].1.as_str(), rule[1].1.as_str()), ("#00AA00", "#AA0000"));
+    }
+}
+
+/// A legend in a column, or on several lines in its zone, that has no room for all its entries is scrolled: from one
+/// position or another each entry is in view, what is not is counted, and a column's title stays (G1273, G315).
+#[test]
+fn a_legend_on_several_lines_scrolls_to_every_entry() {
+    let rows: Vec<Value> = (0..20)
+        .map(|i| json!(["All", format!("Kind {i:02}"), 1]))
+        .collect();
+    let zone = |z: Value| json!({"colors": [], "identity": {"legendZone": z}});
+    for (what, place, theme, titled) in [
+        ("a column", "Right", json!({}), true),
+        ("a column at the left", "Left", json!({}), true),
+        (
+            "a zone in a column",
+            "Top",
+            zone(json!({"side": "right", "size": 30})),
+            true,
+        ),
+        (
+            "a zone in lines",
+            "Top",
+            zone(json!({"side": "top", "size": 20})),
+            false,
+        ),
+    ] {
+        let at = |first: usize| {
+            let input = json!({"rows": rows, "theme": theme, "legendFirst": first,
+                "options": {"legendPosition": place, "legendTitleShow": true, "legendTitle": "Kinds", "showLabels": false}});
+            layout("mekko", &input, 640.0, 240.0)
+        };
+        let view = at(0).legend.unwrap_or_else(|| panic!("{what}: no view"));
+        assert!(view.down && view.last > 0, "{what}: {view:?}");
+        let mut seen = std::collections::BTreeSet::new();
+        for first in 0..=view.last + 3 {
+            let out = at(first);
+            let v = out.legend.clone().unwrap();
+            assert_eq!((v.first, v.last), (first.min(view.last), view.last), "{what}");
+            let texts = texts(&out);
+            let shown: Vec<&String> = texts.iter().filter(|t| t.starts_with("Kind ")).collect();
+            let rest = format!("+{}", 20 - shown.len());
+            assert!(texts.contains(&rest), "{what}, {first}: {texts:?}");
+            assert_eq!(v.rest.len(), 20 - shown.len(), "{what}, {first}");
+            assert!(
+                texts.contains(&"Kinds".to_string()) == (titled || first == 0),
+                "{what}, {first}"
+            );
+            assert!(
+                v.bar[1] >= 0.0
+                    && v.bar[1] + v.bar[3] <= 240.0
+                    && v.thumb[0] >= 0.0
+                    && v.thumb[0] + v.thumb[1] <= v.bar[3] + 0.02,
+                "{what}, {first}: {v:?}"
+            );
+            seen.extend(shown.into_iter().cloned());
+        }
+        assert_eq!(seen.len(), 20, "{what}: {seen:?}");
     }
 }

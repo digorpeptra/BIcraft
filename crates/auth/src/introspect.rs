@@ -1,5 +1,5 @@
 //! Token introspection (RFC 7662) for issuers whose access tokens are opaque (docs/dev/auth.md,
-//! "Opaque access tokens").
+//! "Introspection").
 //!
 //! Role: authenticate token (server)
 //!
@@ -195,10 +195,10 @@ impl Introspector {
         let secret = String::from_utf8_lossy(&c.client_secret.0);
         let pair = format!(
             "{}:{}",
-            crate::signin::encode(&c.client_id),
-            crate::signin::encode(&secret)
+            bicraft_env::encode::url_part(&c.client_id),
+            bicraft_env::encode::url_part(&secret)
         );
-        let basic = format!("Basic {}", base64_std(pair.as_bytes()));
+        let basic = format!("Basic {}", bicraft_env::encode::base64(pair.as_bytes()));
         let body = crate::signin::form(&[("token", token), ("token_type_hint", "access_token")]);
         let resp = self
             .agent
@@ -227,23 +227,4 @@ impl Introspector {
             _ => Err(format!("{} does not say whether the token is active", c.endpoint)),
         }
     }
-}
-
-/// Standard base64 with padding (RFC 4648 §4), for the Basic credentials.
-fn base64_std(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3).saturating_mul(4));
-    for chunk in bytes.chunks(3) {
-        let byte = |i: usize| u32::from(chunk.get(i).copied().unwrap_or(0));
-        let n = (byte(0) << 16) | (byte(1) << 8) | byte(2);
-        for (i, shift) in [18u32, 12, 6, 0].into_iter().enumerate() {
-            if i <= chunk.len() {
-                let idx = usize::try_from((n >> shift) & 63).unwrap_or(0);
-                out.push(char::from(ALPHABET.get(idx).copied().unwrap_or(b'A')));
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
 }

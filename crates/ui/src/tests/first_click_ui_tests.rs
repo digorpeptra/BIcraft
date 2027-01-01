@@ -342,3 +342,53 @@ fn a_tab_pressed_is_the_one_shown() {
     s.rest(200.0);
     assert_eq!(s.page(), "There");
 }
+
+/// Runs a command as somebody else would, its answer drawn before the hand goes on.
+fn meanwhile(s: &mut Slow, id: &'static str, params: Value) {
+    s.h.state_mut()
+        .run(crate::actions::Call { id, params }, crate::app::Then::Nothing);
+    (0..4).for_each(|_| s.frame(Vec::new()));
+}
+
+/// In the editor, a page moved by somebody else puts another tab under the hand between the press and
+/// its release: the page of the tab pressed is the one that comes (G1225).
+#[test]
+fn a_tab_of_the_editor_moved_meanwhile_keeps_its_click() {
+    let make = || {
+        let mut s = session();
+        s.execute("page.add", &json!({"display_name": "Third"})).unwrap();
+        s.execute("page.set_active", &json!({"page": "Here"})).unwrap();
+        s
+    };
+    let mut s = Slow::of(make, Window::Browser, 20.0);
+    s.h.state_mut().access = None;
+    (0..6).for_each(|_| s.frame(Vec::new()));
+    let tab = |s: &Slow, name: &str| super::backstage_tests::page_tab(&s.h, name).center();
+    let at = tab(&s, "Third");
+    s.frame(vec![button(at, true)]);
+    meanwhile(&mut s, "page.move", json!({"page": "Third", "index": 0}));
+    assert_ne!(tab(&s, "Third"), at, "the page has moved");
+    s.todo.push((s.now, button(at, false)));
+    s.rest(200.0);
+    assert_eq!(s.page(), "Third");
+}
+
+/// In the editor, a click selects the visual that was pressed, moved from under the hand or not (G1225).
+#[test]
+fn a_visual_moved_meanwhile_is_the_one_selected() {
+    let mut s = Slow::open(Window::Browser, 20.0);
+    s.h.state_mut().access = None;
+    (0..6).for_each(|_| s.frame(Vec::new()));
+    let name = visual(&s, "Here", "clusteredColumnChart")["name"].clone();
+    let page = page_of(&s, "Here")["name"].clone();
+    let at = s.at(950.0, 175.0);
+    s.frame(vec![button(at, true)]);
+    meanwhile(
+        &mut s,
+        "visual.set_position",
+        json!({"page": page, "visual": name, "x": 100, "y": 600, "width": 100, "height": 60}),
+    );
+    s.todo.push((s.now, button(at, false)));
+    s.rest(200.0);
+    assert_eq!(json!(crate::canvas::selection(s.h.state())), json!([name]));
+}

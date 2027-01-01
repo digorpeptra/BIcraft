@@ -1,4 +1,5 @@
-//! One reading of the facts for what a visual shows side by side (`docs/dev/batch-evaluation.md`, "Periods beside a number"): values
+//! One reading of the facts for what a visual shows side by side (`docs/dev/engine.md`, "Periods beside a number"):
+//! values
 //! that differ by their days, or by conditions on a column or two, are added up from the groups of one scan, by day and by the values
 //! of these columns. The days are those that some value sees, none else being read.
 //!

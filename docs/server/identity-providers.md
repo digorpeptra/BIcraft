@@ -161,7 +161,8 @@ Two things are yours to make sure of:
 The user is often an opaque identifier: give rights by e-mail or by group. Groups are separated by commas.
 
 **Signing out** at oauth2-proxy (`/oauth2/sign_out`) leaves the provider's own session open, so the next page signs the person in
-again. Give it the provider's sign-out address (`--backend-logout-url`).
+again. Give it the provider's sign-out address, for Keycloak
+`--backend-logout-url 'https://kc.example.com/realms/bi/protocol/openid-connect/logout?id_token_hint={id_token}'`.
 
 ## Tokens that cannot be read
 
@@ -176,7 +177,8 @@ Some providers hand out tokens only they can read. The server then asks the prov
 ```
 
 With `"jwt": true` it asks about ordinary tokens as well: someone signed out or disabled at the provider is then refused within a
-minute (`cache_secs`, 60), instead of at the token's expiry. Each request then depends on the provider answering. The secret is
+minute (`cache_secs`, 60), instead of at the token's expiry. Each request then depends on the provider answering. With Keycloak, the
+client that asks (`bicraft` here) is a confidential one that the token's audience names, else every token is said inactive. The secret is
 in a file or in a variable (`client_secret_env`), never in the settings themselves.
 
 ## When someone signs out
@@ -190,8 +192,12 @@ the address `https://bi.example.com/oidc/backchannel-logout`:
  "acl": [{"subject": "group:bi-team", "workspaces": "*"}]}
 ```
 
-The person's browser sign-ins and tokens of that session end within a second or so. Each server process has to be told, and a
-restart forgets which tokens had ended.
+In Keycloak, the address goes in the client's *Backchannel logout URL*, with *Backchannel logout session required* on.
+
+The person's browser sign-ins and tokens of that session end within a second or so. With `--viewer-logins-dir` a restart does
+not forget it, and servers that share the folder tell each other; without it, each has to be told. The Helm charts let the
+address through. The workspace controller keeps it in its cluster, through its own
+restarts; a page already open there may last up to an hour.
 
 ## Limits
 

@@ -31,10 +31,12 @@ const MAX_KEPT: usize = 16 << 20;
 const MAX_NAMED: usize = 8192;
 /// Languages read from a request.
 const MAX_LANGUAGES: usize = 4;
+/// The end of a request for bold text.
+const BOLD: &str = "/bold";
 const MAGIC: &[u8; 4] = b"BFA1";
 
 /// The end of the route for `ask`: its languages joined by `,` (`-` for none), then its
-/// characters in hexadecimal joined by `-` (`ja-JP,fr/58f2-4e0a`).
+/// characters in hexadecimal joined by `-` (`ja-JP,fr/58f2-4e0a`), and `/bold` for bold text.
 pub fn path(ask: &Ask) -> String {
     let languages: Vec<&str> = ask
         .languages
@@ -54,7 +56,8 @@ pub fn path(ask: &Ask) -> String {
         .take(MAX_ASKED)
         .map(|c| format!("{:x}", u32::from(*c)))
         .collect();
-    format!("{languages}/{}", chars.join("-"))
+    let bold = if ask.bold { BOLD } else { "" };
+    format!("{languages}/{}{bold}", chars.join("-"))
 }
 
 fn is_language(l: &str) -> bool {
@@ -64,6 +67,10 @@ fn is_language(l: &str) -> bool {
 /// Reads [`path`] back; `None` for anything else (hostile input).
 pub fn parse(rest: &str) -> Option<Ask> {
     let (languages, chars) = rest.split_once('/')?;
+    let (chars, bold) = match chars.strip_suffix(BOLD) {
+        Some(c) => (c, true),
+        None => (chars, false),
+    };
     let languages: Vec<String> = match languages {
         "-" => Vec::new(),
         l => l
@@ -82,7 +89,7 @@ pub fn parse(rest: &str) -> Option<Ask> {
         })
         .collect::<Option<_>>()?;
     (languages.len() <= MAX_LANGUAGES && chars.len() <= MAX_ASKED)
-        .then(|| Ask::new(chars.into_iter().collect(), languages))
+        .then(|| Ask::new(chars.into_iter().collect(), languages).for_bold(bold))
 }
 
 /// An answer as bytes: `BFA1`, then each face as its characters and its font, little endian:
@@ -103,6 +110,13 @@ pub fn encode(answer: &Answer) -> Vec<u8> {
 
 /// Reads [`encode`] back; `None` when it is not one.
 pub fn decode(bytes: &[u8]) -> Option<Answer> {
+    decode_for(bytes, false)
+}
+
+/// [`decode`] for an [`Ask::bold`]: its faces are named apart from the regular ones of the same
+/// characters.
+pub fn decode_for(bytes: &[u8], bold: bool) -> Option<Answer> {
+    let of = if bold { "server, bold" } else { "server" };
     let mut rest = bytes.strip_prefix(MAGIC)?;
     let number = |rest: &mut &[u8]| -> Option<u32> {
         let (n, r) = rest.split_first_chunk::<4>()?;
@@ -124,7 +138,7 @@ pub fn decode(bytes: &[u8]) -> Option<Answer> {
         // a face is named by its characters: another answer has others
         let name: String = chars.iter().collect();
         let face = FoundFace {
-            name: format!("server: {name}"),
+            name: format!("{of}: {name}"),
             data: Arc::new(font.to_vec()),
             index: 0,
         };
@@ -426,7 +440,9 @@ mod tests {
     #[test]
     fn a_request_names_characters_and_languages_only() {
         let a = Ask::new(vec![ZHONG, WEN], vec!["ja-JP".into(), "fr".into()]);
-        assert_eq!(parse(&path(&a)), Some(a));
+        assert_eq!(parse(&path(&a)), Some(a.clone()));
+        let bold = a.for_bold(true);
+        assert_eq!(parse(&path(&bold)), Some(bold));
         let none = Ask::new(vec![ZHONG], Vec::new());
         assert_eq!(parse(&path(&none)), Some(none));
         let many = vec!["4e2d"; MAX_ASKED + 1].join("-");
@@ -444,6 +460,9 @@ mod tests {
             "-/d800",
             "-/110000",
             "-/0",
+            "-/bold",
+            "-/4e2d/bold/bold",
+            "-/4e2d/../bold",
             "-/+4e2d",
             "-/4e2d--6587",
             "ja,,fr/4e2d",
@@ -478,7 +497,7 @@ mod tests {
         // the same request again is answered from memory
         assert!(Arc::ptr_eq(&bytes, &server.answer(&ask(&[ZHONG, WEN])).unwrap()));
         assert_eq!(
-            decode(&server.answer(&ask(&['\u{e01}'])).unwrap()).unwrap().len(),
+            decode(&server.answer(&ask(&['\u{e81}'])).unwrap()).unwrap().len(),
             0
         );
         assert!(server.answer("../../secret").is_none());
@@ -517,10 +536,10 @@ mod tests {
         assert!(read.draws(ALEF) && read.draws(BEH) && !read.draws(ZHONG));
         // the letters that came along are not asked for again
         let faces = fallback::Fallback::new();
-        assert!(faces.face(ALEF).is_none());
+        assert!(faces.face(ALEF, false).is_none());
         let asked = faces.take().unwrap();
         faces.provide(&asked, answer);
-        assert!(faces.face(BEH).is_some());
+        assert!(faces.face(BEH, false).is_some());
         assert!(faces.take().is_none());
     }
 

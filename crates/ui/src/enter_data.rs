@@ -25,7 +25,7 @@ pub const MAX_ROWS: usize = 3000;
 pub const MAX_COLUMNS: usize = 200;
 
 /// The column types offered: (command value, English, French). `auto`: detected on Load.
-pub const TYPES: [(&str, &str, &str); 9] = [
+pub const TYPES: [(&str, &str, &str); 10] = [
     ("auto", "Detect", "Détecter"),
     ("text", "Text", "Texte"),
     ("whole", "Whole number", "Nombre entier"),
@@ -34,6 +34,7 @@ pub const TYPES: [(&str, &str, &str); 9] = [
     ("percentage", "Percentage", "Pourcentage"),
     ("date", "Date", "Date"),
     ("datetime", "Date/Time", "Date/Heure"),
+    ("time", "Time", "Heure"),
     ("logical", "True/False", "Vrai/Faux"),
 ];
 

@@ -10,6 +10,7 @@
 //! - `log FILE`: adds a line to FILE (how many times the script was started);
 //! - `leave MILLISECONDS FILE`: starts a program that holds the script's output open, adds a byte
 //!   to FILE every 20 ms and ends after that long, and waits for its first byte;
+//! - `relay MILLISECONDS FILE`: the same program, started by another that has ended since;
 //! - `sleep MILLISECONDS`;
 //! - `fail TEXT`: writes TEXT to the error output and fails;
 //! - `frame NAME|KINDS|VALUES`: leaves a data frame of one row, its columns named by their kinds.
@@ -37,16 +38,25 @@ fn main() {
         }
         return;
     }
+    if args[0] == "relay" {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["hold", &args[1], &args[2]]).spawn().unwrap();
+        return;
+    }
     let dir = std::path::PathBuf::from(&args[2]);
     let mut frames = String::new();
     for line in std::fs::read_to_string(dir.join("script.py")).unwrap().lines() {
         let (what, with) = line.split_once(' ').unwrap();
         match what {
             "log" => add(with, "started\n"),
-            "leave" => {
+            "leave" | "relay" => {
                 let (long, file) = with.split_once(' ').unwrap();
-                std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["hold", long, file]).spawn().unwrap();
+                let role = if what == "leave" { "hold" } else { "relay" };
+                let mut started = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([role, long, file]).spawn().unwrap();
+                if what == "relay" {
+                    started.wait().unwrap();
+                }
                 while !std::path::Path::new(file).exists() {
                     std::thread::sleep(Duration::from_millis(5));
                 }

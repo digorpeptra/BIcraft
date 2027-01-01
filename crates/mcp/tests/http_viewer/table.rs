@@ -1,4 +1,4 @@
-//! Who may do what, as one table (docs/dev/threat-model.md, "Who may do what"): each route of a
+//! Who may do what, as one table (docs/dev/security.md, "Who may do what"): each route of a
 //! workspace and each command of the engine, asked by every kind of caller a server knows.
 
 use super::embed::{ask_token, embed_view};

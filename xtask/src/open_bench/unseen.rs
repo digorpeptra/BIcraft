@@ -396,8 +396,8 @@ impl Plan {
 /// What two answers are to one another, before the rows of one cut elsewhere are looked for.
 fn judged(q: &Question, own: &Value, rows: &Value) -> Verdict {
     match compared(own, rows) {
-        // (no function of a composed question is worked out to a few digits alone: such a difference is one)
-        Verdict::Rounded if !composed::numbered(&q.id) => Verdict::Rounded,
+        // (no function of a composed question is worked out to a few digits alone, but a percentile: such a difference is one)
+        Verdict::Rounded if !composed::numbered(&q.id) || q.between() => Verdict::Rounded,
         Verdict::Different | Verdict::Rounded if q.rounded() && halves(own, rows) => Verdict::Halves,
         Verdict::Rounded => Verdict::Different,
         v => v,
@@ -553,6 +553,11 @@ impl Question {
                 _ => 1,
             },
         }
+    }
+
+    /// Whether it asks for a number between two rows, which each engine works out in its own way.
+    fn between(&self) -> bool {
+        self.asked().is_some_and(|t| t.contains("QUANTILE_CONT("))
     }
 
     /// Whether its answer is rounded to the four decimals of a fixed decimal number.
@@ -1867,6 +1872,8 @@ mod tests {
         assert_eq!(judged(&asked("m 07", sum), &own, &far), Verdict::Rounded);
         assert_eq!(judged(&asked("m C07", sum), &own, &far), Verdict::Different);
         assert_eq!(judged(&asked("m C07", mean), &own, &far), Verdict::Different);
+        let percentile = asked("m C21", "QUANTILE_CONT(x, 0.9)");
+        assert_eq!(judged(&percentile, &own, &far), Verdict::Rounded);
         assert_eq!(judged(&asked("m C07", mean), &own, &half), Verdict::Halves);
         // the values a table is ordered by, where two texts are cut at other rows
         let q = asked("m C07", mean);

@@ -1,4 +1,5 @@
-//! UI speed over large visuals (docs/dev/ui-perf.md), run by [`super::speed_ui_tests`] on a report of
+//! UI speed over large visuals (docs/dev/checks.md, "What is measured"), run by [`super::speed_ui_tests`] on a
+//! report of
 //! its own over the same data (one value of `Item` per row), so the other scenarios' report stays
 //! as it was:
 //!

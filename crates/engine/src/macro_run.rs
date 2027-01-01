@@ -183,6 +183,23 @@ fn answer(m: Option<&SemanticModel>, kind: AskKind, v: &Value) -> Result<Held, S
             let t = m.table(text).ok_or_else(|| crate::not_found::table(m, text))?;
             Ok(Held::Table(t.name.clone()))
         }
+        // (a level of a hierarchy stands where a column does)
+        AskKind::Column if crate::report_fix::parse_level(text).is_some() => {
+            let level = crate::report_fix::parse_level(text)
+                .and_then(|l| crate::report_fix::model_level(model().ok()?, &l))
+                .ok_or_else(|| format!("the model has no hierarchy level {text}"))?;
+            Ok(Held::Value(json!(crate::report_fix::level_text(&level))))
+        }
+        AskKind::Hierarchy => {
+            let m = model()?;
+            let (t, h) = parse_column_ref(text)?;
+            let t = m.table(&t).ok_or_else(|| crate::not_found::table(m, &t))?;
+            let (h, _) = crate::report_fix::hierarchies(t)
+                .into_iter()
+                .find(|(x, _)| x.eq_ignore_ascii_case(&h))
+                .ok_or_else(|| format!("table `{}` has no hierarchy named `{h}`", t.name))?;
+            Ok(Held::Column(t.name.clone(), h.to_string()))
+        }
         AskKind::Column => {
             let m = model()?;
             let (t, c) = parse_column_ref(text)?;
@@ -623,7 +640,7 @@ fn steps_json(m: &Macro, outcomes: &[Outcome]) -> Vec<Value> {
 
 /// `macro.check`: what `macro.run` with the same parameters would change, and what does not apply.
 /// Played on a copy: the session is not touched.
-pub(crate) fn check(s: &Session, m: &Macro, p: &Value) -> Result<Value, String> {
+pub(crate) fn check(s: &mut Session, m: &Macro, p: &Value) -> Result<Value, String> {
     let given = Given::of(p)?;
     m.check()?;
     let (known, wrong) = answers(s, m, &given)?;
@@ -635,8 +652,15 @@ pub(crate) fn check(s: &Session, m: &Macro, p: &Value) -> Result<Value, String> 
     copy.cancel.clone_from(&s.cancel);
     copy.model.clone_from(&s.model);
     copy.report.clone_from(&s.report);
+    copy.data_root.clone_from(&s.data_root);
+    // the file's rows are lent to the copy while it plays: a step that reads them finds them
+    copy.source = s.source.take();
     // a step that needs a missing answer says so itself
-    let outcomes = play(&mut copy, m, &given, known, true, Session::execute);
+    let played = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        play(&mut copy, m, &given, known, true, Session::execute)
+    }));
+    s.source = copy.source.take();
+    let outcomes = played.map_err(|_| crate::refusal::fault("", ""))?;
     if s.is_cancelled() {
         return Err(crate::CANCELLED.into());
     }
@@ -686,7 +710,8 @@ pub(crate) fn fix(m: &mut Macro, a: &Ask) -> Result<(), String> {
     // (its names as they are written, whatever report is open)
     let held = match a.kind {
         AskKind::Table => Held::Table(text.to_string()),
-        AskKind::Column => {
+        AskKind::Column if crate::report_fix::parse_level(text).is_some() => Held::Value(v.clone()),
+        AskKind::Column | AskKind::Hierarchy => {
             let (t, c) = parse_column_ref(text)?;
             Held::Column(t, c)
         }

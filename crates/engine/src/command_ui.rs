@@ -7,7 +7,7 @@
 //! - `place`: a ribbon tab and group ([`Place::ribbon`]), the title row ([`Place::title_row`]), a
 //!   context menu ([`Place::menu`]), a pane or a view that does it ([`Place::pane`]) or the
 //!   command palette only ([`Place::palette`]), with a short UI label and an icon name (the
-//!   kebab-case names of the UI's code-drawn icons; `docs/dev/design.md` §6);
+//!   kebab-case names of the UI's code-drawn icons; `docs/dev/interface.md`, "Icons");
 //! - `shortcut`: an optional key chord (`Ctrl+S`, `F5`, `Delete`), unique across the table;
 //! - `enabled`: what the session needs before the button is enabled ([`Need`]), checked without
 //!   side effects by [`Session::command_enabled`], which adds the server policy and the caller's

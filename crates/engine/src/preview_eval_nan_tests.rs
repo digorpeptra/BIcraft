@@ -304,11 +304,8 @@ fn no_list_holds_nan_wherever_it_is_read_from() {
         ),
     ] {
         let q = format!("EVALUATE ROW(\"v\", {q})");
-        let by_evaluator = {
-            let _evaluator = super::batch::by_evaluator();
-            evaluate(&mut s, &q, true).unwrap()
-        };
-        assert_eq!(&by_evaluator["results"][0]["rows"][0]["[v]"], want, "{q}");
+        let judged = evaluate(&mut s, &q, false).unwrap();
+        assert_eq!(&judged["results"][0]["rows"][0]["[v]"], want, "{q}");
         let (plan, left) = super::batch::by_plan(|| evaluate(&mut s, &q, true).unwrap());
         assert_eq!(&plan["results"][0]["rows"][0]["[v]"], want, "by blocks, {q}");
         assert_eq!(left, None, "{q}");

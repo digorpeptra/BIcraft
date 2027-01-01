@@ -4,12 +4,14 @@
 //! `crates/engine/src/bvis/bullet.ts`.
 
 use super::{
-    Axis, Data, Lines, Opts, PAD, Title, Units, axis_domain, fit, gutter_extra, label_width, lang_in,
-    names_of, plot_back, room_for, row_extra, scale, text_at, x_axis, x_grid, y_grid, y_labels,
+    Axis, Data, FormatUnit, Lines, Opts, PAD, Title, Units, axis_domain, fit, gutter_extra, label_width,
+    lang_in, names_of, plot_back, room_for, row_extra, scale, text_at, unit_of_roles, value_text, x_axis,
+    x_grid, y_grid, y_labels,
 };
+use crate::inks::Ink;
 use crate::item_scroll::{Reader, SIDE, View};
 use crate::look::Look;
-use crate::spec::{Prim, TextOpts, dressed, est, fmt_auto, line, local_num, r2, text, unit_text};
+use crate::spec::{Prim, TextOpts, dressed, est, fmt_auto, line, local_num, r2, text};
 
 /// The text settings: the value labels, the category names (`x`), the value scale (`y`), and
 /// what the labels' numbers need (the language, the scale's largest magnitude).
@@ -19,25 +21,27 @@ struct Texts {
     y: TextOpts,
     lang: String,
     most: f64,
-    /// After every number: `%` on a percent scale.
-    sfx: &'static str,
+    earlier: bool,
+    /// The unit of the values, a percent sign on a percent scale (`percent`).
+    unit: FormatUnit,
+    percent: bool,
 }
 
 impl Texts {
     /// Row `i`'s value `v` (on the drawn scale), with its own format string off a percent scale.
     fn value(&self, d: &Data, i: usize, v: f64) -> String {
-        let own = d
-            .col("value", 0)
-            .filter(|_| self.sfx.is_empty())
-            .and_then(|c| c.own_text(i, v, &self.lang));
-        let s = unit_text(
-            &self.l,
-            v,
-            self.most,
-            &self.lang,
-            own.unwrap_or_else(|| local_num(&fmt_auto(v), &self.lang)),
-        );
-        format!("{s}{}", self.sfx)
+        let plain = || local_num(&fmt_auto(v), &self.lang);
+        let whole = if self.percent {
+            self.unit.wrap(&plain())
+        } else {
+            let own = d.col("value", 0).and_then(|c| c.own_text(i, v, &self.lang));
+            // (an earlier version left the measure's format out)
+            own.unwrap_or_else(|| match self.earlier {
+                true => plain(),
+                false => value_text(d, &["value"], v, &self.lang),
+            })
+        };
+        self.unit.label(&self.l, v, self.most, &self.lang, whole)
     }
 }
 
@@ -151,7 +155,8 @@ fn value_bar(
         out.push(bar(v));
         return;
     }
-    out.push(crate::look::dim(bar(v)));
+    // (in high contrast the whole is an outline, its highlighted part filled)
+    out.push(crate::look::dim(bar(v)).inked(Ink::Empty));
     if let Some(p) = crate::look::part(v, d.col("value", 0).and_then(|c| c.hl(i))) {
         marks.push(out.len());
         out.push(bar(p));
@@ -181,7 +186,7 @@ fn columns(
     let left = PAD
         + st.vt.h
         + if st.show_y {
-            36.0 + gutter_extra(lk, &tt.y, dom, &tt.lang, tt.sfx)
+            36.0 + gutter_extra(lk, &tt.y, dom, &tt.lang, &tt.unit)
         } else {
             0.0
         };
@@ -315,7 +320,7 @@ fn columns(
             &marks,
         );
     }
-    y_labels(out, lk, dom, left - 4.0, top, bottom, &tt.y, &tt.lang, tt.sfx);
+    y_labels(out, lk, dom, left - 4.0, top, bottom, &tt.y, &tt.lang, &tt.unit);
     out.push(line(left, bottom, right, bottom, &st.lines.axis, 1.0));
     st.vt.beside(out, lk, top, bottom);
     st.ct.below(out, lk, left, right, h - PAD);
@@ -438,10 +443,13 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         y: ty,
         lang: lang_in(d).to_string(),
         most: dom.lo.abs().max(dom.hi.abs()),
-        sfx: if m == 100.0 {
-            crate::visual_words::culture_of(lang_in(d)).display.percent.suffix
+        earlier: lk.earlier,
+        percent: m == 100.0,
+        unit: if m == 100.0 {
+            let sign = crate::visual_words::culture_of(lang_in(d)).display.percent.suffix;
+            FormatUnit::after(sign.to_string())
         } else {
-            ""
+            unit_of_roles(d, &lk, &["value"], lang_in(d))
         },
     };
     let names: Vec<String> = (0..all)
@@ -612,7 +620,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     if st.show_y {
         let ink = &st.lines.axis;
         x_axis(
-            out, &lk, ink, &dom, left, right, bottom, w, &tt.y, &tt.lang, tt.sfx,
+            out, &lk, ink, &dom, left, right, bottom, w, &tt.y, &tt.lang, &tt.unit,
         );
     }
     st.vt.below(out, &lk, left, right, h - PAD);

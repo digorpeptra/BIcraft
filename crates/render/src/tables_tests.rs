@@ -1749,6 +1749,31 @@ fn a_fluent2_band_counts_the_visuals_filters_and_sorts() {
     assert_eq!(ab["table"], json!(["filter", "sort"]));
     let head = at(&runs, "Region");
 
+    // each button has its area: a click on its words opens the sort menu, or the Filters pane, of this visual (G146)
+    let s = json!({
+        "version": 1,
+        "model": {"culture": "en-US", "tables": []},
+        "report": {"theme": theme, "pages": [{"name": "p1", "display_name": "Page 1", "width": 1200,
+                   "height": 600, "visuals": [visual("tableEx", json!({"show": false}), json!([]), json!([]))]}]}
+    });
+    let o = RenderOptions {
+        system_fonts: false,
+        hits: true,
+        ..RenderOptions::default()
+    };
+    let bytes = HashMap::<String, Vec<u8>>::new();
+    let p = render_page(&s, 0, &bytes, &FontBook::bundled_only(), &o).unwrap();
+    for (run, kind) in [(&filter, "filters"), (&sorted, "sort")] {
+        let (x, y) = (run.x + run.w / 2.0, run.y + run.h / 2.0);
+        let hit = crate::hits::hit_at(&p.hits, x, y).expect("an area");
+        match &hit.action {
+            crate::hits::HitAction::Popup(p) => {
+                assert_eq!((&p["kind"], &p["visual"]), (&json!(kind), &json!("t")));
+            }
+            other => panic!("{kind}: {other:?}"),
+        }
+    }
+
     // a matrix: the band with the Filter button alone
     let mut mv = visual("pivotTable", json!({"show": false}), json!([]), json!([]));
     mv["data"]["columns"][0]["role"] = json!("Rows");
@@ -2434,6 +2459,27 @@ fn a_named_format_and_a_zeros_section_are_written_as_format_does() {
     assert_eq!(crate::visual_date_format("General Number"), "General Number");
 }
 
+/// G162: a matrix's words have no row under a member that is not expanded; the member's own values are there.
+#[test]
+fn the_rows_under_a_collapsed_member_are_not_in_the_words() {
+    let words = |expansion: Value| {
+        let mut v = region_matrix(json!({}));
+        v["data"]["row_expansion"] = expansion;
+        let s = json!({"version": 1, "model": {"culture": "en-US", "tables": []}, "report": {"pages": [
+            {"name": "p1", "width": 1200, "height": 600, "visuals": [v]}]}});
+        let all = crate::words::text_tables(&s, 0, &FontBook::bundled_only(), None, 50, &HashMap::new());
+        all.into_values().next().unwrap()
+    };
+    let under = |t: &crate::words::TextTable, member: &str| t.rows.iter().filter(|r| r[0] == member).count();
+    let open = words(json!({"open": [true, false], "toggled": []}));
+    assert!(under(&open, "West") > 0 && under(&open, "East") > 0, "{open:?}");
+    let shut = words(json!({"open": [true, false], "toggled": [["West"]]}));
+    assert_eq!(under(&shut, "West"), 0, "{shut:?}");
+    assert_eq!(under(&shut, "East"), under(&open, "East"));
+    assert_eq!(shut.total, shut.rows.len());
+    assert!(shut.totals.iter().any(|r| r[0] == "West"), "{shut:?}");
+}
+
 /// G1206: the totals a table or a matrix draws are in its words, those it does not draw are not.
 #[test]
 fn the_totals_drawn_are_in_the_words() {
@@ -2490,5 +2536,118 @@ fn the_totals_drawn_are_in_the_words() {
             assert_eq!((has(t), drawn(&m, t)), (false, false), "{off} {t}: {said:?}");
         }
         assert_eq!((has(kept), drawn(&m, kept)), (true, true), "{off}: {said:?}");
+    }
+}
+
+/// The page of `visual` drawn for a reader who scrolled its table to row `first`.
+fn read(visual: &Value, first: usize, fonts: &FontBook) -> crate::PageImage {
+    let s = json!({"version": 1, "model": {"culture": "en-US", "tables": []}, "report": {"theme": theme(),
+        "pages": [{"name": "p1", "display_name": "P", "width": 700, "height": 400, "visuals": [visual]}]}});
+    let o = RenderOptions {
+        system_fonts: false,
+        hits: true,
+        raw: true,
+        scroll: HashMap::from([("t".to_string(), first)]),
+        ..RenderOptions::default()
+    };
+    render_page(&s, 0, &HashMap::<String, Vec<u8>>::new(), fonts, &o).unwrap()
+}
+
+/// The wheel over a long table formats it once: each frame after the first finds its rows and its widths
+/// again, and draws what it would have drawn without them.
+#[test]
+fn a_table_scrolled_is_formatted_once_and_drawn_the_same() {
+    let fonts = FontBook::bundled_only();
+    // (a long text far down: the column has its room from the first frame)
+    let mut table = items(400, 300, 3);
+    table["width"] = json!(690);
+    table["data"]["rows"][350][0] = json!("An item whose name is much longer than any other of the table");
+    let start = read(&table, 0, &fonts);
+    for first in [3, 340, 9_999] {
+        let (kept, fresh) = (
+            read(&table, first, &fonts),
+            read(&table, first, &FontBook::bundled_only()),
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&start.grids[0].rows, &kept.grids[0].rows),
+            "formatted again at row {first}"
+        );
+        assert!(
+            kept.rgba == fresh.rgba && kept.hits == fresh.hits && kept.grids == fresh.grids,
+            "{first}"
+        );
+    }
+    // what its texts or its widths come from is asked anew when it changes
+    let mut value = table.clone();
+    value["data"]["rows"][1][1] = json!(5.5);
+    let mut format = table.clone();
+    format["data"]["columns"][1]["format_string"] = json!("0.0000");
+    let mut name = table.clone();
+    name["data"]["columns"][2]["name"] = json!("A measure of a much longer name");
+    let mut size = table.clone();
+    size["format"]["table"] = json!({"font_size": 20});
+    let mut lit = table.clone();
+    lit["data"]["cell_styles"] = json!([{"r": 0, "c": 1, "bg": "#FF0000", "icon": {"name": "arrow_up"}}]);
+    for (what, changed) in [
+        ("a value", &value),
+        ("a format", &format),
+        ("a name", &name),
+        ("a size", &size),
+        ("a cell's look", &lit),
+    ] {
+        let (kept, fresh) = (
+            read(changed, 0, &fonts),
+            read(changed, 0, &FontBook::bundled_only()),
+        );
+        assert!(kept.rgba == fresh.rgba && kept.grids == fresh.grids, "{what}");
+        assert!(kept.rgba != start.rgba, "{what} shows");
+    }
+}
+
+/// A matrix as well, over more rows than the window shows: its points, its menus and its total come with it.
+#[test]
+fn a_matrix_scrolled_is_formatted_once_and_drawn_the_same() {
+    let fonts = FontBook::bundled_only();
+    let rows: Vec<Value> = (0..300)
+        .flat_map(|i| (0..3).map(move |k| json!([format!("Town {i:03}"), format!("F{k}"), i * 10 + k])))
+        .collect();
+    let mut matrix = matrix();
+    matrix["name"] = json!("t");
+    matrix["width"] = json!(600);
+    matrix["height"] = json!(300);
+    matrix["data"]["rows"] = json!(rows);
+    let start = read(&matrix, 0, &fonts);
+    for first in [3, 200, 9_999] {
+        let (kept, fresh) = (
+            read(&matrix, first, &fonts),
+            read(&matrix, first, &FontBook::bundled_only()),
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&start.grids[0].rows, &kept.grids[0].rows),
+            "formatted again at row {first}"
+        );
+        assert!(
+            kept.rgba == fresh.rgba && kept.hits == fresh.hits && kept.grids == fresh.grids,
+            "{first}"
+        );
+        assert!(kept.rgba != start.rgba, "{first}");
+    }
+    let mut value = matrix.clone();
+    value["data"]["rows"][0][2] = json!(77_777);
+    let mut buttons = matrix.clone();
+    buttons["format"]["table"]["expand_buttons"] = json!(true);
+    buttons["drill"] = json!({"matrix": true, "role": "Rows", "can_down": true});
+    let mut totals = matrix.clone();
+    totals["format"]["table"]["font_size"] = json!(14);
+    for (what, changed) in [("a value", &value), ("a drill", &buttons), ("a size", &totals)] {
+        let (kept, fresh) = (
+            read(changed, 0, &fonts),
+            read(changed, 0, &FontBook::bundled_only()),
+        );
+        assert!(
+            kept.rgba == fresh.rgba && kept.hits == fresh.hits && kept.grids == fresh.grids,
+            "{what}"
+        );
+        assert!(kept.rgba != start.rgba || kept.hits != start.hits, "{what} shows");
     }
 }

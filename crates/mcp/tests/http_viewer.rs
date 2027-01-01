@@ -1,4 +1,4 @@
-//! The live viewer of `bicraft-cli serve` over real sockets (docs/dev/kubernetes.md, "Viewer"; docs/dev/auth.md,
+//! The live viewer of `bicraft-cli serve` over real sockets (docs/dev/web-deployment.md, "The pages on a server"; docs/dev/auth.md,
 //! "The viewer in a browser"): the page and its private views, readers seeing saved files only
 //! (also over MCP), a reader's private `file.open` keeping the editor's undo history, copies
 //! reloaded on a save, an upload and an external change, the browser login and its logout (an
@@ -8,6 +8,8 @@
 
 #[path = "http_viewer/access.rs"]
 mod access;
+#[path = "http_viewer/drawings.rs"]
+mod drawings;
 #[path = "http_viewer/editors.rs"]
 mod editors;
 #[path = "http_viewer/embed.rs"]
@@ -20,6 +22,10 @@ mod held;
 mod kept;
 #[path = "http_viewer/language.rs"]
 mod language;
+#[path = "http_viewer/live.rs"]
+mod live;
+#[path = "http_viewer/replicas.rs"]
+mod replicas;
 #[path = "http_viewer/reports.rs"]
 mod reports;
 #[path = "http_viewer/rights.rs"]
@@ -622,6 +628,46 @@ fn private_views_and_readers_see_saved_files() {
     assert!(history.to_string().contains("measure.set"), "{history}");
 }
 
+/// A server that closes no idle workspace still gives back what it kept for the readers of a quiet one: the copy of
+/// the saved file and the pages nobody has open, without waiting for a request.
+#[test]
+fn a_quiet_workspace_keeps_no_copy_for_its_readers() {
+    let t = tokens();
+    let dir = workspace("viewer-quiet");
+    let clock = bicraft_mcp::http::IdleClock::default();
+    let quiet = HttpConfig {
+        idle_clock: Some(clock.clone()),
+        ..config(&t)
+    };
+    assert_eq!(quiet.idle_timeout, None);
+    let server = start(&dir, quiet);
+    let a = server.addr();
+    ok(a, &t.editor, "open_file", json!({"path": "model.bim"}));
+    run(
+        a,
+        &t.editor,
+        "measure.add",
+        json!({"table": "Sales", "name": "Unsaved", "expression": "1"}),
+    );
+    ok(a, &t.reader, "model_summary", json!({}));
+    let says = |line: &str| server.metrics_text().contains(line);
+    assert!(says("bicraft_viewer_copies_open 1"), "{}", server.metrics_text());
+    clock.advance(Duration::from_secs(3600));
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while !says("bicraft_viewer_copies_open 0") {
+        assert!(
+            std::time::Instant::now() < end,
+            "the copy stays: {}",
+            server.metrics_text()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // (the session stays: nobody asked for it to be closed, and it has unsaved edits)
+    assert!(says("bicraft_workspaces_open 1"));
+    let history = run(a, &t.editor, "edit.history", json!({}));
+    assert!(history.to_string().contains("measure.add"), "{history}");
+}
+
 #[test]
 fn a_readers_file_open_is_private_and_keeps_the_editors_history() {
     let t = tokens();
@@ -1102,7 +1148,7 @@ fn native_clients_get_a_view_without_the_page() {
     assert_eq!(session(a, &cookie).status, 401);
 }
 
-/// `…/view/app/`: the browser build of the egui app (docs/dev/webui.md), with the page's checks and
+/// `…/view/app/`: the browser build of the egui app (docs/dev/interface.md, "Serving"), with the page's checks and
 /// its own private view; its files under `app/`. In a build without the app (no
 /// `BICRAFT_WEBUI_DIR`), the routes answer 404 and say so.
 #[test]
@@ -2094,7 +2140,7 @@ fn a_login_ends_with_the_api_token_it_came_from() {
 
 /// Viewer reads waiting for the workspace's session are not tool calls: they must not take the
 /// tool-call queue's places (`--queue`), or a few busy viewers lock agents out with 503 while no
-/// tool call runs (seen in the load test, docs/dev/web-deployment.md "Load tests").
+/// tool call runs (docs/dev/web-deployment.md "The line at the session").
 #[test]
 fn waiting_viewer_reads_leave_the_tool_call_queue_to_tool_calls() {
     // minutes of evaluation without a budget: its timeout ends it

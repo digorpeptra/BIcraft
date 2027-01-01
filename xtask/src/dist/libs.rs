@@ -4,7 +4,7 @@
 //! Role: unpack zip (cli)
 //!
 //! The desktop app loads its window libraries by name at run time, and a minimal machine may lack
-//! some of them (docs/dev/desktop.md, "The AppImage", says which are bundled and why the others stay
+//! some of them (docs/dev/interface.md, "Linux and the AppImage", says which are bundled and why the others stay
 //! the system's). The app uses the system's copies when they are all there, as newer ones suit the
 //! system's own files better. When one is missing, `usr/bin/bicraft` starts [`APP`], the same
 //! program where its search path ([`super::LINUX_RUSTFLAGS`]) finds the bundled set, [`DIR`]
@@ -205,7 +205,7 @@ pub fn entries(cache: &Path) -> Result<Vec<Entry>, String> {
         if !data.starts_with(b"\x7fELF") {
             return Err(format!("appimage: {}: {} is not a library", l.deb(), l.file));
         }
-        super::glibc_within(super::glibc_floor(&data)).map_err(|e| format!("{e} ({})", l.deb()))?;
+        super::glibc::within(super::glibc::floor(&data)).map_err(|e| format!("{e} ({})", l.deb()))?;
         out.push(Entry {
             path: format!("{DIR}/{}", l.soname),
             data,

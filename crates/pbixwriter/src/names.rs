@@ -35,15 +35,7 @@ fn is_path_byte(b: u8) -> bool {
 
 /// The zip entry name of a part path (percent-encoded UTF-8).
 pub(crate) fn encode_part_name(path: &str) -> String {
-    let mut out = String::with_capacity(path.len());
-    for &b in path.as_bytes() {
-        if is_path_byte(b) {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
+    bicraft_env::encode::percent(path, is_path_byte)
 }
 
 /// A GUID-shaped name derived from `seed` (FNV-1a), so the same input always gives the same name.

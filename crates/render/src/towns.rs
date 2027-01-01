@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::geo::{Reader, fold};
+use crate::geonames::smaller;
 
 /// A populated place.
 #[derive(Debug, Clone, PartialEq)]
@@ -89,6 +90,12 @@ fn decode(b: &[u8]) -> Option<Towns> {
             }
         }
     }
+    Some(out)
+}
+
+/// Names the towns, the smaller ones of [`crate::geonames`] after them.
+fn joined(mut out: Towns, smaller: &[City]) -> Towns {
+    out.cities.extend_from_slice(smaller);
     for (i, c) in out.cities.iter().enumerate() {
         for k in std::iter::once(&c.name).chain(&c.names) {
             let k = fold(k);
@@ -104,7 +111,7 @@ fn decode(b: &[u8]) -> Option<Towns> {
     for v in out.named.values_mut() {
         v.sort_by_key(|&i| std::cmp::Reverse(cities.get(i).map_or(0, |c| c.pop)));
     }
-    Some(out)
+    out
 }
 
 /// The bundled towns.
@@ -114,12 +121,18 @@ pub fn towns() -> &'static Towns {
     if let Some(t) = ALL.get() {
         return t;
     }
-    match bicraft_parts::embedded!(
+    static FEW: OnceLock<Towns> = OnceLock::new();
+    let Some(b) = bicraft_parts::embedded!(
         bicraft_parts::PLACES,
         include_bytes!("../geo/ne_10m_places.bin").as_slice()
-    ) {
-        Some(b) => ALL.get_or_init(|| decode(b).unwrap_or_default()),
-        None => NONE.get_or_init(Towns::default),
+    ) else {
+        return NONE.get_or_init(Towns::default);
+    };
+    let largest = || decode(b).unwrap_or_default();
+    match smaller() {
+        Some(s) => ALL.get_or_init(|| joined(largest(), s)),
+        // (the browser: the towns that have come, until the smaller ones have)
+        None => FEW.get_or_init(|| joined(largest(), &[])),
     }
 }
 

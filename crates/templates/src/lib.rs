@@ -38,6 +38,7 @@ const MAX_INFLATED: usize = 64 << 20;
 
 /// The categories of the gallery: id, English name, French name.
 pub const CATEGORIES: &[(&str, &str, &str)] = &[
+    ("showcase", "Showcase", "Vitrine"),
     ("sales", "Sales and marketing", "Ventes et marketing"),
     ("finance", "Finance", "Finance"),
     ("operations", "Operations", "Opérations"),

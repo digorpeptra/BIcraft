@@ -589,3 +589,106 @@ fn each_recorded_visual_carries_its_query_detail() {
         "{refreshed}"
     );
 }
+
+#[test]
+fn measures_are_timed_alone_shown_or_not_with_what_to_write_instead() {
+    let (mut s, _, _) = shop();
+    for (name, dax) in [
+        ("Row by row", "SUMX(Sales, Sales[Amount])"),
+        ("Fails", "ERROR(\"no\")"),
+    ] {
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "Sales", "name": name, "expression": dax}),
+        );
+    }
+    let r = run(&mut s, "perf.measures", json!({}));
+    let all = r["measures"].as_array().unwrap();
+    assert_eq!(
+        (all.len(), &r["evaluated"], &r["not_evaluated"]),
+        (3, &json!(3), &json!(0))
+    );
+    assert!(
+        all.windows(2)
+            .all(|w| num(&w[0]["evaluation_ms"]) >= num(&w[1]["evaluation_ms"]))
+    );
+    let of = |name: &str| all.iter().find(|m| m["measure"] == name).unwrap();
+    assert_eq!(
+        (&of("Total")["visuals"], of("Total").get("advice")),
+        (&json!(1), None)
+    );
+    assert_eq!(of("Row by row")["visuals"], 0);
+    assert_eq!(of("Row by row")["advice"][0]["instead"], "SUM(Sales[Amount])");
+    assert_eq!(of("Fails")["status"], "error");
+    // one of them, the first ones, and a name nobody has
+    assert_eq!(
+        run(&mut s, "perf.measures", json!({"measure": "total"}))["evaluated"],
+        1
+    );
+    let first = run(&mut s, "perf.measures", json!({"table": "Sales", "top": 1}));
+    assert_eq!(
+        (first["measures"].as_array().unwrap().len(), &first["evaluated"]),
+        (1, &json!(3))
+    );
+    for p in [
+        json!({"measure": "Totl"}),
+        json!({"table": "Sale"}),
+        json!({"top": 0}),
+    ] {
+        assert!(s.execute("perf.measures", &p).is_err(), "{p}");
+    }
+}
+
+#[test]
+fn a_visual_recorded_says_what_its_measure_would_gain() {
+    let (mut s, table, card) = shop();
+    run(&mut s, "perf.start", json!({}));
+    let said = |s: &mut Session, visual: &str| {
+        let r = run(s, "perf.refresh", json!({"visual": visual}));
+        r["visuals"][0].get("advice").cloned()
+    };
+    assert_eq!(said(&mut s, &table), None);
+    run(
+        &mut s,
+        "measure.set",
+        json!({"table": "Sales", "name": "Total", "expression": "SUMX(Sales, Sales[Amount])"}),
+    );
+    assert_eq!(said(&mut s, &table).unwrap()[0]["instead"], "SUM(Sales[Amount])");
+    assert_eq!(said(&mut s, &card), None);
+}
+
+/// A visual that a selection highlights is evaluated whole and for the part highlighted: each event says which.
+#[test]
+fn the_part_a_selection_highlights_is_recorded_as_such() {
+    let (mut s, ..) = shop();
+    let chart = |s: &mut Session, x: i64| {
+        let r = run(
+            s,
+            "visual.add",
+            json!({"page": "Main", "visual_type": "clusteredColumnChart", "x": x, "y": 300, "width": 300, "height": 200,
+                   "fields": [{"role": "Category", "field": "Sales[Product]"}, {"role": "Y", "field": "[Total]"}]}),
+        );
+        r["visual"].as_str().unwrap().to_string()
+    };
+    let (clicked, lit) = (chart(&mut s, 0), chart(&mut s, 400));
+    s.snapshot();
+    let page = page_name(&s);
+    run(&mut s, "perf.start", json!({}));
+    run(
+        &mut s,
+        "view.interact",
+        json!({"action": "select", "page": page, "visual": clicked, "point": [{"c": 0, "v": "Bike"}]}),
+    );
+    s.snapshot();
+    let events = run(&mut s, "perf.results", json!({}))["events"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let causes = |visual: &str| -> Vec<Value> {
+        let of = events.iter().filter(|e| e["visual"] == visual);
+        of.map(|e| e["cause"].clone()).collect()
+    };
+    assert!(causes(&lit).contains(&json!("highlight")), "{events:#?}");
+    assert!(!causes(&clicked).contains(&json!("highlight")), "{events:#?}");
+}

@@ -182,11 +182,7 @@ pub(crate) fn status(s: &Session) -> Value {
 /// A data-reading command's shared run (`Session::execute_shared`, under a session read lock):
 /// the same as [`with_param`] without a `cache_abf` parameter, which swaps session fields and so
 /// always runs exclusively (`Session::runs_shared` routes it to [`Session::execute`]).
-fn shared(
-    s: &Session,
-    p: &Value,
-    run: fn(&Session, &Value) -> Result<Value, String>,
-) -> Result<Value, String> {
+fn shared<T>(s: &Session, p: &Value, run: fn(&Session, &Value) -> Result<T, String>) -> Result<T, String> {
     if param(p)?.is_some() {
         return Err("internal error: a `cache_abf` parameter runs exclusively".into());
     }
@@ -196,6 +192,11 @@ fn shared(
 
 pub(crate) fn dax_evaluate_shared(s: &Session, p: &Value) -> Result<Value, String> {
     shared(s, p, crate::preview::dax_evaluate)
+}
+
+/// [`dax_evaluate_shared`], its rows given as JSON text apart ([`Session::execute_shared_text`]).
+pub(crate) fn dax_evaluate_shared_text(s: &Session, p: &Value) -> Result<crate::preview::Answer, String> {
+    shared(s, p, crate::preview::dax_evaluate_text)
 }
 
 pub(crate) fn report_render_shared(s: &Session, p: &Value) -> Result<Value, String> {

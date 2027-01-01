@@ -70,7 +70,7 @@ fn literal(v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
         Literal::Int(n) => n.to_string(),
-        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) => {
+        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) | Literal::Fraction { .. } => {
             return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into());
         }
         Literal::Text(t) => text_literal(t)?,
@@ -83,8 +83,13 @@ fn literal(v: &Literal) -> Result<String, String> {
     })
 }
 
-/// The dialect of [`sql_text`].
-struct GoogleSql;
+/// The dialect of [`sql_text`]. BigQuery sorts `NaN` before every number (its documentation, "Data
+/// types", *Ordering floating point values*), where M puts it after them.
+#[derive(Default)]
+struct GoogleSql {
+    /// The columns in scope that may hold `NaN` (`FLOAT64`).
+    may_be_nan: Vec<String>,
+}
 
 impl Dialect for GoogleSql {
     fn ident(&self, name: &str) -> String {
@@ -93,6 +98,20 @@ impl Dialect for GoogleSql {
 
     fn literal(&mut self, v: &Literal) -> Result<String, String> {
         literal(v)
+    }
+
+    fn scope(&mut self, columns: &[RemoteColumn]) {
+        let may = |c: &&RemoteColumn| c.ty == RemoteType::Double;
+        self.may_be_nan = columns.iter().filter(may).map(|c| c.name.clone()).collect();
+    }
+
+    fn sort_key(&self, column: &str, _descending: bool, word: &str) -> String {
+        let c = ident(column);
+        if self.may_be_nan.iter().any(|x| x == column) {
+            format!("IS_NAN({c}) {word}, {c} {word}")
+        } else {
+            format!("{c} {word}")
+        }
     }
 }
 
@@ -106,7 +125,7 @@ pub fn select(
     joined: &[(String, Vec<RemoteColumn>)],
 ) -> Result<String, String> {
     sql_text::select_limit(
-        &mut GoogleSql,
+        &mut GoogleSql::default(),
         q,
         table,
         columns,
@@ -134,7 +153,17 @@ fn grouped(
     for a in &g.aggregates {
         let e = match &a.function {
             AggFn::Sum(c) => format!("SUM({})", ident(&find_column(columns, c)?.name)),
-            AggFn::Min(c) => format!("MIN({})", ident(&find_column(columns, c)?.name)),
+            AggFn::Min(c) => {
+                let of = find_column(columns, c)?;
+                let c = ident(&of.name);
+                match of.ty {
+                    // (its `MIN` is `NaN` where one is; M's only where all are)
+                    RemoteType::Double => {
+                        format!("IF(COUNTIF(NOT IS_NAN({c})) = 0, MIN({c}), MIN(IF(IS_NAN({c}), NULL, {c})))")
+                    }
+                    _ => format!("MIN({c})"),
+                }
+            }
             AggFn::Max(c) => format!("MAX({})", ident(&find_column(columns, c)?.name)),
             AggFn::Count(c) => format!("COUNT({})", ident(&find_column(columns, c)?.name)),
             AggFn::Rows => "COUNT(*)".to_string(),
@@ -162,8 +191,11 @@ fn grouped(
                     function: &same,
                     text: &text_literal,
                     text_column: &|c: &RemoteColumn| ident(&c.name),
+                    date: &literal,
+                    date_column: &|c: &RemoteColumn| ident(&c.name),
                     nan: "",
                     wide_int: "",
+                    wide_decimal: "",
                 };
                 format!("{}({})", f.sql(), e.sql(kind, columns, &w)?)
             }
@@ -261,6 +293,46 @@ mod tests {
         assert!(select(&ancient, "t", &cols(), &[]).is_err());
     }
 
+    /// BigQuery puts `NaN` before the numbers, M after them: the first rows are not the same.
+    #[test]
+    fn doubles_are_sorted_as_m_sorts_them_and_groups_are_filtered_and_cut() {
+        let columns = [col("ID", RemoteType::Int64), col("X", RemoteType::Double)];
+        let by = |column: &str| {
+            vec![SortKey {
+                column: column.into(),
+                descending: true,
+            }]
+        };
+        let q = RemoteQuery {
+            columns: Some(vec!["ID".into()]),
+            sort: by("X"),
+            limit: Some(3),
+            ..Default::default()
+        };
+        assert_eq!(
+            select(&q, "t", &columns, &[]).unwrap(),
+            "SELECT `ID` FROM t ORDER BY IS_NAN(`X`) DESC NULLS LAST, `X` DESC NULLS LAST LIMIT 3"
+        );
+        let q = RemoteQuery {
+            group: Some(Grouping {
+                keys: vec!["ID".into()],
+                aggregates: vec![Aggregate {
+                    name: "n".into(),
+                    function: AggFn::Rows,
+                }],
+            }),
+            having: vec![Pred::NotNull("n".into())],
+            sort: by("n"),
+            limit: Some(3),
+            ..Default::default()
+        };
+        assert_eq!(
+            select(&q, "t", &columns, &[]).unwrap(),
+            "SELECT `ID`, `n` FROM (SELECT `ID`, COUNT(*) AS `n` FROM t GROUP BY `ID`) AS `bicraft_groups` \
+             WHERE `n` IS NOT NULL ORDER BY `n` DESC NULLS LAST LIMIT 3"
+        );
+    }
+
     #[test]
     fn groups_joins_and_rounding() {
         let agg = |name: &str, function: AggFn| Aggregate {
@@ -323,5 +395,29 @@ mod tests {
         assert!(sql.contains(tail), "{sql}");
         assert!(!sql.contains("* 0.0001"), "{sql}");
         assert!(sql.ends_with(" HAVING COUNT(*) > 0"), "{sql}");
+    }
+
+    /// BigQuery's least of numbers among which one is none is none; M's is the least of the others.
+    #[test]
+    fn the_least_of_doubles_leaves_out_those_that_are_no_number() {
+        let least = |ty| {
+            let q = RemoteQuery {
+                group: Some(Grouping {
+                    keys: Vec::new(),
+                    aggregates: vec![Aggregate {
+                        name: "m".into(),
+                        function: AggFn::Min("x".into()),
+                    }],
+                }),
+                ..RemoteQuery::default()
+            };
+            select(&q, "t", &[col("x", ty)], &[]).unwrap()
+        };
+        let sql = least(RemoteType::Double);
+        assert!(
+            sql.contains("IF(COUNTIF(NOT IS_NAN(`x`)) = 0, MIN(`x`), MIN(IF(IS_NAN(`x`), NULL, `x`)))"),
+            "{sql}"
+        );
+        assert!(least(RemoteType::Int64).contains("SELECT MIN(`x`)"));
     }
 }

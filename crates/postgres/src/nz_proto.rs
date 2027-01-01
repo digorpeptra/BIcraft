@@ -18,6 +18,7 @@ use bicraft_data::connect::{ConnectError, ConnectErrorKind, RemoteValue};
 use bicraft_locale::calendar::civil_from_days;
 
 use crate::proto::Rd;
+use crate::types::below;
 
 /// The connector's name in its errors.
 pub const PRODUCT: &str = "Netezza";
@@ -123,6 +124,11 @@ pub const MAX_COLUMNS: usize = 1600;
 
 pub fn protocol(message: impl Into<String>) -> ConnectError {
     bicraft_data::wire::protocol(PRODUCT, message)
+}
+
+/// A limit met on this side, or what the connector does not do: `message` says it whole.
+pub fn stopped(message: impl Into<String>) -> ConnectError {
+    bicraft_data::wire::stopped(PRODUCT, message)
 }
 
 fn refused(message: impl Into<String>) -> ConnectError {
@@ -528,9 +534,13 @@ impl DbosDesc {
             nz::FLOAT => RemoteValue::Double(f64::from(f32::from_le_bytes(le::<4>(at)?))),
             nz::BOOL => RemoteValue::Logical(at.first().ok_or("a value is cut short")? == &1),
             nz::DATE => date(i64::from(i32::from_le_bytes(le::<4>(at)?)))?,
-            nz::TIME => RemoteValue::Time {
-                millis: millis_of_day(i64::from_le_bytes(le::<8>(at)?))?,
-            },
+            nz::TIME => {
+                let us = i64::from_le_bytes(le::<8>(at)?);
+                RemoteValue::Time {
+                    millis: millis_of_day(us)?,
+                }
+                .finer(below(us))
+            }
             nz::TIMESTAMP if size == 8 => {
                 let us = i64::from_le_bytes(le::<8>(at)?);
                 let RemoteValue::Date { year, month, day } = date(us.div_euclid(MICROS_PER_DAY))? else {
@@ -542,6 +552,7 @@ impl DbosDesc {
                     day,
                     millis: millis_of_day(us)?,
                 }
+                .finer(below(us))
             }
             nz::INTERVAL => RemoteValue::Text(interval(
                 i64::from_le_bytes(le::<8>(at)?),

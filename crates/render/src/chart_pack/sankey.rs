@@ -20,7 +20,10 @@ use super::{
     opt_color, opt_num, options_of, outlined, poly, rect, rows_of, text, text_in,
 };
 use crate::clear::{snug, whole_or_cut, wide, wrapped};
+use crate::identity::{Mark, Row};
+use crate::inks::Ink;
 use crate::look::text_w;
+use crate::named::Named;
 use crate::visual_words;
 
 /// Most link rows read.
@@ -232,7 +235,7 @@ fn pack(nodes: &mut [Node], list: &[usize], y0: f64, ih: f64, pad: f64) {
 
 /// Sorts a column by the barycentre of its nodes' and waypoints' neighbours (`by`: each one's
 /// pieces in piece order; `incoming`: the neighbour is the piece's source), ties in the column's
-/// current order.
+/// current order. A millionth of a pixel is a tie: `c * v / v` is not always `c`.
 fn reorder(nodes: &[Node], links: &[Seg], list: &mut Vec<usize>, by: &[Vec<usize>], incoming: bool) {
     let mut keyed: Vec<(f64, usize, usize)> = Vec::with_capacity(list.len());
     for (rank, &i) in list.iter().enumerate() {
@@ -247,7 +250,8 @@ fn reorder(nodes: &[Node], links: &[Seg], list: &mut Vec<usize>, by: &[Vec<usize
             }
         }
         let own = nodes.get(i).map_or(0.0, Node::centre);
-        keyed.push((if weight > 0.0 { sum / weight } else { own }, rank, i));
+        let b = if weight > 0.0 { sum / weight } else { own };
+        keyed.push(((b * 1e6 + 0.5).floor(), rank, i));
     }
     keyed.sort_by(|a, b| {
         a.0.partial_cmp(&b.0)
@@ -772,14 +776,17 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     // twelve), else the look's palette colour by its order seen; its links coloured by it follow
     let named = named_colors(o);
     let k = k.led_by(nodes.iter().map(|n| n.label.as_str()));
+    let by_name = Named::of(&k);
     let color = |i: usize| {
         if let Some(c) = nodes.get(i).and_then(|n| named.get(&n.name)) {
-            c.clone()
-        } else if i < NODE_COLORS {
+            return c.clone();
+        }
+        let own = if i < NODE_COLORS {
             opt_color(o, &format!("nodeColor{}", i + 1), &k.color(i))
         } else {
             k.color(i)
-        }
+        };
+        by_name.ink(nodes.get(i).map_or("", |n| n.label.as_str()), own)
     };
     k.push_card(&mut out.prims, w, h);
     // each ribbon's column-to-column pieces, their bounding boxes first: the labels keep clear
@@ -853,16 +860,21 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         };
         let hit = json!({"link": li, "source": s.name, "target": t.name, "sourceLabel": s.label, "targetLabel": t.label, "value": l.value});
         out.hit(l.first as i64, hit.clone());
-        let full = poly(&ribbon(th), &fill, opacity);
+        let full = poly(&ribbon(th), &fill, opacity).marked(Mark::Flow);
         if !lit {
             out.prims.push(full);
             continue;
         }
         // highlighted: the full ribbon dimmed and its highlighted part along its top edge
-        out.prims.push(crate::look::dim(full));
+        // (in high contrast the one an outline, the other filled)
+        out.prims.push(crate::look::dim(full).inked(Ink::Empty));
         if let Some(hv) = crate::look::part(l.value, l.hl) {
             out.hit(l.first as i64, hit);
-            out.prims.push(poly(&ribbon(hv * ky), &fill, opacity));
+            out.prims.push(
+                poly(&ribbon(hv * ky), &fill, opacity)
+                    .inked(Ink::Hatch(0))
+                    .marked(Mark::Flow),
+            );
         }
     }
     for &i in &drawn {
@@ -886,6 +898,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         // (node, room, lines) of each label that fits: a name too long for its room on two lines
         let row = size + 2.0;
         let mut labs: Vec<(usize, f64, Vec<String>)> = Vec::new();
+        let mut along: Vec<(usize, f64)> = Vec::new();
         let half_of = |lines: &[String]| (lines.len().max(1) as f64 - 1.0) * row / 2.0 + size / 2.0;
         let y_of = |i: usize, lines: &[String]| {
             let half = half_of(lines);
@@ -897,6 +910,14 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             // to the next column
             let avail = avail_of(x.col, (ml, mr));
             let lines = lines_of(x, avail);
+            // a middle column's name without the room stands along its node, when the node is long enough
+            let between = !(ncols > 1 && x.col == 0) && x.col + 1 != ncols;
+            let cut = lines.is_empty() || (lines.iter().any(|t| t.ends_with('…')) && !x.label.ends_with('…'));
+            let long = wide(std::slice::from_ref(&x.label), size) * if weight > 400 { 1.1 } else { 1.0 };
+            if between && cut && !earlier && avail >= size && long + 4.0 <= x.h {
+                along.push((i, long));
+                continue;
+            }
             if !lines.is_empty() {
                 labs.push((i, avail, lines));
             }
@@ -1010,6 +1031,38 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 ));
             }
         }
+        for (i, long) in along {
+            let Some(x) = nodes.get(i) else { continue };
+            let (nx, y) = (x_of(x.col), x.centre());
+            let free = [nx + node_w + 4.0, nx - 4.0 - size]
+                .into_iter()
+                .map(|at| (at, y - long / 2.0, at + size, y + long / 2.0))
+                .find(|r| {
+                    !boxes
+                        .iter()
+                        .any(|q| r.0 < q.2 && q.0 < r.2 && r.1 < q.3 && q.1 < r.3)
+                });
+            let Some(r) = free else { continue };
+            boxes.push(r);
+            if on_ribbon(r) {
+                let mut ground = rect(r.0 - 1.0, r.1 - 3.0, size + 3.0, long + 6.0, &k.surface, 0.85);
+                if let crate::spec::Prim::Rect { deco, .. } = &mut ground {
+                    deco.rx = 2.0;
+                }
+                out.prims.push(ground);
+            }
+            let name = text_w(
+                r.0 + size / 2.0,
+                y,
+                x.label.clone(),
+                size,
+                &k.label,
+                "middle",
+                -90.0,
+                weight,
+            );
+            out.prims.push(crate::spec::dressed(name, &tl));
+        }
     }
     if with_note {
         let msg = fit(&note(broken, lang), k.tick, iw);
@@ -1019,4 +1072,48 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
     }
     out
+}
+/// What may stand out in `out`: each flow, by the names of its two ends, and a node by its own. The
+/// largest, the smallest and the last are flows: `rows` has one for each row that a mark is of.
+pub(super) fn rows_of_flows(out: &Out, rows: &mut Vec<Row>) {
+    let ruled: HashMap<usize, Option<String>> = rows.iter().map(|r| (r.row, r.rule.clone())).collect();
+    let (mut nodes, mut flows): (Vec<Row>, Vec<Row>) = (Vec::new(), Vec::new());
+    let mut at: HashMap<u64, usize> = HashMap::new();
+    for h in &out.hits {
+        let number = |k: &str| h.get(k).and_then(Value::as_u64);
+        let whole = |k: &str| number(k).and_then(|n| usize::try_from(n).ok());
+        let (Some(row), Some(prim)) = (whole("row"), whole("prim")) else {
+            continue;
+        };
+        let names = |l: &[&str]| -> Vec<String> {
+            l.iter()
+                .filter_map(|k| Some(h.get(*k)?.as_str()?.to_string()))
+                .collect()
+        };
+        let Some(link) = number("link") else {
+            nodes.push(Row {
+                row,
+                prims: vec![prim],
+                names: names(&["name", "label"]),
+                value: Some(f64::NAN),
+                ..Row::default()
+            });
+            continue;
+        };
+        let i = *at.entry(link).or_insert_with(|| {
+            flows.push(Row {
+                row,
+                names: names(&["source", "sourceLabel", "target", "targetLabel"]),
+                value: h.get("value").and_then(Value::as_f64),
+                rule: ruled.get(&row).cloned().flatten(),
+                ..Row::default()
+            });
+            flows.len() - 1
+        });
+        if let Some(f) = flows.get_mut(i) {
+            f.prims.push(prim);
+        }
+    }
+    nodes.append(&mut flows);
+    *rows = nodes;
 }

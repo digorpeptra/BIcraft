@@ -2,15 +2,15 @@
 //! scroll a continuous (date or number) axis: it draws the whole range with fewer points.
 //! Microsoft Learn's "High-density line sampling in Power BI" gives the bound, 3,500 points a
 //! visual, and the rule, the high and the low of each bin, binned series by series; it does not
-//! say how many bins or how they are laid. BIcraft's own choices (docs/dev/render.md, "Continuous
-//! axes past their points"): bins of equal numbers of categories in the axis' order, as many as
+//! say how many bins or how they are laid. BIcraft's own choices (docs/dev/render.md, "Continuous axes past their
+//! points"): bins of equal numbers of categories in the axis' order, as many as
 //! the bound allows for every line (a series of a value field) at once (then more, as long as
 //! the categories kept stay within it), the categories that hold a line's low or high in a bin
 //! kept with every row of theirs (so the lines and stacks stay whole), and the first and last
 //! categories kept too, so the axis spans every category. The bound counts a category once per
 //! legend series, not per value field: Power BI Desktop 2.161.851.0 drew 3,500 points of one
 //! line, about 1,154 points of each of three legend series, and about 3,477 points of each of
-//! three value fields (docs/dev/render.md, "What Desktop drew").
+//! three value fields (docs/dev/render.md, "Continuous axes past their points").
 //! Role: cap row visual
 
 use std::borrow::Borrow;

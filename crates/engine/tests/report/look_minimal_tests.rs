@@ -243,6 +243,15 @@ fn minimal_hashes() -> BTreeMap<String, String> {
 /// Visuals too small to draw their data, empty before: since 2026-12-29 they say so (G1065).
 const TOO_SMALL: &[&str] = &["bvis/hist_too_small", "chart_pack/org_tiny", "spec/too_small"];
 
+/// An org chart's boxes say what they hold since 2026-12-31, dimmed with them (G114); the drawing is as it was.
+const BOXES: &[&str] = &[
+    "chart_pack/look_org_bold",
+    "chart_pack/look_org_theme",
+    "chart_pack/org_levels",
+    "chart_pack/org_numeric_ids",
+    "chart_pack/org_toggled",
+];
+
 fn hashes_path() -> PathBuf {
     Path::new(crate::ENGINE).join("tests/report/look_minimal.json")
 }
@@ -280,7 +289,8 @@ fn minimal_draws_what_it_drew_before() {
                     || FAULTS.contains(&name.as_str())
                     || TOO_SMALL.contains(&name.as_str())
                     || EDGE_TICKS.contains(&name.as_str())
-                    || LEGENDS.contains(&name.as_str()) =>
+                    || LEGENDS.contains(&name.as_str())
+                    || BOXES.contains(&name.as_str()) =>
             {
                 assert_ne!(
                     w, hash,

@@ -732,7 +732,7 @@ pub(crate) fn build_with(p: &Project, style: Style) -> Result<bicraft_tsbuild::O
         }
         out.js
             .push_str("//# sourceMappingURL=data:application/json;charset=utf-8;base64,");
-        out.js.push_str(&crate::render::base64(map.as_bytes()));
+        out.js.push_str(&bicraft_env::encode::base64(map.as_bytes()));
         out.js.push('\n');
     }
     Ok(out)
@@ -770,7 +770,7 @@ pub(crate) fn package_files(p: &Project, js: &str, style: Style) -> Result<[(Str
     let icon = p
         .icon
         .as_ref()
-        .map(|b| format!("data:image/png;base64,{}", crate::render::base64(b)))
+        .map(|b| format!("data:image/png;base64,{}", bicraft_env::encode::base64(b)))
         .unwrap_or_default();
     let file = format!("resources/{}.pbiviz.json", p.guid);
     let css = if style.minify {

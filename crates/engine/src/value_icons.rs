@@ -142,7 +142,7 @@ fn color_of(v: &Value, at: &str) -> Result<Option<String>, String> {
 
 /// An icon as the list keeps it, given by its name, as `{icon, color?}`, or as `{image}`: one of the images
 /// the report keeps (`crate::patterns`, which has checked its name).
-fn icon_of(v: &Value, at: &str) -> Result<Value, String> {
+pub(crate) fn icon_of(v: &Value, at: &str) -> Result<Value, String> {
     if let Some(x) = v.get("image") {
         let name = x.as_str().filter(|n| !n.trim().is_empty());
         return Ok(json!({"image": name.ok_or_else(|| format!("`{at}.image` must be an image's name"))?}));
@@ -234,7 +234,7 @@ fn from_column(
 }
 
 /// The list as the visual keeps it: the choices, with the drawings of the icons they use.
-fn with_art(mut list: Map<String, Value>) -> Result<Option<String>, String> {
+pub(crate) fn with_art(mut list: Map<String, Value>) -> Result<Option<String>, String> {
     list.shift_remove("art");
     list.shift_remove("licence");
     let mut names: Vec<String> = Vec::new();
@@ -249,13 +249,15 @@ fn with_art(mut list: Map<String, Value>) -> Result<Option<String>, String> {
         .and_then(Value::as_object)
         .into_iter()
         .for_each(|o| o.values().for_each(&mut add));
-    list.get("rules")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .for_each(&mut add);
+    for key in ["rules", "marks"] {
+        let l = list.get(key).and_then(Value::as_array);
+        l.into_iter().flatten().for_each(&mut add);
+    }
     list.get("others").into_iter().for_each(&mut add);
-    if !["of", "others", "rules"].iter().any(|k| list.contains_key(*k)) {
+    if !["of", "others", "rules", "marks"]
+        .iter()
+        .any(|k| list.contains_key(*k))
+    {
         return Ok(None);
     }
     let mut art = Map::new();
@@ -280,7 +282,7 @@ fn with_art(mut list: Map<String, Value>) -> Result<Option<String>, String> {
 }
 
 /// Every icon of a list, its images among them.
-fn each(list: &mut Value) -> Vec<&mut Value> {
+pub(crate) fn each(list: &mut Value) -> Vec<&mut Value> {
     let mut out = Vec::new();
     let Some(o) = list.as_object_mut() else {
         return out;
@@ -288,7 +290,7 @@ fn each(list: &mut Value) -> Vec<&mut Value> {
     for (k, x) in o.iter_mut() {
         match (k.as_str(), x) {
             ("of", Value::Object(l)) => out.extend(l.values_mut()),
-            ("rules", Value::Array(l)) => out.extend(l.iter_mut()),
+            ("rules" | "marks", Value::Array(l)) => out.extend(l.iter_mut()),
             ("others", x) => out.push(x),
             _ => {}
         }
@@ -296,7 +298,7 @@ fn each(list: &mut Value) -> Vec<&mut Value> {
     out
 }
 
-/// The images the list `text` (`idIcons.list`) names.
+/// The images the list `text` (`idIcons.list`, or motifs: `crate::motifs`) names.
 pub(crate) fn images_of(text: &str) -> std::collections::BTreeSet<String> {
     let mut list: Value = match text {
         "" => Value::Null,

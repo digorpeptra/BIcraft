@@ -94,6 +94,31 @@ fn a_document_gives_its_commands_calls_and_outputs() {
 }
 
 #[test]
+fn a_server_is_started_on_ports_of_its_own_and_asked_what_the_page_asks() {
+    let args = |l: &str| server::arguments(&shell::parse(l).unwrap().words);
+    let free = args("bicraft-cli serve --root reports --listen 0.0.0.0:7878").unwrap();
+    assert_eq!(free, ["serve", "--root", "reports", "--listen", "127.0.0.1:0"]);
+    // without an address it would take the one people use
+    assert!(
+        args("bicraft-cli serve --root reports")
+            .unwrap()
+            .contains(&"127.0.0.1:0".to_owned())
+    );
+    assert!(args("bicraft-cli serve --root /srv").is_err());
+    let page = "```sh needs-server\ncurl http://127.0.0.1:7878/readyz    # ok\ncurl -X POST \\\n  http://127.0.0.1:7878/login\n\
+                # {\"url\": \"…\"}\ncurl https://bi.example.com/x   # the files\n```";
+    let asked: Vec<(bool, Option<String>)> = items(page)
+        .into_iter()
+        .filter_map(|i| match i.what {
+            What::Curl { text, answer } => Some((server::is_here(&text), answer)),
+            _ => None,
+        })
+        .collect();
+    let url = Some("{\"url\": \"…\"}".to_owned());
+    assert_eq!(asked, [(true, Some("ok".into())), (true, url), (false, None)]);
+}
+
+#[test]
 fn a_form_is_told_from_a_call() {
     let form = |l: &str| synopsis(&shell::parse(l).unwrap().words);
     for l in [

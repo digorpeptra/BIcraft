@@ -15,6 +15,8 @@ const fn prop(name: &'static str, display: &'static str, kind: PropKind, key: &'
 
 /// The wells of the measures that give thresholds, on X and on Y.
 pub(super) const THRESHOLD_ROLES: [&str; 2] = ["xThresholds", "yThresholds"];
+/// The wells of the measures that give the zones' names and colours, in the order of the zones.
+pub(super) const ZONE_ROLES: [&str; 2] = ["zoneNames", "zoneColors"];
 
 /// What a threshold stands at (`bands.ts` `KINDS`).
 const AT: PropKind = PropKind::Enum(&[
@@ -64,8 +66,8 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftScatterPlus4E8A2C6F0B3D5A7C9E1F",
     name: "bicraftScatterPlus",
     display_name: "BIcraft Scatter+",
-    version: "2.4.1.0",
-    description: "A scatter chart that draws every point up to 10,000, switches to a density view when dense, with marginal distributions, a trend line, quadrants, zones coloured by thresholds and point labels (BIcraft, docs/formats/chart-pack.md)",
+    version: "2.6.1.0",
+    description: "A scatter chart that draws its points one by one up to 10,000 and a heat map of more, with marginal distributions, a trend line, quadrants, zones coloured by thresholds and point labels (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {
             name: "details",
@@ -98,6 +100,12 @@ pub(crate) const DEF: Def = Def {
             required: false,
         },
         Role {
+            name: "cellColors",
+            kind: "Measure",
+            display: "Cell colors",
+            required: false,
+        },
+        Role {
             name: THRESHOLD_ROLES[0],
             kind: "Measure",
             display: "X thresholds",
@@ -107,6 +115,18 @@ pub(crate) const DEF: Def = Def {
             name: THRESHOLD_ROLES[1],
             kind: "Measure",
             display: "Y thresholds",
+            required: false,
+        },
+        Role {
+            name: ZONE_ROLES[0],
+            kind: "Measure",
+            display: "Zone names",
+            required: false,
+        },
+        Role {
+            name: ZONE_ROLES[1],
+            kind: "Measure",
+            display: "Zone colors",
             required: false,
         },
         super::TOOLTIPS,
@@ -127,17 +147,17 @@ pub(crate) const DEF: Def = Def {
         },
         Object {
             name: "density",
-            display: "Density",
+            display: "Drawing",
             props: &[
                 prop(
                     "mode",
-                    "Mode",
-                    PropKind::Enum(&[("auto", "Automatic"), ("on", "On"), ("off", "Off")]),
+                    "Drawing",
+                    PropKind::Enum(&[("auto", "Automatic"), ("off", "Points"), ("on", "Heat map")]),
                     "density",
                 ),
                 prop(
                     "threshold",
-                    "Points before density",
+                    "Points before the heat map",
                     PropKind::Numeric,
                     "densityThreshold",
                 ),
@@ -167,6 +187,7 @@ pub(crate) const DEF: Def = Def {
             display: "Trend line",
             props: &[
                 prop("show", "Show", PropKind::Bool, "trendLine"),
+                prop("groups", "One line per group", PropKind::Bool, "trendGroups"),
                 prop("color", "Color", PropKind::Fill, "trendColor"),
             ],
         },
@@ -303,6 +324,8 @@ pub(crate) const DEF: Def = Def {
                     kind: PropKind::Numeric,
                     key: "yEnd",
                 },
+                prop("log", "Logarithmic scale", PropKind::Bool, "yLog"),
+                prop("reversed", "Reverse the axis", PropKind::Bool, "yReversed"),
                 super::GRIDLINES[0],
                 super::GRIDLINES[1],
                 super::GRIDLINES[2],
@@ -326,6 +349,8 @@ pub(crate) const DEF: Def = Def {
                     kind: PropKind::Numeric,
                     key: "xEnd",
                 },
+                prop("log", "Logarithmic scale", PropKind::Bool, "xLog"),
+                prop("reversed", "Reverse the axis", PropKind::Bool, "xReversed"),
             ],
         },
         super::PLOT_AREA,
@@ -342,6 +367,6 @@ fn categorical() -> Value {
             "select": [{"bind": {"to": "details"}}, {"bind": {"to": "legend"}}],
             "dataReductionAlgorithm": {"top": {"count": bicraft_render::chart_pack::scatter::MAX_ROWS}}
         },
-        "values": {"select": [{"bind": {"to": "x"}}, {"bind": {"to": "y"}}, {"bind": {"to": "size"}}, {"bind": {"to": "xThresholds"}}, {"bind": {"to": "yThresholds"}}, {"bind": {"to": "tooltips"}}]}
+        "values": {"select": [{"bind": {"to": "x"}}, {"bind": {"to": "y"}}, {"bind": {"to": "size"}}, {"bind": {"to": "cellColors"}}, {"bind": {"to": "xThresholds"}}, {"bind": {"to": "yThresholds"}}, {"bind": {"to": "zoneNames"}}, {"bind": {"to": "zoneColors"}}, {"bind": {"to": "tooltips"}}]}
     })
 }

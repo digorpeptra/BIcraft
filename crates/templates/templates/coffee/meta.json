@@ -1,0 +1,27 @@
+{
+  "id": "coffee",
+  "category": "showcase",
+  "as_of": "2026-11-28",
+  "name": {
+    "en": "From the farm to the cup",
+    "fr": "De la ferme à la tasse"
+  },
+  "description": {
+    "en": "Coffee from eight countries: where it comes from, what is lost on the way and what it tastes of.",
+    "fr": "Le café de huit pays : d’où il vient, ce qui se perd en chemin et le goût qu’il a."
+  },
+  "pages": {
+    "en": [
+      "Where from",
+      "What is lost",
+      "What it tastes of"
+    ],
+    "fr": [
+      "D’où il vient",
+      "Ce qui se perd",
+      "Le goût"
+    ]
+  },
+  "thumbnail": "thumb.png",
+  "variants": []
+}

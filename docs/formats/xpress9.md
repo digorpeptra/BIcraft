@@ -119,9 +119,9 @@ A faithful port of the ESE source decodes Desktop's `DataModel` and produces str
 |---|---|---|
 | `Exact` | One encoder session over the whole part; history and MTF state carry across chunks. Single-threaded. | With Desktop's parameters, Desktop's bytes apart from the session signature and header CRC |
 | `Balanced` | One encoder per chunk, started fresh (block indices from 0, MTF offsets reset), then *primed*: the 256 KiB of input before the chunk are loaded into its window and hash chains without being encoded, so matches can reach back into earlier chunks. Chunks run on up to 8 threads; afterwards each block's index (header word 6) is rewritten to continue the count and its header CRC recomputed. | A different but valid single session: the decoder has the earlier chunks in its history, and every block header carries its own MTF state. About as small as `Exact` |
-| `Fast` (default) | `Balanced` with the lookup depth capped at 1, which also selects upstream's 2^12-entry hash table; a chunk of 1 MiB or more is not primed (below) | 2.5–4% larger than `Exact`; 5–10× faster per thread than `Balanced` |
+| `Fast` (default) | `Balanced` with the lookup depth capped at 1, which also selects upstream's 2^12-entry hash table; no chunk is primed (below) | 2.5–4% larger than `Exact`; 5–10× faster per thread than `Balanced` |
 
-A chunk of `Fast` of 1 MiB or more is compressed as if it were the first (G852, 2026-12-26): none of its matches reaches
+A chunk of `Fast`, whatever its size, is compressed as if it were the first (G852, G950): none of its matches reaches
 the chunks before it, so a column is read from its own chunks, on every thread at once. Primed, a few bytes of a column
 led to the chunk before it, and from there through the texts stored ahead of it. Four parts of 70 to 657 MB
 change by -0.01 to +0.08 % and take the same time to compress. It is still one session: a decoder that has the earlier chunks reads it as
@@ -181,12 +181,17 @@ layout from the stored part `old` and the ranges of the backup that hold the sam
   exactly one chunk of the new part, its blocks have the plan's window, MTF and match lengths, and neither it nor the
   window before it changed. Its blocks get the new part's session signature (word 5), index (word 6) and header CRC (word 7).
 - The other chunks are compressed in `Fast` mode; each is decoded again after the bytes before it and compared.
-- For a part written in `Fast` mode the result is byte for byte what `compress_datamodel` writes from the whole.
+- For a part written in `Fast` mode the result is byte for byte what `compress_datamodel` writes from the whole, as long as no file moved.
+- **Files that moved** (`StoredBytes::moved`). A table given rows of another size moves the files after it. A chunk that says its
+  checksum (§6.1) was compressed on its own and decodes to the same bytes wherever it is: it is copied to the place its bytes
+  have now, where a run of them holds four chunks' worth or more. The chunks between such runs are shorter than the others, which §6.2 shows the loader takes
+  at any size up to 2 MiB; the next version takes the largest chunk of the part for its chunk size, and copies them again where they are. Under
+  `BICRAFT_SMALL_BLOCKS=1` every chunk stays on its grid (§6.1.2), and what moved is compressed again. **A part so written has not been opened in Power BI Desktop.**
   A part of Desktop's (one session whose chunks reach back a window, or one session a thread) gives one session that
   mixes its blocks with ours. The reference decoder reads it; Desktop has not opened such a file yet.
 - The new backup may be read by ranges: neither version is held.
 
-Checks: `a_new_version_copies_what_did_not_change`, `chunks_of_other_writers_are_copied_into_one_session` and
+Checks: `a_new_version_copies_what_did_not_change`, `files_that_moved_are_copied_where_they_go`, `chunks_of_other_writers_are_copied_into_one_session` and
 `a_stored_part_that_changed_is_an_error` (`crates/xpress9/tests/datamodel_writer.rs`).
 
 ### 6.1.2 Chunks cut small, and what the blocks say of the others (G852, 2026-12-28)
@@ -311,8 +316,9 @@ of recorded matches is 6–7 ms of it, the rest is the workers').
 - Workers decode jobs out of order. A job that does not start its session is decoded with its
   history unknown ("deferred"). It writes literals, plus the matches whose source lies inside the
   job and is already known. A match that reads the history, or bytes that are still unknown, is
-  only recorded: position, distance and length, 12 bytes. The unknown ranges are kept as sorted
-  intervals.
+  only recorded: position, distance and length, 12 bytes. The unknown bytes are a
+  bit each (2026-12-31): where blocks read one another, nearly every match asks for some, and finding them among
+  sorted intervals took longer than decoding the match.
 - The calling thread finalises jobs in order. Once the jobs before a job are final, it replays the
   job's recorded matches in order with exact copies. This gives the sequential result: literals
   never move, and every replayed match reads only bytes that are final by then.

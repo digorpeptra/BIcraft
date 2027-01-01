@@ -19,6 +19,7 @@ use crate::canvas::{Canvas, high_contrast_on};
 use crate::charts::Bx;
 use crate::data::Ctx;
 use crate::look::{Look, Tint, clip_to, contrast, mix, text_w, width_units};
+use crate::motif::{Motifs, Shape};
 use crate::pictures::Pic;
 use crate::spec::{Deco, Prim, r2};
 
@@ -30,8 +31,10 @@ pub enum Kind {
     Number(f64, f64),
     Flag,
     Text,
-    /// The icons of the values, as JSON (`crate::value_icons`): a format pane has its own way to set it.
+    /// Icons, as JSON (`crate::value_icons`, `crate::motif`): a format pane has its own way to set them.
     List,
+    /// Colours by name (`crate::named`): `North = #D9820B; South = #117568`.
+    Names,
     Family,
     /// One of the values, each with its English name.
     Choice(&'static [(&'static str, &'static str)]),
@@ -101,6 +104,18 @@ const START: Kind = Kind::Choice(&[("shape", "From each shape"), ("visual", "Fro
 const INK: Kind = Kind::Choice(&[("own", "Its own"), ("mark", "The color of the mark")]);
 const GROUND_INK: Kind = Kind::Choice(&[("own", "Its own"), ("mark", "The color of the texts")]);
 
+const MOTIF_SIZE: Kind = Kind::Number(6.0, 200.0);
+const ROWS: Kind = Kind::Choice(&[("bricks", "Each row moved by half"), ("straight", "Straight")]);
+const MOTIF_INK: Kind = Kind::Choice(&[
+    ("auto", "The one that reads best"),
+    ("white", "White"),
+    ("dark", "Dark"),
+    ("lighter", "Lighter than the color"),
+    ("darker", "Darker than the color"),
+    ("own", "One color"),
+]);
+const WHERE: Kind = Kind::Choice(&[("visual", "The whole visual"), ("chart", "The chart alone")]);
+
 const fn key(section: &'static str, key: &'static str, kind: Kind, name: &'static str) -> Key {
     Key {
         section,
@@ -123,6 +138,7 @@ pub const KEYS: &[Key] = &[
             ("lines", "Lines"),
             ("bricks", "Bricks"),
             ("image", "Image"),
+            ("motif", "Small motif on the color"),
         ]),
         "Fill",
     ),
@@ -130,6 +146,10 @@ pub const KEYS: &[Key] = &[
     key("fills", "color2", Kind::Color, "Color 2"),
     key("fills", "color3", Kind::Color, "Color 3"),
     key("fills", "color4", Kind::Color, "Color 4"),
+    key("fills", "color5", Kind::Color, "Color 5"),
+    key("fills", "color6", Kind::Color, "Color 6"),
+    key("fills", "color7", Kind::Color, "Color 7"),
+    key("fills", "color8", Kind::Color, "Color 8"),
     key("fills", "to", Kind::Color, "Gradient to"),
     key("fills", "turn", TURN, "Gradient direction"),
     key("fills", "ink", Kind::Color, "Pattern ink"),
@@ -161,6 +181,30 @@ pub const KEYS: &[Key] = &[
         "imageOpacity",
         Kind::Number(0.0, 100.0),
         "Image opacity (%)",
+    ),
+    key("fills", "named", Kind::Names, "Colors by name"),
+    key("fills", "motifs", Kind::List, "Motifs"),
+    key("fills", "motifSize", MOTIF_SIZE, "Motif size (px)"),
+    key(
+        "fills",
+        "motifGap",
+        Kind::Number(0.0, 200.0),
+        "Space between two (px)",
+    ),
+    key("fills", "motifRows", ROWS, "Rows of motifs"),
+    key(
+        "fills",
+        "motifTurn",
+        Kind::Number(-180.0, 180.0),
+        "Turn (degrees)",
+    ),
+    key("fills", "motifInk", MOTIF_INK, "Motif ink"),
+    key("fills", "motifColor", Kind::Color, "Motif color"),
+    key(
+        "fills",
+        "motifStrength",
+        Kind::Number(0.0, 100.0),
+        "Motif strength (%)",
     ),
     key("edges", "color", Kind::Color, "Outline color"),
     key("edges", "width", Kind::Number(0.0, 10.0), "Outline width"),
@@ -267,6 +311,30 @@ pub const KEYS: &[Key] = &[
         Kind::Number(0.0, 100.0),
         "Image opacity (%)",
     ),
+    key("ground", "motifs", Kind::List, "Motifs"),
+    key("ground", "motifSize", MOTIF_SIZE, "Motif size (px)"),
+    key(
+        "ground",
+        "motifGap",
+        Kind::Number(0.0, 200.0),
+        "Space between two (px)",
+    ),
+    key("ground", "motifRows", ROWS, "Rows of motifs"),
+    key(
+        "ground",
+        "motifTurn",
+        Kind::Number(-180.0, 180.0),
+        "Turn (degrees)",
+    ),
+    key("ground", "motifInk", MOTIF_INK, "Motif ink"),
+    key("ground", "motifColor", Kind::Color, "Motif color"),
+    key(
+        "ground",
+        "motifStrength",
+        Kind::Number(0.0, 100.0),
+        "Motif strength (%)",
+    ),
+    key("ground", "motifWhere", WHERE, "Where"),
     key("ground", "margin", Kind::Number(0.0, 40.0), "Margin"),
     key(
         "ground",
@@ -392,9 +460,19 @@ pub const KEYS: &[Key] = &[
     key("noticeZone", "margin", INSET, "Inner margin (px)"),
 ];
 
+/// The settings of the palette's first colours.
+pub const COLORS: [&str; 8] = [
+    "color1", "color2", "color3", "color4", "color5", "color6", "color7", "color8",
+];
+
 /// Whether the setting is of an image of one's own: of use only once one is chosen.
 pub fn of_image(k: &Key) -> bool {
     k.key.starts_with("image")
+}
+
+/// Whether the setting is of a small motif: of use only once one is chosen.
+pub fn of_motif(k: &Key) -> bool {
+    k.key.starts_with("motif")
 }
 
 /// Whether the setting names an image of the report (`crate::pictures`).
@@ -463,6 +541,7 @@ pub fn applies(kind: &str, k: &Key) -> bool {
             "venn",
             "map",
             "ring",
+            "calendar",
         ]),
         ("axesZone", _) => one_of(&[
             "spec",
@@ -476,7 +555,8 @@ pub fn applies(kind: &str, k: &Key) -> bool {
             "scatter",
         ]),
         // cells, points and items, whose colour is their value or their choice
-        ("fills", "color1" | "color2" | "color3" | "color4") => true,
+        ("fills", c) if COLORS.contains(&c) => true,
+        ("fills", "named") => NAMED.contains(&kind),
         ("fills", _) => !one_of(&["calendar", "card", "slicer", "org"]),
         // a country, a bubble and a flow lie on the map: they cast nothing
         ("edges", "shadow" | "shadowColor" | "shadowX" | "shadowY" | "shadowBlur") => {
@@ -524,13 +604,40 @@ pub fn applies(kind: &str, k: &Key) -> bool {
             "org",
             "map",
             "ring",
+            "sankey",
+            "calendar",
         ]),
         _ => true,
     }
 }
 
 /// The visuals whose colour that stands out may come from a measure's rule, row by row.
-pub const RULED: [&str; 6] = ["bullet", "dumbbell", "waterfall", "mekko", "scatter", "ring"];
+pub const RULED: [&str; 10] = [
+    "bullet",
+    "dumbbell",
+    "waterfall",
+    "mekko",
+    "scatter",
+    "ring",
+    "map",
+    "org",
+    "sankey",
+    "calendar",
+];
+
+/// The visuals whose colours tell values apart, each of which may have its own by its name (`crate::named`).
+pub const NAMED: [&str; 10] = [
+    "spec",
+    "linearea",
+    "waterfall",
+    "mekko",
+    "scatter",
+    "venn",
+    "org",
+    "map",
+    "sankey",
+    "ring",
+];
 
 /// The format object that holds the settings of `section`.
 pub fn object_of(section: &str) -> String {
@@ -557,6 +664,13 @@ pub fn checked(v: &Value, kind: Kind) -> Option<Value> {
             let ok = t.starts_with('{')
                 && t.len() <= crate::value_icons::MAX_LIST
                 && !t.chars().any(char::is_control);
+            ok.then(|| json!(t))
+        }
+        Kind::Names => {
+            let t = v.as_str()?;
+            let ok = t.len() <= crate::value_icons::MAX_LIST
+                && !t.chars().any(char::is_control)
+                && !crate::named::pairs(t).is_empty();
             ok.then(|| json!(t))
         }
         Kind::Text | Kind::Family => {
@@ -675,6 +789,13 @@ fn reads(k: &Look, c: &str, a: &str, b: &str) -> String {
     }
 }
 
+/// The inks of a visual that sets none itself, in the identity of `settings`: its figures, its names and its
+/// gridlines. `None` without a setting.
+pub fn inks(settings: &Value) -> Option<[String; 3]> {
+    let k = wear(Look::flat(&Value::Null, None), Identity::of(Some(settings))?);
+    Some([&k.label, &k.text, &k.grid].map(|c| c.to_string()))
+}
+
 /// Look `k` in the identity `id`: its colours, its sizes and the inks that read on its ground.
 pub(crate) fn wear(mut k: Look, id: Arc<Identity>) -> Look {
     let ground = id.color("ground", "color", "");
@@ -716,7 +837,7 @@ pub(crate) fn wear(mut k: Look, id: Arc<Identity>) -> Look {
     }
     k.grid = Tint::new(&id.color("ground", "gridColor", &k.grid));
     k.axis = Tint::new(&id.color("ground", "axisColor", &k.axis));
-    for (c, key) in k.palette.iter_mut().zip(["color1", "color2", "color3", "color4"]) {
+    for (c, key) in k.palette.iter_mut().zip(COLORS) {
         *c = id.color("fills", key, c);
     }
     k.lead = k.palette.first().cloned().unwrap_or_default();
@@ -784,6 +905,8 @@ pub enum Mark {
     Step,
     /// A translucent shape.
     Area,
+    /// A band between two marks, a day of a calendar: it takes the colour that stands out, and nothing else.
+    Flow,
     /// The shadow of shapes side by side, under all of them.
     Under,
     /// A legend's.
@@ -824,6 +947,7 @@ impl Mark {
             Mark::Tile => "tile",
             Mark::Step => "step",
             Mark::Area => "area",
+            Mark::Flow => "flow",
             Mark::Under => "under",
             Mark::Swatch => "swatch",
             Mark::Plate => "plate",
@@ -1004,12 +1128,21 @@ fn size_of(p: &Prim) -> Option<f64> {
 /// rule's.
 pub(crate) fn stand_out(prims: &mut [Prim], k: &Look, mut rows: Vec<Row>) {
     let Some(id) = &k.id else { return };
+    let motifs = motifs_of(id).filter(Motifs::by_value);
     for r in &mut rows {
         r.prims.retain(|i| {
             prims
                 .get(*i)
                 .is_some_and(|p| p.mark().colored() && p.opacity() > 0.0)
         });
+        // the motif of its value
+        if let Some(v) = motifs.as_ref().and_then(|m| m.value(&r.names)) {
+            for i in &r.prims {
+                if let Some((_, _, d)) = prims.get_mut(*i).and_then(parts) {
+                    d.motif = Some(v.clone());
+                }
+            }
+        }
     }
     rows.retain(|r| !r.prims.is_empty());
     let same = |a: &str, b: &str| a.trim().to_lowercase() == b.trim().to_lowercase();
@@ -1126,9 +1259,22 @@ const MAX_PAIRS: usize = 4_000_000;
 const CAPITALS: f64 = 0.85;
 const GRAIN: usize = 9;
 
-/// Dresses the primitives of a finished layout `w` by `h` in the identity of `k` (nothing without one).
+/// Dresses the primitives of a finished layout `w` by `h` in the identity of `k`; without one, only seats
+/// the texts whose own font, chosen in a text card, is wider than the layout took it to be.
 pub(crate) fn dress(prims: &mut [Prim], k: &Look, w: f64, h: f64) {
-    let Some(id) = k.id.clone() else { return };
+    // (a visual with its parts in their zones: its title, or its ground, takes some of its width)
+    let (x0, x1) = match k.area.filter(|_| crate::zones::inside(k)) {
+        Some([x, _, wide, _]) => (x, x + wide),
+        None => (0.0, w),
+    };
+    let Some(id) = k.id.clone() else {
+        let wide = |p: &Prim| matches!(p, Prim::Text { font, .. } if em_of(&font.family, 400.0) > EM);
+        // (a report that holds an earlier version keeps its drawing)
+        if !k.earlier && prims.iter().any(wide) {
+            seat(prims, x0, x1);
+        }
+        return;
+    };
     for p in prims.iter_mut() {
         shape(p, &id);
     }
@@ -1141,7 +1287,14 @@ pub(crate) fn dress(prims: &mut [Prim], k: &Look, w: f64, h: f64) {
         p.mark().shadowed() && shape && p.opacity() > 0.0
     };
     let cast = prims.iter().filter(|p| shadowed(p)).count() <= MAX_CASTS;
+    let motifs = motifs_of(&id);
+    let legend = motifs.as_ref().filter(|m| m.by_value()).map(|_| told(prims));
     for p in prims.iter_mut() {
+        if let (Some(l), Mark::Swatch) = (&legend, p.mark())
+            && let Some((fill, _, d)) = parts(p)
+        {
+            d.motif = l.get(fill.as_str()).cloned().flatten();
+        }
         match p {
             Prim::Text { .. } => letters(p, &id),
             Prim::Line { .. } => axis_line(p, &id, k),
@@ -1152,11 +1305,11 @@ pub(crate) fn dress(prims: &mut [Prim], k: &Look, w: f64, h: f64) {
                     Prim::Poly { points, .. } if under => least_side(points),
                     _ => 0.0,
                 };
-                fill(p, &id, k, (w, h));
+                fill(p, &id, k, motifs.as_ref(), (w, h));
                 edge(p, &id, k);
                 if cast
                     && shadowed(p)
-                    && let Some(c) = cast_of(&id, k, least)
+                    && let Some(c) = cast_of(&id, k, least, p.mark())
                     && let Some((_, _, d)) = parts(p)
                 {
                     d.worn.get_or_insert_default().cast = Some(c);
@@ -1166,12 +1319,78 @@ pub(crate) fn dress(prims: &mut [Prim], k: &Look, w: f64, h: f64) {
             _ => {}
         }
     }
-    // (a visual with its parts in their zones: its title, or its ground, takes some of its width)
-    let (x0, x1) = match k.area.filter(|_| crate::zones::inside(k)) {
-        Some([x, _, wide, _]) => (x, x + wide),
-        None => (0.0, w),
-    };
     seat(prims, x0, x1);
+}
+
+/// The motifs of the marks; none for another fill.
+fn motifs_of(id: &Identity) -> Option<Motifs> {
+    let asked = id.text("fills", "kind") == "motif";
+    asked.then(|| Motifs::of(id, "fills")).flatten()
+}
+
+/// The value whose motif all the marks of a colour take: its swatch in the legend takes it too.
+fn told(prims: &[Prim]) -> BTreeMap<String, Option<Arc<str>>> {
+    let mut out: BTreeMap<String, Option<Arc<str>>> = BTreeMap::new();
+    for p in prims {
+        let (Prim::Rect { fill, deco, .. } | Prim::Circle { fill, deco, .. } | Prim::Poly { fill, deco, .. }) =
+            p
+        else {
+            continue;
+        };
+        if deco.lit || !(deco.mark.filled() || deco.mark == Mark::Dot) || deco.mark == Mark::Swatch {
+            continue;
+        }
+        out.entry(fill.clone())
+            .and_modify(|m| {
+                if *m != deco.motif {
+                    *m = None;
+                }
+            })
+            .or_insert_with(|| deco.motif.clone());
+    }
+    out
+}
+
+/// The motif of a mark over its own colour, which stays that of its value.
+fn motif(p: &mut Prim, k: &Look, m: &Motifs, (w, h): (f64, f64)) {
+    let at = match p {
+        Prim::Rect { x, y, w, h, .. } => [*x, *y, *w, *h],
+        Prim::Circle { cx, cy, r, .. } => [*cx - *r, *cy - *r, 2.0 * *r, 2.0 * *r],
+        Prim::Poly { points, .. } => {
+            let s = least_side(points);
+            [0.0, 0.0, s, s]
+        }
+        _ => return,
+    };
+    let mark = p.mark();
+    let shape = Shape {
+        mark,
+        at,
+        rect: matches!(p, Prim::Rect { .. }),
+        circle: matches!(p, Prim::Circle { .. }),
+    };
+    let poly = matches!(p, Prim::Poly { .. });
+    // (the scale of a map's colours is a few pixels a step)
+    if mark == Mark::Step && shape.rect {
+        return;
+    }
+    let Some((fill, opacity, deco)) = parts(p) else {
+        return;
+    };
+    if deco.lit || !(mark.filled() || mark == Mark::Dot) {
+        return;
+    }
+    let n = k.palette.iter().position(|c| c == fill).unwrap_or(0);
+    let under = mix(&k.surface, fill, opacity.clamp(0.0, 1.0));
+    let Some(mut pic) = m.on(k, (deco.motif.as_deref(), n), (fill, &under), shape) else {
+        return;
+    };
+    if poly {
+        // one mosaic goes on from a part to the next
+        pic.from = Some([0.0, 0.0, r2(w), r2(h)]);
+    }
+    deco.grad.clear();
+    deco.worn.get_or_insert_default().pic = Some(Box::new(pic));
 }
 
 /// An axis's line in the identity's width and style; the other lines stay.
@@ -1239,14 +1458,18 @@ fn shape(p: &mut Prim, id: &Identity) {
 }
 
 /// A mark's fill: a gradient or a pattern in its colour; the one that stands out stays plain.
-fn fill(p: &mut Prim, id: &Identity, k: &Look, (w, h): (f64, f64)) {
+fn fill(p: &mut Prim, id: &Identity, k: &Look, motifs: Option<&Motifs>, (w, h): (f64, f64)) {
+    if let Some(m) = motifs {
+        motif(p, k, m, (w, h));
+        return;
+    }
     let kind = id.text("fills", "kind");
     let mark = p.mark();
     let small = mark == Mark::Swatch || (mark == Mark::Step && matches!(p, Prim::Rect { .. }));
     let Some((fill, opacity, deco)) = parts(p) else {
         return;
     };
-    if matches!(kind, "" | "plain") || deco.lit || !mark.filled() {
+    if matches!(kind, "" | "plain" | "motif") || deco.lit || !mark.filled() {
         return;
     }
     let first = *fill == k.lead;
@@ -1349,8 +1572,12 @@ fn edge(p: &mut Prim, id: &Identity, k: &Look) {
     let Some((fill, _, deco)) = parts(p) else { return };
     let worn = deco.worn.as_ref();
     let pat = worn.and_then(|w| w.pat.as_ref()).map(|p| p.ink.clone());
-    let pat = pat.or_else(|| worn.and_then(|w| w.pic.as_ref()).map(|_| fill.clone()));
-    if deco.own || mark == Mark::Under || (set.is_none() && pat.is_none()) {
+    let pat = pat.or_else(|| {
+        worn.and_then(|w| w.pic.as_ref())
+            .filter(|p| !p.motif)
+            .map(|_| fill.clone())
+    });
+    if deco.own || matches!(mark, Mark::Under | Mark::Flow) || (set.is_none() && pat.is_none()) {
         return;
     }
     let width = set.unwrap_or(thin(id));
@@ -1397,7 +1624,7 @@ fn least_side(points: &[(f64, f64)]) -> f64 {
 /// The outline the identity of `k` draws round a shape: its own, or a pattern's thin one.
 pub(crate) fn outline_of(k: &Look) -> f64 {
     let Some(id) = &k.id else { return 0.0 };
-    let pattern = !matches!(id.text("fills", "kind"), "" | "plain" | "gradient");
+    let pattern = !matches!(id.text("fills", "kind"), "" | "plain" | "gradient" | "motif");
     id.num("edges", "width")
         .unwrap_or(if pattern { thin(id) } else { 0.0 })
 }
@@ -1420,15 +1647,23 @@ pub(crate) fn wider(k: &Look, part: &str) -> f64 {
     em_of(id.text(part, "family"), id.num(part, "weight").unwrap_or(400.0)) / EM
 }
 
-/// The shadow of a mark whose smaller side is `least`: it reaches no further than half of that.
-fn cast_of(id: &Identity, k: &Look, least: f64) -> Option<Cast> {
+/// The shadow of a `mark` whose smaller side is `least`: it reaches no further than half of that, and
+/// a hard one not past the value at the end of a bar, where it would read as more.
+fn cast_of(id: &Identity, k: &Look, least: f64, mark: Mark) -> Option<Cast> {
     let hard = match id.text("edges", "shadow") {
         "hard" => true,
         "soft" => false,
         _ => return None,
     };
     let num = |key: &str, h: f64, s: f64| id.num("edges", key).unwrap_or(if hard { h } else { s });
-    let (x, y) = (num("shadowX", 4.0, 0.0), num("shadowY", 4.0, 3.0));
+    let (mut x, mut y) = (num("shadowX", 4.0, 0.0), num("shadowY", 4.0, 3.0));
+    match mark {
+        Mark::Bar("l") if hard => x = x.min(0.0),
+        Mark::Bar("r") if hard => x = x.max(0.0),
+        Mark::Bar("b") if hard => y = y.max(0.0),
+        Mark::Bar("t") if hard => y = y.min(0.0),
+        _ => {}
+    }
     let blur = if hard { 0.0 } else { num("shadowBlur", 0.0, 8.0) };
     let t = (least / 2.0 / x.abs().max(y.abs()).max(blur).max(1.0)).min(1.0);
     Some(Cast {
@@ -1673,9 +1908,31 @@ pub(crate) fn em_of(family: &str, weight: f64) -> f64 {
     let has = |l: &[&str]| l.iter().any(|w| first.contains(w));
     if first.trim().is_empty() {
         EM
-    } else if has(&["mono", "consolas", "courier", "code", "typewriter"]) {
+    } else if has(&["extended", "expanded", "ultra"]) {
+        0.75
+    } else if has(&[
+        "mono",
+        "consolas",
+        "courier",
+        "menlo",
+        "code",
+        "typewriter",
+        "lucida",
+        "century gothic",
+        "rockwell",
+        "cooper",
+        "segoe print",
+    ]) {
         0.61
-    } else if has(&["black", "heavy", "verdana"]) {
+    } else if has(&[
+        "black",
+        "heavy",
+        "verdana",
+        "stencil",
+        "copperplate",
+        "showcard",
+        "algerian",
+    ]) {
         0.67
     } else if weight >= 700.0 || has(&["comic", "georgia", "bookman"]) {
         0.6
@@ -1829,7 +2086,7 @@ const UNDER: usize = 3;
 /// cut instead when it is `forced`.
 fn broken(text: &str, wide: &dyn Fn(&str) -> f64, room: f64, forced: bool) -> Option<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
-    for word in text.split_whitespace() {
+    for (gap, word) in crate::breaks::words(text) {
         let mut word = word.to_string();
         if wide(&word) > room {
             if !forced {
@@ -1838,8 +2095,8 @@ fn broken(text: &str, wide: &dyn Fn(&str) -> f64, room: f64, forced: bool) -> Op
             word = cut(&word, wide, room);
         }
         match out.last_mut() {
-            Some(l) if wide(&format!("{l} {word}")) <= room => {
-                l.push(' ');
+            Some(l) if wide(&format!("{l}{gap}{word}")) <= room => {
+                l.push_str(gap);
                 l.push_str(&word);
             }
             _ => out.push(word),
@@ -2020,6 +2277,7 @@ pub fn frame_of(k: &Look, title: &str, w: f64, h: f64, rtl: bool) -> Option<Fram
     let ground = id.color("ground", "color", "");
     let grain = id.flag("ground", "grain");
     let pic = Pic::of(id, "ground", id.text("ground", "image"), &k.label, "");
+    let motifs = crate::motif::of_ground(k);
     let plate = if pic.is_some() {
         k.surface.clone()
     } else {
@@ -2054,6 +2312,7 @@ pub fn frame_of(k: &Look, title: &str, w: f64, h: f64, rtl: bool) -> Option<Fram
         || (ground.is_empty()
             && edge <= 0.0
             && pic.is_none()
+            && motifs.is_none()
             && !grain
             && rule <= 0.0
             && margin <= 0.0
@@ -2121,6 +2380,8 @@ pub fn frame_of(k: &Look, title: &str, w: f64, h: f64, rtl: bool) -> Option<Fram
         let i = edge;
         out.push(rect(i, i, w - 2.0 * edge, h - 2.0 * edge, &k.back, 1.0, d));
     }
+    // the motif is under the title and over the ground
+    let under = out.len();
     if grain {
         let mut d = Deco {
             rx: corner,
@@ -2219,6 +2480,30 @@ pub fn frame_of(k: &Look, title: &str, w: f64, h: f64, rtl: bool) -> Option<Fram
             }
         }
     }
+    if let Some(m) = &motifs {
+        let (a, b) = crate::motif::ground_of(k);
+        let chart = id.text("ground", "motifWhere") == "chart";
+        let at = if chart {
+            left
+        } else {
+            [edge, edge, w - 2.0 * edge, h - 2.0 * edge]
+        };
+        if !chart {
+            for p in &mut out {
+                if let Prim::Text { font, fill, .. } = p {
+                    font.plate = m.plate(k, fill, (&a, &b)).unwrap_or_default();
+                }
+            }
+        }
+        if let Some(pic) = m.ground(k, &a, &b, at) {
+            let mut d = Deco {
+                rx: if chart { 0.0 } else { corner },
+                ..Deco::default()
+            };
+            d.worn.get_or_insert_default().pic = Some(Box::new(pic));
+            out.insert(under, rect(at[0], at[1], at[2], at[3], &k.back, 1.0, d));
+        }
+    }
     if off > 0.0 {
         for p in &mut out {
             match p {
@@ -2231,7 +2516,7 @@ pub fn frame_of(k: &Look, title: &str, w: f64, h: f64, rtl: bool) -> Option<Fram
             if let Some((_, _, d)) = parts(p)
                 && let Some(b) = d.worn.as_mut().and_then(|w| w.pic.as_mut()?.from.as_mut())
             {
-                (b[0], b[1]) = (r2(off), r2(off));
+                (b[0], b[1]) = (r2(b[0] + off), r2(b[1] + off));
             }
         }
     }
@@ -2322,11 +2607,7 @@ pub(crate) fn within(
     });
     let Some((Some(f), zoned, rtl)) = framed else {
         let note = draw(cv, b)?;
-        let direction = ["/spec/style/direction", "/chart_pack/options/styleDirection"]
-            .into_iter()
-            .chain(["/bicraft_visual/options/style/direction"])
-            .find_map(|p| v.pointer(p)?.as_str());
-        let rtl = crate::reads_rtl(v) || crate::direction::turned(direction, &ctx.locale);
+        let rtl = crate::direction::drawn_turned(v, &ctx.locale);
         tell(cv, None, None, rtl);
         return Ok(note);
     };

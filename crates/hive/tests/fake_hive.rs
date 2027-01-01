@@ -55,6 +55,28 @@ fn answer(sql: &str) -> Reply {
             rows: Vec::new(),
         };
     }
+    // (the types of Spark as it writes them: one of its texts has a collation)
+    if let Some(table) = sql.strip_prefix("DESCRIBE QUERY SELECT * FROM ") {
+        let city = match table {
+            "`shop`.`sales`" => "string",
+            _ => "string collate UNICODE_CI",
+        };
+        let types = [
+            ("id", "bigint"),
+            ("city", city),
+            ("amount", "double"),
+            ("day", "date"),
+        ];
+        return Reply::Rows {
+            columns: vec![
+                Col::new("col_name", id::STRING),
+                Col::new("data_type", id::STRING),
+            ],
+            rows: types
+                .map(|(n, t)| vec![Some(n.to_string()), Some(t.to_string())])
+                .to_vec(),
+        };
+    }
     if sql.contains("FROM `shop`.`sales`") {
         let mut rows = sales_rows(5);
         if sql.ends_with(" WHERE `id` >= 3") {
@@ -264,8 +286,11 @@ fn spark_standard_signs_in_over_sasl_with_tls_and_fetches_in_batches() {
     );
     assert_eq!(seen.statements[0], SALES);
     assert_eq!(
-        seen.statements[1],
-        "SELECT `id`, `city`, `amount`, `day` FROM `shop`.`sales`"
+        seen.statements[1..],
+        [
+            "DESCRIBE QUERY SELECT * FROM `shop`.`sales`",
+            "SELECT `id`, `city`, `amount`, `day` FROM `shop`.`sales`"
+        ]
     );
     // 5 rows in batches of 2: 2, 2, 1, then the empty one that ends the read
     assert_eq!(
@@ -300,7 +325,7 @@ fn every_type_maps_to_its_m_type_with_nulls() {
     assert_eq!(
         comparable,
         [
-            true, true, true, true, true, false, true, true, false, false, false, true, false, false, false,
+            true, true, true, true, true, false, true, true, true, true, false, true, false, false, false,
             false, false
         ]
     );
@@ -328,7 +353,8 @@ fn every_type_maps_to_its_m_type_with_nulls() {
                 month: 12,
                 day: 13,
                 millis: 25_689_123
-            },
+            }
+            .finer(4567),
             RemoteValue::Binary(vec![0x00, 0xFF, 0x10]),
             RemoteValue::Null,
             RemoteValue::Text("[1,2]".into()),
@@ -388,6 +414,81 @@ fn impala_with_a_password_signs_in_over_sasl() {
     assert_eq!(srv.seen().logins, [USER]);
 }
 
+/// Impala joins no `NaN` with another, nor `-0.0` with `0.0`, which are one key for the evaluator.
+#[test]
+fn impala_joins_no_doubles() {
+    let srv = start(Mode::NoSasl, true);
+    let source = |flavor, function, args: &[Arg]| connector(flavor, true, None).open(function, args).unwrap();
+    let server = Arg::Text(srv.server());
+    let impala = source(Flavor::Impala, IMPALA_FUNCTION, std::slice::from_ref(&server));
+    assert!(!impala.joins_types(RemoteType::Double, RemoteType::Int64));
+    assert!(impala.joins_types(RemoteType::Int64, RemoteType::Int64));
+    let spark = source(Flavor::Spark, SPARK_FUNCTION, &[server, Arg::Number(0.0)]);
+    assert!(spark.joins_types(RemoteType::Double, RemoteType::Double));
+}
+
+/// Impala says nothing of a password it does not take.
+#[test]
+fn a_server_that_hangs_up_on_a_password_refused_it() {
+    let mut script = Script::new(Mode::Sasl, USER, PASSWORD, Arc::new(answer));
+    script.silent = true;
+    let srv = fake::start(script).unwrap();
+    let c = connector(Flavor::Impala, true, credential(USER, "another"));
+    let mut s = c.open(IMPALA_FUNCTION, &[Arg::Text(srv.server())]).unwrap();
+    let e = s.list(&[]).unwrap_err();
+    assert_eq!(e.kind, ConnectErrorKind::Credentials, "{e:?}");
+}
+
+/// Impala sends a long answer in several frames.
+#[test]
+fn an_answer_in_several_frames_is_read_whole() {
+    let mut script = Script::new(Mode::Sasl, USER, PASSWORD, Arc::new(answer)).tables(&tables());
+    script.frame = 7;
+    let srv = fake::start(script).unwrap();
+    let c = connector(Flavor::Impala, true, credential(USER, PASSWORD));
+    let mut s = c.open(IMPALA_FUNCTION, &[Arg::Text(srv.server())]).unwrap();
+    check_sales(&s.fetch(&table(&["shop", "sales"]), 1000).unwrap());
+}
+
+/// Impala goes on with the statement of a connection that is gone: its session is closed first, when the time is
+/// over, in the middle of an answer or between two, and when the user gives up.
+#[test]
+fn a_session_the_server_would_keep_is_closed_before_its_connection() {
+    for (held, stopped) in [(0, false), (400, false), (0, true), (400, true)] {
+        let mut script = Script::new(Mode::Sasl, USER, PASSWORD, Arc::new(answer));
+        script.polls = u32::MAX;
+        script.held = Duration::from_millis(held);
+        let srv = fake::start(script).unwrap();
+        let c = HiveConnector::new(
+            Flavor::Impala,
+            Arc::new(|_| Ok(credential(USER, PASSWORD))),
+            Settings {
+                command_timeout: Duration::from_millis(if stopped { 60_000 } else { 1_100 }),
+                ..settings(true)
+            },
+        );
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            if stopped {
+                scope.spawn(|| {
+                    while srv.seen().polls == 0 {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                });
+            }
+            let _stop = bicraft_env::deadline::stop_with(vec![Arc::clone(&flag)]);
+            let mut s = c.open(IMPALA_FUNCTION, &[Arg::Text(srv.server())]).unwrap();
+            native(&mut s, "SELECT every_type").unwrap_err();
+        });
+        assert_eq!(
+            srv.seen().closed_sessions,
+            1,
+            "held {held} ms, stopped: {stopped}"
+        );
+    }
+}
+
 #[test]
 fn spark_http_sends_each_message_with_basic_authentication() {
     for tls in [false, true] {
@@ -404,7 +505,7 @@ fn spark_http_sends_each_message_with_basic_authentication() {
         let seen = srv.seen();
         assert_eq!(seen.refused, 0, "tls {tls}");
         assert_eq!(seen.logins, [USER], "tls {tls}");
-        assert_eq!(seen.statements.len(), 2, "tls {tls}");
+        assert_eq!(seen.statements.len(), 3, "tls {tls}");
     }
 }
 
@@ -1031,4 +1132,37 @@ fn odbc_connection_strings_of_the_hive_driver_run_through_the_connector() {
         assert!(e.contains("httppath=…"), "{e}");
         assert_eq!(srv.seen().statements.len(), before);
     }
+}
+
+#[path = "../../../testsupport/told.rs"]
+mod told;
+
+/// Sources of one question, each with a connector of its own, ask the server for a table once between them.
+#[test]
+fn sources_of_a_question_ask_for_a_table_once() {
+    let srv = start(Mode::Sasl, false);
+    told::a_question_describes_a_table_once(
+        &|told, right| {
+            let password = if right { PASSWORD } else { "not the password" };
+            let c = Arc::try_unwrap(connector(Flavor::Spark, false, credential(USER, password)))
+                .ok()
+                .unwrap()
+                .with_told(told);
+            c.open(SPARK_FUNCTION, &[Arg::Text(srv.server()), Arg::Number(0.0)])
+                .unwrap()
+        },
+        &["shop.sales"],
+        &|| srv.seen().statements.len() + srv.seen().table_patterns.len(),
+    );
+}
+
+/// Impala answers a fetch whose rows are not ready in time with none, and says that more come.
+#[test]
+fn a_fetch_without_rows_yet_is_not_the_end() {
+    let mut script = Script::new(Mode::Sasl, USER, PASSWORD, Arc::new(answer)).tables(&tables());
+    script.idle = true;
+    let srv = fake::start(script).unwrap();
+    let c = connector(Flavor::Impala, true, credential(USER, PASSWORD));
+    let mut s = c.open(IMPALA_FUNCTION, &[Arg::Text(srv.server())]).unwrap();
+    check_sales(&s.fetch(&table(&["shop", "sales"]), 1000).unwrap());
 }

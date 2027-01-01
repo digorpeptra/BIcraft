@@ -1,6 +1,6 @@
 //! The visuals of a page in words: each one's values as a table of texts, its columns named and its
 //! cells formatted as the renderer draws them. What a screen reader reads where the drawing is only
-//! pixels (`docs/dev/webui.md`, "Screen readers").
+//! pixels (`docs/dev/interface.md`, "Screen readers in the browser").
 //! Role: format visual text accessibility
 
 use std::collections::HashMap;
@@ -11,6 +11,7 @@ use serde_json::Value;
 use crate::data::{Ctx, Dataset, arr, clip, dataset, get, sk};
 use crate::fmt::fmt_cell;
 use crate::fonts::FontBook;
+use crate::slicer_levels::{Chosen, MAX_LEVELS, Node, Open, items, turned};
 use crate::tables;
 
 /// Most characters of a cell.
@@ -51,6 +52,85 @@ pub struct Choice {
     /// The value `slicer_toggle` takes.
     pub value: Value,
     pub on: bool,
+    /// Of a slicer of several fields: the item itself, whose `slicer_toggle` takes the path.
+    pub node: Option<Node>,
+}
+
+/// The items of a slicer of several fields, at every level.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Levels {
+    /// Only one item can be picked.
+    pub single: bool,
+    /// The slicer has more rows than those held.
+    pub more: bool,
+    /// The values of each row held, a level each.
+    rows: Vec<Vec<Value>>,
+    levels: usize,
+    /// How each item reads, by its path.
+    labels: HashMap<String, String>,
+    same: bicraft_locale::collation::TextIdentity,
+}
+
+impl Levels {
+    /// The items listed while those of `open` are open (`None`: every one) and `paths` are chosen (`not`:
+    /// everything but them), each with how it reads.
+    pub fn items(&self, open: Option<&[Value]>, paths: &[Value], not: bool) -> Vec<(Node, String)> {
+        let open = match open {
+            Some(paths) => serde_json::json!({"toggled": paths}),
+            None => serde_json::json!({"levels": vec![true; MAX_LEVELS]}),
+        };
+        let chosen = Chosen::of(paths, not, self.same);
+        items(
+            &self.rows,
+            self.levels,
+            &Open::of(&open, self.same),
+            &chosen,
+            !self.more,
+        )
+        .into_iter()
+        .map(|n| {
+            let label = self.label(&n.path).unwrap_or_default().to_string();
+            (n, label)
+        })
+        .collect()
+    }
+
+    /// How the item at `path` reads, when it is held.
+    pub fn label(&self, path: &[Value]) -> Option<&str> {
+        self.labels.get(&written(path)).map(String::as_str)
+    }
+
+    /// The choice once item `n` is touched, in a list where each item is on or off by itself.
+    pub fn touched(&self, paths: &[Value], not: bool, n: &Node) -> (Vec<Value>, bool) {
+        let path = n.path.get(..n.whole.max(1)).unwrap_or(&n.path);
+        turned(paths, not, path, Some(n.state == 1), self.same)
+    }
+}
+
+fn written(path: &[Value]) -> String {
+    Value::from(path.to_vec()).to_string()
+}
+
+/// The items of slicer `v` of `snap` at every level, when it has several fields ([`Levels`]).
+pub fn slicer_levels(snap: &Value, v: &Value, fonts: &FontBook, culture: Option<&str>) -> Option<Levels> {
+    if sk(get(v, "data"), "status") != "ok" {
+        return None;
+    }
+    let ctx = Ctx::new(snap, fonts, culture);
+    let ds = dataset(v, &ctx);
+    let (single, every) = crate::slicers::level_choices(v, &ds, &ctx, true)?;
+    Some(Levels {
+        single,
+        more: ds.total_rows.is_some_and(|n| n > ds.rows.len())
+            || get(get(v, "data"), "truncated").as_bool() == Some(true),
+        levels: ds.cols.len(),
+        labels: every
+            .into_iter()
+            .map(|(n, label)| (written(&n.path), clip(&label, MAX_CELL)))
+            .collect(),
+        same: ctx.identity,
+        rows: ds.rows,
+    })
 }
 
 /// Where a visual's rows are read from, past its first ones.
@@ -106,7 +186,8 @@ fn totals(v: &Value, ds: &Dataset, ctx: &Ctx<'_>, skip: usize, max: usize) -> Ve
 }
 
 /// The figure visual `v` of `snap` shows, as it is written on the page: a card's, a new card's that has only
-/// one, or the words of a text box. `None`: another visual, or one without its data.
+/// one, a KPI's indicator, the first of a multi-row card or of a BIcraft Card without a category, or the words
+/// of a text box. `None`: another visual, or one without its data.
 pub fn figure(snap: &Value, v: &Value, fonts: &FontBook, culture: Option<&str>) -> Option<String> {
     let ctx = Ctx::new(snap, fonts, culture);
     let ty = sk(v, "type");
@@ -118,6 +199,14 @@ pub fn figure(snap: &Value, v: &Value, fonts: &FontBook, culture: Option<&str>) 
         }
         let ds = dataset(v, &ctx);
         match ty {
+            _ if sk(get(v, "chart_pack"), "kind") == "card" => crate::chart_pack::card_figure(v, &ds, &ctx)?,
+            "kpi" => {
+                let all = ds.total_rows.is_none_or(|n| n <= ds.rows.len());
+                let f = crate::data::vis_format(v, "kpi", &ctx);
+                // (its value is the last step's, which rows cut short do not have)
+                all.then(|| crate::parts::kpi_figure(&ds, &f, &ctx)).flatten()?
+            }
+            "multiRowCard" => crate::bodies::multi_row_figure(&ds, &ctx)?,
             "card" => crate::bodies::card_figure(&ds, get(v, "format"), &ctx).1,
             "cardVisual" => crate::bodies::new_card_figure(&ds, get(v, "format"), &ctx)?,
             _ => return None,
@@ -127,7 +216,8 @@ pub fn figure(snap: &Value, v: &Value, fonts: &FontBook, culture: Option<&str>) 
 }
 
 /// The items a reader picks in slicer `v` of `snap`, at most `max` ([`Choices`]), and whether it has more
-/// than those. `None`: a slicer of a range, of dates or of a text, or one without its data.
+/// than those; of a slicer of several fields, the items of the first. `None`: a slicer of a range, of dates or
+/// of a text, or one without its data.
 pub fn slicer_items(
     snap: &Value,
     v: &Value,
@@ -140,7 +230,7 @@ pub fn slicer_items(
     }
     let ctx = Ctx::new(snap, fonts, culture);
     let ds = dataset(v, &ctx);
-    let (single, items) = crate::slicers::choices(v, &ds, &ctx)?;
+    let (single, items) = crate::slicers::first_level(v, &ds, &ctx)?;
     let more = items.len() > max
         || ds.total_rows.is_some_and(|n| n > ds.rows.len())
         || get(get(v, "data"), "truncated").as_bool() == Some(true);
@@ -151,9 +241,35 @@ pub fn slicer_items(
             label: clip(&label, MAX_CELL),
             value,
             on,
+            node: None,
         })
         .collect();
     Some((Choices { single, items }, more))
+}
+
+/// The items a slicer of several fields shows, those of its open items among them ([`Choices`]).
+fn level_list(v: &Value, ds: &Dataset, ctx: &Ctx<'_>, max: usize) -> Option<Choices> {
+    let (single, items) = crate::slicers::level_choices(v, ds, ctx, false)?;
+    let items = items.into_iter().take(max).map(|(n, label)| Choice {
+        label: clip(&label, MAX_CELL),
+        value: n.path.last().cloned().unwrap_or(Value::Null),
+        on: n.state == 1,
+        node: Some(n),
+    });
+    Some(Choices {
+        single,
+        items: items.collect(),
+    })
+}
+
+/// The values the slider of slicer `v` of `snap` goes through (a what-if parameter's, one at a time), in order,
+/// and the one it is at. `None`: it is another slicer, or has no value.
+pub fn slider_values(snap: &Value, v: &Value, fonts: &FontBook) -> Option<(Vec<Value>, Value)> {
+    if sk(get(v, "data"), "status") != "ok" {
+        return None;
+    }
+    let ctx = Ctx::new(snap, fonts, None);
+    crate::slicers::slider_values(v, &dataset(v, &ctx), &ctx)
 }
 
 /// The values of the visuals of page `page` of `snap` that have some, by visual name, at most
@@ -194,26 +310,43 @@ pub fn text_tables(
         if ds.cols.is_empty() {
             continue;
         }
+        // a matrix gives its members' own values for the rows under those not expanded, as it draws them
+        let folded = match sk(v, "type") {
+            "pivotTable" => tables::folded_rows(&ds),
+            _ => Vec::new(),
+        };
         let totals = whole.unwrap_or_else(|| totals(v, &ds, &ctx, skip.unwrap_or(usize::MAX), max_rows));
-        let rows = cells(&ds, &ctx, skip.unwrap_or(usize::MAX), max_rows);
+        let mut rows = cells(&ds, &ctx, skip.unwrap_or(usize::MAX), max_rows);
+        let mut total = ds.total_rows.unwrap_or(0).max(ds.rows.len());
+        if folded.contains(&true) {
+            let mut at = folded.iter().skip(skip.unwrap_or(usize::MAX));
+            rows.retain(|_| at.next() != Some(&true));
+            // (all of them read at once: the rows are those left)
+            if skip == Some(0) && total <= max_rows {
+                total = rows.len();
+            }
+        }
         out.insert(
             sk(v, "name").to_string(),
             TextTable {
                 columns: ds.cols.iter().map(|c| c.name.clone()).collect(),
                 from,
-                total: ds.total_rows.unwrap_or(0).max(ds.rows.len()),
-                choices: crate::slicers::choices(v, &ds, &ctx).map(|(single, items)| Choices {
-                    single,
-                    items: items
-                        .into_iter()
-                        .skip(skip.unwrap_or(usize::MAX))
-                        .take(max_rows)
-                        .map(|(value, label, on)| Choice {
-                            label: clip(&label, MAX_CELL),
-                            value,
-                            on,
-                        })
-                        .collect(),
+                total,
+                choices: level_list(v, &ds, &ctx, max_rows).or_else(|| {
+                    crate::slicers::choices(v, &ds, &ctx).map(|(single, items)| Choices {
+                        single,
+                        items: items
+                            .into_iter()
+                            .skip(skip.unwrap_or(usize::MAX))
+                            .take(max_rows)
+                            .map(|(value, label, on)| Choice {
+                                label: clip(&label, MAX_CELL),
+                                value,
+                                on,
+                                node: None,
+                            })
+                            .collect(),
+                    })
                 }),
                 more: v.pointer("/data/total_rows").is_none_or(Value::is_null) && ds.total_rows.is_some(),
                 rows,
