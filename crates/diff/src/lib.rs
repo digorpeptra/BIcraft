@@ -1,5 +1,5 @@
 //! L3: the semantic diff of two Power BI files, compared through the format-neutral model and
-//! report (`docs/diff.md`). The engine loads each side from any format (PBIX, PBIT, PBIP, model.bim),
+//! report (`docs/dev/diff.md`). The engine loads each side from any format (PBIX, PBIT, PBIP, model.bim),
 //! metadata only, and hands both to [`diff`]; the CLI and the MCP server render the result.
 //!
 //! - **Identity.** Objects are matched by name first, then by lineage tag, then by a

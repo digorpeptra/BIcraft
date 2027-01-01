@@ -1,5 +1,5 @@
-//! Power BI Desktop's "Edit interactions" mode (ROADMAP M11.15, docs/design.md "Edit
-//! interactions"). The ribbon's Edit interactions button (Visual tab, Interactions group) turns
+//! Power BI Desktop's "Edit interactions" mode (ROADMAP M11.15, docs/dev/interface.md "Edit interactions"). The
+//! ribbon's Edit interactions button (Visual tab, Interactions group) turns
 //! it on and off, Escape turns it off; readers cannot enter it. While it is on, the visual
 //! selected on the canvas is the *source*, and every other visual of the page that takes part in
 //! interactions (a visual with fields) shows a small icon set at its top-right corner: Filter,
@@ -12,7 +12,7 @@
 //! group as the source (`page.interactions` writes one rule per visual of it).
 //!
 //! The modes offered and the default come from the snapshot, so they never disagree with what
-//! the viewer does (`crates/engine/src/interact.rs`, docs/interaction-oracle.md rules 7, 9 and
+//! the viewer does (`crates/engine/src/interact.rs`, docs/dev/interaction-oracle.md rules 7, 9 and
 //! 14): each visual's `interactivity` (`target`, `highlight` from the engine's table
 //! of the types that highlight, `slicer`), the page's `interactions` and the report's
 //! `settings.default_interaction`. A slicer's selection only filters (Filter, None); a target that
@@ -24,16 +24,16 @@
 //! clears the page's data-point selection (`view.interact {action: "clear_selection"}`); the
 //! slicers keep theirs.
 
-use egui::{CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{CornerRadius, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::{Value, json};
 
 use crate::App;
 use crate::actions::Call;
-use crate::app::Then;
+use crate::app::{Then, clip};
 use crate::i18n::Lang;
 use crate::icons::{self, Icon};
 use crate::ribbon;
-use crate::theme::Tokens;
+use crate::theme::{self, Tokens};
 
 /// The command the mode's icons run (and the ribbon button that toggles the mode).
 pub const COMMAND: &str = "page.interactions";
@@ -260,6 +260,65 @@ pub fn leave(app: &mut App) {
     }
 }
 
+/// The visual of the page shown whose selected point a filter took away (`interaction.selected.gone`): it still
+/// filters the other visuals, and none of its marks is lit.
+fn gone(app: &App) -> Option<(&str, &Value)> {
+    let page = app
+        .loaded
+        .as_ref()?
+        .snap
+        .pointer(&format!("/report/pages/{}", app.active_page()))?;
+    let visuals = page.get("visuals").and_then(Value::as_array)?;
+    let v = visuals
+        .iter()
+        .find(|v| v.pointer("/interaction/selected/gone") == Some(&Value::Bool(true)))?;
+    Some((page.get("name").and_then(Value::as_str)?, v))
+}
+
+/// The banner over the report when what filters it cannot be seen any more (gap G618).
+pub fn gone_banner(app: &mut App, ui: &mut Ui) {
+    let Some((page, v)) = gone(app).filter(|_| app.tab == crate::app::Tab::Report) else {
+        return;
+    };
+    let l = app.lang;
+    let t = Tokens::of(app.prefs.theme);
+    let page = page.to_string();
+    let values: Vec<String> = v
+        .pointer("/interaction/selected/points/0")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x.get("v"))
+        .map(|x| x.as_str().map_or_else(|| x.to_string(), str::to_string))
+        .collect();
+    let text = crate::tr!(
+        l,
+        "“{point}”, selected in “{visual}”, is no longer shown there, and still filters this page.",
+        "« {point} », sélectionné dans « {visual} », n'y est plus affiché et filtre encore cette page.",
+        point = clip(&values.join(" · "), 60),
+        visual = clip(&title(v), 60)
+    );
+    let mut clear = false;
+    egui::Panel::top("bicraft-gone-selection")
+        .frame(
+            egui::Frame::NONE
+                .fill(t.accent_soft)
+                .inner_margin(egui::Margin::symmetric(12, 6)),
+        )
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let r = ui.label(RichText::new(&text).font(theme::font(13.0)).color(t.text));
+                crate::keyboard::live_region(ui.ctx(), r.id, &text);
+                clear = ui
+                    .button(l.t("Clear the selection", "Effacer la sélection"))
+                    .clicked();
+            });
+        });
+    if clear {
+        app.interact(json!({"action": "clear_selection", "page": page}));
+    }
+}
+
 fn shown_page(app: &App) -> Option<Value> {
     app.loaded
         .as_ref()?
@@ -273,11 +332,14 @@ pub const ICON: f32 = 20.0;
 /// Gap between the icons.
 const GAP: f32 = 2.0;
 
-/// The icon set's place over a target drawn at `r` (screen): its top-right corner, inside.
-pub fn strip(r: Rect, n: usize) -> Rect {
+/// The icon set's place for a target drawn at `r` (screen): above its top right, clear of its title; inside
+/// its top-right corner when there is no room above it under `top`, the top of the page.
+pub fn strip(r: Rect, n: usize, top: f32) -> Rect {
     let w = n as f32 * ICON + n.saturating_sub(1) as f32 * GAP + 4.0;
     let h = ICON + 4.0;
-    Rect::from_min_size(pos2(r.max.x - w - 2.0, r.min.y + 2.0), vec2(w, h))
+    let above = r.min.y - h;
+    let y = if above >= top { above } else { r.min.y + 2.0 };
+    Rect::from_min_size(pos2(r.max.x - w - 2.0, y), vec2(w, h))
 }
 
 /// The accessible label of one icon: "Highlight: Sales by Category".
@@ -369,7 +431,7 @@ pub fn overlay(app: &mut App, ui: &Ui, rect: Rect, zoom: f32) {
             rect.min + vec2(n("x"), n("y")) * zoom,
             vec2(n("width"), n("height")) * zoom,
         );
-        let s = strip(r, c.modes.len());
+        let s = strip(r, c.modes.len(), rect.min.y);
         if !rect.intersects(s) {
             continue;
         }

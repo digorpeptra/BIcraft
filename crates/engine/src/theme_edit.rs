@@ -333,6 +333,11 @@ fn custom(r: &Report) -> Option<Custom> {
     })
 }
 
+/// The document of the report's custom theme.
+pub(crate) fn custom_doc(r: &Report) -> Option<Map<String, Value>> {
+    custom(r)?.doc
+}
+
 /// The embedded base theme document, when the report carries it.
 fn base_doc(r: &Report) -> Option<(usize, Map<String, Value>)> {
     let name = theme_entry(r, "baseTheme")?.get("name")?.as_str()?;
@@ -690,9 +695,14 @@ fn seed(r: &Report) -> Map<String, Value> {
     m
 }
 
+/// Whether the report has a custom theme.
+pub(crate) fn has_custom(r: &Report) -> bool {
+    custom(r).is_some()
+}
+
 /// Runs an edit on the custom theme (started from [`seed`] when the report has none) and
 /// installs the result.
-fn edit(
+pub(crate) fn edit(
     s: &mut Session,
     force: bool,
     f: impl FnOnce(&mut Map<String, Value>, &mut Vec<String>) -> Result<(), String>,
@@ -1039,9 +1049,9 @@ pub(crate) fn theme_param(p: &Value) -> Result<Option<Map<String, Value>>, Strin
 pub(crate) fn theme_set(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(p, &["theme", "builtin", "force"])?;
     let force = force(p)?;
-    let doc = theme_param(p)?
+    let mut doc = theme_param(p)?
         .ok_or("missing parameter `theme`: the theme JSON object (or `builtin`: a built-in theme id)")?;
-    report_ref(s)?;
+    crate::patterns::carry(report_ref(s)?, &mut doc);
     install(s, doc, force, &[], Vec::new()).map(Value::Object)
 }
 
@@ -1060,7 +1070,8 @@ pub(crate) fn theme_import(s: &mut Session, p: &Value) -> Result<Value, String> 
         ));
     }
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let doc = parse_doc(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut doc = parse_doc(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    crate::patterns::carry(report_ref(s)?, &mut doc);
     install(s, doc, force, &[], Vec::new()).map(Value::Object)
 }
 
@@ -1347,6 +1358,90 @@ pub(crate) fn theme_set_visual_style(s: &mut Session, p: &Value) -> Result<Value
         w.extend(warnings);
         apply_style(doc, style)
     })
+}
+
+/// A stored formatting value as a theme writes it: a literal, or a solid colour, plain or of the theme.
+/// `None` for what only a visual holds (a measure, a rule, a picture).
+fn theme_value(v: &Value) -> Option<Value> {
+    if let Some(color) = v.pointer("/solid/color") {
+        if color.pointer("/expr/ThemeDataColor").is_some() {
+            return Some(json!({"solid": {"color": color}}));
+        }
+        let hex = theme_value(color)?;
+        return is_color(hex.as_str()?).then(|| json!({"solid": {"color": hex}}));
+    }
+    let text = v.pointer("/expr/Literal/Value")?.as_str()?;
+    if let Some(s) = text.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) {
+        return Some(json!(s.replace("''", "'")));
+    }
+    match text {
+        "true" => Some(json!(true)),
+        "false" => Some(json!(false)),
+        _ => {
+            let x: f64 = text.trim_end_matches(['D', 'L', 'M']).parse().ok()?;
+            let whole = x.fract() == 0.0 && x.abs() < 9.0e15;
+            Some(if whole { json!(x as i64) } else { json!(x) })
+        }
+    }
+}
+
+/// `theme.from_visual {page, visual, force?}`: the formatting a visual sets for itself becomes the theme's for
+/// every visual of its type, those of now that set nothing else and those to come. The visual keeps its own.
+pub(crate) fn theme_from_visual(s: &mut Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["page", "visual", "force"])?;
+    let force = force(p)?;
+    let r = report_ref(s)?;
+    let pi = crate::report::page_index(r, str_param(p, "page")?)?;
+    let page = r.pages.get(pi).ok_or("internal: page index out of range")?;
+    let vi = crate::report::visual_index(page, str_param(p, "visual")?)?;
+    let v = page
+        .visuals
+        .get(vi)
+        .ok_or("internal: visual index out of range")?;
+    let ty = v.visual_type.clone().ok_or_else(|| {
+        format!(
+            "`{}` is a visual group; groups have no formatting of a type",
+            v.name
+        )
+    })?;
+    let name = v.name.clone();
+    let mut warnings = Vec::new();
+    let (mut styles, mut set, mut left) = (Vec::new(), Vec::new(), Vec::new());
+    for f in crate::format_painter::own_format(v) {
+        let place = json!({"object": f.object, "property": f.property, "state": f.state});
+        let style = theme_value(&f.value).ok_or_else(|| "a theme cannot hold its value".to_string());
+        let style = style.and_then(|value| {
+            let p = json!({"visual_type": ty, "object": f.object, "property": f.property, "value": value,
+                           "state": f.state});
+            parse_style(&p, force, &mut warnings)
+        });
+        match style {
+            Ok(x) => {
+                styles.push(x);
+                set.push(place);
+            }
+            Err(why) => {
+                let mut place = place;
+                place["why"] = json!(why);
+                left.push(place);
+            }
+        }
+    }
+    if styles.is_empty() {
+        return Err(format!(
+            "`{name}` sets no formatting of its own that a theme can hold: format it first (visual.format)"
+        ));
+    }
+    let mut out = edit(s, force, move |doc, w| {
+        w.extend(warnings);
+        styles.into_iter().try_for_each(|x| apply_style(doc, x))
+    })?;
+    if let Some(o) = out.as_object_mut() {
+        o.insert("visual_type".into(), json!(ty));
+        o.insert("set".into(), json!(set));
+        o.insert("left_out".into(), json!(left));
+    }
+    Ok(out)
 }
 
 /// Customize current theme: the theme's name, colours, text classes and visual styles in one

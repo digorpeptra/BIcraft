@@ -1,4 +1,4 @@
-//! No server path in any answer over HTTP (docs/server-mode.md, "Paths in answers"): every engine
+//! No server path in any answer over HTTP (docs/dev/server-mode.md, "Paths in answers"): every engine
 //! command is run in server mode, with no parameters and with path parameters (existing files,
 //! missing files, outputs), and nothing it answers (results and errors) may contain the server's
 //! folders; nor may the viewer's snapshot or a reader's answers.

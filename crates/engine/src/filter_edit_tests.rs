@@ -406,6 +406,46 @@ fn a_field_renamed_for_a_visual_names_its_header_title_and_round_trips() {
 }
 
 #[test]
+fn a_visual_is_added_with_a_hierarchy_or_not_at_all() {
+    let (mut s, ..) = shop();
+    let count = |s: &Session| -> usize {
+        let pages = &s.report.as_ref().unwrap().pages;
+        pages.iter().map(|p| p.visuals.len()).sum()
+    };
+    let before = count(&s);
+    let p = |fields: Value| {
+        json!({"page": "Main", "visual_type": "pivotTable", "x": 0, "y": 320, "width": 300, "height": 300,
+               "fields": fields})
+    };
+    let out = run(
+        &mut s,
+        "visual.add",
+        p(json!([{"role": "Rows", "hierarchy": "geo"}, {"role": "Values", "field": "[Total]"}])),
+    );
+    let roles: Vec<&str> = out["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles.iter().filter(|r| **r == "Rows").count(), 2, "{out}");
+    assert!(roles.contains(&"Values"), "{out}");
+    assert_eq!(count(&s), before + 1);
+    // a hierarchy nobody has, or in a role of measures: no visual is left behind
+    fails(
+        &mut s,
+        "visual.add",
+        p(json!([{"role": "Rows", "hierarchy": "Nope"}])),
+    );
+    fails(
+        &mut s,
+        "visual.add",
+        p(json!([{"role": "Values", "hierarchy": "Geo"}])),
+    );
+    assert_eq!(count(&s), before + 1);
+}
+
+#[test]
 fn a_whole_hierarchy_binds_its_levels_as_desktop_writes_them() {
     let (mut s, table, chart) = shop();
     // a matrix with the hierarchy on its rows

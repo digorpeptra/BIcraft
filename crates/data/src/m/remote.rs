@@ -26,7 +26,8 @@
 //!   of `Table.TransformRows(_, each e)`, `e` made of fields, numbers, `-`, `*`, `??`,
 //!   `List.Sum({…})`, `if … then … else …` (conditions of comparisons, lists of whole numbers,
 //!   lists of texts of a text column the source compares as M does, `and`, `or`, `not`) and
-//!   divisions by a value that is null for 0 ([`crate::connect::AggFn::Row`]).
+//!   divisions by a value that is null for 0 ([`crate::connect::AggFn::Row`]); with
+//!   [`RowsFolding::median`] and [`RowsFolding::average`], `List.Median([c])` and `List.Average([c])`.
 //!   After it, only `Table.SelectRows`, `Table.Sort` and `Table.FirstN` over the groups' columns
 //!   fold, by the rules above, when the source folds them there ([`Source::folds_having`]).
 //!   An aggregate may be given a type of its values' kind (`{name, each F, type}`), which is put
@@ -95,14 +96,15 @@ use super::firewall::Target;
 use super::folding::{Folding, Probe, SourceRequest};
 use super::lib::table::MANY_RECORDS;
 use super::value::{
-    Bin, Column, Facet, Flow, Func, Kind, MError, MType, Num, Record, Res, Table, Value, err, fatal,
+    Bin, Column, Facet, Flow, Func, Kind, MError, MType, Native, Num, Record, Res, Table, Value, err, fatal,
 };
 use super::wire::{Made, Stepped, Untyped};
 use crate::connect::{
     AggFn, Aggregate, Arg, Branch, Change, CmpOp, ColumnChunks, ConnectError, ConnectErrorKind, CubeColumn,
     CubeFields, CubeQuery, FnParam, Grouping, Handed, Join, JoinKey, JoinKind, JoinRule, ListFn, Literal,
     MAX_ROW_NODES, NativeQuery, NavData, NavEntry, Pred, RemoteColumn, RemoteFunction, RemoteQuery,
-    RemoteRows, RemoteType, RemoteValue, RowCond, RowExpr, Rows as OtherRows, SortKey, Source, UpperKey,
+    RemoteRows, RemoteType, RemoteValue, RowCond, RowExpr, Rows as OtherRows, RowsFolding, SortKey, Source,
+    UpperKey,
 };
 use crate::{DataType, Error};
 
@@ -541,10 +543,21 @@ fn deferred(v: &Value) -> bool {
     matches!(v, Value::Remote(_) | Value::Lazy(_))
 }
 
-/// Whether a call's arguments hold a connector value or a lazy table (directly or as a list
-/// item).
-pub(crate) fn has_remote(args: &[Value]) -> bool {
+/// The library functions that count the items of a list or hand some on, whatever they are: a function
+/// called for each row must not go through a list of a million values to take one.
+const PASS_ON: &[&str] = &[
+    "List.Count",
+    "List.First",
+    "List.IsEmpty",
+    "List.Last",
+    "List.Range",
+];
+
+/// Whether the arguments of a call of `name` hold a connector value or a lazy table (directly or as a
+/// list item the function reads).
+pub(crate) fn has_remote(name: &str, args: &[Value]) -> bool {
     args.iter().any(|a| match a {
+        Value::List(_) if PASS_ON.contains(&name) => false,
         Value::List(l) => l.iter().any(deferred),
         other => deferred(other),
     })
@@ -613,7 +626,15 @@ pub(crate) fn force(interp: &mut Interp, r: &Remote) -> Res<Rc<Table>> {
             }
             interp.check_rows(entries.len())?;
             interp.tick(entries.len() as u64)?;
-            let fields = entries.first().map(|e| e.fields.as_slice()).unwrap_or_default();
+            let none: Vec<(String, String)>;
+            let fields = match entries.first() {
+                Some(e) => e.fields.as_slice(),
+                None => {
+                    let names = r.source.borrow().fields(&r.path);
+                    none = names.iter().map(|n| ((*n).into(), String::new())).collect();
+                    none.as_slice()
+                }
+            };
             // the entries that are values or functions rather than tables
             let mut items = Vec::with_capacity(entries.len());
             for e in &entries {
@@ -1328,18 +1349,7 @@ fn fetch(interp: &mut Interp, r: &Remote, plan: &Plan) -> Res<Table> {
             made.resize_with(chunk.columns.len(), Joined::default);
         }
         count = count.saturating_add(chunk.rows.len());
-        for row in chunk.rows {
-            for (v, out) in row.into_iter().zip(&mut made) {
-                match v {
-                    RemoteValue::Text(t) => {
-                        interp.check_text(t.len())?;
-                        out.push_cell(&Cell::Text(t.into()));
-                    }
-                    v => out.push(&Value::store(m_value(interp, r.connector, v))?),
-                }
-            }
-        }
-        Ok(())
+        push_rows(interp, r, chunk.rows, &mut made)
     })?;
     let rows = Rows::of_joined(count, made);
     Ok(Table {
@@ -1479,6 +1489,7 @@ fn fetch_chunks(
             }));
         }
     }
+    untyped.1.clone_from(&interp.currencies);
     if !plan.any.is_empty() && !interp.stored_text {
         for (i, n) in want.iter().flat_map(|w| w.iter()).enumerate() {
             if untyped.0.len() <= i {
@@ -1600,7 +1611,31 @@ fn fetch_chunks(
     let Some(columns) = columns else {
         return fatal(Error::Connector("the source returned no columns".into()));
     };
-    let mut out: Vec<Column> = columns.iter().map(column_of).collect();
+    let kinds = kinds_of(r, plan)?;
+    Ok(columns_as_read(interp, r, &columns, &kinds))
+}
+
+/// The columns of a table of the source that no type of [`RemoteType`] tells: the structured ones, then the durations.
+type Kinds = (Vec<String>, Vec<String>);
+
+/// Asks the source for them; none for a table the query makes.
+fn kinds_of(r: &Remote, plan: &Plan) -> Res<Kinds> {
+    if plan.group.is_some() || !plan.joins.is_empty() || plan.rows.is_some() {
+        return Ok(Kinds::default());
+    }
+    let structured = r.source.borrow_mut().structured(&r.path).map_err(flow)?;
+    let durations = r.source.borrow_mut().durations(&r.path).map_err(flow)?;
+    Ok((structured, durations))
+}
+
+/// The columns `columns` of the answer to `r`'s query, typed.
+fn columns_as_read(
+    interp: &Interp,
+    r: &Remote,
+    columns: &[RemoteColumn],
+    (structured, durations): &Kinds,
+) -> Vec<Column> {
+    let mut out: Vec<Column> = columns.iter().map(|c| column_read(interp, c)).collect();
     for (c, t) in out.iter_mut().zip(given(r)) {
         if let Some(t) = t {
             c.ty = t;
@@ -1608,18 +1643,120 @@ fn fetch_chunks(
     }
     // the source's structured columns, marked so that a model load leaves them out; its
     // duration columns typed
-    if plan.group.is_none() && plan.joins.is_empty() && plan.rows.is_none() {
-        let structured = r.source.borrow_mut().structured(&r.path).map_err(flow)?;
-        let durations = r.source.borrow_mut().durations(&r.path).map_err(flow)?;
-        for (c, rc) in out.iter_mut().zip(&columns) {
-            if structured.iter().any(|s| *s == *c.name) {
-                c.ty = c.ty.clone().with_ext(|e| e.structured = true);
-            } else if rc.ty == RemoteType::Any && durations.iter().any(|d| *d == *c.name) {
-                c.ty = MType::prim(Kind::Duration).nullable();
+    for (c, rc) in out.iter_mut().zip(columns) {
+        if structured.iter().any(|s| *s == *c.name) {
+            c.ty = c.ty.clone().with_ext(|e| e.structured = true);
+        } else if rc.ty == RemoteType::Any && durations.iter().any(|d| *d == *c.name) {
+            c.ty = MType::prim(Kind::Duration).nullable();
+        }
+    }
+    out
+}
+
+/// Whether `v` is a table of a source, not a list of tables to choose from.
+pub(crate) fn is_table(v: &Value) -> bool {
+    matches!(v, Value::Remote(r) if matches!(&r.node, Node::Table(_)))
+}
+
+/// What the library function `f` gives of `args`, the first one a connector's table, when its source takes the step:
+/// a table not read yet. `None`: the step is made of its rows.
+pub(crate) fn taken(interp: &mut Interp, f: &Value, args: &[Value]) -> Res<Option<Value>> {
+    let Value::Function(f) = f else { return Ok(None) };
+    let super::value::Func::Builtin(b) = &**f else {
+        return Ok(None);
+    };
+    // (counting the rows is a request)
+    if b.name == "Table.RowCount" || args.len() < b.min || args.len() > b.max {
+        return Ok(None);
+    }
+    let mut args = args.to_vec();
+    args.resize(b.max, Value::Null);
+    Ok(fold(interp, b.name, &args)?.filter(is_table))
+}
+
+/// A remote table whose rows [`pieces`] can read: its query was not sent yet, and no join waits for its expansion.
+pub(crate) fn in_pieces(v: &Value) -> Option<Rc<Remote>> {
+    match v {
+        Value::Remote(r)
+            if r.forced.borrow().is_none() && matches!(&r.node, Node::Table(p) if p.pending.is_none()) =>
+        {
+            Some(Rc::clone(r))
+        }
+        _ => None,
+    }
+}
+
+/// The rows of an [`in_pieces`] table as [`force`] reads them, handed to `out` in tables of `rows` rows or a little
+/// more, one at least; the request is checked and logged as it does.
+pub(crate) fn pieces(
+    interp: &mut Interp,
+    r: &Remote,
+    rows: usize,
+    out: &mut dyn FnMut(&mut Interp, Rc<Table>) -> Res<()>,
+) -> Res<()> {
+    let Node::Table(plan) = &r.node else {
+        return fatal(Error::Connector("a navigation table has no rows to read".into()));
+    };
+    r.request(interp, 0)?;
+    // asked before the read: the source is busy while it hands the rows over
+    let kinds = kinds_of(r, plan)?;
+    let read = Plan {
+        computed: Vec::new(),
+        ..(**plan).clone()
+    };
+    let (mut columns, mut made, mut count): (Vec<Column>, Vec<Joined>, usize) = Default::default();
+    let mut given = false;
+    let mut give = |interp: &mut Interp, columns: &[Column], made: &mut Vec<Joined>, count: usize| {
+        let t = Table {
+            columns: columns.to_vec(),
+            rows: Rows::of_joined(count, std::mem::take(made)),
+            keys: Vec::new(),
+            partition: None,
+            cube: None,
+        };
+        let t = with_computed(interp, t, &plan.computed)?;
+        out(interp, Rc::new(t))
+    };
+    fetch_chunks(interp, r, &read, None, &mut |interp, got| {
+        let Handed::Rows(chunk) = got else {
+            return fatal(Error::Connector("the source handed columns over unasked".into()));
+        };
+        if columns.is_empty() {
+            columns = columns_as_read(interp, r, &chunk.columns, &kinds);
+        }
+        if made.is_empty() {
+            made.resize_with(chunk.columns.len(), Joined::default);
+        }
+        interp.read_rows(chunk.rows.len());
+        count = count.saturating_add(chunk.rows.len());
+        push_rows(interp, r, chunk.rows, &mut made)?;
+        if count >= rows {
+            given = true;
+            give(interp, &columns, &mut made, std::mem::take(&mut count))?;
+        }
+        Ok(())
+    })?;
+    if count > 0 || !given {
+        made.resize_with(columns.len(), Joined::default);
+        give(interp, &columns, &mut made, count)?;
+    }
+    Ok(())
+}
+
+/// Appends rows of the source to the columns `made`, each value as M has it.
+fn push_rows(interp: &Interp, r: &Remote, rows: Vec<Vec<RemoteValue>>, made: &mut [Joined]) -> Res<()> {
+    for row in rows {
+        for (v, out) in row.into_iter().zip(made.iter_mut()) {
+            match v {
+                RemoteValue::Text(t) => {
+                    interp.check_text(t.len())?;
+                    out.push_cell(&Cell::Text(t.into()));
+                }
+                v => out.push(&Value::store(m_value(interp, r.connector, v))?),
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// The error of a model load that leaves every column out.
@@ -1647,6 +1784,15 @@ pub(crate) fn plain_columns(r: &Rc<Remote>) -> Option<Vec<RemoteColumn>> {
         .as_ref()
         .is_none_or(|names| names.len() == shown.len());
     all.then_some(shown)
+}
+
+/// Whether a column of the [`streamable`] table `r` may hold date-times with an offset: one is
+/// typed so, or the query makes the columns.
+pub(crate) fn may_be_zoned(r: &Rc<Remote>) -> bool {
+    plain_columns(r).is_none_or(|all| {
+        all.iter()
+            .any(|c| matches!(c.ty, RemoteType::DateTimeZone | RemoteType::Any))
+    })
 }
 
 /// The streamable table `r` without the columns a model load leaves out (the source's
@@ -1723,6 +1869,16 @@ pub(crate) fn column_of(c: &RemoteColumn) -> Column {
         name: c.name.as_str().into(),
         ty: m_type(c.ty),
     }
+}
+
+/// [`column_of`] of a column read for a caller that holds some decimals as a currency
+/// ([`crate::SourceOptions::currencies`]).
+pub(crate) fn column_read(interp: &Interp, c: &RemoteColumn) -> Column {
+    let mut column = column_of(c);
+    if c.ty == RemoteType::Decimal && interp.currencies.contains(&c.name) {
+        column.ty = MType::facet(Kind::Number, Facet::Currency).nullable();
+    }
+    column
 }
 
 /// The new value when `name(args)` folds into the remote table `args[0]`; `None`: run it
@@ -1827,7 +1983,7 @@ fn fold_step(interp: &mut Interp, r: &Remote, plan: &Plan, name: &str, args: &[V
         "Table.Group" => fold_group(interp, r, plan, args)?,
         "Table.NestedJoin" => fold_nested_join(r, plan, args, interp.stored_text)?,
         "Table.AddColumn" => fold_add_column(interp, r, plan, args)?,
-        "Table.Distinct" => fold_distinct(r, plan, args.get(1))?,
+        "Table.Distinct" => fold_distinct(r, plan, args.get(1), false)?,
         "Table.Skip" | "Table.RemoveFirstN" | "Table.Range" | "Table.LastN" | "Table.RemoveLastN" => {
             fold_cut(r, plan, name, args)?
         }
@@ -1889,6 +2045,9 @@ fn over_rows(r: &Remote, plan: &Plan, change: Option<Change>) -> Res<Option<Plan
     }
     let rows = Over { plan: inner, change };
     let columns: Vec<String> = over_columns(r, &rows)?.into_iter().map(|c| c.name).collect();
+    if same_in_any_case(&columns) {
+        return Ok(None);
+    }
     Ok(Some(Plan {
         columns: Some(columns),
         sort: plan.sort.clone(),
@@ -1896,6 +2055,13 @@ fn over_rows(r: &Remote, plan: &Plan, change: Option<Change>) -> Res<Option<Plan
         rows: Some(Box::new(rows)),
         ..Plan::default()
     }))
+}
+
+/// Whether two of `names` differ by their case alone: a source that knows none (SQL Server, MySQL)
+/// refuses a table with both.
+fn same_in_any_case(names: &[String]) -> bool {
+    let mut seen = std::collections::HashSet::with_capacity(names.len());
+    !names.iter().all(|n| seen.insert(n.to_lowercase()))
 }
 
 /// The columns of the rows of `plan`: its groups', or the visible ones.
@@ -2020,8 +2186,8 @@ fn total_order(r: &Remote, plan: &Plan) -> Res<bool> {
 }
 
 /// `Table.Distinct` of the rows, by every column (`by`: none, or all of their names): their groups
-/// by every column, which the source compares as M does.
-fn fold_distinct(r: &Remote, plan: &Plan, by: Option<&Value>) -> Res<Option<Plan>> {
+/// by every column, which the source compares as M does (`stored_text`: as [`groupable`] takes them).
+fn fold_distinct(r: &Remote, plan: &Plan, by: Option<&Value>, stored_text: bool) -> Res<Option<Plan>> {
     if r.source.borrow().folds_rows().is_none() || plan.is_cut() || keeps_rows(plan) {
         return Ok(None);
     }
@@ -2033,7 +2199,7 @@ fn fold_distinct(r: &Remote, plan: &Plan, by: Option<&Value>) -> Res<Option<Plan
     };
     if !every
         || keys.is_empty()
-        || !columns.iter().all(|c| groupable(c, false))
+        || !columns.iter().all(|c| groupable(c, stored_text))
         || !plan.sort.iter().all(|k| keys.contains(&k.column))
     {
         return Ok(None);
@@ -2117,9 +2283,9 @@ const MAX_UNPIVOT: usize = 256;
 /// `Table.Unpivot` and `Table.UnpivotOtherColumns` of columns of one kind, whose values the source
 /// writes in one column as they are, of rows in no order (M keeps theirs, then the columns').
 fn fold_unpivot(r: &Remote, plan: &Plan, name: &str, args: &[Value]) -> Res<Option<Plan>> {
-    if r.source.borrow().folds_rows().is_none() || !plan.sort.is_empty() {
+    let Some(folds) = r.source.borrow().folds_rows().filter(|_| plan.sort.is_empty()) else {
         return Ok(None);
-    }
+    };
     let (Some(named), Some(Value::Text(attribute)), Some(Value::Text(value))) =
         (names_arg(args.get(1)), args.get(2), args.get(3))
     else {
@@ -2139,6 +2305,7 @@ fn fold_unpivot(r: &Remote, plan: &Plan, name: &str, args: &[Value]) -> Res<Opti
     };
     let alike = match of.first().map(|c| c.ty) {
         None => false,
+        Some(RemoteType::Decimal) if !folds.mixed_decimals => of.len() == 1,
         Some(RemoteType::Double | RemoteType::Decimal | RemoteType::Date) => {
             of.iter().all(|c| Some(c.ty) == of.first().map(|f| f.ty))
         }
@@ -2975,7 +3142,11 @@ fn fold_groups(
     name: &str,
     args: &[Value],
 ) -> Res<Option<Plan>> {
-    if !r.source.borrow().folds_having() {
+    let names: Vec<String> = (g.keys.iter())
+        .chain(g.aggregates.iter().map(|a| &a.name))
+        .cloned()
+        .collect();
+    if !r.source.borrow().folds_having() || same_in_any_case(&names) {
         return Ok(None);
     }
     Ok(match name {
@@ -3123,8 +3294,8 @@ fn fold_group(interp: &mut Interp, r: &Remote, plan: &Plan, args: &[Value]) -> R
             return Ok(None);
         }
         let saved = std::mem::replace(&mut interp.text_order, r.source.borrow().folds_text_order());
-        let median = r.source.borrow().folds_rows().is_some_and(|f| f.median);
-        let function = aggregate_of(interp, f, &columns, r.source.borrow().folds_products(), median);
+        let rows = r.source.borrow().folds_rows().unwrap_or_default();
+        let function = aggregate_of(interp, f, &columns, r.source.borrow().folds_products(), rows);
         interp.text_order = saved;
         let Some(function) = function else {
             return Ok(None);
@@ -3186,7 +3357,8 @@ fn fold_distinct_rows(
             function: AggFn::Rows,
         });
     }
-    let Some(distinct) = fold_distinct(r, plan, None)? else {
+    // (DirectQuery evaluation counts texts of an exact collation of the source's, or up to trailing spaces)
+    let Some(distinct) = fold_distinct(r, plan, None, interp.stored_text)? else {
         return Ok(None);
     };
     let Some(rows) = over(r, &distinct)? else {
@@ -3506,14 +3678,15 @@ fn rows_of(
 }
 
 /// The aggregate the `each …` function `f` stands for, when the source computes it as M does
-/// (with `products`, also a list function of the rows' values of a [`RowExpr`]; with `median`, the
-/// median of a column of whole numbers of at most 32 bits, exact in a double).
+/// (with `products`, also a list function of the rows' values of a [`RowExpr`]; with `rows.median`, the
+/// median of a column of whole numbers of at most 32 bits, exact in a double; with `rows.average`, the
+/// average of a column of numbers, whose last digit is the source's).
 fn aggregate_of(
     interp: &mut Interp,
     f: &Func,
     columns: &[RemoteColumn],
     products: bool,
-    median: bool,
+    rows: RowsFolding,
 ) -> Option<AggFn> {
     let Func::Closure { params, body, env } = f else {
         return None;
@@ -3559,10 +3732,11 @@ fn aggregate_of(
         "List.Min" if ordered => AggFn::Min(name),
         "List.Max" if ordered => AggFn::Max(name),
         "List.Median"
-            if median && matches!(c.ty, RemoteType::Int8 | RemoteType::Int16 | RemoteType::Int32) =>
+            if rows.median && matches!(c.ty, RemoteType::Int8 | RemoteType::Int16 | RemoteType::Int32) =>
         {
             AggFn::Row(ListFn::Median, RowExpr::Column(name))
         }
+        "List.Average" if rows.average && numeric(c) => AggFn::Row(ListFn::Average, RowExpr::Column(name)),
         "List.NonNullCount" if !matches!(c.ty, RemoteType::Any | RemoteType::Record | RemoteType::Table) => {
             AggFn::Count(name)
         }
@@ -3620,9 +3794,24 @@ fn rows_pred(
     };
     let columns = columns()?;
     let saved = std::mem::replace(&mut interp.text_order, r.source.borrow().folds_text_order());
-    let pred = predicate(interp, body, &param.name, env, &columns, clock_tests);
+    let any_case = interp.wider_text && r.source.borrow().folds_any_case();
+    let any_case = std::mem::replace(&mut interp.any_case, any_case);
+    let not = interp.stored_text && r.source.borrow().folds_not();
+    let not = std::mem::replace(&mut interp.folds_not, not);
+    let moments = interp.stored_text && r.source.borrow().folds_moments();
+    let moments = std::mem::replace(&mut interp.folds_moments, moments);
+    let pred = predicate(interp, r, body, &param.name, env, &columns, clock_tests);
     interp.text_order = saved;
-    Ok(pred.filter(|p| !p.compares(&Literal::is_datetime) || r.source.borrow().folds_datetime()))
+    interp.any_case = any_case;
+    interp.folds_not = not;
+    interp.folds_moments = moments;
+    let fraction = |v: &Literal| matches!(v, Literal::Fraction { .. });
+    Ok(pred.filter(|p| {
+        let source = r.source.borrow();
+        let moments = source.folds_datetime() || interp.stored_text && source.folds_moments();
+        (!p.compares(&Literal::is_datetime) || moments)
+            && (!p.compares(&fraction) || r.source.borrow().folds_fractions())
+    }))
 }
 
 /// The columns of a cube's view, under their names in it, typed and compared as the source's
@@ -3649,6 +3838,7 @@ fn cube_columns(r: &Remote, view: &[CubeColumn]) -> Res<Vec<RemoteColumn>> {
 /// [`clock_test`]).
 fn predicate(
     interp: &mut Interp,
+    r: &Remote,
     e: &Expr,
     param: &str,
     env: &Env,
@@ -3657,20 +3847,29 @@ fn predicate(
 ) -> Option<Pred> {
     match e {
         Expr::Binary(BinOp::And, a, b) => {
-            let a = predicate(interp, a, param, env, columns, clock_tests)?;
-            let b = predicate(interp, b, param, env, columns, clock_tests)?;
+            let a = predicate(interp, r, a, param, env, columns, clock_tests)?;
+            let b = predicate(interp, r, b, param, env, columns, clock_tests)?;
             Some(Pred::And(vec![a, b]))
         }
         // `a or b`, for a caller that stores text as a model does (its runs of texts)
         Expr::Binary(BinOp::Or, a, b) if interp.stored_text => {
             let mut parts = Vec::new();
             for x in [a, b] {
-                match predicate(interp, x, param, env, columns, clock_tests)? {
+                match predicate(interp, r, x, param, env, columns, clock_tests)? {
                     Pred::Or(v) => parts.extend(v),
                     p => parts.push(p),
                 }
             }
             Some(Pred::Or(parts))
+        }
+        // `p <> true`: the rows `p` does not keep, those it is null for among them
+        Expr::Binary(BinOp::Ne, p, t)
+            if interp.folds_not
+                && matches!(&**t, Expr::Const(Value::Logical(true)))
+                && field_of(p, param).is_none() =>
+        {
+            let p = predicate(interp, r, p, param, env, columns, clock_tests)?;
+            Some(Pred::Not(Box::new(p)))
         }
         Expr::Binary(op, a, b) => {
             let op = cmp_op(*op)?;
@@ -3684,12 +3883,25 @@ fn predicate(
             }
             let col = columns.iter().find(|c| c.name == column)?;
             let value = interp.eval(other, env).ok()?;
+            if let Value::DateTime(t) = value
+                && interp.folds_moments
+                && col.ty == RemoteType::DateTime
+            {
+                return Some(Pred::Compare {
+                    column: col.name.clone(),
+                    op,
+                    value: datetime_literal(t, None)?,
+                });
+            }
             atom(col, op, &value, interp.stored_text, interp.text_order)
         }
         // `List.Contains({…}, [column])`, the library function itself
         Expr::Call(callee, call_args) => {
             if clock_tests && let Some(p) = clock_test(interp, callee, call_args, param, env, columns) {
                 return Some(p);
+            }
+            if interp.any_case && call_args.len() == 3 {
+                return any_case(interp, callee, call_args, param, env, columns);
             }
             let [list, field] = call_args.as_slice() else {
                 return None;
@@ -3705,6 +3917,11 @@ fn predicate(
                 return None;
             }
             let col = columns.iter().find(|c| c.name == column)?;
+            if let Expr::Call(of, args) = list
+                && builtin(interp, of, param, env) == Some("Table.Column")
+            {
+                return among(interp, r, col, args, env);
+            }
             let Ok(Value::List(items)) = interp.eval(list, env) else {
                 return None;
             };
@@ -3742,6 +3959,111 @@ fn predicate(
         }
         _ => None,
     }
+}
+
+/// `List.Contains(Table.Column(rows, key), [column])`, `args` being those of `Table.Column` and `rows` a table of the
+/// connection of `r` with nothing but conditions, which keep no null key: a [`Pred::Among`].
+fn among(interp: &mut Interp, r: &Remote, col: &RemoteColumn, args: &[Expr], env: &Env) -> Option<Pred> {
+    let [rows, Expr::Const(Value::Text(key))] = args else {
+        return None;
+    };
+    let Ok(Value::Remote(of)) = interp.eval(rows, env) else {
+        return None;
+    };
+    let Node::Table(plan) = &of.node else {
+        return None;
+    };
+    let plain = !plan.is_cut()
+        && !plan.fixed
+        && plan.group.is_none()
+        && plan.rows.is_none()
+        && plan.pending.is_none()
+        && plan.joins.is_empty()
+        && plan.union.is_empty()
+        && plan.cube.is_empty()
+        && plan.computed.is_empty();
+    if !plain || !r.same_connection(&of) || !plan.filter.iter().any(|p| refuses_null(p, key)) {
+        return None;
+    }
+    let columns = r.source.borrow_mut().columns(&of.path).ok()?;
+    joinable(col, columns.iter().find(|c| *c.name == **key)?, false)?;
+    let table = r.source.borrow_mut().named_within(&of.path).ok()??;
+    Some(Pred::Among {
+        column: col.name.clone(),
+        table,
+        key: key.to_string(),
+        columns,
+        filter: plan.filter.clone(),
+    })
+}
+
+/// Whether `e` is the library's `Comparer.OrdinalIgnoreCase`.
+fn ignores_case(interp: &mut Interp, e: &Expr, param: &str, env: &Env) -> bool {
+    if mentions(e, param) {
+        return false;
+    }
+    let Ok(Value::Function(f)) = interp.eval(e, env) else {
+        return false;
+    };
+    matches!(
+        &*f,
+        Func::Native(Native::Comparer {
+            ignore_case: true,
+            culture: None
+        })
+    )
+}
+
+/// `List.Contains({texts}, Text.TrimEnd([column], " "), Comparer.OrdinalIgnoreCase)`, the library
+/// functions themselves, of a text column the source compares exactly: [`Pred::AnyCase`], which keeps
+/// every text beyond ASCII, those of the list among them.
+fn any_case(
+    interp: &mut Interp,
+    callee: &Expr,
+    args: &[Expr],
+    param: &str,
+    env: &Env,
+    columns: &[RemoteColumn],
+) -> Option<Pred> {
+    let [list, Expr::Call(trim, of), comparer] = args else {
+        return None;
+    };
+    let [field, Expr::Const(Value::Text(chars))] = of.as_slice() else {
+        return None;
+    };
+    if &**chars != " "
+        || builtin(interp, callee, param, env) != Some("List.Contains")
+        || builtin(interp, trim, param, env) != Some("Text.TrimEnd")
+        || mentions(list, param)
+        || !ignores_case(interp, comparer, param, env)
+    {
+        return None;
+    }
+    let column = field_of(field, param)?;
+    let col = columns.iter().find(|c| c.name == column)?;
+    if col.ty != RemoteType::Text || !groupable(col, true) {
+        return None;
+    }
+    let Ok(Value::List(items)) = interp.eval(list, env) else {
+        return None;
+    };
+    if items.len() > MAX_IN_VALUES {
+        return None;
+    }
+    let mut values = Vec::with_capacity(items.len());
+    for v in items.iter() {
+        let Value::Text(t) = v.clone().check().ok()? else {
+            return None;
+        };
+        if t.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+            values.push(t.trim_end_matches(' ').to_string());
+        }
+    }
+    Some(Pred::AnyCase {
+        column: column.to_string(),
+        values,
+        collation: col.binary_collation.filter(|_| !col.comparable),
+    })
 }
 
 /// `Date.IsInPreviousNDays([column], n)` and the library's other clock tests
@@ -3863,7 +4185,14 @@ fn atom(col: &RemoteColumn, op: CmpOp, value: &Value, stored_text: bool, text_or
             if x.is_nan() || x.abs() > MAX_EXACT {
                 return None;
             }
-            Literal::Int(whole(x)?)
+            match whole(x) {
+                Some(n) => Literal::Int(n),
+                None if stored_text && x.is_finite() => Literal::Fraction {
+                    digits: format!("{x:?}"),
+                    float: col.ty == RemoteType::Double,
+                },
+                None => return None,
+            }
         }
         (RemoteType::Date, Value::Date(d)) => {
             let (y, m, dd) = crate::value::civil_from_days(d.checked_add(crate::value::OLE_EPOCH)?);
@@ -3937,7 +4266,8 @@ fn mentions(e: &Expr, name: &str) -> bool {
         Expr::Let(b, body) => b.iter().any(|(_, x)| m(x)) || m(body),
         Expr::Record(b) => b.iter().any(|(_, x)| m(x)),
         Expr::If(c, t, f) => m(c) || m(t) || m(f),
-        Expr::Func(_, body) => m(body),
+        // (a parameter of that name hides it)
+        Expr::Func(params, body) => params.iter().all(|p| *p.name != *name) && m(body),
         Expr::Call(f, args) => m(f) || args.iter().any(m),
         Expr::Field(t, ..) | Expr::Project(t, ..) => m(t),
         Expr::Item(a, b, _) | Expr::Meta(a, b) => m(a) || m(b),

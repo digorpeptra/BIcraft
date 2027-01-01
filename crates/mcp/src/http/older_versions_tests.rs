@@ -67,10 +67,12 @@ fn what_older_servers_kept_is_read() {
             serde_json::from_slice(&std::fs::read(dir.join(file)).ok()?).ok()
         };
 
-        let kept = logins::load(&dir, 100).unwrap();
-        assert_eq!(kept.len(), 1, "{what}");
-        assert_eq!(kept[0].1.workspace, "sales", "{what}");
-        assert!(kept[0].1.credential.is_some(), "{what}");
+        let (kept, error) = logins::Logins::restore(Some(dir.to_path_buf()));
+        assert!(error.is_none(), "{what}: {error:?}");
+        assert_eq!(kept.sessions.len(), 1, "{what}");
+        let login = kept.sessions.values().next().unwrap();
+        assert_eq!(login.workspace, "sales", "{what}");
+        assert!(login.credential.is_some(), "{what}");
 
         // the lists of embed tokens came after the logins (0.10.0, 0.14.0)
         let (lists, warnings) = EmbedLists::restore(Some(dir.to_path_buf()));

@@ -1,0 +1,14 @@
+{
+  "bicraft_identity": 1,
+  "name": "Soft",
+  "settings": {
+    "fills": {"kind": "gradient", "color1": "#F29C86", "color2": "#8A6BBE", "color3": "#C46A3C", "color4": "#4F8A83", "to": "#F9CFC2"},
+    "edges": {"width": 0},
+    "bars": {"round": 100},
+    "title": {"show": true, "family": "'Trebuchet MS', Candara, 'Segoe UI', sans-serif", "weight": 600, "size": 25, "color": "#5B2A3C"},
+    "values": {"family": "'Trebuchet MS', Candara, 'Segoe UI', sans-serif", "weight": 600, "size": 14, "color": "#5B2A3C"},
+    "names": {"family": "'Trebuchet MS', Candara, 'Segoe UI', sans-serif", "size": 13, "color": "#6E4152"},
+    "ground": {"color": "#FFFFFF", "margin": 14, "corner": 22, "shadow": "soft", "shadowColor": "#8E3B5E", "shadowSize": 10, "page": "#FBEFEA", "grid": "none", "axisWidth": 0},
+    "accent": {"on": "largest", "color": "#8E3B5E"}
+  }
+}

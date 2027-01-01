@@ -1,0 +1,8 @@
+Built-in report template `city-air` (docs/dev/templates.md). Our own work, written for BIcraft in 2026-12:
+a fictional city and its stations. Its data
+(daily particles, wind and temperature) comes from a seeded random generator of our own; its model, measures, theme and pages are
+BIcraft command batches (en.json, fr.json, one engine command per line) that `template.new` replays.
+No image: everything on its pages is a visual, a text or a plain shape. Nothing comes from Power BI Desktop, its
+samples, themes or images, nor from any publication or anyone else's report.
+
+thumb.png and thumb-fr.png are its first page drawn by BIcraft's own renderer (`cargo xtask templates thumbs`).

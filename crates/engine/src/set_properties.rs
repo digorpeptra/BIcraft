@@ -1,5 +1,6 @@
 //! `model.set_properties`: the Properties pane's edit of one or several selected tables, columns,
-//! measures and hierarchies (docs/gaps.md G61; the Data pane's Unhide all, G190). The same
+//! measures and hierarchies (docs/gaps.md G61; the Data pane's Unhide all, G190), or of several
+//! relationships (their direction, activity and security filter, `relationship.set`). The same
 //! properties are set on every object, as one command and so one undo step: description,
 //! display folder, is hidden, format, data category, summarize by, sort by column, synonyms and a
 //! table's storage mode. Each object's change goes through its own setter (`table.set`,
@@ -35,6 +36,9 @@ const PROPS: &[(&str, &[Kind])] = &[
     ("summarize_by", &[Kind::Column]),
     ("sort_by_column", &[Kind::Column]),
     ("storage_mode", &[Kind::Table]),
+    ("active", &[Kind::Relationship]),
+    ("cross_filter", &[Kind::Relationship]),
+    ("security_filtering", &[Kind::Relationship]),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +47,8 @@ enum Kind {
     Column,
     Measure,
     Hierarchy,
+    /// Named alone: it has no table of its own.
+    Relationship,
 }
 
 impl Kind {
@@ -52,6 +58,7 @@ impl Kind {
             Kind::Column => "column",
             Kind::Measure => "measure",
             Kind::Hierarchy => "hierarchy",
+            Kind::Relationship => "relationship",
         }
     }
 }
@@ -67,6 +74,7 @@ struct Obj {
 impl Obj {
     fn text(&self) -> String {
         match &self.name {
+            Some(n) if self.kind == Kind::Relationship => format!("relationship {n}"),
             Some(n) => format!("{} {}[{}]", self.kind.word(), self.table, n),
             None => format!("table {}", self.table),
         }
@@ -85,9 +93,10 @@ impl Obj {
 
 fn parse_object(v: &Value) -> Result<Obj, String> {
     let o = v.as_object().ok_or(
-        "each of `objects` must be {table}, {table, column}, {table, measure} or {table, hierarchy}",
+        "each of `objects` must be {table}, {table, column}, {table, measure}, {table, hierarchy} or {relationship}",
     )?;
-    allow(v, &["table", "column", "measure", "hierarchy"]).map_err(|e| format!("objects: {e}"))?;
+    allow(v, &["table", "column", "measure", "hierarchy", "relationship"])
+        .map_err(|e| format!("objects: {e}"))?;
     let text = |k: &str| -> Result<Option<String>, String> {
         match o.get(k) {
             None => Ok(None),
@@ -95,6 +104,16 @@ fn parse_object(v: &Value) -> Result<Obj, String> {
             Some(_) => Err(format!("objects: `{k}` must be a non-empty string")),
         }
     };
+    if let Some(r) = text("relationship")? {
+        if o.len() > 1 {
+            return Err("objects: a relationship is named by `relationship` alone".into());
+        }
+        return Ok(Obj {
+            kind: Kind::Relationship,
+            table: String::new(),
+            name: Some(r),
+        });
+    }
     let table = text("table")?.ok_or("objects: each object needs `table`")?;
     match (text("column")?, text("measure")?, text("hierarchy")?) {
         (Some(c), None, None) => Ok(Obj {
@@ -137,6 +156,19 @@ fn objects(s: &Session, p: &Value) -> Result<Vec<Obj>, String> {
     let mut out: Vec<Obj> = Vec::with_capacity(list.len());
     for v in list {
         let o = parse_object(v)?;
+        if let (Kind::Relationship, Some(n)) = (o.kind, &o.name) {
+            let r = m.relationships.iter().find(|r| r.name.eq_ignore_ascii_case(n));
+            let name = r.ok_or_else(|| crate::not_found::relationship(n))?.name.clone();
+            let o = Obj {
+                name: Some(name),
+                ..o
+            };
+            if out.iter().any(|x| x.same(&o)) {
+                return Err(format!("{} is listed twice in `objects`", o.text()));
+            }
+            out.push(o);
+            continue;
+        }
         let t = m
             .tables
             .get(table_index(m, &o.table)?)
@@ -299,6 +331,10 @@ fn set_all(
                     Some(crate::hierarchy_set::hierarchy_set(s, &Value::Object(own)))
                 }
             }
+            (Kind::Relationship, Some(n)) => {
+                own.insert("name".into(), json!(n));
+                Some(crate::relationship_set::relationship_set(s, &Value::Object(own)))
+            }
             _ => None,
         };
         if let Some(r) = r {
@@ -327,6 +363,7 @@ fn set_all(
             (Kind::Column, Some(n)) => json!({"table": o.table, "column": n}),
             (Kind::Measure, Some(n)) => json!({"table": o.table, "measure": n}),
             (Kind::Hierarchy, Some(n)) => json!({"table": o.table, "hierarchy": n}),
+            (Kind::Relationship, Some(n)) => json!({ "relationship": n }),
             _ => json!({"table": o.table}),
         })
         .collect();

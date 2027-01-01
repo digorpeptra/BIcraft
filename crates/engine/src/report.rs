@@ -1100,28 +1100,44 @@ pub(crate) fn page_set_display_option(s: &mut Session, p: &Value) -> Result<Valu
 // visual.*
 // ---------------------------------------------------------------------------------------------
 
-/// `[{role, field}]` → `(role, field text)`.
-fn parse_field_list(v: &Value) -> Result<Vec<(String, String)>, String> {
+/// What `fields` of `visual.add` asks to bind.
+#[derive(Default)]
+struct Asked {
+    /// `{role, field}` → `(role, field text)`.
+    fields: Vec<(String, String)>,
+    /// `{role, hierarchy, table?}`, as `visual.bind_hierarchy` takes them.
+    hierarchies: Vec<Value>,
+}
+
+/// `[{role, field} | {role, hierarchy, table?}]`.
+fn parse_field_list(v: &Value) -> Result<Asked, String> {
     let items = v
         .as_array()
         .ok_or("`fields` must be an array of {role, field} objects")?;
     if items.len() > MAX_FIELDS {
         return Err(format!("at most {MAX_FIELDS} fields can be bound at once"));
     }
-    items
-        .iter()
-        .enumerate()
-        .map(|(i, item)| {
-            if !item.is_object() {
-                return Err(format!("fields[{i}] must be an object {{role, field}}"));
-            }
-            allow(item, &["role", "field"]).map_err(|e| format!("fields[{i}]: {e}"))?;
-            let role = str_param(item, "role").map_err(|e| format!("fields[{i}]: {e}"))?;
-            check_any_role(role).map_err(|e| format!("fields[{i}]: {e}"))?;
-            let field = str_param(item, "field").map_err(|e| format!("fields[{i}]: {e}"))?;
-            Ok((role.to_string(), field.to_string()))
-        })
-        .collect()
+    let mut asked = Asked::default();
+    for (i, item) in items.iter().enumerate() {
+        let at = |e: String| format!("fields[{i}]: {e}");
+        if !item.is_object() {
+            return Err(format!("fields[{i}] must be an object {{role, field}}"));
+        }
+        if item.get("hierarchy").is_some() {
+            allow(item, &["role", "hierarchy", "table"]).map_err(at)?;
+            check_any_role(str_param(item, "role").map_err(at)?).map_err(at)?;
+            str_param(item, "hierarchy").map_err(at)?;
+            opt_str(item, "table").map_err(at)?;
+            asked.hierarchies.push(item.clone());
+            continue;
+        }
+        allow(item, &["role", "field"]).map_err(at)?;
+        let role = str_param(item, "role").map_err(at)?;
+        check_any_role(role).map_err(at)?;
+        let field = str_param(item, "field").map_err(at)?;
+        asked.fields.push((role.to_string(), field.to_string()));
+    }
+    Ok(asked)
 }
 
 /// A warning when `pos` sticks out of `page` by more than [`crate::layout::TOLERANCE`], saying by
@@ -1205,9 +1221,13 @@ pub(crate) fn visual_add(s: &mut Session, p: &Value) -> Result<Value, String> {
     let width = check_size("width", num(p, "width")?)?;
     let height = check_size("height", num(p, "height")?)?;
     let requested = match p.get("fields") {
-        None | Some(Value::Null) => Vec::new(),
+        None | Some(Value::Null) => Asked::default(),
         Some(v) => parse_field_list(v)?,
     };
+    let Asked {
+        fields: requested,
+        hierarchies,
+    } = requested;
     let force = force(p)?;
     let (model, r) = parts(s)?;
     let pi = page_index(r, key)?;
@@ -1261,6 +1281,7 @@ pub(crate) fn visual_add(s: &mut Session, p: &Value) -> Result<Value, String> {
             field,
         });
     }
+    crate::visual_fields::role_by_role(&mut fields);
     role_verdict(
         crate::roles::check_bindings(model, typed, &fields),
         force,
@@ -1338,6 +1359,24 @@ pub(crate) fn visual_add(s: &mut Session, p: &Value) -> Result<Value, String> {
     let (_, r) = parts(s)?;
     page_at_mut(r, pi)?.visuals.push(visual);
     s.report_dirty = true;
+    for asked in hierarchies {
+        let mut at = asked;
+        if let Some(o) = at.as_object_mut() {
+            o.insert("page".into(), out.get("page").cloned().unwrap_or_default());
+            o.insert("visual".into(), out.get("visual").cloned().unwrap_or_default());
+            o.insert("force".into(), json!(force));
+        }
+        // (a command that fails leaves nothing behind: `history::after`)
+        let bound = crate::visual_fields::visual_bind_hierarchy(s, &at)?;
+        if let Some(o) = out.as_object_mut() {
+            o.insert("fields".into(), bound.get("fields").cloned().unwrap_or_default());
+            if let (Some(Value::Array(all)), Some(Value::Array(more))) =
+                (o.get_mut("warnings"), bound.get("warnings"))
+            {
+                all.extend(more.iter().cloned());
+            }
+        }
+    }
     if let Some(title) = title {
         let at = json!({"page": out.get("page"), "visual": out.get("visual"), "title": title});
         if let Err(e) = crate::visual_props::visual_set_title(s, &at) {
@@ -1491,14 +1530,44 @@ pub(crate) fn visual_bind(s: &mut Session, p: &Value) -> Result<Value, String> {
     Ok(out)
 }
 
+/// Whether [`store_queries`] has nothing to store of `v`.
+fn has_its_query(v: &Visual) -> bool {
+    use bicraft_report::query;
+    let raw = v.visual_extra.get("query");
+    raw.is_none() || query::yields(raw, &v.fields) || !query::duplicate_refs(raw).is_empty()
+}
+
+/// Whether [`store_queries`] has nothing to store: what holds after a command that is not one of
+/// [`may_change_fields`].
+pub(crate) fn queries_stored(r: &Report) -> bool {
+    r.pages.iter().flat_map(|p| &p.visuals).all(has_its_query)
+}
+
+/// Whether command `id` may change the fields of a visual: those that do not only set how one visual, its place on a
+/// phone or its page looks, and are the most of a template's, a macro's or an agent's steps. The others leave
+/// nothing for [`store_queries`], which reads every visual of the report.
+pub(crate) fn may_change_fields(id: &str) -> bool {
+    const LOOKS: &[&str] = &[
+        "identity.apply",
+        "page.format",
+        "textbox.set",
+        "translation.set",
+        "visual.format",
+        "visual.mobile",
+        "visual.mobile_format",
+        "visual.set_action",
+        "visual.set_title",
+    ];
+    !LOOKS.contains(&id)
+}
+
 /// Stores the query of each visual whose fields a command changed as it will be written: a field the
 /// visual no longer shows is not in the report any more. One that selects a field twice stays:
 /// `report.repair` finds in it which references of the visual to correct.
 pub(crate) fn store_queries(r: &mut Report) {
     use bicraft_report::query;
     for v in r.pages.iter_mut().flat_map(|p| &mut p.visuals) {
-        let raw = v.visual_extra.get("query");
-        if raw.is_none() || query::derive(raw) == v.fields || !query::duplicate_refs(raw).is_empty() {
+        if has_its_query(v) {
             continue;
         }
         match query::effective(v) {

@@ -95,7 +95,7 @@ pub(crate) fn title(out: &mut Vec<Prim>, k: &Look, title: &str, x: f64, wide: f6
         return PAD + 4.0;
     }
     let tall = size.max(10.0);
-    let p = text_w(x, PAD + 4.0 + tall / 2.0, s, size, k.label, "start", 0.0, 600);
+    let p = text_w(x, PAD + 4.0 + tall / 2.0, s, size, &k.label, "start", 0.0, 600);
     out.push(dressed(p, t));
     PAD + 4.0 + tall + 6.0
 }

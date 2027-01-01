@@ -1,4 +1,4 @@
-//! Per-visual viewer fields beyond the M8.2 ones (`docs/view-snapshot.md`, "Visual details"):
+//! Per-visual viewer fields beyond the M8.2 ones (`docs/dev/interface.md`, "Visual details"):
 //! text box paragraphs, button text and icon, slicer mode and selection, series and category
 //! colors, table column styles, reference lines and small multiples. Every field is optional
 //! and only present when the visual sets it.
@@ -354,7 +354,7 @@ fn font_size(v: &Value) -> Option<f64> {
 /// Text box paragraphs: `{paragraphs: [{align?, runs: [{text, bold?, italic?, underline?,
 /// font_size?, color?, font_family?, url?, bound?}]}]}` (`bound`: the selector id of a dynamic
 /// value, whose text `bound_values::apply` fills).
-fn text(v: &Visual) -> Option<Value> {
+pub(crate) fn text(v: &Visual) -> Option<Value> {
     let paragraphs = v
         .visual_extra
         .get("objects")?

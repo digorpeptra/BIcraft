@@ -57,6 +57,8 @@ pub struct Row {
     pub privacy: Option<String>,
     /// An organizational account's sign-in (`source.sign_in`).
     pub sign_in: Option<SignInRow>,
+    /// Databricks: whether large results come through the workspace's cloud storage.
+    pub links: Option<bool>,
 }
 
 /// A source's sign-in, as `source.settings` lists it (never a token).
@@ -112,9 +114,13 @@ pub struct Edit {
     /// A SQL Server login, or a Windows account (DOMAIN\user).
     pub sql_user: String,
     pub sql_password: Secret,
+    /// The file of a private certificate authority ([`crate::get_data::has_authority`]).
+    pub ca_file: String,
     /// A Snowflake or Databricks access token; an Azure Storage account's key, token or shared
     /// access signature.
     pub token: Secret,
+    /// Databricks: large results through the workspace's cloud storage ([`crate::large_results`]).
+    pub links: bool,
     /// How an Azure Storage account authenticates.
     pub storage_auth: StorageAuth,
     /// How an OpenSearch cluster signs in.
@@ -218,7 +224,7 @@ pub fn refused(app: &mut App, id: &str, answer: &Result<Value, String>) -> bool 
 }
 
 /// How the engine's message about a missing user name and password starts.
-pub const NO_CREDENTIAL: &str = "connector error: no ";
+pub const NO_CREDENTIAL: &str = "the source could not be read: no ";
 
 /// The source of the engine's message about a missing user name and password.
 fn without_credential(error: &str) -> Option<String> {
@@ -279,6 +285,7 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                         .collect(),
                     credential: text(s, "credential"),
                     privacy: text(s, "privacy"),
+                    links: s.get("external_links").and_then(Value::as_bool),
                     sign_in: s.get("sign_in").filter(|v| v.is_object()).map(|v| SignInRow {
                         state: text(v, "state").unwrap_or_default(),
                         account: text(v, "account"),
@@ -1041,8 +1048,8 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens) {
             if e.sql_auth == SqlAuth::WindowsCurrent {
                 ui.label(
                     RichText::new(l.t(
-                        "BIcraft logs in as you, through Windows (NTLM).",
-                        "BIcraft se connecte en votre nom, par Windows (NTLM).",
+                        "Signs in as you, through Windows (NTLM).",
+                        "Connexion en votre nom, par Windows (NTLM).",
                     ))
                     .color(t.text_dim),
                 );
@@ -1175,6 +1182,10 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens) {
                 })
                 .color(t.text_dim),
             );
+            if r.kind == "databricks" {
+                ui.add_space(6.0);
+                crate::large_results::switch(ui, &mut e.links, l, t);
+            }
         }
         "azurestorage" => storage_ui(ui, e, r, l, t),
         "deltasharing" => {
@@ -1330,6 +1341,9 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens) {
                 })
                 .color(t.text_dim),
             );
+            if crate::get_data::has_authority(&r.kind) {
+                crate::get_data::authority_row(ui, &mut e.ca_file, false, l);
+            }
         }
         _ => {
             ui.label(
@@ -1605,6 +1619,7 @@ fn start_edit(app: &mut App, i: usize) {
             Some("anonymous") => CubeAuth::Anonymous,
             _ => CubeAuth::Basic,
         },
+        links: r.links.unwrap_or(false),
         privacy: LEVELS.into_iter().find(|lv| r.privacy.as_deref() == Some(*lv)),
         focus: true,
         ..Edit::default()
@@ -1650,6 +1665,7 @@ fn save(app: &mut App) {
         return;
     };
     let mut calls = Vec::new();
+    let mut chosen = None;
     match r.kind.as_str() {
         "web" => {
             let was = WebMethod::from_name(r.credential.as_deref().unwrap_or("anonymous"));
@@ -1783,8 +1799,19 @@ fn save(app: &mut App) {
                 json!({"kind": "resourcegraph", "token": token.trim()}),
             ));
         }
-        "snowflake" | "databricks" | "bigquery" | "googlesheets" | "googleanalytics" | "smartsheet"
-        | "kusto"
+        "databricks" if !e.token.is_empty() || r.links.is_some_and(|on| on != e.links) => {
+            let token = std::mem::take(&mut e.token).0;
+            let mut p = json!({"kind": "databricks", "server": r.source});
+            if !token.trim().is_empty() {
+                p["token"] = json!(token.trim());
+            }
+            if r.links != Some(e.links) {
+                p["external_links"] = json!(e.links);
+                chosen = Some((r.source.to_lowercase(), e.links));
+            }
+            calls.push((CREDENTIALS, p));
+        }
+        "snowflake" | "bigquery" | "googlesheets" | "googleanalytics" | "smartsheet" | "kusto"
             if !e.token.is_empty() =>
         {
             let token = std::mem::take(&mut e.token).0;
@@ -1798,15 +1825,16 @@ fn save(app: &mut App) {
         | "hivellap" | "azurehivellap"
             if !e.sql_user.trim().is_empty() =>
         {
-            calls.push((
-                CREDENTIALS,
-                json!({
-                    "kind": r.kind,
-                    "server": r.source,
-                    "user": e.sql_user.trim(),
-                    "password": std::mem::take(&mut e.sql_password).0,
-                }),
-            ));
+            let mut p = json!({
+                "kind": r.kind,
+                "server": r.source,
+                "user": e.sql_user.trim(),
+                "password": std::mem::take(&mut e.sql_password).0,
+            });
+            if crate::get_data::has_authority(&r.kind) && !e.ca_file.trim().is_empty() {
+                p["ca_file"] = json!(e.ca_file.trim());
+            }
+            calls.push((CREDENTIALS, p));
         }
         "sqlserver" if e.sql_auth == SqlAuth::WindowsCurrent => {
             calls.push((
@@ -1854,6 +1882,9 @@ fn save(app: &mut App) {
                 json!({"kind": command_kind(&r.kind), "source": r.source, "clear": true}),
             )),
         }
+    }
+    if let Some((workspace, on)) = chosen {
+        app.cmd.workspace_links.insert(workspace, on);
     }
     for (id, p) in calls {
         send(app, id, p);

@@ -432,7 +432,7 @@ fn extra_text<'m>(extra: &'m bicraft_model::Properties, key: &str) -> Option<&'m
     extra.get(key).and_then(Json::as_str)
 }
 
-/// The `Model` row of `model` (see `docs/formats/datamodel-fresh.md`, "Model row").
+/// The `Model` row of `model` (see `docs/formats/datamodel-fresh.md`, "`metadata.sqlitedb` of a new database").
 fn model_cells(model: &SemanticModel, now: i64, bad: &mut Vec<UnsupportedChange>) -> Cells {
     if model.extra.contains_key("defaultMeasure") {
         bad.push(unsupported(

@@ -1,7 +1,7 @@
 //! `cargo xtask docs`: checks on the committed Markdown, part of `cargo xtask ci`.
 //!
 //! **No Power BI Desktop performance figure.** The Desktop licence forbids disclosing its
-//! benchmark results (docs/interoperability.md), so a committed doc must not put a timing, a
+//! benchmark results (docs/dev/interoperability.md), so a committed doc must not put a timing, a
 //! speed-up or a "faster/slower than" next to the word "Desktop" or a name of Desktop's engine
 //! (`VENDOR`: "Analysis Services", a table row headed `Engine:`, the engine's `ImageSave` and
 //! `ImageLoad`). A line fails when it, or the line before or after it, names one of them and
@@ -11,11 +11,21 @@
 //! file) never matches. A false positive is allowed by putting `<!-- perf-guard: ok -->` on
 //! the line, with a reason next to it.
 //!
-//! **Parity summaries.** `docs/parity-checklist.md` and the headline of
-//! `docs/target-app-parity.md` match their rows (`cargo xtask parity --check`).
+//! **Where BIcraft stands.** The counts of `docs/standing.md` match its rows (`cargo xtask parity --check`).
 //!
-//! **Command placement.** `docs/commands-ui.md` matches the `COMMANDS` table
-//! (`cargo xtask commands-ui --check`).
+//! **Commands.** `docs/agents/commands-ui.md`, their buttons, and `docs/agents/commands.md`, their
+//! parameters, match the registry (`cargo xtask commands-ui --check`).
+//!
+//! **Pages for people.** A page a visitor reaches from the README or the first three doors of
+//! `docs/README.md` stays short, and a page of `docs/dev/` too, less strictly ([`crate::page_length`]).
+//!
+//! **Pages found.** Every page of `docs/` is named by an index ([`crate::page_index`]).
+//!
+//! **No log in a page.** No gap number in a heading, no wording of the progress log
+//! ([`crate::page_log`]).
+//!
+//! **Comments.** A page of `docs/`, or a section of it, that a comment of the code names is there
+//! ([`crate::comment_links`]).
 //!
 //! **Licence copies.** Each file under `licenses/` (shipped in the container image) equals the
 //! licence file next to the vendored material it covers (`dist::BUNDLED_LICENSES`). Each file
@@ -59,6 +69,12 @@ pub fn cmd() -> Result<(), String> {
     problems.extend(engine_about_copies(&root));
     problems.extend(crate::parity::check(&root));
     problems.extend(crate::commands_ui::check(&root));
+    problems.extend(crate::command_reference::check(&root));
+    let tracked = crate::conflicts::tracked(&root)?;
+    problems.extend(crate::page_length::check(&root, &tracked));
+    problems.extend(crate::page_index::check(&root, &tracked));
+    problems.extend(crate::page_log::check(&root, &tracked));
+    problems.extend(crate::comment_links::check(&root));
     for f in &files {
         let Ok(text) = std::fs::read_to_string(f) else {
             continue;
@@ -74,7 +90,7 @@ pub fn cmd() -> Result<(), String> {
     }
     if problems.is_empty() {
         eprintln!(
-            "docs: {} Markdown files, no Desktop performance figure; licenses/ and parity summaries up to date",
+            "docs: {} Markdown files, no Desktop performance figure; licenses/ and parity counts up to date",
             files.len()
         );
         return Ok(());
@@ -84,8 +100,9 @@ pub fn cmd() -> Result<(), String> {
     }
     Err(format!(
         "{} problem(s): a timing, ratio or speed comparison next to Power BI Desktop \
-         (docs/interoperability.md; remove it, or mark a false positive with `<!-- {ALLOW} -->`), \
-         or a stale copy under licenses/ or crates/engine/about/, parity summary (`cargo xtask parity`) or command \
+         (docs/dev/interoperability.md; remove it, or mark a false positive with `<!-- {ALLOW} -->`), \
+         a page that grew too long, that no index names or that turns into a log, a comment that names a page or a section that is not there, \
+         or a stale copy under licenses/ or crates/engine/about/, parity count (`cargo xtask parity`) or command \
          placement table (`cargo xtask commands-ui`)",
         problems.len()
     ))

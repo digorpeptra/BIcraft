@@ -1,5 +1,5 @@
 //! Screenshots of View › Mobile layout drawn with wgpu (`--features gpu-tests`), saved into
-//! `BICRAFT_DESKTOP_SHOTS` when set (docs/desktop.md, "Mobile layout"): the phone canvas with
+//! `BICRAFT_DESKTOP_SHOTS` when set (docs/dev/interface.md, "Mobile layout"): the phone canvas with
 //! the Page visuals pane, a phone visual selected with its Format pane (`mobile-*`), in English
 //! (light and dark) and French, and a narrow window reading the phone layout.
 

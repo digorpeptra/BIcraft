@@ -129,19 +129,26 @@ fn read(s: &mut Session, page: &Value, v: &Value, offset: u64) -> [Value; 2] {
 /// that a role hides and the rows that lead to several members.
 #[test]
 fn the_first_rows_of_a_visual_are_those_of_the_whole() {
-    the_same(var("BICRAFT_FUZZ_SEED", 0x1078_0001), false);
+    the_same(var("BICRAFT_FUZZ_SEED", 0x1078_0001), (false, false));
 }
 
 /// The same where columns are sorted by others whose values repeat: rows of equal places come in one order, whichever way
 /// they are made.
 #[test]
 fn rows_of_equal_places_come_in_one_order() {
-    the_same(var("BICRAFT_FUZZ_SEED", 0x1148_0001), true);
+    the_same(var("BICRAFT_FUZZ_SEED", 0x1148_0001), (true, false));
+}
+
+/// The same sorted by two or three fields, values and columns in any order (G159).
+#[test]
+fn rows_sorted_by_several_fields_are_those_of_the_whole() {
+    the_same(var("BICRAFT_FUZZ_SEED", 0x0159_0001), (false, true));
+    the_same(var("BICRAFT_FUZZ_SEED", 0x0159_1001), (true, true));
 }
 
 /// Compares the tables of models drawn from `start` on, their first rows made alone, their pages and their exports past what is
-/// evaluated at once, with the whole tables; `tied`: columns are sorted by [`TIED`].
-fn the_same(start: u64, tied: bool) {
+/// evaluated at once, with the whole tables; `tied`: columns are sorted by [`TIED`]; `by_several`: the tables by several fields.
+fn the_same(start: u64, (tied, by_several): (bool, bool)) {
     let models = var("BICRAFT_FUZZ_CASES", 240).div_ceil(TABLES);
     let (counted, further) = (
         COUNTED.with(std::cell::Cell::get),
@@ -199,7 +206,21 @@ fn the_same(start: u64, tied: bool) {
             )["visual"]
                 .clone();
             let mut then = Vec::new();
-            if days || r.chance(60) {
+            if by_several && !days {
+                let mut by: Vec<Value> = Vec::new();
+                for _ in 0..2 + r.below(2) {
+                    let (field, to) = (
+                        r.pick(&fields).clone(),
+                        r.pick::<&str>(&["asc", "desc"]).to_string(),
+                    );
+                    if by.iter().all(|b| b["field"] != json!(field)) {
+                        by.push(json!({"field": field, "direction": to}));
+                    }
+                }
+                let mut first = by.remove(0);
+                first["then"] = json!(by);
+                then.push(("visual.set_sort", first));
+            } else if days || r.chance(60) {
                 let field = match days {
                     true => "Cal[Date]".to_string(),
                     false => r.pick(&fields).clone(),
@@ -683,12 +704,13 @@ fn the_first_rows_asked_alone_are_counted_before_the_whole_is_made() {
     inject(&s, &d);
     let report = s.report.clone().unwrap();
     let v = report.pages[0].visuals[0].clone();
-    let limits = super::super::PreviewLimits {
-        rows_per_visual: 5,
-        top_rows: true,
-        ..super::super::rls::unlimited(&s)
-    };
     let asked = |first: bool| {
+        // (the whole is every row: an export evaluates its first ones alone, G1114)
+        let limits = super::super::PreviewLimits {
+            rows_per_visual: 5,
+            top_rows: first,
+            ..super::super::rls::unlimited(&s)
+        };
         let model = s.model.as_ref().unwrap();
         let mut st = s.preview.acquire(&s);
         let mut ctx = super::super::Ctx {
@@ -991,6 +1013,36 @@ fn a_crossing_too_large_is_refused_before_its_rows_are_read() {
     }
 }
 
+/// The refusal names the measures that give the visual a row for every combination, and says what to write (G1190); with the
+/// work of a visual so low that they cannot be asked, it is the refusal alone.
+#[test]
+fn a_crossing_too_large_says_which_measure_makes_it_so() {
+    let columns = ["Readings[Moment]", "Sensor[Name]", "Readings[Pressure]"];
+    for dax in [
+        "AVERAGE(Readings[Pressure]) + 1",
+        "COALESCE(SUM(Readings[Pressure]), 0)",
+        "\"a\"",
+    ] {
+        let (mut refused, mut told) = (0, 0);
+        for most in [700, 1_500, 3_000, 6_000, 12_000] {
+            let mut s = readings(400, &columns, dax, false);
+            super::set_candidates_cap(Some(1_000));
+            super::set_work_cap(Some(most));
+            let past = shown(&mut s, 5, true).remove(0)[1].clone();
+            super::set_work_cap(None);
+            super::set_candidates_cap(None);
+            let Some(why) = past["reason"].as_str() else {
+                continue;
+            };
+            assert!(why.ends_with(super::CANDIDATES_CAP), "{dax}: {past}");
+            println!("{dax}, {most}: {why}");
+            refused += 1;
+            told += usize::from(why.contains("] has a value where there is no row"));
+        }
+        assert!(refused > 0 && told > 0, "{dax}: {told} of {refused}");
+    }
+}
+
 /// The crossing with a table that has no row is empty, and that is found by one reading of the others, however many the columns that
 /// come apart would take: the visual is shown, without a row.
 #[test]
@@ -1116,4 +1168,168 @@ fn no_table_is_refused_that_its_rows_would_show() {
     );
     assert!(both > 0 && refused > 0, "{both} shown, {refused} refused");
     assert!(changed * 50 <= both, "{changed} compared nothing");
+}
+
+/// A table of the model `steps` make, with `fields`, sorted `sort`: its export past the combinations evaluated at once, beside the
+/// whole one's.
+fn exported(steps: &[(&str, Value)], fields: &[&str], sort: Value) -> [Value; 2] {
+    let mut s = Session::new();
+    for (id, p) in steps {
+        run(&mut s, id, p.clone());
+    }
+    run(&mut s, "report.new", json!({}));
+    let page = json!(s.report.as_ref().map(|r| r.pages[0].name.clone()));
+    let list: Vec<Value> = (fields.iter())
+        .map(|f| json!({"role": "Values", "field": f}))
+        .collect();
+    let add = json!({"page": page, "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200, "fields": list});
+    let v = run(&mut s, "visual.add", add)["visual"].clone();
+    let mut by = sort;
+    by["page"] = page.clone();
+    by["visual"] = v.clone();
+    run(&mut s, "visual.set_sort", by);
+    crate::export_data::set_rows(Some(25));
+    let whole = read(&mut s, &page, &v, 0)[1].clone();
+    super::set_candidates_cap(Some(40));
+    let past = read(&mut s, &page, &v, 0)[1].clone();
+    super::set_candidates_cap(None);
+    crate::export_data::set_rows(None);
+    [whole, past]
+}
+
+/// Sales of 60 products in 12 kinds over 30 days, whose products' names are sorted by their kind, and values of these.
+fn sold() -> Vec<(&'static str, Value)> {
+    let sales = "#table({\"P\", \"D\", \"Q\"}, List.Transform({0..399}, each {Number.Mod(_ * 37, 61), #date(2024, 1, 1) + #duration(Number.Mod(_ * 11, 30), 0, 0, 0), if Number.Mod(_, 5) = 0 then null else Number.Mod(_ * 7, 23) - 4}))";
+    let prod = "#table({\"P\", \"Name\", \"Kind\"}, List.Transform({0..59}, each {_, \"Name \" & Text.From(Number.Mod(_ * 7, 60)), Number.Mod(_, 12)}))";
+    let table =
+        |name: &str, m: &str| json!({"name": name, "partition": {"source_type": "m", "expression": m}});
+    let column = |t: &str, name: &str, ty: &str| json!({"table": t, "name": name, "data_type": ty});
+    let measure = |name: &str, dax: &str| json!({"table": "Sales", "name": name, "expression": dax});
+    vec![
+        ("model.new", json!({"name": "Shop"})),
+        ("table.add", table("Sales", sales)),
+        ("table.add", table("Prod", prod)),
+        ("column.add", column("Sales", "P", "int64")),
+        ("column.add", column("Sales", "D", "dateTime")),
+        ("column.add", column("Sales", "Q", "int64")),
+        ("column.add", column("Prod", "P", "int64")),
+        ("column.add", column("Prod", "Name", "string")),
+        ("column.add", column("Prod", "Kind", "int64")),
+        ("relationship.add", json!({"from": "Sales[P]", "to": "Prod[P]"})),
+        ("measure.add", measure("Units", "SUM(Sales[Q])")),
+        ("measure.add", measure("To date", "TOTALYTD([Units], Sales[D])")),
+        ("measure.add", measure("Sign", "SIGN([Units])")),
+        ("measure.add", measure("Always", "1")),
+    ]
+}
+
+/// Exports past the combinations evaluated at once, which were refused: sorted by two values, the rows whose values are all blank
+/// being at an end or between others, and by a value of time intelligence (G159).
+#[test]
+fn an_export_sorted_by_two_values_writes_the_rows_of_the_whole() {
+    let fields = [
+        "Prod[Name]",
+        "Sales[D]",
+        "[Sign]",
+        "[Units]",
+        "[To date]",
+        "[Always]",
+    ];
+    for (first, second) in [("asc", "asc"), ("asc", "desc"), ("desc", "asc"), ("desc", "desc")] {
+        let then = json!([{"field": "[Units]", "direction": second}]);
+        let [whole, past] = exported(
+            &sold(),
+            &fields,
+            json!({"field": "[Sign]", "direction": first, "then": then}),
+        );
+        assert_eq!(whole[0], "ok");
+        assert_eq!(past, whole, "{first} {second}");
+        let [whole, past] = exported(
+            &sold(),
+            &fields,
+            json!({"field": "[To date]", "direction": first}),
+        );
+        assert_eq!(past, whole, "to date {first}");
+    }
+}
+
+/// An order that comes back to a table after another's column, values of its columns having equal places (a name sorted by its kind),
+/// was refused past the combinations evaluated at once (G159).
+#[test]
+fn an_export_in_an_order_that_comes_back_to_a_table_keeps_the_order_of_ties() {
+    let mut steps = sold();
+    steps.push((
+        "column.set",
+        json!({"table": "Prod", "name": "Name", "sort_by_column": "Kind"}),
+    ));
+    let fields = ["Prod[P]", "Sales[D]", "Prod[Name]", "[Always]"];
+    for (first, last) in [("asc", "asc"), ("desc", "asc"), ("asc", "desc")] {
+        let then =
+            json!([{"field": "Sales[D]", "direction": first}, {"field": "Prod[P]", "direction": last}]);
+        let [whole, past] = exported(
+            &steps,
+            &fields,
+            json!({"field": "Prod[Name]", "direction": first, "then": then}),
+        );
+        assert_eq!(whole[0], "ok");
+        assert_eq!(past, whole, "{first} {last}");
+    }
+}
+
+/// A table whose columns have too many values for one key of 128 bits is exported as another (G1114).
+#[test]
+fn an_export_of_many_columns_of_many_values_writes_the_rows_of_the_whole() {
+    let columns: Vec<String> = (0..24).map(|i| format!("C{i}")).collect();
+    let names: Vec<String> = columns.iter().map(|c| format!("\"{c}\"")).collect();
+    // (the first columns have few values: rows that they do not tell apart are told by the last ones; C0 follows from C1, and may sort it)
+    let cell = |i: usize| match i {
+        0 => "Number.Mod(_ * 7, 3)".to_string(),
+        1 => "Number.Mod(_ * 7, 6)".to_string(),
+        i => format!("Number.Mod(_ * {}, 97)", 7 + 2 * i),
+    };
+    let cells: Vec<String> = (0..24).map(cell).collect();
+    let m = format!(
+        "#table({{\"D\", {}}}, List.Transform({{0..119}}, each {{#date(2024, 1, 1) + #duration(Number.Mod(_ * 11, 60), 0, 0, 0), {}}}))",
+        names.join(", "),
+        cells.join(", ")
+    );
+    let mut steps = vec![("model.new", json!({"name": "Wide"}))];
+    steps.push((
+        "table.add",
+        json!({"name": "T", "partition": {"source_type": "m", "expression": m}}),
+    ));
+    steps.push((
+        "column.add",
+        json!({"table": "T", "name": "D", "data_type": "dateTime"}),
+    ));
+    for c in &columns {
+        steps.push((
+            "column.add",
+            json!({"table": "T", "name": c, "data_type": "int64"}),
+        ));
+    }
+    steps.push((
+        "measure.add",
+        json!({"table": "T", "name": "Rows", "expression": "COUNTROWS(T)"}),
+    ));
+    steps.push((
+        "measure.add",
+        json!({"table": "T", "name": "Before", "expression": "CALCULATE([Rows], DATEADD(T[D], -1, DAY))"}),
+    ));
+    let mut fields: Vec<String> = columns.iter().map(|c| format!("T[{c}]")).collect();
+    fields.extend(["T[D]", "[Rows]", "[Before]"].map(String::from));
+    let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
+    for direction in ["asc", "desc"] {
+        let [whole, past] = exported(&steps, &fields, json!({"field": "T[C1]", "direction": direction}));
+        assert_eq!(whole[0], "ok");
+        assert_eq!(past, whole, "{direction}");
+        // (names sorted by another column tie)
+        let mut tied = steps.clone();
+        tied.push((
+            "column.set",
+            json!({"table": "T", "name": "C1", "sort_by_column": "C0"}),
+        ));
+        let [whole, past] = exported(&tied, &fields, json!({"field": "T[C1]", "direction": direction}));
+        assert_eq!(past, whole, "tied {direction}");
+    }
 }
