@@ -4,6 +4,7 @@
 //! engine refuses. `tmdl.check` previews both, `tmdl.apply` refuses the second.
 //! Role: compare model tmdl
 
+use bicraft_model::NameCase;
 use std::collections::HashSet;
 
 use bicraft_model::{SemanticModel, Table};
@@ -89,7 +90,7 @@ pub(crate) fn removed(before: &SemanticModel, next: &SemanticModel) -> Vec<Value
 }
 
 fn has_column(t: Option<&Table>, name: &str) -> bool {
-    t.is_some_and(|t| t.columns.iter().any(|c| c.name.eq_ignore_ascii_case(name)))
+    t.is_some_and(|t| t.columns.iter().any(|c| c.name.same_name(name)))
 }
 
 /// A reference to nothing, or a name used twice.

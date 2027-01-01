@@ -89,7 +89,7 @@ export function said<T extends Out>(input: any, w: number, h: number, max: numbe
     const zone = noticeOf(k, w, h);
     const rows = unread(input, max);
     // Scatter+ names the points it draws, of how many, in its own note
-    const own = max < MAX_ROWS && rows !== null && rows.length > 1;
+    const own = max !== MAX_ROWS && rows !== null && rows.length > 1;
     // (the line is not worth the data it would take the room of)
     const over = (given: any) => laidOver((room) => zoned(given, k, w, h, room, lay), h, (o: T) => withRows(o.cuts, own ? null : rows), (o: T) => o.hits, zone);
     let l = over(input);
@@ -406,25 +406,38 @@ export function optColor(o: any, k: string, def: string): string {
 }
 
 /** `s` with its ASCII letters in lower case. */
+/** What two spellings of one value have in common, as the model stores them (`TextIdentity` in crates/collation): in en-US the ASCII letters in lower case, elsewhere all of them as language `lang` writes them (a Turkish `I` is `ı`); "": unknown, a report BIcraft has not edited since. */
+export function spellingKey(s: string, lang: string): string {
+    if (lang === "" || lang.toLowerCase() === "en-us") {
+        return asciiLower(s);
+    }
+    try {
+        return s.toLocaleLowerCase(lang);
+    } catch (_) {
+        // (no language of that name)
+        return asciiLower(s);
+    }
+}
+
 function asciiLower(s: string): string {
     return s.replace(/[A-Z]+/g, (x) => x.toLowerCase());
 }
 
-/** `named` as `texts` spell them: a name that is one of them itself, else the first of them equal to it up to the case of ASCII letters, else the name (Power BI takes the two for one value, and does not tell a visual the model's language). */
-export function respelled(named: string[], texts: string[]): string[] {
+/** `named` as `texts` spell them: a name that is one of them itself, else the first of them that the model's language `lang` takes for the same value (`spellingKey`), else the name. */
+export function respelled(named: string[], texts: string[], lang: string): string[] {
     const all = new Set<string>(texts);
     if (named.every((n) => all.has(n))) {
         return named;
     }
     const low = new Map<string, string>();
     for (const t of texts) {
-        const k = asciiLower(t);
+        const k = spellingKey(t, lang);
         if (!low.has(k)) {
             low.set(k, t);
         }
     }
     return named.map((n) => {
-        const t = all.has(n) ? n : low.get(asciiLower(n));
+        const t = all.has(n) ? n : low.get(spellingKey(n, lang));
         return t === undefined ? n : t;
     });
 }
@@ -524,6 +537,11 @@ export function legend(out: Out, input: any, k: Look, title: string, names: stri
     const cy = y + 5 + extra / 2;
     const at = { x0: titleBefore(out.prims, k, title, x0, cy, right, t), right, top: y - 4, height: 20 + extra, bar: y + 12 + extra, gap: 14, size, key: reach(shape) };
     const row = legendRowOf(names, (s) => fit(s, size, 140), at, legendFirst(input ? input.legendFirst : 0), k.text);
+    if (row.squeezed && !k.earlier && title !== "") {
+        // the title left too little room for the entries: the entries alone
+        out.prims.length = start;
+        return legend(out, input, k, "", names, colors, x0, y, right, t, ink, from, key, inks);
+    }
     for (const e of row.entries) {
         pushKey(out.prims, k, shape, e.x, cy, colors[e.i], ink, inks ? inks[e.i] : e.i + (from || 0));
         out.prims.push(dressed(text(e.x + at.key, cy, e.name, size, k.label, "start"), t));
@@ -559,14 +577,15 @@ export function legendTitle(input: any, field: number): string {
 }
 
 /** Draws the legend at the left or right (`place`) of a visual `w` by `h` and moves over what is drawn after it; the width it takes (0: at the top or bottom, or no room). */
-export function legendAside(out: Out, k: Look, place: string, title: string, names: string[], colors: string[], w: number, h: number, t: TextOpts, ink: Ink["kind"], from?: number, key?: Key, inks?: number[]): number {
+export function legendAside(out: Out, input: any, k: Look, place: string, title: string, names: string[], colors: string[], w: number, h: number, t: TextOpts, ink: Ink["kind"], from?: number, key?: Key, inks?: number[]): number {
     const shape = key || keyOf(ink);
     if (aside(place)) {
         describe(out, k, place, title, names, colors, t, shape, (i) => ({ kind: ink, n: inks ? inks[i] : i + (from || 0) }));
     }
     const wide = aside(place) ? sideWidth(title, names, shape, t.set.size, w) : 0;
     if (wide > 0) {
-        sideLegend(out.prims, k, place, wide, title, names, colors, shape, t.set.size, k.label, w, h, (p) => dressed(p, t), (i) => ({ kind: ink, n: inks ? inks[i] : i + (from || 0) }));
+        const view = sideLegend(out.prims, k, place, wide, title, names, colors, shape, t.set.size, k.label, w, h, (p) => dressed(p, t), (i) => ({ kind: ink, n: inks ? inks[i] : i + (from || 0) }), legendFirst(input ? input.legendFirst : 0));
+        out.legend = view === null ? undefined : view;
         beside(out, place, wide);
     }
     return wide;

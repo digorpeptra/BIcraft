@@ -363,3 +363,80 @@ fn assert_round_trip(r: &Report) {
     docs.sort();
     assert!(again == docs, "PBIR write is not stable after a read");
 }
+
+/// A visual's own formatting goes to the theme of its type, its words and what only it can hold left to it; a
+/// visual of that type that sets nothing then looks like it.
+#[test]
+fn a_visuals_formatting_becomes_the_themes_for_its_type() {
+    let mut s = session();
+    let page = report(&s).pages[0].name.clone();
+    let card = report(&s).pages[0].visuals[0].name.clone();
+    let none = json!({"page": page, "visual": card});
+    assert!(
+        s.execute("theme.from_visual", &none).is_err(),
+        "nothing to take yet"
+    );
+    assert!(custom_resources(report(&s)).is_empty());
+    let style = |object: &str, property: &str, value: Value, target: &str| json!({"object": object, "property": property, "value": value, "target": target});
+    run(
+        &mut s,
+        "visual.format",
+        json!({"page": page, "visual": card, "background": {"color": "#FFEEDD", "transparency": 20},
+        "objects": [
+            style("labels", "fontSize", json!(33), "visual"),
+            style("labels", "color", json!({"color": "#123456"}), "visual"),
+            style("title", "show", json!(true), "container"),
+            style("title", "text", json!("Its own words"), "container"),
+        ]}),
+    );
+    let out = run(&mut s, "theme.from_visual", none);
+    assert_eq!(
+        (out["visual_type"].as_str(), &out["created"]),
+        (Some("card"), &json!(true))
+    );
+    let of = |theme: &Value, object: &str| theme["visualStyles"]["card"]["*"][object][0].clone();
+    let theme = stored_theme(&s);
+    assert_eq!(of(&theme, "labels")["fontSize"], 33, "{theme:#}");
+    assert_eq!(of(&theme, "labels")["color"]["solid"]["color"], "#123456");
+    assert_eq!(of(&theme, "background")["color"]["solid"]["color"], "#FFEEDD");
+    assert_eq!(of(&theme, "background")["transparency"], 20);
+    assert_eq!(of(&theme, "title")["show"], true);
+    assert!(of(&theme, "title").get("text").is_none(), "{theme:#}");
+    assert_valid(&mut s);
+    assert_round_trip(report(&s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(custom_resources(report(&s)).is_empty(), "one undo step");
+}
+
+#[test]
+fn a_theme_holds_literals_and_colours_and_nothing_else() {
+    let lit = |v: &str| json!({"expr": {"Literal": {"Value": v}}});
+    for (stored, wanted) in [
+        (lit("true"), json!(true)),
+        (lit("12D"), json!(12)),
+        (lit("0.5D"), json!(0.5)),
+        (lit("3L"), json!(3)),
+        (lit("'it''s'"), json!("it's")),
+        (
+            json!({"solid": {"color": lit("'#ABCDEF'")}}),
+            json!({"solid": {"color": "#ABCDEF"}}),
+        ),
+        (
+            json!({"solid": {"color": {"expr": {"ThemeDataColor": {"ColorId": 2, "Percent": 0.4}}}}}),
+            json!({"solid": {"color": {"expr": {"ThemeDataColor": {"ColorId": 2, "Percent": 0.4}}}}}),
+        ),
+    ] {
+        assert_eq!(super::theme_value(&stored), Some(wanted), "{stored}");
+    }
+    for bad in [
+        json!(null),
+        json!([]),
+        lit("null"),
+        lit("'"),
+        json!({"solid": {"color": lit("'blue'")}}),
+        json!({"solid": {"color": {"expr": {"FillRule": {}}}}}),
+        json!({"expr": {"Measure": {"Property": "M"}}}),
+    ] {
+        assert_eq!(super::theme_value(&bad), None, "{bad}");
+    }
+}

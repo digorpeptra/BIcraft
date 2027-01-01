@@ -126,7 +126,7 @@ errors, in [data-sources.md](data-sources.md), *Privacy levels and the firewall*
 
 ## Not implemented
 
-Windows authentication (NTLM or Negotiate over HTTP), the version 14 (`_vti_bin/ListData.svc`)
+Kerberos (a Windows account signs in by NTLM, [sign-in.md](../dev/sign-in.md)), the version 14 (`_vti_bin/ListData.svc`)
 endpoints, list item columns that are records (lookups, people) in the `All` view mode loaded
 into a model table (they can be previewed, selected away or expanded; the `Default` view mode
 reads them as their display texts, above). See docs/gaps.md, G69.

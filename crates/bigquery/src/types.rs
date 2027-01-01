@@ -17,7 +17,7 @@
 //! Role: parse value type
 
 use base64::Engine as _;
-use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue};
+use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue, ticks_below};
 use serde_json::Value;
 
 /// Deepest nesting of `RECORD` fields read (BigQuery allows 15 levels).
@@ -174,10 +174,12 @@ pub fn value(cell: &Value, f: &Field, ty: RemoteType) -> Result<RemoteValue, Str
                 day,
                 millis: time(clock).ok_or_else(bad)?,
             }
+            .finer(ticks_below(clock))
         }
         RemoteType::Time => RemoteValue::Time {
             millis: time(t).ok_or_else(bad)?,
-        },
+        }
+        .finer(ticks_below(t)),
         RemoteType::DateTimeZone => timestamp(t).ok_or_else(bad)?,
     })
 }
@@ -309,7 +311,7 @@ pub fn plain_decimal(t: &str) -> Option<String> {
 }
 
 /// A TIMESTAMP's text, the seconds since 1970-01-01 00:00:00 UTC, as a date-time at offset 0
-/// (exact to the millisecond, truncated toward the past).
+/// (exact to the tick of 100 ns, truncated toward the past).
 fn timestamp(t: &str) -> Option<RemoteValue> {
     let plain = plain_decimal(t)?;
     let (neg, digits) = match plain.strip_prefix('-') {
@@ -322,26 +324,29 @@ fn timestamp(t: &str) -> Option<RemoteValue> {
         return None;
     }
     let secs: i64 = secs.parse().ok()?;
-    let millis_part: i64 = format!("{frac:0<3}").get(..3)?.parse().ok()?;
-    let exact = frac.len() <= 3;
-    let mut total = secs.checked_mul(1000)?.checked_add(millis_part)?;
+    let part: i64 = format!("{frac:0<7}").get(..7)?.parse().ok()?;
+    let exact = frac.len() <= 7;
+    let mut total = secs.checked_mul(10_000_000)?.checked_add(part)?;
     if neg {
         total = -total;
-        // a fraction past the millisecond moves a negative instant further back
+        // a fraction past the tick moves a negative instant further back
         if !exact {
             total = total.checked_sub(1)?;
         }
     }
+    let below = u16::try_from(total.rem_euclid(10_000)).ok()?;
+    let total = total.div_euclid(10_000);
     let day = total.div_euclid(86_400_000);
     let millis = u32::try_from(total.rem_euclid(86_400_000)).ok()?;
     let (y, m, d) = bicraft_locale::calendar::civil_from_days(day);
-    Some(RemoteValue::DateTimeZone {
+    let whole = RemoteValue::DateTimeZone {
         year: i32::try_from(y).ok()?,
         month: u8::try_from(m).ok()?,
         day: u8::try_from(d).ok()?,
         millis,
         offset_minutes: 0,
-    })
+    };
+    Some(whole.finer(below))
 }
 
 fn num<T: std::str::FromStr>(s: &str, len: usize) -> Option<T> {
@@ -473,6 +478,7 @@ mod tests {
                 day: 5,
                 millis: 37_230_123
             }
+            .finer(4560)
         );
         // 2023-11-14 22:13:20.125 UTC, in both of the API's spellings
         let ts = RemoteValue::DateTimeZone {
@@ -484,7 +490,6 @@ mod tests {
         };
         assert_eq!(v(json!("1700000000.125"), "TIMESTAMP").unwrap(), ts);
         assert_eq!(v(json!("1.700000000125E9"), "TIMESTAMP").unwrap(), ts);
-        // before 1970: the millisecond toward the past
         assert_eq!(
             v(json!("-0.0005"), "TIMESTAMP").unwrap(),
             RemoteValue::DateTimeZone {
@@ -494,6 +499,7 @@ mod tests {
                 millis: 86_399_999,
                 offset_minutes: 0
             }
+            .finer(5000)
         );
         assert_eq!(v(Value::Null, "STRING").unwrap(), RemoteValue::Null);
         let r = Field {

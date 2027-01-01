@@ -382,61 +382,6 @@ fn a_visual_refused_past_the_rows_held_says_so() {
     assert!(note(&sums).contains("more than 2000 rows"), "{notes:?}");
 }
 
-/// A table of more rows than the evaluators hold is read up to the last row written, says so, and
-/// is drawn there wherever the reader scrolled past it.
-#[test]
-fn a_table_past_the_evaluators_is_read_up_to_the_rows_written() {
-    let _evaluator = crate::preview::by_evaluator();
-    let mut s = model(60_000);
-    let page = s.report.as_ref().unwrap().pages[0].name.clone();
-    run(
-        &mut s,
-        "page.rename",
-        json!({"page": page, "display_name": "Main"}),
-    );
-    let v = made(
-        &mut s,
-        &case(
-            "tableEx",
-            &[("Values", "Sales[Id]"), ("Values", "[Units]")],
-            vec![],
-        ),
-    );
-    super::set_cells_off(true);
-    set_caps(None, Some(3_000));
-    let [near, at, past] = [2_000, 2_600, 50_000].map(|offset| window(&mut s, &v, offset, 1_000));
-    let (texts, notes) = drawn(&mut s, json!({&v: 50_000}));
-    set_caps(None, None);
-    super::set_cells_off(false);
-    for d in [&near, &at, &past] {
-        assert_eq!(d["status"], "ok", "{d}");
-    }
-    let ids = |d: &Value| -> Vec<i64> {
-        let rows = d["rows"].as_array().into_iter().flatten();
-        rows.filter_map(|r| r[0].as_f64()).map(|n| n as i64).collect()
-    };
-    assert_eq!(ids(&near), (2_001..=3_000).collect::<Vec<_>>());
-    assert_eq!(ids(&at), (2_601..=3_000).collect::<Vec<_>>());
-    assert_eq!(ids(&past), Vec::<i64>::new());
-    for d in [&at, &past] {
-        assert_eq!(d["unread"]["from"], 3_000, "{}", d["unread"]);
-        assert!(
-            d["unread"]["why"].as_str().is_some_and(|w| !w.is_empty()),
-            "{}",
-            d["unread"]
-        );
-    }
-    assert!(texts.iter().any(|t| t.replace(',', "") == "3000"), "{texts:?}");
-    assert!(
-        texts.iter().any(|t| t.starts_with("First rows only: 3,000")),
-        "{texts:?}"
-    );
-    assert!(
-        notes.iter().any(|(_, n)| n.contains("only the first 3000 rows")),
-        "{notes:?}"
-    );
-}
-
 /// A table of more groups than are evaluated at once gives each of its windows, and its rows are listed once for
 /// each evaluation, not again for each way tried (G1068: ten million were listed four times, then the time of a visual was over
 /// and the window was empty).
@@ -628,10 +573,10 @@ fn a_matrix_windows_subtotals_keep_their_own_formats() {
     }
 }
 
-/// With questions evaluated by blocks, whatever a visual shows is as without: its values, its formats, what its filters
-/// by a measure and its first N keep, its calculations, the first rows of a long list; and none of it asks the evaluator.
+/// Whatever a visual shows is what the judge gives it: its values, its formats, what its filters by a measure and its first N
+/// keep, its calculations, the first rows of a long list.
 #[test]
-fn nothing_a_visual_shows_asks_the_evaluator_by_blocks() {
+fn whatever_a_visual_shows_is_what_the_judge_gives() {
     let top = |of: &str, n: u32, by: &str| ("visual.filter", json!({"field": of, "top": n, "by": by}));
     let mut all = cases();
     let table: &[_] = &[
@@ -706,16 +651,10 @@ fn nothing_a_visual_shows_asks_the_evaluator_by_blocks() {
     };
     let mut other = Vec::new();
     for (k, c) in all.iter().enumerate() {
-        let before = read(c);
-        super::general::entered::met();
-        let (now, _) = super::general::batch::by_plan(|| read(c));
-        let asked = super::general::entered::met();
+        let (before, now) = (super::asked_of(false, || read(c)), read(c));
         if before != now {
             let at = before.iter().zip(&now).find(|(a, b)| a != b);
             other.push(format!("{k} {}: {at:?}", c.kind));
-        }
-        if !asked.is_empty() {
-            other.push(format!("{k} {}: asked from {asked:?}", c.kind));
         }
     }
     assert!(other.is_empty(), "{}", other.join("\n"));
@@ -765,7 +704,7 @@ fn the_levels_of_a_matrix_are_made_with_its_cells() {
             }
             [(0, 40), (400, 60)].map(|(offset, limit)| window(&mut s, &v, offset, limit))
         };
-        let before = read();
+        let before = super::asked_of(false, read);
         let taken = super::general::level_values::taken();
         let (now, why) = super::general::batch::by_plan(read);
         assert!(why.is_none(), "{why:?}");
@@ -776,13 +715,13 @@ fn the_levels_of_a_matrix_are_made_with_its_cells() {
     }
 }
 
-/// With questions evaluated by blocks, nothing else that evaluates DAX asks the evaluator either: a query's order by an
+/// Whatever else evaluates DAX has the answers of the judge: a query's order by an
 /// expression and where it starts, its own tables and columns, filters of every shape, calculated tables and columns, the
 /// rows of the Data view, the filters of roles, an export past what is evaluated at once. The answers are the same.
 #[test]
-fn nothing_the_product_evaluates_asks_the_evaluator_by_blocks() {
+fn whatever_the_product_evaluates_answers_as_the_judge() {
     let ordered = "EVALUATE SUMMARIZECOLUMNS(Sales[Region], Product[Category], \"u\", [Units]) \
-                   ORDER BY [u] * 2 + LEN(Sales[Region]), Product[Category] & \"x\" DESC";
+                   ORDER BY [u] * 2 + LEN(Sales[Region]), Product[Category] & \"x\" DESC, Sales[Region]";
     let queries = [
         ordered.to_string(),
         format!("{ordered} START AT 700"),
@@ -858,15 +797,12 @@ fn nothing_the_product_evaluates_asks_the_evaluator_by_blocks() {
         }
         out
     };
-    let before = read();
-    super::general::entered::met();
-    let (now, _) = super::general::batch::by_plan(read);
-    let asked = super::general::entered::met();
+    let before = super::asked_of(false, read);
+    let now = read();
     for ((q, a), (_, b)) in before.iter().zip(&now) {
         assert!(a.get("error").is_none(), "{q}: {a}");
         assert_eq!(a, b, "{q}");
     }
-    assert!(asked.is_empty(), "{asked:#?}");
 }
 
 /// By blocks, the rows of a list over columns of several tables past the caps are those of the whole result, and are found

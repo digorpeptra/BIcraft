@@ -1,4 +1,4 @@
-//! What a report last showed, kept for its next opening (`docs/dev/storage-engine.md`, "The last state of a
+//! What a report last showed, kept for its next opening (`docs/dev/memory-and-files.md`, "The last state of a
 //! report"): the page, the slicers and the filters of the reader ([`Session::kept_state`]) and the answers of
 //! the visuals of the pages seen, in one file per report of a cache folder of this user. The next session draws
 //! them at once, then evaluates each visual and replaces what was kept.
@@ -770,10 +770,10 @@ impl Session {
         if let Some(v) = &view {
             self.restore_kept(&mut ix, v);
         }
-        let effective = crate::interact::effective_shown(self, &ix, report);
-        let report = effective.as_ref().map_or(report, |e| &e.data);
         let taken = Taken::default();
         self.last_state.lock().unchecked = None;
+        let effective = crate::interact::effective_with(self, &ix, report, Some(Use::Take(&taken)));
+        let report = effective.as_ref().map_or(report, |e| &e.data);
         let shown = SnapshotLimits::default();
         let limits = PreviewLimits {
             rows_per_visual: shown.data_rows_per_visual,
@@ -790,7 +790,8 @@ impl Session {
             on: false,
             main: false,
             only: &HashSet::new(),
-            shown_page: false,
+            pages: super::PagesAsked::Every,
+            cause: crate::perf::Cause::View,
             last: Some(Use::Take(&taken)),
         };
         let (pages, visuals) = (shown.pages, shown.visuals_per_page);

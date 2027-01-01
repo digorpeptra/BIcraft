@@ -7,10 +7,10 @@
 
 use serde_json::{Value, json};
 
-use super::super::batch;
+use super::super::asked_of;
 use super::super::same_tests::{inject, of_rows, session};
 use super::super::storage_fuzz::Rng;
-use super::{MOST, OTHER, SIZES, START, Sizes, TAKEN};
+use super::{MOST, OTHER, SIZES, START, Sizes, TAKEN, walk};
 use crate::Session;
 
 /// Runs `f` with these sizes on a stack of one such part, and gives how many more the evaluations took.
@@ -120,7 +120,7 @@ fn asked(s: &mut Session, levels: usize) -> Result<Value, String> {
     s.execute("dax.evaluate", &json!({"query": q, "timeout_ms": 100}))
 }
 
-/// The measures of each shape, by the plan and by the evaluator, over parts so small that each question meets their end many
+/// The measures of each shape, by the plan and by the judge, over parts so small that each question meets their end many
 /// times, at places drawn by the size of a part.
 #[test]
 fn what_runs_between_two_looks_fits_many_times() {
@@ -144,14 +144,7 @@ fn what_runs_between_two_looks_fits_many_times() {
                     part: SIZES.low / by * 2 + (at % 3 + k) * (90 << 10),
                     most: MOST,
                 };
-                let mut ask = || asked(&mut s, 24);
-                let (r, more) = with_sizes(of, || match plan {
-                    true => batch::by_plan(ask).0,
-                    false => {
-                        let _evaluator = batch::by_evaluator();
-                        ask()
-                    }
-                });
+                let (r, more) = with_sizes(of, || asked_of(plan, || asked(&mut s, 24)));
                 taken += more;
                 if only.is_some() {
                     println!("{name} plan={plan} {k}: {more} parts, {:.150}", format!("{r:?}"));
@@ -176,16 +169,32 @@ fn everyday_questions_take_no_part() {
     ] {
         for plan in [true, false] {
             let start = Sizes { part: START, ..SIZES };
-            let mut ask = || s.execute("dax.evaluate", &json!({"query": q}));
-            let (r, taken) = with_sizes(start, || match plan {
-                true => batch::by_plan(ask).0,
-                false => {
-                    let _evaluator = batch::by_evaluator();
-                    ask()
-                }
-            });
+            let ask = || s.execute("dax.evaluate", &json!({"query": q}));
+            let (r, taken) = with_sizes(start, || asked_of(plan, ask));
             r.unwrap();
             assert_eq!(taken, 0, "plan: {plan}, {q}");
         }
     }
+}
+
+/// Runs `f` where no more than `left` bytes of the stack are left.
+fn down_to(left: usize, f: &mut dyn FnMut()) {
+    let frame = std::hint::black_box([0u8; 4 << 10]);
+    match stacker::remaining_stack().is_some_and(|now| now > left) {
+        true => down_to(left, f),
+        false => f(),
+    }
+    std::hint::black_box(frame);
+}
+
+/// An evaluation refused another part of the stack goes on near the end of the one it has: what it walks there takes none, where
+/// each expression took one and gave it back (G1196). A walk that has no room left still takes one.
+#[test]
+fn a_walk_near_the_end_of_a_part_takes_none() {
+    let taken_with = |left: usize| {
+        let mut walks = || (0..100).for_each(|_| walk(|| ()));
+        with_sizes(SIZES, || down_to(left, &mut walks)).1
+    };
+    assert_eq!(taken_with(SIZES.low / 4 * 3), 0);
+    assert_eq!(taken_with(SIZES.low / 4), 100);
 }

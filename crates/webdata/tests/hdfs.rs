@@ -171,3 +171,42 @@ fn a_file_with_a_percent_sign_in_its_name_is_read() {
     .unwrap();
     assert_eq!(rows(&t), [["North", "7"]].map(|r| r.map(str::to_string)));
 }
+
+/// The files `oracles/real-servers/hdfs.sh` puts on a real name node, only when `BICRAFT_HDFS_TEST_URL` names their folder.
+#[test]
+fn files_of_a_real_name_node_are_listed_and_read() {
+    let Ok(url) = std::env::var("BICRAFT_HDFS_TEST_URL") else {
+        eprintln!("note: BICRAFT_HDFS_TEST_URL is unset; skipped");
+        return;
+    };
+    let listed = load(&format!(
+        "Table.Sort(Table.AddColumn(Table.SelectColumns(Hdfs.Files(\"{url}\"), {{\"Name\", \"Folder Path\", \"Attributes\"}}), \
+         \"Size\", each [Attributes][Size], Int64.Type)[[Name], [Folder Path], [Size]], \"Name\")"
+    ))
+    .unwrap();
+    let folder = format!("{url}/2026 été/");
+    let old = format!("{folder}old/");
+    assert_eq!(
+        rows(&listed),
+        [
+            ["a+b 100%.csv", folder.as_str(), "24"],
+            ["c#d.csv", old.as_str(), "15"],
+            ["empty.csv", folder.as_str(), "0"],
+        ]
+        .map(|r| r.map(str::to_string))
+    );
+    let read = load(&format!(
+        "Table.Sort(Table.Combine(List.Transform(Table.SelectRows(Hdfs.Files(\"{url}\"), each [Name] <> \"empty.csv\")[Content], \
+         each Table.PromoteHeaders(Csv.Document(_, [Encoding=65001])))), \"id\")"
+    ))
+    .unwrap();
+    assert_eq!(
+        rows(&read),
+        [["1", "Paris"], ["2", "Évry"], ["3", "Lyon"]].map(|r| r.map(str::to_string))
+    );
+    let inside = load(&format!(
+        "Table.SelectColumns(Hdfs.Contents(\"{url}\"){{[Name=\"2026 été\"]}}[Content], {{\"Name\"}})"
+    ))
+    .unwrap();
+    assert_eq!(inside.row_count(), 3);
+}

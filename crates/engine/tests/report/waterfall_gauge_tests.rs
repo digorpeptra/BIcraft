@@ -1,4 +1,4 @@
-//! BIcraft Waterfall+ and BIcraft Gauge / KPI+ (docs/formats/chart-pack.md "Waterfall+" and
+//! BIcraft Waterfall+ and BIcraft Gauge / KPI+ (docs/formats/waterfall-gauge.md "Waterfall+" and
 //! "Gauge / KPI+"), two visuals of BIcraft's chart pack: the renderer's Rust layouts against
 //! `waterfall_gauge_golden.json` (a case for each option, hostile inputs, highlights), the
 //! visuals' TypeScript layouts against the Rust under Node (a development check that prints a
@@ -1570,7 +1570,7 @@ fn the_packaged_visuals_run_under_node() {
     let got: Value = serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
     let want = json!({
         "waterfall": {
-            "landing": "BIcraft Waterfall+|Add fields to Values to draw this visual.",
+            "landing": "BIcraft Waterfall+|No data yet. This visual is drawn from fields in Values.",
             "missing": "Ajoutez des champs dans Valeurs pour dessiner ce visuel.",
             "role": "listbox",
             "label": "Month: Feb, Profit: -4, Running total: 6, Change: -40.0%",
@@ -1579,7 +1579,7 @@ fn the_packaged_visuals_run_under_node() {
             "fr_cards": ["Cascade", "Barres", "Remplissage", "Contour et ombre", "Titre", "Toutes les valeurs", "Tous les noms", "Fond et lignes", "Ce qui ressort", "Icônes", "Zone du titre", "Zone de la légende", "Zone du graphique", "Zone des axes", "Zone de l'avis", "Couleurs", "Étiquettes", "Cible", "Axe Y", "Légende", "Axe X", "Zone de traçage", "Contour", "Style"]
         },
         "gauge": {
-            "landing": "BIcraft Gauge / KPI+|Add fields to Value to draw this visual.",
+            "landing": "BIcraft Gauge / KPI+|No data yet. This visual is drawn from fields in Value.",
             "missing": "Ajoutez des champs dans Valeur pour dessiner ce visuel.",
             "role": "listbox",
             "label": "Day: 2024-01-01, Sales: 50",
@@ -2104,7 +2104,7 @@ fn both_visuals_are_added_by_name_drawn_formatted_and_kept() {
         drawn(&mut t, &[&wf, &bridge, &gauge]);
     }
     // both are in the pack and registered with their versions
-    for (kind, version) in [("waterfall", "2.4.1.0"), ("gauge", "2.4.1.0")] {
+    for (kind, version) in [("waterfall", "2.6.0.0"), ("gauge", "2.6.0.0")] {
         let d = find(kind).unwrap();
         assert_eq!(d.version, version);
         assert!(VISUALS.iter().any(|x| x.guid == d.guid));

@@ -222,6 +222,11 @@ pub(crate) fn text_hidden() -> Value {
     })
 }
 
+/// One bar in `n` parts of one size.
+fn parts(n: usize) -> Value {
+    (0..n).map(|i| json!(["All", format!("Kind {i}"), 2])).collect()
+}
+
 pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
     let mut all = base_cases();
     let fr = french_cases(&all);
@@ -1453,6 +1458,14 @@ fn base_cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
                 ["x", "2024-01-31T00:00:00"], ["y", "2024-01-31T00:00:00"], ["y", "2024-02-29T00:00:00"]
             ], "formats": ["", "d mmm"], "lang": "fr"}),
             360.0,
+            240.0,
+        ),
+        // a legend in a column, scrolled
+        (
+            "mekko_legend_column",
+            "mekko",
+            json!({"rows": parts(24), "legendFirst": 5, "options": {"legendPosition": "Right", "legendTitleShow": true, "legendTitle": "Kinds"}}),
+            480.0,
             240.0,
         ),
         // BIcraft's look on the Sankey: Bold nodes and labels, the report theme's colours
@@ -3435,7 +3448,7 @@ fn the_packaged_visuals_run_under_node() {
     let got: Value = serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
     let want = json!({
         "org": {
-            "landing": "BIcraft Org Chart|Add fields to Id and Parent id to draw this visual.",
+            "landing": "BIcraft Org Chart|No data yet. This visual is drawn from fields in Id and Parent id.",
             "missing": "Ajoutez des champs dans Id du parent pour dessiner ce visuel.",
             "rects": 4, "targets": 4, "role": "listbox", "label": "Label: B, Id: b, Parent: a, Value: 2",
             "tip": ["show", 4], "selected": ["b|a|B"], "dimmed": 3, "menu": "b|a|B",
@@ -3454,7 +3467,7 @@ fn the_packaged_visuals_run_under_node() {
             "rtl_drag": 4
         },
         "venn": {
-            "landing": "BIcraft Venn|Add fields to Item and Set to draw this visual.",
+            "landing": "BIcraft Venn|No data yet. This visual is drawn from fields in Item and Set.",
             "missing": "Ajoutez des champs dans Ensemble pour dessiner ce visuel.",
             "rects": 0, "targets": 5, "role": "listbox", "label": "Set: Q, Items: 2",
             "tip": ["show", 2], "selected": ["2|Q", "3|Q"], "dimmed": 4, "menu": "2|Q",
@@ -3462,7 +3475,7 @@ fn the_packaged_visuals_run_under_node() {
             "contrast": "#FFFF00", "cards": ["sets", "idBars", "idFills", "idEdges", "idTitle", "idValues", "idNames", "idGround", "idAccent", "idIcons", "idTitleZone", "idLegendZone", "idChartZone", "idNoticeZone", "labels", "legend", "outline", "style"]
         },
         "mekko": {
-            "landing": "BIcraft Marimekko|Add fields to Category and Value to draw this visual.",
+            "landing": "BIcraft Marimekko|No data yet. This visual is drawn from fields in Category and Value.",
             "missing": "Ajoutez des champs dans Valeur pour dessiner ce visuel.",
             "rects": 5, "targets": 3, "role": "listbox", "label": "Region: N, Kind: y, Amount: 3.0, Share of the category: 75.0%",
             "tooltips": "Region: N, Kind: y, Amount: 3.0, Share of the category: 75.0%, Units: 42",
@@ -3470,14 +3483,14 @@ fn the_packaged_visuals_run_under_node() {
             "contrast": "#FFFF00", "cards": ["colors", "idFills", "idEdges", "idTitle", "idValues", "idNames", "idGround", "idAccent", "idIcons", "idTitleZone", "idLegendZone", "idChartZone", "idAxesZone", "idNoticeZone", "labels", "legend", "columns", "valueAxis", "categoryAxis", "plotArea", "outline", "style"]
         },
         "calendar": {
-            "landing": "BIcraft Calendar Heatmap|Add fields to Date and Value to draw this visual.",
+            "landing": "BIcraft Calendar Heatmap|No data yet. This visual is drawn from fields in Date and Value.",
             "missing": "Ajoutez des champs dans Valeur pour dessiner ce visuel.",
             "rects": 371, "targets": 2, "role": "listbox", "label": "Day: 2024-01-03, Count: 9",
             "tip": ["show", 2], "selected": ["2024-01-03"], "dimmed": 1, "menu": "2024-01-03",
             "contrast": "#FFFF00", "cards": ["colors", "idFills", "idTitle", "idValues", "idNames", "idGround", "idTitleZone", "idChartZone", "idNoticeZone", "legend", "range", "labels", "categoryAxis", "style"]
         },
         "sankey": {
-            "landing": "BIcraft Sankey|Add fields to Source, Destination and Weight to draw this visual.",
+            "landing": "BIcraft Sankey|No data yet. This visual is drawn from fields in Source, Destination and Weight.",
             "missing": "Ajoutez des champs dans Destination et Poids pour dessiner ce visuel.",
             "rects": 3, "targets": 6, "role": "listbox", "label": "Node: b, Incoming: 1, Outgoing: 3",
             "tip": ["show", 3], "selected": ["a|b", "b|c"], "dimmed": 3, "menu": "a|b",
@@ -3487,7 +3500,7 @@ fn the_packaged_visuals_run_under_node() {
             "contrast": "#FFFF00", "cards": ["nodes", "idFills", "idEdges", "idTitle", "idValues", "idNames", "idGround", "idIcons", "idTitleZone", "idChartZone", "idNoticeZone", "colors", "links", "labels", "outline", "style"]
         },
         "scatter": {
-            "landing": "BIcraft Scatter+|Add fields to Details, X axis and Y axis to draw this visual.",
+            "landing": "BIcraft Scatter+|No data yet. This visual is drawn from fields in Details, X axis and Y axis.",
             "missing": "Ajoutez des champs dans Axe X et Axe Y pour dessiner ce visuel.",
             "targets": 3, "role": "listbox", "label": "Name: q, Seg: s1, Price: 2, Margin: 1.0",
             "tooltips": "Name: q, Seg: s1, Price: 2, Margin: 1.0, Units: 42",
@@ -3502,7 +3515,7 @@ fn the_packaged_visuals_run_under_node() {
             "zone_pane": ["name1", "color1", "opacity1", "name2", "color2", "opacity2"]
         },
         "linearea": {
-            "landing": "BIcraft Line / Area+|Add fields to Axis and Value to draw this visual.",
+            "landing": "BIcraft Line / Area+|No data yet. This visual is drawn from fields in Axis and Value.",
             "missing": "Ajoutez des champs dans Valeur pour dessiner ce visuel.",
             "targets": 3, "role": "listbox", "label": "Day: 2024-01-02, Sales: 7",
             "tooltips": "Day: 2024-01-02, Sales: 7, Units: 42",

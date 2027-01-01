@@ -1,5 +1,5 @@
 //! The values of the visual the keyboard is on, as a table in the accessibility tree: what a
-//! chart draws, read cell by cell (docs/dev/desktop.md "Keyboard navigation and screen readers").
+//! chart draws, read cell by cell (docs/dev/interface.md "What a screen reader is told").
 //! Under the node of the focused visual (`crate::visual_focus`), and under the page's in focus
 //! mode (`crate::focus`; Show as a table draws them, `crate::focus_table`), a table named after the visual holds a row of
 //! column headers, the first [`MAX_ROWS`] rows and the totals drawn, each cell as the visual writes it
@@ -82,7 +82,7 @@ pub fn show(app: &mut App, ui: &Ui, owner: Id, page: Rect, zoom: f32) {
         }
     };
     let Some(stop) =
-        crate::visual_focus::order(app).and_then(|(_, stops)| stops.into_iter().find(|s| s.name == name))
+        crate::visual_focus::order(app).and_then(|(_, stops)| stops.iter().find(|s| s.name == name).cloned())
     else {
         return;
     };

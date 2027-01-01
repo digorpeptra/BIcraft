@@ -30,7 +30,7 @@ FROM rust:1.99.1-alpine3.22@sha256:731f64e16c12af70970d9a3655eecb1eecab4898352f0
 # AWS-LC (crate aws-lc-sys, under rustls) compiles C and assembly with the C compiler alone
 # (its cc build and prebuilt bindings: no cmake, perl or bindgen).
 RUN apk add --no-cache musl-dev gcc
-# The browser app (docs/dev/webui.md) is part of every release binary: the wasm32 target and the
+# The browser app (docs/dev/interface.md) is part of every release binary: the wasm32 target and the
 # wasm-bindgen CLI of exactly the version in Cargo.lock (`cargo xtask deploy check` compares them).
 ARG WASM_BINDGEN_VERSION=0.2.129
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -66,7 +66,7 @@ COPY --from=bin /bicraft-cli /layout/usr/local/bin/bicraft-cli
 # The notices the licences of the embedded third-party material require (THIRD_PARTY_NOTICES.md).
 COPY LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_NOTICES.md /layout/usr/share/doc/bicraft/
 COPY licenses/ /layout/usr/share/doc/bicraft/licenses/
-# The checks: the binary runs, and it embeds the browser app (docs/dev/webui.md; a release binary
+# The checks: the binary runs, and it embeds the browser app (docs/dev/interface.md; a release binary
 # without it is refused, prebuilt ones too).
 RUN set -eu; \
     /layout/usr/local/bin/bicraft-cli --version; \
@@ -85,13 +85,13 @@ COPY --from=layout /layout/ /
 # A fixed, unprivileged identity (the distroless "nonroot" numbers). No /etc/passwd is needed.
 USER 65532:65532
 # The temporary folder holds the spill files of models larger than the memory budget
-# (docs/dev/beyond-ram.md): mount a disk-backed volume there, never a memory-backed one.
+# (docs/dev/memory-and-files.md): mount a disk-backed volume there, never a memory-backed one.
 ENV TMPDIR=/tmp \
     BICRAFT_SPILL_DIR=/tmp
 EXPOSE 7878
 # `bicraft-cli serve` refuses a non-loopback address until authentication is configured
 # (BICRAFT_API_TOKENS_FILE, BICRAFT_OIDC_ISSUERS, BICRAFT_TRUSTED_PROXIES or BICRAFT_AUTH_CONFIG,
-# plus BICRAFT_AUTH_GRANTS and BICRAFT_ALLOWED_HOSTS or BICRAFT_PUBLIC_URL: docs/dev/auth.md). The
+# plus BICRAFT_AUTH_GRANTS and BICRAFT_ALLOWED_HOSTS or BICRAFT_PUBLIC_URL: docs/server/auth.md). The
 # default command serves the subfolders of /srv/bicraft on every interface.
 ENTRYPOINT ["/usr/local/bin/bicraft-cli", "serve"]
 CMD ["--root", "/srv/bicraft", "--listen", "0.0.0.0:7878"]

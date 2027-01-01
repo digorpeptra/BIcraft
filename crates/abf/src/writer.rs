@@ -239,6 +239,9 @@ pub struct AbfWriter<'a> {
     crc_markers: bool,
     files: Vec<WriterFile<'a>>,
     groups: Vec<LogGroup>,
+    /// The languages the BackupLog lists, and those to write in their place.
+    languages: Vec<NumField>,
+    relanguaged: Vec<Patch>,
     added: Vec<AddedFile<'a>>,
     names: Names,
 }
@@ -310,19 +313,19 @@ impl<'a> AbfWriter<'a> {
     /// Same as [`Abf::to_writer`].
     pub fn new(abf: &Abf<'a>) -> Result<AbfWriter<'a>, Error> {
         let bytes = abf.bytes;
-        let h = &abf.header;
+        let h = &abf.list.header;
         let directory = usize::try_from(h.directory_offset)
             .ok()
             .zip(usize::try_from(h.directory_size).ok())
             .and_then(|(o, n)| bytes.get(o..o.checked_add(n)?))
             .ok_or_else(|| malformed("virtual directory", "out of bounds"))?;
-        let log = abf.files.iter().find(|f| f.kind == FileKind::BackupLog);
+        let log = abf.list.files.iter().find(|f| f.kind == FileKind::BackupLog);
         let documents = Documents {
             page: bytes.get(..bytes.len().min(PAGE_SIZE)).unwrap_or_default(),
             directory,
             log: log.and_then(|f| abf.stored(f)).unwrap_or_default(),
         };
-        let mut writer = AbfWriter::of_documents(&documents, &abf.files, h.crc_markers, bytes.len())?;
+        let mut writer = AbfWriter::of_documents(&documents, &abf.list.files, h.crc_markers, bytes.len())?;
         writer.original = Some(bytes);
         Ok(writer)
     }
@@ -396,6 +399,14 @@ impl<'a> AbfWriter<'a> {
         }
 
         let (log, log_root) = XmlDoc::new(documents.log, "BackupLog")?;
+        let mut languages = Vec::new();
+        for list in log_root.children_named("Languages") {
+            for l in list.children_named("Language") {
+                if let (Ok(value), Some(span)) = (l.text.trim().parse(), l.content.clone()) {
+                    languages.push(NumField { span, value });
+                }
+            }
+        }
         let by_storage: HashMap<String, usize> = files
             .iter()
             .enumerate()
@@ -448,8 +459,17 @@ impl<'a> AbfWriter<'a> {
             names: Names::of(&files, &[]),
             files,
             groups,
+            languages,
+            relanguaged: Vec::new(),
             added: Vec::new(),
         })
+    }
+
+    /// Lists the language `to` in the BackupLog in place of `from`.
+    pub(crate) fn list_language(&mut self, from: u32, to: u32) {
+        for l in self.languages.iter().filter(|l| l.value == u64::from(from)) {
+            self.relanguaged.push((l.span.clone(), to.to_string()));
+        }
     }
 
     /// Number of files the output will hold (virtual directory entries, the BackupLog
@@ -698,7 +718,7 @@ impl<'a> AbfWriter<'a> {
             .ok_or_else(|| Error::Write("no anchor for added files".into()))?;
 
         // 1. The BackupLog: sizes of replaced files, records of removed and added files.
-        let mut log_patches = Vec::new();
+        let mut log_patches = std::mem::take(&mut self.relanguaged);
         for f in &self.files {
             for rec in &f.log {
                 if f.removed {
@@ -898,7 +918,7 @@ struct Check {
 
 impl Check {
     fn of(&self, out: &[u8]) -> Result<(), Error> {
-        self.files(&Abf::parse(out).map_err(unparsed)?.files)
+        self.files(Abf::parse(out).map_err(unparsed)?.files())
     }
 
     fn files(&self, back: &[FileEntry]) -> Result<(), Error> {
@@ -1030,6 +1050,25 @@ impl Backup {
             }
         }
         Ok(same)
+    }
+
+    /// The files that stay, but at another place: where each starts now, and the bytes of the original backup it is.
+    /// Those that follow one another in both are one.
+    pub fn moved(&self) -> Vec<(usize, Range<usize>)> {
+        let mut moved: Vec<(usize, Range<usize>)> = Vec::new();
+        for (at, p) in self.places() {
+            let Kept::Original(r) = p else { continue };
+            if r.start == at || r.is_empty() {
+                continue;
+            }
+            match moved.last_mut() {
+                Some((from, last)) if last.end == r.start && from.saturating_add(last.len()) == at => {
+                    last.end = r.end;
+                }
+                _ => moved.push((at, r.clone())),
+            }
+        }
+        moved
     }
 
     /// The bytes `range` of the new backup, those of the kept files read from `original`.

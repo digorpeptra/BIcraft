@@ -1,5 +1,5 @@
 //! `GET /api/first`: the page a phone opens on, drawn by the server while the browser app is still on its way
-//! (docs/dev/webui.md, "The first page on a phone"). It is drawn from the snapshot of the reader who asks, the one
+//! (docs/dev/interface.md, "The first page on a phone"). It is drawn from the snapshot of the reader who asks, the one
 //! their app is given next, laid out as the app lays it out ([`bicraft_render::phone_page`]) at the size of
 //! their screen: the app takes its place without anything moving.
 //!
@@ -156,10 +156,14 @@ pub fn draw(
         ..RenderOptions::default()
     };
     let mut image = bicraft_render::render_page(&laid, page, assets, &fonts, &options).ok()?;
-    if let Some(ask) = faces.and_then(|_| found.take()) {
+    // the characters of regular text, then those of bold text
+    for _ in 0..2 {
+        let Some(ask) = faces.and_then(|_| found.take()) else {
+            break;
+        };
         let answer = faces.and_then(|f| f.answer(&face_server::path(&ask)));
         if let Some(answer) = answer
-            .and_then(|b| face_server::decode(&b))
+            .and_then(|b| face_server::decode_for(&b, ask.bold))
             .filter(|a| !a.is_empty())
         {
             found.provide(&ask, answer);

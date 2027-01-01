@@ -133,7 +133,15 @@ pub(crate) fn streamed(
     let mut items: Vec<B> = Vec::with_capacity(cols.len());
     for i in &s.items {
         match i {
-            Item::Star { exclude, .. } => {
+            Item::Star {
+                exclude,
+                replace,
+                rename,
+                ..
+            } => {
+                if !(replace.is_empty() && rename.is_empty()) {
+                    return None;
+                }
                 let named = |c: &ColMeta| exclude.iter().any(|x| x.eq_ignore_ascii_case(&c.name));
                 let kept = source.cols.iter().enumerate().filter(|(_, c)| !named(c));
                 items.extend(kept.map(|(i, _)| B::Col(i)));

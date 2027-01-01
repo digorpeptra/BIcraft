@@ -569,7 +569,10 @@ pub fn the_pages_of_a_server_speak_their_readers_language(which: Which) {
         // (a title too long for one line goes to a second where its categories start)
         let title = chart_title(tag);
         let end = title.strip_prefix("Total ").unwrap_or(&title);
-        p.until(&format!("document.body.textContent.includes({})", json!(end)));
+        p.until(&format!(
+            "document.body?.textContent.includes({}) === true",
+            json!(end)
+        ));
         p.picture(&shots.join(format!("{name}.png")));
     }
 }
@@ -960,9 +963,12 @@ pub fn a_frame_wakes_a_workspace_that_sleeps(which: Which) {
     }
     p.listen(Duration::from_secs(1));
     p.wait_in_frame("the same page", details, SOON);
+    // with what its reader had picked, one thing after the other
     using(&mut *p, "Overview");
-    total(&mut *p, "150");
+    total(&mut *p, "50");
     using(&mut *p, "Apples");
+    total(&mut *p, "150");
+    using(&mut *p, "Pears");
     total(&mut *p, "100");
     assert_eq!(p.in_frame("ended"), false);
     stop.store(true, Ordering::SeqCst);

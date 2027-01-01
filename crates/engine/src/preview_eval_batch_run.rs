@@ -1,4 +1,5 @@
-//! The operators of the plan by blocks (`docs/dev/batch-evaluation.md`): a scalar is computed for every row of a
+//! The operators of the plan by blocks (`docs/dev/engine.md`, "Planning, then running"): a scalar is computed for
+//! every row of a
 //! frame at once, a table for every row of one that asks, each different thing asked for being done once.
 //!
 //! Role: evaluate dax-expression row
@@ -648,14 +649,73 @@ fn one_dictionary(a: &Dict, b: &Dict) -> bool {
     }
 }
 
+/// Whether both hold codes of the same few values, and no error.
+fn of_one_dictionary(first: &Column, second: &Column) -> bool {
+    match (&first.data, &second.data) {
+        (Data::Coded(a, _), Data::Coded(b, _)) => {
+            first.err.is_none() && second.err.is_none() && one_dictionary(a, b)
+        }
+        _ => false,
+    }
+}
+
+/// Rows that a text is to have, on average, for the halves of a column to be joined by the numbers of their texts.
+const ROWS_OF_A_TEXT: usize = 4;
+
+/// The different texts of `first`, for the first half of `n` rows, and of `second`, for the others, to the last letter, and the
+/// number of each row's; `None`: some row has no text nor a blank, or too few rows share one.
+fn texts_of_halves(first: &Column, second: &Column, n: usize) -> Option<(Vec<V>, Vec<u32>)> {
+    if first.err.is_some() || second.err.is_some() {
+        return None;
+    }
+    let half = n / 2;
+    let most = n / ROWS_OF_A_TEXT;
+    let mut texts: Vec<V> = Vec::new();
+    let mut codes: Vec<u32> = Vec::with_capacity(n);
+    let mut known: HashMap<Option<String>, u32> = HashMap::new();
+    for (of, rows) in [(first, half), (second, n.saturating_sub(half))] {
+        // (a code of a dictionary is looked up once)
+        let own = match &of.data {
+            Data::Coded(_, codes) => Some(codes),
+            _ => None,
+        };
+        let mut met: HashMap<u32, u32> = HashMap::new();
+        for i in (0..rows).looking() {
+            let code = own.map(|c| c.get(i).copied().unwrap_or(0));
+            if let Some(k) = code.and_then(|c| met.get(&c)) {
+                codes.push(*k);
+                continue;
+            }
+            let text = match &*of.get(i) {
+                V::Blank => None,
+                V::Text(t) => Some(t.clone()),
+                _ => return None,
+            };
+            let k = match known.get(&text) {
+                Some(k) => *k,
+                None if texts.len() >= most => return None,
+                None => {
+                    let k = u32::try_from(texts.len()).ok()?;
+                    texts.push(text.clone().map_or(V::Blank, V::Text));
+                    known.insert(text, k);
+                    k
+                }
+            };
+            if let Some(c) = code {
+                met.insert(c, k);
+            }
+            codes.push(k);
+        }
+    }
+    Some((texts, codes))
+}
+
 /// The values `first` of the first half of `n` rows, then `second` of the others.
 fn one_then_other(first: &Column, second: &Column, n: usize) -> Column {
     let half = n / 2;
     // (codes of the same few values stay codes: a value for each row takes twice their room, and what reads it more)
-    if let (Data::Coded(a, x), Data::Coded(b, y)) = (&first.data, &second.data)
-        && first.err.is_none()
-        && second.err.is_none()
-        && one_dictionary(a, b)
+    if let (Data::Coded(a, x), Data::Coded(_, y)) = (&first.data, &second.data)
+        && of_one_dictionary(first, second)
     {
         let code = |i: usize| match i.checked_sub(half) {
             None => x.get(i).copied().unwrap_or(0),
@@ -1125,11 +1185,28 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
         self.read_again <= MOST_READ_AGAIN.max(rows.saturating_mul(READS_AGAIN))
     }
 
-    /// The values `first` of the first half of `n` rows, then `second` of the others, which take room of their own.
+    /// The values `first` of the first half of `n` rows, then `second` of the others, which take room of their own: a number for each
+    /// row, and each different text once, where they are texts that several rows have.
     fn halves_joined(&mut self, [first, second]: [Column; 2], n: usize) -> Out<Column> {
-        let texts = first.may_hold_texts() || second.may_hold_texts();
-        let each = if texts { TEXT_ROW } else { 9 };
-        self.step(n, worth_counting(n.saturating_mul(each)))?;
+        if of_one_dictionary(&first, &second) {
+            self.step(n, worth_counting(n.saturating_mul(4)))?;
+            return Ok(one_then_other(&first, &second, n));
+        }
+        if first.may_hold_texts() || second.may_hold_texts() {
+            if let Some((texts, codes)) = texts_of_halves(&first, &second, n) {
+                let bytes = texts.len().saturating_mul(TEXT_ROW);
+                self.step(n, worth_counting(bytes.saturating_add(n.saturating_mul(4))))?;
+                let len = texts.len();
+                let texts = Column::of(Data::Vals(Arc::new(texts)));
+                return Ok(Column::of(Data::Coded(
+                    Dict::Own(Arc::new(texts), len, false),
+                    Arc::new(codes),
+                )));
+            }
+            self.step(n, worth_counting(n.saturating_mul(TEXT_ROW)))?;
+        } else {
+            self.step(n, worth_counting(n.saturating_mul(9)))?;
+        }
         Ok(one_then_other(&first, &second, n))
     }
 
@@ -1634,7 +1711,15 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
     /// The row contexts of `c` that filter something in the end: the columns of the others are all replaced by a filter argument, or
     /// by a row further in (`RANKX(ALL(T[Key]), [M])` in the rows of `T[Key]`).
     fn left_as_filters<'x>(&self, c: &'x Calc) -> Vec<&'x super::plan::Turned> {
-        if c.of_group || !c.selected.is_empty() {
+        // (`ALLSELECTED` of columns that no row is on gives back none of the filters that a row takes the place of)
+        let goes_back = |cols: &Option<HashSet<ColId>>| {
+            let on = |r: &super::plan::Turned| {
+                let own = cols.as_ref();
+                r.model.is_some() || own.is_none_or(|cols| r.cols.iter().any(|(_, c)| cols.contains(c)))
+            };
+            c.rows.iter().any(on)
+        };
+        if c.of_group || c.selected.iter().any(goes_back) {
             return c.rows.iter().collect();
         }
         let of_rows = |t: TabId| self.filtered_by_rows(t);
@@ -2129,6 +2214,23 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
         self.calculated_for(None, c, f)
     }
 
+    /// The filters that the `CALCULATE` `x` makes of those of the one row of `f`, all of them common ones; `None`: it is none, or
+    /// one of its filters is an error.
+    pub(super) fn filters_of(&mut self, x: &X, f: &Rc<Frame>) -> Out<Option<FCtx>> {
+        let mut x = x;
+        while let X::Named(_, inner) = x {
+            x = inner;
+        }
+        let X::Calc(c, _) = x else {
+            return Ok(None);
+        };
+        let (made, err) = self.calculated(c, f)?;
+        if err.is_some() || made.n != 1 {
+            return Ok(None);
+        }
+        Ok(Some(self.alone(&made, 0)?.ctx.base.child()))
+    }
+
     /// [`Run::calculated`] for `x`, which alone is read under it.
     pub(super) fn calculated_x(
         &mut self,
@@ -2160,7 +2262,10 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
     ) -> Option<Needs> {
         // (another relationship leads the rows elsewhere; `ALLSELECTED` goes back to filters on what they lead to; the rows that a
         // role leaves without a match have rules of their own)
-        if !c.kept.iter().any(|k| matches!(k.keeps, Keeps::Rows(_)))
+        if !c
+            .kept
+            .iter()
+            .any(|k| matches!(k.keeps, Keeps::Rows(_) | Keeps::Across(_)))
             || !c.selected.is_empty()
             || !f.ctx.base.rels.is_empty()
             || c.same.iter().any(|e| self.may_turn(&e.written, 0))
@@ -2319,7 +2424,10 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
         // (told before it is made for nothing: the table is another for each of the rows)
         if f.n > 1 {
             for k in c.kept.iter().filter(|k| matches!(k.keeps, Keeps::Across(_))) {
-                if !self.needs(|r, n| r.needs_t(&k.table, &HashSet::new(), n)).none() {
+                let Keeps::Across(cols) = &k.keeps else { continue };
+                if self.across_as_rows(read, cols, f)?.is_none()
+                    && !self.needs(|r, n| r.needs_t(&k.table, &HashSet::new(), n)).none()
+                {
                     return refuse(ACROSS);
                 }
             }
@@ -2346,6 +2454,8 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
         let mut kept_rows: Vec<(Rowed, bool)> = Vec::new();
         // (one for all the rows, where they are no lists)
         let mut same: Vec<(Vec<Filter>, bool)> = Vec::new();
+        // (rows of the one table read, once the other filters are known)
+        let mut across: Vec<across::Across> = Vec::new();
         for (i, (k, at)) in c.kept.iter().zip(&c.places.kept).enumerate() {
             let rels = made_by.get(i).and_then(Option::as_deref);
             if f.n > 1 && rels.is_none() && !self.is_given(c) {
@@ -2357,6 +2467,17 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
                     kept.push((own, k.keep));
                     continue;
                 }
+            }
+            // (a function of dates is a few stretches of them, whose days nobody writes)
+            if let (T::Dates(d), Keeps::Column(0, on), true) = (&k.table, &k.keeps, f.n > 1)
+                && *on == d.col
+                && rels.is_none()
+                && !self.is_given(c)
+                && let Some((own, err)) = self.dated(&k.table, f)?
+            {
+                failing.extend(err.map(|e| (*at, e)));
+                kept.push((own, k.keep));
+                continue;
             }
             let t = self.kept_table(c, i, f)?;
             // (what `ALLSELECTED` gives, the same for all the rows, is a filter of the store)
@@ -2370,6 +2491,13 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
                 continue;
             }
             failing.extend(t.failing(f.n).map(|e| (*at, e)));
+            if let Keeps::Across(cols) = &k.keeps
+                && (t.count > 1 || self.past_numbers(cols, &t)?)
+                && let Some(reads) = self.across_as_rows(read, cols, f)?
+            {
+                across.push(across::Across::of(t, cols, k.keep, reads));
+                continue;
+            }
             let own = match (&k.keeps, rels) {
                 (Keeps::Rows(home), Some(_)) => Some(self.rows_filters(&t, *home, &HashSet::new(), rels, f)),
                 (Keeps::Rows(home), None) => {
@@ -2475,6 +2603,12 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
             set_on.extend(r.cols.iter().copied());
             if !keep {
                 gone.extend(r.cols.iter().copied());
+            }
+        }
+        for a in &across {
+            set_on.extend(a.cols.iter().copied());
+            if !a.keep {
+                gone.extend(a.cols.iter().copied());
             }
         }
         // (the filters on them go all the same)
@@ -2615,7 +2749,10 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
         let err = failing
             .into_iter()
             .fold(None, |e, (_, more)| either(e, Some(more)));
-        let made = Frame::new(f.n, Some((Rc::clone(f), None)), Rc::new(ctx));
+        let mut made = Frame::new(f.n, Some((Rc::clone(f), None)), Rc::new(ctx));
+        if !across.is_empty() {
+            made = self.under_across(across, made, f)?;
+        }
         Ok((Frame::after(made, after), err))
     }
 
@@ -2705,8 +2842,6 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
                 fc: base,
                 rc: &[],
                 env: &self.env,
-                depth: 0,
-                mdepth: 0,
             };
             // (a variable of the query that nobody has read yet, in the context it is defined in)
             let compiled = match self.eng.ready_filters(&a.written, &scope) {
@@ -3121,6 +3256,41 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
         Ok((Some(Arc::new(a)), Some(Arc::new(b))))
     }
 
+    /// The tables `t` for an expression that reads of `f` what `needs` says, once for the rows of `f` that have the same table and
+    /// are told apart by nothing it reads: a filter it replaces is one (`[M]` in the rows of `ALL(T[k])`, in cells by `T[k]`).
+    /// `None`: they all differ.
+    fn opened_once(&mut self, t: &Tables, f: &Rc<Frame>, needs: &Needs) -> Out<Option<Tables>> {
+        let mut parts = Vec::new();
+        let each_its_own = t.count == f.n && t.of.is_none();
+        if f.n <= 1 || each_its_own || !self.apart_by(f, needs, &mut parts)? {
+            return Ok(None);
+        }
+        if parts.is_empty() {
+            return Ok(Some(t.clone()));
+        }
+        let of = self.table_of_rows(t, f.n);
+        parts.push((Arc::clone(&of), t.count));
+        self.step(f.n.saturating_mul(parts.len()), f.n.saturating_mul(8))?;
+        let g = self.combined(f.n, &parts)?;
+        let n = g.first.len();
+        if n == f.n {
+            return Ok(None);
+        }
+        let own = Tables {
+            of: (t.count > 1).then(|| Arc::new(gathered(&of, &g.first))),
+            ..t.clone()
+        };
+        let (cell, picked) = self.spread(&own, n)?;
+        Ok(Some(Tables {
+            rel: self.rel_at(&own.rel, &picked)?,
+            cell,
+            count: n,
+            of: Some(Arc::new(g.of)),
+            err: own.failing(n),
+            order: own.order.at(&picked),
+        }))
+    }
+
     /// The rows of `t` as a frame, where an expression that reads of `f` what `needs` says is computed: the
     /// tables in it, those of each row of `f` when the expression tells the rows of `f` apart.
     fn opened(&mut self, t: Tables, rows: Rows, f: &Rc<Frame>, needs: &Needs) -> Out<(Rc<Frame>, Tables)> {
@@ -3137,6 +3307,28 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
                 order: t.order.at(&picked),
             }
         };
+        self.as_a_frame(t, rows, f, needs.shown)
+    }
+
+    /// [`Run::opened`] for who reads the tables by the row of `f` that each is of, and by nothing else: once for the rows of `f`
+    /// that ask for the same.
+    fn opened_alike(
+        &mut self,
+        t: Tables,
+        rows: Rows,
+        f: &Rc<Frame>,
+        needs: &Needs,
+    ) -> Out<(Rc<Frame>, Tables)> {
+        if !needs.none()
+            && let Some(t) = self.opened_once(&t, f, needs)?
+        {
+            return self.as_a_frame(t, rows, f, needs.shown);
+        }
+        self.opened(t, rows, f, needs)
+    }
+
+    /// The rows of `t` as a frame, `rows` in what is read there; `shown`: it goes back to the filters around.
+    fn as_a_frame(&mut self, t: Tables, rows: Rows, f: &Rc<Frame>, shown: bool) -> Out<(Rc<Frame>, Tables)> {
         // a row of `f` for each table
         let one: Map = match (&t.of, t.count == f.n) {
             (None, true) => t.cell.clone(),
@@ -3159,7 +3351,7 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
             None if f.n == 1 => Some(Arc::new(vec![0; t.rel.n])),
             m => m,
         };
-        let shown = needs.shown.then(|| (Rc::clone(f), t.clone(), rows));
+        let shown = shown.then(|| (Rc::clone(f), t.clone(), rows));
         let frame = Frame::showing(t.rel.n, Some((Rc::clone(f), one)), Rc::clone(&f.ctx), shown);
         self.set_rows(rows, &frame, t.rel.clone());
         Ok((frame, t))
@@ -3438,6 +3630,9 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
                 if let Some(made) = self.by_pair(c, f)? {
                     return Ok(made);
                 }
+                if let Some(made) = self.met_by_rows(c, f)? {
+                    return Ok(made);
+                }
                 let (inner, err) = self.calculated_x(c, x, f)?;
                 self.given.truncate(given);
                 self.scalar(x, &inner)?.after(err)
@@ -3485,12 +3680,16 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
         // (one table for all is a filter, whose rows are kept here for it)
         if alike {
             let t = self.as_an_argument(f, |run, f| run.table(&kept.table, f))?;
-            let mut all = 1usize;
-            for c in &by.cols {
-                all = all.saturating_mul(self.dict(*c)?.len().max(1));
-            }
-            if all <= NUMBERED.get() || t.rel.n < PAIRED.get() || t.err.is_some() {
-                self.give(c, f, t);
+            let cols: Vec<(usize, ColId)> = by.cols.iter().map(|c| (0, *c)).collect();
+            // (nor where it is rows of the table aggregated, marked in one reading of them)
+            let read = Needs {
+                tabs: BTreeSet::from([by.home]),
+                ..Needs::default()
+            };
+            let plain = f.ctx.base.rels.is_empty() && !self.eng.tabs.iter().any(|t| t.hidden_blank);
+            let marked = plain && self.across_as_rows(Some(&read), &cols, f)?.is_some();
+            if t.err.is_some() || marked || !self.past_numbers(&cols, &t)? {
+                self.give(c, f, vec![t]);
                 return Ok(None);
             }
         }
@@ -3506,6 +3705,15 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
             Err(Stop::Refused(_)) => Ok(None),
             made => made.map(Some),
         }
+    }
+
+    /// Whether the columns `cols` have more combinations than a number tells apart, and `t` rows enough for a scan.
+    fn past_numbers(&mut self, cols: &[(usize, ColId)], t: &Tables) -> Out<bool> {
+        let mut all = 1usize;
+        for (_, c) in cols {
+            all = all.saturating_mul(self.dict(*c)?.len().max(1));
+        }
+        Ok(all > NUMBERED.get() && t.rel.n >= PAIRED.get())
     }
 
     /// Evaluates variables; the rows where one is an error, which what follows them is too.
@@ -3673,6 +3881,9 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
                 if let Some(made) = self.folded_between(("COUNTX", false), t, (usize::MAX, &one), f)? {
                     return Ok(made);
                 }
+                if let Some(made) = self.folded_under_two(("COUNTX", false), t, (usize::MAX, &one), f)? {
+                    return Ok(made);
+                }
                 let t = self.table(t, f)?;
                 let k = self.counts(&t);
                 let count = |i: usize| k.get(i).copied().unwrap_or(0);
@@ -3833,7 +4044,7 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
                 let (c, t) = match self.in_each_row(&t, (*rows, body), &needs, f)? {
                     Some(c) => (c, t),
                     None => {
-                        let (inner, t) = self.opened(t, *rows, f, &needs)?;
+                        let (inner, t) = self.opened_alike(t, *rows, f, &needs)?;
                         (self.scalar(body, &inner)?, t)
                     }
                 };
@@ -3854,7 +4065,7 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
                 let (g, map) = self.narrowed(f, &both)?;
                 let t = self.table(&k.table, &g)?;
                 let needs = self.outer(k.rows, |r, n| r.needs_x(&k.body, &HashSet::new(), n));
-                let (inner, t) = self.opened(t, k.rows, &g, &needs)?;
+                let (inner, t) = self.opened_alike(t, k.rows, &g, &needs)?;
                 let c = self.scalar(&k.body, &inner)?;
                 let of = match t.count {
                     1 => None,
@@ -3985,6 +4196,9 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
             return Ok(Some(made));
         }
         if let Some(made) = self.folded_between((*of, whole), t, (rows, body), f)? {
+            return Ok(Some(made));
+        }
+        if let Some(made) = self.folded_under_two((*of, whole), t, (rows, body), f)? {
             return Ok(Some(made));
         }
         self.folded_at_once(x, f)
@@ -4472,6 +4686,9 @@ impl Tables {
     }
 }
 
+#[path = "preview_eval_batch_across.rs"]
+mod across;
+
 #[path = "preview_eval_batch_asread.rs"]
 pub(super) mod asread;
 
@@ -4482,6 +4699,11 @@ mod back;
 mod between;
 #[cfg(test)]
 pub(super) use between::between_hits;
+/// How many times values of a dimension were counted among the rows that lead to them, on this thread.
+#[cfg(test)]
+pub(super) fn met_hits() -> usize {
+    firsts::MET.with(std::cell::Cell::get)
+}
 
 #[path = "preview_eval_batch_bridge.rs"]
 pub(super) mod bridge;
@@ -4512,6 +4734,9 @@ pub(super) use group::{greatest_asked, pass_first};
 
 #[path = "preview_eval_batch_dates.rs"]
 mod dates;
+
+#[path = "preview_eval_batch_dealt.rs"]
+mod dealt;
 
 #[path = "preview_eval_batch_early.rs"]
 mod early;
@@ -4588,6 +4813,10 @@ mod met;
 #[path = "preview_eval_batch_members.rs"]
 pub(super) mod members;
 
+#[path = "preview_eval_batch_kinds.rs"]
+mod kinds;
+#[path = "preview_eval_batch_two_limits.rs"]
+mod two_limits;
 #[path = "preview_eval_batch_window.rs"]
 mod window;
 
@@ -4807,6 +5036,47 @@ mod halves_tests {
             let want = (0..2).map(|i| first.get(i).into_owned());
             let want: Vec<V> = want.chain((0..3).map(|i| second.get(i).into_owned())).collect();
             assert_eq!(rows, want);
+        }
+    }
+
+    /// G960: two halves of texts that several rows have are joined as one of each text and a number for each row, whatever holds the
+    /// halves; texts of one row each, and halves with anything else, are not. Each row is what it was.
+    #[test]
+    fn halves_of_repeated_texts_hold_each_once() {
+        let text = |t: &str| match t {
+            "" => V::Blank,
+            t => V::Text(t.to_string()),
+        };
+        let written = |of: &[&str]| Column::of(Data::Vals(Arc::new(of.iter().map(|t| text(t)).collect())));
+        let coded = |values: &[&str], codes: &[u32]| {
+            let dict = Dict::Own(Arc::new(written(values)), values.len(), false);
+            Column::of(Data::Coded(dict, Arc::new(codes.to_vec())))
+        };
+        let eight = |t: &str| {
+            Column::of(Data::Vals(Arc::new(
+                (0..8).map(|i| text(&format!("{t}{i}"))).collect(),
+            )))
+        };
+        let numbers = Column::of(Data::Vals(Arc::new(vec![V::Num(1.0); 8])));
+        let few = ["red", "", "Red", "red", "red", "", "Red", "red"];
+        for (first, second, texts) in [
+            (written(&few), written(&few), Some(3)),
+            (coded(&["red", "blue"], &[0; 8]), written(&["blue"; 8]), Some(2)),
+            (
+                coded(&["a", "b", "c"], &[2; 8]),
+                coded(&["c", "a"], &[0, 1, 0, 1, 0, 1, 0, 1]),
+                Some(2),
+            ),
+            (eight("x"), eight("y"), None),
+            (written(&few), numbers, None),
+        ] {
+            let made = texts_of_halves(&first, &second, 16);
+            assert_eq!(made.as_ref().map(|(t, _)| t.len()), texts);
+            for (i, code) in made.iter().flat_map(|(_, codes)| codes.iter().enumerate()) {
+                let was = if i < 8 { first.get(i) } else { second.get(i - 8) };
+                let held = made.as_ref().and_then(|(t, _)| t.get(*code as usize));
+                assert_eq!(held, Some(&*was), "row {i}");
+            }
         }
     }
 }

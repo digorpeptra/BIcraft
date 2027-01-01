@@ -8,6 +8,8 @@
 //! document is the M language's own, the queries' metadata has the fields Learn describes for a
 //! Dataflow's `queryMetadata.json`. No template Power Query wrote was compared.
 
+use std::borrow::Cow;
+
 use std::path::{Path, PathBuf};
 
 use bicraft_model::SemanticModel;
@@ -47,7 +49,7 @@ fn member_name(name: &str) -> String {
 /// One query of the project.
 struct Query<'a> {
     name: &'a str,
-    m: &'a str,
+    m: Cow<'a, str>,
     description: Option<&'a str>,
     group: Option<&'a str>,
     hidden: bool,
@@ -60,9 +62,13 @@ fn queries<'a>(m: &'a SemanticModel, skipped: &mut Vec<String>) -> Vec<Query<'a>
     let mut out = Vec::new();
     for t in &m.tables {
         let mut parts = t.partitions.iter().filter(|p| is_m(&p.source_type));
-        let Some((p, e)) = parts.next().and_then(|p| Some((p, p.expression.as_deref()?))) else {
-            continue;
+        let first = parts.next();
+        let e = match first {
+            Some(p) => p.expression.as_deref().map(Cow::Borrowed),
+            // (the ranges of a refresh policy run the policy's query)
+            None => crate::refresh_policy::table_query(t).map(Cow::Owned),
         };
+        let Some(e) = e else { continue };
         if parts.next().is_some() {
             skipped.push(t.name.clone());
         }
@@ -70,7 +76,7 @@ fn queries<'a>(m: &'a SemanticModel, skipped: &mut Vec<String>) -> Vec<Query<'a>
             name: &t.name,
             m: e,
             description: t.description.as_deref(),
-            group: p.extra.get("queryGroup").and_then(Value::as_str),
+            group: crate::query_groups::table_group(t),
             hidden: t.is_hidden,
             load: true,
         });
@@ -78,7 +84,7 @@ fn queries<'a>(m: &'a SemanticModel, skipped: &mut Vec<String>) -> Vec<Query<'a>
     for e in m.expressions.iter().filter(|e| is_m(&e.kind)) {
         out.push(Query {
             name: &e.name,
-            m: &e.expression,
+            m: Cow::Borrowed(&e.expression),
             description: e.description.as_deref(),
             group: e.extra.get("queryGroup").and_then(Value::as_str),
             hidden: false,

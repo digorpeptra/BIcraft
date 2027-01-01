@@ -15,6 +15,7 @@ import { Events, STRIP } from "./events";
 import { Note, changedMost, typedNotes, writeNotes } from "./story";
 import { Spans, spanNames, typed } from "./bands";
 import { Clear } from "./runtime/clear";
+import { namedInks } from "./runtime/named";
 import { Look, color, contrast, dim, dot, lineWidth, mix, pushCard, textW, valueLabel, valueWeight, ledAt, ledBy } from "./runtime/style";
 import { spot, wider } from "./runtime/identity";
 import { marked } from "./runtime/marks";
@@ -600,6 +601,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
         vals.push(t.v);
     }
     // where a date, a number or a name typed in the format pane is on the axis
+    const modelLang = optText(o, "modelLanguage", 35);
     const keyOf = (s: string): number | null => {
         if (kind === "time") {
             return parseIso(s);
@@ -607,7 +609,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
         if (kind === "number") {
             return typed(s);
         }
-        const i = cats.indexOf(respelled([s], cats)[0]);
+        const i = cats.indexOf(respelled([s], cats, modelLang)[0]);
         return i >= 0 ? i : null;
     };
     const spans = new Spans(o, keyOf);
@@ -622,7 +624,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     const chosen = emphasize !== "" || !story ? emphasize : k.focus;
     if (chosen !== "") {
         // a name typed in another case is the same series (a measure's name too)
-        hot = series.indexOf(respelled([chosen], series)[0]);
+        hot = series.indexOf(respelled([chosen], series, modelLang)[0]);
     }
     // one series in colour, the others in grey: the one named, else the one that changed most
     const valued = pts.map((l) => l.filter((q) => q.own !== null));
@@ -632,12 +634,13 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     const atEnds = named && endLabels && showLegend;
     // the same colours as Bold's: one in colour among greys; the series emphasized is that one, unless another is named
     k = story ? ledAt(k, hero, !atEnds) : ledBy(k.focus !== "" ? k : Object.assign({}, k, { focus: emphasize }), series);
+    const byName = namedInks(k);
     // a series' own colour (`seriesColor1`…), else the line colour of one unnamed series, else the palette's
-    const colors = series.map((s, i) => (others[i] && !story ? otherInk(k) : optColor(o, "seriesColor" + (i + 1), lineColor !== "" && !named ? lineColor : color(k, i))));
+    const colors = series.map((s, i) => (others[i] && !story ? otherInk(k) : byName(s, optColor(o, "seriesColor" + (i + 1), lineColor !== "" && !named ? lineColor : color(k, i)))));
     pushCard(p, k, w, h);
     let top = PAD;
     // the legend at the left or right takes its column from the plot
-    const side = named && !endLabels && showLegend ? legendAside(out, k, place, lgTitle, series, colors, w, h, tg, "dash", 0, markers ? "dotted" : "line") : 0;
+    const side = named && !endLabels && showLegend ? legendAside(out, input, k, place, lgTitle, series, colors, w, h, tg, "dash", 0, markers ? "dotted" : "line") : 0;
     w -= side;
     // else its row: at the top, or at the bottom under the x labels
     const rowH = named && !endLabels && showLegend && side === 0 ? legendRow(k, tg) : 0;

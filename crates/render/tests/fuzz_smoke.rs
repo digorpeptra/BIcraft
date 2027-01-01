@@ -1,7 +1,7 @@
 //! Fuzz smoke test: mutated report images (PNG, JPEG, GIF, WebP, SVG), fonts and answers of the
 //! face server must be drawn, read or left out, never a panic that leaves the crate, a hang, a
 //! stack overflow or an unbounded allocation. Mirrors the `report_image` and `font_faces`
-//! cargo-fuzz targets (docs/dev/fuzzing.md).
+//! cargo-fuzz targets (docs/dev/checks.md, "The smoke tests").
 
 #[path = "../../../testsupport/smoke.rs"]
 mod smoke;

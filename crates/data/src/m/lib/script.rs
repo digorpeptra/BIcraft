@@ -171,6 +171,11 @@ fn ymd(days: i64) -> Option<(i32, u8, u8)> {
     ))
 }
 
+/// The ticks of `ticks` below its millisecond.
+fn below_a_millisecond(ticks: i64) -> u16 {
+    u16::try_from(ticks.rem_euclid(TICKS_PER_MS)).unwrap_or(0)
+}
+
 /// `v` as a value of a column of type `ty`; `None`: it does not fit.
 fn remote_value(ty: RemoteType, v: &Value) -> Option<RemoteValue> {
     Some(match (ty, v) {
@@ -186,26 +191,31 @@ fn remote_value(ty: RemoteType, v: &Value) -> Option<RemoteValue> {
         (RemoteType::DateTime, Value::DateTime(t)) => {
             let (year, month, day) = ymd(t.div_euclid(TICKS_PER_DAY))?;
             let millis = u32::try_from(t.rem_euclid(TICKS_PER_DAY) / TICKS_PER_MS).ok()?;
-            RemoteValue::DateTime {
+            let whole = RemoteValue::DateTime {
                 year,
                 month,
                 day,
                 millis,
-            }
+            };
+            whole.finer(below_a_millisecond(*t))
         }
         (RemoteType::DateTimeZone, Value::DateTimeZone(t, offset)) => {
             let (year, month, day) = ymd(t.div_euclid(TICKS_PER_DAY))?;
-            RemoteValue::DateTimeZone {
+            let whole = RemoteValue::DateTimeZone {
                 year,
                 month,
                 day,
                 millis: u32::try_from(t.rem_euclid(TICKS_PER_DAY) / TICKS_PER_MS).ok()?,
                 offset_minutes: i16::try_from(*offset).ok()?,
-            }
+            };
+            whole.finer(below_a_millisecond(*t))
         }
-        (RemoteType::Time, Value::Time(t)) => RemoteValue::Time {
-            millis: u32::try_from(t / TICKS_PER_MS).ok()?,
-        },
+        (RemoteType::Time, Value::Time(t)) => {
+            let whole = RemoteValue::Time {
+                millis: u32::try_from(t / TICKS_PER_MS).ok()?,
+            };
+            whole.finer(below_a_millisecond(*t))
+        }
         _ => return None,
     })
 }

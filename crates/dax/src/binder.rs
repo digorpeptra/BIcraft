@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use bicraft_model::{Column, Measure, Table};
+use bicraft_model::{Column, Measure, NameCase, Table};
 
 use crate::Raw;
 use crate::ast::{Expr, Variation};
@@ -299,7 +299,7 @@ impl Binder<'_, '_, '_> {
                 if names.column_of(tbl, name).is_none()
                     && names.measure_of(tbl, name).is_none()
                     && !format_string_ref(name).is_some_and(|m| names.measure_of(tbl, m).is_some())
-                    && !self.declared.contains(&name.to_ascii_uppercase())
+                    && !self.declared.contains(&name.name_key())
                 {
                     self.diags.push(Raw::error(
                         "unknown-column",
@@ -317,7 +317,7 @@ impl Binder<'_, '_, '_> {
                     || format_string_ref(name).is_some_and(|m| names.measure(m).is_some())
                     || self.home.and_then(|t| names.column(t, name)).is_some()
                     || names.any_column(name).is_some()
-                    || self.declared.contains(&name.to_ascii_uppercase());
+                    || self.declared.contains(&name.name_key());
                 if !known {
                     self.diags.push(Raw::error(
                         "unknown-reference",
@@ -378,7 +378,7 @@ pub(crate) fn model_calendar(model: &bicraft_model::SemanticModel, name: &str) -
                 cs.iter().any(|c| {
                     c.get("name")
                         .and_then(|n| n.as_str())
-                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                        .is_some_and(|n| n.same_name(name))
                 })
             })
     })
@@ -395,7 +395,7 @@ pub(crate) fn model_function(model: &bicraft_model::SemanticModel, name: &str) -
             fs.iter().any(|f| {
                 f.get("name")
                     .and_then(|n| n.as_str())
-                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                    .is_some_and(|n| n.same_name(name))
             })
         })
 }
@@ -434,7 +434,7 @@ pub(crate) fn collect_declared_columns(expr: &Expr, out: &mut HashSet<String>) {
                 if declares_columns(name) {
                     for a in args.iter().flatten() {
                         if let Expr::Str { value, .. } = a {
-                            out.insert(value.to_ascii_uppercase());
+                            out.insert(value.name_key());
                         }
                     }
                 }
@@ -442,13 +442,13 @@ pub(crate) fn collect_declared_columns(expr: &Expr, out: &mut HashSet<String>) {
                     out.insert("VALUE".into());
                 }
                 if let Some(cols) = crate::info::info_columns(name) {
-                    out.extend(cols.iter().map(|(c, _)| c.to_ascii_uppercase()));
+                    out.extend(cols.iter().map(|(c, _)| c.name_key()));
                 }
                 if name.eq_ignore_ascii_case("COLUMNSTATISTICS") {
-                    out.extend(STATISTICS.iter().map(|c| c.to_ascii_uppercase()));
+                    out.extend(STATISTICS.iter().map(|c| c.name_key()));
                 }
                 if name.eq_ignore_ascii_case("LINEST") || name.eq_ignore_ascii_case("LINESTX") {
-                    out.extend(LINE.iter().map(|c| c.to_ascii_uppercase()));
+                    out.extend(LINE.iter().map(|c| c.name_key()));
                     // (as many as there are x: the arguments, but the table and y)
                     for i in 1..args.len() {
                         out.insert(format!("SLOPE{i}"));
@@ -538,11 +538,7 @@ pub(crate) fn resolve<'m>(
     table_is_var: bool,
     row_tables: &[&str],
 ) -> Resolved<'m> {
-    let is_declared = || {
-        scope
-            .declared
-            .is_some_and(|d| d.contains(&name.to_ascii_uppercase()))
-    };
+    let is_declared = || scope.declared.is_some_and(|d| d.contains(&name.name_key()));
     if let Some(t) = table {
         if table_is_var && names.table_at(t).is_none() {
             return Resolved::Local;

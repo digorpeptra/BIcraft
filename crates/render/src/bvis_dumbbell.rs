@@ -341,9 +341,10 @@ fn dumbbell(
             title: &tt.title,
             ink: &k.text,
             key: Key::Disc,
+            first: tt.first,
         };
         let items = keys.iter().map(|(n, c)| (n.as_str(), c.as_str()));
-        side_legend::draw(out, k, &s, items, &tt.g, (full, h), &|i| {
+        u.legend = side_legend::draw(out, k, &s, items, &tt.g, (full, h), &|i| {
             if i == 0 { Ink::Hollow } else { Ink::Plain }
         });
     }

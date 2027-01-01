@@ -1,5 +1,5 @@
 //! The totals and subtotals of a table or a matrix that could not be computed, for want of time or of memory,
-//! or because nothing computes them (docs/dev/drawing-limits.md "What was cut short").
+//! or because nothing computes them (docs/dev/render.md "A total that is not there").
 //!
 //! The renderer and the page add up the rows in the place of a total that is not there. That is the total
 //! where the value is a sum or a count of rows, over groups that share none, all of them there; anywhere else (an

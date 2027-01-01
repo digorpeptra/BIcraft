@@ -1,10 +1,11 @@
-//! Rows of a table as filters in the plan by blocks (`docs/dev/batch-evaluation.md`, "Rows as filters"): a row filters its table and
+//! Rows of a table as filters in the plan by blocks (`docs/dev/engine.md`, "Rows as filters"): a row filters its
+//! table and
 //! each table it leads to, by the key of each; where a table has no key, its rows are held as they are, and what reads the table
 //! starts from them.
 //!
 //! Role: evaluate dax-expression filter
 
-use super::super::super::RelOverride;
+use super::super::super::{Dir, RelOverride};
 use super::lists::Among;
 use super::*;
 
@@ -181,6 +182,9 @@ fn left(all: &HashSet<ColId>, gone: &HashSet<ColId>) -> Option<HashSet<ColId>> {
 
 /// Why filters that met are not told apart.
 const MET: &str = "a filter made of several of which a column is removed";
+
+/// Ways by which rows without a key filter another table that are followed together.
+const WAYS: usize = 8;
 
 /// Kinds of rows without a match that are followed one by one.
 const KINDS: Seam = Seam::new("batch::rows::KINDS", 16);
@@ -416,7 +420,7 @@ impl Run<'_, '_, '_> {
     }
 
     /// The code of `c` in each of the rows `rows` of `t`, which lead to one.
-    fn led_once(&mut self, base: &FCtx, t: TabId, c: ColId, rows: &Map) -> Out<Codes> {
+    pub(super) fn led_once(&mut self, base: &FCtx, t: TabId, c: ColId, rows: &Map) -> Out<Codes> {
         match self.led(base, t, c)? {
             Some(lut) => self.led_at(&lut, c, rows),
             None => refuse("a column that rows do not lead to one value of"),
@@ -683,8 +687,8 @@ impl Run<'_, '_, '_> {
     }
 
     /// `f` where the rows of a table without a key that filter `t` from another table are the lists of the values they lead to in
-    /// the table beside theirs, on the way to `t`: those of the rows that all the filters which reach them leave. `None`: none
-    /// does, or by a way that is not one relationship to one row.
+    /// the tables beside theirs, on each way to `t`: those of the rows that all the filters which reach them leave. `None`: none
+    /// does, by too many ways, or by several where `t` filters these rows too.
     pub(super) fn led_by_rows(&mut self, f: &Rc<Frame>, t: TabId) -> Out<Option<Rc<Frame>>> {
         let ctx = Rc::clone(&f.ctx);
         if ctx.rowed.is_empty() {
@@ -696,49 +700,65 @@ impl Run<'_, '_, '_> {
             return Ok(None);
         };
         let tabs = self.eng.tabs.len();
-        let (mut visited, mut seen, mut paths) = (vec![false; tabs], vec![false; tabs], Vec::new());
-        self.eng.walk(
-            &ctx.base,
-            t,
-            None,
-            &mut visited,
-            0,
-            Some(home),
-            &mut Vec::new(),
-            &mut paths,
-            &mut seen,
-        );
-        let [path] = paths.as_slice() else { return Ok(None) };
-        let Some(key) = path
-            .last()
-            .and_then(|(r, _)| self.eng.rels.get(*r))
-            .filter(|r| r.from_t == home && r.to_one && !r.from_one)
-            .map(|r| r.to)
-        else {
+        let mut ends: Vec<(usize, TabId)> = Vec::new();
+        if !self.ways_to(&ctx.base, t, home, &mut vec![false; tabs], &mut ends, 0) || ends.is_empty() {
             return Ok(None);
-        };
-        // (nothing is asked of rows by their own filters before it is sure that they lead to one value each)
-        if self.led(&ctx.base, home, key)?.is_none() {
+        }
+        // (each way takes these rows without the filters it comes from: told so where there is one way, or none of these)
+        if ends.len() > 1 && self.eng.reach(&ctx.base, home)?.get(t) == Some(&true) {
             return Ok(None);
+        }
+        ends.sort_unstable();
+        ends.dedup();
+        let mut keys: Vec<(usize, bool, ColId)> = Vec::with_capacity(ends.len());
+        for (r, beside) in &ends {
+            let Some(rel) = self.eng.rels.get(*r) else {
+                return Ok(None);
+            };
+            let from_home = rel.from_t == home && rel.to_t == *beside;
+            let (one, own_one, key) = match from_home {
+                true => (rel.to_one, rel.from_one, rel.to),
+                false => (rel.from_one, rel.to_one, rel.from),
+            };
+            // (nothing is asked of rows by their own filters before it is sure that they lead to one value each, or meet those of the
+            // other table by theirs)
+            if own_one || keys.iter().any(|(.., k)| *k == key) {
+                return Ok(None);
+            }
+            if one && (!from_home || self.led(&ctx.base, home, key)?.is_none()) {
+                return Ok(None);
+            }
+            keys.push((*r, one, key));
         }
         let Some((rows, cell)) = self.rows_filtering(f, home)? else {
             return Ok(None);
         };
-        let codes = self.led_once(&ctx.base, home, key, &Some(Arc::new(rows)))?;
-        let held = Tables {
-            rel: Rel {
-                n: codes.len(),
-                ..Rel::none()
-            },
-            cell: Some(Arc::new(cell)),
-            count: f.n,
-            of: None,
-            err: None,
-            order: Order::Same,
-        };
-        let cell = held.cell.clone();
-        let from = self.origin(home, &ctx.base.rels).less();
-        let made = self.listed_codes((key, HashSet::from([key])), codes, &cell, &held, f, Some(from))?;
+        let rows = Some(Arc::new(rows));
+        let mut lists = Vec::with_capacity(keys.len());
+        for (r, one, key) in &keys {
+            let (codes, cell) = match one {
+                true => (self.led_once(&ctx.base, home, *key, &rows)?, cell.clone()),
+                false => self.met_across((*r, home), &rows, &cell)?,
+            };
+            let held = Tables {
+                rel: Rel {
+                    n: codes.len(),
+                    ..Rel::none()
+                },
+                cell: Some(Arc::new(cell)),
+                count: f.n,
+                of: None,
+                err: None,
+                order: Order::Same,
+            };
+            let cell = held.cell.clone();
+            let from = self.origin(home, &ctx.base.rels).less();
+            let mut made =
+                self.listed_codes((*key, HashSet::from([*key])), codes, &cell, &held, f, Some(from))?;
+            // (a blank there is a value of the column, not what rows without a match lead to)
+            made.led = *one;
+            lists.push(made);
+        }
         // (the filters on that very column, and those that reach `t` by these rows alone, have kept their rows already)
         let (mut visited, mut beside) = (vec![false; tabs], vec![false; tabs]);
         if let Some(v) = visited.get_mut(home) {
@@ -755,7 +775,8 @@ impl Run<'_, '_, '_> {
             &mut Vec::new(),
             &mut beside,
         );
-        let mut done = HashSet::from([key]);
+        let keys: HashSet<ColId> = keys.iter().map(|(.., key)| *key).collect();
+        let mut done = keys.clone();
         let on = (ctx.by.iter().map(|b| b.col))
             .chain(ctx.when.iter().map(|w| w.col))
             .chain(ctx.among.iter().map(|a| a.col));
@@ -768,10 +789,89 @@ impl Run<'_, '_, '_> {
         let mut under = ctx.child();
         under.rowed.retain(|r| r.table != home);
         under.by.retain(|b| !done.contains(&b.col));
-        under.when.retain(|w| w.col == key || !done.contains(&w.col));
+        under
+            .when
+            .retain(|w| keys.contains(&w.col) || !done.contains(&w.col));
         under.among.retain(|a| !done.contains(&a.col));
-        under.among.push(made);
+        under.among.extend(lists);
         Ok(Some(Frame::new(f.n, Some((Rc::clone(f), None)), Rc::new(under))))
+    }
+
+    /// The ways by which a filter on the table `home` reaches `t`, as the store goes through them (`Engine::mask_from`): the last
+    /// relationship of each, and the table it comes to `home` from. `false`: there are too many.
+    fn ways_to(
+        &self,
+        base: &FCtx,
+        t: TabId,
+        home: TabId,
+        visited: &mut Vec<bool>,
+        out: &mut Vec<(usize, TabId)>,
+        depth: usize,
+    ) -> bool {
+        if depth >= super::super::super::MAX_FILTER_HOPS {
+            return true;
+        }
+        if let Some(v) = visited.get_mut(t) {
+            *v = true;
+        }
+        let mut few = true;
+        for r in 0..self.eng.rels.len() {
+            let (active, dir) = self.eng.rel_state(base, r);
+            let Some(rel) = self.eng.rels.get(r).filter(|_| active) else {
+                continue;
+            };
+            let other = match (rel.from_t == t, rel.to_t == t, dir) {
+                (_, _, Dir::None) => continue,
+                (true, ..) => rel.to_t,
+                (_, true, Dir::Both) => rel.from_t,
+                _ => continue,
+            };
+            if visited.get(other) != Some(&false) {
+                continue;
+            }
+            if other == home {
+                out.push((r, t));
+                few &= out.len() <= WAYS;
+            } else {
+                few = few && self.ways_to(base, other, home, visited, out, depth.saturating_add(1));
+            }
+            if !few {
+                break;
+            }
+        }
+        if let Some(v) = visited.get_mut(t) {
+            *v = false;
+        }
+        few
+    }
+
+    /// The values of the column at the other end of the relationship `r`, neither side of which has one row for a value, that the rows
+    /// `rows` of `home` have, and the cell of each.
+    fn met_across(&mut self, (r, home): (usize, TabId), rows: &Map, cell: &[u32]) -> Out<(Codes, Vec<u32>)> {
+        let Some(rel) = self.eng.rels.get(r) else {
+            return refuse("a relationship that is not there");
+        };
+        let from_home = rel.from_t == home;
+        let own = if from_home { rel.from } else { rel.to };
+        let own = self.codes_at((home, own), rows)?;
+        // (which values there are each of these)
+        let to = self.eng.rel_map(r, !from_home)?;
+        let mut all: Vec<(u32, u32)> = (0u32..)
+            .zip(to.iter())
+            .map(|(there, here)| (*here, there))
+            .collect();
+        all.retain(|(here, _)| *here != NONE);
+        pool::sort(&mut all);
+        self.step(to.len().saturating_add(own.len()), own.len().saturating_mul(8))?;
+        let (mut codes, mut cells) = (Vec::with_capacity(own.len()), Vec::with_capacity(own.len()));
+        for (k, c) in own.iter().zip(cell).looking() {
+            let from = all.partition_point(|(here, _)| here < k);
+            for (_, there) in all.iter().skip(from).take_while(|(here, _)| here == k) {
+                codes.push(*there);
+                cells.push(*c);
+            }
+        }
+        Ok((Arc::new(codes), cells))
     }
 
     /// Of pairs of a row of `t` and the row of `f` that sees it, those that all the filters but rows of a table without a key leave,

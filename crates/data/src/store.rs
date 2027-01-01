@@ -7,35 +7,45 @@
 //! | Bytes | Content |
 //! |---|---|
 //! | 16 | magic `BICRAFT-DATA` + four NUL bytes |
-//! | 4 | format version (1) |
-//! | 8 | length of the body |
-//! | n | the body, raw DEFLATE (RFC 1951) |
+//! | 4 | format version (2) |
+//! | 8 | length of the directory |
+//! | n | the directory, raw DEFLATE (RFC 1951) |
+//! | … | the pieces of every column, one after the other, raw DEFLATE each |
 //!
-//! The body: `refreshed_at` and `producer` (strings), a count and that many `(key, value)`
-//! string notes, a table count, then per table: name, fingerprint (`u64`, [`fingerprint`]),
+//! The directory: `refreshed_at` and `producer` (strings), a count and that many `(key, value)`
+//! string notes, the rows of a piece (`u32`), a table count, then per table: name, fingerprint (`u64`, [`fingerprint`]),
 //! origin, row count (`u64`), column count (`u32`), and per column its name, data type (`u8`)
-//! and one tagged value per row (0 blank, 1 `i64`, 2 double, 3 fixed decimal ×10 000, 4 date
-//! (double), 5 boolean, 6 text). Strings are a `u32` byte length and UTF-8. See
-//! `docs/formats/data-sources.md`, *bicraft data snapshot*.
+//! and, for each of its pieces, its bytes in the file and once decompressed (`u64` each). Strings are a `u32` byte
+//! length and UTF-8. The rows of a piece are in `pieces.rs`. See
+//! `docs/formats/data-sources.md`, *BIcraft data snapshot*.
 //!
-//! The file is written and read a piece at a time, and a column's rows are never one value for each cell: they are
-//! coded, or wait in a temporary file as the bytes the file has ([`StoredColumn::set_aside`]).
+//! Version 1, read still, had one compressed body: the same directory without pieces, each column followed by one tagged
+//! value per row (0 blank, 1 `i64`, 2 double, 3 fixed decimal ×10 000, 4 date (double), 5 boolean, 6 text).
+//!
+//! The pieces are made and read several at once, and a column's rows are never one value for each cell: they are
+//! coded, or wait in a temporary file as the bytes the file has ([`StoredColumn::set_aside`]). The rows of a table
+//! nobody wants are passed over.
 
-use std::io::{self, Read, Write};
+mod pieces;
+
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 
 use bicraft_env::aside::{FileBytes, Growing, SetAside};
 use bicraft_vertipaq::{CellRef, CodedColumn, GrowingColumn, Rows, TextRows};
 
+use self::pieces::Piece;
 use crate::{ColumnData, DataType, Error, Limits, TableData, value};
 
 const MAGIC: &[u8; 16] = b"BICRAFT-DATA\0\0\0\0";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+/// The version whose body is one piece.
+const WHOLE: u32 = 1;
 
-/// Rows whose bytes are made, or read back, at once.
+/// Rows of a piece.
 const PIECE: usize = if cfg!(test) { 7 } else { 1 << 16 };
 
-/// Bytes of the body given to the compressor, or taken from the file, at once.
+/// Bytes of the body of version 1 taken from the file at once.
 const BLOCK: usize = if cfg!(test) { 50 } else { 256 << 10 };
 
 /// A column of a refreshed table.
@@ -51,9 +61,22 @@ pub struct StoredColumn {
 enum Held {
     Coded(Arc<CodedColumn>),
     /// So many rows as the file has them, [`PIECE`] of them in each piece but the last.
-    Aside(usize, Arc<Vec<FileBytes>>),
+    Aside(usize, Arc<Vec<Pieces>>),
     /// So many rows that were left in the file ([`read_some`]).
     Left(usize),
+}
+
+/// Some pieces of a column one after the other, each told by its bytes there and once decompressed.
+#[derive(Debug)]
+struct Pieces {
+    bytes: FileBytes,
+    sizes: Vec<(u64, u64)>,
+}
+
+impl Pieces {
+    fn held(all: &[Pieces]) -> usize {
+        all.iter().fold(0, |n, p| n.saturating_add(p.bytes.held()))
+    }
 }
 
 impl StoredColumn {
@@ -82,13 +105,11 @@ impl StoredColumn {
         match &self.held {
             Held::Coded(c) => Ok(Arc::clone(c)),
             Held::Aside(rows, pieces) => {
-                let mut left = *rows;
                 let mut column = GrowingColumn::default();
-                for piece in pieces.iter() {
-                    let bytes = piece.read().map_err(|e| bad(&e.to_string()))?;
-                    let n = left.min(PIECE);
-                    read_cells(&mut Reader::of(&bytes), n, usize::MAX, &mut column)?;
-                    left = left.saturating_sub(n);
+                let mut left = *rows;
+                for some in pieces.iter() {
+                    let bytes = some.bytes.read().map_err(|e| bad(&e.to_string()))?;
+                    add_pieces(&bytes, &some.sizes, (&mut left, PIECE), usize::MAX, &mut column)?;
                 }
                 column.finish(&on_pool).map(Arc::new).map_err(refused)
             }
@@ -100,13 +121,13 @@ impl StoredColumn {
     pub fn heap_bytes(&self) -> usize {
         match &self.held {
             Held::Coded(c) => c.heap_bytes(),
-            Held::Aside(_, pieces) => pieces.iter().fold(0, |n, p| n.saturating_add(p.held())),
+            Held::Aside(_, pieces) => Pieces::held(pieces),
             Held::Left(_) => 0,
         }
     }
 
     /// Puts the rows in `aside`, as the bytes the file has. They stay as they are when the disk does not take them, and
-    /// when they take less than a byte each: those of few values are ten times as large in the file.
+    /// when they take less than a byte each: reading them back would save next to nothing.
     pub fn set_aside(&mut self, aside: &SetAside) -> Result<(), Error> {
         let Held::Coded(rows) = &self.held else {
             return Ok(());
@@ -116,56 +137,111 @@ impl StoredColumn {
             return Ok(());
         }
         let mut pieces = Vec::with_capacity(rows.len().div_ceil(PIECE));
-        // (several pieces made at once, then written: what the threads made does not pile up)
-        let mut from = 0usize;
-        while from < rows.len() {
-            if !aside.works() {
-                return Ok(());
-            }
-            let made = bicraft_scan::pool::map(TOGETHER, |i| {
-                let from = from.saturating_add(i.saturating_mul(PIECE));
-                let mut out = Vec::new();
-                put_cells(&mut out, rows, from, PIECE).map(|()| aside.keep(out))
+        let mut works = true;
+        each_piece(rows, &mut |some| {
+            works = works && aside.works();
+            let sizes = some.iter().map(Piece::sizes).collect();
+            let bytes: Vec<u8> = some.into_iter().flat_map(|p| p.bytes).collect();
+            pieces.push(Pieces {
+                bytes: aside.keep(bytes),
+                sizes,
             });
-            let made = made.ok_or_else(|| bad("the rows could not be set aside"))?;
-            for piece in made {
-                let piece = piece?;
-                pieces.extend((!piece.is_empty()).then_some(piece));
-            }
-            from = from.saturating_add(TOGETHER.saturating_mul(PIECE));
-        }
-        let left = pieces.iter().fold(0usize, |n, p| n.saturating_add(p.held()));
+            Ok(works)
+        })
+        .map_err(|e| match e {
+            WriteError::Rows(e) => e,
+            e => bad(&e.to_string()),
+        })?;
+        let left = Pieces::held(&pieces);
         // (in tests the pieces are too small for the file)
-        if aside.works() && (left < held || cfg!(test)) {
+        if aside.works() && works && (left < held || cfg!(test)) {
             self.held = Held::Aside(rows.len(), Arc::new(pieces));
         }
         Ok(())
     }
 
-    fn write(&self, out: &mut impl Write) -> Result<(), WriteError> {
+    /// Writes the pieces to `out`; gives the bytes of each, there and once decompressed.
+    fn write(&self, out: &mut Growing) -> Result<Vec<(u64, u64)>, WriteError> {
+        let mut sizes = Vec::with_capacity(self.len().div_ceil(PIECE));
         match &self.held {
-            Held::Coded(rows) => {
-                let mut bytes = Vec::new();
-                for from in (0..rows.len()).step_by(PIECE) {
-                    bytes.clear();
-                    put_cells(&mut bytes, rows, from, PIECE)?;
-                    out.write_all(&bytes)?;
+            Held::Coded(rows) => each_piece(rows, &mut |some| {
+                // (a column of many rows takes seconds)
+                bicraft_env::deadline::check()?;
+                for p in some {
+                    sizes.push(p.sizes());
+                    out.put(&p.bytes)?;
                 }
-                Ok(())
+                Ok(true)
+            })?,
+            Held::Aside(_, pieces) => {
+                for p in pieces.iter() {
+                    bicraft_env::deadline::check()?;
+                    sizes.extend_from_slice(&p.sizes);
+                    out.put(&p.bytes.read()?)?;
+                }
             }
-            Held::Aside(_, pieces) => pieces.iter().try_for_each(|piece| {
-                let bytes = piece.read()?;
-                Ok(out.write_all(&bytes)?)
-            }),
-            Held::Left(_) => Err(left_there(&self.name).into()),
+            Held::Left(_) => return Err(left_there(&self.name).into()),
+        }
+        Ok(sizes)
+    }
+}
+
+/// Gives `to` the pieces of `rows`, some of them at a time, made by as many threads: what these made does not pile up.
+/// `false` ends it.
+fn each_piece(
+    rows: &CodedColumn,
+    to: &mut dyn FnMut(Vec<Piece>) -> io::Result<bool>,
+) -> Result<(), WriteError> {
+    let count = rows.len().div_ceil(PIECE);
+    for first in (0..count).step_by(TOGETHER) {
+        let made = bicraft_scan::pool::map(TOGETHER.min(count.saturating_sub(first)), |i| {
+            pieces::pack(rows, first.saturating_add(i).saturating_mul(PIECE), PIECE)
+        });
+        let made = made.ok_or_else(|| bad("the rows could not be compressed"))?;
+        if !to(made.into_iter().collect::<Result<_, _>>()?)? {
+            break;
         }
     }
+    Ok(())
+}
+
+/// Appends to `column` the rows of the pieces that `bytes` are, of these `sizes` there and once decompressed, every one of
+/// `of` rows but the last, `left` being those still to come.
+fn add_pieces(
+    bytes: &[u8],
+    sizes: &[(u64, u64)],
+    (left, of): (&mut usize, usize),
+    cell: usize,
+    column: &mut GrowingColumn,
+) -> Result<(), Error> {
+    let before = *left;
+    let rows = |i: usize| before.saturating_sub(i.saturating_mul(of)).min(of);
+    let mut some = Vec::with_capacity(sizes.len());
+    let mut rest = bytes;
+    for (there, raw) in sizes {
+        let there = usize::try_from(*there).map_err(|_| bad("truncated"))?;
+        let (piece, after) = rest.split_at_checked(there).ok_or_else(|| bad("truncated"))?;
+        some.push((piece, *raw));
+        rest = after;
+    }
+    let made = bicraft_scan::pool::map(some.len(), |i| {
+        let (bytes, raw) = some.get(i).copied().unwrap_or_default();
+        pieces::unpack(bytes, raw, rows(i), cell)
+    });
+    for piece in made.ok_or_else(|| bad("the rows could not be read"))? {
+        piece?.append_to(column)?;
+    }
+    *left = before.saturating_sub(some.len().saturating_mul(of));
+    Ok(())
 }
 
 /// The smallest column worth a place in a temporary file.
 const LEAST_ASIDE: usize = if cfg!(test) { 1 } else { 1 << 20 };
 
-/// Pieces of a column made side by side.
+/// The most rows a file may say a piece has: as many threads hold one each.
+const MAX_PIECE: usize = 1 << 20;
+
+/// Pieces of a column made, or read, side by side.
 const TOGETHER: usize = 16;
 
 /// Runs tasks on the scan pool.
@@ -346,12 +422,9 @@ fn put_str(out: &mut Vec<u8>, s: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// The bytes of `n` rows of `rows` from `from` on.
-fn put_cells(out: &mut Vec<u8>, rows: &CodedColumn, from: usize, n: usize) -> Result<(), Error> {
-    let n = n.min(rows.len().saturating_sub(from));
-    out.reserve(n.saturating_mul(9));
-    let mut codes = vec![0u32; n];
-    rows.codes().copy_to(from, &mut codes);
+/// The tagged cells of the values of `rows` that `codes` name.
+fn put_cells(out: &mut Vec<u8>, rows: &CodedColumn, codes: &[u32]) -> Result<(), Error> {
+    out.reserve(codes.len().saturating_mul(9));
     let number = |tag: u8, bits: [u8; 8]| {
         let mut cell = [tag; 9];
         if let Some((_, to)) = cell.split_first_mut() {
@@ -360,7 +433,7 @@ fn put_cells(out: &mut Vec<u8>, rows: &CodedColumn, from: usize, n: usize) -> Re
         cell
     };
     for code in codes {
-        match rows.value(code).unwrap_or(CellRef::Null) {
+        match rows.value(*code).unwrap_or(CellRef::Null) {
             CellRef::Null => out.push(0),
             CellRef::Int(n) => out.extend_from_slice(&number(1, n.to_le_bytes())),
             CellRef::Real(x) => out.extend_from_slice(&number(2, x.to_bits().to_le_bytes())),
@@ -374,79 +447,6 @@ fn put_cells(out: &mut Vec<u8>, rows: &CodedColumn, from: usize, n: usize) -> Re
         }
     }
     Ok(())
-}
-
-/// Compresses what is written to it, a block at a time: the bytes [`miniz_oxide::deflate::compress_to_vec`] gives of
-/// all of it.
-struct Packer {
-    out: Growing,
-    state: Box<miniz_oxide::deflate::core::CompressorOxide>,
-    waiting: Vec<u8>,
-    /// Bytes given to it.
-    taken: usize,
-}
-
-impl Packer {
-    fn new(out: Growing) -> Self {
-        use miniz_oxide::deflate::core::{CompressorOxide, create_comp_flags_from_zip_params};
-        Packer {
-            out,
-            state: Box::new(CompressorOxide::new(create_comp_flags_from_zip_params(6, 0, 0))),
-            waiting: Vec::with_capacity(BLOCK),
-            taken: 0,
-        }
-    }
-
-    fn pack(&mut self, last: bool) -> io::Result<()> {
-        use miniz_oxide::deflate::core::{TDEFLFlush, TDEFLStatus, compress_to_output};
-        // (a column of many rows takes seconds)
-        bicraft_env::deadline::check()?;
-        let (out, mut failed) = (&mut self.out, None);
-        let flush = if last {
-            TDEFLFlush::Finish
-        } else {
-            TDEFLFlush::None
-        };
-        let (status, taken) = compress_to_output(&mut self.state, &self.waiting, flush, |bytes| {
-            match out.put(bytes) {
-                Ok(()) => true,
-                Err(e) => {
-                    failed = Some(e);
-                    false
-                }
-            }
-        });
-        if let Some(e) = failed {
-            return Err(e);
-        }
-        let ended = if last {
-            TDEFLStatus::Done
-        } else {
-            TDEFLStatus::Okay
-        };
-        if status != ended || taken != self.waiting.len() {
-            return Err(io::Error::other("the rows could not be compressed"));
-        }
-        self.waiting.clear();
-        Ok(())
-    }
-}
-
-impl Write for Packer {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let taken = bytes.len().min(BLOCK.saturating_sub(self.waiting.len()));
-        self.waiting
-            .extend_from_slice(bytes.get(..taken).unwrap_or_default());
-        self.taken = self.taken.saturating_add(taken);
-        if self.waiting.len() >= BLOCK {
-            self.pack(false)?;
-        }
-        Ok(taken)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 /// The file of a snapshot, made and not written yet.
@@ -479,14 +479,15 @@ impl Packed {
 }
 
 /// Makes the file of `snap`, its body where `body` puts it. `goes_on` is asked before each column: `false` stops it
-/// with [`WriteError::Stopped`]. A body of more than `most` bytes, which would not be read again, is refused.
+/// with [`WriteError::Stopped`]. Rows of more than `most` bytes once decompressed, which would not be read again, are refused.
 pub fn pack(
     snap: &Snapshot,
     body: Growing,
     most: usize,
     goes_on: &dyn Fn() -> bool,
 ) -> Result<Packed, WriteError> {
-    let mut body = Packer::new(body);
+    let mut body = body;
+    let mut taken = 0u64;
     let mut some = Vec::new();
     put_str(&mut some, &snap.refreshed_at)?;
     put_str(&mut some, &snap.producer)?;
@@ -495,6 +496,7 @@ pub fn pack(
         put_str(&mut some, k)?;
         put_str(&mut some, v)?;
     }
+    some.extend_from_slice(&(PIECE as u32).to_le_bytes());
     some.extend_from_slice(&(snap.tables.len() as u32).to_le_bytes());
     for t in &snap.tables {
         put_str(&mut some, &t.name)?;
@@ -508,22 +510,26 @@ pub fn pack(
             }
             put_str(&mut some, &c.name)?;
             some.push(type_code(c.data_type));
-            body.write_all(&some)?;
-            some.clear();
-            c.write(&mut body)?;
-            if body.taken > most {
+            for (there, raw) in c.write(&mut body)? {
+                some.extend_from_slice(&there.to_le_bytes());
+                some.extend_from_slice(&raw.to_le_bytes());
+                taken = taken.saturating_add(raw);
+            }
+            if taken > most as u64 {
                 let what = format!("the rows take more than {} GiB", most >> 30);
                 return Err(Error::LimitExceeded(what).into());
             }
         }
     }
-    body.write_all(&some)?;
-    body.pack(true)?;
-    let body = body.out.finish()?;
+    let directory = miniz_oxide::deflate::compress_to_vec(&some, 6);
     let mut head = MAGIC.to_vec();
     head.extend_from_slice(&VERSION.to_le_bytes());
-    head.extend_from_slice(&(body.len() as u64).to_le_bytes());
-    Ok(Packed { head, body })
+    head.extend_from_slice(&(directory.len() as u64).to_le_bytes());
+    head.extend_from_slice(&directory);
+    Ok(Packed {
+        head,
+        body: body.finish()?,
+    })
 }
 
 /// The file bytes of `snap`.
@@ -562,9 +568,11 @@ pub fn read_head(mut r: impl Read) -> Option<Head> {
     let mut start = [0u8; 28];
     r.read_exact(&mut start).ok()?;
     let mut h = Reader::of(&start);
-    if h.take(MAGIC.len()).ok()? != MAGIC || h.u32().ok()? != VERSION {
+    if h.take(MAGIC.len()).ok()? != MAGIC || ![VERSION, WHOLE].contains(&h.u32().ok()?) {
         return None;
     }
+    // (the directory, or the body of version 1, which starts alike)
+    let mut r = r.take(h.u64().ok()?);
     let mut packed = Vec::new();
     let mut limit = 64usize << 10;
     while limit <= MAX_HEAD {
@@ -884,14 +892,14 @@ fn read_cells(r: &mut Reader<'_>, rows: usize, cell: usize, column: &mut Growing
 /// the rows of a table, `max_columns` its columns, `max_cell_bytes` a text).
 pub fn read_snapshot(bytes: &[u8], limits: &Limits) -> Result<Snapshot, Error> {
     limits.check_bytes(bytes.len(), "bicraft data file")?;
-    read_some(bytes, limits, &|_| true, &mut |_| Ok(()))
+    read_some(io::Cursor::new(bytes), limits, &|_| true, &mut |_| Ok(()))
 }
 
 /// [`read_snapshot`] of the file that `from` starts, a piece at a time, with the rows of the tables whose names are
 /// `wanted`: those of the others are left there, their columns and their number told. `read` gets each table
 /// wanted once its rows are there, before the next one's are read.
 pub fn read_some(
-    mut from: impl Read,
+    mut from: impl Read + Seek,
     limits: &Limits,
     wanted: &dyn Fn(&str) -> bool,
     read: &mut dyn FnMut(&mut StoredTable) -> Result<(), Error>,
@@ -907,9 +915,12 @@ pub fn read_some(
         return Err(bad("not a bicraft data file (refresh again)"));
     }
     let version = head.u32()?;
-    if version != VERSION {
+    if version == VERSION {
+        return read_pieces(from, head.u64()?, limits, wanted, read);
+    }
+    if version != WHOLE {
         return Err(bad(&format!(
-            "format version {version} (this bicraft reads version {VERSION}): refresh again"
+            "format version {version} (this bicraft reads versions {WHOLE} and {VERSION}): refresh again"
         )));
     }
     let mut r = Reader::inflating(&mut from, head.u64()?, limits.max_bytes);
@@ -965,6 +976,123 @@ pub fn read_some(
         tables.push(table);
     }
     if !r.ended()? {
+        return Err(bad("trailing bytes"));
+    }
+    Ok(Snapshot {
+        refreshed_at,
+        producer,
+        notes,
+        tables,
+    })
+}
+
+/// The most of a directory once decompressed: pieces of sixteen bytes each, for more columns than any model has.
+const MAX_DIRECTORY: usize = 1 << 30;
+
+/// [`read_some`] of a file of version 2 whose first bytes were read, its directory being of `directory` bytes.
+fn read_pieces(
+    mut from: impl Read + Seek,
+    directory: u64,
+    limits: &Limits,
+    wanted: &dyn Fn(&str) -> bool,
+    read: &mut dyn FnMut(&mut StoredTable) -> Result<(), Error>,
+) -> Result<Snapshot, Error> {
+    let damaged = |e: io::Error| bad(&e.to_string());
+    let some = |from: &mut dyn Read, n: u64| {
+        let mut bytes = Vec::new();
+        from.take(n).read_to_end(&mut bytes).map_err(damaged)?;
+        match bytes.len() as u64 == n {
+            true => Ok(bytes),
+            false => Err(bad("truncated")),
+        }
+    };
+    let packed = some(&mut from, directory)?;
+    let most = limits.max_bytes.min(MAX_DIRECTORY);
+    let inflated = miniz_oxide::inflate::decompress_to_vec_with_limit(&packed, most).map_err(|_| {
+        Error::LimitExceeded(format!(
+            "bicraft data file: directory over {most} bytes or corrupt"
+        ))
+    })?;
+    drop(packed);
+    let mut r = Reader::of(&inflated);
+    let cell = limits.max_cell_bytes;
+    let Head {
+        refreshed_at,
+        producer,
+        notes,
+    } = head_of(&mut r, cell)?;
+    let of = r.u32()? as usize;
+    if of == 0 || of > MAX_PIECE {
+        return Err(bad("the rows of a piece"));
+    }
+    let tables_n = r.u32()? as usize;
+    if tables_n > 100_000 {
+        return Err(bad("too many tables"));
+    }
+    let mut at = from.stream_position().map_err(damaged)?;
+    let end = from.seek(SeekFrom::End(0)).map_err(damaged)?;
+    let mut room = limits.max_bytes as u64;
+    let mut tables = Vec::with_capacity(tables_n.min(1024));
+    for _ in 0..tables_n {
+        let name = r.string(cell)?;
+        let fingerprint = r.u64()?;
+        let origin = r.string(cell)?;
+        let rows = usize::try_from(r.u64()?).map_err(|_| bad("row count"))?;
+        limits.check_rows(rows).map_err(|_| {
+            Error::LimitExceeded(format!("bicraft data file: table '{name}' has {rows} rows"))
+        })?;
+        let cols_n = r.u32()? as usize;
+        limits.check_columns(cols_n)?;
+        let wanted = wanted(&name);
+        let mut columns = Vec::new();
+        for _ in 0..cols_n {
+            let cname = r.string(cell)?;
+            let data_type = type_of(r.u8()?).ok_or_else(|| bad("data type"))?;
+            let mut sizes = Vec::new();
+            let start = at;
+            for _ in 0..rows.div_ceil(of) {
+                let (there, raw) = (r.u64()?, r.u64()?);
+                at = at
+                    .checked_add(there)
+                    .filter(|at| *at <= end)
+                    .ok_or_else(|| bad("truncated"))?;
+                room = room.checked_sub(raw).ok_or_else(|| {
+                    let most = limits.max_bytes;
+                    Error::LimitExceeded(format!("bicraft data file: rows over {most} bytes"))
+                })?;
+                sizes.push((there, raw));
+            }
+            let held = if wanted {
+                from.seek(SeekFrom::Start(start)).map_err(damaged)?;
+                let mut column = GrowingColumn::default();
+                let mut left = rows;
+                for sizes in sizes.chunks(TOGETHER) {
+                    let there = sizes.iter().fold(0u64, |n, (there, _)| n.saturating_add(*there));
+                    let bytes = some(&mut from, there)?;
+                    add_pieces(&bytes, sizes, (&mut left, of), cell, &mut column)?;
+                }
+                Held::Coded(Arc::new(column.finish(&on_pool).map_err(refused)?))
+            } else {
+                Held::Left(rows)
+            };
+            columns.push(StoredColumn {
+                name: cname,
+                data_type,
+                held,
+            });
+        }
+        let mut table = StoredTable {
+            name,
+            fingerprint,
+            origin,
+            columns: checked(columns)?,
+        };
+        if wanted {
+            read(&mut table)?;
+        }
+        tables.push(table);
+    }
+    if !r.ended()? || at != end {
         return Err(bad("trailing bytes"));
     }
     Ok(Snapshot {
@@ -1179,7 +1307,7 @@ mod tests {
         }
         let packed = miniz_oxide::deflate::compress_to_vec(&body, 6);
         let mut out = MAGIC.to_vec();
-        out.extend_from_slice(&VERSION.to_le_bytes());
+        out.extend_from_slice(&WHOLE.to_le_bytes());
         out.extend_from_slice(&(packed.len() as u64).to_le_bytes());
         out.extend_from_slice(&packed);
         out
@@ -1190,14 +1318,12 @@ mod tests {
         format!("{:?}", t.columns.iter().map(of).collect::<Vec<_>>())
     }
 
-    /// G438: the bytes are those of the file made whole, whether the rows are held or were set aside, and
-    /// a disk that takes nothing loses nothing.
+    /// G438: the bytes are the same whether the rows are held or were set aside, and a disk that takes nothing loses nothing.
     #[test]
-    fn a_file_written_a_piece_at_a_time_is_the_same_to_the_byte() {
+    fn a_file_written_from_rows_set_aside_is_the_same_to_the_byte() {
         let dir = crate::tempdir::TempDir::new("snapshot-aside");
         for snap in [sample(), long()] {
-            let want = made_whole(&snap);
-            assert!(write_snapshot(&snap).unwrap() == want);
+            let want = write_snapshot(&snap).unwrap();
             for (dir, taken) in [(dir.to_path_buf(), true), (dir.join("not there"), false)] {
                 // (pieces so small stay in memory: a column is set aside all the same)
                 let aside = SetAside::new(dir, 0);
@@ -1220,14 +1346,39 @@ mod tests {
         }
     }
 
+    /// G438: a file written before the rows were in pieces gives the rows one written now does, and so does its head.
+    #[test]
+    fn a_file_of_the_first_version_is_read_still() {
+        for snap in [sample(), long()] {
+            for bytes in [made_whole(&snap), write_snapshot(&snap).unwrap()] {
+                let back = read_snapshot(&bytes, &Limits::default()).unwrap();
+                assert_eq!(back.tables.len(), snap.tables.len());
+                for (t, was) in back.tables.iter().zip(&snap.tables) {
+                    assert_eq!((&t.name, t.fingerprint), (&was.name, was.fingerprint));
+                    assert_eq!(cells(t), cells(was));
+                    for (c, was) in t.columns.iter().zip(&was.columns) {
+                        // (to the code: what is made of the rows is then the same too)
+                        assert!(c.rows().unwrap().codes().to_vec() == was.rows().unwrap().codes().to_vec());
+                    }
+                }
+                assert_eq!(read_head(&bytes[..]).unwrap().notes, snap.notes);
+            }
+        }
+    }
+
     /// G916: a table left in the file is told, its rows are not there, and the others are as if it had been read.
     #[test]
     fn the_tables_not_wanted_are_left_in_the_file() {
         let snap = long();
-        let bytes = write_snapshot(&snap).unwrap();
-        let mut met = Vec::new();
         let odd = |name: &str| name.as_bytes().last().is_some_and(|b| b % 2 == 1);
-        let some = read_some(&bytes[..], &Limits::default(), &odd, &mut |t| {
+        for bytes in [made_whole(&snap), write_snapshot(&snap).unwrap()] {
+            left_there_told(&snap, &bytes, &odd);
+        }
+    }
+
+    fn left_there_told(snap: &Snapshot, bytes: &[u8], odd: &dyn Fn(&str) -> bool) {
+        let mut met = Vec::new();
+        let some = read_some(io::Cursor::new(bytes), &Limits::default(), odd, &mut |t| {
             met.push(t.name.clone());
             Ok(())
         })
@@ -1259,7 +1410,10 @@ mod tests {
         let bytes = write_snapshot(&s).unwrap();
         let head = read_head(&bytes[..]).unwrap();
         assert_eq!((&head.refreshed_at, &head.notes), (&s.refreshed_at, &s.notes));
-        for n in (0..bytes.len()).step_by(997) {
+        // (what follows the directory is not read)
+        let directory = u64::from_le_bytes(*bytes[20..].first_chunk().unwrap()) as usize;
+        assert_eq!(read_head(&bytes[..28 + directory]), Some(head));
+        for n in (0..28 + directory).step_by(997) {
             assert_eq!(read_head(&bytes[..n]), None, "truncated at {n}");
         }
         // damaged anywhere: an answer or none, never a panic
@@ -1280,7 +1434,12 @@ mod tests {
 
     #[test]
     fn hostile_files_are_errors() {
-        let bytes = write_snapshot(&sample()).unwrap();
+        for bytes in [made_whole(&sample()), write_snapshot(&sample()).unwrap()] {
+            hostile(&bytes);
+        }
+    }
+
+    fn hostile(bytes: &[u8]) {
         // every truncation and many single-byte corruptions fail cleanly
         for n in 0..bytes.len() {
             assert!(
@@ -1291,7 +1450,7 @@ mod tests {
         let mut seed = 12345u32;
         for _ in 0..2000 {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
-            let mut b = bytes.clone();
+            let mut b = bytes.to_vec();
             let i = (seed as usize >> 4) % b.len();
             b[i] ^= (seed >> 24) as u8 | 1;
             let _ = read_snapshot(&b, &Limits::default());
@@ -1301,10 +1460,10 @@ mod tests {
             ..Limits::default()
         };
         assert!(matches!(
-            read_snapshot(&bytes, &tiny),
+            read_snapshot(bytes, &tiny),
             Err(Error::LimitExceeded(_))
         ));
-        let mut wrong = bytes.clone();
+        let mut wrong = bytes.to_vec();
         wrong[16] = 9;
         let e = read_snapshot(&wrong, &Limits::default()).unwrap_err();
         assert!(e.to_string().contains("version 9"), "{e}");

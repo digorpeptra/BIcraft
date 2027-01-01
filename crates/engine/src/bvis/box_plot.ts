@@ -151,6 +151,9 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         nothing(cuts, false);
         return prims;
     }
+    if (out) {
+        out.things = boxes.length;
+    }
     const shape = optChoice(o, "box", "shape", SHAPES);
     if (shape === "ranges") {
         return ranges(d, o, k, boxes, fill, w, h, out);

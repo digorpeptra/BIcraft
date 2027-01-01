@@ -159,6 +159,9 @@ pub struct FunctionImport {
     pub returns: Returns,
     /// The entity set its entities belong to (`EntitySet`), when the metadata names one.
     pub entity_set: Option<String>,
+    /// The overloads this one stands for (`FunctionOverloads = false`); none when it is a function of the
+    /// service.
+    pub overloads: Vec<FunctionImport>,
 }
 
 /// What `$metadata` says.
@@ -312,7 +315,7 @@ pub fn parse(xml: &str) -> Result<Metadata, String> {
     // return type), one per overload
     type RawFunction = (Vec<(String, String, bool, bool)>, Option<String>);
     let mut functions: HashMap<String, Vec<RawFunction>> = HashMap::new();
-    // v4 bound functions and actions: the qualified name, the function's parameters (the first
+    // bound functions and actions: the qualified name, the function's parameters (the first
     // is what it is bound to) and return type, whether it is an action
     let mut bound: Vec<(String, RawFunction, bool)> = Vec::new();
     for schema in doc
@@ -611,6 +614,7 @@ pub fn parse(xml: &str) -> Result<Metadata, String> {
                             params: params.iter().take(MAX_PARAMS).map(parameter).collect(),
                             returns: returns(name, ret.as_deref()),
                             entity_set: entity_set.clone(),
+                            overloads: Vec::new(),
                         });
                     }
                 }
@@ -620,13 +624,20 @@ pub fn parse(xml: &str) -> Result<Metadata, String> {
                         .attributes()
                         .any(|a| a.name() == "HttpMethod" && a.value().eq_ignore_ascii_case("GET"))
                         || attr(&f, "IsSideEffecting") == Some("false");
-                    if get {
+                    if attr(&f, "IsBindable") == Some("true") && bound.len() < MAX_FUNCTIONS {
+                        // v3 (`[MS-ODATA]` 2.2.1.4): called on what its first parameter names, its name
+                        // after its container's (2.2.3.1, `functionFQName`)
+                        let own = attr(c, "Name").map_or_else(|| name.to_string(), |c| format!("{c}.{name}"));
+                        let ret = attr(&f, "ReturnType").map(str::to_string);
+                        bound.push((own, (raw_params(f), ret), !get));
+                    } else if get {
                         imports.push(FunctionImport {
                             name: name.to_string(),
                             bound: None,
                             params: raw_params(f).iter().take(MAX_PARAMS).map(parameter).collect(),
                             returns: returns(name, attr(&f, "ReturnType")),
                             entity_set,
+                            overloads: Vec::new(),
                         });
                     } else {
                         actions.push(name.to_string());
@@ -745,6 +756,7 @@ pub fn parse(xml: &str) -> Result<Metadata, String> {
                 params: all,
                 returns,
                 entity_set,
+                overloads: Vec::new(),
             });
         }
     }

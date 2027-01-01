@@ -3,7 +3,7 @@
 `cargo xtask dist` builds BIcraft's two release binaries and packs them into versioned archives,
 on this machine:
 
-- `bicraft` (`bicraft.exe`), the desktop app (`apps/bicraft-desktop`, [desktop.md](desktop.md));
+- `bicraft` (`bicraft.exe`), the desktop app (`apps/bicraft-desktop`, [interface.md](interface.md));
 - `bicraft-cli` (`bicraft-cli.exe`), the command-line tool and MCP server (`apps/bicraft-cli`,
   [mcp.md](mcp.md)).
 
@@ -22,7 +22,7 @@ What only Power BI Desktop can show is seen first, in one sitting on Windows:
    take it from there; `bicraft-cli --version` prints it with the git commit the binary was built
    from, `bicraft --version` prints `bicraft <version>`.
 2. Before the release, on an idle machine, compare the window's speed with the previous release's:
-   `cargo xtask ui-speed --base <its commit or tag>` ([ui-perf.md](ui-perf.md#comparing-two-builds)),
+   `cargo xtask ui-speed --base <its commit or tag>` ([checks.md](checks.md#comparing-two-builds)),
    and look into every measure marked `SLOWER` (`--runs 5` to confirm one).
 3. On Windows, from the repository:
 
@@ -53,7 +53,7 @@ on Apple silicon, `x86_64-apple-darwin` on Intel). The maintainers have no Mac, 
 licence rules out building macOS binaries on other hardware, so the macOS archives are built only
 by the release workflow on GitHub's macOS runners ([below](#github-release-workflow)).
 
-Every release `bicraft-cli` embeds the browser app ([webui.md](webui.md)): `cargo xtask dist`
+Every release `bicraft-cli` embeds the browser app ([interface.md](interface.md#building-and-embedding)): `cargo xtask dist`
 first runs `cargo xtask webui` (needs the `wasm32-unknown-unknown` target and the wasm-bindgen
 CLI of Cargo.lock's version, `BICRAFT_WEBUI_TOOLS`), or takes a bundle with `--webui DIR`,
 builds with `BICRAFT_WEBUI_DIR` and `BICRAFT_REQUIRE_WEBUI=1`, and refuses a binary whose
@@ -85,18 +85,18 @@ Each archive holds one folder, `bicraft-<version>-<os>-<arch>/` (`windows-x64`, 
 | `bicraft-cli.exe` | the CLI and MCP server |
 | `install.ps1` | from `packaging/windows/`: copies both programs to `%LOCALAPPDATA%\bicraft\bin` (or `-Destination DIR`), runs `bicraft-cli.exe --version`, and prints how to add the folder to `PATH` and register the MCP server. It never changes `PATH`, the registry or client configurations, and does not run `--register`. |
 | `README.md` | generated: version line, requirements, contents, install, MCP client configuration, checksum check |
-| `docs/dev/mcp.md` | MCP tools reference and client configuration (this repository's file) |
+| `docs/mcp.md`, `docs/commands.md` | the pages for agents ([mcp.md](../agents/mcp.md), [commands.md](../agents/commands.md)); a link to a page that is not in the archive leads to this version in the public repository |
 | `visuals/` | BIcraft's Power BI visuals (below) |
 | `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, `licenses/`, `THIRD_PARTY_CRATES.md` | the licences and notices (below) |
 
 **Windows, portable** (`bicraft-<version>-windows-x64-portable.zip`, built by `release.yml`
 only): the same files plus an empty `portable` next to the programs, so they keep their
-settings, journals and cache in a `data` folder beside them ([desktop.md](desktop.md#where-settings-live)).
+settings, journals and cache in a `data` folder beside them ([interface.md](interface.md#where-settings-live)).
 It is listed in `SHA256SUMS` with the other archives.
 
 **Bill of materials** (`bicraft-<version>.cdx.json`, built by `release.yml` only): the CycloneDX
 1.5 SBOM of `bicraft` and `bicraft-cli` that `cargo xtask sbom` writes from the tagged tree, dated
-by its commit ([ci.md](ci.md#assets-and-dependencies)); listed in `SHA256SUMS` too.
+by its commit ([checks.md](checks.md#assets-and-dependencies)); listed in `SHA256SUMS` too.
 
 **Linux** (`bicraft-<version>-linux-x64.tar.gz`), laid out as an installation prefix:
 
@@ -109,7 +109,7 @@ by its commit ([ci.md](ci.md#assets-and-dependencies)); listed in `SHA256SUMS` t
 | `share/icons/hicolor/<size>/apps/io.github.digorpeptra.bicraft.png` | the app icon at 16, 24, 32, 48, 64, 128 and 256 px, drawn by `dist` from `assets/logo/bicraft-icon.svg`, at 16 and 24 px from `bicraft-icon-small.svg` (as the icon the Windows executable embeds); `scalable/apps/io.github.digorpeptra.bicraft.svg` is the first file |
 | `share/mime/packages/io.github.digorpeptra.bicraft.xml` | the file types the app opens (`packaging/linux/bicraft-mime.xml`): `application/x-pbix` (`*.pbix`, a ZIP), `application/x-pbit` (`*.pbit`, a ZIP), `application/x-pbip` (`*.pbip`, JSON) |
 | `share/metainfo/io.github.digorpeptra.bicraft.metainfo.xml` | the AppStream metadata (`packaging/linux/bicraft.metainfo.xml`, the release version filled in by `dist`) |
-| `share/doc/bicraft/` | `README.md` (generated, as on Windows), `mcp.md` (the MCP reference), `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, `licenses/`, `THIRD_PARTY_CRATES.md` |
+| `share/doc/bicraft/` | `README.md` (generated, as on Windows), `mcp.md` and `commands.md` (as on Windows), `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, `licenses/`, `THIRD_PARTY_CRATES.md` |
 | `share/bicraft/visuals/` | BIcraft's Power BI visuals (below) |
 
 `io.github.digorpeptra.bicraft` is the app's freedesktop id, after the public repository
@@ -128,7 +128,7 @@ checked, as are the nine Ubuntu packages of the libraries). The same files give 
 listed in `SHA256SUMS`; the runtime and each library are components of the bill of materials. The
 smoke test needs the system's libX11 (`libx11-6`) to load them, and for the window, skipped without
 `Xvfb`, also `xvfb`, `libx11-xcb1`, `libegl1` and `libgl1-mesa-dri`. How `AppRun` picks the program, the libraries and the FUSE fallback:
-[desktop.md](desktop.md#the-appimage).
+[interface.md](interface.md#linux-and-the-appimage).
 
 **macOS** (`bicraft-<version>-macos-arm64.tar.gz`, `bicraft-<version>-macos-x64.tar.gz`): the
 Linux layout without the freedesktop files: `bin/bicraft`, `bin/bicraft-cli`, `share/doc/bicraft/`
@@ -229,7 +229,7 @@ creates a **draft** release for the tag; a maintainer publishes it.
 
 ## crates.io
 
-`bicraft-cli` and the 43 library crates it uses are publishable to crates.io, all at the
+Nothing is published there yet. `bicraft-cli` and the 43 library crates it uses are publishable to crates.io, all at the
 workspace version (the internal dependencies in the workspace `Cargo.toml` carry it next to
 their `path`; move both together). `bicraft-desktop`, `bicraft-ui`, `bicraft-web`, `xtask` and
 `fuzz/` set `publish = false`, and no published crate depends on them. Packages leave out
@@ -308,7 +308,7 @@ container image still builds its own static musl `bicraft-cli` ([kubernetes.md](
 The desktop app needs a graphical session at run time: Wayland or X11 with libxkbcommon, and a
 Vulkan or OpenGL (EGL) driver, which it loads when it starts; any desktop distribution has them.
 What Debian, Ubuntu, Fedora, Arch and Alpine need, and what was run on them:
-[desktop.md](desktop.md#what-each-distribution-needs).
+[interface.md](interface.md#what-each-distribution-needs).
 
 ## Not done
 

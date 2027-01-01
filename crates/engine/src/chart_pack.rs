@@ -415,6 +415,7 @@ pub fn capabilities(d: &Def) -> Value {
         "privileges": []
     });
     crate::table_pack::capabilities(d.kind, &mut caps);
+    crate::own_language::capabilities(d.kind, &mut caps);
     // `supportsHighlight` where highlights can reach the visual: they come on value columns
     // (docs/formats/bicraft-visuals.md "Highlights"), so not for the Venn diagram, which has none
     let highlight = highlights(d);
@@ -582,7 +583,7 @@ pub(crate) fn def_of_type(t: &str) -> Option<&'static Def> {
 }
 
 /// The value of a format property: the entry without a selector of `objects.<object>`.
-fn prop_value<'a>(v: &'a Visual, object: &str, prop: &str) -> Option<&'a Value> {
+pub(crate) fn prop_value<'a>(v: &'a Visual, object: &str, prop: &str) -> Option<&'a Value> {
     crate::bound_values::object_entry(v, object, None)?.get(prop)
 }
 
@@ -630,8 +631,8 @@ fn comparisons<'a>(e: &'a Value, depth: usize, out: &mut Vec<(&'a Value, &'a str
 /// The Sankey's node colours (`nodeColors`, `[[value, "#RRGGBB"], …]`): each `colors` entry
 /// whose selector names a row (the identity of a node's first row, as the TypeScript saves it)
 /// colours, under the property of a place in the row ([`NODE_FILLS`]), the value its selector
-/// gives the field bound there. Texts, numbers and booleans become the layout's cells; dates and
-/// other literals are left out.
+/// gives the field bound there. Texts, numbers, booleans and dates become the layout's cells; other
+/// literals are left out.
 fn node_colors(v: &Visual) -> Vec<Value> {
     let entries = v
         .visual_extra
@@ -682,6 +683,13 @@ fn node_colors(v: &Visual) -> Vec<Value> {
                 Some(crate::visual_props::Lit::Text(t)) => json!(t),
                 Some(crate::visual_props::Lit::Num(n, _)) => json!(n),
                 Some(crate::visual_props::Lit::Bool(b)) => json!(b),
+                // a day, or a moment: the data writes either
+                Some(crate::visual_props::Lit::Date(d)) => {
+                    if let Some(day) = d.strip_suffix("T00:00:00") {
+                        out.push(json!([day, color]));
+                    }
+                    json!(d)
+                }
                 _ => continue,
             };
             out.push(json!([cell, color]));
@@ -861,8 +869,9 @@ pub(crate) fn cards_of_capabilities(
         .flatten()
     {
         let (en, f) = names(o);
-        // (the images of the report are named by the settings of a fill and a ground)
-        if en.is_empty() || object == crate::patterns::OBJECT {
+        // (the images of the report are named by the settings of a fill and a ground; `own_language` writes the model's language)
+        if en.is_empty() || [crate::patterns::OBJECT, crate::own_language::OBJECT].contains(&object.as_str())
+        {
             continue;
         }
         let mut props = Vec::new();
@@ -992,8 +1001,8 @@ pub(crate) fn snapshot_fields(o: &mut Map<String, Value>, v: &Visual, today: f64
             json!(crate::bvis::field_label(&f)),
         );
     }
-    // without a grouping, a gauge's colours are the one gauge's: Power BI evaluates no row's rule
-    if d.kind == "gauge" && !grouped(d, v) {
+    // without a grouping, a gauge's or a card's colours are the one gauge's: Power BI evaluates no row's rule
+    if matches!(d.kind, "gauge" | "card") && !grouped(d, v) {
         whole_rules(&mut cp["cards"], d.kind);
     }
     if !rules.is_empty() {
@@ -1223,7 +1232,7 @@ mod tests {
             // no comparison on the source field: nothing to colour
             {"properties": {"sourceFill": fill("#FF0000")}, "selector": {"data": [{"scopeId": equals("Item", "'i3'")}]}},
             {"properties": {"step1Fill": fill("#123456")}, "selector": row(equals("Via", "7L"), equals("Grp", "'P'"))},
-            // a date is not a cell the layout compares
+            // a day is named as the data writes it, alone or with its hour
             {"properties": {"step2Fill": fill("#654321")}, "selector": row(equals("Day", "datetime'2024-01-02T00:00:00'"), equals("Grp", "'P'"))}
         ]});
         let mut v = Visual {
@@ -1238,7 +1247,9 @@ mod tests {
             vec![
                 json!(["i2", "#00AA00"]),
                 json!(["Q", "#0000FF"]),
-                json!([7.0, "#123456"])
+                json!([7.0, "#123456"]),
+                json!(["2024-01-02", "#654321"]),
+                json!(["2024-01-02T00:00:00", "#654321"])
             ]
         );
         // the entry without a selector stays the colour by place

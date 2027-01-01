@@ -110,7 +110,7 @@ The headers are:
 - `Authorization: Bearer <token>`;
 - `Accept: application/json`;
 - `Content-Type: application/json; charset=utf-8`;
-- `x-ms-client-request-id: <prefix>bicraft;<n>`;
+- `x-ms-client-request-id: <prefix>bicraft;<drawn for this connection>;<n>`, by which a query nobody waits for is cancelled;
 - `x-ms-app: bicraft`;
 - `x-ms-client-version`.
 
@@ -165,7 +165,7 @@ reads as `long`, and so on).
 | `real` | number | yes |
 | `decimal` | decimal | yes |
 | `string` | text | `==`, `!=` and `in` only (case-sensitive); no order |
-| `datetime` | datetime (milliseconds kept, years 1 to 9999) | no |
+| `datetime` | datetime (to 100 ns, years 1 to 9999) | no |
 | `timespan`, `guid` | text | no |
 | `dynamic` | text (the JSON text) | no |
 

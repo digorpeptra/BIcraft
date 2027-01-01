@@ -14,6 +14,7 @@
 #[path = "key_influencers_stats.rs"]
 pub(crate) mod stats;
 
+use bicraft_model::NameCase;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
@@ -46,6 +47,32 @@ pub(crate) const VISUAL_BUDGET: Duration = Duration::from_secs(20);
 /// Whether a visual is a key influencers visual.
 pub(crate) fn is_key_influencers(v: &Visual) -> bool {
     v.visual_type.as_deref() == Some(VISUAL_TYPE)
+}
+
+/// Puts the influencers of a visual's `key_influencers` object in the order its `sort` names, or in the one
+/// the reader chose (`by_count`; `None`: the report's): the largest effects first, or those of most rows first
+/// where the visual counts its rows.
+pub(crate) fn order(ki: &mut Value, by_count: Option<bool>) {
+    let counts = ki.get("counts") == Some(&json!(true));
+    let of_report = ki.get("sort") == Some(&json!("count"));
+    let by_count = counts && by_count.unwrap_or(of_report);
+    if let Some(o) = ki.as_object_mut() {
+        o.insert("sort".into(), json!(if by_count { "count" } else { "impact" }));
+    }
+    let Some(list) = ki
+        .pointer_mut("/estimate/influencers")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    let of = |x: &Value, key: &str| x.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+    list.sort_by(|a, b| {
+        let rank = of(a, "rank").total_cmp(&of(b, "rank"));
+        match by_count {
+            true => of(b, "count").total_cmp(&of(a, "count")).then(rank),
+            false => rank,
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -184,6 +211,7 @@ pub(crate) fn report_estimates(
     pages: usize,
     visuals_per_page: usize,
     limits: &PreviewLimits,
+    asked: super::PagesAsked<'_>,
 ) -> HashMap<(String, String), Value> {
     let mut out = HashMap::new();
     let has_any = report
@@ -196,11 +224,16 @@ pub(crate) fn report_estimates(
     }
     let start = Instant::now();
     let mut st = s.preview.acquire(s);
-    let (generation, model_hash) = (st.generation, st.model_hash(s));
+    let now = (st.generation, st.model_hash(s));
+    let (generation, model_hash) = s.preview.answers.version_of(now);
     let now = limits.now;
     let clock = super::clock_key(s, limits);
     let moments = super::moment::Moments::of(s);
-    for page in report.pages.iter().take(pages) {
+    let shown = super::shown_page(report, pages);
+    for (i, page) in report.pages.iter().take(pages).enumerate() {
+        if !asked.has(i, shown) {
+            continue;
+        }
         for v in page
             .visuals
             .iter()
@@ -518,7 +551,7 @@ fn measure_cells(
 /// The column that identifies a row of `table`: its key (`isKey`), else the column at the `one`
 /// side of a relationship.
 fn row_key(model: &SemanticModel, table: &str) -> Option<FieldRef> {
-    let t = model.tables.iter().find(|t| t.name.eq_ignore_ascii_case(table))?;
+    let t = model.tables.iter().find(|t| t.name.same_name(table))?;
     let column = t
         .columns
         .iter()
@@ -527,9 +560,9 @@ fn row_key(model: &SemanticModel, table: &str) -> Option<FieldRef> {
         .or_else(|| {
             let one = |c: &Option<String>, default: &str| c.as_deref().unwrap_or(default) == "one";
             model.relationships.iter().find_map(|r| {
-                if r.to_table.eq_ignore_ascii_case(table) && one(&r.to_cardinality, "one") {
+                if r.to_table.same_name(table) && one(&r.to_cardinality, "one") {
                     Some(r.to_column.clone())
-                } else if r.from_table.eq_ignore_ascii_case(table) && one(&r.from_cardinality, "many") {
+                } else if r.from_table.same_name(table) && one(&r.from_cardinality, "many") {
                     Some(r.from_column.clone())
                 } else {
                     None
@@ -792,11 +825,7 @@ fn estimate(
         return Ok(none("no_rows", "no rows to analyze"));
     }
     let results: Vec<stats::FieldResult> = analysed.iter().map(|a| a.2.clone()).collect();
-    let mut ranked = stats::rank(&results, spec.goal, MAX_INFLUENCERS);
-    if spec.counts && spec.by_count {
-        // the influencers found, those of most rows first (ties keep the order of their effects)
-        ranked.sort_by(|a, b| b.count.total_cmp(&a.count));
-    }
+    let ranked = stats::rank(&results, spec.goal, MAX_INFLUENCERS);
     let tests: usize = results.iter().map(|r| r.tests).sum();
 
     // top segments: the strongest fields first, then the others in order
@@ -881,8 +910,10 @@ fn estimate(
     };
     let influencers: Vec<Value> = ranked
         .iter()
-        .map(|i| {
+        .enumerate()
+        .map(|(rank, i)| {
             let mut x = influencer_json(i, &raw_of);
+            x["rank"] = json!(rank);
             x["share"] = number((i.count / overall.n).min(1.0));
             x
         })

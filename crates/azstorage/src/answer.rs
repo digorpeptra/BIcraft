@@ -428,7 +428,7 @@ pub fn http_date(text: Option<&str>) -> RemoteValue {
         .unwrap_or(RemoteValue::Null)
 }
 
-/// A timestamp as a UTC datetime, to the millisecond.
+/// A timestamp as a UTC datetime, to 100 ns.
 fn utc(ts: jiff::Timestamp) -> Option<RemoteValue> {
     let dt = jiff::tz::TimeZone::UTC.to_datetime(ts);
     let (Ok(month), Ok(day)) = (u8::try_from(dt.month()), u8::try_from(dt.day())) else {
@@ -436,12 +436,13 @@ fn utc(ts: jiff::Timestamp) -> Option<RemoteValue> {
     };
     let secs = i64::from(dt.hour()) * 3600 + i64::from(dt.minute()) * 60 + i64::from(dt.second());
     let millis = secs * 1000 + i64::from(dt.millisecond());
-    Some(RemoteValue::DateTime {
+    let whole = RemoteValue::DateTime {
         year: i32::from(dt.year()),
         month,
         day,
         millis: u32::try_from(millis).ok()?,
-    })
+    };
+    Some(whole.finer(u16::try_from(dt.subsec_nanosecond() % 1_000_000 / 100).unwrap_or(0)))
 }
 
 #[cfg(test)]
@@ -509,15 +510,23 @@ mod tests {
         let minimal = br#"{"odata.metadata":"https://myaccount.table.core.windows.net/$metadata#Customers","value":[{"PartitionKey":"Customer","RowKey":"Name","Timestamp":"2013-08-22T00:20:16.3134645Z","CustomerSince@odata.type":"Edm.DateTime","CustomerSince":"2008-10-01T15:25:05.2852025Z"}]}"#;
         let e = read_entities(minimal, 10).unwrap();
         assert_eq!(e[0].partition_key.as_deref(), Some("Customer"));
-        assert!(matches!(e[0].timestamp, RemoteValue::DateTime { year: 2013, .. }));
+        // (the seven digits the service writes)
+        let digits = |v: &RemoteValue| {
+            v.coarse()
+                .map(|(whole, below)| (matches!(whole, RemoteValue::DateTime { year: 2013, .. }), below))
+        };
+        assert_eq!(digits(&e[0].timestamp), Some((true, 4645)));
         assert_eq!(e[0].properties.len(), 1);
         assert!(matches!(
-            e[0].properties[0].1,
-            RemoteValue::DateTime {
-                year: 2008,
-                millis: 55_505_285,
-                ..
-            }
+            e[0].properties[0].1.coarse(),
+            Some((
+                RemoteValue::DateTime {
+                    year: 2008,
+                    millis: 55_505_285,
+                    ..
+                },
+                2025
+            ))
         ));
         assert!(read_entities(minimal, 0).is_err());
         // a value that is not of its annotated type, an unknown type, a nested value

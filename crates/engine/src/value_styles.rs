@@ -39,6 +39,7 @@ use bicraft_daxlang::text_literal;
 use bicraft_model::{Column, DataType};
 use serde_json::{Map, Value, json};
 
+use crate::preview::cased;
 use crate::visual_props::is_color;
 
 /// The column annotation that holds the value styles.
@@ -157,11 +158,15 @@ pub(crate) struct Styles {
 // Parsing
 // ---------------------------------------------------------------------------------------------
 
-/// `YYYY-MM-DD` or `YYYY-MM-DDThh:mm:ss` (a `.fff` fraction and a trailing `Z` are dropped), as
-/// `YYYY-MM-DDThh:mm:ss`; the digits are checked, the calendar is not.
+/// `YYYY-MM-DD` or `YYYY-MM-DDThh:mm:ss[.fff]` (a trailing `Z` is dropped), as
+/// `YYYY-MM-DDThh:mm:ss[.fff]`, a fraction of zeros left out; the digits are checked, the calendar is not.
 pub(crate) fn date_text(s: &str) -> Option<String> {
     let s = s.trim().trim_end_matches('Z');
-    let s = s.split('.').next()?;
+    let (s, fraction) = s.split_once('.').unwrap_or((s, ""));
+    let fraction = fraction.trim_end_matches('0');
+    if fraction.len() > 7 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let (d, t) = match s.split_once(['T', ' ']) {
         Some((d, t)) => (d, t),
         None => (s, "00:00:00"),
@@ -186,7 +191,13 @@ pub(crate) fn date_text(s: &str) -> Option<String> {
     if !(1..=12).contains(&mo) || !(1..=31).contains(&day) || h > 23 || mi > 59 || sec > 59 {
         return None;
     }
-    Some(format!("{}T{:02}:{:02}:{:02}", d, h, mi, sec))
+    let mut out = format!("{d}T{h:02}:{mi:02}:{sec:02}");
+    if !fraction.is_empty() {
+        // (the texts of moments compare as the moments do)
+        out.push('.');
+        out.push_str(fraction);
+    }
+    Some(out)
 }
 
 fn scalar(v: &Value, kind: Kind, what: &str) -> Result<Scalar, String> {
@@ -743,12 +754,10 @@ pub(crate) fn value_scalar(v: &Value, kind: Kind) -> Option<Scalar> {
     }
 }
 
-fn fold(s: &str, ignore_case: bool) -> String {
-    if ignore_case {
-        s.to_uppercase()
-    } else {
-        s.to_string()
-    }
+/// Whether text `a` meets text `b`, letter for letter or, when the case is ignored, as the generated measure
+/// compares them ([`dax_cond`]): by DAX's `=`.
+fn same_text(a: &str, b: &str, ignore_case: bool) -> bool {
+    a == b || (ignore_case && bicraft_collation::desktop::equal(a, b))
 }
 
 fn order(a: &Scalar, b: &Scalar) -> Option<std::cmp::Ordering> {
@@ -768,16 +777,24 @@ pub(crate) fn matches(c: &Cond, value: Option<&Scalar>) -> bool {
     match c {
         Cond::Blank => false,
         Cond::Equals { values, ignore_case } => values.iter().any(|x| match (x, v) {
-            (Scalar::Text(a), Scalar::Text(b)) => fold(a, *ignore_case) == fold(b, *ignore_case),
+            (Scalar::Text(a), Scalar::Text(b)) => same_text(a, b, *ignore_case),
             (Scalar::Num(a), Scalar::Num(b)) => a == b,
             _ => x == v,
         }),
         Cond::StartsWith { text, ignore_case } => match v {
-            Scalar::Text(t) => fold(t, *ignore_case).starts_with(&fold(text, *ignore_case)),
+            Scalar::Text(t) => {
+                let head = t
+                    .char_indices()
+                    .nth(text.chars().count())
+                    .map_or(t.as_str(), |(at, _)| t.get(..at).unwrap_or(t));
+                same_text(head, text, *ignore_case)
+            }
             _ => false,
         },
         Cond::Contains { text, ignore_case } => match v {
-            Scalar::Text(t) => fold(t, *ignore_case).contains(&fold(text, *ignore_case)),
+            // (the measure's `UPPER`, letter for letter)
+            Scalar::Text(t) if *ignore_case => cased(true, t).contains(&cased(true, text)),
+            Scalar::Text(t) => t.contains(text.as_str()),
             _ => false,
         },
         Cond::Range { low, high } => {
@@ -904,19 +921,9 @@ fn dax_scalar(s: &Scalar) -> String {
             j.to_string()
         }
         Scalar::Date(d) => {
-            let n = |a: usize, b: usize| {
-                d.get(a..b)
-                    .map(|x| x.trim_start_matches('0'))
-                    .map(|x| if x.is_empty() { "0" } else { x })
-                    .unwrap_or("0")
-                    .to_string()
-            };
-            let date = format!("DATE({}, {}, {})", n(0, 4), n(5, 7), n(8, 10));
-            if d.ends_with("T00:00:00") {
-                date
-            } else {
-                format!("({date} + TIME({}, {}, {}))", n(11, 13), n(14, 16), n(17, 19))
-            }
+            let at = crate::preview::filters::parse_date(d);
+            at.and_then(crate::preview::filters::date_dax)
+                .unwrap_or_else(|| "BLANK()".into())
         }
         Scalar::Bool(b) => if *b { "TRUE()" } else { "FALSE()" }.to_string(),
     }

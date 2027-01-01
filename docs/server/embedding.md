@@ -60,7 +60,7 @@ Content-Type: application/json
 
 The token is signed, **not encrypted**: whoever holds it can read the roles, the user and the custom data. Put no secret there.
 
-An owner can also make one in the app, with the **Embed** button at the bottom of the window, or on the command line:
+An owner can also make one in the app, with the **Embed** button at the bottom of the window (it asks the roles, the exports and the language), or on the command line:
 
 ```sh
 bicraft-cli serve token embed --secret-file embed.secret --workspace sales \

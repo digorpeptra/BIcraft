@@ -320,6 +320,92 @@ fn each_visual_is_turned_with_the_settings_desktop_has() {
     assert_eq!(side, json!("right"));
 }
 
+/// What bookmarks and the phone layout keep of a visual is turned with it, also what Desktop adds to the
+/// turned file, and is the author's again when BIcraft reads it.
+#[test]
+fn bookmarks_and_phone_layouts_are_turned_with_their_visual() {
+    let mut s = report();
+    let column = of(s.report.as_ref().unwrap(), "clusteredColumnChart")
+        .name
+        .clone();
+    let phone = json!({"page": "Main", "visual": column, "x": 12, "y": 0, "width": 150, "height": 120});
+    run(&mut s, "visual.mobile", phone);
+    turn(&mut s);
+    let r = s.report.as_mut().unwrap();
+    let page = main_page(r).name.clone();
+    let path = format!("definition/pages/{page}/visuals/{column}/mobile.json");
+    let file_of = |r: &mut Report| -> usize { r.resources.iter().position(|x| x.path == path).unwrap() };
+    let at = file_of(r);
+    let mut doc: Value = serde_json::from_slice(&r.resources[at].bytes).unwrap();
+    doc["objects"] = json!({"legend": [{"properties": {"position": expr("'Left'")}}]});
+    r.resources[at].bytes = serde_json::to_vec_pretty(&doc).unwrap();
+    let kept = |side: &str, direction: u64| {
+        json!({"singleVisual": {
+            "orderBy": [{"Direction": direction, "Expression": {"Column": {}}}],
+            "objects": {"merge": {"valueAxis": [{"properties": {"switchAxisPosition": expr("false")}}]}},
+            "visualContainerObjects": {"merge": {"title": [{"properties": {"alignment": expr(side)}}]}}
+        }})
+    };
+    let bookmark = |name: &str, state: Value| bicraft_report::NamedDocument {
+        name: name.into(),
+        document: std::sync::Arc::new(json!({"name": name, "displayName": name, "explorationState": {
+            "activeSection": page, "sections": {page.as_str(): {"visualContainers": {column.as_str(): state}}}}})),
+    };
+    r.bookmarks.push(bookmark("b1", kept("'left'", 1)));
+    let author = bicraft_pbir::write_documents(r);
+
+    let mut file = written(&s);
+    let state = |r: &Report, i: usize| {
+        let sections = &r.bookmarks[i].document["explorationState"]["sections"];
+        sections[page.as_str()]["visualContainers"][column.as_str()].clone()
+    };
+    let mut turned = kept("'right'", 2);
+    turned["singleVisual"]["objects"]["merge"]["valueAxis"][0]["properties"]["switchAxisPosition"] =
+        expr("true");
+    assert_eq!(state(&file, 0), turned);
+    let at = file_of(&mut file);
+    let phone: Value = serde_json::from_slice(&file.resources[at].bytes).unwrap();
+    assert_eq!(phone["position"]["x"], json!(324 - 12 - 150));
+    let side = &phone["objects"]["legend"][0]["properties"]["position"];
+    assert_eq!(literal(side), Some("'Right'"));
+    assert_same_docs(&author, &bicraft_pbir::write_documents(&read_back(&file)));
+
+    // a bookmark made in Desktop keeps the turned visual
+    file.bookmarks.push(bookmark("b2", turned));
+    assert_eq!(state(&read_back(&file), 1), kept("'left'", 1));
+    // and a file written before they were turned is read as it is
+    for v in &mut main_mut(&mut file).visuals {
+        let mut record = take(&mut v.extra, &mut v.visual_extra, VISUAL_MARK).unwrap();
+        record.shift_remove(STATES);
+        keep(Some(&mut v.extra), Some(&mut v.visual_extra), VISUAL_MARK, record);
+    }
+    let as_written = state(&file, 0);
+    assert_eq!(state(&from_file(file), 0), as_written);
+}
+
+/// A measure that gives texts is aligned as they are, whether the model says so or its DAX does.
+#[test]
+fn a_measure_that_gives_texts_is_aligned_as_a_text() {
+    let mut s = report();
+    for (name, dax) in [
+        ("Words", "FORMAT(SUM(T[N]), \"0\") & \" kg\""),
+        ("Count", "COUNTROWS(T)"),
+    ] {
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "T", "name": name, "expression": dax}),
+        );
+        let model = s.model.as_ref().unwrap();
+        let f = FieldRef::Measure {
+            table: "T".into(),
+            measure: name.into(),
+        };
+        let side = if name == "Words" { "'Right'" } else { "'Left'" };
+        assert_eq!(rules::column_written(&f, Some(model)), side, "{name}");
+    }
+}
+
 /// Off, nothing of the file changes; and only what reads from right to left is turned.
 #[test]
 fn the_option_off_leaves_the_file_as_it_is() {

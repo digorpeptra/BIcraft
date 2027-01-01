@@ -4,6 +4,7 @@
 //!
 //! Role: validate visual statistics
 
+use bicraft_model::NameCase;
 use bicraft_render::limits::Limit;
 
 use super::*;
@@ -98,8 +99,8 @@ fn category_types(v: &Visual, model: Option<&SemanticModel>) -> Vec<Option<Strin
             (FieldRef::Column { table, column }, Some(m)) => m
                 .tables
                 .iter()
-                .find(|t| t.name.eq_ignore_ascii_case(table))
-                .and_then(|t| t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column)))
+                .find(|t| t.name.same_name(table))
+                .and_then(|t| t.columns.iter().find(|c| c.name.same_name(column)))
                 .and_then(|c| c.data_type.as_tmsl())
                 .map(str::to_string),
             _ => None,

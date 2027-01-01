@@ -56,7 +56,8 @@ numbers, floats numbers (`NaN` and R's `NA` are null), booleans logicals, date-t
 objects dates and times, anything else text (its `str()` or `as.character()`). A column the
 script returns under the name of an input column gets that column's type back when every value
 fits it: whole numbers that became floats (pandas makes a whole-number column with a missing
-value float), dates that became date-times at midnight. Date-times keep the millisecond.
+value float), dates that became date-times at midnight. Date-times keep 100 ns to a script and from pandas, the microsecond a double holds from R, whose `format`
+cuts digits and does not round them: half a microsecond is added before. A `time` keeps the microsecond, all Python's has.
 
 ## Exchange
 

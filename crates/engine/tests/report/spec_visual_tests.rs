@@ -35,6 +35,15 @@ fn fails(s: &mut Session, id: &str, params: Value) -> String {
 // Golden layouts
 // ---------------------------------------------------------------------------------------------
 
+/// The combo template, its marks named by hand.
+fn combo() -> Value {
+    let mut s = spec::template("combo").unwrap();
+    for (i, name) in ["First measure", "Second measure"].iter().enumerate() {
+        s["marks"][i]["name"] = json!(name);
+    }
+    s
+}
+
 /// The cases: a spec, data and a size. Specs that must be refused carry no size.
 pub(crate) fn cases() -> Vec<(&'static str, Value, Value, f64, f64)> {
     // every line, plot area and border option in an ink of its own, `more` over them
@@ -79,7 +88,7 @@ pub(crate) fn cases() -> Vec<(&'static str, Value, Value, f64, f64)> {
             320.0,
             200.0,
         ),
-        ("hl_combo", spec::template("combo").unwrap(), abc_hl, 400.0, 240.0),
+        ("hl_combo", combo(), abc_hl, 400.0, 240.0),
         (
             "hl_bar_negative",
             json!({"marks": [{"type": "bar", "y": "value", "label": "value"}], "style": {"preset": "minimal"}}),
@@ -102,7 +111,7 @@ pub(crate) fn cases() -> Vec<(&'static str, Value, Value, f64, f64)> {
         (
             "look_combo_flat",
             {
-                let mut s = spec::template("combo").unwrap();
+                let mut s = combo();
                 s["style"] = json!({"rounded": false, "shadow": false, "palette": "bicraft"});
                 s
             },
@@ -114,7 +123,7 @@ pub(crate) fn cases() -> Vec<(&'static str, Value, Value, f64, f64)> {
         (
             "look2_combo_pills",
             {
-                let mut s = spec::template("combo").unwrap();
+                let mut s = combo();
                 s["style"] = json!({"pills": true, "card": false});
                 s
             },
@@ -137,13 +146,15 @@ pub(crate) fn cases() -> Vec<(&'static str, Value, Value, f64, f64)> {
             0.0,
         ),
         ("bar", spec::template("bar").unwrap(), abc.clone(), 320.0, 200.0),
+        // its legend names the measures it draws
         (
-            "combo",
+            "combo_measures",
             spec::template("combo").unwrap(),
-            abc.clone(),
+            json!({"categories": ["A", "B", "C"], "values": [[3, 5, 2], [30, 10, 20]], "names": ["Sales", "Margin"]}),
             400.0,
             240.0,
         ),
+        ("combo", combo(), abc.clone(), 400.0, 240.0),
         (
             "line_gap",
             json!({"marks": [{"type": "line", "y": "value.1", "name": "Second"}, {"type": "point", "y": "value.1"}]}),
@@ -313,7 +324,7 @@ pub(crate) fn cases() -> Vec<(&'static str, Value, Value, f64, f64)> {
         (
             "text_titles_legend_fr",
             {
-                let mut s = spec::template("combo").unwrap();
+                let mut s = combo();
                 s["text"] = json!({"xTitle": {"show": true, "size": 14, "bold": true}, "yTitle": {"show": true},
                     "legend": {"size": 9, "color": "#202020"}, "labels": {"show": true}});
                 s
@@ -326,7 +337,7 @@ pub(crate) fn cases() -> Vec<(&'static str, Value, Value, f64, f64)> {
         (
             "text_all_hidden",
             {
-                let mut s = spec::template("combo").unwrap();
+                let mut s = combo();
                 s["text"] = json!({"x": {"show": false}, "y": {"show": false}, "legend": {"show": false}, "labels": {"show": false}});
                 s
             },
@@ -1841,6 +1852,8 @@ fn the_spec_template_scaffolds_a_project_that_packs() {
             "src/runtime/landing.ts",
             "src/runtime/legend.ts",
             "src/runtime/marks.ts",
+            "src/runtime/motifs.ts",
+            "src/runtime/named.ts",
             "src/runtime/paint.ts",
             "src/runtime/pictures.ts",
             "src/runtime/readable.ts",

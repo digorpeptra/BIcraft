@@ -1,22 +1,18 @@
-# Auto-recovery and autosave
+# Recovery and automatic saving: how
 
-BIcraft keeps the edits made since the last save in a **journal**, so a crash, a closed window or
-tab, an expired browser view or a server restart loses nothing: opening the file again offers
-the edits back. **Autosave** (opt-in, PBIP projects only) saves the project itself on a timer.
+What a person sees, the settings and the folders of each system: [recovery](../recovery.md). What this page was before, with the measures: [the history](../history/recovery.md).
 
-Power BI Desktop's AutoRecovery writes a periodic recovery copy of the whole file and offers it
-after a crash (black-box, user-facing behaviour). BIcraft's journal is cheaper: one short line per
-command, and a full copy only when a line cannot replay the edit.
+The edits made since the last save are kept in a **journal**: one short line a command, and a full copy only when a line cannot replay the edit. Opening the file again offers them back.
+Autosave is a timer that runs the ordinary `file.save`, for projects only.
 
-Code: `crates/engine/src/recovery.rs` (journal, replay, commands), `crates/ui/src/recovery.rs`
-(prompt, File view, status bar, autosave), the hosts in `apps/bicraft-desktop/src/local.rs` and
-`crates/mcp/src/http.rs` / `http/viewer.rs`.
+Code: `crates/engine/src/recovery.rs` (journal, replay, commands), `crates/ui/src/recovery.rs` (prompt, File view, status bar, autosave), the hosts in `apps/bicraft-desktop/src/local.rs` and
+`crates/mcp/src/http.rs`, `http/viewer.rs`.
 
 ## Where journals live
 
 | Host | Folder | Owner |
 |---|---|---|
-| Desktop app | `%LOCALAPPDATA%\bicraft\recovery` on Windows, `~/Library/Application Support/BIcraft/recovery` on macOS, `$XDG_STATE_HOME/bicraft/recovery` (else `~/.local/state/bicraft/recovery`) elsewhere; `BICRAFT_RECOVERY_DIR` overrides it | the user |
+| Desktop app | the [folder of the system](../recovery.md#settings); `BICRAFT_RECOVERY_DIR` overrides it, `$XDG_STATE_HOME` moves it on Linux | the user |
 | `bicraft-cli serve` | `--recovery-dir DIR` (or `BICRAFT_RECOVERY_DIR`), one subfolder per workspace; **off** without it | a hash of the identity holding the view; none for the workspace's shared session |
 | CLI, `bicraft-cli mcp`, private sessions, tests | none: auto-recovery is off unless the host calls `Session::set_recovery` | — |
 
@@ -34,10 +30,7 @@ off unless `recovery.allowAutosave` (controller: `workspaces.pod.allowAutosave`)
 `--recovery-dir`) and `bicraft_recovery_journal_bytes` (journals and recovery copies); per
 workspace with `--metrics-workspace-label` (`bicraft_workspace_recovery_journals`).
 
-**Privacy.** A journal holds the commands' parameters: the user's own DAX, M, names and values.
-They stay in the recovery folder on the user's machine (or the server's) and are never logged
-or sent anywhere else. On a server, the journal header names its owner by a hash, never the
-user's name or id. Deleting the folder deletes them all.
+**Privacy.** A journal holds the commands' parameters: DAX, M, names and values. They are never logged or sent anywhere. On a server, the header names the owner by a hash, never by name or id.
 
 ## The journal
 
@@ -90,8 +83,7 @@ written since the last sync. A live session holds an exclusive lock on its journ
 (`File::try_lock`), so no other session offers or applies it; the lock goes with the process, so
 a crash leaves the journal unlocked.
 
-**Older versions.** 0.9.0 and later read each other's journals, of lines and of copies. A copy left by 0.15.0 to
-0.16.1 is named with a number, which 0.14.0 and before refuse, saying why and keeping the files (G538).
+**Released versions** since 0.9.0 read each other's journals and copies: keep it so when a line or a copy's name changes.
 
 **Holder file.** A locked journal cannot be read on Windows, so the session also writes
 `<journal>.owner.json` when it opens its journal: `{"bicraft_recovery_owner": 1, "path", "key",
@@ -114,7 +106,7 @@ undo or redo of a step made before it writes a new copy.
 | `replay` | Commands | Journal |
 |---|---|---|
 | `Exact` | model, report, theme, translation and role edits, `edit.undo`, `edit.redo`  | one line |
-| `Copy` | `objects.import`, `table.import`, `table.set_data`, `source.load`, `query.apply`, `query.set_load`, `model.remove_unused`, `model.refresh`, `model.refresh_schema`, `env.apply`, `theme.import`, `translations.import` (outside inputs: a file, a CSV, a folder, the network); `visual.group_points`, `visual.include`, `visual.exclude`, `visual.add_analysis`, `view.keep_drill` | a recovery copy after it |
+| `Copy` | `objects.import`, `table.import`, `table.set_data`, `source.load`, `query.apply`, `query.set_load`, `model.remove_unused`, `model.refresh`, `model.refresh_schema`, `env.apply`, `theme.import`, `identity.import`, `translations.import` (outside inputs: a file, a CSV, a folder, the network); `visual.group_points`, `visual.include`, `visual.exclude`, `visual.add_analysis`, `view.keep_drill` | a recovery copy after it |
 | `Skip` | read-only commands; `view.set_language`, `view.set_culture`, `view.set_as_of`, `view.set_direct_query` (never journaled: it opens network connections), `dax.clear_cache`, `dax.aggregations`, `dax.memory`, `view.kept`, `file.set_cache_abf` (view settings and caches, not the file) | nothing (the view settings and the reader's page: a `view` line when a journal exists) |
 | `Base` | `file.open`, `file.save`, `file.save_as`, `project.new`, `model.new`, `template.new`, `file.take_changes`, `recovery.apply`, `recovery.discard` | a new base (below) |
 
@@ -122,7 +114,7 @@ undo or redo of a step made before it writes a new copy.
   would move a step made before the journal started (before the last save) cannot replay from the
   file: it writes a recovery copy instead.
 - **Images read from a file** (`image.add` and `image.set` with `path`, `page.format` with
-  `background_image_path` or `wallpaper_image_path`, M11.20) write a recovery copy too: the line
+  `background_image_path` or `wallpaper_image_path`) write a recovery copy too: the line
   would read the file again. A journal line that names such a file is refused on replay, so a
   tampered journal cannot make the session read a file; with `data` (base64) the line replays.
 - **Size cap.** Past 4 MiB (`RecoveryConfig::max_bytes`), a recovery copy replaces the lines.
@@ -182,14 +174,19 @@ locked) as **offers**: the snapshot's `recovery.offers` and `recovery.list`. Eac
   tab of this window"), with no Open or Recover.
 - The open file must have no unsaved edits. Only `Exact` commands replay: a tampered journal
   cannot run a file, network or recovery command. The applied journal is deleted once every edit
-  applied; when the replay stopped it stays (`kept` in the answer, its id) and is still offered: the edits after the
-  refused one are nowhere else. The recovered edits are journaled again in the new session's own journal.
+  applied. The recovered edits are journaled again in the new session's own journal.
+- **A replay that stopped** leaves the journal (`kept` in the answer, its id), and the session remembers how far it came. The
+  offer is then what is left: the refused edit and those after it, with `stopped: {command, error}`. `recovery.apply` goes on from
+  there, over the edits recovered and unsaved, and `skip: true` leaves the refused edit out. Once the file is saved, the edits it holds
+  leave the journal, which then waits for the file as saved, `stopped` in its header, for this session or a later one. Save As writes what is left
+  for the new file, and leaves the old file its whole journal. The edits undone, or the session gone before a save, all of it is offered
+  again.
 
 ### Rebasing onto a new file
 
 On `bicraft-cli serve`, an upload over a file a session holds unsaved edits to (a browser tab's
 document view, or the workspace's own session) **merges** instead of being refused
-([web-deployment.md](web-deployment.md), "Uploads and the open session"): the uploaded file
+([an upload over an open file](web-deployment.md#an-upload-over-an-open-file)): the uploaded file
 becomes the session's base and its edits replay on top, the same way `recovery.apply` replays a
 journal (`Session::recovery_pending`, then `Session::recovery_rebase` in a new session that has
 opened the new file).
@@ -217,18 +214,15 @@ opened the new file).
 | Command | Does |
 |---|---|
 | `recovery.list {all?}` | this session's journal (`edits`, `copy`, `error`), the offers for the open file and the journals running sessions hold (`held`, with their instance) (with `all`: every file of the same owner; a server lists its workspace's files only) |
-| `recovery.apply {id?}` | replays an offer (default: the newest recoverable one for the open file) |
+| `recovery.apply {id?, skip?}` | replays an offer (default: the one that stopped here, else the newest recoverable one for the open file); `skip` leaves out the edit it stopped at |
 | `recovery.discard {id?, all?, current?}` | removes an offer, the open file's offers, or all of them; `current` drops this session's own journal |
-
-All three are in the command palette ("Recoverable edits", "Recover unsaved edits", "Discard
-recoverable edits"), the same on the desktop and in the browser.
 
 ## Saves that are cut short
 
 A save is the old file or the new one, whole, whatever stops it: the process killed, the machine
 off, a full disk, a file in use, a folder that became read-only.
 
-A file marked read-only is not replaced, on Linux and macOS as on Windows (decided by the maintainers on 2026-12-31): the save
+A file marked read-only is not replaced, on Linux and macOS as on Windows: the save
 is refused before anything is written, a project's as a whole, and the message proposes Save As.
 
 - **One file** (`.pbix`, `.pbit`, `model.bim`, the refreshed data, the exports, the settings):
@@ -267,54 +261,24 @@ Tests: `crates/env/src/changes.rs` stops and fails a save at each of its steps;
 
 ## In the app
 
-- **Prompt.** When the open file has an offer, a dialog says how many edits were kept and when,
-  with **Recover**, **Discard** and **Later** (Escape). An offer that cannot be recovered says why
-  and has Discard and Later only. A reader cannot recover or discard. An offer whose data folder
-  or cache file is gone says so (its tables will show no data); a recovery that could not set
-  them back shows the error with the count of edits recovered.
-- **File view.** Home lists the files with recoverable edits (the desktop reads its recovery
-  folder at start, so edits left by a crash show on the start screen; the browser asks its
-  server); Open opens the file and the prompt follows. A model never saved shows as "New model,
-  never saved" with **Recover**. On the desktop it opens in a **new tab** of its own, no document
-  needed (a new, empty session runs `recovery.apply {id}`; the tab has no file until Save As). In
-  the browser it runs `recovery.apply {id}` in the open tab (its content is replaced, as New model
-  does; it needs an open document without unsaved edits). Files another running session holds
-  unsaved edits to follow, naming that instance, without a button. Info has "Save
-  automatically" and the journal's state.
-- **Zoom and panes are not journaled.** They are the window's, not the file's: the status bar's
-  zoom (`App::view_zoom`) is one setting for every tab, kept while the window lives, over the
-  page's own View › Page view (`page.set_display_option`, a journaled edit of the report); the
-  panes' open state and widths are UI preferences saved with the window's settings, so they come
-  back after a crash anyway; the model diagram's zoom and pan are a tab's passing view, like a
-  scroll position. What a reader sees of a file (the visual text language, captions' culture,
-  as-of date, page) is journaled (above).
-- **Status bar.** `Recovery: N edits` while the journal holds edits (hover: what it means), or
-  `Recovery journal: error` with the error when a line could not be written (the edit itself
-  succeeded).
-- **Closing a tab** with unsaved edits asks first; "Close without saving" also discards its
-  journal.
+- **Prompt.** It opens when the snapshot has an offer. An offer that cannot be recovered says why and has Discard and Later only. A reader cannot recover or discard. An offer whose data folder or cache
+  file is gone says so before, and a recovery that could not set them back shows the error with the count of edits recovered.
+- **File view.** The desktop reads its recovery folder at start, the browser asks its server. A model never saved opens on the desktop in a tab of its own (a new, empty session runs
+  `recovery.apply {id}`); in the browser it runs in the open tab, which must have no unsaved edits. Files another running session holds unsaved edits to follow, naming that instance, without a button.
+- **Zoom and panes are not journaled.** They are the window's, not the file's: the zoom (`App::view_zoom`) is one setting for every tab, while the page's own View › Page view
+  (`page.set_display_option`) is a journaled edit; the panes' state is saved with the window's settings.
+- **Closing a tab** with "Close without saving" runs `recovery.discard {current: true}`.
 
 ## Autosave
 
-Off by default. File > Info > **Save automatically**: off, every N minutes while there are
-unsaved edits, or N seconds after the last edit (5 s to 1 h). It runs the ordinary `file.save`,
-so it writes only the files that changed (the TMDL and PBIR writers compare before writing) and
-goes through the same checks (on a server, the per-file revision check: a save over a newer file
-is refused with `file_conflict` and nothing is written; the error shows and the next attempt
-waits for the delay again). Every open document tab is saved on its own clock, the ones behind
-the active tab too; never two saves of one document at once.
+The preference is the window's (`crates/ui/src/prefs.rs`), in the browser too. `file.save` writes only the files that changed (the TMDL and PBIR writers compare before writing) and goes through the same
+checks: on a server, a save over a newer file is refused with `file_conflict`, the error shows, and the next attempt waits for the delay again. Every open tab is saved on its own clock, never two saves of
+one document at once.
 
-- **PBIP projects only.** PBIX and PBIT files are not offered: each save repacks the whole
-  package (seconds to minutes on large files); their unsaved edits are still journaled.
-- **Servers** allow it only with `bicraft-cli serve --allow-autosave` (the snapshot's
-  `view.limits.autosave`); otherwise the preference says why and nothing is saved.
-- The preference is the window's (kept with the other UI preferences, in the browser too).
+- **Projects only.** Each save of a PBIX or PBIT packs the whole package again; their unsaved edits are still journaled.
+- **Servers** allow it only with `--allow-autosave` (the snapshot's `view.limits.autosave`); otherwise the preference says why.
 
 ## Cost
 
-Measured (`journal_overhead`, release build, Windows 11, a small PBIP project, `measure.set` 2,000
-times, three runs): **+1.5 to +9 µs per command** (14 to 21 µs without the journal, 22 to 25 µs
-with it). An `fsync` every 16 lines cost +75 µs per command in the same test, hence one per second
-or 256 lines. Writing a line is one serialization
-of the parameters and one `write`; a recovery copy costs one serialization of the model and the
-report.
+A line is one serialization of the parameters and one `write`; a recovery copy is one serialization of the model and the report. An `fsync` every few lines cost far more than the line itself, hence one per
+second or 256 lines. `journal_overhead` measures it.

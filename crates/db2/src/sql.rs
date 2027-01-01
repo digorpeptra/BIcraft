@@ -82,7 +82,10 @@ fn literal(flavor: Flavor, v: &Literal) -> Result<String, String> {
         (Flavor::Db2, Literal::Logical(b)) => if *b { "TRUE" } else { "FALSE" }.to_string(),
         (Flavor::Informix, Literal::Logical(b)) => if *b { "'t'" } else { "'f'" }.to_string(),
         (_, Literal::Int(n)) => n.to_string(),
-        (_, Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_)) => {
+        (
+            _,
+            Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) | Literal::Fraction { .. },
+        ) => {
             return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into());
         }
         (_, Literal::Text(t)) => text_literal(t)?,
@@ -158,13 +161,13 @@ pub fn select_for(
     )?;
     let none = ident_for(flavor, "bicraft_none");
     Ok(match q.limit {
-        Some(0) if q.group.is_none() => format!("SELECT * FROM ({sql}) AS {none} WHERE 1 = 0"),
-        Some(n) if q.group.is_none() && informix => match sql.strip_prefix("SELECT ") {
+        Some(0) => format!("SELECT * FROM ({sql}) AS {none} WHERE 1 = 0"),
+        Some(n) if informix => match sql.strip_prefix("SELECT ") {
             Some(rest) => format!("SELECT FIRST {n} {rest}"),
             None => return Err("a folded Informix query that does not start with SELECT".into()),
         },
-        Some(n) if q.group.is_none() => format!("{sql} FETCH FIRST {n} ROWS ONLY"),
-        _ => sql,
+        Some(n) => format!("{sql} FETCH FIRST {n} ROWS ONLY"),
+        None => sql,
     })
 }
 
@@ -229,6 +232,8 @@ fn grouped(
                     function: &|f| f,
                     text: &text_literal,
                     text_column: &|c: &RemoteColumn| ident(&c.name),
+                    date: &|v: &Literal| literal(flavor, v),
+                    date_column: &|c: &RemoteColumn| ident(&c.name),
                     nan: "",
                     wide_int: "",
                 };
@@ -393,6 +398,38 @@ mod tests {
         assert_eq!(objects("DSN12015"), OBJECTS_ZOS);
         assert_eq!(objects("SQL11055"), OBJECTS_LUW);
         assert!(is_view("V ") && !is_view("T"));
+    }
+
+    /// The conditions, the sort and the first rows of a grouping are those of its groups.
+    #[test]
+    fn groups_are_filtered_sorted_and_cut() {
+        let mut q = RemoteQuery {
+            group: Some(Grouping {
+                keys: vec!["ID".into()],
+                aggregates: vec![Aggregate {
+                    name: "n".into(),
+                    function: AggFn::Rows,
+                }],
+            }),
+            having: vec![Pred::NotNull("n".into())],
+            sort: vec![SortKey {
+                column: "n".into(),
+                descending: true,
+            }],
+            limit: Some(3),
+            ..Default::default()
+        };
+        let sql = select(&q, "T", &cols(), &[]).unwrap();
+        assert!(
+            sql.starts_with("SELECT \"ID\", \"n\" FROM (SELECT \"ID\", "),
+            "{sql}"
+        );
+        let end = " GROUP BY \"ID\") AS \"bicraft_groups\" WHERE \"n\" IS NOT NULL ORDER BY \"n\" DESC NULLS LAST \
+                   FETCH FIRST 3 ROWS ONLY";
+        assert!(sql.ends_with(end), "{sql}");
+        q.limit = Some(0);
+        let sql = select(&q, "T", &cols(), &[]).unwrap();
+        assert!(sql.ends_with(" AS \"bicraft_none\" WHERE 1 = 0"), "{sql}");
     }
 
     #[test]

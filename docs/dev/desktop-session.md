@@ -71,7 +71,7 @@ there are read by BIcraft with the same values. Nothing was published to the ser
 | The large file | its seven values | |
 | Good to have | `AVERAGE` of G560, G611, three of G584, two of G571, G526, G841 (two) | `AVERAGEX` of G560, G656, G545, two of G584, G571 (days with holes), G772, G442, G516 (three) |
 
-**Followed since** (2026-12-28, branch `claude/desktop-filters`): of the right-hand column, G771, G893, G924, G892, G888, G967, G901, G872, G742 and G571, and the four of the last table below; of
+**Followed**: of the right-hand column, G771, G893, G924, G892, G888, G967, G901, G872, G742 and G571, and the four of the last table below; of
 what was looked at, V4, V5 and V7. Their answers are asked of every way of the engine by `crates/engine/tests/documented/desktop.json`, and the "BIcraft" columns here say what it gave before
 ([the rules](../formats/dax-functions.md#filters-windows-and-roles-as-desktop-answers-2026-12-28); [the next questions](../history/gaps-done.md#g986-filters-windows-and-roles-the-next-questions-for-desktop-2026-12-28-closed-2026-12-31)).
 
@@ -181,7 +181,7 @@ version.
 ## What each result means for the release
 
 - **`open-1`, `open-2` or `open-3` is "no"**: no release. The new blocks are refused
-  ([G950](../gaps-open.md#g950-blocks-that-say-their-checksum-and-blocks-read-at-once-to-be-opened-in-desktop-2026-12-28)).
+  ([G950](../history/gaps-done.md#g950-blocks-that-say-their-checksum-and-blocks-read-at-once-to-be-opened-in-desktop-2026-12-28-closed-2027-01-01)).
   Turn off `says_sums` in `datamodel.rs`, make the files again, open; then `EVEN_FROM` in
   `enc_lz77.rs`. One of the two is the cause, or neither. The questions can still be asked: after
   a Refresh the project has its rows.

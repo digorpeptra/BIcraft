@@ -67,6 +67,39 @@ fn a_visual_under_a_role_asks_for_its_groups() {
             vec![vec![("Prod", "Prod[Name] <> \"a\"")]],
             "CASE WHEN \"Prod\" IN (1) THEN 0",
         ),
+        // functions and orders of one column: its values that they hold for
+        (vec![vec![("Sales", "LEN(Sales[Tag]) = 1")]], "IN ('"),
+        (
+            vec![vec![("Sales", "LEFT(Sales[Tag], 1) = \"e\"")]],
+            "IN ('EAST ', 'east')",
+        ),
+        (vec![vec![("Sales", "Sales[Tag] < \"n\"")]], "\"Tag\" IS NULL"),
+        (
+            vec![vec![("Sales", "CONTAINSSTRING(Sales[Tag], \"AS\")")]],
+            "'east'",
+        ),
+        (vec![vec![("Sales", "MOD(Sales[Qty], 2) = 1")]], "\"Qty\" IN ("),
+        (
+            vec![vec![("Sales", "YEAR(Sales[Date]) = 2022")]],
+            "make_date(2022",
+        ),
+        // the caller's own row, found first
+        (
+            vec![vec![(
+                "Sales",
+                "Sales[Prod] = LOOKUPVALUE(Sales[Prod], Sales[Qty], 12)",
+            )]],
+            "\"Prod\" = 1",
+        ),
+        // decimal numbers, to their last digit
+        (
+            vec![vec![("Sales", "Sales[Weight] = 2.5")]],
+            "\"Weight\" = '2.5'::float8",
+        ),
+        (
+            vec![vec![("Sales", "Sales[Weight] < 2.75")]],
+            "\"Weight\" < '2.75'::float8",
+        ),
         (
             vec![
                 vec![("Prod", "Prod[Name] = \"a\"")],
@@ -99,7 +132,11 @@ fn a_visual_under_a_role_asks_for_its_groups() {
             );
             for (q, _) in of_sales {
                 // (the texts it holds, among which are those equal to the role's, are asked for without it)
-                let texts = q.ends_with("GROUP BY \"Tag\"") && !q.contains("SUM(");
+                let texts = values_alone(q);
+                // (nor the row of the caller, which is looked up first)
+                if d.0.roles[0][0].1.contains("LOOKUPVALUE(Sales") && q.ends_with("WHERE \"Qty\" = 12") {
+                    continue;
+                }
                 assert!(q.contains(" GROUP BY "), "{:?}: {q}", d.0.roles);
                 assert!(texts || q.contains("WHERE"), "{:?}: {q}", d.0.roles);
             }
@@ -125,6 +162,84 @@ fn a_role_both_ways_asks_for_groups() {
     assert!(of(&asked, "Sales").iter().all(grouped), "{asked:#?}");
 }
 
+/// The questions of this thread name at most this many keys while it is held: the thousands a statement would name otherwise.
+struct FewKeys(Option<usize>);
+
+impl FewKeys {
+    fn keys(n: usize) -> FewKeys {
+        FewKeys(crate::preview::general::rls::source::FEW_KEYS.replace(Some(n)))
+    }
+}
+
+impl Drop for FewKeys {
+    fn drop(&mut self) {
+        crate::preview::general::rls::source::FEW_KEYS.set(self.0);
+    }
+}
+
+/// More keys than a statement names, of those a role keeps or of those it leaves out: the source looks them up in the
+/// table the role is on, and still answers by groups.
+#[test]
+fn a_role_that_keeps_many_keys_has_its_source_look_them_up() {
+    let fake = Server::fake();
+    let _few = FewKeys::keys(0);
+    for (filter, holds) in [
+        (
+            "Prod[Name] = \"a\"",
+            "\"Prod\" IN (SELECT \"Id\" FROM \"public\".\"Prod\" WHERE",
+        ),
+        // (the sales of no known product with it)
+        (
+            "Prod[Name] <> \"a\"",
+            "CASE WHEN \"Prod\" IN (SELECT \"Id\" FROM \"public\".\"Prod\" WHERE",
+        ),
+    ] {
+        let mut d = sales();
+        d.0.roles = vec![vec![("Prod", filter)]];
+        let mut p = over(&fake, &d.0);
+        p.view(&d.0, true);
+        for fields in [
+            &["Prod[Name]", "Sum(Sales[Qty])"][..],
+            &["Sales[Tag]", "Sum(Sales[Qty])"],
+        ] {
+            let (_, asked, note) = asked_by(&mut p, fields, false);
+            assert_eq!(path_of(&note, "Sales"), "aggregate", "{filter}: {note:#}");
+            let grouped = |(q, _): &&(String, usize)| q.contains("SUM(") && q.contains(holds);
+            assert!(asked.iter().any(|q| grouped(&q)), "{filter}: {asked:#?}");
+        }
+    }
+}
+
+/// A role on a table that is imported, beside sales read from their source: they are asked for by its keys, and a visual that
+/// shows the table itself holds the rows kept of it alone.
+#[test]
+fn a_role_on_an_imported_table_sends_its_keys() {
+    let fake = Server::fake();
+    let mut d = sales();
+    d.0.roles = vec![vec![("Prod", "Prod[Name] = \"a\"")]];
+    let typed = Typed {
+        schema: "public".into(),
+        days: true,
+        narrow: false,
+        collation: 0,
+        other: false,
+        odd: false,
+        apart: true,
+        most: 1_000,
+        modes: vec![("Prod", "import")],
+    };
+    let mut p = Pair::new(&fake, typed, &d.0);
+    p.view(&d.0, true);
+    let (rows, asked, note) = asked_by(&mut p, &["Sales[Tag]", "Sum(Sales[Qty])"], false);
+    assert_eq!(path_of(&note, "Sales"), "aggregate", "{rows} {note:#}");
+    let grouped = |q: &str| q.contains("SUM(") && q.contains("\"Prod\" IN (1)");
+    assert!(asked.iter().any(|(q, _)| grouped(q)), "{asked:#?}");
+    let (rows, ..) = asked_by(&mut p, &["Prod[Name]", "Sum(Sales[Qty])"], false);
+    assert_eq!(rows, json!([["a", 21]]));
+    let (rows, ..) = asked_by(&mut p, &["Prod[Name]"], false);
+    assert_eq!(rows, json!([["a"]]));
+}
+
 /// How the note `note` says the table `t` was read.
 fn path_of(note: &Value, t: &str) -> String {
     let tables = note["tables"].as_array().cloned().unwrap_or_default();
@@ -139,9 +254,9 @@ fn path_of(note: &Value, t: &str) -> String {
 fn a_role_not_written_whole_is_asked_for_rows() {
     let fake = Server::fake();
     for filter in [
-        "Sales[Weight] = 2.5",
-        "LEN(Sales[Tag]) = 1",
-        "Sales[Tag] < \"n\"",
+        "Sales[Qty] + Sales[Prod] = 5",
+        "LEN(Sales[Tag]) = Sales[Prod]",
+        "Sales[Weight] * 2 = 5",
         "Sales[Qty] = MAX(Sales[Qty])",
     ] {
         let mut d = sales();
@@ -268,8 +383,27 @@ fn the_condition_of_a_role_goes_with_the_question() {
             3,
         ),
         ("RELATED(Prod[Name]) = \"a\"", "\"Prod\" IN (1)", 3),
+        // a function, an order: the values they hold for
+        ("LEFT(Sales[Tag], 1) = \"e\"", "IN ('EAST ', 'east')", 2),
+        ("PATHCONTAINS(Sales[Tag], \"Y\")", "IN ('y')", 1),
+        ("Sales[Tag] > \"w\"", "IN (", 3),
+        // the caller's own row, found first
+        (
+            "Sales[Prod] = LOOKUPVALUE(Sales[Prod], Sales[Qty], 12)",
+            "\"Prod\" = 1",
+            3,
+        ),
+        (
+            "Sales[Qty] > LOOKUPVALUE(Sales[Qty], Sales[Tag], \"x\")",
+            "\"Qty\" > 4",
+            4,
+        ),
         // the part that cannot be written is applied here
-        ("Sales[Qty] > 4 && LEN(Sales[Tag]) = 1", "\"Qty\" > 4", 3),
+        (
+            "Sales[Qty] > 4 && LEN(Sales[Tag]) = Sales[Prod]",
+            "\"Qty\" > 4",
+            4,
+        ),
         ("FALSE()", "IS NULL AND", 0),
     ] {
         let mut d = sales();
@@ -281,20 +415,24 @@ fn the_condition_of_a_role_goes_with_the_question() {
         let statements = of(&asked, "Sales");
         assert!(!statements.is_empty(), "{filter}");
         for (q, _) in &statements {
-            // (whether the products have a blank row, which a look among them reads, takes the keys of the sales)
-            let keys = filter.contains("LOOKUPVALUE(Prod") && q.contains(" GROUP BY ");
+            // (whether the products have a blank row, which a look among them reads, takes the keys of the sales; and a function
+            // is judged on the values the source holds)
+            let keys = values_alone(q);
             assert!(keys || q.contains(" WHERE "), "{filter}: {asked:#?}\n{note}");
         }
         // (the keys of the rows left out, by the contrary of the condition)
+        let own = filter.contains("LOOKUPVALUE(Sales");
+        let looks = |q: &str| own && q.starts_with("SELECT \"Prod\", \"Qty\" FROM");
+        let looks = |q: &str| looks(q) || own && q.starts_with("SELECT \"Qty\", \"Tag\" FROM");
         let rows: Vec<_> = (statements.iter())
-            .filter(|(q, _)| !q.contains(" GROUP BY "))
+            .filter(|(q, _)| !q.contains(" GROUP BY ") && !looks(q))
             .collect();
         assert_eq!(rows.len(), 1, "{filter}: {statements:#?}");
         assert!(rows[0].0.contains(holds), "{filter}: {}", rows[0].0);
         assert!(rows[0].1 <= most, "{filter}: {} rows by {}", rows[0].1, rows[0].0);
         let here = note["tables"][0]["role_filters_kept_here"].to_string();
         assert_eq!(
-            here.contains("LEN(Sales[Tag]) = 1"),
+            here.contains("LEN(Sales[Tag]) = Sales[Prod]"),
             filter.contains("LEN"),
             "{note}"
         );
@@ -553,6 +691,139 @@ fn a_reader_of_a_server_is_given_groups_and_told_no_statement() {
     }
 }
 
+/// Two readers of a server whose role reads their name and keeps them the same rows: the second is given what the source answered
+/// the first, before any row was read; one who is kept others asks for their own.
+#[test]
+fn readers_the_source_is_asked_the_same_for_share_its_answer() {
+    let fake = Server::fake();
+    let mut d = few_sales();
+    let filter = "Sales[Tag] = IF(USERPRINCIPALNAME() IN {\"ana\", \"bob\"}, \"x\", \"y\")";
+    d.0.roles = vec![vec![("Sales", filter)]];
+    let mut p = over(&fake, &d.0);
+    p.dq.direct_query.sent = true;
+    run(
+        &mut p.dq,
+        "view.set_direct_query",
+        json!({"allow_connectors": [p.v.connector]}),
+    );
+    let fields = [
+        json!({"role": "Values", "field": "Prod[Name]"}),
+        json!({"role": "Values", "field": "Sum(Sales[Qty])"}),
+    ];
+    let add = json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200, "fields": fields});
+    let visual = run(&mut p.dq, "visual.add", add)["visual"].clone();
+    for (who, want, asks) in [
+        ("ana", json!([["a", 4]]), true),
+        ("bob", json!([["a", 4]]), false),
+        ("eve", json!([["b", 7]]), true),
+        ("ana", json!([["a", 4]]), false),
+    ] {
+        let _scope = crate::call_scope::served_roles(Some(crate::call_scope::ServedRoles {
+            roles: vec![ROLES[0].into()],
+            user: who.into(),
+            custom_data: None,
+        }));
+        fake.fake.as_ref().unwrap().asked();
+        let ask = json!({"page": "Main", "visual": visual, "limit": 10});
+        let got = run(&mut p.dq, "visual.rows", ask);
+        assert_eq!(got["data"]["rows"], want, "{who}: {got}");
+        let asked = fake.fake.as_ref().unwrap().asked();
+        let sums = asked.iter().any(|(q, _)| q.contains("SUM("));
+        assert_eq!(sums, asks, "{who}: {asked:#?}");
+    }
+}
+
+/// Whether the products have a blank row, for a measure that has a value for each of them: the source is asked for one sale
+/// without a product, not for the products of every sale.
+#[test]
+fn a_blank_row_is_told_by_one_row() {
+    let fake = Server::fake();
+    let mut d = few_sales();
+    d.0.roles = vec![vec![("Prod", "Prod[Name] = \"a\"")]];
+    let mut p = over(&fake, &d.0);
+    p.view(&d.0, true);
+    for s in [&mut p.dq, &mut p.imported] {
+        let add = json!({"table": "Sales", "name": "Every", "expression": "SUM(Sales[Qty]) + 0"});
+        run(s, "measure.add", add);
+    }
+    let (_, asked, note) = asked_by(&mut p, &["Prod[Name]", "[Every]"], false);
+    assert_eq!(path_of(&note, "Sales"), "aggregate", "{note:#}");
+    let of_sales = of(&asked, "Sales");
+    assert!(of_sales.iter().any(|(q, _)| q.ends_with("LIMIT 1")), "{asked:#?}");
+    let every_key = |q: &str| values_alone(q) && !q.contains(" WHERE ");
+    assert!(!of_sales.iter().any(|(q, _)| every_key(q)), "{asked:#?}");
+}
+
+/// Decimal numbers, doubles and moments compared to their last digit by a real source, which then gives groups: the fake one
+/// holds no moment.
+#[test]
+fn a_real_source_is_asked_for_groups_by_decimals_and_moments() {
+    for v in servers() {
+        if !["postgresql", "mysql", "sqlserver"].contains(&v.connector) {
+            continue;
+        }
+        for (filter, groups) in [
+            ("Sales[Weight] < 2.75", true),
+            ("Sales[Weight] >= 0.1", true),
+            ("Sales[Amount] <> 0.1", true),
+            ("Sales[Date] >= DATE(2021, 1, 1)", true),
+            ("Sales[Date] = DATE(2020, 12, 15)", true),
+            ("NOT Sales[Date] = DATE(2020, 12, 15)", true),
+            // (a moment so near midnight that a model may round it there)
+            ("Sales[Date] < DATE(2021, 1, 3)", false),
+        ] {
+            let mut d = sales();
+            d.0.roles = vec![vec![("Sales", filter)]];
+            let typed = Typed {
+                schema: format!("near_{}", std::process::id()),
+                days: false,
+                narrow: false,
+                collation: 0,
+                other: false,
+                odd: false,
+                apart: true,
+                most: 1_000,
+                modes: Vec::new(),
+            };
+            let mut p = Pair::new(&v, typed.clone(), &d.0);
+            if !groups {
+                if v.connector != "postgresql" {
+                    typed.drop(&v, &d.0);
+                    continue;
+                }
+                let near = "\"Date\" = timestamp '2021-01-02 23:59:59.9999'";
+                v.send(&format!(
+                    "UPDATE {}.\"Sales\" SET {near} WHERE \"Qty\" = 12;",
+                    typed.schema
+                ));
+                p.read();
+            }
+            p.view(&d.0, true);
+            let got = ask_beside(&mut p, &["Sales[Tag]", "Sum(Sales[Qty])"]);
+            let way = if groups { "aggregate" } else { "rows" };
+            assert_eq!(path_of(&got, "Sales"), way, "{} {filter}: {got:#}", v.connector);
+            typed.drop(&v, &d.0);
+        }
+    }
+}
+
+/// How the visual of `fields` was read, its rows the same as over the rows imported.
+fn ask_beside(p: &mut Pair<'_>, fields: &[&str]) -> Value {
+    let list: Vec<Value> = (fields.iter())
+        .map(|f| json!({"role": "Values", "field": f}))
+        .collect();
+    let q = Asked::Visual(Shown {
+        add: json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200, "fields": list}),
+        then: Vec::new(),
+        what: format!("{fields:?}"),
+    });
+    p.dq.direct_query.rows_only = false;
+    let (got, want) = (q.answer(&mut p.dq).unwrap(), q.answer(&mut p.imported).unwrap());
+    let any_case = |v: &Value| v["rows"].to_string().to_lowercase();
+    assert_eq!(any_case(&got), any_case(&want), "{got:#}");
+    got["direct_query"].clone()
+}
+
 /// Filters drawn over the columns of the model, by table; `plain`: of those a source may be told whole.
 fn drawn(r: &mut Rng, plain: bool) -> Vec<Vec<(&'static str, &'static str)>> {
     let leaves: &[(&str, &[&str])] = &[
@@ -573,6 +844,13 @@ fn drawn(r: &mut Rng, plain: bool) -> Vec<Vec<(&'static str, &'static str)>> {
                 "Sales[Tag] IN {\"X\", \"fi\", BLANK()}",
                 "Sales[Tag] < \"b\"",
                 "LEN(Sales[Tag]) > 1",
+                "LEFT(Sales[Tag], 1) = \"a\"",
+                "CONTAINSSTRING(Sales[Tag], \"b\")",
+                "MOD(Sales[Qty], 2) = 1",
+                "MONTH(Sales[Date]) <> 3",
+                "Sales[Weight] > 0.5",
+                "Sales[Weight] <= 1.25",
+                "Sales[Amount] = 0.1",
                 "Sales[Paid]",
                 "Sales[Paid] = FALSE()",
                 "Sales[Paid] == FALSE()",
@@ -592,6 +870,8 @@ fn drawn(r: &mut Rng, plain: bool) -> Vec<Vec<(&'static str, &'static str)>> {
                 "Sales[Prod] = LOOKUPVALUE(Prod[Id], Prod[Name], \"zz\", 3)",
                 "Sales[Prod] IN SELECTCOLUMNS(FILTER(Prod, Prod[Name] = \"x\"), \"p\", Prod[Id])",
                 "Sales[Qty] = MAX(Stock[Level])",
+                "Sales[Prod] = LOOKUPVALUE(Sales[Prod], Sales[Qty], 3, Sales[Prod], 1, 2)",
+                "Sales[Qty] >= LOOKUPVALUE(Sales[Qty], Sales[Tag], \"ab\", 1)",
                 "SWITCH(TRUE(), Sales[Qty] > 3, Sales[Paid], Sales[Qty] < 1, TRUE())",
                 "IF(Sales[Paid], Sales[Qty] > 1, Sales[Tag] <> \"ab\")",
             ],
@@ -645,7 +925,7 @@ fn drawn(r: &mut Rng, plain: bool) -> Vec<Vec<(&'static str, &'static str)>> {
             for _ in 0..1 + r.below(3) {
                 let (t, of) = *r.pick(leaves);
                 let whole = |f: &&&str| {
-                    let not = ["Amount]", "Weight]", "< \"b\"", "LEN(", "MAX(", "SELECTCOLUMNS"];
+                    let not = ["MAX(", "SELECTCOLUMNS"];
                     !plain || not.iter().all(|n| !f.contains(n))
                 };
                 let of: Vec<&str> = of.iter().filter(whole).copied().collect();
@@ -692,6 +972,8 @@ fn judged(servers: &[Server], start: u64, cases: u64, plain: bool) {
         );
         for m in 0..cases.div_ceil(EACH) {
             let seed = start.wrapping_add(m);
+            // (one in four with more keys than a statement names, one with none named)
+            let _few = (m % 4 < 2).then(|| FewKeys::keys((m % 4) as usize * 2));
             let mut r = Rng(seed);
             let mut d = data(&mut r, true);
             at_the_limits(&mut r, &mut d, v);
@@ -767,7 +1049,12 @@ fn judged(servers: &[Server], start: u64, cases: u64, plain: bool) {
                             continue;
                         }
                         grouped += usize::from(q.contains(" WHERE ") && q.contains("SUM("));
-                        if !rows && (values_alone(q) || whole(t.name)) {
+                        // (and, whichever way, the values of a column that a filter reads by a function, to be judged here)
+                        let judged = q.rsplit_once(" GROUP BY \"").is_some_and(|(_, c)| {
+                            let c = format!("[{}]", c.trim_end_matches('"'));
+                            d.roles.iter().flatten().any(|(_, f)| f.contains(&c))
+                        });
+                        if values_alone(q) && (!rows || judged) || !rows && whole(t.name) {
                             continue;
                         }
                         if q.contains(" WHERE ") {

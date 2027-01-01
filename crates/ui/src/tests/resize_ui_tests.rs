@@ -310,3 +310,77 @@ fn a_page_keeps_its_drawing_while_the_window_changes() {
         );
     }
 }
+
+/// Going to a visual enlarged, to the phone layout and back, the drawing of before stands in at its own shape
+/// and nothing under the pointer is read on it, until the new one is there.
+#[test]
+fn a_drawing_of_something_else_is_neither_stretched_nor_read() {
+    let mut w = Window::new((1600.0, 960.0), 1);
+    let (chart, r) = find(w.h.state(), "clusteredColumnChart");
+    let page = canvas::page_items(w.h.state()).unwrap().0;
+    // a place of the page where a click selects a mark
+    let mark = |a: &App| {
+        let img = a.shown.as_ref().unwrap().1.as_ref().unwrap().clone();
+        (0..40)
+            .flat_map(|i| (0..40).map(move |j| (i, j)))
+            .map(|(i, j)| r.min + vec2(r.width() * i as f32 / 40.0, r.height() * j as f32 / 40.0))
+            .find(|p| {
+                img.hit_at(p.x, p.y)
+                    .is_some_and(|h| matches!(h.action, bicraft_render::hits::HitAction::Send { .. }))
+            })
+    };
+    let at = mark(w.h.state()).expect("a mark to click");
+    let shape = |r: Rect| r.width() / r.height();
+    let own = shape(w.h.state().placed.unwrap().rect);
+    w.slow = 40;
+    for step in ["enlarged", "back", "phone", "page"] {
+        let a = w.h.state_mut();
+        match step {
+            "enlarged" => crate::focus::enter(a, &page, &chart, false),
+            "back" => crate::focus::exit(a),
+            _ => a.mobile.on = step == "phone",
+        }
+        for _ in 0..4 {
+            w.frame();
+        }
+        if matches!(step, "back" | "page") {
+            // the page itself is among the drawings kept: it is there at once
+            assert!(!w.h.state().stands_in, "{step}");
+            w.settle();
+            continue;
+        }
+        let before = w.h.state().answers;
+        w.h.state_mut().last_action = None;
+        let on = screen(w.h.state(), at);
+        for pressed in [None, Some(true), Some(false)] {
+            w.pointer(on, pressed);
+        }
+        w.frame();
+        let a = w.h.state();
+        assert!(w.left > 0, "{step}: still being drawn");
+        assert_eq!(a.last_action, None, "{step}: a click read the drawing of before");
+        assert_eq!(a.answers, before, "{step}");
+        assert!(a.shown.is_some(), "{step}: the drawing stands in");
+        let place = a.placed.unwrap().rect;
+        let drawn = *w.pictures().last().expect("a drawing");
+        assert!(
+            place.expand(1.0).contains_rect(drawn),
+            "{step}: {drawn:?} in {place:?}"
+        );
+        if step == "phone" {
+            assert!((shape(drawn) - own).abs() < 0.05, "{step}: {drawn:?}");
+        }
+        w.slow = 1;
+        w.left = w.left.min(1);
+        w.settle();
+        w.slow = 40;
+    }
+    // drawn, the page is read again
+    let on = screen(w.h.state(), at);
+    w.h.state_mut().last_action = None;
+    for pressed in [None, Some(true), Some(false)] {
+        w.pointer(on, pressed);
+    }
+    w.settle();
+    assert!(w.h.state().last_action.is_some(), "a click on the page itself");
+}

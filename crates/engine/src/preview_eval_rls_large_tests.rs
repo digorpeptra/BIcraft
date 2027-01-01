@@ -238,7 +238,32 @@ fn a_shops_roles_answer_as_if_their_rows_were_alone() {
             ),
         ]
     };
+    let price = |product: u32| (product - 1) * 77 % products;
+    let mut sold = vec![0u32; products as usize];
+    for (p, q) in product.iter().zip(&qty) {
+        sold[*p as usize - 1] += q;
+    }
+    let most = sold.iter().sum::<u32>() / products;
+    let much = format!("SUMX(RELATEDTABLE(Sales), Sales[Qty]) > {most}");
     let cases = [
+        // (a measure over another table in the context of each sale, in a model that has calculation groups)
+        Case {
+            filters: vec![("Sales", "[Cost] > 123")],
+            user: "x",
+            kept: vec![("Sales", product.iter().map(|p| price(*p) > 100).collect())],
+        },
+        // (an iterator over the rows related to each product)
+        Case {
+            filters: vec![("Product", String::leak(much))],
+            user: "x",
+            kept: vec![
+                ("Product", sold.iter().map(|n| *n > most).collect()),
+                (
+                    "Sales",
+                    product.iter().map(|p| sold[*p as usize - 1] > most).collect(),
+                ),
+            ],
+        },
         Case {
             filters: vec![("Store", "Store[Region] <> \"R1\"")],
             user: "x",
@@ -343,6 +368,7 @@ fn a_shops_roles_answer_as_if_their_rows_were_alone() {
         measures: &[
             ("Total", "SUM(Sales[Amount])"),
             ("Clients", "DISTINCTCOUNT(Sales[Client])"),
+            ("Cost", "SUM(Product[Price])"),
             ("Share", "DIVIDE([Total], CALCULATE([Total], ALL(Store)))"),
             ("Last year", "CALCULATE([Total], SAMEPERIODLASTYEAR(Day[Date]))"),
         ],

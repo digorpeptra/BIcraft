@@ -26,6 +26,9 @@ function checked(v: any, kind: Kind): any {
         // (its length in bytes, as BIcraft counts it)
         return typeof v === "string" && v.charAt(0) === "{" && unescape(encodeURIComponent(v)).length <= 30000 && !/[\u0000-\u001f\u007f-\u009f]/.test(v) ? v : undefined;
     }
+    if (kind === "names") {
+        return typeof v === "string" && unescape(encodeURIComponent(v)).length <= 30000 && !/[\u0000-\u001f\u007f-\u009f]/.test(v) && /=\s*#[0-9A-Fa-f]{6}/.test(v) ? v : undefined;
+    }
     return typeof v === "string" && v.trim() !== "" && Array.from(v).length <= 200 && !/[\u0000-\u001f\u007f-\u009f]/.test(v) ? v : undefined;
 }
 

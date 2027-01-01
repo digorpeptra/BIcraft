@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::Error;
 use crate::header::{self, Header, bool_field, num_field};
@@ -204,6 +204,16 @@ pub struct BackupLog {
 #[derive(Debug, Clone)]
 pub struct Abf<'a> {
     pub(crate) bytes: &'a [u8],
+    pub(crate) list: Arc<Listed>,
+}
+
+/// What [`Abf::parse`] read of a backup: its files and where they are. Whoever keeps the backup's bytes keeps it too, and
+/// looks at them again without reading the list ([`Abf::listed`]).
+#[derive(Debug, Clone)]
+pub struct AbfList(Arc<Listed>);
+
+#[derive(Debug)]
+pub(crate) struct Listed {
     pub(crate) header: Header,
     log: BackupLog,
     pub(crate) files: Vec<FileEntry>,
@@ -307,33 +317,49 @@ impl<'a> Abf<'a> {
         let log = parse_log(log_bytes)?;
 
         let (files, unmatched_log_records) = join(&dir, log_index, &log, header.apply_compression)?;
-        Ok(Abf {
-            bytes,
+        let list = Listed {
             header,
             log,
             files,
             finder: Finder::default(),
             unmatched_log_records,
+        };
+        Ok(Abf {
+            bytes,
+            list: Arc::new(list),
         })
     }
 
+    /// The backup `bytes`, whose list is known: that of the very same bytes.
+    pub fn listed(bytes: &'a [u8], list: &AbfList) -> Abf<'a> {
+        Abf {
+            bytes,
+            list: Arc::clone(&list.0),
+        }
+    }
+
+    /// Its list, for [`Abf::listed`].
+    pub fn list(&self) -> AbfList {
+        AbfList(Arc::clone(&self.list))
+    }
+
     pub fn header(&self) -> &Header {
-        &self.header
+        &self.list.header
     }
 
     pub fn backup_log(&self) -> &BackupLog {
-        &self.log
+        &self.list.log
     }
 
     /// All files, in stream order (virtual directory order).
     pub fn files(&self) -> &[FileEntry] {
-        &self.files
+        &self.list.files
     }
 
     /// Finds a file by logical path (exact, then ASCII case-insensitive with `\` treated as
     /// `/`), then by virtual-directory name.
     pub fn entry(&self, path: &str) -> Option<&FileEntry> {
-        self.finder.entry(&self.files, path)
+        self.list.finder.entry(&self.list.files, path)
     }
 
     /// The payload of a file, by path as in [`Abf::entry`].
@@ -360,7 +386,8 @@ impl<'a> Abf<'a> {
 
     /// The `metadata.sqlitedb` entry, found by file name (case-insensitive).
     pub fn metadata_entry(&self) -> Option<&FileEntry> {
-        self.files
+        self.list
+            .files
             .iter()
             .find(|f| f.name().eq_ignore_ascii_case(METADATA_NAME))
     }
@@ -375,7 +402,7 @@ impl<'a> Abf<'a> {
         let mut kinds = BTreeMap::new();
         let mut system_tables = BTreeMap::new();
         let mut payload_bytes = 0u64;
-        for f in &self.files {
+        for f in &self.list.files {
             *kinds.entry(f.kind).or_insert(0) += 1;
             if let Some(t) = f.system_table {
                 *system_tables.entry(t).or_insert(0) += 1;
@@ -384,18 +411,18 @@ impl<'a> Abf<'a> {
         }
         Summary {
             stream_bytes: self.bytes.len(),
-            file_count: self.files.len(),
+            file_count: self.list.files.len(),
             payload_bytes,
             kinds,
             system_tables,
-            header_sync_version: self.header.sync_version,
-            log_sync_version: self.log.sync_version.clone(),
-            crc_markers: self.header.crc_markers,
-            apply_compression: self.header.apply_compression,
-            is_tabular: self.log.is_tabular,
-            file_groups: self.log.file_groups.len(),
+            header_sync_version: self.list.header.sync_version,
+            log_sync_version: self.list.log.sync_version.clone(),
+            crc_markers: self.list.header.crc_markers,
+            apply_compression: self.list.header.apply_compression,
+            is_tabular: self.list.log.is_tabular,
+            file_groups: self.list.log.file_groups.len(),
             has_metadata_sqlitedb: self.metadata_entry().is_some(),
-            unmatched_log_records: self.unmatched_log_records,
+            unmatched_log_records: self.list.unmatched_log_records,
         }
     }
 }
