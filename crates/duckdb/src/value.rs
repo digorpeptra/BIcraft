@@ -65,6 +65,8 @@ pub enum Type {
     Map(Box<Type>, Box<Type>),
     /// UNION: its members' names and types.
     Union(Vec<(String, Type)>),
+    /// VARIANT: each row's value has a type of its own, lists and objects (read as STRUCTs) among them.
+    Variant,
     /// A type this reader does not decode, with its DuckDB name.
     Unsupported(String),
 }
@@ -114,6 +116,7 @@ impl Type {
             Type::Struct(fields) => format!("STRUCT({})", fields_name(fields)),
             Type::Map(key, value) => format!("MAP({}, {})", key.name(), value.name()),
             Type::Union(members) => format!("UNION({})", fields_name(members)),
+            Type::Variant => "VARIANT".into(),
             Type::Unsupported(name) => name.clone(),
         }
     }
@@ -223,7 +226,9 @@ pub(crate) enum Phys {
     Array,
     /// GEOMETRY: strings of bytes or columns of coordinates (`geometry.rs`).
     Geometry,
-    /// A layout this reader cannot even skip (variant statistics).
+    /// VARIANT: a store of values and columns of some of them (`variant.rs`).
+    Variant,
+    /// A layout this reader cannot even skip.
     Other,
 }
 
@@ -240,6 +245,16 @@ impl Phys {
         })
     }
 
+    /// The integers a DECIMAL of `width` digits is stored as.
+    pub(crate) fn of_decimal(width: u8) -> Phys {
+        match width {
+            0..=4 => Phys::I16,
+            5..=9 => Phys::I32,
+            10..=18 => Phys::I64,
+            _ => Phys::I128,
+        }
+    }
+
     /// Integers, whose statistics and constants are written as varints.
     pub(crate) fn is_numeric(self) -> bool {
         !matches!(
@@ -250,6 +265,7 @@ impl Phys {
                 | Phys::Struct
                 | Phys::Array
                 | Phys::Geometry
+                | Phys::Variant
                 | Phys::Other
         )
     }
@@ -275,7 +291,6 @@ fn unsupported_name(id: u64) -> String {
         105 => "AGGREGATE_STATE",
         107 => "UNION",
         108 => "ARRAY",
-        109 => "VARIANT",
         _ => return format!("type id {id}"),
     }
     .into()
@@ -346,15 +361,9 @@ fn ty_at(node: &Node, depth: u32) -> Ty {
         21 => {
             let width = extra.map(|e| e.fu(200)).unwrap_or(18);
             let scale = extra.map(|e| e.fu(201)).unwrap_or(3);
-            let phys = match width {
-                0..=4 => Phys::I16,
-                5..=9 => Phys::I32,
-                10..=18 => Phys::I64,
-                _ => Phys::I128,
-            };
             match (u8::try_from(width), u8::try_from(scale)) {
                 (Ok(width), Ok(scale)) if width <= 38 && scale <= width => {
-                    plain(Type::Decimal { width, scale }, phys)
+                    plain(Type::Decimal { width, scale }, Phys::of_decimal(width))
                 }
                 _ => other(Phys::Other, Vec::new()),
             }
@@ -456,6 +465,7 @@ fn ty_at(node: &Node, depth: u32) -> Ty {
         36 => plain(Type::Bit, Phys::Varchar),
         39 => plain(Type::BigNum, Phys::Varchar),
         60 => plain(Type::Geometry, Phys::Geometry),
+        109 => plain(Type::Variant, Phys::Variant),
         _ => other(Phys::Other, Vec::new()),
     }
 }

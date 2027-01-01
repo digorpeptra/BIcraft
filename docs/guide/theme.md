@@ -31,13 +31,14 @@ people who confuse red and green can read.
 
 Power BI Desktop reads the same kind of file.
 
-Check that text stays readable on your colours: the command below lists the texts that are too close to
-their background.
+Check that text stays readable on your colours: the last command below compares each text with
+its background; those too close have `"passes": false`, and `failures` counts them.
 
 ## The same with commands
 
 ```sh
 bicraft-cli run --file workbook.json
+bicraft-cli refresh Stores.pbip --data-root .
 bicraft-cli run --open Stores.pbip --cmd 'theme.set={"theme": {"name": "Company", "dataColors": ["#0B3C5D", "#D9B310"]}}' --save
 bicraft-cli run --open Stores.pbip --cmd report.contrast
 ```

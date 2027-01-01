@@ -1,4 +1,4 @@
-//! What a merge breaks although each side alone was sound (`file.merge`, `docs/diff.md`, "What is
+//! What a merge breaks although each side alone was sound (`file.merge`, `docs/dev/diff.md`, "What is
 //! checked"): the merged model and report are read, their references resolved with the checks of
 //! `model.validate`, `model.analyze` and `report.validate`, and what neither side had already is
 //! listed.
@@ -17,7 +17,7 @@ use crate::Session;
 const MAX_LISTED: usize = 1000;
 
 /// The model and the report of one version.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Content {
     pub model: Option<SemanticModel>,
     pub report: Option<Report>,
@@ -140,7 +140,7 @@ fn problems(session: &Session) -> Problems {
     out
 }
 
-fn session(c: Content) -> Session {
+pub(crate) fn session(c: Content) -> Session {
     Session {
         model: c.model,
         report: c.report,

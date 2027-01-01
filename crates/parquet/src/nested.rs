@@ -65,6 +65,7 @@ pub enum Kind {
 #[derive(Debug)]
 pub struct Node {
     name: Arc<str>,
+    id: Option<i32>,
     kind: Kind,
     /// The definition level from which the field is present.
     def: u32,
@@ -76,6 +77,11 @@ pub struct Node {
 impl Node {
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The number the file's writer gave the field.
+    pub fn id(&self) -> Option<i32> {
+        self.id
     }
 
     pub fn kind(&self) -> Kind {
@@ -166,6 +172,7 @@ impl Schema<'_> {
         let node = |kind, shape| {
             Some(Node {
                 name: Arc::from(e.name.as_str()),
+                id: e.field_id,
                 kind,
                 def,
                 repeated: (e.repetition == Some(2)).then_some(rep),
@@ -264,6 +271,11 @@ impl<S: Source> Reader<S> {
     /// The selected columns, in schema order.
     pub fn fields(&self) -> &[Node] {
         &self.fields
+    }
+
+    /// Counts what is read against `budget`, which other readers share.
+    pub fn count_in(&mut self, budget: Budget) {
+        self.budget = budget;
     }
 
     /// The number of row groups.

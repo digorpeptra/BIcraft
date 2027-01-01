@@ -155,12 +155,12 @@ fn a_message_not_known_shows_in_english() {
     ] {
         assert_eq!(french(e), e);
     }
-    let fr = french("connector error: the request to http://a.b/ failed: the moon is not full");
+    let fr = french("the source could not be read: the request to http://a.b/ failed: the moon is not full");
     assert!(
         fr.contains("http://a.b/") && fr.ends_with("the moon is not full"),
         "{fr}"
     );
-    assert!(!fr.contains("connector error"), "{fr}");
+    assert!(!fr.contains("could not be read"), "{fr}");
 }
 
 /// The first line's lines (the step, the hint) are said too, the step's formula as it is.
@@ -179,7 +179,7 @@ fn every_line_of_a_query_error_is_said() {
 #[test]
 fn a_refusal_the_window_answers_reaches_it_as_the_engine_wrote_it() {
     let refused = |id: &str, e: &str| crate::engine_words::refusal(Lang::Fr, id, e.into());
-    let e = "connector error: no PostgreSQL credentials for `db:5432`: enter them in Get data › PostgreSQL \
+    let e = "the source could not be read: no PostgreSQL credentials for `db:5432`: enter them in Get data › PostgreSQL \
              database (source.credentials), or set A and B in the shell that runs bicraft; they are kept in \
              memory only, never stored";
     assert_eq!(refused("model.refresh", e), e);

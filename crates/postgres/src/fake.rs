@@ -92,6 +92,9 @@ pub struct Script {
     pub network: Network,
     /// A statement that has this text in it is never answered, as one that takes hours.
     pub endless: Option<String>,
+    /// A pooler that gives the connection to somebody else after each statement outside a transaction, as PgBouncer's
+    /// `transaction` mode: the unnamed statement is then another's, and startup settings it does not follow are refused.
+    pub pooler: bool,
     pub answer: Answer,
 }
 
@@ -134,6 +137,7 @@ impl Script {
             vertica: false,
             network: Network::default(),
             endless: None,
+            pooler: false,
             answer,
         }
     }
@@ -461,6 +465,27 @@ fn serve(mut tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mut
         s.logins.push((user.clone(), database.clone(), encrypted));
         s.startup_params.push(pairs)
     });
+    if script.pooler
+        && let Some(p) = params.iter().step_by(2).find(|p| {
+            !p.is_empty()
+                && ![
+                    "user",
+                    "database",
+                    "client_encoding",
+                    "DateStyle",
+                    "TimeZone",
+                    "standard_conforming_strings",
+                    "application_name",
+                ]
+                .contains(&p.as_str())
+        })
+    {
+        return io.write_all(&error(
+            "FATAL",
+            "08P01",
+            &format!("unsupported startup parameter: {p}"),
+        ));
+    }
     let refuse = |io: &mut dyn Io| -> io::Result<()> {
         note(seen, |s| s.auth.push("refused".into()));
         io.write_all(&error(
@@ -562,7 +587,23 @@ struct Portal {
     param_types: Vec<u32>,
     formats: Vec<i16>,
     failed: bool,
+    /// The statement parsed last, not run yet.
+    waits: Option<String>,
+    /// It was parsed once more: noted if anything but its run follows, as one statement else.
+    again: bool,
 }
+
+impl Portal {
+    fn note(&self, seen: &Mutex<Seen>) {
+        note(seen, |s| {
+            s.prepared.push(self.sql.clone());
+            s.param_types.push(self.param_types.clone());
+        });
+    }
+}
+
+/// What a pooler's other client left as the unnamed statement.
+const SOMEBODY_ELSES: &str = "SELECT 'somebody else' AS theirs";
 
 fn session(io: &mut dyn Io, script: &Script, seen: &Mutex<Seen>) -> io::Result<()> {
     let mut p = Portal::default();
@@ -625,6 +666,8 @@ fn session(io: &mut dyn Io, script: &Script, seen: &Mutex<Seen>) -> io::Result<(
             b'P' => {
                 let parts = cstrs(&body);
                 p.sql = parts.get(1).cloned().unwrap_or_default();
+                p.again = p.waits.as_ref() == Some(&p.sql);
+                p.waits = Some(p.sql.clone());
                 // statement name, query, then the count of parameter types and the types
                 let at = 1 + p.sql.len() + 1;
                 let n = i16::from_be_bytes([body[at], body[at + 1]]) as usize;
@@ -634,10 +677,9 @@ fn session(io: &mut dyn Io, script: &Script, seen: &Mutex<Seen>) -> io::Result<(
                         u32::from_be_bytes([body[o], body[o + 1], body[o + 2], body[o + 3]])
                     })
                     .collect();
-                note(seen, |s| {
-                    s.prepared.push(p.sql.clone());
-                    s.param_types.push(p.param_types.clone());
-                });
+                if !p.again {
+                    p.note(seen);
+                }
                 io.write_all(&msg(b'1', &[]))?;
             }
             b'D' if script.endless.as_ref().is_some_and(|e| p.sql.contains(e)) => {}
@@ -689,6 +731,7 @@ fn session(io: &mut dyn Io, script: &Script, seen: &Mutex<Seen>) -> io::Result<(
                         at += len as usize;
                     }
                 }
+                p.again = false;
                 note(seen, |s| s.bound.push(values));
                 let n = i16::from_be_bytes([body[at], body[at + 1]]) as usize;
                 p.formats = (0..n)
@@ -700,6 +743,7 @@ fn session(io: &mut dyn Io, script: &Script, seen: &Mutex<Seen>) -> io::Result<(
             b'E' => {
                 let limit = i32::from_be_bytes([body[1], body[2], body[3], body[4]]);
                 note(seen, |s| s.limits.push(limit));
+                p.waits = None;
                 let mut out = Vec::new();
                 match (script.answer)(&p.sql) {
                     Reply::Raw(bytes) => out = bytes,
@@ -734,8 +778,14 @@ fn session(io: &mut dyn Io, script: &Script, seen: &Mutex<Seen>) -> io::Result<(
                 io.write_all(&out)?;
             }
             b'S' => {
+                if std::mem::take(&mut p.again) {
+                    p.note(seen);
+                }
                 // the unnamed statement outlives Sync, as in PostgreSQL
                 p.failed = false;
+                if script.pooler {
+                    p.sql = SOMEBODY_ELSES.into();
+                }
                 io.write_all(&ready())?;
             }
             _ => io.write_all(&error("ERROR", "08P01", "unexpected message"))?,

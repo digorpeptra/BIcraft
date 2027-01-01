@@ -69,6 +69,13 @@ pub struct Timed<S> {
     limit: Duration,
 }
 
+/// A name of its own for a statement, by which its server is asked to stop it: another client's could not be meant.
+pub fn statement_id() -> String {
+    use std::hash::{BuildHasher as _, RandomState};
+    let half = || RandomState::new().hash_one(Instant::now());
+    format!("bicraft-{:016x}{:016x}", half(), half())
+}
+
 impl<S> Timed<S> {
     /// `inner` without a deadline.
     pub fn new(inner: S) -> Self {
@@ -88,6 +95,11 @@ impl<S> Timed<S> {
 
     pub fn get_ref(&self) -> &S {
         &self.inner
+    }
+
+    /// Whether nobody waits for the answer any more: its time or the command's is over, or it was cancelled.
+    pub fn is_over(&self) -> bool {
+        self.check().is_err()
     }
 
     fn check(&self) -> std::io::Result<()> {
@@ -145,12 +157,23 @@ impl<S: Write> Write for Timed<S> {
     }
 }
 
-/// A TCP connection to `host:port`, trying at most 16 of its addresses, each within `timeout` and all
-/// within the time a server gives the command.
+/// A TCP connection to `host:port`, trying at most 16 of its addresses: the lookup of the name and all of them
+/// within `timeout`, and within the time a server gives the command.
 pub fn tcp(product: &str, host: &str, port: u16, timeout: Duration) -> Result<TcpStream, ConnectError> {
-    let stopped = |e: std::io::Error| network(format!("{product}: {e}"));
+    use bicraft_env::deadline;
+    deadline::check().map_err(|e| network(format!("{product}: {e}")))?;
+    let of_command = deadline::left().filter(|left| *left <= timeout);
+    let _ends = deadline::set(Instant::now().checked_add(of_command.unwrap_or(timeout)));
+    let stopped = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::TimedOut if of_command.is_none() => network(format!(
+            "{product}: {host}:{port} did not answer within {} seconds{}",
+            timeout.as_secs(),
+            bicraft_env::proxy::not_for(host)
+        )),
+        _ => network(format!("{product}: {e}")),
+    };
     let name = host.to_string();
-    let found = bicraft_env::deadline::leaving(move || (name.as_str(), port).to_socket_addrs());
+    let found = deadline::leaving(move || (name.as_str(), port).to_socket_addrs());
     let addrs: Vec<_> = found
         .map_err(stopped)?
         .map_err(|_| {
@@ -163,13 +186,11 @@ pub fn tcp(product: &str, host: &str, port: u16, timeout: Duration) -> Result<Tc
         .collect();
     let addrs = crate::reach::open(host, &addrs).map_err(|why| network(format!("{product}: {why}")))?;
     let mut last = None;
-    for a in &addrs {
-        bicraft_env::deadline::check().map_err(|e| network(format!("{product}: {e}")))?;
-        let left = bicraft_env::deadline::left().map_or(timeout, |left| left.min(timeout));
+    for (n, a) in addrs.iter().enumerate() {
+        deadline::check().map_err(stopped)?;
+        let left = share(deadline::left().unwrap_or(timeout), addrs.len().saturating_sub(n));
         let to = *a;
-        match bicraft_env::deadline::leaving(move || TcpStream::connect_timeout(&to, left))
-            .map_err(stopped)?
-        {
+        match deadline::leaving(move || TcpStream::connect_timeout(&to, left)).map_err(stopped)? {
             Ok(s) => return Ok(s),
             Err(e) => last = Some(e),
         }
@@ -181,6 +202,13 @@ pub fn tcp(product: &str, host: &str, port: u16, timeout: Duration) -> Result<Tc
         ),
         None => format!("{product}: `{host}` has no address"),
     }))
+}
+
+/// How long the next of `addresses` still to try may take of the time `left`: one that never answers leaves theirs
+/// to the others.
+fn share(left: Duration, addresses: usize) -> Duration {
+    let of = u32::try_from(addresses).unwrap_or(u32::MAX).max(1);
+    left.checked_div(of).unwrap_or(left).max(Duration::from_millis(1))
 }
 
 /// A duration option of `function`, bounded to 1 s – 24 h.
@@ -253,5 +281,23 @@ pub fn host_key(text: &str, default_port: u16) -> String {
         Ok((h, port)) if h.contains(':') => format!("[{h}]:{port}"),
         Ok((h, port)) => format!("{h}:{port}"),
         Err(_) => text.trim().to_ascii_lowercase(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 16 addresses that never answer took 16 times the time to connect.
+    #[test]
+    fn the_addresses_of_a_name_share_the_time_to_connect() {
+        let all = Duration::from_secs(15);
+        let mut left = all;
+        for n in (1..=16).rev() {
+            let one = share(left, n);
+            assert!(one <= left && one >= Duration::from_millis(900), "{one:?}");
+            left = left.saturating_sub(one);
+        }
+        assert_eq!(share(all, 1), all);
     }
 }

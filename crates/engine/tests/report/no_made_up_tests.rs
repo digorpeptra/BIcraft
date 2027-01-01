@@ -298,7 +298,8 @@ fn joined<'a>(l: impl Iterator<Item = &'a str>) -> String {
     l.collect::<Vec<_>>().join(" ")
 }
 
-/// The gate gives each visual a minute (docs/ci.md): the one whose time runs out here has the five seconds that users have, so
+/// The gate gives each visual a minute (docs/dev/checks.md, "Tests on a busy machine"): the one whose time runs out
+/// here has the five seconds that users have, so
 /// the test runs in a process of its own, which reads that limit once.
 #[test]
 fn no_way_out_shows_a_figure_nobody_computed() {
@@ -403,12 +404,13 @@ fn no_way_out() {
                 .map(|v| v["status"].as_str().unwrap().to_string())
                 .collect()
         };
-        // a command stopped by its caller draws nothing at all
+        // a command stopped by its caller draws nothing at all, and always says so
         let stopped = |e: String| assert!(e.contains(bicraft_engine::CANCELLED), "{}: {e}", c.name);
         let ask = json!({"page": "Main", "system_fonts": false, "text_dump": true});
         match c.s.execute("report.render", &ask) {
             Err(e) => stopped(e),
             Ok(r) => {
+                assert_ne!(c.name, "cancelled", "{r}");
                 let texts = r["pages"][0]["texts"].as_array().unwrap();
                 said(
                     "report.render",
@@ -428,6 +430,7 @@ fn no_way_out() {
             match c.s.execute(id, &p) {
                 Err(e) => stopped(e),
                 Ok(r) => {
+                    assert_ne!(c.name, "cancelled", "{id}: {r}");
                     let pdf = bicraft_render::pdf_read::inspect(&std::fs::read(&path).unwrap()).unwrap();
                     said(
                         id,
@@ -450,6 +453,7 @@ fn no_way_out() {
             match c.s.export_view(&view, id, &p) {
                 Err(e) => stopped(e),
                 Ok(e) => {
+                    assert_ne!(c.name, "cancelled", "a view's {id}");
                     let texts = if id == "report.render" {
                         joined(
                             e.result["pages"][0]["texts"]
@@ -473,4 +477,38 @@ fn no_way_out() {
     println!("{table}");
     errors.append(&mut tops);
     assert!(errors.is_empty(), "{} errors: {errors:#?}", errors.len());
+}
+
+/// A refresh that loads nothing is why there are still no data, and a file that is gone is said, without its
+/// path: who reads the report may not know it.
+#[test]
+fn a_visual_without_data_says_that_the_refresh_failed() {
+    let dir = TempDir::new("no-data-refresh");
+    let (gone, bad) = (dir.path().join("gone.csv"), dir.path().join("bad.json"));
+    std::fs::write(&bad, "the till is shut").unwrap();
+    let of = |s: &Session| s.snapshot()["report"]["pages"][0]["visuals"][0]["data"]["cause"].clone();
+    for (expression, cause) in [
+        (
+            format!("Csv.Document(File.Contents({gone:?}), [Delimiter=\",\"])"),
+            "refresh_file",
+        ),
+        (format!("Json.Document(File.Contents({bad:?}))"), "refresh_failed"),
+    ] {
+        let mut s = report(Load::Later(&expression), TOTAL);
+        let d = dir.path().join(cause);
+        std::fs::create_dir_all(&d).unwrap();
+        run(
+            &mut s,
+            "project.new",
+            json!({"dir": d, "name": "Shop", "format": "tmsl"}),
+        );
+        assert_ne!(of(&s), json!(cause));
+        let before = s.revision;
+        let ask = json!({"data_root": dir.path()});
+        let e = s.execute("model.refresh", &ask).unwrap_err();
+        assert!(e.contains("nothing was refreshed"), "{e}");
+        assert_eq!(of(&s), json!(cause), "{e}");
+        // (what is on screen is drawn again)
+        assert_ne!(s.revision, before);
+    }
 }

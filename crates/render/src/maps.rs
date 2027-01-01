@@ -1,4 +1,4 @@
-//! Map visuals drawn offline (docs/formats/maps.md, docs/render.md "Maps"): no tiles; an open
+//! Map visuals drawn offline (docs/formats/maps.md, docs/dev/render.md "Maps"): no tiles; an open
 //! basemap of Natural Earth's vector data (public domain, [`crate::geo`]). Drawing only: nothing
 //! here writes to the file.
 //!
@@ -65,10 +65,6 @@ fn drawn(note: Option<String>) -> MapOut {
         status: "drawn",
         note,
     }
-}
-
-fn fr(ctx: &Ctx<'_>) -> bool {
-    ctx.ui_lang == "fr"
 }
 
 fn placeholder(cv: &mut Canvas, b: Bx, ctx: &Ctx<'_>, lines: &[String], note: String) -> MapOut {
@@ -139,7 +135,8 @@ fn row_fill(ds: &Dataset, row: usize) -> Option<Rgb> {
 }
 
 /// Legend values in their order, and each row's colour index.
-fn legend(ds: &Dataset, li: Option<usize>, ctx: &Ctx<'_>) -> (Vec<(String, Rgb)>, Vec<usize>) {
+/// A value's colour is the one the report gives it (`dataPoint.fill`), else the theme's in legend order.
+fn legend(ds: &Dataset, li: Option<usize>, f: &Fmt, ctx: &Ctx<'_>) -> (Vec<(String, Rgb)>, Vec<usize>) {
     let Some(li) = li else {
         return (Vec::new(), vec![0; rows(ds).len()]);
     };
@@ -159,7 +156,11 @@ fn legend(ds: &Dataset, li: Option<usize>, ctx: &Ctx<'_>) -> (Vec<(String, Rgb)>
         .enumerate()
         .map(|(i, v)| {
             let t = col.map(|c| hits::cell(v, c, ctx)).unwrap_or_default();
-            (if t.is_empty() { ctx.blank() } else { t }, ctx.color(i))
+            let own = f.colors.of_value(ctx.identity, v);
+            (
+                if t.is_empty() { ctx.blank() } else { t },
+                own.unwrap_or(ctx.color(i)),
+            )
         })
         .collect();
     let idx = rows(ds)
@@ -679,23 +680,14 @@ impl Doubts {
 
     /// The counts at the bottom left of a map, their tooltip naming the locations.
     fn mark(&self, cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx) {
-        let fr = fr(ctx);
         let (n, g) = (self.missed.len(), self.guessed.len());
         let mut text = Vec::new();
         if n > 0 {
-            text.push(match (fr, n) {
-                (false, 1) => "1 place not found".to_string(),
-                (false, _) => format!("{n} places not found"),
-                (true, 1) => "1 lieu introuvable".to_string(),
-                (true, _) => format!("{n} lieux introuvables"),
-            });
+            let words = ctx.own(if n == 1 { "map_missed_one" } else { "map_missed" });
+            text.push(words.replace("{n}", &n.to_string()));
         }
         if g > 0 {
-            text.push(if fr {
-                format!("{g} à vérifier")
-            } else {
-                format!("{g} to check")
-            });
+            text.push(ctx.own("map_check").replace("{n}", &g.to_string()));
         }
         if text.is_empty() {
             return;
@@ -711,25 +703,18 @@ impl Doubts {
         if !ctx.ix.on() {
             return;
         }
-        let why = |m: Miss| match (m, fr) {
-            (Miss::Unknown, false) => "not found",
-            (Miss::Unknown, true) => "introuvable",
-            (Miss::NoArea, false) => "on no area of the map",
-            (Miss::NoArea, true) => "sur aucune zone de la carte",
-            (Miss::Several, false) => "several places: add the country",
-            (Miss::Several, true) => "plusieurs lieux : ajoutez le pays",
-            (Miss::Address, false) => "needs an online map service",
-            (Miss::Address, true) => "nécessite un service de cartes en ligne",
+        let why = |m: Miss| {
+            ctx.own(match m {
+                Miss::Unknown => "map_unknown",
+                Miss::NoArea => "map_no_area",
+                Miss::Several => "map_several",
+                Miss::Address => "map_address",
+            })
         };
         let more = |n: usize| {
             (n > MAX_NAMED).then(|| {
-                let left = n - MAX_NAMED;
-                let t = if fr {
-                    format!("et {left} de plus")
-                } else {
-                    format!("and {left} more")
-                };
-                ("\u{2026}".to_string(), t)
+                let left = (n - MAX_NAMED).to_string();
+                ("\u{2026}".to_string(), ctx.own("map_more").replace("{n}", &left))
             })
         };
         let mut tip: Vec<(String, String)> = Vec::new();
@@ -737,7 +722,7 @@ impl Doubts {
             self.missed
                 .iter()
                 .take(MAX_NAMED)
-                .map(|(t, m)| (t.clone(), why(*m).to_string())),
+                .map(|(t, m)| (t.clone(), why(*m))),
         );
         tip.extend(more(n));
         tip.extend(self.guessed.iter().take(MAX_NAMED).cloned());
@@ -829,7 +814,7 @@ impl Location {
 
 /// Why the detailed maps are not here: the browser app is still waiting for them, or its server
 /// could not give them.
-fn details_missing(fr: bool) -> Option<&'static str> {
+pub(crate) fn details_missing(ctx: &Ctx<'_>) -> Option<String> {
     #[cfg(target_arch = "wasm32")]
     {
         let states = [
@@ -839,21 +824,13 @@ fn details_missing(fr: bool) -> Option<&'static str> {
         ]
         .map(bicraft_parts::asked);
         if states.contains(&Some(bicraft_parts::State::Failed)) {
-            return Some(if fr {
-                "Le serveur n'a pas pu donner la carte détaillée : rechargez la page"
-            } else {
-                "The server could not give the detailed map: reload the page"
-            });
+            return Some(ctx.own("map_failed"));
         }
         if states.contains(&Some(bicraft_parts::State::Loading)) {
-            return Some(if fr {
-                "Chargement de la carte\u{2026}"
-            } else {
-                "Loading the map\u{2026}"
-            });
+            return Some(ctx.own("map_loading"));
         }
     }
-    let _ = fr;
+    let _ = ctx;
     None
 }
 
@@ -873,6 +850,12 @@ pub(crate) fn bubble_map(
     let (ci, latlon) = (loc.at, loc.latlon);
     let li = col_at(cols, "Series");
     let si = col_at(cols, "Size");
+    // (See records of a place follows the measure of its size)
+    let is_value = |i: &usize| {
+        let kind = cols.get(*i).map_or("", |c| c.kind.as_str());
+        matches!(kind, "measure" | "aggregation")
+    };
+    let measure = si.filter(is_value);
     if latlon.is_none() && ci.is_none() {
         if arr(get(v, "fields")).is_empty() {
             blank_visual(cv, ctx, b, ICON_MAP);
@@ -903,25 +886,14 @@ pub(crate) fn bubble_map(
     let doubts = if latlon.is_some() && !filled {
         Doubts::default()
     } else {
-        Doubts::of(&texts, &answers, fr(ctx))
+        Doubts::of(&texts, &answers, ctx.ui_lang == "fr")
     };
     if latlon.is_none() && !(0..answers.len()).any(|i| place(i).is_some()) && !rows(ds).is_empty() {
-        let mut lines = if fr(ctx) {
-            vec![
-                "Carte".to_string(),
-                "Hors ligne, seuls les pays, les régions et les grandes villes".to_string(),
-                "sont placés ; pour les autres lieux, ajoutez".to_string(),
-                "Latitude et Longitude".to_string(),
-            ]
-        } else {
-            vec![
-                "Map".to_string(),
-                "Offline, only countries, regions and major cities are placed;".to_string(),
-                "for other places, add Latitude and Longitude".to_string(),
-            ]
-        };
-        if let Some(why) = details_missing(fr(ctx)) {
-            lines = vec![lines.swap_remove(0), why.to_string()];
+        let words = ctx.own("map_offline");
+        let mut lines: Vec<String> = words.lines().map(str::to_string).collect();
+        if let Some(why) = details_missing(ctx) {
+            lines.truncate(1);
+            lines.push(why);
         }
         let out = placeholder(
             cv,
@@ -936,7 +908,13 @@ pub(crate) fn bubble_map(
         doubts.mark(cv, ctx, b);
         return out;
     }
-    let (items, leg_idx) = legend(ds, li, ctx);
+    let (items, leg_idx) = legend(ds, li, f, ctx);
+    // without a legend: the report's colour for every point, else the theme's first
+    let one = f.colors.def.unwrap_or(ctx.color(0));
+    let color_of = |row: usize| {
+        let of_legend = leg_idx.get(row).and_then(|i| items.get(*i)).map(|x| x.1);
+        row_fill(ds, row).or(of_legend).unwrap_or(one)
+    };
     tell_apart(
         items.iter().map(|x| x.1),
         if filled { Kind::Fill } else { Kind::Point },
@@ -985,11 +963,6 @@ pub(crate) fn bubble_map(
         }
     }
     // the attribution Natural Earth suggests (its data is public domain)
-    let off = if fr(ctx) {
-        "Réalisé avec Natural Earth"
-    } else {
-        "Made with Natural Earth"
-    };
     // the view: 15 % around the bubbles at latitude and longitude or at cities (at least 6°
     // across, so that a lone bubble shows its surroundings), 5 % around the countries and regions
     let view = if latlon.is_some() && !filled && !pts.is_empty() {
@@ -1042,7 +1015,7 @@ pub(crate) fn bubble_map(
             continue;
         }
         firsts.push((p, i));
-        let col = row_fill(ds, i).unwrap_or_else(|| ctx.color(leg_idx.get(i).copied().unwrap_or(0)));
+        let col = color_of(i);
         let look = (col, 0.9 * ctx.ix.alpha(&point(r, &groups)));
         match p {
             Place::Country(n) => {
@@ -1113,7 +1086,7 @@ pub(crate) fn bubble_map(
                         },
                     ),
                 },
-                ctx.ix.select(&point(r, &groups)),
+                ctx.ix.select_value(&point(r, &groups), measure),
                 tip(ds, r, &[], ctx),
             ));
         }
@@ -1130,7 +1103,7 @@ pub(crate) fn bubble_map(
         };
         let Some(r) = rows(ds).get(ri) else { continue };
         let rad = radius(z);
-        let c = row_fill(ds, ri).unwrap_or_else(|| ctx.color(leg_idx.get(ri).copied().unwrap_or(0)));
+        let c = color_of(ri);
         let pt = point(r, &groups);
         let alpha = ctx.ix.alpha(&pt);
         let (x, y) = (view.px(x), view.py(y));
@@ -1143,14 +1116,19 @@ pub(crate) fn bubble_map(
                     cy: y,
                     r: rad.max(4.0),
                 },
-                ctx.ix.select(&pt),
+                ctx.ix.select_value(&pt, measure),
                 t,
             ));
         }
     }
     cv.draw(&layer, 0.0, top, 1.0);
     let whole = Bx { w: b.w, h: top + h };
-    offline_mark(cv, ctx, whole, details_missing(fr(ctx)).unwrap_or(off));
+    offline_mark(
+        cv,
+        ctx,
+        whole,
+        &details_missing(ctx).unwrap_or_else(|| ctx.own("map_made")),
+    );
     doubts.mark(cv, ctx, whole);
     if !placed {
         return drawn(Some(doubts.note().unwrap_or_else(|| {
@@ -1243,33 +1221,21 @@ fn rings_of(shape: &Value) -> Vec<Vec<(f64, f64)>> {
 /// A shape map's areas, coloured by its data.
 pub(crate) fn shape_map(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) -> MapOut {
     let sm = get(v, "shape_map");
-    let title = if fr(ctx) { "Carte de formes" } else { "Shape map" }.to_string();
+    let title = ctx.own("shape_map");
     let shapes = arr(get(sm, "shapes"));
     if shapes.is_empty() {
         let err = sk(sm, "error");
         let (line, note) = match sk(sm, "source") {
             "custom" => (
-                if fr(ctx) {
-                    format!("La carte personnalisée est illisible : {}", clip(err, 80))
-                } else {
-                    format!("The custom map cannot be read: {}", clip(err, 80))
-                },
+                ctx.own("shape_map_unreadable").replace("{why}", &clip(err, 80)),
                 format!("the custom map cannot be read: {}", clip(err, 300)),
             ),
             "url" => (
-                if fr(ctx) {
-                    "Les cartes chargées depuis une URL ne sont pas récupérées hors ligne".to_string()
-                } else {
-                    "Maps from a URL are not fetched offline".to_string()
-                },
+                ctx.own("shape_map_url"),
                 "the map comes from a URL: not fetched".to_string(),
             ),
             _ => (
-                if fr(ctx) {
-                    "Choisissez Pays du monde (Natural Earth) ou ajoutez une carte personnalisée".to_string()
-                } else {
-                    "Choose World countries (Natural Earth) or add a custom map".to_string()
-                },
+                ctx.own("shape_map_choose"),
                 "Desktop's built-in shape maps are Microsoft's map data, not part of BIcraft: choose World \
                  countries (Natural Earth) or add a custom TopoJSON or GeoJSON map (shape_map.set_map)"
                     .to_string(),
@@ -1294,7 +1260,8 @@ pub(crate) fn shape_map(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, f: &Fmt
             }
         }
     }
-    let (items, leg_idx) = legend(ds, li, ctx);
+    let (items, leg_idx) = legend(ds, li, f, ctx);
+    let one = f.colors.def.unwrap_or(ctx.color(0));
     tell_apart(items.iter().map(|x| x.1), Kind::Fill);
     // Color saturation alone does not shade the areas: Desktop 2.159.1231.0 fills every matched
     // area with the one location colour (docs/formats/maps.md, "Checked in Desktop")
@@ -1421,7 +1388,7 @@ pub(crate) fn shape_map(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, f: &Fmt
         let (fill, alpha, pt) = match row.and_then(|i| rows(ds).get(i).map(|r| (i, r))) {
             Some((i, r)) => {
                 matched += 1;
-                let c = ctx.color(leg_idx.get(i).copied().unwrap_or(0));
+                let c = leg_idx.get(i).and_then(|i| items.get(*i)).map_or(one, |x| x.1);
                 let pt = point(r, &groups);
                 (c, ctx.ix.alpha(&pt), Some((pt, r)))
             }

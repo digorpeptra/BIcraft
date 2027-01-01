@@ -212,3 +212,56 @@ fn letters_that_stand_apart_are_found_as_no_mark() {
     }
     assert!(kept > 10_000 && !stands_apart('－') && !stands_apart('\u{301}'));
 }
+
+/// Of the texts a language takes for one, those said to agree on some letters have them all or none: each character beside those
+/// it is one with, as a search finds it.
+#[test]
+fn spellings_that_agree_hold_the_same_letters() {
+    use bicraft_vertipaq::system::TextStorage;
+    let mut mixed = 0;
+    for culture in [
+        "fr-FR",
+        "cs-CZ",
+        "tr-TR",
+        "ro-RO",
+        "pl-PL",
+        "kk-KZ",
+        "sr-Cyrl-RS",
+        "th-TH",
+        "ja-JP",
+    ] {
+        let keys = TextStorage::for_culture(culture, false);
+        let mut one: std::collections::HashMap<_, Vec<char>> = std::collections::HashMap::new();
+        for c in (0..0xFFFF).filter_map(char::from_u32) {
+            if keys.letters_hash(&c.to_string()).is_some() {
+                one.entry(keys.equivalence_key(&c.to_string()))
+                    .or_default()
+                    .push(c);
+            }
+        }
+        let folded = |c: char| char::from_u32(fold_unit(c as u16, true).into()).unwrap_or(c);
+        for same in one.values() {
+            let mut found: Vec<char> = same.iter().map(|c| folded(*c)).collect();
+            found.sort_unstable();
+            found.dedup();
+            if found.len() == 1 {
+                continue;
+            }
+            mixed += 1;
+            for sought in found {
+                let spellings = keys.spellings(&[sought]).unwrap();
+                for c in same.iter().filter(|c| !c.is_ascii()) {
+                    assert!(
+                        !spellings.agree(c.to_string().as_bytes()),
+                        "{culture}: {sought} in {same:?}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(mixed > 5, "{mixed}");
+    // (a character that weighs nothing stands anywhere in texts that are one)
+    let keys = TextStorage::for_culture("fr-FR", false);
+    let spellings = keys.spellings(&['a', 'b']).unwrap();
+    assert!(spellings.agree("Été à Paris".as_bytes()) && !spellings.agree("a\u{AD}b".as_bytes()));
+}

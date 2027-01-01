@@ -1,405 +1,97 @@
-# Features
+# What BIcraft does
 
-What BIcraft does today, by area, with the format, visual and
-connector matrices. The [README](../README.md) has the short version; [gaps.md](gaps.md) lists
-every shortfall and [roadmap.md](roadmap.md) the plan. Where something works but has not been
-checked against Power BI Desktop or a real server, the row says so. Desktop is used only as a
-black box, to open BIcraft's files and compare results ([interoperability.md](interoperability.md)).
+Create, read, change, check and convert Power BI files, in a window, a browser, on the command line or with an AI
+agent. Power BI Desktop is not needed.
 
-## By area
+Read [what is not finished](limits.md) beside this page. The detail of each line, with how it was tested, is in
+[every feature](dev/FEATURES.md).
 
-**Files.** Reads and writes PBIX, PBIT and PBIP projects (TMDL or TMSL models, PBIR reports),
-and `model.bim`; reads legacy `Report/Layout` and `report.json` reports and writes them back as
-PBIR. Every conversion goes through one in-memory model (`file.save_as`, `file.convert`). A PBIX's
-`DataModel` (XPress9, ABF, `metadata.sqlitedb`, VertiPaq) is read and written in pure Rust; tables
-go up to the format's 1,999,999,997 rows. Paginated report files (`.rdl`) are outlined, read only:
-data sources, datasets, parameters and report items (`rdl.outline`,
-[formats/rdl.md](formats/rdl.md)). Details: [formats/pbix-package.md](formats/pbix-package.md),
-[formats/pbip.md](formats/pbip.md), [formats/pbir.md](formats/pbir.md), [formats/tmdl.md](formats/tmdl.md),
-[formats/vertipaq.md](formats/vertipaq.md), [formats/xpress9.md](formats/xpress9.md).
+- [Files](#files)
+- [Reports](#reports)
+- [Models](#models)
+- [Data](#data)
+- [Data sources and connectors](#data-sources-and-connectors)
+- [Work as a team](#work-as-a-team)
+- [Agents and scripts](#agents-and-scripts)
 
-**Semantic model.** Tables, columns, calculated columns and tables, measures with dynamic format
-strings (drawn value by value: tables, matrices and their totals, cards, KPIs, data labels, tooltips, CSV), relationships, hierarchies, calculation groups, roles (RLS and OLS), perspectives,
-translations, field and what-if parameters, groups and bins, quick measures, incremental refresh
-policies (applied by BIcraft's own refresh when asked), DAX user-defined functions, model settings, generated date tables (DAX or M, fiscal and
-ISO weeks, holidays, columns named in English or French, marked and related in one step:
-`model.add_date_table`). Renames rewrite the DAX that uses them;
-undo and redo, past a save too, atomic batches, auto-recovery and, on request, autosave of a project ([recovery.md](recovery.md));
-what another program saves in the open file comes in beside the unsaved edits ([several-programs.md](several-programs.md)). Copy objects between
-files (`objects.import`); find what is used and what is not (`model.usage`, `model.unused`);
-follow a field, measure or column back through DAX, relationships and Power Query steps to its
-source (`model.lineage`, Show lineage); write a data dictionary of the model with where each
-object is used, as Markdown, one searchable HTML file or an Excel workbook (`model.document`, File ›
-Export › Document the model);
-best-practice rules (`model.analyze`, [formats/bpa.md](formats/bpa.md)), with BIcraft's own checks
-of what an opened model or report can hold although its editing commands refuse it (ambiguous or
-duplicate active relationships, sort-by cycles and sort columns with several values per value,
-a static and a dynamic format string, visible measures in hidden tables, M names that do not
-exist, duplicate page or visual names, visuals off their page), each with its fix when one
-command repairs it; the app's Problems pane runs them again after each edit. The contrast of a report's
-or a theme's colours by WCAG 2.1's ratios (`report.contrast`), and, as rules of a project's tests,
-that contrast and the composition of the pages: grid, gutters, cards of one height, sorts, slicers per page
-([ci-tests.md](ci-tests.md#contrast)).
+## Files
 
-**Edit a model in bulk.** Find and replace across the model's DAX (`model.replace_dax`: text or
-regular expression with groups, case, whole word; measures, calculated columns and tables, and on
-request calculation items, KPI expressions, DAX functions, dynamic format strings and row filters;
-a scope by table, display folder or name; a preview before and after; every new expression
-validated by the DAX binder, one undo step). New measures from a template for many base measures
-(`measure.from_template`: `{measure}`, `{table}`, `{date}`, a name pattern, ready templates for
-year to date, month to date, previous year and year-over-year change, collisions refused or
-skipped). The same properties on up to 10,000 selected objects (`model.set_properties`), renames
-that rewrite DAX, atomic `batch`, calculation groups, perspectives and translations (with a CSV or
-XLSX spreadsheet for translators: `translations.export`, `translations.import` with a preview and
-one undo step), best-practice
-rules (`model.analyze`), clean-up of what nothing uses (`model.unused`, `model.remove_unused`),
-TMDL scripts of any objects (`tmdl.script`, `tmdl.apply`) and DAX layout (`dax.format`). The app
-has a dialog for each new command (the Modeling tab, the command palette, the Model explorer's
-menu on selected measures).
+| File | Read | Written |
+|---|:-:|:-:|
+| PBIX, PBIT | yes | yes |
+| PBIP project, with TMDL or TMSL and PBIR | yes | yes |
+| `model.bim` | yes | yes |
+| Reports in the older layout | yes | yes, also turned into PBIR |
+| VPAX | yes | yes |
+| `.pbids`, `.pq`, `.m`, `.pqt`, Dataflow Gen2 | yes | `.pbids` only |
+| Excel workbook with a Power Pivot model | yes | no |
+| Paginated report (`.rdl`) | its outline | no |
+| PDF, PNG, CSV, XLSX | – | yes |
 
-**Reports.** Pages (report, tooltip, drillthrough; size, background, wallpaper, hidden), visuals
-with their field wells, summarization and Show value as, every formatting option checked against
-a catalogue ([formats/visual-options.md](formats/visual-options.md)), conditional formatting,
-value styles (colours, table-cell icons and images kept on a column by value, list or range, and written into every visual
-that shows it as Desktop's own per-value colours and Field value formats:
-[formats/value-styles.md](formats/value-styles.md)), analytics lines, error bars, BIcraft's own forecast and anomaly estimates, small multiples, visual, page and report filters, interactions, bookmarks, sync
-slicer groups, text boxes, images, buttons and their actions, groups, mobile layout, themes,
-sparklines, visual calculations, custom visual import (`.pbiviz`), and declarative, idempotent
-report building (`report.apply`). Fourteen built-in report templates in English and French
-(retail, finance P&L, cash and receivables, SaaS, sales pipeline, supply chain, marketing, people, hospital, project
-portfolio, plant, energy, charity, support): a model with synthetic data, measures, a theme and a
-finished report, its dates moved to the last complete month, from File › New's gallery or
-`template.new` ([templates.md](templates.md)).
+Any of the first four turns into another. Files are checked in Power BI Desktop.
 
-**Power Query.** BIcraft's own M evaluator in Rust (`crates/data`, [formats/data-sources.md](formats/data-sources.md)):
-the language, a library checked against Desktop's M engine (see [DAX and M engines](#dax-and-m-engines)),
-`#shared`, `#sections` and `Expression.Evaluate` (queries read lazily, inside the firewall; G108),
-every step the editor's menus write runs over blocks of columns on every core (G248),
-the privacy firewall, query folding for the database connectors; the Power Query editor (steps,
-transforms, types detected, preview, each step's preview kept once read and renames that evaluate nothing,
-profiling, dependencies, query groups, functions tied to their query, a column from examples or
-from a custom function, a column split by delimiter, by positions or where letters and digits change, the files of a folder combined as one of them is read (`query.combine_files`; its queries accepted by Desktop 2.161.851.0), diagnostics over a session; its
-output opened and saved in Desktop 2.161.851.0), the Navigator, `.pbids` files and
-the Advanced editor with formatting, completion and signature help.
+## Reports
 
-**Refresh.** `model.refresh` runs a model's import partitions in BIcraft's evaluator and writes
-the rows into a PBIP's data cache or a PBIX's `DataModel` (`bicraft-cli refresh`). A connector
-runs only when the caller allows its family. A project's rows stay between sessions, for their owner
-only and out of git; the window says when they were read and why they are out of date
-(`model.data_state`), and a command removes them (`model.forget_data`, G270). The rows of a new table
-of a database, and those of a report never saved, are held in memory: the first answer waits for no
-file, and a save writes them (G854, [mcp.md](mcp.md)). What BIcraft
-keeps on the computer between sessions is listed, limited and removed in one place, File › Options ›
-Kept on this computer (`view.kept`, G976). DirectQuery tables can be read live from allowed
-sources, with filters and simple aggregates sent to the source (not compared with Desktop, G10); the rows read are kept until a refresh, or the age one
-chooses (`max_age_seconds`), and the status bar says when they were read.
-A refresh, of a project or a PBIX, loads its import tables in parallel (File › Options › Data
-load › Parallel loading of tables; a PBIX writes the bytes a serial refresh writes) and applies
-the Data load relationship options: SQL Server, PostgreSQL and MySQL foreign keys become
-relationships on first load and are updated or deleted on later refreshes; Get data's Load and
-Close & Apply autodetect the relationships of the tables they add, a refresh none, with the
-matching rules Desktop 2.160.1233.0 was seen to follow (G106).
+- **Pages**: size, background, tooltip and drillthrough pages, a layout for the phone.
+- **Visuals**: bars, columns, lines, areas, combined charts, pies, treemaps, funnels, waterfalls, ribbons, scatter
+  charts, gauges, KPIs, cards, tables, matrices, slicers, maps, decomposition trees, text, buttons, shapes and images.
+- **[Nineteen visuals of its own](visuals.md)**, such as Sankey, box plot and org chart, which also work in Power BI.
+- **Look**: themes, conditional formatting, data bars, icons, sparklines, a style for all of BIcraft's visuals at once.
+- **Analysis**: averages and other lines, error bars, forecasts, anomalies, [explain a figure](analyze-point.md),
+  visual calculations. Forecasts and anomalies are BIcraft's own estimates.
+- **Reading**: cross-filtering, drill, bookmarks, focus, sorting, export to Excel or CSV, and
+  [PDF and pictures](images-and-pdf.md).
+- **[Nineteen templates](templates.md)** in English and French, and [a report of ideas](inspiration.md).
+- **[Macros](macros.md)**: do it once, play it on another report.
 
-**Viewing and export.** One renderer (`crates/render`) draws report pages for `bicraft-cli render`
-(PNG), PDF export and the app, and a visual that cannot have its data, or apply one of its filters, says why and shows no figure (G1092, G1109).
-The app, which `bicraft-cli view` and `serve` open in a browser, follows the
-file or the agent, outlines what they change and opens the saved file in Power BI Desktop (on a
-server, downloads it). Readers cross-filter,
-cross-highlight, drill, follow drillthrough, see report-page tooltips and records, apply
-bookmarks, view as a role, and export a page to PDF (tagged) or a visual's data to CSV or XLSX; a report opened again shows
-the page and the values it last showed while its data loads (G936)
-([render.md](render.md), [view-snapshot.md](view-snapshot.md)). A right-click on a data point
-explains what made it go up or down, or an anomaly, with BIcraft's own method, and can add the
-explanation to the page as a visual ([analyze-point.md](analyze-point.md)).
+## Models
 
-**Moving a project between environments.** `bicraft-cli sources` lists where a project's queries
-read and points them to another folder, server or database; named profiles of a versioned file,
-`bicraft.env.yaml`, set the parameters and sources of development, test and production
-(`bicraft-cli env apply`), and `env check` says in a pipeline what a profile leaves out
-([sources-env.md](sources-env.md)).
+- Tables, calculated columns and tables, measures, relationships, hierarchies, calculation groups, perspectives,
+  translations, parameters, groups.
+- Roles: which rows and which columns people see, and **View as** to try them.
+- Date tables made in one step, and quick measures.
+- DAX with completion, signatures and errors as you type; 438 of its 472 functions are computed, and the others are
+  refused by name.
+- Queries in DAX, and the model edited as TMDL text.
+- [Changes to many objects at once](bulk-editing.md), and a list of what nothing uses.
+- Best-practice rules, and a document that describes the model.
 
-**Testing a project.** `bicraft-cli test` runs DAX assertions, model and report rules from a
-`bicraft.tests.yaml`, with JUnit or SARIF output ([ci-tests.md](ci-tests.md)); `bicraft-cli diff`
-compares two models and reports, and `bicraft-cli merge` (also a git merge driver) merges two
-people's changes to a project by object and property, marks what both changed, and says what the two
-break together ([diff.md](diff.md#merging-branches)); `file.redact` writes a copy without the
-text of the queries, comments, descriptions, connection details and, on request, text values, its measures and
-visuals giving the same values, and lists with its place what it kept and nobody checked.
+## Data
 
-## Supported formats
-
-"Read" means opened into the model; "write" means saved so that Desktop opens it. Desktop
-acceptance was checked on BIcraft's synthetic files with Desktop 2.158 to 2.161 (G17 lists
-what other releases may change).
-
-| Format | Model | Data | Report | Notes |
-|---|---|---|---|---|
-| PBIX | read, write | read, write (VertiPaq in `DataModel`), refresh | read, write (PBIR or legacy layout) | Structural edits keep untouched parts byte for byte; a few `metadata.sqlitedb` objects stay opaque (G16) |
-| PBIT | read, write | none (a template) | read, write | [formats/pbit.md](formats/pbit.md) |
-| PBIP project, TMDL or TMSL | read, write | `.pbi/cache.abf` read, written on conversion; BIcraft's own data snapshot on refresh | PBIR read, write; `report.json` read | Byte-stable writers; PBIR folder names from page and visual names, the same on every OS |
-| TMDL | read, write (a PBIP's definition); TMDL scripts (`tmdl.script`, `tmdl.apply`) | – | – | [formats/tmdl.md](formats/tmdl.md), [formats/tmdl-view.md](formats/tmdl-view.md) |
-| TMSL, `model.bim` | read, write (`file.save_as` format `bim`) | – | – | |
-| ABF backup | read, write inside a PBIX `DataModel` and a PBIP `cache.abf` | read, write | – | A standalone `.abf` file is not opened ([formats/abf.md](formats/abf.md)) |
-| VPAX | read (a new model, with its storage statistics); write (`bicraft-cli vpax`, `model.storage_stats`) | statistics only | – | Read from public descriptions; no real VPAX export read yet (G103) |
-| `.pbids` | connections, leading to the Navigator; write (`source.export_pbids`) | – | – | Navigator after a `.pbids` not compared with Desktop (G103) |
-| `.pq`, `.m`, `.pqt`, Dataflow Gen2, CDM `model.json` or manifest | M queries read into a new model, what is not used listed (in the app too, Import notes); `.pqt` written (`query.export_template`) | refreshed like any M query | – | No real export read yet (G103); [formats/import-sources.md](formats/import-sources.md) |
-| Excel workbook with a Power Pivot model (`.xlsx`, `.xlsm`) | import (saved as PBIX or PBIP) | values imported | – | Kept, not developed further (G100); [formats/powerpivot.md](formats/powerpivot.md) |
-| `.pbiviz` | – | – | import, embed, pack, build, export | A custom visual's script is stored, never run by BIcraft; BIcraft's own visuals built from their TypeScript ([formats/pbiviz.md](formats/pbiviz.md)) |
-| PDF, PNG, CSV, XLSX | – | – | write only (export, render, export data) | PDF/UA and PDF/A checked by veraPDF on synthetic files only (G53); a PDF's charts are described and give their values as tables to screen readers, none of which was tried (G604) |
-
-## Supported visuals
-
-Levels from the viewer rows of [parity-checklist.md](parity-checklist.md) (measured by
-`cargo xtask parity`, each a judgement): **supported** (the common case drawn as Desktop draws it),
-**partial** (drawn, with the limits listed), **not drawn**. "Renderer" is `bicraft-cli render`,
-PDF export and the app (desktop and browser), which share one drawing; the older HTML viewer
-(`--ui html`, kept for one version) has its own. Drawing fidelity was measured against Desktop 2.158 captures of a
-synthetic report: mean similarity 0.981 over 27 visual families ([render.md](render.md) "Results").
-
-**Desktop's built-in visuals**
-
-| Visual | Renderer and app | HTML viewer | Notable limits |
-|---|---|---|---|
-| Cards (card, new card, multi-row card), KPI, gauge | supported | supported | Classic cards, gauges and KPIs have no data point to select, as in Power BI Desktop (G29); the multi-row card scrolls in the app and the HTML viewer (#35, G165) |
-| Bar and column (clustered, stacked, 100 %), line, area, stacked area, combos | supported | supported | Categories past the visual scroll in the app and the HTML viewer (#35, G165); in the app, column, bar, combo, line and area charts over a categorical axis scroll through every category of results up to 5,000,000 rows (2,000,000 with a long legend), read a window at a time past the first 1,000 (`visual.rows`), and past them a visual says that it shows its first rows only; a chart over a date or number axis draws its whole range from at most 3,500 points (lows and highs kept), as Power BI does; small multiples scroll by rows of panels through every multiple (in the HTML viewer too), and an axis expanded several levels through every category; an exported page (PNG, PDF) draws each chart as on screen, a date or number axis over its whole range |
-| Pie, donut, treemap, funnel, waterfall | supported | supported | A waterfall's breakdown steps scroll in the app and the HTML viewer (#35, G165) |
-| Scatter and bubble | supported | supported | |
-| Ribbon chart | supported | supported | Not compared with Desktop in the HTML viewer |
-| Table and matrix (totals, subtotals at every level, expand and collapse, data bars, icons, URLs) | supported | supported | Matrix expansion and its saved state agree with Desktop 2.161.851.0 (G51); rows and wide columns scroll in the app and the HTML viewer (#35), a matrix's row headers staying in place; a matrix scrolls through every column group the report gives the visual; a table scrolls through every row of its result in the app, read 1,000 at a time past the first 1,000 (`visual.rows`; with visual calculations or Show value as up to 5,000,000 rows, computed over the whole table), a matrix through every body row of results up to 5,000,000 data rows (2,000,000 with several row fields of many values), with its subtotals and grand total; what is not read is said under the visual (G165) |
-| Slicers (list, dropdown, tiles, range, relative date, button, text) | supported | supported | A list, new list, button or horizontal tile slicer with more items than fit scrolls in the app and the HTML viewer (up to 1,000 values, G165), and in the app through every value of a one-field slicer (a dropdown's open list and its search too) and every top-level item of a hierarchy slicer, read a window at a time (`visual.rows`); slicer items are in the accessibility tree and reachable from the keyboard in both (G173, G175) |
-| Text boxes, shapes, buttons, images, page navigator | supported | supported | Button looks not compared with Desktop (G52) |
-| Icons (Insert › Icons: 2,177 Lucide icons, EN and FR search, theme or hex colour, changed in place; `icon.add`, `icon.set`) | supported | supported | Stored as an SVG image visual, drawn and kept by Desktop 2.161.851.0; a theme colour follows theme changes made in BIcraft |
-| Bookmark navigator | supported | not drawn | |
-| Decomposition tree | supported | not drawn | Desktop's horizontal scroll of a tree wider than the visual not observed (G34) |
-| Maps: map, filled map, shape map, Azure Maps | partial | partial | Offline only: countries, regions and states, continents and Natural Earth's 7,342 towns, by data category; places not found are listed; custom TopoJSON or GeoJSON shape maps with a chosen key, its properties listed beforehand, maps of a country's regions; no online tiles; `bicraft-cli view`'s page shows the renderer's picture with its tooltips, clicks and keyboard, a served workspace's HTML page a labelled box (G92) |
-| Key influencers | partial | not drawn | BIcraft's own estimate, opt-in ([key-influencers.md](key-influencers.md), G33) |
-| Gantt chart (preview) | partial | partial | A picture in the HTML viewer; no scrolling or zoom axis; not compared with Desktop (G99) |
-| Custom visuals (`.pbiviz`) | partial: a placeholder with the package's icon, name and the fields it holds; its data roles are wells of the Build pane | not drawn | Desktop runs them; BIcraft never runs a custom visual's script (G80) |
-| Q&A, smart narrative | not drawn | not drawn | (G131) |
-| Python and R visuals; Power Apps, Power Automate, paginated report and metrics visuals | out of scope | out of scope | BIcraft never runs a visual's script; the others need a closed service |
-
-**Text in every script.** Latin, Greek and Cyrillic text and common symbols draw with bundled fonts. Chinese,
-Japanese, Korean, Thai, Hindi, Arabic, Hebrew and others draw with a font of the computer, or of the
-server in the browser (`--font-dir`), and as boxes without one, which the app and `report.render` say
-([render.md](render.md#characters-the-bundled-faces-lack-in-the-app-2026-12-22), G43). Hebrew and Arabic
-are drawn in the order they are read, beside numbers and other text too, also in the boxes one types
-in, where formulas keep their syntax from left to right
-([webui.md](webui.md#text-boxes-2026-12-23), G254).
-
-**Reports read from right to left.** A page or a visual can be laid out from right to left (first column,
-axis, legend and slicer boxes at the right), always or when the model's language is written so. By default
-no direction is set and everything is drawn from left to right, whatever the language, as in Power BI
-Desktop. BIcraft draws a turned report in the app, the browser, the page of `bicraft-cli view`, images and PDFs, and an
-exported XLSX sheet starts at the right; Desktop has no such setting
-and shows it from left to right, which every save says. An option of the report, off by default, writes the file
-turned with the settings Desktop has, so that most charts, tables, new cards and list slicers are to read from right to left
-there too; BIcraft reads the author's order back, keeps the edits made in Desktop, and each save lists what stays, visual by
-visual. The settings were observed in Desktop, a whole file written so has not been opened there yet
-([right-to-left.md](right-to-left.md), G256).
-
-**BIcraft's own visuals.** Seventeen Power BI custom visuals, written in TypeScript in this
-repository, built by `bicraft_tsbuild` (no Node) and embedded in a report on first use, so
-Desktop opens the file without installing anything; BIcraft's renderer draws the same layout
-(golden tests compare the two). Each reads from right to left, or as the host's language does, when its
-Style card says so (since 2026-12-23, G274, not opened in Desktop). The first fourteen were seen in Desktop 2.160 in earlier versions on 2026-12-02
-([community-visuals.md](community-visuals.md), [formats/chart-pack.md](formats/chart-pack.md),
-[formats/bicraft-visuals.md](formats/bicraft-visuals.md), [formats/spec-visual.md](formats/spec-visual.md),
-[formats/waterfall-gauge.md](formats/waterfall-gauge.md), [formats/table-pack.md](formats/table-pack.md)).
-
-| Visual | Notable limits |
-|---|---|
-| BIcraft Spec (a chart from a declarative JSON spec) | Landing page and stacked areas and lines not seen in Desktop (G105) |
-| BIcraft Histogram, Bullet, Box Plot, Dumbbell | High contrast not checked in Desktop (G110), nor the scroll of the bullet, box plot and dumbbell (G1017); 200 bins, 200 lines in a slope chart, what passes them said under the drawing |
-| BIcraft Org Chart, Venn, Marimekko, Calendar Heatmap | Org chart pictures from a `data:` URL only, a large tree moved by drag, wheel or keys but drawn whole in the HTML viewer; not opened in Desktop since (G109) |
-| BIcraft Sankey | Cycles left out with a note (G113) |
-| BIcraft Line / Area+, Waterfall+, Gauge / KPI+, Scatter+ | Line / Area+: one series in colour among grey ones and notes on the curve (G1216, 2026-12-30), not seen in Desktop. Text format cards seen in Desktop on nine of the fourteen visuals (G119); every chart-pack visual takes every colour it draws in its format pane, with gridlines, plot area and outlines where it has them, and BIcraft's Format pane has their cards; a Tooltips well on the Scatter+, Line / Area+, Marimekko, Waterfall+ and Gauge / KPI+; a title on the legends, which go at any side, the Spec visual's included; a measure's colour (fx) on some marks, a total and a gauge's value among them; not one colour per series chosen by its name, and none of it checked in Desktop (G151) |
-| BIcraft Card, List slicer, Matrix (since 2026-12-23) | The card can be a ranking, with the places won and lost against a previous measure (G1217, 2026-12-30). Not opened in Desktop; stand in for the built-in ones where a report is read from the right; one width for every value column, no colour from a measure, and in the app only the first 30,000 rows (G274) |
-
-Since 2026-12-30 (2.0.0.0, G1212) the seventeen draw plain unless a decoration is switched on, Bold is a style for a presentation, and a legend stands
-anywhere along the four sides ([formats/visual-look.md](formats/visual-look.md)); not opened in Desktop since. A report made before keeps its drawing.
-The seventeen draw their data from 120 x 80 pixels, title and margins not counted, say in a smaller place that they have no room (G1016, G1065), read 30,000 rows (the Spec visual 1,000) and say on a line what they do not draw
-([drawing-limits.md](drawing-limits.md)); a click on a mark of many rows selects its first 1,000 (G547).
-
-The seventeen speak English, French, German, Spanish, Brazilian Portuguese, Japanese and
-Simplified Chinese, with each one's number and date marks (G311), and tell their series and values
-apart without colour in high contrast (G312). None of this was checked in Desktop.
-`bicraft-cli visual export` writes their `.pbiviz` files for Desktop's import; they are not
-certified and not in Microsoft's store (by the maintainers' decision).
+- A Power Query editor of its own, with a preview at each step, that runs without Power BI.
+- Refresh of a whole report, of one table, or only of the new period. It can run [every night](guide/scheduled-refresh.md).
+- Tables read live from a database (DirectQuery).
+- Tables measured up to 100 million rows ([benchmarks](benchmarks.md)).
 
 ## Data sources and connectors
 
-A connector runs only when the caller allows its family (`allow_connectors`); naming any other
-source is an error that `try` cannot catch, and the query text is kept as written. Of about 211
-connectors in Desktop 2.160's Get data, 82 run (G21). What a query or a DirectQuery visual sends to the source
-was compared with the same rows imported on real PostgreSQL, MySQL, MariaDB, SQL Server, ClickHouse, Trino
-and Db2 servers in containers (2026-12-24, G482, G612).
+82 connectors run. Few have met a real account so far:
 
-| Source | M functions | How it is tested |
-|---|---|---|
-| Files of a ZIP archive (`.zip`) | Get data's own query: `Binary.Range`, `Binary.Decompress` over `File.Contents`, `Web.Contents` or a folder's list; Zip64; text files past 256 MiB ([archives.md](formats/archives.md)) | Unit and fuzz tests on synthetic archives, a PBIX saved and refreshed from one (G714); not run in Desktop |
-| Text and CSV files, folders | `File.Contents`, `Csv.Document`, `Lines.*`, `Folder.Files`, `Folder.Contents` | Unit and fuzz tests; files as ten countries write them (numbers, dates, currencies, encodings), a value that reads otherwise in another culture remarked (G530); 333 public files compared with other readers (G578); fixed width, marks for a missing value and large `.gz` files on synthetic files only (G632); CSV streamed into packed columns; refreshed PBIX opened in Desktop (20 M rows) |
-| Excel workbooks (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`), OpenDocument sheets (`.ods`) | `Excel.Workbook`: sheets, tables, named ranges | Unit tests; workbooks of openpyxl, xlsxwriter, pandas and LibreOffice read as openpyxl reads them (G582); an Excel-sourced refresh opened in Desktop (G50). `.xls`, `.xlsb` and `.ods` read as the `.xlsx` of the same random workbook, `.xls` and `.ods` of LibreOffice too (G583); no file saved by Excel itself was tried |
-| JSON, XML | `Json.Document`, `Xml.Tables`, `Xml.Document` | Unit and hostile-input tests (no DTD, no external entities); XML shapes are BIcraft's reading of the public reference. Get data's XML entry lists the root element and each nested element path as a table (BIcraft's own Navigator queries, not compared with Desktop, G58) |
-| Web pages, web APIs | `Web.Contents`, `Web.Page`, `Html.Table` | `Web.Contents` against a local test server (`crates/webdata/tests/http_server.rs`, `web_contents.rs`: compressed and cut answers, redirects, requests sent again, response metadata, 2026-12-23), the HTML readers by unit tests; no real site compared with Desktop |
-| OData v2, v3, v4 | `OData.Feed` | A local test server; navigation columns (records and tables read when used, or `$expand`ed, nested options included), complex columns as records, collections as lists (2026-12-17), left out of a model load (BIcraft's choice, Desktop not observed); durations typed `duration`, loaded as decimal days (2026-12-18); singletons (a record) and function imports (an M function, typed from `$metadata`) in the navigation table, action imports refused, shapes not compared with Desktop (2026-12-18); `MoreColumns`, `$count` for `Table.RowCount`, a feed that is one entity or value, errors in the middle of a page (2026-12-23); v4 bound functions, date-and-time, duration and binary parameters, duration and time filters folded, singletons in the Navigator (2026-12-23) (G69, [formats/odata.md](formats/odata.md#singletons-and-function-imports)) |
-| SharePoint | `SharePoint.Files`, `SharePoint.Contents`, `SharePoint.Tables` | A local test server and a local sign-in provider; no real tenant (G69, [formats/sharepoint.md](formats/sharepoint.md)) |
-| Hadoop File System (HDFS) | `Hdfs.Files`, `Hdfs.Contents` (the name node's WebHDFS REST API) | A fake name node only (`crates/webdata/tests/hdfs.rs`); **untested** against a real cluster; anonymous or the web credential stored for the URL, no Kerberos; the columns of `Folder.Files`, contents read when used through the data node redirect (same scheme only); Get data's *Hadoop File (HDFS)* entry; the Navigator's M not compared with Desktop (G21, G58, [formats/hdfs.md](formats/hdfs.md)) |
-| Google Sheets | `GoogleSheets.Contents` (a Google Drive API v3 export of the spreadsheet as a workbook, read as `Excel.Workbook` reads one) | A fake Drive API only (`crates/webdata/tests/google_sheets.rs`); **untested** against a real Google account; a pasted OAuth access token (no browser sign-in), at most 10 MB a spreadsheet; `https://docs.google.com/spreadsheets/d/<id>` URLs only; the navigation table and Navigator M are an Excel workbook's, not compared with Desktop; Get data's *Google Sheets* entry (G21, [formats/google-sheets.md](formats/google-sheets.md)) |
-| Google Analytics | `GoogleAnalytics.Accounts` (Google Analytics 4: accounts and properties through the Analytics Admin API, a property's report through the Analytics Data API, folded from `Cube.Transform` and its dimension, measure and collapse steps) | A fake Admin and Data API only (`crates/webdata/tests/google_analytics.rs`); **untested** against a real Google account; a pasted OAuth access token (no browser sign-in); Universal Analytics and the other cube functions refused; comparisons and relative date tests (`Date.IsInPreviousNDays`, …) of the `date` column folded into the report's date range; an exhausted quota retried within bounds, then a catchable error; Navigator M not compared with Desktop; Get data's *Google Analytics* entry (G21, [formats/google-analytics.md](formats/google-analytics.md)) |
-| Smartsheet | `SmartsheetGlobal.Contents` (the US or EU region: workspaces, folders, sheets and reports; each sheet and report a table read page by page, its columns typed by their Smartsheet column type) | A fake Smartsheet API only (`crates/webdata/tests/smartsheet.rs`); **untested** against a real account; a pasted API access token (Desktop's OAuth sign-in not available); `SmartsheetGlobal.Query` refused (Learn documents no parameter); the rate limit retried within bounds, then a catchable error; Navigator shape and column types BIcraft's own, not compared with Desktop; Get data's *Smartsheet* entry (the region and a pasted token; its Navigator lists the root's sheets and reports and opens workspaces and folders; a sheet loads under its own name) (G21, G58, [formats/smartsheet.md](formats/smartsheet.md)) |
-| SIS-CC SDMX | `SDMX.Contents` (an SDMX REST data query read as SDMX-CSV: one row per observation, codes, labels or both, labels in the preferred language) | A fake SDMX service only (`crates/webdata/tests/sdmx.rs`); **untested** against a real SDMX service; anonymous only, as Learn documents; SDMX-ML and SDMX-JSON answers refused; the table's shape read from the message, not compared with Desktop; Get data entry *SIS-CC SDMX* (the call as one item, checked and previewed at once) since 2026-12-17 (G21, G58, [formats/sdmx.md](formats/sdmx.md)) |
-| SQL Server | `Sql.Database`, `Sql.Databases` | SQL Server 2022 (2026-12-23, `crates/sqlserver/tests/real_server.rs`, a SQL login) and a fake TDS server (`crates/sqlserver/tests/fake_tds.rs`: Entra ID and NTLM logins); binary columns left out of a load, said (2026-12-23); no real domain, no Kerberos (G68, [formats/tds.md](formats/tds.md)) |
-| PostgreSQL | `PostgreSQL.Database` | A fake server (`crates/postgres/tests/fake_pg.rs`), and one local test server when `BICRAFT_POSTGRESQL_TEST_SERVER` is set; DirectQuery visuals over a real PostgreSQL 16.16 compared with the same tables imported (2026-12-23); no Kerberos or GSSAPI (G21) |
-| Snowflake | `Snowflake.Databases` | A fake account (`crates/snowflake/tests/sql_api.rs`), and one trial account when `BICRAFT_SNOWFLAKE_LIVE_DIR` is set; programmatic access token only (G21). Get data's Snowflake entry (token entered for the host, Navigator) is tested against the fake only (G58) |
-| Databricks | `Databricks.Catalogs`, `Databricks.Query` and the multi-cloud forms | A fake warehouse (`crates/databricks/tests/statement_api.rs`); **untested** against a real workspace (G21, G856). Large results as Arrow files, several at a time, when external links are allowed ([formats/databricks-results.md](formats/databricks-results.md)). Get data's Databricks entry (token entered for the host, Navigator) is tested against the fake only (G58) |
-| MySQL | `MySQL.Database` | A fake server (`crates/mysql/tests/`), and real MySQL 8.0 and 8.4 servers (TLS and both sign-in methods on 8.4; folded queries and DirectQuery visuals equal to the rows imported, 2026-12-24); not compared with Desktop's connector (G21, [formats/mysql.md](formats/mysql.md)) |
-| MariaDB | `MariaDB.Contents` (the MySQL connector's client) | The fake MySQL server's MariaDB mode; `MariaDB.Contents` **untested** against a real MariaDB server, whose tables `MySQL.Database` read from MariaDB 10.11.14 (2026-12-23, without TLS), DirectQuery visuals compared with the same tables imported; TLS with a user and password (`mysql_native_password`, or the password inside TLS); navigation by `Name`/`Kind`, every database or one (`server;database` too); MySQL's folded queries and DirectQuery's grouped query; Get data's MariaDB entry; the Navigator's M not compared with Desktop (G21, G58, [formats/mysql.md](formats/mysql.md) *MariaDB*) |
-| Vertica | `Vertica.Database` (the PostgreSQL connector's client in its Vertica mode) | The fake PostgreSQL server's Vertica mode only; **untested** against a real Vertica server; TLS (the PostgreSQL settings) with a user and password (SHA-512, MD5, or the password inside TLS); navigation by schema then table (`Name`/`Kind`), simple queries with text results, folded queries and DirectQuery's grouped query in Vertica's SQL (sorts not folded); no native query or foreign keys; Get data's Vertica entry; the Navigator's M not compared with Desktop (G21, G58, [formats/vertica.md](formats/vertica.md)) |
-| Data Virtuality LDW | `DataVirtuality.Database` (the PostgreSQL connector's client in its Data Virtuality mode) | The fake PostgreSQL server only; **untested** against a real Data Virtuality server; TLS (the PostgreSQL settings, default port 35433) with a user and password; navigation by schema then table (`Name`/`Kind`) from `information_schema.tables`, simple queries with text results; column picks, number, date and logical filters and row counts folded, text comparisons, sorts, groupings and joins run locally; no native query, foreign keys or options fields; Get data's *Data Virtuality LDW* entry (server, database and a login, emptied once sent); the Navigator's M not compared with Desktop (G21, G58, [formats/data-virtuality.md](formats/data-virtuality.md)) |
-| ClickHouse | `ClickHouse.Database` (ClickHouse's HTTP interface) | A real ClickHouse 26.12 over plain HTTP (2026-12-24: folded queries and DirectQuery visuals equal to the rows imported, G482) and a fake HTTP server (`crates/clickhouse/tests/`); **untested** against ClickHouse Cloud; HTTPS with a user and password in headers; navigation by database then table (`Name`/`Kind`), every database or one; answers streamed and bounded in rows, bytes and time; folded queries and DirectQuery's grouped query in ClickHouse's SQL (Currency rounding as an exact `Decimal128`); no native query; Get data's ClickHouse entry; the Navigator's M not compared with Desktop (G21, G58, [formats/clickhouse.md](formats/clickhouse.md)) |
-| Google BigQuery | `GoogleBigQuery.Database`, `GoogleBigQueryAad.Database` (BigQuery's REST API v2) | A fake REST server and a fake token exchange only (`crates/bigquery/tests/`); **untested** against real BigQuery; an OAuth access token as a bearer header (no service-account key or browser sign-in), or for the Microsoft Entra ID function an Entra token (pasted or signed in) exchanged for a Google token at Google's Security Token Service (Get data's *Google BigQuery (Microsoft Entra ID)* entry: the billing project, Learn's advanced options, a token or the sign-in); navigation by project, dataset and table or view; queries in the billing project, polled and read page by page, bounded in pages, bytes, rows and time; folded queries and DirectQuery's grouped query in GoogleSQL (Currency rounding by an exact `NUMERIC`); no native query or Storage API; Get data's Google BigQuery entry; the Navigator's M not compared with Desktop (G21, G58, [formats/bigquery.md](formats/bigquery.md)) |
-| Salesforce Objects, Salesforce Reports | `Salesforce.Data`, `Salesforce.Reports` (Salesforce's REST and Analytics REST APIs) | A fake server only (`crates/salesforce/tests/`); **untested** against a real org; an OAuth access token as a bearer header: entered (kept in memory), from BIcraft's own sign-in (`source.sign_in {kind: salesforce}`: browser flow with PKCE and the user's connected app, renewed), or `BICRAFT_SALESFORCE_TOKEN`; a login URL on `salesforce.com` or `cloudforce.com` only; objects by API name with typed columns, read by SOQL page by page, columns and first rows folded; tabular reports' detail rows (at most 2,000); the options `ApiVersion`, `Timeout`, `CreateNavigationProperties` (false only); no relationship columns, summary or matrix reports or native query; Get data's two entries; the Navigator's M not compared with Desktop (G21, G58, [formats/salesforce.md](formats/salesforce.md)) |
-| Microsoft Fabric Warehouse, Lakehouse, SQL database, SQL analytics endpoint | `Fabric.Warehouse`, `Lakehouse.Contents`, `FabricSql.Contents`, `OneLake.SqlAnalytics` (the Fabric REST API, then the SQL Server connector over each item's TDS endpoint) | A fake Fabric REST server and the fake TDS server only (`crates/sqlserver/tests/fake_tds.rs`); **untested** against a real Fabric tenant; Microsoft Entra access tokens only: one for `api.fabric.microsoft.com` (entered or `source.sign_in`, scopes `Workspace.Read.All` and `Item.Read.All`) and one for the SQL endpoints (theirs, else the one kept under `fabric.microsoft.com`); workspaces, then warehouses, lakehouses or SQL databases, listed page by page by `continuationToken` and bounded in pages, bytes, entries and time; `OneLake.SqlAnalytics` reads the one lakehouse or warehouse it names (a workspace id, the item's name and type); the endpoint from each item's SQL connection string (a SQL database's `serverFqdn`, its database `databaseName`), sent a token only under `fabric.microsoft.com`; inside an item, `Sql.Database`'s navigation and folding (joins not folded); options `HierarchicalNavigation`, `EnableVorder`, `OutputMetadataRefresh` (false only), `ConnectionTimeout` for `OneLake.SqlAnalytics`; imported, where Learn lists DirectQuery only for the last two; Get data entries for the last two (2026-12-16: a workspace id and the database id, or the item and its type; no credential typed, the Microsoft Entra sign-in), none for the first two yet; BIcraft's own navigation columns, not compared with Desktop (G21, G58, [formats/fabric.md](formats/fabric.md)) |
-| Azure Synapse Analytics workspace | `Synapse.Contents` (Azure Resource Manager listings, then the SQL Server connector over each workspace's SQL endpoints) | A fake Azure Resource Manager server and the fake TDS server only (`crates/sqlserver/tests/fake_tds.rs`); **untested** against a real tenant; Microsoft Entra access tokens only: the Azure Resource Graph sign-in's for `management.azure.com`, and one for the SQL endpoints (theirs, else the one kept under `sql.azuresynapse.net`); subscriptions, then workspaces, listed page by page by `nextLink` (kept on the same host) and bounded in pages, bytes, entries and time; inside a workspace the serverless pool `Built-in` and the dedicated SQL pools, a pool not `Online` refused by name; the serverless pool's databases, a dedicated pool's one database, then `Sql.Database`'s tables and folding; endpoints sent a token only under `sql.azuresynapse.net`; no option accepted (Learn documents none); imported; Get data's *Azure Synapse Analytics workspace* entry (its two Microsoft Entra sign-ins; the Navigator opens a workspace, a pool and a database in turn, a paused pool refused); BIcraft's own navigation columns, not compared with Desktop (G21, G58, [formats/synapse-workspace.md](formats/synapse-workspace.md)) |
-| Starburst (Trino), Starburst secured by Entra ID | `StarburstPresto.Contents`, `StarburstAad.Contents` (Trino's HTTP client protocol) | A real Trino 484 over plain HTTP, a user without a password (2026-12-24: folded queries and DirectQuery visuals equal to the rows imported, G482), and a fake coordinator (`crates/trino/tests/`); **untested** against Starburst Enterprise; HTTPS with a user and an optional password (basic authentication, never sent over plain HTTP), and for `StarburstAad.Contents` an access token (pasted, or from a Microsoft Entra sign-in) sent as a bearer token; the `Catalog` and `Role` options (`SET ROLE`) and `ExtraConnectionString`'s TLS properties, no proxy, Kerberos or OAuth; navigation by catalog, schema, then table (`Name`/`Kind`); `nextUri` pages bounded in rows, bytes and time and cancelled when stopped early; folded queries and DirectQuery's grouped query in Trino's SQL; no native query; Get data's Starburst and Starburst (Microsoft Entra ID) entries (an access token for the latter); the Navigator's M not compared with Desktop (G21, G58, [formats/trino.md](formats/trino.md)) |
-| Azure Data Explorer (Kusto) | `AzureDataExplorer.Contents`, `AzureDataExplorer.Databases`, `Kusto.Contents`, `Kusto.Databases` (the Kusto REST API) | A fake REST server only (`crates/kusto/tests/`); **untested** against a real cluster; HTTPS with a Microsoft Entra access token as a bearer token: entered (kept in memory, not renewed), from BIcraft's own sign-in (`source.sign_in {kind: kusto}`, renewed), or `BICRAFT_KUSTO_TOKEN`; navigation by database then table (`Name`), every database or one; a query argument run as given; the v2 answer streamed and bounded in rows, bytes and time, partial failures reported; folded queries and DirectQuery's grouped query in KQL (no joins, row expressions or text order); the options `MaxRows`, `MaxSize`, `NoTruncate`, `AdditionalSetStatements`, `Timeout`, `ClientRequestIdPrefix` (`CaseInsensitive=true` refused); a Fabric KQL database by its Query URI (`AzureDataExplorer.KqlDatabase` with a cluster and a database; its discovery mode refused); no native query; Get data's Azure Data Explorer entry; the Navigator's M not compared with Desktop (G21, G58, [formats/kusto.md](formats/kusto.md)) |
-| SQL Server Analysis Services | `AnalysisServices.Database` with `Query`, `AnalysisServices.Databases` (XML for Analysis over HTTP(S), `msmdpump.dll`) | A fake XMLA endpoint only (`crates/xmla/tests/`); **untested** against a real server; Basic sign-in, an access token (entered, from BIcraft's own sign-in) or anonymous access, a password or token over HTTPS only; the databases listed; a DAX or MDX statement's rowset typed from its schema, read whole and bounded in bytes, nodes, rows and time; SOAP faults and exceptions as catchable `DataSource.Error`s; without `Query`, a database's cubes and perspectives, each view chosen with `Cube.Transform`, `Cube.AddAndExpandDimensionColumn`, `Cube.AddMeasureColumn` and `Cube.CollapseAndRemoveColumns` run as one MDX query, measures typed with `TypedMeasureColumns`, an equality filter on an attribute column folded (two levels of one hierarchy in a view and the other cube functions refused); no Azure Analysis Services (`asazure://`) or Power BI XMLA endpoint, no Windows sign-in; Get data's *SQL Server Analysis Services database* and *AtScale cubes* entries list the cubes and perspectives (`source.navigate {kind: analysisservices}` and `{kind: atscale}`), and a clicked cube's dimensions, hierarchies, levels and measures (by display folder) as a tree with check boxes: the levels and measures checked write the view's `Cube.Transform` query, which previews and loads (`source.navigate {kind: analysisservices, server, view, fields}`, BIcraft's own Navigator shape); Data source settings edit and clear an AtScale or Analysis Services endpoint's credential, never showing the secret; columns and types not compared with Desktop (G21, G58, [formats/xmla.md](formats/xmla.md)) |
-| Azure Blob Storage, Azure Data Lake Storage Gen2, Azure Table Storage, Azure HDInsight (HDFS), OneLake Files | `AzureStorage.Blobs`, `AzureStorage.DataLake`, `AzureStorage.BlobContents`, `AzureStorage.DataLakeContents`, `AzureStorage.Tables`, `HdInsight.Containers`, `HdInsight.Contents`, `HdInsight.Files`, `OneLake.Contents` (the Storage REST API; OneLake's Data Lake Storage compatible endpoint) | A fake storage server only (`crates/azstorage/tests/`); **untested** against a real account; HTTPS with the account key (Shared Key), a Microsoft Entra access token (entered, from BIcraft's own sign-in, `source.sign_in {kind: azurestorage}`) a shared access signature (HTTPS only, or a loopback emulator) or anonymous access, kept in memory; containers then blobs, or a Data Lake folder's files (flat or `HierarchicalNavigation`), as files tables whose `Content` the file functions read; listings paged and bounded; Get data's Azure Blob Storage and Azure Data Lake Storage Gen2 entries list containers, or a container's or folder's files and its CSV files appended, tested against the fake only; Azure Table Storage (since 2026-12-15) lists an account's tables, each table's entities as `PartitionKey`, `RowKey`, `Timestamp` and a `Content` record of the other properties typed by their `odata.type` annotations, paged by the Table service's continuation headers, with the account key (the Table service's Shared Key) or a Microsoft Entra token only; `HdInsight.*` list an HDInsight cluster's storage account with the account key or anonymously; Get data's Azure Table Storage and Azure HDInsight (HDFS) entries; Data Lake files' `Date created` from `creationTime`; Data source settings show an account's credential kind and change it; `OneLake.Contents` (since 2026-12-16) lists the files under a OneLake path `/<workspace>/<item>[/<folder>…]` in `AzureStorage.DataLake`'s flat shape (BIcraft's own: Learn shows none) with a Microsoft Entra token for the account `onelake` only, `source.navigate {kind: onelake, path}` and Get data's OneLake Files entry (a path and an optional access token, 2026-12-16), never tried against a real OneLake; no service principal; columns and Navigator M not compared with Desktop (G21, G58, [formats/azure-storage.md](formats/azure-storage.md)) |
-| Azure Cosmos DB, Azure Cosmos DB v2 | `DocumentDB.Contents` (Desktop's Azure Cosmos DB v1 connector) and `CosmosDB.Contents` (v2), over the REST API of the SQL API | A fake server only (`crates/cosmosdb/tests/`); **untested** against a real account; HTTPS with the account key (master-key token), kept in memory or `BICRAFT_COSMOSDB_KEY`; databases (`id`, `Collections`), collections (`db_id`, `id`, `Documents`) and documents (`Document` records, arrays as lists), BIcraft's own column names, not compared with Desktop; paged by continuation, bounded in pages, bytes, rows and time; HTTP 429 retried within bounds after `x-ms-retry-after-ms`; options refused; `source.navigate {kind: cosmosdb}` and Get data's *Azure Cosmos DB* entry (the account key in Data source settings); no folding; v2: databases then containers (`Name`/`Kind`), a container's columns the scalar top-level properties of its first 1000 documents, `NUMBER_OF_RETRIES` bounding the retries of HTTP 408, 412 and 429, the passdown options accepted with no effect, `source.navigate {kind: cosmosdb_v2}` and Get data's Azure Cosmos DB v2 entry (G21, G58, [formats/cosmosdb.md](formats/cosmosdb.md)) |
-| Azure Resource Graph | `AzureResourceGraph.Query` (Desktop's Azure Resource Graph connector, over Resource Graph's REST API on Azure Resource Manager) | A fake server only (`crates/resourcegraph/tests/`); **untested** against a real tenant; HTTPS with a Microsoft Entra token for Azure Resource Manager (`source.sign_in {kind: resourcegraph}`, a token kept in memory, or `BICRAFT_RESOURCE_GRAPH_TOKEN`); the Tenant, Subscription and Management group scopes; the first 1000 records, or every page with `resultTruncated = false` (a result the service cannot page is an error, never cut silently); columns typed from the answer (text, whole numbers, numbers, logicals, UTC date-times, records and lists), not compared with Desktop; throttled requests retried after a short reset; other options refused; `source.navigate {kind: resourcegraph}` and Get data's *Azure Resource Graph* entry (the token and sign-in in Data source settings); no folding (G21, [formats/resource-graph.md](formats/resource-graph.md)) |
-| Azure Cost Management | `AzureCostManagement.Tables` (Desktop's Azure Cost Management connector, over the Microsoft.Consumption REST API on Azure Resource Manager; ten of its tables, no Usage details or Price sheets yet) | A fake server only (`crates/resourcegraph/tests/`); **untested** against a real billing account; keys and columns not compared with Desktop; Get data's *Azure Cost Management* entry (scope, months, dates, Microsoft Entra sign-in) tested against the fake only ([cost-management.md](formats/cost-management.md)) |
-| Active Directory | `ActiveDirectory.Domains` (Power Query's Active Directory connector, over LDAP v3) | A fake LDAP server only (`crates/ldap/tests/`); **untested** against a real domain controller; LDAPS or StartTLS with a user name and password (a simple bind, never sent without TLS; Windows sign-in as the current user refused), kept in memory or `BICRAFT_ACTIVEDIRECTORY_USER` / `_PASSWORD`; the forest's domains (from its partitions), each domain's object categories (from the schema), each category's objects (`distinguishedName`, `objectClass`, an `Attributes` record), read page by page and bounded; BIcraft's own columns and value types, not compared with Desktop; `source.navigate {kind: activedirectory}` and Get data's Active Directory entry; no folding (G21, G58, [formats/active-directory.md](formats/active-directory.md)) |
-| Amazon S3 | `AmazonS3.Storage` (Power Query's Amazon S3 connector, over S3's REST API) | A fake server only (`crates/amazons3/tests/`), which checks every signature; **untested** against a real bucket; HTTPS with an access key (key id, secret, optional session token) signed with AWS Signature Version 4 (`crates/sigv4`, checked against AWS's worked examples), kept in memory or read from `BICRAFT_AMAZON_S3_*`; without a URL the key's buckets (`Name`, `Data`, each in its own region), with a bucket or folder URL (virtual-hosted or path style, the region from the host) one folder level as a folder table, folders first, a file read when its `Content` is used; paged by continuation tokens, bounded in pages, bytes, rows and time; `roleArn` (Microsoft Entra ID) and options refused; `source.navigate {kind: amazons3}` and Get data's Amazon S3 entry; the folder shape is BIcraft's own, not compared with Power BI (G21, [formats/amazon-s3.md](formats/amazon-s3.md)) |
-| Amazon Athena | `AmazonAthena.Databases` (Power Query's Amazon Athena connector, over Athena's public API) | A fake server only (`crates/athena/tests/`), which checks every signature; **untested** against real Athena; the DSN's settings read from `odbc.ini` or the registry (no ODBC driver loaded); HTTPS with an access key (from `source.credentials`, `BICRAFT_AMAZON_ATHENA_*` or the DSN) signed with AWS Signature Version 4; catalogs, databases, then tables and views; a table read by a query started, polled and read page by page, bounded in pages, bytes, rows, polls and time; column, filter, sort and row-limit folding; `time`, zoned timestamps, intervals, `varbinary` and complex types refused by name; `role` (Microsoft Entra ID) and options refused; `source.navigate {kind: amazonathena}` and Get data's Amazon Athena entry (a DSN and an optional access key, 2026-12-16), the key also edited in Data source settings; the navigation shape is BIcraft's own, not compared with Power BI (G21, [formats/amazon-athena.md](formats/amazon-athena.md)) |
-| Delta Sharing | `DeltaSharing.Contents` (Power Query's Delta Sharing connector, over the open Delta Sharing REST protocol) | A fake server only (`crates/deltasharing/tests/`); **untested** against a real sharing server; HTTPS with the profile's bearer token, kept in memory or read from `BICRAFT_DELTA_SHARING_TOKEN` or a profile file, never sent to the files; shares, schemas and tables, each listing paged; a table read by its query (`limitHint`, the row limit) and the pre-signed Parquet files it names, partition values added as columns, Delta types mapped to Power Query types; bounded in lines, pages, files and bytes; OIDC, change data feed, deletion vectors and Delta-format answers, predicate hints refused by name; `source.navigate {kind: deltasharing}` and Get data's Delta Sharing entry (the URL, an optional share, the bearer token, 2026-12-16), the token also edited in Data source settings; the navigation kinds are BIcraft's own, not compared with Power BI (G21, [formats/delta-sharing.md](formats/delta-sharing.md)) |
-| OpenSearch Project, Amazon OpenSearch Service | `OpenSearchProject.Contents`, `AmazonOpenSearchService.Contents` (the SQL plugin's REST API, `POST /_plugins/_sql` with JDBC answers and cursor paging) | A fake cluster only (`crates/opensearch/tests/`), which checks Basic sign-in and every AWS signature; **untested** against a real cluster or Amazon OpenSearch Service domain; HTTPS with anonymous access, a user and password (Basic, never over plain HTTP), or for Amazon an access key signed with AWS Signature Version 4 (service `es`, the region from the host or entered), kept in memory or read from `BICRAFT_OPENSEARCH_*`; indexes listed by `SHOW TABLES`, columns from `DESCRIBE TABLES`, object fields as their dotted leaves; `ip` read as text, `geo_point`, `binary`, `nested` and other types BIcraft does not read refused by name; only null tests and the row count fold; Get data's OpenSearch Project and Amazon OpenSearch Service entries (server, port, SSL, anonymous, Basic or an AWS access key, 2026-12-16), the credential also edited in Data source settings (G21, G58, [formats/opensearch.md](formats/opensearch.md)) |
-| FHIR | `Fhir.Contents` (Power Query's FHIR connector, over the HL7 FHIR R4 RESTful API) | A fake server only (`crates/fhir/tests/`); **untested** against a real FHIR server; HTTPS, anonymous or with an organizational account's Microsoft Entra access token (pasted and kept in memory, or from BIcraft's sign-in, `source.sign_in {kind: fhir, url}`, renewed; sent to that server only; other kinds refused by name); the resource types the CapabilityStatement says the server searches, or the type of a search query (`Patient?gender=female`, relative to the URL); a type's table every page of its search, the Bundles' `next` links followed on the server's URL only, each resource a row with its top-level elements as columns (records, lists, arrays of elements as nested tables) and `<referenceId>`; with the server's StructureDefinition of the type, its elements as columns, typed (dates, date-times, logicals, numbers, text), and filters on them folded into the search parameters the server declares (dates `eq lt le gt ge`, codes, strings, booleans, numbers; every filter applied again, so the rows are the same; Learn's nested `Table.MatchesAnyRows` pattern not folded); a preview stops reading pages once it has its rows; bounded in pages, bytes, resources and nesting; Get data's FHIR entry (base URL, optional search query, optional token or a Microsoft Entra sign-in button, 2026-12-16; the Navigator names a type's columns of nested values, to expand or remove before loading); `source.navigate {kind: fhir}`, the token edited or cleared in Data source settings; the table shape BIcraft's own, not compared with Desktop (G21, [formats/fhir.md](formats/fhir.md)) |
-| Elasticsearch | `ElasticSearch.Database` (the SQL REST API, `POST /_sql` with JSON answers and cursor paging) | A fake cluster only (`crates/opensearch/tests/`), which checks Basic sign-in; **untested** against a real cluster; anonymous access or a user and password (Basic, never over plain HTTP), kept in memory or read from `BICRAFT_ELASTICSEARCH_*`; indexes listed by `SHOW TABLES` (BIcraft's Navigator shape, not compared with Desktop), columns from `SHOW COLUMNS`, object fields as their dotted leaves; `nested`, `unsigned_long`, `geo_point` and other types refused by name; arrays refused by field name; `keyColumnName` (document identifiers) read through the search API (a point in time and `search_after` pages, Elasticsearch 7.10 or later; no filter folds then); a URL path prefix kept on every request; only null tests and the row count fold; the credential edited in Data source settings, Get data's Elasticsearch entry (the URL, an optional key column name since 2026-12-17, anonymous or Basic, 2026-12-16) (G21, G58, [formats/opensearch.md](formats/opensearch.md#elasticsearch)) |
-| IBM Db2 | `DB2.Database` | A real Db2 11.5.8 for Linux (2026-12-24: folded queries and DirectQuery equal to the rows imported, G612) and a fake DRDA server (`crates/db2/tests/`); not Db2 for z/OS or i; TLS with a user id and password only; large objects, `XML` and `DECFLOAT` refused (G21, [formats/db2.md](formats/db2.md)) |
-| IBM Informix | `Informix.Database` (the Db2 connector's DRDA client) | The fake DRDA server's Informix mode only; **untested** against a real Informix server; the server's DRDA port named, TLS with a user id and password; navigation from `systables`, folded queries and DirectQuery's grouped query in Informix's SQL (`SELECT FIRST n`, `MDY` dates, unquoted lower-case names); Get data's IBM Informix database entry (G21, G58, [formats/db2.md](formats/db2.md) *IBM Informix*) |
-| SAP HANA | `SapHana.Database` | A fake server only (`crates/hana/tests/`); **untested** against a real SAP HANA server or HANA Cloud; TLS (always for HANA Cloud hosts) with a user and password (SCRAM) only; tables and views by schema, no packages or calculation views in the Navigator; large objects and spatial values refused; Get data's SAP HANA database entry, DirectQuery's grouped query and `Value.NativeQuery` without parameters (G21, [formats/hana.md](formats/hana.md)) |
-| Exasol | `Exasol.Database` | A fake server only (`crates/exasol/tests/`); **untested** against a real Exasol server; Exasol's JSON API over a WebSocket, TLS when `encrypted` is `"Yes"` (a certificate fingerprint in the server text pins it), a user and a password encrypted with the server's RSA key; host lists and ranges tried in order, no ODBC data source names; schemas, then tables and views (`Name`/`Kind`); intervals, geometries and hash types read as text; Get data's Exasol entry, folded queries and DirectQuery's grouped query in Exasol's SQL, `Value.NativeQuery` without parameters (G21, [formats/exasol.md](formats/exasol.md)) |
-| IBM Netezza | `Netezza.Database` (over Netezza's own protocol, in `crates/postgres`) | A fake server only (`crates/postgres/tests/fake_pg/netezza.rs`); **untested** against a real Netezza server; TLS by default (never falling back to clear text), a user and password signed in with MD5 or SHA-256, no Kerberos; the options Learn documents, a flat Navigator by default (`HierarchicalNavigation = true`: schemas, then tables and views), no stored functions; intervals and times with a zone read as text; column selection, row filters and row limits folded, sorts, groupings and joins run by BIcraft; Get data's IBM Netezza entry; no `Value.NativeQuery` (G21, G58, [formats/netezza.md](formats/netezza.md)) |
-| Oracle Database | `Oracle.Database` | A fake server only (`crates/oracle/tests/`); **untested** against a real Oracle server; Oracle Net and its two-task protocol on TCP, or TLS for a `tcps://` server, Easy Connect names only (no `tnsnames.ora` aliases, connect descriptors or wallets), a user and password (O5LOGON, 12c and 11g verifiers); tables and views flat or by schema (`HierarchicalNavigation`); LOBs, intervals, ROWIDs, objects, JSON and vectors refused; folded column selections, filters, sorts and row limits in Oracle's SQL, `Query` and `Value.NativeQuery` without parameters; Get data's Oracle database entry (G21, G58, [formats/oracle.md](formats/oracle.md)) |
-| Spark, Impala | `ApacheSpark.Tables`, `Impala.Database` | A fake HiveServer2 server only (`crates/hive/tests/`); **untested** against a real Spark Thrift server, Impala daemon or HiveServer2; Thrift over TCP (SASL `PLAIN`, or Impala's anonymous access) with TLS, or over HTTP(S) with basic authentication (`SparkProtocol.HTTP`); no Kerberos; Get data's Spark and Impala entries, whose Navigator queries are the ones Power BI Desktop 2.160 wrote against the same fake server (2026-12-14, [formats/desktop-connectors.md](formats/desktop-connectors.md)), `SparkProtocol.Standard` and `SparkProtocol.HTTP`, DirectQuery's grouped query and `Value.NativeQuery` without parameters (G21, [formats/hiveserver2.md](formats/hiveserver2.md)) |
-| Hive LLAP, Azure HDInsight Interactive Query | `ApacheHiveLLAP.Database`, `AzureHiveLLAP.Database` (the Spark and Impala connectors' HiveServer2 client) | A fake HiveServer2 server only; **untested** against a real Hive LLAP server or HDInsight cluster; one database's tables and views, the Standard (TCP, SASL `PLAIN`) or HTTP Thrift transport as `0` or `2` (numbers not checked against Desktop), Azure over HTTPS (port 443, path `/hive2`); a user and password, no Kerberos; Get data entries, DirectQuery's grouped query, `Value.NativeQuery` without parameters (G21, [formats/hiveserver2.md](formats/hiveserver2.md)) |
-| Azure SQL database, Azure Synapse Analytics SQL, Azure SQL Managed Instance | `Sql.Database` (the SQL Server connector) | Get data entries of their own; always encrypted, Entra ID through `FEDAUTH`; tested against the fake TDS server only, **no real Azure service tried** (G21, [formats/tds.md](formats/tds.md)) |
-| Dataverse | `CommonDataService.Database` (the SQL Server connector, over the environment's TDS endpoint) | A Get data entry of its own; Microsoft Entra sign-in only, the environment's tables by logical name, folded `SELECT`s, `Value.NativeQuery` limited to Dataverse's read-only SQL (writes refused before sending); tested against the fake TDS server only, **no real environment tried**; no environment list, no legacy `Cds.Entities` (G21, [formats/tds.md](formats/tds.md) *Dataverse*) |
-| Common Data Service (legacy), Dynamics 365 Business Central, Dynamics NAV, Business Central (on-premises) | `Cds.Entities`, `Dynamics365BusinessCentral.ApiContentsWithOptions`, `DynamicsNav.Contents`, `Dynamics365BusinessCentralOnPremises.Contents` (the OData connector) | Get data entries of their own (Dynamics NAV's with a Basic credential, 2026-12-15; Business Central (on-premises)'s, the same fields, `source.navigate {kind: business_central_onprem}`, 2026-12-16); Microsoft Entra sign-in only for the first two, Basic only for Dynamics NAV and Business Central (on-premises), which run the same code (a company's published OData web services, read at `Company('<name>')/<service>`; a company must be given); a Dataverse environment's Web API (entity sets, a `_display` label column per choice field, columns in name order) and Business Central's API v2.0 or a custom route (companies, then each company's entity sets; an environment must be given); fake OData services only, **no real environment, tenant or NAV server tried** (G21, [formats/dynamics.md](formats/dynamics.md)) |
-| Intune Data Warehouse (v2) | `IntuneV2.Contents` (the OData connector, over the warehouse's OData v4 feed) | A fake warehouse only (`crates/webdata/tests/dynamics.rs`); **untested** against a real tenant; Microsoft Entra ID only (a sign-in or a pasted token); the feed URL's `api-version` (added as `v1.0` when absent) and `maxHistoryDays` sent with every request; the entity collections as `OData.Feed` lists them (not compared with Desktop); a `$filter` sent only on `DateKey` and `RowLastModifiedDateTimeUTC` (the warehouse's rule; a `datetimezone` as an OData `dateTimeOffset` literal), other filters and sorts applied after reading; a Get data entry (feed URL, days of history, a pasted token, or its Sign in with Microsoft Entra ID button since 2026-12-17) (G21, G58, [formats/intune.md](formats/intune.md)) |
-| Cognite Data Fusion (OData) | `Cognite.Contents` (the OData connector, over the project's OData service) | A fake CDF OData service only (`crates/webdata/tests/dynamics.rs`); **untested** against a real project; Microsoft Entra ID only (a sign-in or a pasted token); the service URL `<CDF API URL>/odata/<version>/projects/<project>` is BIcraft's reading of Cognite's documentation (the API version from the CDF API URL's path, else `v1`), a data model URL taken as given; the entity sets as `OData.Feed` lists them (not compared with Desktop); custom queries refused; Get data entry since 2026-12-17 (G58); Cognite retires the connector on 2026-12-31 (G21, [formats/cognite.md](formats/cognite.md)) |
-| Power BI datamarts | `PowerBI.Datamarts` (the SQL Server connector, over the datamart's TDS endpoint) | The fake TDS server only (`crates/sqlserver/tests/fake_tds.rs`); **untested** against a real datamart; a server only (the account's datamarts are not listed: no public API gives their endpoint); Microsoft Entra ID only; the endpoint's databases, then each one's tables as `Sql.Database` lists them (BIcraft's own levels), folded as `Sql.Database`; imported (Learn lists DirectQuery only); Get data entry since 2026-12-17 (G58: the databases as the Navigator's folders) (G21, [formats/fabric.md](formats/fabric.md#power-bi-datamarts)) |
-| Microsoft Outlook Calendar | `MicrosoftGraphCalendar.Contents` (the OData connector's HTTP client, over Microsoft Graph's REST API) | A fake Graph only (`crates/webdata/tests/outlook.rs`); **untested** against a real mailbox; Microsoft Entra ID only (a sign-in to `https://graph.microsoft.com/` or a pasted token); the calendars, then each one's events (`HierarchicalNavigation`), or the flat events table; the Basic view's fourteen columns are BIcraft's choice (Learn lists none), `ColumnView = "All"` gives Graph's 42 event properties, complex types as records and collections as lists; pages followed through `@odata.nextLink`, a 429 or 503 retried after its `Retry-After` within bounds; Get data's *Microsoft Outlook Calendar* entry (navigation and column view, Microsoft Entra sign-in) tested against the fake only; Outlook Mail does not run (G21, [formats/outlook.md](formats/outlook.md)) |
-| Azure Database for PostgreSQL, Azure Database for MySQL | `AzurePostgreSQL.Database`, `AzureDatabaseForMySQL.Database` (the PostgreSQL and MySQL connectors) | Get data entries of their own; TLS required (refused before connecting when turned off), `user@server` names and an Entra access token as the password; tested against the fake servers only, **no real Azure server tried** (G21, [formats/data-sources.md](formats/data-sources.md), [formats/mysql.md](formats/mysql.md)) |
-| SingleStore | `SingleStoreODBC.Contents` (the MySQL connector) | A Get data entry of its own; SingleStore's documented MySQL wire compatibility, no ODBC driver needed (a DSN or connection string refused), the database's tables and views by `Name` and `Kind`, MySQL's folding; tested against the fake MySQL server only, **no real SingleStore server tried** (G21, [formats/mysql.md](formats/mysql.md), *SingleStore*) |
-| Azure HorizonDB | `AzureHorizonDB.Database` (the PostgreSQL connector) | A Get data entry of its own; TLS required (refused before connecting when turned off), `CommandTimeout` its only option, PostgreSQL's navigation; tested against the fake PostgreSQL server only, **no real HorizonDB cluster tried** (G21, [formats/data-sources.md](formats/data-sources.md), *Azure HorizonDB*) |
-| Amazon Redshift | `AmazonRedshift.Database` (the PostgreSQL connector) | A Get data entry of its own; TLS required (refused before connecting when turned off), port 5439 by default, schema then table navigation, Redshift's SQL dialect for folded queries and DirectQuery; tested against the fake PostgreSQL server only, **no real Redshift tried** (G21, [formats/data-sources.md](formats/data-sources.md), *Amazon Redshift*) |
-| Parquet files | `Parquet.Document`, `Parquet.Metadata` | Unit, round-trip and fuzz tests over files of BIcraft's own test writer (every encoding, codec and page version); nested and repeated columns are records and lists, left out of a load unless a step expands them; `Parquet.Metadata` gives the footer named as the Parquet specification names it (no Microsoft page gives its shape), nested files included; not compared with Desktop (G21, [formats/parquet.md](formats/parquet.md)) |
-| Native queries | `Value.NativeQuery` on a database of SQL Server, PostgreSQL, MySQL, Snowflake or Databricks, and on an SAP HANA, Oracle, Exasol, Spark, Impala or Hive LLAP server (no parameters, no folding) | The connector's own query path, with parameters (SQL Server records, PostgreSQL records or lists bound to placeholders, MySQL records or lists bound to a prepared statement, Snowflake lists, Databricks records) and `EnableFolding` (folds further for SQL Server, PostgreSQL and MySQL); tested over an in-memory connector, the statements written, the PostgreSQL and MySQL fake servers and SQL Server 2022 (2026-12-23); not run against another real server, not compared with Desktop (G108, [formats/data-sources.md](formats/data-sources.md)) |
-| Foreign keys | `Tables.GetRelationships` over the tables of SQL Server, PostgreSQL or MySQL as navigated | The foreign keys among them from the source's catalog, multi-column keys in key order; other connectors' tables, changed tables and native queries refused with the reason; tested on each connector's fake server, not run against a real server, not compared with Desktop (G108, [formats/data-sources.md](formats/data-sources.md)) |
-| Arrow files | `Arrow.Document`, `Arrow.FromBinary`, `Arrow.ToBinary` | IPC files and streams, flat columns and dictionaries; tested on files BIcraft's tests assemble and on its own writer's streams, not on another implementation's (G108, [formats/arrow.md](formats/arrow.md)) |
-| PDF files | `Pdf.Tables` | Each page of an unencrypted PDF as a navigation row (`Id`, `Name`, `Kind` "Page", `Data`), its text in rows by baseline and columns by gaps (BIcraft's own rules), fonts with a `ToUnicode` map or a standard encoding, `StartPage`/`EndPage`; then the tables found inside pages (`Kind` "Table": ruled grids with their merged cells, lines taken as hints or enforced by `EnforceBorderLines`, and aligned text, on pages drawn sideways too, joined across pages with `MultiPageTables`, BIcraft's own rules); pages whose text cannot be known, and image-only pages, give the reason in `Data`; encrypted files refused; Get data's *PDF* entry lists the pages and tables (`source.navigate {kind: pdf}`, a header row promoted, types detected); tested on files BIcraft's tests write and by a fuzz smoke test, not compared with Desktop (G108, G58, G440, [formats/pdf.md](formats/pdf.md)) |
-| Access databases | `Access.Database` on Jet 4 (`.mdb`) and ACE (`.accdb`) files; Get data's *Access database* entry (`source.navigate {kind: access}`), load and refresh | The user tables as a navigation table (`Name`, `Data`, `Schema`, `Item`, `Kind`), each table read when first used, its rows typed, deleted rows left out, long memos read across pages; saved queries' SQL rebuilt from `MSysQueries` and the simple ones run (one table or a join on equal columns, columns, `WHERE`, `LIKE`, `ORDER BY`, `DISTINCT`, `TOP`; their rows compared with the Access engine's on the fixtures), the others errors saying why with their SQL; OLE, attachment and multi-value cells are errors; encrypted and password-protected files refused; tested on databases BIcraft's script created with the Access database engine and by a fuzz smoke test, not compared with Desktop (G108, [formats/access.md](formats/access.md)) |
-| SQLite database files | `Odbc.DataSource` and `Odbc.Query` with a SQLite ODBC driver named in the connection string, read by BIcraft without the driver; Get data's *SQLite database* entry (`source.navigate {kind: sqlite}`), load and refresh (issue #22) | The tables and views as a navigation table, each table typed by its declared columns (INTEGER `Int64.Type`, REAL and NUMERIC `number`, TEXT `text`, BLOB `binary`, no type and date, time or boolean names `any`), values kept as stored; `WITHOUT ROWID` tables read; a WAL-mode file read with its `-wal` file's committed frames, and a transaction its `-journal` shows never committed undone; generated columns computed, full-text tables (FTS3 to FTS5) read as their rows; a table loads by blocks on every thread into packed columns; views and `Odbc.Query` statements run with BIcraft's own SQL subset (joins, filters, grouping, ordering, `UNION`, `INTERSECT` and `EXCEPT`, `USING`, comma and `CROSS` joins, `DISTINCT` and `FILTER` in aggregates, `GROUP_CONCAT`, collations, CASE, CAST, subqueries, `WITH`, window functions and common text, number and date functions, with SQLite's affinity rules), checked against SQLite's own answers; SQL outside the subset is refused naming the construct ([formats/local-sql.md](formats/local-sql.md)); other ODBC drivers never run. Power BI Desktop has no SQLite connector: it runs the same M through a third-party SQLite ODBC driver. Tested on databases written by SQLite itself and by a fuzz smoke test; not compared with Desktop ([formats/sqlite.md](formats/sqlite.md)) |
-| DuckDB database files | `Odbc.DataSource` and `Odbc.Query` with DuckDB's ODBC driver named in the connection string, read by BIcraft without the driver; Get data's *DuckDB database* entry (`source.navigate {kind: duckdb}`), load and refresh (issue #30) | Database, schemas, then tables and views as navigation tables, each table typed by the file (the integers, FLOAT, DOUBLE, DECIMAL, VARCHAR, BLOB, BOOLEAN, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, TIMESTAMP_NS, TIMESTAMPTZ_NS, TIME_NS and TIME WITH TIME ZONE as times, INTERVAL as a duration, UUID, ENUM, BIT and GEOMETRY (well-known text) as text, BIGNUM as a number; LIST, ARRAY, STRUCT and MAP as M lists and records, UNION as its member's value); storage versions 64 to 68 (DuckDB 0.9 to 1.5) and 69 (DuckDB 2.0's default) with the Uncompressed, Constant, RLE, BitPacking (128-bit values included), Dictionary, FSST, DictFSST, ZSTD, ALP, ALPRD and Roaring compressions (ALP and ALPRD, DuckDB's defaults for FLOAT and DOUBLE, read bit for bit) and the Chimp and Patas compressions DuckDB wrote for them up to v0.9.2; deleted rows skipped; a table loads by row group on every thread into packed columns; the changes still in the database's `.wal` (DuckDB 1.1 to 2.0) applied: rows added, deleted and updated (STRUCT fields too), with the `.wal.checkpoint` of a checkpoint DuckDB stopped in, as DuckDB's recovery replays it, tables, views and schemas created and dropped, columns added, dropped, renamed and retyped (exact casts), tables and views renamed; views and `Odbc.Query` statements run with BIcraft's own SQL subset, with DuckDB's types, casts and NULL order, checked against the answers DuckDB 1.5.6 gave (subqueries, `WITH`, window functions, common text, number and date functions, set operators, `USING`, `QUALIFY`, `EXCLUDE`, `ORDER BY ALL`, `STRING_AGG` and `INTERVAL` values included; a column without `AS` named as DuckDB prints its expression); SQL outside the subset is refused naming the construct ([formats/local-sql.md](formats/local-sql.md)). Refused by name: storage versions past 69, encrypted files, a `.wal` holding an ALTER that changes a STRUCT's fields, converts with USING or casts other than exactly, an encrypted or pre-1.1 log (checkpoint first); a table holding a VARIANT column is refused. Power BI Desktop has no DuckDB connector: it runs the same M through DuckDB's ODBC driver. Tested on files DuckDB wrote from synthetic data and by a fuzz smoke test; not compared with Desktop ([formats/duckdb.md](formats/duckdb.md)) |
-| Delta Lake tables | `DeltaLake.Table` over a folder's listing as a tree (`Folder.Contents`) | The last version's rows: JSON commits and Parquet or JSON checkpoints replayed, partition columns typed, column mapping by name; deletion vectors, column mapping by id, nested columns, unknown reader features, absolute paths and any option refused by name; tested on tables the tests write, read by hand on tables of the Python package `deltalake`, not compared with Desktop (G108, [formats/data-sources.md](formats/data-sources.md)) |
-| R data files | `RData.FromBinary` on R workspaces (`.RData`, `.rda`) and `.rds` files, XDR format versions 2 and 3, plain or gzip | A record of the data frames, each a table typed from its columns (logical, integer, double, text, factors as text, `Date`, `POSIXct` at UTC), R's `NA` as null; other objects left out; list, complex, raw, matrix and `integer64` columns are errors in their cells; bzip2, xz and the ASCII and native formats refused by name; tested on files written by the MIT Python package `rdata`, on streams BIcraft's tests write and by a fuzz smoke test; R itself not run, not compared with Desktop (G108, [formats/rdata.md](formats/rdata.md)) |
-| Python and R scripts | `Python.Execute` and `R.Execute` in Power Query, with the user's own interpreter, only when the caller allows it (`allow_connectors: ["python"]` / `["r"]`), never in server mode | Each table of the arguments record becomes a data frame named by its field (pandas, base R), every data frame the script leaves comes back as a `Name`/`Value` navigation table, types kept (whole numbers, numbers, text, logicals, dates, date-times, times; nulls), the interpreter's error output as a catchable error, the evaluation's deadline and caps applied (at most 30 minutes); interpreter from `BICRAFT_PYTHON_HOME` / `BICRAFT_R_HOME` or the PATH. Python tested with pandas; R not run yet (no R on the build machine); Get data's *Python script* and *R script* entries list the data frames (`source.navigate {kind: python | r}`) once the user ticks the allowance; no Options page yet; not compared with Desktop (G108, [formats/scripts.md](formats/scripts.md)) |
-| ODBC with a SQL Server, PostgreSQL, MySQL, MariaDB, Snowflake, ClickHouse, Databricks, Spark, Db2, Impala, Hive, Informix, Exasol, Vertica or SAP HANA driver | `Odbc.DataSource` and `Odbc.Query` whose connection string names Microsoft's ODBC driver for SQL Server, psqlODBC, MySQL Connector/ODBC, MariaDB Connector/ODBC, Snowflake's, ClickHouse's (Unicode), the Databricks or Simba Spark driver, `IBM DB2 ODBC DRIVER`, Cloudera's or Simba's Impala or Hive driver, `IBM INFORMIX ODBC DRIVER`, Exasol's, Vertica's or SAP HANA's `HDBODBC`; Get data › ODBC (a gallery entry with a Basic credential, `source.credentials {kind: odbc}` and `source.navigate {kind: odbc}`; tables listed for every driver but SQL Server without a database, by `Schema`/`Item` or one `Name`/`Kind` step per level; a SQL statement where the connector runs one) | Run through BIcraft's own connector for that database with its credentials (no driver loaded); fake servers only, not compared with Desktop; no `Odbc.Query` over ClickHouse or Vertica; a DSN, another driver or a password, token or key in the connection string refused ([formats/odbc.md](formats/odbc.md), G21) |
-| OLE DB with a SQL Server, Access, Analysis Services or ODBC provider | `OleDb.DataSource` and `OleDb.Query` whose connection string names `MSOLEDBSQL`, `MSOLEDBSQL19`, `SQLOLEDB` or `SQLNCLI*` (as `Sql.Database`, navigated by schema then table, the function's documented default), the ACE or Jet provider with an `.accdb` or `.mdb` file (as `Access.Database(File.Contents(path))`), `MSOLAP` over HTTP(S) (as `AnalysisServices.Database`) or `MSDASQL` (the ODBC mapping above); `source.navigate {kind: oledb}` for SQL Server and `MSDASQL` and Get data's OLE DB entry (no credential field: the mapped connector's sign-in) | Run through BIcraft's own connector or reader with its credentials (no provider loaded); fake servers and the Access fixtures only, not compared with Desktop; no statement over Access; other providers and a user name, password or token in the string refused ([formats/oledb.md](formats/oledb.md), G21) |
-| ODBC and OLE DB with other drivers or providers, Oracle and every other connector | named and type-checked | **Not run**: reported as external sources (G21) |
+| Tried on | Sources |
+|---|---|
+| [Files of many programs](guide/files.md) | CSV, text, JSON, XML, Parquet, Excel (`.xlsx`, `.xlsm`, `.xls`, `.xlsb`), OpenDocument, saved web pages, ZIP, folders |
+| Real servers | PostgreSQL, MySQL, MariaDB, SQL Server, ClickHouse, Trino, Db2, Spark, Hive, Impala (in containers); Snowflake and Databricks (one account each) |
+| BIcraft's own test servers only | Azure SQL, Synapse, Fabric, Dataverse, Business Central, Azure storage, Cosmos DB, Data Explorer, Resource Graph, Cost Management, Intune; SharePoint, OData, web pages, FHIR, SDMX; BigQuery, Athena, Amazon S3, Delta Sharing, OpenSearch, Elasticsearch; Oracle, SAP HANA, Vertica, Exasol, Netezza, Informix; Salesforce, Google Sheets, Google Analytics, Smartsheet; Active Directory, Analysis Services |
+| BIcraft's own readers, not compared with Desktop | Access, SQLite, DuckDB, tables of a PDF, R data files |
 
-Sign-in: SQL logins, Entra ID (browser with PKCE, or device code) and Windows NTLM, web
-credentials per URL prefix, tokens in the OS credential store ([sign-in.md](sign-in.md)). Get data's
-FHIR, BigQuery (Microsoft Entra ID), Intune, OData, Fabric, Dataverse, Common Data Service
-(legacy) and Business Central entries have a Sign in with Microsoft Entra ID button (G58).
-Privacy levels are stored per source and the firewall applies them; **not compared** with Desktop
-(G69). A refresh of more than 16.7 M rows has not been opened in Desktop, and a query with steps the fast
-readers do not take is evaluated whole in memory (G50).
+[Every connector](dev/FEATURES.md#data-sources-and-connectors) says which sign-in it takes and what it leaves out.
+[Sign in to a data source](guide/sign-in.md) says how to give your account.
+On your computer, Databricks results over 25 MB come through the workspace's cloud storage, by links that hold a few minutes; a switch in
+Data source settings turns this off.
 
-## DAX and M engines
+## Work as a team
 
-- **DAX validation** (`crates/dax`): lexer, parser and binder with a typed catalogue of 472
-  functions; measures, calculated columns and tables, row filters, DAX queries (`DEFINE`,
-  `EVALUATE`) and user-defined functions; type, context and circular-reference checks. Its
-  verdicts are replayed from Microsoft's engine on 1166 expressions and 3807 signature probes
-  ([dax-oracle.md](dax-oracle.md)); five justified arity deviations remain (G19).
-- **DAX evaluation** (`crates/engine`): previews, calculated tables and columns, refresh, visuals
-  and `dax.evaluate`, over stored VertiPaq data or BIcraft's own columnar store, with row-level
-  security, calculation groups, visual calculations, report-derived aggregations and the
-  model's user-defined aggregation tables (visuals and queries answered from
-  those that cover them, G190). 438 of
-  the 472 functions are evaluated, and the others are refused by name
-  ([the list and why](formats/dax-functions.md#functions-refused), G442). Query
-  results are compared with the engine's recorded answers on BIcraft's synthetic models (the
-  query, leftover and RLS corpora in [dax-oracle.md](dax-oracle.md)). Visual calculations are checked on tables, matrices, charts with a legend and small multiples (G71); a calculation with an error in a cell, or a chart with a legend and two values, puts the visual in error as Power BI Desktop does. Their window functions walk visuals of up to a million rows in linear time, the rows past the row limit included. The query Desktop sends for such a visual (`TABLE … WITH VISUAL SHAPE`) is checked and evaluated too (G318), and a query's own tables (`DEFINE TABLE T`) are read by their columns, `T[c]`, like the model's (G347).
-- **Query detail** (G149): `dax.evaluate {detail: true}` (CLI `dax-query --detail`, MCP
-  `evaluate_dax_query {detail}`), the DAX query view's Query detail and each row of the
-  Performance analyzer split a query's time between BIcraft's column-store requests and the rest
-  of its evaluation, and list each request (table, columns, filters pushed into it, rows scanned
-  and returned, time, cache hit), with the rows handed to the evaluation. BIcraft's own
-  measurements of its own engine ([mcp.md](mcp.md#query-detail)).
-- **M** (`crates/data`, `crates/mlang`): the language, a lazy evaluator with caps on depth, steps,
-  rows and bytes, the library recorded against Desktop's M engine (every recorded signature
-  agrees; the functions Desktop has and BIcraft lacks are counted in
-  [dax-oracle.md](dax-oracle.md) "M signatures"), Desktop's number and date conversions per
-  culture (70 cultures, eleven of them from CLDR alone, [formats/locales.md](formats/locales.md)), static checks without
-  evaluation, a formatter, completion, hover and signature help. M error messages are in English.
-- **Speed**: BIcraft's own numbers on synthetic models from 10 k to 100 M fact rows are in
-  [benchmarks.md](benchmarks.md); the 100 M tier was not compared with reference results
-  (G31).
+- [Compare two versions and merge branches](diff.md) by measure and by visual, with or without Git.
+- [Several programs on one file](several-programs.md) without losing work, and [recovery](recovery.md) after a crash.
+- [Profiles for test and production](guide/sources-env.md).
+- A [server](guide/share.md) (preview) where people read reports [in a browser or on a phone](browser.md), each with
+  their own rights, and which can show a report [inside another site](server/embedding.md).
+- Seven languages: English, and automatic translations in French, German, Spanish, Portuguese, Japanese and Chinese
+  that [wait for reviewers](dev/translating.md).
 
-## The app, the CLI, MCP and server mode
+## Agents and scripts
 
-- **The app** (`bicraft`, `crates/ui`): one egui UI for the desktop (Windows, Linux, macOS) and the
-  browser (WebAssembly, through `bicraft-cli view` or `serve`), drawing the same pixels. Views:
-  Report, Data, Model, DAX query and TMDL; the Problems pane, the ribbon, the formula bar, the Data,
-  Build, Format, Filters, Selection, Bookmarks and Sync slicers panes, the Power Query editor,
-  canvas editing (the Format pane formats several selected visuals at once: their shared cards,
-  mixed values, one undo step, a Size and position card with X, Y, width, height and a
-  lock-aspect toggle; the Data pane's search stays a pass per keystroke on a model of
-  10,000 fields, G222), the command palette (Ctrl+Shift+P). Every engine command has its button
-  (`every_command_has_a_button`). Light, dark and high-contrast themes; nine styles of the logo; seven languages, all but English
-  automatic translations waiting for reviewers, with one checked table of terms each
-  ([translating.md](translating.md)), the engine's most met messages included (the others show in English, G678); an
-  AccessKit tree with every control named, keyboard navigation to every control and visual
-  ([desktop.md](desktop.md), [webui.md](webui.md), [design.md](design.md)). An opt-in control
-  channel lets agents drive the running app and take screenshots. The Linux desktop app has not
-  been run in a full desktop session, nor the macOS app's window checked by hand ([limits.md](limits.md)).
-- **The CLI** (`bicraft-cli`): `inspect`, `convert`, `new-project`, `run` (any command), `diff`,
-  `merge`, `merge-driver`, `import`, `validate-dax`, `validate-model`, `validate-report`,
-  `validate-dax-query`, `validate-m`, `dax-query`, `analyze`, `usage`, `unused`, `test`, `refresh`, `render`,
-  `export-pdf`, `vpax`, `redact`, `rdl`, `visual`, `sources`, `env`, `view`, `ui`, `serve`, `controller`,
-  `mcp`, `lsp`, `setup` and `completions` (bash, zsh, fish, PowerShell); `commands` and `describe` list
-  the commands of `run` and their parameters, `folders`, `build-info` and `licenses` tell about the
-  program itself. Each has its help and an example; a name typed almost right is suggested; exit codes
-  are stable ([cli.md](cli.md)).
-- **Language server** (`bicraft-cli lsp`, stdio): diagnostics with exact ranges, completion,
-  hover, signature help, go to definition and formatting for a PBIP project's `.tmdl`, `.dax` and
-  `.m` files, the M of TMDL partitions and shared expressions included, from the checks the
-  formula bar, the Advanced editor and the TMDL view run, against the model with the editor's
-  unsaved TMDL or `model.bim` buffers in place, with references, rename, document symbols and
-  quick fixes; the model's DAX user-defined functions included ([lsp.md](lsp.md)). TMDL formatting keeps every entry and gives the same model.
-  Rename and quick fixes need a TMDL model.
-- **MCP** (`bicraft-cli mcp`, stdio): a tool for each common command, and `list_commands`, `run_command` and
-  `batch`, which reach every engine command; a `batch` step can use a value an earlier step
-  answered (`{"$ref": "0.visual"}`); the same results as the CLI because both run the
-  engine's commands ([mcp.md](mcp.md)). Every command returns an error, never a panic, on hostile
-  parameters (`crates/engine/tests/hostile_params.rs`).
-- **Server mode** (`bicraft-cli serve --root DIR`): a confined workspace over HTTP, or HTTPS served
-  by the server itself (`--tls-cert`, client certificates optional or required), with editor and reader roles,
-  model roles (row-level and object security, the model's metadata included) applied to readers
-  by their grants (with `USERPRINCIPALNAME()` and `CUSTOMDATA()` in their filters; the values a report's
-  author wrote are told only to who sees their rows),
-  concurrent sessions, auto-recovery, viewer exports under the role policy, a viewer for readers
-  without editing tools, and one report embedded in another site through short-lived signed embed
-  tokens, framed only by the origins the operator allows, renewed inside the frame and revocable
-  by an owner (both Helm charts), made, listed and revoked in the app by an owner, exporting (PDF, a visual's data) only when the token allows it, with a plain message in place of the report once access has ended
-  and the report in words for screen readers, which change the page and pick a slicer's items there; a
-  signed-in reader finds the page, slicers and filters they left, with a way back to the report's own; each reader's visuals, exports and text version in the language their site, page or browser gives, or `--lang`
-  ([server-mode.md](server-mode.md), [auth.md](auth.md), [embedding.md](embedding.md)). OIDC sign-in is checked against
-  Keycloak and Dex on loopback ([auth.md](auth.md#checked-against-real-providers)), no cloud provider; the Kubernetes image, Helm charts and controller only in a local kind
-  cluster ([kubernetes.md](kubernetes.md)): a preview, **untested** in production. What is
-  protected, from whom, and what is left to the operator: [threat-model.md](threat-model.md).
-- **Not covered**: publishing to the Power BI service or Report Server (**untested**; the service
-  is a closed one), Python and R visuals, Copilot and other service-only features.
+- Everything the window does is a command, also for [the command line](agents/cli.md) and for
+  [AI agents](agents/mcp.md).
+- [Tests](agents/ci-tests.md) of a project in a pipeline: values, rules, performance.
+- [Checks and completion](agents/lsp.md) in a text editor.

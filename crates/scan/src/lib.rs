@@ -1,4 +1,4 @@
-//! L0: the kernels of bicraft's storage engine (`docs/storage-engine.md`).
+//! L0: the kernels of bicraft's storage engine (`docs/dev/engine.md`, "The column store").
 //!
 //! The DAX evaluator (`bicraft-engine`, the formula engine) turns the "scan, filter, group,
 //! aggregate" parts of a query into storage requests, and these kernels run them over the
@@ -46,8 +46,10 @@ pub mod count;
 mod counts;
 mod distinct;
 mod ends;
+mod every;
 pub mod exact;
 mod firstmet;
+mod firsts;
 mod grouped;
 mod idset;
 mod idtable;
@@ -55,6 +57,7 @@ mod keep;
 pub mod lazy;
 mod members;
 pub mod membersets;
+mod moments;
 mod onepass;
 mod ordered;
 mod packed;
@@ -72,18 +75,21 @@ pub use blocks_of::{RowBlock, row_blocks};
 pub use combined::Combined;
 pub use counts::{ValueCounts, value_counts};
 pub use distinct::{distinct_bits, distinct_bits_bytes, distinct_lists, distinct_own, distinct_own_bytes};
-pub use ends::{END_BYTES, Ends, id_ends, rank_ends};
+pub use ends::{Compared, END_BYTES, Ends, id_ends, rank_ends};
+pub use every::{Ahead, Every, Group, Groups, Made, Together, every, every_bytes};
 pub use exact::{CellSums, Grid, RealSum};
 pub use firstmet::{Extents, FirstMet, Numbering, extents, first_met, follow, may_follow};
+pub use firsts::{Asked, Firsts, Sum, firsts, firsts_bytes, told_apart};
 pub use grouped::{GroupedValues, grouped_values, nth};
 pub use idset::IdSet;
 pub use idtable::IdTable;
 pub use keep::{ByValue, Found, RowSet, rows_of_groups};
 pub use members::{Alone, MemberValues, Members, NONE as NO_MEMBER_VALUE};
+pub use moments::{MOMENTS_BYTES, Moments, moments_bytes, real_moments, variance_of, variances};
 pub use onepass::{Added, Cell, Fill, Kept, OnePass, Part, Total};
 pub use ordered::{FloatTotals, float_sums, float_sums_bytes};
 pub use packed::{Col, Ids, Packed, Run, SegData, SegStats, Segment, ZONE_ROWS};
-pub use reals::{REAL_BYTES, RealRange, RealValues, real_squares, real_sums, squares_bytes, squares_fit};
+pub use reals::{REAL_BYTES, RealRange, RealValues, real_sums};
 pub use routed::{scan_routed, scan_routed_bytes};
 pub use sums::{IdValues, SumScan, Sums, ValueTable};
 pub use tells::told;
@@ -446,8 +452,12 @@ fn test_each(ok: &mut [bool], codes: &[u32], table: &[bool], bits: &[u32]) {
     }
 }
 
+/// Entries from which a table of booleans is past the caches near the processor, and its bits are read sooner on vectors of 256
+/// bits too: a third of the time at two millions, where they took as long, or longer, below a few hundred thousand.
+const FAR_TABLE: usize = 1 << 19;
+
 /// [`test_each`] through a table of `N` words of 32 bits where the processor reads sixteen of them at
-/// once.
+/// once, or where the table itself is far.
 fn test_bits<const N: usize>(ok: &mut [bool], codes: &[u32], table: &[bool], bits: &[u32]) {
     let Some(words) = bits.first_chunk::<N>() else {
         return test_table(ok, codes, table);
@@ -456,6 +466,7 @@ fn test_bits<const N: usize>(ok: &mut [bool], codes: &[u32], table: &[bool], bit
         #[inline(always)]
         |vectors| match vectors {
             512 => test_words(ok, codes, words),
+            256 if N >= FAR_BITS && table.len() >= FAR_TABLE => test_words(ok, codes, words),
             _ => test_table(ok, codes, table),
         },
     );
@@ -1655,6 +1666,8 @@ trait Values: Copy + Send + Sync {
     fn gather(&self, start: usize, len: usize, rows: &[u32], out: &mut Vec<u32>);
     /// Before a scan that reads most of the rows, on the thread that starts it.
     fn ready(&self) {}
+    /// The same before a scan that reads some.
+    fn ready_when_worn(&self) {}
 }
 
 impl Values for Col<'_> {
@@ -1662,6 +1675,12 @@ impl Values for Col<'_> {
     fn ready(&self) {
         if let Col::Packed(p) = self {
             p.number();
+        }
+    }
+
+    fn ready_when_worn(&self) {
+        if let Col::Packed(p) = self {
+            p.number_when_worn();
         }
     }
 
@@ -1683,6 +1702,10 @@ struct DataIds<'a>(&'a Packed);
 impl Values for DataIds<'_> {
     fn ready(&self) {
         self.0.number();
+    }
+
+    fn ready_when_worn(&self) {
+        self.0.number_when_worn();
     }
 
     #[inline]
@@ -2021,7 +2044,8 @@ pub fn scan_groups<S: Ranged>(
 }
 
 /// [`scan_groups`] whose radix-partitioned path holds at most about `max_routed` bytes of routed
-/// rows (`docs/beyond-ram.md`, lot 4): the rows go by windows of whole morsels, each routed then
+/// rows (`docs/dev/memory-and-files.md`, "One query's memory"): the rows go by windows of whole morsels, each
+/// routed then
 /// added to the partitions' states, which carry from one window to the next. The sinks are
 /// order-insensitive (the workers already route their morsels in any order), so the result is
 /// the same whatever the window.
@@ -2049,7 +2073,7 @@ pub fn scan_groups_within<S: Ranged>(
 
 /// [`scan_groups_within`] keeping only the groups `lo..lo + len` of `key` (clamped to its
 /// groups), numbered from 0 in the sink made by `make(len)`; the rows of other groups are skipped
-/// (`docs/beyond-ram.md`, "Groupings by ranges"). The workers' states hold at most about
+/// (`docs/dev/memory-and-files.md`, "Groupings by ranges"). The workers' states hold at most about
 /// `max_states` bytes together (fewer workers, at least one). Each group's state is the one
 /// [`scan_groups_within`] gives it: a group's state only depends on its own rows, and every sink
 /// is order-insensitive.
@@ -2322,8 +2346,10 @@ fn scan_in<S: Sink, const RANGE: bool, W: Values>(
     groups: usize,
     make: impl Fn() -> S + Sync,
 ) -> Option<S> {
-    if let Some(v) = values.filter(|_| distinct::reads_most(sel)) {
-        v.ready();
+    match values {
+        Some(v) if distinct::reads_most(sel) => v.ready(),
+        Some(v) => v.ready_when_worn(),
+        None => {}
     }
     let plan = Plan::new(sel, key);
     let states = morsels(
@@ -2397,7 +2423,7 @@ pub fn scan_ordered<S: Sink>(
 }
 
 /// [`scan_ordered`] keeping only the groups `lo..lo + len` of `key`, numbered from 0 in the
-/// sinks `make` gives (`docs/beyond-ram.md`, "Groupings by ranges"). The morsels are the same
+/// sinks `make` gives (`docs/dev/memory-and-files.md`, "Groupings by ranges"). The morsels are the same
 /// and merged in the same order, and a group's state in a morsel only depends on its own rows,
 /// so each group's result is the same bits as [`scan_ordered`]'s.
 pub fn scan_ordered_range<S: Sink>(
@@ -3167,7 +3193,7 @@ impl Sink for Ranks<'_> {
 
 /// [`SparseDistinct::count_union`] marks a bitmap from one code per this many of the column's: the
 /// bitmap took 1/2 to 1/5 of the sort's time there, over columns of 20,000 to 100,000,000 codes in
-/// 2 and 30 groups, and as long as the sort at one code per 256 to 512 (docs/benchmarks.md).
+/// 2 and 30 groups, and as long as the sort at one code per 256 to 512 (docs/history/benchmarks-log.md).
 const BITMAP_UNION: Seam = Seam::new("scan::BITMAP_UNION", 128);
 
 /// Distinct codes per group, sorted: group `g`'s are `codes[offsets[g]..offsets[g + 1]]`. The state of

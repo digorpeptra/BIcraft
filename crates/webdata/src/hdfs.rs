@@ -242,7 +242,8 @@ impl Node {
     /// The REST URL of `path` with operation `op`.
     fn url(&self, path: &str, op: &str) -> String {
         http::with_query(
-            &http::join_path(&format!("{}{PREFIX}/", self.origin), path),
+            // (a name's own `%` is no escape: the path is decoded)
+            &http::join_path(&format!("{}{PREFIX}/", self.origin), &path.replace('%', "%25")),
             &[("op".into(), op.into())],
         )
     }

@@ -26,7 +26,7 @@ spec:
 {{- $r := .Values.recovery }}
 {{- if and (include "bicraft.recovery" .) (not $r.persistence.existingClaim) }}
 ---
-# The recovery journals of unsaved edits (docs/recovery.md), apart from the workspace's files.
+# The recovery journals of unsaved edits (docs/dev/recovery.md), apart from the workspace's files.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

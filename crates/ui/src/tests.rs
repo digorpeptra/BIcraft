@@ -293,7 +293,7 @@ fn every_character_the_ui_uses_has_a_glyph() {
         .iter()
         .flat_map(|s| s.lines())
         .filter(|l| !l.trim_start().starts_with("//"))
-        // and every letter of the languages offered (docs/translating.md)
+        // and every letter of the languages offered (docs/dev/translating.md)
         // but those whose letters come from a font found
         .chain(
             crate::i18n::Lang::all()
@@ -418,7 +418,8 @@ fn light_by_default_and_the_dark_toggle_is_kept() {
     assert_eq!(h.ctx.global_style().visuals.panel_fill, Tokens::dark().chrome);
     h.get_by_label("Model view").click();
     h.step();
-    h.get_by_label("Modeling").click(); // the active tab collapses the ribbon
+    // the tab shown pressed by the keyboard or a screen reader collapses the ribbon
+    h.get_by_label("Modeling").click_accesskit();
     h.step();
     h.step();
     assert!(h.state().prefs.ribbon_collapsed);
@@ -697,6 +698,12 @@ fn text_the_bundled_faces_lack_draws_with_the_face_the_shell_finds() {
             "the app's own text too: {} < {boxed}",
             width(&h)
         );
+        // then a bold one for the titles: there is none, and they keep this one
+        let (bold, none) = asked.borrow_mut().pop().expect("a bold face is asked for");
+        assert!(bold.bold && !ask.bold);
+        assert_eq!(bold.chars, ask.chars);
+        none(Vec::new());
+        settle(&mut h);
         assert!(asked.borrow().is_empty(), "nothing more to ask");
         assert!(crate::control::idle(h.state()));
 
@@ -960,7 +967,9 @@ mod empty_state_ui_tests;
 mod engine_words_ui_tests;
 mod every_surface_ui_tests;
 mod export_tests;
+mod fields_dialog_ui_tests;
 mod file_access_ui_tests;
+mod filled_surface_ui_tests;
 mod filter_order_ui_tests;
 mod filter_pane_format_ui_tests;
 mod filters_ui_tests;
@@ -983,7 +992,9 @@ mod get_data_storage_ui_tests;
 mod get_data_ui_tests;
 pub(crate) mod greyed;
 mod group_ui_tests;
+mod heat_grid_ui_tests;
 mod icon_gallery_ui_tests;
+mod identity_ui_tests;
 mod import_notes_ui_tests;
 mod interactions_ui_tests;
 mod kept_page_ui_tests;
@@ -995,6 +1006,8 @@ mod last_state_ui_tests;
 mod lineage_ui_tests;
 mod logo_ui_tests;
 mod long_text_ui_tests;
+mod macros_ui_tests;
+mod map_moves_ui_tests;
 mod maps_ui_tests;
 mod mark_date_ui_tests;
 mod matrix_ui_tests;
@@ -1008,12 +1021,18 @@ mod options_dialog_ui_tests;
 mod outline_ui_tests;
 mod overflow_ui_tests;
 mod own_visuals_ui_tests;
+mod owner_choices_ui_tests;
 mod palette_ui_tests;
 mod pane_room_ui_tests;
 mod panes_ui_tests;
 mod param_edit_ui_tests;
 mod param_ui_tests;
 mod perf_ui_tests;
+mod phone_filters_ui_tests;
+mod phone_home_ui_tests;
+mod phone_ui_tests;
+mod phone_visual_ui_tests;
+mod play_ui_tests;
 mod pq_columns_ui_tests;
 mod pq_editor_ui_tests;
 mod pq_folding_ui_tests;
@@ -1032,6 +1051,7 @@ mod refresh_policy_ui_tests;
 mod refresh_ui_tests;
 mod relationships_ui_tests;
 mod report_settings_ui_tests;
+mod resize_ui_tests;
 mod ribbon_tests;
 mod rich_ui_tests;
 mod roles_ui_tests;
@@ -1057,6 +1077,7 @@ mod themes_ui_tests;
 mod tmdl_view_ui_tests;
 mod translations_ui_tests;
 mod tree_move_ui_tests;
+mod value_icons_ui_tests;
 mod value_styles_ui_tests;
 mod view_as_ui_tests;
 mod view_rail_ui_tests;
@@ -1065,3 +1086,4 @@ mod viscalc_ui_tests;
 mod visual_rows_ui_tests;
 mod visual_scroll_ui_tests;
 mod window_words_ui_tests;
+mod zones_ui_tests;

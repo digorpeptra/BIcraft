@@ -7,8 +7,8 @@
 //! columns, every file and folder it read with the size and the time it had. Nothing is kept of a query that
 //! read a connector or the clock, of a file modified just before (its time may not tell another change), in
 //! server mode, or past a share of the memory limit; they give way when something else needs the memory. A
-//! save takes those of the tables it writes, but for large ones after the largest. A command that opens, saves or
-//! refreshes forgets the others.
+//! save takes those of the tables it writes, but for large ones after the largest that would take much of the memory left. A command that opens, saves or
+//! refreshes forgets the others. A query evaluated whole (a sort, a pivot) gives its rows once it ends: they are kept too.
 //!
 //! The rows of a table that cannot be held are told by the import, once, with what is missing: a question about
 //! that table then has the same answer without reading the files again.
@@ -41,6 +41,10 @@ fn most(pool: &Pool) -> usize {
 
 /// The share of the largest table's bytes that the rows of those written after it are held under.
 const SMALL: usize = 16;
+
+/// The share of the memory left that the rows of large tables written after the largest are held under too: the write of
+/// the largest takes a few times its rows, and what is held gives way to it under a limit.
+const BESIDE: usize = 4;
 
 /// The share of a source that must be read before the memory its table takes is told from it.
 const TOLD_FROM: u64 = 16;
@@ -105,6 +109,7 @@ pub(crate) struct Read {
     table: String,
     key: u64,
     held: Reservation,
+    pool: &'static Pool,
 }
 
 /// The rows kept, of each table once.
@@ -157,17 +162,30 @@ fn key(
     privacy: &crate::source_settings::UserPrivacy,
     root: Option<&Path>,
 ) -> Option<u64> {
-    let [partition] = t.partitions.as_slice() else {
+    let [_] = t.partitions.as_slice() else {
         return None;
     };
-    let expr = partition.expression.as_deref()?;
-    // (the row cap differs between callers: the rows are counted)
-    let limits = bicraft_data::Limits::default();
-    let options = crate::datasrc::source_options(Some(model), privacy, &t.name, expr, root, limits);
+    reads(model, t, privacy, root)
+}
+
+/// What the rows of `t` depend on but its files: the query of each partition and what it names, its columns, the options.
+/// `None`: a partition without one.
+pub(crate) fn reads(
+    model: &SemanticModel,
+    t: &Table,
+    privacy: &crate::source_settings::UserPrivacy,
+    root: Option<&Path>,
+) -> Option<u64> {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     literal_key(t).hash(&mut h);
-    crate::refresh_cache::options_text(expr, &options).hash(&mut h);
-    Some(h.finish())
+    for partition in &t.partitions {
+        let expr = partition.expression.as_deref()?;
+        // (the row cap differs between callers: the rows are counted)
+        let limits = bicraft_data::Limits::default();
+        let options = crate::datasrc::source_options(Some(model), privacy, &t.name, expr, root, limits);
+        crate::refresh_cache::options_text(expr, &options).hash(&mut h);
+    }
+    (!t.partitions.is_empty()).then(|| h.finish())
 }
 
 impl Reading {
@@ -189,6 +207,15 @@ impl Reading {
         }
     }
 
+    /// Forgets the rows so far: the query is evaluated whole after all, and gives them again.
+    pub fn again(&mut self) {
+        self.columns = GrowingCols::new();
+        self.held = self.pool.empty(Class::Kept);
+        self.rows = 0;
+        self.given_up = false;
+        self.refused = None;
+    }
+
     /// Takes the next rows, unless they are too many to be kept.
     pub fn take(&mut self, chunk: Chunk) {
         if self.given_up {
@@ -200,7 +227,7 @@ impl Reading {
             self.types = chunk.columns().iter().map(|c| c.data_type).collect();
         }
         let values = chunk.into_columns().into_iter().map(|c| (c.name, c.values));
-        let taken = append_rows(&mut self.columns, values.collect(), true).is_ok();
+        let taken = append_rows(&mut self.columns, values.collect(), true, self.pool).is_ok();
         let bytes = bytes(&self.columns);
         let more = bytes.saturating_sub(self.held.bytes());
         if !taken || bytes.saturating_add(self.others) > self.most || self.held.try_grow(more).is_err() {
@@ -264,8 +291,11 @@ impl ReadRows {
     }
 
     /// Forgets the rows a save of `model` would hold while it writes a large table: it writes them one after the
-    /// other, needs the most memory for the largest, and reads again the large ones after that.
-    pub fn spare(&self, model: Option<&SemanticModel>) {
+    /// other, needs the most memory for the largest, and reads again the large ones after that which are more than a part
+    /// of the memory there is.
+    pub fn spare(&self, model: Option<&SemanticModel>, pool: &Pool) {
+        let free = bicraft_mem::holdable_bytes().map_or(0, |b| usize::try_from(b).unwrap_or(usize::MAX));
+        let room = free.min(pool.left()) / BESIDE;
         let forgotten = self.with(|kept| {
             let tables = model.map(|m| m.tables.as_slice()).unwrap_or_default();
             kept.retain(|r| tables.iter().any(|t| t.name == r.table));
@@ -277,7 +307,7 @@ impl ReadRows {
             let mut forgotten = Vec::new();
             for read in kept.split_off(after.min(kept.len())) {
                 let more = held.saturating_add(bytes_of(&read));
-                if more <= most / SMALL {
+                if more <= room.max(most / SMALL) {
                     held = more;
                     kept.push(read);
                 } else {
@@ -371,6 +401,7 @@ impl ReadRows {
                 table: t.name.clone(),
                 key,
                 held: read.held,
+                pool,
             };
             self.with(|kept| kept.push(read));
             if pool.limit().is_some() && !self.registered.swap(true, Ordering::Relaxed) {
@@ -456,6 +487,11 @@ impl ReadRows {
 
 impl Read {
     /// Its columns, no longer counted here.
+    /// The rows, and what counts them in the memory limit, to be held as long as they are.
+    pub fn into_counted(self) -> (GrowingCols, Reservation, &'static Pool) {
+        (self.columns, self.held, self.pool)
+    }
+
     pub fn into_columns(self) -> GrowingCols {
         drop(self.held);
         self.columns

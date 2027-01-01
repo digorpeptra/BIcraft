@@ -348,7 +348,9 @@ pub fn value(r: &mut Rd<'_>, code: u8, max: usize) -> Result<RemoteValue, String
         }
         LONGDATE => match r.i64()? {
             LONGDATE_NULL => RemoteValue::Null,
-            n if (1..LONGDATE_NULL).contains(&n) => datetime_after((n - 1) / 10_000),
+            n if (1..LONGDATE_NULL).contains(&n) => {
+                datetime_after((n - 1) / 10_000).finer(u16::try_from((n - 1) % 10_000).unwrap_or(0))
+            }
             n => return Err(format!("a LONGDATE {n} out of range")),
         },
         SECONDDATE => match r.i64()? {

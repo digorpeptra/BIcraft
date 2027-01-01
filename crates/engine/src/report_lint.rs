@@ -52,6 +52,8 @@ pub(crate) const STALE_QUERY_REF: &str = "REPORT_STALE_QUERYREF";
 pub(crate) const STALE_SELECTOR: &str = "REPORT_STALE_SELECTOR";
 pub(crate) const DANGLING_INTERACTION: &str = "REPORT_DANGLING_INTERACTION";
 
+pub(crate) const LONG_BOOKMARK: &str = "REPORT_LONG_BOOKMARK";
+
 /// The report rules, in the order findings are listed.
 pub(crate) const RULES: &[ReportRule] = &[
     ReportRule {
@@ -103,6 +105,11 @@ pub(crate) const RULES: &[ReportRule] = &[
         id: DANGLING_INTERACTION,
         name: "A visual interaction names a visual that is not on the page",
         severity: 2,
+    },
+    ReportRule {
+        id: LONG_BOOKMARK,
+        name: "A bookmark holds the state of other pages than its own",
+        severity: 1,
     },
 ];
 
@@ -827,6 +834,36 @@ fn dangling_interactions(r: &Report, out: &mut Vec<Value>) {
     }
 }
 
+/// Bookmarks saved with the state of other pages than theirs, as BIcraft wrote them once: the report grows with its
+/// bookmarks times its pages.
+fn long_bookmarks(r: &Report, out: &mut Vec<Value>) {
+    for b in &r.bookmarks {
+        let others = crate::bookmarks::other_pages(&b.document);
+        if others == 0 {
+            continue;
+        }
+        let name = crate::bookmarks::bookmark_name(b);
+        let mut loc = Map::new();
+        loc.insert("kind".into(), json!("bookmark"));
+        loc.insert("bookmark".into(), json!(name));
+        let message = format!(
+            "bookmark \"{name}\": it also holds the state of {others} other pages, which applying it restores; \
+             kept to its own page, the report is lighter"
+        );
+        out.extend(finding(
+            LONG_BOOKMARK,
+            "Bookmark",
+            &name,
+            None,
+            loc,
+            message,
+            None,
+            Some(json!({"command": "bookmark.set",
+                "params": {"bookmark": b.name, "own_page_only": true}})),
+        ));
+    }
+}
+
 /// `NAMEOF(...)` references of an expression tree (table constructors, tuples and calls only,
 /// the shape Desktop writes for a field parameter).
 fn nameof_refs<'e>(e: &'e Expr, depth: usize, out: &mut Vec<(&'e Option<String>, &'e String)>) {
@@ -945,6 +982,7 @@ pub(crate) fn findings(m: &SemanticModel, r: &Report) -> Vec<Value> {
     missing_refs(m, r, &mut all);
     stale_names(r, &mut all);
     dangling_interactions(r, &mut all);
+    long_bookmarks(r, &mut all);
     field_parameters(m, &mut all);
     let order = |f: &Value| {
         let id = f.get("rule_id").and_then(Value::as_str).unwrap_or_default();

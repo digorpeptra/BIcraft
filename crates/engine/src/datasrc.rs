@@ -9,7 +9,7 @@
 //! `data_root` (`file.open`, `file.save`, `file.save_as`, `table.import`, `table.set_data`, `model.refresh`, or
 //! `bicraft-cli view --data-root`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use bicraft_data::{Limits, SourceOptions};
@@ -94,6 +94,45 @@ pub(crate) fn mentions(expr: &str, name: &str) -> bool {
     false
 }
 
+/// What M text `expr` may mention a query by ([`mentions`]), as written: its whole identifiers, and its quoted
+/// ones with their `#"…"`.
+fn names_in(expr: &str) -> HashSet<&str> {
+    let mut out: HashSet<&str> = HashSet::new();
+    let mut before = None;
+    let mut rest = expr;
+    while let Some(c) = rest.chars().next() {
+        if ident_char(c) {
+            let end = rest.find(|c| !ident_char(c)).unwrap_or(rest.len());
+            let (word, after) = rest.split_at(end);
+            if !matches!(before, Some('"' | '#')) && !after.starts_with('"') {
+                out.insert(word);
+            }
+            before = word.chars().next_back();
+            rest = after;
+            continue;
+        }
+        if let Some(quoted) = rest.strip_prefix("#\"") {
+            // (`""` inside is one quote)
+            let mut end = 0usize;
+            while let Some(at) = quoted.get(end..).and_then(|q| q.find('"')) {
+                end = end.saturating_add(at);
+                if !quoted.get(end..).is_some_and(|q| q.starts_with("\"\"")) {
+                    break;
+                }
+                end = end.saturating_add(2);
+            }
+            // (with the `#"` before it and the quote after it)
+            if let Some(name) = rest.get(..end.saturating_add(3)) {
+                out.insert(name);
+            }
+            // (what is inside is read too, as text that looks like code is)
+        }
+        before = Some(c);
+        rest = rest.get(c.len_utf8()..).unwrap_or_default();
+    }
+    out
+}
+
 /// The named M expressions `expr` (the partition of table `table`) may reference: the model's M
 /// expressions (queries, parameters) and the single M partition of every other table, keeping
 /// only those `expr` mentions, directly or through each other. Unrelated queries are left out,
@@ -144,13 +183,27 @@ pub(crate) fn shared_with_drafts(
         }
     }
     candidates.truncate(MAX_SHARED);
+    // (looked up by name: a model of a thousand tables asks this for each of them)
+    let mut places: HashMap<std::borrow::Cow<'_, str>, Vec<usize>> = HashMap::with_capacity(candidates.len());
+    for (i, (name, _)) in candidates.iter().enumerate() {
+        places
+            .entry(bicraft_mlang::quoted_identifier(name).into())
+            .or_default()
+            .push(i);
+        if name.chars().all(ident_char) {
+            places.entry((*name).into()).or_default().push(i);
+        }
+    }
     let mut used: HashSet<usize> = HashSet::new();
     let mut pending: Vec<&str> = vec![expr];
     while let Some(text) = pending.pop() {
-        for (i, (name, e)) in candidates.iter().enumerate() {
-            if !used.contains(&i) && mentions(text, name) {
-                used.insert(i);
-                pending.push(e);
+        for name in names_in(text) {
+            for i in places.get(name).into_iter().flatten() {
+                if used.insert(*i)
+                    && let Some((_, e)) = candidates.get(*i)
+                {
+                    pending.push(e);
+                }
             }
         }
     }
@@ -204,6 +257,8 @@ pub(crate) fn source_options(
         clock_local_offset_minutes: Some(crate::clock::offset_at_serial_ms(now)),
         local_zone: crate::clock::local_clock().zone(),
         stored_text: false,
+        currencies: Vec::new(),
+        wider_text: false,
         // the privacy firewall, with the user's levels; the file's option to ignore them only
         // once the user confirmed it
         privacy: crate::source_settings::privacy_of(model, privacy, table),
@@ -211,8 +266,10 @@ pub(crate) fn source_options(
         reuse: None,
         cancel: None,
         requests: None,
+        rows_read: None,
         by_rows: false,
         later: false,
+        moments: false,
     }
 }
 
@@ -227,6 +284,15 @@ fn moved_drive(text: &str) -> &'static str {
     } else {
         ""
     }
+}
+
+/// The source columns that a table of `columns` holds as a currency ([`SourceOptions::currencies`]).
+pub(crate) fn currencies(columns: &[bicraft_model::Column]) -> Vec<String> {
+    columns
+        .iter()
+        .filter(|c| c.expression.is_none() && c.data_type == bicraft_model::DataType::Decimal)
+        .map(|c| c.source_column.clone().unwrap_or_else(|| c.name.clone()))
+        .collect()
 }
 
 /// A load error, with what to do when the query needs files and no data root was given.
@@ -298,6 +364,40 @@ mod tests {
         assert!(!mentions("\"Param\"", "Param"));
         assert!(!mentions("let My Query = 1 in 1", "My Query"));
         assert!(!mentions("", "x"));
+    }
+
+    /// The names read once from a text are those each name is found by when looked for alone.
+    #[test]
+    fn the_names_of_a_text_are_those_it_mentions() {
+        let names = [
+            "Param",
+            "Params",
+            "X.Param",
+            "My Query",
+            "Say \"hi\"",
+            "é1",
+            "a",
+            "My",
+            "in",
+        ];
+        for text in [
+            "let a = Param in a",
+            "Source = #\"My Query\"",
+            "Source = #\"Say \"\"hi\"\"\"",
+            "let a = Params in X.Param",
+            "\"Param\" & #\"é1\"",
+            "let My Query = 1 in é1",
+            "#shared, #\"Param",
+            "",
+        ] {
+            let found = names_in(text);
+            for name in names {
+                let quoted = bicraft_mlang::quoted_identifier(name);
+                let there =
+                    found.contains(quoted.as_str()) || name.chars().all(ident_char) && found.contains(name);
+                assert_eq!(there, mentions(text, name), "{name} in {text}");
+            }
+        }
     }
 
     #[test]

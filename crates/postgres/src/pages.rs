@@ -15,7 +15,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bicraft_data::connect::{
     ChunkMaker, ColumnChunks, ConnectError, ConnectErrorKind, MadeChunks, RemoteValue,
@@ -73,7 +73,7 @@ const AHEAD: usize = 8;
 
 /// How many connections this machine reads a table of `pages` pages by.
 pub(crate) fn connections(pages: u64) -> usize {
-    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let cores = bicraft_env::threads::processors();
     let ranges = usize::try_from(pages.div_ceil(RANGE)).unwrap_or(usize::MAX);
     cores.min(CONNECTIONS).min(ranges)
 }
@@ -120,15 +120,17 @@ pub(crate) fn share_snapshot(c: &mut Conn) -> Result<String, ConnectError> {
     }
 }
 
+/// How long another connection may take to open the shared transaction: a pooler that has no more connections for it
+/// answers nothing until one is given back, which may be the one that waits for it here.
+const JOINED_WITHIN: Duration = Duration::from_secs(2);
+
 /// Opens the same transaction on another connection.
 pub(crate) fn join(c: &mut Conn, shared: &Shared) -> Result<(), ConnectError> {
     let snapshot = sql::text_literal(&shared.snapshot)
         .map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))?;
-    c.simple_query(
-        &format!("{BEGIN}; SET TRANSACTION SNAPSHOT {snapshot}; SELECT 1 AS ok"),
-        1,
-    )
-    .map(|_| ())
+    let statement = format!("{BEGIN}; SET TRANSACTION SNAPSHOT {snapshot}; SELECT 1 AS ok");
+    c.within(JOINED_WITHIN, |c| c.simple_query(&statement, 1))
+        .map(|_| ())
 }
 
 /// Ends the transaction; the connection waits for a statement again.

@@ -1,4 +1,4 @@
-//! The live viewer of `bicraft-cli serve` over real sockets (docs/kubernetes.md, "Viewer"; docs/auth.md,
+//! The live viewer of `bicraft-cli serve` over real sockets (docs/dev/web-deployment.md, "The pages on a server"; docs/dev/auth.md,
 //! "The viewer in a browser"): the page and its private views, readers seeing saved files only
 //! (also over MCP), a reader's private `file.open` keeping the editor's undo history, copies
 //! reloaded on a save, an upload and an external change, the browser login and its logout (an
@@ -12,12 +12,20 @@ mod access;
 mod editors;
 #[path = "http_viewer/embed.rs"]
 mod embed;
+#[path = "http_viewer/first.rs"]
+mod first;
 #[path = "http_viewer/held.rs"]
 mod held;
 #[path = "http_viewer/kept.rs"]
 mod kept;
 #[path = "http_viewer/language.rs"]
 mod language;
+#[path = "http_viewer/live.rs"]
+mod live;
+#[path = "http_viewer/replicas.rs"]
+mod replicas;
+#[path = "http_viewer/reports.rs"]
+mod reports;
 #[path = "http_viewer/rights.rs"]
 mod rights;
 #[path = "http_viewer/signed_out.rs"]
@@ -1098,7 +1106,7 @@ fn native_clients_get_a_view_without_the_page() {
     assert_eq!(session(a, &cookie).status, 401);
 }
 
-/// `…/view/app/`: the browser build of the egui app (docs/webui.md), with the page's checks and
+/// `…/view/app/`: the browser build of the egui app (docs/dev/interface.md, "Serving"), with the page's checks and
 /// its own private view; its files under `app/`. In a build without the app (no
 /// `BICRAFT_WEBUI_DIR`), the routes answer 404 and say so.
 #[test]
@@ -1178,7 +1186,7 @@ fn the_browser_app_gets_its_own_view() {
         a,
         "GET",
         "/w/a/view/app/bicraft_web_bg.wasm",
-        &format!("{rd}Accept-Encoding: gzip, br\r\n"),
+        &format!("{rd}Accept-Encoding: gzip\r\n"),
         b"",
     );
     assert_eq!(gz.status, 200);
@@ -1186,6 +1194,19 @@ fn the_browser_app_gets_its_own_view() {
     assert_eq!(gz.header("content-encoding").as_deref(), Some("gzip"));
     assert_eq!(gz.header("cache-control").as_deref(), Some("no-cache"));
     let etag = gz.header("etag").unwrap();
+    // smaller for a browser that takes Brotli too, and kept for good at the address the page gives
+    let (_, named) = html.split_once("bicraft_web_bg.wasm?h=").unwrap();
+    let named = named.split('"').next().unwrap();
+    let br = request(
+        a,
+        "GET",
+        &format!("/w/a/view/app/bicraft_web_bg.wasm?h={named}"),
+        &format!("{rd}Accept-Encoding: gzip, br\r\n"),
+        b"",
+    );
+    assert_ne!(br.header("content-encoding"), None);
+    assert!(br.body.len() <= gz.body.len());
+    assert!(br.header("cache-control").unwrap().contains("immutable"));
     let again = request(
         a,
         "GET",
@@ -2077,7 +2098,7 @@ fn a_login_ends_with_the_api_token_it_came_from() {
 
 /// Viewer reads waiting for the workspace's session are not tool calls: they must not take the
 /// tool-call queue's places (`--queue`), or a few busy viewers lock agents out with 503 while no
-/// tool call runs (seen in the load test, docs/web-deployment.md "Load tests").
+/// tool call runs (docs/dev/web-deployment.md "The line at the session").
 #[test]
 fn waiting_viewer_reads_leave_the_tool_call_queue_to_tool_calls() {
     // minutes of evaluation without a budget: its timeout ends it
@@ -2318,7 +2339,7 @@ fn visual_data(addr: SocketAddr, auth: &str, p: &Page, name: &str) -> Value {
 }
 
 /// Readers by API token (`re`: East, `rw`: West, `rme`: Mine, `rg`: a role the model lacks), an
-/// editor, and proxy identities whose groups give them roles (docs/auth.md, "Model roles").
+/// editor, and proxy identities whose groups give them roles (docs/dev/auth.md, "Model roles").
 fn roles_config(t: &Tokens, rme: &str, rg: &str) -> HttpConfig {
     let mut c = AuthConfig::default();
     let entries: Vec<Value> = [
@@ -2705,7 +2726,7 @@ fn kept_snapshots_key_by_the_callers_model_roles() {
 }
 
 /// A server as the workspace controller runs it: readers named by its gateway, which says their
-/// model roles, user and custom data in a header of its own (docs/kubernetes.md, "The gateway").
+/// model roles, user and custom data in a header of its own (docs/dev/kubernetes.md, "The gateway").
 fn gateway_pod(dir: &TempDir, t: &Tokens, trusted: &str) -> HttpServer {
     let mut c = auth(t, false);
     c.merge_json(

@@ -358,6 +358,48 @@ fn another_session_answers_without_reading_the_column() {
     }
 }
 
+/// A command that asks one question and ends keeps what it found, without the work behind.
+#[test]
+fn a_session_that_ends_after_its_answer_keeps_what_it_found() {
+    let _using = Using::facts(true);
+    let kept = Kept::new();
+    let mut s = kept.open();
+    let want = answer(&mut s, TOTALS);
+    s.keep_what_was_found();
+    drop(s);
+    let mut s = kept.open();
+    assert_eq!(answer(&mut s, TOTALS), want);
+    assert_eq!(columns_read(&s), 0);
+}
+
+/// Making the facts of a column behind stops for whoever asks for something, and is done again after.
+#[test]
+fn facts_made_behind_give_way_in_the_middle_of_a_column() {
+    let _using = Using::facts(true);
+    let mut s = model(&mut Rng(12), 300);
+    TEST_ON.with(|t| t.set(Some(false)));
+    let q = "EVALUATE ROW(\"a\", SUM(Sales[Qty]), \"b\", MEDIAN(Sales[Qty]))";
+    let want = answer(&mut s, q);
+    TEST_ON.with(|t| t.set(Some(true)));
+    let st = s.preview.lock();
+    let of = st
+        .columns_read()
+        .into_iter()
+        .find(|c| c.data.upgrade().is_some_and(|d| d.only_numbers()));
+    let (column, pool) = (of.unwrap(), st.memory.pool());
+    drop(st);
+    let looks = std::cell::Cell::new(0);
+    // (idle, but for a moment once the work has begun)
+    let idle = || {
+        looks.set(looks.get() + 1);
+        looks.get() != 3
+    };
+    assert!(column.fill(&idle, pool));
+    assert!(looks.get() > 5, "{} looks", looks.get());
+    run(&mut s, "dax.clear_cache", json!({}));
+    assert_eq!(answer(&mut s, q), want);
+}
+
 /// The facts of a file are of its rows and its model: under a role, after an edit, or for other rows, the rows are read.
 #[test]
 fn facts_of_an_earlier_session_go_with_the_data_and_the_model() {
@@ -589,6 +631,8 @@ fn an_import_at_rest_knows_what_it_adds_up_to() {
         )
     };
     assert!(!tables.is_empty());
+    // (as `State::make_ready` does: the columns no question had numbered, then what is known of them)
+    super::super::store::make_ready(tables.clone(), || true);
     super::fill_tables(&tables, &|| true, pool);
     run(&mut s, "dax.clear_cache", json!({}));
     given();

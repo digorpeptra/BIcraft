@@ -41,6 +41,8 @@ pub struct Edit {
     pub key: Option<String>,
     pub shown: Value,
     pub params: Value,
+    /// A file is chosen first, for this property of this object (`crate::pattern_ui`).
+    pub file: Option<(String, String)>,
 }
 
 /// What the cards read and keep between frames.
@@ -61,6 +63,13 @@ pub struct Ctx<'a> {
     /// The colours bound to a measure (the snapshot's `chart_pack.rules`: `{"object.property":
     /// "[Measure]"}`).
     pub rules: Option<&'a Value>,
+    /// The settings of the drawing with the theme's (the snapshot's `identity`): what a control of
+    /// theirs shows when the visual sets nothing.
+    pub drawing: Option<&'a Value>,
+    /// The images the report keeps as fills and grounds.
+    pub images: &'a [crate::pattern_ui::Held],
+    /// The texts among the visual's values, for a motif of each.
+    pub values: &'a [String],
 }
 
 /// Most measures the fx picker lists.
@@ -136,7 +145,110 @@ pub fn cards_of(v: &Value) -> Option<Vec<Value>> {
     if v.pointer("/chart_pack/kind").and_then(Value::as_str) == Some("mekko") {
         series_drawn(v, &mut cards);
     }
+    if v.pointer("/chart_pack/kind").and_then(Value::as_str) == Some("map") {
+        map_rows(v, &mut cards);
+    }
+    if v.pointer("/chart_pack/kind").and_then(Value::as_str) == Some("scatter") {
+        zones_cut(v, &mut cards);
+    }
     Some(cards)
+}
+
+/// The zones of a Scatter+: which zone has a point on a threshold, in a tip, and the rows of the zones its
+/// thresholds cut, as its format pane in Power BI has them (`scatter_visual.ts`); one that is set keeps its row.
+fn zones_cut(v: &Value, cards: &mut [Value]) {
+    const RULE: &str = "A point on a threshold belongs to the zone to its right, or above it.";
+    let set = |k: &str| {
+        v.pointer(&format!("/chart_pack/options/{k}"))
+            .filter(|x| !x.is_null())
+    };
+    let columns = v.pointer("/data/columns").and_then(Value::as_array);
+    let thresholds = |axis: &str| {
+        let role = format!("{axis}Thresholds");
+        let of = |c: &&Value| s(c, "role").eq_ignore_ascii_case(&role);
+        let measures = columns.into_iter().flatten().filter(of).count();
+        let most = bicraft_render::chart_pack::bands::MAX_THRESHOLDS;
+        let given = (1..=most).filter(|i| set(&format!("{axis}At{i}")).is_some_and(|k| k != "none"));
+        (measures + given.count()).min(most)
+    };
+    let zones = match (thresholds("x"), thresholds("y")) {
+        // the quadrants' own
+        (0, 0) if set("quadrants") == Some(&json!(true)) => 4,
+        (0, 0) => 0,
+        (x, y) => (x + 1) * (y + 1),
+    };
+    for card in cards {
+        let list = match s(card, "object") {
+            "zones" => false,
+            "zoneList" => true,
+            _ => continue,
+        };
+        let Some(rows) = card.get_mut("props").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        if list {
+            rows.retain(|r| {
+                let (of, n) =
+                    s(r, "name").split_at(s(r, "name").trim_end_matches(|c: char| c.is_ascii_digit()).len());
+                let key = match of {
+                    "name" => "zoneName",
+                    "color" => "zoneColor",
+                    _ => "zoneOpacity",
+                };
+                n.parse::<usize>().is_ok_and(|i| i <= zones) || set(&format!("{key}{n}")).is_some()
+            });
+        } else if let Some(r) = rows.iter_mut().find(|r| s(r, "name") == "show") {
+            r["tip"] = json!([RULE, bicraft_render::visual_words::word("fr", RULE)]);
+        }
+    }
+}
+
+/// The cards of a BIcraft Map: of its density, the rows in use; of the map, its plans' technical names in
+/// a tip and, when areas are coloured on Mercator's plan, the plan with true areas offered in one click (`offer`), as its format pane in
+/// Power BI does (`map_visual.ts`).
+fn map_rows(v: &Value, cards: &mut [Value]) {
+    let words = |en: &'static str| {
+        [
+            en.to_string(),
+            bicraft_render::visual_words::word("fr", en).to_string(),
+        ]
+    };
+    let set = |k: &str| {
+        let v = v.pointer(&format!("/chart_pack/options/{k}"));
+        v.and_then(Value::as_str).unwrap_or("")
+    };
+    // the density's rows that its look and its colours use, as the packaged visual's pane has them
+    let mut own = ["densityLow", "densityMiddle", "densityHigh"].into_iter();
+    let own = own.any(|k| !set(k).is_empty());
+    let custom = matches!((set("densityRamp"), own), ("custom", _) | ("", true));
+    for card in cards.iter_mut().filter(|c| s(c, "object") == "density") {
+        if let Some(rows) = card.get_mut("props").and_then(Value::as_array_mut) {
+            rows.retain(|r| match s(r, "name") {
+                "low" | "middle" | "high" => custom,
+                "reach" => set("densityLook") == "halo",
+                _ => true,
+            });
+        }
+    }
+    for card in cards.iter_mut().filter(|c| s(c, "object") == "map") {
+        if let Some(rows) = card.get_mut("props").and_then(Value::as_array_mut) {
+            for r in rows.iter_mut().filter(|r| s(r, "name") == "plan") {
+                r["tip"] = json!(words(
+                    "Familiar: Mercator. Areas compared fairly: Equal Earth. Balanced: Natural Earth. Globe: orthographic."
+                ));
+            }
+        }
+        if set("mapStyle") == "areas" && matches!(set("mapPlan"), "" | "mercator") {
+            card["offer"] = json!({"name": "plan", "value": "equalEarth", "label": words("Compare areas fairly"),
+                "why": words("On the familiar map, countries far from the equator look larger than they are.")});
+        }
+    }
+}
+
+/// The English or the French of a pair.
+fn of_pair(v: Option<&Value>, l: Lang) -> &str {
+    let at = |i: usize| v.and_then(|v| v.get(i)).and_then(Value::as_str).unwrap_or("");
+    pick(l, at(0), at(1))
 }
 
 /// A Marimekko's series listed when it has fewer.
@@ -229,7 +341,7 @@ fn plain(v: &Value) -> Value {
 
 /// The current value of `object.property`: the pending one, else the visual's own (null: not
 /// set, the visual's default).
-fn current(cx: &Ctx<'_>, object: &str, prop: &str) -> Value {
+pub(crate) fn current(cx: &Ctx<'_>, object: &str, prop: &str) -> Value {
     let key = format!("{object}.{prop}");
     if let Some(v) = cx.pending.get(&key) {
         return v.clone();
@@ -244,7 +356,50 @@ fn current(cx: &Ctx<'_>, object: &str, prop: &str) -> Value {
         })
         .and_then(|i| i.get("value"))
         .map(plain)
+        .or_else(|| {
+            let (_, set) = cx.drawing?.as_object()?.iter().find(|(section, _)| {
+                object
+                    .strip_prefix("id")
+                    .is_some_and(|o| o.eq_ignore_ascii_case(section))
+            })?;
+            set.get(prop).cloned()
+        })
         .unwrap_or(Value::Null)
+}
+
+/// `cards` as the pane lists them: a setting that another says too only where the visual sets it, one
+/// title (the visual's own, or the drawing's when it is switched on), the look last.
+fn listed(cx: &Ctx<'_>, cards: &[Value]) -> Vec<Value> {
+    let titled = current(cx, "idTitle", "show") == json!(true);
+    let heads = cards.iter().any(|c| s(c, "object") == "heading");
+    let mut out: Vec<Value> = cards
+        .iter()
+        .take(MAX_CARDS)
+        .filter(|c| match s(c, "object") {
+            "heading" => !titled,
+            "idTitle" => !heads || titled,
+            _ => true,
+        })
+        .cloned()
+        .collect();
+    for c in &mut out {
+        let object = s(c, "object").to_string();
+        if let Some(rows) = c.get_mut("props").and_then(Value::as_array_mut) {
+            rows.retain(|r| r.get("said").is_none() || !current(cx, &object, s(r, "name")).is_null());
+            rows.retain(|r| crate::pattern_ui::shows(&object, s(r, "name"), |k| current(cx, &object, k)));
+            rows.retain(|r| crate::motif_ui::shows(&object, s(r, "name"), |k| current(cx, &object, k)));
+        }
+    }
+    out.retain(|c| !rows(c).is_empty());
+    // the visual's first card, then its drawing, the rest and the look
+    let first = out.first().map(|c| s(c, "object").to_string());
+    out.sort_by_key(|c| match s(c, "object") {
+        o if Some(o) == first.as_deref() => 0,
+        "style" => 3,
+        o if o.starts_with("id") => 1,
+        _ => 2,
+    });
+    out
 }
 
 /// The `visual.format` parameters writing `v` (null removes the property; a colour is `{color}`).
@@ -278,7 +433,8 @@ pub fn ui(
     let mut out = Vec::new();
     let l = cx.l;
     let mut shown = 0;
-    for card in cards.iter().take(MAX_CARDS) {
+    let cards = listed(cx, cards);
+    for card in &cards {
         if !query.is_empty() && !matches(card, query, l) {
             continue;
         }
@@ -310,6 +466,10 @@ pub fn ui(
                             out.push(e);
                         }
                     }
+                    sample_ui(ui, cx, object);
+                    if let Some(o) = card.get("offer") {
+                        out.extend(offer_ui(ui, cx, object, o));
+                    }
                     let label = l.t("Reset to default", "Rétablir les valeurs par défaut");
                     let b = ui.add(
                         egui::Button::new(egui::RichText::new(label).small().color(t.contextual))
@@ -322,6 +482,7 @@ pub fn ui(
                             key: None,
                             shown: Value::Null,
                             params: reset(card),
+                            file: None,
                         });
                     }
                 });
@@ -338,6 +499,67 @@ pub fn ui(
     out
 }
 
+/// Under the rows of an image of one's own, how it is laid.
+fn sample_ui(ui: &mut Ui, cx: &Ctx<'_>, object: &str) {
+    // (a slider moves the sample before it is let go)
+    let get = |prop: &str| {
+        let moving = cx
+            .drafts
+            .get(&format!("{object}.{prop}"))
+            .filter(|d| d.0 == cx.visual);
+        match moving.and_then(|d| d.1.parse::<f64>().ok()) {
+            Some(x) => json!(x),
+            None => current(cx, object, prop),
+        }
+    };
+    let first_color = || match current(cx, "idFills", "color1").as_str() {
+        Some(c) => c.to_string(),
+        None => cx.swatches.first().cloned().unwrap_or_else(|| "#1F1E1C".into()),
+    };
+    if object == "idFills" && get("kind") == json!("motif") {
+        crate::motif_ui::sample(ui, cx.l, object, cx.images, get, &first_color());
+        return;
+    }
+    if object == "idGround" && !get("image").is_string() {
+        let paper = get("color");
+        let paper = paper.as_str().unwrap_or("#FFFFFF");
+        crate::motif_ui::sample(ui, cx.l, object, cx.images, get, paper);
+        return;
+    }
+    let first = if object == "idFills" { "image1" } else { "image" };
+    let name = current(cx, object, first);
+    let Some(h) = cx.images.iter().find(|h| Some(h.name.as_str()) == name.as_str()) else {
+        return;
+    };
+    if !crate::pattern_ui::names_image(object, first)
+        || (object == "idFills" && current(cx, object, "kind") != json!("image"))
+    {
+        return;
+    }
+    let color = |object: &str, prop: &str| current(cx, object, prop).as_str().and_then(crate::themes_ui::hex);
+    let ink = first_color();
+    let paper = color("idGround", "color").unwrap_or(egui::Color32::WHITE);
+    crate::pattern_ui::sample(ui, cx.l, h, get, &ink, paper);
+}
+
+/// What a card offers to set in one click, and why; the edit once it is taken.
+fn offer_ui(ui: &mut Ui, cx: &Ctx<'_>, object: &str, o: &Value) -> Option<Edit> {
+    let (label, why) = (of_pair(o.get("label"), cx.l), of_pair(o.get("why"), cx.l));
+    let (prop, value) = (s(o, "name"), o.get("value")?);
+    let key = format!("{object}.{prop}");
+    if cx.pending.contains_key(&key) {
+        return None;
+    }
+    let t = Tokens::get(ui.ctx());
+    ui.label(egui::RichText::new(why).small().color(t.text_dim));
+    ui.button(label).clicked().then(|| Edit {
+        key: Some(key),
+        params: params(object, prop, "choice", value),
+        shown: value.clone(),
+        file: None,
+    })
+}
+
 /// One row: its name and its control; the edit it committed.
 fn row_ui(ui: &mut Ui, cx: &mut Ctx<'_>, object: &str, title: &str, r: &Value) -> Option<Edit> {
     let l = cx.l;
@@ -348,9 +570,30 @@ fn row_ui(ui: &mut Ui, cx: &mut Ctx<'_>, object: &str, title: &str, r: &Value) -
     let key = format!("{object}.{prop}");
     let cur = current(cx, object, prop);
     let mut picked: Option<Value> = None;
+    let mut file = false;
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(&label).small());
+        let head = ui.label(egui::RichText::new(&label).small());
+        let tip = of_pair(r.get("tip"), l);
+        if !tip.is_empty() {
+            head.on_hover_text(tip);
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if crate::pattern_ui::names_image(object, prop) {
+                match crate::pattern_ui::row(ui, l, &key, &name, &cur, cx.images) {
+                    Some(crate::pattern_ui::Picked::Kept(v)) => picked = Some(v),
+                    Some(crate::pattern_ui::Picked::File) => file = true,
+                    None => {}
+                }
+                return;
+            }
+            if crate::motif_ui::is(object, prop) {
+                match crate::motif_ui::row(ui, l, object, &name, &cur, cx.images, cx.values) {
+                    Some(crate::motif_ui::Picked::Chosen(v)) => picked = Some(v),
+                    Some(crate::motif_ui::Picked::File) => file = true,
+                    None => {}
+                }
+                return;
+            }
             picked = control_ui(ui, cx, &key, control, r, &cur, &name);
         });
     });
@@ -360,11 +603,20 @@ fn row_ui(ui: &mut Ui, cx: &mut Ctx<'_>, object: &str, title: &str, r: &Value) -
     {
         return Some(e);
     }
+    if file {
+        return Some(Edit {
+            key: None,
+            shown: Value::Null,
+            params: Value::Null,
+            file: Some((object.to_string(), prop.to_string())),
+        });
+    }
     let v = picked?;
     Some(Edit {
         key: Some(key),
         params: params(object, prop, control, &v),
         shown: v,
+        file: None,
     })
 }
 
@@ -413,6 +665,7 @@ fn fx_ui(
         key: Some(key),
         params: fx_params(object, prop, measure, whole),
         shown: v,
+        file: None,
     })
 }
 
@@ -467,6 +720,38 @@ fn control_ui(
         "color" => {
             crate::format_pane::pick_color(ui, l, cx.swatches, cx.drafts, cx.visual, key, name, cur, name)
                 .map(|c| json!(c))
+        }
+        "percent" => {
+            let unset = r.get("unset").and_then(Value::as_f64).unwrap_or(0.0);
+            let now = cur.as_f64().unwrap_or(unset).clamp(0.0, 100.0);
+            let mut x = cx
+                .drafts
+                .get(key)
+                .filter(|d| d.0 == cx.visual)
+                .and_then(|d| d.1.parse::<f64>().ok())
+                .unwrap_or(now);
+            ui.spacing_mut().slider_width = 70.0;
+            // (a rail to be seen on the card)
+            let t = Tokens::get(ui.ctx());
+            ui.visuals_mut().widgets.inactive.bg_fill = t.border;
+            let resp = ui.add(
+                egui::Slider::new(&mut x, 0.0..=100.0)
+                    .step_by(1.0)
+                    .max_decimals(0)
+                    .trailing_fill(true)
+                    .suffix(" %"),
+            );
+            resp.widget_info(|| egui::WidgetInfo::slider(true, x, name));
+            let busy = resp.dragged() || (resp.has_focus() && !resp.changed());
+            if busy && (x - now).abs() > f64::EPSILON {
+                cx.drafts.insert(key.into(), (cx.visual.into(), x.to_string()));
+                return None;
+            }
+            if resp.dragged() {
+                return None;
+            }
+            cx.drafts.remove(key);
+            ((x - now).abs() > f64::EPSILON).then(|| json!(x.round()))
         }
         "bool" => {
             let items = [
@@ -585,6 +870,58 @@ mod tests {
         assert!(
             set.len() == 6 + 2 && set.contains(&"series12".to_string()),
             "{set:?}"
+        );
+    }
+
+    /// A Scatter+ lists the zones its thresholds cut, set in the pane or by a measure, and one that is set.
+    #[test]
+    fn a_scatter_lists_the_zones_it_has() {
+        let props: Vec<Value> = (1..=25)
+            .flat_map(|i| {
+                ["name", "color", "opacity"].map(|k| json!({"name": format!("{k}{i}"), "control": "text"}))
+            })
+            .collect();
+        let listed = |options: Value, columns: Value| -> usize {
+            let v = json!({
+                "chart_pack": {"kind": "scatter", "options": options, "cards": [{"object": "zoneList", "props": props}]},
+                "data": {"columns": columns, "rows": []}});
+            rows(&cards_of(&v).unwrap()[0]).len()
+        };
+        let none = || json!([{"role": "x"}]);
+        assert_eq!(listed(json!({}), none()), 0);
+        assert_eq!(listed(json!({"zoneName7": "Kept"}), none()), 1);
+        assert_eq!(listed(json!({"quadrants": true}), none()), 4 * 3);
+        assert_eq!(
+            listed(json!({"xAt1": "value", "yAt2": "median", "yAt4": "none"}), none()),
+            4 * 3
+        );
+        let measures = json!([{"role": "yThresholds"}, {"role": "ythresholds"}]);
+        assert_eq!(listed(json!({"xAt1": "average"}), measures), 6 * 3);
+    }
+
+    /// A map's density lists the colours of one's own once they are asked for, and the reach of its halo.
+    #[test]
+    fn a_density_lists_the_rows_in_use() {
+        let props: Vec<Value> = [
+            "look", "ramp", "low", "middle", "high", "steps", "size", "reach", "by",
+        ]
+        .iter()
+        .map(|n| json!({"name": n}))
+        .collect();
+        let listed = |options: Value| -> Vec<String> {
+            let v = json!({"chart_pack": {"kind": "map", "options": options,
+                "cards": [{"object": "density", "props": props}]}});
+            rows_names(&cards_of(&v).unwrap()[0])
+        };
+        assert_eq!(listed(json!({})), ["look", "ramp", "steps", "size", "by"]);
+        assert_eq!(
+            listed(json!({"densityRamp": "custom", "densityLook": "halo"})).len(),
+            9
+        );
+        assert_eq!(listed(json!({"densityHigh": "#112233"})).len(), 8);
+        assert_eq!(
+            listed(json!({"densityHigh": "#112233", "densityRamp": "warm"})).len(),
+            5
         );
     }
 

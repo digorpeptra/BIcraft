@@ -1,10 +1,12 @@
 //! `cargo xtask deploy check|smoke|kind-smoke`: the Kubernetes packaging of `bicraft-cli serve`
-//! (deploy/, docs/kubernetes.md).
+//! (deploy/, docs/dev/kubernetes.md).
 
 mod check;
 pub(crate) mod client;
 mod controller_smoke;
 mod kind;
+mod node_smoke;
+mod reader_smoke;
 mod smoke;
 
 const USAGE: &str = "\
@@ -34,7 +36,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
                     let bin = std::path::Path::new(bin);
                     if !crate::webui::binary_embeds(bin)? {
                         return Err(format!(
-                            "deploy check: {} has no browser app (docs/webui.md: release binaries embed it)",
+                            "deploy check: {} has no browser app (docs/dev/interface.md: release binaries embed it)",
                             bin.display()
                         ));
                     }

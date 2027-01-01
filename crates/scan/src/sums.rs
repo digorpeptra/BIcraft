@@ -1,5 +1,5 @@
 //! The grouped sums of compressed columns, one 64-bit word per group and column
-//! (`docs/storage-engine.md`, "Grouped sums: one word per group"). A word holds the sum in its low
+//! (`docs/dev/engine.md`, "Grouped sums"). A word holds the sum in its low
 //! bits and the rows that had a value above them, so a row costs one addition: what it adds is its
 //! data id (value encoding) or its value taken from a table by data id, with a one above. A word is
 //! emptied into wider totals before it could overflow. Integer additions give the same result in

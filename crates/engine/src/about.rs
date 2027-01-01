@@ -60,6 +60,30 @@ pub const LICENSE_FILES: &[(&str, &str)] = &[
         include_str!("../about/licenses/carlito/OFL-Carlito.txt"),
     ),
     (
+        "licenses/noto-sans-thai/OFL-NotoSansThai.txt",
+        include_str!("../about/licenses/noto-sans-thai/OFL-NotoSansThai.txt"),
+    ),
+    (
+        "licenses/arimo/OFL-Arimo.txt",
+        include_str!("../about/licenses/arimo/OFL-Arimo.txt"),
+    ),
+    (
+        "licenses/tinos/OFL-Tinos.txt",
+        include_str!("../about/licenses/tinos/OFL-Tinos.txt"),
+    ),
+    (
+        "licenses/cousine/OFL-Cousine.txt",
+        include_str!("../about/licenses/cousine/OFL-Cousine.txt"),
+    ),
+    (
+        "licenses/caladea/OFL-Caladea.txt",
+        include_str!("../about/licenses/caladea/OFL-Caladea.txt"),
+    ),
+    (
+        "licenses/gelasio/OFL-Gelasio.txt",
+        include_str!("../about/licenses/gelasio/OFL-Gelasio.txt"),
+    ),
+    (
         "licenses/bpa-rules/LICENSE",
         include_str!("../about/licenses/bpa-rules/LICENSE"),
     ),

@@ -1,5 +1,6 @@
-//! What the plan by blocks makes of the functions that are none of its operators (`docs/batch-evaluation.md`, "Functions of
-//! whole tables"): some are written with the operators there are, the others are asked once for each different table and
+//! What the plan by blocks makes of the functions that are none of its operators (`docs/dev/engine.md`, "Functions
+//! of whole tables"): some are written with the operators there are, the others are asked once for each different
+//! table and
 //! values they are given, by the arithmetic they share with the evaluator.
 //!
 //! Role: evaluate dax-expression table (fast-path)
@@ -1108,8 +1109,12 @@ impl Planner<'_, '_, '_> {
             if items.len() != width {
                 return Self::failing(Fail::dax("table constructor rows of different widths"), cols);
             }
-            for e in items {
-                xs.push(self.scalar(e)?);
+            for (e, c) in items.iter().zip(&cols) {
+                let x = self.scalar(e)?;
+                xs.push(match self.eng.static_type(e, 0).zip(c.ty) {
+                    Some((own, to)) => self.put_in_a_column(x, own, to),
+                    None => x,
+                });
             }
         }
         let texts: Vec<bool> = cols.iter().map(|c| c.ty == Some(DataType::String)).collect();

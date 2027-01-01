@@ -10,7 +10,7 @@ use super::*;
 use crate::tempdir::TempDir;
 
 /// The app with `file` opened by its own source.
-fn opened(lang: &str, path: &std::path::Path) -> Harness<'static, App> {
+pub(super) fn opened(lang: &str, path: &std::path::Path) -> Harness<'static, App> {
     let mut app = App::new(lang, opening_shell());
     app.open_path(path);
     let mut h = harness(app, (1280.0, 800.0));
@@ -19,7 +19,7 @@ fn opened(lang: &str, path: &std::path::Path) -> Harness<'static, App> {
 }
 
 /// A CDM folder's `model.json`: an entity without data, one of another model, a field nobody reads.
-fn cdm(dir: &TempDir) -> std::path::PathBuf {
+pub(super) fn cdm(dir: &TempDir) -> std::path::PathBuf {
     let p = dir.join("model.json");
     let doc = json!({"name": "Lake", "entities": [
         {"$type": "LocalEntity", "name": "Orders", "schemas": ["x"],

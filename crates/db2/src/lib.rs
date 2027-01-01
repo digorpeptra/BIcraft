@@ -58,6 +58,7 @@ use bicraft_data::connect::{
     Arg, Chunks, ConnectError, ConnectErrorKind, Connector, NavEntry, RemoteColumn, RemoteQuery, RemoteRows,
     RemoteType, RemoteValue, Source,
 };
+use bicraft_data::told::{Asks, Told};
 use rustls::ClientConfig;
 
 use crate::conn::{Conn, ResultSet};
@@ -166,6 +167,7 @@ pub struct Db2Connector {
     credentials: CredentialProvider,
     settings: Settings,
     tls: Mutex<Option<Arc<ClientConfig>>>,
+    told: Option<Told>,
 }
 
 impl Db2Connector {
@@ -175,7 +177,15 @@ impl Db2Connector {
             credentials,
             settings,
             tls: Mutex::new(None),
+            told: None,
         }
+    }
+
+    /// The connector asking for the tables and their columns only when `told` does not say.
+    #[must_use]
+    pub fn with_told(mut self, told: Option<Told>) -> Self {
+        self.told = told;
+        self
     }
 
     /// The IBM Informix connector: `Informix.Database` over the same DRDA client.
@@ -388,6 +398,7 @@ impl Connector for Db2Connector {
             conn: None,
             listing: None,
             tables: HashMap::new(),
+            told: self.told.as_ref().map(|t| t.of_call(function, args)),
         }))
     }
 }
@@ -415,6 +426,8 @@ struct Db2Source {
     listing: Option<Vec<Object>>,
     /// Columns of a table by its quoted name.
     tables: HashMap<String, Vec<RemoteColumn>>,
+    /// What the server said to the other sources of the question ([`Db2Source::shared`]).
+    told: Option<Asks>,
 }
 
 /// Most navigation entries listed.
@@ -450,6 +463,23 @@ fn read_logical(row: &mut [RemoteValue], at: &[usize]) {
 }
 
 impl Db2Source {
+    /// The answer of the server to `what`: the one another source of the same question had for the same call and account,
+    /// else that of `ask`.
+    fn shared<T: Clone + Send + Sync + 'static>(
+        &mut self,
+        what: &str,
+        ask: impl FnOnce(&mut Self) -> Result<T, ConnectError>,
+    ) -> Result<T, ConnectError> {
+        let Some(told) = self.told.clone() else {
+            return ask(self);
+        };
+        // (without credentials, `ask` says so)
+        let Ok(c) = (self.credentials)(&self.server_text) else {
+            return ask(self);
+        };
+        told.ask(&(c.user, c.password.text()), what, || ask(self))
+    }
+
     /// The product named in messages.
     fn label(&self) -> &'static str {
         match self.flavor {
@@ -506,13 +536,18 @@ impl Db2Source {
         if let Some(l) = &self.listing {
             return Ok(l.clone());
         }
+        let list = self.shared("tables", Self::ask_objects)?;
+        self.listing = Some(list.clone());
+        Ok(list)
+    }
+
+    fn ask_objects(&mut self) -> Result<Vec<Object>, ConnectError> {
         let listing = match self.flavor {
             Flavor::Informix => sql::OBJECTS_INFORMIX,
             Flavor::Db2 => sql::objects(&self.connect()?.product.clone()),
         };
         let r = self.run(listing, MAX_LISTING)?;
-        let list: Vec<Object> = r
-            .rows
+        Ok(r.rows
             .iter()
             .filter_map(|row| {
                 Some(Object {
@@ -521,9 +556,7 @@ impl Db2Source {
                     view: sql::is_view(&text_at(row, 2)?),
                 })
             })
-            .collect();
-        self.listing = Some(list.clone());
-        Ok(list)
+            .collect())
     }
 
     /// The quoted name of the table at `path`.
@@ -551,6 +584,13 @@ impl Db2Source {
         if let Some(c) = self.tables.get(name) {
             return Ok(c.clone());
         }
+        let cols = self.shared(&format!("columns of {name}"), |s| s.ask_columns(name))?;
+        self.tables.insert(name.to_string(), cols.clone());
+        Ok(cols)
+    }
+
+    /// [`Self::table_columns`], asked of the server.
+    fn ask_columns(&mut self, name: &str) -> Result<Vec<RemoteColumn>, ConnectError> {
         let described = self.connect()?.describe(&sql::columns(name));
         let mut cols: Vec<RemoteColumn> = match described {
             Ok(d) => d.iter().map(types::column).collect(),
@@ -560,7 +600,6 @@ impl Db2Source {
             }
         };
         self.say_booleans(name, &mut cols)?;
-        self.tables.insert(name.to_string(), cols.clone());
         Ok(cols)
     }
 
@@ -744,6 +783,15 @@ impl Source for Db2Source {
 
     fn folds_group(&self) -> bool {
         true
+    }
+
+    /// Db2's own dialect only.
+    fn folds_having(&self) -> bool {
+        self.flavor == Flavor::Db2
+    }
+
+    fn folds_not(&self) -> bool {
+        self.folds_group()
     }
 
     fn folds_products(&self) -> bool {

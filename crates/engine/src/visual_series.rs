@@ -35,7 +35,7 @@
 //!
 //! Both are patches: properties not named stay as they are. Values are compared by meaning, so
 //! re-applying what [`extract`] returns changes nothing. A text value names the entry of another
-//! spelling the model stores as one value with it (`NORD` for `Nord`, docs/text-order.md): the entry
+//! spelling the model stores as one value with it (`NORD` for `Nord`, docs/dev/text-order.md): the entry
 //! of the very text when there is one, and no other entry keeps the property. Entries whose selector is neither of the
 //! two shapes above (`id`, roles, wildcards) are left alone and not extracted.
 
@@ -444,7 +444,7 @@ pub(crate) fn apply_ops_in(
 /// The visual's projections: `(field, queryRef)`, in role then projection order.
 pub(crate) fn projections(v: &Visual) -> Vec<(FieldRef, String)> {
     let mut out = Vec::new();
-    let query = bicraft_report::query::effective(v);
+    let query = bicraft_report::query::current(v);
     let Some(state) = query
         .as_ref()
         .and_then(|q| q.get("queryState"))
@@ -475,7 +475,7 @@ pub(crate) fn projections(v: &Visual) -> Vec<(FieldRef, String)> {
 
 /// The `queryRef`s bound to a combo chart's line values (role `Y2`).
 fn line_values(v: &Visual) -> Vec<String> {
-    let query = bicraft_report::query::effective(v);
+    let query = bicraft_report::query::current(v);
     let y2 = query
         .as_ref()
         .and_then(|q| q.get("queryState"))
@@ -590,7 +590,7 @@ pub(crate) fn sole_series(v: &Visual) -> Option<String> {
     if !SINGLE_SERIES_CHARTS.contains(&vt) {
         return None;
     }
-    let query = bicraft_report::query::effective(v)?;
+    let query = bicraft_report::query::current(v)?;
     let state = query.get("queryState")?.as_object()?;
     let projections = |role: &str| {
         state

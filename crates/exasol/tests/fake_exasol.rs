@@ -13,6 +13,9 @@ use bicraft_data::{CellValue, Error, SourceOptions, TableData};
 use bicraft_exasol::fake::{self, Col, FakeServer, Reply, Script};
 use bicraft_exasol::{Credential, ExasolConnector, Password, Settings, sql, tls};
 
+#[path = "fake_exasol/real_server.rs"]
+mod real_server;
+
 const USER: &str = "REPORTER";
 const PASSWORD: &str = "Exa-s3cret!é";
 const ORDERS: &str = "\"SHOP\".\"ORDERS\"";
@@ -595,4 +598,57 @@ fn odbc_connection_strings_of_the_exasol_driver_run_through_the_connector() {
         assert!(e.contains(says) && !e.contains("Hunter2"), "{bad}: {e}");
     }
     assert_eq!(srv.seen().queries.len(), before);
+}
+
+/// A statement nobody waits for any more is aborted on its cluster; one that ends by itself is not.
+#[test]
+fn a_statement_given_up_is_aborted_at_the_cluster() {
+    let slow = |q: &str| {
+        if q.contains("987") {
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        answer(q)
+    };
+    for encrypted in ["Yes", "No"] {
+        let srv = fake::start(Script {
+            tls: encrypted == "Yes",
+            ..Script::new(USER, PASSWORD, Arc::new(slow))
+        })
+        .unwrap();
+        let read = |q: &str| native_on(&connector(), &srv.server(), encrypted, q);
+        read(NATIVE).unwrap();
+        let (r, on) =
+            bicraft_data::wire::fake::cancelled_after(Duration::from_millis(500), || read("SELECT 987 AS N"));
+        assert!(r.is_err() && on < Duration::from_secs(2), "{on:?} {r:?}");
+        let begun = Instant::now();
+        while srv.seen().aborts == 0 && begun.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(srv.seen().aborts, 1, "encrypted: {encrypted}");
+    }
+}
+
+#[path = "../../../testsupport/told.rs"]
+mod told;
+
+/// Sources of one question, each with a connector of its own, ask the server for a table once between them.
+#[test]
+fn sources_of_a_question_ask_for_a_table_once() {
+    let srv = fake::start(script()).unwrap();
+    told::a_question_describes_a_table_once(
+        &|told, right| {
+            let password = if right { PASSWORD } else { "not the password" };
+            let c = Arc::try_unwrap(connector_with(USER, password, trusted()))
+                .ok()
+                .unwrap()
+                .with_told(told);
+            c.open(
+                "Exasol.Database",
+                &[Arg::Text(srv.server()), Arg::Text("Yes".into())],
+            )
+            .unwrap()
+        },
+        &["SHOP", "ORDERS"],
+        &|| srv.seen().queries.len(),
+    );
 }

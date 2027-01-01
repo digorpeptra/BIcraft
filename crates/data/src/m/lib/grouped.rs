@@ -171,7 +171,7 @@ impl<'a> Called<'a> {
 }
 
 /// Whether `f` gives the group's table itself (`each _`), which holds its rows without a copy.
-fn is_itself(f: &Value) -> bool {
+pub(super) fn is_itself(f: &Value) -> bool {
     let Value::Function(f) = f else { return false };
     let Func::Closure { params, body, .. } = &**f else {
         return false;
@@ -191,7 +191,7 @@ fn call<'e>(interp: &Interp, env: &Env, param: &str, e: &'e Expr) -> Option<(&'s
 
 impl Agg {
     /// The aggregation `f` is of the rows of `t`; `None`: one only the evaluator runs.
-    fn of(interp: &Interp, f: &Value, t: &Table) -> Option<Self> {
+    pub fn of(interp: &Interp, f: &Value, t: &Table) -> Option<Self> {
         let Value::Function(f) = f else { return None };
         let (params, body, env) = match &**f {
             Func::Builtin(b) => return (b.name == "Table.RowCount").then_some(Agg::Rows(false)),
@@ -256,7 +256,7 @@ impl Agg {
     }
 
     /// The column whose cells are read.
-    fn column(self) -> Option<usize> {
+    pub fn column(self) -> Option<usize> {
         match self {
             Agg::Rows(_) | Agg::Count | Agg::DistinctRows => None,
             Agg::NonNull(c)
@@ -271,7 +271,7 @@ impl Agg {
     /// The steps the evaluator counts for a group of `rows` rows: the aggregation, its call, those
     /// of the functions, their names and the field; the rows of the field, and those a function
     /// goes through.
-    fn steps(self, rows: usize) -> u64 {
+    pub fn steps(self, rows: usize) -> u64 {
         let (fixed, times) = match self {
             Agg::Rows(false) => (2, 0),
             Agg::Rows(true) => (6, 0),

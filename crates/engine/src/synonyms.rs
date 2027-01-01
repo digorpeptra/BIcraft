@@ -51,6 +51,20 @@ fn content(c: &Value) -> Option<Value> {
     }
 }
 
+/// Writes the language of a linguistic schema's `content`, JSON or JSON text; `None` when it is neither.
+pub(crate) fn set_language(content: &mut Value, language: &str) -> Option<()> {
+    let mut doc = match &*content {
+        Value::String(t) => serde_json::from_str::<Value>(t).ok()?,
+        v => v.clone(),
+    };
+    doc.as_object_mut()?.insert("Language".into(), json!(language));
+    *content = match content {
+        Value::String(_) => Value::String(serde_json::to_string(&doc).ok()?),
+        _ => doc,
+    };
+    Some(())
+}
+
 /// A term entry's text and state.
 fn term(entry: &Value) -> Option<(&str, Option<&str>)> {
     let (text, v) = entry.as_object()?.iter().next()?;

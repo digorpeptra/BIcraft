@@ -20,12 +20,13 @@ use bicraft_daxlang::{bracket, column_ref, text_literal};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
 
+use bicraft_model::SemanticModel;
 use bicraft_report::{FieldRef, Page, Report, Visual};
 use serde_json::Value;
 
 use super::filters::{self, Applied, CmpOp, Cond, Item, Operand, TextOp, Val};
 use super::general::trace::Trace;
-use super::{PreviewLimits, agg_label, at_drill_level, compute, status};
+use super::{PreviewLimits, State, agg_label, at_drill_level, compute, status};
 use crate::Session;
 
 /// Longest query text written; a longer one is left out with a note.
@@ -63,7 +64,8 @@ pub(crate) fn evaluate_page(
     only: Option<&str>,
     limits: &PreviewLimits,
 ) -> Vec<Timed> {
-    let mut st = s.preview.acquire(s);
+    // (taken before anything is timed, unless the sources may answer without it)
+    let mut st = (!super::rls::groups::may(s)).then(|| s.preview.acquire(s));
     let now = limits.now.floor();
     let mut out = Vec::new();
     for v in &page.visuals {
@@ -73,21 +75,30 @@ pub(crate) fn evaluate_page(
         let applied = filters::collect(report, page, v, now);
         let drilled = at_drill_level(v);
         let v = drilled.as_ref().unwrap_or(v);
-        st.trace = Some(Trace::capped(MAX_REQUESTS));
+        let mut trace = None;
+        let mut run = |st: &mut State| {
+            st.trace = Some(Trace::capped(MAX_REQUESTS));
+            let d = compute(s, st, v, &applied, limits);
+            trace = st.trace.take();
+            d
+        };
         let start = Instant::now();
-        let data = match catch_unwind(AssertUnwindSafe(|| compute(s, &mut st, v, &applied, limits))) {
+        let data = match catch_unwind(AssertUnwindSafe(|| {
+            super::rls::groups::answer(s, v, &applied, &mut run)
+                .unwrap_or_else(|| run(st.get_or_insert_with(|| s.preview.acquire(s))))
+        })) {
             Ok(d) => d,
             Err(_) => status("error", crate::refusal::FAULT_IN_VIEW),
         };
         let elapsed = start.elapsed();
-        let detail = st.trace.take().map(|t| t.to_json(Some(elapsed)));
+        let detail = trace.map(|t| t.to_json(Some(elapsed)));
         let detail = super::user_aggs::into_detail(detail, &data);
         out.push(Timed {
             visual: v.name.clone(),
             visual_type: v.visual_type.clone(),
             elapsed,
             data,
-            query: query_text(v, &applied),
+            query: query_text(v, &applied, s.model.as_ref()),
             detail,
         });
     }
@@ -114,14 +125,14 @@ pub(super) fn viewed(
         visual_type: v.visual_type.clone(),
         elapsed,
         data: data.clone(),
-        query: query_text(v, applied),
+        query: query_text(v, applied, s.model.as_ref()),
         detail: super::user_aggs::into_detail(detail, data),
     };
     s.perf.record(&page.name, cause, t);
 }
 
 /// The DAX query BIcraft evaluates for visual `v` under `applied`.
-pub(super) fn query_text(v: &Visual, applied: &Applied) -> QueryText {
+pub(super) fn query_text(v: &Visual, applied: &Applied, model: Option<&SemanticModel>) -> QueryText {
     let mut notes = Vec::new();
     let mut groups: Vec<String> = Vec::new();
     let mut values: Vec<(String, String)> = Vec::new();
@@ -170,19 +181,23 @@ pub(super) fn query_text(v: &Visual, applied: &Applied) -> QueryText {
     let mut defines: Vec<String> = Vec::new();
     let mut tops: Vec<&filters::TopN> = Vec::new();
     let mut row_conds: Vec<String> = Vec::new();
+    let mut on_measures: Vec<Cond> = Vec::new();
     for item in &applied.items {
         match item {
             Item::Cond(c) => {
                 let ops = c.operands();
                 let cols = ops.iter().filter(|o| matches!(o, Operand::Col { .. })).count();
                 if cols == ops.len() {
-                    match filter_table(c) {
+                    match filter_table(c, model) {
                         Some(t) => defines.push(t),
                         None => notes.push("a column filter is not written".into()),
                     }
                 } else if cols == 0 {
                     match predicate(c) {
-                        Some(p) => row_conds.push(p),
+                        Some(p) => {
+                            row_conds.push(p);
+                            on_measures.push(c.clone());
+                        }
                         None => notes
                             .push("a filter on an aggregation BIcraft does not write: not written".into()),
                     }
@@ -219,6 +234,51 @@ pub(super) fn query_text(v: &Visual, applied: &Applied) -> QueryText {
     }
     let mut all_filters = filter_names;
     all_filters.extend((0..top_defines.len()).map(|i| format!("__TopN{i}")));
+    // under the visual's filters: a row's grouping by context transition, the filter tables kept beside it
+    let under = |test: String, filters: &[String]| match filters {
+        [] => test,
+        _ => {
+            let keep: Vec<String> = filters.iter().map(|f| format!("KEEPFILTERS({f})")).collect();
+            format!("CALCULATE({test}, {})", keep.join(", "))
+        }
+    };
+    // a condition that is on the groups of a matrix's rows filters the query by those it keeps
+    // (`preview_untotalled.rs`), in the cells and in the totals
+    let kept_by = super::untotalled::kept_by(v, &on_measures);
+    let valued = one_valued(&kept_by.valued);
+    if kept_by.lines && !row_conds.is_empty() {
+        let list = |of: &[String]| [of, &all_filters].concat().join(", ");
+        let mut given = all_filters.clone();
+        if text.is_empty() {
+            text.push_str("DEFINE\n");
+        }
+        if let Some(valued) = &valued {
+            let test = under(valued.clone(), &all_filters);
+            text.push_str(&format!(
+                "\tVAR __Cells = FILTER(SUMMARIZECOLUMNS({}), {test})\n",
+                list(&groups)
+            ));
+            given.push("__Cells".into());
+        }
+        let of_rows = |b: &&bicraft_report::FieldBinding| !b.role.eq_ignore_ascii_case("Columns");
+        let mut rows: Vec<String> = Vec::new();
+        for b in v.fields.iter().filter(of_rows) {
+            if let FieldRef::Column { table, column } = &b.field
+                && !rows.contains(&column_ref(table, column))
+            {
+                rows.push(column_ref(table, column));
+            }
+        }
+        let test = under(std::mem::take(&mut row_conds).join(" && "), &given);
+        text.push_str(&format!(
+            "\tVAR __Rows = FILTER(SUMMARIZECOLUMNS({}), {test})\n",
+            list(&rows)
+        ));
+        all_filters.push("__Rows".into());
+    } else if let Some(valued) = valued.filter(|_| !row_conds.is_empty()) {
+        row_conds = row_conds.into_iter().map(|c| format!("({c})")).collect();
+        row_conds.push(format!("({valued})"));
+    }
     let (indent, close) = if row_conds.is_empty() {
         text.push_str("EVALUATE\n\tSUMMARIZECOLUMNS(");
         ("\t\t", "\n\t)\n")
@@ -236,15 +296,8 @@ pub(super) fn query_text(v: &Visual, applied: &Applied) -> QueryText {
     }
     text.push_str(close);
     if !row_conds.is_empty() {
-        // each row's measures under the visual's filters: its grouping by context transition,
-        // the filter tables kept beside it
         let cond = row_conds.join(" && ");
-        let cond = if all_filters.is_empty() {
-            cond
-        } else {
-            let keep: Vec<String> = all_filters.iter().map(|f| format!("KEEPFILTERS({f})")).collect();
-            format!("CALCULATE({cond}, {})", keep.join(", "))
-        };
+        let cond = under(cond, &all_filters);
         text.push_str(&format!("\t\t{cond}\n\t)\n"));
     }
     if text.len() > MAX_QUERY_BYTES {
@@ -257,9 +310,29 @@ pub(super) fn query_text(v: &Visual, applied: &Applied) -> QueryText {
     }
 }
 
+/// The value `f` of a visual as a DAX expression; `None`: a column, or a value that is not written.
+pub(super) fn value_dax(f: &FieldRef) -> Option<String> {
+    match f {
+        FieldRef::Measure { measure, .. } => Some(bracket(measure)),
+        FieldRef::Aggregation {
+            table,
+            column,
+            function,
+        } => agg_function(function).map(|f| format!("CALCULATE({f}({}))", column_ref(table, column))),
+        _ => None,
+    }
+}
+
+/// Whether one of `values` is not blank, as a DAX condition; `None`: one of them is not written, or there is none.
+pub(super) fn one_valued(values: &[FieldRef]) -> Option<String> {
+    let one = |f: &FieldRef| Some(format!("NOT(ISBLANK({}))", value_dax(f)?));
+    let all = values.iter().map(one).collect::<Option<Vec<_>>>()?;
+    (!all.is_empty()).then(|| all.join(" || "))
+}
+
 /// The DAX function of a PBIR aggregation (`Count` is a distinct count, `CountNonNull` counts the
 /// non-blank values; the deviation and variance are the population forms the preview computes).
-fn agg_function(function: &str) -> Option<&'static str> {
+pub(super) fn agg_function(function: &str) -> Option<&'static str> {
     Some(match function {
         "Sum" => "SUM",
         "Avg" => "AVERAGE",
@@ -275,8 +348,9 @@ fn agg_function(function: &str) -> Option<&'static str> {
 }
 
 /// A filter condition over columns as a filter table: `TREATAS` for a list of values, else
-/// `FILTER` over the columns it reads. `None` when it reads a measure or an aggregation.
-fn filter_table(c: &Cond) -> Option<String> {
+/// `FILTER` over the columns it reads, or, where one is read live from its source, the members a list of texts
+/// keeps (`IN` takes `É` for `é`, which such a column keeps apart). `None` when it reads a measure or an aggregation.
+fn filter_table(c: &Cond, model: Option<&SemanticModel>) -> Option<String> {
     let cols: Vec<String> = c
         .operands()
         .into_iter()
@@ -285,12 +359,30 @@ fn filter_table(c: &Cond) -> Option<String> {
             _ => None,
         })
         .collect::<Option<_>>()?;
-    if let Cond::In { exprs, rows } = c
-        && !rows.iter().flatten().any(|v| matches!(v, Val::Null))
-    {
+    if let Cond::In { exprs, rows } = c {
         let list = rows.iter().map(|r| tuple(r)).collect::<Vec<_>>().join(", ");
         let targets = exprs.iter().map(operand).collect::<Option<Vec<_>>>()?.join(", ");
         return Some(format!("TREATAS({{{list}}}, {targets})"));
+    }
+    let live = c.operands().into_iter().any(|o| match o {
+        Operand::Col { table, .. } => model.is_some_and(|m| super::records::is_live(m, table)),
+        _ => false,
+    });
+    if live {
+        let mut each: Vec<String> = Vec::new();
+        for c in &cols {
+            if !each.contains(c) {
+                each.push(c.clone());
+            }
+        }
+        let all: Vec<String> = each.iter().map(|c| format!("ALL({c})")).collect();
+        let base = match all.as_slice() {
+            [one] => one.clone(),
+            many => format!("CROSSJOIN({})", many.join(", ")),
+        };
+        if let Some(kept) = super::records::members_among(c, &base, Some(&each), 0) {
+            return Some(kept);
+        }
     }
     let table = match cols.as_slice() {
         [one] => format!("ALL({one})"),
@@ -396,32 +488,7 @@ fn literal(v: &Val) -> String {
         Val::Text(t) => text_literal(t),
         Val::Bool(true) => "TRUE".into(),
         Val::Bool(false) => "FALSE".into(),
-        Val::Date(d) => date(*d),
-    }
-}
-
-/// Days since 1899-12-30 as `DATE(y, m, d)`, plus `TIME(h, m, s)` when there is a time of day.
-fn date(x: f64) -> String {
-    if !x.is_finite() || x.abs() > 3_000_000.0 {
-        return "BLANK()".into();
-    }
-    let days = x.floor();
-    let secs = ((x - days) * 86_400.0).round() as i64;
-    let (days, secs) = if secs >= 86_400 {
-        (days as i64 + 1, secs - 86_400)
-    } else {
-        (days as i64, secs)
-    };
-    let (y, m, d) = bicraft_locale::calendar::civil_from_serial(days);
-    if secs == 0 {
-        format!("DATE({y}, {m}, {d})")
-    } else {
-        format!(
-            "(DATE({y}, {m}, {d}) + TIME({}, {}, {}))",
-            secs / 3600,
-            (secs / 60) % 60,
-            secs % 60
-        )
+        Val::Date(d) => super::filters::date_dax(*d).unwrap_or_else(|| "BLANK()".into()),
     }
 }
 
@@ -442,12 +509,12 @@ mod tests {
             ]
         }))
         .unwrap();
-        let q = query_text(&v, &Applied::default());
+        let q = query_text(&v, &Applied::default(), None);
         let t = q.text.unwrap();
         assert!(t.contains("'O''Brien'[a]]b]"), "{t}");
         assert!(t.contains("\"Q\"\"x\", [Say \"hi\"]"), "{t}");
         let none: Visual = serde_json::from_value(json!({"name": "e"})).unwrap();
-        let q = query_text(&none, &Applied::default());
+        let q = query_text(&none, &Applied::default(), None);
         assert!(q.text.is_none() && !q.notes.is_empty());
     }
 
@@ -477,7 +544,7 @@ mod tests {
             }))),
         );
         assert_eq!(
-            filter_table(&cond).unwrap(),
+            filter_table(&cond, None).unwrap(),
             "FILTER(ALL('T'[C]), (LEFT('T'[C], 2) = \"Bé\" || NOT(ISBLANK('T'[C]))))"
         );
         let m = Cond::Cmp {
@@ -488,6 +555,6 @@ mod tests {
             },
             right: Val::Num(1.0),
         };
-        assert!(filter_table(&m).is_none());
+        assert!(filter_table(&m, None).is_none());
     }
 }

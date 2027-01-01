@@ -1,4 +1,4 @@
-//! Renderer formatting keys (M9.6, `docs/view-snapshot.md`, "Renderer formatting"): data label
+//! Renderer formatting keys (M9.6, `docs/dev/interface.md`, "Formatting keys for the renderer"): data label
 //! units, precision, position, density and background; line markers, style and steps; the new
 //! card's accent bar, callout, label, reference labels, layout and image; gauge axis bounds and
 //! callout; pie/donut slices. Resolved like the other `format` keys: the theme's visual styles
@@ -191,6 +191,11 @@ const GAUGE_AXIS: &Spec = &[
     ("target", "target", K::Num),
 ];
 
+const GAUGE_COLORS: &Spec = &[
+    ("fill_color", "fill", K::Plain),
+    ("target_color", "target", K::Plain),
+];
+
 const GAUGE_LABEL: &Spec = &[
     ("show", "show", K::Plain),
     ("color", "color", K::Plain),
@@ -296,6 +301,14 @@ const RIBBON_LAYOUT: &Spec = &[("gap", "ribbonGapSize", K::Num)];
 
 /// A waterfall's Breakdown card: how many breakdown items a category shows before the rest join
 /// one "Other" step (`breakdown.maxBreakdowns`).
+/// The steps' own colours, over the theme's.
+const WATERFALL_COLORS: &Spec = &[
+    ("increase_color", "increaseFill", K::Plain),
+    ("decrease_color", "decreaseFill", K::Plain),
+    ("total_color", "totalFill", K::Plain),
+    ("other_color", "otherFill", K::Plain),
+];
+
 const WATERFALL_BREAKDOWN: &Spec = &[("max_breakdowns", "maxBreakdowns", K::Num)];
 
 /// Total labels over stacked columns (`totals`).
@@ -697,10 +710,8 @@ pub(super) fn add(o: &mut Map<String, Value>, v: &Visual, theme: Option<&Theme>)
                 g.insert(key.into(), Value::Object(x));
             }
         }
-        if let Some(c) = collect(v, theme, "dataPoint", &[("target_color", "target", K::Plain)])
-            .and_then(|m| m.get("target_color").cloned())
-        {
-            g.insert("target_color".into(), c);
+        if let Some(m) = collect(v, theme, "dataPoint", GAUGE_COLORS) {
+            g.extend(m);
         }
         if !g.is_empty() {
             o.insert("gauge".into(), Value::Object(g));
@@ -779,7 +790,7 @@ pub(super) fn add(o: &mut Map<String, Value>, v: &Visual, theme: Option<&Theme>)
             }
         }
     }
-    if is_type(v, &["card"])
+    if is_type(v, &["card", "treemap"])
         && let Some(x) = collect(v, theme, "categoryLabels", CATEGORY_LABELS)
     {
         o.insert("category_labels".into(), Value::Object(x));
@@ -795,6 +806,15 @@ pub(super) fn add(o: &mut Map<String, Value>, v: &Visual, theme: Option<&Theme>)
         if let Some(x) = collect(v, theme, "categoryLabels", CATEGORY_LABELS) {
             sc.insert("category_labels".into(), Value::Object(x));
         }
+        // how its points are drawn, and how many Power BI shows (`preview_scatter.rs`), where they are set
+        let drawing = crate::preview::scatter::saved(v);
+        if drawing != bicraft_render::crowd::Drawing::Auto {
+            sc.insert("drawing".into(), json!(drawing.as_str()));
+        }
+        let shown = crate::preview::scatter::volume(v);
+        if shown != bicraft_render::crowd::USUAL {
+            sc.insert("data_volume".into(), json!(shown));
+        }
         if !sc.is_empty() {
             o.insert("scatter".into(), Value::Object(sc));
         }
@@ -804,10 +824,12 @@ pub(super) fn add(o: &mut Map<String, Value>, v: &Visual, theme: Option<&Theme>)
     {
         o.insert("pie".into(), Value::Object(s));
     }
-    if is_type(v, &["waterfallChart"])
-        && let Some(x) = collect(v, theme, "breakdown", WATERFALL_BREAKDOWN)
-    {
-        o.insert("waterfall".into(), Value::Object(x));
+    if is_type(v, &["waterfallChart"]) {
+        let mut w = collect(v, theme, "breakdown", WATERFALL_BREAKDOWN).unwrap_or_default();
+        w.extend(collect(v, theme, "sentimentColors", WATERFALL_COLORS).unwrap_or_default());
+        if !w.is_empty() {
+            o.insert("waterfall".into(), Value::Object(w));
+        }
     }
     if is_type(v, &["ribbonChart"]) {
         let mut r = collect(v, theme, "ribbonBands", RIBBON_BANDS).unwrap_or_default();

@@ -13,6 +13,8 @@ pub struct Query {
     pub parts: Vec<Select>,
     /// The operator between each part and the next, and whether it keeps duplicates (`ALL`).
     pub ops: Vec<(SetOp, bool)>,
+    /// Which of them is DuckDB's `UNION BY NAME`.
+    pub by_name: Vec<bool>,
     pub order: Vec<OrderItem>,
     pub limit: Option<Expr>,
     pub offset: Option<Expr>,
@@ -40,6 +42,8 @@ impl SetOp {
 pub struct Cte {
     pub name: String,
     pub columns: Vec<String>,
+    /// `MATERIALIZED` (true) or `NOT MATERIALIZED` (false), which change no row.
+    pub materialized: Option<bool>,
     pub query: std::rc::Rc<Query>,
 }
 
@@ -59,10 +63,15 @@ pub struct Select {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
-    /// `*`, or `t.*` with the qualifier, without the columns DuckDB's `EXCLUDE` names.
+    /// `*`, or `t.*` with the qualifier.
     Star {
         table: Option<String>,
+        /// The columns DuckDB's `EXCLUDE` leaves out.
         exclude: Vec<String>,
+        /// The expressions its `REPLACE` gives in the place of the columns of these names.
+        replace: Vec<(Expr, String)>,
+        /// The columns its `RENAME` names, and their new names.
+        rename: Vec<(String, String)>,
     },
     /// An expression, its alias, and its text as written (SQLite names a column by it).
     Expr {
@@ -92,12 +101,25 @@ pub struct TableRef {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Join {
-    /// `LEFT [OUTER] JOIN`; else `[INNER] JOIN`.
+    /// `LEFT` or `FULL [OUTER] JOIN`: the rows on the left without another are kept.
     pub left: bool,
+    /// `RIGHT` or `FULL [OUTER] JOIN`: those on the right.
+    pub right: bool,
+    /// `NATURAL`: by the columns both sides have.
+    pub natural: bool,
+    /// Every row with every other: by `CROSS JOIN`, or by a comma.
+    pub cross: Option<Cross>,
     pub table: TableRef,
     pub on: Expr,
     /// The columns of `USING (…)`; `on` is then `TRUE`.
     pub using: Vec<String>,
+}
+
+/// How a join of every row with every other is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cross {
+    Join,
+    Comma,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -348,12 +370,31 @@ pub struct Window {
     pub frame: Option<Frame>,
 }
 
-/// A window frame: `ROWS` (`rows`) or `RANGE` between two bounds.
-#[derive(Debug, Clone, PartialEq)]
+/// What the bounds of a frame count: rows, or groups of rows that `ORDER BY` holds equal, one at most from the
+/// current one in `RANGE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameUnit {
+    Rows,
+    Range,
+    Groups,
+}
+
+/// The rows a frame leaves out: none, the current one, those equal to it with it, or without it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameExclude {
+    NoOthers,
+    CurrentRow,
+    Group,
+    Ties,
+}
+
+/// A window frame: between two bounds, some rows left out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Frame {
-    pub rows: bool,
+    pub unit: FrameUnit,
     pub start: FrameBound,
     pub end: FrameBound,
+    pub exclude: FrameExclude,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

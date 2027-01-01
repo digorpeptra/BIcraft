@@ -1,4 +1,5 @@
-//! The ribbon (ROADMAP M11, docs/design.md §5): the tab row's tabs (Home, Insert, Modeling,
+//! The ribbon (ROADMAP M11, docs/dev/interface.md, "The window's layout"): the tab row's tabs (Home, Insert,
+//! Modeling,
 //! Design, Analyze, View, Optimize, then the contextual Format, Visual, Table and Measure tabs a
 //! selection shows), each tab's named groups as [`crate::ribbon_layout`] orders them, every
 //! command as a button or a menu's item (label in the UI's language, icon, tooltip with the
@@ -87,9 +88,17 @@ pub struct DocUi {
     /// Allow access to files, while it is open ([`crate::file_access`]), and the parameters of the
     /// last refresh.
     pub file_access: Option<crate::file_access::Ask>,
+    /// Large results of a Databricks workspace, while the question is open ([`crate::large_results`]).
+    pub large_results: Option<crate::large_results::Ask>,
+    /// What this window chose for each workspace, in lower case.
+    pub workspace_links: std::collections::HashMap<String, bool>,
     /// The folder allowed from the Power Query editor, and the report it was allowed for.
     pub folder_allowed: Option<(Value, String)>,
     pub refreshed: Value,
+    /// The repair of the report's groups was put off ([`crate::repair_banner`]).
+    pub repair_later: bool,
+    /// The line the status bar said of the last refresh, and its answer ([`crate::data_load::details`]).
+    pub told: Option<(String, Value)>,
     /// What a page opened shows before its data is there ([`crate::last_state`]).
     pub last_state: crate::last_state::LastState,
     /// What is kept on this computer, as Options shows it ([`crate::kept_page`]).
@@ -100,12 +109,19 @@ pub struct DocUi {
     pub mark_date: Option<crate::mark_date_dialog::Dialog>,
     /// The Insert › Icons gallery, while it is open (`crate::icon_gallery`).
     pub icons: Option<crate::icon_gallery::Gallery>,
+    /// The icons of a visual's values, while their window is open (`crate::value_icons_ui`).
+    pub value_icons: Option<crate::value_icons_ui::Icons>,
     /// The Groups dialog (New group, Edit groups), while it is open (`crate::group_dialog`).
     pub group: Option<crate::group_dialog::GroupDialog>,
+    /// The fields a visual shows and what to show instead, while the dialog is open
+    /// (`crate::fields_dialog`).
+    pub fields: Option<crate::fields_dialog::FieldsDialog>,
     /// The Quick measures dialog, while it is open (`crate::quick_dialog`).
     pub quick: Option<crate::quick_dialog::QuickDialog>,
     /// The measure it just made (table, name), for the formula bar.
     pub quick_made: Option<(String, String)>,
+    /// The visual the measure asked for becomes the previous value of ([`crate::quick_dialog::compare`]).
+    pub quick_compares: Option<(String, String)>,
     /// The Find and replace in DAX dialog, while it is open (`crate::bulk_dialog`).
     pub bulk_replace: Option<crate::bulk_dialog::Replace>,
     /// The New measures from a template dialog, while it is open (`crate::bulk_dialog`).
@@ -114,6 +130,9 @@ pub struct DocUi {
     pub translations_export: Option<crate::translations_dialog::Export>,
     /// The Import translations dialog, while it is open (`crate::translations_dialog`).
     pub translations_import: Option<crate::translations_dialog::Import>,
+    /// The Macros window, while it is open (`crate::macros_dialog`), and whether a macro is recorded.
+    pub macros: Option<crate::macros_dialog::Dialog>,
+    pub recording: bool,
     /// The Value styles dialog, while it is open (`crate::value_styles_dialog`).
     pub value_styles: Option<crate::value_styles_dialog::Dialog>,
     /// The View as dialog, while it is open ([`crate::view_as`]).
@@ -134,8 +153,12 @@ pub struct DocUi {
     pub rels: Option<crate::relationships_dialog::Manage>,
     /// The Create / Edit relationship window, while it is open.
     pub rel_edit: Option<crate::relationships_dialog::Editor>,
+    /// The revision at which the dialog open now read what it writes back ([`DocUi::writes_back`]).
+    pub read_at: Option<u64>,
     /// The Manage roles dialog, while it is open ([`crate::roles_dialog`]).
     pub roles: Option<crate::roles_dialog::Dialog>,
+    /// The filters typed there and not saved, for when it opens again.
+    pub role_drafts: Vec<crate::roles_dialog::Editor>,
     /// The Manage perspectives dialog, while it is open ([`crate::perspective_dialog`]).
     pub perspective: Option<crate::perspective_dialog::Dialog>,
     /// The Customize theme dialog, while it is open ([`crate::theme_dialog`]).
@@ -174,6 +197,39 @@ pub struct DocUi {
     pub dax_query: crate::dax_query::QueryView,
     /// The TMDL view's script tabs (`crate::tmdl_view`): pure view state, kept per document.
     pub tmdl: crate::tmdl_view::TmdlView,
+}
+
+impl DocUi {
+    /// Whether a dialog is open that writes back what it read when it opened: what it sends says at which revision
+    /// ([`crate::actions::READ_REVISION`]).
+    pub fn writes_back(&self) -> bool {
+        self.viscalc.is_some()
+            || self.parameter.is_some()
+            || self.date_table.is_some()
+            || self.mark_date.is_some()
+            || self.value_icons.is_some()
+            || self.group.is_some()
+            || self.fields.is_some()
+            || self.quick.is_some()
+            || self.bulk_replace.is_some()
+            || self.bulk_template.is_some()
+            || self.translations_import.is_some()
+            || self.value_styles.is_some()
+            || self.autodetect.is_some()
+            || self.param_edit.is_some()
+            || self.rels.is_some()
+            || self.rel_edit.is_some()
+            || self.roles.is_some()
+            || self.perspective.is_some()
+            || self.theme.is_some()
+            || self.refresh_policy.is_some()
+            || self.aggs.is_some()
+            || self.enter_data.is_some()
+            || self.rich.editor.is_some()
+            || self.rich.action.is_some()
+            || self.rich.image.is_some()
+            || self.rich.page_format.is_some()
+    }
 }
 
 /// The tabs the tab row shows now: the fixed ones, then the contextual ones the selection asks
@@ -231,6 +287,9 @@ pub fn tab_of(view: View) -> Tab {
 /// Whether command `id` can run now on the active document (`Ok`), or why not in the window's
 /// language. The one answer the ribbon, the menus, the palette and the form all use.
 pub fn state(app: &App, id: &str) -> Result<(), String> {
+    if app.runs_alone(id) {
+        return Ok(());
+    }
     if let Some(why) = crate::reading::frame_refusal(app, id) {
         return Err(why.to_string());
     }
@@ -241,6 +300,12 @@ pub fn state(app: &App, id: &str) -> Result<(), String> {
                 "this page follows the file: edit it in the BIcraft app or with bicraft-cli",
                 "cette page suit le fichier : modifiez-le dans l'application BIcraft ou avec bicraft-cli",
             )
+            .to_string());
+    }
+    if id == "zones.align" && app.cmd.visual.is_some() && app.cmd.more.is_empty() {
+        return Err(app
+            .lang
+            .t("select two visuals or more", "sélectionnez au moins deux visuels")
             .to_string());
     }
     registry::enabled(
@@ -397,8 +462,10 @@ fn own(app: &mut App, ui: &mut Ui, own: Own) {
         Own::ShowAsTable => crate::focus::table_button(app, ui),
         Own::Drill => crate::drill::ribbon(app, ui),
         Own::DataGroups => data_groups(app, ui),
+        Own::RecordMacro => crate::macros_dialog::record_button(app, ui),
         Own::MeasureName => crate::measure_tools::name_and_table(app, ui),
         Own::MeasureFormat => crate::measure_tools::format(app, ui),
+        Own::Zones => crate::zones_ui::switch(app, ui, true),
     }
 }
 
@@ -494,6 +561,10 @@ fn data_groups(app: &mut App, ui: &mut Ui) {
 fn button(app: &mut App, ui: &mut Ui, c: &'static Cmd, big: bool) {
     // the Optimize tab's toggles and menu (Pause visuals, Optimization presets)
     if crate::optimize_ui::button(app, ui, c, big) {
+        return;
+    }
+    if c.id == crate::identity_ui::COMMAND {
+        crate::identity_ui::button(app, ui, c);
         return;
     }
     if c.id == crate::themes_ui::COMMAND {
@@ -675,6 +746,8 @@ pub fn prefill(app: &App, c: &Cmd, page: Option<&str>) -> Value {
                 .map(str::to_string)
                 .or_else(|| vis.map(|v| v.page.clone()))
                 .or_else(|| active.clone()),
+            // (the visual whose zones the selection takes is chosen in the form)
+            Kind::Name(Obj::Visual) if p.name == "as" => None,
             Kind::Name(Obj::Visual) => vis.map(|v| v.visual.clone()),
             Kind::Name(Obj::Table) => table.clone(),
             Kind::Name(Obj::CalculationGroup) => match sel {
@@ -760,6 +833,10 @@ fn rel_end(app: &App, i: usize, end: &str) -> Option<String> {
 pub fn opens_form(c: &Cmd, params: &Value) -> bool {
     if c.needs_values(params) || (c.id == "sources.rebase" && no_values(params)) {
         return true;
+    }
+    // the visual gives the heat grid its fields; without one, the form asks for them
+    if c.id == crate::heat_grid_ui::COMMAND && params.get("visual").is_some() {
+        return false;
     }
     let has_required = c.form.iter().any(|p| p.required);
     let left = c.form.iter().any(|p| params.get(p.name).is_none());
@@ -999,6 +1076,7 @@ pub fn invoke(app: &mut App, id: &str, params: Value) {
     if crate::param_dialog::intercept(app, c.id, &params)
         || crate::date_table_dialog::intercept(app, c.id, &params)
         || crate::icon_gallery::intercept(app, c.id, &params)
+        || crate::value_icons_ui::intercept(app, c.id, &params)
         || crate::autodetect::intercept(app, c.id, &params)
         || crate::param_edit::intercept(app, c.id, &params)
         || crate::relationships_dialog::intercept(app, c.id, &params)
@@ -1006,10 +1084,12 @@ pub fn invoke(app: &mut App, id: &str, params: Value) {
         || crate::perspective_dialog::intercept(app, c.id, &params)
         || crate::theme_dialog::intercept(app, c.id, &params)
         || crate::group_dialog::intercept(app, c.id, &params)
+        || crate::fields_dialog::intercept(app, c.id, &params)
         || crate::quick_dialog::intercept(app, c.id, &params)
         || crate::bulk_dialog::intercept(app, c.id, &params)
         || crate::translations_dialog::intercept(app, c.id, &params)
         || crate::value_styles_dialog::intercept(app, c.id, &params)
+        || crate::macros_dialog::intercept(app, c.id, &params)
         || crate::custom_visuals::intercept(app, c.id, &params)
         || crate::refresh_policy_dialog::intercept(app, c.id, &params)
         || crate::aggs_dialog::intercept(app, c.id, &params)
@@ -1018,7 +1098,7 @@ pub fn invoke(app: &mut App, id: &str, params: Value) {
         return;
     }
     // theme.set without a theme opens its form (the gallery passes `builtin`)
-    if crate::themes_ui::intercept(app, c.id, &params) {
+    if crate::identity_ui::intercept(app, c.id, &params) || crate::themes_ui::intercept(app, c.id, &params) {
         return;
     }
     // the Performance analyzer runs in its pane (`perf_pane.rs`)
@@ -1098,8 +1178,8 @@ pub fn send(app: &mut App, c: &'static Cmd, params: Value) {
     let then = if c.id == "page.add" {
         Then::ShowPage
     } else if c.effect == Effect::ReadOnly || c.id == "model.refresh" {
-        // a refresh shows its progress (the spinner) and its per-table results in the answer
-        // window, as a read command's answer
+        // a refresh shows its progress (the spinner) in the answer window, which goes when all went
+        // well: the status bar then says it (`crate::data_load::refreshed`)
         app.cmd.result = Some((c.id, None));
         app.cmd.view = None;
         if c.id == "model.refresh" {
@@ -1185,6 +1265,14 @@ pub fn result_ui(app: &mut App, ctx: &egui::Context) {
         Some(Ok(v)) => crate::readable::of(app, id, v),
         _ => None,
     };
+    let policy_left: Vec<String> = answer
+        .as_ref()
+        .and_then(|r| r.as_ref().ok()?.get("policy_not_applied")?.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.as_str().map(str::to_string))
+        .collect();
+    let mut policy = false;
     let developer = app.prefs.developer;
     let mut picked = None;
     let mut open = true;
@@ -1231,6 +1319,7 @@ pub fn result_ui(app: &mut App, ctx: &egui::Context) {
                             // a refresh: one line, then its per-table results as a grid
                             let v = if id == "model.refresh" {
                                 ui.label(RichText::new(refresh_summary(v, l)).color(t.ok));
+                                refresh_warnings(ui, v, &policy_left, l);
                                 v.get("tables").unwrap_or(v)
                             } else {
                                 v
@@ -1298,16 +1387,39 @@ pub fn result_ui(app: &mut App, ctx: &egui::Context) {
                 enabled: ticked.as_ref().is_some_and(|o| !o.is_empty()),
                 why: l.t("Tick an object first", "Cochez d'abord un objet"),
             });
+            // a refresh that left an incremental refresh policy aside offers to apply it
+            let apply = !policy_left.is_empty();
+            let primary = primary.or_else(|| {
+                apply.then(|| crate::widgets::Primary {
+                    label: l.t(
+                        "Apply the refresh policy",
+                        "Appliquer la stratégie d'actualisation",
+                    ),
+                    enabled: true,
+                    why: "",
+                })
+            });
             let cancel = match primary {
                 Some(_) => l.t("Cancel", "Annuler"),
                 None => l.t("Close", "Fermer"),
             };
             let footer = crate::widgets::dialog_footer(ui, primary, cancel, |_| {});
             if footer.ok() {
+                policy = apply;
                 act = ticked.take().map(crate::analyze_ui::Act::Remove);
             }
             close |= footer.cancel.clicked();
         });
+    if policy && let Some(c) = registry::find(id) {
+        let mut params = app.cmd.refreshed.clone();
+        if !params.is_object() {
+            params = json!({});
+        }
+        params["tables"] = json!(policy_left);
+        params["apply_refresh_policy"] = json!(true);
+        send(app, c, params);
+        return;
+    }
     if !open || close || picked.is_some() || crate::keyboard::escape(ctx) {
         app.cmd.view = None;
     } else {
@@ -1318,6 +1430,30 @@ pub fn result_ui(app: &mut App, ctx: &egui::Context) {
     }
     if let Some(go) = picked {
         crate::readable::apply(app, go);
+    }
+}
+
+/// What a refresh warns of, under its line. `left`: the tables whose refresh policy was not applied, which the
+/// window's button applies.
+fn refresh_warnings(ui: &mut Ui, v: &Value, left: &[String], l: Lang) {
+    /// Most of them shown; the answer has them all.
+    const MOST: usize = 20;
+    for table in left.iter().take(MOST) {
+        ui.label(crate::tr!(
+            l,
+            "⚠ {table}: its incremental refresh policy was not applied. The rows are those from RangeStart to RangeEnd.",
+            "⚠ {table} : sa stratégie d'actualisation incrémentielle n'a pas été appliquée. Les lignes sont celles de RangeStart à RangeEnd.",
+            table
+        ));
+    }
+    let said = v.get("warnings").and_then(Value::as_array).into_iter().flatten();
+    // (those of the policies are the lines above)
+    let others = said
+        .filter_map(Value::as_str)
+        .filter(|w| left.is_empty() || !w.contains("apply_refresh_policy: true"));
+    for w in others.take(MOST) {
+        let w = crate::engine_words::said(l, w);
+        ui.label(format!("⚠ {}", crate::app::clip(&w, 1000)));
     }
 }
 

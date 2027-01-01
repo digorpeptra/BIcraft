@@ -1,4 +1,4 @@
-//! The key influencers visual (`keyDriversVisual`, `docs/key-influencers.md`). Power BI computes
+//! The key influencers visual (`keyDriversVisual`, `docs/dev/key-influencers.md`). Power BI computes
 //! it with its own models, which BIcraft does not reproduce, so by default the body is a
 //! placeholder laid out like Desktop's visual (the "Key influencers" / "Top segments" tabs, the
 //! question line naming the target and the goal, the grey analysis panel with its white detail
@@ -25,6 +25,8 @@ use crate::data::{Ctx, arr, clip, field_label, get, nk, sk};
 use crate::fmt::{fmt_cell, fmt_val};
 use crate::fonts::Font;
 use crate::hits::{HitAction, HitShape};
+use crate::told::{Said, Values};
+use crate::visual_words::{fill, word};
 
 const PANEL: Rgb = Rgb(0xF3, 0xF3, 0xF3);
 const DARK_BAR: Rgb = Rgb(0x37, 0x46, 0x49);
@@ -82,14 +84,8 @@ pub fn key_influencers_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) ->
 
     // tabs: the active one semibold and underlined; the placeholder draws both inactive (grey)
     let mut x = 13.0;
-    for (i, (key, text)) in [
-        ("ki_tab_influencers", "Key influencers"),
-        ("ki_tab_segments", "Top segments"),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let t = ctx.t(key, text);
+    for (i, key) in ["ki_tab_influencers", "ki_tab_segments"].iter().enumerate() {
+        let t = ctx.own(key);
         let active = (i == 1) == segments_tab;
         let f = Font::new(&ctx.font, 14.5).weight(if has_estimate && active { 600 } else { 400 });
         let w = ctx.fonts.measure(&f, &t);
@@ -108,7 +104,7 @@ pub fn key_influencers_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) ->
     // the question, with the goal in a dropdown box
     let is_class = sk(ki, "goal") == "class";
     let goal = match sk(ki, "goal") {
-        "decrease" => ctx.t("ki_decrease", "Decrease"),
+        "decrease" => ctx.own("ki_decrease"),
         "class" => {
             let c = sk(est, "class");
             let c = if c.is_empty() { sk(ki, "class") } else { c };
@@ -118,18 +114,18 @@ pub fn key_influencers_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) ->
                 clip(c, 60)
             }
         }
-        _ => ctx.t("ki_increase", "Increase"),
+        _ => ctx.own("ki_increase"),
     };
     let q = if segments_tab {
         if is_class {
-            ctx.t("ki_q_segments_class", "Segments where {target} is most often")
+            ctx.own("ki_q_segments_class")
         } else {
-            ctx.t("ki_q_segments", "Segments where {target} tends to")
+            ctx.own("ki_q_segments")
         }
     } else if is_class {
-        ctx.t("ki_q_class", "What drives {target} to be")
+        ctx.own("ki_q_class")
     } else {
-        ctx.t("ki_q", "What drives {target} to")
+        ctx.own("ki_q")
     };
     let q = q.replace("{target}", if target.is_empty() { "…" } else { &target });
     let qy = 64.0;
@@ -216,7 +212,7 @@ fn chevron(cv: &mut Canvas, x: f32, y: f32, r: f32, c: Rgb) {
 
 /// The "BIcraft estimate" badge at the top right.
 fn badge(cv: &mut Canvas, ctx: &Ctx<'_>, w: f32, y: f32) {
-    let text = ctx.t("ki_badge", "BIcraft estimate");
+    let text = ctx.own("ki_badge");
     let f = Font::new(&ctx.font, 10.0).weight(600);
     let tw = ctx.fonts.measure(&f, &text);
     let (bw, bh) = (tw + 12.0, 16.0);
@@ -282,10 +278,10 @@ fn placeholder(
         );
         *y += 26.0;
     };
-    let none = ctx.t("ki_none", "(none)");
+    let none = ctx.own("ki_none");
     line(
         cv,
-        &ctx.t("ki_analyze", "Analyze"),
+        &ctx.own("ki_analyze"),
         if target.is_empty() { &none } else { target },
         &mut y,
     );
@@ -294,45 +290,34 @@ fn placeholder(
     } else {
         explain.join(", ")
     };
-    line(cv, &ctx.t("ki_explain_by", "Explain by"), &ex, &mut y);
+    line(cv, &ctx.own("ki_explain_by"), &ex, &mut y);
     if !details.is_empty() {
-        line(
-            cv,
-            &ctx.t("ki_expand_by", "Expand by"),
-            &details.join(", "),
-            &mut y,
-        );
+        line(cv, &ctx.own("ki_expand_by"), &details.join(", "), &mut y);
     }
     let goal = match sk(ki, "goal") {
-        "decrease" => ctx.t("ki_decrease", "Decrease"),
+        "decrease" => ctx.own("ki_decrease"),
         "class" if !sk(ki, "class").is_empty() => clip(sk(ki, "class"), 60),
-        "class" => ctx.t("ki_class_default", "(the first value)"),
-        _ => ctx.t("ki_increase", "Increase"),
+        "class" => ctx.own("ki_class_default"),
+        _ => ctx.own("ki_increase"),
     };
-    line(cv, &ctx.t("ki_target", "Target"), &goal, &mut y);
+    line(cv, &ctx.own("ki_target"), &goal, &mut y);
     // the note, centred in the card (or the panel when there is no room for a card)
     let (cx, cy, cw, ch) = right.unwrap_or((0.0, 0.0, b.w, b.h));
     let rx = cx + cw / 2.0;
     let rw = cw - 24.0;
-    let note = ctx.t("ki_note", "Computed by Power BI — not reproduced by BIcraft");
+    let note = ctx.own("ki_note");
     let f = Font::new(&ctx.font, 13.0).weight(600);
-    let lines = wrap(ctx, &f, &note, rw);
+    let lines = crate::nothing::lines(ctx, &f, &note, rw);
     let est = get(ki, "estimate");
     let second = if est.is_object() {
         let reason = sk(est, "reason");
-        format!(
-            "{}: {}",
-            ctx.t("ki_no_estimate", "No BIcraft estimate"),
-            if reason.is_empty() { "?" } else { reason }
-        )
+        ctx.own("ki_no_estimate")
+            .replace("{reason}", if reason.is_empty() { "?" } else { reason })
     } else {
-        ctx.t(
-            "ki_hint",
-            "BIcraft can draw its own estimate (key_influencers: estimate)",
-        )
+        ctx.own("ki_hint")
     };
     let f2 = Font::new(&ctx.font, 11.0);
-    let more = wrap(ctx, &f2, &clip(&second, 300), rw);
+    let more = crate::nothing::lines(ctx, &f2, &clip(&second, 300), rw);
     let total = lines.len() as f32 * 18.0 + more.len() as f32 * 15.0 + 8.0;
     let mut y = cy + ((ch - total) / 2.0).max(8.0) + 9.0;
     for l in lines.iter().take(4) {
@@ -400,21 +385,124 @@ fn num(ctx: &Ctx<'_>, x: f64, d: i32) -> String {
 fn condition(ctx: &Ctx<'_>, i: &Value, field: &str) -> String {
     match sk(i, "kind") {
         "up" => ctx
-            .t("ki_goes_up", "{field} goes up {step}")
+            .own("ki_goes_up")
             .replace("{field}", field)
             .replace("{step}", &num(ctx, nk(i, "step", 1.0), 4)),
         "range" => ctx
-            .t("ki_range", "{field} is {from} to {to}")
+            .own("ki_range")
             .replace("{field}", field)
             .replace("{from}", &num(ctx, nk(i, "from", 0.0), 2))
             .replace("{to}", &num(ctx, nk(i, "to", 0.0), 2)),
         _ => {
             let v = fmt_cell(get(i, "value"), None, &ctx.loc, false);
-            ctx.t("ki_is", "{field} is {value}")
+            ctx.own("ki_is")
                 .replace("{field}", field)
                 .replace("{value}", &if v.is_empty() { ctx.blank() } else { clip(&v, 80) })
         }
     }
+}
+
+/// How a condition of a segment reads: "Region is not North", "Age is at most 30".
+fn segment_condition(ctx: &Ctx<'_>, c: &Value, field: &str) -> String {
+    let value = if get(c, "value").is_number() {
+        num(ctx, nk(c, "value", 0.0), 4)
+    } else {
+        let s = fmt_cell(get(c, "value"), None, &ctx.loc, false);
+        if s.is_empty() { ctx.blank() } else { clip(&s, 80) }
+    };
+    match sk(c, "op") {
+        "is_not" => ctx.own("ki_is_not"),
+        "at_most" => ctx.own("ki_at_most"),
+        "above" => ctx.own("ki_above"),
+        _ => ctx.own("ki_is"),
+    }
+    .replace("{field}", field)
+    .replace("{value}", &value)
+}
+
+/// What an estimate says: its strongest influencer, or the first segment, and every one of the tab shown as a table: when,
+/// by how much, and of how many rows. `None` without an estimate: the drawing says that Power BI computes it.
+pub(crate) fn told(v: &Value, l: &str, ctx: &Ctx<'_>) -> Option<Said> {
+    let ki = get(v, "key_influencers");
+    let est = get(ki, "estimate");
+    if sk(est, "status") != "ok" {
+        return None;
+    }
+    let fields = arr(get(v, "fields"));
+    let label = |i: &Value| -> String {
+        let i = i.as_u64().and_then(|i| usize::try_from(i).ok());
+        i.and_then(|i| fields.get(i))
+            .map_or(String::new(), |f| clip(&field_label(f), 120))
+    };
+    let target = label(get(ki, "target"));
+    let is_class = sk(ki, "goal") == "class";
+    let share = |i: &Value| {
+        let n = num(ctx, nk(i, "count", 0.0), 0);
+        match get(i, "share").as_f64() {
+            Some(x) => format!("{n} ({}%)", num(ctx, x * 100.0, 1)),
+            None => n,
+        }
+    };
+    let head = |t: &'static str| word(l, t).to_string();
+    let mut says = vec![ctx.own("ki_badge")];
+    let (columns, rows) = if sk(ki, "analysis") == "top_segments" {
+        let list = arr(get(est, "segments"));
+        let rows = list.iter().enumerate().map(|(k, s)| {
+            let when = arr(get(s, "conditions"));
+            let when = when
+                .iter()
+                .map(|c| segment_condition(ctx, c, &label(get(c, "field"))));
+            let mean = nk(s, "mean", 0.0);
+            let mean = if is_class {
+                format!("{}%", num(ctx, mean * 100.0, 1))
+            } else {
+                num(ctx, mean, 2)
+            };
+            let name = ctx.own("ki_segment");
+            let name = name.replace("{n}", &(k + 1).to_string());
+            vec![name, when.collect::<Vec<_>>().join(", "), mean, share(s)]
+        });
+        let rows: Vec<Vec<String>> = rows.collect();
+        says.push(match rows.first().map(Vec::as_slice) {
+            Some([name, when, mean, _]) => {
+                fill(l, "{0}: {1}", &[name, &format!("{when} ({target}: {mean})")])
+            }
+            _ => ctx.own("ki_no_segments"),
+        });
+        let condition = head("Condition");
+        (vec![String::new(), condition, target.clone(), head("Rows")], rows)
+    } else {
+        let list = arr(get(est, "influencers"));
+        let goal = sk(ki, "goal");
+        says.push(match list.first() {
+            Some(i) => {
+                let field = label(get(i, "field"));
+                sentence(ctx, i, &field, &target, sk(est, "class"), is_class, goal)
+            }
+            None => ctx.own("ki_none_found"),
+        });
+        let rows = list.iter().map(|i| {
+            let effect = nk(i, "effect", 0.0);
+            // a change is said with its direction, which the drawing says over its column
+            let effect = match (is_class, goal) {
+                (true, _) => format!("{}x", num(ctx, effect, 2)),
+                (_, "decrease") => num(ctx, -effect.abs(), 2),
+                _ => num(ctx, effect.abs(), 2),
+            };
+            vec![condition(ctx, i, &label(get(i, "field"))), effect, share(i)]
+        });
+        (
+            vec![head("Condition"), target.clone(), head("Rows")],
+            rows.collect(),
+        )
+    };
+    let values = Values {
+        named_rows: true,
+        columns,
+        rows,
+        ..Values::default()
+    };
+    Some((says, values))
 }
 
 /// The key influencers tab: the ranked list (bubbles placed by the size of the effect) on the
@@ -444,7 +532,7 @@ fn influencers(
     let right = card(cv, b);
     let left_w = right.map_or(b.w, |r| r.0);
     if list.is_empty() {
-        let t = ctx.t("ki_none_found", "No influencer passes the significance test");
+        let t = ctx.own("ki_none_found");
         let s = fit(ctx, &t, left_w - 26.0, 13.0);
         cv.text(
             ctx.fonts,
@@ -458,24 +546,20 @@ fn influencers(
     let hf = Font::new(&ctx.font, 12.0);
     cv.text(
         ctx.fonts,
-        &Text::new(&ctx.t("ki_when", "If…"), hf.clone(), SOFT_INK),
+        &Text::new(&ctx.own("ki_when"), hf.clone(), SOFT_INK),
         13.0,
         19.0,
     );
     let then = if is_class {
-        ctx.t(
-            "ki_then_class",
-            "...the likelihood of {target} being {class} increases by",
-        )
-        .replace("{class}", sk(est, "class"))
+        ctx.own("ki_then_class").replace("{class}", sk(est, "class"))
     } else if goal == "decrease" {
-        ctx.t("ki_then_down", "…the average of {target} falls by")
+        ctx.own("ki_then_down")
     } else {
-        ctx.t("ki_then", "…the average of {target} rises by")
+        ctx.own("ki_then")
     }
     .replace("{target}", target);
     let hx = (left_w * 0.72).round();
-    for (k, l) in wrap(ctx, &hf, &then, (left_w - hx - 10.0).max(40.0))
+    for (k, l) in crate::nothing::lines(ctx, &hf, &then, (left_w - hx - 10.0).max(40.0))
         .iter()
         .take(3)
         .enumerate()
@@ -526,14 +610,14 @@ fn influencers(
                     h: pitch,
                 },
                 HitAction::Send {
-                    action: json!({"action": "key_influencers_select", "page": page, "visual": visual, "index": n}),
+                    action: json!({"action": "key_influencers_select", "page": page, "visual": visual, "index": n}).into(),
                     ctrl: false,
                 },
                 match counts {
                     Some(_) => vec![
                         (field.clone(), text.clone()),
                         (
-                            ctx.t("ki_rows", "Rows"),
+                            ctx.own("ki_rows"),
                             format!(
                                 "{} ({}%)",
                                 num(ctx, nk(i, "count", 0.0), 0),
@@ -629,7 +713,7 @@ fn influencers(
         Some((Rgb::WHITE, 1.0)),
         Some((Rgb(0x8A, 0x88, 0x86), 1.0, None)),
     );
-    let t = ctx.t("ki_only_influencers", "Influencers only");
+    let t = ctx.own("ki_only_influencers");
     let ts = fit(ctx, &t, (w - 60.0).max(10.0), 13.0);
     cv.text(
         ctx.fonts,
@@ -683,20 +767,13 @@ fn sentence(
 ) -> String {
     let cond = condition(ctx, i, field);
     let s = if is_class {
-        ctx.t("ki_sentence_class", "{target} is {class} more often when {cond}")
-            .replace("{class}", class)
+        ctx.own("ki_sentence_class").replace("{class}", class)
     } else if goal == "decrease" {
-        ctx.t(
-            "ki_sentence_down",
-            "{target} tends to be lower when {cond}, on average",
-        )
+        ctx.own("ki_sentence_down")
     } else {
-        ctx.t(
-            "ki_sentence",
-            "{target} tends to be higher when {cond}, on average",
-        )
+        ctx.own("ki_sentence")
     };
-    format!("{}.", s.replace("{target}", target).replace("{cond}", &cond))
+    s.replace("{target}", target).replace("{cond}", &cond)
 }
 
 /// Columns of a field's means (rates), the influencer's in the accent colour, the others dark,
@@ -802,11 +879,11 @@ fn bar_chart(
     let ry = y_of(reference);
     cv.line(left, ry, b.w, ry, REFERENCE, 2.0, Some((5.0, 4.0)));
     let key = if sk(inf, "kind") == "up" {
-        ctx.t("ki_overall", "Average")
+        ctx.own("ki_overall")
     } else {
-        ctx.t("ki_excluding", "Average of the other values")
+        ctx.own("ki_excluding")
     };
-    let t = format!("{key}: {}", shown(reference));
+    let t = key.replace("{value}", &shown(reference));
     let ts = fit(ctx, &t, pw, px);
     cv.text(
         ctx.fonts,
@@ -832,7 +909,7 @@ fn segments(
     let right = card(cv, b);
     let left_w = right.map_or(b.w, |r| r.0);
     if list.is_empty() {
-        let t = ctx.t("ki_no_segments", "No segment stands out");
+        let t = ctx.own("ki_no_segments");
         let s = fit(ctx, &t, left_w - 26.0, 13.0);
         cv.text(
             ctx.fonts,
@@ -876,9 +953,7 @@ fn segments(
             cx,
             cy,
         );
-        let name = ctx
-            .t("ki_segment", "Segment {n}")
-            .replace("{n}", &(k + 1).to_string());
+        let name = ctx.own("ki_segment").replace("{n}", &(k + 1).to_string());
         let ns = fit(ctx, &name, cw, 12.0);
         cv.text(
             ctx.fonts,
@@ -894,13 +969,9 @@ fn segments(
     let tw_ = (w - 32.0).max(10.0);
     let mut y = y0 + 20.0;
     let head = if is_class {
-        ctx.t(
-            "ki_seg_head_class",
-            "Segment 1: {target} is {class} in {value} of the rows",
-        )
-        .replace("{class}", sk(est, "class"))
+        ctx.own("ki_seg_head_class").replace("{class}", sk(est, "class"))
     } else {
-        ctx.t("ki_seg_head", "Segment 1: the average of {target} is {value}")
+        ctx.own("ki_seg_head")
     }
     .replace("{target}", target)
     .replace("{value}", &shown(nk(s, "mean", 0.0)));
@@ -912,21 +983,7 @@ fn segments(
         if y > y0 + h - 30.0 {
             break;
         }
-        let field = label(get(c, "field"));
-        let value = if get(c, "value").is_number() {
-            num(ctx, nk(c, "value", 0.0), 4)
-        } else {
-            let s = fmt_cell(get(c, "value"), None, &ctx.loc, false);
-            if s.is_empty() { ctx.blank() } else { clip(&s, 80) }
-        };
-        let t = match sk(c, "op") {
-            "is_not" => ctx.t("ki_is_not", "{field} is not {value}"),
-            "at_most" => ctx.t("ki_at_most", "{field} is at most {value}"),
-            "above" => ctx.t("ki_above", "{field} is more than {value}"),
-            _ => ctx.t("ki_is", "{field} is {value}"),
-        }
-        .replace("{field}", &field)
-        .replace("{value}", &value);
+        let t = segment_condition(ctx, c, &label(get(c, "field")));
         cv.text(
             ctx.fonts,
             &Text::new(
@@ -941,7 +998,7 @@ fn segments(
     }
     let share = format!(
         "{} ({}%)",
-        ctx.t("ki_seg_rows", "{n} rows")
+        ctx.own("ki_seg_rows")
             .replace("{n}", &num(ctx, nk(s, "count", 0.0), 0)),
         num(ctx, nk(s, "share", 0.0) * 100.0, 1)
     );

@@ -1,4 +1,4 @@
-//! Auto-recovery and autosave in the window (`crate::recovery`, docs/recovery.md): the prompt over
+//! Auto-recovery and autosave in the window (`crate::recovery`, docs/dev/recovery.md): the prompt over
 //! a real engine journal, the File view's list, the status bar's hint, the autosave preference
 //! and its runs, the same frames in both shells.
 
@@ -89,6 +89,35 @@ fn the_prompt_recovers_through_the_engine() {
     // the prompt is gone; the status bar says the edit is journaled again
     assert!(h.query_by_label("Recover").is_none());
     h.get_by_label("Recovery: 1 edit");
+}
+
+/// An edit this version refuses stops the recovery: the prompt names it and offers to go on without it, once for
+/// each, until all the others are back.
+#[test]
+fn the_prompt_goes_on_without_the_edit_refused() {
+    let dir = Scratch::new("prompt-stopped");
+    let (path, cfg) = crashed(&dir);
+    let id = bicraft_engine::recovery_offers(&cfg)[0]["id"].clone();
+    let journal = cfg.dir.join(format!("{}.jsonl", id.as_str().unwrap()));
+    let text = std::fs::read_to_string(&journal).unwrap();
+    let line = text.lines().last().unwrap().to_string();
+    let refused = line.replace("\"name\":\"Kept\"", "\"name\":\"Lost\",\"of_a_later_version\":1");
+    let after = line.replace("\"name\":\"Kept\"", "\"name\":\"After\"");
+    assert!(refused != line && after != line, "{line}");
+    std::fs::write(&journal, format!("{text}{refused}\n{refused}\n{after}\n")).unwrap();
+    let mut h = recovering_app(&path, &cfg);
+    h.get_by_label("Recover").click();
+    steps(&mut h, 4);
+    for _ in 0..2 {
+        assert!(!snap(&h).to_string().contains("\"After\""));
+        h.get_by_label_contains("could not be made again (measure.add)");
+        h.get_by_label("Leave it out and go on").click();
+        steps(&mut h, 4);
+    }
+    assert!(h.query_by_label("Leave it out and go on").is_none());
+    let s = snap(&h);
+    assert!(s.to_string().contains("\"Kept\"") && s.to_string().contains("\"After\""));
+    assert_eq!(s.pointer("/recovery/offers"), Some(&json!([])));
 }
 
 #[test]
@@ -183,7 +212,7 @@ fn autosave_is_offered_for_projects_and_explains_otherwise() {
                 h.get_by_label_contains(text);
             }
         }
-        h.get_by_label("Unsaved edits are journaled for recovery (3 edits)");
+        h.get_by_label("Unsaved edits are kept (3 edits)");
         h.get_by_label("Off").click();
         steps(&mut h, 2);
         assert_eq!(h.state().prefs.autosave, Autosave::Off);

@@ -1,5 +1,5 @@
-//! One leader among the controller's replicas, by a Kubernetes `Lease` (docs/web-deployment.md,
-//! "Two controllers, one leader").
+//! One leader among the controller's replicas, by a Kubernetes `Lease` (docs/dev/kubernetes.md,
+//! "Two controllers").
 //!
 //! Role: schedule workspace (server)
 //!

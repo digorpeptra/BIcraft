@@ -261,6 +261,49 @@ fn paint_group(src: &Visual, dst: &Visual, key: &str) -> (Option<Map<String, Val
     (Some(out), changed)
 }
 
+/// A formatting property a visual sets for itself: its object, its name, the state it is for (a selector's
+/// `id`) and its value as stored.
+pub(crate) struct OwnFormat {
+    pub object: String,
+    pub property: String,
+    pub state: Option<String>,
+    pub value: Value,
+}
+
+/// The formatting `v` sets that is not about its own data or words: what a painter carries to a visual of the
+/// same type that shows other fields.
+pub(crate) fn own_format(v: &Visual) -> Vec<OwnFormat> {
+    let ty = v.visual_type.as_deref();
+    let mut out = Vec::new();
+    for key in ["objects", "visualContainerObjects"] {
+        let container = key == "visualContainerObjects";
+        let groups = v.visual_extra.get(key).and_then(Value::as_object);
+        for (name, list) in groups.into_iter().flatten() {
+            // a slicer's `general` is its selection
+            if NOT_COPIED.contains(&name.as_str()) {
+                continue;
+            }
+            for e in list.as_array().into_iter().flatten() {
+                let selector = e.get("selector").and_then(Value::as_object);
+                let state = selector.and_then(|s| s.get("id")).and_then(Value::as_str);
+                let of_data = selector.is_some_and(|s| s.keys().any(|k| k != "id"));
+                let props = e.get("properties").and_then(Value::as_object);
+                for (p, value) in props.into_iter().flatten().filter(|_| !of_data) {
+                    if !kept(name, p) && target_prop(ty, name, container, p) {
+                        out.push(OwnFormat {
+                            object: name.clone(),
+                            property: p.clone(),
+                            state: state.map(str::to_string),
+                            value: value.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// `visual.copy_format {page, from, to, to_page?}`.
 pub(crate) fn visual_copy_format(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(p, &["page", "from", "to", "to_page"])?;

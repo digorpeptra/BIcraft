@@ -1,6 +1,6 @@
-//! File transfer per workspace (`docs/web-deployment.md`, "Files"): authenticated and
+//! File transfer per workspace (`docs/dev/web-deployment.md`, "Files"): authenticated and
 //! ACL-checked like the MCP endpoint, every path resolved by the engine's workspace sandbox
-//! (`docs/server-mode.md`).
+//! (`docs/dev/server-mode.md`).
 //!
 //! | Request | Effect |
 //! |---|---|
@@ -77,7 +77,7 @@ fn err(status: Status, message: impl AsRef<str>) -> Reject {
     Reject::plain(status, FILE_ERROR, message.as_ref())
 }
 
-/// A reader under model roles (docs/auth.md, "Model roles"): the files hold every row, so no
+/// A reader under model roles (docs/dev/auth.md, "What a held reader may ask"): the files hold every row, so no
 /// file route is served to it.
 pub(super) fn refused_under_model_roles() -> Reject {
     err(
@@ -164,7 +164,7 @@ pub(super) fn serve(
     if let Some(origin) = head.header("origin")
         && !state.origin_ok(origin)
     {
-        return Err(err(Status::Forbidden, "this Origin is not allowed"));
+        return Err(err(Status::Forbidden, super::origin_refused(origin)));
     }
     let not_found = || Reject::plain(Status::NotFound, super::WORKSPACE_NOT_FOUND, "no such workspace");
     let Some(dir) = state.workspace_dir(id) else {
@@ -579,11 +579,13 @@ fn before_act(
     if !targets.iter().any(|t| touches_open(&open, t)) {
         return Ok((false, None));
     }
-    if session.dirty || session.report_dirty {
+    if session.holds_unsaved() {
         if !merge {
             return Err(err(Status::Conflict, refused));
         }
         let pending = match Reopen::of(session) {
+            // (the text of its tabs goes to the new session by itself, [`merge_into`])
+            Some(_) if !session.dirty && !session.report_dirty => Ok(PendingEdits::none()),
             Some(_) => session.recovery_pending(),
             None => Err("the open file is not a workspace file".into()),
         };
@@ -649,6 +651,7 @@ fn merge_into(
         return fail(e);
     }
     let mut out = fresh.recovery_rebase(session, pending);
+    fresh.take_tabs(session);
     std::mem::swap(session, &mut fresh);
     drop(fresh);
     *w.reopen.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -684,10 +687,12 @@ fn commit(
     let mut session_closed = false;
     let workspace = state.checkout_open(id);
     let _queued = workspace.as_ref().map(|w| Queued(&w.pending));
+    // the questions that run give way, and wait for the new file: a copy of the old one would hold it
+    let _replacing = workspace.as_ref().map(|w| w.replaces_file());
     let mut guard = match &workspace {
         Some(w) => Some(
             w.session
-                .write_within(Some(state.config.commit_wait))
+                .write_command(Some(state.config.commit_wait), None, &|| false)
                 .ok_or_else(|| {
                     let mut r = err(
                         Status::Unavailable,
@@ -715,7 +720,7 @@ fn commit(
         session_closed |= closed;
         own_merge = pending;
     }
-    // the document views' own sessions (docs/mcp.md, "Document views"), the same way
+    // the document views' own sessions (docs/dev/mcp.md, "Document views"), the same way
     let docs: Vec<std::sync::Arc<super::Workspace>> = state
         .views_if_any(id)
         .map(|v| v.doc_sessions())
@@ -769,7 +774,7 @@ fn commit(
         })?;
     }
     let replaced = act()?;
-    // the new file is in place: the unsaved edits replay onto it (docs/recovery.md)
+    // the new file is in place: the unsaved edits replay onto it (docs/dev/recovery.md)
     let mut merged = Vec::new();
     if let (Some(w), Some(session), Some(pending)) = (&workspace, guard.as_mut(), own_merge.as_ref()) {
         merged.push(merge_into(
@@ -788,7 +793,7 @@ fn commit(
         }
     }
     if let Some(v) = &views {
-        v.disk_changed();
+        v.disk_changed(None);
     }
     drop(doc_guards);
     drop(guard);

@@ -47,7 +47,7 @@ pub use abf::{
     Abf, BackupLog, FileEntry, FileGroup, FileKind, LogFile, StreamedIndex, Summary, SystemTable,
     streamed_header, streamed_index, streamed_log_range,
 };
-pub use database::compatibility_level;
+pub use database::{compatibility_level, language};
 pub use fresh::{NewBackup, database_key, new_backup};
 pub use header::Header;
 pub use writer::{AbfWriter, Backup, Documents, ReadOriginal};

@@ -547,3 +547,127 @@ fn a_day_of_two_editors_loses_nobodys_change() {
     println!("undone or redone, refused, edited: {seen:?}");
     assert!(seen.iter().all(|n| *n > 10), "a day that tries nothing: {seen:?}");
 }
+
+/// What a dialog writes back is what it read when it opened (`read_revision`): what the other did since stays, whatever the
+/// command, or the write is refused where both changed the same thing.
+#[test]
+fn a_list_written_back_keeps_what_the_other_changed_since_it_was_read() {
+    let dir = TempDir::new("two-editors-lists");
+    let mut s = session(&dir);
+    let ada = "ada";
+    let read = |s: &Session| s.revision;
+    let at = |mut p: Value, r: u64| {
+        p["read_revision"] = json!(r);
+        p
+    };
+
+    // a script of the table's TMDL, written over the other's new formula and new measure
+    let script = ok(
+        &mut s,
+        ada,
+        "tmdl.script",
+        json!({"objects": [{"kind": "table", "name": "Sales"}]}),
+    )["script"]
+        .clone();
+    let r = read(&s);
+    ok(
+        &mut s,
+        "bob",
+        "measure.set",
+        json!({"name": "Total", "expression": "1"}),
+    );
+    ok(&mut s, "bob", "measure.add", add("Net", "2"));
+    let text = script.as_str().unwrap();
+    let typed = text.lines().find(|l| l.trim() == "dataType: double").unwrap();
+    let hidden = text.replacen(
+        typed,
+        &format!("{typed}\n{}", typed.replace("dataType: double", "isHidden")),
+        1,
+    );
+    ok(&mut s, ada, "tmdl.apply", at(json!({"script": hidden}), r));
+    assert_eq!(measure(&s, "Total").as_deref(), Some("1"));
+    assert_eq!(measure(&s, "Net").as_deref(), Some("2"));
+    assert!(
+        s.model.as_ref().unwrap().tables[0]
+            .columns
+            .iter()
+            .any(|c| c.is_hidden)
+    );
+    // one undo step, of ada's change alone
+    ok(&mut s, ada, "edit.undo", json!({}));
+    assert_eq!(measure(&s, "Net").as_deref(), Some("2"));
+    assert!(
+        !s.model.as_ref().unwrap().tables[0]
+            .columns
+            .iter()
+            .any(|c| c.is_hidden)
+    );
+
+    // a role's filters, both changed: refused, and the session is what it was
+    ok(&mut s, ada, "role.add", json!({"name": "R"}));
+    let filter = |text: &str| json!({"role": "R", "table": "Sales", "filter_expression": text});
+    let r = read(&s);
+    ok(&mut s, "bob", "role.set_filter", filter("Sales[Amount] > 1"));
+    let was = (values(&s), s.dirty, s.report_dirty);
+    let refused = by(&mut s, ada, "role.set_filter", at(filter("Sales[Amount] > 2"), r)).unwrap_err();
+    assert!(
+        refused.contains("read it again") && refused.contains("another editor"),
+        "{refused}"
+    );
+    assert_eq!((values(&s), s.dirty, s.report_dirty), was);
+    let batch = [("role.set_filter".to_string(), at(filter("Sales[Amount] > 2"), r))];
+    {
+        let _ada = author(Some(ada));
+        assert!(s.batch_atomic(&batch).is_err());
+    }
+    assert_eq!((values(&s), s.dirty, s.report_dirty), was);
+    // read again, or one's own since: written
+    let r = read(&s);
+    for n in [3, 4] {
+        ok(
+            &mut s,
+            ada,
+            "role.set_filter",
+            at(filter(&format!("Sales[Amount] > {n}")), r),
+        );
+        assert!(
+            json!(s.model.as_ref().unwrap().roles)
+                .to_string()
+                .contains(&format!("> {n}"))
+        );
+    }
+
+    // what the other undid since is not brought back
+    ok(
+        &mut s,
+        "bob",
+        "measure.set",
+        json!({"name": "Total", "expression": "5"}),
+    );
+    let script = ok(
+        &mut s,
+        ada,
+        "tmdl.script",
+        json!({"objects": [{"kind": "table", "name": "Sales"}]}),
+    )["script"]
+        .clone();
+    let r = read(&s);
+    ok(&mut s, "bob", "edit.undo", json!({}));
+    ok(&mut s, ada, "tmdl.apply", at(json!({"script": script}), r));
+    assert_eq!(measure(&s, "Total").as_deref(), Some("1"));
+}
+
+/// The parameter is every command's, and no command sees it.
+#[test]
+fn every_command_takes_the_revision_its_content_was_read_at() {
+    for c in bicraft_engine::COMMANDS {
+        let mut s = Session::new();
+        let without = s.execute(c.id, &json!({}));
+        let mut s = Session::new();
+        let with = s.execute(c.id, &json!({"read_revision": 0}));
+        if let (Err(a), Err(b)) = (&without, &with) {
+            assert_eq!(a, b, "{}", c.id);
+        }
+        assert_eq!(without.is_ok(), with.is_ok(), "{}", c.id);
+    }
+}

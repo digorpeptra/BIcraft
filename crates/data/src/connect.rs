@@ -119,8 +119,10 @@ pub struct ScriptRun {
     pub timeout: Option<std::time::Duration>,
 }
 
-/// The navigation tree and queries behind one connector call. Used from one evaluation thread.
-pub trait Source {
+/// The navigation tree and queries behind one connector call. Used from one evaluation thread at a time: each
+/// evaluation of a command has its own, and the next one may take a source over (`crate::replay`, which wraps
+/// one: a method added here is passed on there too).
+pub trait Source: Send {
     /// The child of the node at `path` (names from the root) named `name`, when the connector
     /// can name it without listing the node (`{[Name = "main", Kind = "Database"]}`). `Ok(None)`:
     /// the evaluator lists the node ([`Source::list`]) and looks the key up there.
@@ -132,6 +134,12 @@ pub trait Source {
     ) -> Result<Option<NavEntry>, ConnectError>;
     /// The children of the node at `path`.
     fn list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError>;
+    /// The names of the entries' own fields ([`NavEntry::fields`]) at `path`, for a list that holds none:
+    /// a step that looks for a key finds no row, not a column missing. By default, none.
+    fn fields(&self, path: &[String]) -> &'static [&'static str] {
+        let _ = path;
+        &[]
+    }
     /// The columns of the table at `path` (for folding decisions), in table order.
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError>;
     /// The columns of the table at `path` that hold the source's structured values and that a
@@ -156,6 +164,13 @@ pub trait Source {
     /// so a model load stores them as Power Query loads a duration (a decimal number of days).
     /// By default, none.
     fn durations(&mut self, path: &[String]) -> Result<Vec<String>, ConnectError> {
+        let _ = path;
+        Ok(Vec::new())
+    }
+    /// The columns of the table at `path` whose type is [`RemoteType::Decimal`] though they hold whole numbers alone
+    /// (a decimal of more digits than 64 bits hold, and none after the point): [`RowExpr::Whole`] reads them. By
+    /// default, none.
+    fn whole_decimals(&mut self, path: &[String]) -> Result<Vec<String>, ConnectError> {
         let _ = path;
         Ok(Vec::new())
     }
@@ -271,6 +286,30 @@ pub trait Source {
     /// stores text as a model does ([`crate::SourceOptions::stored_text`]).
     fn folds_upper_key(&self) -> bool {
         false
+    }
+    /// Whether the source runs [`Pred::AnyCase`] (`crate::sql_text::Dialect::beyond_ascii` written).
+    fn folds_any_case(&self) -> bool {
+        false
+    }
+    /// Whether the source runs [`Pred::Not`]: `CASE WHEN p THEN 0 ELSE 1 END = 1`.
+    fn folds_not(&self) -> bool {
+        false
+    }
+    /// Whether the source compares the moments of a [`RemoteType::DateTime`] column that is not said comparable (it may hold
+    /// more digits than M) with a [`Literal::DateTime`]: asked for only by a caller that stores text as a model does
+    /// ([`crate::SourceOptions::stored_text`]) and says what the digits past the millisecond change.
+    fn folds_moments(&self) -> bool {
+        false
+    }
+    /// Whether the source runs a [`Literal::Fraction`].
+    fn folds_fractions(&self) -> bool {
+        false
+    }
+    /// The name that a condition of another table of the connection gives the table at `path`
+    /// ([`Pred::Among`], `crate::sql_text::Dialect::scoped` written); `None`: the source runs no such condition.
+    fn named_within(&mut self, path: &[String]) -> Result<Option<String>, ConnectError> {
+        let _ = path;
+        Ok(None)
     }
     /// Whether [`RemoteQuery::union`] may be set: the evaluator folds a `Table.Combine` of
     /// tables of the same connector call (same function, same arguments) only then.
@@ -502,6 +541,11 @@ impl Connectors {
         self.0.iter().find(|c| c.handles(function))
     }
 
+    /// These connectors, each as `f` gives it.
+    pub fn map(&self, f: impl Fn(&Arc<dyn Connector>) -> Arc<dyn Connector>) -> Connectors {
+        Connectors(self.0.iter().map(f).collect())
+    }
+
     /// The registered connector names.
     pub fn names(&self) -> Vec<&'static str> {
         self.0.iter().map(|c| c.name()).collect()
@@ -724,6 +768,13 @@ pub enum RemoteValue {
     Time {
         millis: u32,
     },
+    /// One of the three above that has digits below the millisecond, in ticks of 100 ns since midnight: a time of day
+    /// without a `date`. [`RemoteValue::finer`] makes it, and only of such digits: a moment has one form.
+    Ticks {
+        date: Option<(i32, u8, u8)>,
+        ticks: u64,
+        offset_minutes: Option<i16>,
+    },
     Binary(Vec<u8>),
     /// A binary value read only when it is used (a file of a SharePoint folder).
     Content(Lazy<dyn LazyContent>),
@@ -736,10 +787,89 @@ pub enum RemoteValue {
     Entity(Lazy<dyn LazyRecord>),
     /// A list of values (a JSON array of a document).
     List(Vec<RemoteValue>),
-    /// A duration, in milliseconds (an OData `Edm.Duration`).
+    /// A duration, in ticks of 100 ns (an OData `Edm.Duration`).
     Duration {
-        millis: i64,
+        ticks: i64,
     },
+}
+
+/// The ticks of 100 ns in a millisecond.
+const TICKS_PER_MS: u64 = 10_000;
+
+impl RemoteValue {
+    /// This date and time or time of day with the ticks of 100 ns its source gives `below` its millisecond (0 to 9999);
+    /// as it is without any, and so is any other value.
+    pub fn finer(self, below: u16) -> RemoteValue {
+        let below = u64::from(below) % TICKS_PER_MS;
+        let (date, millis, offset_minutes) = match self {
+            _ if below == 0 => return self,
+            RemoteValue::DateTime {
+                year,
+                month,
+                day,
+                millis,
+            } => (Some((year, month, day)), millis, None),
+            RemoteValue::DateTimeZone {
+                year,
+                month,
+                day,
+                millis,
+                offset_minutes,
+            } => (Some((year, month, day)), millis, Some(offset_minutes)),
+            RemoteValue::Time { millis } => (None, millis, None),
+            other => return other,
+        };
+        RemoteValue::Ticks {
+            date,
+            ticks: u64::from(millis) * TICKS_PER_MS + below,
+            offset_minutes,
+        }
+    }
+
+    /// The two parts [`RemoteValue::finer`] made a [`RemoteValue::Ticks`] of; `None` for any other value.
+    pub fn coarse(&self) -> Option<(RemoteValue, u16)> {
+        let RemoteValue::Ticks {
+            date,
+            ticks,
+            offset_minutes,
+        } = self
+        else {
+            return None;
+        };
+        // (one past the day stays past it: it is refused as a time of day)
+        let millis = u32::try_from(ticks / TICKS_PER_MS).unwrap_or(u32::MAX);
+        let below = u16::try_from(ticks % TICKS_PER_MS).unwrap_or(0);
+        let whole = match (*date, *offset_minutes) {
+            (None, _) => RemoteValue::Time { millis },
+            (Some((year, month, day)), None) => RemoteValue::DateTime {
+                year,
+                month,
+                day,
+                millis,
+            },
+            (Some((year, month, day)), Some(offset_minutes)) => RemoteValue::DateTimeZone {
+                year,
+                month,
+                day,
+                millis,
+                offset_minutes,
+            },
+        };
+        Some((whole, below))
+    }
+}
+
+/// The ticks of 100 ns below the millisecond that the time written in `text` has (`12:00:00.1234567` has 4567): the fourth
+/// to seventh digits after its last point, those after them left out; 0 without them.
+pub fn ticks_below(text: &str) -> u16 {
+    let digits = text.rsplit_once('.').map_or("", |(_, after)| after).bytes();
+    let mut digits = digits
+        .take_while(u8::is_ascii_digit)
+        .chain(std::iter::repeat(b'0'))
+        .skip(3);
+    (0..4).fold(0, |n, _| {
+        n * 10 + u16::from(digits.next().unwrap_or(b'0').wrapping_sub(b'0'))
+    })
 }
 
 /// The fields behind a [`RemoteValue::Entity`], read the first time the value is used; `None`
@@ -884,6 +1014,13 @@ pub enum Literal {
     Time(u32),
     /// A duration, in milliseconds; built as [`Literal::DateTime`] is.
     Duration(i64),
+    /// A number that is not whole, in the shortest digits that read back as the same double (`2.5`, `1e-7`); built
+    /// only for a source that compares it as M does ([`Source::folds_fractions`]): digit for digit with a decimal
+    /// (`float` false), as the double it is with a double.
+    Fraction {
+        digits: String,
+        float: bool,
+    },
 }
 
 /// The error of a connector that writes no [`Literal::DateTime`] (the evaluator builds one only
@@ -909,6 +1046,20 @@ pub enum CmpOp {
     Le,
     Gt,
     Ge,
+}
+
+impl CmpOp {
+    /// As SQL writes it.
+    fn sql(self) -> &'static str {
+        match self {
+            CmpOp::Eq => "=",
+            CmpOp::Ne => "<>",
+            CmpOp::Lt => "<",
+            CmpOp::Le => "<=",
+            CmpOp::Gt => ">",
+            CmpOp::Ge => ">=",
+        }
+    }
 }
 
 /// A row filter, in **M semantics**: a row is kept when the M expression is true.
@@ -947,6 +1098,29 @@ pub enum Pred {
         collation: &'static str,
         pred: Box<Pred>,
     },
+    /// The text cell is one of `values` (printable ASCII) but for the case of its letters and its
+    /// trailing spaces, or holds a character that is not printable ASCII: more than
+    /// `List.Contains({values}, Text.TrimEnd([column], " "), Comparer.OrdinalIgnoreCase)` keeps, for a
+    /// caller that filters the rows again ([`crate::SourceOptions::wider_text`]); compared under
+    /// `collation` when the column has one ([`RemoteColumn::binary_collation`]).
+    AnyCase {
+        column: String,
+        values: Vec<String>,
+        collation: Option<&'static str>,
+    },
+    /// The rows the predicate does not keep, those it is null for among them: M's `p <> true`.
+    Not(Box<Pred>),
+    /// The cell is the `key` of a row that `filter` keeps of another table of the connection, named `table`
+    /// ([`Source::named_within`]) and whose columns are `columns`: M's
+    /// `List.Contains(Table.Column(rows, key), [column])`. `filter` keeps no null key, so a null cell never
+    /// matches.
+    Among {
+        column: String,
+        table: String,
+        key: String,
+        columns: Vec<RemoteColumn>,
+        filter: Vec<Pred>,
+    },
 }
 
 impl Pred {
@@ -957,7 +1131,9 @@ impl Pred {
             Pred::In { values, .. } => values.iter().any(such),
             Pred::And(v) | Pred::Or(v) => v.iter().any(|p| p.compares(such)),
             Pred::Collated { pred, .. } => pred.compares(such),
-            Pred::IsNull(_) | Pred::NotNull(_) => false,
+            Pred::Not(p) => p.compares(such),
+            Pred::Among { filter, .. } => filter.iter().any(|p| p.compares(such)),
+            Pred::IsNull(_) | Pred::NotNull(_) | Pred::AnyCase { .. } => false,
         }
     }
 
@@ -995,12 +1171,15 @@ impl Pred {
                 }
                 any
             }
-            Pred::Collated { .. } => return None,
+            Pred::Collated { .. } | Pred::AnyCase { .. } | Pred::Among { .. } => return None,
+            Pred::Not(p) => !p.holds(cell)?,
             Pred::Compare { column, op, value } => {
                 let v = cell(column)?;
                 if v == RemoteValue::Null {
                     return Some(*op == CmpOp::Ne);
                 }
+                // (a constant has no digit below the millisecond: a moment that has some is after the one it is in)
+                let (v, below) = v.coarse().unwrap_or((v, 0));
                 let ord: Ordering = match (&v, value) {
                     (RemoteValue::Int(a), Literal::Int(b)) => a.cmp(b),
                     (RemoteValue::Text(a), Literal::Text(b)) => a.as_str().cmp(b.as_str()),
@@ -1047,6 +1226,7 @@ impl Pred {
                         .cmp(&utc_millis(*y, *m, *d, *ms, *o)?),
                     _ => return None,
                 };
+                let ord = ord.then(below.cmp(&0));
                 match op {
                     CmpOp::Eq => ord == Ordering::Equal,
                     CmpOp::Ne => ord != Ordering::Equal,
@@ -1083,9 +1263,14 @@ pub struct RowsFolding {
     pub full_join: bool,
     /// [`ListFn::Median`].
     pub median: bool,
+    /// [`ListFn::Average`].
+    pub average: bool,
     /// A text constant the statement writes as a column's value (the names of
     /// [`Change::Unpivot`]) compares as M compares it.
     pub exact_texts: bool,
+    /// One column of [`Change::Unpivot`] holds the values of decimals of several scales as they are
+    /// (SQL Server gives them one scale, which may round them).
+    pub mixed_decimals: bool,
 }
 
 /// What a source's catalog says of a table ([`Source::table_keys`]).
@@ -1370,7 +1555,7 @@ impl AggFn {
             }),
             AggFn::Min(c) | AggFn::Max(c) => of(c),
             AggFn::Count(_) | AggFn::Rows | AggFn::Row(ListFn::Count, _) => Some(RemoteType::Int64),
-            AggFn::Row(ListFn::Median, _) => Some(RemoteType::Double),
+            AggFn::Row(ListFn::Median | ListFn::Average, _) => Some(RemoteType::Double),
             AggFn::Row(_, e) => e.kind(&of).map(|k| match k {
                 RowKind::Whole => RemoteType::Int64,
                 RowKind::Double => RemoteType::Double,
@@ -1380,20 +1565,37 @@ impl AggFn {
         ty.unwrap_or(RemoteType::Any)
     }
 
-    /// Whether it adds numbers up ([`AggFn::Sum`], or a sum of row expressions).
+    /// The comparisons with a date among its row expression's conditions, each as the filter it would be:
+    /// a source takes the aggregate only where it takes them all ([`Source::folds_filter`]).
+    pub fn dates(&self) -> Vec<Pred> {
+        let mut out = Vec::new();
+        if let AggFn::Row(_, e) = self {
+            e.dates(&mut out);
+        }
+        out
+    }
+
+    /// Whether it adds numbers up ([`AggFn::Sum`], a sum of row expressions, or an average): its last
+    /// digits may be the source's.
     pub fn is_sum(&self) -> bool {
-        matches!(self, AggFn::Sum(_) | AggFn::Row(ListFn::Sum, _))
+        matches!(self, AggFn::Sum(_) | AggFn::Row(ListFn::Sum | ListFn::Average, _))
     }
 }
 
-/// Most nodes of a [`RowExpr`] (its columns, constants and operators, conditions included).
+/// Most nodes of a [`RowExpr`] (its columns, constants and operators, conditions included). The values of its
+/// lists are counted apart: [`MAX_ROW_CONSTANTS`].
 pub const MAX_ROW_NODES: usize = 32;
+
+/// Most values of the lists of a [`RowExpr`] ([`RowCond::In`], [`RowCond::Texts`], [`RowExpr::Rank`]) in all.
+pub const MAX_ROW_CONSTANTS: usize = 1_000;
 
 /// The value of an [`AggFn::Row`] for one row, in **M semantics** over the row's columns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowExpr {
     /// `[c]`.
     Column(String),
+    /// `Int64.From([c])` of a decimal that holds whole numbers alone ([`Source::whole_decimals`]).
+    Whole(String),
     /// A whole-number constant.
     Int(i64),
     /// A constant that is not a whole number: the bits of its `f64` (never NaN or infinite).
@@ -1421,6 +1623,14 @@ pub enum RowExpr {
     /// exact decimal of that many ten-thousandths (M: `Currency.From(Number.RoundAwayFromZero(e)
     /// / 10000)`): DAX's Currency result of a product or quotient, `e` holding no other `Round`.
     Round(Box<RowExpr>),
+    /// The whole number of the list `of` that goes with the text of the column, or `other` for a text that is
+    /// not there and for a null: M's `Record.FieldOrDefault([a = 1, b = 2, …], [c] ?? "", other)`. The
+    /// source compares the column exactly, as for a [`RowCond::Texts`] list.
+    Rank {
+        column: String,
+        of: Vec<(String, i64)>,
+        other: i64,
+    },
 }
 
 /// A condition of a [`RowExpr::Where`] or [`RowExpr::If`], in M semantics; it is never null.
@@ -1439,8 +1649,8 @@ pub enum RowCond {
     /// `List.Contains({"a", "b", …}, [c])` of texts, `c` a text column the source compares
     /// exactly (as a filter would be folded on it): false for a null cell.
     Texts(String, Vec<String>),
-    /// `e <> null`; `e` a number, or a text column ([`RowExpr::Column`]), whose test needs no
-    /// comparison of its texts.
+    /// `e <> null`; `e` a number, or a column of texts or dates ([`RowExpr::Column`]), whose test needs no
+    /// comparison of its values.
     NotNull(RowExpr),
     /// `[c] op "t"` (`=`, `<`, `<=`, `>`, `>=`), `c` a text column as a [`RowCond::Texts`] list
     /// compares it, of a source that orders it by its binary collation
@@ -1449,6 +1659,13 @@ pub enum RowCond {
     /// where the source's order and M's agree on the values the column holds (the bounds of a
     /// run of them).
     TextCmp(String, CmpOp, String),
+    /// `[c] op #date(y, m, d)`, `c` a column of dates without a time the source compares as M does and
+    /// the constant a [`Literal::Date`]; valid only within an `and` that holds `[c] <> null`, as
+    /// [`RowCond::TextCmp`].
+    DateCmp(String, CmpOp, Literal),
+    /// `([a] ?? "") = ([b] ?? "")` of two text columns the source compares exactly under one collation
+    /// (their [`RemoteColumn::binary_collation`], or their own).
+    SameTexts(String, String),
 }
 
 /// The numbers a [`RowExpr`] computes with.
@@ -1486,14 +1703,13 @@ impl RowKind {
         }
     }
 
-    /// The kind of the branches `a` and `b` of an [`RowExpr::If`]: one kind, or whole numbers with
-    /// doubles; `None` for a decimal beside another kind (each row keeps its branch's type in
-    /// DAX, whose average of decimal and whole values is a double).
+    /// The kind of the branches `a` and `b` of an [`RowExpr::If`]: one kind, or that of both with whole
+    /// numbers; `None` for a decimal beside a double, which would not be exact.
     fn either(a: RowKind, b: RowKind) -> Option<RowKind> {
         use RowKind::*;
         match (a, b) {
             _ if a == b => Some(a),
-            (Whole, Double) | (Double, Whole) => Some(Double),
+            (Whole, k) | (k, Whole) => Some(k),
             _ => None,
         }
     }
@@ -1536,13 +1752,25 @@ pub struct RowSql<'a> {
     /// A text column as compared with the constants of a [`RowCond::Texts`] list (PostgreSQL's
     /// `"c" COLLATE "C"`, a column's [`RemoteColumn::binary_collation`], else its identifier).
     pub text_column: &'a dyn Fn(&RemoteColumn) -> String,
+    /// The constant of a [`RowCond::DateCmp`], written or bound as `text` is.
+    pub date: &'a dyn Fn(&Literal) -> Result<String, String>,
+    /// A column of dates as M reads it: null where the source holds what M reads as null (MySQL's zero
+    /// dates), else its identifier.
+    pub date_column: &'a dyn Fn(&RemoteColumn) -> String,
+    /// The literal of `NaN` where the source takes it for equal to itself and greater than every
+    /// number (PostgreSQL's `'NaN'`), which M finds equal to nothing and greater than nothing: a
+    /// comparison says that no side is one. Else empty.
+    pub nan: &'a str,
+    /// The integer type wide enough for a condition's products where the source wraps those of 64
+    /// bits without an error (ClickHouse's `Int256`), else empty.
+    pub wide_int: &'a str,
 }
 
 impl RowExpr {
     /// The number of nodes of `self`.
     pub fn nodes(&self) -> usize {
         match self {
-            RowExpr::Column(_) | RowExpr::Int(_) | RowExpr::Real(_) => 1,
+            RowExpr::Column(_) | RowExpr::Whole(_) | RowExpr::Int(_) | RowExpr::Real(_) => 1,
             RowExpr::Neg(e) => 1 + e.nodes(),
             RowExpr::Mul(a, b) | RowExpr::Coalesce(a, b) => 1 + a.nodes() + b.nodes(),
             RowExpr::Sum(v) => 1 + v.iter().map(RowExpr::nodes).sum::<usize>(),
@@ -1550,6 +1778,25 @@ impl RowExpr {
             RowExpr::If(c, a, b) => 1 + c.nodes() + a.nodes() + b.nodes(),
             RowExpr::Div(a, b) => 1 + a.nodes() + b.nodes(),
             RowExpr::Units(e) | RowExpr::Round(e) => 1 + e.nodes(),
+            RowExpr::Rank { .. } => 1,
+        }
+    }
+
+    /// How many values its lists hold.
+    fn constants(&self) -> usize {
+        match self {
+            RowExpr::Column(_) | RowExpr::Whole(_) | RowExpr::Int(_) | RowExpr::Real(_) => 0,
+            RowExpr::Neg(e) | RowExpr::Units(e) | RowExpr::Round(e) => e.constants(),
+            RowExpr::Mul(a, b) | RowExpr::Coalesce(a, b) | RowExpr::Div(a, b) => {
+                a.constants().saturating_add(b.constants())
+            }
+            RowExpr::Sum(v) => v.iter().map(RowExpr::constants).fold(0, usize::saturating_add),
+            RowExpr::Where(c, e) => c.constants().saturating_add(e.constants()),
+            RowExpr::If(c, a, b) => {
+                let branches = a.constants().saturating_add(b.constants());
+                c.constants().saturating_add(branches)
+            }
+            RowExpr::Rank { of, .. } => of.len(),
         }
     }
 
@@ -1557,7 +1804,11 @@ impl RowExpr {
     /// one is never nested in another).
     fn rounds(&self) -> bool {
         match self {
-            RowExpr::Column(_) | RowExpr::Int(_) | RowExpr::Real(_) => false,
+            RowExpr::Column(_)
+            | RowExpr::Whole(_)
+            | RowExpr::Int(_)
+            | RowExpr::Real(_)
+            | RowExpr::Rank { .. } => false,
             RowExpr::Round(_) => true,
             RowExpr::Neg(e) | RowExpr::Units(e) => e.rounds(),
             RowExpr::Mul(a, b) | RowExpr::Coalesce(a, b) | RowExpr::Div(a, b) => a.rounds() || b.rounds(),
@@ -1571,10 +1822,10 @@ impl RowExpr {
     /// model does: a column that is not a number (`ty` gives the columns' types), a decimal with
     /// a double (DAX rounds a decimal by a double to 4 places: [`RowExpr::Round`] of
     /// [`RowExpr::Units`] instead), two decimals multiplied (a double in DAX), a division with a
-    /// decimal, a `Round` within a `Round`, an invalid condition, or more than [`MAX_ROW_NODES`]
-    /// nodes.
+    /// decimal, a `Round` within a `Round`, an invalid condition, more than [`MAX_ROW_NODES`]
+    /// nodes or than [`MAX_ROW_CONSTANTS`] values listed.
     pub fn kind(&self, ty: &dyn Fn(&str) -> Option<RemoteType>) -> Option<RowKind> {
-        if self.nodes() > MAX_ROW_NODES {
+        if self.nodes() > MAX_ROW_NODES || self.constants() > MAX_ROW_CONSTANTS {
             return None;
         }
         self.kind_of(ty)
@@ -1583,6 +1834,7 @@ impl RowExpr {
     fn kind_of(&self, ty: &dyn Fn(&str) -> Option<RemoteType>) -> Option<RowKind> {
         match self {
             RowExpr::Column(c) => RowKind::of_type(ty(c)?),
+            RowExpr::Whole(c) => (ty(c)? == RemoteType::Decimal).then_some(RowKind::Whole),
             RowExpr::Int(_) => Some(RowKind::Whole),
             RowExpr::Real(bits) => f64::from_bits(*bits).is_finite().then_some(RowKind::Double),
             RowExpr::Neg(e) => e.kind_of(ty),
@@ -1615,6 +1867,7 @@ impl RowExpr {
             RowExpr::Round(e) => {
                 (e.kind_of(ty)? == RowKind::Double && !e.rounds()).then_some(RowKind::Decimal)
             }
+            RowExpr::Rank { column, .. } => (ty(column)? == RemoteType::Text).then_some(RowKind::Whole),
         }
     }
 
@@ -1629,16 +1882,73 @@ impl RowExpr {
         }
     }
 
+    /// The dates its conditions compare ([`RowCond::dates`]).
+    fn dates(&self, out: &mut Vec<Pred>) {
+        match self {
+            RowExpr::Column(_)
+            | RowExpr::Whole(_)
+            | RowExpr::Int(_)
+            | RowExpr::Real(_)
+            | RowExpr::Rank { .. } => {}
+            RowExpr::Neg(e) | RowExpr::Units(e) | RowExpr::Round(e) => e.dates(out),
+            RowExpr::Mul(a, b) | RowExpr::Coalesce(a, b) | RowExpr::Div(a, b) => {
+                a.dates(out);
+                b.dates(out);
+            }
+            RowExpr::Sum(v) => v.iter().for_each(|e| e.dates(out)),
+            RowExpr::Where(c, e) => {
+                c.dates(out);
+                e.dates(out);
+            }
+            RowExpr::If(c, a, b) => {
+                c.dates(out);
+                a.dates(out);
+                b.dates(out);
+            }
+        }
+    }
+
+    /// Whether whole numbers are added, multiplied or negated in it, which 64 bits may not hold.
+    fn computes(&self) -> bool {
+        match self {
+            RowExpr::Column(_)
+            | RowExpr::Whole(_)
+            | RowExpr::Int(_)
+            | RowExpr::Real(_)
+            | RowExpr::Rank { .. } => false,
+            RowExpr::Neg(_) | RowExpr::Mul(..) | RowExpr::Sum(_) => true,
+            RowExpr::Units(e) | RowExpr::Round(e) | RowExpr::Where(_, e) => e.computes(),
+            RowExpr::Coalesce(a, b) | RowExpr::Div(a, b) | RowExpr::If(_, a, b) => {
+                a.computes() || b.computes()
+            }
+        }
+    }
+
+    /// Whether a column is among the parts whose value it takes.
+    fn reads_column(&self) -> bool {
+        match self {
+            RowExpr::Column(_) | RowExpr::Whole(_) => true,
+            RowExpr::Int(_) | RowExpr::Real(_) | RowExpr::Rank { .. } => false,
+            RowExpr::Neg(e) | RowExpr::Units(e) | RowExpr::Round(e) | RowExpr::Where(_, e) => {
+                e.reads_column()
+            }
+            RowExpr::Mul(a, b) | RowExpr::Coalesce(a, b) | RowExpr::Div(a, b) | RowExpr::If(_, a, b) => {
+                a.reads_column() || b.reads_column()
+            }
+            RowExpr::Sum(v) => v.iter().any(RowExpr::reads_column),
+        }
+    }
+
     /// Whether the value is never null: a constant, or a coalesce or negation of one.
     fn never_null(&self) -> bool {
         match self {
-            RowExpr::Int(_) | RowExpr::Real(_) => true,
+            RowExpr::Int(_) | RowExpr::Real(_) | RowExpr::Rank { .. } => true,
             RowExpr::Neg(e) | RowExpr::Units(e) | RowExpr::Round(e) => e.never_null(),
             RowExpr::Coalesce(a, b) => a.never_null() || b.never_null(),
             RowExpr::Mul(a, b) => a.never_null() && b.never_null(),
             RowExpr::Sum(v) => v.iter().any(RowExpr::never_null),
             RowExpr::If(_, a, b) => a.never_null() && b.never_null(),
-            RowExpr::Column(_) | RowExpr::Where(..) | RowExpr::Div(..) => false,
+            RowExpr::Column(_) | RowExpr::Whole(_) | RowExpr::Where(..) | RowExpr::Div(..) => false,
         }
     }
 
@@ -1688,6 +1998,7 @@ impl RowExpr {
                 let c = col(c)?;
                 (w.value)(&c.name, c.ty, kind)
             }
+            RowExpr::Whole(c) => (w.value)(&col(c)?.name, RemoteType::Int64, kind),
             RowExpr::Int(n) => match int {
                 Some(int) => int(*n),
                 None => format!("({n})"),
@@ -1769,6 +2080,24 @@ impl RowExpr {
                 );
                 format!("({} * {})", (w.whole)(&rounded), w.ten_thousandth)
             }
+            RowExpr::Rank { column, of, other } => {
+                let x = (w.text_column)(col(column)?);
+                let int = |n: &i64| int.map_or_else(|| format!("({n})"), |int| int(*n));
+                let mut by: std::collections::BTreeMap<i64, Vec<&String>> = std::collections::BTreeMap::new();
+                for (t, n) in of.iter().filter(|(_, n)| n != other) {
+                    by.entry(*n).or_default().push(t);
+                }
+                if by.is_empty() {
+                    return Ok(int(other));
+                }
+                let mut arms = String::new();
+                for (n, texts) in by {
+                    let list: Vec<String> =
+                        texts.into_iter().map(|t| (w.text)(t)).collect::<Result<_, _>>()?;
+                    arms.push_str(&format!(" WHEN {x} IN ({}) THEN {}", list.join(", "), int(&n)));
+                }
+                format!("CASE{arms} ELSE {} END", int(other))
+            }
         })
     }
 }
@@ -1779,10 +2108,25 @@ impl RowCond {
             RowCond::And(v) | RowCond::Or(v) => 1 + v.iter().map(RowCond::nodes).sum::<usize>(),
             RowCond::Not(c) => 1 + c.nodes(),
             RowCond::Compare(a, _, b) => 1 + a.nodes() + b.nodes(),
-            RowCond::In(e, v) => 1 + e.nodes() + v.len(),
-            RowCond::Texts(_, v) => 2 + v.len(),
+            RowCond::In(e, _) => 1 + e.nodes(),
+            RowCond::Texts(..) => 2,
             RowCond::NotNull(e) => 1 + e.nodes(),
-            RowCond::TextCmp(..) => 2,
+            RowCond::TextCmp(..) | RowCond::DateCmp(..) | RowCond::SameTexts(..) => 2,
+        }
+    }
+
+    /// How many values its lists hold.
+    fn constants(&self) -> usize {
+        match self {
+            RowCond::And(v) | RowCond::Or(v) => {
+                v.iter().map(RowCond::constants).fold(0, usize::saturating_add)
+            }
+            RowCond::Not(c) => c.constants(),
+            RowCond::Compare(a, _, b) => a.constants().saturating_add(b.constants()),
+            RowCond::In(e, v) => e.constants().saturating_add(v.len()),
+            RowCond::Texts(_, v) => v.len(),
+            RowCond::NotNull(e) => e.constants(),
+            RowCond::TextCmp(..) | RowCond::DateCmp(..) | RowCond::SameTexts(..) => 0,
         }
     }
 
@@ -1792,21 +2136,40 @@ impl RowCond {
             RowCond::Not(c) => c.rounds(),
             RowCond::Compare(a, _, b) => a.rounds() || b.rounds(),
             RowCond::In(e, _) | RowCond::NotNull(e) => e.rounds(),
-            RowCond::Texts(..) | RowCond::TextCmp(..) => false,
+            RowCond::Texts(..) | RowCond::TextCmp(..) | RowCond::DateCmp(..) | RowCond::SameTexts(..) => {
+                false
+            }
         }
     }
 
-    /// `Some` when every comparison is of numbers never null or of a text column `guarded` (an
+    /// The dates compared with a column, each as the filter it would be, for a source that does not take
+    /// every one ([`Source::folds_filter`]).
+    fn dates(&self, out: &mut Vec<Pred>) {
+        match self {
+            RowCond::And(v) | RowCond::Or(v) => v.iter().for_each(|c| c.dates(out)),
+            RowCond::Not(c) => c.dates(out),
+            RowCond::Compare(a, _, b) => [a, b].into_iter().for_each(|e| e.dates(out)),
+            RowCond::In(e, _) | RowCond::NotNull(e) => e.dates(out),
+            RowCond::Texts(..) | RowCond::TextCmp(..) | RowCond::SameTexts(..) => {}
+            RowCond::DateCmp(c, op, v) => out.push(Pred::Compare {
+                column: c.clone(),
+                op: *op,
+                value: v.clone(),
+            }),
+        }
+    }
+
+    /// `Some` when every comparison is of numbers never null or of a column of texts or dates `guarded` (an
     /// enclosing `and` holds its `<> null`), and every list is of whole numbers or of texts of a
     /// text column.
     fn valid(&self, ty: &dyn Fn(&str) -> Option<RemoteType>, guarded: &[&str]) -> Option<()> {
+        // (a column whose test for a null compares nothing, and which is no number)
+        let tested = |t: Option<RemoteType>| matches!(t, Some(RemoteType::Text | RemoteType::Date));
         match self {
             RowCond::And(v) => {
                 let mut inner = guarded.to_vec();
                 inner.extend(v.iter().filter_map(|c| match c {
-                    RowCond::NotNull(RowExpr::Column(c)) if ty(c) == Some(RemoteType::Text) => {
-                        Some(c.as_str())
-                    }
+                    RowCond::NotNull(RowExpr::Column(c)) if tested(ty(c)) => Some(c.as_str()),
                     _ => None,
                 }));
                 for c in v {
@@ -1825,6 +2188,13 @@ impl RowCond {
                 (ty(c)? == RemoteType::Text && *op != CmpOp::Ne && guarded.contains(&c.as_str()))
                     .then_some(())
             }
+            RowCond::SameTexts(a, b) => {
+                (ty(a)? == RemoteType::Text && ty(b)? == RemoteType::Text).then_some(())
+            }
+            RowCond::DateCmp(c, _, v) => {
+                let date = ty(c)? == RemoteType::Date && matches!(v, Literal::Date { .. });
+                (date && guarded.contains(&c.as_str())).then_some(())
+            }
             RowCond::Compare(a, _, b) => {
                 a.kind_of(ty)?;
                 b.kind_of(ty)?;
@@ -1835,7 +2205,7 @@ impl RowCond {
                 (!v.is_empty()).then_some(())
             }
             RowCond::Texts(c, v) => (ty(c)? == RemoteType::Text && !v.is_empty()).then_some(()),
-            RowCond::NotNull(RowExpr::Column(c)) if ty(c) == Some(RemoteType::Text) => Some(()),
+            RowCond::NotNull(RowExpr::Column(c)) if tested(ty(c)) => Some(()),
             RowCond::NotNull(e) => e.kind_of(ty).map(|_| ()),
         }
     }
@@ -1861,6 +2231,19 @@ impl RowCond {
                 .ok_or("a condition of the row is not a number")?;
             e.write(kind, columns, cols, int)
         };
+        let kind = |e: &RowExpr| e.kind_of(&|c| columns.iter().find(|x| x.name == c).map(|x| x.ty));
+        // whole numbers computed in the wide type, where the source would wrap them
+        let wide = |e: &RowExpr| !w.wide_int.is_empty() && kind(e) == Some(RowKind::Whole) && e.computes();
+        let wide_value = |c: &str, _: RemoteType, _: RowKind| {
+            format!("CAST({} AS Nullable({}))", (w.ident)(c), w.wide_int)
+        };
+        let wide_int = |n: i64| format!("CAST({n} AS {})", w.wide_int);
+        let widened = RowSql {
+            value: &wide_value,
+            ..*w
+        };
+        let side_wide = |e: &RowExpr| e.write(RowKind::Whole, columns, &widened, Some(&wide_int));
+        let dated = |c: &str| columns.iter().find(|x| x.name == c && x.ty == RemoteType::Date);
         Ok(match self {
             RowCond::And(v) | RowCond::Or(v) => {
                 let parts: Vec<String> = v
@@ -1876,15 +2259,42 @@ impl RowCond {
             }
             RowCond::Not(c) => format!("(NOT {})", c.sql(columns, w, int, true)?),
             RowCond::Compare(a, op, b) => {
-                let op = match op {
-                    CmpOp::Eq => "=",
-                    CmpOp::Ne => "<>",
-                    CmpOp::Lt => "<",
-                    CmpOp::Le => "<=",
-                    CmpOp::Gt => ">",
-                    CmpOp::Ge => ">=",
+                let [x, y] = match (kind(a), kind(b)) {
+                    (Some(RowKind::Whole), Some(RowKind::Whole)) if wide(a) || wide(b) => {
+                        [side_wide(a)?, side_wide(b)?]
+                    }
+                    _ => [side(a)?, side(b)?],
                 };
-                format!("{} {op} {}", side(a)?, side(b)?)
+                let odd = |e: &RowExpr| {
+                    !w.nan.is_empty() && e.reads_column() && !matches!(kind(e), None | Some(RowKind::Whole))
+                };
+                // (a side that is NaN: no comparison holds but `<>`)
+                let (is, not) = match op {
+                    CmpOp::Ne => (" OR ", "="),
+                    _ => (" AND ", "<>"),
+                };
+                let nans: String = match op {
+                    CmpOp::Eq | CmpOp::Ne if odd(a) && odd(b) => format!("{is}({x}) {not} {}", w.nan),
+                    CmpOp::Gt | CmpOp::Ge if odd(a) => format!("{is}({x}) {not} {}", w.nan),
+                    CmpOp::Lt | CmpOp::Le if odd(b) => format!("{is}({y}) {not} {}", w.nan),
+                    _ => String::new(),
+                };
+                let op = op.sql();
+                if nans.is_empty() {
+                    format!("{x} {op} {y}")
+                } else {
+                    format!("({x} {op} {y}{nans})")
+                }
+            }
+            RowCond::In(e, v) if wide(e) => {
+                let x = side_wide(e)?;
+                let each: Vec<String> = v.iter().map(|n| format!("{x} = {}", wide_int(*n))).collect();
+                let any = each.join(" OR ");
+                if negated {
+                    format!("({x} IS NOT NULL AND ({any}))")
+                } else {
+                    format!("({any})")
+                }
             }
             RowCond::In(e, v) => {
                 let list: Vec<String> = v.iter().map(i64::to_string).collect();
@@ -1917,21 +2327,35 @@ impl RowCond {
             {
                 format!("{} IS NOT NULL", (w.ident)(c))
             }
+            RowCond::NotNull(RowExpr::Column(c)) if dated(c).is_some() => {
+                format!(
+                    "{} IS NOT NULL",
+                    (w.date_column)(dated(c).ok_or("a date of the row")?)
+                )
+            }
             RowCond::NotNull(e) => format!("{} IS NOT NULL", side(e)?),
+            RowCond::SameTexts(a, b) => {
+                let text = |c: &String| -> Result<String, String> {
+                    let of = columns.iter().find(|x| x.name == *c);
+                    let of = of.ok_or_else(|| format!("The column '{c}' of the table wasn't found."))?;
+                    let coalesce = (w.function)("COALESCE");
+                    Ok(format!("{coalesce}({}, {})", (w.text_column)(of), (w.text)("")?))
+                };
+                format!("{} = {}", text(a)?, text(b)?)
+            }
+            RowCond::DateCmp(c, op, v) => {
+                let c = dated(c).ok_or_else(|| format!("The column '{c}' of the table is no date."))?;
+                format!("{} {} {}", (w.date_column)(c), op.sql(), (w.date)(v)?)
+            }
             RowCond::TextCmp(c, op, t) => {
                 let c = columns
                     .iter()
                     .find(|x| x.name == *c)
                     .ok_or_else(|| format!("The column '{c}' of the table wasn't found."))?;
-                let op = match op {
-                    CmpOp::Eq => "=",
-                    CmpOp::Lt => "<",
-                    CmpOp::Le => "<=",
-                    CmpOp::Gt => ">",
-                    CmpOp::Ge => ">=",
-                    CmpOp::Ne => return Err("a text comparison `<>` of the row".into()),
-                };
-                format!("{} {op} {}", (w.text_column)(c), (w.text)(t)?)
+                if *op == CmpOp::Ne {
+                    return Err("a text comparison `<>` of the row".into());
+                }
+                format!("{} {} {}", (w.text_column)(c), op.sql(), (w.text)(t)?)
             }
         })
     }
@@ -1951,6 +2375,10 @@ pub enum ListFn {
     /// `List.Median` of numbers: the mean of the middle two of an even count, null when there is
     /// no value (only with [`RowsFolding::median`], of a column of whole numbers).
     Median,
+    /// `List.Average` of numbers, made in double precision, null when there is no value (only with
+    /// [`RowsFolding::average`], of a column). Its last digit is the source's: the evaluator adds how
+    /// far each value is from the first one.
+    Average,
 }
 
 impl ListFn {
@@ -1962,6 +2390,7 @@ impl ListFn {
             ListFn::Max => "MAX",
             ListFn::Count => "COUNT",
             ListFn::Median => "MEDIAN",
+            ListFn::Average => "AVG",
         }
     }
 }
@@ -2046,13 +2475,14 @@ impl std::error::Error for ConnectError {}
 mod row_tests {
     use super::*;
 
-    /// `q` a whole number, `p` a double, `a` a decimal.
+    /// `q` a whole number, `p` a double, `a` a decimal, `s` a text, `d` a date.
     fn ty(c: &str) -> Option<RemoteType> {
         match c {
             "q" => Some(RemoteType::Int64),
             "p" => Some(RemoteType::Double),
             "a" => Some(RemoteType::Decimal),
             "s" => Some(RemoteType::Text),
+            "d" => Some(RemoteType::Date),
             _ => None,
         }
     }
@@ -2080,20 +2510,23 @@ mod row_tests {
         assert_eq!(div(c("q"), RowExpr::Int(2)).kind(&ty), Some(RowKind::Double));
         assert_eq!(branches(c("q"), c("p")).kind(&ty), Some(RowKind::Double));
         assert_eq!(branches(c("a"), c("a")).kind(&ty), Some(RowKind::Decimal));
+        // one type for a choice of amounts and whole numbers
+        assert_eq!(
+            branches(c("a"), RowExpr::Int(0)).kind(&ty),
+            Some(RowKind::Decimal)
+        );
         // a Currency quotient or product by a double: the rounded ten-thousandths of a double
         let units = |e: RowExpr| RowExpr::Units(Box::new(e));
         let round = |e: RowExpr| RowExpr::Round(Box::new(e));
         let quotient = round(div(units(c("a")), c("q")));
         assert_eq!(quotient.kind(&ty), Some(RowKind::Decimal));
         assert_eq!(units(c("a")).kind(&ty), Some(RowKind::Double));
-        // a decimal quotient (DAX rounds a Currency quotient to 4 places), a decimal beside a whole
-        // number or a double in branches (DAX's average of such values is a double), the units of
-        // a double, a rounded decimal, a rounding within a rounding (its SQL would grow fourfold
+        // a decimal quotient (DAX rounds a Currency quotient to 4 places), a decimal beside a double in
+        // branches, the units of a double, a rounded decimal, a rounding within a rounding (its SQL would grow fourfold
         // at each level)
         let folded: Vec<RowExpr> = [
             div(c("a"), RowExpr::Int(2)),
             div(c("q"), c("a")),
-            branches(c("a"), RowExpr::Int(0)),
             branches(c("a"), c("p")),
             units(c("p")),
             round(c("a")),
@@ -2107,7 +2540,7 @@ mod row_tests {
 
     #[test]
     fn lists_under_not_are_never_null_and_divisions_by_values_are_null_for_0() {
-        let columns: Vec<RemoteColumn> = ["q", "p", "a", "s"]
+        let columns: Vec<RemoteColumn> = ["q", "p", "a", "s", "d"]
             .iter()
             .filter_map(|n| {
                 Some(RemoteColumn {
@@ -2137,6 +2570,13 @@ mod row_tests {
             function: &|f| f,
             text: &text,
             text_column: &text_column,
+            date: &|v| match v {
+                Literal::Date { year, month, day } => Ok(format!("{year}-{month:02}-{day:02}")),
+                v => Err(format!("{v:?}")),
+            },
+            date_column: &|c: &RemoteColumn| format!("day({})", c.name),
+            nan: "",
+            wide_int: "",
         };
         let not_listed = RowCond::Not(Box::new(RowCond::In(c("q"), vec![1, 2])));
         let e = RowExpr::Where(
@@ -2219,5 +2659,95 @@ mod row_tests {
         ] {
             assert_eq!(RowExpr::Where(Box::new(bare), Box::new(c("q"))).kind(&ty), None);
         }
+        // a date only behind its column's `<> null` too
+        let day = |op| {
+            let (year, month, day) = (2024, 2, 29);
+            RowCond::DateCmp("d".into(), op, Literal::Date { year, month, day })
+        };
+        let kept = |cond: RowCond| RowExpr::Where(Box::new(cond), Box::new(c("q")));
+        assert_eq!(kept(day(CmpOp::Ge)).kind(&ty), None);
+        let e = kept(RowCond::Not(Box::new(RowCond::And(vec![
+            RowCond::NotNull(c("d")),
+            day(CmpOp::Lt),
+        ]))));
+        assert_eq!(e.kind(&ty), Some(RowKind::Whole));
+        assert_eq!(
+            e.sql(RowKind::Whole, &columns, &w).unwrap(),
+            "CASE WHEN (NOT (day(d) IS NOT NULL AND day(d) < 2024-02-29)) THEN \"q\" END"
+        );
+        assert_eq!(AggFn::Row(ListFn::Sum, e).dates().len(), 1);
+        // the number of each text, those of one number together, that of the others left out
+        let rank = |texts: &[(&str, i64)]| RowExpr::Rank {
+            column: "s".into(),
+            of: texts.iter().map(|(t, n)| (t.to_string(), *n)).collect(),
+            other: 0,
+        };
+        let e = rank(&[("East", 2), ("West", 1), ("east", 2), ("", 0)]);
+        assert_eq!(e.kind(&ty), Some(RowKind::Whole));
+        assert_eq!(
+            e.sql(RowKind::Whole, &columns, &w).unwrap(),
+            "CASE WHEN \"s\" COLLATE \"C\" IN ('West') THEN (1) WHEN \"s\" COLLATE \"C\" IN ('East', 'east') THEN (2) \
+             ELSE (0) END"
+        );
+        assert_eq!(rank(&[]).sql(RowKind::Whole, &columns, &w).unwrap(), "(0)");
+        let e = kept(RowCond::Not(Box::new(RowCond::SameTexts("s".into(), "s".into()))));
+        assert_eq!(e.kind(&ty), Some(RowKind::Whole));
+        assert_eq!(
+            e.sql(RowKind::Whole, &columns, &w).unwrap(),
+            "CASE WHEN (NOT COALESCE(\"s\" COLLATE \"C\", '') = COALESCE(\"s\" COLLATE \"C\", '')) THEN \"q\" END"
+        );
+        // long lists are counted apart from the parts, up to a cap of their own
+        let list = |n: usize| kept(RowCond::Texts("s".into(), vec!["x".into(); n]));
+        assert_eq!(list(MAX_ROW_CONSTANTS).kind(&ty), Some(RowKind::Whole));
+        assert_eq!(list(MAX_ROW_CONSTANTS + 1).kind(&ty), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A moment with digits below the millisecond comes apart into what it was made of, one without has its one form,
+    /// and a constant, which has none, is compared with it as M compares the two.
+    #[test]
+    fn a_finer_moment_is_the_moment_and_its_digits() {
+        assert_eq!(ticks_below("12:00:00.1234567"), 4567);
+        assert_eq!(ticks_below("2026-01-05 12:00:00.12345678901Z"), 4567);
+        assert_eq!(ticks_below("12:00:00.12345+01:00"), 4500);
+        assert_eq!(ticks_below("12:00:00.12"), 0);
+        assert_eq!(ticks_below("12:00:00"), 0);
+        let day = |millis| RemoteValue::DateTime {
+            year: 2026,
+            month: 1,
+            day: 5,
+            millis,
+        };
+        let zoned = RemoteValue::DateTimeZone {
+            year: 2026,
+            month: 1,
+            day: 5,
+            millis: 1,
+            offset_minutes: -90,
+        };
+        for whole in [day(86_399_999), zoned, RemoteValue::Time { millis: 7 }] {
+            assert_eq!(whole.clone().finer(0), whole);
+            assert_eq!(whole.coarse(), None);
+            assert_eq!(whole.clone().finer(4567).coarse(), Some((whole, 4567)));
+        }
+        assert_eq!(RemoteValue::Int(3).finer(5), RemoteValue::Int(3));
+        let keeps = |op, millis| {
+            let value = Literal::DateTime {
+                year: 2026,
+                month: 1,
+                day: 5,
+                millis,
+                offset_minutes: None,
+            };
+            let column = "At".to_string();
+            Pred::Compare { column, op, value }.holds(&|_| Some(day(500).finer(1)))
+        };
+        assert_eq!(keeps(CmpOp::Gt, 500), Some(true));
+        assert_eq!(keeps(CmpOp::Eq, 500), Some(false));
+        assert_eq!(keeps(CmpOp::Lt, 501), Some(true));
     }
 }

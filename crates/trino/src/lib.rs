@@ -52,6 +52,7 @@ use bicraft_data::connect::{
     Arg, Chunks, ConnectError, ConnectErrorKind, Connector, NavEntry, RemoteColumn, RemoteQuery, RemoteRows,
     RemoteType, RemoteValue, Source,
 };
+use bicraft_data::told::{Asks, Told};
 
 pub use client::SOURCE;
 pub use reply::read_answer;
@@ -353,6 +354,7 @@ pub struct StarburstConnector {
     credentials: CredentialProvider,
     tokens: Option<TokenProvider>,
     settings: Settings,
+    told: Option<Told>,
 }
 
 impl StarburstConnector {
@@ -361,7 +363,15 @@ impl StarburstConnector {
             credentials,
             tokens: None,
             settings,
+            told: None,
         }
+    }
+
+    /// The connector asking for the tables and their columns only when `told` does not say.
+    #[must_use]
+    pub fn with_told(mut self, told: Option<Told>) -> Self {
+        self.told = told;
+        self
     }
 
     /// The access tokens `StarburstAad.Contents` signs in with (none: user names and passwords
@@ -424,6 +434,7 @@ impl Connector for StarburstConnector {
             credential: None,
             listings: HashMap::new(),
             tables: HashMap::new(),
+            told: self.told.as_ref().map(|t| t.of_call(function, args)),
         }))
     }
 }
@@ -446,6 +457,8 @@ struct TrinoSource {
     listings: HashMap<Vec<String>, Vec<NavEntry>>,
     /// Columns of a table by its quoted name.
     tables: HashMap<String, Vec<RemoteColumn>>,
+    /// What the server said to the other sources of the question ([`TrinoSource::shared`]).
+    told: Option<Asks>,
 }
 
 /// Most navigation entries listed.
@@ -468,6 +481,23 @@ fn entry(name: String, kind: &str, leaf: bool) -> NavEntry {
 }
 
 impl TrinoSource {
+    /// The answer of the server to `what`: the one another source of the same question had for the same call and account,
+    /// else that of `ask`.
+    fn shared<T: Clone + Send + Sync + 'static>(
+        &mut self,
+        what: &str,
+        ask: impl FnOnce(&mut Self) -> Result<T, ConnectError>,
+    ) -> Result<T, ConnectError> {
+        let Some(told) = self.told.clone() else {
+            return ask(self);
+        };
+        // (without credentials, `ask` says so)
+        let Ok(c) = self.credential() else {
+            return ask(self);
+        };
+        told.ask(&c.account(), what, || ask(self))
+    }
+
     /// How the statements sign in: an access token when the caller has one for the host
     /// (`StarburstAad.Contents` only), else the user name and password. With the `Role` option,
     /// `SET ROLE` runs first, once.
@@ -531,6 +561,13 @@ impl TrinoSource {
         if let Some(c) = self.tables.get(quoted) {
             return Ok(c.clone());
         }
+        let cols = self.shared(&format!("columns of {quoted}"), |s| s.ask_columns(names, quoted))?;
+        self.tables.insert(quoted.to_string(), cols.clone());
+        Ok(cols)
+    }
+
+    /// [`Self::table_columns`], asked of the coordinator.
+    fn ask_columns(&mut self, names: [&str; 3], quoted: &str) -> Result<Vec<RemoteColumn>, ConnectError> {
         let [catalog, schema, table] = names;
         let statement = sql::columns(catalog, schema, table).map_err(unsupported)?;
         let rows = self.run(&statement, reply::MAX_COLUMNS)?.rows;
@@ -544,7 +581,6 @@ impl TrinoSource {
                 format!("Starburst: the table {quoted} has no columns or does not exist"),
             ));
         }
-        self.tables.insert(quoted.to_string(), cols.clone());
         Ok(cols)
     }
 
@@ -560,30 +596,10 @@ impl TrinoSource {
         }
         sql::select(q, &name, &cols, &joined).map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))
     }
-}
 
-impl Source for TrinoSource {
-    fn lookup(
-        &mut self,
-        path: &[String],
-        name: &str,
-        kind: Option<&str>,
-    ) -> Result<Option<NavEntry>, ConnectError> {
-        Ok(match (path.len(), kind) {
-            (0, Some("Database")) if self.catalog.as_ref().is_none_or(|c| c == name) => {
-                Some(entry(name.to_string(), "Database", false))
-            }
-            (1, Some("Schema")) => Some(entry(name.to_string(), "Schema", false)),
-            (2, Some(k @ ("Table" | "View"))) => Some(entry(name.to_string(), k, true)),
-            _ => None,
-        })
-    }
-
-    fn list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
-        if let Some(l) = self.listings.get(path) {
-            return Ok(l.clone());
-        }
-        let out: Vec<NavEntry> = match path {
+    /// What is at `path`, asked of the server.
+    fn ask_list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
+        Ok(match path {
             [] => match &self.catalog {
                 Some(c) => vec![entry(c.clone(), "Database", false)],
                 None => self
@@ -624,7 +640,32 @@ impl Source for TrinoSource {
                     "Starburst navigation goes three levels deep (catalog, schema, table)",
                 ));
             }
-        };
+        })
+    }
+}
+
+impl Source for TrinoSource {
+    fn lookup(
+        &mut self,
+        path: &[String],
+        name: &str,
+        kind: Option<&str>,
+    ) -> Result<Option<NavEntry>, ConnectError> {
+        Ok(match (path.len(), kind) {
+            (0, Some("Database")) if self.catalog.as_ref().is_none_or(|c| c == name) => {
+                Some(entry(name.to_string(), "Database", false))
+            }
+            (1, Some("Schema")) => Some(entry(name.to_string(), "Schema", false)),
+            (2, Some(k @ ("Table" | "View"))) => Some(entry(name.to_string(), k, true)),
+            _ => None,
+        })
+    }
+
+    fn list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
+        if let Some(l) = self.listings.get(path) {
+            return Ok(l.clone());
+        }
+        let out = self.shared(&format!("in {path:?}"), |s| s.ask_list(path))?;
         self.listings.insert(path.to_vec(), out.clone());
         Ok(out)
     }
@@ -672,6 +713,14 @@ impl Source for TrinoSource {
 
     fn folds_group(&self) -> bool {
         true
+    }
+
+    fn folds_having(&self) -> bool {
+        true
+    }
+
+    fn folds_not(&self) -> bool {
+        self.folds_group()
     }
 
     fn folds_products(&self) -> bool {

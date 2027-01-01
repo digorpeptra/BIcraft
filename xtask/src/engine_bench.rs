@@ -1,6 +1,6 @@
 //! `cargo xtask engine-bench`: bicraft's DAX evaluator on a synthetic star schema, its timings
 //! and memory, and its answers checked against reference answers recorded with the Analysis
-//! Services engine on the same data (docs/benchmarks.md, section "The DAX engine bench").
+//! Services engine on the same data (docs/dev/benches.md, section "The DAX engine bench").
 //!
 //! - `gen --rows N --out DIR`: a synthetic star schema as CSV files (`Ventes` N rows, `Produit`
 //!   1 000, `Magasin` 200, `Calendrier` 5 years) and `DIR/build.json`, the `bicraft-cli run` commands
@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use crate::engine_variants::Variant;
 
 pub const USAGE: &str = "\
-usage: cargo xtask engine-bench <step> ARGS   (docs/benchmarks.md)
+usage: cargo xtask engine-bench <step> ARGS   (docs/dev/benches.md)
   gen --rows N --out DIR [--customers C] [--variant standard|bigdim|skew] [--parts K]
                                               CSV files + DIR/build.json (bicraft-cli run --file);
                                               bigdim: + a Client dimension of rows/5 customers;
