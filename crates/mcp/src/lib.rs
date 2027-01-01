@@ -113,14 +113,12 @@ impl std::fmt::Debug for Server {
 enum Answer {
     Value(Value),
     Tool(ToolResult),
-    Text(String),
 }
 
 /// The reply to one message: a whole JSON-RPC message, or a tool's result and the request id.
 enum Reply {
     Value(Value),
     Tool(Value, ToolResult),
-    Text(Value, String),
 }
 
 fn response(id: Value, result: Value) -> Value {
@@ -247,7 +245,6 @@ impl Server {
                         r.response_line(&id)
                             .unwrap_or_else(|| to_line(&response(id, r.into_value()))),
                     ),
-                    Reply::Text(id, json) => tools::line_of(&id, json.as_bytes(), None, false),
                     Reply::Value(v) => Some(to_line(&v)),
                 };
             }
@@ -260,11 +257,6 @@ impl Server {
     pub fn handle_message(&mut self, msg: Value) -> Option<Value> {
         self.reply(msg, false).map(|r| match r {
             Reply::Tool(id, r) => response(id, r.into_value()),
-            // (only when text is asked)
-            Reply::Text(id, json) => {
-                let v = serde_json::from_str(&json).unwrap_or_default();
-                response(id, ToolResult::ok(v).into_value())
-            }
             Reply::Value(v) => v,
         })
     }
@@ -330,7 +322,6 @@ impl Server {
         match self.request(method, params, as_text, stop) {
             Ok(Answer::Value(r)) => Reply::Value(response(id, r)),
             Ok(Answer::Tool(r)) => Reply::Tool(id, r),
-            Ok(Answer::Text(json)) => Reply::Text(id, json),
             Err((code, m)) => Reply::Value(error(id, code, m)),
         }
     }
@@ -382,18 +373,16 @@ impl Server {
                 }
                 let stoppable = stop.is_some();
                 let before = stoppable.then(|| self.session.set_cancel(stop));
-                let text = as_text.then(|| tools::query_text(&mut self.session, name, &args));
-                let result = match text.flatten() {
-                    Some(Ok(json)) => Answer::Text(json),
-                    Some(Err(e)) => Answer::Tool(ToolResult::error(e)),
-                    None => Answer::Tool(call_tool(&mut self.session, name, &args)),
+                let result = match as_text {
+                    true => tools::call_tool_text(&mut self.session, name, &args),
+                    false => call_tool(&mut self.session, name, &args),
                 };
                 if let Some(before) = before {
                     self.session.set_cancel(before);
                 }
                 self.notify();
                 self.idle_armed = self.idle.is_some();
-                Ok(result)
+                Ok(Answer::Tool(result))
             }
             other => Err((METHOD_NOT_FOUND, format!("method not found: {other}"))),
         }

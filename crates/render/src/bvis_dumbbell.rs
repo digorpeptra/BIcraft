@@ -6,8 +6,9 @@
 
 use super::bullet::{LEFT, SEEN};
 use super::{
-    Axis, Data, Lines, Opts, PAD, Title, Units, axis_domain, fit, label_width, lang_in, legend, legend_row,
-    names_of, path, plot_back, room_for, row_extra, scale, text_at, value_text, x_axis, x_grid,
+    Axis, Data, FormatUnit, Lines, Opts, PAD, Title, Units, axis_domain, fit, label_width, lang_in, legend,
+    legend_row, names_of, path, plot_back, room_for, row_extra, scale, text_at, unit_of_roles, value_text,
+    x_axis, x_grid,
 };
 use crate::chart_pack::table::whole;
 use crate::inks::Ink;
@@ -16,7 +17,7 @@ use crate::legends::Key;
 use crate::look::{Look, clip_to, mix};
 use crate::room::{self, SCALE};
 use crate::side_legend;
-use crate::spec::{Prim, TextOpts, dressed, est, inside, line, text, unit_text};
+use crate::spec::{Prim, TextOpts, dressed, est, inside, line, text};
 use crate::zones::{Described, Pass};
 use serde_json::Value;
 
@@ -51,7 +52,7 @@ impl Rows<'_> {
         let s = c
             .own_text(i, v, &tt.lang)
             .unwrap_or_else(|| value_text(self.d, VALUES, v, &tt.lang));
-        Some(unit_text(&tt.l, v, most, &tt.lang, s))
+        Some(tt.unit.label(&tt.l, v, most, &tt.lang, s))
     }
     fn start_text(&self, i: usize, tt: &Texts, most: f64) -> Option<String> {
         self.label("start", i, tt, most)
@@ -127,6 +128,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         y: text_at(o.0, "y", k.tick, &k.text),
         g: text_at(o.0, "legend", k.name, &k.text),
         lang: lang_in(d).to_string(),
+        unit: unit_of_roles(d, &k, VALUES, lang_in(d)),
         axis: o.axis(true),
         lines: o.lines(&k),
         xt: o
@@ -164,6 +166,7 @@ struct Texts {
     y: TextOpts,
     g: TextOpts,
     lang: String,
+    unit: FormatUnit,
     axis: Axis,
     lines: Lines,
     /// The dumbbell's axis titles (the slope chart has no scale to title).
@@ -341,9 +344,10 @@ fn dumbbell(
             title: &tt.title,
             ink: &k.text,
             key: Key::Disc,
+            first: tt.first,
         };
         let items = keys.iter().map(|(n, c)| (n.as_str(), c.as_str()));
-        side_legend::draw(out, k, &s, items, &tt.g, (full, h), &|i| {
+        u.legend = side_legend::draw(out, k, &s, items, &tt.g, (full, h), &|i| {
             if i == 0 { Ink::Hollow } else { Ink::Plain }
         });
     }
@@ -508,7 +512,7 @@ fn dumbbell(
         w,
         &tt.y,
         &tt.lang,
-        "",
+        &tt.unit,
     );
     if rowed {
         let at = if below { foot + k.legend_gap() } else { PAD };

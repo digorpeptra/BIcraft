@@ -86,7 +86,8 @@ impl Share<'_> {
         match &self.of.data {
             SegData::Plain(ids) => unpack(ids, self.from, self.rows, self.start.saturating_add(self.from)),
             SegData::Rle { runs, sub } => {
-                for r in runs {
+                // (a run of no row meets no id)
+                for r in runs.iter().filter(|r| r.len > 0) {
                     let start = self.start.saturating_add(r.start as usize);
                     match r.packed {
                         true => unpack(sub, r.id as usize, r.len as usize, start),

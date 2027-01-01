@@ -97,7 +97,7 @@ fn text_literals_know_the_record_of_an_item_access() {
 fn literal_data_of_entered_and_table_literals_is_rewritten() {
     let l = Limits::default();
     let json = r#"[["Paris","10"],["Lyon","20"]]"#;
-    let b64 = super::lib::misc::base64_encode(&miniz_oxide::deflate::compress_to_vec(json.as_bytes(), 9));
+    let b64 = bicraft_env::encode::base64(&miniz_oxide::deflate::compress_to_vec(json.as_bytes(), 9));
     let m = format!(
         "let Source = Table.FromRows(Json.Document(Binary.Decompress(Binary.FromText(\"{b64}\", \
          BinaryEncoding.Base64), Compression.Deflate)), let _t = ((type nullable text) meta \
@@ -122,9 +122,8 @@ fn literal_data_of_entered_and_table_literals_is_rewritten() {
         .iter()
         .find(|x| x.call.as_ref().is_some_and(|(c, _)| c == "Binary.FromText"))
         .unwrap();
-    let raw =
-        miniz_oxide::inflate::decompress_to_vec(&super::lib::misc::base64_decode(&packed.value).unwrap())
-            .unwrap();
+    let raw = miniz_oxide::inflate::decompress_to_vec(&bicraft_env::encode::unbase64(&packed.value).unwrap())
+        .unwrap();
     assert_eq!(String::from_utf8(raw).unwrap(), r#"[["v_5","10"],["v_4","20"]]"#);
     // nothing to change, and a block that is not rows is refused
     assert_eq!(

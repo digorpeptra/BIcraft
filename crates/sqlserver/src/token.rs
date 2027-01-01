@@ -9,7 +9,7 @@ use std::io::Read;
 use bicraft_data::connect::{ConnectError, RemoteValue};
 
 use crate::types::TypeInfo;
-use crate::wire::{Rd, protocol, slice};
+use crate::wire::{Rd, protocol, slice, stopped};
 
 /// Most columns of a result (SQL Server's own limit is 4096).
 pub const MAX_COLUMNS: usize = 4096;
@@ -206,7 +206,7 @@ impl<R: Read> Tokens<R> {
         }
         let count = usize::from(count);
         if count > MAX_COLUMNS {
-            return Err(protocol(format!("{count} columns, more than {MAX_COLUMNS}")));
+            return Err(stopped(format!("{count} columns, more than {MAX_COLUMNS}")));
         }
         let mut cols = Vec::with_capacity(count);
         for _ in 0..count {

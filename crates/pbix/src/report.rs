@@ -264,15 +264,7 @@ fn is_path_byte(b: u8) -> bool {
 /// The zip entry name of a part path: System.IO.Packaging stores a part under its escaped URI
 /// (percent-encoded UTF-8), e.g. `Report/StaticResources/My%20Logo.png`.
 pub(crate) fn encode_part_name(path: &str) -> String {
-    let mut out = String::with_capacity(path.len());
-    for &b in path.as_bytes() {
-        if is_path_byte(b) {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
+    bicraft_env::encode::percent(path, is_path_byte)
 }
 
 /// The extension of a part's name, in lower case.

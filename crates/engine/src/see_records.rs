@@ -1,5 +1,5 @@
 //! `visual.records`: "See records" of a data point, as Power BI Desktop's right-click on a point
-//! shows the rows behind it (docs/dev/mcp.md "See records"). The point is what the renderer's hit
+//! shows the rows behind it (docs/dev/mcp.md "Data view reads"). The point is what the renderer's hit
 //! map gives a click (`[{c, v}]`: a data column of the visual and its value, as `view.interact`
 //! `select` takes it); the rows are those of the table the visual summarizes (the table its first
 //! measure's expression reads, [`measure_table`], else that measure's home table; else the table
@@ -19,6 +19,7 @@
 //! selection cross-highlights the visual, its filters come from the highlight report (the
 //! selection added): the rows of the highlighted part, `cross_highlight` naming the source.
 
+use bicraft_model::NameCase;
 use std::collections::HashSet;
 
 use bicraft_daxlang::{column_ref, quote_table};
@@ -61,20 +62,7 @@ fn literal(v: &Value, ty: DataType) -> Result<Option<String>, String> {
             let serial =
                 crate::preview::filters::parse_as_of(s).map_err(|_| format!("`{s}` is not a date"))?;
             // the serial date: DAX reads a number as a date where a date is compared
-            let days = serial.floor();
-            let secs = ((serial - days) * 86_400.0).round();
-            let (y, m, d) = bicraft_locale::calendar::civil_from_serial(days as i64);
-            if secs == 0.0 {
-                format!("DATE({y}, {m}, {d})")
-            } else {
-                let s = secs as i64;
-                format!(
-                    "DATE({y}, {m}, {d}) + TIME({}, {}, {})",
-                    s / 3600,
-                    s / 60 % 60,
-                    s % 60
-                )
-            }
+            crate::preview::filters::date_dax(serial).ok_or_else(|| format!("`{s}` is not a date"))?
         }
         Value::String(s) => format!("\"{}\"", s.replace('"', "\"\"")),
         _ => return Err("a point value must be text, a number, true/false or null".into()),
@@ -83,6 +71,9 @@ fn literal(v: &Value, ty: DataType) -> Result<Option<String>, String> {
 
 /// A selected point.
 type Point = Vec<crate::interact::Pv>;
+
+/// A column, by its table and name, and what the mark clicked says of it.
+type Clicked = ((String, String), String);
 
 /// `points` in two: those asked for together as a list of values, when there are many, and those asked for
 /// one by one (a list of values does not find a blank).
@@ -129,7 +120,7 @@ fn measure_table(model: &SemanticModel, measure: &str) -> Option<String> {
         model.tables.iter().find_map(|t| {
             t.measures
                 .iter()
-                .find(|m| m.name.eq_ignore_ascii_case(name))
+                .find(|m| m.name.same_name(name))
                 .map(|m| (t.name.as_str(), m))
         })
     };
@@ -248,7 +239,7 @@ fn detail_expression(
         .tables
         .iter()
         .flat_map(|t| &t.measures)
-        .find(|m| m.name.eq_ignore_ascii_case(name))?;
+        .find(|m| m.name.same_name(name))?;
     let e = m.extra.get("detailRowsDefinition")?.get("expression")?;
     // a TMSL expression may be an array of lines
     let text = match e {
@@ -277,7 +268,7 @@ fn fact_table(
                 model
                     .tables
                     .iter()
-                    .find(|t| t.measures.iter().any(|m| m.name.eq_ignore_ascii_case(measure)))
+                    .find(|t| t.measures.iter().any(|m| m.name.same_name(measure)))
                     .map(|t| t.name.clone())
             })
             .or_else(|| (!table.is_empty()).then(|| table.to_string()))
@@ -313,6 +304,52 @@ fn fact_table(
             .find(|x| x.name.eq_ignore_ascii_case(&t))
             .map(|x| x.name.clone())
     })
+}
+
+/// The value `pv` of a point as a filter argument.
+fn holds(pv: &crate::interact::Pv, model: &SemanticModel) -> Result<String, String> {
+    let col = column_ref(&pv.table, &pv.column);
+    // (`=` takes `é` for `É` in a table read live, and the mark is of one of them)
+    let text = pv.ty == DataType::String;
+    let apart = text && crate::preview::records::is_live(model, &pv.table);
+    Ok(match literal(&pv.value, pv.ty)? {
+        Some(l) if apart => format!("TREATAS({{{l}}}, {col})"),
+        Some(l) => format!("{col} = {l}"),
+        None => format!("ISBLANK({col})"),
+    })
+}
+
+/// What `points`, those of the mark clicked, say of each column: one filter argument, of any of their values.
+fn clicked(points: &[Point], model: &SemanticModel) -> Result<Vec<Clicked>, String> {
+    let Some(first) = points.first() else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(first.len());
+    for pv in first {
+        let same = |x: &&crate::interact::Pv| x.table == pv.table && x.column == pv.column;
+        let values: Vec<_> = points.iter().filter_map(|p| p.iter().find(same)).collect();
+        // (a point that says nothing of the column is of all its values)
+        if values.len() < points.len() {
+            continue;
+        }
+        let mut seen = HashSet::new();
+        let (mut list, mut blank) = (Vec::new(), false);
+        for v in values.iter().filter(|v| seen.insert(v.value.to_string())) {
+            match literal(&v.value, v.ty)? {
+                Some(l) => list.push(l),
+                None => blank = true,
+            }
+        }
+        let col = column_ref(&pv.table, &pv.column);
+        let arg = match (seen.len(), blank) {
+            (1, _) => holds(pv, model)?,
+            (_, false) => format!("TREATAS({{{}}}, {col})", list.join(", ")),
+            // (a list of values does not find a blank)
+            (_, true) => format!("ISBLANK({col}) || {col} IN {{{}}}", list.join(", ")),
+        };
+        out.push(((pv.table.clone(), pv.column.clone()), arg));
+    }
+    Ok(out)
 }
 
 /// `visual.records`; see the module docs.
@@ -388,6 +425,7 @@ pub(crate) fn records_in(s: &Session, view: &crate::Interactions, p: &Value) -> 
     })?;
     // each point's conditions, ANDed in its own CALCULATETABLE; several points: their union
     // (their rows are distinct, since two points differ on a column)
+    let clicked = clicked(&points, model)?;
     let mut by_point: Vec<Vec<String>> = Vec::new();
     let (together, apart) = apart(&points);
     by_point.extend(values_of(&together)?.map(|x| vec![x]));
@@ -396,20 +434,20 @@ pub(crate) fn records_in(s: &Session, view: &crate::Interactions, p: &Value) -> 
             "the mark stands for more than {MAX_APART} points with a blank value: their records cannot be listed"
         ));
     }
+    let mut met = HashSet::new();
     for pt in apart {
-        let mut conds = Vec::new();
+        let (mut conds, mut of_rows) = (Vec::new(), Vec::new());
         for pv in pt {
-            let col = column_ref(&pv.table, &pv.column);
-            // (`=` takes `é` for `É` in a table read live, and the mark is of one of them)
-            let text = pv.ty == DataType::String;
-            let apart = text && crate::preview::records::is_live(model, &pv.table);
-            conds.push(match literal(&pv.value, pv.ty)? {
-                Some(l) if apart => format!("TREATAS({{{l}}}, {col})"),
-                Some(l) => format!("{col} = {l}"),
-                None => format!("ISBLANK({col})"),
-            });
+            let held = holds(pv, model)?;
+            if crate::preview::records::filters_rows(model, &pv.table, &table) {
+                of_rows.push(held.clone());
+            }
+            conds.push(held);
         }
-        by_point.push(conds);
+        // (two points told apart by a column that does not filter the rows have the same ones)
+        if met.insert(of_rows) {
+            by_point.push(conds);
+        }
     }
     if by_point.is_empty() {
         by_point.push(Vec::new());
@@ -434,6 +472,7 @@ pub(crate) fn records_in(s: &Session, view: &crate::Interactions, p: &Value) -> 
         fact: &table,
         groups: &groups,
         model,
+        clicked: &clicked,
     };
     let mut ctx = crate::preview::records::record_filters(
         freport,
@@ -646,10 +685,10 @@ fn grouping_columns(v: &bicraft_report::Visual, model: &SemanticModel) -> Vec<(S
         if b.role.eq_ignore_ascii_case("Tooltips") {
             continue;
         }
-        let Some(t) = model.tables.iter().find(|t| t.name.eq_ignore_ascii_case(table)) else {
+        let Some(t) = model.tables.iter().find(|t| t.name.same_name(table)) else {
             continue;
         };
-        let Some(c) = t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column)) else {
+        let Some(c) = t.columns.iter().find(|c| c.name.same_name(column)) else {
             continue;
         };
         let key = (t.name.clone(), c.name.clone());
@@ -665,7 +704,7 @@ fn model_table_columns<'m>(model: &'m SemanticModel, name: &str) -> Vec<&'m bicr
     model
         .tables
         .iter()
-        .find(|t| t.name.eq_ignore_ascii_case(name))
+        .find(|t| t.name.same_name(name))
         .map(|t| t.columns.iter().filter(|c| !c.is_row_number()).collect())
         .unwrap_or_default()
 }

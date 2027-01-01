@@ -158,6 +158,66 @@ pub fn civil_from_serial(x: i64) -> (i64, i64, i64) {
     civil_from_days(x.saturating_add(SERIAL_EPOCH))
 }
 
+/// Microseconds of a day.
+const DAY_US: i64 = 86_400_000_000;
+
+/// The day of a date serial and the microseconds into it: a double holds today's moments to somewhat less than one, so what
+/// is a microsecond off a whole millisecond is that millisecond. `None` for no date (not finite, or some 8,000 years off).
+pub fn moment_of_serial(x: f64) -> Option<(i64, i64)> {
+    if !x.is_finite() || x.abs() > 3_000_000.0 {
+        return None;
+    }
+    let day = x.floor();
+    let us = ((x - day) * DAY_US as f64).round() as i64;
+    let near = (us + 500) / 1_000 * 1_000;
+    let us = if (us - near).abs() <= 1 { near } else { us };
+    let day = day as i64;
+    Some(if us >= DAY_US {
+        (day + 1, us - DAY_US)
+    } else {
+        (day, us)
+    })
+}
+
+/// A date serial as ISO 8601: the day alone at midnight, else the time with the fraction of a second it has, in
+/// milliseconds or in microseconds (`2024-01-31T23:59:59.500`).
+pub fn iso_of_serial(x: f64) -> Option<String> {
+    let (day, us) = moment_of_serial(x)?;
+    let (y, m, d) = civil_from_serial(day);
+    let mut out = format!("{y:04}-{m:02}-{d:02}");
+    if us != 0 {
+        let s = us / 1_000_000;
+        out.push_str(&format!("T{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60));
+        match us % 1_000_000 {
+            0 => {}
+            f if f % 1_000 == 0 => out.push_str(&format!(".{:03}", f / 1_000)),
+            f => out.push_str(&format!(".{f:06}")),
+        }
+    }
+    Some(out)
+}
+
+/// The part of a day that `hh:mm[:ss[.fraction]]` is, a `Z` after it left out; `None` for any other text.
+pub fn day_part(time: &str) -> Option<f64> {
+    let t = time.strip_suffix('Z').unwrap_or(time);
+    let (clock, fraction) = t.split_once('.').unwrap_or((t, "0"));
+    let mut parts = clock.split(':').map(|p| {
+        let two = p.len() == 2 && p.bytes().all(|b| b.is_ascii_digit());
+        two.then(|| p.parse::<i64>().ok()).flatten()
+    });
+    let (h, m, s) = (parts.next()??, parts.next()??, parts.next().unwrap_or(Some(0))?);
+    if parts.next().is_some() || h > 23 || m > 59 || s > 59 || !(1..=12).contains(&fraction.len()) {
+        return None;
+    }
+    if !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // (seven digits, as a DateTime of .NET holds)
+    let ticks: i64 = format!("{fraction:0<7}").get(..7)?.parse().ok()?;
+    let ticks = ((h * 60 + m) * 60 + s) * 10_000_000 + ticks;
+    Some(ticks as f64 / (DAY_US * 10) as f64)
+}
+
 /// Serial of a civil date (months and days carry as in [`days_from_civil`]).
 pub fn serial_from_civil(y: i64, m: i64, d: i64) -> i64 {
     days_from_civil(y, m, d).saturating_sub(SERIAL_EPOCH)
@@ -312,9 +372,60 @@ pub mod fast {
     }
 }
 
+/// What a clock of UTC shows at the moment `text` tells in ISO 8601: with an offset, or none for UTC. Every day of a calendar
+/// year is read, the last one of 9999 too, which services write for no end and a [`jiff::Timestamp`] does not reach.
+pub fn utc_clock(text: &str) -> Option<jiff::civil::DateTime> {
+    let t = text.trim();
+    if let Ok(moment) = t.parse::<jiff::Timestamp>() {
+        return Some(jiff::tz::Offset::UTC.to_datetime(moment));
+    }
+    let own = t.strip_suffix(['Z', 'z']).unwrap_or(t);
+    // (a clock is read without a look at its offset)
+    let time = own.split_once(['T', 't', ' ']).map_or("", |(_, time)| time);
+    (!time.contains(['+', '-'])).then(|| own.parse().ok())?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A moment written and read again is the same double, its fraction of a second in milliseconds or microseconds; the
+    /// noise of a sum of parts of a day is not written.
+    #[test]
+    fn moments_are_written_and_read_back() {
+        for (day, us) in [
+            (45_322, 86_399_500_000_i64),
+            (45_322, 28_800_123_456),
+            (-3, 1_000),
+            (0, 999_990),
+            (2_958_465, 7_000),
+        ] {
+            let x = day as f64 + us as f64 / 86_400e6;
+            let text = iso_of_serial(x).unwrap();
+            let back = day_part(text.split_once('T').unwrap().1).unwrap();
+            let read = day as f64 + back;
+            let near = (read - x).abs() * 86_400e6 <= 1.1;
+            assert!(near && read == x, "{text}: {read} {x}");
+        }
+        assert_eq!(iso_of_serial(45_322.0).as_deref(), Some("2024-01-31"));
+        let noisy =
+            f64::from_bits((45_322.0 + 13.0 / 24.0 + 7.0 / 1440.0 + 9.0 / 86_400.0_f64).to_bits() + 1);
+        assert_eq!(iso_of_serial(noisy).as_deref(), Some("2024-01-31T13:07:09"));
+        assert_eq!(
+            iso_of_serial(45_322.999_999_999_999).as_deref(),
+            Some("2024-02-01")
+        );
+        for bad in [
+            "",
+            "24:00:00",
+            "1:00:00",
+            "10:00:00.",
+            "10:00:00.5x",
+            "10:00:00:00",
+        ] {
+            assert_eq!(day_part(bad), None, "{bad}");
+        }
+    }
 
     fn same_day(z: i64) {
         let d = date_of_days(z).unwrap();
@@ -505,5 +616,25 @@ mod tests {
         for bad in ["", "Europe/Nowhere", "+02:00x", "../etc/passwd"] {
             assert!(zone_offsets(bad).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_moment_is_read_to_the_last_day_and_by_its_offset() {
+        let shown = |t: &str| utc_clock(t).map(|c| c.to_string());
+        assert_eq!(
+            shown("9999-12-31T23:59:59.9999999Z").as_deref(),
+            Some("9999-12-31T23:59:59.9999999")
+        );
+        assert_eq!(
+            shown(" 2026-12-16T08:30:01+01:00 ").as_deref(),
+            Some("2026-12-16T07:30:01")
+        );
+        assert_eq!(
+            shown("2026-12-16 08:30:01").as_deref(),
+            Some("2026-12-16T08:30:01")
+        );
+        // (past the last moment there is)
+        assert_eq!(shown("9999-12-31T23:59:59-01:00"), None);
+        assert_eq!(shown("tomorrow"), None);
     }
 }

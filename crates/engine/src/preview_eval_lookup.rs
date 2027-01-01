@@ -1,5 +1,6 @@
 //! The rows of a table by the values of a column, for a `LOOKUPVALUE` asked again and again
-//! (`docs/dev/storage-engine.md`, "Lookups"): the first call reads the table, as the reference does for each;
+//! (`docs/dev/engine.md`, "Relationships and big dimensions"): the first call reads the table, as the reference does
+//! for each;
 //! from the second on, a search column's rows are listed by value, and a call reads only those of the
 //! value it looks for.
 //! Role: index column (fast-path)
@@ -9,7 +10,7 @@
 //! comparison for texts, and for numbers a double holds apart; every other case (a text looked for among
 //! numbers, which is an error, NaN, whole numbers past 2^53) is left to the reading of the table.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use bicraft_dax::Span;
@@ -17,47 +18,14 @@ use bicraft_dax::ast::Expr;
 use bicraft_vertipaq::CellValue;
 
 use super::super::Fail;
-use super::super::store::{ColData, Key};
-use super::{ColId, Dir, Engine, FCtx, TabId, V, mem};
+use super::super::store::ColData;
+use super::{ColId, Dir, Engine, FCtx, TabId, V};
 
 /// The filter argument that is what `LOOKUPVALUE` takes away: a name nobody can write.
 pub(super) const LOOKED_UP: &str = "LOOKUPVALUE OF";
 
-/// Rows from which a table's columns are indexed.
-const MIN_ROWS: usize = 64;
-
 /// Numbers below this magnitude are apart when their doubles are.
 const EXACT: f64 = 9_007_199_254_740_992.0;
-
-/// A column a call searched: once so far, or its rows by value (`None`: not a column that can be).
-pub(super) enum Searched {
-    Once,
-    Rows(Option<Arc<ByValue>>),
-}
-
-/// The rows of a column by value.
-pub(super) struct ByValue {
-    texts: bool,
-    /// The number of each value from 1 on, 0 being the blank's; values of one key share it.
-    of_key: HashMap<Key, u32>,
-    /// The number of each code's value.
-    of_code: Vec<u32>,
-    /// Where each value's rows start in `rows`, and their end.
-    starts: Vec<u32>,
-    rows: Vec<u32>,
-    _held: mem::Charge,
-}
-
-impl ByValue {
-    /// The rows of the value `at`.
-    fn rows(&self, at: u32) -> &[u32] {
-        let at = at as usize;
-        match (self.starts.get(at), self.starts.get(at.saturating_add(1))) {
-            (Some(from), Some(to)) => self.rows.get(*from as usize..*to as usize).unwrap_or(&[]),
-            _ => &[],
-        }
-    }
-}
 
 /// Whether two numbers near `v` are apart when their doubles are, and `v` is one (or a date).
 fn is_exact(v: &V) -> bool {
@@ -238,142 +206,6 @@ impl Engine<'_, '_> {
             }
         }
         Ok(Some(out))
-    }
-
-    /// The key a value has among those of a column, compared as a column `stored` its texts or by `==`.
-    fn searched_key(&self, v: &V, stored: bool) -> Option<Key> {
-        match stored {
-            true => v.stored_key(&self.text_keys()),
-            false => v.equal_key(),
-        }
-    }
-
-    /// The rows of `t` where each column of `search` holds its value (a constant when `true` stands beside
-    /// it), ascending; `None`: the table is to be read.
-    pub(super) fn looked_up(
-        &mut self,
-        t: TabId,
-        search: &[(ColId, V, bool)],
-    ) -> Result<Option<Vec<u32>>, Fail> {
-        if self.store.is_none() || search.is_empty() || self.rows(t)? < MIN_ROWS {
-            return Ok(None);
-        }
-        // (every column is known to be searched, whatever the first is)
-        let asked = search.iter().map(|(c, _, stored)| self.by_value(*c, *stored));
-        let lists = asked.collect::<Result<Vec<_>, Fail>>()?;
-        let Some(lists) = lists.into_iter().collect::<Option<Vec<_>>>() else {
-            return Ok(None);
-        };
-        let mut parts = Vec::with_capacity(search.len());
-        for ((c, v, stored), by) in search.iter().zip(lists) {
-            let fits = match v {
-                V::Blank => true,
-                V::Text(_) => by.texts,
-                _ => !by.texts && is_exact(v),
-            };
-            if !fits {
-                return Ok(None);
-            }
-            let at = match self.searched_key(v, *stored) {
-                None => Some(0),
-                Some(k) => by.of_key.get(&k).copied(),
-            };
-            let Some(at) = at else {
-                return Ok(Some(Vec::new()));
-            };
-            parts.push((self.col(*c)?, by, at));
-        }
-        // the column whose value has the fewest rows gives them, the others are looked at there
-        parts.sort_by_key(|(_, by, at)| by.rows(*at).len());
-        let Some(((_, by, at), others)) = parts.split_first() else {
-            return Ok(None);
-        };
-        let rows = by.rows(*at);
-        self.tick(rows.len().saturating_mul(search.len()).saturating_add(1))?;
-        let holds = |row: &u32| {
-            others.iter().all(|(d, by, at)| {
-                let code = d.codes.get(*row as usize).unwrap_or(0);
-                by.of_code.get(code as usize) == Some(at)
-            })
-        };
-        Ok(Some(rows.iter().copied().filter(holds).collect()))
-    }
-
-    /// The rows of column `c` by value, from the second time they are asked for.
-    fn by_value(&mut self, c: ColId, stored: bool) -> Result<Option<Arc<ByValue>>, Fail> {
-        match self.searched.get(&(c, stored)) {
-            None => {
-                self.searched.insert((c, stored), Searched::Once);
-                return Ok(None);
-            }
-            Some(Searched::Rows(by)) => return Ok(by.clone()),
-            Some(Searched::Once) => {}
-        }
-        let d = self.col_values(c)?;
-        let by = self.index_rows(&d, stored)?.map(Arc::new);
-        self.searched.insert((c, stored), Searched::Rows(by.clone()));
-        Ok(by)
-    }
-
-    fn index_rows(&mut self, d: &Arc<ColData>, stored: bool) -> Result<Option<ByValue>, Fail> {
-        let (n, cells) = (d.codes.len(), d.values.len());
-        if u32::try_from(n).is_err() || cells < 2 {
-            return Ok(None);
-        }
-        // (the keys as in a value index, a number for each code, then the rows and their starts)
-        let bytes = super::super::memory::index_bytes(cells, d.values.texts())
-            .saturating_add(cells.saturating_mul(8))
-            .saturating_add(n.saturating_mul(4));
-        let held = self.charge_bytes(&|| "a column's rows by value".into(), bytes)?;
-        self.tick(n.saturating_add(cells))?;
-        let mut texts = None;
-        let mut of_key: HashMap<Key, u32> = HashMap::with_capacity(cells);
-        let mut of_code = vec![0u32; cells];
-        for (code, number) in (0u32..).zip(&mut of_code).skip(1) {
-            let v = V::of_code(&d.values, code);
-            if v.is_blank() {
-                continue;
-            }
-            let text = matches!(v, V::Text(_));
-            if *texts.get_or_insert(text) != text || !(text || is_exact(&v)) {
-                return Ok(None);
-            }
-            let Some(key) = self.searched_key(&v, stored) else {
-                return Ok(None);
-            };
-            let next = (of_key.len() as u32).saturating_add(1);
-            *number = *of_key.entry(key).or_insert(next);
-        }
-        let number = |code: u32| of_code.get(code as usize).copied().unwrap_or(0) as usize;
-        let mut starts = vec![0u32; of_key.len().saturating_add(2)];
-        for code in d.codes.iter() {
-            if let Some(s) = starts.get_mut(number(*code).saturating_add(1)) {
-                *s = s.saturating_add(1);
-            }
-        }
-        let mut sum = 0u32;
-        for s in &mut starts {
-            sum = sum.saturating_add(*s);
-            *s = sum;
-        }
-        let mut next = starts.clone();
-        let mut rows = vec![0u32; n];
-        for (row, code) in (0u32..).zip(d.codes.iter()) {
-            if let Some(at) = next.get_mut(number(*code)) {
-                if let Some(to) = rows.get_mut(*at as usize) {
-                    *to = row;
-                }
-                *at = at.saturating_add(1);
-            }
-        }
-        Ok(Some(ByValue {
-            texts: texts == Some(true),
-            of_key,
-            of_code,
-            starts,
-            rows,
-            _held: held,
-        }))
     }
 }
 

@@ -238,9 +238,10 @@ The tables' shape was read on 2026-12-13 from the TMDL and TMSL of a synthetic p
 Desktop 2.160.1233.0 (Store) saved with auto date/time on (a table of order dates), and turning the
 option off there removed the template and the local tables together.
 
-Not done: a column that leaves the rules after it got its table (made the many side of a relationship, retyped) keeps
-it; the table of a table marked as a date table is not removed. `model.refresh` does not add tables
-for columns a schema refresh retypes; a later edit or `model.set` does.
+A column that leaves the rules after it got its table (made the many side of a relationship, retyped, removed) gives it
+back in the same edit, unless a formula or the report still reads it: the answer says which. `model.refresh
+{schema: true}` follows the columns it adds, retypes and removes in the same way. What Desktop does with a
+table still read was not observed. The table of a table marked as a date table is not removed.
 
 ## Currency arithmetic
 
@@ -281,7 +282,7 @@ path and the general evaluator. A double without a fraction, or blank, is still 
 Currency: its expression gives the type (a column, a measure, a variable; since 2026-12-24, before
 which `[Sales] - [Cost]` passed for a Currency when the sales were a round number, and the margin rate
 after it lost its digits past the fourth). Where the expression does not tell, such a value counts as a
-whole number ([G526](../gaps-open.md#g526-everyday-measures-against-another-engine-2026-12-24)). A blank Currency plus
+whole number ([G526](../history/gaps-done.md#g526-everyday-measures-against-another-engine-2026-12-24-closed-2027-01-01)). A blank Currency plus
 or minus a whole number is a Currency, by the same types.
 `c * int` past the largest amount is the exact amount instead of wrapping ([below](#past-the-largest-amount)).
 
@@ -363,12 +364,12 @@ Seen on Desktop 2.161.851.0 on 2026-12-28 ([the session](../dev/desktop-session.
 
 `AVERAGE` and `AVERAGEX` are the sum divided by the count, and the sum is rounded: of 30 products sold 1 to 30 times at 0.1, those of 3, 6, 12 and 24 sales average
 0.10000000000000002, and `TOPN(1, …)` keeps these four with either function
-([G560](../gaps-open.md#g560-averages-of-equal-decimal-numbers-that-do-not-tie-2026-12-24)).
+([G560](../history/gaps-done.md#g560-averages-of-equal-decimal-numbers-that-do-not-tie-2026-12-24-closed-2027-01-01)).
 
 ### Sums of doubles
 
 Desktop gives 0 for `SUMX({1E16, 1, -1E16}, [Value])`: each step is rounded. BIcraft gives 1, the exact sum, on purpose: no rule gives Desktop's figure whatever the
-order of the rows ([G772](../gaps-open.md#g772-sums-of-doubles-what-is-left-2026-12-24) says what was looked at).
+order of the rows ([G772](../history/gaps-done.md#g772-sums-of-doubles-what-is-left-2026-12-24-closed-2027-01-01) says what was looked at).
 
 ### `ROUND` by the digits written
 
@@ -499,7 +500,7 @@ Added on 2026-10-23 (branch `feat/dax-coverage`):
 | `preview_eval_calc.rs` | calculation groups (items applied to measure references, precedence, selection expressions), `SELECTEDMEASURE`, `SELECTEDMEASURENAME`, `ISSELECTEDMEASURE`, `SELECTEDMEASUREFORMATSTRING`, dynamic format strings, `[_<measure> FormatString]` |
 | general evaluator | `IGNORE` (in `SUMMARIZECOLUMNS`), `SAMPLEAXISWITHLOCALMINMAX` (a table not larger than its size), `UTCNOW`/`UTCTODAY` apart from `NOW`/`TODAY` (`utc_offset_minutes`) |
 
-Added on 2026-11-18 (ROADMAP M11, lot 20 of `docs/target-app-parity.md`):
+Added on 2026-11-18 (ROADMAP M11, lot 20 of `docs/history/target-app-parity.md`):
 
 | Module | Functions |
 |---|---|
@@ -855,8 +856,9 @@ by a filter on `Region` either, a `CALCULATETABLE` filter neither). The expressi
 rows where none that is not under `IGNORE` has a value, so a measure over the fact still gives
 no row there while a constant keeps them (`"C", 1`). On a both-direction relationship the
 engine gives the same results (2026-12-02, the `bidi-` entries on `bidi.bim`, filters on either
-side, group-by columns of both tables): nothing to change. The visuals' own evaluation is
-unchanged.
+side, group-by columns of both tables): nothing to change. A visual asks such a query, so its groups
+are found so too: under a slicer of this month, a product sold in the month before only has its row by
+a measure of the month before ([what a visual asks](../dev/visual-queries.md)).
 
 `ROLLUPADDISSUBTOTAL` in `SUMMARIZECOLUMNS` (the engine, 2026-12-01, `rus-sc-` entries): with
 several (column, name) pairs, the subtotal levels roll up the last pair, then the last two, up to
@@ -983,7 +985,7 @@ settled in Power BI Desktop.
   Where only one of several row contexts holds the column, both are refused.
 - In the condition of a `FILTER` or the expression of an iterator, an `EARLIER` outside any inner row or
   filter context has one value for all the rows: it is read once and stands as a variable, so the
-  condition takes the paths of a comparison with one ([storage-engine.md](../dev/storage-engine.md)
+  condition takes the paths of a comparison with one ([engine.md](../dev/engine.md#conditions-on-one-column)
   "Conditions of a `FILTER`").
 - `ISONORAFTER(a, b [, order], …)` tells whether a row sorts after the values `b`, or at them;
   `ISAFTER` the same without the equal ones. The first pair that differs decides, as `ORDER BY a, …
@@ -1113,7 +1115,7 @@ lists what to try there.
 Added on 2026-12-24 (G584). Blank, empty text, 0, negative, very large and very small numbers, dates before 1900,
 texts that look like numbers, True, empty tables, one row, ties, arguments left out, errors inside and
 totals, each compared with what a separate program works out from the reference pages
-([dax-oracle.md](../dev/dax-oracle.md#every-function-at-its-edges-testsdax_edges-g584-2026-12-24)). Corrected, from
+([dax-oracle.md](../dev/dax-oracle.md#every-function-at-its-edges)). Corrected, from
 the page of each function unless said otherwise:
 
 - **A blank number.** `ROUND`, `ROUNDUP`, `ROUNDDOWN`, `TRUNC` and `SQRT` of a blank are blank, as the engine gave for
@@ -1475,6 +1477,11 @@ What follows from it, by land under a slicer of 2024, `[Total by selection]` bei
 
 Not told apart by an answer, and read so here: of iterators one in another, the rows of each are in the place of its row.
 
+**A filter on columns named and on others** (the pairs of a land and a year that a filter on a measure keeps, in a visual by both) stays whole where it is in both contexts: `ALLSELECTED(Cal)` takes the group of the year away and leaves the pairs, of which the land of the row keeps its own years.
+Read as a table (`FILTER(ALLSELECTED(Cal), …)`), it has the days of the pairs of the row, unless the model's `valueFilterBehavior` is `independent`, as in the models BIcraft makes: there it has the days of every pair (316.5 for 276.5; asked of Desktop on 2027-01-01 with each setting).
+As a table, `ALLSELECTED(Cal)` has the days that the pairs leave under the filters on their other columns: in France, the years kept for France. So for two columns of one table. Power BI Desktop 2.161.851.0, 22 questions of 2027-01-01
+([G1487](../history/gaps-done.md#g1487-a-filter-on-pairs-of-columns-of-two-tables-is-undone-by-allselected-of-one-of-them-where-the-query-has-groups-2027-01-01-closed-2027-01-01)); what they do not tell is in [G1489](../gaps-open.md#g1489-what-power-bi-desktop-answers-to-allselected-beside-pairs-where-the-questions-of-g1487-do-not-tell-2027-01-01).
+
 ## Calculation items and what is selected (2026-12-29)
 
 What `DIVIDE(SELECTEDMEASURE(), CALCULATE(SELECTEDMEASURE(), …))` and its like give as a calculation item, by the filter in place of the dots. Each row was
@@ -1509,6 +1516,7 @@ every way of evaluating. The questions and the answers are `crates/engine/tests/
 | Case | Rule |
 |---|---|
 | Pairs of values as a filter of `SUMMARIZECOLUMNS`, on columns that no one table leads to (a channel, and a panel reached through a bridge) | a group is one of the pairs, and a row counts where one pair shows it with the other filters there: a respondent of two panels meets a pair by one of them, that of the cell where the panels are the rows of a visual (2026-12-29, [G986](../history/gaps-done.md#g986-filters-windows-and-roles-the-next-questions-for-desktop-2026-12-28-closed-2026-12-31)) |
+| The same pairs, and a group by another column of a filtered table (by day and land, under pairs of a land and a year) | a group has rows, one of each table, whose own values are a pair kept: the days of 2008 have no row for a land whose 2008 is not kept, whatever the measure gives there (2027-01-01, [G1494](../history/gaps-done.md#g1494-by-day-and-land-under-a-filter-on-pairs-of-a-land-and-a-year-the-days-of-pairs-left-out-have-a-row-2027-01-01-closed-2027-01-01)) |
 | Rows of a variable as a filter where another relationship is in use (`USERELATIONSHIP`) | they filter by the relationships in use where the variable is defined (2026-12-29, [G942](../history/gaps-done.md#g942-what-only-power-bi-desktop-can-say-of-the-answers-of-the-engine-2026-12-28-closed-2026-12-31)); rows written in place, by those in use around the `CALCULATE` |
 | `ALLSELECTED()` where neither an iterator nor a visual is around | it takes nothing away: the filters there are were written ([the rule](#what-allselected-goes-back-to-2026-12-29)) |
 | A window function that names no relation, inside an iterator | `ALLSELECTED` of its columns goes back to the iterator's rows |

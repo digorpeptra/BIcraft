@@ -418,7 +418,7 @@ over Category.
    visual's measures (`Sales.Total`); `expressions` the grouping columns, `valueMap` each point's
    values by position. The bookmark's `explorationState.version` was `1.3` with a selection, `1.0`
    without one, and `options.targetVisualNames` named the visual selected on the canvas.
-   `bookmark.capture` writes this shape since 2026-12-18 and the readers read both scopes.
+   `bookmark.capture` writes this shape and the readers read both scopes.
 5. **Groups** (D, F; G188): a group inside a group, made by `visual.group`, opened in the PBIX
    and the PBIP with every container drawn at BIcraft's page positions, and Desktop saved the
    members back relative to their group, unchanged. On the phone layout, members of two groups
@@ -474,7 +474,7 @@ and a column chart over Category.
    targetVisualNames: ["h_pie", "h_col"], preserveNewVisualVisibility: true}` and its section still
    held all seven visuals.
 
-`bookmark.capture` writes all of this since 2026-12-18 (`bookmarks.rs`, `interact_highlight.rs`),
+`bookmark.capture` writes all of this (`bookmarks.rs`, `interact_highlight.rs`),
 except `preserveNewVisualVisibility`: Desktop wrote it with bookmark schema 2.3.0, and the schema
 BIcraft declares, 2.1.0, has no such option (an option change keeps it where a bookmark holds it):
 the clicked cell's measure comes with the click (`view.interact select` `measure`, which the app's

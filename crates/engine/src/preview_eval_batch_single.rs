@@ -1,4 +1,4 @@
-//! Rows of a frame evaluated one by one in the plan by blocks (`docs/dev/batch-evaluation.md`, "One row at a time"): where an
+//! Rows of a frame evaluated one by one in the plan by blocks (`docs/dev/engine.md`, "One row at a time"): where an
 //! operator cannot hold the filters of all the rows at once, each different row is a frame of its own, whose filters are common
 //! ones of the store. It is the same plan, slower: a scan for each row, stopped when asked to and within the memory of the query.
 //!
@@ -152,14 +152,18 @@ impl Run<'_, '_, '_> {
         }
     }
 
-    /// Keeps the one table `t` that `c` filters the rows of `f` by, which is made already.
-    pub(super) fn give(&mut self, c: &Calc, f: &Rc<Frame>, t: Tables) {
-        let rows = lists(&t.cell, t.rel.n, t.count);
-        let of = self.table_of_rows(&t, f.n);
+    /// Keeps the tables `all` that `c` filters the rows of `f` by, which are made already.
+    pub(super) fn give(&mut self, c: &Calc, f: &Rc<Frame>, all: Vec<Tables>) {
+        let tables = all.into_iter().map(|t| {
+            let rows = lists(&t.cell, t.rel.n, t.count);
+            let of = self.table_of_rows(&t, f.n);
+            (t, rows, of)
+        });
+        let tables = tables.collect();
         self.given.push(Given {
             of: std::ptr::from_ref(c),
             at: Rc::clone(f),
-            tables: vec![(t, rows, of)],
+            tables,
         });
     }
 
@@ -186,6 +190,10 @@ impl Run<'_, '_, '_> {
         let Some((t, rows, of)) = g.tables.get(i) else {
             return Ok(None);
         };
+        // (those of all the rows they were made for)
+        if Rc::ptr_eq(f, &g.at) {
+            return Ok(Some(t.clone()));
+        }
         let map = self.map(f, &g.at)?;
         let which = |i: usize| of.get(place(&map, i)).copied();
         let Some(k) = which(0).filter(|k| (1..f.n).all(|i| which(i) == Some(*k))) else {
@@ -619,6 +627,15 @@ impl Run<'_, '_, '_> {
             }
             base.filters.extend(turned);
         }
+        let selected = self.taken_back(c, f);
+        let mut whole = Vec::new();
+        if !selected.is_empty() {
+            let back = self.back_alone(f)?;
+            let backs: Vec<_> = (selected.iter())
+                .map(|cols| (cols.as_ref(), back.filters.as_slice()))
+                .collect();
+            whole = super::super::super::apart::set_apart(&mut base.filters, &backs);
+        }
         let mut gone: HashSet<ColId> = HashSet::new();
         for e in &effects {
             if let ArgEff::Set {
@@ -634,7 +651,6 @@ impl Run<'_, '_, '_> {
         self.eng.remove_cols(&mut base.filters, &gone)?;
         let mut after = super::back::Applied::of(f, gone);
         after.turned = !c.rows.is_empty();
-        let selected = self.taken_back(c, f);
         for cols in selected {
             self.eng.groups_back(&mut base, cols.as_ref());
             match cols {
@@ -650,7 +666,16 @@ impl Run<'_, '_, '_> {
         }
         for cols in selected {
             let back = self.back_alone(f)?;
-            base.filters.extend(self.eng.kept_on(back, cols.as_ref())?);
+            base.filters
+                .extend(self.eng.kept_on(back, cols.as_ref(), &whole)?);
+        }
+        if !whole.is_empty() {
+            let named: HashSet<ColId> = selected.iter().flatten().flatten().copied().collect();
+            let freed = self.eng.freed_in(&after.effects, &base).map(|mut f| {
+                f.extend(after.gone.iter().copied());
+                f
+            });
+            base.filters.extend(self.eng.left_whole(whole, freed, &named)?);
         }
         for e in effects {
             if let ArgEff::Set { filters, .. } = e {

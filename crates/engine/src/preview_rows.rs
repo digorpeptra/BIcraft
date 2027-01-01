@@ -1,5 +1,5 @@
 //! `table.rows`: one page of a table's rows for the app's Data view (Power BI Desktop's table
-//! view; docs/dev/mcp.md "Data view"), read from the same columns the DAX evaluator reads ([`super`]:
+//! view; docs/dev/mcp.md "Data view reads"), read from the same columns the DAX evaluator reads ([`super`]:
 //! the PBIX `DataModel`, a PBIP's data, literal partitions), so a table of tens of millions of
 //! rows is paged without building its rows.
 //!
@@ -18,6 +18,7 @@
 //!
 //! Sorting and filtering are view state, as in Desktop: nothing in the model changes.
 
+use bicraft_model::NameCase;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -837,7 +838,7 @@ pub(crate) fn table_rows(s: &Session, p: &Value) -> Result<Value, String> {
         t.columns
             .iter()
             .filter(|c| !c.is_row_number())
-            .find(|c| c.name.eq_ignore_ascii_case(name))
+            .find(|c| c.name.same_name(name))
             .ok_or_else(|| crate::not_found::column(t, name))
     };
     let cols: Vec<&bicraft_model::Column> = match &wanted {
@@ -861,6 +862,7 @@ pub(crate) fn table_rows(s: &Session, p: &Value) -> Result<Value, String> {
     };
     let mut st = s.preview.acquire(s);
     let failures = st.failures();
+    st.memory.unpack_refused = None;
     let mut ctx = Ctx {
         s,
         st: &mut st,

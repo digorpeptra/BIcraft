@@ -20,7 +20,10 @@
 //!     (`target.color`), `callout_color` (`calloutValue.color`); KPIs `indicator_color`
 //!     (`indicator.fontColor`), `goal_color` (`goals.goalFontColor`), `distance_color`
 //!     (`goals.distanceFontColor`), `good_color`, `neutral_color`, `bad_color`
-//!     (`status.goodColor`…). Each needs the property in the type's catalog;
+//!     (`status.goodColor`…); new cards, in the entry of the `default` state, `card_value_color`
+//!     (`value.fontColor`), `card_label_color` (`label.fontColor`), `card_fill_color`
+//!     (`fillCustom.fillColor`), `card_outline_color` (`outline.lineColor`), `card_bar_color`
+//!     (`accentBar.color`). Each needs the property in the type's catalog;
 //!   - every visual, in `visualContainerObjects` (one value for the whole visual, written in the
 //!     object's entry without selector): `title_text` (`title.text`, a field value), `title_color`
 //!     (`title.fontColor`), `title_background` (`title.background`), `subtitle_text`
@@ -50,7 +53,7 @@
 //!     case's bounds as percents (0 to 100) of the range from the lowest to the highest value
 //!     (Desktop's Percent); each bound is then written as Desktop 2.160.1151.0 writes it, a
 //!     `RangePercent` of the rule field's lowest and highest value with the fraction
-//!     (docs/formats/pbir.md, "Percent bounds"); BIcraft's older `Arithmetic` shape is still
+//!     (docs/formats/pbir.md, "Percent"); BIcraft's older `Arithmetic` shape is still
 //!     read. Written as `Conditional` cases.
 //!   - `{field_value: {field, as?: color|value}}`: the color (or text) comes from a field. A
 //!     column is read through `Min` (Desktop's "First").
@@ -325,6 +328,41 @@ const ALIASES: &[(&str, Family, &str, &str, PropKind)] = &[
         PropKind::Color,
     ),
     ("bad_color", Family::Chart, "status", "badColor", PropKind::Color),
+    (
+        "card_value_color",
+        Family::Chart,
+        "value",
+        "fontColor",
+        PropKind::Color,
+    ),
+    (
+        "card_label_color",
+        Family::Chart,
+        "label",
+        "fontColor",
+        PropKind::Color,
+    ),
+    (
+        "card_fill_color",
+        Family::Chart,
+        "fillCustom",
+        "fillColor",
+        PropKind::Color,
+    ),
+    (
+        "card_outline_color",
+        Family::Chart,
+        "outline",
+        "lineColor",
+        PropKind::Color,
+    ),
+    (
+        "card_bar_color",
+        Family::Chart,
+        "accentBar",
+        "color",
+        PropKind::Color,
+    ),
 ];
 
 /// The visual objects' properties formatted as one value for the whole visual (an axis's
@@ -348,14 +386,35 @@ const WHOLE: &[(&str, &str)] = &[
     ("status", "badColor"),
 ];
 
-/// Whether `object.prop` is one of [`WHOLE`].
+/// The same for the new card (`cardVisual`): one colour for all its cards, in the entry of their one state, where
+/// their plain values are (no file Desktop formatted so was seen).
+const WHOLE_CARD: &[(&str, &str)] = &[
+    ("value", "fontColor"),
+    ("label", "fontColor"),
+    ("fillCustom", "fillColor"),
+    ("outline", "lineColor"),
+    ("accentBar", "color"),
+];
+
+/// Whether `object.prop` is one of [`WHOLE`] or [`WHOLE_CARD`].
 fn whole_prop(object: &str, prop: &str) -> bool {
-    WHOLE.iter().any(|(o, p)| *o == object && *p == prop)
+    let of = |list: &[(&str, &str)]| list.iter().any(|(o, p)| *o == object && *p == prop);
+    of(WHOLE) || of(WHOLE_CARD)
 }
 
-/// Whether `object.prop` of a `vt` is one of [`WHOLE`] and in the type's catalog.
+/// The selector of a whole-visual target's entry: none, or the state the new card keeps its values in.
+fn whole_selector(object: &str, prop: &str) -> Value {
+    match WHOLE_CARD.contains(&(object, prop)) {
+        true => crate::visual_states::state_selector("default"),
+        false => Value::Null,
+    }
+}
+
+/// Whether `object.prop` of a `vt` is one of them and in the type's catalog.
 fn is_whole(vt: Option<&str>, object: &str, prop: &str) -> bool {
-    whole_prop(object, prop) && vt.is_some_and(|t| bicraft_visuals::property(t, object, prop).is_some())
+    whole_prop(object, prop)
+        && (vt == Some("cardVisual") || !WHOLE_CARD.contains(&(object, prop)))
+        && vt.is_some_and(|t| bicraft_visuals::property(t, object, prop).is_some())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1333,7 +1392,7 @@ fn container_item(
     ) {
         return Err(format!("{what}: {name} takes gradient, rules or field_value"));
     }
-    let selectors = vec![Value::Null];
+    let selectors = vec![whole_selector(&target.object, &target.prop)];
     let list = if target.whole {
         &mut ops.objects
     } else {
@@ -2266,18 +2325,12 @@ fn extract_whole(v: &Visual, list: &mut Vec<Value>) {
     let vt = v.visual_type.as_deref();
     let fam = family(vt);
     for (object, arr) in objects {
-        let Some(props) = arr
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|e| e.get("selector").is_none_or(Value::is_null))
-            .and_then(|e| e.get("properties"))
-            .and_then(Value::as_object)
-        else {
-            continue;
-        };
-        for (prop, val) in props {
-            if !is_whole(vt, object, prop) {
+        let entries = arr.as_array().into_iter().flatten().filter_map(|e| {
+            let props = e.get("properties").and_then(Value::as_object)?;
+            Some((e.get("selector").unwrap_or(&Value::Null), props))
+        });
+        for (selector, (prop, val)) in entries.flat_map(|(s, props)| props.iter().map(move |p| (s, p))) {
+            if !is_whole(vt, object, prop) || *selector != whole_selector(object, prop) {
                 continue;
             }
             let Some((rule, kind)) = decode_any(prop, val) else {

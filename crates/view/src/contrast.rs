@@ -1,7 +1,7 @@
 //! `GET /api/contrast/<page>`: a page of the latest snapshot drawn in high contrast by the
 //! renderer (`RenderOptions::high_contrast`, the palette of `report.render {high_contrast}`, the
 //! app's View › High-contrast colours and the PDF export), for the page's high-contrast option
-//! (docs/dev/view-snapshot.md, "High contrast"). The answer is JSON
+//! (docs/dev/interface.md, "The older HTML page"). The answer is JSON
 //! `{seq, page, asset, width, height, hits}`: the image is served at `/api/asset/<asset>` and the
 //! hit map (the renderer's, in report pixels) carries the `view.interact` action of a click and
 //! the tooltip rows, as a BIcraft visual's `drawing` does. A page is drawn once per snapshot; the
@@ -9,7 +9,7 @@
 //!
 //! `GET /api/drawn/<page>` answers the same for the page drawn in its own colours: page.html
 //! shows a report-page tooltip with it (the tooltip page under the hovered point, as the
-//! snapshot evaluated it after `view.interact {action: "tooltip"}`, docs/dev/view-snapshot.md), and
+//! snapshot evaluated it after `view.interact {action: "tooltip"}`, docs/dev/interface.md, "The older HTML page"), and
 //! each visual that reads from right to left with its part of it (docs/dev/right-to-left.md): every hit
 //! and plot names its `visual`.
 //!

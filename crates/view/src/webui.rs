@@ -1,4 +1,4 @@
-//! The browser app (docs/dev/webui.md): the shared egui UI of `crates/ui` in its browser shell,
+//! The browser app (docs/dev/interface.md, "Serving"): the shared egui UI of `crates/ui` in its browser shell,
 //! compiled to WebAssembly (`apps/bicraft-web`), served under `/app/` by `bicraft-cli view` and,
 //! per workspace, by `bicraft-cli serve` (`/w/<id>/view/app/`), next to the HTML page.
 //!
@@ -90,7 +90,7 @@ pub fn with_embed_origins(page: &str, origins: &[String]) -> String {
 
 /// The answer of an app route in a build without the app.
 pub const NOT_BUNDLED: &str = "This bicraft was built without the browser app. Build it with \
-     `cargo xtask webui`, then build bicraft with BICRAFT_WEBUI_DIR set (docs/dev/webui.md); the HTML \
+     `cargo xtask webui`, then build bicraft with BICRAFT_WEBUI_DIR set (docs/dev/interface.md); the HTML \
      viewer is one level up.\n";
 
 /// The app's static files, as served under `app/`; its parts are under `app/parts/`.
@@ -127,12 +127,6 @@ pub fn write_to_app(stream: &mut impl Write, location: &str) {
 /// The sizes of the embedded files: (JavaScript, WebAssembly) uncompressed, then both gzip-ed.
 pub fn sizes() -> (usize, usize, usize) {
     (JS.len, WASM.len, JS.gz.len().saturating_add(WASM.gz.len()))
-}
-
-fn hex32(t: &str) -> bool {
-    t.len() == 32
-        && t.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// `boot.js`'s entity tag.
@@ -177,7 +171,7 @@ pub fn app_page(interact_token: Option<&str>, open_token: Option<&str>, view_id:
         ("bicraft-open-token", open_token),
         ("bicraft-view-id", view_id),
     ] {
-        if let Some(v) = value.filter(|v| hex32(v)) {
+        if let Some(v) = value.filter(|v| bicraft_env::encode::is_hex(v, 32)) {
             page = page.replacen(
                 &format!(r#"<meta name="{name}" content="">"#),
                 &format!(r#"<meta name="{name}" content="{v}">"#),
@@ -192,7 +186,7 @@ pub fn app_page(interact_token: Option<&str>, open_token: Option<&str>, view_id:
 /// --control`, [`crate::control`]): the app then takes the relayed requests and posts its replies
 /// with it. Anything but 32 lowercase hex digits leaves the slot empty (no relay).
 pub fn with_control(page: &str, token: &str) -> String {
-    if !hex32(token) {
+    if !bicraft_env::encode::is_hex(token, 32) {
         return page.to_string();
     }
     page.replacen(
@@ -503,10 +497,13 @@ mod tests {
             bicraft_parts::TEMPLATES,
             bicraft_parts::BASEMAP,
             bicraft_parts::PLACES,
+            bicraft_parts::GEONAMES,
             bicraft_parts::REGIONS,
+            bicraft_parts::EMOJI,
         ]
         .into_iter()
         .chain(bicraft_parts::CALIBRI_FACES)
+        .chain(bicraft_parts::OFFICE_FACES.into_iter().flatten())
         {
             assert!(
                 file(part, None, None, None).is_none(),

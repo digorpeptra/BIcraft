@@ -14,7 +14,7 @@ use crate::visual_languages_tests::{compare, node};
 type Case = (String, &'static str, Value, f64, f64);
 
 fn case(name: &str, rows: Value, options: Value) -> Case {
-    let input = json!({"rows": rows, "names": ["Channel", "Sales"], "formats": ["", "#,0"],
+    let input = json!({"rows": rows, "names": ["Channel", "Sales", "Region", "Year"], "formats": ["", "#,0"],
         "options": options, "lang": "en", "locale": "en-US", "theme": {"colors": []}});
     (format!("ring_{name}"), "ring", input, 460.0, 300.0)
 }
@@ -28,6 +28,42 @@ fn shares() -> Value {
         ["Phone", 41],
         ["Post", 3]
     ])
+}
+
+/// Sales of each channel by region, and by year: a ring around the ring, and small multiples.
+fn split(years: &[&str]) -> Value {
+    let mut l = Vec::new();
+    for (i, c) in ["Shops", "Web", "Export", "Fairs", "Phone"].iter().enumerate() {
+        for (j, r) in ["North", "South", "Islands"].iter().enumerate().take(3 - i % 2) {
+            let v = (i * 31 + j * 47) % 83 + 9 * (5 - i);
+            match years {
+                [] => l.push(json!([c, v, r])),
+                _ => l.extend(
+                    years
+                        .iter()
+                        .enumerate()
+                        .map(|(y, n)| json!([c, v + y * (i + 3), r, n])),
+                ),
+            }
+        }
+    }
+    Value::Array(l)
+}
+
+/// The same without regions.
+fn by_year(years: usize) -> Value {
+    let of = |y: usize| {
+        let skipped = move |i: &usize| (i + y) % 7 != 6;
+        (0..6).filter(skipped).map(move |i| {
+            json!([
+                format!("Channel {i}"),
+                (i * 37 + y * 11) % 41 + 3,
+                null,
+                format!("{}", 2000 + y)
+            ])
+        })
+    };
+    (0..years).flat_map(of).collect()
 }
 
 /// Every case, wide, then dark and narrow.
@@ -89,8 +125,7 @@ pub(crate) fn cases() -> Vec<Case> {
         case(
             "largest_numbers",
             json!([["Shops", 8e307], ["Web", 4e307], ["Export", 4e307]]),
-            // (JavaScript writes a number past 10^21 with an exponent)
-            json!({"middle": false}),
+            json!({}),
         ),
         case("nothing", json!([["Shops", -5], ["Web", null]]), json!({})),
         case(
@@ -102,6 +137,33 @@ pub(crate) fn cases() -> Vec<Case> {
             "off",
             shares(),
             json!({"showLabels": false, "middle": false, "innerRadius": 2}),
+        ),
+        case("around", split(&[]), json!({})),
+        case(
+            "around_inside",
+            split(&[]),
+            json!({"labelPlace": "inside", "labelFigures": "both", "maxParts": 3, "innerRadius": 20}),
+        ),
+        case(
+            "around_legend",
+            split(&[]),
+            json!({"labelPlace": "legend", "corner": 40, "gap": 3, "sort": "data"}),
+        ),
+        case("years", by_year(4), json!({})),
+        case(
+            "years_six",
+            by_year(6),
+            json!({"maxParts": 4, "middleFigure": "largest", "stylePreset": "bold"}),
+        ),
+        case(
+            "years_many",
+            by_year(60),
+            json!({"labelPlace": "legend", "legendPosition": "Top"}),
+        ),
+        case(
+            "years_around",
+            split(&["2024", "2025"]),
+            json!({"innerRadius": 30}),
         ),
     ];
     let mut more = Vec::new();
@@ -123,6 +185,12 @@ pub(crate) fn cases() -> Vec<Case> {
     lit["options"] = json!({});
     lit["fills"] = json!({"colors.default": ["#112233", null, "#445566"]});
     more.push(("ring_highlighted".into(), "ring", lit, w, h));
+    let (_, _, mut around, w, h) = case("", split(&["2024", "2025"]), json!({"styleDirection": "rtl"}));
+    let half = around["rows"].as_array().unwrap().iter().enumerate();
+    around["highlights"] = half
+        .map(|(i, r)| if i % 3 == 0 { r[1].clone() } else { Value::Null })
+        .collect();
+    more.push(("ring_around_highlighted_turned".into(), "ring", around, w, h));
     l.extend(more);
     l
 }
@@ -211,12 +279,28 @@ fire(parts(element)[1], "click");
 r.click = host.sel.map(function (s) { return s.k; });
 fire(parts(element)[0], "keydown", { key: "Enter" });
 r.key = host.sel.map(function (s) { return s.k; });
+fire(parts(element)[2], "click");
+r.other = host.sel.map(function (s) { return s.k; });
+r.lit = parts(element).map(function (p) { return p.attrs.opacity || "1"; });
+fire(parts(element)[0], "click");
 r.faded = parts(element).map(function (p) { return p.attrs.opacity || "1"; });
 r.cards = v.getFormattingModel().cards.map(function (k) { return k.uid; });
 var hEl = new El("div"), hh = makeHost("fr-FR", true); hh.cats = cats;
 PLUGIN.create({ element: hEl, host: hh }).update({ dataViews: [dataView(cats, sales())], viewport: { width: 460, height: 300 } });
 r.contrast = parts(hEl).map(function (p) { return p.attrs.fill.indexOf("url(") === 0; });
 r.french = parts(hEl)[0].attrs["aria-label"];
+// a ring around the ring, for each of two years
+var of = [], at = [], year = [], sum = [];
+["Shops", "Web"].forEach(function (c, i) { ["North", "South"].forEach(function (g, j) { [2024, 2025].forEach(function (y, k) { of.push(c); at.push(g); year.push(y); sum.push(10 + 5 * i + 2 * j + k); }); }); });
+var four = [col("Channel", "category", of), col("Region", "around", at), col("Year", "multiples", year)];
+var aEl = new El("div"), ah = makeHost("en-US"); ah.cats = four;
+PLUGIN.create({ element: aEl, host: ah }).update({ dataViews: [dataView(four, [col("Sales", "value", sum, "0")])], viewport: { width: 640, height: 300 } });
+r.rings = parts(aEl).map(function (p) { return p.attrs["aria-label"]; }).slice(0, 4);
+r.count = parts(aEl).length;
+fire(parts(aEl)[0], "click");
+r.ring = ah.sel.map(function (s) { return s.k; });
+fire(parts(aEl).filter(function (p) { return /Region: South/.test(p.attrs["aria-label"]); })[0], "click");
+r.around = ah.sel.map(function (s) { return s.k; });
 require("fs").writeFileSync(process.argv[2], JSON.stringify(r));
 "##;
 
@@ -244,15 +328,23 @@ fn the_packaged_ring_is_read_and_selected() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let got: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
     let want = json!({
-        "landing": ["BIcraft Ring", "Add fields to Category and Value to draw this visual."],
+        "landing": ["BIcraft Ring", "No data yet. This visual is drawn from fields in Category and Value."],
         "labels": ["Channel: Shops, Sales: 46, Share of the total: 46.0%",
                    "Channel: Web, Sales: 34, Share of the total: 34.0%",
-                   "Channel: Other (2), Sales: 20, Share of the total: 20.0%"],
+                   "Channel: Other (2), Sales: 20, Share of the total: 20.0%, Export: 12, Fairs: 8"],
         "click": ["Web"], "key": ["Shops"], "faded": ["1", "0.4", "0.4"],
+        // (Other selects the categories it adds up)
+        "other": ["Export", "Fairs"], "lit": ["0.4", "0.4", "1"],
         "cards": ["ring", "idBars", "idFills", "idEdges", "idTitle", "idValues", "idNames", "idGround", "idAccent",
                   "idIcons", "idTitleZone", "idLegendZone", "idChartZone", "idNoticeZone", "colors", "labels", "middle", "legend", "style"],
         "contrast": [false, true, true, true],
-        "french": "Channel: Shops, Sales: 46, Part du total: 46,0%"
+        "french": "Channel: Shops, Sales: 46, Part du total: 46,0%",
+        // (a category before those around it, in each year)
+        "rings": ["Year: 2024, Channel: Web, Sales: 32, Share of the total: 59.3%",
+                  "Year: 2024, Channel: Shops, Sales: 22, Share of the total: 40.7%",
+                  "Year: 2024, Channel: Web, Region: South, Sales: 17, Share of the total: 31.5%",
+                  "Year: 2024, Channel: Web, Region: North, Sales: 15, Share of the total: 27.8%"],
+        "count": 12, "ring": ["Web|North|2024", "Web|South|2024"], "around": ["Web|South|2024"]
     });
     assert_eq!(got, want, "{got:#}");
 }

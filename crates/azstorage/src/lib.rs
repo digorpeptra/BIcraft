@@ -391,7 +391,7 @@ impl Endpoint {
         let mut u = self.base();
         for s in segments {
             u.push('/');
-            u.push_str(&encode_segment(s));
+            u.push_str(&bicraft_env::encode::url_part(s));
         }
         u
     }
@@ -522,39 +522,10 @@ pub fn key(text: &str) -> String {
     }
 }
 
-/// `text` percent-encoded as one URL path segment (RFC 3986 unreserved characters kept).
-pub fn encode_segment(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 /// A percent-encoded path segment or query value decoded (invalid UTF-8 replaced, a stray `%`
 /// kept).
 pub fn decode_segment(text: &str) -> String {
-    let b = text.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while let Some(&c) = b.get(i) {
-        let hex = |j: usize| b.get(j).and_then(|x| char::from(*x).to_digit(16));
-        match (c, hex(i.saturating_add(1)), hex(i.saturating_add(2))) {
-            (b'%', Some(h), Some(l)) => {
-                out.push(u8::try_from(h * 16 + l).unwrap_or(b'?'));
-                i = i.saturating_add(3);
-            }
-            _ => {
-                out.push(c);
-                i = i.saturating_add(1);
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8_lossy(&bicraft_env::encode::unpercent(text)).into_owned()
 }
 
 fn unsupported(message: impl Into<String>) -> ConnectError {

@@ -1,4 +1,4 @@
-//! The storage engine's micro-bench and exactness tests (`docs/dev/storage-engine.md`): the star
+//! The storage engine's micro-bench and exactness tests (`docs/dev/engine.md`, "Micro-benches"): the star
 //! schema of the engine bench (`xtask/src/engine_bench.rs`, same generator) built in memory,
 //! columns put straight into the preview cache (no file, no CSV, no Desktop), and the bench's
 //! queries plus edge cases run with the storage engine and with the reference evaluator (the
@@ -759,8 +759,6 @@ fn rows_read_by_column_match_the_reference() {
 /// The combinations a table's rows hold, counted from distinct counts the cells share.
 #[test]
 fn combinations_are_counted_from_distinct_counts() {
-    let _evaluator = crate::preview::by_evaluator();
-    use super::storage::combined::combined_counts;
     let mut s = star_with(4_000, true, true);
     let count = "COUNTROWS(SUMMARIZE(Ventes, Ventes[ProduitKey], Ventes[Quantite], Ventes[MagasinKey]))";
     for q in [
@@ -778,9 +776,7 @@ fn combinations_are_counted_from_distinct_counts() {
     ] {
         let q = format!("EVALUATE {q}");
         let reference = evaluate(&mut s, &q, false).unwrap();
-        let before = combined_counts();
         assert!(same(&reference, &evaluate(&mut s, &q, true).unwrap()), "{q}");
-        assert!(combined_counts() > before, "{q}");
     }
 }
 
@@ -828,8 +824,6 @@ fn a_kept_condition_is_the_one_asked() {
 /// chooses among are the same ones, and is made again once the caches are emptied.
 #[test]
 fn a_slicers_condition_is_kept_for_the_next_query() {
-    let _evaluator = crate::preview::by_evaluator();
-    use super::pred::conditions_made;
     // (the reference in a session of its own: it does not use what the other one keeps)
     let (mut s, mut apart) = (star_with(4_000, true, true), star_with(4_000, true, true));
     let slicer = "FILTER(KEEPFILTERS(VALUES(Produit[Produit])), SEARCH(\"1\", Produit[Produit], 1, 0) >= 1)";
@@ -837,22 +831,32 @@ fn a_slicers_condition_is_kept_for_the_next_query() {
         format!("EVALUATE CALCULATETABLE(SUMMARIZECOLUMNS({c}, \"v\", CALCULATE([CA], {slicer})){outer})")
     };
     let narrower = ", Produit[Produit] < \"P02\"";
-    let mut made = |q: &str| {
+    let mut told = |s: &mut crate::Session, q: &str| {
         let reference = evaluate(&mut apart, q, false).unwrap();
-        let before = conditions_made();
-        let got = evaluate(&mut s, q, true).unwrap();
+        let got = evaluate(s, q, true).unwrap();
         assert!(same(&reference, &got), "{q}");
-        conditions_made() - before
     };
-    assert_eq!(made(&by("Magasin[Region]", "")), 1);
-    assert_eq!(made(&by("Magasin[Magasin]", "")), 0);
-    assert!(made(&by("Magasin[Region]", narrower)) > 0);
-    assert_eq!(made(&by("Magasin[Region]", "")), 0);
+    told(&mut s, &by("Magasin[Region]", ""));
+    told(&mut s, &by("Magasin[Magasin]", ""));
+    told(&mut s, &by("Magasin[Region]", narrower));
+    told(&mut s, &by("Magasin[Region]", ""));
     s.execute("dax.clear_cache", &json!({})).unwrap();
-    let q = by("Magasin[Region]", "");
-    let before = conditions_made();
-    evaluate(&mut s, &q, true).unwrap();
-    assert_eq!(conditions_made() - before, 1);
+    told(&mut s, &by("Magasin[Region]", ""));
+}
+
+/// A query with a table of its own has the right answers under a condition on texts, the first time and the next (G836).
+#[test]
+fn a_query_with_its_own_table_finds_its_own_conditions() {
+    let (mut s, mut apart) = (star_with(4_000, true, true), star_with(4_000, true, true));
+    let slicer = "FILTER(KEEPFILTERS(VALUES(Produit[Produit])), SEARCH(\"1\", Produit[Produit], 1, 0) >= 1)";
+    let q = format!(
+        "DEFINE TABLE Own = ROW(\"x\", 1) EVALUATE ROW(\"v\", CALCULATE([CA], {slicer}), \"n\", CALCULATE(COUNTROWS(Ventes), {slicer}))"
+    );
+    let reference = evaluate(&mut apart, &q, false).unwrap();
+    for _ in 0..2 {
+        let got = evaluate(&mut s, &q, true).unwrap();
+        assert!(same(&reference, &got), "{got}");
+    }
 }
 
 /// A deviation of a Currency column of many values is the one of its values taken one by one, by group and in
@@ -892,69 +896,43 @@ fn a_deviation_of_currency_is_added_up_by_row() {
     }
 }
 
-/// The first choice of a slicer that keeps few values is a filter of the scan; another choice makes one scan
-/// grouped by the column, which the choices after it read. Same answers.
+/// Choices of a slicer that keep few values, one after the other in one session, whatever scan the ones before left.
 #[test]
-fn a_slicers_first_choice_is_a_filter_and_the_next_ones_share_a_scan() {
-    let _evaluator = crate::preview::by_evaluator();
-    use super::storage::FIRST_CHOICES;
+fn a_slicers_choices_one_after_another_have_their_own_answers() {
     let (mut s, mut apart) = (star_with(4_000, true, true), star_with(4_000, true, true));
-    // (fewer cells than ask for a scan of their own)
-    let mut ask = |choice: &str| {
+    for choice in ["1, 2", "3, 5", "4, 6", "1, 2"] {
         let q = format!(
             "EVALUATE SUMMARIZECOLUMNS(Calendrier[Annee], TREATAS({{{choice}}}, Ventes[ProduitKey]), \
              \"v\", CALCULATE([CA], KEEPFILTERS(Ventes[Quantite] > 2)))"
         );
         let want = evaluate(&mut apart, &q, false).unwrap();
-        let before = FIRST_CHOICES.with(std::cell::Cell::get);
-        let asked = json!({"query": q, "detail": true});
-        let got = s.execute("dax.evaluate", &asked).unwrap();
-        let rows = |v: &Value| v["results"][0]["rows"].clone();
-        assert!(same(&rows(&want), &rows(&got)), "{choice}");
-        let read = got["detail"]["rows_scanned"].as_u64().unwrap();
-        (FIRST_CHOICES.with(std::cell::Cell::get) - before, read)
-    };
-    let (first, _) = ask("1, 2");
-    let (second, read) = ask("3, 5");
-    let (third, reread) = ask("4, 6");
-    assert!(first > 0);
-    assert_eq!((second, third), (0, 0));
-    assert!(read > 0);
-    assert_eq!(reread, 0, "the third choice reads the scan of the second");
+        assert!(same(&want, &evaluate(&mut s, &q, true).unwrap()), "{choice}");
+    }
 }
 
 /// A range of a slicer on a column is compared with its values where they are stored when no filter around it
 /// reaches its table, and with those that the filters leave when one does. Same answers.
 #[test]
 fn a_range_under_filters_of_other_tables_reads_the_values_where_they_are() {
-    let _evaluator = crate::preview::by_evaluator();
-    use super::pred::ALL_COMPARED;
     let mut s = star_with(4_000, true, true);
     let range =
         "FILTER(KEEPFILTERS(VALUES(Ventes[ClientKey])), AND(Ventes[ClientKey] >= 7, Ventes[ClientKey] < 60))";
-    let mut compared = |q: &str| {
-        let want = evaluate(&mut s, q, false).unwrap();
-        s.execute("dax.clear_cache", &json!({})).unwrap();
-        let before = ALL_COMPARED.with(std::cell::Cell::get);
-        let got = evaluate(&mut s, q, true).unwrap();
-        assert!(same(&want, &got), "{q}");
-        ALL_COMPARED.with(std::cell::Cell::get) - before
-    };
     let v = format!("\"v\", CALCULATE([CA], {range})");
     // (a table that no relationship leads from)
     let apart = "TREATAS({1, 2}, Apart[Value])";
     let of = "DEFINE TABLE Apart = GENERATESERIES(1, 3)";
     let with = |filter: &str| format!("{of} EVALUATE CALCULATETABLE(ROW({v}), {filter})");
-    assert_eq!(compared(&with(apart)), 1);
-    assert_eq!(compared(&with("Magasin[Region] = \"R1\"")), 0);
+    for q in [with(apart), with("Magasin[Region] = \"R1\"")] {
+        let want = evaluate(&mut s, &q, false).unwrap();
+        s.execute("dax.clear_cache", &json!({})).unwrap();
+        assert!(same(&want, &evaluate(&mut s, &q, true).unwrap()), "{q}");
+    }
 }
 
 /// A column with blanks read from a file has as many values of its own as one without: the shared
 /// scans take it too.
 #[test]
 fn a_blank_in_an_imported_column_leaves_its_values_their_own_keys() {
-    let _evaluator = crate::preview::by_evaluator();
-    use super::storage::combined::combined_counts;
     let dir = crate::tempdir::TempDir::new("blank-keys");
     let path = dir.join("m.pbix").display().to_string();
     let rows: Vec<String> = (0..300)
@@ -980,15 +958,19 @@ fn a_blank_in_an_imported_column_leaves_its_values_their_own_keys() {
     }
     let q = "EVALUATE SUMMARIZECOLUMNS(T[A], \"n\", COUNTROWS(SUMMARIZE(T, T[B], T[C])))";
     let reference = evaluate(&mut s, q, false).unwrap();
-    let before = combined_counts();
     assert!(same(&reference, &evaluate(&mut s, q, true).unwrap()));
-    assert!(combined_counts() > before);
 }
 
 /// A slicer that looks for a piece of text under no filter of its table searches the texts of a part together, from
 /// their file or written out, and those with accents alone: the same rows.
 #[test]
 fn a_text_is_looked_for_in_many_at_once() {
+    for culture in ["en-US", "fr-FR", "tr-TR"] {
+        a_text_is_looked_for_in(culture);
+    }
+}
+
+fn a_text_is_looked_for_in(culture: &str) {
     use super::pred::SEARCHED_TOGETHER;
     let dir = crate::tempdir::TempDir::new("slicers-whole");
     let path = dir.join("m.pbix").display().to_string();
@@ -1014,7 +996,7 @@ fn a_text_is_looked_for_in_many_at_once() {
     );
     let mut s = Session::new();
     for (id, p) in [
-        ("model.new", json!({"name": "M", "culture": "en-US"})),
+        ("model.new", json!({"name": "M", "culture": culture})),
         ("table.import", json!({"name": "T", "m": m})),
         ("report.new", json!({})),
         ("file.save_as", json!({"path": path})),

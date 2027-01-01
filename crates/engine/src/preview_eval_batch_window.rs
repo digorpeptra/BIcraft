@@ -1,4 +1,5 @@
-//! Windows run by the plan by blocks (`docs/dev/batch-evaluation.md`, "Windows"): the relations of all the rows that ask are put in
+//! Windows run by the plan by blocks (`docs/dev/engine.md`, "Windows"): the relations of all the rows that ask are
+//! put in
 //! order at once, within their partitions; the current rows are found by a join, by the values of a row around or by those the
 //! filters leave of a column; then each picks its rows by their places.
 //!
@@ -145,7 +146,7 @@ impl Run<'_, '_, '_> {
     fn arranged(&mut self, p: &Placed, rank: Option<bool>, f: &Rc<Frame>) -> Out<(Arranged, Rc<Frame>)> {
         let t = self.table(&p.table, f)?;
         let needs = self.outer(p.rows, |r, n| r.needs_clauses(p, &HashSet::new(), n));
-        let (inner, mut t) = self.opened(t, p.rows, f, &needs)?;
+        let (inner, mut t) = self.opened_alike(t, p.rows, f, &needs)?;
         let n = t.rel.n;
         let mut by: Vec<(Codes, usize)> = Vec::new();
         if t.count > 1 {

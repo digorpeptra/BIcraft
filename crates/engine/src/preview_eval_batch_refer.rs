@@ -1,5 +1,6 @@
 //! What the plan by blocks makes of the functions of dates, and of measures in a model that has calculation groups
-//! (`docs/dev/batch-evaluation.md`, "Dates" and "Calculation groups"): the first are tables of dates that filter, the second
+//! (`docs/dev/engine.md`, "Functions of dates" and "Calculation groups"): the first are tables of dates that filter,
+//! the second
 //! references, whose expressions are translated once, apart from who refers to them.
 //!
 //! Role: parse dax-expression measure
@@ -167,14 +168,15 @@ impl Planner<'_, '_, '_> {
 
     /// The place of the measure `def` among those referred to.
     pub(super) fn refer(&mut self, def: &Rc<MeasureDef>) -> usize {
-        let shown = self.shown;
-        let there = |r: &Referred| Rc::ptr_eq(&r.def, def) && r.shown == shown;
+        let (shown, pairs) = (self.shown, self.pairs);
+        let there = |r: &Referred| Rc::ptr_eq(&r.def, def) && r.shown == shown && r.pairs == pairs;
         if let Some(k) = self.items.iter().position(there) {
             return k;
         }
         self.items.push(Referred {
             def: Rc::clone(def),
             shown,
+            pairs,
             written: Vec::new(),
         });
         self.items.len().saturating_sub(1)
@@ -188,7 +190,8 @@ impl Planner<'_, '_, '_> {
             if at >= REFERRED.get() {
                 return undone("measures under too many calculation items");
             }
-            let (def, shown) = (Rc::clone(&r.def), r.shown);
+            let (def, shown, pairs) = (Rc::clone(&r.def), r.shown, r.pairs);
+            let around = std::mem::replace(&mut self.pairs, pairs);
             let mut of: Vec<(Which, Option<Rc<Expr>>)> = Vec::new();
             for (gi, g) in self.eng.groups.iter().enumerate() {
                 for a in g.every() {
@@ -217,6 +220,7 @@ impl Planner<'_, '_, '_> {
                 let made = self.apart(x.as_deref(), Some(&def), shown, settled.unwrap_or(0))?;
                 written.push((which, made));
             }
+            self.pairs = around;
             if let Some(r) = self.items.get_mut(at) {
                 r.written = written;
             }
@@ -264,7 +268,8 @@ impl Planner<'_, '_, '_> {
             Ok(x) => Ok(Written::Made(x)),
             Err(Stop::Refused(why)) => Ok(Written::Refused(why)),
             Err(Stop::Failed(f)) if super::super::super::storage::blocks::stops(&f) => Err(Stop::Failed(f)),
-            Err(Stop::Failed(_)) => Ok(Written::Refused("a calculation item the evaluator refuses")),
+            // (told where it is evaluated, if it is)
+            Err(Stop::Failed(f)) => Ok(Written::Failed(f)),
         }
     }
 

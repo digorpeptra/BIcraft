@@ -17,7 +17,7 @@
 //! Role: parse value type
 
 use base64::Engine;
-use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue};
+use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue, ticks_below};
 use serde_json::Value;
 
 /// The base of a type name: lower case, the name before `(`, with `with time zone` kept apart.
@@ -117,6 +117,7 @@ pub fn value(cell: &Value, ty: RemoteType) -> Result<RemoteValue, String> {
                 day,
                 millis,
             }
+            .finer(ticks_below(clock))
         }
         RemoteType::DateTimeZone => {
             let (d, rest) = t.split_once(' ').ok_or_else(bad)?;
@@ -137,10 +138,12 @@ pub fn value(cell: &Value, ty: RemoteType) -> Result<RemoteValue, String> {
                 millis,
                 offset_minutes,
             }
+            .finer(ticks_below(clock))
         }
         RemoteType::Time => RemoteValue::Time {
             millis: time(t).ok_or_else(bad)?,
-        },
+        }
+        .finer(ticks_below(t)),
         RemoteType::Binary => {
             if t.len() > MAX_BINARY_TEXT {
                 return Err("a varbinary value is larger than 64 MiB".into());
@@ -283,6 +286,7 @@ mod tests {
                 day: 5,
                 millis: 37_230_123
             }
+            .finer(4567)
         );
         assert_eq!(
             v(json!("2026-01-05 10:20:30.500 -05:30"), RemoteType::DateTimeZone).unwrap(),

@@ -1,4 +1,4 @@
-// BIcraft Waterfall+ (docs/formats/chart-pack.md "Waterfall+"): a running total drawn step by
+// BIcraft Waterfall+ (docs/formats/waterfall-gauge.md "Waterfall+"): a running total drawn step by
 // step, each step a bar floating from the total before it to the total after it, with subtotal
 // bars (after each group of the group role, after a row whose subtotal flag is set, or after
 // every N steps) and a final total; upright, lying, or lying as an income statement (every name
@@ -11,9 +11,10 @@
 // crates/render/src/chart_pack/waterfall.rs.
 "use strict";
 
-import { GRID_STYLES, Out, PAD, axisInk, cellLabel, cellNum, cellText, compact, dressed, est, fit, fmtAuto, fmtFixed, gridLine, highlighted, legend, legendAside, legendFoot, legendPlace, legendRow, legendTitle, line, langOf, ownFormat, lookOfInput, optBool, optColor, optEnum, optNum, optNumOrNull, optionsOf, outlined, plotBack, Prim, r2, rect, rowsOf, shownOr, styledLine, text, textIn, unitText, linkInk, twoLines } from "./kit";
-import { TextOpts, domain, localNum, percentText, tickDecimals } from "./spec";
+import { FormatUnit, unitIn, GRID_STYLES, Out, PAD, axisInk, cellLabel, cellNum, cellText, compact, dressed, est, fit, fmtAuto, fmtFixed, gridLine, highlighted, legend, legendAside, legendFoot, legendPlace, legendRow, legendTitle, line, langOf, ownFormat, lookOfInput, optBool, optColor, optEnum, optNum, optNumOrNull, optionsOf, outlined, plotBack, Prim, r2, rect, rowsOf, shownOr, styledLine, text, textIn, linkInk, twoLines } from "./kit";
+import { TextOpts, domain, localNum, percentText } from "./spec";
 import { Look, bar, color, dim, minimal, mix, part, pushCard, valueLabel, bold, ledBy, seen, targetWidth, textW } from "./runtime/style";
+import { namedInks } from "./runtime/named";
 import { inked } from "./runtime/contrast";
 import { bandNames, every, everyTick, meets, titled } from "./runtime/room";
 import { word } from "./runtime/strings";
@@ -86,15 +87,6 @@ export function signed(v: number, s: string): string {
 export function pctText(p: number, lang?: string): string {
     const l = lang || "";
     return signed(p, percentText(localNum(fmtFixed(p * 100, 1), l), l));
-}
-
-/**
- * A value axis tick with `d` decimals, its digits grouped and its decimals marked by the
- * culture: `1,000.5` in English, `1 000,5` in French (a no-break space, as the runtime's
- * `formatNumber` groups them).
- */
-export function tickText(t: number, d: number, lang: string): string {
-    return localNum(fmtFixed(t, d), lang);
 }
 
 /** Whether a subtotal flag cell is set: true, a number other than 0, or a text other than "", "0", "false", "no", "non". */
@@ -273,8 +265,13 @@ function itemsOf(input: any, o: any, lang: string, most: number, cuts: Cut[]): I
     return items;
 }
 
+/** Whether a measure gives the steps their colour. */
+function ruled(input: any): boolean {
+    return !!input && !!input.fills && typeof input.fills === "object" && Object.keys(input.fills).some((f) => f.indexOf("colors.") === 0);
+}
+
 /** The fill of an item (a step's colour by sign from a measure, row by row, when one is bound). */
-function fillOf(input: any, k: Look, o: any, it: Item, statement: boolean): string {
+function fillOf(input: any, k: Look, o: any, it: Item, statement: boolean, byName: (label: string, other: string) => string): string {
     // a statement keeps the colours for what goes up and down
     const total = optColor(o, "totalFill", statement ? mix(k.label, k.surface, 0.42) : color(k, bold(k) ? 2 : 0));
     if (it.kind === "total") {
@@ -282,6 +279,11 @@ function fillOf(input: any, k: Look, o: any, it: Item, statement: boolean): stri
     }
     if (it.kind === "sub") {
         return optColor(o, "subtotalFill", statement ? total : mix(total, "#FFFFFF", 0.35));
+    }
+    // a step named has its colour however the others are coloured, but where a measure gives each its own
+    const own = byName(it.label, "");
+    if (own !== "" && !ruled(input)) {
+        return own;
     }
     const by = o.colorBy;
     if (by === "category") {
@@ -299,9 +301,16 @@ function fillOf(input: any, k: Look, o: any, it: Item, statement: boolean): stri
     return it.value >= 0 ? optColor(o, "increaseFill", bold(k) ? color(k, 0) : seen(k, INCREASE)) : optColor(o, "decreaseFill", bold(k) ? color(k, 1) : seen(k, DECREASE));
 }
 
-/** Bar `p` of item `it`: a fall is hatched in high contrast, where a rise is plain (`lit`: its highlighted part tells). */
-function fall(p: Prim, it: Item, lit: boolean): Prim {
-    return it.kind === "step" && it.value < 0 && !lit ? inked(p, "hatch", 1) : p;
+/** Bar `p` of item `it` in high contrast: a fall is hatched, where a rise is plain; coloured by category each has its own hatching, coloured by a rule those under its value have one (`lit`: its highlighted part tells). */
+function fall(p: Prim, o: any, it: Item, lit: boolean): Prim {
+    if (it.kind !== "step" || lit) {
+        return p;
+    }
+    if (o.colorBy === "category") {
+        return inked(p, "hatch", it.index);
+    }
+    const under = o.colorBy === "rule" ? optNum(o, "ruleValue", -MAX_ABS, MAX_ABS, 0) : 0;
+    return it.value < under ? inked(p, "hatch", 1) : p;
 }
 
 /**
@@ -352,7 +361,7 @@ function labelOf(input: any, it: Item, mode: string, lang: string, t: TextOpts, 
     const own = ownFormat(input, FIRST_MEASURE + it.measure, it.row);
     const f = own !== null ? own : formatAt(input, FIRST_MEASURE + it.measure);
     // the Data labels card's display units and decimals, when set, over the field's format
-    const num = unitText(t, it.value, maxAbs, lang, fmtNum(it.value, f, lang));
+    const num = new FormatUnit(f, lang).label(t, it.value, maxAbs, fmtNum(it.value, f, lang));
     const value = it.kind === "step" ? signed(it.value, num) : num;
     const share = mode !== "value" && it.kind === "step" && it.start !== 0 ? pctText(it.value / Math.abs(it.start), lang) : "";
     return { value: mode === "percent" && share !== "" ? "" : value, share };
@@ -381,8 +390,7 @@ function hitOf(it: Item, i: number, prim: number): any {
 /** The legend's items where a colour tells a rise from a fall (not one by category or by rule, nor set by a measure row by row): the kinds of bar there are, their colours and what tells them apart in high contrast (0: plain, 1: a fall's hatching). */
 function legendItems(input: any, k: Look, o: any, items: Item[], lang: string, statement: boolean): { names: string[]; colors: string[]; inks: number[] } {
     const out: { names: string[]; colors: string[]; inks: number[] } = { names: [], colors: [], inks: [] };
-    const fills = input && input.fills && typeof input.fills === "object" ? Object.keys(input.fills).filter((f) => f.indexOf("colors.") === 0) : [];
-    if (o.colorBy === "category" || o.colorBy === "rule" || fills.length > 0) {
+    if (o.colorBy === "category" || o.colorBy === "rule" || ruled(input)) {
         return out;
     }
     const totals = items.filter((i) => i.kind !== "step");
@@ -394,7 +402,8 @@ function legendItems(input: any, k: Look, o: any, items: Item[], lang: string, s
     for (const [name, ink, item] of kinds) {
         if (item) {
             out.names.push(name);
-            out.colors.push(fillOf(input, k, o, item, statement));
+            // (the colour of the kind, not that of a step with one of its own)
+            out.colors.push(fillOf(input, k, o, item, statement, (_, other) => other));
             out.inks.push(ink);
         }
     }
@@ -420,6 +429,7 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
     const most = Math.min(Math.floor(Math.max((horizontal ? h - 48 : w - 60) / (statement ? row : LEAST), statement ? 3 : 8)), MAX_STEPS);
     const items = itemsOf(input, o, lang, most, cuts);
     k = ledBy(k, o.colorBy === "category" ? items.filter((i) => i.kind === "step").map((i) => i.label) : ["Increase", "Decrease", "Total"].map((s) => word(lang, s)));
+    const byName = namedInks(k);
     if (items.length === 0) {
         nothing(cuts, false);
         return out;
@@ -462,9 +472,9 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
     }
     const dom = domain(levels, true, optNumOrNull(o, "yStart"), optNumOrNull(o, "yEnd"), 5);
     const span = dom.hi - dom.lo > 0 ? dom.hi - dom.lo : 1;
-    const dec = tickDecimals(dom.step);
     const maxAbs = Math.max(Math.abs(dom.lo), Math.abs(dom.hi));
-    const ticks = dom.ticks.map((t) => unitText(ty, t, maxAbs, lang, tickText(t, dec, lang)));
+    const unit = unitIn(input, FIRST_MEASURE);
+    const ticks = dom.ticks.map((t) => unit.tick(ty, t, dom.step, maxAbs, false));
     const labels = items.map((it) => labelOf(input, it, mode, lang, tl, maxAbs));
     const n = items.length;
     let gutter = 0;
@@ -492,7 +502,7 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
     const { names, colors, inks } = legendItems(input, k, o, items, lang, statement);
     const lgTitle = legendTitle(input, 0);
     const listed = names.length > 0 && place !== "" && shownOr(tg, !statement);
-    const side = listed ? legendAside(out, k, place, lgTitle, names, colors, w, h, tg, "hatch", 0, "bar", inks) : 0;
+    const side = listed ? legendAside(out, input, k, place, lgTitle, names, colors, w, h, tg, "hatch", 0, "bar", inks) : 0;
     w -= side;
     const rowH = listed && side === 0 ? legendRow(k, tg) : 0;
     const below = place === "Bottom";
@@ -594,18 +604,18 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
             const b = yOf(it.end);
             const y = Math.min(a, b);
             const bh = Math.max(Math.abs(a - b), 1);
-            const fill = fillOf(input, k, o, it, statement);
+            const fill = fillOf(input, k, o, it, statement, byName);
             // its free end rounded: the top of a rise, the foot of a fall
             const sq = it.value >= 0 ? "b" : "t";
             const hit = hitOf(it, i, p.length);
             out.hits.push(hit);
             const mark = outlined(bar(k, cx - bw / 2, y, bw, bh, fill, sq), o, k);
-            p.push(fall(lit && it.kind === "step" ? inked(dim(mark), "empty") : mark, it, lit));
+            p.push(fall(lit && it.kind === "step" ? inked(dim(mark), "empty") : mark, o, it, lit));
             const hv = lit && it.kind === "step" ? part(it.value, it.hl) : null;
             if (hv !== null) {
                 const c = yOf(it.start + hv);
                 out.hits.push(Object.assign({}, hit, { prim: p.length }));
-                p.push(fall(outlined(bar(k, cx - bw / 2, Math.min(a, c), bw, Math.max(Math.abs(a - c), 1), fill, sq), o, k), it, false));
+                p.push(fall(outlined(bar(k, cx - bw / 2, Math.min(a, c), bw, Math.max(Math.abs(a - c), 1), fill, sq), o, k), o, it, false));
             }
             if (connectors && i + 1 < n) {
                 const ly = yOf(it.end);
@@ -701,17 +711,17 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
         const b = xOf(it.end);
         const x = Math.min(a, b);
         const bw = Math.max(Math.abs(a - b), 1);
-        const fill = fillOf(input, k, o, it, statement);
+        const fill = fillOf(input, k, o, it, statement, byName);
         const sq = it.value >= 0 ? "l" : "r";
         const hit = hitOf(it, i, p.length);
         out.hits.push(hit);
         const mark = outlined(bar(k, x, cy - bh / 2, bw, bh, fill, sq), o, k);
-        p.push(fall(lit && it.kind === "step" ? inked(dim(mark), "empty") : mark, it, lit));
+        p.push(fall(lit && it.kind === "step" ? inked(dim(mark), "empty") : mark, o, it, lit));
         const hv = lit && it.kind === "step" ? part(it.value, it.hl) : null;
         if (hv !== null) {
             const c = xOf(it.start + hv);
             out.hits.push(Object.assign({}, hit, { prim: p.length }));
-            p.push(fall(outlined(bar(k, Math.min(a, c), cy - bh / 2, Math.max(Math.abs(a - c), 1), bh, fill, sq), o, k), it, false));
+            p.push(fall(outlined(bar(k, Math.min(a, c), cy - bh / 2, Math.max(Math.abs(a - c), 1), bh, fill, sq), o, k), o, it, false));
         }
         if (connectors && i + 1 < n) {
             const lx = xOf(it.end);

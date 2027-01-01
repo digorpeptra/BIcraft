@@ -55,6 +55,8 @@ mod tempdir;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_edges;
+#[cfg(test)]
 mod tests_nested;
 
 use std::borrow::Cow;
@@ -260,9 +262,9 @@ pub enum Value {
     },
     /// Days since 1970-01-01.
     Date(i32),
-    /// Milliseconds since midnight.
+    /// Ticks of 100 ns since midnight.
     Time(i64),
-    /// Milliseconds since 1970-01-01T00:00 (UTC for [`ColumnType::DateTimeZone`]).
+    /// Ticks of 100 ns since 1970-01-01T00:00 (UTC for [`ColumnType::DateTimeZone`]).
     Timestamp(i64),
     Text(String),
     Bytes(Vec<u8>),
@@ -290,13 +292,10 @@ const MAGIC: &[u8; 4] = b"PAR1";
 /// (`crates/data/src/csvscan.rs`, `MIN_CHUNK`).
 const PARALLEL_BYTES: usize = 256 << 10;
 
-/// The threads one row group's columns are decoded on: the machine's parallelism, at most 32
+/// The threads one row group's columns are decoded on: those BIcraft may keep at work, at most 32
 /// (the CSV fast path's rule).
 fn threads() -> usize {
-    std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1)
-        .clamp(1, 32)
+    bicraft_env::threads::processors().min(32)
 }
 
 fn malformed(what: &str) -> Error {
@@ -638,6 +637,21 @@ impl<S: Source> Reader<S> {
         all.into_iter().map(|(_, c)| c).collect()
     }
 
+    /// The name of every column of the file, nested ones too, and the number its writer gave it.
+    pub fn numbers(&self) -> Vec<(&str, Option<i32>)> {
+        let mut out = Vec::new();
+        // the fields still to come of the groups passed: those of the root are the columns
+        let mut inside = 0i64;
+        for e in self.meta.schema.iter().skip(1) {
+            if inside == 0 {
+                out.push((e.name.as_str(), e.field_id));
+            }
+            inside = (inside - 1).max(0);
+            inside = inside.saturating_add(i64::from(e.num_children.unwrap_or(0).max(0)));
+        }
+        out
+    }
+
     /// The rows of each row group.
     pub fn groups(&self) -> &[usize] {
         &self.groups
@@ -735,7 +749,8 @@ impl<S: Source> Reader<S> {
         if parallel {
             // The columns charge one pool holding the budget's remaining total, so together they
             // hold no more text than the serial read would; what is left goes back after.
-            let pool = Arc::new(AtomicUsize::new(budget.left));
+            let own = || Arc::new(AtomicUsize::new(budget.left));
+            let pool = budget.shared.clone().unwrap_or_else(own);
             let with = (&self.caps, &self.pages);
             let work = |c: &Chunk<'_>| {
                 let (chunk, data) = c.data.as_ref()?;
@@ -772,7 +787,9 @@ impl<S: Source> Reader<S> {
                     *slot = work(c);
                 }
             }
-            budget.left = pool.load(Ordering::Relaxed);
+            if budget.shared.is_none() {
+                budget.left = pool.load(Ordering::Relaxed);
+            }
         } else {
             for c in &chunks {
                 let Some((chunk, data)) = &c.data else {

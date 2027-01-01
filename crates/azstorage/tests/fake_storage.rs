@@ -537,6 +537,7 @@ fn tables_list_every_page_and_type_the_entities() {
             day: 14,
             millis: 34_205_123
         }
+        .finer(4567)
     );
     // the other properties, in the answer's order, typed by their annotations
     let first = record(&customers.rows[0][3]);
@@ -546,13 +547,16 @@ fn tables_list_every_page_and_type_the_entities() {
     assert_eq!(first[2].1, RemoteValue::Logical(true));
     assert_eq!(first[3].1, RemoteValue::Double(4.5));
     assert!(matches!(
-        first[4].1,
-        RemoteValue::DateTime {
-            year: 2008,
-            month: 10,
-            day: 1,
-            ..
-        }
+        first[4].1.coarse(),
+        Some((
+            RemoteValue::DateTime {
+                year: 2008,
+                month: 10,
+                day: 1,
+                ..
+            },
+            2025
+        ))
     ));
     assert!(matches!(record(&customers.rows[1][3])[1].1, RemoteValue::Double(d) if d.is_nan()));
     // Learn's example entity

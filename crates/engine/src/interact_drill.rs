@@ -1,5 +1,5 @@
 //! The reader's drill, matrix expansion, drillthrough and report-page tooltips
-//! (`docs/dev/view-snapshot.md`, "Drill, drillthrough and page tooltips"). Like the rest of the
+//! (`docs/dev/interface.md`, "The state of a drill, a drillthrough and a page tooltip"). Like the rest of the
 //! interaction state, nothing here reaches the files on its own: the state is applied to the
 //! derived reports of [`Interactions::effective`] with the fields Power BI Desktop writes when it
 //! saves a drilled visual (the projections' `active` flags, `filterConfig` containers with
@@ -80,6 +80,9 @@ pub(crate) struct Hier {
 pub(crate) struct MExp {
     pub open: Vec<bool>,
     pub toggled: Vec<Vec<Value>>,
+    /// Levels under the last displayed one that the saved state lists too, collapsed: those that Collapse > All
+    /// hid (Desktop 2.161.851.0).
+    pub hidden: usize,
 }
 
 /// The drill state of one visual.
@@ -459,11 +462,12 @@ fn expansion_json(d: &Drill, e: &MExp) -> Value {
         .iter()
         .filter_map(|l| d.hier.levels.get(*l))
         .chain(
-            d.hier
-                .levels
-                .iter()
-                .skip(d.top)
-                .take(d.bottom.saturating_sub(d.top).saturating_add(1)),
+            d.hier.levels.iter().skip(d.top).take(
+                d.bottom
+                    .saturating_sub(d.top)
+                    .saturating_add(1)
+                    .saturating_add(e.hidden),
+            ),
         )
         .collect();
     let k = above.len();
@@ -602,13 +606,21 @@ pub(crate) fn apply(v: &mut Visual, d: &Drill) {
                 })
         };
         list.retain(|f| !ours(f));
-        list.extend(drill_containers(d, DRILL));
+        let named = |f: &Value, n: &str| f.get("name").and_then(Value::as_str) == Some(n);
+        for (i, mut f) in drill_containers(d, DRILL).into_iter().enumerate() {
+            // (the matrix's other axis is drilled too: a filter's name is the only one of the visual)
+            let name = f.get("name").and_then(Value::as_str).unwrap_or_default();
+            if list.iter().any(|x| named(x, name)) {
+                f["name"] = json!(format!("{DRILL}-{}-{i}", d.hier.role));
+            }
+            list.push(f);
+        }
     }
     if d.hier.matrix {
         // a matrix drilled into shows the member it drilled into as an expanded parent row
         let fresh = (!parents(d).is_empty()).then(|| MExp {
             open: vec![false; d.bottom.saturating_sub(d.top).saturating_add(1)],
-            toggled: Vec::new(),
+            ..MExp::default()
         });
         let entry = d.exp.as_ref().or(fresh.as_ref()).map(|e| expansion_json(d, e));
         let states = v
@@ -899,6 +911,11 @@ impl<'a> Destinations<'a> {
         }
     }
 
+    /// Whether the report has a drillthrough page.
+    pub(crate) fn drills(&self) -> bool {
+        !self.drillthrough.is_empty()
+    }
+
     /// The drillthrough pages a visual can reach: `(page, columns of the point that feed it)`.
     pub(crate) fn drillthrough_targets(&self, shown: &Visual) -> Vec<(&'a Page, Vec<usize>)> {
         self.drillthrough
@@ -1104,7 +1121,7 @@ pub(crate) fn expand_all(d: &mut Drill) -> Result<(), String> {
         let shown = d.bottom - d.top + 1;
         d.exp = Some(MExp {
             open: (0..shown).map(|i| i + 1 < shown).collect(),
-            toggled: Vec::new(),
+            ..MExp::default()
         });
     }
     Ok(())
@@ -1126,10 +1143,11 @@ pub(crate) fn current_exp(d: &Drill, shown: &Visual) -> MExp {
                 .filter(|p| p.len() > k)
                 .map(|p| p.into_iter().skip(k).collect())
                 .collect(),
+            hidden: 0,
         },
         _ => MExp {
             open: vec![false; n],
-            toggled: Vec::new(),
+            ..MExp::default()
         },
     }
 }
@@ -1167,6 +1185,7 @@ pub(crate) fn matrix(
         }
         d.bottom += 1;
         e.open.resize(d.bottom - d.top + 1, false);
+        e.hidden = e.hidden.saturating_sub(1);
         true
     };
     e.open.resize(shown_n(d), false);
@@ -1255,7 +1274,9 @@ pub(crate) fn matrix(
         if expand {
             while grow(d, &mut e) {}
         } else {
-            // Collapse > All leaves the levels under the top one inactive (Desktop 2.161.851.0)
+            // Collapse > All leaves the levels under the top one inactive, listed all the same
+            // (Desktop 2.161.851.0)
+            e.hidden = e.hidden.saturating_add(d.bottom - d.top);
             d.bottom = d.top;
         }
         let k = shown_n(d);
@@ -1401,28 +1422,49 @@ pub(crate) struct Captured {
     pub filters: Vec<Value>,
 }
 
-/// The drill state of visual `v` of `page` the session shows, as a bookmark holds it (`None`:
-/// not drilled by the reader).
+/// The drill state of visual `v` of `page` the session shows, as a bookmark holds it, both axes of a
+/// matrix (`None`: not drilled by the reader).
 pub(crate) fn capture(view: &Interactions, page: &str, v: &Visual) -> Option<Captured> {
-    let d = pick(view.drills.get(&(page.to_string(), v.name.clone()))?, None)?;
+    let ds = view.drills.get(&(page.to_string(), v.name.clone()))?;
+    if ds.is_empty() {
+        return None;
+    }
     let mut shown = v.clone();
-    apply(&mut shown, d);
-    let fields: Vec<Value> = projections(&shown, &d.hier.role)?
-        .iter()
-        .filter(|p| p.get("active").and_then(Value::as_bool) == Some(true))
-        .filter_map(|p| p.get("field").cloned())
-        .collect();
+    for d in ds {
+        apply(&mut shown, d);
+    }
     let mut active = Map::new();
-    active.insert(d.hier.role.clone(), Value::Array(fields));
-    let expansion = if d.hier.matrix && d.exp.is_some() {
+    let mut names: Vec<String> = Vec::new();
+    for d in ds {
+        let fields: Vec<Value> = projections(&shown, &d.hier.role)?
+            .iter()
+            .filter(|p| p.get("active").and_then(Value::as_bool) == Some(true))
+            .filter_map(|p| p.get("field").cloned())
+            .collect();
+        active.insert(d.hier.role.clone(), Value::Array(fields));
+    }
+    let expansion = if ds.iter().any(|d| d.hier.matrix && d.exp.is_some()) {
         shown.visual_extra.get("expansionStates").cloned()
     } else {
         None
     };
-    let filters = drill_containers(d, DRILL)
-        .into_iter()
-        .map(|f| {
-            json!({"name": f.get("name"), "type": "Categorical", "expression": f.get("field"),
+    let drilled = ds.iter().flat_map(|d| {
+        drill_containers(d, DRILL)
+            .into_iter()
+            .map(|f| (d.hier.role.clone(), f))
+    });
+    let filters = drilled
+        .map(|(role, f)| {
+            let mut name = f
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if names.contains(&name) {
+                name = format!("{DRILL}-{role}-{}", names.len());
+            }
+            names.push(name.clone());
+            json!({"name": name, "type": "Categorical", "expression": f.get("field"),
                    "filter": f.get("filter"), "howCreated": BOOKMARK_DRILL})
         })
         .collect();
@@ -1513,7 +1555,11 @@ fn from_container(v: &Visual, hier: &Hier, c: &Value) -> Option<Drill> {
         let n = d.bottom.saturating_sub(d.top).saturating_add(1);
         let mine = crate::preview::matrix_expansion(&shown, &hier.role, n);
         if mine.is_some() && mine != crate::preview::matrix_expansion(v, &hier.role, n) {
-            d.exp = mine.map(|(open, toggled)| MExp { open, toggled });
+            d.exp = mine.map(|(open, toggled)| MExp {
+                open,
+                toggled,
+                hidden: 0,
+            });
         }
     }
     (d != stored(v, hier)).then_some(d)
@@ -1533,31 +1579,39 @@ pub(crate) fn restore<'a>(
     for v in visuals {
         let key = (page.name.clone(), v.name.clone());
         let c = containers.and_then(|m| m.get(&v.name));
-        let role = c
+        let mut hiers: Vec<Hier> = Vec::new();
+        let roles = c
             .and_then(|c| c.pointer("/singleVisual/activeProjections"))
             .and_then(Value::as_object)
-            .and_then(|a| a.keys().next())
-            .map(String::as_str);
-        let hier = hierarchy(model, v, role).or_else(|| hierarchy(model, v, None));
-        let want = hier
-            .as_ref()
-            .and_then(|h| c.and_then(|c| from_container(v, h, c)));
+            .into_iter()
+            .flat_map(|a| a.keys().map(String::as_str))
+            .take(MAX_LEVELS)
+            .filter_map(|r| hierarchy(model, v, Some(r)));
+        for h in roles {
+            if !hiers.iter().any(|x| x.role.eq_ignore_ascii_case(&h.role)) {
+                hiers.push(h);
+            }
+        }
+        if hiers.is_empty() {
+            hiers.extend(hierarchy(model, v, None));
+        }
+        let mut want: Vec<Drill> = hiers.iter().filter_map(|h| from_container(v, h, c?)).collect();
         let before = view.drills.get(&key).cloned();
-        // the drill mode stays as it was (Desktop's bookmarks do not hold it)
-        let mode = before.as_ref().is_some_and(|ds| ds.iter().any(|d| d.mode));
-        match (want, hier) {
-            (Some(mut d), _) => {
-                d.mode = mode;
-                view.drills.insert(key.clone(), vec![d]);
+        // the drill mode stays as it was (Desktop's bookmarks do not hold it), on the axis it was on
+        let on = before.iter().flatten().find(|d| d.mode).map(|d| &d.hier.role);
+        if let Some(role) = on {
+            let same = |d: &Drill| d.hier.role.eq_ignore_ascii_case(role);
+            if !want.iter().any(same)
+                && let Some(h) = hierarchy(model, v, Some(role))
+            {
+                want.push(stored(v, &h));
             }
-            (None, Some(h)) if mode => {
-                let mut d = stored(v, &h);
-                d.mode = true;
-                view.drills.insert(key.clone(), vec![d]);
-            }
-            (None, _) => {
-                view.drills.remove(&key);
-            }
+            want.iter_mut().for_each(|d| d.mode = same(d));
+        }
+        if want.is_empty() {
+            view.drills.remove(&key);
+        } else {
+            view.drills.insert(key.clone(), want);
         }
         changed |= view.drills.get(&key) != before.as_ref();
     }

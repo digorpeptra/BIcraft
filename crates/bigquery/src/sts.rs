@@ -64,19 +64,6 @@ pub fn audience(text: &str) -> Result<String, String> {
     Ok(t.to_string())
 }
 
-/// A form value, percent-encoded.
-fn form(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 /// The form body of the exchange.
 pub fn body(audience: &str, billing: &str, entra: &str) -> String {
     let options = json!({ "userProject": billing }).to_string();
@@ -90,7 +77,7 @@ pub fn body(audience: &str, billing: &str, entra: &str) -> String {
         ("options", options.as_str()),
     ]
     .iter()
-    .map(|(k, v)| format!("{k}={}", form(v)))
+    .map(|(k, v)| format!("{k}={}", bicraft_env::encode::url_part(v)))
     .collect::<Vec<_>>()
     .join("&")
 }

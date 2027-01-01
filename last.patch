@@ -1,0 +1,44 @@
+diff --git a/crates/mcp/src/http.rs b/crates/mcp/src/http.rs
+index 406896d2a..e3d59218c 100644
+--- a/crates/mcp/src/http.rs
++++ b/crates/mcp/src/http.rs
+@@ -2373,9 +2373,7 @@ fn call(
+         return Err(busy("the workspace's queue is full; try again"));
+     }
+     // a question of theirs that went on beside the session is stopped with those that run on it
+-    if tools::cancels_queries(name, &args) {
+-        ops::stop_queries(state, id, who);
+-    }
++    let halted = tools::cancels_queries(name, &args).then(|| ops::stop_queries(state, id, who));
+     let queued_at = Instant::now();
+     let Ok(watch_stream) = stream.try_clone() else {
+         return Err(Reject::new(
+@@ -2625,6 +2623,15 @@ fn call(
+         workspace.last_used.store(state.now_ms(), Ordering::SeqCst);
+         watcher.finish();
+     });
++    // (those stopped before the session's own count are in it)
++    if let Some(halted) = halted
++        && let Some(running) = result.as_mut().and_then(|r| r.structured.get_mut("running"))
++        && running
++            .as_u64()
++            .is_some_and(|n| n < u64::try_from(halted).unwrap_or(0))
++    {
++        *running = json!(halted);
++    }
+     // (its caller stopped it: they are still told so)
+     let cancelled = cancel.load(Ordering::SeqCst) && !registered.stopped();
+     if let Some(took) = ran {
+diff --git a/crates/mcp/tests/http_viewer/held.rs b/crates/mcp/tests/http_viewer/held.rs
+index ddc77b7b4..3fdec34b1 100644
+--- a/crates/mcp/tests/http_viewer/held.rs
++++ b/crates/mcp/tests/http_viewer/held.rs
+@@ -123,7 +123,7 @@ fn a_question_stopped_as_it_gives_way_does_not_go_on() {
+         !shows("bicraft_tool_calls_queued 0")
+     });
+     let stop = json!({"command": "dax.cancel", "params": {}});
+-    ok(a, &t.editor, "run_command", stop);
++    assert_eq!(ok(a, &t.editor, "run_command", stop)["running"], 1);
+     until("the question went on", || shows("bicraft_concurrent_reads 0"));
+     let mut said = String::new();
+     let _ = long.read_to_string(&mut said);

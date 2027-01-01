@@ -264,28 +264,22 @@ pub fn cell(v: Value, ty: RemoteType) -> Result<RemoteValue, String> {
     })
 }
 
-/// An ISO 8601 date-time (`2026-12-15T09:30:05.1234567Z`) on UTC's clock, to the millisecond; a
+/// An ISO 8601 date-time (`2026-12-15T09:30:05.1234567Z`) on UTC's clock, to 100 ns; a
 /// value without an offset is read as UTC.
 pub fn iso_date(text: &str) -> Option<RemoteValue> {
-    let t = text.trim();
-    let ts = match t.parse::<jiff::Timestamp>() {
-        Ok(ts) => ts,
-        Err(_) => jiff::tz::TimeZone::UTC
-            .to_timestamp(t.parse::<jiff::civil::DateTime>().ok()?)
-            .ok()?,
-    };
-    let dt = jiff::tz::TimeZone::UTC.to_datetime(ts);
+    let dt = bicraft_locale::calendar::utc_clock(text)?;
     let (Ok(month), Ok(day)) = (u8::try_from(dt.month()), u8::try_from(dt.day())) else {
         return None;
     };
     let secs = i64::from(dt.hour()) * 3600 + i64::from(dt.minute()) * 60 + i64::from(dt.second());
     let millis = secs * 1000 + i64::from(dt.millisecond());
-    Some(RemoteValue::DateTime {
+    let whole = RemoteValue::DateTime {
         year: i32::from(dt.year()),
         month,
         day,
         millis: u32::try_from(millis).ok()?,
-    })
+    };
+    Some(whole.finer(u16::try_from(dt.subsec_nanosecond() % 1_000_000 / 100).unwrap_or(0)))
 }
 
 /// A JSON value as an M value: objects records, arrays lists, numbers whole numbers when they
@@ -377,6 +371,7 @@ mod tests {
                 day: 15,
                 millis: 34_205_123
             }
+            .finer(4567)
         );
         assert!(cell(json!("yesterday"), RemoteType::DateTime).is_err());
         assert_eq!(
@@ -391,5 +386,17 @@ mod tests {
             deep = json!([deep]);
         }
         assert!(value(deep).is_err());
+    }
+
+    /// .NET's greatest date, which services write for no end.
+    #[test]
+    fn the_last_moment_is_itself() {
+        let last = RemoteValue::DateTime {
+            year: 9999,
+            month: 12,
+            day: 31,
+            millis: 86_399_999,
+        };
+        assert_eq!(iso_date("9999-12-31T23:59:59.9999999Z"), Some(last.finer(9999)));
     }
 }

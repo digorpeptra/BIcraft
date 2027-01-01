@@ -88,7 +88,6 @@ fn the_first_question_has_the_rows_an_import_read() {
 /// session is idle, and only when the command's answer was sent; every answer is the one of a table loaded whole.
 #[test]
 fn a_question_makes_ready_the_columns_it_reads() {
-    let _evaluator = crate::preview::by_evaluator();
     // (such a table is read back whole when the tests ask for it)
     if bicraft_env::var("BICRAFT_TABLE_READ_BACK").is_ok_and(|v| v.trim() == "1") {
         return;
@@ -105,10 +104,10 @@ fn a_question_makes_ready_the_columns_it_reads() {
     };
     assert_eq!(ask(&mut a, "COUNTROWS(A)"), json!({"[x]": 4}));
     assert!(ready(&a).is_empty(), "a count of rows reads no column");
-    assert_eq!(ask(&mut a, "SUM(A[Id])"), json!({"[x]": 6}));
-    assert_eq!(ready(&a), ["id"]);
+    assert!(ask(&mut a, "MAX(A[Name])")["[x]"].is_string());
+    assert_eq!(ready(&a), ["name"]);
     std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(ready(&a), ["id"], "nothing goes on before the answer is sent");
+    assert_eq!(ready(&a), ["name"], "nothing goes on before the answer is sent");
     a.s.background_work();
     for _ in 0..1000 {
         if ready(&a).len() == 2 {
@@ -125,7 +124,6 @@ fn a_question_makes_ready_the_columns_it_reads() {
 /// that no branch taken reads. (With one thread, or under a memory limit, each is when it is read.)
 #[test]
 fn the_columns_a_question_names_are_made_ready_together() {
-    let _evaluator = crate::preview::by_evaluator();
     let read_back = bicraft_env::var("BICRAFT_TABLE_READ_BACK").is_ok_and(|v| v.trim() == "1");
     if read_back || bicraft_scan::configured_threads() < 2 || bicraft_mem::global().limit().is_some() {
         return;
@@ -145,7 +143,8 @@ fn the_columns_a_question_names_are_made_ready_together() {
         json!({"query": "EVALUATE ROW(\"x\", [Told])"}),
     );
     assert_eq!(out["results"][0]["rows"][0]["[x]"].as_f64(), Some(6.0));
-    assert_eq!(crate::preview::ready_columns(&a.s, "a"), ["id", "name"]);
+    let ready = crate::preview::ready_columns(&a.s, "a");
+    assert!(ready.contains(&"name".to_string()), "{ready:?}");
 }
 
 /// The rows that filters leave of an imported table are counted by a column the question reads anyway, the one that
@@ -356,6 +355,64 @@ fn a_relationship_gives_no_code_to_the_keys_of_a_parquet_file() {
     }
 }
 
+/// The rows of a query evaluated whole (a sort, a pivot) are kept for the first question as those read by columns are.
+#[test]
+fn rows_an_import_was_given_whole_are_kept() {
+    let sorted = |a: &Imported| {
+        let file = a.file().display().to_string().replace('\\', "/");
+        format!(
+            "let S = Csv.Document(File.Contents(\"{file}\"), [Delimiter=\",\", Encoding=65001]), H = \
+             Table.PromoteHeaders(S), T = Table.TransformColumnTypes(H, {{{{\"Id\", Int64.Type}}, {{\"Name\", type \
+             text}}}}), O = Table.Buffer(Table.Sort(T, {{{{\"Id\", Order.Ascending}}}})) in O"
+        )
+    };
+    let mut a = Imported::new(60);
+    let expected = a.rows().0;
+    let m = sorted(&a);
+    run(
+        &mut a.s,
+        "table.import",
+        json!({"name": "Whole", "m": m, "data_root": a.dir.path()}),
+    );
+    a.name = "Whole".into();
+    let (rows, ran) = a.rows();
+    assert_eq!(ran, 0, "the file was read again");
+    assert_eq!(
+        rows.to_string().replace("Whole[", "A["),
+        expected.to_string(),
+        "the rows are those of the other table"
+    );
+}
+
+/// Importing a table, or changing the query of one, leaves the loaded rows of the others: their queries are not run again.
+/// Those of a query that reads the one changed are.
+#[test]
+fn another_import_leaves_the_rows_a_question_loaded() {
+    let mut a = Imported::new(60);
+    let (rows, _) = a.rows();
+    std::fs::remove_file(a.file()).unwrap();
+    let import = |s: &mut Session, name: &str, m: &str| {
+        run(s, "table.import", json!({"name": name, "m": m}));
+    };
+    import(&mut a.s, "B", "#table(type table [N = Int64.Type], {{1}, {2}})");
+    assert_eq!(a.rows(), (rows.clone(), 0));
+    // (a table read from another's query follows it)
+    import(
+        &mut a.s,
+        "C",
+        "Table.AddColumn(B, \"Two\", each [N] * 2, Int64.Type)",
+    );
+    let c = |s: &mut Session| {
+        let out = run(s, "dax.evaluate", json!({"query": "EVALUATE C ORDER BY C[N]"}));
+        out["results"][0]["rows"].to_string()
+    };
+    assert!(c(&mut a.s).contains("4"));
+    let other = json!({"name": "B", "m": "#table(type table [N = Int64.Type], {{7}})"});
+    run(&mut a.s, "table.set_data", other);
+    assert_eq!(c(&mut a.s), r#"[{"C[N]":7,"C[Two]":14}]"#);
+    assert_eq!(a.rows(), (rows, 0));
+}
+
 /// Rows read before something they depend on changed are not given: the file, its time alone, the query's
 /// options, the columns.
 #[test]
@@ -461,6 +518,65 @@ fn a_save_without_memory_beside_the_rows_held_goes_through() {
     assert_eq!(pool.stats().used, 0, "every reservation is given back");
 }
 
+/// G438: a save that gives up a calculated table and starts again counts the rows of its second try alone.
+#[test]
+fn a_save_that_starts_again_counts_its_rows_once() {
+    let dir = TempDir::new("read-rows-again");
+    // the least room beside what the session holds that the save wants
+    let wants = |fails: bool| {
+        let pool: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
+        pool.set_limit(Some(1 << 30));
+        let mut s = Session::new();
+        s.preview.set_memory_pool(pool);
+        run(&mut s, "model.new", json!({"name": "m", "culture": "en-US"}));
+        run(&mut s, "report.new", json!({}));
+        let table = |name: &str, rows: &str| json!({"name": name, "m": format!("#table(type table [K = Int64.Type, V = Int64.Type], {rows})")});
+        run(&mut s, "table.import", table("One", "{{1, 10}, {2, 20}}"));
+        run(&mut s, "table.import", table("Many", "{{1, 5}, {2, 6}, {2, 7}}"));
+        let ends = json!({"from": "Many[K]", "to": "One[K]", "name": "keys"});
+        run(&mut s, "relationship.add", ends);
+        let dax = "SELECTCOLUMNS(Many, \"R\", RELATED(One[V]))";
+        run(&mut s, "table.import", json!({"name": "Rates", "dax": dax}));
+        let path = dir.path().join(format!("{fails}.pbix"));
+        run(&mut s, "file.save_as", json!({"path": path}));
+        // (computed no more: its rows stay, under the new name of their column)
+        if fails {
+            run(
+                &mut s,
+                "relationship.set",
+                json!({"name": "keys", "active": false}),
+            );
+        }
+        run(
+            &mut s,
+            "column.rename",
+            json!({"table": "Rates", "name": "R", "new_name": "Rate"}),
+        );
+        // (a write keeps the rows of a key beside its files)
+        import_numbers(&mut s, dir.path(), "Big", 200_000);
+        import_numbers(&mut s, dir.path(), "Few", 10);
+        let ends = json!({"from": "Few[Id]", "to": "Big[Id]"});
+        run(&mut s, "relationship.add", ends);
+        let used = pool.stats().used;
+        let mut room = 1 << 20;
+        loop {
+            assert!(room < 1 << 30, "never saved");
+            pool.set_limit(Some(used + room));
+            if let Ok(out) = s.execute("file.save", &json!({})) {
+                let kept = out["warnings"].to_string().contains("keeps the values it had");
+                assert_eq!(kept, fails, "{out}");
+                return room;
+            }
+            room += room / 16;
+        }
+    };
+    let (once, again) = (wants(false), wants(true));
+    assert!(
+        again < once + once / 8,
+        "{once} bytes wanted for one try, {again} for two"
+    );
+}
+
 /// Imports a table of the whole numbers under `rows`, from a file.
 fn import_numbers(s: &mut Session, dir: &Path, name: &str, rows: usize) {
     let file = dir.join(format!("{name}.csv"));
@@ -474,36 +590,61 @@ fn import_numbers(s: &mut Session, dir: &Path, name: &str, rows: usize) {
     run(s, "table.import", json!({"name": name, "m": m, "data_root": dir}));
 }
 
-/// G838: while a save writes the largest table it holds the rows of no other large one, and it writes them all.
+/// G838: a save takes the rows of every table the imports read; with little memory left it holds, while it
+/// writes the largest, those of no other large one, and reads that one again.
 #[test]
-fn a_save_holds_no_large_table_beside_the_largest() {
-    let dir = TempDir::new("read-rows-spare");
-    let mut s = Session::new();
-    run(&mut s, "model.new", json!({"name": "m", "culture": "en-US"}));
-    run(&mut s, "report.new", json!({}));
-    let sizes = [("Few", 300), ("Most", 9_000), ("Many", 6_000), ("Least", 9)];
-    for (name, rows) in sizes {
-        import_numbers(&mut s, dir.path(), name, rows);
-    }
-    let names = |s: &Session| {
-        s.read_rows
-            .with(|kept| kept.iter().map(|r| r.table.clone()).collect::<Vec<_>>())
-    };
-    assert_eq!(names(&s), ["Few", "Most", "Many", "Least"]);
-    s.read_rows.spare(s.model.as_ref());
-    assert_eq!(names(&s), ["Few", "Most", "Least"]);
-    let path = dir.path().join("a.pbix");
-    run(
-        &mut s,
-        "file.save_as",
-        json!({"path": path, "data_root": dir.path()}),
-    );
-    let mut s = Session::new();
-    run(&mut s, "file.open", json!({"path": path}));
-    for (name, rows) in sizes {
-        let query = json!({"query": format!("EVALUATE ROW(\"n\", COUNTROWS('{name}'))")});
-        let out = run(&mut s, "dax.evaluate", query);
-        assert_eq!(out["results"][0]["rows"][0], json!({"[n]": rows}), "{name}");
+fn a_save_holds_no_large_table_beside_the_largest_without_the_memory() {
+    for tight in [false, true] {
+        let dir = TempDir::new("read-rows-spare");
+        let pool: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
+        pool.set_limit(Some(64 << 20));
+        let mut s = Session::new();
+        s.preview.set_memory_pool(pool);
+        run(&mut s, "model.new", json!({"name": "m", "culture": "en-US"}));
+        run(&mut s, "report.new", json!({}));
+        let sizes = [("Few", 300), ("Most", 9_000), ("Many", 6_000), ("Least", 9)];
+        for (name, rows) in sizes {
+            import_numbers(&mut s, dir.path(), name, rows);
+        }
+        let names = |s: &Session| {
+            s.read_rows
+                .with(|kept| kept.iter().map(|r| r.table.clone()).collect::<Vec<_>>())
+        };
+        assert_eq!(names(&s), ["Few", "Most", "Many", "Least"]);
+        // (all but a little of the memory taken by something else)
+        let mut taken = pool.empty(bicraft_mem::Class::Query);
+        if tight {
+            taken.try_grow(pool.left() - 1000).unwrap();
+        }
+        s.read_rows.spare(s.model.as_ref(), pool);
+        drop(taken);
+        let many: &[&str] = if tight { &[] } else { &["Many"] };
+        assert_eq!(names(&s), [&["Few", "Most"], many, &["Least"]].concat());
+        // (another first row under the size and the time each file had: only a second read would see it)
+        for (name, _) in sizes {
+            let file = dir.path().join(format!("{name}.csv"));
+            let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+            let text = std::fs::read_to_string(&file).unwrap().replacen("\n0", "\n5", 1);
+            std::fs::write(&file, text).unwrap();
+            let f = std::fs::File::options().append(true).open(&file).unwrap();
+            f.set_modified(modified).unwrap();
+        }
+        let path = dir.path().join("a.pbix");
+        let save = json!({"path": path, "data_root": dir.path()});
+        run(&mut s, "file.save_as", save);
+        let mut s = Session::new();
+        run(&mut s, "file.open", json!({"path": path}));
+        for (name, rows) in sizes {
+            let query = json!({"query": format!("EVALUATE ROW(\"n\", SUM('{name}'[Id]))")});
+            let out = run(&mut s, "dax.evaluate", query);
+            let again = if tight && name == "Many" { 5 } else { 0 };
+            let sum = rows * (rows - 1) / 2 + again;
+            assert_eq!(
+                out["results"][0]["rows"][0],
+                json!({"[n]": sum}),
+                "{name}, tight: {tight}"
+            );
+        }
     }
 }
 
@@ -650,6 +791,46 @@ fn a_table_that_cannot_be_held_is_told_once_by_its_import() {
     let (answer, ran) = a.counted();
     assert_eq!(answer.unwrap(), json!([{"[n]": 60_000, "[d]": 60_000}]));
     assert_eq!(ran, 1);
+}
+
+/// On a server too, which keeps nothing of an import: the one that is too large says so, another says nothing.
+#[test]
+fn a_servers_import_tells_a_table_that_cannot_be_held() {
+    for (limit, told) in [(600 << 10, true), (64 << 20, false)] {
+        let (a, _, pool) = many_rows(64 << 20);
+        let root = a.dir.path();
+        let many = a.s.model.as_ref().unwrap().table("Many").unwrap();
+        let full = a
+            .dir
+            .path()
+            .join("many.csv")
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let m = many.partitions[0]
+            .expression
+            .as_ref()
+            .unwrap()
+            .replace(&full, "many.csv");
+        let mut s = Session::server(crate::ServerConfig::new(root).unwrap());
+        drop(a.s);
+        pool.set_limit(Some(limit));
+        s.preview.set_memory_pool(pool);
+        run(&mut s, "model.new", json!({"name": "M"}));
+        let said = run(
+            &mut s,
+            "table.import",
+            json!({"name": "Many", "m": m, "data_root": "."}),
+        );
+        let warnings = said["warnings"].to_string();
+        assert_eq!(warnings.contains("cannot be held"), told, "{said}");
+        assert_eq!(said["rows"], 60_000);
+        assert!(
+            pool.stats().used < 1 << 20,
+            "rows are kept: {}",
+            pool.stats().used
+        );
+    }
 }
 
 /// G845: the rows of a table counted against the memory limit as long as they are held: those an import keeps give

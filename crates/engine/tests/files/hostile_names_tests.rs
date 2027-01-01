@@ -127,6 +127,10 @@ const KEYS: &[&str] = &[
     "VisGroup",
     "Theme",
     "Tab",
+    "Days",
+    "When",
+    "Live",
+    "LiveOf",
 ];
 
 struct Run {
@@ -286,6 +290,10 @@ const RENAMABLE: &[&str] = &[
     "Sync",
     "VisGroup",
     "Shown",
+    "Days",
+    "When",
+    "Live",
+    "LiveOf",
 ];
 
 fn build(wanted: Names, renamed: Vec<&'static str>) -> Result<Run, String> {
@@ -430,6 +438,39 @@ fn model(r: &mut Run) -> Result<(), String> {
         );
         ("table.import", json!({"name": n, "m": m}))
     })?;
+    // a table over a database nobody can reach, queried live
+    r.make("Live", |_, n| {
+        let m = "Sql.Database(\"srv.example.com\", \"shop\"){[Schema=\"dbo\", Item=\"Live\"]}[Data]";
+        let p = json!({"source_type": "m", "expression": m});
+        ("table.add", json!({"name": n, "partition": p}))
+    })?;
+    let live = json!({"table": r.n("Live"), "mode": "directQuery"});
+    r.go("table.set_storage_mode", live)?;
+    r.make("LiveOf", |r, n| {
+        let p = json!({"table": r.n("Live"), "name": n, "data_type": "int64", "source_column": "Of"});
+        ("column.add", p)
+    })?;
+    // a date column with the hidden date table the model gives it
+    r.make("Days", |_, n| {
+        let columns = json!([{"name": "When", "type": "date"}]);
+        let rows = json!([["2023-03-06"], ["2024-12-02"], ["2024-12-03"]]);
+        (
+            "table.enter_data",
+            json!({"name": n, "columns": columns, "rows": rows}),
+        )
+    })?;
+    r.go("model.set", json!({"auto_date_time": true}))?;
+    r.names.insert("When", "When".into());
+    if !r.renamed.contains(&"When") {
+        r.named("When", |r, n| {
+            let p = json!({"table": r.n("Days"), "name": r.n("When"), "new_name": n});
+            ("column.rename", p)
+        })?;
+    }
+    // a measure that reads the year through the column, which its renames follow
+    let dax = format!("MAX({}.[Year])", r.c("Days", "When"));
+    let p = json!({"table": r.n("Days"), "name": "Last year", "expression": dax});
+    r.go("measure.add", p)?;
     r.make("Folder", |_, n| ("query_group.add", json!({"folder": n})))?;
     let set = json!({"name": r.n("Shared"), "group": r.n("Folder")});
     r.go("query.set_group", set)?;
@@ -456,7 +497,9 @@ fn model(r: &mut Run) -> Result<(), String> {
 }
 
 /// The visuals of the first page, by what they are.
-const VISUALS: &[&str] = &["table", "chart", "slicer", "matrix", "param", "own"];
+const VISUALS: &[&str] = &[
+    "table", "chart", "slicer", "matrix", "param", "own", "custom", "years", "live",
+];
 
 fn report(r: &mut Run) -> Result<(), String> {
     r.go("report.new", json!({"pages": ["First"]}))?;
@@ -485,6 +528,9 @@ fn report(r: &mut Run) -> Result<(), String> {
     let sum = format!("Sum({})", r.c("Fact", "Amount"));
     let param = r.c("Param", "Param");
     let calc = r.c("Fact", "Calc");
+    let day = r.c("Days", "When");
+    let live = r.c("Live", "LiveOf");
+    let bullet = bicraft_engine::bvis::def("bullet").ok_or("no bullet")?.guid;
     let all = [
         (
             "tableEx",
@@ -501,6 +547,9 @@ fn report(r: &mut Run) -> Result<(), String> {
         ("pivotTable", json!([["Values", total]])),
         ("slicer", json!([["Values", param]])),
         ("tableEx", json!([["Values", label], ["Values", own]])),
+        (bullet, json!([["category", label], ["value", total]])),
+        ("tableEx", json!([["Values", day]])),
+        ("tableEx", json!([["Values", live]])),
     ];
     for (i, (kind, fields)) in all.into_iter().enumerate() {
         let fields: Vec<_> = fields
@@ -600,7 +649,7 @@ fn with_page(mut p: Value, page: &str) -> Value {
 }
 
 fn renames(r: &mut Run) -> Result<(), String> {
-    for key in ["Dim", "Fact", "Group", "Param", "Query"] {
+    for key in ["Dim", "Fact", "Group", "Param", "Query", "Days", "Live"] {
         r.rename(key, |r, n| {
             ("table.rename", json!({"name": r.n(key), "new_name": n}))
         })?;
@@ -612,6 +661,8 @@ fn renames(r: &mut Run) -> Result<(), String> {
         ("Fact", "FKey"),
         ("Fact", "Amount"),
         ("Fact", "Calc"),
+        ("Days", "When"),
+        ("Live", "LiveOf"),
     ] {
         if r.renamed.contains(&c) && !r.names.contains_key(c) {
             r.names.insert(c, c.to_string());
@@ -728,6 +779,15 @@ fn answers(s: &mut Session, r: &Run) -> Answers {
             ),
         ),
         ("query", format!("EVALUATE {}", r.t("Query"))),
+        ("last year", "EVALUATE ROW(\"x\", [Last year])".into()),
+        (
+            "by year",
+            format!(
+                "EVALUATE SUMMARIZECOLUMNS({}.[Year], \"n\", COUNTROWS({}))",
+                r.c("Days", "When"),
+                r.t("Days")
+            ),
+        ),
         (
             "parameter",
             format!("EVALUATE ROW(\"x\", COUNTROWS({}))", r.t("Param")),
@@ -777,6 +837,11 @@ fn answers(s: &mut Session, r: &Run) -> Answers {
         // the labels of the field parameter are names of fields
         let v = v.map(|v| match *key {
             "param" => json!(v["data"]["rows"].as_array().map(Vec::len)),
+            // not drawn, and the reason says which table is queried live
+            "live" => {
+                let why = v["data"]["reason"].as_str().unwrap_or_default();
+                json!([why.contains("DirectQuery"), shows(why, r.n("Live"))])
+            }
             _ => json!([v["data"]["rows"], v["data"]["reason"], v["data"]["totals"]]),
         });
         out.push((format!("visual {key}"), v));
@@ -876,12 +941,14 @@ fn holds(s: &Session, r: &Run) -> Result<(), String> {
             .filter_map(|x| x["name"].as_str().map(str::to_string))
             .collect()
     };
-    for key in ["Dim", "Fact", "Group", "Param", "Query"] {
+    for key in ["Dim", "Fact", "Group", "Param", "Query", "Days", "Live"] {
         named("table", key, m.tables.iter().map(|t| t.name.clone()).collect())?;
     }
     for (t, keys) in [
         ("Dim", &["Key", "Label", "Order"][..]),
         ("Fact", &["FKey", "Amount", "Calc"]),
+        ("Days", &["When"]),
+        ("Live", &["LiveOf"]),
     ] {
         let t = m.tables.iter().find(|x| x.name == r.n(t)).ok_or("no table")?;
         for key in keys {
@@ -1036,13 +1103,8 @@ fn uses(r: &mut Run, dir: &Path) -> Result<(), String> {
         m_text(&sheet.to_string_lossy())
     );
     let read = r.go("query.preview", json!({"expression": m, "data_root": dir}))?;
-    // the filters are written above the table; a workbook writes `_x0041_` escaped, and has no place
-    // for U+FFFF
-    let cell = |key: &str| {
-        r.n(key)
-            .replace("_x0041_", "_x005F_x0041_")
-            .replace('\u{ffff}', "")
-    };
+    // the filters are written above the table; a workbook has no place for U+FFFF
+    let cell = |key: &str| r.n(key).replace('\u{ffff}', "");
     let head = [json!(cell("Shown")), json!(cell("Calc"))];
     let rows = read["rows"].as_array().into_iter().flatten();
     if !rows
@@ -1435,4 +1497,73 @@ fn a_button_goes_to_a_page_with_a_long_name() {
     let button = run(&mut s, "button.add", json!({"page": long, "kind": "blank"}));
     let p = json!({"page": long, "visual": button["visual"], "type": "page_navigation", "destination": long});
     run(&mut s, "visual.set_action", p);
+}
+
+/// A name in letters of any script is found whatever their case, as the evaluator reads it: checked, computed,
+/// listed among what uses it and rewritten by a rename.
+#[test]
+fn a_name_is_found_whatever_the_case_of_its_letters() {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "M"}));
+    run(
+        &mut s,
+        "table.enter_data",
+        json!({"name": "Données", "columns": [{"name": "Élément", "type": "text"}, {"name": "Σύνολο", "type": "whole"}],
+               "rows": [["a", 2], ["b", 5]]}),
+    );
+    let add = |s: &mut Session, name: &str, dax: &str| {
+        run(
+            s,
+            "measure.add",
+            json!({"table": "données", "name": name, "expression": dax}),
+        )
+    };
+    add(&mut s, "Été", "SUM('DONNÉES'[σύνολο])");
+    add(
+        &mut s,
+        "Double",
+        "VAR Été2 = [été] RETURN été2 + CALCULATE([ÉTÉ], 'données'[élément] IN {\"a\", \"b\"})",
+    );
+    assert_eq!(run(&mut s, "model.validate", json!({}))["valid"], true);
+    let value = |s: &mut Session| {
+        let r = run(
+            s,
+            "dax.evaluate",
+            json!({"query": "EVALUATE ROW(\"v\", [DOUBLE])"}),
+        );
+        r["results"].to_string()
+    };
+    let before = value(&mut s);
+    assert!(before.contains("14"), "{before}");
+    run(
+        &mut s,
+        "measure.rename",
+        json!({"name": "été", "new_name": "Hiver"}),
+    );
+    let dax = s
+        .model
+        .as_ref()
+        .unwrap()
+        .measure("Double")
+        .unwrap()
+        .1
+        .expression
+        .clone();
+    assert!(
+        dax.contains("= [Hiver]") && dax.contains("CALCULATE([Hiver]"),
+        "{dax}"
+    );
+    assert_eq!(value(&mut s), before);
+    run(
+        &mut s,
+        "column.rename",
+        json!({"table": "DONNÉES", "name": "ΣΎΝΟΛΟ", "new_name": "Total"}),
+    );
+    assert_eq!(value(&mut s), before);
+    // an accent is another name
+    let e = s.execute(
+        "measure.add",
+        &json!({"table": "Données", "name": "Autre", "expression": "[Hivér]"}),
+    );
+    assert!(e.is_err(), "{e:?}");
 }

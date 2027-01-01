@@ -557,6 +557,65 @@ fn a_load_says_which_numbers_have_a_separator_out_of_place() {
     }
 }
 
+/// A code read as a number without its zeros in front is told by the load with the code, wherever its row is and
+/// whichever way the table is read; a zero, a decimal and a column of text are not.
+#[test]
+fn a_load_says_which_codes_lose_their_zeros() {
+    let dir = TempDir::new("countries-zeros");
+    let mut text = String::from("whole,real,money,t,z,quoted\n");
+    for i in 0..CHECKED_ROWS + 50_000 {
+        text.push_str(&format!("{i},{i},{i},{i},0,\"{i}\"\n"));
+    }
+    text.push_str("00123,007,000,0012,0.5,\"012345678901234567890\"\n0123,0008,0000,01,0,\"00\"\n");
+    std::fs::write(dir.join("late.csv"), text).unwrap();
+    std::fs::write(
+        dir.join("late.json"),
+        r#"[{"whole":"1","real":"2","money":"3","t":"0012","z":"0","quoted":"1"},
+            {"whole":"00123","real":"007","money":"000","t":"0012","z":"0.5","quoted":"012345678901234567890"},
+            {"whole":"0123","real":"0008","money":"0000","t":"01","z":"0","quoted":"00"}]"#,
+    )
+    .unwrap();
+    let at = |name: &str| m_literal(&dir.join(name).display().to_string());
+    let (csv, json) = (at("late.csv"), at("late.json"));
+    let typed = "{{\"whole\", Int64.Type}, {\"real\", type number}, {\"money\", Currency.Type}, {\"t\", type text}, \
+                 {\"z\", type number}, {\"quoted\", type number}}, \"en-US\")";
+    let names = "{\"whole\", \"real\", \"money\", \"t\", \"z\", \"quoted\"}";
+    let promoted =
+        format!("Table.PromoteHeaders(Csv.Document(File.Contents({csv}), [Delimiter=\",\", Columns=6]))");
+    let tables = [
+        promoted.clone(),
+        // (the evaluator's columns)
+        format!("Table.Buffer({promoted})"),
+        format!("Table.FromRecords(Json.Document(File.Contents({json})))"),
+        format!(
+            "#table({names}, {{{{\"00123\", \"007\", \"000\", \"0012\", \"0.5\", \"012345678901234567890\"}}, \
+             {{\"0123\", \"0008\", \"0000\", \"01\", \"0\", \"00\"}}}})"
+        ),
+    ];
+    for t in tables {
+        let trace = crate::stamp::Trace::new();
+        let opts = SourceOptions {
+            trace: Some(trace.clone()),
+            file_roots: vec![dir.path().to_path_buf()],
+            ..SourceOptions::default()
+        };
+        let m = format!("Table.TransformColumnTypes({t}, {typed}");
+        crate::m::load_m_with(&m, &opts).unwrap();
+        let told = trace.unzeroed_columns();
+        let told: Vec<_> = told.iter().map(|(c, x)| (c.as_str(), x.as_str())).collect();
+        assert_eq!(
+            told,
+            [
+                ("whole", "0123"),
+                ("real", "007"),
+                ("money", "000"),
+                ("quoted", "00")
+            ],
+            "{t}"
+        );
+    }
+}
+
 /// Persian, Urdu and Pashto files: their digits and separators, the year first in Persian. Dates of the solar
 /// calendar, which are not converted, are told, unless one of the column is of our years.
 #[test]

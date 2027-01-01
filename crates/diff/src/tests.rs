@@ -738,3 +738,100 @@ fn a_made_bookmark_list_is_no_change() {
     a.extra.insert("legacy:bookmarks".into(), json!({"items": group}));
     assert!(same(&a, &grouped) && !same(&a, &plain));
 }
+
+/// Found by the edits of generated reports (`tests/generated.rs`): the fields of a visual were compared
+/// by their names alone, a word left out at the top of an object was left out in all it holds, and
+/// formatting of a shape BIcraft does not know was not looked at.
+#[test]
+fn what_a_visual_says_of_its_fields_is_compared() {
+    let report = |edit: &dyn Fn(&mut Value)| {
+        let mut query = json!({"queryState": {"Values": {"projections": [
+            {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "T"}}, "Property": "M"}},
+             "queryRef": "T.M"},
+            {"field": {"NativeVisualCalculation": {"Name": "Share", "Expression": "1"}}, "queryRef": "c"},
+        ]}}});
+        let mut v = json!({"query": query.take(), "objects": {}, "position": {}, "filterConfig": {}});
+        edit(&mut v);
+        let mut visual = visual("v", "tableEx", 0.0, &[]);
+        let mut take = |key: &str| v.as_object_mut().unwrap().shift_remove(key).unwrap();
+        visual.extra.insert("position".into(), take("position"));
+        visual.filter_config = Some(take("filterConfig"));
+        visual.fields = bicraft_report::query::derive(v.get("query"));
+        visual.visual_extra = v.as_object().unwrap().clone();
+        let mut r = Report::default();
+        r.pages.push(bicraft_report::Page {
+            name: "p".into(),
+            visuals: vec![visual],
+            ..Default::default()
+        });
+        r
+    };
+    fn compared(a: &Report, b: &Report) -> Diff {
+        let input = |r| Input {
+            report: Some(r),
+            ..Input::default()
+        };
+        diff(&input(a), &input(b), &Options::default())
+    }
+    let before = report(&|_| {});
+    for (place, value, property) in [
+        (
+            "query/queryState/Values/projections/0/displayName",
+            json!("Margin"),
+            "Values.T[M].displayName",
+        ),
+        (
+            "query/queryState/Values/projections/0/format",
+            json!("0.0"),
+            "Values.T[M].format",
+        ),
+        (
+            "query/queryState/Values/showAll",
+            json!(true),
+            "visual.query.Values",
+        ),
+        ("position/angle", json!(90), "position.angle"),
+        ("filterConfig/filterSortOrder", json!("Custom"), "filterSortOrder"),
+        ("columns", json!({"position": 2}), "visual.columns"),
+    ] {
+        let after = report(&|v| {
+            let (parent, key) = place.rsplit_once('/').unwrap_or(("", place));
+            let at = if parent.is_empty() {
+                String::new()
+            } else {
+                format!("/{parent}")
+            };
+            v.pointer_mut(&at).unwrap()[key] = value.clone();
+        });
+        let d = compared(&before, &after);
+        let found: Vec<&str> = d
+            .changes
+            .iter()
+            .flat_map(|c| &c.properties)
+            .map(|p| p.property.as_str())
+            .collect();
+        assert_eq!(found, [property], "{place}");
+    }
+    // a visual calculation of another expression is another field
+    let after = report(&|v| {
+        let field = &mut v["query"]["queryState"]["Values"]["projections"][1]["field"];
+        field["NativeVisualCalculation"]["Expression"] = json!("2");
+    });
+    let d = compared(&before, &after);
+    assert!(!d.changes[0].fields[0].added.is_empty(), "{d:?}");
+    // the names made for a field, the open drill level and a default are no change
+    let after = report(&|v| {
+        let role = &mut v["query"]["queryState"]["Values"];
+        role["showAll"] = json!(false);
+        role["projections"][0]["queryRef"] = json!("T.M1");
+        role["projections"][0]["active"] = json!(true);
+    });
+    assert!(compared(&before, &after).identical);
+    // a word left out of the visual itself counts below it
+    let nested = |x: i32| report(&|v| v["columns"] = json!({"position": x}));
+    assert!(!compared(&nested(1), &nested(2)).identical);
+    // formatting of another shape
+    let odd = |x: i32| report(&|v| v["objects"] = json!({"card": x}));
+    let d = compared(&odd(1), &odd(2));
+    assert_eq!(d.changes[0].formatting[0].property, "card[0]");
+}

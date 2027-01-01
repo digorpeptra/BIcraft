@@ -12,7 +12,7 @@ use super::label;
 use super::unseen::{self, Question, time_text};
 use crate::engine_bench::str_of;
 use crate::engine_unseen::sql::{self, Dialect};
-use crate::engine_unseen::{asks, compose, forms, ground, models};
+use crate::engine_unseen::{asks, compose, forms, ground, mixed, models};
 
 /// Which questions are asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,7 +22,7 @@ pub enum Asked {
     Older,
     /// The added forms alone.
     New,
-    /// Questions composed at random ([`compose`]), and none of the others.
+    /// Questions composed at random ([`compose`], then [`mixed`]), and none of the others.
     Composed,
 }
 
@@ -59,10 +59,12 @@ impl Asked {
 /// The questions of a drawn model.
 pub fn questions(m: &models::Model, seed: u64, asked: Asked) -> Vec<Question> {
     if asked == Asked::Composed {
-        return match ground::ground(m) {
+        let mut all = match ground::ground(m) {
             Ok(g) => composed(m.kind, &g, seed),
             Err(_) => Vec::new(),
         };
+        all.extend(mixed(m, seed));
+        return all;
     }
     let mut all = Vec::new();
     if asked != Asked::New {
@@ -102,6 +104,22 @@ pub fn composed(kind: &str, g: &compose::Ground, seed: u64) -> Vec<Question> {
     written.collect()
 }
 
+/// The questions of what [`compose`] leaves out, under the numbers that follow its own.
+fn mixed(m: &models::Model, seed: u64) -> Vec<Question> {
+    let Some(v) = m.views.first() else {
+        return Vec::new();
+    };
+    let drawn = mixed::draw(m.kind, &m.views, seed);
+    let written = drawn.iter().enumerate().map(|(i, q)| Question {
+        id: format!("{} C{:02}", m.kind, compose::QUESTIONS + i + 1),
+        kind: mixed::pieces(q).join("; "),
+        dax: mixed::text(q, v),
+        sql: Dialect::ALL.map(|d| (d, sql::mixed::texts(m, q, d))).into(),
+        rows_read: v.rows,
+    });
+    written.collect()
+}
+
 /// The questions a drawn model's file is first asked ([`super::cold`]).
 pub fn openings(m: &models::Model, seed: u64) -> Vec<Question> {
     let drawn = forms::openings(m.kind, &m.views, seed);
@@ -122,7 +140,12 @@ pub fn openings(m: &models::Model, seed: u64) -> Vec<Question> {
 /// Whether a kind of question is one of the added ones that list rows of the facts.
 pub fn lists(kind: &str) -> bool {
     let of = |f: &forms::Form| f.lists() && f.title() == kind;
-    [forms::Form::PageOfRows, forms::Form::RowsOfId].iter().any(of)
+    let all = [
+        forms::Form::PageOfRows,
+        forms::Form::RowsOfId,
+        forms::Form::WholeRows,
+    ];
+    all.iter().any(of)
 }
 
 /// The added forms of `models`, by kind: the seconds of each engine over the questions that count for all.
@@ -206,7 +229,8 @@ mod tests {
     }
 
     /// The questions of before the composed ones are the same to the letter, in DAX and in every text of SQL: this is
-    /// their checksum on the commit before them.
+    /// their checksum on the commit before them. One text has grown since, by what keeps the blank rows among the
+    /// largest: it is read without it. Three forms came after all the others, which keep their numbers.
     #[test]
     fn no_older_question_has_changed() {
         let mut sum = 0xcbf2_9ce4_8422_2325u64;
@@ -215,25 +239,45 @@ mod tests {
                 sum = (sum ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
             }
         };
+        let later = [
+            forms::Form::InBoth(String::new()),
+            forms::Form::WholeRows,
+            forms::Form::Lengths,
+        ];
+        let later = later.map(|f| f.title());
         for seed in [5, 609_665] {
             for m in models::KINDS
                 .iter()
                 .filter_map(|k| models::model(k, seed, 100_000))
             {
-                for q in questions(&m, seed, Asked::All)
-                    .into_iter()
-                    .chain(openings(&m, seed))
-                {
+                let asked = questions(&m, seed, Asked::All).into_iter();
+                let asked = asked.filter(|q| !later.contains(&q.kind.as_str()));
+                for q in asked.chain(openings(&m, seed)) {
                     add(&q.id);
                     add(&q.kind);
                     add(&q.dax);
                     for t in q.sql.values() {
-                        t.iter().flat_map(|t| &t.all).for_each(|t| add(t));
+                        let texts = t.iter().flat_map(|t| &t.all);
+                        texts.for_each(|t| add(&t.replace(" OR (SELECT COUNT(a0) FROM f) < 100", "")));
                     }
                 }
             }
         }
         assert_eq!(sum, 10_954_216_570_873_202_796);
+    }
+
+    /// The public report (docs/comparison/run/report.py) puts every kind of question in a family of its tables, and stops
+    /// at one it does not know.
+    #[test]
+    fn the_public_report_knows_every_kind_of_question() {
+        let report = crate::root().join("docs/comparison/run/report.py");
+        let report = std::fs::read_to_string(report).unwrap();
+        let known: std::collections::BTreeSet<&str> = report.split(['"', '|']).collect();
+        for m in models::KINDS.iter().filter_map(|k| models::model(k, 5, 100_000)) {
+            for q in questions(&m, 5, Asked::All) {
+                assert!(known.contains(q.kind.as_str()), "{}: {}", q.id, q.kind);
+            }
+        }
     }
 
     /// The question asked after each first one reads a column that one did not: the third

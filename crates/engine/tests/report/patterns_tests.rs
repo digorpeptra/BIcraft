@@ -9,12 +9,12 @@ use serde_json::{Value, json};
 
 use crate::tempdir::TempDir;
 
-fn run(s: &mut Session, id: &str, params: Value) -> Value {
+pub(crate) fn run(s: &mut Session, id: &str, params: Value) -> Value {
     s.execute(id, &params)
         .unwrap_or_else(|e| panic!("{id} {params}: {e}"))
 }
 
-fn session() -> Session {
+pub(crate) fn session() -> Session {
     let mut s = Session::new();
     run(&mut s, "model.new", json!({"name": "Shop"}));
     let rows: Vec<Value> = ["North", "South", "East", "West", "Centre"]
@@ -39,11 +39,11 @@ fn session() -> Session {
     s
 }
 
-fn page(s: &Session) -> String {
+pub(crate) fn page(s: &Session) -> String {
     s.report.as_ref().unwrap().pages[0].name.clone()
 }
 
-fn add(s: &mut Session, visual_type: &str, x: i32) -> String {
+pub(crate) fn add(s: &mut Session, visual_type: &str, x: i32) -> String {
     let page = page(s);
     let mut fields = vec![
         json!({"role": "category", "field": "Sales[Region]"}),
@@ -64,7 +64,7 @@ fn add(s: &mut Session, visual_type: &str, x: i32) -> String {
 const RING: &str = "bicraftRing3A7C5E9B1D8F2A6C4E0B7D";
 
 /// An SVG file of a leaf in `color`, `name`.svg.
-fn leaf(dir: &TempDir, name: &str, color: &str) -> PathBuf {
+pub(crate) fn leaf(dir: &TempDir, name: &str, color: &str) -> PathBuf {
     let path = dir.join(format!("{name}.svg"));
     let svg = format!(
         "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='30'><path d='M4 26 C4 8 20 2 36 4 C34 20 24 28 4 26 Z' fill='{color}'/></svg>"
@@ -100,7 +100,7 @@ fn copies(s: &Session) -> usize {
 }
 
 /// The identities of the visuals the renderer gets.
-fn drawn(s: &mut Session) -> Vec<Value> {
+pub(crate) fn drawn(s: &mut Session) -> Vec<Value> {
     let snap = s.snapshot();
     let l = snap["report"]["pages"][0]["visuals"].as_array().unwrap().clone();
     l.into_iter().map(|v| v["identity"].clone()).collect()

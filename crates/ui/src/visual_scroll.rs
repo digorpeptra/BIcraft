@@ -462,7 +462,7 @@ pub fn controls(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
             .map(|(_, s)| s)
             .unwrap_or_default()
     } else {
-        Vec::new()
+        std::sync::Arc::default()
     };
     let mut on = tree_reset(app, ui, &all, &to_screen);
     on |= items_drag(app, ui, &all, zoom, &to_screen);
@@ -685,6 +685,33 @@ pub fn reveal(app: &mut App, visual: &str, at: usize) {
         return;
     };
     app.scroll.insert(a.key, first.min(a.last));
+}
+
+/// The ways to what visual `visual`'s drawing has scrolled out of view, past what it shows and before it: each
+/// bar's key, its name with the way it goes, whether it goes on, and the first item it shows then.
+pub(crate) fn ways(app: &App, visual: &str) -> Vec<(String, String, bool, usize)> {
+    let l = app.lang;
+    let name = crate::visual_focus::label_of(app, visual);
+    let mine = areas(app).into_iter().filter(|a| a.visual == visual);
+    mine.flat_map(|a| {
+        let what = a.label(l, name.as_deref());
+        let on = a.scrolled(a.first, a.page());
+        let back = a.scrolled(a.first, a.page().saturating_neg());
+        let key = a.key;
+        [(true, on), (false, back)]
+            .into_iter()
+            .filter(move |(_, to)| *to != a.first)
+            .map(move |(further, to)| {
+                let label = if further {
+                    crate::tr!(l, "{what}, further", "{what}, plus loin", what = what)
+                } else {
+                    crate::tr!(l, "{what}, back", "{what}, en arrière", what = what)
+                };
+                (key.clone(), label, further, to)
+            })
+            .collect::<Vec<_>>()
+    })
+    .collect()
 }
 
 /// Before snapshot `next` replaces the shown one: a slicer whose search changed shows its

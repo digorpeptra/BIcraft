@@ -458,10 +458,17 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
             link.send(Update::Status(String::new()));
         }
         // the window's requests go first; with none, what is left to publish does not wait
+        // (nor do live values that hold no more)
+        let live = session
+            .live_holds(bicraft_engine::LiveFor::Window)
+            .unwrap_or(Duration::MAX);
         let wait = match (left, keep) {
             (Some(_), _) => pause,
-            (None, Some(at)) => watcher.wait().min(at.saturating_duration_since(Instant::now())),
-            (None, None) => watcher.wait(),
+            (None, Some(at)) => watcher
+                .wait()
+                .min(live)
+                .min(at.saturating_duration_since(Instant::now())),
+            (None, None) => watcher.wait().min(live),
         };
         link.asked.store(false, Ordering::SeqCst);
         let asked = link.requests.recv_timeout(wait);
@@ -554,6 +561,17 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
                     // (the file is another one: so are the values to keep)
                     keep = Instant::now().checked_add(IDLE);
                     watcher.reloaded(&path, &session);
+                } else if left.is_none_or(|_| !pause.is_zero())
+                    && session.renew_live(bicraft_engine::LiveFor::Window)
+                {
+                    // (its sources are asked while the page shows what it had)
+                    read = if session.same_edits(read) {
+                        session.revision
+                    } else {
+                        read
+                    };
+                    left = publish_behind(&mut session, Part::Shown, &mut seq, link);
+                    pause = Duration::ZERO;
                 } else if let Some(l) = left {
                     let next = publish_behind(&mut session, l.part, &mut seq, link);
                     // a visual that stays without data is asked for again, but not in a tight loop

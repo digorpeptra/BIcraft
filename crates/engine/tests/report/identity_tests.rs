@@ -104,7 +104,9 @@ fn the_plain_look_leaves_no_trace() {
             run(&mut s, "identity.apply", json!({"name": name}));
         }
         let all = drawn(&mut s);
-        assert!(all.iter().all(|(_, id)| id["ground"]["shadow"] == "hard"));
+        let snap = s.snapshot();
+        let tiles = snap["report"]["pages"][0]["visuals"].as_array().unwrap();
+        assert!(tiles.iter().all(|v| v["format"]["shadow"]["show"] == true));
         // (Poster's slanted bars went with Poster)
         assert!(all.iter().all(|(_, id)| id["bars"].is_null()
             || (id["bars"]["round"].as_f64() == Some(0.0) && id["bars"]["slant"].is_null())));
@@ -299,6 +301,9 @@ fn the_other_visuals_take_what_a_theme_has() {
         assert_eq!(ground, others, "{}", v["format"]["background"]);
         assert_eq!(snap["report"]["theme"]["data_colors"][0] == "#1A1713", others);
         assert_eq!(snap["report"]["theme"]["foreground"] == "#3A342B", others);
+        // the whole list of fonts, for a machine without the first
+        let font = snap["report"]["identity"]["font"].as_str();
+        assert_eq!(font.is_some_and(|f| f.contains("Gelasio")), others);
         // the page behind them all
         let back = snap["report"]["pages"][0]["background"].to_string();
         assert_eq!(back.contains("#F4EFE4"), others, "{back}");
@@ -342,4 +347,171 @@ fn one_title_is_drawn_when_the_pane_switches_it() {
     let (container, drawing) = titles(&mut s);
     assert_ne!(container, json!(false));
     assert_eq!(drawing["show"], false);
+}
+
+/// The tiles of a page line up: ours and Power BI's own have one background, one outline and one shadow.
+#[test]
+fn every_tile_has_the_same_container() {
+    for name in ["Comic", "Soft", "Night", "Poster"] {
+        let mut s = session();
+        let p = page(&s);
+        run(
+            &mut s,
+            "visual.add",
+            json!({"page": p, "visual_type": "donutChart", "x": 0, "y": 0, "width": 300, "height": 200, "force": true}),
+        );
+        run(&mut s, "identity.apply", json!({"name": name}));
+        let snap = s.snapshot();
+        let tiles = snap["report"]["pages"][0]["visuals"].as_array().unwrap();
+        let of = |v: &Value| {
+            let f = &v["format"];
+            (f["background"].clone(), f["border"].clone(), f["shadow"].clone())
+        };
+        for v in tiles {
+            assert_eq!(of(v), of(&tiles[0]), "{name}: {}", v["type"]);
+        }
+        assert_eq!(tiles[0]["format"]["border"]["show"], name != "Poster");
+    }
+}
+
+/// A visual with an identity of its own draws its card alone, without the container the report's identity gives the others; what its
+/// container said before is back with the next identity, and the outline is saved with its settings.
+#[test]
+fn a_visual_of_its_own_identity_leaves_the_reports_container() {
+    let mut s = session();
+    let p = page(&s);
+    let name = drawn(&mut s)[0].0.clone();
+    let own = json!([{"properties": {"show": {"expr": {"Literal": {"Value": "true"}}}}}]);
+    let tile = |s: &mut Session| {
+        let snap = s.snapshot();
+        let all = snap["report"]["pages"][0]["visuals"].as_array().unwrap();
+        let v = all.iter().find(|v| v["name"] == name.as_str()).unwrap();
+        (
+            v["format"]["border"]["show"].clone(),
+            v["format"]["shadow"].clone(),
+        )
+    };
+    let held = |s: &Session| {
+        let v = s.report.as_ref().unwrap().pages[0].visuals.iter();
+        let v = v.clone().find(|v| v.name == name).unwrap();
+        v.visual_extra.get("visualContainerObjects").cloned()
+    };
+    let of = |s: &mut Session| {
+        let all = &mut s.report.as_mut().unwrap().pages[0].visuals;
+        let v = all.iter_mut().find(|v| v.name == name).unwrap();
+        v.visual_extra
+            .insert("visualContainerObjects".into(), json!({"border": own.clone()}));
+    };
+    of(&mut s);
+    run(&mut s, "identity.apply", json!({"name": "Comic"}));
+    let framed = tile(&mut s);
+    assert_eq!(framed.1["show"], true);
+    run(
+        &mut s,
+        "identity.apply",
+        json!({"name": "Soft", "page": p, "visual": name}),
+    );
+    let alone = tile(&mut s);
+    assert_eq!(alone.0, false);
+    assert_ne!(alone.1["show"], true);
+    let kept = run(
+        &mut s,
+        "identity.save",
+        json!({"name": "Mine", "page": p, "visual": name}),
+    );
+    assert_eq!(kept["settings"]["ground"]["shadow"], "soft", "{kept}");
+    // plain, it is a tile as the others
+    run(
+        &mut s,
+        "identity.apply",
+        json!({"name": "Plain", "page": p, "visual": name}),
+    );
+    assert_eq!(tile(&mut s), framed);
+    run(
+        &mut s,
+        "identity.apply",
+        json!({"name": "Soft", "page": p, "visual": name}),
+    );
+    run(&mut s, "identity.apply", json!({"name": "Plain"}));
+    let back = held(&s).unwrap();
+    assert_eq!(back["border"], own);
+    for object in ["background", "dropShadow", "padding"] {
+        assert!(back[object].is_null(), "{back}");
+    }
+}
+
+/// The first settings of `object` a visual holds itself, or `null`.
+fn own(s: &Session, visual: &str, object: &str) -> Value {
+    let v = s.report.as_ref().unwrap().pages[0]
+        .visuals
+        .iter()
+        .find(|v| v.name == visual);
+    v.unwrap()
+        .visual_extra
+        .get("objects")
+        .map_or(Value::Null, |o| o[object][0]["properties"].clone())
+}
+
+/// Power BI gives our visuals the base theme's legend, axis labels and gridlines as if the report had set them: an
+/// identity says its own by the same settings, and takes them away when it goes; what the author set stays.
+#[test]
+fn an_identity_wins_over_the_base_theme() {
+    let night = json!({"ground": {"color": "#17211E", "grid": "none"}, "names": {"color": "#F3EFE4"}, "values": {"color": "#F3EFE4"}});
+    let mut s = session();
+    let p = page(&s);
+    let kinds: Vec<(String, String)> = s.report.as_ref().unwrap().pages[0]
+        .visuals
+        .iter()
+        .map(|v| (v.name.clone(), v.visual_type.clone().unwrap()))
+        .collect();
+    let of = |kind: &str| kinds.iter().find(|(_, t)| t.starts_with(kind)).unwrap().0.clone();
+    let (mekko, ring) = (of("bicraftMarimekko"), of("bicraftRing"));
+    let before = s.report.clone();
+    // the whole report: in its theme, under each of our visuals
+    run(&mut s, "identity.apply", json!({"settings": night}));
+    let theme = run(&mut s, "theme.get", json!({})).to_string();
+    for said in [
+        "\"gridlineShow\":false",
+        "\"position\":\"Top\"",
+        "\"labelColor\":{\"solid\":{\"color\":\"#F3EFE4\"}}",
+    ] {
+        assert!(theme.contains(said), "{said}: {theme}");
+    }
+    // (a place the ring chooses by itself cannot be said by a theme)
+    assert!(own(&s, &ring, "legend")["position"].to_string().contains("Auto"));
+    run(&mut s, "identity.apply", json!({"name": "Plain"}));
+    assert_eq!(s.report.as_ref().unwrap().pages, before.as_ref().unwrap().pages);
+    // one visual: in itself, but what it sets already
+    run(
+        &mut s,
+        "visual.format",
+        json!({"page": p, "visual": mekko, "objects": [{"object": "legend", "property": "position", "value": "Left"}]}),
+    );
+    let set = s.report.clone();
+    for v in [&mekko, &ring] {
+        run(
+            &mut s,
+            "identity.apply",
+            json!({"page": p, "visual": v, "settings": night}),
+        );
+    }
+    assert!(own(&s, &mekko, "legend")["position"].to_string().contains("Left"));
+    assert!(own(&s, &ring, "legend")["position"].to_string().contains("Auto"));
+    for axis in ["valueAxis", "categoryAxis"] {
+        let color = own(&s, &mekko, axis)["labelColor"].to_string();
+        assert!(color.contains("#F3EFE4"), "{axis}: {color}");
+    }
+    assert!(
+        own(&s, &mekko, "valueAxis")["gridlineShow"]
+            .to_string()
+            .contains("false")
+    );
+    for v in [&mekko, &ring] {
+        run(
+            &mut s,
+            "identity.apply",
+            json!({"page": p, "visual": v, "name": "Plain"}),
+        );
+    }
+    assert_eq!(s.report.as_ref().unwrap().pages, set.as_ref().unwrap().pages);
 }

@@ -94,6 +94,20 @@ interface Row {
     formats: any[];
 }
 
+/** The widths of `text`, by the value they are of: `Sales = 120; Margin = 80`. */
+function widthsOf(text: string): Map<string, number> {
+    const out = new Map<string, number>();
+    for (const part of text.split(";")) {
+        const at = part.lastIndexOf("=");
+        const digits = part.slice(at + 1).trim();
+        const key = part.slice(0, Math.max(at, 0)).trim().toLowerCase();
+        if (at > 0 && key !== "" && /^[0-9]{1,4}$/.test(digits) && !out.has(key)) {
+            out.set(key, Math.min(Number(digits), 2000));
+        }
+    }
+    return out;
+}
+
 function colOf(c: any): Col {
     const path: any[] = c && Array.isArray(c.path) ? c.path : [];
     const ids: any[] = c && Array.isArray(c.ids) ? c.ids : [];
@@ -149,8 +163,12 @@ export function layoutMatrix(input: any, w: number, h: number): Drawn {
     const named = names.length > 1 || levels === 0;
     const heads = levels + (named ? 1 : 0);
     const y0 = top + heads * headH;
-    const pinned = n > 0 && !!body[n - 1] && body[n - 1].total === true;
-    const m = pinned ? n - 1 : n;
+    // the grand total: the last row, or the last ones with the values on rows
+    let feet = 0;
+    while (feet < n && body[n - 1 - feet] && body[n - 1 - feet].total === true) {
+        feet++;
+    }
+    let m = n - feet;
     const cell = (r: Row, c: number) => {
         const v = r.cells[c];
         return !values || v === null || v === undefined ? "" : valueText(input, cols[c].v, v, vt, r.formats[c]);
@@ -189,8 +207,8 @@ export function layoutMatrix(input: any, w: number, h: number): Drawn {
         }
     }
     const measured: Row[] = body.slice(0, Math.min(m, MEASURED, Math.max(Math.floor(MEASURED_CELLS / Math.max(cols.length, 1)), 8))).map((r) => rowOf(input, r));
-    if (pinned) {
-        measured.push(rowOf(input, body[n - 1]));
+    for (let i = m; i < Math.min(n, m + MAX_VALUES + 1); i++) {
+        measured.push(rowOf(input, body[i]));
     }
     const buttons = measured.some((r) => r.state !== "");
     // where a row's name starts
@@ -203,13 +221,16 @@ export function layoutMatrix(input: any, w: number, h: number): Drawn {
         hw = measured.reduce((a, r) => Math.max(a, inset(r) + est(r.label, rs) + 8), est(rowName, cs) + 12);
         hw = Math.min(Math.max(hw, 48), Math.max(inner * 0.45, 48));
     }
-    hw = m + (pinned ? 1 : 0) > 0 ? Math.min(hw, inner - Math.min(COL_MIN, inner * 0.5)) : 0;
+    hw = n > 0 ? Math.min(hw, inner - Math.min(COL_MIN, inner * 0.5)) : 0;
     const own = optNum(o, "columnWidth", 0, 2000, 0);
     const fills = optBool(o, "fillWidth", true);
     const head = (c: Col) => (named ? names[c.v] || "" : c.path[c.path.length - 1] || "");
-    const wide: number[] = shown.map((s) => {
-        if (own > 0) {
-            return Math.max(own, 8);
+    // the width set for the columns of a value, else for them all (0: automatic)
+    const each = widthsOf(optText(o, "columnWidths", 2000));
+    const fixed: number[] = shown.map((s) => each.get((names[cols[s.at].v] || "").trim().toLowerCase()) || own);
+    const wide: number[] = shown.map((s, i) => {
+        if (fixed[i] > 0) {
+            return Math.max(fixed[i], 8);
         }
         if (s.line.length > 0) {
             return LINE_W;
@@ -224,25 +245,36 @@ export function layoutMatrix(input: any, w: number, h: number): Drawn {
     let vis = 0;
     let room = 0;
     for (let pass = 0; pass < 3; pass++) {
-        vis = Math.max(Math.floor((y1 - y0 - (pinned ? rowH : 0) - (across ? BAR : 0)) / rowH), 0);
+        vis = Math.max(Math.floor((y1 - y0 - feet * rowH - (across ? BAR : 0)) / rowH), 0);
         down = m > vis;
         room = inner - hw - (down ? BAR : 0);
         across = sum > room + 0.01;
+        // where the total alone has room, it gives way to the rows and comes last among them
+        if (vis === 0 && m > 0 && feet > 0 && y1 - y0 - (across ? BAR : 0) >= rowH) {
+            feet = 0;
+            m = n;
+            vis = 1;
+            down = m > vis;
+            room = inner - hw - (down ? BAR : 0);
+            across = sum > room + 0.01;
+        }
     }
     // (only when nothing scrolls: higher rows never hide one)
     if (fills && !down && !across && (typeof o.rowPadding !== "number" || !isFinite(o.rowPadding))) {
         rowH = Math.max(rowH, Math.min(Math.floor((y1 - y0) / n), rowH + ROOMIER));
     }
     // the width left is shared: the row names' column grows to two fifths at most, unless it is set
-    if (fills && own <= 0 && sum > 0 && sum < room) {
+    const kept = wide.reduce((a, b, i) => a + (fixed[i] > 0 ? b : 0), 0);
+    if (fills && sum > kept && sum < room) {
         if (optNum(o, "rowHeadWidth", 0, 2000, 0) <= 0 && hw > 0) {
             const grown = Math.floor(Math.max(Math.min((hw * (hw + room)) / (hw + sum), inner * 0.4), hw));
             room -= grown - hw;
             hw = grown;
         }
+        const free = sum - kept;
         for (let i = 0; i < wide.length; i++) {
             // (rounded down: together they never pass the room)
-            wide[i] = Math.floor(((wide[i] * room) / sum) * 100) / 100;
+            wide[i] = fixed[i] > 0 ? wide[i] : Math.floor(((wide[i] * (room - kept)) / free) * 100) / 100;
         }
         sum = wide.reduce((a, b) => a + b, 0);
     }
@@ -430,14 +462,17 @@ export function layoutMatrix(input: any, w: number, h: number): Drawn {
         gridLine(out.prims, o, k, x0, y + rowH, right, y + rowH);
     }
     const foot = y0 + Math.min(vis, m) * rowH;
-    if (pinned && foot + rowH <= y1 + 0.01) {
-        drawRow(rowOf(input, body[n - 1]), n - 1, foot);
+    const under = Math.min(feet, Math.max(Math.floor((y1 + 0.01 - foot) / rowH), 0));
+    for (let i = 0; i < under; i++) {
+        drawRow(rowOf(input, body[m + i]), m + i, foot + i * rowH);
+    }
+    if (under > 0) {
         // the total stands under a stroke
         put(line(x0, foot, right, foot, optColor(o, "axisColor", bold(k) ? k.label : totalFill === "" ? linkInk(k) : k.axis), bold(k) ? 3 : totalFill === "" ? 2 : 1), null);
     }
     if (optBool(o, "verticalShow", false)) {
         // between the row names and the values, and between two columns
-        const end = foot + (pinned && foot + rowH <= y1 + 0.01 ? rowH : 0);
+        const end = foot + under * rowH;
         const w1 = optNum(o, "gridWidth", 0.5, 10, 1);
         for (const v of xs) {
             styledLine(out.prims, [v, y0], [v, end], optColor(o, "gridColor", k.grid), w1, optEnum(o, "gridStyle", GRID_STYLES, "solid"));

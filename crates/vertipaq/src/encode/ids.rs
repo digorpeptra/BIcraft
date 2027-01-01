@@ -334,6 +334,10 @@ fn hash_as_coded<'a>(
         _ => longs.reserve_exact(distinct),
     }
     for (code, v) in values.values().enumerate().skip(1) {
+        // (two whole numbers so large may be one double)
+        if matches!(v, CellRef::Int(n) if storage == StorageType::Real && n.unsigned_abs() > 1 << 53) {
+            return Ok(None);
+        }
         match physical_of(values, code, v, logical)? {
             Physical::Long(n) => longs.push(n),
             Physical::Real(r) if r.is_nan() || (r == 0.0 && r.is_sign_negative()) => return Ok(None),
@@ -583,6 +587,9 @@ fn divisor_of(magnitude: f64) -> Result<i64, Error> {
     let bad = || unsupported(format!("value-encoding Magnitude {magnitude}"));
     if !magnitude.is_finite() || magnitude <= 0.0 || magnitude > 1.0 {
         return Err(bad());
+    }
+    if let Some(power) = crate::column::power_of_ten(magnitude) {
+        return Ok(power);
     }
     let inverse = 1.0 / magnitude;
     let m = inverse.round();

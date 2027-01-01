@@ -8,15 +8,15 @@
 use super::box_plot::{CENTERS, MAX_BOXES, Stats};
 use super::bullet::{LEFT, SEEN};
 use super::{
-    Data, Opts, PAD, Title, Units, axis_domain, density, fit, label_width, lang_in, names_of, path,
-    plot_back, poly, room_for, row_extra, scale, text_at, value_text, x_axis, x_grid,
+    Data, FormatUnit, Opts, PAD, Title, Units, axis_domain, density, fit, label_width, lang_in, names_of,
+    path, plot_back, poly, room_for, row_extra, scale, text_at, unit_of_roles, value_text, x_axis, x_grid,
 };
 use crate::chart_pack::lerp_color;
 use crate::inks::Ink;
 use crate::item_scroll::{Reader, SIDE, View};
 use crate::look::{Look, clip_to, contrast, mix};
 use crate::room::SCALE;
-use crate::spec::{Deco, Domain, Prim, TextOpts, dressed, est, inside, line, r2, text, unit_text};
+use crate::spec::{Deco, Domain, Prim, TextOpts, dressed, est, inside, line, r2, text};
 use crate::visual_words::word;
 
 /// A category: its name, its statistics, its rows and its values.
@@ -48,6 +48,7 @@ struct Frame<'a> {
     boxes: &'a [Group],
     names: Vec<String>,
     lang: &'a str,
+    unit: FormatUnit,
     /// The names', the figures' and the scale's texts.
     tx: TextOpts,
     tl: TextOpts,
@@ -81,6 +82,7 @@ impl<'a> Frame<'a> {
             boxes,
             names: boxes.iter().map(|b| clip_to(&b.0, 40)).collect(),
             lang: lang_in(d),
+            unit: unit_of_roles(d, k, &["value"], lang_in(d)),
             show_x: d.col("category", 0).is_some() && tx.shown(true),
             tx,
             tl: text_at(o.0, "labels", k.value, &k.label),
@@ -108,7 +110,7 @@ impl<'a> Frame<'a> {
 
     fn figure(&self, v: f64, most: f64) -> String {
         let s = value_text(self.d, &["value"], v, self.lang);
-        unit_text(&self.tl, v, most, self.lang, s)
+        self.unit.label(&self.tl, v, most, self.lang, s)
     }
 
     /// The height of the key over the rows (0: none).
@@ -209,7 +211,7 @@ pub(super) fn stats_of(s: &Stats) -> Vec<f64> {
         s.q3,
         s.max,
         s.mean,
-        s.outliers.len() as f64,
+        s.beyond as f64,
     ]
 }
 
@@ -413,7 +415,9 @@ pub(super) fn ranges(
     }
     f.row_names(out, &view, from, from - PAD - side.h, &mid);
     if numbers {
-        x_axis(out, k, &ln.axis, &dom, left, right, bottom, w, &f.ty, f.lang, "");
+        x_axis(
+            out, k, &ln.axis, &dom, left, right, bottom, w, &f.ty, f.lang, &f.unit,
+        );
     }
     foot.below(out, k, left, right, h - PAD);
     side.beside(out, k, top, bottom);
@@ -446,8 +450,14 @@ fn piece(x: f64, y: f64, w: f64, h: f64, fill: &str) -> Prim {
     }
 }
 
+/// The values `vals` of a category of `s`, each as many as it stands for when they are some of its values.
+pub(super) fn weighted(s: &Stats, vals: &[f64]) -> Vec<(f64, f64)> {
+    let each = s.n.max(vals.len()) as f64 / vals.len().max(1) as f64;
+    vals.iter().map(|v| (*v, each)).collect()
+}
+
 /// The places of `m` values spread evenly over `n` sorted ones, the first and the last among them.
-fn sampled(n: usize, m: usize) -> Vec<usize> {
+pub(crate) fn sampled(n: usize, m: usize) -> Vec<usize> {
     if n <= m || m < 2 {
         return (0..n.min(m.max(1))).collect();
     }
@@ -496,7 +506,7 @@ pub(super) fn values(
     let shown = || boxes.iter().skip(view.first).take(n).enumerate();
     u.cuts.add(
         "Values without a point, a sample is drawn: {0}",
-        shown().map(|(_, b)| b.3.len().saturating_sub(share)).sum(),
+        shown().map(|(_, b)| b.1.n.saturating_sub(share)).sum(),
     );
     k.push_card(out, w, h);
     u.chart = Some([left, top, right - left, bottom - top]);
@@ -525,7 +535,7 @@ pub(super) fn values(
         let base = y0 + head + tall;
         let foot = y0 + high - 2.0;
         let first = out.len();
-        let weighted: Vec<(f64, f64)> = vals.iter().map(|v| (*v, 1.0)).collect();
+        let weighted = weighted(s, vals);
         // the shape runs a little past the ends, where it comes down to nothing
         let past = (s.max - s.min) * 0.15;
         let (a, b) = ((s.min - past).max(dom.lo), (s.max + past).min(dom.hi));
@@ -567,7 +577,9 @@ pub(super) fn values(
         let marks: Vec<usize> = (first..out.len()).collect();
         u.unit(rows.clone(), stats_of(s), &marks);
     }
-    x_axis(out, k, &ln.axis, &dom, left, right, bottom, w, &f.ty, f.lang, "");
+    x_axis(
+        out, k, &ln.axis, &dom, left, right, bottom, w, &f.ty, f.lang, &f.unit,
+    );
     let mid = |g: usize| top + step * (g as f64 + 0.5);
     f.row_names(out, &view, left, left - PAD - side.h, &mid);
     foot.below(out, k, left, right, h - PAD);

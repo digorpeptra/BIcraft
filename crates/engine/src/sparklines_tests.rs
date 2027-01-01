@@ -130,7 +130,7 @@ fn data_format_writes_the_projection_format_and_the_values_show_it() {
         (json!({"type": "decimal", "decimals": 1}), "#,0.0"),
         (json!({"type": "whole", "thousands": false}), "0"),
         // as Power BI Desktop 2.159.1231.0's card writes or recognizes them
-        // (docs/formats/sparklines.md "Data format in Desktop")
+        // (docs/formats/sparklines.md "Data format")
         (json!({"type": "percentage", "decimals": 0}), "0%"),
         (json!({"type": "percentage", "thousands": true}), "#,0.00%"),
         (

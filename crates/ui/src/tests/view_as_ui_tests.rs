@@ -113,7 +113,7 @@ fn open_dialog(h: &mut Harness<'_, App>, tab: &str, button: &str) {
     // the tab, unless its ribbon is shown already (a click on the shown tab folds the ribbon)
     if h.query_by_label(button).is_none() {
         h.get_all_by_label(tab)
-            .find(|n| n.accesskit_node().role() == egui::accesskit::Role::Button)
+            .find(|n| n.accesskit_node().role() == egui::accesskit::Role::Tab)
             .unwrap_or_else(|| panic!("no {tab} tab"))
             .click();
         steps(h, 3);
