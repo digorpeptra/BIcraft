@@ -1,5 +1,5 @@
 //! A column's compressed segments with only some of its rows: what a role keeps of a table
-//! (`docs/storage-engine.md`, "Row-level security"). The rows stay in their order and keep their
+//! (`docs/dev/storage-engine.md`, "Row-level security"). The rows stay in their order and keep their
 //! data ids, so what the column knows of its ids (values, an affine encoding) still holds; no
 //! trace of the rows left out remains in the segments.
 //! Role: filter column row (fast-path)

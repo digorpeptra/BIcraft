@@ -1404,6 +1404,7 @@ pub const HDFS_FILES: &[(&str, &str)] = &[
     ("/data/notes.txt", "synthetic notes"),
     // the name node sends its read to another scheme
     ("/data/elsewhere.csv", "never read"),
+    ("/odd/a+b 100%41.csv", "Region,Amount\r\nNorth,7\r\n"),
 ];
 
 /// A synthetic WebHDFS name node (`/webhdfs/v1/…?op=LISTSTATUS`, `op=OPEN`) over [`HDFS_FILES`]
@@ -1453,6 +1454,7 @@ pub fn hdfs(r: &Request, base: &str) -> Reply {
                     base.replacen("http://", "https://", 1)
                 )
             } else {
+                let p = p.replace('%', "%25").replace(' ', "%20").replace('+', "%2B");
                 format!("{base}/datanode/webhdfs/v1{p}?op=OPEN&namenoderpcaddress=nn:8020&offset=0")
             };
             Reply::new(307, "application/octet-stream", target)

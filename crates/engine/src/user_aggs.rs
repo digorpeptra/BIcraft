@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use bicraft_model::{DataType, SemanticModel, Table};
+use bicraft_model::{DataType, Relationship, SemanticModel, Table};
 use serde_json::{Map, Value, json};
 
 use crate::Session;
@@ -293,6 +293,38 @@ fn refusal(m: &SemanticModel, agg: usize, rows: &[(String, DataType, Mapping)]) 
     None
 }
 
+/// What to say of the relationships of the aggregation table `name` (its mappings `rows`) whose column no Group by entry
+/// maps, where a detail table is related to the same table: nothing in the model says that both hold the same key, and a ship
+/// date beside an order date gives other values by month than the detail table.
+fn unmapped_keys(m: &SemanticModel, name: &str, rows: &[(String, DataType, Mapping)]) -> Vec<String> {
+    let is = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+    let mapped = |column: &str| {
+        rows.iter()
+            .any(|(c, _, x)| is(c, column) && x.summarization == "groupBy")
+    };
+    let of = |r: &&Relationship| r.is_active && is(&r.from_table, name) && !mapped(&r.from_column);
+    let mut out = Vec::new();
+    for r in m.relationships.iter().filter(of) {
+        let detail = m.relationships.iter().find(|d| {
+            d.is_active
+                && is(&d.to_table, &r.to_table)
+                && rows.iter().any(|(_, _, x)| is(&x.base_table, &d.from_table))
+        });
+        let Some(d) = detail else { continue };
+        out.push(format!(
+            "{} is related to {} and has no groupBy entry: nothing says that it holds the same key as {}, by which \
+             the detail table is related. If it holds another one (a ship date beside an order date), a visual by {} \
+             shows other values than the detail table; map it with groupBy, and BIcraft reads the detail table where \
+             the two differ",
+            dax_column(&r.from_table, &r.from_column),
+            dax_table(&r.to_table),
+            dax_column(&d.from_table, &d.from_column),
+            dax_table(&r.to_table),
+        ));
+    }
+    out
+}
+
 /// `table.set_aggregations`.
 pub(crate) fn table_set_aggregations(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(p, &["table", "columns", "precedence"])?;
@@ -357,6 +389,7 @@ pub(crate) fn table_set_aggregations(s: &mut Session, p: &Value) -> Result<Value
             m.compatibility_level = Some(LEVEL);
             notes.push(format!("the compatibility level was raised from {l} to {LEVEL}"));
         }
+        notes.extend(unmapped_keys(m, &name, &rows));
         let t = m.tables.get_mut(ti).ok_or("internal: table index out of range")?;
         for ((c, x), was) in t.columns.iter_mut().zip(&next).zip(&touched) {
             if !*was {

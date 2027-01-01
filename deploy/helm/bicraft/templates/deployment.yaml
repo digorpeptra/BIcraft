@@ -9,12 +9,12 @@ metadata:
 spec:
   {{- if .Values.server.readOnly }}
   # Read replicas (--read-only): every pod serves the saved files and none writes, so several pods
-  # share the volume and an upgrade rolls (docs/kubernetes.md, "Read replicas").
+  # share the volume and an upgrade rolls (docs/dev/kubernetes.md, "Read replicas").
   replicas: {{ int .Values.replicaCount }}
   strategy:
     type: RollingUpdate
   {{- else }}
-  # One session per workspace: never two pods on one volume (ReadWriteOnce, docs/server-mode.md).
+  # One session per workspace: never two pods on one volume (ReadWriteOnce, docs/dev/server-mode.md).
   replicas: 1
   strategy:
     type: Recreate
@@ -147,11 +147,11 @@ spec:
             - --proxy-resolves
             {{- end }}
             {{- if .Values.server.readOnly }}
-            # every caller a reader, nothing written under the root (docs/server-mode.md)
+            # every caller a reader, nothing written under the root (docs/dev/server-mode.md)
             - --read-only
             {{- end }}
             {{- if include "bicraft.recovery" . }}
-            # journals of unsaved edits, one subfolder per workspace (docs/recovery.md)
+            # journals of unsaved edits, one subfolder per workspace (docs/dev/recovery.md)
             - --recovery-dir
             - {{ .Values.recovery.mountPath | quote }}
             {{- end }}
@@ -164,7 +164,7 @@ spec:
             - --allow-autosave
             {{- end }}
             {{- if .Values.metrics.enabled }}
-            # Prometheus metrics on their own port (no authentication, no model data; docs/kubernetes.md
+            # Prometheus metrics on their own port (no authentication, no model data; docs/dev/kubernetes.md
             # "Observability"). $(POD_IP) comes from the downward API below.
             - --metrics-listen
             - {{ printf "%s:%d" .Values.metrics.host (int .Values.metrics.port) | quote }}
@@ -175,7 +175,7 @@ spec:
             {{- if not .Values.viewer.enabled }}
             - --no-viewer
             {{- else }}
-            # the live viewer at /w/<id>/view/ (docs/kubernetes.md "Viewer"): read-only copies of saved
+            # the live viewer at /w/<id>/view/ (docs/dev/kubernetes.md "Viewer"): read-only copies of saved
             # files for readers, private views per browser page
             - --viewer-copies
             - {{ int .Values.viewer.copies | quote }}
@@ -237,7 +237,7 @@ spec:
             - /etc/bicraft/tls-client-crl/ca.crl
             {{- end }}
             {{- if has (toString .Values.tls.clientOcsp) (list "prefer" "require") }}
-            # client certificates checked by OCSP too (docs/auth.md "Revoked client certificates")
+            # client certificates checked by OCSP too (docs/dev/auth.md "Revoked client certificates")
             - --tls-client-ocsp
             - {{ toString .Values.tls.clientOcsp }}
             {{- end }}
@@ -246,7 +246,7 @@ spec:
             - --tls-require-client-cert
             {{- end }}
             {{- if and .Values.metrics.enabled .Values.metrics.tls }}
-            # the metrics port speaks the same TLS (docs/auth.md "Certificate-bound tokens")
+            # the metrics port speaks the same TLS (docs/dev/auth.md "Certificate-bound tokens")
             - --metrics-tls
             {{- end }}
             {{- end }}
@@ -334,7 +334,7 @@ spec:
             {{- end }}
             {{- if .Values.viewer.enabled }}
             {{- with .Values.viewer.embed.origins }}
-            # the origins that may frame the embed page (docs/embedding.md)
+            # the origins that may frame the embed page (docs/dev/embedding.md)
             - name: BICRAFT_EMBED_ORIGINS
               value: {{ join "," . | quote }}
             {{- end }}

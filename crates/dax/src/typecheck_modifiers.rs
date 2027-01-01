@@ -1,5 +1,5 @@
 //! Filter modifiers (G19) and the `SUMMARIZECOLUMNS` rules found with them, probed on the engine
-//! (oracle categories `modifiers` and `sections-2`, see `docs/dax-oracle.md`).
+//! (oracle categories `modifiers` and `sections-2`, see `docs/dev/dax-oracle.md`).
 //!
 //! A *filter modifier* changes the filter context instead of producing a value: `USERELATIONSHIP`,
 //! `CROSSFILTER`, `REMOVEFILTERS`, `ALLCROSSFILTERED`, `ALL()`/`ALLSELECTED()` without arguments,

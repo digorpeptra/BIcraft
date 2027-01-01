@@ -768,3 +768,50 @@ fn a_row_without_a_date_has_not_the_stocks_of_no_day() {
     assert!(rows.iter().all(|r| r["Cal[Month]"] != 2), "{rows:?}");
     assert!(rows.iter().any(|r| r["Cal[Month]"] == 3), "{rows:?}");
 }
+
+/// A condition compares each row with a value of the cell after another condition on a column: that value is the one of all the
+/// rows of the cell, not of those that the first condition keeps. The answers are worked out by hand.
+#[test]
+fn a_value_of_the_cell_is_compared_under_the_filters_of_the_cell() {
+    let mut d = Few::new();
+    // the first day: weights 2, 11 and 28, amounts of -3 in all, 77 without the first row; the second: nothing kept
+    for (day, amount, weight, tag) in [
+        (44_200.0, -80, Some(2.0), Some("X")),
+        (44_200.0, 164, Some(11.0), None),
+        (44_201.0, 31, None, None),
+        (44_200.0, -87, Some(28.0), None),
+    ] {
+        let cells = [
+            ("Ship", CellValue::DateTime(day)),
+            ("Amount", CellValue::Decimal(amount * 10_000)),
+            ("Weight", weight.map_or(CellValue::Null, CellValue::Real)),
+            ("Tag", tag.map_or(CellValue::Null, text)),
+        ];
+        d.row("Sales", &cells);
+    }
+    let mut s = session(&d.0);
+    for (of, value) in [
+        ("SUM(Sales[Amount]) < Sales[Weight]", 308.0),
+        ("MIN(Sales[Weight]) < Sales[Weight]", 308.0),
+        ("Sales[Weight] < SUM(Sales[Amount])", 0.0),
+        ("Sales[Weight] >= COUNTROWS(Sales) * 9", 784.0),
+    ] {
+        let q = format!(
+            "EVALUATE SUMMARIZECOLUMNS(Sales[Ship], \"v\", MINX(FILTER(Sales, Sales[Tag] <> \"x\" && {of}), \
+             Sales[Weight] * MAX(Sales[Weight])))"
+        );
+        let got = evaluate(&mut s, &q, true).unwrap();
+        let rows = got["results"][0]["rows"].as_array().unwrap();
+        let of_day = |day: &str| {
+            let r = rows.iter().find(|r| r["Sales[Ship]"].to_string().contains(day));
+            r.and_then(|r| r["[v]"].as_f64())
+        };
+        assert_eq!(of_day("2021-01-04"), Some(value).filter(|v| *v != 0.0), "{q}");
+        let judged = evaluate(&mut s, &q, false);
+        assert!(
+            agree(&judged, &Ok(got.clone()), false, EXACT),
+            "{q}: {}",
+            shown(&judged)
+        );
+    }
+}

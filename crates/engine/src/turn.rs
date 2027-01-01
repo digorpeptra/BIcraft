@@ -3,7 +3,7 @@
 //! writes it turned ([`for_file`]) with the settings Desktop has (`crate::turn_rules`), and every
 //! reader of a file turns it back ([`from_file`]) by the record each page and visual then carries. A
 //! setting changed in Desktop in between is kept, read on its other side. The design is in
-//! `docs/right-to-left.md`.
+//! `docs/dev/right-to-left.md`.
 //!
 //! Role: convert report layout (desktop-compatible)
 
@@ -27,7 +27,7 @@ const RECORD: &str = "BIcraft_Turned";
 /// The start of the ids that hold the record a second time, `<part>/<parts>:<text>` after it: Desktop
 /// leaves the annotations out of what it copies and keeps an entry without properties scoped to an
 /// id, as `crate::direction` does. One of 491 characters was kept whole
-/// (docs/right-to-left.md), so a longer record is cut.
+/// (docs/dev/right-to-left.md), so a longer record is cut.
 const MARK: &str = "BIcraft_Turned:";
 /// Characters of the record in one id.
 const PART: usize = 400;
@@ -50,7 +50,7 @@ fn named(a: &Value, name: &str) -> bool {
 }
 
 /// The value of annotation `name` in `extra`.
-fn annotation<'a>(extra: &'a Properties, name: &str) -> Option<&'a str> {
+pub(crate) fn annotation<'a>(extra: &'a Properties, name: &str) -> Option<&'a str> {
     let list = extra.get("annotations")?.as_array()?;
     list.iter().find(|a| named(a, name))?.get("value")?.as_str()
 }
@@ -81,7 +81,7 @@ fn set_on(r: &mut Report, value: bool) {
 
 /// Adds an annotation at the end of the list; `None` when `annotations` is no list, else whether the
 /// list is new.
-fn add_annotation(extra: &mut Properties, name: &str, value: &str) -> Option<bool> {
+pub(crate) fn add_annotation(extra: &mut Properties, name: &str, value: &str) -> Option<bool> {
     let new = !extra.contains_key("annotations");
     let list = extra
         .entry("annotations")
@@ -92,7 +92,7 @@ fn add_annotation(extra: &mut Properties, name: &str, value: &str) -> Option<boo
 }
 
 /// Removes annotation `name`, and the list it leaves empty when `whole`.
-fn drop_annotation(extra: &mut Properties, name: &str, whole: bool) {
+pub(crate) fn drop_annotation(extra: &mut Properties, name: &str, whole: bool) {
     let Some(list) = extra.get_mut("annotations").and_then(Value::as_array_mut) else {
         return;
     };

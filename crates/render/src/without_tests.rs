@@ -35,7 +35,18 @@ fn cases() -> Vec<(Value, &'static str, &'static str)> {
             "no_data",
             "There is no data yet",
         ),
+        (
+            said("unavailable", "refresh_failed"),
+            "no_data",
+            "the last refresh failed",
+        ),
+        (said("unavailable", "refresh_file"), "no_data", "was not found"),
         (said("error", "memory"), "error", "more memory"),
+        (
+            said("error", "memory_machine"),
+            "error",
+            "the other programs leave",
+        ),
         (said("unsupported", "time"), "error", "too long"),
         (said("error", "cancelled"), "error", "cancelled"),
         (said("error", "roles"), "error", "security roles"),

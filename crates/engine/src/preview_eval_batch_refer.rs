@@ -1,5 +1,5 @@
 //! What the plan by blocks makes of the functions of dates, and of measures in a model that has calculation groups
-//! (`docs/batch-evaluation.md`, "Dates" and "Calculation groups"): the first are tables of dates that filter, the second
+//! (`docs/dev/batch-evaluation.md`, "Dates" and "Calculation groups"): the first are tables of dates that filter, the second
 //! references, whose expressions are translated once, apart from who refers to them.
 //!
 //! Role: parse dax-expression measure
@@ -126,7 +126,7 @@ impl Planner<'_, '_, '_> {
         (chain, upto): (Rc<Vec<(&'static str, Expr)>>, usize),
         x: [X; 2],
     ) -> Out<X> {
-        let ops = ["+", "-", "*", "ISINT64", "ISINTEGER", "ISDOUBLE"];
+        let ops = ["+", "-", "*", "ISINT64", "ISINTEGER", "ISDOUBLE", "GIVEN"];
         let Some(op) = ops.into_iter().find(|o| *o == op) else {
             return undone("an operator");
         };
@@ -141,12 +141,28 @@ impl Planner<'_, '_, '_> {
             sides: sides.map(Expr::clone),
             chain,
             upto,
+            results: None,
             scope: self.scope(),
             env: self.typed_vars(),
             selected: self.selected.clone(),
             at: Rc::new(at),
         };
         Ok(X::Under(Rc::new(typed), Box::new(x)))
+    }
+
+    /// `x`, the result `at` of those `written` in the function `up`, whose types the items its measures are under tell.
+    pub(super) fn given_later(&mut self, up: &str, (written, at): (&Rc<Vec<Expr>>, usize), x: X) -> Out<X> {
+        let Some(of) = written.get(at) else {
+            return undone("a result that is not there");
+        };
+        let beside = X::Const(V::Blank);
+        let mut made = self.typed_after("GIVEN", [of, of], (Rc::default(), at), [x, beside])?;
+        if let X::Under(typed, _) = &mut made
+            && let Some(typed) = Rc::get_mut(typed)
+        {
+            typed.results = Some((up.to_string(), Rc::clone(written)));
+        }
+        Ok(made)
     }
 
     /// The place of the measure `def` among those referred to.

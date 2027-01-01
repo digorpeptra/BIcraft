@@ -275,6 +275,46 @@ fn export_data_from_the_header_and_the_setting() {
     let _ = std::fs::remove_file(&out);
 }
 
+/// The formatted numbers of a .csv are the report's, or this window's when its language writes them otherwise (G53).
+#[test]
+fn a_csv_can_have_its_numbers_in_the_windows_language() {
+    let out = tmp("numbers.csv");
+    let mut shell = engine_shell(Caps::DESKTOP, || {
+        let mut s = session();
+        s.execute("model.set", &json!({"culture": "fr-FR"})).unwrap();
+        let format = json!({"name": "Total", "format_string": "0.00"});
+        s.execute("measure.set", &format).unwrap();
+        s
+    });
+    let to = out.to_path_buf();
+    shell.pick_save = Some(Box::new(move |_, _, _, _, slot| {
+        *slot.borrow_mut() = Some(Some(to.clone()))
+    }));
+    let mut h = app_with(shell);
+    let page = h.state().page_names()[0].0.clone();
+    let visual = chart(&h);
+    let mut export = |own: bool| {
+        let p = json!({"page": page, "visual": visual});
+        crate::ribbon::invoke(h.state_mut(), "visual.export_data", p);
+        steps(&mut h, 3);
+        let window = "this window's language (en-US)";
+        assert!(h.query_by_label(window).is_none(), "a workbook has numbers");
+        h.get_by_label(".csv (up to 30,000 rows)").click();
+        steps(&mut h, 2);
+        if own {
+            h.get_by_label(window).click();
+            steps(&mut h, 2);
+        }
+        h.get_by_label("Export…").click();
+        steps(&mut h, 4);
+        h.get_by_label("Cancel").click();
+        steps(&mut h, 2);
+        std::fs::read_to_string(&out).unwrap()
+    };
+    assert!(export(false).contains("100,00"));
+    assert!(export(true).contains("100.00"));
+}
+
 /// A driven source that answers every command `Ok` with the `out` it was given, without
 /// writing anything (the browser test: the file is the server's).
 struct Answering {

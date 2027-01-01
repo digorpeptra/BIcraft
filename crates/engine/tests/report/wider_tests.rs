@@ -522,3 +522,62 @@ fn every_member_of_the_details_of_a_pie_has_its_slice() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A pie of thousands of slices in the page keeps the labels that have room, as the renderer does: past a hundred
+/// too many, all the others' lines covered it (G1087).
+#[test]
+fn the_lines_of_a_pies_labels_do_not_cover_it_in_the_page() {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Shop"}));
+    let m = "Table.FromList({1..900}, each {\"Item \" & Text.From(_), 100 + _}, type table [Item = text, N = Int64.Type])";
+    run(&mut s, "table.import", json!({"name": "Sales", "m": m}));
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "Sales", "name": "Sold", "expression": "SUM(Sales[N])"}),
+    );
+    // (a report without a base theme draws its labels as older reports do)
+    run(&mut s, "report.new", json!({"base_theme": "none"}));
+    for ty in ["pieChart", "donutChart"] {
+        let v = add(&mut s, ty, &[("Category", "Sales[Item]"), ("Y", "[Sold]")]);
+        let Some(out) = draw_with_node(&json!([{"marks": alone(&s, &v)}])) else {
+            eprintln!("note: node is not on the PATH; the page's pie is not drawn (development check)");
+            return;
+        };
+        let slices = out[0]["shapes"].as_array().unwrap().iter();
+        let slices = slices.filter(|x| x["fill"].is_array()).count();
+        assert!(slices >= 900, "{ty}: {slices} slices drawn");
+        // a label's line: from its slice, bent once, then across
+        let lines: Vec<Vec<[f64; 2]>> = out[0]["shapes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|x| x["stroke"].is_array())
+            .filter_map(|x| {
+                let ends = x["path"].as_str()?.strip_prefix('M')?.split(" L");
+                let at = |p: &str| -> Option<[f64; 2]> {
+                    let (x, y) = p.split_once(' ')?;
+                    Some([x.parse().ok()?, y.parse().ok()?])
+                };
+                ends.map(at).collect::<Option<Vec<_>>>().filter(|l| l.len() == 3)
+            })
+            .collect();
+        for right in [false, true] {
+            let mut ends: Vec<f64> = lines
+                .iter()
+                .filter(|l| (l[2][0] > l[1][0]) == right)
+                .map(|l| l[2][1])
+                .collect();
+            ends.sort_by(f64::total_cmp);
+            assert!(ends.len() > 1, "{ty}: labels are drawn, {}", lines.len());
+            let near = ends.windows(2).map(|w| w[1] - w[0]).fold(f64::MAX, f64::min);
+            assert!(near > 5.0, "{ty}: {} lines, {near} px apart", ends.len());
+            let (first, last) = (ends[0], ends[ends.len() - 1]);
+            assert!(
+                first > 0.0 && last < 420.0,
+                "{ty}: {} lines, from {first} to {last} px",
+                ends.len()
+            );
+        }
+    }
+}

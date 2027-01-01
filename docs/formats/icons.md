@@ -72,6 +72,12 @@ the renderer's decoder before it is stored). `icon.add` refuses an unknown name 
 matches), `color` with `theme_color`, a theme colour the theme does not have, and sizes or stroke
 widths out of range, and leaves the report unchanged.
 
+## Beside a value
+
+A visual that shows an icon beside a value ([visual-identity.md](visual-identity.md#icons)) carries it as one path, not as an SVG: `Icon::outline` (`crates/lucide/src/outline.rs`) writes the icon's paths, circles, ellipses, rectangles and lines
+as absolute `M`, `L`, `C` and `Z` on the 24-unit grid, with two decimals, to be stroked 2 wide with round ends and joins. An arc becomes curves of a quarter turn at most (SVG 1.1, appendix F.6). Both drawers read those four letters and refuse any other text.
+Only the icons in use go with the report, with one line beside them that names the set and its licence (`licence` in the list).
+
 ## Search
 
 `icon.search` and the gallery match the words of each icon's name, Lucide's tags, categories and

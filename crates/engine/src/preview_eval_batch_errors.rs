@@ -1,4 +1,4 @@
-//! Errors carried beside the values of a column (`docs/batch-evaluation.md`): which rows have one, and each
+//! Errors carried beside the values of a column (`docs/dev/batch-evaluation.md`): which rows have one, and each
 //! different error once. One that no expression asks for goes away with its rows; one that reaches the answer is
 //! told in the evaluator's words, that of the first row it would have read.
 //!

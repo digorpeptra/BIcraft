@@ -217,8 +217,8 @@ fn a_picture_drawn_once_counts_the_items_without_room() {
             bicraft_render::render_page(&snap, 0, &none, &fonts, opts).unwrap()
         };
         let bars = |img: &bicraft_render::PageImage| {
-            let l = img.hits.iter().filter_map(bicraft_render::hits::Hit::to_json);
-            l.filter(|h| !h["scroll"].is_null()).count()
+            let l = bicraft_render::hits::list_json(&img.hits);
+            l.filter(|(h, _)| !h["scroll"].is_null()).count()
         };
         let live = draw(&bicraft_render::RenderOptions {
             hits: true,

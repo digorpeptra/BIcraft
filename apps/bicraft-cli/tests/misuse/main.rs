@@ -1,4 +1,4 @@
-//! The command line used wrongly (docs/cli.md): what it says, where, with which exit code, and what
+//! The command line used wrongly (docs/agents/cli.md): what it says, where, with which exit code, and what
 //! it leaves on disk. Also the example and the completions of every subcommand.
 
 use std::path::Path;
