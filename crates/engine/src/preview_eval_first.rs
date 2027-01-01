@@ -334,6 +334,7 @@ fn rows_in_order(
         shown,
         base: &base,
         groups: &groups,
+        there: eng.groups_over_tables(&base, &groups)?,
         named: &named,
     };
     if let Some(met) = &mut met
@@ -615,6 +616,8 @@ struct Made<'f> {
     shown: usize,
     base: &'f FCtx,
     groups: &'f [ColId],
+    /// The candidates that the visual's filters over several tables leave: no other is a row of it.
+    there: super::together::GroupsHeld,
     /// The error of a field ([`candidate_row`]).
     named: &'f dyn Fn(usize, Fail) -> Fail,
 }
@@ -645,6 +648,12 @@ impl Made<'_> {
         held: bool,
         blank_at: Option<usize>,
     ) -> Result<bool, Fail> {
+        if !self.there.all() {
+            eng.tick(1)?;
+            if !self.there.holds(cand) {
+                return Ok(true);
+            }
+        }
         if !super::batch::on() || eng.store.is_none() {
             return self.take_one(eng, cand, held, blank_at);
         }
@@ -1052,7 +1061,7 @@ impl<'f> Met<'f> {
         eng.members_of = self.members.clone().filter(|_| narrowed.is_some());
         let cells = eng.listing(true, |eng| {
             let fc = narrowed.unwrap_or(self.base);
-            eng.combos(fc, self.groups, Narrowed::OwnWithPartner, Some(&self.behind))
+            eng.combos_shown(fc, self.groups, Narrowed::OwnWithPartner, Some(&self.behind))
         });
         eng.members_of = None;
         eng.max_candidates = most;

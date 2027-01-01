@@ -20348,7 +20348,11 @@ Found while a table of a database was made to answer before a file has its rows 
   calendar's first day, whose `[Total]` is blank, that have the 1. The right answer is 16 rows and the 1 on the first day kept, as `dax.evaluate` gives for the same question written as a query. By `Calendar[Day]` alone, or with a measure without `ALLSELECTED`, the visual is right.
 - **Where to look.** `by_groups` of `crates/engine/src/preview_untotalled.rs` gives the groups kept as a condition on columns of two tables; what evaluates the visual then does not hold it in the cell nor in `ALLSELECTED`.
 - **Effect.** The events of a Line / Area+ with a legend stay on the chart, by luck; a running share or a rank over `ALLSELECTED` may be of too many groups.
-- **Effort.** M. **Priority.** P2.
+- **Done (2027-01-01).** A list of values over columns of several tables filters a visual as the same list filters a query (`Engine::listed_filters`), and its groups are those the filters hold together (`combos_shown`). Each visual is compared with its query:
+  `every_visual_has_the_rows_and_the_figures_of_its_query` (groups × filters × measures, in a table, a matrix, a line and a column chart), and `a_group_that_a_measure_filter_leaves_out_stays_out_beside_any_measure`.
+- **Left.** (a) The comparison for a matrix with columns, cards, clicks between visuals and sources read live. (b) An exclusion of pairs (`Not` of a list) keeps the rows as before; a measure that changes one of its columns was not compared. (c) Beside Desktop: a running total over
+  `ALLSELECTED(Calendar)` under a filter on days and countries together adds every country's rows of the days kept, as the rule of `CALCULATE` says; no answer of Desktop is recorded.
+- **Effort.** S. **Priority.** P2.
 
 ### G1309. A served report opens on a phone: what is left (2026-12-31)
 
