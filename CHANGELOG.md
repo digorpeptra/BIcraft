@@ -14,6 +14,7 @@ files.
 
 ### Fixed
 
+- **Save as a project is no longer refused in one folder out of a thousand**, after 30 seconds, with "another BIcraft process is writing it", when no other was: the same folder refused every time (G504).
 - **Shares and running totals of what is selected, in a visual filtered by a measure**: with a filter such as "total above 80" on a visual by country and year, `ALLSELECTED` of the calendar or of the countries counted the years kept for another country too (316.5 where Power BI shows 276.5). The same under pairs clicked, included or excluded, in queries, and for two columns of one table (G1487). A running total over the days selected (`FILTER(ALLSELECTED(Date), …)`) follows the model's setting of value filters, as in Power BI: in a model made by BIcraft, it goes on counting the days of every pair (G1489).
 - **A table by day and country under a filter on pairs of a country and a year** has the days of the pairs kept alone: with a running total, it showed the days of years kept for another country too (1,712 rows where Power BI has 981). The same in matrices and charts, under pairs clicked, included or excluded, in queries and over a database read live (G1494).
 - **A list of values under `USERELATIONSHIP`**, in a visual filtered on pairs of a column of the facts and a date, read the rows of the usual relationship: `SUMX(VALUES(Sales[Qty]), …)` by day sent added up some of the quantities alone (G1488).

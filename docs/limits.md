@@ -25,7 +25,8 @@ BIcraft is before its version 1.0. This page says what to check before you rely 
   rows can be refused.
 - **Server and Kubernetes: a preview.** Sign-in was tried with Keycloak, Dex and oauth2-proxy on one machine, with no
   cloud provider. Kubernetes was tried on a local cluster of one node. Several copies of the server share their sign-ins when they
-  share a folder, never their limits. The server has no timetable of refreshes: [your system's does it](guide/scheduled-refresh.md).
+  share a folder, never their limits. Unsaved edits put aside when a report stays idle may not be offered to who opens it at that very moment: the next
+  opening offers them, whole. The server has no timetable of refreshes: [your system's does it](guide/scheduled-refresh.md).
 - **Power BI.** Files and visuals are checked in Power BI Desktop, not in the Power BI service nor in Report Server.
   BIcraft's visuals are not certified, so the service does not export them to PowerPoint or PDF.
   They were opened in Power BI Desktop with their motifs, icons, shapes and visual identities, not in high contrast.

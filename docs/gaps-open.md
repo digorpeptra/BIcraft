@@ -3879,3 +3879,26 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 - **Left.** Write `transparency` 0 beside a colour when the page has none, as Desktop does when its reader picks a colour (to check there), and `render` draws a page without it as Desktop.
 - **Priority.** P3: a shade, seen on dark pages. S.
 
+### G1510. A click on a slicer takes longer at ten million rows (2027-01-01)
+
+`cargo xtask bench everyday`, 0.16.2 and 0.16.3 in turn on one machine (4 threads of a Xeon Platinum 8573C), two runs each, medians of five:
+the slowest of three clicks takes 54 and 56 ms, then 74 and 75, at ten million rows; 18 then 20 at a million; 13 and 12 at a hundred
+thousand. The other acts are the same within 5 %. Memory while reading: 506 then 552 MB. At a hundred million rows, 0.16.3 alone: 0.60 s.
+The cause is not known: which question of the page takes the time, then which change between the two.
+
+### G1511. The packaged scripts slower than in 0.16.2 (2027-01-01)
+
+`cargo xtask visuals-speed` with a Chromium, 0.16.2 and 0.16.3 in turn on one machine, twice. BIcraft Scatter+ draws every one of its 10,000
+points since 0.16.3 (370 marks before): 198 to 202 ms for the first drawing shown (limit 200), 103 after a filter (limit 100), 115 after a
+change of size. *Show the points*, the same drawing, was over the limit in 0.16.2 too. The others stay far under the limits, but 109
+measures of 462 are slower by more than a tenth and a millisecond, often by a third: list slicer, matrix, dumbbell, ring, spec, bullet, map (first drawing 103
+then 150 ms, loading 18 then 49), and the hover of Line / Area+ (0.7 then 12 ms). In the renderer, the ring alone (5.6 then 7.3).
+
+### G1514. Edits kept and not offered at once (2027-01-01)
+
+`http_recovery::an_expired_view_keeps_its_edits_and_the_file_offers_them_back` failed once on Windows, `offers` and `held` empty. An idle
+view goes in two times (`crates/mcp/src/http/viewer.rs`): it leaves the list, then its session is dropped, which brings its journal to the
+disk, removes the holder file and frees the lock. Who opens the file in between finds the journal held, and the offers are read at the
+opening alone. Nothing is lost: the journal stays, and the next opening offers it whole, a save in between or not
+(`edits_not_offered_at_once_are_offered_at_the_next_opening`, 15 times on Linux and on Windows). This is the likely cause, read in the code and not
+reproduced. To do: keep who opens waiting until the sessions that go are gone, or read the offers again; a test with the drop held back.
