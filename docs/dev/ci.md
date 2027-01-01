@@ -1081,6 +1081,41 @@ switches, `refs`, `visual_props`); not done, the internals stay private. More bu
 well: the measurements above use two, the GitHub runners have four cores, where the work
 waiting for the library runs side by side.
 
+### A few of the engine's tests
+
+`cargo xtask engine-test FILTER...` builds and runs the engine's unit tests whose file or name holds a `FILTER`, without
+compiling the others. `--changed`, or no filter, takes those of the engine's files that git says changed since `main`:
+the tests in the file, in the file of its name (`save_tests.rs`), and in the files it declares by `#[path]`.
+`--list` says which tests and builds nothing.
+
+It is for the time of the work and replaces no check: it ends by saying how many tests passed and how many it left out,
+and `cargo xtask ci` runs them all. When all those chosen are ignored or for another system, it says that nothing ran, and
+fails. `--changed` names each file of the engine that changed and has no unit test. The tests of `crates/engine/tests` are not among them (`cargo test -p bicraft-engine-tests`).
+
+- It keeps a copy of the workspace in `<target>/engine-test/tree`, with each `#[test]` that is not asked for replaced by
+  `#[cfg(any())]`, and so the module of each file of tests that nothing kept takes a helper from. The rest is the same
+  and the lines keep their numbers. A helper left out by mistake is an error of the compiler, never a test that passes.
+- The copy has its own build folder, `<target>/engine-test/build`: the first run compiles the dependencies again. In a
+  folder shared with the workspace, cargo takes one's crates for the other's and can run the tests of an older build.
+  Removing `<target>/engine-test` frees the space.
+- The engine is compiled at `opt-level = 0`, not 1 as in the gate, so a test that watches the time can differ, and in 64
+  parts instead of 8, which holds less memory at once.
+- Two runs with one target folder take turns, from the copy to the end of the tests.
+- `--memory 6G` (Linux, with systemd) stops the build and the tests at that size, so that they do not take the memory
+  of the rest of the machine.
+
+Measured on 2026-12-31 on a Linux laptop (12 threads, 15 GB, other programs open), `CARGO_BUILD_JOBS=2`, the dependencies
+built, one run each; the memory is the most that the processes of the build and the tests held:
+
+| | Tests run | Time | Memory |
+|---|---|---|---|
+| `save` (21 files) | 41 | 89 s | 5.0 GB |
+| `kept_here` | 10 | 83 s | 4.9 GB |
+| `preview_eval_rels` | 14 | 79 s | 5.0 GB |
+
+The whole unit-test binary did not build there within 6.2 GB. More build jobs hold more at once. The build is not
+incremental: one took 52 s after another, but most went past 6.5 GB, reading back what the last one had kept.
+
 ### Where engine tests go
 
 `crates/engine/tests/` holds the engine's integration tests. A new engine test goes there when

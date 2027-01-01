@@ -29,6 +29,7 @@ cargo test -p bicraft-dax some_test_name     # one test
 ```bash
 cargo xtask ci        # fmt --check, layers, docs, temp-dirs, assets, lang, profiles, clippy -D warnings, tests, doctests, wasm check
 cargo xtask ci lint   # one group: lint, test or webui (the GitHub jobs run them side by side)
+cargo xtask engine-test save # the engine's unit tests of `save` alone, for quick feedback (docs/dev/ci.md); not the gate
 cargo xtask heavy     # the nightly path: heavy tests and long fuzz loops (docs/dev/ci.md)
 cargo xtask layers    # the layering check alone
 cargo xtask temp-dirs # tests take their temporary folders from testsupport/tempdir.rs, which removes them

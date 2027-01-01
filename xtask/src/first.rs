@@ -75,7 +75,7 @@ fn git(args: &[&str]) -> Option<String> {
 
 /// The files that differ from `since`, or from the nearest of [`BASES`], those not committed yet among them. `None` without
 /// git or without any of these branches (a machine of GitHub has one commit).
-fn changed_files(since: Option<&str>) -> Option<Vec<String>> {
+pub(crate) fn changed_files(since: Option<&str>) -> Option<Vec<String>> {
     let bases = since.map_or(BASES.to_vec(), |b| vec![b]);
     let near = bases
         .iter()

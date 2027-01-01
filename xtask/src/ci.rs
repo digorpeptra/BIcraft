@@ -196,6 +196,12 @@ const TEST_TARGETS: &[&str] = &["--lib", "--bins", "--tests"];
 /// visual has a minute instead of five seconds: on a busy machine its refusal was compared with data.
 fn test_cargo() -> std::process::Command {
     let mut c = cargo();
+    test_env(&mut c);
+    c
+}
+
+/// The environment of [`test_cargo`].
+pub(crate) fn test_env(c: &mut std::process::Command) {
     for cache in [
         "BICRAFT_TABLE_CACHE",
         "BICRAFT_AGG_CACHE",
@@ -206,7 +212,6 @@ fn test_cargo() -> std::process::Command {
     c.env("BICRAFT_VISUAL_SECONDS", "60");
     // thousands of projects are written, which no power cut concerns: a save does not wait for the disk
     c.env("BICRAFT_TEST_UNSYNCED", "1");
-    c
 }
 
 /// The workspace tests without the heavy ones, or one part of them.
