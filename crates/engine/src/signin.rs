@@ -94,6 +94,8 @@ struct Inner {
     entries: HashMap<(String, String), Entry>,
     /// Sources looked up in the store and not found there, so it is not read for every request.
     absent: HashSet<(String, String)>,
+    /// How many flows have ended signed in.
+    ended: u64,
 }
 
 /// The sign-ins of a session, shared with the connectors and the flows' threads.
@@ -312,6 +314,35 @@ impl SignIns {
             not_remembered,
         };
         g.absent.remove(key);
+        g.ended = g.ended.saturating_add(u64::from(flow.is_some()));
+    }
+
+    /// A sign-in to `source` that ended well in the browser.
+    #[cfg(test)]
+    pub(crate) fn end_one(&self, source: &str) {
+        let key = ("web".to_string(), source.to_string());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let endpoints = Endpoints::entra(signin::ENTRA_AUTHORITY, signin::ENTRA_DEFAULT_TENANT).unwrap();
+        let entry = Entry {
+            client: Client::new(endpoints, "app", vec!["scope".into()]).unwrap(),
+            flow: "browser",
+            remember: false,
+            cancel: Arc::clone(&cancel),
+            state: State::Failed("not finished".into()),
+        };
+        self.lock().entries.insert(key.clone(), entry);
+        let tokens = Tokens {
+            access: Token::new("t"),
+            refresh: None,
+            expires_at: i64::MAX,
+            account: None,
+        };
+        self.complete(&key, Some(&cancel), tokens);
+    }
+
+    /// How many sign-ins have ended well, in the browser or with a code: what was asked of a source before one may be told now.
+    pub(crate) fn ended(&self) -> u64 {
+        self.lock().ended
     }
 
     fn fail(&self, key: &(String, String), flow: &Arc<AtomicBool>, why: String) {

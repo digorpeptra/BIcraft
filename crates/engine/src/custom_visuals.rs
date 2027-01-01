@@ -532,7 +532,7 @@ pub(crate) fn in_folder(path: &str, name: &str) -> bool {
 }
 
 /// Refuses a report whose custom visuals cannot be written.
-fn takes_packages(s: &Session) -> Result<(), String> {
+pub(crate) fn takes_packages(s: &Session) -> Result<(), String> {
     report_ref(s)?;
     if crate::convert::source_is_legacy(s) {
         return Err(

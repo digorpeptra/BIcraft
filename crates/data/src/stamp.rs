@@ -98,6 +98,11 @@ impl Losing {
         self.rounds
     }
 
+    /// Whether [`Losing::note`] of `x` would change what is told: a smaller number was not noted before it.
+    pub(crate) fn would_note(&self, x: f64) -> bool {
+        self.rounded.is_over(x)
+    }
+
     /// Notes that `x` was rounded.
     pub(crate) fn note(&self, x: f64) {
         self.rounded.note(x);
@@ -122,15 +127,24 @@ impl Least {
         Self(Arc::new(AtomicU64::new(Self::NONE)))
     }
 
-    fn note(&self, x: f64) {
+    /// `x` as a word in the order of the numbers.
+    fn key(x: f64) -> u64 {
         let bits = x.to_bits();
-        // in the order of the numbers
-        let key = if bits & Self::SIGN == 0 {
+        if bits & Self::SIGN == 0 {
             bits | Self::SIGN
         } else {
             !bits
-        };
-        if key < self.0.load(Ordering::Relaxed) {
+        }
+    }
+
+    /// Whether `x` is under the least noted.
+    fn is_over(&self, x: f64) -> bool {
+        Self::key(x) < self.0.load(Ordering::Relaxed)
+    }
+
+    fn note(&self, x: f64) {
+        let key = Self::key(x);
+        if self.is_over(x) {
             self.0.fetch_min(key, Ordering::Relaxed);
         }
     }

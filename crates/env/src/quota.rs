@@ -12,7 +12,8 @@
 use std::cell::RefCell;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// What a file takes at least: its place on the disk, and what counting it costs.
@@ -124,6 +125,8 @@ struct State {
     /// Files being replaced by an upload, whose size it was given.
     replacing: Vec<PathBuf>,
     counted: Option<(Instant, u64)>,
+    /// The last count, whatever was written since.
+    known: Option<u64>,
 }
 
 impl PartialEq for Quota {
@@ -136,40 +139,137 @@ impl Eq for Quota {}
 
 /// The bytes `folders` hold, and those of them under `own`; nothing under `skip` counts, both given
 /// by their real names ([`forms`]). Links count for themselves.
+///
+/// Each entry is asked of its volume, which on a network answers after a while and many at once: a count that lasts is
+/// shared by several threads.
 fn count(folders: &[PathBuf], skip: &[&Path], own: &[PathBuf]) -> (u64, u64) {
-    let (mut all, mut mine, mut entries) = (0u64, 0u64, 0usize);
     // by their real names, one form `skip` and `own` have too
-    let mut stack: Vec<(PathBuf, bool)> = folders
+    let first: Vec<(PathBuf, bool)> = folders
         .iter()
         .map(|f| (real(f).unwrap_or_else(|| f.clone()), false))
         .collect();
-    while let Some((dir, owned)) = stack.pop() {
-        let Ok(list) = std::fs::read_dir(&dir) else {
-            continue;
+    let walk = Walk {
+        skip,
+        own,
+        folders: Mutex::new((first, 0)),
+        more: Condvar::new(),
+        all: AtomicU64::new(0),
+        mine: AtomicU64::new(0),
+        entries: AtomicUsize::new(0),
+    };
+    let begun = Instant::now();
+    if !walk.goes_on(|| begun.elapsed() < ALONE) {
+        std::thread::scope(|sc| {
+            for _ in 1..COUNTERS {
+                // (those that start do it all)
+                if crate::threads::let_go_in(sc, std::thread::Builder::new(), || {
+                    walk.goes_on(|| true);
+                })
+                .is_err()
+                {
+                    break;
+                }
+            }
+            walk.goes_on(|| true);
+        });
+    }
+    let mine = walk.mine.load(Ordering::Relaxed);
+    if walk.too_many() {
+        return (u64::MAX, mine);
+    }
+    (walk.all.load(Ordering::Relaxed), mine)
+}
+
+/// How long a count goes on by itself before others help, and how many they are then.
+const ALONE: Duration = Duration::from_millis(50);
+const COUNTERS: usize = 8;
+
+/// A count going on.
+struct Walk<'a> {
+    skip: &'a [&'a Path],
+    own: &'a [PathBuf],
+    /// The folders to look into (and whether they are `own`'s), and how many are being looked into.
+    folders: Mutex<(Vec<(PathBuf, bool)>, usize)>,
+    more: Condvar,
+    all: AtomicU64,
+    mine: AtomicU64,
+    entries: AtomicUsize,
+}
+
+impl Walk<'_> {
+    fn too_many(&self) -> bool {
+        self.entries.load(Ordering::Relaxed) > MAX_ENTRIES
+    }
+
+    /// Looks into folders until none is left, or `while_` says no more: whether it was the end.
+    fn goes_on(&self, while_: impl Fn() -> bool) -> bool {
+        let mut left = self.folders.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if !while_() {
+                return left.0.is_empty() && left.1 == 0;
+            }
+            let Some((dir, owned)) = left.0.pop() else {
+                if left.1 == 0 {
+                    return true;
+                }
+                left = self.more.wait(left).unwrap_or_else(PoisonError::into_inner);
+                continue;
+            };
+            left.1 = left.1.saturating_add(1);
+            drop(left);
+            let found = if self.too_many() {
+                Vec::new()
+            } else {
+                self.look(&dir, owned)
+            };
+            left = self.folders.lock().unwrap_or_else(PoisonError::into_inner);
+            left.0.extend(found);
+            left.1 = left.1.saturating_sub(1);
+            self.more.notify_all();
+        }
+    }
+
+    /// Counts the entries of `dir`, and gives the folders among them.
+    fn look(&self, dir: &Path, owned: bool) -> Vec<(PathBuf, bool)> {
+        let mut found = Vec::new();
+        let Ok(list) = std::fs::read_dir(dir) else {
+            return found;
         };
         for e in list.flatten() {
-            entries = entries.saturating_add(1);
-            if entries > MAX_ENTRIES {
-                return (u64::MAX, mine);
+            self.entries.fetch_add(1, Ordering::Relaxed);
+            if self.too_many() {
+                break;
             }
             let path = e.path();
             // (what is there for the time of a save is no more the workspace's than its staged files)
-            if skip.contains(&path.as_path()) || e.file_name() == crate::changes::HELD {
+            if self.skip.contains(&path.as_path()) || e.file_name() == crate::changes::HELD {
                 continue;
             }
             let Ok(m) = e.metadata() else { continue };
-            let owned = owned || own.contains(&path);
+            let owned = owned || self.own.contains(&path);
             let bytes = if m.is_file() { size(m.len()) } else { BLOCK };
-            all = all.saturating_add(bytes);
+            add(&self.all, bytes);
             if owned {
-                mine = mine.saturating_add(bytes);
+                add(&self.mine, bytes);
             }
             if m.is_dir() {
-                stack.push((path, owned));
+                found.push((path, owned));
             }
         }
+        found
     }
-    (all, mine)
+}
+
+fn add(sum: &AtomicU64, bytes: u64) {
+    let mut now = sum.load(Ordering::Relaxed);
+    while let Err(other) = sum.compare_exchange_weak(
+        now,
+        now.saturating_add(bytes),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        now = other;
+    }
 }
 
 /// `p`, the links of what exists of it resolved (on Windows, its long form too).
@@ -235,10 +335,20 @@ impl Quota {
             _ => {
                 let used = self.count(None, &[]).0;
                 s.counted = Some((Instant::now(), used));
+                s.known = Some(used);
                 used
             }
         };
         self.usage(used.saturating_add(s.reserved))
+    }
+
+    /// What it held when it was last counted, to be shown: only the first time does it count. (Each write counts again.)
+    pub fn known(&self) -> Usage {
+        let known = {
+            let s = self.lock();
+            s.known.map(|n| n.saturating_add(s.reserved))
+        };
+        known.map_or_else(|| self.used(), |n| self.usage(n))
     }
 
     /// Counts again at the next [`Quota::used`]: something was removed or put in place.
@@ -459,6 +569,50 @@ mod tests {
 
     fn blocks(n: u64) -> Vec<u8> {
         vec![b'x'; usize::try_from(n * BLOCK).unwrap()]
+    }
+
+    /// A count shared by several threads finds what one alone does, whichever takes which folder, and ends.
+    #[test]
+    fn many_counters_find_what_one_does() {
+        let dir = TempDir::new("quota-shared");
+        for i in 0..40 {
+            let at = dir.join(format!("d{i}/e/f"));
+            std::fs::create_dir_all(&at).unwrap();
+            std::fs::write(at.join("x"), blocks(1 + i % 3)).unwrap();
+            std::fs::write(dir.join(format!("d{i}/own")), blocks(1)).unwrap();
+        }
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let (skip, own) = (root.join("d1"), root.join("d2"));
+        let walk = |alone: bool| {
+            let walk = Walk {
+                skip: &[&skip],
+                own: std::slice::from_ref(&own),
+                folders: Mutex::new((vec![(root.clone(), false)], 0)),
+                more: Condvar::new(),
+                all: AtomicU64::new(0),
+                mine: AtomicU64::new(0),
+                entries: AtomicUsize::new(0),
+            };
+            if alone {
+                assert!(walk.goes_on(|| true));
+            } else {
+                std::thread::scope(|sc| {
+                    for _ in 0..6 {
+                        sc.spawn(|| assert!(walk.goes_on(|| true)));
+                    }
+                });
+            }
+            (walk.all.into_inner(), walk.mine.into_inner())
+        };
+        let one = walk(true);
+        assert!(one.1 > 0 && one.0 > one.1, "{one:?}");
+        for _ in 0..20 {
+            assert_eq!(walk(false), one);
+        }
+        assert_eq!(
+            count(&[dir.path().to_path_buf()], &[&skip], std::slice::from_ref(&own)),
+            one
+        );
     }
 
     #[test]

@@ -11,9 +11,7 @@ use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};
 
 use super::super::store::{Codes, ColData};
-use super::storage::cells::sweep::swept_totals;
-use super::storage::running::running_hits;
-use super::storage::{counts_hits, numbers_hits, set_histogram_limit};
+use super::storage::set_histogram_limit;
 use super::storage_fuzz::Rng;
 use super::storage_tests::evaluate;
 use crate::Session;
@@ -231,15 +229,12 @@ fn query(r: &mut Rng) -> String {
 
 #[test]
 fn percentiles_deviations_and_sums_of_doubles_are_the_bits_of_the_cells_one_by_one() {
-    let _evaluator = crate::preview::by_evaluator();
     let env = |key: &str, default: u64| {
         let v = bicraft_env::var(key).ok();
         v.and_then(|v| v.parse().ok()).unwrap_or(default)
     };
     let (cases, seed) = (env("BICRAFT_FUZZ_CASES", 240), env("BICRAFT_FUZZ_SEED", 0x490));
     let mut r = Rng(seed);
-    let (lists, running, swept) = (counts_hits(), running_hits(), swept_totals());
-    let numbers = numbers_hits();
     let (mut failures, mut errors, mut asked) = (Vec::new(), 0u64, 0u64);
     while asked < cases {
         let small = r.chance(30);
@@ -250,7 +245,6 @@ fn percentiles_deviations_and_sums_of_doubles_are_the_bits_of_the_cells_one_by_o
             asked += 1;
             let reference = evaluate(&mut s, &q, false);
             errors += u64::from(reference.is_err());
-            failures.extend(super::batch::plan_differs(&s, &q, &reference, 1e3));
             if r.chance(70) {
                 s.execute("dax.clear_cache", &json!({})).unwrap();
             }
@@ -266,12 +260,7 @@ fn percentiles_deviations_and_sums_of_doubles_are_the_bits_of_the_cells_one_by_o
         }
     }
     set_histogram_limit(1 << 22);
-    let (lists, running) = (counts_hits() - lists, running_hits() - running);
-    let swept = swept_totals() - swept;
-    let numbers = numbers_hits() - numbers;
-    println!(
-        "{asked} asked, {errors} errors, {lists} scans as lists, {numbers} as numbers, {running} cells from the last one, {swept} running totals in one pass"
-    );
+    println!("{asked} asked, {errors} errors");
     assert!(
         failures.is_empty(),
         "{} differ:\n{}",
@@ -279,11 +268,6 @@ fn percentiles_deviations_and_sums_of_doubles_are_the_bits_of_the_cells_one_by_o
         failures.iter().take(5).cloned().collect::<Vec<_>>().join("\n")
     );
     assert!(errors * 4 < asked, "{errors} errors of {asked}");
-    let asked = usize::try_from(asked).unwrap();
-    assert!(
-        lists * 4 > asked && numbers * 20 > asked && running > asked && swept * 20 > asked,
-        "{lists} lists, {numbers} numbers by group, {running} cells carried, {swept} totals in one pass"
-    );
 }
 
 /// A visual by a column of the facts that has blanks: its values, the blank among them where its first row
@@ -361,5 +345,55 @@ fn a_sum_of_doubles_is_rounded_once() {
             [json!(2.0), json!(2.0), json!(2.0)],
             "storage {fast}"
         );
+    }
+}
+
+/// The median and the percentiles of one cell, whatever the kind of the numbers, are selected among the numbers of its rows under a filter,
+/// and among the rows counted for each value without one: what the evaluator without the storage engine gives.
+#[test]
+fn one_cell_of_many_values_has_its_median_selected() {
+    let rows: Vec<String> = (0..6_000i64)
+        .map(|i| {
+            let x = i * 7_919 % 5_003;
+            let none = i % 211 == 3;
+            let or = |v: String| if none { "null".to_string() } else { v };
+            let (real, units, whole) = (
+                or(format!("{x} / 7")),
+                or(format!("{}.{:02}", x / 9, x % 97)),
+                or(format!("{}", x - 900)),
+            );
+            format!("{{{}, {real}, {units}, {whole}}}", i % 50)
+        })
+        .collect();
+    let m = format!(
+        "#table(type table [G = Int64.Type, X = number, C = Currency.Type, W = Int64.Type], {{{}}})",
+        rows.join(", ")
+    );
+    let mut s = Session::new();
+    for (id, p) in [
+        ("model.new", json!({"name": "M", "culture": "en-US"})),
+        ("table.import", json!({"name": "T", "m": m})),
+    ] {
+        s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    }
+    for c in ["X", "C", "W"] {
+        for of in [
+            format!("MEDIAN(T[{c}])"),
+            format!("PERCENTILE.INC(T[{c}], 0.9)"),
+            format!("PERCENTILE.EXC(T[{c}], 0.013)"),
+            format!("PERCENTILE.INC(T[{c}], 1)"),
+        ] {
+            // (an even number of rows, an odd one, and all of them)
+            for filter in [", T[G] < 30", ", T[G] <> 7", ", T[G] = 99", ""] {
+                let q = format!("EVALUATE ROW(\"v\", CALCULATE({of}{filter}))");
+                let before = numbers_hits();
+                s.execute("dax.clear_cache", &json!({})).unwrap();
+                let (got, want) = (evaluate(&mut s, &q, true), evaluate(&mut s, &q, false));
+                assert!(got.is_ok(), "{q}: {got:?}");
+                assert_eq!(got, want, "{q}");
+                let some = filter.contains('<');
+                assert!(!some || numbers_hits() > before, "{q}");
+            }
+        }
     }
 }

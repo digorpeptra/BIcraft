@@ -8,7 +8,7 @@
 //! EVALUATE {0}`, so the query checker's rules (names, type hints, recursion, the body bound with
 //! its parameters) apply, and the diagnostics are mapped back onto the expression.
 
-use bicraft_model::SemanticModel;
+use bicraft_model::{NameCase, SemanticModel};
 use serde::Serialize;
 
 use crate::ast::{Define, Expr};
@@ -116,7 +116,7 @@ pub fn param(
         match v.map(str::trim).filter(|v| !v.is_empty()) {
             None => Ok(None),
             Some(v) => {
-                let up = v.to_ascii_uppercase();
+                let up = v.name_key();
                 if list.contains(&up.as_str()) {
                     Ok(Some(up))
                 } else {
@@ -188,7 +188,7 @@ pub fn model_function(model: &SemanticModel, name: &str) -> Option<(String, Stri
         .iter()
         .find_map(|f| {
             let n = f.get("name").and_then(|n| n.as_str())?;
-            if !n.eq_ignore_ascii_case(name) {
+            if !n.same_name(name) {
                 return None;
             }
             Some((n.to_string(), f.get("expression").and_then(expression_text)?))
@@ -271,7 +271,7 @@ pub fn parse_function(expression: &str) -> Result<UdfSignature, Vec<Diagnostic>>
     let slice = |s: Span| query.get(s.start..s.end).map(|t| t.trim().to_string());
     let mut out = Vec::new();
     for p in params {
-        let hints = p.hints.iter().map(|h| h.word.to_ascii_uppercase()).collect();
+        let hints = p.hints.iter().map(|h| h.word.name_key()).collect();
         let default = p.default_span.and_then(slice);
         out.push(effective(&p.name, hints, default));
     }
@@ -312,7 +312,7 @@ pub fn called_functions(model: &SemanticModel, expression: &str) -> Vec<String> 
             && let (crate::TokenKind::Ident(n), crate::TokenKind::LParen) = (&a.kind, &b.kind)
             && crate::lookup_function(n).is_none()
             && let Some((name, _)) = model_function(model, n)
-            && !out.iter().any(|x| x.eq_ignore_ascii_case(&name))
+            && !out.iter().any(|x| x.same_name(&name))
         {
             out.push(name);
         }
@@ -333,7 +333,7 @@ pub fn call_cycle(model: &SemanticModel, name: &str, expression: &str) -> Option
             path.pop();
             continue;
         };
-        if callee.eq_ignore_ascii_case(name) {
+        if callee.same_name(name) {
             let mut cycle: Vec<String> = path.into_iter().map(|(n, _)| n).collect();
             cycle.push(name.to_string());
             return Some(cycle);
@@ -456,7 +456,7 @@ fn names_param(body: &str, name: &str) -> bool {
             name: n, var: None, ..
         } = site
         {
-            found |= n.eq_ignore_ascii_case(name);
+            found |= n.same_name(name);
         }
     });
     found
@@ -472,7 +472,7 @@ pub(crate) fn defined_signature(
         params: params
             .iter()
             .map(|p| {
-                let hints = p.hints.iter().map(|h| h.word.to_ascii_uppercase()).collect();
+                let hints = p.hints.iter().map(|h| h.word.name_key()).collect();
                 effective(&p.name, hints, p.default_span.map(slice))
             })
             .collect(),
@@ -804,7 +804,7 @@ struct Stand {
 /// them. A variable of `e` whose name one of the inserted texts reads is renamed `__udf{k}_v{n}`:
 /// that text means the caller's name.
 fn substitute(model: &SemanticModel, text: &str, e: &Expr, stands: &[&Stand], k: usize) -> String {
-    let find = |n: &str| stands.iter().find(|s| s.name.eq_ignore_ascii_case(n));
+    let find = |n: &str| stands.iter().find(|s| s.name.same_name(n));
     let mut names = Scoped::default();
     let mut edits: Vec<(Span, String)> = Vec::new();
     let mut reads: Vec<(Span, usize)> = Vec::new();
@@ -847,7 +847,7 @@ fn substitute(model: &SemanticModel, text: &str, e: &Expr, stands: &[&Stand], k:
         .filter(|s| inserted.contains(s.name.as_str()))
         .flat_map(|s| crate::tokenize(&s.text))
         .filter_map(|t| match t.kind {
-            crate::TokenKind::Ident(n) | crate::TokenKind::QuotedTable(n) => Some(n.to_ascii_uppercase()),
+            crate::TokenKind::Ident(n) | crate::TokenKind::QuotedTable(n) => Some(n.name_key()),
             _ => None,
         })
         .collect();
@@ -855,7 +855,7 @@ fn substitute(model: &SemanticModel, text: &str, e: &Expr, stands: &[&Stand], k:
         names
             .bound
             .get(i)
-            .is_some_and(|b| read.contains(&b.name.to_ascii_uppercase()))
+            .is_some_and(|b| read.contains(&b.name.name_key()))
     };
     for (i, b) in names.bound.iter().enumerate().filter(|(i, _)| clash(*i)) {
         edits.push((b.name_span, format!("__udf{k}_v{i}")));
@@ -902,7 +902,7 @@ fn free_captured(text: &str, model: &SemanticModel, round: usize) -> Option<Stri
         } => reads.push((span, v)),
         Site::Call { name } if !scoped.scope.is_empty() && crate::lookup_function(name).is_none() => {
             let own = free
-                .entry(name.to_ascii_uppercase())
+                .entry(name.name_key())
                 .or_insert_with(|| free_names(model, name));
             captured.extend(own.iter().filter_map(|n| scoped.var(n)));
         }
@@ -935,7 +935,7 @@ pub fn hidden_from_functions<'n>(names: &[&'n str], model: &SemanticModel) -> Ve
         .iter()
         .flat_map(|f| free_names(model, f))
         .collect();
-    let read = |n: &&str| free.iter().any(|x| x.eq_ignore_ascii_case(n));
+    let read = |n: &&str| free.iter().any(|x| x.same_name(n));
     names.iter().copied().filter(read).collect()
 }
 
@@ -950,7 +950,7 @@ pub fn rename_free(text: &str, names: &[&str], suffix: &str) -> Option<String> {
             span,
             var: None,
         } = site
-            && names.iter().any(|n| n.eq_ignore_ascii_case(name))
+            && names.iter().any(|n| n.same_name(name))
         {
             edits.push((span, format!("{name}{suffix}")));
         }
@@ -972,8 +972,8 @@ fn free_names(model: &SemanticModel, name: &str) -> Vec<String> {
         };
         Scoped::default().walk(&e, &mut |_, site| {
             if let Site::Name { name, var: None, .. } = site
-                && !sig.params.iter().any(|p| p.name.eq_ignore_ascii_case(name))
-                && !out.iter().any(|n| n.eq_ignore_ascii_case(name))
+                && !sig.params.iter().any(|p| p.name.same_name(name))
+                && !out.iter().any(|n| n.same_name(name))
             {
                 out.push(name.to_string());
             }

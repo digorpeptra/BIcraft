@@ -18,7 +18,7 @@ use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use crate::auth;
 use bicraft_data::wire::{self, Timed, network};
 
-use crate::proto::{self, Column, PRODUCT, Param, ServerError, cap, io_error, protocol};
+use crate::proto::{self, Column, PRODUCT, Param, ServerError, cap, io_error, protocol, stopped};
 use crate::types::{self, Kind, ReadOptions};
 
 /// What [`open`] needs.
@@ -336,7 +336,7 @@ impl Conn {
                 _ => return Err(protocol("an unexpected packet during sign-in")),
             }
         }
-        Err(protocol("the sign-in did not finish"))
+        Err(stopped("the sign-in did not finish"))
     }
 
     /// Runs `sql` (one statement or several): the first result set, at most `max_rows` rows (more
@@ -528,7 +528,7 @@ impl Conn {
                     false
                 }
                 Some(0xFB) => {
-                    return Err(protocol(
+                    return Err(stopped(
                         "the server asked for a local file (LOAD DATA LOCAL), which bicraft never sends",
                     ));
                 }

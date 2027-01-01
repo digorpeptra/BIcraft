@@ -73,7 +73,7 @@ bicraft.dev/workspace: {{ .Values.workspace.id | quote }}
 {{- printf "%s-auth" (include "bicraft.fullname" .) -}}
 {{- end -}}
 
-{{/* The pod memory limit in MiB: BICRAFT_MEMORY_LIMIT, half of it and 256 MiB (docs/dev/beyond-ram.md). */}}
+{{/* The pod memory limit in MiB: BICRAFT_MEMORY_LIMIT, half of it and 256 MiB (docs/dev/memory-and-files.md). */}}
 {{- define "bicraft.podMemoryMiB" -}}
 {{- $limit := int .Values.model.memoryLimitMiB -}}
 {{- if gt $limit 0 -}}
@@ -163,8 +163,8 @@ public URL's host (added by the server itself) and auth.allowedHosts. */}}
 {{- if hasPrefix (printf "%s/" (trimSuffix "/" .Values.workspace.root)) (printf "%s/" (trimSuffix "/" $dir)) -}}
 {{- fail "viewer.logins.mountPath must be outside workspace.root (workspace files are listed and downloaded)" -}}
 {{- end -}}
-{{- if gt (int .Values.replicaCount) 1 -}}
-{{- fail "viewer.logins.enabled cannot go with replicaCount above 1: each pod writes its own list of logins over the others'" -}}
+{{- if and (gt (int .Values.replicaCount) 1) (not (has "ReadWriteMany" .Values.viewer.logins.persistence.accessModes)) -}}
+{{- fail "viewer.logins.enabled with replicaCount above 1 needs viewer.logins.persistence.accessModes [ReadWriteMany]: every pod writes the shared list of logins" -}}
 {{- end -}}
 {{- end -}}
 {{- if lt (int .Values.replicaCount) 1 -}}

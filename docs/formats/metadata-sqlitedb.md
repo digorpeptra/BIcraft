@@ -171,7 +171,8 @@ reference project). The default is in bold where the mapping omits it.
 | DataSource `Type` / `ImpersonationMode` / `Isolation` | **1 provider**, 2 structured / **1 default**, 2 impersonateAccount, 3 impersonateAnonymous, 4 impersonateCurrentUser, 5 impersonateServiceAccount, 6 impersonateUnattendedAccount / **1 readCommitted**, 2 snapshot (*TOM*; 1, 2, 5 confirmed) |
 | `ObjectType` (Annotation, ExtendedProperty, ChangedProperty, ObjectTranslation, FormatStringDefinition, DetailRowsDefinition) | 1 Model, 2 DataSource, 3 Table, 4 Column, 5 AttributeHierarchy, 6 Partition, 7 Relationship, 8 Measure, 9 Hierarchy, 10 Level, 12 KPI, 13 Culture, 15 LinguisticMetadata, 29 Perspective, 30 PerspectiveTable, 31 PerspectiveColumn, 32 PerspectiveHierarchy, 33 PerspectiveMeasure, 34 Role, 35 RoleMembership, 36 TablePermission, 37 Variation, 38 Set, 41 Expression, 42 ColumnPermission, 43 DetailRowsDefinition, 44 RelatedColumnDetails, 45 GroupByColumn, 46 CalculationGroup, 47 CalculationItem, 48 AlternateOf, 49 RefreshPolicy, 50 FormatStringDefinition, 51 QueryGroup, 52 AnalyticsAIMetadata, 58 DataCoverageDefinition, 59 CalculationExpression, 60 Calendar, 61 CalendarColumnGroup, 62 CalendarColumnReference, 63 Function, 64 BindingInfo (*TOM* `ObjectType`; every code used by the mapping confirmed) |
 
-Unknown codes are dropped (typed field `None`/empty, no `extra` entry), never guessed.
+Unknown codes are dropped (typed field `None`/empty, no `extra` entry), never guessed; opening the file and
+`model.validate` say which, with their objects (`crates/metadata/src/unknown.rs`), and a save keeps them in the file.
 
 ## Not mapped
 
@@ -385,8 +386,8 @@ model; column, measure, hierarchy under a table; table under an expression) and 
 `reference` as JSON text indented by two spaces. The public TOM serializer 17.0.87.18
 (`JsonSerializer`) knows `bindingInfoCollection` and drops `sets`, but refuses the level-1000000
 names above as unknown JSON. BIcraft reads, writes and
-round-trips them through TMSL and through its own TMDL (`excludedArtifact` blocks, named
-`analyticsAIMetadata` objects; no TOM reference exists for that spelling yet).
+round-trips them through TMSL and TMDL (`excludedArtifact` blocks, named `analyticsAIMetadata`
+objects), spelled as the public TOM 19.120.4 does ([tmdl.md](tmdl.md)).
 
 ## Direct Lake
 
@@ -833,6 +834,10 @@ hierarchies with a level on it are removed and added back, their indexes holding
 ids, and the `Variation` rows that named them (`RelationshipID`, `DefaultHierarchyID`) are written
 again; a column sorted by it is written again too, for its order. Written by our own code and read back by it; not opened in
 Desktop yet (G479).
+
+A model that takes another culture has every text column, and every column sorted by one, written again this
+way, and four places say the new language, as in a file made in it: `Model.Culture`, the `Locale` of each
+`ColumnStorage` that has one, `Language` in the database document and in the backup's log.
 
 ### Removals
 

@@ -1,4 +1,4 @@
-//! The worker pool every parallel scan runs on (`docs/dev/storage-engine.md`, "Worker pool").
+//! The worker pool every parallel scan runs on (`docs/dev/engine.md`, "The worker pool").
 //!
 //! Starting and joining threads per scan costs about 1.8 ms for 20 threads on Windows (0.2 ms on
 //! Linux), more than a whole scan of a million rows takes. The workers are therefore started once
@@ -34,9 +34,10 @@
 
 use bicraft_env::seams::{Around, Seam, is_drawn};
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 thread_local! {
@@ -50,6 +51,8 @@ thread_local! {
     static LOOPS: Cell<u32> = const { Cell::new(0) };
     /// Whether the loops this thread starts stay on it ([`alone`]).
     static ALONE: Cell<bool> = const { Cell::new(false) };
+    /// When the question this thread answers began ([`question`]).
+    static BEGUN: Cell<Option<Instant>> = const { Cell::new(None) };
     /// What may stop this thread's loops ([`stoppable`]).
     static STOP: RefCell<Option<Stop>> = const { RefCell::new(None) };
 }
@@ -74,7 +77,8 @@ impl Stop {
         }))
     }
 
-    fn is_told(&self) -> bool {
+    /// Whether it says to stop, for a loop on threads of its own that ends early by itself.
+    pub fn is_told(&self) -> bool {
         if self.0.told.load(Ordering::Relaxed) {
             return true;
         }
@@ -138,11 +142,15 @@ fn stop_now() -> Option<Stop> {
 /// Ends the work here if it is to stop ([`stoppable`]): for a loop on one thread that takes long, every some
 /// thousands of its steps.
 pub fn look() {
-    let told = STOP.with(|s| s.borrow().as_ref().is_some_and(Stop::is_told));
-    if told && !std::thread::panicking() {
+    if stopped() && !std::thread::panicking() {
         // (no message and no hook, as a panic would have)
         resume_unwind(Box::new(Stopped));
     }
+}
+
+/// Whether the work here is to stop.
+fn stopped() -> bool {
+    STOP.with(|s| s.borrow().as_ref().is_some_and(Stop::is_told))
 }
 
 /// Teams of workers for the loops of queries running at once. Past them a loop runs on its own
@@ -170,18 +178,9 @@ pub fn is_background() -> bool {
     BACKGROUND.with(Cell::get).is_some()
 }
 
-/// The machine's scan threads for the whole process (`BICRAFT_SCAN_THREADS`, else the available
-/// parallelism), at most 256.
+/// The machine's scan threads for the whole process ([`bicraft_env::threads::processors`]).
 pub(crate) fn process_threads() -> usize {
-    static N: OnceLock<usize> = OnceLock::new();
-    *N.once(|| {
-        bicraft_env::var("BICRAFT_SCAN_THREADS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|n| *n >= 1)
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
-            .min(256)
-    })
+    bicraft_env::threads::processors()
 }
 
 fn build(
@@ -261,6 +260,62 @@ fn helpers(threads: usize, loops: usize) -> usize {
         return 0;
     }
     threads.saturating_sub(1).div_ceil(loops.max(1))
+}
+
+/// Whether questions of several people come to this process ([`share`]).
+static SHARED: AtomicBool = AtomicBool::new(false);
+/// The questions running ([`question`]), and when one last began beside another, in milliseconds since [`EPOCH`].
+static ASKING: AtomicUsize = AtomicUsize::new(0);
+static BESIDE: AtomicU64 = AtomicU64::new(0);
+static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+/// A question that has run for this long is a long one.
+const LONG: Duration = Duration::from_millis(200);
+/// How long a long question leaves a processor to the others after one of them came.
+const LEAVES_FOR: u64 = 1_000;
+
+/// From now on a long question leaves one processor to the short ones that come beside it: a server's, whose readers
+/// would wait for the time the system gives them among its threads. Alone, it has them all.
+pub fn share() {
+    SHARED.store(true, Ordering::Relaxed);
+}
+
+/// Milliseconds since [`EPOCH`], from 1.
+fn now_ms() -> u64 {
+    u64::try_from(EPOCH.elapsed().as_millis()).map_or(u64::MAX, |n| n.saturating_add(1))
+}
+
+/// `f`, one question: its loops know how long it has run. Inside another, it is that one's.
+pub fn question<R>(f: impl FnOnce() -> R) -> R {
+    struct Asked;
+    impl Drop for Asked {
+        fn drop(&mut self) {
+            BEGUN.with(|b| b.set(None));
+            ASKING.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    if !SHARED.load(Ordering::Relaxed) || BEGUN.with(Cell::get).is_some() {
+        return f();
+    }
+    if ASKING.fetch_add(1, Ordering::Relaxed) > 0 {
+        BESIDE.store(now_ms(), Ordering::Relaxed);
+    }
+    BEGUN.with(|b| b.set(Some(Instant::now())));
+    let _asked = Asked;
+    f()
+}
+
+/// The workers of the next loop of this thread, of the `few` it would have: one less for a long question others came beside.
+fn left_to_others(few: usize) -> usize {
+    let long = BEGUN.with(Cell::get).is_some_and(|t| t.elapsed() >= LONG);
+    let beside = || {
+        let at = BESIDE.load(Ordering::Relaxed);
+        at > 0 && now_ms().saturating_sub(at) < LEAVES_FOR
+    };
+    if few >= 2 && long && beside() {
+        few.saturating_sub(1)
+    } else {
+        few
+    }
 }
 
 /// Rows read by a loop on one thread: it [`look`]s every some tens of thousands of them.
@@ -370,7 +425,7 @@ fn run_whole(n: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
                 let loops = HELD.iter().filter(|h| h.load(Ordering::Relaxed)).count();
                 let workers = threads.saturating_sub(1);
                 let start = || build(format!("scan-{team}"), workers, None, Some(team));
-                let few = helpers(threads, loops);
+                let few = left_to_others(helpers(threads, loops));
                 let pool = POOLS.get(team).filter(|_| few > 0);
                 by_turns(pool.and_then(|p| p.once(start).as_ref()), few, n, &one);
             }
@@ -519,6 +574,9 @@ pub trait Once<T> {
     /// a worker that waits for its loop takes other tasks, which may ask for the same value: the question would
     /// never end (G863). `make` then runs its loops on this thread ([`alone`]). A thread outside every loop makes
     /// it with a team of its own, whose workers wait for nothing else.
+    ///
+    /// Whoever waits still [`look`]s: it leaves when its caller does or its time is over, whatever holds the maker. When
+    /// the maker leaves or fails, one of those who wait makes it.
     fn once(&self, make: impl FnOnce() -> T) -> &T;
 }
 
@@ -527,8 +585,65 @@ impl<T> Once<T> for OnceLock<T> {
         if let Some(made) = self.get() {
             return made;
         }
-        #[allow(clippy::disallowed_methods)]
-        self.get_or_init(|| if is_inside() { alone(make) } else { make() })
+        // (its place, for as long as somebody borrows it)
+        let cell = std::ptr::from_ref(self).cast::<()>().addr();
+        let mut make = Some(make);
+        loop {
+            {
+                let _making = Making::enter(cell, || self.get().is_some());
+                if self.get().is_none()
+                    && let Some(make) = make.take()
+                {
+                    // (nobody else fills it meanwhile)
+                    let _ = self.set(if is_inside() { alone(make) } else { make() });
+                }
+            }
+            if let Some(made) = self.get() {
+                return made;
+            }
+        }
+    }
+}
+
+/// How long who waits for a value somebody makes goes without a [`look`].
+const LOOK_EVERY: Duration = Duration::from_millis(20);
+
+/// The cells being filled now ([`Once`]), by their place. The standard cell has no wait with a limit.
+static CELLS: (Mutex<BTreeSet<usize>>, Condvar) = (Mutex::new(BTreeSet::new()), Condvar::new());
+
+/// The one that fills a cell, until dropped; `None`: it was filled while this one waited.
+struct Making(Option<usize>);
+
+impl Making {
+    /// Waits for whoever fills `cell`, until it is `filled`, or ends the work here ([`look`]).
+    fn enter(cell: usize, filled: impl Fn() -> bool) -> Making {
+        let (cells, ended) = &CELLS;
+        let mut making = cells.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if filled() {
+                return Making(None);
+            }
+            if making.insert(cell) {
+                return Making(Some(cell));
+            }
+            (making, _) = ended
+                .wait_timeout(making, LOOK_EVERY)
+                .unwrap_or_else(PoisonError::into_inner);
+            if stopped() {
+                drop(making);
+                look();
+                making = cells.lock().unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+    }
+}
+
+impl Drop for Making {
+    fn drop(&mut self) {
+        let Some(cell) = self.0 else { return };
+        let (cells, ended) = &CELLS;
+        cells.lock().unwrap_or_else(PoisonError::into_inner).remove(&cell);
+        ended.notify_all();
     }
 }
 
@@ -643,25 +758,6 @@ pub fn parts<T: Send>(v: &mut [T], times: usize, f: impl Fn(usize, &mut [T]) + S
         f(i.saturating_mul(PART.get()), part)
     })
     .then_some(())
-}
-
-/// [`parts`] of two vectors at once, cut alike.
-pub(crate) fn parts_of_two<A: Send, B: Send>(
-    a: &mut [A],
-    b: &mut [B],
-    times: usize,
-    f: impl Fn(usize, (&mut [A], &mut [B])) + Sync,
-) -> Option<()> {
-    let mut both: Vec<_> = a.chunks_mut(PART.get()).zip(b.chunks_mut(PART.get())).collect();
-    let steps = both.len().saturating_mul(PART.get()).saturating_mul(times);
-    if steps < FOLDED.get() || both.len() <= 1 || !worth(steps) {
-        for (i, two) in both.drain(..).enumerate() {
-            look();
-            f(i.saturating_mul(PART.get()), two);
-        }
-        return Some(());
-    }
-    each(both, |i, two| f(i.saturating_mul(PART.get()), two)).then_some(())
 }
 
 /// Elements joined below which one thread does it.

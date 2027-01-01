@@ -1,11 +1,11 @@
-//! Test-only: every page of a report drawn by the evaluator and by the plan by blocks
-//! (docs/dev/batch-evaluation.md), as it opens and after what a reader and an author do to it, and
+//! Test-only: every page of a report drawn by the judge of the tests and by the plan by blocks
+//! (docs/dev/engine.md, "Counts, pages and entries"), as it opens and after what a reader and an author do to it, and
 //! compared: values, order, formats, colours, bars, totals, errors.
 //!
 //! Not a crate: a test module includes this file with a `#[path]` attribute (as
 //! [`tempdir.rs`](tempdir.rs)) and calls [`compare`]; its parent has `Session` and `tempdir` in scope.
 //!
-//! `BICRAFT_BATCH` is read once by a process, and a visual is evaluated on several threads: the test runs
+//! Who answers is told to a process by `BICRAFT_JUDGE`, for a visual is evaluated on several threads: the test runs
 //! itself twice, a process for each engine, each writing what it shows ([`Walk`]); the first process reads
 //! both. What is compared is each visual of the snapshot, whole: all that the app, the browser and the
 //! renderer draw it from.
@@ -95,13 +95,13 @@ pub struct Tally {
     pub held: BTreeMap<String, usize>,
     /// Visuals after a gesture taken from rows that one engine alone had.
     pub apart: usize,
-    /// Rows of a source the visuals tell of, by the evaluator and by the plan.
+    /// Rows of a source the visuals tell of, by the judge and by the plan.
     pub read: [u64; 2],
     /// Those told apart by the last digits of a number alone.
     pub last_digits: usize,
-    /// Visuals stopped by their time, by the evaluator, else by the plan alone.
+    /// Visuals stopped by their time, by the judge, else by the plan alone.
     pub stopped: [usize; 2],
-    /// Visuals the evaluator gave up and the plan answers, by what the evaluator says.
+    /// Visuals the judge gave up and the plan answers, by what the judge says.
     pub plan_alone: BTreeMap<String, usize>,
     /// Gestures refused and visuals without data, the same way by both, by what is said.
     pub refused: BTreeMap<String, usize>,
@@ -142,48 +142,40 @@ pub fn compare(test: &str, cases: &[Case]) -> Option<Tally> {
         return None;
     }
     let dir = TempDir::new("both-engines");
-    let made: Vec<_> = ["0", "1"]
+    let made: Vec<_> = ["judge", "plan"]
         .into_iter()
-        .map(|batch| {
-            let out = dir.join(batch);
+        .map(|by| {
+            let out = dir.join(by);
             std::fs::create_dir(&out).unwrap();
-            let log = std::fs::File::create(dir.join(format!("{batch}.log"))).unwrap();
+            let log = std::fs::File::create(dir.join(format!("{by}.log"))).unwrap();
             let child = Command::new(std::env::current_exe().unwrap())
                 .args([test, "--exact", "--nocapture"])
                 .env(OUT, &out)
-                .env("BICRAFT_BATCH", batch)
-                // where the plan is switched on, whoever asks the evaluator all the same is written there
-                .env("BICRAFT_OLD_CALLERS", dir.join("entered"))
-                // (stopped by its time, the evaluator may show rows in another order, or fewer formats)
+                .env("BICRAFT_JUDGE", if by == "judge" { "1" } else { "0" })
+                // (stopped by its time, the judge may show rows in another order, or fewer formats)
                 .env("BICRAFT_VISUAL_SECONDS", "60")
                 .stdin(Stdio::null())
                 .stdout(log.try_clone().unwrap())
                 .stderr(log)
                 .spawn()
                 .unwrap();
-            (batch, out, child)
+            (by, out, child)
         })
         .collect();
     let show = std::env::var("BICRAFT_BOTH_SHOW")
         .ok()
         .and_then(|n| n.parse().ok());
     let mut drawn = Vec::new();
-    for (batch, out, mut child) in made {
+    for (by, out, mut child) in made {
         let ended = child.wait().unwrap();
-        let log = std::fs::read_to_string(dir.join(format!("{batch}.log"))).unwrap_or_default();
-        assert!(ended.success(), "BICRAFT_BATCH={batch}: {ended}\n{log}");
+        let log = std::fs::read_to_string(dir.join(format!("{by}.log"))).unwrap_or_default();
+        assert!(ended.success(), "by the {by}: {ended}\n{log}");
         if show.is_some() {
-            println!("BICRAFT_BATCH={batch}\n{log}");
+            println!("by the {by}\n{log}");
         }
         drawn.push(out);
     }
     let mut tally = Tally::default();
-    let entered = std::fs::read_to_string(dir.join("entered")).unwrap_or_default();
-    let mut places: Vec<&str> = entered.lines().collect();
-    places.sort_unstable();
-    places.dedup();
-    let asks = |p: &&str| format!("the evaluator was asked by the plan's process: {p}");
-    tally.differences.extend(places.iter().map(asks));
     for (i, case) in cases.iter().enumerate() {
         let read = |out: &Path| {
             let text = std::fs::read_to_string(out.join(format!("{i}.jsonl")));
@@ -206,8 +198,8 @@ pub fn compare(test: &str, cases: &[Case]) -> Option<Tally> {
 }
 
 impl Tally {
-    fn add(&mut self, case: &str, by_evaluator: &str, by_blocks: &str) {
-        let (mut a, mut b) = (lines(by_evaluator), lines(by_blocks));
+    fn add(&mut self, case: &str, by_judge: &str, by_blocks: &str) {
+        let (mut a, mut b) = (lines(by_judge), lines(by_blocks));
         // how each asks a source is its own matter, how much it reads is told
         for (i, shown) in [&mut a, &mut b].into_iter().enumerate() {
             for v in shown.values_mut() {
@@ -256,7 +248,7 @@ impl Tally {
                     continue;
                 }
                 self.differences
-                    .push(format!("{case} | {at}: only the evaluator got there"));
+                    .push(format!("{case} | {at}: only the judge got there"));
                 continue;
             };
             // (what the time a visual may take stopped is no answer)
@@ -282,7 +274,7 @@ impl Tally {
                     .or_default() += 1;
                 continue;
             }
-            // (the plan answers what the evaluator gave up)
+            // (the plan answers what the judge gave up)
             let left = [
                 "reason",
                 "formatting_ignored_reason",
@@ -297,6 +289,15 @@ impl Tally {
                     .plan_alone
                     .entry(text(&one["data"][k]).to_string())
                     .or_default() += 1;
+                continue;
+            }
+            // (nor the formats that its time stops, nor a measure bound outside the visual's fields)
+            let gave_up = |v: &Value, w: &Value| !v.is_null() && w.is_null();
+            if gave_up(&one["data"]["cut_short"], &other["data"]["cut_short"])
+                || gave_up(&one["preview_reason"], &other["preview_reason"])
+            {
+                let why = [&one["preview_reason"], &one["data"]["cut_short"]].map(Value::to_string);
+                *self.plan_alone.entry(why.concat()).or_default() += 1;
                 continue;
             }
             // (nor does it draw the small lines of a total past its caps)
@@ -397,7 +398,7 @@ fn apart(at: &str, a: &Value, b: &Value, size: f64) -> Option<String> {
             let whole = x.as_i64().is_some() && y.as_i64().is_some();
             let (p, q) = (x.as_f64()?, y.as_f64()?);
             let near = (p - q).abs() <= 1e-12 * p.abs().max(q.abs()) + 1e-15 * size;
-            (whole || !near).then(|| format!("{at}: evaluator {x}, plan {y}"))
+            (whole || !near).then(|| format!("{at}: judge {x}, plan {y}"))
         }
         (Value::Array(x), Value::Array(y)) => {
             let first =
@@ -407,7 +408,7 @@ fn apart(at: &str, a: &Value, b: &Value, size: f64) -> Option<String> {
                 (x.len() != y.len()).then(|| {
                     let more = if x.len() > i { &x[i] } else { &y[i] };
                     format!(
-                        "{at}: evaluator {} items, plan {}, the first more {}",
+                        "{at}: judge {} items, plan {}, the first more {}",
                         x.len(),
                         y.len(),
                         short(more)
@@ -426,7 +427,7 @@ fn apart(at: &str, a: &Value, b: &Value, size: f64) -> Option<String> {
             })
         }
         _ if a == b => None,
-        _ => Some(format!("{at}: evaluator {}, plan {}", short(a), short(b))),
+        _ => Some(format!("{at}: judge {}, plan {}", short(a), short(b))),
     }
 }
 
@@ -634,8 +635,9 @@ impl Walk {
     fn author(&mut self, s: &mut Session, what: &str, page: &str, steps: &[(&str, Value)]) {
         let mut undone = 0;
         let done = steps.iter().try_for_each(|(id, p)| {
-            run(s, id, p)?;
-            undone += usize::from(*id != "view.interact");
+            let r = run(s, id, p)?;
+            // (what changed nothing leaves nothing to undo)
+            undone += usize::from(*id != "view.interact" && r["changed"] != false && r["changed"] != 0);
             Ok::<(), String>(())
         });
         let _ = run(s, "view.interact", &json!({"action": "page", "page": page}));
@@ -667,10 +669,24 @@ impl Walk {
                 }
             }
             for v in others.iter().filter(|v| v.levels > 1).take(most) {
-                for (what, steps) in v.drills(name) {
-                    self.reader(s, &format!("drill {what} p{p} v{}", v.at), name, &steps);
+                let drills = v.drills(name);
+                for (what, steps) in &drills {
+                    self.reader(s, &format!("drill {what} p{p} v{}", v.at), name, steps);
+                }
+                // the last of them kept in the report: what an author's file then shows
+                for (what, steps) in drills.iter().rev().take(if all() { usize::MAX } else { 1 }) {
+                    let keep = ("view.keep_drill", json!({"page": name, "visual": v.name}));
+                    let held = steps.iter().map(|p| ("view.interact", p.clone()));
+                    let steps: Vec<_> = held.chain([keep]).collect();
+                    self.author(s, &format!("kept {what} p{p} v{}", v.at), name, &steps);
                 }
             }
+            for v in others.iter() {
+                for (what, steps) in v.inside(name) {
+                    self.reader(s, &format!("inside {what} p{p} v{}", v.at), name, &steps);
+                }
+            }
+            self.buttons(s, (p, page), &visuals);
             for v in others.iter().take(most.saturating_mul(2)) {
                 for (i, f) in v.fields.iter().enumerate() {
                     let sort = json!({"action": "sort", "page": name, "visual": v.name, "field": f,
@@ -682,6 +698,27 @@ impl Walk {
         }
         self.bookmarks(s, pages);
         Ok(())
+    }
+
+    /// Presses the buttons of a page, once a slicer has a choice or a point is clicked, where there is one.
+    fn buttons(&mut self, s: &mut Session, (p, page): (usize, &Value), visuals: &[Seen]) {
+        let name = text(&page["name"]);
+        let chosen = visuals.iter().filter(|v| v.slicer).find_map(|v| {
+            let (_, step) = v.slicer_steps(name).into_iter().next()?;
+            Some(step)
+        });
+        let clicked = visuals.iter().find(|v| !v.slicer && !v.points.is_empty());
+        let clicked = clicked.map(|v| v.select(name, &v.points[0], false));
+        let buttons = list(&page["visuals"]).enumerate();
+        for (i, b) in buttons.filter(|(_, b)| b["interaction"]["button"].is_object()) {
+            let before = match text(&b["interaction"]["button"]["kind"]) {
+                "Drillthrough" => &clicked,
+                _ => &chosen,
+            };
+            let press = json!({"action": "button", "page": name, "visual": b["name"]});
+            let steps: Vec<Value> = before.iter().cloned().chain([press]).collect();
+            self.reader(s, &format!("button p{p} v{i}"), name, &steps);
+        }
     }
 
     /// What an author does to a page: filters, roles, a measure edited.
@@ -840,6 +877,9 @@ struct Seen {
     /// The levels of its axis, or of a matrix's rows.
     levels: usize,
     through: Vec<String>,
+    /// A decomposition tree as it is drawn, and the columns of its data that a level can be opened by.
+    tree: Option<(Value, Vec<usize>)>,
+    influencers: bool,
 }
 
 impl Seen {
@@ -910,6 +950,11 @@ impl Seen {
             value,
             levels: fields.iter().filter(level).count(),
             through: through.map(|t| text(&t["page"]).to_string()).collect(),
+            tree: v["data"]["decomp"].is_object().then(|| {
+                let opens = (0..columns.len()).filter(|c| columns[*c]["role"] == "ExplainBy");
+                (v["data"]["decomp"].clone(), opens.collect())
+            }),
+            influencers: v["key_influencers"].is_object(),
         })
     }
 
@@ -1001,6 +1046,47 @@ impl Seen {
                 out.push(("card value".into(), vec![self.step(page, "filter", &least)]));
             }
         }
+        out
+    }
+
+    /// What a reader does inside a decomposition tree and beside key influencers.
+    fn inside(&self, page: &str) -> Vec<(&'static str, Vec<Value>)> {
+        let mut out = Vec::new();
+        if self.influencers {
+            let estimate = json!({"action": "key_influencers", "mode": "estimate"});
+            let second = self.step(page, "key_influencers_select", &json!({"index": 1}));
+            out.push(("influencers", vec![estimate.clone()]));
+            out.push(("second influencer", vec![estimate, second]));
+        }
+        let Some((tree, opens)) = &self.tree else {
+            return out;
+        };
+        let step = |action: &str, more: Value| self.step(page, action, &more);
+        for (what, ai) in [("tree high", "high"), ("tree low", "low")] {
+            out.push((what, vec![step("decomp_expand", json!({"level": 0, "ai": ai}))]));
+        }
+        let levels: Vec<&Value> = list(&tree["levels"]).collect();
+        // (from the first level alone: its last member, opened by another field)
+        let first = levels.first().map_or(opens.first().copied(), |l| {
+            l["column"].as_u64().and_then(|c| usize::try_from(c).ok())
+        });
+        let Some(first) = first else { return out };
+        let open = step("decomp_expand", json!({"level": 0, "column": first}));
+        out.push(("tree open", vec![open.clone()]));
+        let nodes = levels.first().map(|l| &l["nodes"]).and_then(Value::as_array);
+        if let Some(member) = nodes.and_then(|n| n.last()).map(|n| &n[0]) {
+            let path = step("decomp_path", json!({"level": 1, "value": member}));
+            out.push(("tree member", vec![open.clone(), path]));
+            if let Some(next) = opens.iter().find(|c| **c != first) {
+                let more = json!({"level": 1, "value": member, "column": next});
+                let deeper = vec![open.clone(), step("decomp_expand", more)];
+                out.push(("tree two levels", deeper.clone()));
+                let closed = step("decomp_collapse", json!({"level": 2}));
+                out.push(("tree closed", deeper.into_iter().chain([closed]).collect()));
+            }
+        }
+        let scrolled = step("decomp_scroll", json!({"level": 1, "start": 1}));
+        out.push(("tree scrolled", vec![open, scrolled]));
         out
     }
 

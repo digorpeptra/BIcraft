@@ -79,10 +79,8 @@ pub(crate) fn connector(s: &Session) -> Result<Arc<ClickHouseConnector>, String>
         None => Settings::from_env()?,
     };
     let store = s.clickhouse_credentials.clone();
-    Ok(Arc::new(ClickHouseConnector::new(
-        Arc::new(move |host: &str| credential(&store, host)),
-        settings,
-    )))
+    let c = ClickHouseConnector::new(Arc::new(move |host: &str| credential(&store, host)), settings);
+    Ok(Arc::new(c.with_told(crate::call_scope::told_now())))
 }
 
 /// `source.credentials {kind: clickhouse, server, user, password?, clear?}`.

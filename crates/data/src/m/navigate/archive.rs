@@ -250,7 +250,7 @@ fn unpacked(from: &mut (impl Read + Seek), e: &Entry, left: &mut u64) -> Result<
     Ok(head)
 }
 
-/// Reads an archive's directory and unpacks its files, at most `most` bytes in all (docs/dev/fuzzing.md,
+/// Reads an archive's directory and unpacks its files, at most `most` bytes in all (docs/dev/checks.md, "Fuzzing",
 /// `zip_read`).
 pub fn exercise(bytes: &[u8], most: usize) {
     let mut from = Cursor::new(bytes);
@@ -515,6 +515,36 @@ pub(super) fn list(path: &str, opts: &SourceOptions, nav: &NavOptions) -> Result
     let (_, v) = value_of(&source, opts)?;
     let mut left = budget(opts);
     list_value(&source, &v, &stem(last_part(path)), &mut left, (opts, nav))
+}
+
+/// The items of the archive `file`, the value `v` that `binary` gives, as a query that reads others the same way
+/// takes them: when the archive holds one file, whatever its name is in the others.
+pub(super) fn items_of_each(
+    binary: &str,
+    file: &str,
+    v: &Value,
+    (opts, nav): (&SourceOptions, &NavOptions),
+) -> Result<Listed, Error> {
+    let mut left = budget(opts);
+    let mut listed = list_value(binary, v, &stem(last_part(file)), &mut left, (opts, nav))?;
+    // the step that takes a file by its name
+    let by_name = |m: &str| -> Option<String> {
+        let mark = format!("{EXTRACTED} = ");
+        let line = m.lines().find_map(|l| l.trim_start().strip_prefix(&mark))?;
+        Some(line.trim_end_matches(',').to_string())
+    };
+    let named: HashSet<Option<String>> = listed.items.iter().map(|i| by_name(&i.m)).collect();
+    if let (1, Some(Some(step))) = (named.len(), named.iter().next()) {
+        let only = "List.Single(List.Select(Files, each not Text.EndsWith([Name], \"/\") and not \
+                    Text.StartsWith([Name], \"__MACOSX/\")))[Content]";
+        for i in &mut listed.items {
+            i.m = i.m.replacen(step, only, 1);
+        }
+        for (_, b) in &mut listed.blanked {
+            b.m = b.m.replacen(step, only, 1);
+        }
+    }
+    Ok(listed)
 }
 
 /// The bytes a listing may unpack.

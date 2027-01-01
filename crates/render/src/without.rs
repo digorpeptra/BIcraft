@@ -1,7 +1,7 @@
 //! What a visual says when the snapshot gives no values for it: that its data has not been read
 //! yet, that the report has none yet, or that it failed, and why, in the words of the UI language.
-//! Never a value: nothing here or elsewhere in the renderer makes one up (docs/dev/render.md, "A visual
-//! without its data"). The HTML viewer's page says the same (`page.html`, `withoutData`).
+//! Never a value: nothing here or elsewhere in the renderer makes one up (docs/dev/render.md, "A visual without its
+//! data"). The HTML viewer's page says the same (`page.html`, `withoutData`).
 //! Role: format visual warning
 
 use serde_json::Value;

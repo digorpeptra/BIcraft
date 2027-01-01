@@ -1,5 +1,5 @@
 //! The filters one row of a table makes (context transition), without a flag for each row of the
-//! table (`docs/dev/storage-engine.md`, "A row as a filter"; G643).
+//! table (`docs/dev/engine.md`, "Measures computed for all the cells"; G643).
 //! Role: evaluate filter row
 //!
 //! `SUMX(Lot, [Stock] * Lot[Unit Cost])` turns each lot into filters: on every column of the lots,
@@ -18,11 +18,10 @@
 //! A table without such a column, or that leads to one, keeps the flags.
 
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use super::storage::{RelKey, rel_key};
-use super::{ColId, Engine, FCtx, FKind, Fail, Filter, Link, NONE, TabId, V, currency, hops_to, num};
+use super::{ColId, Engine, FCtx, FKind, Fail, Filter, Link, NONE, TabId, hops_to};
 
 /// What the rows of a table lead to, by the relationships followed.
 type Path = (TabId, Vec<usize>);
@@ -37,52 +36,6 @@ pub(super) struct Kept {
     links: HashMap<Path, Arc<Link>>,
     /// The one relationship, and the table it comes from, by which the filters of a table reach another.
     ways: HashMap<(TabId, TabId, RelKey), Option<(usize, TabId)>>,
-    /// The numbers of columns in order ([`Engine::order_of`]).
-    orders: HashMap<(ColId, bool), Option<Rc<Order>>>,
-}
-
-/// The numbers a column holds, in order.
-pub(super) struct Order {
-    pub(super) xs: Vec<f64>,
-    /// The place of each code's value among `xs`.
-    pub(super) place: Vec<u32>,
-}
-
-impl Order {
-    /// The numbers `held` by code, `ranked` the codes in their order, the blank's (the first code) before every
-    /// number (`blank_first`) or as 0.
-    fn of(held: &[f64], ranked: &[u32], blank_first: bool) -> Option<Order> {
-        let mut o = Order {
-            xs: Vec::with_capacity(held.len()),
-            place: vec![0; held.len()],
-        };
-        let mut blank = (!held.is_empty()).then_some(match blank_first {
-            true => f64::NEG_INFINITY,
-            false => 0.0,
-        });
-        let numbers = ranked.iter().filter(|c| **c != 0);
-        let mut numbers = numbers
-            .map(|c| Some((*held.get(*c as usize)? + 0.0, *c)))
-            .peekable();
-        loop {
-            // (0 and -0 are one)
-            let (x, code) = match (blank, numbers.peek()) {
-                (Some(b), next) if next.is_none_or(|n| n.is_none_or(|(x, _)| b <= x)) => {
-                    blank = None;
-                    (b, 0)
-                }
-                (_, None) => break,
-                _ => numbers.next()??,
-            };
-            match o.xs.last() {
-                Some(last) if *last > x => return None,
-                Some(last) if *last == x => {}
-                _ => o.xs.push(x),
-            }
-            *o.place.get_mut(code as usize)? = u32::try_from(o.xs.len().checked_sub(1)?).ok()?;
-        }
-        Some(o)
-    }
 }
 
 impl Engine<'_, '_> {
@@ -269,40 +222,6 @@ impl Engine<'_, '_> {
             cols: Arc::new(cols),
             kind: FKind::Row(row),
         })
-    }
-
-    /// The numbers of column `c` in order; `blank_first`: a blank before every number (as a sort puts it)
-    /// and not as 0 (as a comparison takes it). `None`: it holds something else.
-    pub(super) fn order_of(&mut self, c: ColId, blank_first: bool) -> Result<Option<Rc<Order>>, Fail> {
-        let key = (c, blank_first);
-        if let Some(o) = self.one_row.orders.get(&key) {
-            return Ok(o.clone());
-        }
-        let d = self.col(c)?;
-        self.tick(d.values.len())?;
-        // (no number: a whole one or an amount a double may not hold, a text or a boolean)
-        let number = |code: usize| {
-            let v = V::of_code(&d.values, u32::try_from(code).unwrap_or(0));
-            match v {
-                V::Blank => 0.0,
-                V::Cur(n) if !currency::is_small(n) => f64::NAN,
-                V::Num(_) | V::Date(_) | V::Cur(_) => num(&v).ok().flatten().unwrap_or(f64::NAN),
-                _ => f64::NAN,
-            }
-        };
-        let o = match d.values.texts() {
-            true => None,
-            false => {
-                let xs: Vec<f64> = bicraft_scan::pool::table(d.values.len(), number);
-                match xs.iter().all(|x| x.is_finite()) {
-                    // (a column's first code is its blank)
-                    true => Order::of(&xs, &self.rank_table(&d).1, blank_first).map(Rc::new),
-                    false => None,
-                }
-            }
-        };
-        self.one_row.orders.insert(key, o.clone());
-        Ok(o)
     }
 
     /// The relationship by which alone the filters of `d` reach `t` in `fc`, from the many side, and its table

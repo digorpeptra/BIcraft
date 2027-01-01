@@ -181,8 +181,8 @@ const EXPECTED_PATHS: &[(&str, &str, PathKind)] = &[
     ("page.format", "background_image_path", PathKind::Clearable),
     ("page.format", "wallpaper_image_path", PathKind::Clearable),
     ("visual.format", "images", PathKind::Many),
-    ("identity.apply", "images", PathKind::Many),
     ("visual.icons", "images", PathKind::Many),
+    ("identity.apply", "images", PathKind::Many),
     ("view.interact", "report", PathKind::Delegated),
     // read whole and checked before anything is kept (`macro_tests.rs`: refused outside the root)
     ("macro.save", "path", PathKind::Clearable),

@@ -1,5 +1,5 @@
 //! Operations of `bicraft-cli serve`: the probes, the graceful drain, the idle close of workspaces
-//! and the lazy reopen of their file (`docs/dev/web-deployment.md`, "Operating `bicraft-cli serve`").
+//! and the lazy reopen of their file (`docs/dev/web-deployment.md`, "Probes, stop and idle close").
 //!
 //! - `GET /healthz` (liveness) answers 200 while the accept loop dispatches connections, and
 //!   `GET /readyz` (readiness) 200 unless the server drains (or, with
@@ -279,7 +279,7 @@ impl Reopen {
         &self.path
     }
 
-    /// The file a reader's `file.open` names (`docs/dev/auth.md`, "Roles": a reader's open is
+    /// The file a reader's `file.open` names (`docs/dev/auth.md`, "What readers read": its open is
     /// private), each path resolved by the workspace sandbox exactly as `file.open` would, so the
     /// key matches [`Reopen::of`] of a session that opened it. Unknown parameters and paths the
     /// sandbox refuses are errors (nothing is read yet).
@@ -317,8 +317,8 @@ impl Reopen {
         })
     }
 
-    /// [`Reopen::apply`] with `file.open`'s answer or error.
-    pub(super) fn apply_result(self, session: &mut Session) -> Result<Value, String> {
+    /// The parameters of the `file.open` that opens it.
+    pub(super) fn params(&self) -> Value {
         let mut params = json!({"path": self.path});
         if let Some(d) = &self.data_root {
             params["data_root"] = Value::String(d.clone());
@@ -326,7 +326,12 @@ impl Reopen {
         if let Some(c) = &self.cache_abf {
             params["cache_abf"] = Value::String(c.clone());
         }
-        let v = session.execute("file.open", &params)?;
+        params
+    }
+
+    /// [`Reopen::apply`] with `file.open`'s answer or error.
+    pub(super) fn apply_result(self, session: &mut Session) -> Result<Value, String> {
+        let v = session.execute("file.open", &self.params())?;
         if let Some(language) = self.ui_language {
             session.ui_language = language;
         }
@@ -419,7 +424,7 @@ pub(super) fn reap_idle(state: &State, timeout: Duration) {
             let Some(session) = w.session.try_write() else {
                 continue;
             };
-            if session.dirty || session.report_dirty {
+            if session.holds_unsaved() {
                 if !w.warned.swap(true, Ordering::SeqCst) {
                     state.log(
                         "warn",
@@ -603,7 +608,7 @@ impl HttpServer {
         for (id, w) in workspaces {
             match w.session.write_within(Some(CLOSE_WAIT)) {
                 Some(session) => {
-                    if session.dirty || session.report_dirty {
+                    if session.holds_unsaved() {
                         report.unsaved.push(id);
                     }
                 }
@@ -629,7 +634,7 @@ impl HttpServer {
                 .doc_sessions()
                 .iter()
                 .any(|w| match w.session.write_within(Some(CLOSE_WAIT)) {
-                    Some(s) => s.dirty || s.report_dirty,
+                    Some(s) => s.holds_unsaved(),
                     None => true,
                 });
             if unsaved && !report.unsaved.contains(id) {

@@ -155,7 +155,11 @@ fn the_first_groups_are_those_of_every_group_added_up() {
                     let asked = Asked {
                         brings: brings.as_ref(),
                         take,
-                        then: Some((c, &|| then.clone())),
+                        then: Some(Then {
+                            column: c,
+                            places: &|| then.clone(),
+                            dear: false,
+                        }),
                         among: &[],
                     };
                     assert_eq!(
@@ -167,7 +171,11 @@ fn the_first_groups_are_those_of_every_group_added_up() {
                     let asked = Asked {
                         brings: brings.as_ref(),
                         take,
-                        then: Some((c, &|| then.clone())),
+                        then: Some(Then {
+                            column: c,
+                            places: &|| then.clone(),
+                            dear: false,
+                        }),
                         among: &[],
                     };
                     assert_eq!(
@@ -216,6 +224,60 @@ fn numbers_told_apart_are_grouped_by_their_first_rows() {
             assert_eq!(ids[i], g);
         }
         assert_eq!(first, want);
+    }
+}
+
+/// A column that takes long to put in order tells ties apart where many groups tie, as one that takes little; where few do, it is never
+/// put in order, and the groups are those of the value alone.
+#[test]
+fn a_dear_order_is_made_where_many_groups_tie() {
+    let n = 200_000usize;
+    let (a, b) = (drawn(n, 5, 20_000), drawn(n, 6, 900));
+    let part = |codes, card| KeyPart {
+        codes: Col::Plain(codes),
+        lut: None,
+        card,
+    };
+    let parts = [part(&a, 20_000), part(&b, 900)];
+    let sel = Selection::all(n);
+    let apart = |from: usize, out: &mut [i64]| {
+        for (o, r) in out.iter_mut().zip(from..) {
+            *o = splitmix(r as u64) as i64 >> 20;
+        }
+    };
+    let apart = Added::MadeWhole(&apart, (i64::MIN >> 20, i64::MAX >> 20));
+    for (brings, ties) in [(None, true), (Some(&apart), false)] {
+        let place = |s: &Sum| match s {
+            Sum::Rows(n) => Some(u64::from(*n)),
+            Sum::Whole(_, x) => Some((*x as u64) ^ (1 << 63)),
+            Sum::Real(..) => None,
+        };
+        let made = std::cell::Cell::new(0usize);
+        let places = || {
+            made.set(made.get() + 1);
+            (0..20_000u64).map(|c| 20_000 - c).collect()
+        };
+        let ask = |dear: Option<bool>| {
+            let then = dear.map(|dear| Then {
+                column: 0,
+                places: &places,
+                dear,
+            });
+            let asked = Asked {
+                brings,
+                take: 50,
+                then,
+                among: &[],
+            };
+            firsts(&sel, &parts, &asked, place).unwrap()
+        };
+        let (alone, cheap) = (ask(None), ask(Some(false)));
+        assert_eq!(made.replace(0), 1);
+        let dear = ask(Some(true));
+        assert_eq!(made.get(), usize::from(ties));
+        assert!(dear == if ties { cheap.clone() } else { alone.clone() });
+        assert_eq!(alone.sums.len() > 10_000, ties);
+        assert!(cheap.sums.len() < 200);
     }
 }
 

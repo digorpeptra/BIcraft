@@ -89,6 +89,11 @@ pub fn close_result_set(handle: i64) -> String {
     .to_text()
 }
 
+/// `{"command": "abortQuery"}`: stops the statement that runs; it has no answer of its own.
+pub fn abort_query() -> String {
+    obj(vec![("command", text("abortQuery"))]).to_text()
+}
+
 /// `{"command": "disconnect"}`.
 pub fn disconnect() -> String {
     obj(vec![("command", text("disconnect"))]).to_text()

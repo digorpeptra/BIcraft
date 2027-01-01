@@ -108,6 +108,182 @@ fn query(r: &mut Rng) -> String {
     }
 }
 
+/// A date of a row of `Ventes`, or one computed from it.
+fn date(r: &mut Rng, depth: u32) -> String {
+    if depth == 0 {
+        return r
+            .pick::<&str>(&[
+                "Ventes[Livraison]",
+                "Ventes[Date]",
+                "RELATED(Calendrier[Date])",
+                "DATE(2021, 6, 30)",
+            ])
+            .to_string();
+    }
+    let d = depth - 1;
+    match r.below(6) {
+        0 => format!("({} + {})", date(r, d), call(r, d)),
+        1 => format!(
+            "({} - {})",
+            date(r, d),
+            r.pick::<&str>(&["1", "0.75", QTY, AMOUNT])
+        ),
+        2 => format!("EDATE({}, {})", date(r, d), r.pick::<&str>(&["1", "-13", QTY])),
+        3 => format!("EOMONTH({}, 0)", date(r, d)),
+        4 => format!(
+            "{}({}, {})",
+            r.pick::<&str>(&["MIN", "MAX"]),
+            date(r, d),
+            date(r, d)
+        ),
+        _ => format!("IF({}, {}, {})", condition(r, d), date(r, d), date(r, d)),
+    }
+}
+
+/// An expression over a row of `Ventes` with functions of numbers and of dates.
+fn call(r: &mut Rng, depth: u32) -> String {
+    if depth == 0 {
+        return number(r, 1);
+    }
+    let d = depth - 1;
+    let places = ["2", "0", "-1", "3", "5", "BLANK()", QTY];
+    match r.below(20) {
+        0 | 1 => format!("ROUND({}, {})", call(r, d), r.pick::<&str>(&places)),
+        2 => format!(
+            "{}({}, {})",
+            r.pick::<&str>(&["ROUNDUP", "ROUNDDOWN", "TRUNC"]),
+            call(r, d),
+            r.pick::<&str>(&places)
+        ),
+        3 => format!("{}({})", r.pick::<&str>(&["INT", "TRUNC", "SIGN"]), call(r, d)),
+        4 | 5 => format!(
+            "MOD({}, {})",
+            call(r, d),
+            r.pick::<&str>(&["7", "0.3", "-4", "2.5", QTY, WEIGHT])
+        ),
+        6 => format!(
+            "POWER({}, {})",
+            call(r, d),
+            r.pick::<&str>(&["2", "0.5", "-1", "0", QTY])
+        ),
+        7 => format!("({} ^ {})", call(r, d), r.pick::<&str>(&["2", "0", QTY])),
+        8..=10 => format!(
+            "{}({}, {})",
+            r.pick::<&str>(&["MIN", "MAX"]),
+            call(r, d),
+            call(r, d)
+        ),
+        11 => format!("SQRT(ABS({}))", call(r, d)),
+        12 => format!(
+            "{}(ABS({}) + 1)",
+            r.pick::<&str>(&["LN", "LOG10", "LOG"]),
+            call(r, d)
+        ),
+        13 => format!(
+            "{}({}, {})",
+            r.pick::<&str>(&["QUOTIENT", "CEILING", "FLOOR"]),
+            call(r, d),
+            r.pick::<&str>(&["3", "0.5"])
+        ),
+        14 => format!(
+            "IF({} == {}, {}, {})",
+            call(r, d),
+            number(r, 0),
+            number(r, 0),
+            number(r, 0)
+        ),
+        15 => format!("({} - {})", date(r, d), date(r, d)),
+        16 => format!(
+            "(({} - {}) * {})",
+            date(r, d),
+            date(r, 0),
+            r.pick::<&str>(&["24", QTY, WEIGHT])
+        ),
+        17 => format!(
+            "DATEDIFF({}, {}, {})",
+            date(r, d),
+            date(r, d),
+            r.pick::<&str>(&[
+                "SECOND", "MINUTE", "HOUR", "DAY", "WEEK", "MONTH", "QUARTER", "YEAR"
+            ])
+        ),
+        18 => format!(
+            "{}({} + {} / 7)",
+            r.pick::<&str>(&["YEAR", "MONTH", "DAY", "QUARTER", "HOUR", "MINUTE", "SECOND"]),
+            date(r, d),
+            QTY
+        ),
+        _ => format!(
+            "({} {} {})",
+            call(r, d),
+            r.pick::<&str>(&["+", "-", "*"]),
+            call(r, d)
+        ),
+    }
+}
+
+/// Functions of numbers and of dates, `==`, and the least and the greatest value of an expression.
+#[test]
+fn functions_on_vectors_answer_as_the_general_evaluator() {
+    let _own = super::batch::own_types();
+    let (answered, fast) = compared("functions", 0x0234_0001, |r| {
+        let f = *r.pick::<&str>(&["SUMX", "SUMX", "AVERAGEX", "COUNTX", "MINX", "MAXX"]);
+        let of = match (f, r.below(6)) {
+            ("COUNTX" | "MINX" | "MAXX", 0) => date(r, 2),
+            _ => call(r, 2),
+        };
+        let source = match r.below(4) {
+            0 => format!("FILTER(Ventes, {} > {})", call(r, 1), number(r, 0)),
+            1 => format!("FILTER(Ventes, {} > {})", date(r, 1), date(r, 0)),
+            _ => "Ventes".into(),
+        };
+        let by = *r.pick::<&str>(&["Produit[Categorie]", "Calendrier[Mois]", "Ventes[ClientKey]"]);
+        format!("EVALUATE SUMMARIZECOLUMNS({by}, \"v\", {f}({source}, {of})) ORDER BY {by}")
+    });
+    assert!(answered >= 4, "{answered} of 10 answered");
+    assert!(fast >= 2, "{fast} of 10 on vectors");
+}
+
+/// Each function is computed on vectors: none is left to the values one by one.
+#[test]
+fn each_function_has_its_vectors() {
+    let _own = super::batch::own_types();
+    let mut s = model_coded(
+        &Spec {
+            rows: 6_000,
+            ..big_spec()
+        },
+        11,
+    );
+    let mut left = Vec::new();
+    for of in [
+        "ROUND(Ventes[Montant] * 0.37, 1)",
+        "INT(Ventes[Montant] / 7)",
+        "MOD(Ventes[ClientKey], 7) * Ventes[Poids]",
+        "POWER(Ventes[Montant], 2)",
+        "MIN(Ventes[Montant], Ventes[ClientKey])",
+        "MAX(1.7 * Ventes[Montant], 0)",
+        "(Ventes[Livraison] - Ventes[Date]) * 24 + Ventes[ClientKey]",
+        "DATEDIFF(Ventes[Date], Ventes[Livraison], DAY) * Ventes[ClientKey]",
+        "YEAR(Ventes[Livraison] + Ventes[Quantite]) * Ventes[ClientKey]",
+        "IF(Ventes[Montant] == 0, 1, Ventes[ClientKey])",
+        "LN(ABS(Ventes[Montant]) + 1)",
+    ] {
+        for f in ["SUMX", "MINX", "MAXX", "STDEVX.P", "VARX.S"] {
+            let q = format!(
+                "EVALUATE SUMMARIZECOLUMNS(Magasin[Region], \"v\", {f}(Ventes, {of})) ORDER BY Magasin[Region]"
+            );
+            let want = evaluate(&mut s, &q, false);
+            let before = vector_hits();
+            assert_eq!(cleared(&mut s, &q), want, "{q}");
+            if vector_hits() == before {
+                left.push(q);
+            }
+        }
+    }
+    assert!(left.is_empty(), "{}", left.join("\n"));
+}
+
 fn setting(name: &str, default: u64) -> u64 {
     bicraft_env::var(name)
         .ok()
@@ -120,11 +296,11 @@ fn cleared(s: &mut crate::Session, q: &str) -> Result<Value, String> {
     evaluate(s, q, true)
 }
 
-#[test]
-fn row_expressions_on_vectors_answer_as_the_general_evaluator() {
-    let _own = super::batch::own_types();
+/// Questions that `query` draws over drawn models, with and without the vectors and on three threads, beside the general evaluator:
+/// how many of ten are answered, and computed on vectors.
+fn compared(what: &str, seed: u64, mut query: impl FnMut(&mut Rng) -> String) -> (u64, u64) {
     let cases = setting("BICRAFT_FUZZ_CASES", 400);
-    let start = setting("BICRAFT_FUZZ_SEED", 0x7EC7_0001);
+    let start = setting("BICRAFT_FUZZ_SEED", seed);
     let (mut answered, mut fast) = (0u64, 0u64);
     let mut failures = Vec::new();
     for m in 0..cases.div_ceil(25) {
@@ -166,17 +342,24 @@ fn row_expressions_on_vectors_answer_as_the_general_evaluator() {
             break;
         }
     }
-    println!("{answered} answered, {fast} on vectors");
+    println!("{what}: {answered} answered, {fast} on vectors");
     assert!(
         failures.is_empty(),
         "{} differ:\n{}",
         failures.len(),
         failures.join("\n")
     );
+    (answered * 10 / cases.max(1), fast * 10 / cases.max(1))
+}
+
+#[test]
+fn row_expressions_on_vectors_answer_as_the_general_evaluator() {
+    let _own = super::batch::own_types();
+    let (answered, fast) = compared("expressions", 0x7EC7_0001, query);
     // the path must run, else this compares the evaluator with itself
     assert!(
-        answered * 2 >= cases && fast * 5 >= cases,
-        "{answered} answered, {fast} on vectors"
+        answered >= 5 && fast >= 2,
+        "{answered} answered, {fast} on vectors, of ten"
     );
 }
 

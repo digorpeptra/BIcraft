@@ -13,6 +13,8 @@ name = "bicraft"
 path = "src/main.rs"
 
 [lib]
+# no example in its doc comments: no rustdoc run (`cargo xtask ci`, xtask/src/doctest_crates.rs)
+doctest = false
 name = "bicraft_desktop"
 path = "src/lib.rs"
 
@@ -59,6 +61,11 @@ keepawake = { version = "0.6", default-features = false }
 [target.'cfg(windows)'.dependencies]
 # `--register` / `--unregister`: per-user (HKCU) entries (MIT OR Apache-2.0, safe API).
 windows-registry = "0.101"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# "Increase contrast" of the system's settings (src/contrast.rs; Zlib OR Apache-2.0 OR MIT): already in the macOS
+# build through the file dialogs.
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSAccessibility", "NSWorkspace"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The allocator (src/main.rs; MIT, `licenses/mimalloc`), as bicraft-cli's.

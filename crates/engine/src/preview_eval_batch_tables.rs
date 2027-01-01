@@ -1,4 +1,4 @@
-//! Tables of the plan by blocks (`docs/dev/batch-evaluation.md`): each made once for all the rows of a frame, its
+//! Tables of the plan by blocks (`docs/dev/engine.md`, "Operators"): each made once for all the rows of a frame, its
 //! rows numbered by the one they are for.
 //!
 //! Role: evaluate dax-expression table
@@ -605,7 +605,7 @@ impl Run<'_, '_, '_> {
             T::Each(src, own, more, outer) => {
                 let t = self.table(src, f)?;
                 let needs = self.outer(*own, |r, n| r.needs_t(more, &HashSet::new(), n));
-                let (inner, t) = self.opened(t, *own, f, &needs)?;
+                let (inner, t) = self.opened_alike(t, *own, f, &needs)?;
                 let u = self.table(more, &inner)?;
                 let err = t.with_rows(u.failing(inner.n));
                 let (left, right) = self.spread(&u, inner.n)?;
@@ -644,6 +644,9 @@ impl Run<'_, '_, '_> {
             }
             T::Cells(c) => {
                 if let Some(made) = self.cells_in_cells(c, f)? {
+                    return Ok(made);
+                }
+                if let Some(made) = self.cells_by_rows(c, f)? {
                     return Ok(made);
                 }
                 let (rel, err) = self.cells(c, None, f)?;
@@ -834,7 +837,7 @@ impl Run<'_, '_, '_> {
         let needs = self.outer(own, |r, n| {
             xs.iter().for_each(|x| r.needs_x(x, &HashSet::new(), n));
         });
-        let (inner, t) = self.opened(t, own, f, &needs)?;
+        let (inner, t) = self.opened_alike(t, own, f, &needs)?;
         let mut cols = Vec::new();
         let model = t.rel.model.clone().filter(|_| keeps);
         if model.is_some() {
@@ -1176,7 +1179,7 @@ impl Run<'_, '_, '_> {
         }
         let mut left: Vec<&X> = tests.iter().collect();
         let (inner, t) = if needs.none() || needs.shown {
-            self.opened(t, own, f, &needs)?
+            self.opened_alike(t, own, f, &needs)?
         } else {
             let (inner, same) = self.opened(t.clone(), own, f, &Needs::default())?;
             match self.matched(&same, own, &inner, tests, f)? {
@@ -1193,7 +1196,7 @@ impl Run<'_, '_, '_> {
                     };
                     self.opened(joined, own, f, &Needs::default())?
                 }
-                None => self.opened(t, own, f, &needs)?,
+                None => self.opened_alike(t, own, f, &needs)?,
             }
         };
         self.judged_in((inner, t), own, left, f)

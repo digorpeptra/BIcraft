@@ -10,7 +10,7 @@
 //! A run is shared ([`Session::runs_shared`]) when its command is read-only, names none of the
 //! parameters that make it write (`unless`, e.g. `report.render {out}`), and names none of the
 //! parameters that make it swap session fields for its duration (`cache_abf`: such a run goes
-//! through [`Session::execute`], exclusively).
+//! through [`Session::execute`], exclusively). A command of [`BESIDE`], which only editors run, is shared too.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -210,9 +210,17 @@ static SHARED: &[Entry] = &[
     ("edit.history", crate::history::edit_history, &[]),
 ];
 
+/// The commands that change no part of the session, though readers may not run them: what they act on has locks
+/// of its own.
+static BESIDE: &[Entry] = &[("dax.clear_cache", crate::preview::clear_cache_shared, &[])];
+
 /// The shared run of command `id`, if it has one.
 pub fn shared_fn(id: &str) -> Option<SharedFn> {
-    SHARED.iter().find(|(i, _, _)| *i == id).map(|(_, f, _)| *f)
+    SHARED
+        .iter()
+        .chain(BESIDE)
+        .find(|(i, _, _)| *i == id)
+        .map(|(_, f, _)| *f)
 }
 
 fn names_any(params: &Value, keys: &[&str]) -> bool {
@@ -233,6 +241,9 @@ impl Session {
 pub fn runs_shared(id: &str, params: &Value) -> bool {
     if EXCLUSIVE_READS.iter().any(|(i, _)| *i == id) {
         return false;
+    }
+    if BESIDE.iter().any(|(i, _, _)| *i == id) {
+        return true;
     }
     let (Some(cmd), Some((_, _, swaps))) = (find_command(id), SHARED.iter().find(|(i, _, _)| *i == id))
     else {
@@ -255,6 +266,33 @@ impl Session {
         params: &Value,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Value, String> {
+        self.run_shared(id, params, cancel, &mut |run, s, p| run(s, p))
+    }
+
+    /// [`Session::execute_shared`] of a query (`dax.evaluate`) for a caller that sends the result as compact JSON:
+    /// its text, the rows written without a value per row ([`Session::execute_text`]).
+    pub fn execute_shared_text(
+        &self,
+        params: &Value,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<String, String> {
+        let mut rows = Vec::new();
+        let value = self.run_shared("dax.evaluate", params, cancel, &mut |_, s, p| {
+            let (value, text) = crate::cache_abf::dax_evaluate_shared_text(s, p)?.into_parts();
+            rows = text;
+            Ok(value)
+        })?;
+        crate::preview::text_of(&value, &rows)
+    }
+
+    /// [`Session::execute_shared`], the command's shared run made by `by`.
+    fn run_shared(
+        &self,
+        id: &str,
+        params: &Value,
+        cancel: Option<Arc<AtomicBool>>,
+        by: &mut dyn FnMut(SharedFn, &Session, &Value) -> Result<Value, String>,
+    ) -> Result<Value, String> {
         if !self.runs_shared(id, params) {
             return Err(format!(
                 "`{id}` with these parameters cannot run on a shared session"
@@ -271,7 +309,7 @@ impl Session {
             Err(e) => Err(e),
             Ok(params) => {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    crate::preview::ample(|| run(self, &params))
+                    crate::preview::ample(|| by(run, self, &params))
                 })) {
                     Ok(r) => r,
                     Err(_) => Err(crate::refusal::fault(id, "")),
@@ -302,7 +340,13 @@ mod tests {
         for c in crate::COMMANDS {
             let read_only = matches!(c.server.effect, Effect::ReadOnly { .. });
             let exclusive = EXCLUSIVE_READS.iter().any(|(id, _)| *id == c.id);
-            assert_eq!(read_only, shared_fn(c.id).is_some() || exclusive, "{}", c.id);
+            let beside = BESIDE.iter().any(|(id, _, _)| *id == c.id);
+            assert_eq!(
+                read_only,
+                (shared_fn(c.id).is_some() && !beside) || exclusive,
+                "{}",
+                c.id
+            );
             assert!(!(exclusive && shared_fn(c.id).is_some()), "{}", c.id);
         }
         for (id, _, _) in SHARED {

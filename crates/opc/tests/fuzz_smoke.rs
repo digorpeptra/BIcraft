@@ -1,6 +1,6 @@
 //! Fuzz smoke test (M7.3): mutated ZIP packages and text parts must give `Err` or a value, never
 //! a panic, a hang or an unbounded allocation. Mirrors the `opc_package` and `opc_text` cargo-fuzz
-//! targets (docs/dev/fuzzing.md) with a deterministic mutation loop that runs in `cargo test`.
+//! targets (docs/dev/checks.md, "The smoke tests") with a deterministic mutation loop that runs in `cargo test`.
 
 use bicraft_opc::{Encoding, Package, decode_text, encode_text};
 

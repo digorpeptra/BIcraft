@@ -1,5 +1,5 @@
 // BIcraft Map (docs/formats/chart-pack.md "Map"): the outlines and the places the packaged visual
-// carries (./map_data, Natural Earth's, written by crates/render/src/chart_pack/map_data.rs), and
+// carries (./map_data, Natural Earth's and GeoNames', written by crates/render/src/chart_pack/map_data.rs), and
 // which place a location means: the twin of crates/render/src/places.rs, over the same names.
 // Nothing here asks a network.
 "use strict";
@@ -31,6 +31,19 @@ interface City {
     pop: number;
     own: number;
     regions: number[];
+    /** One of GeoNames' smaller towns. */
+    smaller: boolean;
+}
+/** The postal codes of a country, or of a land drawn with it. */
+interface Codes {
+    nation: number;
+    /** The length of a whole code when only its start is known (0: any), and how much of it is. */
+    whole: number;
+    kept: number;
+    /** The length of its codes, when they are figures of one length. */
+    figures: number;
+    own: number;
+    named: Map<string, number>;
 }
 interface Continent {
     label: Pt;
@@ -56,6 +69,8 @@ export interface MapData {
     coded: Map<string, number[]>;
     iso: Map<string, number>;
     cityNamed: Map<string, number[]>;
+    /** Each postal code's country and place (./map_data's last part, read when a code is first looked for). */
+    postals: { of: number; own: number; at: Pt }[];
 }
 
 /** A place: its kind (COUNTRY…) and its number. */
@@ -67,9 +82,12 @@ export const COUNTRY = 0;
 export const CITY = 1;
 export const REGION = 2;
 export const CONTINENT = 3;
+export const POSTAL = 4;
+/** An area of the outlines the map is given (./map_own). */
+export const OWN = 5;
 
 const DIGITS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const LETTERS: number[] = [];
+export const LETTERS: number[] = [];
 for (let i = 0; i < DIGITS.length; i++) {
     LETTERS[DIGITS.charCodeAt(i)] = i;
 }
@@ -92,6 +110,11 @@ class Letters {
             }
             shift *= 32;
         }
+    }
+    /** The next `n` letters as they are. */
+    public take(n: number): string {
+        this.at += n;
+        return this.s.slice(this.at - n, this.at);
     }
     public points(): Pt[] {
         const out: Pt[] = [];
@@ -217,7 +240,7 @@ function read(text: string): MapData {
     const lines = (i: number) => (parts[i] || "").split("\n").map((l) => l.split("\t"));
     const d: MapData = {
         world: [], near: [], arcs: [], worldRaw: [], nearRaw: [], arcsRaw: [], nations: [], regions: [], cities: [], continents: [],
-        nationNamed: new Map(), named: new Map(), coded: new Map(), iso: new Map(), cityNamed: new Map(),
+        nationNamed: new Map(), named: new Map(), coded: new Map(), iso: new Map(), cityNamed: new Map(), postals: [],
     };
     const lands = new Letters(parts[0]);
     while (lands.more()) {
@@ -260,19 +283,9 @@ function read(text: string): MapData {
         add(d.named, l[2], i);
         add(d.coded, l[3], i);
     });
-    let was = [0, 0, 0];
-    lines(4).forEach((l, i) => {
-        const r = new Letters(l[0]);
-        was = [was[0] + r.next(), was[1] + r.next(), was[2] + r.next()];
-        const c: City = { nation: was[0], at: [was[1], was[2]], pop: r.next(), own: r.next(), regions: [] };
-        let last = 0;
-        while (r.more()) {
-            last += r.next();
-            c.regions.push(last);
-        }
-        d.cities.push(c);
-        add(d.cityNamed, l[1], i);
-    });
+    const towns = (parts[4] || "").split("\n");
+    readTowns(towns, d.cities, false);
+    towns.forEach((l, i) => add(d.cityNamed, l.slice(l.indexOf("\t") + 1), i));
     // the most populous first
     d.cityNamed.forEach((l) => l.sort((a, b) => d.cities[b].pop - d.cities[a].pop || a - b));
     lines(5).forEach((l) => {
@@ -292,6 +305,121 @@ function read(text: string): MapData {
     d.near = near.map((n): [number, Pt[]] => [n.i, ringOf(d.arcs, n.ring)]);
     d.nearRaw = near.map((n) => ringOf(raw, n.ring));
     return d;
+}
+
+/** The smaller towns: their lines, and the lines of each name. */
+let SMALLER: { lines: string[]; named: Map<string, number | number[]>; read: boolean } | null = null;
+
+/** The numbers in `cities` of the smaller towns named `k`; the places of all are read once one is named. */
+function smallerNamed(k: string): number[] {
+    if (SMALLER === null) {
+        const lines = MAP_DATA.slice(MAP_DATA.lastIndexOf("\n\n") + 2).split("\n");
+        const named = new Map<string, number | number[]>();
+        lines.forEach((l, i) => {
+            const names = l.slice(l.indexOf("\t") + 1);
+            for (const n of names.indexOf("|") < 0 ? [names] : names.split("|")) {
+                const was = named.get(n);
+                named.set(n, was === undefined ? i : typeof was === "number" ? [was, i] : was.concat([i]));
+            }
+        });
+        SMALLER = { lines, named, read: false };
+    }
+    const found = SMALLER.named.get(k);
+    if (found === undefined) {
+        return [];
+    }
+    const cities = data().cities;
+    if (!SMALLER.read) {
+        SMALLER.read = true;
+        readTowns(SMALLER.lines, cities, true);
+    }
+    const first = cities.length - SMALLER.lines.length;
+    return (typeof found === "number" ? [found] : found).map((i) => first + i);
+}
+
+/** Adds the towns of `lines` to `cities`. */
+function readTowns(lines: string[], cities: City[], smaller: boolean): void {
+    let was = [0, 0, 0];
+    for (const l of lines) {
+        const r = new Letters(l.slice(0, l.indexOf("\t")));
+        was = [was[0] + r.next(), was[1] + r.next(), was[2] + r.next()];
+        const c: City = { nation: was[0], at: [was[1], was[2]], pop: r.next(), own: r.next(), regions: [], smaller };
+        let last = 0;
+        while (r.more()) {
+            last += r.next();
+            c.regions.push(last);
+        }
+        cities.push(c);
+    }
+}
+
+let CODES: Codes[] | null = null;
+
+/** The postal codes, block after block, read at the first text that may be one. */
+function codes(): Codes[] {
+    if (CODES === null) {
+        const d = data();
+        CODES = MAP_DATA.split("\n\n")[6].split("\n").map((l) => {
+            const r = new Letters(l);
+            const c: Codes = { nation: r.next(), whole: r.next(), kept: r.next(), figures: r.next(), own: r.next(), named: new Map() };
+            let code = "";
+            let at = [0, 0];
+            while (r.more()) {
+                const shared = r.next();
+                code = code.slice(0, shared) + r.take(r.next());
+                at = [at[0] + r.next(), at[1] + r.next()];
+                c.named.set(code, d.postals.length);
+                d.postals.push({ of: c.nation, own: c.own, at });
+            }
+            return c;
+        });
+    }
+    return CODES;
+}
+
+/** A text as postal codes are matched (geonames.rs `key`): "" for none. */
+function postalKey(text: string): string {
+    const k = trim(text).replace(/[ \-.\u00a0\u202f\u2011]/g, "");
+    return /^[A-Za-z0-9]{1,12}$/.test(k) && /[0-9]/.test(k) ? k.toUpperCase() : "";
+}
+
+function postalIn(k: string, bare: boolean): number[] {
+    const out: number[] = [];
+    const figures = /^[0-9]+$/.test(k);
+    for (const c of k === "" ? [] : codes()) {
+        const start = c.whole === 0 ? (c.kept > 0 && /^..+[0-9][A-Z][A-Z]$/.test(k) ? k.length - c.kept : -1) : k.length === c.whole ? c.kept : -1;
+        let i = c.named.get(k);
+        if (i === undefined && start >= 0) {
+            i = c.named.get(k.slice(0, start));
+        }
+        if (i === undefined && bare && figures && k.length + 1 === c.figures) {
+            i = c.named.get("0" + k);
+        }
+        if (i !== undefined) {
+            out.push(i);
+        }
+    }
+    return out;
+}
+
+/** The postal codes a text may be (geonames.rs `postals_named`). */
+function postalsNamed(text: string, bare: boolean): number[] {
+    const k = postalKey(text);
+    if (k !== "") {
+        const found = postalIn(k, bare);
+        const figures = k.replace(/^[A-Z]+/, "");
+        const letters = k.length - figures.length;
+        if (found.length > 0) {
+            return found;
+        }
+        const own = (letters === 1 || letters === 2) && figures.length >= 4 ? postalIn(figures, false) : [];
+        if (own.length > 0) {
+            return own;
+        }
+    }
+    const t = trim(text);
+    const at = t.indexOf(" ");
+    return at >= 4 && !/[0-9]/.test(t.slice(at + 1)) ? postalIn(postalKey(t.slice(0, at)), false) : [];
 }
 
 let DATA: MapData | null = null;
@@ -342,7 +470,7 @@ export function fold(s: string): string {
 }
 
 /** What the texts of a column name, from its data category (places.rs `Meaning`). */
-export type Meaning = "any" | "country" | "region" | "city" | "latitude" | "longitude" | "address" | "continent";
+export type Meaning = "any" | "country" | "region" | "city" | "latitude" | "longitude" | "address" | "postal" | "continent";
 
 export function meaningOf(category: any): Meaning {
     switch (typeof category === "string" ? category.trim().toLowerCase() : "") {
@@ -360,8 +488,9 @@ export function meaningOf(category: any): Meaning {
         case "longitude":
             return "longitude";
         case "address":
-        case "postalcode":
             return "address";
+        case "postalcode":
+            return "postal";
         case "continent":
             return "continent";
         default:
@@ -380,6 +509,8 @@ export const ALONE: Beside = { continent: -1, nation: -1, region: -1, unread: fa
 export interface Answer {
     place: Place | null;
     guessed: boolean;
+    /** Several places have the name, and nothing says which. */
+    several?: boolean;
 }
 type Found = Place[][];
 
@@ -396,13 +527,13 @@ function regionNamed(key: string): number[] {
 
 function nationOf(p: Place): number {
     const d = data();
-    return p.k === COUNTRY ? p.i : p.k === REGION ? d.regions[p.i].nation : p.k === CITY ? d.cities[p.i].nation : -1;
+    return p.k === COUNTRY ? p.i : p.k === REGION ? d.regions[p.i].nation : p.k === CITY ? d.cities[p.i].nation : p.k === POSTAL ? d.postals[p.i].of : -1;
 }
 
 /** Where a place's bubble goes, in hundredths of a degree. */
 export function pointOf(p: Place): Pt {
     const d = data();
-    return p.k === COUNTRY ? d.nations[p.i].label : p.k === REGION ? d.regions[p.i].label : p.k === CITY ? d.cities[p.i].at : d.continents[p.i].label;
+    return p.k === COUNTRY ? d.nations[p.i].label : p.k === REGION ? d.regions[p.i].label : p.k === CITY ? d.cities[p.i].at : p.k === POSTAL ? d.postals[p.i].at : d.continents[p.i].label;
 }
 
 function same(p: Place, q: Place): boolean {
@@ -414,7 +545,7 @@ function onContinent(p: Place, c: number): boolean {
     if (p.k === CONTINENT) {
         return p.i === c;
     }
-    const own = p.k === COUNTRY ? d.nations[p.i].own : p.k === REGION ? d.regions[p.i].own : d.cities[p.i].own;
+    const own = p.k === COUNTRY ? d.nations[p.i].own : p.k === REGION ? d.regions[p.i].own : p.k === POSTAL ? d.postals[p.i].own : d.cities[p.i].own;
     return nationOf(p) >= 0 && d.continents[c].of.indexOf(own) >= 0;
 }
 
@@ -446,13 +577,22 @@ function regionsOf(key: string, nation: number): number[] {
 
 function within(p: Place, r: number): boolean {
     const d = data();
+    if (p.k === POSTAL) {
+        return d.postals[p.i].of === d.regions[r].nation;
+    }
     return p.k === REGION ? p.i === r || d.regions[p.i].ups.indexOf(r) >= 0 : p.k === CITY && d.cities[p.i].regions.indexOf(r) >= 0;
 }
 
 function citiesNamed(key: string): number[] {
     const k = fold(key);
-    const m = data().cityNamed;
-    return m.get(k) || (k.endsWith("市") ? m.get(k.slice(0, -1)) : undefined) || [];
+    const d = data();
+    const all = (name: string) => {
+        const more = name === "" ? [] : smallerNamed(name);
+        const l = d.cityNamed.get(name) || [];
+        return more.length === 0 ? l : l.concat(more).sort((a, b) => d.cities[b].pop - d.cities[a].pop || a - b);
+    };
+    const found = all(k);
+    return found.length === 0 && k.endsWith("市") ? all(k.slice(0, -1)) : found;
 }
 
 function placesOf(key: string, nation: number): Found {
@@ -463,6 +603,7 @@ function placesOf(key: string, nation: number): Found {
         citiesNamed(key).map((i) => ({ k: CITY, i })),
         regionsOf(key, nation).map((i) => ({ k: REGION, i })),
         k < 0 ? [] : [{ k: CONTINENT, i: k }],
+        postalsNamed(key, false).map((i) => ({ k: POSTAL, i })),
     ];
 }
 
@@ -490,28 +631,28 @@ function candidates(given: string, beside: Beside): Found {
     return found;
 }
 
-/** What the text beside a location says of where it is (places.rs `beside`). */
-export function besideOf(text: string, meaning: Meaning): Beside {
-    const out: Beside = Object.assign({}, ALONE);
+/** Adds to `out` what a text beside a location says of where it is, after the wider ones (places.rs `beside`). */
+export function besideOf(text: string, meaning: Meaning, out: Beside): void {
     if (trim(text) === "") {
-        return out;
+        return;
     }
     if (meaning === "continent") {
         out.continent = continentNamed(text, true);
-        out.unread = out.continent < 0;
-        return out;
+        out.unread = out.unread || out.continent < 0;
+        return;
     }
     const country = meaning === "region" ? -1 : nationNamed(text);
-    if (country >= 0) {
+    if (country >= 0 && (out.nation < 0 || out.nation === country)) {
         out.nation = country;
-        return out;
+        return;
     }
-    out.continent = continentNamed(text, false);
-    if (out.continent >= 0) {
-        return out;
+    const continent = continentNamed(text, false);
+    if (continent >= 0) {
+        out.continent = continent;
+        return;
     }
     const d = data();
-    const states = meaning === "country" ? [] : regionsOf(text, -1);
+    const states = meaning === "country" ? [] : regionsOf(text, out.nation);
     let widest = -1;
     for (const s of states) {
         if (widest < 0 || d.regions[s].level < d.regions[widest].level) {
@@ -519,12 +660,11 @@ export function besideOf(text: string, meaning: Meaning): Beside {
         }
     }
     if (widest >= 0 && states.every((s) => within({ k: REGION, i: s }, widest))) {
-        out.nation = d.regions[widest].nation;
+        out.nation = out.nation < 0 ? d.regions[widest].nation : out.nation;
         out.region = widest;
     } else {
         out.unread = true;
     }
-    return out;
 }
 
 /** Whether every text names a country. */
@@ -535,6 +675,11 @@ export function allCountries(texts: string[]): boolean {
 function dwarfed(p: Place, places: Place[]): boolean {
     const d = data();
     return p.k === CITY && places.length > 0 && places[0].k === CITY && d.cities[p.i].pop * 20 < d.cities[places[0].i].pop;
+}
+
+/** Whether a place is one GeoNames gives. */
+function ofGeoNames(p: Place): boolean {
+    return p.k === POSTAL || (p.k === CITY && data().cities[p.i].smaller);
 }
 
 function near(p: Place, q: Place): boolean {
@@ -560,6 +705,7 @@ interface Votes {
 
 function choose(v: Votes, found: Found, order: number[]): Answer {
     const none = { place: null, guessed: false };
+    const several = { place: null, guessed: false, several: true };
     const kind = order.filter((k) => found[k].length > 0)[0];
     if (kind === undefined) {
         return none;
@@ -578,7 +724,7 @@ function choose(v: Votes, found: Found, order: number[]): Answer {
             }
             places = places.filter((p) => nationOf(p) === nation);
         } else if (kind === REGION) {
-            return none;
+            return several;
         } else {
             guessed = guessed || rivals(places);
         }
@@ -597,10 +743,20 @@ function choose(v: Votes, found: Found, order: number[]): Answer {
         }
         places = places.filter((p) => levelOf(p) === best);
         if (places.length > 1) {
-            return none;
+            return several;
         }
     }
-    return places.length === 0 ? none : { place: places[0], guessed: guessed || rivals(places) };
+    if (places.length === 0) {
+        return none;
+    }
+    guessed = guessed || rivals(places);
+    // GeoNames has a town for nearly every word: one that is not of the column's kind, or not of the
+    // country most of its names are in, is to check (`Hillside` beside Lyon and Nice)
+    if (ofGeoNames(places[0])) {
+        const own = v.nations[kind].get(nationOf(places[0])) || 0;
+        guessed = guessed || Array.from(v.nations[kind].values()).some((n) => n > own) || order.some((k) => v.kinds[k] > v.kinds[kind]);
+    }
+    return { place: places[0], guessed };
 }
 
 /** The place of each location of a column (null: a blank), with what stands beside each (places.rs `place_all`). */
@@ -611,34 +767,42 @@ export function placeAll(texts: string[], beside: Beside[], meaning: Meaning): (
         if (k === null || read.has(k)) {
             return;
         }
-        let found: Found = [[], [], [], []];
+        let found: Found = [[], [], [], [], []];
         if (meaning === "continent") {
             const c = continentNamed(texts[i], true);
             found[CONTINENT] = c < 0 ? [] : [{ k: CONTINENT, i: c }];
         } else if (meaning !== "address" && meaning !== "latitude" && meaning !== "longitude") {
             found = candidates(texts[i], beside[i]);
+            if (meaning === "postal" && found[POSTAL].length === 0) {
+                const n = beside[i].nation;
+                found[POSTAL] = postalsNamed(texts[i], true).map((i) => ({ k: POSTAL, i })).filter((p) => n < 0 || nationOf(p) === n);
+            }
         }
         read.set(k, { found, by: beside[i] });
     });
     // how many locations each reading of the column explains
-    const v: Votes = { kinds: [0, 0, 0, 0], nations: [new Map(), new Map(), new Map(), new Map()], levels: new Map() };
+    const v: Votes = { kinds: [0, 0, 0, 0, 0], nations: [new Map(), new Map(), new Map(), new Map(), new Map()], levels: new Map() };
     read.forEach(({ found }) => {
         found.forEach((places, k) => {
-            v.kinds[k] += places.length > 0 ? 1 : 0;
-            const nations = places.filter((p) => !dwarfed(p, places)).map(nationOf).filter((n) => n >= 0);
+            // (nor is a small town a reason to take a department for it: Mayenne, Vienne)
+            const ofWider = k === CITY && found[COUNTRY].length + found[REGION].length > 0 && places.every(ofGeoNames);
+            v.kinds[k] += places.length > 0 && !ofWider ? 1 : 0;
+            // (nor one of GeoNames' beside a larger one's: Hamilton in Ohio, with Toronto)
+            const larger = k === CITY && places.some((p) => !ofGeoNames(p));
+            const nations = places.filter((p) => !dwarfed(p, places) && !(larger && ofGeoNames(p))).map(nationOf).filter((n) => n >= 0);
             new Set(nations).forEach((n) => count(v.nations[k], n));
             new Set(places.map(levelOf).filter((l) => l !== null)).forEach((l) => count(v.levels, l));
         });
     });
     // regions count as those of one country
     v.kinds[REGION] = Math.max(0, ...Array.from(v.nations[REGION].values()));
-    const own: { [m: string]: number } = { country: COUNTRY, region: REGION, city: CITY, continent: CONTINENT };
-    const order = meaning in own ? [own[meaning]] : [COUNTRY, CITY, REGION, CONTINENT].sort((a, b) => v.kinds[b] - v.kinds[a]);
+    const own: { [m: string]: number } = { country: COUNTRY, region: REGION, city: CITY, continent: CONTINENT, postal: POSTAL };
+    const order = meaning in own ? [own[meaning]] : [COUNTRY, CITY, REGION, CONTINENT, POSTAL].sort((a, b) => v.kinds[b] - v.kinds[a]);
     const answers = new Map<string, Answer>();
     read.forEach(({ found, by }, k) => {
         const a = choose(v, found, order);
         const away = a.place !== null && a.place.k !== COUNTRY && by.continent >= 0 && !onContinent(a.place, by.continent);
-        answers.set(k, { place: a.place, guessed: a.place !== null && (a.guessed || by.unread || away) });
+        answers.set(k, { several: a.several, place: a.place, guessed: a.place !== null && (a.guessed || by.unread || away) });
     });
     return keys.map((k) => (k === null ? null : (answers.get(k) as Answer)));
 }

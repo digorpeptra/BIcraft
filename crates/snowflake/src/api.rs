@@ -18,8 +18,8 @@ use std::io::Read as _;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bicraft_data::connect::{ConnectError, ConnectErrorKind, RemoteColumn, RemoteRows};
-use bicraft_env::deadline::TellStopped;
+use bicraft_data::connect::{ConnectError, ConnectErrorKind, RemoteColumn, RemoteRows, RemoteType};
+use bicraft_env::deadline::{self, TellStopped};
 use serde_json::{Value, json};
 
 use crate::sql::Statement;
@@ -35,6 +35,8 @@ fn net(message: impl Into<String>) -> ConnectError {
 /// The rows of one statement, as the API returns them (values still JSON).
 pub(crate) struct Answer {
     pub columns: Vec<RemoteColumn>,
+    /// The decimals among them of whole numbers, `NUMBER(38, 0)`.
+    pub wholes: Vec<String>,
     pub rows: Vec<Vec<Value>>,
 }
 
@@ -53,6 +55,7 @@ pub struct Executed {
 #[derive(Debug)]
 pub(crate) struct Page {
     pub columns: Vec<RemoteColumn>,
+    pub wholes: Vec<String>,
     pub rows: Vec<Vec<Value>>,
     pub num_rows: Option<u64>,
     pub partitions: usize,
@@ -110,19 +113,25 @@ pub(crate) fn parse_result(v: &Value) -> Result<Page, String> {
         Some(_) => return Err("rowType is not an array".into()),
     };
     let mut columns = Vec::with_capacity(row_type.len());
+    let mut wholes = Vec::new();
     for c in row_type {
         let name = c
             .get("name")
             .and_then(Value::as_str)
             .ok_or("a result column has no name")?;
         let ty = c.get("type").and_then(Value::as_str).unwrap_or("text");
-        columns.push(types::column(
+        let scale = c.get("scale").and_then(Value::as_i64);
+        let column = types::column(
             name,
             ty,
             c.get("precision").and_then(Value::as_i64),
-            c.get("scale").and_then(Value::as_i64),
+            scale,
             c.get("collation").and_then(Value::as_str),
-        ));
+        );
+        if column.ty == RemoteType::Decimal && scale.unwrap_or(0) == 0 {
+            wholes.push(column.name.clone());
+        }
+        columns.push(column);
     }
     let partitions = match meta.get("partitionInfo") {
         Some(Value::Array(p)) => p.len().max(1),
@@ -133,6 +142,7 @@ pub(crate) fn parse_result(v: &Value) -> Result<Page, String> {
     }
     Ok(Page {
         columns,
+        wholes,
         rows: rows_of(v)?,
         num_rows: meta.get("numRows").and_then(Value::as_u64),
         partitions,
@@ -204,6 +214,7 @@ fn collect_rows(
     }
     Ok(Answer {
         columns: page.columns,
+        wholes: page.wholes,
         rows,
     })
 }
@@ -290,7 +301,8 @@ impl Client {
         }
     }
 
-    fn token(&self) -> Result<Token, ConnectError> {
+    /// The token the requests are signed with.
+    pub(crate) fn token(&self) -> Result<Token, ConnectError> {
         self.token.get(&self.host)
     }
 
@@ -303,6 +315,17 @@ impl Client {
     /// One API call with retries (HTTP 429/5xx, transport errors). HTTP 200, 202 and 422 are
     /// answers; any other status is an error.
     fn call(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Reply, ConnectError> {
+        self.call_while(method, path, body, &|| true)
+    }
+
+    /// [`Client::call`], which is not tried again once `wanted` says no.
+    fn call_while(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<Reply, ConnectError> {
         let url = format!("{}{path}", self.base);
         let token = self.token()?;
         let bearer = format!("Bearer {}", token.0);
@@ -310,6 +333,9 @@ impl Client {
         let mut attempt = 0u32;
         loop {
             attempt = attempt.saturating_add(1);
+            if attempt > 1 && !wanted() {
+                return Err(self.ended(&deadline::CANCELLED));
+            }
             let last = attempt > self.settings.retries;
             let sent = match (&method, body) {
                 (Method::Post, b) => self
@@ -337,7 +363,7 @@ impl Client {
             let resp = match sent {
                 Ok(r) => r,
                 Err(_) if !last => {
-                    bicraft_env::deadline::sleep(delay);
+                    deadline::sleep(delay);
                     delay = delay.saturating_mul(2);
                     continue;
                 }
@@ -421,7 +447,7 @@ impl Client {
                         .map(|s| Duration::from_secs(s.min(60)))
                         .unwrap_or(delay)
                         .max(self.settings.retry_delay);
-                    bicraft_env::deadline::sleep(wait);
+                    deadline::sleep(wait);
                     delay = delay.saturating_mul(2);
                 }
                 _ => {
@@ -448,8 +474,36 @@ impl Client {
         )
     }
 
+    fn ended(&self, why: &dyn std::fmt::Display) -> ConnectError {
+        net(format!("Snowflake {}: {why}", self.host))
+    }
+
+    /// Asks for a statement to be run; its first answer, which gives its handle. That may take as long as the server
+    /// waits for the statement's end (45 s): when the command ends meanwhile nobody waits here any more, and the
+    /// statement is cancelled as soon as its handle comes.
+    fn submit(self: &Arc<Self>, body: Value) -> Result<Reply, ConnectError> {
+        let (client, late) = (Arc::clone(self), Arc::clone(self));
+        deadline::asked(
+            "bicraft-submit",
+            move |wanted| client.call_while(Method::Post, "/api/v2/statements", Some(&body), wanted),
+            move |first| {
+                if let Ok(reply) = first
+                    && reply.status == 202
+                    && let Ok(handle) = handle_of(&reply.body)
+                {
+                    late.cancel(&handle);
+                }
+            },
+        )
+        .map_err(|e| self.ended(&e))?
+    }
+
+    fn cancel(&self, handle: &str) {
+        let _ = self.call(Method::Post, &format!("/api/v2/statements/{handle}/cancel"), None);
+    }
+
     /// Runs `st`; at most `max_rows` rows.
-    pub(crate) fn run(&self, st: &Statement, max_rows: usize) -> Result<Answer, ConnectError> {
+    pub(crate) fn run(self: &Arc<Self>, st: &Statement, max_rows: usize) -> Result<Answer, ConnectError> {
         let started = Instant::now();
         let mut body = json!({
             "statement": st.sql,
@@ -469,14 +523,14 @@ impl Client {
         if !st.bindings.is_empty() {
             body["bindings"] = st.bindings_json();
         }
-        let mut reply = self.call(Method::Post, "/api/v2/statements", Some(&body))?;
-        let deadline = started + self.settings.max_wait;
+        let mut reply = self.submit(body)?;
+        let until = started + self.settings.max_wait;
         let mut poll = self.settings.poll_initial;
         // (its warehouse does not go on for nobody)
         let running = handle_of(&reply.body).ok().filter(|_| reply.status != 200);
         let _stopped = TellStopped::new(|| {
             if let Some(handle) = &running {
-                let _ = self.call(Method::Post, &format!("/api/v2/statements/{handle}/cancel"), None);
+                self.cancel(handle);
             }
         });
         loop {
@@ -486,15 +540,15 @@ impl Client {
                 _ => {
                     let handle =
                         handle_of(&reply.body).map_err(|e| net(format!("Snowflake {}: {e}", self.host)))?;
-                    if Instant::now() >= deadline {
-                        let _ = self.call(Method::Post, &format!("/api/v2/statements/{handle}/cancel"), None);
+                    if Instant::now() >= until {
+                        self.cancel(&handle);
                         return Err(net(format!(
                             "Snowflake {}: the statement did not finish within {} s (cancelled)",
                             self.host,
                             self.settings.max_wait.as_secs()
                         )));
                     }
-                    bicraft_env::deadline::sleep(poll);
+                    deadline::sleep(poll);
                     poll = poll.saturating_mul(2).min(self.settings.poll_max);
                     reply = self.call(Method::Get, &format!("/api/v2/statements/{handle}"), None)?;
                 }
@@ -502,7 +556,7 @@ impl Client {
         }
         let answer = collect_rows(&self.host, &reply.body, max_rows, |handle, n| {
             // the statement's deadline bounds the reading of its partitions too
-            if Instant::now() >= deadline {
+            if Instant::now() >= until {
                 return Err(net(format!(
                     "Snowflake {}: the result was not read within {} s",
                     self.host,
@@ -544,6 +598,7 @@ impl Client {
         }
         Ok(Answer {
             columns: answer.columns,
+            wholes: answer.wholes,
             rows,
         })
     }
@@ -552,7 +607,6 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bicraft_data::connect::RemoteType;
 
     fn sample() -> Value {
         json!({

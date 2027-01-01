@@ -1,11 +1,12 @@
-//! Rows added to the cells that see them as they are read, in the plan by blocks (`docs/dev/batch-evaluation.md`, "Memory,
-//! cancellation, roles, caches"): a row belongs to a group of cells, by the columns it leads to one value of and by the class of members it leads to
+//! Rows added to the cells that see them as they are read, in the plan by blocks (`docs/dev/engine.md`, "A filter
+//! stays a condition"): a row belongs to a group of cells, by the columns it leads to one value of and by the class
+//! of members it leads to
 //! several of; the limits of each of these cells tell which take it. No pair of a row and a cell is written.
 //!
 //! Role: aggregate row cell (fast-path)
 
 use super::super::super::storage::fan::Fan;
-use super::super::super::tuples::Numbers;
+use super::super::super::tuples::BLANK;
 use super::finer::Partial;
 use super::group::{amounts, real_told, units_told};
 use super::*;
@@ -52,7 +53,7 @@ enum ReadBy {
 enum By {
     /// Rows are counted, whatever they hold.
     Rows,
-    /// ([`Numbers::BLANK`] stands for a blank.)
+    /// ([`BLANK`] stands for a blank.)
     Real(Vec<f64>, bool),
     Units(Vec<i64>, Vec<bool>),
 }
@@ -379,7 +380,7 @@ impl Combined {
     }
 }
 
-/// The `len` values of `c`, decimal numbers and blanks ([`Numbers::BLANK`]), of `n` rows; `None`: others, or (`whole`) whole numbers whose sum may be
+/// The `len` values of `c`, decimal numbers and blanks ([`BLANK`]), of `n` rows; `None`: others, or (`whole`) whole numbers whose sum may be
 /// more than a double holds.
 fn real_numbers(c: &Column, len: usize, (whole, n): (bool, usize)) -> Option<Vec<f64>> {
     let numbers = |d: &Data| matches!(d, Data::Const(V::Num(_)) | Data::Nums(false, ..));
@@ -391,7 +392,7 @@ fn real_numbers(c: &Column, len: usize, (whole, n): (bool, usize)) -> Option<Vec
     }
     let of_blank = blank.iter().flat_map(|b| b.iter());
     for (x, _) in xs.iter_mut().zip(of_blank).filter(|(_, b)| **b) {
-        *x = f64::from_bits(Numbers::BLANK);
+        *x = f64::from_bits(BLANK);
     }
     Some(xs)
 }
@@ -719,7 +720,7 @@ impl Run<'_, '_, '_> {
             let to_cell = |state: &mut Added, cell: u32| match &by {
                 By::Rows => state.count(cell, times),
                 By::Real(xs, _) => match xs.get(code) {
-                    Some(x) if x.to_bits() != Numbers::BLANK => match times {
+                    Some(x) if x.to_bits() != BLANK => match times {
                         1 => state.real(cell, *x),
                         _ => state.real_times(cell, *x, times),
                     },
@@ -781,7 +782,7 @@ impl Run<'_, '_, '_> {
                     let r = *r as usize;
                     let x = values.get(r).and_then(|k| xs.get(*k as usize)).copied();
                     let y = on.get(r).and_then(|k| only.numbers.get(*k as usize)).copied();
-                    let (Some(x), Some(y)) = (x.filter(|x| x.to_bits() != Numbers::BLANK), y) else {
+                    let (Some(x), Some(y)) = (x.filter(|x| x.to_bits() != BLANK), y) else {
                         continue;
                     };
                     let g = b.groups.get(r).map_or(0, |g| *g as usize);
@@ -961,7 +962,7 @@ impl Run<'_, '_, '_> {
                 }
                 let of_blank = blank.iter().flat_map(|b| b.iter());
                 for (x, _) in xs.iter_mut().zip(of_blank).filter(|(_, b)| **b) {
-                    *x = f64::from_bits(Numbers::BLANK);
+                    *x = f64::from_bits(BLANK);
                 }
                 Some(By::Real(xs, *dates))
             }

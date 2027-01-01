@@ -399,6 +399,55 @@ fn limits_on_many_numbers_are_told_by_their_ends() {
     }
 }
 
+/// Dates and decimal numbers nearly all different are compared where they are stored, wherever the condition is written, and keep the rows
+/// that asking each value does: blanks as zero, a column on either side, two limits together, one value of the question.
+#[test]
+fn dates_and_decimal_numbers_are_compared_where_they_are_stored() {
+    let mut s = crate::Session::new();
+    s.execute("model.new", &serde_json::json!({"name": "M"})).unwrap();
+    let m = "Table.FromColumns({List.Transform({1..1500}, each if Number.Mod(_, 97) = 0 then null else #datetime(2019, 1, 1, 0, 0, 0) + #duration(0, 0, Number.Mod(_ * 7919, 100003), 0)), \
+             List.Transform({1..1500}, each if Number.Mod(_, 89) = 0 then null else (Number.Mod(_ * 104729, 1000003) - 300000) / 7), \
+             List.Transform({1..1500}, each Number.IntegerDivide(Number.Mod(_ * 31, 100), 25)), List.Transform({1..1500}, each Number.Mod(_, 7))}, \
+             type table [d = datetime, x = number, g = Int64.Type, few = Int64.Type])";
+    s.execute("table.import", &serde_json::json!({"name": "T", "m": m}))
+        .unwrap();
+    let mut asked = Vec::new();
+    for op in ["<", "<=", ">", ">="] {
+        for k in ["DATE(2019, 2, 3)", "DATE(2030, 1, 1)", "43500", "0", "MIN(T[d])"] {
+            asked.push(format!("T[d] {op} {k}"));
+        }
+        for k in ["0", "-1000.5", "1234.56", "1000000", "AVERAGE(T[x])"] {
+            asked.push(format!("T[x] {op} {k}"));
+        }
+    }
+    asked.push("DATE(2019, 2, 3) >= T[d]".into());
+    asked.push("T[d] >= DATE(2019, 1, 20) && T[d] < DATE(2019, 2, 20)".into());
+    asked.push("T[x] > -500 && T[x] <= 2500.5".into());
+    let compared = || super::run::kept::COMPARED.with(std::cell::Cell::get);
+    for (i, kept) in asked.iter().enumerate() {
+        let of = ["SUM(T[x])", "COUNTROWS(T)", "MAX(T[d])"][i % 3];
+        for q in [
+            format!("EVALUATE SUMMARIZECOLUMNS(T[g], \"a\", CALCULATE({of}, FILTER(T, {kept})))"),
+            format!(
+                "DEFINE MEASURE T[s] = {of} EVALUATE SUMMARIZE(FILTER(T, {kept}), T[g], T[few], \"a\", [s])"
+            ),
+            format!(
+                "EVALUATE GROUPBY(SELECTCOLUMNS(FILTER(T, {kept}), \"g\", T[g], \"x\", T[x]), [g], \"a\", SUMX(CURRENTGROUP(), [x]))"
+            ),
+        ] {
+            let before = compared();
+            let (got, why) = by_blocks(&mut s, &q);
+            assert_eq!(why, None, "{q}");
+            // (what only filters a sum may be told before)
+            assert!(
+                compared() > before || !q.contains("GROUPBY") || kept.contains("(T["),
+                "{q}"
+            );
+            assert!(as_the_reference(&reference(&mut s, &q), &got, false), "{q}");
+        }
+    }
+}
+
 /// The rows beside a number of their member are judged and added in one reading, whatever is added, by cell or in all.
 #[test]
 fn rows_beside_a_number_of_their_member_are_added_as_they_are_judged() {

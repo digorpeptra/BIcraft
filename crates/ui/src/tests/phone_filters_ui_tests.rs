@@ -181,7 +181,7 @@ fn the_pills_stand_under_the_first_figure_and_a_finger_slides_them() {
     let locked = &h.state().phone.filters.choices[0];
     assert!(locked.locked && !locked.clears());
     // no slicer is drawn a second time
-    let page = crate::mobile::built(h.state()).unwrap();
+    let page = crate::mobile::drawn_of(h.state()).unwrap();
     let types: Vec<&str> = page["report"]["pages"][0]["visuals"]
         .as_array()
         .unwrap()
@@ -256,6 +256,201 @@ fn what_is_chosen_waits_for_the_button_which_says_the_figure_of_the_page() {
     tap(&mut h, "Clear Shop");
     wait(&mut h, "the slicer cleared", |h| total(h) == before.0);
     assert!(h.query_by_label("Clear Shop").is_none());
+}
+
+/// Choices of two filters reach the page together: it goes from what it showed to what the button said,
+/// with nothing between.
+#[test]
+fn several_choices_change_the_page_once() {
+    let mut h = reader((390.0, 1500.0), shop);
+    let seq = |h: &Harness<'_, App>| {
+        let snap = &h.state().loaded.as_ref().unwrap().snap;
+        snap["interaction"]["seq"].as_u64().unwrap()
+    };
+    let before = (total(&h), seq(&h));
+    sheet(&mut h);
+    tap(&mut h, "Shop 03");
+    tap(&mut h, "Shop 05");
+    let one = foretold(&mut h);
+    tap(&mut h, "Phone");
+    let said = foretold(&mut h);
+    assert_ne!(one, said, "the second choice says nothing");
+    tap(&mut h, &said);
+    let mut seen = vec![before.0];
+    for _ in 0..60 {
+        h.step();
+        // (a card may wait for its figure: it shows none meanwhile)
+        let snap = h.state().loaded.as_ref().unwrap().snap.clone();
+        let all = snap["report"]["pages"][0]["visuals"].as_array().unwrap();
+        let card = all.iter().find(|v| v["type"] == "card").unwrap();
+        let Some(now) = card["data"]["rows"][0][0].as_f64() else {
+            continue;
+        };
+        if seen.last() != Some(&now) {
+            seen.push(now);
+        }
+    }
+    assert_eq!((seen.len(), seq(&h)), (2, before.1 + 1), "{seen:?}");
+    assert_eq!(said, format!("See {}", figure(&h)));
+}
+
+/// [`shop`] with more on its first page: a slicer of two fields, a what-if parameter's and a text slicer, and
+/// a card whose figure all of them change.
+fn shop_of_more() -> Session {
+    let mut s = shop();
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    let kind = r#"IF(Sales[Region] = "South", "Beside the sea", "Inland")"#;
+    run(
+        "column.add",
+        json!({"table": "Sales", "name": "Kind", "data_type": "string", "expression": kind}),
+    );
+    run(
+        "parameter.what_if",
+        json!({"name": "Rate", "min": 0, "max": 10, "increment": 2, "default": 4}),
+    );
+    run(
+        "measure.set",
+        json!({"table": "Sales", "name": "Total", "expression": "SUM(Sales[Amount]) + 100000 * [Rate Value]"}),
+    );
+    for (ty, y, fields) in [
+        ("slicer", 760, vec!["Sales[Kind]", "Sales[Shop]"]),
+        ("textSlicer", 920, vec!["Sales[Channel]"]),
+    ] {
+        let fields: Vec<Value> = fields
+            .iter()
+            .map(|f| json!({"role": "Values", "field": f}))
+            .collect();
+        run(
+            "visual.add",
+            json!({"page": page, "visual_type": ty, "x": 800, "y": y, "width": 300, "height": 140, "fields": fields}),
+        );
+    }
+    s.dirty = false;
+    s.report_dirty = false;
+    s
+}
+
+/// A slicer of several fields, a parameter's value slid and a text to find are pills too, with a control for a
+/// thumb each: what the button foretells is what the page then shows, and the pill says it.
+#[test]
+fn several_fields_a_slid_value_and_a_text_are_chosen_in_the_sheet() {
+    type Asked = (&'static str, fn(&mut Harness<'_, App>), &'static str);
+    let all: [Asked; 4] = [
+        ("Kind, Shop", |h| tap(h, "Inland"), "All but Inland"),
+        ("Rate", |h| tap(h, "Next value"), "Rate: 6"),
+        (
+            "Rate",
+            |h| {
+                // (the handle at 4 of 0 to 10, to the end)
+                let step = h.get_by_label("Next value").rect().center().y;
+                let all = h.get_all_by_label("To").map(|n| n.rect().center());
+                let far = |p: &Pos2| (p.y - step).abs();
+                let to = all.min_by(|a, b| far(a).total_cmp(&far(b))).unwrap();
+                finger(h, to, vec2(300.0, 0.0));
+            },
+            "Rate: 10",
+        ),
+        (
+            "Channel",
+            |h| {
+                h.get_by_label("Text to find").focus();
+                h.step();
+                h.event(egui::Event::Text("We".into()));
+                h.step();
+            },
+            "\u{201c}We\u{201d}",
+        ),
+    ];
+    for (name, choose, said_after) in all {
+        let mut h = reader((390.0, 1500.0), shop_of_more);
+        let before = total(&h);
+        // (the text slicer has the name of a list: the one of the two that holds a text)
+        let of = |h: &Harness<'_, App>| {
+            let all = &h.state().phone.filters.choices;
+            let texts = all.iter().any(|c| c.name == name && c.kind == Kind::Text);
+            let one = all
+                .iter()
+                .find(|c| c.name == name && (c.kind == Kind::Text) == texts);
+            one.unwrap_or_else(|| {
+                panic!(
+                    "no pill {name}: {:?}",
+                    all.iter().map(|c| &c.name).collect::<Vec<_>>()
+                )
+            })
+            .clone()
+        };
+        let to = of(&h).of;
+        let was = format!("See {}", figure(&h));
+        crate::phone_sheet::open_filters(h.state_mut(), Some(to));
+        steps(&mut h, 30);
+        choose(&mut h);
+        let picks = h.state().phone.filters.sheet.as_ref().unwrap().picks.len();
+        assert_eq!(picks, 1, "{name}: nothing is chosen");
+        let said = foretold(&mut h);
+        assert_eq!(total(&h), before, "{name}: before the button");
+        assert_ne!(said, was, "{name}: nothing was chosen");
+        tap(&mut h, &said);
+        wait(&mut h, name, |h| total(h) != before);
+        steps(&mut h, 20);
+        assert_eq!(said, format!("See {}", figure(&h)), "{name}");
+        assert_eq!(
+            of(&h).pill(crate::i18n::Lang::En).as_deref(),
+            Some(said_after),
+            "{name}"
+        );
+    }
+}
+
+/// The button says the page's first figure whatever shows it: a KPI (its last step), a multi-row card, BIcraft's
+/// own card.
+#[test]
+fn a_kpi_and_the_other_cards_are_foretold_too() {
+    let make = |ty: &'static str| {
+        move || {
+            let mut s = shop();
+            let page = s.report.as_ref().unwrap().pages[0].name.clone();
+            let card = s.report.as_ref().unwrap().pages[0].visuals[0].name.clone();
+            let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+            run("visual.remove", json!({"page": page, "visual": card}));
+            let fields = match ty {
+                "kpi" => {
+                    json!([{"role": "Indicator", "field": "[Total]"}, {"role": "TrendLine", "field": "Sales[Day]"}])
+                }
+                "bicraftCard" => json!([{"role": "values", "field": "[Total]"}]),
+                _ => json!([{"role": "Values", "field": "[Total]"}]),
+            };
+            run(
+                "visual.add",
+                json!({"page": page, "visual_type": ty, "x": 40, "y": 40, "width": 300, "height": 160, "fields": fields}),
+            );
+            s.dirty = false;
+            s.report_dirty = false;
+            s
+        }
+    };
+    for ty in ["kpi", "multiRowCard", "bicraftCard"] {
+        let mut h = reader((390.0, 780.0), make(ty));
+        let now = |h: &Harness<'_, App>| {
+            let snap = &h.state().loaded.as_ref().unwrap().snap;
+            let all = snap["report"]["pages"][0]["visuals"].as_array().unwrap();
+            let v = all.iter().find(|v| crate::recompose::says_figure(v)).unwrap();
+            bicraft_render::words::figure(snap, v, &crate::pages::font_book(), None).unwrap()
+        };
+        let before = now(&h);
+        sheet(&mut h);
+        assert_eq!(foretold(&mut h), format!("See {before}"), "{ty}");
+        tap(&mut h, "Shop 03");
+        let said = foretold(&mut h);
+        assert!(
+            said != "See the page" && said != format!("See {before}"),
+            "{ty}: {said}"
+        );
+        tap(&mut h, &said);
+        wait(&mut h, "the page filtered", |h| now(h) != before);
+        steps(&mut h, 20);
+        assert_eq!(said, format!("See {}", now(&h)), "{ty}");
+    }
 }
 
 #[test]
@@ -517,7 +712,7 @@ fn the_panel_the_pills_cross_still_holds_what_stood_on_it() {
         let l = h.state().loaded.as_ref().unwrap();
         let fonts = crate::pages::font_book();
         let before = crate::recompose::snapshot(&l.snap, 0, l.assets.as_ref(), &fonts, &[]).unwrap();
-        let after = crate::mobile::built(h.state()).unwrap();
+        let after = crate::mobile::drawn_of(h.state()).unwrap();
         assert!(crate::mobile::pills_at(h.state()).is_some());
         let on = |d: &Value| -> Vec<(String, String)> {
             let all = d["report"]["pages"][0]["visuals"].as_array().unwrap();
@@ -575,7 +770,7 @@ fn the_page_drawn_ahead_is_the_page_the_app_shows() {
         let ahead =
             phone_page::for_reader(&l.snap, page, l.assets.as_ref(), &fonts, own, &slicers, pills).unwrap();
         assert_eq!(pills, crate::mobile::pills_at(app).is_some(), "{name}");
-        let shown = crate::mobile::built(app).unwrap();
+        let shown = crate::mobile::drawn_of(app).unwrap();
         let at = format!("/report/pages/{page}");
         assert_eq!(ahead.pointer(&at), shown.pointer(&at), "{name}");
         let mut taken = crate::phone_filters::slicers(app);

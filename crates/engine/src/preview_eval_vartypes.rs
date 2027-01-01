@@ -11,6 +11,7 @@
 //! The names the evaluator itself puts in the place of a part of an expression (an `EARLIER`, an
 //! argument computed cell by cell) are kept the same way.
 
+use bicraft_model::NameCase;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
@@ -104,7 +105,7 @@ impl Engine<'_, '_> {
             Expr::Name {
                 name, quoted: false, ..
             } => {
-                let known = names.iter().rev().find(|(n, _)| n.eq_ignore_ascii_case(name));
+                let known = names.iter().rev().find(|(n, _)| n.same_name(name));
                 if let Some((_, Some(own))) = known {
                     name.clone_from(own);
                 }

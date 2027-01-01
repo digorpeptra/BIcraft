@@ -261,6 +261,8 @@ fn power_query_examples_function_and_diagnostics_screenshots() {
             let evaluation = |step: &str, error: Option<&str>| Evaluation {
                 query: "Sales".into(),
                 step: step.into(),
+                partition: None,
+                load: None,
                 elapsed_ms: 12,
                 rows: error.is_none().then_some(4),
                 error: error.map(str::to_string),

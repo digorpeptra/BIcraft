@@ -738,6 +738,9 @@ fn a_report_that_holds_an_earlier_version_keeps_its_look() {
         doc["visual"]["version"] = json!("1.20.0.0");
         res.bytes = doc.to_string().into_bytes();
         assert_eq!(flag(&s), json!(true), "{name}");
+        // (a highlighted area parted since 2.6.0.0, by the Spec visual alone)
+        let whole = s.snapshot()["report"]["pages"][0]["visuals"][0]["whole_areas"].clone();
+        assert_eq!(whole == json!(true), name == "bicraftSpec", "{name}");
         let earlier = picture(&mut s);
         assert_ne!(now, earlier, "{name}: drawn as the earlier version draws");
         // another visual of the kind brings this build, and its look
@@ -746,4 +749,130 @@ fn a_report_that_holds_an_earlier_version_keeps_its_look() {
         run(&mut s, "visual.remove", json!({"page": p, "visual": second}));
         assert_eq!(picture(&mut s), now, "{name}");
     }
+}
+
+/// A setting that the package a report holds does not declare has no effect, in Power BI nor here: `visual.format`,
+/// the snapshot and `report.update_visuals` say so for each of BIcraft's visuals, and the update gives it its effect
+/// (G1212, G1219).
+#[test]
+fn a_setting_without_effect_on_an_earlier_package_is_said_and_mended() {
+    let mut s = session();
+    let list = run(&mut s, "report.custom_visuals", json!({}))["bicraft"].clone();
+    let kinds: Vec<String> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["name"].as_str().unwrap().to_string())
+        .collect();
+    assert!(kinds.len() >= 19);
+    let p = page(&s);
+    let visuals: Vec<(String, String)> = kinds
+        .iter()
+        .map(|k| {
+            (
+                k.clone(),
+                add(&mut s, k, json!([]))["visual"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let turned = json!([{"object": "style", "property": "direction", "value": "rtl"},
+                        {"object": "style", "property": "preset", "value": "bold"}]);
+    // current packages: nothing to say
+    let said = run(
+        &mut s,
+        "visual.format",
+        json!({"page": p, "visual": visuals[0].1, "objects": turned}),
+    );
+    let without = |out: &Value| -> String {
+        let l = out["warnings"].as_array().unwrap().iter();
+        l.filter_map(Value::as_str)
+            .find(|w| w.contains("no effect"))
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert_eq!(without(&said), "", "{said}");
+    // every package as an earlier version, which had the preset and not the direction
+    for f in &mut s.report.as_mut().unwrap().resources {
+        if f.path.ends_with(".pbiviz.json") {
+            let mut v: Value = serde_json::from_slice(&f.bytes).unwrap();
+            v["visual"]["version"] = json!("2.0.0.0");
+            let had = v["capabilities"]["objects"]["style"]["properties"]
+                .as_object_mut()
+                .unwrap()
+                .shift_remove("direction");
+            assert!(had.is_some(), "{}", f.path);
+            f.bytes = serde_json::to_vec(&v).unwrap();
+        }
+    }
+    s.revision += 1;
+    for (kind, v) in &visuals {
+        let out = run(
+            &mut s,
+            "visual.format",
+            json!({"page": p, "visual": v, "objects": turned}),
+        );
+        let w = without(&out);
+        assert!(
+            w.contains("style.direction") && !w.contains("preset") && w.contains("report.update_visuals"),
+            "{kind}: {out}"
+        );
+        let e = &snap_visual(&s, v)["earlier_version"];
+        assert_eq!(e["version"], "2.0.0.0", "{kind}: {e}");
+        assert_eq!(e["without_effect"], json!(["style.direction"]), "{kind}");
+    }
+    // not drawn either: the Spec visual's style as the layout reads it
+    let style = |s: &Session| snap_visual(s, &visuals[0].1)["spec"]["style"].clone();
+    assert_eq!(
+        (&style(&s)["preset"], &style(&s)["direction"]),
+        (&json!("bold"), &Value::Null)
+    );
+    // looked at, then one kind, then the others
+    let dry = run(&mut s, "report.update_visuals", json!({"dry_run": true}));
+    assert_eq!(dry["updated"].as_array().unwrap().len(), kinds.len(), "{dry}");
+    assert_eq!(dry["updated"][0]["from"], "2.0.0.0");
+    assert_eq!(
+        dry["updated"][0]["take_effect"][0]["settings"],
+        json!(["style.direction"])
+    );
+    assert_eq!(spec_entry(&mut s)["current"], false);
+    let one = run(
+        &mut s,
+        "report.update_visuals",
+        json!({"visuals": ["bicraftSpec"]}),
+    );
+    assert_eq!(one["updated"].as_array().unwrap().len(), 1, "{one}");
+    assert_eq!(style(&s)["direction"], "rtl");
+    let all = run(&mut s, "report.update_visuals", json!({}));
+    assert_eq!(all["updated"].as_array().unwrap().len(), kinds.len() - 1, "{all}");
+    assert_eq!(all["current"].as_array().unwrap().len(), 1, "{all}");
+    for (kind, v) in &visuals {
+        assert!(snap_visual(&s, v).get("earlier_version").is_none(), "{kind}");
+    }
+    let r = s.report.as_ref().unwrap().clone();
+    let again = run(&mut s, "report.update_visuals", json!({}));
+    assert_eq!(again["updated"], json!([]), "{again}");
+    // one step takes it back, and a wrong name is refused before anything changes
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(spec_entry(&mut s)["current"], true);
+    assert_ne!(s.report.as_ref().unwrap().resources, r.resources);
+    let e = s
+        .execute("report.update_visuals", &json!({"visuals": ["nope"]}))
+        .unwrap_err();
+    assert!(e.contains("nope"), "{e}");
+}
+
+/// A newer package is kept by the update, and a report without one of BIcraft's visuals has nothing to update.
+#[test]
+fn an_update_keeps_a_newer_package() {
+    let mut s = session();
+    add(&mut s, "bicraftSpec", json!([]));
+    set_embedded_version(&mut s, "99.0.0.0");
+    let out = run(&mut s, "report.update_visuals", json!({}));
+    assert_eq!(
+        (&out["updated"], &out["newer"][0]["version"]),
+        (&json!([]), &json!("99.0.0.0"))
+    );
+    let mut empty = session();
+    let out = run(&mut empty, "report.update_visuals", json!({}));
+    assert_eq!((&out["updated"], &out["current"]), (&json!([]), &json!([])));
 }

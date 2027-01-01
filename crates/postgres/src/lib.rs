@@ -1192,6 +1192,7 @@ fn compares_text(pred: &Pred) -> bool {
         Pred::And(v) | Pred::Or(v) => v.iter().any(compares_text),
         Pred::Collated { .. } | Pred::AnyCase { .. } => true,
         Pred::Not(p) => compares_text(p),
+        Pred::Among { filter, .. } => filter.iter().any(compares_text),
     }
 }
 
@@ -1348,6 +1349,21 @@ impl Source for PgSource {
         self.folds_group()
     }
 
+    fn folds_moments(&self) -> bool {
+        self.folds_fractions()
+    }
+
+    fn folds_fractions(&self) -> bool {
+        self.folds_join() && self.folds_upper_key()
+    }
+
+    fn named_within(&mut self, path: &[String]) -> Result<Option<String>, ConnectError> {
+        if !(self.folds_join() && self.folds_upper_key()) {
+            return Ok(None);
+        }
+        self.table(path).map(Some)
+    }
+
     fn folds_any_case(&self) -> bool {
         self.folds_upper_key()
     }
@@ -1363,9 +1379,9 @@ impl Source for PgSource {
         !self.redshift && !self.datavirtuality
     }
 
-    /// PostgreSQL's own dialect only.
+    /// PostgreSQL's own dialect, and Redshift's.
     fn folds_having(&self) -> bool {
-        !self.redshift && !self.vertica && !self.datavirtuality
+        !self.vertica && !self.datavirtuality
     }
 
     /// Not on Data Virtuality: the join's keys may be text.
@@ -1380,6 +1396,7 @@ impl Source for PgSource {
             median: true,
             average: true,
             exact_texts: true,
+            mixed_decimals: true,
         })
     }
 

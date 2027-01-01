@@ -55,6 +55,27 @@ fn count(v: f64, max: usize) -> usize {
     if v >= 1.0 { (v as usize).min(max) } else { 1 }
 }
 
+/// The first figure of the visual when it is one card for each field, as [`layout`] writes it.
+pub(crate) fn figure(input: &Value) -> Option<String> {
+    let one = input
+        .get("categoryName")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty);
+    let k = look_of(input);
+    let tl = text_in(input, "labels", -1.0, &k.label);
+    if !one || !tl.shown(true) || names_in(input, MAX_FIELDS).is_empty() {
+        return None;
+    }
+    let row = rows_of(input, MAX_ROWS).first().copied()?;
+    Some(value_text_as(
+        input,
+        1,
+        own_format(input, 1, 0),
+        row.get(1),
+        Some(&tl),
+    ))
+}
+
 /// Lays out `{rows: [[category, value…]…], names, categoryName, formats, options, text, first}`
 /// in a `w`×`h` visual.
 pub fn layout(input: &Value, w: f64, h: f64) -> Out {
@@ -340,10 +361,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             let yl = y0 + if above || !values { 0.0 } else { vs + 4.0 };
             if !v.is_empty() && inside(yv, vs) {
                 more.push(out.prims.len());
-                out.prims.push(dressed(
-                    text_w(x, yv + vs / 2.0, v, vs, &k.label, a, 0.0, 700),
-                    &tl,
-                ));
+                let p = dressed(text_w(x, yv + vs / 2.0, v, vs, &k.label, a, 0.0, 700), &tl);
+                out.prims.push(super::ranking::valued(input, o, d.row, p));
             }
             if !l.is_empty() && inside(yl, ls) {
                 more.push(out.prims.len());

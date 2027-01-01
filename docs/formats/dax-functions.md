@@ -238,9 +238,10 @@ The tables' shape was read on 2026-12-13 from the TMDL and TMSL of a synthetic p
 Desktop 2.160.1233.0 (Store) saved with auto date/time on (a table of order dates), and turning the
 option off there removed the template and the local tables together.
 
-Not done: a column that leaves the rules after it got its table (made the many side of a relationship, retyped) keeps
-it; the table of a table marked as a date table is not removed. `model.refresh` does not add tables
-for columns a schema refresh retypes; a later edit or `model.set` does.
+A column that leaves the rules after it got its table (made the many side of a relationship, retyped, removed) gives it
+back in the same edit, unless a formula or the report still reads it: the answer says which. `model.refresh
+{schema: true}` follows the columns it adds, retypes and removes in the same way. What Desktop does with a
+table still read was not observed. The table of a table marked as a date table is not removed.
 
 ## Currency arithmetic
 
@@ -368,7 +369,7 @@ Seen on Desktop 2.161.851.0 on 2026-12-28 ([the session](../dev/desktop-session.
 ### Sums of doubles
 
 Desktop gives 0 for `SUMX({1E16, 1, -1E16}, [Value])`: each step is rounded. BIcraft gives 1, the exact sum, on purpose: no rule gives Desktop's figure whatever the
-order of the rows ([G772](../gaps-open.md#g772-sums-of-doubles-what-is-left-2026-12-24) says what was looked at).
+order of the rows ([G772](../history/gaps-done.md#g772-sums-of-doubles-what-is-left-2026-12-24-closed-2027-01-01) says what was looked at).
 
 ### `ROUND` by the digits written
 
@@ -499,7 +500,7 @@ Added on 2026-10-23 (branch `feat/dax-coverage`):
 | `preview_eval_calc.rs` | calculation groups (items applied to measure references, precedence, selection expressions), `SELECTEDMEASURE`, `SELECTEDMEASURENAME`, `ISSELECTEDMEASURE`, `SELECTEDMEASUREFORMATSTRING`, dynamic format strings, `[_<measure> FormatString]` |
 | general evaluator | `IGNORE` (in `SUMMARIZECOLUMNS`), `SAMPLEAXISWITHLOCALMINMAX` (a table not larger than its size), `UTCNOW`/`UTCTODAY` apart from `NOW`/`TODAY` (`utc_offset_minutes`) |
 
-Added on 2026-11-18 (ROADMAP M11, lot 20 of `docs/target-app-parity.md`):
+Added on 2026-11-18 (ROADMAP M11, lot 20 of `docs/history/target-app-parity.md`):
 
 | Module | Functions |
 |---|---|
@@ -983,7 +984,7 @@ settled in Power BI Desktop.
   Where only one of several row contexts holds the column, both are refused.
 - In the condition of a `FILTER` or the expression of an iterator, an `EARLIER` outside any inner row or
   filter context has one value for all the rows: it is read once and stands as a variable, so the
-  condition takes the paths of a comparison with one ([storage-engine.md](../dev/storage-engine.md)
+  condition takes the paths of a comparison with one ([engine.md](../dev/engine.md#conditions-on-one-column)
   "Conditions of a `FILTER`").
 - `ISONORAFTER(a, b [, order], …)` tells whether a row sorts after the values `b`, or at them;
   `ISAFTER` the same without the equal ones. The first pair that differs decides, as `ORDER BY a, …
@@ -1113,7 +1114,7 @@ lists what to try there.
 Added on 2026-12-24 (G584). Blank, empty text, 0, negative, very large and very small numbers, dates before 1900,
 texts that look like numbers, True, empty tables, one row, ties, arguments left out, errors inside and
 totals, each compared with what a separate program works out from the reference pages
-([dax-oracle.md](../dev/dax-oracle.md#every-function-at-its-edges-testsdax_edges-g584-2026-12-24)). Corrected, from
+([dax-oracle.md](../dev/dax-oracle.md#every-function-at-its-edges)). Corrected, from
 the page of each function unless said otherwise:
 
 - **A blank number.** `ROUND`, `ROUNDUP`, `ROUNDDOWN`, `TRUNC` and `SQRT` of a blank are blank, as the engine gave for

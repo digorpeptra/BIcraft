@@ -126,3 +126,64 @@ pub(crate) fn query_expand_columns(s: &Session, p: &Value) -> Result<Value, Stri
         "complete": rows <= limit,
     }))
 }
+
+/// How deep records inside records are expanded by [`records_expanded`], and the most columns made.
+const RECORD_LEVELS: usize = 3;
+const RECORD_COLUMNS: usize = 2_000;
+
+/// The query `call.m` with an Expand step for each column that holds records (and nulls, nothing else) in its first
+/// rows, then for the records inside them: a column `Column.field` for each field. Each level is one evaluation
+/// of the query's first rows, and the last says that no record is left.
+pub(crate) fn records_expanded(s: &Session, call: &Value) -> Result<String, String> {
+    let mut text = str_param(call, "m")?.to_string();
+    // (a query that is one expression gets a step to expand)
+    if crate::query_steps::last_step(&text).is_err() {
+        text = format!("let\n    Source = {text}\nin\n    Source");
+    }
+    let mut made = 0usize;
+    for _ in 0..RECORD_LEVELS {
+        let wrapped = format!(
+            "let\n    {STEP} =\n{text},\n    __rows = Table.FirstN({STEP}, {DEFAULT_LIMIT}),\n    \
+             __of = (c) => let v = List.RemoveNulls(List.Transform(Table.Column(__rows, c), each try _ otherwise null)) in \
+             if List.IsEmpty(v) or List.AnyTrue(List.Transform(v, each not (_ is record))) then {{}} else \
+             List.Transform(List.FirstN(List.Distinct(List.Combine(List.Transform(v, Record.FieldNames))), \
+             {MAX_NAMES}), each {{c, _}})\nin\n    #table(type table [Column = text, Field = text], \
+             List.Combine(List.Transform(Table.ColumnNames(__rows), __of)))"
+        );
+        let mut c = json!({"expression": wrapped});
+        for k in ["data_root", "allow_connectors", "external_links"] {
+            if let Some(v) = call.get(k) {
+                c[k] = v.clone();
+            }
+        }
+        let ev = crate::query_preview::evaluate(s, &c, None, false)?;
+        let [columns, fields] = ev.data.columns() else {
+            return Err("internal: the records' fields were not read".into());
+        };
+        let mut found: Vec<(String, Vec<String>)> = Vec::new();
+        for pair in columns.values.iter().zip(&fields.values) {
+            let (CellValue::Text(c), CellValue::Text(f)) = pair else {
+                continue;
+            };
+            match found.last_mut() {
+                Some((last, fields)) if last == c => fields.push(f.clone()),
+                _ => found.push((c.clone(), vec![f.clone()])),
+            }
+        }
+        if found.is_empty() {
+            break;
+        }
+        for (column, fields) in found {
+            made = made.saturating_add(fields.len());
+            if made > RECORD_COLUMNS {
+                return Err(format!(
+                    "they have more than {RECORD_COLUMNS} fields: expand those you need in the Power Query editor"
+                ));
+            }
+            let st = crate::query_steps::last_step(&text)?;
+            let step = json!({"kind": "expand", "column": column, "columns": fields, "prefix": true, "record": true});
+            text = crate::query_steps::with_step(&text, &st, &step, None)?.0;
+        }
+    }
+    Ok(text)
+}

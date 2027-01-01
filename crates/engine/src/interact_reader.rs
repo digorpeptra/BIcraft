@@ -125,6 +125,26 @@ impl Interactions {
         self.spotlight.as_ref().map(|(p, v)| (p.as_str(), v.as_str()))
     }
 
+    /// Whether visual `visual` of page `page` is in focus mode: `None` when it is not, else whether its data
+    /// table is shown with it.
+    pub(crate) fn focus_of(&self, page: &str, visual: &str) -> Option<bool> {
+        let f = self.focus.as_ref()?;
+        (f.page == page && f.visual == visual).then_some(f.table)
+    }
+
+    /// The view changed: what is kept of it is read again.
+    pub(crate) fn touched(&mut self) {
+        self.seq = self.seq.saturating_add(1);
+    }
+
+    /// Drops the reader's sort of a visual: the author sets the report's (`visual.set_sort`).
+    pub(crate) fn forget_sort(&mut self, page: &str, visual: &str) {
+        let k = (page.to_string(), visual.to_string());
+        if self.sorts.remove(&k).is_some() {
+            self.touched();
+        }
+    }
+
     /// The visual whose data points are selected on page `page` (selected on the canvas, as
     /// Desktop's bookmarks name it in `targetVisualNames`).
     pub(crate) fn selected_visual(&self, page: &str) -> Option<String> {
@@ -312,6 +332,51 @@ pub(super) fn gantt_toggle(
         }
     }
     Ok(())
+}
+
+/// `scatter_drawing {page, visual, drawing}`: the reader has the points of a scatter chart (Power BI's or
+/// BIcraft's Scatter+) drawn one by one (`points`), as a heat map (`heat`) or as their number asks (`auto`), in
+/// this view only; null, or as the chart is saved, takes it back.
+pub(super) fn scatter_drawing(next: &mut Interactions, r: &Report, p: &Value) -> Result<(), String> {
+    use crate::preview::scatter;
+    use bicraft_render::crowd::Drawing;
+    crate::params::allow(p, &["action", "page", "visual", "drawing"])?;
+    let (page, visual) = find_visual(r, p)?;
+    if !scatter::is_scatter(visual) {
+        return Err(format!("visual `{}` is not a scatter chart", visual.name));
+    }
+    let to = match p.get("drawing") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .and_then(Drawing::of)
+                .ok_or("`drawing` must be \"auto\", \"points\", \"heat\" or null")?,
+        ),
+    };
+    let key = (page.name.clone(), visual.name.clone());
+    match to.filter(|d| *d != scatter::saved(visual)) {
+        Some(d) => next.drawings.insert(key, d),
+        None => next.drawings.remove(&key),
+    };
+    Ok(())
+}
+
+/// The data report's scatter charts take the drawing their reader chose.
+pub(super) fn apply_drawings(view: &Interactions, data: &mut Report) {
+    for ((pg, vn), d) in &view.drawings {
+        if let Some(v) = visual_named(data, pg, vn) {
+            v.visual_extra
+                .insert(crate::preview::scatter::READER.into(), json!(d.as_str()));
+        }
+    }
+}
+
+/// The reader's drawings (`view.interactions`' `scatter_drawings`).
+pub(super) fn drawings_json(view: &Interactions) -> Value {
+    let mut all: Vec<_> = view.drawings.iter().collect();
+    all.sort_by(|a, b| a.0.cmp(b.0));
+    let one = |((page, visual), d): (&(String, String), &bicraft_render::crowd::Drawing)| json!({"page": page, "visual": visual, "drawing": d.as_str()});
+    all.into_iter().map(one).collect()
 }
 
 /// The data report's Gantts take the reader's expanded and collapsed categories.

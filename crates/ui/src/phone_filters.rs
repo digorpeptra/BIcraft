@@ -1,4 +1,4 @@
-//! A page's filters under the thumb (docs/dev/desktop.md, "On a phone"): the row of pills under the page's first
+//! A page's filters under the thumb (docs/dev/interface.md, "On a phone"): the row of pills under the page's first
 //! figure, and what a reader stages in the sheet ([`crate::phone_sheet`]) before the page takes it.
 //!
 //! Role: filter report page (ui)
@@ -8,11 +8,11 @@
 //! - **Staged** ([`staged`]): the sheet changes nothing on the page. The page's first figure is asked of the
 //!   engine as it would be (`visual.rows` `after`), and written on the button by what writes it on the page
 //!   ([`bicraft_render::words::figure`]).
-//! - **Sent** ([`send`]): one action after the answer to the one before, so that what applies them comes last.
+//! - **Sent** ([`send`]): as one action, so that the page changes once, from all of them.
 //!
 //! All of it is view state: the actions are those a click on the slicer or on the card sends.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
@@ -46,9 +46,6 @@ pub struct PhoneFilters {
     of: Option<(u64, usize, usize, bool, String)>,
     /// The sheet over the page.
     pub(crate) sheet: Option<Sheet>,
-    /// The actions still to send, and whether the last one sent has its answer to come.
-    queue: VecDeque<Value>,
-    waiting: bool,
     /// How far the row of pills is slid (points), and the finger on it: where it came, whether it slides.
     along: f32,
     finger: Option<(egui::Pos2, bool)>,
@@ -157,27 +154,13 @@ fn apply(app: &App, actions: &[Value]) -> Vec<Value> {
     phone_choices::applied(app, page, actions)
 }
 
-/// Sends `actions`, each once the one before has its answer.
-pub(crate) fn send(app: &mut App, actions: Vec<Value>) {
-    app.phone.filters.queue = actions.into();
-    app.phone.filters.waiting = false;
-    next(app);
-}
-
-fn next(app: &mut App) {
-    if app.phone.filters.waiting {
-        return;
+/// Sends `actions` as one.
+pub(crate) fn send(app: &mut App, mut actions: Vec<Value>) {
+    match actions.len() {
+        0 => {}
+        1 => app.interact(actions.remove(0)),
+        _ => app.interact(json!({"action": "choices", "actions": actions})),
     }
-    if let Some(a) = app.phone.filters.queue.pop_front() {
-        app.phone.filters.waiting = true;
-        app.interact(a);
-    }
-}
-
-/// An action of the reader has its answer.
-pub(crate) fn answered(app: &mut App) {
-    app.phone.filters.waiting = false;
-    next(app);
 }
 
 /// Takes the condition of `c` away.
@@ -275,10 +258,16 @@ pub(crate) fn foretold(
             return None;
         }
         let page = app.page_names().get(app.active_page()).map(|p| p.0.clone())?;
-        let bound = v.get("type").and_then(Value::as_str) == Some("textbox");
+        let ty = v.get("type").and_then(Value::as_str);
+        let mut params =
+            json!({"page": page, "visual": name, "after": actions, "bound": ty == Some("textbox")});
+        // (a KPI's figure is that of the last step of its trend)
+        if ty != Some("kpi") {
+            params["limit"] = json!(1);
+        }
         let call = Call {
             id: crate::visual_rows::COMMAND,
-            params: json!({"page": page, "visual": name, "limit": 1, "after": actions, "bound": bound}),
+            params,
         };
         if app.run(call, Then::PhoneFigure(key)) {
             fig.asked = Some(key);

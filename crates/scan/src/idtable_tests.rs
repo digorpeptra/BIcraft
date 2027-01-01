@@ -2,7 +2,9 @@
 #![allow(clippy::indexing_slicing)]
 
 use super::*;
-use crate::{Col, IdValues, Ids, Key, KeyPart, Packed, Pred, Run, SegData, Segment, Selection, SumScan};
+use crate::{
+    Col, IdValues, Ids, Key, KeyPart, Packed, Pred, Ranks, Run, SegData, Segment, Selection, SumScan,
+};
 
 struct Rng(u64);
 
@@ -325,6 +327,39 @@ fn the_places_kept_are_those_of_the_ids() {
     }
 }
 
+/// Scans under a filter look for the ids they keep; once they looked for as many as the column has rows, its places are kept, and the
+/// next ones give the same.
+#[test]
+fn ids_looked_for_often_are_numbered() {
+    let mut r = Rng(813);
+    let ids = some_ids(&mut r, 900, 1 << 28);
+    let rows: Vec<u32> = (0..30_000).map(|_| ids[r.below(900) as usize]).collect();
+    let packed = Packed::with_ids(segments(&rows, 7_000), IdTable::new(&ids, |k, _| k as u32 + 1));
+    let codes: Vec<u32> = rows.iter().map(|id| packed.code_of(*id)).collect();
+    let mask: Vec<bool> = (0..rows.len()).map(|i| i % 3 == 0).collect();
+    let sel = Selection {
+        masks: vec![&mask],
+        ..Selection::all(rows.len())
+    };
+    let ranks: Vec<u32> = (0..=900u32).map(|c| c * 7 % 901).collect();
+    let run = |col: Col<'_>| {
+        let made = crate::scan(&sel, &Key::new(Vec::new()).unwrap(), Some(col), 1, || {
+            Ranks::new(1, &ranks)
+        })
+        .unwrap();
+        (made.min, made.max)
+    };
+    let want = run(Col::Plain(&codes));
+    let mut asked = 0;
+    while !packed.is_numbered() {
+        assert_eq!(run(Col::Packed(&packed)), want);
+        asked += 1;
+        assert!(asked < 20, "never numbered");
+    }
+    assert!(asked > 1, "the first scan reads what it keeps alone");
+    assert_eq!(run(Col::Packed(&packed)), want);
+}
+
 /// The ids of a block have the codes the table gives each, where the codes follow the ids too, whether
 /// the first ids are blanks', a code is missing, or an id is past the table.
 #[test]
@@ -346,7 +381,8 @@ fn a_block_of_ids_has_the_code_of_each() {
         let t = IdTable::from(codes.clone());
         let ids: Vec<u32> = (0..20).chain([u32::MAX]).collect();
         let mut block = ids.clone();
-        t.to_codes(&mut block);
+        t.places(&mut block);
+        t.codes_at(&mut block);
         let each: Vec<u32> = ids
             .iter()
             .map(|id| codes.get(*id as usize).copied().unwrap_or(0))
@@ -361,11 +397,47 @@ fn a_table_of_following_ids_is_the_one_of_its_codes() {
     for below in [0u32, 1, 2, 7] {
         for len in [0usize, 1, 2, 3, 8, 9, 5_000, 300_000] {
             let codes: Vec<u32> = (0..len as u32).map(|id| id.saturating_sub(below)).collect();
+            let following = IdTable::following(below, len);
+            assert_eq!(following, IdTable::from(codes.clone()), "{below}, {len}");
+            assert_eq!(following.codes(), codes, "{below}, {len}");
+        }
+    }
+}
+
+/// G844: a column whose ids count up says of them, before any entry is written, what one with every entry written does.
+#[test]
+fn a_table_not_written_says_what_the_written_one_does() {
+    let mut r = Rng(11);
+    for values in [1u32, 2, 61, 62, 63, 64, 65, 126, 700, 5_000] {
+        let ids: Vec<u32> = (0..900).map(|_| 2 + r.below(values + 1)).collect();
+        let end = values + 3;
+        let of = |table: IdTable| Packed::with_ids(vec![Segment::of_ids(&ids)], table);
+        let told = of(IdTable::following(2, end as usize));
+        // (no entry says so of it: looked at one by one)
+        let mut written = IdTable::from((0..end).map(|id| id.saturating_sub(2)).collect::<Vec<u32>>());
+        written.above = None;
+        let written = of(written);
+        assert_eq!(told.places(), written.places());
+        assert_eq!(told.in_order(), written.in_order(), "{values}");
+        assert_eq!(told.value_ids(), written.value_ids(), "{values}");
+        for code in [0, 1, 2, values, values + 1, u32::MAX] {
             assert_eq!(
-                IdTable::following(below, len),
-                IdTable::from(codes),
-                "{below}, {len}"
+                told.place_among_rising(code),
+                written.place_among_rising(code),
+                "{code} of {values}"
             );
         }
+        for id in 0..end + 3 {
+            assert_eq!(
+                (told.code_of(id), told.code_at(id)),
+                (written.code_of(id), written.code_at(id))
+            );
+        }
+        assert!(
+            told.lut.codes.get().is_none(),
+            "{values}: nothing was written for it"
+        );
+        assert_eq!(told.lut(), written.lut());
+        assert_eq!(told.bytes(), written.bytes());
     }
 }

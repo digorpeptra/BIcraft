@@ -17,7 +17,6 @@ use std::borrow::Cow;
 
 use super::convert::{self, CultureInfo};
 use super::fastcsv::{CellErr, Fast, Spec, general, plain};
-use super::value::Value;
 use super::written;
 use crate::csvscan::{self, Dialect, Quoting, Rec, Scan, Stop};
 use crate::stamp::Losing;
@@ -686,12 +685,7 @@ impl Shape<'_> {
     /// Notes the number `s` of the column `i` when its type step changes it.
     #[inline]
     fn note_changed(&self, s: &str, i: usize) {
-        if let Some(Some(losing)) = self.losing.get(i)
-            && (((losing.rounds() || losing.times()) && !s.bytes().all(|b| b.is_ascii_digit()))
-                || s.contains(self.culture.group))
-        {
-            convert::note_changed(Some(losing), &Value::text(s), self.culture);
-        }
+        convert::note_text(self.losing.get(i).and_then(Option::as_ref), s, self.culture);
     }
 
     #[inline]

@@ -1,4 +1,4 @@
-//! The window without a window (docs/gaps.md G39, docs/dev/desktop.md "Headless render"): runs the
+//! The window without a window (docs/gaps.md G39, docs/dev/interface.md "Headless render"): runs the
 //! app's frames offscreen and draws them in software, so a shell with no display (a script, a
 //! server, a test machine without a GPU) gets the same pixels a window shows.
 //!
@@ -367,6 +367,8 @@ impl Offscreen {
             time: Some(self.frames as f64 * FRAME_SECS),
             predicted_dt: FRAME_SECS as f32,
             focused: true,
+            // (egui's guess without a window, 2048, is less than a phone's page is high)
+            max_texture_side: Some(MAX_SIDE as usize),
             ..Default::default()
         };
         if let Some(v) = input.viewports.get_mut(&ViewportId::ROOT) {

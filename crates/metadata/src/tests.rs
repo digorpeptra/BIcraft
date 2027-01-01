@@ -746,6 +746,22 @@ fn unknown_enum_codes_are_left_out() {
     assert!(c.extra.is_empty());
     let p = &m.tables[0].partitions[0];
     assert_eq!((p.source_type.as_str(), p.mode.as_deref()), ("", None));
+    // each is said, with its object
+    let said = m.unread.0.join("\n");
+    for (column, object) in [
+        ("ValueFilterBehavior 77", "Model"),
+        ("Type 42", "Column `C`"),
+        ("ExplicitDataType 99", "Column `C`"),
+        ("SummarizeBy 99", "Column `C`"),
+        ("Type 99", "Partition `P`"),
+        ("Mode 99", "Partition `P`"),
+    ] {
+        assert!(
+            said.lines().any(|l| l.starts_with(object) && l.contains(column)),
+            "{column}: {said}"
+        );
+    }
+    assert_eq!(m.unread.0.len(), 6, "{said}");
 }
 
 #[test]
