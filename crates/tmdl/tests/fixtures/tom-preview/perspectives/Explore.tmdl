@@ -1,0 +1,6 @@
+perspective Explore
+
+	perspectiveTable Sales
+
+		perspectiveColumn Region
+

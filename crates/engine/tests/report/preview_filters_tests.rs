@@ -912,3 +912,84 @@ fn include_and_exclude_filter_the_point_of_several_fields() {
         .unwrap_err();
     assert!(e.contains("selected"), "{e}");
 }
+
+/// G72: conditional formats and the tab order given on the phone's layout are the phone's alone.
+#[test]
+fn the_phone_has_its_own_conditional_formats_and_tab_order() {
+    let mut s = shop();
+    let main = s
+        .report
+        .as_ref()
+        .unwrap()
+        .pages
+        .iter()
+        .position(|p| p.display_name == "Main");
+    let main = main.expect("the page Main");
+    let fields = json!([{"role": "Values", "field": "Sales[Product]"}, {"role": "Values", "field": "Sum(Sales[Qty])"}]);
+    let a = add_visual(&mut s, "tableEx", fields.clone());
+    let b = add_visual(&mut s, "tableEx", fields);
+    for (v, y) in [(&a, 0), (&b, 300)] {
+        run(
+            &mut s,
+            "visual.mobile",
+            json!({"page": "Main", "visual": v, "x": 0, "y": y, "width": 300, "height": 200}),
+        );
+    }
+    run(
+        &mut s,
+        "visual.mobile_format",
+        json!({"page": "Main", "visual": a, "conditional": [{"series": "Sum(Sales[Qty])",
+               "rule": {"gradient": {"field": "Sum(Sales[Qty])", "min": "#000000", "max": "#FFFFFF"}}}]}),
+    );
+    let desktop = |s: &Session| -> Vec<Value> {
+        let orders = |v: &bicraft_report::Visual| json!([v.name, v.position.tab_order]);
+        s.report.as_ref().unwrap().pages[main]
+            .visuals
+            .iter()
+            .map(orders)
+            .collect()
+    };
+    let before = desktop(&s);
+    run(
+        &mut s,
+        "visual.tab_order",
+        json!({"page": "Main", "visuals": [b, a], "layout": "mobile"}),
+    );
+    assert_eq!(desktop(&s), before, "the page of the computer keeps its order");
+    let snap = s.snapshot();
+    let entry = |name: &str| {
+        let all = snap["report"]["pages"][main]["visuals"].as_array().unwrap();
+        all.iter().find(|v| v["name"] == name).unwrap().clone()
+    };
+    let (ea, eb) = (entry(&a), entry(&b));
+    let styled = &ea["mobile"]["data"]["cell_styles"];
+    assert!(
+        styled
+            .as_array()
+            .is_some_and(|l| l.iter().any(|c| c["bg"] == "#FFFFFF")),
+        "{ea}"
+    );
+    assert!(
+        ea["data"].get("cell_styles").is_none(),
+        "the computer's page: {ea}"
+    );
+    assert!(eb["mobile"].get("data").is_none(), "nothing of its own: {eb}");
+    assert!(eb["mobile"]["tab_order"].as_i64() < ea["mobile"]["tab_order"].as_i64());
+    // a visual that is not on the phone changes nothing
+    let c = add_visual(
+        &mut s,
+        "card",
+        json!([{"role": "Values", "field": "Sum(Sales[Qty])"}]),
+    );
+    let e = s
+        .execute(
+            "visual.tab_order",
+            &json!({"page": "Main", "visuals": [a, c], "layout": "mobile"}),
+        )
+        .unwrap_err();
+    assert!(e.contains("not on the mobile layout"), "{e}");
+    let snap = s.snapshot();
+    let all = snap["report"]["pages"][main]["visuals"].as_array().unwrap();
+    let order = all.iter().find(|v| v["name"] == a).unwrap()["mobile"]["tab_order"].clone();
+    assert_eq!(order, 1000, "as it was");
+}

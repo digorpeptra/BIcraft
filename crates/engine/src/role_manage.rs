@@ -1,4 +1,4 @@
-//! `role.rename` and `role.check_filter`, the Manage security roles dialog's rename and its check
+//! `role.rename`, `role.duplicate` and `role.check_filter`, the Manage security roles dialog's rename and its check
 //! (✓) of a row filter (docs/formats/model-objects.md, "Roles"). Microsoft Learn ("Row-level
 //! security (RLS) with Power BI", Define roles) describes the dialog: a role name cannot contain a
 //! comma, and the DAX editor's check mark validates the expression without saving it.
@@ -51,6 +51,41 @@ pub(crate) fn role_rename(s: &mut Session, p: &Value) -> Result<Value, String> {
     // View as follows the rename (it names roles as the model spells them)
     s.interactions.rename_view_as_role(&old, new_name);
     Ok(out)
+}
+
+/// `role.duplicate {name, new_name?}`: a role with the same filters and permissions. Its members are not
+/// copied: whom a role holds is said once.
+pub(crate) fn role_duplicate(s: &mut Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["name", "new_name"])?;
+    let name = str_param(p, "name")?;
+    let wanted = opt_str(p, "new_name")?;
+    if let Some(n) = wanted {
+        check_role_name(n)?;
+    }
+    apply(s, p, |m| {
+        let i = m
+            .roles
+            .iter()
+            .position(|r| r.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| crate::not_found::role(m, name))?;
+        let mut copy = m.roles.get(i).ok_or("internal: role index out of range")?.clone();
+        let taken = |n: &str| m.roles.iter().any(|r| r.name.eq_ignore_ascii_case(n));
+        let new = match wanted {
+            Some(n) if taken(n) => return Err(format!("a role named `{n}` already exists")),
+            Some(n) => n.to_string(),
+            None => (2..=m.roles.len().saturating_add(2))
+                .map(|k| format!("{} {k}", copy.name))
+                .find(|n| !taken(n))
+                .ok_or("internal: no free role name")?,
+        };
+        check_role_name(&new)?;
+        let from = std::mem::replace(&mut copy.name, new.clone());
+        copy.extra.remove("members");
+        // Desktop's identity of the role it was copied from
+        copy.annotations.retain(|a| a.name != "PBI_Id");
+        m.roles.insert(i.saturating_add(1), copy);
+        Ok(Edit::new(json!({"role": new, "copied_from": from})))
+    })
 }
 
 /// Longest role description (characters).

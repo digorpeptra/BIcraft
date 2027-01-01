@@ -1,7 +1,7 @@
 //! The pure half of a BIcraft server's client, shared by the native client
 //! (`apps/bicraft-desktop/src/remote.rs`, blocking HTTPS) and the browser's source
 //! (`apps/bicraft-web`, `fetch`): the viewer API's URLs, the reading of its answers and the
-//! wording of its failures (`docs/desktop.md`, "Remote mode").
+//! wording of its failures (`docs/dev/interface.md`, "Remote mode").
 
 use serde_json::Value;
 
@@ -138,6 +138,48 @@ pub fn command_failure(id: &str, failure: &Failure, said: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The events of a command that tells what it does: each as the status bar has it, the last one the answer.
+    #[test]
+    fn a_command_tells_what_it_does_then_answers() {
+        use crate::source::Update;
+        let event = |doing: Value| {
+            let params = serde_json::json!({"progressToken": 1, "progress": 3, "message": "running for 3 s",
+                "_meta": {"bicraft/doing": doing}});
+            serde_json::json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": params})
+                .to_string()
+        };
+        let said = |d: Value| match doing(&event(d)) {
+            Told::Doing(now) => now,
+            Told::Answer => panic!("an answer"),
+        };
+        let sales =
+            |what: &str, rows: Value| serde_json::json!({"what": what, "table": "Sales", "rows": rows});
+        assert!(matches!(said(sales("loading", Value::Null)), Some(Update::Loading(t)) if t == "Sales"));
+        assert!(matches!(said(sales("loading", 12.into())), Some(Update::Reading(t, 12)) if t == "Sales"));
+        assert!(matches!(
+            said(sales("writing", 9.into())),
+            Some(Update::Writing(Some((_, 9))))
+        ));
+        assert!(matches!(
+            said(serde_json::json!({"what": "file"})),
+            Some(Update::Writing(None))
+        ));
+        // a server that says something else, or nothing
+        assert!(said(serde_json::json!({"what": "new"})).is_none() && said(Value::Null).is_none());
+        let answer = r#"{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"ok":true},"isError":false}}"#;
+        assert!(matches!(doing(answer), Told::Answer) && matches!(doing("no JSON"), Told::Answer));
+        let asked: Value = serde_json::from_str(&command_body_told("model.refresh", &Value::Null)).unwrap();
+        let plain: Value = serde_json::from_str(&command_body("model.refresh", &Value::Null)).unwrap();
+        assert_eq!(
+            asked.pointer("/params/_meta/progressToken"),
+            Some(&Value::from(1))
+        );
+        assert_eq!(
+            asked.pointer("/params/arguments"),
+            plain.pointer("/params/arguments")
+        );
+    }
     use serde_json::json;
 
     #[test]
@@ -170,7 +212,7 @@ mod tests {
     }
 }
 
-// --- an owner's embed tokens (docs/embedding.md, "The owner's screen") ------------------------
+// --- an owner's embed tokens (docs/dev/embedding.md, "The owner's screen") ------------------------
 
 /// Largest embed tokens answer read.
 pub const MAX_EMBED_BYTES: u64 = 4 * 1024 * 1024;
@@ -244,7 +286,7 @@ pub fn through_view(id: &str) -> bool {
 }
 
 /// The body of a `tools/call` of `run_command {command: id, params}` on the workspace's MCP
-/// endpoint (docs/mcp.md), with the revision's `_meta`.
+/// endpoint (docs/dev/mcp.md), with the revision's `_meta`.
 pub fn command_body(id: &str, params: &Value) -> String {
     serde_json::json!({
         "jsonrpc": "2.0",
@@ -271,6 +313,138 @@ pub const COMMAND_HEADERS: [(&str, &str); 5] = [
     ("Mcp-Method", "tools/call"),
     ("Mcp-Name", "run_command"),
 ];
+
+/// The `Accept` header of a command whose progress is read as it runs ([`command_body_told`]).
+pub const TOLD_ACCEPT: &str = "application/json, text/event-stream";
+
+/// [`command_body`] of a command that tells its progress: the answer is then an event stream of notifications
+/// ([`doing`]), its last event the answer itself.
+pub fn command_body_told(id: &str, params: &Value) -> String {
+    let mut body: Value = serde_json::from_str(&command_body(id, params)).unwrap_or(Value::Null);
+    if let Some(meta) = body.pointer_mut("/params/_meta").and_then(Value::as_object_mut) {
+        meta.insert("progressToken".into(), Value::from(1));
+    }
+    body.to_string()
+}
+
+/// What an event of a command's stream is.
+#[derive(Debug)]
+pub enum Told {
+    /// What the command does, to say while it runs; `None`: nothing that is known here.
+    Doing(Option<crate::source::Update>),
+    /// The answer, for [`command_answer`].
+    Answer,
+}
+
+/// Reads an event of a command's stream.
+pub fn doing(event: &str) -> Told {
+    use crate::source::Update;
+    /// Longest table name said.
+    const MOST: usize = 250;
+    let Ok(v) = serde_json::from_str::<Value>(event) else {
+        return Told::Answer;
+    };
+    if v.get("method").is_none() {
+        return Told::Answer;
+    }
+    let told = v.pointer("/params/_meta/bicraft~1doing");
+    let table = || {
+        let name = told?.get("table")?.as_str()?;
+        Some(name.chars().take(MOST).collect::<String>())
+    };
+    let number = |key: &str| told?.get(key)?.as_u64();
+    let whole = |key: &str| usize::try_from(number(key)?).ok();
+    Told::Doing(match told.and_then(|t| t.get("what")?.as_str()) {
+        Some("loading") => table().map(|t| match number("rows") {
+            Some(rows) => Update::Reading(t, rows),
+            None => Update::Loading(t),
+        }),
+        Some("writing") => table().zip(whole("rows")).map(|w| Update::Writing(Some(w))),
+        Some("file") => Some(Update::Writing(None)),
+        Some("drawing") => whole("done")
+            .zip(whole("of"))
+            .map(|(done, of)| Update::Drawing(done, of)),
+        _ => None,
+    })
+}
+
+/// Most bytes of an unfinished event the stream reader keeps (the events are small: an inline
+/// snapshot is never sent on the viewer's stream).
+const MAX_PENDING_EVENT: usize = 1 << 20;
+
+/// An event stream read as bytes (`text/event-stream` over `fetch`, for the embed page, whose
+/// token goes in a header `EventSource` cannot send): the events whole, by name and data.
+#[derive(Debug)]
+pub struct EventReader {
+    /// Most bytes of an unfinished event kept.
+    most: usize,
+    buf: Vec<u8>,
+    /// Bytes of `buf` already searched for an event's end.
+    searched: usize,
+}
+
+impl Default for EventReader {
+    fn default() -> Self {
+        Self::up_to(MAX_PENDING_EVENT)
+    }
+}
+
+impl EventReader {
+    /// One that keeps `most` bytes of an event not whole yet.
+    pub fn up_to(most: usize) -> Self {
+        Self {
+            most,
+            buf: Vec::new(),
+            searched: 0,
+        }
+    }
+
+    /// Whether `more` bytes of the same event would still be kept.
+    pub fn holds(&self, more: usize) -> bool {
+        self.buf.len().saturating_add(more) <= self.most
+    }
+
+    /// Takes a chunk; answers the events it completed (`event:` name, `data:` lines joined
+    /// with newlines). Comments and unknown fields are skipped; an event larger than the cap is
+    /// dropped whole.
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<(String, String)> {
+        self.buf.extend_from_slice(chunk);
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        let mut from = self.searched;
+        while let Some(at) = self
+            .buf
+            .get(from..)
+            .and_then(|rest| rest.windows(2).position(|w| w == b"\n\n"))
+        {
+            let end = from.saturating_add(at).saturating_add(2);
+            let text = String::from_utf8_lossy(self.buf.get(start..end).unwrap_or_default());
+            (start, from) = (end, end);
+            let mut name = String::from("message");
+            let mut data: Vec<&str> = Vec::new();
+            for line in text.lines() {
+                let line = line.strip_suffix('\r').unwrap_or(line);
+                let (field, value) = line.split_once(':').unwrap_or((line, ""));
+                let value = value.strip_prefix(' ').unwrap_or(value);
+                match field {
+                    "event" => name = value.to_string(),
+                    "data" => data.push(value),
+                    _ => {}
+                }
+            }
+            if !data.is_empty() {
+                out.push((name, data.join("\n")));
+            }
+        }
+        self.buf.drain(..start.min(self.buf.len()));
+        if self.buf.len() > self.most {
+            self.buf.clear();
+        }
+        // the last byte may be the first of the two that end an event
+        self.searched = self.buf.len().saturating_sub(1);
+        out
+    }
+}
 
 /// The command's result in the endpoint's answer: `structuredContent`, or its `error` when the
 /// tool call failed (`isError`); a JSON-RPC error or an HTTP failure is an error too.

@@ -3,7 +3,7 @@
 //! "Negative values not drawn: 3"). The line is drawn alike by the visual in Power BI
 //! (`crates/engine/src/visual_runtime/cuts.ts`, the TypeScript twin); the same words in English are
 //! the visual's note in `report.render`'s answer. A visual with nothing to draw says why in its
-//! middle ("No values to draw."). Every limit is in docs/drawing-limits.md.
+//! middle ("No values to draw."). Every limit is in docs/dev/render.md, "Limits of BIcraft's own visuals".
 //! Role: format visual warning
 
 use serde_json::{Value, json};
@@ -13,6 +13,7 @@ use crate::data::Dataset;
 use crate::look::{Look, clip_to, width_units};
 use crate::spec::{Prim, fmt_fixed, local_num, r2, text};
 use crate::visual_words::{fill, word};
+use crate::zones::Notice;
 
 /// Most rows one of BIcraft's visuals reads: the most Power BI gives a visual in one data view.
 pub const MAX_ROWS: usize = 30_000;
@@ -22,13 +23,17 @@ pub const ROW: f64 = 14.0;
 const LEAST: f64 = 72.0;
 /// From the visual's edges to the line.
 const PAD: f64 = 8.0;
-/// The smallest visual that draws its data whatever they are (docs/drawing-limits.md "In a small
-/// place"): one under it that draws none of them says that it has no room.
+/// The smallest visual that draws its data whatever they are (docs/dev/render.md "In a small place"): one under it
+/// that draws none of them says that it has no room.
 const SMALLEST: [f64; 2] = [120.0, 80.0];
 /// From a line of the words in the middle to the next, in text sizes.
 const LINE: f64 = 1.3;
 
+const SUMS: &str = "Sums that may not be the true total: {0}";
+/// Most measures of the input's `notAdding` read.
+const MAX_SUMS: usize = 64;
 const FIRST_ROWS: &str = "First rows only: {0}";
+const UNIT: &str = "One icon for {0}";
 const NO_VALUE: &str = "No values to draw.";
 const NONE_ABOVE: &str = "No value above zero to draw.";
 const NO_ROOM: &str = "Not enough room to draw.";
@@ -44,7 +49,15 @@ struct Cut {
     /// The items in view of a visual that scrolls: the first, the last and how many there are
     /// (then `counts` are those out of view).
     seen: Option<[usize; 3]>,
+    /// The first of the things left out by their names, written after their number.
+    names: Vec<String>,
+    /// What the phrase says in the place of a number: nothing is left out.
+    said: Option<String>,
 }
+
+/// Most of the things left out named on the line, and in the note.
+const NAMED: usize = 3;
+const NOTED: usize = 10;
 
 /// What a layout left out.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -93,7 +106,11 @@ impl Cut {
         self.counts.iter().map(|n| whole(*n, lang)).collect()
     }
 
-    fn text(&self, lang: &str) -> String {
+    /// Its words, with the first `names` names of what is left out.
+    fn text(&self, lang: &str, names: usize) -> String {
+        if let Some(s) = &self.said {
+            return fill(lang, self.key, &[s]);
+        }
         if let Some(seen) = self.seen {
             return fill(
                 lang,
@@ -105,14 +122,24 @@ impl Cut {
         if self.drawn {
             return fill(lang, self.key, &c.iter().map(String::as_str).collect::<Vec<_>>());
         }
-        fill(lang, self.key, &[&c.join(" / ")])
+        self.with_names(fill(lang, self.key, &[&c.join(" / ")]), names)
+    }
+
+    /// `s` and the first `n` names in brackets ("Places not found: 2 (Atlantis, Utopia)").
+    fn with_names(&self, s: String, n: usize) -> String {
+        if self.names.is_empty() || n == 0 {
+            return s;
+        }
+        let more = if self.names.len() > n { ", …" } else { "" };
+        let l: Vec<&str> = self.names.iter().take(n).map(String::as_str).collect();
+        format!("{s} ({}{more})", l.join(", "))
     }
 
     /// Its numbers alone, for a visual too narrow for the words (cut words would lose them).
     fn short(&self, lang: &str) -> String {
         let c = self.counts(lang).join(" / ");
-        if self.need() {
-            self.text(lang)
+        if self.need() || self.said.is_some() {
+            self.text(lang, 0)
         } else if self.key == FIRST_ROWS {
             c
         } else {
@@ -127,11 +154,41 @@ impl Cuts {
     pub(crate) fn add(&mut self, key: &'static str, n: usize) {
         if n > 0 {
             self.0.push(Cut {
+                said: None,
                 key,
                 counts: vec![n],
                 drawn: false,
                 seen: None,
+                names: Vec::new(),
             });
+        }
+    }
+
+    /// [`Cuts::add`], said before the rest: names at the end of the line are cut first.
+    pub(crate) fn first(&mut self, key: &'static str, n: usize) {
+        let before = self.0.len();
+        self.add(key, n);
+        if self.0.len() > before {
+            self.0.rotate_right(1);
+        }
+    }
+
+    /// The things named are left out, in the words of phrase `key` (its `{0}` their number).
+    pub(crate) fn named(&mut self, key: &'static str, names: Vec<String>) {
+        self.add(key, names.len());
+        if let (false, Some(c)) = (names.is_empty(), self.0.last_mut()) {
+            let short = |s: &String| clip_to(&crate::value_icons::bare(s), 40);
+            c.names = names.iter().take(NOTED + 1).map(short).collect();
+        }
+    }
+
+    /// The visual adds rows up (`added`): the measures its input says do not add up (`notAdding`) are named
+    /// (`sums` of cuts.ts).
+    pub(crate) fn sums(&mut self, input: &Value, added: bool) {
+        let names = input.get("notAdding").and_then(Value::as_array);
+        let text = |v: &Value| v.as_str().map(str::to_string);
+        if let (true, Some(l)) = (added, names) {
+            self.named(SUMS, l.iter().take(MAX_SUMS).filter_map(text).collect());
         }
     }
 
@@ -139,26 +196,53 @@ impl Cuts {
     /// `key` (`counted` of scroll.ts).
     pub(crate) fn seen(&mut self, key: &'static str, first: usize, last: usize, all: usize) {
         self.0.push(Cut {
+            said: None,
             key,
             counts: vec![all.saturating_sub(last.saturating_sub(first) + 1)],
             drawn: false,
             seen: Some([first, last, all]),
+            names: Vec::new(),
         });
     }
 
     /// The layout writes phrase `key` with `counts` itself.
     pub(crate) fn drawn(&mut self, key: &'static str, counts: &[usize]) {
         self.0.push(Cut {
+            said: None,
             key,
             counts: counts.to_vec(),
             drawn: true,
             seen: None,
+            names: Vec::new(),
         });
     }
 
     /// There is nothing to draw: no value, or (`low`) none above zero where only those are drawn.
     pub(crate) fn nothing(&mut self, low: bool) {
         self.drawn(if low { NONE_ABOVE } else { NO_VALUE }, &[]);
+    }
+
+    /// What one icon of a pictogram stands for: `n` of measure `name`.
+    pub(crate) fn unit(&mut self, n: f64, name: &str, lang: &str) {
+        let n = local_num(&crate::spec::fmt_auto(n), lang);
+        let name = clip_to(name.trim(), 60);
+        self.0.push(Cut {
+            said: Some(if name.is_empty() {
+                n
+            } else {
+                format!("{n} ({name})")
+            }),
+            key: UNIT,
+            counts: Vec::new(),
+            drawn: false,
+            seen: None,
+            names: Vec::new(),
+        });
+    }
+
+    /// Takes it back: no pictogram is drawn.
+    pub(crate) fn no_unit(&mut self) {
+        self.0.retain(|c| c.said.is_none());
     }
 
     /// Whether phrase `key` is among what is said.
@@ -226,7 +310,7 @@ impl Cuts {
         let mid = (l.len() as f64 - 1.0) / 2.0;
         for (i, s) in l.into_iter().enumerate() {
             let y = h / 2.0 + (i as f64 - mid) * size * LINE;
-            prims.push(text(w / 2.0, y, s, size, k.text, "middle", 0.0));
+            prims.push(text(w / 2.0, y, s, size, &k.text, "middle", 0.0));
         }
     }
 
@@ -235,18 +319,21 @@ impl Cuts {
         self.0.insert(
             0,
             Cut {
+                said: None,
                 key: FIRST_ROWS,
                 counts: std::iter::once(read).chain(all).collect(),
                 drawn: false,
                 seen: None,
+                names: Vec::new(),
             },
         );
     }
 
     /// The height left to the drawing in a visual `h` high.
-    pub(crate) fn room(&self, h: f64) -> f64 {
-        if h >= LEAST && !self.empty() && self.0.iter().any(|c| !c.drawn) {
-            h - ROW
+    pub(crate) fn room(&self, h: f64, zone: Option<&Notice>) -> f64 {
+        let (high, row) = zone.map_or((h, ROW), |z| (z.area[3], z.row));
+        if high >= LEAST && !self.empty() && self.0.iter().any(|c| !c.drawn) {
+            h - row
         } else {
             h
         }
@@ -254,8 +341,15 @@ impl Cuts {
 
     /// Says what is left out under the drawing `prims`, laid out [`Cuts::room`] high in a `w`×`h`
     /// visual, whose card it lengthens.
-    pub(crate) fn say(&self, prims: &mut Vec<Prim>, k: &Look, lang: &str, w: f64, h: f64) {
-        for p in prims.iter_mut().take(1) {
+    pub(crate) fn say(
+        &self,
+        prims: &mut Vec<Prim>,
+        k: &Look,
+        lang: &str,
+        (w, h): (f64, f64),
+        zone: Option<&Notice>,
+    ) {
+        for p in prims.iter_mut().take(usize::from(zone.is_none())) {
             // the card behind the whole drawing, not one of a visual's own cards
             if let Prim::Rect {
                 w: wide,
@@ -275,23 +369,40 @@ impl Cuts {
             l.join(" · ")
         };
         let wide = |s: &str| width_units(s) as f64 * k.tick * 0.55;
-        let room = w - 2.0 * PAD;
-        let mut s = join(&|c| c.text(lang));
-        if wide(&s) > room {
+        let room = zone.map_or(w - 2.0 * PAD, |z| z.area[2] - 2.0 * z.margin);
+        let mut s = join(&|c| c.text(lang, NAMED));
+        // (names are cut before a number is)
+        if wide(&s) > room
+            && !(self.0.iter().any(|c| !c.names.is_empty()) && wide(&join(&|c| c.text(lang, 0))) <= room)
+        {
             s = join(&|c| c.short(lang));
         }
         if wide(&s) > room {
             let n = (room / (k.tick * 0.55)).floor().max(0.0) as usize;
             s = if n < 2 { String::new() } else { clip_to(&s, n) };
         }
-        if !s.is_empty() {
-            prims.push(text(PAD, h - PAD - 1.0, s, k.tick, k.text, "start", 0.0));
+        if s.is_empty() {
+            return;
         }
+        let (x, y) = match zone {
+            None => (PAD, h - PAD - 1.0),
+            Some(z) => {
+                let b = z.band();
+                let x = b[0] + z.margin + (room - wide(&s)).max(0.0) * z.align;
+                (x, b[1] + b[3] / 2.0)
+            }
+        };
+        prims.push(text(x, y, s, k.tick, &k.text, "start", 0.0));
     }
 
     /// What is left out, in English, for the visual's note; `None` when nothing is.
     pub fn note(&self) -> Option<String> {
-        let l: Vec<String> = self.0.iter().map(|c| c.text("en")).collect();
+        let l: Vec<String> = self
+            .0
+            .iter()
+            .filter(|c| c.said.is_none())
+            .map(|c| c.text("en", NOTED))
+            .collect();
         (!l.is_empty()).then(|| l.join("; "))
     }
 }

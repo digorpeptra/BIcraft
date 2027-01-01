@@ -52,9 +52,24 @@ fn literal(v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
         Literal::Int(n) => n.to_string(),
+        Literal::DateTime {
+            year,
+            month,
+            day,
+            millis,
+            offset_minutes: None,
+        } => {
+            let (s, ms) = (millis / 1000, millis % 1000);
+            let (h, mi, s) = (s / 3600, s / 60 % 60, s % 60);
+            format!("TIMESTAMP '{year:04}-{month:02}-{day:02} {h:02}:{mi:02}:{s:02}.{ms:03}'")
+        }
         Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) => {
             return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into());
         }
+        // (a constant with an exponent is a double, one without a decimal)
+        Literal::Fraction { digits, float: true } if !digits.contains('e') => format!("{digits}e0"),
+        Literal::Fraction { digits, float } if *float || !digits.contains('e') => digits.clone(),
+        Literal::Fraction { .. } => return Err("MySQL: a decimal of so many digits is not written".into()),
         Literal::Text(t) => text_literal(t),
         Literal::Date { year, month, day } => {
             if !(1..=9999).contains(year) {
@@ -109,6 +124,18 @@ impl Dialect for MySql {
         self.days = columns.iter().filter(day).map(|c| c.name.clone()).collect();
     }
 
+    fn scoped(
+        &mut self,
+        columns: &[RemoteColumn],
+        write: &mut dyn FnMut(&mut dyn Dialect) -> Result<String, String>,
+    ) -> Option<Result<String, String>> {
+        let before = std::mem::take(&mut self.days);
+        self.scope(columns);
+        let written = write(self);
+        self.days = before;
+        Some(written)
+    }
+
     fn ordered(&self, column: &str, op: CmpOp, comparison: String) -> String {
         if self.is_day(column) && matches!(op, CmpOp::Lt | CmpOp::Le) {
             format!("({comparison} AND {} >= {FIRST_DAY})", ident(column))
@@ -157,6 +184,10 @@ impl Dialect for MySql {
             format!("{operand} COLLATE {collation}")
         }
     }
+
+    fn beyond_ascii(&self, operand: &str) -> Option<String> {
+        Some(format!("({operand}) REGEXP '[^ -~]'"))
+    }
 }
 
 /// The `FROM` text of a [`RemoteQuery::union`]: `(SELECT … FROM t1 … UNION ALL SELECT … FROM t2
@@ -184,6 +215,54 @@ pub fn select(
     columns: &[RemoteColumn],
     joined: &[(String, Vec<RemoteColumn>)],
 ) -> Result<String, String> {
+    select_distinct(q, table, columns, joined, None)
+}
+
+/// The number of rows of each group of the different rows of a query with one column more than the groups', as the number of
+/// different values of that column in each group of the query's own rows; and the column. MySQL and MariaDB write the
+/// different rows of a joined table to a temporary table before they count them, and count the values as they
+/// read them: over three million sales, the clients of twelve categories took 32 s one way and 4 s the other (MariaDB
+/// 10.11, 2026-12-31).
+pub fn one_level(q: &RemoteQuery) -> Option<(RemoteQuery, String)> {
+    let (g, r) = (q.group.as_ref()?, q.rows.as_ref()?);
+    let of = r.query.group.as_ref()?;
+    let whole =
+        |q: &RemoteQuery| q.having.is_empty() && q.sort.is_empty() && q.limit.is_none() && q.skip == 0;
+    let mut more = of.keys.iter().filter(|k| !g.keys.contains(k));
+    let (Some(column), None) = (more.next(), more.next()) else {
+        return None;
+    };
+    let counts = !g.aggregates.is_empty() && g.aggregates.iter().all(|a| a.function == AggFn::Rows);
+    if r.change.is_some()
+        || !counts
+        || !of.aggregates.is_empty()
+        || !whole(&r.query)
+        || !g.keys.iter().all(|k| of.keys.contains(k))
+        || !(q.filter.is_empty() && q.joins.is_empty() && q.union.is_empty())
+    {
+        return None;
+    }
+    let one = RemoteQuery {
+        group: Some(g.clone()),
+        having: q.having.clone(),
+        sort: q.sort.clone(),
+        limit: q.limit,
+        skip: q.skip,
+        wide_sums: q.wide_sums,
+        ..r.query.clone()
+    };
+    Some((one, column.clone()))
+}
+
+/// [`select`], where the rows a group counts are the different values of the column `distinct`, a null one of them
+/// ([`one_level`]).
+pub fn select_distinct(
+    q: &RemoteQuery,
+    table: &str,
+    columns: &[RemoteColumn],
+    joined: &[(String, Vec<RemoteColumn>)],
+    distinct: Option<&str>,
+) -> Result<String, String> {
     sql_text::select_limit(
         &mut MySql::of(q),
         q,
@@ -191,7 +270,7 @@ pub fn select(
         columns,
         joined,
         ("ASC", "DESC"),
-        |d, g, from, all| grouped(d, q, g, from, all),
+        |d, g, from, all| grouped(d, (q, distinct), g, from, all),
     )
 }
 
@@ -203,7 +282,7 @@ pub fn select(
 /// exact ([`bicraft_data::connect::RowExpr::sql`]).
 fn grouped(
     d: &mut MySql,
-    q: &RemoteQuery,
+    (q, distinct): (&RemoteQuery, Option<&str>),
     g: &Grouping,
     table: &str,
     columns: &[RemoteColumn],
@@ -228,7 +307,17 @@ fn grouped(
             AggFn::Min(c) => format!("MIN({})", d.day(&find_column(columns, c)?.name)),
             AggFn::Max(c) => format!("MAX({})", ident(&find_column(columns, c)?.name)),
             AggFn::Count(c) => format!("COUNT({})", d.day(&find_column(columns, c)?.name)),
-            AggFn::Rows => "COUNT(*)".to_string(),
+            AggFn::Rows => match distinct {
+                Some(c) => {
+                    let c = find_column(columns, c)?;
+                    let c = match d.is_day(&c.name) {
+                        true => d.day(&c.name),
+                        false => sql_text::key(d, c),
+                    };
+                    format!("COUNT(DISTINCT {c}) + MAX({c} IS NULL)")
+                }
+                None => "COUNT(*)".to_string(),
+            },
             AggFn::Row(f, e) => {
                 let kind = e
                     .kind(&|c| columns.iter().find(|x| x.name == c).map(|x| x.ty))
@@ -261,8 +350,17 @@ fn grouped(
                     function: &|f| f,
                     text: &text,
                     text_column: &|c: &RemoteColumn| sql_text::key(&*d, c),
+                    date: &literal,
+                    date_column: &|c: &RemoteColumn| d.read(&c.name),
+                    nan: "",
+                    wide_int: "",
                 };
-                let e = format!("{}({})", f.sql(), e.sql(kind, columns, &w)?);
+                let e = e.sql(kind, columns, &w)?;
+                let e = match f {
+                    // in double precision, as M's: AVG of whole numbers or decimals keeps four digits more
+                    ListFn::Average => format!("AVG(({e}) + 0e0)"),
+                    f => format!("{}({e})", f.sql()),
+                };
                 if kind == RowKind::Whole && *f == ListFn::Sum {
                     format!("CAST({e} AS SIGNED)")
                 } else {
@@ -344,7 +442,7 @@ pub const FOREIGN_KEYS_ONE: &str = "SELECT CONSTRAINT_NAME, TABLE_SCHEMA, TABLE_
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bicraft_data::connect::{Aggregate, Join, JoinKey, JoinKind, JoinRule, SortKey};
+    use bicraft_data::connect::{Aggregate, Join, JoinKey, JoinKind, JoinRule, Rows, SortKey};
 
     fn col(name: &str, ty: RemoteType) -> RemoteColumn {
         RemoteColumn {
@@ -410,7 +508,7 @@ mod tests {
             select(&q, "`shop`.`t`", &cols(), &[]).unwrap(),
             "SELECT `day`, `id` FROM `shop`.`t` WHERE (`id` <> -3 OR `id` IS NULL) AND `day` >= DATE '0001-01-01' \
              AND `day` >= DATE '2026-01-02' AND `na``me` IN (_utf8mb4 X'4F27425CC3A9', TRUE) \
-             ORDER BY `day` DESC, `id` ASC LIMIT 10"
+             ORDER BY CASE WHEN `day` >= DATE '0001-01-01' THEN `day` END DESC, `id` ASC LIMIT 10"
         );
         let ancient = RemoteQuery {
             filter: vec![Pred::Compare {
@@ -431,6 +529,94 @@ mod tests {
         };
         assert!(select(&missing, "t", &cols(), &[]).is_err());
         assert_eq!(path(&["a`", "b"]), "`a```.`b`");
+    }
+
+    /// The different values of a column, by group, are counted in one pass over the rows, a null one of them; the different
+    /// combinations of two columns by their groups.
+    #[test]
+    fn different_values_are_counted_in_one_level() {
+        let grouping = |keys: &[&str], aggregates: Vec<Aggregate>| Grouping {
+            keys: keys.iter().map(|k| k.to_string()).collect(),
+            aggregates,
+        };
+        let count = Aggregate {
+            name: "n".into(),
+            function: AggFn::Rows,
+        };
+        let q = |of: &[&str]| RemoteQuery {
+            rows: Some(Box::new(Rows {
+                query: RemoteQuery {
+                    table: vec!["shop.t".into()],
+                    filter: vec![Pred::NotNull("id".into())],
+                    group: Some(grouping(of, Vec::new())),
+                    ..Default::default()
+                },
+                change: None,
+            })),
+            group: Some(grouping(&["id"], vec![count.clone()])),
+            ..Default::default()
+        };
+        let (one, column) = one_level(&q(&["day", "id"])).unwrap();
+        assert_eq!(
+            select_distinct(&one, "t", &cols(), &[], Some(&column)).unwrap(),
+            "SELECT `id`, COUNT(DISTINCT CASE WHEN `day` >= DATE '0001-01-01' THEN `day` END) + \
+             MAX(CASE WHEN `day` >= DATE '0001-01-01' THEN `day` END IS NULL) AS `n` \
+             FROM t WHERE `id` IS NOT NULL GROUP BY `id`"
+        );
+        assert!(one_level(&q(&["day", "na`me", "id"])).is_none());
+        assert!(one_level(&q(&["id"])).is_none());
+    }
+
+    /// A text in any case, whatever is beyond ASCII with it, and the rows a condition does not keep.
+    #[test]
+    fn texts_in_any_case_and_contraries() {
+        let p = Pred::Not(Box::new(Pred::AnyCase {
+            column: "c".into(),
+            values: vec!["O'Neil".into()],
+            collation: Some("utf8mb4_bin"),
+        }));
+        assert_eq!(
+            sql_text::predicate(&mut MySql::default(), &p).unwrap(),
+            "CASE WHEN (UPPER(RTRIM(`c` COLLATE utf8mb4_bin)) COLLATE utf8mb4_bin IN (_utf8mb4 X'4F274E45494C') \
+             OR (`c` COLLATE utf8mb4_bin) REGEXP '[^ -~]') THEN 0 ELSE 1 END = 1"
+        );
+    }
+
+    /// The key of a row that a condition keeps of another table, a number that is not whole, a moment.
+    #[test]
+    fn keys_of_another_table_fractions_and_moments() {
+        let at = |column: &str, value| Pred::Compare {
+            column: column.into(),
+            op: CmpOp::Ge,
+            value,
+        };
+        let fraction = |digits: &str, float| Literal::Fraction {
+            digits: digits.into(),
+            float,
+        };
+        let among = Pred::Among {
+            column: "k".into(),
+            table: "T".into(),
+            key: "id".into(),
+            columns: Vec::new(),
+            filter: vec![Pred::NotNull("id".into()), at("w", fraction("2.5", true))],
+        };
+        let moment = Literal::DateTime {
+            year: 2024,
+            month: 2,
+            day: 29,
+            millis: 45_296_007,
+            offset_minutes: None,
+        };
+        let sql = sql_text::predicate(&mut MySql::default(), &among).unwrap();
+        assert_eq!(
+            sql,
+            "`k` IN (SELECT `id` FROM T WHERE `id` IS NOT NULL AND `w` >= 2.5e0)"
+        );
+        let sql = sql_text::predicate(&mut MySql::default(), &at("a", fraction("2.5", false))).unwrap();
+        assert_eq!(sql, "`a` >= 2.5");
+        let sql = sql_text::predicate(&mut MySql::default(), &at("m", moment)).unwrap();
+        assert_eq!(sql, "`m` >= TIMESTAMP '2024-02-29 12:34:56.007'");
     }
 
     /// A zero date is null for M: it counts for nothing, is no minimum and passes no condition a null
@@ -509,6 +695,26 @@ mod tests {
             "SELECT SUM(`big`) AS `s`, CAST(SUM(`id`) AS SIGNED) AS `i`, SUM(1e0 * CAST(`big` AS SIGNED) * \
              CAST(`big` AS SIGNED)) AS `p` FROM t HAVING COUNT(*) > 0"
         );
+    }
+
+    /// M's average is a double: MySQL's own of whole numbers would keep four decimals.
+    #[test]
+    fn an_average_is_made_in_double_precision() {
+        let q = RemoteQuery {
+            group: Some(Grouping {
+                keys: vec![],
+                aggregates: vec![Aggregate {
+                    name: "a".into(),
+                    function: AggFn::Row(
+                        ListFn::Average,
+                        bicraft_data::connect::RowExpr::Column("big".into()),
+                    ),
+                }],
+            }),
+            ..Default::default()
+        };
+        let sql = select(&q, "t", &cols(), &[]).unwrap();
+        assert!(sql.contains("AVG(") && sql.contains("+ 0e0)"), "{sql}");
     }
 
     /// Two nulls match, each kind of join is written, and the rows of a query are read as a table.

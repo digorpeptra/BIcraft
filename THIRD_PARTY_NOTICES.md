@@ -94,6 +94,11 @@ The files are vendored unmodified under `crates/pbir/schemas/`, next to the upst
 The file is vendored unmodified under `crates/pbip/schemas/`, next to the upstream license
 (`crates/pbip/schemas/LICENSE`) and a `SOURCE.txt`; see `docs/formats/pbip.md`.
 
+Beside it, from the same repository at commit `9466033818aa238128c918ea1082d5421a2d92d8` and under the same license, unmodified:
+`fabric/pbip/pbipProperties`, `fabric/item/report/definitionProperties`, `fabric/item/semanticModel/definitionProperties` and
+`fabric/gitIntegration/platformProperties`. Used by the tests of `crates/engine/tests/report/schemas_tests.rs` only, which check the project
+files BIcraft writes against them; not embedded in the binary.
+
 ## Microsoft powerbi-visuals-api capabilities schema (MIT)
 
 | | |
@@ -104,7 +109,7 @@ The file is vendored unmodified under `crates/pbip/schemas/`, next to the upstre
 | Used in | `crates/engine/tests/report/visual_runtime_tests.rs`: validation of BIcraft's visuals' capabilities (tests only; not embedded in the binary) |
 
 The file is vendored unmodified under `crates/engine/tests/report/powerbi-visuals-api/`, next to
-the upstream license (`LICENSE`) and a `SOURCE.txt`; see `docs/community-visuals.md` "Runtime".
+the upstream license (`LICENSE`) and a `SOURCE.txt`; see `docs/dev/community-visuals.md` "Runtime".
 
 ## Microsoft Power BI report theme JSON schema (MIT)
 
@@ -139,7 +144,7 @@ Noto fallback faces below) holding the glyphs the document uses, with each font'
 table (its copyright and licence notices) kept. The SIL OFL allows embedding fonts in
 documents; the OFL FAQ treats a document embedding a font subset as a document, not a Modified Version
 of the Font Software, so the subsets keep their font names. System fonts are embedded only when their `OS/2` `fsType`
-allows it ([docs/render.md](docs/render.md), "PDF").
+allows it ([docs/dev/render.md](docs/dev/render.md#pdf-and-printing), "PDF").
 
 ## Carlito (SIL Open Font License 1.1)
 
@@ -200,7 +205,7 @@ copyright and licence in its `name` table, ships with the full licence text
 | Component | The design tokens, widgets and icon drawing toolkit of BIcraft's UI (`crates/ui/src/theme.rs`, `widgets.rs`, `icons.rs`); the File view (Backstage: side menu, recent-file rows, place rows, task buttons) in `crates/ui/src/backstage.rs` |
 | Upstream | <https://github.com/storytold/deckcraft>, `crates/ui-egui/src/` at `0ec0cc5e815caea982a7deec51bc437f3ba187ad`; `backstage.rs` and `backstage/files.rs` at `c252a681a0e219b8a12ca4568822411e90b01a39` |
 | License | MIT OR Apache-2.0. Copyright (c) 2026 ArtCraft Team and the DeckCraft contributors. |
-| Used in | `crates/ui`: the look of the desktop and browser app ([docs/design.md](docs/design.md)) |
+| Used in | `crates/ui`: the look of the desktop and browser app ([docs/dev/interface.md](docs/dev/interface.md#the-look)) |
 
 DeckCraft is a sibling project under the same licences as BIcraft; its MIT licence text is in
 [`crates/ui/LICENSE-MIT-deckcraft`](crates/ui/LICENSE-MIT-deckcraft) and under `licenses/deckcraft/`. Each ported file names its upstream file and commit in its
@@ -376,12 +381,12 @@ image-webp (MIT OR Apache-2.0), all pure Rust, through Cargo.
 
 ## Crates of the desktop app
 
-`bicraft` (`apps/bicraft-desktop`, docs/desktop.md) also links, from crates.io and
+`bicraft` (`apps/bicraft-desktop`, docs/dev/interface.md) also links, from crates.io and
 unmodified: egui, eframe, egui-wgpu, egui-winit, epaint, emath, ecolor and wgpu (MIT OR
 Apache-2.0), eframe's OpenGL renderer: egui_glow (MIT OR Apache-2.0), glow (MIT OR Apache-2.0
 OR Zlib), glutin and its platform crates (Apache-2.0, MIT OR Apache-2.0) and glutin-winit (MIT),
 winit and its platform crates (Apache-2.0 and MIT), accesskit (MIT OR Apache-2.0),
-rfd (MIT), sys-locale (MIT OR Apache-2.0), windows-registry (MIT OR Apache-2.0, Windows only),
+rfd (MIT), sys-locale (MIT OR Apache-2.0), keepawake (MIT), windows-registry (MIT OR Apache-2.0, Windows only),
 zbus (MIT, Linux only: the desktop portal's contrast setting; already linked through accesskit),
 the same HTTPS client as the Databricks connector (below), and at build time resvg, tiny-skia and
 winresource (MIT) for its icon. egui embeds its default fonts (`epaint_default_fonts`): Ubuntu
@@ -495,14 +500,14 @@ licence file, shipped with them, is `licenses/aws-lc/LICENSE`.
 On Linux, `bicraft-cli` and the desktop app link `mimalloc` and `libmimalloc-sys` (MIT, from crates.io),
 which compile mimalloc, the C library of Microsoft Corporation and Daan Leijen (MIT, its licence file, shipped with
 the programs: `licenses/mimalloc/LICENSE-MIT-mimalloc`), into them: it gives back to the system the memory that
-queries free ([docs/beyond-ram.md](docs/beyond-ram.md#memory-while-questions-are-answered)). No source was copied.
+queries free ([docs/dev/memory-and-files.md](docs/dev/memory-and-files.md#what-the-allocator-keeps)). No source was copied.
 
 ## Connector sign-in: Windows authentication and the credential store
 
 `crates/sqlserver` (Windows authentication, NTLM through SSPI or in Rust) and `crates/auth`
 (remembered sign-ins in the Windows Credential Manager), and so the `bicraft-cli` binary and the
 desktop app, link these crates from crates.io, under their own permissive licences (no source was
-copied; [docs/sign-in.md](docs/sign-in.md)):
+copied; [docs/dev/sign-in.md](docs/dev/sign-in.md)):
 
 | Crate | Licence |
 |---|---|
@@ -510,6 +515,9 @@ copied; [docs/sign-in.md](docs/sign-in.md)):
 | `byteorder` | Unlicense OR MIT |
 | `keyring-core`, `windows-native-keyring-store` (Windows only) | MIT OR Apache-2.0 |
 | `memory-stats` (Windows and macOS only) | MIT OR Apache-2.0 |
+| `winsafe` (Windows only: the machine's memory) | MIT |
+| `sysinfo`, `objc2-io-kit` (macOS only: the machine's memory) | MIT; Zlib OR Apache-2.0 OR MIT |
+| `rustix` (Linux and macOS only) | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 
 ## TypeScript compiler of custom visual projects (swc)
 
@@ -528,7 +536,7 @@ under its own licence (no source was copied):
 ## YAML reader of `bicraft-cli test`
 
 `crates/engine` (and so the `bicraft-cli` binary) links these crates from crates.io to read
-`bicraft.tests.yaml` (`docs/ci-tests.md`), under their own permissive licences (no source was
+`bicraft.tests.yaml` (`docs/dev/ci-tests.md`), under their own permissive licences (no source was
 copied):
 
 | Crate | Licence |
@@ -543,6 +551,15 @@ links this crate from crates.io, unmodified and under its own permissive licence
 | Crate | Licence |
 |---|---|
 | `encoding_rs` (Copyright Mozilla Foundation; the tables of the WHATWG Encoding Standard, Copyright WHATWG) | (Apache-2.0 OR MIT) AND BSD-3-Clause |
+
+## Ciphers of documents that open without a password
+
+`crates/data` (`crates/data/src/crypt.rs`: PDF files encrypted with an empty password, `.xls` workbooks whose structure alone is
+protected) links these crates from crates.io, unmodified and under their own permissive licences (no source was copied):
+
+| Crate | Licence |
+|---|---|
+| `aes`, `md5`, `sha1`, `sha2`, `digest`, `block-buffer`, `crypto-common`, `cpufeatures`, `generic-array`, `typenum` | MIT OR Apache-2.0 (`generic-array`: MIT) |
 
 ## ZSTD decoder of the Parquet and DuckDB readers
 
@@ -602,3 +619,11 @@ from crates.io, under its own permissive licence (no source was copied):
 | Crate | Licence |
 |---|---|
 | `backhand` and the crates it pulls in (`deku`, `bitvec`, `xxhash-rust`, …) | MIT OR Apache-2.0, MIT or BSL-1.0 |
+
+`cargo xtask webui` (xtask only, not shipped) compresses the browser app with this crate from crates.io, under
+its own permissive licence (no source was copied):
+
+| Crate | Licence |
+|---|---|
+| `zopfli` | Apache-2.0 |
+| `brotli` | BSD-3-Clause/MIT |

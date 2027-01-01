@@ -115,6 +115,35 @@ fn words(n: &Value, l: Lang) -> Option<String> {
             entity = s("entity"),
             document = s("document")
         ),
+        "no_manifest" => crate::tr!(
+            l,
+            "The manifest “{manifest}” ({document}) could not be read: its entities are left out.",
+            "Le manifeste “{manifest}” ({document}) n'a pas pu être lu : ses entités sont omises.",
+            manifest = s("manifest"),
+            document = s("document")
+        ),
+        "changes_not_applied" => crate::tr!(
+            l,
+            "Entity “{entity}”: {count} files of changed or deleted rows are not applied. Its table has the rows as they were before.",
+            "Entité “{entity}” : {count} fichiers de lignes modifiées ou supprimées ne sont pas appliqués. Sa table a les lignes d'avant.",
+            entity = s("entity"),
+            count = s("count")
+        ),
+        "pattern_files" => crate::tr!(
+            l,
+            "Entity “{entity}”: the pattern “{pattern}” stands for the {count} files there now. Open the manifest again when there are others.",
+            "Entité “{entity}” : le modèle “{pattern}” désigne les {count} fichiers présents. Rouvrez le manifeste quand il y en a d'autres.",
+            entity = s("entity"),
+            pattern = s("pattern"),
+            count = s("count")
+        ),
+        "pattern_empty" => crate::tr!(
+            l,
+            "Entity “{entity}”: the pattern “{pattern}” gives no file.",
+            "Entité “{entity}” : le modèle “{pattern}” ne donne aucun fichier.",
+            entity = s("entity"),
+            pattern = s("pattern")
+        ),
         "relationship_unknown" => l
             .t(
                 "A relationship is left out: its columns are not in the file.",
@@ -189,6 +218,12 @@ fn words(n: &Value, l: Lang) -> Option<String> {
             "A synchronised folder kept copies of files changed on two machines, and somebody's work may be in them: {files}. Compare each with the file beside it, then remove it.",
             "Un dossier synchronisé a gardé des copies de fichiers modifiés sur deux machines, et le travail de quelqu'un peut s'y trouver : {files}. Comparez chacune au fichier voisin, puis supprimez-la.",
             files = s("files")
+        ),
+        "shifted_groups" => crate::tr!(
+            l,
+            "BIcraft 0.9.0 and before saved these groups wrongly, and their visuals are drawn outside them: {groups}. Analyze > Repair report puts them back.",
+            "BIcraft 0.9.0 et les versions d'avant ont mal enregistré ces groupes, et leurs visuels sont dessinés en dehors : {groups}. Analyser > Réparer le rapport les remet en place.",
+            groups = s("groups")
         ),
         // a kind this window does not know: the engine's own words
         _ => s("text").to_string(),

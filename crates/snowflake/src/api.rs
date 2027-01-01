@@ -18,7 +18,7 @@ use std::io::Read as _;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bicraft_data::connect::{ConnectError, ConnectErrorKind, RemoteColumn, RemoteRows};
+use bicraft_data::connect::{ConnectError, ConnectErrorKind, RemoteColumn, RemoteRows, RemoteType};
 use bicraft_env::deadline::TellStopped;
 use serde_json::{Value, json};
 
@@ -35,6 +35,8 @@ fn net(message: impl Into<String>) -> ConnectError {
 /// The rows of one statement, as the API returns them (values still JSON).
 pub(crate) struct Answer {
     pub columns: Vec<RemoteColumn>,
+    /// The decimals among them of whole numbers, `NUMBER(38, 0)`.
+    pub wholes: Vec<String>,
     pub rows: Vec<Vec<Value>>,
 }
 
@@ -53,6 +55,7 @@ pub struct Executed {
 #[derive(Debug)]
 pub(crate) struct Page {
     pub columns: Vec<RemoteColumn>,
+    pub wholes: Vec<String>,
     pub rows: Vec<Vec<Value>>,
     pub num_rows: Option<u64>,
     pub partitions: usize,
@@ -110,19 +113,25 @@ pub(crate) fn parse_result(v: &Value) -> Result<Page, String> {
         Some(_) => return Err("rowType is not an array".into()),
     };
     let mut columns = Vec::with_capacity(row_type.len());
+    let mut wholes = Vec::new();
     for c in row_type {
         let name = c
             .get("name")
             .and_then(Value::as_str)
             .ok_or("a result column has no name")?;
         let ty = c.get("type").and_then(Value::as_str).unwrap_or("text");
-        columns.push(types::column(
+        let scale = c.get("scale").and_then(Value::as_i64);
+        let column = types::column(
             name,
             ty,
             c.get("precision").and_then(Value::as_i64),
-            c.get("scale").and_then(Value::as_i64),
+            scale,
             c.get("collation").and_then(Value::as_str),
-        ));
+        );
+        if column.ty == RemoteType::Decimal && scale.unwrap_or(0) == 0 {
+            wholes.push(column.name.clone());
+        }
+        columns.push(column);
     }
     let partitions = match meta.get("partitionInfo") {
         Some(Value::Array(p)) => p.len().max(1),
@@ -133,6 +142,7 @@ pub(crate) fn parse_result(v: &Value) -> Result<Page, String> {
     }
     Ok(Page {
         columns,
+        wholes,
         rows: rows_of(v)?,
         num_rows: meta.get("numRows").and_then(Value::as_u64),
         partitions,
@@ -204,6 +214,7 @@ fn collect_rows(
     }
     Ok(Answer {
         columns: page.columns,
+        wholes: page.wholes,
         rows,
     })
 }
@@ -544,6 +555,7 @@ impl Client {
         }
         Ok(Answer {
             columns: answer.columns,
+            wholes: answer.wholes,
             rows,
         })
     }
@@ -552,7 +564,6 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bicraft_data::connect::RemoteType;
 
     fn sample() -> Value {
         json!({

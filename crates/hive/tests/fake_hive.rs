@@ -18,6 +18,9 @@ use bicraft_hive::{
     Password, SPARK_FUNCTION, Settings, pem_certificates,
 };
 
+#[path = "fake_hive/real_server.rs"]
+mod real_server;
+
 const USER: &str = "analyst";
 const PASSWORD: &str = "Sp4rk-s3cret!";
 const SALES: &str = "SELECT * FROM `shop`.`sales` LIMIT 0";
@@ -111,7 +114,11 @@ fn answer(sql: &str) -> Reply {
         return Reply::error(10001, "42S02", "Table not found: nope");
     }
     if sql == "SELECT later" {
-        return Reply::FailLater("Error while compiling statement: FAILED".into());
+        return Reply::FailLater(
+            "Error while compiling statement: FAILED\n\n\tat org.example.Operation.run(Operation.scala:43)\n\t\
+             at java.base/java.lang.Thread.run(Thread.java:1583)\nCaused by: org.example.ParseException"
+                .into(),
+        );
     }
     if sql == "SELECT garbage" {
         return Reply::Raw(vec![0x80, 0x01, 0x00, 0x02, 0x7F, 0xFF, 0xFF, 0xFF]);
@@ -321,7 +328,8 @@ fn every_type_maps_to_its_m_type_with_nulls() {
                 month: 12,
                 day: 13,
                 millis: 25_689_123
-            },
+            }
+            .finer(4567),
             RemoteValue::Binary(vec![0x00, 0xFF, 0x10]),
             RemoteValue::Null,
             RemoteValue::Text("[1,2]".into()),
@@ -537,6 +545,102 @@ fn a_slow_drip_answer_stops_at_the_command_timeout() {
     assert!(e.message.contains("the statement did not finish within"), "{e:?}");
 }
 
+/// A server that holds its status answers back, as real ones do, leaves the time of a statement to pass in the
+/// middle of one: that is said, and the statement cancelled, or its connection closed over TCP.
+#[test]
+fn a_statement_past_its_time_is_said_and_stopped_while_the_server_holds_its_answer() {
+    for mode in [Mode::Sasl, Mode::Http] {
+        let mut script = Script::new(mode, USER, PASSWORD, Arc::new(answer));
+        script.polls = u32::MAX;
+        script.held = Duration::from_secs(3);
+        let srv = fake::start(script).unwrap();
+        let c = HiveConnector::new(
+            Flavor::Spark,
+            Arc::new(|_| Ok(credential(USER, PASSWORD))),
+            Settings {
+                command_timeout: Duration::from_secs(1),
+                ..settings(true)
+            },
+        );
+        let protocol = if mode == Mode::Http { 2.0 } else { 0.0 };
+        let mut s = c
+            .open(SPARK_FUNCTION, &[Arg::Text(srv.server()), Arg::Number(protocol)])
+            .unwrap();
+        let e = native(&mut s, "SELECT every_type").unwrap_err();
+        assert_eq!(e.kind, ConnectErrorKind::Limit, "{mode:?}: {e:?}");
+        assert!(e.message.contains("did not finish within 1 s"), "{mode:?}: {e:?}");
+        drop(s);
+        let seen = srv.seen();
+        if mode == Mode::Http {
+            assert_eq!(
+                (seen.canceled_operations, seen.closed_sessions),
+                (1, 1),
+                "{seen:?}"
+            );
+        }
+    }
+}
+
+/// Hive answers the names a statement gives in lower case: the columns have those of the query all the same.
+#[test]
+fn names_a_server_answers_in_lower_case_are_the_query_s() {
+    let group =
+        "SELECT `id`, COUNT(*) AS `Rows Of Id`, SUM(`amount`) AS `Total` FROM `shop`.`sales` GROUP BY `id`";
+    let answer = move |sql: &str| {
+        if sql != group {
+            return answer(sql);
+        }
+        Reply::rows(
+            &[
+                Col::new("id", id::INT),
+                Col::new("Rows Of Id", id::BIGINT),
+                Col::decimal("Total", 38, 2),
+            ],
+            &[&[Some("3"), Some("2"), Some("7.50")]],
+        )
+    };
+    let mut script = Script::new(Mode::Sasl, USER, PASSWORD, Arc::new(answer)).tables(&tables());
+    script.tls = false;
+    script.lower_names = true;
+    let srv = fake::start(script).unwrap();
+    let mut connectors = bicraft_data::connect::Connectors::new();
+    connectors.push(connector(Flavor::Spark, false, credential(USER, PASSWORD)));
+    let options = SourceOptions {
+        connectors,
+        ..SourceOptions::default()
+    };
+    let m = format!(
+        "Table.Group(ApacheSpark.Tables(\"{}\", 0){{[Schema=\"shop\",Item=\"sales\"]}}[Data], {{\"id\"}}, \
+         {{{{\"Rows Of Id\", each Table.RowCount(_), Int64.Type}}, {{\"Total\", each List.Sum([amount]), type number}}}})",
+        srv.server()
+    );
+    let t = load_m_with(&m, &options).unwrap();
+    assert_eq!(srv.seen().statements.last().map(String::as_str), Some(group));
+    let names: Vec<&str> = t.columns().iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id", "Rows Of Id", "Total"]);
+    assert_eq!(t.columns()[2].values, [CellValue::Real(7.5)]);
+}
+
+/// A server without a table: a key matches no row, rather than a column being missing.
+#[test]
+fn a_server_without_tables_has_no_row_for_a_key() {
+    let mut script = Script::new(Mode::Sasl, USER, PASSWORD, Arc::new(answer));
+    script.tls = false;
+    let srv = fake::start(script).unwrap();
+    let mut connectors = bicraft_data::connect::Connectors::new();
+    connectors.push(connector(Flavor::Spark, false, credential(USER, PASSWORD)));
+    let options = SourceOptions {
+        connectors,
+        ..SourceOptions::default()
+    };
+    let m = format!(
+        "ApacheSpark.Tables(\"{}\", 0){{[Schema=\"shop\",Item=\"sales\"]}}[Data]",
+        srv.server()
+    );
+    let e = load_m_with(&m, &options).unwrap_err().to_string();
+    assert!(e.contains("The key didn't match any rows"), "{e}");
+}
+
 #[test]
 fn server_errors_become_data_source_errors() {
     let srv = start(Mode::Sasl, false);
@@ -546,8 +650,9 @@ fn server_errors_become_data_source_errors() {
     assert_eq!(e.message, "Spark: error 10001 (42S02): Table not found: nope");
     let e = native(&mut s, "SELECT later").unwrap_err();
     assert_eq!(e.kind, ConnectErrorKind::DataSource);
+    // (without the stack of the server's program)
     assert!(
-        e.message.contains("Error while compiling statement"),
+        e.message.ends_with("Error while compiling statement: FAILED"),
         "{}",
         e.message
     );

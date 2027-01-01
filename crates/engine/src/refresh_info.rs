@@ -164,7 +164,7 @@ pub(crate) struct TableRefresh {
 }
 
 impl TableRefresh {
-    fn last_refresh(&self) -> Option<i64> {
+    pub fn last_refresh(&self) -> Option<i64> {
         self.partitions.iter().filter_map(|p| p.refreshed).max()
     }
 
@@ -243,6 +243,13 @@ impl RefreshInfo {
             "partition_count": parts().count(),
             "partitions_not_ready": not_ready,
         })
+    }
+}
+
+impl Session {
+    /// When the newest rows the open file shows were read, as ISO text; `None` when it does not say.
+    pub fn data_read_at(&self) -> Option<String> {
+        shown(self)?.last_read()
     }
 }
 

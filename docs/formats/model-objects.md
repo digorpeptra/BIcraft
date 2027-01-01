@@ -253,7 +253,7 @@ policy with real time). TMDL, TMSL and PBIX round trips are in
 | DirectQuery and Dual need a source that supports them | Refused for a non-M partition and for a query that reaches no connector (Enter data, `#table`) |
 | "You can change a DirectQuery table to an Import or Dual table"; Import cannot go back | An Import table is changed with a warning (Desktop would not), except in a PBIX that stores its rows: refused, with the advice to edit a PBIP |
 | Switching a DirectQuery table to Import shows a warning and offers to set dimension tables to Dual; the propagation follows only the one side of one-to-many relationships | The Properties pane asks first; `dual_related: true` sets the DirectQuery tables reached that way to Dual in the same undo step; without it they are returned as `dual_candidates` |
-| A relationship between tables of different source groups is limited; Dual belongs to both | A relationship of the table between Import and DirectQuery is listed in `limited_relationships`, with a warning. BIcraft counts one DirectQuery source group (the connector or server is not compared) |
+| A relationship between tables of different source groups is limited; Dual belongs to both | A relationship of the table between Import and DirectQuery is listed in `limited_relationships`, with a warning; so is one between two DirectQuery tables whose queries name two sources (another connector, server or database; a server's case and a parameter's name make none, and a source the text does not tell is taken for the same). Since 2026-12-31 such a relationship is evaluated as limited: no blank member, its unmatched rows in the totals and under no member, and `RELATED` refused with the reason |
 | Dual is for dimension tables | A warning when the table is on the many side of a relationship |
 | A table with an incremental refresh policy is an Import table (hybrid: a DirectQuery partition added by the policy) | Refused while the table has a policy (`table.remove_refresh_policy` first) |
 
@@ -284,7 +284,89 @@ each visual's query into the source's language; BIcraft does not generate SQL fr
 | Row cap | `max_rows` (default 1 000 000, at most 50 000 000) rows per source query; more are refused with "too many rows for DirectQuery evaluation", never cut |
 | Cache | The rows of each (table, query text, model queries and settings) stay for the session, at most 50 million cells (oldest first); `view.set_direct_query`, a successful `model.refresh` and any change to the table's query, columns or the model's queries read the source again, and since 2026-12-28 a change of the sources' settings (`source.credentials`, `source.sign_in`, `source.sign_out`, `source.privacy`, `source.firewall`, `source.proxy`) and a query put back as it was. So does the next command once they are older than `max_age_seconds` (0, the default: never). Otherwise what another program writes in the database is not seen; a source that the network failed is asked again by the first command 30 s later, one whose credentials were refused is not ([G1004](../gaps-open.md#g1004-what-another-program-changed-in-the-database-of-a-directquery-table-is-not-seen-2026-12-28)) |
 | Saved file | Unchanged: a DirectQuery table keeps no rows; `model.refresh` still skips it |
-| Shown | A visual's data and a `dax.evaluate` result that read such a table carry `direct_query: {live: true, note, tables: [{table, connectors, path, rows, queries (the native queries sent), filters_sent, ms, read_at}]}`, with `read_at`, when the oldest was read (since 2026-12-28), `path` being `aggregate` (groups, `rows` then counts them; the note adds that the source grouped and aggregated the rows) or `rows`, with a top N filter the source answered (2026-12-23) `top_n`, the statements sent for it, and since 2026-12-18 (G10) `rows_because`: why a visual the groups could otherwise answer reads the rows (text keys spelt several ways the source cannot match as the model does; until 2026-12-19 a both-direction relationship under a filter on another table), and since the same day's later lot for every visual that reads the rows once DirectQuery groups were tried: row-level security, a feature groups cannot answer, a measure or field that is not one aggregate the source computes, a filter that is not a condition on columns, a table that cannot be joined, measures activating relationships beside what passes cannot hold, a column or row expression the groups cannot hold, a dimension key held twice, or a grouped query not answered (each the stage the visual stopped at); the status bar of the Report view says "DirectQuery: values queried from the source live" while the page shown has one |
+| Shown | A visual's data and a `dax.evaluate` result that read such a table carry `direct_query: {live: true, note, tables: [{table, connectors, path, rows, queries (the native queries sent), filters_sent, ms, read_at}]}`, with `read_at`, when the oldest was read (since 2026-12-28), `path` being `aggregate` (groups, `rows` then counts them; the note adds that the source grouped and aggregated the rows), `counted` (since 2026-12-29: "Rows with their number") or `rows`, with a top N filter the source answered (2026-12-23) `top_n`, the statements sent for it, and since 2026-12-18 (G10) `rows_because`: why a visual the groups could otherwise answer reads the rows (text keys spelt several ways the source cannot match as the model does; until 2026-12-19 a both-direction relationship under a filter on another table), and since the same day's later lot for every visual that reads the rows once DirectQuery groups were tried: row-level security, a feature groups cannot answer, a measure or field that is not one aggregate the source computes, a filter that is not a condition on columns, a table that cannot be joined, measures activating relationships beside what passes cannot hold, a column or row expression the groups cannot hold, a dimension key held twice, or a grouped query not answered (each the stage the visual stopped at); the status bar of the Report view says "DirectQuery: values queried from the source live" while the page shown has one |
+
+#### The roles' condition at the source (2026-12-29)
+
+BIcraft's own design (G1116), for View as and a server's model roles. Before the rows the roles keep are found, each
+DirectQuery table they restrict is read with a condition that **every row they keep meets**
+(`crates/engine/src/preview_eval_rls_source.rs`); the filters are then evaluated here over what came, as before.
+
+| Part of a filter | What the source is asked |
+|---|---|
+| Whole numbers and dates: `=`, `==`, `<>`, `<`, `<=`, `>`, `>=`, `IN` | The same, with `IS NULL` where DAX's blank passes (`= 0`, `< 1`) and `IS NOT NULL` where `<>` drops it |
+| Moments (a date with a time) | Compared with the days around the value. PostgreSQL, MySQL and MariaDB, SQL Server |
+| A function or an order of **one** column of texts, whole numbers or days: `LEFT(…) = "a"`, `CONTAINSSTRING`, `PATHCONTAINS`, `< "n"`, `YEAR(…)`, `MOD(…)` | The different values its source holds are asked for (up to 100,000), each is judged here, and those it holds for are listed |
+| `LOOKUPVALUE` in the filter's own table of what no row changes: the caller's own row | Found first, by a question for the rows that hold what is looked for; its value is sent |
+| Numbers that are not whole at the source | The whole numbers around the value: the model may round the last digits. With `=`, `<=` and `>=` of a decimal column, also what is no number (NaN), which DAX finds equal to any |
+| Texts: `=`, `IN` | `UPPER(RTRIM(c)) IN (…)`, or any text that holds a character beyond printable ASCII, whose equals only DAX tells (`ß` and `ss`, a soft hyphen). PostgreSQL, MySQL and MariaDB, SQL Server, Databricks; elsewhere the column's distinct values are asked first and those DAX finds equal are listed |
+| Texts: `<>` | The exact spelling is left out, the others come |
+| Logical columns, `ISBLANK`, `&&`, `\|\|`, `NOT`, `AND`, `OR`, `IF`, `SWITCH`, `VAR` | The same, `NOT` carried to the comparisons |
+| What no row changes: `USERPRINCIPALNAME()`, `CUSTOMDATA()`, `TODAY()`, `LOOKUPVALUE` of constants in a table the row does not filter, `IN` a table of values | Evaluated here, sent as a value |
+| `RELATED(T[c])` of one table | The keys of the rows of `T` it holds for |
+| A filter on a related table, security in both directions included | The keys it keeps, or where it keeps the blank row those it leaves out (up to 10,000, by lists of 1,000); else, for whole numbers and dates, at most 64 ranges that hold them |
+| Several roles | What one of them keeps: the conditions of each, joined by `OR` |
+
+A part that cannot be written (two columns in one comparison, a measure, …) is left out where that keeps more rows, and
+View as says which in `direct_query.tables[].role_filters_kept_here`, beside `queries` and `filters_sent`.
+
+**The keys of the rows left out.** Whether a table shows a blank row, and which rows go with it, depends on rows no role
+keeps. Where it matters, the distinct keys alone of the rows the condition leaves out are read, by its contrary
+(`CASE WHEN … THEN 0 ELSE 1 END = 1`, null included): the answers stay those of the table read whole. A filter that reads
+the rows of a related table (`FILTER`, `VALUES`) needs its blank row first: the distinct keys of the tables
+that point at it are then asked for without a condition, and View as says so.
+
+**Read whole, as before:** a table that a role held leaves open, that a role's filter, a calculated column or a calculated
+table reads elsewhere than in its own row, whose filter looks a value up in a table its
+rows filter (relationships in both directions), whose source takes none of the condition, or fails the statement that holds it. A text is spelt as in the
+first row the source sends: under a role, a row it keeps.
+
+Tests: `crates/engine/src/preview_eval_dq_roles_tests.rs`, `preview_eval_rls_source_tests.rs`.
+
+#### Groups under a role (2026-12-29)
+
+BIcraft's own design (G1152). A sum that counts a row a role hides cannot be put right here, so a visual asks for its groups under
+roles only where the filters can be **written whole**: a condition that holds for the rows kept and for no other
+(`crates/engine/src/preview_eval_rls_exact.rs`). The visual is then evaluated over a copy of the model whose tables hold these rows only
+(`preview_rls_groups.rs`): the query of each table the roles restrict is wrapped in a `Table.SelectRows` with its condition, and
+whatever is asked of it (groups, different values, whether a key is held once) is asked of the rows kept. The visual's own filters and
+top N go too, and where it still needs rows, only the columns it reads come.
+
+| Filter | Written whole |
+|---|---|
+| Whole numbers, dates, logical columns, `ISBLANK`, and what joins them | The condition of the table above, where no part is left out |
+| A text of the table itself: `=`, `<>`, `IN` | Each spelling its source holds that DAX finds equal, listed (its different texts are asked first) |
+| A function or an order of one column of texts, whole numbers or days | The values it holds for, listed, up to 10,000. A value that the source holds later is not listed: it is hidden until the source is read again, never shown unjudged |
+| Decimal numbers and moments | The comparison itself, `= 2.5`, once the source says that it holds no other value so close that the model may round it to that one. PostgreSQL, MySQL and MariaDB, SQL Server, Databricks (its doubles only) |
+| A table that filters others (a dimension) | Its rows are read, filtered here, and its related tables asked by the keys kept or left out, up to 10,000. Any filter will do, `LEFT(…)` or a decimal number too: the table itself is then asked by its keys, once the source says that no other row has them |
+| The same, of more than 10,000 keys, whole numbers or dates | The source looks them up: `"Prod" IN (SELECT "Id" FROM "Prod" WHERE …)`, or none of those it leaves out. The same four connectors, where the dimension's own filter is written whole |
+| A table whose rows are stored here (Import, or Dual) | Its rows are filtered here, and the tables read from a source are asked by its keys |
+| Security in both directions, from the many side | The different keys of the rows kept, grouped by the source |
+| Several roles | What one of them keeps, joined by `OR` |
+
+Texts that are keys are matched as a relationship matches them, not as `=` does; a blank key goes with no row.
+
+**Read as rows, as in the section above:** a condition on two columns of the facts, or on a measure; more than 10,000 keys that are texts or that the
+source cannot look up; a role that restricts a DirectQuery table with calculated columns, or one a filter reads elsewhere than in its own row; filters that reach a
+table two ways; one-to-one relationships and relationships without security; roles that hide objects; a measure that
+activates a relationship to a restricted table (an error under roles). Also `dax.evaluate`, See records and `table.rows`. View as says why (`rows_because`).
+
+**The blank row.** Whether a table shows one depends on keys of rows that a role hides (`general::rls`). Where the visual's values are of rows
+that the table filters, it does not matter. Elsewhere (a slicer, a measure with a value everywhere) the source is asked for one row whose key has no row at the other end, of the
+tables whole and of the rows kept, and the visual reads rows unless both say the same. Where the keys are texts, or the source looks none up,
+the different keys at both ends are asked instead.
+
+**The order and the spelling.** A source gives its groups in an order that its statistics choose, and these count hidden rows too. The groups of a table a role
+restricts are put here in an order of their own values, and of the texts that differ by case alone the first in that order is the one shown, whichever came first.
+
+**Checked here all the same:** a table that is read must hold no row its filters, evaluated here, leave out; an answer that fails is asked over the rows. What is
+kept for a reader is kept by who they are, or by their roles where no filter reads it; readers for whom the sources are asked the same share the answers.
+
+**Aggregation tables** answer under roles when each filter that reaches the detail table reaches them too, by the keys of the same table; not for a
+server's readers, whom they are closed to.
+
+Tests: `preview_eval_dq_roles_tests.rs` (`a_visual_under_a_role_asks_for_its_groups`, `a_role_both_ways_asks_for_groups`, `a_role_not_written_whole_is_asked_for_rows`, and drawn
+roles over visuals, on the fake server and the real ones). What the visuals of [directquery-visuals.md](../dev/directquery-visuals.md#under-a-role) ask under nine kinds of roles is there.
 
 Tests: `crates/engine/src/direct_query_tests.rs` over the fake Snowflake account (synthetic rows):
 a visual reads the source with the model's columns selected, a visual filter folds into the
@@ -392,7 +474,7 @@ blank row.
 *Fewer joins.* A dimension of 100,000 rows at most, no `RELATED` through it, need not be joined: the
 fact is grouped by its own key and the dimension read whole, which spares the source a join of every
 row and a grouping by the dimension's texts (`fewer_joins`,
-[benchmarks.md](../benchmarks.md#directquery-on-a-real-postgresql-and-a-real-mariadb-2026-12-23)). The
+[benchmarks-log.md](../history/benchmarks-log.md#directquery-on-a-real-postgresql-and-a-real-mariadb-2026-12-23)). The
 only dimension of a visual always is; of several, those that keep the groups within 10,000, a group per
 key taking the place of one per combination of the columns read: by category and year, 500 products
 are (500 × 3 years), and the 1,096 days are joined.
@@ -405,7 +487,7 @@ query): 50 products and 1,096 days are 54,800 groups, related here. A dimension 
 as a table of its own and indexes them by the key, whether the source's table has an index on it or
 not, instead of merging the `SELECT` into the statement. A larger dimension is joined as before: kept
 so, it cost more than its lookups. PostgreSQL hashes the joined table and gains nothing from either
-([benchmarks.md](../benchmarks.md#directquery-measure-filters-two-facts-and-joins-2026-12-23)).
+([benchmarks-log.md](../history/benchmarks-log.md#directquery-measure-filters-two-facts-and-joins-2026-12-23)).
 
 *As many groups as rows.* Where the dimensions are read whole and would spread the fact's rows over
 more groups than half of them (last year's value by customer needs a group per customer and day), the
@@ -413,11 +495,12 @@ rows are read instead (`spread`): the combinations of the dimensions are counted
 million the fact's rows, by one more query.
 
 *Many cells.* Past the number of cells the evaluator computes one by one, those of the groups are
-computed all at once ([storage-engine.md](../storage-engine.md#composite-measures-preview_eval_cellsrs-2026-12-22-g238)),
+computed all at once ([engine.md](../dev/engine.md#measures-computed-for-all-the-cells)),
 unless a measure activates a relationship.
 
 *Dates.* Since the same day a relationship on two `date` columns is joined as one on whole numbers
-is; on a column with a time of day the join does not fold and the rows are read.
+is. On a column with a time of day the join does not fold; since 2026-12-31 the fact is grouped by that column and the dimension read beside it, related here as over the rows (a source tells
+its moments apart at least as finely as the model holds them).
 
 *Filters that keep blanks.* A condition a blank satisfies (`<> "Bikes"`, "is blank") on a table that is
 the one side of a relationship is not sent: the rows it drops would leave the dimension, and their
@@ -449,20 +532,25 @@ random filters, compared with the same tables imported.
 A filter on a measure or an implicit aggregation, and a top N filter, are answered from the groups
 (`preview_dq_having.rs`): what they read are aggregates and keys of the groups like the visual's own.
 An aggregation a filter reads has a hidden column of its own, so a visual may show the largest amount
-under a bound on their sum. PostgreSQL, MySQL and MariaDB also apply them (`Source::folds_having`),
-where that cannot change the answer:
+under a bound on their sum. The source also applies them (`Source::folds_having`: PostgreSQL, MySQL and
+MariaDB; since 2026-12-31 SQL Server, ClickHouse, Trino and Starburst, Db2, BigQuery, Snowflake, Databricks and Amazon
+Redshift), where that cannot change the answer. Not asked: SAP HANA, Exasol, Hive and Impala, Vertica, the warehouses that
+speak T-SQL in part (Synapse, Fabric, Dataverse). The groups are a table in parentheses, so a filter, an order and
+a limit over them read the same everywhere (`sql_text::of_groups`); the order says where the blanks go in words, or by a
+key of its own on SQL Server; BigQuery's puts the values that are no number (NaN) last as well. In the table:
 
 | Sent | When | How |
 |---|---|---|
 | A bound on a value (`>`, `>=`, `<`, `<=`, `=` with a number, alone or in an `and`) | The value is one aggregate (`SUM`, `MIN`, `MAX`, `COUNT`, `COUNTROWS`, an iterator the source computes), a blank does not pass the bound, and each group of the source is one row of the visual: every key is a column the visual shows, or one a filter keeps a single value of, with one spelling of each value (whole numbers, dates, logicals, texts without case or trailing-space variants); no dimension is read whole; the measures have no value outside the groups; not for a matrix with columns, whose filter is on the groups of its rows | `Table.SelectRows` over the `Table.Group`: `SELECT … FROM (SELECT … GROUP BY …) AS bicraft_groups WHERE …`, which is a `HAVING`. The bound is one unit wide but for a count, and the filter is applied again here, to the value as the model stores it |
-| A top N filter (N up to 1,000) | Its measure is one such aggregate, the filters beside it are all sent and keep one value of any other column, and its column has more than 1,000 values (100,000 where the visual shows columns of that dimension only): with fewer, the groups hold them all and one query is better than two | A query of its own: the column grouped, `Table.Sort` by the value and `Table.FirstN` of N + 100 (`ORDER BY … LIMIT`), blanks left out. The values found replace the filter as a list, sent like any other; `direct_query.top_n` holds the statement |
+| A top N filter (N up to 1,000) | No filter is on a measure (the total then tells its own first N, among what that filter keeps; since 2026-12-31), its measure is one such aggregate, the filters beside it are all sent and keep one value of any other column, and its column has more than 1,000 values (100,000 where the visual shows columns of that dimension only): with fewer, the groups hold them all and one query is better than two | A query of its own: the column grouped, `Table.Sort` by the value and `Table.FirstN` of N + 100 (`ORDER BY … LIMIT`), blanks left out. The values found replace the filter as a list, sent like any other; `direct_query.top_n` holds the statement |
 
 `TOPN` keeps every value tied for the last place and `LIMIT` does not: the values past N that equal
 the last one are kept too. When every value sent past N is tied, and when a kept value is blank, 0, FALSE
 or an empty text (which a list would match with a blank), the filter is evaluated here. MySQL and MariaDB are not asked for a top N over a text of a joined dimension:
 grouping by it takes them far longer than sending the rows (100,000 customer names: over a minute). A
-top N the source did not answer, over more than 10,000 values of a column the visual does not show,
-reads the rows (`crowded`), as before. A visual under a filter on a value has no total here (as over imported
+top N the source did not answer, over more than 10,000 values of a column the visual does not show, is told before the visual since 2026-12-31 (`told_here`): the table of that column and of the value,
+which has its own groups (by the clients' numbers, their names read beside), gives the values kept, and the visual is asked with them as a list. Where that table has no groups
+either, the rows are read (`crowded`), as before. A visual under a filter on a value has no total here (as over imported
 tables), so nothing needs the groups dropped. When the evaluator gives a filter up (too many
 combinations) and shows the visual without it, that is no answer from the groups: the cells are
 computed all at once, else the rows are read.
@@ -473,10 +561,17 @@ Measures of several facts (sales and returns by product and year, `[Sales] - SUM
 answered by one `GROUP BY` per fact (`Grouped::several`), each keyed by the columns that fact reaches
 through its relationships: a column it does not reach does not filter it, so the visual repeats its
 value there, as DAX does. The dimensions are read whole and both facts related to them by the same keys
-or the same numbers (`same_keys`). The facts must be apart (`apart_facts`): none a dimension of another,
-and every active relationship of the model many-to-one, filtering one way; else a filter could cross
-from one fact's rows to the other's through rows of a dimension no group names, and the rows are read.
-So are measures activating a relationship beside another fact's.
+or the same numbers (`same_keys`). The facts must be apart (`apart_facts`): no filter goes from one to another, nor to one
+from a table of the visual that it does not reach by many-to-one relationships, whatever the other relationships of the model
+(`preview_dq_flows.rs`; until 2026-12-29 one relationship filtering both ways, or many to many, anywhere in the model kept the rows).
+
+*Facts that filter each other, and what no join of the source reproduces* (G1096, 2026-12-29, `Way::Apart`). The sales filter
+the stores both ways and the stores filter the visits: a group of the visits then depends on which stores have sales. Each fact is
+grouped by its own columns of the relationships to the tables a filter may cross between those of the visual (`flows::between`), and by
+the columns the visual names; those other tables are read whole, imported ones being the session's own. The copy then relates
+them all as the model does, both ways or many to many, active or activated by a measure, a key held twice included, since
+the propagation of filters reads nothing but these columns. It is done where the groups are few beside the rows ("Rows with their number").
+A table related to nothing the visual aggregates (a budget that `TREATAS` filters) is read whole beside the groups.
 
 *Tables the visual does not read* (`preview_dq_others.rs`). A second fact related to the visual's
 dimensions matters to it only by the blank row its unmatched keys give them. Before, it was read whole
@@ -495,10 +590,84 @@ servers (`sql_server_filters_on_values_are_answered_from_groups`: nothing sent),
 `live_filters_on_values_and_two_facts_are_those_of_the_data_imported`: random visuals under random
 bounds, top N and column filters, compared with the same tables imported.
 
+#### Rows with their number (G1096, 2026-12-29)
+
+*Measures that see how many rows have each value.* `MEDIAN`, `PERCENTILE.INC`, `PERCENTILE.EXC`, `STDEV.*`, `VAR.*`, `GEOMEAN` and `PRODUCT` of a column
+make it a key of the groups, which come with their number of rows: `SELECT category, amount, COUNT(*) … GROUP BY category, amount`. The
+copy holds each group as many times as it has rows, its sums and counts the first time only (`counted::repeated`, `ColData::repeated`:
+the codes are runs, so millions of repeated rows take little memory), and the evaluator's own function runs over it: nothing is translated to SQL,
+so interpolation, blanks and types are those of the rows imported.
+
+*Functions over the rows and over combinations* (`composite::Reading`). When a visual cannot be answered from sums alone, its measures are taken apart
+further: iterators over the table (`MEDIANX(Sales, …)`, `SUMX` of an expression the source does not compute), `SUMMARIZE` of its columns, `ADDCOLUMNS`,
+`TREATAS`, a `FILTER` of its rows as a filter. The columns they name are keys and the groups stand for all the rows. Three things keep that exact:
+the copy lacks the columns it was not given, and an evaluation that asks for one is void (`State::dq_short`); a measure evaluated in the row context of the
+table (two rows alike would be one filter) and functions that compare whole rows are refused (`Composite::told_apart`); and every group is
+repeated as counted.
+
+*Rows read otherwise* (`preview_dq_counted.rs`). What still needs the rows of a table (under roles, where "Groups under a role" does not hold, it reads them all) asks for the different combinations
+of the columns it reads and their number (`path: counted`), whatever the measures and the relationships: DAX over a table's rows depends on nothing
+else. `rows` in the note is then the number of combinations.
+
+*When* (`counted::way`, `counted::spares`). The table has 50,000 rows or more, is not the one side of a relationship, and the combinations
+are at most a quarter of its rows, as far as the number of values of each column tells (the rows of the dimension for a key, the distinct values counted
+at the source for another column, each asked once a session). Where the rows are more than `max_rows`, which was an error, the combinations are asked for up to four
+times that estimate, and the error comes only if they are too many too.
+
+#### Distinct counts at the source (G1096, 2026-12-29)
+
+A distinct count does not add up, so from the groups `DISTINCTCOUNT(Sales[Client])` by category needs a group per category and client, and beside another
+distinct count one per category, client and product: as many as the rows. Where the column has 10,000 values or more, the source counts them itself
+(`preview_dq_levels.rs`): `SELECT category, COUNT(*) FROM (SELECT category, client … GROUP BY category, client) GROUP BY category`, one statement for the
+rows of the visual and one for each level of its totals (a matrix has a level per depth of its rows and columns; at most 12 statements). The visual's own groups come with
+a mark each, a number drawn from the group's place, and each level's counts are put on the first group of its cell in hidden columns beside the sum of that cell's marks. The measure takes the count
+that stands once in the cell beside the sum its own groups have: two different sets of groups do not add up to the same but by one chance in a thousand million, so
+whatever filters the evaluator applies, a count is not shown for other rows than its own (the number of rows, compared until 2026-12-31, is the same for a year and
+for the same days moved by one, where each day has as many sales). A cell without such a level is an error and the visual goes
+the next way. Not for other measures that change the filters, filters on values, nor a text column the source and
+the model do not tell apart alike.
+
+Last year's clients are those of another cell of a chart by year, or of a table filtered on one year. The total of a table of several years reads the same days a year
+before, which is no cell of it: since 2026-12-31 such a level is kept to those days (`Within`: `WHERE day >= … AND day <= …`), found from the calendar as the function of the measure moves it, and so
+is the total of the years that a filter keeps. The marks tell here too whether the days are the right ones.
+
+Counted the same way since 2026-12-31: a field's own "Count (Distinct)"; `COUNTROWS(SUMMARIZE(Sales, Sales[a], Sales[b]))`, the combinations of columns of the
+fact; `AVERAGEX(SUMMARIZE(Sales, Sales[a]), [m])` where `[m]` is a sum of a column or the number of rows, which is the sum of all
+by the number of combinations that have a value.
+
+#### Dates grouped by period (G238, 2026-12-31)
+
+Last year's sales by client read the days of the calendar, so the source grouped them by client and day: nearly as many groups as rows. Where the visual and
+its filters tell the days apart by the year or the month only, and the measures read them only to move them by whole periods (`SAMEPERIODLASTYEAR`, `DATEADD` and `PARALLELPERIOD` by months,
+quarters or years, `DATESYTD`, `TOTALYTD` and the like, the previous and the next month, quarter or year), the source groups by those columns (`preview_dq_periods.rs`), and each group stands on the first day of its period. The columns read of the
+calendar make the periods, with one more whole number of its own (its year, its month) where they do not do. Checked before: the calendar has every day once from its first to its last, each period is one run of whole
+months, and what each function gives for each period is whole periods. Otherwise, and where the groups by day would be fewer than 200,000, the days are the key as before.
+
+#### Queries from groups (G1005, 2026-12-31)
+
+`dax.evaluate` asks a live fact for groups too, where the query is one a visual could ask (`preview_dq_query.rs`): one `EVALUATE` of `SUMMARIZECOLUMNS(columns, filters, "name", value, …)`, of the same within `TOPN`, or of
+`ROW("name", value)`, sorted by what it gives. Its filters are lists of constants (`TREATAS({…}, t[c])`, which go to the source as a visual's) or `FILTER`, `ALL` and `VALUES` that compare columns with constants. Its values are made
+measures of the copy of the model that holds the groups, and the query is evaluated over that copy; the `direct_query` note tells the statement, as a visual's. The rows are read as before for any other query, under roles, with
+`detail`, for tables under 50,000 rows and for those read whole already: they serve the queries that follow.
+
+A dimension grouped by its key, not joined, multiplied the keys a distinct count makes (10 million groups for the clients by category); it is joined where that makes three times fewer groups.
+MySQL and MariaDB join slowly and write large groupings to disk: past a million groups there, the keys and then the rows are asked for as before, while `max_rows` allows them (`joined_slowly`). The different values of one column are not grouped there since 2026-12-31:
+the connector writes `COUNT(DISTINCT c) + MAX(c IS NULL)` in place of the rows of the two groupings (`one_level`, `crates/mysql/src/sql.rs`), which counts the clients of twelve categories over three million sales in 4 s where they took 32 (MariaDB 10.11).
+
+The levels of a visual are statements of their own, sent together, and not one with `GROUPING SETS`: PostgreSQL 16 runs that one without its parallel workers, in 5.7 s where the four levels of the clients by category and year take 2.3, 1.8, 0.9 and 0.3 s; MariaDB has none.
+
+*Statements sent together* (`preview_dq.rs`, `together`). The statements of a visual that do not depend on each other (one per fact, one per level of
+a distinct count) are sent four at a time, fewer where the model says so (`dataSourceDefaultMaxConnections`, `maxParallelismPerQuery`,
+[TOM Model properties](https://learn.microsoft.com/dotnet/api/microsoft.analysisservices.tabular.model)). A cancelled visual stops them all.
+
+Tests: `counted_rows_of_a_source_answer_as_its_rows_imported` (real servers) and `counted_rows_of_a_fake_source_answer_as_its_rows_imported`: random visuals of random
+models, however few their rows, against the same tables imported; `visuals_ask_for_their_groups`: what sixty-seven visuals ask over ten million rows
+([directquery-visuals.md](../dev/directquery-visuals.md)).
+
 #### The same rows imported (G285, 2026-12-24)
 
 `preview_eval_dq_same_tests.rs` writes the random models of G285's comparison
-([storage-engine.md](../storage-engine.md#every-fast-path-against-the-general-evaluator-preview_eval_same_testsrs-2026-12-23-g285))
+([engine.md](../dev/engine.md#tests-of-the-store))
 into a real PostgreSQL, MySQL or MariaDB, SQL Server, ClickHouse, Trino or Db2 and asks random queries and visuals twice: of the tables in DirectQuery, some of them
 Dual or imported, and of the same tables imported. Texts come under four collations of each server, whole numbers in 32 or
 64 bits, days as `date` or with a time, NaN on PostgreSQL, dates from 1800 to 9999, and now and then a `max_rows` below the tables' rows, whose
@@ -518,7 +687,7 @@ the password in the client's usual variable; in a schema or a database the test 
 create one. Without these variables the tests print a note; `a_fake_source_answers_as_its_rows_imported` runs a few
 seconds of the same against the fake PostgreSQL server on every run.
 
-What is read as rows since: a visual under row-level security reads every column (the roles keep rows by their place in what
+What is read as rows since: a visual under row-level security whose filters cannot be written whole ("Groups under a role") reads every column (the roles keep rows by their place in what
 was read); a minimum or maximum of a double column that holds NaN, and an iterator's condition on one, where NaN is the
 source's greatest number (PostgreSQL, Snowflake, Databricks: the column's maximum is asked with the groups); a sum at a bound of 64
 bits; a Currency past its range in a condition or a counted value. The dimensions are read whole, as for a measure with a value
@@ -538,7 +707,7 @@ Keys past 2^53 that share a double are two keys there.
 #### Lists of columns alone (G593, 2026-12-24)
 
 A slicer lists what `VALUES` of its column holds, the blank member of a related table's unmatched rows among it
-([interaction-oracle.md](../interaction-oracle.md), rule 3). Over DirectQuery the related rows are not read for this: the source groups the
+([interaction-oracle.md](../dev/interaction-oracle.md), rule 3). Over DirectQuery the related rows are not read for this: the source groups the
 distinct keys of the relationship's two columns (kept for the session), and they are compared as the model relates them, along the
 snowflake and through one-to-one relationships. A column the source does not group (a date with a time) is read alone. An imported table
 beside a DirectQuery one gives its own keys. `data.blank_item_reason` says why when the keys cannot be had.
@@ -555,7 +724,7 @@ parts below, and the source folds row expressions (`folds_products`: PostgreSQL 
 since 2026-12-08 Snowflake, SQL Server and Databricks). `e`
 becomes the M body of `Table.TransformRows(_, each …)` in the grouping, `c` its `if c then e else
 null`, and the source computes `SUM(e)`, `SUM(CASE WHEN c THEN e END)`, … in the same `GROUP BY`
-([data-sources.md](data-sources.md) "Query folding"). At most 32 parts; anything else keeps the
+([data-sources.md](data-sources.md) "Query folding"). At most 32 parts, and since 2026-12-31 the values of its lists apart, 1,000 at most (`MAX_ROW_CONSTANTS`); anything else keeps the
 rows. The DAX rule is the engine's (`crates/engine/src/preview_eval.rs`, the Currency table in
 [dax-functions.md](dax-functions.md) "Currency arithmetic"); the SQL is what each source computes
 ("What each source computes" below).
@@ -567,13 +736,14 @@ rows. The DAX rule is the engine's (`crates/engine/src/preview_eval.rs`, the Cur
 | a constant | a whole number (below 2^53), or a double | `(2)` (SQL Server `CAST(2 AS bigint)`, Databricks `CAST(2 AS DECIMAL(38,0))`); a double `CAST(2.5 AS double precision)` / `2.5e0` (Snowflake and Databricks `CAST(2.5e0 AS DOUBLE)`, SQL Server `float`) | a double in a condition |
 | `-a` | blank for blank | `(-a)` | |
 | `a * b` | blank when either side is; whole × whole whole, × double double, Currency × whole Currency (exact); Currency × double a Currency: the double of its ten-thousandths times the double, rounded half away from zero (2026-12-10); Currency × Currency a double | `a * b` (NULL when either is); Currency × double as *Currency arithmetic* below; Currency × Currency as the product of their doubles (*Currency arithmetic*) | a rounding within another (`a / 2 * p`); a product whose Currency is past 900 719 925 474 or whose ten-thousandths pass 2^52 on some row (*Guards* below) |
-| `a + b`, `a - b` (chains flattened: `a - (b + c)` is `a - b - c`) | blank only when every term is; a blank term counts as 0; whole + whole whole, + double double, Currency + whole or Currency Currency (exact) | `CASE WHEN a IS NULL AND b IS NULL THEN NULL ELSE COALESCE(a, 0) + COALESCE(-b, 0) END` | Currency + double: the evaluator types it by the double's values (one holding a whole number adds to the Currency exactly, another gives a double), which no static type at the source follows |
+| `a + b`, `a - b` (chains flattened: `a - (b + c)` is `a - b - c`) | blank only when every term is; a blank term counts as 0; whole + whole whole, + double double, Currency + whole or Currency Currency (exact) | `CASE WHEN a IS NULL AND b IS NULL THEN NULL ELSE COALESCE(a, 0) + COALESCE(-b, 0) END` | since 2026-12-31 Currency + double is sent, as the sum of two doubles: the expression has one type, a double, whatever its rows hold |
 | `a / b` (2026-12-09 by a constant, 2026-12-10 by a column or an expression) | a double; blank for a blank `a`; a value divided by a blank or 0 is an infinity (NaN for 0 / 0); a Currency divided by a whole number or a double a Currency, rounded (*Currency arithmetic*); a number divided by a Currency, or Currency by Currency, a double | `(1.0 * (a) / n)` by a constant other than 0, else `(1.0 * (a) / NULLIF(b, 0))`, the double 1.0 first so no source divides whole numbers (PostgreSQL and SQL Server truncate, MySQL and Snowflake give a decimal); a value divided by a blank or 0 is counted by sign (*Infinities* below, 2026-12-12) or by the guard (*Guards* below) | `a / 0`; a visual with a row that divides a value by a blank or 0 where the quotient is a part of the row's value, its dividend a Currency (DAX fails) or its divisor a double or negated (its 0 may be -0, which gives the opposite infinity; no source's SQL shows a zero's sign), or a `MINX` / `MAXX` with a 0 / 0 (SQL has no infinity on every source: PostgreSQL and SQL Server fail on 0, MySQL and Spark give NULL); a Currency past 900 719 925 474, or a rounded quotient past 2^52 ten-thousandths (*Guards*) |
-| `DIVIDE(x, y)`, `DIVIDE(x, y, a)` (2026-12-09; Currency 2026-12-10) | blank (or `a`) when `y` is blank or 0; else blank for a blank `x`; else `x / y`, typed as `/` | `(1.0 * (x) / NULLIF(y, 0))` (NULL for a NULL or 0 `y`, and for a NULL `x`), a Currency `x` as for `/`; with `a`, `CASE WHEN COALESCE(y, 0) = 0 THEN a ELSE … END`; an `a` of another kind than the quotient beside a Currency as *Mixed kinds* below (2026-12-12) | such an `a` within a part of the value, as for `IF` |
-| `IF(c, v)`, `IF(c, v, w)` (2026-12-09) | `c` true: `v`; else `w`, blank without it; a blank condition is false; each row keeps its branch's type | `CASE WHEN c THEN v END`, `CASE WHEN c THEN v ELSE w END` (the conditions below are never NULL); a Currency `v` or `w` beside a value of another kind as *Mixed kinds* below (2026-12-12) | `c` not one of the conditions below (a number, text); a Currency beside another kind within a part of the value (`IF(…) + 1`), negated, or in `MINX` / `MAXX` (*Mixed kinds*) |
-| `SWITCH(TRUE(), c1, v1, …, e)`, `SWITCH(x, n1, v1, …, e)` (2026-12-09) | the first arm whose condition is true, or whose `n` equals `x` (a blank `x` matches no number), else `e`, blank without it | a chain of `CASE WHEN`, each arm of `SWITCH(x, …)` as `x IN (n)` | arms that are not whole numbers (`BLANK()`, text, doubles); a Currency value beside a value of another kind where `IF` keeps it |
+| `DIVIDE(x, y)`, `DIVIDE(x, y, a)` (2026-12-09; Currency 2026-12-10) | blank (or `a`) when `y` is blank or 0; else blank for a blank `x`; else `x / y`, typed as `/` | `(1.0 * (x) / NULLIF(y, 0))` (NULL for a NULL or 0 `y`, and for a NULL `x`), a Currency `x` as for `/`; with `a`, `CASE WHEN COALESCE(y, 0) = 0 THEN a ELSE … END`; an `a` of another kind than the quotient beside a Currency as *Mixed kinds* below | an `a` and a quotient that are a Currency and a double, within a part of the value, negated, or in `MINX` / `MAXX` |
+| `IF(c, v)`, `IF(c, v, w)` (2026-12-09) | `c` true: `v`; else `w`, blank without it; a blank condition is false; each row keeps its branch's type | `CASE WHEN c THEN v END`, `CASE WHEN c THEN v ELSE w END` (the conditions below are never NULL); a Currency `v` or `w` beside a value of another kind as *Mixed kinds* below | `c` not one of the conditions below (a number, text) |
+| `SWITCH(TRUE(), c1, v1, …, e)`, `SWITCH(x, n1, v1, …, e)` (2026-12-09) | the first arm whose condition is true, or whose `n` equals `x` (a blank `x` matches no number), else `e`, blank without it | a chain of `CASE WHEN`, each arm of `SWITCH(x, …)` as `x IN (n)` | arms that are not whole numbers (`BLANK()`, text, doubles) |
 | `x = n`, `<>`, `<`, `<=`, `>`, `>=` in `FILTER` | a blank compares as 0 | `COALESCE(x, 0) op n` (SQL Server and Databricks with `x`'s columns and the constants cast as in a value) | a constant that is not a whole number; `==` of numbers |
-| `t[c] = "x"`, `==`, `<>`, `<`, `<=`, `>`, `>=`, `t[c] IN {"x", "y"}` (2026-12-12; `RELATED(d[c])` too, 2026-12-13) | DAX's text comparison (*Text conditions* below) | `c IN (…)` of the source's values of `c` the evaluator keeps, or `NOT (c IS NOT NULL AND c IN (…))` of those it drops when a blank is kept; since 2026-12-13 the other side when it is shorter, or the runs of either side in the source's binary order as ranges (*Text conditions*) | a column the source does not compare exactly even under an explicit binary collation (a MySQL column outside utf8mb4 or whose collation is unknown, a SQL Server `char` / `varchar` in a code page other than 1252 or UTF-8); lists of both sides and their runs past the 32 parts of a row expression, runs some order of the source would cut (Amazon Redshift: no ranges); since 2026-12-13 two text columns compared with each other are sent as their ranks (*Text conditions*) |
+| `t[d] >= DATE(2026, 1, 1)`, `t[d] < dt"2026-02-01"`, the other operators, the constant on either side (2026-12-31; `RELATED(m[d])` too) | a date compared with a date; a blank is the day 0, 1899-12-30 | `d >= DATE '2026-01-01'` in each source's words, with `OR d IS NULL` where the day 0 passes, `NOT (…)` of the opposite under a `NOT` | two date columns compared with each other; a date with a part that is not constant (`TODAY()`); a source or a column whose filters by date are not sent either; a moment within a day, where the source's column holds days only |
+| `t[c] = "x"`, `==`, `<>`, `<`, `<=`, `>`, `>=`, `t[c] IN {"x", "y"}` (2026-12-12; `RELATED(d[c])` too, 2026-12-13) | DAX's text comparison (*Text conditions* below) | `c IN (…)` of the source's values of `c` the evaluator keeps, or `NOT (c IS NOT NULL AND c IN (…))` of those it drops when a blank is kept; since 2026-12-13 the other side when it is shorter, or the runs of either side in the source's binary order as ranges (*Text conditions*) | a column the source does not compare exactly even under an explicit binary collation (a MySQL column outside utf8mb4 or whose collation is unknown, a SQL Server `char` / `varchar` in a code page other than 1252 or UTF-8); lists of both sides past 1,000 values and their runs past the 32 parts, runs some order of the source would cut (Amazon Redshift: no ranges); since 2026-12-13 two text columns compared with each other are sent as their ranks (*Text conditions*) |
 | `x IN {n1, n2}` | strict: a blank matches no number | `x IN (n1, n2)` (NULL matches nothing); under a `NOT`, `(x IS NOT NULL AND x IN (n1, n2))`, so `NOT` of a blank's list is true as in DAX (SQL's `NOT (NULL IN (…))` is NULL, which `CASE WHEN` takes as false) | a list with `BLANK()` or tuples |
 | `&&`, `AND(a, b)`; `\|\|`, `OR(a, b)`, `NOT(a)`, `NOT a` (2026-12-09 for the last three) | both; either; the opposite (each side a comparison or a list, never blank) | `AND`; `OR`; `NOT` (every condition is two-valued: comparisons of `COALESCE`d sides, lists as above) | a side that is not a comparison, a list or one of these |
 | `SUMX` … `COUNTX` | blanks skipped; `COUNTX` counts the values that are not blank, a count of 0 blank; `AVERAGEX` their sum over their count | `SUM`, `MIN`, `MAX`, `COUNT` of the value (PostgreSQL and MySQL: `CAST(SUM(…) AS bigint)` for whole numbers; SQL Server `COUNT_BIG`) | `PRODUCTX`, `MEDIANX`, … |
@@ -596,26 +766,18 @@ Currency values. The M carrying it is `Currency.From(Number.RoundAwayFromZero(Do
 10000) * d) / 10000)` (`RowExpr::Round` of `RowExpr::Units`). A rounding within another one
 keeps the rows (its SQL writes its operand four times).
 
-*Mixed kinds* (2026-12-12). `IF` / `SWITCH` branches and `DIVIDE`'s alternate and quotient
-that mix a Currency with a whole number or a double give each row its branch's type in the
-evaluator, and `iterate_agg` (`crates/engine/src/preview_eval.rs`) sums or averages the values
-as a Currency (an exact sum; an average rounded half away from zero to 4 places) only when every
-value of the group is a Currency, and as doubles of every value otherwise (a Currency taken as
-its ten-thousandths over 10 000.0). Where those branches are the row's value (the iterator's, or
-a branch of a branch of it), the row expression is bound twice: every row's value as a double,
-the Currency branches as the double of their ten-thousandths over 10 000 (as `/` by a Currency
-does, their range guarded, a rounding's own guards bounding it already), and the Currency rows'
-value alone, the other branches blank (`if not c then v else null` for a blank first branch).
-The grouped query sums and counts both, and the measure on the groups is `IF(SUM(count of
-all) > SUM(count of the Currency rows), SUM(doubles), SUM(Currency))` for `SUMX`, the same
-with each divided by the count of all for `AVERAGEX` (`COUNTX` counts every value as before),
-so a group, a subtotal or a total of Currency values only gets the exact Currency sum or the
-rounded average and any other one the double's. Kept on the rows: a mix within a part of the
-value (`IF(…) + 1`, `x * IF(…)`, `DIVIDE(IF(…), 2)`), whose operation would then depend on each
-row's type; a negated mix (the evaluator's `-` of a Currency 0 is +0, the source's double -0);
-`MINX` / `MAXX` of a mix, whose result keeps the winning row's type in the evaluator, which no
-column of the groups follows. Double sums keep the source's order of additions, as every double
-sum sent does.
+*Mixed kinds* (2026-12-12, one type since 2026-12-31). `IF` and `SWITCH` have one type, whatever the row
+([dax-functions.md](dax-functions.md)): a Currency beside a whole number is a Currency, beside a double a double. The
+branches are sent in that type (`Binder::join`): the whole number as the exact decimal it is, the Currency as the
+double of its ten-thousandths over 10 000, its range guarded. So a mix may stand anywhere: within a sum or a product, negated,
+in `MINX` and `MAXX`.
+
+`DIVIDE(x, y, a)` is the exception where the quotient and `a` are a Currency and a double: each row keeps the type of its own, and `iterate_agg`
+(`crates/engine/src/preview_eval.rs`) sums or averages as a Currency only when every value of the group is one. Such a
+`DIVIDE` is sent only where it is the row's value, not negated, in `SUMX`, `AVERAGEX` and `COUNTX`, bound twice: every value as a double, and the
+Currency rows' alone, the others blank. The measure on the groups is `IF(SUM(count of all) > SUM(count of the Currency
+rows), SUM(doubles), SUM(Currency))`, each divided by the count of all for `AVERAGEX`.
+Double sums keep the source's order of additions, as every double sum sent does.
 
 *Guards* (2026-12-10). A row expression may carry a guard: the M of a row expression that is 1
 for a row the source would not compute as DAX does, sent as a hidden `COUNT(CASE WHEN … THEN 1
@@ -692,7 +854,7 @@ values where it does not (SQL's `IN` never matches a NULL); the texts are litera
 Databricks), as a filter's. The source compares them exactly (SQL Server up to trailing spaces,
 which the model drops too), so each row gets the evaluator's answer. Kept on the rows: values the
 model stores as one that the condition does not treat alike, a value stored empty whose answer
-differs from a blank's (`==`, `IN`), a condition whose lists and runs (below) all pass the 32
+differs from a blank's (`==`, `IN`), a condition whose lists pass 1,000 values and whose runs (below) pass the 32
 parts of a row expression, and every
 column the source does not compare exactly even under an explicit collation (a MySQL column whose
 `information_schema.COLUMNS` query fails; since 2026-12-21 a MySQL column outside utf8mb4 is
@@ -782,24 +944,26 @@ the values it equals. A class's rank is, for an order, the number of classes bel
 evaluator's `<`, consecutive classes held by one column only sharing the lowest of their ranks; for
 `=`, `==` and `<>`, the class's number, all the classes one column holds and the other lacks
 sharing one rank per column. Each column's rank is a `CASE` of lists of its own values, under the
-column's binary collation as a list of *Text conditions* is (`CASE WHEN "a" IS NOT NULL THEN CASE
-WHEN "a" COLLATE "C" IN ('East', 'east', 'East ') THEN 1 ELSE … END ELSE 0 END`, the blank's rank
-for a NULL; the class of most values is the `ELSE` of the values that are not NULL, or, when it is
-shorter, every rank but the blank's is listed and the blank's is the `ELSE`), and the grouped query
-compares the two ranks. The ranks are kept only when comparing them gives the evaluator's answer
+column's binary collation as a list of *Text conditions* is (`CASE WHEN COALESCE("a", '') COLLATE "C" IN
+('East', 'east', 'East ') THEN 1 … ELSE 0 END`; the blank's rank is the `ELSE`), and the grouped query
+compares the two ranks. In M it is `Record.FieldOrDefault([East = 1, …], [a] ?? "", 0)`, one part of the row expression
+whatever the list holds (`RowExpr::Rank`, since 2026-12-31). The ranks are kept only when comparing them gives the evaluator's answer
 for every pair of the two columns' values, the blank on each side included, so each row gets
-DAX's answer whatever the case of its values (`Binder::texts_compared`, `ranked`). Kept on the
-rows, as for one column: a column the source does not compare exactly even under an explicit
+DAX's answer whatever the case of its values (`Binder::texts_compared`, `ranked`).
+
+Past 1,000 values, `=`, `==` and `<>` are still sent where no two values of the columns are equal without being
+the same (`alike_only_when_same`: names that differ by their case only are): the source compares the two columns itself, under a binary collation, a null as the empty text (`COALESCE("a", '') = COALESCE("b", '')`,
+`RowCond::SameTexts`, since 2026-12-31).
+
+Kept on the rows, as for one column: a column the source does not compare exactly even under an explicit
 collation, values the model stores as one that fall in different classes, a value stored empty
-that is not the blank's equal, and ranks past the 32 parts of a row expression (each listed value
-is a part, each rank four more: about 15 distinct values in all, so a column compared with itself
-over the test's eight values keeps the rows). Tests
+that is not the blank's equal, and past 1,000 values an order (`<`, `>=`) or values that are alike. Tests
 `<source>_two_text_columns_compared_are_sent_in_the_group_by` for the five sources (fake servers
 only: Sales[REGION] against `RELATED(Product[REGION])`, `East` equal to `east`, `é` and `É` to `É`, a
 blank equal to a blank; `RELATED(Category[REGION])` against `RELATED(Product[REGION])` with every
 operator, `é` equal to `É`, a blank below every text; under a `NOT`; values equal to the rows',
 each also on a case-insensitive collation under its explicit binary one; Sales[REGION] compared
-with itself, past the cap, reads the rows; on MySQL a latin1 column reads the rows).
+with itself; on MySQL a latin1 column reads the rows).
 
 Not sure, so kept as the source computes them: whole numbers are exact 64-bit integers at the
 source where the engine computes them in doubles (they differ past 2^53; past 2^63 the query
@@ -847,8 +1011,8 @@ visual then reads the rows.
 
 Kept on the rows for these sources too: everything the table above keeps; single-precision
 columns; Snowflake's `NUMBER(38, 0)` (its `INTEGER`) is an exact decimal among BIcraft's source
-types, so two of them multiplied, or one with a `FLOAT`, keep the rows (a `NUMBER` of at most 18
-digits is a whole number and folds). Not sure: Databricks' products of three or more whole
+types; since 2026-12-31 a column the model holds as a whole number is read as one (`Int64.From([c])`, `CAST(c AS
+NUMBER(38, 0))` or the double of it), so its products are sent; so are SQL Server's `decimal(p, 0)` past 18 digits. Not sure: Databricks' products of three or more whole
 columns can pass 38 digits where DAX computes in doubles (a NULL without ANSI mode, so a blank
 where DAX gives a number; only past 10^38).
 
@@ -941,7 +1105,13 @@ Either every range loads and the file is replaced, or nothing changes. Where the
   `INFO.PARTITIONS()` gives the ranges. A project whose TMDL has `policyRange` partitions is read
   the same way.
 
-Real time (`mode: hybrid`) is not applied: the table is listed in `skipped` with the reason.
+**Real time** (`mode: hybrid`). The service queries the rows after the refresh period live, in a DirectQuery partition without
+an end. BIcraft has no live partition beside imported ones: the complete periods are held as above, and the rows after them
+are read at each refresh into a last partition, up to 9999-01-01, never kept from one refresh to the next. The refresh says so
+in `warnings`. The policy stays `hybrid`, so the service makes its own live partition.
+
+`schema: true` reads the columns of such a table from the query its policy holds; when they change, every range is read again.
+A project saved as a PBIX, and a PBIX saved as a project, keep the ranges.
 
 **Unchecked**: the files were not opened in Power BI Desktop nor published; a PBIX whose partitions are
 ranges was read back by BIcraft only; Desktop's own `pollingExpression` text was not compared; the dialog's exact wording in Desktop was not compared.
@@ -1068,8 +1238,10 @@ detail table is read:
   column that maps nothing cannot be checked, G670);
 - the aggregations a visual's conditional formats, error bars and sort read are matched like its
   values, and each field the visual names is read where its value is (2026-12-24);
-- under View as roles the visual reads the detail table (BIcraft does not check that the roles
-  filter both tables yet);
+- under View as roles an aggregation table answers when each filter of a role that reaches the detail table reaches it too, by
+  the keys of the same table, its own key being the Group by of the detail table's, and the filters can be written whole for the
+  source ([how](#groups-under-a-role-2026-12-29)); else the visual reads the detail table, as a `dax.evaluate` query does. A server's
+  readers are answered from the detail table: the aggregation tables are closed to them ([auth.md](../dev/auth.md)) (2026-12-31);
 - while a calculation group has a `noSelectionExpression`, which changes every measure, everything
   reads the detail table (G592).
 

@@ -1,4 +1,4 @@
-//! Members of a period beside those of others, in the plan by blocks (`docs/batch-evaluation.md`, "Members of a period"): how
+//! Members of a period beside those of others, in the plan by blocks (`docs/dev/engine.md`, "Members of a period"): how
 //! many are in `EXCEPT` or `INTERSECT` of the members two filter contexts see, or pass conditions on what each one had before the
 //! cell's days, on its first or last day. Each such table is a set made of others; the store tells the members of every cell from one distinct
 //! count (`preview_eval_batch_members_store.rs`), and no list of the members of a cell is made.

@@ -165,7 +165,7 @@ reads as `long`, and so on).
 | `real` | number | yes |
 | `decimal` | decimal | yes |
 | `string` | text | `==`, `!=` and `in` only (case-sensitive); no order |
-| `datetime` | datetime (milliseconds kept, years 1 to 9999) | no |
+| `datetime` | datetime (to 100 ns, years 1 to 9999) | no |
 | `timespan`, `guid` | text | no |
 | `dynamic` | text (the JSON text) | no |
 
@@ -219,7 +219,7 @@ The token for a cluster is found in this order:
    as given until it expires: BIcraft does not renew a token entered this way.
 2. The cluster's organizational sign-in, `source.sign_in {kind: "kusto", server}`. **BIcraft runs
    this Microsoft Entra sign-in itself** (browser with PKCE, or device code; see
-   [../sign-in.md](../sign-in.md)), with the scope `https://<cluster host>/.default`, and renews
+   [../sign-in.md](../dev/sign-in.md)), with the scope `https://<cluster host>/.default`, and renews
    the token with the refresh token.
 3. `BICRAFT_KUSTO_TOKEN`.
 

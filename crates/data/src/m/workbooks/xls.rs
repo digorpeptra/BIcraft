@@ -15,7 +15,6 @@ use crate::m::lib::source::TableDef;
 const BOF: u16 = 0x0809;
 const EOF: u16 = 0x000A;
 const CONTINUE: u16 = 0x003C;
-const FILE_PASS: u16 = 0x002F;
 const CODE_PAGE: u16 = 0x0042;
 const DATE_1904: u16 = 0x0022;
 const BOUND_SHEET: u16 = 0x0085;
@@ -230,7 +229,7 @@ pub(crate) struct Xls {
 }
 
 pub(super) fn open(bytes: &[u8]) -> Result<(Globals, Xls), Wrong> {
-    let data = if cfb::is_compound(bytes) {
+    let mut data = if cfb::is_compound(bytes) {
         let c = cfb::Compound::open(bytes)?;
         // a workbook protected by a password holds its package in a stream of its own
         // ([MS-OFFCRYPTO] 2.3.4.4)
@@ -252,6 +251,7 @@ pub(super) fn open(bytes: &[u8]) -> Result<(Globals, Xls), Wrong> {
             "a workbook of Excel 4 or older; save it as .xlsx",
         ));
     }
+    super::pass::opened(&mut data)?;
     globals(data)
 }
 
@@ -298,7 +298,6 @@ fn globals(data: Vec<u8>) -> Result<(Globals, Xls), Wrong> {
         while let Some((kind, b)) = r.next()? {
             match kind {
                 EOF => break,
-                FILE_PASS => return Err(Wrong::Locked),
                 CODE_PAGE => {
                     texts.page = match u16_at(b, 0).ok_or(CUT)? {
                         0x8000 => 10000,

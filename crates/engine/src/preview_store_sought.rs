@@ -9,7 +9,7 @@ use bicraft_env::seams::Seam;
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
-use bicraft_vertipaq::system::TextStorage;
+use bicraft_vertipaq::system::{Alike, TextStorage};
 use bicraft_vertipaq::{FEW_CHARACTERS, TextWanted};
 
 use super::{ColData, Key};
@@ -30,9 +30,41 @@ const SHARE: Seam = Seam::new("store::sought::SHARE", if cfg!(test) { 1 << 5 } e
 #[derive(Debug, Default)]
 pub(crate) struct Sought(Mutex<HashMap<String, Option<u32>>>);
 
+/// What the first characters of a text looked for are compared by.
+enum Start<'t> {
+    /// Its ASCII characters before any other: letters that are not ASCII are alike as they are alone.
+    Bytes(&'t [u8]),
+    InLanguage(Alike<'t>),
+}
+
+impl<'t> Start<'t> {
+    /// `None`: its first characters do not tell it.
+    fn of(text: &'t str, keys: &TextStorage) -> Option<Start<'t>> {
+        if keys.by_bytes().is_none() {
+            let alike = keys.wanted(text)?.into_alike()?;
+            return alike.is_told().then_some(Start::InLanguage(alike));
+        }
+        let ascii = text.bytes().take_while(u8::is_ascii).take(FEW_CHARACTERS);
+        let start = text.as_bytes().get(..ascii.count())?;
+        (!start.is_empty()).then_some(Start::Bytes(start))
+    }
+
+    /// Whether a text that starts with `own`, or is it, may be the one looked for.
+    fn may_be_that_of(&self, own: &str) -> bool {
+        match self {
+            Start::Bytes(start) => {
+                let (own, some) = (own.as_bytes(), start.len().min(own.len()));
+                let both = own.get(..some).zip(start.get(..some));
+                some > 0 && both.is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            }
+            Start::InLanguage(alike) => !own.is_empty() && alike.may_start(own),
+        }
+    }
+}
+
 impl ColData {
     /// The first code whose text is `text` as the texts of `keys` are told apart. `None`: not told so (few values, other
-    /// than texts of the file, a language whose texts are alike in more than case, many looked for already).
+    /// than texts of the file, a text whose first letters do not tell it, many looked for already).
     pub fn code_of_text(&self, text: &str, keys: &TextStorage) -> Option<Option<u32>> {
         self.look_for(&[text], keys)?;
         let derived = self.derived.get();
@@ -40,9 +72,8 @@ impl ColData {
         held.get(text).copied()
     }
 
-    /// [`ColData::look_for`] among texts held in memory: their bytes are compared where they are, on every thread; `fold`: the
-    /// case of ASCII letters left out.
-    fn look_in_place(&self, texts: &[&str], fold: bool) -> Option<()> {
+    /// [`ColData::look_for`] among texts held in memory: they are compared where they are, on every thread.
+    fn look_in_place(&self, texts: &[&str], keys: &TextStorage) -> Option<()> {
         let derived = self.derived.get();
         let held = || derived.sought.0.lock().unwrap_or_else(PoisonError::into_inner);
         let mut wanted: Vec<&str> = Vec::new();
@@ -60,7 +91,7 @@ impl ColData {
         if wanted.is_empty() {
             return Some(());
         }
-        let find: Vec<TextWanted<'_>> = wanted.iter().map(|t| TextWanted::new(t, !fold)).collect();
+        let find: Vec<TextWanted<'_>> = wanted.iter().map(|t| keys.wanted(t)).collect::<Option<_>>()?;
         let n = self.values.len();
         // (the first code of each among these)
         let shares = bicraft_scan::pool::map(n.div_ceil(SHARE.get()), |i| {
@@ -91,22 +122,22 @@ impl ColData {
     /// looked for so.
     pub fn look_for(&self, texts: &[&str], keys: &TextStorage) -> Option<()> {
         let n = self.values.len_at_most();
-        let fold = keys.by_bytes().filter(|_| n >= FROM.get())?;
+        if n < FROM.get() {
+            return None;
+        }
         if self.values.in_place() && self.values.texts() {
-            return self.look_in_place(texts, fold);
+            return self.look_in_place(texts, keys);
         }
         let derived = self.derived.get();
         let sought = || derived.sought.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut wanted: Vec<(&str, &[u8], Key)> = Vec::new();
+        let mut wanted: Vec<(&str, Start<'_>, Key)> = Vec::new();
         let held = sought();
         for text in texts {
             if held.contains_key(*text) || wanted.iter().any(|w| w.0 == *text) {
                 continue;
             }
-            // (letters that are not ASCII are alike as they are alone: the characters before them are compared)
-            let ascii = text.bytes().take_while(u8::is_ascii).take(FEW_CHARACTERS);
-            let start = text.as_bytes().get(..ascii.count())?;
-            if start.is_empty() || held.len().saturating_add(wanted.len()) >= MOST {
+            let start = Start::of(text, keys)?;
+            if held.len().saturating_add(wanted.len()) >= MOST {
                 return None;
             }
             wanted.push((*text, start, Key::Related(keys.equivalence_key(text))));
@@ -126,16 +157,10 @@ impl ColData {
             let read = self.values.decoded(codes.clone(), Some(FEW_CHARACTERS))?;
             let mut found = vec![None; wanted.len()];
             for (k, code) in codes.enumerate() {
-                let own = read.text(k).unwrap_or_default().as_bytes();
+                let own = read.text(k).unwrap_or_default();
                 for ((_, start, key), found) in wanted.iter().zip(&mut found) {
-                    let some = start.len().min(own.len());
-                    let same = some > 0
-                        && own
-                            .get(..some)
-                            .zip(start.get(..some))
-                            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
-                    if same
-                        && found.is_none()
+                    if found.is_none()
+                        && start.may_be_that_of(own)
                         && self
                             .values
                             .with(code, |v| Key::related(v, keys).as_ref() == Some(key))
@@ -156,6 +181,18 @@ impl ColData {
         sought().extend(told);
         bicraft_env::timings::mark("column: texts looked for");
         Some(())
+    }
+
+    /// How many texts were looked for so.
+    #[cfg(test)]
+    pub fn sought(&self) -> usize {
+        let derived = self.derived.get();
+        derived
+            .sought
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
     /// As a column nobody looked in.
@@ -195,7 +232,12 @@ mod tests {
         let mut column = GrowingColumn::default();
         column.append_later(Rows::Texts(rows), run).unwrap();
         let column = column.finish(run).unwrap();
-        for keys in [TextStorage::for_culture("en-US", false), TextStorage::exact()] {
+        for keys in [
+            TextStorage::for_culture("en-US", false),
+            TextStorage::for_culture("fr-FR", false),
+            TextStorage::for_culture("tr-TR", false),
+            TextStorage::exact(),
+        ] {
             let data = ColData::of_loaded(column.clone()).unwrap();
             assert!(data.values.in_place());
             let key = |v: &CellValue| Key::related(v, &keys);

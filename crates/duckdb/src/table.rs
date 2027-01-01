@@ -1,5 +1,5 @@
 //! A table's data: its statistics, its row groups, each column's segments and NULL mask, and
-//! the rows deleted since (docs/formats/duckdb.md, *Table data*). Rows come out one row group
+//! the rows deleted since (docs/formats/duckdb.md, *Serialization*). Rows come out one row group
 //! at a time, with the changes a replayed `.wal` made applied.
 //!
 //! Role: parse duckdb table
@@ -637,7 +637,7 @@ const PARALLEL_VALUES: usize = if cfg!(test) { 2 } else { 1 << 16 };
 
 /// The threads that read a row group's columns when its groups are read one after the other.
 fn column_threads() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get().min(32))
+    bicraft_env::threads::processors().min(32)
 }
 
 /// `one(i)` for each `i` in `0..n`, on at most `threads` threads: the results in order, or the error

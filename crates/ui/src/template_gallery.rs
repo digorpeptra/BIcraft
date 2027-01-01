@@ -1,10 +1,11 @@
-//! File › New's report templates (docs/templates.md): a gallery of cards, one per built-in
+//! File › New's report templates (docs/dev/templates.md): a gallery of cards, one per built-in
 //! template (`bicraft_templates`, read here so it shows with no file open), with its first page,
 //! its name and a short description, in the window's language; the category buttons above it
 //! narrow it. Tab reaches the cards, the arrow keys move between them (the focus moves, with
-//! `request_focus`), Enter or Space picks one. Picking one runs `template.new` on the open
-//! document, after asking when it has unsaved changes; with no document open, the desktop opens
-//! the template in a new tab of its own ([`Origin::Template`]).
+//! `request_focus`), Enter or Space picks one. The desktop opens the template picked in a new tab
+//! of its own ([`Origin::Template`]) and leaves the open report as it is; the browser, whose
+//! session is the server's, runs `template.new` on the open document, after asking when it has
+//! unsaved changes.
 //!
 //! Role: create report (ui)
 
@@ -31,11 +32,21 @@ const GAP: f32 = 12.0;
 /// once more, for the catalogue of the other languages. The reports themselves are in English or
 /// French.
 const NAMES: &[(&str, &str, &str)] = &[
+    (
+        "annual-letter",
+        "Letter to shareholders",
+        "Lettre aux actionnaires",
+    ),
+    ("city-air", "City air", "L’air de la ville"),
+    ("coffee", "From the farm to the cup", "De la ferme à la tasse"),
+    ("marathon", "Marathon", "Marathon"),
+    ("museum", "A museum’s season", "La saison d’un musée"),
     ("care", "Hospital operations", "Activité hospitalière"),
     ("cash-flow", "Cash and receivables", "Trésorerie et créances"),
     ("charity", "Donations and grants", "Dons et subventions"),
     ("energy", "Energy and utilities", "Énergie et fluides"),
     ("finance-pnl", "Finance P&L", "Compte de résultat"),
+    ("inspiration", "Inspiration", "Inspiration"),
     (
         "marketing-campaigns",
         "Marketing campaigns",
@@ -55,6 +66,31 @@ const NAMES: &[(&str, &str, &str)] = &[
     ("support", "Customer support", "Support client"),
 ];
 const DESCRIPTIONS: &[(&str, &str, &str)] = &[
+    (
+        "annual-letter",
+        "The year of a company told to those who own it: the result step by step, the regions, the dividend.",
+        "L’année d’une entreprise racontée à ses propriétaires : le résultat étape par étape, les régions, le dividende.",
+    ),
+    (
+        "city-air",
+        "A year of a city’s air: the good days, the bad ones, and what the wind and the cold do to it.",
+        "Un an d’air d’une ville : les bons jours, les mauvais, et ce qu’y font le vent et le froid.",
+    ),
+    (
+        "coffee",
+        "Coffee from eight countries: where it comes from, what is lost on the way and what it tastes of.",
+        "Le café de huit pays : d’où il vient, ce qui se perd en chemin et le goût qu’il a.",
+    ),
+    (
+        "marathon",
+        "Forty thousand runners in one morning: the finish minute by minute, the wall and the districts.",
+        "Quarante mille coureurs en une matinée : l’arrivée minute par minute, le mur et les quartiers.",
+    ),
+    (
+        "museum",
+        "Four exhibitions of a museum: who came, for which one, who came back, and the people behind.",
+        "Quatre expositions d’un musée : qui est venu, pour laquelle, qui est revenu, et l’équipe derrière.",
+    ),
     (
         "care",
         "Emergency arrivals and waits against the four-hour standard, bed occupancy and discharges.",
@@ -79,6 +115,11 @@ const DESCRIPTIONS: &[(&str, &str, &str)] = &[
         "finance-pnl",
         "Profit and loss by account and department, with budget against actual to date.",
         "Compte de résultat par compte et service, avec le budget face au réalisé à date.",
+    ),
+    (
+        "inspiration",
+        "Every visual in its variants, by the question it answers: copy the one you like into your report.",
+        "Chaque visuel et ses variantes, selon la question posée : copiez celle qui vous plaît dans votre rapport.",
     ),
     (
         "marketing-campaigns",
@@ -128,11 +169,13 @@ const DESCRIPTIONS: &[(&str, &str, &str)] = &[
 ];
 /// The names of [`bicraft_templates::CATEGORIES`], for the same reason.
 const CATEGORIES: &[(&str, &str, &str)] = &[
+    ("showcase", "Showcase", "Vitrine"),
     ("sales", "Sales and marketing", "Ventes et marketing"),
     ("finance", "Finance", "Finance"),
     ("operations", "Operations", "Opérations"),
     ("people", "People", "Ressources humaines"),
     ("public", "Public and non-profit", "Public et associatif"),
+    ("ideas", "Ideas", "Idées"),
 ];
 
 /// The text of `id` in one of the lists above.
@@ -337,25 +380,25 @@ fn texture(ctx: &egui::Context, id: &str, lang: bicraft_templates::Lang) -> Opti
     Some(t)
 }
 
-/// A card picked: the template replaces the open document (asked first when it has unsaved
-/// changes), or, with none open, opens in a new tab where the shell runs sessions of its own.
+/// A card picked: the template opens in a new tab where the shell runs sessions of its own; it
+/// replaces the open document elsewhere (asked first when it has unsaved changes).
 pub fn pick(app: &mut App, id: &str, name: &str) {
+    if app.shell.pick_folder.is_some() {
+        let lang = app.ui_tag.clone();
+        let name = free_name(app, name);
+        app.open_origin(Origin::Template {
+            id: id.to_string(),
+            name,
+            lang,
+        });
+        return;
+    }
     if !app.has_doc() {
-        if app.shell.pick_folder.is_some() {
-            let lang = app.ui_tag.clone();
-            app.open_origin(Origin::Template {
-                id: id.to_string(),
-                name: name.to_string(),
-                lang,
-            });
-            app.close_backstage_now = true;
-        } else {
-            app.error = Some(
-                app.lang
-                    .t("Open a file first.", "Ouvrez d'abord un fichier.")
-                    .to_string(),
-            );
-        }
+        app.error = Some(
+            app.lang
+                .t("Open a file first.", "Ouvrez d'abord un fichier.")
+                .to_string(),
+        );
         return;
     }
     let dirty = app.doc_tabs().0.get(app.active_doc()).is_some_and(|d| d.1);
@@ -367,6 +410,19 @@ pub fn pick(app: &mut App, id: &str, name: &str) {
     } else {
         create(app, id);
     }
+}
+
+/// `name`, or `name (2)`, `name (3)`… when a tab has it: a template picked twice is two reports.
+fn free_name(app: &App, name: &str) -> String {
+    let tabs = app.doc_tabs().0;
+    let taken = |n: &str| tabs.iter().any(|t| t.0 == n);
+    if !taken(name) {
+        return name.to_string();
+    }
+    (2..=tabs.len().saturating_add(2))
+        .map(|i| format!("{name} ({i})"))
+        .find(|n| !taken(n))
+        .unwrap_or_else(|| name.to_string())
 }
 
 /// Runs `template.new` on the open document, in the window's language.

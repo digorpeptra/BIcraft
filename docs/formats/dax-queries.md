@@ -35,8 +35,14 @@ been seen as `version`.
 Learn lists the folder among those a project "can include": it is optional, and a project
 without it opens with no saved query.
 
+A report connected live to a published model has no semantic model folder in its project: the tabs are then in
+`<Name>.Report/DAXQueries/`, the same files (Microsoft Learn, "DAX query view", *Save and share DAX queries*,
+`learn.microsoft.com/power-bi/transform-model/dax-query-view`, read on 2026-12-31). No project Desktop saved so was read.
+
 ## What BIcraft does
 
+- The folder is the semantic model's; that of the report when the project has no semantic model. A report beside its
+  own model may have a `DAXQueries/` too, that of its live connection: it is left as it is and not shown.
 - `file.open` of a project reads the `.dax` files directly in `DAXQueries/` (not its sub-folders),
   decoded as text (a BOM is dropped), in `tabOrder`'s order, then the files it does not name by
   name; `defaultTab` when it names one of them. A missing or non-object settings file is no
@@ -59,7 +65,6 @@ without it opens with no saved query.
 
 - A PBIX or PBIT: no public description says where a package keeps the DAX query view's tabs,
   so BIcraft keeps them for the session and says so when it saves (docs/gaps.md G81).
-- A thin report's `<Name>.Report/DAXQueries/` (queries over a remote model) is not read.
 - Desktop's own rules for tab names are not known.
 
 ## Desktop answers (2026-11-23, Power BI Desktop 2.159.1231.0, Store edition)

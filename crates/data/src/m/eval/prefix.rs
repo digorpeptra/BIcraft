@@ -5,9 +5,9 @@
 //! "Keep top rows" step, the navigator's type detection) evaluates `<step>` through
 //! [`Interp::eval_prefix`]: the steps whose first rows depend only on their input's first rows
 //! (adding or converting columns, renaming, removing, promoting headers, skipping, filling down,
-//! splitting into named columns, expanding, appending tables, `Csv.Document`, `Parquet.Document` (the first row groups), `Table.FromColumns` of `List.Numbers` / `List.Transform` lists) are run on
+//! splitting into named columns, expanding, appending tables, `Csv.Document`, `Parquet.Document` (the first row groups), `DeltaLake.Table` (the first files), `Table.FromColumns` of `List.Numbers` / `List.Transform` lists) are run on
 //! the first rows of their input only, a filter, a removal of duplicates, an unpivot and a join by its
-//! left rows on a few more and on everything when those do not give enough rows; anything else is evaluated in full and cut. The rows given are the
+//! left rows on a few more and on everything when those do not give enough rows, as is a grouping of rows that follow one another (`GroupKind.Local`); anything else is evaluated in full and cut. The rows given are the
 //! first rows of the full evaluation; an error the full evaluation would raise on a later row is
 //! not raised (Power Query's editor does not read those rows either).
 //!
@@ -297,6 +297,13 @@ impl Interp {
 
     /// `e` evaluated in full, then cut to its first `n` rows or items.
     fn whole(&mut self, e: &Expr, env: &super::Env, n: usize, shape: Shape) -> Res<(Value, bool)> {
+        // what large files make is not held to show its first rows
+        if shape == Shape::Table
+            && matches!(e, Expr::Call(..))
+            && let Some(first) = self.first_in_pieces(e, env, n, None)?
+        {
+            return Ok(first);
+        }
         let v = self.eval_whole(e, env)?;
         // the whole value of the binding being read for its first rows (`in_slot_carried`)
         if let Some((at, kept @ None)) = &mut self.whole_of
@@ -375,9 +382,9 @@ impl Interp {
                 return Ok((self.call(&f, vals)?, all));
             }
         }
-        // a CSV file's rows go through the steps before the sort region by region, into the
-        // heap, so a file larger than the byte cap still previews (G140)
-        if let Some((v, all)) = super::stream::first_rows(self, t, env, crit, n)? {
+        // the rows of large files go through the steps before the sort a piece at a time, the best kept, so a
+        // file larger than the byte cap still previews (G140, G1074)
+        if let Some((v, all)) = self.first_in_pieces(t, env, n, Some(crit))? {
             return Ok((v, all));
         }
         match self.eval(t, env)? {
@@ -593,6 +600,20 @@ impl Interp {
                     tried = tried.saturating_mul(FILTER_GROWTH);
                 }
             }
+            // groups of rows that follow one another: the first ones are whole once another has started (any
+            // other grouping, and a pivot, may find a row of its first group at the end of the table)
+            ("Table.Group", [t, rest @ ..]) if rest.len() >= 3 && !self.exact_only() => {
+                let rest = self.args(rest, env)?;
+                match rest.get(2) {
+                    Some(Value::Number(kind)) if kind.f() == 0.0 => {
+                        let more = n.saturating_add(1);
+                        let (out, all) = self.enough_rows(f, t, &rest, (env, first_tried(more)), more, e)?;
+                        let few = rows(&out).is_some_and(|r| r <= n);
+                        Ok((self.cut(out, n, Shape::Table)?.0, all && few))
+                    }
+                    _ => self.whole(e, env, n, Shape::Table),
+                }
+            }
             ("Table.NestedJoin" | "Table.Join", [t, rest @ ..]) if !self.exact_only() => {
                 let rest = self.args(rest, env)?;
                 // the kind follows the name of the nested column
@@ -622,7 +643,7 @@ impl Interp {
                 vals.extend(self.args(rest, env)?);
                 Ok((self.call(f, vals)?, all))
             }
-            ("Csv.Document" | "Parquet.Document", _) => {
+            ("Csv.Document" | "Parquet.Document" | "DeltaLake.Table", _) => {
                 let vals = self.args(args, env)?;
                 self.row_hint = Some(n);
                 let r = self.call(f, vals);

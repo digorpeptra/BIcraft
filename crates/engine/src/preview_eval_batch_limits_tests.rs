@@ -19,12 +19,12 @@ use super::tests::{as_the_reference, by_blocks};
 use crate::Session;
 use crate::preview::store::{Codes, ColData, Derived};
 
-fn run(s: &mut Session, id: &str, p: serde_json::Value) {
+pub(super) fn run(s: &mut Session, id: &str, p: serde_json::Value) {
     s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
 }
 
 /// A column of the values `values` after a blank, `codes` telling which each row holds, stored as a load leaves it.
-fn column(values: impl Iterator<Item = CellValue>, codes: Vec<u32>) -> ColData {
+pub(super) fn column(values: impl Iterator<Item = CellValue>, codes: Vec<u32>) -> ColData {
     let values: Vec<CellValue> = std::iter::once(CellValue::Null).chain(values).collect();
     let plain = ColData {
         codes: Codes::Plain(codes),
@@ -38,17 +38,21 @@ fn column(values: impl Iterator<Item = CellValue>, codes: Vec<u32>) -> ColData {
 }
 
 /// `rows` codes of `n` values, none blank, in no order.
-fn drawn(r: &mut Rng, rows: usize, n: usize) -> Vec<u32> {
+pub(super) fn drawn(r: &mut Rng, rows: usize, n: usize) -> Vec<u32> {
     (0..rows).map(|_| 1 + r.below(n as u64) as u32).collect()
 }
 
 /// `rows` sales of `rows / 10` customers, 5,000 products and 1,500 days: amounts and weights nearly all different, notes that
 /// a fifth of the rows have of their own.
 fn sales(rows: usize) -> Session {
+    sales_of(rows, (rows / 10).max(10), 5_000)
+}
+
+/// [`sales`] of so many customers and products.
+fn sales_of(rows: usize, customers: usize, products: usize) -> Session {
     let mut r = Rng(0x1060);
     let mut s = Session::new();
     run(&mut s, "model.new", json!({"name": "Large", "culture": "en-US"}));
-    let customers = (rows / 10).max(10);
     let tables: [(&str, &[(&str, &str)]); 3] = [
         ("Cust", &[("Key", "int64"), ("City", "string")]),
         ("Prod", &[("Key", "int64"), ("Kind", "string")]),
@@ -87,7 +91,7 @@ fn sales(rows: usize) -> Session {
     let whole = |n: usize| (0..n as i64).map(CellValue::Int);
     let text = |p: &'static str, n: usize| (0..n).map(move |k| CellValue::Text(format!("{p}{k}")));
     let turn = |rows: usize, n: usize| (0..rows).map(|k| 1 + (k % n) as u32).collect::<Vec<u32>>();
-    let dims = [("Cust", customers, "city ", 700), ("Prod", 5_000, "kind ", 40)];
+    let dims = [("Cust", customers, "city ", 700), ("Prod", products, "kind ", 40)];
     for (name, n, prefix, kinds) in dims {
         let second = if name == "Cust" { "City" } else { "Kind" };
         let cols = vec![
@@ -104,7 +108,10 @@ fn sales(rows: usize) -> Session {
             "Cust".into(),
             column(whole(customers), drawn(&mut r, rows, customers)),
         ),
-        ("Prod".into(), column(whole(5_000), drawn(&mut r, rows, 5_000))),
+        (
+            "Prod".into(),
+            column(whole(products), drawn(&mut r, rows, products)),
+        ),
         ("Day".into(), column(whole(1_500), drawn(&mut r, rows, 1_500))),
         ("Qty".into(), column(whole(20), drawn(&mut r, rows, 20))),
         ("Amount".into(), column(amounts, drawn(&mut r, rows, many))),
@@ -275,7 +282,192 @@ fn at_full_size() {
 }
 
 /// The answers of `q` by the plan, by the engine as it is and by the general evaluator, which are one.
-fn alike(s: &mut Session, q: &str) -> serde_json::Value {
+/// What each of many members asks of the others: `{K}` is the column of the members.
+const MEMBERS: &[(&str, &str)] = &[
+    (
+        "rank",
+        "SUMX(ADDCOLUMNS(VALUES({K}), \"r\", RANKX(ALL({K}), [Net])), [r])",
+    ),
+    (
+        "rank, dense",
+        "SUMX(VALUES({K}), RANKX(ALL({K}), [Net] * 2, , ASC, DENSE))",
+    ),
+    ("rank of rows", "SUMX(ALL(Cust), RANKX(ALL(Cust), [Net]))"),
+    (
+        "rank of some",
+        "SUMX(VALUES({K}), RANKX(FILTER(ALL({K}), [Net] > 100), [Net]))",
+    ),
+    (
+        "five before, variable",
+        "SUMX(VALUES({K}), VAR c = {K} RETURN CALCULATE([Net], FILTER(ALL({K}), {K} >= c - 5 && {K} < c)))",
+    ),
+    (
+        "five before, MAX",
+        "SUMX(VALUES({K}), CALCULATE(VAR c = MAX({K}) RETURN CALCULATE([Net], FILTER(ALL({K}), {K} >= c - 5 && {K} < c))))",
+    ),
+    (
+        "five before, conditions",
+        "SUMX(VALUES({K}), VAR c = {K} RETURN CALCULATE([Net], {K} >= c - 5, {K} < c))",
+    ),
+    (
+        "five before, EARLIER",
+        "SUMX(VALUES({K}), SUMX(FILTER(ALL({K}), {K} >= EARLIER({K}) - 5 && {K} < EARLIER({K})), [Net]))",
+    ),
+    (
+        "five before, TOPN",
+        "SUMX(VALUES({K}), VAR c = {K} RETURN CALCULATE([Net], TOPN(5, FILTER(ALL({K}), {K} < c), {K}, DESC)))",
+    ),
+    (
+        "five before, WINDOW",
+        "SUMX(VALUES({K}), CALCULATE([Net], WINDOW(-5, REL, -1, REL, ALL({K}), ORDERBY({K}))))",
+    ),
+    (
+        "all before",
+        "SUMX(VALUES({K}), VAR c = {K} RETURN CALCULATE([Net], FILTER(ALL({K}), {K} <= c)))",
+    ),
+    (
+        "all before, WINDOW",
+        "SUMX(VALUES({K}), CALCULATE([Net], WINDOW(1, ABS, 0, REL, ALL({K}), ORDERBY({K}))))",
+    ),
+    (
+        "all before, average",
+        "SUMX(VALUES({K}), VAR c = {K} RETURN AVERAGEX(FILTER(ALL({K}), {K} <= c), [Net]))",
+    ),
+    (
+        "greatest of a tenth",
+        "SUMX(VALUES({K}), VAR c = {K} RETURN MAXX(FILTER(ALL({K}), {K} <= c && {K} > c - {T}), [Net]))",
+    ),
+    (
+        "last day of a tenth",
+        "SUMX(VALUES({K}), VAR c = {K} RETURN CALCULATE(MAX(Sales[Day]), FILTER(ALL({K}), {K} <= c && {K} > c - {T})))",
+    ),
+    (
+        "count of a tenth",
+        "SUMX(VALUES({K}), VAR c = {K} RETURN COUNTROWS(FILTER(ALL({K}), {K} <= c && {K} > c - {T})))",
+    ),
+    (
+        "sum of the larger",
+        "SUMX(VALUES({K}), VAR m = [Net] RETURN CALCULATE([Net], FILTER(ALL({K}), [Net] >= m)))",
+    ),
+    (
+        "sum of the larger, SUMX",
+        "SUMX(VALUES({K}), VAR m = [Net] RETURN SUMX(FILTER(ALL({K}), [Net] >= m), [Net]))",
+    ),
+    (
+        "sum of the near",
+        "SUMX(VALUES({K}), VAR m = [Net] RETURN SUMX(FILTER(ALL({K}), [Net] >= m && [Net] < m + 1), [Net]))",
+    ),
+];
+
+/// Joins of each of many products with the rows of the facts.
+const PRODUCTS: &[(&str, &str)] = &[
+    (
+        "rows joined, a filter",
+        "SUMX(VALUES(Prod[Key]), CALCULATE([Net], NATURALINNERJOIN(Sales, Prod)))",
+    ),
+    (
+        "pairs kept, a filter",
+        "SUMX(VALUES(Prod[Key]), CALCULATE([Net], FILTER(CROSSJOIN(VALUES(Prod[Key]), VALUES(Sales[Qty])), MOD(Prod[Key] + Sales[Qty], 2) = 0)))",
+    ),
+    (
+        "pairs of rows, a filter",
+        "SUMX(VALUES(Prod[Key]), CALCULATE([Net], FILTER(SUMMARIZE(Sales, Prod[Key], Sales[Day]), Sales[Day] > 700)))",
+    ),
+    (
+        "rows kept by a measure",
+        "SUMX(VALUES(Prod[Key]), CALCULATE([Net], FILTER(Sales, [Net] > 1)))",
+    ),
+    // (the same in the cells of each product, whose tables differ)
+    (
+        "by cell, rows joined",
+        "SUMX(VALUES(Prod[Key]), CALCULATE(CALCULATE([Net], NATURALINNERJOIN(Sales, Prod))))",
+    ),
+    (
+        "by cell, pairs kept",
+        "SUMX(VALUES(Prod[Key]), CALCULATE(CALCULATE([Net], FILTER(CROSSJOIN(VALUES(Prod[Key]), VALUES(Sales[Qty])), MOD(Prod[Key] + Sales[Qty], 2) = 0))))",
+    ),
+    (
+        "by cell, pairs of rows",
+        "SUMX(VALUES(Prod[Key]), CALCULATE(CALCULATE([Net], FILTER(SUMMARIZE(Sales, Prod[Key], Sales[Day]), Sales[Day] > 700))))",
+    ),
+    (
+        "by cell, all rows by a measure",
+        "SUMX(VALUES(Prod[Key]), CALCULATE(CALCULATE([Net], FILTER(ALL(Sales), [Net] > 1))))",
+    ),
+    (
+        "by cell, rows by a measure",
+        "SUMX(VALUES(Prod[Key]), CALCULATE(CALCULATE([Net], FILTER(Sales, [Net] > 1))))",
+    ),
+    (
+        "a line for each",
+        "SUMX(VALUES(Prod[Key]), MAXX(LINESTX(ALL(Prod[Key]), [Net], Prod[Key]), [Slope1]))",
+    ),
+    (
+        "a line of all but it",
+        "SUMX(VALUES(Prod[Key]), VAR c = Prod[Key] RETURN MAXX(LINESTX(FILTER(ALL(Prod[Key]), Prod[Key] <> c), [Net], Prod[Key]), [Slope1]))",
+    ),
+];
+
+/// How the time of each question of [`MEMBERS`] and [`PRODUCTS`] grows with the members, on 1 and all threads, with the MiB it
+/// says it held. `BICRAFT_LARGE_MEMBERS` gives the numbers of members (`1000 10000`), ten rows each and `BICRAFT_LARGE_ROWS` at
+/// least; `BICRAFT_LARGE_SECONDS` stops each answer, and a question once stopped is not asked of more members.
+#[test]
+#[ignore = "a tool: run by name, in release, with BICRAFT_REAL_LIMITS=1 at the build"]
+fn by_members() {
+    let least = var("BICRAFT_LARGE_ROWS", 1_000_000) as usize;
+    let ms = var("BICRAFT_LARGE_SECONDS", 5) * 1000;
+    let only = std::env::var("BICRAFT_LARGE_ONLY").unwrap_or_default();
+    let sizes = std::env::var("BICRAFT_LARGE_MEMBERS").unwrap_or_else(|_| "1000 10000 100000 1000000".into());
+    let pool: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
+    pool.set_limit(Some(64 << 30));
+    let mut stopped = std::collections::HashSet::new();
+    for size in sizes.split_whitespace().map(|n| n.parse::<usize>().unwrap()) {
+        let rows = least.max(size * 10);
+        println!("{size} members, {rows} rows: ms on 1 thread and on all, MiB counted, the answer");
+        let mut s = sales_of(rows, size, size);
+        s.preview.lock().memory.pool = Some(pool);
+        for (name, q) in MEMBERS.iter().chain(PRODUCTS).filter(|(n, _)| n.contains(&only)) {
+            if stopped.contains(name) {
+                continue;
+            }
+            let q = q
+                .replace("{K}", "Sales[Cust]")
+                .replace("{T}", &(size / 10).to_string());
+            let mut ask = |threads: usize| {
+                s.execute("dax.clear_cache", &json!({})).unwrap();
+                pool.reset_peak();
+                let counted = pool.stats().used;
+                let p = json!({"query": format!("EVALUATE ROW(\"a\", {q})"), "timeout_ms": ms});
+                set_by_blocks(true);
+                let from = Instant::now();
+                bicraft_scan::set_threads(Some(threads));
+                let a = s.execute("dax.evaluate", &p);
+                bicraft_scan::set_threads(None);
+                let took = from.elapsed().as_secs_f64() * 1e3;
+                set_by_blocks(false);
+                (a, took, pool.stats().peak.saturating_sub(counted) >> 20)
+            };
+            let all = std::thread::available_parallelism().map_or(1, |n| n.get());
+            super::run::single_hits();
+            ask(all).0.ok();
+            // (why some rows were asked one by one)
+            let alone = super::run::single_hits();
+            let (a, many, held) = ask(all);
+            let one = ask(1).1;
+            let end = match &a {
+                Ok(v) => v["results"][0]["rows"][0].to_string(),
+                Err(e) => {
+                    stopped.insert(name);
+                    e.clone()
+                }
+            };
+            let end: String = end.chars().take(60).collect();
+            println!("{name:<26} {one:>9.1} {many:>9.1} {held:>6}  {end}  {alone:?}");
+        }
+    }
+}
+
+pub(super) fn alike(s: &mut Session, q: &str) -> serde_json::Value {
     let q = format!("EVALUATE {q}");
     let (got, why) = by_blocks(s, &q);
     assert_eq!(why, None, "{q}");

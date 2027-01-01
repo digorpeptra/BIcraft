@@ -746,6 +746,15 @@ impl Source for Db2Source {
         true
     }
 
+    /// Db2's own dialect only.
+    fn folds_having(&self) -> bool {
+        self.flavor == Flavor::Db2
+    }
+
+    fn folds_not(&self) -> bool {
+        self.folds_group()
+    }
+
     fn folds_products(&self) -> bool {
         true
     }

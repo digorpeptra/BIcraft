@@ -1,4 +1,4 @@
-//! The storage engine's micro-bench and exactness tests (`docs/storage-engine.md`): the star
+//! The storage engine's micro-bench and exactness tests (`docs/dev/engine.md`, "Micro-benches"): the star
 //! schema of the engine bench (`xtask/src/engine_bench.rs`, same generator) built in memory,
 //! columns put straight into the preview cache (no file, no CSV, no Desktop), and the bench's
 //! queries plus edge cases run with the storage engine and with the reference evaluator (the
@@ -683,6 +683,7 @@ fn a_column_holding_nan_has_a_largest_number() {
 #[test]
 fn columns_of_one_dimension_are_numbered_together() {
     use super::storage::fused::{fused_groupings, set_most_groups};
+    use bicraft_env::seams::{Draw, with};
     let mut s = star_with(4_000, true, true);
     let by = "Produit[Produit], Produit[SousCategorie], Produit[PrixCatalogue]";
     for (items, scans) in [
@@ -700,7 +701,9 @@ fn columns_of_one_dimension_are_numbered_together() {
         s.execute("dax.clear_cache", &json!({})).unwrap();
         let before = fused_groupings();
         set_most_groups(Some(3_000));
-        let got = evaluate(&mut s, &q, true);
+        // (the groups of the dimension's own columns, so few, are not made in one reading of its rows)
+        let numbered = Draw::one("batch::firsts::LEAST", usize::MAX);
+        let got = with(Some(std::sync::Arc::new(numbered)), || evaluate(&mut s, &q, true));
         set_most_groups(None);
         assert!(same(&reference, &got.unwrap()), "{q}");
         assert!(
@@ -852,6 +855,25 @@ fn a_slicers_condition_is_kept_for_the_next_query() {
     assert_eq!(conditions_made() - before, 1);
 }
 
+/// A query with a table of its own works a condition on texts out once, though nothing of it is kept for the next (G836).
+#[test]
+fn a_query_with_its_own_table_finds_its_own_conditions() {
+    let _evaluator = crate::preview::by_evaluator();
+    use super::pred::conditions_made;
+    let (mut s, mut apart) = (star_with(4_000, true, true), star_with(4_000, true, true));
+    let slicer = "FILTER(KEEPFILTERS(VALUES(Produit[Produit])), SEARCH(\"1\", Produit[Produit], 1, 0) >= 1)";
+    let q = format!(
+        "DEFINE TABLE Own = ROW(\"x\", 1) EVALUATE ROW(\"v\", CALCULATE([CA], {slicer}), \"n\", CALCULATE(COUNTROWS(Ventes), {slicer}))"
+    );
+    let reference = evaluate(&mut apart, &q, false).unwrap();
+    for _ in 0..2 {
+        let before = conditions_made();
+        let got = evaluate(&mut s, &q, true).unwrap();
+        assert!(same(&reference, &got), "{got}");
+        assert_eq!(conditions_made() - before, 1);
+    }
+}
+
 /// A deviation of a Currency column of many values is the one of its values taken one by one, by group and in
 /// all, rows without a value and groups of one row among them.
 #[test]
@@ -986,6 +1008,12 @@ fn a_blank_in_an_imported_column_leaves_its_values_their_own_keys() {
 /// their file or written out, and those with accents alone: the same rows.
 #[test]
 fn a_text_is_looked_for_in_many_at_once() {
+    for culture in ["en-US", "fr-FR", "tr-TR"] {
+        a_text_is_looked_for_in(culture);
+    }
+}
+
+fn a_text_is_looked_for_in(culture: &str) {
     use super::pred::SEARCHED_TOGETHER;
     let dir = crate::tempdir::TempDir::new("slicers-whole");
     let path = dir.join("m.pbix").display().to_string();
@@ -1011,7 +1039,7 @@ fn a_text_is_looked_for_in_many_at_once() {
     );
     let mut s = Session::new();
     for (id, p) in [
-        ("model.new", json!({"name": "M", "culture": "en-US"})),
+        ("model.new", json!({"name": "M", "culture": culture})),
         ("table.import", json!({"name": "T", "m": m})),
         ("report.new", json!({})),
         ("file.save_as", json!({"path": path})),

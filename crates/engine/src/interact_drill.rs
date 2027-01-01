@@ -1,5 +1,5 @@
 //! The reader's drill, matrix expansion, drillthrough and report-page tooltips
-//! (`docs/view-snapshot.md`, "Drill, drillthrough and page tooltips"). Like the rest of the
+//! (`docs/dev/interface.md`, "The state of a drill, a drillthrough and a page tooltip"). Like the rest of the
 //! interaction state, nothing here reaches the files on its own: the state is applied to the
 //! derived reports of [`Interactions::effective`] with the fields Power BI Desktop writes when it
 //! saves a drilled visual (the projections' `active` flags, `filterConfig` containers with
@@ -1185,6 +1185,15 @@ pub(crate) fn matrix(
             .collect();
         if path.is_empty() || path.iter().any(|x| x.is_array() || x.is_object()) {
             return Err("`path` must hold 1 or more values (numbers, text, booleans, null)".into());
+        }
+        // a long identifier comes as its digits from a page of JavaScript
+        let from = if path.len() > above.len() && !above.is_empty() {
+            0
+        } else {
+            d.top
+        };
+        for (x, l) in path.iter_mut().zip(d.hier.levels.iter().skip(from)) {
+            *x = super::whole_value(x.take(), l.ty);
         }
         // a path from the rows shown starts with the parent rows' values
         if !above.is_empty() {

@@ -1,5 +1,5 @@
 //! `cargo xtask concurrency-bench`: parallel reads on one workspace of `bicraft-cli serve`
-//! (`docs/web-deployment.md`, "Concurrency on one workspace"; `docs/benchmarks.md`).
+//! (`docs/dev/web-deployment.md`, "Concurrency on one workspace"; `docs/dev/benches.md`).
 //!
 //! On a PBIX of the engine bench (`engine-bench gen`, e.g. 10 M rows), for each query: N
 //! identical `evaluate_dax_query` calls sent at once to one workspace, with the reads

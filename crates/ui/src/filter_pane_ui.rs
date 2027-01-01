@@ -50,6 +50,7 @@ enum Ctl {
     Color,
     Percent,
     Size,
+    Width,
     Switch,
     Font,
 }
@@ -109,6 +110,7 @@ const PANE_ROWS: &[Row] = &[
         "Checkbox and Apply colour",
         "Couleur des cases et d'Appliquer",
     ),
+    ("width", Ctl::Width, "Width", "Largeur"),
 ];
 
 const CARD_ROWS: &[Row] = &[
@@ -159,6 +161,8 @@ pub struct Style {
     pub header_size: Option<f32>,
     pub search_size: Option<f32>,
     pub text_size: Option<f32>,
+    /// The pane's width, within what a pane of the app may have ([`crate::prefs::PANE_WIDTHS`]).
+    pub width: Option<f32>,
 }
 
 /// The Filters pane's style: the pane's, the available cards' and the applied cards'.
@@ -202,6 +206,11 @@ pub fn style_of(v: Option<&Value>) -> Style {
         header_size: size(v.get("header_size")),
         search_size: size(v.get("search_text_size")),
         text_size: size(v.get("text_size")),
+        width: v
+            .get("width")
+            .and_then(Value::as_f64)
+            .filter(|x| x.is_finite())
+            .map(|x| crate::prefs::pane_width(x as f32)),
     }
 }
 
@@ -615,11 +624,16 @@ fn control(
                 .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, name));
             picked.map(|f| json!(f))
         }
-        Ctl::Percent | Ctl::Size => {
-            let (lo, hi, def) = if ctl == Ctl::Percent {
-                (0.0, 100.0, 0.0)
-            } else {
-                (6.0, 72.0, 10.0)
+        Ctl::Percent | Ctl::Size | Ctl::Width => {
+            let (lo, hi, def) = match ctl {
+                Ctl::Percent => (0.0, 100.0, 0.0),
+                // the widths the command takes
+                Ctl::Width => (
+                    100.0,
+                    1000.0,
+                    f64::from(crate::prefs::PanePrefs::default().filters_width),
+                ),
+                _ => (6.0, 72.0, 10.0),
             };
             let now = cur
                 .as_f64()

@@ -105,7 +105,7 @@ pub(crate) fn path(names: &[String]) -> String {
 fn literal(st: &mut Statement, v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
-        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) => {
+        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) | Literal::Fraction { .. } => {
             return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into());
         }
         Literal::Int(n) => st.bind("FIXED", n.to_string()).to_string(),
@@ -151,6 +151,7 @@ fn group_list(st: &mut Statement, g: &Grouping, columns: &[RemoteColumn]) -> Res
     // a row expression's texts are bound, the select list being the first text bound
     let st = std::cell::RefCell::new(st);
     let text = |t: &str| literal(&mut st.borrow_mut(), &Literal::Text(t.to_string()));
+    let date = |v: &Literal| literal(&mut st.borrow_mut(), v);
     let mut items: Vec<String> = g
         .keys
         .iter()
@@ -188,6 +189,10 @@ fn group_list(st: &mut Statement, g: &Grouping, columns: &[RemoteColumn]) -> Res
                     function: &|f| f,
                     text: &text,
                     text_column: &|c: &RemoteColumn| sql_text::key(&**st.borrow(), c),
+                    date: &date,
+                    date_column: &|c: &RemoteColumn| ident(&c.name),
+                    nan: "",
+                    wide_int: "",
                 };
                 format!("{}({})", f.sql(), e.sql(kind, columns, &w)?)
             }

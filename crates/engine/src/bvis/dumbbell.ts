@@ -12,6 +12,7 @@ import { shift } from "./runtime/direction";
 import { SCALE, legendIn, nameIn } from "./runtime/room";
 import { LEFT, SEEN, SIDE, View, shiftBar } from "./runtime/scroll";
 import { PLACES, aside, placed, sideLegend, sideWidth } from "./runtime/side_legend";
+import { Item } from "./runtime/zones";
 
 /** Most rows in view, and the least pixels each one takes: the others scroll. A slope chart, whose lines share one room, draws the first of them. */
 export const MAX_ROWS = 200;
@@ -134,7 +135,7 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const c = colorsOf(o, k);
     const tl = textAt(o, "labels", slopeMode ? k.tick : k.value, k.label);
     const labels = shownOr(tl, optFlag(o, "labels", "show", true));
-    const tt: Texts = { l: tl, x: textAt(o, "x", k.name, k.label), y: textAt(o, "y", k.tick, k.text), g: textAt(o, "legend", k.name, k.text), lang: langIn(d), axis: axisOf(o), lines: linesOf(o, k), xt: titleWithin(titleOf(o, "xTitle", "x", k, namesOf(d, ["category"]), false), h), yt: titleWithin(titleOf(o, "yTitle", "y", k, namesOf(d, VALUES), false), h), at: legendIn(placed(legendAt(o), turnedOptions(o, d.locale)), w, h), title: optFlag(o, "legend", "showTitle", false) ? legendTitleText(o) : "", first: legendFirst(o ? o.$legendFirst : 0) };
+    const tt: Texts = { l: tl, x: textAt(o, "x", k.name, k.label), y: textAt(o, "y", k.tick, k.text), g: textAt(o, "legend", k.name, k.text), lang: langIn(d), axis: axisOf(o), lines: linesOf(o, k), xt: titleWithin(titleOf(o, "xTitle", "x", k, namesOf(d, ["category"]), false), h), yt: titleWithin(titleOf(o, "yTitle", "y", k, namesOf(d, VALUES), false), h), at: k.pass === "chart" ? "" : legendIn(placed(legendAt(o), turnedOptions(o, d.locale)), w, h), title: optFlag(o, "legend", "showTitle", false) ? legendTitleText(o) : "", first: legendFirst(o ? o.$legendFirst : 0) };
     if (slopeMode) {
         cut((out && out.cuts) || [], LEFT, rows(d) - r.n);
         slope(r, c, k, labels, tt, w, h, prims, out);
@@ -172,6 +173,10 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: nu
     const showG = shownOr(tt.g, true) && tt.at !== "";
     // the legend at the left or right takes its column from the plot
     const keys = [r.field("start", "Start"), r.field("end", "End")];
+    if (out && showG && k.pass === "key") {
+        const items: Item[] = [{ name: keys[0], color: c.start, ink: "hollow", n: 0 }, { name: keys[1], color: c.end, ink: "", n: 0 }];
+        out.key = { title: tt.title, items, key: "disc", size: tt.g.set.size, ink: k.text, dress: (p) => dressed(p, tt.g), place: tt.at };
+    }
     const side = showG && aside(tt.at) ? sideWidth(tt.title, keys, "disc", tt.g.set.size, w) : 0;
     const full = w;
     w -= side;
@@ -255,6 +260,9 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: nu
     }
     const plot = prims.length;
     const xs = (v: number) => scale(dom, left, right, v);
+    if (out) {
+        out.chart = [left, top, right - left, bottom - top];
+    }
     plotBack(prims, tt.lines, left, right, top, bottom);
     if (tt.axis.gridlines) {
         xGrid(prims, tt.lines, dom, left, right, top, bottom);

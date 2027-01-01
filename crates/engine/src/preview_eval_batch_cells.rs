@@ -1,11 +1,11 @@
-//! `SUMMARIZECOLUMNS` in the plan by blocks (`docs/batch-evaluation.md`, "Subtotals"): the cells of each level of
+//! `SUMMARIZECOLUMNS` in the plan by blocks (`docs/dev/engine.md`, "Subtotals"): the cells of each level of
 //! subtotals are a frame, whose filter context lacks the columns the level rolls up and tells which columns are in scope;
 //! the levels' rows come one after the other, the detail first. A level's sums are added up from the finer level's scan by the store where the aggregation allows it.
 //!
 //! Role: evaluate dax-expression cell
 
 use super::super::cols::some_value;
-use super::super::plan::{Cells, Level};
+use super::super::plan::{Calc, Cells, Keeps, Kept, Level, Shape};
 use super::*;
 use bicraft_env::seams::Seam;
 
@@ -274,6 +274,13 @@ impl Run<'_, '_, '_> {
         if lut.numbers_rows() {
             return Ok(None);
         }
+        // (a column of the facts themselves: the store counts its values, and lists none of them)
+        if home == facts && !self.eng.has_blank_row(facts)? {
+            #[cfg(test)]
+            COUNTED.with(|n| n.set(n.get().saturating_add(1)));
+            let at = self.alone_under(&f, base);
+            return Ok(Some(self.aggregate(Agg::Distinct, *group, &at)?));
+        }
         let mut met = self.eng.values_codes(&base, lut.reads(), false)?;
         lut.grouped(&mut met);
         let mut seen = vec![false; self.dict(*group)?.len()];
@@ -360,6 +367,7 @@ impl Run<'_, '_, '_> {
         base.filters.extend(part);
         let mut parts = Vec::with_capacity(c.levels.len());
         let (mut failed, mut err) = (None, None);
+        let around_levels = self.levels_of(&c.values.iter().collect::<Vec<_>>(), c.levels.len(), f);
         for l in &c.levels {
             self.part.clone_from(&range);
             let made = match l.filters.is_empty() {
@@ -383,6 +391,7 @@ impl Run<'_, '_, '_> {
             }
         }
         self.part = None;
+        self.levels_end(around_levels);
         if let Some(outer) = shown {
             self.eng.outer = outer;
         }
@@ -431,15 +440,10 @@ impl Run<'_, '_, '_> {
             }
         }
         let (mut parts, mut cells) = (Vec::with_capacity(c.levels.len()), Vec::new());
-        let (mut which, mut each) = (Vec::new(), Vec::new());
-        for (k, l) in (0u32..).zip(&c.levels) {
+        for l in &c.levels {
             let Some((rel, cell)) = self.level_in_cells(c, l, f)? else {
                 return Ok(None);
             };
-            if several {
-                which.resize(which.len().saturating_add(rel.n), k);
-                each.extend((0..rel.n as u64).map(|i| vec![i]));
-            }
             cells.extend_from_slice(&cell);
             parts.push(rel);
         }
@@ -449,17 +453,13 @@ impl Run<'_, '_, '_> {
         };
         #[cfg(test)]
         IN_CELLS.with(|n| n.set(n.get().saturating_add(1)));
-        let order = match several {
-            true => Order::After(Arc::new(which), Arc::new(each)),
-            false => Order::Same,
-        };
         Ok(Some(Tables {
             rel,
             cell: Some(Arc::new(cells)),
             count: f.n,
             of: None,
             err: None,
-            order,
+            order: Order::Same,
         }))
     }
 
@@ -558,7 +558,13 @@ impl Run<'_, '_, '_> {
             return Ok(None);
         }
         let listed = self.eng.listing(!c.values.is_empty(), |eng| {
-            eng.combos(&ctx.base, &cols, Narrowed::Own, Some(&facts))
+            let alone = eng.without_listed(&ctx.base, &cols)?;
+            eng.combos(
+                alone.as_ref().unwrap_or(&ctx.base),
+                &cols,
+                Narrowed::Own,
+                Some(&facts),
+            )
         });
         let combos = match listed.and_then(|l| self.eng.combos_together(&ctx.base, &cols, l)) {
             Ok(l) => l,
@@ -607,6 +613,20 @@ impl Run<'_, '_, '_> {
         inner.scope = Rc::new(active);
         self.asked_together(&c.values.iter().collect::<Vec<_>>(), &ctx.base, &cols)?;
         let cells = Frame::new(n, Some((home, None)), Rc::new(inner));
+        self.level_told((c, l), &cells, (&cols, &codes), cell)
+    }
+
+    /// The rows of the level `l` of `c`, whose cells are `cells`, each of the row of a frame that `cell` tells: the codes `codes` in the
+    /// columns `cols`. `None`: a value is an error.
+    fn level_told(
+        &mut self,
+        (c, l): (&Cells, &Level),
+        cells: &Rc<Frame>,
+        (cols, codes): (&[ColId], &[Codes]),
+        cell: Codes,
+    ) -> Out<Option<(Rel, Codes)>> {
+        let n = cells.n;
+        let rolled = |i: usize| l.rolled.contains(&i);
         let width = (c.groups.len())
             .saturating_add(c.flags.len())
             .saturating_add(c.values.len());
@@ -623,7 +643,7 @@ impl Run<'_, '_, '_> {
         }
         let mut values = Vec::with_capacity(c.values.len());
         for x in &c.values {
-            let v = self.scalar(x, &cells)?;
+            let v = self.scalar(x, cells)?;
             // (which row's error is told is the evaluator's to say, a row after the other)
             if v.fails() {
                 return Ok(None);
@@ -642,6 +662,179 @@ impl Run<'_, '_, '_> {
             model: None,
         };
         Ok(Some((self.rel_at(&all, &kept)?, self.moved(&cell, &kept)?)))
+    }
+
+    /// The cells of `c` in each row of `f`, from the rows of the facts that each of these sees: whatever filters tell the rows of `f`
+    /// apart, lists of values and rows among them, and where the filters of `c` differ by row. `None`: a value is there without a
+    /// row of the facts, a column that rows of the facts do not lead to one value of, or an error.
+    pub(super) fn cells_by_rows(&mut self, c: &Cells, f: &Rc<Frame>) -> Out<Option<Tables>> {
+        let hidden = self.eng.tabs.iter().any(|t| t.hidden_blank);
+        if f.n < 2 || c.values.is_empty() || c.ignored.contains(&true) || self.eng.shadow || hidden {
+            return Ok(None);
+        }
+        let (mut parts, mut cells) = (Vec::with_capacity(c.levels.len()), Vec::new());
+        for l in &c.levels {
+            let all: Vec<&Same> = c.filters.iter().chain(&l.filters).collect();
+            let Some(g) = self.under_filters_of(&all, f)? else {
+                return Ok(None);
+            };
+            let Some((rel, cell)) = self.level_by_rows(c, l, &g)? else {
+                return Ok(None);
+            };
+            cells.extend_from_slice(&cell);
+            parts.push(rel);
+        }
+        let rel = match parts.len() {
+            1 => parts.pop().unwrap_or_else(Rel::none),
+            _ => self.one_after_another(&parts)?,
+        };
+        #[cfg(test)]
+        IN_CELLS.with(|n| n.set(n.get().saturating_add(1)));
+        Ok(Some(Tables {
+            rel,
+            cell: Some(Arc::new(cells)),
+            count: f.n,
+            of: None,
+            err: None,
+            order: Order::Same,
+        }))
+    }
+
+    /// The rows of `f` under the filters `all` of a grouping, each a table for each row. `None`: one takes filters away, or is an error.
+    fn under_filters_of(&mut self, all: &[&Same], f: &Rc<Frame>) -> Out<Option<Rc<Frame>>> {
+        if all.is_empty() {
+            return Ok(Some(Rc::clone(f)));
+        }
+        let (mut calc, mut tables) = (Calc::default(), Vec::with_capacity(all.len()));
+        for x in all {
+            let Some(of) = x.table.as_ref().filter(|_| x.frees.is_none()) else {
+                return Ok(None);
+            };
+            let shape = Shape {
+                cols: of.1.clone(),
+                model: None,
+            };
+            let keeps = super::single::whole_of(self.eng, &shape)?;
+            if matches!(keeps, Keeps::Nothing) {
+                return Ok(None);
+            }
+            let t = self.as_an_argument(f, |run, f| run.table(&of.0, f))?;
+            if t.err.is_some() {
+                return Ok(None);
+            }
+            tables.push(t);
+            calc.places.kept.push(calc.kept.len());
+            // (its table is given)
+            calc.kept.push(Kept {
+                table: T::Slot(Slot::MAX),
+                keeps,
+                keep: x.keep,
+                dates: false,
+            });
+        }
+        let given = self.given.len();
+        self.give(&calc, f, tables);
+        let made = self.calculated(&calc, f);
+        self.given.truncate(given);
+        let (made, err) = made?;
+        Ok(err.is_none().then_some(made))
+    }
+
+    /// The rows of a level of `c` in each row of `f`, and whose each is, as [`Run::cells_by_rows`] says.
+    fn level_by_rows(&mut self, c: &Cells, l: &Level, f: &Rc<Frame>) -> Out<Option<(Rel, Codes)>> {
+        let active: Vec<ColId> = (c.groups.iter().enumerate())
+            .filter(|(i, _)| !l.rolled.contains(i))
+            .map(|(_, c)| *c)
+            .collect();
+        let items = c.written.iter().map(CellItem::Expr);
+        let Some(facts) = self.eng.rows_behind(items, &self.env, &f.ctx.base, &active) else {
+            return Ok(None);
+        };
+        for g in &active {
+            let home = self.eng.col_table(*g)?;
+            if self.eng.loses_blank(home)? || self.blank_between(&facts, g, &f.ctx)? {
+                return Ok(None);
+            }
+            for t in &facts {
+                if self.led(&f.ctx.base, *t, *g)?.is_none() {
+                    return Ok(None);
+                }
+            }
+        }
+        let (mut cell, mut codes) = (Vec::new(), vec![Vec::new(); active.len()]);
+        if active.is_empty() {
+            cell = (0..f.n).map(row_number).collect();
+        } else {
+            // the combinations that the rows of each table have, each once for a row of `f`
+            for t in &facts {
+                let (n, rows, of) = self.seen(f, *t, self.most)?;
+                let mut own = Vec::with_capacity(active.len());
+                for g in &active {
+                    own.push(self.led_once(&f.ctx.base, *t, *g, &rows)?);
+                }
+                let mut parts: Vec<(Codes, usize)> = own.iter().map(|k| (Arc::clone(k), 0)).collect();
+                parts.extend(of.iter().map(|of| (Arc::clone(of), f.n)));
+                self.step(n.saturating_mul(parts.len()), n.saturating_mul(8))?;
+                let first = self.combined(n, &parts)?.first;
+                // (rows that every row of `f` sees alike)
+                let times = if of.is_some() { 1 } else { f.n };
+                let total = first.len().saturating_mul(times);
+                if total > self.most {
+                    return refuse(TOO_MANY);
+                }
+                self.step(
+                    total,
+                    total
+                        .saturating_mul(active.len().saturating_add(1))
+                        .saturating_mul(8),
+                )?;
+                for i in 0..times {
+                    match &of {
+                        Some(of) => cell.extend(gathered(of, &first)),
+                        None => cell.extend(std::iter::repeat_n(row_number(i), first.len())),
+                    }
+                    for (all, k) in codes.iter_mut().zip(&own) {
+                        all.extend(gathered(k, &first));
+                    }
+                }
+            }
+            // (in the order of the cells, then of the columns; those of several tables, once)
+            let mut order: Vec<u32> = (0..cell.len()).map(row_number).collect();
+            let key = |r: &u32| {
+                let at = |k: &Vec<u32>| k.get(*r as usize).copied().unwrap_or(0);
+                std::iter::once(at(&cell))
+                    .chain(codes.iter().map(at))
+                    .collect::<Vec<u32>>()
+            };
+            order.sort_by_cached_key(key);
+            order.dedup_by_key(|r| key(r));
+            let sorted = codes.iter().map(|k| gathered(k, &order)).collect();
+            cell = gathered(&cell, &order);
+            codes = sorted;
+        }
+        let (n, cell) = (cell.len(), Arc::new(cell));
+        let codes: Vec<Codes> = codes.into_iter().map(Arc::new).collect();
+        let home = Frame::new(
+            n,
+            Some((Rc::clone(f), Some(Arc::clone(&cell)))),
+            Rc::clone(&f.ctx),
+        );
+        let mut inner = f.ctx.child();
+        for (g, k) in active.iter().zip(&codes) {
+            let new = By {
+                col: *g,
+                at: Rc::clone(&home),
+                codes: Arc::clone(k),
+                none: None,
+                cols: None,
+                from: None,
+                parts: None,
+            };
+            self.meet(new, &home, &mut inner.by, &mut inner.among)?;
+        }
+        inner.scope = Rc::new(active.clone());
+        let cells = Frame::new(n, Some((home, None)), Rc::new(inner));
+        self.level_told((c, l), &cells, (&active, &codes), cell)
     }
 
     /// The filter on the values `codes` of `col`; `cols`: the rows that have them, a filter on these columns.
@@ -714,10 +907,26 @@ impl Run<'_, '_, '_> {
         f: &Rc<Frame>,
     ) -> Out<(Rel, Option<Errors>)> {
         // (a range or a part of the groups is cut already: the first of them all are looked for once)
-        if let Some(first) = first.filter(|_| self.part.is_none() && !self.in_part)
-            && let Some(rel) = self.leading_cells(c, l, &base, first, f)?
-        {
-            return Ok((rel, None));
+        if let Some(first) = first.filter(|_| self.part.is_none() && !self.in_part) {
+            // (by a value every row is read in any case: where the groups are added up in that reading, nothing is looked for before)
+            if l.rolled.is_empty() && first.keys.first().is_some_and(|(i, _)| *i >= c.groups.len()) {
+                let (active, behind) = self.shown_groups(c, l, &base);
+                match first.kept {
+                    None => {
+                        let asked = (first.keys, first.take);
+                        if let Some(rel) = self.first_groups(c, &base, behind.as_deref(), asked)? {
+                            return Ok((rel, None));
+                        }
+                    }
+                    Some(_) if self.adds_up_at_once(&c.values, &active, &base, behind.as_deref())? => {
+                        return refuse(WHOLE);
+                    }
+                    Some(_) => {}
+                }
+            }
+            if let Some(rel) = self.leading_cells(c, l, &base, first, f)? {
+                return Ok((rel, None));
+            }
         }
         if first.is_some_and(|first| first.kept.is_some()) {
             return refuse(WHOLE);
@@ -725,16 +934,9 @@ impl Run<'_, '_, '_> {
         self.level_of(c, l, base, Of::All, first, f)
     }
 
-    /// The rows of a level, those alone of the cells `some`: the values are those of the cells under `base`.
-    pub(super) fn level_of(
-        &mut self,
-        c: &Cells,
-        l: &Level,
-        base: FCtx,
-        some: Of<'_>,
-        first: Option<First<'_>>,
-        f: &Rc<Frame>,
-    ) -> Out<(Rel, Option<Errors>)> {
+    /// The columns that the level `l` of `c` groups by, and the tables whose rows give a value to its cells under `base`; `None`: not
+    /// told.
+    fn shown_groups(&mut self, c: &Cells, l: &Level, base: &FCtx) -> (Vec<ColId>, Option<Vec<TabId>>) {
         let rolled = |i: usize| l.rolled.contains(&i);
         let active: Vec<ColId> = c
             .groups
@@ -754,14 +956,44 @@ impl Run<'_, '_, '_> {
             true => None,
             false => {
                 let items = counted.into_iter().map(CellItem::Expr);
-                self.eng.rows_behind(items, &self.env, &base, &active)
+                self.eng.rows_behind(items, &self.env, base, &active)
             }
         };
+        (active, behind)
+    }
+
+    /// The rows of a level, those alone of the cells `some`: the values are those of the cells under `base`.
+    pub(super) fn level_of(
+        &mut self,
+        c: &Cells,
+        l: &Level,
+        base: FCtx,
+        some: Of<'_>,
+        first: Option<First<'_>>,
+        f: &Rc<Frame>,
+    ) -> Out<(Rel, Option<Errors>)> {
+        let rolled = |i: usize| l.rolled.contains(&i);
+        let (active, behind) = self.shown_groups(c, l, &base);
         let narrowed = self.listed_under(&base, &active)?;
         // (what lists the cells: the grouping's own filters, with those of the range or of the first groups that are made)
         let mut listed = narrowed.as_ref().unwrap_or(&base).child();
         if let Of::Some(filters) | Of::Crossed(filters, _) = some {
             listed.filters.extend_from_slice(filters);
+        }
+        // (the first cells or all of them in one reading of the rows: some of them have a reading of their own)
+        let every = matches!(some, Of::All);
+        if let Some(First {
+            keys,
+            take,
+            kept: None,
+        }) = first
+            && every
+            && l.rolled.is_empty()
+            // (looked for already in the whole grouping: `Run::level`)
+            && (narrowed.is_some() || self.in_part)
+            && let Some(rel) = self.first_groups(c, &listed, behind.as_deref(), (keys, take))?
+        {
+            return Ok((rel, None));
         }
         // (a blank member shows where a value does: a DirectQuery source is asked whether there is one only then)
         let mut untold: Vec<TabId> = Vec::new();
@@ -774,44 +1006,67 @@ impl Run<'_, '_, '_> {
             }
         }
         let again = (!untold.is_empty()).then(|| base.child());
-        self.eng.blank_assumed.clone_from(&untold);
-        let combos = match some {
-            Of::Crossed(cut, apart) => self.eng.crossed_groups((&active, apart), (&listed, cut), CROSSED),
-            _ => self
-                .eng
-                .listing(!c.values.is_empty(), |eng| {
-                    eng.combos(&listed, &active, Narrowed::Own, behind.as_deref())
-                })
-                .map(Some),
+        // (the cells and all that their values are made of, in one reading of the rows)
+        let told = match untold.is_empty() && every {
+            true => {
+                let sieve = self.sieve.take().filter(|s| s.is_of(c));
+                self.every_group(&c.values, &active, &listed, (behind.as_deref(), sieve))?
+            }
+            false => None,
         };
-        self.eng.blank_assumed.clear();
-        let Some(combos) = combos? else {
-            return refuse(TOO_WIDE);
+        let (n, codes, sums) = match told {
+            Some(t) => {
+                let held = t.n.saturating_mul(active.len());
+                let sums = t.n.saturating_mul(t.sums.len()).saturating_mul(9);
+                self.step(held, held.saturating_mul(4).saturating_add(sums))?;
+                (t.n, t.codes, Some(t.sums))
+            }
+            None => {
+                self.eng.blank_assumed.clone_from(&untold);
+                let combos = match some {
+                    Of::Crossed(cut, apart) => {
+                        self.eng.crossed_groups((&active, apart), (&listed, cut), CROSSED)
+                    }
+                    _ => self
+                        .eng
+                        .listing(!c.values.is_empty(), |eng| {
+                            let alone = eng.without_listed(&listed, &active)?;
+                            let own = alone.as_ref().unwrap_or(&listed);
+                            eng.combos(own, &active, Narrowed::Own, behind.as_deref())
+                        })
+                        .map(Some),
+                };
+                self.eng.blank_assumed.clear();
+                let Some(combos) = combos? else {
+                    return refuse(TOO_WIDE);
+                };
+                let combos = self.eng.combos_together(&listed, &active, combos)?;
+                bicraft_env::timings::mark("query: cells listed");
+                let n = combos.len();
+                let width = active.len();
+                self.step(n.saturating_mul(width), n.saturating_mul(width).saturating_mul(4))?;
+                self.fits_with_values(n, c.values.len())?;
+                let codes = by_column(&combos, width);
+                // (whoever groups by these very codes has their groups)
+                if width > 0 {
+                    remember(
+                        &mut self.listed,
+                        Combined {
+                            cols: active.clone(),
+                            codes: codes.clone(),
+                            combos: Rc::new(combos),
+                        },
+                    );
+                }
+                (n, codes, None)
+            }
         };
-        let combos = self.eng.combos_together(&listed, &active, combos)?;
-        bicraft_env::timings::mark("query: cells listed");
         // (what adds up the rows of a cell reads none of a value that is not listed: they are left out before they are read)
         let of_rows = |x: &X| matches!(super::pages::named(x), X::Agg(..));
         let base = match narrowed {
             Some(narrowed) if c.values.iter().all(of_rows) => narrowed,
             _ => base,
         };
-        let n = combos.len();
-        let width = active.len();
-        self.step(n.saturating_mul(width), n.saturating_mul(width).saturating_mul(4))?;
-        self.fits_with_values(n, c.values.len())?;
-        let codes = by_column(&combos, width);
-        // (whoever groups by these very codes has their groups)
-        if width > 0 {
-            remember(
-                &mut self.listed,
-                Combined {
-                    cols: active.clone(),
-                    codes: codes.clone(),
-                    combos: Rc::new(combos),
-                },
-            );
-        }
         let mut cols = Vec::with_capacity(
             c.groups
                 .len()
@@ -857,8 +1112,11 @@ impl Run<'_, '_, '_> {
             scope: Rc::new(active.clone()),
         };
         let cells = Frame::new(n, Some((home, None)), Rc::new(ctx));
+        for (agg, c, made) in sums.iter().flatten() {
+            remember(&mut self.aggs, (Rc::clone(&cells), *agg, *c, made.clone()));
+        }
         // (no cell: nothing is asked for)
-        if n > 0 {
+        if n > 0 && sums.is_none() {
             let mut base = cells.ctx.base.child();
             match some {
                 // (what is asked of the store for some cells reads their rows alone: `Run::read_for`)
@@ -873,6 +1131,7 @@ impl Run<'_, '_, '_> {
         {
             return Ok((rel, None));
         }
+        self.level_begins(&cells, &active, &codes);
         let (mut values, mut failing) = (Vec::with_capacity(c.values.len()), None);
         for x in &c.values {
             let (v, err) = self.scalar(x, &cells)?.split();
@@ -943,7 +1202,34 @@ impl Run<'_, '_, '_> {
             self.asked_together(xs, &base, groups)?;
         }
         let cells = cells_of(n, base, groups, &codes, f);
+        self.level_begins(&cells, groups, &codes);
         xs.iter().map(|x| self.scalar(x, &cells)).collect()
+    }
+
+    /// [`Run::in_cells`] for the cells of each of `levels`, the finest first, as long as `each`, given what is made of them, says to go on.
+    pub(in super::super) fn in_levels(
+        &mut self,
+        xs: &[&X],
+        base: &FCtx,
+        levels: &[(Vec<ColId>, Combos)],
+        f: &Rc<Frame>,
+        mut each: impl FnMut(&mut Engine<'_, '_>, usize, Out<Vec<Column>>) -> Out<bool>,
+    ) -> Out<()> {
+        let was = self.levels_of(xs, levels.len(), f);
+        let mut made = Ok(());
+        for (i, (groups, combos)) in levels.iter().enumerate() {
+            let values = self.in_cells(xs, base.child(), groups, combos, f);
+            match each(self.eng, i, values) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    made = Err(e);
+                    break;
+                }
+            }
+        }
+        self.levels_end(was);
+        made
     }
 
     /// The value of `x` in rows of the table `t`: how many, and which where they are not all of them; `own`: the number they

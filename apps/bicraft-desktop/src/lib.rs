@@ -1,11 +1,13 @@
 //! The BIcraft desktop app (`bicraft`): the native shell of the BIcraft UI
-//! ([`bicraft_ui::App`], docs/webui.md). No web engine: the window is egui/eframe over wgpu.
-//! This crate supplies what only a native program has (docs/desktop.md):
+//! ([`bicraft_ui::App`], docs/dev/interface.md, "One interface, two shells"). No web engine: the window is
+//! egui/eframe over wgpu.
+//! This crate supplies what only a native program has (docs/dev/interface.md):
 //!
 //! - the data sources on worker threads: a local file or project in an engine session
 //!   ([`local`], re-read when it changes on disk) and the blocking client of a BIcraft server
 //!   ([`remote`]);
 //! - the file dialogs, without a modal loop ([`dialogs`]), the settings file ([`prefs`]), `BICRAFT_SERVER_TOKEN`, the OS language;
+//! - the screen kept on while a report's pages turn by themselves ([`awake`]);
 //! - what draws the window, its graphics card opened ahead ([`graphics`]);
 //! - Windows integration (`--register`: [`register`], [`lnk`]) and the icon.
 //!
@@ -26,6 +28,7 @@ use bicraft_ui::i18n::Lang;
 use bicraft_ui::shell::{Caps, PrefsStore, Shell};
 use bicraft_ui::source::{self, Origin};
 
+pub mod awake;
 pub mod contrast;
 pub mod control;
 pub mod dialogs;
@@ -52,7 +55,7 @@ pub const OTHER_EXTENSIONS: [&str; 6] = ["vpax", "pbids", "pq", "m", "pqt", "jso
 
 /// The native shell: worker-thread sources, the Open dialog, the settings file at `prefs`
 /// (none: kept in memory), the token of `BICRAFT_SERVER_TOKEN` for Connect to server, and the
-/// per-user recovery folder (docs/recovery.md) when there is a settings file.
+/// per-user recovery folder (docs/dev/recovery.md) when there is a settings file.
 pub fn shell(prefs: Option<PathBuf>) -> Shell {
     let recovery = prefs.as_ref().and_then(|_| RecoveryConfig::default_dir());
     shell_with(prefs, recovery)
@@ -82,10 +85,13 @@ pub fn shell_with(prefs: Option<PathBuf>, recovery: Option<PathBuf>) -> Shell {
         })
     });
     set_dialogs(&mut s);
+    // (a server writes the words of its visuals: each request says in which language)
+    s.tell_language = Some(Box::new(remote::say_language));
     s.find_faces = Some(bicraft_ui::shell::FindFaces {
         find: Box::new(find_faces),
         on_server: false,
     });
+    s.keep_awake = Some(awake::keep_awake());
     s.now = Some(Box::new(now));
     s.local_offset = Some(Box::new(bicraft_locale::calendar::machine_offset_minutes));
     s.prefs = prefs.map(|p| Box::new(prefs::FileStore(p)) as Box<dyn PrefsStore>);
@@ -98,6 +104,10 @@ pub fn shell_with(prefs: Option<PathBuf>, recovery: Option<PathBuf>) -> Shell {
             .and_then(|mut c| c.get_text())
             .map_err(|e| e.to_string());
         *slot.borrow_mut() = Some(text);
+    }));
+    // the proxy is set before the first file, which may be on the other side of it
+    s.without_file = Some(Box::new(|id, params| {
+        bicraft_engine::Session::new().execute(id, params)
     }));
     // the start screen lists what earlier sessions left unsaved, then the files other running
     // instances hold unsaved edits to (which instance)

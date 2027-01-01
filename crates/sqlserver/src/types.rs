@@ -199,6 +199,15 @@ impl TypeInfo {
             && info & (0b11 << 24) != 0
     }
 
+    /// Whether the collation is of a language whose capital of `i` is `İ`: Turkish or Azeri, by the
+    /// primary language of its LCID ([MS-LCID] 2.2).
+    fn dotted_i(&self) -> bool {
+        let Some([a, b, ..]) = self.collation else {
+            return false;
+        };
+        matches!(u16::from_le_bytes([a, b]) & 0x3FF, 0x1F | 0x2C)
+    }
+
     /// The binary collation under which the server compares this column's values exactly (up
     /// to trailing spaces), for character data under a collation that does not (`_CI_AS`, a SQL
     /// collation, …): `Latin1_General_100_BIN2`, whose comparison is by code point for Unicode
@@ -216,9 +225,10 @@ impl TypeInfo {
     /// sequences may decode to one character; a code page BIcraft does not know) are compared as
     /// the Unicode text they are read as, `CAST(… AS nvarchar(max))` under
     /// `Latin1_General_100_BIN2` ([`UNICODE_BIN2`]). `None` for a binary collation
-    /// ([`Self::padded_text`]) and for other types.
+    /// ([`Self::padded_text`]), but for a Turkish or Azeri one, under which `UPPER` of `i` is `İ`
+    /// too, and for other types.
     pub fn binary_twin(&self) -> Option<&'static str> {
-        if self.padded_text() {
+        if self.padded_text() && !self.dotted_i() {
             return None;
         }
         self.collation?;
@@ -241,9 +251,42 @@ impl TypeInfo {
         }
     }
 
+    /// A decimal without a digit after the point.
+    pub fn is_whole_decimal(&self) -> bool {
+        matches!(self.code, DECIMAL | NUMERIC | DECIMALN | NUMERICN) && self.scale == 0
+    }
+
     /// A character type read in a code page (`char`, `varchar`, `text`).
     pub fn is_ansi_text(&self) -> bool {
         matches!(self.code, BIGVARCHR | BIGCHAR | TEXT)
+    }
+
+    /// The type of a text the query itself writes as `nvarchar`.
+    pub fn unicode_text() -> Self {
+        Self {
+            code: NVARCHAR,
+            len: 0xFFFF,
+            precision: 0,
+            scale: 0,
+            collation: None,
+            plp: true,
+        }
+    }
+
+    /// The type a derived table gives a column of this one: code-page text is read as `nvarchar`, under
+    /// the same collation.
+    pub fn as_unicode(&self) -> Self {
+        if self.is_ansi_text() {
+            let long = self.plp || self.len == 0 || self.len > 4000;
+            Self {
+                collation: self.collation,
+                plp: long,
+                len: if long { 0xFFFF } else { self.len.saturating_mul(2) },
+                ..Self::unicode_text()
+            }
+        } else {
+            self.clone()
+        }
     }
 
     /// The M type of the column, and whether the server compares its values as M does (folds
@@ -411,23 +454,27 @@ impl TypeInfo {
                 }
                 _ => return Err(bad()),
             },
-            TIMEN => RemoteValue::Time {
-                millis: u32::try_from(time(b, self.scale).ok_or_else(bad)?).map_err(|_| bad())?,
-            },
+            TIMEN => {
+                let (ms, below) = time(b, self.scale).ok_or_else(bad)?;
+                RemoteValue::Time {
+                    millis: u32::try_from(ms).map_err(|_| bad())?,
+                }
+                .finer(below)
+            }
             DATETIME2N => {
                 let t = time_len(self.scale) as usize;
                 let (tb, db) = (b.get(..t).ok_or_else(bad)?, b.get(t..).ok_or_else(bad)?);
-                let ms = time(tb, self.scale).ok_or_else(bad)?;
+                let (ms, below) = time(tb, self.scale).ok_or_else(bad)?;
                 let days = match *db {
                     [a, c, d] => DAYS_0001 + i64::from(u24([a, c, d])),
                     _ => return Err(bad()),
                 };
-                datetime(days, ms)?
+                datetime(days, ms)?.finer(below)
             }
             DATETIMEOFFSETN => {
                 let t = time_len(self.scale) as usize;
                 let tb = b.get(..t).ok_or_else(bad)?;
-                let ms = time(tb, self.scale).ok_or_else(bad)?;
+                let (ms, below) = time(tb, self.scale).ok_or_else(bad)?;
                 let (days, offset) = match *b.get(t..).ok_or_else(bad)? {
                     [a, c, d, e, f] => (DAYS_0001 + i64::from(u24([a, c, d])), i16::from_le_bytes([e, f])),
                     _ => return Err(bad()),
@@ -446,6 +493,7 @@ impl TypeInfo {
                     millis: u32::try_from(local.rem_euclid(86_400_000)).map_err(|_| bad())?,
                     offset_minutes: offset,
                 }
+                .finer(below)
             }
             GUID => match *b {
                 [a0, a1, a2, a3, b0, b1, c0, c1, d0, d1, e0, e1, e2, e3, e4, e5] => {
@@ -536,17 +584,17 @@ fn u24([a, b, c]: [u8; 3]) -> u32 {
     u32::from_le_bytes([a, b, c, 0])
 }
 
-/// Milliseconds since midnight of a `time` of scale `scale` (finer digits dropped).
-fn time(b: &[u8], scale: u8) -> Option<u64> {
+/// Milliseconds since midnight of a `time` of scale `scale` (at most 7: a tick of 100 ns), and the ticks below them.
+fn time(b: &[u8], scale: u8) -> Option<(u64, u16)> {
     if b.len() != usize::from(time_len(scale)) {
         return None;
     }
     let mut le = [0u8; 8];
     le.get_mut(..b.len())?.copy_from_slice(b);
     let units = u64::from_le_bytes(le);
-    let per_ms = 10u64.pow(u32::from(scale));
-    let ms = units.checked_mul(1000)? / per_ms;
-    (ms < 86_400_000).then_some(ms)
+    let ticks = units.checked_mul(10u64.checked_pow(7u32.checked_sub(u32::from(scale))?)?)?;
+    let ms = ticks / 10_000;
+    (ms < 86_400_000).then_some((ms, u16::try_from(ticks % 10_000).ok()?))
 }
 
 fn datetime(days: i64, ms: u64) -> Result<RemoteValue, ConnectError> {
@@ -701,13 +749,27 @@ mod tests {
                 millis: 1003
             }
         );
-        // time(7) 12:00:00.1234567 → milliseconds
+        // time(7) 12:00:00.1234567
         let t = ty(&[TIMEN, 7]);
         let units = (12u64 * 3600 * 10_000_000 + 1_234_567).to_le_bytes();
         assert_eq!(
             val(&t, &[&[5][..], &units[..5]].concat()),
-            RemoteValue::Time { millis: 43_200_123 }
+            RemoteValue::Time { millis: 43_200_123 }.finer(4567)
         );
+        // the same moment as datetime2(7) and, in microseconds, datetime2(6)
+        for (scale, units, below) in [(7, 432_001_234_567u64, 4567), (6, 43_200_123_456, 4560)] {
+            let v = [&[8][..], &units.to_le_bytes()[..5], &days[..3]].concat();
+            assert_eq!(
+                val(&ty(&[DATETIME2N, scale]), &v),
+                RemoteValue::DateTime {
+                    year: 2026,
+                    month: 11,
+                    day: 18,
+                    millis: 43_200_123
+                }
+                .finer(below)
+            );
+        }
         // datetimeoffset(0) 2026-01-01T00:30:00 UTC at +01:00 → 01:30 local
         let o = ty(&[DATETIMEOFFSETN, 0]);
         let mut v = vec![8];
@@ -803,6 +865,9 @@ mod tests {
         }
         // Cyrillic_General_BIN2 (fBinary2): padded, compared as it is
         assert_eq!(twin([0x19, 0x04], [0x00, 0x02]), None);
+        // Turkish_BIN2, Azeri_Latin_100_BIN2: `UPPER` of `i` is `İ` there too
+        assert_eq!(twin([0x1F, 0x04], [0x00, 0x02]), Some(UNICODE_BIN2));
+        assert_eq!(twin([0x2C, 0x04], [0x00, 0x02]), Some(UNICODE_BIN2));
     }
 
     #[test]

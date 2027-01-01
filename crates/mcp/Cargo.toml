@@ -11,7 +11,7 @@ exclude.workspace = true
 keywords = ["mcp", "power-bi", "pbix", "pbip", "ai"]
 categories = ["development-tools"]
 # Every test binary links all the crate uses again, so the files of `tests/` are modules of `it`
-# (docs/ci.md, "Fewer test binaries"). A file no binary holds fails `every_test_file_is_in_a_binary`.
+# (docs/dev/checks.md, "Few test binaries"). A file no binary holds fails `every_test_file_is_in_a_binary`.
 autotests = false
 
 [[test]]

@@ -56,7 +56,7 @@ fn app_with(placed: bool, size: (f32, f32)) -> Harness<'static, App> {
 /// The window with View › Mobile layout on (by its ribbon button).
 fn mobile_app(placed: bool) -> Harness<'static, App> {
     let mut h = app_with(placed, (1400.0, 900.0));
-    h.get_by_role_and_label(Role::Button, "View").click();
+    h.get_by_role_and_label(Role::Tab, "View").click();
     steps(&mut h, 3);
     h.get_by_role_and_label(Role::Button, "Mobile layout").click();
     steps(&mut h, 6);
@@ -216,7 +216,7 @@ fn a_drag_moves_and_a_handle_resizes_on_the_phone_snapped_in_one_step() {
     assert_eq!(phone_rect(h.state(), "card").unwrap().min.x, r0.min.x + 1.0);
 }
 
-/// Power BI Desktop 2.160.1151.0's phone canvas (docs/desktop.md "Mobile layout", G72): moves
+/// Power BI Desktop 2.160.1151.0's phone canvas (docs/dev/interface.md "Mobile layout", G72): moves
 /// are free while View › Snap to grid is off; with it on, a move puts the corner on the nearest
 /// grid lines and keeps the size, stopping at the last grid line that keeps the visual inside the
 /// phone, and a resize puts the corner and the size on the grid.
@@ -290,7 +290,7 @@ fn the_format_pane_formats_the_phone_only() {
     let r0 = phone_rect(h.state(), "card").unwrap();
     let at = screen(h.state(), r0.center());
     super::canvas_ui_tests::click_with(&mut h, at, Modifiers::NONE);
-    h.get_by_role_and_label(Role::Button, "Format visual").click();
+    h.get_by_role_and_label(Role::Tab, "Format visual").click();
     steps(&mut h, 3);
     h.get_by_label("General cards").click();
     steps(&mut h, 6);
@@ -441,16 +441,113 @@ fn copy_paste_and_duplicate_on_the_phone_keep_the_visual_on_its_page() {
     undo(&mut h);
     assert_eq!(placed(h.state()).len(), 2, "one undo step");
     assert!(placed(h.state()).iter().any(|(n, _)| *n == copy));
-    // Ctrl+X and Ctrl+G are the desktop layout's: a note, nothing sent
+    // Ctrl+G is the desktop layout's: a note, nothing sent
     key(&mut h, Key::G, Modifiers::COMMAND);
     assert!(h.state().status.contains("stands alone"), "{}", h.state().status);
-    key(&mut h, Key::X, Modifiers::COMMAND);
-    assert!(
-        h.state().status.contains("Cut is not available"),
+    assert_eq!(count(&h, "visual.group"), 0);
+}
+
+/// G72: Ctrl+X takes a visual off the phone, not off the page; Ctrl+V puts it back where it was.
+#[test]
+fn a_visual_cut_from_the_phone_stays_on_the_page_and_is_pasted_back() {
+    let mut h = mobile_app(true);
+    let card = name(h.state(), "card");
+    let r0 = phone_rect(h.state(), "card").unwrap();
+    let visuals = |h: &Harness<'_, App>| {
+        let snap = &h.state().loaded.as_ref().unwrap().snap;
+        snap["report"]["pages"][0]["visuals"].as_array().unwrap().len()
+    };
+    let before = visuals(&h);
+    let at = screen(h.state(), r0.center());
+    super::canvas_ui_tests::click_with(&mut h, at, Modifiers::NONE);
+    h.event(egui::Event::Cut);
+    steps(&mut h, 6);
+    assert!(placed(h.state()).is_empty(), "off the phone");
+    assert_eq!(
+        (visuals(&h), count(&h, "visual.cut")),
+        (before, 0),
+        "still on the page"
+    );
+    key(&mut h, Key::V, Modifiers::COMMAND);
+    steps(&mut h, 6);
+    assert_eq!(
+        placed(h.state()),
+        vec![(card, r0)],
+        "where it was, and no copy of it"
+    );
+    assert_eq!((visuals(&h), count(&h, "visual.paste")), (before, 0));
+    // once back, the same clipboard makes a copy
+    key(&mut h, Key::V, Modifiers::COMMAND);
+    steps(&mut h, 6);
+    assert_eq!((visuals(&h), placed(h.state()).len()), (before + 1, 2));
+}
+
+/// G72: the Tab order view of the Selection pane is the phone's while its layout is edited, and a
+/// conditional format chosen there goes to the phone's formatting.
+#[test]
+fn the_phone_has_its_own_tab_order_and_conditional_formats() {
+    let mut h = mobile_app(true);
+    let (card, slicer) = (name(h.state(), "card"), name(h.state(), "slicer"));
+    let page = h.state().page_names()[0].0.clone();
+    mobile::send(
+        h.state_mut(),
+        json!({"page": page, "visual": slicer, "x": 0, "y": 300, "width": 200, "height": 100}),
+    );
+    steps(&mut h, 6);
+    let order = |h: &Harness<'_, App>| -> Vec<String> {
+        mobile::names(h.state())
+            .unwrap()
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    };
+    assert_eq!(order(&h), [card.clone(), slicer.clone()], "from top to bottom");
+    crate::canvas::select(h.state_mut(), &page, std::slice::from_ref(&card));
+    h.state_mut().prefs.panes.selection = true;
+    h.state_mut().selection.tab_order = true;
+    steps(&mut h, 4);
+    h.get_by_label("Later in the tab order").click();
+    steps(&mut h, 6);
+    let sent = h
+        .state()
+        .sent
+        .iter()
+        .rev()
+        .find(|c| c.id == "visual.tab_order")
+        .unwrap();
+    assert_eq!(sent.params["layout"], "mobile", "{}", sent.params);
+    assert_eq!(
+        sent.params["visuals"],
+        json!([slicer, card]),
+        "those on the phone alone"
+    );
+    assert_eq!(order(&h), [slicer, card.clone()], "as the Tab key goes there");
+
+    let sel = h.state().cmd.visual.clone().unwrap();
+    let rule = json!({"page": page, "visual": card, "target": "font_color",
+                      "rule": {"rules": {"field": "[Total]", "cases": [{"op": ">", "value": 0, "color": "#FF0000"}]}}});
+    crate::format_pane::send(
+        h.state_mut(),
+        &sel,
+        None,
+        Value::Null,
+        crate::conditional_dialog::COMMAND,
+        rule,
+    );
+    steps(&mut h, 6);
+    assert_eq!(
+        count(&h, crate::conditional_dialog::COMMAND),
+        0,
         "{}",
         h.state().status
     );
-    assert_eq!(count(&h, "visual.cut") + count(&h, "visual.group"), 0);
+    assert_eq!(count(&h, "visual.mobile_format"), 1, "{}", h.state().status);
+    assert_eq!(
+        entry(h.state(), "card")["mobile"]["formatted"],
+        true,
+        "{}",
+        h.state().status
+    );
 }
 
 /// The canvas tests' page with a table of Sales[Category] and [Total] (two rows) placed alone on
@@ -482,7 +579,7 @@ fn phone_table() -> (Harness<'static, App>, String) {
     app.open_path(Path::new("shop.pbip"));
     let mut h = harness(app, (1400.0, 900.0));
     open(&mut h);
-    h.get_by_role_and_label(Role::Button, "View").click();
+    h.get_by_role_and_label(Role::Tab, "View").click();
     steps(&mut h, 3);
     h.get_by_role_and_label(Role::Button, "Mobile layout").click();
     steps(&mut h, 6);

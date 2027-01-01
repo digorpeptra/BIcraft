@@ -13,11 +13,11 @@ import { MAX_ROWS } from "./runtime/cuts";
 export function layout(kind: string, input: any, w: number, h: number): Drawn {
     switch (kind) {
         case "card":
-            return turnTable(input, said(input, h, MAX_ROWS, (room) => layoutCard(input, w, room)), w);
+            return turnTable(input, said(input, w, h, MAX_ROWS, (i, bw, bh) => layoutCard(i, bw, bh)), w);
         case "slicer":
-            return turnTable(input, said(input, h, MAX_ROWS, (room) => layoutSlicer(input, w, room), true), w);
+            return turnTable(input, said(input, w, h, MAX_ROWS, (i, bw, bh) => layoutSlicer(i, bw, bh), true), w);
         case "matrix":
-            return turnTable(input, said(input, h, MAX_ROWS, (room) => layoutMatrix(input, w, room)), w);
+            return turnTable(input, said(input, w, h, MAX_ROWS, (i, bw, bh) => layoutMatrix(i, bw, bh)), w);
         default:
             return { prims: [], hits: [], scroll: [] };
     }

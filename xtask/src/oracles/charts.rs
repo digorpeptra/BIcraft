@@ -6,7 +6,7 @@
 //!
 //! `cargo xtask oracle-gen charts OUT.pbix CMDS.json LAYOUT.json`, then
 //! `bicraft-cli run --file CMDS.json` writes OUT.pbix (pages Bare, Spark, CalcGroup, Checks, Calcs).
-//! What Desktop drew is in docs/render.md ("Categories"), docs/formats/sparklines.md and
+//! What Desktop drew is in docs/dev/render.md ("Bar width and category gap"), docs/formats/sparklines.md and
 //! docs/formats/visual-calculations.md.
 
 use std::path::Path;

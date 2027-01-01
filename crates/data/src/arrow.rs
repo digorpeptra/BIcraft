@@ -65,13 +65,36 @@ impl Unit {
         }
     }
 
-    /// `v` of this unit in milliseconds, rounded down.
-    fn millis(self, v: i64) -> Option<i64> {
+    /// `v` of this unit in ticks of 100 ns, rounded down; one past what they hold is the last there is, which no date is.
+    fn ticks(self, v: i64) -> i64 {
         match self {
-            Unit::Second => v.checked_mul(1000),
-            Unit::Milli => Some(v),
-            Unit::Micro => Some(v.div_euclid(1000)),
-            Unit::Nano => Some(v.div_euclid(1_000_000)),
+            Unit::Second => v.saturating_mul(10_000_000),
+            Unit::Milli => v.saturating_mul(10_000),
+            Unit::Micro => v.saturating_mul(10),
+            Unit::Nano => v.div_euclid(100),
+        }
+    }
+
+    /// `ticks` of 100 ns in this unit, rounded down.
+    fn of_ticks(self, ticks: i64) -> Option<i64> {
+        match self {
+            Unit::Second => Some(ticks.div_euclid(10_000_000)),
+            Unit::Milli => Some(ticks.div_euclid(10_000)),
+            Unit::Micro => Some(ticks.div_euclid(10)),
+            Unit::Nano => ticks.checked_mul(100),
+        }
+    }
+
+    /// The longest unit from the millisecond down that keeps all of `ticks`: a nanosecond, which only holds the years 1677 to
+    /// 2262, when it holds them, else a microsecond.
+    pub fn keeping(ticks: impl Iterator<Item = i64> + Clone) -> Unit {
+        let whole = |of: i64| ticks.clone().all(|t| t.checked_rem(of) == Some(0));
+        if whole(10_000) {
+            Unit::Milli
+        } else if whole(10) || ticks.clone().any(|t| t.checked_mul(100).is_none()) {
+            Unit::Micro
+        } else {
+            Unit::Nano
         }
     }
 }
@@ -135,11 +158,11 @@ pub enum Cell {
     },
     /// Days since 1970-01-01.
     Date(i64),
-    /// Milliseconds since midnight.
+    /// Ticks of 100 ns since midnight.
     Time(i64),
-    /// Milliseconds since 1970-01-01T00:00.
+    /// Ticks of 100 ns since 1970-01-01T00:00.
     Timestamp(i64),
-    /// Milliseconds.
+    /// Ticks of 100 ns.
     Duration(i64),
     Text(String),
     Bytes(Vec<u8>),
@@ -534,11 +557,11 @@ pub enum CellRef<'a> {
     },
     /// Days since 1970-01-01.
     Date(i64),
-    /// Milliseconds since midnight.
+    /// Ticks of 100 ns since midnight.
     Time(i64),
-    /// Milliseconds since 1970-01-01T00:00.
+    /// Ticks of 100 ns since 1970-01-01T00:00.
     Timestamp(i64),
-    /// Milliseconds.
+    /// Ticks of 100 ns.
     Duration(i64),
     Text(&'a str),
     Bytes(&'a [u8]),
@@ -668,7 +691,6 @@ impl<'a> ColumnView<'a> {
 
 /// The value at `i` of a fixed-width column.
 fn value<'a>(ty: &ArrowType, values: &'a [u8], i: usize) -> R<CellRef<'a>> {
-    let range = || ArrowError::Unsupported("an Arrow time value is out of range".into());
     Ok(match ty {
         ArrowType::Bool => CellRef::Bool(bit(values, i)?),
         ArrowType::Int { bits, signed } => CellRef::Int(int_at(values, i, *bits, *signed)?),
@@ -703,16 +725,12 @@ fn value<'a>(ty: &ArrowType, values: &'a [u8], i: usize) -> R<CellRef<'a>> {
             } else {
                 i64::from_le_bytes(fixed(values, i)?)
             };
-            CellRef::Time(unit.millis(v).ok_or_else(range)?)
+            CellRef::Time(unit.ticks(v))
         }
-        ArrowType::Timestamp { unit, .. } => CellRef::Timestamp(
-            unit.millis(i64::from_le_bytes(fixed(values, i)?))
-                .ok_or_else(range)?,
-        ),
-        ArrowType::Duration { unit } => CellRef::Duration(
-            unit.millis(i64::from_le_bytes(fixed(values, i)?))
-                .ok_or_else(range)?,
-        ),
+        ArrowType::Timestamp { unit, .. } => {
+            CellRef::Timestamp(unit.ticks(i64::from_le_bytes(fixed(values, i)?)))
+        }
+        ArrowType::Duration { unit } => CellRef::Duration(unit.ticks(i64::from_le_bytes(fixed(values, i)?))),
         ArrowType::FixedBinary { width } => {
             let start = i
                 .checked_mul(*width)
@@ -1184,9 +1202,8 @@ fn bitmap(bits: impl Iterator<Item = bool>, n: usize) -> Vec<u8> {
 }
 
 /// Writes `batch` as an Arrow IPC stream: the schema, one record batch, the end marker. Columns
-/// are Null, Bool, signed Int, 32- or 64-bit Float, 128-bit Decimal, Date32, 32-bit Time and
-/// Duration in milliseconds, Timestamp in milliseconds or microseconds, Utf8 or Binary; every
-/// field is nullable.
+/// are Null, Bool, signed Int, 32- or 64-bit Float, 128-bit Decimal, Date32, Time (32 bits in
+/// milliseconds, else 64), Duration, Timestamp, Utf8 or Binary; every field is nullable.
 pub fn write_stream(batch: &Batch) -> R<Vec<u8>> {
     let mut out = Vec::new();
     let fields = batch
@@ -1274,15 +1291,6 @@ pub fn write_stream(batch: &Batch) -> R<Vec<u8>> {
                         ) if i64::from(*scale) == i64::from(*s) => {
                             values.extend_from_slice(&unscaled.to_le_bytes())
                         }
-                        (
-                            ArrowType::Timestamp {
-                                unit: Unit::Micro, ..
-                            },
-                            Cell::Timestamp(ms),
-                        ) => {
-                            let us = ms.checked_mul(1000).ok_or_else(|| wrong(f))?;
-                            values.extend_from_slice(&us.to_le_bytes());
-                        }
                         (ArrowType::Float { bits: 64 }, Cell::Float(x)) => {
                             values.extend_from_slice(&x.to_le_bytes())
                         }
@@ -1295,19 +1303,16 @@ pub fn write_stream(batch: &Batch) -> R<Vec<u8>> {
                                 unit: Unit::Milli,
                                 bits: 32,
                             },
-                            Cell::Time(ms),
+                            Cell::Time(t),
                         ) => {
-                            let ms = i32::try_from(*ms).map_err(|_| wrong(f))?;
-                            values.extend_from_slice(&ms.to_le_bytes());
+                            let ms = Unit::Milli.of_ticks(*t).and_then(|ms| i32::try_from(ms).ok());
+                            values.extend_from_slice(&ms.ok_or_else(|| wrong(f))?.to_le_bytes());
                         }
-                        (
-                            ArrowType::Timestamp {
-                                unit: Unit::Milli, ..
-                            },
-                            Cell::Timestamp(ms),
-                        )
-                        | (ArrowType::Duration { unit: Unit::Milli }, Cell::Duration(ms)) => {
-                            values.extend_from_slice(&ms.to_le_bytes())
+                        (ArrowType::Timestamp { unit, .. }, Cell::Timestamp(t))
+                        | (ArrowType::Time { unit, bits: 64 }, Cell::Time(t))
+                        | (ArrowType::Duration { unit }, Cell::Duration(t)) => {
+                            let t = unit.of_ticks(*t).ok_or_else(|| wrong(f))?;
+                            values.extend_from_slice(&t.to_le_bytes());
                         }
                         (_, Cell::Null) => {
                             let width = match ty {
@@ -1483,13 +1488,12 @@ mod tests {
             got.columns[2],
             [Cell::Float(1.5), Cell::Float(-2.0), Cell::Float(f64::INFINITY)]
         );
-        // microseconds to milliseconds, rounded down
         assert_eq!(
             got.columns[3],
             [
-                Cell::Timestamp(1),
-                Cell::Timestamp(-2),
-                Cell::Timestamp(86_400_000)
+                Cell::Timestamp(15_000),
+                Cell::Timestamp(-15_000),
+                Cell::Timestamp(864_000_000_000)
             ]
         );
         assert_eq!(

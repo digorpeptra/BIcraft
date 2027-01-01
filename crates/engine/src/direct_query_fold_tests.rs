@@ -8,7 +8,7 @@
 //! rows.
 //!
 //! The fakes answer with a small SQL evaluator of their own (`Sql`): it runs the statements the
-//! connectors write (`SELECT [TOP (n)] … FROM t [LEFT JOIN (SELECT …) AS j ON …] [WHERE …]
+//! connectors write (`SELECT [TOP (n)] … FROM t [LEFT | INNER JOIN (SELECT …) AS j ON …] [WHERE …]
 //! [GROUP BY …]` with `CASE`, `COALESCE`, `NULLIF`, `CAST`, `IN`, `IS NULL`, `AND`, `OR`, `NOT`,
 //! `/`, `SIGN`, `FLOOR`, `ABS`, `SUM`, `MIN`, `MAX`, `COUNT`, `COUNT_BIG`) over the rows below,
 //! with SQL's own rules: NULL propagates (three-valued `AND`, `OR`, `NOT`), a division by 0
@@ -500,6 +500,10 @@ enum E {
     NullIf(Box<E>, Box<E>),
     IsNull(Box<E>, bool),
     In(Box<E>, Vec<E>),
+    /// `e IN (SELECT c FROM …)`: the values the select gives, asked once a statement ([`settled`]).
+    Among(Box<E>, Arc<Select>),
+    /// The same once the select is answered (the bits of a number, a day).
+    OneOf(Box<E>, Arc<std::collections::HashSet<i64>>),
     Case(Vec<(E, E)>, Option<Box<E>>),
     Coalesce(Vec<E>),
     Cast(Box<E>, Ty),
@@ -514,12 +518,15 @@ enum E {
     /// under an explicit collation, PostgreSQL's `COLLATE "C"`) or `RTRIM` (trailing spaces) of a
     /// text, under its operand's collation.
     Text(String, Box<E>),
+    /// Whether a text holds a character that is not printable ASCII (PostgreSQL's `x ~ '[^ -~]'`).
+    Odd(Box<E>),
     Agg(String, Option<Box<E>>),
 }
 
 /// A statement: its items, table (or the `UNION ALL` of statements), joins (select of a table,
 /// alias, ON left = right, each side with its `COLLATE` if any), filter, group keys and whether
 /// it has `HAVING COUNT(*) > 0`.
+#[derive(Debug, Clone)]
 struct Select {
     items: Vec<(E, Option<String>)>,
     /// `TOP (n)`.
@@ -527,7 +534,8 @@ struct Select {
     table: String,
     /// `FROM (SELECT … UNION ALL SELECT …) AS u`: the statements whose rows the table holds.
     union: Vec<Select>,
-    joins: Vec<(Select, E, E)>,
+    /// (true: `INNER`, the rows without a match left out)
+    joins: Vec<(Select, E, E, bool)>,
     filter: Option<E>,
     group: Vec<E>,
     /// `ORDER BY`: each key, and whether it is descending (nulls first ascending, last
@@ -760,7 +768,11 @@ impl Sql {
             }
         }
         let mut joins = Vec::new();
-        while self.word("LEFT") {
+        loop {
+            let inner_join = self.word("INNER");
+            if !inner_join && !self.word("LEFT") {
+                break;
+            }
             if !(self.word("JOIN") && self.sym("(")) {
                 return None;
             }
@@ -777,7 +789,7 @@ impl Sql {
                 return None;
             }
             let right = self.collated()?;
-            joins.push((inner, left, right));
+            joins.push((inner, left, right, inner_join));
         }
         let filter = if self.word("WHERE") {
             Some(self.expr()?)
@@ -897,11 +909,20 @@ impl Sql {
             if !self.sym("(") {
                 return None;
             }
+            if self.peek() == Some(&Tok::Word("SELECT".into())) {
+                let of = Arc::new(self.select()?);
+                return self.sym(")").then(|| E::Among(Box::new(a), of));
+            }
             let mut list = vec![self.additive()?];
             while self.sym(",") {
                 list.push(self.additive()?);
             }
             return self.sym(")").then(|| E::In(Box::new(a), list));
+        }
+        if self.sym("~") {
+            let odd = matches!(self.peek(), Some(Tok::Str(t)) if t == "[^ -~]");
+            self.at += 1;
+            return odd.then(|| E::Odd(Box::new(a)));
         }
         for op in ["=", "<>", "<=", ">=", "<", ">"] {
             if self.sym(op) {
@@ -989,8 +1010,23 @@ impl Sql {
                 self.sym(")").then_some(E::Lit(V::Day(day)))?
             }
             // a text, or SQL Server's `N'…'`
-            Tok::Str(t) => E::Lit(V::T(text_id(&t))),
+            Tok::Str(t) => {
+                // PostgreSQL's `'2.5'::float8`
+                if self.sym(":") {
+                    let float = self.sym(":") && self.word("FLOAT8");
+                    return float.then(|| t.parse().ok().map(|x| E::Lit(V::F(x))))?;
+                }
+                E::Lit(V::T(text_id(&t)))
+            }
             Tok::Word(w) if w == "N" && matches!(self.peek(), Some(Tok::Str(_))) => return self.primary(),
+            // PostgreSQL's `E'…'`, whose only escape here is a backslash's own
+            Tok::Word(w) if w == "E" && matches!(self.peek(), Some(Tok::Str(_))) => {
+                let Some(Tok::Str(t)) = self.peek().cloned() else {
+                    return None;
+                };
+                self.at += 1;
+                E::Lit(V::T(text_id(&t.replace("\\\\", "\\"))))
+            }
             // MySQL's `_utf8mb4 X'…'`: the text's UTF-8 bytes in hexadecimal
             Tok::Word(w) if w == "_UTF8MB4" => {
                 if !self.word("X") {
@@ -1050,6 +1086,9 @@ impl Sql {
                 let filled = self.floats && !nullable;
                 let ty = if self.word("BIGINT") || self.word("SIGNED") || self.word("INT64") {
                     Ty::I
+                } else if self.word("INT256") {
+                    // (its whole numbers past 64 bits are held as decimals are)
+                    Ty::D
                 } else if self.word("DOUBLE") {
                     self.word("PRECISION");
                     Ty::F
@@ -1313,6 +1352,11 @@ fn eval(e: &E, env: &Env, group: &[Env], d: &Dialect) -> Result<V, String> {
             }
             V::B(found)
         }
+        E::Among(..) => return Err("a select within a condition of no filter".into()),
+        E::OneOf(x, of) => match whole_key(eval(x, env, group, d)?)? {
+            None => V::Null,
+            Some(k) => V::B(of.contains(&k)),
+        },
         E::Case(arms, other) => {
             for (c, v) in arms {
                 if eval(c, env, group, d)? == V::B(true) {
@@ -1375,6 +1419,16 @@ fn eval(e: &E, env: &Env, group: &[Env], d: &Dialect) -> Result<V, String> {
                     _ => x.abs(),
                 })
             }
+        },
+        E::Odd(x) => match eval(x, env, group, d)? {
+            V::Null => V::Null,
+            V::T(i) => V::B(
+                text_at(i)
+                    .ok_or("no such text")?
+                    .chars()
+                    .any(|c| !(' '..='~').contains(&c)),
+            ),
+            _ => return Err("~ of a value that is not a text".into()),
         },
         E::Text(f, x) => match eval(x, env, group, d)? {
             V::Null => V::Null,
@@ -1478,6 +1532,7 @@ fn ty_of(e: &E, cols: &[(String, Ty)]) -> Option<Ty> {
         E::Cast(_, ty) => Some(*ty),
         E::Fn(..) => Some(Ty::F),
         E::Text(..) => Some(Ty::T),
+        E::Odd(..) => Some(Ty::B),
         E::Agg(f, Some(x)) if f != "COUNT" && f != "COUNT_BIG" => t(x),
         _ => Some(Ty::I),
     }
@@ -1622,6 +1677,47 @@ fn table(name: &str, narrow: bool, many: bool) -> Option<Rows> {
     }
 }
 
+/// A whole number or a day as a key; `None`: null.
+fn whole_key(v: V) -> Result<Option<i64>, String> {
+    match v.wide() {
+        V::Null => Ok(None),
+        V::I(n) | V::Day(n) => Ok(Some(n)),
+        _ => Err("the fake looks whole numbers and days up in a select".into()),
+    }
+}
+
+/// The condition `e` with each select within it answered.
+fn settled(e: &E, d: &Dialect) -> Result<E, String> {
+    let all = |v: &[E]| v.iter().map(|x| settled(x, d)).collect::<Result<Vec<_>, _>>();
+    let one = |x: &E| settled(x, d).map(Box::new);
+    Ok(match e {
+        E::Among(x, of) => {
+            let (cols, rows) = answer_select(of, d)?;
+            let mut keys = std::collections::HashSet::new();
+            if cols.len() != 1 {
+                return Err("subquery has too many columns".into());
+            }
+            for r in rows {
+                // (one null among them and nothing is out of the list: none is sent)
+                let k = whole_key(r.first().ok_or("no column")?.1)?;
+                keys.insert(k.ok_or("a null key in the select within")?);
+            }
+            E::OneOf(x.clone(), Arc::new(keys))
+        }
+        E::And(v) => E::And(all(v)?),
+        E::Or(v) => E::Or(all(v)?),
+        E::Not(x) => E::Not(one(x)?),
+        E::Cmp(op, a, b) => E::Cmp(op.clone(), one(a)?, one(b)?),
+        E::Case(arms, other) => E::Case(
+            (arms.iter())
+                .map(|(c, v)| Ok((settled(c, d)?, settled(v, d)?)))
+                .collect::<Result<_, String>>()?,
+            other.as_deref().map(one).transpose()?,
+        ),
+        e => e.clone(),
+    })
+}
+
 /// The rows and columns of `q` (the joined columns after the table's).
 fn rows_of(q: &Select, d: &Dialect) -> Result<Rows, String> {
     if (!q.order.is_empty() || q.limit.is_some()) && !q.group.is_empty() {
@@ -1651,7 +1747,7 @@ fn rows_of(q: &Select, d: &Dialect) -> Result<Rows, String> {
         }
         all.ok_or("an empty UNION ALL")?
     };
-    for (inner, left, right) in &q.joins {
+    for (inner, left, right, inner_join) in &q.joins {
         let (icols, irows) = answer_select(inner, d)?;
         // the keys compare under an explicit `COLLATE`, else under the collation of REGION
         // (the right key keeps the one of the column its select renames), else byte for byte
@@ -1671,8 +1767,9 @@ fn rows_of(q: &Select, d: &Dialect) -> Result<Rows, String> {
             },
             _ => compare(a, b).is_some_and(|o| o.is_eq()),
         };
-        for r in &mut rows {
-            let key = eval(left, r, &[], d)?;
+        let mut joined = Vec::with_capacity(rows.len());
+        for mut r in rows {
+            let key = eval(left, &r, &[], d)?;
             let hit: Vec<&Env> = irows
                 .iter()
                 .filter(|ir| equal(key, eval(right, ir, &[], d).unwrap_or(V::Null)))
@@ -1680,14 +1777,20 @@ fn rows_of(q: &Select, d: &Dialect) -> Result<Rows, String> {
             if hit.len() > 1 {
                 return Err("the fake joins at most one row".into());
             }
+            if *inner_join && hit.is_empty() {
+                continue;
+            }
             for (n, _) in &icols {
                 let v = hit.first().map_or(Ok(V::Null), |ir| get(ir, n))?;
                 r.push((n.clone(), v));
             }
+            joined.push(r);
         }
+        rows = joined;
         cols.extend(icols);
     }
     if let Some(f) = &q.filter {
+        let f = &settled(f, d)?;
         let mut kept = Vec::new();
         for r in rows {
             if eval(f, &r, &[], d)? == V::B(true) {
@@ -2060,10 +2163,10 @@ fn sent_divs(queries: &[String], units: &str) {
 
 /// Measures whose rows mix a Currency with another kind: `IF` and `SWITCH` branches and `DIVIDE`
 /// alternates of a Currency (a column, a Currency by a double rounded, a Currency quotient)
-/// beside a double, a whole number or a constant, nested and under a `FILTER`. The evaluator's
-/// `SUMX` and `AVERAGEX` are a Currency over a group whose values are all Currency (an average
-/// rounded to 4 places: groups 2 and 3 of `CurAvg`, group 1 of `AltCur`), or where the `IF` or the `SWITCH` is
-/// of a Currency and whole numbers (every group of `Ones` and `FiltMix`), and a double of every value otherwise.
+/// beside a double, a whole number or a constant, nested, under a `FILTER`, within a part of the value, negated and in
+/// a minimum; a Currency and a double added. An `IF` or a `SWITCH` has one type, told by its branches: a Currency
+/// with whole numbers, a double beside one. A `DIVIDE` with an alternate of another type keeps each row's
+/// (`AltCur`: a Currency in group 1, a double elsewhere).
 const MIXES: &[(&str, &str)] = &[
     (
         "Either",
@@ -2097,6 +2200,32 @@ const MIXES: &[(&str, &str)] = &[
     (
         "MixCount",
         "COUNTX(Sales, IF(Sales[QTY] > 0, Sales[AMOUNT], Sales[PRICE]))",
+    ),
+    // (one type, a decimal number, in every group: G656)
+    (
+        "MixLeast",
+        "MINX(Sales, IF(Sales[QTY] > 0, Sales[AMOUNT], Sales[PRICE]))",
+    ),
+    (
+        "MixMin",
+        "MINX(Sales, IF(Sales[QTY] > 0, Sales[AMOUNT], Sales[QTY]))",
+    ),
+    (
+        "MixPart",
+        "SUMX(Sales, IF(Sales[QTY] > 0, Sales[AMOUNT], Sales[PRICE]) + 1)",
+    ),
+    (
+        "WholePart",
+        "AVERAGEX(Sales, (IF(Sales[QTY] > 0, Sales[AMOUNT], 1) + 1) * Sales[QTY])",
+    ),
+    (
+        "MixNeg",
+        "SUMX(Sales, -IF(Sales[QTY] > 0, Sales[AMOUNT], Sales[PRICE]))",
+    ),
+    ("Added", "SUMX(Sales, Sales[AMOUNT] + Sales[PRICE])"),
+    (
+        "Less",
+        "AVERAGEX(Sales, Sales[PRICE] - Sales[AMOUNT] + Sales[QTY])",
     ),
 ];
 
@@ -2310,11 +2439,13 @@ fn third_joins(queries: &[String], open: char, close: char) {
 }
 
 /// The counts by sign of `Inf`'s rows divided by a blank or 0 (`price` the source's PRICE, `zero`
-/// its 0): positive, negative and 0 dividends.
+/// its 0): positive (a source that takes NaN for one is told not to), negative and 0 dividends.
 fn sent_signs(queries: &[String], price: &str, zero: &str) {
     for op in [">", "<", "="] {
         let want = format!("COALESCE({price}, {zero}) {op} {zero}) THEN ");
-        assert!(queries.iter().any(|x| x.contains(&want)), "{want}\n{queries:#?}");
+        let nan = format!("COALESCE({price}, {zero}) {op} {zero} AND (COALESCE({price}, {zero})) <> 'NaN')");
+        let sent = |x: &String| x.contains(&want) || op == ">" && x.contains(&nan);
+        assert!(queries.iter().any(sent), "{want}\n{queries:#?}");
     }
 }
 
@@ -2327,26 +2458,16 @@ fn alone(s: &mut Session, connector: &str, visuals: &[String]) {
     }
 }
 
-/// Measures whose row expressions the sources would not compute as DAX does: a Currency with a
-/// double (the evaluator's type depends on the double's values), a Currency rounding within
-/// another, branches mixing a Currency with another kind, a double in a condition.
+/// Measures whose row expressions the sources would not compute as DAX does: a Currency rounding within
+/// another, a quotient and its alternate of two types within a part of the value, a number whose type is not that of
+/// its value beside a Currency, a double in a condition.
 const KEPT: &[(&str, &str)] = &[
-    ("Added", "SUMX(Sales, Sales[AMOUNT] + Sales[PRICE])"),
     ("Nested", "SUMX(Sales, Sales[AMOUNT] / 2 * Sales[PRICE])"),
-    // branches mixing a Currency with another kind within a part of the value, negated, and
-    // in a minimum (the evaluator keeps the winning row's type)
     (
-        "MixPart",
-        "SUMX(Sales, IF(Sales[QTY] > 0, Sales[AMOUNT], Sales[PRICE]) + 1)",
+        "AltPart",
+        "SUMX(Sales, DIVIDE(Sales[PRICE], Sales[GRP] - 1, Sales[AMOUNT]) + 1)",
     ),
-    (
-        "MixNeg",
-        "SUMX(Sales, -IF(Sales[QTY] > 0, Sales[AMOUNT], Sales[PRICE]))",
-    ),
-    (
-        "MixMin",
-        "MINX(Sales, IF(Sales[QTY] > 0, Sales[AMOUNT], Sales[PRICE]))",
-    ),
+    ("Typed", "SUMX(Sales, IF(Sales[QTY] > 0, Sales[AMOUNT], 1.0))"),
     (
         "Halves",
         "SUMX(FILTER(Sales, Sales[QTY] > 1 || Sales[PRICE] > 0.5), Sales[ID])",
@@ -3867,7 +3988,11 @@ fn on_values(s: &mut Session, connector: &str, statements: &dyn Fn() -> Vec<Stri
                 usize::from(sent && *cut),
                 "{fields:?} {filters:?} {ran:#?}"
             );
-            assert_eq!(!d["direct_query"]["top_n"].is_null(), sent && *cut, "{d}");
+            // the first of a column the visual does not show are told before it, here where the source does not
+            let told = filters
+                .iter()
+                .any(|f| !f["top"].is_null() && !fields.contains(&f["field"].as_str().unwrap()));
+            assert_eq!(!d["direct_query"]["top_n"].is_null(), told || sent && *cut, "{d}");
             if joined {
                 let kept = ran.iter().filter(of_groups).any(|q| !q.contains(" ORDER BY "));
                 assert_eq!(kept, sent && *having, "{fields:?} {filters:?} {ran:#?}");
@@ -3879,11 +4004,11 @@ fn on_values(s: &mut Session, connector: &str, statements: &dyn Fn() -> Vec<Stri
 }
 
 /// A top N whose last place is tied by more values than the source is asked for (`PG_MANY`'s 1,296
-/// more sales, of quantities -2 to 4): evaluated here over the groups of the sales shown, and over
-/// the rows where the visual does not show them, a group per sale being too many.
+/// more sales, of quantities -2 to 4): evaluated here over the groups of the sales, which the visual shows, or which are
+/// asked before it where it does not.
 fn long_ties(s: &mut Session, connector: &str) {
     s.direct_query.sent = true;
-    for (field, path) in [("Sales[ID]", "aggregate"), ("Sales[GRP]", "rows")] {
+    for (field, shown) in [("Sales[ID]", true), ("Sales[GRP]", false)] {
         let v = table_visual(s, &[field, "[Sum]"]);
         run(
             s,
@@ -3891,8 +4016,8 @@ fn long_ties(s: &mut Session, connector: &str) {
             json!({"page": "Main", "visual": v, "field": "Sales[ID]", "top": 4, "by": "[Sum]"}),
         );
         let d = compare_paths(s, connector, &[v]).remove(0);
-        assert_eq!(path_of(&d, "Sales"), path, "{d}");
-        assert!(d["direct_query"]["top_n"].is_null(), "{d}");
+        assert_eq!(path_of(&d, "Sales"), "aggregate", "{d}");
+        assert_eq!(d["direct_query"]["top_n"].is_null(), shown, "{d}");
     }
 }
 
@@ -4919,7 +5044,7 @@ const LONG_TEXTS: &[(&str, &str)] = &[
 ];
 
 /// A condition keeping the texts before `aaN` in DAX's order: the case variants of the first
-/// three letters scatter them in the source's order, past the ranges a row expression holds.
+/// three letters scatter them in the source's order, past the ranges a row expression holds. They are listed.
 const SCATTERED: &[(&str, &str)] = &[(
     "Scattered",
     "SUMX(FILTER(Sales, Sales[REGION] < \"aaN\"), Sales[QTY])",
@@ -4938,7 +5063,7 @@ fn listed_on(statements: &[String], collated: &str) -> Option<usize> {
 /// `Before` the two runs of its dropped values in the source's order (`É` and `é` sort with `e`,
 /// before `N`, in DAX's order, so they are kept; `on`: the column as the lists compare it and a
 /// text literal), and the
-/// visuals of `scattered` (a session of [`SCATTERED`]) read the rows.
+/// visuals of `scattered` (a session of [`SCATTERED`]) too.
 fn long_texts_sent(
     s: &mut Session,
     connector: &str,
@@ -4946,7 +5071,7 @@ fn long_texts_sent(
     statements: &dyn Fn() -> Vec<String>,
     on: (&str, &dyn Fn(&str) -> String),
     dropped: usize,
-    scattered: (&Session, &[String]),
+    scattered: (&mut Session, &[String]),
 ) {
     let (collated, lit) = on;
     check(s, connector, visuals);
@@ -4956,12 +5081,7 @@ fn long_texts_sent(
         let range = format!("({collated} >= {} AND {collated} <= {})", lit(lo), lit(hi));
         assert!(sent.iter().any(|q| q.contains(&range)), "{range}\n{sent:#?}");
     }
-    let (kept, visuals) = scattered;
-    for v in visuals {
-        let d = data(kept, v);
-        assert_eq!(d["status"], "ok", "{d}");
-        assert_eq!(path(&d), "rows", "{d}");
-    }
+    alone(scattered.0, connector, scattered.1);
 }
 
 /// Two visuals of [`FILTERED`] filtered on Sales[REGION] when it also holds the generated values
@@ -5096,35 +5216,30 @@ const TWO_TEXTS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Sales[REGION] compared with itself: the ranks of its eight values on both sides pass the cap
-/// of a row expression's nodes, so the visual reads the rows.
-const TWO_TEXTS_PAST_CAP: &[(&str, &str)] = &[(
+/// Sales[REGION] compared with itself: ranks of eight values on both sides.
+const TWO_TEXTS_ALIKE: &[(&str, &str)] = &[(
     "Itself",
     "COUNTX(FILTER(Sales, Sales[REGION] == Sales[REGION]), Sales[ID])",
 )];
 
 /// The visuals of [`TWO_TEXTS`] are answered from the source's groups with the rows' values, each
 /// column's rank a `CASE` of its lists (`listed`, how the source writes a joined Product[REGION]
-/// listed); `past_cap`, a session of [`TWO_TEXTS_PAST_CAP`], reads the rows.
+/// listed), and so are those of `alike`, a session of [`TWO_TEXTS_ALIKE`].
 fn two_texts_sent(
     s: &mut Session,
     connector: &str,
     visuals: &[String],
     queries: &dyn Fn() -> Vec<String>,
     listed: &str,
-    past_cap: (&Session, &[String]),
+    alike: (&mut Session, &[String]),
 ) {
     check(s, connector, visuals);
     let ranked: Vec<String> = queries()
         .into_iter()
-        .filter(|q| q.contains(" IS NOT NULL THEN CASE WHEN ") && q.contains(listed))
+        .filter(|q| q.contains(" THEN ") && q.contains(" ELSE ") && q.contains(listed))
         .collect();
     assert!(!ranked.is_empty(), "{listed}\n{:#?}", queries());
-    for v in past_cap.1 {
-        let d = data(past_cap.0, v);
-        assert_eq!(d["status"], "ok", "{d}");
-        assert_eq!(path(&d), "rows", "{d}");
-    }
+    check(alike.0, connector, alike.1);
 }
 
 /// The lists of [`RELATED_TEXTS`] in the statements `queries`, `on(alias)` writing a joined
@@ -5163,11 +5278,14 @@ pub(crate) mod postgres {
     /// A column of a table given to a [`Source`]: its name, its type in the model, its values.
     pub(crate) type Given<'a> = (&'a str, &'a str, &'a [CellValue]);
 
+    /// A statement a [`Source`] answered: the connection that sent it (each has its thread), its text, its rows.
+    type Received = (std::thread::ThreadId, String, usize);
+
     /// A fake PostgreSQL server of the tables given to it, for the comparisons of random models.
     pub(crate) struct Source {
         server: fake::FakeServer,
         tables: Arc<std::sync::Mutex<Arc<Served>>>,
-        asked: Arc<std::sync::Mutex<Vec<(String, usize)>>>,
+        asked: Arc<std::sync::Mutex<Vec<Received>>>,
         /// The network to it.
         pub(crate) network: fake::Network,
     }
@@ -5176,7 +5294,7 @@ pub(crate) mod postgres {
         pub(crate) fn start() -> Source {
             let tables: Arc<std::sync::Mutex<Arc<Served>>> = Arc::default();
             let held = Arc::clone(&tables);
-            let asked: Arc<std::sync::Mutex<Vec<(String, usize)>>> = Arc::default();
+            let asked: Arc<std::sync::Mutex<Vec<Received>>> = Arc::default();
             let told = Arc::clone(&asked);
             let answer = move |q: &str| {
                 let now = Arc::clone(&held.lock().unwrap());
@@ -5201,7 +5319,8 @@ pub(crate) mod postgres {
                     Reply::Rows { rows, .. } => rows.len(),
                     _ => 0,
                 };
-                told.lock().unwrap().push((q.to_string(), rows));
+                let by = std::thread::current().id();
+                told.lock().unwrap().push((by, q.to_string(), rows));
                 r
             };
             let script = Script::new(USER, PASSWORD, Arc::new(answer));
@@ -5216,7 +5335,20 @@ pub(crate) mod postgres {
 
         /// The statements it answered since this was last asked, each with its number of rows.
         pub(crate) fn asked(&self) -> Vec<(String, usize)> {
-            std::mem::take(&mut *self.asked.lock().unwrap())
+            let asked = std::mem::take(&mut *self.asked.lock().unwrap());
+            asked.into_iter().map(|(_, q, n)| (q, n)).collect()
+        }
+
+        /// [`Source::asked`], a statement described then run told once. Several connections are answered at once: what
+        /// follows a statement is what follows it on its own.
+        pub(crate) fn sent(&self) -> Vec<(String, usize)> {
+            let mut asked = std::mem::take(&mut *self.asked.lock().unwrap());
+            let mut last = std::collections::HashMap::new();
+            asked.retain(|(by, q, n)| {
+                let now = Some((q.clone(), *n));
+                last.insert(*by, now.clone()) != Some(now)
+            });
+            asked.into_iter().map(|(_, q, n)| (q, n)).collect()
         }
 
         /// `host:port`.
@@ -5365,10 +5497,11 @@ pub(crate) mod postgres {
     /// A relationship on dates (G10): the source's 32-bit columns sent as `date` ones, days after
     /// 2000-01-01, Sales[PK] and Product[PK] dates of the model. The join is the source's, a
     /// visual by a column of Product, by its key and under a filter on it giving the rows'
-    /// values; with one side a time stamp the rows are read.
+    /// values; where they are time stamps each table is grouped or read on its own, and related here.
     #[test]
     fn postgresql_date_keys_are_joined_in_the_group_by() {
-        for (stamped, path) in [(false, "aggregate"), (true, "rows")] {
+        for stamped in [false, true] {
+            let path = "aggregate";
             let dates = move |q: &str| match reply_in(&PG_INT, q) {
                 Reply::Rows {
                     mut columns,
@@ -5378,7 +5511,7 @@ pub(crate) mod postgres {
                         if *ty != oid::INT4 {
                             continue;
                         }
-                        let stamp = stamped && q.contains("\"product\"") && *name == "PK";
+                        let stamp = stamped && *name == "PK";
                         *ty = if stamp { oid::TIMESTAMP } else { oid::DATE };
                         for v in rows.iter_mut().filter_map(|r| r.get_mut(i)).flatten() {
                             let day: i64 = v.parse().unwrap();
@@ -5396,6 +5529,8 @@ pub(crate) mod postgres {
                 ("Share", "DIVIDE([Paid], CALCULATE([Paid], ALL(Product)))"),
             ];
             let (srv, _dir, mut s, _) = start_as("shop", dates, &measures);
+            // (a small table is not worth it)
+            s.direct_query.counted = stamped;
             for (table, columns) in [
                 ("Sales", &["PK", "GRP", "QTY"][..]),
                 ("Product", &["PK", "CAT"]),
@@ -5616,6 +5751,43 @@ pub(crate) mod postgres {
     fn postgresql_a_top_n_tied_past_the_values_asked_for_is_evaluated_here() {
         let (_srv, _dir, mut s, _) = start("shop", &PG_MANY, COMPOSED);
         long_ties(&mut s, "postgresql");
+    }
+
+    /// The distinct count of a field is the source's own, as that of a measure.
+    #[test]
+    fn postgresql_distinct_counts_of_a_field_and_of_a_measure_are_the_source_s() {
+        for count in ["[Kinds]", "Count(Sales[QTY])"] {
+            let (_srv, _dir, mut s, _) = start("shop", &PG, &[("Kinds", "DISTINCTCOUNT(Sales[QTY])")]);
+            let v = table_visual(&mut s, &["Sales[GRP]", count, "Sum(Sales[AMOUNT])"]);
+            let want = compare_paths(&mut s, "postgresql", std::slice::from_ref(&v)).remove(0);
+            s.direct_query.counted = true;
+            run(
+                &mut s,
+                "view.set_direct_query",
+                json!({"allow_connectors": ["postgresql"]}),
+            );
+            let d = data(&s, &v);
+            assert_eq!(
+                (&d["rows"], &d["totals"], &d["columns"]),
+                (&want["rows"], &want["totals"], &want["columns"]),
+                "{count}"
+            );
+            assert_eq!(path_of(&d, "Sales"), "aggregate", "{count} {d}");
+            let sales = d["direct_query"]["tables"].as_array().unwrap();
+            let sales = sales.iter().find(|t| t["table"] == "Sales").unwrap();
+            let ran: Vec<&str> = sales["queries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            let counted = |q: &str| q.contains("COUNT(*) AS \"bicraft_dq_count\"");
+            // by group, and the total
+            for by in [true, false] {
+                let one = |q: &&str| counted(q) && q.contains("\"GRP\"") == by;
+                assert!(ran.iter().any(one), "{count} {ran:#?}");
+            }
+        }
     }
 
     #[test]
@@ -5858,14 +6030,14 @@ pub(crate) mod postgres {
     #[test]
     fn postgresql_two_text_columns_compared_are_sent_in_the_group_by() {
         let (srv, _dir, mut s, visuals) = start("shop", &PG, TWO_TEXTS);
-        let (_kept, _kept_dir, kept, past) = start("shop", &PG, TWO_TEXTS_PAST_CAP);
+        let (_kept, _kept_dir, mut kept, past) = start("shop", &PG, TWO_TEXTS_ALIKE);
         two_texts_sent(
             &mut s,
             "postgresql",
             &visuals,
             &|| srv.seen().prepared,
             "\"bicraft_dq_d0_v0\" COLLATE \"C\" IN (",
-            (&kept, &past),
+            (&mut kept, &past),
         );
     }
 
@@ -5882,7 +6054,7 @@ pub(crate) mod postgres {
     #[test]
     fn postgresql_text_conditions_past_a_list_are_sent_as_the_values_dropped_or_as_ranges() {
         let (srv, _dir, mut s, visuals) = start("shop", &PG_MANY, LONG_TEXTS);
-        let (_kept, _kept_dir, kept, past) = start("shop", &PG_MANY, SCATTERED);
+        let (_kept, _kept_dir, mut kept, past) = start("shop", &PG_MANY, SCATTERED);
         long_texts_sent(
             &mut s,
             "postgresql",
@@ -5890,7 +6062,7 @@ pub(crate) mod postgres {
             &|| srv.seen().prepared,
             ("\"REGION\" COLLATE \"C\"", &pg_text),
             18,
-            (&kept, &past),
+            (&mut kept, &past),
         );
     }
 
@@ -5908,12 +6080,24 @@ pub(crate) mod postgres {
         );
     }
 
+    /// The relationship between tables of two databases is limited: the products are listed with their sales, those of no
+    /// product under none, and `RELATED` says that it does not follow it.
     #[test]
-    fn postgresql_related_columns_of_another_connection_read_the_rows() {
-        let (srv, _dir, s, visuals) = start("other", &PG, MEASURES);
+    fn postgresql_related_columns_of_another_connection_are_not_joined() {
+        let (srv, _dir, mut s, visuals) = start("other", &PG, MEASURES);
         let d = data(&s, &visuals[0]);
+        assert_eq!(d["status"], "error", "{d}");
+        assert!(
+            d["reason"].to_string().contains("the relationship is limited"),
+            "{d}"
+        );
+        let by_product = table_visual(&mut s, &["Product[PK]", "Sum(Sales[QTY])"]);
+        let d = data(&s, &by_product);
         assert_eq!(d["status"], "ok", "{d}");
-        assert_ne!(path(&d), "aggregate", "{d}");
+        assert!(
+            d["rows"].as_array().unwrap().iter().all(|r| !r[0].is_null()),
+            "{d}"
+        );
         assert!(srv.seen().prepared.iter().all(|q| !is_joined_group(q)));
     }
 
@@ -6089,6 +6273,12 @@ mod clickhouse {
         (srv, dir, s, visuals)
     }
 
+    #[test]
+    fn clickhouse_filters_on_values_are_applied_to_the_groups_at_the_source() {
+        let (srv, _dir, mut s, _) = start(COMPOSED);
+        on_values(&mut s, "clickhouse", &|| srv.seen().queries, true);
+    }
+
     /// ClickHouse's grouped queries answer every visual with the rows' values: sums, `RELATED`
     /// columns through a join, filters, and text conditions as lists of the source's values
     /// compared without a `COLLATE`.
@@ -6261,6 +6451,12 @@ mod bigquery {
             );
         });
         (srv, dir, s, visuals)
+    }
+
+    #[test]
+    fn bigquery_filters_on_values_are_applied_to_the_groups_at_the_source() {
+        let (srv, _dir, mut s, _) = start(COMPOSED);
+        on_values(&mut s, "bigquery", &|| srv.seen().sql(), true);
     }
 
     /// BigQuery's grouped queries answer every visual with the rows' values: sums, `RELATED`
@@ -6829,14 +7025,14 @@ mod mysql {
         ] {
             let on = Some((charset, collation));
             let (srv, _dir, mut s, visuals) = start_with(TWO_TEXTS, on);
-            let (_kept, _kept_dir, kept, past) = start_with(TWO_TEXTS_PAST_CAP, on);
+            let (_kept, _kept_dir, mut kept, past) = start_with(TWO_TEXTS_ALIKE, on);
             two_texts_sent(
                 &mut s,
                 "mysql",
                 &visuals,
                 &|| srv.seen().queries,
                 &format!("{listed} IN (_utf8mb4 X'"),
-                (&kept, &past),
+                (&mut kept, &past),
             );
         }
     }
@@ -6869,7 +7065,7 @@ mod mysql {
     fn mysql_text_conditions_past_a_list_are_sent_as_the_values_dropped_or_as_ranges() {
         let ci = Some(("utf8mb4", "utf8mb4_0900_ai_ci"));
         let (srv, _dir, mut s, visuals) = start_many(LONG_TEXTS, ci, true);
-        let (_kept, _kept_dir, kept, past) = start_many(SCATTERED, ci, true);
+        let (_kept, _kept_dir, mut kept, past) = start_many(SCATTERED, ci, true);
         long_texts_sent(
             &mut s,
             "mysql",
@@ -6877,7 +7073,7 @@ mod mysql {
             &|| srv.seen().queries,
             ("`REGION` COLLATE utf8mb4_bin", &my_text),
             17,
-            (&kept, &past),
+            (&mut kept, &past),
         );
     }
 
@@ -7016,6 +7212,13 @@ mod snowflake {
         measures: &[(&str, &str)],
         text: &'static str,
     ) -> (FakeServer, TempDir, Session, Vec<String>) {
+        start_answering(measures, reply(text))
+    }
+
+    fn start_answering(
+        measures: &[(&str, &str)],
+        reply: impl Fn(&str, &[String]) -> Result<Answered, String> + Send + Sync + 'static,
+    ) -> (FakeServer, TempDir, Session, Vec<String>) {
         let mut tables = HashMap::new();
         for t in ["sales", "product", "category", "segment", "word"] {
             tables.insert(
@@ -7027,7 +7230,7 @@ mod snowflake {
             token: TOKEN.into(),
             warehouse: "COMPUTE_WH".into(),
             tables,
-            answer: Some(SqlAnswer(Arc::new(reply(text)))),
+            answer: Some(SqlAnswer(Arc::new(reply))),
             ..Account::default()
         });
         let query = |t: &str, db: &str| {
@@ -7043,6 +7246,30 @@ mod snowflake {
             snowflake(s, &server)
         });
         (server, dir, s, visuals)
+    }
+
+    /// Whole numbers held as `NUMBER(38, 0)`, Snowflake's `INTEGER`, are multiplied in the grouped query.
+    #[test]
+    fn snowflake_products_of_wide_whole_numbers_are_sent_in_the_group_by() {
+        let wide = |sql: &str, binds: &[String]| {
+            let (mut cols, rows) = reply_in("text", sql, binds)?;
+            for (_, _, precision, scale) in &mut cols {
+                if *scale == Some(0) {
+                    *precision = Some(38);
+                }
+            }
+            Ok((cols, rows))
+        };
+        let measures = [
+            ("Pair", "SUMX(Sales, Sales[QTY] * Sales[GRP])"),
+            ("ByPrice", "SUMX(Sales, Sales[QTY] * Sales[PRICE])"),
+            ("Fee", "SUMX(Sales, Sales[QTY] * Sales[AMOUNT] + 1)"),
+        ];
+        let (server, _dir, mut s, visuals) = start_answering(&measures, wide);
+        check(&mut s, "snowflake", &visuals);
+        let sent = server.statements();
+        let want = "SUM(\"QTY\" * \"GRP\") AS ";
+        assert!(sent.iter().any(|q| q.contains(want)), "{want}\n{sent:#?}");
     }
 
     #[test]
@@ -7145,6 +7372,12 @@ mod snowflake {
     fn snowflake_measures_made_of_several_aggregates_are_answered_from_groups() {
         let (server, _dir, mut s, _) = start(COMPOSED);
         composed(&mut s, "snowflake", &|| server.statements());
+    }
+
+    #[test]
+    fn snowflake_filters_on_values_are_applied_to_the_groups_at_the_source() {
+        let (server, _dir, mut s, _) = start(COMPOSED);
+        on_values(&mut s, "snowflake", &|| server.statements(), true);
     }
 
     #[test]
@@ -7291,14 +7524,14 @@ mod snowflake {
             ("text en-ci", "COLLATE(\"bicraft_dq_d0_v0\", 'utf8') IN (?"),
         ] {
             let (server, _dir, mut s, visuals) = start_with(TWO_TEXTS, text);
-            let (_kept, _kept_dir, kept, past) = start_with(TWO_TEXTS_PAST_CAP, text);
+            let (_kept, _kept_dir, mut kept, past) = start_with(TWO_TEXTS_ALIKE, text);
             two_texts_sent(
                 &mut s,
                 "snowflake",
                 &visuals,
                 &|| server.statements(),
                 listed,
-                (&kept, &past),
+                (&mut kept, &past),
             );
         }
     }
@@ -7356,6 +7589,8 @@ mod sqlserver {
     /// to `nvarchar`.
     const VC_CYRILLIC_CI_AS: &[u8] = &[0xA7, 200, 0, 0x19, 0x04, 0xD0, 0x00, 0x00];
     const VC_TURKISH_CI_AS: &[u8] = &[0xA7, 200, 0, 0x1F, 0x04, 0xD0, 0x00, 0x00];
+    /// `varchar` under `Turkish_BIN2`, whose `UPPER` of `i` is `İ` too.
+    const VC_TURKISH_BIN2: &[u8] = &[0xA7, 200, 0, 0x1F, 0x04, 0x00, 0x02, 0x00];
     /// `varchar` of a case-insensitive collation in the double-byte code pages 932
     /// (`Japanese_CI_AS`, LCID 0x0411) and 936 (`Chinese_PRC_CI_AS`, LCID 0x0804).
     const VC_JAPANESE_CI_AS: &[u8] = &[0xA7, 200, 0, 0x11, 0x04, 0xD0, 0x00, 0x00];
@@ -7419,12 +7654,15 @@ mod sqlserver {
         let code_pages = [
             (VC_CYRILLIC_CI_AS, "CYRILLIC"),
             (VC_TURKISH_CI_AS, "TURKISH"),
+            (VC_TURKISH_BIN2, "TURKISH"),
             (VC_JAPANESE_CI_AS, "JAPANESE"),
             (VC_CHINESE_CI_AS, "CHINESE"),
         ];
         let charset = code_pages.iter().find(|(t, _)| *t == text).map(|(_, cs)| *cs);
         let d = Dialect {
-            region: if text == NV_CI_AS || charset.is_some() {
+            region: if text == VC_TURKISH_BIN2 {
+                Coll::Exact
+            } else if text == NV_CI_AS || charset.is_some() {
                 Coll::Ci
             } else {
                 Coll::Exact
@@ -7663,6 +7901,13 @@ mod sqlserver {
         text_whole(&mut s, "sqlserver", true);
     }
 
+    /// A binary Turkish collation compares exactly and upper-cases `i` to `İ` all the same: `izmir` met no `Izmir`.
+    #[test]
+    fn sql_server_keys_of_a_binary_turkish_collation_meet_whatever_the_case_of_i() {
+        let (_srv, _dir, mut s, _) = start_with(MEASURES, VC_TURKISH_BIN2);
+        text_ascii_i(&mut s, "sqlserver");
+    }
+
     /// `varchar` in the double-byte code pages 932 (`Japanese_CI_AS`) and 936
     /// (`Chinese_PRC_CI_AS`): Japanese and Chinese keys compared as the Unicode text they are read
     /// as, with the rows' values (G10).
@@ -7691,9 +7936,9 @@ mod sqlserver {
 
     /// Answered from the groups, the source not asked to filter or cut them.
     #[test]
-    fn sql_server_filters_on_values_are_answered_from_groups() {
+    fn sql_server_filters_on_values_are_applied_to_the_groups_at_the_source() {
         let (srv, _dir, mut s, _) = start(COMPOSED);
-        on_values(&mut s, "sqlserver", &|| srv.seen().batches, false);
+        on_values(&mut s, "sqlserver", &|| srv.seen().batches, true);
     }
 
     #[test]
@@ -7833,14 +8078,14 @@ mod sqlserver {
     fn sql_server_two_text_columns_compared_are_sent_in_the_group_by() {
         for (text, collate) in [(NV_BIN2, ""), (NV_CI_AS, " COLLATE Latin1_General_100_BIN2")] {
             let (srv, _dir, mut s, visuals) = start_with(TWO_TEXTS, text);
-            let (_kept, _kept_dir, kept, past) = start_with(TWO_TEXTS_PAST_CAP, text);
+            let (_kept, _kept_dir, mut kept, past) = start_with(TWO_TEXTS_ALIKE, text);
             two_texts_sent(
                 &mut s,
                 "sqlserver",
                 &visuals,
                 &|| srv.seen().batches,
                 &format!("[bicraft_dq_d0_v0]{collate} IN (N'"),
-                (&kept, &past),
+                (&mut kept, &past),
             );
         }
     }
@@ -7870,7 +8115,7 @@ mod sqlserver {
     #[test]
     fn sql_server_text_conditions_past_a_list_are_sent_as_the_values_dropped_or_as_ranges() {
         let (srv, _dir, mut s, visuals) = start_distinct(LONG_TEXTS, NV_CI_AS, Distinct::Generated);
-        let (_kept, _kept_dir, kept, past) = start_distinct(SCATTERED, NV_CI_AS, Distinct::Generated);
+        let (_kept, _kept_dir, mut kept, past) = start_distinct(SCATTERED, NV_CI_AS, Distinct::Generated);
         long_texts_sent(
             &mut s,
             "sqlserver",
@@ -7878,7 +8123,7 @@ mod sqlserver {
             &|| srv.seen().batches,
             ("[REGION] COLLATE Latin1_General_100_BIN2", &ms_text),
             17,
-            (&kept, &past),
+            (&mut kept, &past),
         );
     }
 
@@ -8130,6 +8375,12 @@ mod databricks {
     }
 
     #[test]
+    fn databricks_filters_on_values_are_applied_to_the_groups_at_the_source() {
+        let (server, _dir, mut s, _) = start(COMPOSED);
+        on_values(&mut s, "databricks", &|| server.statements(), true);
+    }
+
+    #[test]
     fn databricks_relationships_filtering_both_ways_are_joined_for_filters_on_the_fact() {
         let (server, _dir, mut s, _) = start(MEASURES);
         both_ways(&mut s, "databricks", &|| server.statements());
@@ -8274,14 +8525,14 @@ mod databricks {
             ("string collate UTF8_LCASE", " COLLATE UTF8_BINARY"),
         ] {
             let (server, _dir, mut s, visuals) = start_with(TWO_TEXTS, text);
-            let (_kept, _kept_dir, kept, past) = start_with(TWO_TEXTS_PAST_CAP, text);
+            let (_kept, _kept_dir, mut kept, past) = start_with(TWO_TEXTS_ALIKE, text);
             two_texts_sent(
                 &mut s,
                 "databricks",
                 &visuals,
                 &|| server.statements(),
                 &format!("`bicraft_dq_d0_v0`{collate} IN (:p"),
-                (&kept, &past),
+                (&mut kept, &past),
             );
         }
     }
@@ -8621,6 +8872,9 @@ mod trino {
         }
         let count = || srv.seen().queries.iter().filter(|q| is_joined_group(q)).count();
         hostile(&mut s, &visuals[0], &count);
+
+        let (_dir, mut s, _) = start(COMPOSED, "engine-dq-fold-trino-values");
+        on_values(&mut s, "starburst", &|| srv.seen().queries, true);
 
         let (_dir, mut s, visuals) = start(DIVS, "engine-dq-fold-trino-divs");
         check(&mut s, "starburst", &visuals);

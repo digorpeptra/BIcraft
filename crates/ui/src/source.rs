@@ -14,7 +14,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use serde_json::Value;
 
-/// Snapshot images by id (`docs/view-snapshot.md`, "Images").
+/// Snapshot images by id (`docs/dev/interface.md`, "Images").
 pub type Assets = HashMap<String, Arc<[u8]>>;
 
 /// One snapshot of the open report, as the viewer receives it.
@@ -65,7 +65,7 @@ pub enum Origin {
     },
     Remote(Server),
     /// A model never saved, recovered from journal `id` (`recovery.apply {id}`) into a new,
-    /// empty session of its own (the desktop's recovery folder, docs/recovery.md): a tab with no
+    /// empty session of its own (the desktop's recovery folder, docs/dev/recovery.md): a tab with no
     /// file until Save As. `name` is the model's (the tab's label).
     Recovered {
         id: String,
@@ -137,7 +137,7 @@ pub const NO_VIEW_EXPORT: &str =
 /// From the window to the worker.
 #[derive(Debug)]
 pub enum Request {
-    /// A `view.interact` action (`docs/view-snapshot.md`, "Interactions").
+    /// A `view.interact` action (`docs/dev/interface.md`, "What a reader does on a page").
     Interact(Value),
     /// Run an engine command (`crates/engine/src/commands.rs`) on the source's session; the
     /// answer is [`Update::Ran`] with the same `tag`, then the next snapshot.
@@ -147,7 +147,7 @@ pub enum Request {
         params: Value,
     },
     /// A viewer export of the source's view (`{action: "export_data" | "export_pdf", …}`,
-    /// docs/server-mode.md, "Exports from the viewer"): the server runs it under the view's own
+    /// docs/dev/server-mode.md, "Exports from the viewer"): the server runs it under the view's own
     /// state and offers the file, which the browser downloads; nothing is written in the
     /// workspace. The answer is [`Update::Ran`] with the same `tag` (the export's result, with
     /// the file's `name`). Only the browser on a server takes it ([`crate::shell::Shell::view_exports`]).
@@ -158,7 +158,7 @@ pub enum Request {
     /// List the files of the source's server workspace (`GET /w/<id>/files/`): [`Update::Files`].
     /// Local files have no workspace (the shell's Open dialog browses the disk).
     ListFiles,
-    /// An owner's request about the embed tokens of the server workspace (docs/embedding.md,
+    /// An owner's request about the embed tokens of the server workspace (docs/dev/embedding.md,
     /// "The owner's screen"), sent with this view's token; the answer is [`Update::Ran`] with the
     /// same `tag` (the server's JSON). A local file has no embed tokens.
     EmbedTokens {
@@ -193,6 +193,8 @@ pub enum Update {
     Status(String),
     /// The rows of this table are loading from their source, for the visuals (a status-bar message).
     Loading(String),
+    /// So many rows were read for this table so far (a status-bar message).
+    Reading(String, u64),
     /// A save or a refresh writes the rows of this table, so many of them; `None`: it puts the file together (a
     /// status-bar message).
     Writing(Option<(String, usize)>),
@@ -267,10 +269,19 @@ pub type Notify = Arc<dyn Fn() + Send + Sync>;
 /// The command a newer one replaces: it stops when nobody waits for its answer.
 const REPLACED: &str = "query.preview";
 
+/// The DAX query view's query: its Cancel stops that one, wherever it runs.
+const QUERY: &str = "dax.evaluate";
+
 /// Whether one may stop command `id` while it runs: it gets its own cancel flag when sent.
 fn stoppable(id: &str) -> bool {
-    id == REPLACED || crate::stop_ui::LONG.contains(&id)
+    is_read(id) || crate::stop_ui::LONG.contains(&id)
 }
+
+/// Whether what command `id` gives is of use to the window alone: it stops once the window has gone.
+fn is_read(id: &str) -> bool {
+    [REPLACED, QUERY].contains(&id)
+}
+
 /// Flags kept at most (a source that never runs its commands, the oldest dropped).
 const MAX_CALL_FLAGS: usize = 64;
 
@@ -278,7 +289,7 @@ const MAX_CALL_FLAGS: usize = 64;
 /// stop that command only ([`Worker::cancel_call`]), a preview a newer one replaces, a refresh; a worker that
 /// runs the engine on its thread hands it to the session for that command
 /// (`Session::execute_with_cancel`), one that asks a server closes that command's connection, which
-/// stops it there (docs/web-deployment.md); both forget it after ([`CallFlags::done`]).
+/// stops it there (docs/dev/web-deployment.md); both forget it after ([`CallFlags::done`]).
 #[derive(Clone, Default)]
 pub struct CallFlags(Arc<std::sync::Mutex<Vec<CallFlag>>>);
 
@@ -364,7 +375,8 @@ impl Link {
 }
 
 /// A data source the shell drives itself instead of a worker thread: the browser shell
-/// (`apps/bicraft-web`, docs/webui.md), where there are no threads and no blocking sockets. It is
+/// (`apps/bicraft-web`, docs/dev/interface.md, "Snapshots and commands"), where there are no threads and no blocking
+/// sockets. It is
 /// handed each request as the window sends it and answers through its [`Link`] (whose `requests`
 /// receiver it does not need).
 pub trait Driver {
@@ -466,7 +478,7 @@ impl Worker {
                 self.cancel.store(true, Ordering::SeqCst);
             }
             if stoppable(id) {
-                self.calls.open(*tag, id == REPLACED);
+                self.calls.open(*tag, is_read(id));
             }
         }
         if let Request::Export { tag, .. } = &r {
@@ -545,6 +557,7 @@ mod tests {
             (2, "query.preview"),
             (3, "model.summary"),
             (4, "file.save"),
+            (5, "dax.evaluate"),
         ];
         for (tag, id) in sent {
             w.send(Request::Command {
@@ -557,7 +570,7 @@ mod tests {
         assert_eq!(*stopped.lock().unwrap(), vec![1]);
         w.calls.done(1);
         drop(w);
-        assert_eq!(*stopped.lock().unwrap(), vec![1, 2]);
+        assert_eq!(*stopped.lock().unwrap(), vec![1, 2, 5]);
     }
 
     #[test]

@@ -127,6 +127,10 @@ icons! {
     Mobile => "mobile",
     Palette => "palette",
     Play => "play",
+    // BIcraft, View › Macros
+    Record => "record",
+    Stop => "stop",
+    Pause => "pause",
     Redo => "redo",
     Rename => "rename",
     SaveAs => "save-as",
@@ -178,11 +182,56 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, ink: Color32, disabled: 
         return;
     }
     let origin = rect.center() - vec2(size * 0.5, size * 0.5);
+    #[cfg(test)]
+    noted::note(painter, rect, ink, disabled);
     icon_cache::paint(painter, What::Icon(icon), origin, size, ink, disabled, || {
         let pen = Pen::new(origin, size, ink, disabled);
         draw(&pen, icon);
         pen.shapes()
     });
+}
+
+/// The icons painted in the last frame, for the tests of contrast: an icon is a mesh among the others there.
+#[cfg(test)]
+pub(crate) mod noted {
+    use egui::{Color32, Context, Id, Painter, Rect};
+
+    /// Where an icon is seen, whole and in its clip, its ink, and whether it is greyed.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Painted {
+        pub rect: Rect,
+        pub seen: Rect,
+        pub ink: Color32,
+        pub disabled: bool,
+    }
+
+    type Kept = (u64, Vec<Painted>);
+
+    fn id() -> Id {
+        Id::unique("bicraft-icons-noted")
+    }
+
+    pub(super) fn note(painter: &Painter, rect: Rect, ink: Color32, disabled: bool) {
+        let ctx = painter.ctx();
+        let pass = ctx.cumulative_pass_nr();
+        let seen = rect.intersect(painter.clip_rect());
+        ctx.data_mut(|d| {
+            let kept = d.get_temp_mut_or_default::<Kept>(id());
+            if kept.0 != pass {
+                *kept = (pass, Vec::new());
+            }
+            kept.1.push(Painted {
+                rect,
+                seen,
+                ink,
+                disabled,
+            });
+        });
+    }
+
+    pub(crate) fn last(ctx: &Context) -> Vec<Painted> {
+        ctx.data(|d| d.get_temp::<Kept>(id())).unwrap_or_default().1
+    }
 }
 
 /// A logical colour, resolved against the ink and the disabled flag.
@@ -1225,6 +1274,15 @@ fn draw(p: &Pen, icon: Icon) {
                 p.dot((x, y), 1.8, c);
             }
         }
+        I::Record => {
+            p.circle((12.0, 12.0), 8.5, N, K);
+            p.dot((12.0, 12.0), 5.0, C::Acc(RED, 1.0));
+        }
+        I::Stop => p.rect(5.5, 5.5, 18.5, 18.5, 2.0, C::Acc(RED, 1.0), N),
+        I::Pause => {
+            p.seg((8.5, 5.0), (8.5, 19.0), B);
+            p.seg((15.5, 5.0), (15.5, 19.0), B);
+        }
         I::Play => p.rshape(&[(7.0, 4.0), (19.5, 12.0), (7.0, 20.0)], 1.5, G, N),
         I::Undo | I::Redo => {
             let redo = icon == I::Redo;
@@ -1360,6 +1418,16 @@ fn draw_visual_type(p: &Pen, ty: &str) {
         "pivotTable" => {
             p.table(3.0, 4.0, 21.0, 20.0, 4, 3, B);
             p.rect(3.0, 9.0, 9.0, 20.0, 0.6, tint(B), N);
+        }
+        // a heat grid: a matrix's cells, from pale to strong
+        "heatGrid" => {
+            for (row, y) in [4.0, 9.5, 15.0].into_iter().enumerate() {
+                for (col, x) in [3.0, 9.2, 15.4].into_iter().enumerate() {
+                    let strong = [0.2, 0.45, 0.9, 0.45, 0.9, 0.3, 0.7, 0.2, 0.55];
+                    let a = strong.get(row * 3 + col).copied().unwrap_or(0.5);
+                    p.rect(x, y, x + 5.4, y + 4.7, 0.6, B.a(a), N);
+                }
+            }
         }
         "card" => {
             p.rect(3.0, 5.0, 21.0, 19.5, 2.0, N, K.a(0.6));

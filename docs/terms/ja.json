@@ -1,7 +1,7 @@
 {
   "language": "ja",
   "name": "日本語",
-  "about": "For each term: `to`, the word readers know in this language; `said`, how a phrase writes it when `to` alone does not say it (the start its forms share); `source`, the public page it was read on, empty for a proposal; `apart`, the phrases that rightly say it another way. docs/translating.md, \"Terms\".",
+  "about": "For each term: `to`, the word readers know in this language; `said`, how a phrase writes it when `to` alone does not say it (the start its forms share); `source`, the public page it was read on, empty for a proposal; `apart`, the phrases that rightly say it another way. docs/dev/translating.md, \"Terms\".",
   "terms": [
     {"en": "measure", "note": "a DAX calculation of the model", "to": "メジャー", "source": "https://learn.microsoft.com/ja-jp/power-bi/transform-model/desktop-measures"},
     {"en": "calculated column", "note": "", "to": "計算列", "source": "https://learn.microsoft.com/ja-jp/power-bi/transform-model/desktop-calculated-columns"},
@@ -62,7 +62,7 @@
     {"en": "visual calculation", "note": "a proposal: not read on a page", "to": "ビジュアル計算", "source": ""},
     {"en": "column chart", "note": "a proposal: not read on a page", "to": "縦棒グラフ", "source": ""},
     {"en": "query", "note": "a proposal: not read on a page", "to": "クエリ", "source": ""},
-    {"en": "step", "note": "a proposal: not read on a page", "to": "ステップ", "source": "", "apart": ["Apply the script to the model, as one undo step"]},
+    {"en": "step", "note": "a proposal: not read on a page", "to": "ステップ", "source": "", "apart": ["Apply the script to the model, as one undo step", "A macro plays again what you recorded, on this report or another one, in one Undo step."]},
     {"en": "parameter", "note": "a proposal: not read on a page", "to": "パラメーター", "source": ""},
     {"en": "partition", "note": "a proposal: not read on a page", "to": "パーティション", "source": ""},
     {"en": "culture", "note": "a proposal: not read on a page", "to": "カルチャ", "source": ""},
