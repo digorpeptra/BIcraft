@@ -2,6 +2,7 @@
 
 Moved from `ROADMAP.md` on 2026-11-25 (relative links adjusted to this folder). New entries go at the top, newest first. The live
 roadmap is [ROADMAP.md](../../ROADMAP.md).
+- 2027-01-01: **a visual has the rows and the figures of its query** ([G1328](../gaps-open.md#g1328-a-group-that-a-measure-filter-leaves-out-comes-back-beside-allselected-2026-12-31)), held back from 0.16.2 until corrected: pairs of values over two tables filter a visual as they filter a query, and every group, filter and measure is compared with its query in four kinds of visual.
 - 2027-01-01: **0.16.2 is made ready**, from the code of 0.16.1 and the lots joined on `day-0162`: visuals in one's own style, the Inspiration report, pages laid out for a phone, refreshes larger than the memory, macros, the outside contribution of #62. Notes: [0.16.2](../releases/0.16.2.md).
   - Added in the night, after the first whole run: two corrections left on their branches. A condition on each row compared with a value of the cell, after another condition and over more than 65,536 pairs (G1094, never released), and a function of a merge's cell that the workers call (G1044).
   - Three wrong figures of databases, corrected first for 0.16.3, were brought here alone, without the rest of their lots: a query behind a pooler that got another one's rows (G854), a distinct count over dates moved by days,
