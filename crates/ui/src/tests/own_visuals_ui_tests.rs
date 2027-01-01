@@ -8,6 +8,7 @@ use std::path::Path;
 use bicraft_engine::Session;
 use egui::{Key, Modifiers, Pos2};
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 use serde_json::{Value, json};
 
 use super::backstage_tests::{engine_shell, steps};
@@ -226,4 +227,177 @@ fn bullet(h: &Harness<'_, App>) -> crate::ribbon::VisualSel {
         page: page["name"].as_str().unwrap().into(),
         visual: v["name"].as_str().unwrap().into(),
     }
+}
+
+/// Ten days on a BIcraft Line / Area+, with an event that has a link.
+fn shop_with_events() -> Session {
+    let mut s = Session::new();
+    let days: Vec<Value> = (1..=10)
+        .map(|d| json!([format!("2025-01-{d:02}"), 10 + d % 3]))
+        .collect();
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap();
+    run("model.new", json!({"name": "Shop"}));
+    run(
+        "table.enter_data",
+        json!({"name": "T", "columns": [{"name": "Day", "type": "date"}, {"name": "V", "type": "whole"}], "rows": days}),
+    );
+    run(
+        "measure.add",
+        json!({"table": "T", "name": "Total", "expression": "SUM(T[V])"}),
+    );
+    run("report.new", json!({}));
+    let v = run(
+        "visual.add",
+        json!({"page": "Page 1", "visual_type": "bicraftLineAreaPlus", "x": 20, "y": 20, "width": 700, "height": 400,
+               "fields": [{"role": "axis", "field": "T[Day]"}, {"role": "value", "field": "[Total]"}]}),
+    );
+    run(
+        "visual.add_event",
+        json!({"page": v["page"], "visual": v["visual"], "date": "2025-01-04", "title": "Fair", "link": "https://example.com/fair"}),
+    );
+    s.dirty = false;
+    s.report_dirty = false;
+    s
+}
+
+/// The pages the window asks the browser for, over every frame of a step.
+#[derive(Clone, Default)]
+struct Opened(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl egui::Plugin for Opened {
+    fn debug_name(&self) -> &'static str {
+        "opened links"
+    }
+
+    fn output_hook(&mut self, _: &egui::Context, out: &mut egui::FullOutput) {
+        for c in &out.platform_output.commands {
+            if let egui::OutputCommand::OpenUrl(u) = c {
+                self.0.lock().unwrap().push(u.url.clone());
+            }
+        }
+    }
+}
+
+/// What happened that day (G1241): the keyboard reaches the mark and hears it, Enter opens its link and
+/// selects nothing; the menu opened on a day adds an event there.
+#[test]
+fn an_event_is_read_from_the_keyboard_and_added_where_the_curve_is_clicked() {
+    let mut h = open_with(shop_with_events);
+    let sel = visual_named(&h, "bicraftLineAreaPlus9D2B6F4A8C0E3B5D7F1A");
+    let v = sel.visual.clone();
+    let targets = crate::point_keys::targets(h.state(), &v);
+    assert_eq!(targets.len(), 11, "ten days and an event");
+    let at = targets
+        .iter()
+        .position(|t| t.tip.iter().any(|(_, x)| x == "Fair"))
+        .unwrap();
+    select(&mut h, &sel);
+    key(&mut h, Key::ArrowRight, Modifiers::COMMAND);
+    for _ in 0..at {
+        key(&mut h, Key::ArrowRight, Modifiers::NONE);
+    }
+    steps(&mut h, 2);
+    if at > 0 {
+        assert!(h.state().status.contains("Fair"), "{}", h.state().status);
+    }
+    assert_eq!(crate::point_keys::focus(&h.ctx), Some((v.clone(), at)));
+    let asked = Opened::default();
+    h.ctx.add_plugin(asked.clone());
+    key(&mut h, Key::Enter, Modifiers::NONE);
+    assert_eq!(*asked.0.lock().unwrap(), ["https://example.com/fair"]);
+    assert_eq!(selected(&h, &v), 0);
+
+    // the seventh day, in the plot away from its point
+    let day = targets.iter().filter(|t| t.stop.is_some()).nth(6).unwrap().bounds;
+    let pl = h.state().placed.unwrap();
+    let p = pl.rect.min + egui::vec2(day.0 + day.2 / 2.0, 300.0) * pl.zoom;
+    super::backstage_tests::right_click(&mut h, p);
+    steps(&mut h, 2);
+    h.get_by_label("Add an event").click();
+    steps(&mut h, 3);
+    let form = h.state().form.as_ref().expect("its form is open");
+    assert_eq!(form.id, "visual.add_event");
+    assert_eq!(form.input("date").unwrap().text, "2025-01-07");
+    assert_eq!(form.input("visual").unwrap().text, v);
+}
+
+/// G274: one of BIcraft's visuals turned by its own Reading direction, on a page read from left to
+/// right: the next point is at the left, and so is the key that goes to it.
+#[test]
+fn the_left_arrow_goes_on_in_a_visual_turned_by_its_own_setting() {
+    let mut h = open_with(|| {
+        let mut s = shop();
+        let p = s.report.as_ref().unwrap().pages[0].clone();
+        let v = p
+            .visuals
+            .iter()
+            .find(|v| v.visual_type.as_deref() != Some("tableEx"));
+        s.execute(
+            "visual.format",
+            &json!({"page": p.name, "visual": v.unwrap().name,
+                    "objects": [{"object": "style", "property": "direction", "value": "rtl"}]}),
+        )
+        .unwrap();
+        s
+    });
+    let sel = bullet(&h);
+    let b = sel.visual.clone();
+    select(&mut h, &sel);
+    key(&mut h, Key::ArrowRight, Modifiers::COMMAND);
+    let at = |h: &Harness<'_, App>| crate::point_keys::focus(&h.ctx);
+    assert_eq!(at(&h), Some((b.clone(), 0)));
+    key(&mut h, Key::ArrowLeft, Modifiers::NONE);
+    assert_eq!(at(&h), Some((b.clone(), 1)));
+    key(&mut h, Key::ArrowRight, Modifiers::NONE);
+    assert_eq!(at(&h), Some((b, 0)));
+}
+
+/// A scatter chart of one point more than are drawn one by one.
+fn shop_of_points() -> Session {
+    let mut s = Session::new();
+    let m = "#table(type table [K = text, X = Int64.Type, Y = Int64.Type], List.Transform(List.Numbers(0, 10001), \
+             each {\"P\" & Text.From(_), Number.Mod(_ * 7919, 1009), Number.Mod(_ * 104729, 997)}))";
+    for (id, p) in [
+        ("model.new", json!({"name": "Shop"})),
+        ("table.import", json!({"name": "T", "m": m})),
+        ("report.new", json!({})),
+        (
+            "visual.add",
+            json!({"page": "Page 1", "visual_type": "scatterChart", "x": 20, "y": 20, "width": 640, "height": 360,
+                "fields": [{"role": "Category", "field": "T[K]"}, {"role": "X", "field": "Sum(T[X])"}, {"role": "Y", "field": "Sum(T[Y])"}]}),
+        ),
+    ] {
+        s.execute(id, &p).unwrap();
+    }
+    s.dirty = false;
+    s.report_dirty = false;
+    s
+}
+
+/// The keyboard goes from the words under a heat map, which Enter follows, to its cells, each one place of the
+/// list.
+#[test]
+fn the_keyboard_reaches_the_cells_of_a_heat_map_and_draws_its_points() {
+    let mut h = open_with(shop_of_points);
+    let sel = bullet(&h);
+    let mode = |h: &Harness<'_, App>| visual(h, &sel.visual)["data"]["scatter"]["mode"].clone();
+    assert_eq!(mode(&h), "heat");
+    let targets = crate::point_keys::targets(h.state(), &sel.visual);
+    assert_eq!(targets[0].action["action"], "scatter_drawing");
+    let cells = targets
+        .iter()
+        .filter(|t| t.action["points"]["cell"].is_array())
+        .count();
+    assert!(cells > 100 && cells < 2_000, "{cells} cells");
+    // (made once for a drawing, not at each frame)
+    assert!(std::sync::Arc::ptr_eq(
+        &targets,
+        &crate::point_keys::targets(h.state(), &sel.visual)
+    ));
+    select(&mut h, &sel);
+    key(&mut h, Key::ArrowRight, Modifiers::COMMAND);
+    steps(&mut h, 2);
+    key(&mut h, Key::Enter, Modifiers::NONE);
+    steps(&mut h, 6);
+    assert_eq!(mode(&h), "points");
 }

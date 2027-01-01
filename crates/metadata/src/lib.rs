@@ -56,6 +56,7 @@ mod apply;
 mod build;
 mod codes;
 mod defaults;
+mod former;
 mod fresh;
 mod input;
 mod nested;
@@ -67,6 +68,7 @@ mod write;
 
 use bicraft_model::SemanticModel;
 pub use defaults::normalize_spellings;
+pub use former::{FormerIds, with_former_ids};
 pub use fresh::fresh_sqlitedb_at;
 pub use input::{MetaRow, MetaValue, MetadataTables};
 pub use structural::check::{dangling_references, storage_file_paths};
@@ -78,9 +80,9 @@ pub use structural::data::{
 pub use structural::rename::Renames;
 pub use structural::{ROW_NUMBER_NAME, StructuralEdit, UserHierarchyDef, is_file_of_table, user_hierarchies};
 pub use write::{
-    COMMIT_MARKERS, DATA_CHANGE_MARKER, SqliteRows, StructuralWrite, tables_to_rows, write_sqlitedb,
-    write_sqlitedb_at, write_structural_sqlitedb, write_structural_sqlitedb_at,
-    write_structural_sqlitedb_renamed_at,
+    COMMIT_MARKERS, DATA_CHANGE_MARKER, SqliteRows, StructuralWrite, reculture_at, restate_queries_at,
+    tables_to_rows, write_sqlitedb, write_sqlitedb_at, write_structural_sqlitedb,
+    write_structural_sqlitedb_at, write_structural_sqlitedb_renamed_at,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -313,7 +315,8 @@ pub fn apply_model_at(
     model: &SemanticModel,
     modified_time: i64,
 ) -> Result<MetadataTables, Error> {
-    apply::apply(base, model, modified_time)
+    // (a base may lack tables whose rows have IDs too)
+    apply::apply(base, model, modified_time, None)
 }
 
 /// Applies an edited `model` to the `base` metadata rows, structural changes included: tables,

@@ -1,5 +1,5 @@
 //! [`Session::snapshot`]: the whole session as one JSON document for the live viewer
-//! (`docs/view-snapshot.md`, version 1).
+//! (`docs/dev/interface.md`, "The snapshot", version 1).
 //!
 //! A snapshot never fails: anything that cannot be computed becomes an `error` field. Lists are
 //! capped by [`SnapshotLimits`]; a capped list sets `"truncated": true` on its parent object.
@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 
 use crate::commands::{model_validation, source_path};
 use crate::images::{self, ReportImages};
-use crate::preview::{self, PreviewLimits};
+use crate::preview::{self, PagesAsked, PreviewLimits};
 use crate::refs::field_text;
 use crate::report::report_validation;
 use crate::role_metadata::{Hidden, concealed};
@@ -24,7 +24,7 @@ use crate::theme::{self, Theme};
 use crate::ui_lang::{self, UiLanguage};
 use crate::{Session, Source};
 
-/// Version of the snapshot JSON (`docs/view-snapshot.md`).
+/// Version of the snapshot JSON (`docs/dev/interface.md`, "The snapshot").
 pub const SNAPSHOT_VERSION: u32 = 1;
 
 /// Caps on the lists a snapshot carries, so a huge model or report cannot produce a huge page.
@@ -68,6 +68,9 @@ pub struct SnapshotLimits {
     /// The visuals not computed yet show what an earlier session kept of them, where it is still their
     /// answer (`data.kept`; [`Session::set_last_state`]). A window sets it, nothing that gives values to a program.
     pub last_state: bool,
+    /// Whether the model is described. Without it `model` is null: a server that has described it under the same
+    /// [`SnapshotStamp`], to a caller who sees the same, puts it in its place.
+    pub model: bool,
 }
 
 impl Default for SnapshotLimits {
@@ -92,6 +95,7 @@ impl Default for SnapshotLimits {
             shown_page_only: false,
             validate: true,
             last_state: false,
+            model: true,
         }
     }
 }
@@ -126,7 +130,7 @@ struct Validations {
 /// What a snapshot of a session reads, besides the view state and the last command
 /// ([`Session::snapshot_stamp`]): two snapshots of the same view state with equal stamps are
 /// equal but for `last_command`. A server keeps a view's serialized snapshot and answers from it
-/// while the stamp holds (docs/web-deployment.md, "Load tests").
+/// while the stamp holds (docs/dev/web-deployment.md, "Many readers").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SnapshotStamp {
     instance: u64,
@@ -183,13 +187,19 @@ impl Session {
     }
 
     /// Work to run after a command's answer is sent, off the command's path: it starts the
-    /// background jobs that build report-derived aggregations (`docs/storage-engine.md`,
-    /// "Aggregations"). Cheap when there is nothing to do; servers call it after each answer.
+    /// background jobs that build report-derived aggregations (`docs/dev/engine.md`,
+    /// "When they are built and dropped"). Cheap when there is nothing to do; servers call it after each answer.
     pub fn background_work(&self) {
         crate::preview::background_work(self);
     }
 
-    /// The session as a version-1 viewer snapshot (`docs/view-snapshot.md`), with the default
+    /// Keeps for the next session what the questions of this one found of whole columns (`docs/dev/engine.md`,
+    /// "Facts of a column"): for a command that ends after its answer, where [`Session::background_work`] would not end.
+    pub fn keep_what_was_found(&self) {
+        crate::preview::write_facts(self);
+    }
+
+    /// The session as a version-1 viewer snapshot (`docs/dev/interface.md`, "The snapshot"), with the default
     /// [`SnapshotLimits`]. Never fails: errors become fields.
     pub fn snapshot(&self) -> Value {
         self.snapshot_with(&SnapshotLimits::default())
@@ -209,8 +219,45 @@ impl Session {
 
     /// [`Session::snapshot_view`] with explicit caps.
     pub fn snapshot_view_with(&self, view: &crate::Interactions, limits: &SnapshotLimits) -> Value {
+        self.snapshot_asked(view, limits, PagesAsked::Every)
+    }
+
+    /// [`Session::snapshot_view_with`] for a drawing of the pages at the places `of` alone: the visuals
+    /// of the others are not evaluated.
+    pub fn snapshot_of_pages(
+        &self,
+        view: &crate::Interactions,
+        limits: &SnapshotLimits,
+        of: &[usize],
+    ) -> Value {
+        self.snapshot_asked(view, limits, PagesAsked::At(of))
+    }
+
+    /// The snapshot of the pages that `pick` chooses in the report as `view` shows it, with their places.
+    /// They are chosen before any visual is evaluated.
+    pub(crate) fn snapshot_picked(
+        &self,
+        view: &crate::Interactions,
+        limits: &SnapshotLimits,
+        pick: impl FnOnce(&Value) -> Result<Vec<usize>, String>,
+    ) -> Result<(Value, Vec<usize>), String> {
+        let undrawn = SnapshotLimits {
+            data_budget_ms: 0,
+            validate: false,
+            ..*limits
+        };
+        let of = pick(&self.snapshot_view_with(view, &undrawn))?;
+        Ok((self.snapshot_of_pages(view, limits, &of), of))
+    }
+
+    fn snapshot_asked(
+        &self,
+        view: &crate::Interactions,
+        limits: &SnapshotLimits,
+        of: PagesAsked<'_>,
+    ) -> Value {
         match catch_unwind(AssertUnwindSafe(|| {
-            crate::preview::ample(|| build(self, view, limits))
+            crate::preview::ample(|| build(self, view, limits, of))
         })) {
             Ok(v) => v,
             Err(_) => json!({
@@ -241,7 +288,7 @@ fn ui_json(s: &Session) -> Value {
     ui
 }
 
-fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Value {
+fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits, of: PagesAsked<'_>) -> Value {
     // this view's View as (a viewer's own state on a server), for every evaluation below
     let _view_as = crate::call_scope::view_as(view.view_as().cloned());
     let checked = validations(s, limits);
@@ -258,6 +305,7 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
     bicraft_env::timings::mark("snapshot: model and report validated");
 
     let model = shown_model
+        .filter(|_| limits.model)
         .map(|m| model_json(m, model_validation.as_ref(), limits))
         .map(|mut v| {
             // the file's option to ignore the privacy levels applies only once confirmed
@@ -278,12 +326,22 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
                     );
                 }
             }
-            // the age of the rows a project keeps, and what makes them stale (kept_data.rs)
-            if let (Some(o), Ok(state)) = (
+            // the age of the rows a project keeps, and what makes them stale (kept_data.rs); a model without a table
+            // has none to tell of
+            let tables = s.model.as_ref().is_some_and(|m| !m.tables.is_empty());
+            if let (true, Some(o), Ok(state)) = (
+                tables,
                 v.as_object_mut(),
                 crate::kept_data::model_data_state(s, &json!({})),
             ) {
                 o.insert("data_state".into(), state);
+            }
+            // a PBIX says only that some of its rows are older than the model (newest_rows.rs)
+            if let Some(o) = v.as_object_mut()
+                && matches!(s.source, Some(Source::Package { .. }))
+                && !crate::newest_rows::older(s).is_empty()
+            {
+                o.insert("older_rows".into(), json!(true));
             }
             // where the Model view's cards sit (diagram_layout.rs)
             if let (Some(o), Some(d)) = (v.as_object_mut(), crate::diagram_layout::snapshot(s)) {
@@ -294,10 +352,11 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
     // the viewer's interaction state (interact.rs): the data are evaluated on one derived
     // report (applied slicer selections, cross-filters), the visuals described from another
     // (pending slicer selections shown)
-    let effective = s
-        .report
-        .as_ref()
-        .and_then(|r| crate::interact::effective_shown(s, view, r));
+    let effective = s.report.as_ref().and_then(|r| {
+        // (a snapshot that evaluates nothing does not wait for a slicer's first item either)
+        let last = (limits.last_state && limits.data_budget_ms == 0).then_some(preview::last::Use::Give);
+        crate::interact::effective_with(s, view, r, last)
+    });
     let ui = s.ui_language_now();
     let report = s.report.as_ref().map(|base| {
         let (data_r, r) = match &effective {
@@ -329,8 +388,38 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
             HashSet::new()
         };
         // a refresh of a paused report is for every page, once
-        let shown_page = limits.shown_page_only && !refresh;
+        let asked = match of {
+            _ if refresh => PagesAsked::Every,
+            PagesAsked::Every if limits.shown_page_only => PagesAsked::Shown,
+            of => of,
+        };
         let last = limits.last_state.then_some(preview::last::Use::Give);
+        // the visuals with conditional formats of the phone's own: their rows, coloured as the phone draws
+        // them (before the page's, whose question is the one remembered)
+        let phone_data =
+            crate::visual_extras::conditional_on_phone(data_r, limits.pages, limits.visuals_per_page)
+                .map(|phone| {
+                    let mut rows = preview::report_data(
+                        s,
+                        &phone,
+                        limits.pages,
+                        limits.visuals_per_page,
+                        &preview,
+                        preview::Pause {
+                            on,
+                            main: false,
+                            only: &only,
+                            pages: asked,
+                            last: None,
+                        },
+                    );
+                    // a visual that shows a selection keeps the rows that say what is selected
+                    if let Some(e) = effective.as_ref().filter(|e| e.highlight.is_some()) {
+                        rows.retain(|k, _| !e.highlight_targets.contains(k));
+                    }
+                    rows
+                })
+                .unwrap_or_default();
         let mut data = preview::report_data(
             s,
             data_r,
@@ -341,7 +430,7 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
                 on,
                 main: true,
                 only: &only,
-                shown_page,
+                pages: asked,
                 last,
             },
         );
@@ -349,6 +438,18 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
         if let Some(e) = effective.as_ref()
             && let Some(h) = e.highlight.as_ref()
         {
+            // (a scatter chart of many points is lit apart: its data does not give each of them)
+            let of_many = preview::scatter::of_many(&data, &e.highlight_targets);
+            let lit = h;
+            let without = (!of_many.is_empty()).then(|| {
+                let mut h = h.clone();
+                for p in &mut h.pages {
+                    p.visuals
+                        .retain(|v| !of_many.contains(&(p.name.clone(), v.name.clone())));
+                }
+                h
+            });
+            let h = without.as_ref().unwrap_or(h);
             let mut parts = preview::report_data(
                 s,
                 h,
@@ -359,13 +460,18 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
                     on,
                     main: false,
                     only: &only,
-                    shown_page,
+                    pages: asked,
                     last,
                 },
             );
             parts.retain(|k, _| e.highlight_targets.contains(k));
             let keys = crate::datasrc::member_keys(s.model.as_ref());
             crate::interact::merge_highlights(&mut data, &parts, &keys);
+            for k in of_many {
+                if let Some(d) = data.get_mut(&k) {
+                    preview::scatter::light(s, (data_r, lit), (&k.0, &k.1), d);
+                }
+            }
         }
         // key influencers: BIcraft's estimate only when the viewer or the render asks for it
         let ki_estimate = crate::call_scope::key_influencers_now().unwrap_or(view.key_influencers_estimate());
@@ -376,6 +482,7 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
                 limits.pages,
                 limits.visuals_per_page,
                 &preview,
+                asked,
             )
         } else {
             HashMap::new()
@@ -383,7 +490,9 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
         bicraft_env::timings::mark("snapshot: visuals evaluated");
         let extras = Extras {
             today: preview.now.floor(),
+            refresh_failed: s.refresh_failed,
             data: RefCell::new(data),
+            phone_data: RefCell::new(phone_data),
             key_influencers,
             ki_estimate,
             bound: preview::report_bound(
@@ -396,7 +505,7 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
                     on,
                     main: true,
                     only: &only,
-                    shown_page,
+                    pages: asked,
                     last,
                 },
             ),
@@ -481,6 +590,8 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
     {
         bicraft_render::mark_texts(v, culture);
     }
+    // nor how much memory the rows they hide take
+    crate::untold_sizes::value(&mut snap);
     if served && let Some(o) = snap.as_object_mut() {
         for key in ["dax_queries", "tmdl_scripts"] {
             if let Some(tabs) = o.get_mut(key).and_then(|q| q.get_mut("tabs")) {
@@ -689,6 +800,10 @@ fn model_json(
     o.insert(
         "discourage_implicit_measures".into(),
         json!(m.extra.get("discourageImplicitMeasures").and_then(Value::as_bool) == Some(true)),
+    );
+    o.insert(
+        "selection_expression_behavior".into(),
+        json!(m.extra.get("selectionExpressionBehavior")),
     );
     // Auto date/time (`__PBI_TimeIntelligenceEnabled`: "1" on, "0" off; null when absent)
     let auto_date = m
@@ -1319,11 +1434,15 @@ type IssueMap<'a> = HashMap<(&'a str, &'a str), Vec<Value>>;
 struct Extras<'m> {
     /// The session's today ([`preview::filters::clock`]), a serial day.
     today: f64,
+    /// Why the last refresh loaded nothing ([`preview::no_values::of_refresh`]).
+    refresh_failed: Option<&'static str>,
     theme: Option<Theme>,
     /// Wallpaper, backgrounds and image visuals (`images.rs`).
     images: Option<std::sync::Arc<ReportImages>>,
     /// Each visual takes its own: a result of many rows is not copied again.
     data: RefCell<HashMap<(String, String), Value>>,
+    /// The rows of those whose phone layout has conditional formats of its own, as it draws them.
+    phone_data: RefCell<HashMap<(String, String), Value>>,
     /// Values of measure-bound properties (`bound_values.rs`), keyed like `data`.
     bound: HashMap<(String, String), Value>,
     /// For the visual details that name fields (`snapshot_visual.rs`).
@@ -1386,6 +1505,11 @@ fn report_json(
         .or_else(|| r.pages.first().map(|p| p.name.clone()));
     let mut o = Map::new();
     o.insert("active_page".into(), json!(active));
+    // the groups an old version saved shifted, which the app offers to repair
+    let shifted = crate::report_repair::shifted_count(r);
+    if shifted > 0 {
+        o.insert("shifted_groups".into(), json!(shifted));
+    }
     // the page tab's Set as landing page (`page.set_landing`); null when none
     o.insert(
         "landing_page".into(),
@@ -1411,7 +1535,7 @@ fn report_json(
         .map(|m| json!({"table": m.entity, "name": m.name}))
         .collect();
     o.insert("measures".into(), Value::Array(measures));
-    // the report settings the interactions follow (docs/view-snapshot.md, "Interactions")
+    // the report settings the interactions follow (docs/dev/interface.md, "Edit interactions")
     // and the other report settings (`report.settings`, report_settings.rs)
     let mut settings = crate::report_settings::settings_json(r);
     // what a visual's Export data may write (`visual.export_data`)
@@ -1430,7 +1554,8 @@ fn report_json(
     );
     // the Build pane's type picker: the built-in types that take fields
     o.insert("visual_types".into(), visual_types());
-    // and the report's own custom visuals, with their icons (docs/view-snapshot.md)
+    // and the report's own custom visuals, with their icons (docs/dev/interface.md, "Custom visuals and BIcraft's
+    // visuals")
     o.insert(
         "custom_visuals".into(),
         images::custom_visuals_json(extras.images.as_deref()),
@@ -1440,7 +1565,23 @@ fn report_json(
         "bicraft_visuals".into(),
         images::bicraft_visuals_json(extras.images.as_deref()),
     );
-    // the Filters pane: filters on all pages (docs/view-snapshot.md, "Filters pane")
+    // the visual identity it is drawn in and those it keeps (docs/formats/visual-identity.md)
+    let patterns = images::patterns_json(extras.images.as_deref());
+    match crate::identity::report_json(r) {
+        Some(id) => {
+            o.insert("identity".into(), id);
+        }
+        None if !patterns.is_empty() => {
+            o.insert("identity".into(), json!({"current": null, "kept": []}));
+        }
+        None => {}
+    }
+    if !patterns.is_empty()
+        && let Some(id) = o.get_mut("identity")
+    {
+        id["images"] = json!(patterns);
+    }
+    // the Filters pane: filters on all pages (docs/dev/interface.md, "Filter cards")
     o.insert(
         "filters".into(),
         filter_cards(r.filter_config.as_ref(), extras.hidden),
@@ -1509,7 +1650,7 @@ fn page_json(
                     .borrow_mut()
                     .remove(&(p.name.clone(), v.name.clone()))
                     .unwrap_or(Value::Null);
-                preview::no_values::tell(&mut data);
+                preview::no_values::tell(&mut data, extras.refresh_failed);
                 o.insert("data".into(), data);
                 let st = bicraft_render::data_state_of(
                     o.get("fields").unwrap_or(&Value::Null),
@@ -1534,7 +1675,7 @@ fn page_json(
                 );
                 details::add_domain(o, v, extras.session);
                 // the phone layout's place and, when it formats the visual, its format
-                // (docs/view-snapshot.md, "Mobile layout")
+                // (docs/dev/interface.md, "Mobile layout data")
                 if let Some((mut m, merged)) = crate::visual_extras::mobile_snapshot(r, &p.name, v) {
                     if let (Some(mv), Some(mo)) = (merged, m.as_object_mut()) {
                         let fv = preview::at_drill_level(&mv).unwrap_or(mv);
@@ -1543,6 +1684,10 @@ fn page_json(
                         details::add(&mut f, &fv, extras.model, extras.theme.as_ref(), today);
                         mo.insert("format".into(), f.remove("format").unwrap_or(Value::Null));
                         mo.insert("title".into(), json!(visual_title(&fv)));
+                        let key = (p.name.clone(), v.name.clone());
+                        if let Some(d) = extras.phone_data.borrow_mut().remove(&key) {
+                            mo.insert("data".into(), d);
+                        }
                     }
                     o.insert("mobile".into(), m);
                 }
@@ -1595,6 +1740,7 @@ fn page_json(
     if let Some(a) = crate::rich::vertical_alignment(p) {
         o.insert("vertical_alignment".into(), json!(a));
     }
+    crate::live_refresh::put_page(&mut o, p);
     crate::direction::put_page(&mut o, p, extras.model.and_then(|m| m.culture.as_deref()));
     // View › Page view (page.set_display_option): how the canvas scales the page
     if let Some(d) = &p.display_option {
@@ -1613,7 +1759,7 @@ fn page_json(
         o.insert("filter_pane_format".into(), f);
     }
     o.insert("visuals".into(), Value::Array(visuals));
-    // the Edit interactions mode: the page's explicit rules (docs/view-snapshot.md, "Interactions")
+    // the Edit interactions mode: the page's explicit rules (docs/dev/interface.md, "Edit interactions")
     o.insert(
         "interactions".into(),
         crate::interact::page_rules(p, MAX_INTERACTION_RULES),
@@ -1658,8 +1804,8 @@ fn visual_json(
     let hidden = crate::visual_calcs::hidden_fields(v);
     let refs = crate::visual_calcs::field_names(v);
     let formats = {
-        let q = bicraft_report::query::effective(v);
-        let f = bicraft_report::query::projection_formats(q.as_ref());
+        let q = bicraft_report::query::current(v);
+        let f = bicraft_report::query::projection_formats(q.as_deref());
         if f.len() == v.fields.len() { f } else { Vec::new() }
     };
     let mut sparkline_index = 0usize;
@@ -1842,7 +1988,7 @@ fn concealed_visual(v: &Visual, hidden: &Result<Hidden, String>, data: Option<&V
         (Err(why), None) => json!({"status": "error", "reason": why, "cause": "roles"}),
         _ => json!({"status": "error", "reason": CONCEALED}),
     };
-    preview::no_values::tell(&mut data);
+    preview::no_values::tell(&mut data, None);
     let st = bicraft_render::data_state_of(&json!([]), &data);
     let mut ds = json!({"state": st.kind.as_str()});
     crate::render::put_counts(&mut ds, &st);
@@ -1993,6 +2139,7 @@ fn report_validation_json(v: Result<Value, String>, limits: &SnapshotLimits) -> 
 
 #[path = "snapshot_visual.rs"]
 mod details;
+pub(crate) use details::text as text_of;
 pub(crate) use details::{reference_lines, small_multiples};
 
 #[cfg(test)]

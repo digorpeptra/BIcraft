@@ -773,7 +773,7 @@ fn report_apply_timing() {
     eprintln!("report.apply 50 pages x 10 visuals: first {first:?}, re-apply (no-op) {again:?}");
 }
 
-/// The example of docs/mcp.md ("Declarative reports"), with this model's names.
+/// An example such as that of docs/agents/mcp.md ("Build a whole report"), with this model's names.
 #[test]
 fn the_documented_example_applies_and_is_idempotent() {
     let mut s = session();

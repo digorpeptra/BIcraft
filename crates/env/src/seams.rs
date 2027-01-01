@@ -1,5 +1,5 @@
 //! The sizes that cut a loop into tasks, blocks and parts, and those that choose a way: numbers of the
-//! program, which tests alone may draw at random (`docs/storage-engine.md`, "The cuts drawn at random").
+//! program, which tests alone may draw at random (`docs/dev/engine.md`, "Tests of the store").
 //!
 //! A [`Seam`] is its number and nothing else in every program: [`Seam::get`] is then a constant. With the
 //! feature `drawn-seams`, which only the tests of the crates above turn on, a thread inside [`with`] reads
@@ -209,7 +209,10 @@ mod drawn {
         }
     }
 
-    type Sizes = RefCell<Option<(Arc<Draw>, HashMap<&'static str, usize>)>>;
+    /// What tells a cut from another: its name, and its sizes and step, for two may have one name.
+    type Cut = (&'static str, [usize; 3]);
+    type Given = (Arc<Draw>, HashMap<Cut, usize>);
+    type Sizes = RefCell<Option<Given>>;
 
     thread_local! {
         /// The draw of this thread, and the sizes it gave so far.
@@ -251,7 +254,8 @@ mod drawn {
             let Some((draw, sizes)) = now.as_mut() else {
                 return seam.size;
             };
-            *sizes.entry(seam.name).or_insert_with(|| {
+            let cut = (seam.name, [seam.size, seam.real, seam.step]);
+            *sizes.entry(cut).or_insert_with(|| {
                 let n = draw.size(seam);
                 let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
                 known.entry(seam.name).or_insert(seam);
@@ -277,7 +281,7 @@ mod drawn {
 
     /// `f`, the cuts read on this thread being those of `draw`; the real ones for `None`.
     pub fn with<R>(draw: Option<Arc<Draw>>, f: impl FnOnce() -> R) -> R {
-        struct Before(Option<(Arc<Draw>, HashMap<&'static str, usize>)>);
+        struct Before(Option<Given>);
         impl Drop for Before {
             fn drop(&mut self) {
                 NOW.with(|now| *now.borrow_mut() = self.0.take());
@@ -347,5 +351,18 @@ mod tests {
         named = Draw::of(0);
         named.real.insert("env::ONE".into());
         assert_eq!(with(Some(Arc::new(named)), || ONE.get()), 1 << 20);
+    }
+
+    /// Two cuts that share a name have each its own size, whichever a thread asks first: a loop cut by one of them, whose tasks
+    /// ran on threads that had asked the other, took rows twice and left others out.
+    #[test]
+    fn two_cuts_of_one_name_keep_their_own_sizes() {
+        const SHORT: Seam = Seam::new("env::SHARED", 1 << 14);
+        const LONG: Seam = Seam::new("env::SHARED", 1 << 16);
+        let whole = Some(Arc::new(Draw::whole()));
+        let first = with(whole.clone(), || (SHORT.get(), LONG.get()));
+        let (long, short) = with(whole, || (LONG.get(), SHORT.get()));
+        assert_eq!(first, (short, long));
+        assert!(short < long);
     }
 }

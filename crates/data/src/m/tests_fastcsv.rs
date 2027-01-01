@@ -913,7 +913,7 @@ fn columns_are_packed() {
         chunks += 1;
         Ok(())
     };
-    let loaded = load_m_chunks(&case.expr, &case.opts, &mut sink).unwrap();
+    let loaded = fast_chunks(&case.expr, &case.opts, &mut sink).unwrap();
     assert!(
         matches!(loaded, Chunked::Streamed { rows: 400, .. }),
         "{loaded:?}"
@@ -1217,7 +1217,7 @@ fn chunked_loads_stream_csv_files_and_evaluate_other_queries_whole() {
         seen += t.row_count();
         Ok(())
     };
-    match load_m_chunked(&expr, &opts, &mut sink).unwrap() {
+    match fast_chunked(&expr, &opts, &mut sink).unwrap() {
         Chunked::Streamed { columns, rows } => {
             assert_eq!((rows, columns.row_count(), columns.columns().len()), (2000, 0, 2));
         }
@@ -1226,10 +1226,10 @@ fn chunked_loads_stream_csv_files_and_evaluate_other_queries_whole() {
     assert!(chunks > 1 && seen == 2000, "{chunks} chunks, {seen} rows");
     // An error from the sink stops the load.
     let mut refuse = |_: TableData| -> Result<(), Error> { Err(Error::LimitExceeded("no room".into())) };
-    assert!(load_m_chunked(&expr, &opts, &mut refuse).is_err());
+    assert!(fast_chunked(&expr, &opts, &mut refuse).is_err());
     // Another query: evaluated whole, the sink untouched.
     let mut untouched = |_: TableData| -> Result<(), Error> { panic!("no chunk expected") };
-    match load_m_chunked("#table({\"a\"}, {{1}, {2}})", &opts, &mut untouched).unwrap() {
+    match fast_chunked("#table({\"a\"}, {{1}, {2}})", &opts, &mut untouched).unwrap() {
         Chunked::Whole(t) => assert_eq!(t.row_count(), 2),
         Chunked::Streamed { .. } => panic!("streamed"),
     }

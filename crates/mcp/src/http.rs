@@ -1,4 +1,4 @@
-//! MCP over Streamable HTTP, revision `2026-07-28` only (docs/web-deployment.md, "MCP over HTTP").
+//! MCP over Streamable HTTP, revision `2026-07-28` only (docs/dev/web-deployment.md, "MCP over HTTP").
 //!
 //! One endpoint per workspace, `/w/<workspace-id>/mcp`, **POST only** (GET and DELETE answer 405:
 //! this revision has no GET stream and no protocol session). Each POST carries one JSON-RPC
@@ -20,38 +20,45 @@
 //!
 //! BIcraft is stateful, so the workspace is named by the URL: each workspace (a subfolder of the
 //! server root) has one engine [`Session`] in server mode rooted at that folder ([`HttpConfig::session`],
-//! `docs/server-mode.md`: tool paths are relative to the workspace and cannot leave it, commands
+//! `docs/dev/server-mode.md`: tool paths are relative to the workspace and cannot leave it, commands
 //! denied on a server are hidden from `tools/list` and `list_commands` and refused, network
-//! access only with [`HttpConfig::allow_network`]), and its tool calls run one at a time behind a mutex,
-//! with a bounded queue (503 beyond); different workspaces run in parallel. Closing the response
-//! stream cancels the request: the flag reaches the engine ([`Session::set_cancel`]), which stops
-//! a running DAX evaluation.
+//! access only with [`HttpConfig::allow_network`]). Reads of a workspace run side by side and changes alone
+//! ([`rwgate`]), with a bounded queue (503 beyond); different workspaces run in parallel. Closing the
+//! response stream cancels the request: the flag reaches the engine ([`Session::set_cancel`]), which stops
+//! what runs.
 //!
 //! Hardening comes from `bicraft-http` (bounded heads and bodies, deadlines, connection caps per
 //! server and per client address), plus a `Host` check (DNS rebinding), an `Origin` allow-list
 //! (403 otherwise) and a body cap (8 MiB by default, 413 beyond).
 //!
-//! Operations (`docs/web-deployment.md`, "Operating `bicraft-cli serve`"): file upload, download,
+//! Operations (`docs/dev/web-deployment.md`, "Files" and "Probes, stop and idle close"): file upload, download,
 //! listing and deletion per workspace at `/w/<id>/files/…` ([`files`]), the probes `/healthz`
 //! and `/readyz`, a graceful drain ([`HttpServer::drain`]) and the idle close of workspaces
 //! ([`HttpConfig::idle_timeout`]) live in the child modules.
 
+mod beside;
 mod departures;
 mod embedlists;
 mod files;
+mod folder;
 mod keptviews;
+mod lastopen;
 mod logins;
 mod metrics;
 #[cfg(test)]
 mod older_versions_tests;
 mod ops;
+mod overdue;
 mod paths;
 mod ratelimit;
 mod readerlang;
 mod readview;
+mod reports;
 mod reqlog;
 mod rest;
 mod rwgate;
+mod signedout;
+mod streams;
 mod viewer;
 
 pub use ops::{DrainReport, ShutdownSignal};
@@ -108,8 +115,8 @@ pub(crate) const SERVER_FAULT: &str = "internal error: a fault of the server, no
 /// The protected resource metadata path (RFC 9728 §3), at the root or followed by the endpoint
 /// path.
 pub const RESOURCE_METADATA_PATH: &str = "/.well-known/oauth-protected-resource";
-/// Where an OIDC provider sends its logout tokens (docs/auth.md, "A sign-out at the provider").
-pub const BACKCHANNEL_LOGOUT_PATH: &str = "/oidc/backchannel-logout";
+/// Where an OIDC provider sends its logout tokens (docs/dev/auth.md, "A sign-out at the provider").
+pub const BACKCHANNEL_LOGOUT_PATH: &str = bicraft_auth::logout::PATH;
 
 /// `_meta` keys of the revision.
 pub const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
@@ -160,13 +167,13 @@ pub struct HttpConfig {
     /// SSE comment keepalive interval. Default 15 s.
     pub keepalive: Duration,
     /// Network access of the workspaces' sessions (the Databricks connector of `model.refresh`,
-    /// `docs/server-mode.md`). Default off; `bicraft-cli serve --allow-network` or
+    /// `docs/dev/server-mode.md`). Default off; `bicraft-cli serve --allow-network` or
     /// `BICRAFT_SERVER_NETWORK=1` turns it on.
     pub allow_network: bool,
     /// Addresses of this machine or of its link the connectors may reach all the same
-    /// (`--connect-near IP:PORT`, docs/server-mode.md, "Where the connectors connect"). Default none.
+    /// (`--connect-near IP:PORT`, docs/dev/server-mode.md, "Where the connectors connect"). Default none.
     pub connect_near: Vec<SocketAddr>,
-    /// Authentication and the workspace ACL (`docs/auth.md`). `None`: no authentication, and the
+    /// Authentication and the workspace ACL (`docs/dev/auth.md`). `None`: no authentication, and the
     /// server only listens on loopback addresses.
     pub auth: Option<Arc<Authenticator>>,
     /// Largest file upload (`PUT /w/<id>/files/…`, a zipped project too), 413 beyond. Default
@@ -211,7 +218,7 @@ pub struct HttpConfig {
     /// The viewer's address gives the HTML page (`--ui html`), not the browser app. Default off.
     pub viewer_html: bool,
     /// The language of the words BIcraft writes in a report for whoever gives none (`--lang`,
-    /// docs/server-mode.md, "The reader's language"), and of the workspaces' sessions. Default none:
+    /// docs/dev/server-mode.md, "The reader's language"), and of the workspaces' sessions. Default none:
     /// English.
     pub ui_language: Option<bicraft_engine::UiLanguage>,
     /// The fonts the browser app gets the characters it lacks from (`GET …/view/api/font/…`):
@@ -243,7 +250,7 @@ pub struct HttpConfig {
     /// The time [`HttpConfig::idle_timeout`] and [`HttpConfig::view_idle`] are measured by, when
     /// the caller moves it itself (tests). `None`, the default: the time since the server started.
     pub idle_clock: Option<IdleClock>,
-    /// Auto-recovery (`docs/recovery.md`): the folder where editor sessions journal their unsaved
+    /// Auto-recovery (`docs/dev/recovery.md`): the folder where editor sessions journal their unsaved
     /// edits, one subfolder per workspace (`--recovery-dir`). A view that expires, a session
     /// dropped with unsaved edits or a server restart then loses nothing: reopening the file offers
     /// them back. `None` (the default): no journal.
@@ -280,7 +287,7 @@ pub struct HttpConfig {
     /// The same for a call that refreshes the model (`--max-refresh-time`). Default 2 h.
     pub max_refresh_time: Duration,
     /// The disk a workspace may take, in bytes, its recovery journals included
-    /// (`--workspace-quota`, docs/server-mode.md, "Caps"). `None`, the default: what there is.
+    /// (`--workspace-quota`, docs/dev/server-mode.md, "Caps"). `None`, the default: what there is.
     pub workspace_quota: Option<u64>,
     /// TLS on the server's own port (`--tls-cert`, `--tls-key`, `--tls-client-ca`,
     /// `--tls-client-crl`, `--tls-require-client-cert`): every connection does its handshake on
@@ -291,11 +298,11 @@ pub struct HttpConfig {
     /// new connections use a changed certificate or revocation list. `None`, the default: plain
     /// HTTP.
     pub tls: Option<bicraft_http::TlsAcceptor>,
-    /// Every workspace served read-only (`bicraft-cli serve --read-only`, docs/server-mode.md,
+    /// Every workspace served read-only (`bicraft-cli serve --read-only`, docs/dev/server-mode.md,
     /// "Read-only servers"): every caller is served as a reader (editors and owners too), nothing
     /// is ever written under the root (no save, upload, deletion or upload temp folder cleanup),
     /// no recovery journal and no autosave, so several processes can serve the same folder at
-    /// once (read replicas, docs/web-deployment.md). Off by default.
+    /// once (read replicas, docs/dev/kubernetes.md). Off by default.
     pub read_only: bool,
 }
 
@@ -409,7 +416,7 @@ impl Default for HttpConfig {
 }
 
 impl HttpConfig {
-    /// A fresh server-mode session rooted at the workspace folder `dir` (`docs/server-mode.md`):
+    /// A fresh server-mode session rooted at the workspace folder `dir` (`docs/dev/server-mode.md`):
     /// every path parameter is resolved inside `dir` (absolute paths, `..` and links leaving it
     /// are refused), commands denied in server mode are refused, network access follows
     /// [`HttpConfig::allow_network`], the caps on DAX timeouts, batches and time apply, and what
@@ -467,11 +474,29 @@ struct Workspace {
     file_seen: readview::Seen,
     /// The file the session has open while `model.refresh` runs on it: readers read its saved
     /// state from a copy instead of waiting for the sources ([`readview`]).
-    refreshing: Mutex<Option<ops::Reopen>>,
+    refreshing: Mutex<Option<beside::Refresh>>,
+    /// Whether the session may query sources live, as the last command left it: whoever reads it looks at
+    /// the age of what they told ([`readview`], `renew_live`).
+    live: AtomicBool,
+    /// When a long question last kept live values from being dropped.
+    live_held: Mutex<Option<Instant>>,
+    /// A question of an editor goes on beside the session ([`beside`]): one at a time.
+    beside: AtomicBool,
+    /// The uploads and deletions that wait for the session, or have it.
+    replacing: AtomicUsize,
+}
+
+/// [`Workspace::replaces_file`].
+struct Replacing<'a>(&'a AtomicUsize);
+
+impl Drop for Replacing<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Clears [`Workspace::refreshing`] when the refresh is over.
-struct Refreshing<'a>(&'a Mutex<Option<ops::Reopen>>);
+struct Refreshing<'a>(&'a Mutex<Option<beside::Refresh>>);
 
 impl Drop for Refreshing<'_> {
     fn drop(&mut self) {
@@ -481,9 +506,16 @@ impl Drop for Refreshing<'_> {
 
 impl Workspace {
     /// Says a refresh of `session` runs, until the guard drops.
-    fn refresh_starts(&self, session: &Session) -> Refreshing<'_> {
-        *self.refreshing.lock().unwrap_or_else(|e| e.into_inner()) = ops::Reopen::of(session);
+    fn refresh_starts(&self, session: &Session, dir: &Path) -> Refreshing<'_> {
+        let refresh = beside::Refresh::of(session, dir);
+        *self.refreshing.lock().unwrap_or_else(|e| e.into_inner()) = refresh;
         Refreshing(&self.refreshing)
+    }
+
+    /// Says that an upload or a deletion waits for the session to put another file in place, until the guard drops.
+    fn replaces_file(&self) -> Replacing<'_> {
+        self.replacing.fetch_add(1, Ordering::SeqCst);
+        Replacing(&self.replacing)
     }
 
     /// A session with its own queue (a workspace's, or a document view's).
@@ -497,6 +529,10 @@ impl Workspace {
             warned: AtomicBool::new(false),
             file_seen: Mutex::new(None),
             refreshing: Mutex::new(None),
+            live: AtomicBool::new(false),
+            live_held: Mutex::new(None),
+            beside: AtomicBool::new(false),
+            replacing: AtomicUsize::new(0),
         }
     }
 }
@@ -543,16 +579,24 @@ struct State {
     /// The read views and browser views of each workspace ([`readview`], [`viewer`]).
     views: Mutex<HashMap<String, Arc<readview::Views>>>,
     /// The viewer's browser logins.
-    logins: Mutex<viewer::Logins>,
-    /// The embed tokens revoked and issued (docs/embedding.md), kept beside the logins when they
+    logins: Mutex<logins::Logins>,
+    /// The sessions their providers ended, as the shared folder has them.
+    signed_out: signedout::SignedOut,
+    /// The logins' folder failed last time (logged once).
+    logins_failed: AtomicBool,
+    /// The embed tokens revoked and issued (docs/dev/embedding.md), kept beside the logins when they
     /// are kept on disk.
     embed_lists: embedlists::EmbedLists,
     /// Their folder failed last time (logged once).
     embed_lists_failed: AtomicBool,
+    /// Held while a report is looked at for a reader's list, one at a time ([`reports`]).
+    looking: Mutex<()>,
     /// What each signed-in reader left in a report ([`keptviews`]).
     kept_views: keptviews::KeptViews,
     /// Viewer event streams open now.
     viewer_streams: AtomicUsize,
+    /// Those one thread serves.
+    streams: streams::Streams,
     /// The viewer's requests being answered, dropped when their reader leaves.
     departures: departures::Departures,
     /// The last revision of each workspace's closed sessions ([`State::revision_floor`]).
@@ -560,6 +604,8 @@ struct State {
     /// The last first revision given to a new session, of any workspace or view
     /// ([`State::revision_floor`]).
     last_floor: AtomicU64,
+    /// The file each workspace has open, for the next run.
+    last_open: lastopen::LastOpen,
     /// Requests per identity ([`HttpConfig::rate_limit`]).
     rate: Option<ratelimit::Buckets<String>>,
     /// Failed authentications per client address ([`HttpConfig::auth_failure_limit`]).
@@ -586,6 +632,8 @@ pub struct HttpServer {
     rest_watch: Option<JoinHandle<()>>,
     /// The thread that looks for readers who left.
     departures_watch: Option<JoinHandle<()>>,
+    /// The thread that serves the event streams of the open pages.
+    streams_serve: Option<JoinHandle<()>>,
     /// The thread that reads the TLS certificate files again when they change
     /// ([`HttpConfig::tls`], on the [`HttpConfig::tokens_poll`] cadence).
     tls_watch: Option<JoinHandle<()>>,
@@ -628,6 +676,7 @@ impl HttpServer {
         let addr = listener.local_addr()?;
         // before the first session: what a caller's expression builds counts against the limit
         bicraft_mem::watch_evaluations();
+        bicraft_engine::share_processors();
         // before the first session: an editor's query connects from this machine
         if config.allow_network {
             bicraft_engine::keep_off_this_machine(&config.connect_near);
@@ -674,19 +723,26 @@ impl HttpServer {
             ops::remove_temp_dirs(&root);
         }
         let metrics = metrics::Metrics::new(config.metrics_workspace_label);
-        let (logins, logins_error) = viewer::Logins::restore(config.logins_dir.clone());
+        let (logins, logins_error) = logins::Logins::restore(config.logins_dir.clone());
         let (embed_lists, lists_errors) = embedlists::EmbedLists::restore(config.logins_dir.clone());
+        let last_open = lastopen::LastOpen::new(config.logins_dir.as_deref(), config.recovery_dir.as_deref());
+        let closed = last_open.restore(&root);
         let state = Arc::new(State {
+            last_open,
             metrics,
             metrics_stop: AtomicBool::new(false),
             views: Mutex::new(HashMap::new()),
             logins: Mutex::new(logins),
+            signed_out: signedout::SignedOut::new(),
+            logins_failed: AtomicBool::new(false),
             embed_lists,
             embed_lists_failed: AtomicBool::new(false),
+            looking: Mutex::new(()),
             kept_views: keptviews::KeptViews::restore(config.logins_dir.as_deref()),
             rate: config.rate_limit.map(ratelimit::Buckets::new),
             failures: config.auth_failure_limit.map(ratelimit::Buckets::new),
             viewer_streams: AtomicUsize::new(0),
+            streams: streams::Streams::default(),
             departures: departures::Departures::default(),
             last_revisions: Mutex::new(HashMap::new()),
             last_floor: AtomicU64::new(0),
@@ -695,7 +751,7 @@ impl HttpServer {
             config,
             root,
             workspaces: Mutex::new(HashMap::new()),
-            closed: Mutex::new(HashMap::new()),
+            closed: Mutex::new(closed),
             stop: AtomicBool::new(false),
             draining: AtomicBool::new(false),
             abort: AtomicBool::new(false),
@@ -711,6 +767,15 @@ impl HttpServer {
                 "warn",
                 "viewer",
                 &format!("bicraft serve: the kept viewer logins could not be read (starting with none): {e}"),
+            );
+        }
+        if let Some(auth) = &state.config.auth
+            && let Err(e) = state.signed_out.sync(state.config.logins_dir.as_deref(), auth)
+        {
+            state.log(
+                "warn",
+                "viewer",
+                &format!("bicraft serve: the sessions ended at their provider could not be read: {e}"),
             );
         }
         for e in lists_errors {
@@ -741,14 +806,14 @@ impl HttpServer {
         } else {
             None
         };
-        let lists_watch = if state.embed_lists.shared() {
+        let lists_watch = if state.config.logins_dir.is_some() {
             let watch_state = Arc::clone(&state);
             Some(
                 thread::Builder::new()
                     .name("bicraft-embed".into())
                     .spawn(move || {
-                        every_until_stop(&watch_state, REVOKED_EVERY, || {
-                            viewer::sync_revoked(&watch_state);
+                        every_until_stop(&watch_state, FOLDER_EVERY, || {
+                            viewer::sync_folder(&watch_state);
                         })
                     })?,
             )
@@ -762,6 +827,16 @@ impl HttpServer {
                 let mut rest = rest::Rest::default();
                 every_until_stop(&rest_state, rest::EVERY, || rest.look(&rest_state));
             })?;
+        let streams_serve = if state.config.viewer {
+            let serve_state = Arc::clone(&state);
+            Some(
+                thread::Builder::new()
+                    .name("bicraft-pages".into())
+                    .spawn(move || serve_state.streams.run(&serve_state))?,
+            )
+        } else {
+            None
+        };
         let departures_watch = if state.config.viewer {
             let watch_state = Arc::clone(&state);
             Some(
@@ -865,6 +940,7 @@ impl HttpServer {
             lists_watch,
             rest_watch: Some(rest_watch),
             departures_watch,
+            streams_serve,
             tls_watch,
         })
     }
@@ -984,6 +1060,9 @@ impl Drop for HttpServer {
         if let Some(t) = self.lists_watch.take() {
             let _ = t.join();
         }
+        if let Some(t) = self.streams_serve.take() {
+            let _ = t.join();
+        }
         if let Some(t) = self.departures_watch.take() {
             let _ = t.join();
         }
@@ -1016,13 +1095,13 @@ fn watch_kept_views(state: &State) {
 /// How often [`watch_kept_views`] writes.
 const KEPT_EVERY: Duration = Duration::from_secs(2);
 
-/// How often the tokens other replicas revoked are looked for, to close the frames open on them (a
-/// request is checked against them when it comes).
-const REVOKED_EVERY: Duration = Duration::from_secs(1);
+/// How often what other replicas wrote in the shared folder is taken in: tokens revoked (which every
+/// request looks for too), logins ended, sessions ended at their provider.
+const FOLDER_EVERY: Duration = Duration::from_secs(1);
 
 /// Reads the API tokens files again whenever they change, every `every`, until the server
 /// stops: a good file replaces the tokens at once (no restart), a bad one keeps the previous
-/// tokens and is logged (docs/auth.md, "API tokens").
+/// tokens and is logged (docs/dev/auth.md, "API tokens").
 fn watch_tokens(state: &State, every: Duration) {
     let Some(auth) = state.config.auth.as_ref() else {
         return;
@@ -1044,8 +1123,8 @@ fn watch_tokens(state: &State, every: Duration) {
 
 /// Reads the TLS certificate and revocation list files again whenever they change, every
 /// `every`, until the server stops: a good set serves new connections at once (no restart; open
-/// ones keep theirs), a bad one keeps the previous configuration and is logged (docs/auth.md, "Certificate renewal without a
-/// restart").
+/// ones keep theirs), a bad one keeps the previous configuration and is logged
+/// (docs/dev/auth.md, "Certificate renewal without a restart").
 fn watch_tls(state: &State, every: Duration) {
     let Some(tls) = state.config.tls.as_ref() else {
         return;
@@ -1097,7 +1176,7 @@ fn route(path: &str) -> Option<&str> {
 }
 
 /// The workspace id and the document view of a view's endpoint `/w/<id>/mcp/view/<view>`
-/// (docs/mcp.md, "Document views"): the same MCP endpoint, on that view's own session.
+/// (docs/dev/mcp.md, "Document views"): the same MCP endpoint, on that view's own session.
 fn view_route(path: &str) -> Option<(&str, &str)> {
     let (id, vid) = path.strip_prefix("/w/")?.split_once("/mcp/view/")?;
     let hex = vid.len() == 32
@@ -1494,6 +1573,24 @@ fn complete(result: Value) -> Value {
     Value::Object(o)
 }
 
+/// Why a request from `origin` is refused, with what would let it in. Only an address is written back.
+fn origin_refused(origin: &str) -> String {
+    let origin = origin.trim();
+    let host = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"));
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']');
+    match host {
+        Some(h) if !h.is_empty() && h.len() <= 260 && h.chars().all(plain) => format!(
+            "this page is at {origin}, an address from which this server takes no change: whoever runs it adds \
+             --allow-origin {origin}"
+        ),
+        _ => {
+            "this request's Origin is no address this server takes changes from (--allow-origin)".to_string()
+        }
+    }
+}
+
 fn rpc_result(id: &Value, result: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": complete(result)})
 }
@@ -1564,6 +1661,8 @@ enum Close {
     Finish,
     /// A cancelled request: nothing more is sent.
     Reset,
+    /// Left to another thread, which holds it too: it stays open.
+    Kept,
 }
 
 fn handle_connection(mut stream: Conn, peer: IpAddr, state: &State) {
@@ -1587,7 +1686,7 @@ fn handle_connection(mut stream: Conn, peer: IpAddr, state: &State) {
         reqlog::end(state);
     }
     match close {
-        Close::Drop => {}
+        Close::Drop | Close::Kept => {}
         Close::Finish => bicraft_http::finish(stream),
         Close::Reset => {
             let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -1620,6 +1719,7 @@ fn respond(stream: &mut Conn, peer: IpAddr, state: &State) -> Close {
     }
     match serve(stream, peer, state, &head, rest) {
         Ok(Done::Answered) => {}
+        Ok(Done::Kept) => return Close::Kept,
         Ok(Done::Cancelled) => {
             reqlog::outcome("cancelled", Some("cancelled"));
             return Close::Reset;
@@ -1643,6 +1743,8 @@ fn respond(stream: &mut Conn, peer: IpAddr, state: &State) -> Close {
 
 enum Done {
     Answered,
+    /// Another thread has the connection from now on.
+    Kept,
     Cancelled,
 }
 
@@ -1689,7 +1791,7 @@ fn serve(stream: &mut Conn, peer: IpAddr, state: &State, head: &Head, rest: Vec<
     // no authentication: every caller is an editor (a reader on a read-only server)
     let caller = authorize(state, peer, head, host, id)?;
     let role = tools::Role::from(state.served_access(caller.as_ref().map_or(Access::Editor, |(a, _, _)| *a)));
-    // a reader's model roles hold for every command this request runs (docs/auth.md)
+    // a reader's model roles hold for every command this request runs (docs/dev/auth.md)
     let _served = bicraft_engine::served_roles(caller.as_ref().and_then(|(_, _, r)| r.clone()));
     // a command of the viewer's page answers in its reader's language
     let _language = bicraft_engine::reader_language(readerlang::of_page(head));
@@ -1707,7 +1809,7 @@ fn serve(stream: &mut Conn, peer: IpAddr, state: &State, head: &Head, rest: Vec<
             Status::Forbidden,
             None,
             INVALID_REQUEST,
-            "this Origin is not allowed",
+            &origin_refused(origin),
         ));
     }
     let Some(dir) = state.workspace_dir(id) else {
@@ -1882,7 +1984,7 @@ fn serve(stream: &mut Conn, peer: IpAddr, state: &State, head: &Head, rest: Vec<
 
 /// Authenticates a request to workspace `id` (MCP endpoint or files): `None` without
 /// authentication, else the identity's access level, its key ([`readview::identity_key`]) and
-/// the model roles the ACL gives it (docs/auth.md, "Model roles").
+/// the model roles the ACL gives it (docs/dev/auth.md, "Model roles").
 /// Authentication comes before anything that
 /// could tell whether the workspace exists; a workspace the identity may not open is answered
 /// exactly like a missing one (404). The accepted token audiences are the workspace's MCP
@@ -2180,7 +2282,7 @@ fn call(
         r
     };
     let reader = role == tools::Role::Reader && (state.config.auth.is_some() || state.config.read_only);
-    // a document view's endpoint runs on that view's own session (docs/mcp.md, "Document views")
+    // a document view's endpoint runs on that view's own session (docs/dev/mcp.md, "Document views")
     let mut bound: Option<&str> = None;
     let workspace = if let Some((vid, token)) = view {
         let views = state.views(id);
@@ -2251,6 +2353,10 @@ fn call(
     if place >= state.config.queue_per_workspace {
         return Err(busy("the workspace's queue is full; try again"));
     }
+    // a question of theirs that went on beside the session is stopped with those that run on it
+    if tools::cancels_queries(name, &args) {
+        ops::stop_queries(state, id, who);
+    }
     let queued_at = Instant::now();
     let Ok(watch_stream) = stream.try_clone() else {
         return Err(Reject::new(
@@ -2277,6 +2383,10 @@ fn call(
         .unwrap_or_else(|e| e.into_inner())
         .is_some();
     let shared = !reopen_pending && tools::runs_shared(name, &args);
+    // (while the session is refreshed, its editors read what it was before)
+    let before = shared.then(|| state.meanwhile(&workspace, dir)).flatten();
+    let before_refresh = std::cell::OnceCell::new();
+    let workspace = before.unwrap_or_else(|| Arc::clone(&workspace));
     // the file revisions of the workspace's files (per-file save checks)
     let files = state.views(id);
     let mut guard: Option<SessionGuard<'_>> = None;
@@ -2284,24 +2394,55 @@ fn call(
     let mut ran: Option<Duration> = None;
     let mut changed = false;
     let mut refused = false;
+    // its caller stopped it while it ran beside the session: they are still told so
+    let mut stopped = false;
     let mut revision = 0u64;
+    // the file the call wrote, where it is one
+    let mut written: Option<String> = None;
+    // a question that can go on beside the session gives way to a command that waits for it, once
+    let gives_way = rwgate::GiveWay::default();
     // whose edit it is: the editors of a workspace share its session, each undoes their own
     let _author = bicraft_engine::author(Some(if who.is_empty() { "local" } else { who }));
+    let overdue = shared.then(|| Arc::new(overdue::Overdue::of(state, id, rid, name, &args, sse)));
+    let begins = || {
+        if let Some(o) = &overdue {
+            o.begins();
+        }
+    };
+    if shared && state.renew_live(&workspace, None) {
+        match bound {
+            Some(vid) => files.bump_view(vid),
+            None => files.bump(),
+        }
+    }
     thread::scope(|_| {
         let watcher = Watcher::start(
             watch_stream,
             &cancel,
             keepalive,
             token.map(|t| (t, doing.clone())),
+            overdue.clone(),
         );
         // (whoever left waits for nothing, and nobody waits behind them)
         let left = || cancel.load(Ordering::SeqCst);
         let waiting = Some(&state.metrics.waiting);
         let session = if shared {
-            workspace
+            let way = tools::runs_query(name, &args).then(|| Arc::clone(&gives_way));
+            // (a refresh that takes the session while this waits for it)
+            let refreshed = || state.refresh_has_begun(&workspace);
+            let own = workspace
                 .session
-                .read_until(waiting, &left)
-                .map(SessionGuard::Read)
+                .read_until(waiting, &|| left() || refreshed(), way.clone());
+            match own {
+                None if !left() => {
+                    let before = state.meanwhile(&workspace, dir);
+                    let from: &Arc<Workspace> =
+                        before_refresh.get_or_init(|| before.unwrap_or_else(|| Arc::clone(&workspace)));
+                    from.session.read_until(waiting, &left, way)
+                }
+                own => own,
+            }
+            .map(SessionGuard::Read)
         } else {
             let t = Instant::now();
             let g = workspace.session.write_until(waiting, &left);
@@ -2319,10 +2460,14 @@ fn call(
         workspace.last_used.store(state.now_ms(), Ordering::SeqCst);
         workspace.warned.store(false, Ordering::SeqCst);
         if !cancel.load(Ordering::SeqCst) {
+            begins();
             let before = session.session().revision;
             let t = Instant::now();
             let (r, was_refused) = match session {
                 SessionGuard::Read(s) => {
+                    // (unless its session could not be made again beside it)
+                    let _stop = beside::possible(state, &workspace, s)
+                        .then(|| bicraft_engine::stop_with(Arc::clone(&gives_way)));
                     tools::call_tool_shared(s, name, &args, role, Some(Arc::clone(&cancel)))
                 }
                 SessionGuard::Write(session) => {
@@ -2360,7 +2505,7 @@ fn call(
                         files.note(&workspace.file_seen, session, true);
                     }
                     // a save over a file another session saved since this one read it: refused,
-                    // nothing written (docs/mcp.md, "Document views")
+                    // nothing written (docs/dev/mcp.md, "Document views")
                     // (a refresh of the open PBIX writes it in place too)
                     let refreshes = tools::refreshes_in_place(name, &args, session);
                     let conflict = (tools::saves_in_place(name, &args) || refreshes)
@@ -2376,7 +2521,7 @@ fn call(
                             session.set_cancel(Some(Arc::clone(&cancel)));
                             doing.of(session);
                             let refreshing =
-                                tools::refreshes(name, &args).then(|| workspace.refresh_starts(session));
+                                tools::refreshes(name, &args).then(|| workspace.refresh_starts(session, dir));
                             let r = tools::call_tool_role(session, name, &args, role);
                             let reads_file = label == "file.open" || label == "file.take_changes";
                             drop(refreshing);
@@ -2391,6 +2536,11 @@ fn call(
                             if ok && tools::changes_rows(name, &args) {
                                 files.rows_changed(&workspace.file_seen, session);
                             }
+                            let one =
+                                tools::saves(name, &args) || refreshes || tools::changes_rows(name, &args);
+                            if ok && one && label != "batch" {
+                                written = ops::Reopen::of(session).map(|o| o.path().to_string());
+                            }
                             if ok && reads_file {
                                 state.check_roles(id, session);
                             }
@@ -2404,6 +2554,51 @@ fn call(
             }
             changed |= session.session().revision != before;
             revision = session.session().revision;
+            if bound.is_none()
+                && changed
+                && let Some(open) = ops::Reopen::of(session.session())
+                && let Err(why) = state.last_open.note(id, &open)
+            {
+                state.log(
+                    "warn",
+                    "reopen",
+                    &format!(
+                        "workspace {id}: the file it has open could not be noted for the next start: {why}"
+                    ),
+                );
+            }
+            workspace
+                .live
+                .store(session.session().queries_live(), Ordering::SeqCst);
+            let gave_way = gives_way.load(Ordering::SeqCst) && r.is_error && !cancel.load(Ordering::SeqCst);
+            let (r, was_refused) = if gave_way {
+                // (its precondition held when it was asked)
+                let args = tools::without_precondition(&args);
+                let ask = |s: &Session| {
+                    begins();
+                    tools::call_tool_shared(s, name, &args, role, Some(Arc::clone(&cancel)))
+                };
+                match beside::Beside::of(state, &workspace, session.session(), dir) {
+                    Some(aside) => {
+                        // (the command that waits takes the session)
+                        drop(guard.take());
+                        let asked = ops::Running::query(state, Arc::clone(&cancel), id, who);
+                        let answer = aside.answer(state, dir, ask).or_else(|| {
+                            // the file changed meanwhile: asked of the session as it is then, which it keeps
+                            state.reopen_first(id, &workspace).ok()?;
+                            let s = workspace.session.read_until(waiting, &left, None)?;
+                            Some(ask(&s))
+                        });
+                        stopped = asked.stopped();
+                        answer
+                    }
+                    // another question is beside the session: this one keeps it
+                    None => Some(ask(session.session())),
+                }
+                .unwrap_or((r, was_refused))
+            } else {
+                (r, was_refused)
+            };
             result = Some(r);
             refused = was_refused;
             ran = Some(t.elapsed());
@@ -2411,7 +2606,7 @@ fn call(
         workspace.last_used.store(state.now_ms(), Ordering::SeqCst);
         watcher.finish();
     });
-    let cancelled = cancel.load(Ordering::SeqCst);
+    let cancelled = cancel.load(Ordering::SeqCst) && !stopped;
     if let Some(took) = ran {
         let outcome = match &result {
             _ if cancelled => metrics::Outcome::Cancelled,
@@ -2431,7 +2626,7 @@ fn call(
         match bound {
             Some(vid) => {
                 if wrote {
-                    files.disk_changed();
+                    files.disk_changed(written.take());
                 }
                 if changed || wrote {
                     files.bump_view(vid);
@@ -2439,7 +2634,7 @@ fn call(
             }
             None => {
                 if wrote {
-                    files.disk_changed();
+                    files.disk_changed(written.take());
                 } else if changed {
                     files.bump();
                 }
@@ -2520,10 +2715,11 @@ const WRITING_LABELS: &[&str] = &[
     "project.new",
     "model.export_vpax",
     "theme.export",
+    "identity.export",
     "batch",
 ];
 
-/// A reader's tool call (`docs/auth.md`, "Roles"): it runs on the reader's read view, the saved
+/// A reader's tool call (`docs/dev/auth.md`, "What readers read"): it runs on the reader's read view, the saved
 /// state of its file ([`readview`]), never on the editor session's unsaved edits. A reader's
 /// `file.open` is private: it names the file this reader reads from now on (served from the
 /// shared read-only copy of that saved file) and never touches the editor session or its undo
@@ -2565,6 +2761,8 @@ fn reader_call(
     let token = token.filter(|_| sse);
     let doing = stdio::Doing::default();
     let mut outcome: Option<Result<(tools::ToolResult, bool), readview::ViewError>> = None;
+    // (a reader's calls change nothing)
+    let overdue = Arc::new(overdue::Overdue::of(state, id, rid, name, args, sse));
     let mut ran = Duration::ZERO;
     thread::scope(|_| {
         let watcher = Watcher::start(
@@ -2572,10 +2770,13 @@ fn reader_call(
             &cancel,
             keepalive,
             token.map(|t| (t, doing.clone())),
+            Some(Arc::clone(&overdue)),
         );
         let _running = state.metrics.calling();
         let t = Instant::now();
-        outcome = Some(reader_exec(state, id, dir, name, args, who, &cancel, view));
+        outcome = Some(reader_exec(
+            state, id, dir, name, args, who, &cancel, view, &overdue,
+        ));
         ran = t.elapsed();
         watcher.finish();
     });
@@ -2668,6 +2869,7 @@ fn reader_exec(
     who: &str,
     cancel: &Arc<AtomicBool>,
     view: Option<&str>,
+    overdue: &overdue::Overdue,
 ) -> Result<(tools::ToolResult, bool), readview::ViewError> {
     // a reader under model roles runs only what reads the data through them
     let restricted = bicraft_engine::served_now().is_some();
@@ -2724,16 +2926,24 @@ fn reader_exec(
             // a read-only call shares the session it reads; one that must run alone (a read with an
             // explicit `cache_abf`) takes it alone
             let exclusive = !tools::runs_shared(name, args);
+            state.renew_live_of(id);
             let run = |way: readview::Way<'_>| {
-                state.with_read_view(id, dir, &target, way, |s, _| match s {
-                    readview::ViewSession::Shared(s) => {
-                        tools::call_tool_shared(s, name, args, tools::Role::Reader, Some(Arc::clone(cancel)))
-                    }
-                    readview::ViewSession::Alone(s) => {
-                        s.set_cancel(Some(Arc::clone(cancel)));
-                        let r = tools::call_tool_role(s, name, args, tools::Role::Reader);
-                        s.set_cancel(None);
-                        r
+                state.with_read_view(id, dir, &target, way, |s, _| {
+                    overdue.begins();
+                    match s {
+                        readview::ViewSession::Shared(s) => tools::call_tool_shared(
+                            s,
+                            name,
+                            args,
+                            tools::Role::Reader,
+                            Some(Arc::clone(cancel)),
+                        ),
+                        readview::ViewSession::Alone(s) => {
+                            s.set_cancel(Some(Arc::clone(cancel)));
+                            let r = tools::call_tool_role(s, name, args, tools::Role::Reader);
+                            s.set_cancel(None);
+                            r
+                        }
                     }
                 })
             };
@@ -2783,13 +2993,14 @@ impl Watcher {
         cancel: &Arc<AtomicBool>,
         keepalive: Option<Duration>,
         told: Option<(Value, stdio::Doing)>,
+        overdue: Option<Arc<overdue::Overdue>>,
     ) -> Watcher {
         let finished = Arc::new(Mutex::new(false));
         let (f, c) = (Arc::clone(&finished), Arc::clone(cancel));
         // without a thread (none left), the call still runs; it cannot be cancelled
         let _ =
             bicraft_env::threads::let_go(thread::Builder::new().name("bicraft-watch".into()), move || {
-                watch(stream, &c, &f, keepalive, told.as_ref())
+                watch(stream, &c, &f, keepalive, told.as_ref(), overdue.as_deref())
             });
         Watcher { finished }
     }
@@ -2807,6 +3018,7 @@ fn watch(
     finished: &Mutex<bool>,
     keepalive: Option<Duration>,
     told: Option<&(Value, stdio::Doing)>,
+    overdue: Option<&overdue::Overdue>,
 ) {
     let mut stream = stream;
     let begun = Instant::now();
@@ -2819,6 +3031,19 @@ fn watch(
             if !over() {
                 cancel.store(true, Ordering::SeqCst);
             }
+            return;
+        }
+        // its thread does not come back: answered here, and what it says later goes nowhere
+        if let Some((late, answer)) = overdue.and_then(|o| Some((o, o.answer()?))) {
+            let mut f = finished.lock().unwrap_or_else(|e| e.into_inner());
+            if *f {
+                return;
+            }
+            *f = true;
+            cancel.store(true, Ordering::SeqCst);
+            let _ = stream.write_all(answer).and_then(|()| stream.flush());
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            late.tell();
             return;
         }
         if let Some(every) = every
@@ -2881,7 +3106,8 @@ fn fuzz_authenticator() -> Option<&'static Authenticator> {
 #[doc(hidden)]
 pub const FUZZ_TOKEN: &str = "bct_fuzz-token-0123456789abcdefghijklmnopqrstuv";
 
-/// The fuzz targets' entry point (docs/fuzzing.md, `http_request`): a request head through the
+/// The fuzz targets' entry point (docs/dev/checks.md, "The cargo-fuzz targets", `http_request`): a request head
+/// through the
 /// endpoint's own parsing, routing and authentication, without a socket. `parse_head` under the
 /// server's default limits and unique headers, every route parser on the path, the file routes'
 /// path decoding, the login cookie, `Accept`, the mirrored MCP headers against a `tools/call`
@@ -2955,6 +3181,45 @@ mod tests {
         let c = next_floor(&last, 5_000);
         assert!(a >= 1_000 && b > a, "{a} {b}");
         assert!(c >= 5_000 && c > b, "{b} {c}");
+    }
+
+    /// A read whose thread never comes back is answered for by the one that watches its connection, once, and the log says so; one
+    /// that ends in its time answers itself.
+    #[test]
+    fn a_read_that_never_ends_is_answered_for() {
+        for ends in [true, false] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            let lines = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&lines);
+            let log = LogSink(Arc::new(move |l: &str| sink.lock().unwrap().push(l.to_string())));
+            let late = Arc::new(overdue::Overdue::for_tests(
+                Duration::from_millis(300),
+                b"stopped",
+                log,
+            ));
+            let cancel = Arc::new(AtomicBool::new(false));
+            let watcher = Watcher::start(Conn::plain(server), &cancel, None, None, Some(Arc::clone(&late)));
+            late.begins();
+            if ends {
+                watcher.finish();
+            } else {
+                // (its thread waits for ever: `finish` is not called)
+                let mut said = String::new();
+                client.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+                io::Read::read_to_string(&mut client, &mut said).unwrap();
+                assert_eq!(said, "stopped");
+                let since = Instant::now();
+                while lines.lock().unwrap().is_empty() && since.elapsed() < Duration::from_secs(30) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(cancel.load(Ordering::SeqCst), "what it does later is not sent");
+            }
+            thread::sleep(Duration::from_millis(400));
+            assert_eq!(lines.lock().unwrap().len(), usize::from(!ends));
+            assert_eq!(cancel.load(Ordering::SeqCst), !ends);
+        }
     }
 
     #[test]

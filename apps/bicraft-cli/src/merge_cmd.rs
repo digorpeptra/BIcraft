@@ -1,10 +1,10 @@
-//! `bicraft-cli merge` and `bicraft-cli merge-driver` (`docs/diff.md`, "Merging branches"): the
+//! `bicraft-cli merge` and `bicraft-cli merge-driver` (`docs/dev/diff.md`, "Merging branches"): the
 //! three-way merge by object (`file.merge`) of a project or of one file, and its git merge-driver
 //! form.
-//! Role: merge pbip tmdl tmsl report (cli)
+//! Role: merge pbip pbix tmdl tmsl report (cli)
 //!
 //! ```text
-//! bicraft-cli merge BASE OURS THEIRS [-o OUT] [OPTIONS]     # three projects, or three files
+//! bicraft-cli merge BASE OURS THEIRS [-o OUT] [OPTIONS]     # three projects, packages or files
 //! bicraft-cli merge --git OURS THEIRS PATH [-o OUT] [OPTIONS] # a project of two branches, tried
 //! bicraft-cli merge-driver %O %A %B %P     # merge.<driver>.driver: the result goes into %A
 //! OPTIONS: --on-conflict markers|ours|theirs, --report FILE, --path NAME, --json
@@ -174,7 +174,7 @@ pub(crate) fn merge(args: &[String]) -> Result<u8, Failure> {
         print_json(&v);
     } else if let Some(text) = v.get("text").and_then(Value::as_str) {
         super::out::write(text.as_bytes());
-    } else if text(&v, "kind") == "project" {
+    } else if ["project", "package"].contains(&text(&v, "kind")) {
         summary(&v);
     }
     Ok(report(&name, &v))
@@ -186,15 +186,24 @@ fn summary(v: &Value) {
     for c in changes {
         outln!("{:>7}  {}", text(c, "change"), text(c, "file"));
     }
+    for f in list(v, "followed") {
+        outln!(
+            "followed: {} renamed {} to {}",
+            text(f, "by"),
+            text(f, "from"),
+            text(f, "to")
+        );
+    }
     let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
     outln!(
         "{} to ours, {}, {}{}",
         count(changes.len(), "change"),
         count(list(v, "conflicts").len(), "conflict"),
         count(list(v, "problems").len(), "problem"),
-        match text(v, "out") {
-            "" => " (tried only: -o OUT writes the project)".to_string(),
-            out => format!("; written to {out}"),
+        match (text(v, "out"), text(v, "not_written")) {
+            ("", "") => " (tried only: -o OUT writes it)".to_string(),
+            ("", why) => format!("; not written: {why}"),
+            (out, _) => format!("; written to {out}"),
         }
     );
 }

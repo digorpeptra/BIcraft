@@ -4,8 +4,9 @@
 //! The fake server counts them itself; PostgreSQL through its extension `pg_stat_statements`, MySQL and MariaDB through
 //! their status (`BICRAFT_…_TEST_SERVER`, as `preview_eval_dq_same_tests.rs`), which must serve nobody else meanwhile.
 
-use super::super::super::batch::{by_evaluator, by_plan};
+use super::super::super::batch::{by_evaluator, by_plan, own_types};
 use super::*;
+use crate::LiveFor;
 
 /// Statements and rows.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -19,6 +20,18 @@ struct Told {
     answer: Answer,
     load: Load,
     statements: Vec<String>,
+}
+
+impl Told {
+    /// The descriptions of a table asked again of the fake server, in one question.
+    fn again(&self) -> Vec<&String> {
+        let mut seen = std::collections::BTreeSet::new();
+        let described = self
+            .statements
+            .iter()
+            .filter(|q| q.contains("SELECT * FROM") && q.ends_with(" LIMIT 0"));
+        described.filter(|q| !seen.insert(*q)).collect()
+    }
 }
 
 impl Server {
@@ -46,9 +59,7 @@ impl Server {
         if let Some(fake) = &self.fake {
             fake.asked();
             let answer = f();
-            let mut asked = fake.asked();
-            // (a statement is described, then run)
-            asked.dedup();
+            let asked = fake.sent();
             return Told {
                 answer,
                 load: Load {
@@ -141,6 +152,8 @@ fn asks_no_more(
     aggregated: bool,
     next: &dyn Fn(&mut Draw, u64) -> Asked,
 ) {
+    // (what is asked of the source is compared here: a chosen value keeps its own type, as in the evaluator, G656)
+    let _own = own_types();
     let cases = var("BICRAFT_FUZZ_CASES", cases);
     let start = var("BICRAFT_FUZZ_SEED", start);
     for v in servers {
@@ -149,6 +162,7 @@ fn asks_no_more(
             std::collections::BTreeMap::<_, [Load; 2]>::new(),
         );
         let (mut fewer, mut more, mut wrong, mut hits) = (0u64, Vec::new(), Vec::new(), 0u64);
+        let mut again = Vec::new();
         for m in 0..cases.div_ceil(PER_MODEL) {
             let seed = start.wrapping_add(m);
             let mut r = Rng(seed);
@@ -196,12 +210,20 @@ fn asks_no_more(
                     answer.is_ok_and(|v| v["aggregations"]["hit"] == true)
                 };
                 hits += u64::from(hit(&new));
+                for t in [&old, &new].into_iter().filter(|t| !t.again().is_empty()) {
+                    again.push(format!("seed {seed} number {k}: {}\n  {:?}", q.what(), t.again()));
+                }
                 if let Some(why) = apart_of(&q, &old.answer, &new.answer, size) {
                     wrong.push(format!("seed {seed} number {k}: {}\n  {why}", q.what()));
                 }
                 if aggregated {
                     let want = q.answer(&mut p.imported);
-                    if let Some(why) = apart_of(&q, &want, &new.answer, size) {
+                    // (under a role the source sends the rows it keeps alone: a text is spelt as in the first of those)
+                    let alike = |a: &Answer| match a {
+                        Ok(v) if secured => Ok(spelt(v)),
+                        a => a.clone(),
+                    };
+                    if let Some(why) = apart_of(&q, &alike(&want), &alike(&new.answer), size) {
                         wrong.push(format!("seed {seed} number {k}, imported: {}\n  {why}", q.what()));
                     }
                 }
@@ -231,11 +253,13 @@ fn asks_no_more(
             typed.drop(v, &d);
         }
         println!(
-            "{}: evaluator {:?}, plan {:?}, less for {fewer} questions, more for {}, {hits} from aggregations; {by:#?}",
+            "{}: evaluator {:?}, plan {:?}, less for {fewer} questions, more for {}, {} describe a table twice, \
+             {hits} from aggregations; {by:#?}",
             v.connector,
             asked[0],
             asked[1],
-            more.len()
+            more.len(),
+            again.len(),
         );
         let most = var("BICRAFT_FUZZ_FAILURES", 3) as usize;
         let shown = |of: &[String]| of.iter().take(most).cloned().collect::<Vec<_>>().join("\n\n");
@@ -243,6 +267,12 @@ fn asks_no_more(
             println!("asks more:\n{}", shown(&more));
         }
         assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), shown(&wrong));
+        assert!(
+            again.is_empty(),
+            "{} describe a table twice:\n{}",
+            again.len(),
+            shown(&again)
+        );
         // (what is left, G1005: rows of a table as a filter read the tables they lead to)
         // (the real servers take fewer questions, and some of what they answer is their own)
         let share = if v.fake.is_some() { 24 } else { 15 };
@@ -336,6 +366,55 @@ fn sold(qty: i64) -> Few {
         ],
     );
     d
+}
+
+/// The visuals of a page describe each table once between them, and the next question describes it again: another program may have
+/// changed it.
+#[test]
+fn a_page_describes_a_table_once_and_the_next_question_again() {
+    let fake = Server::fake();
+    let source = fake.fake.as_ref().unwrap();
+    let whole = crate::SnapshotLimits {
+        data_budget_ms: 60_000,
+        ..Default::default()
+    };
+    for plan in [false, true] {
+        let mut p = over(&fake, &few_sales().0);
+        for fields in [
+            ["Prod[Name]", "Sum(Sales[Qty])"],
+            ["Prod[Cat]", "Sum(Sales[Amount])"],
+        ] {
+            let fields: Vec<Value> = fields.map(|f| json!({"role": "Values", "field": f})).into();
+            let add = json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200,
+                "fields": fields});
+            run(&mut p.dq, "visual.add", add);
+        }
+        for _ in 0..2 {
+            let allow = json!({"allow_connectors": [fake.connector]});
+            run(&mut p.dq, "view.set_direct_query", allow);
+            fresh(&mut p.dq);
+            source.sent();
+            let page = || p.dq.snapshot_with(&whole);
+            let drawn = match plan {
+                true => by_plan(page).0,
+                false => {
+                    let _evaluator = by_evaluator();
+                    page()
+                }
+            };
+            drop(drawn);
+            let sent = source.sent();
+            assert!(
+                sent.iter().filter(|(q, _)| q.contains("GROUP BY")).count() >= 2,
+                "{sent:#?}"
+            );
+            for table in ["Sales", "Prod"] {
+                let said = format!("SELECT * FROM \"public\".\"{table}\" LIMIT 0");
+                let times = sent.iter().filter(|(q, _)| *q == said).count();
+                assert_eq!(times, 1, "{table}, plan {plan}: {sent:#?}");
+            }
+        }
+    }
 }
 
 /// Somebody else changes the database: what the session read of it stands, whichever engine answers, until the user asks
@@ -511,6 +590,66 @@ fn rows_older_than_the_session_allows_are_read_again() {
     }
 }
 
+/// A page that asks its sources again, and an age the report keeps: each is over by itself for the page's reader or by the next
+/// question, the session's own age wins over the report's, and what was only read again is no edit.
+#[test]
+fn a_page_and_a_report_say_how_fresh_their_live_values_are() {
+    let fake = Server::fake();
+    let past = || std::thread::sleep(std::time::Duration::from_millis(1_100));
+    let mut p = over(&fake, &sold(100).0);
+    let s = &mut p.dq;
+    if s.report.as_ref().is_none_or(|r| r.pages.is_empty()) {
+        run(s, "page.add", json!({"display_name": "Main"}));
+    }
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    run(s, "report.live_refresh", json!({"page": page, "seconds": 1}));
+    // (nothing was asked yet: nothing is old)
+    assert_eq!(s.live_holds(LiveFor::Window), None);
+    assert_eq!(sales_of(s, true).unwrap().0, json!(112));
+    assert!(!s.live_holds(LiveFor::Window).unwrap().is_zero());
+    assert!(!s.renew_live(LiveFor::Window));
+    fake.write(&p.typed, &sold(200).0);
+    past();
+    // a question does not look at the page's interval: the page's reader does
+    assert_eq!(sales_of(s, true).unwrap().0, json!(112));
+    assert!(!s.renew_live(LiveFor::Question));
+    let read = s.revision;
+    assert!(s.live_holds(LiveFor::Window).unwrap().is_zero() && s.renew_live(LiveFor::Window));
+    assert!(s.revision > read && s.same_edits(read));
+    assert_eq!(sales_of(s, true).unwrap().0, json!(212));
+    past();
+    assert!(s.renew_live(LiveFor::Window) && s.same_edits(read));
+    run(s, "report.live_refresh", json!({"page": page, "seconds": 0}));
+    assert!(!s.same_edits(read), "an edit");
+    assert_eq!(sales_of(s, true).unwrap().0, json!(212));
+    past();
+    assert_eq!(s.live_holds(LiveFor::Window), None);
+    // the report's own age, by the next question
+    run(s, "report.live_refresh", json!({"seconds": 1}));
+    fake.write(&p.typed, &sold(300).0);
+    past();
+    assert_eq!(sales_of(s, true).unwrap().0, json!(312));
+    let own = json!({"allow_connectors": ["postgresql"], "max_age_seconds": 0});
+    assert_eq!(run(s, "view.set_direct_query", own)["max_age_seconds"], 0);
+    assert_eq!(sales_of(s, true).unwrap().0, json!(312));
+    fake.write(&p.typed, &sold(400).0);
+    past();
+    assert_eq!(sales_of(s, true).unwrap().0, json!(312));
+}
+
+/// What a source refused to who had not signed in yet is asked again once the sign-in in the browser has ended.
+#[test]
+fn a_sign_in_that_ends_reads_the_sources_again() {
+    let fake = Server::fake();
+    let mut p = over(&fake, &sold(100).0);
+    assert_eq!(sales_of(&mut p.dq, true).unwrap().0, json!(112));
+    fake.write(&p.typed, &sold(200).0);
+    p.dq.sign_ins.end_one("https://example.org");
+    assert_eq!(p.dq.live_holds(LiveFor::Window), Some(std::time::Duration::ZERO));
+    assert_eq!(sales_of(&mut p.dq, true).unwrap().0, json!(212));
+    assert_eq!(p.dq.live_holds(LiveFor::Window), None);
+}
+
 /// The stock is of a product that the filter leaves at the source: read as a stock of no product, it gave the
 /// categories a blank one, which a value that has one everywhere shows.
 #[test]
@@ -546,7 +685,7 @@ fn a_product_left_at_the_source_makes_no_blank_category() {
     };
     let one = Part::new(Kind::Number, "1", Vec::new());
     let q = Asked::Measured(shown, vec![one]);
-    let differs = q.differs(&mut p, (false, false, false), 1.0, &mut Seen::default());
+    let differs = q.differs(&mut p, (false, false, false, false), 1.0, &mut Seen::default());
     assert_eq!(differs, None);
     let rows = q.answer(&mut p.dq).unwrap()["rows"].clone();
     assert_eq!(rows, json!([["ab", 1], ["x", 1]]));
@@ -568,7 +707,7 @@ fn a_visual_is_refused_while_the_rows_the_roles_keep_are_not_known() {
         then: Vec::new(),
         what: "the items".into(),
     });
-    let differs = list.differs(&mut p, (false, false, false), 1.0, &mut Seen::default());
+    let differs = list.differs(&mut p, (false, false, false, false), 1.0, &mut Seen::default());
     assert_eq!(differs, None);
     p.typed.most = 2;
     let few = json!({"allow_connectors": ["postgresql"], "max_rows": 2});
@@ -660,7 +799,7 @@ fn a_blank_row_across_a_one_to_one_relationship_is_counted() {
     let grades = Part::new(Kind::Number, "COUNTROWS(VALUES(Info[Grade]))", Vec::new());
     let q = Asked::Measured(shown, vec![grades]);
     assert_eq!(
-        q.differs(&mut p, (false, false, false), 1.0, &mut Seen::default()),
+        q.differs(&mut p, (false, false, false, false), 1.0, &mut Seen::default()),
         None
     );
     let rows = q.answer(&mut p.dq).unwrap()["rows"].clone();

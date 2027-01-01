@@ -1,13 +1,13 @@
 //! Fonts as text needs them (ISO 32000-1 §9.5–§9.10): how a string splits into character codes,
 //! each code's Unicode text (a `ToUnicode` CMap first, else a simple font's encoding and its
 //! `Differences`) and its width. A code whose text cannot be known gives the reason instead:
-//! a CID font without `ToUnicode`, an embedded symbolic font's built-in encoding, an unknown glyph
-//! name.
+//! a CID font without `ToUnicode`, a built-in encoding of a TrueType font, an unknown glyph name.
 //!
 //! Role: parse font
 
 use std::collections::HashMap;
 
+use super::builtin::{self, Own};
 use super::doc::Doc;
 use super::encoding::{Base, glyph_text};
 use super::metrics;
@@ -230,9 +230,28 @@ impl Font {
             }
             _ => false,
         };
+        // no base encoding is named: the program's own, when it can be read
+        let mut program = None;
+        if base_enc.is_none() && !expert && embedded {
+            for (key, read) in [
+                (b"FontFile".as_slice(), builtin::type1 as fn(&[u8]) -> Option<Own>),
+                (b"FontFile3", builtin::cff),
+            ] {
+                if let Some(s @ Obj::Stream(..)) =
+                    get(&descriptor, key).map(|o| doc.resolve(o)).transpose()?
+                {
+                    program = match doc.stream_data(&s) {
+                        Ok(data) => read(&data),
+                        Err(PdfError::Limit(m)) => return Err(PdfError::Limit(m)),
+                        Err(_) => None,
+                    };
+                }
+            }
+        }
         let base_enc = match base_enc {
             Some(b) => Some(b),
-            None if expert => None,
+            None if expert || matches!(program, Some(Own::Table(_))) => None,
+            None if program == Some(Own::Standard) => Some(Base::Standard),
             None if !symbolic && subtype != b"Type3" => Some(Base::Standard),
             None => own.filter(|_| !embedded),
         };
@@ -242,7 +261,16 @@ impl Font {
                 None => Code::None,
             })
             .collect();
-        if base_enc.is_none() {
+        if let Some(Own::Table(names)) = program {
+            for (code, name) in names {
+                if let Some(slot) = self.simple.get_mut(usize::from(code)) {
+                    *slot = match glyph_text(&name) {
+                        Some(t) => Code::Text(t),
+                        None => Code::Unknown(name),
+                    };
+                }
+            }
+        } else if base_enc.is_none() {
             self.no_text = Some(if expert {
                 format!(
                     "font {} uses MacExpertEncoding, which BIcraft does not read",

@@ -3,7 +3,7 @@
 //!
 //! What a bookmark document holds is read as `bookmark.apply` reads it (`bookmarks.rs`):
 //! `explorationState.activeSection`, each section's `visualContainers[<visual>]` display mode
-//! (`singleVisual.display.mode`: hidden, spotlight), its `singleVisual.orderBy` (the reader's
+//! (`singleVisual.display.mode`: hidden, spotlight, maximize), its `singleVisual.orderBy` (the reader's
 //! sort, under the data options) and the `filters` of the report, of each page and of each
 //! visual, within the bookmark's `options` (`suppressActiveSection`, `suppressDisplay`,
 //! `suppressData`, `applyOnlyToTargetVisuals` with `targetVisualNames`). Here they become
@@ -115,8 +115,6 @@ pub(super) fn apply(
     let mut restored: Vec<(String, String)> = Vec::new();
     let mut states: Vec<SlicerState> = Vec::new();
     let filters_before = view.filters.clone();
-    // the visuals the bookmark puts in spotlight (the page shown first)
-    let mut spotlights: Vec<(String, String)> = Vec::new();
     for (page_name, sec) in sections.iter().take(MAX_ITEMS) {
         let Some(page) = r.pages.iter().find(|p| &p.name == page_name) else {
             warnings.push(format!(
@@ -131,9 +129,6 @@ pub(super) fn apply(
         {
             for v in page.visuals.iter().filter(|v| in_targets(&v.name)) {
                 let mode = containers.get(&v.name).and_then(crate::bookmarks::display_mode);
-                if mode == Some("spotlight") {
-                    spotlights.push((page.name.clone(), v.name.clone()));
-                }
                 let want = mode == Some("hidden");
                 let k = (page.name.clone(), v.name.clone());
                 let now = view.hidden.get(&k).copied().unwrap_or(v.is_hidden);
@@ -153,21 +148,7 @@ pub(super) fn apply(
             }
             if let Some(containers) = containers {
                 for v in page.visuals.iter().filter(|v| in_targets(&v.name)) {
-                    // the sort the bookmark holds (`singleVisual.orderBy`), else the report's
-                    let k = (page.name.clone(), v.name.clone());
-                    match containers
-                        .get(&v.name)
-                        .and_then(|c| c.pointer("/singleVisual/orderBy"))
-                        .and_then(crate::visual_props::sorts_from_order_by)
-                    {
-                        Some(sorts) if !matches!(crate::visual_props::current_sort(v), Some(Ok(cur)) if cur == sorts) =>
-                        {
-                            view.sorts.insert(k, sorts);
-                        }
-                        _ => {
-                            view.sorts.remove(&k);
-                        }
-                    }
+                    restore_sort(view, page, v, containers.get(&v.name));
                     if let Some(f) = containers.get(&v.name).and_then(|c| c.get("filters")) {
                         set_filters(
                             view,
@@ -220,19 +201,8 @@ pub(super) fn apply(
     {
         set_filters(view, Scope::Report, &r.filter_config, f);
     }
-    // the spotlight: the bookmark's (on the page shown when it has several), else none; a
-    // bookmark of some visuals keeps a spotlight outside them
     if !flag("suppressDisplay") {
-        let shown = view.page.clone().or_else(|| r.active_page.clone());
-        let pick = spotlights
-            .iter()
-            .find(|(p, _)| Some(p) == shown.as_ref())
-            .or_else(|| spotlights.first())
-            .cloned();
-        let keep = pick.is_none() && view.spotlight.as_ref().is_some_and(|(_, v)| !in_targets(v));
-        if !keep {
-            view.spotlight = pick;
-        }
+        restore_display(view, r, sections, in_targets);
     }
     view.bookmark = Some(b.name.clone());
     out.insert("bookmark".into(), json!(b.name));
@@ -241,6 +211,69 @@ pub(super) fn apply(
     out.insert("slicers".into(), Value::Array(slicers));
     out.insert("warnings".into(), json!(warnings));
     Ok(out)
+}
+
+/// Gives visual `v` the sort its bookmark container holds (`singleVisual.orderBy`), else the report's.
+pub(crate) fn restore_sort(view: &mut Interactions, page: &Page, v: &Visual, container: Option<&Value>) {
+    let k = (page.name.clone(), v.name.clone());
+    match container
+        .and_then(|c| c.pointer("/singleVisual/orderBy"))
+        .and_then(crate::visual_props::sorts_from_order_by)
+    {
+        Some(sorts) if !matches!(crate::visual_props::current_sort(v), Some(Ok(cur)) if cur == sorts) => {
+            view.sorts.insert(k, sorts);
+        }
+        _ => {
+            view.sorts.remove(&k);
+        }
+    }
+}
+
+/// The spotlight and the focus mode of a bookmark's `sections` (on the page shown when it has several), else
+/// none; a bookmark of some visuals keeps those outside them.
+pub(crate) fn restore_display(
+    view: &mut Interactions,
+    r: &Report,
+    sections: &Map<String, Value>,
+    in_targets: impl Fn(&str) -> bool,
+) {
+    let shown = view.page.clone().or_else(|| r.active_page.clone());
+    let (mut spotlight, mut focus) = (None, None);
+    let mut pages: Vec<&Page> = r
+        .pages
+        .iter()
+        .filter(|p| sections.contains_key(&p.name))
+        .take(MAX_ITEMS)
+        .collect();
+    pages.sort_by_key(|p| Some(&p.name) != shown.as_ref());
+    for page in pages {
+        let containers = sections.get(&page.name).and_then(|s| s.get("visualContainers"));
+        for v in page.visuals.iter().filter(|v| in_targets(&v.name)) {
+            let Some(c) = containers.and_then(|c| c.get(&v.name)) else {
+                continue;
+            };
+            match crate::bookmarks::display_mode(c) {
+                Some("spotlight") if spotlight.is_none() => {
+                    spotlight = Some((page.name.clone(), v.name.clone()));
+                }
+                Some("maximize") if focus.is_none() && v.visual_type.is_some() => {
+                    let table = c.pointer("/singleVisual/display/maximizedOptions/dataTable");
+                    focus = Some(super::Focus {
+                        page: page.name.clone(),
+                        visual: v.name.clone(),
+                        table: table.is_some_and(Value::is_string),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    if spotlight.is_some() || view.spotlight.as_ref().is_none_or(|(_, v)| in_targets(v)) {
+        view.spotlight = spotlight;
+    }
+    if focus.is_some() || view.focus.as_ref().is_none_or(|f| in_targets(&f.visual)) {
+        view.focus = focus;
+    }
 }
 
 /// Gives slicer `v` the selection `st` a bookmark holds; whether that changed what it shows.

@@ -1,4 +1,4 @@
-//! Relationship indexes kept by the session between evaluations (`docs/storage-engine.md`,
+//! Relationship indexes kept by the session between evaluations (`docs/dev/engine.md`,
 //! "Relationship indexes").
 //!
 //! A relationship's code map (each code of one end → the code of the other end holding the same
@@ -1067,6 +1067,8 @@ mod tests {
         let mut matched = 0;
         for keys in [
             bicraft_vertipaq::system::TextStorage::for_culture("en-US", false),
+            bicraft_vertipaq::system::TextStorage::for_culture("fr-FR", false),
+            bicraft_vertipaq::system::TextStorage::for_culture("tr-TR", false),
             bicraft_vertipaq::system::TextStorage::exact(),
         ] {
             let key = |v: &CellValue| Key::related(v, &keys);
@@ -1078,11 +1080,10 @@ mod tests {
             }
         }
         assert!(matched > 1_000, "{matched}");
-        let french = bicraft_vertipaq::system::TextStorage::for_culture("tr-TR", false);
-        assert_eq!(
-            rel_texts::map(&few, &many, &french).is_some(),
-            french.by_bytes().is_some()
-        );
+        // (a mark after a letter: the key tells)
+        let marked = column(vec![Some("e\u{301}".into())]);
+        let french = bicraft_vertipaq::system::TextStorage::for_culture("fr-FR", false);
+        assert!(rel_texts::map(&marked, &many, &french).is_none());
     }
 
     /// Whole numbers and amounts far from one another are related as their keys relate them, but those of which two have the same double.
@@ -1171,8 +1172,7 @@ mod tests {
             for (src, dst) in [(&few, &many), (&many, &few), (&few, &few)] {
                 let want = build_by_index(src, dst, key);
                 let got = rel_texts::map(src, dst, &keys);
-                assert_eq!(got.is_some(), culture == "en-US");
-                assert!(got.is_none_or(|got| got == *want.map));
+                assert!(got.is_some_and(|got| got == *want.map), "{culture}");
                 let made = build(src, dst, &keys);
                 assert_eq!((made.map, made.unmatched), (want.map, want.unmatched));
             }

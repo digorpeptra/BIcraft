@@ -19,7 +19,7 @@
 //!
 //! Each stored table carries a stable fingerprint of what produced it (partitions, columns,
 //! culture, the queries and parameters it references), and the snapshot's notes say what its rows and its
-//! computed values depend on (`kept_rows.rs`, `newest_rows.rs`). See `docs/formats/data-sources.md`, *Refresh by bicraft*.
+//! computed values depend on (`kept_rows.rs`, `newest_rows.rs`). See `docs/formats/data-sources.md`, *Refresh by BIcraft*.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -580,11 +580,13 @@ fn civil(z: i64) -> (i64, i64, i64) {
     bicraft_locale::calendar::civil_from_days(z)
 }
 
-/// The connectors `allow` names, and those whose statements the refresh reports.
+/// The connectors `allow` names, and those whose statements the refresh reports. `external_links`: what the
+/// command says of Databricks' large results; else the workspace's own setting, else
+/// [`crate::cloud_tokens::links_by_default`].
 pub(crate) fn connectors(
     s: &Session,
     allow: &[String],
-    external_links: bool,
+    external_links: Option<bool>,
 ) -> Result<(Connectors, StatementLogs), String> {
     let mut out = Connectors::new();
     let mut logs = StatementLogs::default();
@@ -596,6 +598,8 @@ pub(crate) fn connectors(
                     Some(TokenSource(p)) => Arc::clone(p),
                     None => Arc::new(token_from_env),
                 };
+                let given = external_links;
+                let external_links = given.unwrap_or_else(|| crate::cloud_tokens::links_by_default(s));
                 #[allow(unused_mut)]
                 let mut settings = bicraft_databricks::Settings {
                     external_links,
@@ -608,9 +612,12 @@ pub(crate) fn connectors(
                         ..t.settings.clone()
                     };
                 }
-                #[allow(unused_mut)]
                 let mut c = bicraft_databricks::DatabricksConnector::new(provider, settings)
-                    .with_host_tokens(s.cloud_tokens.databricks_hosts());
+                    .with_host_tokens(s.cloud_tokens.databricks_hosts())
+                    .with_told(crate::call_scope::told_now());
+                if given.is_none() {
+                    c = c.with_host_links(s.cloud_tokens.databricks_links());
+                }
                 #[cfg(any(test, feature = "fake-endpoints"))]
                 if let Some(t) = &s.test_endpoint {
                     c = c.with_test_endpoint(&t.host, &t.base)?;
@@ -690,12 +697,14 @@ fn snowflake(s: &Session) -> Result<Arc<bicraft_snowflake::SnowflakeConnector>, 
     #[cfg(any(test, feature = "fake-endpoints"))]
     if let Some((host, base, settings)) = &s.snowflake_test_endpoint {
         let c = bicraft_snowflake::SnowflakeConnector::new(provider, settings.clone())
-            .with_host_tokens(s.cloud_tokens.snowflake_hosts());
+            .with_host_tokens(s.cloud_tokens.snowflake_hosts())
+            .with_told(crate::call_scope::told_now());
         return Ok(Arc::new(c.with_test_endpoint(host, base)?));
     }
     Ok(Arc::new(
         bicraft_snowflake::SnowflakeConnector::new(provider, bicraft_snowflake::Settings::default())
-            .with_host_tokens(s.cloud_tokens.snowflake_hosts()),
+            .with_host_tokens(s.cloud_tokens.snowflake_hosts())
+            .with_told(crate::call_scope::told_now()),
     ))
 }
 
@@ -809,8 +818,7 @@ pub(crate) fn model_refresh(s: &mut Session, p: &Value) -> Result<Value, String>
         if let Ok(Some(Some(root))) = crate::datasrc::data_root_param(p) {
             s.data_root = Some(root);
         }
-        s.direct_query.invalidate();
-        s.preview.dq_clear();
+        crate::direct_query::read_again(s);
         // the report's aggregations are built over the new data while the session is idle
         s.preview.refreshed();
     }
@@ -873,11 +881,11 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
     };
     let force = opt_bool(p, "force")?.unwrap_or(false);
     let backup = opt_bool(p, "backup")?.unwrap_or(false);
-    if matches!(s.source, Some(Source::Package { .. })) {
+    if matches!(s.source, Some(Source::Package { .. })) && !crate::fetched::holds(s, p)? {
         // a PBIX: the new rows go into its DataModel (refresh_pbix.rs)
         let wanted = string_list(p, "tables")?;
         let allow_list = string_list(p, "allow_connectors")?.unwrap_or_default();
-        let external_links = opt_bool(p, "external_links")?.unwrap_or(false);
+        let external_links = opt_bool(p, "external_links")?;
         let given_root = crate::datasrc::data_root_param(p)?;
         let root = crate::datasrc::effective_root(&given_root, s.data_root.as_deref());
         let (conns, logs) = connectors(s, &allow_list, external_links)?;
@@ -937,7 +945,7 @@ pub(crate) fn refresh_project(
     let model = crate::commands::model(s)?;
     let wanted = string_list(p, "tables")?;
     let allow_list = string_list(p, "allow_connectors")?.unwrap_or_default();
-    let external_links = opt_bool(p, "external_links")?.unwrap_or(false);
+    let external_links = opt_bool(p, "external_links")?;
     let given_root = crate::datasrc::data_root_param(p)?;
     let root = crate::datasrc::effective_root(&given_root, s.data_root.as_deref());
     if let Some(w) = &wanted {
@@ -1021,6 +1029,7 @@ pub(crate) fn refresh_project(
     let mut slots: Vec<Slot<'_>> = Vec::new();
     let mut queries: Vec<Query<'_>> = Vec::new();
     let mut policy_warnings: Vec<String> = Vec::new();
+    let mut policy_not_applied: Vec<&str> = Vec::new();
     let options_of = |t: &Table, expr: &str| {
         let limits = Limits {
             max_rows: MAX_ROWS,
@@ -1030,10 +1039,20 @@ pub(crate) fn refresh_project(
         let mut opts =
             crate::datasrc::source_options(Some(model), &s.privacy, &t.name, expr, root.as_deref(), limits);
         opts.connectors = conns.clone();
+        opts.currencies = crate::datasrc::currencies(&t.columns);
         crate::clock::set_on(&mut opts, clock, offset_minutes);
         opts.cancel = Some(halt.cancel());
         opts
     };
+    // (the ranges of a PBIX saved as this project are in its cache.abf until a first refresh)
+    let ranged_only = |t: &&Table| {
+        in_scope(t)
+            && crate::refresh_ranges::ranged(t)
+            && previous.as_ref().and_then(|p| p.ranges(t)).is_none()
+    };
+    let ranged_only: Vec<&Table> = model.tables.iter().filter(ranged_only).collect();
+    let cached_ranges = stoppable(|| Ok(crate::refresh_cached::of(s, model, &ranged_only)))?;
+    let cached_of = |t: &Table| cached_ranges.iter().find(|(_, st)| st.name == t.name);
     for t in model.tables.iter().filter(|t| in_scope(t)) {
         if t.partitions.is_empty() {
             skipped.push(json!({"table": t.name, "reason": "no partition"}));
@@ -1050,7 +1069,8 @@ pub(crate) fn refresh_project(
         let applied = own.is_some();
         let held = own
             .filter(|_| previous.as_ref().is_some_and(|p| p.fresh(model, t).is_some()))
-            .map(|o| o.parts);
+            .map(|o| o.parts)
+            .or_else(|| cached_of(t).map(|(held, _)| held.clone()));
         let poll = |source: &str, polling: &str, start: i64, end: i64| {
             if halt.stops() {
                 return Err("not tried after another table's failure".to_string());
@@ -1066,7 +1086,10 @@ pub(crate) fn refresh_project(
         };
         match crate::refresh_ranges::decide(t, held, applied, &policy, poll) {
             Ok(Decision::Plain) => {}
-            Ok(Decision::NotApplied) => policy_warnings.push(not_applied(&t.name)),
+            Ok(Decision::NotApplied) => {
+                policy_warnings.push(not_applied(&t.name));
+                policy_not_applied.push(&t.name);
+            }
             Ok(Decision::Ranges(job)) => {
                 policy_warnings.extend_from_slice(job.warnings());
                 let mut opts = options_of(t, &job.source);
@@ -1168,6 +1191,8 @@ pub(crate) fn refresh_project(
         root: root.as_deref(),
         halt: &halt,
         pool,
+        told: s.writing.as_ref(),
+        diagnostics: &s.query_diagnostics,
     };
     // the rows of the last refresh that a table keeps beside those it reads
     let ranged: Vec<&str> = queries
@@ -1197,6 +1222,7 @@ pub(crate) fn refresh_project(
             Query::Partitions(t, opts) => load_query(&loads, t, opts),
             Query::Ranges(t, job, opts) => {
                 let held = ranged.as_ref().and_then(|p| p.fresh(model, t));
+                let held = held.or_else(|| cached_of(t).map(|(_, st)| st));
                 load_ranges(&loads, t, job, opts, held, MAX_ROWS)
             }
         };
@@ -1233,6 +1259,7 @@ pub(crate) fn refresh_project(
     for slot in slots {
         match slot {
             Slot::Reused(l, e) => {
+                unread.extend(e.said.iter().cloned());
                 entries.push(e);
                 loaded.push(*l);
             }
@@ -1291,6 +1318,16 @@ pub(crate) fn refresh_project(
             "nothing was refreshed (every import table must load): {}",
             said_once(&failures)
         ));
+    }
+    if let Some(prev) = &previous {
+        for l in loaded.iter().filter(|l| !l.reused) {
+            let before = prev.snapshot.table(&l.name).map_or(0, |t| t.row_count());
+            unread.extend(crate::refresh_cache::emptied_remark(
+                &l.name,
+                before,
+                rows(&l.columns),
+            ));
+        }
     }
     // The tables loaded for the first time (the result's `new_tables` and the relationships from
     // the sources): not in an earlier load.
@@ -1368,7 +1405,8 @@ pub(crate) fn refresh_project(
             "not_computed": [],
             "connectors": conns.names(),
             "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            "warnings": policy_warnings,
+            "warnings": ([policy_warnings, unread].concat()),
+            "policy_not_applied": policy_not_applied,
         }));
     }
 
@@ -1742,6 +1780,7 @@ pub(crate) fn refresh_project(
         "connectors": conns.names(),
         "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         "warnings": warnings,
+        "policy_not_applied": policy_not_applied,
     });
     // The DAX evaluator reads the new snapshot from the next command on.
     s.refresh = Default::default();

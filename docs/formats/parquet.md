@@ -38,8 +38,8 @@ C, builds for wasm32), with every size from the file capped:
   booleans), `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`,
   `BYTE_STREAM_SPLIT`. The deprecated `BIT_PACKED` level encoding is refused.
 - **Codecs:** uncompressed, Snappy (own decoder), GZIP and ZSTD (own decoders,
-  `flate2` and `ruzstd` for what they leave; *Large files*), LZ4_RAW and Hadoop-framed LZ4 (own block decoder). LZO and Brotli
-  are refused with a clear error. Every page's decompressed size is checked against its header
+  `flate2` and `ruzstd` for what they leave; *Large files*), LZ4_RAW and Hadoop-framed LZ4 (own block decoder), Brotli
+  (`brotli-decompressor`). LZO is refused with a clear error. Every page's decompressed size is checked against its header
   and a cap before allocating, and so is the number of values a page says it holds: a dictionary of values
   without bytes (`FIXED_LEN_BYTE_ARRAY` of length 0) holds one at most.
 - **Schema:** flat columns (required or optional leaves of the root) by the fast reader; nested groups and
@@ -76,8 +76,8 @@ The legacy converted types map as their logical equivalents (`UTF8`, `INT_8` …
 which the specification defines as adjusted to UTC). A logical type takes precedence over a
 converted one; a type on a physical type that cannot hold it is a malformed file.
 
-BIcraft's date and time values hold milliseconds, so microsecond and nanosecond times and
-timestamps are truncated to the millisecond.
+Times and timestamps are read to 100 ns, the digits M has: a nanosecond is cut to them. A model's
+column holds milliseconds, so a load cuts them there.
 A date or timestamp outside years 1–9999, however far (DuckDB writes `infinity` as the largest
 timestamp), becomes an error in its cell; a time of day outside
 0–24 h makes the file malformed.
@@ -173,7 +173,7 @@ Since 2026-12-03 (G135, G136) a Parquet file is never read whole into memory:
   while they are under 64 MiB in all. Text entries of a dictionary are shared by the ranges, each
   keeping those its rows use; a range whose rows mostly have a text of their own keeps the decoded
   buffer itself, with the hash of each text (`TextRows::of_buffer`).
-- **Kept as the file has them** (2026-12-28, G927; [storage-engine.md](../storage-engine.md)). An import asks for its rows to be kept
+- **Kept as the file has them** (2026-12-28, G927; [memory-and-files.md](../dev/memory-and-files.md#columns-of-an-import-made-ready-when-they-are-read)). An import asks for its rows to be kept
   rather than coded (`SourceOptions::later`). A plain page of texts of 128 KB or more once decompressed is then a buffer of the column
   (`TextValues::Pages`), nothing copied and nothing hashed; shorter pages, or those cut between two ranges, are copied one after the other. A
   chunk whose writer gave its dictionary up (dictionary pages first, plain ones after: `dictionary_given_up`, seen in the encodings of its pages)
@@ -230,7 +230,7 @@ Since 2026-12-03 (G135, G136) a Parquet file is never read whole into memory:
   copied out of their buffers, or left there when one in 64 or fewer is left out.
 - **Only the columns kept** (2026-12-24, G724). `Table.SelectColumns` and `Table.RemoveColumns`, before or
   after the type step, take the fast path: the other columns are not read. Files put together by
-  `Table.Combine` are read one after the other ([data-sources.md](data-sources.md#fast-csv-loading)).
+  `Table.Combine` are read in their order, small ones side by side ([data-sources.md](data-sources.md#fast-csv-loading)).
 - **Steps on whole columns** (2026-12-25, G829). `Table.RenameColumns` and `Table.ReorderColumns` take the fast path
   too, and any number of the five steps that only choose, order, rename or type columns, in any order
   (`Shaping`, `crates/data/src/m/fastload.rs`): the names are worked out before the file is read, so none of them
@@ -261,8 +261,9 @@ Since 2026-12-03 (G135, G136) a Parquet file is never read whole into memory:
   (`TextRows`: the dictionary's in one buffer, the plain pages' read where they are), truth values as codes, and times and
   timestamps as numbers. A type step that names the types the file already gives, as detected
   types do, loads as no step does; whole numbers and doubles made numbers or currencies, and
-  moments made dates, are converted where they are read, an entry of a dictionary once. What else a step asks for is the
-  evaluator's, value by value, and is packed too; any other column is one cell per row as before. The refresh maps a
+  moments made dates, are converted where they are read, an entry of a dictionary once; so is, since 2026-12-31, nearly every
+  change between numbers, truth values, dates, moments and texts (`crates/data/src/m/fastcell.rs`). An error, a rounding too
+  near to a half to call and what is left are the evaluator's, value by value, and packed too; any other column is one cell per row as before. The refresh maps a
   chunk onto the model's columns with `bicraft_data::conform_chunk` (`conform`'s rules, a coded
   column converted by its distinct values and an error named at the first row holding the value)
   and appends each column to its coded column on a thread of its own. `load_m_chunked` and the
@@ -282,7 +283,7 @@ group whose levels disagree make the file malformed. `write_nested` is its tests
 
 ## Refused
 
-- LZO and Brotli pages, the deprecated `BIT_PACKED` level encoding, `FLOAT16` and `INTERVAL`
+- LZO pages, the deprecated `BIT_PACKED` level encoding and `INTERVAL`
   values, logical types the specification added after this reader.
 - Encrypted files (`PARE` footer) and column chunks stored in another file (`file_path`).
 
@@ -305,7 +306,7 @@ make test files: every type, encoding, codec and page version read back to the s
 (`crates/parquet/src/tests.rs`) and to the same typed buffers as the `Value` decode
 (`every_encoding_codec_and_page_version_decodes_to_the_same_typed_columns`), the hostile-input
 sweep (`crates/parquet/tests/fuzz_smoke.rs`)
-and the `parquet_read` fuzz target ([fuzzing.md](../fuzzing.md)); the M side in
+and the `parquet_read` fuzz target ([checks.md](../dev/checks.md#fuzzing)); the M side in
 `crates/data/src/m/tests_parquet.rs`, `Parquet.Metadata` in `crates/data/src/m/tests_library_lot8.rs`, the fast path's values against the evaluator's and its row
 order across row groups in `crates/data/src/m/tests_large.rs`. No third-party Parquet file is in
 the repository.

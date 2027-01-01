@@ -298,7 +298,7 @@ pub fn run(path: &Path, lang: &str, journal: Option<RecoveryConfig>, link: &Link
 }
 
 /// Runs a model never saved, recovered from journal `id` of `journal`'s folder into a new,
-/// empty session (`recovery.apply {id}`; docs/recovery.md): no file until Save As.
+/// empty session (`recovery.apply {id}`; docs/dev/recovery.md): no file until Save As.
 pub fn run_recovered(id: &str, lang: &str, journal: Option<RecoveryConfig>, link: &Link) {
     serve(
         PathBuf::new(),
@@ -388,7 +388,7 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
     if let Some(dir) = path.parent().filter(|d| d.is_absolute()) {
         session.set_kept_folder(dir.join("kept"));
     }
-    // unsaved edits are journaled in the per-user recovery folder (docs/recovery.md)
+    // unsaved edits are journaled in the per-user recovery folder (docs/dev/recovery.md)
     session.set_recovery(journal);
     // the window's Cancel stops a running DAX query before the queue reaches `dax.cancel`
     session.set_cancel(Some(Arc::clone(&link.cancel)));
@@ -405,6 +405,7 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
         told.store(true, Ordering::SeqCst);
         say(match now {
             Writing::Loading(table) => Update::Loading(table.to_string()),
+            Writing::Read(table, rows) => Update::Reading(table.to_string(), rows),
             Writing::Table(table, rows) => Update::Writing(Some((table.to_string(), rows))),
             Writing::File => Update::Writing(None),
             Writing::Drawing(done, of) => Update::Drawing(done, of),
@@ -457,10 +458,17 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
             link.send(Update::Status(String::new()));
         }
         // the window's requests go first; with none, what is left to publish does not wait
+        // (nor do live values that hold no more)
+        let live = session
+            .live_holds(bicraft_engine::LiveFor::Window)
+            .unwrap_or(Duration::MAX);
         let wait = match (left, keep) {
             (Some(_), _) => pause,
-            (None, Some(at)) => watcher.wait().min(at.saturating_duration_since(Instant::now())),
-            (None, None) => watcher.wait(),
+            (None, Some(at)) => watcher
+                .wait()
+                .min(live)
+                .min(at.saturating_duration_since(Instant::now())),
+            (None, None) => watcher.wait().min(live),
         };
         link.asked.store(false, Ordering::SeqCst);
         let asked = link.requests.recv_timeout(wait);
@@ -553,6 +561,17 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
                     // (the file is another one: so are the values to keep)
                     keep = Instant::now().checked_add(IDLE);
                     watcher.reloaded(&path, &session);
+                } else if left.is_none_or(|_| !pause.is_zero())
+                    && session.renew_live(bicraft_engine::LiveFor::Window)
+                {
+                    // (its sources are asked while the page shows what it had)
+                    read = if session.same_edits(read) {
+                        session.revision
+                    } else {
+                        read
+                    };
+                    left = publish_behind(&mut session, Part::Shown, &mut seq, link);
+                    pause = Duration::ZERO;
                 } else if let Some(l) = left {
                     let next = publish_behind(&mut session, l.part, &mut seq, link);
                     // a visual that stays without data is asked for again, but not in a tight loop

@@ -57,11 +57,11 @@ pub(crate) fn query_export(s: &Session, p: &Value) -> Result<Value, String> {
     }
     text.push_str("\r\n");
     for r in 0..rows {
-        for (i, (c, h)) in cols.iter().zip(&heads).enumerate() {
+        for (i, h) in heads.iter().enumerate() {
             if i > 0 {
                 text.push(',');
             }
-            let v = c.values.get(r).map_or(Value::Null, crate::preview::cell_json);
+            let v = crate::query_preview::shown_cell(&ev.data, i, r);
             if v.as_str() == Some("") {
                 // an empty text, unlike a blank, is written quoted
                 text.push_str("\"\"");

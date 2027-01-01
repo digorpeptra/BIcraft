@@ -278,12 +278,13 @@ gives. Results on 2026-10-14:
   the object kinds of TOM 17 (`calendar`, `calendarColumnGroup`, `dataCoverageDefinition`,
   `bindingInfo`, `relatedColumnDetails`) with the new model, table, column and expression
   properties.
-- Compatibility level 1000000 (G16, 2026-10-14): Desktop 2.158's client TOM refuses
-  `analyticsAIMetadata`, `excludedArtifacts`, `metadataAccessPolicy` and the Direct Lake
-  indexing behaviors as unknown TMSL, so there is no TOM TMDL to compare with. bicraft writes
-  nameless `excludedArtifact` blocks (`artifactType`, `reference` as a nested block) and named
-  `analyticsAIMetadata` objects, and reads them back losslessly
-  (`tom_edge_cases.rs::preview_objects_survive_tmdl`).
+- Compatibility level 1000000: the public TOM library of NuGet, `Microsoft.AnalysisServices` 19.120.4, writes
+  `analyticsAIMetadata`, `excludedArtifact`, `metadataAccessPolicy` and the Direct Lake indexing behaviors (17.0.87.18 refused
+  them as unknown). Asked on 2026-12-31 for the TMDL of a synthetic model of ours: the spelling BIcraft had chosen is its own
+  (`excludedArtifact` nameless, with `artifactType` and `reference` as a nested block; `analyticsAIMetadata` named). The
+  place of these objects was not: metadata before the query groups, excluded artifacts after the extended and changed
+  properties and before the annotations. BIcraft writes the same bytes (`tests/fixtures/tom-preview`). `sets` and
+  `perspectiveSet` are still left out by the library.
 - TOM itself loses on TMDL: CRLF inside expressions and descriptions, leading and trailing
   whitespace of descriptions, `memberId`, a role member's annotations and extended properties
   (written but not read back), `EncryptConnection: false`, password values (masked).
@@ -404,7 +405,7 @@ byte for byte.
 | `dateTime` column from an M `date` | `formatString: Long Date`, `UnderlyingDateTimeDataType = Date` |
 | `dateTime` column from an M `time` | `formatString: Long Time`, `UnderlyingDateTimeDataType = Time` |
 | `dateTime` column from an M `datetime` | `formatString: General Date` |
-| model | `PBI_QueryOrder`: JSON list (compact, `["A","B"]`) of the query names, kept up to date (see `docs/mcp.md`) |
+| model | `PBI_QueryOrder`: JSON list (compact, `["A","B"]`) of the query names, kept up to date (see `docs/dev/mcp.md`) |
 
 A given `format_string` wins over these. The M type of a loaded column is known for
 `table.import` (the evaluator keeps it, `TableData::date_kind`; a CSV's date-only columns are
@@ -514,7 +515,7 @@ A listed file whose name differs from a produced one only in case or the form of
 so a case-only rename on a case-insensitive file system is not deleted. Other files are never
 touched. Files are written, and read by `read_folder` (one open each, sizes from the folder
 listing), on up to 16 threads: on Windows each open costs far more than the bytes
-(benchmarks.md, G23).
+(benchmarks-log.md, G23).
 
 ## Known gaps
 
@@ -523,9 +524,7 @@ listing), on up to 16 threads: on Windows each open costs far more than the byte
   `write_folder` refuses the model with `Error::UnwritableName` before writing anything;
   `unwritable_name(model)` reports the first one; `write_documents` still writes them (bicraft
   reads them back).
-- Object kinds TOM only allows at compatibility level 1000000 (`excludedArtifact`,
-  `analyticsAIMetadata`) were not observed and are unknown keys; unknown nested objects are
-  written as property blocks and unknown property names are kept, but Desktop rejects keys its
+- Unknown nested objects are written as property blocks and unknown property names are kept, but Desktop rejects keys its
   schema does not know. Every kind and property TOM 17.0.87 writes at level 1706 is known.
 - Keys that are not TMDL keywords (letters, digits and `_` only), which JSON values can carry:
   a nested object or collection holding one is written as `key = <compact JSON>` and reads back as

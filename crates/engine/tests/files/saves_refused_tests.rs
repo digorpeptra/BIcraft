@@ -234,6 +234,12 @@ fn saved(path: &Path, bytes: &[u8], name: &str, edit: fn(&mut Session)) -> Sessi
         serde_json::to_value(&edited).unwrap(),
         serde_json::to_value(&back.model).unwrap(),
     );
+    // (what the save adds: which tables' rows are older than the model, for who opens the file, G978)
+    for t in b["tables"].as_array_mut().into_iter().flatten() {
+        if let Some(l) = t["annotations"].as_array_mut() {
+            l.retain(|x| x["name"] != "BIcraft_RowsReadBy");
+        }
+    }
     sorted(&mut a);
     sorted(&mut b);
     let mut differ = Vec::new();
@@ -750,9 +756,9 @@ fn what_a_pbix_cannot_hold_is_refused_with_the_reason() {
     base(&path);
     let bytes = std::fs::read(&path).unwrap();
     let cases: &[Case] = &[
-        // the order and the equality of the stored texts follow them
+        // the order and the equality of the stored texts follow them: a language without an identifier has none
         ("culture changed", |s| {
-            edit(s, |m| m.culture = Some("fr-FR".into()))
+            edit(s, |m| m.culture = Some("tlh-Latn".into()))
         }),
         ("`collation` changed", |s| {
             edit(s, |m| {

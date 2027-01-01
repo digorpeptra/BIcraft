@@ -1,4 +1,4 @@
-// BIcraft's visual runtime (docs/community-visuals.md "Runtime"): a legend at the left or right of
+// BIcraft's visual runtime (docs/dev/community-visuals.md "Runtime"): a legend at the left or right of
 // a visual, its title above its items, one item a row, in a column the plot gives up. The layouts
 // draw the plot as in a narrower visual and, for a legend at the left, move it over (`shift` of
 // ./direction). This is the TypeScript twin of crates/render/src/side_legend.rs, held equal by the

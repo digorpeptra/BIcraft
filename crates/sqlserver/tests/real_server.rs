@@ -4,9 +4,11 @@
 //! written here, and dropped at the end.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use bicraft_data::connect::Connectors;
 use bicraft_data::m::load_m_with;
+use bicraft_data::wire::fake::cancelled_after;
 use bicraft_data::{CellValue, Error, SourceOptions, TableData};
 use bicraft_sqlserver::{Credential, Password, Settings, SqlServerConnector};
 
@@ -239,4 +241,37 @@ fn folded_queries_are_those_of_the_rows_imported() {
             }
         },
     });
+}
+
+/// Statements stopped at moments all along them, silent or sending rows: each ends at once, the server runs none of them
+/// any more, and the next one is answered.
+#[test]
+fn a_statement_of_a_real_server_stops_at_any_moment() {
+    let Some(srv) = real(None) else { return };
+    let running = "SELECT COUNT(*) AS n FROM sys.dm_exec_requests AS r CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) AS t \
+                   WHERE t.text LIKE '%bicraft_stop%' AND t.text NOT LIKE '%dm_exec_requests%'";
+    let many = "sys.all_columns a CROSS JOIN sys.all_columns b CROSS JOIN sys.all_columns c";
+    for sql in [
+        format!("SELECT 'bicraft_stop' AS t, COUNT_BIG(*) AS n FROM {many} OPTION (MAXDOP 1)"),
+        format!("SELECT 'bicraft_stop' AS t, a.name, b.name AS other FROM {many}"),
+    ] {
+        for after in (0..16).map(|i| Duration::from_millis(i * i * 2)) {
+            let (r, on) = cancelled_after(after, || srv.sql(&sql));
+            let e = r.map(|t| t.row_count()).unwrap_err();
+            assert!(
+                e.to_string().contains("cancelled by the client"),
+                "{after:?}: {e}"
+            );
+            assert!(on < Duration::from_secs(2), "{after:?}: {on:?}");
+            assert_eq!(
+                first(&srv.sql("SELECT 42 AS n").unwrap(), "n"),
+                CellValue::Int(42)
+            );
+        }
+        let begun = Instant::now();
+        while first(&srv.sql(running).unwrap(), "n") != CellValue::Int(0) {
+            assert!(begun.elapsed() < Duration::from_secs(5), "still running: {sql}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }

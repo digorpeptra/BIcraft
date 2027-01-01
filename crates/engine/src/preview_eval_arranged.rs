@@ -1,5 +1,5 @@
 //! The relation of a window function (`RANK`, `ROWNUMBER`, `INDEX`, `OFFSET`, `WINDOW`) sorted once
-//! for every row that asks (`docs/storage-engine.md`, "Ranks within groups"; G833, G846).
+//! for every row that asks (`docs/dev/engine.md`, "Ranks and places in a group"; G833, G846).
 //!
 //! Role: sort partition row (fast-path)
 //!
@@ -1090,7 +1090,7 @@ impl Engine<'_, '_> {
             own.extend(matchby.iter().map(|(m, _)| m.numbers(&texts)));
             if together(&own, n).1 < n {
                 return dax_error(format!(
-                    "{f}() MATCHBY columns do not identify the rows of the relation"
+                    "{f}() MATCHBY columns do not identify the rows of the relation: add those that tell them apart"
                 ));
             }
         }

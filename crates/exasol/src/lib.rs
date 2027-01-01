@@ -53,6 +53,7 @@ use bicraft_data::connect::{
     Arg, Chunks, ConnectError, ConnectErrorKind, Connector, NativeQuery, NavEntry, RemoteColumn, RemoteQuery,
     RemoteRows, RemoteValue, Source,
 };
+use bicraft_data::told::{Asks, Told};
 use rustls::ClientConfig;
 
 use crate::conn::{Conn, ResultSet};
@@ -151,6 +152,7 @@ pub struct ExasolConnector {
     credentials: CredentialProvider,
     settings: Settings,
     tls: Mutex<Option<Arc<ClientConfig>>>,
+    told: Option<Told>,
 }
 
 impl ExasolConnector {
@@ -159,7 +161,15 @@ impl ExasolConnector {
             credentials,
             settings,
             tls: Mutex::new(None),
+            told: None,
         }
+    }
+
+    /// The connector asking for the tables and their columns only when `told` does not say.
+    #[must_use]
+    pub fn with_told(mut self, told: Option<Told>) -> Self {
+        self.told = told;
+        self
     }
 }
 
@@ -217,6 +227,7 @@ impl Connector for ExasolConnector {
             conn: None,
             listing: None,
             tables: HashMap::new(),
+            told: self.told.as_ref().map(|t| t.of_call(function, args)),
         }))
     }
 }
@@ -242,6 +253,8 @@ struct ExasolSource {
     listing: Option<Vec<Object>>,
     /// Columns of a table by its quoted name.
     tables: HashMap<String, Vec<RemoteColumn>>,
+    /// What the server said to the other sources of the question ([`ExasolSource::shared`]).
+    told: Option<Asks>,
 }
 
 /// Most navigation entries listed.
@@ -263,6 +276,23 @@ impl Drop for ExasolSource {
 }
 
 impl ExasolSource {
+    /// The answer of the server to `what`: the one another source of the same question had for the same call and account,
+    /// else that of `ask`.
+    fn shared<T: Clone + Send + Sync + 'static>(
+        &mut self,
+        what: &str,
+        ask: impl FnOnce(&mut Self) -> Result<T, ConnectError>,
+    ) -> Result<T, ConnectError> {
+        let Some(told) = self.told.clone() else {
+            return ask(self);
+        };
+        // (without credentials, `ask` says so)
+        let Ok(c) = (self.credentials)(&self.server_text) else {
+            return ask(self);
+        };
+        told.ask(&(c.user, c.password.text()), what, || ask(self))
+    }
+
     fn connect(&mut self) -> Result<&mut Conn, ConnectError> {
         if self.conn.is_none() {
             let credential = (self.credentials)(&self.server_text)
@@ -298,9 +328,14 @@ impl ExasolSource {
         if let Some(l) = &self.listing {
             return Ok(l.clone());
         }
+        let list = self.shared("tables", Self::ask_objects)?;
+        self.listing = Some(list.clone());
+        Ok(list)
+    }
+
+    fn ask_objects(&mut self) -> Result<Vec<Object>, ConnectError> {
         let r = self.run(sql::OBJECTS, MAX_LISTING)?;
-        let list: Vec<Object> = r
-            .rows
+        Ok(r.rows
             .iter()
             .filter_map(|row| {
                 Some(Object {
@@ -309,9 +344,7 @@ impl ExasolSource {
                     view: sql::is_view(&text_at(row, 2)?),
                 })
             })
-            .collect();
-        self.listing = Some(list.clone());
-        Ok(list)
+            .collect())
     }
 
     /// The quoted name of the table at `path` (schema, then table or view).
@@ -336,6 +369,13 @@ impl ExasolSource {
         if let Some(c) = self.tables.get(name) {
             return Ok(c.clone());
         }
+        let cols = self.shared(&format!("columns of {name}"), |s| s.ask_columns(name))?;
+        self.tables.insert(name.to_string(), cols.clone());
+        Ok(cols)
+    }
+
+    /// [`Self::table_columns`], asked of the server.
+    fn ask_columns(&mut self, name: &str) -> Result<Vec<RemoteColumn>, ConnectError> {
         let described = self.connect()?.describe(&sql::columns(name));
         let cols = match described {
             Ok(c) => c,
@@ -344,7 +384,6 @@ impl ExasolSource {
                 return Err(e);
             }
         };
-        self.tables.insert(name.to_string(), cols.clone());
         Ok(cols)
     }
 
@@ -460,6 +499,10 @@ impl Source for ExasolSource {
         true
     }
 
+    fn folds_not(&self) -> bool {
+        self.folds_group()
+    }
+
     fn folds_products(&self) -> bool {
         true
     }
@@ -514,6 +557,7 @@ impl Source for ExasolSource {
             conn: None,
             listing: None,
             tables: HashMap::new(),
+            told: None,
         })))
     }
 }

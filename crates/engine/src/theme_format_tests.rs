@@ -204,7 +204,7 @@ fn gauge_axis_literal_and_measure_bound() {
             }}],
             "calloutValue": [{"properties": {"labelDisplayUnits": lit("1000D"), "labelPrecision": lit("0L"),
                                              "color": color("#333333")}}],
-            "dataPoint": [{"properties": {"target": color("#00FF00")}}]
+            "dataPoint": [{"properties": {"target": color("#00FF00"), "fill": color("#112233")}}]
         }),
     );
     v.fields.push(FieldBinding {
@@ -235,6 +235,7 @@ fn gauge_axis_literal_and_measure_bound() {
         json!({"display_units": 1000, "precision": 0, "color": "#333333"})
     );
     assert_eq!(g["target_color"], json!("#00FF00"));
+    assert_eq!(g["fill_color"], json!("#112233"));
 }
 
 #[test]
@@ -296,6 +297,19 @@ fn waterfall_max_breakdowns_reaches_the_format() {
         json!({"breakdown": [{"properties": {"maxBreakdowns": lit("2L")}}]}),
     );
     assert!(visual_format(&c, None).get("waterfall").is_none());
+}
+
+/// The colours of a waterfall's steps, which the format pane sets, reach the drawing.
+#[test]
+fn waterfall_step_colours_reach_the_format() {
+    let v = visual(
+        "waterfallChart",
+        json!({"sentimentColors": [{"properties": {"increaseFill": color("#102030"), "totalFill": color("#405060")}}]}),
+    );
+    assert_eq!(
+        fmt(&v, None)["waterfall"],
+        json!({"increase_color": "#102030", "total_color": "#405060"})
+    );
 }
 
 #[test]

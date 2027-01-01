@@ -1195,6 +1195,7 @@ fn build_visual(
                 plan.warning(&fat, i.message);
             }
         }
+        crate::visual_fields::role_by_role(&mut new);
         v.fields = new;
     }
 

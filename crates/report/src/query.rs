@@ -3,6 +3,7 @@
 
 use crate::{FieldBinding, FieldRef, ShowAs};
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 
 /// Aggregation codes (`QueryAggregateFunction`, public `semanticQuery` schema) and the names used
 /// in `FieldRef::Aggregation::function`. `Count` is the distinct count; `CountNonNull` counts rows.
@@ -134,6 +135,68 @@ pub fn derive(query: Option<&Value>) -> Vec<FieldBinding> {
     out
 }
 
+/// Whether a raw `query` yields `fields`: `derive(query) == fields`, without a copy for the plain queries
+/// most visuals have. The engine asks it of every visual after each command.
+pub fn yields(query: Option<&Value>, fields: &[FieldBinding]) -> bool {
+    plainly(query, fields).unwrap_or_else(|| derive(query) == fields)
+}
+
+/// [`yields`] when every projection is a column, a measure or an aggregation; `None` for any other query.
+fn plainly(query: Option<&Value>, fields: &[FieldBinding]) -> Option<bool> {
+    let state = query?.get("queryState")?.as_object()?;
+    let mut left = fields.iter();
+    let mut same = true;
+    for (role, role_state) in state {
+        if role_state.get("fieldParameters").is_some() {
+            return None;
+        }
+        let projections = role_state.get("projections").and_then(Value::as_array);
+        for p in projections.into_iter().flatten() {
+            let (kind, inner) = p
+                .get("field")?
+                .as_object()
+                .filter(|o| o.len() == 1)?
+                .iter()
+                .next()?;
+            let (table, name, code) = match kind.as_str() {
+                "Column" | "Measure" => property_names(inner).map(|(t, n)| (t, n, None))?,
+                "Aggregation" => {
+                    let agg = inner.as_object().filter(|o| o.len() == 2)?;
+                    let (t, n) = property_names(single(agg.get("Expression")?, "Column")?)?;
+                    (t, n, Some(agg.get("Function")?.as_u64()?))
+                }
+                _ => return None,
+            };
+            let shown = p
+                .get("displayName")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            same &= left.next().is_some_and(|b| {
+                b.role == *role
+                    && b.show_as.is_none()
+                    && b.display_name.as_deref() == shown
+                    && match (&b.field, kind.as_str(), code) {
+                        (FieldRef::Column { table: t, column: n }, "Column", _)
+                        | (FieldRef::Measure { table: t, measure: n }, "Measure", _) => {
+                            t == table && n == name
+                        }
+                        (
+                            FieldRef::Aggregation {
+                                table: t,
+                                column: n,
+                                function,
+                            },
+                            _,
+                            Some(code),
+                        ) => t == table && n == name && *function == function_name(code),
+                        _ => false,
+                    }
+            });
+        }
+    }
+    Some(same && left.next().is_none())
+}
+
 /// Whether `b` groups the matrix in a `ScopedEval` scope: a column, or a hierarchy level (the
 /// level's column, named as the projection names it).
 fn scope_field(b: &FieldBinding) -> bool {
@@ -234,12 +297,12 @@ pub fn projection_display_name(projection: &Value) -> Option<String> {
 }
 
 /// `{"Entity": t}` exactly (no `Schema`).
-fn entity(expr: &Value) -> Option<String> {
+fn entity(expr: &Value) -> Option<&str> {
     let source = single(expr, "SourceRef")?.as_object()?;
     if source.len() != 1 {
         return None;
     }
-    Some(source.get("Entity")?.as_str()?.to_string())
+    source.get("Entity")?.as_str()
 }
 
 /// The value of `key` when `v` is an object with exactly that one key.
@@ -252,14 +315,16 @@ fn single<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
 }
 
 /// `{"Expression": {"SourceRef": {"Entity": t}}, "Property": p}` exactly.
-fn property(v: &Value) -> Option<(String, String)> {
+fn property_names(v: &Value) -> Option<(&str, &str)> {
     let obj = v.as_object()?;
     if obj.len() != 2 {
         return None;
     }
-    let table = entity(obj.get("Expression")?)?;
-    let name = obj.get("Property")?.as_str()?.to_string();
-    Some((table, name))
+    Some((entity(obj.get("Expression")?)?, obj.get("Property")?.as_str()?))
+}
+
+fn property(v: &Value) -> Option<(String, String)> {
+    property_names(v).map(|(table, name)| (table.to_string(), name.to_string()))
 }
 
 fn typed_field(field: &Value) -> Option<FieldRef> {
@@ -734,11 +799,16 @@ pub fn default_query_ref(field: &FieldRef) -> Option<String> {
 /// from [`Visual::fields`](crate::Visual::fields) when the bindings were edited. `None` when the
 /// visual has no query.
 pub fn effective(visual: &crate::Visual) -> Option<Value> {
+    current(visual).map(Cow::into_owned)
+}
+
+/// [`effective`], not copied when the visual holds it.
+pub fn current(visual: &crate::Visual) -> Option<Cow<'_, Value>> {
     let raw = visual.visual_extra.get("query");
     if derive(raw) == visual.fields {
-        raw.cloned()
+        raw.map(Cow::Borrowed)
     } else {
-        regenerate(raw, &visual.fields)
+        regenerate(raw, &visual.fields).map(Cow::Owned)
     }
 }
 
@@ -1233,6 +1303,39 @@ mod tests {
             }
         );
         assert_eq!(regenerate(Some(&other), &derived).unwrap(), other);
+    }
+
+    /// The engine keeps a visual's stored query while `yields` says it still gives the visual's fields: a
+    /// query it misjudged would be rewritten, or left with the fields of before.
+    #[test]
+    fn yields_says_what_derive_gives() {
+        let agg = |f: u64| json!({"Aggregation": {"Expression": {"Column": property_json("T", "C")}, "Function": f}});
+        let level = json!({"HierarchyLevel": {"Level": "Year"}});
+        let column = json!({"Column": property_json("T", "C")});
+        let queries = [
+            json!({}),
+            json!({"queryState": {}}),
+            json!({"queryState": {"Y": {}}}),
+            json!({"queryState": {"Y": {"projections": [{"field": agg(0)}, {"field": agg(1), "displayName": ""}]}}}),
+            json!({"queryState": {"Y": {"projections": [{"field": agg(0), "displayName": "Total"}, {"field": agg(42)}]}}}),
+            json!({"queryState": {"X": {"projections": [{"field": column}]}, "Y": {"projections": [{"field": agg(0)}]}}}),
+            json!({"queryState": {"Y": {"projections": [{"field": {"Measure": property_json("T", "C")}}]}}}),
+            json!({"queryState": {"Y": {"projections": [{"field": level}]}}}),
+            json!({"queryState": {"Y": {"projections": [{}]}}}),
+            json!({"queryState": {"Y": {"projections": [{"field": column}], "fieldParameters":
+                [{"parameterExpr": {"Column": property_json("P", "P")}, "index": 0, "length": 1}]}}}),
+        ];
+        let all: Vec<_> = queries.iter().map(|q| derive(Some(q))).collect();
+        for q in &queries {
+            for fields in &all {
+                assert_eq!(
+                    yields(Some(q), fields),
+                    derive(Some(q)) == *fields,
+                    "{q} {fields:?}"
+                );
+            }
+        }
+        assert!(yields(None, &[]));
     }
 
     #[test]

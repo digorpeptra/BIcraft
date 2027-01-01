@@ -1,7 +1,7 @@
 {
   "language": "de",
   "name": "Deutsch",
-  "about": "For each term: `to`, the word readers know in this language; `said`, how a phrase writes it when `to` alone does not say it (the start its forms share); `source`, the public page it was read on, empty for a proposal; `apart`, the phrases that rightly say it another way. docs/translating.md, \"Terms\".",
+  "about": "For each term: `to`, the word readers know in this language; `said`, how a phrase writes it when `to` alone does not say it (the start its forms share); `source`, the public page it was read on, empty for a proposal; `apart`, the phrases that rightly say it another way. docs/dev/translating.md, \"Terms\".",
   "terms": [
     {"en": "measure", "note": "a DAX calculation of the model; neuter: das Measure, die Measures", "to": "Measure", "source": "https://learn.microsoft.com/de-de/power-bi/transform-model/desktop-measures"},
     {"en": "calculated column", "note": "", "to": "berechnete Spalte", "said": ["berechnete spalte", "berechneten spalte"], "source": "https://learn.microsoft.com/de-de/power-bi/transform-model/desktop-calculated-columns"},
@@ -17,7 +17,7 @@
     {"en": "report", "note": "", "to": "Bericht", "source": "https://learn.microsoft.com/de-de/power-bi/create-reports/desktop-report-themes"},
     {"en": "dashboard", "note": "", "to": "Dashboard", "source": "https://learn.microsoft.com/de-de/power-bi/consumer/end-user-dashboards"},
     {"en": "page", "note": "of a report; \"Berichtsseite\" where the report is meant", "to": "Seite", "source": "https://learn.microsoft.com/de-de/power-bi/create-reports/service-reports-visual-interactions"},
-    {"en": "visual", "note": "a chart, a table or a card on a page; the pages also say \"visuelles Element\" and \"Visualisierung\"; \"Visual\" is the short one", "to": "Visual", "source": "https://learn.microsoft.com/de-de/power-bi/visuals/power-bi-visualization-influencers"},
+    {"en": "visual", "note": "a chart, a table or a card on a page; the pages also say \"visuelles Element\" and \"Visualisierung\"; \"Visual\" is the short one", "to": "Visual", "source": "https://learn.microsoft.com/de-de/power-bi/visuals/power-bi-visualization-influencers", "apart": ["Visual identities", "Visual identity", "Visual identity applied"]},
     {"en": "card", "note": "the visual that shows one value", "to": "Karte", "source": "https://learn.microsoft.com/de-de/power-bi/visuals/power-bi-visualization-card"},
     {"en": "table", "note": "the visual", "to": "Tabelle", "source": "https://learn.microsoft.com/de-de/power-bi/consumer/end-user-visual-type"},
     {"en": "matrix", "note": "the visual with row and column headings", "to": "Matrix", "source": "https://learn.microsoft.com/de-de/power-bi/visuals/power-bi-visualization-matrix-visual"},
@@ -80,7 +80,7 @@
     {"en": "phone", "note": "a proposal: not read on a page", "to": "Smartphone", "source": ""},
     {"en": "preview", "note": "a proposal: not read on a page", "to": "Vorschau", "said": ["vorschau", "preview"], "source": ""},
     {"en": "refresh", "note": "a proposal: not read on a page", "to": "aktualisieren", "said": ["aktualisier"], "source": ""},
-    {"en": "recording", "note": "a proposal: not read on a page", "to": "Aufzeichnung", "source": ""},
+    {"en": "recording", "note": "a proposal: not read on a page", "to": "Aufzeichnung", "source": "", "apart": ["Recording a macro"]},
     {"en": "credential", "note": "a proposal: not read on a page", "to": "Anmeldeinformationen", "said": ["anmeldeinformation"], "source": ""},
     {"en": "token", "note": "a proposal: not read on a page", "to": "Token", "source": ""},
     {"en": "account", "note": "a proposal: not read on a page", "to": "Konto", "said": ["konto", "konten"], "source": ""},

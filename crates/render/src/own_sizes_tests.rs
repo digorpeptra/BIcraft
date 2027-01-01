@@ -1,5 +1,5 @@
-//! BIcraft's own visuals from 120 x 80 pixels to a whole page (docs/drawing-limits.md "In a small
-//! place"), light and dark, left to right and right to left, over the data of
+//! BIcraft's own visuals from 120 x 80 pixels to a whole page (docs/dev/render.md "In a small place"), light and
+//! dark, left to right and right to left, over the data of
 //! `testsupport/own_sizes.rs` and in each visual's other modes: every one draws its data, no text
 //! leaves the visual, lies over another or is hard to read, no cut name is a letter or two, and the
 //! items without room are counted. The engine's `own_sizes_tests` hold the TypeScript to the same.
@@ -235,7 +235,11 @@ fn own_visuals_draw_their_data_and_readable_texts_at_every_size() {
                 errors.push(format!("{name}: `{}` lies over `{}`", t.s, u.s));
             }
             for k in [0.1, 0.5, 0.9] {
-                let under = seen(&o.prims[..t.at], page, l + (r - l) * k, (top + foot) / 2.0);
+                // (a word over a map has the colour of its halo around it)
+                let under = match &o.prims[t.at] {
+                    Prim::Text { font, .. } if !font.halo.is_empty() => font.halo.clone(),
+                    _ => seen(&o.prims[..t.at], page, l + (r - l) * k, (top + foot) / 2.0),
+                };
                 if look::contrast(t.fill, &under) < 4.5 {
                     errors.push(format!("{name}: `{}` in {} on {under}", t.s, t.fill));
                     break;
@@ -340,9 +344,12 @@ fn own_visuals_count_the_items_without_room() {
             "org" => of("id"),
             // a density cell holds several rows
             "scatter" if c.name.contains("density") => {
-                let rows = c.out.hits.iter().filter_map(|(h, _)| h["rows"].as_array());
-                rows.flatten()
-                    .map(Value::to_string)
+                // (and a point far from the others, its own)
+                let hits = c.out.hits.iter().map(|(h, _)| h);
+                let own = |h: &Value| h["rows"].as_array().cloned().unwrap_or(vec![h["row"].clone()]);
+                hits.filter(|h| h["row"] != -1 || h["rows"].is_array())
+                    .flat_map(own)
+                    .map(|r| r.to_string())
                     .collect::<BTreeSet<_>>()
                     .len()
             }
@@ -493,7 +500,7 @@ fn along(p: &Prim, across: bool) -> Vec<f64> {
         Prim::Path { points, .. } | Prim::Poly { points, .. } => {
             points.iter().map(|(x, y)| if across { *y } else { *x }).collect()
         }
-        Prim::Text { .. } => Vec::new(),
+        Prim::Text { .. } | Prim::Bands { .. } | Prim::Icon { .. } => Vec::new(),
     }
 }
 
@@ -631,7 +638,7 @@ fn a_specs_small_multiples_without_room_are_counted() {
             for [w, h] in SIZES {
                 let name = format!("{count} ({way}) {w}x{h}");
                 let d = spec::SpecData::from_json(&data);
-                let ((prims, hits), _, left) = spec::laid_out(&s, &d, w, h, &json!({}));
+                let ((prims, hits), _, _, left) = spec::laid_out(&s, &d, w, h, &json!({}));
                 let drawn: BTreeSet<usize> = hits.iter().map(|h| h.row / 2).collect();
                 let left = if left == 0 {
                     count - count.min(spec::MAX_PANELS)

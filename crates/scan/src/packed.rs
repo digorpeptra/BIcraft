@@ -645,7 +645,8 @@ pub struct Packed {
     /// segment's start (a zone map, computed in the same pass as the statistics; empty for
     /// segments read on demand).
     zones: Vec<Vec<(u32, u32)>>,
-    /// Segments read on demand (`docs/beyond-ram.md`, lot 3): `segs` then hold only each
+    /// Segments read on demand (`docs/dev/memory-and-files.md`, "Segments on demand"): `segs` then hold only
+    /// each
     /// segment's rows and id range, the data comes from here.
     lazy: Option<Arc<Lazy>>,
     value_ids: ValueIds,
@@ -697,8 +698,19 @@ struct ValueIds(Box<OnceLock<Option<Vec<u64>>>>);
 
 /// Per segment, its rows' places in place of their data ids ([`Packed::number`]), made on first use from
 /// the data and the id table: no part of what tells two columns apart either.
-#[derive(Debug, Clone, Default)]
-struct Placed(Box<OnceLock<Option<Vec<SegData>>>>);
+#[derive(Debug, Default)]
+struct Placed(Box<OnceLock<Option<Vec<SegData>>>>, Looked);
+
+/// How many rows' ids were looked for among those held, by scans that found no places kept.
+#[derive(Debug, Default)]
+struct Looked(AtomicUsize);
+
+impl Clone for Placed {
+    fn clone(&self) -> Self {
+        let looked = Looked(AtomicUsize::new(self.1.0.load(Ordering::Relaxed)));
+        Placed(self.0.clone(), looked)
+    }
+}
 
 impl PartialEq for Placed {
     fn eq(&self, _: &Self) -> bool {
@@ -804,7 +816,8 @@ impl Packed {
         }
     }
 
-    /// A column whose segments are read on demand from `lazy` (`docs/beyond-ram.md`, lot 3):
+    /// A column whose segments are read on demand from `lazy` (`docs/dev/memory-and-files.md`, "Segments on demand",
+    /// lot 3):
     /// `segs` give each segment's rows and id range (their data is not read: an empty
     /// placeholder), `stats` each segment's [`Packed::segment_stats`], computed when the column
     /// was read. `None` when the lengths disagree.
@@ -1080,6 +1093,21 @@ impl Packed {
                     None => self.segs.iter().map(of).collect(),
                 }
             });
+        }
+    }
+
+    /// [`Packed::number`] once scans under filters looked for as many ids as it does: each pays for the rows it keeps alone, and
+    /// those after them read the places.
+    pub fn number_when_worn(&self) {
+        if self.placed.1.0.load(Ordering::Relaxed) >= self.rows {
+            self.number();
+        }
+    }
+
+    /// Notes that the ids of so many rows were looked for.
+    fn wear(&self, rows: usize) {
+        if self.is_far() {
+            self.placed.1.0.fetch_add(rows, Ordering::Relaxed);
         }
     }
 
@@ -1531,6 +1559,7 @@ impl Packed {
             None => {
                 self.fill_ids(from, out);
                 self.lut.places(out);
+                self.wear(out.len());
             }
         }
     }
@@ -1542,6 +1571,7 @@ impl Packed {
             None => {
                 self.gather_ids(from, len, rows, out);
                 self.lut.places(out);
+                self.wear(out.len());
             }
         }
     }
@@ -1597,6 +1627,21 @@ impl Packed {
     /// (one step per run) and blocks of the others.
     pub fn counts(&self, card: usize) -> Vec<u64> {
         self.counts_parallel(card, 1)
+    }
+
+    /// [`Packed::counts`], `goes_on` asked before each piece of the column: work nobody waits for stops there for what
+    /// somebody does. `None`: it said no.
+    pub fn counts_while(&self, card: usize, goes_on: &mut dyn FnMut() -> bool) -> Option<Vec<u64>> {
+        self.number();
+        let mut out = Counted::new(card, self.places());
+        let mut buf = vec![0u32; super::BLOCK];
+        for p in &self.pieces() {
+            if !goes_on() {
+                return None;
+            }
+            self.count_piece(p, &mut buf, &mut out);
+        }
+        Some(out.total(self.lut()))
     }
 
     /// The column in pieces of about a morsel's work: the rows of a segment, or its runs.
@@ -1810,8 +1855,8 @@ impl<'a> Col<'a> {
                 );
             }
             Col::Packed(p) => {
-                p.gather_ids(start, len, rows, out);
-                p.lut.to_codes(out);
+                p.gather_places(start, len, rows, out);
+                p.lut.codes_at(out);
             }
         }
     }

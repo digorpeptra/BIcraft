@@ -18,7 +18,7 @@
 //! (`docs/formats/databricks-results.md`).
 //! Authentication is a personal access token (or any bearer token) the caller supplies through a
 //! [`TokenProvider`], read once, at the first request; it is never logged, displayed or written.
-//! See `docs/formats/data-sources.md`, *Databricks connector*.
+//! See `docs/formats/data-sources.md`, *Databricks*.
 
 #![deny(
     clippy::unwrap_used,
@@ -45,6 +45,7 @@ use bicraft_data::connect::{
     RemoteQuery, RemoteRows, Source,
 };
 use bicraft_data::remote_sql::{self, TestEndpoint};
+use bicraft_data::told::{Asks, Told};
 
 /// The environment variable the CLI and the MCP server read the token from.
 pub const TOKEN_ENV: &str = "BICRAFT_DATABRICKS_TOKEN";
@@ -79,6 +80,10 @@ pub type TokenProvider = Arc<dyn Fn() -> Result<Token, String> + Send + Sync>;
 /// Tokens kept for one workspace host (the session's `source.credentials`), asked at each
 /// request before the [`TokenProvider`]: `None` for a host without one.
 pub type HostTokens = bicraft_data::remote_sql::HostTokens<Token>;
+
+/// Whether the results of a workspace host may come as files of its cloud storage
+/// ([`Settings::external_links`]), where that was chosen for it: `None` for a host without a choice.
+pub type HostLinks = Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>;
 
 /// The token, fetched once from its provider and shared by every client of a connector.
 pub(crate) type TokenCell = bicraft_data::remote_sql::TokenCell<Token>;
@@ -134,10 +139,12 @@ type ColumnCache = Arc<Mutex<HashMap<(String, Vec<String>), Vec<RemoteColumn>>>>
 pub struct DatabricksConnector {
     token: TokenCell,
     settings: Settings,
+    links: Option<HostLinks>,
     endpoint: Option<TestEndpoint>,
     log: Arc<Mutex<Vec<Executed>>>,
     clients: Mutex<HashMap<(String, String), Arc<api::Client>>>,
     columns: ColumnCache,
+    told: Option<Told>,
 }
 
 impl DatabricksConnector {
@@ -145,16 +152,31 @@ impl DatabricksConnector {
         Self {
             token: TokenCell::new(token),
             settings,
+            links: None,
             endpoint: None,
             log: Arc::new(Mutex::new(Vec::new())),
             clients: Mutex::new(HashMap::new()),
             columns: Arc::new(Mutex::new(HashMap::new())),
+            told: None,
         }
+    }
+
+    /// The connector asking for the tables and their columns only when `told` does not say.
+    #[must_use]
+    pub fn with_told(mut self, told: Option<Told>) -> Self {
+        self.told = told;
+        self
     }
 
     /// Asks `tokens` for a workspace host's token at each request, before the provider.
     pub fn with_host_tokens(mut self, tokens: HostTokens) -> Self {
         self.token.set_hosts(tokens);
+        self
+    }
+
+    /// Asks `links` for each workspace host's choice, before [`Settings::external_links`].
+    pub fn with_host_links(mut self, links: HostLinks) -> Self {
+        self.links = Some(links);
         self
     }
 
@@ -183,13 +205,17 @@ impl DatabricksConnector {
             return Arc::clone(c);
         }
         let (base, loopback) = remote_sql::base_url(self.endpoint.as_ref(), host);
+        let mut settings = self.settings.clone();
+        if let Some(chosen) = self.links.as_ref().and_then(|f| f(host)) {
+            settings.external_links = chosen;
+        }
         let c = Arc::new(api::Client::new(
             host.to_string(),
             base,
             warehouse.to_string(),
             loopback,
             self.token.clone(),
-            self.settings.clone(),
+            settings,
             Arc::clone(&self.log),
         ));
         clients.insert(key, Arc::clone(&c));
@@ -281,6 +307,7 @@ impl Connector for DatabricksConnector {
             columns: Arc::clone(&self.columns),
             listings: HashMap::new(),
             native: None,
+            told: self.told.as_ref().map(|t| t.of_call(function, args)),
         }))
     }
 }
@@ -292,6 +319,8 @@ struct DbxSource {
     listings: HashMap<Vec<String>, Vec<NavEntry>>,
     /// `Value.NativeQuery`: the root is this statement's answer, and nothing folds into it.
     native: Option<sql::Statement>,
+    /// What the server said to the other sources of the question ([`DbxSource::shared`]).
+    told: Option<Asks>,
 }
 
 fn entry(name: String, kind: &str, leaf: bool) -> NavEntry {
@@ -317,6 +346,23 @@ const MAX_LISTING: usize = 1_000_000;
 const FEW_ROWS: u64 = 1_000;
 
 impl DbxSource {
+    /// The answer of the server to `what`: the one another source of the same question had for the same call and account,
+    /// else that of `ask`.
+    fn shared<T: Clone + Send + Sync + 'static>(
+        &mut self,
+        what: &str,
+        ask: impl FnOnce(&mut Self) -> Result<T, ConnectError>,
+    ) -> Result<T, ConnectError> {
+        let Some(told) = self.told.clone() else {
+            return ask(self);
+        };
+        // (without credentials, `ask` says so)
+        let Ok(c) = self.client.token() else {
+            return ask(self);
+        };
+        told.ask(&&*c.0, what, || ask(self))
+    }
+
     /// Runs `q` and writes its rows to `out`.
     fn rows(
         &mut self,
@@ -343,28 +389,10 @@ impl DbxSource {
         let columns = q.row_columns(self)?;
         sql::select(q, &columns).map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))
     }
-}
 
-impl Source for DbxSource {
-    fn lookup(
-        &mut self,
-        path: &[String],
-        name: &str,
-        kind: Option<&str>,
-    ) -> Result<Option<NavEntry>, ConnectError> {
-        Ok(match (path.len(), kind) {
-            (0, Some("Database")) => Some(entry(name.to_string(), "Database", false)),
-            (1, Some("Schema")) => Some(entry(name.to_string(), "Schema", false)),
-            (2, Some(k @ ("Table" | "View"))) => Some(entry(name.to_string(), k, true)),
-            _ => None,
-        })
-    }
-
-    fn list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
-        if let Some(l) = self.listings.get(path) {
-            return Ok(l.clone());
-        }
-        let out: Vec<NavEntry> = match path {
+    /// What is at `path`, asked of the server.
+    fn ask_list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
+        Ok(match path {
             [] => {
                 let a = self.client.run(&sql::catalogs(), MAX_LISTING)?;
                 texts(&a, 0)
@@ -412,7 +440,30 @@ impl Source for DbxSource {
                     "Databricks navigation goes three levels deep (catalog, schema, table)",
                 ));
             }
-        };
+        })
+    }
+}
+
+impl Source for DbxSource {
+    fn lookup(
+        &mut self,
+        path: &[String],
+        name: &str,
+        kind: Option<&str>,
+    ) -> Result<Option<NavEntry>, ConnectError> {
+        Ok(match (path.len(), kind) {
+            (0, Some("Database")) => Some(entry(name.to_string(), "Database", false)),
+            (1, Some("Schema")) => Some(entry(name.to_string(), "Schema", false)),
+            (2, Some(k @ ("Table" | "View"))) => Some(entry(name.to_string(), k, true)),
+            _ => None,
+        })
+    }
+
+    fn list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
+        if let Some(l) = self.listings.get(path) {
+            return Ok(l.clone());
+        }
+        let out = self.shared(&format!("in {path:?}"), |s| s.ask_list(path))?;
         self.listings.insert(path.to_vec(), out.clone());
         Ok(out)
     }
@@ -422,11 +473,13 @@ impl Source for DbxSource {
         if let Some(c) = self.columns.lock().ok().and_then(|m| m.get(&key).cloned()) {
             return Ok(c);
         }
-        let a = self.client.run(&sql::columns(path), 0)?;
+        let columns = self.shared(&format!("columns of {path:?}"), |s| {
+            Ok(s.client.run(&sql::columns(path), 0)?.columns)
+        })?;
         if let Ok(mut m) = self.columns.lock() {
-            m.insert(key, a.columns.clone());
+            m.insert(key, columns.clone());
         }
-        Ok(a.columns)
+        Ok(columns)
     }
 
     fn fetch(&mut self, q: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
@@ -473,6 +526,26 @@ impl Source for DbxSource {
         true
     }
 
+    fn folds_having(&self) -> bool {
+        true
+    }
+
+    fn folds_not(&self) -> bool {
+        self.folds_group()
+    }
+
+    fn folds_fractions(&self) -> bool {
+        self.folds_join()
+    }
+
+    fn named_within(&mut self, path: &[String]) -> Result<Option<String>, ConnectError> {
+        Ok(Some(sql::path(path)))
+    }
+
+    fn folds_any_case(&self) -> bool {
+        self.folds_upper_key()
+    }
+
     fn folds_products(&self) -> bool {
         true
     }
@@ -516,6 +589,7 @@ impl Source for DbxSource {
             columns: Arc::clone(&self.columns),
             listings: HashMap::new(),
             native: Some(st),
+            told: None,
         })))
     }
 }

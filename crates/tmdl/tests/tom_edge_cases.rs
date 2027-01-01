@@ -420,3 +420,35 @@ fn preview_objects_survive_tmdl() {
     );
     assert_eq!(back(&model), model);
 }
+
+/// G1106: a carriage return alone ends a line for Microsoft's reader, which refused the file: it is written as the line
+/// break the public TOM library writes for it, in a description, an expression and an annotation.
+#[test]
+fn a_carriage_return_alone_is_a_line_break() {
+    let model = bicraft_model::SemanticModel {
+        tables: vec![bicraft_model::Table {
+            name: "T".into(),
+            description: Some("a\rb".into()),
+            measures: vec![bicraft_model::Measure {
+                name: "M".into(),
+                expression: "\"c\rd\"".into(),
+                annotations: vec![bicraft_model::Annotation {
+                    name: "N".into(),
+                    value: "e\rf".into(),
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let docs = bicraft_tmdl::write_documents(&model);
+    for (path, text) in &docs {
+        assert!(!text.replace("\r\n", "\n").contains('\r'), "{path}: {text:?}");
+    }
+    let back = bicraft_tmdl::read_documents(&docs).unwrap();
+    let t = &back.tables[0];
+    assert_eq!(t.description.as_deref(), Some("a\nb"));
+    assert_eq!(t.measures[0].expression, "\"c\nd\"");
+    assert_eq!(t.measures[0].annotations[0].value, "e\nf");
+}

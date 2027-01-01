@@ -1,5 +1,5 @@
 //! File › Options and settings › Options: a modal dialog arranged as Power BI Desktop's
-//! (docs/desktop.md, "File › Options and settings"): a list of pages on the left under GLOBAL and
+//! (docs/dev/interface.md, "Options and settings"): a list of pages on the left under GLOBAL and
 //! CURRENT FILE, one page at a time on the right with its title and its sections, OK and Cancel at
 //! the bottom right. Every page is drawn from one table, [`ITEMS`]: each row is an option with its
 //! page, section, label, helper text and control; Desktop's options BIcraft does not apply are rows
@@ -36,7 +36,8 @@ pub const FIREWALL: &str = "source.firewall";
 /// The command the Network page opens the form of.
 pub const NETWORK_PROXY: &str = "source.proxy";
 
-/// Type scale (docs/design.md §3): the dialog's title is `Heading`, a page title and a section
+/// Type scale (docs/dev/interface.md, "Fonts and text sizes"): the dialog's title is `Heading`, a page title and
+/// a section
 /// heading are semibold, the rest `Body` and `Small`.
 const TITLE_PT: f32 = 18.0;
 const PAGE_PT: f32 = 16.0;
@@ -61,6 +62,8 @@ const HELP_INDENT: i8 = 24;
 const FLASH_SECS: f64 = 1.6;
 /// Most results the list shows.
 const MAX_RESULTS: usize = 200;
+/// The parameter of `model.set` for several selected items of a calculation group.
+const SEVERAL: &str = "selection_expression_behavior";
 /// The most tables at once Custom offers.
 const PARALLEL_MAX: [u64; 9] = [2, 3, 4, 6, 8, 12, 16, 32, 64];
 
@@ -256,6 +259,8 @@ pub enum Target {
     Firewall,
     /// The window preference Get data sends as `source.navigate {detect_types}`.
     TypeDetection,
+    /// `Prefs::format_on_commit`.
+    FormatDax,
     /// The window preference that shows command ids and revision numbers.
     Developer,
     /// `view.kept {kind, keep}`: this user's setting, for every file.
@@ -275,7 +280,7 @@ impl Target {
             Target::Firewall => Some((FIREWALL, "ignore_privacy_levels")),
             Target::Kept(_) => Some((KEPT, "keep")),
             Target::KeptLimit => Some((KEPT, "limit_mb")),
-            Target::TypeDetection | Target::Developer => None,
+            Target::TypeDetection | Target::FormatDax | Target::Developer => None,
         }
     }
 }
@@ -368,6 +373,7 @@ use crate::kept_page::{self, KEPT};
 use crate::widgets::Why;
 use Page as P;
 
+const FORMULAS: EnFr = ("Formulas", "Formules");
 const DEVELOPERS: EnFr = ("Developers", "Développeurs");
 const TYPE_DETECTION: EnFr = ("Type detection", "Détection des types");
 const BETWEEN: EnFr = ("Between two sessions", "D'une session à l'autre");
@@ -388,6 +394,10 @@ const PRIVACY_LEVELS: EnFr = ("Privacy levels", "Niveaux de confidentialité");
 const AUTOSAVE: EnFr = ("Save automatically", "Enregistrer automatiquement");
 const RECOVERY: EnFr = ("Auto recovery", "Récupération automatique");
 const IMPLICIT: EnFr = ("Implicit measures", "Mesures implicites");
+const SEVERAL_ITEMS: EnFr = (
+    "Several items of a calculation group selected",
+    "Plusieurs éléments d'un groupe de calcul sélectionnés",
+);
 const REDUCE: EnFr = ("Reduce the queries sent by", "Réduire les requêtes envoyées par");
 const SLICERS: EnFr = ("Slicers", "Segments");
 const FILTERS: EnFr = ("Filters", "Filtres");
@@ -438,8 +448,8 @@ pub const ITEMS: &[Item] = &[
             "Évaluations simultanées et mémoire par évaluation",
         ),
         (
-            "each file's parallel loading is set in Current file › Data load; BIcraft sizes its memory itself.",
-            "le chargement parallèle de chaque fichier se règle dans Fichier actuel › Chargement des données ; BIcraft dimensionne lui-même sa mémoire.",
+            "each file's parallel loading is set in Current file › Data load; BIcraft follows the memory that the other programs leave.",
+            "le chargement parallèle de chaque fichier se règle dans Fichier actuel › Chargement des données ; BIcraft suit la mémoire que les autres programmes laissent.",
         ),
     ),
     note(
@@ -462,18 +472,15 @@ pub const ITEMS: &[Item] = &[
             "Comportement des filtres de valeurs pour les nouveaux fichiers",
         ),
         (
-            "BIcraft offers no default for the models it creates.",
-            "BIcraft ne propose pas de valeur par défaut pour les modèles qu'il crée.",
+            "New models have no default to set.",
+            "les nouveaux modèles n'ont pas de valeur par défaut à régler.",
         ),
     ),
     note(
         P::GlobalDataLoad,
         OTHER_LOAD,
         ("Data cache and Q&A cache", "Cache des données et cache de Q&A"),
-        (
-            "Power BI Desktop's own caches; BIcraft's are in Kept on this computer.",
-            "ce sont les caches de Power BI Desktop ; ceux de BIcraft sont dans Gardé sur cet ordinateur.",
-        ),
+        ("See Kept on this computer.", "voir Gardé sur cet ordinateur."),
     ),
     // ---------------------------------------------------------------- Global › Kept on this computer
     text(
@@ -523,6 +530,16 @@ pub const ITEMS: &[Item] = &[
             "Répond avant de relire un grand fichier en entier. Sommes de contrôle seulement.",
         )),
         Control::Kept("checked_files"),
+    ),
+    it(
+        P::Kept,
+        BETWEEN,
+        ("What refreshes read", "Ce que les actualisations ont lu"),
+        Some((
+            "Refreshes only the tables of a report whose files changed. File paths only, no rows.",
+            "N'actualise que les tables d'un rapport dont les fichiers ont changé. Chemins de fichiers seulement, aucune ligne.",
+        )),
+        Control::Kept("refreshes"),
     ),
     it(
         P::Kept,
@@ -598,8 +615,8 @@ pub const ITEMS: &[Item] = &[
             "Requêtes de base de données natives, révocation des certificats, extensions de données, visuels de carte",
         ),
         (
-            "these options concern Power BI Desktop's own components; BIcraft has no setting for them.",
-            "ces options concernent les composants de Power BI Desktop ; BIcraft n'a pas de réglage pour elles.",
+            "these options concern Power BI Desktop's own components.",
+            "ces options concernent les composants de Power BI Desktop.",
         ),
     ),
     text(
@@ -669,8 +686,8 @@ pub const ITEMS: &[Item] = &[
         NOT_HERE,
         ("Update notifications", "Notifications de mise à jour"),
         (
-            "BIcraft does not update itself.",
-            "BIcraft ne se met pas à jour lui-même.",
+            "New versions are installed by hand.",
+            "les nouvelles versions s'installent à la main.",
         ),
     ),
     note(
@@ -678,8 +695,8 @@ pub const ITEMS: &[Item] = &[
         NOT_HERE,
         ("Send usage data", "Envoyer des données d'utilisation"),
         (
-            "BIcraft sends no usage data.",
-            "BIcraft n'envoie aucune donnée d'utilisation.",
+            "No usage data is sent.",
+            "aucune donnée d'utilisation n'est envoyée.",
         ),
     ),
     note(
@@ -714,10 +731,7 @@ pub const ITEMS: &[Item] = &[
             "Preview feature switches",
             "Activation des fonctionnalités en préversion",
         ),
-        (
-            "BIcraft has no features to switch on.",
-            "BIcraft n'a pas de fonctionnalité à activer.",
-        ),
+        ("There is nothing to switch on.", "il n'y a rien à activer."),
     ),
     it(
         P::SaveRecover,
@@ -737,8 +751,8 @@ pub const ITEMS: &[Item] = &[
             "Stocker les informations de récupération toutes les N minutes",
         ),
         (
-            "BIcraft journals each unsaved edit as it is made (Current file › Auto recovery).",
-            "BIcraft journalise chaque modification non enregistrée au moment où elle est faite (Fichier actuel › Récupération automatique).",
+            "Each unsaved edit is kept as it is made (Current file › Auto recovery).",
+            "chaque modification non enregistrée est gardée au moment où elle est faite (Fichier actuel › Récupération automatique).",
         ),
     ),
     note(
@@ -749,9 +763,22 @@ pub const ITEMS: &[Item] = &[
             "Emplacement local par défaut, dossier de sauvegarde des rapports",
         ),
         (
-            "BIcraft's Save As dialog asks for the folder each time.",
-            "la boîte de dialogue Enregistrer sous de BIcraft demande le dossier à chaque fois.",
+            "Save As asks for the folder each time.",
+            "Enregistrer sous demande le dossier à chaque fois.",
         ),
+    ),
+    it(
+        P::GlobalReport,
+        FORMULAS,
+        (
+            "Format each formula when it is saved",
+            "Mettre en forme chaque formule à l'enregistrement",
+        ),
+        Some((
+            "The formula bar lays out the DAX of a measure, a column or a table as its Format DAX button does. A formula with an error stays as you typed it.",
+            "La barre de formule met en forme le DAX d'une mesure, d'une colonne ou d'une table comme son bouton Mettre en forme le DAX. Une formule qui contient une erreur reste telle que vous l'avez saisie.",
+        )),
+        check(Target::FormatDax),
     ),
     note(
         P::GlobalReport,
@@ -761,8 +788,8 @@ pub const ITEMS: &[Item] = &[
             "Repères intelligents, alignement de la page, sous-catégories du volet Format, écran de démarrage",
         ),
         (
-            "BIcraft keeps its window preferences (theme, panes, saving) itself.",
-            "BIcraft garde lui-même ses préférences de fenêtre (thème, volets, enregistrement).",
+            "The window preferences (theme, panes, saving) are always kept.",
+            "les préférences de fenêtre (thème, volets, enregistrement) sont toujours gardées.",
         ),
     ),
     note(
@@ -770,8 +797,8 @@ pub const ITEMS: &[Item] = &[
         NOT_HERE,
         ("AI assistant", "Assistant IA"),
         (
-            "BIcraft has no built-in assistant; AI agents work with it through bicraft-cli mcp.",
-            "BIcraft n'a pas d'assistant intégré ; les agents IA travaillent avec lui par bicraft-cli mcp.",
+            "AI agents work through bicraft-cli mcp.",
+            "les agents IA passent par bicraft-cli mcp.",
         ),
     ),
     // ---------------------------------------------------------------- Current file › Data load
@@ -902,10 +929,7 @@ pub const ITEMS: &[Item] = &[
             "Questions in natural language (Q&A) and shared synonyms",
             "Questions en langage naturel (Q&A) et synonymes partagés",
         ),
-        (
-            "BIcraft has no question box over the data.",
-            "BIcraft n'a pas de zone de questions sur les données.",
-        ),
+        ("There is no question box.", "il n'y a pas de zone de questions."),
     ),
     // ---------------------------------------------------------------- Current file › Regional
     text(
@@ -1020,8 +1044,8 @@ pub const ITEMS: &[Item] = &[
             "Désactiver la récupération automatique pour ce fichier",
         ),
         (
-            "BIcraft journals the unsaved edits of every file; Close without saving discards them.",
-            "BIcraft journalise les modifications non enregistrées de chaque fichier ; Fermer sans enregistrer les abandonne.",
+            "The unsaved edits of every file are kept; Close without saving discards them.",
+            "Les modifications non enregistrées de chaque fichier sont gardées ; Fermer sans enregistrer les abandonne.",
         ),
     ),
     // ---------------------------------------------------------------- Current file › Semantic model
@@ -1037,6 +1061,31 @@ pub const ITEMS: &[Item] = &[
             "Enregistré avec le modèle : Power BI Desktop n'ajoute alors une colonne aux valeurs d'un visuel que par une mesure ; le volet Générer de BIcraft ne l'impose pas encore.",
         )),
         check(Target::Model("discourage_implicit_measures")),
+    ),
+    text(
+        P::SemanticModel,
+        SEVERAL_ITEMS,
+        (
+            "What a measure gives then, for a group that has no expression of its own for it. Saved in the model.",
+            "Ce que donne alors une mesure, pour un groupe qui n'a pas d'expression à lui pour ce cas. Enregistré dans le modèle.",
+        ),
+    ),
+    it(
+        P::SemanticModel,
+        SEVERAL_ITEMS,
+        (
+            "The measure, as without the group",
+            "La mesure, comme sans le groupe",
+        ),
+        None,
+        radio(Target::Model(SEVERAL), V::S("automatic")),
+    ),
+    it(
+        P::SemanticModel,
+        SEVERAL_ITEMS,
+        ("A blank", "Un vide"),
+        None,
+        radio(Target::Model(SEVERAL), V::S("visual")),
     ),
     note(
         P::SemanticModel,
@@ -1420,6 +1469,7 @@ fn has_report(s: &Value) -> bool {
 fn read(app: &App, target: Target) -> Option<Value> {
     match target {
         Target::TypeDetection => return Some(json!(!app.prefs.no_type_detection)),
+        Target::FormatDax => return Some(json!(app.prefs.format_on_commit)),
         Target::Developer => return Some(json!(app.prefs.developer)),
         Target::Kept(kind) => return kept_page::keeps(app, kind),
         Target::KeptLimit => return kept_page::limit(app),
@@ -1453,7 +1503,11 @@ fn read(app: &App, target: Target) -> Option<Value> {
                 == Some(true);
             Some(json!(asked && confirmed))
         }
-        Target::Kept(_) | Target::KeptLimit | Target::TypeDetection | Target::Developer => None,
+        Target::Kept(_)
+        | Target::KeptLimit
+        | Target::TypeDetection
+        | Target::FormatDax
+        | Target::Developer => None,
     }
 }
 
@@ -1477,6 +1531,8 @@ fn radio_on(target: Target, cur: &Value, value: V) -> bool {
     match (target, value) {
         (Target::Model("parallel_loading"), V::N(n)) if n >= 2 => cur.as_u64().is_some_and(|c| c >= 2),
         (Target::Model("parallel_loading"), V::N(0)) => cur.as_u64().unwrap_or(0) == 0,
+        // (what is not set, and `nonVisual`, are the default's behaviour)
+        (Target::Model(SEVERAL), V::S("automatic")) => *cur != json!("visual"),
         _ => *cur == value.json(),
     }
 }
@@ -1511,6 +1567,10 @@ fn apply(app: &mut App, d: &Dialog) {
     let mut prefs = false;
     if let Some(on) = d.pending.get(&Target::TypeDetection).and_then(Value::as_bool) {
         app.prefs.no_type_detection = !on;
+        prefs = true;
+    }
+    if let Some(on) = d.pending.get(&Target::FormatDax).and_then(Value::as_bool) {
+        app.prefs.format_on_commit = on;
         prefs = true;
     }
     if let Some(on) = d.pending.get(&Target::Developer).and_then(Value::as_bool) {
@@ -1792,7 +1852,7 @@ fn row(ui: &mut Ui, id: Id, label: &str, name: &str, selected: bool, t: &Tokens)
     let w = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(w, ROW_H), Sense::hover());
     let r = ui.interact(rect, id, Sense::click());
-    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, name));
+    crate::widgets::is_tab(&r, selected, name);
     let p = ui.painter();
     if selected {
         p.rect_filled(rect, 3.0, t.selected);
@@ -2003,6 +2063,9 @@ fn page(
                 .into_iter()
                 .partition(|(_, i)| i.control == Control::NotApplied);
             items_ui(app, ui, d, &applied, None, l, t, now, open_sources);
+            if pg == Page::Kept {
+                kept_page::elsewhere(app, ui);
+            }
             if !notes.is_empty() {
                 let n = notes.len();
                 let title = crate::trn!(

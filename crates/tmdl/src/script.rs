@@ -242,21 +242,74 @@ pub struct ScriptMember {
     /// it ([`ScriptMember::children`]); a `ref calculationGroup` likewise.
     pub is_ref: bool,
     /// The nested objects under a `ref` member (`kpi`, `annotation`, `level`,
-    /// `calculationitem`, …): each is applied alone.
+    /// `calculationitem`, …), each applied alone, or `ref` again to go one object deeper.
     pub children: Vec<ScriptMember>,
 }
 
-/// Nested objects a `ref` member of a script may hold, applied alone (lower case).
-const NESTED: &[&str] = &[
-    "kpi",
-    "annotation",
-    "level",
-    "calculationitem",
-    "extendedproperty",
-    "changedproperty",
-    "variation",
-    "formatstringdefinition",
-];
+/// Where TMSL keeps the objects of a TMDL kind in the object that holds them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NestedKind {
+    /// The keyword, as TMDL writes it.
+    pub keyword: &'static str,
+    /// The TMSL key of the object, or of the list of them.
+    pub key: &'static str,
+    /// One object, not a list of them.
+    pub single: bool,
+    /// The TMSL property that tells one from the others of the list.
+    pub name_key: Option<&'static str>,
+}
+
+/// The nested objects of `kind` (a TMDL keyword in any case); `None` for a property.
+pub fn nested_kind(kind: &str) -> Option<NestedKind> {
+    let k = crate::schema::kind_by_keyword(kind)?;
+    Some(NestedKind {
+        keyword: k.keyword,
+        key: k.key,
+        single: k.single,
+        name_key: k.name_key,
+    })
+}
+
+/// The objects under a `ref` member, and under those that are `ref` themselves; the lines of these go
+/// to `ref_lines`. A property is refused: it belongs to the object, which a `ref` leaves as it is.
+fn nested(
+    doc: &crate::Document,
+    n: &crate::Node,
+    ref_lines: &mut Vec<usize>,
+) -> Result<Vec<ScriptMember>, (usize, String)> {
+    let mut out = Vec::new();
+    for g in n.children.iter().filter_map(|&g| doc.node(g)) {
+        // (`column: Region` of a level is a property, whose name is also a kind's)
+        if nested_kind(&g.kind).is_none_or(|k| k.name_key.is_some() && g.name.is_none()) {
+            return Err((
+                g.line,
+                format!(
+                    "`{}` under `ref {}`: only nested objects (kpi, annotations, levels, calculation items, …) \
+                     can be applied under a `ref`; script the whole {} to change its properties",
+                    g.keyword, n.keyword, n.keyword
+                ),
+            ));
+        }
+        // (the parser bounds how deep a document goes; a `ref` with nothing under it only fixes an order)
+        let children = if g.is_ref {
+            if g.children.is_empty() {
+                continue;
+            }
+            ref_lines.push(g.line);
+            nested(doc, g, ref_lines)?
+        } else {
+            Vec::new()
+        };
+        out.push(ScriptMember {
+            kind: g.kind.clone(),
+            name: g.name.clone(),
+            line: g.line,
+            is_ref: g.is_ref,
+            children,
+        });
+    }
+    Ok(out)
+}
 
 /// An object declared (or a table referenced) under the script's command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -333,55 +386,22 @@ pub fn read_script(text: &str) -> Result<Script, Error> {
                 ),
             ));
         }
-        let mut members: Vec<ScriptMember> = Vec::new();
-        for c in n.children.iter().filter_map(|&c| doc.node(c)) {
-            let group = c.kind == "calculationgroup";
-            if !c.is_ref && (c.name.is_some() || (group && n.is_ref)) {
-                members.push(ScriptMember {
+        // the members of a whole object tell where they are; its `ref` children only fix their order
+        let members = if n.is_ref {
+            nested(&doc, n, &mut ref_lines).map_err(|(line, message)| syntax(line, message))?
+        } else {
+            let own = n.children.iter().filter_map(|&c| doc.node(c));
+            own.filter(|c| !c.is_ref && c.name.is_some())
+                .map(|c| ScriptMember {
                     kind: c.kind.clone(),
                     name: c.name.clone(),
                     line: c.line,
                     is_ref: false,
                     children: Vec::new(),
-                });
-                continue;
-            }
-            // `ref measure M` with nested objects, under `ref table` only (a whole table's
-            // `ref` children only fix the order of its members)
-            if !c.is_ref || !n.is_ref || c.children.is_empty() || (c.name.is_none() && !group) {
-                continue;
-            }
-            let mut children = Vec::new();
-            for g in c.children.iter().filter_map(|&g| doc.node(g)) {
-                if !NESTED.contains(&g.kind.as_str()) {
-                    return Err(syntax(
-                        g.line,
-                        format!(
-                            "`{}` under `ref {}`: only nested objects (kpi, annotations, levels, \
-                             calculation items, …) can be applied under a `ref`; script the whole {} \
-                             to change its properties",
-                            g.keyword, c.keyword, c.keyword
-                        ),
-                    ));
-                }
-                children.push(ScriptMember {
-                    kind: g.kind.clone(),
-                    name: g.name.clone(),
-                    line: g.line,
-                    is_ref: g.is_ref,
-                    children: Vec::new(),
-                });
-            }
-            ref_lines.push(c.line);
-            members.push(ScriptMember {
-                kind: c.kind.clone(),
-                name: c.name.clone(),
-                line: c.line,
-                is_ref: true,
-                children,
-            });
-        }
-        if n.is_ref && n.kind == "table" && !members.is_empty() {
+                })
+                .collect()
+        };
+        if !members.is_empty() && n.is_ref {
             ref_lines.push(n.line);
         }
         entries.push(ScriptEntry {
@@ -417,6 +437,8 @@ pub fn read_script(text: &str) -> Result<Script, Error> {
 /// would be lost. A table may be declared in parts, each with members of its own.
 fn declared_twice(entries: &[ScriptEntry]) -> Option<(usize, String)> {
     let mut seen = std::collections::HashSet::new();
+    // (the path of the object that holds them, what is declared there)
+    let mut left: Vec<(String, &ScriptMember)> = Vec::new();
     let mut again = |owner: &str, kind: &str, name: Option<&String>, line: usize| {
         let name = name?;
         let key = (owner.to_lowercase(), kind.to_string(), name.to_lowercase());
@@ -430,19 +452,16 @@ fn declared_twice(entries: &[ScriptEntry]) -> Option<(usize, String)> {
         {
             return Some(found);
         }
-        let owner = e.name.as_deref().unwrap_or_default();
-        for m in &e.members {
+        let owner = format!("{}\n{}\n", e.kind, e.name.as_deref().unwrap_or_default());
+        left.extend(e.members.iter().rev().map(|m| (owner.clone(), m)));
+        while let Some((owner, m)) = left.pop() {
             if !m.is_ref
-                && let Some(found) = again(&format!("{owner}\n"), &m.kind, m.name.as_ref(), m.line)
+                && let Some(found) = again(&owner, &m.kind, m.name.as_ref(), m.line)
             {
                 return Some(found);
             }
-            let member = format!("{owner}\n{}\n{}", m.kind, m.name.as_deref().unwrap_or_default());
-            for c in &m.children {
-                if let Some(found) = again(&member, &c.kind, c.name.as_ref(), c.line) {
-                    return Some(found);
-                }
-            }
+            let inner = format!("{owner}\n{}\n{}", m.kind, m.name.as_deref().unwrap_or_default());
+            left.extend(m.children.iter().rev().map(|c| (inner.clone(), c)));
         }
     }
     None

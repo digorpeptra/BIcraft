@@ -1,5 +1,5 @@
-//! `cargo xtask templates import|thumbs|gallery|check`: the built-in report templates under
-//! `crates/templates/templates/<id>/` (docs/templates.md).
+//! `cargo xtask templates import|inspiration|thumbs|gallery|check`: the built-in report templates under
+//! `crates/templates/templates/<id>/` (docs/dev/templates.md).
 //!
 //! - `import --from DIR [--from DIR]…` reads each template's engine command batches as the design
 //!   step wrote them (`<Key>.commands.json`, then `<Key>.post.json`; `<Key>-fr…` for French) and
@@ -8,14 +8,17 @@
 //!   absolute path (`page.format` backgrounds, `image.add`) copied into the template's folder and
 //!   named by its file name. It refreshes the page names of `meta.json` and keeps its other fields.
 //!   A template without a batch in those folders is left as it is.
-//! - `thumbs` renders each template's first page with BIcraft's own renderer at a quarter of its
+//! - `inspiration` writes the Inspiration report from `examples/inspiration.json`
+//!   (`inspiration.rs`).
+//! - `thumbs` renders each template's first page (`thumb_page` of its `meta.json` for another) with BIcraft's own renderer at a quarter of its
 //!   size, at the template's own `as_of` date, to `thumb.png` (English) and `thumb-fr.png`.
 //! - `gallery` renders every English page of each template at full size, at its `as_of` date, to
 //!   `docs/images/templates/<id>-<n>.png` (n from 1), the gallery of docs/templates.md.
+//! - `visuals` draws the pictures of docs/visuals.md, at twice their size, to `docs/images/visuals/`.
 //! - `check` replays every template in both languages through `template.new` and validates the
 //!   result (`model.validate`), so an unknown command id or a failing step names the template.
 //!
-//! `thumbs`, `gallery` and `check` run the debug `bicraft-cli` binary, built first.
+//! `thumbs`, `gallery`, `visuals` and `check` run the debug `bicraft-cli` binary, built first.
 //!
 //! Role: create report png (cli)
 
@@ -25,8 +28,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::{Map, Value, json};
 
-const USAGE: &str =
-    "usage: cargo xtask templates import --from DIR [--from DIR]... | thumbs | gallery | check";
+const USAGE: &str = "usage: cargo xtask templates import --from DIR [--from DIR]... | inspiration | thumbs | gallery | visuals | check";
 
 /// Each template's id (its folder) and the file key of its batches in the design build.
 pub const TEMPLATES: &[(&str, &str)] = &[
@@ -44,8 +46,18 @@ pub const TEMPLATES: &[(&str, &str)] = &[
     ("charity", "Charity"),
     ("support", "Support"),
     ("cash-flow", "CashFlow"),
+    // the showcase, written in their folders: no design batch
+    ("coffee", "Coffee"),
+    ("city-air", "CityAir"),
+    ("marathon", "Marathon"),
+    ("museum", "Museum"),
+    ("annual-letter", "AnnualLetter"),
+    // written by `inspiration`, not by the design step
+    (crate::inspiration::ID, "Inspiration"),
 ];
 
+/// The templates whose titles are in a serif.
+const SERIF: &[&str] = &[crate::inspiration::ID, "museum", "annual-letter"];
 /// Commands of a design batch that write files: left out of a template.
 const DROPPED: &[&str] = &["project.new", "theme.export"];
 /// Other layouts of a template's report, imported from `<Key>[-fr]-<variant>` batches.
@@ -69,8 +81,10 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
             }
             import(&from)
         }
+        Some("inspiration") => crate::inspiration::write(&crate::root()),
         Some("thumbs") => thumbs(),
         Some("gallery") => gallery(),
+        Some("visuals") => visuals(),
         Some("check") => check(),
         _ => Err(USAGE.into()),
     }
@@ -80,12 +94,12 @@ fn dir() -> PathBuf {
     crate::root().join("crates/templates/templates")
 }
 
-fn read_json(path: &Path) -> Result<Value, String> {
+pub(crate) fn read_json(path: &Path) -> Result<Value, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -414,12 +428,14 @@ fn thumbs() -> Result<(), String> {
     let bin = cli()?;
     let tmp = scratch()?;
     for (id, _) in TEMPLATES {
+        let meta = read_json(&dir().join(id).join("meta.json"))?;
+        let page = meta.get("thumb_page").cloned().unwrap_or(json!(0));
         for (lang, file) in [("en", "thumb.png"), ("fr", "thumb-fr.png")] {
             let png = dir().join(id).join(file);
             let steps = json!([
                 {"command": "template.new", "params": {"id": id, "lang": lang, "as_of": as_of(id)?}},
                 {"command": "report.render", "params": {
-                    "page": 0, "out": png.display().to_string(), "scale": 0.25,
+                    "page": page, "out": png.display().to_string(), "scale": 0.25,
                     "system_fonts": false, "badges": false, "as_of": as_of(id)?,
                 }},
             ]);
@@ -435,6 +451,7 @@ fn gallery() -> Result<(), String> {
     let tmp = scratch()?;
     let out = crate::root().join("docs").join("images").join("templates");
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    // these name a serif, which the bundled fonts do not have: the machine's own draw it
     for (id, _) in TEMPLATES {
         let meta = read_json(&dir().join(id).join("meta.json"))?;
         let pages = meta
@@ -448,13 +465,46 @@ fn gallery() -> Result<(), String> {
             let png = out.join(format!("{id}-{}.png", page + 1));
             steps.push(json!({"command": "report.render", "params": {
                 "page": page, "out": png.display().to_string(), "scale": 1,
-                "system_fonts": false, "badges": false, "as_of": as_of,
+                "system_fonts": SERIF.contains(id), "badges": false, "as_of": as_of,
             }}));
         }
         run(&bin, &Value::Array(steps), &tmp).map_err(|e| format!("{id}: {e}"))?;
         eprintln!("{id}: {pages} pages");
     }
     Ok(())
+}
+
+/// The pictures of docs/visuals.md, at twice their size, drawn from the Inspiration report's source.
+fn visuals() -> Result<(), String> {
+    let bin = cli()?;
+    let tmp = scratch()?;
+    let root = crate::root();
+    let (steps, made) = crate::inspiration::pictures(&crate::inspiration::source(&root)?)?;
+    let as_of = as_of(crate::inspiration::ID)?;
+    let mut steps: Vec<Value> = steps.into_iter().map(by_reference).collect();
+    for (file, page) in &made {
+        let png = root.join("docs/images/visuals").join(format!("{file}.png"));
+        steps.push(json!({"command": "report.render", "params": {
+            "page": page, "out": png.display().to_string(), "scale": 2,
+            "system_fonts": true, "badges": false, "as_of": as_of,
+        }}));
+    }
+    run(&bin, &Value::Array(steps), &tmp)?;
+    eprintln!("{} pictures", made.len());
+    Ok(())
+}
+
+/// A template's step as `bicraft run` takes it: `@step:N` is `{"$ref": "N.visual"}`.
+fn by_reference(v: Value) -> Value {
+    match v {
+        Value::String(s) => match s.strip_prefix("@step:") {
+            Some(n) => json!({"$ref": format!("{n}.visual")}),
+            None => Value::String(s),
+        },
+        Value::Array(a) => Value::Array(a.into_iter().map(by_reference).collect()),
+        Value::Object(o) => Value::Object(o.into_iter().map(|(k, x)| (k, by_reference(x))).collect()),
+        other => other,
+    }
 }
 
 fn check() -> Result<(), String> {

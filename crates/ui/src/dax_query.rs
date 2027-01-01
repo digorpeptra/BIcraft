@@ -21,7 +21,7 @@
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use egui::text::{CCursor, LayoutJob};
+use egui::text::CCursor;
 use egui::{CornerRadius, Galley, Id, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 use serde_json::{Value, json};
 
@@ -123,6 +123,8 @@ pub struct QueryTab {
     pub note: Option<Note>,
     /// The diagnostics of the last check of the text.
     pub diagnostics: Vec<crate::formula::Diag>,
+    /// The blocks folded (view state).
+    pub folding: crate::folding::Folding,
     /// The text hash checked (or being checked), and the hash and time of the last change seen.
     checked: Option<u64>,
     seen: Option<u64>,
@@ -147,7 +149,7 @@ pub struct QueryView {
     /// Give the editor the focus on the next frame.
     pub focus: bool,
     /// The editor's coloured layout and the key it was built for.
-    job: Option<(u64, LayoutJob)>,
+    job: Option<crate::laid_text::LaidText>,
     /// The find and replace row, when open.
     pub find: Option<crate::dax_query_tools::Find>,
     /// Query detail: Run also asks for where the query spends its time (`detail: true`).
@@ -210,6 +212,7 @@ impl QueryView {
             show_detail: false,
             note: None,
             diagnostics: Vec::new(),
+            folding: crate::folding::Folding::default(),
             checked: None,
             seen: None,
             changed_at: f64::NEG_INFINITY,
@@ -426,8 +429,19 @@ pub fn format(app: &mut App) {
     );
 }
 
-/// Cancel: stops the running query.
+/// Cancel: stops the running query of the tab shown, on this computer or on a server, where `dax.cancel`
+/// would wait behind it and could stop another person's. A query sent some other way is stopped by the
+/// command.
 pub fn cancel(app: &mut App) {
+    let own = app
+        .cmd
+        .dax_query
+        .active_tab()
+        .and_then(|t| app.call_for(&Then::DaxQuery(Step::Run(t.id))));
+    if let Some(tag) = own {
+        app.cancel_call(tag);
+        return;
+    }
     app.run(
         Call {
             id: CANCEL,
@@ -1182,6 +1196,27 @@ fn editor_ui(app: &mut App, ui: &mut Ui, rect: Rect, lens_list: &[Lens], act: &m
         None
     };
     let checked = tab.checked;
+    let folding = &mut tab.folding;
+    folding.follow(&tab.text);
+    if let Some(c) = reveal {
+        folding.show(&tab.text, dax_text::byte_of_char(&tab.text, c));
+    }
+    if focused
+        && let Some(r) = egui::text_edit::TextEditState::load(&ctx, id).and_then(|s| s.cursor.char_range())
+    {
+        let at = dax_text::byte_of_char(&tab.text, r.primary.index.0);
+        if let Some(to) = folding.keys(ui, &tab.text, at) {
+            let c = dax_text::char_of_byte(&tab.text, to);
+            crate::dax_query_tools::select(&ctx, id, c..c);
+        }
+    }
+    let left = match folding.regions().is_empty() {
+        true => 0.0,
+        false => crate::folding::GUTTER,
+    };
+    let folding = std::cell::RefCell::new(std::mem::take(&mut tab.folding));
+    let mut fold: Option<usize> = None;
+    let mut cursor: Option<usize> = None;
     let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| -> Arc<Galley> {
         let s = buf.as_str();
         let under = under
@@ -1193,8 +1228,10 @@ fn editor_ui(app: &mut App, ui: &mut Ui, rect: Rect, lens_list: &[Lens], act: &m
         dark.hash(&mut hs);
         under.hash(&mut hs);
         find.hash(&mut hs);
+        let hidden = crate::folding::hidden_in(&folding, s);
+        hidden.hash(&mut hs);
         let key = hs.finish();
-        if job.as_ref().is_none_or(|(k, _)| *k != key) {
+        crate::laid_text::layout(ui, job, key, || {
             let t = Tokens::get(ui.ctx());
             let marks = crate::dax_query_tools::marks(find.as_ref(), s, &t);
             let mut j = crate::formula::job_marked(s, &t, under, wrap, &marks);
@@ -1206,10 +1243,9 @@ fn editor_ui(app: &mut App, ui: &mut Ui, rect: Rect, lens_list: &[Lens], act: &m
             let tall =
                 ui.fonts_mut(|f| f.row_height(&crate::formula::mono())) + crate::dax_query_tools::LENS_GAP;
             crate::dax_query_tools::lift(&mut j, &lifts, tall);
-            *job = Some((key, j));
-        }
-        let laid = job.as_ref().map(|(_, j)| j.clone()).unwrap_or_default();
-        ui.fonts_mut(|f| f.layout_job(laid))
+            crate::folding::hide(&mut j, &hidden);
+            j
+        })
     };
     let inner = rect.shrink(1.0);
     let mut out = None;
@@ -1225,7 +1261,12 @@ fn editor_ui(app: &mut App, ui: &mut Ui, rect: Rect, lens_list: &[Lens], act: &m
                 .max_height(rect.height() - 14.0)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let o = crate::text_box::TextEdit::multiline(&mut tab.text)
+                    let margin = egui::Margin {
+                        left: left as i8,
+                        ..egui::Margin::ZERO
+                    };
+                    let o = egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
+                        crate::text_box::TextEdit::multiline(&mut tab.text)
                         .id(id)
                         .font(crate::formula::mono())
                         .code_editor()
@@ -1239,10 +1280,14 @@ fn editor_ui(app: &mut App, ui: &mut Ui, rect: Rect, lens_list: &[Lens], act: &m
                             "Écrivez une requête DAX : EVALUATE et une expression de table, les blocs DEFINE MEASURE avant",
                         ))
                         .layouter(&mut layouter)
-                        .show(ui);
+                        .show(ui)
+                    });
+                    let o = o.inner;
                     o.response.response.widget_info(|| {
                         egui::WidgetInfo::labeled(egui::Role::TextInput, true, l.t("DAX query", "Requête DAX"))
                     });
+                    fold = crate::folding::gutter(ui, id, &folding, &tab.text, &o.galley, o.galley_pos, l);
+                    cursor = o.cursor_range.map(|r| r.primary.index.0);
                     if focused && let Some(r) = o.cursor_range {
                         let (a, b) = (r.secondary.index.0, r.primary.index.0);
                         *sel = Some((tab_id, a.min(b)..a.max(b)));
@@ -1281,10 +1326,28 @@ fn editor_ui(app: &mut App, ui: &mut Ui, rect: Rect, lens_list: &[Lens], act: &m
                     out = Some((o.galley_pos, o.galley.clone()));
                 });
         });
+    tab.folding = folding.into_inner();
     let Some((at, galley)) = out else { return };
+    // the cursor does not stay in what is folded away, and unfolds what it goes into
+    let inside = cursor.map(|c| dax_text::byte_of_char(&tab.text, c));
+    if let Some(head) = fold {
+        tab.folding.toggle(head);
+        if let Some(to) = inside.and_then(|b| tab.folding.out_of(&tab.text, b)) {
+            let c = dax_text::char_of_byte(&tab.text, to);
+            crate::dax_query_tools::select(&ctx, id, c..c);
+        }
+        ctx.request_repaint();
+    } else if let Some(b) = inside
+        && tab.folding.show(&tab.text, b)
+    {
+        ctx.request_repaint();
+    }
     let text = tab.text.clone();
     let font = theme::font(11.0);
     for lens in lens_list {
+        if tab.folding.out_of(&text, lens.at).is_some() {
+            continue;
+        }
         let ci = dax_text::char_of_byte(&text, lens.at);
         let row = galley.pos_from_cursor(CCursor::new(ci));
         let y = at.y + row.center().y;
@@ -1368,13 +1431,22 @@ fn results_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
     );
     widgets::switches(&r, on);
     let tip = l.t(
-        "Also measure where the query spends its time: BIcraft's column-store requests and the rest of its evaluation",
-        "Mesurer aussi où la requête passe son temps : les requêtes de BIcraft au stockage en colonnes et le reste de son évaluation",
+        "Also measure where the query spends its time: the column-store requests and the rest of the evaluation",
+        "Mesurer aussi où la requête passe son temps : les requêtes au stockage en colonnes et le reste de son évaluation",
     );
     if r.on_hover_text(tip).clicked() {
         app.cmd.dax_query.detail = !on;
     }
     ui.add_space(4.0);
+    // rows nobody allowed yet: the way to them, not the engine's refusal
+    let refused = app.cmd.dax_query.active_tab().and_then(|x| match &x.outcome {
+        Some(Outcome::Error(e)) => Some(e.clone()),
+        _ => None,
+    });
+    if let Some(way) = refused.and_then(|e| crate::data_age::unread(app, &e)) {
+        crate::data_age::unread_note(app, ui, way);
+        return;
+    }
     let v = &mut app.cmd.dax_query;
     let Some(tab) = v.tabs.get_mut(v.active) else {
         return;

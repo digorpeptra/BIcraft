@@ -1,5 +1,5 @@
-//! What a reader left in a report is there on their next visit (docs/auth.md, "The viewer in a
-//! browser"): per reader, per report and per set of model roles, never for a frame or on a server
+//! What a reader left in a report is there on their next visit (docs/dev/auth.md, "What a reader finds
+//! again"): per reader, per report and per set of model roles, never for a frame or on a server
 //! without authentication, across a restart only with `--viewer-logins-dir`, and gone once the
 //! reader goes back to the report's own state.
 
@@ -165,4 +165,96 @@ fn callers_without_an_identity_of_their_own_keep_nothing() {
     let a = server.addr();
     let p = visit(a, "");
     assert_eq!(state(a, "", &p)["view"]["kept"], Value::Null);
+}
+
+#[test]
+fn a_report_whose_author_forbids_it_keeps_no_filters() {
+    let t = tokens();
+    let dir = workspace("viewer-kept-forbidden");
+    let keep = TempDir::new("viewer-kept-forbidden-folder");
+    let server = start(
+        &dir,
+        HttpConfig {
+            logins_dir: Some(keep.path().to_path_buf()),
+            ..config(&t)
+        },
+    );
+    let a = server.addr();
+    let (slicer, card_name) = shop(a, &t.editor);
+    let one = bearer(&t.reader);
+    let first = visit(a, &one);
+    let all = card(a, &one, &first, &card_name);
+    pick_toys(a, &one, &first, &slicer);
+    let toys = card(a, &one, &first, &card_name);
+    assert_eq!(card(a, &one, &visit(a, &one), &card_name), toys);
+
+    let set = |on: bool| {
+        run(a, &t.editor, "report.settings", json!({"persistent_filters": on}));
+        run(a, &t.editor, "file.save", json!({}));
+    };
+    set(false);
+    // what was left before is not shown, nor what is chosen from now on
+    let next = visit(a, &one);
+    assert_eq!(card(a, &one, &next, &card_name), all);
+    pick_toys(a, &one, &next, &slicer);
+    assert_eq!(card(a, &one, &next, &card_name), toys);
+    assert_eq!(card(a, &one, &visit(a, &one), &card_name), all);
+    // and it is gone, for a report that keeps them again and from the disk
+    set(true);
+    assert_eq!(card(a, &one, &visit(a, &one), &card_name), all);
+    drop(server);
+    let left = std::fs::read_dir(keep.path().join("viewer-kept")).map_or(0, |d| d.count());
+    assert_eq!(left, 0);
+}
+
+/// The report a workspace had open is there for its readers after a restart, before any editor comes, and its unsaved edits stay
+/// their editor's; without a folder of the operator's nothing is remembered.
+#[test]
+fn readers_find_the_last_report_after_a_restart() {
+    let t = tokens();
+    for folder in ["logins", "recovery"] {
+        let dir = workspace("viewer-last-open");
+        let keep = TempDir::new("viewer-last-open-folder");
+        let with = || HttpConfig {
+            logins_dir: (folder == "logins").then(|| keep.path().to_path_buf()),
+            recovery_dir: (folder == "recovery").then(|| keep.path().to_path_buf()),
+            ..config(&t)
+        };
+        let server = start(&dir, with());
+        shop(server.addr(), &t.editor);
+        run(
+            server.addr(),
+            &t.editor,
+            "measure.set",
+            json!({"name": "Total", "expression": "0"}),
+        );
+        drop(server);
+        let server = start(&dir, with());
+        assert_eq!(measure(server.addr(), &t.reader, "Total"), 155.0, "{folder}");
+        let one = bearer(&t.reader);
+        let snap = state(server.addr(), &one, &page(server.addr(), &one));
+        assert_eq!(snap["source"]["path"], "shop.pbip", "{folder}");
+        drop(server);
+        // a file that is gone, or that says another place, opens nothing
+        let inner = match folder {
+            "logins" => "workspace-open",
+            _ => ".workspace-open",
+        };
+        let file = keep.path().join(inner).join("a.json");
+        assert!(file.is_file(), "{folder}");
+        for wrong in ["{\"path\": \"../b/x.pbip\"}", "{\"path\": \"gone.pbip\"}", "{"] {
+            std::fs::write(&file, wrong).unwrap();
+            let server = start(&dir, with());
+            let snap = state(server.addr(), &one, &page(server.addr(), &one));
+            assert!(snap["source"]["path"].is_null(), "{wrong}: {}", snap["source"]);
+        }
+    }
+    let dir = workspace("viewer-last-open-none");
+    let server = start(&dir, config(&t));
+    shop(server.addr(), &t.editor);
+    drop(server);
+    let server = start(&dir, config(&t));
+    let one = bearer(&t.reader);
+    let snap = state(server.addr(), &one, &page(server.addr(), &one));
+    assert!(snap["source"]["path"].is_null());
 }

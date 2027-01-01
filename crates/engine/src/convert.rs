@@ -194,6 +194,8 @@ pub(crate) fn save_as(s: &mut Session, p: &Value) -> Result<Route, String> {
     let empty_tables = opt_bool(p, "empty_tables")?;
     let origin = Origin::of(s);
     let legacy = source_is_legacy(s);
+    // (edits the older layout has no place for: another file may keep the report otherwise)
+    let mode = mode.or_else(|| (!not_in_the_layout(s).is_empty()).then_some(ReportMode::Pbir));
     let handled = match (target, origin) {
         (Target::Bim, _)
         | (Target::Pbix | Target::Pbit, Origin::Thin)
@@ -297,7 +299,7 @@ pub(crate) fn file_convert(s: &mut Session, p: &Value) -> Result<Value, String> 
     if let Some(root) = p.get("data_root").filter(|v| !v.is_null()) {
         open.insert("data_root".into(), root.clone());
     }
-    private
+    let opened = private
         .execute("file.open", &Value::Object(open))
         .map_err(|e| crate::refusal::not_opened("", from, &e))?;
     let mut params = Map::new();
@@ -317,6 +319,9 @@ pub(crate) fn file_convert(s: &mut Session, p: &Value) -> Result<Value, String> 
     let mut out = private.execute("file.save_as", &Value::Object(params))?;
     if let Some(o) = out.as_object_mut() {
         o.insert("from".into(), json!(from));
+        if let Some(warnings) = o.get_mut("warnings").and_then(Value::as_array_mut) {
+            warnings.extend(crate::disk::interrupted_in(&opened).map(|w| json!(w)));
+        }
     }
     Ok(out)
 }
@@ -892,6 +897,61 @@ fn legacy_text(s: &Session) -> Result<String, String> {
     }
 }
 
+/// The edits of a report that its file's older layout cannot hold, as last looked at.
+#[derive(Debug, Default)]
+pub(crate) struct LegacyLeft {
+    /// The report looked at ([`crate::history::report_state`]).
+    state: Option<u64>,
+    edits: Vec<String>,
+}
+
+/// The report's edits not saved yet that the older layout of its file has no place for.
+fn not_in_the_layout(s: &Session) -> Vec<String> {
+    let Some(report) = s
+        .report
+        .as_ref()
+        .filter(|_| s.report_dirty && source_is_legacy(s))
+    else {
+        return Vec::new();
+    };
+    match legacy_text(s).map(|text| bicraft_layout::write_layout(&text, report)) {
+        Ok(Err(bicraft_layout::Error::Unwritable(edits))) => edits,
+        _ => Vec::new(),
+    }
+}
+
+/// After command `id`: what it did to a report that the older layout of its file cannot hold, `{edits, message}`. The
+/// next save would refuse it, long after the edit; a save with the report in PBIR takes it.
+pub(crate) fn left_by_the_layout(s: &mut Session, id: &str) -> Option<Value> {
+    if ["file.", "project."].iter().any(|p| id.starts_with(p)) {
+        s.legacy = LegacyLeft::default();
+        return None;
+    }
+    let state = crate::history::report_state(s)?;
+    if s.legacy.state == Some(state) {
+        return None;
+    }
+    let edits = not_in_the_layout(s);
+    let before = std::mem::replace(
+        &mut s.legacy,
+        LegacyLeft {
+            state: Some(state),
+            edits: edits.clone(),
+        },
+    );
+    let new: Vec<String> = edits.into_iter().filter(|e| !before.edits.contains(e)).collect();
+    (!new.is_empty()).then(|| {
+        json!({
+            "message": format!(
+                "this file keeps its report in the older layout, which has no place for this edit ({}): file.save will \
+                 refuse it. Undo it, or save the file under another name (file.save_as), which converts its report to PBIR",
+                new.join("; ")
+            ),
+            "edits": new,
+        })
+    })
+}
+
 /// The source's raw report files (`StaticResources/…`, `CustomVisuals/…`), relative to the report
 /// root, with package part names decoded.
 fn source_resources(s: &Session) -> Result<Vec<(String, Vec<u8>)>, String> {
@@ -1244,6 +1304,7 @@ pub(crate) fn source_data(
             if written.is_err() && !asked.is_empty() {
                 // their queries do not run here: the rows shown are written, and said to be older
                 said.clear();
+                let model = crate::newest_rows::marked(&cached, &model, &|_| None);
                 written = with_edits(s, part, &model, kept, &[], &mut said);
                 let names: Vec<&str> = asked.iter().map(String::as_str).collect();
                 said.push(format!(
@@ -1485,14 +1546,15 @@ fn write_package(path: &Path, mut package: bicraft_opc::Package) -> Result<Writt
     })?;
     drop(package);
     let mut written = read_written(path, open_written(r.temp_path()))?;
-    r.commit(None).map_err(|e| unsaved(&e))?;
+    let r = r.ready(None).map_err(|e| unsaved(&e))?;
+    let put = bicraft_opc::FileSource::new(r.temp_path()).map_err(|e| unsaved(&e))?;
+    r.put().map_err(|e| unsaved(&e))?;
     bicraft_env::deadline::placed();
     if let Source::Package { package, .. } = &mut written.source
         && package.has_deferred()
     {
-        let source = bicraft_opc::FileSource::new(path).map_err(|e| format!("{}: {e}", path.display()))?;
         package
-            .rebind_deferred(std::sync::Arc::new(source))
+            .rebind_deferred(std::sync::Arc::new(put.renamed(path)))
             .map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(written)

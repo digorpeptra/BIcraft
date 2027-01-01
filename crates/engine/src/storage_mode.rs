@@ -8,7 +8,8 @@
 //! - DirectQuery and Dual need a source that can be queried live: a Power Query partition that
 //!   reaches a connector (an Enter data or `#table` table has none);
 //! - a relationship between an Import table and a DirectQuery table is limited (the two are in
-//!   different source groups); a Dual table belongs to both, so it keeps them regular;
+//!   different source groups), and so is one between DirectQuery tables of two sources; a Dual table
+//!   belongs to both groups, so it keeps them regular;
 //! - Dual is meant for dimension tables, the one side of relationships;
 //! - Desktop changes only a DirectQuery table, to Import or Dual, and asks before switching to
 //!   Import, offering to set the DirectQuery dimension tables it reaches (one side only) to Dual
@@ -18,8 +19,9 @@
 //! (`view.set_direct_query`, `direct_query.rs`); otherwise it shows "not evaluated: DirectQuery"
 //! in visuals (`preview.rs`). A table with an incremental refresh policy keeps its partitions.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
+use bicraft_data::m::sources::{Arg, Form, ParamValue, Part, Role, parameter_info, source_calls};
 use bicraft_model::{SemanticModel, Table};
 use serde_json::{Value, json};
 
@@ -41,6 +43,9 @@ fn model_default(m: &SemanticModel) -> &str {
         .filter(|v| !v.eq_ignore_ascii_case("default"))
         .unwrap_or("import")
 }
+
+/// The mode of a table queried from its source.
+pub(crate) const DIRECT: &str = "directQuery";
 
 /// A partition mode in TMSL's spelling (`None`: one BIcraft does not name).
 fn canonical(mode: &str) -> Option<&'static str> {
@@ -75,7 +80,7 @@ pub(crate) fn table_mode(m: &SemanticModel, t: &Table) -> &'static str {
 
 /// Whether a table holds no imported rows: every partition is DirectQuery.
 pub(crate) fn is_direct_query(m: &SemanticModel, t: &Table) -> bool {
-    !t.partitions.is_empty() && table_mode(m, t) == "directQuery"
+    !t.partitions.is_empty() && table_mode(m, t) == DIRECT
 }
 
 /// The reason a visual gives for a DirectQuery table the session cannot query (`why`, from
@@ -103,17 +108,92 @@ pub(crate) fn limited(a: &str, b: &str) -> bool {
     !((ai && bi) || (ad && bd))
 }
 
-/// What BIcraft shows over a limited relationship and Power BI does not (G956).
-pub(crate) const BLANK_MEMBER: &str = "over a relationship between an Import and a DirectQuery table, rows without a match \
-                                       are shown under a blank member, which Power BI leaves out";
+/// What a limited relationship changes in the answers (Learn, "Model relationships in Power BI Desktop",
+/// *Limited relationships*).
+pub(crate) const LIMITED: &str = "a limited relationship (its tables are of two sources, or one is Import and the other \
+                                  DirectQuery) gives no blank member: rows without a match are in the totals and under no member, and \
+                                  RELATED does not follow it";
 
-/// Whether the relationship `r` of `m` is limited ([`limited`]).
+/// The property of a relationship of a copy ([`settle`]); no model file holds one of this name.
+const SETTLED: &str = "\u{1}limited";
+
+/// Notes on each relationship of `copy`, a copy of a model made to answer a question, whether it is limited: its tables are
+/// given other modes and other queries next, which change nothing of it.
+pub(crate) fn settle(copy: &mut SemanticModel) {
+    let told: Vec<bool> = copy.relationships.iter().map(|r| is_limited(copy, r)).collect();
+    for (r, told) in copy.relationships.iter_mut().zip(told) {
+        r.extra.insert(SETTLED.into(), serde_json::Value::Bool(told));
+    }
+}
+
+/// Whether the relationship `r` of `m` is limited though its cardinality has a one side: its tables are of two source
+/// groups, one of them imported and the other not ([`limited`]), or both queried live from two sources.
 pub(crate) fn is_limited(m: &SemanticModel, r: &bicraft_model::Relationship) -> bool {
-    let mode = |name: &str| {
-        let table = m.tables.iter().find(|t| t.name.eq_ignore_ascii_case(name));
-        table.map_or("import", |t| table_mode(m, t))
+    if let Some(told) = r.extra.get(SETTLED).and_then(serde_json::Value::as_bool) {
+        return told;
+    }
+    let table = |name: &str| m.tables.iter().find(|t| t.name.eq_ignore_ascii_case(name));
+    let (Some(from), Some(to)) = (table(&r.from_table), table(&r.to_table)) else {
+        return false;
     };
-    limited(mode(&r.from_table), mode(&r.to_table))
+    let (a, b) = (table_mode(m, from), table_mode(m, to));
+    if limited(a, b) {
+        return true;
+    }
+    // (both of the imported group: regular whatever their sources)
+    if groups(a).0 && groups(b).0 {
+        return false;
+    }
+    matches!((sources_of(m, from), sources_of(m, to)), (Some(x), Some(y)) if x != y)
+}
+
+/// The sources the queries of `t` read, each by its function and the arguments that name it: a server whatever its case,
+/// a database. `None`: one that the text does not tell, or no source.
+fn sources_of(m: &SemanticModel, t: &Table) -> Option<BTreeSet<(String, Vec<String>)>> {
+    let mut out = BTreeSet::new();
+    for p in &t.partitions {
+        if !is_m(&p.source_type) {
+            return None;
+        }
+        for text in crate::partition::texts_reached(m, p.expression.as_deref()?) {
+            for call in source_calls(&text).ok()? {
+                let args = call
+                    .args
+                    .iter()
+                    .map(|a| named(m, a))
+                    .collect::<Option<Vec<_>>>()?;
+                out.insert((call.function, args));
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// What the argument `a` of a source is, a parameter of `m` read as its value.
+fn named(m: &SemanticModel, a: &Arg) -> Option<String> {
+    let parameter = |name: &str| {
+        let of = m.expressions.iter().find(|e| e.name == name)?;
+        match parameter_info(&of.expression)?.value {
+            ParamValue::Text(t) => Some(t),
+            _ => None,
+        }
+    };
+    let text = match &a.form {
+        Form::Text(t) | Form::StepText(_, t) => t.value.clone(),
+        Form::Name { name, step: false } => parameter(name)?,
+        Form::Concat(parts) => {
+            let part = |p: &Part| match p {
+                Part::Text(t) => Some(t.value.clone()),
+                Part::Name(n, ..) => parameter(n),
+            };
+            parts.iter().map(part).collect::<Option<String>>()?
+        }
+        _ => return None,
+    };
+    Some(match a.role {
+        Role::Server | Role::Host => text.to_lowercase(),
+        _ => text,
+    })
 }
 
 /// Whether the relationship has `table` on its one side (`toCardinality` defaults to one).
@@ -152,7 +232,7 @@ pub(crate) fn dual_candidates(m: &SemanticModel, table: &str) -> Vec<String> {
                 continue;
             }
             if let Some(t) = m.tables.iter().find(|t| t.name.eq_ignore_ascii_case(&one))
-                && table_mode(m, t) == "directQuery"
+                && table_mode(m, t) == DIRECT
             {
                 out.push(t.name.clone());
             }
@@ -301,21 +381,26 @@ pub(crate) fn table_set_storage_mode(s: &mut Session, p: &Value) -> Result<Value
             if r.from_table.eq_ignore_ascii_case(&name) {
                 many_side = many_side.saturating_add(1);
             }
-            if limited(mode_of(&r.from_table), mode_of(&r.to_table)) {
+            if is_limited(m, r) {
                 let text = format!(
                     "{} → {}",
                     dax_column(&r.from_table, &r.from_column),
                     dax_column(&r.to_table, &r.to_column)
                 );
                 notes.push(format!(
-                    "the relationship {text} is limited: Import and DirectQuery tables are in \
-                     different source groups (set the one side to Dual to keep it regular)"
+                    "the relationship {text} is limited: {}",
+                    if limited(mode_of(&r.from_table), mode_of(&r.to_table)) {
+                        "Import and DirectQuery tables are in different source groups (set the one \
+                         side to Dual to keep it regular)"
+                    } else {
+                        "its two DirectQuery tables are queried from different sources"
+                    }
                 ));
                 limited_rels.push(json!(text));
             }
         }
         if !limited_rels.is_empty() {
-            notes.push(BLANK_MEMBER.to_string());
+            notes.push(LIMITED.to_string());
         }
         if mode == "dual" && many_side > 0 {
             notes.push(format!(

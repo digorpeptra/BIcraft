@@ -1,4 +1,4 @@
-//! The queries of the unseen-data bench against the general evaluator (docs/benchmarks.md, "Data
+//! The queries of the unseen-data bench against the general evaluator (docs/history/benchmarks-log.md, "Data
 //! nobody tuned for"): seventeen kinds of models drawn from a seed, written as CSV files, loaded,
 //! saved and opened again as a report is, and what its visuals ask. The bench times the same
 //! models and queries (`xtask/src/engine_unseen.rs`); only a test reaches the evaluator without
@@ -224,13 +224,13 @@ fn unseen_composed_questions_bind() {
 }
 
 /// The rows of a table as its file holds them: texts, an empty one a blank. Two texts equal but for
-/// their case are one value.
+/// the case of their ASCII letters are one value, as in the model (`TextStorage`): `Thème` and `THÈME` are two.
 fn cells(t: &models::Table) -> Vec<Vec<String>> {
     (0..t.rows)
         .map(|k| {
             let mut line = String::new();
             t.write_row(k, &mut line);
-            line.to_lowercase().split(',').map(str::to_string).collect()
+            line.to_ascii_lowercase().split(',').map(str::to_string).collect()
         })
         .collect()
 }

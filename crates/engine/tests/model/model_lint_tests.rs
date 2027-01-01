@@ -428,3 +428,83 @@ fn the_rules_are_selected_like_the_others() {
     assert!(!v["rules"].to_string().contains("REPORT_VISUAL_NO_SIZE"));
     assert_eq!(v["summary"]["findings"], 0, "{:#}", v["findings"]);
 }
+
+/// What is computed from a table keeps the values of every row: a role that filters the table shows them again where
+/// none of its filters reaches.
+#[test]
+fn calculated_data_that_a_role_filters_elsewhere_is_told() {
+    let calculated = |name: &str, dax: &str| {
+        json!({"name": name, "columns": [{"type": "calculatedTableColumn", "name": "Key", "dataType": "int64",
+            "sourceColumn": "[Key]"}],
+            "partitions": [{"name": name, "source": {"type": "calculated", "expression": dax}}]})
+    };
+    let model = |roles: Value| {
+        let mut m = star(Vec::new());
+        let tables = m["tables"].as_array_mut().unwrap();
+        for t in tables.iter_mut() {
+            match t["name"].as_str().unwrap() {
+                "Category" => t["columns"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"type": "calculated",
+                    "name": "Sold", "dataType": "int64", "expression": "[Rows of sales]"})),
+                // (the filter of its category reaches it)
+                "Sales" => t["columns"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"type": "calculated",
+                    "name": "Category of it", "dataType": "int64", "expression": "RELATED(Category[Key])"})),
+                _ => {}
+            }
+        }
+        tables[0]["measures"] = json!([{"name": "Rows of sales", "expression": "COUNTROWS(Sales)"}]);
+        tables.push(calculated(
+            "Copy",
+            "SELECTCOLUMNS(Product, \"Key\", Product[Key])",
+        ));
+        tables.push(calculated("Apart", "DATATABLE(\"Key\", INTEGER, {{1}})"));
+        m["roles"] = roles;
+        m
+    };
+    let role = |name: &str, table: &str| {
+        json!({"name": name, "modelPermission": "read",
+               "tablePermissions": [{"name": table, "filterExpression": format!("{table}[Key] = 1")}]})
+    };
+    let rule = "MODEL_CALCULATED_DATA_SHOWN_TO_ROLES";
+    let told = |roles: Value| -> Vec<(String, Value)> {
+        let f = found(&mut opened(model(roles)), rule);
+        f.iter()
+            .map(|f| {
+                (
+                    f["object"].as_str().unwrap().to_string(),
+                    f["location"]["roles"].clone(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(told(json!([])), []);
+    // a filter of the category reaches the products and the sales: `Copy` has them all
+    let category = role("One category", "Category");
+    assert_eq!(
+        told(json!([category])),
+        [("Copy".into(), json!(["One category"]))]
+    );
+    // one of the products leaves the categories whole, with what each sold
+    let product = role("One product", "Product");
+    let mut both = told(json!([category, product]));
+    both.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        both,
+        [
+            ("Category[Sold]".into(), json!(["One product"])),
+            ("Copy".into(), json!(["One category", "One product"])),
+        ]
+    );
+    // filtered as well, it shows nothing more
+    let mut whole = category.clone();
+    whole["tablePermissions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "Copy", "filterExpression": "Copy[Key] = 1"}));
+    assert_eq!(told(json!([whole])), []);
+}

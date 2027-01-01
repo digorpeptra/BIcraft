@@ -71,7 +71,7 @@ fn kinds(q: &str, opts: &SourceOptions) -> Vec<&'static str> {
             .collect();
         Ok(())
     };
-    let r = load_m_chunks(q, opts, &mut sink).unwrap();
+    let r = fast_chunks(q, opts, &mut sink).unwrap();
     assert!(matches!(r, Chunked::Streamed { .. }), "{q}");
     seen
 }
@@ -114,8 +114,10 @@ fn duckdb_tables_load_as_the_evaluator_loads_them() {
         ("alp", "main", &["a", "rd", "del"]),
         ("rowgroups", "main", &["big", "del"]),
         ("wal", "main", &["t", "bulk"]),
-        // a generated column, whose cells are errors
+        // a generated column
         ("v2", "main", &["kept", "audit", "parent"]),
+        // many, some of whose cells are errors
+        ("generated", "main", &["g"]),
         ("v2", "outside.inside", &["t"]),
         ("walschema", "main", &["q"]),
         ("moretypes", "main", &["geo"]),
@@ -240,7 +242,7 @@ fn sqlite_tables_load_as_the_evaluator_loads_them() {
             query(&path, "", "photo", None).replace(" in T", ", R = Table.RemoveColumns(T, {\"b\"}) in R");
         compare(db_fast, &q, &opts, false);
         // text among numbers in the last row only: the error names it, whatever was streamed
-        let e = load_m_chunks(&query(&path, "", "late", None), &opts, &mut |_| Ok(()));
+        let e = fast_chunks(&query(&path, "", "late", None), &opts, &mut |_| Ok(()));
         assert!(e.is_err_and(|e| e.to_string().contains("row 4001")));
         assert_eq!(
             kinds(&query(&path, "", "typed", None), &opts),
@@ -262,8 +264,8 @@ fn sqlite_tables_load_as_the_evaluator_loads_them() {
     assert!(stepped >= 60, "{stepped}");
 }
 
-/// A generated column BIcraft's SQL does not compute for one row is left out of every row, as the
-/// evaluator leaves it out, not of that row's block alone.
+/// A generated column BIcraft's SQL does not compute for one row is an error in that row alone, read
+/// by blocks or by the evaluator.
 #[test]
 fn blocks_agree_on_a_computed_column() {
     let dir = TempDir::new("mq-fastdb-computed");
@@ -287,8 +289,12 @@ fn blocks_agree_on_a_computed_column() {
     assert_eq!(day(8999), CellValue::Text("2024-05-01".into()));
     con.execute_batch("UPDATE d SET ts = '2024-05-01T10:00:00Z' WHERE id = 1500")
         .unwrap();
-    assert!(!compare(db_fast, &q, &opts, true));
-    assert_eq!((day(0), day(8999)), (CellValue::Null, CellValue::Null));
+    assert!(compare(db_fast, &q, &opts, false));
+    let read = CellValue::Text("2024-05-01".into());
+    assert_eq!(
+        (day(0), day(1498), day(1499), day(1500), day(8999)),
+        (read.clone(), read.clone(), CellValue::Null, read.clone(), read)
+    );
     con.execute_batch("UPDATE d SET ts = '2024-05-01T10:00:00Z'")
         .unwrap();
     assert!(compare(db_fast, &q, &opts, false));

@@ -159,6 +159,59 @@ pub fn without_deleted_rows(part: &[u8], limits: &DataModelLimits) -> Result<Opt
     crate::structural::seal(&info, new).map(Some)
 }
 
+/// The stored rows of `abf` (segments, their statistics, dictionaries and hash indexes) that its metadata name
+/// nowhere, as those a deleted table leaves: nothing reads them.
+fn unlisted(abf: &bicraft_abf::Abf<'_>) -> Result<Vec<String>, Error> {
+    use bicraft_abf::FileKind as F;
+    let unread = |e: &dyn std::fmt::Display| Error::Structural(format!("metadata.sqlitedb: {e}"));
+    let db = abf.metadata_sqlitedb().ok_or(Error::NoMetadata)?;
+    let db = bicraft_sqlite::Database::from_bytes(db).map_err(|e| unread(&e))?;
+    let mut listed = std::collections::HashSet::new();
+    for t in db.tables() {
+        for row in db.rows(&t.name).map_err(|e| unread(&e))? {
+            for v in row.map_err(|e| unread(&e))?.values {
+                if let bicraft_sqlite::Value::Text(s) = v
+                    && let Some(name) = s.rsplit(['\\', '/']).next()
+                {
+                    listed.insert(name.to_lowercase());
+                }
+            }
+        }
+    }
+    Ok(abf
+        .files()
+        .iter()
+        .filter(|f| matches!(f.kind, F::Idf | F::IdfMeta | F::Dictionary | F::HashIndex))
+        .filter(|f| {
+            let name = f.name().to_lowercase();
+            // (a segment and its statistics go together)
+            let of = name.strip_suffix("meta").unwrap_or(&name);
+            !listed.contains(&name) && !listed.contains(of)
+        })
+        .map(|f| f.path.clone())
+        .collect())
+}
+
+/// The `DataModel` part `part` without the stored rows that no table of its metadata has ([`unlisted`]); `None`: it
+/// has none.
+pub fn without_unlisted_files(part: &[u8], limits: &DataModelLimits) -> Result<Option<Vec<u8>>, Error> {
+    let info = bicraft_xpress9::inspect_datamodel(part)?;
+    let abf = crate::decompress_data_model(part, limits)?;
+    let new = {
+        let read = bicraft_abf::Abf::parse(&abf)?;
+        let all = unlisted(&read)?;
+        if all.is_empty() {
+            return Ok(None);
+        }
+        let mut w = read.to_writer()?;
+        for path in &all {
+            w.remove(path)?;
+        }
+        w.finish()?
+    };
+    crate::structural::seal(&info, new).map(Some)
+}
+
 /// The new part, as it is compressed.
 struct Sink(Growing);
 
@@ -188,6 +241,8 @@ pub(crate) struct Edits {
     pub adds: Vec<md::FileToWrite>,
     /// The compatibility level the database is raised to.
     pub level: Option<u32>,
+    /// The language (LCID) the database takes.
+    pub language: Option<u32>,
 }
 
 impl Edits {
@@ -206,8 +261,8 @@ impl Edits {
         if self.sqlitedb.as_slice() != old {
             writer.replace_metadata_sqlitedb(self.sqlitedb)?;
         }
-        if let (Some(level), Some((file, document))) = (self.level, document) {
-            writer.raise_level_of(file, document, level)?;
+        if let Some((file, document)) = document {
+            writer.change_database(file, document, self.level, self.language)?;
         }
         Ok(writer.into_backup()?)
     }
@@ -353,7 +408,7 @@ impl<'s> StoredModel<'s> {
         let writer = AbfWriter::of_index(&self.index, &documents, self.ranged.len())?;
         let document = self.index.database_entry().zip(self.document.as_deref());
         let new = edits.into_backup(writer, &self.sqlitedb, document)?;
-        new.check(&stored)?;
+        let files = new.check(&stored)?;
         let same = new.unchanged(self.ranged.len(), &stored)?;
         if new.len() == self.ranged.len() && same.first() == Some(&(0..new.len())) {
             return Ok(None);
@@ -373,6 +428,7 @@ impl<'s> StoredModel<'s> {
                 done: &|at| new.written_before(at),
             },
             &same,
+            crate::cuts::of(&files, |r| bytes(r).ok()),
             &bicraft_env::deadline::here(),
             &mut part,
         )?;

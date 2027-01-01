@@ -1,4 +1,4 @@
-//! Where a sign-in is remembered between sessions (docs/sign-in.md, *Where sign-ins are kept*):
+//! Where a sign-in is remembered between sessions (docs/dev/sign-in.md, *Where sign-ins are kept*):
 //! the refresh token, the provider's endpoints, the client id, the scopes and the account name of
 //! one data source.
 //!
@@ -99,7 +99,7 @@ pub fn record_name(kind: &str, source: &str) -> String {
 pub trait TokenStore: Send + Sync {
     /// What it is, for messages (`Windows Credential Manager`, a folder, `memory`).
     fn describe(&self) -> String;
-    /// The bytes of a record, of whatever kind (the network's proxy is one: docs/proxy.md).
+    /// The bytes of a record, of whatever kind (the network's proxy is one: docs/dev/proxy.md).
     fn load_bytes(&self, name: &str) -> Result<Option<Vec<u8>>, String>;
     /// Keeps a record, [`MAX_RECORD`] bytes at most.
     fn save_bytes(&self, name: &str, bytes: &[u8]) -> Result<(), String>;
@@ -111,6 +111,10 @@ pub trait TokenStore: Send + Sync {
     }
     /// Whether there was a record.
     fn delete(&self, name: &str) -> Result<bool, String>;
+    /// How many records it holds; `None`: it does not say.
+    fn count(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// Records in memory only (tests, or nothing remembered).
@@ -161,6 +165,10 @@ impl TokenStore for MemoryStore {
 
     fn delete(&self, name: &str) -> Result<bool, String> {
         Ok(self.map().remove(name).is_some())
+    }
+
+    fn count(&self) -> Option<usize> {
+        Some(self.len())
     }
 }
 
@@ -396,6 +404,15 @@ pub mod files {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
                 Err(e) => Err(format!("cannot forget the sign-in in {} ({e})", self.describe())),
             }
+        }
+
+        fn count(&self) -> Option<usize> {
+            let files = std::fs::read_dir(self.dir.as_ref()?)
+                .into_iter()
+                .flatten()
+                .flatten();
+            let records = files.filter(|f| f.path().extension().is_some_and(|x| x == "json"));
+            Some(records.count())
         }
     }
 }

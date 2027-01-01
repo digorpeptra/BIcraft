@@ -1,5 +1,5 @@
 //! The blocks of a `DataModel` whose headers pass their checks whatever was changed in them: the body of the
-//! `xpress9_blocks` cargo-fuzz target and of its smoke test (docs/fuzzing.md), and its seeds.
+//! `xpress9_blocks` cargo-fuzz target and of its smoke test (docs/dev/checks.md, "Fuzzing"), and its seeds.
 //!
 //! XPress9 checks a block's header alone, so a changed header stops at its CRC-32 and nothing past it is tried. Here
 //! the CRC-32 of every header is made right first: sizes, table lengths, flags and numbers that lie reach the
@@ -139,6 +139,9 @@ pub fn seeds() -> Vec<Vec<u8>> {
     // two chunks, one of each form, as one session
     let (a, b) = (drawn(chunk, 0, 7), drawn(65_600, 256, 8));
     seeds.push(part(&[a, b].concat(), chunk));
+    // blocks that say how many bytes they take in the part
+    let small = FramingPlan::new(None).with_fine(Some(Vec::new()));
+    seeds.push(compress_with_plan(&drawn(5_000, 20, 9), &small).unwrap());
     assert!(seeds.iter().all(|s| s.len() > BANNER_SIZE));
     seeds
 }

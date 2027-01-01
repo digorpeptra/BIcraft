@@ -1,4 +1,4 @@
-//! The lock of a workspace's session (`docs/web-deployment.md`, "Concurrency"): read-only tool
+//! The lock of a workspace's session (`docs/dev/web-deployment.md`, "Concurrency"): read-only tool
 //! calls run side by side under its read side (at most `--max-concurrent-reads` at once), every
 //! other call runs alone under its write side.
 //!
@@ -275,14 +275,18 @@ impl<T> SessionLock<T> {
         self.reading(ticket.unwrap_or_default())
     }
 
-    /// [`SessionLock::read`], given up (`None`) once `stop` says so.
+    /// [`SessionLock::read`], given up (`None`) once `stop` says so; `gives_way` is raised while it runs when a command
+    /// waits for it.
     pub(super) fn read_until(
         &self,
         queued: Option<&AtomicUsize>,
         stop: &dyn Fn() -> bool,
+        gives_way: Option<GiveWay>,
     ) -> Option<ReadGuard<'_, T>> {
         let who = caller().who;
-        let ticket = self.line_up(who, None, queued, None, Some(stop), None).ok()?;
+        let ticket = self
+            .line_up(who, None, queued, None, Some(stop), gives_way)
+            .ok()?;
         Some(self.reading(ticket))
     }
 
@@ -346,6 +350,16 @@ impl<T> SessionLock<T> {
         queued: Option<&AtomicUsize>,
         stop: &dyn Fn() -> bool,
     ) -> Option<WriteGuard<'_, T>> {
+        self.write_command(None, queued, stop)
+    }
+
+    /// [`SessionLock::write_until`], waiting at most `wait`.
+    pub(super) fn write_command(
+        &self,
+        wait: Option<Duration>,
+        queued: Option<&AtomicUsize>,
+        stop: &dyn Fn() -> bool,
+    ) -> Option<WriteGuard<'_, T>> {
         let since = Instant::now();
         let mut g = self.gate();
         g.writers_waiting = g.writers_waiting.saturating_add(1);
@@ -358,7 +372,7 @@ impl<T> SessionLock<T> {
         };
         let entered = self.wait_for(
             g,
-            None,
+            wait,
             queued,
             None,
             Some(stop),

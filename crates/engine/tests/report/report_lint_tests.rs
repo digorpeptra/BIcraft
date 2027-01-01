@@ -173,7 +173,7 @@ fn a_clean_report_has_no_report_finding_and_every_rule_is_listed() {
         .filter(|r| r["source"] == "bicraft report rules")
         .map(|r| r["rule_id"].as_str().unwrap())
         .collect();
-    assert_eq!(rules.len(), 10, "{rules:?}");
+    assert_eq!(rules.len(), 11, "{rules:?}");
     assert!(rules.contains(&"REPORT_BROKEN_FILTER"));
     assert!(
         v["rules"]
@@ -318,6 +318,44 @@ fn a_bookmark_filter_card_by_name_is_removed() {
             .iter()
             .any(|x| x["rule_id"] == "REPORT_BROKEN_BOOKMARK")
     );
+}
+
+/// A bookmark that holds the state of every page is told, and its fix keeps its own page's: applied, it then
+/// leaves the other pages alone.
+#[test]
+fn a_bookmark_that_holds_every_page_is_shortened() {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "M"}));
+    run(&mut s, "report.new", json!({"pages": ["One", "Two", "Three"]}));
+    run(&mut s, "bookmark.capture", json!({"display_name": "Short"}));
+    run(&mut s, "bookmark.capture", json!({"display_name": "Long"}));
+    let r = s.report.as_mut().unwrap();
+    let names: Vec<String> = r.pages.iter().map(|p| p.name.clone()).collect();
+    let doc = std::sync::Arc::make_mut(&mut r.bookmarks[1].document);
+    let own = doc["explorationState"]["activeSection"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let state = doc["explorationState"]["sections"][&own].clone();
+    for n in &names {
+        doc["explorationState"]["sections"][n] = state.clone();
+    }
+    let f = analyze(&mut s);
+    let long = of_rule(&f, "REPORT_LONG_BOOKMARK");
+    assert_eq!(long.len(), 1, "{f:#?}");
+    assert_eq!(
+        (&long[0]["object"], &long[0]["severity"]),
+        (&json!("Long"), &json!("info"))
+    );
+    run_fix(&mut s, &long[0]);
+    let doc = &s.report.as_ref().unwrap().bookmarks[1].document;
+    let left: Vec<&String> = doc["explorationState"]["sections"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .collect();
+    assert_eq!(left, [&own]);
+    assert!(of_rule(&analyze(&mut s), "REPORT_LONG_BOOKMARK").is_empty());
 }
 
 fn run_fix(s: &mut Session, finding: &Value) {

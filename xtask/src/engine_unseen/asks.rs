@@ -1,4 +1,4 @@
-//! The queries of the unseen-data bench (docs/benchmarks.md, "Data nobody tuned for"): what the
+//! The queries of the unseen-data bench (docs/dev/benches.md, "Data nobody tuned for"): what the
 //! visuals of a report ask, drawn from a seed over what a model offers (a [`View`]), and written
 //! as the DAX a visual sends.
 //!
