@@ -4,6 +4,7 @@
 // crates/render/src/chart_pack/ranking.rs.
 "use strict";
 
+import { rowColorIn } from "./runtime/fills";
 import { PAD, Prim, cellNum, dressed, est, langOf, optColor, optEnum, optNum, outlined, ownFormat, poly, rect } from "./kit";
 import { TextOpts } from "./spec";
 import { wrapped } from "./runtime/clear";
@@ -47,6 +48,12 @@ function say(out: Drawn, k: Look, s: string, w: number, h: number): number {
 /** Says that a ranking without a category is none; the height it takes at the foot. */
 export function noCategory(out: Drawn, k: Look, input: any, w: number, h: number): number {
     return say(out, k, word(langOf(input), "A ranking needs a category: one row for each of its values."), w, h);
+}
+
+/** The value's text `p` of row `row` in the colour a measure gives that row, or the one set for the values (`valueColor`), over its text's own. */
+export function valued(input: any, o: any, row: number, p: Prim): Prim {
+    p.fill = rowColorIn(input ? input.fills : undefined, "cards.valueColor", row) || optColor(o, "valueColor", p.fill);
+    return p;
 }
 
 /** The texts of the card the rows take: its values', its names' and its labels'. */
@@ -223,7 +230,7 @@ export function layoutRanking(out: Drawn, k: Look, input: any, o: any, rows: any
         }
         const value = nameIn(r.value, vs, wv);
         if (value !== "") {
-            out.prims.push(dressed(textW(xValue, y, value, vs, k.label, "end", 0, 700), t.values));
+            out.prims.push(valued(input, o, r.row, dressed(textW(xValue, y, value, vs, k.label, "end", 0, 700), t.values)));
         }
         if (wg > 0 && r.gap !== "") {
             out.prims.push(textW(end, y, r.gap, small, k.text, "end", 0, 400));

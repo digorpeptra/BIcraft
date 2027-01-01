@@ -265,6 +265,50 @@ fn a_reader_filter_is_not_saved() {
     assert_eq!(page_card(&again)["type"], json!("none"));
 }
 
+/// Several choices made as one action leave the page as they do one by one, in one change of the view; with one
+/// that is refused none is made, and an action that is no choice is refused.
+#[test]
+fn several_choices_are_one_change_of_the_page_or_none() {
+    let (mut s, page, chart, card) = session();
+    let r = run(
+        &mut s,
+        "visual.add",
+        json!({"page": page, "visual_type": "slicer", "x": 700, "y": 20, "width": 200, "height": 120,
+               "fields": [{"role": "Values", "field": "Sales[Category]"}]}),
+    );
+    let slicer = r["visual"].as_str().unwrap().to_string();
+    let set = json!({"action": "slicer_set", "page": page, "visual": slicer, "values": ["Bikes", "Toys"]});
+    let filter = json!({"action": "filter", "page": page, "field": "Sales[Category]", "not_in": ["Toys"]});
+    let seq = |s: &Session| s.snapshot()["interaction"]["seq"].as_u64().unwrap();
+    let all = total(&s, &card);
+    for a in [&set, &filter] {
+        run(&mut s, "view.interact", a.clone());
+    }
+    let one_by_one = total(&s, &card);
+    assert_ne!(one_by_one, all);
+    run(&mut s, "view.interact", json!({"action": "reset"}));
+    let before = seq(&s);
+    let r = run(
+        &mut s,
+        "view.interact",
+        json!({"action": "choices", "actions": [set, filter]}),
+    );
+    assert_eq!(r["changed"], true);
+    assert_eq!((total(&s, &card), seq(&s)), (one_by_one, before + 1));
+    run(&mut s, "view.interact", json!({"action": "reset"}));
+    let before = seq(&s);
+    for refused in [
+        json!({"action": "filter", "page": page, "visual": chart, "field": "[Total]", "op": ">", "value": 50}),
+        json!({"action": "page", "page": page}),
+        json!({"action": "choices", "actions": []}),
+        json!(3),
+    ] {
+        let p = json!({"action": "choices", "actions": [set, refused]});
+        assert!(s.execute("view.interact", &p).is_err(), "{refused}");
+        assert_eq!((total(&s, &card), seq(&s)), (all, before), "{refused}");
+    }
+}
+
 /// What a figure would be once a reader had made their choices, asked before they are made: the very figure the
 /// page then shows, of a card and of a measure written in a text; nothing changes meanwhile, and what the
 /// author locked or hid is refused there too.

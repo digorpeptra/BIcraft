@@ -1,4 +1,4 @@
-//! The home of a phone (docs/dev/desktop.md, "The reports of a server"): the reports a server lets this reader
+//! The home of a phone (docs/dev/interface.md, "The reports of a server"): the reports a server lets this reader
 //! open, each with its name, when its data was read and a picture of its page, the pinned ones first, then the
 //! last ones opened. A touch opens one in the page's own view; Reports, or the phone's back, comes back here.
 //!

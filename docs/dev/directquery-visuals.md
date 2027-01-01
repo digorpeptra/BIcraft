@@ -171,6 +171,23 @@ cargo test -p bicraft-engine --lib visuals_ask_for_their_groups -- --nocapture  
 | Card, unit price | 37 | 37 | 7 | 7 | 1.6 | 1.5 |
 | **All** | 398,461,842 | 43,025,065 | 1,750 | 3,182 | 633.3 | 463.9 |
 
+## Refused before, answered now
+
+At the default limit of a million rows, over three million sales, 50,000 clients and four years of days, on PostgreSQL 16 and MariaDB 10.11 (Linux, 4 cores, BIcraft's test build, one run each). The database now counts or groups them
+([distinct counts](../formats/model-objects.md#distinct-counts-at-the-source-g1096-2026-12-29), [dates by period](../formats/model-objects.md#dates-grouped-by-period-g238-2026-12-31)):
+
+| Visual | PostgreSQL before | now, seconds | MariaDB before | now, seconds |
+|---|---|---|---|---|
+| Table, clients last year (by year, with the total) | no answer | 1.6 | no answer | 6.3 |
+| Table, pairs by year | no answer | 2.2 | not taken | 34.6 |
+| Table, last year by client | no answer | 3.4 | not taken | 47.5 |
+| Table, growth by client in a year | no answer | 3.6 | not taken | 35.4 |
+| Table, years of the ten best clients | 1.4 | 1.3 | no answer | 4.1 |
+| Table, clients by category | 2.8 | 2.1 | 28.8 | 7.1 |
+| Matrix, clients by category and year | 2.7 | 2.8 | 49.9 | 13.9 |
+
+The last year and the growth by client were added to the sixty-seven of the tables above, which were not measured again.
+
 ## Under a role
 
 The same sixty-seven visuals on the PostgreSQL of above, each asked alone as a reader held to one kind of role (View as), before and after
@@ -191,13 +208,22 @@ for the first role, two for the last). **Now** it brings what it asks, the keys 
 | `Sales[Channel] = "Web"`, the stores filtered as above | 4,770,423 | 16,695 | 149,589 | 1,838,315 | 3 | 18.2 | 2.1 | 5.8 |
 | `Product[Category] <> "Category 7"` | 12,082,500 | 19,806 | 222,227 | 9,338,046 | 0 | 48.6 | 3.2 | 19.8 |
 
+**More kinds of roles (2026-12-31).** The same visuals over one million sales on a PostgreSQL 16 of the same machine (4 cores), before and after the branch
+`claude/roles-at-speed`; "before" is measured on three cards, and is the same number for each visual:
+
+| Role | Rows before, each visual | Rows now: median | mean | most | Visuals still read as rows | Seconds before | now, median | now, longest |
+|---|---|---|---|---|---|---|---|---|
+| `Customer[Segment] IN {"S1", "S2"}` (20,000 clients, more than a statement names) | 1,324,614 | 28,782 | 69,752 | 432,952 | 5 | 4.4 | 0.4 | 2.8 |
+| `LEFT(Sales[Channel], 1) = "W"` | 575,475 | 8,782 | 40,677 | 179,609 | 8 | 2.2 | 0.4 | 1.6 |
+| `Sales[Price] > 19.5` (a double) | 1,350,414 | 8,777 | 96,794 | 976,009 | 4 | 5.2 | 0.5 | 3.2 |
+
 A visual read as rows here brings those of the columns it reads that its filters keep, not the table's: the source would send about as many groups as rows, mostly under the roles that keep few
 sales. The two errors of `Calendar[Year]` are the shipped quantities: a measure may not activate a relationship to a table that a role restricts, and every row is still read to say so.
 The clients of last year are the most rows of most roles, as without one.
 
-The values are those of the rows kept, for each of the nine roles and each visual, on a small shop of 200,000 sales (`BICRAFT_DQ_VISUALS_CHECK=1`).
+The values are those of the rows kept, for each of the twelve roles and each visual, on a small shop of 200,000 sales (`BICRAFT_DQ_VISUALS_CHECK=1`).
 
 ```sh
-BICRAFT_DQ_VISUALS_ROLE=category cargo test -p bicraft-engine --lib visuals_ask_for_their_groups -- --nocapture   # the nine names are SHOP_ROLES
+BICRAFT_DQ_VISUALS_ROLE=category cargo test -p bicraft-engine --lib visuals_ask_for_their_groups -- --nocapture   # the twelve names are SHOP_ROLES
 BICRAFT_DQ_VISUALS_OVER_ROWS=1 BICRAFT_DQ_VISUALS_ROLE=category …                                                 # as before
 ```

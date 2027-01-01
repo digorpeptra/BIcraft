@@ -133,7 +133,7 @@ All integers are little-endian (the client asks for that byte order).
 A statement, its fetches and its close must finish within `CommandTimeout`, however slowly the
 server sends (one byte within each read timeout still stops there); the sign-in within the connect
 and command timeouts. A table's description (`SELECT * FROM t LIMIT 0`) takes no row: a server
-that answers it with rows is refused at the first one ([fuzzing.md](../dev/fuzzing.md#servers-that-never-stop-database-clients)).
+that answers it with rows is refused at the first one ([checks.md](../dev/checks.md#servers-that-never-stop)).
 
 ### Result-set metadata
 
@@ -191,7 +191,7 @@ returned; the password's `Debug` is hidden.
 ## Tested
 
 Against the fake server only (`crates/hana/tests/fake_hana.rs`, `crates/hana/tests/fuzz_smoke.rs`
-and the cargo-fuzz target `hana_replies`, [fuzzing.md](../dev/fuzzing.md),
+and the cargo-fuzz target `hana_replies`, [checks.md](../dev/checks.md#fuzzing),
 `crates/engine/tests/model/hana_tests.rs`, the `hana` module of
 `crates/engine/src/direct_query_fold_tests.rs`): the handshake and both SCRAM methods (the fake
 computes the proof from the password it holds and refuses a wrong one; it sends its own proof,

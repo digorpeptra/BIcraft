@@ -24,8 +24,17 @@ pub fn network(message: impl Into<String>) -> ConnectError {
 }
 
 /// A protocol error of `product` (a malformed or truncated message): the connection is not
-/// reused.
+/// reused. `message` names the part of the answer that is wrong; what to do follows it.
 pub fn protocol(product: &str, message: impl Into<String>) -> ConnectError {
+    network(format!(
+        "{product}: the answer could not be read ({}): check that the address and the port are those of \
+         {product}, and that no proxy stands between; if they are right, run it again",
+        message.into()
+    ))
+}
+
+/// A limit met on this side, or a fault of the connection that is no answer: `message` says it whole.
+pub fn stopped(product: &str, message: impl Into<String>) -> ConnectError {
     network(format!("{product}: {}", message.into()))
 }
 
@@ -33,12 +42,12 @@ pub fn protocol(product: &str, message: impl Into<String>) -> ConnectError {
 pub fn io_error(product: &str, e: &std::io::Error) -> ConnectError {
     use std::io::ErrorKind;
     if let Some(d) = e.get_ref().and_then(|i| i.downcast_ref::<DeadlinePassed>()) {
-        return protocol(product, d.to_string());
+        return stopped(product, d.to_string());
     }
     match e.kind() {
-        ErrorKind::UnexpectedEof => protocol(product, "the server's answer ended early"),
-        ErrorKind::TimedOut | ErrorKind::WouldBlock => protocol(product, "the server did not answer in time"),
-        _ => protocol(product, format!("connection failed: {e}")),
+        ErrorKind::UnexpectedEof => stopped(product, "the server's answer ended early"),
+        ErrorKind::TimedOut | ErrorKind::WouldBlock => stopped(product, "the server did not answer in time"),
+        _ => stopped(product, format!("connection failed: {e}")),
     }
 }
 
@@ -67,6 +76,13 @@ pub struct Timed<S> {
     inner: S,
     deadline: Option<Instant>,
     limit: Duration,
+}
+
+/// A name of its own for a statement, by which its server is asked to stop it: another client's could not be meant.
+pub fn statement_id() -> String {
+    use std::hash::{BuildHasher as _, RandomState};
+    let half = || RandomState::new().hash_one(Instant::now());
+    format!("bicraft-{:016x}{:016x}", half(), half())
 }
 
 impl<S> Timed<S> {
@@ -280,6 +296,15 @@ pub fn host_key(text: &str, default_port: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An answer that is not the protocol's says what to check; a limit of the connection says itself alone.
+    #[test]
+    fn a_broken_answer_says_what_to_do_and_a_silence_does_not() {
+        let broken = protocol("PostgreSQL", "a message of 3 bytes").message;
+        assert!(broken.contains("a message of 3 bytes") && broken.contains("check that the address"));
+        let late = io_error("PostgreSQL", &std::io::ErrorKind::TimedOut.into()).message;
+        assert!(!late.contains("check that the address"), "{late}");
+    }
 
     /// 16 addresses that never answer took 16 times the time to connect.
     #[test]

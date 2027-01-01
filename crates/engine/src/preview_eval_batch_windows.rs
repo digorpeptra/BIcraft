@@ -1,4 +1,5 @@
-//! The window functions in the plan by blocks (`docs/dev/batch-evaluation.md`, "Windows"): `RANK` and `ROWNUMBER` are values, `OFFSET`,
+//! The window functions in the plan by blocks (`docs/dev/engine.md`, "Windows"): `RANK` and `ROWNUMBER` are values,
+//! `OFFSET`,
 //! `INDEX` and `WINDOW` tables, all of them made of a relation put in order within its partitions, and of what tells the
 //! current row of each row that asks.
 //!
@@ -327,11 +328,5 @@ enum Told {
 }
 
 fn scope_of<'s>(fc: &'s FCtx, env: &'s Env) -> Scope<'s> {
-    Scope {
-        fc,
-        rc: &[],
-        env,
-        depth: 0,
-        mdepth: 0,
-    }
+    Scope { fc, rc: &[], env }
 }

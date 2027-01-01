@@ -8,11 +8,12 @@ import { Out, PAD, Prim, beside, cellLabel, cellNum, cellText, compact, describe
 import { sinCos } from "./arcs";
 import { TextOpts } from "./spec";
 import { inkOf, inked } from "./runtime/contrast";
+import { namedInks } from "./runtime/named";
 import { MAX_ROWS, cut, nothing, sums } from "./runtime/cuts";
 import { rowColorIn } from "./runtime/fills";
 import { formatNumber } from "./runtime/format";
 import { casts, outlineOf, roundingOf, wider } from "./runtime/identity";
-import { reach } from "./runtime/legend";
+import { legendFirst, reach } from "./runtime/legend";
 import { markOf, marked } from "./runtime/marks";
 import { nameIn } from "./runtime/room";
 import { aside, sideLegend, sideWidth } from "./runtime/side_legend";
@@ -227,13 +228,14 @@ export function layoutRing(input: any, w: number, h: number): Out {
     }
     parts = parts.concat(other);
     k = ledBy(k, parts.map((p) => p.name));
+    const byName = namedInks(k);
     const base = optColor(o, "partFill", "");
     const colors = parts.map((p, i) => {
         if (p.row < 0) {
             return otherInk(k);
         }
         const own = base === "" ? colorOf(k, i) : base;
-        return rowColorIn(input.fills, "colors.default", p.row) || (i < COLORS ? optColor(o, "color" + (i + 1), own) : own);
+        return rowColorIn(input.fills, "colors.default", p.row) || byName(p.name, i < COLORS ? optColor(o, "color" + (i + 1), own) : own);
     });
     pushCard(out.prims, k, w, h);
     const tl = textIn(input, "labels", optNum(o, "fontSize", 8, 24, k.value), k.label);
@@ -303,7 +305,8 @@ export function layoutRing(input: any, w: number, h: number): Out {
             const side = aside(at) ? Math.max(wide(w), Math.min(wide(1e4), Math.floor(w - h))) : 0;
             if (side > 0) {
                 const look = Object.assign({}, k, { align: k.align === null ? 0.5 : k.align });
-                sideLegend(out.prims, look, at, side, title, written(side - PAD - 3 - reach("bar")), colors, "bar", tg.set.size, k.label, w, h, (p) => dressed(p, tg), (i) => ({ kind: "hatch", n: i }));
+                const view = sideLegend(out.prims, look, at, side, title, written(side - PAD - 3 - reach("bar")), colors, "bar", tg.set.size, k.label, w, h, (p) => dressed(p, tg), (i) => ({ kind: "hatch", n: i }), legendFirst(input ? input.legendFirst : 0));
+                out.legend = view === null ? undefined : view;
                 beside(out, at, side);
             }
             aw -= side;

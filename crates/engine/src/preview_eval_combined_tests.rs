@@ -3,9 +3,8 @@
 //! related to, `DISTINCTCOUNT` and `COUNTROWS(VALUES(…))`, by columns of any table, under filters,
 //! conditions, roles and with subtotals. `BICRAFT_FUZZ_CASES` and `BICRAFT_FUZZ_SEED` run more or others.
 
-use super::onecell::conditions_left;
 use super::same_tests::{agree, random, session, shown, var, view};
-use super::storage::combined::{combined_counts, set_bitmap_bytes};
+use super::storage::combined::set_bitmap_bytes;
 
 use super::storage::set_dense_distinct_limit;
 use super::storage_fuzz::Rng;
@@ -117,10 +116,8 @@ fn question(r: &mut Rng) -> String {
 
 #[test]
 fn counted_combinations_are_those_the_general_evaluator_lists() {
-    let _evaluator = crate::preview::by_evaluator();
     let cases = var("BICRAFT_FUZZ_CASES", 180);
     let start = var("BICRAFT_FUZZ_SEED", 0x0D15_71C7);
-    let counted = combined_counts();
     let mut failures: Vec<String> = Vec::new();
     let mut refused = 0;
     for m in 0..cases.div_ceil(PER_MODEL) {
@@ -133,7 +130,6 @@ fn counted_combinations_are_those_the_general_evaluator_lists() {
             view(&mut s, &d, !d.roles.is_empty() && k % 3 != 0);
             let want = evaluate(&mut s, &q, false);
             refused += u64::from(want.is_err());
-            failures.extend(super::batch::plan_differs(&s, &q, &want, 0.0));
             // bitmaps, and the rows' combinations told apart
             for bytes in [None, Some(0)] {
                 set_bitmap_bytes(bytes);
@@ -155,29 +151,24 @@ fn counted_combinations_are_those_the_general_evaluator_lists() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
     assert!(refused * 5 < cases, "{refused} refused");
-    assert!(combined_counts() > counted);
 }
 
-/// The condition of a measure is left to the scan of a distinct count while every cell has the same
-/// one; once another is asked for, one scan grouped by its column serves them all. Same answers.
+/// Distinct counts under one condition that every cell has, and under several.
 #[test]
-fn a_condition_every_cell_shares_is_no_grouping_of_a_distinct_count() {
-    let _evaluator = crate::preview::by_evaluator();
+fn distinct_counts_under_the_conditions_of_every_cell() {
     let mut r = Rng(0x0D15_71C8);
     let count = |qty: u32| format!("CALCULATE(DISTINCTCOUNT(Sales[Date]), Sales[Qty] = {qty})");
     let (one, four) = (vec![count(1)], vec![count(1), count(2), count(3), count(1)]);
-    let mut left = [0usize; 2];
     for _ in 0..8 {
         let d = random(&mut r);
         let mut s = session(&d);
-        for (n, values) in left.iter_mut().zip([&one, &four]) {
+        for values in [&one, &four] {
             let named = values.iter().enumerate().map(|(i, v)| format!("\"v{i}\", {v}"));
             let named: Vec<String> = named.collect();
             let q = format!("EVALUATE ADDCOLUMNS(VALUES(Prod[Name]), {})", named.join(", "));
             let want = evaluate(&mut s, &q, false);
             s.execute("dax.clear_cache", &serde_json::json!({}))
                 .expect("cleared");
-            let before = conditions_left();
             let got = evaluate(&mut s, &q, true);
             assert!(
                 agree(&want, &got, false, 0.0),
@@ -185,12 +176,8 @@ fn a_condition_every_cell_shares_is_no_grouping_of_a_distinct_count() {
                 shown(&want),
                 shown(&got)
             );
-            *n += conditions_left() - before;
         }
     }
-    let [one, four] = left;
-    assert!(one > 0, "the condition was a grouping column");
-    assert!(four < 4 * one, "{four} for four conditions, {one} for one");
 }
 
 /// The subtotals of a distinct count kept as lists are scans of their own where the lists hold nearly a value

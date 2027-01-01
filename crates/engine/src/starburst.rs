@@ -134,7 +134,8 @@ pub(crate) fn connector(s: &Session) -> Result<Arc<StarburstConnector>, String> 
     let sign_ins = s.sign_ins.clone();
     Ok(Arc::new(
         StarburstConnector::new(Arc::new(move |host: &str| credential(&store, host)), settings)
-            .with_tokens(Arc::new(move |host: &str| token(&tokens, &sign_ins, host))),
+            .with_tokens(Arc::new(move |host: &str| token(&tokens, &sign_ins, host)))
+            .with_told(crate::call_scope::told_now()),
     ))
 }
 

@@ -160,6 +160,43 @@ fn files_of_older_versions_open_with_their_model_report_and_data() {
     }
 }
 
+/// G814 (#50): a project an older version wrote over a file, opened without the rows kept beside it, says
+/// which table waits for its file; the tables whose rows are in their own queries do not.
+#[test]
+fn a_project_of_an_older_version_says_that_its_rows_are_missing() {
+    for (version, sample) in versions() {
+        let dir = TempDir::new("older-versions-rows");
+        let project = project(&sample, &dir);
+        let folder = dir.join("Shop.SemanticModel");
+        std::fs::remove_file(folder.join(".pbi/bicraft-data.bin")).unwrap();
+        std::fs::write(dir.join("rows.csv"), "k;v\na;1,5\nb;2,25\n").unwrap();
+        // the query as these versions wrote it for a file chosen in the app
+        let table = folder.join("definition/tables/Csv.tmdl");
+        let text = std::fs::read_to_string(&table).unwrap();
+        let at = text.find("\tpartition ").unwrap();
+        let file = dir.join("rows.csv").display().to_string();
+        let m = format!("Table.PromoteHeaders(Csv.Document(File.Contents(\"{file}\"), [Delimiter = \";\"]))");
+        let partition = format!("\tpartition Csv = m\n\t\tmode: import\n\t\tsource = {m}\n");
+        std::fs::write(&table, format!("{}{partition}", &text[..at])).unwrap();
+        let mut s = Session::new();
+        run(&mut s, "file.open", json!({"path": project}));
+        let v = run(&mut s, "model.data_state", json!({}));
+        assert_eq!(
+            (&v["missing"], &v["files"]),
+            (&json!(["Csv"]), &json!(true)),
+            "{version}: {v}"
+        );
+        let mut s = Session::new();
+        run(
+            &mut s,
+            "file.open",
+            json!({"path": project, "data_root": dir.path()}),
+        );
+        let v = run(&mut s, "model.data_state", json!({}));
+        assert_eq!(v["missing"], json!([]), "{version}: {v}");
+    }
+}
+
 #[test]
 fn edits_an_older_version_left_are_recovered() {
     for (version, sample) in versions() {

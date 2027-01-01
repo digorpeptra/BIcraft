@@ -17,6 +17,8 @@ use std::sync::Arc;
 
 use bicraft_daxlang::Class;
 use bicraft_model::SemanticModel;
+use bicraft_report::Visual;
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::command_ui::{Kind, Obj};
@@ -63,6 +65,7 @@ pub(crate) struct Recording {
     tables: BTreeSet<String>,
     measures: BTreeSet<String>,
     columns: BTreeSet<(String, String)>,
+    hierarchies: BTreeSet<(String, String)>,
     /// The last undo step seen.
     last: u64,
 }
@@ -107,6 +110,9 @@ pub(crate) fn start(s: &mut Session) -> Result<Value, String> {
                 .iter()
                 .map(|c| (t.name.to_lowercase(), c.name.to_lowercase())),
         );
+        let named = crate::report_fix::hierarchies(t).into_iter();
+        r.hierarchies
+            .extend(named.map(|(h, _)| (t.name.to_lowercase(), h.to_lowercase())));
     }
     s.recordings.0.insert(me, r);
     Ok(json!({"recording": true}))
@@ -181,7 +187,9 @@ pub(crate) fn settle(s: &mut Session) {
     for n in &mut r.notes {
         if !n.settled {
             n.settled = true;
-            n.undo = step;
+            // (the fields chosen for a visual just pasted are in the paste's step)
+            let joined = n.params.get("with_paste") == Some(&Value::Bool(true));
+            n.undo = step.or_else(|| joined.then_some(newest));
         }
         if let Some(u) = n.undo {
             n.undone = redo.contains(&u) || (n.undone && !undo.contains(&u));
@@ -252,6 +260,35 @@ fn as_data<'c>(s: &Session, id: &'c str, params: &Value) -> (&'c str, Value) {
     }
 }
 
+/// The notes, the fields chosen right after a paste for what it made given to the paste itself.
+fn with_fields(notes: Vec<Note>) -> Vec<Note> {
+    let mut out: Vec<Note> = Vec::with_capacity(notes.len());
+    for mut n in notes {
+        n.params.shift_remove("with_paste");
+        if n.command == "visual.replace_fields"
+            && let Some(paste) = out.last_mut()
+            && paste.command == "visual.paste"
+            && paste.made.iter().all(|m| n.visuals.iter().any(|(v, _)| v == m))
+        {
+            let mut fields = Vec::new();
+            for p in [&mut paste.params, &mut n.params] {
+                if let Some(Value::Array(a)) = p.shift_remove("fields") {
+                    fields.extend(a);
+                }
+            }
+            paste.params.insert("fields".into(), Value::Array(fields));
+            for k in ["bring", "bring_to"] {
+                if let Some(v) = n.params.shift_remove(k) {
+                    paste.params.insert(k.into(), v);
+                }
+            }
+            continue;
+        }
+        out.push(n);
+    }
+    out
+}
+
 impl Recording {
     fn keep(&mut self, id: &str, noted: Result<Note, String>) {
         let full = "the recording is full";
@@ -290,6 +327,7 @@ impl Recording {
             .into_iter()
             .filter(|n| !n.undone)
             .collect();
+        let notes = with_fields(notes);
         let mut names = Names::default();
         let mut merged: Vec<Merged> = Vec::new();
         for n in notes {
@@ -591,14 +629,34 @@ impl Merged {
             }
             _ => (self.params, None, Map::new()),
         };
+        let params = if self.command == "visual.paste" {
+            asks.pasted(params)
+        } else {
+            params
+        };
+        let hierarchy = cmd
+            .filter(|c| c.id != "hierarchy.add")
+            .and_then(|c| key_of(c, Obj::Hierarchy))
+            .and_then(|k| Some((k, asks.on_hierarchy(&params, k)?)));
         let mut out = Map::new();
         for (k, v) in params {
-            let v = if one.is_some() && k == "table" {
+            let placed = hierarchy
+                .as_ref()
+                .is_some_and(|(key, _)| k == "table" || k == *key);
+            let pasted = self.command == "visual.paste" && k != "bring_to";
+            let v = if placed || pasted || (one.is_some() && k == "table") {
                 v
             } else {
                 asks.general(cmd, &k, v)
             };
             out.insert(k, v);
+        }
+        if let Some((key, (table, name, all))) = hierarchy {
+            out.insert("table".into(), json!(table));
+            out.insert(key.into(), json!(name));
+            if all {
+                out.shift_remove("levels");
+            }
         }
         // the one column or measure a step changes is one question, not two
         if let (Some((measures, (table, name))), Some(cmd)) = (one, cmd)
@@ -672,6 +730,60 @@ impl Names {
     }
 }
 
+/// A name a query gives a table (`From`), and the names it is written with: one for each of the places
+/// its columns are in.
+struct Alias {
+    name: String,
+    entity: String,
+    /// Each name, with the place of its table.
+    uses: Vec<(String, String)>,
+}
+
+impl Alias {
+    /// The name for the table of place `table`: the query's own for the first one.
+    fn for_table(&mut self, table: &str, taken: &[String]) -> String {
+        if let Some((name, _)) = self.uses.iter().find(|u| u.1 == table) {
+            return name.clone();
+        }
+        let mut name = self.name.clone();
+        let mut n = 1usize;
+        while !self.uses.is_empty() && taken.contains(&name) {
+            name = format!("{}{n}", self.name);
+            n = n.saturating_add(1);
+        }
+        self.uses.push((name.clone(), table.to_string()));
+        name
+    }
+}
+
+/// Whether `o` is a query expression of a report's file.
+fn is_query(o: &Map<String, Value>) -> bool {
+    let named = |k: &str| o.get(k).is_some_and(|x| x.get("Expression").is_some());
+    o.get("From").is_some_and(Value::is_array)
+        || ["Column", "Measure", "HierarchyLevel", "Hierarchy"]
+            .iter()
+            .any(|k| named(k))
+}
+
+/// Each text of `v` with the braces that open no place doubled.
+fn escape_all(v: &mut Value, depth: usize) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    let next = depth.saturating_add(1);
+    match v {
+        Value::String(s) if s.contains("{{") => *s = escape(s),
+        Value::Array(a) => a.iter_mut().for_each(|x| escape_all(x, next)),
+        Value::Object(o) => o.values_mut().for_each(|x| escape_all(x, next)),
+        _ => {}
+    }
+}
+
+/// A field's name as two ways of writing it compare.
+fn plain_name(text: &str) -> String {
+    text.trim().replace('\'', "").to_lowercase()
+}
+
 /// Writes the parameters for any model: the names of this one become questions.
 struct Asks<'r, 'n> {
     of: &'r Recording,
@@ -733,6 +845,234 @@ impl Asks<'_, '_> {
         self.place(AskKind::Measure, dax_measure(name), form)
     }
 
+    fn hierarchy(&mut self, table: &str, name: &str, form: &str) -> Option<String> {
+        let recorded = (table.to_lowercase(), name.to_lowercase());
+        if !self.of.hierarchies.contains(&recorded) {
+            return None;
+        }
+        self.place(AskKind::Hierarchy, dax_column(table, name), form)
+    }
+
+    /// A paste's parameters: the clip stays as it was copied, and each field its visuals show is
+    /// asked for by `fields`, whose `from` names it.
+    fn pasted(&mut self, mut p: Map<String, Value>) -> Map<String, Value> {
+        let clip = p.get("clip").map(|c| c.get("clip").unwrap_or(c));
+        let visuals: Vec<Visual> = clip
+            .and_then(|c| c.get("visuals"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|v| Visual::deserialize(v).ok())
+            .collect();
+        let brought: Vec<String> = match p.get("bring") {
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_lowercase)
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut fields = Vec::new();
+        let mut chosen: Vec<String> = Vec::new();
+        for f in p
+            .get("fields")
+            .and_then(Value::as_array)
+            .cloned()
+            .into_iter()
+            .flatten()
+        {
+            let from = f.get("from").and_then(Value::as_str).unwrap_or_default();
+            chosen.push(plain_name(from));
+            let to = match f.get("to") {
+                Some(Value::String(s)) => json!(self.text(s, false, false)),
+                other => other.cloned().unwrap_or(Value::Null),
+            };
+            fields.push(json!({"from": escape(from), "to": to}));
+        }
+        for u in crate::field_swap::used(&visuals) {
+            let from = u.text();
+            if u.roles.is_empty() || u.calculation || chosen.contains(&plain_name(&from)) {
+                continue;
+            }
+            if brought.contains(&from.to_lowercase()) {
+                continue;
+            }
+            let to = self.text(&from, false, false);
+            if to != escape(&from) {
+                fields.push(json!({"from": escape(&from), "to": to}));
+            }
+        }
+        for (k, v) in &mut p {
+            if k != "bring_to" {
+                escape_all(v, 0);
+            }
+        }
+        if !fields.is_empty() {
+            p.insert("fields".into(), Value::Array(fields));
+        }
+        p
+    }
+
+    /// The places of the hierarchy a step works on: its table, its name, and whether `levels` lists all of
+    /// them (then they are not written: those of the other report may have other names).
+    fn on_hierarchy(&mut self, p: &Map<String, Value>, key: &str) -> Option<(String, String, bool)> {
+        let text = |k: &str| p.get(k).and_then(Value::as_str);
+        let h = text(key)?;
+        // (a command may leave the table out when one table alone has the hierarchy)
+        let t = match text("table") {
+            Some(t) => t,
+            None => {
+                let has = |t: &&bicraft_model::Table| {
+                    let mut all = crate::report_fix::hierarchies(t).into_iter();
+                    all.any(|(n, _)| n.eq_ignore_ascii_case(h))
+                };
+                &self.model?.tables.iter().find(has)?.name
+            }
+        };
+        let (table, name) = (self.hierarchy(t, h, ":table")?, self.hierarchy(t, h, ":name")?);
+        let own = self.model.and_then(|m| m.table(t)).and_then(|x| {
+            let mut all = crate::report_fix::hierarchies(x).into_iter();
+            all.find(|(n, _)| n.eq_ignore_ascii_case(h))
+                .map(|(_, l)| json!(l))
+        });
+        Some((table, name, own.is_some() && p.get("levels") == own.as_ref()))
+    }
+
+    /// A query expression of a report's file (a filter, a rule, a selector): its tables, columns,
+    /// measures and hierarchies are asked, every other text stays. Two columns read through one alias
+    /// may be in two tables elsewhere: each gets its own.
+    fn query(&mut self, v: Value, scope: &mut Vec<Alias>, depth: usize) -> Value {
+        if depth > MAX_DEPTH {
+            return v;
+        }
+        let next = depth.saturating_add(1);
+        match v {
+            Value::String(s) => Value::String(escape(&s)),
+            Value::Array(a) => a.into_iter().map(|x| self.query(x, scope, next)).collect(),
+            Value::Object(mut o) => {
+                let outside = scope.len();
+                let from = match o.get("From") {
+                    Some(Value::Array(from)) => from.clone(),
+                    _ => Vec::new(),
+                };
+                for item in &from {
+                    let text = |k: &str| item.get(k).and_then(Value::as_str);
+                    if let (Some(name), Some(entity)) = (text("Name"), text("Entity")) {
+                        scope.push(Alias {
+                            name: name.to_string(),
+                            entity: entity.to_string(),
+                            uses: Vec::new(),
+                        });
+                    }
+                }
+                let named: Option<Value> = self.named_in(&o, scope);
+                if let Some(v) = named {
+                    return v;
+                }
+                let first = o.shift_remove("From");
+                let mut out: Map<String, Value> = o
+                    .into_iter()
+                    .map(|(k, x)| {
+                        let x = match (k.as_str(), &x) {
+                            ("Entity", Value::String(t)) => {
+                                json!(self.table(t, "").unwrap_or_else(|| escape(t)))
+                            }
+                            _ => self.query(x, scope, next),
+                        };
+                        (k, x)
+                    })
+                    .collect();
+                let aliases: Vec<Alias> = scope.drain(outside..).collect();
+                if let Some(Value::Array(_)) = first {
+                    let mut items = Vec::new();
+                    for mut item in from {
+                        let name = item.get("Name").and_then(Value::as_str).unwrap_or_default();
+                        let uses = aliases
+                            .iter()
+                            .find(|a| a.name == name && item.get("Entity").is_some())
+                            .map(|a| a.uses.clone())
+                            .unwrap_or_default();
+                        if uses.is_empty() {
+                            items.push(self.query(item, scope, next));
+                            continue;
+                        }
+                        escape_all(&mut item, 0);
+                        let plain = item;
+                        for (alias, table) in uses {
+                            let mut one = plain.clone();
+                            one["Name"] = json!(escape(&alias));
+                            one["Entity"] = json!(table);
+                            items.push(one);
+                        }
+                    }
+                    let mut whole = Map::new();
+                    whole.insert("From".into(), Value::Array(items));
+                    whole.append(&mut out);
+                    out = whole;
+                } else if let Some(x) = first {
+                    out.insert("From".into(), self.query(x, scope, next));
+                }
+                Value::Object(out)
+            }
+            other => other,
+        }
+    }
+
+    /// `{Column | Measure | PropertyVariationSource | Hierarchy: {Expression: {SourceRef}, …}}` with
+    /// its names asked; `None` for anything else.
+    fn named_in(&mut self, o: &Map<String, Value>, scope: &mut [Alias]) -> Option<Value> {
+        for (kind, key) in [
+            ("Column", "Property"),
+            ("Measure", "Property"),
+            ("PropertyVariationSource", "Property"),
+            ("Hierarchy", "Hierarchy"),
+        ] {
+            let Some(inner) = o.get(kind).filter(|_| o.len() == 1) else {
+                continue;
+            };
+            let name = inner.get(key)?.as_str()?;
+            let source = inner.pointer("/Expression/SourceRef")?;
+            let direct = source.get("Entity").and_then(Value::as_str);
+            let alias = source.get("Source").and_then(Value::as_str);
+            let at = match (direct, alias) {
+                (Some(_), _) => None,
+                (None, Some(a)) => Some(scope.iter().rposition(|x| x.name == a)?),
+                _ => return None,
+            };
+            let entity = match at {
+                Some(i) => scope.get(i)?.entity.clone(),
+                None => direct?.to_string(),
+            };
+            let mut ask = |form: &str| match kind {
+                "Measure" => self.measure(name, form),
+                "Hierarchy" => self.hierarchy(&entity, name, form),
+                _ => self.column(&entity, name, form),
+            };
+            let (table, property) = (ask(":table")?, ask(":name")?);
+            let source = match at {
+                None => json!({"Entity": table}),
+                Some(i) => {
+                    let taken: Vec<String> = scope
+                        .iter()
+                        .flat_map(|a| a.uses.iter().map(|u| &u.0).chain([&a.name]))
+                        .cloned()
+                        .collect();
+                    json!({"Source": escape(&scope.get_mut(i)?.for_table(&table, &taken))})
+                }
+            };
+            let mut new = inner.as_object()?.clone();
+            for (k, x) in &mut new {
+                if k != key && k != "Expression" {
+                    escape_all(x, 0);
+                }
+            }
+            new.insert("Expression".into(), json!({"SourceRef": source}));
+            new.insert(key.into(), json!(property));
+            return Some(json!({kind: new}));
+        }
+        None
+    }
+
     /// Parameter `key` of `cmd`, for any report.
     fn general(&mut self, cmd: Option<&Command>, key: &str, v: Value) -> Value {
         let kind = cmd
@@ -761,18 +1101,21 @@ impl Asks<'_, '_> {
         match v {
             Value::String(s) => Value::String(self.text(&s, words, dax)),
             Value::Array(a) => a.into_iter().map(|x| self.walk(x, words, dax, next)).collect(),
+            Value::Object(o) if is_query(&o) => self.query(Value::Object(o), &mut Vec::new(), depth),
             Value::Object(o) => {
-                // `{table, column}`, `{table, name}`: a pair of names
+                // `{table, column}`, `{table, measure}`: a pair of names
                 let pair = |k: &str| o.get(k).and_then(Value::as_str).map(str::to_string);
-                let (table, column) = (pair("table"), pair("column"));
-                let place = table
-                    .zip(column)
-                    .and_then(|(t, c)| Some((self.column(&t, &c, ":table")?, self.column(&t, &c, ":name")?)));
+                let (table, column, measure) = (pair("table"), pair("column"), pair("measure"));
+                let place = match (table, column, measure) {
+                    (Some(t), Some(c), _) => self.column(&t, &c, ":table").zip(self.column(&t, &c, ":name")),
+                    (Some(_), None, Some(m)) => self.measure(&m, ":table").zip(self.measure(&m, ":name")),
+                    _ => None,
+                };
                 o.into_iter()
                     .map(|(k, v)| {
                         let v = match (&place, k.as_str()) {
                             (Some((t, _)), "table") => json!(t),
-                            (Some((_, c)), "column") => json!(c),
+                            (Some((_, c)), "column" | "measure") => json!(c),
                             _ => {
                                 let dax = dax || k == "expression";
                                 self.walk(v, words, dax, next)
@@ -789,6 +1132,17 @@ impl Asks<'_, '_> {
     fn text(&mut self, s: &str, words: bool, dax: bool) -> String {
         if let Some(id) = self.ids.made.get(s) {
             return format!("{{{{{id}}}}}");
+        }
+        // `Shop[Places].[Town]`: a level, or the column that stands for it elsewhere
+        if !words
+            && let Some(l) = crate::report_fix::parse_level(s)
+            && self
+                .of
+                .hierarchies
+                .contains(&(l.0.to_lowercase(), l.1.to_lowercase()))
+            && let Some(p) = self.place(AskKind::Column, crate::report_fix::level_text(&l), "")
+        {
+            return p;
         }
         // `Sales[Amount]`, `Sum(Sales[Amount])`, `[Total]`: a field, wherever it stands
         let field = !words && s.len() < 1_000 && crate::refs::parse_field(s).is_ok();

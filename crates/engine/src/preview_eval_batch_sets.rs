@@ -1,5 +1,5 @@
 //! Sets of tables (`UNION`, `INTERSECT`, `EXCEPT`) and values read in their order (`CONCATENATEX`, `MEDIANX`, percentiles) in the
-//! plan by blocks (`docs/dev/batch-evaluation.md`): each once for all the cells, the rows of each cell apart.
+//! plan by blocks (`docs/dev/engine.md`, "Operators"): each once for all the cells, the rows of each cell apart.
 //!
 //! Role: evaluate dax-expression table
 
@@ -218,7 +218,7 @@ impl Run<'_, '_, '_> {
             r.needs_x(&l.body, &HashSet::new(), n);
             l.keys.iter().for_each(|(x, _)| r.needs_x(x, &HashSet::new(), n));
         });
-        let (inner, t) = self.opened(t, l.rows, f, &needs)?;
+        let (inner, t) = self.opened_alike(t, l.rows, f, &needs)?;
         // (the first row in error tells it, its value before its keys)
         let (c, mut err) = self.scalar(&l.body, &inner)?.split();
         let mut order = Vec::with_capacity(l.keys.len());

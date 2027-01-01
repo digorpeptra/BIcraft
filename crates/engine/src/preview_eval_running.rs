@@ -1,6 +1,6 @@
 //! The distinct values, the median and what else reads every value (a percentile, a deviation, a sum of
-//! doubles) of the rows of a running total (`docs/dev/storage-engine.md`,
-//! "Running distinct counts and medians"; G235, G490): `CALCULATE([Customers], FILTER(ALL('Date'[Date]),
+//! doubles) of the rows of a running total (`docs/dev/engine.md`,
+//! "Running totals and shifted periods"; G235, G490): `CALCULATE([Customers], FILTER(ALL('Date'[Date]),
 //! 'Date'[Date] <= MAX('Date'[Date])))` by day.
 //! Role: aggregate column value (fast-path)
 //!
@@ -283,17 +283,9 @@ impl Engine<'_, '_> {
             self.running.push(last);
             return Ok(None);
         };
-        hit();
+        hits(1);
         let v = match (kind, agg) {
-            (Kind::Values, _) => {
-                let blank = h.counts.first().is_some_and(|n| *n > 0) && agg == Agg::DistinctNoBlank;
-                match h.values.saturating_sub(u64::from(blank)) {
-                    0 => V::Blank,
-                    n => V::Num(n as f64),
-                }
-            }
-            (Kind::Ordered, Agg::Percentile(nth)) => self.at(nth, c, &h)?,
-            (Kind::Ordered, _) => self.middle(c, d, &h)?,
+            (Kind::Values | Kind::Ordered, _) => self.told_by_held(agg, c, d, &h)?,
             (Kind::Rows, _) => {
                 self.tick(read)?;
                 let nums = self.spread_nums(agg, c, d)?;
@@ -305,6 +297,125 @@ impl Engine<'_, '_> {
         last.held = Some(h);
         self.running.push(last);
         Ok(Some(v))
+    }
+
+    /// The distinct count, the median or the percentile `agg` of what `h` holds of the column `c`.
+    fn told_by_held(&mut self, agg: Agg, c: ColId, d: &ColData, h: &Held) -> Result<V, Fail> {
+        match agg {
+            Agg::Percentile(nth) => self.at(nth, c, h),
+            Agg::Median => self.middle(c, d, h),
+            _ => {
+                let blank = h.counts.first().is_some_and(|n| *n > 0) && agg == Agg::DistinctNoBlank;
+                Ok(match h.values.saturating_sub(u64::from(blank)) {
+                    0 => V::Blank,
+                    n => V::Num(n as f64),
+                })
+            }
+        }
+    }
+
+    /// `agg(c)` over each of the stretches `runs` of the groups `groups` of the scan `acc`: what one holds is changed into what the
+    /// next one does by the groups between their ends, the stretches being taken in the order that changes the fewest. The values
+    /// come as the stretches do. `None`: another aggregation, or that costs no less than adding each afresh.
+    pub(super) fn held_by_runs(
+        &mut self,
+        agg: Agg,
+        (c, d): (ColId, &ColData),
+        acc: &Acc,
+        groups: &[(u32, usize)],
+        runs: &[(usize, usize)],
+    ) -> Result<Option<Vec<V>>, Fail> {
+        let ordered = match (acc, agg) {
+            (Acc::Sparse(_) | Acc::Distinct(_), Agg::Distinct | Agg::DistinctNoBlank) => false,
+            (Acc::Counts(..) | Acc::Hist(..), Agg::Median | Agg::Percentile(_)) => true,
+            _ => return Ok(None),
+        };
+        if off() || d.values.len() > MAX_VALUES || runs.len() < 2 {
+            return Ok(None);
+        }
+        // (what the groups before each cost to read)
+        let mut before = Vec::with_capacity(groups.len().saturating_add(1));
+        let mut sum = 0usize;
+        before.push(0usize);
+        for (_, g) in groups {
+            sum = sum.saturating_add(size(acc, *g));
+            before.push(sum);
+        }
+        let upto = |i: usize| before.get(i).copied().unwrap_or(sum);
+        let cost = |(a, b): (usize, usize)| upto(b).saturating_sub(upto(a));
+        let change = |x: (usize, usize), y: (usize, usize)| match x.1 <= y.0 || y.1 <= x.0 {
+            true => cost(x).saturating_add(cost(y)),
+            false => upto(x.0)
+                .abs_diff(upto(y.0))
+                .saturating_add(upto(x.1).abs_diff(upto(y.1))),
+        };
+        let run = |i: &u32| runs.get(*i as usize).copied().unwrap_or((0, 0));
+        let changed = |order: &[u32]| {
+            let (mut last, mut all) = ((0, 0), 0usize);
+            for r in order.iter().map(run) {
+                all = all.saturating_add(change(last, r));
+                last = r;
+            }
+            all
+        };
+        let n = u32::try_from(runs.len()).unwrap_or(u32::MAX);
+        let mut by_start: Vec<u32> = (0..n).collect();
+        by_start.sort_unstable_by_key(&run);
+        // (those that begin in one part of the groups by where they end, down and up by turns: the ends then go through all
+        // of the groups once for each part)
+        let part = sum.checked_div(runs.len().isqrt().max(1)).unwrap_or(0).max(1);
+        let mut by_parts = by_start.clone();
+        by_parts.sort_unstable_by_key(|i| {
+            let (a, b) = run(i);
+            let p = upto(a).checked_div(part).unwrap_or(0);
+            (
+                p,
+                if p % 2 == 0 {
+                    b
+                } else {
+                    usize::MAX.saturating_sub(b)
+                },
+            )
+        });
+        let (one, other) = (changed(&by_start), changed(&by_parts));
+        let (order, work) = match one <= other {
+            true => (by_start, one),
+            false => (by_parts, other),
+        };
+        let afresh = runs.iter().fold(0usize, |s, r| s.saturating_add(cost(*r)));
+        if work.saturating_mul(2) > afresh {
+            return Ok(None);
+        }
+        let Some(mut h) = self.none_held(d, ordered, places(acc, d.values.len())) else {
+            return Ok(None);
+        };
+        let mut out = vec![V::Blank; runs.len()];
+        let mut last = (0usize, 0usize);
+        for i in &order {
+            let r = run(i);
+            self.tick(change(last, r).saturating_add(1))?;
+            // (what comes is added before what goes is taken away)
+            let (more, less) = match last.1 <= r.0 || r.1 <= last.0 {
+                true => ([r, (0, 0)], [last, (0, 0)]),
+                false => ([(r.0, last.0), (last.1, r.1)], [(last.0, r.0), (r.1, last.1)]),
+            };
+            for (of, add) in [(more, true), (less, false)] {
+                for (a, b) in of.into_iter().filter(|(a, b)| a < b) {
+                    for (_, g) in groups.get(a..b).unwrap_or_default() {
+                        if h.group(acc, *g, add).is_none() {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+            last = r;
+            let v = self.told_by_held(agg, c, d, &h)?;
+            if let Some(slot) = out.get_mut(*i as usize) {
+                *slot = v;
+            }
+        }
+        hits(runs.len());
+        Ok(Some(out))
     }
 
     /// Nothing held of the column `d`, whose values have `card` places; `None`: a median of values
@@ -397,7 +508,8 @@ fn off() -> bool {
     }
 }
 
-fn hit() {
+/// `n` cells were answered so.
+fn hits(_n: usize) {
     #[cfg(test)]
-    HITS.with(|h| h.set(h.get().saturating_add(1)));
+    HITS.with(|h| h.set(h.get().saturating_add(_n)));
 }

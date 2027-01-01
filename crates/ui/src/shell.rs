@@ -60,7 +60,7 @@ pub type TellLanguage = Box<dyn Fn(&str)>;
 
 /// Where a shell puts a dialog's answer, at once or on a later frame: the app looks at it each
 /// frame. The desktop's native dialogs answer later, so no dialog's modal loop runs inside the
-/// window's event handler (docs/dev/desktop.md, "Dialogs"); so does the browser's file input.
+/// window's event handler (docs/dev/interface.md, "File dialogs"); so does the browser's file input.
 pub type Slot<T> = std::rc::Rc<std::cell::RefCell<Option<T>>>;
 
 /// The answer of a path dialog: the path, `None` when the user cancelled.
@@ -119,6 +119,9 @@ pub type LocalOffset = Box<dyn Fn(i64) -> Option<i32>>;
 /// The recoverable journals left by earlier sessions (`recovery.list {all: true}`'s rows,
 /// docs/dev/recovery.md): the desktop reads its recovery folder; the browser asks its server.
 pub type RecoveryList = Box<dyn Fn() -> Vec<Value>>;
+
+/// Runs a command that concerns no file in a session of its own ([`Shell::without_file`]).
+pub type WithoutFile = Box<dyn Fn(&str, &Value) -> Result<Value, String>>;
 
 /// Reads the system clipboard into a slot ([`Shell::read_clipboard`]).
 pub type ReadClipboard = Box<dyn Fn(crate::canvas::ClipSlot)>;
@@ -192,7 +195,8 @@ pub struct Shell {
     pub max_docs: usize,
     /// A workspace file opens in a document tab of its own ([`crate::source::Origin::Workspace`]),
     /// whose source is a private view on the server with a session of its own on that file (the
-    /// browser on `bicraft-cli serve`, docs/dev/webui.md, "Document tabs"): the tabs work side by side,
+    /// browser on `bicraft-cli serve`, docs/dev/interface.md, "Document tabs in the browser"): the tabs work side by
+    /// side,
     /// as the desktop's. Off: a workspace file opens in the server tab's own session (the desktop
     /// connected to a server).
     pub ws_tabs: bool,
@@ -207,6 +211,9 @@ pub struct Shell {
     /// Lists the recoverable journals without an open document (the desktop's start screen);
     /// none: the File view asks the active document's session.
     pub recovery_list: Option<RecoveryList>,
+    /// Runs the network's proxy setting while no file is open (the desktop): a proxy may be what the first
+    /// file is waiting for. None: the setting needs an open document, as every other command.
+    pub without_file: Option<WithoutFile>,
     /// Reads the system clipboard's text for the Paste button and menu item: puts the text
     /// (or why it could not) in the slot, now or later (the browser's async clipboard API).
     /// None: Paste uses the in-app clipboard ([`crate::canvas`]); Ctrl+V always reads the
@@ -236,6 +243,9 @@ pub struct Shell {
     /// Whether the system asks for less motion, looked at while something moves; none: nothing moves
     /// ([`crate::phone_visual`]).
     pub less_motion: Option<Box<dyn Fn() -> bool>>,
+    /// The dates of the presses, where the system gives them with its events (the browser); none: a press is
+    /// as long as the frames say ([`crate::press`]).
+    pub hand: Option<crate::press::Hand>,
     /// The browser's back button, which closes a visual open over a phone's screen; none: no such button.
     pub back: Option<crate::phone_visual::Back>,
     /// The reports the page's server lets its reader open, for the home of a phone; none: no home
@@ -308,6 +318,7 @@ impl Shell {
             set_icon: None,
             server_token: String::new(),
             recovery_list: None,
+            without_file: None,
             read_clipboard: None,
             download: None,
             print: None,
@@ -315,6 +326,7 @@ impl Shell {
             sign_out: None,
             touch: false,
             less_motion: None,
+            hand: None,
             back: None,
             reports: None,
             open_in_desktop: None,

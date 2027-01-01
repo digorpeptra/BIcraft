@@ -15,7 +15,7 @@ import { TextShown } from "./runtime/textsettings";
 import { MAX_TOGGLED, layoutOrg } from "./org";
 import { Pan } from "./pan";
 import { Drawn, turnTable } from "./parts";
-import { objectValue } from "./runtime/data";
+import { modelLanguage, objectValue } from "./runtime/data";
 import { card, color, group, number, toggle, dropdown } from "./runtime/formatting";
 import { Look, bold, color as colorOf, minimal } from "./runtime/style";
 import { ownElement } from "./runtime/sheet";
@@ -95,12 +95,13 @@ export class Visual extends PackVisual implements IVisual {
     protected input(dv: any): any {
         this.cols = ["id", "parent", "label", "value", "image"].map((r) => roleColumn(dv, r));
         return {
-            rows: joinSpellings(rowsOf(this.cols), [0], [1]),
+            rows: joinSpellings(rowsOf(this.cols), [0], [1], modelLanguage(dv)),
             formats: formatsOf(this.cols),
             own: ownFormatsOf(this.cols),
             first: this.pan.at.first,
             firstAcross: this.pan.at.firstAcross,
             options: {
+                modelLanguage: modelLanguage(dv),
                 // no colour set: the layout takes the look's
                 color: objectValue(dv, "nodes", "fill", ""),
                 textColor: objectValue(dv, "nodes", "fontColor", ""),
@@ -177,7 +178,7 @@ export class Visual extends PackVisual implements IVisual {
         const rtl = turnedInput({ options: styleOptions(this.dataView), locale: this.locale });
         this.pan.drawn(svg, (out as Drawn).scroll, out.hits, out.prims, drawn, rtl);
         // the saved ids as the rows spell them: a click takes one away whatever its spelling
-        const list = respelled(this.toggled(), out.hits.filter((h) => !h.reset).map((h) => String(h.id)));
+        const list = respelled(this.toggled(), out.hits.filter((h) => !h.reset).map((h) => String(h.id)), modelLanguage(this.dataView));
         for (const hit of out.hits) {
             const el = hit.toggle && hit.prim < drawn.length ? ownElement(drawn[hit.prim]) : null;
             if (!el) {

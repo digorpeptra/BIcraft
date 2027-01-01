@@ -14,6 +14,7 @@
 //! renderer leaves them out). The matrix holds every row of the visual, those its data does not
 //! write too ([`Every`]), eight bytes a cell (`preview_viscalc_cells.rs`).
 
+use bicraft_model::NameCase;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -1727,7 +1728,7 @@ impl<'m> Eval<'m> {
             Expr::Str { value, .. } => Ok(V::Text(value.clone())),
             Expr::Date { .. } => unsupported("dates"),
             Expr::Bool { value, .. } => Ok(V::Bool(*value)),
-            Expr::Name { name, .. } => match env.iter().rev().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            Expr::Name { name, .. } => match env.iter().rev().find(|(n, _)| n.same_name(name)) {
                 Some((_, Val::Scalar(v))) => Ok(v.clone()),
                 Some((_, Val::Table(_))) => unsupported(format!("table variable {name} used as a value")),
                 None => unsupported(format!("`{name}` as a value")),
@@ -1828,7 +1829,7 @@ impl<'m> Eval<'m> {
             return unsupported("the expression nests too deeply");
         }
         match e {
-            Expr::Name { name, .. } => match env.iter().rev().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            Expr::Name { name, .. } => match env.iter().rev().find(|(n, _)| n.same_name(name)) {
                 Some((_, Val::Table(t))) => Ok(t.clone()),
                 _ => unsupported(format!("`{name}` as a table")),
             },
@@ -3006,7 +3007,7 @@ fn evaluate(m: &mut Matrix, calcs: &[Calc], evaluator: &mut dyn Evaluator) -> (R
             rs.iter().any(|r| {
                 calcs
                     .iter()
-                    .position(|x| x.name.eq_ignore_ascii_case(r))
+                    .position(|x| x.name.same_name(r))
                     .is_some_and(|j| out.get(j).is_some_and(Result::is_err))
             })
         });

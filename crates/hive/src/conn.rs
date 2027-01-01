@@ -419,7 +419,7 @@ impl Conn {
                     io.read_exact(&mut len).map_err(|e| wire::io_error(p, &e))?;
                     let n = u32::from_be_bytes(len) as usize;
                     if n > max {
-                        return Err(wire::protocol(
+                        return Err(wire::stopped(
                             p,
                             format!("a reply of {n} bytes, more than the {max} allowed"),
                         ));

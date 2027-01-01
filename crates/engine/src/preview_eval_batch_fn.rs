@@ -1,4 +1,4 @@
-//! The scalar functions of the plan by blocks (`docs/dev/batch-evaluation.md`): each a function of values that
+//! The scalar functions of the plan by blocks (`docs/dev/engine.md`, "Add a function"): each a function of values that
 //! any thread may call, made of the evaluator's own. One not listed here is asked of the evaluator itself,
 //! once for each different value ([`bridged`]).
 //!
@@ -38,6 +38,8 @@ pub(super) struct Known {
     pub(super) convert: &'static Locale,
     /// `INT`, the same wherever a question has it ([`Known::is_int`]).
     pub(super) int: Kernel,
+    /// [`as_currency`], the same wherever a question has it ([`Known::is_amount`]).
+    pub(super) amount: Kernel,
     pub(super) keys: Arc<TextStorage>,
 }
 
@@ -194,6 +196,11 @@ impl Known {
     /// Whether `k` is `INT`.
     pub(super) fn is_int(&self, k: &Kernel) -> bool {
         is_one(k, &self.int)
+    }
+
+    /// Whether `k` is [`as_currency`].
+    pub(super) fn is_amount(&self, k: &Kernel) -> bool {
+        is_one(k, &self.amount)
     }
 }
 

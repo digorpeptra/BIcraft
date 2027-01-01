@@ -23,17 +23,15 @@ use super::run::bridge::{WAY, Way};
 use super::run::expressions::expression_hits;
 use super::run::onepass::{OFF, PASSES};
 use super::run::{single_hits, way_hits};
-use super::{LAST, LATE, ON, own_types};
+use super::{LAST, LATE, own_types};
 use crate::Session;
 
 /// The answer of the plan, and why it was left to the evaluator when it was.
 pub(super) fn by_blocks(s: &mut Session, q: &str) -> (Answer, Option<String>) {
-    ON.with(|o| o.set(true));
     super::super::limits::LOW.with(|l| l.set(true));
     LAST.with(|l| *l.borrow_mut() = Some("not asked".into()));
     let a = evaluate(s, q, true);
     super::super::limits::LOW.with(|l| l.set(false));
-    ON.with(|o| o.set(false));
     // (one that is not valid is told so before anybody evaluates it)
     let invalid = matches!(&a, Err(e) if e.starts_with("the query is not valid"));
     (a, LAST.with(|l| l.borrow().clone()).filter(|_| !invalid))
@@ -41,18 +39,13 @@ pub(super) fn by_blocks(s: &mut Session, q: &str) -> (Answer, Option<String>) {
 
 /// `f`, asked of the plan under the limits that ship.
 pub(super) fn within_the_plan<R>(f: impl FnOnce() -> R) -> R {
-    ON.with(|o| o.set(true));
-    let made = f();
-    ON.with(|o| o.set(false));
-    made
+    f()
 }
 
 /// The same on a session that others ask at the same time.
 pub(super) fn by_blocks_shared(s: &Session, q: &str) -> Answer {
-    ON.with(|o| o.set(true));
     let p = serde_json::json!({"query": q, "max_rows": 1_000_000, "timeout_ms": 600_000});
     let a = super::super::query::without_time_budget(|| s.execute_shared("dax.evaluate", &p, None));
-    ON.with(|o| o.set(false));
     a.map(|mut v| {
         if let Some(o) = v.as_object_mut() {
             o.remove("elapsed_ms");
@@ -2351,16 +2344,6 @@ pub(super) const EVERY: &[Family] = &[
     ("kept", kept_rows),
 ];
 
-/// Who answers a question of large tables.
-#[derive(Clone, Copy, PartialEq)]
-enum By {
-    Blocks,
-    /// The engine as it is.
-    Present,
-    /// The general evaluator.
-    Reference,
-}
-
 /// Whether the tests that count which way answers may: a way is chosen by size, and theirs are the sizes the tests lower, over small
 /// tables. With others the answers alone are compared.
 pub(super) fn ways_are_counted() -> bool {
@@ -2371,13 +2354,11 @@ pub(super) fn ways_are_counted() -> bool {
 const SECONDS: u64 = 20;
 
 /// The answer to `q` within [`SECONDS`].
-fn within_seconds(s: &mut Session, q: &str, by: By) -> Answer {
+fn within_seconds(s: &mut Session, q: &str, plan: bool) -> Answer {
     let p = serde_json::json!({"query": q, "max_rows": 1_000_000, "timeout_ms": SECONDS * 1_000});
-    ON.with(|o| o.set(by == By::Blocks));
-    super::super::set_storage_engine(by != By::Reference);
+    super::super::set_storage_engine(plan);
     let a = s.execute("dax.evaluate", &p);
     super::super::set_storage_engine(true);
-    ON.with(|o| o.set(false));
     a.map(|mut v| {
         if let Some(o) = v.as_object_mut() {
             o.remove("elapsed_ms");
@@ -2387,7 +2368,7 @@ fn within_seconds(s: &mut Session, q: &str, by: By) -> Answer {
 }
 
 fn reference_within(s: &mut Session, q: &str) -> Answer {
-    let a = super::super::query::with_work_budget(1_000_000_000, || within_seconds(s, q, By::Reference));
+    let a = super::super::query::with_work_budget(1_000_000_000, || within_seconds(s, q, false));
     crate::preview::compress_again(s);
     a
 }
@@ -2419,7 +2400,6 @@ pub(super) fn compared(model: fn(&mut Rng) -> Data, families: &[Family]) {
     // (over rows that cross the program's own sizes, a question may join each of its cells with every row, whoever answers)
     let large = var("BICRAFT_FUZZ_ROWS", 0) > 0;
     let mut out_of_time = 0usize;
-    let mut beside = 0usize;
     // (without the pass, for what it changes in what is left)
     OFF.with(|o| o.set(var("BICRAFT_FUZZ_NO_PASS", 0) == 1));
     single_hits();
@@ -2447,7 +2427,7 @@ pub(super) fn compared(model: fn(&mut Rng) -> Data, families: &[Family]) {
                 capped(&mut s, cap);
             }
             let (got, why) = match large {
-                true => (within_seconds(&mut s, &q, By::Blocks), None),
+                true => (within_seconds(&mut s, &q, true), None),
                 false => by_blocks(&mut s, &q),
             };
             if large && over_time(&got) {
@@ -2484,17 +2464,6 @@ pub(super) fn compared(model: fn(&mut Rng) -> Data, families: &[Family]) {
             };
             if unanswered(&reference) || large && (over_time(&reference) || gave_up(&reference)) {
                 count[2] += 1;
-                // (the engine as it is says less than the reference, and something still)
-                if large {
-                    let as_it_is = within_seconds(&mut s, &q, By::Present);
-                    if !over_time(&as_it_is) && !as_the_reference(&as_it_is, &got, q.contains("ORDER BY")) {
-                        let (want, got) = apart(&as_it_is, &got, EXACT);
-                        println!(
-                            "beside the engine as it is, seed {seed} query {i} ({family})\n  {q}\n  it is {want}\n  got   {got}"
-                        );
-                        beside += 1;
-                    }
-                }
                 continue;
             }
             if !as_the_reference(&reference, &got, q.contains("ORDER BY")) {
@@ -2522,9 +2491,7 @@ pub(super) fn compared(model: fn(&mut Rng) -> Data, families: &[Family]) {
         }
     }
     if large {
-        println!(
-            "out of time: {out_of_time}; not as the engine as it is, where the reference has no answer: {beside}"
-        );
+        println!("out of time: {out_of_time}");
     }
     if cap > 0 {
         println!("refused under {cap} bytes: {unfit}");
@@ -2901,7 +2868,7 @@ fn lists_and_pages_are_found_by_the_store() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The time of each question of a file by the general evaluator, by the engine as it is and by the plan, caches
+/// The time of each question of a file by the judge and by the plan, caches
 /// emptied before each: `BICRAFT_MICRO_FILE` (a `.pbix`), `BICRAFT_MICRO_QUESTIONS` (a JSON list of `id` and
 /// `dax`), built with `BICRAFT_REAL_LIMITS=1`; `BICRAFT_MICRO_SECONDS` bounds each answer.
 #[test]
@@ -2919,15 +2886,13 @@ fn batch_micro() {
     let seconds = var("BICRAFT_MICRO_SECONDS", 30);
     for q in questions.as_array().unwrap() {
         let mut times = Vec::new();
-        for way in ["evaluator", "present", "plan"] {
+        for way in ["judge", "plan"] {
             let mut ask = || {
                 s.execute("dax.clear_cache", &serde_json::json!({})).unwrap();
-                super::super::set_storage_engine(way != "evaluator");
-                ON.with(|o| o.set(way == "plan"));
+                super::super::set_storage_engine(way != "judge");
                 let start = std::time::Instant::now();
                 let p = serde_json::json!({"query": q["dax"], "max_rows": 1_000_000, "timeout_ms": seconds * 1_000});
                 let r = s.execute("dax.evaluate", &p);
-                ON.with(|o| o.set(false));
                 super::super::set_storage_engine(true);
                 (start.elapsed().as_secs_f64() * 1e3, r.is_ok())
             };

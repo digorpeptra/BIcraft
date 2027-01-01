@@ -1,4 +1,4 @@
-//! Members folded for the plan by blocks (`docs/dev/batch-evaluation.md`, "Folds by algebra"): what each member
+//! Members folded for the plan by blocks (`docs/dev/engine.md`, "Folds over members"): what each member
 //! gives is a function of a few aggregations of its rows, computed group by group of the store's own scans and
 //! folded by cell at once, so that no list of the pairs of a cell and a member is made.
 //!

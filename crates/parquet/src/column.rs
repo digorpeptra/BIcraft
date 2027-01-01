@@ -267,23 +267,26 @@ fn bad(what: &str) -> Error {
     Error::Malformed(what.to_string())
 }
 
-const MS_PER_DAY: i64 = 86_400_000;
+const TICKS_PER_DAY: i64 = 864_000_000_000;
+/// The ticks of a thousandth of a second.
+pub(crate) const TICKS_PER_MS: i64 = 10_000;
 
+/// `v` of this unit in ticks of 100 ns, rounded down; one past what they hold is the last there is, which no date is.
 #[inline]
-pub(crate) fn to_millis(v: i64, unit: Unit) -> i64 {
+pub(crate) fn to_ticks(v: i64, unit: Unit) -> i64 {
     match unit {
-        Unit::Millis => v,
-        Unit::Micros => v.div_euclid(1000),
-        Unit::Nanos => v.div_euclid(1_000_000),
+        Unit::Millis => v.saturating_mul(TICKS_PER_MS),
+        Unit::Micros => v.saturating_mul(10),
+        Unit::Nanos => v.div_euclid(100),
     }
 }
 
 pub(crate) fn time(v: i64, unit: Unit) -> Result<Value> {
-    let ms = to_millis(v, unit);
-    if !(0..MS_PER_DAY).contains(&ms) {
+    let ticks = to_ticks(v, unit);
+    if !(0..TICKS_PER_DAY).contains(&ticks) {
         return Err(bad("a time of day out of range"));
     }
-    Ok(Value::Time(ms))
+    Ok(Value::Time(ticks))
 }
 
 /// A half-precision number (IEEE 754 `binary16`), the low byte first; `None` for another length.
@@ -338,11 +341,10 @@ pub(crate) fn int96(b: &[u8; 12]) -> Result<Value> {
     let nanos = i64::from_le_bytes(nanos.try_into().map_err(|_| bad("bad INT96"))?);
     let day = i64::from(u32::from_le_bytes(day.try_into().map_err(|_| bad("bad INT96"))?));
     // Julian day 2440588 is 1970-01-01
-    (day - 2_440_588)
-        .checked_mul(MS_PER_DAY)
-        .and_then(|d| d.checked_add(nanos.div_euclid(1_000_000)))
-        .map(Value::Timestamp)
-        .ok_or_else(|| bad("an INT96 timestamp out of range"))
+    let ticks = (day - 2_440_588)
+        .saturating_mul(TICKS_PER_DAY)
+        .saturating_add(nanos.div_euclid(100));
+    Ok(Value::Timestamp(ticks))
 }
 
 /// Converts decoded physical values.
@@ -402,7 +404,7 @@ pub fn convert(p: Phys, c: Conv, budget: &mut Budget) -> Result<Vec<Value>> {
         Conv::Time(u) => ints(p)?.into_iter().map(|v| time(v, u)).collect::<Result<_>>()?,
         Conv::Timestamp(u) => ints(p)?
             .into_iter()
-            .map(|v| Value::Timestamp(to_millis(v, u)))
+            .map(|v| Value::Timestamp(to_ticks(v, u)))
             .collect(),
         Conv::Int96 => match p {
             Phys::I96(v) => v.iter().map(int96).collect::<Result<_>>()?,

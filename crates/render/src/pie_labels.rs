@@ -1,5 +1,5 @@
 //! Outside data labels of pies and donuts under the Fluent 2 base theme, placed as Power BI
-//! Desktop 2.161.732.0 placed them on our synthetic pies (docs/dev/render.md "Pie and donut labels",
+//! Desktop 2.161.732.0 placed them on our synthetic pies (docs/dev/render.md "Pie and donut, and their labels",
 //! `tests/desktop/rendertest.json` `fluent2_layout.pie_labels`): a leader from just outside the
 //! arc, bent outward and then run across, the text after it; a label that does not fit at its
 //! slice's middle moves a quarter of the slice along, wraps onto two lines, is cut with "…" at the
@@ -39,6 +39,8 @@ pub(crate) struct SliceLabel {
     pub l2: String,
     pub a0: f32,
     pub da: f32,
+    /// The label's own colour (a rule's, or its category's).
+    pub color: Option<Rgb>,
 }
 
 /// The pie's centre and radius and the box its labels stay in.
@@ -58,6 +60,7 @@ pub(crate) struct Plot {
 pub(crate) struct Placed {
     pub angle: f32,
     pub lines: Vec<String>,
+    pub color: Option<Rgb>,
     pub right: bool,
     /// The text box: left, top, right, bottom.
     pub bx: (f32, f32, f32, f32),
@@ -178,6 +181,7 @@ pub(crate) fn place(
             let lines = forms.get(fi).cloned().unwrap_or_default();
             placed.push(Placed {
                 angle,
+                color: l.color,
                 lines,
                 right,
                 bx,
@@ -203,6 +207,7 @@ pub(crate) fn place(
                     best_room = room;
                     best = Some(Placed {
                         angle,
+                        color: l.color,
                         lines,
                         right,
                         bx,
@@ -251,7 +256,7 @@ pub(crate) fn draw(
             }
             cv.text(
                 ctx.fonts,
-                &Text::new(t, face.clone(), color)
+                &Text::new(t, face.clone(), l.color.unwrap_or(color))
                     .anchor(anchor)
                     .base(Base::Central),
                 x,
@@ -277,6 +282,7 @@ pub(crate) const INSIDE_BOX: (Rgb, f32) = (Rgb(0xE6, 0xE6, 0xE6), 0.5);
 /// bottom).
 #[derive(Clone, Debug)]
 pub(crate) struct InsidePlaced {
+    pub color: Option<Rgb>,
     pub lines: Vec<(String, f32, f32)>,
     pub bx: (f32, f32, f32, f32),
 }
@@ -331,7 +337,11 @@ pub(crate) fn place_inside(
             .iter()
             .all(|q| bx.2 <= q.bx.0 || bx.0 >= q.bx.2 || bx.3 <= q.bx.1 || bx.1 >= q.bx.3);
         if n > 0 && free && lines.iter().all(|t| !t.0.is_empty() && t.0 != "…") {
-            placed.push(InsidePlaced { lines, bx });
+            placed.push(InsidePlaced {
+                color: l.color,
+                lines,
+                bx,
+            });
         } else {
             out.push(i);
         }
@@ -355,7 +365,7 @@ pub(crate) fn draw_inside(cv: &mut Canvas, ctx: &Ctx<'_>, placed: &[InsidePlaced
         for (t, x, y) in &l.lines {
             cv.text(
                 ctx.fonts,
-                &Text::new(t, face.clone(), color)
+                &Text::new(t, face.clone(), l.color.unwrap_or(color))
                     .anchor(Anchor::Middle)
                     .base(Base::Central),
                 *x,
@@ -407,6 +417,7 @@ mod tests {
                 l2: s["l2"].as_str().unwrap().into(),
                 a0: a,
                 da,
+                color: None,
             });
             a += da;
         }
@@ -505,6 +516,7 @@ mod tests {
                     l2: format!("1,234K ({:.2}%)", s * 100.0),
                     a0: a,
                     da,
+                    color: None,
                 };
                 a += da;
                 l
@@ -586,6 +598,7 @@ mod tests {
                         l2: s[2].as_str().unwrap().into(),
                         a0: a,
                         da,
+                        color: None,
                     };
                     a += da;
                     l

@@ -1022,6 +1022,11 @@ impl CodedColumn {
         self.codes.extend_from_blocks(blocks, self.distinct_len(), run)
     }
 
+    /// The codes of the rows, which are then to be given again: each distinct value is one of some row's.
+    pub(crate) fn take_codes(&mut self) -> Codes {
+        std::mem::take(&mut self.codes)
+    }
+
     /// Appends rows whose texts come after `held` others: 0 for a blank, else 1 + the place among them.
     pub(crate) fn add_codes_from(&mut self, codes: &[u32], held: u32) {
         let of = |code: u32| if code == 0 { 0 } else { code.saturating_add(held) };
@@ -1385,20 +1390,39 @@ impl CodedColumn {
 
     /// Rows `start..end`, as a column of their own (its distinct values those of these rows).
     pub fn range(&self, start: usize, end: usize) -> Option<CodedColumn> {
-        let codes = self.codes.range(start, end)?;
-        let mut remap: Vec<u32> = vec![NONE; self.distinct_len()];
-        if let Some(r) = remap.first_mut() {
-            *r = 0;
+        let rows = self.codes.range(start, end)?;
+        // (the values are told apart already: each takes the next code when a row first has it)
+        let mut places: Vec<u32> = vec![NONE; self.distinct_len()];
+        if let Some(blank) = places.first_mut() {
+            *blank = 0;
         }
-        let mut out = CodedColumn::with_capacity(codes.len());
-        for c in codes {
-            let slot = remap.get_mut(c as usize)?;
+        let mut met: Vec<u32> = Vec::new();
+        let mut codes = Codes::with_capacity(rows.len());
+        for c in rows {
+            let slot = places.get_mut(c as usize)?;
             if *slot == NONE {
-                let v = self.value(c)?;
-                *slot = out.code_of_ref(v).ok()?;
+                met.push(c);
+                *slot = u32::try_from(met.len()).ok()?;
             }
-            out.codes.push(*slot);
+            codes.push(*slot);
         }
+        let mut out = CodedColumn::default();
+        if let Some(numbers) = self.numbers() {
+            let number = |c: &u32| numbers.numbers().get((*c as usize).checked_sub(1)?).copied();
+            let some = met.iter().map(number).collect::<Option<Vec<_>>>()?;
+            out.values = Distinct::from(NumberPool::of_bytes(numbers.kind(), some));
+        } else if let Some(pool) = self.pool().filter(|_| met.len() > crate::growing::MANY.get()) {
+            out.set_pool(pool.some(met.iter().map(|c| (*c as usize).saturating_sub(1)))?);
+        } else {
+            for c in met {
+                let v = CellValue::from(self.value(c)?);
+                if let CellValue::Text(s) = &v {
+                    out.text = out.text.saturating_add(s.capacity());
+                }
+                out.add_numbered(v);
+            }
+        }
+        out.codes = codes;
         Some(out)
     }
 

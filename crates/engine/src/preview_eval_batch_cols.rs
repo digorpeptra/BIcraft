@@ -1,4 +1,5 @@
-//! The columns of the plan by blocks (`docs/dev/batch-evaluation.md`): values held once for each different one
+//! The columns of the plan by blocks (`docs/dev/engine.md`, "Columns and exact sums"): values held once for each
+//! different one
 //! while they can be, else as arrays, with marks for the rows whose value is an error; functions of them,
 //! the numbers of their groups and the places of their order.
 //!
@@ -28,9 +29,8 @@ pub(super) type Codes = Arc<Vec<u32>>;
 #[path = "preview_eval_batch_errors.rs"]
 mod errors;
 
-pub(super) use errors::{
-    Errors, Listing, Wrong, carried, caught, either, joined as joined_errors, of_measure,
-};
+pub(super) use errors::{Errors, Listing, caught, either, joined as joined_errors, of_measure};
+pub(in super::super) use errors::{Wrong, carried};
 
 /// The arguments of a function in one row: values, or why there is none. A function that does not read one is not
 /// given its error.

@@ -14,7 +14,7 @@
 //! Vertica row description is read as the PostgreSQL types whose text values read the same, so
 //! the rest of the module serves both.
 
-use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue, ValueWriter};
+use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue, ValueWriter, ticks_below};
 use bicraft_locale::calendar::civil_from_days;
 
 /// Object ids of the built-in types BIcraft reads.
@@ -208,6 +208,11 @@ fn split_micros(us: i64) -> Result<(RemoteValue, u32), String> {
     Ok((date_of_days(days)?, millis))
 }
 
+/// The ticks of 100 ns that `us` microseconds have below their millisecond.
+pub(crate) fn below(us: i64) -> u16 {
+    u16::try_from(us.rem_euclid(1000) * 10).unwrap_or(0)
+}
+
 fn date_time(us: i64) -> Result<RemoteValue, String> {
     let (date, millis) = split_micros(us)?;
     let RemoteValue::Date { year, month, day } = date else {
@@ -218,7 +223,8 @@ fn date_time(us: i64) -> Result<RemoteValue, String> {
         month,
         day,
         millis,
-    })
+    }
+    .finer(below(us)))
 }
 
 fn with_zone(v: RemoteValue, offset_minutes: i16) -> RemoteValue {
@@ -234,6 +240,11 @@ fn with_zone(v: RemoteValue, offset_minutes: i16) -> RemoteValue {
             day,
             millis,
             offset_minutes,
+        },
+        RemoteValue::Ticks { date, ticks, .. } => RemoteValue::Ticks {
+            date,
+            ticks,
+            offset_minutes: Some(offset_minutes),
         },
         other => other,
     }
@@ -428,9 +439,9 @@ fn decode_binary(
                 return Err(format!("a time of {us} microseconds"));
             }
             // 24:00:00 is a valid PostgreSQL time; M's day ends just before it
-            let millis =
-                u32::try_from((us / 1000).min(86_399_999)).map_err(|_| "a time out of range".to_string())?;
-            RemoteValue::Time { millis }
+            let us = if us == MICROS_PER_DAY { us - 1000 } else { us };
+            let millis = u32::try_from(us / 1000).map_err(|_| "a time out of range".to_string())?;
+            RemoteValue::Time { millis }.finer(below(us))
         }
         TIMESTAMP => {
             let us = i64::from_be_bytes(fixed(b, "timestamp")?);
@@ -503,6 +514,11 @@ fn parse_time(t: &str) -> Option<u32> {
     Some((h * 3_600_000 + m * 60_000 + sec * 1000 + ms).min(86_399_999))
 }
 
+/// The digits below the millisecond of a time as [`parse_time`] reads it, which has none at the end of the day.
+fn below_text(t: &str) -> u16 {
+    if t.starts_with("24") { 0 } else { ticks_below(t) }
+}
+
 /// A UTC offset `+HH[:MM[:SS]]` → minutes.
 fn parse_offset(t: &str) -> Option<i16> {
     let (sign, rest) = match t.split_at_checked(1)? {
@@ -543,7 +559,7 @@ fn parse_timestamp(t: &str, zoned: bool) -> Option<RemoteValue> {
         return None;
     };
     let millis = parse_time(time)?;
-    Some(if zoned {
+    let whole = if zoned {
         RemoteValue::DateTimeZone {
             year,
             month,
@@ -558,7 +574,8 @@ fn parse_timestamp(t: &str, zoned: bool) -> Option<RemoteValue> {
             day,
             millis,
         }
-    })
+    };
+    Some(whole.finer(below_text(time)))
 }
 
 fn hex_bytes(t: &str) -> Option<Vec<u8>> {
@@ -627,7 +644,8 @@ fn decode_text(type_oid: u32, t: &str, out: &mut dyn ValueWriter) -> Result<(), 
         DATE => parse_date(t).ok_or_else(bad)?,
         TIME => RemoteValue::Time {
             millis: parse_time(t).ok_or_else(bad)?,
-        },
+        }
+        .finer(below_text(t)),
         TIMESTAMP => parse_timestamp(t, false).ok_or_else(bad)?,
         TIMESTAMPTZ => parse_timestamp(t, true).ok_or_else(bad)?,
         BYTEA => RemoteValue::Binary(hex_bytes(t).ok_or_else(bad)?),
@@ -734,6 +752,7 @@ mod tests {
                 millis: 49_530_123,
                 offset_minutes: 0
             }
+            .finer(4560)
         );
         // before 2000: the day below, the time of day positive
         assert_eq!(
@@ -744,6 +763,7 @@ mod tests {
                 day: 31,
                 millis: 86_399_999
             }
+            .finer(9990)
         );
         assert!(decode(oid::TIMESTAMP, 1, &i64::MAX.to_be_bytes()).is_err());
         assert!(decode(oid::TIMESTAMP, 1, &[1, 2, 3]).is_err());
@@ -787,7 +807,7 @@ mod tests {
             }
         );
         assert_eq!(
-            t(oid::TIMESTAMPTZ, "2026-12-02 01:00:00-08").unwrap(),
+            t(oid::TIMESTAMPTZ, "2026-12-02 01:00:00.000123-08").unwrap(),
             RemoteValue::DateTimeZone {
                 year: 2026,
                 month: 12,
@@ -795,6 +815,7 @@ mod tests {
                 millis: 3_600_000,
                 offset_minutes: -480
             }
+            .finer(1230)
         );
         assert_eq!(
             t(oid::TIME, "24:00:00").unwrap(),

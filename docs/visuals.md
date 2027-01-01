@@ -19,7 +19,7 @@ download a file, import it, and the visual joins the others in the Visualization
 | [BIcraft Marimekko](#bicraft-marimekko) | Shows two shares at once: each column is as wide as its part of the total and is split by a second column. |
 | [BIcraft Calendar Heatmap](#bicraft-calendar-heatmap) | Colours each day of the year by its value, so busy days, quiet weeks and seasons stand out. |
 | [BIcraft Sankey](#bicraft-sankey) | Shows how amounts flow from one step to the next, with ribbons as wide as the amount. |
-| [BIcraft Scatter+](#bicraft-scatter) | Compares two measures for many items, up to 10,000 points, and shows density when the points are too many to tell apart. |
+| [BIcraft Scatter+](#bicraft-scatter) | Compares two measures for many items: a point each up to 10,000, and a heat map of more, however many they are. |
 | [BIcraft Line / Area+](#bicraft-line--area) | Draws values over time as lines or areas, with limits, a forecast part and the names at the end of the lines. |
 | [BIcraft Waterfall+](#bicraft-waterfall) | Explains how a total is reached, step by step, with subtotals and a target. |
 | [BIcraft Gauge / KPI+](#bicraft-gauge--kpi) | Shows one key figure against its target, as a dial, a bar or a card with its trend. |
@@ -72,6 +72,33 @@ theme holds: colours, fonts and background.
 
 **Format › Lay out by hand** moves and sizes a visual's title, legend and chart, with the mouse, a finger or the arrows; the Format pane
 takes exact numbers. **Same chart zone** lines up the axes of the charts you selected.
+
+## A colour for each name
+
+Give North its orange once, and it keeps it: whatever the filter, the order or the page's selection. In the Format pane, **Fill › Colors by name** takes
+a list such as `North = #D9820B; South = #117568`. It names the series, groups or categories a visual tells apart by colour: the lines, the parts of a ring, the
+segments of a Marimekko, the groups of a Scatter+ or a map, the sets of a Venn diagram, the nodes of a Sankey, the steps of a waterfall, the branches of
+an organization chart, the marks of a Spec visual. Capital and small letters are the same.
+
+## Bring a report's visuals to the newest version
+
+A report carries its visuals, and Power BI draws with the ones it carries. An option that came later has no effect until they are updated: the Format pane
+says so above the options, and **Update BIcraft's visuals** (also in **Insert › More visuals**) brings every BIcraft visual of the report to the version of your BIcraft.
+Your settings stay; the look may change, since a version can draw differently by default. **Undo** takes it back.
+
+## A small motif on a colour
+
+Keep plain colours and let a small icon, or your logo, come back over them: a sun on Solar, a cup on Coffee.
+
+![A ring whose parts have a wind turbine, a sun, a drop and a flame, columns with a logo and a Marimekko with a cup, a leaf and a slice of cake](images/visuals/motifs.png)
+
+1. Select the visual, then **Format › Visual › Fill**, and choose **Small motif on the color** as the fill.
+2. Beside **Motifs**, choose an icon, or a file for your logo; **+** adds one for the next colour. **One for each value** finds an icon by the words of your values.
+3. Set the size, the space, the rows and the turn if you wish. The ink is the one that reads best on each colour, and just strong enough to be seen; you can
+   choose white, dark, a lighter or a darker tone, or a colour of yours, and its strength.
+
+**Background and lines** has the same settings for the ground of the visual, or of its chart alone. A motif stops around the figures written in a mark, and every name keeps its contrast.
+[Every setting](formats/visual-identity.md#a-small-motif-on-a-colour).
 
 ## Add one to a report
 
@@ -348,7 +375,7 @@ Shows how amounts flow from one step to the next, with ribbons as wide as the am
 
 ## BIcraft Scatter+
 
-Compares two measures for many items, up to 10,000 points, and shows density when the points are too many to tell apart.
+Compares two measures for many items: a point each up to 10,000, and a heat map of more, however many they are.
 
 ![BIcraft Scatter+: “Rain keeps a third of the riders at home”. A dot for each day of the year: rides and temperature](images/visuals/BIcraft-ScatterPlus.png)
 
@@ -365,7 +392,11 @@ Compares two measures for many items, up to 10,000 points, and shows density whe
 | Y thresholds | measure | where they are cut up the chart, one number for the whole chart (optional) |
 | Tooltips | measure | more values in the tooltip (optional) |
 
-**Main options:** density view with the scale of its colours, histograms or boxes along the axes, trend line, four named quadrants, zones coloured by thresholds, labels on the top points.
+**Main options:** points or a heat map with the scale of its colours, histograms or boxes along the axes, trend line, four named quadrants, zones coloured by thresholds, labels on the top points.
+
+**Many points:** past 10,000 the chart turns into a heat map by itself, since more points cannot be told apart. Each cell says how many points it holds and where they are; click it to select them all. Points far from the others stay points, so that you still see them.
+**Show the points**, under the chart, draws them one by one until you close the report; Format › Drawing keeps that choice, or the heat map, for good. Averages, thresholds, shares and the trend line are always those of every point.
+Power BI's own scatter chart does the same in BIcraft, where its Points card has the same choice. In Power BI, the visual is given 30,000 points at most, and says so when there are more.
 
 **Zones by thresholds:** switch on Threshold zones, then give up to four thresholds on each axis: a value, the average, the median, a percentile or a measure. Each zone has its colour, its name and its share of the points; click a name to select them.
 
@@ -497,6 +528,8 @@ With a category, each of its items has a card with all its figures; when the car
 
 **Main options:** cards per row, alignment, a title, the place of the labels, display units and decimals, fonts and colours, reading direction (**Style** card).
 
+**A colour by a measure:** **Cards › Color of the value** takes a colour, or a measure that gives one: red under the target, green above. With a category, each card has its own.
+
 **Cards as a ranking:** switch on the **Ranking** card. Each item has a row with its rank, the places won or lost since the previous
 value, its figure and its gap to the first; the highest is first, or the lowest. Equal figures share a rank (`4=`), an item without a
 figure comes last without one. For the places, give **Previous value** a measure such as
@@ -542,6 +575,8 @@ Drag the edge of a header to change the widths. The picture shows it read from t
 
 The columns share the whole width (**Fill the width**, **Column widths** card).
 
+- **Values on rows** (**Values** card): the values stand one under the other in each row instead of side by side, which suits a statement with few columns and many figures. Bars in the cells need the values in columns.
+- **Width of the columns of a value** (**Column widths** card): `Sales = 120; Margin = 80` sets the columns of these values, in pixels; the others share what is left.
 - **Bars in the cells**: a bar beside the figures of one value, chosen by its name (the first value when none is given). Values under zero go the other way,
   in another colour.
 - **Line for each row**: put a date last in **Columns** and turn it on; the dates become one small line for each row, beside its total. Each line has its own

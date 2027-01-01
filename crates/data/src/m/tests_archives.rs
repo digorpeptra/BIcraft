@@ -392,7 +392,7 @@ fn fast(m: &str, opts: &SourceOptions) -> Option<TableData> {
     let one = super::fastcsv::try_load_into(&main, &mut interp, opts, Some(&mut sink), false);
     let read = match one {
         Some(read) => read,
-        None => super::fastcombine::try_load_into(&main, &mut interp, opts, Some(&mut sink), false)?,
+        None => super::fastcombine::try_load_into((m, &main), &mut interp, opts, Some(&mut sink), false)?,
     };
     read.unwrap();
     let mut all = chunks.remove(0).columns().to_vec();

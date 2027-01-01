@@ -540,6 +540,10 @@ pub(crate) fn asked_otherwise(held: &SemanticModel, now: &SemanticModel) -> Vec<
 
 /// The annotation of a table of a PBIX whose rows were read by other parameters or shared queries than the file
 /// has: the print of those, and when the rows were read. A later refresh by another program has another time.
+///
+/// Of the model itself, of a refreshed PBIX: which definition the rows of each import table were read by,
+/// `{table: [the print of its query and of what it reads, when they were read]}`. Written by a refresh only, so
+/// that a file saved after a parameter changed still says its rows are older.
 pub(crate) const READ_BY: &str = "BIcraft_RowsReadBy";
 
 /// The print and the time that `t` is marked with.

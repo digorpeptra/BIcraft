@@ -127,6 +127,7 @@ pub(super) fn drawn(h: &Harness<'_, App>, area: Rect) -> Vec<(Role, String, Rect
             let control = matches!(
                 role,
                 Role::Button
+                    | Role::Tab
                     | Role::CheckBox
                     | Role::RadioButton
                     | Role::Slider
@@ -454,6 +455,125 @@ fn a_swipe_turns_the_page_and_a_drag_down_scrolls_a_long_one() {
     finger(&mut h, pos2(200.0, 420.0), vec2(8.0, -100.0));
     let by = h.state().placed.unwrap().rect.min.y - top;
     assert!((by + 100.0).abs() < 3.0, "{by}");
+}
+
+/// A page thrown goes on after the finger, slower and slower, to its end at most; a finger that rested
+/// before it left throws nothing, one that comes down stops it and does nothing else, and nothing glides
+/// where the system asks for less motion.
+#[test]
+fn a_page_thrown_glides_on_until_it_is_stopped() {
+    let open = |less: bool| {
+        let mut h = reader((390.0, 500.0), with_layout);
+        h.state_mut().shell.less_motion = Some(Box::new(move || less));
+        steps(&mut h, 2);
+        h
+    };
+    let top = |h: &Harness<'_, App>| h.state().placed.unwrap().rect.min.y;
+    let throw = |h: &mut Harness<'_, App>, rests: bool| {
+        let from = pos2(200.0, 420.0);
+        quick_finger(h, from, true, false);
+        for k in 1..=4 {
+            h.event(touch(1, TouchPhase::Move, from - vec2(0.0, 15.0 * k as f32)));
+            h.event(Event::PointerMoved(from - vec2(0.0, 15.0 * k as f32)));
+            h.step();
+        }
+        if rests {
+            steps(h, 12);
+        }
+        let to = from - vec2(0.0, 60.0);
+        h.event(touch(1, TouchPhase::End, to));
+        h.event(button(to, false));
+        h.event(Event::PointerGone);
+        h.step();
+    };
+    let mut h = open(false);
+    let start = top(&h);
+    throw(&mut h, false);
+    let let_go = top(&h);
+    let mut ways = Vec::new();
+    for _ in 0..200 {
+        let was = top(&h);
+        h.step();
+        ways.push(was - top(&h));
+    }
+    let glided: f32 = ways.iter().sum();
+    assert!(glided > 60.0, "{glided} after {}", start - let_go);
+    assert!(ways[0] > ways[10] && ways.iter().all(|w| *w >= 0.0), "{ways:?}");
+    assert_eq!(ways.last(), Some(&0.0), "it never rests");
+    let foot = h.state().placed.unwrap().rect.max.y;
+    assert!(foot > 300.0, "past its end: {foot}");
+    // stopped by a finger, which opens nothing of what is under it
+    let mut h = open(false);
+    throw(&mut h, false);
+    steps(&mut h, 3);
+    quick_finger(&mut h, pos2(200.0, 250.0), true, true);
+    let at = top(&h);
+    steps(&mut h, 20);
+    assert_eq!(top(&h), at);
+    assert!(!crate::phone_visual::shown(h.state(), &h.ctx) && h.state().popup.is_none());
+    for (less, rests) in [(true, false), (false, true)] {
+        let mut h = open(less);
+        throw(&mut h, rests);
+        let at = top(&h);
+        steps(&mut h, 20);
+        assert_eq!(top(&h), at, "less {less}, rested {rests}");
+    }
+}
+
+/// On the page as on a computer, a finger that taps a visual finds its drill icons, each as large as a thumb,
+/// in sight and clear of its other header; they do what the small ones do.
+#[test]
+fn the_drill_icons_of_a_visual_tapped_are_for_a_thumb() {
+    use super::drill_ui_tests::drill_session;
+    let mut h = on_computers_page((390.0, 780.0), drill_session);
+    let page = h.state().placed.unwrap();
+    let snap = h.state().loaded.as_ref().unwrap().snap.clone();
+    let visuals = snap["report"]["pages"][0]["visuals"].as_array().unwrap().clone();
+    let chart = visuals.iter().find(|v| v["drill"].is_object()).unwrap();
+    let n = |k: &str| chart[k].as_f64().unwrap() as f32;
+    let at = page.rect.min + vec2(n("x") + 8.0, n("y") + n("height") - 6.0) * page.zoom;
+    assert!(h.query_by_label("Go to the next level").is_none());
+    finger(&mut h, at, Vec2::ZERO);
+    steps(&mut h, 3);
+    let whole = Rect::from_min_size(Pos2::ZERO, vec2(390.0, 780.0));
+    let all = drawn(&h, whole);
+    let icons: Vec<_> = all
+        .iter()
+        .filter(|(_, l, _)| {
+            [
+                "Drill up",
+                "Go to the next level",
+                "Expand all down one level",
+                "drill mode",
+            ]
+            .iter()
+            .any(|w| l.contains(w))
+        })
+        .cloned()
+        .collect();
+    assert!(icons.len() == 4, "{all:?}");
+    thumbs("the drill icons", &icons);
+    assert!(icons.iter().all(|(_, _, r)| whole.contains_rect(*r)), "{icons:?}");
+    let head = h
+        .query_all_by_label("More options")
+        .map(|n| n.rect())
+        .collect::<Vec<_>>();
+    assert!(
+        icons
+            .iter()
+            .all(|(_, _, r)| !head.iter().any(|x| x.shrink(1.0).intersects(*r))),
+        "{icons:?} {head:?}"
+    );
+    let next = icons.iter().find(|i| i.1 == "Go to the next level").unwrap();
+    finger(&mut h, next.2.center(), Vec2::ZERO);
+    wait(&mut h, "the next level", |h| {
+        let snap = &h.state().loaded.as_ref().unwrap().snap;
+        snap["report"]["pages"][0]["visuals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["drill"]["can_up"] == true)
+    });
 }
 
 // ----- the phone on its side -----

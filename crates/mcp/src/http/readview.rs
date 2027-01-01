@@ -1,4 +1,4 @@
-//! Read views: what readers see (docs/dev/auth.md, "Roles"; docs/dev/kubernetes.md, "Viewer").
+//! Read views: what readers see (docs/dev/auth.md, "What readers read"; docs/dev/web-deployment.md, "What readers read").
 //!
 //! A workspace has one editor session (its MCP calls, unsaved edits included). Readers must not
 //! see those edits, and a reader opening a file must not replace the editor's file (and its undo
@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use bicraft_engine::Session;
+use bicraft_engine::{LiveFor, Session};
 use serde_json::Value;
 
 use super::ops::Reopen;
@@ -48,6 +48,8 @@ use super::{Queued, SERVER_FAULT, State, WorkspaceError};
 pub(super) const COPY_IDLE: Duration = Duration::from_secs(600);
 /// How long a read waits for the editor session or a copy (a long tool call, a copy loading).
 const READ_WAIT: Duration = Duration::from_secs(60);
+/// How long live values that hold no more are answered once a long question kept them from being dropped.
+const LIVE_HELD: Duration = Duration::from_secs(5);
 /// How often a waiting read looks whether a refresh has started meanwhile.
 const REFRESH_POLL: Duration = Duration::from_millis(100);
 /// Files fingerprinted at most per file or project, and how deep.
@@ -65,6 +67,25 @@ pub(super) struct Revision {
     file: u64,
     /// The rows a project keeps beside it, refreshed or removed: a save does not write them.
     rows: u64,
+}
+
+/// When the workspace's files were last written, in disk generations.
+#[derive(Default)]
+struct Written {
+    files: HashMap<String, u64>,
+    /// The last write of a file that is not known, or not kept here.
+    anywhere: u64,
+}
+
+impl Written {
+    fn add(&mut self, path: Option<String>, generation: u64) {
+        match path.filter(|p| self.files.len() < MAX_FILE_REVISIONS || self.files.contains_key(p)) {
+            Some(path) => {
+                self.files.insert(path, generation);
+            }
+            None => self.anywhere = generation,
+        }
+    }
 }
 
 /// The file a session has open and the revision it read.
@@ -95,9 +116,13 @@ pub(super) struct Views {
     /// viewers' event streams wait on it.
     seq: Mutex<u64>,
     changed: Condvar,
+    /// Wakes the thread that serves the event streams.
+    bell: Arc<super::streams::Bell>,
     /// Bumped by every write to the workspace's files through the server (saves, uploads,
     /// deletions): copies loaded before are stale.
     disk_generation: AtomicU64,
+    /// The disk generation of each file's last write ([`Views::disk_changed`]).
+    written: Mutex<Written>,
     copies: Mutex<Vec<Arc<Copy>>>,
     /// The file each reader opened (`file.open` of a reader), by identity key.
     readers: Mutex<HashMap<String, (Reopen, u64)>>,
@@ -109,6 +134,8 @@ pub(super) struct Views {
     pub(super) assets: Mutex<HashMap<String, super::viewer::AssetMap>>,
     /// The views' last snapshots, serialized, answered again while nothing they show changed.
     pub(super) kept: Mutex<super::viewer::KeptSnapshots>,
+    /// The model as those snapshots describe it, for the pages that see the same.
+    pub(super) models: Mutex<super::viewer::KeptModels>,
     /// The files viewers' exports made, offered to the view that asked ([`super::viewer`]).
     pub(super) downloads: Mutex<Vec<super::viewer::Offered>>,
     /// The pages viewers asked for in high contrast lately, served to the view that asked
@@ -126,18 +153,21 @@ pub(super) struct Views {
 }
 
 impl Views {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(bell: Arc<super::streams::Bell>) -> Self {
         Self {
+            bell,
             control: std::sync::OnceLock::new(),
             seq: Mutex::new(0),
             changed: Condvar::new(),
             disk_generation: AtomicU64::new(0),
+            written: Mutex::new(Written::default()),
             copies: Mutex::new(Vec::new()),
             readers: Mutex::new(HashMap::new()),
             viewers: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
             assets: Mutex::new(HashMap::new()),
             kept: Mutex::new(super::viewer::KeptSnapshots::default()),
+            models: Mutex::new(super::viewer::KeptModels::default()),
             downloads: Mutex::new(Vec::new()),
             drawn: Mutex::new(Vec::new()),
             files: Mutex::new(HashMap::new()),
@@ -150,12 +180,28 @@ impl Views {
         let mut s = self.seq.lock().unwrap_or_else(|e| e.into_inner());
         *s = s.wrapping_add(1);
         self.changed.notify_all();
+        drop(s);
+        self.bell.ring();
     }
 
-    /// The workspace's files changed through the server: copies are stale, viewers refresh.
-    pub(super) fn disk_changed(&self) {
-        self.disk_generation.fetch_add(1, Ordering::SeqCst);
+    /// The workspace's files changed through the server, in the file `path` (`None`: it is not known
+    /// which): copies are stale, viewers refresh.
+    pub(super) fn disk_changed(&self, path: Option<String>) {
+        {
+            let mut written = self.written.lock().unwrap_or_else(|e| e.into_inner());
+            let generation = self
+                .disk_generation
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1);
+            written.add(path, generation);
+        }
         self.bump();
+    }
+
+    /// Whether the workspace file `path` may have been written since disk generation `since`.
+    pub(super) fn written_since(&self, path: &str, since: u64) -> bool {
+        let written = self.written.lock().unwrap_or_else(|e| e.into_inner());
+        written.anywhere > since || written.files.get(path).is_some_and(|at| *at > since)
     }
 
     /// The disk generation (bumped by [`Views::disk_changed`]).
@@ -269,8 +315,10 @@ impl Views {
 
     /// Wakes every waiting event stream (the server stops or drains).
     pub(super) fn wake(&self) {
-        let _g = self.seq.lock().unwrap_or_else(|e| e.into_inner());
+        let g = self.seq.lock().unwrap_or_else(|e| e.into_inner());
         self.changed.notify_all();
+        drop(g);
+        self.bell.ring();
     }
 
     /// The file reader `who` opened, if any.
@@ -412,7 +460,7 @@ impl State {
         let mut map = self.views.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(
             map.entry(id.to_string())
-                .or_insert_with(|| Arc::new(Views::new())),
+                .or_insert_with(|| Arc::new(Views::new(Arc::clone(&self.streams.bell)))),
         )
     }
 
@@ -437,10 +485,24 @@ impl State {
         let workspace = self.checkout(id, dir).map_err(workspace_error)?;
         let _queued = Queued(&workspace.pending);
         self.reopen_first(id, &workspace)?;
-        let session = workspace
-            .session
-            .read_within(Some(READ_WAIT), Some(&self.metrics.readers_waiting))
-            .map_err(|why| refused(why, "the workspace is busy with a tool call; try again"))?;
+        // (while the session is refreshed, its editors see what it was before)
+        let since = Instant::now();
+        let mut read_from = Arc::clone(&workspace);
+        let refreshed = || self.refresh_has_begun(&workspace);
+        let session = loop {
+            if let Some(before) = self.meanwhile(&workspace, dir) {
+                read_from = before;
+            }
+            let itself = Arc::ptr_eq(&read_from, &workspace);
+            let left = READ_WAIT.saturating_sub(since.elapsed());
+            let stop = || itself && refreshed();
+            let waiting = Some(&self.metrics.readers_waiting);
+            match read_from.session.read_unless(Some(left), waiting, &stop, None) {
+                Ok(session) => break session,
+                Err(Refused::Stopped) if !left.is_zero() => {}
+                Err(why) => return Err(refused(why, "the workspace is busy with a tool call; try again")),
+            }
+        };
         let _reading = self.metrics.reading();
         workspace.last_used.store(self.now_ms(), Ordering::SeqCst);
         let r = f(&session);
@@ -471,9 +533,51 @@ impl State {
         Ok(r)
     }
 
+    /// Drops the values `workspace`'s session queried live that hold no more, under `view` or for a question
+    /// (`Session::live_holds`): what is asked next reads its sources. Whether it did. It is alone for that moment, and does not
+    /// wait for it behind a long question: what was read before is then answered, with its time.
+    pub(super) fn renew_live(
+        &self,
+        workspace: &super::Workspace,
+        view: Option<&bicraft_engine::Interactions>,
+    ) -> bool {
+        let held = || workspace.live_held.lock().unwrap_or_else(|e| e.into_inner());
+        if !workspace.live.load(Ordering::SeqCst) || held().is_some_and(|t| t.elapsed() < LIVE_HELD) {
+            return false;
+        }
+        let who = view.map_or(LiveFor::Question, LiveFor::View);
+        let over = |s: &Session| s.live_holds(who) == Some(Duration::ZERO);
+        let due = workspace
+            .session
+            .read_within(Some(super::rwgate::PATIENCE), None)
+            .is_ok_and(|s| over(&s));
+        if !due {
+            return false;
+        }
+        match workspace.session.write_within(Some(super::rwgate::PATIENCE)) {
+            // (another request may have done it meanwhile)
+            Some(mut s) => s.renew_live(who),
+            None => {
+                *held() = Some(Instant::now());
+                false
+            }
+        }
+    }
+
+    /// [`State::renew_live`] of the session workspace `id` has open, if it has one, for a reader's question.
+    pub(super) fn renew_live_of(&self, id: &str) {
+        let Some(workspace) = self.checkout_open(id) else {
+            return;
+        };
+        let _queued = Queued(&workspace.pending);
+        if self.renew_live(&workspace, None) {
+            self.views(id).bump();
+        }
+    }
+
     /// Applies a pending reopen under the session's write side (before a read takes the read
     /// side): what a tool call does first.
-    fn reopen_first(&self, id: &str, workspace: &super::Workspace) -> Result<(), ViewError> {
+    pub(super) fn reopen_first(&self, id: &str, workspace: &super::Workspace) -> Result<(), ViewError> {
         let pending = workspace
             .reopen
             .lock()
@@ -512,8 +616,19 @@ impl State {
         let wanted: Option<Reopen> = {
             let workspace = self.checkout(id, dir).map_err(workspace_error)?;
             let _queued = Queued(&workspace.pending);
-            self.reopen_first(id, &workspace)?;
-            let entered = hold(&workspace, way, &self.metrics.readers_waiting)?;
+            let entered = loop {
+                self.reopen_first(id, &workspace)?;
+                let entered = hold(&workspace, way, &self.metrics.readers_waiting)?;
+                // (an upload that had it meanwhile left the new file to open)
+                let pending = workspace
+                    .reopen
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some();
+                if !pending || !matches!(entered, Entered::Session(_)) {
+                    break entered;
+                }
+            };
             let mut guard = match entered {
                 Entered::Session(g) => g,
                 Entered::Taken(open) => {
@@ -528,7 +643,7 @@ impl State {
             let session = guard.get();
             let open = Reopen::of(session);
             // (an editor's query and script tabs are unsaved text too)
-            let clean = !session.dirty && !session.report_dirty && !session.unsaved_tabs();
+            let clean = !session.holds_unsaved();
             let wanted = match target {
                 Target::Follow => open.clone(),
                 Target::File(spec) => Some(spec.clone()),
@@ -816,10 +931,14 @@ fn hold<'a>(
     };
     let taken = || {
         let refreshed = workspace.refreshing.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(open) = refreshed.as_ref() {
-            return Some(open.clone());
+        if let Some(refresh) = refreshed.as_ref() {
+            return Some(refresh.open.clone());
         }
         drop(refreshed);
+        // (nobody opens a file that is about to be replaced: they wait for the new one)
+        if workspace.replacing.load(Ordering::SeqCst) > 0 {
+            return None;
+        }
         if !matches!(way, Way::Aside) && !workspace.session.held_back() {
             return None;
         }

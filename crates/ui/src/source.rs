@@ -14,7 +14,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use serde_json::Value;
 
-/// Snapshot images by id (`docs/dev/view-snapshot.md`, "Images").
+/// Snapshot images by id (`docs/dev/interface.md`, "Images").
 pub type Assets = HashMap<String, Arc<[u8]>>;
 
 /// One snapshot of the open report, as the viewer receives it.
@@ -137,7 +137,7 @@ pub const NO_VIEW_EXPORT: &str =
 /// From the window to the worker.
 #[derive(Debug)]
 pub enum Request {
-    /// A `view.interact` action (`docs/dev/view-snapshot.md`, "Interactions").
+    /// A `view.interact` action (`docs/dev/interface.md`, "What a reader does on a page").
     Interact(Value),
     /// Run an engine command (`crates/engine/src/commands.rs`) on the source's session; the
     /// answer is [`Update::Ran`] with the same `tag`, then the next snapshot.
@@ -269,10 +269,19 @@ pub type Notify = Arc<dyn Fn() + Send + Sync>;
 /// The command a newer one replaces: it stops when nobody waits for its answer.
 const REPLACED: &str = "query.preview";
 
+/// The DAX query view's query: its Cancel stops that one, wherever it runs.
+const QUERY: &str = "dax.evaluate";
+
 /// Whether one may stop command `id` while it runs: it gets its own cancel flag when sent.
 fn stoppable(id: &str) -> bool {
-    id == REPLACED || crate::stop_ui::LONG.contains(&id)
+    is_read(id) || crate::stop_ui::LONG.contains(&id)
 }
+
+/// Whether what command `id` gives is of use to the window alone: it stops once the window has gone.
+fn is_read(id: &str) -> bool {
+    [REPLACED, QUERY].contains(&id)
+}
+
 /// Flags kept at most (a source that never runs its commands, the oldest dropped).
 const MAX_CALL_FLAGS: usize = 64;
 
@@ -366,7 +375,8 @@ impl Link {
 }
 
 /// A data source the shell drives itself instead of a worker thread: the browser shell
-/// (`apps/bicraft-web`, docs/dev/webui.md), where there are no threads and no blocking sockets. It is
+/// (`apps/bicraft-web`, docs/dev/interface.md, "Snapshots and commands"), where there are no threads and no blocking
+/// sockets. It is
 /// handed each request as the window sends it and answers through its [`Link`] (whose `requests`
 /// receiver it does not need).
 pub trait Driver {
@@ -468,7 +478,7 @@ impl Worker {
                 self.cancel.store(true, Ordering::SeqCst);
             }
             if stoppable(id) {
-                self.calls.open(*tag, id == REPLACED);
+                self.calls.open(*tag, is_read(id));
             }
         }
         if let Request::Export { tag, .. } = &r {
@@ -547,6 +557,7 @@ mod tests {
             (2, "query.preview"),
             (3, "model.summary"),
             (4, "file.save"),
+            (5, "dax.evaluate"),
         ];
         for (tag, id) in sent {
             w.send(Request::Command {
@@ -559,7 +570,7 @@ mod tests {
         assert_eq!(*stopped.lock().unwrap(), vec![1]);
         w.calls.done(1);
         drop(w);
-        assert_eq!(*stopped.lock().unwrap(), vec![1, 2]);
+        assert_eq!(*stopped.lock().unwrap(), vec![1, 2, 5]);
     }
 
     #[test]

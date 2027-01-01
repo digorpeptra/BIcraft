@@ -16,8 +16,7 @@
 //! made, and appears in no message, log or error.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, SendError};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -201,7 +200,8 @@ impl Client {
         }
     }
 
-    fn token(&self) -> Result<Token, ConnectError> {
+    /// The token the requests are signed with.
+    pub(crate) fn token(&self) -> Result<Token, ConnectError> {
         self.token.get(&self.host)
     }
 
@@ -497,6 +497,8 @@ impl Client {
         let columns = result_columns(&self.host, &done.resp)?;
         let rows = if is_arrow(&done.resp) {
             self.arrow_rows(&done, columns, max_rows, out)?
+        } else if let Some(files) = self.json_files(&done, max_rows)? {
+            self.json_files_rows(&done, &files, columns, max_rows, out)?
         } else {
             let rows = self.json_rows(&done, max_rows)?;
             let count = rows.len();
@@ -513,41 +515,19 @@ impl Client {
     /// its id comes.
     fn submit(self: &Arc<Self>, body: Value) -> Result<Value, Refusal> {
         const PATH: &str = "/api/2.0/sql/statements/";
-        if !deadline::may_end() {
-            return self.request(Method::Post, PATH, Some(&body));
-        }
-        deadline::check().map_err(|e| self.ended(&e))?;
-        // (given from hand to hand: an answer is either taken here or known not to be)
-        let (give, answer) = std::sync::mpsc::sync_channel(0);
-        let gone = Arc::new(AtomicBool::new(false));
-        let (client, left) = (Arc::clone(self), Arc::clone(&gone));
-        bicraft_env::threads::let_go(
-            std::thread::Builder::new().name("bicraft-submit".into()),
-            move || {
-                let wanted = || !left.load(Ordering::Relaxed);
-                let first = client.request_while(Method::Post, PATH, Some(&body), &wanted);
-                if let Err(SendError(Ok(resp))) = give.send(first)
-                    && let Ok(id) = client.statement_id(&resp)
+        let (client, late) = (Arc::clone(self), Arc::clone(self));
+        deadline::asked(
+            "bicraft-submit",
+            move |wanted| client.request_while(Method::Post, PATH, Some(&body), wanted),
+            move |first| {
+                if let Ok(resp) = first
+                    && let Ok(id) = late.statement_id(&resp)
                 {
-                    let _ = client.call(Method::Post, &cancel_path(&id), None);
+                    let _ = late.call(Method::Post, &cancel_path(&id), None);
                 }
             },
         )
-        .map_err(|e| self.ended(&e))?;
-        loop {
-            match answer.recv_timeout(deadline::LOOK_EVERY) {
-                Ok(first) => return first,
-                Err(RecvTimeoutError::Timeout) => {
-                    if let Err(e) = deadline::check() {
-                        gone.store(true, Ordering::Relaxed);
-                        return Err(self.ended(&e).into());
-                    }
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Err(net(format!("Databricks {}: the request ended", self.host)).into());
-                }
-            }
-        }
+        .map_err(|e| self.ended(&e))?
     }
 
     fn ended(&self, why: &std::io::Error) -> ConnectError {
@@ -720,6 +700,58 @@ impl Client {
         )
     }
 
+    /// The files of a result of JSON files, when there are several and the manifest counts them.
+    fn json_files(&self, done: &Done, max_rows: usize) -> Result<Option<Files>, Fail> {
+        let links = done.resp.get("result").and_then(|r| link_of(r, 0));
+        let counted = done.resp.pointer("/manifest/total_chunk_count").is_some();
+        if links.is_none() || !counted || !self.settings.external_links {
+            return Ok(None);
+        }
+        Ok(Some(Files::counted(&self.host, &done.resp, max_rows)?).filter(|f| f.count > 1))
+    }
+
+    /// Reads the JSON files of a result as [`Client::arrow_rows`] does the Arrow ones; how many rows.
+    fn json_files_rows(
+        &self,
+        done: &Done,
+        files: &Files,
+        columns: Vec<RemoteColumn>,
+        max_rows: usize,
+        out: &mut Rows<'_, '_>,
+    ) -> Result<usize, Fail> {
+        let first = done.resp.get("result").and_then(|r| link_of(r, 0));
+        let sizes = |i: usize| files.chunk(i).bytes;
+        let read = |i: usize, stop: &Stop| {
+            let link = if i == 0 { first.cloned() } else { None };
+            let bytes = self.file(done, i as u64, link, stop)?;
+            let mut rows = Vec::new();
+            push_rows(&self.host, link_rows(&self.host, &bytes)?, max_rows, &mut rows)?;
+            files.check(&self.host, i, rows.len())?;
+            let before = usize::try_from(files.chunk(i).offset).unwrap_or(usize::MAX);
+            let typed = typed_rows_after(
+                before,
+                Answer {
+                    columns: columns.clone(),
+                    rows,
+                },
+            )?;
+            Ok(typed)
+        };
+        let mut total = 0usize;
+        links::in_order(
+            files.count,
+            &sizes,
+            self.settings.parallel_files,
+            &read,
+            &mut |_, rows| {
+                total = files.add(&self.host, total, rows.rows.len(), max_rows)?;
+                Ok(out.give(rows)?)
+            },
+        )?;
+        files.all(&self.host, total)?;
+        Ok(total)
+    }
+
     /// Reads the Arrow files of a result, several at a time, and hands their rows over in order;
     /// how many.
     fn arrow_rows(
@@ -884,6 +916,12 @@ impl Files {
         if let Some(name) = types::not_arrow(manifest) {
             return Err(Fail::Shape(format!("column `{name}` is asked for as JSON text")));
         }
+        Files::counted(host, resp, max_rows)
+    }
+
+    /// [`Files::of`], whatever the format of the files.
+    fn counted(host: &str, resp: &Value, max_rows: usize) -> Result<Self, Fail> {
+        let manifest = resp.get("manifest").unwrap_or(&Value::Null);
         let number = |v: &Value, name: &str| v.get(name).and_then(Value::as_u64);
         let rows = number(manifest, "total_row_count");
         if rows.is_some_and(|r| r > u64::try_from(max_rows).unwrap_or(u64::MAX)) {
@@ -978,10 +1016,29 @@ fn result_columns(host: &str, resp: &Value) -> Result<Vec<RemoteColumn>, Connect
     if manifest.get("truncated").and_then(Value::as_bool) == Some(true) {
         return Err(ConnectError::new(
             ConnectErrorKind::Limit,
-            format!("Databricks {host}: {TRUNCATED}; allow external links for large tables"),
+            format!("Databricks {host}: {TRUNCATED}; allow external links for large tables (external_links)"),
         ));
     }
     manifest_columns(&manifest)
+}
+
+/// Adds the rows of a part of a result to `rows`, at most `max_rows` in all.
+fn push_rows(
+    host: &str,
+    part: Vec<Value>,
+    max_rows: usize,
+    rows: &mut Vec<Vec<Value>>,
+) -> Result<(), ConnectError> {
+    for r in part {
+        let Value::Array(cells) = r else {
+            return Err(net(format!("Databricks {host}: a result row is not an array")));
+        };
+        if rows.len() >= max_rows {
+            return Err(too_many(host, max_rows));
+        }
+        rows.push(cells);
+    }
+    Ok(())
 }
 
 /// The rows of a result from its first chunk on: each chunk's inline `data_array` and the rows of
@@ -994,18 +1051,6 @@ fn collect_chunks(
     mut next_chunk: impl FnMut(u64) -> Result<Value, Fail>,
     mut external: impl FnMut(&Value) -> Result<Vec<Value>, Fail>,
 ) -> Result<Vec<Vec<Value>>, Fail> {
-    let push = |arr: &[Value], rows: &mut Vec<Vec<Value>>| -> Result<(), ConnectError> {
-        for r in arr {
-            let Value::Array(cells) = r else {
-                return Err(net(format!("Databricks {host}: a result row is not an array")));
-            };
-            if rows.len() >= max_rows {
-                return Err(too_many(host, max_rows));
-            }
-            rows.push(cells.clone());
-        }
-        Ok(())
-    };
     let mut rows: Vec<Vec<Value>> = Vec::new();
     let mut chunk = first;
     let mut chunks = 0usize;
@@ -1015,12 +1060,11 @@ fn collect_chunks(
             return Err(net(format!("Databricks {host}: too many result chunks")).into());
         }
         if let Some(Value::Array(data)) = chunk.get("data_array") {
-            push(data, &mut rows)?;
+            push_rows(host, data.clone(), max_rows, &mut rows)?;
         }
         if let Some(Value::Array(links)) = chunk.get("external_links") {
             for l in links {
-                let data = external(l)?;
-                push(&data, &mut rows)?;
+                push_rows(host, external(l)?, max_rows, &mut rows)?;
             }
         }
         // Inline results name the next chunk on the result; external links on each link.
@@ -1042,7 +1086,12 @@ fn collect_chunks(
 
 /// The rows of `a` as M values, one per column.
 pub(crate) fn typed_rows(a: Answer) -> Result<RemoteRows, ConnectError> {
-    bicraft_data::remote_sql::typed_rows("Databricks", a.columns, a.rows, types::value)
+    typed_rows_after(0, a)
+}
+
+/// [`typed_rows`] of a part of the result that `before` rows come before.
+fn typed_rows_after(before: usize, a: Answer) -> Result<RemoteRows, ConnectError> {
+    bicraft_data::remote_sql::typed_rows_after("Databricks", before, a.columns, a.rows, types::value)
 }
 
 /// Reads a statement's answer from response bodies, as a query reads it but with no network:

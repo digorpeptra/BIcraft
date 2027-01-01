@@ -6,6 +6,7 @@
 //! Role: evaluate dax-expression scalar
 
 use bicraft_dax::ast::Expr;
+use bicraft_model::NameCase;
 
 use super::outer::{pairs, sorted};
 use super::{
@@ -24,26 +25,6 @@ pub(super) trait Reads<'c, 'a: 'c> {
     fn eng(&mut self) -> &mut Engine<'c, 'a>;
 }
 
-impl<'c, 'a: 'c> Reads<'c, 'a> for Engine<'c, 'a> {
-    #[inline]
-    fn scalar(&mut self, e: &Expr, s: &Scope) -> Result<V, Fail> {
-        Engine::scalar(self, e, s)
-    }
-
-    fn listed(&mut self, f: &str, e: &Expr, s: &Scope) -> Result<Vec<Vec<V>>, Fail> {
-        let t = self.table(e, s)?;
-        if self.tab_cols(&t).len() > 1 {
-            return dax_error(format!("{f}(): the holidays must be a table of one column"));
-        }
-        Ok(self.tab_values(&t)?.to_vec())
-    }
-
-    #[inline]
-    fn eng(&mut self) -> &mut Engine<'c, 'a> {
-        self
-    }
-}
-
 /// Arguments that are known: variables, by name, each a value or the error it is, and constants.
 pub(super) struct Given<'x, 'c, 'a: 'c> {
     pub(super) eng: &'x mut Engine<'c, 'a>,
@@ -53,12 +34,7 @@ pub(super) struct Given<'x, 'c, 'a: 'c> {
 impl<'c, 'a: 'c> Reads<'c, 'a> for Given<'_, 'c, 'a> {
     fn scalar(&mut self, e: &Expr, _: &Scope) -> Result<V, Fail> {
         match e {
-            Expr::Name { name, .. } => match self
-                .values
-                .iter()
-                .rev()
-                .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            {
+            Expr::Name { name, .. } => match self.values.iter().rev().find(|(n, _)| n.same_name(name)) {
                 Some((_, v)) => v.clone(),
                 None => unsupported(format!("`{name}` is not a value the preview evaluates")),
             },
@@ -139,8 +115,6 @@ pub(super) fn of_given(
         fc: &fc,
         rc: &[],
         env: &env,
-        depth: 0,
-        mdepth: 0,
     };
     function(&mut Given { eng, values }, &up, args, &s)
 }

@@ -1,5 +1,6 @@
-//! `NATURALINNERJOIN` and `NATURALLEFTOUTERJOIN` in the plan by blocks (`docs/dev/batch-evaluation.md`, "Functions of whole
-//! tables"): the rows of the two sides that are the same on the columns they share, once for all the cells, by the numbers of
+//! `NATURALINNERJOIN` and `NATURALLEFTOUTERJOIN` in the plan by blocks (`docs/dev/engine.md`, "Functions of whole
+//! tables"): the rows of the two sides that are the same on the columns they share, once for all the cells, by the
+//! numbers of
 //! their values.
 //!
 //! Role: join dax-expression table
@@ -47,7 +48,7 @@ impl Run<'_, '_, '_> {
         let needs = self.outer(s.rows, |r, n| {
             (s.keys.iter().chain(&s.led)).for_each(|x| r.needs_x(x, &HashSet::new(), n));
         });
-        let (inner, t) = self.opened(t, s.rows, f, &needs)?;
+        let (inner, t) = self.opened_alike(t, s.rows, f, &needs)?;
         let mut failing = None;
         let mut read = |xs: &[X]| -> Out<Vec<Column>> {
             let mut out = Vec::with_capacity(xs.len());

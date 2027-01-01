@@ -1,5 +1,5 @@
-//! Row expressions evaluated by blocks of rows on the worker pool (`docs/dev/storage-engine.md`, "Row
-//! expressions by blocks"): the body of `SUMX(Sales, Sales[Qty] * (Sales[Price] -
+//! Row expressions evaluated by blocks of rows on the worker pool (`docs/dev/engine.md`, "Expressions computed by
+//! blocks"): the body of `SUMX(Sales, Sales[Qty] * (Sales[Price] -
 //! RELATED(Product[Cost])))`, the condition of `FILTER(Sales, Sales[Amount] * Sales[Qty] >
 //! MAX(…))`, when they read too many different values to be evaluated once per combination.
 //!
@@ -39,6 +39,7 @@
 //! evaluator's has, on any number of threads.
 
 use bicraft_env::seams::Seam;
+use bicraft_model::NameCase;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -66,8 +67,8 @@ use super::super::{
 use super::iterx::KPart;
 use super::keyed::{ours, own_function};
 use super::{
-    Acc, Agg, ColData, ColId, Combos, Engine, Entry, EntryKey, Env, FCtx, Fail, Lut, NONE, PredSet, RelKey,
-    Scope, Tab, TabId, V, folds, internal, numbered, rel_key,
+    Agg, ColData, ColId, Combos, Engine, Env, FCtx, Fail, Lut, NONE, PredSet, RelKey, Scope, Tab, TabId, V,
+    internal, numbered, rel_key,
 };
 use crate::preview::store::Flat;
 use crate::preview::{bound, limit, seam};
@@ -987,23 +988,6 @@ impl Program {
         })
     }
 
-    /// The rows of `rows` it holds in; `None`: it fails in one.
-    fn kept(&self, rows: &[u32]) -> Option<Vec<u32>> {
-        in_tasks(rows, |rows| {
-            let mut w = Work::default();
-            let mut out = Vec::new();
-            for rows in rows.chunks(BLOCK) {
-                self.run(rows.len(), &mut w, |of, _, codes| of.of_rows(rows, codes));
-                for (r, v) in rows.iter().zip(w.values()) {
-                    if v.truth()? {
-                        out.push(*r);
-                    }
-                }
-            }
-            Some(out)
-        })
-    }
-
     /// Its constants, for a cache key: what a program of the same text can differ by.
     pub(in crate::preview::general) fn hash_constants(&self, h: &mut impl Hasher) {
         for op in &self.ops {
@@ -1591,7 +1575,8 @@ impl Engine<'_, '_> {
         t: TabId,
         s: &Scope,
     ) -> Result<Option<Program>, Fail> {
-        if off() || self.store.is_none() {
+        // (its parts are asked for where no row is around)
+        if off() || self.store.is_none() || !s.rc.is_empty() {
             return Ok(None);
         }
         let mut p = Program {
@@ -2237,8 +2222,6 @@ impl Engine<'_, '_> {
             }
         }
         if let Some(by_code) = self.part_by_code(e, t, s, &d)? {
-            #[cfg(test)]
-            PARTS.with(|n| n.set(n.get().saturating_add(1)));
             let vals = Arc::new(Table::of(by_code));
             if let Some(key) = key
                 && self.keep_soft(
@@ -2255,8 +2238,6 @@ impl Engine<'_, '_> {
         let Some(first) = d.rows_of_codes() else {
             return Ok(None);
         };
-        #[cfg(test)]
-        PARTS.with(|n| n.set(n.get().saturating_add(1)));
         let texts = p.texts.len();
         let held: Vec<(usize, u32)> = first
             .iter()
@@ -2265,7 +2246,7 @@ impl Engine<'_, '_> {
             .filter(|(_, r)| *r != NONE)
             .collect();
         let rows: Vec<u32> = held.iter().map(|(_, r)| *r).collect();
-        // those a program gives on the pool, then the others by the evaluator
+        // those a program gives on the pool, then the others by the plan
         let mut known = self.values_of_part(e, t, s, &rows)?;
         let others = match &known {
             Some(v) => rows
@@ -2284,20 +2265,9 @@ impl Engine<'_, '_> {
                 false => Ok(p.hold(v)),
             }
         };
-        let vals = match self.part_by_plan(t, &others, e, s) {
-            Some(made) => {
-                let mut each = |v: Result<V, _>| v.map_or(Ok(Some(P::Err)), |v| hold(p, &v));
-                made?.into_iter().map(&mut each).collect()
-            }
-            None => {
-                let others = Tab::rows_of(t, others);
-                self.each_with(&others, s, |eng, inner| match eng.scalar(e, inner) {
-                    Ok(v) => hold(p, &v),
-                    Err(f) if stops(&f) => Err(f),
-                    Err(_) => Ok(Some(P::Err)),
-                })
-            }
-        };
+        let made = self.part_by_plan(t, &others, e, s)?.into_iter();
+        let vals = made.map(|v| v.map_or(Ok(Some(P::Err)), |v| hold(p, &v)));
+        let vals: Result<Vec<_>, Fail> = vals.collect();
         let vals = vals.and_then(|others| match known.take() {
             None => Ok(others),
             Some(known) => {
@@ -2365,26 +2335,15 @@ impl Engine<'_, '_> {
         if left.is_empty() {
             return Ok(Some(out));
         }
-        // the evaluator, on a row of each of the others that some row has
+        // the plan, on a row of each of the others that some row has
         let Some(first) = d.rows_of_codes() else {
             return Ok(None);
         };
         let row = |c: &usize| first.get(*c).copied().filter(|r| *r != NONE).map(|r| (*c, r));
         let left: Vec<(usize, u32)> = left.iter().filter_map(row).collect();
         let rows: Vec<u32> = left.iter().map(|(_, r)| *r).collect();
-        let vals = match self.part_by_plan(t, &rows, e, s) {
-            Some(made) => {
-                let held = |v: Result<V, _>| v.map_or(Some(P::Err), |v| P::held(&v));
-                made?.into_iter().map(held).collect()
-            }
-            None => self.each_with(&Tab::rows_of(t, rows), s, |eng, inner| {
-                match eng.scalar(e, inner) {
-                    Ok(v) => Ok(P::held(&v)),
-                    Err(f) if stops(&f) => Err(f),
-                    Err(_) => Ok(Some(P::Err)),
-                }
-            })?,
-        };
+        let vals = self.part_by_plan(t, &rows, e, s)?.into_iter();
+        let vals = vals.map(|v| v.map_or(Some(P::Err), |v| P::held(&v)));
         for ((c, _), v) in left.iter().zip(vals) {
             match (v, out.get_mut(*c)) {
                 (Some(v), Some(slot)) => *slot = v,
@@ -2490,89 +2449,6 @@ impl Engine<'_, '_> {
         })
     }
 
-    /// `body` in each row of `rows`, rows of a model table: by blocks when it can be, else by the
-    /// evaluator. The same values either way.
-    #[track_caller]
-    pub(in crate::preview::general) fn each_row(
-        &mut self,
-        rows: &Tab,
-        body: &Expr,
-        s: &Scope,
-    ) -> Result<Vec<V>, Fail> {
-        let door = self.enter();
-        let r = self.each_row_inside(rows, body, s);
-        self.leave(door);
-        r
-    }
-
-    fn each_row_inside(&mut self, rows: &Tab, body: &Expr, s: &Scope) -> Result<Vec<V>, Fail> {
-        if let Tab::Rows {
-            table,
-            rows: held,
-            ext: None,
-        } = rows
-            && let Some(v) = self.values_by_blocks(*table, held, body, s)?
-        {
-            return Ok(v);
-        }
-        self.each_scalar(rows, body, s)
-    }
-
-    /// The rows of `t` where `pred` holds, when a program can say it for every one of them.
-    pub(in crate::preview::general) fn filter_by_blocks(
-        &mut self,
-        t: &Tab,
-        pred: &Expr,
-        s: &Scope,
-    ) -> Result<Option<Tab>, Fail> {
-        let Tab::Rows {
-            table,
-            rows,
-            ext: None,
-        } = t
-        else {
-            return Ok(None);
-        };
-        let Some(p) = self.program_over(*table, rows, pred, s)? else {
-            return Ok(None);
-        };
-        let kept = p.kept(rows);
-        if kept.is_some() {
-            hit(0);
-        }
-        Ok(kept.map(|k| Tab::rows_of(*table, k)))
-    }
-
-    /// The program of `e` over the rows `rows` of `t`, when they are worth one.
-    fn program_over(&mut self, t: TabId, rows: &[u32], e: &Expr, s: &Scope) -> Result<Option<Program>, Fail> {
-        let n = self.rows(t)?;
-        if rows.len() < MIN_ROWS.get() || rows.iter().any(|r| *r as usize >= n) {
-            return Ok(None);
-        }
-        let p = self.block_program_for(rows.len(), e, t, s)?;
-        if p.is_some() {
-            self.tick(rows.len())?;
-        }
-        Ok(p)
-    }
-
-    fn values_by_blocks(
-        &mut self,
-        t: TabId,
-        rows: &[u32],
-        e: &Expr,
-        s: &Scope,
-    ) -> Result<Option<Vec<V>>, Fail> {
-        let Some(p) = self.program_over(t, rows, e, s)? else {
-            return Ok(None);
-        };
-        let v = p.values(rows);
-        if v.is_some() {
-            hit(0);
-        }
-        Ok(v)
-    }
-
     /// The rows of `t` where the condition `p` holds, among those of `of` (one more slot, never
     /// kept: the virtual blank row); `None`: it fails in one.
     pub(in crate::preview::general) fn rows_by_blocks(
@@ -2639,7 +2515,7 @@ impl Engine<'_, '_> {
         if off()
             || self.store.is_none()
             || !name.eq_ignore_ascii_case("FILTER")
-            || s.env.iter().any(|(n, _)| n.eq_ignore_ascii_case(table))
+            || s.env.iter().any(|(n, _)| n.same_name(table))
         {
             return Ok(false);
         }
@@ -2683,7 +2559,7 @@ impl Engine<'_, '_> {
             },
             _ => return Ok(None),
         };
-        if s.env.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+        if s.env.iter().any(|(n, _)| n.same_name(name)) {
             return Ok(None);
         }
         let Some(t) = self.table_id(name) else {
@@ -2745,105 +2621,6 @@ impl Engine<'_, '_> {
             currency: ty == Some(DataType::Decimal),
             vectors_only: weighed,
         }))
-    }
-
-    /// `f(src, body)` in the filter context of `s`, whose rows the evaluator would add one by one:
-    /// read from the values of every cell that differs from it by the codes of the grouping
-    /// columns, computed once. `None`: the general path.
-    pub(super) fn iterate_blocks(
-        &mut self,
-        f: &str,
-        src: &Expr,
-        body: &Expr,
-        s: &Scope,
-    ) -> Result<Option<V>, Fail> {
-        let Some(agg) = iterator_agg(f) else {
-            return Ok(None);
-        };
-        let Some(it) = self.block_iterator((src, body), (agg, Some(1)), s)? else {
-            return Ok(None);
-        };
-        let (t, contextual) = (it.t, it.contextual());
-        let (keys, mut base) = self.split_filters(s.fc, t, 0)?;
-        // (cells of one code of each column: their values, once made, do not add up)
-        let mut own = Vec::with_capacity(keys.len());
-        for k in keys {
-            if contextual || k.1.len() > 1 {
-                base.extend(k.3);
-            } else {
-                own.push(k);
-            }
-        }
-        let n = self.rows(t)?;
-        while !folds(&own, 1, n)
-            || own
-                .iter()
-                .try_fold(1usize, |a, (_, _, l, _)| a.checked_mul(l.card.max(1)))
-                .is_none_or(|n| n > MAX_CELLS.get())
-        {
-            if !self.drop_largest(&mut own, &mut base) {
-                return Ok(None);
-            }
-        }
-        let sets: Vec<Vec<u32>> = own.iter().map(|(_, set, _, _)| set.clone()).collect();
-        let cells: Vec<KPart> = own.into_iter().map(|(g, _, l, _)| (g, l)).collect();
-        let Some(col) = self.counted_col(t) else {
-            return Ok(None);
-        };
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (f, super::super::factrows::cond_text(body, s.env)).hash(&mut h);
-        super::super::factrows::cond_text(src, s.env).hash(&mut h);
-        self.around_text(&[src, body], s.fc)?.hash(&mut h);
-        it.of.hash_constants(&mut h);
-        if let Some(k) = &it.kept {
-            k.hash_constants(&mut h);
-        }
-        let mut fps = Vec::with_capacity(base.len());
-        for f in &base {
-            fps.push(self.filter_fp(f)?);
-        }
-        fps.sort_unstable();
-        let key = EntryKey {
-            agg,
-            col,
-            groups: cells.iter().map(|(g, _)| *g).collect(),
-            base: fps,
-            rels: rel_key(s.fc),
-            wanted: self.wanted_fps(&cells),
-            // (no term is a constant alone: the key is this expression's)
-            terms: vec![(h.finish() as i64, true, Vec::new())],
-        };
-        if self.store_mut()?.refused.contains(&key) {
-            return Ok(None);
-        }
-        let base_fc = FCtx {
-            filters: base,
-            rels: s.fc.rels.clone(),
-            applied: s.fc.applied.clone(),
-            memo: Default::default(),
-            untold: Vec::new(),
-            back: None,
-            visual: false,
-        };
-        let e = self.cached_entry(key, &cells, |eng, _| {
-            let p = eng.pred(&base_fc, t)?;
-            let vals = eng.cells_by_blocks(agg, &it, p, &cells)?;
-            Ok(vals.map(|vals| Entry {
-                cards: cells.iter().map(|(_, l)| l.card).collect(),
-                by: None,
-                acc: Acc::Values(vals),
-            }))
-        })?;
-        let Some(e) = e else {
-            return Ok(None);
-        };
-        self.tick(1)?;
-        let d = self.col(col)?;
-        match e.groups_of(&sets).as_slice() {
-            [] => Ok(Some(V::Blank)),
-            [g] => self.value_of(agg, col, &d, &e, *g).map(Some),
-            _ => internal(),
-        }
     }
 
     /// `f(src, body)` for every combination of the grouping `groups` in `fc`, computed in the rows
@@ -3513,16 +3290,4 @@ fn off() -> bool {
 #[cfg(test)]
 pub(in crate::preview::general) fn blocks_hits() -> (usize, usize) {
     HITS.with(std::cell::Cell::get)
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Parts evaluated once for each value of a column, for the tests.
-    static PARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Parts of expressions evaluated once for each value of a column so far on this thread.
-#[cfg(test)]
-pub(in crate::preview::general) fn parts_made() -> usize {
-    PARTS.with(std::cell::Cell::get)
 }

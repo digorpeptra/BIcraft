@@ -1,0 +1,28 @@
+{
+  "id": "annual-letter",
+  "category": "showcase",
+  "as_of": "2026-12-31",
+  "dates": "fixed",
+  "name": {
+    "en": "Letter to shareholders",
+    "fr": "Lettre aux actionnaires"
+  },
+  "description": {
+    "en": "The year of a company told to those who own it: the result step by step, the regions, the dividend.",
+    "fr": "L’année d’une entreprise racontée à ses propriétaires : le résultat étape par étape, les régions, le dividende."
+  },
+  "pages": {
+    "en": [
+      "The result",
+      "The regions",
+      "The dividend"
+    ],
+    "fr": [
+      "Le résultat",
+      "Les régions",
+      "Le dividende"
+    ]
+  },
+  "thumbnail": "thumb.png",
+  "variants": []
+}

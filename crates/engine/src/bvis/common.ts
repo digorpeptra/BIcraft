@@ -91,6 +91,8 @@ export interface Out {
     scroll?: Bar | null;
     /** What the layout leaves out past its limits. */
     cuts?: Cut[];
+    /** How many things it draws, when they are not its rows (a box is of many values). */
+    things?: number;
     /** The plot area (x, y, w, h), its legend, for a layout run for it, and where its zones stand, when one is set (./runtime/zones). */
     chart?: number[];
     key?: Described;
@@ -173,7 +175,8 @@ export function layoutSaid(lay: Layout, d: Data, o: any, w: number, h: number, o
         l.out.u.legend = untagged(l.out.u.legend);
     }
     const why = whyEmpty(l.out.u.cuts);
-    const items = d.cols.reduce((n, c) => Math.max(n, c.cells.length), 0);
+    const things = l.out.u.things;
+    const items = things !== undefined ? things : d.cols.reduce((n, c) => Math.max(n, c.cells.length), 0);
     const none = unplaced(l.out.u.cuts, l.out.u.hits.length > 0, items, w, h);
     if (why !== null || none) {
         l.out.prims = [];
@@ -822,6 +825,11 @@ export function legend(out: Prim[], k: Look, title: string, items: string[][], t
     const height = legendRow(k, t) - LEGEND_GAP;
     const at = { x0: x, right: w - PAD, top, height, bar: top + height - 4, gap: 12, size, key: reach("disc") };
     const row = legendRowOf(items.map((i) => i[0]), (s) => clipTo(s, 30), at, first, k.text);
+    if (row.squeezed && !k.earlier && title !== "") {
+        // the title left too little room for the entries: the entries alone
+        out.length = from;
+        return legend(out, k, "", items, top, w, t, hollow, first);
+    }
     for (const e of row.entries) {
         pushKey(out, k, "disc", e.x, cy, items[e.i][1], e.i === hollow ? "hollow" : "", 0);
         out.push(dressed(text(e.x + at.key, cy, e.name, size, k.text, "start", 0), t));

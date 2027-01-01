@@ -18,6 +18,8 @@ use serde_json::{Map, Value, json};
 use crate::Session;
 use crate::export_data::write_file;
 use crate::merge_check::{Content, has_error, introduced};
+use crate::merge_names::{self, Files, Places, Side};
+use crate::merge_package;
 use crate::merge_project::{self, is_project};
 use crate::params::{allow, opt_str, str_param};
 
@@ -128,11 +130,6 @@ pub(crate) fn merge_kind(path: &str) -> Option<&'static str> {
     } else {
         None
     }
-}
-
-fn is_package(path: &str) -> bool {
-    let ext = Path::new(path).extension().and_then(|e| e.to_str());
-    ext.is_some_and(|e| ["pbix", "pbit"].iter().any(|p| e.eq_ignore_ascii_case(p)))
 }
 
 /// One text merged: with both versions of each conflict, with ours' and with theirs'.
@@ -248,16 +245,37 @@ fn read(what: &str, path: &str) -> Result<Bytes, String> {
     Ok(Arc::new(bytes))
 }
 
+/// A `model.bim` read.
+fn model(b: &Bytes) -> Result<Content, String> {
+    let text = std::str::from_utf8(b).map_err(|e| e.to_string())?;
+    let model = bicraft_tmsl::read(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
+    Ok(Content {
+        model: Some(model),
+        report: None,
+    })
+}
+
+/// Three versions of a `model.bim` with the names each side changed followed in the two others, and those names.
+fn names_followed(versions: [&Bytes; 3]) -> Option<([Bytes; 3], Vec<Value>)> {
+    const PLACE: &str = "model.bim";
+    let contents = versions.map(|b| model(b).ok());
+    let [Some(b), Some(o), Some(t)] = &contents else {
+        return None;
+    };
+    let files = versions.map(|b| Files::from([(PLACE.to_string(), b.clone())]));
+    let [fb, fo, ft] = &files;
+    let side = |content, files| Side { content, files };
+    let at = Places {
+        model: Some(PLACE),
+        report: None,
+    };
+    let f = merge_names::follow(&at, &side(b, fb), &side(o, fo), &side(t, ft))?;
+    let one = |files: &Files| files.get(PLACE).cloned();
+    Some(([one(&f.base)?, one(&f.ours)?, one(&f.theirs)?], f.names))
+}
+
 /// The problems a merged `model.bim` has that neither side had.
 fn model_problems(base: &Bytes, ours: &Bytes, theirs: &Bytes, merged: Option<&Bytes>) -> Vec<Value> {
-    let model = |b: &Bytes| -> Result<Content, String> {
-        let text = std::str::from_utf8(b).map_err(|e| e.to_string())?;
-        let model = bicraft_tmsl::read(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
-        Ok(Content {
-            model: Some(model),
-            report: None,
-        })
-    };
     let side = |b: &Bytes| model(b).unwrap_or_default();
     match merged.map(model) {
         Some(Ok(m)) => introduced(&side(base), side(ours), side(theirs), m),
@@ -297,31 +315,61 @@ fn run(s: &Session, p: &Value) -> Result<Value, String> {
     ];
     let [base_path, ours_path, theirs_path] = paths;
     let on = OnConflict::parse(p)?;
-    let out = opt_str(p, "out")?;
+    let mut out = opt_str(p, "out")?;
     let name = opt_str(p, "path")?;
     let mut result = Map::new();
-    let (kind, conflicts, problems, text) = if name.is_none() && paths.iter().any(|p| is_project(p)) {
+    let packages = paths.iter().any(|p| merge_package::extension(p).is_some());
+    let projects = !packages && paths.iter().any(|p| is_project(p));
+    let (kind, conflicts, problems, text) = if name.is_none() && projects {
         let m = merge_project::merge(s, paths, out, on)?;
         result.insert("changes".into(), Value::Array(m.changes));
+        result.insert("followed".into(), Value::Array(m.followed));
         ("project", m.conflicts, Some(m.problems), None)
+    } else if let Some(package) = [name.unwrap_or(ours_path)]
+        .into_iter()
+        .chain(paths)
+        .find(|p| merge_package::extension(p).is_some())
+    {
+        if out.is_some_and(|o| o.trim().is_empty()) {
+            return Err("`out` is empty: give the file to write, or leave it out".into());
+        }
+        let (m, written) = merge_package::merge(s, paths, package, out, on)?;
+        if !written && let Some(asked) = out.take() {
+            result.insert(
+                "not_written".into(),
+                json!(format!(
+                    "{}: a package holds no conflict markers; settle each conflict with on_conflict ours or \
+                         theirs, or write the merge as a project (a folder)",
+                    shown(s, asked)
+                )),
+            );
+        }
+        result.insert("changes".into(), Value::Array(m.changes));
+        result.insert("followed".into(), Value::Array(m.followed));
+        ("package", m.conflicts, Some(m.problems), None)
     } else {
         let name = name.unwrap_or(ours_path);
         if out.is_some_and(|o| o.trim().is_empty()) {
             return Err("`out` is empty: give the file to write, or leave it out".into());
-        }
-        // an empty base is a file both sides added; an empty package is a slip
-        if let Some(package) = paths.into_iter().find(|p| is_package(p)) {
-            return Err(format!(
-                "{package} is a package, which is not merged by object: convert it to a project first"
-            ));
         }
         let (base, ours, theirs) = (
             read("base", base_path)?,
             read("ours", ours_path)?,
             read("theirs", theirs_path)?,
         );
-        let (ways, conflicts) = merge_texts(name, Some(&base), &ours, &theirs, [None; 3])?;
         let kind = merge_kind(name).unwrap_or("json");
+        let followed = match kind {
+            "tmsl" => names_followed([&base, &ours, &theirs]),
+            _ => None,
+        };
+        let (base, ours, theirs) = match followed {
+            Some(([base, ours, theirs], names)) => {
+                result.insert("followed".into(), Value::Array(names));
+                (base, ours, theirs)
+            }
+            None => (base, ours, theirs),
+        };
+        let (ways, conflicts) = merge_texts(name, Some(&base), &ours, &theirs, [None; 3])?;
         let checked = ways.way(match on {
             OnConflict::Theirs => OnConflict::Theirs,
             _ => OnConflict::Ours,

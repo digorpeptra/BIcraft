@@ -229,7 +229,7 @@ fn connect(t: &Target<'_>) -> Result<(Inner, proto::Accept), ConnectError> {
             }
         }
     }
-    Err(protocol("too many redirects"))
+    Err(crate::proto::stopped("too many redirects"))
 }
 
 /// A server error of an answer.
@@ -641,7 +641,8 @@ impl Conn {
         }
         let mut w = Wr::new();
         self.function(&mut w, func::AUTH_PHASE_ONE);
-        let user_len = u32::try_from(user.len()).map_err(|_| protocol("a user name too long"))?;
+        let user_len =
+            u32::try_from(user.len()).map_err(|_| crate::proto::stopped("a user name too long"))?;
         w.u8(1)
             .ub4(user_len)
             .ub4(1)
@@ -728,7 +729,7 @@ impl Conn {
         sink: RowSink<'_>,
     ) -> Result<Vec<RemoteColumn>, ConnectError> {
         self.io.get_mut().timed().start(self.command_timeout);
-        let sql_len = u32::try_from(sql.len()).map_err(|_| protocol("a statement too long"))?;
+        let sql_len = u32::try_from(sql.len()).map_err(|_| crate::proto::stopped("a statement too long"))?;
         let mut w = Wr::new();
         self.function(&mut w, func::EXECUTE);
         w.ub4(exec::PARSE | exec::EXECUTE | exec::FETCH | exec::NOT_PLSQL)

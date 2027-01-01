@@ -22,6 +22,8 @@ serde_json.workspace = true
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
+# the keys of the test identity provider (testsupport/idp.rs)
+aws-lc-rs.workspace = true
 # the fuzz smoke test reads BICRAFT_FUZZ_* (tests/fuzz_smoke.rs)
 bicraft-env.workspace = true
 

@@ -46,10 +46,18 @@ pub const TEMPLATES: &[(&str, &str)] = &[
     ("charity", "Charity"),
     ("support", "Support"),
     ("cash-flow", "CashFlow"),
+    // the showcase, written in their folders: no design batch
+    ("coffee", "Coffee"),
+    ("city-air", "CityAir"),
+    ("marathon", "Marathon"),
+    ("museum", "Museum"),
+    ("annual-letter", "AnnualLetter"),
     // written by `inspiration`, not by the design step
     (crate::inspiration::ID, "Inspiration"),
 ];
 
+/// The templates that name fonts BIcraft has no stand-in of the same widths for (Consolas, Trebuchet MS).
+const OWN_FONTS: &[&str] = &[crate::inspiration::ID];
 /// Commands of a design batch that write files: left out of a template.
 const DROPPED: &[&str] = &["project.new", "theme.export"];
 /// Other layouts of a template's report, imported from `<Key>[-fr]-<variant>` batches.
@@ -443,7 +451,6 @@ fn gallery() -> Result<(), String> {
     let tmp = scratch()?;
     let out = crate::root().join("docs").join("images").join("templates");
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    // Inspiration names a serif, which the bundled fonts do not have: the machine's own draw it
     for (id, _) in TEMPLATES {
         let meta = read_json(&dir().join(id).join("meta.json"))?;
         let pages = meta
@@ -457,7 +464,7 @@ fn gallery() -> Result<(), String> {
             let png = out.join(format!("{id}-{}.png", page + 1));
             steps.push(json!({"command": "report.render", "params": {
                 "page": page, "out": png.display().to_string(), "scale": 1,
-                "system_fonts": *id == crate::inspiration::ID, "badges": false, "as_of": as_of,
+                "system_fonts": OWN_FONTS.contains(id), "badges": false, "as_of": as_of,
             }}));
         }
         run(&bin, &Value::Array(steps), &tmp).map_err(|e| format!("{id}: {e}"))?;

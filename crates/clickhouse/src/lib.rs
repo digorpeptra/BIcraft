@@ -46,6 +46,7 @@ use bicraft_data::connect::{
     Arg, Chunks, ConnectError, ConnectErrorKind, Connector, Literal, NavEntry, Pred, RemoteColumn,
     RemoteQuery, RemoteRows, RemoteType, RemoteValue, Source,
 };
+use bicraft_data::told::{Asks, Told};
 
 pub use client::FORMAT;
 pub use reply::read_answer;
@@ -241,6 +242,7 @@ fn option(name: &str, v: &Arg, settings: &mut Settings, tls: &mut Option<bool>) 
 pub struct ClickHouseConnector {
     credentials: CredentialProvider,
     settings: Settings,
+    told: Option<Told>,
 }
 
 impl ClickHouseConnector {
@@ -248,7 +250,15 @@ impl ClickHouseConnector {
         Self {
             credentials,
             settings,
+            told: None,
         }
+    }
+
+    /// The connector asking for the tables and their columns only when `told` does not say.
+    #[must_use]
+    pub fn with_told(mut self, told: Option<Told>) -> Self {
+        self.told = told;
+        self
     }
 }
 
@@ -315,6 +325,7 @@ impl Connector for ClickHouseConnector {
             credential: None,
             listings: HashMap::new(),
             tables: HashMap::new(),
+            told: self.told.as_ref().map(|t| t.of_call(function, args)),
         }))
     }
 }
@@ -330,6 +341,8 @@ struct ChSource {
     listings: HashMap<Vec<String>, Vec<NavEntry>>,
     /// Columns of a table by its quoted name.
     tables: HashMap<String, Vec<RemoteColumn>>,
+    /// What the server said to the other sources of the question ([`ChSource::shared`]).
+    told: Option<Asks>,
 }
 
 /// Most navigation entries listed.
@@ -352,6 +365,23 @@ fn entry(name: String, kind: &str, leaf: bool) -> NavEntry {
 }
 
 impl ChSource {
+    /// The answer of the server to `what`: the one another source of the same question had for the same call and account,
+    /// else that of `ask`.
+    fn shared<T: Clone + Send + Sync + 'static>(
+        &mut self,
+        what: &str,
+        ask: impl FnOnce(&mut Self) -> Result<T, ConnectError>,
+    ) -> Result<T, ConnectError> {
+        let Some(told) = self.told.clone() else {
+            return ask(self);
+        };
+        // (without credentials, `ask` says so)
+        let Ok(c) = self.credential() else {
+            return ask(self);
+        };
+        told.ask(&(c.user, c.password.text()), what, || ask(self))
+    }
+
     fn credential(&mut self) -> Result<Credential, ConnectError> {
         if let Some(c) = &self.credential {
             return Ok(c.clone());
@@ -385,8 +415,14 @@ impl ChSource {
         if let Some(c) = self.tables.get(name) {
             return Ok(c.clone());
         }
-        let cols = self.run(&sql::columns(name), 0)?.columns;
+        let cols = self.shared(&format!("columns of {name}"), |s| s.ask_columns(name))?;
         self.tables.insert(name.to_string(), cols.clone());
+        Ok(cols)
+    }
+
+    /// [`Self::table_columns`], asked of the server.
+    fn ask_columns(&mut self, name: &str) -> Result<Vec<RemoteColumn>, ConnectError> {
+        let cols = self.run(&sql::columns(name), 0)?.columns;
         Ok(cols)
     }
 
@@ -402,29 +438,10 @@ impl ChSource {
         }
         sql::select(q, &name, &cols, &joined).map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))
     }
-}
 
-impl Source for ChSource {
-    fn lookup(
-        &mut self,
-        path: &[String],
-        name: &str,
-        kind: Option<&str>,
-    ) -> Result<Option<NavEntry>, ConnectError> {
-        Ok(match (path.len(), kind) {
-            (0, Some("Database")) if self.database.as_ref().is_none_or(|d| d == name) => {
-                Some(entry(name.to_string(), "Database", false))
-            }
-            (1, Some(k @ ("Table" | "View"))) => Some(entry(name.to_string(), k, true)),
-            _ => None,
-        })
-    }
-
-    fn list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
-        if let Some(l) = self.listings.get(path) {
-            return Ok(l.clone());
-        }
-        let out: Vec<NavEntry> = match path {
+    /// What is at `path`, asked of the server.
+    fn ask_list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
+        Ok(match path {
             [] => match &self.database {
                 Some(db) => vec![entry(db.clone(), "Database", false)],
                 None => self
@@ -456,7 +473,31 @@ impl Source for ChSource {
                     "ClickHouse navigation goes two levels deep (database, table)",
                 ));
             }
-        };
+        })
+    }
+}
+
+impl Source for ChSource {
+    fn lookup(
+        &mut self,
+        path: &[String],
+        name: &str,
+        kind: Option<&str>,
+    ) -> Result<Option<NavEntry>, ConnectError> {
+        Ok(match (path.len(), kind) {
+            (0, Some("Database")) if self.database.as_ref().is_none_or(|d| d == name) => {
+                Some(entry(name.to_string(), "Database", false))
+            }
+            (1, Some(k @ ("Table" | "View"))) => Some(entry(name.to_string(), k, true)),
+            _ => None,
+        })
+    }
+
+    fn list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
+        if let Some(l) = self.listings.get(path) {
+            return Ok(l.clone());
+        }
+        let out = self.shared(&format!("in {path:?}"), |s| s.ask_list(path))?;
         self.listings.insert(path.to_vec(), out.clone());
         Ok(out)
     }
@@ -500,6 +541,10 @@ impl Source for ChSource {
     }
 
     fn folds_group(&self) -> bool {
+        true
+    }
+
+    fn folds_having(&self) -> bool {
         true
     }
 

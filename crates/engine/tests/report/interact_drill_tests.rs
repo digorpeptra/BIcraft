@@ -1384,6 +1384,59 @@ fn a_matrix_drills_its_columns_from_the_canvas() {
     assert!(visual_json(&s.snapshot(), &c)["drill"].get("roles").is_none());
 }
 
+/// A matrix drilled on its rows and on its columns: a bookmark holds both, applied to the reader's view
+/// or to the report; the filters saved with the drill have a name each.
+#[test]
+fn a_bookmark_holds_the_drill_of_both_axes_of_a_matrix() {
+    let (mut s, main, m) = matrix_both_axes();
+    act(&mut s, json!({"action": "page", "page": main}));
+    let data = |s: &Session| visual_json(&s.snapshot(), &m)["data"].clone();
+    let top = data(&s);
+    let plain = run(&mut s, "bookmark.capture", json!({"display_name": "Top"}))["bookmark"].clone();
+    // (`c`: the place of the level among the fields shown)
+    for (role, c, value) in [("Columns", 1, json!(2025)), ("Rows", 0, json!("Wheels"))] {
+        act(
+            &mut s,
+            json!({"action": "drill_down", "page": main, "visual": m, "role": role, "point": [{"c": c, "v": value}]}),
+        );
+    }
+    act(
+        &mut s,
+        json!({"action": "drill_mode", "page": main, "visual": m, "role": "Columns", "on": true}),
+    );
+    let both = data(&s);
+    assert!(
+        both.to_string().contains("Bike") && both.to_string().contains("Q2"),
+        "{both}"
+    );
+    let bm = run(&mut s, "bookmark.capture", json!({"display_name": "Both"}))["bookmark"].clone();
+    for way in ["view", "report"] {
+        for (b, want) in [(&plain, &top), (&bm, &both)] {
+            if way == "view" {
+                act(&mut s, json!({"action": "bookmark", "bookmark": b}));
+            } else {
+                run(&mut s, "bookmark.apply", json!({"bookmark": b}));
+            }
+            assert_eq!(&data(&s), want, "{way}");
+            let roles = visual_json(&s.snapshot(), &m)["drill"]["roles"].clone();
+            assert_eq!(
+                roles[1]["mode"], true,
+                "the drill mode stays on the columns: {roles}"
+            );
+        }
+    }
+    run(&mut s, "view.keep_drill", json!({}));
+    let v = &s.report.as_ref().unwrap();
+    let v = v.pages.iter().flat_map(|p| &p.visuals).find(|v| v.name == m);
+    let names: std::collections::BTreeSet<String> = v.unwrap().filter_config.as_ref().unwrap()["filters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["name"].to_string())
+        .collect();
+    assert_eq!(names.len(), 2);
+}
+
 #[test]
 fn see_records_as_a_reader_action_matches_the_command() {
     // G51: page.html's right-click See records goes through view.interact; it answers what

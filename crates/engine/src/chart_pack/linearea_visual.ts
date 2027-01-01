@@ -15,7 +15,7 @@ import { TextShown } from "./runtime/textsettings";
 import { MAX_SERIES, layoutLineArea } from "./linearea";
 import { MAX_ROWS } from "./runtime/cuts";
 import { formatValue } from "./runtime/format";
-import { objectValue } from "./runtime/data";
+import { modelLanguage, objectValue } from "./runtime/data";
 import { Slice, card, color, dropdown, group, number, textInput, toggle } from "./runtime/formatting";
 import { ownElement } from "./runtime/sheet";
 import { word } from "./runtime/strings";
@@ -81,6 +81,7 @@ export class Visual extends PackVisual implements IVisual {
         this.tips = tooltipColumns(dv);
         this.rows = rowsOf(this.cols);
         const options: any = Object.assign(lineOptions(dv), {
+            modelLanguage: modelLanguage(dv),
             lineColor: objectValue(dv, "lines", "color", ""),
             lineWidth: numberOrNull(dv, "lines", "width"),
             markers: objectValue(dv, "lines", "markers", false),

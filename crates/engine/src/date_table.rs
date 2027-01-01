@@ -13,6 +13,7 @@
 //! values only. The row label (`row_label`) is the column TMSL and TMDL mark `isDefaultLabel`,
 //! one per table.
 
+use bicraft_model::NameCase;
 use bicraft_model::{DataType, SemanticModel, Table};
 use bicraft_vertipaq::CellValue;
 use serde_json::Value;
@@ -69,7 +70,7 @@ pub(crate) fn plan(s: &Session, p: &Value, table: &str) -> Result<Plan, String> 
         Some(Some(l)) => Some(Some(
             t.columns
                 .iter()
-                .find(|c| !c.is_row_number() && c.name.eq_ignore_ascii_case(l))
+                .find(|c| !c.is_row_number() && c.name.same_name(l))
                 .map(|c| c.name.clone())
                 .ok_or_else(|| format!("the row label: {}", crate::not_found::column(t, l)))?,
         )),
@@ -95,7 +96,7 @@ pub(crate) fn plan(s: &Session, p: &Value, table: &str) -> Result<Plan, String> 
             let c = t
                 .columns
                 .iter()
-                .find(|c| !c.is_row_number() && c.name.eq_ignore_ascii_case(k))
+                .find(|c| !c.is_row_number() && c.name.same_name(k))
                 .ok_or_else(|| crate::not_found::column(t, k))?;
             Some(Some(c.name.clone()))
         }

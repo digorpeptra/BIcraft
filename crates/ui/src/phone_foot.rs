@@ -1,4 +1,4 @@
-//! The bar at the foot of a phone held upright (docs/dev/desktop.md, "On a phone"): the reports of the server
+//! The bar at the foot of a phone held upright (docs/dev/interface.md, "On a phone"): the reports of the server
 //! ([`crate::phone_home`]), the pages, the filters with how
 //! many are in use, and Share, each an icon of the app over its name. Each opens its sheet
 //! ([`crate::phone_sheet`]); what has nothing to open is not there, and without any of them nor is the bar.

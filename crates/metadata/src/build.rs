@@ -164,6 +164,7 @@ impl<'a> Ctx<'a> {
             annotations: self.annotations(ot::MODEL, model_id),
             database_extra: Properties::new(),
             extra,
+            unread: bicraft_model::Unread::default(),
         })
     }
 

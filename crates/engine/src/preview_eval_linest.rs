@@ -10,6 +10,12 @@
 //! telling: a row without a value, `const` FALSE (the standard error of an intercept that is not
 //! computed), columns that depend on each other, and as many coefficients as rows.
 
+#[cfg(test)]
+use super::Scope;
+#[cfg(test)]
+use super::need;
+#[cfg(test)]
+use super::truth;
 use std::borrow::Cow;
 
 use bicraft_dax::ast::Expr;
@@ -17,7 +23,7 @@ use bicraft_model::DataType;
 use bicraft_scan::pool;
 
 use super::super::Fail;
-use super::{Engine, Scope, TCol, Tab, V, dax_error, need, num, truth, unsupported};
+use super::{Engine, TCol, Tab, V, dax_error, num, unsupported};
 
 /// The part of a column's length left once the others are taken out under which it depends on them.
 const DEPENDENT: f64 = 1e-10;
@@ -179,6 +185,7 @@ pub(super) fn constant_flag(e: &Expr) -> bool {
 impl Engine<'_, '_> {
     /// `LINEST(y, x… [, const])` over the rows of the columns' table, `LINESTX(table, y, x… [,
     /// const])`.
+    #[cfg(test)]
     pub(super) fn linest(&mut self, up: &str, args: &[Option<Expr>], s: &Scope) -> Result<Tab, Fail> {
         let over = up == "LINESTX";
         let t = if over {

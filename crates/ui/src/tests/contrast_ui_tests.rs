@@ -1,6 +1,6 @@
 //! The contrast of what the app draws, in the three themes: every text on the colour under it
 //! (4.5:1), and the outline or the fill of every field, list and check box on what surrounds it
-//! (3:1), over the views, the panes, the ribbon and the dialogs. The pairs are the ones on screen,
+//! (3:1), and every icon in its ink (3:1), over the views, the panes, the ribbon and the dialogs. The pairs are the ones on screen,
 //! read back from the shapes of a frame, so a new pair of tokens is measured by being used.
 //! Greyed controls are left out, as WCAG does (1.4.3, 1.4.11: "inactive user interface
 //! component"), and what the report draws, whose colours are the report's.
@@ -164,6 +164,28 @@ pub(super) fn low(h: &Harness<'_, App>) -> BTreeMap<String, String> {
             }
         }
     }
+    // an icon, in its ink, on what is under it (3:1, as what a control is drawn with)
+    for i in crate::icons::noted::last(&h.ctx) {
+        let c = i.rect.center();
+        if i.disabled || !i.seen.contains(c) || off.iter().any(|d| d.contains(c)) {
+            continue;
+        }
+        let drawn = |(_, s): &(Rect, Shape)| {
+            matches!(
+                s,
+                Shape::Mesh(_) | Shape::Path(_) | Shape::Circle(_) | Shape::LineSegment { .. }
+            ) && i.rect.expand(2.0).contains_rect(s.visual_bounding_rect())
+                && s.visual_bounding_rect().is_positive()
+        };
+        let Some(bg) = shapes.iter().position(drawn).and_then(|at| under(&shapes, at, c)) else {
+            continue;
+        };
+        let ratio = contrast(blend(bg, i.ink), bg);
+        if ratio < 3.0 {
+            out.entry(format!("icon {} on {}: {ratio:.2}:1", hex(i.ink), hex(bg)))
+                .or_insert_with(|| format!("an icon at {:?}", i.rect));
+        }
+    }
     for n in h.root().children_recursive() {
         let a = n.accesskit_node();
         let Some(r) = place(&n) else { continue };
@@ -209,7 +231,10 @@ pub(super) fn low(h: &Harness<'_, App>) -> BTreeMap<String, String> {
 /// radio button's circle) drawn in it, with what is just outside `r`. `None` when it is cut or
 /// out of sight, or over a picture.
 fn mark(shapes: &[(Rect, Shape)], r: Rect) -> Option<(f32, Color32)> {
-    let inside = |b: Rect| r.expand(5.0).contains_rect(b) && b.height() > 7.0 && b.width() > 7.0;
+    // (a box that scrolls keeps a scroll bar's room at its right, inside its outline)
+    let mut around = r.expand(5.0);
+    around.max.x += 14.0;
+    let inside = |b: Rect| around.contains_rect(b) && b.height() > 7.0 && b.width() > 7.0;
     let mut best: Option<(f32, Color32)> = None;
     for (i, (clip, s)) in shapes.iter().enumerate() {
         let (b, fill, stroke) = match s {
@@ -392,18 +417,28 @@ fn the_bands_over_a_report_alone_meet_their_contrast_in_every_theme() {
             json!({"view_as": {"roles": ["East"]}}),
             "Now viewing as",
         ),
+        // (what an editor meets over the report: the same bands)
+        ("settings", json!({"paused": true}), "Visual queries are paused"),
+        ("shifted_groups", json!(1), "Some groups of visuals"),
     ] {
         let mut loaded = shop_report.clone();
         let mut snap = (*loaded.snap).clone();
-        snap[part] = value;
+        let of_report = matches!(part, "settings" | "shifted_groups");
+        if of_report {
+            snap["report"][part] = value;
+        } else {
+            snap[part] = value;
+        }
         loaded.snap = std::sync::Arc::new(snap);
         for theme in THEMES {
             let mut h = shop("en-US", &loaded, (1100.0, 700.0));
             h.state_mut().prefs.theme = theme;
-            h.state_mut().chrome = crate::reading::Chrome::Report {
-                tabs: true,
-                fixed: true,
-            };
+            if !of_report {
+                h.state_mut().chrome = crate::reading::Chrome::Report {
+                    tabs: true,
+                    fixed: true,
+                };
+            }
             look(&mut h, words, &mut all);
             assert!(h.query_all_by_label_contains(words).count() > 0, "{words}");
         }

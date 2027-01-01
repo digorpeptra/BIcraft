@@ -1,4 +1,5 @@
-//! Arithmetic, comparisons and branches of the numbers of one group (`docs/dev/batch-evaluation.md`, "Every group"), where each of them
+//! Arithmetic, comparisons and branches of the numbers of one group (`docs/dev/engine.md`, "Every group in one
+//! reading"), where each of them
 //! is a decimal number far from what a double may not hold: asked once for each of millions of groups, on whatever thread met it. Anything else
 //! (a blank, an amount, a division by zero) gives no answer here, and the group is computed the general way.
 //!

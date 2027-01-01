@@ -110,8 +110,8 @@ with bytes that arrived; a result over the evaluator's `max_rows` is an error; a
 order, cut short, a row with more values than columns, a column count outside 1–4096 or an
 invalid length-encoded integer is an error and the connection is dropped, never reused. A
 statement must be answered within `CommandTimeout` however slowly the server sends, the sign-in
-within the connect and command timeouts ([fuzzing.md](../dev/fuzzing.md#servers-that-never-stop-database-clients)). The
-fuzz smoke test `mysql_packets` ([fuzzing.md](../dev/fuzzing.md)) runs mutated handshakes, sign-ins,
+within the connect and command timeouts ([checks.md](../dev/checks.md#servers-that-never-stop)). The
+fuzz smoke test `mysql_packets` ([checks.md](../dev/checks.md#fuzzing)) runs mutated handshakes, sign-ins,
 `COM_STMT_PREPARE_OK`s and result sets (text and binary rows) through the parsers and every
 decoder.
 
@@ -137,7 +137,7 @@ flags, the collation id (63 is binary) and the length. Values come as text, `BIT
 | `BIT(2)`–`BIT(63)` | `Int64.Type` | none |
 | `BIT(64)` | `Decimal.Type` | none |
 | `DATE` | `date`; a zero date (`0000-00-00`, a zero month or day) is null, and `0000-00-00` counts, groups and compares as one in folded queries (`CASE WHEN c >= DATE '0001-01-01' THEN c END`, `AND c >= …`; 2026-12-24, G612), and sorts with the nulls where other columns follow in the order (2026-12-31, G482; observed on MariaDB 10.11.14) | all (`DATE 'YYYY-MM-DD'`) |
-| `DATETIME`, `TIMESTAMP` | `datetime` (milliseconds; `TIMESTAMP` in the session's time zone); a zero date is null | none |
+| `DATETIME`, `TIMESTAMP` | `datetime` (to the microsecond; `TIMESTAMP` in the session's time zone); a zero date is null | none |
 | `TIME` | `time`; a value outside 00:00:00–23:59:59 (MySQL's `TIME` spans ±838 hours) is an error naming the column | none |
 | `CHAR`, `VARCHAR`, `TEXT` types, `ENUM`, `SET`, `JSON` | `text` | none (see below) |
 | `BINARY`, `VARBINARY`, `BLOB` types, `GEOMETRY`, `VECTOR` | `binary` | none |

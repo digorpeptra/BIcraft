@@ -219,3 +219,43 @@ fn a_misspelt_parameter_of_an_action_is_refused() {
         assert!(super::ACTION_PARAMS.contains(&f.name), "{}", f.name);
     }
 }
+
+/// Each action takes what the command's documentation writes after it, and no parameter of another.
+#[test]
+fn an_action_refuses_the_parameters_of_another() {
+    let (mut s, page, ..) = session();
+    let doc = crate::COMMANDS
+        .iter()
+        .find(|c| c.id == "view.interact")
+        .unwrap()
+        .params;
+    let mut actions = 0;
+    for (name, rest) in doc.split(" | \"").filter_map(|a| a.split_once('"')) {
+        let name = name.trim_start_matches("{action: \"");
+        let Some(own) = super::params_of(name) else {
+            continue;
+        };
+        actions += 1;
+        // the names between the braces that follow the action's
+        let written = rest
+            .trim_start()
+            .strip_prefix('{')
+            .and_then(|t| t.split_once('}'));
+        for w in written.map_or("", |w| w.0).split([',', '|', ';']) {
+            let w = w.split([':', '?']).next().unwrap().trim();
+            if super::ACTION_PARAMS.contains(&w) && !["page", "visual"].contains(&w) {
+                assert!(own.contains(&w), "{name} takes {w}");
+            }
+        }
+        for other in super::ACTION_PARAMS {
+            let mut p = json!({"action": name, "page": page});
+            p[*other] = json!(null);
+            let refused = s
+                .execute("view.interact", &p)
+                .is_err_and(|e| e.to_string().contains("of other actions than"));
+            let taken = own.contains(other) || ["action", "page", "visual"].contains(other);
+            assert_eq!(refused, !taken, "{name} {other}");
+        }
+    }
+    assert!(actions > 30, "{actions} actions read");
+}

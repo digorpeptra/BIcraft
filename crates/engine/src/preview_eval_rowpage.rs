@@ -1,4 +1,4 @@
-//! A page deep in a list of rows ([`super`]; `docs/dev/storage-engine.md`, "Lists of rows"): rows 5,000,001 to
+//! A page deep in a list of rows ([`super`]; `docs/dev/engine.md`, "Lists of rows"): rows 5,000,001 to
 //! 5,000,100 by the columns of a table, found by their rank without ordering, nor listing, those before them.
 //!
 //! [`Engine::page_of_rows`] keeps the rows of the page and says how many are before them, one order key after
@@ -18,21 +18,14 @@
 //!
 //! Role: select table row (fast-path)
 
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use bicraft_dax::ast::Expr;
 use bicraft_locale::collation::Bound;
 use bicraft_scan as scan;
 use bicraft_vertipaq::CellValue;
 
-use super::super::super::super::store::ColData;
-use super::super::super::topn::Lazy;
-use super::super::super::{Bind, ColId, Engine, Env, FCtx, Fail, Scope, Tab, TabId, num};
-use super::{
-    BLOCK, LEFT, MAX_WRAPPERS, OrderBy, OrderKey, Places, ROWS_PER_KEPT, RowPlaces, TASK, arg, hit,
-    made_places, off, read_listed, read_rows,
-};
+use super::super::super::{Engine, Fail};
+use super::{BLOCK, LEFT, OrderBy, OrderKey, Places, ROWS_PER_KEPT, RowPlaces, TASK, read_listed, read_rows};
 use crate::preview::limit;
 
 /// Rows before a page, fewest, for it to be looked for here: the first rows with the page are found as fast,
@@ -59,10 +52,6 @@ pub(super) struct Part {
     take: usize,
     /// Rows of the list, all of them before those wanted, that are not in the table made.
     before: usize,
-    /// Where each order key puts the blanks, for an order that is not `TOPN`'s: only columns are its keys then.
-    blanks: Option<Vec<BlankPlace>>,
-    /// The table whose rows were found.
-    table: Option<TabId>,
     /// Rows that tie on every key are wanted in the order of the table, or the other way round (`true`): those of them alone that
     /// the page has, and a few after. `None`: all of them.
     ties: Option<bool>,
@@ -75,25 +64,12 @@ pub(super) const AFTER: usize = limit(64, 2);
 /// Rows read, for each one wanted, before the first ones of the least value are looked for in another way.
 const ROWS_PER_FOUND: usize = limit(1 << 9, 4);
 
-/// Where an order puts blank values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::preview::general) enum BlankPlace {
-    /// Before every value, or after them all from the last one down: as `TOPN`.
-    First,
-    /// Among numbers, between the negative ones and zero.
-    BeforeZero,
-    /// After every value, or before them all from the last one down.
-    Last,
-}
-
 impl Part {
     pub(super) fn first(take: usize) -> Part {
         Part {
             skip: 0,
             take,
             before: 0,
-            blanks: None,
-            table: None,
             ties: None,
             more: false,
         }
@@ -128,11 +104,6 @@ impl Part {
         self.before
     }
 
-    /// Whether the order is `TOPN`'s.
-    pub(super) fn plain(&self) -> bool {
-        self.blanks.is_none()
-    }
-
     /// The rows wanted and those before them.
     pub(super) fn upto(&self) -> usize {
         self.skip.saturating_add(self.take)
@@ -151,7 +122,7 @@ impl Part {
                 let values = k.values.values.len_at_most();
                 !k.values.values.texts() && values.saturating_mul(self.upto().max(LEFT)) <= n
             }
-            OrderBy::Made(..) | OrderBy::Unread(..) => false,
+            OrderBy::Unread(..) => false,
         };
         self.deep() || self.ties.is_some() && matches!(keys, [k] if many(k))
     }
@@ -161,15 +132,6 @@ impl Part {
         let kept = if self.deep() { self.take } else { self.upto() };
         n / ROWS_PER_KEPT > kept
     }
-}
-
-/// Rows that hold those of a page.
-pub(in crate::preview::general) struct Page {
-    pub(in crate::preview::general) first: Tab,
-    /// Rows of the list before all of these.
-    pub(in crate::preview::general) before: usize,
-    /// The table they are rows of.
-    pub(in crate::preview::general) table: Option<TabId>,
 }
 
 /// The rows an order key is read in: these, or those of the whole table.
@@ -196,7 +158,6 @@ enum Reader<'a> {
     Codes(&'a OrderKey, Places<'a>, Vec<u64>),
     /// The numbers of a loaded column whose codes are not compressed, by the code of the value.
     Numbers(&'a OrderKey, super::NumberPlaces<'a>),
-    Made(&'a super::Program, bool, AtomicBool),
     /// Many texts: whether each is before two of them, between, or after (0, 1, 2).
     Between(&'a OrderKey, Vec<u64>),
 }
@@ -238,20 +199,6 @@ impl<'a> Reader<'a> {
             Reader::Codes(k, _, table) | Reader::Between(k, table) => {
                 of_codes(k, out, &|c| by_table(table, c));
             }
-            Reader::Made(p, desc, odd) => {
-                let listed: Vec<u32>;
-                let to = from.saturating_add(out.len());
-                let some = match rows {
-                    Some(rows) => rows.get(from..to).unwrap_or(&[]),
-                    None => {
-                        listed = (from..to).filter_map(|r| u32::try_from(r).ok()).collect();
-                        &listed
-                    }
-                };
-                if !made_places(p, *desc, some, out) {
-                    odd.store(true, Relaxed);
-                }
-            }
         }
     }
 
@@ -261,7 +208,6 @@ impl<'a> Reader<'a> {
             Reader::Ids(p) => p.of.odd.load(Relaxed),
             Reader::Numbers(_, p) => p.odd.load(Relaxed),
             Reader::Codes(_, p, _) => p.odd.load(Relaxed),
-            Reader::Made(.., odd) => odd.load(Relaxed),
             Reader::Between(..) => false,
         }
     }
@@ -609,7 +555,7 @@ impl Engine<'_, '_> {
                     let of = c.of.map(positions);
                     match k {
                         // (two values an expression makes may share a place: the next keys do not follow)
-                        OrderBy::Made(..) | OrderBy::Unread(..) => out.extend(of.unwrap_or_default()),
+                        OrderBy::Unread(..) => out.extend(of.unwrap_or_default()),
                         OrderBy::Column(_) => tied.push(Tied { of, ..c }),
                     }
                 }
@@ -662,7 +608,6 @@ impl Engine<'_, '_> {
         let reader = match k {
             // (it is made for the first rows of a list alone)
             OrderBy::Unread(..) => return Ok(None),
-            OrderBy::Made(p, desc) => Some(Reader::Made(p, *desc, AtomicBool::new(false))),
             OrderBy::Column(k) => match RowPlaces::of(k) {
                 Some(p) => Some(Reader::Ids(p)),
                 None => Places::of(k, self).map(|places| Reader::Codes(k, places, Vec::new())),
@@ -758,7 +703,7 @@ impl Engine<'_, '_> {
                     between((n, spans), from, to, |at, out| r.fill(rows, at, out))
                 }
                 (None, OrderBy::Column(k)) => self.few_texts(k, n, rows, (lo, hi), wide),
-                (None, OrderBy::Made(..) | OrderBy::Unread(..)) => None,
+                (None, OrderBy::Unread(..)) => None,
             };
             let Some((before, found)) = found.filter(|_| !reader.as_ref().is_some_and(Reader::odd)) else {
                 return Ok(None);
@@ -791,7 +736,7 @@ impl Engine<'_, '_> {
                     let r = Reader::Codes(k, Places::of_texts(k, self, codes), Vec::new());
                     (read(&r), r.odd())
                 }
-                (None, OrderBy::Made(..) | OrderBy::Unread(..)) => return Ok(None),
+                (None, OrderBy::Unread(..)) => return Ok(None),
             };
             return Ok(match odd {
                 true => None,
@@ -912,184 +857,6 @@ impl Engine<'_, '_> {
         };
         found.filter(|_| !odd.load(Relaxed))
     }
-
-    /// The rows of `source` that hold the `take` ones after the first `skip` in the order of `keys`, with every
-    /// row that ties with one of them, in the order `source` lists them. `None`: another source or order, or a page
-    /// that is not deep.
-    pub(in crate::preview::general) fn listed_page(
-        &mut self,
-        skip: usize,
-        take: usize,
-        source: &Expr,
-        keys: &[(&Expr, bool)],
-        s: &Scope,
-    ) -> Result<Option<Page>, Fail> {
-        let part = Part {
-            skip,
-            ..Part::first(take)
-        };
-        match part.deep() {
-            true => self.rows_of_part(part, source, keys, s),
-            false => Ok(None),
-        }
-    }
-
-    /// [`Engine::listed_page`], deep or not, in the order of `WINDOW`, which puts the blanks of each key where
-    /// `blanks` says.
-    pub(in crate::preview::general) fn window_rows(
-        &mut self,
-        skip: usize,
-        take: usize,
-        source: &Expr,
-        keys: &[(&Expr, bool)],
-        blanks: Vec<BlankPlace>,
-        s: &Scope,
-    ) -> Result<Option<Page>, Fail> {
-        let part = Part {
-            skip,
-            blanks: Some(blanks),
-            ..Part::first(take)
-        };
-        self.rows_of_part(part, source, keys, s)
-    }
-
-    fn rows_of_part(
-        &mut self,
-        mut part: Part,
-        source: &Expr,
-        keys: &[(&Expr, bool)],
-        s: &Scope,
-    ) -> Result<Option<Page>, Fail> {
-        if off() || self.store.is_none() || keys.is_empty() || part.take == 0 {
-            return Ok(None);
-        }
-        let keys: Vec<(Expr, bool)> = keys.iter().map(|(e, d)| ((*e).clone(), *d)).collect();
-        let first = self.fewer_rows(&mut part, source, &keys, Vec::new(), s, 0)?;
-        Ok(first.map(|first| {
-            hit();
-            #[cfg(test)]
-            PAGES.with(|c| c.set(c.get().saturating_add(usize::from(part.before > 0))));
-            Page {
-                first,
-                before: part.before,
-                table: part.table,
-            }
-        }))
-    }
-
-    /// Whether the order `part` asks for by `keys`, of rows of `t`, is `TOPN`'s: where the blanks would be
-    /// elsewhere, there is none.
-    pub(super) fn ordered_as_first(
-        &mut self,
-        part: &mut Part,
-        keys: &[OrderBy],
-        t: TabId,
-    ) -> Result<bool, Fail> {
-        part.table = Some(t);
-        for (k, blank) in keys.iter().zip(part.blanks.iter().flatten()) {
-            let OrderBy::Column(k) = k else {
-                return Ok(false);
-            };
-            if *blank == BlankPlace::First || (k.lut.reads_itself() && !self.blank_code_kept(&k.own)?) {
-                continue;
-            }
-            // (a blank text is before the others, a blank number before zero)
-            if *blank == BlankPlace::Last || !none_negative(&k.values) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    /// Whether no two rows of the table `t` have the same value in its column `c`.
-    pub(in crate::preview::general) fn once_each(
-        &mut self,
-        c: ColId,
-        t: Option<TabId>,
-    ) -> Result<bool, Fail> {
-        let Some(t) = t else {
-            return Ok(false);
-        };
-        if self.col_table(c)? != t {
-            return Ok(false);
-        }
-        let (n, d) = (self.rows(t)?, self.col(c)?);
-        Ok(d.values.len() == n.saturating_add(1) && !self.blank_code_kept(&d)?)
-    }
-
-    /// `f` of what the variable `source` names, where it is defined, when it is one of the query not evaluated
-    /// yet; else of `source` itself.
-    pub(super) fn where_defined<T>(
-        &mut self,
-        source: &Expr,
-        s: &Scope,
-        f: impl FnOnce(&mut Self, &Expr, &Scope) -> Result<T, Fail>,
-    ) -> Result<T, Fail> {
-        let Some(l) = waiting(source, s) else {
-            return f(self, source, s);
-        };
-        let fc = FCtx::default();
-        let scope = Scope {
-            fc: &fc,
-            rc: &[],
-            env: &l.env,
-            depth: 0,
-            mdepth: 0,
-        };
-        let saved = self.take_dynamic();
-        let r = f(self, &l.expr, &scope);
-        self.restore_dynamic(saved);
-        r
-    }
-
-    /// What `source`, a `TOPN` in the order opposite to `keys`, keeps, without rows that are not among its last
-    /// `n`: `TOPN(100, TOPN(10100, list, [amount], DESC), [amount], ASC)`, a page of the list. `None`: another
-    /// source.
-    pub(in crate::preview::general) fn last_of_first(
-        &mut self,
-        n: f64,
-        source: &Expr,
-        keys: &[(&Expr, bool)],
-        s: &Scope,
-    ) -> Result<Option<Tab>, Fail> {
-        if off() || self.store.is_none() || !(1.0..f64::from(u32::MAX)).contains(&n) {
-            return Ok(None);
-        }
-        // (a key that reads a variable may read another where the source is defined)
-        if keys.is_empty() || !keys.iter().all(|(e, _)| matches!(e, Expr::Column { .. })) {
-            return Ok(None);
-        }
-        self.where_defined(source, s, |eng, source, s| {
-            let Expr::Call { name, args, .. } = source else {
-                return Ok(None);
-            };
-            let (true, Some(count), Some(of)) =
-                (name.eq_ignore_ascii_case("TOPN"), arg(args, 0), arg(args, 1))
-            else {
-                return Ok(None);
-            };
-            let inner = Self::order_args(args, 2, true);
-            let opposite = |((a, x), (b, y)): (&(&Expr, bool), &(&Expr, bool))| x != y && same_column(a, b);
-            let Some(leading) = inner.get(..keys.len()) else {
-                return Ok(None);
-            };
-            if !leading.iter().zip(keys).all(opposite) {
-                return Ok(None);
-            }
-            let upto = num(&eng.scalar(count, s)?)?.unwrap_or(0.0);
-            if !(1.0..f64::from(u32::MAX)).contains(&upto) {
-                return Ok(None);
-            }
-            let (upto, take) = (upto as usize, n as usize);
-            // (ordered by its first keys alone: rows that tie on them may all be the page's)
-            let page = eng.listed_page(upto.saturating_sub(take), take, of, leading, s)?;
-            let Some(page) = page else {
-                return Ok(None);
-            };
-            let left = upto.saturating_sub(page.before);
-            eng.top_n_kept(left as f64, page.first, &inner, s).map(Some)
-        })
-    }
 }
 
 #[cfg(test)]
@@ -1101,76 +868,4 @@ thread_local! {
 #[cfg(test)]
 pub(in crate::preview::general) fn page_hits() -> usize {
     PAGES.with(std::cell::Cell::get)
-}
-
-/// Whether no value of `d` is under zero.
-fn none_negative(d: &ColData) -> bool {
-    if d.values.texts() {
-        return true;
-    }
-    d.values.ready();
-    let n = d.values.len();
-    let negative = |c: usize| {
-        d.values.with(c, |v| match v {
-            CellValue::Int(n) | CellValue::Decimal(n) => *n < 0,
-            CellValue::Real(x) | CellValue::DateTime(x) => *x < 0.0 || x.is_nan(),
-            CellValue::Null | CellValue::Bool(_) | CellValue::Text(_) => false,
-        })
-    };
-    let task = |i: usize| {
-        let from = i.saturating_mul(TASK);
-        !(from..from.saturating_add(TASK).min(n)).any(negative)
-    };
-    scan::pool::map(n.div_ceil(TASK), task).is_some_and(|all| all.into_iter().all(|none| none))
-}
-
-/// The variable of the query `source` names, not evaluated yet.
-fn waiting(source: &Expr, s: &Scope) -> Option<Rc<Lazy>> {
-    let named = |e: &Expr, env: &Env| {
-        let Expr::Name { name, .. } = e else {
-            return None;
-        };
-        let lower = name.to_lowercase();
-        match env.iter().rev().find(|(x, _)| *x == lower) {
-            Some((_, Bind::L(l))) if l.cell.get().is_none() && l.fact.is_none() => Some(Rc::clone(l)),
-            _ => None,
-        }
-    };
-    let mut l = named(source, s.env)?;
-    // (`VAR a = b`)
-    for _ in 0..MAX_WRAPPERS {
-        match named(&l.expr, &l.env) {
-            Some(next) => l = next,
-            None => break,
-        }
-    }
-    Some(l)
-}
-
-/// Whether two order keys are one column, as they are written.
-fn same_column(a: &Expr, b: &Expr) -> bool {
-    match (a, b) {
-        (
-            Expr::Column {
-                table: ta,
-                name: a,
-                variation: None,
-                ..
-            },
-            Expr::Column {
-                table: tb,
-                name: b,
-                variation: None,
-                ..
-            },
-        ) => {
-            let table = match (ta, tb) {
-                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-                (None, None) => true,
-                _ => false,
-            };
-            table && a.eq_ignore_ascii_case(b)
-        }
-        _ => false,
-    }
 }
