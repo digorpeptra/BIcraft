@@ -1,4 +1,4 @@
-//! The live viewer commands (M8, `docs/view-snapshot.md`):
+//! The live viewer commands (M8, `docs/dev/interface.md`, "The viewer server"):
 //!
 //! - `bicraft-cli mcp --view [--view-port N] [--open]`: the MCP server on stdio, publishing a session
 //!   snapshot to the viewer after every tool call, and between calls until every bound visual
@@ -7,7 +7,7 @@
 //!   re-reads it whenever it changes on disk (whatever tool wrote it), publishing each new state.
 //!   `--data-root` lets the tables' Power Query sources read files under DIR (none by default).
 //!
-//! `view` makes the page a report reader (M8.3, `docs/view-snapshot.md`, "Interactions"):
+//! `view` makes the page a report reader (M8.3, `docs/dev/interface.md`, "What a reader does on a page"):
 //! slicer clicks, cross-filtering on data points, page navigation and the slicer buttons go to
 //! `POST /api/interact`, are run as `view.interact` on the session and republished; nothing is
 //! written to the files. `--read-only` turns it off. (`mcp --view` stays read-only.)
@@ -20,12 +20,13 @@
 //! and selections apply; `Session::export_view`), which return the file instead of writing it,
 //! and the viewer offers it to the page at `/api/download/<id>` ([`export`]).
 //!
-//! The page is the browser app (`/app/`, docs/webui.md); `--ui html` gives the HTML page it
+//! The page is the browser app (`/app/`, docs/dev/interface.md); `--ui html` gives the HTML page it
 //! replaced ([`Ui`]).
 //!
 //! The page has an "Open in Power BI Desktop" button (`--no-open-button` removes it): it asks the
 //! viewer to open the session's saved file with the OS default application
-//! (`bicraft_engine::open_with_default_app`, `docs/view-snapshot.md`). It runs on an explicit
+//! (`bicraft_engine::open_with_default_app`, `docs/dev/interface.md`, "Open in Power BI Desktop"). It runs on an
+//! explicit
 //! click only; bicraft itself never needs Desktop.
 //!
 //! The viewer listens on 127.0.0.1 only. Its URL goes to stderr (stdout is the MCP channel).
@@ -39,15 +40,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use bicraft_engine::watch::{POLL, Watcher, data_pending};
+use bicraft_engine::watch::{POLL, Watcher, visuals_waiting};
 use bicraft_engine::{Session, SnapshotLimits, UiLanguage};
 use bicraft_view::ViewHandle;
 use serde_json::{Value, json};
 
 use super::{Failure, OK, USAGE_ERROR, usage};
 
-/// How long the reader does nothing before what the report shows is kept for its next opening.
-const IDLE: Duration = Duration::from_secs(2);
+/// How long the reader does nothing before what the report shows is kept for its next opening: a program that is
+/// ended by force keeps what was shown that long before.
+const IDLE: Duration = Duration::from_millis(300);
 
 /// The most the program waits, asked to stop, to keep what the report shows.
 const LEAVING: Duration = Duration::from_secs(1);
@@ -86,6 +88,14 @@ fn parse_port(text: &str, flag: &str) -> Result<u16, Failure> {
         .map_err(|_| usage(format!("{flag} needs a port number (0-65535), got `{text}`")))
 }
 
+/// The time of `--play`, as the page's address takes it (`bicraft_ui::play::duration`).
+fn play_time(text: &str) -> Result<&str, Failure> {
+    let number = text.strip_suffix(['s', 'm', 'h']).unwrap_or(text);
+    let ok = (1..=9).contains(&number.len()) && number.bytes().all(|b| b.is_ascii_digit());
+    ok.then_some(text)
+        .ok_or_else(|| usage(format!("--play needs a time (20s, 2m, 1h), got `{text}`")))
+}
+
 fn next<'a>(it: &mut impl Iterator<Item = &'a String>, flag: &str) -> Result<&'a str, Failure> {
     it.next()
         .map(String::as_str)
@@ -108,7 +118,7 @@ pub(crate) fn faces(mut dirs: Vec<PathBuf>) -> Arc<bicraft_render::face_server::
     )
 }
 
-/// The page a viewer opens (`--ui`, docs/webui.md).
+/// The page a viewer opens (`--ui`, docs/dev/interface.md, "Serving").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Ui {
     /// Not asked: the browser app, or the HTML page in a build without it.
@@ -137,18 +147,18 @@ impl Ui {
             (Ui::Html, _) => Ok((
                 true,
                 Some(
-                    "--ui html: this page will be removed in a later version; the browser app replaces it (docs/webui.md)",
+                    "--ui html: this page will be removed in 0.17.0; the browser app replaces it (docs/dev/interface.md)",
                 ),
             )),
             (Ui::Default | Ui::App, true) => Ok((false, None)),
             (Ui::App, false) => Err((
                 USAGE_ERROR,
-                "--ui egui: this bicraft was built without the browser app (docs/webui.md)".into(),
+                "--ui egui: this bicraft was built without the browser app (docs/dev/interface.md)".into(),
             )),
             (Ui::Default, false) => Ok((
                 true,
                 Some(
-                    "this bicraft was built without the browser app: the HTML page is served (docs/webui.md)",
+                    "this bicraft was built without the browser app: the HTML page is served (docs/dev/interface.md)",
                 ),
             )),
         }
@@ -157,7 +167,7 @@ impl Ui {
 
 /// Starts the viewer and announces it on stderr; `open` also launches the browser.
 /// `open_button`: the page's "Open in Power BI Desktop" button (`--no-open-button` turns it off).
-/// `ui`: the page announced and opened.
+/// `ui`: the page announced and opened; `play`: with its pages turning by themselves (`--play`).
 /// `control`: the UI control channel's relay to the app page (`--control`), its token written to
 /// that file. `font_dirs`: `--font-dir`.
 fn start_viewer(
@@ -165,7 +175,7 @@ fn start_viewer(
     open: bool,
     open_button: bool,
     interactions: bool,
-    ui: Ui,
+    (ui, play): (Ui, Option<&str>),
     control: Option<&Path>,
     font_dirs: Vec<PathBuf>,
 ) -> Result<ViewHandle, Failure> {
@@ -174,6 +184,13 @@ fn start_viewer(
         Arc::new(|path: &Path| bicraft_engine::open_with_default_app(path))
     });
     let (html, note) = ui.html(bicraft_view::webui::available())?;
+    if play.is_some() && html {
+        return Err((
+            USAGE_ERROR,
+            "--play: only the browser app turns the pages by itself, not the HTML page (docs/dev/interface.md)"
+                .into(),
+        ));
+    }
     let options = bicraft_view::ViewOptions {
         opener,
         interactions,
@@ -190,7 +207,10 @@ fn start_viewer(
     if let Some(note) = note {
         errln!("bicraft: {note}");
     }
-    let url = handle.page_url();
+    let mut url = handle.page_url();
+    if let Some(time) = play {
+        url.push_str(&format!("?play={time}"));
+    }
     errln!("bicraft: live viewer at {url}");
     if let (Some(file), Some(token)) = (control, handle.control_token()) {
         let text = json!({
@@ -252,6 +272,51 @@ fn open_browser(url: &str) {
     }
 }
 
+/// What a snapshot of `view` brings to the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    /// The data of the page shown.
+    Shown,
+    /// Every page's, and what the checks of the file find.
+    Rest,
+}
+
+/// What is left to publish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Left {
+    part: Part,
+    /// The snapshot before was of the same part and had no time left: the next one waits a little.
+    again: bool,
+}
+
+/// All that comes after the page shown.
+const REST: Option<Left> = Some(Left {
+    part: Part::Rest,
+    again: false,
+});
+
+/// Publishes `part` of what the session shows; what is left. The rest is evaluated behind the reader: a request of
+/// the page stops it (nothing is then published), and what was computed is kept for the next time.
+fn publish_part(handle: &ViewHandle, session: &Session, part: Part) -> Option<Left> {
+    let shown = part == Part::Shown;
+    let asked = handle.asked();
+    let _behind = (!shown).then(|| bicraft_engine::stop_with(Arc::clone(&asked)));
+    let limits = SnapshotLimits {
+        shown_page_only: shown,
+        validate: !shown,
+        ..SnapshotLimits::default()
+    };
+    let until = || !shown && asked.load(Ordering::SeqCst);
+    let Some((of_page, all)) = publish_unless(handle, session, &limits, until) else {
+        return REST;
+    };
+    match part {
+        Part::Shown if of_page > 0 => Some(Left { part, again: true }),
+        Part::Shown => REST,
+        Part::Rest => (all > 0).then_some(Left { part, again: true }),
+    }
+}
+
 /// Publishes the session's snapshot together with the images it references (served by the viewer
 /// at `/api/asset/<id>`). Returns whether visuals still wait for their data: a snapshot computes
 /// data within a time budget and leaves the rest `null` for the next snapshot.
@@ -260,13 +325,27 @@ fn publish(handle: &ViewHandle, session: &Session) -> bool {
 }
 
 fn publish_with(handle: &ViewHandle, session: &Session, limits: &SnapshotLimits) -> bool {
+    publish_unless(handle, session, limits, || false).is_some_and(|(_, all)| all > 0)
+}
+
+/// [`publish_with`], unless `dropped` once the snapshot is made; the visuals still waiting for their data, of the
+/// page shown and of all.
+fn publish_unless(
+    handle: &ViewHandle,
+    session: &Session,
+    limits: &SnapshotLimits,
+    dropped: impl Fn() -> bool,
+) -> Option<(usize, usize)> {
     let images = session.snapshot_assets();
     // (of a session that keeps it: `view`'s, never an agent's)
     let mut snap = session.snapshot_with(&SnapshotLimits {
         last_state: true,
         ..*limits
     });
-    let pending = data_pending(&snap);
+    if dropped() {
+        return None;
+    }
+    let pending = visuals_waiting(&snap);
     // BIcraft's own visuals: the renderer's drawing and hit map (the page has no drawing of them)
     let by_id = images.iter().map(|a| (a.id.clone(), a.bytes.clone())).collect();
     let drawings = bicraft_engine::view_drawings::add_drawings(&mut snap, &by_id);
@@ -281,7 +360,7 @@ fn publish_with(handle: &ViewHandle, session: &Session, limits: &SnapshotLimits)
     handle.publish_with_assets(snap, assets);
     // once published: the aggregation jobs the snapshot's visuals asked for
     session.background_work();
-    pending
+    Some(pending)
 }
 
 /// `--lang TAG`: the UI language of the generated visual text (M10.2).
@@ -323,7 +402,7 @@ pub(crate) fn mcp(args: &[String]) -> Result<u8, Failure> {
         open,
         open_button,
         interactions,
-        ui,
+        (ui, None),
         None,
         Vec::new(),
     )?);
@@ -369,7 +448,7 @@ fn republishing_server(handle: Arc<ViewHandle>) -> bicraft_mcp::Server {
 
 /// `bicraft-cli view PATH [--port N] [--open] [--data-root DIR] [--lang TAG] [--culture NAME]
 /// [--as-of YYYY-MM-DD] [--cache-abf CACHE.abf] [--no-open-button] [--read-only] [--ui html|egui]
-/// [--control [--control-file F]]`.
+/// [--control [--control-file F]] [--play TIME]`.
 pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
     let mut path = None;
     let mut port = 0;
@@ -384,6 +463,7 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
     let mut as_of = None;
     let mut control = false;
     let mut control_file = None;
+    let mut play = None;
     let mut font_dirs = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -395,6 +475,7 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
             "--font-dir" => font_dirs.push(PathBuf::from(next(&mut it, "--font-dir")?)),
             "--control" => control = true,
             "--control-file" => control_file = Some(PathBuf::from(next(&mut it, "--control-file")?)),
+            "--play" => play = Some(play_time(next(&mut it, "--play")?)?),
             "--ui" => ui = Ui::parse(next(&mut it, "--ui")?)?,
             "--lang" => lang = parse_lang(next(&mut it, "--lang")?)?,
             "--culture" => culture = Some(next(&mut it, "--culture")?.to_string()),
@@ -432,7 +513,8 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
     // what is being evaluated stops too
     let stop = asked_to_stop();
     session.set_cancel(Some(Arc::clone(&stop)));
-    // the page opens on what the report last showed, while its data loads (docs/webui.md)
+    // the page opens on what the report last showed, while its data loads (docs/dev/interface.md, "The last state of
+    // a report")
     session.set_last_state();
     // `--culture`: captions in that model culture (M10.4); kept across re-reads.
     session.display_culture = culture;
@@ -461,7 +543,7 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
             if !bicraft_view::webui::available() {
                 return Err((
                     USAGE_ERROR,
-                    "--control: this bicraft was built without the browser app that takes the requests (docs/webui.md)".into(),
+                    "--control: this bicraft was built without the browser app that takes the requests (docs/dev/interface.md)".into(),
                 ));
             }
             Some(
@@ -476,7 +558,7 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
         open,
         open_button,
         interactions,
-        ui,
+        (ui, play),
         control_file.as_deref(),
         font_dirs,
     )?;
@@ -488,8 +570,10 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
         };
         publish_with(&handle, &session, &layout);
     }
-    // republished until every visual has its data (each snapshot computes for a bounded time)
-    let mut data_left = publish(&handle, &session);
+    // the page shown first, then the others and the checks; republished until every visual has its data (each
+    // snapshot computes for a bounded time)
+    let asked = handle.asked();
+    let mut data_left = publish_part(&handle, &session, Part::Shown);
     // when what the report shows is to be kept: some time after the reader's last action
     let mut keep = Instant::now().checked_add(IDLE);
     errln!("bicraft: watching {} (Ctrl+C to stop)", path.display());
@@ -499,8 +583,15 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
         ..Follow::default()
     };
     while !stop.load(Ordering::SeqCst) {
-        // waits for the next poll, answering the page's reader actions meanwhile
-        let wait = if data_left { POLL } else { watcher.wait() };
+        // waits for the next poll, answering the page's reader actions meanwhile (one that comes from here on
+        // stops what is evaluated behind)
+        asked.store(false, Ordering::SeqCst);
+        let kept_in = keep.map(|at| at.saturating_duration_since(Instant::now()));
+        let wait = match data_left {
+            Some(left) if !left.again => Duration::ZERO,
+            Some(_) => POLL,
+            None => watcher.wait().min(kept_in.unwrap_or(Duration::MAX)),
+        };
         let until = Instant::now() + wait;
         let served = loop {
             let left = until.saturating_duration_since(Instant::now());
@@ -519,12 +610,12 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
                 watcher = Watcher::new(&other, &session);
                 path = other;
             }
-            data_left = left;
+            data_left = REST.filter(|_| left);
             continue;
         }
         if !watcher.poll() {
-            if data_left {
-                data_left = publish(&handle, &session);
+            if let Some(left) = data_left {
+                data_left = publish_part(&handle, &session, left.part);
             } else if keep.is_some_and(|at| Instant::now() >= at) {
                 session.keep_last_state();
                 keep = None;
@@ -543,7 +634,7 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
                 bicraft_env::files::plain(&e.to_string())
             ),
         }
-        data_left = publish(&handle, &session);
+        data_left = publish_part(&handle, &session, Part::Shown);
         watcher.reloaded(&path, &session);
         // (the file is another one: so are the values to keep)
         keep = Instant::now().checked_add(IDLE);
@@ -556,8 +647,8 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
     std::process::exit(STOPPED)
 }
 
-/// How `view` follows a reader's cross-report drillthrough (docs/view-snapshot.md, "Cross-report
-/// drillthrough"): the engine answers a handoff (`cross_report`) and leaves the session as it is;
+/// How `view` follows a reader's cross-report drillthrough (docs/dev/interface.md, "Drillthrough to another
+/// report"): the engine answers a handoff (`cross_report`) and leaves the session as it is;
 /// `view` then opens the other report in its session and applies the handoff there, and the
 /// watcher moves to that file. The target's Back answers `cross_back`, which `view` follows only
 /// to a report it came from by a drillthrough.
@@ -640,6 +731,8 @@ impl Follow {
             ));
         }
         let path = PathBuf::from(report);
+        // the report left opens again on the page it is left on
+        session.keep_last_state();
         session.execute("file.open", &json!({"path": path, "data_root": self.data_root}))?;
         let r = session.execute("view.interact", action)?;
         match forward {
@@ -659,7 +752,7 @@ impl Follow {
 /// Waits up to `wait` for a reader action from the page; runs every one that arrives as
 /// `view.interact` (republishing before answering, so the page's next snapshot is already sent),
 /// then drains the queue. Returns, when one ran, whether visuals still wait for their data (see
-/// [`publish`]). Without interactions it just sleeps. With `follow` (`view`), a cross-report
+/// [`publish`]), or, with `follow`, whether the other pages are left to publish. Without interactions it just sleeps. With `follow` (`view`), a cross-report
 /// drillthrough or its Back opens the other report ([`Follow`]).
 fn serve_interactions(
     handle: &ViewHandle,
@@ -693,7 +786,11 @@ fn serve_interactions(
             (r, _) => r,
         };
         if result.is_ok() || left.is_none() {
-            left = Some(publish(handle, session));
+            left = Some(match follow.is_some() {
+                // (the page asked for; the caller publishes the rest)
+                true => publish_part(handle, session, Part::Shown).is_some(),
+                false => publish(handle, session),
+            });
         }
         i.respond(result);
         next = handle.next_interaction(Duration::ZERO);
@@ -734,6 +831,17 @@ mod tests {
     use std::time::Instant;
 
     #[test]
+    fn the_time_of_play_goes_to_the_address_as_it_is_or_not_at_all() {
+        assert_eq!(play_time("20s"), Ok("20s"));
+        assert_eq!(play_time("2m"), Ok("2m"));
+        for odd in ["", "s", "-5s", "20s&embed=1", "20 s", "soon"] {
+            assert!(play_time(odd).is_err(), "{odd}");
+        }
+        // the HTML page turns nothing
+        assert!(start_viewer(0, false, false, true, (Ui::Html, Some("20s")), None, Vec::new()).is_err());
+    }
+
+    #[test]
     fn ports_are_checked() {
         assert_eq!(parse_port("8080", "--port").unwrap(), 8080);
         assert!(parse_port("70000", "--port").is_err());
@@ -745,7 +853,7 @@ mod tests {
         assert_eq!(Ui::Default.html(true).unwrap(), (false, None));
         assert_eq!(Ui::App.html(true).unwrap(), (false, None));
         let (html, note) = Ui::Html.html(true).unwrap();
-        assert!(html && note.unwrap().contains("later version"), "{note:?}");
+        assert!(html && note.unwrap().contains("0.17.0"), "{note:?}");
         // without the app: the page, and why; asked for the app, an error
         let (html, note) = Ui::Default.html(false).unwrap();
         assert!(
@@ -888,6 +996,90 @@ mod tests {
         std::thread::spawn(move || http(addr, request))
     }
 
+    /// What the viewer shows, as the page reads it.
+    fn state(addr: SocketAddr) -> serde_json::Value {
+        let port = addr.port();
+        let (status, body) = http(
+            addr,
+            format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(status, 200);
+        serde_json::from_str(&body).unwrap()
+    }
+
+    /// How many visuals of page `name` have their data.
+    fn answered(snap: &serde_json::Value, name: &str) -> usize {
+        snap["report"]["pages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| p["display_name"] == name)
+            .flat_map(|p| p["visuals"].as_array().cloned().unwrap_or_default())
+            .filter(|v| v["data"].is_object())
+            .count()
+    }
+
+    /// Main, and a second page of a table, "Other".
+    fn two_pages() -> (Session, String, String) {
+        let (mut s, page, slicer, _) = slicer_and_card();
+        s.execute("page.add", &json!({"display_name": "Other"})).unwrap();
+        s.execute(
+            "visual.add",
+            &json!({"page": "Other", "visual_type": "tableEx", "x": 0, "y": 0, "width": 100, "height": 100,
+                    "fields": [{"role": "Values", "field": "Sales[Category]"}, {"role": "Values", "field": "[Total]"}]}),
+        )
+        .unwrap();
+        s.execute("page.set_active", &json!({"page": "Main"})).unwrap();
+        (s, page, slicer)
+    }
+
+    /// The page shown is sent before the others are evaluated (G271).
+    #[test]
+    fn the_page_shown_is_sent_first() {
+        let handle = bicraft_view::start("127.0.0.1:0".parse().unwrap()).unwrap();
+        let (s, _, _) = two_pages();
+        let left = publish_part(&handle, &s, Part::Shown);
+        let first = state(handle.addr());
+        assert!(answered(&first, "Main") > 0, "{first}");
+        assert_eq!(answered(&first, "Other"), 0);
+        assert_eq!(left, REST);
+        assert_eq!(publish_part(&handle, &s, Part::Rest), None);
+        assert_eq!(answered(&state(handle.addr()), "Other"), 1);
+    }
+
+    /// A request that waits stops what is evaluated behind, which is taken up again after it (G936).
+    #[test]
+    fn a_click_stops_the_other_pages() {
+        let options = bicraft_view::ViewOptions {
+            interactions: true,
+            ..bicraft_view::ViewOptions::default()
+        };
+        let handle = bicraft_view::start_with("127.0.0.1:0".parse().unwrap(), options).unwrap();
+        let (mut s, page, slicer) = two_pages();
+        publish_part(&handle, &s, Part::Shown);
+        let client = click_toys(&handle, &page, &slicer);
+        let asked = handle.asked(); // (lowered by the loop of `view`)
+        for _ in 0..1000 {
+            if asked.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            publish_part(&handle, &s, Part::Rest),
+            REST,
+            "stopped, and left to do"
+        );
+        assert_eq!(answered(&state(handle.addr()), "Other"), 0);
+        let mut follow = Follow::default();
+        let left = serve_interactions(&handle, &mut s, Duration::from_secs(10), Some(&mut follow));
+        assert_eq!(left, Some(true), "the other pages are left to publish");
+        assert_eq!(client.join().unwrap().0, 200);
+        asked.store(false, Ordering::SeqCst);
+        assert_eq!(publish_part(&handle, &s, Part::Rest), None);
+        assert_eq!(answered(&state(handle.addr()), "Other"), 1);
+    }
+
     #[test]
     fn view_follows_a_cross_report_drillthrough_and_its_back() {
         // G51: page.html's Drill through to another report's page: `view` opens that report in
@@ -977,7 +1169,7 @@ mod tests {
         let (mut s, page, slicer, card) = slicer_and_card();
         let stored = s.report.clone();
 
-        let handle = start_viewer(0, false, false, true, Ui::default(), None, Vec::new()).unwrap();
+        let handle = start_viewer(0, false, false, true, (Ui::default(), None), None, Vec::new()).unwrap();
         let addr = handle.addr();
         publish(&handle, &s);
         assert_eq!(card_value(addr, &card), json!(155));
@@ -1075,7 +1267,8 @@ mod tests {
         // page's clicks on the agent's session, which the agent's next call sees
         let (s, page, slicer, card) = slicer_and_card();
         let stored = s.report.clone();
-        let handle = Arc::new(start_viewer(0, false, false, true, Ui::default(), None, Vec::new()).unwrap());
+        let handle =
+            Arc::new(start_viewer(0, false, false, true, (Ui::default(), None), None, Vec::new()).unwrap());
         let addr = handle.addr();
         let mut server = republishing_server(Arc::clone(&handle));
         *server.session() = s;
@@ -1100,7 +1293,7 @@ mod tests {
         let reply = server.handle_line(&call.to_string()).unwrap();
         assert!(reply.contains("Toys"), "{reply}");
         // read-only: the hook stops once the data are in
-        let quiet = start_viewer(0, false, false, false, Ui::default(), None, Vec::new()).unwrap();
+        let quiet = start_viewer(0, false, false, false, (Ui::default(), None), None, Vec::new()).unwrap();
         let mut ro = republishing_server(Arc::new(quiet));
         ro.run_idle();
         assert!(!ro.idle_pending());

@@ -1,4 +1,4 @@
-//! `bicraft-cli refresh PATH [--allow-connector databricks]... [--table T]... [--external-links]
+//! `bicraft-cli refresh PATH [--allow-connector databricks]... [--table T]... [--external-links | --no-external-links]
 //! [--data-root DIR] [--backup] [--full] [--apply-refresh-policy] [--effective-date yyyy-MM-dd]
 //! [--partition NAME]...`: `model.refresh` on a PBIX file (the new rows go into its
 //! `DataModel`) or a PBIP project.
@@ -73,6 +73,9 @@ pub(crate) fn refresh(args: &[String]) -> Result<u8, Failure> {
             "--external-links" => {
                 params.insert("external_links".into(), json!(true));
             }
+            "--no-external-links" => {
+                params.insert("external_links".into(), json!(false));
+            }
             "--data-root" => {
                 params.insert("data_root".into(), json!(value(&mut it, a)?));
             }
@@ -122,13 +125,30 @@ pub(crate) fn refresh(args: &[String]) -> Result<u8, Failure> {
     Ok(OK)
 }
 
+/// How often the rows read are said on a terminal.
+const ROWS_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Whether [`ROWS_EVERY`] has gone by since `last`, which is then now.
+fn is_time(last: &std::sync::Mutex<std::time::Instant>) -> bool {
+    let mut last = last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let is = last.elapsed() >= ROWS_EVERY;
+    if is {
+        *last = std::time::Instant::now();
+    }
+    is
+}
+
 /// Says what a long save or refresh does, table after table, to who watches the terminal.
 pub(crate) fn say_how_far(session: &mut Session) {
     if !std::io::stderr().is_terminal() {
         return;
     }
-    session.set_writing(|now| match now {
+    let last = std::sync::Mutex::new(std::time::Instant::now());
+    session.set_writing(move |now| match now {
+        // (a line every few seconds, whatever the tables)
+        Writing::Read(..) if !is_time(&last) => {}
         Writing::Loading(table) => eprintln!("loading {table}…"),
+        Writing::Read(table, rows) => eprintln!("loading {table}, rows read: {rows}…"),
         Writing::Table(table, rows) => eprintln!("writing {table}, rows: {rows}…"),
         Writing::File => eprintln!("putting the file together…"),
         // (a refresh draws nothing)

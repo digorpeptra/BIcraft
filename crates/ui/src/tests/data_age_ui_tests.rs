@@ -56,9 +56,11 @@ fn said(h: &Harness<'_, App>) -> String {
     crate::data_age::label(h.state()).unwrap_or_default()
 }
 
+/// The rows the last refresh read, which the status bar says when all went well.
 fn rows(h: &Harness<'_, App>) -> Option<Value> {
-    let answer = h.state().cmd.result.clone()?.1?;
-    answer.ok().map(|v| v["tables"][0]["rows"].clone())
+    assert!(h.state().cmd.result.is_none(), "no window to close");
+    let (_, v) = h.state().cmd.told.as_ref()?;
+    v.pointer("/tables/0/rows").cloned()
 }
 
 #[test]
@@ -85,11 +87,10 @@ fn a_project_over_a_web_source_offers_to_load_it_once_and_tells_its_age() {
     assert!(h.query_by_label_contains("Data read 20").is_some());
 
     // F5 asks no more while the report is open
-    h.state_mut().cmd.result = None;
+    h.state_mut().cmd.told = None;
     refresh(&mut h);
     assert!(!h.state().cmd.data_age.open && rows(&h).is_some());
 
-    h.state_mut().cmd.result = None;
     h.get_by_label_contains("Data read 20").click();
     steps(&mut h, 4);
     h.get_by_label("Remove the kept data").click();

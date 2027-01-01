@@ -326,6 +326,20 @@ impl Draw<'_> {
         self.visual_where(|v| v.visual_type.as_deref().is_some_and(|t| types.contains(&t)))
     }
 
+    /// One of BIcraft's visuals (page, visual), and the others of its page.
+    fn ours(&mut self) -> Option<(String, String, Vec<String>)> {
+        let is_ours = |v: &Visual| v.visual_type.as_deref().is_some_and(|t| t.starts_with("bicraft"));
+        let (p, v) = self.visual_where(is_ours)?;
+        let page = self.pages().iter().find(|x| x.name == p)?;
+        let mates = page
+            .visuals
+            .iter()
+            .filter(|x| is_ours(x) && x.name != v.name)
+            .map(|x| x.name.clone())
+            .collect();
+        Some((p, v.name, mates))
+    }
+
     /// A visual that shows fields, the place of one of them and its text.
     fn bound(&mut self) -> Option<(String, Visual, usize)> {
         let (p, v) = self.visual_where(|v| !v.fields.is_empty())?;
@@ -667,9 +681,8 @@ impl Draw<'_> {
             "visual" | "textbox" | "image" | "button" | "shape" | "icon" | "shape_map" | "slicer" => {
                 self.visual_params(id)
             }
-            "page" | "report" | "report_measure" | "bookmark" | "filter" | "theme" | "view" => {
-                self.report_params(id)
-            }
+            "page" | "report" | "report_measure" | "bookmark" | "filter" | "theme" | "identity" | "view"
+            | "zones" => self.report_params(id),
             _ => self.model_params(id),
         }
     }
@@ -1110,6 +1123,16 @@ impl Draw<'_> {
                 }
                 p
             }
+            "macro.run" => {
+                let on = self.r.one(&["current", "each"]);
+                json!({"macro": {"bicraft_macro": 1, "name": "Some edits", "steps": [
+                    {"command": "page.add", "params": {"display_name": "Macro"}, "makes": ["made"]},
+                    {"command": "page.rename", "params": {"page": "{{made}}", "display_name": "Made"}},
+                    {"command": "page.format", "params": {"background_color": self.r.one(COLORS)},
+                     "target": {"object": "page", "which": on}},
+                    {"command": "table.set", "params": {"description": "{{target}}"},
+                     "target": {"object": "table", "which": "each", "name": "*a*"}}]}})
+            }
             "measure.quick" => {
                 let base = dax_measure(&self.measure()?.1);
                 let c = self.column_field()?;
@@ -1252,6 +1275,7 @@ impl Draw<'_> {
             }
             "role.remove" => json!({"name": self.role()?}),
             "role.rename" => json!({"name": self.role()?, "new_name": self.name()}),
+            "role.duplicate" => json!({"name": self.role()?, "new_name": self.name()}),
             "role.set" => {
                 json!({"name": self.role()?, "description": self.text(), "model_permission": self.r.one(&["read", "none"])})
             }
@@ -1277,6 +1301,7 @@ impl Draw<'_> {
             "perspective.remove" => json!({"name": self.listed("perspectives", "name")?}),
             "culture.add" => json!({"name": self.r.one(&["fr-FR", "de-DE", "es-ES", "ja-JP"])}),
             "culture.remove" => json!({"name": self.listed("cultures", "name")?}),
+            "culture.rename" => json!({"name": self.listed("cultures", "name")?, "new_name": "fr-CA"}),
             "translation.set" => {
                 let object = match self.r.below(3) {
                     0 => json!({"table": self.table()?}),
@@ -1559,6 +1584,33 @@ impl Draw<'_> {
                 p["sort"] = json!(self.r.one(&["ascending", "descending", "custom"]));
                 p
             }
+            "filter.move" => {
+                // a card on a column, of a page or of the whole report
+                let r = self.s.report.as_ref()?;
+                let own = r
+                    .pages
+                    .iter()
+                    .map(|p| (Some(p.name.clone()), p.filter_config.as_ref()));
+                let cards: Vec<(Option<String>, String)> = std::iter::once((None, r.filter_config.as_ref()))
+                    .chain(own)
+                    .flat_map(|(page, config)| {
+                        let list = config.and_then(|c| c["filters"].as_array()).cloned();
+                        list.unwrap_or_default().into_iter().filter_map(move |c| {
+                            let column = c.pointer("/field/Column")?;
+                            let table = column.pointer("/Expression/SourceRef/Entity")?.as_str()?;
+                            let field = dax_column(table, column["Property"].as_str()?);
+                            Some((page.clone(), field))
+                        })
+                    })
+                    .collect();
+                let (page, field) = self.r.pick(&cards)?;
+                match page {
+                    Some(p) => json!({"level": "page", "page": p, "field": field, "to_level": "report"}),
+                    None => {
+                        json!({"level": "report", "field": field, "to_level": "page", "to_page": self.page()?})
+                    }
+                }
+            }
             "bookmark.capture" => {
                 json!({"display_name": self.name(), "data": self.r.chance(80), "display": self.r.chance(80), "current_page": self.r.chance(50)})
             }
@@ -1594,6 +1646,39 @@ impl Draw<'_> {
                     json!({"theme": {"name": self.name(), "dataColors": [self.color(), "#445566"], "background": "#FFFFFF"}, "force": true})
                 }
             }
+            "identity.apply" => {
+                let mut p = json!({"others": self.r.chance(50)});
+                if self.r.chance(70) {
+                    p["name"] = json!(self.identity()?);
+                } else {
+                    p["settings"] = json!({"fills": {"color1": self.color()}, "title": {"show": true}});
+                }
+                p
+            }
+            "zones.same" => {
+                let (p, v, mates) = self.ours()?;
+                let from = self.r.pick(&mates)?;
+                json!({"page": p, "visual": v, "as": from})
+            }
+            "visual.icons" => {
+                let (p, v, _) = self.ours()?;
+                let of = vec![
+                    (
+                        "rules",
+                        json!([{"if": "over", "n": self.r.below(50), "icon": "arrow-up"}]),
+                    ),
+                    ("size", json!(60 + self.r.below(300))),
+                    ("clear", json!(self.r.chance(30))),
+                ];
+                self.some(json!({"page": p, "visual": v, "others": "sun"}), of)
+            }
+            "zones.align" => {
+                let (p, v, mates) = self.ours()?;
+                json!({"page": p, "visual": v, "visuals": [self.r.pick(&mates)?]})
+            }
+            "identity.save" => json!({"name": self.name(), "settings": {"fills": {"kind": "hatched"}}}),
+            "identity.delete" => json!({"name": self.identity()?}),
+            "identity.import" => json!({"path": self.file("identity.json"), "name": self.name()}),
             "theme.import" => json!({"path": self.file("theme.json")}),
             "theme.remove" => json!({}),
             "theme.set_colors" => {
@@ -1623,8 +1708,20 @@ impl Draw<'_> {
                 json!({"name": self.name(), "good": self.color(), "styles": [
                     {"visual_type": "*", "object": "background", "property": "show", "value": self.r.chance(50)}]})
             }
+            "theme.from_visual" => self.at()?,
             _ => unknown(id),
         })
+    }
+
+    /// An identity the report keeps when there is one, else a ready one.
+    fn identity(&mut self) -> Option<String> {
+        let l = self.read("identity.list", json!({}))?;
+        let names: Vec<String> = l["identities"]
+            .as_array()?
+            .iter()
+            .filter_map(|i| i["name"].as_str().map(str::to_string))
+            .collect();
+        self.r.pick(&names)
     }
 
     fn report_measure(&mut self) -> Option<String> {
@@ -1681,6 +1778,22 @@ impl Draw<'_> {
                         json!({"page": p, "visual": v.name, "step": self.r.one(&["expand_all", "next", "up"])})
                     }
                 }
+            }
+            "visual.set_events" | "visual.add_event" => {
+                let mut p = self.at_where(|v| {
+                    v.visual_type
+                        .as_deref()
+                        .is_some_and(|t| t.starts_with("bicraftLineAreaPlus"))
+                })?;
+                if id == "visual.set_events" {
+                    let m = self.s.model.as_ref()?;
+                    let made = m.tables.iter().find(|t| t.name.starts_with("Events"))?;
+                    p["table"] = json!(made.name);
+                } else {
+                    p["date"] = json!(format!("2025-01-{:02}", 1 + self.r.below(28)));
+                    p["title"] = json!(self.text());
+                }
+                p
             }
             "visual.toggle_node" => {
                 let mut p = self.at_where(|v| {
@@ -2116,6 +2229,22 @@ impl Draw<'_> {
                 let clip = self.read("visual.copy", at)?;
                 json!({"page": self.page()?, "clip": clip})
             }
+            "visual.replace_fields" => {
+                let mut p = self.at_where(|v| !v.fields.is_empty())?;
+                let clip = self.read("visual.copy", p.clone())?;
+                let fields: Vec<&Value> = clip["fields"].as_array()?.iter().collect();
+                if fields.is_empty() {
+                    return None;
+                }
+                let from = self.r.one(&fields);
+                let to = match from["kind"].as_str() {
+                    _ if self.r.chance(20) => None,
+                    Some("measure") => Some(self.value_field()?),
+                    _ => Some(self.column_field()?),
+                };
+                p["fields"] = json!([{"from": from["field"], "to": to}]);
+                p
+            }
             "visual.copy_format" => {
                 let (p, v) = self.several(2)?;
                 json!({"page": p, "from": v[0], "to": [v[1]]})
@@ -2185,6 +2314,14 @@ impl Draw<'_> {
                     _ => None,
                 })?;
                 json!({"page": p, "visual": v.name, "target": dax_measure(&m), "color": self.color()})
+            }
+            "visual.heat_grid" => {
+                let (rows, columns) = (self.column_field()?, self.column_field()?);
+                if rows == columns {
+                    return None;
+                }
+                json!({"page": self.page()?, "rows": rows, "columns": columns, "measure": self.value_field()?,
+                       "totals": self.r.chance(50)})
             }
             "visual.conditional" => {
                 let mut p = self.at_type(&["tableEx", "pivotTable", "card", "clusteredColumnChart"])?;

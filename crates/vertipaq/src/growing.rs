@@ -387,6 +387,16 @@ impl GrowingColumn {
         self.bytes.saturating_add(self.later_bytes)
     }
 
+    /// The bytes that numbering the rows that wait takes beside them while it lasts, about: the hash, the place and the part
+    /// of each, and first those kept for later as they came.
+    pub fn numbering_bytes(&self) -> usize {
+        const A_ROW: usize = 14;
+        let waiting = self.waiting.iter().map(Rows::values);
+        let later = self.later.iter().map(Later::len);
+        let waiting = waiting.fold(0, usize::saturating_add).saturating_mul(A_ROW);
+        waiting.saturating_add(later.fold(0, usize::saturating_add).saturating_mul(A_ROW + 8))
+    }
+
     /// Bytes held, about.
     pub fn heap_bytes(&self) -> usize {
         self.column

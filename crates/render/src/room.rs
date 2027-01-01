@@ -2,7 +2,7 @@
 //! visuals' TypeScript (`crates/engine/src/visual_runtime/room.ts`): first the axis titles, then the
 //! legend (beside a low and wide drawing, else left out), then the axis's values and names, every
 //! other one, and last the items without room, which are counted (`crate::cuts`).
-//! docs/drawing-limits.md "In a small place" has the order.
+//! docs/dev/render.md "In a small place" has the order.
 //! Role: render visual
 
 use crate::look::{clip_to, width_units};

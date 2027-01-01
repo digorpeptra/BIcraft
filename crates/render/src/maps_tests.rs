@@ -845,3 +845,36 @@ fn merc_of(city: &str) -> (f64, f64) {
     let c = &crate::towns::towns().cities[crate::towns::cities_named(city)[0]];
     (c.lon, c.lat)
 }
+
+/// G1227: a map's notes and a shape map's message are in the snapshot's language.
+#[test]
+fn a_maps_notes_speak_the_languages_of_the_snapshot() {
+    let cols = [("City", "Category", "City")];
+    let english = [
+        "place not found",
+        "places not found",
+        "not found",
+        "Made with",
+        "Offline, only",
+        "Shape map",
+        "Choose",
+    ];
+    for lang in ["fr", "de", "es", "it", "nl", "pt", "ja", "zh"] {
+        let mut said = Vec::new();
+        for rows in [
+            json!([["Paris"], ["Atlantis"]]),
+            json!([["Atlantis"], ["Utopia"]]),
+        ] {
+            let img = placed("map", lang, &cols, rows);
+            said.extend(doubts(&img).into_iter().map(|d| d.1));
+            said.extend(img.texts.iter().map(|t| t.text.clone()));
+        }
+        let shapes = shape_visual(json!({"source": "builtin"}), json!({}));
+        let img = render(&snap(json!([shapes]), lang));
+        said.extend(img.texts.iter().map(|t| t.text.clone()));
+        assert!(said.len() > 6, "{lang}: {said:?}");
+        for e in english {
+            assert!(!said.iter().any(|t| t.contains(e)), "{lang}: {e} in {said:?}");
+        }
+    }
+}

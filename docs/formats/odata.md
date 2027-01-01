@@ -86,13 +86,14 @@ options:
 | Option | Effect |
 |---|---|
 | `Implementation`, `ODataVersion`, `EnableBatch`, `Concurrent`, `ExcludedFromCacheKey`, `MaxUriLength` | accepted, without effect |
-| `FunctionOverloads` | accepted; each overload of a function import is its own entry whatever its value (Learn: the v4 default); `false`, one union function per name (Learn: the v3 default), is not implemented |
+| `FunctionOverloads` | `true`: each overload of a function import is its own entry; `false`: one function for all those of a name, whose parameters that some overload lacks are optional and last; a call runs the overload with the fewest parameters that takes those given. Default (Learn): `true` for v4, `false` for v3. Which overload Desktop runs, and how it writes the signature, were not observed |
+| `OmitValues` | `ODataOmitValues.Nulls`: requests carry `Prefer: omit-values=nulls` (OData 4.01 *Part 1: Protocol*, *Preference omit-values*), and a property left out is null |
 | `Headers` | more headers (as `Web.Contents`) |
 | `Query` | custom query options (texts), sent with every request; a name starting with `$` is refused, except `$expand` (2026-12-17, G69), sent with the entity set's requests only ([Navigation, complex and collection columns](#navigation-complex-and-collection-columns)) |
 | `Timeout` | each request's deadline |
 | `MoreColumns` | `true`: a `More Columns` column in the entity sets whose type is open or has derived types ([Open and derived types](#open-and-derived-types)) |
 
-Any other option (`IncludeAnnotations`, `OmitValues`, `ApiKeyName`, …) is refused. Requests send
+Any other option (`IncludeAnnotations`, `IncludeMetadataAnnotations`, `ApiKeyName`, …) is refused. Requests send
 `Accept: application/json;odata.metadata=minimal;IEEE754Compatible=true` and
 `OData-MaxVersion: 4.0`; the `$metadata` request sends `Accept: application/xml`.
 
@@ -189,7 +190,7 @@ up to 32 levels, aliases resolved), in `$metadata` order:
 | `Edm.Single`, `Edm.Double` | `Single`, `Double` | a number, or `"INF"`, `"-INF"`, `"NaN"`, a numeric string |
 | `Edm.Decimal` | decimal | a number (its JSON text) or a numeric string, exact |
 | `Edm.Date` | date | `YYYY-MM-DD` |
-| `Edm.DateTimeOffset` | datetimezone | `YYYY-MM-DDThh:mm[:ss[.f…]]` and `Z` or `±hh:mm` (milliseconds kept) |
+| `Edm.DateTimeOffset` | datetimezone | `YYYY-MM-DDThh:mm[:ss[.f…]]` and `Z` or `±hh:mm` (to 100 ns) |
 | `Edm.DateTime` (v2/v3) | datetime | ISO text, or `/Date(ms[±offset])/` (ms since 1970 UTC) |
 | `Edm.TimeOfDay` | time | `hh:mm[:ss[.f…]]` |
 | `Edm.Binary` | binary | base64 or base64url, padding optional |
@@ -225,7 +226,7 @@ after them. A property whose target entity type `$metadata` does not describe ha
 |---|---|
 | complex | a record of its properties (base type first), nested complex values at most 32 deep |
 | collection of primitives or complex values | a list; the values of all collections in one page count toward the evaluation's row cap |
-| `Edm.Duration`, `Edm.Time` | a duration (days, hours, minutes and seconds to the millisecond; years and months refused) |
+| `Edm.Duration`, `Edm.Time` | a duration (days, hours, minutes and seconds to 100 ns; years and months refused) |
 | navigation to one entity | a record, read only when used; `null` when the service answers 204 |
 | navigation to a collection | a table, read only when used, its pages followed as the entity set's |
 
@@ -324,8 +325,10 @@ number for `Edm.Single`, `Edm.Double`, `Edm.Decimal` (`NaN`, `INF`, `-INF` for t
 v2/v3 suffixed `f`, `d`, `M`), a date (v2/v3 `datetime'…T00:00:00'`); since 2026-12-23 a
 `datetimezone` (`2026-01-05T10:20:30+02:00`, v2/v3 `datetimeoffset'…'`), a `datetime` (v2/v3 only,
 `datetime'…'`), a `time` (`08:05:00`), a duration (`duration'P1DT1H30M'`, v2/v3 `time'…'`) and a
-binary value (`binary'-_8BAg'` in base64url, v2/v3 `X'FBFF'`). A value of another type
-(a `datetime` for an `Edm.DateTimeOffset`, a complex or collection parameter) is
+binary value (`binary'-_8BAg'` in base64url, v2/v3 `X'FBFF'`). Since 2026-12-31 a record or a list given to a
+v4 parameter of a complex, collection or entity type goes in JSON, by a parameter alias (`Near(spot=@spot)?@spot={"City":"Lyon"}`;
+*Part 2: URL Conventions*, *Complex and Collection Literals*, *Parameter Aliases*; dates, times and durations in the JSON format's texts).
+A value of another type (a `datetime` for an `Edm.DateTimeOffset`, a record for a v2/v3 parameter) is
 refused by name, nothing sent (`OData.Feed: the parameter … is not sent by BIcraft for this
 value`). The answer reads by the return type:
 
@@ -356,7 +359,9 @@ can be called on, after the function imports, named `<set or singleton>/<Namespa
 
 A key named as one of the function's parameters has `Key` after its name. The entities it returns
 are keyed under the one entity set of their type, when there is one. A function whose entity type
-has no key, or a key of a type BIcraft does not send, is not listed. These entries and their names
+has no key, or a key of a type BIcraft does not send, is not listed. A v3 function import with
+`IsBindable="true"` and `IsSideEffecting="false"` is bound the same way since 2026-12-31 ([MS-ODATA] 2.2.1.4 and 2.2.3.1): it is
+named after its entity container, `Shops/All.Till`, and called as `Shops(7)/All.Till()?day='mon'`; one with effects is an action. These entries and their names
 are BIcraft's choice: Learn's *OData.Feed* page does not describe bound functions.
 
 **Actions.** A bound action is not listed and is refused by its name (`Orders/Sales.Close`), as an
@@ -460,10 +465,8 @@ selecting one selects its property) and give its columns in name order.
 
 ## Not implemented
 
-Windows authentication and OAuth sign-in (Basic, Web API key and a supplied bearer token are
-read since 2026-11-20, [sharepoint.md](sharepoint.md)),
-`Web.BrowserContents`, `Web.Headers`, `IncludeAnnotations`, `OmitValues`, `FunctionOverloads = false` (one
-union function), function parameters of structured types, the bound functions of v3
-(`IsBindable`), the Navigator's functions, Atom `$links`, delta links, a type of its own for collection
+Kerberos (Basic, a Windows account by NTLM, a Web API key and a bearer token are sent,
+[sign-in.md](../dev/sign-in.md)),
+`Web.BrowserContents`, `Web.Headers`, `IncludeAnnotations`, structured parameters of v2/v3 functions, the Navigator's functions, Atom `$links`, delta links, a type of its own for collection
 columns (they are `any`), OData batch requests (SharePoint: [sharepoint.md](sharepoint.md)).
 See docs/gaps.md, G69.

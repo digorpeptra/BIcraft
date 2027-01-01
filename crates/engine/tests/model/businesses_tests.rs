@@ -1,7 +1,8 @@
 //! Twelve businesses whose data looks nothing alike, dirty as real files are, and the fifteen measures
 //! people of each trade ask for, against the answers another engine works out from the same raw files
-//! (`tests/businesses`, made by `oracles/businesses`; docs/dax-oracle.md, "Twelve businesses").
-//! `BICRAFT_BUSINESSES=FOLDER` reads another size, and prints how long each visual takes.
+//! (`tests/businesses`, made by `oracles/businesses`; docs/dev/dax-oracle.md, "Twelve businesses").
+//! `BICRAFT_BUSINESSES=FOLDER` reads another size, and prints how long each visual takes; the loaded models stay there, for
+//! the next run. `BICRAFT_BUSINESSES_ONLY=NAME,…` asks these questions alone, `BICRAFT_BUSINESSES_ALONE=0` none row by row.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -14,6 +15,12 @@ use bicraft_engine::Session;
 
 /// The model of a folder, its files loaded through their Power Query, saved and opened again.
 fn loaded(folder: &Path, name: &str, dir: &TempDir) -> Session {
+    let kept = std::env::var_os("BICRAFT_BUSINESSES").map(|_| folder.join(format!("{name}.pbix")));
+    if let Some(kept) = kept.as_ref().filter(|k| k.exists()) {
+        let mut s = Session::new();
+        s.execute("file.open", &json!({"path": kept})).unwrap();
+        return s;
+    }
     let bim = std::fs::read_to_string(folder.join(format!("{name}.bim"))).unwrap();
     let place = format!("{}{}", folder.display(), std::path::MAIN_SEPARATOR);
     let place = json!(place.replace('"', "\"\"")).to_string();
@@ -34,6 +41,12 @@ fn loaded(folder: &Path, name: &str, dir: &TempDir) -> Session {
             "{name}: loaded and saved in {:.1} s",
             began.elapsed().as_secs_f64()
         );
+    }
+    if let Some(kept) = kept {
+        // (whole or not there, should the run be stopped)
+        let part = kept.with_extension("part");
+        std::fs::copy(&pbix, &part).unwrap();
+        std::fs::rename(&part, &kept).unwrap();
     }
     let mut s = Session::new();
     run(&mut s, "file.open", json!({"path": pbix}));
@@ -183,11 +196,12 @@ fn check(name: &str) {
     let doc = std::fs::read_to_string(folder.join(format!("{name}.json"))).unwrap();
     let doc: Value = serde_json::from_str(&doc).unwrap();
     let only = std::env::var("BICRAFT_BUSINESSES_ONLY").ok();
+    let by_rows = std::env::var("BICRAFT_BUSINESSES_ALONE").map_or(true, |v| v != "0");
     let mut wrong = Vec::new();
     let questions = doc["questions"].as_array().unwrap();
     for q in questions {
         let id = q["id"].as_str().unwrap();
-        if only.as_deref().is_some_and(|o| o != id) {
+        if only.as_deref().is_some_and(|o| o.split(',').all(|o| o != id)) {
             continue;
         }
         let mut told = |way: &str, e: String| {
@@ -205,7 +219,14 @@ fn check(name: &str) {
             Err(e) => told("on a page", e),
         }
         let began = Instant::now();
+        s.execute("dax.clear_cache", &json!({})).unwrap();
         let visual = as_a_visual(&mut s, q);
+        if other.is_some() {
+            println!(
+                "{name} | {id} | with its totals | {:.3} s",
+                began.elapsed().as_secs_f64()
+            );
+        }
         // (asked cell by cell, it would be given up as well)
         let given_up = other.is_some() && visual.as_ref().is_err_and(|e| too_long(e));
         if let Err(e) = visual {
@@ -213,16 +234,13 @@ fn check(name: &str) {
         }
         if q["alone"] == true
             && !given_up
+            && by_rows
             && let Err(e) = row_by_row(&mut s, q)
         {
             told("row by row", e);
         }
-        if other.is_some() {
-            let took = began.elapsed().as_secs_f64();
-            println!("{name} | {id} | totals and row by row | {took:.3} s");
-            if slow && !given_up {
-                println!("{name} | {id} | why | {}", cause(&mut s, q));
-            }
+        if other.is_some() && slow && !given_up {
+            println!("{name} | {id} | why | {}", cause(&mut s, q));
         }
     }
     assert!(

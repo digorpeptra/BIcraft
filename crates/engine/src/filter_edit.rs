@@ -1,4 +1,4 @@
-//! The Filters pane's commands (docs/design.md §12, ROADMAP M11.13): filters on the page
+//! The Filters pane's commands (docs/dev/interface.md, "Filter cards", ROADMAP M11.13): filters on the page
 //! (`page.filter`, `page.clear_filters`), on every page (`report.filter`,
 //! `report.clear_filters`), the empty filter card a field dropped on a section adds, clearing a
 //! card's condition while keeping the card, and the values a basic filter lists
@@ -21,7 +21,7 @@ use crate::refs::{field_text, same_field};
 use crate::report::{page_at_mut, page_index, parts, visual_index};
 use crate::visual_props::{
     FILTER_PARAMS, apply_filters, card_json, field_from_json, field_to_json, filter_list, filters_without,
-    fresh_name, has_condition, insert_ordered, known_fields, parse_filters, resolve,
+    fresh_name, has_condition, insert_ordered, known_fields, parse_filters, resolve, set_single_select,
 };
 
 /// Most filter cards of one level.
@@ -190,8 +190,7 @@ fn add_card(
     cfg: &mut Option<Value>,
     field: &FieldRef,
     bound: bool,
-    hidden: Option<bool>,
-    locked: Option<bool>,
+    [hidden, locked, single]: [Option<bool>; 3],
     owner: &str,
 ) -> Result<Vec<String>, String> {
     let mut list = containers(cfg, owner)?;
@@ -210,6 +209,12 @@ fn add_card(
                 insert_ordered(o, key, json!(b), ORDER);
                 changes.push(format!("filter on {text}: {key} {b}"));
             }
+        }
+        if set_single_select(o, single) {
+            if single == Some(true) {
+                one_value(c, &text)?;
+            }
+            changes.push(format!("filter on {text}: one value at a time"));
         }
         put(cfg, list);
         return Ok(changes);
@@ -240,10 +245,26 @@ fn add_card(
     if let Some(l) = locked {
         c.insert("isLockedInViewMode".into(), json!(l));
     }
+    set_single_select(&mut c, single);
     list.push(Value::Object(c));
     changes.push(format!("filter card on {text} added"));
     put(cfg, list);
     Ok(changes)
+}
+
+/// Refuses "one value at a time" on a card whose condition holds several, or values left out.
+fn one_value(c: &Value, text: &str) -> Result<(), String> {
+    let condition = card_json(c)["condition"].take();
+    let several = condition
+        .get("in")
+        .and_then(Value::as_array)
+        .is_some_and(|v| v.len() > 1);
+    if several || condition.get("not_in").is_some() {
+        return Err(format!(
+            "the filter on {text} holds several values: give the one to keep in `in` with `single_select`"
+        ));
+    }
+    Ok(())
 }
 
 /// Clears the condition of the cards on `field` (every card when `None`). With `keep`, every
@@ -326,6 +347,9 @@ pub(crate) fn named_card(s: &mut Session, p: &Value, remove: bool) -> Result<Val
         .to_string();
     let hidden = flag(p, "hidden")?;
     let locked = flag(p, "locked")?;
+    if p.get("single_select").is_some_and(|v| !v.is_null()) {
+        return Err("`card` takes only `hidden` and `locked` (`single_select` is set with `field`)".into());
+    }
     let scope = Scope::Visual;
     with_cfg(s, p, scope, |cfg, _, _| {
         let mut list = containers(cfg, scope.owner())?;
@@ -369,10 +393,11 @@ pub(crate) fn filter_card(s: &mut Session, p: &Value, scope: Scope) -> Result<Va
     }
     let hidden = flag(p, "hidden")?;
     let locked = flag(p, "locked")?;
+    let single = flag(p, "single_select")?;
     with_cfg(s, p, scope, |cfg, model, known| {
         let field = field_of(p, model, known, scope)?.ok_or("missing string parameter `field`")?;
         let bound = known.iter().any(|k| same_field(k, &field));
-        add_card(cfg, &field, bound, hidden, locked, scope.owner())
+        add_card(cfg, &field, bound, [hidden, locked, single], scope.owner())
     })
 }
 
@@ -436,7 +461,7 @@ fn card_type(card: Option<&Value>, field: &FieldRef) -> String {
 }
 
 /// A reader's change of one filter card in `cfg` (`view.interact` `filter` and `filter_clear`,
-/// docs/view-snapshot.md "Reader filters"): the card on `p.field` gets the condition `p` states,
+/// docs/dev/interface.md "Filters changed by a reader"): the card on `p.field` gets the condition `p` states,
 /// or loses its condition with `clear`, as Power BI's reading view lets a reader change a filter.
 /// Refused: a card the author locked or hid in view mode, a field without a card (on a visual, a
 /// bound field counts as one, as the Filters pane lists it), the view-mode flags, and a change of
@@ -450,7 +475,7 @@ pub(crate) fn reader_change(
     clear: bool,
     types: bool,
 ) -> Result<Vec<String>, String> {
-    for k in ["hidden", "locked"] {
+    for k in ["hidden", "locked", "single_select"] {
         if p.get(k).is_some() {
             return Err(format!(
                 "`{k}` is the author's (the card's view-mode flag); a reader changes the condition only"
@@ -907,4 +932,119 @@ pub(crate) fn filter_order(s: &mut Session, p: &Value) -> Result<Value, String> 
         }
         order_cards(cfg, moved, sort, scope.owner())
     })
+}
+
+/// The level `key` of `p` names.
+fn level(p: &Value, key: &str) -> Result<Scope, String> {
+    match str_param(p, key)?.to_ascii_lowercase().as_str() {
+        "visual" => Ok(Scope::Visual),
+        "page" => Ok(Scope::Page),
+        "report" => Ok(Scope::Report),
+        _ => Err(format!("`{key}` must be visual, page or report")),
+    }
+}
+
+/// `filter.move {level, page?, visual?, field, to_level, to_page?, to_visual?}`: the card on `field` goes from a
+/// section of the Filters pane to another, with its condition, its lock, its eye and its single selection.
+pub(crate) fn filter_move(s: &mut Session, p: &Value) -> Result<Value, String> {
+    allow(
+        p,
+        &[
+            "level",
+            "page",
+            "visual",
+            "field",
+            "to_level",
+            "to_page",
+            "to_visual",
+        ],
+    )?;
+    let (from, to) = (level(p, "level")?, level(p, "to_level")?);
+    str_param(p, "field")?;
+    // a place not given is the one the card comes from
+    let place = |scope: Scope, page: &str, visual: &str| {
+        let mut o = Map::new();
+        for (k, given) in [("page", page), ("visual", visual)] {
+            if scope.keys().contains(&k)
+                && let Some(v) = p.get(given).or_else(|| p.get(k))
+            {
+                o.insert(k.into(), v.clone());
+            }
+        }
+        Value::Object(o)
+    };
+    let (source, target) = (place(from, "page", "visual"), place(to, "to_page", "to_visual"));
+    let mut taken = None;
+    with_cfg(s, &source, from, |cfg, model, known| {
+        let field = field_of(p, model, known, from)?.ok_or("missing string parameter `field`")?;
+        let list = containers(cfg, from.owner())?;
+        let card = list
+            .into_iter()
+            .find(|c| card_field(c).is_some_and(|f| same_field(&f, &field)));
+        let card =
+            card.ok_or_else(|| format!("{} filters have no card on {}", from.owner(), field_text(&field)))?;
+        taken = Some((field, card));
+        Ok(Vec::new())
+    })?;
+    let (field, mut card) = taken.ok_or("internal: no card taken")?;
+    let text = field_text(&field);
+    let ty = card.get("type").and_then(Value::as_str).unwrap_or_default();
+    if to != Scope::Visual
+        && (!matches!(field, FieldRef::Column { .. }) || matches!(ty, "TopN" | "VisualTopN"))
+    {
+        return Err(format!(
+            "the filter on {text} filters a visual only (a measure, an aggregation or a top N): it cannot go to \
+             {} filters",
+            to.owner()
+        ));
+    }
+    let added = with_cfg(s, &target, to, |cfg, _, known| {
+        let mut list = containers(cfg, to.owner())?;
+        let there = |c: &Value| card_field(c).is_some_and(|f| same_field(&f, &field));
+        if from == to && list.contains(&card) {
+            return Err("the card is in that section already (filter.order moves it within)".into());
+        }
+        if list.iter().any(|c| there(c) && c.get("filter").is_some()) {
+            return Err(format!("{} filters already have a filter on {text}", to.owner()));
+        }
+        // an empty card gives its place
+        let at = list.iter().position(there);
+        let empty = at.map(|i| list.remove(i));
+        if list.len() >= MAX_CARDS {
+            return Err(format!("{} filters already have {MAX_CARDS} cards", to.owner()));
+        }
+        let names: Vec<String> = list
+            .iter()
+            .filter_map(|c| c.get("name").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        let bound = known.iter().any(|k| same_field(k, &field));
+        let last = list
+            .iter()
+            .filter_map(|c| c.get("ordinal").and_then(Value::as_u64))
+            .max();
+        let o = card
+            .as_object_mut()
+            .ok_or_else(|| format!("the filter on {text} is not an object; it cannot be moved"))?;
+        let name = empty
+            .as_ref()
+            .and_then(|c| c.get("name").cloned())
+            .unwrap_or_else(|| json!(fresh_name(&names)));
+        o.insert("name".into(), name);
+        insert_ordered(o, "howCreated", json!(if bound { "Auto" } else { "User" }), ORDER);
+        o.shift_remove("ordinal");
+        let ordinal = empty
+            .as_ref()
+            .and_then(|c| c.get("ordinal").cloned())
+            .or_else(|| last.map(|n| json!(n.saturating_add(1))));
+        if let Some(n) = ordinal {
+            insert_ordered(o, "ordinal", n, ORDER);
+        }
+        list.insert(at.unwrap_or(list.len()), card);
+        put(cfg, list);
+        Ok(vec![format!("filter on {text} moved here")])
+    })?;
+    let left = with_cfg(s, &source, from, |cfg, _, _| {
+        clear_cards(cfg, Some(&field), false, from.owner())
+    })?;
+    Ok(json!({"changed": true, "field": text, "from": left, "to": added}))
 }

@@ -1,4 +1,4 @@
-//! The worker pool every parallel scan runs on (`docs/storage-engine.md`, "Worker pool").
+//! The worker pool every parallel scan runs on (`docs/dev/engine.md`, "The worker pool").
 //!
 //! Starting and joining threads per scan costs about 1.8 ms for 20 threads on Windows (0.2 ms on
 //! Linux), more than a whole scan of a million rows takes. The workers are therefore started once
@@ -74,7 +74,8 @@ impl Stop {
         }))
     }
 
-    fn is_told(&self) -> bool {
+    /// Whether it says to stop, for a loop on threads of its own that ends early by itself.
+    pub fn is_told(&self) -> bool {
         if self.0.told.load(Ordering::Relaxed) {
             return true;
         }
@@ -170,18 +171,9 @@ pub fn is_background() -> bool {
     BACKGROUND.with(Cell::get).is_some()
 }
 
-/// The machine's scan threads for the whole process (`BICRAFT_SCAN_THREADS`, else the available
-/// parallelism), at most 256.
+/// The machine's scan threads for the whole process ([`bicraft_env::threads::processors`]).
 pub(crate) fn process_threads() -> usize {
-    static N: OnceLock<usize> = OnceLock::new();
-    *N.once(|| {
-        bicraft_env::var("BICRAFT_SCAN_THREADS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|n| *n >= 1)
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
-            .min(256)
-    })
+    bicraft_env::threads::processors()
 }
 
 fn build(

@@ -33,6 +33,9 @@ pub(crate) struct Settings {
     pub allow: Vec<String>,
     /// Most rows one source query may return (0: [`DEFAULT_MAX_ROWS`]).
     pub max_rows: usize,
+    /// What the command said of Databricks' large results through cloud storage (`None`: the workspace's
+    /// own setting, [`crate::cloud_tokens`]).
+    pub links: Option<bool>,
     /// Bumped by every change, by `model.refresh` and by the settings of the sources
     /// ([`changes_sources`]): the rows kept from the sources are read again.
     pub epoch: u64,
@@ -52,6 +55,10 @@ pub(crate) struct Settings {
     /// Visuals read every column of the tables' rows, not only those they may need
     /// (`preview_dq.rs`, G141): tests compare both with it.
     pub every_column: bool,
+    /// Rows are read one by one, never grouped and counted (`preview_dq_counted.rs`): tests compare both with it.
+    pub every_row: bool,
+    /// Rows are grouped and counted however few they are, or however few are alike: tests check them with it.
+    pub counted: bool,
 }
 
 impl Settings {
@@ -103,7 +110,16 @@ pub(crate) fn changes_sources(id: &str, p: &Value) -> bool {
 
 /// `view.set_direct_query {allow_connectors, max_rows?, max_age_seconds?}`.
 pub(crate) fn view_set_direct_query(s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["allow_connectors", "max_rows", "max_age_seconds"])?;
+    allow(
+        p,
+        &[
+            "allow_connectors",
+            "max_rows",
+            "max_age_seconds",
+            "external_links",
+        ],
+    )?;
+    let links = crate::params::opt_bool(p, "external_links")?;
     if p.get("allow_connectors").is_none_or(Value::is_null) {
         return Err(
             "`allow_connectors` is required: the connector families DirectQuery tables may query \
@@ -150,6 +166,7 @@ pub(crate) fn view_set_direct_query(s: &mut Session, p: &Value) -> Result<Value,
     }
     s.direct_query.allow = ordered;
     s.direct_query.max_rows = max_rows;
+    s.direct_query.links = links;
     s.direct_query.max_age = max_age;
     s.direct_query.invalidate();
     s.preview.dq_clear();

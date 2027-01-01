@@ -1,4 +1,4 @@
-//! The native file dialogs without a modal loop (docs/desktop.md, "Dialogs"): each is rfd's
+//! The native file dialogs without a modal loop (docs/dev/interface.md, "File dialogs"): each is rfd's
 //! asynchronous dialog (on macOS a sheet on the window; on Windows and Linux a dialog run on a
 //! thread of rfd's), polled on the window's thread at each frame, whose answer goes to the UI's
 //! slot when it arrives, waking the window. A modal loop run from the UI's frame, inside winit's

@@ -56,7 +56,7 @@ Desktop observation: the tables' columns and the Navigator's M are not compared 
 | `AzureStorage.DataLake(url, [HierarchicalNavigation = true])` | One folder level, folders first: a folder's `Content` is the next level's table (`Kind` `Folder`, `Directory` true), a file's its bytes |
 | `AzureStorage.BlobContents(url)`, `AzureStorage.DataLakeContents(url)` | The bytes of the blob or file at the URL |
 | `AzureStorage.Tables(account)` | The account's tables: `Name`, `Data` (the table's entities, read when used) |
-| a table's `Data` | One row per entity: `PartitionKey`, `RowKey` (text), `Timestamp` (a UTC datetime, to the millisecond), `Content` (a record of the entity's other properties, in the answer's order, typed as below) |
+| a table's `Data` | One row per entity: `PartitionKey`, `RowKey` (text), `Timestamp` (a UTC datetime, to 100 ns), `Content` (a record of the entity's other properties, in the answer's order, typed as below) |
 | `HdInsight.Containers(account)`, `HdInsight.Contents(account)` | The storage account's containers, as `AzureStorage.Blobs` lists them (`Name`, `Data`) |
 | `HdInsight.Files(account, containerName)` | The container's blobs: the columns of a container's `Data` above |
 
@@ -69,7 +69,7 @@ query expanding the `Content` record column (`Table.ExpandRecordColumn`) runs; w
 An entity's property is typed by its `<name>@odata.type` annotation (Learn, *Payload format for
 Table service operations*): `Edm.Int64` (a JSON string) and `Edm.Int32` as whole numbers,
 `Edm.Double` as a number (`NaN`, `Infinity`, `-Infinity` written as strings), `Edm.DateTime` as a
-UTC datetime to the millisecond (the service writes seven decimals), `Edm.Binary` (base64) as a
+UTC datetime to 100 ns (the service writes seven decimals), `Edm.Binary` (base64) as a
 binary, `Edm.Guid` and `Edm.String` as text, `Edm.Boolean` as a logical. Without an annotation the
 JSON type decides (Learn: `Edm.Int32`, `Edm.Double`, `Edm.Boolean` and `Edm.String` are not
 annotated): a number without a fraction is a whole number, with one a double. A value that is not
@@ -127,7 +127,7 @@ that do not read are fatal.
 | Kind | How |
 |---|---|
 | Account key | `source.credentials {kind: "azurestorage", account, key}`: each request signed with Shared Key: the verb, eleven empty standard header lines (`Content-Length` empty for a GET), the `x-ms-` headers in lower case and sorted, then `/<account><encoded path>` and the query parameters in lower case, sorted, one per line; HMAC-SHA256 under the decoded key, in base64, sent as `Authorization: SharedKey <account>:<signature>`. In path style the account appears twice in the resource, as Learn says for the emulator. |
-| Organizational account | `source.sign_in {kind: "azurestorage", account}` (scope `https://storage.azure.com/.default`, renewed; [sign-in.md](../sign-in.md)), or a token entered with `source.credentials {kind: "azurestorage", account, authentication: "token", token}` (used as given, not renewed): `Authorization: Bearer` |
+| Organizational account | `source.sign_in {kind: "azurestorage", account}` (scope `https://storage.azure.com/.default`, renewed; [sign-in.md](../dev/sign-in.md)), or a token entered with `source.credentials {kind: "azurestorage", account, authentication: "token", token}` (used as given, not renewed): `Authorization: Bearer` |
 | Shared access signature | `source.credentials {…, authentication: "sas", token}`: the token as the portal gives it (`sv=…&sig=…`, a leading `?` dropped; `name=value` pairs, one a non-empty `sig`, at most 64, visible ASCII, no `#`, not a URL), appended as given to each request's query string after the request's own parameters, with no `Authorization` header. It is sent only over HTTPS, or to a loopback address (the emulator, the tests' fake): a plain-HTTP address elsewhere is refused before any request. A parameter the request sets itself (`comp`, `marker`…) is refused. Error messages mask the token's values. |
 | Anonymous | `source.credentials {…, authentication: "anonymous"}`: no authorization (public containers) |
 
@@ -214,7 +214,7 @@ and plain HTTP to a remote host refused before any request. Get data's two entri
 (`crates/ui/src/tests/get_data_storage_ui_tests.rs`): a container's CSV files combined, previewed
 and loaded with the account key, the containers with a token, a Data Lake folder anonymously and
 with a shared access signature. The readers are fuzzed (`azstorage_answers`,
-[fuzzing.md](../fuzzing.md)).
+[checks.md](../dev/checks.md#fuzzing)).
 
 Table Storage and HDInsight (2026-12-15), against the fake only: the Table service's string to
 sign (Learn's layout, the fake's own canonicalization), tables and entities over several pages
@@ -275,7 +275,7 @@ entry (2026-12-16) takes the path and an optional access token, stored as the ac
 - A real storage account: the Shared Key signature, the bearer token and the listings as the
   service writes them are untried.
 - Service principals (Learn lists them); Table Storage's Shared Key Lite, `$filter`/`$select`
-  folding and Atom answers (JSON only); `Timestamp` and `Edm.DateTime` below the millisecond.
+  folding and Atom answers (JSON only).
 - A shared access signature in an environment variable, and a SAS URL pasted whole (the token is
   typed alone).
 - Get data's Blob entry lists one container at a time as a folder (no combine across

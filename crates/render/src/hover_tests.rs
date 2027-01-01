@@ -6,7 +6,9 @@ fn mark(visual: &str, shape: HitShape, name: &str) -> Hit {
         visual: visual.into(),
         shape,
         action: HitAction::Send {
-            action: json!({"action": "select", "page": "p", "visual": visual, "point": [{"c": 0, "v": name}]}),
+            action: std::sync::Arc::new(
+                json!({"action": "select", "page": "p", "visual": visual, "point": [{"c": 0, "v": name}]}),
+            ),
             ctrl: true,
         },
         tip: vec![("Name".into(), name.into())],
@@ -459,4 +461,127 @@ fn a_turned_page_turns_a_bicraft_visual_once() {
         heads.sort_by(|a, b| a.0.total_cmp(&b.0));
         assert_eq!(heads[0].1.as_deref(), Some("Mar"), "{direction}");
     }
+}
+
+/// A line of thousands of points selects its rows by one region (G1361): a copy of what it selects for each of its
+/// segments took the memory of the whole machine.
+#[test]
+fn a_long_line_keeps_what_it_selects_once() {
+    let rows: Vec<Value> = (0..3_200)
+        .map(|i| json!([i, if i % 2 == 0 { "A" } else { "B" }, i * 37 % 101]))
+        .collect();
+    let img = drawn(json!([
+        {"name": "c", "type": "bicraftLineArea", "x": 10, "y": 10, "width": 640, "height": 360,
+         "chart_pack": {"kind": "linearea", "options": {}},
+         "data": {"status": "ok", "columns": [
+            {"name": "Day", "role": "axis", "kind": "column", "data_type": "int64"},
+            {"name": "Site", "role": "series", "kind": "column", "data_type": "string"},
+            {"name": "Sales", "role": "value", "kind": "measure"}],
+          "rows": rows}}
+    ]));
+    let points = |h: &crate::hits::Hit| match &h.action {
+        // (a list, or past 200 a set: one bit a row in hexadecimal)
+        crate::hits::HitAction::Send { action, .. } => {
+            match (&action["points"], action["points"]["rows"].as_str()) {
+                (Value::Array(list), _) => list.len(),
+                (_, Some(bits)) => bits
+                    .chars()
+                    .filter_map(|c| c.to_digit(16))
+                    .map(|d| d.count_ones() as usize)
+                    .sum(),
+                _ => 0,
+            }
+        }
+        _ => 0,
+    };
+    let kept: usize = img.hits.iter().map(points).sum();
+    assert!(
+        kept > 0 && kept <= rows.len(),
+        "{kept} points for {} rows",
+        rows.len()
+    );
+    // and the line is still under the pointer from one end to the other
+    let line = img.hits.iter().find(|h| points(h) > 0).unwrap();
+    let (x, _, w, _) = line.shape.bounds();
+    let (_, y, _, h) = img.plots.first().map_or(line.shape.bounds(), |p| p.area);
+    for share in [0.1, 0.5, 0.9] {
+        let at = x + w * share;
+        assert!(
+            (0..h as usize).any(|k| line.shape.contains(at, y + k as f32)),
+            "{share}"
+        );
+    }
+}
+
+/// Over ten thousand points the pointer looks at the few around it, and finds the one on top: counted, not timed.
+#[test]
+fn the_pointer_looks_at_the_points_around_it_alone() {
+    let rows: Vec<Value> = (0..10_000)
+        .map(|i| json!([format!("P{i}"), i * 7919 % 10_007, i * 104_729 % 9_973]))
+        .collect();
+    let columns = json!([
+        {"name": "K", "role": "Category", "kind": "column", "data_type": "string"},
+        {"name": "X", "role": "X", "kind": "measure", "data_type": "double"},
+        {"name": "Y", "role": "Y", "kind": "measure", "data_type": "double"}
+    ]);
+    let img = drawn(json!([chart("scatterChart", columns, json!(rows))]));
+    let marks = |h: &&Hit| matches!(h.shape, HitShape::Circle { .. });
+    assert_eq!(img.hits.iter().filter(marks).count(), 10_000);
+    let index = Index::new(&img.hits, img.width as f32, img.height as f32);
+    let mut most = 0;
+    for h in img.hits.iter().filter(marks).step_by(97) {
+        let HitShape::Circle { cx, cy, .. } = h.shape else {
+            continue;
+        };
+        let looked = index.cell(cx, cy).len() + index.wide.len();
+        most = most.max(looked);
+        assert_eq!(index.hit_at(&img.hits, cx, cy), hit_at(&img.hits, cx, cy));
+    }
+    // (spread evenly, a cell of the index and the points that reach it are a small part of the plot)
+    assert!(most > 0 && most < 10_000 / 20, "{most} regions looked at");
+}
+
+/// Points asked for one by one are all drawn, past the most rows another visual reads.
+#[test]
+fn every_point_asked_for_is_drawn() {
+    let n = crate::cuts::MAX_ROWS + 500;
+    let rows: Vec<Value> = (0..n)
+        .map(|i| json!([format!("P{i}"), i * 7919 % 10_007, i * 104_729 % 9_973]))
+        .collect();
+    let columns = json!([
+        {"name": "K", "role": "Category", "kind": "column", "data_type": "string"},
+        {"name": "X", "role": "X", "kind": "measure", "data_type": "double"},
+        {"name": "Y", "role": "Y", "kind": "measure", "data_type": "double"}
+    ]);
+    let mut v = chart("scatterChart", columns, json!(rows));
+    v["data"]["scatter"] = json!({"mode": "points", "points": n, "x": 1, "y": 2});
+    let img = drawn(json!([v]));
+    // (points drawn over others answer the pointer: the last of all among them)
+    let last = json!(format!("P{}", n - 1));
+    let of =
+        |h: &&Hit| matches!(&h.action, HitAction::Send { action, .. } if action["point"][0]["v"] == last);
+    let h = img.hits.iter().find(of).unwrap();
+    let HitShape::Circle { cx, cy, .. } = h.shape else {
+        panic!("{:?}", h.shape)
+    };
+    assert_eq!(hit_at(&img.hits, cx, cy).map(|h| &h.action), Some(&h.action));
+    // no more of them than can be told apart: each has its words, and the last ones are not left out
+    let marks = |h: &&Hit| matches!(h.shape, HitShape::Circle { .. });
+    let held = img.hits.iter().filter(marks).count();
+    assert!(held > crate::crowd::MANY && held < n, "{held}");
+}
+
+/// A heat map whose points are all in its cells has no row of its own, and is drawn.
+#[test]
+fn a_heat_map_without_a_point_apart_is_drawn() {
+    let v = crate::pdf_tests::heat_map();
+    let cells = |rows: Value| {
+        let mut v = v.clone();
+        v["data"]["rows"] = rows;
+        let img = drawn(json!([v]));
+        let cell = |h: &&Hit| matches!(&h.action, HitAction::Send { action, .. } if action["points"]["cell"].is_array());
+        img.hits.iter().filter(cell).count()
+    };
+    assert_eq!(cells(json!([])), 2);
+    assert_eq!(cells(json!([["P", 80, 45]])), 2);
 }

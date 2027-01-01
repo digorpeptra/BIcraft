@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use super::csv_forms::{self, Ends, Form};
 use super::misc::{Split, binary, decode, positions};
 use super::{Builtin, arg, b, conv_err, names, opt_number};
 use crate::csvscan::{self, Dialect, Quoting, Rec, Scan, Stop};
@@ -295,6 +296,11 @@ fn first_records(
 }
 
 fn csv_document(interp: &mut Interp, a: &[Value]) -> Res<Value> {
+    csv_of(interp, a, None)
+}
+
+/// `Csv.Document` of `text` in the place of its first argument.
+pub(crate) fn csv_of(interp: &mut Interp, a: &[Value], text: Option<String>) -> Res<Value> {
     let mut columns = arg(a, 1).clone();
     let mut delimiter = arg(a, 2).clone();
     let mut extra = opt_number(arg(a, 3))?;
@@ -328,11 +334,14 @@ fn csv_document(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     };
     let max = interp.row_hint.take();
     let records = match (max, arg(a, 0)) {
-        (Some(n), Value::Binary(bin)) if bin.unread().is_some() => {
+        (Some(n), Value::Binary(bin)) if text.is_none() && bin.unread().is_some() => {
             first_records(interp, bin, encoding, &rules, n)?
         }
         (_, v) => {
-            let mut src = source_text(interp, v, encoding)?;
+            let mut src = match text {
+                Some(text) => text,
+                None => source_text(interp, v, encoding)?,
+            };
             if max.is_none()
                 && !interp.by_rows
                 && !quote_anywhere
@@ -344,6 +353,11 @@ fn csv_document(interp: &mut Interp, a: &[Value]) -> Res<Value> {
                     Quoting::MNone
                 };
                 match csv_columns(interp, src, delim, quoting, &columns, extra)? {
+                    Ok(table) => return Ok(table),
+                    Err(text) => src = text,
+                }
+            } else if max.is_none() && !interp.by_rows {
+                match odd_columns(interp, src, &rules, &columns, extra)? {
                     Ok(table) => return Ok(table),
                     Err(text) => src = text,
                 }
@@ -433,14 +447,6 @@ fn csv_columns(
     columns: &Value,
     extra: Option<f64>,
 ) -> Res<Result<Value, String>> {
-    /// A chunk's records: each column's fields, placed in the text or (`rewritten`) in `text`.
-    struct Part {
-        cols: Vec<Vec<u64>>,
-        rewritten: Vec<(usize, usize)>,
-        text: String,
-        steps: u64,
-        wide: bool,
-    }
     if !Dialect::valid_delim(delim.as_bytes()) || extra.is_some_and(|e| e as i64 == 0) {
         return Ok(Err(src));
     }
@@ -459,51 +465,92 @@ fn csv_columns(
     };
     let width = cols.len();
     let work = |from: usize, nominal_end: usize| {
-        let init = || Part {
+        let init = || Part::new(width);
+        csvscan::parse_chunk(&src, from, nominal_end, true, &d, width, init, |p, rec| {
+            p.record(rec.count(), rec.terminated(), |i| rec.place(i))
+        })
+    };
+    let parts = csvscan::run_region(&src, 0, csvscan::threads(), &work);
+    if !parts.last().is_some_and(|p| p.stop == Stop::End) {
+        return Ok(Err(src));
+    }
+    let parts = parts.into_iter().map(|p| p.out).collect();
+    put_together(interp, src, parts, cols, extra)
+}
+
+/// The records of a part of a text: each column's fields, placed in the text or (`rewritten`) in `text`.
+pub(super) struct Part {
+    cols: Vec<Vec<u64>>,
+    rewritten: Vec<(usize, usize)>,
+    text: String,
+    steps: u64,
+    wide: bool,
+}
+
+impl Part {
+    pub(super) fn new(width: usize) -> Self {
+        Self {
             cols: vec![Vec::new(); width],
             rewritten: Vec::new(),
             text: String::new(),
             steps: 0,
             wide: false,
-        };
-        csvscan::parse_chunk(&src, from, nominal_end, true, &d, width, init, |p, rec| {
-            p.wide |= rec.count() > width;
-            // the record and, when a line break ends it, reading it
-            p.steps += 1 + u64::from(rec.terminated());
-            for (i, col) in p.cols.iter_mut().enumerate() {
-                let bits = match rec.place(i) {
-                    Some(Ok(r)) => span(r.start, r.len()),
-                    Some(Err(s)) => {
-                        p.rewritten.push((i, col.len()));
-                        p.text.push_str(s);
-                        span(p.text.len() - s.len(), s.len())
-                    }
-                    // missing fields of a short record are empty texts
-                    None => span(0, 0),
-                };
-                match bits {
-                    Some(bits) => col.push(bits),
-                    None => return false,
+        }
+    }
+
+    /// Adds a record of `count` fields, a line break ending it or not: `field` gives the place in the text of each or, when it
+    /// is not there as it reads, its text. Whether it can be held.
+    pub(super) fn record<'f>(
+        &mut self,
+        count: usize,
+        broken: bool,
+        mut field: impl FnMut(usize) -> Option<Result<std::ops::Range<usize>, &'f str>>,
+    ) -> bool {
+        self.wide |= count > self.cols.len();
+        // the record and, when a line break ends it, reading it
+        self.steps += 1 + u64::from(broken);
+        for (i, col) in self.cols.iter_mut().enumerate() {
+            let bits = match field(i) {
+                Some(Ok(r)) => span(r.start, r.len()),
+                Some(Err(s)) => {
+                    self.rewritten.push((i, col.len()));
+                    self.text.push_str(s);
+                    span(self.text.len() - s.len(), s.len())
                 }
+                // missing fields of a short record are empty texts
+                None => span(0, 0),
+            };
+            match bits {
+                Some(bits) => col.push(bits),
+                None => return false,
             }
-            true
-        })
-    };
-    let parts = csvscan::run_region(&src, 0, csvscan::threads(), &work);
+        }
+        true
+    }
+}
+
+/// The records of the parts of `src` one after the other, as the columns `cols`; the text back for [`csv_records`] when a record is
+/// too wide or there are too many.
+fn put_together(
+    interp: &mut Interp,
+    src: String,
+    parts: Vec<Part>,
+    cols: Vec<Column>,
+    extra: Option<f64>,
+) -> Res<Result<Value, String>> {
+    let width = cols.len();
     let rows = parts
         .iter()
-        .map(|p| p.out.cols.first().map_or(0, Vec::len))
+        .map(|p| p.cols.first().map_or(0, Vec::len))
         .sum::<usize>();
-    let whole = parts.last().is_some_and(|p| p.stop == Stop::End);
-    let wide = extra.is_some_and(|e| e as i64 == 1) && parts.iter().any(|p| p.out.wide);
-    if !whole || wide || width == 0 || rows > interp.limits.max_rows {
+    let wide = extra.is_some_and(|e| e as i64 == 1) && parts.iter().any(|p| p.wide);
+    if wide || width == 0 || rows > interp.limits.max_rows {
         return Ok(Err(src));
     }
-    interp.tick(parts.iter().map(|p| p.out.steps).sum())?;
+    interp.tick(parts.iter().map(|p| p.steps).sum())?;
     let mut text = src;
     let mut out: Vec<Vec<u64>> = (0..width).map(|_| Vec::with_capacity(rows)).collect();
-    for p in parts {
-        let mut p = p.out;
+    for mut p in parts {
         for (col, row) in p.rewritten {
             if let Some(bits) = p.cols.get_mut(col).and_then(|c| c.get_mut(row)) {
                 *bits = moved(*bits, text.len());
@@ -520,6 +567,38 @@ fn csv_columns(
         .map(|bits| Rc::new(Col::Cells(Cells::texts(Arc::clone(&text), bits))));
     let made = Rows::of_cols(rows, made.collect());
     crate::m::lib::table::make_rows(interp, cols, made).map(Ok)
+}
+
+/// [`csv_columns`] of a form that is not a single delimiter's ([`super::csv_forms`]).
+fn odd_columns(
+    interp: &mut Interp,
+    src: String,
+    rules: &CsvRules,
+    columns: &Value,
+    extra: Option<f64>,
+) -> Res<Result<Value, String>> {
+    if extra.is_some_and(|e| e as i64 == 0) {
+        return Ok(Err(src));
+    }
+    let form = Form {
+        ends: match &rules.fields {
+            Fields::Delimiters(ds) => Ends::At(ds.iter().map(|d| d.to_string()).collect()),
+            Fields::Whitespace => Ends::Space,
+            Fields::Positions(Native::SplitByPositions(ps, false)) => Ends::Positions(ps.to_vec()),
+            Fields::Positions(_) => return Ok(Err(src)),
+        },
+        quotes_span_lines: rules.quotes_span_lines,
+        quote_anywhere: rules.quote_anywhere,
+        max_cell: interp.limits.max_cell_bytes,
+    };
+    let Ok(cols) = csv_header(interp, columns, csv_forms::first_width(&src, &form)) else {
+        return Ok(Err(src));
+    };
+    interp.check_stop()?;
+    match csv_forms::parts(&src, &form, cols.len()) {
+        Some(parts) => put_together(interp, src, parts, cols, extra),
+        None => Ok(Err(src)),
+    }
 }
 
 pub(crate) fn default_cols(n: usize) -> Vec<Column> {

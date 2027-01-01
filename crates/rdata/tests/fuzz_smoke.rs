@@ -1,4 +1,4 @@
-//! Stable-Rust fuzz smoke test of the R data reader (docs/fuzzing.md): random bytes behind real
+//! Stable-Rust fuzz smoke test of the R data reader (docs/dev/checks.md, "The smoke tests"): random bytes behind real
 //! headers, and the fixture files (decompressed and as they are) with bytes changed or cut,
 //! never panic, and what reads stays within the caps.
 

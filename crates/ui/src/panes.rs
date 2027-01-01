@@ -1,4 +1,5 @@
-//! The Report view's task panes on the right, as in Power BI Desktop (docs/design.md §5, §12):
+//! The Report view's task panes on the right, as in Power BI Desktop (docs/dev/interface.md, "The window's layout"
+//! §5, §12):
 //!
 //! - **Data** (the rightmost): a search box, a toggle for hidden objects, and the model's tables
 //!   with their columns, measures (the calculator glyph), hierarchies and levels, grouped by
@@ -70,6 +71,7 @@ pub const COMMANDS: &[&str] = &[
     "visual.move_field",
     "visual.set_aggregation",
     "visual.set_type",
+    crate::heat_grid_ui::COMMAND,
     "measure.add",
     "table.rename",
     "table.entered_data",
@@ -135,6 +137,9 @@ pub struct PanesUi {
     /// preferences keep the other panes').
     perf_width: Option<f32>,
     problems_width: Option<f32>,
+    /// The width the page gives its Filters pane, and the one the person dragged it to instead: for the
+    /// session, and until the page's own changes.
+    filters_dragged: Option<(f32, f32)>,
     /// The reader opened the Filters pane on a page without a filter ([`pane_open`]).
     pub filters_asked: bool,
     /// The window is narrower than [`FILTERS_FROM_WIDTH`] ([`pane_open`]).
@@ -197,11 +202,18 @@ impl DataTrees {
             .is_some_and(|x| std::sync::Arc::ptr_eq(x, snap))
             && self.show_hidden == show_hidden;
         if !fresh {
+            let measures_only = measures_only(snap.get("model"));
             let mut tables: Vec<(usize, String, Vec<Node>)> = arr(snap.pointer("/model/tables"))
                 .iter()
                 .take(MAX_ITEMS)
                 .enumerate()
-                .map(|(i, tv)| (i, s(tv, "name").unwrap_or_default(), table_tree(tv, show_hidden)))
+                .map(|(i, tv)| {
+                    (
+                        i,
+                        s(tv, "name").unwrap_or_default(),
+                        table_tree(tv, show_hidden, measures_only),
+                    )
+                })
                 .collect();
             tables.sort_by_key(|x| x.1.to_lowercase());
             self.tables = tables;
@@ -286,6 +298,8 @@ pub struct Field {
     pub summarize: Option<String>,
     /// The column's data category (`City`, `Country`…), when the model says.
     pub category: Option<String>,
+    /// The model discourages implicit measures: the column takes no total of its own.
+    pub measures_only: bool,
 }
 
 /// A field bound to a visual, dragged out of its well.
@@ -384,7 +398,7 @@ fn s(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).map(str::to_string)
 }
 
-fn arr(v: Option<&Value>) -> &[Value] {
+pub(crate) fn arr(v: Option<&Value>) -> &[Value] {
     v.and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()
 }
 
@@ -481,6 +495,9 @@ pub fn items_of(v: &Value) -> Vec<Item> {
 /// The aggregation `summarize_by` asks for a number column going to a value well (`None`: the
 /// column itself).
 fn summarized(f: &Field) -> Option<&'static str> {
+    if f.measures_only {
+        return None;
+    }
     match f.summarize.as_deref().map(str::to_ascii_lowercase).as_deref() {
         Some("none") => None,
         Some("average") => Some("Avg"),
@@ -542,7 +559,7 @@ pub fn default_target(roles: &[Role], bound: &[(String, String)], f: &Field) -> 
         tries.extend(
             roles
                 .iter()
-                .filter(|r| r.kind == RoleKind::Measure)
+                .filter(|r| r.kind == RoleKind::Measure && !f.measures_only)
                 .map(|r| (r, agg("Count"))),
         );
     }
@@ -691,7 +708,7 @@ const AGGREGATIONS: &[(&str, &str, &str, bool)] = &[
     ("Avg", "Average", "Moyenne", true),
     ("Min", "Minimum", "Minimum", false),
     ("Max", "Maximum", "Maximum", false),
-    ("Count", "Count", "Nombre", false),
+    ("Count", "Count (distinct)", "Nombre (distincts)", false),
     ("CountNonNull", "Count (not blank)", "Nombre (non vides)", false),
     ("Median", "Median", "Médiane", true),
     ("StandardDeviation", "Standard deviation", "Écart type", true),
@@ -812,16 +829,27 @@ fn bind_default(app: &mut App, sel: &VisualSel, v: &Value, f: &Field) {
                 json!({"page": sel.page, "visual": sel.visual, "role": role, "field": text}),
             );
         }
+        None if f.measures_only && !f.measure && roles.iter().any(|r| r.kind == RoleKind::Measure) => {
+            app.status = no_implicit(app.lang).to_string();
+        }
         None => {
             app.status = app
                 .lang
                 .t(
-                    "This visual has no room for that field: drop it on a well.",
-                    "Ce visuel n'a pas de place pour ce champ : déposez-le dans un emplacement.",
+                    "This visual has no room for that field: take one of its fields out first (the × beside it).",
+                    "Ce visuel n'a pas de place pour ce champ : retirez d'abord l'un de ses champs (la × à côté de lui).",
                 )
                 .to_string();
         }
     }
+}
+
+/// Why a column takes no total in a model that discourages implicit measures.
+fn no_implicit(l: Lang) -> &'static str {
+    l.t(
+        "This model discourages implicit measures: create a measure for the total of this column.",
+        "Ce modèle déconseille les mesures implicites : créez une mesure pour le total de cette colonne.",
+    )
 }
 
 /// The pointer's position this frame.
@@ -850,7 +878,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let l = app.lang;
     let window = ui.ctx().content_rect().width();
     app.panes.narrow = window < FILTERS_FROM_WIDTH;
-    app.panes.small = window < BESIDE_FROM_WIDTH;
+    // (a phone on its side has no height for a pane beside its page either)
+    app.panes.small = window < BESIDE_FROM_WIDTH || crate::phone::reads(app, ui.ctx());
     if over_page(app) {
         pane_over(app, ui, frame);
         return;
@@ -977,8 +1006,13 @@ fn pane_over(app: &mut App, ui: &mut Ui, frame: egui::Frame) {
         return;
     }
     let room = ui.available_rect_before_wrap();
-    // a strip of the page stays in sight beside it
-    let w = pane_width(app, pane).min(room.width() - STRIP_W);
+    // a strip of the page stays in sight beside it, but in a window as narrow as a phone
+    let phone = crate::phone::reads(app, &ctx);
+    let w = if crate::phone::narrow(&ctx) {
+        room.width()
+    } else {
+        pane_width(app, pane).min(room.width() - STRIP_W)
+    };
     let rect = egui::Rect::from_min_max(egui::pos2(room.max.x - w, room.min.y), room.max);
     if !rect.is_positive() {
         return;
@@ -991,6 +1025,9 @@ fn pane_over(app: &mut App, ui: &mut Ui, frame: egui::Frame) {
             // the page under it takes no click
             ui.allocate_rect(rect, egui::Sense::hover());
             let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+            if phone {
+                crate::phone::thumbs(&mut ui);
+            }
             let panel = egui::Panel::right("bicraft-pane-over")
                 .resizable(false)
                 .exact_size(w);
@@ -1108,13 +1145,22 @@ fn on_rail(app: &App, pane: Pane) -> bool {
     }
 }
 
+/// The width the page shown gives its Filters pane (`page.format_filter_pane {width}`).
+fn page_filters_width(app: &App) -> Option<f32> {
+    crate::filter_pane_ui::active_style(app).pane.width
+}
+
 /// The width `pane` was given.
 fn pane_width(app: &App, pane: Pane) -> f32 {
     let p = &app.prefs.panes;
     match pane {
         Pane::Data => p.data_width,
         Pane::Build => p.build_width,
-        Pane::Filters => p.filters_width,
+        Pane::Filters => match (page_filters_width(app), app.panes.filters_dragged) {
+            (Some(page), Some((from, to))) if from == page => to,
+            (Some(page), _) => page,
+            (None, _) => p.filters_width,
+        },
         Pane::Selection => p.selection_width,
         Pane::Bookmarks => p.bookmarks_width,
         Pane::Sync => p.sync_width,
@@ -1139,7 +1185,13 @@ fn panel(app: &App, pane: Pane, name: &'static str) -> egui::Panel {
             .resizable(false)
             .exact_size(max)
     } else {
-        egui::Panel::right(name)
+        // egui keeps the width of a panel by its name: a page's own width has one of its own
+        let own = page_filters_width(app).filter(|_| pane == Pane::Filters);
+        let panel = match own {
+            Some(w) => egui::Panel::right((name, "page", w.to_bits())),
+            None => egui::Panel::right(name),
+        };
+        panel
             .resizable(true)
             .default_size(w)
             .size_range(*PANE_WIDTHS.start()..=max)
@@ -1349,7 +1401,16 @@ fn keep_width(app: &mut App, ui: &Ui, w: f32, pane: Pane) {
     if !w.is_finite() || app.panes.spare < 0.0 || ui.input(|i| i.pointer.any_down()) {
         return;
     }
-    let w = w.clamp(*PANE_WIDTHS.start(), *PANE_WIDTHS.end()).round();
+    let w = crate::prefs::pane_width(w).round();
+    if pane == Pane::Filters
+        && let Some(page) = page_filters_width(app)
+    {
+        // the page's width is the report's: a drag is not the person's own preference
+        if (pane_width(app, pane) - w).abs() >= 1.0 {
+            app.panes.filters_dragged = Some((page, w));
+        }
+        return;
+    }
     let kept = match pane {
         Pane::Data => &mut app.prefs.panes.data_width,
         Pane::Build => &mut app.prefs.panes.build_width,
@@ -1381,7 +1442,13 @@ pub(crate) fn title_row(ui: &mut Ui, title: &str, collapse_tip: &str) -> bool {
             ui.add(egui::Label::new(title).wrap());
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            collapse = widgets::icon_toggle(ui, Icon::ChevronRight, collapse_tip, true, false).clicked();
+            // (a sheet over a phone's screen closes, a pane at the side of the page folds)
+            let mark = if widgets::thumb(ui) {
+                Icon::Close
+            } else {
+                Icon::ChevronRight
+            };
+            collapse = widgets::icon_toggle(ui, mark, collapse_tip, true, false).clicked();
         });
     });
     ui.add_space(4.0);
@@ -1462,8 +1529,13 @@ fn sort_nodes(nodes: &mut [Node]) {
     }
 }
 
-/// A snapshot table's field tree (hidden objects only with `show_hidden`).
-fn table_tree(t: &Value, show_hidden: bool) -> Vec<Node> {
+/// Whether snapshot model `model` discourages implicit measures: its columns' totals are asked of measures.
+fn measures_only(model: Option<&Value>) -> bool {
+    model.and_then(|m| m.get("discourage_implicit_measures")) == Some(&Value::Bool(true))
+}
+
+/// A snapshot table's field tree (hidden objects only with `show_hidden`; `measures_only`: [`measures_only`]).
+fn table_tree(t: &Value, show_hidden: bool, measures_only: bool) -> Vec<Node> {
     let table = s(t, "name").unwrap_or_default();
     let mut nodes = Vec::new();
     let hidden = |v: &Value| v.get("hidden").and_then(Value::as_bool) == Some(true);
@@ -1482,6 +1554,7 @@ fn table_tree(t: &Value, show_hidden: bool) -> Vec<Node> {
             numeric: numeric(c.get("data_type").and_then(Value::as_str)),
             summarize: s(c, "summarize_by"),
             category: s(c, "data_category"),
+            measures_only,
         };
         place(
             &mut nodes,
@@ -1503,6 +1576,7 @@ fn table_tree(t: &Value, show_hidden: bool) -> Vec<Node> {
             numeric: true,
             summarize: None,
             category: None,
+            measures_only,
         };
         place(
             &mut nodes,
@@ -1538,6 +1612,7 @@ fn table_tree(t: &Value, show_hidden: bool) -> Vec<Node> {
                     ),
                     summarize: info.as_ref().and_then(|c| s(c, "summarize_by")),
                     category: info.as_ref().and_then(|c| s(c, "data_category")),
+                    measures_only,
                 })
             })
             .collect();
@@ -1655,7 +1730,7 @@ fn all_keys(snap: &Value, show_hidden: bool) -> BTreeSet<String> {
     for tv in arr(snap.pointer("/model/tables")).iter().take(MAX_ITEMS) {
         let table = s(tv, "name").unwrap_or_default();
         out.insert(format!("t:{table}"));
-        tree_keys(&table_tree(tv, show_hidden), 1, &table, &mut out);
+        tree_keys(&table_tree(tv, show_hidden, false), 1, &table, &mut out);
     }
     out
 }
@@ -2673,7 +2748,7 @@ fn group_note(app: &mut App, ui: &mut Ui, sel: &VisualSel) {
 /// bound to the visual's default role.
 fn toggle_field(app: &mut App, f: &Field) {
     let Some((sel, v)) = selected(app) else {
-        new_visual(app, f, None);
+        new_visual(app, new_visual_for(f), None);
         return;
     };
     let hits = is_bound(&v, f);
@@ -2804,25 +2879,29 @@ fn build_pane(app: &mut App, ui: &mut Ui) {
                     .color(t.text_dim),
                 );
             }
-            for role in &roles {
+            let wells: Vec<(String, String)> = roles
+                .iter()
+                .map(|r| {
+                    let cap = r.label.clone();
+                    (r.name.clone(), cap.unwrap_or_else(|| caption(&vtype, &r.name, l)))
+                })
+                .collect();
+            for (role, (_, cap)) in roles.iter().zip(&wells) {
                 let in_role: Vec<&Item> = items
                     .iter()
                     .filter(|i| i.role.eq_ignore_ascii_case(&role.name))
                     .collect();
-                let cap = role
-                    .label
-                    .clone()
-                    .unwrap_or_else(|| caption(&vtype, &role.name, l));
                 let well = Well {
                     sel: &sel,
                     role,
-                    cap: &cap,
+                    cap,
                     items: &in_role,
                     edit: &edit,
                     agg: &agg_state,
                     payload: payload.as_ref(),
                     model: model.as_deref(),
                     vtype: &vtype,
+                    wells: &wells,
                     lang: l,
                 };
                 if let Some(a) = well_ui(ui, &well, &mut renaming) {
@@ -2963,7 +3042,8 @@ pub fn visual_label(app: &App, v: &Value) -> String {
         })
         .unwrap_or_else(|| l.t("Custom visual", "Visuel personnalisé").to_string());
     match items_of(v).into_iter().next() {
-        Some(f) if ty.to_lowercase().ends_with("slicer") || ty == "advancedSlicerVisual" => {
+        // (BIcraft's own has its word in the middle of its type)
+        Some(f) if ty.to_lowercase().contains("slicer") => {
             crate::tr!(l, "{name}: {field}", "{name} : {field}", name, field = f.label)
         }
         _ => name,
@@ -3052,6 +3132,8 @@ fn gallery(app: &mut App, ui: &mut Ui, sel: Option<&VisualSel>, current: &str) {
     let cols = (((ui.available_width() + gap) / (cell + gap)).floor() as usize).max(5);
     let w = cell;
     let mut picked: Option<String> = None;
+    let heat = ribbon::state(app, crate::heat_grid_ui::COMMAND);
+    let mut grid_picked = false;
     // Desktop's gallery is tall; our panes are shorter, so it scrolls and keeps room for the
     // wells under it (a third of the pane at most).
     let h = (ui.available_height() * 0.34).clamp(80.0, 400.0);
@@ -3187,6 +3269,40 @@ fn gallery(app: &mut App, ui: &mut Ui, sel: Option<&VisualSel>, current: &str) {
                             ui.end_row();
                         }
                     }
+                    // a heat grid: a matrix, its colours, sizes and order set in one step
+                    let (rect, resp) = ui.allocate_exact_size(
+                        vec2(w, 28.0),
+                        if heat.is_ok() {
+                            Sense::click()
+                        } else {
+                            Sense::hover()
+                        },
+                    );
+                    if resp.hovered() && heat.is_ok() {
+                        ui.painter().rect_filled(rect, CornerRadius::same(4), t.hover);
+                    }
+                    icons::paint_visual_type(
+                        ui.painter(),
+                        Rect::from_center_size(rect.center(), vec2(22.0, 22.0)),
+                        crate::heat_grid_ui::PICTURE,
+                        t.text,
+                        heat.is_err(),
+                    );
+                    let label = crate::heat_grid_ui::name(l);
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, heat.is_ok(), label));
+                    let resp = resp.on_hover_text(format!(
+                        "{label}\n{}",
+                        l.t(
+                            "Two columns and a value: a matrix coloured by its values",
+                            "Deux colonnes et une valeur : une matrice colorée par ses valeurs"
+                        )
+                    ));
+                    grid_picked = resp.clicked() && heat.is_ok();
+                    resp.why_state(l, &heat);
+                    i += 1;
+                    if i.is_multiple_of(cols) {
+                        ui.end_row();
+                    }
                     // Desktop's "…" cell: Import a visual from a file, Remove a custom visual
                     let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
                     if resp.hovered() {
@@ -3209,6 +3325,10 @@ fn gallery(app: &mut App, ui: &mut Ui, sel: Option<&VisualSel>, current: &str) {
                     }
                 });
         });
+    if grid_picked {
+        crate::heat_grid_ui::pick(app, sel);
+        return;
+    }
     let Some(n) = picked else { return };
     match sel {
         Some(sel) => {
@@ -3238,9 +3358,9 @@ pub(crate) fn add_visual(app: &mut App, ty: &str) {
     };
     let Some(name) = s(&page, "name") else { return };
     let (w, h) = NEW_SIZE;
-    let (x, y) = free_spot(&page, w, h);
-    let p = json!({"page": name, "visual_type": ty, "x": x.round(), "y": y.round(),
-                   "width": w, "height": h});
+    let r = free_place(&page, w, h);
+    let p = json!({"page": name, "visual_type": ty, "x": r.min.x.round(), "y": r.min.y.round(),
+                   "width": r.width(), "height": r.height()});
     app.run(
         Call {
             id: "visual.add",
@@ -3262,6 +3382,8 @@ struct Well<'a> {
     model: Option<&'a Value>,
     /// The visual's type (a matrix offers column and row totals).
     vtype: &'a str,
+    /// Every well of the visual, by its role and its name.
+    wells: &'a [(String, String)],
     lang: Lang,
 }
 
@@ -3470,6 +3592,7 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
             let mut menu_spark = false;
             let mut menu_remove = false;
             let mut menu_move: Option<usize> = None;
+            let mut menu_well: Option<&str> = None;
             let mut menu_cf: Option<(&'static str, &'static str)> = None;
             let mut menu_quick = false;
             let value = matches!(it.kind.as_str(), "measure" | "aggregation");
@@ -3499,6 +3622,19 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
                     ui.close();
                 }
                 menu_move = move_items(ui, l, i, w.items.len());
+                // what a drag between two wells does
+                let others = w.wells.iter().filter(|(r, _)| !r.eq_ignore_ascii_case(&it.role));
+                if w.wells.len() > 1 {
+                    ui.menu_button(l.t("Move to", "Déplacer vers"), |ui| {
+                        ui.set_min_width(150.0);
+                        for (role, cap) in others {
+                            if ui.button(cap).clicked() {
+                                menu_well = Some(role);
+                                ui.close();
+                            }
+                        }
+                    });
+                }
                 // Desktop's "Show value as" (a value) and "Show items with no data" (a category)
                 if value {
                     ui.separator();
@@ -3629,6 +3765,12 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
                 target(&mut p);
                 act = Some(("visual.unbind", p));
             }
+            if let Some(to) = menu_well {
+                let mut p = json!({"page": w.sel.page, "visual": w.sel.visual, "role": it.role,
+                                   "to_role": to});
+                target(&mut p);
+                act = Some(("visual.move_field", p));
+            }
             if let Some(to) = menu_move {
                 let mut p = json!({"page": w.sel.page, "visual": w.sel.visual, "role": it.role,
                                    "to_index": to});
@@ -3637,7 +3779,7 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
             }
         }
         if w.edit.is_ok() {
-            if resp.drag_started() {
+            if resp.dragged() && crate::press::drags(ui.ctx()) {
                 DragAndDrop::set_payload(
                     ui.ctx(),
                     Drag::Bound(Bound {
@@ -3690,12 +3832,18 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
                             .as_deref()
                             .unwrap_or("none")
                             .eq_ignore_ascii_case(code);
-                        let ok = !*numbers || numeric;
+                        // a total the visual already has stays; another is a measure's
+                        let own = on || *code == "none" || !measures_only(w.model);
+                        let ok = own && (!*numbers || numeric);
                         let r = ui.add_enabled(ok, egui::Button::selectable(on, l.t(en, fr)));
-                        let why = l.t(
-                            "the column holds no numbers",
-                            "la colonne ne contient pas de nombres",
-                        );
+                        let why = if own {
+                            l.t(
+                                "the column holds no numbers",
+                                "la colonne ne contient pas de nombres",
+                            )
+                        } else {
+                            no_implicit(l)
+                        };
                         if reason(r, l, &need(Ok(()), ok, why)).clicked() && !on {
                             let mut p = json!({"page": w.sel.page, "visual": w.sel.visual, "role": it.role,
                                                "aggregation": code});
@@ -3717,6 +3865,7 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
     let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), slot_h), Sense::hover());
     let well_rect = Rect::from_min_max(pos2(slot.min.x, top), slot.max);
     let can_take = match w.payload {
+        Some(Drag::Field(f)) if f.measures_only && !f.measure && w.role.kind == RoleKind::Measure => false,
         Some(Drag::Field(f)) => w.edit.is_ok() && (!f.measure || w.role.kind != RoleKind::Grouping),
         Some(Drag::Bound(b)) => {
             w.edit.is_ok()
@@ -3854,8 +4003,12 @@ pub fn canvas(app: &mut App, ui: &Ui, resp: &egui::Response, rect: Rect, zoom: f
     let (x, y) = ((pos.x - rect.min.x) / zoom, (pos.y - rect.min.y) / zoom);
     let t = Tokens::of(app.prefs.theme);
     let Some(sel) = crate::menus::visual_at(app, x, y) else {
-        // an empty part of the page: a field makes a new visual there
-        let Drag::Field(f) = d else { return };
+        // an empty part of the page: what is dropped makes a new visual there
+        let made = match d {
+            Drag::Field(f) => new_visual_for(&f),
+            Drag::Hierarchy(h) => new_visual_for_hierarchy(&h),
+            Drag::Bound(_) => return,
+        };
         if ribbon::state(app, "visual.add").is_err() {
             return;
         }
@@ -3867,7 +4020,7 @@ pub fn canvas(app: &mut App, ui: &Ui, resp: &egui::Response, rect: Rect, zoom: f
             StrokeKind::Outside,
         );
         if released(ui) && DragAndDrop::take_payload::<Drag>(ui.ctx()).is_some() {
-            new_visual(app, &f, Some((x, y)));
+            new_visual(app, made, Some((x, y)));
         }
         return;
     };
@@ -3936,13 +4089,14 @@ pub const NEW_SIZE: (f32, f32) = (400.0, 300.0);
 /// The visual Desktop makes from one field, with nothing selected (Microsoft Learn, "Add
 /// visuals to a report"; black-box checks): a measure or a summarized number column → a
 /// clustered column chart with it as its value, a geography column → a map with it as its
-/// location, any other column → a table. Returns (visual type, role, field text).
-pub fn new_visual_for(f: &Field) -> (&'static str, &'static str, String) {
+/// location, any other column → a table. Returns (visual type, the item of `visual.add`'s `fields`).
+pub fn new_visual_for(f: &Field) -> (&'static str, Value) {
+    let of = |ty, role: &str, text: &str| (ty, json!({"role": role, "field": text}));
     if f.measure {
-        return ("clusteredColumnChart", "Y", f.text.clone());
+        return of("clusteredColumnChart", "Y", &f.text);
     }
     if let Some(function) = summarized(f) {
-        return ("clusteredColumnChart", "Y", format!("{function}({})", f.text));
+        return of("clusteredColumnChart", "Y", &format!("{function}({})", f.text));
     }
     let geo = f.category.as_deref().is_some_and(|c| {
         matches!(
@@ -3958,14 +4112,23 @@ pub fn new_visual_for(f: &Field) -> (&'static str, &'static str, String) {
         )
     });
     if geo {
-        return ("map", "Category", f.text.clone());
+        return of("map", "Category", &f.text);
     }
-    ("tableEx", "Values", f.text.clone())
+    of("tableEx", "Values", &f.text)
 }
 
-/// Where a new visual goes on page `page` (a snapshot page) when no point is given: the first
-/// free spot of a 20-pixel grid, else the top-left corner.
-pub fn free_spot(page: &Value, w: f32, h: f32) -> (f32, f32) {
+/// The visual made from a whole hierarchy: a table with one column per level, as a text column makes a table.
+fn new_visual_for_hierarchy(h: &Hier) -> (&'static str, Value) {
+    (
+        "tableEx",
+        json!({"role": "Values", "hierarchy": h.name, "table": h.table}),
+    )
+}
+
+/// Where a new visual goes on page `page` (a snapshot page) when no point is given, and its size: the first free
+/// spot of a 20-pixel grid; on a page with no room for it, a smaller one, down to half; on a full page, the spot
+/// where it covers the least of the others.
+pub fn free_place(page: &Value, w: f32, h: f32) -> Rect {
     let n = |v: &Value, k: &str| v.get(k).and_then(Value::as_f64).unwrap_or(0.0) as f32;
     let (pw, ph) = (n(page, "width").max(w + 40.0), n(page, "height").max(h + 40.0));
     let rects: Vec<Rect> = arr(page.get("visuals"))
@@ -3973,24 +4136,40 @@ pub fn free_spot(page: &Value, w: f32, h: f32) -> (f32, f32) {
         .take(2000)
         .map(|v| Rect::from_min_size(pos2(n(v, "x"), n(v, "y")), vec2(n(v, "width"), n(v, "height"))))
         .collect();
-    let mut y = 20.0;
-    while y + h <= ph - 20.0 + 0.5 {
-        let mut x = 20.0;
-        while x + w <= pw - 20.0 + 0.5 {
-            let r = Rect::from_min_size(pos2(x, y), vec2(w, h));
-            if !rects.iter().any(|o| o.intersects(r)) {
-                return (x, y);
+    let covered = |r: Rect| {
+        let over = rects
+            .iter()
+            .map(|o| o.intersect(r))
+            .filter(|o| o.width() > 0.0 && o.height() > 0.0);
+        over.map(|o| o.width() * o.height()).sum::<f32>()
+    };
+    let mut least = (f32::INFINITY, Rect::from_min_size(pos2(20.0, 20.0), vec2(w, h)));
+    for part in [1.0, 0.8, 0.65, 0.5] {
+        let size = vec2((w * part).round(), (h * part).round());
+        let mut y = 20.0;
+        while y + size.y <= ph - 20.0 + 0.5 {
+            let mut x = 20.0;
+            while x + size.x <= pw - 20.0 + 0.5 {
+                let r = Rect::from_min_size(pos2(x, y), size);
+                if !rects.iter().any(|o| o.intersects(r)) {
+                    return r;
+                }
+                if part == 1.0 {
+                    let over = covered(r);
+                    if over < least.0 {
+                        least = (over, r);
+                    }
+                }
+                x += 20.0;
             }
-            x += 20.0;
+            y += 20.0;
         }
-        y += 20.0;
     }
-    (20.0, 20.0)
+    least.1
 }
 
-/// Makes a new visual from field `f` (Desktop's choice of type, [`new_visual_for`]) on the page
-/// shown, at `at` (report pixels) or the first free spot; it is selected once made.
-fn new_visual(app: &mut App, f: &Field, at: Option<(f32, f32)>) {
+/// Makes a new visual, its type and field as [`new_visual_for`] gives them, on the page shown, at `at` (report pixels) or the first free spot; it is selected once made.
+fn new_visual(app: &mut App, (ty, field): (&str, Value), at: Option<(f32, f32)>) {
     if let Err(why) = ribbon::state(app, "visual.add") {
         app.status = crate::tr!(app.lang, "Unavailable: {why}", "Indisponible : {why}", why);
         return;
@@ -4004,10 +4183,12 @@ fn new_visual(app: &mut App, f: &Field, at: Option<(f32, f32)>) {
     };
     let Some(name) = s(&page, "name") else { return };
     let (w, h) = NEW_SIZE;
-    let (x, y) = at.unwrap_or_else(|| free_spot(&page, w, h));
-    let (ty, role, text) = new_visual_for(f);
-    let p = json!({"page": name, "visual_type": ty, "x": x.round(), "y": y.round(), "width": w, "height": h,
-                   "fields": [{"role": role, "field": text}]});
+    let r = match at {
+        Some((x, y)) => Rect::from_min_size(pos2(x, y), vec2(w, h)),
+        None => free_place(&page, w, h),
+    };
+    let p = json!({"page": name, "visual_type": ty, "x": r.min.x.round(), "y": r.min.y.round(),
+                   "width": r.width(), "height": r.height(), "fields": [field]});
     app.run(
         Call {
             id: "visual.add",
@@ -4030,6 +4211,13 @@ pub fn finish(app: &mut App, ctx: &egui::Context) {
                 None => p["index"] = json!(b.index),
             }
             exec(app, "visual.unbind", p);
+        } else if let Drag::Field(f) = d
+            && f.measures_only
+            && !f.measure
+            && keyboard::over_pane(app, ctx, keyboard::Region::Build)
+        {
+            // a well of values left it: say why
+            app.status = no_implicit(app.lang).to_string();
         }
         return;
     }
@@ -4077,6 +4265,7 @@ mod tests {
             numeric,
             summarize: summarize.map(str::to_string),
             category: None,
+            measures_only: false,
         }
     }
 
@@ -4089,7 +4278,40 @@ mod tests {
             numeric: true,
             summarize: None,
             category: None,
+            measures_only: false,
         }
+    }
+
+    /// In a model that discourages implicit measures, a number column groups or lists its values and never
+    /// takes a total; a measure goes where it went.
+    #[test]
+    fn a_column_takes_no_total_where_implicit_measures_are_discouraged() {
+        let of = |f: Field| Field {
+            measures_only: true,
+            ..f
+        };
+        let amount = of(column("Amount", true, Some("sum")));
+        let chart = [
+            role("Category", RoleKind::Grouping, None),
+            role("Y", RoleKind::Measure, None),
+        ];
+        let none: Vec<(String, String)> = Vec::new();
+        assert_eq!(
+            default_target(&chart, &none, &amount),
+            Some(("Category".into(), "Sales[Amount]".into()))
+        );
+        assert_eq!(
+            default_target(&chart, &none, &of(measure("Total"))),
+            Some(("Y".into(), "[Total]".into()))
+        );
+        let card = [role("Values", RoleKind::Measure, Some(1))];
+        assert_eq!(default_target(&card, &none, &amount), None);
+        assert_eq!(
+            default_target(&card, &none, &of(column("City", false, None))),
+            None
+        );
+        assert_eq!(new_visual_for(&amount).0, "tableEx");
+        assert_eq!(new_visual_for(&amount).1["field"], "Sales[Amount]");
     }
 
     /// Desktop's default wells: a column chart takes a text column on its axis and a number in
@@ -4157,7 +4379,7 @@ mod tests {
             {"name": "h", "data_type": "string", "hidden": true}],
             "measures": [{"name": "Total", "display_folder": "Money"}],
             "hierarchy_levels": [{"name": "H", "levels": [{"name": "L", "column": "b"}]}]});
-        let tree = table_tree(&t, false);
+        let tree = table_tree(&t, false, false);
         let names: Vec<(u8, String)> = tree.iter().map(Node::sort_key).collect();
         assert_eq!(
             names,
@@ -4169,14 +4391,14 @@ mod tests {
         };
         assert!(matches!(kids.first(), Some(Node::Folder(n, _)) if n == "Raw"));
         assert!(tree.iter().any(|n| n.matches("total")));
-        assert_eq!(table_tree(&t, true).len(), 4);
+        assert_eq!(table_tree(&t, true, false).len(), 4);
         // hostile input: nothing breaks
         for bad in [
             json!(null),
             json!({"columns": 3}),
             json!({"name": 1, "hierarchy_levels": [{}]}),
         ] {
-            let _ = table_tree(&bad, true);
+            let _ = table_tree(&bad, true, false);
         }
     }
 
@@ -4230,6 +4452,7 @@ mod tests {
             payload: None,
             model: None,
             vtype: "clusteredColumnChart",
+            wells: &[],
             lang: Lang::En,
         };
         let bound = |index: usize| {

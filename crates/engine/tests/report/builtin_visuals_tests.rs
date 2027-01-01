@@ -357,13 +357,15 @@ fn first_pack_visuals_are_added_by_name() {
         assert_eq!(out["installed"], true, "{name}");
     }
     let l = run(&mut s, "report.custom_visuals", json!({}));
-    assert_eq!(l["embedded"].as_array().unwrap().len(), 16, "{l}");
+    // (each of ours but the Spec visual, which no name above asks for)
+    let ours = l["bicraft"].as_array().unwrap().len();
+    assert_eq!(l["embedded"].as_array().unwrap().len(), ours - 1, "{l}");
     assert_eq!(
         s.snapshot()["report"]["bicraft_visuals"]
             .as_array()
             .unwrap()
             .len(),
-        17
+        ours
     );
     // visual.set_bicraft_visual finds the package already there
     let v = add(&mut s, "clusteredColumnChart", json!([]))["visual"]
@@ -485,7 +487,8 @@ fn every_bicraft_visual_exports_and_imports_back() {
         "visual.export_bicraft_visual",
         json!({"name": "all", "out": dir.join("visuals")}),
     );
-    assert_eq!(out["count"], 17, "{out}");
+    let ours = run(&mut s, "report.custom_visuals", json!({}))["bicraft"].clone();
+    assert_eq!(out["count"], ours.as_array().unwrap().len(), "{out}");
     assert_eq!(s.revision, revision);
     let schema_path =
         std::path::Path::new(crate::ENGINE).join("tests/report/powerbi-visuals-api/schema.capabilities.json");

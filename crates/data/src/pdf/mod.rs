@@ -1,4 +1,4 @@
-//! PDF text for `Pdf.Tables`: a bounded reader of unencrypted PDF files, written from ISO 32000-1
+//! PDF text for `Pdf.Tables`: a bounded reader of PDF files that open without a password, written from ISO 32000-1
 //! (`docs/formats/pdf.md`), that gives each page's text as rows and columns and the tables
 //! found in it (ruled grids, aligned text, joined across pages). No PDF crate:
 //! objects, cross-references, filters, fonts and content streams are read here, with caps on
@@ -6,6 +6,8 @@
 //!
 //! Role: parse pdf
 
+mod builtin;
+mod crypt;
 mod doc;
 mod encoding;
 mod filter;
@@ -26,6 +28,7 @@ mod tests;
 
 use std::collections::HashSet;
 use std::fmt;
+use std::rc::Rc;
 use std::time::Instant;
 
 use doc::Doc;
@@ -138,13 +141,14 @@ pub fn tables(pages: &[Page], multi: bool) -> Vec<Table> {
 pub fn pages(bytes: &[u8], caps: &Caps, options: &Options) -> Result<Vec<Page>, PdfError> {
     let mut doc = Doc::open(bytes, *caps)?;
     let refs = page_list(&mut doc)?;
+    let off = Rc::new(layers_off(&mut doc)?);
     let mut out = Vec::new();
-    for (i, (page, resources)) in refs.into_iter().enumerate() {
+    for (i, leaf) in refs.into_iter().enumerate() {
         let number = i + 1;
         if number < options.first || options.last.is_some_and(|l| number > l) {
             continue;
         }
-        let (rows, found) = match page_text(&mut doc, &page, resources.as_ref()) {
+        let (rows, found) = match page_text(&mut doc, &leaf, Rc::clone(&off)) {
             Ok(t) => match t.problem {
                 Some(why) => (Err(format!("page {number}: {why}")), tables::Found::default()),
                 None if t.glyphs.is_empty() && t.images => (
@@ -174,19 +178,19 @@ pub fn pages(bytes: &[u8], caps: &Caps, options: &Options) -> Result<Vec<Page>, 
     Ok(out)
 }
 
-/// The page dictionaries in order, each with its inherited resources.
-fn page_list(doc: &mut Doc<'_>) -> R<Vec<(Dict, Option<Obj>)>> {
+/// The pages in order, each with what it inherits.
+fn page_list(doc: &mut Doc<'_>) -> R<Vec<Leaf>> {
     let root = doc.dict(get(&doc.trailer.clone(), b"Root"))?;
     let Some(root) = root else {
         return bad("no document catalog");
     };
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    let mut stack: Vec<(Obj, Option<Obj>, usize)> = match get(&root, b"Pages") {
-        Some(p) => vec![(p.clone(), None, 0)],
+    let mut stack: Vec<(Obj, Option<Obj>, Boxes, usize)> = match get(&root, b"Pages") {
+        Some(p) => vec![(p.clone(), None, [None, None], 0)],
         None => return bad("the catalog has no page tree"),
     };
-    while let Some((node, inherited, depth)) = stack.pop() {
+    while let Some((node, inherited, boxes, depth)) = stack.pop() {
         doc.tick(1)?;
         if depth > 64 {
             return bad("the page tree is too deep");
@@ -200,6 +204,7 @@ fn page_list(doc: &mut Doc<'_>) -> R<Vec<(Dict, Option<Obj>)>> {
             continue;
         };
         let resources = get(&d, b"Resources").cloned().or(inherited);
+        let boxes = shown_area(doc, &d, boxes)?;
         let kids = match get(&d, b"Kids").map(|k| doc.resolve(k)).transpose()? {
             Some(Obj::Array(k)) => Some(k),
             _ => None,
@@ -212,11 +217,15 @@ fn page_list(doc: &mut Doc<'_>) -> R<Vec<(Dict, Option<Obj>)>> {
                         doc.caps.max_pages
                     )));
                 }
-                out.push((d, resources));
+                out.push(Leaf {
+                    page: d,
+                    resources,
+                    boxes,
+                });
             }
             (_, Some(kids)) => {
                 for k in kids.into_iter().rev() {
-                    stack.push((k, resources.clone(), depth + 1));
+                    stack.push((k, resources.clone(), boxes, depth + 1));
                 }
             }
             _ => {}
@@ -225,8 +234,70 @@ fn page_list(doc: &mut Doc<'_>) -> R<Vec<(Dict, Option<Obj>)>> {
     Ok(out)
 }
 
-fn page_text(doc: &mut Doc<'_>, page: &Dict, resources: Option<&Obj>) -> R<text::PageText> {
-    let resources = doc.dict(resources)?.unwrap_or_default();
+/// The layers that are off when the file opens (ISO 32000-1 §8.11.4), by their object.
+fn layers_off(doc: &mut Doc<'_>) -> R<HashSet<u32>> {
+    let root = doc.dict(get(&doc.trailer.clone(), b"Root"))?.unwrap_or_default();
+    let all = doc.dict(get(&root, b"OCProperties"))?.unwrap_or_default();
+    let shown = doc.dict(get(&all, b"D"))?.unwrap_or_default();
+    let mut listed = |d: &Dict, key: &[u8]| -> R<Vec<u32>> {
+        let list = get(d, key).map(|o| doc.resolve(o)).transpose()?;
+        let of = |o: &Obj| match o {
+            Obj::Ref(n) => Some(*n),
+            _ => None,
+        };
+        Ok(match list {
+            Some(Obj::Array(a)) => a.iter().filter_map(of).collect(),
+            _ => Vec::new(),
+        })
+    };
+    let mut off: HashSet<u32> = listed(&shown, b"OFF")?.into_iter().collect();
+    if get(&shown, b"BaseState").and_then(Obj::name) == Some(b"OFF") {
+        off.extend(listed(&all, b"OCGs")?);
+        for on in listed(&shown, b"ON")? {
+            off.remove(&on);
+        }
+    }
+    Ok(off)
+}
+
+/// The part of the page `d` that shows: its crop box within its media box, each its own or its parents' in
+/// `inherited`; `None` when it has none that holds something.
+fn shown_area(doc: &mut Doc<'_>, d: &Dict, inherited: Boxes) -> R<Boxes> {
+    let mut read = |key: &[u8], parent: Option<text::Area>| -> R<Option<text::Area>> {
+        let Some(Obj::Array(a)) = get(d, key).map(|o| doc.resolve(o)).transpose()? else {
+            return Ok(parent);
+        };
+        let mut n = Vec::with_capacity(4);
+        for v in a.iter().take(4) {
+            n.extend(doc.resolve(v)?.number());
+        }
+        let [x0, y0, x1, y1] = n.as_slice() else {
+            return Ok(parent);
+        };
+        let area = [x0.min(*x1), y0.min(*y1), x0.max(*x1), y0.max(*y1)];
+        let holds = area[2] - area[0] > 1.0 && area[3] - area[1] > 1.0;
+        Ok(if holds { Some(text::Area(area)) } else { parent })
+    };
+    Ok([read(b"MediaBox", inherited[0])?, read(b"CropBox", inherited[1])?])
+}
+
+/// A page's media box and crop box.
+type Boxes = [Option<text::Area>; 2];
+
+/// A page: its dictionary, the resources and the boxes it has or takes from its parents.
+struct Leaf {
+    page: Dict,
+    resources: Option<Obj>,
+    boxes: Boxes,
+}
+
+fn page_text(doc: &mut Doc<'_>, leaf: &Leaf, off: Rc<HashSet<u32>>) -> R<text::PageText> {
+    let page = &leaf.page;
+    let resources = doc.dict(leaf.resources.as_ref())?.unwrap_or_default();
+    let area = match leaf.boxes {
+        [Some(media), Some(crop)] => Some(media.and(crop)),
+        [media, crop] => crop.or(media),
+    };
     let mut data = Vec::new();
     match get(page, b"Contents").map(|c| doc.resolve(c)).transpose()? {
         Some(s @ Obj::Stream(..)) => data = doc.stream_data(&s)?,
@@ -238,7 +309,7 @@ fn page_text(doc: &mut Doc<'_>, page: &Dict, resources: Option<&Obj>) -> R<text:
         }
         _ => {}
     }
-    let mut run = text::Run::new(doc);
-    run.content(&data, &resources, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 0)?;
+    let mut run = text::Run::new(doc, area, off);
+    run.content(&data, &resources)?;
     Ok(run.finish())
 }

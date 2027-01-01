@@ -70,7 +70,7 @@ fn to_arrow() -> ToArrow {
                     scale,
                 },
                 ArrowType::Date { .. } => Cell::Date(millis(&format!("{t}T00:00:00.000")) / 86_400_000),
-                ArrowType::Timestamp { .. } => Cell::Timestamp(millis(t)),
+                ArrowType::Timestamp { .. } => Cell::Timestamp(millis(t) * 10_000),
                 // the binary values of these tests are zeros: "AAAA" is three
                 ArrowType::Binary { .. } => Cell::Bytes(vec![0; t.len() / 4 * 3]),
                 _ => Cell::Text(t.to_string()),
@@ -425,6 +425,34 @@ fn few_rows_come_in_the_answer() {
     );
 }
 
+/// Past what the workspace answers itself, and its files not allowed: the message says what to turn on. The
+/// choice of a workspace comes before the connector's.
+#[test]
+fn a_result_too_large_for_the_answer_says_what_to_allow() {
+    let wh = Warehouse {
+        arrow: Some(to_arrow()),
+        inline_fails: true,
+        ..warehouse()
+    };
+    let server = FakeServer::start(with_table(transactions(), wh));
+    let c = connector(&server, Some(TOKEN), Settings::default());
+    let e = load_m_with(TABLE, &options(&c)).unwrap_err().to_string();
+    assert!(e.contains("external_links") && e.contains("cloud storage"), "{e}");
+    assert!(!e.contains("disposition"), "{e}");
+    let endpoint = |links: bool, settings: Settings| {
+        let c = bicraft_databricks::DatabricksConnector::new(
+            Arc::new(|| Ok(bicraft_databricks::Token::new(TOKEN).unwrap())),
+            settings,
+        );
+        let c = c.with_host_links(Arc::new(move |h: &str| (h == HOST).then_some(links)));
+        Arc::new(c.with_test_endpoint(HOST, &server.base).unwrap())
+    };
+    let allowed = endpoint(true, Settings::default());
+    assert_eq!(load_m_with(TABLE, &options(&allowed)).unwrap().row_count(), 3);
+    let refused = endpoint(false, links());
+    assert!(load_m_with(TABLE, &options(&refused)).is_err());
+}
+
 fn numbers(n: usize) -> FakeTable {
     FakeTable::new(
         &[("n", "LONG", "bigint")],
@@ -506,7 +534,10 @@ fn a_result_never_misses_rows_and_no_link_is_told() {
     assert_eq!(load_m_with(TABLE, &options(&c)).unwrap().row_count(), 60);
     server.set(|w| w.inline_fails = true);
     let e = load_m_with(TABLE, &options(&c)).unwrap_err().to_string();
-    assert!(e.contains("25 MiB") && e.contains("the storage 127.0.0.1"), "{e}");
+    assert!(
+        e.contains("over the 25 MB") && e.contains("the storage 127.0.0.1"),
+        "{e}"
+    );
     assert!(!e.contains("/ext/") && !e.contains("ignature"), "{e}");
     for log in c.take_log() {
         assert!(!format!("{log:?}").contains("ignature"));

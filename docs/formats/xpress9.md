@@ -131,7 +131,7 @@ it reads the others. **Not opened in Power BI Desktop yet**; the first chunk of 
 alone (§3.1). A block also starts with its MTF state: the distances of the four matches before it (§3.1), which a later match
 may name in a few bits. The first block of a session has none before it, nor has a chunk `Fast` compresses on its own: any four distances a
 decoder accepts (less than the window) are as good, for the encoder names one only where the bytes there are alike. These chunks start with
-four distances of 2^20 to 2^21 - 1, whose 20 lower bits each make 80: from the lowest, the CRC-32 of the bytes the block decodes to (32) and `BIcraf` (48). Nothing is added to the part, and any decoder reads it as before.
+four distances of 2^20 to 2^21 - 1, whose 20 lower bits each make 80: from the lowest, the CRC-32 of the bytes the block decodes to (32), then `BIcraf` (48), since replaced by a length and a shorter mark (§6.1.2). Nothing is added to the part, and any decoder reads it as before.
 `RangedDataModel` compares it with what it decoded: a difference is an error, and `said_right` says whether every block read had one.
 What a chunk says depends on its bytes alone, so one copied into a new version (§6.1.1) stays right. A block with other distances says nothing;
 one in 2^48 of those with four distances of that size would be taken for one that does, and the part would then be decompressed whole and checked by its own CRC-32.
@@ -173,7 +173,7 @@ Checks:
 
 ### 6.1.1 Writing a new version over the stored one (G438, 2026-12-24)
 
-`recompress_datamodel(old, info, new, same, until)` (`crates/xpress9/src/enc_reuse.rs`) writes the same single-threaded
+`recompress_datamodel(old, info, new, same, fine, ends)` (`crates/xpress9/src/enc_reuse.rs`) writes the same single-threaded
 layout from the stored part `old` and the ranges of the backup that hold the same bytes at the same place:
 
 - A block carries its Huffman tables and its match state, so it decodes to the same bytes wherever those its
@@ -188,6 +188,31 @@ layout from the stored part `old` and the ranges of the backup that hold the sam
 
 Checks: `a_new_version_copies_what_did_not_change`, `chunks_of_other_writers_are_copied_into_one_session` and
 `a_stored_part_that_changed_is_an_error` (`crates/xpress9/tests/datamodel_writer.rs`).
+
+### 6.1.2 Chunks cut small, and what the blocks say of the others (G852, 2026-12-28)
+
+**Off by default** (2026-12-30): Power BI Desktop has not opened a file written so
+([G990](../gaps-open.md#g990-files-that-say-where-their-blocks-are-to-be-opened-in-desktop-2026-12-28)). `BICRAFT_SMALL_BLOCKS=1` writes them (`FramingPlan::fine`);
+without it a part has the chunks and distances of §6.1 that Desktop opened, to the byte those of before. Both are read, whatever the variable says.
+
+**The grid.** The chunks start at every 2 MiB of the backup. `FramingPlan::fine` names ranges read a few bytes at a time: a chunk that holds
+some of them is cut in eight of 256 KiB, the least Power BI Desktop 2.161.851.0 was seen to open, refresh and save beside chunks of 2 MiB (a trial file
+whose small chunks started at each dictionary, not one of this writer). `crates/pbix/src/cuts.rs` names the dictionaries of 1 MiB or more whose middle 256 KiB do not compress to a third: more regular ones lose the matches
+further back (in one drawn model moments take 69 % more in small chunks, a key 24 % and labels much alike 12 %; the eleven others tried, 0.7 % at most; measured on 2026-12-28). A new version (§6.1.1) has the same chunks, so those of what did not
+change are copied; one stored without the small ones keeps its chunk of 2 MiB where nothing changed.
+
+**Lengths.** An envelope alone says where the next chunk is, so listing the chunks is a read of the disk for each, whatever the threads. The four distances a block starts with (§6.1) hold
+80 bits of ours: from the lowest, the CRC-32 of its bytes (32), a length (28) and a mark (20, `0x42B1C`). Blocks of before, with `BIcraf` in the place of the last two, are read as they were.
+- The first chunk of each 32 MiB of the backup says how many bytes the chunks of these 32 MiB take in the part, envelopes counted.
+- The first chunk of 2 MiB cut small says it for its eight, unless it is also the first of the 32 MiB.
+- In a backup of over 32 MiB the first 2 MiB of each 32 are always cut small, whatever they hold, for the length to be always said (next line): one silent chunk, and the whole part is listed.
+- 0 says nothing. A writer puts the length once these chunks are compressed, in one copied from an older part too, whose mark then changes with it. In a chunk longer than 2^20 bytes a match may be at one of the
+  distances whose bits change: the chunk is decoded again, and has the bits it was compressed with if its checksum is no longer right: 0, or `BIcraf`.
+- Saved again without the variable, a chunk written with room for a length is compressed again, not copied: its length would be that of another part.
+
+**Reading** (`crates/xpress9/src/dec_cells.rs`): opening a part reads one place for each 32 MiB; the chunks of 32 MiB are listed when one of them is read, those cut small when one of the eight is. Each place
+reached must have a header with its own CRC, of the same session, with the number that follows; else the read is an error, and the part is decompressed whole. A part whose first chunks say no length is listed whole, as before.
+Not opened in Power BI Desktop: distances of the same size with other bits were (§6.1).
 
 ### 6.2 What the loader accepts (G17, 2026-10-15)
 
@@ -286,8 +311,9 @@ of recorded matches is 6–7 ms of it, the rest is the workers').
 - Workers decode jobs out of order. A job that does not start its session is decoded with its
   history unknown ("deferred"). It writes literals, plus the matches whose source lies inside the
   job and is already known. A match that reads the history, or bytes that are still unknown, is
-  only recorded: position, distance and length, 12 bytes. The unknown ranges are kept as sorted
-  intervals.
+  only recorded: position, distance and length, 12 bytes. The unknown bytes are a
+  bit each (2026-12-31): where blocks read one another, nearly every match asks for some, and finding them among
+  sorted intervals took longer than decoding the match.
 - The calling thread finalises jobs in order. Once the jobs before a job are final, it replays the
   job's recorded matches in order with exact copies. This gives the sequential result: literals
   never move, and every replayed match reads only bytes that are final by then.

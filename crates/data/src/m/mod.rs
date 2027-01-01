@@ -28,9 +28,11 @@ mod decimal;
 mod described;
 pub mod entered;
 mod eval;
+mod fastcell;
 mod fastcombine;
 mod fastcsv;
 mod fastdb;
+mod fastdelta;
 pub use fastcsv::Sink;
 mod fastexcel;
 mod fastjson;
@@ -38,6 +40,7 @@ mod fastliteral;
 mod fastload;
 mod fastparquet;
 mod fastremote;
+mod fields;
 mod firewall;
 pub mod folding;
 mod format;
@@ -47,6 +50,7 @@ mod hijri;
 mod json;
 mod lexer;
 mod lib;
+pub(crate) use lib::misc::decode_part as decode_page;
 pub mod lineage;
 pub mod local_sql;
 pub mod navigate;
@@ -57,6 +61,8 @@ mod parquetwork;
 mod parser;
 mod remote;
 pub mod scan;
+mod settled;
+pub mod shape;
 pub mod signature;
 pub mod sources;
 pub mod step_names;
@@ -239,7 +245,7 @@ pub fn load_m_chunked(
     sink: fastcsv::Sink<'_>,
 ) -> Result<Chunked, Error> {
     let mut cells = |chunk: crate::Chunk| sink(chunk.into_table()?);
-    chunked(expression, opts, false, &mut cells)
+    chunked(expression, opts, false, true, &mut cells)
 }
 
 /// Receives the rows of a table in consecutive chunks whose columns may be packed
@@ -252,14 +258,16 @@ pub type ChunkSink<'s> = &'s mut (dyn FnMut(crate::Chunk) -> Result<(), Error> +
 /// whole gives the columns its steps hold as distinct values and codes. Everything else is
 /// [`load_m_chunked`]'s.
 pub fn load_m_chunks(expression: &str, opts: &SourceOptions, sink: ChunkSink<'_>) -> Result<Chunked, Error> {
-    chunked(expression, opts, true, sink)
+    chunked(expression, opts, true, true, sink)
 }
 
-/// [`load_m_chunks`]; `packed`: whether the columns may be packed.
+/// [`load_m_chunks`]; `packed`: whether the columns may be packed; `pieces`: whether a query the fast paths leave may
+/// be evaluated a piece at a time ([`in_pieces`]).
 fn chunked(
     expression: &str,
     opts: &SourceOptions,
     packed: bool,
+    pieces: bool,
     sink: ChunkSink<'_>,
 ) -> Result<Chunked, Error> {
     opts.limits.check_bytes(expression.len(), "M expression")?;
@@ -279,10 +287,13 @@ fn chunked(
                     return literal.map(Chunked::Whole);
                 }
                 let (main, shared) = parsed(expression, &opts)?;
+                let restart = || opts.rows_read.iter().for_each(crate::RowsRead::restart);
+                let read = |t: &crate::Chunk| opts.rows_read.iter().for_each(|r| r.add(t.row_count()));
                 let mut interp = eval::Interp::new(&opts, shared.clone());
                 let mut errors = Vec::new();
                 let mut counted = |t: crate::Chunk, more: &[usize]| {
                     crate::tally(&mut errors, more);
+                    read(&t);
                     sink(t)
                 };
                 let told = |columns: &TableData, errors: &[usize]| {
@@ -290,28 +301,56 @@ fn chunked(
                         trace.unread(columns.columns().iter().map(|c| c.name.as_str()), errors);
                     }
                 };
-                if let Some(r) = try_fast(&main, &mut interp, &opts, Some(&mut counted), packed) {
+                if let Some(r) = try_fast(
+                    (expression, &main),
+                    &mut interp,
+                    &opts,
+                    Some(&mut counted),
+                    packed,
+                ) {
                     let (columns, rows) = r?;
                     told(&columns, &errors);
                     return Ok(Chunked::Streamed { columns, rows });
                 }
                 drop(interp);
-                // a connector's folded query streams too, and one a type step ends
-                let mut interp = eval::Interp::new(&opts, shared.clone());
+                restart();
+                // files read a piece at a time through any steps
                 let mut errors = Vec::new();
                 let mut counted = |t: crate::Chunk, more: &[usize]| {
                     crate::tally(&mut errors, more);
                     sink(t)
                 };
+                if pieces && let Some(r) = in_pieces(&main, &shared, &opts, &mut counted, packed) {
+                    let (columns, rows) = r?;
+                    told(&columns, &errors);
+                    return Ok(Chunked::Streamed { columns, rows });
+                }
+                // a connector's folded query streams too, and one a type step ends
+                restart();
+                let mut interp = eval::Interp::new(&opts, shared.clone());
+                let mut errors = Vec::new();
+                let mut counted = |t: crate::Chunk, more: &[usize]| {
+                    crate::tally(&mut errors, more);
+                    read(&t);
+                    sink(t)
+                };
                 let typed = fastremote::typed(&main, &mut interp, &opts, Some(&mut counted));
-                let read = match typed {
+                let made = match typed {
                     Some(r) => r?,
+                    None if pieces => match of_connector(&main, &shared, &opts, &mut counted, packed)? {
+                        Some(made) => made,
+                        None => {
+                            restart();
+                            let mut interp = eval::Interp::new(&opts, shared);
+                            fastremote::evaluate(&main, &mut interp, !opts.strict_errors, Some(&mut counted))?
+                        }
+                    },
                     None => {
                         let mut interp = eval::Interp::new(&opts, shared);
                         fastremote::evaluate(&main, &mut interp, !opts.strict_errors, Some(&mut counted))?
                     }
                 };
-                match read {
+                match made {
                     fastremote::Outcome::Streamed(columns, rows) => {
                         told(&columns, &errors);
                         Ok(Chunked::Streamed { columns, rows })
@@ -336,6 +375,116 @@ fn chunked(
     })
 }
 
+/// [`load_m_chunks`] by the fast paths, or whole: what their tests compare.
+#[cfg(test)]
+fn fast_chunks(expression: &str, opts: &SourceOptions, sink: ChunkSink<'_>) -> Result<Chunked, Error> {
+    chunked(expression, opts, true, false, sink)
+}
+
+/// [`load_m_chunked`] by the fast paths, or whole.
+#[cfg(test)]
+fn fast_chunked(expression: &str, opts: &SourceOptions, sink: fastcsv::Sink<'_>) -> Result<Chunked, Error> {
+    let mut cells = |chunk: crate::Chunk| sink(chunk.into_table()?);
+    chunked(expression, opts, false, false, &mut cells)
+}
+
+/// The rows of `main` handed to `sink` as its files are read (`eval::pieces`); `None`: the evaluator loads it, and the
+/// chunks the sink received are void.
+fn in_pieces(
+    main: &ast::Expr,
+    shared: &[(Rc<str>, Rc<ast::Expr>)],
+    opts: &SourceOptions,
+    sink: fastcsv::CountSink<'_>,
+    packed: bool,
+) -> Option<Result<(TableData, usize), Error>> {
+    if opts.strict_errors || opts.reuse.is_some() {
+        return None;
+    }
+    let mut interp = eval::Interp::new(opts, shared.to_vec());
+    settled(opts, sink, packed, &mut interp, |interp, out| {
+        eval::pieces::stream(main, interp, out)
+    })
+}
+
+/// [`in_pieces`] of a query of a connector, its rows read as the source gives them through the steps the source does
+/// not take; one whose steps it all takes, as [`fastremote::evaluate`] reads it.
+fn of_connector(
+    main: &ast::Expr,
+    shared: &[(Rc<str>, Rc<ast::Expr>)],
+    opts: &SourceOptions,
+    sink: fastcsv::CountSink<'_>,
+    packed: bool,
+) -> Result<Option<fastremote::Outcome>, Error> {
+    use eval::pieces::Connected;
+    if opts.strict_errors || opts.reuse.is_some() || opts.connectors.is_empty() {
+        return Ok(None);
+    }
+    let mut interp = eval::Interp::new(opts, shared.to_vec());
+    let mut value = None;
+    let given = settled(
+        opts,
+        &mut *sink,
+        packed,
+        &mut interp,
+        |interp, out| match eval::pieces::of_connector(main, interp, out)? {
+            Connected::Value(v) => {
+                value = Some(v);
+                None
+            }
+            Connected::Given(done) => Some(done),
+        },
+    );
+    match (value, given) {
+        (Some(v), _) => fastremote::value(&mut interp, v, !opts.strict_errors, Some(sink)).map(Some),
+        (None, Some(given)) => given.map(|(t, rows)| Some(fastremote::Outcome::Streamed(t, rows))),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Who takes the pieces of a table.
+type Pieces<'p> = &'p mut dyn FnMut(&mut eval::Interp, Rc<value::Table>) -> Result<(), eval::pieces::Halt>;
+
+/// The pieces `stream` gives, on their way to `sink`; `None`: they are void.
+fn settled(
+    opts: &SourceOptions,
+    sink: fastcsv::CountSink<'_>,
+    packed: bool,
+    interp: &mut eval::Interp,
+    stream: impl FnOnce(&mut eval::Interp, Pieces<'_>) -> Option<Result<(), Error>>,
+) -> Option<Result<(TableData, usize), Error>> {
+    use eval::pieces::Halt;
+    use settled::{Refused, Settling};
+    let refused = |r: Refused| match r {
+        Refused::Back => Halt::Back,
+        Refused::Error(e) => Halt::Fail(e),
+    };
+    // (the pieces kept for the types of their columns are handed over once the evaluation is done)
+    let cancel = opts.cancel.clone().unwrap_or_else(|| Cancel::new(Vec::new()));
+    let mut sink = |chunk: crate::Chunk, errors: &[usize]| {
+        if cancel.is_raised() {
+            return Err(Error::LimitExceeded(CANCELLED.into()));
+        }
+        sink(chunk, errors)
+    };
+    let mut to = Settling::new(&mut sink, true, packed);
+    let most = opts.limits.max_rows;
+    let done = stream(interp, &mut |interp, t| {
+        to.take(interp, &t).map_err(refused)?;
+        if to.rows() > most {
+            return Err(Halt::Fail(Error::LimitExceeded(format!("more than {most} rows"))));
+        }
+        Ok(())
+    })?;
+    if let Err(e) = done {
+        return Some(Err(e));
+    }
+    match to.finish(interp) {
+        Ok(made) => Some(Ok(made)),
+        Err(Refused::Back) => None,
+        Err(Refused::Error(e)) => Some(Err(e)),
+    }
+}
+
 /// [`load_m_with`], also counting each column's error values (loaded as blanks, whatever
 /// [`SourceOptions::strict_errors`] says): the Power Query editor's column quality. The CSV fast
 /// path is not taken, so a value that does not convert is counted as an error.
@@ -353,7 +502,11 @@ pub fn load_m_counting_errors(
     on_eval_thread(move || {
         let t = evaluate_table(&expr, &opts)?;
         let errors = error_counts(&t);
-        Ok((to_table_data(&t, true)?, errors))
+        let shown = SourceOptions {
+            strict_errors: false,
+            ..opts
+        };
+        Ok((shown_table(&t, &shown)?, errors))
     })
 }
 
@@ -400,7 +553,13 @@ pub fn load_m_streamed_counting(
                     let restart = std::mem::take(&mut first);
                     sink(t.into_table()?, errors, restart)
                 };
-                if let Some(r) = try_fast(&main, &mut interp, &streamed, Some(&mut chunks), false) {
+                if let Some(r) = try_fast(
+                    (expression, &main),
+                    &mut interp,
+                    &streamed,
+                    Some(&mut chunks),
+                    false,
+                ) {
                     return r;
                 }
                 drop(interp);
@@ -497,7 +656,7 @@ type FastPath = fn(
 /// The fast paths (CSV, Parquet, Excel, JSON, database files) for `main`, when one has its shape. `packed`:
 /// whether the Parquet one may hand packed columns ([`load_m_chunks`]).
 fn try_fast(
-    main: &ast::Expr,
+    (text, main): (&str, &ast::Expr),
     interp: &mut eval::Interp,
     opts: &SourceOptions,
     mut sink: Option<fastcsv::CountSink<'_>>,
@@ -524,7 +683,7 @@ fn try_fast(
         return parquet;
     }
     let combined = fastcombine::try_load_into(
-        main,
+        (text, main),
         interp,
         opts,
         sink.as_mut().map(|s| &mut **s as fastcsv::CountSink<'_>),
@@ -532,6 +691,16 @@ fn try_fast(
     );
     if combined.is_some() {
         return combined;
+    }
+    let delta = fastdelta::try_load_into(
+        main,
+        interp,
+        opts,
+        sink.as_mut().map(|s| &mut **s as fastcsv::CountSink<'_>),
+        packed,
+    );
+    if delta.is_some() {
+        return delta;
     }
     let paths: [FastPath; 3] = [
         fastexcel::try_load_into,
@@ -834,8 +1003,18 @@ fn evaluate_with(expression: &str, opts: &SourceOptions, fast: bool) -> Result<T
     let (main, shared) = parsed(expression, opts)?;
     if fast {
         let mut interp = eval::Interp::new(opts, shared.clone());
-        if let Some(r) = try_fast(&main, &mut interp, opts, None, false) {
-            return r.map(|(t, _)| t);
+        if let Some(r) = try_fast((expression, &main), &mut interp, opts, None, false) {
+            let (t, _) = r?;
+            let zoned = |i| t.date_kind(i) == Some(crate::DateKind::DateTimeZone);
+            if !opts.moments || !(0..t.columns().len()).any(zoned) {
+                return Ok(t);
+            }
+            // the fast paths drop the offsets: the evaluator reads them, or (more rows than it
+            // holds) they stay unsaid
+            drop(interp);
+            return evaluate_parsed(&main, shared, opts)
+                .and_then(|whole| shown_table(&whole, opts))
+                .or(Ok(t));
         }
         drop(interp);
         let mut interp = eval::Interp::new(opts, shared);
@@ -844,7 +1023,7 @@ fn evaluate_with(expression: &str, opts: &SourceOptions, fast: bool) -> Result<T
         interp.keep_steps();
         return match out {
             fastremote::Outcome::Streamed(t, _) => Ok(t),
-            fastremote::Outcome::Whole(t) => to_table_data(&t, !opts.strict_errors),
+            fastremote::Outcome::Whole(t) => shown_table(&t, opts),
         };
     }
     let by_rows = SourceOptions {
@@ -852,7 +1031,36 @@ fn evaluate_with(expression: &str, opts: &SourceOptions, fast: bool) -> Result<T
         ..opts.clone()
     };
     let t = evaluate_parsed(&main, shared, &by_rows)?;
-    to_table_data(&t, !opts.strict_errors)
+    shown_table(&t, opts)
+}
+
+/// [`to_table_data`] with the errors and the moments as `opts` asks.
+fn shown_table(t: &Table, opts: &SourceOptions) -> Result<TableData, Error> {
+    let mut data = to_table_data(t, !opts.strict_errors)?;
+    if opts.moments {
+        data.set_moments(moments(t));
+    }
+    Ok(data)
+}
+
+/// What the numbers of the loaded columns of `t` do not say of their moments ([`TableData::moment`]).
+fn moments(t: &Table) -> Vec<Vec<Option<crate::Moment>>> {
+    let may = |c: &MType| matches!(c.kind, Kind::DateTimeZone | Kind::Any | Kind::AnyNonNull);
+    let of = |v: Option<&Value>| match v {
+        Some(Value::DateTimeZone(_, offset)) => Some(crate::Moment::Offset(*offset)),
+        Some(Value::Time(_)) => Some(crate::Moment::Time),
+        _ => None,
+    };
+    let loaded = t.columns.iter().enumerate().filter(|(_, c)| !unloaded(c));
+    loaded
+        .map(|(ci, c)| {
+            let says = may(&c.ty) && t.rows.iter().any(|r| of(r.get(ci)).is_some());
+            match says {
+                true => t.rows.iter().map(|r| of(r.get(ci))).collect(),
+                false => Vec::new(),
+            }
+        })
+        .collect()
 }
 
 /// Column type for an M column type; `None` means "infer from the values".
@@ -1161,6 +1369,8 @@ mod tests_duckdb;
 mod tests_edges;
 #[cfg(test)]
 mod tests_error_details;
+#[cfg(test)]
+mod tests_fastcell;
 #[cfg(test)]
 mod tests_fastcsv;
 #[cfg(test)]

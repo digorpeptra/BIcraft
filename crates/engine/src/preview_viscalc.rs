@@ -360,9 +360,34 @@ fn rank(v: &V) -> u8 {
     }
 }
 
+/// Numbers added one after another, and what they are.
+#[derive(Default)]
+struct Adding {
+    sum: Sum,
+    /// The numbers as doubles, their sum rounded once, as that of a measure is.
+    real: bicraft_scan::RealSum,
+}
+
+impl Adding {
+    /// Adds `v` unless it is blank.
+    fn add(&mut self, v: &V) {
+        if let Some(x) = self.sum.count(v) {
+            self.real.add(x);
+        }
+    }
+
+    fn made(self) -> Sum {
+        Sum {
+            x: self.real.value(),
+            ..self.sum
+        }
+    }
+}
+
 /// A sum of numbers, as doubles and, while they may all be whole, exact.
 #[derive(Debug, Clone, Copy, Default)]
 struct Sum {
+    /// Their sum as a double, told by who adds them ([`Adding`], [`Running`]).
     x: f64,
     exact: i128,
     /// How many values it has (blanks are none), how many of them are surely decimal numbers, and
@@ -393,16 +418,16 @@ impl Sum {
         }
     }
 
-    /// Adds `v` unless it is blank.
+    /// Counts `v` among the values unless it is blank; the number it is, to be added.
     #[inline]
-    fn add(&mut self, v: &V) {
+    fn count(&mut self, v: &V) -> Option<f64> {
         let (x, n) = match v {
             // (`whole::of_f64` without its call to round)
             V::Num(x) => {
                 let n = *x as i64;
                 (*x, (n as f64 == *x && !whole::is_past(*x)).then_some(n))
             }
-            V::Blank => return,
+            V::Blank => return None,
             v => match double(v) {
                 Some(x) => {
                     self.truths |= matches!(v, V::Bool(_));
@@ -415,11 +440,10 @@ impl Sum {
                 None => {
                     self.texts = true;
                     self.n = self.n.saturating_add(1);
-                    return;
+                    return None;
                 }
             },
         };
-        self.x += x;
         self.ends = Some(ends_with(self.ends, x));
         self.n = self.n.saturating_add(1);
         match n {
@@ -429,12 +453,12 @@ impl Sum {
         if matches!(v, V::Whole(_)) {
             self.whole = self.whole.saturating_add(1);
         }
+        Some(x)
     }
 
-    /// What it adds after `first`, a sum of its first numbers.
+    /// What it counts after `first`, a sum of its first numbers.
     fn after(&self, first: &Sum) -> Sum {
         Sum {
-            x: self.x - first.x,
             exact: self.exact.saturating_sub(first.exact),
             n: self.n.saturating_sub(first.n),
             decimal: self.decimal.saturating_sub(first.decimal),
@@ -998,18 +1022,21 @@ impl Walked {
 }
 
 /// The numbers of an expression along a cached partition, as far as they were needed: each
-/// position's number, and the running sum and count of values (not blank) through it.
+/// position's number, and the running count of values (not blank) through it.
 #[derive(Debug, Default)]
 struct Running {
     vals: Vec<Option<f64>>,
-    run: Vec<f64>,
+    /// The sum of the numbers, and that of those before each [`EVERY`]th position: with the few numbers from there on, the
+    /// sum of any positions is without an error.
+    real: bicraft_scan::RealSum,
+    before: Vec<bicraft_scan::RealSum>,
     cnt: Vec<u32>,
     /// The positions of texts that are no numbers, and of truth values, ascending.
     texts: Vec<usize>,
     truths: Vec<usize>,
     /// The sum of the numbers' magnitudes.
     size: f64,
-    /// The running sums with their exact value, from the first Currency value or from when a double
+    /// The running sums of whole numbers and of units, with what they count, from the first Currency value or from when a double
     /// may not hold one: most partitions never need them.
     exact: Option<Vec<Sum>>,
 }
@@ -1017,17 +1044,20 @@ struct Running {
 impl Running {
     fn push(&mut self, v: &V) {
         let x = double(v);
-        let (run, cnt) = (
-            self.run.last().copied().unwrap_or(0.0),
-            self.cnt.last().copied().unwrap_or(0),
-        );
+        let cnt = self.cnt.last().copied().unwrap_or(0);
+        if self.vals.len().is_multiple_of(EVERY) {
+            self.before.push(self.real.clone());
+        }
+        if let Some(x) = x {
+            self.real.add(x);
+        }
         self.size += x.map_or(0.0, f64::abs);
         if self.exact.is_none() && (whole::is_past(self.size) || matches!(v, V::Cur(_))) {
             self.exact = Some(self.sums());
         }
         if let Some(exact) = &mut self.exact {
             let mut sum = exact.last().copied().unwrap_or_default();
-            sum.add(v);
+            sum.count(v);
             exact.push(sum);
         }
         match (v, x) {
@@ -1036,7 +1066,6 @@ impl Running {
             _ => {}
         }
         self.vals.push(x);
-        self.run.push(x.map_or(run, |x| run + x));
         self.cnt.push(cnt.saturating_add(u32::from(*v != V::Blank)));
     }
 
@@ -1046,12 +1075,21 @@ impl Running {
         let mut sum = Sum::default();
         let with = |(x, n): (&Option<f64>, &u32)| {
             if let Some(x) = x {
-                sum.add(&V::Num(*x));
+                sum.count(&V::Num(*x));
             }
             sum.n = *n;
             sum
         };
         self.vals.iter().zip(&self.cnt).map(with).collect()
+    }
+
+    /// The sum of the numbers before position `i`.
+    fn real_before(&self, i: usize) -> bicraft_scan::RealSum {
+        let at = i / EVERY;
+        let mut sum = self.before.get(at).unwrap_or(&self.real).clone();
+        let rest = self.vals.get(at.saturating_mul(EVERY)..i);
+        rest.into_iter().flatten().flatten().for_each(|x| sum.add(*x));
+        sum
     }
 
     /// The sum of positions `lo..hi` (not empty, all of them known): that through the last without
@@ -1061,12 +1099,21 @@ impl Running {
         let few = hi.saturating_sub(lo) <= DIRECT_WINDOW;
         let mut sum = self.at(hi.saturating_sub(1));
         if let Some(before) = lo.checked_sub(1) {
-            let through = sum.x;
             sum = sum.after(&self.at(before));
-            if few || !through.is_finite() {
-                sum.x = numbers().sum();
+        }
+        let mut real = bicraft_scan::RealSum::NEW;
+        if few {
+            numbers().for_each(|x| real.add(*x));
+        } else {
+            real = self.real_before(hi);
+            if lo > 0 && real.value().is_finite() {
+                real.take_off(&self.real_before(lo));
+            } else if lo > 0 {
+                real = bicraft_scan::RealSum::NEW;
+                numbers().for_each(|x| real.add(*x));
             }
         }
+        sum.x = real.value();
         if few {
             sum.ends = numbers().fold(None, |ends, x| Some(ends_with(ends, *x)));
         }
@@ -1076,17 +1123,17 @@ impl Running {
         sum
     }
 
-    /// The sum through position `i`.
+    /// What the sum through position `i` counts.
     fn at(&self, i: usize) -> Sum {
         match &self.exact {
             Some(exact) => exact.get(i).copied().unwrap_or_default(),
-            None => Sum::held(
-                self.run.get(i).copied().unwrap_or(0.0),
-                self.cnt.get(i).copied().unwrap_or(0),
-            ),
+            None => Sum::held(0.0, self.cnt.get(i).copied().unwrap_or(0)),
         }
     }
 }
+
+/// Positions of a [`Running`] from one sum kept to the next.
+const EVERY: usize = 64;
 
 /// The positions `lo..hi` a window covers along its walk (of a level), `None` when empty.
 type Span = (Lv, Option<(Walked, usize, usize)>);
@@ -1174,6 +1221,11 @@ impl<'m> Eval<'m> {
             sums: HashMap::new(),
             children: HashMap::new(),
         }
+    }
+
+    /// `v`, the value of the result `e` of a function that chooses, of the one type the function gives.
+    fn chosen(&self, up: &str, args: &[Option<Expr>], e: &Expr, v: V) -> V {
+        general::chosen_as(up, args, (e, v), |e| self.types.number(e))
     }
 
     /// The evaluator's function `up` of the numbers `a` and `b`, the values of `args`.
@@ -1624,8 +1676,7 @@ impl<'m> Eval<'m> {
     }
 
     /// The sum of the numbers of `e` at positions `lo..hi` of walk `wk`: cell by cell
-    /// up to [`DIRECT_WINDOW`] cells, else as the difference of the running sums (a window from
-    /// the first position is its running sum: the same additions in the same order).
+    /// up to [`DIRECT_WINDOW`] cells, else as the difference of the running sums, without an error.
     fn window_sum(
         &mut self,
         wk: &Walked,
@@ -1636,22 +1687,22 @@ impl<'m> Eval<'m> {
         d: usize,
     ) -> Result<Sum, Fail> {
         let hi = hi.min(wk.cells().len());
-        let mut sum = Sum::default();
         if lo >= hi {
-            return Ok(sum);
+            return Ok(Sum::default());
         }
         let key = self.running(wk, lv, e, hi, env, d)?;
-        match key.and_then(|k| self.sums.get(&k)) {
-            Some(s) => sum = s.between(lo, hi),
+        Ok(match key.and_then(|k| self.sums.get(&k)) {
+            Some(s) => s.between(lo, hi),
             None => {
+                let mut sum = Adding::default();
                 for i in lo..hi {
                     let Some(r) = wk.cell(i) else { continue };
                     self.tick(1)?;
                     sum.add(&self.eval(e, &Cx::Cell(lv, r), env, d)?);
                 }
+                sum.made()
             }
-        }
-        Ok(sum)
+        })
     }
 
     fn cell_of(cx: &Cx) -> Result<(Lv, usize), Fail> {
@@ -2394,7 +2445,7 @@ impl<'m> Eval<'m> {
             "IF" | "IF.EAGER" => {
                 let c = truthy(&self.eval(need0()?, cx, env, d)?)?;
                 match arg(args, if c { 1 } else { 2 }) {
-                    Some(e) => self.eval(e, cx, env, d),
+                    Some(e) => self.eval(e, cx, env, d).map(|v| self.chosen(up, args, e, v)),
                     None => Ok(V::Blank),
                 }
             }
@@ -2409,12 +2460,12 @@ impl<'m> Eval<'m> {
                         _ => compared(self.m.lang, "=", &v, &wv)?,
                     };
                     if hit {
-                        return self.eval(r, cx, env, d);
+                        return self.eval(r, cx, env, d).map(|v| self.chosen(up, args, r, v));
                     }
                     i = i.saturating_add(2);
                 }
                 match arg(args, i) {
-                    Some(e) => self.eval(e, cx, env, d),
+                    Some(e) => self.eval(e, cx, env, d).map(|v| self.chosen(up, args, e, v)),
                     None => Ok(V::Blank),
                 }
             }
@@ -2426,7 +2477,7 @@ impl<'m> Eval<'m> {
                 };
                 match (general::divide(&n, &m)?, arg(args, 2)) {
                     (Some(v), _) => Ok(v),
-                    (None, Some(e)) => self.eval(e, cx, env, d),
+                    (None, Some(e)) => self.eval(e, cx, env, d).map(|v| self.chosen(up, args, e, v)),
                     (None, None) => Ok(V::Blank),
                 }
             }
@@ -2453,7 +2504,7 @@ impl<'m> Eval<'m> {
                 for e in args.iter().flatten() {
                     let v = self.eval(e, cx, env, d)?;
                     if v != V::Blank {
-                        return Ok(v);
+                        return Ok(self.chosen(up, args, e, v));
                     }
                 }
                 Ok(V::Blank)
@@ -2511,8 +2562,13 @@ impl<'m> Eval<'m> {
             // a cell's error is the function's value
             "ISERROR" | "IFERROR" => match (self.eval(need0()?, cx, env, d), arg(args, 1)) {
                 (Err(Fail::Unsupported(why)), _) => unsupported(why),
-                (Err(Fail::Error(_)), Some(e)) => self.eval(e, cx, env, d),
-                (Ok(v), _) if up == "IFERROR" => Ok(v),
+                (Err(Fail::Error(_)), Some(e)) => {
+                    self.eval(e, cx, env, d).map(|v| self.chosen(up, args, e, v))
+                }
+                (Ok(v), _) if up == "IFERROR" => Ok(match arg(args, 0) {
+                    Some(e) => self.chosen(up, args, e, v),
+                    None => v,
+                }),
                 (v, _) => Ok(V::Bool(v.is_err())),
             },
             _ => self.ask(up, args, cx, env, d),
@@ -2532,6 +2588,9 @@ struct Asked {
 /// The variable that holds the cells an iterator walks.
 const CELLS: &str = "\u{1}cells";
 
+/// The iterator that ranks a value among the cells': without one, that of its expression at the current cell.
+const RANKX: &str = "RANKX";
+
 /// The iterator over the cells an aggregation of one field stands for, or `up`, an iterator, itself.
 fn iterator_of(up: &str) -> Option<(&str, bool)> {
     Some(match up {
@@ -2545,7 +2604,7 @@ fn iterator_of(up: &str) -> Option<(&str, bool)> {
         "PERCENTILE.INC" => ("PERCENTILEX.INC", false),
         "PERCENTILE.EXC" => ("PERCENTILEX.EXC", false),
         "MEDIANX" | "PRODUCTX" | "GEOMEANX" | "STDEVX.S" | "STDEVX.P" | "VARX.S" | "VARX.P"
-        | "PERCENTILEX.INC" | "PERCENTILEX.EXC" | "CONCATENATEX" => (up, true),
+        | "PERCENTILEX.INC" | "PERCENTILEX.EXC" | "CONCATENATEX" | RANKX => (up, true),
         _ => return None,
     })
 }
@@ -2556,8 +2615,11 @@ impl Asked {
         let span = args.iter().flatten().next().map(Expr::span).unwrap_or_default();
         let (mut values, mut walked) = (Vec::new(), Vec::new());
         let mut made = Vec::with_capacity(args.len());
-        for (i, a) in args.iter().enumerate() {
-            let Some(a) = a else {
+        // (the value ranked, left out: the expression where the calculation is)
+        let own = arg(args, 1).filter(|_| up == RANKX && arg(args, 2).is_none());
+        let pad = own.filter(|_| args.len() == 2).map(|_| None);
+        for (i, a) in args.iter().chain(&pad).enumerate() {
+            let Some(a) = a.as_ref().or(own.filter(|_| i == 2)) else {
                 made.push(None);
                 continue;
             };
@@ -2669,7 +2731,10 @@ impl Eval<'_> {
         };
         // an argument of the call, among those written
         let shift = usize::from(matches!(iterator, Some((_, false))));
-        let written = |i: usize| i.checked_sub(shift).and_then(|i| arg(args, i));
+        let written = |i: usize| {
+            let e = i.checked_sub(shift).and_then(|i| arg(args, i));
+            e.or_else(|| arg(args, 1).filter(|_| up == RANKX && i == 2))
+        };
         let mut values = Vec::with_capacity(asked.values.len());
         for (i, name) in &asked.values {
             if let Some(e) = written(*i) {
@@ -2784,9 +2849,9 @@ fn aggregate(
     is: impl FnOnce() -> Option<bool>,
 ) -> Result<V, Fail> {
     let sum = || {
-        let mut sum = Sum::default();
+        let mut sum = Adding::default();
         vals.iter().for_each(|v| sum.add(v));
-        sum
+        sum.made()
     };
     Ok(match f {
         "SUM" => sum().total(is)?,
@@ -2817,7 +2882,9 @@ fn aggregate(
 /// Why the iterator `f` refuses truth values, as the evaluator does (Desktop 2.160).
 #[cold]
 fn of_truths(f: &str) -> Fail {
-    Fail::Error(format!("{f}() cannot work with values of type Boolean"))
+    Fail::Error(format!(
+        "{f}() cannot work with values of type Boolean: count with IF(<condition>, 1, 0)"
+    ))
 }
 
 fn count(n: usize) -> V {

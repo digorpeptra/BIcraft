@@ -3,7 +3,7 @@
 //! query by a fine column, then others by coarser ones with filters, must give what the evaluator
 //! gives without the storage engine; the folds are counted, so that one never taken shows.
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::cells_tests::shown;
 use super::storage::refold::refolds;
@@ -147,4 +147,46 @@ fn a_visual_reads_a_sum_from_its_running_total() {
     super::set_storage_engine(true);
     assert_eq!(got["status"], "ok", "{got}");
     assert!(same(&want["rows"], &got["rows"]), "{want}\n{got}");
+}
+
+/// The choices of slicers, one after the other, over random models: cards and groupings under them give what the
+/// evaluator gives without the storage engine in a session of its own, and read the rows for the first ones alone (G960).
+#[test]
+fn a_slicers_next_choices_read_no_row() {
+    let mut r = Rng(20_261_229);
+    let (mut read_again, mut asked) = (0, 0);
+    for _ in 0..40 {
+        let mut sp = spec(&mut r);
+        sp.rows = sp.rows.clamp(900, 1500);
+        let seed = r.next();
+        let (mut s, mut apart) = (model(&sp, seed), model(&sp, seed));
+        let by = *r.pick(&["", "Magasin[MagasinKey], "]);
+        for k in 0..9u64 {
+            // (each click changes one of the slicers; none comes back to what was shown)
+            let (year, first) = (2023 + k.div_ceil(2) % 3, 1 + k / 2 % 4);
+            let q = format!(
+                "EVALUATE SUMMARIZECOLUMNS({by}TREATAS({{{year}}}, Calendrier[Annee]), \
+                 TREATAS({{\"C0{first}\", \"C0{}\"}}, Produit[Categorie]), \"ca\", [CA], \"n\", [Lignes])",
+                first % 4 + 1
+            );
+            let got = s
+                .execute("dax.evaluate", &json!({"query": q, "detail": true}))
+                .unwrap();
+            let want = evaluate(&mut apart, &q, false).unwrap();
+            let rows = |v: &Value| v["results"][0]["rows"].clone();
+            assert!(same(&rows(&want), &rows(&got)), "{q}\n{want}\n{got}");
+            if k >= 3 {
+                asked += 1;
+                let requests = got["detail"]["requests"].as_array().unwrap();
+                let facts = requests.iter().filter(|x| x["table"] == "Ventes");
+                let read: u64 = facts.filter_map(|x| x["rows_scanned"].as_u64()).sum();
+                read_again += u64::from(read > 0);
+            }
+        }
+    }
+    // (some models have too few rows for a scan by both slicers)
+    assert!(
+        read_again * 4 <= asked,
+        "{read_again} of {asked} questions read the rows again"
+    );
 }

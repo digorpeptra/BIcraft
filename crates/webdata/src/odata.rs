@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use bicraft_data::connect::{
     Arg, CmpOp, ConnectError, ConnectErrorKind, Lazy, Literal, NavData, NavEntry, Pred, RemoteColumn,
-    RemoteQuery, RemoteRows, RemoteType, RemoteValue, SortKey, Source,
+    RemoteQuery, RemoteRows, RemoteType, RemoteValue, SortKey, Source, ticks_below,
 };
 use serde_json::Value;
 
@@ -48,6 +48,11 @@ pub struct Options {
     pub timeout: Option<Duration>,
     /// `MoreColumns = true`: the [`MORE`] column of the entity sets of open types.
     pub more_columns: bool,
+    /// `FunctionOverloads`: whether each overload of a function import is an entry of its own, or all of
+    /// them one; `None`: the first for v4, the second for v3 (Learn).
+    pub function_overloads: Option<bool>,
+    /// `OmitValues = ODataOmitValues.Nulls`: the service may leave the nulls out of its answers.
+    pub omit_nulls: bool,
 }
 
 /// The column of the fields an entity set's type does not declare (Learn, *OData.Feed*,
@@ -87,6 +92,8 @@ pub fn options(args: &[Arg]) -> Result<Options, ConnectError> {
         query: Vec::new(),
         timeout: None,
         more_columns: false,
+        function_overloads: None,
+        omit_nulls: false,
     };
     match args.get(1) {
         None | Some(Arg::Null) => {}
@@ -101,8 +108,23 @@ pub fn options(args: &[Arg]) -> Result<Options, ConnectError> {
                 }
                 match name.as_str() {
                     // both implementations read the same service the same way here
-                    "Implementation" | "ODataVersion" | "EnableBatch" | "Concurrent"
-                    | "FunctionOverloads" => {}
+                    "Implementation" | "ODataVersion" | "EnableBatch" | "Concurrent" => {}
+                    "FunctionOverloads" => match v {
+                        Arg::Logical(b) => out.function_overloads = Some(*b),
+                        _ => {
+                            return Err(unsupported(
+                                "OData.Feed: `FunctionOverloads` must be true or false",
+                            ));
+                        }
+                    },
+                    "OmitValues" => match v {
+                        Arg::Text(t) if t == "nulls" => out.omit_nulls = true,
+                        _ => {
+                            return Err(unsupported(
+                                "OData.Feed: `OmitValues` must be ODataOmitValues.Nulls",
+                            ));
+                        }
+                    },
                     "Headers" => out.headers.extend(texts(v, "Headers")?),
                     "Query" => out.query = texts(v, "Query")?,
                     "Timeout" => match v {
@@ -649,6 +671,10 @@ fn json_request(opts: &Options, url: &str) -> Request {
     let mut headers = with_header(&opts.headers, "Accept", ACCEPT_JSON);
     headers.push(("OData-MaxVersion".into(), "4.0".into()));
     headers.push(("MaxDataServiceVersion".into(), "3.0".into()));
+    if opts.omit_nulls {
+        // (a property that is not there reads as null, whether the service follows or not)
+        headers.push(("Prefer".into(), "omit-values=nulls".into()));
+    }
     Request {
         url: url.to_string(),
         headers,
@@ -820,6 +846,8 @@ pub(crate) fn literal(l: &Literal, legacy: bool) -> String {
         }
         // v4 only: a v2 or v3 `Edm.Time` property is a duration
         Literal::Time(ms) => clock(*ms),
+        // (never built for OData: `Source::folds_fractions` is not said)
+        Literal::Fraction { digits, .. } => digits.clone(),
         Literal::Duration(ms) if legacy => format!("time'{}'", iso_duration(*ms)),
         Literal::Duration(ms) => format!("duration'{}'", iso_duration(*ms)),
     }
@@ -881,7 +909,8 @@ fn compares_local_datetime(p: &Pred) -> bool {
         Pred::In { values, .. } => values.iter().any(local),
         Pred::And(v) | Pred::Or(v) => v.iter().any(compares_local_datetime),
         Pred::Collated { pred, .. } => compares_local_datetime(pred),
-        Pred::IsNull(_) | Pred::NotNull(_) => false,
+        Pred::Not(p) => compares_local_datetime(p),
+        Pred::IsNull(_) | Pred::NotNull(_) | Pred::AnyCase { .. } | Pred::Among { .. } => false,
     }
 }
 
@@ -919,6 +948,9 @@ pub fn filter_for(p: &Pred, legacy: bool) -> String {
         }
         // never built for OData: its columns carry no binary collation
         Pred::Collated { pred, .. } => filter_for(pred, legacy),
+        // never built either: `Source::folds_any_case` and `Source::folds_not` are not said
+        Pred::AnyCase { .. } | Pred::Among { .. } => "false".into(),
+        Pred::Not(p) => format!("not ({})", filter_for(p, legacy)),
         Pred::And(parts) => parts
             .iter()
             .map(|p| format!("({})", filter_for(p, legacy)))
@@ -938,8 +970,8 @@ fn tests_null(p: &Pred, of: &impl Fn(&str) -> bool) -> bool {
     match p {
         Pred::IsNull(c) | Pred::NotNull(c) => of(c),
         Pred::And(v) | Pred::Or(v) => v.iter().any(|p| tests_null(p, of)),
-        Pred::Collated { pred, .. } => tests_null(pred, of),
-        Pred::Compare { .. } | Pred::In { .. } => false,
+        Pred::Collated { pred, .. } | Pred::Not(pred) => tests_null(pred, of),
+        Pred::Compare { .. } | Pred::In { .. } | Pred::AnyCase { .. } | Pred::Among { .. } => false,
     }
 }
 
@@ -951,7 +983,14 @@ fn accepted(p: &Pred, properties: &[&str]) -> bool {
             !matches!(op, CmpOp::Ne) && properties.iter().any(|n| n.eq_ignore_ascii_case(column))
         }
         Pred::And(parts) => parts.iter().all(|p| accepted(p, properties)),
-        Pred::IsNull(_) | Pred::NotNull(_) | Pred::In { .. } | Pred::Or(_) | Pred::Collated { .. } => false,
+        Pred::IsNull(_)
+        | Pred::NotNull(_)
+        | Pred::In { .. }
+        | Pred::Or(_)
+        | Pred::Not(_)
+        | Pred::AnyCase { .. }
+        | Pred::Among { .. }
+        | Pred::Collated { .. } => false,
     }
 }
 
@@ -1042,6 +1081,31 @@ impl Feed {
     }
 }
 
+impl Feed {
+    /// The function imports as the navigation table lists them: each overload, or one function for all those
+    /// of a name (`FunctionOverloads`).
+    fn functions(&mut self) -> Result<Vec<csdl::FunctionImport>, ConnectError> {
+        let apart = self.opts.function_overloads.unwrap_or(!self.legacy);
+        let all = &self.metadata()?.functions;
+        if apart {
+            return Ok(all.clone());
+        }
+        let mut names: Vec<&str> = Vec::new();
+        let mut of: HashMap<&str, Vec<&csdl::FunctionImport>> = HashMap::new();
+        for f in all {
+            let same = of.entry(&f.name).or_default();
+            if same.is_empty() {
+                names.push(&f.name);
+            }
+            same.push(f);
+        }
+        Ok(names
+            .into_iter()
+            .filter_map(|n| odata_nav::union(of.get(n)?))
+            .collect())
+    }
+}
+
 /// The `Signature` of a function import's navigation entry: its M function type
 /// (`function (Rating as number, optional Name as nullable text) as table`).
 fn signature(f: &csdl::FunctionImport) -> String {
@@ -1126,9 +1190,8 @@ impl Source for Feed {
             out.push(entry(&name, RECORD, false, "record".into()));
         }
         // the function imports come from `$metadata`
-        let functions = self.metadata()?.functions.clone();
-        for f in &functions {
-            out.push(entry(&f.name, FUNCTION, false, signature(f)));
+        for f in self.functions()? {
+            out.push(entry(&f.name, FUNCTION, false, signature(&f)));
         }
         out.truncate(bicraft_data::m::navigate::MAX_ITEMS);
         Ok(out)
@@ -1149,13 +1212,8 @@ impl Source for Feed {
             }
             FUNCTION => {
                 let sig = entry.fields.first().map(|(_, v)| v.as_str());
-                let Some(f) = self
-                    .metadata()?
-                    .functions
-                    .iter()
-                    .find(|f| f.name == entry.name && Some(signature(f).as_str()) == sig)
-                    .cloned()
-                else {
+                let mut all = self.functions()?.into_iter();
+                let Some(f) = all.find(|f| f.name == entry.name && Some(signature(f).as_str()) == sig) else {
                     return Ok(None);
                 };
                 let svc = self.service()?;
@@ -1535,30 +1593,32 @@ pub fn value(v: &Value, ty: RemoteType) -> Option<RemoteValue> {
         }
         RemoteType::DateTime => {
             let s = v.as_str()?;
-            let (year, month, day, millis) = match s.strip_prefix("/Date(").and_then(|r| r.strip_suffix(")/"))
-            {
-                // `/Date(ms)/` or `/Date(ms+offset)/`: ms are UTC, the offset only informs
-                Some(ms) => {
-                    let sign = usize::from(ms.starts_with('-'));
-                    let end = ms
-                        .get(sign..)
-                        .and_then(|b| b.find(['+', '-']))
-                        .map_or(ms.len(), |i| i + sign);
-                    from_unix_ms(ms.get(..end)?)?
-                }
-                None => {
-                    let (d, t) = s.split_once('T')?;
-                    let (y, m, dd) = date(d)?;
-                    let t = t.trim_end_matches('Z');
-                    (y, m, dd, time(t)?)
-                }
-            };
+            let (year, month, day, millis, below) =
+                match s.strip_prefix("/Date(").and_then(|r| r.strip_suffix(")/")) {
+                    // `/Date(ms)/` or `/Date(ms+offset)/`: ms are UTC, the offset only informs
+                    Some(ms) => {
+                        let sign = usize::from(ms.starts_with('-'));
+                        let end = ms
+                            .get(sign..)
+                            .and_then(|b| b.find(['+', '-']))
+                            .map_or(ms.len(), |i| i + sign);
+                        let (y, m, dd, ms) = from_unix_ms(ms.get(..end)?)?;
+                        (y, m, dd, ms, 0)
+                    }
+                    None => {
+                        let (d, t) = s.split_once('T')?;
+                        let (y, m, dd) = date(d)?;
+                        let t = t.trim_end_matches('Z');
+                        (y, m, dd, time(t)?, ticks_below(t))
+                    }
+                };
             RemoteValue::DateTime {
                 year,
                 month,
                 day,
                 millis,
             }
+            .finer(below)
         }
         RemoteType::DateTimeZone => {
             let s = v.as_str()?;
@@ -1581,10 +1641,12 @@ pub fn value(v: &Value, ty: RemoteType) -> Option<RemoteValue> {
                 millis: time(t)?,
                 offset_minutes: offset,
             }
+            .finer(ticks_below(t))
         }
-        RemoteType::Time => RemoteValue::Time {
-            millis: time(v.as_str()?)?,
-        },
+        RemoteType::Time => {
+            let t = v.as_str()?;
+            RemoteValue::Time { millis: time(t)? }.finer(ticks_below(t))
+        }
         RemoteType::Binary => RemoteValue::Binary(base64(v.as_str()?)?),
         RemoteType::Any | RemoteType::Record | RemoteType::Table => return None,
     })
@@ -1644,7 +1706,7 @@ pub fn time(s: &str) -> Option<u32> {
 }
 
 /// An ISO 8601 day-time duration `[-]P[nD][T[nH][nM][n[.f]S]]` (an `Edm.Duration`, a v3
-/// `Edm.Time`) in milliseconds (the fraction cut to milliseconds). Years and months, which have
+/// `Edm.Time`) in ticks of 100 ns (the fraction cut to them). Years and months, which have
 /// no fixed length, do not read.
 pub fn duration(s: &str) -> Option<i64> {
     let (neg, rest) = match s.strip_prefix('-') {
@@ -1656,27 +1718,27 @@ pub fn duration(s: &str) -> Option<i64> {
         Some((d, c)) => (d, Some(c)),
         None => (rest, None),
     };
-    let mut ms: i64 = 0;
+    let mut ticks: i64 = 0;
     let mut any = false;
     if !days.is_empty() {
         let n = days.strip_suffix('D')?;
         if n.is_empty() || n.len() > 9 || !n.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        ms = n.parse::<i64>().ok()?.checked_mul(86_400_000)?;
+        ticks = n.parse::<i64>().ok()?.checked_mul(864_000_000_000)?;
         any = true;
     }
     if let Some(mut c) = clock {
         if c.is_empty() {
             return None;
         }
-        for (unit, scale) in [('H', 3_600_000i64), ('M', 60_000)] {
+        for (unit, scale) in [('H', 36_000_000_000i64), ('M', 600_000_000)] {
             if let Some(at) = c.find(unit) {
                 let n = c.get(..at)?;
                 if n.is_empty() || n.len() > 12 || !n.bytes().all(|b| b.is_ascii_digit()) {
                     return None;
                 }
-                ms = ms.checked_add(n.parse::<i64>().ok()?.checked_mul(scale)?)?;
+                ticks = ticks.checked_add(n.parse::<i64>().ok()?.checked_mul(scale)?)?;
                 c = c.get(at + 1..)?;
                 any = true;
             }
@@ -1694,16 +1756,22 @@ pub fn duration(s: &str) -> Option<i64> {
             let part = frac
                 .bytes()
                 .chain(std::iter::repeat(b'0'))
-                .take(3)
+                .take(7)
                 .fold(0i64, |a, b| a * 10 + i64::from(b - b'0'));
-            ms = ms.checked_add(whole.parse::<i64>().ok()?.checked_mul(1000)?.checked_add(part)?)?;
+            ticks = ticks.checked_add(
+                whole
+                    .parse::<i64>()
+                    .ok()?
+                    .checked_mul(10_000_000)?
+                    .checked_add(part)?,
+            )?;
             any = true;
         }
     }
     if !any {
         return None;
     }
-    Some(if neg { -ms } else { ms })
+    Some(if neg { -ticks } else { ticks })
 }
 
 /// Milliseconds since 1970-01-01 UTC as a civil date and time of day.
@@ -1794,7 +1862,7 @@ mod tests {
             -86_400_001,
         ] {
             let text = iso_duration(ms);
-            assert_eq!(duration(&text), Some(ms), "{text}");
+            assert_eq!(duration(&text), Some(ms * 10_000), "{text}");
         }
         assert_eq!(literal(&Literal::Duration(5_400_000), false), "duration'PT1H30M'");
         assert_eq!(literal(&Literal::Duration(5_400_000), true), "time'PT1H30M'");
@@ -1821,13 +1889,16 @@ mod tests {
                 &json!("2024-02-29T10:20:30.1234567+02:00"),
                 RemoteType::DateTimeZone
             ),
-            Some(RemoteValue::DateTimeZone {
-                year: 2024,
-                month: 2,
-                day: 29,
-                millis: 37_230_123,
-                offset_minutes: 120
-            })
+            Some(
+                RemoteValue::DateTimeZone {
+                    year: 2024,
+                    month: 2,
+                    day: 29,
+                    millis: 37_230_123,
+                    offset_minutes: 120
+                }
+                .finer(4567)
+            )
         );
         assert_eq!(
             value(&json!("1999-12-31T23:59:59Z"), RemoteType::DateTimeZone),
@@ -1876,11 +1947,11 @@ mod tests {
 
     #[test]
     fn durations() {
-        assert_eq!(duration("PT1H30M"), Some(5_400_000));
-        assert_eq!(duration("P1DT0.5S"), Some(86_400_500));
-        assert_eq!(duration("-PT2.0019S"), Some(-2_001));
-        assert_eq!(duration("P3D"), Some(259_200_000));
-        assert_eq!(duration("PT13H20M"), Some(48_000_000));
+        assert_eq!(duration("PT1H30M"), Some(54_000_000_000));
+        assert_eq!(duration("P1DT0.5S"), Some(864_005_000_000));
+        assert_eq!(duration("-PT2.00190018S"), Some(-20_019_001));
+        assert_eq!(duration("P3D"), Some(2_592_000_000_000));
+        assert_eq!(duration("PT13H20M"), Some(480_000_000_000));
         for bad in [
             "",
             "P",
@@ -1895,10 +1966,9 @@ mod tests {
         ] {
             assert_eq!(duration(bad), None, "{bad}");
         }
-        assert_eq!(
-            duration(&format!("PT{}S", "9".repeat(12))),
-            Some(999_999_999_999_000)
-        );
+        // more than ticks count
+        assert_eq!(duration(&format!("PT{}S", "9".repeat(12))), None);
+        assert_eq!(duration("PT99999999999S"), Some(999_999_999_990_000_000));
     }
 
     #[test]

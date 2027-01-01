@@ -32,6 +32,7 @@
     clippy::indexing_slicing
 )]
 
+mod dec_cells;
 mod dec_fast;
 mod dec_heads;
 mod dec_huffman;

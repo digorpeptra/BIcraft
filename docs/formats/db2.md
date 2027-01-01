@@ -85,7 +85,7 @@ Limits: 256 MiB per value, 512 MiB per reply, 4096 columns, the row cap of the e
 length and count read from the server is checked against the bytes received before use. A
 statement must finish within `CommandTimeout` however slowly the server sends, the sign-in within
 the connect and command timeouts, and a `CNTQRY` answered by an empty query block without the end
-is refused ([fuzzing.md](../fuzzing.md#servers-that-never-stop-database-clients)).
+is refused ([checks.md](../dev/checks.md#servers-that-never-stop)).
 
 ## Types
 
@@ -96,7 +96,7 @@ is refused ([fuzzing.md](../fuzzing.md#servers-that-never-stop-database-clients)
 | `BIGINT` | 8-byte integer | `Int64.Type` |
 | `REAL`, `DOUBLE` | IEEE (or hexadecimal) float | `number` |
 | `DECIMAL`, `NUMERIC` | packed or zoned decimal | `number` (decimal at the source, its digits kept) |
-| `DATE`, `TIME`, `TIMESTAMP` | ISO text `yyyy-mm-dd`, `hh.mm.ss`, `yyyy-mm-dd-hh.mm.ss.ffffff` | `date`, `time`, `datetime` (milliseconds) |
+| `DATE`, `TIME`, `TIMESTAMP` | ISO text `yyyy-mm-dd`, `hh.mm.ss`, `yyyy-mm-dd-hh.mm.ss.ffffff` | `date`, `time`, `datetime` (to 100 ns) |
 | `CHAR`, `VARCHAR`, `LONG VARCHAR` | fixed, varying or mixed characters in the column's CCSID | `text` (`CHAR` keeps its padding) |
 | `GRAPHIC`, `VARGRAPHIC` | UTF-16 characters | `text` |
 | `… FOR BIT DATA`, `BINARY`, `VARBINARY` | bytes | `binary` |

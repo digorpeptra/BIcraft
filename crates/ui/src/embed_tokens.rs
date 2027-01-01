@@ -1,4 +1,4 @@
-//! The owner's embed tokens screen (docs/embedding.md, "The owner's screen", gap G162), in the
+//! The owner's embed tokens screen (docs/dev/embedding.md, "The owner's screen", gap G162), in the
 //! app connected to a BIcraft server, desktop and browser: make a token for the report open
 //! (its lifetime, model roles, user name and custom data), shown once with a copy button and the
 //! HTML that frames it; the tokens this server process issued, and Revoke. Offered to an owner
@@ -40,6 +40,8 @@ pub struct Dialog {
     pub roles: Vec<(String, bool)>,
     pub user: String,
     pub custom_data: String,
+    /// The language its frame speaks; `None`: that of the reader's browser.
+    pub lang: Option<Lang>,
     /// Whether the token's frame may export the page to PDF (and print it), and a visual's data.
     pub export_pdf: bool,
     pub export_data: bool,
@@ -169,6 +171,9 @@ pub fn request(d: &Dialog) -> Value {
         .collect();
     if !exports.is_empty() {
         body["export"] = json!(exports);
+    }
+    if let Some(lang) = d.lang {
+        body["lang"] = json!(lang.tag());
     }
     // the user name and custom data apply through roles only
     if !roles.is_empty() {
@@ -444,6 +449,20 @@ fn body(ui: &mut Ui, d: &mut Dialog, l: Lang, act: &mut Option<Act>) {
             .response
             .labelled_by(label.id);
     });
+    ui.horizontal(|ui| {
+        let label = ui.label(l.t("Language", "Langue"));
+        let of_reader = l.t("The reader's browser's", "Celle du navigateur du lecteur");
+        egui::ComboBox::from_id_salt("bicraft-embed-language")
+            .selected_text(d.lang.map_or(of_reader, Lang::name))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut d.lang, None, of_reader);
+                for lang in Lang::all() {
+                    ui.selectable_value(&mut d.lang, Some(lang), lang.name());
+                }
+            })
+            .response
+            .labelled_by(label.id);
+    });
     if d.roles.is_empty() {
         ui.label(
             RichText::new(l.t(
@@ -619,6 +638,10 @@ mod tests {
         assert_eq!(request(&d)["export"], json!(["data"]));
         d.export_pdf = true;
         assert_eq!(request(&d)["export"], json!(["pdf", "data"]));
+        // no language asked for: the reader's browser's
+        assert!(request(&d).get("lang").is_none());
+        d.lang = Some(Lang::Fr);
+        assert_eq!(request(&d)["lang"], json!("fr"));
     }
 
     /// The HTML stays one `<iframe>` whatever the file is named.

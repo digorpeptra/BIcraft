@@ -421,6 +421,17 @@ impl Chunk {
         self.left_out = names;
     }
 
+    /// The chunk with each column, and its place, as `f` makes it, of the same rows; `None` when `f` does not make
+    /// one.
+    pub(crate) fn map_columns(
+        mut self,
+        f: impl Fn(usize, ChunkColumn) -> Option<ChunkColumn>,
+    ) -> Option<Self> {
+        let columns = std::mem::take(&mut self.columns).into_iter().enumerate();
+        self.columns = columns.map(|(i, c)| f(i, c)).collect::<Option<_>>()?;
+        Some(self)
+    }
+
     /// How much of the source was read up to this chunk's last row, and how much there is, in the
     /// source's own unit; `None` when the source does not say.
     pub fn read(&self) -> Option<(u64, u64)> {
@@ -455,6 +466,19 @@ impl Chunk {
         self.columns
     }
 
+    /// The columns as a table without a row, as a load whose rows went to a sink gives them.
+    pub fn without_rows(&self) -> Result<TableData, Error> {
+        let columns = self.columns.iter().map(|c| ColumnData {
+            name: c.name.clone(),
+            data_type: c.data_type,
+            values: Vec::new(),
+        });
+        let mut table = TableData::new(columns.collect())?;
+        table.set_date_kinds(self.date_kinds.clone());
+        table.set_left_out(self.left_out.clone());
+        Ok(table)
+    }
+
     /// The same rows as a [`TableData`], one cell per row.
     pub fn into_table(self) -> Result<TableData, Error> {
         let columns: Vec<ColumnData> = self
@@ -479,6 +503,7 @@ impl Chunk {
             date_kinds: self.date_kinds,
             left_out: self.left_out,
             errors: Vec::new(),
+            moments: None,
         })
     }
 }

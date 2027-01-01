@@ -12,7 +12,7 @@
 //! ([`Wholes`]) as columns, its body rows or categories numbered ([`Held`]), so scrolling through
 //! a visual evaluates it once, not once per window, and its visual calculations and "Show value
 //! as" read every row in every window. Only a window's own rows are written, with what dresses
-//! them (docs/render.md "Results past a million rows").
+//! them (docs/dev/render.md "Results past a million rows").
 //! Role: load row visual
 
 use std::collections::HashMap;
@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use bicraft_locale::collation::TextOrder;
 use bicraft_render::RowKind;
+use bicraft_report::Visual;
 use serde_json::{Map, Value, json};
 
 use crate::Session;
@@ -35,11 +36,8 @@ use crate::row_slots::Slots;
 pub(crate) const MAX_WINDOW: usize = 1_000;
 /// Largest offset taken: the storage engine's row limit (`preview::STORAGE_TABLE_ROWS`).
 pub(crate) const MAX_OFFSET: usize = 2_000_000_000;
-/// Most rows of a result kept whole for its windows: the combinations the evaluators compute at once
-/// (`general::MAX_COLUMN_CANDIDATES`). A plain table's window past them is evaluated on its own.
-const WHOLE_ROWS: usize = 5_000_000;
 /// Most rows of a result that needs them written one by one (sparklines, estimates, the groups a
-/// DirectQuery source answers), and the last row read of a table past [`WHOLE_ROWS`].
+/// DirectQuery source answers), and the last row read of a table with values past [`whole_rows`].
 const WRITTEN_ROWS: usize = 1_000_000;
 /// Most whole results kept between window reads, for all the callers of a session.
 pub(crate) const MAX_WHOLES: usize = 16;
@@ -64,13 +62,14 @@ pub(crate) const NOT_OF_A_TABLE: &[&str] = &[
     "row_colors",
 ];
 
-/// [`WHOLE_ROWS`], fewer in some tests.
+/// Most rows of a result kept whole for its windows: the combinations the evaluators compute at once
+/// (fewer in some tests). A plain table's window past them is evaluated on its own.
 pub(crate) fn whole_rows() -> usize {
     #[cfg(test)]
     if let Some(n) = CAPS.with(std::cell::Cell::get).0 {
         return n;
     }
-    WHOLE_ROWS
+    crate::preview::most_rows()
 }
 
 /// [`WRITTEN_ROWS`], fewer in some tests.
@@ -179,6 +178,11 @@ impl<K: PartialEq> Wholes<K> {
             reserved,
         });
         true
+    }
+
+    /// Drops the result kept under `key`, which another holds the rows of.
+    pub(crate) fn forget(&mut self, key: &K) {
+        self.entries.retain(|e| e.key != *key);
     }
 
     /// Drops every result kept, for a reservation that does not fit under the memory limit: the
@@ -300,12 +304,18 @@ pub(crate) fn visual_rows(s: &Session, p: &Value) -> Result<Value, String> {
 /// one per reader). The whole results kept for its windows are keyed by the filters under that
 /// state ([`Wholes`]), so two readers' windows never come from one another's results.
 pub(crate) fn rows_in(s: &Session, view: &crate::Interactions, p: &Value) -> Result<Value, String> {
-    allow(p, &["page", "visual", "offset", "limit", "search", "as_table"])?;
-    let as_table = match p.get("as_table") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => return Err("`as_table` must be true or false".into()),
+    allow(
+        p,
+        &[
+            "page", "visual", "offset", "limit", "search", "as_table", "after", "bound",
+        ],
+    )?;
+    let flag = |k: &str| match p.get(k) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("`{k}` must be true or false")),
     };
+    let (as_table, bound) = (flag("as_table")?, flag("bound")?);
     let offset = count(p, "offset", 0, 0, MAX_OFFSET)?;
     let limit = count(p, "limit", MAX_WINDOW, 1, MAX_WINDOW)?;
     let search = match p.get("search") {
@@ -324,6 +334,12 @@ pub(crate) fn rows_in(s: &Session, view: &crate::Interactions, p: &Value) -> Res
     if s.model.is_none() {
         return Err("the session has no model: the visual has no rows to read".into());
     }
+    // the choices the reader has not made yet
+    let ahead = match p.get("after") {
+        None | Some(Value::Null) => None,
+        Some(list) => Some(crate::interact::ahead(s, view, list)?),
+    };
+    let view = ahead.as_ref().unwrap_or(view);
     // the reader's View as, and its state, as the snapshot evaluates the visual
     let _view_as = crate::call_scope::view_as(view.view_as().cloned());
     let effective = crate::interact::effective_shown(s, view, base);
@@ -356,7 +372,38 @@ pub(crate) fn rows_in(s: &Session, view: &crate::Interactions, p: &Value) -> Res
         let culture = s.model.as_ref().and_then(|m| m.culture.as_deref());
         bicraft_render::mark_texts(&mut out, culture);
     }
+    if bound && let Some(o) = out.as_object_mut() {
+        o.insert("bound".into(), bound_in(s, report, page, v));
+    }
     Ok(out)
+}
+
+/// What the measures written in the texts of `v` give (`bound_values.rs`), under the keys the snapshot has
+/// them in: `text`, `title`, `button`...
+fn bound_in(s: &Session, report: &bicraft_report::Report, page: &bicraft_report::Page, v: &Visual) -> Value {
+    let mut out = Map::new();
+    if let Some(t) = crate::snapshot::text_of(v) {
+        out.insert("text".into(), t);
+    }
+    let fields = crate::bound_values::fields(v);
+    let alone = crate::bound_values::synthetic(v, &fields);
+    let data = match fields.is_empty() {
+        true => None,
+        false if s.conceals(v) || s.conceals(&alone) => {
+            Some(json!({"status": "error", "reason": crate::snapshot::CONCEALED}))
+        }
+        false => Some(crate::preview::visual_window(
+            s,
+            report,
+            page,
+            &alone,
+            (0, 1),
+            None,
+            false,
+        )),
+    };
+    crate::bound_values::apply(&mut out, v, data.as_ref(), s.model.as_ref());
+    Value::Object(out)
 }
 
 /// Table result `d` without its rows, nor what it gives row by row.
@@ -648,9 +695,11 @@ enum Layout {
     Body(Body),
     Categories(Categories),
     /// Small multiples: each row's multiple, and how many rows each has.
+    /// `series`: the legend's values over the whole result, which keep their colours in every window.
     Multiples {
         of: Vec<u32>,
         per: Vec<usize>,
+        series: Option<Vec<Value>>,
     },
     Range(Range),
     /// Not cut: the `unsupported` answer its windows get.
@@ -732,7 +781,11 @@ impl Held {
             ]
             .into_iter()
             .fold(0, usize::saturating_add),
-            Layout::Multiples { of, per } => held_by(of).saturating_add(held_by(per)),
+            Layout::Multiples { of, per, series } => series
+                .iter()
+                .flatten()
+                .map(bytes)
+                .fold(held_by(of).saturating_add(held_by(per)), usize::saturating_add),
             Layout::Range(r) => r.series.iter().flatten().map(bytes).sum(),
             Layout::Refused(why) => bytes(why),
         };
@@ -755,7 +808,14 @@ impl Held {
             Layout::Rows => return self.cut_rows(offset, limit, exact, search),
             Layout::Body(b) => self.cut_matrix(b, offset, limit),
             Layout::Categories(c) => self.cut_chart(c, offset, limit),
-            Layout::Multiples { of, per } => self.cut_multiples(of, per, offset, limit),
+            Layout::Multiples { of, per, series } => {
+                let mut out = self.cut_multiples(of, per, offset, limit);
+                if let (Some(s), Some(m)) = (series, out.get_mut("multiples").and_then(Value::as_object_mut))
+                {
+                    m.insert("series".into(), Value::Array(s.clone()));
+                }
+                out
+            }
             Layout::Range(r) => self.whole_range(r),
             Layout::Refused(why) => return Some(why.clone()),
         };
@@ -1467,9 +1527,16 @@ fn chart_layout(
             .iter()
             .map(|n| ranks.get(*n as usize).copied().map_or(u32::MAX, number))
             .collect();
+        let legend = d.get("columns").and_then(Value::as_array).and_then(|columns| {
+            columns.iter().position(|c| {
+                let role = c.get("role").and_then(Value::as_str).unwrap_or_default();
+                role.eq_ignore_ascii_case("Series") || role.eq_ignore_ascii_case("Legend")
+            })
+        });
         return Ok(Layout::Multiples {
             per: counts(&of, all),
             of,
+            series: legend.map(|l| firsts(table, &table.numbered(&[l]), l, MAX_WINDOW)),
         });
     }
     let columns: Vec<Value> = d

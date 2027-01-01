@@ -1,4 +1,4 @@
-//! `oracle-gen decomp`: the decomposition tree oracle (docs/render.md, "Decomposition tree").
+//! `oracle-gen decomp`: the decomposition tree oracle (docs/dev/render.md, "Decomposition tree").
 //! What does Power BI Desktop draw for a decomposition tree whose expansion state comes from the
 //! file: the root, the levels it shows (pinned levels, their selected path in `root.children`,
 //! AI levels with `AIInformation.method` = `MaxSplit` / `MinSplit`), the values and their order,

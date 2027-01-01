@@ -157,7 +157,7 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
 }
 
 /// `#RRGGBB` (or `#RGB`) as a colour.
-fn hex_color(s: &str) -> Option<Color32> {
+pub(crate) fn hex_color(s: &str) -> Option<Color32> {
     let h = s.trim().strip_prefix('#')?;
     let full: String = match h.len() {
         3 => h.chars().flat_map(|c| [c, c]).collect(),
@@ -169,7 +169,7 @@ fn hex_color(s: &str) -> Option<Color32> {
 }
 
 /// The theme swatches as `(theme_color, hex)`: the foreground, then the data colours.
-fn swatches(app: &App) -> Vec<(i64, String)> {
+pub(crate) fn swatches(app: &App) -> Vec<(i64, String)> {
     let Some(l) = app.loaded.as_ref() else {
         return Vec::new();
     };
@@ -320,7 +320,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 }
 
 /// An icon's thumbnail texture in colour `hex`, `px` pixels square (cached per frame data).
-fn thumbnail(
+pub(crate) fn thumbnail(
     ctx: &egui::Context,
     icon: &bicraft_lucide::Icon,
     hex: &str,
@@ -343,7 +343,7 @@ fn thumbnail(
 }
 
 /// One icon's tile: its thumbnail, ringed when picked; its name is its accessible name.
-fn tile(ui: &mut Ui, icon: &bicraft_lucide::Icon, hex: &str, on: bool) -> egui::Response {
+pub(crate) fn tile(ui: &mut Ui, icon: &bicraft_lucide::Icon, hex: &str, on: bool) -> egui::Response {
     let t = Tokens::get(ui.ctx());
     let (rect, resp) = ui.allocate_exact_size(vec2(TILE, TILE), Sense::click());
     let p = ui.painter_at(rect.expand(2.0));
@@ -374,7 +374,7 @@ fn tile(ui: &mut Ui, icon: &bicraft_lucide::Icon, hex: &str, on: bool) -> egui::
 }
 
 /// A theme swatch's button, labelled with its name and colour.
-fn swatch(ui: &mut Ui, color: Color32, label: &str, on: bool) -> egui::Response {
+pub(crate) fn swatch(ui: &mut Ui, color: Color32, label: &str, on: bool) -> egui::Response {
     let t = Tokens::get(ui.ctx());
     let (rect, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
     let p = ui.painter();

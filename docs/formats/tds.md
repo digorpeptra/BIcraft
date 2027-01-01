@@ -31,7 +31,7 @@ reference on Microsoft Learn (`sys.objects`, `sys.schemas`, `sys.databases`, `HA
 Timeouts: connection 15 s (`ConnectionTimeout` option), each statement 10 minutes
 (`CommandTimeout` option, 1 s to 24 h). The statement's timeout bounds its whole answer, not only
 each read: a server that sends one byte within each read timeout is still stopped there, and the
-login within the connect and command timeouts ([fuzzing.md](../fuzzing.md#servers-that-never-stop-database-clients)).
+login within the connect and command timeouts ([checks.md](../dev/checks.md#servers-that-never-stop)).
 
 **Connections.** BIcraft's own design (2026-12-08, `bicraft_data::pool`, the shape of
 PostgreSQL's in [data-sources.md](data-sources.md)): the connectors of one session share up to 4
@@ -66,7 +66,7 @@ once each, about ten times; they now log in once. Tested against the scripted se
   with the `FEDAUTH` feature extension carrying the access token (security-token library, the
   server's echo and nonce), `FEATUREEXTACK` read. Tokens are never logged or shown; a sign-in
   comes after a stored login and before the environment variables. Both:
-  [sign-in.md](../sign-in.md).
+  [sign-in.md](../dev/sign-in.md).
 - A refused login (errors 18452, 18456, 18470, 18486 to 18488) is a credentials error, which `try` cannot catch.
 
 ## Azure SQL, Synapse and SQL Managed Instance (2026-12-12, G21)
@@ -175,8 +175,10 @@ The steps of [data-sources.md](data-sources.md), *Query folding*, fold into one 
 | `Table.SelectRows` (comparisons below, `and`) | `WHERE`, `<>` as `(c <> v OR c IS NULL)` |
 | `Table.Sort` | `ORDER BY`, a later sort's keys first; only before a `Table.FirstN` and only on non-text columns |
 | `Table.FirstN(t, n)` | `TOP (n)` |
+| `Table.Skip`, `Table.Range` after a sort by a unique key (2026-12-31) | `OFFSET m ROWS FETCH NEXT n ROWS ONLY` |
+| a condition, a sort or a limit on groups; the steps over the rows of a query (2026-12-31) | `SELECT … FROM (SELECT …) AS [bicraft_groups]`, `[bicraft_rows]`: [data-sources.md](data-sources.md#query-folding) |
 
-Constants are written as numbers, `1`/`0` for logicals and `DATEFROMPARTS(y, m, d)` for dates.
+Constants are written as numbers (past 32 bits `CAST(n AS bigint)`: a bare one is a `numeric`), `1`/`0` for logicals and `DATEFROMPARTS(y, m, d)` for dates.
 Comparisons fold on whole numbers, decimals, `float`, `bit` and `date` columns. Text never
 folds (comparison or sort): SQL Server compares text by the column's collation, usually case- and
 accent-insensitive and ignoring trailing spaces, while M compares code units exactly. `real`,
@@ -199,7 +201,8 @@ since 2026-12-21 the others (Turkish 1254, whose collations upper-case `i` to `�
 936, 949 and 950, where a `_BIN2` collation compares bytes and two byte sequences may decode to
 one character; a code page BIcraft does not know) are compared as the Unicode text BIcraft reads
 them as: `CAST([c] AS nvarchar(max)) COLLATE Latin1_General_100_BIN2` wherever another column
-gets its `COLLATE`. Tried against the fake server only.
+gets its `COLLATE`. Since 2026-12-31 a key under a binary Turkish or Azeri collation (`Turkish_BIN2`) is
+compared so too when it is upper-cased for a join, for `UPPER('i')` is `İ` there. Tried against the fake server only.
 
 ### Code pages
 
@@ -222,7 +225,7 @@ without a code page is an error that asks for the cast, unless it is ASCII.
 | `real` / `float` | `Single.Type` / `Double.Type` |
 | `decimal`, `numeric`, `money`, `smallmoney` | `Decimal.Type` (a decimal number in the model) |
 | `date` | `date` |
-| `datetime`, `smalldatetime`, `datetime2` | `datetime` (to the millisecond) |
+| `datetime`, `smalldatetime`, `datetime2` | `datetime` (`datetime` and `smalldatetime` to the millisecond, `datetime2` to 100 ns) |
 | `datetimeoffset` | `datetimezone` |
 | `time` | `time` |
 | `char`, `varchar`, `nchar`, `nvarchar`, `text`, `ntext`, `xml`, `uniqueidentifier` | `text` (a GUID in lower case) |
@@ -250,7 +253,7 @@ Desktop shows was not observed).
 A server `ERROR` token of class 11 or more is a catchable `DataSource.Error` "Microsoft SQL: message"
 (the prefix of Power Query's SQL Server errors; not compared with Desktop). Network, TLS and protocol failures
 are connector errors. Readers of the token stream are fuzzed (`tds_tokens`,
-[docs/fuzzing.md](../fuzzing.md)).
+[docs/dev/checks.md](../dev/checks.md#fuzzing)).
 
 Only the first result set of a batch is read; counts and messages (`PRINT`, `RAISERROR` below
 class 11) before it are skipped. An error after rows were sent fails the whole read: no partial

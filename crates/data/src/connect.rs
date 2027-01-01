@@ -119,8 +119,10 @@ pub struct ScriptRun {
     pub timeout: Option<std::time::Duration>,
 }
 
-/// The navigation tree and queries behind one connector call. Used from one evaluation thread.
-pub trait Source {
+/// The navigation tree and queries behind one connector call. Used from one evaluation thread at a time: each
+/// evaluation of a command has its own, and the next one may take a source over (`crate::replay`, which wraps
+/// one: a method added here is passed on there too).
+pub trait Source: Send {
     /// The child of the node at `path` (names from the root) named `name`, when the connector
     /// can name it without listing the node (`{[Name = "main", Kind = "Database"]}`). `Ok(None)`:
     /// the evaluator lists the node ([`Source::list`]) and looks the key up there.
@@ -132,6 +134,12 @@ pub trait Source {
     ) -> Result<Option<NavEntry>, ConnectError>;
     /// The children of the node at `path`.
     fn list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError>;
+    /// The names of the entries' own fields ([`NavEntry::fields`]) at `path`, for a list that holds none:
+    /// a step that looks for a key finds no row, not a column missing. By default, none.
+    fn fields(&self, path: &[String]) -> &'static [&'static str] {
+        let _ = path;
+        &[]
+    }
     /// The columns of the table at `path` (for folding decisions), in table order.
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError>;
     /// The columns of the table at `path` that hold the source's structured values and that a
@@ -271,6 +279,30 @@ pub trait Source {
     /// stores text as a model does ([`crate::SourceOptions::stored_text`]).
     fn folds_upper_key(&self) -> bool {
         false
+    }
+    /// Whether the source runs [`Pred::AnyCase`] (`crate::sql_text::Dialect::beyond_ascii` written).
+    fn folds_any_case(&self) -> bool {
+        false
+    }
+    /// Whether the source runs [`Pred::Not`]: `CASE WHEN p THEN 0 ELSE 1 END = 1`.
+    fn folds_not(&self) -> bool {
+        false
+    }
+    /// Whether the source compares the moments of a [`RemoteType::DateTime`] column that is not said comparable (it may hold
+    /// more digits than M) with a [`Literal::DateTime`]: asked for only by a caller that stores text as a model does
+    /// ([`crate::SourceOptions::stored_text`]) and says what the digits past the millisecond change.
+    fn folds_moments(&self) -> bool {
+        false
+    }
+    /// Whether the source runs a [`Literal::Fraction`].
+    fn folds_fractions(&self) -> bool {
+        false
+    }
+    /// The name that a condition of another table of the connection gives the table at `path`
+    /// ([`Pred::Among`], `crate::sql_text::Dialect::scoped` written); `None`: the source runs no such condition.
+    fn named_within(&mut self, path: &[String]) -> Result<Option<String>, ConnectError> {
+        let _ = path;
+        Ok(None)
     }
     /// Whether [`RemoteQuery::union`] may be set: the evaluator folds a `Table.Combine` of
     /// tables of the same connector call (same function, same arguments) only then.
@@ -502,6 +534,11 @@ impl Connectors {
         self.0.iter().find(|c| c.handles(function))
     }
 
+    /// These connectors, each as `f` gives it.
+    pub fn map(&self, f: impl Fn(&Arc<dyn Connector>) -> Arc<dyn Connector>) -> Connectors {
+        Connectors(self.0.iter().map(f).collect())
+    }
+
     /// The registered connector names.
     pub fn names(&self) -> Vec<&'static str> {
         self.0.iter().map(|c| c.name()).collect()
@@ -724,6 +761,13 @@ pub enum RemoteValue {
     Time {
         millis: u32,
     },
+    /// One of the three above that has digits below the millisecond, in ticks of 100 ns since midnight: a time of day
+    /// without a `date`. [`RemoteValue::finer`] makes it, and only of such digits: a moment has one form.
+    Ticks {
+        date: Option<(i32, u8, u8)>,
+        ticks: u64,
+        offset_minutes: Option<i16>,
+    },
     Binary(Vec<u8>),
     /// A binary value read only when it is used (a file of a SharePoint folder).
     Content(Lazy<dyn LazyContent>),
@@ -736,10 +780,89 @@ pub enum RemoteValue {
     Entity(Lazy<dyn LazyRecord>),
     /// A list of values (a JSON array of a document).
     List(Vec<RemoteValue>),
-    /// A duration, in milliseconds (an OData `Edm.Duration`).
+    /// A duration, in ticks of 100 ns (an OData `Edm.Duration`).
     Duration {
-        millis: i64,
+        ticks: i64,
     },
+}
+
+/// The ticks of 100 ns in a millisecond.
+const TICKS_PER_MS: u64 = 10_000;
+
+impl RemoteValue {
+    /// This date and time or time of day with the ticks of 100 ns its source gives `below` its millisecond (0 to 9999);
+    /// as it is without any, and so is any other value.
+    pub fn finer(self, below: u16) -> RemoteValue {
+        let below = u64::from(below) % TICKS_PER_MS;
+        let (date, millis, offset_minutes) = match self {
+            _ if below == 0 => return self,
+            RemoteValue::DateTime {
+                year,
+                month,
+                day,
+                millis,
+            } => (Some((year, month, day)), millis, None),
+            RemoteValue::DateTimeZone {
+                year,
+                month,
+                day,
+                millis,
+                offset_minutes,
+            } => (Some((year, month, day)), millis, Some(offset_minutes)),
+            RemoteValue::Time { millis } => (None, millis, None),
+            other => return other,
+        };
+        RemoteValue::Ticks {
+            date,
+            ticks: u64::from(millis) * TICKS_PER_MS + below,
+            offset_minutes,
+        }
+    }
+
+    /// The two parts [`RemoteValue::finer`] made a [`RemoteValue::Ticks`] of; `None` for any other value.
+    pub fn coarse(&self) -> Option<(RemoteValue, u16)> {
+        let RemoteValue::Ticks {
+            date,
+            ticks,
+            offset_minutes,
+        } = self
+        else {
+            return None;
+        };
+        // (one past the day stays past it: it is refused as a time of day)
+        let millis = u32::try_from(ticks / TICKS_PER_MS).unwrap_or(u32::MAX);
+        let below = u16::try_from(ticks % TICKS_PER_MS).unwrap_or(0);
+        let whole = match (*date, *offset_minutes) {
+            (None, _) => RemoteValue::Time { millis },
+            (Some((year, month, day)), None) => RemoteValue::DateTime {
+                year,
+                month,
+                day,
+                millis,
+            },
+            (Some((year, month, day)), Some(offset_minutes)) => RemoteValue::DateTimeZone {
+                year,
+                month,
+                day,
+                millis,
+                offset_minutes,
+            },
+        };
+        Some((whole, below))
+    }
+}
+
+/// The ticks of 100 ns below the millisecond that the time written in `text` has (`12:00:00.1234567` has 4567): the fourth
+/// to seventh digits after its last point, those after them left out; 0 without them.
+pub fn ticks_below(text: &str) -> u16 {
+    let digits = text.rsplit_once('.').map_or("", |(_, after)| after).bytes();
+    let mut digits = digits
+        .take_while(u8::is_ascii_digit)
+        .chain(std::iter::repeat(b'0'))
+        .skip(3);
+    (0..4).fold(0, |n, _| {
+        n * 10 + u16::from(digits.next().unwrap_or(b'0').wrapping_sub(b'0'))
+    })
 }
 
 /// The fields behind a [`RemoteValue::Entity`], read the first time the value is used; `None`
@@ -884,6 +1007,13 @@ pub enum Literal {
     Time(u32),
     /// A duration, in milliseconds; built as [`Literal::DateTime`] is.
     Duration(i64),
+    /// A number that is not whole, in the shortest digits that read back as the same double (`2.5`, `1e-7`); built
+    /// only for a source that compares it as M does ([`Source::folds_fractions`]): digit for digit with a decimal
+    /// (`float` false), as the double it is with a double.
+    Fraction {
+        digits: String,
+        float: bool,
+    },
 }
 
 /// The error of a connector that writes no [`Literal::DateTime`] (the evaluator builds one only
@@ -947,6 +1077,29 @@ pub enum Pred {
         collation: &'static str,
         pred: Box<Pred>,
     },
+    /// The text cell is one of `values` (printable ASCII) but for the case of its letters and its
+    /// trailing spaces, or holds a character that is not printable ASCII: more than
+    /// `List.Contains({values}, Text.TrimEnd([column], " "), Comparer.OrdinalIgnoreCase)` keeps, for a
+    /// caller that filters the rows again ([`crate::SourceOptions::wider_text`]); compared under
+    /// `collation` when the column has one ([`RemoteColumn::binary_collation`]).
+    AnyCase {
+        column: String,
+        values: Vec<String>,
+        collation: Option<&'static str>,
+    },
+    /// The rows the predicate does not keep, those it is null for among them: M's `p <> true`.
+    Not(Box<Pred>),
+    /// The cell is the `key` of a row that `filter` keeps of another table of the connection, named `table`
+    /// ([`Source::named_within`]) and whose columns are `columns`: M's
+    /// `List.Contains(Table.Column(rows, key), [column])`. `filter` keeps no null key, so a null cell never
+    /// matches.
+    Among {
+        column: String,
+        table: String,
+        key: String,
+        columns: Vec<RemoteColumn>,
+        filter: Vec<Pred>,
+    },
 }
 
 impl Pred {
@@ -957,7 +1110,9 @@ impl Pred {
             Pred::In { values, .. } => values.iter().any(such),
             Pred::And(v) | Pred::Or(v) => v.iter().any(|p| p.compares(such)),
             Pred::Collated { pred, .. } => pred.compares(such),
-            Pred::IsNull(_) | Pred::NotNull(_) => false,
+            Pred::Not(p) => p.compares(such),
+            Pred::Among { filter, .. } => filter.iter().any(|p| p.compares(such)),
+            Pred::IsNull(_) | Pred::NotNull(_) | Pred::AnyCase { .. } => false,
         }
     }
 
@@ -995,12 +1150,15 @@ impl Pred {
                 }
                 any
             }
-            Pred::Collated { .. } => return None,
+            Pred::Collated { .. } | Pred::AnyCase { .. } | Pred::Among { .. } => return None,
+            Pred::Not(p) => !p.holds(cell)?,
             Pred::Compare { column, op, value } => {
                 let v = cell(column)?;
                 if v == RemoteValue::Null {
                     return Some(*op == CmpOp::Ne);
                 }
+                // (a constant has no digit below the millisecond: a moment that has some is after the one it is in)
+                let (v, below) = v.coarse().unwrap_or((v, 0));
                 let ord: Ordering = match (&v, value) {
                     (RemoteValue::Int(a), Literal::Int(b)) => a.cmp(b),
                     (RemoteValue::Text(a), Literal::Text(b)) => a.as_str().cmp(b.as_str()),
@@ -1047,6 +1205,7 @@ impl Pred {
                         .cmp(&utc_millis(*y, *m, *d, *ms, *o)?),
                     _ => return None,
                 };
+                let ord = ord.then(below.cmp(&0));
                 match op {
                     CmpOp::Eq => ord == Ordering::Equal,
                     CmpOp::Ne => ord != Ordering::Equal,
@@ -1083,9 +1242,14 @@ pub struct RowsFolding {
     pub full_join: bool,
     /// [`ListFn::Median`].
     pub median: bool,
+    /// [`ListFn::Average`].
+    pub average: bool,
     /// A text constant the statement writes as a column's value (the names of
     /// [`Change::Unpivot`]) compares as M compares it.
     pub exact_texts: bool,
+    /// One column of [`Change::Unpivot`] holds the values of decimals of several scales as they are
+    /// (SQL Server gives them one scale, which may round them).
+    pub mixed_decimals: bool,
 }
 
 /// What a source's catalog says of a table ([`Source::table_keys`]).
@@ -1370,7 +1534,7 @@ impl AggFn {
             }),
             AggFn::Min(c) | AggFn::Max(c) => of(c),
             AggFn::Count(_) | AggFn::Rows | AggFn::Row(ListFn::Count, _) => Some(RemoteType::Int64),
-            AggFn::Row(ListFn::Median, _) => Some(RemoteType::Double),
+            AggFn::Row(ListFn::Median | ListFn::Average, _) => Some(RemoteType::Double),
             AggFn::Row(_, e) => e.kind(&of).map(|k| match k {
                 RowKind::Whole => RemoteType::Int64,
                 RowKind::Double => RemoteType::Double,
@@ -1380,9 +1544,10 @@ impl AggFn {
         ty.unwrap_or(RemoteType::Any)
     }
 
-    /// Whether it adds numbers up ([`AggFn::Sum`], or a sum of row expressions).
+    /// Whether it adds numbers up ([`AggFn::Sum`], a sum of row expressions, or an average): its last
+    /// digits may be the source's.
     pub fn is_sum(&self) -> bool {
-        matches!(self, AggFn::Sum(_) | AggFn::Row(ListFn::Sum, _))
+        matches!(self, AggFn::Sum(_) | AggFn::Row(ListFn::Sum | ListFn::Average, _))
     }
 }
 
@@ -1536,6 +1701,13 @@ pub struct RowSql<'a> {
     /// A text column as compared with the constants of a [`RowCond::Texts`] list (PostgreSQL's
     /// `"c" COLLATE "C"`, a column's [`RemoteColumn::binary_collation`], else its identifier).
     pub text_column: &'a dyn Fn(&RemoteColumn) -> String,
+    /// The literal of `NaN` where the source takes it for equal to itself and greater than every
+    /// number (PostgreSQL's `'NaN'`), which M finds equal to nothing and greater than nothing: a
+    /// comparison says that no side is one. Else empty.
+    pub nan: &'a str,
+    /// The integer type wide enough for a condition's products where the source wraps those of 64
+    /// bits without an error (ClickHouse's `Int256`), else empty.
+    pub wide_int: &'a str,
 }
 
 impl RowExpr {
@@ -1626,6 +1798,33 @@ impl RowExpr {
             RowExpr::Real(x) => f64::from_bits(*x) != 0.0,
             RowExpr::Neg(e) => e.nonzero_constant(),
             _ => false,
+        }
+    }
+
+    /// Whether whole numbers are added, multiplied or negated in it, which 64 bits may not hold.
+    fn computes(&self) -> bool {
+        match self {
+            RowExpr::Column(_) | RowExpr::Int(_) | RowExpr::Real(_) => false,
+            RowExpr::Neg(_) | RowExpr::Mul(..) | RowExpr::Sum(_) => true,
+            RowExpr::Units(e) | RowExpr::Round(e) | RowExpr::Where(_, e) => e.computes(),
+            RowExpr::Coalesce(a, b) | RowExpr::Div(a, b) | RowExpr::If(_, a, b) => {
+                a.computes() || b.computes()
+            }
+        }
+    }
+
+    /// Whether a column is among the parts whose value it takes.
+    fn reads_column(&self) -> bool {
+        match self {
+            RowExpr::Column(_) => true,
+            RowExpr::Int(_) | RowExpr::Real(_) => false,
+            RowExpr::Neg(e) | RowExpr::Units(e) | RowExpr::Round(e) | RowExpr::Where(_, e) => {
+                e.reads_column()
+            }
+            RowExpr::Mul(a, b) | RowExpr::Coalesce(a, b) | RowExpr::Div(a, b) | RowExpr::If(_, a, b) => {
+                a.reads_column() || b.reads_column()
+            }
+            RowExpr::Sum(v) => v.iter().any(RowExpr::reads_column),
         }
     }
 
@@ -1861,6 +2060,18 @@ impl RowCond {
                 .ok_or("a condition of the row is not a number")?;
             e.write(kind, columns, cols, int)
         };
+        let kind = |e: &RowExpr| e.kind_of(&|c| columns.iter().find(|x| x.name == c).map(|x| x.ty));
+        // whole numbers computed in the wide type, where the source would wrap them
+        let wide = |e: &RowExpr| !w.wide_int.is_empty() && kind(e) == Some(RowKind::Whole) && e.computes();
+        let wide_value = |c: &str, _: RemoteType, _: RowKind| {
+            format!("CAST({} AS Nullable({}))", (w.ident)(c), w.wide_int)
+        };
+        let wide_int = |n: i64| format!("CAST({n} AS {})", w.wide_int);
+        let widened = RowSql {
+            value: &wide_value,
+            ..*w
+        };
+        let side_wide = |e: &RowExpr| e.write(RowKind::Whole, columns, &widened, Some(&wide_int));
         Ok(match self {
             RowCond::And(v) | RowCond::Or(v) => {
                 let parts: Vec<String> = v
@@ -1876,6 +2087,26 @@ impl RowCond {
             }
             RowCond::Not(c) => format!("(NOT {})", c.sql(columns, w, int, true)?),
             RowCond::Compare(a, op, b) => {
+                let [x, y] = match (kind(a), kind(b)) {
+                    (Some(RowKind::Whole), Some(RowKind::Whole)) if wide(a) || wide(b) => {
+                        [side_wide(a)?, side_wide(b)?]
+                    }
+                    _ => [side(a)?, side(b)?],
+                };
+                let odd = |e: &RowExpr| {
+                    !w.nan.is_empty() && e.reads_column() && !matches!(kind(e), None | Some(RowKind::Whole))
+                };
+                // (a side that is NaN: no comparison holds but `<>`)
+                let (is, not) = match op {
+                    CmpOp::Ne => (" OR ", "="),
+                    _ => (" AND ", "<>"),
+                };
+                let nans: String = match op {
+                    CmpOp::Eq | CmpOp::Ne if odd(a) && odd(b) => format!("{is}({x}) {not} {}", w.nan),
+                    CmpOp::Gt | CmpOp::Ge if odd(a) => format!("{is}({x}) {not} {}", w.nan),
+                    CmpOp::Lt | CmpOp::Le if odd(b) => format!("{is}({y}) {not} {}", w.nan),
+                    _ => String::new(),
+                };
                 let op = match op {
                     CmpOp::Eq => "=",
                     CmpOp::Ne => "<>",
@@ -1884,7 +2115,21 @@ impl RowCond {
                     CmpOp::Gt => ">",
                     CmpOp::Ge => ">=",
                 };
-                format!("{} {op} {}", side(a)?, side(b)?)
+                if nans.is_empty() {
+                    format!("{x} {op} {y}")
+                } else {
+                    format!("({x} {op} {y}{nans})")
+                }
+            }
+            RowCond::In(e, v) if wide(e) => {
+                let x = side_wide(e)?;
+                let each: Vec<String> = v.iter().map(|n| format!("{x} = {}", wide_int(*n))).collect();
+                let any = each.join(" OR ");
+                if negated {
+                    format!("({x} IS NOT NULL AND ({any}))")
+                } else {
+                    format!("({any})")
+                }
             }
             RowCond::In(e, v) => {
                 let list: Vec<String> = v.iter().map(i64::to_string).collect();
@@ -1951,6 +2196,10 @@ pub enum ListFn {
     /// `List.Median` of numbers: the mean of the middle two of an even count, null when there is
     /// no value (only with [`RowsFolding::median`], of a column of whole numbers).
     Median,
+    /// `List.Average` of numbers, made in double precision, null when there is no value (only with
+    /// [`RowsFolding::average`], of a column). Its last digit is the source's: the evaluator adds how
+    /// far each value is from the first one.
+    Average,
 }
 
 impl ListFn {
@@ -1962,6 +2211,7 @@ impl ListFn {
             ListFn::Max => "MAX",
             ListFn::Count => "COUNT",
             ListFn::Median => "MEDIAN",
+            ListFn::Average => "AVG",
         }
     }
 }
@@ -2137,6 +2387,8 @@ mod row_tests {
             function: &|f| f,
             text: &text,
             text_column: &text_column,
+            nan: "",
+            wide_int: "",
         };
         let not_listed = RowCond::Not(Box::new(RowCond::In(c("q"), vec![1, 2])));
         let e = RowExpr::Where(
@@ -2219,5 +2471,54 @@ mod row_tests {
         ] {
             assert_eq!(RowExpr::Where(Box::new(bare), Box::new(c("q"))).kind(&ty), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A moment with digits below the millisecond comes apart into what it was made of, one without has its one form,
+    /// and a constant, which has none, is compared with it as M compares the two.
+    #[test]
+    fn a_finer_moment_is_the_moment_and_its_digits() {
+        assert_eq!(ticks_below("12:00:00.1234567"), 4567);
+        assert_eq!(ticks_below("2026-01-05 12:00:00.12345678901Z"), 4567);
+        assert_eq!(ticks_below("12:00:00.12345+01:00"), 4500);
+        assert_eq!(ticks_below("12:00:00.12"), 0);
+        assert_eq!(ticks_below("12:00:00"), 0);
+        let day = |millis| RemoteValue::DateTime {
+            year: 2026,
+            month: 1,
+            day: 5,
+            millis,
+        };
+        let zoned = RemoteValue::DateTimeZone {
+            year: 2026,
+            month: 1,
+            day: 5,
+            millis: 1,
+            offset_minutes: -90,
+        };
+        for whole in [day(86_399_999), zoned, RemoteValue::Time { millis: 7 }] {
+            assert_eq!(whole.clone().finer(0), whole);
+            assert_eq!(whole.coarse(), None);
+            assert_eq!(whole.clone().finer(4567).coarse(), Some((whole, 4567)));
+        }
+        assert_eq!(RemoteValue::Int(3).finer(5), RemoteValue::Int(3));
+        let keeps = |op, millis| {
+            let value = Literal::DateTime {
+                year: 2026,
+                month: 1,
+                day: 5,
+                millis,
+                offset_minutes: None,
+            };
+            let column = "At".to_string();
+            Pred::Compare { column, op, value }.holds(&|_| Some(day(500).finer(1)))
+        };
+        assert_eq!(keeps(CmpOp::Gt, 500), Some(true));
+        assert_eq!(keeps(CmpOp::Eq, 500), Some(false));
+        assert_eq!(keeps(CmpOp::Lt, 501), Some(true));
     }
 }

@@ -18,21 +18,20 @@ import { turnRoot } from "./runtime/direction";
 import { formatValue } from "./runtime/format";
 import { Card, card, color, dropdown, group, model, number, toggle, withLook } from "./runtime/formatting";
 import { Interactions, Target } from "./runtime/interactions";
-import { clear, landingText, showLanding, showMessage } from "./runtime/landing";
+import { landingText, showLanding, showMessage } from "./runtime/landing";
+import { Framed, autoTitle } from "./runtime/frame";
 import { LegendScroll } from "./runtime/legend";
 import { ItemScroll, ScrollPoint } from "./runtime/scroll";
-import { decorate, freshData, hostTheme, lookSvg, motionAllowed } from "./runtime/paint";
+import { HostTheme, decorate, freshData, hostTheme, iconElement, lookSvg, motionAllowed, svgOf } from "./runtime/paint";
+import { Shape, Sheet } from "./runtime/sheet";
 import { Look, lookOf } from "./runtime/style";
 import { TextShown, textOf, withText } from "./runtime/textsettings";
 import { joinNames, word } from "./runtime/strings";
 import { TooltipItem, tooltipText } from "./runtime/tooltips";
 import { Unchanged } from "./runtime/unchanged";
 
-const SVG = "http://www.w3.org/2000/svg";
 /** Most primitives drawn. */
 const MAX_PRIMS = 20000;
-/** Most selection ids of one unit (a histogram bin). */
-const MAX_IDS = 5000;
 
 export interface Role {
     name: string;
@@ -74,14 +73,8 @@ export function rowTooltip(d: Data, u: Unit, locale: string): TooltipItem[] {
 const NEEDS = "Add a field to {0} to draw this visual.";
 const NOTHING = "No values to draw.";
 
-function element(p: Prim, outline: boolean, c: Contrast | null): Element | null {
-    const el = (name: string, attrs: { [k: string]: any }) => {
-        const e = document.createElementNS(SVG, name);
-        for (const k of Object.keys(attrs)) {
-            e.setAttribute(k, String(attrs[k]));
-        }
-        return e;
-    };
+function element(p: Prim, outline: boolean, c: Contrast | null): Shape | null {
+    const el = (name: string, attrs: { [k: string]: any }) => new Shape(name, attrs);
     const pts = (l: number[][]) => l.map((q) => `${q[0]},${q[1]}`).join(" ");
     switch (p.t) {
         case "rect": {
@@ -114,6 +107,8 @@ function element(p: Prim, outline: boolean, c: Contrast | null): Element | null 
             }
             return el("polygon", attrs);
         }
+        case "icon":
+            return iconElement(p);
         case "circle":
             return el("circle", { cx: p.cx, cy: p.cy, r: Math.max(p.r, 0), fill: p.fill, "fill-opacity": p.opacity });
         case "text": {
@@ -121,7 +116,7 @@ function element(p: Prim, outline: boolean, c: Contrast | null): Element | null 
             if (p.rotate) {
                 t.setAttribute("transform", `rotate(${p.rotate} ${p.x} ${p.y})`);
             }
-            t.textContent = p.text;
+            t.text = String(p.text);
             return t;
         }
         default:
@@ -194,8 +189,10 @@ export class BVisual implements IVisual {
     private last: any = null;
     private readonly def: Def;
     private readonly unchanged = new Unchanged();
+    private readonly sheet: Sheet;
     private options: any = {};
-    private theme: { colors: string[] } = { colors: [] };
+    private readonly frame: Framed;
+    private theme: HostTheme = { colors: [] };
 
     constructor(options: VisualConstructorOptions, def: Def) {
         this.def = def;
@@ -204,6 +201,8 @@ export class BVisual implements IVisual {
         this.root = document.createElement("div");
         this.root.className = "bicraft-bvis";
         options.element.appendChild(this.root);
+        this.sheet = new Sheet(this.root);
+        this.frame = new Framed(options.element, this.root);
         this.interactions = new Interactions(this.host, this.root);
         const again = () => this.draw(Object.assign({}, this.last, { type: 0 }));
         this.legend = new LegendScroll(this.root, this.locale, again);
@@ -211,7 +210,7 @@ export class BVisual implements IVisual {
     }
 
     public update(options: VisualUpdateOptions): void {
-        this.unchanged.update(options, this.host, () => this.draw(options), () => this.interactions.refresh());
+        this.unchanged.update(options, this.host, () => this.sheet.guard(() => this.draw(options)), () => this.interactions.refresh());
     }
 
     private draw(options: VisualUpdateOptions): void {
@@ -221,14 +220,14 @@ export class BVisual implements IVisual {
         // the text cards' settings, which the layout reads as `$text`
         this.options.$text = textOf(dataView && dataView.metadata ? dataView.metadata.objects : undefined);
         // the report theme's colours, which BIcraft's look follows by default
-        const theme = hostTheme(this.host);
+        const theme = hostTheme(this.host, dataView && dataView.metadata ? dataView.metadata.objects : undefined);
         this.theme = theme;
         const contrast = contrastOf(this.host);
         this.root.classList.toggle("bicraft-hc", contrast !== null);
         this.root.style.background = contrast ? contrast.background : "";
         this.root.style.setProperty("--bicraft-fg", contrast ? contrast.foreground : "");
         this.root.style.setProperty("--bicraft-focus", contrast ? contrast.selected : "");
-        clear(this.root);
+        this.frame.none();
         const rtl = turnedOptions(this.options, this.locale);
         turnRoot(this.root, rtl);
         const roleName = (n: string) => {
@@ -237,39 +236,41 @@ export class BVisual implements IVisual {
         };
         const bound = boundRoles(dataView);
         if (bound.length === 0) {
+            this.sheet.none();
             showLanding(this.root, this.def.title, landingText(this.locale, this.def.required.map(roleName)));
             return;
         }
         const missing = this.def.required.filter((r) => bound.indexOf(r) < 0);
         if (missing.length > 0) {
+            this.sheet.none();
             showMessage(this.root, word(this.locale, NEEDS, joinNames(this.locale, missing.map(roleName))));
             return;
         }
-        const w = options.viewport ? options.viewport.width : 0;
-        const h = options.viewport ? options.viewport.height : 0;
+        const view = options.viewport ? options.viewport : { width: 0, height: 0 };
+        const { w, h, area } = this.frame.fit(lookOf(this.options.style, theme), autoTitle(dataView, this.locale), view.width, view.height, rtl);
+        theme.area = area;
         const data = dataOf(dataView, this.locale);
         const out: Out = { units: [], hits: [] };
         const outline: { [p: number]: boolean } = {};
         const prims = turn(layoutSaid(this.def.layout, data, Object.assign({}, this.options, { $theme: theme, $legendFirst: this.legend.first, $first: this.scroll.first }), w, h, out), this.options, this.locale, w, out);
         if (prims.length === 0) {
+            this.sheet.none();
             showMessage(this.root, word(this.locale, NOTHING));
             return;
         }
         for (const p of out.outline || []) {
             outline[p] = true;
         }
-        const svg = document.createElementNS(SVG, "svg");
-        svg.setAttribute("width", String(w));
-        svg.setAttribute("height", String(h));
-        lookSvg(svg, freshData(options) && motionAllowed(lookOf(this.options.style, theme).motion, contrast !== null), rtl);
-        const drawn: (Element | null)[] = [];
+        const shape = svgOf(w, h, this.sheet.name);
+        lookSvg(shape, motionAllowed(lookOf(this.options.style, theme).motion, contrast !== null), freshData(options), prims.length, rtl);
+        const drawn: (Shape | null)[] = [];
         for (let i = 0; i < prims.length && i < MAX_PRIMS; i++) {
             const p = prims[i];
             const q = contrast && !outline[i] ? contrastPrim(p, contrast) : p;
-            const el = outline[i] ? element(q, true, contrast) : decorate(svg, q, element(q, false, contrast));
+            const el = outline[i] ? element(q, true, contrast) : decorate(shape, q, element(q, false, contrast));
             drawn.push(el);
             if (el) {
-                svg.appendChild(el);
+                shape.appendChild(el);
             }
         }
         const targets: Target[] = [];
@@ -281,17 +282,18 @@ export class BVisual implements IVisual {
                 targets.push({ row: hit.unit, el, fade: faded.indexOf(hit.unit) >= 0 });
             }
         }
-        svg.setAttribute("aria-label", this.interactions.summary(this.def.title, out.units.length));
-        this.root.appendChild(svg);
-        this.interactions.wire({
-            container: svg,
+        shape.setAttribute("aria-label", this.interactions.summary(this.def.title, out.units.length));
+        const wiring = {
+            container: shape,
             targets,
             ids: this.ids(data, out.units),
-            tooltip: (u) => (u >= 0 && u < out.units.length ? this.def.tooltip(data, out.units[u], this.locale) : []),
-            label: (u) => (u >= 0 && u < out.units.length ? tooltipText(this.def.tooltip(data, out.units[u], this.locale)) : ""),
+            tooltip: (u: number) => (u >= 0 && u < out.units.length ? this.def.tooltip(data, out.units[u], this.locale) : []),
+            label: (u: number) => (u >= 0 && u < out.units.length ? tooltipText(this.def.tooltip(data, out.units[u], this.locale)) : ""),
             contrast,
             rtl,
-        });
+        };
+        this.interactions.wire(wiring, () => this.sheet.show(shape));
+        const svg: Element = shape.el;
         this.legend.show(svg, out.legend, contrast ? contrast.foreground : undefined);
         const points: ScrollPoint[] = [];
         for (const t of targets) {
@@ -318,9 +320,12 @@ export class BVisual implements IVisual {
             return [];
         }
         const out: any[] = [];
+        // (each row's id once: the bins of a cumulative histogram share their rows)
+        const made: any[] = [];
+        const idAt = (r: number) => made[r] || (made[r] = host.createSelectionIdBuilder().withCategory(c.source, r).createSelectionId());
         try {
             for (const u of units) {
-                const list = this.def.idRows(u).slice(0, MAX_IDS).map((r) => host.createSelectionIdBuilder().withCategory(c.source, r).createSelectionId());
+                const list = this.def.idRows(u).map(idAt);
                 out.push(list.length === 1 ? list[0] : list.length === 0 ? null : list);
             }
         } catch (e) {

@@ -307,3 +307,53 @@ fn a_field_change_outside_a_group_changes_one_slicer() {
     let _ = out;
     assert_eq!(fields(&s, &p2, &s2), before);
 }
+
+/// G274: every kind of slicer joins a group, BIcraft's own too, whose field has another role: a click
+/// and a change of field go both ways.
+#[test]
+fn a_group_holds_every_kind_of_slicer() {
+    for (kind, role) in [
+        ("listSlicer", "Values"),
+        ("advancedSlicerVisual", "Values"),
+        ("bicraftListSlicer", "field"),
+    ] {
+        let (mut s, v) = session();
+        let ((p1, s1, _), (p2, _, c2)) = (v[0].clone(), v[1].clone());
+        let own = run(
+            &mut s,
+            "visual.add",
+            json!({"page": p2, "visual_type": kind, "x": 500, "y": 20, "width": 200, "height": 200,
+                   "fields": [{"role": role, "field": "Sales[Category]"}]}),
+        )["visual"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let listed = run(&mut s, "slicer.sync_list", json!({}));
+        assert_eq!(listed["count"], json!(3), "{kind}: {listed}");
+        sync(&mut s, &p1, &s1, "Category", true);
+        sync(&mut s, &p2, &own, "Category", true);
+        toggle(&mut s, &p1, &s1, "Toys");
+        let snap = s.snapshot();
+        assert_eq!(selected(&snap, &own), json!(["Toys"]), "{kind}");
+        assert_eq!(total(&snap, &c2), json!(5), "{kind}");
+        toggle(&mut s, &p2, &own, "Toys");
+        assert_eq!(total(&s.snapshot(), &c2), json!(105), "{kind}");
+        // the field of one is the field of the other, under its own role
+        let replace = |s: &mut Session, page: &str, visual: &str, role: &str, from: &str, to: &str| {
+            for (id, field) in [("visual.unbind", from), ("visual.bind", to)] {
+                run(
+                    s,
+                    id,
+                    json!({"page": page, "visual": visual, "role": role, "field": field}),
+                );
+            }
+        };
+        replace(&mut s, &p1, &s1, "Values", "Sales[Category]", "Sales[Amount]");
+        assert!(fields(&s, &p2, &own)[0].contains("Amount"), "{kind}");
+        replace(&mut s, &p2, &own, role, "Sales[Amount]", "Sales[Category]");
+        assert!(fields(&s, &p1, &s1)[0].contains("Category"), "{kind}");
+        let r = s.report.as_ref().unwrap();
+        let mine = r.pages.iter().flat_map(|p| &p.visuals).find(|v| v.name == own);
+        assert!(mine.unwrap().fields.iter().all(|b| b.role == role), "{kind}");
+    }
+}

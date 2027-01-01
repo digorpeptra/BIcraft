@@ -63,6 +63,10 @@ not).
 
 ## Refused by name
 
+An `.xls` encrypted with the password Excel uses when only the structure is protected (`VelvetSweatshop`, [MS-XLS] 2.2.10 and
+2.4.117) opens (2026-12-31, `workbooks/pass.rs`): RC4 of 40 bits and through the system's library ([MS-OFFCRYPTO] 2.3.5, 2.3.6). The older
+way, by exclusive or, is refused. Checked on files our script encrypted, which `msoffcrypto-tool` and `xlrd` read too.
+
 A workbook protected by a password (`EncryptedPackage`, `FilePass`, `encryption-data` in the manifest); one of Excel 4
 or older; an OpenDocument file that is no spreadsheet. A file cut short, or whose chains of sectors do not end, is
 "not a valid Excel workbook" with what is wrong; no part of it is loaded.

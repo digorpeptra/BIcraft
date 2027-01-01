@@ -7,8 +7,8 @@ at how it is made and put your own rows in it.
 
 ## Open one
 
-1. Start BIcraft with no report open. If you have one open, a template takes its place on the screen, under
-   the same name, until you save it elsewhere; the file you saved does not change.
+1. Open **File › Home**. A template opens in a tab of its own: a report already open stays in its tab, as you left
+   it. In a browser there is one report at a time, and the template takes its place after asking.
 2. Under **Report templates**, click a category to see fewer of them, then click a report, for instance
    `Retail executive`.
 
@@ -20,7 +20,7 @@ invented. [The gallery](../templates.md#gallery) shows every page of every templ
 1. Save it first: **File › Save As**, then **Choose where…**.
 2. Look at the tables in the **Data view**, the second icon on the left edge, to see which columns the
    report expects.
-3. Replace the rows. [Your own data](../templates.md#your-own-data) explains how to
+3. Replace the rows. [Your own data](../templates.md#put-your-own-data-in-it) explains how to
    keep the names of the columns, so that the measures and the visuals go on working.
 4. Delete the pages you do not need: right-click a page tab at the bottom, then **Delete**.
 

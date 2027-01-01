@@ -21,6 +21,16 @@ const SMALLEST: usize = 256 << 10;
 /// The bytes each checksum covers.
 const SUMMED: usize = 64 << 10;
 
+/// Where temporary files of any size go: `BICRAFT_SPILL_DIR`, else the system's temporary folder; no folder where the
+/// system has none (what goes to one then stays in memory).
+pub fn spill_dir() -> PathBuf {
+    match crate::var_os("BICRAFT_SPILL_DIR").filter(|v| !v.is_empty()) {
+        Some(dir) => dir.into(),
+        None if cfg!(target_family = "wasm") => PathBuf::new(),
+        None => std::env::temp_dir(),
+    }
+}
+
 /// A new temporary file in `dir`, `<stem>-<pid>-<n><end>`, open to its owner only, with its path: gone from
 /// the folder already on Unix, deleted when it closes on Windows (and marked temporary, so that the system
 /// keeps it in its cache rather than write it out). Elsewhere the caller removes it.

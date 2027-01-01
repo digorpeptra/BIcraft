@@ -105,7 +105,7 @@ pub(crate) fn path(names: &[String]) -> String {
 fn literal(st: &mut Statement, v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
-        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) => {
+        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) | Literal::Fraction { .. } => {
             return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into());
         }
         Literal::Int(n) => st.bind("FIXED", n.to_string()).to_string(),
@@ -188,6 +188,8 @@ fn group_list(st: &mut Statement, g: &Grouping, columns: &[RemoteColumn]) -> Res
                     function: &|f| f,
                     text: &text,
                     text_column: &|c: &RemoteColumn| sql_text::key(&**st.borrow(), c),
+                    nan: "",
+                    wide_int: "",
                 };
                 format!("{}({})", f.sql(), e.sql(kind, columns, &w)?)
             }

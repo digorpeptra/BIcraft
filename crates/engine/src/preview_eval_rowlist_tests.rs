@@ -515,6 +515,7 @@ fn bounds_of_a_column_keep_the_rows_the_evaluator_keeps() {
 
 #[test]
 fn lists_of_rows_are_those_of_the_evaluator() {
+    let _own = super::batch::own_types();
     let cases = var("BICRAFT_FUZZ_CASES", 400);
     let start = var("BICRAFT_FUZZ_SEED", 0x0800_0001);
     let mut counts = (0u64, 0u64);
