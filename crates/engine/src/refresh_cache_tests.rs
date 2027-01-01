@@ -296,6 +296,19 @@ fn a_load_says_which_columns_lose_their_decimals() {
     assert!(!out.to_string().contains("rounded"), "{out}");
 }
 
+/// A code with zeros in front met after the rows its column was typed from: the load says the column and the code.
+#[test]
+fn a_load_says_which_codes_lose_their_zeros() {
+    let dir = TempDir::new("refresh-cache-zeros");
+    let (mut s, data) = fixture(&dir);
+    std::fs::write(data.join("a.csv"), "Id,Name\n1,x\n00123,y\n3,0007\n").unwrap();
+    let out = run(&mut s, "model.refresh", json!({}));
+    let all = out["warnings"].as_array().cloned().unwrap_or_default();
+    let told = |w: &&Value| w.as_str().is_some_and(|w| w.contains("`Id` (00123 is one)"));
+    assert_eq!(all.iter().filter(told).count(), 1, "{out}");
+    assert!(!out.to_string().contains("0007"), "{out}");
+}
+
 /// A table without a column has no row, before the save that takes them out of the file as after it.
 #[test]
 fn a_table_whose_columns_are_removed_has_no_row() {

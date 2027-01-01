@@ -742,3 +742,51 @@ fn pbix_keeps_translations_of_a_perspective_and_a_role_added_after_opening() {
         "{list:?}"
     );
 }
+
+#[test]
+fn a_culture_is_renamed_with_its_translations_and_its_schema() {
+    let mut s = translated();
+    let before = s.model.clone();
+    let tables = fr_tables(&s);
+    let schema = |s: &mut Session, content: Value| {
+        let cultures = s.model.as_mut().unwrap().extra.get_mut("cultures").unwrap();
+        cultures[0]["linguisticMetadata"] = json!({"contentType": "json", "content": content});
+    };
+    let v = run(
+        &mut s,
+        "culture.rename",
+        json!({"name": "FR-fr", "new_name": "fr-CA"}),
+    );
+    assert_eq!(
+        (v["culture"].as_str(), v["old_name"].as_str()),
+        (Some("fr-CA"), Some("fr-FR"))
+    );
+    assert_eq!(culture(&s, "fr-CA")["translations"]["model"]["tables"], tables);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.model, before);
+    // the linguistic schema says its language: written as JSON or as its text
+    for text in [false, true] {
+        let doc = json!({"Version": "1.0.0", "Language": "fr-FR", "Entities": {}});
+        let content = if text { json!(doc.to_string()) } else { doc };
+        schema(&mut s, content);
+        run(
+            &mut s,
+            "culture.rename",
+            json!({"name": "fr-FR", "new_name": "fr-BE"}),
+        );
+        let c = culture(&s, "fr-BE")["linguisticMetadata"]["content"].clone();
+        let c = c.as_str().map_or(c.clone(), |t| serde_json::from_str(t).unwrap());
+        assert_eq!(c["Language"], "fr-BE", "{c}");
+        run(
+            &mut s,
+            "culture.rename",
+            json!({"name": "fr-BE", "new_name": "fr-FR"}),
+        );
+    }
+    schema(&mut s, json!("<LinguisticSchema/>"));
+    let to = |n: &str| json!({"name": "fr-FR", "new_name": n});
+    assert!(fails(&mut s, "culture.rename", to("fr-CA")).contains("not JSON"));
+    run(&mut s, "culture.add", json!({"name": "de-DE"}));
+    assert!(fails(&mut s, "culture.rename", to("DE-de")).contains("already has"));
+    assert!(fails(&mut s, "culture.rename", to("french")).contains("not a culture name"));
+}

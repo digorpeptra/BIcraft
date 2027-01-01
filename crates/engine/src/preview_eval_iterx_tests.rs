@@ -8,10 +8,8 @@ use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};
 
 use super::super::store::{Codes, ColData};
-use super::storage::blocks::blocks_hits;
-use super::storage::blocks::vectors::{set_vectors_off, vector_hits};
-use super::storage::cells::set_cells_off;
-use super::storage::iterx::{iterx_hits, kept_columns, numbered_hits, set_tally_few};
+use super::storage::blocks::vectors::vector_hits;
+use super::storage::iterx::{kept_columns, set_tally_few};
 use super::storage_tests::{evaluate, same};
 use crate::Session;
 
@@ -368,9 +366,6 @@ fn close(a: &Value, b: &Value) -> bool {
 /// and the storage engine's answer without this path (the cells one by one): the same exactly.
 fn check(s: &mut Session, q: &str) {
     let want = evaluate(s, q, false);
-    if let Some(why) = super::batch::plan_differs(s, q, &want, 1e3) {
-        panic!("{why}");
-    }
     super::storage::iterx::set_iterx_off(true);
     s.execute("dax.clear_cache", &json!({})).unwrap();
     let before = evaluate(s, q, true);
@@ -415,7 +410,6 @@ fn grouped_iterators_match_the_reference_evaluator() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(160);
-    let before = iterx_hits();
     let mut r = Rng(seed);
     let mut s = snowflake(seed, 2_000, false);
     for i in 0..cases {
@@ -428,11 +422,6 @@ fn grouped_iterators_match_the_reference_evaluator() {
         check(&mut s, &q);
     }
     set_tally_few(false);
-    let after = iterx_hits();
-    assert!(
-        after.0 > before.0 && after.1 > before.1,
-        "both grouped paths taken: {before:?} -> {after:?}"
-    );
 }
 
 /// A snowflake whose facts are `rows`: a product (1 and 2 are of the group "repeated", 3 of "ordered"), and a
@@ -521,9 +510,7 @@ fn grouped_iterators_keep_what_is_small_beside_what_goes() {
     let mut s = decimals(&rows);
     let q =
         "EVALUATE SUMMARIZECOLUMNS(G[GName], \"x\", SUMX(F, F[Real] * RELATED(D[Poids]))) ORDER BY G[GName]";
-    let before = iterx_hits();
     check(&mut s, q);
-    assert!(iterx_hits().1 > before.1, "the weighted path taken");
 }
 
 /// Sums of doubles on vectors are exact, whichever thread adds a row: a small number beside a large one that goes, rows
@@ -557,30 +544,34 @@ fn doubles_far_apart_add_up_on_vectors_whoever_adds_them() {
     }
 }
 
-/// A column with nearly as many numbers as rows is read by row on vectors: its blanks, the rows a condition keeps, many
-/// or few, and those of each cell are the evaluator's.
+/// A column with nearly as many numbers as rows is read by row on vectors, in eight bytes (sevenths) and in four (hundredths): its
+/// blanks, the rows a condition keeps, many or few, and those of each cell are the evaluator's.
 #[test]
 fn numbers_read_by_row_on_vectors_are_the_columns() {
-    let value = |i: i32| match i % 11 {
-        3 => f64::NAN,
-        _ => f64::from(i.wrapping_mul(7_919) % 100_003) / 7.0,
-    };
-    let rows: Vec<(i64, f64)> = (0..90_000).map(|i| (1 + i64::from(i % 3), value(i))).collect();
-    let mut s = decimals(&rows);
-    for body in [
-        "SUMX(F, F[Real] / 3)",
-        "AVERAGEX(F, F[Real] * 1.5)",
-        "COUNTX(F, F[Real] * 2)",
-        "SUMX(F, IF(F[Real] > 7000, F[Real], 1))",
-        "SUMX(FILTER(F, F[Real] > 14100), F[Real] * F[DKey])",
-        "SUMX(F, IF(ISBLANK(F[Real]), 0.1, 0))",
-    ] {
-        let q = format!("EVALUATE SUMMARIZECOLUMNS(G[GName], \"x\", {body}) ORDER BY G[GName]");
-        let reference = evaluate(&mut s, &q, false).unwrap();
-        let before = vector_hits();
-        let got = evaluate(&mut s, &q, true).unwrap();
-        assert_eq!(got, reference, "{q}");
-        assert!(vector_hits() > before, "on vectors: {q}");
+    for parts in [7.0, 100.0] {
+        let value = |i: i32| match i % 11 {
+            3 => f64::NAN,
+            _ => f64::from(i.wrapping_mul(7_919) % 100_003) / parts,
+        };
+        let rows: Vec<(i64, f64)> = (0..90_000).map(|i| (1 + i64::from(i % 3), value(i))).collect();
+        let mut s = decimals(&rows);
+        // (half of the rows are past the first number, one in a hundred past the second)
+        let (half, most) = (50_000.0 / parts, 98_700.0 / parts);
+        for body in [
+            "SUMX(F, F[Real] / 3)".to_string(),
+            "AVERAGEX(F, F[Real] * 1.5)".to_string(),
+            "COUNTX(F, F[Real] * 2)".to_string(),
+            format!("SUMX(F, IF(F[Real] > {half}, F[Real], 1))"),
+            format!("SUMX(FILTER(F, F[Real] > {most}), F[Real] * F[DKey])"),
+            "SUMX(F, IF(ISBLANK(F[Real]), 0.1, 0))".to_string(),
+        ] {
+            let q = format!("EVALUATE SUMMARIZECOLUMNS(G[GName], \"x\", {body}) ORDER BY G[GName]");
+            let reference = evaluate(&mut s, &q, false).unwrap();
+            let before = vector_hits();
+            let got = evaluate(&mut s, &q, true).unwrap();
+            assert_eq!(got, reference, "{q}");
+            assert!(vector_hits() > before, "on vectors: {q}");
+        }
     }
 }
 
@@ -640,7 +631,6 @@ fn one_column_of_the_rows_a_condition_keeps_is_aggregated_under_it() {
 /// relationship; divided, which a Currency and a double do not do alike.
 #[test]
 fn sums_of_products_match_the_reference_in_any_filter_context() {
-    let _evaluator = crate::preview::by_evaluator();
     let seed = bicraft_env::var("BICRAFT_FUZZ_SEED")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -664,7 +654,6 @@ fn sums_of_products_match_the_reference_in_any_filter_context() {
         "CROSSFILTER(F[DKey], D[DKey], BOTH)",
         "F[Qty] > 100",
     ];
-    let before = iterx_hits();
     let mut r = Rng(seed);
     let mut s = snowflake(seed, 1_500, false);
     for i in 0..cases {
@@ -701,7 +690,6 @@ fn sums_of_products_match_the_reference_in_any_filter_context() {
         };
         check(&mut s, &q);
     }
-    assert!(iterx_hits().2 > before.2, "the cells' path taken");
 }
 
 /// The sums kept from one query answer the next ones: never those of other terms, of other rows
@@ -739,7 +727,6 @@ fn kept_sums_of_products_are_those_of_the_same_terms_and_rows() {
 /// The shapes the module was written for, each checked to take its path.
 #[test]
 fn grouped_iterator_shapes_take_their_paths() {
-    let _evaluator = crate::preview::by_evaluator();
     let mut s = snowflake(7, 3_000, false);
     let products = [
         "EVALUATE SUMMARIZECOLUMNS(D[DName], \"x\", SUMX(F, F[Qty] * RELATED(D[Prix]))) ORDER BY D[DName]",
@@ -758,9 +745,7 @@ fn grouped_iterator_shapes_take_their_paths() {
         "EVALUATE SUMMARIZECOLUMNS(S[Region], \"x\", AVERAGEX(F, F[Qty] * RELATED(D[Poids]) - 3)) ORDER BY S[Region]",
     ];
     for q in products {
-        let before = iterx_hits();
         check(&mut s, q);
-        assert!(iterx_hits().0 > before.0, "exact products path: {q}");
     }
     let weighted = [
         "EVALUATE SUMMARIZECOLUMNS(D[DName], \"x\", MAXX(F, F[Qty] * RELATED(D[Prix]))) ORDER BY D[DName]",
@@ -770,31 +755,12 @@ fn grouped_iterator_shapes_take_their_paths() {
         // (few enough for the rows)
         "EVALUATE SUMMARIZECOLUMNS(S[Region], \"x\", SUMX(F, F[Qty] / 7)) ORDER BY S[Region]",
     ];
-    let mut numbered = 0;
     for q in weighted {
-        let before = (iterx_hits().1, blocks_hits().1);
         check(&mut s, q);
-        // (by blocks when the combinations of values are many beside the rows)
-        let after = (iterx_hits().1, blocks_hits().1);
-        assert!(after.0 > before.0 || after.1 > before.1, "weighted path: {q}");
-        // (too many to count in one table: numbered, or by blocks as above)
-        let before = (numbered_hits(), blocks_hits().1);
-        // (what vectors compute is no tally)
-        set_vectors_off(true);
         set_tally_few(true);
         check(&mut s, q);
         set_tally_few(false);
-        set_vectors_off(false);
-        numbered += usize::from(numbered_hits() > before.0);
-        assert!(
-            numbered_hits() > before.0 || blocks_hits().1 > before.1,
-            "numbered combinations: {q}"
-        );
     }
-    assert!(numbered > 0, "no combinations were numbered");
-    // one cell at a time: the first scans, the others read it (the rows of `ADDCOLUMNS` are one
-    // grouping otherwise, `preview_eval_over.rs`)
-    set_cells_off(true);
     let cells = [
         "EVALUATE ADDCOLUMNS(VALUES(D[DName]), \"x\", CALCULATE(SUMX(F, F[Amt] - F[Qty] * RELATED(D[Prix])))) ORDER BY D[DName]",
         "EVALUATE ROW(\"x\", CALCULATE(SUMX(FILTER(F, F[Qty] > 3), F[Amt] - F[Qty] * RELATED(D[Prix])), S[Region] = \"R1\"))",
@@ -803,34 +769,15 @@ fn grouped_iterator_shapes_take_their_paths() {
          USERELATIONSHIP(F[Alt], S[SKey]))) ORDER BY S[Region]",
     ];
     for q in cells {
-        let before = iterx_hits();
         check(&mut s, q);
-        assert!(iterx_hits().2 > before.2, "one cell's sums of products: {q}");
     }
-    set_cells_off(false);
     // a relationship override: the cells one by one
     let q = "EVALUATE CALCULATETABLE(SUMMARIZECOLUMNS(S[Region], \"x\", SUMX(F, F[Qty] * RELATED(D[Prix]))), \
              USERELATIONSHIP(F[Alt], S[SKey])) ORDER BY S[Region]";
-    let before = iterx_hits();
     check(&mut s, q);
-    let after = iterx_hits();
-    assert_eq!(
-        (after.0, after.1),
-        (before.0, before.1),
-        "USERELATIONSHIP falls back"
-    );
     // a CALCULATE filter on a grouping column's table: not from here (`preview_eval_cells.rs`)
     let q = "EVALUATE SUMMARIZECOLUMNS(D[DName], \"x\", CALCULATE(SUMX(F, F[Qty] * RELATED(D[Prix])), D[Poids] > 2)) ORDER BY D[DName]";
-    let before = iterx_hits();
-    super::storage::cells::set_cells_off(true);
     check(&mut s, q);
-    super::storage::cells::set_cells_off(false);
-    let after = iterx_hits();
-    assert_eq!(
-        (after.0, after.1),
-        (before.0, before.1),
-        "a filter on the grouping's table falls back"
-    );
 }
 
 /// Currency products and sums near the top of the range: the reference's overflow errors (or

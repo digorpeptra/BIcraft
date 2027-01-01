@@ -306,3 +306,14 @@ fn hostile_answers_are_bounded() {
     let e = source.fetch(&RemoteQuery::default(), 2).unwrap_err();
     assert_eq!(e.kind, ConnectErrorKind::Limit, "{e:?}");
 }
+
+/// A key may start with a slash or hold two: the folder between them has no name.
+#[test]
+fn a_folder_without_a_name_is_listed_with_what_it_holds() {
+    let objects = vec![Object::new("/x.csv", b"1"), Object::new("a.csv", b"2")];
+    let script = Script::new(KEY_ID, SECRET, vec![("odd", objects)]);
+    let server = fake::start(script).unwrap();
+    let rows = fetch(&connector(key(), settings(&server)), url(&server, "odd", "")).unwrap();
+    assert_eq!(names(&rows), ["", "a.csv"]);
+    assert_eq!(names(&nested(&rows, "", "Content")), ["x.csv"]);
+}

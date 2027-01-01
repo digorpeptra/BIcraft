@@ -17,11 +17,12 @@
 //!   every slicer of the group whose Fields option is on, in the same command (one undo step):
 //!   [`visual_bind`] and the other wrappers below.
 
-use bicraft_report::Visual;
+use bicraft_report::{FieldBinding, Visual};
 use serde_json::{Value, json};
 
 use crate::Session;
 use crate::params::{allow, opt_bool};
+use crate::preview::filters::is_slicer;
 use crate::report::{page_index, parts, visual_index};
 
 /// Most slicers one command changes, and the report lists.
@@ -51,9 +52,33 @@ fn sync_of(v: &Visual) -> Option<SyncGroup> {
     })
 }
 
-/// Whether `v` is a slicer.
-fn is_slicer(v: &Visual) -> bool {
-    v.visual_type.as_deref() == Some("slicer")
+/// The role of the field a slicer lists, and how many it takes: BIcraft's own has a role of its own.
+fn listed_role(v: &Visual) -> (&'static str, usize) {
+    let own = crate::table_pack::slicer::DEF;
+    let is_own = v
+        .visual_type
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case(own.guid));
+    match own.roles.first().filter(|_| is_own) {
+        Some(r) => (r.name, 1),
+        None => ("Values", usize::MAX),
+    }
+}
+
+/// The fields slicer `v` takes from `from`, another slicer of its group: the same ones when both are of
+/// one kind, else those it lists, under its own role, its other fields kept.
+fn fields_from(v: &Visual, from: &Visual) -> Vec<FieldBinding> {
+    if v.visual_type == from.visual_type {
+        return from.fields.clone();
+    }
+    let ((role, most), (source, _)) = (listed_role(v), listed_role(from));
+    let listed = from.fields.iter().filter(|b| b.role == source).take(most);
+    let listed = listed.map(|b| FieldBinding {
+        role: role.to_string(),
+        ..b.clone()
+    });
+    let kept = v.fields.iter().filter(|b| b.role != role).cloned();
+    listed.chain(kept).collect()
 }
 
 /// The snapshot's view of a slicer's sync group (`null` when it has none).
@@ -288,17 +313,18 @@ fn follow_fields(s: &mut Session, p: &Value, mut out: Value) -> Value {
     let Some(group) = sync_of(src).filter(|g| g.field_changes && is_slicer(src)) else {
         return out;
     };
-    let (src_page, src_visual, fields) = (page.name.clone(), src.name.clone(), src.fields.clone());
+    let (src_page, src) = (page.name.clone(), src.clone());
     let mut synced = Vec::new();
     for page in &mut r.pages {
         for v in &mut page.visuals {
-            if (page.name == src_page && v.name == src_visual) || !is_slicer(v) {
+            if (page.name == src_page && v.name == src.name) || !is_slicer(v) {
                 continue;
             }
             let follows =
                 sync_of(v).is_some_and(|g| g.field_changes && g.name.eq_ignore_ascii_case(&group.name));
+            let fields = fields_from(v, &src);
             if follows && v.fields != fields {
-                v.fields = fields.clone();
+                v.fields = fields;
                 synced.push(json!({"page": page.name, "visual": v.name}));
             }
         }

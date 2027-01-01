@@ -1,5 +1,6 @@
-//! The first rows of a grouping in the order of its own columns, in the plan by blocks (`docs/dev/batch-evaluation.md`, "The first
-//! rows of many groups"): the cells of the first values of these columns are made alone, then those of more of them while fewer
+//! The first rows of a grouping in the order of its own columns, in the plan by blocks (`docs/dev/engine.md`, "The
+//! first rows of many groups"): the cells of the first values of these columns are made alone, then those of more of
+//! them while fewer
 //! cells than asked have a value. Which values, and how many at a time, is the rule the evaluator has (`preview_eval_leading.rs`).
 //!
 //! What is cut is the list of the cells. The filters that list them are no filters of the cells: a value under `ALL`, or over another
@@ -8,6 +9,7 @@
 //! Role: group row cell (fast-path)
 
 use super::super::super::leading::{self, Alone, Cut, Grouping, MOST_ASKED, Maker, blind};
+use super::super::super::storage::cells::CellItem;
 use super::super::super::storage::fewrows::Left;
 use super::super::plan::{Cells, Level};
 use super::super::wants_memory;
@@ -178,12 +180,15 @@ impl Run<'_, '_, '_> {
         if self.eng.most_groups(&groups)? < leading::pages(take) {
             return Ok(None);
         }
+        if !self.eng.can_follow(c.written.iter().map(CellItem::Expr)) {
+            return Ok(None);
+        }
         let env = self.env.clone();
         let (mut direct, mut unmoved) = (true, true);
         for e in &c.written {
             direct = direct && self.eng.direct_agg(e, &env, 0).is_some();
             unmoved = unmoved && self.eng.unmoved(e, &env, &mut Vec::new(), 0);
-            if !unmoved && !self.eng.errs_nowhere(e, &env, &mut Vec::new(), 0)? {
+            if !unmoved && !self.eng.shows_no_error(e, &env, &mut Vec::new(), 0)? {
                 return Ok(None);
             }
         }
@@ -289,7 +294,7 @@ impl Run<'_, '_, '_> {
     }
 
     /// [`Run::first_parts`] from the largest value of the column at the place `at`. The value of all the rows that have one value of a grouping
-    /// column bounds those of the cells that have it: the cells of the largest ones are made, then those of the others that
+    /// column (the greatest of theirs, for an average) bounds those of the cells that have it: the cells of the largest ones are made, then those of the others that
     /// may still hold one among the first.
     fn parts_by_value(
         &mut self,
@@ -316,7 +321,7 @@ impl Run<'_, '_, '_> {
             codes.iter_mut().for_each(|c| *c = row_number(row));
         });
         self.step(card, card.saturating_mul(16))?;
-        let most = self.of_combos((agg, v), base, &[by.over], &all)?;
+        let most = self.of_combos((leading::bound_of(agg), v), base, &[by.over], &all)?;
         if most.fails() {
             return Ok(None);
         }

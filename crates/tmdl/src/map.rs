@@ -204,6 +204,7 @@ impl Builder {
             annotations,
             database_extra: db.extra(),
             extra,
+            unread: bicraft_model::Unread::default(),
         }
     }
 }

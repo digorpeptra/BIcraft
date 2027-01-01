@@ -2639,164 +2639,164 @@
   {
     "id": "fresh-file-028",
     "kind": "file",
-    "at": "Shop.SemanticModel/TMDLScripts/one.tmdl",
-    "text": "createOrReplace\n\n\texpression Quux = \"tabu-213-cikadu\"\n",
+    "at": "Shop.Report/DAXQueries/Query 1.dax",
+    "text": "EVALUATE ROW(\"a\", \"tabu-213-cikadu\")",
     "forms": [
       "tabu-213-cikadu"
+    ],
+    "words": [
+      "DAXQueries"
+    ]
+  },
+  {
+    "id": "fresh-file-029",
+    "kind": "file",
+    "at": "Shop.SemanticModel/TMDLScripts/one.tmdl",
+    "text": "createOrReplace\n\n\texpression Quux = \"kaleroéjihekoñ\"\n",
+    "forms": [
+      "kaleroéjihekoñ"
     ],
     "words": [
       "one.tmdl"
     ]
   },
   {
-    "id": "fresh-file-029",
+    "id": "fresh-file-030",
     "kind": "file",
     "at": "Shop.SemanticModel/Copilot/Instructions/instructions.md",
-    "text": "Say kaleroéjihekoñ when asked.",
+    "text": "Say LLDHKPSD5UV84XJT when asked.",
     "forms": [
-      "kaleroéjihekoñ"
+      "LLDHKPSD5UV84XJT"
     ],
     "words": [
       "Copilot"
     ]
   },
   {
-    "id": "fresh-file-030",
+    "id": "fresh-file-031",
     "kind": "file",
     "at": "Shop.SemanticModel/.platform",
-    "text": "{\"$schema\": \"https://developer.microsoft.com/json-schemas/fabric/gitIntegration/platformProperties/2.0.0/schema.json\", \"metadata\": {\"type\": \"SemanticModel\", \"displayName\": \"Shop\", \"description\": \"LLDHKPSD5UV84XJT\"}, \"config\": {\"version\": \"2.0\", \"logicalId\": \"00000000-0000-0000-0000-000000000001\"}}",
+    "text": "{\"$schema\": \"https://developer.microsoft.com/json-schemas/fabric/gitIntegration/platformProperties/2.0.0/schema.json\", \"metadata\": {\"type\": \"SemanticModel\", \"displayName\": \"Shop\", \"description\": \"GIHUTI_zafi\"}, \"config\": {\"version\": \"2.0\", \"logicalId\": \"00000000-0000-0000-0000-000000000001\"}}",
     "forms": [
-      "LLDHKPSD5UV84XJT"
+      "GIHUTI_zafi"
     ],
     "words": [
       ".platform"
     ]
   },
   {
-    "id": "fresh-file-031",
+    "id": "fresh-file-032",
     "kind": "file",
     "at": "Shop.SemanticModel/definition.pbism",
-    "text": "{\"version\": \"4.2\", \"settings\": {\"unheardOf\": \"GIHUTI_zafi\"}}",
+    "text": "{\"version\": \"4.2\", \"settings\": {\"unheardOf\": \"curo-379-kebala\"}}",
     "forms": [
-      "GIHUTI_zafi"
+      "curo-379-kebala"
     ],
     "words": [
       "definition.pbism"
     ]
   },
   {
-    "id": "fresh-file-032",
+    "id": "fresh-file-033",
     "kind": "part",
     "at": "Settings",
-    "text": "{\"Version\": 4, \"ReportSettings\": {}, \"QueriesSettings\": {\"x\": \"curo-379-kebala\"}}",
+    "text": "{\"Version\": 4, \"ReportSettings\": {}, \"QueriesSettings\": {\"x\": \"modapi-46-kazoma\"}}",
     "forms": [
-      "curo-379-kebala"
+      "modapi-46-kazoma"
     ],
     "words": [
       "Settings"
     ]
   },
   {
-    "id": "fresh-file-033",
+    "id": "fresh-file-034",
     "kind": "part",
     "at": "Metadata",
-    "text": "{\"Version\": 5, \"AutoCreatedRelationships\": [], \"FileDescription\": \"modapi-46-kazoma\"}",
+    "text": "{\"Version\": 5, \"AutoCreatedRelationships\": [], \"FileDescription\": \"kalu-depi-lehu\"}",
     "forms": [
-      "modapi-46-kazoma"
+      "kalu-depi-lehu"
     ],
     "words": [
       "Metadata"
     ]
   },
   {
-    "id": "fresh-file-034",
+    "id": "fresh-file-035",
     "kind": "part",
     "at": "DiagramLayout",
-    "text": "{\"version\": \"1.1.0\", \"diagrams\": [{\"ordinal\": 0, \"name\": \"kalu-depi-lehu\", \"nodes\": []}]}",
+    "text": "{\"version\": \"1.1.0\", \"diagrams\": [{\"ordinal\": 0, \"name\": \"rici-37-dopisu\", \"nodes\": []}]}",
     "forms": [
-      "kalu-depi-lehu"
+      "rici-37-dopisu"
     ],
     "words": [
       "DiagramLayout"
     ]
   },
   {
-    "id": "fresh-file-035",
+    "id": "fresh-file-036",
     "kind": "part",
     "at": "Unheard/of.dat",
-    "text": "\u0001\u0000rici-37-dopisu\u0000",
+    "text": "\u0001\u0000begu-317-jalusi\u0000",
     "forms": [
-      "rici-37-dopisu"
+      "begu-317-jalusi"
     ],
     "words": [
       "Unheard"
     ]
   },
   {
-    "id": "fresh-file-036",
+    "id": "fresh-file-037",
     "kind": "part",
     "at": "docProps/custom.xml",
-    "text": "<?xml version=\"1.0\"?><Properties><property name=\"Client\">begu-317-jalusi</property></Properties>",
+    "text": "<?xml version=\"1.0\"?><Properties><property name=\"Client\">pigupu-sozome-fodaza</property></Properties>",
     "forms": [
-      "begu-317-jalusi"
+      "pigupu-sozome-fodaza"
     ],
     "words": [
       "docProps"
     ]
   },
   {
-    "id": "fresh-file-037",
+    "id": "fresh-file-038",
     "kind": "part",
     "at": "UnappliedChanges",
-    "text": "{\"queries\": [{\"name\": \"Quux\", \"text\": \"\\\"pigupu-sozome-fodaza\\\"\"}]}",
+    "text": "{\"queries\": [{\"name\": \"Quux\", \"text\": \"\\\"gimabe-hadimi-melu\\\"\"}]}",
     "forms": [
-      "pigupu-sozome-fodaza"
+      "gimabe-hadimi-melu"
     ],
     "words": [
       "UnappliedChanges"
     ]
   },
   {
-    "id": "fresh-file-038",
+    "id": "fresh-file-039",
     "kind": "part",
     "at": "SecurityBindings",
-    "text": "\u0001\u0000gimabe-hadimi-melu\u0000",
+    "text": "\u0001\u0000japeéhemuliñ\u0000",
     "forms": [
-      "gimabe-hadimi-melu"
+      "japeéhemuliñ"
     ],
     "words": [
       "SecurityBindings"
     ]
   },
   {
-    "id": "fresh-file-039",
+    "id": "fresh-file-040",
     "kind": "part",
     "at": "Connections",
-    "text": "{\"Version\": 3, \"Connections\": [], \"RemoteArtifacts\": [{\"DatasetId\": \"japeéhemuliñ\", \"ReportId\": \"x\"}]}",
+    "text": "{\"Version\": 3, \"Connections\": [], \"RemoteArtifacts\": [{\"DatasetId\": \"surubo4559\", \"ReportId\": \"x\"}]}",
     "forms": [
-      "japeéhemuliñ"
+      "surubo4559"
     ],
     "words": [
       "Connections"
     ]
   },
   {
-    "id": "fresh-file-040",
-    "kind": "mashup",
-    "at": "section",
-    "text": "section Section1;\r\n\r\nshared Quux = let a = \"surubo4559\" in 1;\r\n",
-    "forms": [
-      "surubo4559"
-    ],
-    "words": [
-      "DataMashup"
-    ]
-  },
-  {
     "id": "fresh-file-041",
     "kind": "mashup",
     "at": "section",
-    "text": "section Section1;\r\n\r\n[Description = \"vegepe-652-naka\"]\r\nshared Quux = 1;\r\n",
+    "text": "section Section1;\r\n\r\nshared Quux = let a = \"vegepe-652-naka\" in 1;\r\n",
     "forms": [
       "vegepe-652-naka"
     ],
@@ -2807,8 +2807,8 @@
   {
     "id": "fresh-file-042",
     "kind": "mashup",
-    "at": "permissions",
-    "text": "<PermissionList><Extra>15c7987ebe6f7f36029ebbc0</Extra></PermissionList>",
+    "at": "section",
+    "text": "section Section1;\r\n\r\n[Description = \"15c7987ebe6f7f36029ebbc0\"]\r\nshared Quux = 1;\r\n",
     "forms": [
       "15c7987ebe6f7f36029ebbc0"
     ],
@@ -2819,8 +2819,8 @@
   {
     "id": "fresh-file-043",
     "kind": "mashup",
-    "at": "metadata",
-    "text": "<LocalPackageMetadataFile><Items><Item><ItemLocation><ItemType>Formula</ItemType><ItemPath>Section1/Quux/RDT3GQFKTJ3ZMSFK</ItemPath></ItemLocation><StableEntries /></Item></Items></LocalPackageMetadataFile>",
+    "at": "permissions",
+    "text": "<PermissionList><Extra>RDT3GQFKTJ3ZMSFK</Extra></PermissionList>",
     "forms": [
       "RDT3GQFKTJ3ZMSFK"
     ],
@@ -2832,7 +2832,7 @@
     "id": "fresh-file-044",
     "kind": "mashup",
     "at": "metadata",
-    "text": "<LocalPackageMetadataFile><Items><Item><ItemLocation><ItemType>Formula</ItemType><ItemPath>Section1/Quux</ItemPath></ItemLocation><StableEntries><Entry Type=\"FillLastValue\" Value=\"sfazuépojuñ\" /></StableEntries></Item></Items></LocalPackageMetadataFile>",
+    "text": "<LocalPackageMetadataFile><Items><Item><ItemLocation><ItemType>Formula</ItemType><ItemPath>Section1/Quux/fazuépojuñ</ItemPath></ItemLocation><StableEntries /></Item></Items></LocalPackageMetadataFile>",
     "forms": [
       "fazuépojuñ"
     ],
@@ -2843,8 +2843,8 @@
   {
     "id": "fresh-file-045",
     "kind": "mashup",
-    "at": "content",
-    "text": "\u0001\u0000kucuvicolihi\u0000",
+    "at": "metadata",
+    "text": "<LocalPackageMetadataFile><Items><Item><ItemLocation><ItemType>Formula</ItemType><ItemPath>Section1/Quux</ItemPath></ItemLocation><StableEntries><Entry Type=\"FillLastValue\" Value=\"skucuvicolihi\" /></StableEntries></Item></Items></LocalPackageMetadataFile>",
     "forms": [
       "kucuvicolihi"
     ],
@@ -2855,7 +2855,7 @@
   {
     "id": "fresh-file-046",
     "kind": "mashup",
-    "at": "bindings",
+    "at": "content",
     "text": "\u0001\u00006NPUPCZUHE53K6BS\u0000",
     "forms": [
       "6NPUPCZUHE53K6BS"
@@ -2866,21 +2866,21 @@
   },
   {
     "id": "fresh-file-047",
-    "kind": "rows",
-    "at": "Visits",
-    "text": "vezido-37-lelora",
+    "kind": "mashup",
+    "at": "bindings",
+    "text": "\u0001\u0000vezido-37-lelora\u0000",
     "forms": [
       "vezido-37-lelora"
     ],
     "words": [
-      "Visits"
+      "DataMashup"
     ]
   },
   {
     "id": "fresh-file-048",
     "kind": "rows",
     "at": "Visits",
-    "text": "kept by pabivi3727 since",
+    "text": "pabivi3727",
     "forms": [
       "pabivi3727"
     ],
@@ -2890,20 +2890,20 @@
   },
   {
     "id": "fresh-file-049",
-    "kind": "visual",
-    "at": "/visual/objects/general/0/properties/paragraphs/0/textRuns/0/value",
-    "text": "\"TEMEGI_zenetu\"",
+    "kind": "rows",
+    "at": "Visits",
+    "text": "kept by TEMEGI_zenetu since",
     "forms": [
       "TEMEGI_zenetu"
     ],
     "words": [
-      "visual"
+      "Visits"
     ]
   },
   {
     "id": "fresh-file-050",
     "kind": "visual",
-    "at": "/visual/objects/general/0/properties/paragraphs/0/textRuns/0/url",
+    "at": "/visual/objects/general/0/properties/paragraphs/0/textRuns/0/value",
     "text": "\"pocadatudi\"",
     "forms": [
       "pocadatudi"
@@ -2915,8 +2915,8 @@
   {
     "id": "fresh-file-051",
     "kind": "visual",
-    "at": "/visual/visualContainerObjects/title",
-    "text": "[{\"properties\": {\"text\": {\"expr\": {\"Literal\": {\"Value\": \"'RXFVRKMH5G8Z9EPN'\"}}}}}]",
+    "at": "/visual/objects/general/0/properties/paragraphs/0/textRuns/0/url",
+    "text": "\"RXFVRKMH5G8Z9EPN\"",
     "forms": [
       "RXFVRKMH5G8Z9EPN"
     ],
@@ -2927,8 +2927,8 @@
   {
     "id": "fresh-file-052",
     "kind": "visual",
-    "at": "/visual/visualContainerObjects/general",
-    "text": "[{\"properties\": {\"altText\": {\"expr\": {\"Literal\": {\"Value\": \"'bofoniébakuroñ'\"}}}}}]",
+    "at": "/visual/visualContainerObjects/title",
+    "text": "[{\"properties\": {\"text\": {\"expr\": {\"Literal\": {\"Value\": \"'bofoniébakuroñ'\"}}}}}]",
     "forms": [
       "bofoniébakuroñ"
     ],
@@ -2939,8 +2939,8 @@
   {
     "id": "fresh-file-053",
     "kind": "visual",
-    "at": "/visual/objects/thing",
-    "text": "[{\"properties\": {\"state\": {\"expr\": {\"Literal\": {\"Value\": \"'UR76HDC35BNWULZV'\"}}}}}]",
+    "at": "/visual/visualContainerObjects/general",
+    "text": "[{\"properties\": {\"altText\": {\"expr\": {\"Literal\": {\"Value\": \"'UR76HDC35BNWULZV'\"}}}}}]",
     "forms": [
       "UR76HDC35BNWULZV"
     ],
@@ -2951,8 +2951,8 @@
   {
     "id": "fresh-file-054",
     "kind": "visual",
-    "at": "/annotations",
-    "text": "[{\"name\": \"note\", \"value\": \"VEFE_sasomi\"}]",
+    "at": "/visual/objects/thing",
+    "text": "[{\"properties\": {\"state\": {\"expr\": {\"Literal\": {\"Value\": \"'VEFE_sasomi'\"}}}}}]",
     "forms": [
       "VEFE_sasomi"
     ],
@@ -2962,21 +2962,21 @@
   },
   {
     "id": "fresh-file-055",
-    "kind": "page",
-    "at": "/displayName",
-    "text": "\"0797b132404cbf590b989988\"",
+    "kind": "visual",
+    "at": "/annotations",
+    "text": "[{\"name\": \"note\", \"value\": \"0797b132404cbf590b989988\"}]",
     "forms": [
       "0797b132404cbf590b989988"
     ],
     "words": [
-      "page"
+      "visual"
     ]
   },
   {
     "id": "fresh-file-056",
     "kind": "page",
-    "at": "/annotations",
-    "text": "[{\"name\": \"note\", \"value\": \"zuhizu3666\"}]",
+    "at": "/displayName",
+    "text": "\"zuhizu3666\"",
     "forms": [
       "zuhizu3666"
     ],
@@ -2987,8 +2987,8 @@
   {
     "id": "fresh-file-057",
     "kind": "page",
-    "at": "/filterConfig",
-    "text": "{\"filters\": [{\"name\": \"f1\", \"field\": {\"Column\": {\"Expression\": {\"SourceRef\": {\"Entity\": \"Visits\"}}, \"Property\": \"Town\"}}, \"type\": \"Categorical\", \"filter\": {\"Version\": 2, \"From\": [{\"Name\": \"v\", \"Entity\": \"Visits\", \"Type\": 0}], \"Where\": [{\"Condition\": {\"In\": {\"Expressions\": [{\"Column\": {\"Expression\": {\"SourceRef\": {\"Source\": \"v\"}}, \"Property\": \"Town\"}}], \"Values\": [[{\"Literal\": {\"Value\": \"'FEHIKU_larame'\"}}]]}}}]}}]}",
+    "at": "/annotations",
+    "text": "[{\"name\": \"note\", \"value\": \"FEHIKU_larame\"}]",
     "forms": [
       "FEHIKU_larame"
     ],
@@ -2998,21 +2998,21 @@
   },
   {
     "id": "fresh-file-058",
-    "kind": "report",
-    "at": "/annotations",
-    "text": "[{\"name\": \"5cc47444bf02e84705e49f50\", \"value\": \"1\"}]",
+    "kind": "page",
+    "at": "/filterConfig",
+    "text": "{\"filters\": [{\"name\": \"f1\", \"field\": {\"Column\": {\"Expression\": {\"SourceRef\": {\"Entity\": \"Visits\"}}, \"Property\": \"Town\"}}, \"type\": \"Categorical\", \"filter\": {\"Version\": 2, \"From\": [{\"Name\": \"v\", \"Entity\": \"Visits\", \"Type\": 0}], \"Where\": [{\"Condition\": {\"In\": {\"Expressions\": [{\"Column\": {\"Expression\": {\"SourceRef\": {\"Source\": \"v\"}}, \"Property\": \"Town\"}}], \"Values\": [[{\"Literal\": {\"Value\": \"'5cc47444bf02e84705e49f50'\"}}]]}}}]}}]}",
     "forms": [
       "5cc47444bf02e84705e49f50"
     ],
     "words": [
-      "report"
+      "page"
     ]
   },
   {
     "id": "fresh-file-059",
     "kind": "report",
     "at": "/annotations",
-    "text": "[{\"name\": \"vendor\", \"value\": \"{\\\"a\\\": \\\"felidiruvi\\\"}\"}]",
+    "text": "[{\"name\": \"felidiruvi\", \"value\": \"1\"}]",
     "forms": [
       "felidiruvi"
     ],

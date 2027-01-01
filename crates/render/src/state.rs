@@ -63,7 +63,8 @@ pub struct DataState {
     pub blank_cells: usize,
 }
 
-/// The data state of a snapshot visual (`fields` and `data`, `docs/dev/view-snapshot.md`).
+/// The data state of a snapshot visual (`fields` and `data`, `docs/dev/interface.md`, "Data states, and why there
+/// are no values").
 pub fn data_state(visual: &Value) -> DataState {
     data_state_of(get(visual, "fields"), get(visual, "data"))
 }

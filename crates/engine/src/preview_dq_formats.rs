@@ -33,7 +33,7 @@ pub(super) fn has_any(model: &SemanticModel, v: &Visual) -> bool {
         .any(|m| m.extra.contains_key(FORMAT_STRING_DEFINITION) && shows(v, &m.name))
 }
 
-fn shows(v: &Visual, name: &str) -> bool {
+pub(super) fn shows(v: &Visual, name: &str) -> bool {
     v.fields
         .iter()
         .any(|b| matches!(&b.field, FieldRef::Measure { measure, .. } if measure.eq_ignore_ascii_case(name)))

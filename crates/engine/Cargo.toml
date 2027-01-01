@@ -13,6 +13,10 @@ categories = ["parser-implementations", "development-tools"]
 # The integration tests of `tests/` are the package `bicraft-engine-tests` (crates/engine-tests).
 autotests = false
 
+[lib]
+# no example in its doc comments: no rustdoc run (`cargo xtask ci`, xtask/src/doctest_crates.rs)
+doctest = false
+
 [features]
 # Tests of other crates (the UI's): Session::fake_snowflake_endpoint and fake_databricks_endpoint
 # send a connector's requests for one host to a local fake (a loopback address only).
@@ -121,6 +125,8 @@ bicraft-scan = { workspace = true, features = ["drawn-seams"] }
 cap = "0.1"
 # time zones by their POSIX rules (testsupport/zones.rs)
 jiff.workspace = true
+# database files written by SQLite itself (src/query_combine_tests.rs)
+rusqlite.workspace = true
 # JUnit structure checks of `project.test` (already in the tree through usvg)
 roxmltree = "0.21"
 # the rows of the DataModels the generated chains of conversions write (tests/files/chains_tests.rs)

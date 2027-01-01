@@ -12,74 +12,59 @@
 //!
 //! Role: connect connector
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bicraft_trino::{Credential, Password, Settings, StarburstConnector, Token};
 use serde_json::{Value, json};
 
 use crate::Session;
+use crate::credentials_kept::{Kept, KeptBy, Most, UserAndPassword};
 use crate::params::{allow, opt_bool, opt_str, str_param};
 
 /// What `source.credentials` stored for a host: a user name and password, or an access token.
 #[derive(Clone)]
-enum Stored {
+pub enum Stored {
     Database(Credential),
+    /// Of `StarburstAad.Contents`, in place of a user name and password.
     Token(Token),
 }
 
-/// Credentials by host, shared by the connectors of the session.
-#[derive(Clone, Default)]
-pub struct StarburstCredentials(Arc<Mutex<HashMap<String, Stored>>>);
+impl Stored {
+    fn database(self) -> Option<Credential> {
+        match self {
+            Stored::Database(c) => Some(c),
+            Stored::Token(_) => None,
+        }
+    }
 
-impl std::fmt::Debug for StarburstCredentials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let n = self.0.lock().map(|m| m.len()).unwrap_or(0);
-        write!(f, "StarburstCredentials({n} servers)")
+    fn token(self) -> Option<Token> {
+        match self {
+            Stored::Token(t) => Some(t),
+            Stored::Database(_) => None,
+        }
+    }
+
+    /// What it is, as Data source settings names it.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Stored::Database(_) => "database",
+            Stored::Token(_) => "token",
+        }
     }
 }
 
-impl StarburstCredentials {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Stored>> {
-        match self.0.lock() {
-            Ok(m) => m,
-            Err(p) => p.into_inner(),
-        }
-    }
+/// Credentials by host, shared by the connectors of the session.
+pub type StarburstCredentials = Kept<Hosts>;
 
-    pub fn set(&self, server: &str, c: Credential) {
-        self.map().insert(bicraft_trino::key(server), Stored::Database(c));
-    }
+/// What [`StarburstCredentials`] are kept by.
+pub struct Hosts;
 
-    /// Stores an access token for `StarburstAad.Contents` (in place of a user name and password).
-    pub fn set_token(&self, server: &str, t: Token) {
-        self.map().insert(bicraft_trino::key(server), Stored::Token(t));
-    }
+impl KeptBy for Hosts {
+    type Held = Stored;
+    const NAME: &'static str = "StarburstCredentials";
 
-    pub fn clear(&self, server: &str) -> bool {
-        self.map().remove(&bicraft_trino::key(server)).is_some()
-    }
-
-    pub fn get(&self, server: &str) -> Option<Credential> {
-        match self.map().get(&bicraft_trino::key(server)) {
-            Some(Stored::Database(c)) => Some(c.clone()),
-            _ => None,
-        }
-    }
-
-    pub fn token(&self, server: &str) -> Option<Token> {
-        match self.map().get(&bicraft_trino::key(server)) {
-            Some(Stored::Token(t)) => Some(t.clone()),
-            _ => None,
-        }
-    }
-
-    /// What is stored for `server`, as Data source settings names it.
-    pub fn kind(&self, server: &str) -> Option<&'static str> {
-        self.map().get(&bicraft_trino::key(server)).map(|c| match c {
-            Stored::Database(_) => "database",
-            Stored::Token(_) => "token",
-        })
+    fn key(source: &str) -> String {
+        bicraft_trino::key(source)
     }
 }
 
@@ -90,7 +75,7 @@ fn token(
     sign_ins: &crate::signin::SignIns,
     host: &str,
 ) -> Option<Result<Token, String>> {
-    if let Some(t) = store.token(host) {
+    if let Some(t) = store.get(host).and_then(Stored::token) {
         return Some(Ok(t));
     }
     sign_ins
@@ -101,7 +86,7 @@ fn token(
 /// The credentials of `host`: the session's, else the environment's (a user alone when no
 /// password is set there).
 fn credential(store: &StarburstCredentials, host: &str) -> Result<Credential, String> {
-    if let Some(c) = store.get(host) {
+    if let Some(c) = store.get(host).and_then(Stored::database) {
         return Ok(c);
     }
     let user = bicraft_env::var(bicraft_trino::USER_ENV)
@@ -134,7 +119,8 @@ pub(crate) fn connector(s: &Session) -> Result<Arc<StarburstConnector>, String> 
     let sign_ins = s.sign_ins.clone();
     Ok(Arc::new(
         StarburstConnector::new(Arc::new(move |host: &str| credential(&store, host)), settings)
-            .with_tokens(Arc::new(move |host: &str| token(&tokens, &sign_ins, host))),
+            .with_tokens(Arc::new(move |host: &str| token(&tokens, &sign_ins, host)))
+            .with_told(crate::call_scope::told_now()),
     ))
 }
 
@@ -151,6 +137,7 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
             "user",
             "password",
             "token",
+            "ca_file",
             "clear",
         ],
     )?;
@@ -167,7 +154,7 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
         None | Some("database") | Some("basic") => {}
         Some("token" | "bearer") => {
             let t = Token::new(str_param(p, "token")?)?;
-            s.starburst_credentials.set_token(server, t);
+            s.starburst_credentials.set(server, Stored::Token(t))?;
             return Ok(json!({
                 "kind": "starburst",
                 "server": host,
@@ -185,26 +172,31 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
             ));
         }
     }
-    let user = str_param(p, "user")?;
-    if user.trim().is_empty() || user.chars().count() > 255 || user.chars().any(char::is_control) {
-        return Err("`user` must be a Starburst user name of 1 to 255 characters".into());
+    let (user, password) = UserAndPassword {
+        product: "Starburst",
+        user_is: "user name",
+        user: Most::Chars(255),
+        // a password travels in an HTTP header: no line breaks or other control characters
+        password: Most::Chars(1024),
+        required: false,
+        in_header: true,
     }
-    let password = match p.get("password") {
-        None | Some(Value::Null) => "",
-        Some(Value::String(pw)) => pw.as_str(),
-        Some(_) => return Err("`password` must be text".into()),
-    };
-    // a password travels in an HTTP header: no line breaks or other control characters
-    if password.chars().count() > 1024 || password.chars().any(char::is_control) {
-        return Err("`password` is longer than 1024 characters or holds a control character".into());
+    .read(p)?;
+    if let Some(roots) = crate::source_settings::authority(p)? {
+        let mut settings = match &s.starburst_settings {
+            Some(st) => st.clone(),
+            None => Settings::from_env()?,
+        };
+        crate::source_settings::trust(&mut settings.extra_roots, roots);
+        s.starburst_settings = Some(settings);
     }
     s.starburst_credentials.set(
         server,
-        Credential {
+        Stored::Database(Credential {
             user: user.to_string(),
             password: Password::new(password),
-        },
-    );
+        }),
+    )?;
     Ok(json!({"kind": "starburst", "server": host, "authentication": "database", "stored": true}))
 }
 
@@ -260,11 +252,12 @@ mod tests {
         let c = StarburstCredentials::default();
         c.set(
             "SB.example.com",
-            Credential {
+            Stored::Database(Credential {
                 user: "u".into(),
                 password: Password::new("hunter2"),
-            },
-        );
+            }),
+        )
+        .unwrap();
         assert!(c.get("https://sb.example.com:443").is_some());
         assert!(!format!("{c:?}").contains("hunter2"));
         assert!(c.clear("sb.example.com"));

@@ -8,6 +8,7 @@
 //!
 //! Role: schedule function (fast-path)
 
+#[cfg(target_arch = "x86_64")]
 use bicraft_env::seams::{Seam, is_drawn};
 
 /// The most bits of the vectors of a loop, where the tests draw them.

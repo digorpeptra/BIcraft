@@ -2,7 +2,7 @@
 //! themselves or dribble in, answers never taken, thousands of connections, paths outside the root in
 //! every spelling, hostile names, files that swell, expressions that never end or fill the memory,
 //! logins fixed or guessed, and requests another site makes. What each attack is met by, here or in
-//! an older test: docs/dev/server-attacks.md.
+//! an older test: docs/dev/security.md.
 
 #[path = "http_attack/limits.rs"]
 mod limits;

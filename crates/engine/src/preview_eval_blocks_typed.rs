@@ -2,7 +2,7 @@
 //! numbers, of comparisons, `&&`, `||`, `NOT`, `IF`, `ISBLANK` and `COALESCE` over them, and of constants: every
 //! value of an operation is a decimal number, a Currency amount or a truth, whatever the row, so
 //! that a block is an array of machine values and not of values that each say what they are
-//! (`docs/dev/storage-engine.md`, "Row expressions by blocks").
+//! (`docs/dev/engine.md`, "Expressions computed by blocks").
 //!
 //! What it gives is what the operations of [`super`] give. A block with a result that is not surely so (a
 //! whole number a double may not hold, an amount too large) is not computed here.
@@ -51,6 +51,7 @@ impl Typed {
             let blank = |at: usize| matches!(p.ops.get(at), Some(Op::Const(P::Blank)));
             let kind = match *op {
                 Op::Leaf(l) => match &*p.leaves.get(l)?.vals {
+                    Table::Flat(f) if f.date => return None,
                     Table::Flat(f) if f.cur => Of::Cur,
                     Table::Held(h) if h.cur => Of::Cur,
                     Table::Flat(_) | Table::Rows(..) | Table::Held(_) => Of::Num,
@@ -200,22 +201,7 @@ fn step(p: &Program, op: Op, k: usize, codes: &[Vec<u32>], done: &[Reg], out: &m
                     out.extend(codes.iter().map(|c| of(c).unwrap_or(BLANK_UNITS)));
                 }
                 (Table::Rows(vals, _), Reg::Num(out)) => {
-                    let vals = vals.by_rows();
-                    // (a block's rows ascend, none twice: as many as from the first to the last are all of them)
-                    if let [first, .., last] = codes
-                        && (last.wrapping_sub(*first) as usize) == codes.len().wrapping_sub(1)
-                        && let Some(vals) = vals.get(*first as usize..=*last as usize)
-                    {
-                        let of = |x: &f64| bicraft_scan::RealValues::present(*x).unwrap_or(blank);
-                        out.extend(vals.iter().map(of));
-                        return true;
-                    }
-                    let of = |r: &u32| {
-                        vals.get(*r as usize)
-                            .copied()
-                            .and_then(bicraft_scan::RealValues::present)
-                    };
-                    out.extend(codes.iter().map(|r| of(r).unwrap_or(blank)));
+                    vals.read_rows(codes, blank, out);
                 }
                 (Table::Held(h), out) => {
                     let mut ids = Vec::new();

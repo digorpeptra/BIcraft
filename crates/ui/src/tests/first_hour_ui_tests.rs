@@ -162,6 +162,14 @@ fn the_query_editor_asks_for_the_files_and_close_reads_what_changed() {
     h.get_by_label("Allow").click();
     steps(&mut h, 12);
     assert_eq!(rows(&h), 2);
+    // the steps of a file, none of which a source could do, say nothing of it
+    let e = h.state().cmd.pq.as_ref().unwrap();
+    assert!(
+        matches!(&e.queries[0].folding, Some(Ok(f)) if !f.is_empty()),
+        "{:?}",
+        e.queries[0].folding
+    );
+    assert!(h.query_all_by_label("Not folded").next().is_none());
     // Refresh does not ask for the same folder again
     crate::ribbon::invoke(h.state_mut(), "model.refresh", json!({}));
     steps(&mut h, 8);
@@ -579,7 +587,88 @@ fn a_colour_is_changed_from_the_keyboard() {
     assert_ne!(seen.get(), before);
 }
 
-/// A name typed without a type in the Save dialog takes the one proposed, and the file saved is the first of Recent.
+/// A message of the status bar goes with the next action once it could be read, and by itself after a while (G618).
+#[test]
+fn a_message_does_not_stay_for_ever() {
+    let app = App::new("en-US", engine_shell_for(Caps::DESKTOP, |_| Session::new())).with_sync_render();
+    let mut h = harness(app, (1400.0, 1000.0));
+    let wait = |h: &mut Harness<'_, App>, secs: f64| {
+        let end = h.ctx.input(|i| i.time) + secs;
+        while h.ctx.input(|i| i.time) < end {
+            h.step();
+        }
+    };
+    let say = |h: &mut Harness<'_, App>| {
+        h.state_mut().status = "Diagnostics copied".into();
+        h.step();
+    };
+    say(&mut h);
+    h.key_press(Key::ArrowDown);
+    wait(&mut h, 2.0);
+    assert_eq!(
+        h.state().status,
+        "Diagnostics copied",
+        "not before it could be read"
+    );
+    wait(&mut h, 8.0);
+    assert_eq!(h.state().status, "Diagnostics copied", "nothing was done since");
+    h.key_press(Key::ArrowDown);
+    steps(&mut h, 2);
+    assert_eq!(h.state().status, "");
+    say(&mut h);
+    wait(&mut h, 40.0);
+    assert_eq!(h.state().status, "");
+}
+
+/// In the browser too, the rows follow the load at once (G618).
+#[test]
+fn the_browser_reads_the_rows_of_a_table_just_loaded() {
+    let dir = TempDir::new("ui-first-hour-browser");
+    let (_, load) = orders(&dir);
+    let pbip = project(&dir, &[("report.new", json!({}))]);
+    let shell = engine_shell_for(Caps::BROWSER, move |_| {
+        let mut s = Session::new();
+        s.execute("file.open", &json!({"path": pbip})).unwrap();
+        s
+    });
+    let mut app = App::new("en-US", shell).with_sync_render();
+    app.open_server(crate::source::Server {
+        url: String::new(),
+        workspace: "ws1".into(),
+        token: String::new(),
+    });
+    let mut h = harness(app, (1400.0, 1000.0));
+    steps(&mut h, 8);
+    assert!(!h.state().local_session());
+    let call = crate::actions::Call {
+        id: "source.load",
+        params: load.clone(),
+    };
+    h.state_mut().run(call, Then::Nothing);
+    steps(&mut h, 6);
+    assert!(crate::data_load::read(
+        h.state_mut(),
+        vec!["orders".into()],
+        &load,
+        String::new()
+    ));
+    steps(&mut h, 8);
+    assert_eq!(h.state().status, "2 rows loaded", "{:?}", h.state().cmd.result);
+}
+
+/// The two numbers of a table of the model are said in words (G1345).
+#[test]
+fn the_numbers_of_a_table_of_the_model_are_named() {
+    let dir = TempDir::new("ui-first-hour-counts");
+    let load = orders(&dir);
+    let pbip = project(&dir, &[load, ("report.new", json!({}))]);
+    let mut h = opened(&pbip, |_| ());
+    h.state_mut().show_tab(crate::app::Tab::Model);
+    steps(&mut h, 5);
+    assert!(h.query_all_by_label("2 columns, 0 measures").next().is_some());
+}
+
+/// A name typed without a type in the Save dialog, which starts in the report's folder, takes the one proposed, and the file saved is the first of Recent.
 #[test]
 fn a_file_saved_as_has_the_type_shown_and_is_recent() {
     let dir = TempDir::new("ui-first-hour-save-as");
@@ -587,7 +676,10 @@ fn a_file_saved_as_has_the_type_shown_and_is_recent() {
     let pbip = project(&dir, &[load, ("report.new", json!({}))]);
     let mut h = opened(&pbip, |_| ());
     let typed = dir.join("Second");
-    h.state_mut().shell.pick_save = Some(Box::new(move |_, _, _, _, slot| {
+    let starts_in = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let asked = starts_in.clone();
+    h.state_mut().shell.pick_save = Some(Box::new(move |_, _, _, folder, _, slot| {
+        *asked.borrow_mut() = folder.map(Path::to_path_buf);
         *slot.borrow_mut() = Some(Some(typed.clone()));
     }));
     let key = egui::Id::unique("test.save");
@@ -596,6 +688,7 @@ fn a_file_saved_as_has_the_type_shown_and_is_recent() {
         .pick_save_at(key, true, "Save as", "Shop.pbix", &["pbix"]);
     let picked = picked.expect("the file chosen");
     assert_eq!(picked, dir.join("Second.pbix"));
+    assert_eq!(starts_in.borrow().as_deref(), pbip.parent());
     let mut call = crate::actions::file_save_as(&picked.to_string_lossy());
     call.params["data_root"] = json!(dir.path());
     h.state_mut().run(call, Then::Nothing);

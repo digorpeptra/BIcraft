@@ -1,5 +1,4 @@
-//! The combinations rows hold ([`Combined`]) and the sums of doubles by many groups
-//! ([`float_sums`]) against naive loops, on random shapes; their micro-bench:
+//! The combinations rows hold ([`Combined`]) against naive loops, on random shapes; their micro-bench:
 //! `cargo test --release -p bicraft-scan groups_edges_micro -- --ignored --nocapture`.
 
 #![allow(clippy::indexing_slicing)]
@@ -151,6 +150,7 @@ fn columns_past_64_bits_are_not_numbered() {
     // (no cut in two halves of 32 bits: three numbers read them)
     assert!(Combined::fits(&[1 << 20, 1 << 20, 1 << 20]));
     assert!(!Combined::fits(&[1 << 22, 1 << 22, 1 << 22]));
+    #[cfg(target_pointer_width = "64")]
     assert!(!Combined::fits(&[1 << 33, 2]));
 }
 
@@ -180,67 +180,7 @@ fn columns_of_many_values_that_no_two_halves_hold_are_numbered_alike() {
     }
 }
 
-#[test]
-fn double_sums_by_many_groups_have_the_bits_of_the_ordered_scan() {
-    for case in 0..10u64 {
-        let r = |k: u64| splitmix(case * 57 + k);
-        let n = [1usize, 5_000, 70_000, 300_000][(r(1) % 4) as usize].max((case < 2) as usize * 300_000);
-        let groups = [1u32, 40, 5_000, 90_000][(r(2) % 4) as usize].max((case == 0) as u32 * 90_000);
-        let by = codes(r(3), n, groups, case % 3 == 0, case % 4 == 1);
-        let vals = codes(r(4), n, 3_000, false, false);
-        // values that do not add up exactly, some whose sums lose the digits of others until they
-        // cancel out (so where a morsel ends shows), one in seven blank
-        let far = [
-            2f64.powi(120),
-            -2f64.powi(120),
-            2f64.powi(53),
-            -2f64.powi(53),
-            1.0,
-            -3.0,
-        ];
-        let per_code: Vec<Option<f64>> = (0..3_000u64)
-            .map(|c| {
-                let x = match far.get((c % 12) as usize) {
-                    Some(far) => *far,
-                    None => (splitmix(c) as f64) * 1e-13 * if c % 2 == 0 { -1.0 } else { 1e6 },
-                };
-                (c % 7 != 0).then_some(x)
-            })
-            .collect();
-        let keep: Vec<bool> = (0..n as u64)
-            .map(|i| !splitmix(i ^ case).is_multiple_of(5))
-            .collect();
-        let sel = Selection {
-            rows: n,
-            masks: if case % 2 == 0 { vec![&keep] } else { Vec::new() },
-            ..Selection::default()
-        };
-        let key = Key::new(vec![KeyPart {
-            codes: Col::Plain(&by),
-            lut: None,
-            card: groups as usize,
-        }])
-        .unwrap();
-        let want = scan_ordered(&sel, &key, Some(Col::Plain(&vals)), 1, || {
-            FloatSums::new(groups as usize, &per_code)
-        })
-        .unwrap();
-        for threads in [1, 3, 8] {
-            set_threads(Some(threads));
-            // (all the rows at once, then two morsels and one at a time)
-            for step in [n, 2 * MORSEL.get(), MORSEL.get()] {
-                let got = ordered::by_windows(&sel, &key, Col::Plain(&vals), &per_code, step).unwrap();
-                assert_eq!(got.counts, want.counts);
-                for (g, x) in got.sums.iter().enumerate() {
-                    assert_eq!(x.to_bits(), want.total(g).to_bits(), "case {case}, group {g}");
-                }
-            }
-        }
-        set_threads(None);
-    }
-}
-
-/// Times of both kernels beside those they replace.
+/// Time to tell combinations apart.
 #[test]
 #[ignore]
 fn groups_edges_micro() {
@@ -257,41 +197,7 @@ fn groups_edges_micro() {
         t[2]
     };
     let sel = Selection::all(n);
-    let vals = codes(5, n, 400_000, false, false);
-    let per_code: Vec<Option<f64>> = (0..400_000).map(|c| Some(f64::from(c) * 0.013)).collect();
     println!("{n} rows, {} threads", configured_threads());
-    for groups in [12u32, 1_000, 5_000, 20_000, 50_000, 200_000, 1_000_000] {
-        let by = codes(3, n, groups, false, false);
-        let part = KeyPart {
-            codes: Col::Plain(&by),
-            lut: None,
-            card: groups as usize,
-        };
-        let key = Key::new(vec![part]).unwrap();
-        let states = groups as usize * 24 * morsel_count(n);
-        let ordered = (states <= 2 << 30).then(|| {
-            time(&|| {
-                let threads = threads_for(n, groups as usize * 24);
-                scan_ordered(&sel, &key, Some(Col::Plain(&vals)), threads, || {
-                    FloatSums::new(groups as usize, &per_code)
-                })
-                .unwrap();
-            })
-        });
-        let ranged = time(&|| {
-            float_sums(&sel, &key, Col::Plain(&vals), &per_code).unwrap();
-        });
-        let ints: Vec<Option<i64>> = (0..400_000).map(Some).collect();
-        let whole = time(&|| {
-            scan_groups(&sel, &key, Some(Col::Plain(&vals)), 24, |len| {
-                IntSums::new(len, &ints)
-            })
-            .unwrap();
-        });
-        println!(
-            "doubles by {groups}: a sink per morsel {ordered:.0?} ms, by ranges {ranged:.0} ms; integers {whole:.0} ms"
-        );
-    }
     for (a, b, c) in [
         (100_000u32, 2_000u32, 1u32),
         (400_000, 2_000, 1_826),
@@ -338,7 +244,6 @@ pub(super) fn large_states_are_those_of_one_worker() {
     let g: Vec<u32> = (0..rows).map(|_| next(groups)).collect();
     let v: Vec<u32> = (0..rows).map(|_| next(card)).collect();
     let wide: Vec<u32> = (0..rows).map(|_| next(60_000)).collect();
-    let nums: Vec<Option<f64>> = (0..card).map(|i| (i % 5 > 0).then_some(i as f64 / 7.0)).collect();
     let ints: Vec<Option<i64>> = (0..card).map(|i| (i % 5 > 0).then_some(i as i64 - 99)).collect();
     let rank: Vec<u32> = (0..card as u32).rev().collect();
     let all = Selection::all(rows);
@@ -366,14 +271,10 @@ pub(super) fn large_states_are_those_of_one_worker() {
             Distinct::new(groups, card, usize::MAX).unwrap()
         })
         .unwrap();
-        // (in the order of the morsels: to the same bits)
-        let s = scan_ordered(&all, &many, col, threads, || FloatSums::new(60_000, &nums)).unwrap();
-        let sums: Vec<u64> = (0..60_000).map(|g| s.total(g).to_bits()).collect();
         (
             (h.counts, t.counts, t.first, f.0),
             (b.nonblank, b.blank, i.sums, i.counts),
             (k.min, k.max, k.seen, d.bits),
-            (sums, s.counts),
         )
     };
     let one = of(1);

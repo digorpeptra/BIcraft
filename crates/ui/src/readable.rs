@@ -534,7 +534,8 @@ fn model_findings(app: &App, v: &Value) -> Vec<Line> {
     let unsure = |r: &&Value| ["partial", "not_evaluated"].contains(&s(r, "status"));
     let judged = list(v, "/rules").iter().filter(unsure).take(MAX_ROWS);
     out.extend(judged.map(|r| {
-        let (rule, why) = (s(r, "rule_name"), s(r, "reason"));
+        let said = |k: &str| crate::engine_words::said(l, s(r, k));
+        let (rule, why) = (said("rule_name"), said("reason"));
         Line::Note(crate::tr!(
             l,
             "{rule}: not fully checked. {why}",
@@ -603,7 +604,14 @@ fn contrast(v: &Value, l: Lang) -> Vec<Line> {
             l.decimals(ratio("min").to_string()),
         );
         let quoted = match s(p, "text") {
-            "" => s(p, "part").to_string(),
+            "" => match s(p, "part") {
+                "series" => l.t("A series", "Une série").to_string(),
+                "shape" => l.t("A shape", "Une forme").to_string(),
+                "mark" => l
+                    .t("The palest data point", "Le point de données le plus pâle")
+                    .to_string(),
+                part => part.to_string(),
+            },
             t => t.to_string(),
         };
         Line::Row {
@@ -643,7 +651,7 @@ fn contrast(v: &Value, l: Lang) -> Vec<Line> {
             .iter()
             .filter_map(Value::as_str)
             .take(MAX_ROWS)
-            .map(|t| Line::Note(t.to_string())),
+            .map(|t| Line::Note(crate::engine_words::said(l, t).into_owned())),
     );
     out
 }

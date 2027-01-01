@@ -6,7 +6,7 @@
 //! format every value is a JSON string or `null` (Databricks, "Statement Execution API",
 //! *Result data format*).
 
-use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue};
+use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue, ticks_below};
 use bicraft_locale::calendar::{civil_from_days, days_from_civil};
 use serde_json::Value;
 
@@ -139,7 +139,7 @@ pub(crate) fn value(cell: &Value, ty: RemoteType) -> Result<RemoteValue, String>
         }
         RemoteType::DateTime => timestamp(t.trim()).ok_or_else(bad)?,
         RemoteType::DateTimeZone | RemoteType::Time => return Err(bad()),
-        RemoteType::Binary => RemoteValue::Binary(base64(t.trim()).ok_or_else(bad)?),
+        RemoteType::Binary => RemoteValue::Binary(bicraft_env::encode::unbase64(t.trim()).ok_or_else(bad)?),
     })
 }
 
@@ -174,7 +174,7 @@ fn date(s: &str) -> Option<(i32, u8, u8)> {
 const MS_PER_DAY: i64 = 86_400_000;
 
 /// `YYYY-MM-DD[T| ]HH:MM[:SS[.fff…]][Z|±HH[:MM]]`: an offset is converted to UTC, fractions
-/// beyond milliseconds are truncated.
+/// beyond 100 ns are truncated.
 fn timestamp(s: &str) -> Option<RemoteValue> {
     let (d, rest) = match s.find(['T', ' ']) {
         Some(i) => (s.get(..i)?, s.get(i + 1..)?),
@@ -229,44 +229,13 @@ fn timestamp(s: &str) -> Option<RemoteValue> {
         .checked_add(ms_of_day)?
         .checked_sub(offset_min.checked_mul(60_000)?)?;
     let (y, mo, da) = civil_from_days(total.div_euclid(MS_PER_DAY));
-    Some(RemoteValue::DateTime {
+    let whole = RemoteValue::DateTime {
         year: i32::try_from(y).ok()?,
         month: u8::try_from(mo).ok()?,
         day: u8::try_from(da).ok()?,
         millis: u32::try_from(total.rem_euclid(MS_PER_DAY)).ok()?,
-    })
-}
-
-/// Standard base64 (with or without padding).
-fn base64(s: &str) -> Option<Vec<u8>> {
-    let val = |c: u8| -> Option<u32> {
-        Some(match c {
-            b'A'..=b'Z' => u32::from(c - b'A'),
-            b'a'..=b'z' => u32::from(c - b'a') + 26,
-            b'0'..=b'9' => u32::from(c - b'0') + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        })
     };
-    let bytes: Vec<u8> = s.bytes().filter(|b| *b != b'=').collect();
-    let mut out = Vec::with_capacity(bytes.len() / 4 * 3 + 3);
-    for chunk in bytes.chunks(4) {
-        let mut acc = 0u32;
-        for (i, c) in chunk.iter().enumerate() {
-            acc |= val(*c)? << (18 - 6 * i as u32);
-        }
-        let n = match chunk.len() {
-            4 => 3,
-            3 => 2,
-            2 => 1,
-            _ => return None,
-        };
-        for i in 0..n {
-            out.push((acc >> (16 - 8 * i)) as u8);
-        }
-    }
-    Some(out)
+    Some(whole.finer(ticks_below(clock)))
 }
 
 #[cfg(test)]
@@ -357,7 +326,7 @@ mod tests {
         );
         assert_eq!(
             v(json!("2026-01-05T13:45:10.123456Z"), RemoteType::DateTime),
-            dt(2026, 1, 5, 49_510_123)
+            dt(2026, 1, 5, 49_510_123).finer(4560)
         );
         assert_eq!(
             v(json!("2026-01-05 13:45:10"), RemoteType::DateTime),

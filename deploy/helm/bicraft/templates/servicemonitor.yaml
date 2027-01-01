@@ -1,6 +1,6 @@
 {{- if and .Values.metrics.enabled .Values.metrics.serviceMonitor.enabled }}
 # The metrics port behind a Service of its own (the main Service and the ingress never route to it),
-# and the Prometheus Operator's ServiceMonitor for it (docs/dev/kubernetes.md, "Observability").
+# and the Prometheus Operator's ServiceMonitor for it (docs/dev/kubernetes.md, "Metrics in a cluster").
 apiVersion: v1
 kind: Service
 metadata:

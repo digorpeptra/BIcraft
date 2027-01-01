@@ -1,7 +1,7 @@
 //! The one-row legends of BIcraft's own visuals (the chart pack, the dumbbell, the Spec visual):
 //! which entries a row shows from the one the reader scrolled to, the "+7" that counts those out
-//! of view, and the scroll bar under them on screen (docs/dev/render.md "When room or data run
-//! short"). The Rust twin of `crates/engine/src/visual_runtime/legend.ts`.
+//! of view, and the scroll bar under them on screen (docs/dev/render.md "Legends"). The Rust twin of
+//! `crates/engine/src/visual_runtime/legend.ts`.
 //!
 //! Role: render visual
 
@@ -125,6 +125,45 @@ pub struct LegendView {
     pub rest: Vec<String>,
     /// The visual reads from right to left: the first entry is at the right.
     pub reversed: bool,
+    /// The entries stand one under the other, or on several lines: the bar runs down, and what is counted and
+    /// scrolled is a line.
+    pub down: bool,
+}
+
+/// The view of a legend of `count` lines `step` apart which shows `shown` of them from `first` on: `area` the
+/// box they stand in, `bar` its scroll bar's strip, `mark` its "+7" for the entries `rest`. (`None` when all is
+/// shown.)
+pub(crate) fn lines<'a>(
+    (first, shown, count): (usize, usize, usize),
+    step: f64,
+    [area, bar, mark]: [[f64; 4]; 3],
+    ink: &str,
+    rest: impl Iterator<Item = &'a str>,
+) -> Option<LegendView> {
+    let last = count.checked_sub(shown).filter(|l| *l > 0)?;
+    let len = (bar[3] * shown as f64 / count as f64)
+        .max(BAR_LEAST / 2.0)
+        .min(bar[3]);
+    Some(LegendView {
+        first,
+        last,
+        shown,
+        count,
+        step: r2(step),
+        area: area.map(r2),
+        bar: bar.map(r2),
+        thumb: [r2((bar[3] - len) * first as f64 / last as f64), r2(len)],
+        ink: ink.to_string(),
+        mark: mark.map(r2),
+        rest: rest.take(TIP).map(|s| crate::spec::clip(s, TIP_CHARS)).collect(),
+        reversed: false,
+        down: true,
+    })
+}
+
+/// The strip of a legend's bar that runs down from `top` to `foot`, its right edge at `right`.
+pub(crate) fn strip(right: f64, top: f64, foot: f64) -> [f64; 4] {
+    [right - BAR, top, BAR, (foot - top).max(0.0)]
 }
 
 impl LegendView {
@@ -145,6 +184,8 @@ pub(crate) struct Row {
     pub view: Option<LegendView>,
     /// Where its last entry ends.
     pub end: f64,
+    /// It has no room for an entry, or cuts the name of the first it shows: a title before it gives way.
+    pub squeezed: bool,
 }
 
 /// Lays the entries `names` in the row `at`, each named `short` when it has the room, from entry
@@ -173,6 +214,10 @@ pub(crate) fn row(
         }
         l
     };
+    let squeezed = |l: &[(usize, f64, String)]| {
+        l.first()
+            .is_none_or(|(i, _, s)| names.get(*i).is_some_and(|n| *s != short(n)))
+    };
     let all = fitted(&labels, 0, at.right);
     out.end = at.right;
     if all.len() == n {
@@ -198,6 +243,7 @@ pub(crate) fn row(
         if cut(&mut labels, at.right) {
             out.entries = fitted(&labels, 0, at.right);
         }
+        out.squeezed = squeezed(&out.entries);
         return out;
     }
     let mut last = n;
@@ -213,6 +259,7 @@ pub(crate) fn row(
     let last = last.min(n.saturating_sub(1));
     let first = want.min(last);
     out.entries = fitted(&labels, first, end);
+    out.squeezed = squeezed(&out.entries);
     let shown = out.entries.len().max(1);
     let after = first.saturating_add(shown);
     let x = out.entries.last().map_or(at.x0, |(_, x, s)| x + wide(s) + at.gap);
@@ -240,6 +287,7 @@ pub(crate) fn row(
             .map(|s| crate::spec::clip(s, TIP_CHARS))
             .collect(),
         reversed: false,
+        down: false,
     });
     out.mark = Some((x, mark));
     out
@@ -248,11 +296,15 @@ pub(crate) fn row(
 impl LegendView {
     /// The golden tests' form (the TypeScript writes the same object).
     pub fn json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "first": self.first, "last": self.last, "shown": self.shown, "count": self.count,
             "step": self.step, "area": self.area, "bar": self.bar, "thumb": self.thumb,
             "ink": self.ink, "mark": self.mark, "rest": self.rest, "reversed": self.reversed,
-        })
+        });
+        if self.down {
+            v["down"] = json!(true);
+        }
+        v
     }
 
     /// The legend on the other side of a visual `w` pixels wide.
@@ -260,15 +312,21 @@ impl LegendView {
         for [x, _, wide, _] in [&mut self.area, &mut self.bar, &mut self.mark] {
             *x = r2(w - *x - *wide);
         }
-        self.thumb[0] = r2(self.bar[2] - self.thumb[0] - self.thumb[1]);
-        self.reversed = !self.reversed;
+        if !self.down {
+            self.thumb[0] = r2(self.bar[2] - self.thumb[0] - self.thumb[1]);
+            self.reversed = !self.reversed;
+        }
     }
 }
 
 /// Whether the scroll bar of `view` is drawn: where a reader can use it. A file, an export
 /// and a picture that is not drawn again have the "+7" alone.
 fn scrolls(view: &LegendView, ctx: &Ctx<'_>) -> bool {
-    ctx.ix.on() && !ctx.still && !ctx.ix.in_panel() && view.last > 0 && view.bar[2] >= BAR_LEAST
+    ctx.ix.on()
+        && !ctx.still
+        && !ctx.ix.in_panel()
+        && view.last > 0
+        && view.bar[if view.down { 3 } else { 2 }] >= BAR_LEAST
 }
 
 /// Adds the scroll bar's thumb to a layout's primitives, on screen.
@@ -276,10 +334,14 @@ pub(crate) fn push_bar(prims: &mut Vec<Prim>, view: Option<&LegendView>, ctx: &C
     let Some(v) = view.filter(|v| scrolls(v, ctx)) else {
         return;
     };
-    let [x, y, _, h] = v.bar;
-    let mut p = crate::chart_pack::rect(x + v.thumb[0], y, v.thumb[1], h, &v.ink, 1.0);
+    let [x, y, w, h] = v.bar;
+    let mut p = if v.down {
+        crate::chart_pack::rect(x, y + v.thumb[0], w, v.thumb[1], &v.ink, 1.0)
+    } else {
+        crate::chart_pack::rect(x + v.thumb[0], y, v.thumb[1], h, &v.ink, 1.0)
+    };
     if let Prim::Rect { deco, .. } = &mut p {
-        deco.rx = h / 2.0;
+        deco.rx = BAR / 2.0;
     }
     prims.push(p);
 }
@@ -298,7 +360,7 @@ pub(crate) fn regions(cv: &mut Canvas, view: Option<&LegendView>, ctx: &Ctx<'_>)
     let bar = f(v.bar);
     let s = ScrollView {
         unit: "entries",
-        across: true,
+        across: !v.down,
         second: false,
         first: v.first,
         shown: v.shown,
@@ -308,7 +370,7 @@ pub(crate) fn regions(cv: &mut Canvas, view: Option<&LegendView>, ctx: &Ctx<'_>)
         per: 1,
         bar,
         thumb: (v.thumb[0] as f32, v.thumb[1] as f32),
-        track: (0.0, bar.2),
+        track: (0.0, if v.down { bar.3 } else { bar.2 }),
     };
     crate::hits::legend_view(cv, ctx, f(v.area), s, v.last, v.reversed);
 }

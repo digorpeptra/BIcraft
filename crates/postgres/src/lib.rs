@@ -86,7 +86,8 @@ use std::time::Duration;
 
 use bicraft_data::connect::{
     Arg, Chunks, ColumnChunks, ConnectError, ConnectErrorKind, Connector, ForeignKey, Literal, NativeQuery,
-    NavEntry, Pred, RemoteColumn, RemoteQuery, RemoteRows, RemoteValue, RowsFolding, Source, TableKeys,
+    NavEntry, Pred, RemoteColumn, RemoteQuery, RemoteRows, RemoteType, RemoteValue, RowsFolding, Source,
+    TableKeys,
 };
 use bicraft_data::sql_params::{Lexis, placeholders};
 use bicraft_data::sql_text;
@@ -1064,13 +1065,36 @@ impl PgSource {
             .map(|o| o.loose.clone())
             .unwrap_or_default();
         let fields = self.with(|c| c.describe(&text, &params))?;
-        Ok(fields
+        let columns: Vec<RemoteColumn> = fields
             .iter()
-            .map(|f| match types::column(&f.name, f.type_oid) {
-                c if loose.contains(&f.column) => types::under_c(c),
-                c => c,
-            })
+            .map(|f| types::column(&f.name, f.type_oid))
+            .collect();
+        // a statement of the user's own, which the listing does not know
+        let own = match self.query.is_some() && !self.redshift {
+            true if columns.iter().any(|c| c.ty == RemoteType::Text) => self.loose_columns()?,
+            _ => Vec::new(),
+        };
+        let is_loose = |f: &proto::Field| {
+            loose.contains(&f.column) || own.iter().any(|(t, c)| (*t, *c) == (f.table_oid, f.column))
+        };
+        let columns = fields.iter().zip(columns);
+        Ok(columns
+            .map(|(f, c)| if is_loose(f) { types::under_c(c) } else { c })
             .collect())
+    }
+
+    /// The columns of the database whose collation finds unlike texts equal ([`sql::LOOSE_COLUMNS`]).
+    fn loose_columns(&mut self) -> Result<Vec<(u32, i16)>, ConnectError> {
+        let r = match self.with(|c| c.simple_query(sql::LOOSE_COLUMNS, MAX_LISTING)) {
+            // a server that speaks PostgreSQL's protocol without all of its catalogue
+            Err(e) if e.kind == ConnectErrorKind::DataSource => return Ok(Vec::new()),
+            r => r?,
+        };
+        let read = |row: &Vec<RemoteValue>| {
+            let (table, column) = (text_at(row, 0)?, text_at(row, 1)?);
+            Some((table.parse().ok()?, column.parse().ok()?))
+        };
+        Ok(r.rows.iter().filter_map(read).collect())
     }
 
     /// The statement that reads `q`'s rows and whether it is sent as a simple query, values in
@@ -1091,8 +1115,8 @@ impl PgSource {
         self.select_columns(q).map(|(text, _)| text)
     }
 
-    /// The statement of a folded query, and the columns of its rows where another reads them
-    /// ([`RemoteQuery::rows`]; none for a grouping with aggregates, which none reads).
+    /// The statement of a folded query, and the columns of its rows, which another may read
+    /// ([`RemoteQuery::rows`], [`RemoteQuery::join_rows`]).
     fn select_columns(&mut self, q: &RemoteQuery) -> Result<(String, Vec<RemoteColumn>), ConnectError> {
         let failed = |e: String| ConnectError::new(ConnectErrorKind::DataSource, e);
         let (mut name, all) = match &q.rows {
@@ -1115,10 +1139,18 @@ impl PgSource {
             name = sql::union(q, &names, &all).map_err(failed)?;
         }
         let mut joined = Vec::with_capacity(q.joins.len());
-        for j in &q.joins {
-            let n = self.table(&j.table)?;
-            let c = self.table_columns(&n)?;
-            joined.push((n, c));
+        for (at, j) in q.joins.iter().enumerate() {
+            joined.push(match q.joined_rows(at) {
+                Some(r) => {
+                    let (text, columns) = self.select_columns(&r.query)?;
+                    sql::rows(&text, &columns, r.change.as_ref()).map_err(failed)?
+                }
+                None => {
+                    let n = self.table(&j.table)?;
+                    let c = self.table_columns(&n)?;
+                    (n, c)
+                }
+            });
         }
         let select = if self.redshift {
             sql::select_redshift
@@ -1130,12 +1162,7 @@ impl PgSource {
             sql::select
         };
         let text = select(q, &name, &cols, &joined).map_err(failed)?;
-        let read = q.group.as_ref().is_none_or(|g| g.aggregates.is_empty());
-        let columns = if read {
-            sql_text::output(q, &cols, &joined).map_err(failed)?
-        } else {
-            Vec::new()
-        };
+        let columns = sql_text::output(q, &cols, &joined).map_err(failed)?;
         Ok((text, columns))
     }
 }
@@ -1188,10 +1215,11 @@ fn compares_text(pred: &Pred) -> bool {
     match pred {
         Pred::Compare { value, .. } => matches!(value, Literal::Text(_)),
         Pred::In { values, .. } => values.iter().any(|v| matches!(v, Literal::Text(_))),
-        Pred::IsNull(_) | Pred::NotNull(_) => false,
+        Pred::IsNull(_) | Pred::NotNull(_) | Pred::Columns { .. } => false,
         Pred::And(v) | Pred::Or(v) => v.iter().any(compares_text),
         Pred::Collated { .. } | Pred::AnyCase { .. } => true,
         Pred::Not(p) => compares_text(p),
+        Pred::Among { filter, .. } => filter.iter().any(compares_text),
     }
 }
 
@@ -1243,6 +1271,14 @@ impl Source for PgSource {
 
     fn may_hold_binary(&self) -> bool {
         true
+    }
+
+    fn fields(&self, path: &[String]) -> &'static [&'static str] {
+        if path.is_empty() && !self.by_schema() {
+            &["Schema", "Item"]
+        } else {
+            &[]
+        }
     }
 
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
@@ -1348,6 +1384,25 @@ impl Source for PgSource {
         self.folds_group()
     }
 
+    fn folds_moments(&self) -> bool {
+        self.folds_fractions()
+    }
+
+    fn folds_columns(&self) -> bool {
+        self.folds_fractions()
+    }
+
+    fn folds_fractions(&self) -> bool {
+        self.folds_join() && self.folds_upper_key()
+    }
+
+    fn named_within(&mut self, path: &[String]) -> Result<Option<String>, ConnectError> {
+        if !(self.folds_join() && self.folds_upper_key()) {
+            return Ok(None);
+        }
+        self.table(path).map(Some)
+    }
+
     fn folds_any_case(&self) -> bool {
         self.folds_upper_key()
     }
@@ -1363,9 +1418,9 @@ impl Source for PgSource {
         !self.redshift && !self.datavirtuality
     }
 
-    /// PostgreSQL's own dialect only.
+    /// PostgreSQL's own dialect, and Redshift's.
     fn folds_having(&self) -> bool {
-        !self.redshift && !self.vertica && !self.datavirtuality
+        !self.vertica && !self.datavirtuality
     }
 
     /// Not on Data Virtuality: the join's keys may be text.
@@ -1380,7 +1435,12 @@ impl Source for PgSource {
             median: true,
             average: true,
             exact_texts: true,
+            mixed_decimals: true,
         })
+    }
+
+    fn folds_fill(&mut self) -> Result<bool, ConnectError> {
+        Ok(true)
     }
 
     fn table_keys(&mut self, path: &[String]) -> Result<TableKeys, ConnectError> {

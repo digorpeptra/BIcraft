@@ -1,4 +1,4 @@
-//! The sheets of a phone (docs/dev/desktop.md, "On a phone"): they come from its foot, half its height or whole,
+//! The sheets of a phone (docs/dev/interface.md, "On a phone"): they come from its foot, half its height or whole,
 //! pulled by their handle, and hold the page's filters, the list of its pages, or what a reader may take away.
 //!
 //! Role: edit filter page (ui)
@@ -13,6 +13,8 @@
 
 use std::collections::BTreeMap;
 
+use bicraft_render::slicer_levels::Node;
+use bicraft_render::words::Levels;
 use egui::{Align2, Color32, CornerRadius, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::{Value, json};
 
@@ -73,6 +75,8 @@ pub struct Sheet {
     pub(crate) found: Option<Found>,
     /// The search of each list, how many pills it shows, the length of each period, the days typed.
     search: BTreeMap<Of, String>,
+    /// The items open in each list of several levels (their paths).
+    opened: BTreeMap<Of, Vec<Value>>,
     shown: BTreeMap<Of, usize>,
     grains: BTreeMap<Of, Grain>,
     days: BTreeMap<Of, [String; 2]>,
@@ -96,6 +100,7 @@ impl Sheet {
             figure: Figure::default(),
             found: None,
             search: BTreeMap::new(),
+            opened: BTreeMap::new(),
             shown: BTreeMap::new(),
             grains: BTreeMap::new(),
             days: BTreeMap::new(),
@@ -632,6 +637,7 @@ fn choice(app: &mut App, ui: &mut Ui, s: &mut Sheet, c: &Choice) {
             new
         }
         Kind::List { .. } => names(app, ui, s, c, &pick),
+        Kind::Levels { items, .. } => levels(ui, l, s, c, items, &pick),
         Kind::Range { ends, sets } => {
             let now = match pick {
                 Pick::Numbers(a, b) => (a, b),
@@ -652,6 +658,40 @@ fn choice(app: &mut App, ui: &mut Ui, s: &mut Sheet, c: &Choice) {
                 }
             });
             new
+        }
+        Kind::Slide { items, rests } => {
+            let at = match &pick {
+                Pick::Values { list, .. } => list.first().and_then(|x| {
+                    items
+                        .iter()
+                        .position(|i| crate::filters_pane::same_value(&i.value, x))
+                }),
+                _ => None,
+            };
+            let to = slide(ui, l, items, at.unwrap_or(*rests));
+            to.and_then(|i| items.get(i)).map(|i| Pick::Values {
+                list: vec![i.value.clone()],
+                not: false,
+            })
+        }
+        Kind::Text => {
+            let mut text = match &pick {
+                Pick::Text(t) => t.clone(),
+                _ => String::new(),
+            };
+            let name = l.t("Text to find", "Texte à rechercher");
+            let edit = crate::text_box::TextEdit::singleline(&mut text)
+                .char_limit(1000)
+                .font(theme::font(16.0))
+                .hint_text(RichText::new(name).font(theme::font(16.0)).color(t.text_faint))
+                .desired_width(ui.available_width())
+                .min_size(vec2(THUMB, THUMB));
+            let r = ui.add(edit);
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, name));
+            r.changed().then(|| match text.is_empty() {
+                true => Pick::All,
+                false => Pick::Text(text),
+            })
         }
         Kind::Said => {
             let mut new = None;
@@ -734,6 +774,197 @@ fn switch_row(ui: &mut Ui, label: &str, on: bool) -> bool {
     r.clicked()
 }
 
+/// The items of a slicer of several fields: a search when there are many, and under each item open those of the
+/// next level, a row each: its arrow at the start, the rest of the row ticks it.
+fn levels(ui: &mut Ui, l: Lang, s: &mut Sheet, c: &Choice, items: &Levels, pick: &Pick) -> Option<Pick> {
+    let (paths, not) = c.level_paths(pick);
+    let tops = items.items(Some(&[]), paths, not).len();
+    let opened = s.opened.entry(c.of.clone()).or_insert_with(|| {
+        // the items above a choice are open when the sheet is: what is ticked is seen
+        let mut above: Vec<Value> = Vec::new();
+        for p in paths.iter().filter_map(Value::as_array) {
+            for k in 1..p.len() {
+                let up = Value::from(p.get(..k).unwrap_or_default().to_vec());
+                if !above.contains(&up) && above.len() < PILLS {
+                    above.push(up);
+                }
+            }
+        }
+        // (a list of one item says nothing closed)
+        if tops == 1 {
+            let only = items.items(Some(&[]), paths, not);
+            above.extend(only.into_iter().map(|(n, _)| Value::from(n.path)));
+        }
+        above
+    });
+    let mut text = String::new();
+    let every = items.items(None, paths, not);
+    if every.len() > SEARCHED {
+        let find = s.search.entry(c.of.clone()).or_default();
+        let hint = crate::tr!(l, "Search {name}", "Rechercher {name}", name = c.name);
+        let edit = crate::text_box::TextEdit::singleline(find)
+            .char_limit(200)
+            .font(theme::font(16.0))
+            .hint_text(
+                RichText::new(hint.clone())
+                    .font(theme::font(16.0))
+                    .color(Tokens::get(ui.ctx()).text_faint),
+            )
+            .desired_width(ui.available_width())
+            .min_size(vec2(THUMB, THUMB));
+        ui.add(edit)
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, &hint));
+        text = bicraft_env::letters::searched(find.trim());
+        ui.add_space(4.0);
+    }
+    let rows: Vec<(Node, String)> = if text.is_empty() {
+        items.items(Some(opened), paths, not)
+    } else {
+        // those whose name holds the text, each under the items above it
+        let mut keep = vec![false; every.len()];
+        let mut above: Vec<usize> = Vec::new();
+        for (i, (n, label)) in every.iter().enumerate() {
+            above.truncate(n.path.len().saturating_sub(1));
+            above.push(i);
+            if bicraft_env::letters::searched(label).contains(&text) {
+                for a in &above {
+                    if let Some(k) = keep.get_mut(*a) {
+                        *k = true;
+                    }
+                }
+            }
+        }
+        let kept = every.into_iter().zip(keep).filter(|(_, k)| *k);
+        kept.map(|(r, _)| r).collect()
+    };
+    let most = s.shown.get(&c.of).copied().unwrap_or(PILLS);
+    let all = rows.len();
+    let mut new = None;
+    let mut turn: Option<Value> = None;
+    for (n, label) in rows.into_iter().take(most) {
+        // (a search shows its finds whatever is open: no arrow then)
+        let open = n.open.filter(|_| text.is_empty());
+        match level_row(ui, l, &label, (n.path.len(), open), n.state, items.single) {
+            Some(Touch::Arrow) => turn = Some(Value::from(n.path)),
+            Some(Touch::Item) => new = Some(c.level_touched(pick, &n)),
+            None => {}
+        }
+    }
+    if let Some(path) = turn {
+        match opened.iter().position(|p| *p == path) {
+            Some(i) => {
+                opened.remove(i);
+            }
+            None => opened.push(path),
+        }
+    }
+    let say = |ui: &mut Ui, text: &str| {
+        let dim = Tokens::get(ui.ctx()).text_dim;
+        ui.label(RichText::new(text).font(theme::font(14.0)).color(dim));
+    };
+    if all > most {
+        let n = all - most;
+        if pill(ui, &crate::tr!(l, "{n} more", "{n} de plus", n), false) {
+            s.shown.insert(c.of.clone(), most.saturating_add(2 * PILLS));
+        }
+    } else if all == 0 {
+        say(
+            ui,
+            l.t(
+                "No value matches the search.",
+                "Aucune valeur ne correspond à la recherche.",
+            ),
+        );
+    }
+    if items.more {
+        say(
+            ui,
+            l.t(
+                "Only the first values are listed.",
+                "Seules les premières valeurs sont listées.",
+            ),
+        );
+    }
+    new
+}
+
+/// What was touched in a row of [`levels`].
+enum Touch {
+    Arrow,
+    Item,
+}
+
+/// Item `label` at `level` (from 1; `Some(open)`: it has items under it) on its own line: its arrow at the start, a
+/// box at the end (`state`: 1 ticked, 2 in part).
+fn level_row(
+    ui: &mut Ui,
+    l: Lang,
+    label: &str,
+    (level, open): (usize, Option<bool>),
+    state: u8,
+    single: bool,
+) -> Option<Touch> {
+    let t = Tokens::get(ui.ctx());
+    let mut touch = None;
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), THUMB), Sense::hover());
+    let start = row.min.x + 20.0 * level.saturating_sub(1).min(4) as f32;
+    let id = ui.next_auto_id();
+    ui.skip_ahead_auto_ids(1);
+    let split = start + THUMB;
+    if let Some(open) = open {
+        let at = Rect::from_min_max(pos2(start, row.min.y), pos2(split, row.max.y));
+        let r = ui.interact(at, id.with("arrow"), Sense::click());
+        let name = crate::slicer_items::arrow_words(l, open, label);
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+        if r.has_focus() {
+            ui.painter()
+                .rect_stroke(at, 8.0, Stroke::new(2.0, t.focus), StrokeKind::Inside);
+        }
+        crate::slicer_dropdown::arrow(ui.painter(), at, open, false, Stroke::new(1.5, t.text_dim));
+        if r.clicked() {
+            touch = Some(Touch::Arrow);
+        }
+    }
+    let at = Rect::from_min_max(pos2(split, row.min.y), row.max);
+    let r = ui.interact(at, id.with("item"), Sense::click());
+    let role = if single {
+        egui::Role::RadioButton
+    } else {
+        egui::Role::CheckBox
+    };
+    r.widget_info(|| match state {
+        // (ticked in part: neither on nor off)
+        2 => egui::WidgetInfo::labeled(role, true, label),
+        _ => egui::WidgetInfo::selected(role, true, state == 1, label),
+    });
+    if r.has_focus() {
+        ui.painter()
+            .rect_stroke(at, 8.0, Stroke::new(2.0, t.focus), StrokeKind::Inside);
+    }
+    let tick = Rect::from_center_size(pos2(row.max.x - 16.0, row.center().y), vec2(24.0, 24.0));
+    let round = CornerRadius::same(if single { 12 } else { 6 });
+    let on = state == 1;
+    let p = ui.painter();
+    p.rect_filled(tick, round, if on { t.accent } else { t.field_bg });
+    let line = if on { t.ring } else { t.border };
+    p.rect_stroke(tick, round, Stroke::new(1.0, line), StrokeKind::Inside);
+    if on {
+        icons::paint(p, tick.shrink(4.0), Icon::Check, t.accent_text, false);
+    } else if state == 2 {
+        let bar = Rect::from_center_size(tick.center(), vec2(12.0, 3.0));
+        p.rect_filled(bar, 1.0, t.text);
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(label.to_string(), theme::font(16.0), t.text);
+    job.wrap = egui::text::TextWrapping::truncate_at_width((at.width() - 40.0).max(20.0));
+    let g = ui.fonts_mut(|f| f.layout_job(job));
+    ui.painter()
+        .galley(pos2(at.min.x + 2.0, row.center().y - g.size().y / 2.0), g, t.text);
+    if r.clicked() {
+        touch = Some(Touch::Item);
+    }
+    touch
+}
+
 /// A list of names: a search when it is long, the chosen ones first.
 fn names(app: &mut App, ui: &mut Ui, s: &mut Sheet, c: &Choice, pick: &Pick) -> Option<Pick> {
     let l = app.lang;
@@ -764,13 +995,13 @@ fn names(app: &mut App, ui: &mut Ui, s: &mut Sheet, c: &Choice, pick: &Pick) -> 
             .min_size(vec2(THUMB, THUMB));
         ui.add(edit)
             .widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, &hint));
-        text = find.trim().to_lowercase();
+        text = bicraft_env::letters::searched(find.trim());
         ui.add_space(4.0);
     }
     // what is held here, and what the engine finds past it
     let mut hits: Vec<&Item> = items
         .iter()
-        .filter(|i| text.is_empty() || i.label.to_lowercase().contains(&text))
+        .filter(|i| text.is_empty() || bicraft_env::letters::searched(&i.label).contains(&text))
         .collect();
     if *more && !text.is_empty() {
         phone_filters::search(app, &mut s.found, c, &text);
@@ -1040,6 +1271,51 @@ fn snapped(x: f64, ends: (f64, f64), by: f64) -> f64 {
 }
 
 type Slid = (Option<f64>, Option<f64>);
+
+/// One of `items` (numbers, in order), now the one at `at`: a line with a handle, and a step to the one before
+/// or after; the place touched.
+fn slide(ui: &mut Ui, l: Lang, items: &[Item], at: usize) -> Option<usize> {
+    let num = |i: &Item| i.value.as_f64().filter(|x| x.is_finite());
+    let near = |x: f64| {
+        let far = |i: &Item| num(i).map_or(f64::INFINITY, |v| (v - x).abs());
+        let all = items.iter().enumerate();
+        all.min_by(|a, b| far(a.1).total_cmp(&far(b.1))).map(|(i, _)| i)
+    };
+    let (first, last, now) = (num(items.first()?)?, num(items.last()?)?, num(items.get(at)?)?);
+    let words = |x: f64| {
+        near(x)
+            .and_then(|i| items.get(i))
+            .map(|i| i.label.clone())
+            .unwrap_or_default()
+    };
+    let slid = slider(
+        ui,
+        l,
+        ((first, last), (false, true)),
+        (None, Some(now)),
+        false,
+        &words,
+    );
+    let keys = !ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
+    let mut to = slid.and_then(|(_, b)| {
+        let x = b.unwrap_or(last);
+        // (a step of the keyboard shorter than the next value's goes to it all the same)
+        near(x).map(|i| match i == at && keys {
+            true if x > now => at.saturating_add(1).min(items.len() - 1),
+            true if x < now => at.saturating_sub(1),
+            _ => i,
+        })
+    });
+    ui.horizontal(|ui| {
+        if pill(ui, l.t("Previous value", "Valeur précédente"), false) {
+            to = Some(at.saturating_sub(1));
+        }
+        if pill(ui, l.t("Next value", "Valeur suivante"), false) {
+            to = Some(at.saturating_add(1).min(items.len() - 1));
+        }
+    });
+    to.filter(|i| *i != at)
+}
 
 /// A line with a handle for each end of what is kept (`sets`: which ones there are); what is kept once one
 /// was moved. A handle at its end keeps everything on that side.

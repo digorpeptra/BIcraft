@@ -238,3 +238,95 @@ fn counts_ring_each_bubble_by_its_share_of_the_rows() {
     // against the largest influencer, which holds every row here, the shares are the same
     assert_eq!(relative, absolute);
 }
+
+/// Where the rows are counted, the order is chosen under the list: one click sends the other order.
+#[test]
+fn the_order_of_the_influencers_is_switched_under_the_list() {
+    let sent = |counts: bool, sort: &str| -> Vec<Value> {
+        let ki = json!({"analysis": "key_influencers", "target": 0, "explain_by": [1, 2], "goal": "increase",
+                        "mode": "estimate", "counts": counts, "sort": sort, "estimate": estimate()});
+        let fonts = FontBook::bundled_only();
+        let o = RenderOptions {
+            system_fonts: false,
+            hits: true,
+            ..RenderOptions::default()
+        };
+        let s = page(visual(ki));
+        let img = render_page(&s, 0, &HashMap::<String, Vec<u8>>::new(), &fonts, &o).unwrap();
+        let actions = img.hits.iter().filter_map(|h| h.action_for(false));
+        actions
+            .filter(|a| a["action"] == "key_influencers_sort")
+            .collect()
+    };
+    assert!(sent(false, "impact").is_empty());
+    let by: Vec<Value> = sent(true, "count").iter().map(|a| a["by"].clone()).collect();
+    assert_eq!(by, ["impact", "count"]);
+}
+
+/// G1227: a key influencers visual speaks the snapshot's language whole, its estimate and its
+/// placeholder; a language that writes no space is broken between its letters, none of it cut.
+#[test]
+fn it_speaks_the_languages_of_the_snapshot() {
+    let english = [
+        "Key influencers",
+        "Top segments",
+        "What drives",
+        "Segments where",
+        "Increase",
+        "BIcraft estimate",
+        "goes up",
+        "tends to",
+        "Average",
+        "Influencers only",
+        "rises by",
+        "rows",
+        "Analyze",
+        "Explain by",
+        "Target",
+        "Computed by",
+        "can draw",
+    ];
+    for lang in ["fr", "de", "es", "it", "nl", "pt", "ja", "zh"] {
+        for (analysis, mode) in [
+            ("key_influencers", "estimate"),
+            ("top_segments", "estimate"),
+            ("key_influencers", "placeholder"),
+        ] {
+            let ki = json!({"analysis": analysis, "target": 0, "explain_by": [1, 2], "goal": "increase",
+                            "mode": mode, "estimate": estimate()});
+            let mut s = page(visual(ki));
+            s["ui"] = json!({"strings_language": lang});
+            let t = all_text(&run(&s));
+            for e in english {
+                assert!(!t.contains(e), "{lang}, {analysis}, {mode}: {e} in\n{t}");
+            }
+        }
+    }
+}
+
+/// Under a dark theme its panel is dark too, and every text reads on it.
+#[test]
+fn a_dark_theme_darkens_the_panel_under_its_light_texts() {
+    for analysis in ["influencers", "top_segments"] {
+        let ki = json!({"analysis": analysis, "goal": "increase", "target": 0, "explain_by": [1, 2],
+                        "estimate": estimate()});
+        for (ground, ink) in [("#1E2130", "#F0F2F7"), ("#FFFFFF", "#252423")] {
+            let mut s = page(visual(ki.clone()));
+            s["report"]["theme"] =
+                json!({"background": ground, "foreground": ink, "data_colors": ["#118DFF"]});
+            let img = run(&s);
+            let pm = tiny_skia::Pixmap::decode_png(&img.png).unwrap();
+            let at = pm.pixel(16, 500).unwrap();
+            let panel = canvas::Rgb(at.red(), at.green(), at.blue());
+            let dark = panel.lum() < 0.18;
+            assert_eq!(dark, ground == "#1E2130", "{analysis} {ground}: {panel:?}");
+            for t in img
+                .texts
+                .iter()
+                .filter(|t| ["Region is North", "North", "Segment 1"].contains(&t.text.as_str()))
+            {
+                assert!(t.color.contrast(panel) >= 4.5, "{analysis} {ground}: {t:?}");
+            }
+        }
+    }
+}

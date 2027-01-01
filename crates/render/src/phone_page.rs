@@ -1,7 +1,7 @@
-//! The page a phone shows its reader (docs/desktop.md, "On a phone"): the mobile layout its author made,
+//! The page a phone shows its reader (docs/dev/interface.md, "On a phone"): the mobile layout its author made,
 //! else the page laid out again ([`crate::recompose`]), with the row its filters' pills stand on. The app
 //! (`bicraft-ui`) draws it, and so does a server for the picture a phone shows while the app is loading
-//! (docs/dev/webui.md, "The first page on a phone"): both ask here, so that the one stands where the other was.
+//! (docs/dev/interface.md, "The first page on a phone"): both ask here, so that the one stands where the other was.
 //!
 //! Role: infer report page (ui)
 
@@ -36,6 +36,9 @@ pub fn has_layout(snap: &Value, page: usize) -> bool {
                 .any(|v| v.get("mobile").is_some_and(Value::is_object))
         })
 }
+
+/// The keys of a visual's `mobile` that say where it stands there, not how it is drawn.
+const PLACE: [&str; 7] = ["x", "y", "z", "width", "height", "tab_order", "formatted"];
 
 /// `snap` with page `page` as its author laid it out for phones: the phone canvas's width, at least `least`
 /// high, `room` left under its last visual, holding only the visuals placed on the mobile layout, at their
@@ -73,11 +76,18 @@ pub fn authored(snap: &Value, page: usize, least: f64, room: f64) -> Option<Valu
         ] {
             o.insert(k.into(), json!(n));
         }
-        if let Some(f) = m.get("format") {
-            o.insert("format".into(), f.clone());
-        }
-        if let Some(t) = m.get("title") {
-            o.insert("title".into(), t.clone());
+        // the Tab key follows the phone's own order, else the page read from top to bottom
+        let tab = m.get("tab_order").cloned().unwrap_or(Value::Null);
+        o.insert("tab_order".into(), tab);
+        // what the phone draws otherwise than the page: its format and title, a text box's words, a
+        // button, the settings of BIcraft's own visuals, its rows with conditional formats of its own
+        let own = m.as_object().into_iter().flatten();
+        for (k, x) in own.filter(|(k, _)| !PLACE.contains(&k.as_str())) {
+            let mut x = x.clone();
+            if let (Some(x), Some(cards)) = (x.as_object_mut(), o.get(k).and_then(|p| p.get("cards"))) {
+                x.entry("cards").or_insert_with(|| cards.clone());
+            }
+            o.insert(k.clone(), x);
         }
         o.remove("mobile");
         // groups are the desktop layout's: on the phone every visual stands alone
@@ -159,15 +169,24 @@ fn dated(snap: &Value, table: &str, name: &str) -> bool {
         .is_some_and(|c| text(c, "data_type").eq_ignore_ascii_case("dateTime"))
 }
 
-/// Whether a pill stands for slicer `v` on a phone: one field, with values, a period or a range to choose.
+/// Whether a pill stands for slicer `v` on a phone: one with values (of its first field when it has several),
+/// a period, a range, a value to slide or a text to choose.
 pub fn piled(snap: &Value, v: &Value, fonts: &FontBook) -> bool {
-    if !matches!(text(v, "type"), "slicer" | "listSlicer" | "advancedSlicerVisual") {
+    if !matches!(
+        text(v, "type"),
+        "slicer" | "listSlicer" | "advancedSlicerVisual" | "textSlicer"
+    ) {
         return false;
     }
-    let (Some(sl), [field]) = (v.get("slicer"), list(v, "fields")) else {
+    let (Some(sl), Some((field, more))) = (v.get("slicer"), list(v, "fields").split_first()) else {
         return false;
     };
+    if text(v, "type") == "textSlicer" {
+        return true;
+    }
     match text(sl, "mode") {
+        "between" | "before" | "after" | "relative" | "single" if !more.is_empty() => false,
+        "single" => crate::words::slider_values(snap, v, fonts).is_some(),
         "between" | "before" | "after" => {
             let dates = dated(snap, text(field, "table"), text(field, "name"));
             ["min", "max"].iter().all(|k| {

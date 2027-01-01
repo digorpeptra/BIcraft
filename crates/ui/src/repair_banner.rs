@@ -32,7 +32,7 @@ pub fn banner(app: &mut App, ui: &mut Ui) {
     egui::Panel::top("bicraft-repair-banner")
         .frame(
             egui::Frame::NONE
-                .fill(t.accent_soft)
+                .fill(t.band())
                 .inner_margin(egui::Margin::symmetric(12, 6)),
         )
         .show(ui, |ui| {

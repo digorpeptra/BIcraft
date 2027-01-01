@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::ast::{Expr, Handler, ListItem, Param, TypeExpr};
+use super::ast::{BinOp, Expr, Handler, ListItem, Param, TypeExpr, UnOp};
 use super::parser::{IdentAt, parse_with_idents};
 use super::value::Value;
 use crate::{Error, Limits};
@@ -55,6 +55,16 @@ pub struct Parameter {
     pub ty: &'static str,
 }
 
+/// A comparison of something with a name the expression does not define, alone or given to a function
+/// (`[Day] < RangeEnd`, `[Key] >= ToKey(RangeStart)`): what is compared is `above` or under the name, or equal to it too.
+/// Under a `not`, it is none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Compared {
+    pub name: String,
+    pub above: bool,
+    pub or_equal: bool,
+}
+
 /// What [`analyze`] found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Analysis {
@@ -64,6 +74,8 @@ pub struct Analysis {
     pub references: Vec<Reference>,
     /// The calls of free names, in no set order.
     pub calls: Vec<Call>,
+    /// The comparisons with free names, in no set order.
+    pub compared: Vec<Compared>,
     /// The variable names of the outermost `let` (Power Query's steps), in order.
     pub steps: Vec<String>,
     /// The kind of value the expression evaluates to when it can be told from its text without
@@ -170,6 +182,7 @@ fn analyze_here(expression: &str, limits: &Limits) -> Analysis {
     let Walked {
         mut references,
         calls,
+        compared,
         texts,
         fields,
         names,
@@ -183,6 +196,7 @@ fn analyze_here(expression: &str, limits: &Limits) -> Analysis {
         syntax: None,
         references,
         calls,
+        compared,
         steps,
         result_type: result_type(&tree),
         parameters: match result(&tree) {
@@ -221,6 +235,8 @@ enum Work<'a> {
     Hide(usize),
     /// Shows the entry [`Work::Hide`] hid last again.
     Unhide,
+    /// Leaves the operand of a `not`: whether it was under another.
+    Negated(bool),
 }
 
 /// What [`free_names`] collects in one walk.
@@ -228,9 +244,44 @@ enum Work<'a> {
 struct Walked {
     references: Vec<Reference>,
     calls: Vec<Call>,
+    compared: Vec<Compared>,
     texts: Vec<String>,
     fields: Vec<String>,
     names: Vec<String>,
+}
+
+/// The name that `e` is, or is a function of alone.
+fn name_alone(e: &Expr) -> Option<&Rc<str>> {
+    let mut e = e;
+    loop {
+        match e {
+            Expr::Ident(n) => return Some(n),
+            Expr::Call(_, args) => match args.as_slice() {
+                [one] => e = one,
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+}
+
+/// The comparison `a op b`, as its two sides say it, where one is a name alone that `bound` does not hold for.
+fn compared(op: BinOp, a: &Expr, b: &Expr, bound: &dyn Fn(&Rc<str>) -> bool) -> Vec<Compared> {
+    let (above, or_equal) = match op {
+        BinOp::Lt => (false, false),
+        BinOp::Le => (false, true),
+        BinOp::Gt => (true, false),
+        BinOp::Ge => (true, true),
+        _ => return Vec::new(),
+    };
+    let of = |side: &Expr, above: bool| {
+        name_alone(side).filter(|n| !bound(n)).map(|n| Compared {
+            name: n.to_string(),
+            above,
+            or_equal,
+        })
+    };
+    of(b, above).into_iter().chain(of(a, !above)).collect()
 }
 
 /// The free names of the parsed expression `tree` in source order, placed by `idents` (as
@@ -270,6 +321,7 @@ fn free_names(tree: &Expr, at: &HashMap<usize, &IdentAt>) -> Walked {
     let mut scope: Vec<Rc<str>> = Vec::new();
     // scope entries a plain reference skips (the M specification's exclusive references)
     let mut hidden: Vec<usize> = Vec::new();
+    let mut negated = false;
     let mut stack = vec![Work::Expr(tree)];
     // Children are pushed in reverse so they are visited in source order.
     while let Some(w) = stack.pop() {
@@ -284,6 +336,10 @@ fn free_names(tree: &Expr, at: &HashMap<usize, &IdentAt>) -> Walked {
             }
             Work::Unhide => {
                 hidden.pop();
+                continue;
+            }
+            Work::Negated(was) => {
+                negated = was;
                 continue;
             }
             Work::Enter(params) => {
@@ -385,8 +441,21 @@ fn free_names(tree: &Expr, at: &HashMap<usize, &IdentAt>) -> Walked {
                     }
                 }
             }
+            Expr::Unary(UnOp::Not, x) => {
+                stack.push(Work::Negated(negated));
+                negated = true;
+                stack.push(Work::Expr(x));
+            }
             Expr::Unary(_, x) | Expr::Error(x) | Expr::HidesOwnName(x) => stack.push(Work::Expr(x)),
-            Expr::Binary(_, a, b) | Expr::Meta(a, b) => {
+            Expr::Binary(op, a, b) => {
+                if !negated {
+                    let of = compared(*op, a, b, &|n| bound(&scope, &hidden, n, false));
+                    found.compared.extend(of);
+                }
+                stack.push(Work::Expr(b));
+                stack.push(Work::Expr(a));
+            }
+            Expr::Meta(a, b) => {
                 stack.push(Work::Expr(b));
                 stack.push(Work::Expr(a));
             }

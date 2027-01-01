@@ -14,7 +14,7 @@ cargo xtask visuals-speed [--points 10,1000,10000,100000] [--only scatter,line] 
   and `filter` are the script's own time, and `…, shown` the time to the frame that shows it. `animated` is a filter with the entry
   animation, as a visual is by default; the other columns are without it. `same` is an update that changes nothing.
 - `Given` is what the visual gets of the rows: the engine sums them by the fields bound, and one data view holds 30,000
-  ([drawing-limits.md](drawing-limits.md)). `Made` counts the marks, and the elements and attributes written.
+  ([drawing-limits.md](../history/drawing-limits.md)). `Made` counts the marks, and the elements and attributes written.
 - A figure over its aim is marked `over the aim`, one over its limit `OVER THE LIMIT` ([below](#limits)); an unmarked one is within its aim. A line counts them.
 - `--json` saves a run, and `--against` compares with a saved one: it lists what is slower by more than a tenth (and a millisecond), the worst first. Compare two runs of
   one machine, one after the other, with nothing beside them.
@@ -128,11 +128,52 @@ the second from another of the same day: the two builds in turns gave 184 → 72
 - Before the correction of the same day a Line / Area+ of more than 3,000 points could not be drawn at all: it took the whole memory (G1361). Its 10,000 points are five lines that cross the
   plot from top to bottom at each point, the worst case; what takes the time is painting them.
 
-- A KPI's and a gauge's trend past 3,500 points is drawn from the points that show ([drawing-limits.md](drawing-limits.md)); the ring looked for each category in a list of all of them.
+- A KPI's and a gauge's trend past 3,500 points is drawn from the points that show ([drawing-limits.md](../history/drawing-limits.md)); the ring looked for each category in a list of all of them.
 - 137 pages were drawn by both builds: 133 are the same to the bit, with their hits. The four others are those trends; a KPI's area differs by 14 levels of 255 at most.
 - Later the same day, over 10,000 rows, medians of nine runs, the two builds in turns, twice: the Line / Area+ is drawn again in 74 to 76 ms where it took 88 to 104, the BIcraft Matrix in 52 to 56 where it took 73 to 75 (28 for a filter where it took 42).
   A line of more than 300 points that goes one way across is painted by strips 32 pixels wide (`crates/render/src/strips.rs`), each from the segments over it; the matrix no longer copies each of its rows.
   Of 76 pictures 71 are the same to the bit; in the five others, all with a long line, 4 to 11 pixels differ, by 22 levels of 255 at most.
-- The dots of a Scatter+ past 3,500 are set down from a few painted ones ([drawing-limits.md](drawing-limits.md)): a fifth of the pixels of 10,000 crowded points change, by 3 levels of 255 on average, 51 at most, at the edges of dots.
+- The dots of a Scatter+ past the first 500 are set down from a few painted ones ([drawing-limits.md](../history/drawing-limits.md)): a fifth of the pixels of 10,000 crowded points change, by 3 levels of 255 on average, 51 at most, at the edges of dots.
 - A click draws the whole page again: ten visuals over 1,000 rows take 90 ms. Drawing only those that changed, or several at once, is left
   ([G1361](../gaps-open.md#g1361-how-fast-bicrafts-visuals-draw-2026-12-31)).
+
+## Ten thousand points (2026-12-31)
+
+Scatter charts before and after G1403: 640 x 360, Linux, 4 slow cores, the two builds in turns on a quiet machine, twice, the mean of the two medians of five. Milliseconds, before → after. The aims are 100 for a first
+drawing, 50 for one after a click, a filter or a setting and 16 under the pointer; the limits 200, 100 and 33; both double at 100,000 rows.
+
+The renderer (the window, the browser app, the pictures). "Drawn" is what the chart gets: points, or a heat map of every row.
+
+| Chart | Rows | Drawn | First | Filter | Selection | Setting | Pointer |
+|---|---:|---|---:|---:|---:|---:|---:|
+| Power BI's scatter chart | 1,000 | 1,000 points | 11 → 9.3 | 5.8 → 5.9 | 11 → 7.9 | 10 → 8.1 | under 0.001 |
+| | 3,500 | the first 1,000 → 3,500 points | 13 → 17 | 6.6 → 11 | 12 → 16 | 12 → 14 | under 0.001 |
+| | 10,000 | the first 1,000 → a sample of 3,500 asked for | 13 → 15 | 6.6 → 9.3 | 12 → 14 | 12 → 12 | under 0.001 |
+| | 100,000 | the first 1,000 → a heat map | 13 → 7.9 | 6.5 → 6.5 | 12 → 7.4 | 12 → 6.4 | under 0.001 |
+| The same, each point asked for | 10,000 | 10,000 points (new) | 40 | 20 | 39 | 37 | under 0.001 |
+| | 100,000 | 100,000 points (new) | 87 | 63 | 133 | 88 | under 0.001 |
+| Scatter+ | 1,000 | 1,000 points | 27 → 20 | 12 → 10 | 22 → 16 | 22 → 16 | under 0.001 |
+| | 3,500 | a density view → 3,500 points | 15 → 33 | 39 → 20 | 13 → 29 | 12 → 28 | under 0.001 |
+| | 10,000 | a density view → 10,000 points | 33 → 83 | 14 → 35 | 25 → 70 | 23 → 67 | under 0.001 |
+| | 100,000 | a density view of 10,000 → a heat map | 38 → 11 | 26 → 8.6 | 36 → 8.9 | 36 → 8.5 | under 0.001 |
+| The same, each point asked for | 1,000 | 1,000 points | 23 → 17 | 12 → 11 | 23 → 16 | 22 → 16 | under 0.001 |
+| | 3,500 | 3,500 points | 82 → 30 | 35 → 22 | 67 → 30 | 75 → 29 | under 0.001 |
+| | 10,000 | 10,000 points | 222 → 59 | 107 → 34 | 216 → 69 | 186 → 64 | under 0.001 |
+| | 100,000 | the first 10,000 → 100,000 points | 218 → 223 | 211 → 124 | 227 → 226 | 227 → 202 | under 0.001 |
+
+The packaged Scatter+, in Chromium, to the frame that shows the change:
+
+| Chart | Rows | Drawn | First | Filter | Selection | Setting | Pointer |
+|---|---:|---|---:|---:|---:|---:|---:|
+| Scatter+ | 1,000 | 1,000 points | 63 → 57 | 11 → 10 | 5.4 → 4.9 | 5.0 → 5.5 | 2.5 → 2.5 |
+| | 3,500 | a density view → 3,500 points | 23 → 60 | 23 → 26 | 3.2 → 12 | 5.8 → 13 | 1.8 → 6.2 |
+| | 10,000 | a density view → 10,000 points | 32 → 161 | 11 → 73 | 3.8 → 33 | 8.3 → 41 | 2.1 → 16 |
+| | 100,000 | a density view of 10,000 → a heat map of the 30,000 a data view holds | 32 → 81 | 13 → 35 | 4.8 → 8.7 | 12 → 39 | 1.7 → 1.5 |
+| The same, each point asked for | 10,000 | 10,000 points | 154 → 157 | 74 → 78 | 34 → 34 | 41 → 39 | 15 → 15 |
+| | 100,000 | the first 10,000 → 30,000 points, all a data view holds | 158 → 460 | 125 → 403 | 34 → 114 | 42 → 170 | 16 → 48 |
+
+- **At 10,000 points nothing passes the limits**, in the window or packaged. The aims are met by Power BI's own chart; by the Scatter+ but for a selection or a setting in the renderer (64 to 70 in place of 50), and for the first drawing and a filter packaged (161 and 73 in place of 100 and 50; the first visual of a page, whose script has just been read, took up to 201).
+- **Past the limits**: each of 30,000 points asked for in the packaged visual (460 at first for 400, 403 for a filter where 200 is the limit), and a selection or a setting over 100,000 points of a Scatter+ in the renderer (226 and 202 for 200). The chart says "slow to draw" there, and the heat map is one click away.
+- **A page of ten visuals**, a Scatter+ among them: 160 → 186 at first over 10,000 rows, 216 → 196 over 100,000; after a click 123 → 166 and 219 → 193.
+- **Where the time went**: painting each disc by its outline (it is painted once for each eighth of a pixel, then laid down: `dots.rs`), copying the page's regions, the tooltips of points under others, and the colour of the edge worked out again for each point.
+- **The look**: over 1,000 to 10,000 points each disc is within a sixteenth of a pixel of its place; at most 1 % of the picture differs by more than 16 levels of 255, all on the edge of a disc, and none by more than 48.

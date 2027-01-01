@@ -216,6 +216,9 @@ export type Shape = [Pt, boolean][];
 /** A point of a line and how far along the line it is, 0 to 1. */
 export type Along = [Pt, number];
 
+/** How far from its middle a place of the globe is held, in parts of its radius: at the very edge a pixel is a wide land. */
+const HELD = 0.995;
+
 /** A plan and the view of it: `x` the middle's longitude in turns from the 180th meridian, `y` its height downwards from half a turn over the equator (on the globe, its latitude in turns), `side` the length of the equator in pixels. */
 export class Pose {
     constructor(public readonly plan: string, public readonly x: number, public readonly y: number, public readonly side: number) {}
@@ -282,18 +285,10 @@ export class Pose {
     /** The same with the equator `side` pixels long, the place at (`dx`, `dy`) from the middle where it is. */
     public zoomed(side: number, dx: number, dy: number): Pose {
         if (this.plan === GLOBE) {
-            // near its edge a globe hides what is under the pointer: it keeps its middle
-            const least = Math.min(this.radius(), side * topOf(GLOBE));
-            let to = new Pose(this.plan, this.x, this.y, side);
-            const held = Math.sqrt(dx * dx + dy * dy) < 0.8 * least ? this.place(dx, dy) : null;
-            for (let i = 0; held !== null && i < 6; i++) {
-                const p = to.put(held[0], held[1]);
-                if (p === null) {
-                    break;
-                }
-                to = to.rolled(dx - p[0], dy - p[1]);
-            }
-            return to;
+            // (past its edge there is no place to keep: the middle stays)
+            const to = new Pose(this.plan, this.x, this.y, side);
+            const held = this.place(dx, dy);
+            return held === null ? to : to.showing(held, [dx, dy]);
         }
         const long = rowAt(this.plan, latitude(this.plan, 0.5 - this.y - dy / this.side))[0];
         return new Pose(this.plan, this.x + (dx / this.side - dx / side) / long, this.y + dy / this.side - dy / side, side);
@@ -302,10 +297,31 @@ export class Pose {
     /** The same after the place `from` (pixels from the middle) was pulled by `by`: the map follows the pointer, and a globe turns. */
     public moved(from: Pt, by: Pt): Pose {
         if (this.plan === GLOBE) {
-            return this.rolled(by[0], by[1]);
+            const held = this.place(from[0], from[1]);
+            return held === null ? this.rolled(by[0], by[1]) : this.showing(held, [from[0] + by[0], from[1] + by[1]]);
         }
         const long = rowAt(this.plan, latitude(this.plan, 0.5 - this.y - from[1] / this.side))[0];
         return new Pose(this.plan, this.x - Math.min(Math.max(by[0] / this.side / long, -1), 1), this.y - by[1] / this.side, this.side);
+    }
+
+    /** The globe turned, its north up, so that the place `p` (longitude, latitude) is at `at` (pixels from the middle); beyond its edge, at the edge. Where no turn brings it there, the nearest (map_plan.rs `showing`). */
+    private showing(p: Pt, at: Pt): Pose {
+        const r = this.radius();
+        const far = Math.sqrt(at[0] * at[0] + at[1] * at[1]) / r;
+        const k = far > HELD ? HELD / far : 1;
+        const [u, v] = [(at[0] / r) * k, (-at[1] / r) * k];
+        const z = Math.sqrt(Math.max(1 - u * u - v * v, 0));
+        // the parallel of the place crosses the point at two turns of the globe at most
+        const rise = Math.asin(Math.min(Math.max(Math.sin((p[1] * Math.PI) / 180) / Math.sqrt(v * v + z * z), -1), 1));
+        const tilt = Math.atan2(v, z);
+        const now = (this.middle()[1] * Math.PI) / 180;
+        const most = Math.PI / 2;
+        const near = (a: number) => Math.abs(wrapped((a - now) / (2 * Math.PI)) * 2 * Math.PI) + (Math.abs(a) > most ? 9 : 0);
+        const a = rise - tilt;
+        const b = Math.PI - rise - tilt > Math.PI ? -Math.PI - rise - tilt : Math.PI - rise - tilt;
+        const middle = Math.min(Math.max(near(b) < near(a) ? b : a, -most), most);
+        const east = (Math.atan2(u, z * Math.cos(middle) - v * Math.sin(middle)) * 180) / Math.PI;
+        return new Pose(this.plan, this.x + wrapped((p[0] - east + 180) / 360 - this.x), 0.5 - (middle * 180) / Math.PI / 360, this.side);
     }
 
     /** The globe turned so that its middle goes by (`dx`, `dy`) pixels. */

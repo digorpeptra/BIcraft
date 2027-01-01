@@ -552,3 +552,62 @@ fn every_measure_by_group_and_in_total_gives_what_the_reference_says() {
     }
     report("measures", &bad, asked);
 }
+
+/// Another evaluation may read a column's rows one by one, which unpacks it, while a sum reads it by its data ids.
+#[test]
+fn a_sum_is_right_when_its_column_is_unpacked_meanwhile() {
+    let whole = |of: &dyn Fn(i64) -> i64| (0..600).map(|n| CellValue::Int(of(n))).collect();
+    let questions = [
+        "EVALUATE ROW(\"v\", SUM(T[V]))",
+        "EVALUATE ROW(\"v\", AVERAGE(T[V]))",
+        "EVALUATE SUMMARIZECOLUMNS(T[K], \"v\", SUM(T[V]))",
+        "EVALUATE ADDCOLUMNS(VALUES(T[K]), \"v\", CALCULATE(SUM(T[V])))",
+        "EVALUATE SUMMARIZECOLUMNS(T[K], \"v\", AVERAGEX(FILTER(T, T[V] > 1200), T[V]))",
+    ];
+    let mut met = 0;
+    for q in questions {
+        let make = || {
+            with_tables(vec![(
+                "T".to_string(),
+                vec![
+                    ("K".to_string(), "int64".to_string(), whole(&|n| n % 3)),
+                    (
+                        "V".to_string(),
+                        "int64".to_string(),
+                        whole(&|n| 1000 + 5 * (n % 97)),
+                    ),
+                ],
+            )])
+        };
+        let want = evaluate(&mut make(), q, true).unwrap();
+        super::storage::UNPACK.with(|u| u.set(true));
+        let got = evaluate(&mut make(), q, true).unwrap();
+        met += usize::from(!super::storage::UNPACK.with(std::cell::Cell::take));
+        assert_eq!(got["results"], want["results"], "{q}");
+    }
+    assert!(met > 0, "no sum was read by data ids");
+}
+
+/// The least place an exclusive percentile may be asked at is the first value, though 1/49 * 49 is just under 1.
+#[test]
+fn the_first_exclusive_percentile_is_the_first_value() {
+    for n in [48i64, 97, 102] {
+        let v = (1..=n).map(CellValue::Int).collect();
+        let column = ("V".to_string(), "int64".to_string(), v);
+        let mut s = with_tables(vec![("T".to_string(), vec![column])]);
+        for q in [
+            format!("PERCENTILE.EXC(T[V], {})", 1.0 / (n + 1) as f64),
+            format!("PERCENTILE.EXC(T[V], DIVIDE(1, {}))", n + 1),
+            "PERCENTILEX.EXC(T, T[V], DIVIDE(1, COUNTROWS(T) + 1))".to_string(),
+        ] {
+            for storage in [false, true] {
+                let got = evaluate(&mut s, &format!("EVALUATE ROW(\"v\", {q})"), storage).unwrap();
+                let x = got["results"][0]["rows"][0]["[v]"].as_f64().unwrap();
+                assert!(
+                    (x - 1.0).abs() < 1e-9,
+                    "{q} over {n} rows, storage {storage}: {x}"
+                );
+            }
+        }
+    }
+}

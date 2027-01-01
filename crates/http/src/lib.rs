@@ -28,7 +28,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -627,14 +627,7 @@ pub fn finish(mut stream: impl Transport) {
 /// Whether the peer has closed its side of the connection, checked without consuming input and
 /// without blocking for more than `wait`. Data waiting to be read counts as open.
 pub fn peer_closed(stream: &TcpStream, wait: Duration) -> bool {
-    if stream
-        .set_read_timeout(Some(wait.max(Duration::from_millis(1))))
-        .is_err()
-    {
-        return true;
-    }
-    let mut probe = [0u8; 1];
-    match stream.peek(&mut probe) {
+    match peek_within(stream, wait) {
         Ok(0) => true,
         Ok(_) => false,
         Err(e) => !matches!(
@@ -642,6 +635,20 @@ pub fn peer_closed(stream: &TcpStream, wait: Duration) -> bool {
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
         ),
     }
+}
+
+/// Looks for bytes waiting on `stream` for `wait` at most, leaving them there; no time at all for a zero `wait`: for who
+/// looks at many connections by turns. Nobody else may use the connection then, whose handles share the mode.
+fn peek_within(stream: &TcpStream, wait: Duration) -> io::Result<usize> {
+    let mut probe = [0u8; 1];
+    if wait.is_zero() {
+        stream.set_nonblocking(true)?;
+        let seen = stream.peek(&mut probe);
+        stream.set_nonblocking(false)?;
+        return seen;
+    }
+    stream.set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
+    stream.peek(&mut probe)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1249,6 +1256,8 @@ pub struct Connections {
     max_total: usize,
     /// `None`: no per-address cap.
     max_per_ip: Option<usize>,
+    /// Connections refused since the start.
+    refused: AtomicU64,
 }
 
 impl Connections {
@@ -1258,6 +1267,7 @@ impl Connections {
             per_ip: Mutex::new(HashMap::new()),
             max_total,
             max_per_ip,
+            refused: AtomicU64::new(0),
         })
     }
 
@@ -1280,9 +1290,22 @@ impl Connections {
         })
     }
 
+    /// Connections refused since the start, a cap being reached.
+    pub fn refused(&self) -> u64 {
+        self.refused.load(Ordering::Relaxed)
+    }
+
     /// Takes a slot for a connection from `ip` (counted under its [`peer_key`]); `None` when a
     /// cap is reached.
     pub fn acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnGuard> {
+        let slot = self.take(ip);
+        if slot.is_none() {
+            self.refused.fetch_add(1, Ordering::Relaxed);
+        }
+        slot
+    }
+
+    fn take(self: &Arc<Self>, ip: IpAddr) -> Option<ConnGuard> {
         let ip = peer_key(ip);
         let slot = Slot::acquire(&self.total, self.max_total)?;
         if let Some(cap) = self.max_per_ip {

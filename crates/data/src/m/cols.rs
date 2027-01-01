@@ -322,8 +322,9 @@ impl Flat {
         &self.text
     }
 
-    /// The bytes it takes beside that buffer.
+    /// The bytes it takes beside that buffer, with the index of its values once there is one.
     pub fn bytes(&self) -> usize {
+        let index = self.looked.index.get().map_or(0, |i| i.bytes());
         let tags = match &self.tags {
             Tags::All(_) => 0,
             Tags::Each(tags) => tags.len(),
@@ -332,6 +333,7 @@ impl Flat {
             .len()
             .saturating_mul(size_of::<u64>())
             .saturating_add(tags)
+            .saturating_add(index)
     }
 
     /// The same cells, their texts alone in a buffer of their own, a text that repeats there once.

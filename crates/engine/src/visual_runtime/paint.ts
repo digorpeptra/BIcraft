@@ -4,7 +4,7 @@
 // (crates/render/src/spec.rs `decorated`) as the animation's final frame.
 "use strict";
 
-import { baseDirection } from "./direction";
+import { baseDirection, signsKept } from "./direction";
 import { Identity, identityIn, parted } from "./marks";
 import { laidPattern } from "./pictures";
 import { Shape } from "./sheet";
@@ -307,6 +307,9 @@ export function decorate(svg: Shape, p: Prim, el: Shape | null): Shape | null {
         // each text its own base direction; from right to left, SVG's `start` is the right end
         const dir = baseDirection(String(p.text));
         out.setAttribute("direction", dir);
+        if (dir === "rtl") {
+            out.text = signsKept(String(p.text));
+        }
         if (dir === "rtl" && p.anchor !== "middle") {
             out.setAttribute("text-anchor", p.anchor === "end" ? "start" : "end");
         }

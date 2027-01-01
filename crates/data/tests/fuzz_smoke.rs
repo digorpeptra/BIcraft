@@ -1,6 +1,6 @@
 //! Fuzz smoke test: mutated Power Query (M) text, parsed and evaluated together with no file
 //! access and no connector, must give `Err` or a table, never a panic, a hang, a stack overflow
-//! or an unbounded allocation. Mirrors the `m_evaluate` cargo-fuzz target (docs/dev/fuzzing.md).
+//! or an unbounded allocation. Mirrors the `m_evaluate` cargo-fuzz target (docs/dev/checks.md, "The smoke tests").
 
 #[path = "../../../testsupport/tempdir.rs"]
 mod tempdir;
@@ -784,18 +784,69 @@ fn snapshot_exercise(data: &[u8]) {
     };
     let _ = store::read_snapshot(data, &limits);
     let _ = store::read_head(data);
+    // the whole body of version 1, then the directory of version 2 and the piece after it
     let packed = miniz_oxide::deflate::compress_to_vec(data, 1);
-    let mut file = b"BICRAFT-DATA\0\0\0\0\x01\0\0\0".to_vec();
-    file.extend_from_slice(&(packed.len() as u64).to_le_bytes());
-    file.extend_from_slice(&packed);
-    let whole = store::read_snapshot(&file, &limits);
-    let _ = store::read_head(&file[..]);
-    // what is read is written again, and a table may be left in the file
-    if let Ok(snap) = whole {
-        store::write_snapshot(&snap).unwrap();
-        let some = store::read_some(&file[..], &limits, &|name| name.len() % 2 == 0, &mut |_| Ok(()));
-        assert_eq!(some.unwrap().tables.len(), snap.tables.len());
+    let pieces = [(1u8, &[][..]), (2, &packed[..])];
+    for (version, rest) in pieces {
+        let mut file = b"BICRAFT-DATA\0\0\0\0".to_vec();
+        file.extend_from_slice(&[version, 0, 0, 0]);
+        file.extend_from_slice(&(packed.len() as u64).to_le_bytes());
+        file.extend_from_slice(&packed);
+        file.extend_from_slice(rest);
+        let whole = store::read_snapshot(&file, &limits);
+        let _ = store::read_head(&file[..]);
+        // what is read is written again, and a table may be left in the file
+        if let Ok(snap) = whole {
+            store::write_snapshot(&snap).unwrap();
+            let file = std::io::Cursor::new(&file[..]);
+            let some = store::read_some(file, &limits, &|name| name.len() % 2 == 0, &mut |_| Ok(()));
+            assert_eq!(some.unwrap().tables.len(), snap.tables.len());
+        }
     }
+    for rows in [3, 1_000] {
+        if let Ok(snap) = piece_exercise(data, rows) {
+            assert_eq!(snap.tables[0].row_count() as u64, rows);
+            store::write_snapshot(&snap).unwrap();
+        }
+    }
+}
+
+/// A file of one column of `rows` rows, all in the piece `data`: its directory says how long it is, and is right.
+fn piece_exercise(data: &[u8], rows: u64) -> Result<store::Snapshot, bicraft_data::Error> {
+    let packed = miniz_oxide::deflate::compress_to_vec(data, 1);
+    let text = |t: &str| [&(t.len() as u32).to_le_bytes()[..], t.as_bytes()].concat();
+    let directory = [
+        &text("t")[..],
+        &text("p"),
+        &0u32.to_le_bytes(),
+        &65_536u32.to_le_bytes(),
+        &1u32.to_le_bytes(),
+        &text("T"),
+        &7u64.to_le_bytes(),
+        &text("m"),
+        &rows.to_le_bytes(),
+        &1u32.to_le_bytes(),
+        &text("c"),
+        &[8],
+        &(packed.len() as u64).to_le_bytes(),
+        &(data.len() as u64).to_le_bytes(),
+    ];
+    let directory = miniz_oxide::deflate::compress_to_vec(&directory.concat(), 1);
+    let length = (directory.len() as u64).to_le_bytes();
+    let file = [
+        &b"BICRAFT-DATA\0\0\0\0\x02\0\0\0"[..],
+        &length,
+        &directory,
+        &packed,
+    ]
+    .concat();
+    store::read_snapshot(
+        &file,
+        &Limits {
+            max_rows: 100_000,
+            ..Limits::default()
+        },
+    )
 }
 
 #[test]
@@ -829,9 +880,25 @@ fn data_snapshot() {
         }],
     })
     .unwrap();
-    // the header is 28 bytes: 16 of magic, the version, the length of the deflated body
-    let body = miniz_oxide::inflate::decompress_to_vec(&file[28..]).unwrap();
-    smoke::run("data_snapshot", &[body, file], &[], 15_000, snapshot_exercise);
+    // the header is 28 bytes: 16 of magic, the version, the length of the deflated directory
+    let length = u64::from_le_bytes(*file[20..].first_chunk().unwrap()) as usize;
+    let directory = miniz_oxide::inflate::decompress_to_vec(&file[28..28 + length]).unwrap();
+    // rows of a piece, of each kind: whole numbers, doubles with a blank, texts, few values, cells
+    let pieces = [
+        b"\x01\0\x05\0\0\0\0\0\0\0\x01abc".to_vec(),
+        [&b"\x02\x01\0\x01\0"[..], &[7; 24]].concat(),
+        b"\x06\x01\xff\x02\0\xff\0\0\xff\0\0\xff\0abc".to_vec(),
+        b"\x07\x02\0\0\0\x01\x01\0\x02\x06\x01\x01\0\0\0\0\0\0ab".to_vec(),
+        b"\x07\x02\0\0\0\x01\x01\x02\x01\0\x05\x01\x05\0".to_vec(),
+        b"\0\x05\x01\0\x06\x01\0\0\0a".to_vec(),
+    ];
+    let mut seeds = vec![directory, file];
+    for piece in pieces {
+        let back = piece_exercise(&piece, 3);
+        assert!(back.is_ok(), "{piece:?}: {back:?}");
+        seeds.push(piece);
+    }
+    smoke::run("data_snapshot", &seeds, &[], 15_000, snapshot_exercise);
 }
 
 /// The queries Get data writes over a local file, by the first frame's kind: the direct loaders

@@ -1,5 +1,5 @@
-//! A selection of cells on a table or matrix of the canvas (G190, docs/dev/desktop.md "Right-click
-//! menus"): a click on a cell selects it, Ctrl+click adds or removes one, Shift+click selects
+//! A selection of cells on a table or matrix of the canvas (G190, docs/dev/interface.md "Right-click menus"): a
+//! click on a cell selects it, Ctrl+click adds or removes one, Shift+click selects
 //! the cells between the first one and it; from the keyboard, with a cell of the visual focused
 //! (`crate::point_keys`), Shift and the arrows extend the selection from it. The selected cells
 //! are outlined in the theme's `selection` token and named as selected cells in the
@@ -517,8 +517,7 @@ pub fn copy(app: &mut App, ctx: &egui::Context, visual: &str) -> bool {
 /// the cell at the start of its region (a table's row: its first cell drawn, at the right in a table
 /// read from right to left).
 fn focused_hit<'a>(app: &'a App, visual: &str, at: usize) -> Option<&'a Hit> {
-    let t = crate::point_keys::targets(app, visual).into_iter().nth(at)?;
-    let (x, y, w, h) = t.bounds;
+    let (x, y, w, h) = crate::point_keys::targets(app, visual).get(at)?.bounds;
     let start = if app.reads_rtl(visual) {
         x + w - 1.0
     } else {
@@ -733,10 +732,10 @@ mod tests {
             &mut s,
             &bicraft_render::hits::GridRows {
                 total: 9,
-                rows: vec![vec![
+                rows: std::sync::Arc::new(vec![vec![
                     (0, drawn, Some(long.clone())),
                     (1, "2.5".into(), Some("2.54".into())),
-                ]],
+                ]]),
                 ..Default::default()
             },
         );

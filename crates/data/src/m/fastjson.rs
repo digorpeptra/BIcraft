@@ -23,6 +23,9 @@
 //!     Source = Table.FromColumns({Lines.FromBinary(File.Contents("…"), null, null, 65001)}),
 //!     Parsed = Table.TransformColumns(Source, {{"Column1", Json.Document}}),
 //!     Expanded = Table.ExpandRecordColumn(Parsed, "Column1", {"Id", …}, {"Id", …})
+//!
+//!     Source = List.Transform(Lines.FromBinary(File.Contents("…")), each Json.Document(_)),
+//!     Table = Table.FromRecords(Source, {"Id", …}, MissingField.UseNull)
 //! ```
 //!
 //! Instead of a record of M values per item, a table of them and the load's conversion of each, the document is read record by
@@ -132,7 +135,7 @@ impl Source {
                 }
                 _ => return None,
             };
-            return Self::array(steps, interp, a.first()?, fields);
+            return Self::list(steps, interp, a.first()?, fields);
         }
         let a = steps.call(interp, e, "Table.ExpandRecordColumn")?;
         let column = steps.value(interp, a.get(1))?;
@@ -148,44 +151,68 @@ impl Source {
         let fields = Some(fields.into_iter().zip(names).collect());
         let table = steps.resolve(a.first()?);
         if let Some(list) = Self::listed(steps, interp, table) {
-            return Self::array(steps, interp, list, fields);
+            return Self::list(steps, interp, list, fields);
         }
         let [lines, parse] = steps.call(interp, table, "Table.TransformColumns")? else {
             return None;
         };
-        if !Self::parses(&steps.value(interp, Some(parse))?) {
+        // `{{"Column1", Json.Document}}`, in one list or two
+        let Value::List(items) = steps.value(interp, Some(parse))? else {
+            return None;
+        };
+        let pair = match items.as_slice() {
+            [Value::List(pair)] => pair.as_slice(),
+            pair => pair,
+        };
+        let [Value::Text(name), parse] = pair else {
+            return None;
+        };
+        if &**name != "Column1" || !parses(steps, parse) {
             return None;
         }
         let lines = Self::listed(steps, interp, steps.resolve(lines))?;
-        let a = steps.call(interp, steps.resolve(lines), "Lines.FromBinary")?;
-        // no quotes to mind, no line breaks kept
-        for option in [a.get(1), a.get(2)] {
-            match steps.value(interp, option)? {
-                Value::Null | Value::Logical(false) => {}
-                Value::Number(n) if n.f() == 0.0 => {}
-                _ => return None,
-            }
-        }
-        Some(Source {
-            content: steps.value(interp, a.first())?,
-            encoding: opt_number(&steps.value(interp, a.get(3))?).ok()?,
-            layout: Layout::Lines,
-            fields,
-        })
+        Self::lines(steps, interp, lines, fields)
     }
 
-    /// `e` as the `Json.Document` of a file.
-    fn array(
+    /// `e` as the `Json.Document` of a file, or as that of each line of one.
+    fn list(
         steps: &Steps<'_>,
         interp: &mut Interp,
         e: &Expr,
         fields: Option<Vec<(String, String)>>,
     ) -> Option<Self> {
-        let a = steps.call(interp, steps.resolve(e), "Json.Document")?;
+        let e = steps.resolve(e);
+        if let Some([lines, parse]) = steps.call(interp, e, "List.Transform") {
+            let parse = steps.value(interp, Some(parse))?;
+            return Self::lines(steps, interp, lines, fields).filter(|_| parses(steps, &parse));
+        }
+        let a = steps.call(interp, e, "Json.Document")?;
         Some(Source {
             content: steps.value(interp, a.first())?,
             encoding: opt_number(&steps.value(interp, a.get(1))?).ok()?,
             layout: Layout::Array,
+            fields,
+        })
+    }
+
+    /// `e` as the `Lines.FromBinary` of a file, each line a record.
+    fn lines(
+        steps: &Steps<'_>,
+        interp: &mut Interp,
+        e: &Expr,
+        fields: Option<Vec<(String, String)>>,
+    ) -> Option<Self> {
+        let a = steps.call(interp, steps.resolve(e), "Lines.FromBinary")?;
+        // no quotes to mind, no line breaks kept
+        let quotes = opt_number(&steps.value(interp, a.get(1))?).ok()?;
+        let breaks = steps.value(interp, a.get(2))?;
+        if quotes.is_some_and(|q| q != 0.0) || !matches!(breaks, Value::Null | Value::Logical(false)) {
+            return None;
+        }
+        Some(Source {
+            content: steps.value(interp, a.first())?,
+            encoding: opt_number(&steps.value(interp, a.get(3))?).ok()?,
+            layout: Layout::Lines,
             fields,
         })
     }
@@ -209,20 +236,22 @@ impl Source {
         steps.value(interp, a.get(4))?;
         a.first().filter(|_| whole && plain)
     }
+}
 
-    /// Whether `v` is `{{"Column1", Json.Document}}`, in one list or two, the function as it is or as
-    /// `each Json.Document(_)`.
-    fn parses(v: &Value) -> bool {
-        let Value::List(items) = v else { return false };
-        let pair = match items.as_slice() {
-            [Value::List(pair)] => pair.as_slice(),
-            pair => pair,
-        };
-        let [Value::Text(name), Value::Function(f)] = pair else {
-            return false;
-        };
-        let parse = matches!(&**f, Func::Builtin(b) if b.name == "Json.Document");
-        &**name == "Column1" && parse
+/// Whether `f` is `Json.Document`, as it is or as `each Json.Document(_)`.
+fn parses(steps: &Steps<'_>, f: &Value) -> bool {
+    const NAME: &str = "Json.Document";
+    let Value::Function(f) = f else { return false };
+    match &**f {
+        Func::Builtin(b) => b.name == NAME,
+        Func::Closure { params, body, .. } => match (params.as_slice(), &**body) {
+            ([p], Expr::Call(called, args)) if p.ty.is_none() && !steps.bound(NAME) => {
+                let is = |e: &Expr, name: &str| matches!(e, Expr::Ident(n) if &**n == name);
+                &*p.name != NAME && is(called, NAME) && matches!(args.as_slice(), [a] if is(a, &p.name))
+            }
+            _ => false,
+        },
+        _ => false,
     }
 }
 
@@ -480,13 +509,17 @@ impl Shape<'_> {
         let mut rows = 0usize;
         while records.position() < end && !records.is_done() {
             let skip = |k: &Key<'_>| self.missing && place(k).is_none();
+            // a number nothing reads that is none: `Json.Document` refuses the text
+            let mut bad = false;
             let more = records.next(&self.keys, skip, |k, v| {
                 // a field that is not a column is left out; a repeated key keeps its last value
-                if let Some(slot) = place(&k).and_then(|i| vals.get_mut(i)) {
-                    *slot = Some(v);
-                }
+                let left = match place(&k).and_then(|i| vals.get_mut(i)) {
+                    Some(slot) => slot.replace(v),
+                    None => Some(v),
+                };
+                bad |= matches!(left, Some(Scalar::Num(t)) if Num::parse(t).is_none());
             });
-            if !matches!(more, Ok(true)) {
+            if bad || !matches!(more, Ok(true)) {
                 return None;
             }
             for (((filled, conv, errors), p), v) in cols.iter_mut().zip(&self.plans).zip(&mut vals) {

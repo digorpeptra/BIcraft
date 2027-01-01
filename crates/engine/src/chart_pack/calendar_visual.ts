@@ -13,6 +13,8 @@ import { objectValue, rowFormat } from "./runtime/data";
 import { formatValue } from "./runtime/format";
 import { card, color, group, number, toggle } from "./runtime/formatting";
 import { word } from "./runtime/strings";
+import { MAX_ROWS } from "./runtime/cuts";
+import { fillsOfView } from "./runtime/fills";
 import { Look, bold } from "./runtime/style";
 
 export class Visual extends PackVisual implements IVisual {
@@ -45,6 +47,7 @@ export class Visual extends PackVisual implements IVisual {
         return {
             rows: rowsOf(this.cols),
             formats: formatsOf(this.cols),
+            fills: fillsOfView(dv, MAX_ROWS),
             own: ownFormatsOf(this.cols),
             names: namesOfColumns(this.cols),
             options: {

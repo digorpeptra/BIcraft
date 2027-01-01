@@ -77,6 +77,13 @@ bicraft-cli test Sales.pbip --format junit --output results.xml
 
 then publish `results.xml` with its JUnit step.
 
+With [the container image](../server/kubernetes.md), name the program instead of the server it starts:
+
+```sh needs-server
+docker run --rm -v "$PWD:/work" -w /work --entrypoint /usr/local/bin/bicraft-cli registry.example.com/bicraft:local \
+  test Sales.pbip --format junit --output results.xml
+```
+
 ## What it answers
 
 | Exit code | Meaning |
@@ -136,7 +143,7 @@ Without any of them, the test holds when the question runs.
 ```yaml
 version: 1
 model:
-  validate: true                  # formulas, queries, relationships; the default
+  validate: true                  # formulas, queries, relationships, references; the default
   bpa:                            # Microsoft's best-practice rules, and yours
     default_rules: true
     exclude: ["DAX_*"]
@@ -157,6 +164,10 @@ usage:
 | `forbidden_functions` | `functions`; `scope` for one kind of formula (`measure`, `calculated_column`, `calculated_table`, `calculation_item`, `row_filter`) |
 | `max_expression_length` | `max` |
 
+`validate: {values: true}` calculates each measure as well, for ten seconds at most, and warns of those that give an
+error. Under `report`, it calculates the visuals and warns of those that show an error or nothing. Both need the data: a
+measure whose table is not loaded is left out.
+
 `where` keeps a rule to some objects: `hidden`, `table: ["Sales*"]`, `name: ["*%"]`. Your own best-practice files go in
 `bpa: {rules: [rules/team.json]}`; `include` and `exclude` take rule names with `*`.
 
@@ -165,7 +176,7 @@ usage:
 ```yaml
 version: 1
 report:
-  validate: {exclude: [schema]}   # schema, structure, fields, filters, bookmarks
+  validate: {exclude: [schema], values: true}   # schema, structure, fields, filters, bookmarks
   rules:
     - {kind: max_visuals_per_page, max: 15}
     - {kind: alt_text}

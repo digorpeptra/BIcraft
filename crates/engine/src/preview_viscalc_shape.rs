@@ -5,6 +5,7 @@
 //!
 //! Role: evaluate dax-expression visual
 
+use bicraft_model::NameCase;
 use std::collections::{HashMap, HashSet};
 
 use bicraft_dax::ast::{ShapeColumn, VisualShape};
@@ -159,7 +160,7 @@ pub(in super::super) fn evaluate_shape(
         let mut found = names
             .iter()
             .enumerate()
-            .filter(|(_, n)| n.eq_ignore_ascii_case(&c.name))
+            .filter(|(_, n)| n.same_name(&c.name))
             .map(|(i, _)| i);
         match (found.next(), found.next()) {
             (Some(i), None) => Ok(i),
@@ -171,7 +172,7 @@ pub(in super::super) fn evaluate_shape(
         }
     };
     if let Some(c) = &shape.densify
-        && names.iter().any(|n| n.eq_ignore_ascii_case(&c.name))
+        && names.iter().any(|n| n.same_name(&c.name))
     {
         return invalid(format!("DENSIFY: the table already has a column [{}]", c.name));
     }

@@ -86,6 +86,39 @@ fn a_sign_out_at_the_provider_ends_the_viewers_logins_of_that_session() {
     assert_eq!(opens(&stays), 401);
 }
 
+/// The provider tells one process. A restart does not forget the session, and the replica that has the
+/// same folder hears of it: neither takes its access token again.
+#[test]
+fn a_session_that_ended_stays_ended_after_a_restart_and_at_the_other_replica() {
+    let key = Key::ec("k");
+    let idp = Idp::start(&[&key]);
+    let dir = workspace("signed-out-replicas");
+    let kept = TempDir::new("signed-out-replicas-logins");
+    let one = start(&dir, served(&idp, &["app"], Some(&kept)));
+    let two = start(&dir, served(&idp, &["app"], Some(&kept)));
+    let (gone, stays) = (access(&idp, &key, "s1"), access(&idp, &key, "s2"));
+    let asks = |a: SocketAddr, who: &str| request(a, "GET", "/w/a/view/?ui=html", who, b"").status;
+    let cookie = login_cookie(two.addr(), &gone);
+    let mut open = rights::Stream::open(two.addr(), &cookie, "events", &page(two.addr(), &cookie).vid);
+    assert_eq!(asks(two.addr(), &gone), 200);
+
+    assert_eq!(send_logout(one.addr(), &idp, &key, "s1").status, 200);
+    assert!(open.ends_within(15), "the other replica's stream goes on");
+    assert_eq!((asks(two.addr(), &cookie), asks(two.addr(), &gone)), (401, 401));
+    assert_eq!(asks(two.addr(), &stays), 200, "another session");
+    // a second one told to the other replica: neither forgets the first
+    let third = access(&idp, &key, "s3");
+    assert_eq!(send_logout(two.addr(), &idp, &key, "s3").status, 200);
+
+    drop((one, two));
+    let again = start(&dir, served(&idp, &["app"], Some(&kept)));
+    let a = again.addr();
+    assert_eq!(
+        (asks(a, &gone), asks(a, &third), asks(a, &stays)),
+        (401, 401, 200)
+    );
+}
+
 #[test]
 fn a_server_that_takes_no_logout_has_no_route_for_it() {
     let key = Key::ec("k");

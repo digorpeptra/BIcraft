@@ -17,6 +17,7 @@ use super::{
 use crate::inks::Ink;
 use crate::legends::Key;
 use crate::look::Look;
+use crate::named::Named;
 use crate::spec::{Prim, dressed, fmt_fixed, local_num, r2, unit_text};
 use crate::visual_words;
 
@@ -421,10 +422,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let mut out = Out::default();
     let mut sets: Vec<VennSet> = Vec::new();
     let mut by_name: HashMap<String, usize> = HashMap::new();
+    let mut blank = 0;
     for (i, r) in rows_of(input, MAX_ROWS).into_iter().enumerate() {
         let item = cell_text(r.first());
         let name = cell_text(r.get(1));
         if item.is_empty() || name.is_empty() {
+            blank += 1;
             continue;
         }
         let k = match by_name.get(&name) {
@@ -443,22 +446,35 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             s.items.insert(item);
         }
     }
+    out.cuts
+        .add("Rows left out, blank item or set: {0}", lk.since(blank, 0));
     if sets.is_empty() {
         out.cuts.nothing(false);
         return out;
     }
-    let colors_of = |lk: &Look| {
-        [
-            opt_color(o, "color1", &lk.color(0)),
-            opt_color(o, "color2", &lk.color(1)),
-            opt_color(o, "color3", &lk.color(2)),
-            opt_color(o, "color4", &lk.color(3)),
-        ]
+    let colors_of = |lk: &Look, names: &[String]| {
+        let by_name = Named::of(lk);
+        std::array::from_fn::<_, 4, _>(|i| {
+            let own = opt_color(o, &format!("color{}", i + 1), &lk.color(i));
+            by_name.ink(names.get(i).map_or("", String::as_str), own)
+        })
     };
     // five sets or more: the combination matrix, unless the four largest are asked for
     if sets.len() >= 5 && opt_enum(o, "manySets", &["matrix", "largest"], "matrix") == "matrix" {
         let lk = lk.led_by(sets.iter().map(|s| s.name.as_str()));
-        return matrix(&sets, &colors_of(&lk), &lk, o, &tl, &tg, show_counts, lang, w, h);
+        let names: Vec<String> = sets.iter().map(|s| s.name.clone()).collect();
+        return matrix(
+            &sets,
+            &colors_of(&lk, &names),
+            &lk,
+            o,
+            &tl,
+            &tg,
+            show_counts,
+            lang,
+            w,
+            h,
+        );
     }
     // the four largest sets (ties: the first seen), in the order they were seen
     let mut ranked: Vec<usize> = (0..sets.len()).collect();
@@ -489,7 +505,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         .filter_map(|d| sets.get(*d).map(|s| s.name.clone()))
         .collect();
     let lk = lk.led_by(names.iter().map(String::as_str));
-    let colors = colors_of(&lk);
+    let colors = colors_of(&lk, &names);
     lk.push_card(&mut out.prims, w, h);
     let lg_title = legend_title(input, 1);
     let ink = |j: usize| Ink::Veil(j + 1);
@@ -497,6 +513,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let side = if show_legend {
         legend_aside(
             &mut out,
+            input,
             &lk,
             place,
             &lg_title,

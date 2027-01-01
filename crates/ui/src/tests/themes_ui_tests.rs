@@ -434,3 +434,32 @@ fn the_theme_tab_edits_the_reports_theme() {
     let name = h.get_by_role_and_label(Role::TextInput, "Name").value();
     assert_eq!(name.as_deref(), Some("BIcraft Harbor"));
 }
+
+/// The Theme tab gives the theme the formatting of the visual selected.
+#[test]
+fn the_theme_tab_takes_the_selected_visuals_formatting() {
+    let mut h = super::filters_ui_tests::open();
+    h.state_mut().prefs.panes.build = true;
+    h.state_mut().panes.format.tab = crate::format_pane::Tab::Theme;
+    steps(&mut h, 3);
+    let take = "Take the selected visual's formatting";
+    h.get_by_label(take).click();
+    steps(&mut h, 3);
+    let sent = |h: &Harness<'_, App>| h.state().sent.iter().any(|c| c.id == "theme.from_visual");
+    assert!(!sent(&h), "nothing is selected");
+    let chart = super::panes_ui_tests::visual_named(&h, "clusteredColumnChart");
+    h.state_mut().run(
+        crate::actions::Call {
+            id: "visual.format",
+            params: json!({"page": chart.page, "visual": chart.visual, "background": {"color": "#FFEEDD"}}),
+        },
+        crate::app::Then::Nothing,
+    );
+    super::panes_ui_tests::select(&mut h, &chart);
+    h.state_mut().panes.format.tab = crate::format_pane::Tab::Theme;
+    steps(&mut h, 4);
+    h.get_by_label(take).click();
+    steps(&mut h, 6);
+    assert!(sent(&h));
+    assert!(h.state().error.is_none(), "{:?}", h.state().error);
+}

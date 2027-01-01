@@ -14,9 +14,13 @@
 
 import { Out, PAD, cellLabel, cellNum, cellText, dressed, fit, highlighted, hlNum, langOf, lookOfInput, optBool, optColor, optNum, optionsOf, outlined, poly, rect, rowsOf, shownOr, text, textIn, est } from "./kit";
 import { block, bold, color as colorOf, dim, part, pushCard, textW, ledBy } from "./runtime/style";
+import { namedInks } from "./runtime/named";
+import { inked } from "./runtime/contrast";
 import { Cut, MAX_ROWS, cut, nothing, sums } from "./runtime/cuts";
 import { snug, wholeOrCut, wide, wrapped } from "./runtime/clear";
 import { nameIn } from "./runtime/room";
+import { Row } from "./runtime/identity";
+import { marked } from "./runtime/marks";
 import { word } from "./runtime/strings";
 
 /** Most step fields (the `steps` role) between a row's source and destination. */
@@ -173,7 +177,7 @@ function pack(nodes: SNode[], list: number[], y0: number, ih: number, pad: numbe
 /**
  * A column sorted by the barycentre of its nodes' and waypoints' neighbours (`by`: each one's
  * pieces in piece order; `incoming`: the neighbour is the piece's source), ties in the column's
- * current order.
+ * current order. A millionth of a pixel is a tie: `c * v / v` is not always `c`.
  */
 function reorder(nodes: SNode[], links: Seg[], list: number[], by: number[][], incoming: boolean): number[] {
     const keyed: { b: number; r: number; i: number }[] = [];
@@ -187,7 +191,7 @@ function reorder(nodes: SNode[], links: Seg[], list: number[], by: number[][], i
             sum += centreOf(o) * l.value;
             weight += l.value;
         }
-        keyed.push({ b: weight > 0 ? sum / weight : centreOf(nodes[i]), r: rank, i });
+        keyed.push({ b: Math.floor((weight > 0 ? sum / weight : centreOf(nodes[i])) * 1e6 + 0.5), r: rank, i });
     }
     keyed.sort((a, b) => (a.b < b.b ? -1 : a.b > b.b ? 1 : a.r - b.r));
     return keyed.map((k) => k.i);
@@ -245,6 +249,29 @@ export function pathsOf(rows: any[][]): Paths {
     return out;
 }
 
+/** What may stand out in `out`: each flow, by the names of its two ends, and a node by its own. The largest, the smallest and the last are flows: `rows` has one for each row that a mark is of. */
+function rowsOfFlows(out: Out, rows: Row[]): Row[] {
+    const ruled = new Map(rows.map((r): [number, string | null | undefined] => [r.row, r.rule]));
+    const nodes: Row[] = [];
+    const flows = new Map<number, Row>();
+    for (const h of out.hits as any[]) {
+        if (!(h.row >= 0)) {
+            continue;
+        }
+        if (typeof h.link !== "number") {
+            nodes.push({ row: h.row, prims: [h.prim], names: [h.name, h.label], value: null });
+            continue;
+        }
+        const f = flows.get(h.link);
+        if (f) {
+            f.prims.push(h.prim);
+        } else {
+            flows.set(h.link, { row: h.row, prims: [h.prim], names: [h.source, h.sourceLabel, h.target, h.targetLabel], value: h.value, rule: ruled.get(h.row) });
+        }
+    }
+    return nodes.concat(Array.from(flows.values()));
+}
+
 /** Lays out `{rows: [[source, destination, weight, step…]], options, lang}` in a `w`×`h` visual. */
 export function layoutSankey(input: any, w: number, h: number): Out {
     const o = optionsOf(input);
@@ -261,6 +288,7 @@ export function layoutSankey(input: any, w: number, h: number): Out {
     const size = tl.set.size;
     const cuts: Cut[] = [];
     const out: Out = { prims: [], hits: [], cuts };
+    out.items = (l) => rowsOfFlows(out, l);
     const p = out.prims;
     const nodes: SNode[] = [];
     const nodeIx = new Map<string, number>();
@@ -583,12 +611,13 @@ export function layoutSankey(input: any, w: number, h: number): Out {
     // twelve), else the look's palette colour by its order seen; its links coloured by it follow
     const named = namedColors(o);
     k = ledBy(k, nodes.map((n) => n.label));
+    const byName = namedInks(k);
     const color = (i: number) => {
         const n = nodes[i];
         if (n && n.name in named) {
             return named[n.name];
         }
-        return i < NODE_COLORS ? optColor(o, "nodeColor" + (i + 1), colorOf(k, i)) : colorOf(k, i);
+        return byName(n ? n.label : "", i < NODE_COLORS ? optColor(o, "nodeColor" + (i + 1), colorOf(k, i)) : colorOf(k, i));
     };
     pushCard(p, k, w, h);
     // each ribbon's column-to-column pieces, their bounding boxes first: the labels keep clear
@@ -652,17 +681,18 @@ export function layoutSankey(input: any, w: number, h: number): Out {
         const fill = mode === "destination" ? color(l.t) : mode === "fixed" ? fixed : color(l.s);
         const hit = { row: l.first, prim: p.length, link: li, source: s.name, target: t.name, sourceLabel: s.label, targetLabel: t.label, value: l.value };
         out.hits.push(hit);
-        const full = poly(ribbon(th), fill, opacity);
+        const full = marked(poly(ribbon(th), fill, opacity), "flow");
         if (!lit) {
             p.push(full);
             continue;
         }
         // highlighted: the full ribbon dimmed and its highlighted part along its top edge
-        p.push(dim(full));
+        // (in high contrast the one an outline, the other filled)
+        p.push(inked(dim(full), "empty"));
         const hv = part(l.value, l.hl);
         if (hv !== null) {
             out.hits.push(Object.assign({}, hit, { prim: p.length }));
-            p.push(poly(ribbon(hv * ky), fill, opacity));
+            p.push(marked(inked(poly(ribbon(hv * ky), fill, opacity), "hatch", 0), "flow"));
         }
     }
     for (const i of drawn) {
@@ -680,6 +710,7 @@ export function layoutSankey(input: any, w: number, h: number): Out {
         // a name too long for its room is written on two lines
         const row = size + 2;
         const labs: { i: number; avail: number; lines: string[]; keep: boolean }[] = [];
+        const along: [number, number][] = [];
         const halfOf = (lines: string[]) => ((Math.max(lines.length, 1) - 1) * row) / 2 + size / 2;
         const yOf = (i: number, lines: string[]) => Math.min(Math.max(centreOf(nodes[i]), halfOf(lines)), h - halfOf(lines));
         for (const i of drawn) {
@@ -688,6 +719,14 @@ export function layoutSankey(input: any, w: number, h: number): Out {
             // to the next column
             const avail = availOf(x.col, edges);
             const lines = linesOf(x, avail);
+            // a middle column's name without the room stands along its node, when the node is long enough
+            const between = !(ncols > 1 && x.col === 0) && x.col !== ncols - 1;
+            const cut = lines.length === 0 || (lines.some((t) => t.endsWith("…")) && !x.label.endsWith("…"));
+            const long = wide([x.label], size) * (weight > 400 ? 1.1 : 1);
+            if (between && cut && avail >= size && long + 4 <= x.h) {
+                along.push([i, long]);
+                continue;
+            }
             if (lines.length > 0) {
                 labs.push({ i, avail, lines, keep: false });
             }
@@ -754,6 +793,21 @@ export function layoutSankey(input: any, w: number, h: number): Out {
             const lx = pick === left ? nx - 4 : nx + nodeW + 4;
             const first = y - ((lb.lines.length - 1) * row) / 2;
             lb.lines.forEach((l, n) => p.push(dressed(textW(lx, first + n * row, l, size, k.label, pick === left ? "end" : "start", 0, weight), tl)));
+        }
+        for (const [i, long] of along) {
+            const nx = xOf(nodes[i].col);
+            const y = centreOf(nodes[i]);
+            const r = [nx + nodeW + 4, nx - 4 - size].map((at) => [at, y - long / 2, at + size, y + long / 2]).find((r) => !meets(r));
+            if (r === undefined) {
+                continue;
+            }
+            boxes.push(r);
+            if (onRibbon(r)) {
+                const ground = rect(r[0] - 1, r[1] - 3, size + 3, long + 6, k.surface, 0.85);
+                ground.rx = 2;
+                p.push(ground);
+            }
+            p.push(dressed(textW(r[0] + size / 2, y, nodes[i].label, size, k.label, "middle", -90, weight), tl));
         }
     }
     if (withNote) {

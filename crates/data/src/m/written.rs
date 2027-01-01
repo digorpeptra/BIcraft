@@ -11,7 +11,7 @@
 
 use super::convert::ticks_to_ole;
 use super::decimal::Dec;
-use super::eval::{TICKS_PER_HOUR, TICKS_PER_MINUTE, TICKS_PER_SECOND};
+use super::eval::{MIN_DAY, TICKS_PER_HOUR, TICKS_PER_MINUTE, TICKS_PER_SECOND};
 use super::value::{Kind, Num};
 use crate::value::{self as cv, DateOrder};
 use bicraft_locale::calendar::four_digit_year;
@@ -223,10 +223,26 @@ impl Forms {
         rest
     }
 
-    /// The number `text` is.
+    /// The number `text` is; one in parentheses, `(2.5)` or `$(2.5)`, is negative.
     pub fn number(&self, text: &str) -> Option<Written> {
-        let mut b = trimmed(text.as_bytes());
-        let neg = b.first() == Some(&b'-');
+        let b = trimmed(text.as_bytes());
+        if b.last() != Some(&b')') {
+            return self.signed(b);
+        }
+        let inner = match b {
+            [b'(', inner @ .., b')'] => inner,
+            _ => match self.without_symbol(b) {
+                [b'(', inner @ .., b')'] => inner,
+                _ => return None,
+            },
+        };
+        let w = self.signed(trimmed(inner))?;
+        Some(Written { neg: !w.neg, ..w })
+    }
+
+    /// The number `b` is, with its sign.
+    fn signed(&self, mut b: &[u8]) -> Option<Written> {
+        let (neg, plus) = (b.first() == Some(&b'-'), b.first() == Some(&b'+'));
         if let [b'-' | b'+', rest @ ..] = b {
             b = rest;
         }
@@ -239,7 +255,7 @@ impl Forms {
             if let [rest @ .., b'%'] = b {
                 hundredths = 2;
                 b = rest;
-            } else if text.trim_start().starts_with('+') {
+            } else if plus {
                 // no symbol goes with it
             } else {
                 b = self.without_symbol(b);
@@ -375,8 +391,8 @@ impl Moment {
         match kind {
             // a time makes the text a datetime, not a date
             Kind::Date if self.time.is_some() => return None,
-            // the offset is the caller's, when it gave one
-            Kind::DateTimeZone if self.offset.is_none() => return None,
+            // the offset is the caller's, when it gave one; a year before 100 is out of range
+            Kind::DateTimeZone if self.offset.is_none() || self.day < MIN_DAY => return None,
             _ => {}
         }
         Some(ticks_to_ole(self.day, self.time.unwrap_or(0)))
@@ -431,14 +447,14 @@ impl Written {
         digits.checked_mul(10u128.checked_pow(more)?)
     }
 
-    /// The number as a decimal holds it: with 28 decimals at most, a number that leaves nothing of
-    /// being left as it is.
+    /// The number as a decimal holds it: with 28 decimals at most. One of which that leaves nothing, or no
+    /// decimal after the 15th, is left as it is: it is read as a double.
     fn held(self) -> Option<Written> {
         if self.scale <= 28 {
             return Some(self);
         }
         Some(match u64::try_from(self.at(28)?).ok()? {
-            0 => self,
+            digits if digits.is_multiple_of(10_000_000_000_000) => self,
             digits => Written {
                 digits,
                 scale: 28,

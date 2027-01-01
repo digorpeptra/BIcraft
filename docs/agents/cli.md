@@ -7,6 +7,11 @@ starts BIcraft's servers. `bicraft-cli help` lists every subcommand with its opt
 they share: exit codes, where output goes, how options are read, and shell completions. What the
 engine's commands do is in [every command](commands.md).
 
+Three checks need no report open in the app: `bicraft-cli validate-dax-query` for a query, `bicraft-cli validate-m` for a Power Query
+formula, `bicraft-cli validate-model` for a whole model. `bicraft-cli redact` makes a copy to join to a bug report, without queries and
+credentials; `--data` also takes out the stored texts, `--texts` the texts the report shows and `--pictures` its pictures. Read what it lists
+before you send it. `bicraft-cli licenses` prints the notices.
+
 ## Exit codes
 
 These codes are stable; scripts may rely on them.
@@ -18,7 +23,7 @@ These codes are stable; scripts may rely on them.
 | 2 | Nothing was done: wrong arguments, or a file that cannot be read. |
 | 3 | `serve` and `controller` only: the shutdown cut requests or dropped unsaved changes ([web-deployment.md](../server/web-deployment.md#stopping-and-updating)). |
 | 4 | `controller --lease` only: another controller took the lease; started again, it stands by ([web-deployment.md](../server/controller.md#two-controllers)). |
-| 130 | `view`: stopped by Ctrl+C, once what the report shows was kept for its next opening (a second at the most). `serve` and `controller`: a second Ctrl+C ended them at once. |
+| 130 | `view`: stopped by Ctrl+C, once what the report shows was kept for its next opening (a second at the most). `refresh`, `convert`, `run`, `import`, `merge`, `redact`, `render`, `export-pdf`, `new-project`, `test` and `vpax`: stopped by Ctrl+C; the files are as they were before the write that was stopped. `serve` and `controller`: a second Ctrl+C ended them at once. |
 
 Where a subcommand draws the line between them:
 
@@ -82,4 +87,4 @@ the engine's command ids; file names elsewhere.
 | fish | in `~/.config/fish/config.fish`: `bicraft-cli completions fish \| source` |
 | PowerShell | in `$PROFILE`: `bicraft-cli completions powershell \| Out-String \| Invoke-Expression` |
 
-The PowerShell script has not been tried yet; the others are tested in their shells.
+Each script is tested in its shell; for PowerShell that is version 7, not Windows PowerShell 5.1.

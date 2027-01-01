@@ -1668,6 +1668,13 @@ fn window_functions_walk_a_hundred_thousand_rows() {
         ("Window", "SUMX(WINDOW(1, ABS, 0, REL), [Sum of V])"),
         ("Wide", "AVERAGEX(WINDOW(-2000, REL, 0, REL), [Sum of V])"),
         ("Count", "COUNTROWS(WINDOW(1, ABS, 0, REL))"),
+        ("Before", "LOOKUP([Sum of V], [N], [N] - 1)"),
+        ("Least", "MINX(WINDOW(1, ABS, 0, REL), 5 - [Sum of V])"),
+        ("Greatest", "CALCULATE(MAX([Sum of V]), WINDOW(1, ABS, 0, REL))"),
+        ("Held", "CALCULATE(COUNTA([Sum of V]), WINDOW(1, ABS, 0, REL))"),
+        ("Top", "MAXX(WINDOW(1, ABS, 0, REL), [Sum of V])"),
+        ("Low", "MINX(WINDOW(-3000, REL, -1500, REL), [Sum of V])"),
+        ("Ahead", "MAXX(WINDOW(5, REL, -1, ABS), [Sum of V] * 2)"),
     ];
     let width = 2 + calcs.len();
     let mut names = vec![vec!["N".to_string()], vec!["Sum of V".to_string()]];
@@ -1714,6 +1721,16 @@ fn window_functions_walk_a_hundred_thousand_rows() {
         acc += x;
         running.push(acc);
     }
+    let mut most = v.clone();
+    for i in 1..N {
+        most[i] = most[i].max(most[i - 1]);
+    }
+    // those of the rows from each one on
+    let mut ahead = v.clone();
+    for i in (0..N - 1).rev() {
+        ahead[i] = ahead[i].max(ahead[i + 1]);
+    }
+    let least = |lo: usize, hi: usize| v[lo..=hi].iter().copied().fold(f64::INFINITY, f64::min);
     let mut distinct: Vec<u64> = v.iter().map(|x| *x as u64).collect();
     distinct.sort_unstable();
     distinct.dedup();
@@ -1727,6 +1744,8 @@ fn window_functions_walk_a_hundred_thousand_rows() {
     }
     let num = |x: &V| match x {
         V::Num(y) => *y,
+        // (no row before the first)
+        V::Blank => -1.0,
         other => panic!("{other:?}"),
     };
     // a sample of the rows, the last ones along the axis included
@@ -1739,6 +1758,14 @@ fn window_functions_walk_a_hundred_thousand_rows() {
             running[i],
             mean(i.saturating_sub(2000), i),
             (i + 1) as f64,
+            i.checked_sub(1).map_or(-1.0, |i| v[i]),
+            5.0 - most[i],
+            most[i],
+            (i + 1) as f64,
+            most[i],
+            i.checked_sub(1500)
+                .map_or(-1.0, |hi| least(i.saturating_sub(3000), hi)),
+            ahead.get(i + 5).map_or(-1.0, |x| x * 2.0),
         ];
         for (k, w) in want.iter().enumerate() {
             let x = num(&got[k][row]);
@@ -1750,6 +1777,62 @@ fn window_functions_walk_a_hundred_thousand_rows() {
             );
         }
     }
+}
+
+/// The index `LOOKUP` finds its rows with gives the rows that hold the values one by one, for fields of one kind or of several
+/// and for values of every kind; where it does not answer, the rows are read.
+#[test]
+fn rows_looked_up_are_those_that_hold_the_values() {
+    use super::{Matrix, V, found, lookup_eq};
+    let text = |t: &str| V::Text(t.to_string());
+    let texts = vec![
+        text("Bike"),
+        text("bike"),
+        text("2025"),
+        text(""),
+        text("é"),
+        V::Blank,
+    ];
+    let numbers = vec![
+        V::Num(0.0),
+        V::Num(-0.0),
+        V::Num(2025.0),
+        V::Cur(20_250_000),
+        V::Date(2025.0),
+        V::Blank,
+        V::Num(-1.5),
+    ];
+    let mut mixed = [texts.clone(), numbers.clone()].concat();
+    mixed.extend([V::Bool(true), V::Whole(9_007_199_254_740_993), V::Num(f64::NAN)]);
+    let mut answered = 0;
+    for (field, of_one_kind) in [(&texts, true), (&numbers, true), (&mixed, false)] {
+        let mut m = Matrix {
+            rows: vec![0, 1],
+            names: vec![vec!["A".into()], vec!["B".into()]],
+            ..Matrix::default()
+        };
+        let rows = (0..40).map(|i| vec![field[i % field.len()].clone(), texts[i / 7].clone()]);
+        m.add((2, 0, 0), rows.collect());
+        let level = &m.levels[&(2, 0, 0)];
+        let index = found::Found::of(&m.words, level, &[0, 1]);
+        assert_eq!(index.is_some(), of_one_kind);
+        let Some(index) = index else { continue };
+        for a in &mixed {
+            for b in &texts {
+                let Some(got) = index.rows(&[(0, a.clone()), (1, b.clone())]) else {
+                    continue;
+                };
+                let holds = |r: usize, f: usize, v: &V| lookup_eq(&m.words.value(level.cell(r, f)), v);
+                let want: Vec<u32> = (0..level.len())
+                    .filter(|r| holds(*r, 0, a) && holds(*r, 1, b))
+                    .map(|r| r as u32)
+                    .collect();
+                assert_eq!(got, want, "{a:?} {b:?}");
+                answered += usize::from(!want.is_empty());
+            }
+        }
+    }
+    assert!(answered > 20, "{answered}");
 }
 
 #[test]

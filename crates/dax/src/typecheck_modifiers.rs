@@ -24,6 +24,7 @@
 //!   `VALUES`/`DISTINCT`/`ALL`, used as a value where a group can see several values.
 
 use super::*;
+use bicraft_model::NameCase;
 
 /// The filter modifiers, by the rules they follow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,7 +221,7 @@ impl Checker<'_, '_> {
                 match a {
                     Expr::Str { .. } => break,
                     Expr::Column { .. } => {}
-                    Expr::Call { name, .. } if name.to_ascii_uppercase().starts_with("ROLLUP") => {}
+                    Expr::Call { name, .. } if name.name_key().starts_with("ROLLUP") => {}
                     _ => self.mark_slot(a, Slot::ScFilter),
                 }
             }
@@ -303,12 +304,12 @@ impl Checker<'_, '_> {
                 Some(c @ Expr::Column { .. }) => match self.model_column(c) {
                     Some((t, col)) => {
                         if let Some(g) = group.as_mut() {
-                            g.push((t.name.to_ascii_uppercase(), col.name.to_ascii_uppercase()));
+                            g.push((t.name.name_key(), col.name.name_key()));
                         }
                     }
                     None => group = None,
                 },
-                Some(Expr::Call { name, .. }) if name.to_ascii_uppercase().starts_with("ROLLUP") => {}
+                Some(Expr::Call { name, .. }) if name.name_key().starts_with("ROLLUP") => {}
                 Some(f) => filters.push(f),
                 None => {}
             }
@@ -366,8 +367,8 @@ impl Checker<'_, '_> {
             let Some((t, c)) = self.model_column(col) else {
                 continue;
             };
-            let key = (t.name.to_ascii_uppercase(), c.name.to_ascii_uppercase());
-            let up = name.to_ascii_uppercase();
+            let key = (t.name.name_key(), c.name.name_key());
+            let up = name.name_key();
             // ALL ignores the group's filters: every value of the column is visible.
             if up == "ALL" || !determined(model.model(), t, &key, group, narrowing) {
                 self.runtime_multiple(&up, t, c, *span);
@@ -400,7 +401,7 @@ impl Checker<'_, '_> {
         let Expr::Call { name, args, .. } = e else {
             return self.lineage(e);
         };
-        let up = name.to_ascii_uppercase();
+        let up = name.name_key();
         match up.as_str() {
             "ALL" | "ALLSELECTED" | "ALLNOBLANKROW" | "ALLEXCEPT" | "ALLCROSSFILTERED" | "REMOVEFILTERS" => {
                 None
@@ -412,7 +413,7 @@ impl Checker<'_, '_> {
                 let mut out = Vec::new();
                 for a in args.iter().skip(1) {
                     let (t, c) = self.model_column(a.as_ref()?)?;
-                    out.push((t.name.to_ascii_uppercase(), c.name.to_ascii_uppercase()));
+                    out.push((t.name.name_key(), c.name.name_key()));
                 }
                 Some(out)
             }
@@ -468,7 +469,7 @@ fn collect_table_values<'e>(
     let next = depth.saturating_add(1);
     match e {
         Expr::Call { name, args, .. } => {
-            let up = name.to_ascii_uppercase();
+            let up = name.name_key();
             if matches!(up.as_str(), "VALUES" | "DISTINCT" | "ALL")
                 && args.len() == 1
                 && matches!(args.first(), Some(Some(Expr::Column { variation: None, .. })))
@@ -493,13 +494,13 @@ fn collect_table_values<'e>(
         Expr::Var { bindings, body, .. } => {
             let depth_before = vars.len();
             for b in bindings {
-                vars.push((b.name.to_ascii_uppercase(), &b.value));
+                vars.push((b.name.name_key(), &b.value));
             }
             collect_table_values(body, vars, out, next);
             vars.truncate(depth_before);
         }
         Expr::Name { name, .. } => {
-            let up = name.to_ascii_uppercase();
+            let up = name.name_key();
             if let Some(pos) = vars.iter().rposition(|(n, _)| *n == up)
                 && let Some(&(_, value)) = vars.get(pos)
             {
@@ -529,7 +530,7 @@ fn determined(
     }
     let tu = &col.0;
     let two_way = model.relationships.iter().any(|r| {
-        let touches = r.from_table.eq_ignore_ascii_case(tu) || r.to_table.eq_ignore_ascii_case(tu);
+        let touches = r.from_table.same_name(tu) || r.to_table.same_name(tu);
         let both = r
             .cross_filtering_behavior
             .as_deref()
@@ -554,15 +555,14 @@ fn determined(
 /// A column whose values are unique in its table: marked as the table's key, the row number, or
 /// the one side of a relationship.
 fn is_key(model: &SemanticModel, t: &Table, column: &str) -> bool {
-    let Some(c) = t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column)) else {
+    let Some(c) = t.columns.iter().find(|c| c.name.same_name(column)) else {
         return false;
     };
     if c.is_row_number() || c.extra.get("isKey").and_then(|v| v.as_bool()) == Some(true) {
         return true;
     }
     model.relationships.iter().any(|r| {
-        let same =
-            |table: &str, col: &str| table.eq_ignore_ascii_case(&t.name) && col.eq_ignore_ascii_case(&c.name);
+        let same = |table: &str, col: &str| table.same_name(&t.name) && col.same_name(&c.name);
         let many = |card: &Option<String>| card.as_deref().is_some_and(|x| x.eq_ignore_ascii_case("many"));
         (same(&r.to_table, &r.to_column) && !many(&r.to_cardinality))
             || (same(&r.from_table, &r.from_column)

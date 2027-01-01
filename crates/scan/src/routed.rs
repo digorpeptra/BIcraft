@@ -1,6 +1,6 @@
 //! Scans whose sink reads tables by group that are larger than a cache: the rows go first to parts of
 //! consecutive groups, then a worker adds one part after the other, so that what it reads of the tables
-//! stays near (`docs/dev/storage-engine.md`, "Members through a bridge").
+//! stays near (`docs/dev/engine.md`, "Relationships and big dimensions").
 //! Role: group row (fast-path)
 //!
 //! Unlike [`super::scan_groups`], the parts share no range of the sink: each worker has a sink of its own for

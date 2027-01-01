@@ -1,0 +1,228 @@
+The renderer's stand-ins for Arial, Times New Roman, Courier New, Cambria and Georgia: fonts with
+the same advance widths, used when a visual asks for one of these and it is not installed. Glyph
+subsets made by `cargo xtask font-subset office SRC_DIR` (xtask/src/font_subset.rs: the files,
+SHA-256 and the Unicode ranges kept): glyphs renumbered; cmap of the kept characters only; post
+format 3; the GPOS kerning between the kept glyphs written as a kern table, other layout and
+hinting tables dropped; name table kept. Licence: SIL Open Font License 1.1, no Reserved Font
+Name. The OFL-*.txt files here are the packages' LICENSE_FONT files, unmodified.
+
+Arimo (Version 1.341), for Arial
+Upstream:  https://github.com/google/fonts, ofl/arimo, as static files in the npm package
+           @expo-google-fonts/arimo 0.4.3
+Archive:   https://registry.npmjs.org/@expo-google-fonts/arimo/-/arimo-0.4.3.tgz
+           SHA-256 5058cb6ac604e7cbb63354abc464f09c4b6e02089a3c896ee02fa38eba23ae34
+Licence:   OFL-Arimo.txt
+
+Arimo-Regular-subset.ttf: a glyph subset of 400Regular/Arimo_400Regular.ttf.
+Source:    318320 bytes, SHA-256 88cc899855d30f9c779b73c3319d0e077b098f927187aafce11ca029add707a6
+Subset:    SHA-256 2d1d1e6f1e0ad67bfb248c2758b50b6d806b15c20852c8cea5d4151f5c438861 (86316 bytes)
+Characters (762): U+0020-007E U+00A0-017F U+0192 U+01A0-01B0 U+0218-021B U+02C6-02C7 U+02D8-02DD
+           U+0370-0377 U+037A-037F U+0384-038A U+038C U+038E-03A1 U+03A3-045F
+           U+0490-0491 U+1EA0-1EF9 U+2010-2027 U+2030-203A U+2044 U+2070-2071
+           U+2074-2079 U+20A0-20BE U+2113 U+2116 U+2122 U+2126 U+212E U+2153-2154
+           U+215B-215E U+2212 U+FB01-FB02 U+FFFD
+
+Arimo-Bold-subset.ttf: a glyph subset of 700Bold/Arimo_700Bold.ttf.
+Source:    318844 bytes, SHA-256 ec96ac9fdd94766f66f6140c1375bf011577558f88d43f76b3b59307d2a6bca3
+Subset:    SHA-256 0032009525bb70c5815f7619864f99ff16cce667bd29f1f1f8e06547c7d3b98a (84892 bytes)
+Characters (762): U+0020-007E U+00A0-017F U+0192 U+01A0-01B0 U+0218-021B U+02C6-02C7 U+02D8-02DD
+           U+0370-0377 U+037A-037F U+0384-038A U+038C U+038E-03A1 U+03A3-045F
+           U+0490-0491 U+1EA0-1EF9 U+2010-2027 U+2030-203A U+2044 U+2070-2071
+           U+2074-2079 U+20A0-20BE U+2113 U+2116 U+2122 U+2126 U+212E U+2153-2154
+           U+215B-215E U+2212 U+FB01-FB02 U+FFFD
+
+Arimo-Italic-subset.ttf: a glyph subset of 400Regular_Italic/Arimo_400Regular_Italic.ttf.
+Source:    340984 bytes, SHA-256 6bd2c6a6fa87f4566cf0a92c5834884597acbd7be9719e550837865ac4167a42
+Subset:    SHA-256 69570ab78b9b50cdc10deea0a9e9415678a9ea1449233249a2f77718b915130f (92964 bytes)
+Characters (762): U+0020-007E U+00A0-017F U+0192 U+01A0-01B0 U+0218-021B U+02C6-02C7 U+02D8-02DD
+           U+0370-0377 U+037A-037F U+0384-038A U+038C U+038E-03A1 U+03A3-045F
+           U+0490-0491 U+1EA0-1EF9 U+2010-2027 U+2030-203A U+2044 U+2070-2071
+           U+2074-2079 U+20A0-20BE U+2113 U+2116 U+2122 U+2126 U+212E U+2153-2154
+           U+215B-215E U+2212 U+FB01-FB02 U+FFFD
+
+Arimo-BoldItalic-subset.ttf: a glyph subset of 700Bold_Italic/Arimo_700Bold_Italic.ttf.
+Source:    342368 bytes, SHA-256 b42b19c10bf5d526f00068303a643282c3df55a79c6fa2eea80b4a078a4a705a
+Subset:    SHA-256 d7d750690fb224edf068ecc085bd6842c74f53bb9904b1ba366fb73e31c6002e (90588 bytes)
+Characters (762): U+0020-007E U+00A0-017F U+0192 U+01A0-01B0 U+0218-021B U+02C6-02C7 U+02D8-02DD
+           U+0370-0377 U+037A-037F U+0384-038A U+038C U+038E-03A1 U+03A3-045F
+           U+0490-0491 U+1EA0-1EF9 U+2010-2027 U+2030-203A U+2044 U+2070-2071
+           U+2074-2079 U+20A0-20BE U+2113 U+2116 U+2122 U+2126 U+212E U+2153-2154
+           U+215B-215E U+2212 U+FB01-FB02 U+FFFD
+
+Tinos (Version 1.340), for Times New Roman
+Upstream:  https://github.com/google/fonts, ofl/tinos, as static files in the npm package
+           @expo-google-fonts/tinos 0.4.2
+Archive:   https://registry.npmjs.org/@expo-google-fonts/tinos/-/tinos-0.4.2.tgz
+           SHA-256 5ebc8f9f3ee14e9425b1a14391c713f8228be49a9127a21f60b06c482f4a844a
+Licence:   OFL-Tinos.txt
+
+Tinos-Regular-subset.ttf: a glyph subset of 400Regular/Tinos_400Regular.ttf.
+Source:    508752 bytes, SHA-256 924ef269e73da94c1803ff68877f5d998dd16605c5ffad82ee181034f8a1fffe
+Subset:    SHA-256 e850ee7679fdf68f313dd31e869f7d960b02fdb0308a2f82247853ee58f533a2 (120432 bytes)
+Characters (762): U+0020-007E U+00A0-017F U+0192 U+01A0-01B0 U+0218-021B U+02C6-02C7 U+02D8-02DD
+           U+0370-0377 U+037A-037F U+0384-038A U+038C U+038E-03A1 U+03A3-045F
+           U+0490-0491 U+1EA0-1EF9 U+2010-2027 U+2030-203A U+2044 U+2070-2071
+           U+2074-2079 U+20A0-20BE U+2113 U+2116 U+2122 U+2126 U+212E U+2153-2154
+           U+215B-215E U+2212 U+FB01-FB02 U+FFFD
+
+Tinos-Bold-subset.ttf: a glyph subset of 700Bold/Tinos_700Bold.ttf.
+Source:    583484 bytes, SHA-256 576a19b5dc026cafe6ae8fde4c849588dae6475cf5d912cebdf2827388c43ad9
+Subset:    SHA-256 9c3516676fe11f276244da3852678c6b72d881f2e1bbe881724eebcf22311f49 (130292 bytes)
+Characters (762): U+0020-007E U+00A0-017F U+0192 U+01A0-01B0 U+0218-021B U+02C6-02C7 U+02D8-02DD
+           U+0370-0377 U+037A-037F U+0384-038A U+038C U+038E-03A1 U+03A3-045F
+           U+0490-0491 U+1EA0-1EF9 U+2010-2027 U+2030-203A U+2044 U+2070-2071
+           U+2074-2079 U+20A0-20BE U+2113 U+2116 U+2122 U+2126 U+212E U+2153-2154
+           U+215B-215E U+2212 U+FB01-FB02 U+FFFD
+
+Tinos-Italic-subset.ttf: a glyph subset of 400Regular_Italic/Tinos_400Regular_Italic.ttf.
+Source:    549824 bytes, SHA-256 4a52de5bcf70e37bd71949f8a85302b75795a1943aedffbbee4f2db7744e1c81
+Subset:    SHA-256 3a578b101440068ccc58629b8199c38759fdc69871950ed97221b5817e3fccea (124544 bytes)
+Characters (762): U+0020-007E U+00A0-017F U+0192 U+01A0-01B0 U+0218-021B U+02C6-02C7 U+02D8-02DD
+           U+0370-0377 U+037A-037F U+0384-038A U+038C U+038E-03A1 U+03A3-045F
+           U+0490-0491 U+1EA0-1EF9 U+2010-2027 U+2030-203A U+2044 U+2070-2071
+           U+2074-2079 U+20A0-20BE U+2113 U+2116 U+2122 U+2126 U+212E U+2153-2154
+           U+215B-215E U+2212 U+FB01-FB02 U+FFFD
+
+Tinos-BoldItalic-subset.ttf: a glyph subset of 700Bold_Italic/Tinos_700Bold_Italic.ttf.
+Source:    563688 bytes, SHA-256 10c90ef7896d758923c06a1485d7824cdb457466da0bf7d42f81c5228931281b
+Subset:    SHA-256 c323d58e42e504b5906bc5e63a2bb59e9b72369e47ef6901c4b95ecfa56e8401 (129312 bytes)
+Characters (762): U+0020-007E U+00A0-017F U+0192 U+01A0-01B0 U+0218-021B U+02C6-02C7 U+02D8-02DD
+           U+0370-0377 U+037A-037F U+0384-038A U+038C U+038E-03A1 U+03A3-045F
+           U+0490-0491 U+1EA0-1EF9 U+2010-2027 U+2030-203A U+2044 U+2070-2071
+           U+2074-2079 U+20A0-20BE U+2113 U+2116 U+2122 U+2126 U+212E U+2153-2154
+           U+215B-215E U+2212 U+FB01-FB02 U+FFFD
+
+Cousine (Version 1.241), for Courier New
+Upstream:  https://github.com/google/fonts, ofl/cousine, as static files in the npm package
+           @expo-google-fonts/cousine 0.4.3
+Archive:   https://registry.npmjs.org/@expo-google-fonts/cousine/-/cousine-0.4.3.tgz
+           SHA-256 572f7f4282b3d972e21d4a976789c56d523b31b15bb972592083389f92151385
+Licence:   OFL-Cousine.txt
+
+Cousine-Regular-subset.ttf: a glyph subset of 400Regular/Cousine_400Regular.ttf.
+Source:    289556 bytes, SHA-256 ca2264d6750d6c47df703be4486361a37ab943d42de6ea2bf794b7c7af767799
+Subset:    SHA-256 051b2acbc43351298e07dd3d743773b84f8449c71d5f3a2dc824219fa614518b (83428 bytes)
+Characters (725): U+0020-007E U+00A0-017F U+0192 U+01A0-01B0 U+0218-021B U+02C6-02C7 U+02D8-02DD
+           U+0374-0375 U+037A-037E U+0384-038A U+038C U+038E-03A1 U+03A3-03CE
+           U+03D0-045F U+0490-0491 U+1EA0-1EF9 U+2012-2022 U+2026 U+2030 U+2032-2034
+           U+2039-203A U+2044 U+20A0-20B5 U+2113 U+2116 U+2122 U+2126 U+212E U+2153-2154
+           U+215B-215E U+2212 U+FB01-FB02
+
+Cousine-Bold-subset.ttf: a glyph subset of 700Bold/Cousine_700Bold.ttf.
+Source:    290500 bytes, SHA-256 f03c46c4bc5c0a3af4a1f4fbe5e3e16954581cced05cea20b3bffe12740d99d3
+Subset:    SHA-256 c4dab728efbf18e3157575c337eac47b178f2ac319aaf91e014311d59f442917 (84976 bytes)
+Characters (725): U+0020-007E U+00A0-017F U+0192 U+01A0-01B0 U+0218-021B U+02C6-02C7 U+02D8-02DD
+           U+0374-0375 U+037A-037E U+0384-038A U+038C U+038E-03A1 U+03A3-03CE
+           U+03D0-045F U+0490-0491 U+1EA0-1EF9 U+2012-2022 U+2026 U+2030 U+2032-2034
+           U+2039-203A U+2044 U+20A0-20B5 U+2113 U+2116 U+2122 U+2126 U+212E U+2153-2154
+           U+215B-215E U+2212 U+FB01-FB02
+
+Cousine-Italic-subset.ttf: a glyph subset of 400Regular_Italic/Cousine_400Regular_Italic.ttf.
+Source:    298680 bytes, SHA-256 f1626b7287db36af8ba2ff88840c82f121f4cbda8971fe3f717f975e9fd782a8
+Subset:    SHA-256 b00cf535f54f6c7cdb94ad27434e649d72b8d2cc1cff9d91675c7239e741015a (86684 bytes)
+Characters (725): U+0020-007E U+00A0-017F U+0192 U+01A0-01B0 U+0218-021B U+02C6-02C7 U+02D8-02DD
+           U+0374-0375 U+037A-037E U+0384-038A U+038C U+038E-03A1 U+03A3-03CE
+           U+03D0-045F U+0490-0491 U+1EA0-1EF9 U+2012-2022 U+2026 U+2030 U+2032-2034
+           U+2039-203A U+2044 U+20A0-20B5 U+2113 U+2116 U+2122 U+2126 U+212E U+2153-2154
+           U+215B-215E U+2212 U+FB01-FB02
+
+Cousine-BoldItalic-subset.ttf: a glyph subset of 700Bold_Italic/Cousine_700Bold_Italic.ttf.
+Source:    300160 bytes, SHA-256 acb798f3629cda0041fbd6234237cf549a1b932792f2a71b0986eb3e1382ed37
+Subset:    SHA-256 8007980d77ba44120d6c9bb176dc42b7922774576a1bbe82221532f7982c4cc0 (87740 bytes)
+Characters (725): U+0020-007E U+00A0-017F U+0192 U+01A0-01B0 U+0218-021B U+02C6-02C7 U+02D8-02DD
+           U+0374-0375 U+037A-037E U+0384-038A U+038C U+038E-03A1 U+03A3-03CE
+           U+03D0-045F U+0490-0491 U+1EA0-1EF9 U+2012-2022 U+2026 U+2030 U+2032-2034
+           U+2039-203A U+2044 U+20A0-20B5 U+2113 U+2116 U+2122 U+2126 U+212E U+2153-2154
+           U+215B-215E U+2212 U+FB01-FB02
+
+Caladea (Version 1.001), for Cambria
+Upstream:  https://github.com/google/fonts, ofl/caladea, as static files in the npm package
+           @expo-google-fonts/caladea 0.4.2
+Archive:   https://registry.npmjs.org/@expo-google-fonts/caladea/-/caladea-0.4.2.tgz
+           SHA-256 bf763c7e1bc826711ab0aa61abe50a67438c67d36c1b8fda8e68a4932da61948
+Licence:   OFL-Caladea.txt
+
+Caladea-Regular-subset.ttf: a glyph subset of 400Regular/Caladea_400Regular.ttf.
+Source:    77020 bytes, SHA-256 59faf27a90dee5c1b7813b12b26c725ea88adc1bfe37b0ac8e0b8b32a5732c2a
+Subset:    SHA-256 84556e8ab9c98060250b2fdab85593b99ff164337182a5731bd9cdc67ae673fc (62948 bytes)
+Characters (374): U+0020-007E U+00A0-0161 U+0164-017F U+0192 U+0218-021B U+02C6-02C7 U+02D8-02DD
+           U+1EBC-1EBD U+1EF2-1EF3 U+1EF8-1EF9 U+2013-2015 U+2017-201E U+2020-2022
+           U+2026 U+2030 U+2032-2033 U+2039-203A U+2044 U+2074 U+20A3-20A4 U+20A7 U+20AC
+           U+2113 U+2116 U+2122 U+2126 U+212E U+215B-215E U+2212 U+FB01-FB02
+
+Caladea-Bold-subset.ttf: a glyph subset of 700Bold/Caladea_700Bold.ttf.
+Source:    79648 bytes, SHA-256 11d1e1dc461d1e491b6a396d91934c3bb09d06a77cc3d21ad0b10346c39c3ec2
+Subset:    SHA-256 ec49a723269239c94774af7c82a045ccb929a778f1d34c4110c576be2e867b0a (64060 bytes)
+Characters (374): U+0020-007E U+00A0-0161 U+0164-017F U+0192 U+0218-021B U+02C6-02C7 U+02D8-02DD
+           U+1EBC-1EBD U+1EF2-1EF3 U+1EF8-1EF9 U+2013-2015 U+2017-201E U+2020-2022
+           U+2026 U+2030 U+2032-2033 U+2039-203A U+2044 U+2074 U+20A3-20A4 U+20A7 U+20AC
+           U+2113 U+2116 U+2122 U+2126 U+212E U+215B-215E U+2212 U+FB01-FB02
+
+Caladea-Italic-subset.ttf: a glyph subset of 400Regular_Italic/Caladea_400Regular_Italic.ttf.
+Source:    77336 bytes, SHA-256 669e65b265d40899b59d7f3531ca136b7e0fda80a3d1b5d47bbe7825be81fbe3
+Subset:    SHA-256 82187fc464b7fc408dbfa6e0b342aaff852d61bac2dfe68a5cd093d37097a4a0 (64920 bytes)
+Characters (369): U+0020-007E U+00A0-013B U+013D-0148 U+014A-0161 U+0164-017F U+0192 U+021A U+02C6-02C7
+           U+02D8-02DD U+1EBC-1EBD U+1EF2-1EF3 U+1EF8-1EF9 U+2013-2015 U+2017-201E
+           U+2020-2022 U+2026 U+2030 U+2032-2033 U+2039-203A U+2044 U+2074 U+20A3-20A4
+           U+20A7 U+20AC U+2113 U+2116 U+2122 U+2126 U+212E U+215B-215E U+2212
+           U+FB01-FB02
+
+Caladea-BoldItalic-subset.ttf: a glyph subset of 700Bold_Italic/Caladea_700Bold_Italic.ttf.
+Source:    78792 bytes, SHA-256 93d7c2003fe3fd8381cbd518af6cc2f4b510a37c7741c49a95893b6da8edbbc7
+Subset:    SHA-256 989cdf2e60430a10b88ef21a3e43bb139b4e1fddc3ec1a2ec560187ab81cdb73 (66880 bytes)
+Characters (369): U+0020-007E U+00A0-013B U+013D-0148 U+014A-0161 U+0164-017F U+0192 U+021A U+02C6-02C7
+           U+02D8-02DD U+1EBC-1EBD U+1EF2-1EF3 U+1EF8-1EF9 U+2013-2015 U+2017-201E
+           U+2020-2022 U+2026 U+2030 U+2032-2033 U+2039-203A U+2044 U+2074 U+20A3-20A4
+           U+20A7 U+20AC U+2113 U+2116 U+2122 U+2126 U+212E U+215B-215E U+2212
+           U+FB01-FB02
+
+Gelasio (Version 1.008), for Georgia
+Upstream:  https://github.com/google/fonts, ofl/gelasio, as static files in the npm package
+           @expo-google-fonts/gelasio 0.4.1
+Archive:   https://registry.npmjs.org/@expo-google-fonts/gelasio/-/gelasio-0.4.1.tgz
+           SHA-256 5335095e80bb23872f8e553e40dbe5a2d570286ad3af49b9675fd68c8a7d9d91
+Licence:   OFL-Gelasio.txt
+
+Gelasio-Regular-subset.ttf: a glyph subset of 400Regular/Gelasio_400Regular.ttf.
+Source:    105512 bytes, SHA-256 44aae47442ad39e623788930f38f1e702febcf094c284c5058bf49f7da23de9a
+Subset:    SHA-256 f76ce93b016d97588d815377d05665f33c5a4d9a05f7357dd44e21db27535416 (54204 bytes)
+Characters (506): U+0020-007E U+00A0-00AC U+00AE-0148 U+014A-017F U+0192 U+01A0-01A1 U+01A9 U+01AF-01B0
+           U+0218-021B U+02C6-02C7 U+02D8-02DD U+0391-0392 U+0394-0397 U+0399-039A
+           U+039C-039D U+039F U+03A1 U+03A3-03A5 U+03A7 U+03A9 U+03BC U+03C0 U+1EA0-1EF9
+           U+2010-2015 U+2018-201E U+2020-2022 U+2026 U+2030 U+2032-2033 U+2039-203A
+           U+2044 U+2070 U+2074-2079 U+20A1 U+20A3-20A4 U+20A6-20A7 U+20A9 U+20AB-20AD
+           U+20B1-20B2 U+20B4-20B5 U+20B8-20BA U+20BC-20BD U+2113 U+2116 U+2122 U+2126
+           U+212E U+2153-2154 U+215B-215E U+2212 U+FB01-FB02
+
+Gelasio-Bold-subset.ttf: a glyph subset of 700Bold/Gelasio_700Bold.ttf.
+Source:    105776 bytes, SHA-256 fade86eca52203e2ccaf9aee494aa4b0335589879738c47e9d92a53630696d10
+Subset:    SHA-256 dce58dfb12404077673f9e11b38157525caabad708ad87a28d597927813deb11 (54184 bytes)
+Characters (506): U+0020-007E U+00A0-00AC U+00AE-0148 U+014A-017F U+0192 U+01A0-01A1 U+01A9 U+01AF-01B0
+           U+0218-021B U+02C6-02C7 U+02D8-02DD U+0391-0392 U+0394-0397 U+0399-039A
+           U+039C-039D U+039F U+03A1 U+03A3-03A5 U+03A7 U+03A9 U+03BC U+03C0 U+1EA0-1EF9
+           U+2010-2015 U+2018-201E U+2020-2022 U+2026 U+2030 U+2032-2033 U+2039-203A
+           U+2044 U+2070 U+2074-2079 U+20A1 U+20A3-20A4 U+20A6-20A7 U+20A9 U+20AB-20AD
+           U+20B1-20B2 U+20B4-20B5 U+20B8-20BA U+20BC-20BD U+2113 U+2116 U+2122 U+2126
+           U+212E U+2153-2154 U+215B-215E U+2212 U+FB01-FB02
+
+Gelasio-Italic-subset.ttf: a glyph subset of 400Regular_Italic/Gelasio_400Regular_Italic.ttf.
+Source:    107376 bytes, SHA-256 2b24b3d41c06d030a31db6610454595775e572a2992d73171cab783407d202a8
+Subset:    SHA-256 5ac59b78c7342c744040f0aec3fc931adbcdefb29656d1d5ef963b8059d1544a (55944 bytes)
+Characters (506): U+0020-007E U+00A0-00AC U+00AE-0148 U+014A-017F U+0192 U+01A0-01A1 U+01A9 U+01AF-01B0
+           U+0218-021B U+02C6-02C7 U+02D8-02DD U+0391-0392 U+0394-0397 U+0399-039A
+           U+039C-039D U+039F U+03A1 U+03A3-03A5 U+03A7 U+03A9 U+03BC U+03C0 U+1EA0-1EF9
+           U+2010-2015 U+2018-201E U+2020-2022 U+2026 U+2030 U+2032-2033 U+2039-203A
+           U+2044 U+2070 U+2074-2079 U+20A1 U+20A3-20A4 U+20A6-20A7 U+20A9 U+20AB-20AD
+           U+20B1-20B2 U+20B4-20B5 U+20B8-20BA U+20BC-20BD U+2113 U+2116 U+2122 U+2126
+           U+212E U+2153-2154 U+215B-215E U+2212 U+FB01-FB02
+
+Gelasio-BoldItalic-subset.ttf: a glyph subset of 700Bold_Italic/Gelasio_700Bold_Italic.ttf.
+Source:    107452 bytes, SHA-256 24f1cb5cf5f765acc5d744a54a6c5dfe34723e58842f5b1b696716497e032852
+Subset:    SHA-256 238c2dc689a4e6b9e68b0e339f47e334d34261450673e67ef50294a91203e717 (55872 bytes)
+Characters (506): U+0020-007E U+00A0-00AC U+00AE-0148 U+014A-017F U+0192 U+01A0-01A1 U+01A9 U+01AF-01B0
+           U+0218-021B U+02C6-02C7 U+02D8-02DD U+0391-0392 U+0394-0397 U+0399-039A
+           U+039C-039D U+039F U+03A1 U+03A3-03A5 U+03A7 U+03A9 U+03BC U+03C0 U+1EA0-1EF9
+           U+2010-2015 U+2018-201E U+2020-2022 U+2026 U+2030 U+2032-2033 U+2039-203A
+           U+2044 U+2070 U+2074-2079 U+20A1 U+20A3-20A4 U+20A6-20A7 U+20A9 U+20AB-20AD
+           U+20B1-20B2 U+20B4-20B5 U+20B8-20BA U+20BC-20BD U+2113 U+2116 U+2122 U+2126
+           U+212E U+2153-2154 U+215B-215E U+2212 U+FB01-FB02

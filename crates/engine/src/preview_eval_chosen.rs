@@ -26,8 +26,8 @@ use super::super::columns::Ordered;
 use super::super::{Out, Ranked, SortKey, Total, compare_keys, order_spec, rank_classes, sort_key};
 use super::first::{deadline, first_batch};
 use super::{
-    ColId, Combos, Counted, Engine, FCtx, Fail, Field, Named, Planned, TabId, batch, doubted, row_of,
-    visual_time, visual_work,
+    ColId, Combos, Counted, Engine, FCtx, Fail, Field, Named, Planned, TabId, doubted, row_of, visual_time,
+    visual_work,
 };
 
 /// Cells evaluated at a time, where they are more.
@@ -243,7 +243,7 @@ pub(super) fn first_of(
 ) -> Result<Option<First>, Fail> {
     let n = eng.ctx.limits.rows_per_visual;
     let few = n == 0 || groups.is_empty() || candidates.len() <= n;
-    if !eng.ctx.limits.top_rows || every_row() || few || !batch::on() || eng.store.is_none() {
+    if !eng.ctx.limits.top_rows || every_row() || few {
         return Ok(None);
     }
     let of = Of { fields, base, groups };

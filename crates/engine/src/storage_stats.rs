@@ -8,6 +8,7 @@
 //! decompress in memory are streamed. How each figure is derived, and how it compares with the
 //! engine's storage DMVs, is in `docs/formats/vertipaq-stats.md`.
 
+use bicraft_model::NameCase;
 use std::collections::HashMap;
 
 use bicraft_sqlite::Value as Sql;
@@ -170,6 +171,9 @@ impl Storage {
     }
 }
 
+/// A backup in memory beside the bytes it was compressed to, as a multiple of these: more than most take.
+const EXPANDS: u64 = 8;
+
 /// The open file's stored backup, its statistics read.
 pub(crate) fn load(s: &Session) -> Result<Storage, String> {
     let want = |f: &bicraft_abf::FileEntry| f.path.to_ascii_lowercase().ends_with(".idfmeta");
@@ -190,6 +194,16 @@ pub(crate) fn load(s: &Session) -> Result<Storage, String> {
                 "the project has no .pbi/cache.abf (open it in Power BI Desktop and save, or \
                  save it from a PBIX with file.save_as, or pass cache_abf): no stored data",
             )?;
+            // decompressed whole where there is room for it, else read as it comes, which takes longer
+            let size = std::fs::metadata(&path)
+                .map_or(0, |m| m.len())
+                .saturating_mul(EXPANDS);
+            let size = usize::try_from(size).unwrap_or(usize::MAX);
+            let room = s.preview.memory_pool().reserve(bicraft_mem::Class::Io, size);
+            let limits = bicraft_pbix::DataModelLimits {
+                max_bytes: if room.is_ok() { limits.max_bytes } else { 0 },
+                ..limits
+            };
             (
                 crate::cache_abf::label(s),
                 bicraft_pbix::storage::read_file(&path, &want, &limits).map_err(|e| e.to_string())?,
@@ -672,7 +686,7 @@ pub(crate) fn storage_stats(s: &Session, params: &Value) -> Result<Value, String
     let with_row_number = opt_bool(params, "row_number")?.unwrap_or(false);
     let st = load(s)?;
     if let Some(name) = only
-        && !st.tables.iter().any(|t| t.name.eq_ignore_ascii_case(name))
+        && !st.tables.iter().any(|t| t.name.same_name(name))
     {
         return Err(format!("no stored table named '{name}'"));
     }
@@ -684,7 +698,7 @@ pub(crate) fn storage_stats(s: &Session, params: &Value) -> Result<Value, String
     let tables: Vec<Value> = st
         .tables
         .iter()
-        .filter(|t| only.is_none_or(|n| t.name.eq_ignore_ascii_case(n)))
+        .filter(|t| only.is_none_or(|n| t.name.same_name(n)))
         .map(|t| {
             let size = st.table_size(t);
             let mut v = json!({

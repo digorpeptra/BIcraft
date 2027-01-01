@@ -29,6 +29,8 @@ pub struct Combine {
     pub file: Option<String>,
     pub item: Option<String>,
     pub skip_errors: bool,
+    /// The columns only other files have are kept too.
+    pub all_columns: bool,
     pub reading: bool,
     /// The files there are to pick the example among, kept while another one is read.
     pub files: Vec<String>,
@@ -77,7 +79,7 @@ pub fn read(app: &mut App) {
     let Some(q) = e.queries.get(qi) else { return };
     let Some(Form::Combine(f)) = &e.form else { return };
     let mut p = json!({"expression": q.draft, "of": q.name, "after": e.step, "column": f.column,
-        "skip_errors": f.skip_errors, "names": e.queries.iter().map(|q| &q.name).collect::<Vec<_>>()});
+        "skip_errors": f.skip_errors, "all_columns": f.all_columns, "names": e.queries.iter().map(|q| &q.name).collect::<Vec<_>>()});
     if let Some(file) = &f.file {
         p["file"] = json!(file);
     }
@@ -144,7 +146,7 @@ fn within(files: &[String]) -> Vec<String> {
 
 /// The window's controls; true when the example must be read again.
 pub fn show(ui: &mut Ui, f: &mut Combine, l: Lang, t: &Tokens) -> bool {
-    let was = (f.file.clone(), f.item.clone(), f.skip_errors);
+    let was = (f.file.clone(), f.item.clone(), f.skip_errors, f.all_columns);
     ui.label(RichText::new(l.t("Combine files", "Combiner les fichiers")).font(theme::bold(13.0)));
     if !f.files.is_empty() {
         let shown = within(&f.files);
@@ -189,6 +191,16 @@ pub fn show(ui: &mut Ui, f: &mut Combine, l: Lang, t: &Tokens) -> bool {
         l.t("Skip files with errors", "Ignorer les fichiers avec des erreurs"),
     );
     ui.end_row();
+    if f.ready().is_some_and(|v| !names(v, "other_columns").is_empty()) || f.all_columns {
+        ui.checkbox(
+            &mut f.all_columns,
+            l.t(
+                "Keep the columns only other files have",
+                "Garder les colonnes que seuls d'autres fichiers ont",
+            ),
+        );
+        ui.end_row();
+    }
     if f.reading {
         ui.spinner();
         ui.label(l.t("Reading the example file…", "Lecture du fichier d'exemple…"));
@@ -199,15 +211,15 @@ pub fn show(ui: &mut Ui, f: &mut Combine, l: Lang, t: &Tokens) -> bool {
             ui.end_row();
             ui.label(
                 RichText::new(l.t(
-                    "Every file is read as this one: a column only another file has is left out. The query Transform Sample File holds the steps to change.",
-                    "Chaque fichier est lu comme celui-ci : une colonne qu'un autre fichier est seul à avoir est laissée de côté. La requête Transform Sample File contient les étapes à modifier.",
+                    "Every file is read as this one. The query Transform Sample File holds the steps to change.",
+                    "Chaque fichier est lu comme celui-ci. La requête Transform Sample File contient les étapes à modifier.",
                 ))
                 .color(t.text_dim),
             );
             let said = v.get("warnings").and_then(Value::as_array).into_iter().flatten();
             for w in said.filter_map(|w| w.get("message").and_then(Value::as_str)) {
                 ui.end_row();
-                let text = format!("⚠ {}", clip(w, 400));
+                let text = format!("⚠ {}", clip(&crate::engine_words::said(l, w), 400));
                 let r = ui.label(RichText::new(&text).color(t.warn));
                 crate::keyboard::live_region(ui.ctx(), r.id, &text);
             }
@@ -220,7 +232,7 @@ pub fn show(ui: &mut Ui, f: &mut Combine, l: Lang, t: &Tokens) -> bool {
         None => {}
     }
     ui.end_row();
-    was != (f.file.clone(), f.item.clone(), f.skip_errors)
+    was != (f.file.clone(), f.item.clone(), f.skip_errors, f.all_columns)
 }
 
 /// The first rows of the example.

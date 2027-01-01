@@ -14,12 +14,15 @@
 //! Chinese and Korean ([`families`]); other scripts have their own families; then any upright face
 //! with the glyph.
 //!
+//! Bold text is asked for apart ([`Ask::bold`]): its face is the bold one of the same families where
+//! there is one; until it comes, and where there is none, the regular face draws it.
+//!
 //! Font files are hostile input: larger than 64 MB, unreadable, without an outline for the
 //! character, or with an outline that panics the reader, they are skipped.
 //!
 //! Role: find font
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -57,6 +60,8 @@ pub struct Ask {
     pub chars: Vec<char>,
     /// Culture names, the most wanted first (`ja-JP`, `fr`).
     pub languages: Vec<String>,
+    /// For bold text.
+    pub bold: bool,
     /// Which languages were set when it was taken ([`Fallback::set_languages`]).
     round: u64,
 }
@@ -67,9 +72,27 @@ impl Ask {
         Ask {
             chars,
             languages,
+            bold: false,
             round: 0,
         }
     }
+
+    /// The same for bold text, or for regular text.
+    #[must_use]
+    pub fn for_bold(mut self, bold: bool) -> Ask {
+        self.bold = bold;
+        self
+    }
+
+    /// The weight looked for.
+    fn weight(&self) -> u16 {
+        if self.bold { 700 } else { 400 }
+    }
+}
+
+/// Whether text of `weight` takes the bold faces.
+pub fn is_bold(weight: u16) -> bool {
+    weight >= 600
 }
 
 /// The faces found for an [`Ask`], each with the characters it is for, and others it has.
@@ -80,9 +103,10 @@ struct State {
     languages: Vec<String>,
     round: u64,
     faces: Vec<Arc<FoundFace>>,
-    /// The face of each character looked for; `None`: no face has it.
-    answers: HashMap<char, Option<usize>>,
-    wanted: BTreeSet<char>,
+    /// The face of each character looked for, regular and bold (`true`); `None`: no face has it.
+    answers: HashMap<(bool, char), Option<usize>>,
+    /// Regular ones first: they stand in for the bold ones.
+    wanted: BTreeSet<(bool, char)>,
     asked: bool,
     generation: u64,
     /// Characters no face was found for since [`Fallback::unresolved`] was read.
@@ -133,7 +157,7 @@ impl Fallback {
         s.round = s.round.wrapping_add(1);
         s.asked = false;
         let known = s.answers.len();
-        s.answers.retain(|c, _| !is_cjk(*c));
+        s.answers.retain(|(_, c), _| !is_cjk(*c));
         if s.answers.len() == known {
             return;
         }
@@ -154,35 +178,49 @@ impl Fallback {
         s.generation = s.generation.wrapping_add(1);
     }
 
-    /// The face for `c`, when one was found; a character not looked for yet becomes wanted.
-    pub fn face(&self, c: char) -> Option<Arc<FoundFace>> {
+    /// The face for `c` in regular or `bold` text, when one was found; a character not looked for yet
+    /// becomes wanted. Without a bold face, or until it comes, the regular one.
+    pub fn face(&self, c: char, bold: bool) -> Option<Arc<FoundFace>> {
         let mut s = self.lock();
-        match s.answers.get(&c) {
-            Some(a) => a.and_then(|i| s.faces.get(i)).cloned(),
-            None => {
-                if s.answers.len() < MAX_ANSWERS && s.wanted.len() < MAX_ANSWERS {
-                    s.wanted.insert(c);
+        let mut regular_too = bold;
+        loop {
+            let key = (bold && regular_too, c);
+            match s.answers.get(&key) {
+                Some(Some(i)) => return s.faces.get(*i).cloned(),
+                Some(None) => {}
+                None => {
+                    if s.answers.len() < MAX_ANSWERS && s.wanted.len() < MAX_ANSWERS {
+                        s.wanted.insert(key);
+                    }
                 }
-                None
             }
+            if !regular_too {
+                return None;
+            }
+            regular_too = false;
         }
     }
 
-    /// The faces found so far, those of Chinese characters first: the order in which a text that
-    /// takes the first face with a glyph makes the choice of [`Fallback::face`].
-    pub fn faces(&self) -> Vec<Arc<FoundFace>> {
+    /// The faces found so far for regular or `bold` text, those of Chinese characters first: the
+    /// order in which a text that takes the first face with a glyph makes the choice of
+    /// [`Fallback::face`]. Those of the other weight come last.
+    pub fn faces(&self, bold: bool) -> Vec<Arc<FoundFace>> {
         let s = self.lock();
-        let cjk: HashSet<usize> = s
-            .answers
-            .iter()
-            .filter(|(c, _)| is_cjk(**c))
-            .filter_map(|(_, a)| *a)
+        // for each face, the best reason to take it
+        let mut rank: HashMap<usize, u8> = HashMap::new();
+        for ((b, c), face) in &s.answers {
+            let Some(i) = face else { continue };
+            let r = u8::from(*b != bold) * 2 + u8::from(!is_cjk(*c));
+            let best = rank.entry(*i).or_insert(r);
+            *best = r.min(*best);
+        }
+        let mut order: Vec<(u8, usize)> = (0..s.faces.len())
+            .map(|i| (rank.get(&i).copied().unwrap_or(u8::MAX), i))
             .collect();
-        let (first, rest): (Vec<_>, Vec<_>) = s.faces.iter().enumerate().partition(|(i, _)| cjk.contains(i));
-        first
+        order.sort_unstable();
+        order
             .into_iter()
-            .chain(rest)
-            .map(|(_, f)| Arc::clone(f))
+            .filter_map(|(_, i)| s.faces.get(i).cloned())
             .collect()
     }
 
@@ -191,21 +229,29 @@ impl Fallback {
         self.lock().generation
     }
 
-    /// The characters wanted since the last answer (at most [`MAX_ASKED`]), for the caller to look
-    /// for; `None` when there is none, or while an earlier ask has no answer.
+    /// The characters wanted since the last answer (at most [`MAX_ASKED`], of one weight), for the
+    /// caller to look for; `None` when there is none, or while an earlier ask has no answer.
     pub fn take(&self) -> Option<Ask> {
         let mut s = self.lock();
         if s.asked || s.wanted.is_empty() {
             return None;
         }
-        let chars: Vec<char> = s.wanted.iter().copied().take(MAX_ASKED).collect();
+        let bold = s.wanted.first().is_some_and(|(bold, _)| *bold);
+        let chars: Vec<char> = s
+            .wanted
+            .iter()
+            .take_while(|(b, _)| *b == bold)
+            .map(|(_, c)| *c)
+            .take(MAX_ASKED)
+            .collect();
         for c in &chars {
-            s.wanted.remove(c);
+            s.wanted.remove(&(bold, *c));
         }
         s.asked = true;
         Some(Ask {
             chars,
             languages: s.languages.clone(),
+            bold,
             round: s.round,
         })
     }
@@ -243,15 +289,19 @@ impl Fallback {
             };
             for c in chars {
                 // a face may bring more than was asked (a whole script, from the server)
-                if left.remove(&c) || (s.answers.len() < MAX_ANSWERS && !s.answers.contains_key(&c)) {
-                    s.answers.insert(c, Some(place));
-                    s.wanted.remove(&c);
+                let key = (ask.bold, c);
+                if left.remove(&c) || (s.answers.len() < MAX_ANSWERS && !s.answers.contains_key(&key)) {
+                    s.answers.insert(key, Some(place));
+                    s.wanted.remove(&key);
                 }
             }
         }
         for c in left {
-            s.answers.insert(c, None);
-            s.unresolved.insert(c);
+            s.answers.insert((ask.bold, c), None);
+            // (bold text takes the regular face, whose own answer says when there is none)
+            if !ask.bold {
+                s.unresolved.insert(c);
+            }
         }
         s.generation = s.generation.wrapping_add(1);
     }
@@ -352,6 +402,7 @@ const JAPANESE: &[&str] = &[
     "hiragino sans",
     "hiragino kaku gothic pron",
     "ipaexgothic",
+    "ipapgothic",
     "ipagothic",
     "vl gothic",
     "ms gothic",
@@ -415,19 +466,27 @@ const OTHER: &[&str] = &[
     "noto sans symbols2",
 ];
 
-/// The families to try for `c`, best first, for the languages wanted (culture names).
-fn families(c: char, languages: &[String]) -> Vec<&'static str> {
-    let of = |l: Cjk| match l {
+/// The families that write Chinese characters, kana and hangul, in the order the languages (culture
+/// names, the most wanted first) ask for.
+pub(crate) fn cjk_families(languages: &[String]) -> impl Iterator<Item = &'static str> {
+    language_order(languages)
+        .into_iter()
+        .flat_map(|l| families_of(l).iter().copied())
+}
+
+fn families_of(l: Cjk) -> &'static [&'static str] {
+    match l {
         Cjk::Simplified => SIMPLIFIED,
         Cjk::Traditional => TRADITIONAL,
         Cjk::Japanese => JAPANESE,
         Cjk::Korean => KOREAN,
-    };
+    }
+}
+
+/// The families to try for `c`, best first, for the languages wanted (culture names).
+fn families(c: char, languages: &[String]) -> Vec<&'static str> {
     if is_cjk(c) {
-        return language_order(languages)
-            .into_iter()
-            .flat_map(|l| of(l).iter().copied())
-            .collect();
+        return cjk_families(languages).collect();
     }
     match u32::from(c) {
         _ if is_hangul(c) => KOREAN,
@@ -443,6 +502,7 @@ fn families(c: char, languages: &[String]) -> Vec<&'static str> {
 /// The faces of one search: its files are read and checked at most once each.
 struct Search<'a> {
     entries: &'a [FaceEntry],
+    weight: u16,
     usable: fn(&FoundFace, char) -> bool,
     read: HashMap<usize, Option<(Arc<FoundFace>, LoadedFace)>>,
     bytes: usize,
@@ -463,14 +523,14 @@ impl Search<'_> {
             .then(|| Arc::clone(face))
     }
 
-    /// The upright faces of `family`, the closest to the regular weight first.
+    /// The upright faces of `family`, the closest to the weight looked for first.
     fn family(&self, family: &str) -> Vec<usize> {
         let mut out: Vec<(u32, usize)> = self
             .entries
             .iter()
             .enumerate()
             .filter(|(_, e)| !e.italic && e.families.iter().any(|f| f == family))
-            .map(|(i, e)| (fonts::weight_distance(400, e.weight), i))
+            .map(|(i, e)| (fonts::weight_distance(self.weight, e.weight), i))
             .collect();
         out.sort_unstable();
         out.into_iter().map(|(_, i)| i).collect()
@@ -502,6 +562,7 @@ pub(crate) fn search_for(
     }
     let mut s = Search {
         entries: &entries,
+        weight: ask.weight(),
         usable,
         read: HashMap::new(),
         bytes: 0,
@@ -524,12 +585,12 @@ pub(crate) fn search_for(
             None => left.push(c),
         }
     }
-    // then any upright face whose character map has the character, the regular ones first
+    // then any upright face whose character map has the character, the closest weights first
     let mut others: Vec<(u32, usize)> = entries
         .iter()
         .enumerate()
         .filter(|(_, e)| !e.italic)
-        .map(|(i, e)| (fonts::weight_distance(400, e.weight), i))
+        .map(|(i, e)| (fonts::weight_distance(ask.weight(), e.weight), i))
         .collect();
     others.sort_unstable();
     for (_, i) in others.into_iter().take(MAX_PROBED) {
@@ -546,6 +607,29 @@ pub(crate) fn search_for(
                 give(face, c);
             }
         }
+    }
+    // the faces the program holds and the browser app leaves out of its download
+    let mut held = fonts::BUNDLED_SCRIPTS.to_vec();
+    held.sort_by_key(|(_, _, weight)| fonts::weight_distance(ask.weight(), *weight));
+    for (family, bytes, weight) in held {
+        if left.is_empty() {
+            break;
+        }
+        let face = Arc::new(FoundFace {
+            name: format!("{family} {weight}"),
+            data: Arc::new(bytes.to_vec()),
+            index: 0,
+        });
+        let Some(loaded) = LoadedFace::new(Arc::clone(&face.data), 0) else {
+            continue;
+        };
+        left.retain(|c| {
+            let has = usable(&face, *c) && loaded.draws(*c);
+            if has {
+                give(Arc::clone(&face), *c);
+            }
+            !has
+        });
     }
     answer
 }
@@ -685,7 +769,79 @@ mod tests {
         }
         // no family known for Hebrew is there: any face with the letter
         assert_eq!(chosen(&dir, ALEF, &["he-IL"]).as_deref(), Some("a-other.ttf"));
-        assert_eq!(chosen(&dir, '\u{e01}', &["th-TH"]), None);
+        assert_eq!(chosen(&dir, '\u{e81}', &["lo-LA"]), None);
+    }
+
+    /// The same face said to be bold (its `OS/2` weight).
+    fn heavy(mut font: Vec<u8>) -> Vec<u8> {
+        let count = usize::from(u16::from_be_bytes([font[4], font[5]]));
+        let record = (0..count).map(|i| 12 + 16 * i);
+        let os2 = record.into_iter().find(|r| &font[*r..r + 4] == b"OS/2").unwrap();
+        let at = u32::from_be_bytes(font[os2 + 8..os2 + 12].try_into().unwrap()) as usize;
+        font[at + 4..at + 6].copy_from_slice(&700u16.to_be_bytes());
+        font
+    }
+
+    /// Bold text is drawn by the bold face of the family, and by the regular one until it comes.
+    #[test]
+    fn bold_text_takes_the_bold_face_of_the_family() {
+        let dir = Dir::new(
+            "bold",
+            &[
+                ("regular.ttf", face("Yu Gothic UI", &[ZHONG, ALEF], 'i')),
+                ("z-bold.ttf", heavy(face("Yu Gothic UI", &[ZHONG, ALEF], 'W'))),
+            ],
+        );
+        let faces = Fallback::new();
+        let book = FontBook::bundled_only().with_fallback(Arc::clone(&faces));
+        let (regular, bold) = (
+            Font::new("Segoe UI", 20.0),
+            Font::new("Segoe UI", 20.0).weight(700),
+        );
+        for text in [ZHONG, ALEF].map(String::from) {
+            book.measure(&bold, &text);
+            let mut wide = Vec::new();
+            while let Some(ask) = faces.take() {
+                let answer = search(&ask, std::slice::from_ref(&dir.path), false);
+                faces.provide(&ask, answer);
+                wide.push((ask.bold, book.measure(&bold, &text)));
+            }
+            let [(false, stand_in), (true, own)] = wide[..] else {
+                panic!("the regular face, then the bold one: {wide:?}");
+            };
+            assert_eq!(stand_in, book.measure(&regular, &text));
+            assert!(own > stand_in, "{own} {stand_in}");
+        }
+        assert_ne!(faces.faces(true)[0].name, faces.faces(false)[0].name);
+        assert!(faces.unresolved().is_empty() && book.missing_glyphs().is_empty());
+    }
+
+    /// Thai is drawn without any font installed, its marks over their letter, in regular and bold.
+    #[test]
+    fn thai_needs_no_font_of_the_computer() {
+        let book = FontBook::bundled_only();
+        let text = "ยอดขายที่เพิ่มขึ้น";
+        let font = Font::new("Segoe UI", 20.0);
+        let (regular, bold) = (
+            book.measure(&font, text),
+            book.measure(&font.clone().weight(700), text),
+        );
+        assert!(book.missing_glyphs().is_empty());
+        assert!(bold > regular, "{bold} {regular}");
+        assert_eq!(
+            book.measure(&font, "ที่"),
+            book.measure(&font, "ท"),
+            "marks take no room"
+        );
+        // the app's own text and the browser's server find the same faces by looking for them
+        for weight in [false, true] {
+            let ask = ask('\u{e01}', &[]).for_bold(weight);
+            let [(face, _)] = search(&ask, &[], false).try_into().unwrap();
+            assert!(
+                face.name.ends_with(if weight { "700" } else { "400" }),
+                "{face:?}"
+            );
+        }
     }
 
     #[test]
@@ -771,27 +927,27 @@ mod tests {
         let faces = Fallback::new();
         faces.set_languages(&["zh-CN", "fr"]);
         for c in [ZHONG, ALEF] {
-            assert!(faces.face(c).is_none());
+            assert!(faces.face(c, false).is_none());
         }
         let asked = faces.take().unwrap();
         let (sc, he) = (found("sc", vec![1]), found("he", vec![2]));
         faces.provide(&asked, vec![(sc, vec![ZHONG]), (he, vec![ALEF])]);
-        assert_eq!(faces.face(ZHONG).unwrap().name, "sc");
+        assert_eq!(faces.face(ZHONG, false).unwrap().name, "sc");
         // the same order of Chinese characters: nothing to look for
         let before = faces.generation();
         faces.set_languages(&["de-DE", "zh-CN"]);
         assert_eq!(faces.generation(), before);
         faces.set_languages(&["ja-JP", "fr"]);
         assert_ne!(faces.generation(), before);
-        assert!(faces.face(ZHONG).is_none());
+        assert!(faces.face(ZHONG, false).is_none());
         assert_eq!(
-            faces.face(ALEF).unwrap().name,
+            faces.face(ALEF, false).unwrap().name,
             "he",
             "other scripts keep their face"
         );
         // an answer to the languages of before comes too late
         faces.provide(&asked, vec![(found("late", vec![3]), vec![ZHONG])]);
-        assert!(faces.face(ZHONG).is_none());
+        assert!(faces.face(ZHONG, false).is_none());
         assert_eq!(faces.take().unwrap().chars, [ZHONG]);
     }
 
@@ -800,7 +956,7 @@ mod tests {
         let faces = Fallback::new();
         let chars = [ZHONG, ALEF, '\u{e01}'];
         for c in chars {
-            faces.face(c);
+            faces.face(c, false);
         }
         let asked = faces.take().unwrap();
         let half = MAX_BYTES / 2;
@@ -810,8 +966,8 @@ mod tests {
             .map(|(i, c)| (found(&i.to_string(), vec![0; half]), vec![*c]))
             .collect();
         faces.provide(&asked, answer);
-        let held: usize = faces.faces().iter().map(|f| f.data.len()).sum();
-        assert!(held <= MAX_BYTES && !faces.faces().is_empty(), "{held}");
+        let held: usize = faces.faces(false).iter().map(|f| f.data.len()).sum();
+        assert!(held <= MAX_BYTES && !faces.faces(false).is_empty(), "{held}");
         assert_eq!(
             faces.unresolved(),
             ['\u{e01}'],

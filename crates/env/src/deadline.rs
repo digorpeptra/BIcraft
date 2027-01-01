@@ -192,6 +192,43 @@ pub fn wait() -> Option<Duration> {
     }
 }
 
+/// What `ask` answers, asked by a thread of its own (`thread`, its name) where this one's work may end before the answer
+/// comes: nobody waits for it then, `ask` is told so by its argument (`false`), and what it answers still is given to `late`,
+/// who undoes what it began elsewhere.
+pub fn asked<T: Send + 'static>(
+    thread: &str,
+    ask: impl FnOnce(&dyn Fn() -> bool) -> T + Send + 'static,
+    late: impl FnOnce(T) + Send + 'static,
+) -> io::Result<T> {
+    use std::sync::mpsc::{RecvTimeoutError, SendError, sync_channel};
+    if !may_end() {
+        return Ok(ask(&|| true));
+    }
+    check()?;
+    // (given from hand to hand: an answer is either taken here or known not to be)
+    let (give, answer) = sync_channel(0);
+    let gone = Arc::new(AtomicBool::new(false));
+    let left = Arc::clone(&gone);
+    crate::threads::let_go(std::thread::Builder::new().name(thread.into()), move || {
+        let first = ask(&|| !left.load(Ordering::Relaxed));
+        if let Err(SendError(first)) = give.send(first) {
+            late(first);
+        }
+    })?;
+    loop {
+        match answer.recv_timeout(LOOK_EVERY) {
+            Ok(first) => return Ok(first),
+            Err(RecvTimeoutError::Timeout) => {
+                if let Err(e) = check() {
+                    gone.store(true, Ordering::Relaxed);
+                    return Err(e);
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => return Err(io::Error::other("the request ended")),
+        }
+    }
+}
+
 /// Waits for `time`, or less when the work is to end.
 pub fn sleep(time: Duration) {
     let begun = Instant::now();
