@@ -119,10 +119,12 @@ pub(super) fn map(src: &ColData, dst: &ColData, keys: &TextStorage) -> Option<Ve
             |of_src, of_dst| at(a.0, of_src as usize) == at(b.0, of_dst as usize),
         );
     }
-    let cased = keys.by_bytes()?;
     if ![src, dst].iter().all(|v| v.in_place()) {
         return None;
     }
+    let Some(cased) = keys.by_bytes() else {
+        return in_language(src, dst, keys);
+    };
     let tag = |texts: &Values, code: usize| texts.text_in_place(code).map(|text| text_tag(text.as_bytes()));
     let same = |of_src: u32, of_dst: u32| {
         let (a, b) = (
@@ -139,6 +141,32 @@ pub(super) fn map(src: &ColData, dst: &ColData, keys: &TextStorage) -> Option<Ve
         (dst.len(), |code: usize| tag(dst, code)),
         same,
     )
+}
+
+/// [`map`] of texts that a language tells apart; `None` too: the letters of some do not tell it.
+fn in_language(src: &Values, dst: &Values, keys: &TextStorage) -> Option<Vec<u32>> {
+    let lost = AtomicBool::new(false);
+    let tag = |texts: &Values, code: usize| {
+        let text = texts.text_in_place(code)?;
+        let hash = keys.letters_hash(text);
+        if hash.is_none() {
+            lost.store(true, Relaxed);
+        }
+        hash.map(|hash| (hash >> 32) as u32)
+    };
+    let same = |of_src: u32, of_dst: u32| {
+        let (a, b) = (
+            src.text_in_place(of_src as usize),
+            dst.text_in_place(of_dst as usize),
+        );
+        a.zip(b).is_some_and(|(a, b)| a == b || keys.equivalent(a, b))
+    };
+    let made = first_of(
+        (src.len(), |code: usize| tag(src, code)),
+        (dst.len(), |code: usize| tag(dst, code)),
+        same,
+    );
+    made.filter(|_| !lost.into_inner())
 }
 
 /// The numbers of the codes from 1 on, all of them whole numbers or all amounts.

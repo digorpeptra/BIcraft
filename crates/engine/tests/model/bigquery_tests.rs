@@ -160,7 +160,7 @@ fn bigquery_from_get_data_to_refresh() {
         json!({"kind": "bigquery", "clear": true}),
     );
     assert_eq!(c["cleared"], true, "{c}");
-    assert!(!s.bigquery_credentials.has());
+    assert!(!s.bigquery_credentials.google.has());
 }
 
 /// `BillingProject` and a project of its own: the Navigator lists that project alone, writes the
@@ -258,7 +258,7 @@ fn bigquery_entra_exchanges_the_entra_token_for_get_data() {
     assert_eq!(c["server"], "GoogleBigQueryAad", "{c}");
     assert!(!c.to_string().contains(ENTRA) && !format!("{:?}", s.bigquery_credentials).contains(ENTRA));
     assert!(
-        !s.bigquery_credentials.has(),
+        !s.bigquery_credentials.google.has(),
         "the Entra token is not the Google one"
     );
 
@@ -317,5 +317,5 @@ fn bigquery_entra_exchanges_the_entra_token_for_get_data() {
         json!({"kind": "bigquery", "server": "GoogleBigQueryAad", "clear": true}),
     );
     assert_eq!(c["cleared"], true, "{c}");
-    assert!(!s.bigquery_credentials.has_entra());
+    assert!(!s.bigquery_credentials.entra.has());
 }

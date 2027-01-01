@@ -157,7 +157,7 @@ fn template_list_lists_every_template_in_each_language() {
             .execute_shared("template.list", &json!({"lang": lang}), None)
             .unwrap();
         let list = v["templates"].as_array().unwrap();
-        assert_eq!(list.len(), 15, "{lang}");
+        assert_eq!(list.len(), 20, "{lang}");
         let categories: Vec<&str> = v["categories"]
             .as_array()
             .unwrap()

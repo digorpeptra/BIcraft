@@ -605,7 +605,11 @@ struct Reader<'p> {
 impl Reader<'_> {
     fn fill(&self, at: usize, buf: &mut [u8]) -> Result<(), String> {
         let offset = self.offset.saturating_add(at as u64);
-        self.file.read_exact_at(offset, buf).map_err(|e| e.to_string())
+        self.file.read_exact_at(offset, buf).map_err(|e| match e.kind() {
+            // (it held the whole part when it was opened: another program is writing it)
+            std::io::ErrorKind::UnexpectedEof => changed(),
+            _ => e.to_string(),
+        })
     }
 
     /// Fills `buf` with whole pieces from `first` on, each compared with what it was, or noted.
@@ -997,6 +1001,27 @@ mod tests {
         write(&other);
         read(&file, 5 * PIECE..6 * PIECE).unwrap();
         assert!(file.answerable(false).is_err());
+    }
+
+    /// Another program that writes the file empties it first: a read then says that it changed.
+    #[test]
+    fn a_file_cut_while_it_is_read_is_one_that_changed() {
+        let dir = TempDir::new("part-cut");
+        let path = dir.join("p.pbix");
+        let (_, part) = left(&path, 5 * PIECE);
+        let file = FilePart::open_as(&part, ALWAYS, None).unwrap();
+        let reader = file.0.open().unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(PIECE as u64)
+            .unwrap();
+        let mut buf = vec![0; PIECE];
+        // (by its path, where the system tells it)
+        let why = reader.checked(3 * PIECE, &mut buf).unwrap_err();
+        assert!(why.contains("changed since it was opened"), "{why}");
+        drop(reader);
     }
 
     /// The file is not there while a save replaces it: that is no finding, and the check goes on after it.

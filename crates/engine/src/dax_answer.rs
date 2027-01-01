@@ -23,6 +23,17 @@ impl Answer {
     }
 }
 
+/// `value` with its `rows`, held apart as text, back in it.
+pub(crate) fn with_rows(mut value: Value, rows: &[Vec<u8>]) -> Value {
+    let results = value.get_mut("results").and_then(Value::as_array_mut);
+    for (r, rows) in results.into_iter().flatten().zip(rows) {
+        if let (Some(r), Ok(rows)) = (r.get_mut("rows"), serde_json::from_slice(rows)) {
+            *r = rows;
+        }
+    }
+    value
+}
+
 /// The compact JSON text of a command's result, the `rows` of its `results` taken from `rows` when
 /// they were held apart ([`Answer`]).
 pub(crate) fn text_of(value: &Value, rows: &[Vec<u8>]) -> Result<String, String> {

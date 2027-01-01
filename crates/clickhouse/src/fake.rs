@@ -77,6 +77,8 @@ pub struct Script {
     pub user: String,
     pub password: String,
     pub answer: Answer,
+    /// A setting this server is too old for: a request that names it is refused.
+    pub unknown_setting: Option<&'static str>,
 }
 
 impl Script {
@@ -85,6 +87,7 @@ impl Script {
             user: user.into(),
             password: password.into(),
             answer,
+            unknown_setting: None,
         }
     }
 }
@@ -189,7 +192,18 @@ fn serve(conn: TcpStream, script: &Script, seen: &Mutex<Seen>) -> std::io::Resul
                 s.queries.push(sql.clone());
             }
         });
-        let reply = if ok {
+        let refused = script
+            .unknown_setting
+            .filter(|s| target.contains(&format!("&{s}=")));
+        let reply = if let Some(s) = refused {
+            Reply::error(
+                115,
+                "UNKNOWN_SETTING",
+                &format!(
+                    "Setting {s} is neither a builtin setting nor started with the prefix 'SQL_' registered for user-defined settings"
+                ),
+            )
+        } else if ok {
             (script.answer)(&sql)
         } else {
             Reply::error(

@@ -22,8 +22,8 @@ use crate::m::value::{
 pub(crate) static FUNCS: &[Builtin] = &[
     b("Type.AddTableKey", 3, 3, add_table_key),
     b("Type.ClosedRecord", 1, 1, closed_record),
-    b("Type.ForFunction", 2, 2, for_function),
-    b("Type.ForRecord", 2, 2, for_record),
+    b("Type.ForFunction", 2, 2, for_function).with(Meta::Whole),
+    b("Type.ForRecord", 2, 2, for_record).with(Meta::Whole),
     b("Type.FunctionParameters", 1, 1, function_parameters).with(Meta::Items(&[])),
     b(
         "Type.FunctionRequiredParameters",
@@ -59,6 +59,14 @@ pub(super) fn type_arg(v: &Value) -> Res<MType> {
     match v {
         Value::Type(t) => Ok((**t).clone()),
         other => conv_err(other, "Type"),
+    }
+}
+
+/// A type argument that becomes a part of another type, which keeps its metadata.
+fn part_arg(v: &Value) -> Res<MType> {
+    match v.as_type_part() {
+        Some(t) => Ok(t),
+        None => type_arg(v.plain()),
     }
 }
 
@@ -201,20 +209,24 @@ fn record_fields(_: &mut Interp, a: &[Value]) -> Res<Value> {
 
 /// `Type.ForRecord(fields, open)`: `fields` maps each name to `[Type = …, Optional = …]`.
 fn for_record(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    let fields = record(arg(a, 0))?.clone();
-    let open = match arg(a, 1) {
+    let fields = record(&arg(a, 0).woven())?.clone();
+    let open = match arg(a, 1).plain() {
         Value::Logical(b) => *b,
         other => return conv_err(other, "Logical"),
     };
     let mut out = Vec::with_capacity(fields.names.len());
     let mut optional = Vec::new();
     for (n, v) in fields.names.iter().zip(fields.values.iter()) {
-        let spec = record(&v.clone().check()?)?.clone();
+        let spec = record(&v.clone().check()?.woven())?.clone();
         let Some(ty) = spec.get("Type") else {
             return expr_err(format!("The field '{n}' needs a Type."));
         };
-        let ty = type_arg(&ty.clone().check()?)?;
-        match spec.get("Optional").map(|o| o.clone().check()).transpose()? {
+        let ty = part_arg(&ty.clone().check()?)?;
+        match spec
+            .get("Optional")
+            .map(|o| o.clone().bare().check())
+            .transpose()?
+        {
             Some(Value::Logical(true)) => optional.push(n.clone()),
             Some(Value::Logical(false)) => {}
             Some(other) => return conv_err(&other, "Logical"),
@@ -278,14 +290,14 @@ fn function_return(_: &mut Interp, a: &[Value]) -> Res<Value> {
 /// `Type.ForFunction([ReturnType = …, Parameters = [name = type, …]], min)`: the first `min`
 /// parameters are required, the others optional.
 fn for_function(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    let sig = record(arg(a, 0))?.clone();
+    let sig = record(&arg(a, 0).woven())?.clone();
     let field = |name: &str| match sig.get(name) {
         Some(v) => v.clone().check(),
         None => expr_err(format!("The signature needs a {name} field.")),
     };
-    let returns = type_arg(&field("ReturnType")?)?;
-    let params = record(&field("Parameters")?)?.clone();
-    let min = count(arg(a, 1))?;
+    let returns = part_arg(&field("ReturnType")?)?;
+    let params = record(&field("Parameters")?.woven())?.clone();
+    let min = count(arg(a, 1).plain())?;
     if min > params.names.len() {
         return expr_err(format!(
             "The function type has {} parameters, fewer than the {min} required.",
@@ -294,7 +306,7 @@ fn for_function(_: &mut Interp, a: &[Value]) -> Res<Value> {
     }
     let mut out = Vec::with_capacity(params.names.len());
     for (i, (n, v)) in params.names.iter().zip(params.values.iter()).enumerate() {
-        out.push((n.clone(), type_arg(&v.clone().check()?)?, i >= min));
+        out.push((n.clone(), part_arg(&v.clone().check()?)?, i >= min));
     }
     Ok(Value::ty(MType::function(FnSig { params: out, returns })))
 }

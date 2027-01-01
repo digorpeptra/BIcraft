@@ -60,6 +60,16 @@ pub trait Dialect {
     fn scope(&mut self, columns: &[RemoteColumn]) {
         let _ = columns;
     }
+    /// What `write` writes in this dialect where the columns in scope are `columns`, those of a table that a condition
+    /// names within ([`Pred::Among`]); `None`: this dialect writes none.
+    fn scoped(
+        &mut self,
+        columns: &[RemoteColumn],
+        write: &mut dyn FnMut(&mut dyn Dialect) -> Result<String, String>,
+    ) -> Option<Result<String, String>> {
+        let _ = (columns, write);
+        None
+    }
     /// `comparison`, the order comparison `op` of `column` with a constant, as it keeps the rows
     /// M keeps: a dialect whose order puts a value that is no number after every number adds a
     /// condition.
@@ -104,6 +114,23 @@ pub trait Dialect {
     fn decimal_key(&self, key: String) -> String {
         key
     }
+    /// What follows `SELECT` in a statement cut to its first `limit` rows after `skip`: nothing, the
+    /// cut being at its end ([`Dialect::cut`]).
+    fn top(&self, limit: Option<u64>, skip: u64) -> String {
+        let _ = (limit, skip);
+        String::new()
+    }
+    /// The end of a statement cut to its first `limit` rows after `skip`, `sorted` when an `ORDER BY`
+    /// is before it: ` LIMIT n OFFSET m`, or nothing.
+    fn cut(&self, limit: Option<u64>, skip: u64, sorted: bool) -> String {
+        let _ = sorted;
+        match (limit, skip) {
+            (None, 0) => String::new(),
+            (Some(n), 0) => format!(" LIMIT {n}"),
+            // (MySQL has no `OFFSET` without a `LIMIT`)
+            (n, skip) => format!(" LIMIT {} OFFSET {skip}", n.unwrap_or(i64::MAX as u64)),
+        }
+    }
     /// A table's (or a schema's) quoted path: its names quoted and joined with `.`.
     fn path(&self, names: &[String]) -> String {
         names.iter().map(|n| self.ident(n)).collect::<Vec<_>>().join(".")
@@ -140,6 +167,27 @@ pub fn predicate<D: Dialect + ?Sized>(d: &mut D, p: &Pred) -> Result<String, Str
             predicate(c, pred)?
         }
         Pred::Not(p) => format!("CASE WHEN {} THEN 0 ELSE 1 END = 1", predicate(d, p)?),
+        Pred::Among {
+            column,
+            table,
+            key,
+            columns,
+            filter,
+        } => {
+            // (each name inside is one of the table's own columns, so none is taken for one outside)
+            let rows = d
+                .scoped(columns, &mut |d| {
+                    let mut kept = Vec::with_capacity(filter.len());
+                    for p in filter {
+                        kept.push(predicate(d, p)?);
+                    }
+                    let when = if kept.is_empty() { "" } else { " WHERE " };
+                    let kept = kept.join(" AND ");
+                    Ok(format!("SELECT {} FROM {table}{when}{kept}", d.ident(key)))
+                })
+                .ok_or("this source takes no condition on the rows of another table")??;
+            format!("{} IN ({rows})", d.ident(column))
+        }
         Pred::AnyCase {
             column,
             values,
@@ -343,16 +391,6 @@ fn joined_table<D: Dialect + ?Sized>(
         d.ident(&format!("bicraft_join{i}")),
     );
     Ok((table, on.join(" AND ")))
-}
-
-/// ` LIMIT n OFFSET m` of a query's [`RemoteQuery::limit`] and [`RemoteQuery::skip`], or nothing.
-fn cut(q: &RemoteQuery) -> String {
-    match (q.limit, q.skip) {
-        (None, 0) => String::new(),
-        (Some(n), 0) => format!(" LIMIT {n}"),
-        // (MySQL has no `OFFSET` without a `LIMIT`)
-        (n, skip) => format!(" LIMIT {} OFFSET {skip}", n.unwrap_or(i64::MAX as u64)),
-    }
 }
 
 /// The columns the rows of `q` have, `columns` being those of its table and `joined` its joined
@@ -635,12 +673,13 @@ fn of_groups<D: Dialect + ?Sized>(
         .map(|n| d.ident(n))
         .collect();
     Ok(format!(
-        "SELECT {} FROM ({groups}) AS {}{}{}{}",
+        "SELECT {}{} FROM ({groups}) AS {}{}{}{}",
+        d.top(q.limit, q.skip),
         items.join(", "),
         d.ident("bicraft_groups"),
         where_clause(d, &q.having, true)?,
         order_by(d, &q.sort, asc, desc),
-        cut(q),
+        d.cut(q.limit, q.skip, !q.sort.is_empty()),
     ))
 }
 
@@ -766,7 +805,8 @@ pub fn select_limit<D: Dialect + ?Sized>(
         list.extend(added.iter().map(|c| d.selected(&c.name)));
     }
     let mut sql = format!(
-        "SELECT {} FROM {from}",
+        "SELECT {}{} FROM {from}",
+        d.top(q.limit, q.skip),
         if list.is_empty() {
             "*".to_string()
         } else {
@@ -775,15 +815,16 @@ pub fn select_limit<D: Dialect + ?Sized>(
     );
     sql.push_str(&filtered(d)?);
     sql.push_str(&order_by(d, &q.sort, asc, desc));
-    sql.push_str(&cut(q));
+    sql.push_str(&d.cut(q.limit, q.skip, !q.sort.is_empty()));
     Ok(sql)
 }
 
 /// `SELECT … FROM path [LEFT JOIN …] [WHERE …] [GROUP BY … | LIMIT n]` of a statement API, whose
 /// tables are named by their path ([`Dialect::path`]) and whose constants the dialect binds, in
 /// the order of the text: the select list's first (a grouping's, written by `group_list`, which
-/// may bind the texts of its row expressions), then the joins', then the filter's. A join's
-/// filter is not flattened. A grouping's keys are among `columns` ([`group_by`]).
+/// may bind the texts of its row expressions), then the joins', then the filter's, then those of the
+/// conditions on the groups ([`RemoteQuery::having`]). A join's filter is not flattened. A grouping's keys
+/// are among `columns` ([`group_by`]).
 pub fn select_bound<D: Dialect + ?Sized>(
     d: &mut D,
     q: &RemoteQuery,
@@ -829,6 +870,7 @@ pub fn select_bound<D: Dialect + ?Sized>(
     sql.push_str(&where_clause(d, &q.filter, true)?);
     if let Some(g) = &q.group {
         sql.push_str(&group_by(d, &g.keys, columns, "COUNT(*)"));
+        return of_groups(d, q, g, sql, ("ASC NULLS FIRST", "DESC NULLS LAST"));
     } else if let Some(n) = q.limit {
         sql.push_str(&format!(" LIMIT {n}"));
     }

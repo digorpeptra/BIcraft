@@ -5,7 +5,7 @@
 //!
 //! Role: parse value type
 
-use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue};
+use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue, ticks_below};
 
 use crate::cli::ColumnDesc;
 use crate::thrift::{Fields, Val};
@@ -220,13 +220,15 @@ fn value(ty: RemoteType, v: &Values<'_>, i: usize) -> Result<RemoteValue, String
                     RemoteValue::Date { year, month, day }
                 }
                 RemoteType::DateTime => {
-                    let (year, month, day, millis) = timestamp(&text(raw))?;
+                    let t = text(raw);
+                    let (year, month, day, millis) = timestamp(&t)?;
                     RemoteValue::DateTime {
                         year,
                         month,
                         day,
                         millis,
                     }
+                    .finer(ticks_below(&t))
                 }
                 RemoteType::Text => RemoteValue::Text(text(raw)),
                 _ => return Err("text values in a column of another type".into()),

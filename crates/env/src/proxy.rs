@@ -46,11 +46,19 @@ impl std::fmt::Debug for Login {
     }
 }
 
-/// A proxy, spoken to in HTTP (RFC 9110, 9.3.6: `CONNECT`).
+/// A proxy spoken to in SOCKS 5 (RFC 1928).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Socks {
+    /// The proxy finds the names (`socks5h://`), or this machine does (`socks5://`), as curl writes it.
+    pub finds_names: bool,
+}
+
+/// A proxy, spoken to in HTTP (RFC 9110, 9.3.6: `CONNECT`) unless it is a SOCKS one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Proxy {
     /// Whether the connection to the proxy itself is TLS (`https://`).
     pub tls: bool,
+    pub socks: Option<Socks>,
     /// Its host, an IPv6 address without brackets.
     pub host: String,
     pub port: u16,
@@ -60,7 +68,7 @@ pub struct Proxy {
 }
 
 impl Proxy {
-    /// A proxy written `[http://|https://][user:password@]host[:port]`, percent-encoded as in a URL;
+    /// A proxy written `[http://|https://|socks5://|socks5h://][user:password@]host[:port]`, percent-encoded as in a URL;
     /// the port is 1080 without one (443 for `https`), as curl's. The error never quotes the text.
     pub fn parse(text: &str, setting: &str) -> Result<Proxy, String> {
         let bad = |why: &str| {
@@ -68,21 +76,27 @@ impl Proxy {
         };
         let text = text.trim();
         let (scheme, rest) = text.split_once("://").unwrap_or(("http", text));
-        let tls = match scheme.to_ascii_lowercase().as_str() {
-            "http" => false,
-            "https" => true,
+        let (tls, socks) = match scheme.to_ascii_lowercase().as_str() {
+            "http" => (false, None),
+            "https" => (true, None),
+            "socks5" => (false, Some(Socks { finds_names: false })),
+            "socks5h" => (false, Some(Socks { finds_names: true })),
             s if s.starts_with("socks") => {
-                return Err(bad("BIcraft speaks to HTTP proxies, not to SOCKS ones"));
+                return Err(bad(
+                    "of the SOCKS proxies, BIcraft speaks to version 5 (socks5:// or socks5h://)",
+                ));
             }
-            _ => return Err(bad("not an http or https proxy")),
+            _ => return Err(bad("not an http, https or socks5 proxy")),
         };
         let rest = rest.split(['/', '?', '#']).next().unwrap_or_default();
         let (login, at) = match rest.rsplit_once('@') {
             None => (None, rest),
             Some((who, at)) => {
                 let (user, password) = who.split_once(':').unwrap_or((who, ""));
-                let text =
-                    |s: &str| percent_decoded(s).ok_or_else(|| bad("the user or password is not readable"));
+                let text = |s: &str| {
+                    crate::encode::unpercent_strict(s)
+                        .ok_or_else(|| bad("the user or password is not readable"))
+                };
                 (
                     Some(Login {
                         user: text(user)?,
@@ -126,6 +140,7 @@ impl Proxy {
         }
         Ok(Proxy {
             tls,
+            socks,
             host: host.to_ascii_lowercase(),
             port,
             login,
@@ -144,7 +159,13 @@ impl Proxy {
 
     /// Its address as [`Proxy::parse`] reads it, without the sign-in.
     pub fn address(&self) -> String {
-        format!("http{}://{}", if self.tls { "s" } else { "" }, self.at())
+        let scheme = match (self.socks, self.tls) {
+            (Some(Socks { finds_names: true }), _) => "socks5h",
+            (Some(_), _) => "socks5",
+            (None, true) => "https",
+            (None, false) => "http",
+        };
+        format!("{scheme}://{}", self.at())
     }
 }
 
@@ -157,20 +178,6 @@ pub fn check_login(l: &Login) -> Result<(), &'static str> {
         return Err("the user name or the password has a control character");
     }
     Ok(())
-}
-
-fn percent_decoded(s: &str) -> Option<String> {
-    let mut out = Vec::with_capacity(s.len());
-    let mut bytes = s.bytes();
-    while let Some(b) = bytes.next() {
-        if b != b'%' {
-            out.push(b);
-            continue;
-        }
-        let hex = |b: u8| char::from(b).to_digit(16).and_then(|d| u8::try_from(d).ok());
-        out.push((hex(bytes.next()?)? << 4) | hex(bytes.next()?)?);
-    }
-    String::from_utf8(out).ok()
 }
 
 /// The sign-in that [`USER`] and [`PASSWORD`] hold.
@@ -509,12 +516,15 @@ mod tests {
             Proxy::parse("[2001:db8::1]:8080", "t").unwrap().at(),
             "[2001:db8::1]:8080"
         );
+        for kept in ["socks5://h:1080", "socks5h://h:9", "http://h:3128"] {
+            assert_eq!(Proxy::parse(kept, "t").unwrap().address(), kept);
+        }
     }
 
     #[test]
     fn a_setting_that_cannot_be_read_is_an_error_without_the_password() {
         for bad in [
-            "socks5://u:hunter2@h:1080",
+            "socks4://u:hunter2@h:1080",
             "ftp://u:hunter2@h",
             "http://u:hunter2@",
             "http://u:hunter2@h:0",

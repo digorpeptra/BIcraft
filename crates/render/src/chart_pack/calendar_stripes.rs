@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
-use super::{SCALED, Scale, faint, months_of, names_in, shade, year_label, year_start};
+use super::{SCALED, Scale, faint, months_of, names_in, scale_key, shade, year_label, year_start};
 use crate::chart_pack::{Out, PAD, est, opt_color, text, title_before};
 use crate::inks::Ink;
 use crate::look::{Look, dim, mix, part, text_w};
@@ -91,6 +91,10 @@ pub(super) fn layout(out: &mut Out, s: &Stripes<'_>, days: &HashMap<i64, (f64, u
     let gaps = years
         .iter()
         .any(|(_, _, z0, z1)| (*z0..=*z1).any(|z| !days.contains_key(&z)));
+    if s.show_legend {
+        let dash = gaps.then_some(missing.as_str());
+        scale_key(out, lk, &scale, s.place, s.lang, &tg, dash);
+    }
     let rowed = s.show_legend && h >= SCALED && (side == 0.0 || gaps);
     let row = if rowed { tg.set.size + 13.0 } else { 0.0 };
     let above = rowed && side == 0.0 && s.place != "Bottom";
@@ -149,7 +153,10 @@ pub(super) fn layout(out: &mut Out, s: &Stripes<'_>, days: &HashMap<i64, (f64, u
                 } else {
                     0.0
                 };
-            let stroke = |y: f64, high: f64| lk.tile(x(z), y, wide, high, &c, 0.0, false);
+            let stroke = |y: f64, high: f64| {
+                lk.tile(x(z), y, wide, high, &c, 0.0, false)
+                    .marked(crate::identity::Mark::Flow)
+            };
             out.hit(r as i64, json!({"day": z, "value": v}));
             let Some(parts) = s.parts else {
                 out.prims.push(stroke(t, high_band).inked(Ink::Rise(at)));

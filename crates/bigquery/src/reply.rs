@@ -22,7 +22,12 @@ pub const MAX_TOKEN: usize = 4096;
 pub const MAX_COLUMNS: usize = 10_000;
 
 pub(crate) fn protocol(message: impl Into<String>) -> ConnectError {
-    ConnectError::new(ConnectErrorKind::Network, format!("BigQuery: {}", message.into()))
+    bicraft_data::wire::protocol("BigQuery", message)
+}
+
+/// A limit met on this side, or what the connector does not do: `message` says it whole.
+pub(crate) fn stopped(message: impl Into<String>) -> ConnectError {
+    bicraft_data::wire::stopped("BigQuery", message)
 }
 
 /// A response's JSON object.
@@ -129,7 +134,7 @@ pub fn page(mut v: Value) -> Result<Page, ConnectError> {
         Some(s) => {
             let fields = types::fields(s).map_err(protocol)?;
             if fields.len() > MAX_COLUMNS {
-                return Err(protocol(format!("more than {MAX_COLUMNS} columns")));
+                return Err(stopped(format!("more than {MAX_COLUMNS} columns")));
             }
             Some(fields)
         }

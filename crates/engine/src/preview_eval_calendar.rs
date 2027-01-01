@@ -7,8 +7,8 @@
 //! `DATESINPERIOD` with calendars) and the DAX reference pages of the functions (`DATEADD` and
 //! its `extension`/`truncation` parameters, `DATESINPERIOD` and its `endbehavior`,
 //! `DATESBETWEEN`, `PARALLELPERIOD`, `SAMEPERIODLASTYEAR`, the `*WEEK`/`*WTD` functions).
-//! The rules kept (`docs/formats/dax-functions.md`, "Added on 2026-11-25" and "Calendar-based
-//! time intelligence"):
+//! The rules kept (`docs/formats/dax-functions.md`, "Calendar-based time
+//! intelligence"):
 //! - A calendar is metadata on a table (`calendars` in TMSL, `calendar` in TMDL): column groups,
 //!   each a time unit (`year`, `weekOfYear`, `date`…) with a primary column and associated
 //!   columns, or a group of time-related columns without a unit.
@@ -50,15 +50,14 @@
 //!   (`PREVIOUSDAY(PREVIOUSMONTH(Cal))`) is an error, as the page's considerations say they
 //!   cannot be nested; its alternative, the inner one as a `CALCULATETABLE` filter, works.
 
+use bicraft_model::NameCase;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bicraft_dax::ast::Expr;
 
 use super::super::Fail;
 use super::tables::sort_cmp;
-use super::{
-    ArgEff, ColId, Engine, Scope, TCol, Tab, TabId, V, arg, dax_error, keyword, need, num, shift_of,
-};
+use super::{ColId, Engine, TCol, Tab, TabId, V, arg, dax_error, keyword, need, num, shift_of};
 
 /// Category sets that identify a day, a week, a month, a quarter and a year, in the page's
 /// order (semesters after them), as TMSL time units in lower case.
@@ -510,7 +509,7 @@ impl Engine<'_, '_> {
             let Some(cal) = cals.iter().find(|c| {
                 c.get("name")
                     .and_then(|n| n.as_str())
-                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                    .is_some_and(|n| n.same_name(name))
             }) else {
                 continue;
             };
@@ -707,20 +706,6 @@ impl Engine<'_, '_> {
             .collect()
     }
 
-    /// The rows of the calendar's table visible in the context of `s` (after context transition).
-    fn cal_visible(&mut self, up: &str, cal: &Calendar, s: &Scope) -> Result<Vec<u32>, Fail> {
-        let mut fc = if s.rc.is_empty() {
-            s.fc.child()
-        } else {
-            self.transitioned(s.fc, s.rc)?
-        };
-        let others = self.cal_unread(up, cal);
-        if !others.is_empty() {
-            self.remove_cols(&mut fc.filters, &others)?;
-        }
-        self.visible_rows(&fc, cal.table)
-    }
-
     /// The positions of the rows `visible` of a calendar's table.
     fn cal_selection(rows: &CalRows, visible: &[u32]) -> Vec<u32> {
         let mut out: Vec<u32> = visible
@@ -820,29 +805,6 @@ impl Engine<'_, '_> {
             }
         }
         Ok(Tab::tuples(cols.into_iter().map(TCol::of).collect(), sorted))
-    }
-
-    /// A calendar function `up(calendar, …)` (one of [`takes_calendar`]): its table, and whether
-    /// it shifts laterally only (`DATEADD`, `SAMEPERIODLASTYEAR`).
-    pub(super) fn calendar_table(
-        &mut self,
-        up: &str,
-        cal: &Calendar,
-        args: &[Option<Expr>],
-        s: &Scope,
-    ) -> Result<(Tab, bool), Fail> {
-        let mut given = Vec::new();
-        for i in 1..3 {
-            given.push(match arg(args, i) {
-                Some(e) if cal_value(up, i) => self.scalar(e, s)?,
-                _ => V::Blank,
-            });
-        }
-        let visible = match cal_reads(up) {
-            true => self.cal_visible(up, cal, s)?,
-            false => Vec::new(),
-        };
-        self.calendar_rows(up, cal, args, &given, &visible)
     }
 
     /// [`Engine::calendar_table`] for the values `given` of the arguments after the calendar ([`cal_value`]), and the rows
@@ -1057,98 +1019,6 @@ impl Engine<'_, '_> {
         Ok((self.cal_result(cal, &rows, &picked, fixed)?, fixed))
     }
 
-    /// A calendar function as a filter argument of `CALCULATE` (or `CALCULATETABLE`): the
-    /// filters on the calendar's tagged columns removed, then its rows set. `Ok(false)` when
-    /// `e` is not a calendar function call.
-    pub(super) fn calendar_filter(
-        &mut self,
-        e: &Expr,
-        s: &Scope,
-        keep: bool,
-        out: &mut Vec<ArgEff>,
-    ) -> Result<bool, Fail> {
-        let Expr::Call { name, args, .. } = e else {
-            return Ok(false);
-        };
-        let up = name.to_ascii_uppercase();
-        if !takes_calendar(&up) {
-            return Ok(false);
-        }
-        let Some(cal) = arg(args, 0).and_then(|a| self.calendar_of(a)) else {
-            return Ok(false);
-        };
-        let (tab, fixed) = self.calendar_table(&up, &cal, args, s)?;
-        let filters = self.tab_filters(s.fc, &tab)?;
-        out.push(ArgEff::Remove(if fixed { cal.categorized } else { cal.tagged }));
-        out.push(ArgEff::Set {
-            filters,
-            keep,
-            also_remove: Vec::new(),
-        });
-        Ok(true)
-    }
-
-    /// `TOTALWTD`/`TOTALMTD`/`TOTALQTD`/`TOTALYTD(expression, calendar [, filter])`.
-    pub(super) fn calendar_total(
-        &mut self,
-        up: &str,
-        cal: &Calendar,
-        args: &[Option<Expr>],
-        s: &Scope,
-    ) -> Result<V, Fail> {
-        let body = need(args, 0, up)?;
-        if arg(args, 3).is_some() {
-            return dax_error(format!(
-                "{up}() takes at most 3 arguments with a calendar (a year-end date only with a date column)"
-            ));
-        }
-        let dates_fn = format!("DATES{}", up.get(5..).unwrap_or("YTD"));
-        let (dates, _) = self.calendar_table(&dates_fn, cal, args.get(1..2).unwrap_or_default(), s)?;
-        let filters: Vec<&Expr> = arg(args, 2).into_iter().collect();
-        let fc = self.calc_ctx_removing(&filters, vec![dates], Some(cal.tagged.clone()), s)?;
-        let inner = Scope {
-            fc: &fc,
-            rc: &[],
-            ..*s
-        };
-        self.scalar(body, &inner)
-    }
-
-    /// `OPENINGBALANCE*`/`CLOSINGBALANCE*(expression, calendar [, filter])`.
-    pub(super) fn calendar_balance(
-        &mut self,
-        up: &str,
-        cal: &Calendar,
-        args: &[Option<Expr>],
-        s: &Scope,
-    ) -> Result<V, Fail> {
-        let body = need(args, 0, up)?;
-        if arg(args, 3).is_some() {
-            return dax_error(format!("{up}() takes at most 3 arguments with a calendar"));
-        }
-        let dc = self.cal_date(up, cal)?;
-        // the days of the current context (after context transition)
-        let codes = if s.rc.is_empty() {
-            self.values_codes(s.fc, dc, false)?
-        } else {
-            let fc = self.transitioned(s.fc, s.rc)?;
-            self.values_codes(&fc, dc, false)?
-        };
-        let mut held = Vec::with_capacity(codes.len());
-        for code in codes {
-            held.push(self.value_of_code(dc, code)?);
-        }
-        let dates = self.balance_dates(up, cal, &held)?;
-        let filters: Vec<&Expr> = arg(args, 2).into_iter().collect();
-        let fc = self.calc_ctx_removing(&filters, vec![dates], Some(cal.tagged.clone()), s)?;
-        let inner = Scope {
-            fc: &fc,
-            rc: &[],
-            ..*s
-        };
-        self.scalar(body, &inner)
-    }
-
     /// The column of the days of a calendar a balance is asked over.
     pub(super) fn cal_date(&self, up: &str, cal: &Calendar) -> Result<ColId, Fail> {
         self.period_keys(cal, name_unit(up), up)?;
@@ -1209,3 +1079,7 @@ impl Engine<'_, '_> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "preview_eval_calendar_judge.rs"]
+mod judge;

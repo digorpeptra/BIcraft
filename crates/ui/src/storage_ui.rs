@@ -76,10 +76,8 @@ pub fn composite(model: &Value) -> bool {
 /// they stay until a refresh, or until the age the session allows.
 pub fn live_note(app: &App) -> Option<String> {
     let l = app.loaded.as_ref()?;
-    let page = l
-        .snap
-        .pointer(&format!("/report/pages/{}/visuals", app.active_page()))?
-        .as_array()?;
+    let shown = l.snap.pointer(&format!("/report/pages/{}", app.active_page()))?;
+    let page = shown.get("visuals")?.as_array()?;
     let notes = page
         .iter()
         .take(2000)
@@ -96,9 +94,21 @@ pub fn live_note(app: &App) -> Option<String> {
     let read = live
         .iter()
         .filter_map(|n| n.get("read_at").and_then(Value::as_str));
-    Some(match read.min() {
+    let said = match read.min() {
         Some(at) => format!("{said} ({})", crate::data_age::when(at)),
         None => said.to_string(),
+    };
+    // (how often the page asks again by itself: `report.live_refresh`)
+    let every = shown.get("live_refresh").and_then(Value::as_u64);
+    Some(match every {
+        Some(n) => crate::tr!(
+            app.lang,
+            "{said}, asked again every {n} s",
+            "{said}, interrogées à nouveau toutes les {n} s",
+            said,
+            n
+        ),
+        None => said,
     })
 }
 

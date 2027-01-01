@@ -10,44 +10,27 @@
 //!
 //! Role: connect connector
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bicraft_clickhouse::{ClickHouseConnector, Credential, Password, Settings};
 use serde_json::{Value, json};
 
 use crate::Session;
-use crate::params::{allow, opt_bool, opt_str, str_param};
+use crate::credentials_kept::{DATABASE, Kept, KeptBy, Most, UserAndPassword, only};
+use crate::params::{allow, opt_bool, str_param};
 
 /// Credentials by host, shared by the connectors of the session.
-#[derive(Clone, Default)]
-pub struct ClickHouseCredentials(Arc<Mutex<HashMap<String, Credential>>>);
+pub type ClickHouseCredentials = Kept<Hosts>;
 
-impl std::fmt::Debug for ClickHouseCredentials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let n = self.0.lock().map(|m| m.len()).unwrap_or(0);
-        write!(f, "ClickHouseCredentials({n} servers)")
-    }
-}
+/// What [`ClickHouseCredentials`] are kept by.
+pub struct Hosts;
 
-impl ClickHouseCredentials {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Credential>> {
-        match self.0.lock() {
-            Ok(m) => m,
-            Err(p) => p.into_inner(),
-        }
-    }
+impl KeptBy for Hosts {
+    type Held = Credential;
+    const NAME: &'static str = "ClickHouseCredentials";
 
-    pub fn set(&self, server: &str, c: Credential) {
-        self.map().insert(bicraft_clickhouse::key(server), c);
-    }
-
-    pub fn clear(&self, server: &str) -> bool {
-        self.map().remove(&bicraft_clickhouse::key(server)).is_some()
-    }
-
-    pub fn get(&self, server: &str) -> Option<Credential> {
-        self.map().get(&bicraft_clickhouse::key(server)).cloned()
+    fn key(source: &str) -> String {
+        bicraft_clickhouse::key(source)
     }
 }
 
@@ -79,10 +62,8 @@ pub(crate) fn connector(s: &Session) -> Result<Arc<ClickHouseConnector>, String>
         None => Settings::from_env()?,
     };
     let store = s.clickhouse_credentials.clone();
-    Ok(Arc::new(ClickHouseConnector::new(
-        Arc::new(move |host: &str| credential(&store, host)),
-        settings,
-    )))
+    let c = ClickHouseConnector::new(Arc::new(move |host: &str| credential(&store, host)), settings);
+    Ok(Arc::new(c.with_told(crate::call_scope::told_now())))
 }
 
 /// `source.credentials {kind: clickhouse, server, user, password?, clear?}`.
@@ -97,37 +78,24 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
         let cleared = s.clickhouse_credentials.clear(server);
         return Ok(json!({"kind": "clickhouse", "server": host, "stored": false, "cleared": cleared}));
     }
-    match opt_str(p, "authentication")?
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        None | Some("database") | Some("basic") => {}
-        Some(other) => {
-            return Err(format!(
-                "unknown `authentication` `{other}` for ClickHouse (expected database: a user name and password)"
-            ));
-        }
+    only(p, &["database", "basic"], "ClickHouse", DATABASE)?;
+    let (user, password) = UserAndPassword {
+        product: "ClickHouse",
+        user_is: "user name",
+        user: Most::Chars(255),
+        // a password travels in an HTTP header: no line breaks or other control characters
+        password: Most::Chars(1024),
+        required: false,
+        in_header: true,
     }
-    let user = str_param(p, "user")?;
-    if user.trim().is_empty() || user.chars().count() > 255 || user.chars().any(char::is_control) {
-        return Err("`user` must be a ClickHouse user name of 1 to 255 characters".into());
-    }
-    let password = match p.get("password") {
-        None | Some(Value::Null) => "",
-        Some(Value::String(pw)) => pw.as_str(),
-        Some(_) => return Err("`password` must be text".into()),
-    };
-    // a password travels in an HTTP header: no line breaks or other control characters
-    if password.chars().count() > 1024 || password.chars().any(char::is_control) {
-        return Err("`password` is longer than 1024 characters or holds a control character".into());
-    }
+    .read(p)?;
     s.clickhouse_credentials.set(
         server,
         Credential {
             user: user.to_string(),
             password: Password::new(password),
         },
-    );
+    )?;
     Ok(json!({"kind": "clickhouse", "server": host, "authentication": "database", "stored": true}))
 }
 
@@ -144,7 +112,8 @@ mod tests {
                 user: "u".into(),
                 password: Password::new("hunter2"),
             },
-        );
+        )
+        .unwrap();
         assert!(c.get("https://ch.example.com:8443").is_some());
         assert!(!format!("{c:?}").contains("hunter2"));
         assert!(c.clear("ch.example.com"));

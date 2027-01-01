@@ -15,84 +15,61 @@
 //! docs/formats/data-sources.md, *PostgreSQL*, docs/formats/vertica.md and
 //! docs/formats/data-virtuality.md.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bicraft_postgres::{Credential, Password, PostgresConnector, Settings};
 use serde_json::{Value, json};
 
 use crate::Session;
-use crate::params::{allow, opt_bool, opt_str, str_param};
+use crate::credentials_kept::{DATABASE, Kept, KeptBy, Most, UserAndPassword, only};
+use crate::params::{allow, opt_bool, str_param};
 
 /// Longest password `source.credentials` keeps (characters): a Microsoft Entra access token fits.
 const MAX_PASSWORD: usize = 16 * 1024;
 
 /// Credentials by normalized server name, shared by the connectors of the session.
-#[derive(Clone, Default)]
-pub struct PgCredentials(Arc<Mutex<HashMap<String, Credential>>>);
+pub type PgCredentials = Kept<PgServers>;
 
-impl std::fmt::Debug for PgCredentials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let n = self.0.lock().map(|m| m.len()).unwrap_or(0);
-        write!(f, "PgCredentials({n} servers)")
-    }
-}
+/// What [`PgCredentials`] are kept by.
+pub struct PgServers;
 
-impl PgCredentials {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Credential>> {
-        match self.0.lock() {
-            Ok(m) => m,
-            Err(p) => p.into_inner(),
-        }
-    }
+impl KeptBy for PgServers {
+    type Held = Credential;
+    const NAME: &'static str = "PgCredentials";
 
-    pub fn set(&self, server: &str, c: Credential) {
-        self.map().insert(key(server), c);
-    }
-
-    pub fn clear(&self, server: &str) -> bool {
-        self.map().remove(&key(server)).is_some()
-    }
-
-    pub fn get(&self, server: &str) -> Option<Credential> {
-        self.map().get(&key(server)).cloned()
+    fn key(source: &str) -> String {
+        key(source)
     }
 }
 
 /// Credentials of Vertica servers, kept under Vertica's server names (port 5433 by default).
-#[derive(Clone, Default, Debug)]
-pub struct VerticaCredentials(PgCredentials);
+pub type VerticaCredentials = Kept<VerticaServers>;
 
-impl VerticaCredentials {
-    pub fn set(&self, server: &str, c: Credential) {
-        self.0.map().insert(vertica_key(server), c);
-    }
+/// What [`VerticaCredentials`] are kept by.
+pub struct VerticaServers;
 
-    pub fn clear(&self, server: &str) -> bool {
-        self.0.map().remove(&vertica_key(server)).is_some()
-    }
+impl KeptBy for VerticaServers {
+    type Held = Credential;
+    const NAME: &'static str = "VerticaCredentials";
 
-    pub fn get(&self, server: &str) -> Option<Credential> {
-        self.0.map().get(&vertica_key(server)).cloned()
+    fn key(source: &str) -> String {
+        vertica_key(source)
     }
 }
 
 /// Credentials of Data Virtuality servers, kept under their server names (port 35433 by
 /// default).
-#[derive(Clone, Default, Debug)]
-pub struct DataVirtualityCredentials(PgCredentials);
+pub type DataVirtualityCredentials = Kept<DataVirtualityServers>;
 
-impl DataVirtualityCredentials {
-    pub fn set(&self, server: &str, c: Credential) {
-        self.0.map().insert(datavirtuality_key(server), c);
-    }
+/// What [`DataVirtualityCredentials`] are kept by.
+pub struct DataVirtualityServers;
 
-    pub fn clear(&self, server: &str) -> bool {
-        self.0.map().remove(&datavirtuality_key(server)).is_some()
-    }
+impl KeptBy for DataVirtualityServers {
+    type Held = Credential;
+    const NAME: &'static str = "DataVirtualityCredentials";
 
-    pub fn get(&self, server: &str) -> Option<Credential> {
-        self.0.map().get(&datavirtuality_key(server)).cloned()
+    fn key(source: &str) -> String {
+        datavirtuality_key(source)
     }
 }
 
@@ -282,38 +259,21 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value, flavor: Flavor) -> 
         };
         return Ok(json!({"kind": kind, "server": flavor.key(server), "stored": false, "cleared": cleared}));
     }
-    match opt_str(p, "authentication")?
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        None | Some("database") => {}
-        Some(other) => {
-            return Err(format!(
-                "unknown `authentication` `{other}` for {label} (expected database: a user name and password)"
-            ));
-        }
-    }
-    let user = str_param(p, "user")?;
+    only(p, &["database"], label, DATABASE)?;
     let max_user = match flavor {
         Flavor::Postgres => 63,
         Flavor::Vertica | Flavor::DataVirtuality => 128,
     };
-    if user.trim().is_empty() || user.len() > max_user || user.contains('\0') {
-        return Err(format!(
-            "`user` must be a {label} user name of 1 to {max_user} bytes"
-        ));
+    let (user, password) = UserAndPassword {
+        product: label,
+        user_is: "user name",
+        user: Most::Bytes(max_user),
+        // long enough for a Microsoft Entra access token, which Azure's servers take as the password
+        password: Most::Chars(MAX_PASSWORD),
+        required: false,
+        in_header: false,
     }
-    let password = match p.get("password") {
-        None | Some(Value::Null) => "",
-        Some(Value::String(pw)) => pw.as_str(),
-        Some(_) => return Err("`password` must be text".into()),
-    };
-    // long enough for a Microsoft Entra access token, which Azure's servers take as the password
-    if password.chars().count() > MAX_PASSWORD || password.contains('\0') {
-        return Err(format!(
-            "`password` is longer than {MAX_PASSWORD} characters or holds a NUL character"
-        ));
-    }
+    .read(p)?;
     if let Some(roots) = crate::source_settings::authority(p)? {
         let mut settings = match &s.pg_settings {
             Some(st) => st.clone(),
@@ -327,9 +287,9 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value, flavor: Flavor) -> 
         password: Password::new(password),
     };
     match flavor {
-        Flavor::Postgres => s.pg_credentials.set(server, c),
-        Flavor::Vertica => s.vertica_credentials.set(server, c),
-        Flavor::DataVirtuality => s.datavirtuality_credentials.set(server, c),
+        Flavor::Postgres => s.pg_credentials.set(server, c)?,
+        Flavor::Vertica => s.vertica_credentials.set(server, c)?,
+        Flavor::DataVirtuality => s.datavirtuality_credentials.set(server, c)?,
     }
     Ok(json!({"kind": kind, "server": flavor.key(server), "authentication": "database", "stored": true}))
 }
@@ -350,7 +310,8 @@ mod tests {
                 user: "u".into(),
                 password: Password::new("hunter2"),
             },
-        );
+        )
+        .unwrap();
         assert!(c.get("SRV:5432").is_some());
         assert!(!format!("{c:?}").contains("hunter2"));
         assert!(c.clear("srv"));
@@ -362,7 +323,8 @@ mod tests {
                 user: "u".into(),
                 password: Password::new("hunter2"),
             },
-        );
+        )
+        .unwrap();
         assert!(v.get("VDB:5433").is_some() && v.get("vdb:5432").is_none());
         let d = DataVirtualityCredentials::default();
         d.set(
@@ -371,7 +333,8 @@ mod tests {
                 user: "u".into(),
                 password: Password::new("hunter2"),
             },
-        );
+        )
+        .unwrap();
         assert!(d.get("DV:35433").is_some() && d.get("dv:5432").is_none());
         assert!(!format!("{d:?}").contains("hunter2"));
     }

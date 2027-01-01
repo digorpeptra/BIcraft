@@ -41,14 +41,22 @@ export class Framed {
     private readonly parent: HTMLElement;
     private readonly root: HTMLElement;
     private svg: Element | null = null;
+    /** The zones asked for that had no room, for the format pane (./zones): `title`, `legend`, `axes`, `chart`. */
+    public lost: string[] = [];
 
     constructor(parent: HTMLElement, root: HTMLElement) {
         this.parent = parent;
         this.root = root;
     }
 
+    /** What a layout says of its zones. */
+    public told(zones: { lost: string[] } | null | undefined): void {
+        this.lost = this.lost.concat(zones ? zones.lost : []);
+    }
+
     /** Takes the frame away: the root has the whole visual. */
     public none(): void {
+        this.lost = [];
         if (this.svg) {
             this.parent.removeChild(this.svg);
             this.svg = null;
@@ -62,6 +70,7 @@ export class Framed {
     public fit(k: Look, title: string, w: number, h: number, rtl: boolean): { w: number; h: number; area?: number[] } {
         this.none();
         const f = k.id || k.zones ? frameOf(k, title, w, h, rtl) : null;
+        this.lost = f && f.lost && k.zones && k.zones.titleZone ? ["title"] : [];
         if (!f) {
             return { w, h };
         }

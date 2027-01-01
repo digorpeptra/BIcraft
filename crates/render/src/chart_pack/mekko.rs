@@ -14,6 +14,7 @@ use crate::clear::wrapped;
 use crate::inks::Ink;
 use crate::legends::Key;
 use crate::look::text_w;
+use crate::named::Named;
 use crate::room;
 use crate::spec::{Prim, TextOpts, dressed};
 
@@ -128,6 +129,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         return out;
     }
     let k = k.led_by(series.iter().map(String::as_str));
+    let by_name = Named::of(&k);
     // a series takes the look's palette colour (the theme's or BIcraft's), or its colour option
     // when one is set
     // over them, the default colour when set
@@ -137,11 +139,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 return other_ink(&k);
             }
             let base = opt_color(o, "segmentFill", &k.color(i));
-            if i < SERIES_COLORS {
+            let own = if i < SERIES_COLORS {
                 opt_color(o, &format!("color{}", i + 1), &base)
             } else {
                 base
-            }
+            };
+            by_name.ink(series.get(i).map_or("", String::as_str), own)
         })
         .collect();
     k.push_card(&mut out.prims, w, h);
@@ -157,6 +160,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         let size = (w, h);
         legend_aside(
             &mut out,
+            input,
             &k,
             place,
             &lg_title,

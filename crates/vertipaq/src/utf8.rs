@@ -59,7 +59,7 @@ fn is_broken(seen: &[u8; SEEN]) -> bool {
 /// they are not UTF-8. `spaces`: some text among them ends with a space.
 pub fn page_marks(texts: &[u8], spaces: bool) -> u8 {
     let (blocks, rest) = texts.as_chunks::<BLOCK>();
-    let low_of = |b: u8| u8::from(b < b' ') | u8::from(b == 0xef);
+    let low_of = |b: u8| u8::from(b < b' ') | u8::from(b == 0xef) << 1;
     let (mut beyond, mut low, mut broken) = (0u8, 0u8, false);
     // (what the block before has)
     let mut before = 0u8;
@@ -84,10 +84,17 @@ pub fn page_marks(texts: &[u8], spaces: bool) -> u8 {
     low |= rest.iter().fold(0, |all, b| all | low_of(*b));
     let marks = [
         (beyond >= 0x80, BEYOND_ASCII),
-        (low != 0 || spaces, MAY_LOSE),
+        (low & 1 != 0 || low != 0 && has_lost(texts) || spaces, MAY_LOSE),
         (broken, NOT_UTF8),
     ];
     marks.iter().map(|(is, mark)| u8::from(*is) * mark).sum()
+}
+
+/// Whether U+FFFE or U+FFFF, which are lost when a text is stored, is among `texts`: full-width and half-width characters start as they do.
+pub(crate) fn has_lost(texts: &[u8]) -> bool {
+    texts
+        .array_windows()
+        .any(|c: &[u8; 3]| matches!(c, [0xef, 0xbf, 0xbe | 0xbf]))
 }
 
 /// `bytes`, fewer than a block or one, after the three of `last`, zeros where there is none.

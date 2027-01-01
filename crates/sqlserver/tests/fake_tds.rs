@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bicraft_data::connect::{Arg, ConnectErrorKind, Connector, Connectors, RemoteQuery};
+use bicraft_data::m::folding::{Folding, probe};
 use bicraft_data::m::load_m_with;
 use bicraft_data::wire::fake::cancelled_after;
 use bicraft_data::{CellValue, DataType, Error, SourceOptions, TableData};
@@ -101,6 +102,13 @@ fn answer(sql: &str) -> Option<Vec<u8>> {
     Some(match sql {
         s if s == sql::objects(None) => objects(),
         s if s == sql::foreign_keys(None) || s == sql::foreign_keys(Some("Sales")) => foreign_keys(),
+        s if s == sql::table_keys(None, "dbo", "Orders") => {
+            let mut t = tok::columns(&[("k", tok::NVARCHAR), ("c", tok::NVARCHAR)]);
+            for k in [None, Some("1")] {
+                t.extend_from_slice(&tok::row(&[&tok::nvarchar(k), &tok::nvarchar(Some("id"))]));
+            }
+            t
+        }
         ORDERS_COLUMNS => orders_meta(tok::VARCHAR),
         s if s == all => orders_rows(),
         "SELECT TOP (0) * FROM [dbo].[Recent]" => tok::columns(&[("id", tok::INT), ("raw", VARBINARY)]),
@@ -270,6 +278,88 @@ fn common_steps_fold_into_one_select() {
         seen.batches.last().unwrap(),
         "SELECT TOP (2) [id], [qty] FROM [dbo].[Orders] WHERE [qty] >= 2 AND [day] >= DATEFROMPARTS(2026, 1, 1) ORDER BY [qty] DESC, [id] ASC"
     );
+}
+
+/// The steps over the rows of a query, and those over groups, are one statement in T-SQL's own words; the
+/// live test says that they give the same rows (`tests/real_server.rs`).
+#[test]
+fn steps_over_the_rows_of_a_query_are_one_statement() {
+    let srv = server();
+    let sent = |steps: &str| {
+        let m = format!(
+            "let S = Sql.Database(\"{}\", \"Sales\"), T = S{{[Schema=\"dbo\",Item=\"Orders\"]}}[Data], \
+             P = Table.SelectColumns(T, {{\"id\", \"qty\"}}) in {steps}",
+            srv.server()
+        );
+        probe(&m, &options(&connector(USER, PASSWORD, true))).unwrap()
+    };
+    let sorted = "Table.Sort(P, {{\"id\", Order.Ascending}})";
+    let by_qty = "Table.Group(P, {\"qty\"}, {{\"n\", each Table.RowCount(_), Int64.Type}})";
+    for (steps, want) in [
+        (format!("Table.Skip({sorted}, 2)"), vec![" ORDER BY [id] ASC OFFSET 2 ROWS"]),
+        (
+            format!("Table.Range({sorted}, 2, 3)"),
+            vec![" ORDER BY [id] ASC OFFSET 2 ROWS FETCH NEXT 3 ROWS ONLY"],
+        ),
+        // the last rows, then their order
+        (
+            format!("Table.LastN({sorted}, 3)"),
+            vec!["(SELECT TOP (3) [id], [qty] FROM ", " ORDER BY [id] DESC) AS [bicraft_rows] ORDER BY [id] ASC"],
+        ),
+        (
+            "Table.Distinct(Table.SelectColumns(P, {\"qty\"}))".into(),
+            vec!["SELECT [qty] FROM [dbo].[Orders] GROUP BY [qty]"],
+        ),
+        (
+            format!("Table.FirstN(Table.Sort(Table.SelectRows({by_qty}, each [n] > 1), {{{{\"n\", Order.Descending}}}}), 5)"),
+            vec![
+                "SELECT TOP (5) [qty], [n] FROM (SELECT [qty], COUNT_BIG(*) AS [n] ",
+                " AS [bicraft_groups] WHERE [n] > 1 ORDER BY [n] DESC",
+            ],
+        ),
+        // a constant past 32 bits stays a whole number, as its column
+        (
+            "Table.ReplaceValue(P, null, 2147483648, Replacer.ReplaceValue, {\"qty\"})".into(),
+            vec!["CASE WHEN [qty] IS NULL THEN CAST(2147483648 AS bigint) ELSE [qty] END AS [qty]"],
+        ),
+        // code-page text is Unicode once in the derived table: it is converted once
+        (
+            "Table.Unpivot(Table.SelectColumns(T, {\"status\", \"id\", \"qty\"}), {\"id\", \"qty\"}, \"a\", \"v\")".into(),
+            vec!["SELECT [status], [a], [v] FROM (SELECT [status], ", "CAST([status] AS nvarchar(50)) AS [status]"],
+        ),
+    ] {
+        let p = sent(&steps);
+        assert_eq!(p.folding, Folding::Folded, "{steps}: {p:?}");
+        let native = p.native.unwrap();
+        for w in want {
+            assert!(native.contains(w), "{w}\n{native}");
+        }
+    }
+    // several decimals in one column: SQL Server gives them one scale, which rounds
+    let p = sent("Table.Unpivot(Table.AddColumn(T, \"b\", each 1), {\"amount\", \"b\"}, \"a\", \"v\")");
+    assert_ne!(p.folding, Folding::Folded);
+    let p = sent("Table.Unpivot(Table.SelectColumns(T, {\"id\", \"amount\"}), {\"amount\"}, \"a\", \"v\")");
+    assert_eq!(p.folding, Folding::Folded);
+}
+
+/// Endpoints that take a part of T-SQL are sent one `SELECT` over their tables, as before.
+#[test]
+fn warehouses_are_sent_no_rows_as_a_table() {
+    let c = connector(USER, PASSWORD, true);
+    let folds = |host: &str| {
+        let s = c
+            .open("Sql.Database", &[Arg::Text(host.into()), Arg::Text("d".into())])
+            .unwrap();
+        (s.folds_rows().is_some(), s.folds_having())
+    };
+    assert_eq!(folds("srv.database.windows.net"), (true, true));
+    for host in [
+        "ws.sql.azuresynapse.net",
+        "x.datawarehouse.fabric.microsoft.com",
+        "abc.x-datamart.pbidedicated.windows.net",
+    ] {
+        assert_eq!(folds(host), (false, false), "{host}");
+    }
 }
 
 #[test]
@@ -2026,4 +2116,34 @@ fn many_rows_are_handed_over_as_they_come() {
         N,
         "it is asked again on another connection"
     );
+}
+
+/// A value BIcraft refuses in the middle of an answer leaves the rest of it on the connection: the next question
+/// is not answered by it.
+#[test]
+fn a_value_refused_mid_answer_leaves_no_rest_for_the_next_batch() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // varchar(50) of a language whose code page is not known here
+    const BOSNIAN: &[u8] = &[0xA7, 50, 0, 0x1A, 0x14, 0xD0, 0x00, 0x00];
+    let first = AtomicBool::new(true);
+    let script = move |_: &str| {
+        if first.swap(false, Ordering::SeqCst) {
+            let mut t = tok::columns(&[("c", BOSNIAN)]);
+            for _ in 0..3000 {
+                t.extend_from_slice(&tok::row(&[&[2, 0, 0xE6, 0xE6]]));
+            }
+            return Some(t);
+        }
+        let mut t = tok::columns(&[("n", tok::INT)]);
+        t.extend_from_slice(&tok::row(&[&tok::int(Some(7))]));
+        Some(t)
+    };
+    let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(script))).unwrap();
+    let c = connector(USER, PASSWORD, true);
+    let query = Arg::Record(vec![("Query".into(), Arg::Text("SELECT c".into()))]);
+    let args = [Arg::Text(srv.server()), Arg::Text("Sales".into()), query];
+    let mut s = c.open("Sql.Database", &args).unwrap();
+    let all = RemoteQuery::default();
+    assert!(s.fetch(&all, 10_000).is_err());
+    assert_eq!(s.fetch(&all, 10_000).unwrap().rows.len(), 1);
 }

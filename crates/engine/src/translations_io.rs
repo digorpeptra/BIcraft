@@ -513,7 +513,7 @@ fn file_bytes(p: &Value) -> Result<(Vec<u8>, Option<&Path>), String> {
             } else {
                 d
             };
-            let bytes = crate::images::base64(body.trim()).ok_or("`data` is not valid base64")?;
+            let bytes = bicraft_env::encode::unbase64(body.trim()).ok_or("`data` is not valid base64")?;
             Ok((bytes, None))
         }
     }
@@ -539,7 +539,7 @@ fn grid(bytes: &[u8], format: &str) -> Result<Vec<Vec<String>>, String> {
         ..bicraft_data::Limits::default()
     };
     let data = if format == "xlsx" {
-        let b64 = crate::render::base64(bytes);
+        let b64 = bicraft_env::encode::base64(bytes);
         let expr = format!(
             "let Book = Excel.Workbook(Binary.FromText(\"{b64}\", BinaryEncoding.Base64), false), \
              Sheets = Table.SelectRows(Book, each [Kind] = \"Sheet\") \

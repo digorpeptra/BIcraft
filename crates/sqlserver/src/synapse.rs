@@ -98,9 +98,9 @@ impl Workspace {
     fn pools_path(&self) -> String {
         format!(
             "/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Synapse/workspaces/{}/sqlPools?api-version={SYNAPSE_VERSION}",
-            fabric::encode(&self.subscription),
-            fabric::encode(&self.group),
-            fabric::encode(&self.name)
+            bicraft_env::encode::url_part(&self.subscription),
+            bicraft_env::encode::url_part(&self.group),
+            bicraft_env::encode::url_part(&self.name)
         )
     }
 }
@@ -339,7 +339,7 @@ impl SynapseSource {
         for s in subscriptions {
             let path = format!(
                 "/subscriptions/{}/providers/Microsoft.Synapse/workspaces?api-version={SYNAPSE_VERSION}",
-                fabric::encode(&s)
+                bicraft_env::encode::url_part(&s)
             );
             list.extend(self.client.list(&path)?.iter().filter_map(workspace));
             if list.len() > fabric::MAX_ENTRIES {

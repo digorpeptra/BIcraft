@@ -584,6 +584,7 @@ dependencies = [
  "base64 0.22.1",
  "bicraft-data",
  "bicraft-env",
+ "bicraft-locale",
  "bicraft-opc",
  "jiff",
  "roxmltree",
@@ -728,6 +729,7 @@ version = "0.16.2"
 dependencies = [
  "bicraft-data",
  "bicraft-env",
+ "bicraft-locale",
  "bicraft-parquet",
  "jiff",
  "serde_json",
@@ -749,6 +751,7 @@ dependencies = [
 name = "bicraft-duckdb"
 version = "0.16.2"
 dependencies = [
+ "bicraft-env",
  "ruzstd",
  "thiserror 2.0.21",
 ]
@@ -835,16 +838,19 @@ dependencies = [
 name = "bicraft-env"
 version = "0.16.2"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "crc32fast",
  "icu_normalizer",
  "icu_properties",
+ "md5",
  "rustix 1.1.6",
  "rustls",
  "rustls-native-certs",
  "rustls-webpki",
  "ureq",
  "webpki-roots",
+ "winauth",
 ]
 
 [[package]]
@@ -893,6 +899,7 @@ dependencies = [
  "bicraft-diff",
  "bicraft-duckdb",
  "bicraft-engine",
+ "bicraft-env",
  "bicraft-exasol",
  "bicraft-fhir",
  "bicraft-hana",
@@ -1017,6 +1024,7 @@ dependencies = [
  "bicraft-dax",
  "bicraft-daxlang",
  "bicraft-engine",
+ "bicraft-env",
  "bicraft-mlang",
  "bicraft-model",
  "bicraft-pbip",
@@ -1134,6 +1142,7 @@ dependencies = [
 name = "bicraft-parquet"
 version = "0.16.2"
 dependencies = [
+ "bicraft-env",
  "brotli-decompressor",
  "flate2",
  "ruzstd",
@@ -1203,6 +1212,7 @@ dependencies = [
 name = "bicraft-pbixwriter"
 version = "0.16.2"
 dependencies = [
+ "bicraft-env",
  "bicraft-model",
  "bicraft-opc",
  "bicraft-pbir",
@@ -1296,6 +1306,7 @@ version = "0.16.2"
 dependencies = [
  "bicraft-data",
  "bicraft-env",
+ "bicraft-locale",
  "jiff",
  "serde_json",
  "ureq",
@@ -1331,6 +1342,7 @@ dependencies = [
  "bicraft-env",
  "bicraft-locale",
  "rustix 1.1.6",
+ "win32job",
 ]
 
 [[package]]
@@ -1338,6 +1350,7 @@ name = "bicraft-sigv4"
 version = "0.16.2"
 dependencies = [
  "aws-lc-rs",
+ "bicraft-env",
 ]
 
 [[package]]
@@ -1487,6 +1500,7 @@ dependencies = [
 name = "bicraft-web"
 version = "0.16.2"
 dependencies = [
+ "bicraft-env",
  "bicraft-parts",
  "bicraft-render",
  "bicraft-ui",
@@ -5920,6 +5934,16 @@ dependencies = [
  "raw-window-handle",
  "static_assertions",
  "web-sys",
+]
+
+[[package]]
+name = "win32job"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "21b25acac91041257d64f5625690b626133e0ca9e4e17814552b5803b1a82f7c"
+dependencies = [
+ "thiserror 1.0.69",
+ "windows",
 ]
 
 [[package]]

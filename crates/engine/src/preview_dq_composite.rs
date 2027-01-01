@@ -23,9 +23,11 @@
 
 use bicraft_dax::Span;
 use bicraft_dax::ast::Expr;
+use bicraft_model::NameCase;
 use bicraft_model::{SemanticModel, Table};
 
-use super::{Simple, activated, data_column, iterator_of, model_table, simple};
+use super::super::super::general::Interval;
+use super::{COMBINATIONS, MEAN, Simple, activated, data_column, iterator_of, model_table, simple};
 
 /// Deepest expression, and longest chain of measures, taken apart.
 const MAX_DEPTH: usize = 64;
@@ -270,6 +272,37 @@ const MOVING: &[&str] = &[
     "SAMEPERIODLASTYEAR",
 ];
 
+/// The functions of the dates.
+const OF_DATES: &[&str] = &[
+    "DATEADD",
+    "DATESBETWEEN",
+    "DATESINPERIOD",
+    "DATESMTD",
+    "DATESQTD",
+    "DATESYTD",
+    "ENDOFMONTH",
+    "ENDOFQUARTER",
+    "ENDOFYEAR",
+    "FIRSTDATE",
+    "LASTDATE",
+    "NEXTDAY",
+    "NEXTMONTH",
+    "NEXTQUARTER",
+    "NEXTYEAR",
+    "PARALLELPERIOD",
+    "PREVIOUSDAY",
+    "PREVIOUSMONTH",
+    "PREVIOUSQUARTER",
+    "PREVIOUSYEAR",
+    "SAMEPERIODLASTYEAR",
+    "STARTOFMONTH",
+    "STARTOFQUARTER",
+    "STARTOFYEAR",
+    "TOTALMTD",
+    "TOTALQTD",
+    "TOTALYTD",
+];
+
 /// How far the measures of a visual are taken apart, each way after the one before it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Reading {
@@ -304,6 +337,14 @@ pub(super) struct Leaf {
     pub simple: Simple,
 }
 
+/// A function that gives the dates of a column moved by a period: `SAMEPERIODLASTYEAR(d[c])`, `DATEADD(d[c], -1, MONTH)`.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Shift<'m> {
+    pub function: String,
+    pub dates: (&'m Table, String),
+    pub by: (i64, Interval),
+}
+
 /// The measures of a visual taken apart.
 #[derive(Debug, Default)]
 pub(super) struct Composite<'m> {
@@ -324,6 +365,12 @@ pub(super) struct Composite<'m> {
     /// Whether the rest of the measures only computes, removes filters, or moves those of the dates by a period: such a
     /// value is that of another cell the visual may have.
     pub moved: bool,
+    /// The periods its functions move the dates by.
+    pub shifts: Vec<Shift<'m>>,
+    /// The table of each call of such a function.
+    moves: Vec<&'m Table>,
+    /// Whether another function of the dates is called: the days it reads are not told.
+    pub dates_read: bool,
     /// How far the measures are taken apart.
     reading: Reading,
     /// The columns the measures name themselves (`ADDCOLUMNS(…, "x", …)`).
@@ -420,10 +467,7 @@ fn blank_result(op: &str, a: bool, b: bool) -> bool {
 impl<'m> Composite<'m> {
     /// The leaf measure `name` is, when it is one aggregate and nothing else.
     pub(super) fn lone(&self, name: &str) -> Option<usize> {
-        let i = self
-            .measures
-            .iter()
-            .position(|(n, _)| n.eq_ignore_ascii_case(name))?;
+        let i = self.measures.iter().position(|(n, _)| n.same_name(name))?;
         let (_, e) = self.measures.get(i)?;
         let start = e.len().checked_sub(e.trim_start().len())?;
         let end = e.trim_end().len();
@@ -561,7 +605,7 @@ impl<'m> Composite<'m> {
                 };
                 // a column first when its table is named, a measure otherwise
                 if let Some(t) = home
-                    && t.columns.iter().any(|c| c.name.eq_ignore_ascii_case(name))
+                    && t.columns.iter().any(|c| c.name.same_name(name))
                 {
                     data_column(t, name)?;
                     self.columns.push((t, name.clone()));
@@ -571,10 +615,10 @@ impl<'m> Composite<'m> {
                     .tables
                     .iter()
                     .flat_map(|t| t.measures.iter())
-                    .find(|m| m.name.eq_ignore_ascii_case(name));
+                    .find(|m| m.name.same_name(name));
                 let Some(m) = m else {
                     // a column a measure names itself
-                    let own = home.is_none() && self.named.iter().any(|n| n.eq_ignore_ascii_case(name));
+                    let own = home.is_none() && self.named.iter().any(|n| n.same_name(name));
                     return own.then_some(false);
                 };
                 self.told_apart.extend(&at.rows);
@@ -583,11 +627,14 @@ impl<'m> Composite<'m> {
             Expr::Call { name, args, span, .. } => {
                 let text = at.text.get(span.start..span.end)?;
                 let iterated = self.reading == Reading::Iterated && iterator_of(e).is_some();
-                if let Some(simple) = leaf(text, e).filter(|_| !iterated)
+                let over = |e| {
+                    (self.reading == Reading::Groups)
+                        .then(|| combinations(model, e))
+                        .flatten()
+                };
+                if let Some(simple) = leaf(text, e).filter(|_| !iterated).or_else(|| over(e))
                     && !simple.table.is_empty()
-                    && self
-                        .fact
-                        .is_none_or(|f| f.name.eq_ignore_ascii_case(&simple.table))
+                    && self.fact.is_none_or(|f| f.name.same_name(&simple.table))
                     && !at.vars.iter().any(|(n, _)| *n == simple.table.to_lowercase())
                 {
                     if self.leaves.len() >= MAX_LEAVES {
@@ -608,6 +655,11 @@ impl<'m> Composite<'m> {
         }
     }
 
+    /// How many calls of its functions move the dates of `t` ([`Shift`]).
+    pub(super) fn shifts_read(&self, t: &Table) -> usize {
+        self.moves.iter().filter(|x| std::ptr::eq(**x, t)).count()
+    }
+
     /// Reads a call of `func` that is no leaf.
     fn call(
         &mut self,
@@ -622,6 +674,14 @@ impl<'m> Composite<'m> {
         // `COUNTROWS()` counts the measure's own table, which its text does not name
         if func == "COUNTROWS" && args.iter().all(Option::is_none) {
             return None;
+        }
+        if let Some(shift) = shift(model, func, args) {
+            self.moves.push(shift.dates.0);
+            if !self.shifts.contains(&shift) {
+                self.shifts.push(shift);
+            }
+        } else {
+            self.dates_read |= OF_DATES.contains(&func);
         }
         let modifies = matches!(func, "CALCULATE" | "CALCULATETABLE");
         self.moved &= modifies || MOVING.contains(&func);
@@ -731,7 +791,7 @@ impl<'m> Composite<'m> {
                     ..
                 } => {
                     let t = model_table(model, table)?;
-                    t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))?;
+                    t.columns.iter().find(|c| c.name.same_name(name))?;
                     self.tables.push(t);
                 }
                 _ => return None,
@@ -779,6 +839,147 @@ fn rows_in<'m>(model: &'m SemanticModel, e: &Expr, at: &At<'_, 'm>) -> Vec<&'m T
     }
 }
 
+/// The call of `func` with `args`, when it moves the dates of a column by periods written in it.
+fn shift<'m>(model: &'m SemanticModel, func: &str, args: &[Option<Expr>]) -> Option<Shift<'m>> {
+    // (`TOTALYTD(m, d[c])` is `m` over `DATESYTD(d[c])`)
+    let (func, dates) = match (func, args) {
+        ("TOTALYTD", [_, d]) => ("DATESYTD", d),
+        ("TOTALQTD", [_, d]) => ("DATESQTD", d),
+        ("TOTALMTD", [_, d]) => ("DATESMTD", d),
+        // (the end of another year, or a filter)
+        ("DATESYTD" | "DATESQTD" | "DATESMTD", [_, _, ..]) => return None,
+        _ => (func, args.first()?),
+    };
+    let Some(Expr::Column {
+        table: Some(table),
+        name,
+        variation: None,
+        ..
+    }) = dates
+    else {
+        return None;
+    };
+    let by = match func {
+        "SAMEPERIODLASTYEAR" => (-1, Interval::Year),
+        "DATEADD" | "PARALLELPERIOD" => {
+            let (n, back) = match args.get(1)?.as_ref()? {
+                Expr::Unary { op, operand, .. } if op == "-" => (&**operand, true),
+                n => (n, false),
+            };
+            let Expr::Number { text, .. } = n else {
+                return None;
+            };
+            let n: i64 = text.parse().ok().filter(|n| *n <= 10_000)?;
+            let Expr::Name { name: unit, .. } = args.get(2)?.as_ref()? else {
+                return None;
+            };
+            let unit = match unit.to_ascii_uppercase().as_str() {
+                "DAY" => Interval::Day,
+                "MONTH" => Interval::Month,
+                "QUARTER" => Interval::Quarter,
+                "YEAR" => Interval::Year,
+                _ => return None,
+            };
+            (if back { -n } else { n }, unit)
+        }
+        "DATESYTD" | "DATESQTD" | "DATESMTD" => (0, Interval::Day),
+        "NEXTMONTH" | "NEXTQUARTER" | "NEXTYEAR" | "PREVIOUSMONTH" | "PREVIOUSQUARTER" | "PREVIOUSYEAR"
+            if args.len() == 1 =>
+        {
+            (0, Interval::Day)
+        }
+        _ => return None,
+    };
+    let t = model_table(model, table)?;
+    data_column(t, name)?;
+    Some(Shift {
+        function: func.to_string(),
+        dates: (t, name.clone()),
+        by,
+    })
+}
+
+/// `COUNTROWS(SUMMARIZE(t, t[a], …))` ([`COMBINATIONS`]), or `AVERAGEX(SUMMARIZE(t, t[a], …), m)` ([`MEAN`]), `m` a sum of a
+/// column of `t` or the number of its rows, in a measure or in `CALCULATE`.
+fn combinations(model: &SemanticModel, e: &Expr) -> Option<Simple> {
+    let Expr::Call { name, args, .. } = e else {
+        return None;
+    };
+    let (func, over, of) = match (name.to_ascii_uppercase().as_str(), args.as_slice()) {
+        ("COUNTROWS", [Some(over)]) => (COMBINATIONS, over, None),
+        ("AVERAGEX", [Some(over), Some(of)]) => (MEAN, over, Some(of)),
+        _ => return None,
+    };
+    let Expr::Call { name, args, .. } = over else {
+        return None;
+    };
+    let (Some(Expr::Name { name: table, .. }), columns) = (args.first()?, args.get(1..)?) else {
+        return None;
+    };
+    if !name.eq_ignore_ascii_case("SUMMARIZE") || columns.is_empty() {
+        return None;
+    }
+    let own = |e: &Expr| match e {
+        Expr::Column {
+            table: Some(t),
+            name,
+            variation: None,
+            ..
+        } if t.eq_ignore_ascii_case(table) => Some(name.clone()),
+        _ => None,
+    };
+    let columns: Vec<String> = columns.iter().map(|c| own(c.as_ref()?)).collect::<Option<_>>()?;
+    // (the value of each combination: a measure's, or that of `CALCULATE`; written alone it would be that of every row)
+    let mut value = match of {
+        Some(Expr::Call { name, args, .. }) if name.eq_ignore_ascii_case("CALCULATE") => {
+            match args.as_slice() {
+                [Some(of)] => Some(of.clone()),
+                _ => return None,
+            }
+        }
+        Some(m @ Expr::Column { .. }) => Some(m.clone()),
+        Some(_) => return None,
+        None => None,
+    };
+    // (a measure that is another's name, and so on)
+    for _ in 0..MAX_DEPTH {
+        let Some(Expr::Column {
+            table: home, name, ..
+        }) = &value
+        else {
+            break;
+        };
+        // a column, though a measure has its name
+        if let Some(t) = home.as_deref().and_then(|t| model_table(model, t))
+            && t.columns.iter().any(|c| c.name.eq_ignore_ascii_case(name))
+        {
+            return None;
+        }
+        let mut measures = model.tables.iter().flat_map(|t| t.measures.iter());
+        let m = measures.find(|m| m.name.eq_ignore_ascii_case(name))?;
+        let (parsed, wrong) = bicraft_dax::parse_expression(&m.expression);
+        value = Some(parsed.filter(|_| wrong.is_empty())?);
+    }
+    let column = match &value {
+        None => None,
+        Some(Expr::Call { name, args, .. }) => match (name.to_ascii_uppercase().as_str(), args.as_slice()) {
+            ("SUM", [Some(c)]) => Some(own(c)?),
+            ("COUNTROWS", [Some(Expr::Name { name, .. })]) if name.eq_ignore_ascii_case(table) => None,
+            _ => return None,
+        },
+        Some(_) => return None,
+    };
+    Some(Simple {
+        func: func.to_string(),
+        table: table.clone(),
+        column,
+        row: None,
+        bare: false,
+        activates: None,
+        over: columns,
+    })
+}
+
 /// `MEDIAN(t[c])`, `PERCENTILE.INC(t[c], 0.9)`: a statistic of a column of the DirectQuery table.
 fn statistic(e: &Expr) -> Option<Simple> {
     let Expr::Call { name, args, .. } = e else {
@@ -805,6 +1006,7 @@ fn statistic(e: &Expr) -> Option<Simple> {
         row: None,
         bare: false,
         activates: None,
+        over: Vec::new(),
     })
 }
 
@@ -870,6 +1072,24 @@ mod tests {
                 ("M \"1\"", "(L0)".to_string()),
             ]
         );
+    }
+
+    /// A column is not the measure another table has under its name.
+    #[test]
+    fn a_column_is_not_a_measure_of_its_name() {
+        let mut model = model();
+        let dim = model.tables.iter_mut().find(|t| t.name == "Dim").unwrap();
+        dim.measures.push(bicraft_model::Measure {
+            name: "a]b".into(),
+            expression: "COUNTROWS('It''s')".into(),
+            ..Default::default()
+        });
+        let of = |v: &str| {
+            let e = format!("AVERAGEX(SUMMARIZE('It''s', 'It''s'[a]]b]), {v})");
+            read(&model, &[("X", e.as_str())], &[], None, Reading::Groups).is_some()
+        };
+        assert!(of("[a]]b]"));
+        assert!(!of("'It''s'[a]]b]"));
     }
 
     /// A measure that could have a value where no group is, or read the rows, is told apart.

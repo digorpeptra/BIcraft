@@ -22,9 +22,10 @@ spec:
     - host: {{ . | quote }}
       http:
         paths:
-          {{- range list "/w/" "/api/" "/.well-known/oauth-protected-resource" }}
+          {{- /* the last one: a provider's sign-out, 404 unless an issuer lists its clients */}}
+          {{- range list "/w/" "/api/" "/.well-known/oauth-protected-resource" "/oidc/backchannel-logout" }}
           - path: {{ . }}
-            pathType: Prefix
+            pathType: {{ ternary "Exact" "Prefix" (hasPrefix "/oidc/" .) }}
             backend:
               service:
                 name: {{ include "bicraft-controller.fullname" $ }}

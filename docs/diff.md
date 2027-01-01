@@ -2,7 +2,7 @@
 
 `bicraft-cli diff` says what changed between two Power BI files: measures, columns, relationships, roles, pages,
 visuals, filters, colours. `bicraft-cli merge` puts together the work of two people on one project, by measure and by
-visual instead of by line of text.
+visual instead of by line of text, and on one PBIX too.
 
 - [Compare two files](#compare-two-files)
 - [What is compared](#what-is-compared)
@@ -117,6 +117,10 @@ git config merge.bicraft.recursive binary
 `git merge` works as before. Two measures added to one table, or a visual moved by one person and given a new title by
 the other, no longer conflict.
 
+**What one renamed, the other follows.** If you rename a measure while a colleague writes a formula or a visual that
+uses it, the merged formula and visual use the new name. The same holds for a table, a column and a query, and for a
+measure moved to another table. The answer lists the names it followed.
+
 **When both changed the same thing**, the file holds both versions between Git's usual markers:
 
     <<<<<<< ours
@@ -137,6 +141,17 @@ above.
 bicraft-cli merge BASE OURS THEIRS                   # tried, nothing written
 bicraft-cli merge BASE OURS THEIRS -o OUT            # written to the folder OUT
 ```
+
+**Three PBIX or PBIT files** merge the same way, into a file or into a project:
+
+```sh
+bicraft-cli merge base.pbix mine.pbix theirs.pbix -o merged.pbix
+bicraft-cli merge base.pbix mine.pbix theirs.pbix -o merged    # a project, in the folder merged
+```
+
+The merged file keeps the data of `mine.pbix`; refresh it to load the tables the other one added from a database. A PBIX
+has no place for both versions of a formula: when something conflicts, nothing is written until you choose with
+`--on-conflict ours` or `theirs`. For Git, add `*.pbix merge=bicraft` to `.gitattributes`.
 
 ## Settings
 
@@ -163,9 +178,9 @@ An agent uses the tool `diff_files` and the command `file.merge` ([MCP server](a
 
 ## Limits
 
-- A PBIX or a PBIT is compared, not merged: [save it as a project](guide/compare.md) first.
-- A formula that uses a name the other side changed is reported, not rewritten.
-- A measure moved to another table by one and changed by the other is a conflict.
+- Names are followed when a whole project, a PBIX or a `model.bim` is merged. Git hands over the files of a TMDL project one
+  at a time, so there a formula that uses a name the other side changed is only reported, by the trial above.
+- A name both changed in two ways is a conflict.
 - The three versions must hold the model in one format (TMDL or `model.bim`) and the report in one format.
 - A comparison stops at 20,000 changes, and says so.
 

@@ -27,6 +27,8 @@ pub(crate) struct Pivot {
     /// Each row's member path (empty: the grand total, or the only row), and whether it is open
     /// (none: it has no members below).
     rows: Vec<(Vec<Value>, Option<bool>)>,
+    /// With the values on rows, the value each row is of (none: a member's own row); empty otherwise.
+    row_values: Vec<Option<usize>>,
     /// Each column's member path and its value's place in `v_i`.
     cols: Vec<(Vec<Value>, usize)>,
     /// What the totals are called.
@@ -69,6 +71,83 @@ pub(crate) fn total_name(input: &Value) -> String {
         "" => word(lang_of(input), "Total").to_string(),
         t => t.to_string(),
     }
+}
+
+/// The rows and columns of a matrix whose values stand on rows ([`on_rows`]).
+struct Turned {
+    body: Vec<Value>,
+    heads: Vec<Value>,
+    /// The row each comes from, and the value it is of (none: the member's own row).
+    from: Vec<(usize, Option<usize>)>,
+    /// The first of the columns each comes from.
+    cols: Vec<usize>,
+    /// Rows past the limit are left out.
+    more: bool,
+}
+
+/// The values on rows: each member's row, then one for each value under it, and one column for each
+/// column member (`matrix_visual.ts` `turnValues`).
+fn on_rows(body: &[Value], heads: &[Value], names: &[String], formats: &[String]) -> Turned {
+    let mut groups: Vec<Vec<Option<usize>>> = Vec::new();
+    let mut ix: HashMap<String, usize> = HashMap::new();
+    let mut t = Turned {
+        body: Vec::new(),
+        heads: Vec::new(),
+        from: Vec::new(),
+        cols: Vec::new(),
+        more: false,
+    };
+    for (i, c) in heads.iter().enumerate() {
+        let part = |k: &str| c.get(k).unwrap_or(&Value::Null);
+        let v = part("v")
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(0);
+        let g = *ix
+            .entry(json!([part("path"), part("ids")]).to_string())
+            .or_insert(groups.len());
+        if g == groups.len() {
+            groups.push(vec![None; names.len()]);
+            let mut head = c.clone();
+            head["v"] = json!(0);
+            t.heads.push(head);
+            t.cols.push(i);
+        }
+        if let Some(at) = groups.get_mut(g).and_then(|g| g.get_mut(v)) {
+            *at = Some(i);
+        }
+    }
+    for (i, r) in body.iter().enumerate() {
+        let text = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("");
+        let lead = !text("label").is_empty() || !text("state").is_empty();
+        if t.body.len() + names.len() + 1 > MAX_ROWS {
+            t.more = true;
+            break;
+        }
+        if lead {
+            let mut own = r.clone();
+            own["cells"] = json!([]);
+            own["formats"] = json!([]);
+            t.body.push(own);
+            t.from.push((i, None));
+        }
+        let depth = r.get("depth").and_then(Value::as_u64).unwrap_or(0) + u64::from(lead);
+        let at = |k: &str, c: Option<usize>| r.get(k)?.get(c?).filter(|x| !x.is_null()).cloned();
+        for (v, name) in names.iter().enumerate() {
+            let places = || groups.iter().map(|g| g.get(v).copied().flatten());
+            let format = json!(formats.get(v).map_or("", String::as_str));
+            let cells: Vec<Value> = places().map(|c| at("cells", c).unwrap_or(Value::Null)).collect();
+            let own: Vec<Value> = places()
+                .map(|c| at("formats", c).unwrap_or_else(|| format.clone()))
+                .collect();
+            t.body.push(json!({
+                "depth": depth, "label": name, "state": "", "total": r.get("total").unwrap_or(&Value::Null),
+                "cells": cells, "formats": own,
+            }));
+            t.from.push((i, Some(v)));
+        }
+    }
+    t
 }
 
 impl Pivot {
@@ -246,10 +325,29 @@ impl Pivot {
         let of = |f: &dyn Fn(&crate::data::Col) -> String| -> Vec<String> {
             v_i.iter().filter_map(|i| ds.cols.get(*i)).map(f).collect()
         };
+        let mut names = of(&|c| c.name.clone());
+        let mut row_values = Vec::new();
+        if v_i.len() > 1 && opt_bool(&o, "valuesOnRows", false) {
+            let turned = on_rows(&body, &heads, &names, &of(&|c| c.fmt.clone()));
+            if turned.more && input.get("unread").is_none() {
+                input["unread"] = json!({"all": null});
+            }
+            rows = turned
+                .from
+                .iter()
+                .filter_map(|(r, _)| rows.get(*r).cloned())
+                .collect();
+            row_values = turned.from.iter().map(|(_, v)| *v).collect();
+            cols = turned.cols.iter().filter_map(|c| cols.get(*c).cloned()).collect();
+            (body, heads) = (turned.body, turned.heads);
+            // the values' names are the rows' now, and a bar would set side by side what is not of one scale
+            names = vec![String::new()];
+            input["options"]["barsShow"] = json!(false);
+        }
         input["body"] = Value::Array(body);
         input["colsLeft"] = json!(cols_left);
         input["cols"] = Value::Array(if v_i.is_empty() { Vec::new() } else { heads });
-        input["names"] = json!(of(&|c| c.name.clone()));
+        input["names"] = json!(names);
         input["formats"] = json!(of(&|c| c.fmt.clone()));
         input["rowName"] = json!(
             r_i.first()
@@ -261,6 +359,7 @@ impl Pivot {
             c_i,
             v_i,
             rows,
+            row_values,
             cols,
             total,
         }
@@ -323,7 +422,8 @@ impl Pivot {
                 let total = p.len() < self.c_i.len() && p.len() < n;
                 add(&self.c_i, p.get(..n).unwrap_or(p), total);
             }
-            let measure = col.and_then(|(_, v)| self.v_i.get(*v)).copied();
+            let own = at(h, "r").and_then(|r| self.row_values.get(r)).copied().flatten();
+            let measure = col.and_then(|(_, v)| self.v_i.get(own.unwrap_or(*v))).copied();
             let prims: Vec<usize> = h
                 .get("with")
                 .and_then(Value::as_array)

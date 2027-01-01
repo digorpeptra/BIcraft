@@ -5,10 +5,10 @@
 //! no value can change the statement.
 
 use bicraft_data::connect::{
-    AggFn, Arg, Grouping, Literal, RemoteColumn, RemoteQuery, RemoteType, RowKind, RowSql,
+    AggFn, Arg, CmpOp, Grouping, Literal, RemoteColumn, RemoteQuery, RemoteType, RowKind, RowSql,
 };
 #[cfg(test)]
-use bicraft_data::connect::{CmpOp, Join, Pred};
+use bicraft_data::connect::{Join, Pred};
 use bicraft_data::sql_text::{self, Dialect};
 use serde_json::{Value, json};
 
@@ -21,6 +21,8 @@ pub struct Statement {
     /// `None` for statements that name their tables in full.
     pub catalog: Option<String>,
     pub schema: Option<String>,
+    /// The columns in scope that may hold `NaN`.
+    may_be_nan: Vec<String>,
 }
 
 impl Statement {
@@ -30,6 +32,7 @@ impl Statement {
             parameters: Vec::new(),
             catalog: None,
             schema: None,
+            may_be_nan: Vec::new(),
         }
     }
 
@@ -107,6 +110,8 @@ fn literal(st: &mut Statement, v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(b) => st.param(b.to_string(), "BOOLEAN"),
         Literal::Int(n) => st.param(n.to_string(), "BIGINT"),
+        Literal::Fraction { digits, float: true } => st.param(digits.clone(), "DOUBLE"),
+        Literal::Fraction { .. } => return Err("Databricks: a decimal constant is not written".into()),
         Literal::Text(t) => st.param(t.clone(), "STRING"),
         Literal::Date { year, month, day } => st.param(format!("{year:04}-{month:02}-{day:02}"), "DATE"),
         Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) => {
@@ -120,8 +125,34 @@ impl Dialect for Statement {
         ident(name)
     }
 
+    fn scope(&mut self, columns: &[RemoteColumn]) {
+        let may = |c: &&RemoteColumn| c.ty == RemoteType::Double;
+        self.may_be_nan = columns.iter().filter(may).map(|c| c.name.clone()).collect();
+    }
+
+    /// `NaN` is greater than every number there ("Special floating point values"), and than none for M.
+    fn ordered(&self, column: &str, op: CmpOp, comparison: String) -> String {
+        if matches!(op, CmpOp::Gt | CmpOp::Ge) && self.may_be_nan.iter().any(|c| c == column) {
+            format!("({comparison} AND NOT isnan({}))", ident(column))
+        } else {
+            comparison
+        }
+    }
+
     fn literal(&mut self, v: &Literal) -> Result<String, String> {
         literal(self, v)
+    }
+
+    fn scoped(
+        &mut self,
+        columns: &[RemoteColumn],
+        write: &mut dyn FnMut(&mut dyn Dialect) -> Result<String, String>,
+    ) -> Option<Result<String, String>> {
+        let before = std::mem::take(&mut self.may_be_nan);
+        self.scope(columns);
+        let written = write(self);
+        self.may_be_nan = before;
+        Some(written)
     }
 
     fn beyond_ascii(&self, operand: &str) -> Option<String> {
@@ -134,6 +165,7 @@ impl Dialect for Statement {
 /// [`RemoteColumn::binary_collation`] is grouped and selected as `key COLLATE UTF8_BINARY`.
 pub fn select(q: &RemoteQuery, columns: &[RemoteColumn]) -> Result<Statement, String> {
     let mut st = Statement::plain("");
+    st.scope(columns);
     st.sql = sql_text::select_bound(&mut st, q, columns, |st, g| group_list(st, g, columns))?;
     Ok(st)
 }
@@ -147,6 +179,7 @@ fn group_list(st: &mut Statement, g: &Grouping, columns: &[RemoteColumn]) -> Res
     // a row expression's texts are bound, the select list being the first text bound
     let st = std::cell::RefCell::new(st);
     let text = |t: &str| literal(&mut st.borrow_mut(), &Literal::Text(t.to_string()));
+    let date = |v: &Literal| literal(&mut st.borrow_mut(), v);
     let mut items: Vec<String> = g
         .keys
         .iter()
@@ -186,6 +219,8 @@ fn group_list(st: &mut Statement, g: &Grouping, columns: &[RemoteColumn]) -> Res
                     function: &|f| f,
                     text: &text,
                     text_column: &|c: &RemoteColumn| sql_text::key(&**st.borrow(), c),
+                    date: &date,
+                    date_column: &|c: &RemoteColumn| ident(&c.name),
                     nan: "",
                     wide_int: "",
                 };
@@ -384,6 +419,38 @@ mod tests {
         );
     }
 
+    /// The key of a row that a condition keeps of another table, a number that is not whole, a moment.
+    #[test]
+    fn keys_of_another_table_fractions_and_moments() {
+        let at = |column: &str, value| Pred::Compare {
+            column: column.into(),
+            op: CmpOp::Ge,
+            value,
+        };
+        let fraction = |digits: &str, float| Literal::Fraction {
+            digits: digits.into(),
+            float,
+        };
+        let among = Pred::Among {
+            column: "k".into(),
+            table: "T".into(),
+            key: "id".into(),
+            columns: Vec::new(),
+            filter: vec![Pred::NotNull("id".into()), at("w", fraction("2.5", true))],
+        };
+        let made = sel(&q(None, vec![among], None));
+        assert!(
+            made.sql
+                .ends_with("WHERE `k` IN (SELECT `id` FROM T WHERE `id` IS NOT NULL AND `w` >= :p0)"),
+            "{}",
+            made.sql
+        );
+        assert_eq!(
+            made.parameters,
+            vec![json!({"name": "p0", "value": "2.5", "type": "DOUBLE"})]
+        );
+    }
+
     #[test]
     fn native_text_lists_the_parameters_after_the_sql() {
         let s = sel(&q(
@@ -522,5 +589,42 @@ mod join_tests {
                 "{sql}"
             );
         }
+    }
+
+    /// The source's NaN is greater than every number, M's than none.
+    #[test]
+    fn a_nan_is_not_greater_than_a_number() {
+        let asked = |op, ty| {
+            let filter = vec![Pred::Compare {
+                column: "D".into(),
+                op,
+                value: Literal::Int(5),
+            }];
+            let q = RemoteQuery {
+                table: vec!["a".into(), "b".into(), "c".into()],
+                filter,
+                ..RemoteQuery::default()
+            };
+            let d = RemoteColumn {
+                name: "D".into(),
+                ty,
+                comparable: true,
+                padded_text: false,
+                binary_collation: None,
+            };
+            select(&q, &[d]).unwrap().sql
+        };
+        let sql = asked(CmpOp::Gt, RemoteType::Double);
+        assert!(sql.contains("AND NOT isnan(`D`)"), "{sql}");
+        assert!(
+            !asked(CmpOp::Lt, RemoteType::Double)
+                .to_lowercase()
+                .contains("nan")
+        );
+        assert!(
+            !asked(CmpOp::Gt, RemoteType::Decimal)
+                .to_lowercase()
+                .contains("nan")
+        );
     }
 }

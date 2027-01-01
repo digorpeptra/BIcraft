@@ -112,8 +112,8 @@ click in drill mode never selects (`view.interact select` answers `drilled: fals
 
 Drilled into 2024, *next level* showed the months of 2024 only (1, 2, 4, 8, 11), titled by Month
 alone: the drill filter stays, the drilled level is no longer shown. (Desktop's title names every
-level shown, "Total by Year, Quarter and Month" at the lowest level of an expanded chart; BIcraft's
-auto title names two categories at most, "Total by Year and Quarter".) *Drill up* then showed the
+level shown, "Total by Year, Quarter and Month" at the lowest level of an expanded chart, and so does
+BIcraft's.) *Drill up* then showed the
 quarters of 2024 titled by Quarter alone; a second *drill up* showed both years. BIcraft kept
 showing the level drilled into (title "Year and Month", Year grouped); since 2026-12-17 the drill
 state keeps the levels *next level* hid (`hidden`, also in the snapshot's `drill`). Drill up from

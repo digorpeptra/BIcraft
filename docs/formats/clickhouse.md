@@ -2,7 +2,8 @@
 
 Status: implemented 2026-12-13 (G21) from the sources below, and tested against the scripted HTTP server of
 `crates/clickhouse/src/fake.rs`; run against a real ClickHouse 26.12.5.12 (the public container image, plain
-HTTP) since 2026-12-23 (G482, *Tested*). ClickHouse Cloud was not reached.
+HTTP) since 2026-12-23 (G482, *Tested*), and 26.12.13.5 since 2027-01-01. ClickHouse Cloud was not reached. Each statement has a `query_id` of its own, by which one
+nobody waits for is stopped (`KILL QUERY`): the server goes on with a statement whose client has gone.
 `ClickHouse.Database(server, port [, database [, options]])` in BIcraft's Power Query evaluator,
 over ClickHouse's HTTP interface, HTTPS unless the caller turns encryption off, signing in with a
 user name and password. Opt-in like the other database connectors ([data-sources.md](data-sources.md),
@@ -84,6 +85,7 @@ sees it), and these URL parameters:
 | `join_use_nulls=1` | a left join's missing row gives `NULL`s, as M, not the column type's default |
 | `prefer_column_name_to_alias=1` | an aggregate named like a column does not hide that column in `WHERE` |
 | `output_format_json_quote_64bit_integers=1`, `output_format_json_quote_decimals=1`, `output_format_json_quote_denormals=1` | 64-bit integers and decimals as JSON text, so no digit is lost to a double; infinities and NaN as text |
+| `http_write_exception_in_output_format=0` | an error in the middle of an answer ends it as text, not as one more row of the format (ClickHouse's `Settings.cpp`: 23.9 and later, on by default up to 25.10); a server that does not know the setting is asked again without it |
 
 The client follows no redirect, uses no proxy and, over HTTPS, checks the server's certificate
 against the bundled roots (`BICRAFT_CLICKHOUSE_CA_FILE` replaces them with a PEM file of

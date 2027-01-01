@@ -9,13 +9,16 @@
 //! evaluated already is judged, so that the check loads no table (the Problems pane runs it after each
 //! edit); asked for the values, it evaluates the others within [`DATA_BUDGET`]. The visuals not
 //! reached are counted.
+//! - A measure that fails on its own, which the visuals cannot say when none shows it
+//!   ([`measures_alone`], `model.validate {values: true}`).
+//!
 //! Warnings: the file opens, and other data may give other values.
 //!
 //! Role: validate visual value filter
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bicraft_dax::ModelIndex;
 use bicraft_dax::deps::{DependencyGraph, ObjectRef, dependencies};
@@ -31,6 +34,8 @@ use crate::snapshot::SnapshotLimits;
 
 /// Time spent evaluating the visuals' values.
 const DATA_BUDGET: Duration = Duration::from_secs(10);
+/// Time given to one measure evaluated alone.
+const MEASURE_BUDGET: Duration = Duration::from_secs(2);
 /// Longest table read to see whether it has rows.
 const MAX_ROWS: usize = 100_000_000;
 /// Most objects followed from one measure.
@@ -70,7 +75,8 @@ pub(crate) fn check(s: &Session, r: &Report, evaluate: bool) -> Found {
         on: false,
         main: false,
         only: &HashSet::new(),
-        shown_page: false,
+        pages: preview::PagesAsked::Every,
+        cause: crate::perf::Cause::View,
         last: None,
     };
     // (a visual without its data was not reached)
@@ -117,6 +123,57 @@ pub(crate) fn check(s: &Session, r: &Report, evaluate: bool) -> Found {
         }
     }
     out
+}
+
+/// What evaluating the measures alone says.
+#[derive(Default)]
+pub(crate) struct Alone {
+    /// The table, the name and the error of each measure that fails at its grand total.
+    pub failing: Vec<(String, String, String)>,
+    pub evaluated: usize,
+    /// Not reached in time, stopped by their own limit, or without their data here.
+    pub unchecked: usize,
+}
+
+/// Each measure of the model evaluated alone, within [`DATA_BUDGET`] in all: one that fails is said
+/// though no visual shows it.
+pub(crate) fn measures_alone(s: &Session) -> Alone {
+    let mut out = Alone::default();
+    let started = Instant::now();
+    let measures = s.model.iter().flat_map(|m| &m.tables);
+    for (t, x) in measures.flat_map(|t| t.measures.iter().map(move |x| (t, x))) {
+        let left = DATA_BUDGET.saturating_sub(started.elapsed());
+        if left.is_zero() || s.is_cancelled() {
+            out.unchecked = out.unchecked.saturating_add(1);
+            continue;
+        }
+        match measure_alone(s, &x.name, left.min(MEASURE_BUDGET)) {
+            Ok(_) => out.evaluated = out.evaluated.saturating_add(1),
+            // (what this machine has no data, time or memory for says nothing of the measure)
+            Err(why)
+                if why.contains(preview::DATA_UNAVAILABLE)
+                    || why.contains(preview::OVER_BUDGET)
+                    || bicraft_mem::Refused::is_said_in(&why) =>
+            {
+                out.unchecked = out.unchecked.saturating_add(1);
+            }
+            Err(why) => {
+                out.evaluated = out.evaluated.saturating_add(1);
+                out.failing.push((t.name.clone(), x.name.clone(), why));
+            }
+        }
+    }
+    out
+}
+
+/// The measure `name` evaluated alone, at its grand total.
+pub(crate) fn measure_alone(s: &Session, name: &str, most: Duration) -> Result<Value, String> {
+    let most = u64::try_from(most.as_millis()).unwrap_or(u64::MAX);
+    // (a server's own limit on a query holds here too)
+    let cap = s.server_config().and_then(crate::ServerConfig::dax_timeout_cap);
+    let most = cap.map_or(most, |c| most.min(c)).max(1);
+    let query = format!("EVALUATE ROW(\"v\", {})", dax_measure(name));
+    preview::dax_evaluate(s, &json!({"query": query, "timeout_ms": most, "max_rows": 1}))
 }
 
 /// Whether a visual's data hold no value at all.

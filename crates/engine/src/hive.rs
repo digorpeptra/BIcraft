@@ -11,51 +11,35 @@
 //!
 //! Role: connect connector
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bicraft_hive::{Credential, Flavor, HiveConnector, Password, Settings, server};
 use serde_json::{Value, json};
 
 use crate::Session;
+use crate::credentials_kept::{Kept, KeptBy, Most, UserAndPassword};
 use crate::params::{allow, opt_bool, opt_str, str_param};
-
-/// The stored credentials: by connector name and normalized server.
-type Store = HashMap<(&'static str, String), Option<Credential>>;
 
 /// Credentials by connector and normalized server name, shared by the connectors of the
 /// session; `None` is Impala's anonymous access.
-#[derive(Clone, Default)]
-pub struct HiveCredentials(Arc<Mutex<Store>>);
+pub type HiveCredentials = Kept<Servers>;
 
-impl std::fmt::Debug for HiveCredentials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let n = self.0.lock().map(|m| m.len()).unwrap_or(0);
-        write!(f, "HiveCredentials({n} servers)")
+/// What [`HiveCredentials`] are kept by.
+pub struct Servers;
+
+impl KeptBy for Servers {
+    type Held = Option<Credential>;
+    const NAME: &'static str = "HiveCredentials";
+
+    fn key(source: &str) -> String {
+        source.to_string()
     }
 }
 
-impl HiveCredentials {
-    fn map(&self) -> std::sync::MutexGuard<'_, Store> {
-        match self.0.lock() {
-            Ok(m) => m,
-            Err(p) => p.into_inner(),
-        }
-    }
-
-    /// Stores the credential of `server` (`None`: anonymous access).
-    pub fn set(&self, flavor: Flavor, server: &str, c: Option<Credential>) {
-        self.map().insert((flavor.name(), key(flavor, server)), c);
-    }
-
-    pub fn clear(&self, flavor: Flavor, server: &str) -> bool {
-        self.map().remove(&(flavor.name(), key(flavor, server))).is_some()
-    }
-
-    /// The stored credential: `Some(None)` is anonymous access.
-    pub fn get(&self, flavor: Flavor, server: &str) -> Option<Option<Credential>> {
-        self.map().get(&(flavor.name(), key(flavor, server))).cloned()
-    }
+/// The source the credentials of `server` are kept for: its connector's name and its own
+/// ([`key`]). One server's are not another connector's.
+pub(crate) fn slot(flavor: Flavor, server: &str) -> String {
+    format!("{} {}", flavor.name(), key(flavor, server))
 }
 
 /// The connector named `kind` (`spark`, `impala`, `hivellap`, `azurehivellap`).
@@ -115,7 +99,7 @@ fn entry(flavor: Flavor) -> &'static str {
 
 /// The credentials of `server`: the session's, else the environment's.
 fn credential(store: &HiveCredentials, flavor: Flavor, server: &str) -> Result<Option<Credential>, String> {
-    if let Some(c) = store.get(flavor, server) {
+    if let Some(c) = store.get(&slot(flavor, server)) {
         return Ok(c);
     }
     let (user_var, password_var) = (flavor.env_var("USER"), flavor.env_var("PASSWORD"));
@@ -144,11 +128,12 @@ pub(crate) fn connector(s: &Session, flavor: Flavor) -> Result<Arc<HiveConnector
         None => Settings::from_env(flavor)?,
     };
     let store = s.hive_credentials.clone();
-    Ok(Arc::new(HiveConnector::new(
+    let c = HiveConnector::new(
         flavor,
         Arc::new(move |server: &str| credential(&store, flavor, server)),
         settings,
-    )))
+    );
+    Ok(Arc::new(c.with_told(crate::call_scope::told_now())))
 }
 
 /// `source.credentials {kind: spark | impala | hivellap | azurehivellap, server, user?, password?,
@@ -163,7 +148,7 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value, flavor: Flavor) -> 
     let server = str_param(p, "server")?;
     check_server(flavor, server)?;
     if opt_bool(p, "clear")?.unwrap_or(false) {
-        let cleared = s.hive_credentials.clear(flavor, server);
+        let cleared = s.hive_credentials.clear(&slot(flavor, server));
         return Ok(json!({"kind": kind, "server": key(flavor, server), "stored": false, "cleared": cleared}));
     }
     match (
@@ -177,7 +162,7 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value, flavor: Flavor) -> 
             if p.get("user").is_some() || p.get("password").is_some() {
                 return Err("anonymous access takes no `user` or `password`".into());
             }
-            s.hive_credentials.set(flavor, server, None);
+            s.hive_credentials.set(&slot(flavor, server), None)?;
             return Ok(
                 json!({"kind": kind, "server": key(flavor, server), "authentication": "anonymous", "stored": true}),
             );
@@ -192,33 +177,22 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value, flavor: Flavor) -> 
             ));
         }
     }
-    let user = str_param(p, "user")?;
-    if user.trim().is_empty() || user.chars().count() > 255 || user.contains('\0') {
-        return Err(format!(
-            "`user` must be a {product} user name of 1 to 255 characters"
-        ));
+    let (user, password) = UserAndPassword {
+        product,
+        user_is: "user name",
+        user: Most::Chars(255),
+        password: Most::Chars(1024),
+        required: true,
+        in_header: false,
     }
-    let password = match p.get("password") {
-        None | Some(Value::Null) => "",
-        Some(Value::String(pw)) => pw.as_str(),
-        Some(_) => return Err("`password` must be text".into()),
-    };
-    if password.is_empty() {
-        return Err(format!(
-            "`password` is required: {product} signs in with a user name and its password"
-        ));
-    }
-    if password.chars().count() > 1024 || password.contains('\0') {
-        return Err("`password` is longer than 1024 characters or holds a NUL character".into());
-    }
+    .read(p)?;
     s.hive_credentials.set(
-        flavor,
-        server,
+        &slot(flavor, server),
         Some(Credential {
             user: user.to_string(),
             password: Password::new(password),
         }),
-    );
+    )?;
     Ok(json!({"kind": kind, "server": key(flavor, server), "authentication": "database", "stored": true}))
 }
 
@@ -323,16 +297,16 @@ mod tests {
         assert_eq!(key(Flavor::Spark, "HTTPS://Srv/cliservice"), "srv:443");
         let c = HiveCredentials::default();
         c.set(
-            Flavor::Spark,
-            "srv",
+            &slot(Flavor::Spark, "srv"),
             Some(Credential {
                 user: "u".into(),
                 password: Password::new("hunter2"),
             }),
-        );
-        assert!(c.get(Flavor::Spark, "SRV:10000").is_some());
+        )
+        .unwrap();
+        assert!(c.get(&slot(Flavor::Spark, "SRV:10000")).is_some());
         // the same host is another source for Impala
-        assert!(c.get(Flavor::Impala, "srv:10000").is_none());
+        assert!(c.get(&slot(Flavor::Impala, "srv:10000")).is_none());
         assert!(!format!("{c:?}").contains("hunter2"));
         assert_eq!(key(Flavor::HiveLlap, "Llap"), "llap:10500");
         assert_eq!(key(Flavor::HiveLlap, "http://llap"), "llap:10501");
@@ -341,7 +315,7 @@ mod tests {
             "c.azurehdinsight.net:443"
         );
         assert_eq!(flavor("azurehivellap"), Some(Flavor::AzureHiveLlap));
-        assert!(c.clear(Flavor::Spark, "srv"));
-        assert!(c.get(Flavor::Spark, "srv").is_none());
+        assert!(c.clear(&slot(Flavor::Spark, "srv")));
+        assert!(c.get(&slot(Flavor::Spark, "srv")).is_none());
     }
 }

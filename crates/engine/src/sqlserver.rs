@@ -8,45 +8,28 @@
 //! idle connections (`Session::sql_pool`), so the evaluations of a visual log in once. See
 //! docs/formats/tds.md and docs/dev/mcp.md, "Get data".
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bicraft_sqlserver::synapse::SynapseConnector;
 use bicraft_sqlserver::{Credential, Password, Settings, SqlServerConnector};
 use serde_json::{Value, json};
 
 use crate::Session;
+use crate::credentials_kept::{Kept, KeptBy};
 use crate::params::{allow, opt_bool, opt_str, str_param};
 
 /// Credentials by normalized server name, shared by the connectors of the session.
-#[derive(Clone, Default)]
-pub struct SqlCredentials(Arc<Mutex<HashMap<String, Credential>>>);
+pub type SqlCredentials = Kept<Servers>;
 
-impl std::fmt::Debug for SqlCredentials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let n = self.0.lock().map(|m| m.len()).unwrap_or(0);
-        write!(f, "SqlCredentials({n} servers)")
-    }
-}
+/// What [`SqlCredentials`] are kept by.
+pub struct Servers;
 
-impl SqlCredentials {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Credential>> {
-        match self.0.lock() {
-            Ok(m) => m,
-            Err(p) => p.into_inner(),
-        }
-    }
+impl KeptBy for Servers {
+    type Held = Credential;
+    const NAME: &'static str = "SqlCredentials";
 
-    pub fn set(&self, server: &str, c: Credential) {
-        self.map().insert(key(server), c);
-    }
-
-    pub fn clear(&self, server: &str) -> bool {
-        self.map().remove(&key(server)).is_some()
-    }
-
-    pub fn get(&self, server: &str) -> Option<Credential> {
-        self.map().get(&key(server)).cloned()
+    fn key(source: &str) -> String {
+        key(source)
     }
 }
 
@@ -455,7 +438,7 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
         crate::source_settings::trust(&mut settings.extra_roots, roots);
         s.sql_settings = Some(settings);
     }
-    s.sql_credentials.set(server, c);
+    s.sql_credentials.set(server, c)?;
     Ok(json!({"kind": "sqlserver", "server": key(server), "authentication": authentication, "stored": true}))
 }
 
@@ -474,7 +457,8 @@ mod tests {
                 user: "u".into(),
                 password: Password::new("hunter2"),
             },
-        );
+        )
+        .unwrap();
         assert!(c.get("SRV").is_some());
         assert!(!format!("{c:?}").contains("hunter2"));
         assert!(c.clear("srv"));
@@ -494,10 +478,12 @@ mod tests {
             let e = credential(&store, &sign_ins, server).unwrap_err();
             assert!(e.contains("Microsoft Entra") && e.contains("Fabric"), "{e}");
         }
-        store.set(
-            bicraft_sqlserver::fabric::DOMAIN,
-            Credential::AccessToken(Password::new("eyJ.sql")),
-        );
+        store
+            .set(
+                bicraft_sqlserver::fabric::DOMAIN,
+                Credential::AccessToken(Password::new("eyJ.sql")),
+            )
+            .unwrap();
         assert!(matches!(
             credential(&store, &sign_ins, endpoint),
             Ok(Credential::AccessToken(_))

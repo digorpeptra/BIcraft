@@ -1,5 +1,4 @@
-//! The combinations of a grouping that a value can be in (`docs/dev/storage-engine.md`, "Groupings by
-//! the combinations the rows hold").
+//! The combinations of a grouping that a value can be in (`docs/dev/engine.md`, "Combinations that rows hold").
 //! Role: filter column row (fast-path)
 //!
 //! `SUMMARIZECOLUMNS(Customer[Name], Product[Name], …, "x", [Sales])` crosses the customers with
@@ -211,13 +210,14 @@ impl Engine<'_, '_> {
     }
 
     /// The table whose rows every one of `items` needs, among those of a cell or of the days a cell's are shifted to
-    /// ([`Shift`]): each is blank in a cell of `groups` where it shows no row under any of these filters. `None`: not known.
+    /// ([`Shift`]): each is blank in a cell of `groups` where it shows no row under any of these filters; and whether some value
+    /// reads the rows of the cell itself. `None`: not known.
     pub(super) fn rows_shifted<'e>(
         &mut self,
         items: impl Iterator<Item = CellItem<'e>>,
         fc: &FCtx,
         groups: &[ColId],
-    ) -> Option<(TabId, Vec<Shift>)> {
+    ) -> Option<(TabId, Vec<Shift>, bool)> {
         let sent = self.reads_a_source() && (!self.ctx.limits.top_rows || super::chosen::every_row());
         if self.store.is_none() || !self.groups.is_empty() || sent || super::chosen::every_row() {
             return None;
@@ -237,6 +237,12 @@ impl Engine<'_, '_> {
                 return None;
             }
         }
+        let own = !tabs.is_empty();
+        for t in at.moved.into_inner() {
+            if !tabs.contains(&t) {
+                tabs.push(t);
+            }
+        }
         let [t] = tabs.as_slice() else {
             return None;
         };
@@ -254,7 +260,7 @@ impl Engine<'_, '_> {
                 return None;
             }
         }
-        Some((*t, shifts))
+        Some((*t, shifts, own))
     }
 
     /// The columns whose filters the arguments `all` of a `CALCULATE` replace by constants, when each is a shift of the
@@ -296,7 +302,7 @@ impl Engine<'_, '_> {
     }
 
     /// A column named with its table.
-    fn plain_column_id(&self, e: &Expr) -> Option<ColId> {
+    pub(super) fn plain_column_id(&self, e: &Expr) -> Option<ColId> {
         match e {
             Expr::Column {
                 table: Some(table),
@@ -605,7 +611,7 @@ impl Engine<'_, '_> {
                         compared: tables.collect::<Option<Vec<TabId>>>()?,
                         ..At::new(at.fc, at.groups)
                     };
-                    let of = self.empty(arg(args, 0)?, names, env, &inside, tabs, d)?;
+                    let of = self.empty(arg(args, 0)?, names, env, &inside, &mut at.moved.borrow_mut(), d)?;
                     if of.blank() {
                         shifts.borrow_mut().push(Shift {
                             args: args.clone(),
@@ -628,7 +634,8 @@ impl Engine<'_, '_> {
                         span: e.span(),
                     });
                     if self.shifts_days(days.as_ref(), at) {
-                        let of = self.empty(x, names, env, &At::new(at.fc, at.groups), tabs, d)?;
+                        let inside = At::new(at.fc, at.groups);
+                        let of = self.empty(x, names, env, &inside, &mut at.moved.borrow_mut(), d)?;
                         if of.blank() {
                             shifts.borrow_mut().push(Shift {
                                 args: vec![None, days],
@@ -1051,6 +1058,8 @@ struct At<'a> {
     known: RefCell<HashMap<String, Known>>,
     /// Each `CALCULATE` met whose rows are not the cell's ([`Shift`]); `None`: one is not followed.
     shifts: Option<RefCell<Vec<Shift>>>,
+    /// The tables whose rows under these filters alone a value reads, not those of the cell.
+    moved: RefCell<Vec<TabId>>,
     /// The tables a `CALCULATE` around compares a column of: a condition further in may take the place of its own.
     compared: Vec<TabId>,
 }
@@ -1062,6 +1071,7 @@ impl<'a> At<'a> {
             groups,
             known: RefCell::default(),
             shifts: None,
+            moved: RefCell::default(),
             compared: Vec::new(),
         }
     }

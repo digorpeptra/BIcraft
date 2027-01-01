@@ -6,10 +6,10 @@
 //! binding read by `TO_DATE(?, 'YYYY-MM-DD')`; a logical is `TRUE` or `FALSE`.
 
 use bicraft_data::connect::{
-    AggFn, Arg, Grouping, Literal, RemoteColumn, RemoteQuery, RemoteType, RowKind, RowSql,
+    AggFn, Arg, CmpOp, Grouping, Literal, RemoteColumn, RemoteQuery, RemoteType, RowKind, RowSql,
 };
 #[cfg(test)]
-use bicraft_data::connect::{CmpOp, Join, Pred};
+use bicraft_data::connect::{Join, Pred};
 use bicraft_data::sql_text::{self, Dialect};
 use serde_json::{Map, Value, json};
 
@@ -22,6 +22,8 @@ pub struct Statement {
     /// `schema`); `None` for statements that name their tables in full.
     pub database: Option<String>,
     pub schema: Option<String>,
+    /// The columns in scope that may hold `NaN`.
+    may_be_nan: Vec<String>,
 }
 
 impl Statement {
@@ -31,6 +33,7 @@ impl Statement {
             bindings: Vec::new(),
             database: None,
             schema: None,
+            may_be_nan: Vec::new(),
         }
     }
 
@@ -105,7 +108,7 @@ pub(crate) fn path(names: &[String]) -> String {
 fn literal(st: &mut Statement, v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
-        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) => {
+        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) | Literal::Fraction { .. } => {
             return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into());
         }
         Literal::Int(n) => st.bind("FIXED", n.to_string()).to_string(),
@@ -120,6 +123,20 @@ fn literal(st: &mut Statement, v: &Literal) -> Result<String, String> {
 impl Dialect for Statement {
     fn ident(&self, name: &str) -> String {
         ident(name)
+    }
+
+    fn scope(&mut self, columns: &[RemoteColumn]) {
+        let may = |c: &&RemoteColumn| c.ty == RemoteType::Double;
+        self.may_be_nan = columns.iter().filter(may).map(|c| c.name.clone()).collect();
+    }
+
+    /// `NaN` is greater than every number there ("Numeric data types", *Special values*), and than none for M.
+    fn ordered(&self, column: &str, op: CmpOp, comparison: String) -> String {
+        if matches!(op, CmpOp::Gt | CmpOp::Ge) && self.may_be_nan.iter().any(|c| c == column) {
+            format!("({comparison} AND {} <> 'NaN'::FLOAT)", ident(column))
+        } else {
+            comparison
+        }
     }
 
     fn literal(&mut self, v: &Literal) -> Result<String, String> {
@@ -138,6 +155,7 @@ impl Dialect for Statement {
 /// [`RemoteColumn::binary_collation`] is grouped and selected as `COLLATE(key, 'utf8')`.
 pub fn select(q: &RemoteQuery, columns: &[RemoteColumn]) -> Result<Statement, String> {
     let mut st = Statement::plain("");
+    st.scope(columns);
     st.sql = sql_text::select_bound(&mut st, q, columns, |st, g| group_list(st, g, columns))?;
     Ok(st)
 }
@@ -151,6 +169,7 @@ fn group_list(st: &mut Statement, g: &Grouping, columns: &[RemoteColumn]) -> Res
     // a row expression's texts are bound, the select list being the first text bound
     let st = std::cell::RefCell::new(st);
     let text = |t: &str| literal(&mut st.borrow_mut(), &Literal::Text(t.to_string()));
+    let date = |v: &Literal| literal(&mut st.borrow_mut(), v);
     let mut items: Vec<String> = g
         .keys
         .iter()
@@ -188,6 +207,8 @@ fn group_list(st: &mut Statement, g: &Grouping, columns: &[RemoteColumn]) -> Res
                     function: &|f| f,
                     text: &text,
                     text_column: &|c: &RemoteColumn| sql_text::key(&**st.borrow(), c),
+                    date: &date,
+                    date_column: &|c: &RemoteColumn| ident(&c.name),
                     nan: "",
                     wide_int: "",
                 };
@@ -480,5 +501,42 @@ mod join_tests {
         assert!(rows.sql.starts_with(
             "SELECT \"CUST\", \"AMT\", \"REGION\" FROM \"SALES\".\"PUBLIC\".\"ORDERS\" LEFT JOIN "
         ));
+    }
+
+    /// The source's NaN is greater than every number, M's than none.
+    #[test]
+    fn a_nan_is_not_greater_than_a_number() {
+        let asked = |op, ty| {
+            let filter = vec![Pred::Compare {
+                column: "D".into(),
+                op,
+                value: Literal::Int(5),
+            }];
+            let q = RemoteQuery {
+                table: vec!["a".into(), "b".into(), "c".into()],
+                filter,
+                ..RemoteQuery::default()
+            };
+            let d = RemoteColumn {
+                name: "D".into(),
+                ty,
+                comparable: true,
+                padded_text: false,
+                binary_collation: None,
+            };
+            select(&q, &[d]).unwrap().sql
+        };
+        let sql = asked(CmpOp::Gt, RemoteType::Double);
+        assert!(sql.contains("AND \"D\" <> 'NaN'::FLOAT"), "{sql}");
+        assert!(
+            !asked(CmpOp::Lt, RemoteType::Double)
+                .to_lowercase()
+                .contains("nan")
+        );
+        assert!(
+            !asked(CmpOp::Gt, RemoteType::Decimal)
+                .to_lowercase()
+                .contains("nan")
+        );
     }
 }

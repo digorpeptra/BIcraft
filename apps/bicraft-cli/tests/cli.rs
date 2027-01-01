@@ -794,7 +794,8 @@ fn usage_and_unused_subcommands() {
     assert_eq!(exit_code(&["usage", bim, "[Nope]"]).0, 2);
 }
 
-/// `bicraft-cli build-info`: what release checks read (docs/dev/webui.md): the version and whether the
+/// `bicraft-cli build-info`: what release checks read (docs/dev/interface.md, "Building and embedding"): the version
+/// and whether the
 /// browser app is embedded, matching the build's `BICRAFT_WEBUI_DIR`.
 #[test]
 fn build_info_reports_the_browser_app() {
@@ -960,4 +961,68 @@ fn redact_writes_a_copy_without_the_secrets() {
         said.contains("nothing proves") && said.contains("check.unchecked"),
         "{said}"
     );
+}
+
+/// G1103: Ctrl+C ends a long refresh as a cancellation does (Unix: the signal is sent with `kill`), the files as they were.
+#[cfg(unix)]
+#[test]
+fn ctrl_c_stops_a_refresh_and_leaves_its_files_alone() {
+    let dir = temp_dir("stopped");
+    let model = dir.path().join("m.bim");
+    let long = "let L = List.Generate(() => 0, each _ < 900000000, each _ + 1) in #table(type table [N = Int64.Type], {{List.Count(L)}})";
+    let table = json!({"name": "T", "columns": [{"name": "N", "dataType": "int64", "sourceColumn": "N"}],
+        "partitions": [{"name": "T", "source": {"type": "m", "expression": long}}]});
+    let bim =
+        json!({"name": "m", "compatibilityLevel": 1600, "model": {"culture": "en-US", "tables": [table]}});
+    std::fs::write(&model, bim.to_string()).unwrap();
+    let project = dir.path().join("p/P.pbip");
+    let (code, out) = exit_code(&["convert", model.to_str().unwrap(), project.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}");
+    let files = || {
+        let mut all: Vec<_> = walk(dir.path())
+            .into_iter()
+            .map(|p| (std::fs::read(&p).unwrap(), p))
+            .collect();
+        all.sort();
+        all
+    };
+    let before = files();
+    let started = std::time::Instant::now();
+    let child = bicraft()
+        .args(["refresh", project.to_str().unwrap()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1_500));
+    let pid = child.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = child.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(130), "{said}");
+    assert!(
+        said.contains("no file was left half written"),
+        "after {:?}: {said}",
+        started.elapsed()
+    );
+    assert!(files() == before);
+}
+
+#[cfg(unix)]
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut all = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        match path.is_dir() {
+            true => all.extend(walk(&path)),
+            false => all.push(path),
+        }
+    }
+    all
 }

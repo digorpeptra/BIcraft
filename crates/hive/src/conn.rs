@@ -419,7 +419,7 @@ impl Conn {
                     io.read_exact(&mut len).map_err(|e| wire::io_error(p, &e))?;
                     let n = u32::from_be_bytes(len) as usize;
                     if n > max {
-                        return Err(wire::protocol(
+                        return Err(wire::stopped(
                             p,
                             format!("a reply of {n} bytes, more than the {max} allowed"),
                         ));
@@ -635,6 +635,8 @@ impl Conn {
         let mut columns: Vec<RemoteColumn> = desc.iter().map(types::column).collect();
         crate::sql::rename(&mut columns, names);
         let mut kept = 0usize;
+        let waits = self.command_timeout;
+        let mut late = Instant::now().checked_add(waits);
         loop {
             let r = self.call(method::FETCH_RESULTS, cli::fetch(op, self.batch))?;
             self.check(&r)?;
@@ -643,8 +645,19 @@ impl Conn {
                 None => Vec::new(),
             };
             if rows.is_empty() {
-                break;
+                // (HiveServer2 never says that more come; Impala does where no row is ready in time)
+                let more = r.bool(2) == Some(true)
+                    || cli::status_of(&r).is_ok_and(|s| s.code == cli::status::STILL_EXECUTING);
+                if !more {
+                    break;
+                }
+                if late.is_some_and(|d| Instant::now() >= d) {
+                    return Err(self.too_long());
+                }
+                bicraft_env::deadline::sleep(Duration::from_millis(10));
+                continue;
             }
+            late = Instant::now().checked_add(waits);
             for row in rows {
                 if kept >= max_rows {
                     return Err(ConnectError::new(

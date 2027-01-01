@@ -130,6 +130,19 @@ fn every_language_has_a_complete_table() {
     }
 }
 
+/// Every level an axis shows is named (Power BI Desktop, docs/formats/drill-desktop.md).
+#[test]
+fn an_automatic_title_names_every_level() {
+    let levels = ["Year", "Quarter", "Month"].map(String::from);
+    let title = |tag: &str| {
+        UiLanguage::parse(tag)
+            .unwrap()
+            .auto_title(&["Total".into()], &levels)
+    };
+    assert_eq!(title("en-US"), "Total by Year, Quarter and Month");
+    assert_eq!(title("fr-FR"), "Total par Year, Quarter et Month");
+}
+
 #[test]
 fn auto_titles_per_language() {
     let vals = ["Total".to_string()];
@@ -162,16 +175,16 @@ fn auto_titles_per_language() {
     assert_eq!(en.auto_title(&vals, &[]), "Total");
     assert_eq!(en.auto_title(&[], &cats), "Region, Category");
     assert_eq!(en.auto_title(&[], &[]), "");
-    // At most three values and two categories.
-    let many: Vec<String> = (0..10).map(|i| format!("V{i}")).collect();
-    assert_eq!(en.auto_title(&many, &many), "V0, V1 and V2 by V0 and V1");
+    // At most three values, and every category (Desktop 2.160.1151.0: "Total by Year, Quarter and Month").
+    let many: Vec<String> = (0..4).map(|i| format!("V{i}")).collect();
+    assert_eq!(en.auto_title(&many, &many), "V0, V1 and V2 by V0, V1, V2 and V3");
     // Capped length.
     let long = ["x".repeat(5000)];
     assert!(en.auto_title(&long, &long).chars().count() <= MAX_LABEL);
 }
 
 /// A text column's Min and Max are named its first and last, as Desktop 2.161.732.0 named them in
-/// tooltips ("Premier Product", "Dernier Product" in French, docs/dev/render.md "Tooltips"); a number
+/// tooltips ("Premier Product", "Dernier Product" in French, docs/dev/render.md "Clicks and tooltips"); a number
 /// column's keep "Min of" and "Max of", and both counts read "Count of".
 #[test]
 fn a_text_columns_min_and_max_are_its_first_and_last() {
@@ -419,6 +432,7 @@ fn english_strings_match_desktop_in_english() {
         "lacks_calculations",
         "lacks_highlight",
         "lacks_formatting",
+        "lacks_text",
         "not_computed",
     ] {
         assert_ne!(st[key], fr["strings"][key], "{key}");

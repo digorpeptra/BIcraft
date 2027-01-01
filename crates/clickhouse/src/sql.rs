@@ -70,6 +70,10 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("output_format_json_quote_denormals", "1"),
 ];
 
+/// An error in the middle of an answer ends it as text, not as one more row of its format, which a column of texts would
+/// take for a value (a setting of ClickHouse 23.9 and later, on by default up to 25.10).
+pub const ERRORS_APART: &str = "http_write_exception_in_output_format";
+
 /// The text inside quotes, `\`, `quote` and control characters escaped with a backslash.
 fn escaped(t: &str, quote: char) -> String {
     let mut out = String::with_capacity(t.len() + 2);
@@ -115,7 +119,7 @@ fn literal(v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(b) => if *b { "true" } else { "false" }.to_string(),
         Literal::Int(n) => n.to_string(),
-        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) => {
+        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) | Literal::Fraction { .. } => {
             return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into());
         }
         Literal::Text(t) => text_literal(t)?,
@@ -323,6 +327,8 @@ fn grouped(
                     function: &function,
                     text: &text_literal,
                     text_column: &|c: &RemoteColumn| ident(&c.name),
+                    date: &literal,
+                    date_column: &|c: &RemoteColumn| ident(&c.name),
                     nan: "",
                     wide_int: "Int256",
                 };

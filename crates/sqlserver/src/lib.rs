@@ -78,7 +78,7 @@ use std::time::Duration;
 
 use bicraft_data::connect::{
     Arg, ColumnChunks, ConnectError, ConnectErrorKind, Connector, ForeignKey, NativeQuery, NavEntry,
-    RemoteColumn, RemoteQuery, RemoteRows, Source,
+    RemoteColumn, RemoteQuery, RemoteRows, RowsFolding, Source, TableKeys,
 };
 use bicraft_data::told::Told;
 use rustls::ClientConfig;
@@ -391,6 +391,7 @@ impl Connector for SqlServerConnector {
             told: self.told.clone(),
             listings: HashMap::new(),
             tables: HashMap::new(),
+            keys: HashMap::new(),
         }))
     }
 }
@@ -467,6 +468,7 @@ impl SqlServerConnector {
             told: self.told.clone(),
             listings: HashMap::new(),
             tables: HashMap::new(),
+            keys: HashMap::new(),
         }))
     }
 }
@@ -519,6 +521,8 @@ struct SqlSource {
     listings: HashMap<Option<String>, Vec<Object>>,
     /// Columns of a table by its quoted name.
     tables: HashMap<String, Vec<Column>>,
+    /// What the catalog says of a table's keys, by its quoted name.
+    keys: HashMap<String, TableKeys>,
 }
 
 /// Most navigation entries listed.
@@ -704,7 +708,7 @@ impl SqlSource {
         })
     }
 
-    /// Runs `sql`; a failure other than a server error drops the connection.
+    /// Runs `sql`; a failure drops the connection.
     fn run(&mut self, sql: &str, max_rows: usize) -> Result<ResultSet, ConnectError> {
         let batch;
         let sql = if self.prelude.is_empty() {
@@ -714,9 +718,8 @@ impl SqlSource {
             &batch
         };
         let r = self.connect()?.query(sql, max_rows);
-        if let Err(e) = &r
-            && e.kind != ConnectErrorKind::DataSource
-        {
+        if r.is_err() {
+            // (it may be in the middle of an answer)
             self.conn = None;
         }
         r
@@ -805,8 +808,24 @@ impl SqlSource {
 
     /// The statement of a folded query, with the tables it joins.
     fn select(&mut self, q: &RemoteQuery) -> Result<String, ConnectError> {
-        let mut name = self.table(&q.table)?;
-        let mut cols = self.table_columns(&name)?;
+        self.select_columns(q).map(|(text, _)| text)
+    }
+
+    /// The statement of a folded query, and the columns of its rows where another reads them
+    /// ([`RemoteQuery::rows`]; none for a grouping with aggregates, which none reads).
+    fn select_columns(&mut self, q: &RemoteQuery) -> Result<(String, Vec<Column>), ConnectError> {
+        let failed = |e: String| ConnectError::new(ConnectErrorKind::DataSource, e);
+        let (mut name, mut cols) = match &q.rows {
+            Some(r) => {
+                let (text, columns) = self.select_columns(&r.query)?;
+                sql::rows(&text, &columns, r.change.as_ref()).map_err(failed)?
+            }
+            None => {
+                let name = self.table(&q.table)?;
+                let cols = self.table_columns(&name)?;
+                (name, cols)
+            }
+        };
         // a union: its branches' columns, in their order
         if let Some(first) = q.union.first() {
             cols = first
@@ -818,7 +837,7 @@ impl SqlSource {
             for b in &q.union {
                 names.push(self.table(&b.table)?);
             }
-            name = sql::union(q, &names).map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))?;
+            name = sql::union(q, &names).map_err(failed)?;
         }
         let mut joined = Vec::with_capacity(q.joins.len());
         for j in &q.joins {
@@ -826,8 +845,20 @@ impl SqlSource {
             let c = self.table_columns(&n)?;
             joined.push((n, c));
         }
-        sql::select_joined(q, &name, &cols, &joined)
-            .map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))
+        let text = sql::select_joined(q, &name, &cols, &joined).map_err(failed)?;
+        let columns = if q.group.as_ref().is_none_or(|g| g.aggregates.is_empty()) {
+            sql::output(q, &cols, &joined).map_err(failed)?
+        } else {
+            Vec::new()
+        };
+        Ok((text, columns))
+    }
+
+    /// Whether the server speaks the whole of T-SQL: not Dataverse's endpoint, nor the warehouses of
+    /// Synapse, Fabric and a datamart, on which nothing more than one `SELECT` over tables was tried.
+    fn whole_sql(&self) -> bool {
+        let host = self.server.host.as_str();
+        !self.dataverse && !server::is_fabric(host) && !server::is_synapse(host) && !server::is_datamart(host)
     }
 
     fn table_columns(&mut self, name: &str) -> Result<Vec<Column>, ConnectError> {
@@ -850,20 +881,7 @@ impl Drop for SqlSource {
 }
 
 fn remote_columns(cols: &[Column]) -> Result<Vec<RemoteColumn>, ConnectError> {
-    cols.iter()
-        .map(|c| {
-            let (ty, comparable) =
-                c.ty.remote()
-                    .map_err(|e| ConnectError::new(e.kind, format!("{} (column `{}`)", e.message, c.name)))?;
-            Ok(RemoteColumn {
-                name: c.name.clone(),
-                ty,
-                comparable,
-                padded_text: c.ty.padded_text(),
-                binary_collation: c.ty.binary_twin(),
-            })
-        })
-        .collect()
+    cols.iter().map(sql::remote_column).collect()
 }
 
 fn rows(r: ResultSet) -> Result<RemoteRows, ConnectError> {
@@ -933,6 +951,13 @@ impl Source for SqlSource {
         remote_columns(&cols)
     }
 
+    fn whole_decimals(&mut self, path: &[String]) -> Result<Vec<String>, ConnectError> {
+        let name = self.table(path)?;
+        let columns = self.table_columns(&name)?;
+        let whole = columns.into_iter().filter(|c| c.ty.is_whole_decimal());
+        Ok(whole.map(|c| c.name).collect())
+    }
+
     fn fetch(&mut self, q: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
         if q.table.is_empty() && !(self.fold && !NativeQuery::plain(q)) {
             let Some(native) = self.query.clone() else {
@@ -984,6 +1009,21 @@ impl Source for SqlSource {
         self.folds_group()
     }
 
+    fn folds_moments(&self) -> bool {
+        self.folds_fractions()
+    }
+
+    fn folds_fractions(&self) -> bool {
+        self.folds_join()
+    }
+
+    fn named_within(&mut self, path: &[String]) -> Result<Option<String>, ConnectError> {
+        if !(self.folds_join()) {
+            return Ok(None);
+        }
+        self.table(path).map(Some)
+    }
+
     fn folds_any_case(&self) -> bool {
         self.folds_upper_key()
     }
@@ -1000,6 +1040,45 @@ impl Source for SqlSource {
 
     fn folds_join(&self) -> bool {
         self.query.is_none()
+    }
+
+    fn folds_having(&self) -> bool {
+        self.whole_sql()
+    }
+
+    fn folds_rows(&self) -> Option<RowsFolding> {
+        (self.query.is_none() && self.whole_sql()).then_some(RowsFolding {
+            full_join: true,
+            average: true,
+            ..RowsFolding::default()
+        })
+    }
+
+    fn table_keys(&mut self, path: &[String]) -> Result<TableKeys, ConnectError> {
+        let name = self.table(path)?;
+        if let Some(k) = self.keys.get(&name) {
+            return Ok(k.clone());
+        }
+        let (db, _) = self.split(path)?;
+        let hierarchical = self.hierarchical;
+        let list = self.objects(db.clone())?;
+        let (_, rest) = self.split(path)?;
+        let at = list.iter().find(|o| match rest {
+            [item] => !hierarchical && flat_name(&o.schema, &o.item) == *item,
+            [schema, item] => hierarchical && o.schema == *schema && o.item == *item,
+            _ => false,
+        });
+        let Some(o) = at else {
+            return Ok(TableKeys::default());
+        };
+        let text = sql::table_keys(db.as_deref(), &o.schema, &o.item);
+        let keys = match self.run(&text, MAX_LISTING) {
+            Ok(r) => TableKeys::from_rows(&r.rows),
+            Err(e) if e.kind == ConnectErrorKind::DataSource => TableKeys::default(),
+            Err(e) => return Err(e),
+        };
+        self.keys.insert(name, keys.clone());
+        Ok(keys)
     }
 
     fn folds_upper_key(&self) -> bool {
@@ -1095,6 +1174,7 @@ impl Source for SqlSource {
             told: self.told.clone(),
             listings: HashMap::new(),
             tables: HashMap::new(),
+            keys: HashMap::new(),
         })))
     }
 }

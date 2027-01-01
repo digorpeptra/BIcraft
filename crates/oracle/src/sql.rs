@@ -12,7 +12,7 @@
 //!
 //! Role: write sql
 
-use bicraft_data::connect::{Literal, RemoteColumn, RemoteQuery};
+use bicraft_data::connect::{CmpOp, Literal, RemoteColumn, RemoteQuery, RemoteType};
 use bicraft_data::sql_text::{self, Dialect};
 
 /// `"name"`.
@@ -40,7 +40,7 @@ fn literal(v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(_) => return Err("Oracle SQL has no logical constant before 23ai".into()),
         Literal::Int(n) => n.to_string(),
-        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) => {
+        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) | Literal::Fraction { .. } => {
             return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into());
         }
         Literal::Text(t) => text_literal(t)?,
@@ -54,7 +54,11 @@ fn literal(v: &Literal) -> Result<String, String> {
 }
 
 /// The dialect of [`sql_text`].
-struct Oracle;
+#[derive(Default)]
+struct Oracle {
+    /// The columns that may hold `NaN` (`BINARY_DOUBLE`).
+    may_be_nan: Vec<String>,
+}
 
 impl Dialect for Oracle {
     fn ident(&self, name: &str) -> String {
@@ -68,6 +72,20 @@ impl Dialect for Oracle {
     fn never(&self) -> &'static str {
         "1 = 0"
     }
+
+    fn scope(&mut self, columns: &[RemoteColumn]) {
+        let may = |c: &&RemoteColumn| c.ty == RemoteType::Double;
+        self.may_be_nan = columns.iter().filter(may).map(|c| c.name.clone()).collect();
+    }
+
+    /// `NaN` is greater than every number there ("Data Type Comparison Rules", *Numeric Values*), and than none for M.
+    fn ordered(&self, column: &str, op: CmpOp, comparison: String) -> String {
+        if matches!(op, CmpOp::Gt | CmpOp::Ge) && self.may_be_nan.iter().any(|c| c == column) {
+            format!("({comparison} AND {} IS NOT NAN)", ident(column))
+        } else {
+            comparison
+        }
+    }
 }
 
 /// `SELECT … FROM table [WHERE …] [ORDER BY …] [FETCH FIRST n ROWS ONLY]` over `table` (a quoted
@@ -80,7 +98,7 @@ pub fn select(q: &RemoteQuery, table: &str, columns: &[RemoteColumn]) -> Result<
     let mut unlimited = q.clone();
     unlimited.limit = None;
     let sql = sql_text::select_limit(
-        &mut Oracle,
+        &mut Oracle::default(),
         &unlimited,
         table,
         columns,
@@ -122,7 +140,7 @@ pub fn is_view(kind: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bicraft_data::connect::{CmpOp, Pred, RemoteType, SortKey};
+    use bicraft_data::connect::{Pred, SortKey};
 
     fn col(name: &str, ty: RemoteType) -> RemoteColumn {
         RemoteColumn {
@@ -212,5 +230,26 @@ mod tests {
         assert_eq!(path(&["a\"", "b"]), "\"a\"\"\".\"b\"");
         assert!(objects().contains("ALL_VIEWS") && objects().contains("ORACLE_MAINTAINED"));
         assert!(is_view("VIEW") && !is_view("TABLE"));
+    }
+
+    /// Oracle's NaN is greater than every number, M's than none.
+    #[test]
+    fn a_nan_is_not_greater_than_a_number() {
+        let asked = |op, ty| {
+            let filter = vec![Pred::Compare {
+                column: "D".into(),
+                op,
+                value: Literal::Int(5),
+            }];
+            let q = RemoteQuery {
+                filter,
+                ..RemoteQuery::default()
+            };
+            select(&q, "T", &[col("D", ty)]).unwrap()
+        };
+        let sql = asked(CmpOp::Ge, RemoteType::Double);
+        assert!(sql.ends_with("WHERE (\"D\" >= 5 AND \"D\" IS NOT NAN)"), "{sql}");
+        assert!(!asked(CmpOp::Lt, RemoteType::Double).contains("NAN"));
+        assert!(!asked(CmpOp::Ge, RemoteType::Decimal).contains("NAN"));
     }
 }

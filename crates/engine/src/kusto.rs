@@ -10,53 +10,29 @@
 //!
 //! Role: connect connector
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bicraft_kusto::{KustoConnector, Settings, Token};
 use serde_json::{Value, json};
 
 use crate::Session;
+use crate::credentials_kept::{Kept, KeptBy};
 use crate::params::{allow, opt_bool, str_param};
 
-/// Most clusters a session keeps a token for.
-const MAX_CLUSTERS: usize = 1000;
-
 /// Access tokens by cluster, shared by the connectors of the session.
-#[derive(Clone, Default)]
-pub struct KustoTokens(Arc<Mutex<HashMap<String, Token>>>);
+pub type KustoTokens = Kept<Clusters>;
 
-impl std::fmt::Debug for KustoTokens {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let n = self.0.lock().map(|m| m.len()).unwrap_or(0);
-        write!(f, "KustoTokens({n} clusters)")
-    }
-}
+/// What [`KustoTokens`] are kept by.
+pub struct Clusters;
 
-impl KustoTokens {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Token>> {
-        match self.0.lock() {
-            Ok(m) => m,
-            Err(p) => p.into_inner(),
-        }
-    }
+impl KeptBy for Clusters {
+    type Held = Token;
+    const NAME: &'static str = "KustoTokens";
+    const WHAT: &'static str = "tokens";
+    const SOURCES: &'static str = "clusters";
 
-    pub fn set(&self, cluster: &str, t: Token) -> Result<(), String> {
-        let mut m = self.map();
-        let k = bicraft_kusto::key(cluster);
-        if m.len() >= MAX_CLUSTERS && !m.contains_key(&k) {
-            return Err(format!("tokens are kept for {MAX_CLUSTERS} clusters at most"));
-        }
-        m.insert(k, t);
-        Ok(())
-    }
-
-    pub fn clear(&self, cluster: &str) -> bool {
-        self.map().remove(&bicraft_kusto::key(cluster)).is_some()
-    }
-
-    pub fn get(&self, cluster: &str) -> Option<Token> {
-        self.map().get(&bicraft_kusto::key(cluster)).cloned()
+    fn key(source: &str) -> String {
+        bicraft_kusto::key(source)
     }
 }
 

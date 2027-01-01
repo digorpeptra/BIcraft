@@ -38,3 +38,11 @@ spec:
                 name: bicraft
                 port:
                   number: 7878
+          # a provider's sign-out, 404 unless an issuer lists its clients
+          - path: /oidc/backchannel-logout
+            pathType: Exact
+            backend:
+              service:
+                name: bicraft
+                port:
+                  number: 7878

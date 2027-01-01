@@ -47,7 +47,7 @@ fn pbiviz_with(display: &str, capabilities: &Value) -> Vec<u8> {
         "visual": block, "apiVersion": "5.3.0",
         "capabilities": capabilities,
         "content": {"js": "var tiny = 1;", "css": "",
-                    "iconBase64": format!("data:image/png;base64,{}", crate::rich::base64(&icon_png()))}
+                    "iconBase64": format!("data:image/png;base64,{}", bicraft_env::encode::base64(&icon_png()))}
     });
     let mut p = bicraft_opc::Package::default();
     p.put("package.json", manifest.to_string().into_bytes(), false);
@@ -159,7 +159,10 @@ fn import_a_visual_from_a_file_adds_its_gallery_cell() {
     until(&mut h, "the custom visual", |a| !customs(a).is_empty());
     let c = h.state().sent.last().unwrap();
     assert_eq!(c.id, "visual.import_custom");
-    assert_eq!(c.params["data"], crate::rich::base64(&pbiviz("Tiny visual")));
+    assert_eq!(
+        c.params["data"],
+        bicraft_env::encode::base64(&pbiviz("Tiny visual"))
+    );
     steps(&mut h, 3);
     // its cell, with the package's icon (decoded from the snapshot's asset)
     let icon = customs(h.state())[0]["icon"]["id"].as_str().unwrap().to_string();

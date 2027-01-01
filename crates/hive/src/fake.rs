@@ -131,6 +131,9 @@ pub struct Script {
     /// How long each of them is held back, as HiveServer2 and Spark hold theirs (5 s, unless the
     /// operation ends before).
     pub held: Duration,
+    /// Every other fetch has no row ready yet and says that more come, as Impala answers past
+    /// `FETCH_ROWS_TIMEOUT_MS`.
+    pub idle: bool,
     /// Names of result columns come in lower case, as Hive's.
     pub lower_names: bool,
     /// Schema, name and `TABLE_TYPE` of each table `GetTables` lists.
@@ -152,6 +155,7 @@ impl Script {
             protocol: PROTOCOL_V10,
             polls: 1,
             held: Duration::ZERO,
+            idle: false,
             lower_names: false,
             tables: Vec::new(),
             columns: Vec::new(),
@@ -407,6 +411,8 @@ struct Op {
 
 #[derive(Default)]
 struct State {
+    /// The last fetch had no row ready.
+    idle: bool,
     opened: usize,
     next: u8,
     ops: HashMap<Vec<u8>, Op>,
@@ -784,9 +790,14 @@ fn handle<R: Read>(r: &mut R, script: &Script, seen: &Mutex<Seen>, st: &mut Stat
                 .get_mut(&guid_of(arg.strct(1)))
                 .ok_or_else(|| other("fetch of an unknown operation"))?;
             let from = op.fetched;
-            let to = from
-                .saturating_add(usize::try_from(max.max(0)).unwrap_or(0))
-                .min(op.rows.len());
+            let idle = script.idle && !st.idle && from < op.rows.len();
+            st.idle = idle;
+            let to = match idle {
+                true => from,
+                false => from
+                    .saturating_add(usize::try_from(max.max(0)).unwrap_or(0))
+                    .min(op.rows.len()),
+            };
             op.fetched = to;
             let part = op.rows.get(from..to).unwrap_or_default();
             let columns: Vec<Val> = op
@@ -801,7 +812,7 @@ fn handle<R: Read>(r: &mut R, script: &Script, seen: &Mutex<Seen>, st: &mut Stat
                 .with(3, Val::List(ty::STRUCT, columns));
             resp = resp
                 .with(1, ok())
-                .with(2, Val::Bool(false))
+                .with(2, Val::Bool(idle))
                 .with(3, Val::Struct(rowset));
         }
         method::CLOSE_OPERATION => {

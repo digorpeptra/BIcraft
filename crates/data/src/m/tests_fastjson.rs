@@ -283,8 +283,8 @@ fn columns_named_over_lists_and_lines_load_the_same_by_the_fast_path() {
     let dir = TempDir::new("fastjson-lines");
     let path = dir.join("data.json");
     let p = path.to_str().unwrap().replace('"', "\"\"");
-    let (mut taken, mut runs) = ([0; 4], [0; 4]);
-    for case in 0..160 {
+    let (mut taken, mut runs) = ([0; 7], [0; 7]);
+    for case in 0..280 {
         let keys: Vec<String> = (0..2 + rng.below(6)).map(|i| format!("K{i}")).collect();
         let damaged = rng.below(8) == 0;
         let records: Vec<String> = (0..1 + rng.below(60))
@@ -312,7 +312,7 @@ fn columns_named_over_lists_and_lines_load_the_same_by_the_fast_path() {
                 format!("{{{}}}", fields.join([",", ", "][rng.below(2)]))
             })
             .collect();
-        let form = case % 4;
+        let form = case % 7;
         let text = if form < 2 {
             format!("[{}]", records.join([",", ",\n", " , "][rng.below(3)]))
         } else {
@@ -341,9 +341,15 @@ fn columns_named_over_lists_and_lines_load_the_same_by_the_fast_path() {
             let names: Vec<String> = names.iter().map(|n| format!("\"{n}\"")).collect();
             format!("{{{}}}", names.join(", "))
         };
-        let (names, table) = if form == 0 {
+        let each = format!("List.Transform(Lines.FromBinary(File.Contents(\"{p}\")), each Json.Document(_))");
+        let (names, table) = if matches!(form, 0 | 4) {
+            let list = if form == 0 {
+                format!("Json.Document(File.Contents(\"{p}\"))")
+            } else {
+                each
+            };
             let table = format!(
-                "Table.FromRecords(Json.Document(File.Contents(\"{p}\")), {}, MissingField.UseNull)",
+                "Table.FromRecords({list}, {}, MissingField.UseNull)",
                 quoted(&asked)
             );
             (asked, table)
@@ -358,6 +364,11 @@ fn columns_named_over_lists_and_lines_load_the_same_by_the_fast_path() {
                 2 => format!(
                     "Table.TransformColumns(Table.FromColumns({{Lines.FromBinary(File.Contents(\"{p}\"), \
                      null, null, 65001)}}), {{{{\"Column1\", Json.Document}}}})"
+                ),
+                5 => format!("Table.FromList({each}, {list}"),
+                6 => format!(
+                    "Table.TransformColumns(Table.FromColumns({{Lines.FromBinary(File.Contents(\"{p}\"))}}), \
+                     {{\"Column1\", (line) => Json.Document(line)}})"
                 ),
                 _ => format!(
                     "Table.TransformColumns(Table.FromList(Lines.FromBinary(File.Contents(\"{p}\")), \
@@ -399,4 +410,95 @@ fn columns_named_over_lists_and_lines_load_the_same_by_the_fast_path() {
         taken.iter().zip(&runs).all(|(t, n)| t * 2 > *n),
         "fast path taken {taken:?} times of {runs:?}"
     );
+}
+
+/// A text that is not JSON is refused wherever it is: in a field no column takes, or before the same key again;
+/// and an option of another type than the function's.
+#[test]
+fn what_the_evaluator_refuses_is_refused_where_nothing_reads_it() {
+    let dir = TempDir::new("fastjson-refused");
+    let path = dir.join("data.json");
+    let p = path.to_str().unwrap().replace('"', "\"\"");
+    let opts = SourceOptions {
+        file_roots: vec![dir.to_path_buf()],
+        ..SourceOptions::default()
+    };
+    let named =
+        format!("Table.FromRecords(Json.Document(File.Contents(\"{p}\")), {{\"Id\"}}, MissingField.UseNull)");
+    let plain = format!("Table.FromRecords(Json.Document(File.Contents(\"{p}\")))");
+    let lines = |options: &str| {
+        format!(
+            "Table.ExpandRecordColumn(Table.TransformColumns(Table.FromColumns({{Lines.FromBinary(\
+             File.Contents(\"{p}\"){options})}}), {{{{\"Column1\", Json.Document}}}}), \"Column1\", {{\"Id\"}}, {{\"Id\"}})"
+        )
+    };
+    let run = |text: &str, query: &str| {
+        std::fs::write(&path, text).unwrap();
+        compare(json_fast, &format!("let T = {query} in T"), &opts, true)
+    };
+    for bad in ["2024-01-05", "1.2.3", "1e", "--1", "-", "1E+", "01", "1.", "-.5"] {
+        for (extra, again) in [(bad, "3"), ("3", bad)] {
+            let records = [
+                format!("{{\"Id\":1,\"d\":{extra}}}"),
+                format!("{{\"Id\":{again},\"d\":2,\"Id\":3}}"),
+            ];
+            run(&format!("[{}]", records.join(",")), &named);
+            run(&format!("[{{\"Id\":0}},{}]", records.join(",")), &plain);
+            run(&records.join("\n"), &lines(""));
+        }
+    }
+    let good = "{\"Id\":1}\n{\"Id\":2}\n";
+    for options in [
+        ", null, null, 65001",
+        ", 0, false",
+        ", QuoteStyle.None, false, 65001",
+    ] {
+        assert!(run(good, &lines(options)), "{options}");
+    }
+    for options in [
+        ", false",
+        ", null, 0",
+        ", false, 0, 65001",
+        ", null, QuoteStyle.None",
+    ] {
+        run(good, &lines(options));
+    }
+}
+
+/// A function that does something else with a line than parse it is called.
+#[test]
+fn only_the_parsing_function_is_taken_for_it() {
+    let dir = TempDir::new("fastjson-each");
+    let path = dir.join("data.json");
+    std::fs::write(&path, "{\"Id\":1}\n{\"Id\":2}\n").unwrap();
+    let p = path.to_str().unwrap().replace('"', "\"\"");
+    let opts = SourceOptions {
+        file_roots: vec![dir.to_path_buf()],
+        ..SourceOptions::default()
+    };
+    let run = |shadow: &str, parse: &str| {
+        let query = format!(
+            "let {shadow}T = Table.FromRecords(List.Transform(Lines.FromBinary(File.Contents(\"{p}\")), \
+             {parse}), {{\"Id\"}}, MissingField.UseNull) in T"
+        );
+        compare(json_fast, &query, &opts, true)
+    };
+    for parse in [
+        "Json.Document",
+        "each Json.Document(_)",
+        "(line) => Json.Document(line)",
+    ] {
+        assert!(run("", parse), "{parse}");
+    }
+    let own = "#\"Json.Document\" = (x) => [Id = 9], ";
+    for (shadow, parse) in [
+        ("", "each Json.Document(\"{\"\"Id\"\":7}\")"),
+        ("", "each Json.Document(Text.Replace(_, \"1\", \"5\"))"),
+        ("", "each [Id = Text.Length(_)]"),
+        ("", "each Json.Document(_, 65001)"),
+        (own, "each Json.Document(_)"),
+        (own, "Json.Document"),
+    ] {
+        assert!(!run(shadow, parse), "{shadow}{parse}");
+    }
 }

@@ -256,7 +256,7 @@ pub struct ErrorContext {
     pub expression: String,
     /// 1-based line of the step's M in the query.
     pub line: Option<u64>,
-    /// `type_change`, `missing_column`, `missing_file`, `key_not_found`, or empty.
+    /// `type_change`, `missing_column`, `missing_file`, `damaged_file`, `key_not_found`, or empty.
     pub kind: String,
     /// The type a type change wanted, the missing column or key, the path: as the cause has.
     pub what: Option<String>,
@@ -314,6 +314,12 @@ impl ErrorContext {
                 )
                 .to_string(),
             "missing_file" => crate::tr!(l, "The file or folder “{what}” cannot be read: check that it exists and that the path is right, or change the source.", "Le fichier ou dossier “{what}” est illisible : vérifiez qu'il existe et que le chemin est juste, ou changez la source.", what),
+            "damaged_file" => l
+                .t(
+                    "The file is damaged, cut short or of another kind than its name says: copy it again from where it comes, or write it again with the program that made it, then refresh.",
+                    "Le fichier est abîmé, incomplet ou d'une autre sorte que son nom ne le dit : recopiez-le depuis son origine, ou réécrivez-le avec le programme qui l'a fait, puis actualisez."
+                )
+                .to_string(),
             _ => String::new(),
         }
     }
@@ -506,8 +512,10 @@ pub enum Form {
         column: String,
         new_name: String,
     },
+    /// `culture`: the one the texts are written in (Using locale); none, the model's.
     ChangeType {
         ty: usize,
+        culture: Option<String>,
     },
     Replace {
         find: String,
@@ -537,10 +545,6 @@ pub enum Form {
         record: bool,
         /// The column has more values than were read: the list may be incomplete.
         incomplete: bool,
-    },
-    Split {
-        delimiter: String,
-        parts: String,
     },
     Pivot {
         values: String,
@@ -636,6 +640,8 @@ pub enum FieldKind {
     Positions,
     /// A value of the first picked column's type ([`typed_value`]).
     Value,
+    /// One of these: (command value, English, French). `true` and `false` are sent as such.
+    Choice(&'static [(&'static str, &'static str, &'static str)]),
 }
 
 /// One rule of a conditional column (`op` indexes [`OPS`]).
@@ -2104,8 +2110,31 @@ pub fn step_props_ok(app: &mut App) {
     }
 }
 
-/// Paste in the queries list: a new query whose M is the text pasted (a query's Copy), named
-/// Query1, Query2… (`query.new` `blank` with its `expression`, which must be M).
+/// The longest first line of a text pasted that is taken for its query's name.
+const MAX_NAME_LINE: usize = 200;
+
+/// A query as its Copy writes it: its name in a comment, then its M.
+pub(crate) fn copied_query(name: &str, m: &str) -> String {
+    match name.contains(['\n', '\r']) || name.len() > MAX_NAME_LINE {
+        true => m.to_string(),
+        false => format!("// {name}\n{m}"),
+    }
+}
+
+/// The name a copied query starts with ([`copied_query`]), when it has one, and its M.
+fn pasted_query(text: &str) -> (Option<&str>, &str) {
+    let named = || {
+        let (line, m) = text.strip_prefix("// ")?.split_once('\n')?;
+        let (name, m) = (line.trim(), m.trim_start());
+        let ok = !name.is_empty() && name.len() <= MAX_NAME_LINE && !m.is_empty();
+        // (a comment of several lines, or before another, is the query's own)
+        (ok && !m.starts_with("//") && !m.starts_with("/*")).then_some((name, m))
+    };
+    named().map_or((None, text), |(name, m)| (Some(name), m))
+}
+
+/// Paste in the queries list: a new query whose M is the text pasted, under the name a query's Copy
+/// writes before it, else Query1, Query2… (`query.new` `blank` with its `expression`, which must be M).
 pub fn paste_query(app: &mut App, text: &str) {
     let l = app.lang;
     let Some(e) = app.cmd.pq.as_mut() else { return };
@@ -2120,7 +2149,11 @@ pub fn paste_query(app: &mut App, text: &str) {
         );
         return;
     }
-    let p = json!({"kind": "blank", "expression": text, "names": names(e)});
+    let (name, m) = pasted_query(text);
+    let mut p = json!({"kind": "blank", "expression": m, "names": names(e)});
+    if let Some(name) = name {
+        p["new_name"] = json!(name);
+    }
     e.generation = e.generation.wrapping_add(1);
     e.busy = true;
     e.problem = None;
@@ -3356,7 +3389,8 @@ fn retyped(e: &Editor, step: &Value) -> Option<Value> {
     let name = e.step.as_deref()?;
     let rows = e.queries.get(e.selected?)?.steps.as_ref()?;
     let shown = rows.iter().find(|r| r.name == name)?.settings.as_ref()?;
-    if !types(step) || !types(shown) {
+    // (texts of another country are read by a step of their own)
+    if !types(step) || !types(shown) || step.get("culture") != shown.get("culture") {
         return None;
     }
     let (new, mut all) = (columns(step)?, columns(shown)?);
@@ -3745,10 +3779,14 @@ fn form_step(e: &Editor, f: &Form) -> Result<Value, String> {
         Form::Rename { column, new_name } => {
             json!({"kind": "rename_columns", "renames": [{"column": column, "new_name": new_name}]})
         }
-        Form::ChangeType { ty } => {
+        Form::ChangeType { ty, culture } => {
             let (ty, _, _) = TYPES.get(*ty).copied().unwrap_or(TYPES[0]);
             let c: Vec<Value> = cols.iter().map(|c| json!({"column": c, "type": ty})).collect();
-            json!({"kind": "change_type", "columns": c})
+            let mut step = json!({"kind": "change_type", "columns": c});
+            if let Some(culture) = culture {
+                step["culture"] = json!(culture);
+            }
+            step
         }
         Form::Replace { find, replace } => {
             let ty = column_type(e, &first);
@@ -3795,10 +3833,6 @@ fn form_step(e: &Editor, f: &Form) -> Result<Value, String> {
             json!({"kind": "expand", "column": column, "columns": picked, "prefix": prefix,
                 "record": record})
         }
-        Form::Split { delimiter, parts } => {
-            let n: u64 = parts.trim().parse().map_err(|_| "parts".to_string())?;
-            json!({"kind": "split_column", "column": first, "delimiter": delimiter, "parts": n})
-        }
         Form::Pivot { values, agg } => {
             let agg = if *agg == 0 {
                 "none"
@@ -3844,6 +3878,11 @@ fn form_step(e: &Editor, f: &Form) -> Result<Value, String> {
                         json!(crate::pq_columns::positions(t).ok_or_else(|| f.en.to_string())?)
                     }
                     FieldKind::Value => typed_value(&f.value, &ty),
+                    FieldKind::Choice(_) => match f.value.as_str() {
+                        "true" => json!(true),
+                        "false" => json!(false),
+                        x => json!(x),
+                    },
                 };
                 step[f.key] = v;
             }
@@ -4935,7 +4974,7 @@ fn ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
                     col_ok,
                     pick1,
                 ) {
-                    acts.push(Act::Form(Form::ChangeType { ty: 0 }));
+                    acts.push(Act::Form(Form::ChangeType { ty: 0, culture: None }));
                 }
             });
             if tbutton(
@@ -5123,10 +5162,7 @@ fn ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
                 if col_ok {
                     egui::Popup::menu(&split).show(|ui| {
                         if ui.button(l.t("By delimiter", "Par délimiteur")).clicked() {
-                            acts.push(Act::Form(Form::Split {
-                                delimiter: ",".into(),
-                                parts: "2".into(),
-                            }));
+                            acts.push(Act::of(crate::pq_tabs::split_delimiter(&first, l)));
                         }
                         if ui
                             .button(l.t("By number of characters", "Par nombre de caractères"))
@@ -5804,13 +5840,19 @@ fn form_ui(ui: &mut Ui, e: &Editor, f: &mut Form, l: Lang, t: &Tokens, acts: &mu
                         ui.label(clip(column, 60));
                         field(ui, l.t("New name", "Nouveau nom"), new_name, 200.0);
                     }
-                    Form::ChangeType { ty } => {
+                    Form::ChangeType { ty, culture } => {
                         ui.label(
                             RichText::new(l.t("Change type", "Modifier le type")).font(theme::bold(13.0)),
                         );
                         ui.label(picked.clone());
                         let types: Vec<&str> = TYPES.iter().map(|x| pick(l, *x)).collect();
                         combo(ui, "pq-type", l.t("Type", "Type##data type"), &types, ty);
+                        let model = l.t("The model's", "Celle du modèle").to_string();
+                        let known = bicraft_locale::Locale::all().iter().map(|c| c.name.to_string());
+                        let all: Vec<String> = std::iter::once(model.clone()).chain(known).collect();
+                        let mut at = culture.take().unwrap_or_else(|| model.clone());
+                        names_combo(ui, "pq-culture", l.t("Culture", "Culture"), &all, &mut at);
+                        *culture = (at != model).then_some(at);
                     }
                     Form::Replace { find, replace } => {
                         ui.label(
@@ -5946,15 +5988,6 @@ fn form_ui(ui: &mut Ui, e: &Editor, f: &mut Form, l: Lang, t: &Tokens, acts: &mu
                             ),
                         );
                     }
-                    Form::Split { delimiter, parts } => {
-                        ui.label(
-                            RichText::new(l.t("Split column", "Fractionner la colonne"))
-                                .font(theme::bold(13.0)),
-                        );
-                        ui.label(picked.clone());
-                        field(ui, l.t("Delimiter", "Délimiteur"), delimiter, 50.0);
-                        field(ui, l.t("Number of columns", "Nombre de colonnes"), parts, 50.0);
-                    }
                     Form::Pivot { values, agg } => {
                         ui.label(
                             RichText::new(l.t("Pivot column", "Pivoter la colonne")).font(theme::bold(13.0)),
@@ -6015,7 +6048,18 @@ fn form_ui(ui: &mut Ui, e: &Editor, f: &mut Form, l: Lang, t: &Tokens, acts: &mu
                         if !picked.is_empty() {
                             ui.label(picked.clone());
                         }
-                        for x in fields.iter_mut() {
+                        // (rows for the parts: how many columns is not asked)
+                        let rows = fields.iter().any(|x| x.key == "rows" && x.value == "true");
+                        for x in fields.iter_mut().filter(|x| !(rows && x.key == "parts")) {
+                            if let FieldKind::Choice(all) = x.kind {
+                                let words: Vec<&str> = all.iter().map(|c| pick(l, *c)).collect();
+                                let mut at = all.iter().position(|c| c.0 == x.value).unwrap_or(0);
+                                combo(ui, x.key, l.t(x.en, x.fr), &words, &mut at);
+                                if let Some(c) = all.get(at) {
+                                    x.value = c.0.to_string();
+                                }
+                                continue;
+                            }
                             let w = match x.kind {
                                 FieldKind::Text | FieldKind::Positions => 140.0,
                                 _ => 70.0,
@@ -6808,10 +6852,10 @@ fn query_props_item(ui: &mut Ui, e: &Editor, i: usize, l: Lang, acts: &mut Vec<A
     }
 }
 
-/// A query's Copy: its M (the window's draft) on the clipboard.
+/// A query's Copy: its name and its M (the window's draft) on the clipboard.
 fn query_copy(ui: &mut Ui, q: &Query, l: Lang) {
     if widgets::small_button(ui, Icon::Copy, l.t("Copy", "Copier"), true, false).clicked() {
-        ui.ctx().copy_text(q.draft.clone());
+        ui.ctx().copy_text(copied_query(&q.name, &q.draft));
         ui.close();
     }
 }
@@ -6957,7 +7001,15 @@ fn steps_pane(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, h: f32, acts: &m
                     };
                     let resp = ui
                         .horizontal(|ui| {
-                            let resp = ui.selectable_label(on, clip(&r.name, 32));
+                            // a long name takes a second line rather than pass under the indicator
+                            let mark = fold.as_ref().map_or(0.0, |f| fold_w(ui, f, l, t));
+                            let room = (ui.available_width() - mark).max(60.0);
+                            let resp = ui
+                                .scope(|ui| {
+                                    ui.set_max_width(room);
+                                    ui.add(egui::Button::selectable(on, clip(&r.name, 200)).wrap())
+                                })
+                                .inner;
                             if let Some(f) = &fold {
                                 // a column of indicators at the pane's right edge
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -7217,6 +7269,13 @@ fn fold_badge(ui: &mut Ui, f: &Fold, l: Lang, t: &Tokens) {
     }
     let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
     icons::paint(ui.painter(), rect, icon, ink, false);
+}
+
+/// The width [`fold_badge`] takes, with the space before it.
+fn fold_w(ui: &Ui, f: &Fold, l: Lang, t: &Tokens) -> f32 {
+    let (_, ink, en, fr) = fold_look(&f.folding, t);
+    let word = ui.fonts_mut(|x| x.layout_no_wrap(l.t(en, fr).to_string(), theme::font(11.0), ink));
+    word.size().x + 12.0 + 2.0 * ui.spacing().item_spacing.x
 }
 
 /// A step's Edit settings, Rename, Delete, Delete until end, Insert step after, Move up and Move
@@ -7718,6 +7777,9 @@ fn header_menu(ui: &mut Ui, e: &Editor, cols: &[String], l: Lang, acts: &mut Vec
                     ui.close();
                 }
             }
+            if crate::pq_columns::using_locale(ui, l) {
+                acts.push(Act::Form(crate::pq_columns::locale_form(e, cols)));
+            }
         })
     });
     if !ready {
@@ -7730,10 +7792,7 @@ fn header_menu(ui: &mut Ui, e: &Editor, cols: &[String], l: Lang, acts: &mut Vec
         }));
     }
     if menu_item(ui, l.t("Split column…", "Fractionner la colonne…"), one, why_one) {
-        acts.push(Act::Form(Form::Split {
-            delimiter: ",".into(),
-            parts: "2".into(),
-        }));
+        acts.push(Act::of(crate::pq_tabs::split_delimiter(&first, l)));
     }
     if menu_item(
         ui,
@@ -8057,6 +8116,13 @@ fn preview_ui(
                                                             ));
                                                             ui.close();
                                                         }
+                                                    }
+                                                    if crate::pq_columns::using_locale(ui, l) {
+                                                        let of = std::slice::from_ref(n);
+                                                        acts.push(Act::GoTo(n.clone()));
+                                                        acts.push(Act::Form(crate::pq_columns::locale_form(
+                                                            e, of,
+                                                        )));
                                                     }
                                                 })
                                             });

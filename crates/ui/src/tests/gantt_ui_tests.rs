@@ -76,7 +76,20 @@ fn plan_session() -> Session {
 }
 
 fn app(locale: &str) -> Harness<'static, App> {
-    let mut app = App::new(locale, engine_shell(Caps::DESKTOP, plan_session)).with_sync_render();
+    app_over(locale, plan_session)
+}
+
+/// [`plan_session`], its page read from right to left.
+fn turned_session() -> Session {
+    let mut s = plan_session();
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    s.execute("page.set_direction", &json!({"page": page, "direction": "rtl"}))
+        .unwrap();
+    s
+}
+
+fn app_over(locale: &str, session: fn() -> Session) -> Harness<'static, App> {
+    let mut app = App::new(locale, engine_shell(Caps::DESKTOP, session)).with_sync_render();
     app.prefs.panes.data = false;
     app.prefs.panes.build = false;
     app.prefs.panes.filters = false;
@@ -200,6 +213,27 @@ fn the_time_line_zooms_from_the_keyboard_and_home_shows_all_of_it() {
     assert!(h.state().sent.iter().all(|c| c.id != "view.interact"));
 }
 
+/// Read from right to left, the rows' bar is at the left and the left arrow goes on in time.
+#[test]
+fn a_turned_gantt_has_its_controls_on_the_other_side() {
+    let places = |h: &Harness<'_, App>| {
+        let of = |part: &str| h.get_by_label(&label_with(h, part)).rect().center().x;
+        of("Scroll the tasks") < of("Zoom the time line")
+    };
+    let mut h = app_over("en-US", turned_session);
+    assert!(places(&h) && !places(&app("en-US")));
+    let zoom = label_with(&h, "Zoom the time line");
+    h.get_by_label(&zoom).focus();
+    h.step();
+    h.step();
+    h.key_press(egui::Key::Plus);
+    settle(&mut h);
+    let before = view(&h)["at"].as_f64().unwrap();
+    h.key_press(egui::Key::ArrowLeft);
+    settle(&mut h);
+    assert!(view(&h)["at"].as_f64().unwrap() > before, "{}", view(&h));
+}
+
 #[test]
 fn a_categorys_button_collapses_and_expands_its_tasks() {
     let mut h = app("en-US");
@@ -234,4 +268,46 @@ fn the_controls_are_labelled_in_french() {
     assert!(h.query_by_label("Réduire P0").is_some());
     label_with(&h, "Faire défiler les tâches");
     label_with(&h, "Zoom de la chronologie");
+}
+
+/// The same plan, its task list wider than the panel it is given.
+fn narrow_session() -> Session {
+    let mut s = plan_session();
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let width = |object: &str, property: &str, value: u32| json!({"object": object, "property": property, "value": value});
+    let objects = [
+        width("columnPanel", "width", 80),
+        width("columnHeaders", "defaultColumnWidth", 200),
+    ];
+    s.execute(
+        "visual.format",
+        &json!({"page": page, "visual": "plan", "objects": objects}),
+    )
+    .unwrap();
+    s.dirty = false;
+    s.report_dirty = false;
+    s
+}
+
+#[test]
+fn the_columns_of_a_narrow_task_list_scroll_from_the_keyboard() {
+    let none = app("en-US");
+    let name = "Scroll the columns of the tasks";
+    assert!(none.query_by_label(name).is_none(), "the list fits");
+    let mut h = app_over("en-US", narrow_session);
+    let bar = h.get_by_label(name);
+    assert_eq!(bar.accesskit_node().role(), egui::accesskit::Role::ScrollBar);
+    bar.focus();
+    h.step();
+    h.step();
+    h.key_press(egui::Key::ArrowRight);
+    settle(&mut h);
+    assert!(view(&h)["across"].as_f64().unwrap_or(0.0) > 0.0, "{}", view(&h));
+    h.key_press(egui::Key::End);
+    settle(&mut h);
+    assert_eq!(view(&h)["across"], 120.0, "its last column at the panel's edge");
+    h.key_press(egui::Key::Home);
+    settle(&mut h);
+    assert_eq!(view(&h)["across"], 0.0);
+    assert!(h.state().sent.iter().all(|c| c.id != "view.interact"));
 }

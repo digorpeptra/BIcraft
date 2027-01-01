@@ -38,9 +38,9 @@ dictionary); every record batch adds rows. The options record must be empty or n
 | FloatingPoint half, single, double | `Single.Type`, `Single.Type`, `Double.Type` | half precision widened |
 | Decimal 32, 64, 128 bits | `Decimal.Type` | exact up to 28 decimal places and M's decimal range, else a double; a negative scale multiplies |
 | Date (days or milliseconds) | `date` | days since 1970-01-01 |
-| Time 32 or 64 bits, any unit | `time` | milliseconds, rounded down |
-| Timestamp, any unit | `datetime`, or `datetimezone` at offset 0 when the field has a time zone (Arrow stores UTC then) | milliseconds, rounded down |
-| Duration, any unit | `duration` | milliseconds, rounded down |
+| Time 32 or 64 bits, any unit | `time` | 100 ns, rounded down |
+| Timestamp, any unit | `datetime`, or `datetimezone` at offset 0 when the field has a time zone (Arrow stores UTC then) | 100 ns, rounded down |
+| Duration, any unit | `duration` | 100 ns, rounded down |
 | Utf8, LargeUtf8 | `text` | must be UTF-8 |
 | Binary, LargeBinary, FixedSizeBinary | `binary` | |
 
@@ -67,10 +67,13 @@ column):
 | other number | FloatingPoint double (decimals become doubles) |
 | text, logical, binary | Utf8, Bool, Binary |
 | date | Date, days |
-| datetime | Timestamp, milliseconds, no time zone |
-| datetimezone | Timestamp, milliseconds, time zone `UTC` (the instant) |
-| time | Time, 32-bit milliseconds |
-| duration | Duration, milliseconds |
+| datetime | Timestamp, no time zone, in milliseconds (*) |
+| datetimezone | Timestamp, time zone `UTC` (the instant), in milliseconds (*) |
+| time | Time, 32 bits, in milliseconds (*; 64 bits in a shorter unit) |
+| duration | Duration, in milliseconds (*) |
+
+(*) or in the shorter unit that keeps every value of the column: microseconds, then nanoseconds when the years
+(1677 to 2262) allow it.
 
 Lists, records, tables, functions and types in cells are refused; the result is held to the
 evaluator's byte limit.

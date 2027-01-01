@@ -459,7 +459,7 @@ mod tests {
             let values = match round % 4 {
                 0 => DictionaryValues::Long((0..n).map(|_| below(1 << 20) as i64 - 4_000).collect()),
                 1 => DictionaryValues::Real((0..n).map(|_| below(1 << 30) as f64 / 7.0).collect()),
-                2 => DictionaryValues::Long((0..n).map(|_| below(1 << 40) as i64).collect()),
+                2 => DictionaryValues::Long((0..n).map(|_| below(1 << 30) as i64 * 1_024 + 5).collect()),
                 _ => {
                     // (the longest at the end: no page is where its texts' share of the file says)
                     let mut text = |i: usize| {

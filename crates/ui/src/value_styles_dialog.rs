@@ -671,7 +671,10 @@ fn image_slot(ui: &mut Ui, l: Lang, row: &mut Row, prefix: &str, can_pick: bool)
 /// docs/formats/value-styles.md).
 pub fn image_url(bytes: &[u8], l: Lang) -> Result<String, String> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Ok(format!("data:image/png;base64,{}", crate::rich::base64(bytes)));
+        return Ok(format!(
+            "data:image/png;base64,{}",
+            bicraft_env::encode::base64(bytes)
+        ));
     }
     if let Ok(text) = std::str::from_utf8(bytes)
         && text.contains("<svg")

@@ -1,4 +1,4 @@
-//! Lists of the plan by blocks (`docs/dev/batch-evaluation.md`, "Pages and lists"): the first rows of a table and its
+//! Lists of the plan by blocks (`docs/dev/engine.md`, "First rows and pages"): the first rows of a table and its
 //! pages, found by the store before the table's columns are made; the order keys read one after the other, each for the
 //! rows that tie on those before; the columns of a few rows, read there alone; and the rows beside a value of
 //! their group.

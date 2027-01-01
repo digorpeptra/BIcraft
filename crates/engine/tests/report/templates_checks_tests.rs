@@ -74,6 +74,8 @@ fn hex(c: &str) -> [u8; 3] {
 fn unreadable(id: &str, lang: &str, day: &str, tmp: &TempDir) -> Vec<String> {
     let mut s = new(id, lang, day);
     let pages = s.report.as_ref().unwrap().pages.len();
+    let kind = bicraft_templates::get(id, Lang::En).unwrap().category;
+    let whole = matches!(kind.as_str(), "ideas" | "showcase");
     let mut bad = Vec::new();
     for page in 0..pages {
         let png = tmp.path().join(format!("{id}-{lang}-{day}-{page}.png"));
@@ -92,7 +94,7 @@ fn unreadable(id: &str, lang: &str, day: &str, tmp: &TempDir) -> Vec<String> {
             .unwrap();
         // the page was drawn with its words: a page of the Inspiration report may be four large
         // figures, each with its title
-        let least = if id == "inspiration" {
+        let least = if whole {
             let worded = |t: &str| 1 + usize::from(!matches!(t, "textbox" | "actionButton"));
             let visuals = &s.report.as_ref().unwrap().pages[page].visuals;
             let all = visuals.iter().filter_map(|v| v.visual_type.as_deref());
@@ -113,9 +115,9 @@ fn unreadable(id: &str, lang: &str, day: &str, tmp: &TempDir) -> Vec<String> {
                 continue;
             }
             let what = format!("{id} {lang} {day} page {page}: `{text}`");
-            // the Inspiration report shows visuals at their best: no title, name or figure is
-            // shortened, on a machine without its serif too
-            if t["clipped"] == true || (id == "inspiration" && text.contains('…')) {
+            // the Inspiration and showcase reports show visuals at their best: no title, name or
+            // figure is shortened, on a machine without their serif too
+            if t["clipped"] == true || (whole && text.contains('…')) {
                 bad.push(format!("{what} is cut"));
             }
             let n = |k: &str| t[k].as_f64().unwrap();
@@ -151,6 +153,82 @@ fn every_text_reads_on_its_fill_and_is_whole() {
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The titles cut and the words of text boxes lost below an edge on the pages of template `id`, as laid
+/// out for a computer and for a phone. Returns them with the phone pages looked at.
+fn short_of_room(id: &str, lang: &str) -> (Vec<String>, usize) {
+    let (snap, assets) = crate::viewer_templates_tests::snapshot_of(id, lang);
+    let fonts = bicraft_render::FontBook::bundled_only();
+    let opts = bicraft_render::RenderOptions {
+        system_fonts: false,
+        text_dump: true,
+        raw: true,
+        ..Default::default()
+    };
+    let (mut bad, mut phones) = (Vec::new(), 0);
+    for page in 0..snap["report"]["pages"].as_array().unwrap().len() {
+        let phone = bicraft_render::phone_page::read(&snap, page)
+            .filter(|_| bicraft_render::phone_page::has_layout(&snap, page));
+        phones += usize::from(phone.is_some());
+        for (what, snap) in [("page", Some(&snap)), ("phone page", phone.as_ref())] {
+            let Some(snap) = snap else { continue };
+            let img = bicraft_render::render_page(snap, page, &assets, &fonts, &opts).unwrap();
+            let all = snap["report"]["pages"][page]["visuals"].as_array().unwrap();
+            for d in img.visuals.iter().filter(|d| d.status != "skipped") {
+                let v = all.iter().find(|v| v["name"] == d.name.as_str()).unwrap();
+                let drawn: Vec<&str> = img.texts[d.texts.clone()].iter().map(|t| &*t.text).collect();
+                let f = &v["format"];
+                for head in [&v["title"], &f["title"]["text"], &f["subtitle"]["text"]] {
+                    let head = head.as_str().unwrap_or("");
+                    let cut = |t: &&&str| {
+                        t.strip_suffix('…')
+                            .is_some_and(|t| !t.is_empty() && head.starts_with(t))
+                    };
+                    if let Some(t) = drawn.iter().find(cut) {
+                        bad.push(format!("{id} {lang} {what} {page}: `{head}` is cut: `{t}`"));
+                    }
+                }
+                let runs = v["text"]["paragraphs"].as_array().into_iter().flatten();
+                let runs = runs.flat_map(|p| p["runs"].as_array().into_iter().flatten());
+                let said: Vec<&str> = runs
+                    .map(|r| r["value"].as_str().or(r["text"].as_str()).unwrap_or(""))
+                    .collect();
+                let words = |l: &[&str]| l.concat().split_whitespace().collect::<String>();
+                let (said, drawn) = (words(&said), words(&drawn));
+                // (a figure among the runs is written by its format)
+                if said.chars().count() > drawn.chars().count() {
+                    bad.push(format!("{id} {lang} {what} {page}: `{said}` is drawn `{drawn}`"));
+                }
+            }
+        }
+    }
+    (bad, phones)
+}
+
+/// No title is cut and no line of a text falls below its box, in the fonts of the widths the reports name:
+/// on the pages and on their phone layouts.
+#[test]
+fn titles_and_texts_have_their_room_on_a_page_and_on_a_phone() {
+    let jobs: Vec<(String, &str)> = bicraft_templates::ids()
+        .into_iter()
+        .flat_map(|id| [(id.clone(), "en"), (id, "fr")])
+        .collect();
+    let (mut bad, mut phones) = (Vec::new(), 0);
+    for some in jobs.chunks(4) {
+        std::thread::scope(|s| {
+            let runs: Vec<_> = some
+                .iter()
+                .map(|(id, lang)| s.spawn(move || short_of_room(id, lang)))
+                .collect();
+            for (b, n) in runs.into_iter().map(|r| r.join().unwrap()) {
+                bad.extend(b);
+                phones += n;
+            }
+        });
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+    assert!(phones > 0, "no phone layout was looked at");
 }
 
 /// The texts drawn on page `page` of template `id` at its own date.
@@ -325,6 +403,21 @@ fn totals_agree_with_a_second_way_of_computing_them() {
             "[Next 13 weeks]",
             "SUMX('Cash line', [Next 13 weeks])",
         ),
+        // the pages of the showcase say one figure for one thing
+        ("annual-letter", "[Sales of the year]", "[Sales this year]"),
+        ("annual-letter", "[Sales of last year]", "[Sales last year]"),
+        (
+            "annual-letter",
+            "[Profit]",
+            "CALCULATE([Profit of the year], TOPN(1, Dividend, Dividend[Year]))",
+        ),
+        (
+            "coffee",
+            "[Tonnes]",
+            "CALCULATE([Tonnes moved], Way[To] = \"Kept\")",
+        ),
+        ("marathon", "[Finishers]", "SUM(Aim[Finishers])"),
+        ("museum", "[Visits made]", "SUMX(Exhibition, [Visits made])"),
         ("marketing-campaigns", "[Spend YTD]", "SUMX(Channel, [Spend YTD])"),
     ] {
         let mut s = new(id, "en", "2026-12-10");
@@ -465,14 +558,48 @@ fn every_table_says_what_to_put_in_it() {
     }
 }
 
+/// In the language of the template, what a measure computes: who changes the template reads it in the
+/// fields' tooltips and in Power BI Desktop's Properties pane.
+#[test]
+fn every_measure_says_what_it_computes() {
+    for id in bicraft_templates::ids() {
+        let texts = |lang: &str| -> Vec<(String, String)> {
+            let s = new(&id, lang, "2026-12-10");
+            let tables = &s.model.as_ref().unwrap().tables;
+            tables
+                .iter()
+                .flat_map(|t| &t.measures)
+                .map(|m| (m.name.clone(), m.description.clone().unwrap_or_default()))
+                .collect()
+        };
+        let fr: std::collections::BTreeMap<String, String> = texts("fr").into_iter().collect();
+        for (measure, e) in texts("en") {
+            // (the one a visual's events make is named in the template's language)
+            let told = fr
+                .get(&measure)
+                .or_else(|| fr.get(&measure.replace("Events by", "Événements par")));
+            let f = told.map_or("", String::as_str);
+            assert!(
+                e.ends_with('.') && f.ends_with('.') && e != f,
+                "{id}, [{measure}]: `{e}` `{f}`"
+            );
+        }
+    }
+}
+
 /// The tables of facts of each template: emptied, the template has its lists and no data.
-const FACTS: [(&str, &[&str]); 14] = [
+const FACTS: [(&str, &[&str]); 19] = [
+    ("annual-letter", &["Account", "Sale", "Dividend"]),
     ("care", &["Visit", "Bed day", "Discharge"]),
     ("cash-flow", &["Invoice", "Cash flow"]),
     ("charity", &["Gift", "Grant", "Other income"]),
+    ("city-air", &["Day"]),
+    ("coffee", &["Lot", "Way"]),
     ("energy", &["Daily", "Weather"]),
     ("finance-pnl", &["Actuals", "Budget"]),
     ("marketing-campaigns", &["Performance", "Lead cohort"]),
+    ("marathon", &["Finish", "Aim", "Stop", "Wave", "Entry"]),
+    ("museum", &["Visit", "Member visit", "Team"]),
     ("people-analytics", &["Employee", "Engagement"]),
     ("plant", &["Production", "Downtime"]),
     ("project-portfolio", &["Cost", "Milestone", "Risk", "Project"]),
@@ -550,4 +677,217 @@ fn without_data_no_page_gives_a_verdict() {
         runs.into_iter().flat_map(|r| r.join().unwrap()).collect()
     });
     assert!(errors.is_empty(), "{errors:#?}");
+}
+
+type Rows = Vec<Vec<Value>>;
+/// What is made of a typed table (name, columns, rows); `None` leaves it as it is.
+type Edit<'a> = &'a dyn Fn(&str, &[Value], &Rows) -> Option<Rows>;
+
+/// Template `id` with the rows `edit` makes of its typed tables.
+fn with_rows(id: &str, lang: &str, edit: Edit) -> (Session, Vec<String>) {
+    // (the day after the data's end: its dates stay as they are written)
+    let mut s = new(id, lang, "2026-12-10");
+    let batch = std::path::Path::new(crate::ENGINE).join(format!("../templates/templates/{id}/{lang}.json"));
+    let batch: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(batch).unwrap()).unwrap();
+    let mut measures = Vec::new();
+    for c in &batch {
+        let name = c["params"]["name"].as_str().unwrap_or_default();
+        if c["command"] == "measure.add" {
+            measures.push(name.to_string());
+        }
+        if c["command"] != "table.enter_data" || c["params"]["rows"].is_null() {
+            continue;
+        }
+        let columns = &c["params"]["columns"];
+        let rows: Rows = serde_json::from_value(c["params"]["rows"].clone()).unwrap();
+        if let Some(rows) = edit(name, columns.as_array().unwrap(), &rows) {
+            run(
+                &mut s,
+                "table.enter_data",
+                json!({"name": name, "columns": columns, "rows": rows, "replace": true}),
+            );
+        }
+    }
+    (s, measures)
+}
+
+/// What each measure of the template that gives a text says, with no filter.
+fn sentences(s: &mut Session, measures: &[String]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for some in measures.chunks(20) {
+        let of: Vec<String> = some
+            .iter()
+            .enumerate()
+            .map(|(i, m)| format!("\"{i}\", [{}]", m.replace(']', "]]")))
+            .collect();
+        let row = rows(s, &format!("ROW({})", of.join(", ")));
+        for (i, m) in some.iter().enumerate() {
+            if let Some(t) = row[0][format!("[{i}]")].as_str() {
+                out.push((m.clone(), t.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// Each number of `text` with the word after it.
+fn counted(text: &str) -> Vec<(f64, String)> {
+    let words: Vec<&str> = text.split([' ', '\u{a0}', '\u{202f}']).collect();
+    words
+        .windows(2)
+        .filter_map(|w| {
+            let n: f64 = w[0].replace(',', "").parse().ok()?;
+            let word = w[1].trim_matches([',', '.', ';', ':', ')']);
+            Some((n, word.to_string()))
+        })
+        .collect()
+}
+
+/// A template given one row says "1 person", "1 week": no plural after one (nor, in French, after none).
+#[test]
+fn one_row_is_told_in_the_singular() {
+    const EN: &str = "people weeks days lines projects stores tickets ratings suppliers SKUs leavers wards beds \
+        nights runners lots members invoices events deals shifts unpaid-invoices open-lines stores";
+    const FR: &str = "personnes semaines jours lignes projets magasins fournisseurs articles départs services \
+        lits nuits coureurs lots abonnés factures épisodes affaires équipes donateurs arrivées";
+    let mut errors = Vec::new();
+    for (id, facts) in FACTS {
+        for (lang, plurals) in [("en", EN), ("fr", FR)] {
+            let last = |name: &str, _: &[Value], rows: &Rows| -> Option<Rows> {
+                let one = rows.last().into_iter().cloned().collect();
+                facts.contains(&name).then_some(one)
+            };
+            let (mut s, measures) = with_rows(id, lang, &last);
+            for (m, text) in sentences(&mut s, &measures) {
+                for (n, word) in counted(&text) {
+                    let single = n == 1.0 || (lang == "fr" && n == 0.0);
+                    if single && plurals.split_whitespace().any(|p| p == word) {
+                        errors.push(format!("{id} {lang} [{m}]: {text}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+/// Amounts a thousand times larger are told in billions: "€6970.52M" ran out of its card.
+#[test]
+fn large_amounts_are_told_in_a_larger_unit() {
+    let amounts = [
+        "Amount", "Spend", "Cost", "MWh", "Revenue", "Budget", "value", "Quota", "MRR", "Actual", "Planned",
+    ];
+    let larger = |_: &str, columns: &[Value], rows: &Rows| -> Option<Rows> {
+        let at: Vec<usize> = (0..columns.len())
+            .filter(|i| {
+                let c = &columns[*i];
+                let name = c["name"].as_str().unwrap();
+                ["number", "decimal", "whole"].contains(&c["type"].as_str().unwrap())
+                    && amounts.iter().any(|a| name.contains(a))
+                    && !name.contains('%')
+            })
+            .collect();
+        let mut rows = rows.clone();
+        for r in &mut rows {
+            for i in &at {
+                if let Some(x) = r[*i].as_f64() {
+                    r[*i] = json!(x * 1000.0);
+                }
+            }
+        }
+        (!at.is_empty()).then_some(rows)
+    };
+    let mut errors = Vec::new();
+    for id in [
+        "project-portfolio",
+        "energy",
+        "marketing-campaigns",
+        "finance-pnl",
+        "retail",
+        "cash-flow",
+    ] {
+        let (mut s, measures) = with_rows(id, "en", &larger);
+        let told = sentences(&mut s, &measures);
+        for (m, text) in &told {
+            for word in text.split([' ', ';', ')', '(', '/']) {
+                let word = word.trim_end_matches([',', '.']);
+                let Some(n) = word.strip_suffix('M') else { continue };
+                let n = n
+                    .trim_start_matches(['€', '+', '−', '-', '▲', '▼'])
+                    .replace(',', "");
+                if n.parse::<f64>().is_ok_and(|n| n >= 1000.0) {
+                    errors.push(format!("{id} [{m}]: {text}"));
+                }
+            }
+        }
+        assert!(
+            told.iter().any(|(_, t)| t.contains('B')) || id == "cash-flow",
+            "{id}: nothing in billions"
+        );
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+/// Names of eighty characters are cut inside the sentences that have one line or two, and the sentence
+/// still has its figures.
+#[test]
+fn long_names_do_not_push_a_sentence_out() {
+    let long = |table: &str, columns: &[Value], rows: &Rows| -> Option<Rows> {
+        let i = columns.iter().position(|c| c["name"] == table)?;
+        ["Ward", "Channel"].contains(&table).then(|| {
+            let mut rows = rows.clone();
+            for r in &mut rows {
+                r[i] = json!(format!(
+                    "{} {}",
+                    r[i].as_str().unwrap(),
+                    "of a long name ".repeat(5)
+                ));
+            }
+            rows
+        })
+    };
+    for (id, measure, most) in [
+        ("care", "Stay leader text", 60),
+        ("marketing-campaigns", "Mix standfirst", 200),
+    ] {
+        let (mut s, _) = with_rows(id, "en", &long);
+        let (_, text) = sentences(&mut s, &[measure.to_string()]).remove(0);
+        assert!(text.contains('…') && text.chars().count() < most, "{id}: {text}");
+        assert!(!text.contains("  "), "{id}: a figure is missing: {text}");
+    }
+}
+
+/// A help desk of 5,000 agents: the table lists them, where the page showed made-up rows.
+#[test]
+fn five_thousand_agents_are_listed() {
+    let many = |table: &str, _: &[Value], rows: &Rows| -> Option<Rows> {
+        match table {
+            "Agent" => Some(
+                (1..=5000)
+                    .map(|i| vec![json!(i), json!(format!("Agent {i}"))])
+                    .collect(),
+            ),
+            "Ticket" => {
+                let mut rows = rows.clone();
+                for (i, r) in rows.iter_mut().enumerate() {
+                    r[5] = json!(i * 7919 % 5000 + 1);
+                }
+                Some(rows)
+            }
+            _ => None,
+        }
+    };
+    let (mut s, _) = with_rows("support", "en", &many);
+    let r = run(
+        &mut s,
+        "report.render",
+        json!({"page": 1, "system_fonts": false, "as_of": "2026-12-10"}),
+    );
+    let visuals = r["pages"][0]["visuals"].as_array().unwrap();
+    let table = visuals.iter().find(|v| v["type"] == "tableEx").unwrap();
+    assert_eq!(
+        (&table["status"], &table["rows"]),
+        (&json!("drawn"), &json!(5000)),
+        "{table}"
+    );
 }

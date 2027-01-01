@@ -22,6 +22,7 @@
 //!
 //! Role: filter rows (direct-query)
 
+use bicraft_model::NameCase;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -32,7 +33,7 @@ use bicraft_vertipaq::CellValue;
 
 use super::super::super::dq;
 use super::super::super::store::{Codes, ColData, Derived, LiteralTable, literal_key, model_table};
-use super::super::{Dir, Engine, Env, FCtx, Scope, Tab, TabId, V, compares, equal_vals, truth};
+use super::super::{Dir, Engine, Env, FCtx, Scope, TCol, Tab, TabId, V, compares, equal_vals, truth};
 use super::{Blanks, SecRel, blank_kept, cross, kept_rows, own_rows, row_reads, security_rels};
 use bicraft_locale::collation::TextOrder;
 
@@ -49,10 +50,27 @@ const MAX_LISTED: usize = 1000;
 const MAX_KEYS: usize = 10_000;
 /// Most values a filter leaves out one by one.
 const MAX_EXCLUDED: usize = 100;
+/// Most values of a column read to judge a condition on it.
+const MAX_JUDGED: usize = 100_000;
 /// Most ranges of keys one condition sends.
 const MAX_RANGES: usize = 64;
 /// Largest whole number sent (exact in a double).
 const MAX_EXACT: f64 = 9_007_199_254_740_992.0;
+
+/// [`MAX_KEYS`], or the number a test gives in its place.
+fn most_keys() -> usize {
+    #[cfg(test)]
+    if let Some(n) = FEW_KEYS.with(std::cell::Cell::get) {
+        return n;
+    }
+    MAX_KEYS
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// What a test puts in the place of [`MAX_KEYS`] for the questions of its thread.
+    pub(in crate::preview) static FEW_KEYS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
 
 /// What a source was asked of a table for the roles.
 #[derive(Debug, Clone, Default)]
@@ -70,7 +88,13 @@ pub(in crate::preview) struct Cuts {
     /// keeps.
     pub own: HashMap<String, usize>,
     pub told: HashMap<String, Told>,
+    /// By the place of a role and the lower-cased table of a filter of its: the filter with what it looks up in that
+    /// table itself found, for the rows read may not hold it.
+    pub found: Found,
 }
+
+/// Filters as [`Cuts::found`] has them.
+pub(in crate::preview) type Found = HashMap<(usize, String), Expr>;
 
 /// One filter of one role, and how it reaches the other tables: for each, the relationship crossed first
 /// (its place, whether from the one side) and the table it comes from.
@@ -219,6 +243,7 @@ impl<'m> Planner<'m> {
         let rels = security_rels(eng);
         let mut spreads = Vec::new();
         let mut uses = Uses::default();
+        let mut out = Cuts::default();
         for (role, r) in roles.iter().enumerate() {
             for tp in &r.table_permissions {
                 let Some(text) = tp.filter_expression.as_deref().filter(|t| !t.trim().is_empty()) else {
@@ -231,6 +256,16 @@ impl<'m> Planner<'m> {
                 }
                 let mut left = MAX_NODES;
                 let expr = inlined(&expr?, &mut Vec::new(), &mut left, 0)?;
+                let expr = match live.iter().find(|(t, _)| *t == origin) {
+                    Some((_, table)) if names_lookup(&expr, 0) => {
+                        let found = found_first(eng, origin, table, &expr, 0).unwrap_or_else(|| expr.clone());
+                        if found != expr {
+                            out.found.insert((role, tp.table.to_lowercase()), found.clone());
+                        }
+                        found
+                    }
+                    _ => expr,
+                };
                 uses.walk(eng, &expr, Some(origin), true, 0);
                 if looks_beside(eng, origin, &expr, 0) {
                     uses.tables.insert(origin);
@@ -284,7 +319,7 @@ impl<'m> Planner<'m> {
             own: HashMap::new(),
             done: HashSet::new(),
             start: Instant::now(),
-            out: Cuts::default(),
+            out,
         })
     }
 
@@ -662,7 +697,7 @@ fn inlined(e: &Expr, vars: &mut Vec<(String, Expr)>, left: &mut usize, depth: us
     let d = depth.saturating_add(1);
     match e {
         Expr::Name { name, quoted, .. } => {
-            let found = vars.iter().rev().find(|(n, _)| n.eq_ignore_ascii_case(name));
+            let found = vars.iter().rev().find(|(n, _)| n.same_name(name));
             Some(match found.filter(|_| !quoted) {
                 Some((_, v)) => {
                     *left = left.checked_sub(nodes(v, 0))?;
@@ -856,6 +891,8 @@ struct Field {
     kind: Kind,
     /// Decimal numbers of the model, among which one may be no number.
     real: bool,
+    /// Doubles at the source.
+    double: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -926,11 +963,7 @@ impl<'w> Writer<'w> {
         {
             return None;
         }
-        let c = self
-            .table
-            .columns
-            .iter()
-            .find(|c| c.name.eq_ignore_ascii_case(name))?;
+        let c = self.table.columns.iter().find(|c| c.name.same_name(name))?;
         self.field_of(c)
     }
 
@@ -955,6 +988,7 @@ impl<'w> Writer<'w> {
             m: field(&source),
             source,
             kind,
+            double: src.ty == DataType::Double,
             real: c.data_type == DataType::Double && kind == (Kind::Number { exact: false }),
         })
     }
@@ -1143,7 +1177,9 @@ impl<'w> Writer<'w> {
         let Some(v) = self.constant(eng, value) else {
             return self.other(eng, e, want);
         };
-        self.leaf(eng, &f, op, &v).unwrap_or_else(|| self.left(e))
+        self.leaf(eng, &f, op, &v)
+            .or_else(|| self.by_values(eng, e, want))
+            .unwrap_or_else(|| self.left(e))
     }
 
     /// The rows whose `f` may be `op` `v` (`<>=`: the contrary of `==`); `None`: not written.
@@ -1163,8 +1199,6 @@ impl<'w> Writer<'w> {
             "<>=" => ("<>", true),
             o => (o, false),
         };
-        // (the last digits of a number and a time are the source's own)
-        self.wider |= matches!(f.kind, Kind::Number { exact: false } | Kind::Moment);
         match f.kind {
             Kind::Number { .. } | Kind::Day | Kind::Moment => {
                 let x = match v {
@@ -1183,8 +1217,20 @@ impl<'w> Writer<'w> {
                     true => Wide::If(format!("(({0} <= 0 or {0} > 0 or {null}) <> true)", f.m)),
                     false => Wide::Never,
                 };
+                // (the last digits of a number and a time are the source's own)
+                let told = match f.kind {
+                    Kind::Number { exact: false } if self.exact => self.fraction(eng, f, op, x),
+                    Kind::Moment if self.exact => self.moment(eng, f, op, x),
+                    _ => None,
+                };
+                self.wider |=
+                    told.is_none() && matches!(f.kind, Kind::Number { exact: false } | Kind::Moment);
+                let written = match told {
+                    Some(w) => w,
+                    None => number(f, op, x)?,
+                };
                 Some(
-                    match (number(f, op, x)?, blank) {
+                    match (written, blank) {
                         (Wide::Never, true) => Wide::If(format!("({null})")),
                         // (`<>` alone keeps null)
                         (Wide::Every, false) => Wide::If(format!("({some})")),
@@ -1286,7 +1332,7 @@ impl<'w> Writer<'w> {
             return self.other(eng, e, want);
         };
         let Some(values) = self.listed(eng, rhs) else {
-            return self.left(e);
+            return self.other(eng, e, want);
         };
         if !want {
             // (fewer of them keep more rows)
@@ -1362,12 +1408,7 @@ impl<'w> Writer<'w> {
         if !row_reads(eng, self.t, e, &mut reads, 0).ok()? || !reads.is_empty() || names_related(e, 0) {
             return None;
         }
-        let (fc, env) = (FCtx::default(), Env::new());
-        let made = match eng.table_by_plan(e) {
-            Some(made) => made,
-            None => eng.table(e, &no_row(&fc, &env)),
-        };
-        match made.ok()? {
+        match eng.table_by_plan(e).ok()? {
             Tab::Tuples { cols, rows, .. } if cols.len() == 1 => {
                 Some(rows.iter().filter_map(|r| r.first().cloned()).collect())
             }
@@ -1467,7 +1508,124 @@ impl<'w> Writer<'w> {
     /// A condition that reads a row of one related table (`RELATED`): the keys of the rows of that table it
     /// holds for.
     fn other(&mut self, eng: &mut Engine<'_, '_>, e: &Expr, want: bool) -> Wide {
-        self.through(eng, e, want).unwrap_or_else(|| self.left(e))
+        (self.through(eng, e, want))
+            .or_else(|| self.by_values(eng, e, want))
+            .unwrap_or_else(|| self.left(e))
+    }
+
+    /// A condition on one column of texts, whole numbers or days, whatever its functions and its order: the values its source
+    /// holds are asked for, each judged here as the column of a row, and those it holds for are named.
+    fn by_values(&mut self, eng: &mut Engine<'_, '_>, e: &Expr, want: bool) -> Option<Wide> {
+        let mut reads = Vec::new();
+        if !row_reads(eng, self.t, e, &mut reads, 0).ok()? || names_related(e, 0) {
+            return None;
+        }
+        let [one] = reads.as_slice() else {
+            return None;
+        };
+        let name = eng.cols.get(*one)?.name.clone();
+        let table = self.table;
+        let c = table.columns.iter().find(|c| c.name.same_name(&name))?;
+        let f = self.field_of(c)?;
+        let (s, model) = (eng.ctx.s, eng.model);
+        // each value as the model holds it, and as a condition names it
+        let held: Vec<(V, String)> = match f.kind {
+            Kind::Text => {
+                let storage = crate::datasrc::text_storage(model, true);
+                let texts = dq::texts(s, model, table, &f.source)?;
+                (texts.iter())
+                    .map(|x| (V::Text(storage.stored(x).into_owned()), dq::m_text(x)))
+                    .collect()
+            }
+            Kind::Number { exact: true } | Kind::Day => {
+                let keys = dq::values_of(s, model, table, c, MAX_JUDGED)?;
+                (keys.iter())
+                    .filter(|v| !matches!(v, CellValue::Null))
+                    .map(|v| {
+                        let n = whole_of(v)?;
+                        // (as the model holds it, whatever its source does)
+                        let held = match c.data_type {
+                            DataType::Double => V::Num(n as f64),
+                            DataType::Decimal => V::Cur(n.checked_mul(10_000)?),
+                            _ => V::of_cell(v),
+                        };
+                        Some((held, literal(&f, n)?))
+                    })
+                    .collect::<Option<_>>()?
+            }
+            _ => return None,
+        };
+        let cols: Vec<TCol> = eng.value_cols(self.t).into_iter().map(TCol::of).collect();
+        let at = cols.iter().position(|c| c.lin == Some(*one))?;
+        // (the blank first, then each of them)
+        let of: Vec<V> = (std::iter::once(V::Blank))
+            .chain(held.iter().map(|(v, _)| v.clone()))
+            .collect();
+        let made = eng.values_in_by_plan(e, &cols, at, of).ok()?;
+        let mut holds = (made.into_iter()).map(|v| Some(truth(&v.ok()?).ok()? == want));
+        let blank = holds.next()??;
+        let (mut kept, mut left) = (Vec::new(), Vec::new());
+        for (_, m) in held {
+            match holds.next()?? {
+                true => kept.push(m),
+                false => left.push(m),
+            }
+        }
+        let lists = |v: &[String]| together(v.chunks(MAX_LISTED).map(|l| listing(&f, l)).collect(), false);
+        if kept.len() <= most_keys().max(MAX_LISTED) {
+            // (a value the source holds later is not judged: it is not kept)
+            let null = Wide::If(format!("({} = null)", f.m));
+            let is = lists(&kept);
+            return Some(if blank { is.or(null) } else { is });
+        }
+        if self.exact || left.len() > most_keys() {
+            return None;
+        }
+        self.wider = true;
+        Some(match lists(&left) {
+            Wide::If(m) => Wide::If(format!("(({m}) <> true)")),
+            _ => Wide::Every,
+        })
+    }
+
+    /// `f op x` of a number that is not whole at its source, or whose constant is not, kept by the source as here: where it
+    /// holds no other number that the model may round to `x`.
+    fn fraction(&mut self, eng: &Engine<'_, '_>, f: &Field, op: &str, x: f64) -> Option<Wide> {
+        if !x.is_finite() || x.abs() >= MAX_EXACT {
+            return None;
+        }
+        let near = match f.real {
+            true => x.abs() * 1e-14,
+            false => 0.000_1,
+        };
+        let m = &f.m;
+        // (what a double is made of is told apart alike there and here)
+        if !(f.real && f.double) {
+            let (low, high) = (x - near, x + near);
+            let band = format!("({m} > {low:?} and {m} < {high:?} and {m} <> {x:?})");
+            if near > 0.0 && !dq::holds_no_row(eng.ctx.s, eng.model, self.table, &band)? {
+                return None;
+            }
+        }
+        Some(Wide::If(format!("({m} {op} {x:?})")))
+    }
+
+    /// `f op x` of a moment, `x` a whole day: where the source holds no moment that the model may round to it.
+    fn moment(&mut self, eng: &Engine<'_, '_>, f: &Field, op: &str, x: f64) -> Option<Wide> {
+        if x.fract() != 0.0 || x.abs() >= MAX_EXACT {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let day = x as i64;
+        let (at, before) = (literal(f, day)?, literal(f, day.checked_sub(1)?)?);
+        let (last, first) = (
+            before.strip_suffix("0, 0, 0)")?.to_string() + "23, 59, 59.999)",
+            at.strip_suffix("0)")?.to_string() + "0.001)",
+        );
+        let m = &f.m;
+        let band = format!("({m} > {last} and {m} < {first} and {m} <> {at})");
+        dq::holds_no_row(eng.ctx.s, eng.model, self.table, &band)?
+            .then(|| Wide::If(format!("({m} {op} {at})")))
     }
 
     fn through(&mut self, eng: &mut Engine<'_, '_>, e: &Expr, want: bool) -> Option<Wide> {
@@ -1510,11 +1668,7 @@ impl<'w> Writer<'w> {
         (mask, shown, reach): &Kept,
     ) -> Option<Wide> {
         let own = own?;
-        let c = self
-            .table
-            .columns
-            .iter()
-            .find(|c| c.name.eq_ignore_ascii_case(&own))?;
+        let c = self.table.columns.iter().find(|c| c.name.same_name(&own))?;
         let f = self.field_of(c)?;
         let d = eng.col(other).ok()?;
         let held = super::codes_held(&d, Some(mask)).ok()?;
@@ -1557,7 +1711,7 @@ impl<'w> Writer<'w> {
                         _ => None,
                     })
                     .collect();
-                let texts = texts.filter(|t| t.len() <= MAX_KEYS)?;
+                let texts = texts.filter(|t| t.len() <= most_keys())?;
                 let mut lists = Vec::new();
                 // (a key of no character is not a blank one: each as its source holds it, and nothing for a blank)
                 if self.exact {
@@ -1573,7 +1727,7 @@ impl<'w> Writer<'w> {
             Kind::Number { .. } | Kind::Day | Kind::Moment => {
                 let exact = matches!(f.kind, Kind::Number { exact: true } | Kind::Day);
                 let ones = Some(&kept)
-                    .filter(|k| exact && k.len() <= MAX_KEYS)
+                    .filter(|k| exact && k.len() <= most_keys())
                     .and_then(|k| whole_all(k));
                 let parts: Option<Vec<Wide>> = match ones {
                     Some(ones) => ones
@@ -1605,7 +1759,7 @@ impl<'w> Writer<'w> {
                     CellValue::Text(t) => Some(t.clone()),
                     _ => None,
                 });
-                let named: Vec<String> = named.take(MAX_KEYS).collect();
+                let named: Vec<String> = named.take(most_keys()).collect();
                 // (another spelling of a key left out is left out too)
                 let same = self.exact.then(|| self.same_keys(eng, f, &named)).flatten();
                 self.wider |= same.is_none();
@@ -1615,7 +1769,7 @@ impl<'w> Writer<'w> {
                 }
             }
             Kind::Number { .. } | Kind::Day | Kind::Moment => {
-                let whole: Vec<i64> = values.iter().filter_map(whole_of).take(MAX_KEYS).collect();
+                let whole: Vec<i64> = values.iter().filter_map(whole_of).take(most_keys()).collect();
                 parts.extend(
                     whole
                         .chunks(MAX_LISTED)
@@ -1628,7 +1782,7 @@ impl<'w> Writer<'w> {
             || values
                 .iter()
                 .any(|v| f.kind != Kind::Text && whole_of(v).is_none());
-        if values.len() > MAX_KEYS || parts.is_empty() && !values.is_empty() {
+        if values.len() > most_keys() || parts.is_empty() && !values.is_empty() {
             self.unsent(format!("some of the {} keys left out", values.len()));
         }
         together(parts, true)
@@ -1643,6 +1797,121 @@ fn constant(eng: &mut Engine<'_, '_>, t: TabId, e: &Expr) -> Option<V> {
     }
     let (fc, env) = (FCtx::default(), Env::new());
     eng.value_once(e, &no_row(&fc, &env)).ok()
+}
+
+fn names_lookup(e: &Expr, depth: usize) -> bool {
+    depth <= MAX_DEPTH.saturating_mul(4)
+        && (matches!(e, Expr::Call { name, .. } if name.eq_ignore_ascii_case("LOOKUPVALUE"))
+            || (parts(e).into_iter()).any(|p| names_lookup(p, depth.saturating_add(1))))
+}
+
+/// `e`, a filter of the rows of `t`, with each `LOOKUPVALUE` in `t` itself by what no row changes as the value it finds:
+/// the caller's own row of a table of employees. It reads the whole table whatever row it stands in, so that one value is
+/// every row's; the source is asked for the rows that hold what is looked for. `None`: too deep.
+fn found_first(eng: &mut Engine<'_, '_>, t: TabId, table: &Table, e: &Expr, depth: usize) -> Option<Expr> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    let e = rebuilt(e, &mut |x| found_first(eng, t, table, x, depth.saturating_add(1)))?;
+    Some(looked_up(eng, t, table, &e).unwrap_or(e))
+}
+
+/// The value of `e`, a `LOOKUPVALUE` in `t`, from the rows of its source that hold what it looks for.
+fn looked_up(eng: &mut Engine<'_, '_>, t: TabId, table: &Table, e: &Expr) -> Option<Expr> {
+    let Expr::Call { name, args, span, .. } = e else {
+        return None;
+    };
+    if !name.eq_ignore_ascii_case("LOOKUPVALUE") {
+        return None;
+    }
+    let args: Vec<&Expr> = args.iter().map(Option::as_ref).collect::<Option<_>>()?;
+    let (result, pairs) = args.split_first()?;
+    let (pairs, other) = pairs.as_chunks::<2>();
+    if pairs.is_empty() || other.iter().any(|x| constant(eng, t, x).is_none()) {
+        return None;
+    }
+    let s = eng.ctx.s;
+    let types = dq::schema(s, eng.model, table)?;
+    let mut writer = Writer::of(table, t, &types);
+    let mut read = vec![column_of(&writer, result)?];
+    let mut conds = Vec::with_capacity(pairs.len());
+    for [column, value] in pairs {
+        read.push(column_of(&writer, column)?);
+        constant(eng, t, value)?;
+        let same = Expr::Binary {
+            op: "=".into(),
+            lhs: Box::new((*column).clone()),
+            rhs: Box::new((*value).clone()),
+            span: *span,
+        };
+        // (as many rows as may be: which of them it finds is told here)
+        match writer.wide(eng, &same, true, 0) {
+            Wide::If(m) => conds.push(m),
+            Wide::Never => conds.push(writer.never()),
+            Wide::Every => {}
+        }
+    }
+    let conds = dq::those_taken(s, eng.model, table, conds, &mut |_| {});
+    if conds.is_empty() {
+        return None;
+    }
+    let (rows, ..) = dq::under_roles(s, eng.model, table, &conds, &[], Some(&read)).ok()??;
+    let mut iso = dq::isolated(eng.ctx.st);
+    iso.literal
+        .insert(table.name.to_lowercase(), (literal_key(table), Ok(rows)));
+    iso.row_filters = true;
+    let mut ctx = super::super::super::Ctx {
+        s,
+        st: &mut iso,
+        model: eng.ctx.model,
+        limits: eng.ctx.limits,
+    };
+    let mut alone = Engine::new(&mut ctx);
+    let (fc, env) = (FCtx::default(), Env::new());
+    let v = alone.value_once(e, &no_row(&fc, &env)).ok()?;
+    let whole = |n: i64| Expr::Number {
+        text: n.unsigned_abs().to_string(),
+        span: *span,
+    };
+    let minus = |x: Expr| Expr::Unary {
+        op: "-".into(),
+        operand: Box::new(x),
+        span: *span,
+    };
+    Some(match v {
+        V::Text(value) => Expr::Str { value, span: *span },
+        V::Bool(value) => Expr::Bool { value, span: *span },
+        V::Whole(n) if n < 0 => minus(whole(n)),
+        V::Whole(n) => whole(n),
+        #[allow(clippy::cast_possible_truncation)]
+        V::Num(x) if x.fract() == 0.0 && x.abs() <= MAX_EXACT => match x < 0.0 {
+            true => minus(whole(x as i64)),
+            false => whole(x as i64),
+        },
+        V::Date(serial) => Expr::Date {
+            text: String::new(),
+            serial,
+            span: *span,
+        },
+        V::Blank => Expr::Call {
+            name: "BLANK".into(),
+            name_span: *span,
+            args: Vec::new(),
+            span: *span,
+        },
+        _ => return None,
+    })
+}
+
+/// The name of the column `e` names of the table of `w`, which its source holds.
+fn column_of(w: &Writer<'_>, e: &Expr) -> Option<String> {
+    let f = w.field(e)?;
+    let c = w
+        .table
+        .columns
+        .iter()
+        .find(|c| c.expression.is_none() && c.source_column.as_deref().unwrap_or(&c.name) == f.source)?;
+    Some(c.name.clone())
 }
 
 /// `e` with its functions that no row of `t` changes as their values.
@@ -1685,13 +1954,7 @@ fn field(source: &str) -> String {
 }
 
 fn no_row<'e>(fc: &'e FCtx, env: &'e Env) -> Scope<'e> {
-    Scope {
-        fc,
-        rc: &[],
-        env,
-        depth: 0,
-        mdepth: 0,
-    }
+    Scope { fc, rc: &[], env }
 }
 
 fn logical(m: &str, want: bool) -> Wide {

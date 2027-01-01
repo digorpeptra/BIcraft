@@ -7,8 +7,8 @@
 use std::rc::Rc;
 
 use super::ast::{
-    AggMods, BinOp, Cte, Expr, Frame, FrameBound, FrameExclude, FrameUnit, From, IntervalUnit, Item, Join,
-    OrderItem, Query, Select, SetOp, TableRef, TypeName, Window,
+    AggMods, BinOp, Cross, Cte, Expr, Frame, FrameBound, FrameExclude, FrameUnit, From, IntervalUnit, Item,
+    Join, OrderItem, Query, Select, SetOp, TableRef, TypeName, Window,
 };
 use super::collate::Coll;
 use super::lex::{Tok, Token, tokens};
@@ -303,6 +303,7 @@ impl<'a> Parser<'a> {
         let outer = std::mem::take(&mut self.windows);
         let mut parts = vec![self.part()?];
         let mut ops = Vec::new();
+        let mut by_name = Vec::new();
         while let Some(op) = [SetOp::Union, SetOp::Intersect, SetOp::Except]
             .into_iter()
             .find(|op| self.word_is(op.word()))
@@ -315,9 +316,15 @@ impl<'a> Parser<'a> {
             if all || (self.word_is("DISTINCT") && self.dialect == Dialect::Duckdb) {
                 self.pos += 1;
             }
-            if self.word_is("BY") {
-                return Err(refused(format!("{} BY NAME", op.word())));
+            let named = self.word_is("BY");
+            if named {
+                if op != SetOp::Union || self.dialect != Dialect::Duckdb {
+                    return Err(refused(format!("{} BY NAME", op.word())));
+                }
+                self.pos += 1;
+                self.expect_word("NAME")?;
             }
+            by_name.push(named);
             ops.push((op, all));
             parts.push(self.part()?);
         }
@@ -358,6 +365,7 @@ impl<'a> Parser<'a> {
             ctes,
             parts,
             ops,
+            by_name,
             order,
             limit,
             offset,
@@ -435,10 +443,13 @@ impl<'a> Parser<'a> {
                 }
             }
             self.expect_word("AS")?;
+            let mut materialized = None;
             if self.word_is("NOT") && self.word_at(1, "MATERIALIZED") {
                 self.pos += 2;
+                materialized = Some(false);
             } else if self.word_is("MATERIALIZED") {
                 self.pos += 1;
+                materialized = Some(true);
             }
             self.expect_op("(")?;
             let query = self.query()?;
@@ -446,6 +457,7 @@ impl<'a> Parser<'a> {
             ctes.push(Cte {
                 name,
                 columns,
+                materialized,
                 query: Rc::new(query),
             });
             if self.op_is(",") {
@@ -493,6 +505,8 @@ impl<'a> Parser<'a> {
                 items: vec![Item::Star {
                     table: None,
                     exclude: Vec::new(),
+                    replace: Vec::new(),
+                    rename: Vec::new(),
                 }],
                 from: Some(From {
                     first: TableRef {
@@ -542,6 +556,8 @@ impl<'a> Parser<'a> {
             items.push(Item::Star {
                 table: None,
                 exclude: Vec::new(),
+                replace: Vec::new(),
+                rename: Vec::new(),
             });
         } else {
             loop {
@@ -614,48 +630,90 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// What follows `*` or `t.*`: DuckDB's `EXCLUDE (a, b)` or `EXCLUDE a`.
+    /// What follows `*` or `t.*`: DuckDB's `EXCLUDE`, `REPLACE` and `RENAME`, in this order, each of one item or of a list in
+    /// parentheses.
     fn star(&mut self, table: Option<String>) -> Result<Item, SqlError> {
         let mut exclude: Vec<String> = Vec::new();
+        let mut replace: Vec<(Expr, String)> = Vec::new();
+        let mut rename: Vec<(String, String)> = Vec::new();
         if self.dialect == Dialect::Duckdb {
-            for w in ["REPLACE", "RENAME", "LIKE", "ILIKE", "SIMILAR"] {
+            for w in ["LIKE", "ILIKE", "SIMILAR"] {
                 if self.word_is(w) {
                     return Err(refused(format!("* {w}")));
                 }
             }
-            if self.word_is("EXCLUDE") {
-                self.pos += 1;
-                let listed = self.op_is("(");
-                if listed {
-                    self.pos += 1;
-                }
-                loop {
-                    let name = self.name()?;
-                    if self.op_is(".") {
-                        return Err(refused("EXCLUDE of a column named with its table"));
-                    }
-                    if exclude.iter().any(|x| x.eq_ignore_ascii_case(&name)) {
-                        return Err(SqlError(format!("EXCLUDE names `{name}` twice")));
-                    }
-                    exclude.push(name);
-                    if !listed {
-                        break;
-                    }
-                    if self.op_is(",") {
-                        self.pos += 1;
-                        continue;
-                    }
-                    self.expect_op(")")?;
-                    break;
-                }
-                for w in ["REPLACE", "RENAME"] {
-                    if self.word_is(w) {
-                        return Err(refused(format!("* {w}")));
-                    }
+            self.listed("EXCLUDE", |p| {
+                let name = p.named("EXCLUDE")?;
+                exclude.push(name);
+                Ok(())
+            })?;
+            self.listed("REPLACE", |p| {
+                let expr = p.expr(0)?;
+                p.expect_word("AS")?;
+                let name = p.named("REPLACE")?;
+                replace.push((expr, name));
+                Ok(())
+            })?;
+            self.listed("RENAME", |p| {
+                let name = p.named("RENAME")?;
+                p.expect_word("AS")?;
+                let to = p.name()?;
+                rename.push((name, to));
+                Ok(())
+            })?;
+            let mut all: Vec<&String> = exclude.iter().collect();
+            all.extend(replace.iter().map(|(_, n)| n));
+            all.extend(rename.iter().map(|(n, _)| n));
+            for (i, name) in all.iter().enumerate() {
+                if all.iter().take(i).any(|x| x.eq_ignore_ascii_case(name)) {
+                    return Err(SqlError(format!(
+                        "`{name}` is named twice after * (EXCLUDE, REPLACE, RENAME)"
+                    )));
                 }
             }
         }
-        Ok(Item::Star { table, exclude })
+        Ok(Item::Star {
+            table,
+            exclude,
+            replace,
+            rename,
+        })
+    }
+
+    /// A column named in a `word` list.
+    fn named(&mut self, word: &str) -> Result<String, SqlError> {
+        let name = self.name()?;
+        if self.op_is(".") {
+            return Err(refused(format!("{word} of a column named with its table")));
+        }
+        Ok(name)
+    }
+
+    /// `word item` or `word (item, …)`, when `word` is next.
+    fn listed(
+        &mut self,
+        word: &str,
+        mut item: impl FnMut(&mut Self) -> Result<(), SqlError>,
+    ) -> Result<(), SqlError> {
+        if !self.word_is(word) {
+            return Ok(());
+        }
+        self.pos += 1;
+        let listed = self.op_is("(");
+        if listed {
+            self.pos += 1;
+        }
+        loop {
+            item(self)?;
+            if !listed {
+                return Ok(());
+            }
+            if self.op_is(",") {
+                self.pos += 1;
+                continue;
+            }
+            return self.expect_op(")");
+        }
     }
 
     fn item(&mut self) -> Result<Item, SqlError> {
@@ -713,6 +771,7 @@ impl<'a> Parser<'a> {
                     left: false,
                     right: false,
                     natural: false,
+                    cross: Some(if comma { Cross::Comma } else { Cross::Join }),
                     table,
                     on: Expr::Bool(true),
                     using: Vec::new(),
@@ -776,6 +835,7 @@ impl<'a> Parser<'a> {
                 left,
                 right,
                 natural,
+                cross: None,
                 table,
                 on,
                 using,
@@ -1648,8 +1708,9 @@ pub(super) fn query_exprs(q: &Query) -> Vec<&Expr> {
         out.extend(q.limit.iter().chain(&q.offset));
         for s in &q.parts {
             for it in &s.items {
-                if let Item::Expr { expr, .. } = it {
-                    out.push(expr);
+                match it {
+                    Item::Expr { expr, .. } => out.push(expr),
+                    Item::Star { replace, .. } => out.extend(replace.iter().map(|(e, _)| e)),
                 }
             }
             if let Some(f) = &s.from {

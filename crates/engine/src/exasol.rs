@@ -9,44 +9,27 @@
 //!
 //! Role: connect connector
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bicraft_exasol::{Credential, ExasolConnector, Password, Settings};
 use serde_json::{Value, json};
 
 use crate::Session;
-use crate::params::{allow, opt_bool, opt_str, str_param};
+use crate::credentials_kept::{DATABASE, Kept, KeptBy, Most, UserAndPassword, only};
+use crate::params::{allow, opt_bool, str_param};
 
 /// Credentials by normalized server name, shared by the connectors of the session.
-#[derive(Clone, Default)]
-pub struct ExasolCredentials(Arc<Mutex<HashMap<String, Credential>>>);
+pub type ExasolCredentials = Kept<Servers>;
 
-impl std::fmt::Debug for ExasolCredentials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let n = self.0.lock().map(|m| m.len()).unwrap_or(0);
-        write!(f, "ExasolCredentials({n} servers)")
-    }
-}
+/// What [`ExasolCredentials`] are kept by.
+pub struct Servers;
 
-impl ExasolCredentials {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Credential>> {
-        match self.0.lock() {
-            Ok(m) => m,
-            Err(p) => p.into_inner(),
-        }
-    }
+impl KeptBy for Servers {
+    type Held = Credential;
+    const NAME: &'static str = "ExasolCredentials";
 
-    pub fn set(&self, server: &str, c: Credential) {
-        self.map().insert(key(server), c);
-    }
-
-    pub fn clear(&self, server: &str) -> bool {
-        self.map().remove(&key(server)).is_some()
-    }
-
-    pub fn get(&self, server: &str) -> Option<Credential> {
-        self.map().get(&key(server)).cloned()
+    fn key(source: &str) -> String {
+        key(source)
     }
 }
 
@@ -82,10 +65,8 @@ pub(crate) fn connector(s: &Session) -> Result<Arc<ExasolConnector>, String> {
         None => Settings::from_env()?,
     };
     let store = s.exasol_credentials.clone();
-    Ok(Arc::new(ExasolConnector::new(
-        Arc::new(move |server: &str| credential(&store, server)),
-        settings,
-    )))
+    let c = ExasolConnector::new(Arc::new(move |server: &str| credential(&store, server)), settings);
+    Ok(Arc::new(c.with_told(crate::call_scope::told_now())))
 }
 
 /// `source.credentials {kind: exasol, server, user, password?, authentication?, clear?}`.
@@ -100,40 +81,24 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
         let cleared = s.exasol_credentials.clear(server);
         return Ok(json!({"kind": "exasol", "server": key(server), "stored": false, "cleared": cleared}));
     }
-    match opt_str(p, "authentication")?
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        None | Some("database") => {}
-        Some(other) => {
-            return Err(format!(
-                "unknown `authentication` `{other}` for Exasol (expected database: a user name and password)"
-            ));
-        }
+    only(p, &["database"], "Exasol", DATABASE)?;
+    let (user, password) = UserAndPassword {
+        product: "Exasol",
+        user_is: "user name",
+        user: Most::Chars(128),
+        // the password is encrypted whole with the server's RSA key: a 1024-bit key holds 117 bytes
+        password: Most::Bytes(117),
+        required: true,
+        in_header: false,
     }
-    let user = str_param(p, "user")?;
-    if user.trim().is_empty() || user.chars().count() > 128 || user.contains('\0') {
-        return Err("`user` must be an Exasol user name of 1 to 128 characters".into());
-    }
-    let password = match p.get("password") {
-        None | Some(Value::Null) => "",
-        Some(Value::String(pw)) => pw.as_str(),
-        Some(_) => return Err("`password` must be text".into()),
-    };
-    if password.is_empty() {
-        return Err("`password` is required: Exasol signs in with a user name and its password".into());
-    }
-    // the password is encrypted whole with the server's RSA key: a 1024-bit key holds 117 bytes
-    if password.len() > 117 || password.contains('\0') {
-        return Err("`password` is longer than 117 bytes or holds a NUL character".into());
-    }
+    .read(p)?;
     s.exasol_credentials.set(
         server,
         Credential {
             user: user.to_string(),
             password: Password::new(password),
         },
-    );
+    )?;
     Ok(json!({"kind": "exasol", "server": key(server), "authentication": "database", "stored": true}))
 }
 
@@ -175,7 +140,8 @@ mod tests {
                 user: "u".into(),
                 password: Password::new("hunter2"),
             },
-        );
+        )
+        .unwrap();
         assert!(c.get("SRV:8563").is_some());
         assert!(!format!("{c:?}").contains("hunter2"));
         assert!(c.clear("srv"));

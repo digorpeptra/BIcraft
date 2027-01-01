@@ -1,5 +1,6 @@
-//! The numbers that the rows of a table bring to a scan that adds up groups as it meets them (`docs/dev/storage-engine.md`, "Every
-//! group in one reading"): whole ones, units of Currency or doubles, by the code of their column or by row.
+//! The numbers that the rows of a table bring to a scan that adds up groups as it meets them (`docs/dev/engine.md`,
+//! "Groups told apart by their hash"): whole ones, units of Currency or doubles, by the code of their column or by
+//! row.
 //!
 //! Role: read number (fast-path)
 

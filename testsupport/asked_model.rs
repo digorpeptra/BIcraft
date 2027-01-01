@@ -1,4 +1,5 @@
-//! The model that hostile DAX is asked of by the `dax_answers` cargo-fuzz target and its smoke test (docs/dev/fuzzing.md): a
+//! The model that hostile DAX is asked of by the `dax_answers` cargo-fuzz target and its smoke test
+//! (docs/dev/checks.md, "Fuzzing"): a
 //! few rows, blanks, a key met twice, an unmatched one, numbers next to what their types hold, and a calculation item applied
 //! within itself.
 

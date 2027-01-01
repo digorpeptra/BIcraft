@@ -3,6 +3,7 @@
 //! from the live viewer (`crates/view/src/page.html`: `renderCtx`, `visFormat`, `dataset`,
 //! `chartData`).
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -66,8 +67,7 @@ pub const CLASSIC_TITLE_PX: f32 = 12.0;
 pub const CLASSIC_LABEL_PT: f64 = 8.0;
 
 /// A title's divider under a Fluent 2 base theme: Power BI Desktop 2.161.732.0 drew it 1 px,
-/// #848484, across the visual's whole width inside its border (docs/dev/render.md "Matrices,
-/// slicers and dividers").
+/// #848484, across the visual's whole width inside its border (docs/dev/render.md "Titles, subtitles and dividers").
 pub const FLUENT2_DIVIDER: Rgb = Rgb(0x84, 0x84, 0x84);
 /// Desktop's palette for reports without a theme (Desktop 2.158).
 pub const CLASSIC_COLORS: [Rgb; 20] = [
@@ -264,7 +264,7 @@ fn mark_spellings(visual: &mut Value, same: TextIdentity) {
         }
     }
     let colors = arr(get(get(visual, "format"), "series_colors"));
-    for (i, c) in colors.iter().enumerate().take(500) {
+    for (i, c) in colors.iter().enumerate().take(5_000) {
         named.push((format!("/format/series_colors/{i}/value"), column(c, "column")));
     }
     let data = get(visual, "data");
@@ -303,7 +303,7 @@ fn mark_spellings(visual: &mut Value, same: TextIdentity) {
 
 /// Tells the web page what it has no way to compute, the order and the identity of texts
 /// ([`mark_orders`]'s fields, and the values a selection or a colour names written as the rows
-/// spell them, docs/dev/view-snapshot.md). `culture`: the model's language.
+/// spell them, docs/dev/interface.md, "The older HTML page"). `culture`: the model's language.
 pub fn mark_texts(visual: &mut Value, culture: Option<&str>) {
     mark_spellings(visual, TextIdentity::for_culture(culture));
     mark_orders(visual, culture.unwrap_or_default());
@@ -360,7 +360,8 @@ fn mark_wholes(visual: &mut Value) {
 }
 
 /// Tells the web page the order this renderer lists a visual's values in, which a browser has no
-/// way to compute (docs/dev/view-snapshot.md): `data.columns[].order` on the grouping columns of texts
+/// way to compute (docs/dev/interface.md, "The older HTML page"): `data.columns[].order` on the grouping columns of
+/// texts
 /// (dates aside) or with a sort-by column, `"rows"` when the rows come in the order of the values,
 /// else the first row of each value in that order; and
 /// `slicer.missing`, the selected values no row holds, in order, each with how many of the rows'
@@ -457,11 +458,13 @@ pub struct Ctx<'a> {
     pub step_scroll_thumb: Rgb,
     pub accent: Rgb,
     pub font: String,
+    /// The font of the texts of a chart being measured or drawn, other than `font` ([`Ctx::in_font`]).
+    style: RefCell<Option<FontSpec>>,
     /// Label font size (px).
     pub px: f32,
     /// Chart text size (px): axis labels, legends, data labels. Desktop 2.158 draws them at 9 pt
     /// whatever the theme's `textClasses.label` or `visualStyles` font sizes say (observed with
-    /// 10.5 pt in both, docs/dev/render.md); 8 pt in the classic look. A visual's own font sizes win.
+    /// 10.5 pt in both, docs/dev/render.md, "The value axis"); 8 pt in the classic look. A visual's own font sizes win.
     pub chart_px: f32,
     /// Text box font size (px).
     pub text_px: f32,
@@ -490,7 +493,7 @@ pub struct Ctx<'a> {
     /// No theme: Desktop's classic look (light grey regular titles).
     pub classic: bool,
     /// A Fluent 2 base theme (`theme.fluent2`): tables and list slicers take the geometry Power BI
-    /// Desktop 2.160.1233.0 drew for it (docs/dev/render.md, "Fluent 2 base theme").
+    /// Desktop 2.160.1233.0 drew for it (docs/dev/render.md, "The Fluent 2 look").
     pub fluent2: bool,
     /// The theme's `title` text class (`font_face`, `font_size` pt, `color`): visual titles
     /// that set none of these take them.
@@ -595,6 +598,8 @@ pub struct NavBookmark {
     /// Its group's display name and name, empty when it has none.
     pub group: String,
     pub group_name: String,
+    /// The page it shows, empty when it names none.
+    pub page: String,
 }
 
 /// The display name of a page or bookmark of the snapshot, else its name.
@@ -625,6 +630,28 @@ pub fn safe_font(v: &str) -> String {
 }
 
 impl<'a> Ctx<'a> {
+    /// `draw`, the texts of a chart ([`crate::charts::font`]) in the font `of` sets.
+    pub(crate) fn in_font<T>(&self, of: &FontSpec, draw: impl FnOnce() -> T) -> T {
+        if of.family.is_none() && of.weight.is_none() && !of.italic {
+            return draw();
+        }
+        let before = self.style.replace(Some(of.clone()));
+        let out = draw();
+        self.style.replace(before);
+        out
+    }
+
+    /// The font of a chart's text at `px`.
+    pub(crate) fn chart_font(&self, px: f32) -> crate::fonts::Font {
+        let style = self.style.borrow();
+        let Some(of) = style.as_ref() else {
+            return crate::fonts::Font::new(&self.font, px);
+        };
+        crate::fonts::Font::new(of.family.as_deref().unwrap_or(&self.font), px)
+            .weight(of.weight.unwrap_or(400))
+            .italic(of.italic)
+    }
+
     /// The first item the reader scrolled the visual being drawn to (`RenderOptions::scroll`;
     /// 0 when not scrolled).
     /// A small-multiple panel is not scrolled: the grid takes the visual's position.
@@ -668,6 +695,7 @@ impl<'a> Ctx<'a> {
         let report = get(snap, "report");
         let t = get(report, "theme");
         let model = get(snap, "model");
+        fonts.set_language(get(model, "culture").as_str().unwrap_or(""));
         let colors = palette(t);
         // a report without a theme collection: Desktop draws it with the classic palette; a
         // custom theme without a base theme (`classic`) keeps the classic look under its colours
@@ -760,6 +788,7 @@ impl<'a> Ctx<'a> {
                 label: clip(label_of(b), 60),
                 group: clip(sk(b, "group"), 200),
                 group_name: clip(sk(b, "group_name"), 200),
+                page: sk(b, "page").to_string(),
             })
             .collect();
         let bookmark = clip(sk(get(snap, "interaction"), "bookmark"), 200);
@@ -772,6 +801,7 @@ impl<'a> Ctx<'a> {
             _ => sk(ui, "strings_language").chars().take(20).collect(),
         };
         let classes = Classes::new(get(t, "color_classes"));
+        let dark = bg.lum() < 0.18;
         let accent = Rgb::from_value(get(t, "table_accent"))
             .unwrap_or(colors.first().copied().unwrap_or(DEFAULT_COLORS[0]));
         Ctx {
@@ -822,14 +852,32 @@ impl<'a> Ctx<'a> {
             }),
             track: fg.mix(bg, 0.88),
             band: fg.mix(bg, 0.93),
-            scroll_track: Rgb(0xf4, 0xf4, 0xf4),
-            scroll_thumb: Rgb(0xc4, 0xc4, 0xc4),
-            scroll_thumb_bare: Rgb(0x70, 0x70, 0x70),
-            step_scroll_track: Rgb(0xe1, 0xe1, 0xe1),
-            step_scroll_thumb: Rgb(0, 0, 0),
+            // (over a dark ground, its greys: a light track would be the brightest thing of the chart)
+            scroll_track: if dark {
+                fg.mix(bg, 0.88)
+            } else {
+                Rgb(0xf4, 0xf4, 0xf4)
+            },
+            scroll_thumb: if dark {
+                fg.mix(bg, 0.4)
+            } else {
+                Rgb(0xc4, 0xc4, 0xc4)
+            },
+            scroll_thumb_bare: if dark {
+                fg.mix(bg, 0.3)
+            } else {
+                Rgb(0x70, 0x70, 0x70)
+            },
+            step_scroll_track: if dark {
+                fg.mix(bg, 0.7)
+            } else {
+                Rgb(0xe1, 0xe1, 0xe1)
+            },
+            step_scroll_thumb: if dark { fg } else { Rgb(0, 0, 0) },
             accent,
             colors,
             font: safe_font(sk(t, "font_family")),
+            style: RefCell::new(None),
             px: clampf(
                 nk(t, "font_size", if classic { CLASSIC_LABEL_PT } else { 9.0 }) as f32,
                 6.0,
@@ -897,8 +945,7 @@ impl<'a> Ctx<'a> {
 
     /// The "good" sentiment colour (KPI met, waterfall increase): the theme's `good`, else
     /// Desktop's default. Power BI Desktop 2.161.732.0 drew a KPI's met value and a waterfall's
-    /// increases in the theme's `good`, its decreases in its `bad` (docs/dev/render.md, "Desktop
-    /// capture of the render test report").
+    /// increases in the theme's `good`, its decreases in its `bad` (docs/dev/render.md, "The Fluent 2 look").
     pub fn good(&self) -> Rgb {
         self.theme_good
             .unwrap_or(if self.classic { CLASSIC_GOOD } else { GOOD })
@@ -1499,8 +1546,10 @@ fn formats(
         let Some(c) = get(e, "c").as_u64().and_then(|c| usize::try_from(c).ok()) else {
             continue;
         };
-        rows.0
-            .insert(c, arr(get(e, "rows")).iter().take(MAX_ROWS).map(text).collect());
+        rows.0.insert(
+            c,
+            arr(get(e, "rows")).iter().take(most_rows(d)).map(text).collect(),
+        );
         total.insert(c, text(get(e, "total")));
         for (i, l) in arr(get(e, "subtotals")).iter().take(64).enumerate() {
             if levels.len() <= i {
@@ -1580,6 +1629,20 @@ pub struct Dataset {
     pub analytics: Analytics,
     /// `data.gradient_legend`: the range and colours of a chart's gradient data colours.
     pub gradient: Option<GradientLegend>,
+    /// `data.scatter`: what a scatter chart of many points says of all of them.
+    pub(crate) crowd: Option<crate::crowd::Crowd>,
+    /// How each column's values display, worked out once ([`Dataset::shown_as`]).
+    pub(crate) shown: Shown,
+}
+
+/// The columns' formats once asked for; a copy, whose columns may be others, asks again.
+#[derive(Debug, Default)]
+pub(crate) struct Shown(std::sync::OnceLock<Vec<ColFmt>>);
+
+impl Clone for Shown {
+    fn clone(&self) -> Shown {
+        Shown::default()
+    }
 }
 
 /// A chart's gradient data colours (`data.gradient_legend`): the rule field's lowest and highest
@@ -1607,6 +1670,20 @@ impl Dataset {
     /// The legend's values over the whole result, when its data is a window of it.
     fn whole_series(&self) -> impl Iterator<Item = &Value> {
         self.cats.iter().chain(&self.multiples).flat_map(|w| &w.series)
+    }
+
+    /// [`Dataset::cf`], without a copy of the column's own.
+    pub(crate) fn shown_as(&self, row: usize, col: usize) -> Option<std::borrow::Cow<'_, ColFmt>> {
+        use std::borrow::Cow;
+        let own = self.fmts.get(row, col).is_some() || self.cols.get(col)?.own.is_some();
+        if own {
+            return self.cf(row, col).map(Cow::Owned);
+        }
+        let all = self
+            .shown
+            .0
+            .get_or_init(|| self.cols.iter().map(Col::cf).collect());
+        all.get(col).map(Cow::Borrowed)
     }
 
     /// How the value of row `row`, column `col` displays.
@@ -2011,7 +2088,7 @@ pub fn dataset(v: &Value, ctx: &Ctx<'_>) -> Dataset {
             let rows: Vec<Vec<Value>> = arr(get(d, "rows"))
                 .iter()
                 .filter_map(Value::as_array)
-                .take(MAX_ROWS)
+                .take(most_rows(d))
                 .cloned()
                 .collect();
             let mut styles = HashMap::new();
@@ -2110,9 +2187,11 @@ pub fn dataset(v: &Value, ctx: &Ctx<'_>) -> Dataset {
                 errs: err_rows(d),
                 analytics: Analytics::of(d),
                 gradient: gradient_legend(get(d, "gradient_legend")),
+                crowd: crate::crowd::Crowd::of(get(d, crate::crowd::KEY)),
+                shown: Shown::default(),
                 row_colors: crate::bvis::fills_of(get(d, "row_colors")),
-                hl: lit(get(d, "highlights")),
-                line_hl: lit(get(d, "line_highlights")),
+                hl: lit(get(d, "highlights"), most_rows(d)),
+                line_hl: lit(get(d, "line_highlights"), MAX_ROWS),
             };
             for i in 0..ds.cols.len() {
                 if ds.cols.get(i).is_some_and(|c| c.spark.is_some()) {
@@ -2146,10 +2225,18 @@ pub fn dataset(v: &Value, ctx: &Ctx<'_>) -> Dataset {
     }
 }
 
-/// The rows of a highlight, as many cells of each as columns are read.
-fn lit(rows: &Value) -> Option<Vec<Vec<Value>>> {
+/// The most rows read of data `d`: those of a scatter chart made to draw its points are more than another's.
+fn most_rows(d: &Value) -> usize {
+    match get(d, crate::crowd::KEY).is_object() {
+        true => crate::crowd::MOST,
+        false => MAX_ROWS,
+    }
+}
+
+/// The rows of a highlight, at most `most`, as many cells of each as columns are read.
+fn lit(rows: &Value, most: usize) -> Option<Vec<Vec<Value>>> {
     let cells = |x: &Value| -> Vec<Value> { arr(x).iter().take(MAX_FIELDS).cloned().collect() };
-    Some(rows.as_array()?.iter().take(MAX_ROWS).map(cells).collect())
+    Some(rows.as_array()?.iter().take(most).map(cells).collect())
 }
 
 /// A line chart with a legend whose only values are on the secondary axis draws a line for each member of
@@ -2255,7 +2342,7 @@ pub struct FontSpec {
     pub underline: bool,
 }
 
-fn font_of(o: &Value, title: bool) -> FontSpec {
+pub(crate) fn font_of(o: &Value, title: bool) -> FontSpec {
     let fam = sk(o, "font_family");
     let lf = fam.to_lowercase();
     FontSpec {
@@ -2303,6 +2390,8 @@ pub struct Axis {
     pub grid_width: Option<f32>,
     pub grid_style: String,
     pub color: Option<Rgb>,
+    /// The labels' font: its family, weight and slope, where the report sets them.
+    pub font: FontSpec,
     /// The axis title's colour (`titleColor`) when the report sets one.
     pub title_color: Option<Rgb>,
     /// Label font size (px) when the report sets one.
@@ -2311,6 +2400,9 @@ pub struct Axis {
     pub inner_padding: Option<f32>,
     /// Category axis: minimum category width (px) before the chart scrolls.
     pub category_width: Option<f32>,
+    /// Category axis of several levels: its names on one line (`concatenateLabels`), or a row for each
+    /// level; `None`: by their number ([`crate::axis_rows`]).
+    pub concatenate: Option<bool>,
     /// Category axis: most of the plot the labels may take (`maxMarginFactor` %, 0..1).
     pub max_margin: Option<f32>,
     /// Category axis type (`axisType`): `Some(true)` continuous (`Scalar`), `Some(false)`
@@ -2332,6 +2424,9 @@ pub struct Axis {
     /// Names that follow one another (months, days, years) are left out, one in two or in three kept, before
     /// any is turned: what a phone asks (`fewer_labels`).
     pub fewer: bool,
+    /// Names that are turned take the room they need, not the quarter of the chart Power BI Desktop
+    /// keeps: what a phone asks (`close_labels`).
+    pub close: bool,
 }
 
 /// A date bound of a continuous category axis as an OLE serial.
@@ -2363,10 +2458,12 @@ fn axis_of(a: &Value) -> Axis {
         grid_width: fin(get(a, "gridline_width")).map(|w| clampf(w as f32, 0.5, 10.0)),
         grid_style: clip(&sk(a, "gridline_style").to_ascii_lowercase(), 20),
         color: Rgb::from_value(get(a, "labels_color")),
+        font: font_of(a, false),
         title_color: Rgb::from_value(get(a, "title_color")),
         px: fin(get(a, "font_size")).map(|p| clampf(p as f32, 6.0, 40.0) * PT),
         inner_padding: fin(get(a, "inner_padding")).map(|p| clampf(p as f32 / 100.0, 0.0, 0.9)),
         category_width: fin(get(a, "category_width")).map(|p| clampf(p as f32, 1.0, 500.0)),
+        concatenate: get(a, "concatenate").as_bool(),
         max_margin: fin(get(a, "max_margin")).map(|p| clampf(p as f32 / 100.0, 0.05, 0.9)),
         continuous: match sk(a, "axis_type")
             .trim_matches('\'')
@@ -2383,6 +2480,7 @@ fn axis_of(a: &Value) -> Axis {
         bare: false,
         upright: false,
         fewer: get(a, "fewer_labels") == &Value::Bool(true),
+        close: get(a, "close_labels") == &Value::Bool(true),
     }
 }
 
@@ -2391,6 +2489,8 @@ pub struct TitleF {
     pub show: bool,
     pub size: f32,
     pub color: Rgb,
+    /// The colour behind the line (`title.background`), when one is set.
+    pub background: Option<Rgb>,
     pub align: Align,
     pub font: FontSpec,
     pub text: String,
@@ -2479,7 +2579,7 @@ pub struct Fmt {
     /// Container padding (top, bottom, left, right) when the report or theme sets it.
     pub padding: Option<(f32, f32, f32, f32)>,
     /// The snapshot `format` itself, for the renderer formatting keys (labels, lines, card,
-    /// gauge, pie: docs/dev/view-snapshot.md "Renderer formatting").
+    /// gauge, pie: docs/dev/interface.md "Formatting keys for the renderer").
     pub raw: Value,
     /// The visual's drill hierarchy (`drill` in the snapshot, `Null` without one).
     pub drill: Value,
@@ -2575,7 +2675,7 @@ pub fn vis_format(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Fmt {
     );
     let dl = get(f, "data_labels");
     let mut colors = Colors::default();
-    for c in arr(get(f, "series_colors")).iter().take(500) {
+    for c in arr(get(f, "series_colors")).iter().take(5_000) {
         let Some(col) = Rgb::from_value(get(c, "color")) else {
             continue;
         };
@@ -2614,6 +2714,7 @@ pub fn vis_format(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Fmt {
             color: Rgb::from_value(get(t, "color"))
                 .or_else(|| Rgb::from_value(get(&ctx.title_class, "color")))
                 .unwrap_or(ctx.classic_ink(ctx.classes.fg, CLASSIC_TITLE, ctx.fg)),
+            background: Rgb::from_value(get(t, "background")),
             align: align_of(sk(t, "alignment")),
             font: {
                 let mut f = font_of(t, true);
@@ -2631,6 +2732,7 @@ pub fn vis_format(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Fmt {
             show: get(sub, "show") == &Value::Bool(true),
             size: clampf(nk(sub, "font_size", 10.0) as f32, 5.0, 72.0) * PT,
             color: Rgb::from_value(get(sub, "color")).unwrap_or(ctx.muted),
+            background: None,
             align: align_of(sk(sub, "alignment")),
             font: font_of(sub, false),
             text: clip(sk(sub, "text"), 300),
@@ -2727,7 +2829,7 @@ pub fn vis_format(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Fmt {
     };
     visual_styles(&mut fmt, get(get(v, "data"), "visual_styles"));
     // Fluent 2: no value-axis gridlines while that axis is off, unless the report turns them on
-    // (Power BI Desktop 2.161.732.0, docs/dev/render.md "Axes, legends and small multiples")
+    // (Power BI Desktop 2.161.732.0, docs/dev/render.md "The value axis")
     let grid = get(get(f, "y_axis"), "gridlines");
     let grid_on = grid == &Value::Bool(true) || get(grid, "show") == &Value::Bool(true);
     if ctx.fluent2 && !ctx.classic && !fmt.y.show && !grid_on {
@@ -2761,7 +2863,7 @@ fn visual_styles(f: &mut Fmt, s: &Value) {
         f.legend_color = Some(c);
     }
     // the gauge's and KPI's colours live in the snapshot `format` the bodies read (`raw`)
-    let patches: [(&str, &[&str]); 9] = [
+    let patches: [(&str, &[&str]); 14] = [
         ("target_color", &["gauge", "target_color"]),
         ("target_label_color", &["gauge", "target_label", "color"]),
         ("callout_color", &["gauge", "callout", "color"]),
@@ -2771,6 +2873,11 @@ fn visual_styles(f: &mut Fmt, s: &Value) {
         ("good_color", &["kpi", "good_color"]),
         ("neutral_color", &["kpi", "neutral_color"]),
         ("bad_color", &["kpi", "bad_color"]),
+        ("card_value_color", &["card", "value", "color"]),
+        ("card_label_color", &["card", "label", "color"]),
+        ("card_fill_color", &["card", "fill", "color"]),
+        ("card_outline_color", &["card", "outline", "color"]),
+        ("card_bar_color", &["card", "accent_bar", "color"]),
     ];
     for (key, path) in patches {
         if let Some(c) = get(s, key).as_str().filter(|_| color(key).is_some()) {
@@ -2786,6 +2893,9 @@ fn visual_styles(f: &mut Fmt, s: &Value) {
     }
     if let Some(c) = Rgb::from_value(get(s, "title_color")) {
         f.title.color = c;
+    }
+    if let Some(c) = Rgb::from_value(get(s, "title_background")) {
+        f.title.background = Some(c);
     }
     if let Some(c) = Rgb::from_value(get(s, "subtitle_color")) {
         f.sub.color = c;
@@ -2891,7 +3001,10 @@ pub fn auto_title_parts(v: &Value, loc: &crate::fmt::Locale) -> (String, String)
     if cats.is_empty() {
         return (head, String::new());
     }
-    let tail = cats.iter().take(2).cloned().collect::<Vec<_>>().join(and);
+    let tail = match cats.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{}{and}{last}", rest.join(", ")),
+        _ => cats.concat(),
+    };
     (head, format!("{}{tail}", by_w.trim_start()))
 }
 
@@ -2972,6 +3085,8 @@ pub struct ChartData {
     /// and their values, per category.
     pub more: Vec<usize>,
     pub raw_more: Vec<Vec<Value>>,
+    /// With such columns, each category's name at every level, the top one first.
+    pub parts: Vec<Vec<String>>,
     /// Of a window of the categories: where the first of `cats` stands in the whole result, and
     /// how many categories that result has.
     pub among: Option<(usize, usize)>,
@@ -3153,6 +3268,7 @@ fn chart_data_within(
         cd.cats = vec![String::new(); before];
         cd.raw = vec![Value::Null; before];
         cd.raw_more = vec![Vec::new(); before];
+        cd.parts = vec![Vec::new(); before];
     }
     let ci_col = ci.and_then(|i| cols.get(i));
     let cat_key = |r: &[Value]| -> String {
@@ -3206,7 +3322,9 @@ fn chart_data_within(
                 let t = fmt_cell(y, cols.get(*j).map(Col::cf).as_ref(), &ctx.loc, false);
                 parts.push(if t.is_empty() { ctx.blank() } else { t });
             }
-            parts.join(" ")
+            let label = parts.join(" ");
+            cd.parts.push(parts);
+            label
         };
         cd.raw_more.push(xs);
         cd.raw.push(x);
@@ -3305,7 +3423,7 @@ fn chart_data_within(
             .iter()
             .copied()
             .filter(|i| cols.get(*i).is_some_and(|c| c.rc == Rc::Y2))
-            .take(4)
+            .take(max_series)
             .collect();
         for j in extra {
             let Some(c) = cols.get(j) else { continue };
@@ -3523,6 +3641,26 @@ fn chart_data_within(
                 && p.is_none()
             {
                 *p = Some(c);
+            }
+        }
+    }
+    // the colour of one category's data label, in a chart of a single series
+    if let Some(f) = f
+        && ci.is_some()
+        && li.is_none()
+        && m == 1
+        && let Some(s) = series.first_mut()
+    {
+        for e in arr(get(&f.raw, "series_labels")).iter().take(200) {
+            let (Some(v), Some(c)) = (e.get("value"), Rgb::from_value(get(e, "color"))) else {
+                continue;
+            };
+            let key = sel_key(ctx.identity, v);
+            s.lpts.resize(n, None);
+            for (x, p) in cd.raw.iter().zip(&mut s.lpts) {
+                if p.is_none() && sel_key(ctx.identity, x) == key {
+                    *p = Some(c);
+                }
             }
         }
     }

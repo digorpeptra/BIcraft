@@ -13,13 +13,17 @@
 //! `PV` and `XIRR` tell; a result that is not a finite number is an error, as for the other number
 //! functions ([`super::math`]).
 
+#[cfg(test)]
+use super::arg;
+#[cfg(test)]
+use super::need;
 use bicraft_dax::ast::Expr;
 use bicraft_scan::pool;
 
 use super::super::Fail;
 use super::math::{round_half_away, year_frac};
 use super::values::Reads;
-use super::{Engine, Scope, V, arg, bonds, dax_error, need, num, truth, unsupported};
+use super::{Engine, Scope, V, bonds, dax_error, num, truth, unsupported};
 
 /// Most periods `VDB` goes through one by one.
 const MAX_PERIODS: f64 = 1.0e6;
@@ -558,6 +562,7 @@ pub(super) fn function<'c, 'a: 'c, R: Reads<'c, 'a>>(
 
 impl Engine<'_, '_> {
     /// `XNPV(table, values, dates, rate)` and `XIRR(table, values, dates [, guess [, alternate]])`.
+    #[cfg(test)]
     pub(super) fn cash_flows(&mut self, up: &str, args: &[Option<Expr>], s: &Scope) -> Result<V, Fail> {
         let t = self.table(need(args, 0, up)?, s)?;
         let paid = self.each(&t, need(args, 1, up)?, s)?;

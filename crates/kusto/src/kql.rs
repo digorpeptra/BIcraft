@@ -65,7 +65,7 @@ fn literal(v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(b) => if *b { "true" } else { "false" }.to_string(),
         Literal::Int(n) => n.to_string(),
-        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) => {
+        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) | Literal::Fraction { .. } => {
             return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into());
         }
         Literal::Text(t) => text_literal(t),
@@ -133,7 +133,9 @@ fn pred(p: &Pred, columns: &[RemoteColumn]) -> Result<String, String> {
             }
         }
         Pred::Collated { .. } => return Err("Kusto compares text without a collation".into()),
-        Pred::AnyCase { .. } | Pred::Not(_) => return Err("Kusto: this condition is not written".into()),
+        Pred::AnyCase { .. } | Pred::Among { .. } | Pred::Not(_) => {
+            return Err("Kusto: this condition is not written".into());
+        }
     })
 }
 
@@ -229,18 +231,24 @@ pub fn query(base: &str, q: &RemoteQuery, columns: &[RemoteColumn]) -> Result<St
         let mut keys = Vec::with_capacity(q.sort.len());
         for k in &q.sort {
             let c = column(columns, &k.column)?;
-            keys.push(format!(
-                "{} {}",
+            let (name, way) = (
                 ident(&c.name),
                 if k.descending {
                     "desc nulls last"
                 } else {
                     "asc nulls first"
-                }
-            ));
+                },
+            );
+            // (`NaN` stands beside the nulls both ways there, and after every number for M)
+            if c.ty == RemoteType::Double {
+                keys.push(format!("isnan({name}) {way}"));
+            }
+            keys.push(format!("{name} {way}"));
         }
         match q.limit {
-            Some(n) => out.push_str(&format!("\n| top {n} by {}", keys.join(", "))),
+            // (`top` takes one expression)
+            Some(n) if keys.len() == 1 => out.push_str(&format!("\n| top {n} by {}", keys.join(", "))),
+            Some(n) => out.push_str(&format!("\n| sort by {}\n| take {n}", keys.join(", "))),
             None => out.push_str(&format!("\n| sort by {}", keys.join(", "))),
         }
     } else if let Some(n) = q.limit {
@@ -388,6 +396,40 @@ mod tests {
         assert!(
             text.contains("['bicraft_kusto_rows'] = count()\n| where ['bicraft_kusto_rows'] > 0\n| project ['t'] = iff(['bicraft_kusto_n0'] == 0, decimal(null)"),
             "{text}"
+        );
+    }
+
+    /// `top` takes one expression, and a number that is none comes after the others, as in M, whichever way they are sorted.
+    #[test]
+    fn first_rows_by_several_keys_are_sorted_then_taken() {
+        let mut columns = cols();
+        columns.push(RemoteColumn {
+            name: "x".into(),
+            ty: RemoteType::Double,
+            comparable: true,
+            padded_text: false,
+            binary_collation: None,
+        });
+        let asked = |keys: &[(&str, bool)]| {
+            let sort = keys.iter().map(|(c, descending)| SortKey {
+                column: (*c).into(),
+                descending: *descending,
+            });
+            let q = RemoteQuery {
+                sort: sort.collect(),
+                limit: Some(10),
+                ..RemoteQuery::default()
+            };
+            query("T", &q, &columns).unwrap()
+        };
+        assert_eq!(
+            asked(&[("ID", true), ("DAY", false)]),
+            "T\n| sort by ['ID'] desc nulls last, ['DAY'] asc nulls first\n| take 10"
+        );
+        assert_eq!(asked(&[("ID", true)]), "T\n| top 10 by ['ID'] desc nulls last");
+        assert_eq!(
+            asked(&[("x", false)]),
+            "T\n| sort by isnan(['x']) asc nulls first, ['x'] asc nulls first\n| take 10"
         );
     }
 }

@@ -139,7 +139,7 @@ and run; source errors catchable, unsupported options and summary reports refuse
 slow answers and a plain-http instance stopped. `crates/engine/tests/model/salesforce_tests.rs`:
 Get data to refresh, the sign-in remembered, renewed and forgotten, privacy levels and Data
 source settings by login URL. `crates/ui/src/tests/get_data_cloud_ui_tests.rs`: the Get data
-entry. `salesforce_answers` fuzzes the answer readers ([../fuzzing.md](../dev/fuzzing.md)).
+entry. `salesforce_answers` fuzzes the answer readers ([../checks.md](../dev/checks.md#fuzzing)).
 
 ## Not done
 

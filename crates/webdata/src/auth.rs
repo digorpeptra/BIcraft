@@ -1,6 +1,7 @@
 //! Credentials of web sources (`Web.Contents`, `OData.Feed`, `SharePoint.*`): the kinds Power
 //! Query's Web connector offers that a pure-Rust client can send (Microsoft Learn, *Web
-//! connector*, *Authentication with a data source*): anonymous, basic (user name and password),
+//! connector*, *Authentication with a data source*): anonymous, basic (user name and password), a Windows
+//! account by NTLM,
 //! a Web API key (sent in the query parameter `Web.Contents`'s `ApiKeyName` names, or in a header
 //! the caller names) and a bearer token (an organizational account's access token: obtained elsewhere,
 //! or by BIcraft's own sign-in, which the caller's [`Lookup`] turns into a fresh token).
@@ -50,6 +51,11 @@ pub enum Credential {
     Bearer {
         token: Secret,
     },
+    /// A Windows account, signed in by NTLM (`user`: `DOMAIN\user` or `user@domain`); the password is never sent.
+    Windows {
+        user: String,
+        password: Secret,
+    },
     /// A credential that could not be obtained (an expired sign-in whose refresh failed): the
     /// request is not sent, and fails with `reason` as a credentials error.
     Unavailable {
@@ -65,6 +71,7 @@ impl Credential {
             Credential::Basic { .. } => "basic",
             Credential::Key { .. } => "key",
             Credential::Bearer { .. } => "bearer",
+            Credential::Windows { .. } => "windows",
             Credential::Unavailable { .. } => "unavailable",
         }
     }
@@ -164,29 +171,6 @@ impl Store {
     }
 }
 
-/// Standard base64 with padding (RFC 4648 §4).
-pub fn base64(bytes: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for c in bytes.chunks(3) {
-        let b = [
-            c.first().copied().unwrap_or(0),
-            c.get(1).copied().unwrap_or(0),
-            c.get(2).copied().unwrap_or(0),
-        ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        for (i, shift) in [18u32, 12, 6, 0].iter().enumerate() {
-            if i <= c.len() {
-                let idx = usize::try_from((n >> shift) & 63).unwrap_or(0);
-                out.push(char::from(T.get(idx).copied().unwrap_or(b'A')));
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
 /// `message` without `secret_url` (a URL that holds a key): replaced by its part before `?`.
 pub fn scrub(message: &str, secret_url: &str) -> String {
     if secret_url.is_empty() || !message.contains(secret_url) {
@@ -236,9 +220,9 @@ mod tests {
         assert!(!format!("{s:?} {:?}", s.get("https://contoso.example.com/sites/a/sub")).contains("hunter2"));
         assert!(s.clear("https://contoso.example.com/sites/a/sub/"));
         assert_eq!(s.list().len(), 1);
-        assert_eq!(base64(b"user:pass"), "dXNlcjpwYXNz");
-        assert_eq!(base64(b"ab"), "YWI=");
-        assert_eq!(base64(b""), "");
+        assert_eq!(bicraft_env::encode::base64(b"user:pass"), "dXNlcjpwYXNz");
+        assert_eq!(bicraft_env::encode::base64(b"ab"), "YWI=");
+        assert_eq!(bicraft_env::encode::base64(b""), "");
         assert_eq!(
             scrub("failed: http://h/p?k=1 x", "http://h/p?k=1"),
             "failed: http://h/p?… x"

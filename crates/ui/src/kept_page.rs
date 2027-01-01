@@ -130,7 +130,7 @@ pub fn missing(app: &App) -> Option<String> {
         Kept::Said(_) => None,
         Kept::Asked => Some(l.t("Reading…", "Lecture…").into()),
         Kept::Failed(e) => Some(crate::engine_words::said(l, e).into_owned()),
-        Kept::Unknown if !app.has_doc() => Some(
+        Kept::Unknown if !app.has_doc() && !app.runs_alone(KEPT) => Some(
             l.t(
                 "Open a file to see what is kept.",
                 "Ouvrez un fichier pour voir ce qui est gardé.",
@@ -180,6 +180,70 @@ pub fn all(app: &mut App, ui: &mut Ui, label: &str) -> Option<Response> {
         remove(app, ui, label, label, json!({"forget": true}))
     });
     Some(row.inner)
+}
+
+/// What else is on the disk, with where it is removed: a line each.
+pub fn elsewhere(app: &App, ui: &mut Ui) {
+    let l = app.lang;
+    let t = Tokens::of(app.prefs.theme);
+    let list = said(app)
+        .and_then(|v| v.get("elsewhere"))
+        .and_then(Value::as_array);
+    let Some(list) = list.filter(|x| !x.is_empty()) else {
+        return;
+    };
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new(l.t("Kept elsewhere", "Gardé ailleurs"))
+            .font(theme::bold(13.0))
+            .color(t.text),
+    );
+    for x in list {
+        let (name, how) = match x.get("what").and_then(Value::as_str) {
+            Some("unsaved_edits") => (
+                l.t("Unsaved edits", "Modifications non enregistrées"),
+                l.t(
+                    "They are offered when their file opens.",
+                    "Elles sont proposées à l'ouverture de leur fichier.",
+                ),
+            ),
+            Some("project_rows") => (
+                l.t("Rows of the open project", "Lignes du projet ouvert"),
+                l.t(
+                    "The command “Remove the kept data” removes them.",
+                    "La commande « Supprimer les données gardées » les supprime.",
+                ),
+            ),
+            Some("sign_ins") => (
+                l.t("Sign-ins", "Connexions"),
+                l.t(
+                    "Sign out of a source in Data source settings.",
+                    "Déconnectez-vous d'une source dans Paramètres de source de données.",
+                ),
+            ),
+            _ => continue,
+        };
+        let room = match (x.get("bytes"), x.get("files").and_then(Value::as_u64)) {
+            (Some(_), _) => size(l, x),
+            (None, Some(0)) => l.t("None", "Aucune").to_string(),
+            (None, Some(n)) => n.to_string(),
+            (None, None) => l
+                .t("kept by this computer", "gardées par cet ordinateur")
+                .to_string(),
+        };
+        ui.label(
+            RichText::new(crate::tr!(
+                l,
+                "{name}: {room}. {how}",
+                "{name} : {room}. {how}",
+                name,
+                room,
+                how
+            ))
+            .font(theme::font(12.0))
+            .color(t.text_dim),
+        );
+    }
 }
 
 /// A size, read out when it changes.

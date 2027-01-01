@@ -436,7 +436,7 @@ fn a_visual_and_a_query_show_one_type() {
         "visual.export_data",
         json!({"page": "Page 1", "visual": table}),
     );
-    let csv = crate::images::base64(d["data"].as_str().unwrap()).unwrap();
+    let csv = bicraft_env::encode::unbase64(d["data"].as_str().unwrap()).unwrap();
     let csv = String::from_utf8(csv).unwrap();
     assert!(csv.ends_with("2,0.4286\r\n5,0.2857\r\n"), "{csv}");
     let rows = |s: &mut Session, q: &str| run(s, "dax.evaluate", json!({"query": q}))["results"][0].clone();

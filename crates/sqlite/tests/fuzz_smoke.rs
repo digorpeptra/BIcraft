@@ -1,6 +1,6 @@
 //! Fuzz smoke test (M7.3): mutated SQLite images must give `Err` or rows, never a panic, a hang
 //! or an unbounded allocation. Mirrors the `sqlite_database` cargo-fuzz target
-//! (docs/dev/fuzzing.md).
+//! (docs/dev/checks.md, "The smoke tests").
 
 use std::path::PathBuf;
 

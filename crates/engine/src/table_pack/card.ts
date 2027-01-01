@@ -8,7 +8,7 @@
 import { Cut, MAX_ROWS, nothing } from "./runtime/cuts";
 import { PAD, dressed, fit, line, lookOfInput, optBool, optColor, optEnum, optNum, optionsOf, outlined, ownFormat, rect, rowsOf, shownOr, text, textIn } from "./kit";
 import { CARD_EDGE, accent, bold, card, cardOf, color, minimal, mix, onColor, textW, widthUnits } from "./runtime/style";
-import { layoutRanking, noCategory } from "./ranking";
+import { layoutRanking, noCategory, valued } from "./ranking";
 import { BAR, Drawn, anchored, clear, firstOf, heading, namesIn, optsOf, scrollBar, valueText, whole } from "./parts";
 
 /** Most cards and most fields read. */
@@ -212,7 +212,7 @@ export function layoutCard(input: any, w: number, h: number): Drawn {
             const yl = y0 + (above || !values ? 0 : vs + 4);
             if (v !== "" && inside(yv, vs)) {
                 more.push(out.prims.length);
-                out.prims.push(dressed(textW(x, yv + vs / 2, v, vs, k.label, a, 0, 700), tl));
+                out.prims.push(valued(input, o, d.row, dressed(textW(x, yv + vs / 2, v, vs, k.label, a, 0, 700), tl)));
             }
             if (l !== "" && inside(yl, ls)) {
                 more.push(out.prims.length);

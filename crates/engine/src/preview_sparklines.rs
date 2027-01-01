@@ -14,6 +14,7 @@
 //! - A projection's `format` (Format pane › General › Data format) replaces its data column's
 //!   `format_string` ([`apply_formats`]).
 
+use bicraft_model::NameCase;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
@@ -293,11 +294,11 @@ pub(super) fn sort_by_column(model: &bicraft_model::SemanticModel, f: &FieldRef)
         .tables
         .iter()
         .find(|t| t.name == *table)
-        .or_else(|| model.tables.iter().find(|t| t.name.eq_ignore_ascii_case(table)))?;
+        .or_else(|| model.tables.iter().find(|t| t.name.same_name(table)))?;
     let by = t
         .columns
         .iter()
-        .find(|c| c.name.eq_ignore_ascii_case(column))?
+        .find(|c| c.name.same_name(column))?
         .sort_by_column
         .clone()
         .filter(|b| !b.eq_ignore_ascii_case(column))?;

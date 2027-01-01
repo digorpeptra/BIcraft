@@ -10,45 +10,28 @@
 //!
 //! Role: connect connector
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bicraft_postgres::netezza::{NetezzaConnector, PASSWORD_ENV, USER_ENV};
 use bicraft_postgres::{Credential, Password, Settings};
 use serde_json::{Value, json};
 
 use crate::Session;
-use crate::params::{allow, opt_bool, opt_str, str_param};
+use crate::credentials_kept::{DATABASE, Kept, KeptBy, Most, UserAndPassword, only};
+use crate::params::{allow, opt_bool, str_param};
 
 /// Credentials by normalized server name, shared by the connectors of the session.
-#[derive(Clone, Default)]
-pub struct NetezzaCredentials(Arc<Mutex<HashMap<String, Credential>>>);
+pub type NetezzaCredentials = Kept<Servers>;
 
-impl std::fmt::Debug for NetezzaCredentials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let n = self.0.lock().map(|m| m.len()).unwrap_or(0);
-        write!(f, "NetezzaCredentials({n} servers)")
-    }
-}
+/// What [`NetezzaCredentials`] are kept by.
+pub struct Servers;
 
-impl NetezzaCredentials {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Credential>> {
-        match self.0.lock() {
-            Ok(m) => m,
-            Err(p) => p.into_inner(),
-        }
-    }
+impl KeptBy for Servers {
+    type Held = Credential;
+    const NAME: &'static str = "NetezzaCredentials";
 
-    pub fn set(&self, server: &str, c: Credential) {
-        self.map().insert(key(server), c);
-    }
-
-    pub fn clear(&self, server: &str) -> bool {
-        self.map().remove(&key(server)).is_some()
-    }
-
-    pub fn get(&self, server: &str) -> Option<Credential> {
-        self.map().get(&key(server)).cloned()
+    fn key(source: &str) -> String {
+        key(source)
     }
 }
 
@@ -101,36 +84,23 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
         let cleared = s.netezza_credentials.clear(server);
         return Ok(json!({"kind": "netezza", "server": key(server), "stored": false, "cleared": cleared}));
     }
-    match opt_str(p, "authentication")?
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        None | Some("database") => {}
-        Some(other) => {
-            return Err(format!(
-                "unknown `authentication` `{other}` for IBM Netezza (expected database: a user name and password)"
-            ));
-        }
+    only(p, &["database"], "IBM Netezza", DATABASE)?;
+    let (user, password) = UserAndPassword {
+        product: "IBM Netezza",
+        user_is: "user name",
+        user: Most::Bytes(128),
+        password: Most::Bytes(16_384),
+        required: false,
+        in_header: false,
     }
-    let user = str_param(p, "user")?;
-    if user.trim().is_empty() || user.len() > 128 || user.contains('\0') {
-        return Err("`user` must be a Netezza user name of 1 to 128 bytes".into());
-    }
-    let password = match p.get("password") {
-        None | Some(Value::Null) => "",
-        Some(Value::String(pw)) => pw.as_str(),
-        Some(_) => return Err("`password` must be text".into()),
-    };
-    if password.len() > 16_384 || password.contains('\0') {
-        return Err("`password` is longer than 16,384 bytes or holds a NUL character".into());
-    }
+    .read(p)?;
     s.netezza_credentials.set(
         server,
         Credential {
             user: user.to_string(),
             password: Password::new(password),
         },
-    );
+    )?;
     Ok(json!({"kind": "netezza", "server": key(server), "authentication": "database", "stored": true}))
 }
 
@@ -175,7 +145,8 @@ mod tests {
                 user: "u".into(),
                 password: Password::new("hunter2"),
             },
-        );
+        )
+        .unwrap();
         assert!(c.get("NZ:5480").is_some());
         assert!(!format!("{c:?}").contains("hunter2"));
         assert!(c.clear("nz"));

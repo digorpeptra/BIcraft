@@ -328,7 +328,8 @@ fn every_type_maps_to_its_m_type_with_nulls() {
                 month: 12,
                 day: 13,
                 millis: 25_689_123
-            },
+            }
+            .finer(4567),
             RemoteValue::Binary(vec![0x00, 0xFF, 0x10]),
             RemoteValue::Null,
             RemoteValue::Text("[1,2]".into()),
@@ -1031,4 +1032,37 @@ fn odbc_connection_strings_of_the_hive_driver_run_through_the_connector() {
         assert!(e.contains("httppath=…"), "{e}");
         assert_eq!(srv.seen().statements.len(), before);
     }
+}
+
+#[path = "../../../testsupport/told.rs"]
+mod told;
+
+/// Sources of one question, each with a connector of its own, ask the server for a table once between them.
+#[test]
+fn sources_of_a_question_ask_for_a_table_once() {
+    let srv = start(Mode::Sasl, false);
+    told::a_question_describes_a_table_once(
+        &|told, right| {
+            let password = if right { PASSWORD } else { "not the password" };
+            let c = Arc::try_unwrap(connector(Flavor::Spark, false, credential(USER, password)))
+                .ok()
+                .unwrap()
+                .with_told(told);
+            c.open(SPARK_FUNCTION, &[Arg::Text(srv.server()), Arg::Number(0.0)])
+                .unwrap()
+        },
+        &["shop.sales"],
+        &|| srv.seen().statements.len() + srv.seen().table_patterns.len(),
+    );
+}
+
+/// Impala answers a fetch whose rows are not ready in time with none, and says that more come.
+#[test]
+fn a_fetch_without_rows_yet_is_not_the_end() {
+    let mut script = Script::new(Mode::Sasl, USER, PASSWORD, Arc::new(answer)).tables(&tables());
+    script.idle = true;
+    let srv = fake::start(script).unwrap();
+    let c = connector(Flavor::Impala, true, credential(USER, PASSWORD));
+    let mut s = c.open(IMPALA_FUNCTION, &[Arg::Text(srv.server())]).unwrap();
+    check_sales(&s.fetch(&table(&["shop", "sales"]), 1000).unwrap());
 }

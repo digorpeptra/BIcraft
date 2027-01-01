@@ -488,7 +488,7 @@ const WHOLE: u8 = 0;
 #[inline]
 fn plain(value: CellRef<'_>) -> Option<Plain> {
     let whole = |n: i64| (WHOLE, n as u64 ^ (1 << 63));
-    let real = |r: f64| match r.fract() == 0.0 && r.abs() < 9.0e18 {
+    let real = |r: f64| match r.fract() == 0.0 && (i64::MIN as f64..-(i64::MIN as f64)).contains(&r) {
         true => whole(r as i64),
         false => (1, r.to_bits()),
     };

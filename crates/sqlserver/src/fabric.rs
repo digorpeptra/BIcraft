@@ -283,19 +283,6 @@ pub fn api_error(status: u16, body: &[u8]) -> ConnectError {
     ConnectError::new(kind, format!("{PRODUCT}: {what}{hint}"))
 }
 
-/// `text` as a URL query component.
-pub(crate) fn encode(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 pub(crate) fn net(message: impl Into<String>) -> ConnectError {
     ConnectError::new(ConnectErrorKind::Network, message.into())
 }
@@ -440,7 +427,11 @@ impl Client {
             }
             let url = match (&continuation, self.api.next) {
                 (Some(c), Next::Continuation) => {
-                    format!("{}{path}?continuationToken={}", self.base, encode(c))
+                    format!(
+                        "{}{path}?continuationToken={}",
+                        self.base,
+                        bicraft_env::encode::url_part(c)
+                    )
                 }
                 // the next page's link goes nowhere but the API's own base: the token follows it
                 (Some(link), Next::Link) => {
@@ -614,6 +605,7 @@ pub(crate) fn entra_source(
         told: None,
         listings: HashMap::new(),
         tables: HashMap::new(),
+        keys: HashMap::new(),
     }
 }
 
@@ -1110,7 +1102,7 @@ mod tests {
         assert_eq!(e.kind, ConnectErrorKind::Credentials);
         assert!(e.message.contains("TokenExpired: Access token has expired"));
         assert_eq!(api_error(500, b"<html>").kind, ConnectErrorKind::DataSource);
-        assert_eq!(encode("a b/c"), "a%20b%2Fc");
+        assert_eq!(bicraft_env::encode::url_part("a b/c"), "a%20b%2Fc");
     }
 
     #[test]

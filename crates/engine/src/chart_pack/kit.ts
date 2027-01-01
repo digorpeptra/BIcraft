@@ -6,7 +6,7 @@
 // here touches the browser, so the tests run the layouts under Node.
 "use strict";
 
-import { compact, GRID_STYLES, TextOpts, dashes, dateText, dressed, fmtAuto, fmtFixed, localNum, paneText, parseIso, percentText, r2, shownOr, styledLine, textOpts, unitText } from "./spec";
+import { FormatUnit, compact, GRID_STYLES, TextOpts, dashes, dateText, dressed, fmtAuto, fmtFixed, localNum, paneText, parseIso, percentText, r2, shownOr, styledLine, textOpts, unitText } from "./spec";
 import { Cut, MAX_ROWS, laidOver, sayCuts, sayEmpty, unplaced, unread, whyEmpty, withRows } from "./runtime/cuts";
 import { LEGEND_GAP, Look, clipTo, gridOf, lookFlat, mix, widthUnits, minimal, swatch } from "./runtime/style";
 import { rowColorIn } from "./runtime/fills";
@@ -23,7 +23,7 @@ import { langOf as langOfTag, word } from "./runtime/strings";
 import { Key, LegendView, keyOf, legendFirst, legendRowOf, legendTitleBefore, mirrorLegend, pushKey, reach, settleRow } from "./runtime/legend";
 import { Described, Pass, Zones, arrange, insideOf, mirrorZones, noticeOf, passOf } from "./runtime/zones";
 
-export { GRID_STYLES, compact, dashes, dateText, dressed, fmtAuto, fmtFixed, localNum, paneText, parseIso, percentText, r2, shownOr, styledLine, textOpts, unitText };
+export { FormatUnit, GRID_STYLES, compact, dashes, dateText, dressed, fmtAuto, fmtFixed, localNum, paneText, parseIso, percentText, r2, shownOr, styledLine, textOpts, unitText };
 
 /** Text element `part`'s settings from the input's `text` (the text cards), `size` and `color` by default. */
 export function textIn(input: any, part: string, size: number, color: string): TextOpts {
@@ -65,12 +65,16 @@ export interface Out {
     moved?: { from: number; by: number };
     /** What a map's marks have besides their first primitive, for the one that stands out. */
     rows?: (l: Row[]) => Row[];
+    /** What may stand out, where that is not the rows as they are drawn. */
+    items?: (l: Row[]) => Row[];
     /** What part of the world a map shows, which its reader moves (./map `View`). */
     view?: any;
     /** What the layout leaves out past its limits. */
     cuts?: Cut[];
     /** The plot area of a visual with axes (x, y, w, h). */
     chart?: number[];
+    /** The plot of a line chart (x, y, w, h), which the pointer reads at any height, and its values: their place from its corner, their line's colour and what they stand for, as a hit. */
+    near?: { area: number[]; points: { x: number; y: number; color: string; hit: Hit }[] };
     /** Its legend, for a layout run for it, and where its zones stand, when one is set (./runtime/zones). */
     key?: Described;
     zones?: Zones;
@@ -89,7 +93,7 @@ export function said<T extends Out>(input: any, w: number, h: number, max: numbe
     const zone = noticeOf(k, w, h);
     const rows = unread(input, max);
     // Scatter+ names the points it draws, of how many, in its own note
-    const own = max < MAX_ROWS && rows !== null && rows.length > 1;
+    const own = max !== MAX_ROWS && rows !== null && rows.length > 1;
     // (the line is not worth the data it would take the room of)
     const over = (given: any) => laidOver((room) => zoned(given, k, w, h, room, lay), h, (o: T) => withRows(o.cuts, own ? null : rows), (o: T) => o.hits, zone);
     let l = over(input);
@@ -142,6 +146,9 @@ function settleBeside(out: Out): void {
         if (out.chart) {
             out.chart = [out.chart[0] + out.moved.by].concat(out.chart.slice(1));
         }
+        if (out.near) {
+            out.near.area = [out.near.area[0] + out.moved.by].concat(out.near.area.slice(1));
+        }
         out.moved = undefined;
     }
 }
@@ -158,6 +165,9 @@ function moveRest(out: any, dx: number, dy: number): void {
     if (out.view) {
         out.view = Object.assign({}, out.view, { area: by(out.view.area) });
     }
+    if (out.near) {
+        out.near = { area: by(out.near.area), points: out.near.points };
+    }
     if (out.kept) {
         out.kept = out.kept.map((k: Kept) => Object.assign({}, k, { cx: k.cx + dx }));
     }
@@ -172,7 +182,7 @@ export function drawSaid(input: any, out: Out, w: number): void {
         const cells = rowsOf(input, MAX_ROWS);
         const rows = rowsDrawn(out.hits, (r) => ({ names: (cells[r] || []).map(cellText), rule: rowColorIn(input.fills, ACCENT_RULE, r) }));
         drawn = out.rows ? out.rows(rows) : rows;
-        standOut(out.prims, k, drawn);
+        standOut(out.prims, k, out.items ? out.items(drawn) : drawn);
     }
     settle(out.prims, k, w, out.said ? out.said.h : Infinity);
     if (icons) {
@@ -196,7 +206,7 @@ export function drawSaid(input: any, out: Out, w: number): void {
         // (a table's scroll bars are a list, a gauge has one)
         const bars = (out as any).scroll;
         (out as any).scroll = Array.isArray(bars) ? [] : null;
-        out.hollow = out.solid = out.legend = out.view = out.zones = undefined;
+        out.hollow = out.solid = out.legend = out.view = out.zones = out.near = undefined;
     } else if (cuts.length > 0) {
         sayCuts(cuts, out.prims, k, langOf(input), w, h, noticeOf(k, w, h));
     }
@@ -248,7 +258,11 @@ export function turn(input: any, out: Out, w: number): Out {
         const a = out.view.area;
         out.view = Object.assign({}, out.view, { area: [r2(w - a[0] - a[2]), a[1], a[2], a[3]] });
     }
-    return { prims: rtl ? mirror(out.prims, w, out.kept) : out.prims, hits: out.hits, hollow: out.hollow, solid: out.solid, legend: rtl && out.legend ? mirrorLegend(out.legend, w) : out.legend, view: out.view, zones: out.zones };
+    if (rtl && out.near) {
+        const [x, y, wide, high] = out.near.area;
+        out.near = { area: [w - x - wide, y, wide, high], points: out.near.points.map((q) => Object.assign({}, q, { x: wide - q.x })) };
+    }
+    return { near: out.near, prims: rtl ? mirror(out.prims, w, out.kept) : out.prims, hits: out.hits, hollow: out.hollow, solid: out.solid, legend: rtl && out.legend ? mirrorLegend(out.legend, w) : out.legend, view: out.view, zones: out.zones };
 }
 
 export const PAD = 8;
@@ -341,6 +355,12 @@ export function ownFormat(input: any, k: number, row: number): string | null {
     return typeof f === "string" ? f : null;
 }
 
+/** What the format string of cell `k` says of the numbers written short or on an axis. */
+export function unitIn(input: any, k: number): FormatUnit {
+    const f = input && Array.isArray(input.formats) ? input.formats[k] : "";
+    return new FormatUnit(typeof f === "string" ? f : "", langOf(input));
+}
+
 /** `v`, cell `k` of row `row`, written with its own format string (`ownFormat`), null without one. */
 export function ownText(input: any, k: number, row: number, v: number): string | null {
     const f = ownFormat(input, k, row);
@@ -406,25 +426,38 @@ export function optColor(o: any, k: string, def: string): string {
 }
 
 /** `s` with its ASCII letters in lower case. */
+/** What two spellings of one value have in common, as the model stores them (`TextIdentity` in crates/collation): in en-US the ASCII letters in lower case, elsewhere all of them as language `lang` writes them (a Turkish `I` is `ı`); "": unknown, a report BIcraft has not edited since. */
+export function spellingKey(s: string, lang: string): string {
+    if (lang === "" || lang.toLowerCase() === "en-us") {
+        return asciiLower(s);
+    }
+    try {
+        return s.toLocaleLowerCase(lang);
+    } catch (_) {
+        // (no language of that name)
+        return asciiLower(s);
+    }
+}
+
 function asciiLower(s: string): string {
     return s.replace(/[A-Z]+/g, (x) => x.toLowerCase());
 }
 
-/** `named` as `texts` spell them: a name that is one of them itself, else the first of them equal to it up to the case of ASCII letters, else the name (Power BI takes the two for one value, and does not tell a visual the model's language). */
-export function respelled(named: string[], texts: string[]): string[] {
+/** `named` as `texts` spell them: a name that is one of them itself, else the first of them that the model's language `lang` takes for the same value (`spellingKey`), else the name. */
+export function respelled(named: string[], texts: string[], lang: string): string[] {
     const all = new Set<string>(texts);
     if (named.every((n) => all.has(n))) {
         return named;
     }
     const low = new Map<string, string>();
     for (const t of texts) {
-        const k = asciiLower(t);
+        const k = spellingKey(t, lang);
         if (!low.has(k)) {
             low.set(k, t);
         }
     }
     return named.map((n) => {
-        const t = all.has(n) ? n : low.get(asciiLower(n));
+        const t = all.has(n) ? n : low.get(spellingKey(n, lang));
         return t === undefined ? n : t;
     });
 }
@@ -524,6 +557,11 @@ export function legend(out: Out, input: any, k: Look, title: string, names: stri
     const cy = y + 5 + extra / 2;
     const at = { x0: titleBefore(out.prims, k, title, x0, cy, right, t), right, top: y - 4, height: 20 + extra, bar: y + 12 + extra, gap: 14, size, key: reach(shape) };
     const row = legendRowOf(names, (s) => fit(s, size, 140), at, legendFirst(input ? input.legendFirst : 0), k.text);
+    if (row.squeezed && !k.earlier && title !== "") {
+        // the title left too little room for the entries: the entries alone
+        out.prims.length = start;
+        return legend(out, input, k, "", names, colors, x0, y, right, t, ink, from, key, inks);
+    }
     for (const e of row.entries) {
         pushKey(out.prims, k, shape, e.x, cy, colors[e.i], ink, inks ? inks[e.i] : e.i + (from || 0));
         out.prims.push(dressed(text(e.x + at.key, cy, e.name, size, k.label, "start"), t));
@@ -559,14 +597,15 @@ export function legendTitle(input: any, field: number): string {
 }
 
 /** Draws the legend at the left or right (`place`) of a visual `w` by `h` and moves over what is drawn after it; the width it takes (0: at the top or bottom, or no room). */
-export function legendAside(out: Out, k: Look, place: string, title: string, names: string[], colors: string[], w: number, h: number, t: TextOpts, ink: Ink["kind"], from?: number, key?: Key, inks?: number[]): number {
+export function legendAside(out: Out, input: any, k: Look, place: string, title: string, names: string[], colors: string[], w: number, h: number, t: TextOpts, ink: Ink["kind"], from?: number, key?: Key, inks?: number[]): number {
     const shape = key || keyOf(ink);
     if (aside(place)) {
         describe(out, k, place, title, names, colors, t, shape, (i) => ({ kind: ink, n: inks ? inks[i] : i + (from || 0) }));
     }
     const wide = aside(place) ? sideWidth(title, names, shape, t.set.size, w) : 0;
     if (wide > 0) {
-        sideLegend(out.prims, k, place, wide, title, names, colors, shape, t.set.size, k.label, w, h, (p) => dressed(p, t), (i) => ({ kind: ink, n: inks ? inks[i] : i + (from || 0) }));
+        const view = sideLegend(out.prims, k, place, wide, title, names, colors, shape, t.set.size, k.label, w, h, (p) => dressed(p, t), (i) => ({ kind: ink, n: inks ? inks[i] : i + (from || 0) }), legendFirst(input ? input.legendFirst : 0));
+        out.legend = view === null ? undefined : view;
         beside(out, place, wide);
     }
     return wide;

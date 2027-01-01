@@ -564,7 +564,7 @@ fn request_token() -> Result<String, ConnectError> {
     aws_lc_rs::rand::SystemRandom::new()
         .fill(&mut b)
         .map_err(|_| net(format!("{PRODUCT}: no random bytes for the request token")))?;
-    Ok(bicraft_sigv4::hex(&b))
+    Ok(bicraft_env::encode::hex(&b))
 }
 
 impl Source for AthenaSource {
