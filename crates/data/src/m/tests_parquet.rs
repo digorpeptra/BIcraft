@@ -94,6 +94,67 @@ fn a_timestamp_far_out_of_range_is_an_error_in_its_cell() {
     assert_eq!(errors, [1]);
 }
 
+/// Times keep the seven digits of a second M has, whichever way the file holds them and however its rows are read; a
+/// model's column holds the first three.
+#[test]
+fn times_keep_their_digits_below_the_millisecond() {
+    // (enough rows for pages of codes and of values, before 1970 too)
+    let some = |f: &dyn Fn(i64) -> i64| (0..500).map(|i| (i % 7 != 3).then(|| f(i))).collect::<Vec<_>>();
+    let stamp = |utc, unit| Logical::Timestamp { utc, unit };
+    let micros = |i: i64| (i % 40 - 20) * 86_400_000_000 + 1_234_567;
+    let clock = |i: i64| i % 40 * 60_000_000 + 1_234_567;
+    let mut columns = Vec::new();
+    for (tag, how) in [("P", Encoding::Plain), ("D", Encoding::Dictionary)] {
+        let mut column = |name: &str, values, logical| {
+            let made = C::int64(&format!("{name}{tag}"), values).logical(logical);
+            columns.push(made.encoding(how));
+        };
+        column("Micro", some(&micros), stamp(false, Unit::Micros));
+        column(
+            "Nano",
+            some(&|i| micros(i) * 1000 + 899),
+            stamp(false, Unit::Nanos),
+        );
+        column("Zoned", some(&micros), stamp(true, Unit::Micros));
+        let time = |unit| Logical::Time { utc: false, unit };
+        column("Clock", some(&clock), time(Unit::Micros));
+        column("Fine", some(&|i| clock(i) * 1000 + 899), time(Unit::Nanos));
+    }
+    let file = columns.into_iter().fold(File::new(), File::column);
+    let (_dir, opts, p) = setup(&file.to_bytes());
+    let doc = format!("Parquet.Document(File.Contents(\"{p}\"))");
+    for (name, digits) in [
+        ("Micro", "2345670"),
+        ("Nano", "2345678"),
+        ("Zoned", "2345670"),
+        ("Clock", "2345670"),
+        ("Fine", "2345678"),
+    ] {
+        for tag in ["P", "D"] {
+            let seconds = "each if _ = null then null else let s = (try Time.Second(_) otherwise \
+                           Time.Second(DateTime.Time(DateTimeZone.RemoveZone(_)))) in \
+                           Text.From(Number.Round((s - 1) * 10000000))";
+            for rows in [doc.clone(), format!("Table.Buffer({doc})")] {
+                let m = format!(
+                    "Table.TransformColumns(Table.SelectColumns({rows}, {{\"{name}{tag}\"}}), \
+                     {{{{\"{name}{tag}\", {seconds}, type text}}}})"
+                );
+                let d = super::load_m_with(&m, &opts).unwrap();
+                let got = texts(&d, &format!("{name}{tag}"));
+                assert_eq!(got[0], digits, "{name}{tag}");
+                assert!(got.iter().all(|t| t == digits || t == "Null"), "{name}{tag}");
+            }
+        }
+    }
+    let d = super::load_m_with(&doc, &opts).unwrap();
+    for tag in ["P", "D"] {
+        let of = |name: &str| d.column(&format!("{name}{tag}")).unwrap().values.clone();
+        assert_eq!(of("Micro"), of("Nano"));
+        assert_eq!(of("Clock"), of("Fine"));
+        assert_eq!(of("Clock")[0], CellValue::DateTime(1_234.0 / 86_400_000.0));
+    }
+}
+
 fn texts(d: &crate::TableData, col: &str) -> Vec<String> {
     d.column(col)
         .unwrap()
@@ -337,7 +398,7 @@ fn packed_columns_are_the_evaluators_values() {
                 chunks.push(c);
                 Ok(())
             };
-            let whole = super::load_m_chunks(&query, &opts, &mut sink).unwrap();
+            let whole = super::fast_chunks(&query, &opts, &mut sink).unwrap();
             assert!(matches!(whole, super::Chunked::Streamed { .. }), "{query}");
             if query == doc {
                 let cells = |c: &crate::Chunk| {
@@ -403,7 +464,7 @@ fn rows_given_on_by_blocks_take_few_steps() {
             read += chunk.row_count();
             Ok(())
         };
-        super::load_m_chunks(expr, opts, &mut sink).map(|c| match c {
+        super::fast_chunks(expr, opts, &mut sink).map(|c| match c {
             super::Chunked::Streamed { rows, .. } => assert_eq!(rows, 4_000),
             super::Chunked::Whole(_) => panic!("not read by blocks"),
         })?;
@@ -419,6 +480,29 @@ fn rows_given_on_by_blocks_take_few_steps() {
     assert!(refused(by_blocks(endless, &opts).unwrap_err()));
     opts.limits.max_steps = 50;
     assert!(refused(by_blocks(&file, &opts).unwrap_err()));
+}
+
+/// G464: a receiver of rows that panics ends the load with an error; the threads that read ahead waited for ever.
+#[test]
+fn a_receiver_that_panics_ends_the_load() {
+    let rows = 40_000i64;
+    let bytes = File::new()
+        .group_rows(200)
+        .column(C::int64("Id", (0..rows).map(Some).collect()).required())
+        .to_bytes();
+    let (_dir, opts, p) = setup(&bytes);
+    let file = format!(
+        "let Source = Parquet.Document(File.Contents(\"{p}\")), Typed = Table.TransformColumnTypes(Source, \
+         {{{{\"Id\", Int64.Type}}}}, \"en-US\") in Typed"
+    );
+    let (tx, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut sink = |_: crate::Chunk| -> Result<(), Error> { panic!("the receiver") };
+        let load = std::panic::AssertUnwindSafe(|| super::fast_chunks(&file, &opts, &mut sink).is_ok());
+        let _ = tx.send(std::panic::catch_unwind(load).unwrap_or(false));
+    });
+    let loaded = ended.recv_timeout(std::time::Duration::from_secs(20));
+    assert_eq!(loaded, Ok(false), "the load goes on without its receiver");
 }
 
 /// A file with nested columns: records, lists and maps in the editor, left out of a load as a binary

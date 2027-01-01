@@ -164,8 +164,9 @@ pub fn questions() -> Model {
             (
                 "Bars",
                 table(
-                    "Item = text, Parent = nullable text, Even = Int64.Type, Uneven = Int64.Type",
-                    "{\"One\", null, 30000, 25100}, {\"Two\", \"One\", 20000, 20000}, {\"Three\", \"One\", 10000, 10000}",
+                    "Item = text, Parent = nullable text, Even = Int64.Type, Uneven = Int64.Type, Town = text",
+                    "{\"One\", null, 30000, 25100, \"Paris\"}, {\"Two\", \"One\", 20000, 20000, \"Madrid\"}, \
+                     {\"Three\", \"One\", 10000, 10000, \"Vienna\"}",
                 ),
             ),
             ("Ask", table("Id = text", &super::questions::role_ids())),

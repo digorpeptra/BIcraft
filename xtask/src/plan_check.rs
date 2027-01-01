@@ -1,6 +1,6 @@
 //! `cargo xtask plan-check [--check | --write] [--base REF]`: the planning documents agree with
 //! each other. Not part of `cargo xtask ci` (the code gate): the lead runs it at each merge, and
-//! CI runs it in its own job (`.github/workflows/plan-check.yml`, docs/ci.md).
+//! CI runs it in its own job (`.github/workflows/plan-check.yml`, docs/dev/checks.md, "Planning documents").
 //!
 //! - **Gaps.** Each row of the open table of `docs/gaps.md` links to its own entry heading in
 //!   `docs/gaps-open.md`, or to a note; no id twice in the table or among the entries; each entry
@@ -116,7 +116,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
 // ---- Markdown helpers ----
 
 /// The lines of `text` outside fenced code blocks, with their 1-based numbers.
-fn prose_lines(text: &str) -> Vec<(usize, &str)> {
+pub fn prose_lines(text: &str) -> Vec<(usize, &str)> {
     let mut out = Vec::new();
     let mut fence: Option<(char, usize)> = None;
     for (i, line) in text.lines().enumerate() {
@@ -185,7 +185,7 @@ fn without_code(line: &str) -> String {
 }
 
 /// The destinations of the inline links and link definitions of one line (code removed).
-fn link_targets(line: &str) -> Vec<String> {
+pub fn link_targets(line: &str) -> Vec<String> {
     let line = without_code(line);
     let mut out = Vec::new();
     let t = line.trim_start();
@@ -248,7 +248,7 @@ pub fn slug(heading: &str) -> String {
 
 /// A heading's text as GitHub renders it: backticks, emphasis stars, HTML tags and link
 /// destinations dropped (`[text](url)` keeps `text`).
-fn without_code_marks(heading: &str) -> String {
+pub fn without_code_marks(heading: &str) -> String {
     let mut s = String::new();
     let mut rest = heading;
     while let Some(k) = rest.find("](") {
@@ -272,7 +272,7 @@ fn without_code_marks(heading: &str) -> String {
 }
 
 /// The headings of `text`: (line, text, anchor), duplicates suffixed `-1`, `-2` as GitHub does.
-fn headings(text: &str) -> Vec<(usize, String, String)> {
+pub fn headings(text: &str) -> Vec<(usize, String, String)> {
     let lines = prose_lines(text);
     let mut raw: Vec<(usize, String)> = Vec::new();
     let mut prev: Option<(usize, &str)> = None;
@@ -369,7 +369,7 @@ fn percent_decode(s: &str) -> String {
 
 /// `target` resolved against the folder of `from` (both relative to the repository root), or
 /// `None` when it climbs above the root.
-fn resolve(from: &str, target: &str) -> Option<String> {
+pub fn resolve(from: &str, target: &str) -> Option<String> {
     let mut parts: Vec<&str> = if target.starts_with('/') {
         Vec::new()
     } else {

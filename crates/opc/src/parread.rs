@@ -1,5 +1,5 @@
-//! Reading a large stored part from a package file on several threads (`docs/storage-engine.md`,
-//! "Opening a large PBIX"). A PBIX `DataModel` is stored, not deflated: its bytes are a plain
+//! Reading a large stored part from a package file on several threads (`docs/dev/memory-and-files.md`,
+//! "Opening a PBIX"). A PBIX `DataModel` is stored, not deflated: its bytes are a plain
 //! range of the file, read by positional reads into one buffer, each thread taking its own piece
 //! and computing the CRC-32 of that piece; the pieces' CRCs are combined and checked against the
 //! entry's, as the sequential ZIP reader does.
@@ -26,8 +26,8 @@ pub(crate) fn zeroed(n: usize) -> Option<Vec<u8>> {
 }
 
 fn threads_for(len: usize) -> usize {
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    (len / MIN_PIECE).clamp(1, MAX_THREADS.min(cores.max(1)))
+    let cores = bicraft_env::threads::processors();
+    (len / MIN_PIECE).clamp(1, MAX_THREADS.min(cores))
 }
 
 /// Reads exactly `buf.len()` bytes of `path` at `offset`, on several threads; returns the CRC-32
@@ -96,7 +96,7 @@ mod tests {
         let (offset, len) = (12_345usize, (40usize << 20) - 20_000);
         let mut buf = zeroed(len).unwrap();
         let crc = read_at(&path, offset as u64, &mut buf).unwrap();
-        assert!(threads_for(len) > 1 || std::thread::available_parallelism().map_or(1, |n| n.get()) == 1);
+        assert!(threads_for(len) > 1 || bicraft_env::threads::processors() == 1);
         assert_eq!(buf, data[offset..offset + len]);
         assert_eq!(crc, crc32fast::hash(&data[offset..offset + len]));
         // past the end of the file: an error, never a short buffer

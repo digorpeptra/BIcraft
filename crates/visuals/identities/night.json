@@ -1,0 +1,13 @@
+{
+  "bicraft_identity": 1,
+  "name": "Night",
+  "settings": {
+    "fills": {"kind": "gradient", "color1": "#36E0C8", "color2": "#8FA8FF", "color3": "#FF8FB3", "color4": "#C7E36A", "to": "#16506A"},
+    "bars": {"round": 50},
+    "title": {"show": true, "family": "Consolas, 'Cascadia Mono', 'DejaVu Sans Mono', monospace", "weight": 400, "size": 22, "spacing": 1, "color": "#E8EEF8"},
+    "values": {"family": "Consolas, 'Cascadia Mono', 'DejaVu Sans Mono', monospace", "weight": 600, "size": 13, "color": "#E8EEF8", "figures": "lining"},
+    "names": {"family": "Consolas, 'Cascadia Mono', 'DejaVu Sans Mono', monospace", "size": 12, "color": "#B9C4DB"},
+    "ground": {"color": "#141A2E", "margin": 14, "corner": 10, "edgeColor": "#2A3350", "edgeWidth": 1, "page": "#0C1020", "gridColor": "#2A3350", "gridStyle": "dotted", "axisWidth": 0},
+    "accent": {"on": "largest", "color": "#FFB454"}
+  }
+}

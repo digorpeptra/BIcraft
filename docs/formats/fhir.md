@@ -1,10 +1,11 @@
 # FHIR connector (`crates/fhir`)
 
 Status: implemented 2026-12-16 (G21); typed columns, query folding and the row limit the same
-day. **It has not been tried against a real FHIR server or
-compared with Power BI.** No FHIR server was available. The client is implemented from the sources
-below, and the connector is tested only against the scripted HTTP server of
-`crates/fhir/src/fake.rs`.
+day. It has not been compared with Power BI, nor tried with a sign-in on a real server. The client is implemented from the sources
+below, and the connector is tested against the scripted HTTP server of
+`crates/fhir/src/fake.rs`, and against a real HAPI FHIR 9.0.0 (R4) in a container (2027-01-01, `crates/fhir/tests/real_server.rs`,
+`oracles/real-servers/fhir.sh`): 130 patients and as many observations read page by page, and 21 filters, twelve of them asked of the server, whose
+answers are those of all the resources. That server holds no `StructureDefinition` of its own, so its columns have no type and nothing folds until somebody puts them there, as the test does.
 
 It runs `Fhir.Contents(url, searchQuery)`, the function of Power Query's *FHIR* connector, in
 BIcraft's Power Query evaluator, over the RESTful API of HL7 FHIR R4, with JSON answers. It works
@@ -183,7 +184,7 @@ audience is its base URL, and the client asks for the delegated scope `user_impe
 BIcraft therefore asks Microsoft Entra ID for the scope `<base URL>/user_impersonation` (Entra
 reads the audience from everything before the last `/`); `scope` replaces it. The browser or device
 flow, the application id, tenant and authority are those of every sign-in
-([sign-in.md](../sign-in.md)). The connector uses a token typed with `source.credentials` first,
+([sign-in.md](../dev/sign-in.md)). The connector uses a token typed with `source.credentials` first,
 else the sign-in's access token for the server it is reading, renewed when due; a sign-in to one
 server is never sent to another (the connector asks by the server's base URL). The sign-in
 replaces a token typed for the server, and Data source settings list it, sign it in again and sign

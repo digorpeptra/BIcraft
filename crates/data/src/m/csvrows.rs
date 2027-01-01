@@ -17,7 +17,6 @@ use std::borrow::Cow;
 
 use super::convert::{self, CultureInfo};
 use super::fastcsv::{CellErr, Fast, Spec, general, plain};
-use super::value::Value;
 use super::written;
 use crate::csvscan::{self, Dialect, Quoting, Rec, Scan, Stop};
 use crate::stamp::Losing;
@@ -683,15 +682,10 @@ impl Shape<'_> {
         self.converted(s, (i, spec), memo, erred)
     }
 
-    /// Notes the number `s` of the column `i` when its type step drops its decimals.
+    /// Notes the number `s` of the column `i` when its type step changes it.
     #[inline]
-    fn note_rounded(&self, s: &str, i: usize) {
-        if let Some(Some(losing)) = self.losing.get(i)
-            && !s.bytes().all(|b| b.is_ascii_digit())
-            && let Some(x) = convert::with_decimals(&Value::text(s), self.culture)
-        {
-            losing.note(x);
-        }
+    fn note_changed(&self, s: &str, i: usize) {
+        convert::note_text(self.losing.get(i).and_then(Option::as_ref), s, self.culture);
     }
 
     #[inline]
@@ -703,9 +697,7 @@ impl Shape<'_> {
         erred: &mut bool,
     ) -> Result<CellValue, CellErr> {
         if let Some(v) = plain(s, spec, self.culture) {
-            if spec.fast == Fast::Int {
-                self.note_rounded(s, i);
-            }
+            self.note_changed(s, i);
             return Ok(v);
         }
         let key = if memo.is_given_up() { None } else { Memo::key(s) };
@@ -714,7 +706,7 @@ impl Shape<'_> {
             return Ok(v);
         }
         let v = general(s, spec, self.culture, self.nulls, erred)?;
-        self.note_rounded(s, i);
+        self.note_changed(s, i);
         if let Some(key) = key {
             memo.keep(key, &v, *erred);
         }

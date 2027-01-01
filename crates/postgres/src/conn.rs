@@ -133,6 +133,8 @@ pub struct Conn {
     idle: bool,
     /// Ask for every result value in text format ([`Target::redshift`], [`Target::vertica`]).
     text_results: bool,
+    /// The server's major version, when it says one.
+    version: Option<u32>,
     /// A Vertica server's protocol ([`Target::vertica`]).
     vertica: Option<Vertica>,
     /// The server in its errors: PostgreSQL, or Vertica.
@@ -270,8 +272,25 @@ fn start_tls(
     Ok(Inner::Tls(Box::new(stream)))
 }
 
+/// The settings a connection asks for as it starts that a pooler refuses, unless it was told of them: PgBouncer
+/// takes only those it follows from one client to the next (its documentation, `ignore_startup_parameters`).
+const UNKNOWN_TO_POOLERS: [&str; 2] = ["bytea_output", "extra_float_digits"];
+
 /// Connects and authenticates.
 pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
+    let mut c = match start(t, true) {
+        Err(e) if e.message.contains("08P01") && e.message.contains("startup parameter") => start(t, false)?,
+        started => return started,
+    };
+    // (since version 12 a double's text is exact as it is, and bytes are hexadecimal since 9.0)
+    if c.version.is_some_and(|v| v < 12) {
+        c.simple_query("SET extra_float_digits = 3; SELECT 1 AS ok", 1)?;
+    }
+    Ok(c)
+}
+
+/// [`open`], with the settings poolers refuse or without them.
+fn start(t: &Target<'_>, every_setting: bool) -> Result<Conn, ConnectError> {
     let tcp = wire::tcp(PRODUCT, t.host, t.port, t.connect_timeout)?;
     let _ = tcp.set_nodelay(true);
     tcp.set_read_timeout(Some(t.connect_timeout))
@@ -294,6 +313,7 @@ pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
         scratch: String::new(),
         idle: false,
         text_results: t.redshift || t.vertica,
+        version: None,
         vertica: t.vertica.then(Vertica::default),
         product: if t.vertica {
             "Vertica"
@@ -339,6 +359,9 @@ pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
         if t.redshift {
             startup.retain(|(name, _)| *name != "bytea_output");
         }
+        if !every_setting {
+            startup.retain(|(name, _)| !UNKNOWN_TO_POOLERS.contains(name));
+        }
         if t.datavirtuality {
             startup.retain(|(name, _)| matches!(*name, "user" | "database" | "client_encoding"));
         }
@@ -352,12 +375,22 @@ pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
     Ok(c)
 }
 
+/// How often a server is asked to stop a statement, and how long it then has to say that it is over.
+const CANCELS: usize = 4;
+const SAYS_WITHIN: Duration = Duration::from_millis(150);
+
 impl Drop for Conn {
     fn drop(&mut self) {
-        if !self.idle {
+        if !self.idle && self.io.get_mut().timed().is_over() {
             // the server goes on with a statement whose connection is closed until it has rows to send
-            bicraft_env::deadline::tell_stopped(|| {
-                let _ = self.cancel.ask();
+            bicraft_env::deadline::tell(|| {
+                // (one that has not begun the statement yet passes over the request: it is asked until it says something)
+                for _ in 0..CANCELS {
+                    if self.cancel.ask().is_none() || self.says_something() || bicraft_env::deadline::passed()
+                    {
+                        break;
+                    }
+                }
             });
         }
         // a fresh clock: a connection idle in the pool still says goodbye
@@ -368,6 +401,26 @@ impl Drop for Conn {
 }
 
 impl Conn {
+    /// Whether the server says something, or closes the connection, soon.
+    fn says_something(&self) -> bool {
+        let own = self.io.get_ref().tcp();
+        own.set_read_timeout(Some(SAYS_WITHIN)).is_ok() && own.peek(&mut [0; 1]).is_ok()
+    }
+
+    /// Runs `f` with at most `time` for each statement.
+    pub(crate) fn within<T>(
+        &mut self,
+        time: Duration,
+        f: impl FnOnce(&mut Self) -> Result<T, ConnectError>,
+    ) -> Result<T, ConnectError> {
+        let usual = self.command_timeout;
+        self.command_timeout = time.min(usual);
+        let done = self.bound_wait(None).and_then(|()| f(self));
+        self.command_timeout = usual;
+        self.bound_wait(None)?;
+        done
+    }
+
     /// Starts a statement's clock: its answer must be read within the command timeout.
     fn begin(&mut self) {
         self.io.get_mut().timed().start(self.command_timeout);
@@ -523,6 +576,10 @@ impl Conn {
                 Backend::ReadyForQuery(_) => return Ok(()),
                 Backend::ParameterStatus { name, value } => {
                     self.note_parameter(&name, &value);
+                    if name == "server_version" {
+                        let major = value.split(|c: char| !c.is_ascii_digit()).next();
+                        self.version = major.and_then(|v| v.parse().ok());
+                    }
                     if name == "client_encoding" && !value.eq_ignore_ascii_case("UTF8") {
                         return Err(protocol(format!(
                             "the server kept the client encoding {value}, not UTF8"
@@ -831,7 +888,10 @@ impl Conn {
             .iter()
             .map(|f| i16::from(!self.text_results && types::binary(f.type_oid)))
             .collect();
-        let mut msg = proto::bind(params, &formats)?;
+        // (parsed again: between two of its messages a pooler may give the connection to somebody else, whose
+        // unnamed statement would be the one that runs)
+        let mut msg = proto::parse(sql, params)?;
+        msg.extend_from_slice(&proto::bind(params, &formats)?);
         msg.extend_from_slice(&proto::execute(0)?);
         msg.extend_from_slice(&proto::sync());
         self.send(&msg)?;
@@ -895,7 +955,8 @@ impl Conn {
     /// A message of an answer that is no row; `true` for its last one.
     fn other_message(&mut self, message: Backend, answer: &mut Answer<'_>) -> Result<bool, ConnectError> {
         match message {
-            Backend::BindComplete
+            Backend::ParseComplete
+            | Backend::BindComplete
             | Backend::CommandComplete(_)
             | Backend::EmptyQuery
             | Backend::Notice(_)
@@ -933,9 +994,7 @@ impl Conn {
             std::panic::catch_unwind(AssertUnwindSafe(|| batch.decode(&maker, row)))
                 .unwrap_or_else(|_| Err(stopped()))
         };
-        let threads = std::thread::available_parallelism()
-            .map_or(1, |n| n.get() / 2)
-            .clamp(1, 4);
+        let threads = (bicraft_env::threads::processors() / 2).clamp(1, 4);
         let (work, given) = sync_channel::<(usize, Batch)>(threads);
         let given = Mutex::new(given);
         std::thread::scope(|scope| {
@@ -1091,7 +1150,6 @@ impl Conn {
                         out.end_row()?;
                         bytes = bytes.saturating_add(self.buf.len());
                     }
-                    Reply::Message(Backend::ParseComplete) => {}
                     Reply::Message(m) => {
                         let done = self.other_message(m, &mut answer)?;
                         if let Some(e) = answer.error.take() {

@@ -322,7 +322,7 @@ fn a_thin_report_says_its_model_is_published() {
     h.get_by_label_contains("published in the Power BI service");
     h.get_by_label_contains("powerbi://api.powerbi.com/v1.0/myorg/Finance");
     h.get_by_label_contains("Sales Model");
-    h.get_by_label_contains("not pursued");
+    h.get_by_label_contains("the model is not opened");
     let h = app_with("fr-FR", thin);
     h.get_by_label_contains("publié dans le service Power BI");
     h.get_by_label_contains("Sales Model");
@@ -747,4 +747,160 @@ fn a_long_tree_lays_out_the_rows_in_view() {
         .viewport(|v| v.prev_pass.widgets.get(id).map(|w| w.rect.min));
     let on = laid_out(&h).into_iter().find(|r| r.0 == next).map(|r| r.1.min);
     assert!(on.is_some() && focused == on, "the focus is not on {next}");
+}
+
+/// The Properties pane's list of tables (nothing selected) lays out the rows in view only, and Tab still
+/// goes from table to table past them.
+#[test]
+fn the_list_of_tables_lays_out_the_rows_in_view() {
+    let mut h = app_with("en-US", long);
+    h.state_mut().show_tab(crate::app::Tab::Model);
+    steps(&mut h, 4);
+    let left = h.get_by_label("Search the model").rect().min.x;
+    // (the diagram's cards are named by their tables too)
+    let pane = h
+        .get_by_label("Semantic model · click a table, column or measure")
+        .rect()
+        .min
+        .x
+        - 8.0;
+    let laid = |h: &Harness<'static, App>| -> Vec<String> {
+        h.get_all_by(|n| {
+            n.label()
+                .is_some_and(|l| l.strip_prefix('T').is_some_and(|k| k.parse::<u32>().is_ok()))
+        })
+        .filter(|n| n.rect().max.x < left && n.rect().min.x > pane)
+        .filter_map(|n| n.accesskit_node().label())
+        .collect()
+    };
+    let first = laid(&h);
+    assert!(first.contains(&"T000".to_string()), "{first:?}");
+    assert!(first.len() < 100, "{} rows laid out", first.len());
+    h.get_all_by_label("T000")
+        .find(|n| n.rect().max.x < left && n.rect().min.x > pane)
+        .unwrap()
+        .focus();
+    steps(&mut h, 2);
+    let far = first.len() + 20;
+    for _ in 0..far {
+        h.key_press(egui::Key::Tab);
+        steps(&mut h, 3);
+    }
+    let name = format!("T{far:03}");
+    let id = h.ctx.memory(|m| m.focused()).expect("a focused row");
+    let focused = h.ctx.viewport(|v| v.prev_pass.widgets.get(id).map(|w| w.rect));
+    let on = h
+        .get_all_by_label(&name)
+        .map(|n| n.rect())
+        .find(|r| r.max.x < left && r.min.x > pane);
+    assert!(
+        on.is_some() && focused.map(|r| r.min) == on.map(|r| r.min),
+        "{name}"
+    );
+}
+
+/// The diagram card's menu has the layout's items too, and Select columns gives the table's columns to the
+/// Properties pane together.
+#[test]
+fn a_cards_menu_edits_the_layout_and_selects_its_columns() {
+    let mut h = model_view("en-US");
+    crate::ribbon::invoke(
+        h.state_mut(),
+        "diagram.add",
+        json!({"name": "Orders", "tables": ["Sales"]}),
+    );
+    steps(&mut h, 6);
+    h.state_mut().model_view.layout = Some("Orders".into());
+    steps(&mut h, 6);
+    let card_menu = |h: &mut Harness<'static, App>, table: &str, item: &str| {
+        let m = &h.state().model_view;
+        let d = m.diagram().unwrap();
+        let card = d.cards.iter().find(|c| c.name == table).unwrap();
+        let at = m.screen_pos(card.rect.center_top() + egui::vec2(0.0, 8.0));
+        h.hover_at(at);
+        h.step();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.step();
+        }
+        steps(h, 3);
+        h.get_by_label(item).click();
+        steps(h, 6);
+    };
+    card_menu(&mut h, "Sales", "Add related tables");
+    let p = last_sent(&h, "diagram.move").expect("Add related tables");
+    assert_eq!(
+        (&p["diagram"], &p["tables"][0]["table"]),
+        (&json!("Orders"), &json!("Product"))
+    );
+    card_menu(&mut h, "Product", "Remove from layout");
+    assert_eq!(
+        last_sent(&h, "diagram.remove_tables"),
+        Some(json!({"tables": ["Product"], "diagram": "Orders"}))
+    );
+    card_menu(&mut h, "Sales", "Select columns");
+    let picked = h.state().model_view.selection();
+    let columns = snap(&h, "/model/tables").as_array().unwrap().clone();
+    let sales = columns.iter().find(|t| t["name"] == "Sales").unwrap();
+    assert_eq!(picked.len(), sales["columns"].as_array().unwrap().len());
+    assert!(picked.len() > 1 && picked.iter().all(|s| matches!(s, Sel::Column { .. })));
+}
+
+/// Several relationships, Ctrl+clicked: their shared properties change together, Delete removes them all.
+#[test]
+fn several_relationships_are_changed_and_deleted_together() {
+    let mut h = app_with("en-US", || {
+        let mut s = Session::new();
+        s.execute("model.new", &json!({"name": "Star"})).unwrap();
+        for (name, csv) in [
+            ("Sales", "P,C\n1,1\n1,2\n"),
+            ("Product", "P\n1\n2\n"),
+            ("City", "C\n1\n2\n"),
+        ] {
+            s.execute("table.import", &json!({"name": name, "csv": csv}))
+                .unwrap();
+        }
+        for (name, from, to) in [
+            ("toProduct", "Sales[P]", "Product[P]"),
+            ("toCity", "Sales[C]", "City[C]"),
+        ] {
+            s.execute("relationship.add", &json!({"name": name, "from": from, "to": to}))
+                .unwrap();
+        }
+        s
+    });
+    h.state_mut().show_tab(crate::app::Tab::Model);
+    steps(&mut h, 4);
+    let m = &mut h.state_mut().model_view;
+    m.select(Some(Sel::Table("Sales".into())));
+    m.toggle_selected(Sel::Rel(0));
+    assert_eq!(
+        m.selection(),
+        [Sel::Rel(0)],
+        "relationships go with relationships only"
+    );
+    m.toggle_selected(Sel::Rel(1));
+    assert_eq!(m.selection(), [Sel::Rel(0), Sel::Rel(1)]);
+    steps(&mut h, 3);
+    h.get_by_label("2 objects selected");
+    h.get_by_label("Make this relationship active").click();
+    steps(&mut h, 6);
+    let p = last_sent(&h, "model.set_properties").expect("both at once");
+    assert_eq!(p["props"], json!({"active": false}));
+    let rels = |h: &Harness<'static, App>| snap(h, "/model/relationships").as_array().unwrap().clone();
+    assert!(rels(&h).iter().all(|r| r["active"] == false));
+    h.state_mut().model_view.toggle_selected(Sel::Rel(0));
+    h.state_mut().model_view.toggle_selected(Sel::Rel(0));
+    steps(&mut h, 2);
+    assert_eq!(h.state().model_view.selection().len(), 2);
+    h.key_press(egui::Key::Delete);
+    steps(&mut h, 6);
+    assert_eq!(rels(&h).len(), 0);
+    let p = last_sent(&h, "relationship.remove").unwrap();
+    assert_eq!(p["names"].as_array().unwrap().len(), 2);
 }

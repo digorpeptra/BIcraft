@@ -4,7 +4,8 @@
 //! One statement: `POST /api/2.0/sql/statements/` with the SQL, the warehouse id, named
 //! parameters, a `format` and a `disposition` ([`Way`]), `wait_timeout` and `on_wait_timeout:
 //! CONTINUE`; while the state is `PENDING` or `RUNNING`, `GET /api/2.0/sql/statements/{id}` with
-//! a growing interval (then `POST …/cancel` when the overall wait is exceeded); on `SUCCEEDED`,
+//! a growing interval (then `POST …/cancel` when the overall wait is exceeded or the command cancelled, even
+//! before the first answer gave the id); on `SUCCEEDED`,
 //! the first chunk is in the response and the others come from `GET
 //! /api/2.0/sql/statements/{id}/result/chunks/{n}`, in any order. `FAILED` carries `status.error
 //! {error_code, message}`.
@@ -20,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bicraft_data::connect::{ColumnChunks, ConnectError, ConnectErrorKind, RemoteColumn, RemoteRows};
-use bicraft_env::deadline::TellStopped;
+use bicraft_env::deadline::{self, TellStopped};
 use serde_json::{Value, json};
 
 use crate::arrow::{self, Kept};
@@ -150,6 +151,10 @@ pub(crate) struct Client {
     log: Arc<Mutex<Vec<Executed>>>,
 }
 
+fn cancel_path(id: &str) -> String {
+    format!("/api/2.0/sql/statements/{id}/cancel")
+}
+
 enum Method {
     Get,
     Post,
@@ -195,7 +200,8 @@ impl Client {
         }
     }
 
-    fn token(&self) -> Result<Token, ConnectError> {
+    /// The token the requests are signed with.
+    pub(crate) fn token(&self) -> Result<Token, ConnectError> {
         self.token.get(&self.host)
     }
 
@@ -211,6 +217,17 @@ impl Client {
     }
 
     fn request(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value, Refusal> {
+        self.request_while(method, path, body, &|| true)
+    }
+
+    /// [`Client::request`], which is not tried again once `wanted` says no.
+    fn request_while(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<Value, Refusal> {
         let url = format!("{}{path}", self.base);
         let token = self.token()?;
         let bearer = format!("Bearer {}", token.0);
@@ -218,6 +235,9 @@ impl Client {
         let mut attempt = 0u32;
         loop {
             attempt = attempt.saturating_add(1);
+            if attempt > 1 && !wanted() {
+                return Err(net(format!("Databricks {}: {}", self.host, deadline::CANCELLED)).into());
+            }
             let last = attempt > self.settings.retries;
             let sent = match (&method, body) {
                 (Method::Post, Some(b)) => self
@@ -244,7 +264,7 @@ impl Client {
                 Ok(r) => r,
                 Err(e) if !last => {
                     let _ = e;
-                    bicraft_env::deadline::sleep(delay);
+                    deadline::sleep(delay);
                     delay = delay.saturating_mul(2);
                     continue;
                 }
@@ -326,7 +346,7 @@ impl Client {
                         .map(|s| Duration::from_secs(s.min(60)))
                         .unwrap_or(delay)
                         .max(self.settings.retry_delay);
-                    bicraft_env::deadline::sleep(wait);
+                    deadline::sleep(wait);
                     delay = delay.saturating_mul(2);
                 }
                 _ => {
@@ -342,7 +362,7 @@ impl Client {
 
     /// The rows of `st` as the workspace's own answers give them; at most `max_rows` (listings,
     /// a table's columns).
-    pub(crate) fn run(&self, st: &Statement, max_rows: usize) -> Result<Answer, ConnectError> {
+    pub(crate) fn run(self: &Arc<Self>, st: &Statement, max_rows: usize) -> Result<Answer, ConnectError> {
         let started = Instant::now();
         let done = self.execute(st, Way::Inline).map_err(|r| r.error)?;
         let columns = result_columns(&self.host, &done.resp)?;
@@ -357,7 +377,7 @@ impl Client {
     /// does not go with a [`Way`] makes the statement run again in the next one, which can only
     /// happen before the first row is handed over.
     pub(crate) fn fetch(
-        &self,
+        self: &Arc<Self>,
         st: &Statement,
         few: bool,
         max_rows: usize,
@@ -402,6 +422,9 @@ impl Client {
                 Err(Fail::Shape(told)) if way == Way::Arrow && !out.begun => (Way::JsonFiles, told),
                 Err(f) => {
                     let mut e = self.told(f);
+                    if over_inline(&e.message) {
+                        e = self.too_large();
+                    }
                     if !why.is_empty() {
                         e.message = format!("{} (first asked as result files: {why})", e.message);
                     }
@@ -423,8 +446,37 @@ impl Client {
         }
     }
 
+    /// What a result over the limit of the workspace's own answers says when its files may not, or cannot, be
+    /// read.
+    fn too_large(&self) -> ConnectError {
+        if self.settings.external_links {
+            let host = &self.host;
+            return ConnectError::new(
+                ConnectErrorKind::Limit,
+                format!(
+                    "Databricks {host}: the result is over the 25 MB sent in an answer, and its files were not read"
+                ),
+            );
+        }
+        ConnectError::new(
+            ConnectErrorKind::Limit,
+            format!(
+                "Databricks {}: the result is over the 25 MB the workspace sends in its own answers. Allow large \
+                 results through its cloud storage (external_links): the rows then come from there, by links that \
+                 hold a few minutes",
+                self.host
+            ),
+        )
+    }
+
     /// Runs `st` in one way and hands its rows over.
-    fn attempt(&self, st: &Statement, way: Way, max_rows: usize, out: &mut Rows<'_, '_>) -> Result<(), Fail> {
+    fn attempt(
+        self: &Arc<Self>,
+        st: &Statement,
+        way: Way,
+        max_rows: usize,
+        out: &mut Rows<'_, '_>,
+    ) -> Result<(), Fail> {
         let started = Instant::now();
         let done = self.execute(st, way).map_err(|r| {
             let of_the_way = match r.status {
@@ -445,6 +497,8 @@ impl Client {
         let columns = result_columns(&self.host, &done.resp)?;
         let rows = if is_arrow(&done.resp) {
             self.arrow_rows(&done, columns, max_rows, out)?
+        } else if let Some(files) = self.json_files(&done, max_rows)? {
+            self.json_files_rows(&done, &files, columns, max_rows, out)?
         } else {
             let rows = self.json_rows(&done, max_rows)?;
             let count = rows.len();
@@ -455,8 +509,50 @@ impl Client {
         Ok(())
     }
 
+    /// Asks for a statement to be run; its first answer, which gives its id. That may take as long as the
+    /// server waits for the statement's end (`wait_timeout`), and one started there costs as long as it runs:
+    /// when the command ends meanwhile nobody waits here any more, and the statement is cancelled as soon as
+    /// its id comes.
+    fn submit(self: &Arc<Self>, body: Value) -> Result<Value, Refusal> {
+        const PATH: &str = "/api/2.0/sql/statements/";
+        let (client, late) = (Arc::clone(self), Arc::clone(self));
+        deadline::asked(
+            "bicraft-submit",
+            move |wanted| client.request_while(Method::Post, PATH, Some(&body), wanted),
+            move |first| {
+                if let Ok(resp) = first
+                    && let Ok(id) = late.statement_id(&resp)
+                {
+                    let _ = late.call(Method::Post, &cancel_path(&id), None);
+                }
+            },
+        )
+        .map_err(|e| self.ended(&e))?
+    }
+
+    fn ended(&self, why: &std::io::Error) -> ConnectError {
+        net(format!("Databricks {}: {why}", self.host))
+    }
+
+    /// The id of the statement `resp` answers for.
+    fn statement_id(&self, resp: &Value) -> Result<String, ConnectError> {
+        let id = resp.get("statement_id").and_then(Value::as_str).ok_or_else(|| {
+            net(format!(
+                "Databricks {}: the API returned no statement_id",
+                self.host
+            ))
+        })?;
+        if !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(net(format!("Databricks {}: unexpected statement id", self.host)));
+        }
+        Ok(id.to_string())
+    }
+
     /// Runs `st` until it succeeds.
-    fn execute(&self, st: &Statement, way: Way) -> Result<Done, Refusal> {
+    fn execute(self: &Arc<Self>, st: &Statement, way: Way) -> Result<Done, Refusal> {
         let started = Instant::now();
         let (format, disposition) = way.asked();
         let mut body = json!({
@@ -474,25 +570,10 @@ impl Client {
         if let Some(s) = &st.schema {
             body["schema"] = json!(s);
         }
-        let mut resp = self.request(Method::Post, "/api/2.0/sql/statements/", Some(&body))?;
-        let id = resp
-            .get("statement_id")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .ok_or_else(|| {
-                net(format!(
-                    "Databricks {}: the API returned no statement_id",
-                    self.host
-                ))
-            })?;
-        if !id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            return Err(net(format!("Databricks {}: unexpected statement id", self.host)).into());
-        }
-        let deadline = started + self.settings.max_wait;
-        let cancel = format!("/api/2.0/sql/statements/{id}/cancel");
+        let mut resp = self.submit(body)?;
+        let id = self.statement_id(&resp)?;
+        let until = started + self.settings.max_wait;
+        let cancel = cancel_path(&id);
         // (its warehouse does not go on for nobody)
         let _stopped = TellStopped::new(|| {
             let _ = self.call(Method::Post, &cancel, None);
@@ -507,7 +588,7 @@ impl Client {
             match state.as_str() {
                 "SUCCEEDED" => break,
                 "PENDING" | "RUNNING" => {
-                    if Instant::now() >= deadline {
+                    if Instant::now() >= until {
                         let _ = self.call(Method::Post, &cancel, None);
                         return Err(net(format!(
                             "Databricks {}: the statement did not finish within {} s (cancelled)",
@@ -516,7 +597,7 @@ impl Client {
                         ))
                         .into());
                     }
-                    bicraft_env::deadline::sleep(poll);
+                    deadline::sleep(poll);
                     poll = poll.saturating_mul(2).min(self.settings.poll_max);
                     resp = self.call(Method::Get, &format!("/api/2.0/sql/statements/{id}"), None)?;
                 }
@@ -553,7 +634,7 @@ impl Client {
             resp,
             // the files of a large result outlast the statement; the API keeps them an hour
             deadline: match way {
-                Way::Inline => deadline,
+                Way::Inline => until,
                 _ => Instant::now() + self.settings.files_wait,
             },
         })
@@ -617,6 +698,58 @@ impl Client {
                 Ok(link_rows(&self.host, &bytes)?)
             },
         )
+    }
+
+    /// The files of a result of JSON files, when there are several and the manifest counts them.
+    fn json_files(&self, done: &Done, max_rows: usize) -> Result<Option<Files>, Fail> {
+        let links = done.resp.get("result").and_then(|r| link_of(r, 0));
+        let counted = done.resp.pointer("/manifest/total_chunk_count").is_some();
+        if links.is_none() || !counted || !self.settings.external_links {
+            return Ok(None);
+        }
+        Ok(Some(Files::counted(&self.host, &done.resp, max_rows)?).filter(|f| f.count > 1))
+    }
+
+    /// Reads the JSON files of a result as [`Client::arrow_rows`] does the Arrow ones; how many rows.
+    fn json_files_rows(
+        &self,
+        done: &Done,
+        files: &Files,
+        columns: Vec<RemoteColumn>,
+        max_rows: usize,
+        out: &mut Rows<'_, '_>,
+    ) -> Result<usize, Fail> {
+        let first = done.resp.get("result").and_then(|r| link_of(r, 0));
+        let sizes = |i: usize| files.chunk(i).bytes;
+        let read = |i: usize, stop: &Stop| {
+            let link = if i == 0 { first.cloned() } else { None };
+            let bytes = self.file(done, i as u64, link, stop)?;
+            let mut rows = Vec::new();
+            push_rows(&self.host, link_rows(&self.host, &bytes)?, max_rows, &mut rows)?;
+            files.check(&self.host, i, rows.len())?;
+            let before = usize::try_from(files.chunk(i).offset).unwrap_or(usize::MAX);
+            let typed = typed_rows_after(
+                before,
+                Answer {
+                    columns: columns.clone(),
+                    rows,
+                },
+            )?;
+            Ok(typed)
+        };
+        let mut total = 0usize;
+        links::in_order(
+            files.count,
+            &sizes,
+            self.settings.parallel_files,
+            &read,
+            &mut |_, rows| {
+                total = files.add(&self.host, total, rows.rows.len(), max_rows)?;
+                Ok(out.give(rows)?)
+            },
+        )?;
+        files.all(&self.host, total)?;
+        Ok(total)
     }
 
     /// Reads the Arrow files of a result, several at a time, and hands their rows over in order;
@@ -739,6 +872,15 @@ impl Client {
 /// How a refusal of a [`Way`] by the workspace, not by its storage, begins.
 const NOT_THIS_WAY: &str = "not given so: ";
 
+/// Whether a failed statement's message says that its result was over what `INLINE` answers hold (a real
+/// workspace's words, 2026-12-31: "Inline byte limit exceeded … disposition=EXTERNAL_LINKS").
+fn over_inline(message: &str) -> bool {
+    message.contains("Inline byte limit exceeded") || message.contains(TRUNCATED)
+}
+
+/// What [`result_columns`] says of a result cut short.
+const TRUNCATED: &str = "the result was truncated (the inline result limit)";
+
 fn is_arrow(resp: &Value) -> bool {
     resp.pointer("/manifest/format").and_then(Value::as_str) == Some("ARROW_STREAM")
 }
@@ -774,6 +916,12 @@ impl Files {
         if let Some(name) = types::not_arrow(manifest) {
             return Err(Fail::Shape(format!("column `{name}` is asked for as JSON text")));
         }
+        Files::counted(host, resp, max_rows)
+    }
+
+    /// [`Files::of`], whatever the format of the files.
+    fn counted(host: &str, resp: &Value, max_rows: usize) -> Result<Self, Fail> {
+        let manifest = resp.get("manifest").unwrap_or(&Value::Null);
         let number = |v: &Value, name: &str| v.get(name).and_then(Value::as_u64);
         let rows = number(manifest, "total_row_count");
         if rows.is_some_and(|r| r > u64::try_from(max_rows).unwrap_or(u64::MAX)) {
@@ -868,13 +1016,29 @@ fn result_columns(host: &str, resp: &Value) -> Result<Vec<RemoteColumn>, Connect
     if manifest.get("truncated").and_then(Value::as_bool) == Some(true) {
         return Err(ConnectError::new(
             ConnectErrorKind::Limit,
-            format!(
-                "Databricks {host}: the result was truncated (the inline result limit); allow external \
-                 links for large tables"
-            ),
+            format!("Databricks {host}: {TRUNCATED}; allow external links for large tables (external_links)"),
         ));
     }
     manifest_columns(&manifest)
+}
+
+/// Adds the rows of a part of a result to `rows`, at most `max_rows` in all.
+fn push_rows(
+    host: &str,
+    part: Vec<Value>,
+    max_rows: usize,
+    rows: &mut Vec<Vec<Value>>,
+) -> Result<(), ConnectError> {
+    for r in part {
+        let Value::Array(cells) = r else {
+            return Err(net(format!("Databricks {host}: a result row is not an array")));
+        };
+        if rows.len() >= max_rows {
+            return Err(too_many(host, max_rows));
+        }
+        rows.push(cells);
+    }
+    Ok(())
 }
 
 /// The rows of a result from its first chunk on: each chunk's inline `data_array` and the rows of
@@ -887,18 +1051,6 @@ fn collect_chunks(
     mut next_chunk: impl FnMut(u64) -> Result<Value, Fail>,
     mut external: impl FnMut(&Value) -> Result<Vec<Value>, Fail>,
 ) -> Result<Vec<Vec<Value>>, Fail> {
-    let push = |arr: &[Value], rows: &mut Vec<Vec<Value>>| -> Result<(), ConnectError> {
-        for r in arr {
-            let Value::Array(cells) = r else {
-                return Err(net(format!("Databricks {host}: a result row is not an array")));
-            };
-            if rows.len() >= max_rows {
-                return Err(too_many(host, max_rows));
-            }
-            rows.push(cells.clone());
-        }
-        Ok(())
-    };
     let mut rows: Vec<Vec<Value>> = Vec::new();
     let mut chunk = first;
     let mut chunks = 0usize;
@@ -908,12 +1060,11 @@ fn collect_chunks(
             return Err(net(format!("Databricks {host}: too many result chunks")).into());
         }
         if let Some(Value::Array(data)) = chunk.get("data_array") {
-            push(data, &mut rows)?;
+            push_rows(host, data.clone(), max_rows, &mut rows)?;
         }
         if let Some(Value::Array(links)) = chunk.get("external_links") {
             for l in links {
-                let data = external(l)?;
-                push(&data, &mut rows)?;
+                push_rows(host, external(l)?, max_rows, &mut rows)?;
             }
         }
         // Inline results name the next chunk on the result; external links on each link.
@@ -935,7 +1086,12 @@ fn collect_chunks(
 
 /// The rows of `a` as M values, one per column.
 pub(crate) fn typed_rows(a: Answer) -> Result<RemoteRows, ConnectError> {
-    bicraft_data::remote_sql::typed_rows("Databricks", a.columns, a.rows, types::value)
+    typed_rows_after(0, a)
+}
+
+/// [`typed_rows`] of a part of the result that `before` rows come before.
+fn typed_rows_after(before: usize, a: Answer) -> Result<RemoteRows, ConnectError> {
+    bicraft_data::remote_sql::typed_rows_after("Databricks", before, a.columns, a.rows, types::value)
 }
 
 /// Reads a statement's answer from response bodies, as a query reads it but with no network:

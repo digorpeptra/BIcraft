@@ -157,6 +157,10 @@ export function layoutRanking(out: Drawn, k: Look, input: any, o: any, rows: any
     if (leastName + takes(wm) + takes(wv) > left) {
         wm = 0;
     }
+    // its title is written whole where the names leave it the room
+    if (wg > 0 && head > 0) {
+        wg = Math.max(wg, Math.min(est(toFirst, ls), left - leastName - takes(wm) - takes(wv) - COL));
+    }
     wv = Math.max(Math.min(wv, Math.max(left - ns * 0.55 * 4 - COL, left * 0.4)), 0);
     // a value too wide for its column is written smaller, before it is cut
     if (own === 0) {

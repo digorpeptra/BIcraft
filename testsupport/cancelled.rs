@@ -28,6 +28,7 @@ pub const KINDS: &[&str] = &[
     "render the pages",
     "export to PDF",
     "export data to Excel",
+    "export data to CSV",
 ];
 
 fn run(s: &mut Session, id: &str, p: Value) -> Result<Value, String> {
@@ -184,6 +185,7 @@ pub fn command(kind: &str, dir: &Path) -> (&'static str, Value) {
         }
         "render the pages" => ("report.render", json!({"out": out, "scale": 2})),
         "export to PDF" => ("report.export_pdf", json!({"out": dir.join("out.pdf")})),
+        "export data to CSV" => ("visual.export_data", json!({"out": dir.join("out.csv")})),
         _ => ("visual.export_data", json!({"out": dir.join("out.xlsx")})),
     }
 }
@@ -193,12 +195,13 @@ pub fn command_on(s: &Session, kind: &str, dir: &Path) -> Result<(&'static str, 
     let (id, mut p) = command(kind, dir);
     if id == "visual.export_data" {
         let page = s.report.as_ref().and_then(|r| r.pages.first());
-        let table = page.and_then(|p| {
-            p.visuals
-                .iter()
-                .find(|v| v.visual_type.as_deref() == Some("tableEx"))
-        });
-        p["visual"] = json!(table.ok_or("no table visual")?.name);
+        // (the days of a line, with each of the rows behind them)
+        let of = match kind {
+            "export data to CSV" => "lineChart",
+            _ => "tableEx",
+        };
+        let visual = page.and_then(|p| p.visuals.iter().find(|v| v.visual_type.as_deref() == Some(of)));
+        p["visual"] = json!(visual.ok_or("no such visual")?.name);
         p["page"] = json!("Page 0");
         p["kind"] = json!("underlying");
     }

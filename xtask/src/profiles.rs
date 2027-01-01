@@ -2,8 +2,8 @@
 //! assertions and overflow checks on.
 //!
 //! The never-crash rules (AGENTS.md §3) rely on the tests panicking on an arithmetic overflow
-//! and on `debug_assert!`. The dev and test profiles are tuned for speed (docs/ci.md, "Build
-//! profiles"): optimisation levels and debug info may change, those two checks may not. This
+//! and on `debug_assert!`. The dev and test profiles are tuned for speed (docs/dev/checks.md, "Build profiles, and
+//! what the build spends"): optimisation levels and debug info may change, those two checks may not. This
 //! step reads the root `Cargo.toml` and fails when a profile the tests use (`dev`, `test` and
 //! their package overrides) turns either off.
 
@@ -26,7 +26,7 @@ pub fn check() -> Result<(), String> {
     }
     Err(format!(
         "{} profile setting(s) turn off overflow checks or debug assertions for the tests \
-         (AGENTS.md section 3, docs/ci.md)",
+         (AGENTS.md section 3, docs/dev/checks.md)",
         problems.len()
     ))
 }

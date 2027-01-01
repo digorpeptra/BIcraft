@@ -1,6 +1,7 @@
 //! What each cargo-fuzz target does with its input. The stable-Rust smoke tests
 //! (`crates/*/tests/fuzz_smoke.rs`) run the same logic and the same input encodings, so a
-//! reproducer found here replays there with `BICRAFT_FUZZ_REPLAY=<file>` (see docs/fuzzing.md).
+//! reproducer found here replays there with `BICRAFT_FUZZ_REPLAY=<file>` (see docs/dev/checks.md, "The cargo-fuzz
+//! targets").
 //!
 //! Every function must return normally for every input: a panic, a timeout or an out-of-memory
 //! is a finding.
@@ -654,6 +655,17 @@ pub fn redact_files(data: &[u8]) {
     if let (Some(pick), Some(body)) = (f.first(), f.get(1)) {
         redact::exercise(pick.first().copied().unwrap_or(0), body, &scratch(false));
     }
+}
+
+#[path = "../../testsupport/macro_files.rs"]
+pub mod macros;
+
+/// A macro file, played on a small report and undone (as `crates/engine/tests/fuzz_smoke.rs`).
+pub fn macro_files(data: &[u8]) {
+    thread_local! {
+        static REPORT: std::cell::RefCell<bicraft_engine::Session> = std::cell::RefCell::new(macros::report());
+    }
+    REPORT.with_borrow_mut(|s| macros::exercise(data, s));
 }
 
 /// The engine's readers of `file.open` (M11.36): the first frame picks the reader, the second

@@ -1,5 +1,5 @@
 //! Row predicates over a one-column table of values, evaluated without the formula engine's
-//! per-row machinery (`docs/storage-engine.md`, "Filters over a big dimension").
+//! per-row machinery (`docs/dev/engine.md`, "Conditions on one column").
 //!
 //! A slicer or a `CALCULATE` filter on a column with millions of distinct values (a customer
 //! key, a date-time) is a `FILTER` over the column's values: `CALCULATE([CA], Client[ClientKey]
@@ -69,6 +69,31 @@ const MIN_ROWS: usize = 64;
 
 /// Constants compared with each value of a column one after the other.
 const FEW_WANTED: Seam = Seam::new("pred::FEW_WANTED", 8);
+
+/// Whether the values of `d`, a column of numbers, are as each of `tests` asks, an order and what they are compared with, by code: where
+/// they are stored, a block at a time. `None`: another order or value, or one of the comparisons fails.
+pub(super) fn codes_compared(d: &ColData, tests: &[(&str, V)], lang: TextOrder) -> Option<Vec<bool>> {
+    let one = |(op, with): &(&str, V)| {
+        let op = Cmp::of(op).filter(|op| matches!(op, Cmp::Lt | Cmp::Le | Cmp::Gt | Cmp::Ge))?;
+        let number = matches!(with, V::Num(x) | V::Date(x) if x.is_finite());
+        (number || matches!(with, V::Cur(_) | V::Whole(_)))
+            .then(|| P::Cmp(op, Box::new(P::Col), Box::new(P::Const(with.clone())), lang))
+    };
+    let mut each = tests.iter().map(one);
+    let first = each.next()??;
+    let p = each.try_fold(first, |all, p| Some(P::And(Box::new(all), Box::new(p?))))?;
+    if !d.values.ready() {
+        return None;
+    }
+    let mut codes = allowed(&p, d)?;
+    let blank = p.holds(0, &BLANK).ok()?;
+    for code in d.values.blank_codes() {
+        if let Some(kept) = codes.get_mut(code) {
+            *kept = blank;
+        }
+    }
+    Some(codes)
+}
 
 /// The same over the rows of a grouping by several columns.
 const MIN_GROUPS: Seam = seam("pred::MIN_GROUPS", 64, 2);
@@ -717,6 +742,35 @@ fn allowed(p: &P, d: &ColData) -> Option<Vec<bool>> {
         let all = bicraft_scan::pool::each(out.chunks_mut(Values::PART).collect(), part);
         return (all && !failed.load(Atomic::Relaxed)).then_some(out);
     }
+    // (letters beyond ASCII, or a language that says which texts are one)
+    if let Some((texts, keys)) = p.texts_wanted()
+        && texts.len() <= FEW_WANTED.get()
+        && d.values.by_parts()
+        && let Some(wanted) = texts.iter().map(|t| keys.wanted(t)).collect::<Option<Vec<_>>>()
+    {
+        let part = |part: usize, out: &mut [bool]| {
+            let told = d.values.text_part(part, |texts, at| {
+                for (text, o) in texts.each().zip(out.iter_mut().skip(at)) {
+                    *o = wanted.iter().any(|w| w.is(text));
+                }
+            });
+            if !told {
+                for (o, code) in out.iter_mut().zip(part.saturating_mul(Values::PART)..) {
+                    *o = one(code);
+                }
+            }
+        };
+        #[cfg(test)]
+        TOLD_IN_PLACE.with(|n| n.set(n.get().saturating_add(1)));
+        let all = bicraft_scan::pool::each(out.chunks_mut(Values::PART).collect(), part);
+        // (a blank's place holds no text)
+        for code in d.values.blank_codes() {
+            if let Some(o) = out.get_mut(code) {
+                *o = one(code);
+            }
+        }
+        return (all && !failed.load(Atomic::Relaxed)).then_some(out);
+    }
     let part = |task: usize, out: &mut [bool]| {
         let from = task.saturating_mul(ALLOWED_CODES.get());
         for (at, out) in (from..).step_by(READ_AT_ONCE).zip(out.chunks_mut(READ_AT_ONCE)) {
@@ -1300,6 +1354,7 @@ impl Engine<'_, '_> {
                     self.holding_as_read(
                         c,
                         (&holds, &|t| find.position(t, 0).is_some()),
+                        find.letters().as_deref(),
                         (blank, blank_row),
                     )?
                 }
@@ -1489,7 +1544,13 @@ impl Engine<'_, '_> {
         };
         // (a blank is equal to an empty text)
         // (another type than a text is an error of the comparison, told where each value is judged)
-        if d.derived.get().index.get().is_none() || !d.values.texts() || texts.iter().any(|t| t.is_empty()) {
+        if !d.values.texts() || texts.iter().any(|t| t.is_empty()) {
+            return Ok(None);
+        }
+        // (a few are looked for once, and what was found is kept: the list behind a chart asks for the same one)
+        if d.derived.get().index.get().is_none()
+            && (texts.len() > FEW_WANTED.get() || d.look_for(&texts, &self.text_keys()).is_none())
+        {
             return Ok(None);
         }
         let mut codes = Vec::with_capacity(texts.len());
@@ -1674,6 +1735,8 @@ impl Engine<'_, '_> {
 thread_local! {
     /// Texts looked for in a column's, those of a part read together ([`allowed`]).
     pub(super) static SEARCHED_TOGETHER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Lists of values made by comparing each text with a few where it is, as a language tells them apart.
+    pub(super) static TOLD_IN_PLACE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Conditions looked at value by value to filter a column (tests).
     static CONDITIONS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Conditions compared with the values where they are stored, a block at a time ([`allowed`]).

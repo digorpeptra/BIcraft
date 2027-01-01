@@ -29,7 +29,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use bicraft_data::csv::{CsvOptions, read_csv_remarked};
+use bicraft_data::csv::{CsvOptions, read_csv_of};
 use bicraft_data::{Chunk, Culture, DataType, TableData, Values};
 use bicraft_model::{Column, Partition, SemanticModel, Table};
 use bicraft_opc::{FileBytes, Package};
@@ -48,6 +48,7 @@ use crate::edit::{check_name, new_guid};
 use crate::params::{allow, opt_bool, opt_str, str_param};
 use crate::preview::StructEval;
 use crate::preview::store::{StoredPart, model_table};
+use crate::query_diagnostics::{Diagnostics, For};
 use crate::read_rows::Reading;
 use crate::write_memory::{Loading, WriteMemory};
 
@@ -330,6 +331,8 @@ pub(crate) struct Load<'a> {
     pub recalc: Recalc,
     /// Where a save says which of [`Load::recalc`] it could not compute and left as stored.
     pub left: Option<&'a Mutex<Vec<Left>>>,
+    /// Where a refresh records the queries it runs, while query diagnostics run.
+    pub diagnostics: Option<&'a Diagnostics>,
     /// Told what is loaded and written, table after table.
     pub told: Option<crate::Teller>,
     /// What ends a refresh's loads before the last table; `None`: every table is tried.
@@ -427,7 +430,21 @@ impl<'a> Load<'a> {
             o.trace = Some(trace);
         }
         o.cancel = self.halt.map(crate::refresh_parallel::Halt::cancel);
+        o.rows_read = self.told.as_ref().map(|told| told.rows_of(table));
         o
+    }
+
+    /// Runs `load`, the query of `partition` of `table`, recorded while query diagnostics run.
+    fn recorded(
+        &self,
+        of: (&str, Option<&str>),
+        opts: &bicraft_data::SourceOptions,
+        load: impl FnOnce(&bicraft_data::SourceOptions) -> Result<(usize, Cols), LoadError>,
+    ) -> Result<(usize, Cols), LoadError> {
+        match self.diagnostics {
+            Some(d) => d.load(For::Refresh, of, opts, |(rows, _)| *rows, load),
+            None => load(opts),
+        }
     }
 
     /// Notes a failed query for [`Load::halt`].
@@ -495,6 +512,7 @@ impl<'a> Load<'a> {
             left: None,
             halt: None,
             read: None,
+            diagnostics: self.diagnostics,
             told: self.told.clone(),
         }
     }
@@ -1705,12 +1723,13 @@ fn literal_data(
             && let Some(read) = read.take((m, t), privacy, root, MAX_ROWS)
         {
             let rows = read.rows;
-            let mut cols = finished(read.into_columns())?;
+            let (columns, _held, pool) = read.into_counted();
+            let mut cols = finished(columns, pool)?;
             cols.iter_mut().for_each(|(_, c)| c.shrink_to_fit());
             return Ok(Some((rows, stored_cols(m, true, cols)?, Vec::new())));
         }
         let opts = ld.options(m, &t.name, expr, limits);
-        let (rows, cols) = load_m_or_empty(t, m, expr, &opts, ld).map_err(|e| match e {
+        let (rows, cols) = load_m_or_empty((t, None), m, expr, &opts, ld).map_err(|e| match e {
             LoadError::Source(
                 e @ (bicraft_data::Error::UnsupportedSource(_) | bicraft_data::Error::ExternalSource(_)),
             ) => format!(
@@ -1787,17 +1806,30 @@ pub(crate) enum LoadError {
     Rows(String),
 }
 
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoadError::Source(e) => e.fmt(f),
+            LoadError::Rows(e) => f.write_str(e),
+        }
+    }
+}
+
 /// [`load_m_coded`]; a source bicraft cannot run (an unsupported step or an external source),
 /// when [`Load::emptied`] asks for it, gives `t`'s empty typed table instead and names `t` there.
 fn load_m_or_empty(
-    t: &Table,
+    (t, partition): (&Table, Option<&str>),
     m: &mut SemanticModel,
     expr: &str,
     opts: &bicraft_data::SourceOptions,
     ld: &Load<'_>,
 ) -> Result<(usize, Cols), LoadError> {
     let loading = Loading::new(ld.memory.map_or_else(bicraft_mem::global, WriteMemory::pool));
-    let loaded = load_m_coded(t, m, expr, opts, loading).inspect_err(|e| ld.note(e));
+    let loaded = ld
+        .recorded((&t.name, partition), opts, |opts| {
+            load_m_coded(t, m, expr, opts, loading)
+        })
+        .inspect_err(|e| ld.note(e));
     let (
         Some(emptied),
         Err(LoadError::Source(
@@ -1826,10 +1858,11 @@ fn load_m_coded(
     m: &mut SemanticModel,
     expr: &str,
     opts: &bicraft_data::SourceOptions,
-    loading: Loading,
+    mut loading: Loading,
 ) -> Result<(usize, Cols), LoadError> {
-    let (rows, all) = load_m_growing(t, m, expr, opts, loading, false)?;
-    let mut all = finished(all).map_err(LoadError::Rows)?;
+    // (the rows stay counted while they are numbered)
+    let (rows, all) = load_m_growing(t, m, expr, opts, &mut loading, false)?;
+    let mut all = finished(all, loading.pool()).map_err(LoadError::Rows)?;
     for (_, c) in &mut all {
         c.shrink_to_fit();
     }
@@ -1842,10 +1875,11 @@ pub(crate) fn load_m_growing(
     m: &mut SemanticModel,
     expr: &str,
     opts: &bicraft_data::SourceOptions,
-    mut loading: Loading,
+    loading: &mut Loading,
     later: bool,
 ) -> Result<(usize, GrowingCols), LoadError> {
     let name = t.name.clone();
+    let pool = loading.pool();
     let mut chunk_of = |m: &mut SemanticModel, data: Chunk, all: &mut GrowingCols, rows: &mut usize| {
         let read = data.read();
         let (n, cols) = chunk_at(m, &name, data, *rows)?;
@@ -1853,7 +1887,7 @@ pub(crate) fn load_m_growing(
         if total > MAX_ROWS {
             return Err(format!("more than {MAX_ROWS} rows"));
         }
-        append_rows(all, cols, later)?;
+        append_rows(all, cols, later, pool)?;
         *rows = total;
         loading.grown(total, all, read)
     };
@@ -1958,8 +1992,12 @@ fn chunk_at(
 
 /// Appends `more` (the next rows of the same columns) to `all` (empty: the columns of `more`),
 /// the columns on several threads when the cells are many.
-pub(crate) fn append_values(all: &mut GrowingCols, more: Vec<(String, Values)>) -> Result<(), String> {
-    append_rows(all, more, false)
+pub(crate) fn append_values(
+    all: &mut GrowingCols,
+    more: Vec<(String, Values)>,
+    pool: &'static bicraft_mem::Pool,
+) -> Result<(), String> {
+    append_rows(all, more, false, pool)
 }
 
 /// [`append_values`]; `later`: of columns that may never be read ([`GrowingColumn::append_later`]).
@@ -1967,6 +2005,7 @@ pub(crate) fn append_rows(
     all: &mut GrowingCols,
     more: Vec<(String, Values)>,
     later: bool,
+    pool: &'static bicraft_mem::Pool,
 ) -> Result<(), String> {
     if all.is_empty() {
         *all = more
@@ -2002,10 +2041,18 @@ pub(crate) fn append_rows(
     }
     let waiting = all.iter().map(|(_, c)| c.waiting_bytes());
     if waiting.fold(0, usize::saturating_add) > most_waiting() {
-        let columns = all.iter_mut().map(|(_, column)| column).collect();
-        each_column(columns, |column: &mut GrowingColumn| {
-            column.settle(&on_pool).map_err(|e| e.to_string())
-        })?;
+        let work: Vec<usize> = all.iter().map(|(_, c)| c.numbering_bytes()).collect();
+        let mut columns: Vec<Option<&mut GrowingColumn>> = all.iter_mut().map(|(_, c)| Some(c)).collect();
+        for turn in turns(&work, at_once(pool)) {
+            let _beside = numbering(&turn, &work, pool);
+            let some = turn
+                .iter()
+                .filter_map(|i| columns.get_mut(*i).and_then(Option::take))
+                .collect();
+            each_column(some, |column: &mut GrowingColumn| {
+                column.settle(&on_pool).map_err(|e| e.to_string())
+            })?;
+        }
     }
     Ok(())
 }
@@ -2021,6 +2068,24 @@ fn most_waiting() -> usize {
 /// The bytes of the rows of columns numbered at once, those of the largest when it has more: a column being numbered is
 /// held twice, as it was read and with its codes.
 const NUMBERED_AT_ONCE: usize = 256 << 20;
+
+/// [`NUMBERED_AT_ONCE`], less when `pool` has less left.
+fn at_once(pool: &bicraft_mem::Pool) -> usize {
+    NUMBERED_AT_ONCE.min(pool.left())
+}
+
+/// Counts in `pool`, while it is held, what numbering the columns at the places `turn` takes beside their rows (`work` of each
+/// column): what is kept elsewhere gives way to it. It is counted when it does not fit too, since the rows are there already:
+/// nothing else is then admitted.
+fn numbering(turn: &[usize], work: &[usize], pool: &'static bicraft_mem::Pool) -> bicraft_mem::Reservation {
+    let bytes = turn.iter().filter_map(|i| work.get(*i)).copied();
+    let bytes = bytes.fold(0, usize::saturating_add);
+    let mut held = pool.empty(bicraft_mem::Class::Io);
+    if held.grow(bytes, None, &mut |_| 0).is_err() {
+        held.set(bytes);
+    }
+    held
+}
 
 /// The places of columns of these `bytes`, by turns that take no more than `room` together, or than the largest.
 fn turns(bytes: &[usize], room: usize) -> Vec<Vec<usize>> {
@@ -2043,13 +2108,15 @@ fn turns(bytes: &[usize], room: usize) -> Vec<Vec<usize>> {
 }
 
 /// The columns once every row was read, those that waited numbered: many at once when they are small, a large one by
-/// itself, on every thread.
-pub(crate) fn finished(all: GrowingCols) -> Result<Cols, String> {
+/// itself, on every thread. What that takes is counted in `pool`.
+pub(crate) fn finished(all: GrowingCols, pool: &'static bicraft_mem::Pool) -> Result<Cols, String> {
     let made: Vec<std::sync::Mutex<CodedColumn>> = all.iter().map(|_| std::sync::Mutex::default()).collect();
     let (names, columns): (Vec<String>, Vec<GrowingColumn>) = all.into_iter().unzip();
     let bytes: Vec<usize> = columns.iter().map(GrowingColumn::heap_bytes).collect();
+    let work: Vec<usize> = columns.iter().map(GrowingColumn::numbering_bytes).collect();
     let mut columns: Vec<Option<GrowingColumn>> = columns.into_iter().map(Some).collect();
-    for turn in turns(&bytes, NUMBERED_AT_ONCE) {
+    for turn in turns(&bytes, at_once(pool)) {
+        let _beside = numbering(&turn, &work, pool);
         let mut some = Vec::with_capacity(turn.len());
         for i in turn {
             if let (Some(column), Some(made)) = (columns.get_mut(i).and_then(Option::take), made.get(i)) {
@@ -2138,7 +2205,7 @@ fn partitioned_data(
         }
         let expr = p.expression.as_deref().unwrap_or_default();
         let opts = ld.options(m, &t.name, expr, limits);
-        let (rows, cols) = load_m_or_empty(t, m, expr, &opts, ld).map_err(|e| match e {
+        let (rows, cols) = load_m_or_empty((t, Some(&p.name)), m, expr, &opts, ld).map_err(|e| match e {
             LoadError::Source(
                 e @ (bicraft_data::Error::UnsupportedSource(_) | bicraft_data::Error::ExternalSource(_)),
             ) => format!(
@@ -2222,7 +2289,10 @@ fn ranges_data(
                     }
                     let mut opts = base.clone();
                     crate::refresh_ranges::bind(&mut opts, *start, *end);
-                    load_m_coded(t, m, &job.source, &opts, loading()).map_err(|e| {
+                    ld.recorded((&t.name, Some(name)), &opts, |opts| {
+                        load_m_coded(t, m, &job.source, opts, loading())
+                    })
+                    .map_err(|e| {
                         ld.note(&e);
                         let why = match e {
                             LoadError::Source(e) => {
@@ -2600,7 +2670,7 @@ fn import_source(
     table: &str,
     model: &SemanticModel,
     ld: Load<'_>,
-    stored: Option<&[u8]>,
+    (s, stored): (&Session, Option<&[u8]>),
     csv_file: Option<&Path>,
     reading: &mut Option<Reading>,
 ) -> Result<Imported, String> {
@@ -2643,6 +2713,7 @@ fn import_source(
             };
             let mut opts = CsvOptions::with_culture(Culture::from_name(opt_str(p, "culture")?.unwrap_or("")));
             opts.limits = limits;
+            opts.code_page = crate::get_data::code_page(p)?;
             if let Some(d) = opt_str(p, "delimiter")? {
                 let mut chars = d.chars();
                 match (chars.next(), chars.next()) {
@@ -2661,7 +2732,13 @@ fn import_source(
                 Some(_) => return Err("`types` must be an object {column: type}".into()),
             }
             let told = opt_str(p, "culture")?.is_some_and(|c| !c.trim().is_empty());
-            let (data, doubts) = read_csv_remarked(&bytes, &opts, told).map_err(|e| format!("csv: {e}"))?;
+            let reader = crate::datasrc::query_culture(model).unwrap_or_default();
+            let reader = match told {
+                true => opt_str(p, "culture")?.unwrap_or(""),
+                false => reader.as_str(),
+            };
+            let found = read_csv_of(&bytes, &opts, reader, told).map_err(|e| format!("csv: {e}"))?;
+            let data = found.data;
             let m = m_literal(&data)?;
             // The literal must load back as the same data.
             let back =
@@ -2674,7 +2751,13 @@ fn import_source(
             }
             // The literal's column types (`date` for date-only columns) come with it.
             let rows = back.row_count();
-            let remarks = doubts.iter().map(bicraft_data::Doubt::message).collect();
+            let mut remarks: Vec<String> = found.doubts.iter().map(bicraft_data::Doubt::message).collect();
+            remarks.extend(found.code_page.map(|page| {
+                format!(
+                    "the text is not Unicode: it is read as code page {page}; give `encoding` when its accents \
+                     or letters are not right"
+                )
+            }));
             Ok(Imported::query(back, rows, partition("m", m), remarks))
         }
         "m" => {
@@ -2694,14 +2777,18 @@ fn import_source(
                     Ok(())
                 };
                 let read = bicraft_data::m::load_m_chunks(&m, &opts, &mut sink);
-                remarks.extend(crate::refresh_cache::rounded_remark(table, &trace));
+                remarks.extend(crate::refresh_cache::remarks(table, &trace));
                 read.and_then(|r| match r {
                     bicraft_data::m::Chunked::Streamed { columns, rows } => Ok((columns, rows)),
                     bicraft_data::m::Chunked::Whole(data) => {
                         // (evaluated whole: what came before is void)
-                        *reading = None;
                         let rows = data.row_count();
-                        Ok((data.into_table()?, rows))
+                        let columns = data.without_rows()?;
+                        if let Some(reading) = reading.as_mut() {
+                            reading.again();
+                            reading.take(data);
+                        }
+                        Ok((columns, rows))
                     }
                 })
             } else {
@@ -2724,7 +2811,7 @@ fn import_source(
                 Ok(data) => (data, Vec::new()),
                 // Beyond literal tables: the DAX evaluator over the model and its data.
                 Err(bicraft_data::Error::UnsupportedSource(_)) => {
-                    eval_dax_table(stored, model, &dax, root).map_err(|e| format!("dax: {e}"))?
+                    eval_dax_table(s, stored, model, &dax, root).map_err(|e| format!("dax: {e}"))?
                 }
                 Err(e) => return Err(format!("dax: {e}")),
             };
@@ -2738,10 +2825,11 @@ fn import_source(
 }
 
 /// A calculated table expression evaluated by the DAX evaluator in an empty filter context,
-/// over `stored` (the open file's data) and the tables bicraft can load (M queries, literal
+/// over `stored` (the open file's data), the rows a project keeps and the tables bicraft can load (M queries, literal
 /// tables); column types come from lineage, else from the values. Beside each column, the model column it
 /// comes from (`Table[Column]`), when it has one.
 fn eval_dax_table(
+    s: &Session,
     stored: Option<&[u8]>,
     model: &SemanticModel,
     dax: &str,
@@ -2749,6 +2837,7 @@ fn eval_dax_table(
 ) -> Result<(TableData, Vec<Option<String>>), String> {
     let mut ev = StructEval::new(stored, model.clone(), MAX_ROWS);
     ev.set_data_root(root.map(Path::to_path_buf));
+    let _held = crate::newest_rows::provide(s, model, &mut ev)?;
     let result = ev.table(dax)?;
     let mut columns = Vec::with_capacity(result.columns.len());
     for (name, data_type, values) in result.columns {
@@ -2779,6 +2868,7 @@ pub(crate) fn declare_calculated(s: &mut Session, name: &str) -> Result<usize, S
         let stored = crate::preview::stored_backup(s);
         let mut ev = StructEval::new(stored.as_deref(), m.clone(), MAX_ROWS);
         ev.set_data_root(s.data_root.clone());
+        let _held = crate::newest_rows::provide(s, &m, &mut ev)?;
         ev.table(&expression)?
     };
     let (rows, _) = calculated_table(&mut m, name, result.columns, &result.sources)?;
@@ -2796,6 +2886,7 @@ pub(crate) fn table_import(s: &mut Session, p: &Value) -> Result<Value, String> 
             "m",
             "dax",
             "culture",
+            "encoding",
             "delimiter",
             "types",
             "replace",
@@ -2804,6 +2895,7 @@ pub(crate) fn table_import(s: &mut Session, p: &Value) -> Result<Value, String> 
             "data_root",
             "allow_connectors",
             "load",
+            "external_links",
         ],
     )?;
     let replace = opt_bool(p, "replace")?.unwrap_or(false);
@@ -2829,6 +2921,7 @@ pub(crate) fn table_set_data(s: &mut Session, p: &Value) -> Result<Value, String
             "m",
             "dax",
             "culture",
+            "encoding",
             "delimiter",
             "types",
             "data_root",
@@ -2843,7 +2936,7 @@ pub(crate) fn import(s: &mut Session, p: &Value, replace: bool, must_exist: bool
     let given_root = crate::datasrc::data_root_param(p)?;
     let root = crate::datasrc::effective_root(&given_root, s.data_root.as_deref());
     let allow_list = crate::refresh::string_list(p, "allow_connectors")?.unwrap_or_default();
-    let (connectors, _) = crate::refresh::connectors(s, &allow_list, false)?;
+    let (connectors, _) = crate::refresh::connectors(s, &allow_list, opt_bool(p, "external_links")?)?;
     let mut reading = s
         .server
         .is_none()
@@ -2876,7 +2969,7 @@ pub(crate) fn import(s: &mut Session, p: &Value, replace: bool, must_exist: bool
                 privacy: s.privacy.clone(),
                 ..Load::default()
             },
-            backup.as_deref(),
+            (s, backup.as_deref()),
             csv_file.as_deref(),
             &mut reading,
         )?

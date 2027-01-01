@@ -193,6 +193,41 @@ fn the_columns_a_question_names_are_read_together() {
     assert!(column(&s, "name").is_none(), "nobody named it");
 }
 
+/// G960: the columns that a question names ahead are left unread once its asker left, and the same one asked again reads them.
+#[test]
+fn the_columns_named_ahead_are_not_read_for_an_asker_who_left() {
+    let dir = TempDir::new("open-cold-left");
+    let path = build(&dir);
+    let s = open(&path, true);
+    let limits = super::PreviewLimits {
+        rows_per_visual: 10,
+        top_rows: false,
+        offset: 0,
+        reduce: false,
+        table_rows: 1_000_000,
+        fallback_rows: 1_000,
+        budget: std::time::Duration::from_secs(3600),
+        now: 0.0,
+        utc_offset: 0.0,
+    };
+    let names = ["other", "bytes", "id"];
+    let named = names.map(|c| ("Scenes".to_string(), c.to_string()));
+    for left in [true, false] {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(left));
+        let _asked = crate::call_scope::cancel(Some(flag));
+        let mut st = s.preview.acquire(&s);
+        let mut ctx = super::Ctx {
+            s: &s,
+            st: &mut st,
+            model: s.model.as_ref().unwrap(),
+            limits: &limits,
+        };
+        ctx.read_together(&named, (&[], &[]), 2);
+        drop(st);
+        assert_eq!(names.map(|c| column(&s, c).is_none()), [left; 3], "left: {left}");
+    }
+}
+
 /// A list reads whole what orders it first, and what it shows besides in its rows alone; the same again, other lists and
 /// what else is asked then have the answers of the file read whole.
 #[test]
@@ -369,14 +404,14 @@ fn a_text_looked_for_has_the_code_of_the_table() {
     let mut s = open(&path, true);
     ask(&mut s, "ROW(\"n\", MAXX(Scenes, LEN(Scenes[Name])))");
     let c = column(&s, "name").unwrap();
-    let keys = TextStorage::for_culture("en-US", false);
-    let table = CodeIndex::new(&c.values, |v| Key::related(v, &keys));
     // (its file's, then the same in memory, as an import has them)
     let held = c.values.cells().map(|v| v.into_owned()).skip(1).collect();
     let held = bicraft_vertipaq::CodedColumn::from_values(held).unwrap();
     let held = std::sync::Arc::new(super::store::ColData::of_loaded(held).unwrap());
     assert!(held.values.in_place() && !c.values.in_place());
-    for c in [&c, &held] {
+    let cultures = ["en-US", "fr-FR", "cs-CZ"].map(|culture| TextStorage::for_culture(culture, false));
+    for (c, keys) in cultures.iter().flat_map(|keys| [(&c, keys), (&held, keys)]) {
+        let table = CodeIndex::new(&c.values, |v| Key::related(v, keys));
         let (mut found, mut none) = (0, 0);
         for i in 0..600 {
             let own = match c.values.cell(1 + i * 7).into_owned() {
@@ -390,26 +425,23 @@ fn a_text_looked_for_has_the_code_of_the_table() {
                 4 => own.chars().take(17).collect(),
                 _ => format!("{own}x"),
             };
-            let wanted = Key::related(&CellValue::Text(text.clone()), &keys).unwrap();
-            let want = table.code(&c.values, &wanted, |v| Key::related(v, &keys));
+            let wanted = Key::related(&CellValue::Text(text.clone()), keys).unwrap();
+            let want = table.code(&c.values, &wanted, |v| Key::related(v, keys));
             // (as a column nobody looked in)
             c.forget_sought();
-            let got = c.code_of_text(&text, &keys);
+            let got = c.code_of_text(&text, keys);
             assert_eq!(got, Some(want), "{text}");
-            assert_eq!(c.code_of_text(&text, &keys), Some(want), "{text}, again");
+            assert_eq!(c.code_of_text(&text, keys), Some(want), "{text}, again");
             found += usize::from(want.is_some());
             none += usize::from(want.is_none());
         }
         assert!(found > 200 && none > 100, "{found} {none}");
     }
+    let keys = TextStorage::for_culture("en-US", false);
+    c.forget_sought();
+    held.forget_sought();
     assert!(held.code_of_text("é", &keys).is_some());
     assert_eq!(c.code_of_text("é", &keys), None, "no letter to compare");
-    let other = TextStorage::for_culture("fr-FR", false);
-    assert_eq!(
-        c.code_of_text("a", &other),
-        None,
-        "a language says which are alike"
-    );
     c.forget_sought();
     // (several at once, one of them twice and one that is there already)
     let own = |code: usize| match c.values.cell(code).into_owned() {
@@ -433,4 +465,40 @@ fn a_text_looked_for_has_the_code_of_the_table() {
     c.forget_sought();
     let told = (0..40).filter(|i| c.code_of_text(&format!("a{i}"), &keys).is_some());
     assert!(told.count() < 40, "the table is made in the end");
+}
+
+/// The list of the rows of one name keeps where the name is: the next question that asks for the same one does not look for it among all the
+/// names again, nor is a table of them made.
+#[test]
+fn the_rows_of_one_name_are_looked_for_once() {
+    let dir = TempDir::new("open-cold-one");
+    let path = build(&dir);
+    let mut whole = open(&path, false);
+    {
+        let mut s = open(&path, true);
+        ask(&mut s, "ROW(\"n\", MAXX(Scenes, LEN(Scenes[Name])))");
+        let name = ask(
+            &mut whole,
+            "TOPN(1, SELECTCOLUMNS(Scenes, \"n\", Scenes[Name], \"i\", Scenes[Id]), [i], DESC)",
+        );
+        let name = name[0]["rows"][0]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        let q = format!(
+            "CALCULATETABLE(Scenes, Scenes[Name] = \"{}\")",
+            name.as_str().unwrap().to_ascii_uppercase()
+        );
+        let want = ask(&mut whole, &q);
+        assert_eq!(want[0]["rows"].as_array().unwrap().len(), 1, "{q}");
+        for _ in 0..3 {
+            assert_eq!(ask(&mut s, &q), want, "{q}");
+        }
+        let c = column(&s, "name").unwrap();
+        assert_eq!(c.sought(), 1);
+        assert!(c.derived.get().index.get().is_none());
+    }
 }

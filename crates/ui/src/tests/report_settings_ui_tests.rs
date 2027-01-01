@@ -437,6 +437,20 @@ fn data_load_privacy_and_model_pages_run_their_commands() {
         json!({"discourage_implicit_measures": true})
     );
     assert_eq!(model(&h, "discourage_implicit_measures"), json!(true));
+    // several items of a calculation group: the default until it is set
+    const MODEL: &str = "Semantic model settings, current file";
+    assert_eq!(model(&h, "selection_expression_behavior"), Value::Null);
+    apply(&mut h, MODEL, "A blank");
+    assert_eq!(
+        last(&h, "model.set"),
+        json!({"selection_expression_behavior": "visual"})
+    );
+    assert_eq!(model(&h, "selection_expression_behavior"), "visual");
+    apply(&mut h, MODEL, "The measure, as without the group");
+    assert_eq!(
+        last(&h, "model.set"),
+        json!({"selection_expression_behavior": "automatic"})
+    );
     // parallel loading of tables: model.set {parallel_loading}, 0 for the default
     assert_eq!(model(&h, "parallel_loading"), json!(0));
     apply(&mut h, LOAD, "One table at a time");

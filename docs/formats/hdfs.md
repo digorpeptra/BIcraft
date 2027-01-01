@@ -15,7 +15,8 @@ REST API* page (Hadoop 3.3.5: the `http://<host>:<port>/webhdfs/v1/<path>?op=…
 Microsoft Learn's connector page for HDFS was not found (404 on 2026-12-14), so the Get data
 entry's name, its authentication kinds and the URL forms Desktop accepts are not documented
 there. The tests run against an in-process name node of our own (`crates/webdata/src/fake.rs`,
-`start_hdfs`); no real cluster and no Desktop capture were used.
+`start_hdfs`) and, since 2027-01-01, a real Hadoop 3.3.6 in a container (`oracles/real-servers/hdfs.sh`): folders and files with spaces, accents, `+`, `#` and `%` in
+their names. That found one fault, corrected: a name's own `%` was sent as it is, so `100%.csv` was refused and `100%41.csv` would have been read as `100A.csv`. No Desktop capture was used.
 
 ## Functions
 

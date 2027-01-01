@@ -1,18 +1,20 @@
 //! The order of a column's or a table's values, for what needs the order of all of them (sort
 //! ranks) and for what needs only its ends (`MIN`, `MAX`, `FIRSTNONBLANK`, `LASTNONBLANK`, a
-//! `TOPN` whose first key is a text) (`docs/storage-engine.md`, "Sorting many rows"). A text's
+//! `TOPN` whose first key is a text) (`docs/dev/engine.md`, "Sorts and first values"). A text's
 //! collation key is dear and large: keys are made by blocks on the scan pool
 //! (`preview_sort.rs`), and the ends are found without holding more keys than the values kept.
 //! Role: rank value
 
 use std::cell::OnceCell;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
+use bicraft_env::seams::Seam;
 use bicraft_locale::collation::{Bound, TextOrder};
-use bicraft_scan::pool;
 use bicraft_scan::pool::Once as _;
+use bicraft_scan::{self as scan, pool};
 use bicraft_vertipaq::CellValue;
 
 use super::super::sort::{self, BLOCK};
@@ -34,6 +36,16 @@ const COMPARED_KEYS: usize = limit(1 << 16, 1 << 8);
 
 /// Keys a task makes.
 const KEYS: usize = 256;
+
+/// Rows for each group, at least, for the ends of the groups to be found by comparing texts: each group compares its first ones more
+/// often.
+const ROWS_A_GROUP: Seam = crate::preview::seam("ranks::ROWS_A_GROUP", 64, 2);
+
+#[cfg(test)]
+thread_local! {
+    /// Groupings whose ends were found by comparing the texts of their rows.
+    pub(super) static ENDS_MET: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// A value and, for a text, its key in the order of DAX's `<`: ordered by [`compare_ordered`] as
 /// [`sort_cmp`] orders the values.
@@ -405,6 +417,51 @@ impl Engine<'_, '_> {
         n > BLOCK
             && dv.ranks.get().is_none_or(|r| r.0 != self.lang)
             && dv.compared.load(Relaxed) < n.saturating_mul(2)
+    }
+
+    /// Whether the first and the last value of each of `groups` groups of `n` rows are found by comparing the texts of the rows with
+    /// those met so far ([`scan::Compared`]): the groups are few, and nobody put the column in order yet.
+    pub(super) fn ends_met(&self, d: &ColData, n: usize, groups: usize) -> bool {
+        let held = d.values.texts()
+            && (d.values.in_place() || d.values.texts_kept())
+            && d.values.blank_codes() == [0];
+        let met = held && groups <= n / ROWS_A_GROUP.get() && self.ends_by_comparing(d);
+        if met {
+            // (a row is beside two texts, where its key would be made then sorted)
+            d.derived.get().compared.fetch_add(n / 4, Relaxed);
+            #[cfg(test)]
+            ENDS_MET.with(|k| k.set(k.get().saturating_add(1)));
+        }
+        met
+    }
+
+    /// Whether the text of one code of `d` is before that of another in the order of the ranks, codes telling those of one place.
+    pub(super) fn is_before<'d>(&self, d: &'d ColData) -> impl Fn(u32, u32) -> bool + Sync + use<'d> {
+        let lang = self.lang;
+        move |a, b| {
+            let text = |code: u32| d.values.text_in_place(code as usize).unwrap_or_default();
+            lang.compare_without_case(text(a), text(b))
+                .then(a.cmp(&b))
+                .is_lt()
+        }
+    }
+
+    /// The ends `found` as places in the order of their values.
+    pub(super) fn ends_in_order(&self, d: &ColData, found: &scan::Compared<'_>) -> scan::Ends {
+        let mut held = [found.least.as_slice(), found.most.as_slice()].concat();
+        held.sort_unstable();
+        held.dedup();
+        held.retain(|code| *code != 0);
+        let order = self.codes_in_order(d, &held);
+        let places: HashMap<u32, u32> = order.iter().copied().zip(0u32..).collect();
+        let of = |none: u32| move |code: &u32| (*code, none);
+        let place = |(code, none): (u32, u32)| places.get(&code).copied().unwrap_or(none);
+        scan::Ends {
+            min: found.least.iter().map(of(u32::MAX)).map(place).collect(),
+            max: found.most.iter().map(of(0)).map(place).collect(),
+            seen: found.least.iter().map(|code| *code != 0).collect(),
+            codes: order,
+        }
     }
 
     /// The codes `held` (ascending) in the order of [`Self::end_table`], as if every value had been

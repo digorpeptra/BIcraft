@@ -1200,7 +1200,7 @@ fn calculated_tables_match_the_engine() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// The import (M) table the calculated-table oracle adds (see docs/dax-oracle.md).
+/// The import (M) table the calculated-table oracle adds (see docs/dev/dax-oracle.md).
 const EVENTS_M: &str =
     "#table(type table [When = date, N = Int64.Type], {{#date(2022, 3, 4), 1}, {#date(2025, 11, 30), 2}})";
 
@@ -1361,10 +1361,10 @@ fn packed_chunks_map_onto_the_columns_as_their_cells() {
         let mut rows = 0;
         for c in chunks {
             let (n, cols) = chunk_at(m, "T", c.clone(), rows)?;
-            append_values(&mut all, cols)?;
+            append_values(&mut all, cols, bicraft_mem::global())?;
             rows += n;
         }
-        finished(all)
+        finished(all, bicraft_mem::global())
     };
     let chunks = [
         chunk(1, &["1", "2", "2", "", "3"]),
@@ -1453,15 +1453,68 @@ fn rows_numbered_together_are_those_read() {
             Values::Texts(texts),
         ];
         let rows = names.iter().map(|n| n.to_string()).zip(rows).collect();
-        append_values(&mut all, rows).unwrap();
+        append_values(&mut all, rows, bicraft_mem::global()).unwrap();
         waited |= all.iter().all(|(_, c)| c.waiting_bytes() > 0);
     }
     assert!(waited, "no row waited");
-    let made = finished(all).unwrap();
+    let made = finished(all, bicraft_mem::global()).unwrap();
     for ((name, made), (expected, pushed)) in made.iter().zip(names.iter().zip(&pushed)) {
         assert_eq!(name, expected);
         assert!(made == pushed && made.codes() == pushed.codes(), "{name}");
     }
+}
+
+/// The rows of a load stay counted against the memory limit until they are numbered, with what that takes beside them, and
+/// nothing is counted once it ends.
+#[test]
+fn what_numbers_the_rows_of_a_load_is_counted() {
+    use bicraft_parquet::write::{Column as PqColumn, File};
+    const ROWS: usize = 400_000;
+    let dir = TempDir::new("numbering-counted");
+    // (many values, far apart)
+    let ids = (0..ROWS as i64).map(|i| Some(i * 7_919_000_003 % 1_000_000_000_039));
+    let file = dir.path().join("a.parquet");
+    let made = File::new()
+        .group_rows(50_000)
+        .column(PqColumn::int64("Id", ids.collect()));
+    std::fs::write(&file, made.to_bytes()).unwrap();
+    let limited = || {
+        let pool: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
+        pool.set_limit(Some(1 << 30));
+        pool
+    };
+    let t = Table {
+        name: "T".into(),
+        columns: vec![Column {
+            name: "Id".into(),
+            data_type: DataType::Int64,
+            source_column: Some("Id".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let m = SemanticModel {
+        tables: vec![t.clone()],
+        ..Default::default()
+    };
+    let opts = bicraft_data::SourceOptions {
+        file_roots: vec![dir.path().to_path_buf()],
+        ..Default::default()
+    };
+    let path = file.display().to_string().replace('\\', "/");
+    let query = format!("Parquet.Document(File.Contents(\"{path}\"))");
+    // (the rows alone)
+    let read = limited();
+    let mut loading = Loading::new(read);
+    let rows = super::load_m_growing(&t, &mut m.clone(), &query, &opts, &mut loading, false);
+    assert_eq!(rows.map_err(|e| e.to_string()).unwrap().0, ROWS);
+    let pool = limited();
+    let cols = super::load_columns(&t, &m, &query, &opts, pool).map_err(|e| e.to_string());
+    assert_eq!(cols.unwrap()[0].1.len(), ROWS);
+    // (the hash, the place and the part of those that waited, once there were many, beside them)
+    let (alone, whole) = (read.stats().peak, pool.stats().peak);
+    assert!(whole >= alone + ROWS / 4 * 14, "{alone}, then {whole}");
+    assert_eq!(pool.stats().used, 0);
 }
 
 /// Large columns are numbered one after the other, small ones together, each once.

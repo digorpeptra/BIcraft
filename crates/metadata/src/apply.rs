@@ -16,6 +16,7 @@ use bicraft_model::{
 use serde_json::Value;
 
 use crate::codes::{self, measure_data_type as mdt, object_type as ot};
+use crate::former::{self, FormerIds};
 use crate::input::{MetaRow, MetaValue, MetadataTables, Row, column_key};
 use crate::nested::{Lookups, PendingTranslation, WOwner, Writer, add_translation, handles};
 use crate::row_shape::RowShape;
@@ -40,8 +41,18 @@ pub(crate) fn filetime_now() -> Result<i64, Error> {
         .ok_or_else(|| Error::Invalid("system clock out of range".into()))
 }
 
-pub(crate) fn apply(base: &MetadataTables, model: &SemanticModel, now: i64) -> Result<MetadataTables, Error> {
-    apply_fresh(base, model, now, &[])
+/// Reads the IDs of the rows that are in the file and not in the base.
+pub(crate) type OtherIds<'a> = &'a dyn Fn() -> Result<Vec<i64>, Error>;
+
+/// `others`: what a base without every table of its file lacks; `None` when it is not known, and
+/// new rows then go after every other one.
+pub(crate) fn apply(
+    base: &MetadataTables,
+    model: &SemanticModel,
+    now: i64,
+    others: Option<OtherIds<'_>>,
+) -> Result<MetadataTables, Error> {
+    apply_fresh(base, model, now, &[], others)
 }
 
 /// [`apply`] after a structural edit that wrote the stored data of the tables `fresh` (added
@@ -52,6 +63,7 @@ pub(crate) fn apply_fresh(
     model: &SemanticModel,
     now: i64,
     fresh: &[String],
+    others: Option<OtherIds<'_>>,
 ) -> Result<MetadataTables, Error> {
     let model = &*crate::normalize_spellings(model);
     let orig = crate::build::build(base)?;
@@ -63,7 +75,7 @@ pub(crate) fn apply_fresh(
         base,
         orig: &orig,
         ix: &ix,
-        ed: Editor::new(base, now)?,
+        ed: Editor::new(base, now, others)?,
         look: Lookups::new(base),
         pending: Vec::new(),
         unsupported: Vec::new(),
@@ -230,12 +242,23 @@ pub(crate) enum Cell {
     Engine(MetaValue),
 }
 
+/// Most free IDs looked at between two objects.
+const MOST_FREE: usize = 1024;
+
 pub(crate) struct Editor<'b> {
     base: &'b MetadataTables,
     out: MetadataTables,
     pub(crate) now: i64,
     /// Highest ID in use (rows and `DBPROPERTIES.MAXID`).
     max_id: i64,
+    /// Every ID of the base rows, the ones this edit deletes included, and those [`Self::places`] gave.
+    used: HashSet<i64>,
+    /// Reads the IDs `used` lacks (`None`: they are not known).
+    others: Option<OtherIds<'b>>,
+    /// `used` has them.
+    all_known: bool,
+    /// The IDs the session's earlier saves took away.
+    former: Option<std::sync::Arc<FormerIds>>,
     allocated: bool,
     /// Changed rows: (table, position) → also bump `StructureModifiedTime`.
     touched: BTreeMap<(String, usize), bool>,
@@ -246,7 +269,7 @@ pub(crate) struct Editor<'b> {
 }
 
 impl<'b> Editor<'b> {
-    fn new(base: &'b MetadataTables, now: i64) -> Result<Self, Error> {
+    fn new(base: &'b MetadataTables, now: i64, others: Option<OtherIds<'b>>) -> Result<Self, Error> {
         let mut seen = HashSet::new();
         let mut max_id = 0i64;
         for (name, rows) in base.iter() {
@@ -270,6 +293,10 @@ impl<'b> Editor<'b> {
             out: base.clone(),
             now,
             max_id,
+            used: seen,
+            others,
+            all_known: false,
+            former: former::here(),
             allocated: false,
             touched: BTreeMap::new(),
             deleted: BTreeSet::new(),
@@ -286,6 +313,114 @@ impl<'b> Editor<'b> {
         self.max_id = id;
         self.allocated = true;
         Ok(id)
+    }
+
+    /// The IDs of a list whose order is the one of its IDs: `list` has those of the objects the base
+    /// has, and `None` for each new one. New ones before one of the base take free IDs between their
+    /// neighbours, as an object taken away by an earlier save and given back by an undo: it left its
+    /// own. Without enough room there, they go last.
+    pub(crate) fn places(&mut self, list: &[Option<i64>]) -> Result<Vec<i64>, Error> {
+        self.places_of("", list, &[])
+    }
+
+    /// [`Self::places`] of objects of `table` named `names`: a new one whose former ID is known
+    /// ([`crate::former`]) takes that one.
+    pub(crate) fn places_of(
+        &mut self,
+        table: &str,
+        list: &[Option<i64>],
+        names: &[&str],
+    ) -> Result<Vec<i64>, Error> {
+        let former = |i: usize| self.former.as_ref()?.get(table, names.get(i)?);
+        let wanted: Vec<Option<i64>> = (0..list.len()).map(former).collect();
+        let mut out: Vec<i64> = Vec::with_capacity(list.len());
+        let mut rest = list;
+        while let Some(first) = rest.first() {
+            if let Some(id) = first {
+                out.push(*id);
+                rest = rest.get(1..).unwrap_or_default();
+                continue;
+            }
+            let new = rest.iter().take_while(|id| id.is_none()).count();
+            rest = rest.get(new..).unwrap_or_default();
+            let between = match rest.first().copied().flatten() {
+                Some(before) => {
+                    let wanted = wanted.iter().skip(out.len()).take(new).copied();
+                    let wanted: Option<Vec<i64>> = wanted.collect();
+                    self.free_between(out.last().copied(), before, new, wanted)?
+                }
+                None => None,
+            };
+            match between {
+                Some(ids) => out.extend(ids),
+                None => {
+                    for _ in 0..new {
+                        out.push(self.alloc_id()?);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// `count` ascending free IDs between `after` (`None`: the lowest in use) and `before`, marked as
+    /// used; `None` when there are not that many, or when the IDs in use are not all known. `wanted`
+    /// when they can be; else not those other removed objects had, while there are enough without.
+    fn free_between(
+        &mut self,
+        after: Option<i64>,
+        before: i64,
+        count: usize,
+        wanted: Option<Vec<i64>>,
+    ) -> Result<Option<Vec<i64>>, Error> {
+        let Some(others) = self.others else {
+            return Ok(None);
+        };
+        if !self.all_known {
+            self.used.extend(others()?);
+            self.all_known = true;
+        }
+        let Some(floor) = after.or_else(|| self.used.iter().min().copied()) else {
+            return Ok(None);
+        };
+        if let Some(ids) = wanted {
+            let bounds = std::iter::once(floor).chain(ids.iter().copied()).chain([before]);
+            let ascending = bounds.clone().zip(bounds.skip(1)).all(|(a, b)| a < b);
+            if ascending && !ids.iter().any(|id| self.used.contains(id)) {
+                self.used.extend(&ids);
+                return Ok(Some(ids));
+            }
+        }
+        let mut free = Vec::new();
+        let mut id = before;
+        // (each number passed over is one in use)
+        while free.len() < MOST_FREE {
+            id = match id.checked_sub(1) {
+                Some(id) if id > floor => id,
+                _ => break,
+            };
+            if !self.used.contains(&id) {
+                free.push(id);
+            }
+        }
+        free.reverse();
+        if let Some(former) = &self.former {
+            let had = former.all();
+            let never: Vec<i64> = free.iter().copied().filter(|id| !had.contains(id)).collect();
+            if never.len() >= count {
+                free = never;
+            }
+        }
+        if free.len() < count {
+            return Ok(None);
+        }
+        // spread out, which leaves room on both sides for what else was there
+        let parts = count.saturating_add(1);
+        let ids: Vec<i64> = (1..parts)
+            .filter_map(|k| free.get(k.checked_mul(free.len())?.checked_div(parts)?).copied())
+            .collect();
+        self.used.extend(&ids);
+        Ok(Some(ids))
     }
 
     /// Sets `col` of the base row `table[pos]` (no-op when equal) and marks the row changed.
@@ -411,6 +546,13 @@ impl<'b> Editor<'b> {
         }
         let mut by_table: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
         for (table, pos) in &self.deleted {
+            if let Some(former) = &self.former
+                && let Some((named, col)) = former::name_column(table)
+                && let Some(r) = self.base.rows(table).get(*pos).map(Row)
+                && let (Some(name), Some(id)) = (r.text(col), r.id())
+            {
+                former.note(named, name, id);
+            }
             by_table.entry(table.as_str()).or_default().insert(*pos);
         }
         for (table, positions) in by_table {
@@ -788,6 +930,7 @@ impl<'a> Differ<'a> {
             )));
         }
         let mut used = vec![false; old.len()];
+        let (mut ids, mut added) = (Vec::with_capacity(new.len()), Vec::new());
         for a in new {
             if a.name.is_empty() {
                 self.unsupported(object, "annotation with an empty name");
@@ -802,6 +945,10 @@ impl<'a> Differ<'a> {
                     if let Some(u) = used.get_mut(i) {
                         *u = true;
                     }
+                    let row = positions
+                        .get(i)
+                        .and_then(|&p| self.base.rows("Annotation").get(p));
+                    ids.push(row.and_then(|r| Row(r).id()));
                     if old.get(i).is_some_and(|o| o.value != a.value)
                         && let Some(&pos) = positions.get(i)
                     {
@@ -809,7 +956,18 @@ impl<'a> Differ<'a> {
                             .set("Annotation", pos, "Value", MetaValue::from(a.value.as_str()))?;
                     }
                 }
-                None => self.new_annotation(kind, id, a)?,
+                None => {
+                    added.push((ids.len(), a));
+                    ids.push(None);
+                }
+            }
+        }
+        if !added.is_empty() {
+            let ids = self.ed.places(&ids)?;
+            for (i, a) in added {
+                if let Some(&new_id) = ids.get(i) {
+                    self.new_annotation(new_id, kind, id, a);
+                }
             }
         }
         for (i, u) in used.iter().enumerate() {
@@ -820,8 +978,7 @@ impl<'a> Differ<'a> {
         Ok(())
     }
 
-    fn new_annotation(&mut self, kind: i64, object_id: i64, a: &Annotation) -> Result<(), Error> {
-        let id = self.ed.alloc_id()?;
+    fn new_annotation(&mut self, id: i64, kind: i64, object_id: i64, a: &Annotation) {
         let now = self.ed.now;
         self.ed.add(
             "Annotation",
@@ -834,7 +991,6 @@ impl<'a> Differ<'a> {
                 ("ModifiedTime", Cell::Engine(now.into())),
             ],
         );
-        Ok(())
     }
 
     fn new_annotations(
@@ -848,7 +1004,8 @@ impl<'a> Differ<'a> {
             if a.name.is_empty() {
                 self.unsupported(object, "annotation with an empty name");
             } else {
-                self.new_annotation(kind, object_id, a)?;
+                let id = self.ed.alloc_id()?;
+                self.new_annotation(id, kind, object_id, a);
             }
         }
         Ok(())
@@ -1161,7 +1318,8 @@ impl<'a> Differ<'a> {
             let Some(target) = find_name(&orig.tables, &t.name, |x| &x.name) else {
                 continue;
             };
-            for m in &t.measures {
+            let mut new = Vec::new();
+            for (i, m) in t.measures.iter().enumerate() {
                 let key = m.name.to_ascii_lowercase();
                 let known = m.name.trim().is_empty()
                     || added.contains(&key)
@@ -1173,10 +1331,42 @@ impl<'a> Differ<'a> {
                 if known {
                     continue;
                 }
-                let object = format!("measure '{}'[{}]", t.name, m.name);
-                let table_id = ix.tables.get(target).and_then(|t| t.at.id);
-                self.new_measure(t, m, table_id, &object)?;
+                new.push(i);
                 added.insert(key);
+            }
+            if new.is_empty() {
+                continue;
+            }
+            let at = ix.tables.get(target);
+            // the measures that were in the table already
+            let stored = |m: &Measure| {
+                let was = orig.tables.get(target)?.measures.iter();
+                let k = was.clone().position(|x| x.name.eq_ignore_ascii_case(&m.name));
+                let k = k.or_else(|| {
+                    let mut names = renamed.iter().filter(|((ti, _), _)| *ti == target);
+                    names
+                        .find(|(_, n)| n.eq_ignore_ascii_case(&m.name))
+                        .map(|((_, mi), _)| *mi)
+                })?;
+                at?.measures.get(k)?.id
+            };
+            // (one moved here keeps the number it had, wherever that puts it)
+            let list: Vec<(Option<i64>, &Measure)> = t
+                .measures
+                .iter()
+                .enumerate()
+                .map(|(i, m)| (stored(m), new.contains(&i), m))
+                .filter(|(id, new, _)| *new || id.is_some())
+                .map(|(id, _, m)| (id, m))
+                .collect();
+            let ids: Vec<Option<i64>> = list.iter().map(|(id, _)| *id).collect();
+            let names: Vec<&str> = list.iter().map(|(_, m)| m.name.as_str()).collect();
+            let ids = self.ed.places_of("Measure", &ids, &names)?;
+            for (id, (was, m)) in ids.into_iter().zip(list) {
+                if was.is_none() {
+                    let object = format!("measure '{}'[{}]", t.name, m.name);
+                    self.new_measure(id, t, m, at.and_then(|t| t.at.id), &object)?;
+                }
             }
         }
         Ok(added)
@@ -1244,7 +1434,8 @@ impl<'a> Differ<'a> {
                     None if added.contains(&m.name.to_ascii_lowercase()) => {}
                     None => {
                         let table_id = ix.tables.get(target).and_then(|t| t.at.id);
-                        self.new_measure(t, m, table_id, &object)?;
+                        let id = self.ed.alloc_id()?;
+                        self.new_measure(id, t, m, table_id, &object)?;
                     }
                 }
             }
@@ -1374,6 +1565,7 @@ impl<'a> Differ<'a> {
 
     fn new_measure(
         &mut self,
+        id: i64,
         t: &Table,
         m: &Measure,
         table_id: Option<i64>,
@@ -1387,7 +1579,6 @@ impl<'a> Differ<'a> {
             self.unsupported(object, "added to a table without an ID");
             return Ok(());
         };
-        let id = self.ed.alloc_id()?;
         let now = self.ed.now;
         let lineage = match &m.lineage_tag {
             Some(tag) => Cell::User(tag.as_str().into()),
@@ -1634,7 +1825,13 @@ impl<'a> Differ<'a> {
         let orig = self.orig;
         let ix = self.ix;
         let mut matched = vec![false; orig.roles.len()];
-        for r in &model.roles {
+        let stored = model.roles.iter().map(|r| {
+            let i = find_name(&orig.roles, &r.name, |x| &x.name)?;
+            ix.roles.get(i)?.at.id
+        });
+        let names: Vec<&str> = model.roles.iter().map(|r| r.name.as_str()).collect();
+        let ids = self.ed.places_of("Role", &stored.collect::<Vec<_>>(), &names)?;
+        for (r, id) in model.roles.iter().zip(ids) {
             let object = format!("role '{}'", r.name);
             match find_name(&orig.roles, &r.name, |x| &x.name) {
                 Some(i) if matched.get(i).copied().unwrap_or(true) => {
@@ -1648,7 +1845,7 @@ impl<'a> Differ<'a> {
                         self.role(o, r, at, &object)?;
                     }
                 }
-                None => self.new_role(r, &object)?,
+                None => self.new_role(id, r, &object)?,
             }
         }
         for (i, m) in matched.iter().enumerate() {
@@ -1736,7 +1933,12 @@ impl<'a> Differ<'a> {
         self.annotations(ot::ROLE, at.at.id, &o.annotations, &r.annotations, object)?;
 
         let mut matched = vec![false; o.table_permissions.len()];
-        for p in &r.table_permissions {
+        let stored = r.table_permissions.iter().map(|p| {
+            let i = find_name(&o.table_permissions, &p.table, |x| &x.table)?;
+            at.permissions.get(i)?.id
+        });
+        let ids = self.ed.places(&stored.collect::<Vec<_>>())?;
+        for (p, id) in r.table_permissions.iter().zip(ids) {
             let pobj = format!("{object} permission on '{}'", p.table);
             match find_name(&o.table_permissions, &p.table, |x| &x.table) {
                 Some(i) if matched.get(i).copied().unwrap_or(true) => {
@@ -1792,7 +1994,7 @@ impl<'a> Differ<'a> {
                     }
                 }
                 None => match at.at.id {
-                    Some(role_id) => self.new_permission(role_id, p, &pobj)?,
+                    Some(role_id) => self.new_permission(id, role_id, p, &pobj)?,
                     None => self.unsupported(pobj, "permission added to a role without an ID"),
                 },
             }
@@ -1805,7 +2007,7 @@ impl<'a> Differ<'a> {
         Ok(())
     }
 
-    fn new_role(&mut self, r: &Role, object: &str) -> Result<(), Error> {
+    fn new_role(&mut self, id: i64, r: &Role, object: &str) -> Result<(), Error> {
         if r.name.trim().is_empty() {
             self.unsupported(object, "role without a name");
             return Ok(());
@@ -1820,7 +2022,6 @@ impl<'a> Differ<'a> {
             self.unsupported(object, "role added to a model without an ID");
             return Ok(());
         };
-        let id = self.ed.alloc_id()?;
         let now = self.ed.now;
         let description = text(r.extra.get("description").and_then(Value::as_str));
         self.ed.add(
@@ -1848,13 +2049,15 @@ impl<'a> Differ<'a> {
             .insert_children(spec::ROLE_CHILDREN, &owner, &r.extra, false)?;
         for p in &r.table_permissions {
             let pobj = format!("{object} permission on '{}'", p.table);
-            self.new_permission(id, p, &pobj)?;
+            let pid = self.ed.alloc_id()?;
+            self.new_permission(pid, id, p, &pobj)?;
         }
         Ok(())
     }
 
     fn new_permission(
         &mut self,
+        id: i64,
         role_id: i64,
         p: &bicraft_model::TablePermission,
         object: &str,
@@ -1870,7 +2073,6 @@ impl<'a> Differ<'a> {
             self.unsupported(object, "permission on a table the model does not have");
             return Ok(());
         };
-        let id = self.ed.alloc_id()?;
         let now = self.ed.now;
         self.ed.add(
             "TablePermission",
@@ -2027,6 +2229,64 @@ fn metadata_permission(extra: &Properties) -> i64 {
 #[cfg(test)]
 mod unit {
     use super::*;
+
+    /// New objects before others take the free numbers there, none that a row in a table the base lacks
+    /// has, nor that of a row this edit deletes; without room, or with numbers not known, they go last.
+    #[test]
+    fn a_new_object_takes_a_free_number_between_its_neighbours() {
+        let mut t = MetadataTables::new();
+        for id in [1, 5, 9, 10, 14] {
+            t.push_row(
+                "Role",
+                MetaRow::from([("ID".to_string(), MetaValue::Integer(id))]),
+            );
+        }
+        let all: OtherIds<'_> = &|| Ok(vec![6, 13]);
+        let places = |others, list: &[Option<i64>]| {
+            let mut ed = Editor::new(&t, 0, others).unwrap();
+            ed.delete("Role", 2);
+            ed.places(list).unwrap()
+        };
+        let new = places(Some(all), &[Some(5), None, None, Some(9)]);
+        assert_eq!(new, [5, 7, 8, 9]);
+        let new = places(Some(all), &[None, Some(5), Some(10), None, Some(14), None]);
+        assert!(new.is_sorted(), "{new:?}");
+        assert!(![1, 9, 13].iter().any(|id| new.contains(id)), "{new:?}");
+        assert_eq!(places(Some(all), &[Some(9), None, Some(10)]), [9, 15, 10]);
+        assert_eq!(places(None, &[Some(5), None, Some(9)]), [5, 15, 9]);
+    }
+
+    /// Two objects side by side, removed by one save each and given back in either order.
+    #[test]
+    fn an_object_given_back_takes_the_number_it_had() {
+        let rows = |ids: &[(i64, &str)]| {
+            let mut t = MetadataTables::new();
+            for (id, name) in ids {
+                let id = ("ID".to_string(), MetaValue::Integer(*id));
+                t.push_row("Role", MetaRow::from([id, ("Name".to_string(), (*name).into())]));
+            }
+            t
+        };
+        let all: OtherIds<'_> = &|| Ok(Vec::new());
+        let ids = std::sync::Arc::new(FormerIds::default());
+        crate::with_former_ids(&ids, || {
+            let t = rows(&[(5, "A"), (6, "B"), (7, "C"), (8, "D")]);
+            let mut ed = Editor::new(&t, 0, Some(all)).unwrap();
+            ed.delete("Role", 1);
+            ed.delete("Role", 2);
+            ed.finish().unwrap();
+            let t = rows(&[(5, "A"), (8, "D")]);
+            for (name, id) in [("B", 6), ("c", 7)] {
+                let mut ed = Editor::new(&t, 0, Some(all)).unwrap();
+                let list = [Some(5), None, Some(8)];
+                assert_eq!(
+                    ed.places_of("Role", &list, &["A", name, "D"]).unwrap(),
+                    [5, id, 8]
+                );
+            }
+        });
+        assert!(former::here().is_none());
+    }
 
     #[test]
     fn literal_types() {

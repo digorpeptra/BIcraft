@@ -2,7 +2,8 @@
 
 Status: implemented 2026-12-13 (G21) from the sources below, and tested against the scripted HTTP server of
 `crates/clickhouse/src/fake.rs`; run against a real ClickHouse 26.12.5.12 (the public container image, plain
-HTTP) since 2026-12-23 (G482, *Tested*). ClickHouse Cloud was not reached.
+HTTP) since 2026-12-23 (G482, *Tested*), and 26.12.13.5 since 2027-01-01. ClickHouse Cloud was not reached. Each statement has a `query_id` of its own, by which one
+nobody waits for is stopped (`KILL QUERY`): the server goes on with a statement whose client has gone.
 `ClickHouse.Database(server, port [, database [, options]])` in BIcraft's Power Query evaluator,
 over ClickHouse's HTTP interface, HTTPS unless the caller turns encryption off, signing in with a
 user name and password. Opt-in like the other database connectors ([data-sources.md](data-sources.md),
@@ -147,6 +148,10 @@ same call) and DirectQuery's grouped query are written in ClickHouse's SQL (`sql
   near the bounds, which the engine answers from the rows (since 2026-12-24, G612).
 - **Wide sums** (since 2026-12-24, G612): `sum` of a `Decimal(38, s)` or a `UInt64` wraps past the digits of its type,
   without an error (observed): a decimal is multiplied by `toDecimal256(1, 0)` first, so the sum has 76 digits.
+- **Conditions of a row expression** (since 2026-12-31, G612): products, sums and negations of whole numbers wrap past 64 bits, so
+  a condition computes them in `Int256` (`CAST(c AS Nullable(Int256))`): `toInt64(9223372036854775807) * 2 > 5` is false (observed, 26.12.1).
+- **Decimal keys** are joined as `toDecimal256(key, 38)` on both sides (since 2026-12-31, G482): two scales are brought to one
+  type otherwise, an error (code 407) for a value it does not hold (observed, 26.12.1).
 - **`max`** passes `NaN` over (observed): a `Float64`'s is `CASE WHEN max(isNaN(c)) = 1 THEN nan ELSE max(c) END`, by which
   DirectQuery knows to read the rows.
 - **Joins** of a `Float64` key with an `Int64` or `Decimal` one are not folded (code 386, observed). Without keys, a grouped query adds `HAVING
@@ -177,6 +182,9 @@ most 1 024 characters without control characters. It is never written, logged or
 levels and Data source settings use the kind `clickhouse`, keyed by the same host.
 
 ## Tested
+
+On 2026-12-31 the random models, queries, visuals and roles were asked again of the engine of ClickHouse 26.12.1 (the `chdb` package, behind
+a small HTTP front that takes the server's requests).
 
 Against a real server (2026-12-23, ClickHouse 26.12.5.12), when `BICRAFT_CLICKHOUSE_TEST_SERVER`, `_USER`
 and `_PASSWORD` are set: random folded queries over difficult tables give what they give over the rows

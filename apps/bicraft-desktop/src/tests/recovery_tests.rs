@@ -1,4 +1,4 @@
-//! Auto-recovery in the desktop shell (docs/recovery.md): edits journaled by the window's own
+//! Auto-recovery in the desktop shell (docs/dev/recovery.md): edits journaled by the window's own
 //! engine source, a crash (the session dropped without a save), the start screen listing the
 //! file, and the prompt recovering the edits after the file is opened again.
 

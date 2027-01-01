@@ -190,4 +190,11 @@ fn the_note_of_a_direct_query_page_says_when_its_rows_were_read() {
     l.snap = std::sync::Arc::new(snap);
     let note = crate::storage_ui::live_note(h.state()).unwrap();
     assert!(note.ends_with("(2026-12-28 09:41 UTC)"), "{note}");
+    // and how often the page asks again by itself
+    let l = h.state_mut().loaded.as_mut().unwrap();
+    let mut snap = (*l.snap).clone();
+    snap["report"]["pages"][page]["live_refresh"] = json!(30);
+    l.snap = std::sync::Arc::new(snap);
+    let note = crate::storage_ui::live_note(h.state()).unwrap();
+    assert!(note.contains("09:41 UTC") && note.contains("30 s"), "{note}");
 }

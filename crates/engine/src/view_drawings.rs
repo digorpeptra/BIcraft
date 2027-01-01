@@ -1,5 +1,5 @@
 //! BIcraft's own visuals and the maps in the live viewer's HTML page (`bicraft-cli view`,
-//! docs/view-snapshot.md "BIcraft visuals"): the page draws none of them itself (a map's countries,
+//! docs/dev/interface.md "The older HTML page"): the page draws none of them itself (a map's countries,
 //! regions and towns alone are more bytes than its picture), so the publisher adds to each one
 //! of the snapshot a `drawing`: the renderer's image of the visual (a PNG served at
 //! `/api/asset/<id>`, drawn as `report.render` and the app draw it, with its selection dimmed)
@@ -10,7 +10,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use bicraft_render::hits::Hit;
 use bicraft_render::{FontBook, RenderOptions};
 use serde_json::{Value, json};
 
@@ -18,8 +17,8 @@ use crate::images::SnapshotAsset;
 
 /// Most visuals drawn for one snapshot; the rest keep the viewer's placeholder.
 pub const MAX_DRAWINGS: usize = 64;
-/// Most hit regions sent for one visual.
-const MAX_VISUAL_HITS: usize = 5_000;
+/// Most hit regions sent for one visual: a scatter chart's points, and the words under it.
+const MAX_VISUAL_HITS: usize = bicraft_render::crowd::MANY + 10;
 /// Device pixels per report pixel of the images (sharp when the page is zoomed in).
 const SCALE: f32 = 2.0;
 /// The largest visual drawn, in report pixels.
@@ -39,10 +38,19 @@ pub(crate) fn with_fonts<T>(f: impl FnOnce(&FontBook) -> T) -> T {
 /// The types drawn by the renderer besides BIcraft's: the maps, and the Gantt chart.
 const PICTURES: [&str; 5] = ["map", "filledMap", "shapeMap", "azureMap", "ganttChart"];
 
-/// Whether the page shows a snapshot visual as a picture: a map, a Gantt, or one of BIcraft's.
+/// Whether the page shows a snapshot visual as a picture: a map, a Gantt, a scatter chart of many points, or one
+/// of BIcraft's.
 fn is_left(v: &Value) -> bool {
+    // (a scatter chart of more points than the page draws one by one: `scatterChart` in page.html)
+    let rows = v
+        .pointer("/data/rows")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let many = rows > bicraft_render::crowd::USUAL || v.pointer("/data/scatter").is_some();
     v.get("type").and_then(Value::as_str).is_some_and(|t| {
-        PICTURES.iter().any(|m| m.eq_ignore_ascii_case(t)) || crate::builtin_visuals::find(t).is_some()
+        (many && t.eq_ignore_ascii_case("scatterChart"))
+            || PICTURES.iter().any(|m| m.eq_ignore_ascii_case(t))
+            || crate::builtin_visuals::find(t).is_some()
     })
 }
 
@@ -129,10 +137,8 @@ pub fn add_drawings(snap: &mut Value, assets: &HashMap<String, Arc<[u8]>>) -> Ve
             continue;
         }
         let id = crate::images::asset_id(&img.png);
-        let hits: Vec<Value> = img
-            .hits
-            .iter()
-            .filter_map(Hit::to_json)
+        let hits: Vec<Value> = bicraft_render::hits::list_json(&img.hits)
+            .map(|(j, _)| j)
             .take(MAX_VISUAL_HITS)
             .collect();
         let mut drawing = json!({

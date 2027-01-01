@@ -62,7 +62,7 @@ objects' property names in the order they first appear, untyped.
 | `integer` | `Int64.Type` | JSON numbers that fit 64 bits |
 | `number` | number | JSON numbers |
 | `boolean` | logical | JSON logicals |
-| `datetime` | datetime | ISO 8601 text, on UTC's clock, to the millisecond (a value without offset is read as UTC) |
+| `datetime` | datetime | ISO 8601 text, on UTC's clock, to 100 ns (a value without offset is read as UTC) |
 | `object`, another or none | any | objects as records, arrays as lists, scalars as themselves, at most 64 levels |
 
 `null` is `null` in every column; any other value that does not match its column's type is a
@@ -105,7 +105,7 @@ named `AzureResourceGraph` (privacy levels key it `azureresourcegraph`). Its tok
 2. the organizational sign-in `source.sign_in {kind: resourcegraph}` (no `server`, `account` or
    `url`), whose access token's scope defaults to Azure Resource Manager's,
    `https://management.azure.com/.default` (the endpoint's own URL when
-   `BICRAFT_RESOURCE_GRAPH_ENDPOINT` names another cloud), renewed when due ([sign-in](../sign-in.md));
+   `BICRAFT_RESOURCE_GRAPH_ENDPOINT` names another cloud), renewed when due ([sign-in](../dev/sign-in.md));
 3. `BICRAFT_RESOURCE_GRAPH_TOKEN`.
 
 `BICRAFT_RESOURCE_GRAPH_ENDPOINT` (default `https://management.azure.com`),

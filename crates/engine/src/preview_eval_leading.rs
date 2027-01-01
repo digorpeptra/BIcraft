@@ -1,5 +1,5 @@
 //! `TOPN` over a grouping in the order of its own columns: the first groups are read from the rows
-//! that can hold them (`docs/storage-engine.md`, "The first rows of many groups").
+//! that can hold them (`docs/dev/engine.md`, "Lists of rows").
 //! Role: group table row (fast-path)
 //!
 //! A table visual by two columns of many values asks for its first 502 rows, and its grouping has a
@@ -620,7 +620,7 @@ impl Engine<'_, '_> {
             }
             let n = n.min(rows);
             groups = groups.saturating_mul(n);
-            let own = fc.on_table(t);
+            let own = self.on_its_own(fc, t);
             if (cols.len() > 1 || !own.filters.is_empty()) && rows <= SMALL_TABLE {
                 small.push((own, t, cols, n));
             }
@@ -775,8 +775,8 @@ impl Engine<'_, '_> {
     }
 
     /// How the first `take` rows of `g`, in `fc`, from the largest `agg(v)`, are read by the values of one of its columns, that of the most
-    /// values: `agg(v)` of a group is no more than that of the rows that have the group's value there. The parts, and these
-    /// rows. `None`: it may be more, or the whole costs as little.
+    /// values: `agg(v)` of a group is no more than that of the rows that have the group's value there, or than the greatest `v` of
+    /// these for an average ([`bound_of`]). The parts, and these rows. `None`: it may be more, or the whole costs as little.
     pub(super) fn cut_by_value(
         &mut self,
         g: Grouping<'_>,
@@ -824,6 +824,12 @@ impl Engine<'_, '_> {
         let bounded = match agg {
             Agg::CountRows | Agg::Count => true,
             Agg::Sum => self.col(v)?.only_numbers() && span(&*self.col(v)?).0 >= 0.0,
+            // (the values of some rows are among those of more)
+            Agg::Distinct | Agg::DistinctNoBlank => true,
+            Agg::Avg | Agg::Min | Agg::Max => {
+                let (least, most) = span(&*self.col(v)?);
+                self.col(v)?.only_numbers() && least.is_finite() && most.is_finite()
+            }
             _ => false,
         };
         if !bounded {
@@ -895,7 +901,8 @@ impl Engine<'_, '_> {
                 }
                 continue;
             }
-            let list = self.listing(true, |eng| eng.combos_storage(&fc.on_table(*t), *t, cols))?;
+            let own = self.on_its_own(fc, *t);
+            let list = self.listing(true, |eng| eng.combos_storage(&own, *t, cols))?;
             let Some(list) = list else {
                 return Ok(None);
             };
@@ -1187,6 +1194,14 @@ impl Engine<'_, '_> {
                     self.is_told(c, env, names, d)?
                         && self.none_fails(rest.iter().map(Option::as_ref), env, names, d)?
                 }
+                ("SWITCH", [Some(of), rest @ ..]) => {
+                    self.switch_is_told(of, rest, env, names, d)?
+                        && self.none_fails(switched(rest).map(Option::as_ref), env, names, d)?
+                }
+                ("ABS" | "INT", [Some(x)]) => self.errs_nowhere(x, env, names, d)?,
+                ("ROUND" | "ROUNDUP" | "ROUNDDOWN", [Some(x), Some(Expr::Number { text, .. })]) => {
+                    text.len() == 1 && self.errs_nowhere(x, env, names, d)?
+                }
                 ("CALCULATE", [Some(x), filters @ ..]) => {
                     filters
                         .iter()
@@ -1212,6 +1227,89 @@ impl Engine<'_, '_> {
             },
             _ => false,
         })
+    }
+
+    /// [`Engine::errs_nowhere`] of a value that is shown, a number or a text: one that a condition tells among several is an error in
+    /// no group either.
+    pub(super) fn shows_no_error(
+        &mut self,
+        e: &Expr,
+        env: &Env,
+        names: &mut Vec<String>,
+        depth: usize,
+    ) -> Result<bool, Fail> {
+        if depth > MAX_EXPR_DEPTH {
+            return Ok(false);
+        }
+        let d = depth.saturating_add(1);
+        if self.errs_nowhere(e, env, names, depth)? {
+            return Ok(true);
+        }
+        let mut each = |eng: &mut Self, all: &mut dyn Iterator<Item = &Option<Expr>>| -> Result<bool, Fail> {
+            for x in all {
+                match x {
+                    Some(x) if eng.shows_no_error(x, env, names, d)? => {}
+                    _ => return Ok(false),
+                }
+            }
+            Ok(true)
+        };
+        Ok(match e {
+            Expr::Str { .. } => true,
+            Expr::Column {
+                table,
+                name,
+                variation: None,
+                ..
+            } => {
+                let def = self.measure_def(table.as_deref(), name);
+                match def.as_ref().and_then(|d| d.expr.as_ref()) {
+                    Some(b) => self.shows_no_error(b, &Env::new(), &mut Vec::new(), d)?,
+                    None => false,
+                }
+            }
+            Expr::Call { name, args, .. } => match (name.to_ascii_uppercase().as_str(), args.as_slice()) {
+                ("IF", [Some(c), rest @ ..]) if matches!(rest.len(), 1 | 2) => {
+                    each(self, &mut rest.iter())? && self.is_told(c, env, names, d)?
+                }
+                ("SWITCH", [Some(of), rest @ ..]) => {
+                    each(self, &mut switched(rest))? && self.switch_is_told(of, rest, env, names, d)?
+                }
+                _ => false,
+            },
+            _ => false,
+        })
+    }
+
+    /// Whether which of the results of `SWITCH(of, rest…)` is taken is told in every group: conditions beside `TRUE()`, or numbers beside
+    /// a number that never fails.
+    fn switch_is_told(
+        &mut self,
+        of: &Expr,
+        rest: &[Option<Expr>],
+        env: &Env,
+        names: &mut Vec<String>,
+        depth: usize,
+    ) -> Result<bool, Fail> {
+        let conditions = match of {
+            Expr::Bool { value, .. } => *value,
+            Expr::Call { name, args, .. } => name.eq_ignore_ascii_case("TRUE") && args.is_empty(),
+            _ => false,
+        };
+        if rest.len() < 2 || !conditions && !self.errs_nowhere(of, env, names, depth)? {
+            return Ok(false);
+        }
+        for [case, _] in rest.as_chunks::<2>().0 {
+            let told = match case.as_ref() {
+                Some(c) if conditions => self.is_told(c, env, names, depth)?,
+                Some(Expr::Number { .. }) => true,
+                _ => false,
+            };
+            if !told {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn none_fails<'e>(
@@ -2186,3 +2284,21 @@ thread_local! {
 
 #[path = "preview_eval_leading_shown.rs"]
 pub(super) mod shown;
+
+/// What bounds the value `agg` of some rows, asked of more of them.
+pub(super) fn bound_of(agg: Agg) -> Agg {
+    match agg {
+        Agg::Avg | Agg::Min => Agg::Max,
+        agg => agg,
+    }
+}
+
+/// The results of a `SWITCH`, from the arguments after its first one: the second of each pair, and the one of no pair.
+fn switched(rest: &[Option<Expr>]) -> impl Iterator<Item = &Option<Expr>> {
+    let last = rest.len().saturating_sub(1);
+    let alone = !rest.len().is_multiple_of(2);
+    (0usize..)
+        .zip(rest)
+        .filter(move |(i, _)| !i.is_multiple_of(2) || alone && *i == last)
+        .map(|(_, x)| x)
+}

@@ -339,7 +339,7 @@ fn packed(expr: &str, opts: &SourceOptions, columns: Option<&[Column]>, taken: &
                 Error::LimitExceeded("stopped".into())
             })
         };
-        load_m_chunks(expr, opts, &mut sink)
+        fast_chunks(expr, opts, &mut sink)
     };
     if let (Err(Error::LimitExceeded(stop)), Some(e)) = (&outcome, failed)
         && stop == "stopped"
@@ -850,7 +850,9 @@ fn files_combined_and_packed_are_those_read_value_by_value() {
         };
         let mut steps = Vec::new();
         let mut paths = Vec::new();
-        for k in 0..1 + r.below(4) {
+        // (short ones are read side by side)
+        let files = r.pick(&[4, 12]);
+        for k in 0..1 + r.below(files) {
             let rows = r.pick(&[0usize, 1, 9, 70, 300]);
             let mut own = names.clone();
             if r.chance(4) {

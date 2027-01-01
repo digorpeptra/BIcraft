@@ -5,9 +5,10 @@
 
 import { Out, PAD, axisInk, cellLabel, cellNum, cellText, dressed, est, fmtFixed, gridLine, highlighted, hlNum, langOf, legend, legendAside, legendFoot, legendRow, legendPlace, legendTitle, line, lookOfInput, namesOf, pctLabel, optBool, optColor, optEnum, optNum, optionsOf, otherInk, outlined, placesOf, plotBack, rowsOf, shownOr, text, textIn, titleAbove, titleBelow, titleRow } from "./kit";
 import { color, dim, ledBy, minimal, onColor, part, pushCard, textW, tile, valueWeight } from "./runtime/style";
+import { marked } from "./runtime/marks";
 import { inked } from "./runtime/contrast";
 import { rowColorIn } from "./runtime/fills";
-import { Cut, MAX_ROWS, cut, nothing } from "./runtime/cuts";
+import { Cut, MAX_ROWS, cut, nothing, sums } from "./runtime/cuts";
 import { wrapped } from "./runtime/clear";
 import { every, titled } from "./runtime/room";
 import { word } from "./runtime/strings";
@@ -95,6 +96,7 @@ export function layoutMekko(input: any, w: number, h: number): Out {
         }
     }
     cut(cuts, "Negative values not drawn: {0}", negative);
+    sums(cuts, input, rows.length > 1);
     if (!cell.some((c) => c.some((v) => v > 0))) {
         nothing(cuts, any);
         return out;
@@ -154,6 +156,7 @@ export function layoutMekko(input: any, w: number, h: number): Out {
     if (pw < 8 || ph < 8) {
         return out;
     }
+    out.chart = [x0, y0, pw, ph];
     plotBack(p, o, x0, y0, pw, ph);
     const axis = axisInk(o, k);
     const step = every(5, ph / 4, ty.set.size + 1);
@@ -209,7 +212,7 @@ export function layoutMekko(input: any, w: number, h: number): Out {
                 // a colour from a measure on the segment's first row, else its series'
                 const fx = rowColorIn(fills, "colors.default", row);
                 const ink = fx !== null ? fx : colors[si];
-                const seg = outlined(tile(k, x, base - sh, inner, sh - g, ink, 0, true), o, k);
+                const seg = outlined(marked(tile(k, x, base - sh, inner, sh - g, ink, 0, true), "tile"), o, k);
                 const top = seg.grad ? seg.grad : ink;
                 p.push(lit ? inked(dim(seg), "empty") : inked(seg, "hatch", si));
                 // its highlighted part from its foot, over the dimmed segment
@@ -217,7 +220,7 @@ export function layoutMekko(input: any, w: number, h: number): Out {
                 if (hv !== null) {
                     const hp = ((sh - g) * hv) / v;
                     out.hits.push(Object.assign({ row, prim: p.length, category: ci, series: si, share }, more));
-                    p.push(inked(tile(k, x, base - g - hp, inner, hp, ink, 0, true), "hatch", si));
+                    p.push(inked(marked(tile(k, x, base - g - hp, inner, hp, ink, 0, true), "tile"), "hatch", si));
                 }
                 if (showLabels) {
                     const label = pctLabel(share * 100, dec, lang);

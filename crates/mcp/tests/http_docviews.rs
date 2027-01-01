@@ -1,5 +1,5 @@
-//! Document views of `bicraft-cli serve` over real sockets (docs/mcp.md, "Document views";
-//! docs/webui.md, "Document tabs"): each browser tab's private session on its own workspace
+//! Document views of `bicraft-cli serve` over real sockets (docs/dev/mcp.md, "Document views";
+//! docs/dev/interface.md, "Document tabs in the browser"): each browser tab's private session on its own workspace
 //! file, edited side by side; the per-file save check; the caps per user and per workspace, the
 //! memory check, idle expiry, closing; readers' read-only views; the workspace's own session
 //! unchanged for existing MCP clients.
@@ -10,7 +10,7 @@ mod tempdir;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bicraft_auth::tokens::{self, entry_json};
 use bicraft_auth::{Access, AuthConfig, Authenticator, Grant};
@@ -647,7 +647,8 @@ fn idle_document_views_expire() {
     drop(es);
 }
 
-/// A page that goes away releases its tabs' views (the browser app's `pagehide`, docs/webui.md):
+/// A page that goes away releases its tabs' views (the browser app's `pagehide`, docs/dev/interface.md, "Document
+/// tabs in the browser"):
 /// the release, sent as the browser sends it while the tab's event stream is still open, drops
 /// the view at once, long before the idle time, and ends its stream; only the view's own
 /// identity, with its token, can release it.
@@ -804,6 +805,116 @@ fn told(addr: SocketAddr, auth: &str, v: &View, act: impl FnOnce()) -> bool {
     events(2)
 }
 
+/// The events of the stream of view `v`, each as its data, until `until` says that is enough (or five
+/// seconds without a word, or twenty in all).
+fn heard(
+    addr: SocketAddr,
+    v: &View,
+    until: impl Fn(&[Value]) -> bool,
+    mut act: impl FnMut(usize),
+) -> Vec<Value> {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let ask = format!(
+        "GET /w/a/view/api/events?v={} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        v.vid
+    );
+    s.write_all(ask.as_bytes()).unwrap();
+    let (mut got, mut events) = (String::new(), Vec::new());
+    let mut buf = [0u8; 4096];
+    let end = Instant::now() + Duration::from_secs(20);
+    while !until(&events) && Instant::now() < end {
+        match s.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(k) => got.push_str(&String::from_utf8_lossy(&buf[..k])),
+        }
+        let all: Vec<Value> = got
+            .split("\n\n")
+            .filter_map(|e| e.split_once("data: ")?.1.parse().ok())
+            .collect();
+        for n in events.len()..all.len() {
+            act(n);
+        }
+        events = all;
+    }
+    events
+}
+
+/// A window holds one event stream, the shown document's: it names the documents behind whose file
+/// somebody saved, until they were read again; never those of another window, nor for a save of a file
+/// they do not show.
+#[test]
+fn the_shown_documents_stream_names_those_behind_whose_file_was_saved() {
+    let dir = workspace("docviews-behind");
+    let server = start(&dir, HttpConfig::default());
+    let a = server.addr();
+    let page = || {
+        let r = request(a, "GET", "/w/a/view/?ui=html", "", b"");
+        let html = r.text();
+        let at = "bicraft-view-id\" content=\"";
+        html[html.find(at).unwrap() + at.len()..][..32].to_string()
+    };
+    let within = |page: &str, file: &str| {
+        let body = json!({"file": file}).to_string();
+        let to = format!("/w/a/view/api/session?v={page}");
+        let j = request(
+            a,
+            "POST",
+            &to,
+            "Content-Type: application/json\r\n",
+            body.as_bytes(),
+        )
+        .json();
+        View {
+            vid: j["view"].as_str().unwrap().to_string(),
+            token: j["token"].as_str().unwrap().to_string(),
+        }
+    };
+    let (mine, other) = (page(), page());
+    let (shown, behind) = (within(&mine, "one.bim"), within(&mine, "two.bim"));
+    let elsewhere = within(&other, "two.bim");
+    for v in [&shown, &behind, &elsewhere] {
+        assert_eq!(state(a, "", v).status, 200);
+    }
+    let names = |e: &Value| e["behind"].to_string().contains(&behind.vid);
+    // a save of the shown document's own file is no news for the one behind
+    let events = heard(
+        a,
+        &shown,
+        |e| e.len() >= 2,
+        |n| {
+            if n == 0 {
+                add_measure(a, "", &shown, "Mine");
+                ok(on_view(a, "", &shown, "file.save", json!({})));
+            }
+        },
+    );
+    assert!(events.len() >= 2 && !events.iter().any(names), "{events:?}");
+    let events = heard(
+        a,
+        &shown,
+        |e| e.iter().any(names),
+        |n| {
+            if n == 0 {
+                add_measure(a, "", &elsewhere, "Theirs");
+                ok(on_view(a, "", &elsewhere, "file.save", json!({})));
+            }
+        },
+    );
+    assert!(events.iter().any(names), "{events:?}");
+    let all = json!(events).to_string();
+    assert!(
+        !all.contains(&elsewhere.vid) && !all.contains(&shown.vid),
+        "{all}"
+    );
+    // read again, it is news no more; one that was saved while no stream was open is told by the next
+    assert_eq!(state(a, "", &behind).status, 200);
+    assert!(!heard(a, &shown, |e| !e.is_empty(), |_| {}).iter().any(names));
+    add_measure(a, "", &elsewhere, "Again");
+    ok(on_view(a, "", &elsewhere, "file.save", json!({})));
+    assert!(heard(a, &shown, |e| !e.is_empty(), |_| {}).iter().any(names));
+}
+
 /// The rows a view's refresh writes, or a view removes, are the file's: the pages of the others who
 /// read it hear of it, as of a save.
 #[test]
@@ -947,6 +1058,26 @@ fn an_upload_merges_into_a_view_with_unsaved_edits() {
     ok(on_view(a, "", &v, "file.save", json!({})));
     let disk = on_disk(&dir, "one.bim");
     assert!(disk.contains("Mean Price") && disk.contains("Kept Two"), "{disk}");
+}
+
+/// The text of a query tab, which the file cannot keep, goes with the view to the uploaded file; told not to merge, the upload is
+/// refused for it as for an edit.
+#[test]
+fn an_upload_keeps_the_unsaved_tabs_of_a_view() {
+    let dir = workspace("docviews-tabs");
+    let server = start(&dir, HttpConfig::default());
+    let a = server.addr();
+    let v = view(a, "", "one.bim");
+    let tabs = json!({"tabs": [{"name": "Mine", "text": "EVALUATE {42}"}]});
+    ok(on_view(a, "", &v, "dax.set_queries", tabs));
+    let new = MODEL.replace("Avg Price", "Mean Price");
+    let refused = upload(a, "one.bim", "X-Bicraft-Merge: F\r\n", &new);
+    assert_eq!(refused.status, 409, "{}", refused.text());
+    let r = upload(a, "one.bim", "", &new);
+    assert_eq!(r.status, 200, "{}", r.text());
+    let kept = ok(on_view(a, "", &v, "dax.queries", json!({})));
+    assert_eq!(kept["tabs"][0]["text"], "EVALUATE {42}", "{kept}");
+    assert!(state(a, "", &v).text().contains("Mean Price"));
 }
 
 /// A replay that fails stops at that edit: the earlier ones stay applied, the answer names

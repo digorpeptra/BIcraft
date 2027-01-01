@@ -1,5 +1,5 @@
 //! Create function tied to its sample query, as Power BI Desktop 2.161.851.0 (Store) writes it
-//! (gap G190; docs/formats/data-sources.md, *Create function*; corpus
+//! (gap G190; docs/formats/model-objects.md, *Power Query: Create function*; corpus
 //! `crates/engine/tests/desktop/pq_g67.json`).
 //! Role: create m-expression query parameter
 //!

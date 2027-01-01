@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "note": "Queries checked on both engines for the same results (docs/benchmarks.md, section \"The DAX engine bench\"). Model measures: xtask/src/engine_bench.rs (MEASURES). Every query has a full ORDER BY, or a single row, so both engines return the rows in the same order. Kinds are the visual each query stands for.",
+  "note": "Queries checked on both engines for the same results (docs/dev/benches.md, section \"The DAX engine bench\"). Model measures: xtask/src/engine_bench.rs (MEASURES). Every query has a full ORDER BY, or a single row, so both engines return the rows in the same order. Kinds are the visual each query stands for.",
   "queries": [
     {"id": "Q01", "kind": "card", "title": "Total ROW(SUM)", "dax": "EVALUATE ROW(\"CA\", [CA])"},
     {"id": "Q02", "kind": "card", "title": "Three totals and COUNTROWS", "dax": "EVALUATE ROW(\"CA\", [CA], \"Qte\", [Qte], \"Lignes\", COUNTROWS(Ventes))"},
