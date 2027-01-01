@@ -69,7 +69,7 @@ A SQL error is told at once. After the first rows, a failure is an error: rows n
 - **A refused link** (HTTP 4xx) is asked again, twice at most for a file; HTTP 408, 429 and 5xx, and a broken connection, are tried again
   as the API's own requests are.
 - **Four files at a time**, handed over in the order of the rows. At most eight are held, and 128 MiB of them by the manifest's sizes (one
-  larger file goes alone); a file is at most 512 MiB. Each is decoded into columns on the thread that fetched it, no row being made.
+  larger file goes alone); a file is at most 512 MiB. An Arrow file is decoded into columns on the thread that fetched it, no row being made; a JSON one is read there too, and its rows are handed over when its turn comes.
 - **No row may be missing**: each file must have the rows its chunk announces, and all together the total.
 - The files must be read within an hour of the statement's success, the time Databricks keeps them.
 
@@ -82,7 +82,7 @@ A SQL error is told at once. After the first rows, a failure is an error: rows n
 | `DOUBLE` | 64-bit float | exact |
 | `DECIMAL(p,s)` | Decimal, 32 to 128 bits | every digit, `s` decimal places |
 | `DATE` | Date | years 0 to 9999, else an error, as for a JSON text |
-| `TIMESTAMP`, `TIMESTAMP_NTZ` | Timestamp, any unit | cut to the millisecond; UTC when it has a zone |
+| `TIMESTAMP`, `TIMESTAMP_NTZ` | Timestamp, any unit | cut to 100 ns; UTC when it has a zone |
 | `BINARY` | Binary | |
 | `VOID` | Null | blank |
 

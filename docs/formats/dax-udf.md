@@ -126,7 +126,7 @@ Names keep their scopes in the expansion. A variable of the body that has a para
 it from the end of its own definition to the end of its block: `(t) => VAR t = 2 RETURN t` is 2,
 and the `t` in `VAR t = t + 1` is the parameter. An `expr` argument means what it means at the call:
 a variable of the body whose name it reads is renamed in the expansion. The body's table names are
-the model's: a variable of the caller that has one of those names is renamed too. Expansion stops after 32 nested rounds
+the model's: a variable of the caller that has one of those names is renamed too. Expansion stops after 128 nested rounds
 and at 4 MiB of text.
 
 ## Doc comments

@@ -416,6 +416,10 @@ pub fn table<'a>(
                 "the same again",
                 "the first of other columns",
             ]) {
+                // (a file opened for one question alone is asked no other)
+                if part == "other" && asked(1).next().is_none() {
+                    continue;
+                }
                 let mut sums = vec![(0.0, 0usize); names.len()];
                 for q in asked(i) {
                     let times: Result<Vec<Option<f64>>, String> =
@@ -508,5 +512,30 @@ mod tests {
         other["duckdb"]["answer"] = json!("different");
         assert!(time_of(&other, "duckdb", "first").is_err());
         assert!(time_of(&systems, "polars", "first").is_err());
+    }
+
+    /// With one question for each file, no line says a time of other columns: there is none.
+    #[test]
+    fn a_file_opened_for_one_question_has_no_time_of_other_columns() {
+        let said = summed(&[run(0, 1.0)]);
+        let names = LINES.map(|l| (l.0.to_string(), said.clone()));
+        let q = json!({"id": "k O1", "systems": Value::Object(names.into_iter().collect())});
+        let written = |questions: Value| {
+            let models = [json!({"cold": {"queries": questions}})];
+            let mut md = String::new();
+            table(
+                &mut md,
+                std::iter::once(("s", models.as_slice())),
+                &json!({}),
+                30.0,
+            );
+            md
+        };
+        let (one, three) = (written(json!([q])), written(json!([q, q, q])));
+        assert!(
+            one.contains("the same again") && !one.contains("the first of other columns"),
+            "{one}"
+        );
+        assert!(three.contains("the first of other columns"), "{three}");
     }
 }

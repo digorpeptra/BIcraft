@@ -143,3 +143,32 @@ fn a_text_is_found_by_its_bytes_as_by_comparing_each() {
     assert_eq!(TextStorage::for_culture("fr-FR", false).by_bytes(), None);
     assert_eq!(TextStorage::for_culture("en-US", true).by_bytes(), None);
 }
+
+/// Texts compared with a few where they are, as a language tells them apart, are those the comparison of each finds.
+#[test]
+fn a_few_texts_are_told_among_all_as_by_comparing_each() {
+    let texts: Vec<CellValue> = (0..3_000)
+        .map(|i| match i % 5 {
+            0 => CellValue::Null,
+            1 => CellValue::Text(format!("É{i}")),
+            2 => CellValue::Text(format!("iI{i}")),
+            _ => CellValue::Text(format!("Id-{i}")),
+        })
+        .collect();
+    let told = TOLD_IN_PLACE.with(std::cell::Cell::get);
+    for culture in ["en-US", "fr-FR", "tr-TR"] {
+        let keys = TextStorage::for_culture(culture, false);
+        let d =
+            ColData::of_loaded(bicraft_vertipaq::CodedColumn::from_values(texts.clone()).unwrap()).unwrap();
+        let wanted = ["é11", "ii7", "ID-23", "ıı12", "nobody"].map(|t| V::Text(t.into()));
+        let p = P::In(Box::new(P::Col), wanted.to_vec(), Some(keys));
+        let got = allowed(&p, &d).unwrap();
+        let one = |code: usize| d.values.with(code, |v| p.holds(0, &V::of_cell(v)).unwrap());
+        let want: Vec<bool> = (0..d.values.len())
+            .map(|c| !d.values.is_blank(c) && one(c))
+            .collect();
+        assert_eq!(got, want, "{culture}");
+        assert!(got.iter().filter(|kept| **kept).count() >= 1, "{culture}");
+    }
+    assert_eq!(TOLD_IN_PLACE.with(std::cell::Cell::get) - told, 3);
+}

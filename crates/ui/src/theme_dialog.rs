@@ -22,6 +22,8 @@ use crate::widgets::{self, Why};
 
 /// The command Apply runs (and whose button opens the dialog).
 pub const COMMAND: &str = "theme.customize";
+/// The selected visual's formatting, put in the theme for its type.
+const FROM_VISUAL: &str = "theme.from_visual";
 /// Theme colours shown before More colours.
 const FIRST_COLORS: usize = 8;
 /// Most theme colours the dialog edits (the engine takes up to 200).
@@ -750,6 +752,7 @@ pub fn pane(app: &mut App, ui: &mut Ui) {
     let problems = d.problems(l);
     let call = d.apply_call();
     let (mut apply, mut reset) = (false, false);
+    let mut from_visual = None;
     ui.horizontal(|ui| {
         let unchanged = l.t("No change yet.", "Aucune modification.");
         let why = problems.first().map_or(unchanged, String::as_str);
@@ -763,6 +766,30 @@ pub fn pane(app: &mut App, ui: &mut Ui) {
             .why_disabled(unchanged);
         reset = r.clicked();
     });
+    let sel = app.cmd.visual.clone();
+    let on = sel.is_some() && call.is_none() && problems.is_empty();
+    let why = if sel.is_none() {
+        l.t("Select a visual first.", "Sélectionnez d'abord un visuel.")
+    } else {
+        l.t(
+            "Apply or reset the changes made here first.",
+            "Appliquez ou réinitialisez d'abord les modifications faites ici.",
+        )
+    };
+    let text = l.t(
+        "Take the selected visual's formatting",
+        "Reprendre la mise en forme du visuel sélectionné",
+    );
+    let r = ui
+        .add_enabled(on, egui::Button::new(text))
+        .why(on, why)
+        .on_hover_text(l.t(
+            "Its own formatting becomes the theme's for every visual of its type",
+            "Sa propre mise en forme devient celle du thème pour tous les visuels de son type",
+        ));
+    if r.clicked() {
+        from_visual = sel;
+    }
     for p in problems.iter().take(3) {
         ui.label(RichText::new(format!("⚠ {p}")).color(t.err_text));
     }
@@ -783,6 +810,15 @@ pub fn pane(app: &mut App, ui: &mut Ui) {
     app.cmd.theme_tab = Some((theme, d));
     if apply && let Some(c) = call {
         app.run(c, Then::Nothing);
+    } else if let Some(v) = from_visual {
+        let params = json!({"page": v.page, "visual": v.visual});
+        app.run(
+            Call {
+                id: FROM_VISUAL,
+                params,
+            },
+            Then::Nothing,
+        );
     }
 }
 

@@ -1,5 +1,5 @@
 //! The chrome's widgets: ribbon buttons and groups, icon toggles, the primary pill, pills, the
-//! tab row, pane sections, the error bar (docs/dev/design.md §7).
+//! tab row, pane sections, the error bar (docs/dev/interface.md, "Widgets and dialogs").
 //!
 //! Ported from DeckCraft `crates/ui-egui/src/widgets.rs` and `status.rs` @ 0ec0cc5 (MIT OR
 //! Apache-2.0, © 2026 ArtCraft Team and the DeckCraft contributors): `bg`, `big_button`,
@@ -103,6 +103,13 @@ fn button_info(enabled: bool, on: bool, name: &str) -> egui::WidgetInfo {
 /// for a button whose name says what the next press does ("Show…", then "Hide…").
 pub fn switches(r: &Response, on: bool) {
     r.ctx.accesskit_node_builder(r.id, |n| n.set_toggled(on.into()));
+}
+
+/// Painted `r` is tab `name` of a strip, shown when `on`: to assistive technologies a tab, selected or
+/// not, which is no button pressed or not.
+pub(crate) fn is_tab(r: &Response, on: bool, name: &str) {
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Tab, true, name));
+    r.ctx.accesskit_node_builder(r.id, |n| n.set_selected(on));
 }
 
 fn big(ui: &mut Ui, icon: Icon, label: &str, enabled: bool, toggle: Option<bool>) -> Response {
@@ -808,7 +815,8 @@ impl Footer {
     }
 }
 
-/// The footer of every dialog (docs/dev/design.md §7), under its [`dialog_body`]: `left`'s other
+/// The footer of every dialog (docs/dev/interface.md, "Widgets and dialogs"), under its [`dialog_body`]: `left`'s
+/// other
 /// actions at the left; at the right the primary button then Cancel (a manager's plain Close,
 /// with no primary). Drawn in reading order, so Tab walks it so.
 pub fn dialog_footer(
@@ -909,7 +917,7 @@ pub fn tab(ui: &mut Ui, label: &str, active: bool, contextual: bool) -> Response
             t.accent,
         );
     }
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
+    is_tab(&resp, active, label);
     resp
 }
 

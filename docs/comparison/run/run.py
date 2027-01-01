@@ -2,6 +2,7 @@
 """BIcraft beside DuckDB, Polars and DataFusion, run again from nothing. Linux; 4 cores, 16 GB of memory.
 
   python3 run.py --work DIR [--source BICRAFT] [--rows 1000000] [--seed N] [--threads 4] [--quick]
+                 [--before BICRAFT-CLI]
 
 1. builds BIcraft and its bench from the source (Rust; a checkout of BIcraft: the one that holds this file, or --source);
 2. installs the three others, at the versions of scripts/requirements.txt, in a Python environment of DIR;
@@ -12,6 +13,7 @@
 7. writes DIR/report/tables.md and DIR/report/questions.md (every DAX beside its SQL).
 
 --rows: rows of the largest table of a drawn model. --quick: 100,000 rows, no real set but the smallest: does it work here?
+--before: an earlier bicraft-cli, beside this one by turns over the same rows, in DIR/report/since.md; in no comparison with the others.
 What is measured already in DIR is not measured again. Nothing else should run on the machine meanwhile.
 """
 
@@ -67,6 +69,7 @@ def main():
     p.add_argument("--seed", type=int)
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--quick", action="store_true")
+    p.add_argument("--before")
     a = p.parse_args()
     if sys.platform != "linux":
         sys.exit("run.py: Linux only (it empties the page cache and reads the memory of a process there)")
@@ -120,9 +123,23 @@ def main():
     folders = [os.path.join(work, "data", f"{m}-{seed}-{rows}") for m in models] + [os.path.join(work, "data", n, "whole") for n in real]
     python = os.path.join(work, "venv", "bin", "python")
     call(python, os.path.join(SCRIPTS, "loading.py"), *folders, "--bin", own, "--threads", a.threads, "--out", os.path.join(here, "loading.json"))
+    before = ["--before", os.path.abspath(a.before)] if a.before else []
     call(python, os.path.join(SCRIPTS, "whole_report.py"), os.path.join(work, "data"), "--bin", own, "--threads", a.threads, "--only", ",".join(real),
-         "--out", os.path.join(here, "reports.json"))
+         "--out", os.path.join(here, "reports.json"), *before)
     call(sys.executable, os.path.join(HERE, "report.py"), work, "--out", os.path.join(work, "report"))
+    if a.before:
+        def turns(of, name):
+            call(python, os.path.join(SCRIPTS, "two_versions.py"), *of, "--bin", f"now={own}", "--bin", f"before={before[1]}", "--threads", a.threads,
+                 "--out", os.path.join(here, name))
+
+        turns(folders, "turns.json")
+        # (the same folders, when the rows are as many: their questions are then the composed ones)
+        small = min(rows, 1_000_000)
+        every = [m[: -len(".json")] for m in sorted(os.listdir(os.path.join(here, "sets", f"{seed}-{small}-composed"))) if m != "wide.json"]
+        measure(files, "--set", seed, "--rows", small, "--questions", "composed", "--only", ",".join(every), "--files-only")
+        turns([os.path.join(work, "data", f"{m}-{seed}-{small}") for m in every], "turns-composed.json")
+        call(sys.executable, os.path.join(HERE, "since.py"), "--sets", os.path.join(here, "sets"), "--reports", os.path.join(here, "reports.json"),
+             "--turns", os.path.join(here, "turns.json"), os.path.join(here, "turns-composed.json"), "--out", os.path.join(work, "report", "since.md"))
 
 
 if __name__ == "__main__":

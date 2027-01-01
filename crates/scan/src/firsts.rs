@@ -1,6 +1,5 @@
 //! The first groups of several columns together by what their rows count or add up to, counted while the groups are
-//! told apart (`docs/dev/storage-engine.md`, "Groups counted while they
-//! are told apart").
+//! told apart (`docs/dev/engine.md`, "Groups told apart by their hash").
 //!
 //! An id and a number make nearly as many groups as there are rows. To list them all, number the rows by them and add
 //! up by these numbers is to go through the rows four times and through memory in no order each time, for a hundred
@@ -30,6 +29,9 @@ const MOST_PARTS: Seam = Seam::new("scan::firsts::MOST_PARTS", 1 << 10).among(&[
 /// Codes put in order for each row kept, at most, to tell ties apart: a row that ties costs as much further on.
 const ROWS_TO_ORDER: Seam = Seam::new("scan::firsts::ROWS_TO_ORDER", 16);
 
+/// Groups of a part that tie from which a column that takes long to put in order is ([`Then::dear`]).
+const TIES: Seam = Seam::new("scan::firsts::TIES", if cfg!(test) { 2 } else { 1 << 8 }).or(1 << 8);
+
 /// Groups kept from which those of several parts are looked at together.
 const CUT_AT: Seam = Seam::new("scan::firsts::CUT_AT", if cfg!(test) { 1 << 4 } else { 1 << 12 }).or(1 << 12);
 
@@ -44,9 +46,20 @@ pub struct Asked<'a> {
     pub take: usize,
     /// What tells apart those that tie: a column, by its place, and what makes a place for each of its codes, the least
     /// first. It is made where the rows kept are not few beside these codes.
-    pub then: Option<(usize, &'a dyn Fn() -> Vec<u64>)>,
+    pub then: Option<Then<'a>>,
     /// The groups there are, by the codes of each, one per column; empty: every one.
     pub among: &'a [u32],
+}
+
+/// What tells apart the groups that tie ([`Asked::then`]).
+#[derive(Clone, Copy)]
+pub struct Then<'a> {
+    /// The column, by its place.
+    pub column: usize,
+    /// Makes the place of each of its codes.
+    pub places: &'a dyn Fn() -> Vec<u64>,
+    /// Whether that takes long: the places are then made where many groups tie in the first part that is added up, and nowhere else.
+    pub dear: bool,
 }
 
 /// What a group adds up to: how many of its rows bring something, and the sum of it.
@@ -444,11 +457,38 @@ pub fn firsts(
     let last = Mutex::new((u64::MAX, u64::MAX));
     let best: Mutex<Vec<Place>> = Mutex::default();
     let wanted = || last.lock().map_or((u64::MAX, u64::MAX), |l| *l);
-    let places = asked.then.filter(|(c, _)| {
-        let codes = cards.get(*c).copied().unwrap_or(0);
-        codes <= kept.saturating_mul(ROWS_TO_ORDER.get())
+    let count = 1usize << bits;
+    // what the group `g` of a part adds up to, `sums` made of its rows
+    let summed = |room: &Room, sums: &Option<CellSums>, g: usize, n: u32| match whole {
+        None => Sum::Rows(n),
+        Some(true) => Sum::Whole(n, room.wholes.get(g).copied().unwrap_or(0)),
+        Some(false) => Sum::Real(
+            n,
+            match sums {
+                Some(exact) if n > EXACT_ROWS => exact.sum(g).0.value(),
+                _ => room.sums.get(g).copied().unwrap_or(0.0),
+            },
+        ),
+    };
+    // whether many groups of the first part tie with the last one wanted
+    let many_tie = || {
+        let mut room = Room::default();
+        let sums = room.add(&dealt, 0, bits, brings);
+        let each = room.counts.iter().enumerate();
+        let mut places: Vec<u64> = each
+            .filter_map(|(g, n)| place(&summed(&room, &sums, g, *n)))
+            .collect();
+        let Some(at) = take.checked_sub(1).filter(|at| *at < places.len()) else {
+            return false;
+        };
+        let last = *places.select_nth_unstable(at).1;
+        places.iter().filter(|p| **p == last).count() > take.max(TIES.get())
+    };
+    let places = asked.then.filter(|then| {
+        let codes = cards.get(then.column).copied().unwrap_or(0);
+        codes <= kept.saturating_mul(ROWS_TO_ORDER.get()) && (!then.dear || count > 1 && many_tie())
     });
-    let places = places.map(|(c, made)| (c, made()));
+    let places = places.map(|then| (then.column, (then.places)()));
     let then = |key: u64| {
         places.as_ref().map_or(0, |(c, places)| {
             places
@@ -457,7 +497,6 @@ pub fn firsts(
                 .unwrap_or(u64::MAX)
         })
     };
-    let count = 1usize << bits;
     // (a few tasks a thread: each keeps its room from a part to the next)
     let tasks = count.min(crate::pieces(crate::configured_threads()));
     let share = count.div_ceil(tasks.max(1)).max(1);
@@ -471,17 +510,7 @@ pub fn firsts(
             own.clear();
             let most = wanted();
             for (g, ((key, row), n)) in room.keys.iter().zip(&room.rows).zip(&room.counts).enumerate() {
-                let sum = match whole {
-                    None => Sum::Rows(*n),
-                    Some(true) => Sum::Whole(*n, room.wholes.get(g).copied().unwrap_or(0)),
-                    Some(false) => Sum::Real(
-                        *n,
-                        match &sums {
-                            Some(exact) if *n > EXACT_ROWS => exact.sum(g).0.value(),
-                            _ => room.sums.get(g).copied().unwrap_or(0.0),
-                        },
-                    ),
-                };
+                let sum = summed(&room, &sums, g, *n);
                 let (row, key) = (*row, *key);
                 let place = place(&sum).filter(|p| *p <= most.0).map(|p| (p, then(key)));
                 if let Some(place) = place.filter(|p| *p <= most) {

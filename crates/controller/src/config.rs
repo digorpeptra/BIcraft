@@ -1,7 +1,7 @@
 //! The controller's configuration: the admin-defined size classes, egress profiles, defaults and
 //! the workspace pod settings (a JSON file, usually a `ConfigMap` written by the Helm chart).
 //!
-//! Model sizes are an admin setting (docs/dev/web-deployment.md, decision 5): a workspace names a
+//! Model sizes are an admin setting (docs/dev/kubernetes.md, "The resource"): a workspace names a
 //! class, never raw memory or CPU.
 
 use std::collections::BTreeMap;
@@ -20,7 +20,7 @@ pub const PLURAL: &str = "bicraftworkspaces";
 /// Field manager of every server-side apply, and the `app.kubernetes.io/managed-by` label.
 pub const MANAGER: &str = "bicraft-controller";
 /// The memory of a pod in MiB for `limit`, its `BICRAFT_MEMORY_LIMIT`: half as much again, and 256 MiB. Measured with 1 to 16
-/// askers at once (docs/dev/beyond-ram.md, "What a server holds beyond its limit").
+/// askers at once (docs/dev/memory-and-files.md, "What a server holds beyond its limit").
 pub fn pod_memory_mib(limit: u64) -> u64 {
     limit.saturating_add(limit / 2).saturating_add(256)
 }
@@ -144,6 +144,30 @@ pub struct SecretKey {
     pub key: String,
 }
 
+/// The certificates of the organization's own authorities: a key of a ConfigMap or of a Secret.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Authorities {
+    #[serde(default)]
+    pub config_map_name: String,
+    #[serde(default)]
+    pub secret_name: String,
+    pub key: String,
+}
+
+/// Where Prometheus reads the figures of the workspace pods.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PodMetrics {
+    pub port: u16,
+    /// The `prometheus.io/…` annotations on the pods.
+    #[serde(default = "yes")]
+    pub pod_annotations: bool,
+    /// Who may scrape (`NetworkPolicyPeer` objects); empty: any pod of the cluster.
+    #[serde(default)]
+    pub scrape_from: Vec<Value>,
+}
+
 /// Settings of every workspace pod.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -197,6 +221,9 @@ pub struct PodSettings {
     /// `--local-offset` (Power Query's local clock); empty: UTC, as in the Power BI service.
     #[serde(default)]
     pub local_offset: String,
+    /// `--lang`: the language of a report's words for a reader who gives none; empty: English.
+    #[serde(default)]
+    pub language: String,
     /// `--embed-origin`: the origins allowed to frame a workspace's embed page
     /// (docs/dev/embedding.md), each `scheme://host[:port]`.
     #[serde(default)]
@@ -205,6 +232,10 @@ pub struct PodSettings {
     /// as a file (`BICRAFT_EMBED_SECRET_FILE`); `None`: no embed tokens.
     #[serde(default)]
     pub embed_secret: Option<SecretKey>,
+    /// The authorities trusted besides the public ones, mounted as a file (`BICRAFT_CA_FILE`,
+    /// docs/dev/proxy.md).
+    #[serde(default)]
+    pub network_ca: Option<Authorities>,
     /// `--viewer-logins-dir` on the recovery claim: the viewer's logins, the embed tokens' lists
     /// and what readers left in their reports outlive the pod. Needs `recovery.enabled`.
     #[serde(default)]
@@ -273,8 +304,10 @@ impl Default for PodSettings {
             allow_autosave: false,
             viewer_control: None,
             local_offset: String::new(),
+            language: String::new(),
             embed_origins: Vec::new(),
             embed_secret: None,
+            network_ca: None,
             viewer_logins: false,
         }
     }
@@ -312,6 +345,9 @@ pub struct Config {
     /// Labels of the controller's pods: the only peers allowed into a workspace pod.
     #[serde(default = "default_controller_labels")]
     pub controller_pod_labels: BTreeMap<String, String>,
+    /// The figures of the workspace pods for Prometheus (`serve --metrics-listen`); none without it.
+    #[serde(default)]
+    pub metrics: Option<PodMetrics>,
     /// Whether to create a `NetworkPolicy` per workspace (default true).
     #[serde(default = "yes")]
     pub network_policy: bool,
@@ -401,6 +437,16 @@ impl Config {
         if self.image.trim().is_empty() {
             return Err("image is required".into());
         }
+        if let Some(m) = self
+            .metrics
+            .as_ref()
+            .filter(|m| m.port < 1024 || m.port == self.port)
+        {
+            return Err(format!(
+                "metrics.port `{}` must be a port from 1024 on that is not the server's ({})",
+                m.port, self.port
+            ));
+        }
         if !matches!(
             self.image_pull_policy.as_str(),
             "Always" | "IfNotPresent" | "Never"
@@ -484,10 +530,25 @@ impl Config {
         {
             return Err(format!("pod.embedSecret: Secret `{}` key `{}`", s.name, s.key));
         }
+        if let Some(a) = &self.pod.network_ca {
+            let name = match (a.config_map_name.as_str(), a.secret_name.as_str()) {
+                (name, "") | ("", name) => name,
+                _ => return Err("pod.networkCa: a ConfigMap or a Secret, not both".into()),
+            };
+            if !dns_subdomain(name) || a.key.trim().is_empty() {
+                return Err(format!("pod.networkCa: `{name}` key `{}`", a.key));
+            }
+        }
         if !self.pod.local_offset.is_empty() && !offset_text(&self.pod.local_offset) {
             return Err(format!(
                 "pod.localOffset `{}`: ±HH:MM, minutes, UTC or machine",
                 self.pod.local_offset
+            ));
+        }
+        if !self.pod.language.is_empty() && !language_tag(&self.pod.language) {
+            return Err(format!(
+                "pod.language `{}`: a language tag (fr-FR, de, ja)",
+                self.pod.language
             ));
         }
         if !self.pod.workspace_quota.is_empty()
@@ -534,6 +595,16 @@ pub fn dns_label(s: &str, max: usize) -> bool {
 /// A DNS-1123 subdomain.
 pub fn dns_subdomain(s: &str) -> bool {
     !s.is_empty() && s.len() <= 253 && s.split('.').all(|l| dns_label(l, 63))
+}
+
+/// The form `bicraft-cli serve --lang` takes (it reads the value again at start).
+fn language_tag(s: &str) -> bool {
+    let mut parts = s.split(['-', '_']);
+    let language = parts.next().unwrap_or_default();
+    s.len() <= 35
+        && (2..=3).contains(&language.len())
+        && language.bytes().all(|b| b.is_ascii_alphabetic())
+        && parts.all(|p| (1..=8).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 /// The forms `bicraft-cli serve --local-offset` takes (it checks the value again at start).
@@ -631,6 +702,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_port_of_the_figures_is_one_of_its_own() {
+        let with = |port: u16| {
+            let mut v: Value = serde_json::from_str(&sample_json()).unwrap();
+            v["metrics"] = serde_json::json!({"port": port});
+            Config::from_json(&v.to_string())
+        };
+        assert!(with(9090).unwrap().metrics.is_some_and(|m| m.pod_annotations));
+        assert!(with(7878).is_err() && with(80).is_err());
+    }
+
+    #[test]
     fn refusals() {
         let mut v: Value = serde_json::from_str(&sample_json()).unwrap();
         v["defaultClass"] = "huge".into();
@@ -666,7 +748,7 @@ pub(crate) mod tests {
         assert_eq!(c.pod.viewer_control, None);
         let mut v: Value = serde_json::from_str(&sample_json()).unwrap();
         v["pod"] = serde_json::json!({"maxViewsPerUser": 4, "maxViews": 16, "viewIdleSeconds": 600,
-            "workspaceQuota": "8Gi", "allowAutosave": true, "viewerControl": {"name": "ctl", "key": "token"}, "localOffset": "+02:00",
+            "workspaceQuota": "8Gi", "allowAutosave": true, "viewerControl": {"name": "ctl", "key": "token"}, "localOffset": "+02:00", "language": "pt-BR",
             "embedOrigins": ["https://portal.example.com"], "embedSecret": {"name": "embed", "key": "secret"}});
         v["recovery"] = serde_json::json!({"volumeSize": "2Gi", "storageClass": "fast"});
         let c = Config::from_json(&v.to_string()).unwrap();
@@ -684,6 +766,7 @@ pub(crate) mod tests {
         assert_eq!(c.pod.embed_secret.as_ref().unwrap().key, "secret");
         for (key, bad) in [
             ("localOffset", serde_json::json!("Europe/Pariss")),
+            ("language", serde_json::json!("French, please")),
             ("workspaceQuota", serde_json::json!("lots")),
             ("localOffset", serde_json::json!("+2:00")),
             (
@@ -700,6 +783,11 @@ pub(crate) mod tests {
                 "embedSecret",
                 serde_json::json!({"name": "Bad_Name", "key": "secret"}),
             ),
+            (
+                "networkCa",
+                serde_json::json!({"configMapName": "a", "secretName": "b", "key": "ca.crt"}),
+            ),
+            ("networkCa", serde_json::json!({"key": "ca.crt"})),
         ] {
             let mut w = v.clone();
             w["pod"][key] = bad;

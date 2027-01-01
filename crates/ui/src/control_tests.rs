@@ -90,24 +90,6 @@ fn a_request_given_up_before_it_started_never_runs() {
 }
 
 #[test]
-fn base64_round_trips() {
-    for (raw, enc) in [
-        (&b""[..], ""),
-        (b"f", "Zg=="),
-        (b"fo", "Zm8="),
-        (b"foo", "Zm9v"),
-        (b"foobar", "Zm9vYmFy"),
-    ] {
-        assert_eq!(base64(raw), enc);
-        assert_eq!(unbase64(enc).unwrap(), raw);
-    }
-    let all: Vec<u8> = (0..=255).collect();
-    assert_eq!(unbase64(&base64(&all)).unwrap(), all);
-    assert!(unbase64("a b").is_none());
-    assert!(unbase64("é").is_none());
-}
-
-#[test]
 fn a_frame_becomes_a_png() {
     let mut img = egui::ColorImage::filled([3, 2], egui::Color32::from_rgb(10, 20, 30));
     if let Some(p) = img.pixels_mut().get_mut(1) {
@@ -121,7 +103,10 @@ fn a_frame_becomes_a_png() {
     assert_eq!(back.pixel(0, 1).unwrap().blue(), 30);
     let r = shot_result(&img).unwrap();
     assert_eq!(r["width"], 3);
-    assert_eq!(unbase64(r["png"].as_str().unwrap()).unwrap(), png);
+    assert_eq!(
+        bicraft_env::encode::unbase64(r["png"].as_str().unwrap()).unwrap(),
+        png
+    );
     // a frame whose pixels do not fill its size cannot be built since egui 0.38 (its pixels are
     // private), so only the empty frame is left to refuse
     let empty = egui::ColorImage::filled([0, 0], egui::Color32::BLACK);

@@ -790,3 +790,71 @@ fn a_column_calculated_here_has_its_own_values_under_the_roles() {
     let shown = r.as_ref().is_ok_and(|r| row(r)["[d]"].is_number());
     assert!(!shown, "{r:?}");
 }
+
+/// Two readers of one role who set different dates by turns: each state was built again at every turn, the role's filter
+/// evaluated again with it. Each now keeps its own, whether the filter reads the date or who asks; and one reader who walks
+/// through many dates takes no state from the others.
+#[test]
+fn readers_of_different_dates_keep_a_state_each() {
+    for filter in [
+        "Sales[Region] = \"East\"",
+        "Sales[Region] = USERNAME()",
+        "Sales[Amount] < DAY(TODAY())",
+    ] {
+        let mut s = shop();
+        run(
+            &mut s,
+            "role.set_filter",
+            json!({"role": "East", "table": "Sales", "filter_expression": filter}),
+        );
+        let at = |s: &mut Session, day: &str| {
+            let _view = crate::call_scope::view(None, None, crate::preview::filters::parse_as_of(day).ok());
+            total(s, "East", "East")
+        };
+        let days = ["2026-01-20", "2026-01-05"];
+        let first = days.map(|d| at(&mut s, d));
+        assert_eq!(first[0] == first[1], !filter.contains("TODAY"), "{filter}");
+        let (_, _, built, _) = stats(&s);
+        for _ in 0..4 {
+            assert_eq!(days.map(|d| at(&mut s, d)), first, "{filter}");
+        }
+        assert_eq!(stats(&s).2, built, "{filter}: states built again");
+        // (of a year, a few)
+        total(&mut s, "West", "ben");
+        let kept = stats(&s).0;
+        for day in 2..28 {
+            at(&mut s, &format!("2026-02-{day:02}"));
+        }
+        assert!(stats(&s).0 <= kept + 2, "{filter}: {:?} after {kept}", stats(&s));
+    }
+}
+
+/// A reader of a role at one date does not wait for a long evaluation of the same role at another.
+#[test]
+fn a_reader_at_another_date_does_not_wait_for_the_role() {
+    let s = shop();
+    let scope = |day: f64| {
+        let roles = served_roles(Some(ServedRoles {
+            roles: vec!["East".into()],
+            user: "ana".into(),
+            custom_data: None,
+        }));
+        (roles, crate::call_scope::view(None, None, Some(day)))
+    };
+    std::thread::scope(|sc| {
+        let _first = scope(46_042.0);
+        let held = s.preview.acquire(&s);
+        let other = sc.spawn(|| {
+            let _second = scope(46_027.0);
+            drop(s.preview.acquire(&s));
+        });
+        let start = std::time::Instant::now();
+        while !other.is_finished() && start.elapsed() < std::time::Duration::from_secs(20) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let ended = other.is_finished();
+        drop(held);
+        other.join().unwrap();
+        assert!(ended, "it waited for the state of the other date");
+    });
+}

@@ -18,8 +18,7 @@
 //!
 //! Role: connect connector
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bicraft_opensearch::{
     AccessKey, Credential, ElasticsearchConnector, OpenSearchConnector, Password, Settings, elastic,
@@ -27,64 +26,26 @@ use bicraft_opensearch::{
 use serde_json::{Value, json};
 
 use crate::Session;
+use crate::credentials_kept::{Kept, KeptBy};
 use crate::params::{allow, opt_bool, opt_str, str_param};
-
-/// Most clusters a session keeps a credential for.
-const MAX_SOURCES: usize = 1000;
 
 /// Longest `key_column` of `source.navigate {kind: elasticsearch}` (characters), the connector's
 /// bound for `keyColumnName`.
 const MAX_KEY_COLUMN: usize = 1024;
 
 /// Credentials by host, shared by the connectors of the session.
-#[derive(Clone, Default)]
-pub struct OpenSearchCredentials(Arc<Mutex<HashMap<String, Credential>>>);
+pub type OpenSearchCredentials = Kept<Hosts>;
 
-impl std::fmt::Debug for OpenSearchCredentials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let n = self.0.lock().map(|m| m.len()).unwrap_or(0);
-        write!(f, "OpenSearchCredentials({n} servers)")
-    }
-}
+/// What [`OpenSearchCredentials`] are kept by.
+pub struct Hosts;
 
-impl OpenSearchCredentials {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Credential>> {
-        match self.0.lock() {
-            Ok(m) => m,
-            Err(p) => p.into_inner(),
-        }
-    }
+impl KeptBy for Hosts {
+    type Held = Credential;
+    const NAME: &'static str = "OpenSearchCredentials";
+    const SOURCES: &'static str = "OpenSearch servers";
 
-    pub fn set(&self, server: &str, c: Credential) -> Result<(), String> {
-        let mut m = self.map();
-        let k = bicraft_opensearch::key(server);
-        if m.len() >= MAX_SOURCES && !m.contains_key(&k) {
-            return Err(format!(
-                "credentials are kept for {MAX_SOURCES} OpenSearch servers at most"
-            ));
-        }
-        m.insert(k, c);
-        Ok(())
-    }
-
-    pub fn clear(&self, server: &str) -> bool {
-        self.map().remove(&bicraft_opensearch::key(server)).is_some()
-    }
-
-    pub fn get(&self, server: &str) -> Option<Credential> {
-        self.map().get(&bicraft_opensearch::key(server)).cloned()
-    }
-
-    /// What is stored for `server`, as Data source settings names it.
-    pub fn kind(&self, server: &str) -> Option<&'static str> {
-        self.get(server).map(|c| c.kind())
-    }
-
-    /// The servers a credential is kept for, sorted.
-    pub fn servers(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.map().keys().cloned().collect();
-        v.sort();
-        v
+    fn key(source: &str) -> String {
+        bicraft_opensearch::key(source)
     }
 }
 
@@ -405,9 +366,9 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(c.kind("search.example.com"), Some("basic"));
+        assert_eq!(c.get("search.example.com").map(|c| c.kind()), Some("basic"));
         assert!(!format!("{c:?}").contains("hunter2"));
-        assert_eq!(c.servers(), ["search.example.com"]);
+        assert_eq!(c.sources(), ["search.example.com"]);
         assert!(c.clear("SEARCH.example.com"));
         assert!(c.get("search.example.com").is_none());
         assert!(region("eu-west-3").is_ok() && region("eu west").is_err());

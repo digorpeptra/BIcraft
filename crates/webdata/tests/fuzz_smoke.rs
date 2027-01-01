@@ -5,7 +5,7 @@
 //! calendar and event pages (`MicrosoftGraphCalendar.Contents`) and Smartsheet's lists, sheets, reports and
 //! error answers (`SmartsheetGlobal.Contents`) and SDMX-CSV data messages and call arguments
 //! (`SDMX.Contents`) must give `Err` or values, never a panic, a hang or an unbounded
-//! allocation. Mirrors the `odata_payloads` cargo-fuzz target (docs/dev/fuzzing.md).
+//! allocation. Mirrors the `odata_payloads` cargo-fuzz target (docs/dev/checks.md, "The smoke tests").
 
 use bicraft_data::connect::Arg;
 use bicraft_data::html;
@@ -104,7 +104,7 @@ fn exercise(data: &[u8]) {
             let _ = http::retry_after(s);
             let _ = odata::date(s);
             let _ = odata::time(s);
-            let _ = odata::base64(s);
+            let _ = bicraft_env::encode::unbase64(s);
             let _ = odata::duration(s);
             let _ = smartsheet::parse_iso(s);
             let _ = smartsheet::region(s);

@@ -209,14 +209,15 @@ pub(super) fn line_plain(c: &CellValue) -> Cell<'static> {
         CellValue::Real(x) => Cell::Num(*x),
         CellValue::Decimal(n) => Cell::Num(*n as f64 / 10_000.0),
         CellValue::Bool(b) => Cell::Bool(*b),
-        // the milliseconds rounded, then the second written (`ole_to_iso`)
-        CellValue::DateTime(x) if x.is_finite() && x.abs() <= 3_000_000.0 => {
-            let days = x.floor();
-            let ms = ((x - days) * 86_400_000.0).round();
-            Cell::Date((days * 86_400.0 + (ms / 1000.0).floor()) as i64)
-        }
-        CellValue::DateTime(_) => Cell::Blank,
+        // the moment written (`ole_to_iso`)
+        CellValue::DateTime(x) => micros(*x).map_or(Cell::Blank, Cell::Date),
     }
+}
+
+/// The microseconds from serial 0 to the date serial `x`, as it is written.
+fn micros(x: f64) -> Option<i64> {
+    let (day, us) = bicraft_locale::calendar::moment_of_serial(x)?;
+    Some(day * 86_400_000_000 + us)
 }
 
 /// Evaluated rows.
@@ -262,8 +263,8 @@ impl lines::Rows for Written<'_> {
             Some(Value::Bool(b)) => Cell::Bool(*b),
             Some(x @ Value::String(t)) => {
                 let date = self.dates.get(column) == Some(&true);
-                match forecast::axis_value(x).filter(|_| date) {
-                    Some(d) => Cell::Date((d * 86_400.0).round() as i64),
+                match forecast::axis_value(x).filter(|_| date).and_then(micros) {
+                    Some(us) => Cell::Date(us),
                     None => Cell::Text(t),
                 }
             }

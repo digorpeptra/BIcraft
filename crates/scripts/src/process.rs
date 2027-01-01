@@ -6,8 +6,9 @@
 //! On Linux and macOS the interpreter leads a process group of its own, which its programs belong
 //! to unless they leave it: the group is ended at once. A group of its own no longer hears the
 //! Ctrl+C typed at BIcraft's, so a small shell waits beside it for BIcraft's end, however it
-//! comes, and ends the group then. On Windows `taskkill /T` ends the interpreter and the programs
-//! below it.
+//! comes, and ends the group then. On Windows the interpreter is put in a job object, which holds every
+//! program started from it, whoever started it, and which the system ends when BIcraft does; `taskkill /T`
+//! also ends those below the interpreter, for one started before the job held it, or where a job is refused.
 
 use std::io::{self, Read};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
@@ -26,6 +27,8 @@ pub(crate) struct Running {
     ended: bool,
     #[cfg(unix)]
     guard: Option<Child>,
+    #[cfg(windows)]
+    job: Option<win32job::Job>,
 }
 
 impl Running {
@@ -36,6 +39,8 @@ impl Running {
         Ok(Self {
             #[cfg(unix)]
             guard: guard(child.id()),
+            #[cfg(windows)]
+            job: job(&child),
             child,
             ended: false,
         })
@@ -53,6 +58,13 @@ impl Running {
     pub(crate) fn ended(&mut self) -> io::Result<Option<ExitStatus>> {
         let status = self.child.try_wait()?;
         self.ended |= status.is_some();
+        #[cfg(windows)]
+        if self.ended
+            && let Some(job) = self.job.take()
+        {
+            // a job without this limit lets go of what it holds when it is closed
+            let _ = job.set_extended_limit_info(&win32job::ExtendedLimitInfo::new());
+        }
         Ok(status)
     }
 }
@@ -68,6 +80,8 @@ impl Drop for Running {
         if !self.ended {
             // (while the interpreter is not waited for, its number is nobody else's)
             end_tree(self.child.id());
+            #[cfg(windows)]
+            drop(self.job.take());
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
@@ -80,6 +94,18 @@ fn end_tree(id: u32) {
     if let Some(group) = i32::try_from(id).ok().and_then(rustix::process::Pid::from_raw) {
         let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
     }
+}
+
+/// A job object that holds `child` and what it starts, and ends them all when it is closed, by us or by
+/// the system once BIcraft is gone.
+#[cfg(windows)]
+fn job(child: &Child) -> Option<win32job::Job> {
+    use std::os::windows::io::AsRawHandle as _;
+    let mut limits = win32job::ExtendedLimitInfo::new();
+    limits.limit_kill_on_job_close();
+    let job = win32job::Job::create_with_limit_info(&limits).ok()?;
+    job.assign_process(child.as_raw_handle() as isize).ok()?;
+    Some(job)
 }
 
 /// Ends the process `id` and those below it.

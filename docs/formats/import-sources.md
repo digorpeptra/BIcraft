@@ -23,7 +23,7 @@ that a model has no place for (its producer, its dates, the kinds of its connect
 The app says the same: the status bar gives the number of notes, and the **Import notes** dialog
 lists them with the places left out, in the window's language. It opens by itself once the file is
 read (after Get data for a `.pbids`) and again from the status bar or File › Info
-(`crates/ui/src/import_notes.rs`, from the snapshot's `import`, [view-snapshot.md](../dev/view-snapshot.md)).
+(`crates/ui/src/import_notes.rs`, from the snapshot's `import`, [interface.md](../dev/interface.md#names-and-lists-for-the-forms-and-the-panes)).
 `objects.import` answers with the same of its source (`source_read`), which the dialog lists too.
 
 A folder opens as the `model.json` or `queryMetadata.json` it holds, when it holds no Power BI
@@ -197,7 +197,7 @@ expansion in a `[Content_Types].xml` are never resolved. Fuzz smoke:
 
 ## `file.redact`
 
-`file.redact {path, out, data?, overwrite?, dry_run?}` writes a copy of a PBIX, PBIT, PBIP project or model.bim for a
+`file.redact {path, out, data?, texts?, pictures?, overwrite?, dry_run?}` writes a copy of a PBIX, PBIT, PBIP project or model.bim for a
 bug report (`crates/engine/src/redact.rs`). It does not look for secrets and keep the rest: a search knows the
 forms it was taught. **It keeps what is known to be harmless; the rest is taken out, or listed with its place.**
 
@@ -240,6 +240,11 @@ the same length (`C:\redacted\xxx…`).
 the text literals of measures, calculated columns, calculated tables' rows, roles' filters and calculation groups (but the format argument
 of `FORMAT`), and the report's literals of them. Numbers, dates, times, logicals and binary values are kept, and so are names, titles
 and pictures; numbers and dates also where they are stored as text.
+
+**With `texts` and `pictures`** (`redact_plain.rs`), what the report shows gives way: a text of a text box, a title, a
+button or a tooltip becomes "text text …" of its length, and a picture a plain grey one of its size, as a file, in a theme or
+in a text (`data:` addresses). They are counted in `left_out` under `texts` and `pictures`, and no longer in the lists below. Names stay, those
+of fonts too, and the values that a filter, a condition or a bookmark compares with: figures depend on them, and the lists still name them.
 
 **The check.** The copy is opened again; it must hold the redacted model's objects and a report that
 differs from the source's by strings only. Every byte is searched for the values replaced (each package part, the decompressed

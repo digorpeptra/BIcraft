@@ -188,6 +188,20 @@ const SHOP_MEASURES: &[(&str, &str)] = &[
         "Pairs",
         "COUNTROWS(SUMMARIZE(Sales, Sales[StoreId], Sales[ProductId]))",
     ),
+    // (about as many as the sales)
+    (
+        "Client Days",
+        "COUNTROWS(SUMMARIZE(Sales, Sales[CustomerId], Sales[DateKey]))",
+    ),
+    (
+        "Day Basket",
+        "AVERAGEX(SUMMARIZE(Sales, Customer[Id], Calendar[Day]), [Turnover])",
+    ),
+    // (composite: a condition on the total of each client)
+    (
+        "Bonus",
+        "SUMX(VALUES(Customer[Id]), IF([Turnover] > 500, [Turnover] * 0.1))",
+    ),
     ("Large", "COUNTROWS(FILTER(Sales, Sales[Qty] > 15))"),
     ("Web", "CALCULATE([Turnover], Sales[Channel] = \"Web\")"),
     ("Sent Back", "SUM(Returns[Qty])"),
@@ -381,6 +395,55 @@ fn visuals() -> Vec<Shown> {
             "table, pairs by year",
             "tableEx",
             &[(V, "Calendar[Year]"), (V, "[Pairs]")],
+            none(),
+        ),
+        ("card, client days", "card", &[(V, "[Client Days]")], none()),
+        (
+            "table, client days by category",
+            "tableEx",
+            &[(V, "Product[Category]"), (V, "[Client Days]")],
+            none(),
+        ),
+        (
+            "table, client days by year",
+            "tableEx",
+            &[(V, "Calendar[Year]"), (V, "[Client Days]")],
+            none(),
+        ),
+        ("card, day basket", "card", &[(V, "[Day Basket]")], none()),
+        (
+            "table, day basket by year",
+            "tableEx",
+            &[(V, "Calendar[Year]"), (V, "[Day Basket]")],
+            none(),
+        ),
+        ("card, bonus", "card", &[(V, "[Bonus]")], none()),
+        (
+            "table, bonus by category",
+            "tableEx",
+            &[(V, "Product[Category]"), (V, "[Bonus]")],
+            none(),
+        ),
+        (
+            "table, bonus by year",
+            "tableEx",
+            &[(V, "Calendar[Year]"), (V, "[Bonus]")],
+            none(),
+        ),
+        (
+            "table, growth by client",
+            "tableEx",
+            &[(V, "Customer[Name]"), (V, "[Growth]")],
+            none(),
+        ),
+        (
+            "table, unit price by client and category",
+            "tableEx",
+            &[
+                (V, "Customer[Name]"),
+                (V, "Product[Category]"),
+                (V, "[Unit Price]"),
+            ],
             none(),
         ),
         (
@@ -578,6 +641,18 @@ fn visuals() -> Vec<Shown> {
             none(),
         ),
         (
+            "table, last year by client",
+            "tableEx",
+            &[(V, "Customer[Name]"), (V, "[Last Year]")],
+            none(),
+        ),
+        (
+            "table, growth by client in a year",
+            "tableEx",
+            &[(V, "Customer[Name]"), (V, "[Turnover]"), (V, "[Growth]")],
+            year(),
+        ),
+        (
             "table, clients last year",
             "tableEx",
             &[
@@ -707,6 +782,18 @@ const SHOP_ROLES: &[Kind] = &[
         &[&[("Sales", "Sales[Channel] = \"Web\"")]],
         true,
     ),
+    // (more keys than a statement names)
+    (
+        "many-customers",
+        &[&[("Customer", "Customer[Segment] IN {\"S1\", \"S2\"}")]],
+        false,
+    ),
+    (
+        "function",
+        &[&[("Sales", "LEFT(Sales[Channel], 1) = \"W\"")]],
+        false,
+    ),
+    ("decimal", &[&[("Sales", "Sales[Price] > 19.5")]], false),
     ("lines-both-ways", &[&[("Sales", "Sales[StoreId] = 7")]], true),
     (
         "two-roles",

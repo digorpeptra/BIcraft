@@ -104,7 +104,7 @@ fn export_to_pdf_picks_pages_and_writes_the_file() {
     let _ = std::fs::remove_file(&pdf);
     let mut shell = engine_shell(Caps::DESKTOP, session);
     let p2 = pdf.to_path_buf();
-    shell.pick_save = Some(Box::new(move |_, _, _, _, slot| {
+    shell.pick_save = Some(Box::new(move |_, _, _, _, _, slot| {
         *slot.borrow_mut() = Some(Some(p2.clone()))
     }));
     let mut h = app_with(shell);
@@ -193,7 +193,7 @@ fn export_data_from_the_header_and_the_setting() {
     let _ = std::fs::remove_file(&out);
     let mut shell = engine_shell(Caps::DESKTOP, session);
     let o2 = out.to_path_buf();
-    shell.pick_save = Some(Box::new(move |_, _, _, _, slot| {
+    shell.pick_save = Some(Box::new(move |_, _, _, _, _, slot| {
         *slot.borrow_mut() = Some(Some(o2.clone()))
     }));
     let mut h = app_with(shell);
@@ -287,7 +287,7 @@ fn a_csv_can_have_its_numbers_in_the_windows_language() {
         s
     });
     let to = out.to_path_buf();
-    shell.pick_save = Some(Box::new(move |_, _, _, _, slot| {
+    shell.pick_save = Some(Box::new(move |_, _, _, _, _, slot| {
         *slot.borrow_mut() = Some(Some(to.clone()))
     }));
     let mut h = app_with(shell);
@@ -647,7 +647,7 @@ fn a_served_reader_downloads_the_backstage_exports_of_its_view() {
         (
             Task::Redact,
             "Download",
-            json!({"action": "redact", "data": false}),
+            json!({"action": "redact", "data": false, "texts": false, "pictures": false}),
         ),
         (
             Task::Print,

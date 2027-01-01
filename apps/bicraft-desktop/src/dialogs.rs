@@ -1,4 +1,4 @@
-//! The native file dialogs without a modal loop (docs/dev/desktop.md, "Dialogs"): each is rfd's
+//! The native file dialogs without a modal loop (docs/dev/interface.md, "File dialogs"): each is rfd's
 //! asynchronous dialog (on macOS a sheet on the window; on Windows and Linux a dialog run on a
 //! thread of rfd's), polled on the window's thread at each frame, whose answer goes to the UI's
 //! slot when it arrives, waking the window. A modal loop run from the UI's frame, inside winit's
@@ -83,6 +83,41 @@ pub fn poll(dialogs: &Shared, ctx: &egui::Context) {
     let w = waker(ctx);
     let mut cx = Context::from_waker(&w);
     d.running.retain_mut(|run| !run(&mut cx));
+}
+
+/// The portal's interface for file dialogs.
+#[cfg(target_os = "linux")]
+const CHOOSER: &str = "org.freedesktop.portal.FileChooser";
+
+/// How long the desktop's portal is waited for before it is taken to be there.
+#[cfg(target_os = "linux")]
+const PORTAL_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Whether something on this desktop can open a file dialog, as rfd looks for it: the portal's file chooser, which
+/// the portal offers only when a program behind it has one, else `zenity`. Without either, rfd answers at once as if
+/// the user had cancelled.
+#[cfg(target_os = "linux")]
+pub fn any() -> bool {
+    let (tell, told) = std::sync::mpsc::channel();
+    let asked = std::thread::Builder::new()
+        .name("bicraft-portal".into())
+        .spawn(move || {
+            let chooser = zbus::blocking::Connection::session().and_then(|bus| {
+                bus.call_method(
+                    Some("org.freedesktop.portal.Desktop"),
+                    "/org/freedesktop/portal/desktop",
+                    Some("org.freedesktop.DBus.Properties"),
+                    "Get",
+                    &(CHOOSER, "version"),
+                )
+            });
+            let _ = tell.send(chooser.is_ok());
+        });
+    // (a portal that starts slowly is one all the same)
+    let portal = asked.is_err() || told.recv_timeout(PORTAL_WAIT).unwrap_or(true);
+    portal
+        || std::env::var_os("PATH")
+            .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("zenity").is_file()))
 }
 
 #[cfg(test)]

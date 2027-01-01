@@ -1,4 +1,4 @@
-# Values of the bicraft chart: one workspace per release (docs/dev/kubernetes.md has the reference).
+# Values of the bicraft chart: one workspace per release (docs/server/kubernetes-values.md says each).
 #
 # A release runs one `bicraft-cli serve` pod (Deployment, 1 replica, Recreate) for one workspace: the
 # workspace's files live on their own PersistentVolumeClaim, mounted at <workspace.root>/<workspace.id>,
@@ -54,7 +54,8 @@ persistence:
   # Keep the claim (and the workspace's files) when the release is uninstalled.
   keep: true
 
-# Model size: an admin setting per workspace (docs/dev/beyond-ram.md, docs/dev/kubernetes.md "Sizing").
+# Model size: an admin setting per workspace (docs/dev/memory-and-files.md, "What a server holds beyond its limit",
+# docs/dev/kubernetes.md "Sizing").
 model:
   # BICRAFT_MEMORY_LIMIT, in MiB: the process-wide ceiling of what BIcraft reserves. The pod's
   # memory limit is this, half of it and 256 MiB (measured with several askers at once). 0: the server
@@ -101,6 +102,9 @@ server:
   # (docs/dev/web-deployment.md, "Concurrency"). Each running query has its own query memory budget: size
   # model.memoryLimitMiB for them. 0: the server's default (4); 1: one at a time.
   maxConcurrentReads: 0
+  # --max-waiting-reads: reads in line for one of those places on one session; past it a reader is told to try
+  # again in a moment, and the page does. 0: the server's default (64).
+  maxWaitingReads: 0
   # --max-connections: connections served at once (one thread each); beyond, the accept thread answers
   # 503 `busy`. 0: the server's default (128).
   maxConnections: 0
@@ -120,6 +124,9 @@ server:
   # too, or a POSIX TZ string such as "CET-1CEST,M3.5.0,M10.5.0/3"). Empty: UTC, as in the Power BI
   # service (docs/formats/data-sources.md, "Clock").
   localOffset: ""
+  # --lang: the language of the words BIcraft writes in a report for a reader whose browser gives none it
+  # knows, e.g. "fr-FR", "de", "ja" (docs/dev/server-mode.md, "The reader's language"). Empty: English.
+  language: ""
   # --max-dax-timeout in seconds: the longest DAX query timeout a caller may ask for (1 to 600);
   # a longer `timeout_ms` is refused (docs/dev/server-mode.md, "Caps"). 0: the server's default (120).
   maxDaxTimeoutSeconds: 0
@@ -149,7 +156,7 @@ server:
   # More environment variables (a list of EnvVar objects).
   extraEnv: []
 
-# The live viewer (docs/dev/kubernetes.md, "Viewer"): the report viewer of the workspace at
+# The live viewer (docs/dev/web-deployment.md, "The pages on a server"): the report viewer of the workspace at
 # <public URL>/w/<workspace.id>/view/, with the same authentication and grants as the MCP endpoint. Readers
 # see the saved files (never an editor's unsaved edits); each browser page has a private view (slicers,
 # selections, page). Browsers authenticate through the trusted-proxy mode (oauth2-proxy), or with a one-time
@@ -175,8 +182,9 @@ viewer:
     idleSeconds: 0
   # --viewer-logins-dir on a volume of its own: browser logins, the embed tokens issued and revoked, and
   # what readers left in their reports outlive a restart (docs/dev/auth.md, "Logins kept across restarts").
-  # Off: they live in the pod's memory. Not with replicaCount above 1 (each pod would write its own
-  # logins over the others').
+  # Off: they live in the pod's memory. With replicaCount above 1 the pods share them: who signs in or
+  # out at one pod does at all of them, and so for a revoked embed token. The claim is then written by several
+  # nodes: accessModes [ReadWriteMany] (an existingClaim too), on a volume whose file locks work.
   logins:
     enabled: false
     mountPath: /var/lib/bicraft/logins
@@ -232,7 +240,7 @@ recovery:
   # --allow-autosave: the app may save PBIP projects automatically (File > Info; off by default).
   allowAutosave: false
 
-# Prometheus metrics (docs/dev/kubernetes.md, "Observability"): `bicraft-cli serve --metrics-listen`, on a port of
+# Prometheus metrics (docs/dev/kubernetes.md, "Metrics in a cluster"): `bicraft-cli serve --metrics-listen`, on a port of
 # their own that serves `/metrics` only, without authentication (nothing in it is model data; the MCP port
 # never serves it). Requests, command latency, queue, open workspaces, memory limit use and evictions,
 # spill bytes, aggregation builds, drain state.

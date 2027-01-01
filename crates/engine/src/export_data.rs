@@ -1,5 +1,5 @@
 //! `visual.export_data`: a visual's data to CSV or XLSX, as Power BI's "More options (...) >
-//! Export data" does (`docs/dev/mcp.md`), and the report setting that allows it
+//! Export data" does (`docs/formats/export-data.md`), and the report setting that allows it
 //! (`report.settings {export_data}`: `report.json` `settings.exportDataMode`, the PBIR report
 //! schema's values).
 //!
@@ -202,7 +202,7 @@ pub(crate) fn deliver(e: ViewExport, out: Option<&Path>) -> Result<Value, String
             let ext = name.rsplit('.').next().unwrap_or_default();
             result["name"] = json!(name);
             result["media_type"] = json!(media_type(ext));
-            result["data"] = json!(crate::render::base64(&bytes));
+            result["data"] = json!(bicraft_env::encode::base64(&bytes));
         }
     }
     Ok(result)
@@ -522,6 +522,21 @@ pub(crate) fn export_data_on(
         }]);
     }
     let mut more = Vec::new();
+    // a model has no row key: its rows equal in every column exported are one row of the file (G53)
+    if underlying {
+        let once = "rows equal in every column are written once";
+        match crate::preview::records::rows_exported(s, data_report, page, v).map(|n| (n, total)) {
+            Ok((all, Some(left))) if all <= left => {}
+            Ok((all, Some(left))) => {
+                r["rows_behind"] = json!(all);
+                more.push(format!(
+                    "{once}: of the {all} rows behind the visual, {left} are left"
+                ));
+            }
+            Ok((_, None)) | Err(true) => more.push(once.to_string()),
+            Err(false) => {}
+        }
+    }
     if let Some((written, all)) = cells_past {
         more.push(format!(
             "the matrix has {all} rows; the file holds the first {written} of them, {LAYOUT_CELLS} values at most (Power BI's limit)"
@@ -1383,7 +1398,7 @@ fn fits_a_number(n: i64) -> bool {
 }
 
 /// The places a text takes on its widest line, a Chinese or Japanese character two.
-fn places(s: &str) -> usize {
+pub(crate) fn places(s: &str) -> usize {
     let line = |l: &str| {
         l.chars()
             .take(100)
@@ -1705,7 +1720,7 @@ pub const VIEW_EXPORTS: [&str; 4] = [
 /// workspace ([`Session::export_view`]).
 pub const VIEW_CONVERT: &str = "file.convert";
 
-/// The command of a viewer's Redact a copy (`{action: "redact", data?}`): the view's saved file
+/// The command of a viewer's Redact a copy (`{action: "redact", data?, texts?, pictures?}`): the view's saved file
 /// redacted, written under the server's temporary folder and returned, never in the workspace
 /// ([`Session::export_view`]).
 pub const VIEW_REDACT: &str = "file.redact";
@@ -1726,7 +1741,7 @@ pub fn is_view_export(action: &Value) -> bool {
     )
 }
 
-/// The command and parameters of a viewer page's export (docs/dev/view-snapshot.md, "Exports"):
+/// The command and parameters of a viewer page's export (docs/dev/interface.md, "Exports from the viewer"):
 /// `{action: "export_data", page?, visual, kind?, format?: "csv"|"xlsx", format_culture?}` is
 /// `visual.export_data`, `{action: "export_pdf", page?, pages?, hidden?, pdf_a?, high_contrast?, scroll?}`
 /// is `report.export_pdf` of the page given (or the active one) for `pages` `"current"` or none,
@@ -1736,8 +1751,8 @@ pub fn is_view_export(action: &Value) -> bool {
 /// `report.render` of that page; `{action: "document", format?: "markdown"|"html"|"xlsx",
 /// include_usage?, include_hidden?, m_source?}` is `model.document` as one file;
 /// `{action: "convert", format?: "pbix"|"pbit"|"pbip-tmdl"|"pbip-tmsl"}` is [`VIEW_CONVERT`] of
-/// the view's saved file; `{action: "redact", data?: bool}` is [`VIEW_REDACT`] of the view's saved
-/// file. Run it with [`Session::export_view`].
+/// the view's saved file; `{action: "redact", data?: bool, texts?: bool, pictures?: bool}` is
+/// [`VIEW_REDACT`] of the view's saved file. Run it with [`Session::export_view`].
 pub fn view_export_request(a: &Value) -> Result<(&'static str, Value), String> {
     let text = |k: &str| -> Result<Option<&str>, String> {
         match a.get(k) {
@@ -1821,10 +1836,12 @@ pub fn view_export_request(a: &Value) -> Result<(&'static str, Value), String> {
         }
         Some("redact") => {
             let mut p = json!({});
-            match a.get("data") {
-                None | Some(Value::Null) => {}
-                Some(Value::Bool(b)) => p["data"] = json!(b),
-                Some(_) => return Err("`data` must be true or false".into()),
+            for k in ["data", "texts", "pictures"] {
+                match a.get(k) {
+                    None | Some(Value::Null) => {}
+                    Some(Value::Bool(b)) => p[k] = json!(b),
+                    Some(_) => return Err(format!("`{k}` must be true or false")),
+                }
             }
             Ok((VIEW_REDACT, p))
         }

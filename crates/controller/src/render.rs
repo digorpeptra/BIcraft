@@ -19,6 +19,8 @@ pub const RECOVERY_DIR: &str = "/var/lib/bicraft/recovery";
 /// Where the embed tokens' secret is mounted (`<dir>/secret`, docs/dev/embedding.md), as in the
 /// `bicraft` chart.
 pub const EMBED_DIR: &str = "/etc/bicraft/embed";
+/// Where the organization's authorities are mounted (`<dir>/ca.pem`), as in the `bicraft` chart.
+pub const NETWORK_CA_DIR: &str = "/etc/bicraft/network-ca";
 
 /// Where `pod.viewerLogins` keeps the viewer's logins: in the recovery volume, under a name no
 /// workspace id can have.
@@ -153,7 +155,7 @@ fn workload(cfg: &Config, w: &Workspace, part: Part, replicas: u32, trusted: &[S
         p.shutdown_grace_seconds.to_string(),
         "--max-upload-bytes".into(),
         p.max_upload_bytes.clone(),
-        // One JSON line per request, without model data or user ids (docs/dev/kubernetes.md, "Observability").
+        // One JSON line per request, without model data or user ids (docs/dev/web-deployment.md, "Logs and metrics").
         "--log-format".into(),
         "json".into(),
         "--proxy-user-header".into(),
@@ -210,10 +212,19 @@ fn workload(cfg: &Config, w: &Workspace, part: Part, replicas: u32, trusted: &[S
         args.push("--local-offset".into());
         args.push(p.local_offset.clone());
     }
+    if !p.language.is_empty() {
+        args.push("--lang".into());
+        args.push(p.language.clone());
+    }
     // embedding (docs/dev/embedding.md): the origins that may frame the embed page
     for o in &p.embed_origins {
         args.push("--embed-origin".into());
         args.push(o.clone());
+    }
+    // the pod's figures, on a port of their own that the gateway and the Service never route to
+    if let Some(m) = &cfg.metrics {
+        args.push("--metrics-listen".into());
+        args.push(format!("0.0.0.0:{}", m.port));
     }
     args.extend(p.extra_args.iter().cloned());
     let network = w.egress.iter().any(|(_, e)| e.allow_network);
@@ -274,6 +285,9 @@ fn workload(cfg: &Config, w: &Workspace, part: Part, replicas: u32, trusted: &[S
             "valueFrom": {"secretKeyRef": {"name": s.name, "key": s.key}},
         }));
     }
+    if p.network_ca.is_some() {
+        envs.push(env("BICRAFT_CA_FILE", format!("{NETWORK_CA_DIR}/ca.pem")));
+    }
     envs.extend(p.extra_env.iter().cloned());
 
     let mut requests = Map::new();
@@ -324,13 +338,27 @@ fn workload(cfg: &Config, w: &Workspace, part: Part, replicas: u32, trusted: &[S
             "secretName": s.name, "items": [{"key": s.key, "path": "secret"}],
         }}));
     }
+    // the replicas too: their readers' queries go out the same way
+    if let Some(a) = &p.network_ca {
+        mounts.push(json!({"name": "network-ca", "mountPath": NETWORK_CA_DIR, "readOnly": true}));
+        let items = json!([{"key": a.key, "path": "ca.pem"}]);
+        volumes.push(if a.secret_name.is_empty() {
+            json!({"name": "network-ca", "configMap": {"name": a.config_map_name, "items": items}})
+        } else {
+            json!({"name": "network-ca", "secret": {"secretName": a.secret_name, "items": items}})
+        });
+    }
+    let mut ports = vec![json!({"name": "http", "containerPort": cfg.port, "protocol": "TCP"})];
+    if let Some(m) = &cfg.metrics {
+        ports.push(json!({"name": "metrics", "containerPort": m.port, "protocol": "TCP"}));
+    }
     let container = json!({
         "name": "bicraft",
         "image": cfg.image,
         "imagePullPolicy": cfg.image_pull_policy,
         "args": args,
         "env": envs,
-        "ports": [{"name": "http", "containerPort": cfg.port, "protocol": "TCP"}],
+        "ports": ports,
         "livenessProbe": {
             "httpGet": {"path": "/healthz", "port": "http"},
             "initialDelaySeconds": 5, "periodSeconds": 10, "timeoutSeconds": 5, "failureThreshold": 6,
@@ -387,10 +415,20 @@ fn workload(cfg: &Config, w: &Workspace, part: Part, replicas: u32, trusted: &[S
         }
     }
     let mut template_meta = json!({"labels": labels(cfg, &w.name, part)});
-    if !p.annotations.is_empty()
+    let mut annotations = p.annotations.clone();
+    if let Some(m) = cfg.metrics.as_ref().filter(|m| m.pod_annotations) {
+        for (key, value) in [
+            ("prometheus.io/scrape", "true".to_string()),
+            ("prometheus.io/port", m.port.to_string()),
+            ("prometheus.io/path", "/metrics".to_string()),
+        ] {
+            annotations.entry(key.into()).or_insert(value);
+        }
+    }
+    if !annotations.is_empty()
         && let Some(o) = template_meta.as_object_mut()
     {
-        o.insert("annotations".into(), json!(p.annotations));
+        o.insert("annotations".into(), json!(annotations));
     }
     json!({
         "apiVersion": "apps/v1",
@@ -456,6 +494,20 @@ pub fn network_policy(cfg: &Config, w: &Workspace, part: Part) -> Value {
             .collect();
         egress.push(json!({"to": to, "ports": ports}));
     }
+    let mut ingress = vec![json!({
+        "from": [{"podSelector": {"matchLabels": cfg.controller_pod_labels}}],
+        "ports": [{"port": "http", "protocol": "TCP"}],
+    })];
+    if let Some(m) = &cfg.metrics {
+        let mut rule = json!({"ports": [{"port": "metrics", "protocol": "TCP"}]});
+        // (without anybody named, any pod of the cluster: the chart of one workspace does the same)
+        if !m.scrape_from.is_empty()
+            && let Some(o) = rule.as_object_mut()
+        {
+            o.insert("from".into(), json!(m.scrape_from));
+        }
+        ingress.push(rule);
+    }
     json!({
         "apiVersion": "networking.k8s.io/v1",
         "kind": "NetworkPolicy",
@@ -463,10 +515,7 @@ pub fn network_policy(cfg: &Config, w: &Workspace, part: Part) -> Value {
         "spec": {
             "podSelector": {"matchLabels": selector_labels(&w.name, part)},
             "policyTypes": ["Ingress", "Egress"],
-            "ingress": [{
-                "from": [{"podSelector": {"matchLabels": cfg.controller_pod_labels}}],
-                "ports": [{"port": "http", "protocol": "TCP"}],
-            }],
+            "ingress": ingress,
             "egress": egress,
         },
     })
@@ -620,6 +669,41 @@ mod tests {
         );
     }
 
+    /// The figures have a port of their own, which the Service does not route to and only the scrapers named may
+    /// reach; without the setting nothing listens there.
+    #[test]
+    fn the_figures_of_a_pod_are_on_a_port_of_their_own() {
+        let w = ws(WorkspaceSpec::default());
+        let mut cfg = sample();
+        let without = deployment(&cfg, &w, 1, &[]).to_string();
+        assert!(!without.contains("metrics") && !without.contains("prometheus"));
+        let from = json!({"namespaceSelector": {"matchLabels": {"name": "monitoring"}}});
+        cfg.metrics = Some(crate::config::PodMetrics {
+            port: 9090,
+            pod_annotations: true,
+            scrape_from: vec![from.clone()],
+        });
+        for (d, part) in [
+            (deployment(&cfg, &w, 1, &[]), Part::Main),
+            (read_deployment(&cfg, &w, 1, &[]), Part::Read),
+        ] {
+            let args = d["spec"]["template"]["spec"]["containers"][0]["args"].to_string();
+            assert!(args.contains(r#""--metrics-listen","0.0.0.0:9090""#), "{args}");
+            let notes = &d["spec"]["template"]["metadata"]["annotations"];
+            assert_eq!(notes["prometheus.io/port"], "9090");
+            let rules = network_policy(&cfg, &w, part)["spec"]["ingress"].clone();
+            let rules = rules.as_array().unwrap();
+            let of = |port: &str| {
+                let all = rules.iter().filter(|r| r["ports"][0]["port"] == port);
+                all.map(|r| r["from"].clone()).collect::<Vec<_>>()
+            };
+            assert_eq!(of("metrics"), [json!([from])]);
+            assert_eq!(of("http").len(), 1);
+            assert!(of("http")[0].to_string().contains("bicraft-controller"));
+        }
+        assert!(!service(&cfg, &w).to_string().contains("metrics"));
+    }
+
     #[test]
     fn egress_profiles_open_the_network() {
         let cfg = sample();
@@ -694,6 +778,7 @@ mod tests {
             "--viewer-control",
             "--allow-autosave",
             "--local-offset",
+            "--lang",
         ] {
             assert!(!args.iter().any(|a| a == flag), "{flag}");
         }
@@ -719,6 +804,7 @@ mod tests {
         cfg.pod.view_idle_seconds = 600;
         cfg.pod.allow_autosave = true;
         cfg.pod.local_offset = "+02:00".into();
+        cfg.pod.language = "fr-FR".into();
         cfg.pod.viewer_control = Some(crate::config::SecretKey {
             name: "ctl".into(),
             key: "token".into(),
@@ -730,6 +816,7 @@ mod tests {
             ["--max-views", "16"],
             ["--view-idle", "600"],
             ["--local-offset", "+02:00"],
+            ["--lang", "fr-FR"],
         ] {
             assert!(args.windows(2).any(|a| a == pair), "{pair:?}");
         }
@@ -749,6 +836,49 @@ mod tests {
             2
         );
         assert!(recovery_claim(&cfg, &w).is_none());
+    }
+
+    /// Behind a proxy that opens TLS, a workspace's queries need the organization's authority as much as
+    /// the controller's sign-ins do, its read replicas' included.
+    #[test]
+    fn every_pod_of_a_workspace_has_the_organizations_authorities() {
+        let w = ws(WorkspaceSpec {
+            read_replicas: Some(1),
+            ..WorkspaceSpec::default()
+        });
+        let pods = |cfg: &Config| [deployment(cfg, &w, 1, &[]), read_deployment(cfg, &w, 1, &[])];
+        for d in pods(&sample()) {
+            assert!(env_of(&d, "BICRAFT_CA_FILE").is_none());
+            assert!(!d.to_string().contains("network-ca"));
+        }
+        for (kind, name, field) in [
+            ("configMap", "configMapName", "name"),
+            ("secret", "secretName", "secretName"),
+        ] {
+            let mut cfg = sample();
+            let a = json!({name: "company-ca", "key": "root.crt"});
+            cfg.pod.network_ca = Some(serde_json::from_value(a).unwrap());
+            for d in pods(&cfg) {
+                let file = env_of(&d, "BICRAFT_CA_FILE").unwrap()["value"].to_string();
+                let pod = &d["spec"]["template"]["spec"];
+                let named = |list: &Value| -> Value {
+                    let list = list.as_array().unwrap();
+                    list.iter().find(|v| v["name"] == "network-ca").unwrap().clone()
+                };
+                let mount = named(&pod["containers"][0]["volumeMounts"]);
+                let source = named(&pod["volumes"])[kind].clone();
+                assert_eq!(source[field], "company-ca");
+                assert_eq!(source["items"][0]["key"], "root.crt");
+                assert_eq!(
+                    file.trim_matches('"'),
+                    format!(
+                        "{}/{}",
+                        mount["mountPath"].as_str().unwrap(),
+                        source["items"][0]["path"].as_str().unwrap()
+                    )
+                );
+            }
+        }
     }
 
     #[test]

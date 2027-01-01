@@ -1,5 +1,5 @@
-//! Tables loaded by Power Query kept for the next session (`docs/dev/storage-engine.md`, "Tables kept
-//! between sessions", gap G270): the rows of a table a session loaded from its query are written
+//! Tables loaded by Power Query kept for the next session (`docs/dev/memory-and-files.md`, "Tables kept between
+//! sessions", gap G270): the rows of a table a session loaded from its query are written
 //! to one file of a cache folder of this user, and a later session reads them back instead of
 //! running the query, when nothing they came from has changed.
 //!
@@ -45,7 +45,7 @@ use crate::kept_here::{Home, Kind, owner_only, private, used};
 mod columns;
 
 /// The file's first bytes.
-const MAGIC: &[u8; 8] = b"BCTABLE\x02";
+const MAGIC: &[u8; 8] = b"BCTABLE\x03";
 /// A source modified less than this before its load started may be written again under the same
 /// time: the coarsest file times step by two seconds.
 const SETTLED: Duration = Duration::from_secs(2);
@@ -152,7 +152,7 @@ pub(super) fn slot(s: &Session, model: &SemanticModel, t: &Table, root: Option<&
         }
         part(text.as_bytes());
     }
-    let name: String = h.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    let name = bicraft_env::encode::hex(h.finish().as_ref());
     Some(Slot {
         path: Kind::Tables.file(&dir, &name),
         home,
@@ -206,7 +206,7 @@ impl Slot {
 
     /// Keeps `data`, loaded from `started` on in `took`, whose queries read what `trace` says:
     /// written by a thread of `kept`, so that the visuals do not wait for it. The columns no question read yet
-    /// are made ready first, while `idle` says that no question runs.
+    /// are made ready first, while `idle` says that no question runs, and what they add up to is kept with them.
     pub(super) fn keep(
         self,
         kept: &KeptTables,
@@ -214,6 +214,7 @@ impl Slot {
         trace: Trace,
         (started, took): (SystemTime, Duration),
         idle: impl Fn() -> bool + Send + Sync + 'static,
+        memory: &'static bicraft_mem::Pool,
     ) {
         if trace.is_volatile() || (!self.always && took < MIN_LOAD) {
             return;
@@ -223,6 +224,9 @@ impl Slot {
         let run = move || {
             let idle = || ends.load(Ordering::Acquire) || idle();
             super::store::make_ready(vec![Arc::downgrade(&data)], idle);
+            if super::facts::on() {
+                super::facts::fill_tables(&[Arc::downgrade(&data)], &idle, memory);
+            }
             if let Ok(data) = data.whole() {
                 let _ = self.write(&data, &trace, started, took);
             }
@@ -425,6 +429,7 @@ fn write_file(
         let Some(c) = data.columns.get(name) else { continue };
         w.str(name)?;
         columns::write(&mut w, c, data.rows)?;
+        super::facts::write_with(&mut w, c)?;
     }
     w.finish()?.flush()
 }
@@ -466,7 +471,8 @@ pub(crate) fn fuzz(data: &[u8]) {
 const FUZZED_ROWS: usize = 1 << 16;
 
 /// Whether every table a session loads is written, then read back and used so (`BICRAFT_TABLE_READ_BACK=1`):
-/// what the tests run with to go over the tables of a second session (`docs/dev/ci.md`).
+/// what the tests run with to go over the tables of a second session (`docs/dev/checks.md`, "The tables of a second
+/// session").
 fn reads_back() -> bool {
     static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ASKED.once(|| bicraft_env::var("BICRAFT_TABLE_READ_BACK").is_ok_and(|v| v.trim() == "1"))
@@ -502,10 +508,13 @@ enum Kept {
     Stale,
 }
 
-/// The rows of a file, and its columns by lower-case name.
+/// A column of a file: its lower-case name, its rows, and what is known of it.
+type RawColumn = (String, columns::Raw, Vec<(super::Agg, super::general::V)>);
+
+/// The rows of a file, and its columns.
 struct Raw {
     rows: usize,
-    columns: Vec<(String, columns::Raw)>,
+    columns: Vec<RawColumn>,
 }
 
 impl Raw {
@@ -514,15 +523,17 @@ impl Raw {
         let given: Vec<_> = self
             .columns
             .into_iter()
-            .map(|(name, raw)| Mutex::new(Some((name, raw))))
+            .map(|column| Mutex::new(Some(column)))
             .collect();
         let made = bicraft_scan::pool::map(given.len(), |i| {
             let mut one = given
                 .get(i)?
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let (name, raw) = one.take()?;
-            Some((name, Arc::new(raw.made()?)))
+            let (name, raw, known) = one.take()?;
+            let column = raw.made()?;
+            super::facts::know_again(&column, known);
+            Some((name, Arc::new(column)))
         })?;
         let columns = made.into_iter().collect::<Option<HashMap<_, _>>>()?;
         (columns.len() == given.len()).then(|| LiteralTable::of(self.rows, columns))
@@ -576,10 +587,16 @@ fn read_head(r: &mut In<impl Read>) -> Option<usize> {
     usize::try_from(r.u64()?).ok()
 }
 
-fn read_columns(r: &mut In<impl Read>, rows: usize) -> Option<Vec<(String, columns::Raw)>> {
+fn read_columns(r: &mut In<impl Read>, rows: usize) -> Option<Vec<RawColumn>> {
     let n = r.u64().filter(|n| *n <= MAX_COLUMNS)?;
     (0..n)
-        .map(|_| Some((r.str()?, columns::read(r, rows)?)))
+        .map(|_| {
+            Some((
+                r.str()?,
+                columns::read(r, rows)?,
+                super::facts::read_with(r, rows)?,
+            ))
+        })
         .collect()
 }
 

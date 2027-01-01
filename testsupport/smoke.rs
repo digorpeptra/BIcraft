@@ -1,4 +1,4 @@
-//! The deterministic mutation engine of the fuzz smoke tests (docs/dev/fuzzing.md), for the crates
+//! The deterministic mutation engine of the fuzz smoke tests (docs/dev/checks.md, "The smoke tests"), for the crates
 //! whose `tests/fuzz_smoke.rs` includes this file with a `#[path]` attribute (as `tempdir.rs`: not
 //! a crate, so no dependency edge).
 #![allow(dead_code)]

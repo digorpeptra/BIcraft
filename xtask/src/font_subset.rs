@@ -1,5 +1,5 @@
 //! Glyph subsets of TrueType fonts (`glyf` outlines) for BIcraft's bundled fallback faces
-//! (docs/dev/design.md, "Typography"; docs/dev/render.md, "Fonts").
+//! (docs/dev/interface.md, "Fonts and text sizes"; docs/dev/render.md, "Fonts").
 //!
 //! - `cargo xtask font-subset IN.ttf OUT.ttf CHARS`: one subset. Glyph ids are kept as they are:
 //!   the glyphs of `CHARS` (and the components of composite glyphs) keep their outlines, every
@@ -18,7 +18,15 @@
 //!   characters of [`CARLITO_RANGES`] it has, glyphs renumbered; it writes
 //!   `crates/render/fonts/carlito/SOURCE.txt`.
 //!
-//! In both, the character map lists the kept characters only (format 4, plus format 12 for
+//! - `cargo xtask font-subset office SRC_DIR`: the renderer's stand-ins for other Office fonts
+//!   (`crates/render/fonts/office/`, listed in [`OFFICE`]) from the packages of these fonts on npm,
+//!   each unpacked in a folder of `SRC_DIR` named after the font. The characters are those of Carlito.
+//!
+//! - `cargo xtask font-subset emoji SRC_DIR`: the renderer's emoji in colours (`crates/render/fonts/emoji/`):
+//!   every glyph of Noto Color Emoji, from its npm package unpacked in `SRC_DIR`, without the second drawing of each
+//!   it holds (`SVG `) and the tables of vertical text, packed with zlib.
+//!
+//! In the others, the character map lists the kept characters only (format 4, plus format 12 for
 //! characters outside the BMP), `post` becomes format 3 (no glyph names), and the layout tables
 //! (`GSUB`, `GPOS`, `GDEF`…) and hinting tables are dropped, except the kerning: the pair
 //! adjustments of the font's GPOS `kern` feature between the kept glyphs become a `kern` table,
@@ -241,6 +249,8 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
     match args {
         [b, src] if b == "bundle" => bundle(Path::new(src)),
         [b, src] if b == "carlito" => carlito(Path::new(src)),
+        [b, src] if b == "office" => office(Path::new(src)),
+        [b, src] if b == "emoji" => emoji(Path::new(src)),
         [input, output, chars] => {
             let data = std::fs::read(input).map_err(|e| format!("{input}: {e}"))?;
             let wanted = parse_chars(chars)?;
@@ -257,7 +267,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        _ => Err("usage: cargo xtask font-subset IN.ttf OUT.ttf CHARS | font-subset bundle SRC_DIR | font-subset carlito SRC_DIR".into()),
+        _ => Err("usage: cargo xtask font-subset IN.ttf OUT.ttf CHARS | font-subset bundle SRC_DIR | font-subset carlito SRC_DIR | font-subset office SRC_DIR | font-subset emoji SRC_DIR".into()),
     }
 }
 
@@ -621,6 +631,229 @@ fn carlito(src: &Path) -> Result<(), String> {
         );
     }
     std::fs::write(dir.join("SOURCE.txt"), doc).map_err(|e| format!("SOURCE.txt: {e}"))?;
+    Ok(())
+}
+
+/// A family with the advance widths of an Office font, as static files of an npm package made from
+/// Google Fonts.
+pub struct OfficeFamily {
+    pub name: &'static str,
+    pub stands_for: &'static str,
+    pub package: &'static str,
+    pub release: &'static str,
+    pub archive_sha256: &'static str,
+    pub version: &'static str,
+    /// Of the files of [`OFFICE_STYLES`].
+    pub sha256: [&'static str; 4],
+}
+
+/// Each style's folder in a package, and its name in the subset's file.
+const OFFICE_STYLES: [(&str, &str); 4] = [
+    ("400Regular", "Regular"),
+    ("700Bold", "Bold"),
+    ("400Regular_Italic", "Italic"),
+    ("700Bold_Italic", "BoldItalic"),
+];
+
+pub const OFFICE: &[OfficeFamily] = &[
+    OfficeFamily {
+        name: "Arimo",
+        stands_for: "Arial",
+        package: "@expo-google-fonts/arimo",
+        release: "0.4.3",
+        archive_sha256: "5058cb6ac604e7cbb63354abc464f09c4b6e02089a3c896ee02fa38eba23ae34",
+        version: "Version 1.341",
+        sha256: [
+            "88cc899855d30f9c779b73c3319d0e077b098f927187aafce11ca029add707a6",
+            "ec96ac9fdd94766f66f6140c1375bf011577558f88d43f76b3b59307d2a6bca3",
+            "6bd2c6a6fa87f4566cf0a92c5834884597acbd7be9719e550837865ac4167a42",
+            "b42b19c10bf5d526f00068303a643282c3df55a79c6fa2eea80b4a078a4a705a",
+        ],
+    },
+    OfficeFamily {
+        name: "Tinos",
+        stands_for: "Times New Roman",
+        package: "@expo-google-fonts/tinos",
+        release: "0.4.2",
+        archive_sha256: "5ebc8f9f3ee14e9425b1a14391c713f8228be49a9127a21f60b06c482f4a844a",
+        version: "Version 1.340",
+        sha256: [
+            "924ef269e73da94c1803ff68877f5d998dd16605c5ffad82ee181034f8a1fffe",
+            "576a19b5dc026cafe6ae8fde4c849588dae6475cf5d912cebdf2827388c43ad9",
+            "4a52de5bcf70e37bd71949f8a85302b75795a1943aedffbbee4f2db7744e1c81",
+            "10c90ef7896d758923c06a1485d7824cdb457466da0bf7d42f81c5228931281b",
+        ],
+    },
+    OfficeFamily {
+        name: "Cousine",
+        stands_for: "Courier New",
+        package: "@expo-google-fonts/cousine",
+        release: "0.4.3",
+        archive_sha256: "572f7f4282b3d972e21d4a976789c56d523b31b15bb972592083389f92151385",
+        version: "Version 1.241",
+        sha256: [
+            "ca2264d6750d6c47df703be4486361a37ab943d42de6ea2bf794b7c7af767799",
+            "f03c46c4bc5c0a3af4a1f4fbe5e3e16954581cced05cea20b3bffe12740d99d3",
+            "f1626b7287db36af8ba2ff88840c82f121f4cbda8971fe3f717f975e9fd782a8",
+            "acb798f3629cda0041fbd6234237cf549a1b932792f2a71b0986eb3e1382ed37",
+        ],
+    },
+    OfficeFamily {
+        name: "Caladea",
+        stands_for: "Cambria",
+        package: "@expo-google-fonts/caladea",
+        release: "0.4.2",
+        archive_sha256: "bf763c7e1bc826711ab0aa61abe50a67438c67d36c1b8fda8e68a4932da61948",
+        version: "Version 1.001",
+        sha256: [
+            "59faf27a90dee5c1b7813b12b26c725ea88adc1bfe37b0ac8e0b8b32a5732c2a",
+            "11d1e1dc461d1e491b6a396d91934c3bb09d06a77cc3d21ad0b10346c39c3ec2",
+            "669e65b265d40899b59d7f3531ca136b7e0fda80a3d1b5d47bbe7825be81fbe3",
+            "93d7c2003fe3fd8381cbd518af6cc2f4b510a37c7741c49a95893b6da8edbbc7",
+        ],
+    },
+    OfficeFamily {
+        name: "Gelasio",
+        stands_for: "Georgia",
+        package: "@expo-google-fonts/gelasio",
+        release: "0.4.1",
+        archive_sha256: "5335095e80bb23872f8e553e40dbe5a2d570286ad3af49b9675fd68c8a7d9d91",
+        version: "Version 1.008",
+        sha256: [
+            "44aae47442ad39e623788930f38f1e702febcf094c284c5058bf49f7da23de9a",
+            "fade86eca52203e2ccaf9aee494aa4b0335589879738c47e9d92a53630696d10",
+            "2b24b3d41c06d030a31db6610454595775e572a2992d73171cab783407d202a8",
+            "24f1cb5cf5f765acc5d744a54a6c5dfe34723e58842f5b1b696716497e032852",
+        ],
+    },
+];
+
+/// `font-subset office SRC_DIR`.
+fn office(src: &Path) -> Result<(), String> {
+    let dir = crate::root().join("crates/render/fonts/office");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let wanted: BTreeSet<char> = CARLITO_RANGES
+        .iter()
+        .flat_map(|(a, b)| (*a..=*b).filter_map(char::from_u32))
+        .filter(|c| !c.is_control())
+        .collect();
+    let mut doc = String::from(
+        "The renderer's stand-ins for Arial, Times New Roman, Courier New, Cambria and Georgia: fonts with\n\
+         the same advance widths, used when a visual asks for one of these and it is not installed. Glyph\n\
+         subsets made by `cargo xtask font-subset office SRC_DIR` (xtask/src/font_subset.rs: the files,\n\
+         SHA-256 and the Unicode ranges kept): glyphs renumbered; cmap of the kept characters only; post\n\
+         format 3; the GPOS kerning between the kept glyphs written as a kern table, other layout and\n\
+         hinting tables dropped; name table kept. Licence: SIL Open Font License 1.1, no Reserved Font\n\
+         Name. The OFL-*.txt files here are the packages' LICENSE_FONT files, unmodified.\n",
+    );
+    for f in OFFICE {
+        let _ = write!(
+            doc,
+            "\n{name} ({version}), for {of}\n\
+             Upstream:  https://github.com/google/fonts, ofl/{lower}, as static files in the npm package\n\
+             \x20          {package} {release}\n\
+             Archive:   https://registry.npmjs.org/{package}/-/{lower}-{release}.tgz\n\
+             \x20          SHA-256 {archive}\n\
+             Licence:   OFL-{name}.txt\n",
+            name = f.name,
+            version = f.version,
+            of = f.stands_for,
+            lower = f.name.to_lowercase(),
+            package = f.package,
+            release = f.release,
+            archive = f.archive_sha256,
+        );
+        for ((folder, style), sha) in OFFICE_STYLES.iter().zip(f.sha256) {
+            let file = format!("{folder}/{}_{folder}.ttf", f.name);
+            let path = src.join(f.name.to_lowercase()).join("package").join(&file);
+            let data = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let got = sha256_hex(&data);
+            if got != sha {
+                return Err(format!("{}: SHA-256 {got}, expected {sha}", path.display()));
+            }
+            let (out, kept, _) = subset(&data, &wanted, true)?;
+            let kept: BTreeSet<char> = kept.into_iter().collect();
+            let out_name = format!("{}-{style}-subset.ttf", f.name);
+            std::fs::write(dir.join(&out_name), &out).map_err(|e| format!("{out_name}: {e}"))?;
+            eprintln!(
+                "font-subset: {out_name} {} chars, {} bytes",
+                kept.len(),
+                out.len()
+            );
+            let _ = write!(
+                doc,
+                "\n{out_name}: a glyph subset of {file}.\n\
+                 Source:    {len} bytes, SHA-256 {sha}\n\
+                 Subset:    SHA-256 {osha} ({olen} bytes)\n\
+                 Characters ({n}): {chars}\n",
+                len = data.len(),
+                osha = sha256_hex(&out),
+                olen = out.len(),
+                n = kept.len(),
+                chars = wrap(&ranges_text(&kept), 88, "           "),
+            );
+        }
+    }
+    std::fs::write(dir.join("SOURCE.txt"), doc).map_err(|e| format!("SOURCE.txt: {e}"))?;
+    Ok(())
+}
+
+const EMOJI_PACKAGE: &str = "@expo-google-fonts/noto-color-emoji";
+const EMOJI_RELEASE: &str = "0.4.8";
+const EMOJI_ARCHIVE_SHA256: &str = "be29e64c716a36e23e44b58a516a70c98f43a8cc0200b5eb8e0c67c4d9220527";
+const EMOJI_SHA256: &str = "d8c8a5e2eaecf93bf46be895640139d344ace174e2cdb6b0d988f7e83fd97844";
+const EMOJI_FILE: &str = "400Regular/NotoColorEmoji_400Regular.ttf";
+
+/// `font-subset emoji SRC_DIR`.
+fn emoji(src: &Path) -> Result<(), String> {
+    let dir = crate::root().join("crates/render/fonts/emoji");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = src.join("package").join(EMOJI_FILE);
+    let data = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let got = sha256_hex(&data);
+    if got != EMOJI_SHA256 {
+        return Err(format!(
+            "{}: SHA-256 {got}, expected {EMOJI_SHA256}",
+            path.display()
+        ));
+    }
+    let mut t = tables(&data)?;
+    let name = t.get(b"name").cloned().ok_or("no name table")?;
+    for left_out in [b"SVG ", b"vhea", b"vmtx"] {
+        t.remove(left_out);
+    }
+    let font = write(&t)?;
+    let mut packed = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    std::io::Write::write_all(&mut packed, &font).map_err(|e| e.to_string())?;
+    let packed = packed.finish().map_err(|e| e.to_string())?;
+    let out_name = "NotoColorEmoji-Regular.ttf.zz";
+    std::fs::write(dir.join(out_name), &packed).map_err(|e| format!("{out_name}: {e}"))?;
+    let doc = format!(
+        "Noto Color Emoji, the renderer's emoji in colours: every glyph and character of the file, made by\n\
+         `cargo xtask font-subset emoji SRC_DIR` (xtask/src/font_subset.rs). Left out: the SVG table, which\n\
+         draws the same emoji a second time, and the tables of vertical text. The others are as they were\n\
+         (shapes and gradients: glyf, COLR, CPAL; flags, families and skins: GSUB); the file is packed with zlib.\n\n\
+         {name} ({version})\n\
+         Upstream:  https://github.com/googlefonts/noto-emoji, as a static file in the npm package\n\
+         \x20          {EMOJI_PACKAGE} {EMOJI_RELEASE}, made from https://github.com/google/fonts\n\
+         \x20          (ofl/notocoloremoji)\n\
+         Archive:   https://registry.npmjs.org/{EMOJI_PACKAGE}/-/noto-color-emoji-{EMOJI_RELEASE}.tgz\n\
+         \x20          SHA-256 {EMOJI_ARCHIVE_SHA256}\n\
+         Source:    package/{EMOJI_FILE} ({len} bytes)\n\
+         \x20          SHA-256 {EMOJI_SHA256}\n\
+         Font:      {flen} bytes, SHA-256 {fsha}\n\
+         Packed:    {out_name}, {plen} bytes\n\
+         Licence:   SIL Open Font License 1.1, no Reserved Font Name; copyright 2021 Google Inc.:\n\
+         \x20          OFL-NotoColorEmoji.txt, the package's LICENSE_FONT file, unmodified\n",
+        name = name_string(&name, 1).unwrap_or_default(),
+        version = name_string(&name, 5).unwrap_or_default(),
+        len = data.len(),
+        flen = font.len(),
+        fsha = sha256_hex(&font),
+        plen = packed.len(),
+    );
+    std::fs::write(dir.join("SOURCE.txt"), doc).map_err(|e| format!("SOURCE.txt: {e}"))?;
+    eprintln!("font-subset: {out_name} {} bytes", packed.len());
     Ok(())
 }
 

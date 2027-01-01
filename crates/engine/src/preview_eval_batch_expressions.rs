@@ -1,5 +1,6 @@
 //! An aggregation of an expression over the rows of a table (`SUMX(Sales, Sales[Qty] * RELATED(Prod[Price]))`), in the
-//! plan by blocks (`docs/dev/batch-evaluation.md`): asked of the store whole, as that of a column is, for every cell at once.
+//! plan by blocks (`docs/dev/engine.md`, "One pass over the rows"): asked of the store whole, as that of a column
+//! is, for every cell at once.
 //! Filter, value, cell and sum are then one pass over blocks, and nothing as long as the table is made between them.
 //!
 //! Role: aggregate row value (fast-path)
@@ -11,6 +12,7 @@ use bicraft_env::seams::Seam;
 use bicraft_model::DataType;
 
 use super::super::super::storage::batch_lists::Told;
+use super::super::super::storage::blocks::iterator_agg;
 use super::super::super::storage::{pure_function, word_argument};
 use super::super::plan::Planner;
 use super::*;
@@ -32,6 +34,9 @@ const MOST_KEPT: usize = 1 << 16;
 /// Values of a column whose order is made to tell the ones that a comparison keeps, at most: beyond, a pass over the rows costs less.
 const MOST_LISTED: usize = 1 << 16;
 
+/// A list that has fewer than one in so many of the values of its column sees few rows.
+const FEW_SEEN: usize = 4;
+
 /// Most lists of values each given to the store as a filter of its own.
 const MOST_LISTS: usize = 16;
 
@@ -40,6 +45,8 @@ thread_local! {
     /// The aggregations of expressions whose values were kept.
     pub(in super::super) static AGAIN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The iterators in lists whose numbers were made once for each row.
+    pub(in super::super) static ONCE_A_ROW: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The bytes of the cells kept last, and how much more the question had reserved once they were.
     pub(in super::super) static TOLD: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
@@ -230,8 +237,6 @@ impl Run<'_, '_, '_> {
             fc: base,
             rc: &[],
             env: &env,
-            depth: 0,
-            mdepth: 0,
         };
         #[cfg(not(test))]
         let one_type = true;
@@ -308,6 +313,86 @@ impl Run<'_, '_, '_> {
         HITS.with(|h| h.set(h.get() + 1));
         let made = built(made.len(), |i| Ok(made.get(i).cloned().unwrap_or(V::Blank)));
         Ok(Some(match count == f.n {
+            true => made,
+            false => made.at(&cells.of),
+        }))
+    }
+
+    /// The iterator `of` of `body` over the rows of a table of the model, in rows of `f` that see lists of its values: what the
+    /// store does not compute (functions of texts) is made once for each row, as numbers that one scan then adds up for every
+    /// list. `whole`: they are whole numbers by their type. `None`: another expression or table, or cells that see few of the rows.
+    pub(super) fn numbers_in_lists(
+        &mut self,
+        (of, whole): (&str, bool),
+        t: &T,
+        (rows, body): (Rows, &X),
+        f: &Rc<Frame>,
+    ) -> Out<Option<Column>> {
+        let T::Model(home, false) = t else {
+            return Ok(None);
+        };
+        let Some(agg) = iterator_agg(of) else {
+            return Ok(None);
+        };
+        let ctx = &f.ctx;
+        if ctx.by_value()
+            || !ctx.base.rels.is_empty()
+            || !ctx.rowed.is_empty()
+            || matches!(body, X::Row(..) | X::Const(_))
+            || !self
+                .outer(rows, |r, n| r.needs_x(body, &HashSet::new(), n))
+                .none()
+            || self.blind(f, *home)?.is_some()
+        {
+            return Ok(None);
+        }
+        // (all the rows are read: those of the filters that every cell has are not made alone)
+        let reach = self.eng.reach(&ctx.base, *home)?;
+        let reaches = |x: &Filter| reach.get(x.table).copied().unwrap_or(true);
+        if ctx.base.filters.iter().any(reaches) {
+            return Ok(None);
+        }
+        let own = match ctx.when.is_empty() {
+            true => Rc::clone(f),
+            false => match self.conditions_as_lists(*home, f, MOST_LISTED)? {
+                Some(f) => f,
+                None => return Ok(None),
+            },
+        };
+        let lists = self.lists_reaching(&own, *home)?;
+        let (cells, told) = self.cells_listed(*home, &lists, &own)?;
+        let few = told
+            .lists
+            .iter()
+            .any(|(l, of)| l.together(of.iter().copied()).len().saturating_mul(FEW_SEEN) < l.order.len());
+        if told.lists.is_empty() || few {
+            return Ok(None);
+        }
+        let n = self.eng.rows(*home)?;
+        let needs = self.outer(rows, |r, n| r.needs_x(body, &HashSet::new(), n));
+        let c = self.of_every_row((*home, n), (rows, body), &needs, f)?;
+        if c.err.is_some() {
+            return Ok(None);
+        }
+        self.step(n, n.saturating_mul(16))?;
+        let numbers = match doubles_held(&c, n) {
+            Some((v, blank)) => scan::RealValues::of_numbers(n, |i| {
+                let none = blank.as_ref().is_some_and(|b| b.get(i) == Some(&true));
+                v.get(i).copied().filter(|_| !none)
+            }),
+            None => None,
+        };
+        let Some(numbers) = numbers.filter(|_| !matches!(c.data, Data::Units(..))) else {
+            return Ok(None);
+        };
+        let base = Rc::clone(&own.ctx);
+        let Some(made) = (self.eng).listed_numbers((agg, *home), (numbers, whole), &base.base, &told)? else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        ONCE_A_ROW.with(|n| n.set(n.get().saturating_add(1)));
+        let made = built(made.len(), |i| Ok(made.get(i).cloned().unwrap_or(V::Blank)));
+        Ok(Some(match cells.first.len() == f.n {
             true => made,
             false => made.at(&cells.of),
         }))

@@ -65,6 +65,7 @@ pub enum Kind {
 #[derive(Debug)]
 pub struct Node {
     name: Arc<str>,
+    id: Option<i32>,
     kind: Kind,
     /// The definition level from which the field is present.
     def: u32,
@@ -76,6 +77,11 @@ pub struct Node {
 impl Node {
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The number the file's writer gave the field.
+    pub fn id(&self) -> Option<i32> {
+        self.id
     }
 
     pub fn kind(&self) -> Kind {
@@ -166,6 +172,7 @@ impl Schema<'_> {
         let node = |kind, shape| {
             Some(Node {
                 name: Arc::from(e.name.as_str()),
+                id: e.field_id,
                 kind,
                 def,
                 repeated: (e.repetition == Some(2)).then_some(rep),
@@ -264,6 +271,11 @@ impl<S: Source> Reader<S> {
     /// The selected columns, in schema order.
     pub fn fields(&self) -> &[Node] {
         &self.fields
+    }
+
+    /// Counts what is read against `budget`, which other readers share.
+    pub fn count_in(&mut self, budget: Budget) {
+        self.budget = budget;
     }
 
     /// The number of row groups.
@@ -471,10 +483,13 @@ fn entries(
             .ok_or_else(|| malformed("a page past its chunk"))?;
         pos = pos.checked_add(end).ok_or_else(|| malformed("bad page"))?;
         let count = |n: i32| {
-            usize::try_from(n)
-                .ok()
-                .filter(|n| *n <= total - out.len())
-                .ok_or_else(|| malformed("a page holds more values than its column chunk"))
+            let n = usize::try_from(n).ok().filter(|n| *n <= total - out.len());
+            let n = n.ok_or_else(|| malformed("a page holds more values than its column chunk"))?;
+            // (before its levels are made: a few bytes say any number of them)
+            if out.len().saturating_add(n) as u64 > caps.max_cells {
+                return Err(Error::Limit(format!("more than {} cells", caps.max_cells)));
+            }
+            Ok(n)
         };
         let length = |n: i32| usize::try_from(n).map_err(|_| malformed("a negative level length"));
         let (n, encoding, reps, defs, values) = match h.ty {

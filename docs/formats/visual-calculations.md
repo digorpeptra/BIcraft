@@ -85,15 +85,17 @@ as a measure's is, and fails nothing. The rows past the visual's row limit are i
 row limit" below). Since 2026-12-13 a window function's partitions are found and ordered once
 per level of the matrix and call, ranks read from the order, and sums kept running along each
 partition, so `RUNNINGSUM`, `MOVINGAVERAGE`, `PREVIOUS`, `NEXT`, `FIRST`, `LAST`, `OFFSET`,
-`INDEX`, `RANK`, `ROWNUMBER`, `RANGE`, `WINDOW` (with `SUM`, `AVERAGE`, `COUNT`, `SUMX`,
+`INDEX`, `RANK`, `ROWNUMBER`, `RANGE`, `WINDOW` (with `SUM`, `AVERAGE`, `COUNT`, `COUNTA`, `SUMX`,
 `AVERAGEX`, `COUNTX` and `COUNTROWS` over it) and `COLLAPSE`/`EXPAND` take time linear in the
 rows, n log n with the ordering. A sum of cells is the double nearest to their exact sum, as a
-measure's is ([G772](../gaps-open.md#g772-sums-of-doubles-what-is-left-2026-12-24)): a window of
+measure's is ([G772](../history/gaps-done.md#g772-sums-of-doubles-what-is-left-2026-12-24-closed-2027-01-01)): a window of
 more than 1,024 cells is the difference of two running sums along the walk, held without an
 error, and gives the same bits as its cells added one by one. A calculation visits at most
 64 million cells and positions are capped, so a huge position, or what is still visited per cell
-(`LOOKUP`, `MIN`/`MAX` over a wide window, an `ORDERBY` expression under `VAR`), gives a reason,
-never an overflow. The semantics come from the Learn
+(an `ORDERBY` expression under `VAR`), gives a reason,
+never an overflow. `LOOKUP` finds its rows in an index of the level by the fields it names
+(`preview_viscalc_found.rs`), for values of the kind each field holds, and `MIN` and `MAX` over a window of more than 1,024 cells are read from
+the least and the greatest of each run of 2, 4, 8… cells of its partition. The semantics come from the Learn
 pages of each function (`LOOKUP`, `LOOKUPWITHTOTALS`, `OFFSET`, `INDEX`, `WINDOW`, `RANK`,
 `ROWNUMBER` and the overview's Axis, Reset, OrderBy and PartitionBy sections). Checked against
 Microsoft's engine on 2026-12-02 (Power BI Desktop 2.160.1151.0, `tests/visual_calculations`,
@@ -139,7 +141,7 @@ given at its total, as it does the other axes' fields.
 ### Whole numbers past 2^53 (2026-12-23, G324)
 
 A whole number of 9·10^15 or more is held by its 64 bits (`V::Whole`), as the evaluator holds it
-([storage-engine.md](../dev/storage-engine.md#whole-numbers-preview_wholers-2026-12-23-g286): the choice and the rules of
+([engine.md](../dev/engine.md#whole-numbers-past-a-double): the choice and the rules of
 the operators). Identifiers of 17 to 19 digits that share their nearest double are two members of an axis, two keys
 of an order and two values of a lookup, and sums of whole numbers are exact.
 
@@ -197,7 +199,7 @@ opened and refreshed in Desktop, each table's and matrix's cells read from the p
   and the calculations of those rows see every row of the visual. Since 2026-12-23 the matrix
   holds every row of the visual's result (up to 5,000,000 of them, 1,000,000 before) and of a
   matrix's subtotal levels, read from the columns the result is held as, eight bytes a cell
-  ([render.md](../dev/render.md#results-past-a-million-rows-2026-12-23-g165-35)), those that "Show value
+  ([render.md](../dev/render.md#results-past-a-million-rows)), those that "Show value
   as" divides included, and the window functions walk them in linear time (above). A larger visual is
   refused: a calculation is never made of a part of the rows. A level that would take more than
   5,000,000 cells once densified is not densified, and the data's `visual_calculations_notes` and the

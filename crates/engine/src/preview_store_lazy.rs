@@ -1,4 +1,5 @@
-//! Columns read segment by segment (`docs/dev/beyond-ram.md`, lot 3): a column too large for the
+//! Columns read segment by segment (`docs/dev/memory-and-files.md`, "Segments on demand"): a column too large
+//! for the
 //! memory budget keeps its id table, its dictionary and each segment's statistics; the segments'
 //! data is read from the backup when a scan reaches them ([`bicraft_scan::lazy`]).
 

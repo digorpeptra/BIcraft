@@ -25,7 +25,7 @@ A page needs a name, a sentence that says when to use the visual, the questions 
 - `pictures` says which variants are together on the cover of [visuals.md](../visuals.md), and a page's `file`, `strip` and `abreast` the name of its pictures there, the height of its strip, and how many of its other faces stand in a row.
 - `dress` gives Power BI's own visuals what their look asks of them, and the sizes they take on a phone. `$ink` in a command or in a setting is the look's `ink`.
 - Power BI's own visuals have no patterns, outlines nor bar ends: their pages take the colours, the fonts and the ground of the look, and Columns, Bars, Areas and Pie and donut begin with the same chart by BIcraft, in the whole identity.
-- The fonts are lists that end with one Linux has: Georgia, Trebuchet MS, Arial Black, Consolas, Courier New, Rockwell. The pictures of this page are drawn with the fonts of a Linux machine, so Georgia is Liberation Serif there.
+- The fonts are lists that end with one Linux has: Georgia, Trebuchet MS, Arial Black, Consolas, Courier New, Rockwell. The pictures of this page are drawn with the fonts of a Linux machine; Georgia is the bundled Gelasio there, of the same widths.
 
 Tests keep it true. `crates/engine/tests/report/inspiration_tests.rs`: every variant draws and its settings change what is
 drawn, in both languages; the contents lead to every page, and each of BIcraft's visuals and of the ready identities has one; the first and the last variant of each page, taken into another report with that report's fields, draw there and are the same once saved and opened again.

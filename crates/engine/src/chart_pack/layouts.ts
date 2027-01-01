@@ -15,7 +15,8 @@ import { MAX_POINTS, layoutScatter } from "./scatter";
 import { layoutVenn } from "./venn";
 import { layoutWaterfall } from "./waterfall";
 import { MAX_ROWS } from "./runtime/cuts";
-import { layoutGauge, turnGauge } from "./gauge";
+import { layoutGauge } from "./gauge";
+import { turnGrid } from "./multiples";
 
 export { layoutCalendar, layoutGauge, layoutLineArea, layoutMap, layoutMekko, layoutOrg, layoutRing, layoutSankey, layoutScatter, layoutVenn, layoutWaterfall };
 
@@ -27,9 +28,9 @@ export function layout(kind: string, input: any, w: number, h: number): Out {
     if (kind === "org") {
         return turnTable(input, said(input, w, h, MAX_ROWS, (i, bw, bh) => layoutOrg(i, bw, bh)), w);
     }
-    // a gauge's small multiples too
-    if (kind === "gauge") {
-        return turnGauge(input, said(input, w, h, MAX_ROWS, (i, bw, bh) => layoutGauge(i, bw, bh)), w);
+    // small multiples too
+    if (kind === "gauge" || kind === "ring") {
+        return turnGrid(input, said(input, w, h, MAX_ROWS, (i, bw, bh) => (kind === "ring" ? layoutRing(i, bw, bh) : layoutGauge(i, bw, bh))), w);
     }
     const max = kind === "scatter" ? MAX_POINTS : MAX_ROWS;
     return turn(input, said(input, w, h, max, (i, bw, bh) => laidOut(kind, i, bw, bh)), w);

@@ -6,6 +6,7 @@
 import { Out, PAD, axisInk, cellLabel, cellNum, cellText, dressed, est, fmtFixed, gridLine, highlighted, hlNum, langOf, legend, legendAside, legendFoot, legendRow, legendPlace, legendTitle, line, lookOfInput, namesOf, pctLabel, optBool, optColor, optEnum, optNum, optionsOf, otherInk, outlined, placesOf, plotBack, rowsOf, shownOr, text, textIn, titleAbove, titleBelow, titleRow } from "./kit";
 import { color, dim, ledBy, minimal, onColor, part, pushCard, textW, tile, valueWeight } from "./runtime/style";
 import { marked } from "./runtime/marks";
+import { namedInks } from "./runtime/named";
 import { inked } from "./runtime/contrast";
 import { rowColorIn } from "./runtime/fills";
 import { Cut, MAX_ROWS, cut, nothing, sums } from "./runtime/cuts";
@@ -103,6 +104,7 @@ export function layoutMekko(input: any, w: number, h: number): Out {
     }
     const p = out.prims;
     k = ledBy(k, series);
+    const byName = namedInks(k);
     // a series takes the look's palette colour (the theme's or BIcraft's), or its colour option
     // when one is set
     // over them, the default colour when set
@@ -111,7 +113,7 @@ export function layoutMekko(input: any, w: number, h: number): Out {
             return otherInk(k);
         }
         const base = optColor(o, "segmentFill", color(k, i));
-        return i < SERIES_COLORS ? optColor(o, "color" + (i + 1), base) : base;
+        return byName(s, i < SERIES_COLORS ? optColor(o, "color" + (i + 1), base) : base);
     });
     const fills = input ? input.fills : undefined;
     pushCard(p, k, w, h);
@@ -119,7 +121,7 @@ export function layoutMekko(input: any, w: number, h: number): Out {
     const gap = minimal(k) ? 0 : 2;
     const named = showLegend && place !== "" && !(series.length === 1 && series[0] === "");
     // the legend at the left or right takes its column from the plot
-    const side = named ? legendAside(out, k, place, lgTitle, series, colors, w, h, tg, "hatch") : 0;
+    const side = named ? legendAside(out, input, k, place, lgTitle, series, colors, w, h, tg, "hatch") : 0;
     w -= side;
     const withLegend = named && side === 0;
     // the legend's row: at the top, or at the bottom under the category names

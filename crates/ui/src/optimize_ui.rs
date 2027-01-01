@@ -177,11 +177,12 @@ pub fn banner(app: &mut App, ui: &mut Ui) {
     egui::Panel::top("bicraft-paused-banner")
         .frame(
             egui::Frame::NONE
-                .fill(t.accent_soft)
+                .fill(t.band())
                 .inner_margin(egui::Margin::symmetric(12, 6)),
         )
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            // (its end was cut in a frame as narrow as a phone)
+            ui.horizontal_wrapped(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
                 icons::paint(ui.painter(), r, Icon::EyeOff, t.text, false);
                 ui.label(

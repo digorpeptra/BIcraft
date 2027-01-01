@@ -7,9 +7,9 @@
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
-import { Point, PackVisual, RoleColumn, formatsOf, idOf, namesOfColumns, roleColumn, rowsOf, tipLine, tooltipColumns, tooltipLines } from "./base";
+import { Point, PackVisual, RoleColumn, categoriesOf, formatsOf, idOf, namesOfColumns, roleColumn, rowsOf, tipLine, tooltipColumns, tooltipLines } from "./base";
 import { Hit, Out, optNum } from "./kit";
-import { STYLES, landColor, layoutMap } from "./map";
+import { MAX_WITHIN, STYLES, landColor, layoutMap } from "./map";
 import { LOOKS, MOST_STEPS, RAMPS, cellSize, reachOf, stopsOf } from "./map_density";
 import { MapMoves } from "./map_moves";
 import { GLOBE, PLANS } from "./map_plan";
@@ -17,6 +17,8 @@ import { boundRoles, objectValue } from "./runtime/data";
 import { formatValue } from "./runtime/format";
 import { Slice, card, color, dropdown, group, number, toggle } from "./runtime/formatting";
 import { word } from "./runtime/strings";
+import { MAX_ROWS } from "./runtime/cuts";
+import { fillsOfView } from "./runtime/fills";
 import { Look, color as colorOf, mix } from "./runtime/style";
 import { TextShown } from "./runtime/textsettings";
 import { TooltipItem } from "./runtime/tooltips";
@@ -41,6 +43,8 @@ function categoryOf(c: RoleColumn | null): string {
 
 export class Visual extends PackVisual implements IVisual {
     private cols: (RoleColumn | null)[] = [];
+    /** The fields that say where a location is, from the widest. */
+    private within: RoleColumn[] = [];
     private tips: RoleColumn[] = [];
     private readonly moves: MapMoves;
 
@@ -139,16 +143,20 @@ export class Visual extends PackVisual implements IVisual {
 
     protected input(dv: any): any {
         this.cols = ROLES.map((r) => roleColumn(dv, r));
+        this.within = categoriesOf(dv, "within", MAX_WITHIN);
         this.tips = tooltipColumns(dv);
         const O = (object: string, property: string, def: any) => objectValue(dv, object, property, def);
         return {
             rows: rowsOf(this.cols),
             formats: formatsOf(this.cols),
+            fills: fillsOfView(dv, MAX_ROWS),
             names: namesOfColumns(this.cols).map((n, i) => (this.cols[i] && n === "" ? " " : n)),
             meanings: this.cols.map(categoryOf),
+            within: this.within.map((c) => ({ meaning: categoryOf(c), values: rowsOf([c]).map((r) => r[0]) })),
             view: this.moves.at,
             options: {
                 mapStyle: this.styleNow(),
+                outlines: O("map", "outlines", ""),
                 mapPlan: O("map", "plan", PLANS[0]),
                 fairAreas: O("map", "fairAreas", false),
                 mapCenter: O("map", "center", "auto"),
@@ -200,7 +208,8 @@ export class Visual extends PackVisual implements IVisual {
         if (typeof hit.n === "number") {
             tip.push({ displayName: word(this.locale, "Points"), value: formatValue(hit.n, "#,0", this.locale) });
         } else {
-            for (const c of [location, destination, legend]) {
+            // (the nearest first, as an address is read)
+            for (const c of [location, ...this.within.slice().reverse(), destination, legend]) {
                 tip = tip.concat(tipLine(c, row, this.locale));
             }
             // (a position is said where nothing names it)
@@ -214,7 +223,7 @@ export class Visual extends PackVisual implements IVisual {
         if (hit.rows.length === 1) {
             tip = tip.concat(tooltipLines(this.tips, row, this.locale));
         }
-        const cols = this.cols.slice(0, 5);
+        const cols = this.cols.slice(0, 5).concat(this.within);
         const ids = hit.rows.map((r: number) => idOf(this.host, cols, r)).filter((id: any) => id !== undefined);
         return { id: ids.length === 0 ? undefined : ids.length === 1 ? ids[0] : ids, tip };
     }

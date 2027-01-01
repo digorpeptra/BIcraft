@@ -71,6 +71,10 @@ const CELLS: &[&str] = &[
     "€",
     "10%",
     "(2.5)",
+    "$(1,234.50)",
+    "(-$7)",
+    "((3))",
+    "(2.5)%",
     "NaN",
     "12:30",
     "1.02:03:04",
@@ -507,6 +511,72 @@ fn numbers_and_dates_read_in_place_are_the_evaluators() {
             let read = c.values.iter().filter(|v| **v != CellValue::Null).count();
             assert!(read > 50, "{} has {read} values", c.name);
         }
+    }
+}
+
+/// Every text of [`CELLS`], and the ends of what dates and decimals hold, in a column of every type: loaded as
+/// a blank, or with strict errors not loaded, where the evaluator says so.
+#[test]
+fn every_text_in_every_type_is_the_evaluators() {
+    let dir = TempDir::new("fastcsv-texts");
+    let path = dir.join("t.csv");
+    let ends = [
+        // the date .NET and Go write for none
+        "0001-01-01",
+        "0001-01-01T00:00:00",
+        "0001-01-01T00:00:00Z",
+        "0099-12-31T23:59:59Z",
+        "0100-01-01T00:00:00Z",
+        "9999-12-31T23:59:59+14:00",
+        "1.0000000000000002e-15",
+        "1.0000000000000499e-15",
+        "0.0000000000000010000000000000049",
+        "1e-29",
+    ];
+    let texts: Vec<&str> = CELLS.iter().chain(&ends).copied().collect();
+    // each alone: a value over the currency's range fails the whole load
+    let load = |text: &str, ty: &str, strict: bool| {
+        std::fs::write(&path, format!("A\n{text}\n\n{text}\n")).unwrap();
+        let types = [("A".to_string(), ty)];
+        let case = Case {
+            expr: query("t.csv", ", [Delimiter = \"#(tab)\"]", true, &types, Some("en-US")),
+            opts: SourceOptions {
+                clock_local_offset_minutes: Some(60),
+                strict_errors: strict,
+                ..options(&dir, "en-US")
+            },
+        };
+        compare(&case, true)
+    };
+    let mut taken = 0;
+    for text in &texts {
+        for ty in TYPES {
+            taken += usize::from(load(text, ty, false));
+            load(text, ty, true);
+        }
+    }
+    let all = texts.len() * TYPES.len();
+    assert!(taken * 10 > all * 9, "fast path taken in {taken} of {all} cases");
+}
+
+/// A cell of the longest size, all signs and parentheses: no level of it takes more of the stack.
+#[test]
+fn a_number_in_many_parentheses_does_not_overflow_the_stack() {
+    let dir = TempDir::new("fastcsv-deep");
+    for (open, close) in [("(", ")"), ("-$", ""), ("$(", ")")] {
+        let n = 1_000_000 / (open.len() + close.len());
+        let text = format!("A\n{}7{}\n", open.repeat(n), close.repeat(n));
+        std::fs::write(dir.join("p.csv"), text).unwrap();
+        let types = [("A".to_string(), "type number")];
+        let case = Case {
+            expr: query("p.csv", "", true, &types, Some("en-US")),
+            opts: options(&dir, "en-US"),
+        };
+        compare(&case, false);
+        let read = load_m_with(&case.expr, &case.opts).unwrap();
+        // each level turns the sign
+        let want = if n.is_multiple_of(2) { 7.0 } else { -7.0 };
+        assert_eq!(read.columns()[0].values[0], CellValue::Real(want), "{open}");
     }
 }
 

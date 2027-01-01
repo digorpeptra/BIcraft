@@ -2,8 +2,9 @@
 // as crates/render/src/bvis_bullet.rs.
 "use strict";
 
-import { Prim, dressed, est, fmtAuto, line, localNum, percentText, r2, shownOr, text, unitText } from "./spec";
-import { Data, Out, PAD, axisDomain, axisOf, col, count, fit, gutterExtra, highlighted, hlOf, labelOf, labelWidth, langIn, linesOf, namesOf, num, optColor, ownText, optFlag, optNum, outlined, plotBack, roomFor, rowColor, rowExtra, rows, scale, textAt, titleBelow, titleBeside, titleOf, titleWithin, xAxis, xGrid, yGrid, yLabels } from "./common";
+import { FormatUnit, Prim, dressed, est, fmtAuto, line, localNum, percentText, r2, shownOr, text } from "./spec";
+import { unitOfRoles, valueText, Data, Out, PAD, axisDomain, axisOf, col, count, fit, gutterExtra, highlighted, hlOf, labelOf, labelWidth, langIn, linesOf, namesOf, num, optColor, ownText, optFlag, optNum, outlined, plotBack, roomFor, rowColor, rowExtra, rows, scale, textAt, titleBelow, titleBeside, titleOf, titleWithin, xAxis, xGrid, yGrid, yLabels } from "./common";
+import { inked } from "./runtime/contrast";
 import { nothing } from "./runtime/cuts";
 import { SCALE, bandNames } from "./runtime/room";
 import { LEFT, SEEN, SIDE, View } from "./runtime/scroll";
@@ -60,7 +61,8 @@ function valueBar(d: Data, i: number, v: number, draw: (v: number) => Prim, prim
         prims.push(draw(v));
         return;
     }
-    prims.push(dim(draw(v)));
+    // (in high contrast the whole is an outline, its highlighted part filled)
+    prims.push(inked(dim(draw(v)), "empty"));
     const p = part(v, hlOf(col(d, "value", 0), i));
     if (p !== null) {
         marks.push(prims.length);
@@ -110,7 +112,7 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
     // ratios to a target of 1 are drawn and read as percentages
     const mul = normalised(d, all) ? 100 : 1;
     // French writes a no-break space before the sign
-    const sfx = mul === 100 ? percentText("", lang) : "";
+    const unit = mul === 100 ? new FormatUnit("", lang, percentText("", lang)) : unitOfRoles(d, ["value"], lang);
     const times = (v: number | null) => (v === null ? null : v * mul);
     const val = (i: number) => times(num(col(d, "value", 0), i));
     const tgt = (i: number) => times(num(col(d, "target", 0), i));
@@ -146,8 +148,8 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
     const most = Math.max(Math.abs(dom.lo), Math.abs(dom.hi));
     // row i's value `v` (on the drawn scale), with its own format string off a percent scale
     const valText = (i: number, v: number) => {
-        const own = sfx === "" ? ownText(col(d, "value", 0), i, v, lang) : null;
-        return unitText(tl, v, most, lang, own !== null ? own : localNum(fmtAuto(v), lang)) + sfx;
+        const own = mul === 100 ? unit.wrap(localNum(fmtAuto(v), lang)) : ownText(col(d, "value", 0), i, v, lang);
+        return unit.label(tl, v, most, own !== null ? own : valueText(d, ["value"], v, lang));
     };
     const names: string[] = [];
     for (let i = 0; i < all; i++) {
@@ -155,7 +157,7 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
     }
     if (vertical) {
         // one column per row: the scale on the left, the category names below
-        const left = PAD + vt.h + (showY ? 36 + gutterExtra(lk, ty, dom, lang, sfx) : 0);
+        const left = PAD + vt.h + (showY ? 36 + gutterExtra(lk, ty, dom, unit) : 0);
         const right = w - PAD;
         const top = PAD + 6;
         const bottom = h - PAD - (showX ? 18 + Math.max(xsz - lk.tick, 0) : 0) - ct.h;
@@ -236,7 +238,7 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
                 out.outline = (out.outline || []).concat(bands);
             }
         }
-        yLabels(prims, lk, dom, left - 4, top, bottom, ty, lang, sfx);
+        yLabels(prims, lk, dom, left - 4, top, bottom, ty, unit);
         prims.push(line(left, bottom, right, bottom, ln.axis, 1));
         titleBeside(prims, lk, vt, top, bottom);
         titleBelow(prims, lk, ct, left, right, h - PAD);
@@ -339,7 +341,7 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
         }
     }
     if (showY) {
-        xAxis(prims, lk, ln.axis, dom, left, right, bottom, w, ty, lang, sfx);
+        xAxis(prims, lk, ln.axis, dom, left, right, bottom, w, ty, unit);
     }
     titleBelow(prims, lk, vt, left, right, h - PAD);
     titleBeside(prims, lk, ct, top, bottom);

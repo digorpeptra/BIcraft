@@ -13,9 +13,9 @@
 //! - Snowflake types mapped to M types (`types.rs`).
 //!
 //! Network access is limited to `https://<account>.snowflakecomputing.com` (or `.cn`) of the
-//! query: no other host, no proxy, no redirect. Authentication is a programmatic access token
-//! the caller supplies through a [`TokenProvider`], read once, at the first request; it is never
-//! logged, displayed or written. See `docs/formats/data-sources.md`, *Snowflake*.
+//! query: no other host, no proxy, no redirect. Authentication is a programmatic access token, or a
+//! user's private key (`keypair.rs`), which the caller supplies through a [`TokenProvider`], read once, at
+//! the first request; it is never logged, displayed or written. See `docs/formats/data-sources.md`, *Snowflake*.
 
 #![deny(
     clippy::unwrap_used,
@@ -27,6 +27,7 @@
 )]
 
 mod api;
+mod keypair;
 pub mod sql;
 mod types;
 
@@ -41,23 +42,35 @@ use bicraft_data::connect::{
     RemoteRows, Source,
 };
 use bicraft_data::remote_sql::{self, TestEndpoint};
+use bicraft_data::told::{Asks, Told};
 
 /// The environment variable the engine reads the token from.
 pub const TOKEN_ENV: &str = "BICRAFT_SNOWFLAKE_TOKEN";
 /// The environment variable naming a file that holds the token (when [`TOKEN_ENV`] is unset).
 pub const TOKEN_FILE_ENV: &str = "BICRAFT_SNOWFLAKE_TOKEN_FILE";
+/// The environment variables of a sign-in by key pair (when there is no token): the user, and the file that
+/// holds their private key.
+pub const USER_ENV: &str = "BICRAFT_SNOWFLAKE_USER";
+pub const KEY_FILE_ENV: &str = "BICRAFT_SNOWFLAKE_PRIVATE_KEY_FILE";
 /// Largest token file read.
 const MAX_TOKEN_FILE: u64 = 16 * 1024;
 
-/// A programmatic access token. Its `Debug` output hides it; it has no `Display`.
+/// What a request is signed with: a programmatic access token, or the tokens made with a user's private key.
+/// Its `Debug` output hides it; it has no `Display`.
 #[derive(Clone)]
-pub struct Token(Arc<str>);
+pub struct Token(Held);
+
+#[derive(Clone)]
+enum Held {
+    Access(Arc<str>),
+    Pair(keypair::KeyPair),
+}
 
 impl Token {
     /// A token from its text (surrounding blanks removed); `None` when empty.
     pub fn new(text: &str) -> Option<Self> {
         let t = text.trim();
-        (!t.is_empty()).then(|| Self(t.into()))
+        (!t.is_empty()).then(|| Self(Held::Access(t.into())))
     }
 
     /// The token in the file at `path` (blanks and a final newline removed). The error names
@@ -70,6 +83,35 @@ impl Token {
             .map_err(|e| format!("the Snowflake token file cannot be read ({})", e.kind()))?;
         Self::new(&text).ok_or_else(|| "the Snowflake token file is empty".to_string())
     }
+
+    /// The sign-in of `user` with the private key in the PEM file at `path`. No error shows the key.
+    pub fn from_key_file(user: &str, path: &Path) -> Result<Self, String> {
+        keypair::KeyPair::from_file(user, path).map(|pair| Self(Held::Pair(pair)))
+    }
+
+    /// What a request to `host` says: its token, and the kind of token it is.
+    pub(crate) fn says(&self, host: &str) -> Result<(String, &'static str), String> {
+        match &self.0 {
+            Held::Access(text) => Ok((text.to_string(), "PROGRAMMATIC_ACCESS_TOKEN")),
+            Held::Pair(pair) => Ok((pair.token(host)?, "KEYPAIR_JWT")),
+        }
+    }
+
+    /// Whose it is: another one may see other rows.
+    fn whose(&self) -> String {
+        match &self.0 {
+            Held::Access(text) => text.to_string(),
+            Held::Pair(pair) => pair.whose(),
+        }
+    }
+
+    /// The text that no message may show.
+    pub(crate) fn hidden(&self) -> Option<String> {
+        match &self.0 {
+            Held::Access(text) => Some(text.to_string()),
+            Held::Pair(pair) => pair.last(),
+        }
+    }
 }
 
 impl std::fmt::Debug for Token {
@@ -78,20 +120,26 @@ impl std::fmt::Debug for Token {
     }
 }
 
-/// The token of the environment: [`TOKEN_ENV`], else the file [`TOKEN_FILE_ENV`] names; else why
-/// there is none.
+/// The token of the environment: [`TOKEN_ENV`], else the file [`TOKEN_FILE_ENV`] names, else the key pair of
+/// [`USER_ENV`] and [`KEY_FILE_ENV`]; else why there is none.
 pub fn token_from_env() -> Result<Token, String> {
     if let Some(t) = bicraft_env::var(TOKEN_ENV).ok().as_deref().and_then(Token::new) {
         return Ok(t);
     }
-    match bicraft_env::var_os(TOKEN_FILE_ENV).filter(|p| !p.is_empty()) {
-        Some(p) => Token::from_file(Path::new(&p)).map_err(|e| format!("{e} ({TOKEN_FILE_ENV})")),
-        None => Err(format!(
-            "no Snowflake token: set the environment variable {TOKEN_ENV} (a programmatic access \
-             token), or {TOKEN_FILE_ENV} to a file that holds it, in the shell that runs bicraft; it \
-             is read at refresh time and never stored"
-        )),
+    let file = |name: &str| bicraft_env::var_os(name).filter(|p| !p.is_empty());
+    if let Some(p) = file(TOKEN_FILE_ENV) {
+        return Token::from_file(Path::new(&p)).map_err(|e| format!("{e} ({TOKEN_FILE_ENV})"));
     }
+    if let Some(p) = file(KEY_FILE_ENV) {
+        let user = bicraft_env::var(USER_ENV).unwrap_or_default();
+        return Token::from_key_file(&user, Path::new(&p))
+            .map_err(|e| format!("{e} ({USER_ENV}, {KEY_FILE_ENV})"));
+    }
+    Err(format!(
+        "no Snowflake token: set the environment variable {TOKEN_ENV} (a programmatic access \
+         token), or {TOKEN_FILE_ENV} to a file that holds it, or {USER_ENV} and {KEY_FILE_ENV} to a user and \
+         the file of their private key, in the shell that runs bicraft; it is read at refresh time and never stored"
+    ))
 }
 
 /// Where the token comes from, asked once, at the first request: the environment, a masked
@@ -137,7 +185,10 @@ impl Default for Settings {
 }
 
 /// Column lists by (host, table path), shared by the tables of one refresh.
-type ColumnCache = Arc<Mutex<HashMap<(String, Vec<String>), Vec<RemoteColumn>>>>;
+type ColumnCache = Arc<Mutex<HashMap<(String, Vec<String>), Described>>>;
+
+/// The columns of a table, and those of them that are decimals of whole numbers alone.
+type Described = (Vec<RemoteColumn>, Vec<String>);
 
 /// Clients by (host, warehouse, role).
 type Clients = Mutex<HashMap<(String, String, Option<String>), Arc<api::Client>>>;
@@ -150,6 +201,7 @@ pub struct SnowflakeConnector {
     log: Arc<Mutex<Vec<Executed>>>,
     clients: Clients,
     columns: ColumnCache,
+    told: Option<Told>,
 }
 
 impl SnowflakeConnector {
@@ -161,7 +213,15 @@ impl SnowflakeConnector {
             log: Arc::new(Mutex::new(Vec::new())),
             clients: Mutex::new(HashMap::new()),
             columns: Arc::new(Mutex::new(HashMap::new())),
+            told: None,
         }
+    }
+
+    /// The connector asking for the tables and their columns only when `told` does not say.
+    #[must_use]
+    pub fn with_told(mut self, told: Option<Told>) -> Self {
+        self.told = told;
+        self
     }
 
     /// Asks `tokens` for an account host's token at each request, before the provider.
@@ -285,6 +345,7 @@ impl Connector for SnowflakeConnector {
             columns: Arc::clone(&self.columns),
             listings: HashMap::new(),
             native: None,
+            told: self.told.as_ref().map(|t| t.of_call(function, args)),
         }))
     }
 }
@@ -296,6 +357,26 @@ struct SfSource {
     listings: HashMap<Vec<String>, Vec<NavEntry>>,
     /// `Value.NativeQuery`: the root is this statement's answer, and nothing folds into it.
     native: Option<sql::Statement>,
+    /// What the server said to the other sources of the question ([`SfSource::shared`]).
+    told: Option<Asks>,
+}
+
+impl SfSource {
+    /// The columns of the table at `path`, asked for once.
+    fn described(&mut self, path: &[String]) -> Result<Described, ConnectError> {
+        let key = (self.client.host.clone(), path.to_vec());
+        if let Some(c) = self.columns.lock().ok().and_then(|m| m.get(&key).cloned()) {
+            return Ok(c);
+        }
+        let told = self.shared(&format!("columns of {path:?}"), |s| {
+            let a = s.client.run(&sql::columns(path), 0)?;
+            Ok((a.columns, a.wholes))
+        })?;
+        if let Ok(mut m) = self.columns.lock() {
+            m.insert(key, told.clone());
+        }
+        Ok(told)
+    }
 }
 
 fn entry(name: String, kind: &str, leaf: bool) -> NavEntry {
@@ -321,34 +402,33 @@ fn texts(a: &api::Answer, column: &str) -> Vec<String> {
 const MAX_LISTING: usize = 1_000_000;
 
 impl SfSource {
+    /// The answer of the server to `what`: the one another source of the same question had for the same call and account,
+    /// else that of `ask`.
+    fn shared<T: Clone + Send + Sync + 'static>(
+        &mut self,
+        what: &str,
+        ask: impl FnOnce(&mut Self) -> Result<T, ConnectError>,
+    ) -> Result<T, ConnectError> {
+        let Some(told) = self.told.clone() else {
+            return ask(self);
+        };
+        // (without credentials, `ask` says so)
+        let Ok(c) = self.client.token() else {
+            return ask(self);
+        };
+        told.ask(&c.whose(), what, || ask(self))
+    }
+
     /// The statement of `q`, with the columns its row expressions read
-    /// ([`RemoteQuery::row_columns`]).
+    /// ([`RemoteQuery::typed`]).
     fn statement(&mut self, q: &RemoteQuery) -> Result<sql::Statement, ConnectError> {
-        let columns = q.row_columns(self)?;
+        let columns = q.typed(self)?;
         sql::select(q, &columns).map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))
     }
-}
 
-impl Source for SfSource {
-    fn lookup(
-        &mut self,
-        path: &[String],
-        name: &str,
-        kind: Option<&str>,
-    ) -> Result<Option<NavEntry>, ConnectError> {
-        Ok(match (path.len(), kind) {
-            (0, Some("Database")) => Some(entry(name.to_string(), "Database", false)),
-            (1, Some("Schema")) => Some(entry(name.to_string(), "Schema", false)),
-            (2, Some(k @ ("Table" | "View"))) => Some(entry(name.to_string(), k, true)),
-            _ => None,
-        })
-    }
-
-    fn list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
-        if let Some(l) = self.listings.get(path) {
-            return Ok(l.clone());
-        }
-        let out: Vec<NavEntry> = match path {
+    /// What is at `path`, asked of the server.
+    fn ask_list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
+        Ok(match path {
             [] => {
                 let a = self.client.run(&sql::databases(), MAX_LISTING)?;
                 texts(&a, "name")
@@ -387,21 +467,40 @@ impl Source for SfSource {
                     "Snowflake navigation goes three levels deep (database, schema, table)",
                 ));
             }
-        };
+        })
+    }
+}
+
+impl Source for SfSource {
+    fn lookup(
+        &mut self,
+        path: &[String],
+        name: &str,
+        kind: Option<&str>,
+    ) -> Result<Option<NavEntry>, ConnectError> {
+        Ok(match (path.len(), kind) {
+            (0, Some("Database")) => Some(entry(name.to_string(), "Database", false)),
+            (1, Some("Schema")) => Some(entry(name.to_string(), "Schema", false)),
+            (2, Some(k @ ("Table" | "View"))) => Some(entry(name.to_string(), k, true)),
+            _ => None,
+        })
+    }
+
+    fn list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
+        if let Some(l) = self.listings.get(path) {
+            return Ok(l.clone());
+        }
+        let out = self.shared(&format!("in {path:?}"), |s| s.ask_list(path))?;
         self.listings.insert(path.to_vec(), out.clone());
         Ok(out)
     }
 
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
-        let key = (self.client.host.clone(), path.to_vec());
-        if let Some(c) = self.columns.lock().ok().and_then(|m| m.get(&key).cloned()) {
-            return Ok(c);
-        }
-        let a = self.client.run(&sql::columns(path), 0)?;
-        if let Ok(mut m) = self.columns.lock() {
-            m.insert(key, a.columns.clone());
-        }
-        Ok(a.columns)
+        self.described(path).map(|(columns, _)| columns)
+    }
+
+    fn whole_decimals(&mut self, path: &[String]) -> Result<Vec<String>, ConnectError> {
+        self.described(path).map(|(_, wholes)| wholes)
     }
 
     fn fetch(&mut self, q: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
@@ -426,6 +525,10 @@ impl Source for SfSource {
     }
 
     fn folds_group(&self) -> bool {
+        true
+    }
+
+    fn folds_having(&self) -> bool {
         true
     }
 
@@ -476,6 +579,7 @@ impl Source for SfSource {
             columns: Arc::clone(&self.columns),
             listings: HashMap::new(),
             native: Some(st),
+            told: None,
         })))
     }
 }

@@ -115,18 +115,11 @@ fn escaped(v: &str) -> String {
     let mut out = String::new();
     for c in v.chars() {
         if matches!(c, '\\' | ',' | '|' | '$') {
-            out.push_str("%5C");
+            out.push('\\');
         }
-        if c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~') {
-            out.push(c);
-        } else {
-            let mut b = [0u8; 4];
-            for x in c.encode_utf8(&mut b).bytes() {
-                out.push_str(&format!("%{x:02X}"));
-            }
-        }
+        out.push(c);
     }
-    out
+    bicraft_env::encode::url_part(&out)
 }
 
 fn prefix(op: CmpOp) -> Option<&'static str> {
@@ -200,6 +193,8 @@ fn fold_one(pred: &Pred, elements: &[Element], params: &[Param], out: &mut Vec<(
         | Pred::Or(_)
         | Pred::Not(_)
         | Pred::AnyCase { .. }
+        | Pred::Among { .. }
+        | Pred::Columns { .. }
         | Pred::Collated { .. } => {}
     }
 }

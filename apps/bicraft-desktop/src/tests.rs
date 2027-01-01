@@ -121,7 +121,9 @@ pub fn shop(dir: &Path) -> (PathBuf, Shop) {
     (path, names)
 }
 
-pub fn harness(app: App, size: (f32, f32)) -> Harness<'static, App> {
+pub fn harness(mut app: App, size: (f32, f32)) -> Harness<'static, App> {
+    // a test answers for the system's dialogs, also on a machine that has none
+    app.shell.no_dialogs = None;
     Harness::builder()
         .with_size(egui::vec2(size.0, size.1))
         .build_ui_state(
@@ -717,7 +719,7 @@ fn decode_base64(s: &str) -> Vec<u8> {
 }
 
 /// wgpu finds an adapter and draws a frame: `cargo xtask heavy` runs this test alone first and
-/// skips the screenshot tests when it fails (docs/dev/ci.md, "The nightly path").
+/// skips the screenshot tests when it fails (docs/dev/checks.md, "Screenshots of the desktop app").
 #[cfg(feature = "gpu-tests")]
 #[test]
 fn gpu_adapter_probe() {

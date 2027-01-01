@@ -596,6 +596,30 @@ fn a_group_is_a_source_for_each_of_its_visuals() {
     assert_eq!(page(&h)["interactions"].as_array().unwrap().len(), 2);
 }
 
+/// The icons sit above their visual, clear of its title; inside it only where it touches the page's top.
+#[test]
+fn the_icons_leave_the_titles_in_sight() {
+    let mut h = open();
+    let col = visual_named(&h, "clusteredColumnChart");
+    select(&mut h, &col);
+    toggle_button(&mut h);
+    let placed = h.state().placed.unwrap();
+    let (mut above, mut inside) = (0, 0);
+    for ty in ["pieChart", "card", "tableEx", "slicer"] {
+        let v = visual_named(&h, ty).visual;
+        let top = placed.rect.top() + visual(&h, &v)["y"].as_f64().unwrap() as f32 * placed.zoom;
+        let icon = h.get_by_label(&label(&h, Mode::None, &v)).rect();
+        if top - placed.rect.top() > 2.0 * interactions::ICON {
+            assert!(icon.bottom() <= top, "{ty}: {icon:?} over the visual at {top}");
+            above += 1;
+        } else {
+            assert!(icon.top() >= top, "{ty}: {icon:?} out of the page");
+            inside += 1;
+        }
+    }
+    assert!(above > 0 && inside > 0, "{above} above, {inside} inside");
+}
+
 #[test]
 fn targets_with_the_same_title_get_distinct_names() {
     let mut h = open();

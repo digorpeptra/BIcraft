@@ -7,7 +7,7 @@
 
 use crate::chart_pack::{est, fit};
 use crate::inks::Ink;
-use crate::legends::Key;
+use crate::legends::{Key, LegendView};
 use crate::look::{Look, text_w};
 use crate::spec::{Prim, TextOpts, dressed};
 
@@ -107,10 +107,13 @@ pub(crate) struct Side<'a> {
     pub title: &'a str,
     pub ink: &'a str,
     pub key: Key,
+    /// The first item in view, as the reader scrolled the column.
+    pub first: usize,
 }
 
 /// Draws the legend `s` of `items` (name, colour) in a visual `w` by `h`, as many rows as the
-/// height holds, the last one how many are left out when some are; `ink` tells swatch `i` apart in high contrast.
+/// height holds, the last one how many are out of view when some are; `ink` tells swatch `i` apart in high
+/// contrast. The view of a column that overflows, which the reader scrolls.
 pub(crate) fn draw<'a>(
     out: &mut Vec<Prim>,
     k: &Look,
@@ -119,7 +122,7 @@ pub(crate) fn draw<'a>(
     t: &TextOpts,
     (w, h): (f64, f64),
     ink: &dyn Fn(usize) -> Ink,
-) {
+) -> Option<LegendView> {
     let size = t.set.size;
     let x = left(k, s.place, s.wide, w);
     let from = out.len();
@@ -133,7 +136,13 @@ pub(crate) fn draw<'a>(
     } else {
         rows
     };
-    for (i, (name, color)) in items.iter().copied().take(shown).enumerate() {
+    let head = y;
+    let first = if shown > 0 && !k.earlier {
+        s.first.min(items.len().saturating_sub(shown))
+    } else {
+        0
+    };
+    for (i, (name, color)) in items.iter().copied().enumerate().skip(first).take(shown) {
         // each its mark's shape, in the room of the widest
         let key = match (s.key, ink(i)) {
             (Key::Disc, _) | (Key::Line(_), Ink::Dash(_)) => s.key,
@@ -148,10 +157,28 @@ pub(crate) fn draw<'a>(
         y += tall + 6.0;
     }
     if items.len() > rows && rows > 0 {
-        let more = format!("+{}", items.len() - shown);
+        let more = format!("+{}", items.len().saturating_sub(shown));
+        let mark = [x + reach, y - 3.0, est(&more, size), tall + 6.0];
         let p = text_w(x + reach, y + tall / 2.0, more, size, s.ink, "start", 0.0, 400);
         out.push(dressed(p, t));
-        return;
+        if shown == 0 || k.earlier {
+            return None;
+        }
+        // the bar in the visual's margin, beside the column
+        let edge = if s.place == "Left" { PAD - 2.0 } else { w - 2.0 };
+        let names = items.iter().map(|(n, _)| *n);
+        return crate::legends::lines(
+            (first, shown, items.len()),
+            tall + 6.0,
+            [
+                [x, head, room(k, s.wide, 0.0), h - PAD - head],
+                crate::legends::strip(edge, head, h - PAD),
+                mark,
+            ],
+            &k.text,
+            names.clone().take(first).chain(names.skip(first + shown)),
+        );
     }
     settle(out, from, y - 6.0, h, k);
+    None
 }

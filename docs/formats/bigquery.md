@@ -19,7 +19,7 @@ with its `reason`), `TableFieldSchema` (types, `mode`, nested `fields`, `collati
 reference (lexical structure: backtick-quoted identifiers and backslash escapes, a decimal literal
 being a `FLOAT64`, `NUMERIC '…'` and `DATE '…'` literals, function names case-insensitive; data
 types and their ranges; conversion rules; `NULLS FIRST`/`NULLS LAST`) and the REST encoding of
-query results (every scalar as a string, `TIMESTAMP` as seconds since the epoch, `BYTES` in
+query results (every scalar as a string, `TIMESTAMP` as microseconds since the epoch, asked so by `formatOptions.useInt64Timestamp`, `BYTES` in
 base64). No code was read or copied; no GPL source was read.
 
 ## The function
@@ -94,7 +94,7 @@ levels deep and 100 000 fields. A server that names a next page forever stops at
 | `DATE` | date | |
 | `DATETIME` | datetime | not compared in folded filters |
 | `TIME` | time | not compared in folded filters |
-| `TIMESTAMP` | datetimezone at offset 0 | the answer's seconds since the epoch, read exactly; not compared in folded filters |
+| `TIMESTAMP` | datetimezone at offset 0 | the answer's microseconds since the epoch, read exactly to 9999-12-31; not compared in folded filters |
 | `RECORD` (`STRUCT`), `REPEATED` fields, `JSON`, `GEOGRAPHY`, `INTERVAL`, `RANGE` and any other type | text | records and repeated fields as JSON text (Learn: nested fields load as JSON text); not compared |
 
 ## SQL and folding

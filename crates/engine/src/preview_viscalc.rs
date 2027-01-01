@@ -14,6 +14,7 @@
 //! renderer leaves them out). The matrix holds every row of the visual, those its data does not
 //! write too ([`Every`]), eight bytes a cell (`preview_viscalc_cells.rs`).
 
+use bicraft_model::NameCase;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -40,6 +41,8 @@ use crate::visual_rows::whole_rows;
 
 #[path = "preview_viscalc_cells.rs"]
 mod cells;
+#[path = "preview_viscalc_found.rs"]
+mod found;
 
 use cells::{Cell, Holds, Level, Members, Words};
 
@@ -51,9 +54,9 @@ const MAX_DEPTH: usize = 96;
 /// the rows of a whole result ([`whole_rows`]).
 const MAX_DENSE: usize = 1_000_000;
 /// Most visits one calculation makes per cell of the matrix, one of [`MAX_DENSE`] cells at least.
-/// Each walk's partitions are ordered once per level and running sums kept along them, so the
-/// window functions take a few visits per cell; what is still per cell and window (`LOOKUP`, wide
-/// `MIN`/`MAX` windows, nested walks under variables) stops here.
+/// Each walk's partitions are ordered once per level, running sums and the least and greatest of runs of cells kept along them, and a
+/// level's rows found by the fields `LOOKUP` names, so these functions take a few visits per cell; what is still per cell and
+/// window (nested walks under variables) stops here.
 const MAX_PASSES: usize = 64;
 /// Widest window summed cell by cell; a wider one (`MOVINGAVERAGE`, an X function or `CALCULATE`
 /// over `WINDOW` or `RANGE`) is the difference of two running sums along its partition.
@@ -1021,6 +1024,72 @@ impl Walked {
     }
 }
 
+/// The values of an expression along a cached partition, as far as they were needed, with the least and the greatest of each run of
+/// 2, 4, 8… of them: those of any window are of a few runs.
+#[derive(Debug, Default)]
+struct Bounds {
+    read: usize,
+    /// For each power of two, the least and the greatest of its whole runs.
+    runs: Vec<Vec<(V, V)>>,
+    /// The positions of the truth values.
+    truths: Vec<usize>,
+}
+
+/// The least (or the greatest) of two, as [`aggregate`] compares them: of equal ones the first is the least, the last the greatest.
+fn bound(lang: TextOrder, least: bool, a: &V, b: &V) -> V {
+    let later = match (a, b) {
+        (V::Blank, _) => true,
+        (_, V::Blank) => false,
+        _ => {
+            let beside = cmp_v(lang, b, a, Blanks::Default);
+            if least { beside.is_lt() } else { beside.is_ge() }
+        }
+    };
+    if later { b.clone() } else { a.clone() }
+}
+
+impl Bounds {
+    fn push(&mut self, lang: TextOrder, v: V) {
+        if matches!(v, V::Bool(_)) {
+            self.truths.push(self.read);
+        }
+        self.read = self.read.saturating_add(1);
+        let mut of = (v.clone(), v);
+        for k in 0.. {
+            if self.runs.len() <= k {
+                self.runs.push(Vec::new());
+            }
+            let Some(runs) = self.runs.get_mut(k) else { return };
+            runs.push(of);
+            let [.., a, b] = runs.as_slice() else { return };
+            if runs.len() % 2 == 1 {
+                return;
+            }
+            of = (bound(lang, true, &a.0, &b.0), bound(lang, false, &a.1, &b.1));
+        }
+    }
+
+    /// The least (or the greatest) of the values of the positions from `lo` to `hi`, that one left out.
+    fn of(&self, lang: TextOrder, least: bool, mut lo: usize, hi: usize) -> V {
+        let mut out = V::Blank;
+        while lo < hi {
+            // the longest run that starts here and ends in the window
+            let k = hi.saturating_sub(lo).ilog2().min(lo.trailing_zeros());
+            let Some(v) = self.runs.get(k as usize).and_then(|r| r.get(lo >> k)) else {
+                break;
+            };
+            out = bound(lang, least, &out, if least { &v.0 } else { &v.1 });
+            lo = lo.saturating_add(1 << k);
+        }
+        out
+    }
+
+    fn has_truth(&self, lo: usize, hi: usize) -> bool {
+        let first = self.truths.partition_point(|at| *at < lo);
+        self.truths.get(first).is_some_and(|at| *at < hi)
+    }
+}
+
 /// The numbers of an expression along a cached partition, as far as they were needed: each
 /// position's number, and the running count of values (not blank) through it.
 #[derive(Debug, Default)]
@@ -1166,6 +1235,10 @@ struct Eval<'m> {
     /// Running sums along cached partitions, by (walk, partition, expression's address); kept
     /// only for expressions evaluated without variables.
     sums: HashMap<(usize, usize, usize), Running>,
+    /// The least and the greatest values along them, by the same.
+    bounds: HashMap<(usize, usize, usize), Bounds>,
+    /// The rows of a level by the fields a `LOOKUP` names; `None`: they are read one by one.
+    found: HashMap<(Lv, Vec<usize>), Option<Rc<found::Found>>>,
     /// Per (level, deeper level): the cells of the deeper level under each cell.
     children: HashMap<(Lv, Lv), HashMap<usize, Vec<usize>>>,
 }
@@ -1219,6 +1292,8 @@ impl<'m> Eval<'m> {
             walk_ids: HashMap::new(),
             parts: Vec::new(),
             sums: HashMap::new(),
+            bounds: HashMap::new(),
+            found: HashMap::new(),
             children: HashMap::new(),
         }
     }
@@ -1727,7 +1802,7 @@ impl<'m> Eval<'m> {
             Expr::Str { value, .. } => Ok(V::Text(value.clone())),
             Expr::Date { .. } => unsupported("dates"),
             Expr::Bool { value, .. } => Ok(V::Bool(*value)),
-            Expr::Name { name, .. } => match env.iter().rev().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            Expr::Name { name, .. } => match env.iter().rev().find(|(n, _)| n.same_name(name)) {
                 Some((_, Val::Scalar(v))) => Ok(v.clone()),
                 Some((_, Val::Table(_))) => unsupported(format!("table variable {name} used as a value")),
                 None => unsupported(format!("`{name}` as a value")),
@@ -1828,7 +1903,7 @@ impl<'m> Eval<'m> {
             return unsupported("the expression nests too deeply");
         }
         match e {
-            Expr::Name { name, .. } => match env.iter().rev().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            Expr::Name { name, .. } => match env.iter().rev().find(|(n, _)| n.same_name(name)) {
                 Some((_, Val::Table(t))) => Ok(t.clone()),
                 _ => unsupported(format!("`{name}` as a table")),
             },
@@ -1908,9 +1983,9 @@ impl<'m> Eval<'m> {
         Ok(None)
     }
 
-    /// `agg` (`SUM`, `AVERAGE` or `COUNT`, or their `X` function) of the values of `e` over a `WINDOW` or `RANGE` table
-    /// `t` wider than [`DIRECT_WINDOW`] cells, from the running sums along its partition; `None`
-    /// when the cells are to be visited one by one (another table, a narrow window, variables).
+    /// `agg` (`SUM`, `AVERAGE`, `COUNT`, `COUNTA`, `MIN` or `MAX`, or their `X` function) of the values of `e` over a `WINDOW` or
+    /// `RANGE` table `t` wider than [`DIRECT_WINDOW`] cells, from the running sums along its partition, or the least and the greatest
+    /// of its runs; `None` when the cells are to be visited one by one (another table, a narrow window, variables).
     fn span_aggregate(
         &mut self,
         agg: &str,
@@ -1929,15 +2004,41 @@ impl<'m> Eval<'m> {
         if wk.at.is_none() || hi.saturating_sub(lo) <= DIRECT_WINDOW {
             return Ok(None);
         }
+        let base = match agg {
+            "MAX" => agg,
+            _ => agg.strip_suffix('X').unwrap_or(agg),
+        };
+        if matches!(base, "MIN" | "MAX") {
+            let Some((id, p)) = wk.at else {
+                return Ok(None);
+            };
+            let key = (id, p, std::ptr::from_ref(e) as usize);
+            loop {
+                let have = self.bounds.get(&key).map_or(0, |b| b.read);
+                let Some(r) = wk.cell(have).filter(|_| have < hi) else {
+                    break;
+                };
+                self.tick(1)?;
+                let x = self.eval(e, &Cx::Cell(lv, r), env, d)?;
+                self.bounds.entry(key).or_default().push(self.m.lang, x);
+            }
+            self.tick(1)?;
+            let Some(b) = self.bounds.get(&key) else {
+                return Ok(None);
+            };
+            if base != agg && b.has_truth(lo, hi) {
+                return Err(of_truths(agg));
+            }
+            return Ok(Some(b.of(self.m.lang, base == "MIN", lo, hi)));
+        }
         let sum = self.window_sum(&wk, lv, e, (lo, hi), env, d)?;
-        let base = agg.strip_suffix('X').unwrap_or(agg);
-        if base != agg && sum.truths {
+        if base != agg && agg != "COUNTAX" && sum.truths {
             return Err(of_truths(agg));
         }
         Ok(Some(match base {
             "SUM" => sum.total(|| self.types.is_whole(e))?,
             "AVERAGE" => sum.average(|| self.types.is_whole(e))?,
-            "COUNT" => count(sum.n as usize),
+            "COUNT" | "COUNTA" => count(sum.n as usize),
             _ => return Ok(None),
         }))
     }
@@ -2223,10 +2324,10 @@ impl<'m> Eval<'m> {
                 target = with_level(target, ax, need);
             }
         }
-        let Some(level) = self.m.levels.get(&target) else {
+        if !self.m.levels.contains_key(&target) {
             return Err(Fail::Error("the visual calculation reads a level of the visual that is not shown: add the field of that level, or \
                  expand the visual to it".into()));
-        };
+        }
         let mut current: Vec<usize> = if totals { Vec::new() } else { self.m.kept(lv) };
         if inferred {
             // INFERRED: a field on the axes of the supplied fields that has one value among the
@@ -2236,15 +2337,15 @@ impl<'m> Eval<'m> {
                 .iter()
                 .filter_map(|(f, _)| self.m.axis_of(*f).map(|(ax, _)| ax))
                 .collect();
-            self.tick(level.len())?;
-            let mut looked = Looked::new(&self.m.words, &pairs);
-            let matching: Vec<usize> = (0..level.len())
-                .filter(|r| looked.matches(level.row(*r)))
-                .collect();
+            let matching = self.found(target, &pairs, usize::MAX)?;
+            self.tick(matching.len())?;
             let m = self.m;
             current.retain(|f| {
                 let on_axis = axes.iter().any(|ax| m.axis_fields(*ax).contains(f));
-                let mut values = matching.iter().map(|r| m.words.member(level.cell(*r, *f)));
+                let level = m.levels.get(&target);
+                let mut values = matching
+                    .iter()
+                    .filter_map(|r| Some(m.words.member(level?.cell(*r, *f))));
                 let determined = values.next().is_some_and(|first| values.all(|x| x == first));
                 !(on_axis && determined)
             });
@@ -2257,24 +2358,42 @@ impl<'m> Eval<'m> {
                 want.push((f, self.m.cell(lv, row, f)));
             }
         }
-        self.tick(level.len())?;
-        let mut found: Option<usize> = None;
-        let mut looked = Looked::new(&self.m.words, &want);
-        for r in 0..level.len() {
-            if looked.matches(level.row(r)) {
-                if found.is_some() {
-                    return Err(Fail::Error(format!(
-                        "several cells of the visual matrix match {up}'s filters"
-                    )));
-                }
-                found = Some(r);
+        match self.found(target, &want, 2)?.as_slice() {
+            [r] => self.eval(e, &Cx::Cell(target, *r), env, d),
+            // no matching cell: blank, as the engine gives (Desktop 2.160.1233.0)
+            [] => Ok(V::Blank),
+            _ => Err(Fail::Error(format!(
+                "several cells of the visual matrix match {up}'s filters"
+            ))),
+        }
+    }
+
+    /// The first `most` rows of level `lv` whose fields hold the values `want` ([`lookup_eq`]), from an index of the level by
+    /// these fields, or one by one where a value is not of the kind the fields hold.
+    fn found(&mut self, lv: Lv, want: &[(usize, V)], most: usize) -> Result<Vec<usize>, Fail> {
+        let m = self.m;
+        let Some(level) = m.levels.get(&lv) else {
+            return Ok(Vec::new());
+        };
+        let fields: Vec<usize> = want.iter().map(|(f, _)| *f).collect();
+        let key = (lv, fields);
+        let index = match self.found.get(&key) {
+            Some(index) => index.clone(),
+            None => {
+                self.tick(level.len())?;
+                let index = found::Found::of(&m.words, level, &key.1).map(Rc::new);
+                self.found.insert(key, index.clone());
+                index
             }
+        };
+        self.tick(1)?;
+        if let Some(rows) = index.as_ref().and_then(|index| index.rows(want)) {
+            return Ok(rows.iter().take(most).map(|r| *r as usize).collect());
         }
-        // no matching cell: blank, as the engine gives (Desktop 2.160.1233.0)
-        match found {
-            Some(r) => self.eval(e, &Cx::Cell(target, r), env, d),
-            None => Ok(V::Blank),
-        }
+        self.tick(level.len())?;
+        let mut looked = Looked::new(&m.words, want);
+        let rows = (0..level.len()).filter(|r| looked.matches(level.row(*r)));
+        Ok(rows.take(most).collect())
     }
 
     fn call(
@@ -2369,7 +2488,7 @@ impl<'m> Eval<'m> {
             }
             "CALCULATE" => {
                 let e = need0()?;
-                // SUM, AVERAGE or COUNT of a field over a wide window: from the running sums
+                // an aggregate of a field over a wide window: from the running sums
                 if let (
                     Some(Expr::Call {
                         name, args: inner, ..
@@ -2381,8 +2500,10 @@ impl<'m> Eval<'m> {
                     && let Some(f @ Expr::Column { table: None, .. }) = arg(inner, 0)
                 {
                     let agg = name.to_ascii_uppercase();
-                    if matches!(agg.as_str(), "SUM" | "AVERAGE" | "COUNT")
-                        && let Some(v) = self.span_aggregate(&agg, t, f, cx, env, d)?
+                    if matches!(
+                        agg.as_str(),
+                        "SUM" | "AVERAGE" | "COUNT" | "COUNTA" | "MIN" | "MAX"
+                    ) && let Some(v) = self.span_aggregate(&agg, t, f, cx, env, d)?
                     {
                         return Ok(v);
                     }
@@ -2412,8 +2533,7 @@ impl<'m> Eval<'m> {
                 aggregate(self.m.lang, &self.m.texts, up, &vals, is)
             }
             "SUMX" | "AVERAGEX" | "MINX" | "MAXX" | "COUNTX" | "COUNTAX" => {
-                if matches!(up, "SUMX" | "AVERAGEX" | "COUNTX")
-                    && let Some(e) = arg(args, 1)
+                if let Some(e) = arg(args, 1)
                     && let Some(v) = self.span_aggregate(up, need0()?, e, cx, env, d)?
                 {
                     return Ok(v);
@@ -3006,7 +3126,7 @@ fn evaluate(m: &mut Matrix, calcs: &[Calc], evaluator: &mut dyn Evaluator) -> (R
             rs.iter().any(|r| {
                 calcs
                     .iter()
-                    .position(|x| x.name.eq_ignore_ascii_case(r))
+                    .position(|x| x.name.same_name(r))
                     .is_some_and(|j| out.get(j).is_some_and(Result::is_err))
             })
         });

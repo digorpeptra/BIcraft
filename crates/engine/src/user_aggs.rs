@@ -12,6 +12,7 @@
 //! `alternateSourcePrecedence`) when given.
 //! Role: edit aggregation column
 
+use bicraft_model::NameCase;
 use std::collections::HashMap;
 
 use bicraft_model::{DataType, Relationship, SemanticModel, Table};
@@ -197,7 +198,7 @@ fn refusal(m: &SemanticModel, agg: usize, rows: &[(String, DataType, Mapping)]) 
     if !rows.is_empty() {
         // chained: another table's aggregations use this one as detail
         for t in &m.tables {
-            if t.name.eq_ignore_ascii_case(&at.name) {
+            if t.name.same_name(&at.name) {
                 continue;
             }
             for c in &t.columns {
@@ -254,7 +255,7 @@ fn refusal(m: &SemanticModel, agg: usize, rows: &[(String, DataType, Mapping)]) 
                 let Some(base) = bt
                     .columns
                     .iter()
-                    .find(|c| !c.is_row_number() && c.name.eq_ignore_ascii_case(bc))
+                    .find(|c| !c.is_row_number() && c.name.same_name(bc))
                 else {
                     return Some(format!("{here}: {bn} has no column named `{bc}`"));
                 };
@@ -361,7 +362,7 @@ pub(crate) fn table_set_aggregations(s: &mut Session, p: &Value) -> Result<Value
             let ci = t
                 .columns
                 .iter()
-                .position(|c| !c.is_row_number() && c.name.eq_ignore_ascii_case(col))
+                .position(|c| !c.is_row_number() && c.name.same_name(col))
                 .ok_or_else(|| crate::not_found::column(t, col))?;
             let (Some(slot), Some(flag)) = (next.get_mut(ci), touched.get_mut(ci)) else {
                 return Err("internal: column index out of range".into());

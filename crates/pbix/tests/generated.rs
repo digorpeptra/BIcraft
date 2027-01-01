@@ -5,16 +5,15 @@
 mod gen_model;
 #[path = "../../../testsupport/gen_report.rs"]
 mod gen_report;
+#[path = "../../../testsupport/gen_rows.rs"]
+mod gen_rows;
 #[path = "../../../testsupport/gen_values.rs"]
 mod gen_values;
 
 use bicraft_diff::{Input, Options};
-use bicraft_model::DataType;
 use bicraft_opc::{Encoding, Package, decode_text, encode_text};
-use bicraft_pbix::structural::{self, ColumnValues, StructuralData, TableValues};
 use bicraft_pbix::{DATA_MODEL_SCHEMA, synthetic};
 use bicraft_report::Report;
-use bicraft_vertipaq::CellValue;
 
 const METADATA: &[u8] = include_bytes!("../../metadata/tests/fixtures/synthetic_metadata.sqlitedb");
 
@@ -167,6 +166,15 @@ fn a_reports_files_keep_their_names_and_bytes() {
     }
 }
 
+#[test]
+fn part_names_decode_to_paths() {
+    use bicraft_pbix::report_path;
+    assert_eq!(report_path("a%20b/%C3%A9%25.png"), "a b/\u{e9}%.png");
+    assert_eq!(report_path("plain"), "plain");
+    assert_eq!(report_path("bad%zz%2"), "bad%zz%2");
+    assert_eq!(report_path("%FF"), "%FF");
+}
+
 /// A part name that decodes to no path of a folder stays what it is: a report with one still reads.
 #[test]
 fn part_names_that_are_no_path_stay_escaped() {
@@ -190,55 +198,14 @@ fn part_names_that_are_no_path_stay_escaped() {
     assert!(change.is_empty() && again == package, "{change:?}");
 }
 
-/// Three rows for every column of a model that needs them, each value its own, so that any column
-/// can be the "one" side of a relationship.
-fn values(model: &bicraft_model::SemanticModel) -> StructuralData {
-    let value = |c: &bicraft_model::Column, row: u8| match c.data_type {
-        DataType::Int64 => CellValue::Int(row.into()),
-        DataType::Double => CellValue::Real(f64::from(row) + 0.5),
-        DataType::Decimal => CellValue::Decimal(i64::from(row) * 10_000),
-        DataType::DateTime => CellValue::DateTime(45_000.0 + f64::from(row)),
-        DataType::Boolean if row > 1 => CellValue::Null,
-        DataType::Boolean => CellValue::Bool(row == 1),
-        _ => CellValue::Text(format!("value {row}")),
-    };
-    let tables = model.tables.iter().map(|t| {
-        let items = structural::calculation_rows(t);
-        let columns = t.columns.iter().enumerate().map(|(i, c)| {
-            let rows = if items.is_empty() {
-                (0..3).map(|row| value(c, row)).collect()
-            } else if i == 0 {
-                items
-                    .iter()
-                    .map(|(name, _)| CellValue::Text(name.clone()))
-                    .collect()
-            } else {
-                items
-                    .iter()
-                    .map(|(_, ordinal)| CellValue::Int(*ordinal))
-                    .collect()
-            };
-            ColumnValues::new(c.name.clone(), rows).unwrap()
-        });
-        TableValues {
-            name: t.name.clone(),
-            columns: columns.collect(),
-        }
-    });
-    StructuralData {
-        replaced_columns: Vec::new(),
-        tables: tables.collect(),
-        columns: Vec::new(),
-    }
-}
-
 /// A model written into a `DataModel` built from scratch, metadata and values.
 #[test]
 fn generated_models_read_back_equal_from_a_data_model() {
     const NOW: i64 = 134_364_379_681_883_581;
     gen_model::run(40, gen_model::STORED, |model| {
         let write = || {
-            bicraft_pbix::fresh::build_data_model_at(model, &values(model), NOW).map_err(|e| e.to_string())
+            bicraft_pbix::fresh::build_data_model_at(model, &gen_rows::values(model), NOW)
+                .map_err(|e| e.to_string())
         };
         let part = write()?;
         if write()? != part {
@@ -251,4 +218,54 @@ fn generated_models_read_back_equal_from_a_data_model() {
             &back,
         )
     });
+}
+
+/// A `DataModel` of several chunks, with dictionaries of many pages: its columns, its dictionaries and
+/// its chunks are made on several threads.
+#[test]
+fn a_data_model_does_not_depend_on_the_number_of_threads() {
+    use bicraft_pbix::structural::{ColumnValues, StructuralData, TableValues};
+    use bicraft_vertipaq::CellValue;
+
+    const NOW: i64 = 134_364_379_681_883_581;
+    const ROWS: i64 = 60_000;
+    let mut model = gen_model::model(3, gen_model::STORED);
+    let mut data = gen_rows::values(&model);
+    let column = |name: &str, data_type| bicraft_model::Column {
+        name: name.into(),
+        data_type,
+        source_column: Some(name.into()),
+        ..Default::default()
+    };
+    model.tables.push(bicraft_model::Table {
+        name: "Many rows".into(),
+        columns: vec![
+            column("Text", bicraft_model::DataType::String),
+            column("Number", bicraft_model::DataType::Int64),
+        ],
+        partitions: vec![bicraft_model::Partition {
+            name: "p".into(),
+            source_type: "m".into(),
+            expression: Some("1".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let text = |i: i64| CellValue::Text(format!("{:016x} row {i}", i.wrapping_mul(0x1e37_79b9_7f4a_7c15)));
+    data.tables.push(TableValues {
+        name: "Many rows".into(),
+        columns: vec![
+            ColumnValues::new("Text", (0..ROWS).map(text).collect()).unwrap(),
+            ColumnValues::new(
+                "Number",
+                (0..ROWS).map(|i| CellValue::Int(i * i % 9973)).collect(),
+            )
+            .unwrap(),
+        ],
+    });
+    let data: StructuralData = data;
+    let part = bicraft_pbix::fresh::build_data_model_at(&model, &data, NOW).unwrap();
+    assert!(part.len() > 1 << 20, "{}", part.len());
+    let digest = gen_values::digest(&[("DataModel", part)]);
+    gen_values::same_on_one_processor("a_data_model_does_not_depend_on_the_number_of_threads", digest);
 }

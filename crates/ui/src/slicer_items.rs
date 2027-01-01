@@ -1,5 +1,5 @@
-//! A slicer's items in the accessibility tree and from the keyboard (G173, docs/dev/desktop.md
-//! "Keyboard navigation and screen readers"): each item of a list, new list, tile or button
+//! A slicer's items in the accessibility tree and from the keyboard (G173, docs/dev/interface.md
+//! "What a screen reader is told"): each item of a list, new list, tile or button
 //! slicer that the page shows ("Select all" too) is a check box, or a radio button when the
 //! slicer is single select, named after its value with its checked state and its place among the
 //! items, inside a group named after the slicer (under the slicer's own node,
@@ -8,7 +8,8 @@
 //! to the first and the last, Space selects the focused item as a click does, Ctrl+Space adds it
 //! as Ctrl+click does, and Escape gives the focus back to the slicer. The focused item holds
 //! egui's focus and a ring in the theme's `focus` token; an item past the ones shown scrolls the
-//! slicer to it (`crate::visual_scroll::reveal`). A change made from the keyboard is said in the
+//! slicer to it (`crate::visual_scroll::reveal`). An item of several fields with others under it opens with the
+//! Right arrow and closes with the Left one. A change made from the keyboard is said in the
 //! status bar, the polite live region. The items are the renderer's (`Hit::check`); the focus is
 //! view state (egui memory), a selection the click's own `view.interact` action.
 //! Role: interact slicer (ui)
@@ -39,6 +40,8 @@ const LOCK: EventFilter = EventFilter {
 struct Item {
     visual: String,
     check: Check,
+    /// Of an item with others under it: the action of its arrow.
+    arrow: Option<Value>,
     action: Arc<Value>,
     ctrl: bool,
     /// Report pixels.
@@ -124,6 +127,7 @@ fn items(app: &App) -> Vec<Item> {
             let (x, y, w, hh) = h.shape.bounds();
             Some(Item {
                 visual: h.visual.clone(),
+                arrow: arrow_of(&check, action),
                 check,
                 action: action.clone(),
                 ctrl: *ctrl,
@@ -132,6 +136,31 @@ fn items(app: &App) -> Vec<Item> {
         })
         .take(MAX_ITEMS)
         .collect()
+}
+
+/// The action that opens or closes the item whose click is `toggle`, when it has others under it.
+fn arrow_of(check: &Check, toggle: &Value) -> Option<Value> {
+    let (_, open) = check.level?;
+    let open = open?;
+    let of = |k: &str| toggle.get(k).cloned().unwrap_or(Value::Null);
+    Some(
+        serde_json::json!({"action": "slicer_open", "page": of("page"), "visual": of("visual"),
+                            "path": of("path"), "open": !open}),
+    )
+}
+
+/// Whether [`enter`] finds something in `visual`: items, or a list to open.
+pub fn enters(app: &App, visual: &str) -> bool {
+    items(app).iter().any(|i| i.visual == visual)
+        || app.shown.as_ref().is_some_and(|(_, img)| {
+            img.as_ref().is_ok_and(|img| {
+                img.hits.iter().any(|hit| {
+                    hit.visual == visual
+                        && matches!(&hit.action, HitAction::Popup(p)
+                            if p.get("kind").and_then(Value::as_str) == Some("dropdown"))
+                })
+            })
+        })
 }
 
 /// Ctrl+Right on slicer `visual`: the keyboard enters its items, on the first one shown; a
@@ -178,6 +207,15 @@ fn open_dropdown(app: &mut App, visual: &str) -> bool {
     let at = placed.rect.min + egui::vec2(x, y + h) * placed.zoom;
     app.open_popup_from_keys(spec, at);
     true
+}
+
+/// What the arrow of item `name` does.
+pub fn arrow_words(l: crate::i18n::Lang, open: bool, name: &str) -> String {
+    if open {
+        crate::tr!(l, "Collapse {name}", "Réduire {name}", name)
+    } else {
+        crate::tr!(l, "Expand {name}", "Développer {name}", name)
+    }
 }
 
 /// Lays the slicers' items over the page (`page` on screen at `zoom`) as accessible widgets, and
@@ -247,6 +285,14 @@ pub fn controls(app: &mut App, ui: &Ui, page: Rect, zoom: f32) {
                 // "Select all" with some items selected: mixed
                 _ => WidgetInfo::labeled(role, true, &c.label),
             });
+            if let Some((level, open)) = c.level {
+                ctx.accesskit_node_builder(wid, |n| {
+                    n.set_level(level);
+                    if let Some(open) = open {
+                        n.set_expanded(open);
+                    }
+                });
+            }
             crate::keyboard::place(&ctx, group.unique_id(), wid, c.index, c.count);
             if current && now.as_ref().is_some_and(|a| a.pending) {
                 target = Some(wid);
@@ -292,6 +338,20 @@ fn keys(app: &mut App, ui: &Ui, all: &[Item], item: &Item, from: usize) {
     let k = item.check.index;
     let mut to = from.min(last);
     let rtl = app.reads_rtl(&item.visual);
+    // an item with others under it opens with the arrow that goes in, and closes with the other, as a tree
+    if let (Some(arrow), Some((_, Some(open)))) = (&item.arrow, item.check.level) {
+        let key = if rtl != open {
+            Key::ArrowLeft
+        } else {
+            Key::ArrowRight
+        };
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
+            app.interact(arrow.clone());
+            app.status = arrow_done(app.lang, !open, &item.check.label);
+            ctx.request_repaint();
+            return;
+        }
+    }
     for (key, back) in [
         (Key::ArrowLeft, !rtl),
         (Key::ArrowUp, true),
@@ -354,6 +414,15 @@ fn keys(app: &mut App, ui: &Ui, all: &[Item], item: &Item, from: usize) {
         crate::visual_scroll::reveal(app, &item.visual, row);
     }
     ctx.request_repaint();
+}
+
+/// What the keyboard did of item `name`: it is open, or closed.
+fn arrow_done(l: crate::i18n::Lang, open: bool, name: &str) -> String {
+    if open {
+        crate::tr!(l, "{name}: expanded", "{name} : développé", name)
+    } else {
+        crate::tr!(l, "{name}: collapsed", "{name} : réduit", name)
+    }
 }
 
 /// The snapshot the page shown was drawn from.

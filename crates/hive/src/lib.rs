@@ -54,9 +54,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bicraft_data::connect::{
-    Arg, Chunks, ConnectError, ConnectErrorKind, Connector, NativeQuery, NavEntry, RemoteColumn, RemoteQuery,
-    RemoteRows, Source,
+    Arg, Chunks, ConnectError, ConnectErrorKind, Connector, Literal, NativeQuery, NavEntry, Pred,
+    RemoteColumn, RemoteQuery, RemoteRows, RemoteType, Source,
 };
+use bicraft_data::told::{Asks, Told};
 use bicraft_data::wire::tls::Product;
 use rustls::ClientConfig;
 
@@ -252,6 +253,7 @@ pub struct HiveConnector {
     credentials: CredentialProvider,
     settings: Settings,
     tls: Mutex<Option<Arc<ClientConfig>>>,
+    told: Option<Told>,
 }
 
 fn unsupported(message: impl Into<String>) -> ConnectError {
@@ -265,7 +267,15 @@ impl HiveConnector {
             credentials,
             settings,
             tls: Mutex::new(None),
+            told: None,
         }
+    }
+
+    /// The connector asking for the tables and their columns only when `told` does not say.
+    #[must_use]
+    pub fn with_told(mut self, told: Option<Told>) -> Self {
+        self.told = told;
+        self
     }
 
     fn product(&self) -> Product {
@@ -454,6 +464,7 @@ impl Connector for HiveConnector {
             listing: HashMap::new(),
             schemas: None,
             tables: HashMap::new(),
+            told: self.told.as_ref().map(|t| t.of_call(function, args)),
         }))
     }
 }
@@ -495,6 +506,8 @@ struct HiveSource {
     schemas: Option<Vec<String>>,
     /// Columns of a table by its quoted name.
     tables: HashMap<String, Vec<RemoteColumn>>,
+    /// What the server said to the other sources of the question ([`HiveSource::shared`]).
+    told: Option<Asks>,
 }
 
 /// Most navigation entries listed.
@@ -506,6 +519,25 @@ const SPARK_CONFIGURATION: &[(&str, &str)] =
     &[("set:hiveconf:hive.resultset.use.unique.column.names", "false")];
 
 impl HiveSource {
+    /// The answer of the server to `what`: the one another source of the same question had for the same call and account,
+    /// else that of `ask`.
+    fn shared<T: Clone + Send + Sync + 'static>(
+        &mut self,
+        what: &str,
+        ask: impl FnOnce(&mut Self) -> Result<T, ConnectError>,
+    ) -> Result<T, ConnectError> {
+        let Some(told) = self.told.clone() else {
+            return ask(self);
+        };
+        // (without credentials, `ask` says so)
+        let Ok(c) = (self.credentials)(&self.server_text) else {
+            return ask(self);
+        };
+        told.ask(&c.as_ref().map(|c| (&c.user, c.password.text())), what, || {
+            ask(self)
+        })
+    }
+
     fn product(&self) -> &'static str {
         self.flavor.product()
     }
@@ -553,6 +585,7 @@ impl HiveSource {
                 command_timeout: self.settings.command_timeout,
                 max_reply: self.settings.max_reply_bytes,
                 batch: self.settings.batch_size,
+                lingers: self.flavor == Flavor::Impala,
             };
             self.conn = Some(conn::open(&target)?);
         }
@@ -578,7 +611,7 @@ impl HiveSource {
         if let Some(s) = &self.schemas {
             return Ok(s.clone());
         }
-        let s = self.with_conn(|c| c.schemas(MAX_LISTING))?;
+        let s = self.shared("schemas", |s| s.with_conn(|c| c.schemas(MAX_LISTING)))?;
         self.schemas = Some(s.clone());
         Ok(s)
     }
@@ -591,7 +624,9 @@ impl HiveSource {
             return Ok(l.clone());
         }
         let list: Vec<Object> = self
-            .with_conn(|c| c.tables(&key, MAX_LISTING))?
+            .shared(&format!("tables in {key}"), |s| {
+                s.with_conn(|c| c.tables(&key, MAX_LISTING))
+            })?
             .into_iter()
             .filter(|(s, _, _)| schema.is_none_or(|want| want == s))
             .map(|(schema, name, view)| Object { schema, name, view })
@@ -645,9 +680,28 @@ impl HiveSource {
         if let Some(c) = self.tables.get(name) {
             return Ok(c.clone());
         }
-        let text = sql::columns(name);
-        let (cols, _) = self.with_conn(|c| c.query(&text, &[], 0))?;
+        let cols = self.shared(&format!("columns of {name}"), |s| s.ask_columns(name))?;
         self.tables.insert(name.to_string(), cols.clone());
+        Ok(cols)
+    }
+
+    /// [`Self::table_columns`], asked of the server.
+    fn ask_columns(&mut self, name: &str) -> Result<Vec<RemoteColumn>, ConnectError> {
+        let text = sql::columns(name);
+        let (mut cols, _) = self.with_conn(|c| c.query(&text, &[], 0))?;
+        let compared = |c: &RemoteColumn| c.ty == RemoteType::Text && c.comparable;
+        if self.flavor == Flavor::Spark && cols.iter().any(compared) {
+            // (an older server, or one that only looks like Spark, does not say: its texts are compared here)
+            let said = match self.with_conn(|c| c.query(&sql::types(name), &[], MAX_LISTING)) {
+                Ok((_, rows)) => rows,
+                Err(e) if e.kind == ConnectErrorKind::DataSource => Vec::new(),
+                Err(e) => return Err(e),
+            };
+            let plain = sql::plain_texts(&said);
+            for c in cols.iter_mut().filter(|c| compared(c)) {
+                c.comparable = plain.contains(&c.name.as_str());
+            }
+        }
         Ok(cols)
     }
 
@@ -822,6 +876,11 @@ impl Source for HiveSource {
         true
     }
 
+    /// Not a comparison with a text holding a NUL character, which no constant can write.
+    fn folds_filter(&self, pred: &Pred) -> bool {
+        !pred.compares(&|v| matches!(v, Literal::Text(t) if t.contains('\0')))
+    }
+
     fn folds_group(&self) -> bool {
         true
     }
@@ -836,6 +895,12 @@ impl Source for HiveSource {
 
     fn folds_join(&self) -> bool {
         true
+    }
+
+    /// No `double` key on Impala, which matches no `NaN` with another, nor `-0.0` with `0.0` (4.5.3, observed on
+    /// 2027-01-01), as the evaluator does.
+    fn joins_types(&self, a: RemoteType, b: RemoteType) -> bool {
+        self.flavor != Flavor::Impala || ![a, b].contains(&RemoteType::Double)
     }
 
     fn root_is_table(&self) -> bool {
@@ -892,6 +957,7 @@ impl Source for HiveSource {
             listing: HashMap::new(),
             schemas: None,
             tables: HashMap::new(),
+            told: None,
         })))
     }
 }

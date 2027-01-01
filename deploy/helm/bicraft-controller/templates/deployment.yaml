@@ -34,6 +34,11 @@ spec:
       annotations:
         # The configuration and the tokens are read at start: a change restarts the controller.
         checksum/config: {{ printf "%s%s%s%s" (include "bicraft-controller.config" .) .Values.auth.apiTokens.tokensJson .Values.auth.config.json .Values.auth.config.ca | sha256sum }}
+        {{- if and .Values.metrics.enabled .Values.metrics.podAnnotations }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ int .Values.metrics.port | quote }}
+        prometheus.io/path: /metrics
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -78,6 +83,24 @@ spec:
             # one leader among the replicas, by the Lease of this name
             - --lease
             - {{ include "bicraft-controller.fullname" . | quote }}
+            {{- end }}
+            {{- if .Values.metrics.enabled }}
+            # figures on a port of their own (no sign-in, no name in them)
+            - --metrics-listen
+            - {{ printf "0.0.0.0:%d" (int .Values.metrics.port) | quote }}
+            {{- end }}
+            {{- if include "bicraft-controller.keepsSignOuts" . }}
+            # where the sessions ended at their provider outlive a restart
+            - --sign-outs
+            - {{ include "bicraft-controller.signOutsName" . | quote }}
+            {{- end }}
+            {{- if gt (int .Values.controller.maxConnections) 0 }}
+            - --max-connections
+            - {{ int .Values.controller.maxConnections | quote }}
+            {{- end }}
+            {{- if gt (int .Values.controller.maxConnectionsPerAddress) 0 }}
+            - --max-connections-per-address
+            - {{ int .Values.controller.maxConnectionsPerAddress | quote }}
             {{- end }}
             {{- range .Values.controller.admins }}
             - --admin
@@ -130,6 +153,10 @@ spec:
             - name: BICRAFT_AUTH_READER_GRANTS
               value: {{ join ";" . | quote }}
             {{- end }}
+            {{- with .Values.auth.ownerGrants }}
+            - name: BICRAFT_AUTH_OWNER_GRANTS
+              value: {{ join ";" . | quote }}
+            {{- end }}
             {{- with .Values.auth.oidc.issuers }}
             - name: BICRAFT_OIDC_ISSUERS
               value: {{ join "," . | quote }}
@@ -174,6 +201,11 @@ spec:
             - name: http
               containerPort: {{ int .Values.controller.port }}
               protocol: TCP
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ int .Values.metrics.port }}
+              protocol: TCP
+            {{- end }}
           livenessProbe:
             httpGet:
               path: /healthz

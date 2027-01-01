@@ -1,10 +1,11 @@
 //! M10.2: the user-interface language of the generated visual text (auto titles, implicit-measure
 //! names, "(Blank)", "Total", slicer "All" / "Multiple selections", …), like Power BI Desktop,
-//! which writes them in its own UI language (`docs/dev/view-snapshot.md`, "UI language").
+//! which writes them in its own UI language (`docs/dev/interface.md`, "Language of the texts in a visual").
 //!
 //! The phrases below are BIcraft's own wording per language. The English and French texts Desktop
 //! also draws on a visual (auto titles, implicit-measure names, "(Blank)", "Total", slicer
-//! texts) were compared with what Desktop shows (`docs/dev/view-snapshot.md`); the prompts (empty
+//! texts) were compared with what Desktop shows (`docs/dev/interface.md`, "Language of the texts in a visual"); the
+//! prompts (empty
 //! visual, no active filter, the open button) are BIcraft's own; the German, Spanish, Italian,
 //! Dutch, Portuguese, Japanese and Simplified Chinese ones are BIcraft's own translations of the English, not
 //! compared with Desktop (`docs/formats/locales.md`, "UI phrases").
@@ -16,7 +17,6 @@ use serde_json::{Map, Value, json};
 const MAX_TAG: usize = 35;
 /// Most fields named in one auto title (values / categories), like the viewer.
 const TITLE_VALUES: usize = 3;
-const TITLE_CATEGORIES: usize = 2;
 /// Longest generated label or title, in characters: a name (at most 1,024) with the words around it, as
 /// an export writes it whole.
 const MAX_LABEL: usize = 1_200;
@@ -310,6 +310,7 @@ struct Phrases {
     lacks_calculations: &'static str,
     lacks_highlight: &'static str,
     lacks_formatting: &'static str,
+    lacks_text: &'static str,
     /// In the place of a total that was not computed (BIcraft's own wording).
     not_computed: &'static str,
     /// An infinite value in a card, a cell or a label (BIcraft's own wording); a minus sign goes
@@ -393,6 +394,7 @@ const EN: Phrases = Phrases {
     lacks_calculations: "Calculations incomplete",
     lacks_highlight: "Highlighting incomplete",
     lacks_formatting: "Conditional formatting not applied",
+    lacks_text: "Text cut short",
     not_computed: "Not computed",
     infinity: "Infinity",
     open_in_desktop: "Open in Power BI Desktop",
@@ -459,6 +461,7 @@ const FR: Phrases = Phrases {
     lacks_calculations: "Calculs incomplets",
     lacks_highlight: "Mise en évidence incomplète",
     lacks_formatting: "Mise en forme conditionnelle non appliquée",
+    lacks_text: "Texte incomplet",
     not_computed: "Non calculé",
     infinity: "Infini",
     open_in_desktop: "Ouvrir dans Power BI Desktop",
@@ -530,6 +533,7 @@ const DE: Phrases = Phrases {
     lacks_calculations: "Berechnungen unvollständig",
     lacks_highlight: "Hervorhebung unvollständig",
     lacks_formatting: "Bedingte Formatierung nicht angewendet",
+    lacks_text: "Text unvollständig",
     not_computed: "Nicht berechnet",
     infinity: "Unendlich",
     open_in_desktop: "Mit Power BI Desktop öffnen",
@@ -596,6 +600,7 @@ const ES: Phrases = Phrases {
     lacks_calculations: "Cálculos incompletos",
     lacks_highlight: "Resaltado incompleto",
     lacks_formatting: "Formato condicional no aplicado",
+    lacks_text: "Texto incompleto",
     not_computed: "No calculado",
     infinity: "Infinito",
     open_in_desktop: "Abrir con Power BI Desktop",
@@ -662,6 +667,7 @@ const IT: Phrases = Phrases {
     lacks_calculations: "Calcoli incompleti",
     lacks_highlight: "Evidenziazione incompleta",
     lacks_formatting: "Formattazione condizionale non applicata",
+    lacks_text: "Testo incompleto",
     not_computed: "Non calcolato",
     infinity: "Infinito",
     open_in_desktop: "Apri con Power BI Desktop",
@@ -728,6 +734,7 @@ const NL: Phrases = Phrases {
     lacks_calculations: "Berekeningen onvolledig",
     lacks_highlight: "Markering onvolledig",
     lacks_formatting: "Voorwaardelijke opmaak niet toegepast",
+    lacks_text: "Tekst onvolledig",
     not_computed: "Niet berekend",
     infinity: "Oneindig",
     open_in_desktop: "Met Power BI Desktop openen",
@@ -794,6 +801,7 @@ const PT: Phrases = Phrases {
     lacks_calculations: "Cálculos incompletos",
     lacks_highlight: "Realce incompleto",
     lacks_formatting: "Formatação condicional não aplicada",
+    lacks_text: "Texto incompleto",
     not_computed: "Não calculado",
     infinity: "Infinito",
     open_in_desktop: "Abrir com o Power BI Desktop",
@@ -860,6 +868,7 @@ const JA: Phrases = Phrases {
     lacks_calculations: "計算が不完全です",
     lacks_highlight: "強調表示が不完全です",
     lacks_formatting: "条件付き書式は適用されていません",
+    lacks_text: "テキストが途中までです",
     not_computed: "未計算",
     infinity: "無限大",
     open_in_desktop: "Power BI Desktop で開く",
@@ -926,6 +935,7 @@ const ZH: Phrases = Phrases {
     lacks_calculations: "计算不完整",
     lacks_highlight: "突出显示不完整",
     lacks_formatting: "未应用条件格式",
+    lacks_text: "文本不完整",
     not_computed: "未计算",
     infinity: "无穷大",
     open_in_desktop: "用 Power BI Desktop 打开",
@@ -1017,6 +1027,8 @@ pub struct UiLanguage {
     tag: String,
     lang: Lang,
     fallback: bool,
+    /// Somebody named it: it is not the language of a session nobody gave one.
+    chosen: bool,
 }
 
 impl Default for UiLanguage {
@@ -1025,6 +1037,7 @@ impl Default for UiLanguage {
             tag: "en-US".into(),
             lang: Lang::En,
             fallback: false,
+            chosen: false,
         }
     }
 }
@@ -1077,7 +1090,14 @@ impl UiLanguage {
             tag: normalized.join("-"),
             lang,
             fallback,
+            chosen: true,
         })
+    }
+
+    /// This language where somebody chose it, else that of a document in culture `culture`, where BIcraft has its words.
+    pub(crate) fn or_of(&self, culture: Option<&str>) -> Option<Self> {
+        let of = || Self::parse(culture?).ok().filter(|l| !l.fallback);
+        if self.chosen { None } else { of() }
     }
 
     /// What stands for a value a server's model roles hide (`role_values.rs`).
@@ -1134,6 +1154,7 @@ impl UiLanguage {
             "lacks_calculations": p.lacks_calculations,
             "lacks_highlight": p.lacks_highlight,
             "lacks_formatting": p.lacks_formatting,
+            "lacks_text": p.lacks_text,
             "not_computed": p.not_computed,
             "infinity": p.infinity,
             "visual_error": p.visual_error,
@@ -1237,19 +1258,19 @@ impl UiLanguage {
     }
 
     /// [`Self::auto_title`] naming at most `max_values` values (a gauge names its value, minimum,
-    /// maximum and target: four).
+    /// maximum and target: four) and every category: each level an axis shows ("Total by Year, Quarter
+    /// and Month", docs/formats/drill-desktop.md).
     fn auto_title_with(&self, values: &[String], categories: &[String], max_values: usize) -> String {
-        let cats: Vec<String> = categories.iter().take(TITLE_CATEGORIES).cloned().collect();
         let vals: Vec<String> = values.iter().take(max_values).cloned().collect();
         let t = if vals.is_empty() {
             categories.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
-        } else if cats.is_empty() {
+        } else if categories.is_empty() {
             self.join_and(&vals)
         } else {
             self.p()
                 .title_by
                 .replace("{v}", &self.join_and(&vals))
-                .replace("{c}", &self.join_and(&cats))
+                .replace("{c}", &self.join_and(categories))
         };
         cap(&t)
     }

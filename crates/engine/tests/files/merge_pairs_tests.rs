@@ -8,7 +8,7 @@
 //!   side's.
 //!
 //! `BICRAFT_FUZZ_CASES=N` runs N pairs per format instead of the gate's (`cargo xtask heavy`,
-//! docs/dev/ci.md), `BICRAFT_FUZZ_SEED=S` others.
+//! docs/dev/checks.md, "The long runs"), `BICRAFT_FUZZ_SEED=S` others.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -137,6 +137,39 @@ fn legacy() -> &'static str {
         // on lines of its own, as a project saves it
         serde_json::to_string_pretty(&serde_json::from_str::<Value>(&text).unwrap()).unwrap()
     })
+}
+
+/// `p` written and read, with the measures it renames since `base` renamed as the command does it: what shows or
+/// names them, on either side, follows.
+fn names_followed(p: &Project, base: &Project, at: &Path, format: &str) -> Project {
+    let mut p = p.clone();
+    let mut renames = Vec::new();
+    for was in base.model.tables.iter().flat_map(|t| &t.measures) {
+        let tag = was.lineage_tag.as_deref().unwrap();
+        if let Some(m) = measure(&mut p.model, tag)
+            && m.name != was.name
+        {
+            renames.push((was.name.clone(), std::mem::replace(&mut m.name, was.name.clone())));
+        }
+    }
+    let at = write(&p, at, format);
+    if !renames.is_empty() {
+        let to = at.join("Shop.Report/definition.pbir");
+        if !to.exists() {
+            let model =
+                r#"{"version": "1.0", "datasetReference": {"byPath": {"path": "../Shop.SemanticModel"}}}"#;
+            std::fs::write(to, model).unwrap();
+        }
+        let mut s = Session::new();
+        s.execute("file.open", &json!({"path": at.join("Shop.pbip")}))
+            .unwrap();
+        for (old, new) in renames {
+            let p = json!({"name": old, "new_name": new, "update_report": true});
+            s.execute("measure.rename", &p).unwrap();
+        }
+        s.execute("file.save", &json!({})).unwrap();
+    }
+    read(&at)
 }
 
 /// A measure in the visual's values: its projection follows from it.
@@ -363,11 +396,8 @@ fn random(r: &mut Rng, who: &'static str, n: usize) -> Edit {
             query_order(&mut p.model, |q| q.push(name.clone()));
         }),
         13 => edit(
-            &[
-                "table:t-stores/name".into(),
-                "role:Reader/filter".into(),
-                "relationship:r-store/ends".into(),
-            ],
+            // (what names the table follows it: a relationship the other side deleted goes)
+            &["table:t-stores/name".into()],
             Some("queries".into()),
             move |p| {
                 let new = format!("Stores {id}");
@@ -814,7 +844,7 @@ fn pairs(format: &str, seed: u64) {
         if shared.is_empty() {
             assert!(one.conflicts.is_empty(), "{about}\n{:#?}", one.conflicts);
             let both = apply(&base, &[&a, &b]);
-            let mut expected = read(&write(&both, &dir.join("expected"), format));
+            let mut expected = names_followed(&both, &base, &dir.join("expected"), format);
             let mut merged = one.project;
             if same_list {
                 unordered(&mut expected);

@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 
 use crate::continents;
 use crate::geo::{self, bounds_of};
+use crate::geonames::{SMALLER, postals};
 use crate::regions::{Regions, crosses, regions};
 use crate::towns::towns;
 
@@ -327,7 +328,7 @@ pub(super) fn data() -> &'static MapData {
     kept.get_or_init(|| build(from))
 }
 
-const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+pub(super) const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Adds whole number `v` to `out`, five bits a letter (map_places.ts `Letters`).
 fn put(out: &mut String, v: i32) {
@@ -527,34 +528,41 @@ fn pack(all: &Regions, d: &MapData) -> String {
         cities.len(),
         towns().keys().iter().map(|(k, v)| (k, v.as_slice())),
     );
-    let mut before = (0, (0, 0));
-    for (c, keys) in cities.iter().zip(city_keys) {
-        let nation = all.nations.iter().position(|n| n.adm0 == c.adm0);
-        let n = nation.map_or(-1, |n| i32::try_from(n).unwrap_or(-1));
-        let p = raw(&(c.lon, c.lat));
-        out.push('\n');
-        put(&mut out, n - before.0);
-        put(&mut out, p.0 - before.1.0);
-        put(&mut out, p.1 - before.1.1);
-        put(&mut out, i32::try_from(c.pop).unwrap_or(i32::MAX));
-        before = (n, p);
-        let own = nation.and_then(|n| all.nations.get(n));
-        put(
-            &mut out,
-            own.map_or(0, |n| i32::from(continents::own(n, (c.lon, c.lat)))),
-        );
-        // the regions it is in
-        let mut last = 0;
-        let state = all.named(&c.adm1);
-        for &r in nation.and_then(|n| of_nation.get(n)).into_iter().flatten() {
-            if state.contains(&r) || inside(r, (c.lon, c.lat)) {
-                let r = i32::try_from(r).unwrap_or(0);
-                put(&mut out, r - last);
-                last = r;
+    // (the smaller towns are at the end: the visual reads their places once one of them is named)
+    let put_towns = |out: &mut String, smaller: bool| {
+        let mut before = (0, (0, 0));
+        for (c, keys) in cities.iter().zip(&city_keys) {
+            if (c.rank == SMALLER) != smaller {
+                continue;
             }
+            let nation = all.nations.iter().position(|n| n.adm0 == c.adm0);
+            let n = nation.map_or(-1, |n| i32::try_from(n).unwrap_or(-1));
+            let p = raw(&(c.lon, c.lat));
+            out.push('\n');
+            put(out, n - before.0);
+            put(out, p.0 - before.1.0);
+            put(out, p.1 - before.1.1);
+            put(out, i32::try_from(c.pop).unwrap_or(i32::MAX));
+            before = (n, p);
+            let own = nation.and_then(|n| all.nations.get(n));
+            put(
+                out,
+                own.map_or(0, |n| i32::from(continents::own(n, (c.lon, c.lat)))),
+            );
+            // the regions it is in
+            let mut last = 0;
+            let state = all.named(&c.adm1);
+            for &r in nation.and_then(|n| of_nation.get(n)).into_iter().flatten() {
+                if state.contains(&r) || inside(r, (c.lon, c.lat)) {
+                    let r = i32::try_from(r).unwrap_or(0);
+                    put(out, r - last);
+                    last = r;
+                }
+            }
+            let _ = write!(out, "\t{}", keys.join("|"));
         }
-        let _ = write!(out, "\t{}", keys.join("|"));
-    }
+    };
+    put_towns(&mut out, false);
     out.push('\n');
     for (i, (of, names, code)) in continents::table().enumerate() {
         out.push('\n');
@@ -568,6 +576,42 @@ fn pack(all: &Regions, d: &MapData) -> String {
         let names: Vec<String> = names.iter().map(|n| geo::fold(n)).collect();
         let _ = write!(out, "\t{}\t{}", geo::fold(code), names.join("|"));
     }
+    out.push('\n');
+    // the postal codes, a block a line: each code by what it shares with the one before
+    let p = postals();
+    for b in &p.blocks {
+        let of = p.all.get(b.first..b.first + b.count).unwrap_or_default();
+        let nation = all.nations.iter().position(|n| n.adm0 == b.adm0);
+        let own = nation
+            .and_then(|n| all.nations.get(n))
+            .zip(of.first())
+            .map_or(0, |(n, c)| i32::from(continents::own(n, (c.lon, c.lat))));
+        out.push('\n');
+        put(&mut out, nation.map_or(-1, |n| i32::try_from(n).unwrap_or(-1)));
+        for v in [b.whole, b.kept, b.figures] {
+            put(&mut out, i32::try_from(v).unwrap_or(0));
+        }
+        put(&mut out, own);
+        let (mut before, mut was) = ("", (0, 0));
+        for c in of {
+            let shared = c
+                .code
+                .bytes()
+                .zip(before.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let rest = c.code.get(shared..).unwrap_or_default();
+            put(&mut out, i32::try_from(shared).unwrap_or(0));
+            put(&mut out, i32::try_from(rest.len()).unwrap_or(0));
+            out.push_str(rest);
+            let at = raw(&(c.lon, c.lat));
+            put(&mut out, at.0 - was.0);
+            put(&mut out, at.1 - was.1);
+            (before, was) = (c.code.as_str(), at);
+        }
+    }
+    out.push('\n');
+    put_towns(&mut out, true);
     out
 }
 

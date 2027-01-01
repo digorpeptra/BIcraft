@@ -1,5 +1,6 @@
-//! The rows of each place in the order of the column that conditions compare, in the plan by blocks (`docs/dev/batch-evaluation.md`, "The rows
-//! of a cell in order"): where many cells see the rows of one place, each cell's are those next to one another between its two limits, found
+//! The rows of each place in the order of the column that conditions compare, in the plan by blocks
+//! (`docs/dev/engine.md`, "Rows of a cell in order"): where many cells see the rows of one place, each cell's are
+//! those next to one another between its two limits, found
 //! without going through the others. Their count and their sum are the difference of two totals, their end is one of them.
 //!
 //! Role: aggregate row cell (fast-path)
@@ -13,7 +14,7 @@ use super::*;
 const PAIRS: Seam = crate::preview::seam("batch::ordered::PAIRS", 4, 0);
 
 /// Most bytes a row takes while it is put in order.
-pub(super) const ROW: usize = 64;
+pub(super) const ROW: usize = 80;
 
 /// Whole numbers that a double holds, each its own.
 const WHOLE: f64 = 9_007_199_254_740_992.0;
@@ -25,6 +26,8 @@ enum Kept {
     Count,
     /// What the rows of the place add up to, up to this one.
     Sum,
+    /// The same of decimal numbers that are not whole, exact in 128 bits beside the rows ([`Ordered::wide`]).
+    Wide,
     /// The value of the row, in the order of the column compared.
     Own,
     /// The end of the values up to this row (`true`) or from it.
@@ -50,6 +53,9 @@ pub(super) struct Ordered {
     kept: Kept,
     value: Value,
     least: bool,
+    /// What the decimal numbers of the place add up to, up to each row, as multiples of the last bit of them all.
+    wide: Vec<i128>,
+    grid: Option<scan::Grid>,
 }
 
 /// `x` as a whole number of the same order, and back.
@@ -88,17 +94,19 @@ impl Ordered {
             _ => None,
         };
         let real = |xs: &[f64], of: fn(f64) -> i64| -> Values {
-            let one = |x: &f64| (x.to_bits() != Numbers::BLANK).then(|| of(*x));
+            let one = |x: &f64| (x.to_bits() != BLANK).then(|| of(*x));
             xs.iter().map(one).collect()
         };
         Some(match (agg, by) {
             (Agg::Count | Agg::CountRows, By::Rows) => (Kept::Count, Value::Whole, Vec::new()),
             (Agg::Count | Agg::CountRows, By::Real(xs, _)) => (Kept::Count, Value::Whole, real(xs, |_| 0)),
-            (Agg::Sum, By::Real(xs, _)) => {
-                let own = || xs.iter().filter(|x| x.to_bits() != Numbers::BLANK);
+            (Agg::Sum | Agg::Avg, By::Real(xs, _)) => {
+                let own = || xs.iter().filter(|x| x.to_bits() != BLANK);
                 let most = own().fold(0f64, |m, x| m.max(x.abs()));
                 if own().any(|x| x.fract() != 0.0) || !(most * n as f64).lt(&WHOLE) {
-                    return None;
+                    // (a sum in floating point is no difference of two others, but it is in whole multiples of the last bit)
+                    scan::Grid::of(own().copied()).filter(|g| g.holds(n))?;
+                    return Some((Kept::Wide, Value::Bits, real(xs, |x| x.to_bits().cast_signed())));
                 }
                 (Kept::Sum, Value::Whole, real(xs, |x| x as i64))
             }
@@ -198,13 +206,29 @@ impl Ordered {
                 had = Some(*v);
             };
             match kept {
-                Kept::Count | Kept::Own => {}
+                Kept::Count | Kept::Own | Kept::Wide => {}
                 Kept::Sum => own.iter_mut().for_each(|(_, v)| so_far(v, &i64::wrapping_add)),
                 Kept::End(true) => own.iter_mut().for_each(|(_, v)| so_far(v, &end)),
                 Kept::End(false) => own.iter_mut().rev().for_each(|(_, v)| so_far(v, &end)),
             }
         })?;
+        let (mut wide, mut grid) = (Vec::new(), None);
+        if kept == Kept::Wide {
+            let g = scan::Grid::of(rows.iter().map(|r| f64::from_bits(r.1.cast_unsigned())))?;
+            wide.reserve_exact(rows.len());
+            for own in starts.windows(2) {
+                let [a, b] = own else { continue };
+                let mut sum = 0i128;
+                for (_, x) in rows.get(*a as usize..*b as usize).unwrap_or(&[]).iter().looking() {
+                    sum = sum.wrapping_add(g.whole(f64::from_bits(x.cast_unsigned())));
+                    wide.push(sum);
+                }
+            }
+            grid = Some(g);
+        }
         Some(Ordered {
+            wide,
+            grid,
             from: starts,
             rows,
             kept,
@@ -244,6 +268,14 @@ impl Ordered {
                     Value::Units => cell.units = sum.into(),
                     _ => cell.sum.add(sum as f64),
                 }
+                return cell;
+            }
+            Kept::Wide => {
+                let at = |i: usize| self.wide.get(at(place).saturating_add(i)).copied();
+                let before = lo.checked_sub(1).and_then(at).unwrap_or(0);
+                let upto = hi.checked_sub(1).and_then(at).unwrap_or(before);
+                let unit = self.grid.map_or(0, scan::Grid::unit);
+                cell.sum.add_whole(upto.wrapping_sub(before), unit);
                 return cell;
             }
             Kept::Own if self.least => first.1,

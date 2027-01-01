@@ -18,7 +18,7 @@
 //!
 //! Role: parse value type
 
-use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue};
+use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue, ticks_below};
 
 /// The base of a type name: lower case, the name before `(`, `<` or a space.
 fn base(type_name: &str) -> String {
@@ -126,6 +126,7 @@ pub fn value(cell: Option<&str>, ty: RemoteType) -> Result<RemoteValue, String> 
                 day,
                 millis: time(clock).ok_or_else(bad)?,
             }
+            .finer(ticks_below(clock))
         }
         _ => RemoteValue::Text(t.to_string()),
     })
@@ -239,6 +240,7 @@ mod tests {
                 day: 5,
                 millis: 37_230_123
             }
+            .finer(4560)
         );
         assert_eq!(
             value(Some("1.5E10"), RemoteType::Double).unwrap(),

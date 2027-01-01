@@ -1,6 +1,6 @@
 # Report templates
 
-Fourteen finished reports, in English and French, and [a report to take ideas from](inspiration.md). Each has pages,
+Nineteen finished reports, in English and French, and [a report to take ideas from](inspiration.md). Each has pages,
 measures, a theme and invented data that ends last month, so you see at once what you will get.
 
 - [Use one](#use-one)
@@ -10,6 +10,11 @@ measures, a theme and invented data that ends last month, so you see at once wha
 
 | Id | Category | English name |
 |---|---|---|
+| [`coffee`](#coffee) | Showcase | From the farm to the cup |
+| [`city-air`](#city-air) | Showcase | City air |
+| [`marathon`](#marathon) | Showcase | Marathon |
+| [`museum`](#museum) | Showcase | A museum’s season |
+| [`annual-letter`](#annual-letter) | Showcase | Letter to shareholders |
 | [`retail`](#retail) | Sales and marketing | Retail executive |
 | [`sales-pipeline`](#sales-pipeline) | Sales and marketing | Sales pipeline |
 | [`marketing-campaigns`](#marketing-campaigns) | Sales and marketing | Marketing campaigns |
@@ -60,17 +65,120 @@ The **Data** pane says of each table what a row is, and whether to replace it, s
 
 ## Limits
 
+- The templates, those of the showcase and Inspiration apart, have a look of their own, made for a light page (Plant and SaaS
+  metrics for a dark one): the page's ground is a picture, and the texts keep their colours. Under a dark theme, or turned from right to left, some of these texts are hard to read or stand apart from what they name.
+  Take a template for its look, and **Design › Customize current theme** for its chart colours.
 - The dates move by whole months, weeks or years, so that each comparison stays right: the data can end some days
   before the end of last month.
-- Thirteen of the templates were opened in Power BI Desktop. Inspiration and Cash and receivables were not, nor the
-  others since a last change to their look.
+- The templates and Inspiration were opened in Power BI Desktop, but for Cash and receivables. Those outside the showcase were not
+  opened again since a last change to their look. In the showcase, some text boxes sit a little low there.
 
 How a template is written, and how to add one: [templates, for developers](dev/templates.md).
 
 ## Gallery
 
-Every page in English, drawn by BIcraft with invented data. Each block ends with the command that makes it a project;
+The first five put BIcraft's own visuals forward, and have a phone layout. Every page in English, drawn by BIcraft with invented data. Each block ends with the command that makes it a project;
 `"lang": "fr"` gives the French one.
+
+<a id="coffee"></a>
+
+### From the farm to the cup
+
+Showcase · `coffee` · Coffee from eight countries: where it comes from, what is lost on the way and what it tastes of.
+
+<table>
+  <tr>
+    <td width="33%" align="center"><img src="images/templates/coffee-1.png" alt="From the farm to the cup template, page 1 of 3: Where from, drawn by BIcraft's renderer" width="100%"><br><sub>1. Where from</sub></td>
+    <td width="33%" align="center"><img src="images/templates/coffee-2.png" alt="From the farm to the cup template, page 2 of 3: What is lost, drawn by BIcraft's renderer" width="100%"><br><sub>2. What is lost</sub></td>
+    <td width="33%" align="center"><img src="images/templates/coffee-3.png" alt="From the farm to the cup template, page 3 of 3: What it tastes of, drawn by BIcraft's renderer" width="100%"><br><sub>3. What it tastes of</sub></td>
+  </tr>
+</table>
+
+[On a phone](images/templates/coffee-phone.png)
+
+```sh
+bicraft-cli run --cmd 'template.new={"id": "coffee", "lang": "en"}' --cmd 'file.save_as={"path": "Coffee.pbip"}'
+```
+
+<a id="city-air"></a>
+
+### City air
+
+Showcase · `city-air` · A year of a city’s air: the good days, the bad ones, and what the wind and the cold do to it.
+
+<table>
+  <tr>
+    <td width="33%" align="center"><img src="images/templates/city-air-1.png" alt="City air template, page 1 of 3: The year, drawn by BIcraft's renderer" width="100%"><br><sub>1. The year</sub></td>
+    <td width="33%" align="center"><img src="images/templates/city-air-2.png" alt="City air template, page 2 of 3: The bad days, drawn by BIcraft's renderer" width="100%"><br><sub>2. The bad days</sub></td>
+    <td width="33%" align="center"><img src="images/templates/city-air-3.png" alt="City air template, page 3 of 3: Why, drawn by BIcraft's renderer" width="100%"><br><sub>3. Why</sub></td>
+  </tr>
+</table>
+
+[On a phone](images/templates/city-air-phone.png)
+
+```sh
+bicraft-cli run --cmd 'template.new={"id": "city-air", "lang": "en"}' --cmd 'file.save_as={"path": "CityAir.pbip"}'
+```
+
+<a id="marathon"></a>
+
+### Marathon
+
+Showcase · `marathon` · Forty thousand runners in one morning: the finish minute by minute, the wall and the districts.
+
+<table>
+  <tr>
+    <td width="33%" align="center"><img src="images/templates/marathon-1.png" alt="Marathon template, page 1 of 3: The finish, drawn by BIcraft's renderer" width="100%"><br><sub>1. The finish</sub></td>
+    <td width="33%" align="center"><img src="images/templates/marathon-2.png" alt="Marathon template, page 2 of 3: The road, drawn by BIcraft's renderer" width="100%"><br><sub>2. The road</sub></td>
+    <td width="33%" align="center"><img src="images/templates/marathon-3.png" alt="Marathon template, page 3 of 3: The city, drawn by BIcraft's renderer" width="100%"><br><sub>3. The city</sub></td>
+  </tr>
+</table>
+
+[On a phone](images/templates/marathon-phone.png)
+
+```sh
+bicraft-cli run --cmd 'template.new={"id": "marathon", "lang": "en"}' --cmd 'file.save_as={"path": "Marathon.pbip"}'
+```
+
+<a id="museum"></a>
+
+### A museum’s season
+
+Showcase · `museum` · Four exhibitions of a museum: who came, for which one, who came back, and the people behind.
+
+<table>
+  <tr>
+    <td width="33%" align="center"><img src="images/templates/museum-1.png" alt="A museum’s season template, page 1 of 3: The visits, drawn by BIcraft's renderer" width="100%"><br><sub>1. The visits</sub></td>
+    <td width="33%" align="center"><img src="images/templates/museum-2.png" alt="A museum’s season template, page 2 of 3: The return, drawn by BIcraft's renderer" width="100%"><br><sub>2. The return</sub></td>
+    <td width="33%" align="center"><img src="images/templates/museum-3.png" alt="A museum’s season template, page 3 of 3: The house, drawn by BIcraft's renderer" width="100%"><br><sub>3. The house</sub></td>
+  </tr>
+</table>
+
+[On a phone](images/templates/museum-phone.png)
+
+```sh
+bicraft-cli run --cmd 'template.new={"id": "museum", "lang": "en"}' --cmd 'file.save_as={"path": "Museum.pbip"}'
+```
+
+<a id="annual-letter"></a>
+
+### Letter to shareholders
+
+Showcase · `annual-letter` · The year of a company told to those who own it: the result step by step, the regions, the dividend.
+
+<table>
+  <tr>
+    <td width="33%" align="center"><img src="images/templates/annual-letter-1.png" alt="Letter to shareholders template, page 1 of 3: The result, drawn by BIcraft's renderer" width="100%"><br><sub>1. The result</sub></td>
+    <td width="33%" align="center"><img src="images/templates/annual-letter-2.png" alt="Letter to shareholders template, page 2 of 3: The regions, drawn by BIcraft's renderer" width="100%"><br><sub>2. The regions</sub></td>
+    <td width="33%" align="center"><img src="images/templates/annual-letter-3.png" alt="Letter to shareholders template, page 3 of 3: The dividend, drawn by BIcraft's renderer" width="100%"><br><sub>3. The dividend</sub></td>
+  </tr>
+</table>
+
+[On a phone](images/templates/annual-letter-phone.png)
+
+```sh
+bicraft-cli run --cmd 'template.new={"id": "annual-letter", "lang": "en"}' --cmd 'file.save_as={"path": "AnnualLetter.pbip"}'
+```
 
 <a id="retail"></a>
 

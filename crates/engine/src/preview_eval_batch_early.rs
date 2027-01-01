@@ -1,10 +1,12 @@
-//! What a plan by blocks will refuse, told before any data is read (`docs/dev/batch-evaluation.md`): its operators are
+//! What a plan by blocks will refuse, told before any data is read (`docs/dev/engine.md`, "From DAX text to rows"):
+//! its operators are
 //! followed with the columns that filter each of them. Where the filters cannot be told so, the operator refuses
 //! when it runs.
 //!
 //! Role: validate dax-expression query
 
 use super::*;
+use bicraft_model::NameCase;
 
 /// The columns known to have a value for each row in the filter context, and those compared with one.
 #[derive(Clone, Default)]
@@ -154,7 +156,7 @@ impl Run<'_, '_, '_> {
                 self.early_t(&p.table, c, d)?;
                 p.keys.iter().try_for_each(|(x, _)| self.early_x(x, c, d))
             }
-            T::Shown(t) => self.early_t(
+            T::Shown(t, _) => self.early_t(
                 t,
                 &Filtered {
                     other: true,
@@ -253,7 +255,7 @@ impl Run<'_, '_, '_> {
         match e {
             Expr::Number { .. } | Expr::Str { .. } | Expr::Date { .. } | Expr::Bool { .. } => true,
             Expr::Name { name, .. } => match self.eng.table_id(name) {
-                Some(t) if !self.env.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) => {
+                Some(t) if !self.env.iter().any(|(n, _)| n.same_name(name)) => {
                     tables.push(t);
                     true
                 }

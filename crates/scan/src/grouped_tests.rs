@@ -18,6 +18,8 @@ fn the_numbers_of_each_group_and_any_of_them_are_those_of_a_sort() {
     };
     for (n, groups, card, order) in [
         (0usize, 3u64, 5u64, 0),
+        (5000, 0, 4000, 0),
+        (150_000, 0, 1 << 20, 2),
         (5000, 1, 4000, 0),
         (150_000, 1, 1 << 20, 0),
         (150_000, 1, 1 << 20, 1),
@@ -28,7 +30,8 @@ fn the_numbers_of_each_group_and_any_of_them_are_those_of_a_sort() {
         (150_000, 5000, 60_000, 0),
         (150_000, 1 << 17, 3, 0),
     ] {
-        let keys: Vec<u32> = (0..n).map(|_| next(groups) as u32).collect();
+        // (none: one group of them all)
+        let keys: Vec<u32> = (0..n).map(|_| next(groups.max(1)) as u32).collect();
         let vals: Vec<u32> = (0..n as u64)
             .map(|i| match order {
                 1 => i as u32,
@@ -63,7 +66,10 @@ fn the_numbers_of_each_group_and_any_of_them_are_those_of_a_sort() {
                 assert_eq!(got.groups(), want.len());
                 assert_eq!(got.len(), want.iter().map(Vec::len).sum::<usize>());
                 for (g, w) in want.iter().enumerate() {
-                    let mut held = got.group(g).to_vec();
+                    let mut lists = Vec::new();
+                    got.lists(g, &mut lists);
+                    let mut held = lists.concat();
+                    assert_eq!(got.held(g), held.len());
                     for k in [0, w.len() / 3, w.len() / 2, w.len().saturating_sub(1), w.len()] {
                         let of = w.get(k).map(|x| (*x, *w.get(k + 1).unwrap_or(x)));
                         assert_eq!(
@@ -79,6 +85,101 @@ fn the_numbers_of_each_group_and_any_of_them_are_those_of_a_sort() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// A number selected among those of several lists, by every worker where they are many, is that of all of them sorted: lists of
+/// unlike lengths, an empty one, numbers in order, crowded on a few, and one where the sample misses the place.
+#[test]
+fn a_number_among_several_lists_is_that_of_a_sort_of_them_all() {
+    let mut seed = 31u64;
+    let mut next = |n: u64| {
+        seed = splitmix(seed);
+        seed % n
+    };
+    for (lens, order) in [
+        (&[700usize, 0, 9, 2_000][..], 0),
+        (&[5_000, 1, 0, 40_000], 1),
+        (&[300_000], 0),
+        (&[1, 290_000, 0, 77_777, 3], 1),
+        (&[150_001, 200_003], 2),
+        (&[150_001, 200_003], 3),
+    ] {
+        let n: usize = lens.iter().sum();
+        let all: Vec<i64> = (0..n as i64)
+            .map(|i| match order {
+                1 => i - 1_000,
+                2 if next(10) > 0 => 9,
+                // (every 21st is small, as every number of a sample of these is)
+                3 if i % 21 == 0 => -i,
+                _ => next(1 << 40) as i64,
+            })
+            .collect();
+        let mut rest = all.as_slice();
+        let lists: Vec<&[i64]> = lens
+            .iter()
+            .map(|l| {
+                let (own, after) = rest.split_at(*l);
+                rest = after;
+                own
+            })
+            .collect();
+        let mut sorted = all.clone();
+        sorted.sort_unstable();
+        for threads in [1, 3] {
+            set_threads(Some(threads));
+            for k in [0, 1, n / 3, n / 2, n * 9 / 10, n - 2, n - 1, n] {
+                let want = sorted.get(k).map(|x| (*x, *sorted.get(k + 1).unwrap_or(x)));
+                assert_eq!(
+                    nth_of(&lists, k),
+                    want,
+                    "{lens:?}, {order}, {k}, {threads} threads"
+                );
+            }
+            set_threads(None);
+        }
+    }
+}
+
+/// Numbers counted for some rows each: the one of any place is that of the rows written out, whether the sample says where it is or a
+/// few numbers have nearly all the rows.
+#[test]
+fn a_number_counted_for_its_rows_is_that_of_the_rows() {
+    let mut seed = 37u64;
+    let mut next = |n: u64| {
+        seed = splitmix(seed);
+        seed % n
+    };
+    for (codes, heavy) in [(1usize, 1), (900, 1), (200_000, 1), (200_000, 5_000_000)] {
+        let items: Vec<Option<(i64, u64)>> = (0..codes)
+            .map(|c| {
+                let rows = if c % 70_001 == 3 { heavy } else { next(4) };
+                (c % 9 != 1 && rows > 0).then(|| (next(1 << 20) as i64 - 5_000, rows))
+            })
+            .collect();
+        let mut sorted: Vec<(i64, u64)> = items.iter().flatten().copied().collect();
+        sorted.sort_unstable();
+        let all: u64 = sorted.iter().map(|(_, n)| n).sum();
+        let want = |k: u64| {
+            let mut met = 0;
+            let held = sorted.iter().find(|(_, n)| {
+                met += n;
+                k < met
+            });
+            held.map(|(x, _)| *x)
+        };
+        for threads in [1, 3] {
+            set_threads(Some(threads));
+            for part in [0.0, 0.1, 0.5, 0.99, 1.0] {
+                let row = |n: u64| n.checked_sub(1).map(|last| (last as f64 * part) as u64);
+                let (rows, two) = nth_counted(codes, |c| items[c], part, row).unwrap();
+                assert_eq!(rows, all);
+                let own = row(all).map(|k| (want(k).unwrap(), want((k + 1).min(all - 1)).unwrap()));
+                assert_eq!(two, own, "{codes} codes, {heavy}, {part}, {threads} threads");
+            }
+            assert_eq!(nth_counted(codes, |c| items[c], 0.5, |_| None), Some((all, None)));
+            set_threads(None);
         }
     }
 }

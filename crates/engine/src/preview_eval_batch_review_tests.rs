@@ -1,5 +1,6 @@
 //! Faults of the plan by blocks that a reader found and no draw had (G1038): each the smallest question that shows it, with the
-//! answer that the page of its function gives, on data written here.
+//! answer that the page of its function gives, on data written here. Each question is asked again with little memory and of the same
+//! tables queried live from a source: the answer is the same, or words that say there is no memory.
 
 use serde_json::{Value, json};
 
@@ -20,7 +21,16 @@ fn model(tables: &[(&str, &str)]) -> Session {
 fn rows(s: &mut Session, q: &str) -> Result<Vec<Vec<Value>>, String> {
     let (got, why) = by_blocks(s, q);
     assert_eq!(why, None, "{q}");
-    let got = got?;
+    listed(&got?)
+}
+
+/// The same, whether or not the plan is who answered.
+fn of_plan(s: &mut Session, q: &str) -> Result<Vec<Vec<Value>>, String> {
+    listed(&by_blocks(s, q).0?)
+}
+
+/// The rows of an answer, each its values in the order of its columns.
+fn listed(got: &Value) -> Result<Vec<Vec<Value>>, String> {
     let t = &got["results"][0];
     let names: Vec<String> = t["columns"]
         .as_array()
@@ -40,6 +50,116 @@ fn asked(s: &mut Session, all: &[(&str, Value)]) {
         let same = got.as_ref().is_ok_and(|g| alike(g, want));
         if !same {
             wrong.push(format!("{q}\n  want {want}\n  got  {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+    with_little_memory(s, all);
+    queried_live(s, all);
+}
+
+/// The same questions under limits down to nothing, then without one.
+fn with_little_memory(s: &mut Session, all: &[(&str, Value)]) {
+    let pool: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
+    s.preview.lock().memory.pool = Some(pool);
+    let (mut wrong, mut short) = (Vec::new(), 0);
+    for (q, want) in all {
+        for limit in [
+            Some(100_000),
+            Some(20_000),
+            Some(5_000),
+            Some(1_000),
+            Some(1),
+            None,
+        ] {
+            pool.set_limit(limit);
+            s.execute("dax.clear_cache", &json!({})).unwrap();
+            match of_plan(s, q) {
+                Ok(got) if alike(&json!(got), want) => {}
+                Err(e) if limit.is_some() && e.contains("memory") => short += 1,
+                got => wrong.push(format!("{q}\n  under {limit:?}\n  want {want}\n  got  {got:?}")),
+            }
+            let left = pool.stats().class(bicraft_mem::Class::Query);
+            assert_eq!(left, 0, "{q}: {left} bytes stay reserved");
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+    assert!(short > 0, "no limit refused a question");
+}
+
+/// The same questions of the same tables, each queried live from a source that holds its rows.
+fn queried_live(s: &mut Session, all: &[(&str, Value)]) {
+    use crate::direct_query::agg_tests::fold_tests::postgres::Source;
+    use bicraft_vertipaq::CellValue as Cell;
+    type Columns = Vec<(String, &'static str, Vec<Cell>)>;
+    let tables: Vec<(String, Vec<(String, bicraft_model::DataType)>)> =
+        (s.model.as_ref().unwrap().tables.iter())
+            .filter(|t| t.partitions.iter().any(|p| p.source_type == "m"))
+            .map(|t| {
+                let columns = t
+                    .columns
+                    .iter()
+                    .filter(|c| c.expression.is_none())
+                    .map(|c| (c.name.clone(), c.data_type));
+                (t.name.clone(), columns.collect())
+            })
+            .collect();
+    let mut held: Vec<(String, Columns)> = Vec::new();
+    for (name, columns) in &tables {
+        // (the columns the source has: one that the model computes may be an error)
+        let each = columns.iter().map(|(c, _)| format!("\"{c}\", '{name}'[{c}]"));
+        let q = format!(
+            "EVALUATE SELECTCOLUMNS('{name}', {})",
+            each.collect::<Vec<_>>().join(", ")
+        );
+        let of = evaluate(s, &q, true).unwrap();
+        let rows = of["results"][0]["rows"].as_array().unwrap();
+        let of_column = |(column, ty): &(String, bicraft_model::DataType)| {
+            let ty = ty.as_tmsl().unwrap();
+            let value = |r: &Value| match (ty, &r[format!("[{column}]")]) {
+                (_, Value::Null) => Cell::Null,
+                ("int64", v) => Cell::Int(v.as_i64().unwrap()),
+                ("double", v) => Cell::Real(v.as_f64().unwrap()),
+                ("decimal", v) => Cell::Decimal((v.as_f64().unwrap() * 10_000.0).round() as i64),
+                ("boolean", v) => Cell::Bool(v.as_bool().unwrap()),
+                ("string", v) => Cell::Text(v.as_str().unwrap().into()),
+                (ty, _) => panic!("{name}[{column}]: {ty} is not held here"),
+            };
+            (column.clone(), ty, rows.iter().map(value).collect())
+        };
+        held.push((name.clone(), columns.iter().map(of_column).collect()));
+    }
+    let source = Source::start();
+    let given: Vec<_> = (held.iter())
+        .map(|(n, c)| {
+            let c = c.iter().map(|(n, t, v)| (n.as_str(), *t, v.as_slice()));
+            (n.as_str(), c.collect())
+        })
+        .collect();
+    source.hold(&given, false);
+    let mut live = Session::new();
+    live.model = s.model.clone();
+    source.allow(&mut live);
+    for (name, _) in &tables {
+        let m = format!(
+            "let Source = PostgreSQL.Database(\"{}\", \"shop\"), T = Source{{[Schema=\"public\", Item=\"{name}\"]}}[Data] in T",
+            source.server()
+        );
+        live.execute(
+            "partition.set",
+            &json!({"table": name, "expression": m, "mode": "directQuery"}),
+        )
+        .unwrap();
+    }
+    live.execute(
+        "view.set_direct_query",
+        &json!({"allow_connectors": ["postgresql"]}),
+    )
+    .unwrap();
+    let mut wrong = Vec::new();
+    for (q, want) in all {
+        let got = of_plan(&mut live, q);
+        if !got.as_ref().is_ok_and(|g| alike(&json!(g), want)) {
+            wrong.push(format!("{q}\n  queried live\n  want {want}\n  got  {got:?}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));

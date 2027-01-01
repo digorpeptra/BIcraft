@@ -36,19 +36,24 @@ pub(crate) fn minify(
         .apply(renamer(config, ShortNames { top_level }))
         .apply(fixer(None));
     let mut piece = crate::emit(cm, &program, true, sources)?;
-    let licences = licences(comments);
-    if !licences.is_empty() {
-        let lines = line_ends(&licences);
-        for p in &mut piece.points {
-            p.line = p.line.saturating_add(lines);
-        }
-        piece.text.insert_str(0, &licences);
-    }
+    under(&mut piece, &licences(comments));
     Ok(piece)
 }
 
+/// Puts `licences` ([`licences`]) above the script.
+pub(crate) fn under(piece: &mut Piece, licences: &str) {
+    if licences.is_empty() {
+        return;
+    }
+    let lines = line_ends(licences);
+    for p in &mut piece.points {
+        p.line = p.line.saturating_add(lines);
+    }
+    piece.text.insert_str(0, licences);
+}
+
 /// The comments that state a licence, each once, in their order, one per line.
-fn licences(comments: SingleThreadedComments) -> String {
+pub(crate) fn licences(comments: SingleThreadedComments) -> String {
     let (leading, trailing) = comments.take_all();
     let mut all: Vec<Comment> = Vec::new();
     for map in [leading, trailing] {
