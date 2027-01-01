@@ -99,6 +99,14 @@ impl<'a> Running<'a> {
         Self { state, key, stopped }
     }
 
+    /// The call is a query of `who` on workspace `id` from now on, which [`stop_queries`] finds.
+    pub(super) fn asks(&self, id: &str, who: &str) {
+        let mut running = self.state.running.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(call) = running.get_mut(&self.key) {
+            call.query = Some((id.to_string(), who.to_string()));
+        }
+    }
+
     /// Its caller stopped it ([`stop_queries`]): it is still told so.
     pub(super) fn stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)

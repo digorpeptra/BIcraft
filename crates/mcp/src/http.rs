@@ -2373,9 +2373,7 @@ fn call(
         return Err(busy("the workspace's queue is full; try again"));
     }
     // a question of theirs that went on beside the session is stopped with those that run on it
-    if tools::cancels_queries(name, &args) {
-        ops::stop_queries(state, id, who);
-    }
+    let halted = tools::cancels_queries(name, &args).then(|| ops::stop_queries(state, id, who));
     let queued_at = Instant::now();
     let Ok(watch_stream) = stream.try_clone() else {
         return Err(Reject::new(
@@ -2390,7 +2388,7 @@ fn call(
     }
     let cancel = Arc::new(AtomicBool::new(false));
     // the drain raises every running call's flag when the grace period ends
-    let _registered = ops::Running::register(state, Arc::clone(&cancel));
+    let registered = ops::Running::register(state, Arc::clone(&cancel));
     let keepalive = sse.then_some(state.config.keepalive);
     let token = stdio::progress_token(params).filter(|_| sse);
     let doing = stdio::Doing::default();
@@ -2413,8 +2411,6 @@ fn call(
     let mut ran: Option<Duration> = None;
     let mut changed = false;
     let mut refused = false;
-    // its caller stopped it while it ran: they are still told so
-    let mut stopped = false;
     let mut revision = 0u64;
     // the file the call wrote, where it is one
     let mut written: Option<String> = None;
@@ -2481,8 +2477,9 @@ fn call(
         if !cancel.load(Ordering::SeqCst) {
             begins();
             // (a stop that comes while it passes from the session to another one finds it too)
-            let asked = (shared && tools::runs_query(name, &args))
-                .then(|| ops::Running::query(state, Arc::clone(&cancel), id, who));
+            if shared && tools::runs_query(name, &args) {
+                registered.asks(id, who);
+            }
             let before = session.session().revision;
             let t = Instant::now();
             let (r, was_refused) = match session {
@@ -2619,7 +2616,6 @@ fn call(
             } else {
                 (r, was_refused)
             };
-            stopped = asked.is_some_and(|a| a.stopped());
             result = Some(r);
             refused = was_refused;
             ran = Some(t.elapsed());
@@ -2627,7 +2623,17 @@ fn call(
         workspace.last_used.store(state.now_ms(), Ordering::SeqCst);
         watcher.finish();
     });
-    let cancelled = cancel.load(Ordering::SeqCst) && !stopped;
+    // (those stopped before the session's own count are in it)
+    if let Some(halted) = halted
+        && let Some(running) = result.as_mut().and_then(|r| r.structured.get_mut("running"))
+        && running
+            .as_u64()
+            .is_some_and(|n| n < u64::try_from(halted).unwrap_or(0))
+    {
+        *running = json!(halted);
+    }
+    // (its caller stopped it: they are still told so)
+    let cancelled = cancel.load(Ordering::SeqCst) && !registered.stopped();
     if let Some(took) = ran {
         let outcome = match &result {
             _ if cancelled => metrics::Outcome::Cancelled,

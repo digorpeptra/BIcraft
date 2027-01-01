@@ -123,7 +123,7 @@ fn a_question_stopped_as_it_gives_way_does_not_go_on() {
         !shows("bicraft_tool_calls_queued 0")
     });
     let stop = json!({"command": "dax.cancel", "params": {}});
-    ok(a, &t.editor, "run_command", stop);
+    assert_eq!(ok(a, &t.editor, "run_command", stop)["running"], 1);
     until("the question went on", || shows("bicraft_concurrent_reads 0"));
     let mut said = String::new();
     let _ = long.read_to_string(&mut said);
