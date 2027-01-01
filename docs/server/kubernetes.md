@@ -25,6 +25,19 @@ docker push registry.example.com/bicraft:local
 It holds the program and nothing else: no shell, no package manager. It runs as user 65532. It refuses to start until people can
 sign in.
 
+**Japanese, Chinese and Korean** need a font, which the image does not hold: without one their letters are boxes, in
+the reports and in the files a server makes. Take it from your own image, made over BIcraft's:
+
+```dockerfile
+FROM debian:stable-slim AS fonts
+RUN apt-get update && apt-get install -y --no-install-recommends fonts-noto-cjk
+
+FROM registry.example.com/bicraft:local
+COPY --from=fonts /usr/share/fonts/opentype/noto /usr/share/fonts/noto
+```
+
+Arabic, Hebrew and the scripts of India are added the same way (`fonts-noto-core`, in `/usr/share/fonts/truetype/noto`).
+
 ## Install a workspace
 
 **1. A token for the agent**, and its entry in a Secret:
@@ -126,7 +139,8 @@ helm install sales-read deploy/helm/bicraft -n bi -f my-values.yaml \
 ```
 
 Everyone is a reader there, and the volume is mounted read-only. On several nodes it must be of a kind they can share
-(`ReadOnlyMany`, `ReadWriteMany`). Keep each reader on one pod, with your ingress' sticky sessions. The chart refuses several pods
+(`ReadOnlyMany`, `ReadWriteMany`). Keep each reader on one pod, with your ingress' sticky sessions.
+With `viewer.logins.enabled=true` and a `ReadWriteMany` volume for it, a reader sent to another pod stays signed in. The chart refuses several pods
 that may write.
 
 ## Upgrades and stops

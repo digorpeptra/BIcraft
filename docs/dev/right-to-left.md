@@ -12,7 +12,7 @@ lists that start from the right. Power BI Desktop has no such setting, so the wo
    turned, with a note of the author's order ([below](#stage-2-the-file-turned-for-desktop)).
 
 The order of the letters inside a text is another matter, done in G254
-([render.md](render.md#text-written-from-right-to-left-2026-12-22)).
+([render.md](render.md#text-written-from-right-to-left)).
 
 ## The direction
 
@@ -64,7 +64,7 @@ in the app, the Reading direction card of the Format pane's General tab (one vis
 page's Format tab, where "Not set" says what is then drawn. `report.extract` writes the directions set and
 `report.apply` takes them (`direction`, on a page or a visual; left out, nothing changes). The snapshot
 carries `direction` (what is set) and `rtl: true` (what it comes to), and everything that draws or answers
-keys reads `rtl` only ([view-snapshot.md](view-snapshot.md)).
+keys reads `rtl` only ([interface.md](interface.md#what-a-snapshot-holds)).
 
 ## A report with a direction in Desktop (2026-12-23)
 
@@ -113,7 +113,7 @@ text anchored at the left being anchored at the right. So:
 
 **Left means start.** An alignment set to left is drawn at the right and the reverse, as the settings of
 the sides are: an author who asked for numbers against the end of their column keeps them there. Numbers whose
-alignment nobody set stay at the right of their column (since 2026-12-31): their digits are read from left to right in Arabic and
+alignment nobody set stay at the right of their column: their digits are read from left to right in Arabic and
 Hebrew too, so units stay under units. This is
 what a mirrored page means; a side that must not move calls for `ltr` on that visual.
 
@@ -134,7 +134,7 @@ reflected (an arrow up to the right stays so).
 
 **The plain HTML page** (`bicraft-cli view`, `page.html`; 2026-12-24) draws with its own code, from left to right, so it
 takes a turned visual from the renderer: the page drawn by the server (`api/drawn/<page>`), of which each visual's
-box shows its part with its own regions ([view-snapshot.md](view-snapshot.md#visuals-read-from-right-to-left-2026-12-24)).
+box shows its part with its own regions ([interface.md](interface.md#the-older-html-page)).
 The box keeps its buttons (drill, More options), focus and scroll bars, and a slicer opens its list, range, period or
 search. Where the server draws no page, the visuals stay from left to right and the page says so.
 
@@ -147,7 +147,7 @@ search. Where the server draws no page, the visuals stay from left to right and 
 
 - The Gantt chart's body.
 - The app's boxes for a range and a period that open over the page. A dropdown slicer's list has its boxes at the right
-  since 2026-12-24 (`crates/ui/src/slicer_dropdown.rs`), a label cut at the width of the search box.
+  (`crates/ui/src/slicer_dropdown.rs`), a label cut at the width of the search box.
 
 ## Stage 2: the file turned for Desktop
 

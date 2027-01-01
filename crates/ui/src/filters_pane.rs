@@ -1,4 +1,4 @@
-//! The Report view's Filters pane, as in Power BI Desktop (docs/dev/design.md §12): three sections,
+//! The Report view's Filters pane, as in Power BI Desktop (docs/dev/interface.md, "Filter cards"): three sections,
 //! **Filters on this visual** (the selected visual's cards, plus one card per bound field that
 //! has none yet), **Filters on this page** and **Filters on all pages**. Each card shows its
 //! field and its condition ("is Wheels", "is greater than 10", "Top 3 by Total"); expanded, it
@@ -57,6 +57,7 @@ pub const COMMANDS: &[&str] = &[
     "column.values",
     "report.settings",
     "filter.order",
+    MOVE,
 ];
 
 /// Whether the report shows the Filters pane to readers (`report.settings.filter_pane_visible`
@@ -265,6 +266,8 @@ pub struct Card {
     /// The card is in the level's `filterConfig` (a bound field without a card is not): it can
     /// be dragged to a new place.
     pub own: bool,
+    /// It takes one value at a time ("Require single selection").
+    pub single: bool,
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -305,6 +308,7 @@ pub fn cards_of(list: Option<&Value>) -> Vec<Card> {
                 locked: c.get("locked").and_then(Value::as_bool).unwrap_or(false),
                 date: false,
                 own: true,
+                single: c.get("single_select").and_then(Value::as_bool).unwrap_or(false),
             })
         })
         .collect()
@@ -336,6 +340,7 @@ pub fn visual_cards(v: &Value) -> Vec<Card> {
             locked: false,
             date: false,
             own: false,
+            single: false,
         });
     }
     // the pane's order: the engine's for the visual's own cards, the bound fields without a card
@@ -358,11 +363,19 @@ fn sort_name(c: &Card) -> String {
     }
 }
 
-/// A filter card dragged to a new place in its section (`filter.order`).
+/// Moves a card to another section of the pane.
+const MOVE: &str = "filter.move";
+
+/// A filter card dragged to a new place in its section (`filter.order`), or to another section
+/// ([`MOVE`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CardDrag {
     pub scope: Scope,
     pub field: String,
+    /// [`MOVE`]'s parameters, without where it goes.
+    from: Value,
+    /// It may filter a page or the report.
+    everywhere: bool,
 }
 
 /// Marks the cards on date columns of the snapshot's model (relative filtering is offered there).
@@ -1104,6 +1117,25 @@ struct Target {
 }
 
 impl Target {
+    /// `filter.move`'s parameters for card `c` of this section, without where it goes ([`Target::taking`]).
+    fn leaving(&self, c: &Card) -> Value {
+        let mut p = self.order_params();
+        p["field"] = json!(c.field);
+        p
+    }
+
+    /// `filter.move`'s parameters for the card `from` names, coming here.
+    fn taking(&self, from: &Value) -> Value {
+        let mut p = from.clone();
+        p["to_level"] = json!(self.scope.prefix());
+        for (k, v) in [("to_page", &self.page), ("to_visual", &self.visual)] {
+            if let Some(v) = v {
+                p[k] = json!(v);
+            }
+        }
+        p
+    }
+
     /// `filter.order`'s parameters for this section.
     fn order_params(&self) -> Value {
         let mut p = json!({"level": self.scope.prefix()});
@@ -1468,6 +1500,7 @@ pub fn pane(app: &mut App, ui: &mut Ui) {
                 let order = state("filter.order");
                 let cx = SectionCx {
                     target,
+                    sections: &sections,
                     edit: &edit,
                     clear: &clear,
                     lang: l,
@@ -1518,6 +1551,8 @@ pub fn pane(app: &mut App, ui: &mut Ui) {
 
 struct SectionCx<'a> {
     target: &'a Target,
+    /// Every section of the pane, for a card that goes to another.
+    sections: &'a [(Target, Vec<Card>)],
     edit: &'a Result<(), String>,
     clear: &'a Result<(), String>,
     lang: Lang,
@@ -1606,6 +1641,11 @@ fn section(
         ui.add_space(4.0);
     }
     drop_card(ui, cx, &placed, acts);
+    // a card of another section, which may come here
+    let moved = DragAndDrop::payload::<CardDrag>(ui.ctx())
+        .filter(|d| d.scope != cx.target.scope && !cx.reader)
+        .filter(|d| cx.order.is_ok() && (d.everywhere || cx.target.scope == Scope::Visual))
+        .map(|d| (*d).clone());
     if cx.reader {
         return;
     }
@@ -1615,7 +1655,8 @@ fn section(
         Some(Drag::Field(f)) => Some(f),
         _ => None,
     };
-    let can_take = cx.edit.is_ok() && field.is_some_and(|f| cx.target.scope == Scope::Visual || !f.measure);
+    let can_take = cx.edit.is_ok() && field.is_some_and(|f| cx.target.scope == Scope::Visual || !f.measure)
+        || moved.is_some();
     let area = Rect::from_min_max(pos2(slot.min.x, top), slot.max);
     let hovered = can_take && ui.rect_contains_pointer(area);
     let stroke = if hovered {
@@ -1656,6 +1697,13 @@ fn section(
         );
     }
     if hovered
+        && let Some(d) = moved
+        && ui.input(|i| i.pointer.any_released())
+    {
+        let _ = DragAndDrop::take_payload::<CardDrag>(ui.ctx());
+        acts.push(Act::Run(MOVE, cx.target.taking(&d.from)));
+        st.open.insert(cx.target.key(&d.field));
+    } else if hovered
         && ui.input(|i| i.pointer.any_released())
         && let Some(Drag::Field(f)) = DragAndDrop::take_payload::<Drag>(ui.ctx()).map(|d| (*d).clone())
     {
@@ -1665,6 +1713,36 @@ fn section(
     if let Err(why) = cx.edit {
         let _ = sr.on_hover_text(crate::tr!(l, "Read-only: {why}", "Lecture seule : {why}", why));
     }
+}
+
+/// Whether card `c` may filter a page or the report: a column's, without a top N (those stay on a visual).
+fn goes_everywhere(c: &Card) -> bool {
+    c.kind == "column" && c.ty != "topn"
+}
+
+/// The right-click menu of a card's header: to another section of the pane, as a drag takes it there.
+fn move_menu(resp: &egui::Response, cx: &SectionCx<'_>, c: &Card, acts: &mut Vec<Act>) {
+    let l = cx.lang;
+    crate::keyboard::context_menu(resp, |ui| {
+        ui.set_min_width(200.0);
+        for (to, _) in cx.sections.iter().filter(|(t, _)| t.scope != cx.target.scope) {
+            let text = match to.scope {
+                Scope::Visual => l.t("Move to this visual", "Déplacer vers ce visuel"),
+                Scope::Page => l.t("Move to this page", "Déplacer vers cette page"),
+                Scope::Report => l.t("Move to all pages", "Déplacer vers toutes les pages"),
+            };
+            let ok = to.scope == Scope::Visual || goes_everywhere(c);
+            let why = l.t(
+                "A measure, a total or a top N filters a visual only.",
+                "Une mesure, un total ou un N premiers ne filtre qu'un visuel.",
+            );
+            let r = ui.add_enabled(ok, egui::Button::new(text)).why(ok, why);
+            if r.clicked() {
+                acts.push(Act::Run(MOVE, to.taking(&cx.target.leaving(c))));
+                ui.close();
+            }
+        }
+    });
 }
 
 /// A card dragged over its own section: a line where it would go, and on release
@@ -1777,12 +1855,14 @@ fn card_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, st: &mut FiltersUi, acts: 
                     Sense::click()
                 },
             );
-            if draggable && resp.drag_started() {
+            if draggable && resp.dragged() && crate::press::drags(ui.ctx()) {
                 DragAndDrop::set_payload(
                     ui.ctx(),
                     CardDrag {
                         scope: cx.target.scope,
                         field: c.field.clone(),
+                        from: cx.target.leaving(c),
+                        everywhere: goes_everywhere(c),
                     },
                 );
             }
@@ -1836,6 +1916,9 @@ fn card_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, st: &mut FiltersUi, acts: 
             } else {
                 resp
             };
+            if draggable {
+                move_menu(&resp, cx, c, acts);
+            }
             if resp.clicked() {
                 if open {
                     st.open.remove(&key);
@@ -2231,12 +2314,16 @@ fn basic_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, key: &str, st: &mut Filte
     let respelled = spelled(c, values, cx.identity);
     let c = respelled.as_ref().unwrap_or(c);
     let all_on = values.iter().all(|v| checked(c, v));
+    // nothing chosen shows every value: with one at a time, no value is on then
+    let on_of = |v: &Value| checked(c, v) && !(c.single && c.ty == "none");
     let mut clicked: Option<Option<Value>> = None;
     let r = ui.add_enabled_ui(enabled, |ui| {
         let mut on = all_on;
-        let r = ui.checkbox(&mut on, l.t("Select all", "Sélectionner tout"));
-        if r.clicked() && !all_on {
-            clicked = Some(None);
+        if !c.single {
+            let r = ui.checkbox(&mut on, l.t("Select all", "Sélectionner tout"));
+            if r.clicked() && !all_on {
+                clicked = Some(None);
+            }
         }
         let mut n = 0usize;
         for v in values {
@@ -2249,8 +2336,13 @@ fn basic_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, key: &str, st: &mut Filte
                 ui.label(egui::RichText::new("…").color(t.text_faint));
                 break;
             }
-            let mut on = checked(c, v);
-            if ui.checkbox(&mut on, clip(&text, MAX_LABEL)).clicked() {
+            let mut on = on_of(v);
+            let text = clip(&text, MAX_LABEL);
+            if c.single {
+                if ui.radio(on, text).clicked() && !on {
+                    clicked = Some(Some(v.clone()));
+                }
+            } else if ui.checkbox(&mut on, text).clicked() {
                 clicked = Some(Some(v.clone()));
             }
         }
@@ -2282,7 +2374,7 @@ fn basic_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, key: &str, st: &mut Filte
     let edit = match clicked {
         None => None,
         Some(None) => (c.ty != "none").then(clear),
-        Some(Some(v)) => match toggle_value(c, values, &v) {
+        Some(Some(v)) => match one_value(c, &v).or_else(|| toggle_value(c, values, &v)) {
             None => None,
             Some(Err(())) => (c.ty != "none").then(clear),
             Some(Ok(cond)) => {
@@ -2305,6 +2397,9 @@ fn basic_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, key: &str, st: &mut Filte
         } else {
             st.queued.insert(key.to_string(), q);
         }
+    }
+    if !cx.reader && c.kind == "column" {
+        single_row(ui, cx, c, values, acts);
     }
     // the waiting edit: said in words, applied by the card's own Apply filter (per card) or by
     // the pane's Apply all (single button)
@@ -2330,6 +2425,35 @@ fn basic_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, key: &str, st: &mut Filte
                 acts.push(Act::Run(q.id, q.params));
             }
         });
+    }
+}
+
+/// The condition of a card that takes one value at a time, once `v` is chosen.
+fn one_value(c: &Card, v: &Value) -> Option<Result<Value, ()>> {
+    c.single.then(|| Ok(json!({"in": [v]})))
+}
+
+/// Require single selection, under the values: with several chosen, the first of them stays.
+fn single_row(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, values: &[Value], acts: &mut Vec<Act>) {
+    let l = cx.lang;
+    let mut on = c.single;
+    let text = l.t("Require single selection", "Exiger une sélection unique");
+    let r = ui.add_enabled(cx.edit.is_ok(), egui::Checkbox::new(&mut on, text));
+    let name = format!("{text} ({})", card_label(c, l));
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, cx.edit.is_ok(), on, &name));
+    let r = reason(r, l, cx.edit);
+    if r.clicked() && cx.edit.is_ok() {
+        let mut p = cx.target.params(&c.field);
+        p["single_select"] = json!(on);
+        let chosen = values.iter().filter(|v| checked(c, v));
+        if on
+            && c.ty == "basic"
+            && let Some(first) = chosen.clone().next()
+            && (chosen.count() > 1 || c.condition.get("not_in").is_some())
+        {
+            p["in"] = json!([first]);
+        }
+        acts.push(Act::Run(cx.target.scope.filter_cmd(), p));
     }
 }
 
@@ -2461,8 +2585,10 @@ fn top_n_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, d: &mut Draft, acts: &mut
         );
         let lbl = crate::tr!(l, "By value of {name}", "Par valeur de {name}", name);
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, &lbl));
-        // a measure or a number column dragged here
-        if let Some(Drag::Field(f)) = cx.payload {
+        // a measure or a number column dragged here (a measure alone where implicit ones are discouraged)
+        if let Some(Drag::Field(f)) = cx.payload
+            && (f.measure || !f.measures_only)
+        {
             let target = r.rect.expand(4.0);
             let over = ui.rect_contains_pointer(target);
             ui.painter().rect_stroke(
@@ -2640,6 +2766,7 @@ mod tests {
             locked: false,
             date: false,
             own: true,
+            single: false,
         }
     }
 

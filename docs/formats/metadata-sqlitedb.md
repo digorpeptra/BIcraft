@@ -385,8 +385,8 @@ model; column, measure, hierarchy under a table; table under an expression) and 
 `reference` as JSON text indented by two spaces. The public TOM serializer 17.0.87.18
 (`JsonSerializer`) knows `bindingInfoCollection` and drops `sets`, but refuses the level-1000000
 names above as unknown JSON. BIcraft reads, writes and
-round-trips them through TMSL and through its own TMDL (`excludedArtifact` blocks, named
-`analyticsAIMetadata` objects; no TOM reference exists for that spelling yet).
+round-trips them through TMSL and TMDL (`excludedArtifact` blocks, named `analyticsAIMetadata`
+objects), spelled as the public TOM 19.120.4 does ([tmdl.md](tmdl.md)).
 
 ## Direct Lake
 
@@ -833,6 +833,10 @@ hierarchies with a level on it are removed and added back, their indexes holding
 ids, and the `Variation` rows that named them (`RelationshipID`, `DefaultHierarchyID`) are written
 again; a column sorted by it is written again too, for its order. Written by our own code and read back by it; not opened in
 Desktop yet (G479).
+
+A model that takes another culture has every text column, and every column sorted by one, written again this
+way, and four places say the new language, as in a file made in it: `Model.Culture`, the `Locale` of each
+`ColumnStorage` that has one, `Language` in the database document and in the backup's log.
 
 ### Removals
 

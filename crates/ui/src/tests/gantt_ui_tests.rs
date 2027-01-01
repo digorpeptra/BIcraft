@@ -76,7 +76,11 @@ fn plan_session() -> Session {
 }
 
 fn app(locale: &str) -> Harness<'static, App> {
-    let mut app = App::new(locale, engine_shell(Caps::DESKTOP, plan_session)).with_sync_render();
+    app_of(locale, plan_session)
+}
+
+fn app_of(locale: &str, session: fn() -> Session) -> Harness<'static, App> {
+    let mut app = App::new(locale, engine_shell(Caps::DESKTOP, session)).with_sync_render();
     app.prefs.panes.data = false;
     app.prefs.panes.build = false;
     app.prefs.panes.filters = false;
@@ -234,4 +238,46 @@ fn the_controls_are_labelled_in_french() {
     assert!(h.query_by_label("Réduire P0").is_some());
     label_with(&h, "Faire défiler les tâches");
     label_with(&h, "Zoom de la chronologie");
+}
+
+/// The same plan, its task list wider than the panel it is given.
+fn narrow_session() -> Session {
+    let mut s = plan_session();
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let width = |object: &str, property: &str, value: u32| json!({"object": object, "property": property, "value": value});
+    let objects = [
+        width("columnPanel", "width", 80),
+        width("columnHeaders", "defaultColumnWidth", 200),
+    ];
+    s.execute(
+        "visual.format",
+        &json!({"page": page, "visual": "plan", "objects": objects}),
+    )
+    .unwrap();
+    s.dirty = false;
+    s.report_dirty = false;
+    s
+}
+
+#[test]
+fn the_columns_of_a_narrow_task_list_scroll_from_the_keyboard() {
+    let none = app("en-US");
+    let name = "Scroll the columns of the tasks";
+    assert!(none.query_by_label(name).is_none(), "the list fits");
+    let mut h = app_of("en-US", narrow_session);
+    let bar = h.get_by_label(name);
+    assert_eq!(bar.accesskit_node().role(), egui::accesskit::Role::ScrollBar);
+    bar.focus();
+    h.step();
+    h.step();
+    h.key_press(egui::Key::ArrowRight);
+    settle(&mut h);
+    assert!(view(&h)["across"].as_f64().unwrap_or(0.0) > 0.0, "{}", view(&h));
+    h.key_press(egui::Key::End);
+    settle(&mut h);
+    assert_eq!(view(&h)["across"], 120.0, "its last column at the panel's edge");
+    h.key_press(egui::Key::Home);
+    settle(&mut h);
+    assert_eq!(view(&h)["across"], 0.0);
+    assert!(h.state().sent.iter().all(|c| c.id != "view.interact"));
 }

@@ -127,6 +127,10 @@ impl Place {
                 // (written once the whole file was checked, by a thread nobody waits for)
                 wait("the record", || self.count(kind) == 1);
             }
+            Kind::Refreshes => {
+                run(&mut s, "file.open", json!({"path": self.report()}));
+                run(&mut s, "model.refresh", json!({}));
+            }
         }
     }
 
@@ -136,7 +140,7 @@ impl Place {
         Home::files(kind, &dir).filter(|f| !f.temporary).count()
     }
 
-    fn counts(&self) -> [usize; 4] {
+    fn counts(&self) -> [usize; 5] {
         Kind::ALL.map(|k| self.count(k))
     }
 }
@@ -150,24 +154,24 @@ fn wait(what: &str, done: impl Fn() -> bool) {
 }
 
 /// What `view.kept` says of each kind: whether it is kept, and its files.
-fn said(v: &Value) -> [(bool, u64); 4] {
+fn said(v: &Value) -> [(bool, u64); 5] {
     let of = |i: usize| {
         let k = &v["kinds"][i];
         assert_eq!(k["kind"], super::KINDS[i]);
         assert_eq!(k["bytes"].as_u64().unwrap() > 0, k["files"].as_u64().unwrap() > 0);
         (k["keep"].as_bool().unwrap(), k["files"].as_u64().unwrap())
     };
-    [of(0), of(1), of(2), of(3)]
+    [of(0), of(1), of(2), of(3), of(4)]
 }
 
 #[test]
 fn each_kind_is_made_listed_removed_and_made_again() {
     let at = Place::new();
     let mut s = at.session();
-    assert_eq!(said(&run(&mut s, "view.kept", json!({}))), [(true, 0); 4]);
+    assert_eq!(said(&run(&mut s, "view.kept", json!({}))), [(true, 0); 5]);
     for (i, kind) in Kind::ALL.into_iter().enumerate() {
         at.make(kind);
-        let mut there = [(true, 0); 4];
+        let mut there = [(true, 0); 5];
         there[i] = (true, 1);
         let v = run(&mut s, "view.kept", json!({}));
         assert_eq!(said(&v), there, "{v}");
@@ -175,7 +179,7 @@ fn each_kind_is_made_listed_removed_and_made_again() {
 
         let v = run(&mut s, "view.kept", json!({"kind": kind.id(), "forget": true}));
         assert_eq!(v["removed"]["files"], 1, "{v}");
-        assert_eq!(said(&v), [(true, 0); 4], "{v}");
+        assert_eq!(said(&v), [(true, 0); 5], "{v}");
         at.make(kind);
         assert_eq!(at.count(kind), 1, "{kind:?} made again");
 
@@ -267,17 +271,17 @@ fn nothing_outlives_what_it_came_from() {
         for k in Kind::ALL {
             at.make(k);
         }
-        assert_eq!(at.counts(), [1; 4]);
+        assert_eq!(at.counts(), [1; 5]);
     };
     made(&at);
     at.home().sweep();
-    assert_eq!(at.counts(), [1; 4], "the sources are there");
+    assert_eq!(at.counts(), [1; 5], "the sources are there");
 
     // the report renamed: a record of a checked file holds nothing of it and stays
     let elsewhere = at.dir.join("renamed.pbix");
     std::fs::rename(at.report(), &elsewhere).unwrap();
     at.home().sweep();
-    assert_eq!(at.counts(), [1, 0, 0, 1]);
+    assert_eq!(at.counts(), [1, 0, 0, 1, 0]);
     std::fs::rename(&elsewhere, at.report()).unwrap();
 
     // the source of a table deleted

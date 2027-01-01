@@ -1,4 +1,4 @@
-//! The storage engine side of the evaluator (`docs/dev/storage-engine.md`): what the formula engine
+//! The storage engine side of the evaluator (`docs/dev/engine.md`, "Asking the store"): what the formula engine
 //! ([`super`]) asks of the decoded columns, answered by the kernels of `bicraft-scan` over
 //! dictionary codes, in parallel, and kept in a data cache.
 //!
@@ -21,7 +21,7 @@
 //!
 //! Every result is the one the reference path (each filter context scanned on its own) gives;
 //! where an aggregation cannot be split exactly (real-number sums over large groupings use
-//! compensated sums, see `docs/dev/storage-engine.md`) or a cache would not fit, the reference path
+//! compensated sums, see `docs/dev/engine.md`, "Sums of doubles") or a cache would not fit, the reference path
 //! runs.
 
 use bicraft_env::seams::Seam;
@@ -369,6 +369,44 @@ impl PredSet {
         self.limits.push(Arc::clone(of));
     }
 
+    /// The rows these filters keep, looked for among the few that some of them are known to keep: a condition of a
+    /// measure beside the slicers reads the rows of these alone. `None`: there are none, or not few.
+    fn among_known(
+        &self,
+        shared: &[(SharedKey, Shared)],
+        (t, fps, rels): &SharedKey,
+    ) -> Option<scan::RowSet> {
+        if !self.limits.is_empty() {
+            return None;
+        }
+        let known = shared.iter().filter_map(|((of, some, under), held)| {
+            let fewer = of == t && under == rels && some.len() < fps.len();
+            match held {
+                Shared::Known(k) if fewer && some.iter().all(|f| fps.contains(f)) => Some(k),
+                _ => None,
+            }
+        });
+        let least = known.min_by_key(|k| k.set.len())?;
+        if least.set.len().saturating_mul(FEW_AMONG.get()) > self.rows {
+            return None;
+        }
+        let mut read = Vec::with_capacity(self.codes.len());
+        for (d, allowed) in &self.codes {
+            read.push((least.set.codes_of(d.codes.col())?, allowed));
+        }
+        let mut rows = least.set.iter();
+        #[cfg(test)]
+        AMONG_KNOWN.with(|n| n.set(n.get().saturating_add(1)));
+        Some(least.set.among(|i| {
+            let row = rows.next().unwrap_or(usize::MAX);
+            let holds = |(codes, allowed): &(Vec<u32>, &Arc<Vec<bool>>)| {
+                let code = codes.get(i).map_or(usize::MAX, |c| *c as usize);
+                allowed.get(code).copied().unwrap_or(false)
+            };
+            read.iter().all(holds) && self.masks.iter().all(|m| m.get(row).copied().unwrap_or(false))
+        }))
+    }
+
     /// Keeps only the rows whose code in `d` is allowed. The rows known, or being noted, are those of the
     /// filters without this one ([`Engine::shared_rows`]): they are not read, nor noted, any more.
     pub(super) fn narrow(&mut self, d: Arc<ColData>, allowed: Arc<Vec<bool>>) {
@@ -442,6 +480,9 @@ const SHARED_ROWS_MIN: Seam = seam("storage::SHARED_ROWS_MIN", 1 << 16, 1);
 /// Rows of the table for each row kept from which the rows kept are read alone
 /// ([`Engine::few_rows_known`]).
 const FEW_KNOWN: Seam = Seam::new("storage::FEW_KNOWN", 8);
+/// Rows of the table for each row that some of the filters keep, from which those that all of them keep are looked for
+/// among these ([`Engine::shared_rows`]).
+const FEW_AMONG: Seam = Seam::new("storage::FEW_AMONG", 32);
 /// Sets of rows noted in a row for nobody, after which only filters asked for before are noted.
 const MAX_UNREAD: usize = 4;
 /// Filters remembered as asked for once.
@@ -675,6 +716,11 @@ pub(super) struct Lut {
 }
 
 impl Lut {
+    /// The codes that lead to another table's column (none: the column is the scanned table's).
+    pub(super) fn keys(&self) -> usize {
+        self.map.as_deref().map_or(0, |m| m.len())
+    }
+
     /// The codes of the scanned table's own column `col`, `card` of them.
     fn own(col: ColId, card: usize) -> Lut {
         Lut {
@@ -765,6 +811,7 @@ impl Lut {
 /// the column (30,000 customers of 1,000,000 at 10 M rows). The groups asked for hold the same
 /// rows, so their values are the same, whatever the aggregation; a code that is not asked for
 /// (a measure's filter on another customer) is read from the scan by every code.
+#[derive(Clone)]
 pub(super) struct Wanted {
     col: ColId,
     /// Each code of the column → its group (`1..card`), 0 when not asked for.
@@ -1054,7 +1101,7 @@ fn hist_card(groups: usize, card: usize) -> Option<usize> {
 const GROUPS_PER_ROW_LEFT: Seam = Seam::new("storage::GROUPS_PER_ROW_LEFT", 8);
 
 /// What the grouped scan of [`Engine::vector_plan`] needs to be computed a range of groups at a
-/// time ([`Engine::range_entry`]; `docs/dev/beyond-ram.md`, "Groupings by ranges"), when its states
+/// time ([`Engine::range_entry`]; `docs/dev/memory-and-files.md`, "Groupings by ranges"), when its states
 /// for every group do not fit in what the query may use.
 pub(super) struct RangePlan {
     agg: Agg,
@@ -1373,8 +1420,12 @@ pub(in crate::preview) struct Store {
     /// The choice of a slicer on each column of the tables scanned: `None` once another one was met
     /// ([`Engine::first_choice`]).
     slicers: HashMap<(TabId, ColId), Option<u64>>,
+    /// The filters of each column of the tables scanned in the last question ([`Engine::by_choices`]).
+    choices: HashMap<(TabId, ColId), refold::Choices>,
     /// Sets of rows noted since one was asked for again.
     unread: usize,
+    /// How many sets of rows were known so far ([`Shared::Known`]).
+    known_rows: usize,
     /// The groupings asked under one value of another column ([`Engine::of_a_family`]).
     families: HashMap<EntryKey, families::Asked>,
     /// The combinations that the rows of a grouped scan hold ([`Engine::numbered`]), and their bytes.
@@ -1432,7 +1483,8 @@ pub(in crate::preview) struct Store {
     /// The rows of a table that have equal rows ([`Engine::equal_rows`]).
     equal: HashMap<TabId, Option<Arc<super::rowmeasure::EqualRows>>>,
     /// Bytes of cached aggregations before the cache is emptied (0: [`MAX_CACHE_BYTES`]); a
-    /// memory budget sets a quarter of it (`docs/dev/beyond-ram.md`).
+    /// memory budget sets a quarter of it (`docs/dev/memory-and-files.md`, "What is dropped first, and how it comes
+    /// back").
     pub(super) cap: usize,
     /// Content hashes of the bitmaps of filters, by address (the bitmap is kept alive).
     fps: HashMap<usize, (Arc<Vec<bool>>, u64)>,
@@ -1960,11 +2012,20 @@ impl Engine<'_, '_> {
         let store = self.store_mut()?;
         let at = store.shared.iter().position(|(k, _)| *k == key);
         let again = store.asked_before(&key);
+        let among = match at {
+            None => p.among_known(&store.shared, &key),
+            Some(_) => None,
+        };
         let mut held = match at {
             Some(i) => {
                 store.unread = 0;
                 store.shared.remove(i)
             }
+            // (few rows are read for it, and none is noted for nobody)
+            None if among.is_some() => (
+                key,
+                Shared::Known(Arc::new(KnownRows::new(among.unwrap_or_default()))),
+            ),
             // (noting costs a little: not for the filters of each cell, a day, which never come back)
             None if store.unread >= MAX_UNREAD && !again => return Ok(()),
             None => {
@@ -1979,6 +2040,9 @@ impl Engine<'_, '_> {
         }
         match &held.1 {
             Shared::Known(k) => {
+                if k.read.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                    store.known_rows = store.known_rows.saturating_add(1);
+                }
                 k.read.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 p.kept = Some(Arc::clone(k));
             }
@@ -3834,8 +3898,9 @@ impl Engine<'_, '_> {
     /// The filter a condition on a column's values made before, by its text.
     pub(super) fn kept_condition(&mut self, key: &str) -> Result<Option<Filter>, Fail> {
         match &self.store {
-            Some(s) if !s.private => Ok(s.conditions.get(key).cloned()),
-            _ => Ok(None),
+            // (a query with columns or tables of its own finds those it made)
+            Some(s) => Ok(s.conditions.get(key).cloned()),
+            None => Ok(None),
         }
     }
 
@@ -4070,6 +4135,10 @@ impl Engine<'_, '_> {
                 eng.trace_cache(trace::Cache::Derived);
                 let cards = keys.iter().map(|(_, l)| l.card).collect();
                 return Ok(Some(Entry { cards, by: None, acc }));
+            }
+            if let Some(e) = eng.by_choices((agg, c, d), (t, n), &base_fc, &fps, keys)? {
+                eng.trace_cache(trace::Cache::Derived);
+                return Ok(Some(e));
             }
             eng.compute(agg, c, d, t, n, &base_fc, keys)
         })
@@ -7425,7 +7494,7 @@ impl Engine<'_, '_> {
     }
 
     /// [`Engine::scan_entry`], over the groups `lo..lo + len` only when `range` is
-    /// `Some((lo, len))` (`docs/dev/beyond-ram.md`, "Groupings by ranges"): the entry then holds those
+    /// `Some((lo, len))` (`docs/dev/memory-and-files.md`, "Groupings by ranges"): the entry then holds those
     /// groups, numbered from 0, each with the state the whole scan gives it. The kernel is chosen
     /// from the whole grouping, as without a range, so the values are the same: integer sums,
     /// counts, ranks, bitmaps and histograms do not depend on the order of the rows, and double
@@ -7512,9 +7581,14 @@ impl Engine<'_, '_> {
             None => (0, whole),
         };
         let card = Self::card_of(agg, d);
+        // (the texts of a few groups, compared where they are)
+        let compares = matches!(agg, Agg::Min | Agg::Max)
+            && ordered.is_none()
+            && range.is_none()
+            && self.ends_met(d, n, groups);
         // per-code value tables first (they borrow `self`)
         let (ranks, order) = match agg {
-            Agg::Min | Agg::Max if ordered.is_none() => {
+            Agg::Min | Agg::Max if ordered.is_none() && !compares => {
                 let few = match range {
                     None => self.few_ranks(c, d, table_rows, p)?,
                     Some(_) => None,
@@ -7715,6 +7789,18 @@ impl Engine<'_, '_> {
                 let range = range.map(|_| (lo, groups, max_states));
                 let first = bicraft_vertipaq::FIRST_DATA_ID;
                 let r = scan::id_ends(&sel, &key, packed, first, routed, range).ok_or_else(failed)?;
+                Acc::Ranks {
+                    min: r.min,
+                    max: r.max,
+                    seen: r.seen,
+                    order: Some(Arc::new(r.codes)),
+                }
+            }
+            Agg::Min | Agg::Max if compares => {
+                let (_states, routed) = self.grouped_scan_charge_in(&label, n, groups, 8, max_states)?;
+                let before = self.is_before(d);
+                let r = grouped!(values, 8, routed, |len| scan::Compared::new(len, &before));
+                let r = self.ends_in_order(d, &r.ok_or_else(failed)?);
                 Acc::Ranks {
                     min: r.min,
                     max: r.max,
@@ -8030,6 +8116,8 @@ thread_local! {
     /// The lists of values read from a scan of several cells ([`Engine::values_by_cell`]), for the
     /// tests.
     pub(super) static LISTED_BY_CELL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Sets of rows looked for among those that fewer filters keep, for the tests.
+    pub(super) static AMONG_KNOWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Slicers whose first choice was a filter of the scan, for the tests.
     pub(super) static FIRST_CHOICES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HISTOGRAM: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_HISTOGRAM) };

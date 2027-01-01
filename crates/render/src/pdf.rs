@@ -950,10 +950,19 @@ impl<'a> Doc<'a> {
                     num(*h)
                 );
                 match body {
-                    LayerBody::Raster(pm) => {
+                    LayerBody::Raster(pm, links) => {
                         self.open_graphic(out);
                         self.image(out, pm, 0.0, 0.0, *w, *h, *opacity);
                         out.push_str("EMC\n");
+                        // what it shows is a picture: a click still follows its links
+                        for (to, rect) in links {
+                            let link = Part::Link {
+                                to: to.clone(),
+                                rect: *rect,
+                            };
+                            self.op(out, &Op::Begin(link));
+                            self.op(out, &Op::End);
+                        }
                     }
                     LayerBody::Vector(inner) if *opacity >= 0.999 => self.ops(out, inner),
                     LayerBody::Vector(inner) => {
@@ -1141,9 +1150,13 @@ impl<'a> Doc<'a> {
             pass: true,
             ..top.clone()
         };
-        if let Part::Header { title } = part {
+        if let Part::Header { title, lang } = part {
             let role = if *title { "H2" } else { "P" };
-            let frame = self.front(role).map_or(pass, |e| Frame::new(e, role));
+            let e = self.front(role);
+            if let Some(e) = e.and_then(|e| self.elems.get_mut(e)) {
+                e.lang = *lang;
+            }
+            let frame = e.map_or(pass, |e| Frame::new(e, role));
             self.stack.push(frame);
             return;
         }

@@ -1,5 +1,6 @@
-//! Rows added to the cells that see them as they are read, in the plan by blocks (`docs/dev/batch-evaluation.md`, "Memory,
-//! cancellation, roles, caches"): a row belongs to a group of cells, by the columns it leads to one value of and by the class of members it leads to
+//! Rows added to the cells that see them as they are read, in the plan by blocks (`docs/dev/engine.md`, "A filter
+//! stays a condition"): a row belongs to a group of cells, by the columns it leads to one value of and by the class
+//! of members it leads to
 //! several of; the limits of each of these cells tell which take it. No pair of a row and a cell is written.
 //!
 //! Role: aggregate row cell (fast-path)

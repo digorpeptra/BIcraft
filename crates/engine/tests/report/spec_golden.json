@@ -11131,7 +11131,7 @@
       "cx": 85.33,
       "cy": 64.65,
       "r": 4.0,
-      "fill": "#1F6F8B",
+      "fill": "#E07A1F",
       "opacity": 1.0
     },
     {
@@ -11139,7 +11139,7 @@
       "cx": 168.0,
       "cy": 122.55,
       "r": 4.0,
-      "fill": "#E07A1F",
+      "fill": "#1F6F8B",
       "opacity": 1.0
     },
     {
@@ -24737,6 +24737,29 @@
         ]
       ],
       "fill": "#4A5BE8",
+      "opacity": 0.14
+    },
+    {
+      "t": "poly",
+      "points": [
+        [
+          198.0,
+          214.0
+        ],
+        [
+          300.67,
+          202.47
+        ],
+        [
+          300.67,
+          214.0
+        ],
+        [
+          198.0,
+          214.0
+        ]
+      ],
+      "fill": "#4A5BE8",
       "opacity": 0.35
     },
     {
@@ -24753,6 +24776,37 @@
         [
           300.67,
           179.4
+        ],
+        [
+          300.67,
+          202.47
+        ],
+        [
+          198.0,
+          190.93
+        ],
+        [
+          95.33,
+          110.2
+        ]
+      ],
+      "fill": "#8A9099",
+      "opacity": 0.14
+    },
+    {
+      "t": "poly",
+      "points": [
+        [
+          95.33,
+          110.2
+        ],
+        [
+          198.0,
+          144.8
+        ],
+        [
+          300.67,
+          202.47
         ],
         [
           300.67,
@@ -24799,7 +24853,7 @@
         ]
       ],
       "fill": "#4C525B",
-      "opacity": 0.35
+      "opacity": 0.14
     },
     {
       "t": "path",
@@ -26205,10 +26259,10 @@
     "error": "marks[0].stack: true, false or \"percent\" (a 100 % stack)"
   },
   "bad_sort_stack": {
-    "error": "spec.x.sort.field: `stack` sorts by the stacked bars' total, and no mark has `stack`"
+    "error": "spec.x.sort.field: `stack` sorts by the total of the stack, and no mark has `stack`"
   },
   "bad_sort_field": {
-    "error": "spec.x.sort.field: `category`, `value`, `value.N` (N from 0 to 15) or `stack` (the stacked bars' total)"
+    "error": "spec.x.sort.field: `category`, `value`, `value.N` (N from 0 to 15) or `stack` (the total of the stack)"
   },
   "bad_text_size": {
     "error": "spec.text.labels.size: a number from 6 to 60 is needed"

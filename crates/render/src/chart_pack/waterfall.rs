@@ -1,4 +1,4 @@
-//! BIcraft Waterfall+ (docs/formats/chart-pack.md "Waterfall+"): a running total drawn step by
+//! BIcraft Waterfall+ (docs/formats/waterfall-gauge.md "Waterfall+"): a running total drawn step by
 //! step, each step a bar floating from the total before it to the total after it, with subtotal
 //! bars (after each group of the group role, after a row whose subtotal flag is set, or after
 //! every N steps) and a final total; upright, lying, or lying as an income statement (every name

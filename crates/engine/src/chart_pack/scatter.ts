@@ -1,5 +1,5 @@
-// BIcraft Scatter+ (docs/formats/chart-pack.md "Scatter+"): a scatter chart that draws every
-// point up to MAX_POINTS (none sampled), switches to a hexagonal density view above a threshold,
+// BIcraft Scatter+ (docs/formats/chart-pack.md "Scatter+"): a scatter chart that draws its points one
+// by one, turns into a heat map of hexagonal cells past MANY of them or when asked,
 // can add marginal histograms or box strips on both axes, a least-squares trend line, quadrant
 // lines at averages or given values with their labels, and labels on the top N or the selected
 // points, and zones coloured by thresholds (./bands). Markers can be filled, bordered or both, sized by a measure and coloured by a legend.
@@ -18,8 +18,13 @@ import { Cut, cut, nothing, unread } from "./runtime/cuts";
 import { everyTick, meets, nameIn, titled } from "./runtime/room";
 import { word } from "./runtime/strings";
 
-/** Most points drawn (every one of them; the rows after it are left out and the visual says so). */
-export const MAX_POINTS = 10000;
+/** Most points read, and drawn when asked for one by one. */
+export const MAX_POINTS = 100000;
+/** Most points an automatic drawing shows one by one: past them it is a heat map. */
+export const MANY = 10000;
+/** Most points in a cell, and in none of those around it, that stay points; most points kept so. */
+const FAR = 2;
+const MAX_FAR = 300;
 /** Most legend groups; past them the last one, Other, holds the rest. */
 export const MAX_GROUPS = 12;
 /** Most point labels. */
@@ -128,7 +133,7 @@ function laid(input: any, w: number, h: number, row: boolean, asked: { full: boo
     }
     const fillOpacity = optNum(o, "fillOpacity", 10, 100, 70) / 100;
     const density = optEnum(o, "density", ["auto", "on", "off"], "auto");
-    const threshold = optNum(o, "densityThreshold", 100, MAX_POINTS, 2000);
+    const threshold = optNum(o, "densityThreshold", 100, MANY, MANY);
     const hexSize = optNum(o, "hexSize", 4, 40, 10);
     const marginals = optEnum(o, "marginals", ["none", "histogram", "box"], "none");
     const trend = optBool(o, "trendLine", false);
@@ -183,19 +188,22 @@ function laid(input: any, w: number, h: number, row: boolean, asked: { full: boo
     const cornerNames = ["labelBottomLeft", "labelBottomRight", "labelTopLeft", "labelTopRight"].map((n) => optText(o, n, 60));
     const zones = zoneCuts === null ? null : new Bands(o, k, lang, zoneCuts[0], zoneCuts[1], pts, corners ? cornerNames : null);
     const useDensity = density === "on" || (density === "auto" && pts.length > threshold);
+    // (cells of several values take the colour of most of their points: the legend stays, their scale goes under it)
+    const several = useDensity && groups.length > 1 && optColor(o, "densityColor", "") === "";
+    const scaled = useDensity && !several;
     pushCard(p, k, w, h);
     // (points in their zone's colour have none of their group)
     const zoned = zones !== null && zones.points && !useDensity;
     const named = showLegend && !zoned && place !== "" && !(groups.length === 1 && groups[0] === "");
     // the legend at the left or right takes its column from the plot
     // (cells of a density view have no group: a scale of their colours takes the legend's row)
-    const side = named && !useDensity ? legendAside(out, k, place, lgTitle, groups, colors, w, h, tg, "shape") : 0;
+    const side = named && !scaled ? legendAside(out, k, place, lgTitle, groups, colors, w, h, tg, "shape") : 0;
     w -= side;
     const withLegend = named && side === 0;
     let top = PAD;
     // the legend's row: at the top, or at the bottom under the x title
     const rowH = withLegend ? legendRow(k, tg) : 0;
-    if (withLegend && legendTop && !useDensity) {
+    if (withLegend && legendTop && !scaled) {
         legend(out, input, k, lgTitle, groups, colors, PAD, PAD + 4, w - PAD, tg, "shape");
     }
     if (legendTop) {
@@ -237,7 +245,9 @@ function laid(input: any, w: number, h: number, row: boolean, asked: { full: boo
     // (without a title, the notes have its row to themselves)
     const read = unread(input, MAX_POINTS);
     const densitySaid = useDensity && titled(h);
-    const titleRow = xTitle === "" && (densitySaid || (read !== null && read.length > 1)) ? 14 : xTitle !== "" ? 14 + Math.max(txt.set.size - k.tick, 0) : 0;
+    // points asked for one by one where they are too many to be read
+    const forced = !useDensity && pts.length > MANY;
+    const titleRow = xTitle === "" && (densitySaid || forced || (read !== null && read.length > 1)) ? 14 : xTitle !== "" ? 14 + Math.max(txt.set.size - k.tick, 0) : 0;
     const y1 = h - PAD - xRow - titleRow - bottom;
     if (x1 - x0 < 20 || y1 - y0 < 20) {
         return out;
@@ -273,7 +283,7 @@ function laid(input: any, w: number, h: number, row: boolean, asked: { full: boo
     const axis = axisInk(o, k);
     p.push(line(x0, y1, x1, y1, axis, 1));
     p.push(line(x0, y0, x0, y1, axis, 1));
-    if (withLegend && !legendTop && !useDensity) {
+    if (withLegend && !legendTop && !scaled) {
         legend(out, input, k, lgTitle, groups, colors, PAD, legendFoot(k, tg, h), w - PAD, tg, "shape");
     }
     // the notes: the points left out past the cap, the density view
@@ -284,13 +294,37 @@ function laid(input: any, w: number, h: number, row: boolean, asked: { full: boo
         notes.push(word(lang, "First {0} of {1} points", a, b));
     }
     if (densitySaid) {
-        const n = localNum(fmtFixed(pts.length, 0), lang);
-        notes.push(word(lang, "{0} points, density view", n));
+        notes.push(word(lang, "Heat map of {0} points", localNum(fmtFixed(pts.length, 0), lang)));
     }
+    if (forced) {
+        notes.push(word(lang, "{0} points: slow to draw and hard to read", localNum(fmtFixed(pts.length, 0), lang)));
+    }
+    // a click draws them the other way, where someone can click
+    const otherWay = !input || input.asks !== true ? null : useDensity ? ["Show the points", "points"] : forced ? ["Show the heat map", "heat"] : null;
+    // where the scale of the counts goes, when the legend has its own row
+    let scaleAt = 0;
     if (notes.length > 0) {
         const s = fit(notes.join(" · "), k.tick, xTitle !== "" ? (x1 - x0) / 2 : x1 - x0);
+        const y = h - PAD - 5 - bottom;
+        const taken = xTitle === "" ? 0 : est(xTitle, txt.set.size) + 8;
+        if (otherWay !== null && s !== "") {
+            const said = word(lang, otherWay[0]);
+            const x = x0 + est(s, k.tick) + 10;
+            out.hits.push({ row: -1, prim: p.length, drawing: otherWay[1], say: otherWay[0] });
+            // (without room beside the note, the word is said by the note's own tooltip)
+            if (x + est(said, k.tick) <= x1 - taken) {
+                scaleAt = x + est(said, k.tick) + 14;
+                p.push(textW(x, y, said, k.tick, k.label, "start", 0, 600));
+            }
+        }
         if (s !== "") {
-            p.push(text(x0, h - PAD - 5 - bottom, s, k.tick, k.text, "start"));
+            if (scaleAt === 0 && x0 + est(s, k.tick) + 150 <= x1 - taken) {
+                scaleAt = x0 + est(s, k.tick) + 14;
+            }
+            if (scaleAt + 140 > x1 - taken) {
+                scaleAt = 0;
+            }
+            p.push(text(x0, y, s, k.tick, k.text, "start"));
         }
     }
     if (xTitle !== "") {
@@ -305,17 +339,24 @@ function laid(input: any, w: number, h: number, row: boolean, asked: { full: boo
     if (zones !== null) {
         zones.lines(p, [x0, y0, x1, y1], at, [xd.lo, xd.hi], [yd.lo, yd.hi]);
     }
-    // the marks: points (largest behind) or density cells
-    const radius: number[] = [];
+    // the marks: points (largest behind), or cells and the points far from the others
+    const radius: number[] = pts.map(() => 0);
+    let alone: number[] = [];
     if (useDensity) {
-        const most = densityCells(out, k, o, pts, hexSize, sx, sy, x0, y0, zones);
-        if (withLegend) {
-            densityScale(p, k, o, most, (legendTop ? PAD + 4 : legendFoot(k, tg, h)) + 5 + Math.max(tg.set.size - k.name, 0) / 2, w, lang, tg);
+        const cells = densityCells(out, k, o, pts, several ? colors : null, groups, hexSize, sx, sy, x0, y0, zones);
+        alone = cells.alone;
+        // (a legend's row holds it, when cells have no value of the legend to say)
+        if (showLegend && (several || !withLegend) && scaleAt > 0) {
+            const own = Object.assign({}, tg, { set: Object.assign({}, tg.set, { size: k.tick }) });
+            densityScale(p, k, several ? { densityColor: otherInk(k) } : o, cells.most, scaleAt, h - PAD - 5 - bottom, x1 + PAD, lang, own);
         }
-        for (let i = 0; i < pts.length; i++) {
-            radius.push(0);
+        if (withLegend && scaled) {
+            densityScale(p, k, o, cells.most, PAD, (legendTop ? PAD + 4 : legendFoot(k, tg, h)) + 5 + Math.max(tg.set.size - k.name, 0) / 2, w, lang, tg);
         }
     } else {
+        alone = pts.map((q, i) => i);
+    }
+    {
         let smin = Infinity;
         let smax = -Infinity;
         for (const q of pts) {
@@ -325,14 +366,15 @@ function laid(input: any, w: number, h: number, row: boolean, asked: { full: boo
             }
         }
         const sized = smin <= smax;
-        for (const q of pts) {
+        for (const i of alone) {
+            const q = pts[i];
             let r = size;
             if (sized) {
                 r = q.s === null ? size * 0.6 : smax > smin ? size * 0.6 + size * 1.8 * Math.sqrt((q.s - smin) / (smax - smin)) : size;
             }
-            radius.push(r);
+            radius[i] = r;
         }
-        const order = pts.map((q, i) => i);
+        const order = alone.slice();
         order.sort((a, b) => radius[b] - radius[a] || a - b);
         for (const i of order) {
             const q = pts[i];
@@ -369,7 +411,7 @@ function laid(input: any, w: number, h: number, row: boolean, asked: { full: boo
     if (quadrants || trend || zones !== null) {
         pts.forEach((q, i) => {
             // (a cell's middle may be as far as its radius from a point in it)
-            const r = useDensity ? 2 * hexSize : radius[i] + 1;
+            const r = useDensity && radius[i] === 0 ? 2 * hexSize : radius[i] + 1;
             clear.mark([sx(q.x) - r, sy(q.y) - r, sx(q.x) + r, sy(q.y) + r]);
         });
         const fitted = trend ? trendOf(pts, mx, my) : null;
@@ -502,20 +544,20 @@ interface Tag {
     plate: boolean;
 }
 
-/** The five tones of the density cells, from one point to `most`, in the legend's place. */
-function densityScale(p: Prim[], k: Look, o: any, most: number, cy: number, w: number, lang: string, t: TextOpts): void {
+/** The five tones of the density cells, from one point to `most`, from `x` on. */
+function densityScale(p: Prim[], k: Look, o: any, most: number, from: number, cy: number, w: number, lang: string, t: TextOpts): void {
     const size = t.set.size;
     const title = word(lang, "Points");
     const one = localNum(fmtFixed(1, 0), lang);
     const last = localNum(fmtFixed(most, 0), lang);
     const tile = 20;
-    const a = PAD + est(title, size) + 10;
+    const a = from + est(title, size) + 10;
     const b = est(one, size) + 5;
     if (a + b + 5 * tile + 5 + est(last, size) > w - PAD) {
         return;
     }
     const say = (x: number, s: string, weight: number) => p.push(dressed(textW(x, cy, s, size, k.label, "start", 0, weight), t));
-    say(PAD, title, 600);
+    say(from, title, 600);
     say(a, one, 400);
     const low = Math.sqrt(1 / Math.max(most, 1));
     for (let i = 0; i < 5; i++) {
@@ -527,7 +569,10 @@ function densityScale(p: Prim[], k: Look, o: any, most: number, cy: number, w: n
 
 /** The colour of a cell that holds the share `t` (its root) of the fullest one's points. */
 function densityTone(k: Look, o: any, t: number): string {
-    const base = optColor(o, "densityColor", color(k, 0));
+    return toneOf(optColor(o, "densityColor", color(k, 0)), k, t);
+}
+
+function toneOf(base: string, k: Look, t: number): string {
     return mix(mix(base, k.surface, 0.82), mix(base, "#000000", 0.15), t);
 }
 
@@ -608,14 +653,21 @@ function quadrantNames(p: Prim[], k: Look, o: any, pts: Pt[], qx: number, qy: nu
     return held;
 }
 
-/** Draws the cells; returns the points of the fullest. */
-function densityCells(out: Out, k: Look, o: any, pts: Pt[], r: number, sx: (v: number) => number, sy: (v: number) => number, x0: number, y0: number, zones: Bands | null): number {
+/** The six cells around one (crowd.rs `around`). */
+function around(i: number, j: number): string[] {
+    const k = odd(j);
+    return [`${i - 1},${j}`, `${i + 1},${j}`, `${i - 1 + k},${j - 1}`, `${i + k},${j - 1}`, `${i - 1 + k},${j + 1}`, `${i + k},${j + 1}`];
+}
+
+/** Draws the cells, each of the colour of the legend's value of most of its points (`inks`, null: of one colour); returns the points of the fullest, and those far from the others, which it does not draw. */
+function densityCells(out: Out, k: Look, o: any, pts: Pt[], inks: string[] | null, names: string[], r: number, sx: (v: number) => number, sy: (v: number) => number, x0: number, y0: number, zones: Bands | null): { most: number; alone: number[] } {
     const p = out.prims;
     const dx = r * Math.sqrt(3);
     const dy = r * 1.5;
     const ix = new Map<string, number>();
-    const cells: { i: number; j: number; rows: number[]; n: number; lit: boolean; zones: number[] }[] = [];
-    for (const q of pts) {
+    let cells: { i: number; j: number; rows: number[]; points: number[]; n: number; lit: boolean; zones: number[] }[] = [];
+    for (let at = 0; at < pts.length; at++) {
+        const q = pts[at];
         const px = sx(q.x) - x0;
         const py = sy(q.y) - y0;
         // the nearest centre among the two nearest rows of hexagons
@@ -641,16 +693,29 @@ function densityCells(out: Out, k: Look, o: any, pts: Pt[], r: number, sx: (v: n
         if (c === undefined) {
             c = cells.length;
             ix.set(key, c);
-            cells.push({ i: bi, j: bj, rows: [], n: 0, lit: false, zones: [] });
+            cells.push({ i: bi, j: bj, rows: [], points: [], n: 0, lit: false, zones: [] });
         }
         const cell = cells[c];
         cell.n++;
         cell.rows.push(q.row);
+        cell.points.push(at);
         cell.lit = cell.lit || q.lit;
         const zone = zones === null ? -1 : zones.zone(q.x, q.y);
         if (zone >= 0 && cell.zones.indexOf(zone) < 0) {
             cell.zones.push(zone);
         }
+    }
+    let alone: number[] = [];
+    const isFar = (c: { i: number; j: number; n: number }) => c.n <= FAR && !around(c.i, c.j).some((q) => ix.has(q));
+    for (const c of cells) {
+        if (isFar(c)) {
+            alone = alone.concat(c.points);
+        }
+    }
+    if (alone.length > 0 && alone.length <= MAX_FAR && alone.length * 20 <= pts.length) {
+        cells = cells.filter((c) => !isFar(c));
+    } else {
+        alone = [];
     }
     let most = 1;
     for (const c of cells) {
@@ -670,8 +735,23 @@ function densityCells(out: Out, k: Look, o: any, pts: Pt[], r: number, sx: (v: n
             [cx - rr * s, cy + rr / 2],
             [cx - rr * s, cy - rr / 2],
         ];
-        const m = inked(poly(shape, densityTone(k, o, Math.sqrt(c.n / most)), 1), "size", Math.sqrt(c.n / most));
+        const share = Math.sqrt(c.n / most);
         const hit: any = { row: c.rows[0], prim: p.length, cell: b, n: c.n, rows: c.rows };
+        const ends = (v: (q: Pt) => number) => c.points.reduce((e, i) => [Math.min(e[0], v(pts[i])), Math.max(e[1], v(pts[i]))], [Infinity, -Infinity]);
+        hit.x = ends((q) => q.x);
+        hit.y = ends((q) => q.y);
+        let tone = densityTone(k, o, share);
+        if (inks !== null) {
+            // the legend value of most of its points, the first of the legend when two are as many
+            const n = inks.map(() => 0);
+            for (const i of c.points) {
+                n[pts[i].g]++;
+            }
+            const lead = n.indexOf(Math.max(...n));
+            tone = toneOf(inks[lead], k, share);
+            hit.lead = [names[lead], n[lead]];
+        }
+        const m = inked(poly(shape, tone, 1), "size", share);
         if (zones !== null) {
             hit.zone = c.zones.sort((a, b) => a - b).map((i) => zones.zones[i].label).join(", ");
         }
@@ -681,7 +761,7 @@ function densityCells(out: Out, k: Look, o: any, pts: Pt[], r: number, sx: (v: n
         out.hits.push(hit);
         p.push(c.lit ? m : dim(m));
     }
-    return most;
+    return { most, alone };
 }
 
 function stripMarks(p: Prim[], k: Look, o: any, mode: string, pts: Pt[], xd: Domain, yd: Domain, sx: (v: number) => number, sy: (v: number) => number, x0: number, x1: number, y0: number, y1: number): void {

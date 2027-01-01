@@ -5,7 +5,7 @@ visuals have for their legend, title and plot area are Microsoft Learn's "Use re
 report theme schema. ROADMAP M12.3, G1273.
 
 By itself a visual of ours shares its room out: axis titles, legend, values and names give way in the order of
-[drawing-limits.md](../dev/drawing-limits.md) "In a small place". **That stays the default, equal to the byte.** Each part can also be
+[render.md](../dev/render.md#in-a-small-place) "In a small place". **That stays the default, equal to the byte.** Each part can also be
 given a zone, and each setting stands alone: what is not set is still found by the visual.
 
 ## The settings

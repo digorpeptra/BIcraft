@@ -401,3 +401,63 @@ fn what_it_writes_is_saved_to_tmdl_tmsl_and_pbix() {
         assert_eq!(table(&back, "Sales")["synonyms"], json!(["orders"]), "{format}");
     }
 }
+
+/// The model diagram's relationships selected together: the same direction, activity and security filter on
+/// each, or all removed, in one undo step; a refusal of one changes none.
+#[test]
+fn several_relationships_change_and_go_in_one_undo_step() {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Shop"}));
+    for (name, csv) in [
+        ("Sales", "P,C\n1,1\n1,2\n"),
+        ("Product", "P\n1\n2\n"),
+        ("City", "C\n1\n2\n"),
+    ] {
+        run(&mut s, "table.import", json!({"name": name, "csv": csv}));
+    }
+    for (name, from, to) in [
+        ("toProduct", "Sales[P]", "Product[P]"),
+        ("toCity", "Sales[C]", "City[C]"),
+    ] {
+        run(
+            &mut s,
+            "relationship.add",
+            json!({"name": name, "from": from, "to": to}),
+        );
+    }
+    let both = json!([{"relationship": "toproduct"}, {"relationship": "toCity"}]);
+    let seen = |s: &Session, k: &str| -> Vec<Value> {
+        let snap = s.snapshot();
+        let rels = snap["model"]["relationships"].as_array().unwrap().clone();
+        rels.iter().map(|r| r[k].clone()).collect()
+    };
+    let before = s.model.clone();
+    run(
+        &mut s,
+        "model.set_properties",
+        json!({"objects": both, "props": {"cross_filter": "both", "active": false}}),
+    );
+    assert_eq!(seen(&s, "cross_filter"), [json!("both"), json!("both")]);
+    assert_eq!(seen(&s, "active"), [json!(false), json!(false)]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.model, before);
+    for bad in [
+        json!({"objects": [{"relationship": "toCity"}, {"relationship": "none"}], "props": {"active": false}}),
+        json!({"objects": [{"relationship": "toCity"}, {"table": "Sales"}], "props": {"active": false}}),
+        json!({"objects": both, "props": {"hidden": true}}),
+        json!({"objects": [{"relationship": "toCity", "table": "Sales"}], "props": {"active": false}}),
+    ] {
+        assert!(s.execute("model.set_properties", &bad).is_err(), "{bad}");
+        assert_eq!(s.model, before, "{bad}");
+    }
+    let names = |n: &[&str]| json!({ "names": n });
+    assert!(
+        s.execute("relationship.remove", &names(&["toCity", "none"]))
+            .is_err()
+    );
+    assert_eq!(s.model, before);
+    run(&mut s, "relationship.remove", names(&["toCity", "toProduct"]));
+    assert!(seen(&s, "active").is_empty());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.model, before);
+}

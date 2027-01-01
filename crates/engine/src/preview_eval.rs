@@ -205,7 +205,7 @@ fn set_wide(on: bool) {
 }
 
 /// [`MAX_COLUMN_CANDIDATES`], or the candidates cap a test sets.
-fn max_column_candidates() -> usize {
+pub(super) fn max_column_candidates() -> usize {
     #[cfg(test)]
     if !WIDE.with(Cell::get) {
         return CANDIDATES.with(Cell::get).unwrap_or(most_rows());
@@ -1224,7 +1224,7 @@ fn fiscal_year(x: i64, ye: (i64, i64)) -> (i64, i64) {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Interval {
+pub(super) enum Interval {
     Day,
     Month,
     Quarter,
@@ -2585,7 +2585,7 @@ type MeasurePlaces = HashMap<String, Vec<(usize, usize)>>;
 
 /// What an evaluation reads of the model's shape (tables, columns, relationships, culture), without data: built once per model and kept by the session for its own model
 /// (by model hash: any edit builds it again), instead of once per query, which costs
-/// O(model columns) (`docs/dev/storage-engine.md`, "Per-query costs").
+/// O(model columns) (`docs/dev/engine.md`, "Relationship indexes").
 pub(super) struct Registry {
     /// The hash of the model it was built from (0: not the session's model).
     model: u64,
@@ -6714,7 +6714,7 @@ impl<'c, 'a> Engine<'c, 'a> {
                 }
                 other => self.values_table(&up, other, s),
             },
-            // filters to remove, not a table (docs/dev/dax-oracle.md, "runtime-misplaced-filter-modifier")
+            // filters to remove, not a table (docs/dev/dax-oracle.md, `runtime-misplaced-filter-modifier`)
             "REMOVEFILTERS" | "ALLCROSSFILTERED" => {
                 dax_error(format!("{up}() can only be used as a filter argument"))
             }
@@ -7174,7 +7174,7 @@ fn moves_by_ends(up: &str) -> bool {
 
 /// The ranges of days the function `up` gives for the days `d` (ascending), its shift and the end of
 /// its fiscal year.
-fn moved_dates(up: &str, d: &[i64], (k, iv): (i64, Interval), ye: (i64, i64)) -> Vec<(i64, i64)> {
+pub(super) fn moved_dates(up: &str, d: &[i64], (k, iv): (i64, Interval), ye: (i64, i64)) -> Vec<(i64, i64)> {
     let (Some(&lo), Some(&hi)) = (d.first(), d.last()) else {
         return Vec::new();
     };
@@ -7633,7 +7633,7 @@ fn whole_sum<'v>(vals: impl Iterator<Item = (&'v V, u64)>) -> Option<(i128, bool
 }
 
 /// The sum of numbers, each counted for some rows, without an error but its last rounding: the same in any
-/// order (`docs/dev/storage-engine.md`, "Sums of doubles").
+/// order (`docs/dev/engine.md`, "Sums of doubles").
 fn real_sum(items: impl Iterator<Item = (f64, u64)>) -> f64 {
     let mut sum = bicraft_scan::RealSum::NEW;
     items.for_each(|(x, n)| sum.add_times(x, n));
@@ -8105,14 +8105,7 @@ impl Engine<'_, '_> {
         {
             return Ok(kept);
         }
-        let mut by_table: Vec<(TabId, Vec<usize>)> = Vec::new();
-        for (gi, c) in groups.iter().enumerate() {
-            let t = self.col_table(*c)?;
-            match by_table.iter_mut().find(|(x, _)| *x == t) {
-                Some((_, v)) => v.push(gi),
-                None => by_table.push((t, vec![gi])),
-            }
-        }
+        let by_table = self.by_table(groups)?;
         let mut lists: Vec<(Vec<usize>, Combos)> = Vec::with_capacity(by_table.len());
         if behind.is_none() && self.surely_crossed(fc, groups, &by_table)? > self.max_candidates {
             return unsupported(format!("more than {} {CANDIDATES_CAP}", self.max_candidates));
@@ -8211,6 +8204,19 @@ impl Engine<'_, '_> {
         })
         .charged(charge);
         Ok(candidates)
+    }
+
+    /// Each table of `groups`, with the places of its columns there.
+    fn by_table(&self, groups: &[ColId]) -> Result<Vec<(TabId, Vec<usize>)>, Fail> {
+        let mut by_table: Vec<(TabId, Vec<usize>)> = Vec::new();
+        for (gi, c) in groups.iter().enumerate() {
+            let t = self.col_table(*c)?;
+            match by_table.iter_mut().find(|(x, _)| *x == t) {
+                Some((_, v)) => v.push(gi),
+                None => by_table.push((t, vec![gi])),
+            }
+        }
+        Ok(by_table)
     }
 
     /// What the rows of `t` that candidates come from are read under in place of `fc`: the filters on its own columns,
@@ -8393,7 +8399,7 @@ impl Engine<'_, '_> {
     }
 
     /// A condition over columns of several tables (a data-point selection's whole tuples,
-    /// docs/dev/view-snapshot.md "Interactions"): applied on each table whose active many-to-one
+    /// docs/dev/interface.md "Selecting data points"): applied on each table whose active many-to-one
     /// relationships reach every one of those tables (its expanded table holds all the columns,
     /// where DAX applies a filter table over columns of several tables), its rows kept when
     /// their related values meet the condition. A table that reaches another such table is left

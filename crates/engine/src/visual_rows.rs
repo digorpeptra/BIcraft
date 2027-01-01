@@ -180,6 +180,11 @@ impl<K: PartialEq> Wholes<K> {
         true
     }
 
+    /// Drops the result kept under `key`, which another holds the rows of.
+    pub(crate) fn forget(&mut self, key: &K) {
+        self.entries.retain(|e| e.key != *key);
+    }
+
     /// Drops every result kept, for a reservation that does not fit under the memory limit: the
     /// bytes given back.
     pub(crate) fn release(&mut self) -> usize {
@@ -349,6 +354,17 @@ pub(crate) fn rows_in(s: &Session, view: &crate::Interactions, p: &Value) -> Res
         true => json!({"status": "error", "reason": crate::snapshot::CONCEALED}),
         false => crate::preview::visual_window(s, report, page, v, (offset, limit), search, as_table),
     };
+    // a visual that another's selection highlights: the lit part of the rows read, as the snapshot gives it
+    if !as_table
+        && let Some(e) = &effective
+        && let Some(h) = &e.highlight
+        && !s.conceals(v)
+    {
+        let key = (page.name.clone(), v.name.clone());
+        if e.highlight_targets.contains(&key) {
+            data = lit(s, h, key, data);
+        }
+    }
     if let Some(mut told) = crate::role_values::Told::of(s) {
         told.data(v, &mut data);
     }
@@ -371,6 +387,98 @@ pub(crate) fn rows_in(s: &Session, view: &crate::Interactions, p: &Value) -> Res
         o.insert("bound".into(), bound_in(s, report, page, v));
     }
     Ok(out)
+}
+
+/// Most windows of a visual's result under a selection read for the lit part of one of its windows.
+const LIT_WINDOWS: usize = 20;
+
+/// `data`, a window of the visual `key` = (page, visual), with the part of its rows that another visual's
+/// selection highlights ([`crate::interact::merge_highlights`]); `h`: the report under that selection. Its
+/// categories there are fewer, and in another order when a value sorts them: its windows are read from the
+/// first until every row of `data` is met, [`LIT_WINDOWS`] at most.
+fn lit(s: &Session, h: &bicraft_report::Report, key: (String, String), data: Value) -> Value {
+    let found = h.pages.iter().find(|p| p.name == key.0);
+    let found = found.and_then(|p| Some((p, p.visuals.iter().find(|v| v.name == key.1)?)));
+    let Some((page, v)) = found else {
+        return data;
+    };
+    // (the points kept of a continuous axis are not those kept under the selection)
+    let sampled = |d: &Value| {
+        let n = |k: &str| d.pointer(k).and_then(Value::as_u64);
+        n("/categories/sampled").is_some_and(|all| n("/categories/all").is_some_and(|kept| kept < all))
+    };
+    let columns = data.get("columns").and_then(Value::as_array);
+    let groups: Vec<usize> = columns
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, c)| c.get("kind").and_then(Value::as_str) == Some("column"))
+        .map(|(i, _)| i)
+        .collect();
+    let member = |r: &Value| -> String {
+        let cells = groups
+            .iter()
+            .map(|i| r.get(*i).unwrap_or(&Value::Null).to_string());
+        cells.collect::<Vec<_>>().join("\u{1}")
+    };
+    let rows_of = |d: &Value| {
+        d.get("rows")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut wanted: std::collections::HashSet<String> = rows_of(&data).iter().map(&member).collect();
+    let mut all: Option<Value> = None;
+    let (mut offset, mut ended) = (0usize, false);
+    for _ in 0..LIT_WINDOWS {
+        let mut d = crate::preview::visual_window(s, h, page, v, (offset, MAX_WINDOW), None, false);
+        if d.get("status").and_then(Value::as_str) != Some("ok") {
+            // (nothing is lit, or the reason why it cannot be said)
+            all.get_or_insert(d);
+            ended = true;
+            break;
+        }
+        let (from, held) = bicraft_render::further::window_span(&d, offset);
+        let rows = rows_of(&d);
+        for r in &rows {
+            wanted.remove(&member(r));
+        }
+        offset = from.saturating_add(held);
+        ended = held == 0 || d.get("truncated").and_then(Value::as_bool) != Some(true);
+        ended |= wanted.is_empty();
+        if sampled(&d) || sampled(&data) {
+            d = json!({"status": "error", "reason": "the points read under the selection are not those drawn"});
+            ended = true;
+        }
+        match &mut all {
+            None => all = Some(d),
+            Some(all) => {
+                for at in ["/rows", "/subtotals/0/data"] {
+                    let more = d
+                        .pointer_mut(at)
+                        .and_then(Value::as_array_mut)
+                        .map(std::mem::take);
+                    if let Some(to) = all.pointer_mut(at).and_then(Value::as_array_mut) {
+                        to.extend(more.into_iter().flatten());
+                    }
+                }
+            }
+        }
+        if ended {
+            break;
+        }
+    }
+    let Some(mut part) = all else {
+        return data;
+    };
+    if let Some(o) = part.as_object_mut() {
+        o.insert("truncated".into(), json!(!ended));
+    }
+    let mut held = HashMap::from([(key.clone(), data)]);
+    let parts = HashMap::from([(key.clone(), part)]);
+    let keys = crate::datasrc::member_keys(s.model.as_ref());
+    crate::interact::merge_highlights(&mut held, &parts, &keys);
+    held.remove(&key).unwrap_or_default()
 }
 
 /// What the measures written in the texts of `v` give (`bound_values.rs`), under the keys the snapshot has

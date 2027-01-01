@@ -1,4 +1,4 @@
-//! Measures over the days of another period (`docs/dev/storage-engine.md`, "Periods in one pass"; G760):
+//! Measures over the days of another period (`docs/dev/engine.md`, "Running totals and shifted periods"; G760):
 //! `TOTALYTD`, `SAMEPERIODLASTYEAR`, `DATEADD`, moving averages, balances, the last day with rows, by day, week or
 //! month and by other columns.
 //! Role: evaluate measure cell (fast-path)
@@ -1233,13 +1233,23 @@ impl Engine<'_, '_> {
         let t = self.col_table(c)?;
         let mut other = base.child();
         other.filters.retain(|f| f.table != table);
+        self.spares_half(t, base, &other)
+    }
+
+    /// Whether a scan of `t` reads less than half as many rows under `fewer` as under `all`.
+    pub(in crate::preview::general::storage) fn spares_half(
+        &mut self,
+        t: TabId,
+        fewer: &FCtx,
+        all: &FCtx,
+    ) -> Result<bool, Fail> {
         let n = self.rows(t)?;
         let left = |eng: &mut Self, fc: &FCtx| {
             let p = eng.pred(fc, t)?;
             Ok::<usize, Fail>(p.map_or(n, |p| p.selection().rows_read()))
         };
-        let (under, without) = (left(self, base)?, left(self, &other)?);
-        Ok(under.saturating_mul(2) < without)
+        let (fewer, all) = (left(self, fewer)?, left(self, all)?);
+        Ok(fewer.saturating_mul(2) < all)
     }
 
     /// Whether the plain `agg(c)` by month is worth adding up from a scan of every day by `cols`: not when

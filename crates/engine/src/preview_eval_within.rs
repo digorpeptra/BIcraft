@@ -1,5 +1,5 @@
-//! The rows of each cell in the order of a column (`docs/dev/storage-engine.md`, "The rows of a cell in
-//! order"; G643): the next call of the same person, the last report of each task.
+//! The rows of each cell in the order of a column (`docs/dev/engine.md`, "Ranks and places in a group"; G643): the
+//! next call of the same person, the last report of each task.
 //! Role: evaluate measure cell (fast-path)
 //!
 //! `CALCULATE(MIN(Stay[Admitted]), ALLEXCEPT(Stay, Stay[Patient]), Stay[Admitted] > Out)`, `Out` a value of
@@ -722,8 +722,8 @@ impl Engine<'_, '_> {
         Ok(Node::Within(w, own))
     }
 
-    /// The value of every cell at once, when each reads rows of its own (`docs/dev/storage-engine.md`, "Rows
-    /// beside a value of their group"): the limits of each cell are computed first, one pass over the rows
+    /// The value of every cell at once, when each reads rows of its own (`docs/dev/engine.md`, "Ranks and places in
+    /// a group"): the limits of each cell are computed first, one pass over the rows
     /// keeps those within the limits of their cell, and the aggregation reads these. For a column of many
     /// values: the groups of every cell and value would be about as many as the rows. `None`: two
     /// cells read the same rows, or the groups are few.

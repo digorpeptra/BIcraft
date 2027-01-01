@@ -1,4 +1,4 @@
-//! What the rest of the product asks of the plan by blocks (`docs/dev/batch-evaluation.md`, "Who asks"): the rows of a
+//! What the rest of the product asks of the plan by blocks (`docs/dev/engine.md`, "Who asks the engine"): the rows of a
 //! calculated table, the value of an expression in rows of a table (a calculated column, a role's filter), the values of a
 //! visual's fields in its cells. `None`: the evaluator answers, as for a query.
 //!

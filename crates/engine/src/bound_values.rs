@@ -1,4 +1,4 @@
-//! Measure-bound visual properties (`docs/dev/view-snapshot.md`, "Bound values"): the dynamic values
+//! Measure-bound visual properties (`docs/dev/interface.md`, "Values bound to a measure"): the dynamic values
 //! of text box runs, a button's text and fill, a visual's title and subtitle, the conditional
 //! (fx) destination and tooltip of a button's, image's or shape's action. Desktop evaluates
 //! each measure in the visual's filter context (report, page and visual filters, slicers) without

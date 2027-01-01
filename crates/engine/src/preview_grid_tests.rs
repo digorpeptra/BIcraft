@@ -323,7 +323,7 @@ fn old_and_new(make: &dyn Fn() -> Session) -> (Visuals, Visuals) {
 
 /// Whether `a` and `b` are the same JSON, numbers within a relative 1e-12: real-number sums
 /// differ in their last digits with the order rows are added in (the storage engine adds them in
-/// parallel, with compensated sums: `docs/dev/storage-engine.md`).
+/// parallel, with compensated sums: `docs/dev/engine.md`, "Sums of doubles").
 fn same(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => match (x.as_f64(), y.as_f64()) {

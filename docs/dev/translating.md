@@ -152,7 +152,7 @@ the plural forms the language counts with. The tag is
 [BCP 47](https://www.rfc-editor.org/info/bcp47): the language alone when one file serves every
 country, a region (`pt-BR`) or a script (`zh-Hans`) when it does not. The app offers the language once its
 file holds a translation. The letters of Japanese, Chinese, Korean and Thai come from a font of the system,
-or of the server in the browser; without one the app speaks English ([gaps.md](../gaps.md), G258).
+or of the server in the browser; without one the app speaks English ([gaps-done.md](../history/gaps-done.md), G258).
 Arabic, Hebrew, Persian and Urdu can be translated now but are not offered yet: the app's
 window is not laid out from right to left (G257).
 

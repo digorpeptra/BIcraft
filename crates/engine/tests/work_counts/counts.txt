@@ -1,4 +1,4 @@
-# What each question costs the DAX evaluator (docs/dev/ci.md, "The engine's work, counted"). The test
+# What each question costs the DAX evaluator (docs/dev/checks.md, "The engine's work, counted"). The test
 # `work_counts` fails when a question costs over a tenth more than here; `cargo xtask work-counts --accept`
 # writes what they cost now. A question is added by its two lines, without counts, then that command.
 

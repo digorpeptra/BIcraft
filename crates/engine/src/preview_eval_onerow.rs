@@ -1,5 +1,5 @@
 //! The filters one row of a table makes (context transition), without a flag for each row of the
-//! table (`docs/dev/storage-engine.md`, "A row as a filter"; G643).
+//! table (`docs/dev/engine.md`, "Measures computed for all the cells"; G643).
 //! Role: evaluate filter row
 //!
 //! `SUMX(Lot, [Stock] * Lot[Unit Cost])` turns each lot into filters: on every column of the lots,

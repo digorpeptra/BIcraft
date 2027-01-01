@@ -277,7 +277,7 @@ struct RunIn {
     url: Option<String>,
 }
 
-struct ParaIn {
+pub(crate) struct ParaIn {
     align: Option<&'static str>,
     list: Option<&'static str>,
     runs: Vec<RunIn>,
@@ -543,7 +543,7 @@ fn paragraphs_param(
     }
 }
 
-fn set_text(v: &mut Visual, paras: &[ParaIn]) -> Result<(usize, usize), String> {
+pub(crate) fn set_text(v: &mut Visual, paras: &[ParaIn]) -> Result<(usize, usize), String> {
     let (paragraphs, values) = write_paragraphs(paras);
     let n_values = values.len();
     let general = object_list(v, "objects", "general")?;
@@ -559,6 +559,15 @@ fn set_text(v: &mut Visual, paras: &[ParaIn]) -> Result<(usize, usize), String> 
         objects.insert("values".into(), Value::Array(values));
     }
     Ok((paras.len(), n_values))
+}
+
+/// The paragraphs `value` gives a text box, checked as `textbox.set`'s.
+pub(crate) fn paragraphs_of(
+    s: &Session,
+    value: &Value,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<ParaIn>, String> {
+    parse_paragraphs(s, value, warnings)
 }
 
 /// `textbox.add {page, x?, y?, width?, height?, paragraphs? | text?}`.
@@ -1806,6 +1815,60 @@ fn lay_mosaic(l: &mut Layer, m: &Value, (w, h): (f64, f64)) -> Result<(), String
     Ok(())
 }
 
+/// Puts as the image of a page's background the picture of the page `w` by `h` with a small motif repeated over
+/// it, as `m` says: an icon, or the image given with it; `paper`: the page's colour.
+fn lay_motif(l: &mut Layer, m: &Value, paper: &str, (w, h): (f64, f64)) -> Result<(), String> {
+    const WHAT: &str = "`background_motif` is {icon?, size?, gap?, rows?: bricks|straight, turn?, ink?: auto|white|dark|lighter|darker|own, color?: #RRGGBB, strength?}, or the name of an icon";
+    let m = match m {
+        Value::String(name) => &json!({"icon": name}),
+        m => m,
+    };
+    let mut set = m.as_object().cloned().ok_or(WHAT)?;
+    let icon = set.shift_remove("icon");
+    for (key, x) in &set {
+        let name = bicraft_render::motif::setting_of(key);
+        let good = !matches!(key.as_str(), "s" | "where")
+            && bicraft_render::identity::KEYS
+                .iter()
+                .find(|k| k.section == "ground" && k.key == name)
+                .is_some_and(|k| bicraft_render::identity::checked(x, k.kind).is_some());
+        if !good {
+            return Err(format!("{WHAT} (`{}` is not)", clip(key, 40)));
+        }
+    }
+    let art = match &icon {
+        Some(Value::String(n)) => crate::icons::icon_named(n)?
+            .outline()
+            .ok_or_else(|| format!("the icon `{}` has no drawing", clip(n, 60)))?,
+        Some(_) => return Err(WHAT.into()),
+        None => String::new(),
+    };
+    let given = l.image.take().flatten();
+    if art.is_empty() == given.is_none() {
+        return Err(
+            "`background_motif` repeats an icon (`icon`) or the image given in `background_image_path` or \
+             `background_image`: one of the two"
+                .into(),
+        );
+    }
+    let bytes = given.as_ref().map(|i| i.bytes.as_slice());
+    // (a page is large: larger and further apart than over a visual)
+    for (key, n) in [("size", 28), ("gap", 56)] {
+        set.entry(key).or_insert(json!(n));
+    }
+    let picture = bicraft_render::motif::picture("ground", &art, bytes, &Value::Object(set), paper, (w, h))?;
+    l.image = Some(Some(ImageIn {
+        bytes: picture,
+        mime: "image/png",
+        ext: "png",
+        width: w,
+        height: h,
+        name: given.map_or_else(|| "motif.png".into(), |i| i.name),
+    }));
+    l.scaling = scaling_param(&json!({"s": "fit"}), "s")?;
+    Ok(())
+}
+
 /// `page.format {page, background_*?, wallpaper_*?, size?, width?, height?, vertical_alignment?}`.
 pub(crate) fn page_format(s: &mut Session, p: &Value) -> Result<Value, String> {
     let mut allowed = vec!["page", "size", "width", "height", "vertical_alignment"];
@@ -1816,6 +1879,7 @@ pub(crate) fn page_format(s: &mut Session, p: &Value) -> Result<Value, String> {
         "background_image_path",
         "background_scaling",
         "background_mosaic",
+        "background_motif",
         "wallpaper_color",
         "wallpaper_transparency",
         "wallpaper_image",
@@ -1866,12 +1930,20 @@ pub(crate) fn page_format(s: &mut Session, p: &Value) -> Result<Value, String> {
     };
     let nothing = dims.is_none()
         && valign.is_none()
-        && p.get("background_mosaic").is_none_or(Value::is_null)
+        && ["background_mosaic", "background_motif"]
+            .iter()
+            .all(|k| p.get(*k).is_none_or(Value::is_null))
         && layers.iter().all(|l| {
             l.color.is_none() && l.transparency.is_none() && l.image.is_none() && l.scaling.is_none()
         });
     if nothing {
         return Err("page.format needs something to change (background_*, wallpaper_*, size, width, height, vertical_alignment)".into());
+    }
+    if ["background_mosaic", "background_motif"]
+        .iter()
+        .all(|k| p.get(*k).is_some_and(|m| !m.is_null()))
+    {
+        return Err("give `background_mosaic` or `background_motif`, not both".into());
     }
     let (_, r) = parts(s)?;
     let pi = page_index(r, key)?;
@@ -1881,6 +1953,25 @@ pub(crate) fn page_format(s: &mut Session, p: &Value) -> Result<Value, String> {
         let size = (w.unwrap_or(page.width), h.unwrap_or(page.height));
         let [ground, _] = &mut layers;
         lay_mosaic(ground, m, size)?;
+    }
+    if let Some(m) = p.get("background_motif").filter(|m| !m.is_null()) {
+        let page = r.pages.get(pi).ok_or("internal: page index out of range")?;
+        let (w, h) = dims.unwrap_or((None, None));
+        let size = (w.unwrap_or(page.width), h.unwrap_or(page.height));
+        let [ground, _] = &mut layers;
+        let paper = match &ground.color {
+            Some(Some(c)) if bicraft_render::bvis::is_color(c) => c.clone(),
+            _ => {
+                let theme = crate::theme::resolve(r);
+                let c = crate::theme::page_background(page, theme.as_ref());
+                let c = c.get("color").and_then(Value::as_str).unwrap_or("");
+                Some(c)
+                    .filter(|c| bicraft_render::bvis::is_color(c))
+                    .unwrap_or("#FFFFFF")
+                    .to_string()
+            }
+        };
+        lay_motif(ground, m, &paper, size)?;
     }
     // (only a new or dropped image reaches further than the page: its file and its registration)
     let whole = layers.iter().any(|l| l.image.is_some()).then(|| r.clone());

@@ -19,7 +19,7 @@ download a file, import it, and the visual joins the others in the Visualization
 | [BIcraft Marimekko](#bicraft-marimekko) | Shows two shares at once: each column is as wide as its part of the total and is split by a second column. |
 | [BIcraft Calendar Heatmap](#bicraft-calendar-heatmap) | Colours each day of the year by its value, so busy days, quiet weeks and seasons stand out. |
 | [BIcraft Sankey](#bicraft-sankey) | Shows how amounts flow from one step to the next, with ribbons as wide as the amount. |
-| [BIcraft Scatter+](#bicraft-scatter) | Compares two measures for many items, up to 10,000 points, and shows density when the points are too many to tell apart. |
+| [BIcraft Scatter+](#bicraft-scatter) | Compares two measures for many items: a point each up to 10,000, and a heat map of more, however many they are. |
 | [BIcraft Line / Area+](#bicraft-line--area) | Draws values over time as lines or areas, with limits, a forecast part and the names at the end of the lines. |
 | [BIcraft Waterfall+](#bicraft-waterfall) | Explains how a total is reached, step by step, with subtotals and a target. |
 | [BIcraft Gauge / KPI+](#bicraft-gauge--kpi) | Shows one key figure against its target, as a dial, a bar or a card with its trend. |
@@ -72,6 +72,19 @@ theme holds: colours, fonts and background.
 
 **Format › Lay out by hand** moves and sizes a visual's title, legend and chart, with the mouse, a finger or the arrows; the Format pane
 takes exact numbers. **Same chart zone** lines up the axes of the charts you selected.
+## A small motif on a colour
+
+Keep plain colours and let a small icon, or your logo, come back over them: a sun on Solar, a cup on Coffee.
+
+![A ring whose parts have a wind turbine, a sun, a drop and a flame, columns with a logo and a Marimekko with a cup, a leaf and a slice of cake](images/visuals/motifs.png)
+
+1. Select the visual, then **Format › Visual › Fill**, and choose **Small motif on the color** as the fill.
+2. Beside **Motifs**, choose an icon, or a file for your logo; **+** adds one for the next colour. **One for each value** finds an icon by the words of your values.
+3. Set the size, the space, the rows and the turn if you wish. The ink is the one that reads best on each colour, and just strong enough to be seen; you can
+   choose white, dark, a lighter or a darker tone, or a colour of yours, and its strength.
+
+**Background and lines** has the same settings for the ground of the visual, or of its chart alone. A motif stops around the figures written in a mark, and every name keeps its contrast.
+[Every setting](formats/visual-identity.md#a-small-motif-on-a-colour).
 
 ## Add one to a report
 
@@ -348,7 +361,7 @@ Shows how amounts flow from one step to the next, with ribbons as wide as the am
 
 ## BIcraft Scatter+
 
-Compares two measures for many items, up to 10,000 points, and shows density when the points are too many to tell apart.
+Compares two measures for many items: a point each up to 10,000, and a heat map of more, however many they are.
 
 ![BIcraft Scatter+: “Rain keeps a third of the riders at home”. A dot for each day of the year: rides and temperature](images/visuals/BIcraft-ScatterPlus.png)
 
@@ -365,7 +378,11 @@ Compares two measures for many items, up to 10,000 points, and shows density whe
 | Y thresholds | measure | where they are cut up the chart, one number for the whole chart (optional) |
 | Tooltips | measure | more values in the tooltip (optional) |
 
-**Main options:** density view with the scale of its colours, histograms or boxes along the axes, trend line, four named quadrants, zones coloured by thresholds, labels on the top points.
+**Main options:** points or a heat map with the scale of its colours, histograms or boxes along the axes, trend line, four named quadrants, zones coloured by thresholds, labels on the top points.
+
+**Many points:** past 10,000 the chart turns into a heat map by itself, since more points cannot be told apart. Each cell says how many points it holds and where they are; click it to select them all. Points far from the others stay points, so that you still see them.
+**Show the points**, under the chart, draws them one by one until you close the report; Format › Drawing keeps that choice, or the heat map, for good. Averages, thresholds, shares and the trend line are always those of every point.
+Power BI's own scatter chart does the same in BIcraft, where its Points card has the same choice. In Power BI, the visual is given 30,000 points at most, and says so when there are more.
 
 **Zones by thresholds:** switch on Threshold zones, then give up to four thresholds on each axis: a value, the average, the median, a percentile or a measure. Each zone has its colour, its name and its share of the points; click a name to select them.
 

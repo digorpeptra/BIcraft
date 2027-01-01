@@ -1,6 +1,7 @@
 //! What each cargo-fuzz target does with its input. The stable-Rust smoke tests
 //! (`crates/*/tests/fuzz_smoke.rs`) run the same logic and the same input encodings, so a
-//! reproducer found here replays there with `BICRAFT_FUZZ_REPLAY=<file>` (see docs/dev/fuzzing.md).
+//! reproducer found here replays there with `BICRAFT_FUZZ_REPLAY=<file>` (see docs/dev/checks.md, "The cargo-fuzz
+//! targets").
 //!
 //! Every function must return normally for every input: a panic, a timeout or an out-of-memory
 //! is a finding.

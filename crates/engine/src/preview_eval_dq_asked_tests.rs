@@ -6,6 +6,7 @@
 
 use super::super::super::batch::{by_evaluator, by_plan, own_types};
 use super::*;
+use crate::LiveFor;
 
 /// Statements and rows.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -587,6 +588,66 @@ fn rows_older_than_the_session_allows_are_read_again() {
         std::thread::sleep(std::time::Duration::from_millis(1_100));
         assert_eq!(sales_of(&mut p.dq, plan).unwrap().0, json!(312), "plan {plan}");
     }
+}
+
+/// A page that asks its sources again, and an age the report keeps: each is over by itself for the page's reader or by the next
+/// question, the session's own age wins over the report's, and what was only read again is no edit.
+#[test]
+fn a_page_and_a_report_say_how_fresh_their_live_values_are() {
+    let fake = Server::fake();
+    let past = || std::thread::sleep(std::time::Duration::from_millis(1_100));
+    let mut p = over(&fake, &sold(100).0);
+    let s = &mut p.dq;
+    if s.report.as_ref().is_none_or(|r| r.pages.is_empty()) {
+        run(s, "page.add", json!({"display_name": "Main"}));
+    }
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    run(s, "report.live_refresh", json!({"page": page, "seconds": 1}));
+    // (nothing was asked yet: nothing is old)
+    assert_eq!(s.live_holds(LiveFor::Window), None);
+    assert_eq!(sales_of(s, true).unwrap().0, json!(112));
+    assert!(!s.live_holds(LiveFor::Window).unwrap().is_zero());
+    assert!(!s.renew_live(LiveFor::Window));
+    fake.write(&p.typed, &sold(200).0);
+    past();
+    // a question does not look at the page's interval: the page's reader does
+    assert_eq!(sales_of(s, true).unwrap().0, json!(112));
+    assert!(!s.renew_live(LiveFor::Question));
+    let read = s.revision;
+    assert!(s.live_holds(LiveFor::Window).unwrap().is_zero() && s.renew_live(LiveFor::Window));
+    assert!(s.revision > read && s.same_edits(read));
+    assert_eq!(sales_of(s, true).unwrap().0, json!(212));
+    past();
+    assert!(s.renew_live(LiveFor::Window) && s.same_edits(read));
+    run(s, "report.live_refresh", json!({"page": page, "seconds": 0}));
+    assert!(!s.same_edits(read), "an edit");
+    assert_eq!(sales_of(s, true).unwrap().0, json!(212));
+    past();
+    assert_eq!(s.live_holds(LiveFor::Window), None);
+    // the report's own age, by the next question
+    run(s, "report.live_refresh", json!({"seconds": 1}));
+    fake.write(&p.typed, &sold(300).0);
+    past();
+    assert_eq!(sales_of(s, true).unwrap().0, json!(312));
+    let own = json!({"allow_connectors": ["postgresql"], "max_age_seconds": 0});
+    assert_eq!(run(s, "view.set_direct_query", own)["max_age_seconds"], 0);
+    assert_eq!(sales_of(s, true).unwrap().0, json!(312));
+    fake.write(&p.typed, &sold(400).0);
+    past();
+    assert_eq!(sales_of(s, true).unwrap().0, json!(312));
+}
+
+/// What a source refused to who had not signed in yet is asked again once the sign-in in the browser has ended.
+#[test]
+fn a_sign_in_that_ends_reads_the_sources_again() {
+    let fake = Server::fake();
+    let mut p = over(&fake, &sold(100).0);
+    assert_eq!(sales_of(&mut p.dq, true).unwrap().0, json!(112));
+    fake.write(&p.typed, &sold(200).0);
+    p.dq.sign_ins.end_one("https://example.org");
+    assert_eq!(p.dq.live_holds(LiveFor::Window), Some(std::time::Duration::ZERO));
+    assert_eq!(sales_of(&mut p.dq, true).unwrap().0, json!(212));
+    assert_eq!(p.dq.live_holds(LiveFor::Window), None);
 }
 
 /// The stock is of a product that the filter leaves at the source: read as a stock of no product, it gave the

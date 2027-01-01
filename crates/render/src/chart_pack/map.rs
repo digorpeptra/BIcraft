@@ -2399,8 +2399,8 @@ pub(super) fn region(cv: &mut crate::canvas::Canvas, out: &Out, ctx: &crate::dat
     use crate::hits::HitShape;
     let Some(v) = &out.view else { return };
     let [x, y, ..] = v.area.map(|n| n as f32);
-    if let Some(words) = crate::maps::details_missing(ctx.own_lang.starts_with("fr")) {
-        let t = crate::canvas::Text::new(words, crate::charts::font(ctx, 11.0), ctx.fg2);
+    if let Some(words) = crate::maps::details_missing(ctx) {
+        let t = crate::canvas::Text::new(&words, crate::charts::font(ctx, 11.0), ctx.fg2);
         cv.text(ctx.fonts, &t, x + 8.0, y + 12.0);
     }
     if ctx.ix.in_panel() {

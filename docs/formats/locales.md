@@ -131,7 +131,7 @@ BIcraft's choices, which only Desktop can confirm:
   default of ar-SA, which Power Query's date functions follow when they are given a `Format`
   ([data-sources.md](data-sources.md)). `FORMAT` of Desktop writes a Saudi date with its Gregorian year (2026-12-28).
 - CLDR's invisible direction marks are left out, or a text written would not be read back: the renderer orders
-  signs and amounts itself ([render.md](../dev/render.md#text-written-from-right-to-left-2026-12-22)). The one kept is
+  signs and amounts itself ([render.md](../dev/render.md#text-written-from-right-to-left)). The one kept is
   before `₪`, which no letter tells to read from the right.
 
 **Reading `٢٦`, `١٬٦٣٤٫٣٢` and `٠٣/٠١/٢٠٢٥`.** `table.import` with a CSV file takes the digits of Arabic, Persian and
@@ -407,7 +407,7 @@ drawing of these formats in cells and tooltips is not checked yet. The HTML view
 ## UI phrases
 
 The text BIcraft generates for a visual in the session's UI language (auto titles, implicit-measure
-names, "(Blank)", "Total", slicer texts; `crates/engine/src/ui_lang.rs`, `docs/dev/view-snapshot.md`
+names, "(Blank)", "Total", slicer texts; `crates/engine/src/ui_lang.rs`, `docs/dev/interface.md`
 "UI language") is drawn by the viewer, the renderer and the PDF export, never written into a Power BI file. The English
 and French phrases were compared with what Desktop shows. The German, Spanish, Italian, Dutch,
 Portuguese, Japanese and Simplified Chinese phrases are BIcraft's own translations, made from the meaning of the

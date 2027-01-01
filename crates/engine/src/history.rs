@@ -7,7 +7,7 @@
 //! `Arc` snapshot with an id; consecutive steps that leave a part alone share the same `Arc`, so
 //! a report-only edit costs no model copy and vice versa. Around every mutating command the live
 //! part is compared with the last snapshot (`PartialEq`, no allocation) and kept only when it
-//! changed: the model whole, the report's changed pages, bookmarks and resources, the others shared
+//! changed: the changed tables, measures, pages, bookmarks and resources, the others shared
 //! with the step before ([`crate::history_parts`]). The newest snapshot (`current`) mirrors the
 //! live session, which is one extra copy of the model and the report while history is enabled.
 //! Read-only commands cost nothing.
@@ -58,7 +58,7 @@ use serde_json::{Value, json};
 
 use crate::call_scope::author_now;
 use crate::history_merge;
-use crate::history_parts::{Part, Piece};
+use crate::history_parts::{KeptModel, Part};
 use crate::params::{allow, opt_bool};
 use crate::{Session, Source, find_command, is_mutating, now_ms};
 
@@ -234,6 +234,8 @@ struct Entry {
     at_ms: u64,
     /// Who made the step, where several people edit the session ([`crate::author`]).
     author: Author,
+    /// The session's revision when the step was made, undone or made again last.
+    revision: u64,
     /// The session before and after the step.
     before: State,
     after: State,
@@ -300,6 +302,8 @@ pub(crate) struct History {
     /// The models the last refresh gave new partitions, by the id of the model they stand for: the
     /// state [`before`] saw takes its own in [`after`].
     repartitioned: HashMap<u64, Snap<SemanticModel>>,
+    /// The command that runs goes on with the paste before it ([`join_paste`]).
+    joins: bool,
     /// The numbers the PBIX gave the objects its saves removed: an undo puts them back in their places.
     former: Arc<bicraft_pbix::FormerIds>,
 }
@@ -329,7 +333,7 @@ struct Rows {
     /// The id of those in the file, as last opened or saved.
     file: u64,
     /// The model the open package holds, while it is known.
-    model: Option<Arc<Piece<SemanticModel>>>,
+    model: Option<Arc<KeptModel>>,
     /// Those of earlier saves, by id.
     kept: BTreeMap<u64, Arc<Kept>>,
 }
@@ -338,7 +342,7 @@ struct Rows {
 #[derive(Debug, Clone)]
 struct Kept {
     part: bicraft_opc::Part,
-    model: Option<Arc<Piece<SemanticModel>>>,
+    model: Option<Arc<KeptModel>>,
 }
 
 impl History {
@@ -407,6 +411,7 @@ impl Default for History {
             shared: false,
             tx: None,
             repartitioned: HashMap::new(),
+            joins: false,
             former: Arc::default(),
         }
     }
@@ -421,6 +426,24 @@ impl History {
         self.redo.retain(|e| e.author != entry.author);
         self.undo.push_back(entry);
         self.trim();
+    }
+
+    /// Makes one step of the last one and the paste before it ([`join_paste`]).
+    fn join(&mut self) {
+        let Some(last) = self.undo.pop_back() else { return };
+        match self.undo.back_mut() {
+            Some(paste)
+                if paste.commands.first().is_some_and(|c| c == "visual.paste")
+                    && paste.author == last.author
+                    && paste.after.same(&last.before) =>
+            {
+                paste.commands.extend(last.commands);
+                paste.after = last.after;
+                paste.at_ms = last.at_ms;
+                paste.revision = last.revision;
+            }
+            _ => self.undo.push_back(last),
+        }
     }
 
     /// Estimated bytes held by snapshots (what several share counted once).
@@ -564,7 +587,7 @@ fn sync(s: &mut Session) -> State {
     }
     if !s.dirty {
         h.saved.model = Some(state.model.id);
-        h.rows.model = state.model.value.as_deref().cloned();
+        h.rows.model = state.model.value.clone();
         h.saved.diagram = state.diagram.clone();
         h.saved.editor = state.editor.clone();
     } else if h.saved.model == Some(state.model.id)
@@ -651,7 +674,7 @@ fn data_model(package: &mut bicraft_opc::Package) -> Option<&mut bicraft_opc::Pa
 /// one lacks rows of the package it replaces, those are kept for the steps made over them.
 pub(crate) fn replacing(s: &mut Session, model: &SemanticModel) {
     let h = &mut s.history;
-    let same = h.rows.model.as_deref().map(Piece::get);
+    let same = h.rows.model.as_deref().map(KeptModel::get);
     if !same.is_some_and(|old| crate::preview::keeps_rows(old, model)) {
         let old = match &mut s.source {
             Some(Source::Package { package, .. }) if h.over(h.rows.now) => data_model(package),
@@ -694,7 +717,8 @@ pub(crate) fn over_the_file<T>(s: &mut Session, refresh: impl FnOnce(&mut Sessio
 pub(crate) fn refreshed(s: &mut Session, old: &SemanticModel, model: Option<&SemanticModel>) {
     let h = &mut s.history;
     h.rows.kept.clear();
-    h.rows.model = model.map(Piece::copy);
+    let before = h.rows.model.take();
+    h.rows.model = model.map(|m| Arc::new(SemanticModel::keep(before.as_deref(), m)));
     h.repartitioned.clear();
     let ranges = model.map_or_else(Vec::new, |m| NewRanges::between(old, m));
     let note = model.and_then(crate::newest_rows::noted);
@@ -732,7 +756,7 @@ pub(crate) fn refreshed(s: &mut Session, old: &SemanticModel, model: Option<&Sem
             continue;
         }
         let new = Snap {
-            value: Some(Arc::new(SemanticModel::keep(None, &m))),
+            value: Some(Arc::new(SemanticModel::keep(st.model.value.as_deref(), &m))),
             id: *next_id,
         };
         *next_id = next_id.saturating_add(1);
@@ -865,6 +889,7 @@ pub(crate) fn before(s: &mut Session, id: &str, batched: bool) -> Option<Before>
 pub(crate) fn after(s: &mut Session, id: &str, before: Option<Before>, ok: bool) {
     let Some(mut b) = before else { return };
     let new = std::mem::take(&mut s.history.repartitioned);
+    let joins = std::mem::take(&mut s.history.joins);
     if let Some(state) = &mut b.state
         && let Some(m) = new.get(&state.model.id)
     {
@@ -946,10 +971,87 @@ pub(crate) fn after(s: &mut Session, id: &str, before: Option<Before>, ok: bool)
         commands: vec![id.to_string()],
         at_ms: now_ms(),
         author: author_now(),
+        revision: s.revision,
         before: old,
         after: state,
     });
+    if joins {
+        h.join();
+    }
     note_unsaved(s);
+}
+
+/// What the caller wrote from what it had read at revision `read` (`edit`: the state it was given, and the one it made),
+/// others having edited the session since: their changes stay, the caller's is made beside them. `Err`: both changed the
+/// same thing. `None`: nobody else changed anything since.
+fn beside_others(h: &mut History, read: u64, was: &State, made: &State) -> Option<Result<State, String>> {
+    let me = author_now();
+    let mut since: Vec<(u64, State, State)> = Vec::new();
+    let undone = h.redo.iter().map(|e| (e, true));
+    for (e, undone) in h.undo.iter().map(|e| (e, false)).chain(undone) {
+        if e.author != me && e.revision >= read {
+            let (from, to) = match undone {
+                false => (e.before.clone(), e.after.clone()),
+                true => (e.after.clone(), e.before.clone()),
+            };
+            since.push((e.revision, from, to));
+        }
+    }
+    since.sort_by_key(|(at, _, _)| *at);
+    let first = since.first()?.1.clone();
+    // the session without what the others did since: what the caller had read, and what it did itself after that
+    let mut read = was.clone();
+    for (_, from, to) in since.iter().rev() {
+        read = match h.merged(to, from, &read) {
+            Ok(state) => state,
+            Err(_) => {
+                read = first;
+                break;
+            }
+        };
+    }
+    Some(h.merged(&read, made, was))
+}
+
+/// Settles an edit just made, which the caller wrote from what it had read at revision `read`, with what others did since
+/// ([`beside_others`]); the session is still to be put back when it cannot be. Whether it is another than the edit alone.
+pub(crate) fn settle(s: &mut Session, read: u64, before: &Written) -> Result<bool, String> {
+    let made = sync(s);
+    if made.same(&before.0) {
+        return Ok(false);
+    }
+    match beside_others(&mut s.history, read, &before.0, &made) {
+        None => Ok(false),
+        Some(Ok(state)) if state.same(&made) => Ok(false),
+        Some(Ok(state)) => {
+            restore(s, &state);
+            recompute_flags(s, &state);
+            Ok(true)
+        }
+        Some(Err(why)) => Err(format!("nothing was changed, read it again: {why}")),
+    }
+}
+
+/// The session before an edit that [`settle`] looks at.
+pub(crate) struct Written(State);
+
+/// [`Written`], now; `None` inside a batch, which is settled whole.
+pub(crate) fn written_from(s: &mut Session) -> Option<Written> {
+    s.history.tx.is_none().then(|| Written(sync(s)))
+}
+
+/// The parameter any command takes: the revision whose content its caller wrote the new one from ([`settle`]).
+pub(crate) const READ_REVISION: &str = "read_revision";
+
+/// [`READ_REVISION`] of a command's parameters.
+pub(crate) fn read_revision(params: &Value) -> Option<u64> {
+    params.get(READ_REVISION)?.as_u64()
+}
+
+/// Asks that the step of the command that runs be one with the paste before it, when that is the
+/// caller's last step: the fields chosen for a visual just pasted are undone with it.
+pub(crate) fn join_paste(s: &mut Session) {
+    s.history.joins = s.history.tx.is_none();
 }
 
 /// The caller changed the session: its edits are not saved, unless what it did left nothing to.
@@ -1059,6 +1161,7 @@ fn move_steps(s: &mut Session, p: &Value, undo: bool) -> Result<Value, String> {
             kept = Some((h.undo.clone(), h.redo.clone()));
         }
         moved.push(e.describe());
+        e.revision = s.revision;
         if undo {
             e.after = left;
             h.undo.remove(at);
@@ -1150,7 +1253,7 @@ pub(crate) fn take_in(
     s.disk = fresh.disk.take();
     crate::dax_queries::put(s, tabs);
     let h = &mut s.history;
-    h.rows.model = theirs.model.value.as_deref().cloned();
+    h.rows.model = theirs.model.value.clone();
     theirs.rows = h.rows.now;
     merged.rows = h.rows.now;
     h.saved = Saved {
@@ -1183,6 +1286,7 @@ pub(crate) fn take_in(
             commands: vec!["file.take_changes".into()],
             at_ms: now_ms(),
             author: Some(OTHER_PROGRAM.into()),
+            revision: s.revision,
             before: mine,
             after: merged,
         });
@@ -1271,11 +1375,11 @@ impl History {
         };
         let held = |id: u64| {
             if id == rows.now {
-                rows.model.as_deref().map(Piece::get)
+                rows.model.as_deref().map(KeptModel::get)
             } else {
                 rows.kept
                     .get(&id)
-                    .and_then(|k| k.model.as_deref().map(Piece::get))
+                    .and_then(|k| k.model.as_deref().map(KeptModel::get))
             }
         };
         [cur, rows.now]
@@ -1375,8 +1479,13 @@ pub(crate) fn edit_history(s: &Session, p: &Value) -> Result<Value, String> {
 
 /// The model as the open file has it, while the session's has unsaved edits (`None`: it has none, or
 /// what the file has is not known, as when the history is disabled).
-pub(crate) fn saved_model(s: &Session) -> Option<Arc<Piece<SemanticModel>>> {
+pub(crate) fn saved_model(s: &Session) -> Option<Arc<KeptModel>> {
     s.history.rows.model.clone().filter(|_| s.dirty)
+}
+
+/// What tells one state of the report from another; `None`: the history is off.
+pub(crate) fn report_state(s: &Session) -> Option<u64> {
+    s.history.current.as_ref().map(|c| c.report.id)
 }
 
 /// The last history entry number handed out: entries up to it predate a journal started now.
@@ -1424,6 +1533,8 @@ impl Session {
             return self.batch(steps);
         }
         let _within = self.within_limits(steps.iter().map(|(id, _)| id.as_str()));
+        let read = steps.iter().filter_map(|(_, p)| read_revision(p)).min();
+        let written = read.and_then(|_| written_from(self));
         begin(self);
         crate::recovery::tx_begin(self);
         let mut out = Vec::with_capacity(steps.len());
@@ -1434,6 +1545,16 @@ impl Session {
                     rollback(self);
                     crate::recovery::tx_rollback(self);
                     return Err((i, e, out));
+                }
+            }
+        }
+        if let (Some(read), Some(written)) = (read, written) {
+            match settle(self, read, &written) {
+                Ok(merged) => crate::recovery::tx_merged(self, merged),
+                Err(e) => {
+                    rollback(self);
+                    crate::recovery::tx_rollback(self);
+                    return Err((steps.len().saturating_sub(1), e, Vec::new()));
                 }
             }
         }
@@ -1509,6 +1630,67 @@ impl Session {
             crate::recovery::tx_rollback(self);
         }
         done
+    }
+}
+
+/// The unsaved edits of a session over the file it has open, for another session of that file ([`Session::beside`]).
+pub struct Edits {
+    model: Option<SemanticModel>,
+    report: Option<Report>,
+    model_error: Option<String>,
+    report_error: Option<String>,
+    diagram: Option<String>,
+    editor: Option<String>,
+    dirty: bool,
+    report_dirty: bool,
+    revision: u64,
+    /// The DAX query and the TMDL script tabs.
+    tabs: [crate::dax_queries::State; 2],
+}
+
+impl Session {
+    /// Whether the file and [`Session::unsaved_edits`] make this session again: it reads no row that is in neither, and asks no
+    /// source.
+    pub fn can_be_beside(&self) -> bool {
+        self.source.is_some()
+            && self.read_rows.fetched.is_empty()
+            && !self.queries_live()
+            && self.history.rows.now == self.history.rows.file
+            && !in_batch(self)
+    }
+
+    /// The unsaved edits, when [`Session::can_be_beside`].
+    pub fn unsaved_edits(&self) -> Option<Edits> {
+        self.can_be_beside().then(|| Edits {
+            model: self.model.clone(),
+            report: self.report.clone(),
+            model_error: self.model_error.clone(),
+            report_error: self.report_error.clone(),
+            diagram: self.diagram_layout.clone(),
+            editor: self.editor_settings.clone(),
+            dirty: self.dirty,
+            report_dirty: self.report_dirty,
+            revision: self.revision,
+            tabs: [self.dax_queries.clone(), self.tmdl_scripts.clone()],
+        })
+    }
+
+    /// This session, which has just opened the file, with `edits` made to it: it answers as the one they come from, which
+    /// goes on by itself. It is for questions: nothing is saved nor undone in it.
+    pub fn beside(mut self, edits: Edits) -> Self {
+        self.model = edits.model;
+        self.report = edits.report;
+        self.model_error = edits.model_error;
+        self.report_error = edits.report_error;
+        self.diagram_layout = edits.diagram;
+        self.editor_settings = edits.editor;
+        self.dirty = edits.dirty;
+        self.report_dirty = edits.report_dirty;
+        [self.dax_queries, self.tmdl_scripts] = edits.tabs;
+        // (the revision says what it shows; one of the opening itself is no other session's)
+        self.revision = edits.revision;
+        self.preview.revised();
+        self
     }
 }
 
@@ -1624,6 +1806,7 @@ fn keep_step(s: &mut Session) {
         commands: tx.commands,
         at_ms: now_ms(),
         author: author_now(),
+        revision: s.revision,
         before: tx.undo_base,
         after: state,
     });
@@ -1653,7 +1836,62 @@ mod tests {
             assert!(bytes > Some(0), "the history still knows its size");
             MEASURED.with(std::cell::Cell::get) - before
         };
-        assert_eq!(measured(40), measured(2));
+        // (once each table)
+        assert_eq!(measured(40) - measured(2), 38);
+    }
+
+    /// An edit of a measure copies that measure, whatever the model holds, and an undo gives back the same model.
+    #[test]
+    fn an_edit_of_a_measure_copies_that_measure_only() {
+        let copied = |tables: usize, measures: usize| {
+            let mut s = Session::new();
+            let mut run = |id: &str, p| s.execute(id, &p).unwrap();
+            run("model.new", json!({"name": "M"}));
+            let mut batch = Vec::new();
+            for t in 0..tables {
+                batch.push(("table.add".to_string(), json!({"name": format!("T{t}")})));
+                for m in 0..measures {
+                    let p = json!({"table": format!("T{t}"), "name": format!("M{t} {m}"), "expression": "1"});
+                    batch.push(("measure.add".to_string(), p));
+                }
+            }
+            s.batch_atomic(&batch).unwrap();
+            let held = |s: &mut Session| {
+                s.execute("edit.history", &json!({})).unwrap()["bytes"]
+                    .as_u64()
+                    .unwrap()
+            };
+            let before = held(&mut s);
+            for i in 0..5 {
+                let p = json!({"table": "T1", "name": "M1 1", "expression": format!("{i} + 1")});
+                s.execute("measure.set", &p).unwrap();
+            }
+            let steps = held(&mut s) - before;
+            assert!(steps < 5 * 1_000, "five steps weigh {steps} bytes over {before}");
+            let mut run = |id: &str, p| {
+                let before = COPIED.with(std::cell::Cell::get);
+                s.execute(id, &p).unwrap();
+                (
+                    s.model.clone().unwrap(),
+                    COPIED.with(std::cell::Cell::get) - before,
+                )
+            };
+            let was = run("edit.history", json!({})).0;
+            let (_, set) = run(
+                "measure.set",
+                json!({"table": "T1", "name": "M1 0", "expression": "2"}),
+            );
+            let (_, renamed) = run("table.rename", json!({"name": "T1", "new_name": "First"}));
+            let (_, moved) = run("table.add", json!({"name": "Last"}));
+            assert_eq!(
+                run("edit.undo", json!({"steps": 3})),
+                (was, 0),
+                "nothing is copied to undo"
+            );
+            (set, renamed, moved)
+        };
+        assert_eq!(copied(2, 2), (1, 1, 1));
+        assert_eq!(copied(9, 20), (1, 1, 1));
     }
 
     /// An edit of a page keeps a copy of that page, however many pages, bookmarks and images the

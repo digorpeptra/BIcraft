@@ -214,6 +214,9 @@ impl<'s> Original<'s> {
     }
 }
 
+/// The stored model with the texts it is taken to have, and these: (table, text).
+type Restated = (Box<SemanticModel>, Vec<(String, String)>);
+
 /// A stored `DataModel` part, ready for structural writes.
 pub struct DataModelEditor<'s> {
     stored: Stored<'s>,
@@ -229,6 +232,8 @@ pub struct DataModelEditor<'s> {
     aside: Option<Arc<SetAside>>,
     /// The bytes of the new part that stay in memory all the same.
     part_held: usize,
+    /// [`DataModelEditor::with_restated`]: the stored model with the new texts, and them.
+    restated: Option<Restated>,
     /// The metadata as stored, read when first asked for: what follows asks once for each column.
     tables: OnceLock<MetadataTables>,
 }
@@ -585,6 +590,7 @@ impl<'s> DataModelEditor<'s> {
             encoded: Vec::new(),
             aside: None,
             part_held: 0,
+            restated: None,
             tables: OnceLock::new(),
         }
     }
@@ -638,8 +644,29 @@ impl<'s> DataModelEditor<'s> {
         self
     }
 
+    /// Takes the calculated tables `texts` names, by their stored names, as stored with these expressions: the
+    /// caller knows that they give the rows stored (a rename of what they read). They then keep their rows, their
+    /// numbers and their places.
+    pub fn with_restated(mut self, texts: Vec<(String, String)>) -> Self {
+        if texts.is_empty() {
+            return self;
+        }
+        let mut base = self.base().clone();
+        for (table, text) in &texts {
+            let found = base.tables.iter_mut().find(|t| t.name == *table);
+            for p in found.into_iter().flat_map(|t| &mut t.partitions) {
+                p.expression = Some(text.clone());
+            }
+        }
+        self.restated = Some((Box::new(base), texts));
+        self
+    }
+
     /// The stored model.
     pub fn base(&self) -> &SemanticModel {
+        if let Some((base, _)) = &self.restated {
+            return base;
+        }
         match &self.stored {
             Stored::Whole { base, .. } => base,
             Stored::Ranged(m) => m.base(),
@@ -875,7 +902,9 @@ impl<'s> DataModelEditor<'s> {
 
     /// The kept columns that have to be written again with the values they have, beside those of `data`:
     /// one becomes the end of a relationship whose index cannot be built over the ids it is stored with
-    /// ([`Store::needs_dictionary`]). Written with the relationship, it gets a dictionary.
+    /// ([`Store::needs_dictionary`]). Written with the relationship, it gets a dictionary. `texts`: the model takes
+    /// another language, whose order and equality every text, and every column sorted by one, follow.
+    #[allow(clippy::too_many_arguments)]
     fn encoded_again(
         &self,
         model: &SemanticModel,
@@ -883,8 +912,10 @@ impl<'s> DataModelEditor<'s> {
         data: &StructuralData,
         abf: &Original<'_>,
         sqlitedb: &[u8],
+        texts: bool,
     ) -> Result<Vec<NewColumnValues>, Error> {
-        if changes.added_relationships.is_empty()
+        if !texts
+            && changes.added_relationships.is_empty()
             && changes.replaced_tables.is_empty()
             && data.replaced_columns.is_empty()
         {
@@ -904,6 +935,22 @@ impl<'s> DataModelEditor<'s> {
                     .any(|n| is((&n.table, &n.column), t, c))
         };
         let mut found: Vec<(&String, &String)> = Vec::new();
+        for t in model.tables.iter().filter(|_| texts) {
+            // (a table without rows, as a DirectQuery one, stores no text)
+            if store.table_rows(&t.name).is_none_or(|n| n == 0) {
+                continue;
+            }
+            let is_text = |name: &str| {
+                let c = find(&t.columns, name, |c| &c.name);
+                c.is_some_and(|c| c.data_type == bicraft_model::DataType::String)
+            };
+            for c in t.columns.iter().filter(|c| !is_row_number(c)) {
+                let follows = is_text(&c.name) || c.sort_by_column.as_deref().is_some_and(is_text);
+                if follows && !written(&t.name, &c.name) {
+                    found.push((&t.name, &c.name));
+                }
+            }
+        }
         // (a column written again has every index of its relationships built again)
         loop {
             let before = found.len();
@@ -962,11 +1009,32 @@ impl<'s> DataModelEditor<'s> {
         now: Option<i64>,
     ) -> Result<Edits, Error> {
         let abf = self.stored.original()?;
-        let sqlitedb = abf.sqlitedb()?;
+        let stored = abf.sqlitedb()?;
+        let sqlitedb = match &self.restated {
+            Some((_, texts)) => {
+                let now = now.map_or_else(filetime_now, Ok)?;
+                Cow::Owned(md::restate_queries_at(stored, texts, now).map_err(metadata_error)?)
+            }
+            None => Cow::Borrowed(stored),
+        };
         let model = settled(self.base(), model);
         let model = model.as_ref();
+        // (a language without an identifier is refused with the metadata)
+        let language = model
+            .culture
+            .as_deref()
+            .filter(|c| self.base().culture.as_deref() != Some(c))
+            .and_then(|c| Some((c, bicraft_locale::lcid(c)?)));
+        let sqlitedb = match language {
+            Some((culture, lcid)) => {
+                let now = now.map_or_else(filetime_now, Ok)?;
+                Cow::Owned(md::reculture_at(&sqlitedb, culture, lcid, now).map_err(metadata_error)?)
+            }
+            None => sqlitedb,
+        };
+        let sqlitedb = sqlitedb.as_ref();
         let changes = self.changes_refreshing(model, refresh);
-        let again = self.encoded_again(model, &changes, &data, &abf, sqlitedb)?;
+        let again = self.encoded_again(model, &changes, &data, &abf, sqlitedb, language.is_some())?;
         let mut data = data;
         if !again.is_empty() {
             data.to_mut().replaced_columns.extend(again);
@@ -1087,6 +1155,7 @@ impl<'s> DataModelEditor<'s> {
             removes,
             adds,
             level: model.compatibility_level,
+            language: language.map(|(_, lcid)| lcid),
         })
     }
 }

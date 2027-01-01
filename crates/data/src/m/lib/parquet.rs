@@ -12,7 +12,7 @@ use super::table::{MANY_RECORDS, make, make_rows};
 use super::{Builtin, arg, b, conv_err};
 use crate::m::cols::{Builder, Cell, Col, Joined, Rows, put_together};
 use crate::m::decimal::Dec;
-use crate::m::eval::{Interp, TICKS_PER_DAY, TICKS_PER_MS, in_range};
+use crate::m::eval::{Interp, TICKS_PER_DAY, in_range};
 use crate::m::value::{Column, Facet, Flow, Kind, MType, Num, Record, Res, Value, err, fatal, unsupported};
 
 pub(crate) static FUNCS: &[Builtin] = &[b("Parquet.Document", 1, 2, parquet_document)];
@@ -88,13 +88,10 @@ pub(crate) fn m_value(v: bicraft_parquet::Value, t: ColumnType) -> Res<Value> {
         P::Double(x) => Value::num(x),
         P::Decimal { unscaled, scale } => Value::Number(decimal(unscaled, scale)),
         P::Date(d) => ranged(Value::Date(i64::from(d) + UNIX_DAY))?,
-        P::Time(ms) => match ms.checked_mul(TICKS_PER_MS) {
-            Some(t) => Value::Time(t),
-            None => return err("DataFormat.Error", "A Parquet time is out of range."),
-        },
-        P::Timestamp(ms) => {
+        P::Time(t) => Value::Time(t),
+        P::Timestamp(since) => {
             // (past the ticks an integer holds, far out of range: an error in its cell too)
-            let local = ms.saturating_mul(TICKS_PER_MS).saturating_add(epoch);
+            let local = since.saturating_add(epoch);
             ranged(if t == ColumnType::DateTimeZone {
                 Value::DateTimeZone(local, 0)
             } else {
@@ -259,12 +256,7 @@ fn content(v: Nested, node: &Node) -> Res<Value> {
         let Some((_, Nested::List(items))) = fields.pop() else {
             return other();
         };
-        let item = match inner.fields() {
-            // the item is the repeated group's one field, but for the names older writers gave a
-            // group that is itself the item (LogicalTypes.md of apache/parquet-format, "Lists")
-            [item] if node.kind() == NodeKind::List && !is_item(inner.name(), node.name()) => Some(item),
-            _ => None,
-        };
+        let item = item_of(node, inner);
         let items = items.into_iter().map(|v| match (item, v) {
             (Some(item), Nested::Group(mut only)) => match only.pop() {
                 Some((_, v)) => tree(v, item),
@@ -281,6 +273,22 @@ fn content(v: Nested, node: &Node) -> Res<Value> {
     Ok(Value::Record(Rc::new(Record::new(out))))
 }
 
+/// The field that is the item of `list`, whose repeated field is `inner`; `None`: `inner` is itself the item.
+pub(super) fn item_of<'n>(list: &Node, inner: &'n Node) -> Option<&'n Node> {
+    match inner.fields() {
+        // the item is the repeated group's one field, unless that repeats or the group has a name older
+        // writers gave one that is itself the item (LogicalTypes.md of apache/parquet-format, "Lists")
+        [item]
+            if list.kind() == NodeKind::List
+                && !item.is_repeated()
+                && !is_item(inner.name(), list.name()) =>
+        {
+            Some(item)
+        }
+        _ => None,
+    }
+}
+
 /// Whether the repeated group `name` of the list `list` is itself the item.
 fn is_item(name: &str, list: &str) -> bool {
     name == "array" || name.strip_suffix("_tuple") == Some(list)
@@ -293,6 +301,10 @@ fn nested(interp: &mut Interp, file: &Value, names: &[&str], rows: usize) -> Res
         Ok(r) => r,
         Err(e) => return pq_err(e),
     };
+    // a group without fields has no column of the file to say which rows hold it
+    if reader.fields().len() != names.len() {
+        return pq_err(PqError::Unsupported("a group without fields".into()));
+    }
     let mut out: Vec<Vec<Value>> = names.iter().map(|_| Vec::new()).collect();
     for i in 0..reader.groups() {
         let have = out.first().map_or(rows, Vec::len);
@@ -315,7 +327,7 @@ fn nested(interp: &mut Interp, file: &Value, names: &[&str], rows: usize) -> Res
 }
 
 /// One column of a row group as cells; `None` when a value of it has none.
-fn cells(values: &ColumnValues, ty: ColumnType) -> Option<Builder> {
+pub(super) fn cells(values: &ColumnValues, ty: ColumnType) -> Option<Builder> {
     let rows = values.rows();
     let mut out = Builder::with_capacity(rows);
     // a row's cell from the next value of the column, or a null
@@ -352,11 +364,11 @@ fn cells(values: &ColumnValues, ty: ColumnType) -> Option<Builder> {
         ColumnValues::Date { days, valid } => {
             each(&mut out, days, valid, |d| made(bicraft_parquet::Value::Date(d)))?;
         }
-        ColumnValues::Time { millis, valid } => {
-            each(&mut out, millis, valid, |t| made(bicraft_parquet::Value::Time(t)))?;
+        ColumnValues::Time { ticks, valid } => {
+            each(&mut out, ticks, valid, |t| made(bicraft_parquet::Value::Time(t)))?;
         }
-        ColumnValues::Timestamp { millis, valid } if ty != ColumnType::DateTimeZone => {
-            each(&mut out, millis, valid, |t| {
+        ColumnValues::Timestamp { ticks, valid } if ty != ColumnType::DateTimeZone => {
+            each(&mut out, ticks, valid, |t| {
                 made(bicraft_parquet::Value::Timestamp(t))
             })?;
         }

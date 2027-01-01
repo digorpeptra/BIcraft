@@ -738,6 +738,9 @@ fn a_report_that_holds_an_earlier_version_keeps_its_look() {
         doc["visual"]["version"] = json!("1.20.0.0");
         res.bytes = doc.to_string().into_bytes();
         assert_eq!(flag(&s), json!(true), "{name}");
+        // (a highlighted area parted since 2.6.0.0, by the Spec visual alone)
+        let whole = s.snapshot()["report"]["pages"][0]["visuals"][0]["whole_areas"].clone();
+        assert_eq!(whole == json!(true), name == "bicraftSpec", "{name}");
         let earlier = picture(&mut s);
         assert_ne!(now, earlier, "{name}: drawn as the earlier version draws");
         // another visual of the kind brings this build, and its look

@@ -241,6 +241,8 @@ pub(crate) struct Edits {
     pub adds: Vec<md::FileToWrite>,
     /// The compatibility level the database is raised to.
     pub level: Option<u32>,
+    /// The language (LCID) the database takes.
+    pub language: Option<u32>,
 }
 
 impl Edits {
@@ -259,8 +261,8 @@ impl Edits {
         if self.sqlitedb.as_slice() != old {
             writer.replace_metadata_sqlitedb(self.sqlitedb)?;
         }
-        if let (Some(level), Some((file, document))) = (self.level, document) {
-            writer.raise_level_of(file, document, level)?;
+        if let Some((file, document)) = document {
+            writer.change_database(file, document, self.level, self.language)?;
         }
         Ok(writer.into_backup()?)
     }

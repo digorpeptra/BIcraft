@@ -1,5 +1,5 @@
-//! Aggregations of cells that each see several values of a column (`docs/dev/batch-evaluation.md`, "Lists of
-//! values"): the days of a period, the members a filter keeps. One scan by that column and by those the cells are told by, whose
+//! Aggregations of cells that each see several values of a column (`docs/dev/engine.md`, "Lists of values"): the
+//! days of a period, the members a filter keeps. One scan by that column and by those the cells are told by, whose
 //! groups are added for each cell, exactly: differences of running totals where the sums are exact, else the groups of the list one after another.
 //!
 //! Role: aggregate column value
@@ -220,6 +220,9 @@ const FEW_LISTED: Seam = crate::preview::seam("batch::lists_store::FEW_LISTED", 
 /// together before the scan ([`Lists::stretches`]).
 const CACHED: Seam = crate::preview::seam("batch::lists_store::CACHED", 1 << 16, 8);
 
+/// Rows for each group of a scan by day from which the days nobody asked for yet are kept too.
+const DAY_GROUPS: Seam = crate::preview::seam("batch::lists_store::DAY_GROUPS", 16, 1);
+
 /// The places of an order put together where no list begins or ends between them.
 struct Stretches {
     /// The lists, their runs being of stretches: the code of each is its number, from 1 on.
@@ -407,7 +410,14 @@ impl Engine<'_, '_> {
                 continue;
             }
             if let Some(f) = self.few_listed(l, of)? {
-                fc.filters.push(f);
+                let mut fewer = fc.child();
+                fewer.filters.push(f);
+                // (each day has a group of its own, for what comes next)
+                if more.is_empty() && self.days_kept_whole(c, (l, of), &cols, (&fewer, &fc))? {
+                    read = true;
+                    continue;
+                }
+                fc = fewer;
             }
         }
         let many = cells.combos.len().max(1).saturating_mul(last.order.len()) > CACHED.get();
@@ -583,6 +593,30 @@ impl Engine<'_, '_> {
                 &|| "the least or greatest of the groups of a scan".to_string(),
                 ends.as_ref().map_or(0, |e| e.nodes.len().saturating_mul(8)),
             )?;
+            // (the values that a wide stretch holds, or their middle, from those of the stretch beside it)
+            if !exact && !carried && read > groups.len().saturating_mul(TREE.get()) {
+                let mut runs: Vec<(usize, usize)> = Vec::with_capacity(of_one.len());
+                let mut alone = true;
+                for (.., i) in of_one.iter().looking() {
+                    match runs_of(*i) {
+                        [] => runs.push((0, 0)),
+                        [r] => runs.push((place(r.0), place(r.1))),
+                        _ => alone = false,
+                    }
+                }
+                let made = match alone {
+                    true => self.held_by_runs(agg, (c, &plan.d), acc, &groups, &runs)?,
+                    false => None,
+                };
+                if let Some(made) = made {
+                    for ((.., i), v) in of_one.iter().zip(made) {
+                        if let Some(slot) = out.get_mut(*i as usize) {
+                            *slot = v;
+                        }
+                    }
+                    continue;
+                }
+            }
             let mut last_made: Option<(Run, V)> = None;
             let mut grown: Option<(Run, Total)> = None;
             for (.., i) in of_one.iter().looking() {
@@ -773,6 +807,40 @@ impl Engine<'_, '_> {
         self.total_value(&sum, agg, c, &plan.d, &plan.entry.acc)
     }
 
+    /// Whether the scan of `c` by `cols`, the last of which are the days of the lists `l`, reads every day, though the cells' lists
+    /// `of` hold a few (the last one of each month): the filter `fewer` skips hardly any row, the days make few groups, and
+    /// what is asked next over other days is then added up from them.
+    fn days_kept_whole(
+        &mut self,
+        c: ColId,
+        (l, of): (&Lists, &[u32]),
+        cols: &[ColId],
+        (fewer, all): (&FCtx, &FCtx),
+    ) -> Result<bool, Fail> {
+        // (one list for all the cells is a card's, or a filter: no other days are on their way)
+        if l.len() < 2 || !self.is_date_key(l.col) {
+            return Ok(false);
+        }
+        let mut groups = DAY_GROUPS.get();
+        for g in cols {
+            groups = groups.saturating_mul(self.col(*g)?.values.len().max(1));
+        }
+        let t = self.col_table(c)?;
+        // (a scan of these days is made for what is asked beside too)
+        Ok(groups <= self.rows(t)?
+            && self.wider_over(l, &l.together(of.iter().copied()))?.is_none()
+            && !self.spares_half(t, fewer, all)?)
+    }
+
+    /// The filter of a scan made for the values `codes` of the column of `l` and for others.
+    fn wider_over(&mut self, l: &Lists, codes: &[u32]) -> Result<Option<super::super::Filter>, Fail> {
+        let holds = |f: &&super::super::Filter| {
+            matches!(&f.kind, super::super::FKind::Codes(a) if f.cols.as_slice() == [l.col]
+                && codes.iter().all(|c| a.get(*c as usize) == Some(&true)))
+        };
+        Ok(self.store_mut()?.wider.values().find(holds).cloned())
+    }
+
     /// The filter on the values of `l` that some of the cells' lists `of` hold, when these are few: the scan reads
     /// their rows alone.
     fn few_listed(&mut self, l: &Lists, of: &[u32]) -> Result<Option<super::super::Filter>, Fail> {
@@ -780,11 +848,7 @@ impl Engine<'_, '_> {
         self.tick(l.order.len())?;
         if codes.len().saturating_mul(4) >= l.order.len() {
             // (a scan made for these lists and for others keeps their values: its groups are asked for)
-            let holds = |f: &&super::super::Filter| {
-                matches!(&f.kind, super::super::FKind::Codes(a) if f.cols.as_slice() == [l.col]
-                    && codes.iter().all(|c| a.get(*c as usize) == Some(&true)))
-            };
-            return Ok(self.store_mut()?.wider.values().find(holds).cloned());
+            return self.wider_over(l, &codes);
         }
         self.codes_filter(l.col, &codes).map(Some)
     }

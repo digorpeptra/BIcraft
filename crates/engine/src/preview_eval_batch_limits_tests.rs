@@ -19,12 +19,12 @@ use super::tests::{as_the_reference, by_blocks};
 use crate::Session;
 use crate::preview::store::{Codes, ColData, Derived};
 
-fn run(s: &mut Session, id: &str, p: serde_json::Value) {
+pub(super) fn run(s: &mut Session, id: &str, p: serde_json::Value) {
     s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
 }
 
 /// A column of the values `values` after a blank, `codes` telling which each row holds, stored as a load leaves it.
-fn column(values: impl Iterator<Item = CellValue>, codes: Vec<u32>) -> ColData {
+pub(super) fn column(values: impl Iterator<Item = CellValue>, codes: Vec<u32>) -> ColData {
     let values: Vec<CellValue> = std::iter::once(CellValue::Null).chain(values).collect();
     let plain = ColData {
         codes: Codes::Plain(codes),
@@ -38,7 +38,7 @@ fn column(values: impl Iterator<Item = CellValue>, codes: Vec<u32>) -> ColData {
 }
 
 /// `rows` codes of `n` values, none blank, in no order.
-fn drawn(r: &mut Rng, rows: usize, n: usize) -> Vec<u32> {
+pub(super) fn drawn(r: &mut Rng, rows: usize, n: usize) -> Vec<u32> {
     (0..rows).map(|_| 1 + r.below(n as u64) as u32).collect()
 }
 
@@ -467,7 +467,7 @@ fn by_members() {
     }
 }
 
-fn alike(s: &mut Session, q: &str) -> serde_json::Value {
+pub(super) fn alike(s: &mut Session, q: &str) -> serde_json::Value {
     let q = format!("EVALUATE {q}");
     let (got, why) = by_blocks(s, &q);
     assert_eq!(why, None, "{q}");

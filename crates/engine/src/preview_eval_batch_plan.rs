@@ -1,4 +1,5 @@
-//! The plan of a question evaluated by blocks (`docs/dev/batch-evaluation.md`): one translation of the parsed DAX,
+//! The plan of a question evaluated by blocks (`docs/dev/engine.md`, "Planning, then running"): one translation of
+//! the parsed DAX,
 //! names resolved, into scalars ([`X`]) and tables ([`T`]) whose operators run once for all the rows and cells
 //! that ask. What is not one of them refuses the whole question here, before any data is read.
 //!

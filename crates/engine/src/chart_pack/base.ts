@@ -30,7 +30,7 @@ import { TooltipItem, tooltipText } from "./runtime/tooltips";
 import { Unchanged } from "./runtime/unchanged";
 
 /** Most elements drawn. */
-const MAX_PRIMS = 20000;
+const MAX_PRIMS = 40000;
 
 /** A role's column of the categorical data view. */
 export interface RoleColumn {

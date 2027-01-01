@@ -209,3 +209,56 @@ require("fs").writeFileSync(process.argv[2], JSON.stringify({ gauge: [gauge(50),
         "{got}"
     );
 }
+
+/// Ten thousand points are drawn again without an element made anew; one more is a heat map of some hundreds of
+/// marks that add up to them, and a click under it draws each point.
+#[test]
+fn a_scatter_of_ten_thousand_points_is_changed_in_place_and_one_more_is_a_heat_map() {
+    if !has_node() {
+        eprintln!("note: node is not on the PATH; the marks are not counted (development check)");
+        return;
+    }
+    let script = r##"
+function l(n, f) { var out = []; for (var i = 0; i < n; i++) { out.push(f(i)); } return out; }
+function view(n, size) { return dataView([col("Name", "details", l(n, function (i) { return "p" + i; }))], [col("X", "x", l(n, function (i) { return i * 7919 % 1009; })), col("Y", "y", l(n, function (i) { return i * 104729 % 997; }))],
+  { style: { animation: false }, markers: { size: size } }); }
+function run(n) {
+  var one = made("scatter"), out = { made: [] };
+  function count(t) { return one.root.all(t).length; }
+  [3, 4].forEach(function (size) { MADE = 0; one.v.update({ dataViews: [view(n, size)], viewport: { width: 600, height: 400 }, type: 2 }); out.made.push(MADE); });
+  out.circles = count("circle"); out.cells = count("polygon");
+  out.says = one.root.all("text").map(function (e) { return e.textContent; }).filter(function (s) { return /points/.test(s); });
+  var way = one.root.all("text").filter(function (e) { return e.attrs.role === "button"; })[0];
+  if (way) { fire(way, "click", {}); out.after = count("circle");
+    out.back = one.root.all("text").filter(function (e) { return e.attrs.role === "button"; }).map(function (e) { return e.textContent; }); }
+  return out;
+}
+require("fs").writeFileSync(process.argv[2], JSON.stringify([run(10000), run(10001)]));
+"##;
+    let got = node(
+        "redraw-scatter",
+        &format!("{DOM}{PAGE}{}{script}", plugins()),
+        None,
+    );
+    let n = |i: usize, f: &str| got[i][f].as_u64().unwrap();
+    assert_eq!(
+        (n(0, "circles"), &got[0]["made"][1]),
+        (10_000, &json!(0)),
+        "{}",
+        got[0]
+    );
+    assert!(got[0]["says"].as_array().unwrap().is_empty());
+    assert!(
+        n(1, "cells") > 100 && n(1, "cells") < 2_000 && n(1, "circles") < 300,
+        "{}",
+        got[1]
+    );
+    assert_eq!(
+        got[1]["says"],
+        json!(["Show the points", "Heat map of 10,001 points"])
+    );
+    assert_eq!(
+        (n(1, "after"), &got[1]["back"]),
+        (10_001, &json!(["Show the heat map"]))
+    );
+}

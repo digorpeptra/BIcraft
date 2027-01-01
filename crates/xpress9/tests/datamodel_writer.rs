@@ -183,7 +183,7 @@ fn bad_plans_are_errors() {
     assert!(compress_with_plan(&input, &plan).is_err());
 }
 
-/// F3 (docs/dev/fuzzing.md): the sizes the chunk envelopes declare are checked against the limit
+/// F3 (docs/dev/checks.md, "What the readers cap"): the sizes the chunk envelopes declare are checked against the limit
 /// before anything is decoded, so a small part claiming a huge backup fails at once.
 #[test]
 fn declared_sizes_are_checked_before_decoding() {

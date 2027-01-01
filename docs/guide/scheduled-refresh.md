@@ -67,7 +67,20 @@ the project from the `.pbix`.
 
 A refresh reads a database or a web address only when the command names the kind of source, for example
 `--allow-connector postgresql`. The password goes in an environment variable, never in the command.
-[Refreshing data](../dev/mcp.md#refreshing-data-with-bicraft-modelrefresh) lists the kinds and their variables.
+[Credentials](../agents/mcp.md#credentials) lists the kinds and their variables.
+
+## Large tables read by periods
+
+A table with an incremental refresh policy keeps its old periods and reads the recent ones again. BIcraft applies the policy
+once you ask it to, then follows it:
+
+```sh
+bicraft-cli refresh Shop.pbix --allow-connector postgresql --apply-refresh-policy
+```
+
+In the app, **Home › Refresh** says when a policy was not applied, and its button **Apply the refresh policy** applies it. With
+*Get the latest data in real time*, Power BI asks the database for the newest rows at each question; BIcraft reads them at each
+refresh. Saving the report as another kind of file keeps the periods already read.
 
 ## With a server
 

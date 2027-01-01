@@ -21,8 +21,9 @@
 //! instead). A GroupBy-based hit reads those columns from the aggregation table, which no longer
 //! filter the detail table, so it is taken only when that table answers every part and nothing else
 //! reads the detail table. A measure also read where the detail table must answer keeps its detail
-//! expression. View as roles read the detail table (Learn: roles must filter both tables; BIcraft
-//! does not check that yet).
+//! expression. Under roles a table answers when each filter of a role that reaches the detail table reaches it too, by the
+//! keys of the same tables (Learn: roles must filter both tables), and the filters are written whole for the source
+//! (`preview_rls_groups.rs`); a query reads the detail table.
 //!
 //! A hit evaluates a copy of the model where each covered part reads the aggregation table and
 //! each covered implicit aggregation reads a hidden measure of it, on a state of its own
@@ -58,7 +59,8 @@ use parts::{Cols, Found, Measures, Names, Part, Place, Simple, add_col, edited};
 /// Prefix of the hidden measures a hit adds to the copy.
 const HIDDEN: &str = "bicraft_agg_";
 /// Why nothing hits under View as.
-const UNDER_ROLES: &str = "View as roles apply: BIcraft reads the detail table under roles";
+const UNDER_ROLES: &str = "View as roles apply, whose filters cannot be told to the source whole: the rows they keep of the detail \
+                          table are read";
 /// Why nothing hits while a calculation group rewrites every measure: what its expression reads is
 /// not among a measure's own columns.
 const UNSELECTED: &str =
@@ -941,10 +943,14 @@ pub(super) fn compute(
     applied: &Applied,
     limits: &PreviewLimits,
 ) -> Option<Value> {
-    if st.dq_model.is_some() {
+    // (the tables as the roles of the caller leave them, `preview_rls_groups.rs`)
+    let seen = st.dq_seen.clone();
+    if let Some(over) = &st.dq_model
+        && seen.as_ref().is_none_or(|x| !Arc::ptr_eq(x, over))
+    {
         return None;
     }
-    let model = s.model.as_ref()?;
+    let model = seen.as_deref().or(s.model.as_ref())?;
     let aggs = agg_tables(model);
     if aggs.is_empty() {
         return None;
@@ -984,7 +990,7 @@ pub(super) fn compute(
         Ok(x) => x,
         Err(e) => return Some(miss(st, vec![format!("the visual has {e}")])),
     };
-    if st.security.is_some() || st.user.is_some() {
+    if st.held_to_roles() || st.user.is_some() && seen.is_none() {
         return Some(miss(st, vec![UNDER_ROLES.into()]));
     }
     if applies_unselected(model) {

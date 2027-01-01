@@ -994,9 +994,7 @@ impl Conn {
             std::panic::catch_unwind(AssertUnwindSafe(|| batch.decode(&maker, row)))
                 .unwrap_or_else(|_| Err(stopped()))
         };
-        let threads = std::thread::available_parallelism()
-            .map_or(1, |n| n.get() / 2)
-            .clamp(1, 4);
+        let threads = (bicraft_env::threads::processors() / 2).clamp(1, 4);
         let (work, given) = sync_channel::<(usize, Batch)>(threads);
         let given = Mutex::new(given);
         std::thread::scope(|scope| {

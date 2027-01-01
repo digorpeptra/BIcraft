@@ -1146,6 +1146,75 @@ fn a_dark_theme_over_fluent2_colours_texts_and_grids_by_its_classes() {
     assert!(light["report"]["theme"].get("color_classes").is_none());
 }
 
+/// A theme file may name its colour classes by level (`firstLevelElements`…): they count as the newer names,
+/// and a visual's frame on a dark background is not Desktop's light grey.
+#[test]
+fn a_themes_classes_are_read_under_their_level_names() {
+    let mut s = model_session();
+    run(&mut s, "report.new", json!({}));
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let add = json!({"page": page, "visual_type": "clusteredColumnChart", "x": 0, "y": 0, "width": 300, "height": 200,
+                     "fields": [{"role": "Y", "field": "[Total]"}]});
+    run(&mut s, "visual.add", add);
+    let under = |s: &mut Session, theme: Value| {
+        run(s, "theme.set", json!({"theme": theme}));
+        let snap = s.snapshot();
+        let theme = snap["report"]["theme"]["color_classes"].clone();
+        let format = snap["report"]["pages"][0]["visuals"][0]["format"].clone();
+        (theme, format)
+    };
+    let newer = json!({"name": "Night", "background": "#101418", "foreground": "#F0F2F7",
+        "foregroundNeutralSecondary": "#C3C8D6", "backgroundLight": "#30343C",
+        "foregroundNeutralTertiary": "#A0A6B4", "backgroundNeutral": "#40444C"});
+    let levels = json!({"name": "Night", "background": "#101418", "firstLevelElements": "#F0F2F7",
+        "secondLevelElements": "#C3C8D6", "thirdLevelElements": "#30343C",
+        "fourthLevelElements": "#A0A6B4", "secondaryBackground": "#40444C"});
+    let light = under(&mut s, json!({"name": "Day"})).1;
+    let (classes, format) = under(&mut s, newer);
+    assert_eq!(
+        classes.as_object().map(serde_json::Map::len),
+        Some(6),
+        "{classes}"
+    );
+    assert_eq!(under(&mut s, levels), (classes, format.clone()));
+    assert_ne!(format["border"]["color"], light["border"]["color"], "{format}");
+}
+
+/// A theme styles the buttons of a navigator, state by state, under what the navigator sets itself.
+#[test]
+fn a_themes_navigator_styles_reach_its_buttons() {
+    let mut s = model_session();
+    run(&mut s, "report.new", json!({}));
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let nav =
+        json!({"page": page, "visual_type": "pageNavigator", "x": 0, "y": 0, "width": 300, "height": 60});
+    let nav = run(&mut s, "visual.add", nav)["visual"].clone();
+    let own = json!([{"object": "fill", "property": "transparency", "value": 30, "state": "selected"}]);
+    run(
+        &mut s,
+        "visual.format",
+        json!({"page": page, "visual": nav, "objects": own}),
+    );
+    let solid = |c: &str| json!({"solid": {"color": c}});
+    let theme = json!({"name": "Nav", "visualStyles": {"pageNavigator": {"*": {
+        "fill": [{"$id": "default", "show": true, "fillColor": solid("#102030")},
+                 {"$id": "selected", "fillColor": solid("#405060"), "transparency": 80}],
+        "text": [{"$id": "hover", "bold": true, "fontSize": 14}],
+        "shape": [{"$id": "default", "tileShape": "pill"}]}}}});
+    run(&mut s, "theme.set", json!({"theme": theme}));
+    let n = s.snapshot()["report"]["pages"][0]["visuals"][0]["navigator"].clone();
+    let styles = &n["styles"];
+    assert_eq!(styles["default"]["fill"], "#102030", "{n}");
+    assert_eq!(styles["default"]["show_fill"], true);
+    assert_eq!(styles["selected"]["fill"], "#405060");
+    assert_eq!(styles["selected"]["fill_transparency"], 30, "its own first");
+    assert_eq!(
+        (&styles["hover"]["bold"], &styles["hover"]["font_size"]),
+        (&json!(true), &json!(14))
+    );
+    assert_eq!(n["shape"]["tile"], "pill");
+}
+
 #[test]
 fn snapshot_carries_visual_data() {
     let mut s = model_session();
@@ -1279,7 +1348,7 @@ fn pages_carry_their_type() {
     assert_eq!(pages[1]["page_type"], "tooltip");
 }
 
-/// The names the parameters forms pick from (docs/dev/view-snapshot.md, "Names for the forms").
+/// The names the parameters forms pick from (docs/dev/interface.md, "Names and lists for the forms and the panes").
 #[test]
 fn the_snapshot_names_the_objects_the_forms_pick() {
     let mut s = model_session();
@@ -1557,4 +1626,32 @@ fn a_dry_run_says_so() {
     assert_eq!(dry(&s), json!(true));
     run(&mut s, "page.add", json!({"display_name": "Two"}));
     assert_eq!(dry(&s), Value::Null);
+}
+
+/// A drawing or a check of one page evaluates its visuals alone (G776); each page is asked in turn.
+#[test]
+fn one_page_drawn_leaves_the_others_uncomputed() {
+    let undrawn = SnapshotLimits {
+        data_budget_ms: 0,
+        ..SnapshotLimits::default()
+    };
+    let drawings = |page: usize| {
+        [
+            ("report.render", json!({"page": page, "system_fonts": false})),
+            (
+                "report.export_pdf",
+                json!({"pages": [page], "system_fonts": false}),
+            ),
+            ("report.contrast", json!({"page": page.to_string()})),
+        ]
+    };
+    for page in [0, 1] {
+        for (id, params) in drawings(page) {
+            let mut s = two_pages();
+            run(&mut s, id, params);
+            let there = computed(&s.snapshot_with(&undrawn));
+            let alone: Vec<Vec<bool>> = (0..2).map(|i| vec![i == page; 2]).collect();
+            assert_eq!(there, alone, "{id} of page {page}");
+        }
+    }
 }

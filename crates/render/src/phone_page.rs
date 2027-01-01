@@ -1,7 +1,7 @@
-//! The page a phone shows its reader (docs/desktop.md, "On a phone"): the mobile layout its author made,
+//! The page a phone shows its reader (docs/dev/interface.md, "On a phone"): the mobile layout its author made,
 //! else the page laid out again ([`crate::recompose`]), with the row its filters' pills stand on. The app
 //! (`bicraft-ui`) draws it, and so does a server for the picture a phone shows while the app is loading
-//! (docs/dev/webui.md, "The first page on a phone"): both ask here, so that the one stands where the other was.
+//! (docs/dev/interface.md, "The first page on a phone"): both ask here, so that the one stands where the other was.
 //!
 //! Role: infer report page (ui)
 
@@ -73,11 +73,18 @@ pub fn authored(snap: &Value, page: usize, least: f64, room: f64) -> Option<Valu
         ] {
             o.insert(k.into(), json!(n));
         }
+        // the Tab key follows the phone's own order, else the page read from top to bottom
+        let tab = m.get("tab_order").cloned().unwrap_or(Value::Null);
+        o.insert("tab_order".into(), tab);
         if let Some(f) = m.get("format") {
             o.insert("format".into(), f.clone());
         }
         if let Some(t) = m.get("title") {
             o.insert("title".into(), t.clone());
+        }
+        // its rows with the conditional formats of the phone's own
+        if let Some(d) = m.get("data") {
+            o.insert("data".into(), d.clone());
         }
         o.remove("mobile");
         // groups are the desktop layout's: on the phone every visual stands alone
@@ -159,15 +166,24 @@ fn dated(snap: &Value, table: &str, name: &str) -> bool {
         .is_some_and(|c| text(c, "data_type").eq_ignore_ascii_case("dateTime"))
 }
 
-/// Whether a pill stands for slicer `v` on a phone: one field, with values, a period or a range to choose.
+/// Whether a pill stands for slicer `v` on a phone: one with values (of its first field when it has several),
+/// a period, a range, a value to slide or a text to choose.
 pub fn piled(snap: &Value, v: &Value, fonts: &FontBook) -> bool {
-    if !matches!(text(v, "type"), "slicer" | "listSlicer" | "advancedSlicerVisual") {
+    if !matches!(
+        text(v, "type"),
+        "slicer" | "listSlicer" | "advancedSlicerVisual" | "textSlicer"
+    ) {
         return false;
     }
-    let (Some(sl), [field]) = (v.get("slicer"), list(v, "fields")) else {
+    let (Some(sl), Some((field, more))) = (v.get("slicer"), list(v, "fields").split_first()) else {
         return false;
     };
+    if text(v, "type") == "textSlicer" {
+        return true;
+    }
     match text(sl, "mode") {
+        "between" | "before" | "after" | "relative" | "single" if !more.is_empty() => false,
+        "single" => crate::words::slider_values(snap, v, fonts).is_some(),
         "between" | "before" | "after" => {
             let dates = dated(snap, text(field, "table"), text(field, "name"));
             ["min", "max"].iter().all(|k| {

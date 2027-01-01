@@ -159,11 +159,13 @@ fn own_rows(m: &mut [bool], own: Option<usize>) {
 /// 2.160: a role on the facts leaves a dimension's blank row); a restricted one when some role
 /// keeps it and the stored data has it.
 ///
-/// `own`: how many rows of a table are its own, where others stand after them ([`source::Cuts::own`]).
+/// `own`: how many rows of a table are its own, where others stand after them ([`source::Cuts::own`]); `found`: the filters
+/// that are not evaluated as they are written ([`source::Cuts::found`]).
 pub(in crate::preview) fn secured_rows(
     ctx: &mut Ctx<'_>,
     roles: &[&Role],
     own: &HashMap<String, usize>,
+    found: &source::Found,
 ) -> Result<Secured, String> {
     let mut eng = Engine::new(ctx);
     let start = Instant::now();
@@ -184,7 +186,7 @@ pub(in crate::preview) fn secured_rows(
     // role restricting it keeps its blank row for the unmatched keys
     let multi = roles.len() > 1;
     let mut union_reach = vec![false; tables];
-    for role in roles {
+    for (place, role) in roles.iter().enumerate() {
         let perm = role.model_permission.as_deref().unwrap_or("read");
         let mut masks: Vec<Option<Vec<bool>>> = vec![None; tables];
         // per table: whether its virtual blank row is kept (it takes the rows of the tables it
@@ -207,8 +209,14 @@ pub(in crate::preview) fn secured_rows(
                         role.name, tp.table
                     )
                 })?;
-                let (mut m, blank) = row_filter(&mut eng, t, text, start)
-                    .map_err(|e| format!("role `{}`, table `{}`: {e}", role.name, tp.table))?;
+                let (mut m, blank) = row_filter(
+                    &mut eng,
+                    t,
+                    text,
+                    found.get(&(place, tp.table.to_lowercase())),
+                    start,
+                )
+                .map_err(|e| format!("role `{}`, table `{}`: {e}", role.name, tp.table))?;
                 own_rows(&mut m, ends.get(t).copied().flatten());
                 // each table's filter spreads through the relationships on its own, never back
                 // into its table (Desktop 2.160: a one-to-one partner that keeps no row does not
@@ -309,8 +317,13 @@ fn row_filter(
     eng: &mut Engine<'_, '_>,
     t: usize,
     text: &str,
+    found: Option<&Expr>,
     start: Instant,
 ) -> Result<(Vec<bool>, bool), String> {
+    if let Some(expr) = found {
+        let out = kept_rows(eng, t, expr, start)?;
+        return Ok((out, blank_kept(eng, t, expr).unwrap_or(false)));
+    }
     let (expr, diags) = bicraft_dax::parse_expression(text);
     if let Some(d) = diags.iter().find(|d| d.severity == bicraft_dax::Severity::Error) {
         return Err(format!("the filter does not parse: {}", d.message));

@@ -1,5 +1,6 @@
 //! The small numbers that the values of an expression have, for each value of the one column it reads
-//! (`docs/dev/batch-evaluation.md`, "One pass"): what tells the cells of a pass over the rows needs no value, only which
+//! (`docs/dev/engine.md`, "One pass over the rows"): what tells the cells of a pass over the rows needs no value,
+//! only which
 //! are the same. A short text is found by its bytes as one number, a small whole number is its own; of a compressed
 //! text only the first characters are decoded while they are enough.
 //!

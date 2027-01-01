@@ -89,7 +89,7 @@ export function said<T extends Out>(input: any, w: number, h: number, max: numbe
     const zone = noticeOf(k, w, h);
     const rows = unread(input, max);
     // Scatter+ names the points it draws, of how many, in its own note
-    const own = max < MAX_ROWS && rows !== null && rows.length > 1;
+    const own = max !== MAX_ROWS && rows !== null && rows.length > 1;
     // (the line is not worth the data it would take the room of)
     const over = (given: any) => laidOver((room) => zoned(given, k, w, h, room, lay), h, (o: T) => withRows(o.cuts, own ? null : rows), (o: T) => o.hits, zone);
     let l = over(input);

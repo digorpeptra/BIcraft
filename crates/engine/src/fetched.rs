@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 use crate::params::{opt_bool, opt_str};
 use crate::pbix_struct::{Cols, GrowingCols, LoadError};
 use crate::preview::store::{LiteralTable, WaitingColumn};
+use crate::query_diagnostics::For;
 use crate::refresh_parallel::{Halt, Within};
 use crate::server_limits::stoppable;
 use crate::write_memory::Loading;
@@ -402,8 +403,15 @@ fn read(
         crate::clock::set_on(&mut opts, asked.clock, asked.offset_minutes);
         opts.cancel = Some(halt.cancel());
         opts.trace = Some(trace.clone());
-        let loading = Loading::to_be_asked(pool);
-        let part = crate::pbix_struct::load_m_growing(t, &mut m, query, &opts, loading, true);
+        let mut loading = Loading::to_be_asked(pool);
+        let named = (t.partitions.len() > 1).then_some(p.name.as_str());
+        let part = s.query_diagnostics.load(
+            For::Page,
+            (&t.name, named),
+            &opts,
+            |(rows, _): &(usize, GrowingCols)| *rows,
+            |opts| crate::pbix_struct::load_m_growing(t, &mut m, query, opts, &mut loading, true),
+        );
         parts.push(part.map_err(|e| match e {
             LoadError::Source(e) => {
                 halt.note(&e);
@@ -422,7 +430,7 @@ fn read(
     if rows > crate::pbix_struct::MAX_ROWS {
         return Err(format!("more than {} rows", crate::pbix_struct::MAX_ROWS));
     }
-    let columns = stoppable(|| together(parts))?;
+    let columns = stoppable(|| together(parts, pool))?;
     if let Some((name, _)) = columns.iter().find(|(_, c)| c.len() != rows) {
         return Err(format!("partitions disagree on column '{name}'"));
     }
@@ -465,13 +473,16 @@ fn read(
 }
 
 /// The rows of the partitions one after the other: those of one are as they were read.
-fn together(mut parts: Vec<(usize, GrowingCols)>) -> Result<GrowingCols, String> {
+fn together(
+    mut parts: Vec<(usize, GrowingCols)>,
+    pool: &'static bicraft_mem::Pool,
+) -> Result<GrowingCols, String> {
     if parts.len() == 1 {
         return Ok(parts.pop().map(|(_, columns)| columns).unwrap_or_default());
     }
     let mut all: GrowingCols = Vec::new();
     for (_, columns) in parts {
-        let numbered = crate::pbix_struct::finished(columns)?;
+        let numbered = crate::pbix_struct::finished(columns, pool)?;
         for (name, column) in numbered {
             let at = match all.iter().position(|(n, _)| *n == name) {
                 Some(at) => at,

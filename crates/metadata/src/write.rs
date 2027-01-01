@@ -43,6 +43,28 @@ pub fn write_sqlitedb_at(
     rewrite(original, &db, &base, edited, modified_time, false)
 }
 
+/// The metadata of a model of another `culture` (`lcid`, its identifier), its columns said to be stored under
+/// it: the texts have to be written again with it.
+pub fn reculture_at(original: &[u8], culture: &str, lcid: u32, modified_time: i64) -> Result<Vec<u8>, Error> {
+    let db = Database::from_bytes(original)?;
+    let base = crate::tables_from_database_all(&db)?;
+    let edited = crate::apply::reculture(&base, culture, lcid, modified_time)?;
+    rewrite(original, &db, &base, edited, modified_time, false)
+}
+
+/// The metadata with other texts for the queries of the tables named, `(table, text)`, that give the rows
+/// stored: a calculated table whose expression names what it reads by new names.
+pub fn restate_queries_at(
+    original: &[u8],
+    texts: &[(String, String)],
+    modified_time: i64,
+) -> Result<Vec<u8>, Error> {
+    let db = Database::from_bytes(original)?;
+    let base = crate::tables_from_database(&db)?;
+    let edited = crate::apply::restate(&base, texts, modified_time)?;
+    rewrite(original, &db, &base, edited, modified_time, false)
+}
+
 /// The IDs of the rows in the tables of `db` that `base` lacks.
 fn other_ids(db: &Database, base: &MetadataTables) -> Result<Vec<i64>, Error> {
     let mut ids = Vec::new();

@@ -28,5 +28,5 @@ export { BICRAFT_PALETTE, PALETTES, PRESETS, lookFlat, lookOf } from "./style";
 export { TEXT_PROPS, mergeText, textCards, textOf } from "./textsettings";
 export { tooltipItems, tooltipText } from "./tooltips";
 export { Unchanged } from "./unchanged";
-export { tagged, tagsOf, untagged } from "./value_icons";
+export { keepsNames, repeatIcons, tagged, tagsOf, untagged } from "./value_icons";
 export { insideOf } from "./zones";

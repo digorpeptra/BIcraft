@@ -1,7 +1,7 @@
-//! The pages a visitor opens stay short: part of `cargo xtask docs`. A page reached from the README,
-//! from the first three doors of `docs/README.md` (use, server, agents) or from the user guide's front
-//! page has at most [`LIMIT`] lines. What a developer needs goes to `docs/dev/`, the past to
-//! `docs/history/`.
+//! Pages stay short: part of `cargo xtask docs`. A page for people, reached from the README, from the
+//! first three doors of `docs/README.md` (use, server, agents) or from the user guide's front page, has at
+//! most [`LIMIT`] lines. A page of the code (`docs/dev/`) has at most [`LIMIT_CODE`]. What a developer
+//! needs goes to `docs/dev/`, the past to `docs/history/`.
 //!
 //! Role: validate text
 
@@ -12,6 +12,22 @@ use crate::plan_check::{link_targets, prose_lines, resolve};
 
 /// The most lines a page for people has.
 const LIMIT: usize = 300;
+
+/// The most lines a page of the code has: one subject, read in one sitting. The pages written again
+/// against the code came out between 200 and 700 lines, whatever their length before; what passes that is
+/// two subjects, or a log.
+const LIMIT_CODE: usize = 700;
+
+/// The folder of the pages of the code.
+pub const CODE: &str = "docs/dev/";
+
+/// The pages of the code already longer, with their length. The list only shrinks: a page that grows
+/// fails, and so does one that lost more than [`SLACK`] lines until its number here follows it.
+const LONG_CODE: &[(&str, usize)] = &[("docs/dev/engine.md", 1321), ("docs/dev/interface.md", 1202)];
+
+/// How many lines a listed page may lose before its number is written again, so that small corrections
+/// on parallel branches do not all touch the list.
+const SLACK: usize = 20;
 
 const README: &str = "README.md";
 const DOORS: &str = "docs/README.md";
@@ -39,24 +55,38 @@ const LONGER: &[(&str, &str)] = &[
     ("docs/visuals.md", "a catalogue, one section a visual"),
 ];
 
-/// The pages for people that are too long, and the entries of [`LONGER`] nothing needs.
-pub fn check(root: &Path) -> Vec<String> {
-    let read = |page: &str| std::fs::read_to_string(root.join(page)).ok();
+/// The pages that are too long, and the entries of the two lists nothing needs. `tracked` is every file
+/// of the repository.
+pub fn check(root: &Path, tracked: &[String]) -> Vec<String> {
+    let (pages, mut out) = for_people(root);
+    let count = |p: String| {
+        let text = std::fs::read_to_string(root.join(&p)).ok()?;
+        Some((p, text.lines().count()))
+    };
+    let lengths: Vec<(String, usize)> = pages.into_iter().filter_map(count).collect();
+    out.extend(problems(&lengths, LONGER));
+    let code: Vec<(String, usize)> = tracked
+        .iter()
+        .filter(|f| f.starts_with(CODE) && f.ends_with(".md"))
+        .cloned()
+        .filter_map(count)
+        .collect();
+    out.extend(problems_of_the_code(&code, LONG_CODE));
+    out
+}
+
+/// The pages for people, and what could not be read to find them.
+pub fn for_people(root: &Path) -> (BTreeSet<String>, Vec<String>) {
     let mut out = Vec::new();
     let mut pages = BTreeSet::new();
     for front in [README, DOORS, GUIDE] {
-        match read(front) {
-            Some(text) if front == DOORS => pages.extend(linked(front, first_doors(&text))),
-            Some(text) => pages.extend(linked(front, &text)),
-            None => out.push(format!("{front}: cannot be read")),
+        match std::fs::read_to_string(root.join(front)) {
+            Ok(text) if front == DOORS => pages.extend(linked(front, first_doors(&text))),
+            Ok(text) => pages.extend(linked(front, &text)),
+            Err(e) => out.push(format!("{front}: {e}")),
         }
     }
-    let lengths: Vec<(String, usize)> = pages
-        .into_iter()
-        .filter_map(|p| read(&p).map(|t| (p, t.lines().count())))
-        .collect();
-    out.extend(problems(&lengths, LONGER));
-    out
+    (pages, out)
 }
 
 /// `docs/README.md` up to the door of those who work on the code.
@@ -69,7 +99,7 @@ fn first_doors(text: &str) -> &str {
 }
 
 /// The Markdown pages of the repository `text`, the page `from`, links to.
-fn linked(from: &str, text: &str) -> BTreeSet<String> {
+pub fn linked(from: &str, text: &str) -> BTreeSet<String> {
     prose_lines(text)
         .into_iter()
         .flat_map(|(_, line)| link_targets(line))
@@ -99,9 +129,55 @@ fn problems(lengths: &[(String, usize)], longer: &[(&str, &str)]) -> Vec<String>
     out
 }
 
+/// The pages of the code against [`LIMIT_CODE`] and the list of those that were longer.
+fn problems_of_the_code(lengths: &[(String, usize)], long: &[(&str, usize)]) -> Vec<String> {
+    const LIST: &str = "LONG_CODE, xtask/src/page_length.rs";
+    let mut out = Vec::new();
+    for (page, lines) in lengths {
+        let held = long.iter().find(|(p, _)| p == page).map(|(_, n)| *n);
+        match held {
+            None if *lines > LIMIT_CODE => out.push(format!(
+                "{page}: {lines} lines, a page of the code has {LIMIT_CODE} at most: say how it works today, once, \
+                 the past goes to docs/history/ and the progress log"
+            )),
+            Some(held) if *lines > held => out.push(format!(
+                "{page}: {lines} lines, it had {held} and is too long already: take out as much as you add ({LIST})"
+            )),
+            Some(held) if *lines > LIMIT_CODE && lines + SLACK < held => out.push(format!(
+                "{page}: {lines} lines, shorter than its entry of {held}: write {lines} there ({LIST})"
+            )),
+            _ => {}
+        }
+    }
+    for (page, _) in long {
+        if !lengths.iter().any(|(p, lines)| p == page && *lines > LIMIT_CODE) {
+            out.push(format!(
+                "{page}: no longer a long page of the code, take it off the list ({LIST})"
+            ));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_page_of_the_code_only_gets_shorter() {
+        let found = |lines: usize, long: &[(&str, usize)]| {
+            problems_of_the_code(&[("docs/dev/a.md".to_owned(), lines)], long).len()
+        };
+        let held = LIMIT_CODE + 100;
+        let list = [("docs/dev/a.md", held)];
+        assert_eq!(found(LIMIT_CODE, &[]), 0);
+        assert_eq!(found(LIMIT_CODE + 1, &[]), 1, "a new long page");
+        assert_eq!(found(held, &list), 0);
+        assert_eq!(found(held + 1, &list), 1, "it grew");
+        assert_eq!(found(held - SLACK, &list), 0, "a small cut");
+        assert_eq!(found(held - SLACK - 1, &list), 1, "the number follows it");
+        assert_eq!(found(LIMIT_CODE, &list), 1, "the entry is not needed");
+    }
 
     #[test]
     fn a_long_page_fails_unless_it_is_listed() {

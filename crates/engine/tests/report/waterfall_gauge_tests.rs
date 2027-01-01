@@ -1,4 +1,4 @@
-//! BIcraft Waterfall+ and BIcraft Gauge / KPI+ (docs/formats/chart-pack.md "Waterfall+" and
+//! BIcraft Waterfall+ and BIcraft Gauge / KPI+ (docs/formats/waterfall-gauge.md "Waterfall+" and
 //! "Gauge / KPI+"), two visuals of BIcraft's chart pack: the renderer's Rust layouts against
 //! `waterfall_gauge_golden.json` (a case for each option, hostile inputs, highlights), the
 //! visuals' TypeScript layouts against the Rust under Node (a development check that prints a
@@ -2104,7 +2104,7 @@ fn both_visuals_are_added_by_name_drawn_formatted_and_kept() {
         drawn(&mut t, &[&wf, &bridge, &gauge]);
     }
     // both are in the pack and registered with their versions
-    for (kind, version) in [("waterfall", "2.4.1.0"), ("gauge", "2.4.1.0")] {
+    for (kind, version) in [("waterfall", "2.5.0.0"), ("gauge", "2.5.0.0")] {
         let d = find(kind).unwrap();
         assert_eq!(d.version, version);
         assert!(VISUALS.iter().any(|x| x.guid == d.guid));

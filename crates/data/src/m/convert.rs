@@ -214,7 +214,12 @@ pub(crate) fn format_general(n: f64, digits: usize, culture: &CultureInfo) -> St
             exp.parse().unwrap_or(0),
         )
     };
-    let neg = n < 0.0;
+    laid_out(n < 0.0, &mant_digits, exp, digits, culture.decimal)
+}
+
+/// The number whose digits are `mant_digits`, the first of them `exp` places before the point: with an exponent when it is long
+/// for `digits` digits.
+fn laid_out(neg: bool, mant_digits: &str, exp: i32, digits: usize, decimal: char) -> String {
     let mant_digits = mant_digits.trim_end_matches('0');
     let mant_digits = if mant_digits.is_empty() { "0" } else { mant_digits };
     let mut s = String::new();
@@ -225,7 +230,7 @@ pub(crate) fn format_general(n: f64, digits: usize, culture: &CultureInfo) -> St
         let (first, rest) = mant_digits.split_at(1);
         s.push_str(first);
         if !rest.is_empty() {
-            s.push(culture.decimal);
+            s.push(decimal);
             s.push_str(rest);
         }
         s.push('E');
@@ -235,7 +240,7 @@ pub(crate) fn format_general(n: f64, digits: usize, culture: &CultureInfo) -> St
     }
     if exp < 0 {
         s.push('0');
-        s.push(culture.decimal);
+        s.push(decimal);
         for _ in 0..(-exp - 1) {
             s.push('0');
         }
@@ -251,7 +256,7 @@ pub(crate) fn format_general(n: f64, digits: usize, culture: &CultureInfo) -> St
     } else {
         let (a, b) = mant_digits.split_at(int_len);
         s.push_str(a);
-        s.push(culture.decimal);
+        s.push(decimal);
         s.push_str(b);
     }
     s
@@ -279,18 +284,28 @@ pub(crate) fn number_to_text(n: Num, culture: &CultureInfo) -> String {
     if let Some(s) = short_text(n, culture.decimal) {
         return s;
     }
-    let dot = CultureInfo::from_name("");
-    let g15 = format_general(n, 15, &dot);
-    let s = if g15.parse::<f64>().ok() == Some(n) {
-        g15
-    } else {
-        format_general(n, 17, &dot)
-    };
-    if culture.decimal == '.' {
-        s
-    } else {
-        s.replace('.', &culture.decimal.to_string())
+    if !n.is_normal() {
+        return general_text(n, culture);
     }
+    // the shortest digits that read back to it are its first fifteen when they are no more; else seventeen are written
+    let short = format!("{n:e}");
+    let (mant, exp) = short.split_once('e').unwrap_or((&short, "0"));
+    let mant: String = mant.chars().filter(char::is_ascii_digit).collect();
+    if mant.len() > 15 {
+        return format_general(n, 17, culture);
+    }
+    laid_out(n < 0.0, &mant, exp.parse().unwrap_or(0), 15, culture.decimal)
+}
+
+/// Fifteen digits when they read back to the same double, else seventeen, whatever the number.
+fn general_text(n: f64, culture: &CultureInfo) -> String {
+    let short = format_general(n, 15, &CultureInfo::from_name(""));
+    let digits = if short.parse::<f64>().ok() == Some(n) {
+        15
+    } else {
+        17
+    };
+    format_general(n, digits, culture)
 }
 
 /// [`number_to_text`] of a number of a few decimals: those of at most 15 digits in all that divide
@@ -787,7 +802,7 @@ fn short_date(day: i64, c: &CultureInfo) -> String {
 }
 
 /// The culture's long time (`1:04:05 PM`, `13:04:05`); fractions of a second are not shown.
-fn long_time(ticks: i64, c: &CultureInfo) -> String {
+pub(super) fn long_time(ticks: i64, c: &CultureInfo) -> String {
     datefmt::format_pattern(&date_parts(0, ticks), c.loc.long_time, &c.loc.names())
 }
 
@@ -913,24 +928,29 @@ pub(crate) fn number_from_text(s: &str, c: &CultureInfo) -> Option<Num> {
 
 /// [`number_from_text`] of a text of any form.
 pub(super) fn any_number(s: &str, c: &CultureInfo) -> Option<Num> {
-    let t = s.trim().trim_matches('\u{a0}');
     let sym = c.loc.pq.currency.symbol;
-    let t = bicraft_locale::parse::strip_symbol(t, sym).unwrap_or(t);
-    if let Some(r) = t.strip_prefix('-')
-        && let Some(inner) = bicraft_locale::parse::strip_symbol(r, sym)
-    {
-        return any_number(inner, c).map(Num::neg);
-    }
-    let (t, pct) = match t.strip_suffix('%') {
-        Some(r) => (r.trim_end(), true),
-        None => (t, false),
+    let (mut t, mut neg) = (s, false);
+    // each sign before a symbol, or pair of parentheses, turns the sign of the number inside
+    let pct = loop {
+        t = t.trim().trim_matches('\u{a0}');
+        t = bicraft_locale::parse::strip_symbol(t, sym).unwrap_or(t);
+        if let Some(r) = t.strip_prefix('-')
+            && let Some(inner) = bicraft_locale::parse::strip_symbol(r, sym)
+        {
+            (t, neg) = (inner, !neg);
+            continue;
+        }
+        let pct = t.strip_suffix('%');
+        t = pct.map_or(t, str::trim_end);
+        // `(2.5)` is negative.
+        match t.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+            Some(inner) => (t, neg) = (inner, !neg),
+            None => break pct.is_some(),
+        }
     };
+    let signed = |n: Num| if neg { n.neg() } else { n };
     if t.eq_ignore_ascii_case("nan") {
-        return Some(Num::F(f64::NAN));
-    }
-    // `(2.5)` is negative.
-    if let Some(inner) = t.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
-        return any_number(inner, c).map(Num::neg);
+        return Some(signed(Num::F(f64::NAN)));
     }
     let mut norm = String::with_capacity(t.len());
     let mut seen_dec = false;
@@ -974,7 +994,7 @@ pub(super) fn any_number(s: &str, c: &CultureInfo) -> Option<Num> {
         let exp = exp.parse::<i32>().ok()?.checked_sub(2)?;
         norm = format!("{digits}e{exp}");
     }
-    Num::parse(&norm)
+    Num::parse(&norm).map(signed)
 }
 
 fn month_from_name(word: &str, c: &CultureInfo) -> Option<i64> {
@@ -1095,6 +1115,15 @@ pub(super) fn any_datetime(s: &str, c: &CultureInfo) -> Option<(i64, Option<i32>
 
 /// [`datetime_from_text`] of a text that is not ISO 8601 and has no offset.
 fn culture_datetime(t: &str, c: &CultureInfo) -> Option<(i64, Option<i32>)> {
+    if let Some(told) = other_half_day(t, c) {
+        return culture_datetime(&told, c);
+    }
+    // (the signs of the culture's own long date)
+    if c.loc.long_date.contains(['年', '년'])
+        && let Some(iso) = cv::signed_date(t)
+    {
+        return iso_datetime(&iso);
+    }
     if let Some(longer) = cv::with_century(t, &c.parse_culture()) {
         return culture_datetime(&longer, c);
     }
@@ -1132,7 +1161,7 @@ fn culture_datetime(t: &str, c: &CultureInfo) -> Option<(i64, Option<i32>)> {
     // a month name, then a time: the time starts at the blank before its first colon
     let (date, time) = t.split_at_checked(t.get(..t.find(':')?)?.rfind(' ')?)?;
     let day = named_month_date(date, c)?.checked_mul(TICKS_PER_DAY)?;
-    Some((day.checked_add(time_from_text(time)?)?, None))
+    Some((day.checked_add(time_from_text(time, c)?)?, None))
 }
 
 /// ISO 8601 `yyyy-MM-dd[(T| )HH:mm[:ss[.fff]]][Z|±hh:mm]`, keeping the offset, or `yyyyMMdd` alone.
@@ -1209,8 +1238,19 @@ fn time_from_text_24(t: &str) -> Option<i64> {
 
 /// `Time.FromText`: `13:45`, `13:45:30.5`, `1:45 PM`, and digits alone, the hour (`13`) or the hour
 /// and the minutes (`1345`).
-pub(crate) fn time_from_text(s: &str) -> Option<i64> {
-    super::written::time(s).or_else(|| any_time(s))
+pub(crate) fn time_from_text(s: &str, c: &CultureInfo) -> Option<i64> {
+    let read = super::written::time(s).or_else(|| any_time(s));
+    read.or_else(|| any_time(&other_half_day(s, c)?))
+}
+
+/// `s` whose time ends with the culture's own words for the halves of the day (`1:45 p. m.` in es-MX), written
+/// `AM` and `PM`; `None` for any other text.
+fn other_half_day(s: &str, c: &CultureInfo) -> Option<String> {
+    let known = c.loc.am.eq_ignore_ascii_case("am") || c.loc.am.is_empty() || !s.contains(':');
+    if known || s.trim_end().ends_with("AM") || s.trim_end().ends_with("PM") {
+        return None;
+    }
+    cv::half_day(s, c.loc.am, c.loc.pm)
 }
 
 /// [`time_from_text`] of a text of any form.
@@ -1437,6 +1477,16 @@ pub(super) fn note_changed(losing: Option<&Losing>, v: &Value, c: &CultureInfo) 
     }
 }
 
+/// [`note_changed`] of a text read plainly, looked at only when it can lose something.
+#[inline]
+pub(super) fn note_text(losing: Option<&Losing>, s: &str, c: &CultureInfo) {
+    if let Some(l) = losing
+        && (((l.rounds() || l.times()) && !s.bytes().all(|b| b.is_ascii_digit())) || s.contains(c.group))
+    {
+        note_changed(losing, &Value::text(s), c);
+    }
+}
+
 /// The moment `v` is read as, in days, when it has a time of day.
 fn with_time(v: &Value, c: &CultureInfo) -> Option<f64> {
     let ticks = match v {
@@ -1508,7 +1558,7 @@ pub(super) fn text_to(s: &str, t: &MType, c: &CultureInfo) -> Option<Res<Option<
         Kind::Date if s.contains(':') => None,
         Kind::Date => date(|ticks| Value::Date(split_ticks(ticks).0)),
         Kind::DateTime => date(Value::DateTime),
-        Kind::Time => match time_from_text(s) {
+        Kind::Time => match time_from_text(s, c) {
             Some(ticks) => Some(Value::Time(ticks)),
             None => date(|ticks| Value::Time(split_ticks(ticks).1)),
         },
@@ -1668,18 +1718,10 @@ pub(crate) fn utc_ticks(t: i64, offset: i32) -> i64 {
 mod tests {
     use super::*;
 
-    /// A number of a few decimals is written as the general form writes it.
+    /// A number is written as the general form writes it, however short the way there.
     #[test]
     fn short_numbers_are_written_as_the_others_are() {
         let dot = CultureInfo::from_name("");
-        let general = |n: f64| {
-            let s = format_general(n, 15, &dot);
-            if s.parse::<f64>().ok() == Some(n) {
-                s
-            } else {
-                format_general(n, 17, &dot)
-            }
-        };
         let mut state = 0x2545_F491_4F6C_DD1Du64;
         let mut short = 0;
         for i in 0..60_000u32 {
@@ -1698,7 +1740,24 @@ mod tests {
                     && let Some(s) = short_text(n, '.')
                 {
                     short += 1;
-                    assert_eq!(s, general(n), "{n:?}");
+                    assert_eq!(s, general_text(n, &dot), "{n:?}");
+                }
+            }
+            // and any double there is, a tiny one of few bits, one of fifteen digits
+            let bits = f64::from_bits(state);
+            for n in [
+                bits,
+                f64::from_bits(state >> 14),
+                format!("{bits:.14e}").parse().unwrap(),
+                n * 1e-9,
+            ] {
+                if n.fract() != 0.0 && n != 0.0 {
+                    let comma = CultureInfo::from_name("fr-FR");
+                    assert_eq!(
+                        number_to_text(Num::F(n), &comma),
+                        general_text(n, &comma),
+                        "{n:?}"
+                    );
                 }
             }
         }

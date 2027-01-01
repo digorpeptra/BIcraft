@@ -100,6 +100,7 @@ pub(crate) const ALLOWED: &[&str] = &[
     "report.query_reduction",
     "report.add_apply_all_slicers",
     "filter.order",
+    "filter.move",
     "page.add",
     "page.remove",
     "page.rename",
@@ -108,6 +109,7 @@ pub(crate) const ALLOWED: &[&str] = &[
     "page.set_landing",
     "page.set_display_option",
     "page.set_direction",
+    "report.live_refresh",
     "page.arrange",
     "page.format",
     "page.format_filter_pane",
@@ -160,6 +162,7 @@ pub(crate) const ALLOWED: &[&str] = &[
     "visual.tab_order",
     "visual.cut",
     "visual.paste",
+    "visual.replace_fields",
     "visual.copy_format",
     "visual.duplicate",
     "visual.move",
@@ -186,6 +189,7 @@ pub(crate) const ALLOWED: &[&str] = &[
     "theme.set_text_classes",
     "theme.set_visual_style",
     "theme.customize",
+    "theme.from_visual",
     "identity.apply",
     "identity.save",
     "identity.delete",
@@ -269,6 +273,8 @@ pub(crate) enum AskKind {
     Column,
     /// `[Measure]`.
     Measure,
+    /// `Table[Hierarchy]`.
+    Hierarchy,
     Text,
     Number,
     Color,
@@ -278,6 +284,7 @@ pub(crate) const ASK_KINDS: &[(&str, AskKind)] = &[
     ("table", AskKind::Table),
     ("column", AskKind::Column),
     ("measure", AskKind::Measure),
+    ("hierarchy", AskKind::Hierarchy),
     ("text", AskKind::Text),
     ("number", AskKind::Number),
     ("color", AskKind::Color),
@@ -854,7 +861,9 @@ pub(crate) fn check_answer(kind: AskKind, v: &Value) -> Result<(), String> {
         (AskKind::Color, Value::String(s)) if !crate::visual_props::is_color(s) => {
             Err("a colour #RRGGBB is expected".into())
         }
-        (AskKind::Table | AskKind::Column | AskKind::Measure, Value::String(s)) if s.trim().is_empty() => {
+        (AskKind::Table | AskKind::Column | AskKind::Measure | AskKind::Hierarchy, Value::String(s))
+            if s.trim().is_empty() =>
+        {
             Err(format!("the name of a {} is expected", kind.name()))
         }
         (_, Value::String(_)) => Ok(()),

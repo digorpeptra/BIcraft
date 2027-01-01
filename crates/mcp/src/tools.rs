@@ -1083,7 +1083,7 @@ fn batch_refusal(session: &Session, args: &Map<String, Value>) -> Option<ToolRes
 
 /// Runs tool `name` with `args` on `session`. Unknown tools and bad arguments are tool errors.
 pub fn call_tool(session: &mut Session, name: &str, args: &Value) -> ToolResult {
-    if let Err(r) = precondition(session.revision, name, args) {
+    if let Err(r) = precondition(session, name, args) {
         return r;
     }
     let empty = Map::new();
@@ -1222,9 +1222,20 @@ pub const REVISION_CONFLICT: &str = "revision_conflict";
 /// The argument of `run_command` and `batch` naming the revision the call expects.
 pub(crate) const EXPECTED_REVISION: &str = "expected_revision";
 
+/// `args` without [`EXPECTED_REVISION`].
+pub(crate) fn without_precondition(args: &Value) -> Value {
+    let mut args = args.clone();
+    if let Some(o) = args.as_object_mut() {
+        o.shift_remove(EXPECTED_REVISION);
+    }
+    args
+}
+
 /// Checks the `expected_revision` precondition of a `run_command` or `batch` call against the
-/// session's revision: `Err` (a tool error, nothing runs) when it is malformed or differs.
-pub(crate) fn precondition(revision: u64, name: &str, args: &Value) -> Result<(), ToolResult> {
+/// session's revision: `Err` (a tool error, nothing runs) when it is malformed or differs. Live values read again
+/// since then are no change of the session's.
+pub(crate) fn precondition(session: &Session, name: &str, args: &Value) -> Result<(), ToolResult> {
+    let revision = session.revision;
     let expected = match args.get(EXPECTED_REVISION) {
         None | Some(Value::Null) => return Ok(()),
         Some(v) => v,
@@ -1240,7 +1251,7 @@ pub(crate) fn precondition(revision: u64, name: &str, args: &Value) -> Result<()
              or a result's _meta)"
         )));
     };
-    if expected == revision {
+    if session.same_edits(expected) {
         return Ok(());
     }
     Err(ToolResult::error_with(json!({
@@ -1311,7 +1322,7 @@ pub(crate) fn is_conflict(result: &ToolResult) -> bool {
 
 /// The one engine command a tool call runs, with its parameters (`None`: `batch`,
 /// `list_commands`, an unknown tool or a malformed `run_command`).
-fn single_command(name: &str, args: &Value) -> Option<(String, Value)> {
+pub(crate) fn single_command(name: &str, args: &Value) -> Option<(String, Value)> {
     let empty = Map::new();
     let map = args.as_object().unwrap_or(&empty);
     match name {
@@ -1328,13 +1339,13 @@ fn single_command(name: &str, args: &Value) -> Option<(String, Value)> {
 /// built to be written and dropped. `None`: another call, or a precondition that refuses this one.
 pub(crate) fn query_text(session: &mut Session, name: &str, args: &Value) -> Option<Result<String, String>> {
     let (id, params) = single_command(name, args)?;
-    if id != "dax.evaluate" || precondition(session.revision, name, args).is_err() {
+    if id != "dax.evaluate" || precondition(session, name, args).is_err() {
         return None;
     }
     Some(session.execute_text(&id, &params))
 }
 
-/// The commands a reader under model roles may run (docs/dev/auth.md, "Model roles"): those that
+/// The commands a reader under model roles may run (docs/dev/auth.md, "What a held reader may ask"): those that
 /// read the data only through the roles (and the private `file.open`). Every other command could
 /// read rows, counts or the model's metadata outside them, so it is refused.
 const MODEL_ROLES_COMMANDS: &[&str] = &[
@@ -1408,7 +1419,7 @@ pub(crate) fn call_tool_shared(
     role: Role,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> (ToolResult, bool) {
-    if let Err(r) = precondition(session.revision, name, args) {
+    if let Err(r) = precondition(session, name, args) {
         return (r, false);
     }
     if name == "list_commands" {

@@ -42,6 +42,7 @@ use super::ast::Expr;
 use super::convert::CultureInfo;
 use super::decimal::Dec;
 use super::eval::{Interp, MAX_DAY, MIN_DAY};
+use super::fastcell::Direct;
 use super::fastcsv::{CountSink, Steps};
 use super::fastload::{Conv, Shaped, Shaping, Step, chunk, fail, table};
 use super::fastparquet::cents;
@@ -77,10 +78,24 @@ pub(super) fn try_load_into(
             let t = db.table(schema, name).ok()?;
             let columns = t.columns.iter().enumerate().map(|(at, c)| {
                 let ty = duckdb::m_type(&c.ty);
-                let unread = c.unsupported.is_some();
+                let unread = !duckdb::has_values(c);
                 Shaped::new(c.name.clone(), Source { at, ty, unread })
             });
             let columns = shaping.of(columns.collect())?;
+            let computed = |c: &Shaped<Source>| {
+                let info = t.columns.get(c.column.at);
+                info.is_some_and(|c| c.generated.is_some() && duckdb::has_values(c))
+            };
+            if columns.iter().any(computed) {
+                let stored = duckdb::stored(t);
+                return load(interp, opts, columns, &shaping, sink, || {
+                    Some(ComputedGroups {
+                        groups: db.groups(t, &stored).ok()?,
+                        info: t,
+                        opts,
+                    })
+                });
+            }
             let wanted: Vec<usize> = columns
                 .iter()
                 .map(|c| &c.column)
@@ -384,6 +399,7 @@ fn kind_of((values, c): (Values, &Col)) -> Option<DataType> {
 struct Build<'c> {
     col: &'c Col,
     conv: Conv,
+    direct: Direct<'c>,
     culture: &'c CultureInfo,
     nulls: bool,
     /// The rows while every one loaded straight.
@@ -422,6 +438,7 @@ impl<'c> Build<'c> {
         };
         Build {
             col,
+            direct: Direct::new(&col.conv(), culture),
             conv: col.conv(),
             culture,
             nulls,
@@ -509,6 +526,9 @@ impl<'c> Build<'c> {
 
     /// One value through the M value and the load's conversion, as the evaluator loads it.
     fn general(&mut self, m: Value) -> Option<CellValue> {
+        if let Some(cell) = self.direct.value(&m) {
+            return Some(cell);
+        }
         let mut erred = false;
         let cell = self.conv.load(m, self.culture, self.nulls, &mut erred)?;
         if erred {
@@ -655,6 +675,43 @@ impl Table for Computed<'_> {
             }
         }
         block(rel.rows.len(), builds.into_iter().map(Build::done))
+    }
+}
+
+/// A DuckDB table with generated columns: each row group's rows, then those columns computed for them, as
+/// [`Computed`] does.
+struct ComputedGroups<'a> {
+    groups: Groups<'a>,
+    info: &'a bicraft_duckdb::TableInfo,
+    opts: &'a SourceOptions,
+}
+
+impl Table for ComputedGroups<'_> {
+    fn blocks(&self) -> usize {
+        self.groups.len()
+    }
+
+    fn read(&self, i: usize, cols: &[Col], culture: &CultureInfo, nulls: bool) -> Option<Block> {
+        let group = self.groups.read(i).ok()?;
+        let count = group.first().map_or(0, Column::len);
+        let mut rows: Vec<Vec<bicraft_duckdb::Value>> =
+            (0..count).map(|_| Vec::with_capacity(group.len())).collect();
+        for column in group {
+            for (row, v) in rows.iter_mut().zip(column.into_values()) {
+                row.push(v);
+            }
+        }
+        let mut interp = Interp::new(self.opts, Vec::new());
+        let rel = duckdb::computed_rows(&mut interp, self.info, rows).ok()?;
+        let mut builds: Vec<Build<'_>> = cols.iter().map(|c| Build::new(c, culture, nulls)).collect();
+        for mut row in rel.rows {
+            for b in &mut builds {
+                let v = std::mem::replace(row.get_mut(b.col.at)?, Val::Null);
+                let cell = b.general(m_value(v).ok()?)?;
+                b.add(cell);
+            }
+        }
+        block(count, builds.into_iter().map(Build::done))
     }
 }
 

@@ -1,4 +1,4 @@
-//! A question evaluated by blocks, whatever its form (`docs/dev/batch-evaluation.md`): on unless
+//! A question evaluated by blocks, whatever its form (`docs/dev/engine.md`): on unless
 //! `BICRAFT_BATCH` is `0`. The query is translated whole into a few operators (`plan`), each run once for all the
 //! rows and cells that ask (`run`). It answers every question, or gives the question's error: none goes back to the evaluator.
 //!
@@ -38,6 +38,9 @@ mod text;
 #[cfg(test)]
 #[path = "preview_eval_batch_answered_tests.rs"]
 mod answered_tests;
+#[cfg(test)]
+#[path = "preview_eval_batch_asked_tests.rs"]
+mod asked_tests;
 #[cfg(test)]
 #[path = "preview_eval_batch_asread_tests.rs"]
 mod asread_tests;
@@ -491,8 +494,8 @@ impl Engine<'_, '_> {
         }
     }
 
-    /// `f`, whose loops end once the caller is gone or the time is over (`docs/dev/batch-evaluation.md`, "Memory,
-    /// cancellation, roles, caches"): what it made is dropped with its [`run::Run`], and what the session keeps is put there
+    /// `f`, whose loops end once the caller is gone or the time is over (`docs/dev/engine.md`, "Stopping a
+    /// question"): what it made is dropped with its [`run::Run`], and what the session keeps is put there
     /// whole or not at all.
     fn in_time<R>(&mut self, f: impl FnOnce(&mut Self) -> Out<R>) -> Out<R> {
         #[cfg(test)]

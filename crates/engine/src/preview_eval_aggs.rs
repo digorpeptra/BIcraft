@@ -1,4 +1,4 @@
-//! Report-deried aggregations, engine half (`docs/dev/storage-engine.md`, "Aggregations"): the
+//! Report-deried aggregations, engine half (`docs/dev/engine.md`, "Which aggregations are chosen"): the
 //! requirements read from the report ([`crate::aggs_derive`]) mapped onto each fact table, the
 //! aggregations chosen under the size rule and built from the data, and the planner that answers
 //! a grouped scan of the storage engine ([`Engine::compute_with`]) from the smallest aggregation
@@ -248,7 +248,7 @@ fn whens_of(distinct: &[(ColId, Option<ColId>)]) -> BTreeSet<(ColId, ColId)> {
 
 /// Whether an aggregated column keeps its rows per code: asked for (`MEDIAN`, `STDEV`, `VAR`), or
 /// a column of real numbers (no exact sums: the storage engine sums them from a histogram when
-/// it fits, `docs/dev/storage-engine.md`).
+/// it fits, `docs/dev/engine.md`).
 fn wants_hist(spread: &BTreeSet<ColId>, c: ColId, reals: bool, exact_sums: bool) -> bool {
     spread.contains(&c) || !exact_sums && reals
 }
@@ -1422,7 +1422,8 @@ impl Engine<'_, '_> {
     }
 
     /// Most bytes of the aggregations of one fact: 1 GiB, and a quarter of the session's memory
-    /// budget under one (`docs/dev/beyond-ram.md`); no limit for the tests on small facts.
+    /// budget under one (`docs/dev/memory-and-files.md`, "Aggregations: building and keeping"); no limit for the
+    /// tests on small facts.
     fn agg_byte_budget(&self) -> usize {
         if TEST_LOOSE.with(std::cell::Cell::get) {
             return usize::MAX / 2;
@@ -2419,7 +2420,8 @@ struct JobIn {
     kept: Option<disk::Place>,
     cancel: Arc<AtomicBool>,
     activity: Arc<Activity>,
-    /// The session's memory budget setting (`docs/dev/beyond-ram.md`): the job's own columns and its
+    /// The session's memory budget setting (`docs/dev/memory-and-files.md`, "Aggregations: building and keeping"):
+    /// the job's own columns and its
     /// aggregations stay under it.
     memory: Option<Option<u64>>,
     /// The session's memory pool (lot 5): the job's reservations are background work there, and it

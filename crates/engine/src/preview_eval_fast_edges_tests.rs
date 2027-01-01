@@ -1,4 +1,4 @@
-//! The edges of the fast paths (`docs/dev/storage-engine.md`, "Edges"): a retail model unlike the
+//! The edges of the fast paths (`docs/dev/engine.md`, "Limits of a request"): a retail model unlike the
 //! engine bench's star (snowflaked products, two facts, blanks, missing keys, long calendars), and
 //! pairs of queries that differ by one thing, whose times should be close.
 //!

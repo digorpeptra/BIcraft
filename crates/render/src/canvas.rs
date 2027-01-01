@@ -229,7 +229,8 @@ pub(crate) enum Part {
     },
     /// The title drawn over the open visual (a heading), or its subtitle: read before the rest,
     /// beside its alternative text.
-    Header { title: bool },
+    /// `lang`: the language of its words, when it is not the document's.
+    Header { title: bool, lang: Option<&'static str> },
     /// A table of rows and cells, and which of its rows these are when it has more.
     Table(Option<String>),
     /// A row of the open table.
@@ -283,7 +284,57 @@ pub(crate) struct CellTag {
 #[derive(Debug, Clone)]
 pub(crate) enum LayerBody {
     Vector(Vec<Op>),
-    Raster(Arc<Pixmap>),
+    /// Its picture, and the links of what it shows.
+    Raster(Arc<Pixmap>, Vec<Linked>),
+}
+
+/// A link and the rectangle a click follows it in: left, top, width, height.
+pub(crate) type Linked = (LinkTo, (f32, f32, f32, f32));
+
+/// Most links kept of what is placed as an image.
+const MAX_LINKED: usize = 2_000;
+
+/// Adds the links among `op`, drawn at (`dx`, `dy`), to `out`.
+fn links_of(op: &Op, (dx, dy): (f32, f32), out: &mut Vec<Linked>) {
+    if out.len() >= MAX_LINKED {
+        return;
+    }
+    let moved = |(x, y, w, h): (f32, f32, f32, f32)| (x + dx, y + dy, w, h);
+    match op {
+        Op::Begin(Part::Link { to, rect }) => out.push((to.clone(), moved(*rect))),
+        Op::Layer { x, y, body, .. } => match body {
+            LayerBody::Vector(ops) => {
+                for op in ops {
+                    links_of(op, (dx + x, dy + y), out);
+                }
+            }
+            LayerBody::Raster(_, links) => {
+                let at = |(to, (lx, ly, w, h)): &Linked| (to.clone(), (lx + dx + x, ly + dy + y, *w, *h));
+                out.extend(links.iter().take(MAX_LINKED.saturating_sub(out.len())).map(at));
+            }
+        },
+        _ => {}
+    }
+}
+
+/// The links of `body`, each where it is on the canvas (tests).
+#[cfg(test)]
+pub(crate) fn links_in(body: LayerBody) -> Vec<Linked> {
+    let (x, y, w, h, opacity) = (0.0, 0.0, 0.0, 0.0, 1.0);
+    let mut out = Vec::new();
+    links_of(
+        &Op::Layer {
+            x,
+            y,
+            w,
+            h,
+            opacity,
+            body,
+        },
+        (0.0, 0.0),
+        &mut out,
+    );
+    out
 }
 
 /// A run of text as glyphs: `tf` maps the run's space (pixels, y down, the pen at the origin on
@@ -314,6 +365,8 @@ struct Recording {
     cap: usize,
     /// More than `cap`: the canvas is placed as an image.
     overflow: bool,
+    /// The links of the operations it no longer has ([`Recording::overflow`]).
+    links: Vec<Linked>,
 }
 
 /// An sRGB color.
@@ -428,7 +481,7 @@ impl Rgb {
     }
 
     /// A paint of exactly `self` (a colour already shown).
-    fn paint_raw(self, alpha: f32) -> Paint<'static> {
+    pub(crate) fn paint_raw(self, alpha: f32) -> Paint<'static> {
         let mut p = Paint::default();
         p.set_color_rgba8(
             self.0,
@@ -601,6 +654,8 @@ pub struct Canvas {
     lifted: Option<(Rgb, [u8; 256])>,
     /// The boxes (device pixels) of the marks high contrast hatched, which a text keeps clear of.
     hatched: Vec<Rect>,
+    /// The points of its charts ([`crate::dots`]).
+    dots: crate::dots::Dots,
 }
 
 /// Largest coverage mask of one subpixel run (bytes, 3 per device pixel): a larger run is drawn
@@ -667,6 +722,7 @@ impl Canvas {
             unturned: false,
             lifted: None,
             hatched: Vec::new(),
+            dots: crate::dots::Dots::default(),
         })
     }
 
@@ -832,18 +888,6 @@ impl Canvas {
         self.rec.borrow().is_some()
     }
 
-    /// Whether what is drawn is pixels alone: nothing records it for a file.
-    pub(crate) fn only_pixels(&self) -> bool {
-        self.painted && !self.recording()
-    }
-
-    /// Where a point callers draw at is, in device pixels.
-    pub(crate) fn on_device(&self, (x, y): (f32, f32)) -> (f32, f32) {
-        let mut p = tiny_skia::Point::from_xy(finite(x), finite(y));
-        self.tf().map_point(&mut p);
-        (p.x, p.y)
-    }
-
     /// Opens a part of the page for the PDF's structure tree ([`Op::Begin`]); nothing when the
     /// canvas does not record.
     pub(crate) fn begin_part(&self, part: Part) {
@@ -918,7 +962,9 @@ impl Canvas {
             r.count = r.count.saturating_add(n);
             if r.count > r.cap {
                 r.overflow = true;
-                r.ops.clear();
+                for op in std::mem::take(&mut r.ops).iter().chain([&op]) {
+                    links_of(op, (0.0, 0.0), &mut r.links);
+                }
             } else if !r.overflow {
                 r.ops.push(op);
             }
@@ -933,7 +979,7 @@ impl Canvas {
             if !self.painted {
                 MISSED.with(|m| m.set(true));
             }
-            (LayerBody::Raster(Arc::new(self.pm.clone())), 1)
+            (LayerBody::Raster(Arc::new(self.pm.clone()), r.links), 1)
         } else {
             (LayerBody::Vector(r.ops), r.count.max(1))
         })
@@ -1370,7 +1416,40 @@ impl Canvas {
         }
     }
 
+    /// A chart's point: a disc in its colour and opacity, with an edge of a colour, an opacity and a width, or
+    /// none. `false`, drawing nothing, where it is to be drawn as any other shape ([`crate::dots`]).
+    pub(crate) fn dot(
+        &mut self,
+        (cx, cy, r): (f32, f32, f32),
+        (c, alpha): (Rgb, f32),
+        edge: Option<(Rgb, f32, f32)>,
+    ) -> bool {
+        // (a picture of shapes keeps each one's outline; high contrast draws its own marks)
+        if !self.painted || self.recording() || high_contrast_on() {
+            return false;
+        }
+        let mut at = [tiny_skia::Point::from_xy(cx, cy)];
+        self.tf().map_points(&mut at);
+        let rgb = |c: Rgb| {
+            let c = c.shown();
+            [c.0, c.1, c.2]
+        };
+        let d = crate::dots::Dot {
+            cx: at[0].x,
+            cy: at[0].y,
+            r: r * self.scale,
+            fill: (rgb(c), alpha),
+            edge: edge.map(|(c, a, w)| (rgb(c), a, w * self.scale)),
+        };
+        self.dots.lay(&mut self.pm, &d)
+    }
+
     pub fn circle(&mut self, cx: f32, cy: f32, r: f32, fill: Option<(Rgb, f32)>, stroke: Option<(Rgb, f32)>) {
+        if let (Some(fill), None) = (fill, stroke)
+            && self.dot((cx, cy, r), fill, None)
+        {
+            return;
+        }
         if let Some((c, a)) = fill
             && inks::point_mark(self, (finite(cx), finite(cy)), finite(r).max(0.05), c, a)
         {
@@ -1951,6 +2030,16 @@ impl Canvas {
 
     /// Composites `other` at logical position (`x`, `y`) with `opacity`.
     pub fn draw(&mut self, other: &Canvas, x: f32, y: f32, opacity: f32) {
+        self.compose(other, other.hits.clone(), x, y, opacity);
+    }
+
+    /// [`Canvas::draw`] of a canvas that is drawn once: its hit regions are moved, not copied.
+    pub(crate) fn draw_once(&mut self, mut other: Canvas, x: f32, y: f32, opacity: f32) {
+        let hits = std::mem::take(&mut other.hits);
+        self.compose(&other, hits, x, y, opacity);
+    }
+
+    fn compose(&mut self, other: &Canvas, hits: Vec<crate::hits::Hit>, x: f32, y: f32, opacity: f32) {
         let px = self.layer_px(x, other.w) as i32;
         let py = (finite(y) * self.scale).round() as i32;
         if self.recording()
@@ -1980,17 +2069,20 @@ impl Canvas {
             self.pm
                 .draw_pixmap(px, py, other.pm.as_ref(), &paint, Transform::identity(), None);
         }
-        // the composited canvas's text, where it is visible (centre inside that canvas)
+        // the composited canvas's text, where its letters are seen: a line the edge cuts is listed, as cut
         if opacity > 0.0 {
             let (ox, oy) = (px as f32 / self.scale.max(1e-6), py as f32 / self.scale.max(1e-6));
             let room = MAX_TEXT_RUNS.saturating_sub(self.texts.len());
+            let (cw, ch) = (other.w, other.h);
+            let letters = |r: &TextRun| (r.y + 0.2 * r.h, r.y + 0.8 * r.h);
             let shown = other.texts.iter().filter(|r| {
                 let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
-                (0.0..=other.w).contains(&cx) && (0.0..=other.h).contains(&cy)
+                let (y0, y1) = letters(r);
+                let upright = r.rotate == 0.0 && y0 < ch - 1.0 && y1 > 1.0 && cx >= 0.0 && cx <= cw;
+                upright || ((0.0..=cw).contains(&cx) && (0.0..=ch).contains(&cy))
             });
-            let (cw, ch) = (other.w, other.h);
             let cut = |r: &TextRun| {
-                let (y0, y1) = (r.y + 0.2 * r.h, r.y + 0.8 * r.h);
+                let (y0, y1) = letters(r);
                 r.rotate == 0.0 && (r.x < -0.5 || r.x + r.w > cw + 0.5 || y0 < -0.5 || y1 > ch + 0.5)
             };
             self.texts.extend(shown.take(room).map(|r| TextRun {
@@ -2010,18 +2102,18 @@ impl Canvas {
             }
             let room = crate::hits::MAX_HITS.saturating_sub(self.hits.len());
             self.hits.extend(
-                other
-                    .hits
-                    .iter()
+                hits.into_iter()
                     .filter(|h| {
                         let (x, y, w, hh) = h.shape.bounds();
                         x < other.w && y < other.h && x + w > 0.0 && y + hh > 0.0
                     })
                     .take(room)
                     .map(|h| {
-                        let mut out = h.moved(ox, oy);
-                        out.stop = h.stop.zip(base).map(|((p, s), b)| (p.saturating_add(b), s));
-                        out
+                        let stop = h.stop.zip(base).map(|((p, s), b)| (p.saturating_add(b), s));
+                        crate::hits::Hit {
+                            stop,
+                            ..h.moved(ox, oy)
+                        }
                     }),
             );
         }
@@ -2188,7 +2280,7 @@ fn text_coverage(color: Rgb) -> [u8; 256] {
 }
 
 /// Coverage boost of dark text (black) and of light text (white): with these the ink of table
-/// text matches Desktop 2.158's captures (render oracle, docs/dev/render.md).
+/// text matches Desktop 2.158's captures (render oracle, docs/dev/render.md, "Shaping, hinting and ink").
 const TEXT_BOOST_DARK: f32 = 1.6;
 const TEXT_BOOST_LIGHT: f32 = 1.2;
 

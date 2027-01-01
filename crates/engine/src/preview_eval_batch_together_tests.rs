@@ -523,6 +523,18 @@ fn several_readers_at_once_are_told_what_each_is_alone() {
     assert!(asked > small, "{asked} asked, {small} without memory");
 }
 
+/// The visuals of the first page once each is read: a snapshot takes no longer than its time, whatever is left.
+fn read_whole(s: &Session) -> Vec<Value> {
+    for _ in 0..500 {
+        let snap = s.snapshot();
+        let visuals = snap["report"]["pages"][0]["visuals"].as_array().unwrap();
+        if visuals.iter().all(|v| !v["data"].is_null()) {
+            return visuals.clone();
+        }
+    }
+    panic!("a visual is never read");
+}
+
 /// The visuals of a page, under a role and at a day after others, show what a session just opened shows of them: their rows, or
 /// why there are none.
 #[test]
@@ -584,8 +596,7 @@ fn visuals_of_a_session_left_open_are_those_of_one_just_opened() {
                 for (id, p) in &last {
                     run(s, id, p.clone());
                 }
-                let snap = held(s, role, how, |s| s.snapshot());
-                let visuals = snap["report"]["pages"][0]["visuals"].as_array().unwrap().clone();
+                let visuals = held(s, role, how, |s| read_whole(s));
                 let of = |v: &Value| {
                     json!([
                         v["type"],
@@ -684,7 +695,7 @@ fn a_visual_whose_item_is_refused_shows_no_figure_without_it() {
             "report.filter",
             json!({"field": format!("{group}[Name]"), "in": [item]}),
         );
-        s.snapshot()["report"]["pages"][0]["visuals"][0]["data"].clone()
+        read_whole(&s)[0]["data"].clone()
     };
     let one = shown("G", "share");
     assert_eq!(one["rows"][0][0].as_f64(), Some(1.0), "{one}");
@@ -762,7 +773,7 @@ fn a_role_refused_memory_is_read_once_there_is_some() {
     let pool: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
     s.preview.lock().memory.pool = Some(pool);
     let q = "EVALUATE ROW(\"n\", [Units])";
-    let shown = |s: &mut Session| s.snapshot()["report"]["pages"][0]["visuals"][0]["data"].clone();
+    let shown = |s: &mut Session| read_whole(s)[0]["data"].clone();
     for how in [Held::Served, Held::ViewAs] {
         pool.set_limit(Some(1));
         let short = held(&mut s, "Bikes", how, |s| by_blocks(s, q).0).unwrap_err();

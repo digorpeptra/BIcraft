@@ -1027,8 +1027,23 @@ pub(super) fn inject_waiting(s: &Session, d: &Data, r: &mut Rng, chunk: usize) -
     all
 }
 
+thread_local! {
+    /// Whether [`inject_waiting`] gives texts as a file's reader does, by row.
+    pub(super) static TEXTS_AS_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// `values` as the rows of a column of numbers of the type `ty`; `None`: another type.
 fn numbers_as_rows(ty: &str, values: &[CellValue]) -> Option<Rows> {
+    if TEXTS_AS_ROWS.with(std::cell::Cell::get) && values.iter().any(|v| matches!(v, CellValue::Text(_))) {
+        let mut rows = bicraft_vertipaq::TextRows::with_capacity(values.len());
+        for v in values {
+            match v {
+                CellValue::Text(t) => assert!(rows.push(t)),
+                _ => rows.push_blank(),
+            }
+        }
+        return Some(Rows::Texts(rows));
+    }
     let blank = || {
         values
             .iter()

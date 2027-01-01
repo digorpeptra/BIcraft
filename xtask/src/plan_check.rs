@@ -1,6 +1,6 @@
 //! `cargo xtask plan-check [--check | --write] [--base REF]`: the planning documents agree with
 //! each other. Not part of `cargo xtask ci` (the code gate): the lead runs it at each merge, and
-//! CI runs it in its own job (`.github/workflows/plan-check.yml`, docs/dev/ci.md).
+//! CI runs it in its own job (`.github/workflows/plan-check.yml`, docs/dev/checks.md, "Planning documents").
 //!
 //! - **Gaps.** Each row of the open table of `docs/gaps.md` links to its own entry heading in
 //!   `docs/gaps-open.md`, or to a note; no id twice in the table or among the entries; each entry
@@ -248,7 +248,7 @@ pub fn slug(heading: &str) -> String {
 
 /// A heading's text as GitHub renders it: backticks, emphasis stars, HTML tags and link
 /// destinations dropped (`[text](url)` keeps `text`).
-fn without_code_marks(heading: &str) -> String {
+pub fn without_code_marks(heading: &str) -> String {
     let mut s = String::new();
     let mut rest = heading;
     while let Some(k) = rest.find("](") {
@@ -272,7 +272,7 @@ fn without_code_marks(heading: &str) -> String {
 }
 
 /// The headings of `text`: (line, text, anchor), duplicates suffixed `-1`, `-2` as GitHub does.
-fn headings(text: &str) -> Vec<(usize, String, String)> {
+pub fn headings(text: &str) -> Vec<(usize, String, String)> {
     let lines = prose_lines(text);
     let mut raw: Vec<(usize, String)> = Vec::new();
     let mut prev: Option<(usize, &str)> = None;

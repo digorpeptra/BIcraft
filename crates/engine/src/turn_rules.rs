@@ -150,7 +150,7 @@ const SCATTER: &[Rule] = &[
     LEGEND,
 ];
 const TABLE: &[Rule] = &[
-    // headers start from the left (docs/dev/render.md)
+    // headers start from the left (docs/dev/render.md, "Tables and matrices")
     body("columnHeaders", "alignment", Kind::Side, "'Left'", When::Always),
     body("columnHeaders", "columnAdjustment", Kind::Grow, "", When::Always),
 ];

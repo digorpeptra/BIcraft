@@ -1,4 +1,4 @@
-//! The scalar functions of the plan by blocks (`docs/dev/batch-evaluation.md`): each a function of values that
+//! The scalar functions of the plan by blocks (`docs/dev/engine.md`, "Add a function"): each a function of values that
 //! any thread may call, made of the evaluator's own. One not listed here is asked of the evaluator itself,
 //! once for each different value ([`bridged`]).
 //!

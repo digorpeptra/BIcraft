@@ -64,58 +64,66 @@ fn body(pm: &Pixmap, at: &Position) -> Vec<u8> {
     out
 }
 
-/// In both languages: each variant is drawn with data, and what its settings change is seen.
+/// Each variant is drawn with data, and what its settings change is seen.
 /// One whose settings change nothing would teach a setting that does nothing.
 #[test]
 fn every_variant_draws_and_differs_from_the_default() {
+    draws_and_differs("en");
+}
+
+/// The same report in French: a test of its own, so that the two are drawn side by side.
+#[test]
+fn every_variant_draws_and_differs_from_the_default_in_french() {
+    draws_and_differs("fr");
+}
+
+fn draws_and_differs(lang: &str) {
     let tmp = TempDir::new("inspiration");
     let mut idle = Vec::new();
-    for lang in ["en", "fr"] {
-        let mut s = report(lang);
-        let pages = s.report.as_ref().unwrap().pages.len();
-        for p in 1..pages {
-            let name = s.report.as_ref().unwrap().pages[p].display_name.clone();
-            let all = variants(&s, p);
-            assert!((3..=5).contains(&all.len()), "{name}: {} variants", all.len());
-            let (drawn, status) = draw(&mut s, p, &tmp);
-            for v in &all {
-                let st = status
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|x| x["name"] == json!(v.name));
-                let st = st.unwrap();
-                assert_eq!(
-                    (&st["status"], &st["data"]),
-                    (&json!("drawn"), &json!("ok")),
-                    "{lang} {name}: {st}"
-                );
+    let mut s = report(lang);
+    let pages = s.report.as_ref().unwrap().pages.len();
+    for p in 1..pages {
+        let name = s.report.as_ref().unwrap().pages[p].display_name.clone();
+        let all = variants(&s, p);
+        assert!((3..=5).contains(&all.len()), "{name}: {} variants", all.len());
+        let (drawn, status) = draw(&mut s, p, &tmp);
+        for v in &all {
+            let st = status
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["name"] == json!(v.name));
+            let st = st.unwrap();
+            assert_eq!(
+                (&st["status"], &st["data"]),
+                (&json!("drawn"), &json!("ok")),
+                "{lang} {name}: {st}"
+            );
+        }
+        let looks: Vec<Vec<u8>> = all.iter().map(|v| body(&drawn, &v.position)).collect();
+        for (i, a) in looks.iter().enumerate() {
+            for (j, b) in looks.iter().enumerate().skip(i + 1) {
+                assert!(a != b, "{lang} {name}: variants {} and {} are one", i + 1, j + 1);
             }
-            let looks: Vec<Vec<u8>> = all.iter().map(|v| body(&drawn, &v.position)).collect();
-            for (i, a) in looks.iter().enumerate() {
-                for (j, b) in looks.iter().enumerate().skip(i + 1) {
-                    assert!(a != b, "{lang} {name}: variants {} and {} are one", i + 1, j + 1);
+        }
+        // the same visuals without a setting: their type and fields alone
+        let mut plain = s.report.clone();
+        for v in &mut plain.as_mut().unwrap().pages[p].visuals {
+            if all.iter().any(|a| a.name == v.name) {
+                v.visual_extra.shift_remove("objects");
+                v.filter_config = None;
+                if let Some(q) = v.visual_extra.get_mut("query").and_then(Value::as_object_mut) {
+                    q.shift_remove("sortDefinition");
                 }
             }
-            // the same visuals without a setting: their type and fields alone
-            let mut plain = s.report.clone();
-            for v in &mut plain.as_mut().unwrap().pages[p].visuals {
-                if all.iter().any(|a| a.name == v.name) {
-                    v.visual_extra.shift_remove("objects");
-                    v.filter_config = None;
-                    if let Some(q) = v.visual_extra.get_mut("query").and_then(Value::as_object_mut) {
-                        q.shift_remove("sortDefinition");
-                    }
-                }
-            }
-            let kept = std::mem::replace(&mut s.report, plain);
-            let (bare, _) = draw(&mut s, p, &tmp);
-            s.report = kept;
-            for (i, (v, look)) in all.iter().zip(&looks).enumerate() {
-                let set = v.visual_extra.contains_key("objects") || v.filter_config.is_some();
-                if set && *look == body(&bare, &v.position) {
-                    idle.push(format!("{lang} {name}, variant {}", i + 1));
-                }
+        }
+        let kept = std::mem::replace(&mut s.report, plain);
+        let (bare, _) = draw(&mut s, p, &tmp);
+        s.report = kept;
+        for (i, (v, look)) in all.iter().zip(&looks).enumerate() {
+            let set = v.visual_extra.contains_key("objects") || v.filter_config.is_some();
+            if set && *look == body(&bare, &v.position) {
+                idle.push(format!("{lang} {name}, variant {}", i + 1));
             }
         }
     }

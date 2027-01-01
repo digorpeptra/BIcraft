@@ -33,7 +33,7 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftMap5C8E1A3D7F9B2C4E6A8D0F1B",
     name: "bicraftMap",
     display_name: "BIcraft Map",
-    version: "2.4.1.0",
+    version: "2.5.0.0",
     description: "A map in four styles: bubbles, flows, colored areas or density, drawn from Natural Earth's outlines inside the visual, without any network access (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         role("location", "Location", "Grouping"),

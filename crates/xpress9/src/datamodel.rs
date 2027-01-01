@@ -947,9 +947,7 @@ pub(crate) fn renumber_blocks(
 /// The worker count for `chunks` chunks.
 fn worker_count(plan: &FramingPlan, chunks: usize) -> usize {
     let wanted = if plan.threads == 0 {
-        std::thread::available_parallelism()
-            .map_or(1, std::num::NonZero::get)
-            .min(MAX_AUTO_THREADS)
+        bicraft_env::threads::processors().min(MAX_AUTO_THREADS)
     } else {
         plan.threads
     };

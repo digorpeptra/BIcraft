@@ -449,3 +449,48 @@ fn kql_database_reads_a_fabric_kql_database_by_its_query_uri() {
         "{seen:?}"
     );
 }
+
+/// A query nobody waits for any more is cancelled on its cluster, by its own id; one that ends by itself is not.
+#[test]
+fn a_query_given_up_is_cancelled_at_the_cluster() {
+    let slow = |db: &str, q: &str, mgmt: bool| {
+        if q.contains("slow") {
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        answer(db, q, mgmt)
+    };
+    let srv = fake::start(Script::new(TOKEN, Arc::new(slow))).unwrap();
+    let c = connector(TOKEN, plain());
+    let prefix = Arg::Record(vec![("ClientRequestIdPrefix".into(), Arg::Text("a\"b;".into()))]);
+    let args = vec![Arg::Text("Shop".into()), Arg::Null, prefix];
+    let read = |q: &RemoteQuery| open(&c, &srv, "AzureDataExplorer.Contents", args.clone()).fetch(q, 10);
+    let orders = RemoteQuery {
+        table: vec!["Orders".into()],
+        ..Default::default()
+    };
+    read(&orders).unwrap();
+    let cancels = || {
+        let seen = srv.seen().requests;
+        let of = |q: &fake::Request| q.csl.starts_with(".cancel").then(|| q.csl.clone());
+        (seen.iter().filter_map(of).collect::<Vec<_>>(), seen)
+    };
+    assert_eq!(cancels().0, [""; 0]);
+    let q = RemoteQuery {
+        filter: vec![Pred::Compare {
+            column: "name".into(),
+            op: CmpOp::Eq,
+            value: Literal::Text("slow".into()),
+        }],
+        ..orders
+    };
+    let (r, on) = bicraft_data::wire::fake::cancelled_after(Duration::from_millis(300), || read(&q));
+    assert!(r.is_err() && on < Duration::from_secs(2), "{on:?} {r:?}");
+    let (sent, seen) = cancels();
+    let id = &seen
+        .iter()
+        .find(|q| q.path.contains("query") && q.csl.contains("slow"))
+        .unwrap()
+        .request_id;
+    assert!(id.starts_with("a\"b;bicraft;"), "{id}");
+    assert_eq!(sent, [format!(".cancel query \"{}\"", id.replace('"', "\\\""))]);
+}

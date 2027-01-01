@@ -7,9 +7,10 @@ use std::sync::Arc;
 use bicraft_vertipaq::CellValue;
 
 use super::super::super::store::{ALWAYS_BY_ROW, WaitingColumn};
+use super::super::ranks::ENDS_MET;
 use super::super::same_tests::{
-    Answer, Draw, EXACT, agree, apart, filled, inject, inject_waiting, of_rows, reference, session, several,
-    unanswered, var, wider,
+    Answer, Draw, EXACT, TEXTS_AS_ROWS, agree, apart, filled, inject, inject_waiting, of_rows, reference,
+    session, several, unanswered, var, wider,
 };
 use super::super::storage::blocks::AS_READ;
 use super::super::storage_fuzz::Rng;
@@ -17,8 +18,25 @@ use super::super::storage_tests::evaluate;
 use super::run::asread::{BY_CODE, PRODUCTS, READ, SHARED};
 use super::tests::{as_the_reference, by_blocks, by_blocks_shared, two_groups, value};
 
+/// Languages that tell texts apart by rules of their own, and letters their rules are about.
+const LANGUAGES: [(&str, &[&str]); 7] = [
+    ("fr-FR", &["é", "É", "è", "œ", "Œ", "ç", "à", "-", "x"]),
+    ("de-DE", &["ß", "ü", "Ü", "ä", "a", "ö", "S", "'"]),
+    ("cs-CZ", &["ë", "ė", "ch", "C", "h", "č", "Č", "d"]),
+    ("tr-TR", &["i", "I", "ı", "İ", "ş", "Ş", "ğ", "k"]),
+    ("ru-RU", &["ж", "Ж", "ё", "е", "й", "Щ", "-", "x"]),
+    ("ja-JP", &["ア", "ｱ", "あ", "カ", "漢", "字", "Ａ", "a"]),
+    ("el-GR", &["σ", "Σ", "ς", "ά", "α", "Ω", "ω", "x"]),
+];
+
 /// Queries of a model.
 const PER_MODEL: u64 = 12;
+
+/// Whether the tests ask for tables written and read back (`docs/dev/checks.md`): no column of theirs waits as it was read, so that
+/// the answers are compared and not which columns were read so.
+fn read_back() -> bool {
+    bicraft_env::var("BICRAFT_TABLE_READ_BACK").is_ok_and(|v| v.trim() == "1")
+}
 
 /// A column of numbers of the sales added up alone.
 fn added(r: &mut Draw) -> String {
@@ -221,12 +239,15 @@ fn a_question_has_one_answer_before_and_after_the_codes() {
     );
     assert!(by_row as u64 > cases / 20, "{by_row}");
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n\n"));
-    assert!(read as u64 > cases / 2, "{read}");
+    assert!(read_back() || read as u64 > cases / 2, "{read}");
 }
 
 /// The first questions wait for no code of what they add up, and those that come back to it have the codes.
 #[test]
 fn what_is_added_up_is_not_numbered_first() {
+    if read_back() {
+        return;
+    }
     let mut r = Rng(9_380_001);
     let d = wider(&mut r);
     let mut s = session(&d);
@@ -266,7 +287,7 @@ fn what_is_added_up_is_not_numbered_first() {
 /// import kept it, and each member has what its rows add up to, by one such column, two, and others beside them.
 #[test]
 fn what_members_share_is_added_up_as_it_was_read() {
-    let before = SHARED.with(std::cell::Cell::get);
+    let mut each = [0; 5];
     for seed in 0..24 {
         let mut r = Rng(10_480_000 + seed);
         let d = several(&mut r, false);
@@ -278,7 +299,11 @@ fn what_members_share_is_added_up_as_it_was_read() {
             "Plans[Month], Team[Squad]",
         ] {
             let c = *r.pick::<&str>(&["Sales[Qty]", "Sales[Amount]", "Sales[Weight]"]);
-            for agg in ["SUM", "AVERAGE", "MIN", "MAX", "COUNT"] {
+            for (agg, met) in ["SUM", "AVERAGE", "MIN", "MAX", "COUNT"]
+                .into_iter()
+                .zip(&mut each)
+            {
+                let before = SHARED.with(std::cell::Cell::get);
                 let q = format!("EVALUATE SUMMARIZECOLUMNS({by}, \"a\", {agg}({c}))");
                 inject(&s, &d);
                 let (ready, _) = by_blocks(&mut s, &q);
@@ -289,11 +314,11 @@ fn what_members_share_is_added_up_as_it_was_read() {
                     "seed {seed} {q}: {:?}",
                     apart(&ready, &got, EXACT)
                 );
+                *met += SHARED.with(std::cell::Cell::get) - before;
             }
         }
     }
-    let shared = SHARED.with(std::cell::Cell::get) - before;
-    assert!(shared > 60, "{shared}");
+    assert!(read_back() || each.iter().all(|shared| *shared > 10), "{each:?}");
 }
 
 /// What a `FILTER` over all the values of a column compares waits for no code, nor does a key of a table that the question does not
@@ -333,7 +358,7 @@ fn what_is_compared_among_all_values_waits_for_no_code() {
             "{q}: {:?}",
             apart(&want, &got, EXACT)
         );
-        assert!(!made || ready(&s, "date"), "{q}");
+        assert!(read_back() || !made || ready(&s, "date"), "{q}");
     }
 }
 
@@ -404,7 +429,7 @@ fn a_zero_has_the_sign_of_the_first_one() {
         assert_eq!(why, None);
         // (compared as they are written, not as numbers, of which the two are equal)
         assert_eq!(got.unwrap().to_string(), ready.unwrap().to_string());
-        assert!(!crate::preview::ready_columns(&s, "sales").is_empty());
+        assert!(read_back() || !crate::preview::ready_columns(&s, "sales").is_empty());
         // (which tells nothing of what is no zero)
         let d = filled(d, "Weight", |i| {
             if i % 7 == 3 { CellValue::Real(2.5) } else { zero(i) }
@@ -503,7 +528,9 @@ fn texts_of_a_row_each_are_searched_as_they_were_read() {
         ));
     }
     // (that which tells a small letter from a capital depends on the spelling its column keeps)
-    assert_eq!(read, [(3, false), (3, false), (3, false), (3, false), (2, true)]);
+    if !read_back() {
+        assert_eq!(read, [(3, false), (3, false), (3, false), (3, false), (2, true)]);
+    }
 }
 
 /// Rows that have one of a few ids, and those that have none, are looked for where the file's pages left them: nobody tells ten
@@ -557,6 +584,178 @@ fn an_id_and_a_blank_are_looked_for_among_the_rows() {
         let made = crate::preview::ready_columns(&s, "sales");
         assert!(!made.iter().any(|c| c == "tag"), "{q}");
     }
+}
+
+/// Texts and pieces of texts are looked for so whatever the language of the model is, its letters written in their two cases and with
+/// their accents: the rows are those of the ready column, whose codes nobody makes.
+#[test]
+fn texts_of_a_language_are_looked_for_among_the_rows() {
+    let mut kept = std::collections::BTreeMap::new();
+    let mut found = 0;
+    for (n, (culture, letters)) in LANGUAGES.into_iter().enumerate() {
+        let mut r = Rng(13_950_000 + n as u64);
+        let word = |r: &mut Rng, most: u64| -> String {
+            (0..=r.below(most)).map(|_| *r.pick::<&str>(letters)).collect()
+        };
+        let mut texts: Vec<String> = Vec::new();
+        for i in 0..40_000usize {
+            let text = match i % 40 {
+                // (one of those before, in the other case)
+                3 => texts[i / 2].to_uppercase(),
+                4 => texts[i / 2].to_lowercase(),
+                _ => format!("{}{}", word(&mut r, 5), i / 3),
+            };
+            texts.push(text);
+        }
+        let tag = |i: usize| match i % 97 {
+            4 => CellValue::Null,
+            _ => CellValue::Text(texts[i].clone()),
+        };
+        let d = filled(of_rows(&mut r, texts.len() as u64), "Tag", tag);
+        let mut s = session(&d);
+        s.model.as_mut().unwrap().culture = Some(culture.into());
+        let mut filters = Vec::new();
+        for _ in 0..4 {
+            let (a, b) = (r.pick(&texts).clone(), r.pick(&texts).to_uppercase());
+            filters.push(format!("TREATAS({{\"{a}\", \"{b}\"}}, Sales[Tag])"));
+            filters.push(format!("FILTER(ALL(Sales[Tag]), Sales[Tag] = \"{b}\")"));
+            filters.push(format!(
+                "FILTER(KEEPFILTERS(VALUES(Sales[Tag])), Sales[Tag] IN {{\"{a}\", \"{b}\"}})"
+            ));
+        }
+        let looked_for = filters.len();
+        for _ in 0..6 {
+            let piece = word(&mut r, 2);
+            filters.push(format!(
+                "FILTER(KEEPFILTERS(VALUES(Sales[Tag])), CONTAINSSTRING(Sales[Tag], \"{piece}\"))"
+            ));
+        }
+        for (k, filter) in filters.iter().enumerate() {
+            let q = format!(
+                "EVALUATE SUMMARIZECOLUMNS(Prod[Name], {filter}, \"a\", SUM(Sales[Qty]), \"b\", COUNTROWS(Sales))"
+            );
+            inject(&s, &d);
+            let (ready, _) = by_blocks(&mut s, &q);
+            let want = reference(&mut s, &q);
+            assert!(
+                as_the_reference(&want, &ready, false),
+                "{culture}: {q}: {:?}",
+                apart(&want, &ready, EXACT)
+            );
+            found += usize::from(ready.as_ref().is_ok_and(|v| v.to_string().len() > 2));
+            inject_waiting(&s, &d, &mut r, 17_000);
+            let (got, why) = by_blocks(&mut s, &q);
+            assert_eq!(why, None);
+            assert!(
+                agree(&ready, &got, false, EXACT),
+                "{culture}: {q}: {:?}",
+                apart(&ready, &got, EXACT)
+            );
+            let made = crate::preview::ready_columns(&s, "sales");
+            let as_it_was = !made.iter().any(|c| c == "tag");
+            assert!(as_it_was || k >= looked_for, "{culture}: {q}");
+            *kept.entry(culture).or_insert(0) += usize::from(as_it_was && k >= looked_for);
+        }
+    }
+    assert!(found > 100, "{found} found something");
+    if read_back() {
+        return;
+    }
+    // (where two letters that are one are found as two, the spelling its column keeps tells)
+    for culture in ["fr-FR", "de-DE", "ru-RU", "ja-JP"] {
+        assert_eq!(kept.get(culture), Some(&6), "{culture}: {kept:?}");
+    }
+    assert!(kept.values().sum::<usize>() < 6 * kept.len(), "{kept:?}");
+}
+
+/// A piece of text is looked for among the texts that the chunks of a column have, where they are few: once for each of a chunk's, and
+/// no code of the column is made.
+#[test]
+fn a_piece_is_looked_for_in_the_few_texts_of_each_chunk() {
+    TEXTS_AS_ROWS.with(|t| t.set(true));
+    for (n, culture) in ["en-US", "fr-FR"].into_iter().enumerate() {
+        let mut r = Rng(13_970_000 + n as u64);
+        let tag = |i: usize| match i % 101 {
+            7 => CellValue::Null,
+            _ => CellValue::Text(format!("{} n° {}", ["Été", "ÉTÉ", "Hiver"][i % 3], i * 7 % 130)),
+        };
+        let d = filled(of_rows(&mut r, 90_000), "Tag", tag);
+        let mut s = session(&d);
+        s.model.as_mut().unwrap().culture = Some(culture.into());
+        for piece in ["n° 12", "été", "HIVER N", "9", "nowhere"] {
+            for test in [
+                format!("CONTAINSSTRING(Sales[Tag], \"{piece}\")"),
+                format!("SEARCH(\"{piece}\", Sales[Tag], 1, 0) >= 1"),
+            ] {
+                let q = format!(
+                    "EVALUATE SUMMARIZECOLUMNS(Prod[Name], FILTER(KEEPFILTERS(VALUES(Sales[Tag])), {test}), \"a\", SUM(Sales[Qty]), \"b\", COUNTROWS(Sales))"
+                );
+                inject(&s, &d);
+                let (ready, _) = by_blocks(&mut s, &q);
+                // (a first chunk long enough not to be numbered as it comes)
+                inject_waiting(&s, &d, &mut r, 140_000);
+                let (got, why) = by_blocks(&mut s, &q);
+                assert_eq!(why, None);
+                assert!(
+                    agree(&ready, &got, false, EXACT),
+                    "{culture}: {q}: {:?}",
+                    apart(&ready, &got, EXACT)
+                );
+                let made = crate::preview::ready_columns(&s, "sales");
+                assert!(!made.iter().any(|c| c == "tag"), "{culture}: {q}");
+            }
+        }
+    }
+    TEXTS_AS_ROWS.with(|t| t.set(false));
+}
+
+/// The first and the last text of each group are found by comparing the texts of its rows, in the order of the language, a blank and a
+/// group without a text among them; a column asked often is put in order once.
+#[test]
+fn the_ends_of_groups_are_those_of_the_order() {
+    TEXTS_AS_ROWS.with(|t| t.set(true));
+    let before = ENDS_MET.with(std::cell::Cell::get);
+    for (n, (culture, letters)) in LANGUAGES
+        .into_iter()
+        .chain([("en-US", &["a", "B", "é", "-", "Z"][..])])
+        .enumerate()
+    {
+        let mut r = Rng(13_960_000 + n as u64);
+        let texts: Vec<CellValue> = (0..20_000)
+            .map(|i| match i % 11 {
+                0 => CellValue::Null,
+                _ => {
+                    let word: String = (0..=r.below(4)).map(|_| *r.pick::<&str>(letters)).collect();
+                    CellValue::Text(format!("{word}{}", i % 7_000))
+                }
+            })
+            .collect();
+        let d = filled(of_rows(&mut r, texts.len() as u64), "Tag", |i| texts[i].clone());
+        let mut s = session(&d);
+        s.model.as_mut().unwrap().culture = Some(culture.into());
+        for by in ["Prod[Name]", "Sales[Qty]", "Cal[Month], Prod[Name]"] {
+            for under in ["", "FILTER(ALL(Prod[Name]), Prod[Name] <> \"p1\"), "] {
+                // (in memory as an import has them)
+                inject_waiting(&s, &d, &mut r, 17_000);
+                let q = format!(
+                    "EVALUATE SUMMARIZECOLUMNS({by}, {under}\"a\", MIN(Sales[Tag]), \"b\", MAX(Sales[Tag]))"
+                );
+                for again in 0..4 {
+                    let q = q.replace("\"a\"", &format!("\"a{again}\""));
+                    let (got, _) = by_blocks(&mut s, &q);
+                    let want = reference(&mut s, &q);
+                    assert!(
+                        as_the_reference(&want, &got, false),
+                        "{culture}: {q}: {:?}",
+                        apart(&want, &got, EXACT)
+                    );
+                }
+            }
+        }
+    }
+    TEXTS_AS_ROWS.with(|t| t.set(false));
+    let met = ENDS_MET.with(std::cell::Cell::get) - before;
+    assert!(met > 20, "{met}");
 }
 
 /// An expression over the rows asks for no code of the numbers it reads, whether it is a product, a branch or under a condition,
@@ -645,6 +844,9 @@ fn the_rows_of_a_list_are_shown_without_the_codes_of_their_columns() {
                     apart(&want, &got, EXACT)
                 );
                 let ready = crate::preview::ready_columns(&s, "sales");
+                if read_back() {
+                    continue;
+                }
                 assert_eq!(ready.contains(&"tag".into()), case == 3, "case {case}: {ready:?}");
                 for other in ["weight", "amount"] {
                     assert!(!ready.contains(&other.into()), "case {case}: {ready:?}");
@@ -698,7 +900,7 @@ fn two_columns_are_multiplied_as_they_were_read() {
         }
     }
     let made = PRODUCTS.with(std::cell::Cell::get) - before;
-    assert!(made * 2 > asked, "{made} of {asked}");
+    assert!(read_back() || made * 2 > asked, "{made} of {asked}");
 }
 
 /// The products of two columns that wait to be numbered are kept for the next question that asks for them in the same cells: its rows
@@ -729,7 +931,7 @@ fn products_of_columns_as_they_were_read_are_kept() {
         );
         made.push(PRODUCTS.with(std::cell::Cell::get) - before);
     }
-    assert_eq!(made, [1, 0]);
+    assert!(read_back() || made == [1, 0], "{made:?}");
 }
 
 /// The rows that a filter leaves in each cell are counted without a code of any column but those of the cells.
@@ -757,5 +959,8 @@ fn rows_are_counted_without_the_codes_of_a_column() {
     // (a filter that reaches the sales through their products reads the key it goes by)
     let but_keys = |of: &Vec<String>| of.iter().all(|c| c == "tag" || c == "prod");
     let alone = ready.iter().filter(|of| *of == &["tag"]).count();
-    assert!(ready.iter().all(but_keys) && alone > 3, "{ready:?}");
+    assert!(
+        read_back() || ready.iter().all(but_keys) && alone > 3,
+        "{ready:?}"
+    );
 }

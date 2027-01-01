@@ -74,7 +74,7 @@ fn odbc_with_the_duckdb_driver_navigates_database_schema_then_tables() {
         "#table(type table [id = Int32.Type, name = text, age = Int32.Type], \
          {{1, \"Ada\", 36}, {2, \"Bob\", null}, {3, \"Cy\", 7}})",
     );
-    // a column BIcraft does not read keeps its place, each cell an error saying why
+    // the generated column is computed
     eq(
         &opts,
         &format!("Table.ColumnNames({people})"),
@@ -82,8 +82,8 @@ fn odbc_with_the_duckdb_driver_navigates_database_schema_then_tables() {
     );
     eq(
         &opts,
-        &format!("Text.Contains((try {people}{{0}}[twice])[Error][Message], \"generated\")"),
-        "true",
+        &format!("Table.SelectColumns({people}, {{\"age\", \"twice\"}})"),
+        "#table(type table [age = Int32.Type, twice = Int32.Type], {{36, 72}, {null, null}, {7, 14}})",
     );
     // another schema, a decimal column
     let orders = format!(
@@ -287,7 +287,7 @@ fn duckdb_time_ns_time_tz_bit_and_bignum_load_as_m_times_text_and_numbers() {
     eq(&opts, &format!("{t}{{2101}}[b]"), "\"0101010101010101\"");
     // 24:00:00, which DuckDB allows, is past M's times
     eq(&opts, &format!("(try {t}{{2102}}[tn])[HasError]"), "true");
-    // GEOMETRY as its well-known text; a VARIANT column's table is refused
+    // GEOMETRY as its well-known text; a VARIANT as its value
     let g = item("geo");
     eq(&opts, &format!("List.Sum({g}[k])"), "45");
     eq(
@@ -297,9 +297,46 @@ fn duckdb_time_ns_time_tz_bit_and_bignum_load_as_m_times_text_and_numbers() {
     );
     eq(
         &opts,
-        &format!("(try Table.RowCount({}))[HasError]", item("var")),
-        "true",
+        &format!("List.FirstN({}[v], 4)", item("var")),
+        "{null, 1, 2, null}",
     );
+}
+
+#[test]
+fn a_variant_is_a_record_a_list_or_a_value_of_its_own_type() {
+    for name in ["variant", "variant2"] {
+        let (_dir, opts, path) = setup("mq-duckdb-variant", name);
+        let t = format!(
+            "Odbc.DataSource({}){{[Schema = \"main\", Item = \"v\"]}}[Data]",
+            conn(&path)
+        );
+        eq(
+            &opts,
+            &format!("{t}{{6}}[x]"),
+            "[id = 6, name = \"n6\", price = 1.5, tags = {6, 7}, deep = [on = true, day = #date(2024, 1, 7)]]",
+        );
+        eq(&opts, &format!("{t}{{2049}}[x]"), "\"text 2049\"");
+        eq(&opts, &format!("{t}{{2052}}[x]"), "{1, 2, 2052}");
+        eq(&opts, &format!("{t}{{4097}}[x]"), "4097000");
+        eq(
+            &opts,
+            &format!(
+                "Table.SelectColumns(Table.ExpandRecordColumn(Table.FirstN({t}, 3), \"x\", {{\"price\"}}), {{\"price\"}})"
+            ),
+            "#table({\"price\"}, {{0}, {0.25}, {0.5}})",
+        );
+        // the columns beside it load as those of any table
+        eq(&opts, &format!("List.Sum({t}[k])"), "19124020");
+        let sql = |q: &str| format!("Odbc.Query({}, \"{q}\")", conn(&path));
+        eq(
+            &opts,
+            &format!("{}{{0}}[x][id]", sql("SELECT x FROM v WHERE k = 9")),
+            "9",
+        );
+        // SQL does not compute with a value of any type
+        let refused = super::load_m_with(&sql("SELECT k FROM v WHERE x = 1"), &opts);
+        assert!(refused.is_err_and(|e| e.to_string().contains("comparisons")));
+    }
 }
 
 #[test]

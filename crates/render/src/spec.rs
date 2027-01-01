@@ -666,7 +666,7 @@ fn axis_of(v: Option<&Value>, at: &str, is_x: bool) -> Result<Axis, String> {
                     .and_then(parse_ref)
                     .ok_or_else(|| {
                         format!(
-                            "{sat}.field: `category`, `value`, `value.N` (N from 0 to {}) or `stack` (the stacked bars' total)",
+                            "{sat}.field: `category`, `value`, `value.N` (N from 0 to {}) or `stack` (the total of the stack)",
                             MAX_VALUES - 1
                         )
                     })?,
@@ -945,7 +945,7 @@ pub fn parse(v: &Value) -> Result<Spec, String> {
     }
     if x.sort.is_some_and(|s| s.by == SortBy::Stack) && !marks.iter().any(|m| m.stack) {
         return Err(
-            "spec.x.sort.field: `stack` sorts by the stacked bars' total, and no mark has `stack`".into(),
+            "spec.x.sort.field: `stack` sorts by the total of the stack, and no mark has `stack`".into(),
         );
     }
     Ok(Spec {
@@ -1104,6 +1104,9 @@ pub struct SpecData {
     /// selection highlighting this one: docs/formats/bicraft-visuals.md "Highlights"), by value
     /// column then row; empty when nothing is highlighted.
     pub highlights: Vec<Vec<Option<f64>>>,
+    /// The place of each row's category among those of every panel, in a small multiple with its own
+    /// scales: a category has one colour in all of them. Empty: the row's own place.
+    pub tints: Vec<usize>,
     /// The category column's format string: its dates are labelled with it.
     pub cat_format: String,
     /// The labels' language (a tag of [`crate::visual_words::languages`]: the UI's, as Power BI's `host.locale`).
@@ -1179,6 +1182,7 @@ impl SpecData {
             cats,
             values: columns("values"),
             highlights: columns("highlights"),
+            tints: Vec::new(),
             cat_format: format_of(v.get("categoryFormat").and_then(Value::as_str).unwrap_or("")),
             lang: lang_of(v.get("locale").and_then(Value::as_str).unwrap_or("")),
             locale: v
@@ -1267,6 +1271,11 @@ impl SpecData {
             .copied()
             .flatten()
             .filter(|x| x.is_finite())
+    }
+
+    /// The place that gives row `i`'s category its colour.
+    fn tint(&self, i: usize) -> usize {
+        self.tints.get(i).copied().unwrap_or(i)
     }
 
     /// Whether another visual's selection highlights this one.
@@ -1387,6 +1396,7 @@ pub(crate) fn data_of(ds: &Dataset, lang: &str) -> SpecData {
         cats,
         values,
         highlights,
+        tints: Vec::new(),
         cat_format: format_of(cat.and_then(|c| ds.cols.get(c)).map_or("", |c| c.fmt.as_str())),
         lang: lang_of(lang),
         locale: String::new(),
@@ -1913,11 +1923,24 @@ pub struct Deco {
     pub mark: identity::Mark,
     pub own: bool,
     pub lit: bool,
+    /// The value whose motif it takes (`crate::motif`).
+    pub motif: Option<std::sync::Arc<str>>,
     /// What an identity adds.
     pub worn: Option<Box<Worn>>,
 }
 
 impl Deco {
+    /// Whether it adds an edge, and nothing else outside high contrast.
+    fn is_edge_alone(&self) -> bool {
+        self.role.is_empty()
+            && self.grad.is_empty()
+            && self.shadow <= 0.0
+            && self
+                .worn
+                .as_ref()
+                .is_none_or(|w| w.pic.is_none() && w.pat.is_none() && w.cast.is_none())
+    }
+
     /// Whether it adds nothing outside high contrast.
     fn plain(&self) -> bool {
         *self
@@ -1926,6 +1949,7 @@ impl Deco {
                 mark: self.mark,
                 own: self.own,
                 lit: self.lit,
+                motif: self.motif.clone(),
                 ..Deco::default()
             }
     }
@@ -2411,7 +2435,7 @@ impl Frame<'_> {
     fn color_at(&self, m: &Mark, mi: usize, i: usize) -> String {
         match &m.color {
             Some(Color::Fixed(c)) => c.clone(),
-            Some(Color::ByCategory) => self.palette(i),
+            Some(Color::ByCategory) => self.palette(self.data.tint(i)),
             Some(Color::ByValue(r, a, b)) => match self.t_of(*r, i) {
                 Some(t) => lerp_color(a, b, t),
                 None => a.clone(),
@@ -2883,6 +2907,14 @@ fn subset(data: &SpecData, cats: Vec<Cat>, rows: &[Option<usize>]) -> SpecData {
         cats,
         values: cols(&data.values),
         highlights: cols(&data.highlights),
+        tints: match data.tints.is_empty() {
+            true => Vec::new(),
+            false => rows
+                .iter()
+                .enumerate()
+                .map(|(at, i)| i.and_then(|i| data.tints.get(i).copied()).unwrap_or(at))
+                .collect(),
+        },
         facets: Vec::new(),
         texts: kept(&data.texts),
         formats: kept(&data.formats),
@@ -3810,7 +3842,11 @@ fn layout_rows(
                 .filter_map(|ai| spec.marks.get(*ai).map(|a| (*ai, a)))
             {
                 for r in runs_of(&f, a, ai) {
-                    stacked_area(&f, a, ai, &r, &f.mark_color(a, ai), &mut out);
+                    let c = f.mark_color(a, ai);
+                    stacked_area(&f, a, ai, &r, &c, false, &mut out);
+                    if lit_area(&f, a).is_some() {
+                        stacked_area(&f, a, ai, &r, &c, true, &mut out);
+                    }
                 }
             }
         }
@@ -4168,6 +4204,7 @@ fn layout_facets(
             cats: union.clone(),
             values: sums,
             highlights: Vec::new(),
+            tints: Vec::new(),
             facets: Vec::new(),
             ..data.clone()
         };
@@ -4192,7 +4229,11 @@ fn layout_facets(
                     .collect(),
             )
         };
-        let d = subset(data, cats, &map);
+        let mut d = subset(data, cats, &map);
+        if independent && !crate::look::whole_areas(theme) {
+            let place = |i: &usize| union.iter().position(|u| u == cat(*i)).unwrap_or(*i);
+            d.tints = rows.iter().map(place).collect();
+        }
         panels.push((d, map));
     }
     // shared scales: the domains over every panel
@@ -4386,17 +4427,50 @@ fn runs_of(f: &Frame<'_>, m: &Mark, mi: usize) -> Vec<Vec<(f64, f64, usize)>> {
     runs
 }
 
+/// The value whose highlighted part a bar or an area from zero draws over its dimmed whole, when another
+/// visual highlights this one.
+fn lit_value(f: &Frame<'_>, m: &Mark) -> Option<usize> {
+    match (&m.y, &m.y2) {
+        (Some(Enc::Field(Ref::Value(k))), None) if f.data.highlighted() => Some(*k),
+        _ => None,
+    }
+}
+
+/// [`lit_value`] of an area; `None` in a version of the visual that only dims its points.
+fn lit_area(f: &Frame<'_>, m: &Mark) -> Option<usize> {
+    lit_value(f, m).filter(|_| !f.look.whole_areas)
+}
+
+/// The share of its value that is highlighted at row `i`, 0 to 1.
+fn lit_share(f: &Frame<'_>, m: &Mark, i: usize) -> f64 {
+    let Some((k, v)) = lit_value(f, m).and_then(|k| Some((k, f.data.value(k, i)?))) else {
+        return 0.0;
+    };
+    crate::look::part(v, f.data.highlight(k, i)).map_or(0.0, |p| p / v)
+}
+
 /// A stacked area's layer over one run of its points: a polygon for each stretch of its values
 /// of 0 or more on the rises and one for each stretch of its negative values under the falls, a
 /// stretch reaching the next point of the other side at no height, so the layers of a row never
-/// cover each other. A point alone between missing ones is an upright stroke of its height.
-fn stacked_area(f: &Frame<'_>, m: &Mark, mi: usize, r: &[(f64, f64, usize)], c: &str, out: &mut Vec<Prim>) {
+/// cover each other. A point alone between missing ones is an upright stroke of its height. `lit`: the
+/// highlighted part alone of each value, over the layer.
+fn stacked_area(
+    f: &Frame<'_>,
+    m: &Mark,
+    mi: usize,
+    r: &[(f64, f64, usize)],
+    c: &str,
+    lit: bool,
+    out: &mut Vec<Prim>,
+) {
+    let behind = !lit && lit_area(f, m).is_some();
     // the ends of the layer on one side at the run's point `k`
     let ends = |k: usize, below: bool| -> Option<(f64, f64, f64, bool)> {
         let (x, _, i) = r.get(k)?;
         let (from, len, _) = f.stack_at(mi, *i)?;
         let (from, to, there) = if (len < 0.0) == below {
-            (from, from + len, len != 0.0)
+            let high = if lit { len * lit_share(f, m, *i) } else { len };
+            (from, from + high, high != 0.0)
         } else {
             // the other side's total of the marks before this one: this layer is flat there
             let at = f.side_total(mi, *i, below);
@@ -4406,7 +4480,7 @@ fn stacked_area(f: &Frame<'_>, m: &Mark, mi: usize, r: &[(f64, f64, usize)], c: 
         Some((*x, ys(to), ys(from), there))
     };
     if let [(x, _, i)] = r {
-        if let Some((from, len, _)) = f.stack_at(mi, *i) {
+        if let Some((from, len, _)) = f.stack_at(mi, *i).filter(|_| !lit) {
             let (y0, y1) = (f.ys_kept(from), f.ys_kept(from + len));
             out.push(line(*x, y0, *x, y1, c, 3.0));
         }
@@ -4426,7 +4500,7 @@ fn stacked_area(f: &Frame<'_>, m: &Mark, mi: usize, r: &[(f64, f64, usize)], c: 
             if ends && !piece.is_empty() {
                 let mut points: Vec<(f64, f64)> = piece.iter().map(|(x, to, _)| (*x, *to)).collect();
                 points.extend(piece.iter().rev().map(|(x, _, from)| (*x, *from)));
-                out.push(Prim::Poly {
+                let layer = Prim::Poly {
                     points,
                     fill: c.to_string(),
                     opacity: m.opacity,
@@ -4435,6 +4509,10 @@ fn stacked_area(f: &Frame<'_>, m: &Mark, mi: usize, r: &[(f64, f64, usize)], c: 
                         mark: identity::Mark::Area,
                         ..Deco::default()
                     },
+                };
+                out.push(match behind {
+                    true => crate::look::dim(layer).inked(Ink::Empty),
+                    false => layer,
                 });
                 piece.clear();
             }
@@ -4549,7 +4627,7 @@ fn mark(
             Some(t) if m.kind == MarkType::Rect => Ink::Size(t),
             _ => Ink::Plain,
         },
-        Some(Color::ByCategory) => ink_of(m, i),
+        Some(Color::ByCategory) => ink_of(m, f.data.tint(i)),
         _ => ink_of(m, mi),
     };
     // the primitive just pushed is row i's (`fade`: dimmed when the row is not highlighted)
@@ -4617,11 +4695,7 @@ fn mark(
                 };
                 // highlighted: a bar of a value from zero draws its highlighted part over the
                 // dimmed full value; other bars are dimmed with their row
-                let partial = match (&m.y, &m.y2) {
-                    (Some(Enc::Field(Ref::Value(k))), None) if f.data.highlighted() => Some(*k),
-                    _ => None,
-                };
-                match partial {
+                match lit_value(f, m) {
                     Some(k) => {
                         out.push(crate::look::dim(draw(len)).inked(Ink::Empty));
                         hit_as(hits, out, i, false);
@@ -4687,20 +4761,38 @@ fn mark(
                     }
                 } else if !m.stack {
                     // (the stacked areas are drawn together: `layout_rows`)
-                    let mut pts: Vec<(f64, f64)> = r.iter().map(|(x, y, _)| (*x, *y)).collect();
-                    for (x, _, i) in r.iter().rev() {
-                        pts.push((*x, r2(f.base(m, *i))));
+                    let filled = |r: &[(f64, f64, usize)]| {
+                        let mut pts: Vec<(f64, f64)> = r.iter().map(|(x, y, _)| (*x, *y)).collect();
+                        for (x, _, i) in r.iter().rev() {
+                            pts.push((*x, r2(f.base(m, *i))));
+                        }
+                        Prim::Poly {
+                            points: pts,
+                            fill: c.clone(),
+                            opacity: m.opacity,
+                            ink: Ink::Veil(mi),
+                            deco: Deco {
+                                mark: identity::Mark::Area,
+                                ..Deco::default()
+                            },
+                        }
+                    };
+                    match lit_area(f, m) {
+                        None => out.push(filled(r)),
+                        // highlighted: its part over the dimmed whole, down to the base where a row has none
+                        Some(k) => {
+                            out.push(crate::look::dim(filled(r)).inked(Ink::Empty));
+                            let part = |i: usize| {
+                                let v = f.data.value(k, i).unwrap_or(0.0);
+                                crate::look::part(v, f.data.highlight(k, i)).unwrap_or(0.0)
+                            };
+                            let lit: Vec<(f64, f64, usize)> =
+                                r.iter().map(|(x, _, i)| (*x, r2(f.ys(part(*i))), *i)).collect();
+                            if lit.iter().any(|(_, _, i)| part(*i) != 0.0) {
+                                out.push(filled(&lit));
+                            }
+                        }
                     }
-                    out.push(Prim::Poly {
-                        points: pts,
-                        fill: c.clone(),
-                        opacity: m.opacity,
-                        ink: Ink::Veil(mi),
-                        deco: Deco {
-                            mark: identity::Mark::Area,
-                            ..Deco::default()
-                        },
-                    });
                 }
                 for (x, y, i) in r {
                     hits.push(Hit {
@@ -4820,6 +4912,9 @@ pub(crate) fn theme_value(v: &Value, ctx: &Ctx<'_>) -> Value {
     if crate::data::get(v, "earlier_look").as_bool() == Some(true) {
         theme["earlier"] = json!(true);
     }
+    if crate::data::get(v, "whole_areas").as_bool() == Some(true) {
+        theme["whole_areas"] = json!(true);
+    }
     if let Some(id) = identity::of_visual(v) {
         theme["identity"] = id;
     }
@@ -4902,26 +4997,6 @@ fn decorated(
     {
         cv.stroke(&p, c, alpha, deco.sw as f32, None);
     }
-}
-
-/// A circle around `at` in `fill`, of opacity `alpha.0` (its edge, `alpha.1`), with what the look adds.
-pub(crate) fn dot(
-    cv: &mut Canvas,
-    at: (f32, f32),
-    r: f32,
-    fill: &str,
-    alpha: (f32, f32),
-    deco: &Deco,
-    assets: Option<&dyn crate::Assets>,
-) {
-    let (cx, cy) = at;
-    if deco.plain() || deco.role == "disc" {
-        cv.circle(cx, cy, r, Some((rgb(fill), alpha.0)), None);
-        return;
-    }
-    let r = r.max(0.05);
-    let shape = |dx: f32, dy: f32, grow: f32| tiny_skia::PathBuilder::from_circle(cx + dx, cy + dy, r + grow);
-    decorated(cv, &shape, cy - r, cy + r, fill, alpha.0, alpha.1, deco, assets);
 }
 
 /// A bar whose free end leans by `s` pixels, all of them before the value: its furthest point is at
@@ -5009,16 +5084,54 @@ fn trend(cv: &mut Canvas, prims: &[Prim], a: f64, alpha: &dyn Fn(usize) -> f64) 
     Some(n)
 }
 
+/// Which of the primitives are points that others hide wholly ([`crate::dots::covered`]): no list where there are
+/// none, and where each is kept (an outline, high contrast).
+fn covered(cv: &Canvas, prims: &[Prim], alpha: &dyn Fn(usize) -> f64) -> Vec<bool> {
+    if prims.len() <= crate::crowd::MANY || cv.recording() || crate::canvas::high_contrast_on() {
+        return Vec::new();
+    }
+    let mut at = Vec::new();
+    let mut discs = Vec::new();
+    for (i, p) in prims.iter().enumerate() {
+        if let Prim::Circle {
+            cx,
+            cy,
+            r,
+            opacity,
+            deco,
+            ..
+        } = p
+            && deco.is_edge_alone()
+        {
+            at.push(i);
+            discs.push(crate::dots::Disc {
+                x: *cx,
+                y: *cy,
+                r: *r,
+                past: deco.sw.max(0.0) / 2.0,
+                opacity: opacity * alpha(i),
+            });
+        }
+    }
+    let mut out = vec![false; prims.len()];
+    for (i, hidden) in at.into_iter().zip(crate::dots::covered(&discs)) {
+        if let Some(o) = out.get_mut(i) {
+            *o = hidden;
+        }
+    }
+    out
+}
+
 /// Draws the primitives onto a visual's body, primitive `i` at opacity `alpha(i)` (a point the
 /// selection leaves out is drawn at [`crate::hits::DIM`]; text is faded towards white).
 pub(crate) fn draw_with(cv: &mut Canvas, prims: &[Prim], ctx: &Ctx<'_>, alpha: &dyn Fn(usize) -> f64) {
     // high contrast: the marks drawn with an ink, which a text over them keeps clear of
     let hc = crate::canvas::high_contrast_on();
     let mut under: Vec<(f64, f64, f64, f64)> = Vec::new();
-    let mut dots = crate::dots::Dots::of(cv, prims);
     let mut drawn = 0;
+    let covered = covered(cv, prims, alpha);
     for (i, p) in prims.iter().enumerate() {
-        if i < drawn {
+        if i < drawn || covered.get(i) == Some(&true) {
             continue;
         }
         let a = alpha(i).clamp(0.0, 1.0);
@@ -5098,7 +5211,15 @@ pub(crate) fn draw_with(cv: &mut Canvas, prims: &[Prim], ctx: &Ctx<'_>, alpha: &
                 width,
                 ..
             } => {
-                cv.polyline(&pt(points), rgb(stroke), a as f32, *width as f32, None);
+                // dimmed, a piece of a curve (a flow of a map) has flat ends: round ones would
+                // show a dark bead where two lie over one another
+                match crate::canvas::poly(&pt(points), false) {
+                    Some(l) if a < 1.0 && points.len() == 2 => {
+                        cv.stroke_plain(&l, rgb(stroke), a as f32, *width as f32, None)
+                    }
+                    Some(l) => cv.stroke(&l, rgb(stroke), a as f32, *width as f32, None),
+                    None => {}
+                }
             }
             Prim::Poly {
                 points,
@@ -5158,11 +5279,41 @@ pub(crate) fn draw_with(cv: &mut Canvas, prims: &[Prim], ctx: &Ctx<'_>, alpha: &
                     // (what an icon stands on: the icon has its own edge)
                     continue;
                 }
-                let (at, alpha) = ((*cx as f32, *cy as f32), ((*opacity * a) as f32, a as f32));
-                let paint =
-                    |cv: &mut Canvas, at: (f32, f32)| dot(cv, at, *r as f32, fill, alpha, deco, ctx.assets);
-                if !dots.set_down(cv, at, *r as f32, (fill, alpha, deco), &paint) {
-                    paint(cv, at);
+                if deco.plain() || deco.role == "disc" {
+                    cv.circle(
+                        *cx as f32,
+                        *cy as f32,
+                        *r as f32,
+                        Some((rgb(fill), (*opacity * a) as f32)),
+                        None,
+                    );
+                } else {
+                    let (cx, cy, r) = (*cx as f32, *cy as f32, (*r as f32).max(0.05));
+                    // (a point of thousands, with its edge)
+                    let edge = Rgb::parse(&deco.stroke).filter(|_| deco.sw > 0.0);
+                    if let (Some(edge), true) = (edge, deco.is_edge_alone())
+                        && cv.dot(
+                            (cx, cy, r),
+                            (rgb(fill), (*opacity * a) as f32),
+                            Some((edge, a as f32, deco.sw as f32)),
+                        )
+                    {
+                        continue;
+                    }
+                    let shape = |dx: f32, dy: f32, grow: f32| {
+                        tiny_skia::PathBuilder::from_circle(cx + dx, cy + dy, r + grow)
+                    };
+                    decorated(
+                        cv,
+                        &shape,
+                        cy - r,
+                        cy + r,
+                        fill,
+                        (*opacity * a) as f32,
+                        a as f32,
+                        deco,
+                        ctx.assets,
+                    );
                 }
             }
             Prim::Icon {

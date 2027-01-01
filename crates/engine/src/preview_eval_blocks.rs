@@ -1,5 +1,5 @@
-//! Row expressions evaluated by blocks of rows on the worker pool (`docs/dev/storage-engine.md`, "Row
-//! expressions by blocks"): the body of `SUMX(Sales, Sales[Qty] * (Sales[Price] -
+//! Row expressions evaluated by blocks of rows on the worker pool (`docs/dev/engine.md`, "Expressions computed by
+//! blocks"): the body of `SUMX(Sales, Sales[Qty] * (Sales[Price] -
 //! RELATED(Product[Cost])))`, the condition of `FILTER(Sales, Sales[Amount] * Sales[Qty] >
 //! MAX(…))`, when they read too many different values to be evaluated once per combination.
 //!

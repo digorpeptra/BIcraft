@@ -1,6 +1,6 @@
-//! Data the browser app leaves out of its first download (docs/dev/webui.md, "Parts loaded when asked
-//! for"): the icon gallery, the templates' pictures, the interface's languages,
-//! the maps' detailed layers, the faces that stand in for Calibri. A native build
+//! Data the browser app leaves out of its first download (docs/dev/interface.md, "Parts loaded when asked for"): the
+//! icon gallery, the templates' pictures, the interface's languages,
+//! the maps' detailed layers, the faces that stand in for Calibri and other Office fonts. A native build
 //! holds each part as it always did ([`embedded!`]); in the browser the first use of a part asks
 //! for it, the shell fetches it from the page's server and gives it here ([`provide`]).
 //!
@@ -37,6 +37,40 @@ pub const CALIBRI_FACES: [&str; 4] = [
     "metric-sans-bold.ttf",
     "metric-sans-italic.ttf",
     "metric-sans-bold-italic.ttf",
+];
+/// The faces with the widths of other Office fonts, as [`CALIBRI_FACES`]: for Arial, Times New Roman,
+/// Courier New, Cambria and Georgia.
+pub const OFFICE_FACES: [[&str; 4]; 5] = [
+    [
+        "arimo-regular.ttf",
+        "arimo-bold.ttf",
+        "arimo-italic.ttf",
+        "arimo-bold-italic.ttf",
+    ],
+    [
+        "tinos-regular.ttf",
+        "tinos-bold.ttf",
+        "tinos-italic.ttf",
+        "tinos-bold-italic.ttf",
+    ],
+    [
+        "cousine-regular.ttf",
+        "cousine-bold.ttf",
+        "cousine-italic.ttf",
+        "cousine-bold-italic.ttf",
+    ],
+    [
+        "caladea-regular.ttf",
+        "caladea-bold.ttf",
+        "caladea-italic.ttf",
+        "caladea-bold-italic.ttf",
+    ],
+    [
+        "gelasio-regular.ttf",
+        "gelasio-bold.ttf",
+        "gelasio-italic.ttf",
+        "gelasio-bold-italic.ttf",
+    ],
 ];
 /// Largest part accepted.
 pub const MAX_PART_BYTES: usize = 8 << 20;

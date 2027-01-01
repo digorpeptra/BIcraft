@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use crate::Session;
 use crate::merge::{Bytes, Keep, OnConflict, Ways, merge_texts};
 use crate::merge_check::{Content, introduced};
+use crate::merge_names::{self, Files, Places, Side};
 
 /// Most files read in one version.
 const MAX_FILES: usize = 100_000;
@@ -27,9 +28,6 @@ const MAX_FILES: usize = 100_000;
 const MAX_BYTES: u64 = 2 << 30;
 /// Deepest folder read.
 const MAX_DEPTH: usize = 24;
-
-/// The files of a project by their path from its folder, `/`-separated.
-type Files = BTreeMap<String, Bytes>;
 
 /// The names of a project's items in its folder.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -55,6 +53,10 @@ pub(crate) struct Outcome {
     pub problems: Vec<Value>,
     /// What the merge changes in ours' files.
     pub changes: Vec<Value>,
+    /// The names one side changed that the other's formulas and fields follow.
+    pub followed: Vec<Value>,
+    /// What was checked, when it reads.
+    pub content: Option<Content>,
 }
 
 /// Whether `path` names a project: its folder, one of its item folders, or its `.pbip` file.
@@ -208,7 +210,13 @@ pub(crate) fn merge(
         model: ours.items.model.clone().or_else(|| theirs.items.model.clone()),
         report: ours.items.report.clone().or_else(|| theirs.items.report.clone()),
     };
-    let merged = Merge::run(&items, &base.files, &ours.files, &theirs.files);
+    let read = |files: &Files| read_content(files, &items);
+    let followed = names_followed(&items, [&base, &ours, &theirs], read);
+    let [base_files, ours_files, theirs_files] = match &followed {
+        Some(f) => [&f.base, &f.ours, &f.theirs],
+        None => [&base.files, &ours.files, &theirs.files],
+    };
+    let merged = Merge::run(&items, base_files, ours_files, theirs_files);
     let way = |w: OnConflict| -> &Files {
         match w {
             OnConflict::Markers => &merged.marked,
@@ -228,16 +236,16 @@ pub(crate) fn merge(
             problems.push(json!({"severity": "warning", "object": what, "message": said}));
         }
     }
-    let mut unread = None;
-    let read = |files: &Files| read_content(files, &items);
+    let (mut unread, mut merged_content) = (None, None);
     match read(checked) {
         Ok(content) => {
+            merged_content = Some(content.clone());
             // a side that did not read before the merge has nothing to compare with
             let side = |files: &Files| read(files).unwrap_or_default();
             problems.extend(introduced(
-                &side(&base.files),
-                side(&ours.files),
-                side(&theirs.files),
+                &side(base_files),
+                side(ours_files),
+                side(theirs_files),
                 content,
             ));
         }
@@ -270,7 +278,40 @@ pub(crate) fn merge(
         conflicts: merged.conflicts,
         problems,
         changes: changes(&ours.files, result),
+        followed: followed.map(|f| f.names).unwrap_or_default(),
+        content: merged_content,
     })
+}
+
+/// The three versions with the names each side changed followed in the two others.
+fn names_followed(
+    items: &Items,
+    versions: [&Version; 3],
+    read: impl Fn(&Files) -> Result<Content, String>,
+) -> Option<merge_names::Followed> {
+    let contents = versions.map(|v| read(&v.files).ok());
+    let [Some(b), Some(o), Some(t)] = &contents else {
+        return None;
+    };
+    let [base, ours, theirs] = versions;
+    let model = items.model.as_ref().map(|d| match ours.model {
+        ModelFormat::Tmsl => format!("{d}/model.bim"),
+        _ => format!("{d}/definition/"),
+    });
+    let report = items.report.as_ref().map(|d| format!("{d}/"));
+    let at = Places {
+        model: model.as_deref(),
+        report: report.as_deref(),
+    };
+    let side = |content, v| {
+        let v: &Version = v;
+        Side {
+            content,
+            files: &v.files,
+        }
+    };
+    let (base, ours, theirs) = (side(b, base), side(o, ours), side(t, theirs));
+    merge_names::follow(&at, &base, &ours, &theirs)
 }
 
 /// What `result` changes in `ours`: `[{file, change: added|removed|changed}]`.

@@ -1,5 +1,5 @@
-//! Row iterators over a fact table as the items of a grouping (`docs/dev/storage-engine.md`, "Grouped
-//! row iterators"): `SUMMARIZECOLUMNS(D[g], "x", SUMX(T, T[a] * RELATED(P[b])))`, or a measure
+//! Row iterators over a fact table as the items of a grouping (`docs/dev/engine.md`, "Expressions computed by
+//! blocks"): `SUMMARIZECOLUMNS(D[g], "x", SUMX(T, T[a] * RELATED(P[b])))`, or a measure
 //! whose expression is such an iterator, computed for every combination of the grouping at once
 //! instead of once per cell.
 //!

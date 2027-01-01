@@ -239,6 +239,9 @@ pub struct AbfWriter<'a> {
     crc_markers: bool,
     files: Vec<WriterFile<'a>>,
     groups: Vec<LogGroup>,
+    /// The languages the BackupLog lists, and those to write in their place.
+    languages: Vec<NumField>,
+    relanguaged: Vec<Patch>,
     added: Vec<AddedFile<'a>>,
     names: Names,
 }
@@ -396,6 +399,14 @@ impl<'a> AbfWriter<'a> {
         }
 
         let (log, log_root) = XmlDoc::new(documents.log, "BackupLog")?;
+        let mut languages = Vec::new();
+        for list in log_root.children_named("Languages") {
+            for l in list.children_named("Language") {
+                if let (Ok(value), Some(span)) = (l.text.trim().parse(), l.content.clone()) {
+                    languages.push(NumField { span, value });
+                }
+            }
+        }
         let by_storage: HashMap<String, usize> = files
             .iter()
             .enumerate()
@@ -448,8 +459,17 @@ impl<'a> AbfWriter<'a> {
             names: Names::of(&files, &[]),
             files,
             groups,
+            languages,
+            relanguaged: Vec::new(),
             added: Vec::new(),
         })
+    }
+
+    /// Lists the language `to` in the BackupLog in place of `from`.
+    pub(crate) fn list_language(&mut self, from: u32, to: u32) {
+        for l in self.languages.iter().filter(|l| l.value == u64::from(from)) {
+            self.relanguaged.push((l.span.clone(), to.to_string()));
+        }
     }
 
     /// Number of files the output will hold (virtual directory entries, the BackupLog
@@ -698,7 +718,7 @@ impl<'a> AbfWriter<'a> {
             .ok_or_else(|| Error::Write("no anchor for added files".into()))?;
 
         // 1. The BackupLog: sizes of replaced files, records of removed and added files.
-        let mut log_patches = Vec::new();
+        let mut log_patches = std::mem::take(&mut self.relanguaged);
         for f in &self.files {
             for rec in &f.log {
                 if f.removed {

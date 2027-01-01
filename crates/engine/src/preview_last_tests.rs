@@ -1,6 +1,8 @@
 //! What a report last showed is shown again at its next opening, and only where it is still the answer.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use serde_json::{Value, json};
 
@@ -245,6 +247,41 @@ fn a_file_saved_holds_nothing_of_the_last_state() {
     let mut window = shop.window();
     assert_eq!(first(&window)["report"]["active_page"], json!(shop.second));
     assert!(save(&mut window, "a.pbix") == save(&mut plain, "b.pbix"));
+}
+
+/// A slicer that always has an item takes its first one, which the first drawing does not wait for: it is kept as
+/// the values under it are, and is found again by the next snapshot when the rows are read.
+#[test]
+fn a_slicer_that_must_have_an_item_opens_on_the_one_it_had() {
+    let shop = build(300);
+    let mut s = shop.window();
+    let strict = json!([{"object": "selection", "property": "strictSingleSelect", "value": true}]);
+    run(
+        &mut s,
+        "visual.format",
+        json!({"page": shop.main, "visual": shop.slicer, "objects": strict}),
+    );
+    run(&mut s, "file.save", json!({"backup": false}));
+    drop(s);
+    shop.seen();
+
+    let mut s = shop.window();
+    // (a session told to stop evaluates nothing)
+    s.set_cancel(Some(Arc::new(AtomicBool::new(true))));
+    let snap = first(&s);
+    let (item, total) = (kept(&snap, &shop.slicer), kept(&snap, &shop.total));
+    assert!(item.is_some() && total.is_some(), "{}", data(&snap, &shop.total));
+    s.set_cancel(None);
+    let now = whole(&s);
+    assert_eq!(total, Some(data(&now, &shop.total)["rows"].clone()));
+    // it is the total of one category, not of all
+    run(&mut s, "view.interact", json!({"action": "reset"}));
+    run(
+        &mut s,
+        "view.interact",
+        json!({"action": "slicer_set", "page": shop.main, "visual": shop.slicer, "values": ["Games", "Toys", "Wheels"]}),
+    );
+    assert_ne!(total, Some(data(&whole(&s), &shop.total)["rows"].clone()));
 }
 
 #[test]
@@ -918,4 +955,60 @@ pub(crate) fn seeds(s: &Session) -> [Vec<u8>; 3] {
     std::io::Write::write_all(&mut packed, &text).unwrap();
     let packed = packed.finish().unwrap();
     [super::sealed(b"[]", &packed), packed, text]
+}
+
+/// A save that changes no figure leaves the visuals' answers (G1178): none is evaluated again, and what a further edit
+/// changes is. A save that loads rows evaluates them. What is shown is always what another session reads from the file.
+#[test]
+fn a_save_keeps_the_answers_of_the_visuals() {
+    let shop = build(60);
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": shop.path}));
+    let data = |snap: &Value| -> Vec<Value> {
+        let pages = snap["report"]["pages"].as_array().unwrap().iter();
+        let visuals = pages.flat_map(|p| p["visuals"].as_array().unwrap());
+        visuals.map(|v| v["data"].clone()).collect()
+    };
+    let read_again = |path: &std::path::Path| {
+        let mut s = Session::new();
+        run(&mut s, "file.open", json!({"path": path}));
+        data(&whole(&s))
+    };
+    let total = |dax: &str| json!({"table": "Sales", "name": "Total", "expression": dax});
+    run(&mut s, "measure.set", total("SUM(Sales[Amount]) * 2"));
+    let shown = data(&whole(&s));
+    assert!(shown.iter().all(|d| d["status"] == "ok"), "{shown:?}");
+    let asked = s.preview.turns();
+    let copy = shop.dir.join("copy.pbix");
+    for (id, params, path) in [
+        ("file.save", json!({}), &shop.path),
+        ("file.save_as", json!({"path": copy}), &copy),
+        ("file.save", json!({}), &copy),
+    ] {
+        run(&mut s, id, params);
+        assert_eq!(data(&whole(&s)), shown, "{id}");
+        assert_eq!(s.preview.turns(), asked, "{id}: evaluated again");
+        assert_eq!(read_again(path), shown, "{id}");
+    }
+    // an edit before anything is shown after the save, and one after
+    for dax in ["SUM(Sales[Amount]) * 3", "SUM(Sales[Amount]) * 4"] {
+        let before = s.preview.turns();
+        run(&mut s, "measure.set", total(dax));
+        let other = data(&whole(&s));
+        assert_ne!(other, shown);
+        assert!(s.preview.turns() > before);
+        run(&mut s, "file.save", json!({}));
+        run(&mut s, "measure.set", total("SUM(Sales[Amount]) * 2"));
+        assert_eq!(data(&whole(&s)), shown, "{dax}");
+        run(&mut s, "file.save", json!({}));
+        assert_eq!(read_again(&copy), shown);
+    }
+    // rows of the session's own
+    let column = json!({"table": "Sales", "name": "Twice", "expression": "Sales[Amount] * 2"});
+    run(&mut s, "column.add", column);
+    run(&mut s, "measure.set", total("SUM(Sales[Twice]) + 1"));
+    let other = data(&whole(&s));
+    run(&mut s, "file.save", json!({}));
+    assert_eq!(data(&whole(&s)), other);
+    assert_eq!(read_again(&copy), other);
 }

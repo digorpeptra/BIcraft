@@ -39,7 +39,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bicraft_dax::ast::{Define, EvaluateStatement, Expr, OrderKey, VisualShape};
+use bicraft_dax::ast::{Define, EvaluateStatement, Expr, OrderKey, Query, VisualShape};
 use bicraft_dax::{Context, Severity};
 use bicraft_locale::collation::TextOrder;
 use bicraft_model::{DataType, Measure, SemanticModel};
@@ -762,6 +762,104 @@ fn evaluate(
     } else {
         st
     };
+    let how = Evaluated {
+        limits: &limits,
+        timeout,
+        timeout_ms,
+        started,
+        detail,
+        blocked,
+        allow_abf,
+        max_rows,
+        as_text,
+        types: &[],
+    };
+    // over a live fact, the groups a visual of the same fields would ask (`preview_dq_query.rs`)
+    if aggregated.is_none() && !blocked && !detail {
+        let mut rows = Vec::new();
+        let mut ask = |st: &mut State, asked: &super::super::dq::Rewritten<'_>| {
+            let over = st.dq_model.clone()?;
+            let types = types_of(s, st, asked, &limits);
+            let how = Evaluated { types: &types, ..how };
+            let text = asked.text;
+            let (Some(q), wrong) = bicraft_dax::parse_query(text) else {
+                return None;
+            };
+            if wrong.iter().any(|d| d.severity == Severity::Error) {
+                return None;
+            }
+            st.dq_measures = true;
+            let told = over_tables(s, st, (model, &over), (&q, text), (None, &[]), &how).ok()?;
+            rows = told.rows;
+            Some(told.value)
+        };
+        let of = (q.as_ref(), text);
+        if let Some(value) = super::super::dq::query_from_groups(s, st, &qm, of, &limits, &mut ask) {
+            return Ok(Answer { value, rows });
+        }
+    }
+    over_tables(s, st, (model, &qm), (&q, text), (aggregated, &names), &how)
+}
+
+/// How a query is evaluated, and what its caller wants told.
+struct Evaluated<'a> {
+    limits: &'a PreviewLimits,
+    timeout: Duration,
+    timeout_ms: u64,
+    started: Instant,
+    detail: bool,
+    blocked: bool,
+    allow_abf: bool,
+    max_rows: usize,
+    as_text: bool,
+    /// The types of columns known otherwise than by their values, by name.
+    types: &'a [(String, DataType)],
+}
+
+/// The types of the values of `asked`, by the names of their columns.
+fn types_of(
+    s: &Session,
+    st: &mut State,
+    asked: &super::super::dq::Rewritten<'_>,
+    limits: &PreviewLimits,
+) -> Vec<(String, DataType)> {
+    let mut ctx = super::super::Ctx {
+        s,
+        st,
+        model: asked.model,
+        limits,
+    };
+    let mut eng = Engine::new(&mut ctx);
+    let mut out = Vec::new();
+    for (name, measure) in &asked.values {
+        let ty = eng.measure_def(None, measure).and_then(|m| eng.measure_type(&m));
+        out.extend(ty.map(|ty| (format!("[{name}]"), ty)));
+    }
+    out
+}
+
+/// The answer to `q`, written `text`, over the rows `st` has of the tables of `qm`, the model `model` with what the query
+/// defines; with the note of the aggregation tables it is read from, and the columns to name as it does.
+fn over_tables(
+    s: &Session,
+    st: &mut State,
+    (model, qm): (&SemanticModel, &SemanticModel),
+    (q, text): (&Query, &str),
+    (aggregated, names): (Option<Value>, &[(String, String)]),
+    how: &Evaluated<'_>,
+) -> Result<Answer, String> {
+    let Evaluated {
+        limits,
+        timeout,
+        timeout_ms,
+        started,
+        detail,
+        blocked,
+        allow_abf,
+        max_rows,
+        as_text,
+        types,
+    } = *how;
     // the DirectQuery tables this query reads from their sources (its `direct_query` entry)
     st.dq_used.clear();
     // the query detail (`preview_eval_trace.rs`): the column store's requests, recorded
@@ -769,13 +867,14 @@ fn evaluate(
     let mut ctx = super::super::Ctx {
         s,
         st,
-        model: &qm,
-        limits: &limits,
+        model: qm,
+        limits,
     };
     let shown = Shown {
         max_rows,
         as_text,
-        names: &names,
+        names,
+        types,
     };
     let mut turn: Option<bicraft_mem::Turn> = None;
     bicraft_mem::met_others();
@@ -798,13 +897,13 @@ fn evaluate(
         // ALLSELECTED restores the shadow filter context of the innermost iterator or
         // SUMMARIZECOLUMNS; tracking it costs a filter per iteration, so only when it is used.
         // (what the measures say is kept by the session for its own model)
-        eng.shadow = super::window::goes_back(text, || written(&q)) || eng.measure_facts().allselected;
+        eng.shadow = super::window::goes_back(text, || written(q)) || eng.measure_facts().allselected;
         bicraft_env::timings::mark("query: read");
-        let listed = eng.shown_alone(q.as_ref(), text);
+        let listed = eng.shown_alone(q, text);
         eng.ready_together(text, &[], &listed);
         bicraft_env::timings::mark("query: columns ready");
-        let named = eng.query_with_variables(&q);
-        let q = named.as_ref().unwrap_or(q.as_ref());
+        let named = eng.query_with_variables(q);
+        let q = named.as_ref().unwrap_or(q);
         let run = run_query(&mut eng, q, text, timeout_ms, blocked, &shown);
         drop(eng);
         // the detail is taken whatever happened: it never outlives the query
@@ -893,6 +992,8 @@ struct Shown<'a> {
     as_text: bool,
     /// Columns to name as the query does ([`super::super::user_aggs::QueryHit`]).
     names: &'a [(String, String)],
+    /// [`Evaluated::types`].
+    types: &'a [(String, DataType)],
 }
 
 /// The results of a query's `EVALUATE` statements.
@@ -1617,8 +1718,9 @@ fn evaluate_statement(
             given.insert(base, n.saturating_add(1));
         }
         given.insert(name.clone(), 2);
+        let told = shown.types.iter().find(|(n, _)| *n == name).map(|(_, t)| *t);
         names.push(name);
-        let declared = c.ty.or_else(|| c.lin.and_then(|l| eng.col_type(l)));
+        let declared = told.or(c.ty).or_else(|| c.lin.and_then(|l| eng.col_type(l)));
         types.push(match declared {
             Some(t) if t != DataType::Unknown => type_name(t),
             _ => type_of_values(&rows, i),

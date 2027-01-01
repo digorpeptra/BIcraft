@@ -698,6 +698,12 @@ fn text_the_bundled_faces_lack_draws_with_the_face_the_shell_finds() {
             "the app's own text too: {} < {boxed}",
             width(&h)
         );
+        // then a bold one for the titles: there is none, and they keep this one
+        let (bold, none) = asked.borrow_mut().pop().expect("a bold face is asked for");
+        assert!(bold.bold && !ask.bold);
+        assert_eq!(bold.chars, ask.chars);
+        none(Vec::new());
+        settle(&mut h);
         assert!(asked.borrow().is_empty(), "nothing more to ask");
         assert!(crate::control::idle(h.state()));
 
@@ -963,6 +969,7 @@ mod every_surface_ui_tests;
 mod export_tests;
 mod fields_dialog_ui_tests;
 mod file_access_ui_tests;
+mod filled_surface_ui_tests;
 mod filter_order_ui_tests;
 mod filter_pane_format_ui_tests;
 mod filters_ui_tests;
@@ -985,6 +992,7 @@ mod get_data_storage_ui_tests;
 mod get_data_ui_tests;
 pub(crate) mod greyed;
 mod group_ui_tests;
+mod guide_pictures_ui_tests;
 mod heat_grid_ui_tests;
 mod icon_gallery_ui_tests;
 mod identity_ui_tests;

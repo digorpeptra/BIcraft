@@ -7,6 +7,10 @@ starts BIcraft's servers. `bicraft-cli help` lists every subcommand with its opt
 they share: exit codes, where output goes, how options are read, and shell completions. What the
 engine's commands do is in [every command](commands.md).
 
+Three checks need no report open in the app: `bicraft-cli validate-dax-query` for a query, `bicraft-cli validate-m` for a Power Query
+formula, `bicraft-cli validate-model` for a whole model. `bicraft-cli redact` makes a copy to join to a bug report, without queries and
+credentials; read what it lists before you send it. `bicraft-cli licenses` prints the notices.
+
 ## Exit codes
 
 These codes are stable; scripts may rely on them.

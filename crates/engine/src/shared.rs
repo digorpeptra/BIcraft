@@ -10,7 +10,7 @@
 //! A run is shared ([`Session::runs_shared`]) when its command is read-only, names none of the
 //! parameters that make it write (`unless`, e.g. `report.render {out}`), and names none of the
 //! parameters that make it swap session fields for its duration (`cache_abf`: such a run goes
-//! through [`Session::execute`], exclusively).
+//! through [`Session::execute`], exclusively). A command of [`BESIDE`], which only editors run, is shared too.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -210,9 +210,17 @@ static SHARED: &[Entry] = &[
     ("edit.history", crate::history::edit_history, &[]),
 ];
 
+/// The commands that change no part of the session, though readers may not run them: what they act on has locks
+/// of its own.
+static BESIDE: &[Entry] = &[("dax.clear_cache", crate::preview::clear_cache_shared, &[])];
+
 /// The shared run of command `id`, if it has one.
 pub fn shared_fn(id: &str) -> Option<SharedFn> {
-    SHARED.iter().find(|(i, _, _)| *i == id).map(|(_, f, _)| *f)
+    SHARED
+        .iter()
+        .chain(BESIDE)
+        .find(|(i, _, _)| *i == id)
+        .map(|(_, f, _)| *f)
 }
 
 fn names_any(params: &Value, keys: &[&str]) -> bool {
@@ -233,6 +241,9 @@ impl Session {
 pub fn runs_shared(id: &str, params: &Value) -> bool {
     if EXCLUSIVE_READS.iter().any(|(i, _)| *i == id) {
         return false;
+    }
+    if BESIDE.iter().any(|(i, _, _)| *i == id) {
+        return true;
     }
     let (Some(cmd), Some((_, _, swaps))) = (find_command(id), SHARED.iter().find(|(i, _, _)| *i == id))
     else {
@@ -302,7 +313,13 @@ mod tests {
         for c in crate::COMMANDS {
             let read_only = matches!(c.server.effect, Effect::ReadOnly { .. });
             let exclusive = EXCLUSIVE_READS.iter().any(|(id, _)| *id == c.id);
-            assert_eq!(read_only, shared_fn(c.id).is_some() || exclusive, "{}", c.id);
+            let beside = BESIDE.iter().any(|(id, _, _)| *id == c.id);
+            assert_eq!(
+                read_only,
+                (shared_fn(c.id).is_some() && !beside) || exclusive,
+                "{}",
+                c.id
+            );
             assert!(!(exclusive && shared_fn(c.id).is_some()), "{}", c.id);
         }
         for (id, _, _) in SHARED {

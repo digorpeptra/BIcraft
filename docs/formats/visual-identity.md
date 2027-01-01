@@ -88,6 +88,9 @@ dresses them (`dress`), in both drawers.
 - **A card of its own.** With rounded corners, an outline or a shadow, the ground is a card drawn by the visual itself, inside its
   size (the shadow has its room there), over the page; the container then has no background. `page`, the colour of the pages behind the cards, is
   no setting of a visual: the report's theme holds it.
+- **The tiles of a page.** An identity with a ground put on a whole report gives its corners, its outline and its shadow to the containers, in the
+  theme, the same for our visuals and Power BI's own, so that the tiles of a page line up; ours then draws its ground inside the outline, without a card of its own.
+  A visual given an identity of its own draws its card itself, and its container is hidden until the next identity.
 - **A curve** alone and without markers shows the point that stands out.
 - **Around the drawing** (`frameOf`, `within`): the ground, its grain, the rule and the visual's own title; the drawing takes what
   is left. The title is the one set, else the automatic one ("Sales by City"). A visual with less than 60 px left
@@ -153,6 +156,36 @@ that one picture of the page, at most twice its size; a page made larger afterwa
 (`background`: `show`, `color`, `transparency`) has no image in the published theme schema; the plot area of fifteen of them (`plotArea.image`) takes one, which BIcraft neither writes nor draws yet (G1356).
 Over a mosaic of the page, their background can be made transparent.
 
+## A small motif on a colour
+
+Since 2.5.0.0 (G1367) a mark keeps its plain colour and a small motif is repeated over it in one ink: an icon of the Lucide set, or a logo of one's own
+(`crates/render/src/motif.rs` and its twin `motifs.ts`). It is laid as an image is, from an icon's paths in place of pixels.
+
+![A ring whose parts have a wind turbine, a sun, a drop and a flame, columns with a logo and a Marimekko with a cup, a leaf and a slice of cake](../images/visuals/motifs.png)
+
+The same on a [dark ground](../images/visuals/motifs-dark.png) and [360 px wide](../images/visuals/motifs-360.png) (`examples/visual-motifs.json`).
+
+`fills.kind` is `motif`, and `fills.motifs` says which; `ground.motifs` lays one over the ground. The other settings have the same names in both sections:
+
+| Setting | What it says | Without it |
+|---|---|---|
+| `motifs` | an icon's name, `{"image": name}` for one of [the report's images](#an-image-of-ones-own), a list of up to four (one for each colour in order, coming round again), or `{marks, of: {value: icon}}` | none |
+| `motifSize`, `motifGap` | the side of a motif and what is left between two, in pixels | 14 and 14 |
+| `motifRows` | `bricks` (each row moved by half) or `straight` | `bricks` |
+| `motifTurn` | -180 to 180 degrees, the rows with the motifs | 0 |
+| `motifInk` | `auto`, `white`, `dark`, `lighter` or `darker` than the colour under it, `own` (`motifColor`) | `auto`: white or dark, the one with the greater contrast |
+| `motifStrength` | 0 to 100 % | just enough to be seen: a contrast of 1.5 with the mark's colour, 1.14 with the ground's, so that it is as strong on a pale colour as on a deep one |
+| `motifWhere` (ground) | `visual`, or `chart`: what the title leaves | `visual` |
+
+- **By value.** `of` gives a value its own motif, found by its name as an icon beside a value is; a value that is sorted or filtered keeps it. The others take that of their colour. A swatch of a legend takes the one all the marks of its colour have.
+- **Room.** The space between two gives way so that a bar holds a whole number of motifs from side to side, and a tile in both directions (the rows moved by half are cut at both edges); with fewer than three across, the rows are straight. A bar thinner than 23 px has smaller ones, one thinner than 10 px none. A small bubble has one, in its middle.
+  The parts of a ring, the areas and the countries share one mosaic, which goes on from one to the next.
+- **The colour stays the value.** A country keeps its shade under the motif, a translucent shape stays see-through, and what stands out stays plain. A motif adds no outline.
+- **Texts** over a motif stand on a plate of the mark's own colour, so that the motif stops around the letters. Over a ground the faint motif goes on under them: a plate comes only where the ink has not 4.5:1 with the ground and with the motif too.
+- **Kept** as one text, `{marks, of, art, licence}`, with the drawings in use and no other, 30,000 characters at most. Commands take the short forms above. High contrast puts motifs away; a report that holds an older package shows its marks plain until a command brings it up to date.
+
+`page.format` with `background_motif` (`icon`, or the image given with it; `size`, `gap`, `rows`, `turn`, `ink`, `color`, `strength`) covers a page, in one picture as `background_mosaic` does: 28 px and 56 px apart without a size.
+
 ## On a map
 
 BIcraft Map takes the title, the values and the names of its places (each with its font, size and colour), the ground, the outline, the colours, and:
@@ -178,6 +211,8 @@ An icon that goes with a value: a wind turbine beside Wind, a sun beside Solar, 
 
 The same [on a dark ground](../images/visuals/icons-ring-dark.png), [360 px wide](../images/visuals/icons-ring-360.png) and [in six identities](../images/visuals/icons-identities.png), drawn from
 `examples/visual-icons.json`.
+
+A row of icons has straight bars whatever the identity says of their ends, and an icon inside a slanted bar stays under its slope.
 
 **The icon belongs to the value, not to its rank.** `list` is a JSON text: `of`, the icon of each value by its name (without its case or the spaces around it, as DAX compares);
 `others`, that of the values without one of their own (a date never takes it); `rules`; and `art`, the drawings of the icons in use and no other. A value that is sorted, filtered or refreshed
@@ -212,8 +247,8 @@ writes stays in the container) and, unless `others` is false, gives the other vi
 background, border and shadow of the container, page colour, fonts and colours of the texts, titles, subtitles and legends, and
 a thicker ring for the donut (BIcraft Ring takes the whole identity). They cannot have the patterns, the outline and the shadow of the marks, the bar ends nor the item that stands out. Nothing more is promised for them.
 
-The report's annotation `BIcraft_Identity` keeps `{current, saved, before, created, titles}`: the identities saved under a
-name, and what the theme and the titles were, so that Plain, or another identity, starts from them.
+The report's annotation `BIcraft_Identity` keeps `{current, font, tiles, saved, before, created, titles, framed}`: the identities saved under a
+name, the families of the names (the texts of Power BI's own visuals take the whole list, the theme's own entry having the first alone), whether the containers are shared, and what the theme, the titles and the containers were, so that Plain, or another identity, starts from them.
 
 A file is `{"bicraft_identity": 1, "name": …, "settings": {section: {key: value}}}`, at most 64 KB. It names its fonts and does not carry them: many font licences forbid it. What is no setting
 is left out and listed (`ignored`).

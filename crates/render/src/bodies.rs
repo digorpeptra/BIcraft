@@ -33,8 +33,8 @@ fn line_text(
 
 // --- cards -----------------------------------------------------------------------------------
 
-/// The new card under Fluent 2, as Power BI Desktop 2.161.732.0 drew it (docs/dev/render.md "Third
-/// reading"): a 16 px label over a 28 px semibold value, inset 17 px in tiles 8 px apart, each
+/// The new card under Fluent 2, as Power BI Desktop 2.161.732.0 drew it (docs/dev/render.md "Cards"): a 16 px label
+/// over a 28 px semibold value, inset 17 px in tiles 8 px apart, each
 /// framed with 8 px corners and a 1 px #E6E6E6 outline.
 const FLUENT2_CARD_LABEL_PX: f32 = 16.0;
 const FLUENT2_CARD_VALUE_PX: f32 = 28.0;
@@ -75,6 +75,21 @@ pub(crate) fn card_figure(ds: &Dataset, format: &Value, ctx: &Ctx<'_>) -> (usize
         if t.is_empty() { ctx.blank() } else { t }
     };
     (vi, text)
+}
+
+/// The first figure of a multi-row card that shows measures alone, thus one card, as it is written there.
+pub(crate) fn multi_row_figure(ds: &Dataset, ctx: &Ctx<'_>) -> Option<String> {
+    let row = ds.rows.first()?;
+    let i = (0..ds.cols.len()).find(|i| ds.cols.get(*i).is_some_and(|c| is_num_col(c, &ds.rows, *i)))?;
+    let cf = ds.cf(0, i);
+    let raw = row.get(i).unwrap_or(&Value::Null);
+    let t = fmt_cell(
+        raw,
+        cf.as_ref(),
+        &ctx.loc,
+        cf.as_ref().is_none_or(|c| c.fmt.is_empty()),
+    );
+    Some(if t.is_empty() { ctx.blank() } else { t })
 }
 
 /// Power BI's classic card (`card`): the first measure's value ([`card_figure`]) over its name.
@@ -834,7 +849,7 @@ pub(crate) fn unread(cv: &mut Canvas, ctx: &Ctx<'_>, x: f32, y: f32, w: f32) {
 }
 
 /// The multi-row card under Fluent 2, as Power BI Desktop 2.161.732.0 drew it (docs/dev/render.md
-/// "Third reading"): each card a 2 px #BDBDBD rule at the left, its title 16 px regular in the
+/// "Cards"): each card a 2 px #BDBDBD rule at the left, its title 16 px regular in the
 /// first data colour, then rows of items 44 px apart, each its value over its field's name in
 /// 16.8 px (the value in the foreground, the name in the secondary text colour), 12 px after the
 /// rule, the items sharing the card's width; cards 20 px apart; an 8 px #ADADAD scroll thumb at
@@ -1128,7 +1143,7 @@ pub fn text_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
                         };
                         let sz = nk(r, "font_size", 0.0);
                         // a run without a size: Desktop 2.161.732.0's 14 px under the
-                        // Fluent 2 base theme (docs/dev/render.md *Fluent 2 details*)
+                        // Fluent 2 base theme (docs/dev/render.md *Text boxes, shapes, buttons and navigators*)
                         let size = if sz > 0.0 {
                             clampf(sz as f32, 4.0, 200.0) * PT
                         } else if ctx.fluent2 && !ctx.classic {
@@ -1562,50 +1577,122 @@ pub fn button_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>, images: But
         .icon
         .filter(|_| icon_name == "custom" && get(bt, "show_icon") != &Value::Bool(false));
     let has_icon = !paths.is_empty() || custom.is_some();
-    let isz = (b.h * 0.6).min((px * 1.2).max(size * 1.1));
+    let isz = match get(bt, "icon_size").as_f64() {
+        Some(set) => clampf(set as f32, 1.0, b.w.min(b.h).max(1.0)),
+        None => (b.h * 0.6).min((px * 1.2).max(size * 1.1)),
+    };
     let f = Font::new(&family, size).weight(weight);
     let gap = if !has_icon || text.is_empty() {
         0.0
     } else {
         size * 0.4
     };
-    let icon_w = if has_icon { isz } else { 0.0 };
-    let tmax = (b.w - icon_w - gap).max(0.0);
-    let t = ctx.fonts.fit(&f, &text, tmax);
-    let tw_ = ctx.fonts.measure(&f, &t);
-    let total = icon_w + gap + tw_;
-    let al = sk(bt, "align");
-    let mut x = match al {
-        "left" => 0.0,
-        "right" => b.w - total,
-        _ => (b.w - total) / 2.0,
-    };
-    let right = sk(bt, "icon_placement") == "right";
     let ic = Rgb::from_value(get(bt, "icon_color")).unwrap_or(color);
-    let draw_icon = |cv: &mut Canvas, x: f32| {
+    let seen = 1.0 - clampf(nk(bt, "icon_transparency", 0.0) as f32 / 100.0, 0.0, 1.0);
+    let stroke = clampf(nk(bt, "icon_weight", 1.5) as f32, 0.1, 16.0);
+    let draw_icon = |cv: &mut Canvas, x: f32, y: f32| {
         if let Some(img) = custom {
             let fit = sk(get(bt, "icon_image"), "fit");
-            crate::draw_image_in(cv, img, fit, x, (b.h - isz) / 2.0, isz, isz);
+            crate::draw_image_in(cv, img, fit, x, y, isz, isz);
             return;
         }
         let k = isz / 16.0;
-        let tf = tiny_skia::Transform::from_translate(x, (b.h - isz) / 2.0).pre_scale(k, k);
+        let tf = tiny_skia::Transform::from_translate(x, y).pre_scale(k, k);
         for d in paths {
             if let Some(p) = svg_path(d) {
-                cv.stroke_tf(&p, ic, 1.5, tf);
+                cv.stroke_tf(&p, ic.mix(ctx.bg, 1.0 - seen), stroke, tf);
             }
         }
     };
-    if !right && has_icon {
-        draw_icon(cv, x);
-        x += icon_w + gap;
-    }
-    if !t.is_empty() {
-        line_text(cv, ctx, &t, f, color, x, b.h / 2.0, Anchor::Start);
-        x += tw_ + gap;
-    }
-    if right && has_icon {
-        draw_icon(cv, x);
+    // where a piece of this size stands in the room, within its margins, by its alignment
+    let stand = |(w, h): (f32, f32), m: [f32; 4], (across, down): (&str, &str)| {
+        let x = match across {
+            "left" => m[0],
+            "right" => b.w - m[2] - w,
+            _ => (b.w + m[0] - m[2] - w) / 2.0,
+        };
+        let y = match down {
+            "top" => m[1],
+            "bottom" => b.h - m[3] - h,
+            _ => (b.h + m[1] - m[3] - h) / 2.0,
+        };
+        (x, y)
+    };
+    let text_m = crate::shapes::margins(get(bt, "text_margins"), 0.0);
+    let icon_m = crate::shapes::margins(get(bt, "icon_margins"), 0.0);
+    let aligned = (sk(bt, "align"), sk(bt, "valign"));
+    let placement = match sk(bt, "icon_placement") {
+        _ if !has_icon || text.is_empty() => "alone",
+        p => p,
+    };
+    // the icon with its margins, and the room the text has beside or under it
+    let icon = match has_icon {
+        true => (isz + icon_m[0] + icon_m[2], isz + icon_m[1] + icon_m[3]),
+        false => (0.0, 0.0),
+    };
+    let stacked = matches!(placement, "above" | "below");
+    let beside = if stacked || placement == "custom" {
+        0.0
+    } else {
+        icon.0 + gap
+    };
+    let angle = nk(bt, "text_angle", 0.0) as f32;
+    let (laid, _) = crate::shapes::turned(b, angle);
+    let t = ctx
+        .fonts
+        .fit(&f, &text, (laid.w - beside - text_m[0] - text_m[2]).max(0.0));
+    let tw_ = ctx.fonts.measure(&f, &t);
+    let th = size * 1.2;
+    let text_at = |cv: &mut Canvas, x: f32, y: f32| {
+        // turned about its own middle
+        let line = Text::new(&t, f.clone(), color)
+            .anchor(Anchor::Middle)
+            .base(Base::Central)
+            .rotate(angle);
+        if angle == 0.0 {
+            line_text(cv, ctx, &t, f.clone(), color, x, y + th / 2.0, Anchor::Start);
+        } else {
+            cv.text(ctx.fonts, &line, x + tw_ / 2.0, y + th / 2.0);
+        }
+    };
+    match placement {
+        // each where its own alignment puts it
+        "custom" => {
+            let at = stand((isz, isz), icon_m, (sk(bt, "icon_align"), sk(bt, "icon_valign")));
+            draw_icon(cv, at.0, at.1);
+            let at = stand((tw_, th), text_m, aligned);
+            text_at(cv, at.0, at.1);
+        }
+        "above" | "below" => {
+            let whole = (icon.0.max(tw_), icon.1 + gap + th);
+            let (x, y) = stand(whole, text_m, aligned);
+            let inner = |w: f32| match aligned.0 {
+                "left" => x,
+                "right" => x + whole.0 - w,
+                _ => x + (whole.0 - w) / 2.0,
+            };
+            let (icon_y, text_y) = match placement {
+                "above" => (y, y + icon.1 + gap),
+                _ => (y + th + gap, y),
+            };
+            draw_icon(cv, inner(icon.0) + icon_m[0], icon_y + icon_m[1]);
+            text_at(cv, inner(tw_), text_y);
+        }
+        _ => {
+            let (x, _) = stand((icon.0 + gap + tw_, 0.0), text_m, aligned);
+            let (_, icon_y) = stand((0.0, isz), icon_m, ("", aligned.1));
+            let (_, text_y) = stand((0.0, th), text_m, aligned);
+            let (icon_x, text_x) = match placement {
+                "right" => (x + tw_ + gap, x),
+                _ => (x, x + icon.0 + gap),
+            };
+            if has_icon {
+                draw_icon(cv, icon_x + icon_m[0], icon_y);
+            }
+            if !t.is_empty() {
+                text_at(cv, text_x, text_y);
+            }
+        }
     }
 }
 
@@ -1727,16 +1814,20 @@ pub fn type_label(t: &str) -> String {
 }
 
 /// A page navigator: one button per page of the report (hidden and tooltip pages only when its
-/// `pages` options show them), the page drawn on highlighted; a click sends `view.interact
+/// `pages` options show them, and each page as `navigator.pages` says of it), the page drawn on highlighted; a click sends `view.interact
 /// {action: "page"}`.
 pub fn nav_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>, page_name: &str) {
     let opts = get(v, "navigator");
     let show_hidden = get(opts, "show_hidden_pages") == &Value::Bool(true);
     let show_tips = get(opts, "show_tooltip_pages") == &Value::Bool(true);
+    let by_default = get(opts, "show_pages") != &Value::Bool(false);
     let mut items: Vec<(String, String)> = ctx
         .pages
         .iter()
-        .filter(|p| (show_hidden || !p.hidden) && (show_tips || !p.tooltip))
+        .filter(|p| match get(get(opts, "pages"), &p.name) {
+            Value::Bool(own) => *own,
+            _ => by_default && (show_hidden || !p.hidden) && (show_tips || !p.tooltip),
+        })
         .map(|p| (p.name.clone(), p.label.clone()))
         .collect();
     if items.is_empty() {
@@ -1831,7 +1922,7 @@ pub fn bookmark_nav_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>, page_
 /// button filled with the theme's background, a 1 px #D1D1D1 outline and 14 px regular text in
 /// the theme's foreground; the current page filled with the first data colour darkened by 40 %
 /// (#118DFF gives #0A5599) and its text in the theme's background; no accent bar (docs/dev/render.md,
-/// "Desktop capture of the render test report"). (property, default state, selected state).
+/// "Text boxes, shapes, buttons and navigators"). (property, default state, selected state).
 fn fluent2_nav(ctx: &Ctx<'_>) -> [(&'static str, Rgb, Rgb); 3] {
     let outline = Rgb(0xd1, 0xd1, 0xd1);
     [
@@ -1860,7 +1951,15 @@ fn nav_buttons(
 ) {
     let to = |key: &str| {
         let a = action(key);
-        (sk(&a, "action") == "page").then(|| LinkTo::Page(key.to_string()))
+        match sk(&a, "action") {
+            "page" => Some(LinkTo::Page(key.to_string())),
+            // (a file has no reader's state: the page the bookmark shows, when it is another)
+            "bookmark" => {
+                let to = ctx.bookmarks.iter().find(|x| x.name == sk(&a, "bookmark"))?;
+                crate::other_page(&to.page, sk(&a, "page"))
+            }
+            _ => None,
+        }
     };
     let n = items.len().max(1);
     let (cols, rows) = match sk(opts, "orientation") {
@@ -1978,7 +2077,7 @@ fn nav_buttons(
             _ => (x + bw / 2.0, Anchor::Middle),
         };
         // a Fluent 2 page navigator wraps a long label onto two lines, then cuts it with "…"
-        // (Desktop 2.161.732.0, docs/dev/render.md "Desktop capture of the render test report");
+        // (Desktop 2.161.732.0, docs/dev/render.md "Text boxes, shapes, buttons and navigators");
         // otherwise one line, cut
         let lines = if fluent {
             nav_lines(ctx, &f, label, bw - 12.0, bh)
@@ -2026,7 +2125,8 @@ fn nav_path(shape: &Value, x: f32, y: f32, w: f32, h: f32) -> Option<tiny_skia::
 /// A button's shadow (`show_shadow`): three widening translucent copies of its outline, moved
 /// `shadow_distance` px (3 by default) towards `shadow_angle` degrees (45, down right, by
 /// default), `shadow_blur` px wide (5), in `shadow` (black) at `shadow_transparency` (70 %).
-/// BIcraft's drawing of the report theme schema's properties; inner shadows are drawn outer.
+/// A preset place (`shadow_position`) gives the direction when no angle is set. BIcraft's drawing of the
+/// report theme schema's properties, which have no shadow inside a button.
 fn nav_shadow(cv: &mut Canvas, st: &NavStyle, p: &tiny_skia::Path) {
     if st.flag("show_shadow") != Some(true) || crate::canvas::high_contrast_on() {
         return;
@@ -2037,8 +2137,22 @@ fn nav_shadow(cv: &mut Canvas, st: &NavStyle, p: &tiny_skia::Path) {
         0.0,
         1.0,
     );
-    let d = clampf(st.num("shadow_distance").unwrap_or(3.0), 0.0, 100.0);
-    let a = st.num("shadow_angle").unwrap_or(45.0).to_radians();
+    let preset = match st.text("shadow_position") {
+        "centerright" => Some(0.0),
+        "bottomright" => Some(45.0),
+        "bottom" => Some(90.0),
+        "bottomleft" => Some(135.0),
+        "centerleft" => Some(180.0),
+        "topleft" => Some(225.0),
+        "top" => Some(270.0),
+        "topright" => Some(315.0),
+        _ => None,
+    };
+    let d = match st.text("shadow_position") {
+        "center" => 0.0,
+        _ => clampf(st.num("shadow_distance").unwrap_or(3.0), 0.0, 100.0),
+    };
+    let a = st.num("shadow_angle").or(preset).unwrap_or(45.0).to_radians();
     let blur = clampf(st.num("shadow_blur").unwrap_or(5.0), 0.0, 100.0);
     let moved = p
         .clone()

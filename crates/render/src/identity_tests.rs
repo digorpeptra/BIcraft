@@ -153,11 +153,15 @@ fn no_end_of_a_bar_goes_past_its_value() {
 /// A text wider than the layout took it to be is not cut at the edge and touches no other of its line.
 #[test]
 fn a_text_is_measured_with_its_own_font() {
+    for mono in ["Consolas, monospace", "Menlo, monospace"] {
+        measured_with_its_own_font(mono);
+    }
+}
+
+fn measured_with_its_own_font(mono: &str) {
     let k = Look::of(
         None,
-        Some(
-            &json!({"identity": {"names": {"family": "Consolas, monospace"}, "values": {"family": "'Arial Black'"}}}),
-        ),
+        Some(&json!({"identity": {"names": {"family": mono}, "values": {"family": "'Arial Black'"}}})),
     );
     let label = |x: f64, s: &str| crate::look::text_w(x, 20.0, s.into(), 12.0, "#000000", "middle", 0.0, 400);
     let wide = |p: &Prim| match p {

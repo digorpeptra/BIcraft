@@ -47,6 +47,32 @@ fn identities() -> Vec<(&'static str, Value)> {
             "images": images.clone()
         }),
     ));
+    let art = |n: &str| bicraft_lucide::get(n).unwrap().outline().unwrap();
+    let motifs = json!({
+        "marks": [{"icon": "sun"}, {"image": "leaf"}, {"icon": "gone"}],
+        "of": {"North": {"icon": "wind"}, "a": {"icon": "wind"}},
+        "art": {"sun": art("sun"), "wind": art("wind")}
+    });
+    all.push((
+        "motifs",
+        json!({
+            "fills": {"kind": "motif", "color1": "#3D405B", "motifs": motifs.to_string()},
+            "ground": {"color": "#FFF8EE", "motifs": motifs.to_string(), "motifWhere": "chart", "margin": 6},
+            "title": {"show": true}, "values": {"place": "inside"},
+            "images": images.clone()
+        }),
+    ));
+    all.push((
+        "motifs, turned",
+        json!({
+            "fills": {"kind": "motif", "motifs": motifs.to_string(), "motifInk": "darker", "motifSize": 9, "motifGap": 5,
+                "motifTurn": 30, "motifStrength": 60, "motifRows": "straight"},
+            "ground": {"color": "#102030", "to": "#305070", "motifs": motifs.to_string(), "motifStrength": 70,
+                "corner": 9, "shadow": "soft"},
+            "title": {"show": true}, "accent": {"on": "largest"}, "edges": {"width": 1},
+            "images": images.clone()
+        }),
+    ));
     all.push((
         "stencils",
         json!({

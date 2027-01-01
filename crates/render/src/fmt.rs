@@ -623,7 +623,7 @@ pub fn fmt_label(
 /// [`fmt_label`] for one of a visual's labels whose auto display unit is chosen once, from the
 /// visual's largest value `most`: a smaller value is written in that unit too. Power BI Desktop
 /// 2.161.851.0 wrote a pie's labels 2 001, 200 and 10 as `2K`, `0,2K` and `0,01K` (docs/dev/render.md
-/// "Highlights in ribbon charts, combo lines and pies").
+/// "Highlights and selections").
 pub fn fmt_label_in(
     n: f64,
     col: Option<&ColFmt>,
@@ -945,6 +945,9 @@ pub(crate) fn iso_serial(s: &str) -> Option<f64> {
             .unwrap_or(0.0)
     };
     let secs = if matches!(b.get(10), Some(b'T' | b' ')) {
+        if let Some(day) = s.get(11..).and_then(bicraft_locale::calendar::day_part) {
+            return Some(days + 25_569.0 + day);
+        }
         part(11) * 3600.0 + part(14) * 60.0 + part(17)
     } else {
         0.0
@@ -964,7 +967,7 @@ pub fn iso_days(s: &str) -> Option<f64> {
 }
 
 /// A data cell's value without its formatting, for a table's or matrix's Copy value (G190,
-/// docs/dev/desktop.md "Right-click menus"): a number as its shortest decimal with the culture's
+/// docs/dev/interface.md "Right-click menus"): a number as its shortest decimal with the culture's
 /// decimal separator and no grouping, units, currency or percent sign; a date or date/time as
 /// ISO 8601 (`2024-01-31`, with ` 13:45:00` when it has a time of day); text as it is; True or
 /// False; a blank as nothing.
@@ -985,10 +988,12 @@ pub fn plain_cell(x: &Value, loc: &Locale) -> String {
         Value::Bool(b) => if *b { "True" } else { "False" }.into(),
         Value::String(s) if is_iso_date(s) => {
             let day = s.get(0..10).unwrap_or(s);
-            match s
-                .get(11..19)
-                .filter(|t| matches!(s.as_bytes().get(10), Some(b'T' | b' ')) && *t != "00:00:00")
-            {
+            // (with the fraction of a second it has)
+            let time = s
+                .get(11..)
+                .map(|t| t.trim_end_matches('Z'))
+                .filter(|t| t.len() >= 8);
+            match time.filter(|t| matches!(s.as_bytes().get(10), Some(b'T' | b' ')) && *t != "00:00:00") {
                 Some(t) => format!("{day} {t}"),
                 None => day.to_string(),
             }

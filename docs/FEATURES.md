@@ -41,7 +41,7 @@ Any of the first four turns into another. Files are checked in Power BI Desktop.
   visual calculations. Forecasts and anomalies are BIcraft's own estimates.
 - **Reading**: cross-filtering, drill, bookmarks, focus, sorting, export to Excel or CSV, and
   [PDF and pictures](images-and-pdf.md).
-- **[Fourteen templates](templates.md)** in English and French, and [a report of ideas](inspiration.md).
+- **[Nineteen templates](templates.md)** in English and French, and [a report of ideas](inspiration.md).
 - **[Macros](macros.md)**: do it once, play it on another report.
 
 ## Models

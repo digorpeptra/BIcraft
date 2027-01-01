@@ -41,5 +41,13 @@ spec:
                 name: {{ $svc }}
                 port:
                   number: {{ $port }}
+          # A provider's sign-out (OpenID Connect Back-Channel Logout), 404 unless an issuer lists its clients.
+          - path: /oidc/backchannel-logout
+            pathType: Exact
+            backend:
+              service:
+                name: {{ $svc }}
+                port:
+                  number: {{ $port }}
     {{- end }}
 {{- end }}

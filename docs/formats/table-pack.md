@@ -114,7 +114,7 @@ rows of a ranking by the first field of Values, the highest first (`ranking.firs
 - **Items**: the distinct values of the field in the order the data gives, as a list of check boxes, or as buttons
   in columns (`items.mode`; as many columns as fit at 110 px, or `items.columns`). A whole number without a format
   string has no thousands separators (a year). At most 30,000 items, the most a data view may ask for.
-- **Choice**, as the built-in slicer's ([view-snapshot.md](../dev/view-snapshot.md), Interactions): a click chooses that
+- **Choice**, as the built-in slicer's ([interface.md](../dev/interface.md#slicers-and-the-apply-button), Interactions): a click chooses that
   item alone, or clears the choice when it was the only one; Ctrl adds or takes away;
   with `selection.singleSelect` off a plain click does. `selection.strictSingleSelect` allows one item only: radio
   buttons, no Select all, and one item stays chosen once there is one. Select all, over every value, clears the choice;
@@ -182,7 +182,7 @@ rows of a ranking by the first field of Values, the highest first (`ranking.firs
 - A click selects: a row's name its members, a column header its own, a cell both. The arrows go from cell to cell
   (past blank ones); on a row's name the arrow that goes on expands it, the other collapses it.
 - At most 30,000 rows, 1,000 columns, 8 levels a side and 32 values. Rows and columns past them are counted under the
-  drawing since 1.0.3.0 ([drawing-limits.md](../dev/drawing-limits.md)); levels and values are not
+  drawing since 1.0.3.0 ([render.md](../dev/render.md#limits-of-bicrafts-own-visuals)); levels and values are not
   ([G546](../gaps-open.md#g546-limits-still-without-a-word-2026-12-24)).
 
 ## Checks

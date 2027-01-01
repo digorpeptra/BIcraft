@@ -7,7 +7,8 @@
 "use strict";
 
 import { Mark, endOf, isOwned, markOf, setting, sideOf } from "./marks";
-import { pictureOf, sampleOf } from "./pictures";
+import { Motifs, groundOf, motifGround, motifOn, motifsOf, plateOn, valueOf } from "./motifs";
+import { isMotif, pictureOf, sampleOf } from "./pictures";
 import { Look, Prim, clipTo, mix, r2, reads, widthUnits } from "./style";
 import { alongIn, insideOf, titleZone } from "./zones";
 
@@ -115,6 +116,15 @@ export function standOut(prims: Prim[], k: Look, rows: Row[]): void {
     if (!k.id) {
         return;
     }
+    // the motif of its value
+    const motifs = marksMotifs(k);
+    for (const r of motifs && motifs.of.size > 0 ? rows : []) {
+        const value = valueOf(motifs as Motifs, r.names);
+        for (const i of value !== "" ? mark(r) : []) {
+            prims[i] = Object.assign({}, prims[i]);
+            (prims[i] as any)[MOTIF] = value;
+        }
+    }
     const chosen: Row[] = [];
     const drawn = rows.filter((r) => mark(r).length > 0);
     if (on === "last" && drawn.length > 0) {
@@ -151,6 +161,49 @@ export function standOut(prims: Prim[], k: Look, rows: Row[]): void {
 const COLORED: Mark[] = ["bar", "block", "tile", "step", "area", "dot", "plate"];
 /** Where a mark says it stands out: it is drawn plain, whatever the others are filled with. */
 const LIT = Symbol("lit");
+/** Where a mark says whose motif it takes (./motifs): a value's key. */
+const MOTIF = Symbol("motif");
+
+/** The motifs of the marks; null for another fill. */
+function marksMotifs(k: Look): Motifs | null {
+    return setting(k.id, "fills", "kind", "plain") === "motif" ? motifsOf(k.id, "fills") : null;
+}
+
+/** The value whose motif all the marks of a colour take: its swatch in the legend takes it too. */
+function told(prims: Prim[]): Map<string, string> {
+    const out = new Map<string, string>();
+    for (const p of prims) {
+        const m = markOf(p);
+        if ((p as any)[LIT] || m === "swatch" || (m !== "dot" && FILLED.indexOf(m as any) < 0)) {
+            continue;
+        }
+        const value = (p as any)[MOTIF] || "";
+        out.set(p.fill, out.has(p.fill) && out.get(p.fill) !== value ? "" : value);
+    }
+    return out;
+}
+
+/** The motif of a mark over its own colour, which stays that of its value. */
+function motif(p: Prim, k: Look, m: Motifs, w: number, h: number): void {
+    const mark = markOf(p);
+    // (the scale of a map's colours is a few pixels a step)
+    if ((p as any)[LIT] || (mark !== "dot" && FILLED.indexOf(mark as any) < 0) || (mark === "step" && p.t === "rect")) {
+        return;
+    }
+    const s = p.t === "poly" ? leastSide(p.points) : 0;
+    const at = p.t === "rect" ? [p.x, p.y, p.w, p.h] : p.t === "circle" ? [p.cx - p.r, p.cy - p.r, 2 * p.r, 2 * p.r] : [0, 0, s, s];
+    const under = mix(k.surface, p.fill, Math.min(Math.max(p.opacity, 0), 1));
+    const pic = motifOn(m, k, (p as any)[MOTIF] || "", Math.max(k.palette.indexOf(p.fill), 0), p.fill, under, { mark, side: sideOf(p) || "", at, t: p.t });
+    if (!pic) {
+        return;
+    }
+    if (p.t === "poly") {
+        // one mosaic goes on from a part to the next
+        pic.from = [0, 0, r2(w), r2(h)];
+    }
+    delete p.grad;
+    p.pic = pic;
+}
 
 // ---------------------------------------------------------------------------------------------
 // The dress
@@ -171,15 +224,24 @@ export function dress(prims: Prim[], k: Look, w: number, h: number): void {
     apart(prims);
     const shadowed = (p: Prim) => SHADOWED.indexOf(markOf(p) as any) >= 0 && (p.t === "rect" || markOf(p) === "under") && p.opacity > 0;
     const cast = setting(k.id, "edges", "shadow", "none") !== "none" && prims.filter(shadowed).length <= MAX_CASTS;
+    const motifs = marksMotifs(k);
+    const legend = motifs && motifs.of.size > 0 ? told(prims) : null;
     for (let i = 0; i < prims.length; i++) {
         const p = prims[i];
+        if (legend && markOf(p) === "swatch") {
+            (p as any)[MOTIF] = legend.get(p.fill) || "";
+        }
         if (p.t === "text") {
             letters(p, k);
         } else if (p.t === "line") {
             axisLine(p, k);
         } else if (markOf(p) !== null && p.opacity > 0) {
             const least = markOf(p) === "under" ? leastSide(p.points) : Math.min(p.w, p.h);
-            fill(p, k, w, h);
+            if (motifs) {
+                motif(p, k, motifs, w, h);
+            } else {
+                fill(p, k, w, h);
+            }
             edge(p, k);
             if (cast && shadowed(p)) {
                 p.cast = castOf(k, least);
@@ -241,7 +303,7 @@ const FILLED: Mark[] = ["bar", "block", "tile", "step", "area", "swatch"];
 /** A mark's fill: a gradient or a pattern in its colour; the one that stands out stays plain. */
 function fill(p: Prim, k: Look, w: number, h: number): void {
     const kind = setting(k.id, "fills", "kind", "plain");
-    if (kind === "plain" || (p as any)[LIT] || FILLED.indexOf(markOf(p) as any) < 0) {
+    if (kind === "plain" || kind === "motif" || (p as any)[LIT] || FILLED.indexOf(markOf(p) as any) < 0) {
         return;
     }
     const first = p.fill === k.lead;
@@ -324,7 +386,7 @@ function edge(p: Prim, k: Look): void {
     }
     const set = k.id && k.id.edges ? k.id.edges.width : undefined;
     let width = set !== undefined ? set : thin(k);
-    if (set === undefined && !p.pat && !p.pic) {
+    if (set === undefined && !p.pat && (!p.pic || isMotif(p.pic))) {
         return;
     }
     const least = p.t === "circle" ? p.r : p.t === "rect" ? Math.min(p.w, p.h) : m === "step" ? leastSide(p.points) / 2 : Infinity;
@@ -505,7 +567,7 @@ function leastSide(points: number[][]): number {
 /** The outline the identity of `k` draws round a shape: its own, or a pattern's thin one. */
 export function outlineOf(k: Look): number {
     const kind = setting(k.id, "fills", "kind", "plain");
-    return setting(k.id, "edges", "width", kind === "plain" || kind === "gradient" ? 0 : thin(k));
+    return setting(k.id, "edges", "width", kind === "plain" || kind === "gradient" || kind === "motif" ? 0 : thin(k));
 }
 
 /** Whether the identity of `k` gives the marks a shadow. */
@@ -537,7 +599,7 @@ export function emOf(family: string, weight: number): number {
     if (first.trim() === "") {
         return EM;
     }
-    if (has(["mono", "consolas", "courier", "code", "typewriter"])) {
+    if (has(["mono", "consolas", "courier", "menlo", "code", "typewriter"])) {
         return 0.61;
     }
     return has(["black", "heavy", "verdana"]) ? 0.67 : weight >= 700 || has(["comic", "georgia", "bookman"]) ? 0.6 : EM;
@@ -810,6 +872,7 @@ export function frameOf(k: Look, title: string, w: number, h: number, rtl: boole
     const ground = get("ground", "color", "");
     const grain = get("ground", "grain", false);
     const pic = k.id ? pictureOf(imagesOf(k), k.id.ground, get("ground", "image", ""), k.label, "") : null;
+    const motifs = pic ? null : motifsOf(k.id, "ground");
     // a card of its own: what its shadow takes on each side is left around it
     const edge = get("ground", "edgeWidth", 0);
     const shadow = get("ground", "shadow", "none");
@@ -821,7 +884,7 @@ export function frameOf(k: Look, title: string, w: number, h: number, rtl: boole
     const rule = get("ground", "rule", 0);
     const margin = Math.min(get("ground", "margin", 0), w / 6, h / 6);
     const said: string = get("title", "show", false) ? String(get("title", "text", title)).trim() : "";
-    if ((!k.id && !k.zones) || w < 24 || h < 24 || (ground === "" && !(edge > 0) && !pic && !grain && !(rule > 0) && !(margin > 0) && said === "")) {
+    if ((!k.id && !k.zones) || w < 24 || h < 24 || (ground === "" && !(edge > 0) && !pic && !motifs && !grain && !(rule > 0) && !(margin > 0) && said === "")) {
         return null;
     }
     const out: Prim[] = [];
@@ -855,6 +918,8 @@ export function frameOf(k: Look, title: string, w: number, h: number, rtl: boole
         }
         out.push(p);
     }
+    // the motif is under the title and over the ground
+    const below = out.length;
     if (grain) {
         const p: Prim = { t: "rect", x: 0, y: 0, w: r2(w), h: r2(h), fill: k.label, opacity: 0.16, pat: { n: GRAIN, s: 64, ink: k.label, back: "" } };
         if (corner > 0) {
@@ -926,12 +991,31 @@ export function frameOf(k: Look, title: string, w: number, h: number, rtl: boole
             p.plate = k.surface;
         }
     }
+    if (motifs) {
+        const g = groundOf(k);
+        const chart = get("ground", "motifWhere", "visual") === "chart";
+        const at = chart ? left : [edge, edge, w - 2 * edge, h - 2 * edge];
+        for (const p of chart ? [] : out) {
+            const plate = p.t === "text" ? plateOn(motifs, k, p.fill, g) : "";
+            if (plate !== "") {
+                p.plate = plate;
+            }
+        }
+        const laid = motifGround(motifs, k, g.a, g.b, at);
+        if (laid) {
+            const p: Prim = { t: "rect", x: r2(at[0]), y: r2(at[1]), w: r2(at[2]), h: r2(at[3]), fill: k.back, opacity: 1, pic: laid };
+            if (corner > 0 && !chart) {
+                p.rx = corner;
+            }
+            out.splice(below, 0, p);
+        }
+    }
     if (off > 0) {
         for (const p of out) {
             p.x = r2(p.x + off);
             p.y = r2(p.y + off);
             if (p.pic) {
-                p.pic.from = [r2(off), r2(off), r2(w), r2(h)];
+                p.pic.from = [r2(p.pic.from[0] + off), r2(p.pic.from[1] + off), p.pic.from[2], p.pic.from[3]];
             }
         }
     }

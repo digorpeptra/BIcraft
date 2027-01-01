@@ -1,4 +1,5 @@
-//! One query's formula-engine memory (`docs/dev/beyond-ram.md`, lot 4): the tables, groupings, value
+//! One query's formula-engine memory (`docs/dev/memory-and-files.md`, "One query's memory"): the tables,
+//! groupings, value
 //! vectors, scan states, sort keys and answer rows an evaluation builds are counted against the
 //! query's cap, by bytes, so that a heavy query is refused cleanly instead of exhausting memory.
 //!

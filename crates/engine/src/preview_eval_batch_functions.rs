@@ -1,5 +1,6 @@
-//! What the plan by blocks makes of the functions that are none of its operators (`docs/dev/batch-evaluation.md`, "Functions of
-//! whole tables"): some are written with the operators there are, the others are asked once for each different table and
+//! What the plan by blocks makes of the functions that are none of its operators (`docs/dev/engine.md`, "Functions
+//! of whole tables"): some are written with the operators there are, the others are asked once for each different
+//! table and
 //! values they are given, by the arithmetic they share with the evaluator.
 //!
 //! Role: evaluate dax-expression table (fast-path)

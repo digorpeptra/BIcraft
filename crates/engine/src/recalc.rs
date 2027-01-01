@@ -109,11 +109,17 @@ struct Names {
     taken: (HashSet<String>, HashSet<String>),
     /// Whether anything but a table was renamed.
     members: bool,
+    /// Whether a user-defined function gives the name of what it is given.
+    told: bool,
 }
 
 impl Names {
     fn of(base: &SemanticModel, now: &SemanticModel, ch: &Changes) -> Names {
-        let mut n = Names::default();
+        let functions = now.extra.get("functions").map(Value::to_string);
+        let mut n = Names {
+            told: functions.is_some_and(|f| f.to_ascii_lowercase().contains("nameof")),
+            ..Names::default()
+        };
         for (old, new) in &ch.renamed_tables {
             n.tables.insert(low(old), low(new));
             n.taken.0.insert(low(new));
@@ -173,13 +179,17 @@ impl Names {
         })
     }
 
-    /// Whether `now` is `then` with the renamed objects under their new names. `home`: the stored
-    /// table whose rows it is on.
+    /// Whether `now` is `then` with the renamed objects under their new names, and gives the same values: one
+    /// that gives their names, as a field parameter does, does not. `home`: the stored table whose rows it is on.
     fn same_text(&self, then: &str, now: &str, home: Option<&str>) -> bool {
         if self.tables.is_empty() && !self.members {
             return then == now;
         }
         let (a, b) = (tokenize(then), tokenize(now));
+        let names = |t: &bicraft_dax::Token| matches!(&t.kind, TokenKind::Ident(x) if x.eq_ignore_ascii_case("NAMEOF"));
+        if then != now && (self.told || b.iter().any(names)) {
+            return false;
+        }
         let table = |x: &str, y: &str| {
             let (x, y) = (low(x), low(y));
             match self.tables.get(&x) {
@@ -632,6 +642,58 @@ fn is_data(m: &SemanticModel, (table, column): &(String, String)) -> bool {
         .is_some_and(|c| c.expression.is_none())
 }
 
+/// The calculated tables of `base` whose expression in `now` is the stored one with the new names of what it
+/// reads, over the same columns: (stored name, expression). Their rows are theirs still.
+pub(crate) fn restated(base: &SemanticModel, now: &SemanticModel, ch: &Changes) -> Vec<(String, String)> {
+    let names = Names::of(base, now, ch);
+    let mut out = Vec::new();
+    for t in &now.tables {
+        if !ch.replaced_tables.contains(&t.name) {
+            continue;
+        }
+        let stored = bicraft_pbix::structural::stored_table(base, now, &t.name);
+        let (Some(b), Some(new)) = (stored, calculated_table_expression(t)) else {
+            continue;
+        };
+        let ([was], [is], Some(old)) = (
+            b.partitions.as_slice(),
+            t.partitions.as_slice(),
+            calculated_table_expression(b),
+        ) else {
+            continue;
+        };
+        let plain = |p: &bicraft_model::Partition| {
+            let mut p = p.clone();
+            p.expression = None;
+            p.name.clear();
+            p
+        };
+        let data = |t: &Table| {
+            let own = t
+                .columns
+                .iter()
+                .filter(|c| c.expression.is_none() && !c.is_row_number());
+            own.count()
+        };
+        let columns = t
+            .columns
+            .iter()
+            .filter(|c| c.expression.is_none() && !c.is_row_number());
+        let same = columns.into_iter().all(|c| {
+            bicraft_pbix::structural::stored_column(b, t, c).is_some_and(|o| o.data_type == c.data_type)
+        });
+        if old != new
+            && plain(was) == plain(is)
+            && data(b) == data(t)
+            && same
+            && names.same_text(old, new, None)
+        {
+            out.push((b.name.clone(), new.to_string()));
+        }
+    }
+    out
+}
+
 /// The columns of `ch.redefined_columns` whose stored values still are theirs: written in another
 /// form, or with an expression that names what it reads by its new names.
 pub(crate) fn keeping_values(
@@ -681,6 +743,10 @@ pub(crate) fn affected(base: &SemanticModel, now: &SemanticModel, ch: &Changes) 
     };
     if !now.tables.iter().any(calculated) || same_definitions(base, now, ch) {
         return Affected::default();
+    }
+    if base.culture != now.culture {
+        // what formats, reads or orders a text does it in the model's language
+        return everything(now, ch);
     }
     let reader = Reader::new(Some(base), now, ch);
     let mut changed = Changed {
@@ -743,6 +809,31 @@ pub(crate) fn affected(base: &SemanticModel, now: &SemanticModel, ch: &Changes) 
         .map(|(t, c)| (low(t), low(c)))
         .collect();
     spread(&reader, changed, &known)
+}
+
+/// Every calculated table, and every calculated column of the tables that keep their rows, but those `ch` computes
+/// by itself.
+fn everything(now: &SemanticModel, ch: &Changes) -> Affected {
+    let mut out = Affected::default();
+    for t in &now.tables {
+        if ch.tables_needing_data().any(|x| x.eq_ignore_ascii_case(&t.name))
+            || crate::storage_mode::is_direct_query(now, t)
+        {
+            continue;
+        }
+        if calculated_table_expression(t).is_some() {
+            out.tables.push(t.name.clone());
+            continue;
+        }
+        let given = |c: &Column| {
+            let mut all = ch.added_columns.iter().chain(&ch.redefined_columns);
+            all.any(|(x, y)| x.eq_ignore_ascii_case(&t.name) && y.eq_ignore_ascii_case(&c.name))
+        };
+        for c in t.columns.iter().filter(|c| c.expression.is_some() && !given(c)) {
+            out.columns.push((t.name.clone(), c.name.clone()));
+        }
+    }
+    out
 }
 
 /// What new rows in the tables `refreshed` make stale in `m`.
@@ -893,6 +984,7 @@ fn same_definitions(base: &SemanticModel, now: &SemanticModel, ch: &Changes) -> 
         all.into_iter().map(|(_, a, b)| (a, b)).collect()
     };
     ch.is_empty()
+        && base.culture == now.culture
         && base.relationships == now.relationships
         && base.extra.get("functions") == now.extra.get("functions")
         && measures(base) == measures(now)

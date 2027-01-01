@@ -1,4 +1,4 @@
-//! `TOPN` over a grouping with subtotals (`docs/dev/storage-engine.md`, "The first rows of a matrix"):
+//! `TOPN` over a grouping with subtotals (`docs/dev/engine.md`, "First rows of a visual"):
 //! a matrix asks for the first 502 rows of `SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(…), …)`.
 //! Role: group table row (fast-path)
 //!

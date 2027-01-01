@@ -64,8 +64,8 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftScatterPlus4E8A2C6F0B3D5A7C9E1F",
     name: "bicraftScatterPlus",
     display_name: "BIcraft Scatter+",
-    version: "2.4.1.0",
-    description: "A scatter chart that draws every point up to 10,000, switches to a density view when dense, with marginal distributions, a trend line, quadrants, zones coloured by thresholds and point labels (BIcraft, docs/formats/chart-pack.md)",
+    version: "2.5.0.0",
+    description: "A scatter chart that draws its points one by one up to 10,000 and a heat map of more, with marginal distributions, a trend line, quadrants, zones coloured by thresholds and point labels (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {
             name: "details",
@@ -127,17 +127,17 @@ pub(crate) const DEF: Def = Def {
         },
         Object {
             name: "density",
-            display: "Density",
+            display: "Drawing",
             props: &[
                 prop(
                     "mode",
-                    "Mode",
-                    PropKind::Enum(&[("auto", "Automatic"), ("on", "On"), ("off", "Off")]),
+                    "Drawing",
+                    PropKind::Enum(&[("auto", "Automatic"), ("off", "Points"), ("on", "Heat map")]),
                     "density",
                 ),
                 prop(
                     "threshold",
-                    "Points before density",
+                    "Points before the heat map",
                     PropKind::Numeric,
                     "densityThreshold",
                 ),

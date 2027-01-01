@@ -138,7 +138,7 @@ impl FieldName {
 }
 
 /// Whether `v` holds a reference to `f`.
-fn refers(v: &Value, f: &FieldName) -> bool {
+pub(crate) fn refers(v: &Value, f: &FieldName) -> bool {
     let mut hit = false;
     if let Some(level) = &f.level {
         crate::usage_report::level_refs(v, &mut |t, h, l| {

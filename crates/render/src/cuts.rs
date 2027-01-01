@@ -3,7 +3,7 @@
 //! "Negative values not drawn: 3"). The line is drawn alike by the visual in Power BI
 //! (`crates/engine/src/visual_runtime/cuts.ts`, the TypeScript twin); the same words in English are
 //! the visual's note in `report.render`'s answer. A visual with nothing to draw says why in its
-//! middle ("No values to draw."). Every limit is in docs/dev/drawing-limits.md.
+//! middle ("No values to draw."). Every limit is in docs/dev/render.md, "Limits of BIcraft's own visuals".
 //! Role: format visual warning
 
 use serde_json::{Value, json};
@@ -23,8 +23,8 @@ pub const ROW: f64 = 14.0;
 const LEAST: f64 = 72.0;
 /// From the visual's edges to the line.
 const PAD: f64 = 8.0;
-/// The smallest visual that draws its data whatever they are (docs/dev/drawing-limits.md "In a small
-/// place"): one under it that draws none of them says that it has no room.
+/// The smallest visual that draws its data whatever they are (docs/dev/render.md "In a small place"): one under it
+/// that draws none of them says that it has no room.
 const SMALLEST: [f64; 2] = [120.0, 80.0];
 /// From a line of the words in the middle to the next, in text sizes.
 const LINE: f64 = 1.3;

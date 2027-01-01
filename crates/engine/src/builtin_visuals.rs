@@ -351,6 +351,29 @@ pub(crate) fn draws_icons(r: &Report, b: &BuiltinVisual) -> bool {
         .is_none_or(|o| o != Ordering::Less)
 }
 
+/// The first version of the visuals that draws a small motif over a colour (docs/formats/visual-identity.md,
+/// "A small motif on a colour").
+const MOTIFS: &str = "2.5.0.0";
+
+/// Whether the version of `b` the report holds draws them, as [`draws_identity`].
+pub(crate) fn draws_motifs(r: &Report, b: &BuiltinVisual) -> bool {
+    embedded_version(r, b)
+        .and_then(|v| compare(&v, MOTIFS))
+        .is_none_or(|o| o != Ordering::Less)
+}
+
+/// The first version of the Spec visual that parts a highlighted area and keeps a category's colour from one
+/// independent panel to the next (docs/formats/spec-visual.md).
+const PARTED_AREAS: &str = "2.6.0.0";
+
+/// Whether the version of `b` the report holds does so, as [`draws_identity`]; the other visuals draw no such area.
+pub(crate) fn parts_areas(r: &Report, b: &BuiltinVisual) -> bool {
+    !b.guid.eq_ignore_ascii_case(crate::spec_visual::SPEC_GUID)
+        || embedded_version(r, b)
+            .and_then(|v| compare(&v, PARTED_AREAS))
+            .is_none_or(|o| o != Ordering::Less)
+}
+
 /// `a.b.c.d` versions compared part by part; `None` when one does not read.
 fn compare(a: &str, b: &str) -> Option<Ordering> {
     let parts = |v: &str| {

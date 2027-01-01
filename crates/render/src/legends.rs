@@ -1,7 +1,7 @@
 //! The one-row legends of BIcraft's own visuals (the chart pack, the dumbbell, the Spec visual):
 //! which entries a row shows from the one the reader scrolled to, the "+7" that counts those out
-//! of view, and the scroll bar under them on screen (docs/dev/render.md "When room or data run
-//! short"). The Rust twin of `crates/engine/src/visual_runtime/legend.ts`.
+//! of view, and the scroll bar under them on screen (docs/dev/render.md "Legends"). The Rust twin of
+//! `crates/engine/src/visual_runtime/legend.ts`.
 //!
 //! Role: render visual
 

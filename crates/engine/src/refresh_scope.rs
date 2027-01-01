@@ -23,7 +23,6 @@ use serde_json::{Value, json};
 
 use crate::Session;
 use crate::edit::{Edit, apply};
-use crate::mquery::is_m;
 use crate::params::{allow, opt_bool, str_param};
 
 /// The table property that leaves a table out of a refresh of the whole model.
@@ -57,7 +56,7 @@ pub(crate) fn query_set_refresh(s: &mut Session, p: &Value) -> Result<Value, Str
         }
         return Err(crate::not_found::query(m, name));
     };
-    if !t.partitions.iter().any(|x| is_m(&x.source_type)) {
+    if crate::refresh_policy::table_query(t).is_none() {
         return Err(format!(
             "table `{}` is not loaded by a Power Query (M) query",
             t.name
@@ -166,14 +165,14 @@ pub(crate) fn query_schema(
 }
 
 /// The query whose columns table `t` takes, or why it has none a schema refresh reads.
-fn table_query(t: &Table) -> Result<&str, String> {
+fn table_query(t: &Table) -> Result<String, String> {
     if t.partitions.is_empty() {
         return Err("no partition".into());
     }
     if let Some(p) = t
         .partitions
         .iter()
-        .find(|p| !is_m(&p.source_type) && !p.source_type.eq_ignore_ascii_case("policyRange"))
+        .find(|p| !crate::mquery::is_m(&p.source_type) && !p.source_type.eq_ignore_ascii_case("policyRange"))
     {
         return Err(if p.source_type.eq_ignore_ascii_case("calculated") {
             "a calculated table's columns follow its DAX expression".to_string()
@@ -181,11 +180,8 @@ fn table_query(t: &Table) -> Result<&str, String> {
             format!("partition source `{}` has no Power Query query", p.source_type)
         });
     }
-    t.partitions
-        .iter()
-        .find(|p| is_m(&p.source_type))
-        .and_then(|p| p.expression.as_deref())
-        .ok_or_else(|| "no Power Query (M) partition".to_string())
+    // (a table read by the ranges of its refresh policy has its query there)
+    crate::refresh_policy::table_query(t).ok_or_else(|| "no Power Query (M) partition".to_string())
 }
 
 /// What a schema refresh reads: each table's query columns, the tables skipped and why.
@@ -229,7 +225,7 @@ pub(crate) fn read(model: &SemanticModel, wanted: Option<&[String]>, r: &Reader<
                 continue;
             }
         };
-        match query_schema(model, &t.name, expr, r) {
+        match query_schema(model, &t.name, &expr, r) {
             Ok(cols) => out.schemas.push((t.name.clone(), cols)),
             Err(e) => failures.push(format!("table '{}': {e}", t.name)),
         }

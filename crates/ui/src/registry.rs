@@ -10,7 +10,7 @@
 //! same.
 //!
 //! Whether a button is enabled comes from the session: every snapshot carries the reasons the
-//! editor's disabled commands give (`commands.disabled`, `docs/dev/view-snapshot.md`), computed by
+//! editor's disabled commands give (`commands.disabled`, `docs/dev/interface.md`, "What a snapshot holds"), computed by
 //! `Session::command_enabled` where the session runs (the desktop's engine, the server), and the
 //! UI adds the read-only role on top ([`enabled`]).
 
@@ -317,7 +317,7 @@ impl Cmd {
 }
 
 /// The registry's chords a browser never hands to a page (Ctrl+N opens a browser window), with
-/// the chord the app takes instead there (docs/dev/webui.md, "Keyboard in the browser"). F5 is not
+/// the chord the app takes instead there (docs/dev/interface.md, "Keyboard in the browser"). F5 is not
 /// here: the browser shell stops the browser's reload, so F5 stays F5.
 pub const BROWSER_CHORDS: &[(&str, &str)] = &[("Ctrl+N", "Alt+N")];
 
@@ -747,6 +747,7 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "view.set_culture" => "Afficher les traductions",
         "view.set_as_of" => "Date de référence",
         "view.set_direct_query" => "Sources DirectQuery",
+        "report.live_refresh" => "Actualisation en direct",
         "theme.get" => "Thème actuel",
         "identity.list" => "Identités visuelles",
         "identity.apply" => "Identité visuelle",
@@ -765,6 +766,7 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "theme.set_text_classes" => "Classes de texte",
         "theme.set_visual_style" => "Styles des visuels",
         "theme.customize" => "Personnaliser le thème actuel",
+        "theme.from_visual" => "Thème depuis le visuel",
         "visual.set_position" => "Position et taille",
         "visual.place" => "Caler sur la grille",
         "visual.order" => "Ordre des calques",
@@ -796,6 +798,7 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "report.filter" => "Filtre de rapport",
         "report.clear_filters" => "Effacer les filtres de rapport",
         "filter.order" => "Ordre des cartes de filtre",
+        "filter.move" => "Déplacer une carte de filtre",
         "visual.rename_field" => "Renommer pour ce visuel",
         "visual.show_value_as" => "Afficher la valeur comme",
         "visual.show_items_no_data" => "Afficher les éléments sans données",
@@ -870,9 +873,11 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "relationship.remove" => "Supprimer la relation",
         "role.remove" => "Supprimer le rôle",
         "role.rename" => "Renommer le rôle",
+        "role.duplicate" => "Dupliquer le rôle",
         "role.set" => "Propriétés du rôle",
         "role.check_filter" => "Vérifier le filtre du rôle",
         "culture.remove" => "Supprimer la culture",
+        "culture.rename" => "Renommer la culture",
         "session.revision" => "Révision de la session",
         "file.textconv" => "Forme texte d'un fichier",
         "rdl.outline" => "Plan d'un rapport paginé",

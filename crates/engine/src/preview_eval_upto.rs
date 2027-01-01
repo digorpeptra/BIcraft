@@ -1,5 +1,5 @@
-//! Conditions on the rows of a calendar against a value of each cell (`docs/dev/storage-engine.md`, "Conditions up
-//! to a value of the cell"; G804): `VAR last = MAX('Date'[Date]) RETURN CALCULATE([Sales],
+//! Conditions on the rows of a calendar against a value of each cell (`docs/dev/engine.md`, "Running totals and
+//! shifted periods"; G804): `VAR last = MAX('Date'[Date]) RETURN CALCULATE([Sales],
 //! FILTER(ALL('Date'), 'Date'[Date] <= last))` by month.
 //! Role: filter date row (fast-path)
 //!

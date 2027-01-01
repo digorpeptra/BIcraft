@@ -1,7 +1,7 @@
 // BIcraft's visual runtime (docs/dev/community-visuals.md "Runtime"): what a visual does not draw past
 // its limits, counted by its layout and said in one line under it, and why it draws nothing. The TypeScript twin of
 // crates/render/src/cuts.rs, held equal by the engine's golden tests. Every limit is in
-// docs/dev/drawing-limits.md.
+// docs/dev/render.md, "Limits of BIcraft's own visuals".
 "use strict";
 
 import { bare } from "./icon_list";
@@ -17,7 +17,7 @@ export const ROW = 14;
 const LEAST = 72;
 /** From the visual's edges to the line. */
 const PAD = 8;
-/** The smallest visual that draws its data whatever they are (docs/dev/drawing-limits.md "In a small place"). */
+/** The smallest visual that draws its data whatever they are (docs/dev/render.md "In a small place"). */
 const SMALLEST = [120, 80];
 /** From a line of the words in the middle to the next, in text sizes. */
 const LINE = 1.3;

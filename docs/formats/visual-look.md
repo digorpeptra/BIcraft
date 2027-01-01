@@ -235,7 +235,7 @@ background, texts with an edge of the background colour; BIcraft's renderer keep
 hue as well and clears the page under a text.
 
 The renderer's own charts (columns, lines, pies, maps…) take the same drawings from the same module
-([render.md](../dev/render.md), "High contrast").
+([render.md](../dev/render.md#high-contrast), "High contrast").
 
 ## Motion
 

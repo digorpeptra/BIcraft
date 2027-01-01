@@ -3965,3 +3965,73 @@ fn a_file_being_written_stops_when_its_caller_left() {
     };
     assert_eq!(super::xlsx(&sheet).err().as_deref(), Some(crate::CANCELLED));
 }
+
+/// Moments that differ by a fraction of a second, or by their time on one day: each is written with its fraction in the data and
+/// in the files, and a click on one filters by that one (G532).
+#[test]
+fn a_moment_keeps_its_fraction_of_a_second() {
+    let mut s = shop();
+    let runs = "#table({\"At\", \"Ms\"}, {{#datetime(2024, 1, 31, 23, 59, 59.5), 1}, {#datetime(2024, 1, 31, 23, 59, 59.25), 2}, \
+                {#datetime(2024, 1, 31, 8, 0, 0), 4}, {#datetime(2024, 1, 31, 8, 0, 0.123), 8}, {#datetime(2024, 1, 31, 0, 0, 0), 16}})";
+    let table = json!({"name": "Runs", "partition": {"source_type": "m", "expression": runs}});
+    run(&mut s, "table.add", table);
+    for (name, ty) in [("At", "dateTime"), ("Ms", "int64")] {
+        run(
+            &mut s,
+            "column.add",
+            json!({"table": "Runs", "name": name, "data_type": ty}),
+        );
+    }
+    add_measure(&mut s, "Runs", "Sum", "SUM(Runs[Ms])");
+    let fields = json!([{"role": "Values", "field": "Runs[At]"}, {"role": "Values", "field": "[Sum]"}]);
+    let v = add_visual(&mut s, "tableEx", fields);
+    let slicer = add_visual(&mut s, "slicer", json!([{"role": "Values", "field": "Runs[At]"}]));
+    let card = add_visual(&mut s, "card", json!([{"role": "Values", "field": "[Sum]"}]));
+
+    let want = [
+        ("2024-01-31", 16),
+        ("2024-01-31T08:00:00", 4),
+        ("2024-01-31T08:00:00.123", 8),
+        ("2024-01-31T23:59:59.250", 2),
+        ("2024-01-31T23:59:59.500", 1),
+    ];
+    let mut rows: Vec<Value> = shown(&s, &v)["rows"].as_array().unwrap().clone();
+    rows.sort_by_key(|r| r[0].as_str().unwrap().to_string());
+    assert_eq!(json!(rows), json!(want));
+
+    let file = |s: &mut Session, name: &str| {
+        let out = tmp(name);
+        run(
+            s,
+            "visual.export_data",
+            json!({"visual": v, "out": out.display().to_string()}),
+        );
+        out
+    };
+    let csv = read_csv(&file(&mut s, "moments.csv"));
+    let of = |sum: &str| csv.iter().find(|r| r[1] == sum).unwrap()[0].clone();
+    assert_eq!(of("1"), "2024-01-31 23:59:59.500");
+    assert_eq!(of("4"), "2024-01-31 08:00:00");
+    let book = read_xlsx(&file(&mut s, "moments.xlsx"));
+    let of = |sum: &str| {
+        book.iter().find(|r| r[1] == sum).unwrap()[0]
+            .parse::<f64>()
+            .unwrap()
+    };
+    let apart = (of("1") - of("2")) * 86_400.0;
+    assert!((apart - 0.25).abs() < 1e-3, "{apart}");
+
+    for (at, sum) in want {
+        let toggle = json!({"action": "slicer_toggle", "page": "Main", "visual": slicer, "value": at});
+        run(&mut s, "view.interact", toggle);
+        assert_eq!(shown(&s, &card)["rows"], json!([[sum]]), "{at}");
+    }
+    let clear = json!({"action": "slicer_clear", "page": "Main", "visual": slicer});
+    run(&mut s, "view.interact", clear);
+    // the records behind a point are read by a DAX literal of the moment
+    for (at, sum) in want {
+        let point = json!({"page": "Main", "visual": v, "point": [{"c": 0, "v": at}]});
+        let r = run(&mut s, "visual.records", point);
+        assert_eq!(r["row_count"], 1, "{at} {sum}: {r}");
+    }
+}

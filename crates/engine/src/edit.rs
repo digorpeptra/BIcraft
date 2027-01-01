@@ -1977,10 +1977,16 @@ pub(crate) const ONE_TO_ONE_SINGLE: &str = "a one-to-one relationship cross filt
      file with a single-direction one): leave cross_filter out or pass \"both\"";
 
 pub(crate) fn relationship_remove(s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["name", "from", "to"])?;
+    allow(p, &["name", "names", "from", "to"])?;
     let name = opt_str(p, "name")?;
     let from = opt_str(p, "from")?;
     let to = opt_str(p, "to")?;
+    if p.get("names").is_some_and(|v| !v.is_null()) {
+        if name.or(from).or(to).is_some() {
+            return Err("`names` lists every relationship to remove: pass it alone".into());
+        }
+        return relationships_remove(s, p);
+    }
     apply(s, p, |m| {
         let index = match (name, from, to) {
             (Some(n), None, None) => m
@@ -2025,6 +2031,31 @@ pub(crate) fn relationship_remove(s: &mut Session, p: &Value) -> Result<Value, S
             "to": dax_column(&r.to_table, &r.to_column),
         }))
         .breaking())
+    })
+}
+
+/// `relationship.remove {names}`: several relationships at once, all or none.
+fn relationships_remove(s: &mut Session, p: &Value) -> Result<Value, String> {
+    let names: Option<Vec<&str>> = p
+        .get("names")
+        .and_then(Value::as_array)
+        .and_then(|a| a.iter().map(Value::as_str).collect());
+    let names = names
+        .filter(|n| !n.is_empty())
+        .ok_or("`names` must be a list of relationship names")?;
+    apply(s, p, |m| {
+        let mut removed = Vec::new();
+        for n in &names {
+            let i = m
+                .relationships
+                .iter()
+                .position(|r| r.name.eq_ignore_ascii_case(n))
+                .ok_or_else(|| crate::not_found::relationship(n))?;
+            if i < m.relationships.len() {
+                removed.push(m.relationships.remove(i).name);
+            }
+        }
+        Ok(Edit::new(json!({ "removed": removed })).breaking())
     })
 }
 

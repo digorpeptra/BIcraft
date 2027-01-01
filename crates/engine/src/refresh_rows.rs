@@ -14,6 +14,7 @@ use bicraft_vertipaq::JoinedColumn;
 
 use crate::Session;
 use crate::pbix_struct::{LoadError, load_columns, on_pool, stored_coded};
+use crate::query_diagnostics::{Diagnostics, For};
 use crate::refresh_parallel::Halt;
 use crate::refresh_ranges::{Job, Piece};
 use crate::write_memory::HELD_FILES;
@@ -93,6 +94,8 @@ pub(crate) struct Loads<'a> {
     pub pool: &'static bicraft_mem::Pool,
     /// Who is told how many rows are read.
     pub told: Option<&'a crate::Teller>,
+    /// Where the queries run are recorded, while query diagnostics run.
+    pub diagnostics: &'a Diagnostics,
 }
 
 impl Loads<'_> {
@@ -109,8 +112,22 @@ impl Loads<'_> {
     }
 }
 
-/// The rows of the partition `part` of `t`.
+/// [`part_rows`] of the partition `named` of `t`, recorded while query diagnostics run.
 fn load_part(
+    of: &Loads<'_>,
+    t: &Table,
+    (part, named): (&Partition, Option<&str>),
+    opts: &bicraft_data::SourceOptions,
+) -> Result<Vec<StoredColumn>, LoadError> {
+    let count = |columns: &Vec<StoredColumn>| rows(columns);
+    of.diagnostics
+        .load(For::Refresh, (&t.name, named), opts, count, |opts| {
+            part_rows(of, t, part, opts)
+        })
+}
+
+/// The rows of the partition `part` of `t`.
+fn part_rows(
     of: &Loads<'_>,
     t: &Table,
     part: &Partition,
@@ -189,7 +206,8 @@ pub(crate) fn load_query(
     let mut counts = Vec::with_capacity(t.partitions.len());
     for (part, opts) in t.partitions.iter().zip(part_opts) {
         let query = part.expression.as_deref().unwrap_or_default();
-        let part = load_part(of, t, part, opts).map_err(|e| of.why(e, query, opts))?;
+        let named = (t.partitions.len() > 1).then_some(part.name.as_str());
+        let part = load_part(of, t, (part, named), opts).map_err(|e| of.why(e, query, opts))?;
         counts.push(rows(&part));
         all.append(part)?;
     }
@@ -249,7 +267,7 @@ pub(crate) fn load_ranges(
                     }
                     let mut opts = opts.clone();
                     crate::refresh_ranges::bind(&mut opts, *start, *end);
-                    load_part(of, t, &query, &opts)
+                    load_part(of, t, (&query, Some(name)), &opts)
                         .map_err(|e| format!("partition `{name}`: {}", of.why(e, &job.source, &opts)))?
                 }
             };

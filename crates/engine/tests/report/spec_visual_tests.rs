@@ -1841,6 +1841,7 @@ fn the_spec_template_scaffolds_a_project_that_packs() {
             "src/runtime/landing.ts",
             "src/runtime/legend.ts",
             "src/runtime/marks.ts",
+            "src/runtime/motifs.ts",
             "src/runtime/paint.ts",
             "src/runtime/pictures.ts",
             "src/runtime/readable.ts",

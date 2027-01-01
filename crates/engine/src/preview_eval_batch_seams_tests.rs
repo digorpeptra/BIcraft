@@ -131,10 +131,14 @@ pub(super) fn fewest(cuts: &Cuts, differs: impl Fn(&Arc<Cuts>) -> bool) -> Vec<(
 /// The cuts of `seed`, but those that `BICRAFT_FUZZ_REAL` names.
 fn drawn(seed: u64) -> Cuts {
     let mut cuts = Cuts::of(seed);
-    // (one of two shares every loop, however short: three cuts would have to be small together)
+    // (one of two shares every loop, however short, in the least parts: five cuts would have to be so together)
     if seed.is_multiple_of(2) {
         cuts.fixed.insert("scan::PARALLEL_MIN_ROWS".into(), 2);
         cuts.fixed.insert("scan::ROWS_PER_THREAD".into(), 1);
+        cuts.fixed.insert("scan::MORSEL".into(), 2_048);
+        for own in ["scan::SINK_BUDGET", "scan::SINK_BYTES_PER_ROW"] {
+            cuts.real.insert(own.into());
+        }
     }
     // (and one of three cuts the joins down to a row alone, which few sizes do beside the others)
     if seed.is_multiple_of(3) {

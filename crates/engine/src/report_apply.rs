@@ -1197,6 +1197,7 @@ fn build_visual(
         }
         crate::visual_fields::role_by_role(&mut new);
         v.fields = new;
+        crate::visual_props::gantt_sort(&mut v);
     }
 
     if let Some(d) = vs.direction

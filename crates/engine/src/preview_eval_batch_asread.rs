@@ -1,5 +1,6 @@
-//! Columns of a table just imported, read as the import kept them, in the plan by blocks (`docs/dev/batch-evaluation.md`,
-//! "Numbers by their values"): the numbers of a column are added up or compared by row, and nobody waits for the code
+//! Columns of a table just imported, read as the import kept them, in the plan by blocks (`docs/dev/engine.md`,
+//! "Numbers read as they were imported"): the numbers of a column are added up or compared by row, and nobody waits
+//! for the code
 //! of each. What tells rows apart by a column, counts its different values or leads by it to another table asks for the codes.
 //!
 //! Role: aggregate column row (import-mode)
@@ -9,7 +10,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bicraft_dax::{Token, TokenKind};
-use bicraft_vertipaq::{AsRead, CellValue, GrowingColumn, NumberKind, TextBlock, TextWanted};
+use bicraft_vertipaq::system::Spellings;
+use bicraft_vertipaq::{AsRead, CellValue, GrowingColumn, NumberKind, TextBlock, TextWanted, TextsRead};
 
 #[path = "preview_eval_batch_products.rs"]
 mod products;
@@ -321,7 +323,7 @@ impl Engine<'_, '_> {
     /// Whether the rows of `c` are texts to be read as they are; `blank`: or anything, asked for its blanks alone.
     fn is_kept_so(&mut self, c: ColId, blank: bool) -> bool {
         self.as_imported(c).is_some_and(|(_, rows)| {
-            blank && (rows.has_waiting() || !rows.told_apart()) || rows.texts_as_stored().is_some()
+            blank && (rows.has_waiting() || !rows.told_apart()) || rows.texts_or_few().is_some()
         })
     }
 
@@ -701,7 +703,9 @@ impl Engine<'_, '_> {
                 _ => Ok(None),
             };
         }
-        let Some(alike) = self.text_keys().by_bytes().filter(|_| !texts.is_empty()) else {
+        let keys = self.text_keys();
+        let wanted: Option<Vec<TextWanted<'_>>> = texts.iter().map(|t| keys.wanted(t)).collect();
+        let Some(wanted) = wanted.filter(|wanted| !wanted.is_empty()) else {
             return Ok(None);
         };
         let Some((waiting, rows)) = self.as_imported(c) else {
@@ -715,7 +719,6 @@ impl Engine<'_, '_> {
                     return Ok(None);
                 };
                 self.tick_scan(n)?;
-                let wanted: Vec<TextWanted<'_>> = texts.iter().map(|t| TextWanted::new(t, !alike)).collect();
                 let of = |i: usize| read.get(i).map(|piece| piece.rows_of(&wanted));
                 let Some(own) = pool::map(read.len(), of) else {
                     return Ok(None);
@@ -744,23 +747,28 @@ impl Engine<'_, '_> {
     }
 
     /// The filter on `c` that keeps the texts `holds` marks among those of a buffer, or, where it cannot tell, those of which `alone`
-    /// says so, and the blank as [`Engine::between_as_read`] does. `None`: its codes are there, or tell.
+    /// says so, and the blank as [`Engine::between_as_read`] does; `sought`: the letters looked for, small ones, when they are known. `None`:
+    /// its codes are there, or tell.
     pub(in crate::preview::general) fn holding_as_read(
         &mut self,
         c: ColId,
         (holds, alone): (&Holds<'_>, &(dyn Fn(&str) -> bool + Sync)),
+        sought: Option<&[char]>,
         (blank, with_row): (bool, bool),
     ) -> Result<Option<Filter>, Fail> {
         let Some((waiting, rows)) = self.as_imported(c) else {
             return Ok(None);
         };
         // (of two texts that a column takes for one, only the case of a letter in ASCII differs, or a language says it)
-        let by_bytes = self.text_keys().by_bytes().is_some();
-        let read = match by_bytes {
-            true => rows.texts_as_stored(),
-            false => rows.texts_as_read(),
+        let keys = self.text_keys();
+        let spellings = match keys.by_bytes() {
+            Some(_) => None,
+            None => match sought.and_then(|sought| keys.spellings(sought)) {
+                Some(spellings) => Some(spellings),
+                None => return Ok(None),
+            },
         };
-        let Some(read) = read else {
+        let Some(read) = rows.texts_or_few() else {
             return Ok(None);
         };
         let n = rows.len();
@@ -782,13 +790,11 @@ impl Engine<'_, '_> {
             let Some((first, texts)) = held.split_first_mut() else {
                 return;
             };
+            if spellings.is_some_and(|spellings| !agree(spellings, piece)) {
+                return other.store(true, Ordering::Relaxed);
+            }
             // (`false`: nothing is marked)
-            let marked = (piece.block())
-                .is_some_and(|block| (by_bytes || block.all.is_ascii()) && holds(block, texts));
-            if !marked {
-                if !by_bytes && piece.block().is_some() {
-                    return other.store(true, Ordering::Relaxed);
-                }
+            if !piece.block().is_some_and(|block| holds(block, texts)) {
                 // (each is looked at by itself)
                 for (i, t) in texts.iter_mut().enumerate() {
                     *t = piece.text(i).is_some_and(alone);
@@ -1065,6 +1071,21 @@ impl Run<'_, '_, '_> {
         }
         let odd = odd.into_inner();
         Ok(made.filter(|cells| !(odd && cells.iter().any(|c| c.totals.iter().any(zero)))))
+    }
+}
+
+/// Whether the texts of `piece` that others are one with hold what is sought when these do.
+fn agree(spellings: Spellings, piece: &TextsRead<'_>) -> bool {
+    match piece.block().filter(|block| block.gap == 0) {
+        Some(block) => {
+            let last = block.ends.last().map_or(block.start, |end| *end);
+            (block.all.get(block.start as usize..last as usize)).is_some_and(|texts| spellings.agree(texts))
+        }
+        None => (0..piece.kept()).all(|place| {
+            piece
+                .text(place)
+                .is_some_and(|text| spellings.agree(text.as_bytes()))
+        }),
     }
 }
 

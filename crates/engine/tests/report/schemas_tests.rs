@@ -39,6 +39,33 @@ fn theme_schema() -> &'static JsonSchema {
     SCHEMA.get_or_init(|| JsonSchema::new(serde_json::from_str(bicraft_visuals::THEME_SCHEMA).unwrap()))
 }
 
+/// The published schema `url` names, for the files of a project outside its report's definition.
+fn project_schema(url: &str) -> Option<&'static JsonSchema> {
+    macro_rules! held {
+        ($($key:literal),* $(,)?) => {
+            [$(($key, include_str!(concat!("../../../pbip/schemas/", $key, "/schema.json")))),*]
+        };
+    }
+    static SCHEMAS: OnceLock<Vec<(&str, JsonSchema)>> = OnceLock::new();
+    let schemas = SCHEMAS.get_or_init(|| {
+        held![
+            "pbip/pbipProperties/1.0.0",
+            "item/report/definitionProperties/1.0.0",
+            "item/report/definitionProperties/2.0.0",
+            "item/semanticModel/definitionProperties/1.0.0",
+            "gitIntegration/platformProperties/2.0.0",
+            "gitIntegration/platformProperties/2.1.0",
+        ]
+        .into_iter()
+        .map(|(key, text)| (key, JsonSchema::new(serde_json::from_str(text).unwrap())))
+        .collect()
+    });
+    let key = url
+        .strip_prefix(bicraft_versions::SCHEMA_BASE)?
+        .strip_suffix("/schema.json")?;
+    schemas.iter().find(|(k, _)| *k == key).map(|(_, s)| s)
+}
+
 /// What was checked and what was found.
 #[derive(Default)]
 struct Checked {
@@ -149,8 +176,8 @@ impl Checked {
         self.documents(what, &bicraft_pbir::write_documents(r));
     }
 
-    /// Every file of a saved project: the report's documents, and the other JSON files, which
-    /// must at least name a schema Microsoft publishes.
+    /// Every file of a saved project: the report's documents, and the other JSON files, against the schema
+    /// they name when it is held here ([`project_schema`]); it must at least be one Microsoft publishes.
     fn project(&mut self, what: &str, dir: &Path) {
         let mut files = Vec::new();
         walk(dir, dir, &mut files);
@@ -195,6 +222,13 @@ impl Checked {
             return;
         }
         let url = doc["$schema"].as_str().unwrap_or_default();
+        if let Some(schema) = project_schema(url) {
+            self.count(&doc);
+            for (pointer, message) in schema.validate(&doc) {
+                self.problem(what, path, &pointer, &message);
+            }
+            return;
+        }
         match bicraft_versions::WRITTEN
             .iter()
             .chain(bicraft_versions::KNOWN)
@@ -532,8 +566,8 @@ fn sample_on(legacy: Option<&Path>, older: bool) -> (Session, String) {
 /// Parameters a command takes together, and values of the parameters whose form says only "text",
 /// "list" or "JSON", as JSON over the required parameters: `(command, params)`, where `*.filter`
 /// is every command whose id ends so. The `$…` texts stand for the sample's names and files
-/// ([`names`]), `$absent` for a required parameter this use leaves out; the other names come from
-/// [`candidates`]. The rows of `view.interact` are the views of
+/// ([`names`]); the other names come from [`candidates`]. A required parameter that a use of the command
+/// refuses is a fault of its form. The rows of `view.interact` are the views of
 /// [`the_bookmarks_of_every_view_follow_the_schemas`]; their `after` is the action run before.
 const OVERLAYS: &str = include_str!("schemas_params.json");
 
@@ -670,6 +704,7 @@ fn names(s: &mut Session, page: &str, dir: &Path) -> Names {
         ("$tree", json!(of("decompositionTreeVisual"))),
         ("$influencers", json!(of("keyDriversVisual"))),
         ("$gantt", json!(of("ganttChart"))),
+        ("$scatter", json!(of("scatterChart"))),
         (
             "$curve",
             json!(of(bicraft_engine::chart_pack::find("linearea").unwrap().guid)),
@@ -807,10 +842,6 @@ impl Sweep {
 
     /// Runs `c` on the sample as it was; what it wrote is checked.
     fn try_one(&mut self, c: &Command, params: &Value) -> Result<(), String> {
-        // a parameter the form requires and this use of the command leaves out
-        let mut params = params.clone();
-        params.as_object_mut().unwrap().retain(|_, v| *v != "$absent");
-        let params = &params;
         let r = self.s.execute(c.id, params);
         if r.is_ok() {
             let shown: String = params.to_string().chars().take(400).collect();
@@ -942,7 +973,7 @@ impl Sweep {
                     for p in l {
                         let Value::Object(p) = p else { continue };
                         for f in c.form {
-                            if p.get(f.name).is_some_and(|v| v != "$absent") {
+                            if p.contains_key(f.name) {
                                 shown.insert(f.name);
                             }
                         }

@@ -32,7 +32,7 @@ controller:
   intervalSeconds: 5
   shutdownGraceSeconds: 30
   terminationGraceMarginSeconds: 5
-  # Subjects allowed to create and delete workspaces through the API (docs/dev/auth.md subjects, e.g.
+  # Subjects allowed to create and delete workspaces through the API (docs/server/auth.md, "Who may open what": e.g.
   # token:admin, group:bi-admins). Admins can also open every workspace.
   admins: []
   resources:
@@ -58,6 +58,8 @@ auth:
   # roles ("group:west=sales:West,North%20West", docs/dev/auth.md "Model roles"): the gateway hands them
   # to the workspace pods, and refuses those readers while a pod's image is too old to apply them.
   readerGrants: []
+  # SUBJECT=WORKSPACES: editors who also issue and end the embed tokens of the workspace (workspaces.pod.embed).
+  ownerGrants: []
   apiTokens:
     existingSecret: ""
     key: tokens.json
@@ -108,13 +110,13 @@ network:
   # The certificates (PEM) of the organization's own authorities, trusted besides the public ones
   # (BICRAFT_CA_FILE, docs/dev/auth.md "An organization's own authority"): a proxy that opens TLS signs with
   # one. A ConfigMap or a Secret of the release's namespace.
-  # For the controller's own requests (OIDC issuers), not the workspace pods.
+  # For the controller's own requests (OIDC issuers) and those of the workspace pods.
   ca:
     configMapName: ""
     secretName: ""
     key: ca.crt
 
-# What workspaces may be: the admin's parameters (docs/dev/web-deployment.md, decision 5).
+# What workspaces may be: the admin's parameters (docs/dev/kubernetes.md, "The resource").
 workspaces:
   defaultClass: small
   # Size classes. memoryLimitMiB is BICRAFT_MEMORY_LIMIT; the pod limit is that, half of it and 256 MiB.
@@ -186,6 +188,9 @@ workspaces:
     # --local-offset: Power Query's local clock (DateTime.LocalNow): "+02:00", minutes, "Europe/Paris", "UTC" or
     # "machine". Empty: UTC, as in the Power BI service (docs/formats/data-sources.md, "Clock").
     localOffset: ""
+    # --lang: the language of the words BIcraft writes in a report for a reader whose browser gives none it
+    # knows, e.g. "fr-FR", "de", "ja" (docs/dev/server-mode.md, "The reader's language"). Empty: English.
+    language: ""
     # The UI control channel relayed to editors' app pages (--viewer-control; docs/dev/web-deployment.md
     # "UI control channel"), reached through the gateway with an editor credential plus the token in
     # X-Bicraft-Control. The token (at least 32 characters) comes from this Secret, in the release's

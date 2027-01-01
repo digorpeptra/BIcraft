@@ -1,7 +1,7 @@
 # Hosting BIcraft for the web
 
 BIcraft's browser app is the same egui UI as the desktop app, compiled to WebAssembly
-(`apps/bicraft-web`, [docs/dev/webui.md](../../docs/dev/webui.md)). Unlike the other Crafting Apps, it is
+(`apps/bicraft-web`, [docs/dev/interface.md](../../docs/dev/interface.md#one-interface-two-shells)). Unlike the other Crafting Apps, it is
 not shipped as a static site: it reads reports through the viewer API of a BIcraft server, so
 the bundle is embedded in the `bicraft-cli` binary and served by it.
 

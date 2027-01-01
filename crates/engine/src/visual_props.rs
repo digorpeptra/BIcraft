@@ -1960,6 +1960,39 @@ pub(crate) fn put_sort(v: &mut Visual, sorts: &[(FieldRef, bool)]) {
     let _ = apply_sort(v, Some(sorts.to_vec()), &mut changes);
 }
 
+/// Keeps the sort that Power BI Desktop gives a Gantt by itself (bb:gantt-A, docs/formats/gantt.md): when its
+/// start is bound, its tasks by it, earliest first, as a default sort. A sort chosen for the visual stays; the
+/// default one follows the start, and goes with it. To call once the fields of `StartDate` changed.
+pub(crate) fn gantt_sort(v: &mut Visual) {
+    let is = |a: Option<&str>, b: &str| a.is_some_and(|a| a.eq_ignore_ascii_case(b));
+    if !is(v.visual_type.as_deref(), "ganttChart") {
+        return;
+    }
+    let chosen = |v: &Visual| -> Option<bool> {
+        let def = v.visual_extra.get("query")?.get("sortDefinition")?;
+        let any = def
+            .get("sort")
+            .and_then(Value::as_array)
+            .is_none_or(|l| !l.is_empty());
+        Some(any && def.get("isDefaultSort") != Some(&Value::Bool(true)))
+    };
+    if chosen(v) == Some(true) {
+        return;
+    }
+    let start = v.fields.iter().find(|b| is(Some(&b.role), "StartDate"));
+    let sort = start.map(|b| vec![(b.field.clone(), false)]);
+    let sorted = sort.is_some();
+    // (a field that cannot be written, or a `query` that is no object, leaves the visual unsorted)
+    let done = apply_sort(v, sort, &mut Vec::new());
+    let query = v.visual_extra.get_mut("query").and_then(Value::as_object_mut);
+    if let Some(Value::Object(def)) = query.and_then(|q| q.get_mut("sortDefinition"))
+        && sorted
+        && done.is_ok()
+    {
+        def.insert("isDefaultSort".into(), json!(true));
+    }
+}
+
 /// A bookmark's `singleVisual.orderBy` (semanticQuery `QuerySortClause`s: `Direction` 1
 /// ascending, 2 descending) as sort fields; `None` when absent or not readable.
 pub(crate) fn sorts_from_order_by(order_by: &Value) -> Option<Vec<(FieldRef, bool)>> {
@@ -2172,6 +2205,7 @@ pub(crate) enum FilterReq {
         typed: Typed,
         hidden: Option<bool>,
         locked: Option<bool>,
+        single: Option<bool>,
     },
     Raw(Value),
 }
@@ -2626,6 +2660,7 @@ fn parse_filter_item(
             "relative",
             "hidden",
             "locked",
+            "single_select",
         ],
         &what,
     )?;
@@ -2643,6 +2678,7 @@ fn parse_filter_item(
     };
     let hidden = flag("hidden")?;
     let locked = flag("locked")?;
+    let single = flag("single_select")?;
     let has = |k: &str| o.get(k).is_some_and(|v| !v.is_null());
     let shapes = [
         has("in") || has("not_in"),
@@ -2815,6 +2851,7 @@ fn parse_filter_item(
         },
         hidden,
         locked,
+        single,
     })
 }
 
@@ -2897,6 +2934,54 @@ fn set_flag(c: &mut Map<String, Value>, key: &str, value: Option<bool>) -> bool 
     true
 }
 
+/// The literal of a filter card's "Require single selection" (`objects.general` `requireSingleSelect`, the
+/// public filterConfiguration schema).
+const SINGLE_SELECT: &str = "/objects/general/0/properties/requireSingleSelect";
+
+/// Whether filter card `c` takes one value at a time.
+pub(crate) fn single_select(c: &Value) -> bool {
+    c.pointer(SINGLE_SELECT)
+        .and_then(|v| v.pointer("/expr/Literal/Value"))
+        .and_then(Value::as_str)
+        == Some("true")
+}
+
+/// Writes whether card `c` takes one value at a time; whether that changed it.
+pub(crate) fn set_single_select(c: &mut Map<String, Value>, on: Option<bool>) -> bool {
+    let now = c
+        .get("objects")
+        .is_some_and(|o| single_select(&json!({"objects": o})));
+    let Some(on) = on.filter(|on| *on != now) else {
+        return false;
+    };
+    let lit = crate::rich::bool_lit(on);
+    let mut objects = c.get("objects").cloned().unwrap_or_else(|| json!({}));
+    if let Some(p) = objects
+        .pointer_mut("/general/0/properties")
+        .and_then(Value::as_object_mut)
+    {
+        p.insert("requireSingleSelect".into(), lit);
+    } else if let Some(o) = objects.as_object_mut() {
+        o.insert(
+            "general".into(),
+            json!([{"properties": {"requireSingleSelect": lit}}]),
+        );
+    }
+    insert_ordered(c, "objects", objects, FILTER_ORDER);
+    true
+}
+
+/// Refuses a basic condition of several values, or of values left out, on a card that takes one.
+fn check_single(on: bool, typed: &Typed) -> Result<(), String> {
+    match &typed.kind {
+        TypedKind::Basic { values, exclude } if on && (*exclude || values.len() > 1) => Err(format!(
+            "the filter on {} takes one value at a time (`single_select`): give one value in `in`",
+            field_text(&typed.field)
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn apply_filters(
     filter_config: &mut Option<Value>,
     reqs: &[FilterReq],
@@ -2965,7 +3050,9 @@ pub(crate) fn apply_filters(
                 typed,
                 hidden,
                 locked,
+                single,
             } => {
+                check_single(single.unwrap_or_else(|| single_select(slot)), typed)?;
                 let same = parsed
                     .get(i)
                     .and_then(Option::as_ref)
@@ -2981,6 +3068,7 @@ pub(crate) fn apply_filters(
                 }
                 changed |= set_flag(c, "isHiddenInViewMode", *hidden);
                 changed |= set_flag(c, "isLockedInViewMode", *locked);
+                changed |= set_single_select(c, *single);
                 if changed {
                     changes.push(format!("filter {}", filter_desc(typed)));
                 }
@@ -3025,7 +3113,9 @@ pub(crate) fn apply_filters(
                 typed,
                 hidden,
                 locked,
+                single,
             } => {
+                check_single(*single == Some(true), typed)?;
                 let name = fresh_name(&taken);
                 taken.push(name.clone());
                 let mut c = Map::new();
@@ -3043,6 +3133,7 @@ pub(crate) fn apply_filters(
                 if let Some(l) = locked {
                     c.insert("isLockedInViewMode".into(), json!(l));
                 }
+                set_single_select(&mut c, *single);
                 changes.push(format!("filter {} added", filter_desc(typed)));
                 list.push(Value::Object(c));
             }
@@ -3105,9 +3196,9 @@ pub(crate) fn extract_filters(cfg: Option<&Value>) -> Option<Value> {
     }
 }
 
-/// One filter card of a `filterConfig` as the snapshot lists it (docs/dev/view-snapshot.md, "Filters
-/// pane"): `{name, field, kind, table, column | measure, function, type, condition, how_created,
-/// hidden, locked}`. `type` is `basic`, `advanced`, `topn` or `relative` for a condition BIcraft reads,
+/// One filter card of a `filterConfig` as the snapshot lists it (docs/dev/interface.md, "Filter cards"): `{name,
+/// field, kind, table, column | measure, function, type, condition, how_created,
+/// hidden, locked, single_select}`. `type` is `basic`, `advanced`, `topn` or `relative` for a condition BIcraft reads,
 /// `include` or `exclude` for an Include or Exclude card (`kind: points`, the condition
 /// `{points: [[{field, value}]]}`, docs/formats/pbir.md "Include and Exclude"), `none` for a card
 /// without one, `other` for one it does not (kept as written); `condition` is the condition in
@@ -3174,6 +3265,7 @@ pub(crate) fn card_json(c: &Value) -> Value {
             json!(c.get(key).and_then(Value::as_bool).unwrap_or(false)),
         );
     }
+    o.insert("single_select".into(), json!(single_select(c)));
     Value::Object(o)
 }
 
@@ -3498,7 +3590,12 @@ pub(crate) fn visual_set_title(s: &mut Session, p: &Value) -> Result<Value, Stri
 pub(crate) fn visual_set_sort(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(p, &["page", "visual", "field", "direction", "then"])?;
     let sort = sort_param(p, "null to remove the sort")?;
-    edit_visual(s, p, |_, _| Ok(json!({ "sort": sort })))
+    let out = edit_visual(s, p, |_, _| Ok(json!({ "sort": sort })))?;
+    // a sort of the view (a bookmark's, applied) would go on hiding the one just set
+    if let (Some(page), Some(visual)) = (out["page"].as_str(), out["visual"].as_str()) {
+        s.interactions.forget_sort(page, visual);
+    }
+    Ok(out)
 }
 
 /// The field a `filters` item (typed or raw) targets.
@@ -3548,6 +3645,7 @@ pub(crate) const FILTER_PARAMS: &[&str] = &[
     "relative",
     "hidden",
     "locked",
+    "single_select",
 ];
 
 /// Whether a `*.filter` call states a condition (else it adds an empty filter card).
@@ -3567,6 +3665,11 @@ pub(crate) fn visual_filter(s: &mut Session, p: &Value) -> Result<Value, String>
             return Err("`card` takes only `hidden` and `locked` (a condition is set with `field`)".into());
         }
         return crate::filter_edit::named_card(s, p, false);
+    }
+    if p.get("field").is_none_or(Value::is_null) {
+        return Err(
+            "give `field`, the field to filter, or `card`, the name of a filter card to lock or hide".into(),
+        );
     }
     if !has_condition(p) {
         return crate::filter_edit::filter_card(s, p, crate::filter_edit::Scope::Visual);
@@ -3662,6 +3765,13 @@ pub(crate) fn visual_format(s: &mut Session, p: &Value) -> Result<Value, String>
     let mut format = p.as_object().cloned().ok_or("parameters must be a JSON object")?;
     format.shift_remove("page");
     format.shift_remove("visual");
+    let drawing = format.shift_remove("drawing");
+    if let Some(d) = &drawing {
+        crate::preview::scatter::set_drawing(s, p, d)?;
+        if format.is_empty() {
+            return Ok(json!({"page": p.get("page"), "visual": p.get("visual"), "drawing": d}));
+        }
+    }
     if format.is_empty() {
         return Err("nothing to format: pass background, border, padding, shadow, header, alt_text, subtitle, data_labels, legend, x_axis, y_axis, objects, series, colors or conditional".into());
     }

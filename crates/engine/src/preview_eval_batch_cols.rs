@@ -1,4 +1,5 @@
-//! The columns of the plan by blocks (`docs/dev/batch-evaluation.md`): values held once for each different one
+//! The columns of the plan by blocks (`docs/dev/engine.md`, "Columns and exact sums"): values held once for each
+//! different one
 //! while they can be, else as arrays, with marks for the rows whose value is an error; functions of them,
 //! the numbers of their groups and the places of their order.
 //!

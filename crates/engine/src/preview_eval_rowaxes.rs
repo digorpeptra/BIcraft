@@ -1,4 +1,4 @@
-//! The rows of a model table as cells (`docs/dev/storage-engine.md`, "The rows of a table as cells"; G643):
+//! The rows of a model table as cells (`docs/dev/engine.md`, "Measures computed for all the cells"; G643):
 //! `SUMX(Lot, [Stock] * Lot[Unit Cost])`, a measure for each row of a table that leads to others.
 //! Role: evaluate measure row (fast-path)
 //!

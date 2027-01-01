@@ -1,5 +1,6 @@
-//! Rows of a table between limits that each row of a frame sets, in the plan by blocks (`docs/dev/batch-evaluation.md`, "Rows
-//! between two limits"): the five members before, those up to this one, those that sold more. The rows are put in the order
+//! Rows of a table between limits that each row of a frame sets, in the plan by blocks (`docs/dev/engine.md`, "Rows
+//! between two limits"): the five members before, those up to this one, those that sold more. The rows are put in
+//! the order
 //! of what is compared once, and what a row of the frame keeps is a run of that order, found by two searches: no pair of a
 //! row and a cell is written. `TOPN` of such rows by the same order, and a window over one relation, are runs too.
 //!
@@ -13,7 +14,7 @@ use super::lists::{Among, Listed, one_after_another};
 use super::*;
 
 /// Pairs of a row and a cell from which the rows are put in order.
-const WORTH: Seam = crate::preview::seam("batch::between::WORTH", 1 << 16, 1);
+pub(super) const WORTH: Seam = crate::preview::seam("batch::between::WORTH", 1 << 16, 1);
 
 /// Numbers of an order folded together before any is asked for ([`Folded`]).
 const BLOCK: Seam = Seam::new("batch::between::BLOCK", 16);
@@ -27,7 +28,7 @@ thread_local! {
     static TAKEN: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
 }
 
-fn took(_way: usize) {
+pub(super) fn took(_way: usize) {
     #[cfg(test)]
     TAKEN.with(|t| {
         let mut all = t.get();
@@ -75,10 +76,10 @@ impl Between {
 }
 
 /// A condition on rows that keeps a run of them: the operator, what it compares in a row, and with what.
-type Limit<'x> = (&'static str, &'x X, &'x X);
+pub(super) type Limit<'x> = (&'static str, &'x X, &'x X);
 
 /// The places of `keys` within `run` that a limit on the key `k` leaves.
-fn within_limit(op: &str, keys: &[u64], (from, to): (usize, usize), k: u64) -> (usize, usize) {
+pub(super) fn within_limit(op: &str, keys: &[u64], (from, to): (usize, usize), k: u64) -> (usize, usize) {
     let of = keys.get(from..to).unwrap_or(&[]);
     let before = |k: u64| from.saturating_add(of.partition_point(|x| *x < k));
     let up_to = |k: u64| from.saturating_add(of.partition_point(|x| *x <= k));
@@ -206,6 +207,14 @@ impl Run<'_, '_, '_> {
                 _ => Ok(None),
             },
             T::Window(w, pick) => self.window_between(w, pick, f),
+            // (the same under other filters: whose rows they are does not change)
+            T::Calc(c, of) if matches!(of.as_ref(), T::Filter(..) | T::Top(..) | T::Window(..)) => {
+                let (inner, failing) = self.calculated_t(c, of, f)?;
+                match failing {
+                    None => self.between(of, &inner),
+                    Some(_) => Ok(None),
+                }
+            }
             // (a variable not made yet is the same table where it is read)
             T::Slot(s) => match self.slots.get(*s).cloned().flatten() {
                 Some(Held::Later(at, t, there)) if at.n > 1 && Rc::ptr_eq(&at.ctx, &f.ctx) => {
@@ -227,7 +236,7 @@ impl Run<'_, '_, '_> {
 
     /// `x` as a limit on the rows `own`: a side that reads them and nothing that tells the rows of `f` apart, compared in order with one
     /// that does not read them.
-    fn limit_of<'x>(&mut self, own: Rows, x: &'x X, f: &Rc<Frame>) -> Out<Option<Limit<'x>>> {
+    pub(super) fn limit_of<'x>(&mut self, own: Rows, x: &'x X, f: &Rc<Frame>) -> Out<Option<Limit<'x>>> {
         let X::Cmp(op, _, sides) = x else {
             return Ok(None);
         };
@@ -236,6 +245,42 @@ impl Run<'_, '_, '_> {
         };
         let told = self.of_member_alone(of_row, own, f)?;
         Ok(told.then_some((op, of_row, of_frame)))
+    }
+
+    /// The place of each of the values `a` of `n` rows, then of the values `b` of `m`, in the one order they are compared in. `None`:
+    /// neither numbers nor texts on both sides. (Of numbers a blank is zero, and NaN has no place; a blank among texts is compared as
+    /// the empty one, and is left to who compares.)
+    pub(super) fn compared_keys(
+        &mut self,
+        (a, n): (&Column, usize),
+        (b, m): (&Column, usize),
+    ) -> Out<Option<Vec<u64>>> {
+        let all = n.saturating_add(m);
+        if let Some(numbers) = join_numbers(a, n, b, m) {
+            let known = !holds_nan(&numbers);
+            return Ok(known.then(|| places(&numbers, all, self.known.lang, BlankAt::First)));
+        }
+        let texts = |c: &Column, n: usize| {
+            (0..n)
+                .looking()
+                .all(|i| matches!(&*c.get(i), V::Text(t) if !t.is_empty()))
+        };
+        if !texts(a, n) || !texts(b, m) {
+            return Ok(None);
+        }
+        let joined = match (&a.data, &b.data) {
+            (Data::Coded(d, x), Data::Coded(e, y)) if one_dictionary(d, e) => {
+                let codes = x.iter().take(n).chain(y.iter().take(m)).copied().collect();
+                Column::of(Data::Coded(d.clone(), Arc::new(codes)))
+            }
+            _ => built(all, |i| {
+                Ok(match i.checked_sub(n) {
+                    None => a.get(i).into_owned(),
+                    Some(i) => b.get(i).into_owned(),
+                })
+            }),
+        };
+        self.order(&joined, all, false, BlankAt::Same).map(Some)
     }
 
     /// Whether the first of `tests` tell of a limit, before any data is read.
@@ -306,11 +351,10 @@ impl Run<'_, '_, '_> {
             let same = by
                 .as_ref()
                 .is_none_or(|by| by.is_same(&a) || same_values(by, &a, n));
-            // (numbers; a blank is zero; NaN has no place among them)
-            let Some(numbers) = join_numbers(&a, n, &b, f.n).filter(|c| same && !holds_nan(c)) else {
+            let Some(keys) = self.compared_keys((&a, n), (&b, f.n))?.filter(|_| same) else {
                 return Ok(None);
             };
-            asked.push((op, places(&numbers, all, self.known.lang, BlankAt::First)));
+            asked.push((op, keys));
             by.get_or_insert(a);
             self.step(all, all.saturating_mul(8))?;
         }
@@ -638,7 +682,13 @@ impl Run<'_, '_, '_> {
 }
 
 /// Whether two columns of numbers have the same ones in each of `n` rows.
-fn same_values(a: &Column, b: &Column, n: usize) -> bool {
+pub(super) fn same_values(a: &Column, b: &Column, n: usize) -> bool {
+    if a.may_hold_texts() && b.may_hold_texts() {
+        return (0..n).looking().all(|i| match (&*a.get(i), &*b.get(i)) {
+            (V::Text(x), V::Text(y)) => x == y,
+            _ => false,
+        });
+    }
     let (Some((x, p)), Some((y, q))) = (doubles_held(a, n), doubles_held(b, n)) else {
         return false;
     };

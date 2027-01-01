@@ -1,4 +1,5 @@
-//! What the plan by blocks leaves behind it, question after question (docs/dev/fuzzing.md, "Hostile questions"): the memory and
+//! What the plan by blocks leaves behind it, question after question (docs/dev/checks.md, "Hostile questions"): the
+//! memory and
 //! the turns it was lent after each error, no old figure once a model is edited, no lock nor turn kept by a question left.
 //!
 //! `BICRAFT_HOSTILE_CASES` and `BICRAFT_HOSTILE_SEED` ask more or others.
@@ -360,7 +361,7 @@ fn a_file_replaced_while_questions_run_gives_none_of_its_new_figures() {
 /// several threads. `BICRAFT_HOSTILE_ROWS`, `BICRAFT_HOSTILE_LIMIT` (bytes), `BICRAFT_HOSTILE_THREADS`, `BICRAFT_HOSTILE_AT_ONCE`,
 /// `BICRAFT_HOSTILE_WATCHED=1`: with the watch a server has on what its process holds.
 #[test]
-#[ignore = "a tool: measures the whole process, alone (docs/dev/fuzzing.md, Hostile questions)"]
+#[ignore = "a tool: measures the whole process, alone (docs/dev/checks.md, Hostile questions)"]
 fn what_a_question_takes_is_what_it_reserved() {
     let rows = var("BICRAFT_HOSTILE_ROWS", 400_000);
     let limit = usize::try_from(var("BICRAFT_HOSTILE_LIMIT", 64 << 20)).unwrap();

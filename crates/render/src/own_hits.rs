@@ -52,6 +52,11 @@ pub struct Target {
     /// The data column of its measure, when a click selects that measure's mark alone (a waterfall's
     /// step beside other measures); without rows, the measure is all it selects.
     pub mark: Option<usize>,
+    /// The part of the drawing it is, when the data does not give its rows ([`crate::crowd::Part`]): a click
+    /// selects the rows the engine finds there.
+    pub part: Option<Value>,
+    /// Under later marks as large ([`crate::crowd::on_top`]): drawn, but the pointer is never on it.
+    pub under: bool,
 }
 
 impl Target {
@@ -64,19 +69,22 @@ impl Target {
             send,
             event,
             mark,
+            part,
             prims: _,
             at: _,
             tip: _,
             faded: _,
             stop: _,
+            under: _,
         } = self;
-        (rows, measure, send, event, mark)
+        (rows, measure, send, event, mark, part)
             == (
                 &other.rows,
                 &other.measure,
                 &other.send,
                 &other.event,
                 &other.mark,
+                &other.part,
             )
     }
 }
@@ -101,14 +109,22 @@ pub fn points(ds: &Dataset, ids: &[usize], rows: &[usize]) -> Vec<Value> {
     if ids.is_empty() {
         return out;
     }
+    let point = |row: &Vec<Value>| {
+        let of = |c: &usize| {
+            let mut o = serde_json::Map::new();
+            o.insert("c".into(), Value::from(*c));
+            o.insert("v".into(), row.get(*c).cloned().unwrap_or(Value::Null));
+            Value::Object(o)
+        };
+        Value::Array(ids.iter().map(of).collect())
+    };
+    if let [one] = rows {
+        return ds.rows.get(*one).map(point).into_iter().collect();
+    }
     let mut seen: HashSet<String> = HashSet::new();
     for r in rows {
         let Some(row) = ds.rows.get(*r) else { continue };
-        let p = Value::Array(
-            ids.iter()
-                .map(|c| json!({"c": c, "v": row.get(*c).cloned().unwrap_or(Value::Null)}))
-                .collect(),
-        );
+        let p = point(row);
         if seen.insert(p.to_string()) {
             out.push(p);
             if out.len() > MAX_LISTED {
@@ -149,6 +165,11 @@ fn selected_marks(v: &Value) -> Vec<(usize, HashSet<usize>)> {
         .collect()
 }
 
+/// The parts of the drawing that the visual's own selection holds (`interaction.selected.parts`).
+fn selected_parts(v: &Value) -> &[Value] {
+    arr(get(get(get(v, "interaction"), "selected"), "parts"))
+}
+
 /// Whether a target is drawn dimmed: the visual has a selection and the target has rows not all
 /// of which it selects; with marks of measures, when none of them is its own.
 fn dimmed(t: &Target, sel: Option<&HashSet<usize>>, marks: &[(usize, HashSet<usize>)]) -> bool {
@@ -180,10 +201,12 @@ pub(crate) fn draw(
 ) {
     let sel = selected_rows(v);
     let marks = selected_marks(v);
+    let parts = selected_parts(v);
+    let left = |t: &Target| sel.is_some() && t.part.as_ref().is_some_and(|p| !parts.contains(p));
     let mut alpha = vec![1.0_f64; prims.len()];
     for t in targets
         .iter()
-        .filter(|t| t.faded || dimmed(t, sel.as_ref(), &marks))
+        .filter(|t| t.faded || dimmed(t, sel.as_ref(), &marks) || (t.rows.is_empty() && left(t)))
     {
         for p in &t.prims {
             if let Some(a) = alpha.get_mut(*p) {
@@ -214,8 +237,12 @@ pub(crate) fn draw(
     let (page, visual) = ctx.ix.page_visual();
     let all = crate::row_set::Rows::new(&ds.rows, ids);
     let several = ds.cols.iter().filter(|c| is_value(Some(c))).count() > 1;
+    let mut select = serde_json::Map::new();
+    for (k, v) in [("action", "select"), ("page", &page), ("visual", &visual)] {
+        select.insert(k.into(), Value::from(v));
+    }
     let mut before: Option<(&Target, HitAction)> = None;
-    for t in targets {
+    for t in targets.iter().filter(|t| !t.under) {
         // (a node and its name, the dots of a trend: they select the same, which is kept once)
         let again = before.take().filter(|(b, _)| b.selects_as(t));
         let pts = if again.is_some() {
@@ -240,8 +267,14 @@ pub(crate) fn draw(
             _ if t.event.is_some() => {
                 HitAction::Menu(json!({"kind": "event", "page": page, "visual": visual, "link": t.event}))
             }
+            _ if t.part.is_some() && t.rows.is_empty() && !off => HitAction::Send {
+                action: json!({"action": "select", "page": page, "visual": visual, "point": [], "points": t.part}).into(),
+                ctrl: true,
+            },
             (Some(first), None) if !off => {
-                let mut a = json!({"action": "select", "page": page, "visual": visual, "point": first});
+                let mut o = select.clone();
+                o.insert("point".into(), first.clone());
+                let mut a = Value::Object(o);
                 if let Some(m) = t.measure.filter(|m| several && is_value(ds.cols.get(*m))) {
                     a["measure"] = json!(m);
                 }
@@ -383,7 +416,7 @@ pub(crate) fn cell_text(ds: &Dataset, c: usize, r: usize, ctx: &Ctx<'_>) -> Opti
     Some(if x.is_null() {
         ctx.blank()
     } else {
-        crate::hits::cell_as(x, &ds.cf(r, c)?, ctx)
+        crate::hits::cell_as(x, ds.shown_as(r, c)?.as_ref(), ctx)
     })
 }
 
@@ -406,6 +439,10 @@ pub(crate) fn role_col(ds: &Dataset, role: &str) -> Option<usize> {
 /// The tooltip line of column `c` at row `r` (none without the column): its name and value.
 pub(crate) fn tip_line(ds: &Dataset, c: Option<usize>, r: usize, ctx: &Ctx<'_>) -> Vec<(String, String)> {
     let Some(c) = c else { return Vec::new() };
+    // (a picture has no tooltip)
+    if !ctx.ix.on() {
+        return Vec::new();
+    }
     match (ds.cols.get(c), cell_text(ds, c, r, ctx)) {
         (Some(col), Some(t)) => vec![(col_name(col), t)],
         _ => Vec::new(),
@@ -467,5 +504,28 @@ mod tests {
         assert!(dimmed(&t, Some(&HashSet::from([1])), &[]));
         assert!(dimmed(&t, Some(&HashSet::from([])), &[]));
         assert!(!dimmed(&Target::default(), Some(&HashSet::from([1])), &[]));
+    }
+
+    /// A flow of a map is drawn in pieces, each in its own shade: dimmed, it is as light where two
+    /// pieces meet as along them.
+    #[test]
+    fn a_dimmed_curve_in_pieces_has_no_bead_where_they_meet() {
+        let fonts = crate::FontBook::bundled_only();
+        let snap = json!({"report": {"theme": Value::Null, "pages": []}});
+        let ctx = Ctx::new(&snap, &fonts, None);
+        let piece = |a: f64, b: f64| Prim::Path {
+            points: vec![(a, 20.0), (b, 20.0)],
+            stroke: "#000000".into(),
+            width: 16.0,
+            ink: crate::inks::Ink::Plain,
+        };
+        let mut cv = Canvas::new(100.0, 40.0, 1.0).unwrap();
+        cv.rect(0.0, 0.0, 100.0, 40.0, crate::canvas::Rgb::WHITE, 1.0);
+        let pieces = [piece(10.0, 50.0), piece(50.0, 90.0)];
+        crate::spec::draw_with(&mut cv, &pieces, &ctx, &|_| f64::from(DIM));
+        let shade = |x: u32| cv.pm.pixel(x, 20).unwrap().red();
+        let meet: Vec<u8> = (44..56).map(shade).collect();
+        assert!(meet.iter().all(|s| *s == shade(30)), "{meet:?}, {}", shade(30));
+        assert!(shade(30) < 255);
     }
 }

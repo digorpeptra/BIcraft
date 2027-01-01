@@ -54,6 +54,13 @@ function rowOf(target: any): number {
     return Number.isInteger(n) && n >= 0 ? n : -1;
 }
 
+/** The ends of a piece of a curve (a flow of a map): flat while it is dimmed, since two round ends one over the other show as a dark bead. */
+function ends(el: Element, cap: string): void {
+    if (el.tagName === "polyline" && (el.getAttribute("points") || "").split(" ").length === 2) {
+        el.setAttribute("stroke-linecap", cap);
+    }
+}
+
 /** Sets attribute `name`, or removes it when it had no value. */
 function edge(el: Element, name: string, value: string | null): void {
     if (value === null) {
@@ -253,8 +260,10 @@ export class Interactions {
                 }
             } else if (dim) {
                 el.setAttribute("opacity", String(DIM_OPACITY));
+                ends(el, "butt");
             } else {
                 el.removeAttribute("opacity");
+                ends(el, "round");
             }
             if (el.getAttribute("tabindex") !== null && w.ids.length > 0) {
                 el.setAttribute("aria-selected", on ? "true" : "false");

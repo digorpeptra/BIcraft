@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use bicraft_data::connect::{
     Arg, ConnectError, ConnectErrorKind, Connector, NavEntry, Pred, RemoteColumn, RemoteQuery, RemoteRows,
-    RemoteType, RemoteValue, Source,
+    RemoteType, RemoteValue, Source, ticks_below,
 };
 use bicraft_data::retry::{Retry, Throttle};
 use serde_json::Value;
@@ -390,7 +390,8 @@ pub fn cell_value(
                 month,
                 day,
                 millis,
-            }),
+            }
+            .finer(ticks_below(v.as_str().unwrap_or_default()))),
             None => Err(bad(v)),
         },
         RemoteType::DateTimeZone => match v.as_str().and_then(parse_iso) {
@@ -401,7 +402,8 @@ pub fn cell_value(
                 day,
                 millis,
                 offset_minutes: offset.unwrap_or(0),
-            }),
+            }
+            .finer(ticks_below(v.as_str().unwrap_or_default()))),
             None => Err(bad(v)),
         },
         RemoteType::Any => match v {

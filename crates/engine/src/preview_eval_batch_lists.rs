@@ -1,5 +1,6 @@
-//! Filters of the plan by blocks that keep several values for each row of a frame (`docs/dev/batch-evaluation.md`, "Lists
-//! of values"): the days of a period, the members a condition keeps, a table given to `CALCULATE`. A frame's filter context holds
+//! Filters of the plan by blocks that keep several values for each row of a frame (`docs/dev/engine.md`, "Lists of
+//! values"): the days of a period, the members a condition keeps, a table given to `CALCULATE`. A frame's filter
+//! context holds
 //! them as lists, each once for the rows that have the same; what reads rows takes a row of the frame for each value of its list.
 //!
 //! Role: evaluate dax-expression filter

@@ -146,6 +146,8 @@ export interface SpecData {
     locale?: string;
     /** The highlighted part of each value, by value column then row (the data view's `highlights`: docs/formats/bicraft-visuals.md "Highlights"); absent or empty when nothing is highlighted. */
     highlights?: (number | null)[][];
+    /** The place of each row's category among those of every panel, in a small multiple with its own scales: a category has one colour in all of them. Absent or empty: the row's own place. */
+    tints?: number[];
     /** The category field's name and each value field's name (series names and default axis titles). */
     catName?: string;
     names?: string[];
@@ -482,7 +484,7 @@ function axisOf(v: any, at: string, isX: boolean): Axis {
         if (v.sort.field !== "stack") {
             by = typeof v.sort.field === "string" ? parseRef(v.sort.field) : null;
             if (by === null) {
-                throw fault("`category`, `value`, `value.N` (N from 0 to {0}) or `stack` (the stacked bars' total)", `${sat}.field`, MAX_VALUES - 1);
+                throw fault("`category`, `value`, `value.N` (N from 0 to {0}) or `stack` (the total of the stack)", `${sat}.field`, MAX_VALUES - 1);
             }
         }
         const o = v.sort.order;
@@ -653,7 +655,7 @@ export function parse(v: any): Spec {
         throw fault("no mark reads the right axis (give a mark \"y\": {\"field\": …, \"axis\": \"right\"})", "spec.y2");
     }
     if (x.sort !== null && x.sort.by === null && !marks.some((m) => m.stack)) {
-        throw fault("`stack` sorts by the stacked bars' total, and no mark has `stack`", "spec.x.sort.field");
+        throw fault("`stack` sorts by the total of the stack, and no mark has `stack`", "spec.x.sort.field");
     }
     return { padding, palette, ownPalette, style, text, x, y, y2, legend, legendBelow, legendSide, legendAlign, legendTitle, grid, axisColor, plotArea, outline, marks, facet };
 }
@@ -886,6 +888,12 @@ function value(d: SpecData, k: number, i: number): number | null {
     }
     const v = c[i];
     return typeof v === "number" && isFinite(v) ? v : null;
+}
+
+/** The place that gives row `i`'s category its colour (`own` without one). */
+function tintOf(d: SpecData, i: number, own: number): number {
+    const t = d.tints ? d.tints[i] : undefined;
+    return typeof t === "number" ? t : own;
 }
 
 /** Whether another visual's selection highlights this one. */
@@ -1445,7 +1453,7 @@ class Frame {
             return c.fixed;
         }
         if (c.byCategory) {
-            return this.palette(i);
+            return this.palette(tintOf(this.data, i, i));
         }
         const range = c.range || VALUE_RANGE;
         const t = c.byValue ? this.tOf(c.byValue, i) : null;
@@ -2019,7 +2027,7 @@ function sortOrder(spec: Spec, data: SpecData, sort: Sort): number[] {
 function subset(data: SpecData, cats: Cat[], rowsOf: (number | null)[]): SpecData {
     const cols = (c: (number | null)[][]) => c.map((col) => rowsOf.map((i) => (i !== null && typeof col[i] === "number" && isFinite(col[i] as number) ? col[i] : null)));
     const kept = (c: (string | null)[][] | undefined) => (c || []).map((col) => rowsOf.map((i) => (i !== null && typeof col[i] === "string" ? col[i] : null)));
-    return Object.assign({}, data, { cats, values: cols(data.values), highlights: cols(data.highlights || []), facets: [], texts: kept(data.texts), formats: kept(data.formats) });
+    return Object.assign({}, data, { cats, values: cols(data.values), highlights: cols(data.highlights || []), facets: [], texts: kept(data.texts), formats: kept(data.formats), tints: (data.tints || []).length > 0 ? rowsOf.map((i, at) => tintOf(data, i === null ? -1 : i, at)) : [] });
 }
 
 /** `data` with its rows in `order`. */
@@ -2467,7 +2475,10 @@ function layoutRows(given: Spec, data: SpecData, w: number, h: number, hits: Hit
             for (const ai of stackedAreas) {
                 const a = spec.marks[ai];
                 for (const r of runsOf(f, a, ai)) {
-                    stackedArea(f, a, ai, r, f.markColor(a, ai), out);
+                    stackedArea(f, a, ai, r, f.markColor(a, ai), false, out);
+                    if (litValue(f, a) >= 0) {
+                        stackedArea(f, a, ai, r, f.markColor(a, ai), true, out);
+                    }
                 }
             }
         }
@@ -2740,7 +2751,14 @@ function layoutFacets(given: Spec, data: SpecData, w: number, h: number, hits: H
                 return i === undefined ? null : i;
             });
         }
-        panels.push([subset(data, cats, map), map]);
+        const d = subset(data, cats, map);
+        if (independent) {
+            d.tints = mine.map((i) => {
+                const at = union.findIndex((u) => sameCat(cat(i), u));
+                return at < 0 ? i : at;
+            });
+        }
+        panels.push([d, map]);
     }
     // shared scales: the domains over every panel
     const shared = noPanel();
@@ -2896,11 +2914,25 @@ function runsOf(f: Frame, m: Mark, mi: number): number[][][] {
     return runs.filter((r) => r.length > 0);
 }
 
-/** A stacked area's layer over one run of its points: a polygon for each stretch of its values of 0 or more on the rises and one for each stretch of its negative values under the falls, a stretch reaching the next point of the other side at no height, so the layers of a row never cover each other. A point alone between missing ones is an upright stroke of its height. */
-function stackedArea(f: Frame, m: Mark, mi: number, r: number[][], c: string, out: Prim[]): void {
+/** The value whose highlighted part a bar or an area from zero draws over its dimmed whole, when another visual highlights this one; -1: none. */
+function litValue(f: Frame, m: Mark): number {
+    return m.y && m.y.f && m.y.f.k === "v" && !m.y2 && highlighted(f.data) ? m.y.f.i : -1;
+}
+
+/** The share of its value that is highlighted at row `i`, 0 to 1. */
+function litShare(f: Frame, m: Mark, i: number): number {
+    const k = litValue(f, m);
+    const v = k >= 0 && f.data.values[k] ? f.data.values[k][i] : null;
+    const p = typeof v === "number" ? part(v, highlightOf(f.data, k, i)) : null;
+    return p !== null ? p / (v as number) : 0;
+}
+
+/** A stacked area's layer over one run of its points: a polygon for each stretch of its values of 0 or more on the rises and one for each stretch of its negative values under the falls, a stretch reaching the next point of the other side at no height, so the layers of a row never cover each other. A point alone between missing ones is an upright stroke of its height. `lit`: the highlighted part alone of each value, over the layer. */
+function stackedArea(f: Frame, m: Mark, mi: number, r: number[][], c: string, lit: boolean, out: Prim[]): void {
+    const behind = !lit && litValue(f, m) >= 0;
     if (r.length === 1) {
         const s = f.stackAt(mi, r[0][2]);
-        if (s !== null) {
+        if (s !== null && !lit) {
             out.push(line(r[0][0], f.ysKept(s[0]), r[0][0], f.ysKept(s[0] + s[1]), c, 3));
         }
         return;
@@ -2911,7 +2943,8 @@ function stackedArea(f: Frame, m: Mark, mi: number, r: number[][], c: string, ou
         const side = r.map(([x, , i]): [number, number, number, boolean] => {
             const s = f.stackAt(mi, i) || [0, 0, false];
             if (s[1] < 0 === below) {
-                return [x, r2(f.ysKept(s[0] + s[1])), r2(f.ysKept(s[0])), s[1] !== 0];
+                const high = lit ? s[1] * litShare(f, m, i) : s[1];
+                return [x, r2(f.ysKept(s[0] + high)), r2(f.ysKept(s[0])), high !== 0];
             }
             // the other side's total of the marks before this one: this layer is flat there
             const at = r2(f.ysKept(f.sideTotal(mi, i, below)));
@@ -2928,7 +2961,8 @@ function stackedArea(f: Frame, m: Mark, mi: number, r: number[][], c: string, ou
             const ends = !near || k + 1 === side.length || !(there(k) || there(k + 1));
             if (ends && piece.length > 0) {
                 const points = piece.map((q) => [q[0], q[1]]).concat(piece.slice().reverse().map((q) => [q[0], q[2]]));
-                out.push(marked(inked({ t: "poly", points, fill: c, opacity: m.opacity }, ink.kind, ink.n), "area"));
+                const layer: Prim = { t: "poly", points, fill: c, opacity: m.opacity };
+                out.push(marked(behind ? inked(dim(layer), "empty") : inked(layer, ink.kind, ink.n), "area"));
                 piece = [];
             }
         }
@@ -3007,7 +3041,7 @@ function mark(f: Frame, m: Mark, mi: number, slot: number[], out: Prim[], hits: 
             const t = f.tOf(c.byValue, i);
             return m.kind === "rect" && t !== null ? inked(p, "size", t) : p;
         }
-        const ink = inkOf(m, c && c.byCategory ? i : mi);
+        const ink = inkOf(m, c && c.byCategory ? tintOf(f.data, i, i) : mi);
         return inked(p, ink.kind, ink.n);
     };
     // the primitive just pushed is row i's (`fade`: dimmed when the row is not highlighted)
@@ -3071,7 +3105,7 @@ function mark(f: Frame, m: Mark, mi: number, slot: number[], out: Prim[], hits: 
             };
             // highlighted: a bar of a value from zero draws its highlighted part over the dimmed
             // full value; other bars are dimmed with their row
-            const k = m.y && m.y.f && m.y.f.k === "v" && !m.y2 && highlighted(f.data) ? m.y.f.i : -1;
+            const k = litValue(f, m);
             if (k >= 0) {
                 out.push(inked(dim(draw(len)), "empty"));
                 hitAs(i, false);
@@ -3120,11 +3154,27 @@ function mark(f: Frame, m: Mark, mi: number, slot: number[], out: Prim[], hits: 
                 }
             } else if (!m.stack) {
                 // (the stacked areas are drawn together: layoutRows)
-                const pts = r.map((q) => [q[0], q[1]]);
-                for (let k = r.length - 1; k >= 0; k--) {
-                    pts.push([r[k][0], r2(f.base(m, r[k][2]))]);
+                const filled = (run: number[][]): Prim => {
+                    const pts = run.map((q) => [q[0], q[1]]);
+                    for (let k = run.length - 1; k >= 0; k--) {
+                        pts.push([run[k][0], r2(f.base(m, run[k][2]))]);
+                    }
+                    return { t: "poly", points: pts, fill: c, opacity: m.opacity };
+                };
+                const k = litValue(f, m);
+                if (k < 0) {
+                    out.push(marked(inked(filled(r), "veil", mi), "area"));
+                } else {
+                    // highlighted: its part over the dimmed whole, down to the base where a row has none
+                    out.push(marked(inked(dim(filled(r)), "empty"), "area"));
+                    const partOf = (i: number): number => {
+                        const v = f.data.values[k] ? f.data.values[k][i] : null;
+                        return (typeof v === "number" ? part(v, highlightOf(f.data, k, i)) : null) || 0;
+                    };
+                    if (r.some((q) => partOf(q[2]) !== 0)) {
+                        out.push(marked(inked(filled(r.map((q) => [q[0], r2(f.ys(partOf(q[2]))), q[2]])), "veil", mi), "area"));
+                    }
                 }
-                out.push(marked(inked({ t: "poly", points: pts, fill: c, opacity: m.opacity }, "veil", mi), "area"));
             }
             for (const q of r) {
                 if (hits) {

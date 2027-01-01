@@ -1275,6 +1275,7 @@ impl Draw<'_> {
             }
             "role.remove" => json!({"name": self.role()?}),
             "role.rename" => json!({"name": self.role()?, "new_name": self.name()}),
+            "role.duplicate" => json!({"name": self.role()?, "new_name": self.name()}),
             "role.set" => {
                 json!({"name": self.role()?, "description": self.text(), "model_permission": self.r.one(&["read", "none"])})
             }
@@ -1300,6 +1301,7 @@ impl Draw<'_> {
             "perspective.remove" => json!({"name": self.listed("perspectives", "name")?}),
             "culture.add" => json!({"name": self.r.one(&["fr-FR", "de-DE", "es-ES", "ja-JP"])}),
             "culture.remove" => json!({"name": self.listed("cultures", "name")?}),
+            "culture.rename" => json!({"name": self.listed("cultures", "name")?, "new_name": "fr-CA"}),
             "translation.set" => {
                 let object = match self.r.below(3) {
                     0 => json!({"table": self.table()?}),
@@ -1519,6 +1521,14 @@ impl Draw<'_> {
             "page.set_display_option" => {
                 json!({"page": self.page()?, "display_option": self.r.one(&["FitToPage", "FitToWidth", "ActualSize"])})
             }
+            "report.live_refresh" => {
+                let seconds = self.r.below(3) * 30;
+                if self.r.chance(50) {
+                    json!({"seconds": seconds})
+                } else {
+                    json!({"seconds": seconds, "page": self.page()?})
+                }
+            }
             "page.set_direction" => {
                 let (p, v) = self.several(1)?;
                 let d = self.r.one(&["none", "auto", "ltr", "rtl"]);
@@ -1582,6 +1592,33 @@ impl Draw<'_> {
                 p["sort"] = json!(self.r.one(&["ascending", "descending", "custom"]));
                 p
             }
+            "filter.move" => {
+                // a card on a column, of a page or of the whole report
+                let r = self.s.report.as_ref()?;
+                let own = r
+                    .pages
+                    .iter()
+                    .map(|p| (Some(p.name.clone()), p.filter_config.as_ref()));
+                let cards: Vec<(Option<String>, String)> = std::iter::once((None, r.filter_config.as_ref()))
+                    .chain(own)
+                    .flat_map(|(page, config)| {
+                        let list = config.and_then(|c| c["filters"].as_array()).cloned();
+                        list.unwrap_or_default().into_iter().filter_map(move |c| {
+                            let column = c.pointer("/field/Column")?;
+                            let table = column.pointer("/Expression/SourceRef/Entity")?.as_str()?;
+                            let field = dax_column(table, column["Property"].as_str()?);
+                            Some((page.clone(), field))
+                        })
+                    })
+                    .collect();
+                let (page, field) = self.r.pick(&cards)?;
+                match page {
+                    Some(p) => json!({"level": "page", "page": p, "field": field, "to_level": "report"}),
+                    None => {
+                        json!({"level": "report", "field": field, "to_level": "page", "to_page": self.page()?})
+                    }
+                }
+            }
             "bookmark.capture" => {
                 json!({"display_name": self.name(), "data": self.r.chance(80), "display": self.r.chance(80), "current_page": self.r.chance(50)})
             }
@@ -1631,18 +1668,6 @@ impl Draw<'_> {
                 let from = self.r.pick(&mates)?;
                 json!({"page": p, "visual": v, "as": from})
             }
-            "visual.icons" => {
-                let (p, v, _) = self.ours()?;
-                let of = vec![
-                    (
-                        "rules",
-                        json!([{"if": "over", "n": self.r.below(50), "icon": "arrow-up"}]),
-                    ),
-                    ("size", json!(60 + self.r.below(300))),
-                    ("clear", json!(self.r.chance(30))),
-                ];
-                self.some(json!({"page": p, "visual": v, "others": "sun"}), of)
-            }
             "zones.align" => {
                 let (p, v, mates) = self.ours()?;
                 json!({"page": p, "visual": v, "visuals": [self.r.pick(&mates)?]})
@@ -1679,6 +1704,7 @@ impl Draw<'_> {
                 json!({"name": self.name(), "good": self.color(), "styles": [
                     {"visual_type": "*", "object": "background", "property": "show", "value": self.r.chance(50)}]})
             }
+            "theme.from_visual" => self.at()?,
             _ => unknown(id),
         })
     }
@@ -2092,6 +2118,18 @@ impl Draw<'_> {
                 let mut p = self.at()?;
                 p["keep_cards"] = json!(self.r.chance(50));
                 p
+            }
+            "visual.icons" => {
+                let (p, v, _) = self.ours()?;
+                let of = vec![
+                    (
+                        "rules",
+                        json!([{"if": "over", "n": self.r.below(50), "icon": "arrow-up"}]),
+                    ),
+                    ("size", json!(60 + self.r.below(300))),
+                    ("clear", json!(self.r.chance(30))),
+                ];
+                self.some(json!({"page": p, "visual": v, "others": "sun"}), of)
             }
             "visual.format" => {
                 let of = vec![

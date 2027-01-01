@@ -1,5 +1,6 @@
-//! The first cells of a grouping by several columns in the plan by blocks (`docs/dev/batch-evaluation.md`, "Pages and
-//! lists"): `TOPN` over `SUMMARIZECOLUMNS` by what the rows of a table count or add up to. The rows are added up as their
+//! The first cells of a grouping by several columns in the plan by blocks (`docs/dev/engine.md`, "First rows and
+//! pages"): `TOPN` over `SUMMARIZECOLUMNS` by what the rows of a table count or add up to. The rows are added up as
+//! their
 //! groups are told apart ([`scan::firsts`]) and the few that may be shown are the only ones made: no list of every group, no
 //! number for each row, no second scan.
 //!

@@ -1,5 +1,5 @@
 //! The scroll of the items without room in the bullet, the dumbbell, the box plot and the gauge's
-//! small multiples (docs/formats/bicraft-visuals.md "Scroll"), as Power BI runs them: packaged, run
+//! small multiples (docs/formats/bicraft-visuals.md "The visuals"), as Power BI runs them: packaged, run
 //! under Node with a stand-in host and document, scrolled by the wheel, a finger, the bar and the
 //! keys of the bar and of the points. And what a picture drawn once shows of them. Prints a note and
 //! passes when Node is not on the PATH.

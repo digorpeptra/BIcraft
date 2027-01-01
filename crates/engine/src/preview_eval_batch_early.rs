@@ -1,4 +1,5 @@
-//! What a plan by blocks will refuse, told before any data is read (`docs/dev/batch-evaluation.md`): its operators are
+//! What a plan by blocks will refuse, told before any data is read (`docs/dev/engine.md`, "From DAX text to rows"):
+//! its operators are
 //! followed with the columns that filter each of them. Where the filters cannot be told so, the operator refuses
 //! when it runs.
 //!

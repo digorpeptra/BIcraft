@@ -190,9 +190,9 @@ fn units_bounds_and_inversion_from_the_axis_object() {
 }
 
 #[test]
-fn every_column_takes_the_default_width_and_the_panel_cuts_them() {
+fn every_column_takes_the_default_width_and_scrolls_under_the_panel() {
     // Desktop 2.160: `defaultColumnWidth` sizes the task column too and per-column widths were
-    // not applied; `columnPanel.width` cuts the list
+    // not applied; `columnPanel.width` cuts the list, which scrolls under it
     let v = visual(
         json!({"column_headers": {"default_width": 92}}),
         json!({"gantt_widths": [{"column": 5, "width": 300}, {"column": 1, "width": 20}]}),
@@ -204,8 +204,28 @@ fn every_column_takes_the_default_width_and_the_panel_cuts_them() {
         json!({}),
     ));
     assert_eq!(cut.task_w, 92.0);
-    assert!(cut.task_w + cut.detail_w[0] <= 120.0 + 0.01, "{:?}", cut.detail_w);
+    assert_eq!((cut.panel, cut.list, l.list), (120.0, Some(184.0), None));
     assert!(cut.chart_x > 120.0 && cut.chart_x < l.chart_x);
+}
+
+/// A list wider than its panel is scrolled to its last column, and no text leaves the panel.
+#[test]
+fn a_task_list_wider_than_its_panel_scrolls() {
+    let v = visual(
+        json!({"column_headers": {"default_width": 92}, "column_panel": {"width": 120}}),
+        json!({}),
+    );
+    let at = |across: f32| {
+        let view = gantt::View {
+            across,
+            ..gantt::View::default()
+        };
+        (lay_in(&v, view), texts_with(&page(v.clone()), &[("g", view)]))
+    };
+    let ((start, first), (end, last)) = (at(0.0), at(1e9));
+    assert_eq!((start.across, end.across), (0.0, 64.0));
+    assert_eq!(start.chart_x, end.chart_x, "the time line stays");
+    assert_ne!(first, last);
 }
 
 #[test]

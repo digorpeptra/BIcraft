@@ -601,6 +601,86 @@ pub fn transform_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<TabAct>
     });
 }
 
+/// Where Split column by delimiter cuts.
+const DELIMITER_AT: &[(&str, &str, &str)] = &[
+    (
+        "each",
+        "Each occurrence of the delimiter",
+        "Chaque occurrence du délimiteur",
+    ),
+    ("first", "Left-most delimiter", "Délimiteur le plus à gauche"),
+    ("last", "Right-most delimiter", "Délimiteur le plus à droite"),
+];
+
+/// Where Split column by number of characters cuts.
+const LENGTH_AT: &[(&str, &str, &str)] = &[
+    (
+        "each",
+        "Repeatedly, from the left",
+        "À répétition, depuis la gauche",
+    ),
+    (
+        "each_from_end",
+        "Repeatedly, from the right",
+        "À répétition, depuis la droite",
+    ),
+    (
+        "first",
+        "Once, as far left as possible",
+        "Une fois, le plus à gauche possible",
+    ),
+    (
+        "last",
+        "Once, as far right as possible",
+        "Une fois, le plus à droite possible",
+    ),
+];
+
+/// What the parts become.
+const SPLIT_INTO: &[(&str, &str, &str)] = &[("false", "Columns", "Colonnes"), ("true", "Rows", "Lignes")];
+
+fn split_at_field(at: &'static [(&'static str, &'static str, &'static str)]) -> Field {
+    f("at", "Split at", "Fractionner à", FieldKind::Choice(at), "each")
+}
+
+/// The question every way of splitting asks: into columns or into rows.
+pub fn split_into_field() -> Field {
+    f(
+        "rows",
+        "Split into",
+        "Fractionner en",
+        FieldKind::Choice(SPLIT_INTO),
+        "false",
+    )
+}
+
+fn split_delimiter_fields() -> Vec<Field> {
+    vec![
+        f("delimiter", "Delimiter", "Délimiteur", FieldKind::Text, ","),
+        split_at_field(DELIMITER_AT),
+        split_into_field(),
+        f(
+            "parts",
+            "Number of columns",
+            "Nombre de colonnes",
+            FieldKind::Count,
+            "2",
+        ),
+    ]
+}
+
+/// Split column › By delimiter: the form that asks which, where and into what.
+pub fn split_delimiter(column: &str, l: Lang) -> TabAct {
+    params(
+        l.t(
+            "Split column by delimiter",
+            "Fractionner la colonne par délimiteur",
+        ),
+        json!({"kind": "split_column", "column": column}),
+        split_delimiter_fields(),
+    )
+}
+
 fn split_length_fields() -> Vec<Field> {
     vec![
         f(
@@ -610,6 +690,8 @@ fn split_length_fields() -> Vec<Field> {
             FieldKind::Count,
             "2",
         ),
+        split_at_field(LENGTH_AT),
+        split_into_field(),
         f(
             "parts",
             "Number of columns",
@@ -1135,6 +1217,25 @@ pub fn settings_form(v: &Value, l: Lang) -> Option<(Form, Vec<String>)> {
             },
             vec![s("column")],
         )),
+        "change_type" => {
+            // (one without a culture asks nothing: its menu writes it)
+            v.get("culture")?;
+            // (one type for the columns, as the form asks)
+            let all = v.get("columns")?.as_array()?;
+            let ty = all.first()?.get("type")?.as_str()?;
+            let columns = all.iter().map(|c| {
+                let same = c.get("type").and_then(Value::as_str) == Some(ty);
+                c.get("column").and_then(Value::as_str).filter(|_| same)
+            });
+            let columns: Vec<String> = columns.map(|c| c.map(str::to_string)).collect::<Option<_>>()?;
+            Some((
+                Form::ChangeType {
+                    ty: index_of(&TYPES, Some(ty))?,
+                    culture: Some(s("culture")),
+                },
+                columns,
+            ))
+        }
         "replace_values" => Some((
             Form::Replace {
                 find: shown(v.get("find"))?,
@@ -1176,9 +1277,13 @@ pub fn settings_form(v: &Value, l: Lang) -> Option<(Form, Vec<String>)> {
             ))
         }
         "split_column" => Some((
-            Form::Split {
-                delimiter: s("delimiter"),
-                parts: shown(v.get("parts"))?,
+            Form::Params {
+                title: title(
+                    "Split column by delimiter",
+                    "Fractionner la colonne par délimiteur",
+                ),
+                step: v.clone(),
+                fields: filled(split_delimiter_fields(), v)?,
             },
             vec![s("column")],
         )),

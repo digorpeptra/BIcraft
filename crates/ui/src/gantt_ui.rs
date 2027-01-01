@@ -1,6 +1,6 @@
 //! A Gantt's reader controls as widgets over the drawn page (G99): each category's
 //! expand/collapse icon (a `view.interact` `gantt_toggle`, engine state of the reader's view),
-//! the rows' scroll bar and the time line's zoom and position (the app's view state, kept in
+//! the scroll bars of the rows and of the task list's columns and the time line's zoom and position (the app's view state, kept in
 //! [`App::gantt`] and drawn by the renderer, never in the file). Each control is labelled for the
 //! accessibility tree and reached with Tab; the scroll bar takes the arrows, Page Up / Page Down,
 //! Home and End, the time line + and −, the left and right arrows and Home. With the pointer over
@@ -23,6 +23,8 @@ const MAX_TOGGLES: usize = 500;
 pub const ZOOM_STEP: f32 = 2.0;
 /// The left and right arrows move a zoomed window by this share of its width.
 pub const PAN_STEP: f32 = 0.1;
+/// How far an arrow moves the columns of the task list, in report pixels.
+pub const COLUMN_STEP: f32 = 40.0;
 
 /// Where one Gantt's controls go, from its `gantt_view` region (body pixels within `body`).
 #[derive(Debug, Clone)]
@@ -43,6 +45,10 @@ struct Area {
     hbar: bool,
     zoom: f32,
     at: f32,
+    /// The task list's panel, the width of the columns that scroll under it (0: they fit), and how far.
+    panel: f32,
+    list: f32,
+    across: f32,
 }
 
 impl Area {
@@ -51,6 +57,7 @@ impl Area {
             first: self.first,
             zoom: self.zoom,
             at: self.at,
+            across: self.across,
         }
     }
 
@@ -66,6 +73,11 @@ impl Area {
             SCROLL_W,
             self.rows_bottom - self.header_h,
         )
+    }
+
+    /// The task list's bar, under the rows.
+    fn list_rect(&self) -> Rect {
+        self.rect(0.0, self.rows_bottom, self.panel, SCROLL_W)
     }
 
     /// The zoomed time line's bar, under the rows.
@@ -128,6 +140,9 @@ fn areas(app: &App) -> Vec<Area> {
                 hbar: m.get("hbar").and_then(Value::as_bool) == Some(true),
                 zoom: num(m, "zoom").max(1.0),
                 at: num(m, "at").clamp(0.0, 1.0),
+                panel: num(m, "panel"),
+                list: num(m, "list"),
+                across: num(m, "across"),
             }),
             _ => None,
         })
@@ -187,6 +202,16 @@ pub fn whole(v: View) -> View {
         at: 0.0,
         ..v
     }
+}
+
+/// `v` with its task list moved by `by` report pixels across (negative: towards its first column), its columns
+/// `list` wide in a panel of `panel`.
+pub fn across(v: View, by: f32, list: f32, panel: f32) -> View {
+    if !by.is_finite() {
+        return v;
+    }
+    let across = (v.across + by).clamp(0.0, (list - panel).max(0.0));
+    View { across, ..v }
 }
 
 /// `v`'s zoomed window moved by `by` of its width (negative: towards the start).
@@ -428,6 +453,53 @@ pub fn controls(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
             );
             on |= resp.on_hover_text(format!("{label}\n{hint}")).hovered();
         }
+        if a.list > a.panel {
+            let screen = to_screen(a.list_rect());
+            let id = ui.scope_id().with(("bicraft-gantt-list", &a.visual));
+            let resp = ui.interact(screen, id, Sense::click_and_drag());
+            let label = l.t(
+                "Scroll the columns of the tasks",
+                "Faire défiler les colonnes des tâches",
+            );
+            resp.widget_info(|| {
+                let mut info = egui::WidgetInfo::labeled(egui::Role::ScrollBar, true, label);
+                info.value = Some(f64::from(a.across));
+                info
+            });
+            if resp.has_focus() {
+                focus_ring(ui, screen);
+                ui.memory_mut(|m| {
+                    m.set_focus_lock_filter(
+                        id,
+                        egui::EventFilter {
+                            horizontal_arrows: true,
+                            ..Default::default()
+                        },
+                    )
+                });
+                let by = match pressed(ui, &[Key::ArrowLeft, Key::ArrowRight, Key::Home, Key::End]) {
+                    Some(Key::ArrowLeft) => -COLUMN_STEP,
+                    Some(Key::ArrowRight) => COLUMN_STEP,
+                    Some(Key::Home) => -a.list,
+                    Some(Key::End) => a.list,
+                    _ => 0.0,
+                };
+                v = across(v, by, a.list, a.panel);
+            }
+            if resp.dragged() {
+                // the thumb follows the pointer
+                let by = resp.drag_delta().x / screen.width().max(1.0) * a.list;
+                v = across(v, by, a.list, a.panel);
+            } else if resp.clicked()
+                && let Some(p) = resp.interact_pointer_pos()
+            {
+                // a click on the track pages towards it
+                let thumb = screen.left() + screen.width() * a.across / a.list;
+                let by = if p.x < thumb { -a.panel } else { a.panel };
+                v = across(v, by, a.list, a.panel);
+            }
+            on |= resp.on_hover_text(label).hovered();
+        }
         if a.hbar {
             let screen = to_screen(a.hbar_rect());
             let id = ui.scope_id().with(("bicraft-gantt-window", &a.visual));
@@ -472,7 +544,13 @@ pub fn controls(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
                     ui.ctx().input_mut(|i| i.smooth_scroll_delta.y = 0.0);
                 }
             }
-            if a.hbar && d.x != 0.0 {
+            // across the task list its columns move, over the time line its window
+            let over_list = a.list > a.panel
+                && ui.rect_contains_pointer(to_screen(a.rect(0.0, 0.0, a.panel, a.body.height())));
+            if over_list && d.x != 0.0 {
+                v = across(v, -d.x / zoom.max(1e-3), a.list, a.panel);
+                ui.ctx().input_mut(|i| i.smooth_scroll_delta.x = 0.0);
+            } else if a.hbar && d.x != 0.0 {
                 v = panned(v, -d.x / (a.chart_w * zoom).max(1.0));
                 ui.ctx().input_mut(|i| i.smooth_scroll_delta.x = 0.0);
             }

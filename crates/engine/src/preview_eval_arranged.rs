@@ -1,5 +1,5 @@
 //! The relation of a window function (`RANK`, `ROWNUMBER`, `INDEX`, `OFFSET`, `WINDOW`) sorted once
-//! for every row that asks (`docs/dev/storage-engine.md`, "Ranks within groups"; G833, G846).
+//! for every row that asks (`docs/dev/engine.md`, "Ranks and places in a group"; G833, G846).
 //!
 //! Role: sort partition row (fast-path)
 //!

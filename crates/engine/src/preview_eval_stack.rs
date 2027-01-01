@@ -122,7 +122,7 @@ pub(crate) fn ample<R>(f: impl FnOnce() -> R) -> R {
     if sizes().part != PART {
         return f();
     }
-    stacker::maybe_grow(START, PART, f)
+    stacker::maybe_grow(START, PART, || bicraft_scan::pool::question(f))
 }
 
 impl Engine<'_, '_> {

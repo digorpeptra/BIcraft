@@ -311,8 +311,9 @@ of recorded matches is 6–7 ms of it, the rest is the workers').
 - Workers decode jobs out of order. A job that does not start its session is decoded with its
   history unknown ("deferred"). It writes literals, plus the matches whose source lies inside the
   job and is already known. A match that reads the history, or bytes that are still unknown, is
-  only recorded: position, distance and length, 12 bytes. The unknown ranges are kept as sorted
-  intervals.
+  only recorded: position, distance and length, 12 bytes. The unknown bytes are a
+  bit each (2026-12-31): where blocks read one another, nearly every match asks for some, and finding them among
+  sorted intervals took longer than decoding the match.
 - The calling thread finalises jobs in order. Once the jobs before a job are final, it replays the
   job's recorded matches in order with exact copies. This gives the sequential result: literals
   never move, and every replayed match reads only bytes that are final by then.

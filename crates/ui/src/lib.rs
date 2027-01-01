@@ -1,5 +1,5 @@
-//! The BIcraft app's UI, one for every shell (docs/dev/webui.md, "One UI for the desktop and the
-//! browser"): the window ([`App`]), its report pages drawn by `bicraft-render` at the window's
+//! The BIcraft app's UI, one for every shell (docs/dev/interface.md, "One interface, two shells"): the window
+//! ([`App`]), its report pages drawn by `bicraft-render` at the window's
 //! size and DPI with their hit maps, the Model view, the ribbon built from the
 //! engine's command registry (`registry`, `ribbon`, `menus`), the fonts, the chrome's language.
 //! The native window (`apps/bicraft-desktop`) and the browser page (`apps/bicraft-web`) are thin
@@ -8,7 +8,8 @@
 //!
 //! Clicks on a page are mapped with the renderer's hit map to the same `view.interact` actions
 //! the viewer sends, so a slicer click or a cross-filter gives the viewer's result
-//! (`docs/dev/desktop.md`, "Interactions"). No file, thread or socket is needed here: the crate builds
+//! (`docs/dev/interface.md`, "Clicks and scrolling on a page"). No file, thread or socket is needed here: the crate
+//! builds
 //! for wasm32 (`cargo xtask webui check`).
 #![deny(
     clippy::unwrap_used,
@@ -53,6 +54,7 @@ pub mod dax_box;
 mod dax_help;
 pub mod dax_query;
 pub mod dax_query_tools;
+pub mod folding;
 pub mod mark_date_dialog;
 // the formula bar's DAX text services, shared with the language server (crates/daxlang)
 pub use bicraft_daxlang as dax_text;
@@ -98,6 +100,7 @@ pub mod interactions;
 pub mod kept_page;
 pub mod key_tips;
 pub mod keyboard;
+pub mod laid_text;
 pub mod language;
 pub mod large_results;
 pub mod last_state;
@@ -112,7 +115,9 @@ pub mod menus;
 pub mod mobile;
 pub mod model_explorer;
 pub mod model_view;
+pub mod motif_ui;
 pub mod nav_tree;
+mod near_part;
 pub mod object_menus;
 pub mod offscreen;
 pub mod optimize_ui;
@@ -152,7 +157,7 @@ pub mod pq_forms;
 pub mod pq_live;
 pub mod pq_tabs;
 pub mod prefs;
-mod press;
+pub mod press;
 mod problem_rows;
 pub mod problems_pane;
 pub mod props_pane;
@@ -172,6 +177,7 @@ pub mod rich;
 pub mod rich_text;
 pub mod role_filter;
 pub mod roles_dialog;
+mod same_page;
 pub mod selection_pane;
 pub mod shell;
 pub mod shortcuts_list;

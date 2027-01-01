@@ -1,4 +1,4 @@
-//! Report-derived aggregations (`docs/dev/storage-engine.md`, "Aggregations"): the derivation, the
+//! Report-derived aggregations (`docs/dev/engine.md`, "When an aggregation answers"): the derivation, the
 //! planner's exactness against the fact (fixed and random queries, cold and warm), and one
 //! invalidation test per change that must drop them (data, measure, column, relationship,
 //! report visual and filter).

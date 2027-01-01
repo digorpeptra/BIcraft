@@ -22,7 +22,7 @@ use skrifa::{FontRef, GlyphId, MetadataProvider};
 use tiny_skia::{Path as SkPath, PathBuilder};
 
 use crate::bidi;
-use crate::fallback::Fallback;
+use crate::fallback::{self, Fallback};
 use crate::runs::Runs;
 
 /// The bundled Selawik faces (SIL OFL 1.1, `crates/render/fonts/OFL-Selawik.txt`), shared with the
@@ -60,17 +60,82 @@ pub static CARLITO_BOLD_ITALIC: &[u8] = include_bytes!("../fonts/carlito/Carlito
 /// The family name of the bundled Carlito subsets in the book.
 const METRIC_SANS: &str = "bicraft metric sans";
 
+/// A font file the program holds and the browser app does not: its server gives it.
+macro_rules! native {
+    ($file:literal) => {{
+        #[cfg(not(target_arch = "wasm32"))]
+        let bytes: Option<&'static [u8]> = Some(include_bytes!($file));
+        #[cfg(target_arch = "wasm32")]
+        let bytes: Option<&'static [u8]> = None;
+        bytes
+    }};
+}
+
+/// The bundled stand-ins for Arial, Times New Roman, Courier New, Cambria and Georgia (SIL OFL 1.1,
+/// `crates/render/fonts/office/`): glyph subsets of fonts with their advance widths, made by
+/// `cargo xtask font-subset office`, as the faces of Calibri. In the order of
+/// [`bicraft_parts::OFFICE_FACES`]: regular, bold, italic, bold italic.
+const OFFICE: [(&str, [Option<&'static [u8]>; 4]); 5] = [
+    (
+        "bicraft arimo",
+        [
+            native!("../fonts/office/Arimo-Regular-subset.ttf"),
+            native!("../fonts/office/Arimo-Bold-subset.ttf"),
+            native!("../fonts/office/Arimo-Italic-subset.ttf"),
+            native!("../fonts/office/Arimo-BoldItalic-subset.ttf"),
+        ],
+    ),
+    (
+        "bicraft tinos",
+        [
+            native!("../fonts/office/Tinos-Regular-subset.ttf"),
+            native!("../fonts/office/Tinos-Bold-subset.ttf"),
+            native!("../fonts/office/Tinos-Italic-subset.ttf"),
+            native!("../fonts/office/Tinos-BoldItalic-subset.ttf"),
+        ],
+    ),
+    (
+        "bicraft cousine",
+        [
+            native!("../fonts/office/Cousine-Regular-subset.ttf"),
+            native!("../fonts/office/Cousine-Bold-subset.ttf"),
+            native!("../fonts/office/Cousine-Italic-subset.ttf"),
+            native!("../fonts/office/Cousine-BoldItalic-subset.ttf"),
+        ],
+    ),
+    (
+        "bicraft caladea",
+        [
+            native!("../fonts/office/Caladea-Regular-subset.ttf"),
+            native!("../fonts/office/Caladea-Bold-subset.ttf"),
+            native!("../fonts/office/Caladea-Italic-subset.ttf"),
+            native!("../fonts/office/Caladea-BoldItalic-subset.ttf"),
+        ],
+    ),
+    (
+        "bicraft gelasio",
+        [
+            native!("../fonts/office/Gelasio-Regular-subset.ttf"),
+            native!("../fonts/office/Gelasio-Bold-subset.ttf"),
+            native!("../fonts/office/Gelasio-Italic-subset.ttf"),
+            native!("../fonts/office/Gelasio-BoldItalic-subset.ttf"),
+        ],
+    ),
+];
+
 /// Families a missing family is replaced by, in order: faces with the same advance widths, as
 /// LibreOffice and the Linux font configurations substitute them, so text measures and wraps as
-/// with the font asked for. Only Carlito is bundled (as [`METRIC_SANS`]); the others are used
-/// when installed (Linux distributions ship the Liberation fonts, Caladea and Gelasio).
+/// with the font asked for: the installed ones first (Linux distributions ship the Liberation fonts,
+/// Caladea and Gelasio), then the bundled one. Segoe UI's is here so that the generic families a CSS
+/// list ends with (`'Segoe UI', helvetica, arial, sans-serif`) do not come before it.
 const METRIC_TWINS: &[(&str, &[&str])] = &[
     ("calibri", &["carlito", METRIC_SANS]),
-    ("arial", &["liberation sans", "arimo"]),
-    ("times new roman", &["liberation serif", "tinos"]),
-    ("courier new", &["liberation mono", "cousine"]),
-    ("cambria", &["caladea"]),
-    ("georgia", &["gelasio"]),
+    ("segoe ui", &["selawik"]),
+    ("arial", &["liberation sans", "arimo", "bicraft arimo"]),
+    ("times new roman", &["liberation serif", "tinos", "bicraft tinos"]),
+    ("courier new", &["liberation mono", "cousine", "bicraft cousine"]),
+    ("cambria", &["caladea", "bicraft caladea"]),
+    ("georgia", &["gelasio", "bicraft gelasio"]),
 ];
 
 /// The family names of the bundled fallback faces, in chain order (each face's `bytes`, weight).
@@ -83,6 +148,26 @@ pub const BUNDLED_FALLBACKS: &[(&str, &[u8], u16)] = &[
     ("bicraft noto sans symbols", NOTO_SANS_SYMBOLS, 400),
     ("bicraft noto emoji", NOTO_EMOJI, 400),
 ];
+
+/// The bundled faces of other scripts (SIL OFL 1.1, `crates/render/fonts/thai/`): Noto Sans Thai whole,
+/// as its marks are placed by its layout tables. Not in the browser app, whose server sends their
+/// glyphs like those of any face it finds ([`crate::fallback::search`]).
+pub const BUNDLED_SCRIPTS: &[(&str, &[u8], u16)] = if cfg!(target_arch = "wasm32") {
+    &[]
+} else {
+    &[
+        (
+            "bicraft noto sans thai",
+            include_bytes!("../fonts/thai/NotoSansThai-Regular.ttf"),
+            400,
+        ),
+        (
+            "bicraft noto sans thai",
+            include_bytes!("../fonts/thai/NotoSansThai-Bold.ttf"),
+            700,
+        ),
+    ]
+};
 
 /// Advance of the box drawn for a character no face has (ems).
 const TOFU_ADVANCE: f32 = 0.6;
@@ -589,17 +674,7 @@ const FALLBACK_FAMILIES: &[&str] = &[
     "leelawadee ui",
     "ebrima",
     "gadugi",
-    "microsoft yahei",
-    "microsoft jhenghei",
-    "yu gothic ui",
-    "malgun gothic",
-    "noto sans cjk sc",
-    "noto sans cjk jp",
-    "noto sans cjk kr",
-    "ipaexgothic",
-    "ipapgothic",
-    "ipagothic",
-    "vl gothic",
+    CJK,
     "noto sans arabic",
     "noto sans hebrew",
     "noto sans devanagari",
@@ -608,8 +683,6 @@ const FALLBACK_FAMILIES: &[&str] = &[
     "noto sans symbols2",
     "noto emoji",
     "noto color emoji",
-    "droid sans fallback",
-    "wenquanyi micro hei",
     // the bundled fallback faces: last, so the system's own fonts win where they are installed
     "bicraft noto sans",
     "bicraft noto sans mono",
@@ -617,7 +690,12 @@ const FALLBACK_FAMILIES: &[&str] = &[
     "bicraft noto sans math",
     "bicraft noto sans symbols",
     "bicraft noto emoji",
+    "bicraft noto sans thai",
 ];
+
+/// Stands in [`FALLBACK_FAMILIES`] for the families that write Chinese characters, in the order of the
+/// report's language ([`fallback::cjk_families`]).
+const CJK: &str = "";
 
 /// The faces available to one render.
 pub struct FontBook {
@@ -628,6 +706,9 @@ pub struct FontBook {
     /// Faces for the characters no face of the book has ([`FontBook::with_fallback`]), and those
     /// it gave so far by name, at the indices from [`FOUND`], of its generation `found_at`.
     fallback: Option<Arc<Fallback>>,
+    /// The report's languages, which choose the face of Chinese characters
+    /// ([`FontBook::set_language`]).
+    languages: RefCell<Vec<String>>,
     found: RefCell<Vec<(String, Option<Arc<LoadedFace>>)>>,
     found_at: std::cell::Cell<u64>,
     /// The answers there were for the app's parts when text was last shaped (`None`: no face of
@@ -773,6 +854,21 @@ impl std::fmt::Debug for FontBook {
     }
 }
 
+/// The faces with the widths of an Office font, their family, weight and whether they are italic.
+fn office_faces() -> impl Iterator<Item = (&'static str, FaceSource, u16, bool)> {
+    let styles = [(400, false), (700, false), (400, true), (700, true)];
+    OFFICE
+        .iter()
+        .zip(bicraft_parts::OFFICE_FACES)
+        .flat_map(move |((family, faces), parts)| {
+            let faces = faces.iter().zip(parts).zip(styles);
+            faces.map(move |((bytes, part), (weight, italic))| {
+                let source = bytes.map_or(FaceSource::Part(part), FaceSource::Bundled);
+                (*family, source, weight, italic)
+            })
+        })
+}
+
 /// The faces with Calibri's widths, their weight and whether they are italic; the bytes are not in
 /// the browser's module.
 fn calibri_faces() -> [(FaceSource, u16, bool); 4] {
@@ -799,9 +895,11 @@ fn bundled() -> Vec<FaceEntry> {
     .into_iter()
     .map(|(b, w)| ("selawik", FaceSource::Bundled(b), w, false))
     .chain(calibri_faces().map(|(s, w, italic)| (METRIC_SANS, s, w, italic)))
+    .chain(office_faces())
     .chain(
         BUNDLED_FALLBACKS
             .iter()
+            .chain(BUNDLED_SCRIPTS)
             .map(|(f, b, w)| (*f, FaceSource::Bundled(b), *w, false)),
     )
     .map(|(f, source, w, italic)| FaceEntry {
@@ -1207,6 +1305,7 @@ impl FontBook {
             resolved: RefCell::new(HashMap::new()),
             shapes: RefCell::new(HashMap::new()),
             fallback: None,
+            languages: RefCell::new(Vec::new()),
             found: RefCell::new(Vec::new()),
             found_at: std::cell::Cell::new(0),
             runs: RefCell::new(Runs::default()),
@@ -1245,9 +1344,10 @@ impl FontBook {
         }
     }
 
-    /// The fallback's face for `c`, when it has one.
-    fn found_face(&self, c: char) -> Option<usize> {
-        let face = self.fallback.as_ref()?.face(c)?;
+    /// The fallback's face for `c` in text of `weight`, when it has one.
+    fn found_face(&self, c: char, weight: u16) -> Option<usize> {
+        let bold = fallback::is_bold(weight);
+        let face = self.fallback.as_ref()?.face(c, bold)?;
         let mut found = self.found.borrow_mut();
         let k = found
             .iter()
@@ -1260,6 +1360,17 @@ impl FontBook {
         drop(found);
         let i = FOUND.checked_add(k)?;
         self.has_glyph(i, c).then_some(i)
+    }
+
+    /// The language of the report drawn (a culture name): one Chinese character is written differently
+    /// in Chinese, Japanese and Korean. A [`Fallback`] has its own languages.
+    pub(crate) fn set_language(&self, culture: &str) {
+        if self.languages.borrow().iter().eq([culture]) {
+            return;
+        }
+        self.languages.replace(vec![culture.to_string()]);
+        self.resolved.borrow_mut().clear();
+        self.shapes.borrow_mut().clear();
     }
 
     /// Turns the hinting of raster text on or off (on by default). Off, glyphs are the unhinted
@@ -1374,13 +1485,23 @@ impl FontBook {
             }
             if fam == "din" && direct.is_none() {
                 // Power BI's DIN (card callouts) is not a system font: Segoe UI stands in.
-                push(self.best_in("segoe ui", font.weight, font.italic), &mut out);
+                let segoe = ["segoe ui", "selawik"];
+                let face = segoe
+                    .iter()
+                    .find_map(|f| self.best_in(f, font.weight, font.italic));
+                push(face, &mut out);
             }
             fallback_weight.get_or_insert(used);
         }
         let fw = fallback_weight.unwrap_or(font.weight);
         for fam in FALLBACK_FAMILIES {
-            push(self.best_in(fam, fw, font.italic), &mut out);
+            if *fam == CJK {
+                for fam in fallback::cjk_families(&self.languages.borrow()) {
+                    push(self.best_in(fam, fw, font.italic), &mut out);
+                }
+            } else {
+                push(self.best_in(fam, fw, font.italic), &mut out);
+            }
         }
         if out.is_empty() {
             let selawik = self
@@ -1516,7 +1637,7 @@ impl FontBook {
 
     /// Splits `text` into runs of one face each (per-character fallback along the font's chain:
     /// a character the first faces lack comes from the next face that has it, as browsers do).
-    fn face_runs(&self, chain: &[usize], text: &str) -> Vec<(Option<usize>, String)> {
+    fn face_runs(&self, chain: &[usize], weight: u16, text: &str) -> Vec<(Option<usize>, String)> {
         let mut found: HashMap<char, Option<usize>> = HashMap::new();
         let mut runs: Vec<(Option<usize>, String)> = Vec::new();
         for c in text.chars().take(MAX_LINE_CHARS) {
@@ -1564,7 +1685,7 @@ impl FontBook {
                         .iter()
                         .copied()
                         .find(|&i| self.has_glyph(i, c))
-                        .or_else(|| self.found_face(c))
+                        .or_else(|| self.found_face(c, weight))
                 }),
             };
             match runs.last_mut() {
@@ -1588,14 +1709,14 @@ impl FontBook {
                 .collect();
             for run in bidi::visual_runs(&text, None) {
                 let rtl = run.right_to_left;
-                let mut faces = self.face_runs(&chain, text.get(run.range).unwrap_or(""));
+                let mut faces = self.face_runs(&chain, font.weight, text.get(run.range).unwrap_or(""));
                 if rtl {
                     faces.reverse();
                 }
                 runs.extend(faces.into_iter().map(|(f, s)| (f, s, Some(rtl))));
             }
         } else {
-            let faces = self.face_runs(&chain, text);
+            let faces = self.face_runs(&chain, font.weight, text);
             runs.extend(faces.into_iter().map(|(f, s)| (f, s, None)));
         }
         let mut out = Shaped::default();
@@ -1686,7 +1807,7 @@ impl FontBook {
             } else {
                 c
             };
-            if !chain.iter().any(|&i| self.has_glyph(i, c)) && self.found_face(c).is_none() {
+            if !chain.iter().any(|&i| self.has_glyph(i, c)) && self.found_face(c, font.weight).is_none() {
                 out.push(c);
             }
         }
@@ -1833,6 +1954,7 @@ impl FontBook {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tempdir::TempDir;
 
     /// A German title's „ starts inside its own place, not over the space before it (G553).
     #[test]
@@ -1864,6 +1986,34 @@ mod tests {
         let (g, adv) = b.layout(&f, "Ab");
         assert_eq!(g.len(), 2);
         assert!((adv - b.measure(&f, "Ab")).abs() < 1e-3);
+    }
+
+    /// With the computer's fonts, a report's own language chooses how its Chinese characters are
+    /// written, in a page as in a file.
+    #[test]
+    fn the_reports_language_chooses_the_face_of_chinese_characters() {
+        let dir = TempDir::new("cjk-language");
+        for (file, family, like) in [
+            ("sc.ttf", "Noto Sans CJK SC", 'i'),
+            ("ja.ttf", "Noto Sans CJK JP", 'W'),
+        ] {
+            let face = fallback::stand_in(family, &['\u{4e2d}'], like).unwrap();
+            std::fs::write(dir.path().join(file), face).unwrap();
+        }
+        let b = FontBook::with(vec![dir.path().to_path_buf()], false);
+        let font = Font::new("Segoe UI", 20.0);
+        let width = |culture: &str| {
+            let snap = serde_json::json!({"model": {"culture": culture}});
+            crate::data::Ctx::new(&snap, &b, None);
+            b.measure(&font, "\u{4e2d}")
+        };
+        let (chinese, japanese) = (width("zh-CN"), width("ja-JP"));
+        assert!(japanese > chinese, "{japanese} {chinese}");
+        assert_eq!(
+            width("fr-FR"),
+            chinese,
+            "without a language that writes them, as before"
+        );
     }
 
     /// The width of `text` at `px` from a face's own advance widths (no kerning).
@@ -2017,8 +2167,45 @@ mod tests {
         }
         // a family without a twin keeps its chain
         assert!(first("Segoe UI").is_some_and(|f| f.iter().any(|x| x == "selawik")));
-        // and a twin that is not installed is skipped
-        assert!(first("Times New Roman").is_some_and(|f| f.iter().any(|x| x == "selawik")));
+        // the bundled twin of a family without an installed one
+        assert_eq!(first("Times New Roman"), Some(vec!["bicraft tinos".to_string()]));
+        // the generic families that end a list do not come before Segoe UI's own stand-in
+        for list in [
+            "'Segoe UI', helvetica, arial, sans-serif",
+            "wf_segoe-ui_semibold, arial",
+            "DIN, arial",
+        ] {
+            assert_eq!(first(list), Some(vec!["selawik".to_string()]), "{list}");
+        }
+    }
+
+    /// Text in an Office font the computer lacks keeps that font's widths: 1,000ths of an em read in
+    /// the published metrics of Helvetica, Times and Courier, which Arial, Times New Roman and Courier New
+    /// share, and a serif face where a serif is asked for.
+    #[test]
+    fn office_fonts_have_bundled_stand_ins_of_their_widths() {
+        let b = FontBook::bundled_only();
+        let width = |family: &str, weight: u16, c: &str| {
+            b.measure(&Font::new(family, 1000.0).weight(weight), c).round()
+        };
+        for (family, weight, c, want) in [
+            ("Arial", 400, "A", 667.0),
+            ("Arial", 400, "m", 833.0),
+            ("Arial", 700, "a", 556.0),
+            ("Times New Roman", 400, "A", 722.0),
+            ("Times New Roman", 400, "m", 778.0),
+            ("Times New Roman", 700, "0", 500.0),
+            ("Courier New", 400, "i", 600.0),
+            ("Courier New", 700, "W", 600.0),
+        ] {
+            assert_eq!(width(family, weight, c), want, "{family} {weight} {c}");
+        }
+        for family in ["Arial", "Times New Roman", "Courier New", "Cambria", "Georgia"] {
+            let segoe = width("Segoe UI", 400, "Ventes 2026");
+            assert_ne!(width(family, 400, "Ventes 2026"), segoe, "{family}");
+            let italic = Font::new(family, 12.0).italic(true);
+            assert!(!b.needs_oblique(&italic), "{family} has its own italics");
+        }
     }
 
     #[test]

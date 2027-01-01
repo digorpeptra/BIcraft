@@ -1,5 +1,5 @@
-//! Sums over a period that moves with the cell (`docs/dev/storage-engine.md`, "Members counted in the
-//! cells"): `CALCULATE([Sales], DATESINPERIOD('Date'[Date], MAX('Date'[Date]), -28, DAY))` and
+//! Sums over a period that moves with the cell (`docs/dev/engine.md`, "Measures computed for all the cells"):
+//! `CALCULATE([Sales], DATESINPERIOD('Date'[Date], MAX('Date'[Date]), -28, DAY))` and
 //! `AVERAGEX(DATESINPERIOD(…), [Sales])` by day.
 //! Role: evaluate measure date (fast-path)
 //!

@@ -17,7 +17,7 @@ use crate::dec_fast::{
     plan_from, replay,
 };
 
-/// Most threads a decode uses (0 = automatic picks `min(available parallelism, this)`).
+/// Most threads a decode uses (0 = automatic picks `min(bicraft_env::threads::processors, this)`).
 pub const MAX_DECODE_THREADS: usize = 32;
 
 /// Smallest job worth a thread of its own.
@@ -27,9 +27,7 @@ const MAX_JOB: usize = 4 << 20;
 
 pub(crate) fn thread_count(requested: usize) -> usize {
     if requested == 0 {
-        std::thread::available_parallelism()
-            .map_or(1, std::num::NonZero::get)
-            .min(MAX_DECODE_THREADS)
+        bicraft_env::threads::processors().min(MAX_DECODE_THREADS)
     } else {
         requested.min(MAX_DECODE_THREADS)
     }

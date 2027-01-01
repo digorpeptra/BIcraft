@@ -1,5 +1,5 @@
-//! A grouped scan read from a kept one instead of the table's rows (`docs/dev/storage-engine.md`,
-//! "Sums by date hold the sums by month"): sales by month in one year from sales by date, by
+//! A grouped scan read from a kept one instead of the table's rows (`docs/dev/engine.md`,
+//! "A kept scan that answers another question"): sales by month in one year from sales by date, by
 //! category from by product.
 //! Role: reuse aggregation (fast-path)
 //!
@@ -24,13 +24,22 @@ use bicraft_dax::ast::Expr;
 use super::super::{Combos, MAX_EXPR_DEPTH, Scope, arg, calendar_ti::takes_calendar, once::inside};
 use super::cells::CellItem;
 use super::{
-    Acc, Agg, AggKey, ColId, Engine, Entry, EntryKey, Env, FCtx, FKind, Fail, Filter, Lut, TabId, coarsen,
-    rel_key, scan, state_of,
+    Acc, Agg, AggKey, ColData, ColId, Engine, Entry, EntryKey, Env, FCtx, FKind, Fail, Filter, Lut, TabId,
+    coarsen, rel_key, scan, state_of,
 };
 
 /// A kept scan is folded when it has at most one group per this many rows of the table, and the
 /// columns it groups through at most one code.
 const ROWS_PER_GROUP: usize = 2;
+
+/// Rows of the table for each group of a scan made by the slicers' columns, at least.
+const ROWS_PER_CHOICE: usize = 16;
+
+/// Filters of a column noted for one question.
+const MOST_FILTERS: usize = 16;
+
+/// Bytes to spare under which no such scan is made.
+const LEAST_ROOM: usize = 1 << 20;
 
 /// Kept scans tried for one request.
 const MAX_TRIED: usize = 4;
@@ -51,6 +60,45 @@ pub(super) struct Coded<'a>(Option<&'a [u32]>);
 impl Lut {
     pub(super) fn coded(&self) -> Coded<'_> {
         Coded(self.map.as_deref())
+    }
+}
+
+/// The filters of a column that the last question asked scans of a table under ([`Engine::by_choices`]).
+#[derive(Clone, Default)]
+pub(super) struct Choices {
+    question: u64,
+    filters: Vec<u64>,
+    /// A question had another filter than the one before it: a slicer was clicked.
+    again: bool,
+}
+
+impl Choices {
+    /// A slicer of the column was clicked.
+    pub(super) fn clicked(&self) -> bool {
+        self.again
+    }
+
+    /// `other`, noted by an evaluation beside this one, tells the same column.
+    pub(super) fn beside(&mut self, other: &Choices) {
+        if self.filters.is_empty() {
+            self.filters.clone_from(&other.filters);
+        }
+        let others = |f: &u64| !self.filters.contains(f);
+        self.again |= other.again || !other.filters.is_empty() && other.filters.iter().all(others);
+    }
+
+    /// Notes `filter`, asked by `question`: whether the column was filtered otherwise from one question to another. The
+    /// different filters of one question, those of its measures, are no choices.
+    fn with(&mut self, question: u64, filter: u64) -> bool {
+        if self.question != question {
+            self.again |= !self.filters.is_empty() && !self.filters.contains(&filter);
+            self.question = question;
+            self.filters.clear();
+        }
+        if self.filters.len() < MOST_FILTERS && !self.filters.contains(&filter) {
+            self.filters.push(filter);
+        }
+        self.again
     }
 }
 
@@ -185,6 +233,90 @@ impl Engine<'_, '_> {
         }
         wider.insert(fp, f.clone());
         Ok(())
+    }
+
+    /// The entry of `agg(c)` under `base` grouped by `keys`, cut from a scan made now by the columns of the slicers too,
+    /// and kept: each further choice is then read from it, not from the rows. `None`: the filters
+    /// have been the same from one question to the next so far, or that scan would have too many groups. (A distinct count is not cut so.)
+    pub(super) fn by_choices(
+        &mut self,
+        (agg, c, d): (Agg, ColId, &ColData),
+        (t, n): (TabId, usize),
+        base: &FCtx,
+        fps: &[u64],
+        keys: &[(ColId, Arc<Lut>)],
+    ) -> Result<Option<Entry>, Fail> {
+        let adds_up = matches!(
+            agg,
+            Agg::Sum | Agg::Avg | Agg::Count | Agg::CountRows | Agg::Min | Agg::Max
+        );
+        if !adds_up || n < super::SLICED_ROWS.get() || keys.iter().any(|(_, l)| l.numbers_rows()) {
+            return Ok(None);
+        }
+        // (the first and last values of few rows are found without the order of all the values, which that scan needs)
+        if matches!(agg, Agg::Min | Agg::Max) && d.derived.get().ranks.get().is_none() {
+            return Ok(None);
+        }
+        // (what it takes beside the scan asked for must not have the question refused)
+        let room = self.mem.room() / 2;
+        if room < LEAST_ROOM {
+            return Ok(None);
+        }
+        // (a few numbers for each group, on each thread)
+        let state = Self::group_bytes(agg, 0)
+            .saturating_mul(8)
+            .saturating_mul(bicraft_scan::configured_threads());
+        let mut groups = keys
+            .iter()
+            .fold(1usize, |n, (_, l)| n.saturating_mul(l.card.max(1)));
+        let (mut by, mut rest): (Vec<(ColId, Arc<Lut>)>, Vec<Filter>) = (Vec::new(), Vec::new());
+        let mut dropped = false;
+        for (f, fp) in base.filters.iter().zip(fps) {
+            // (a column it groups by already: the scan of all its values serves the other choices)
+            if let (FKind::Code(_) | FKind::Codes(_), [g]) = (&f.kind, f.cols.as_slice())
+                && keys.iter().any(|(k, _)| k == g)
+                && self.chosen_again(t, *g, *fp)?
+                && groups.saturating_mul(ROWS_PER_CHOICE) <= n
+            {
+                dropped = true;
+                continue;
+            }
+            let column = match (&f.kind, f.cols.as_slice()) {
+                (FKind::Code(_) | FKind::Codes(_), [g]) => Some(*g),
+                _ => None,
+            };
+            let free = column.filter(|g| !keys.iter().chain(&by).any(|(k, _)| k == g));
+            let lut = match free {
+                Some(g) if self.chosen_again(t, g, *fp)? => self.group_lut(base, t, g)?.map(|l| (g, l)),
+                _ => None,
+            };
+            let more = lut
+                .as_ref()
+                .map_or(usize::MAX, |(_, l)| groups.saturating_mul(l.card.max(1)));
+            let takes = more.saturating_mul(state);
+            match lut.filter(|_| more.saturating_mul(ROWS_PER_CHOICE) <= n && takes <= room) {
+                Some(key) => {
+                    groups = more;
+                    by.push(key);
+                }
+                None => rest.push(f.clone()),
+            }
+        }
+        if by.is_empty() && !dropped {
+            return Ok(None);
+        }
+        by.extend(keys.iter().cloned());
+        if self.entry_scan(agg, c, d, t, n, base, rest, &by)?.is_none() {
+            return Ok(None);
+        }
+        self.refold((state_of(agg, true, true), c), (t, n), base, fps, keys)
+    }
+
+    /// Whether scans of `t` were asked for by a question before under another filter of column `g` than `fp`.
+    fn chosen_again(&mut self, t: TabId, g: ColId, fp: u64) -> Result<bool, Fail> {
+        let question = self.question;
+        let met = self.store_mut()?.choices.entry((t, g)).or_default();
+        Ok(met.with(question, fp))
     }
 
     /// Moves to `base` the filters of a column of `keys` under which the scan of `agg(c)` by the others and by `own`
@@ -403,7 +535,7 @@ impl Engine<'_, '_> {
             return Ok(None);
         }
         // the filters the kept scan does not have, each the allowed codes of one grouping column
-        let mut left: Vec<(Arc<Lut>, FKind)> = Vec::new();
+        let mut left: Vec<(Arc<Lut>, FKind, ColId)> = Vec::new();
         for (f, fp) in base.filters.iter().zip(fps) {
             if held.contains(fp) {
                 continue;
@@ -427,12 +559,12 @@ impl Engine<'_, '_> {
                 _ => return Ok(None),
             };
             match self.group_lut(base, t, g)? {
-                Some(l) => left.push((l, kind)),
+                Some(l) => left.push((l, kind, g)),
                 None => return Ok(None),
             }
         }
         // those that the kept scan alone has: each must keep every row that is asked for
-        let mut wider: Vec<(Arc<Lut>, FKind)> = Vec::new();
+        let mut wider: Vec<(Arc<Lut>, FKind, ColId)> = Vec::new();
         for fp in held.iter().filter(|fp| !fps.contains(fp)) {
             let of = self.store.as_ref().and_then(|s| s.wider.get(fp)).cloned();
             let Some(f) = of else { return Ok(None) };
@@ -440,12 +572,12 @@ impl Engine<'_, '_> {
                 return Ok(None);
             };
             match self.group_lut(base, t, *g)? {
-                Some(l) => wider.push((l, f.kind.clone())),
+                Some(l) => wider.push((l, f.kind.clone(), *g)),
                 None => return Ok(None),
             }
         }
         let reads = |l: &Lut| luts.iter().any(|f| f.col == l.col);
-        if !keys.iter().all(|(_, l)| reads(l)) || !left.iter().chain(&wider).all(|(l, _)| reads(l)) {
+        if !keys.iter().all(|(_, l)| reads(l)) || !left.iter().chain(&wider).all(|(l, _, _)| reads(l)) {
             return Ok(None);
         }
         let allows = |k: &FKind, code: usize| match k {
@@ -471,21 +603,55 @@ impl Engine<'_, '_> {
             if luts.iter().position(|f| f.col == l.col) != Some(i) {
                 continue;
             }
+            // (all that is asked of it is of the column it is grouped by: its groups tell, not each of the members that
+            // lead to them)
+            let own = |k: &Lut| k.col == l.col;
+            let by = groups.get(i).copied();
+            let alone = luts.iter().filter(|f| own(f)).count() == 1
+                && keys
+                    .iter()
+                    .filter(|(_, k)| own(k))
+                    .all(|(g, k)| Some(*g) == by && k.fp == 0 && k.card == l.card)
+                && left
+                    .iter()
+                    .chain(&wider)
+                    .filter(|(k, _, _)| own(k))
+                    .all(|(_, _, g)| Some(*g) == by);
+            if let Some(place) = places.get(i).filter(|_| alone) {
+                self.tick(l.card)?;
+                let strides_of = keys.iter().zip(&strides).filter(|((_, k), _)| own(k));
+                let stride: usize = strides_of.map(|(_, s)| *s).sum();
+                let kept = |of: &[(Arc<Lut>, FKind, ColId)], code: usize| {
+                    of.iter()
+                        .filter(|(k, _, _)| own(k))
+                        .all(|(_, kind, _)| allows(kind, code))
+                };
+                let mut add = Vec::with_capacity(l.card);
+                for code in 0..l.card {
+                    let to = match kept(&left, code) {
+                        true if !kept(&wider, code) => return Ok(None),
+                        true => code.saturating_mul(stride),
+                        false => DROPPED,
+                    };
+                    add.push((code.saturating_mul(*place), to));
+                }
+                adds.push(add);
+                continue;
+            }
             let codes = self.col(l.col)?.values.len();
             self.tick(codes)?;
             // (fewer groups than codes, the countries of the customers: each has its place, nothing to sort)
             let mut placed: Vec<Option<usize>> = vec![None; if fine_n <= codes { fine_n } else { 0 }];
             let mut add: Vec<(usize, usize)> = Vec::with_capacity(if placed.is_empty() { codes } else { 0 });
             // (each table's codes taken out of it once, not for every code)
-            let own = |k: &Lut| k.col == l.col;
             let fine_of = luts.iter().zip(&places).filter(|(f, _)| own(f));
             let fine_of: Vec<_> = fine_of.map(|(f, place)| (f.coded(), *place)).collect();
             let keys_of = keys.iter().zip(&strides).filter(|((_, k), _)| own(k));
             let keys_of: Vec<_> = keys_of.map(|((_, k), stride)| (k.coded(), *stride)).collect();
-            let left_of = left.iter().filter(|(f, _)| own(f));
-            let left_of: Vec<_> = left_of.map(|(f, kind)| (f.coded(), kind)).collect();
-            let wider_of = wider.iter().filter(|(f, _)| own(f));
-            let wider_of: Vec<_> = wider_of.map(|(f, kind)| (f.coded(), kind)).collect();
+            let left_of = left.iter().filter(|(f, _, _)| own(f));
+            let left_of: Vec<_> = left_of.map(|(f, kind, _)| (f.coded(), kind)).collect();
+            let wider_of = wider.iter().filter(|(f, _, _)| own(f));
+            let wider_of: Vec<_> = wider_of.map(|(f, kind, _)| (f.coded(), kind)).collect();
             for x in 0..codes {
                 let (mut from, mut to) = (0usize, 0usize);
                 for (f, place) in &fine_of {

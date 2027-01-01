@@ -1,4 +1,5 @@
-//! What the tests of the old evaluator knew of right answers, asked of the plan by blocks (`docs/dev/evaluator-tests.md`): each
+//! What the tests of the old evaluator knew of right answers, asked of the plan by blocks (`docs/dev/engine.md`,
+//! "Answers from outside"): each
 //! question has its answer written beside it, worked out from the rows below by a program apart from BIcraft or by hand. They
 //! need no evaluator, and stay when it leaves (G1010); [`plan_differs`] is for the tests that still name it, and goes with them.
 

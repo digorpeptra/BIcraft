@@ -1,4 +1,4 @@
-//! A page deep in a list of rows ([`super`]; `docs/dev/storage-engine.md`, "Lists of rows"): rows 5,000,001 to
+//! A page deep in a list of rows ([`super`]; `docs/dev/engine.md`, "Lists of rows"): rows 5,000,001 to
 //! 5,000,100 by the columns of a table, found by their rank without ordering, nor listing, those before them.
 //!
 //! [`Engine::page_of_rows`] keeps the rows of the page and says how many are before them, one order key after

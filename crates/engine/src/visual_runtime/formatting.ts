@@ -193,8 +193,11 @@ function iconSetting(k: Look, key: string): any {
     return o && o[key] !== undefined && !(o[key] && o[key].solid) ? o[key] : def[key];
 }
 
-/** Whether setting `key` shows: those of an image of one's own only once one is chosen. */
+/** Whether setting `key` shows: those of an image of one's own, or of a small motif, only once one is chosen. */
 function ofImage(k: Look, section: string, key: string): boolean {
+    if (key.indexOf("motif") === 0) {
+        return section === "ground" ? setting(k.id, section, "motifs", "") !== "" : setting(k.id, section, "kind", "plain") === "motif";
+    }
     if (key.indexOf("image") !== 0 || key === "image") {
         return true;
     }

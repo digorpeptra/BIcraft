@@ -865,37 +865,43 @@ fn scatter_draws_every_point_up_to_the_cap_and_notes_the_rest() {
     let points = out.hits.iter().filter(|h| h.get("group").is_some()).count();
     assert_eq!(points, 1500, "every point drawn, none sampled");
     assert!(!texts(&out).iter().any(|t| t.starts_with("First")));
-    let many = layout(
-        "scatter",
-        &scatter_input(12_000, json!({"density": "off"})),
-        600.0,
-        400.0,
-    );
-    let points = many.hits.iter().filter(|h| h.get("group").is_some()).count();
-    assert_eq!(points, scatter::MAX_POINTS);
-    assert!(
-        texts(&many).iter().any(|t| t == "First 10,000 of 12,000 points"),
-        "{:?}",
-        texts(&many)
-    );
+    // asked for one by one where they are too many: drawn, with a warning
+    for (n, drawn, said) in [
+        (12_000, 12_000, "12,000 points: slow to draw and hard to read"),
+        (102_000, scatter::MAX_POINTS, "First 100,000 of 102,000 points"),
+    ] {
+        let many = layout(
+            "scatter",
+            &scatter_input(n, json!({"density": "off"})),
+            900.0,
+            400.0,
+        );
+        // (each is the pointer's, or under one that is)
+        let points = many.hits.iter().filter(|h| h.get("group").is_some()).count();
+        assert_eq!(points + many.under.len(), drawn);
+        assert!(points > drawn / 10, "{points}");
+        assert!(
+            texts(&many).iter().any(|t| t.starts_with(said)),
+            "{:?}",
+            texts(&many)
+        );
+    }
 }
 
 #[test]
 fn scatter_switches_to_density_cells_above_the_threshold() {
-    let below = layout("scatter", &scatter_input(1500, json!({})), 600.0, 400.0);
+    let below = layout("scatter", &scatter_input(10_000, json!({})), 600.0, 400.0);
     assert!(below.hits.iter().all(|h| h.get("cell").is_none()));
-    let above = layout("scatter", &scatter_input(2500, json!({})), 600.0, 400.0);
+    let above = layout("scatter", &scatter_input(10_001, json!({})), 600.0, 400.0);
     let cells: Vec<&Value> = above.hits.iter().filter(|h| h.get("cell").is_some()).collect();
     assert!(!cells.is_empty());
-    assert!(
-        above.hits.iter().all(|h| h.get("group").is_none()),
-        "no single points"
-    );
     let n: u64 = cells.iter().map(|h| h["n"].as_u64().unwrap()).sum();
-    assert_eq!(n, 2500, "every point counted in one cell");
+    // (a point far from the others is a point)
+    let alone = above.hits.iter().filter(|h| h.get("group").is_some()).count();
+    assert_eq!(n + alone as u64, 10_001, "every point counted in one cell");
     let rows: usize = cells.iter().map(|h| h["rows"].as_array().unwrap().len()).sum();
-    assert_eq!(rows, 2500, "a click on a cell selects every point of it");
-    assert!(texts(&above).iter().any(|t| t.contains("density view")));
+    assert_eq!(rows as u64, n, "a click on a cell selects every point of it");
+    assert!(texts(&above).iter().any(|t| t == "Heat map of 10,001 points"));
     // forced off: points again; a lower threshold: cells
     let off = layout(
         "scatter",

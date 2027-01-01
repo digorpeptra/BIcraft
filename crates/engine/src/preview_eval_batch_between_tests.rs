@@ -107,6 +107,10 @@ fn kept(r: &mut Draw, (k, home, beside): (&str, &str, &str)) -> String {
     if r.chance(10) {
         tests.push(format!("{k} <> c"));
     }
+    // (a limit on another number)
+    if r.chance(12) && row != "[Units]" {
+        tests.push(format!("[Units] {} m", r.pick::<&str>(&[">", ">=", "<", "<="])));
+    }
     if r.chance(10) && !k.contains("Tag") {
         let at = r.below(1 + tests.len() as u64) as usize;
         tests.insert(at, format!("MOD(INT({k}) + INT(c), 2) = 0"));
@@ -159,8 +163,6 @@ fn asked(r: &mut Draw, key: (&str, &str, &str)) -> String {
         };
         let value = r.pick::<&str>(&["", "", "[Units] * 2", "[Units]", "3"]);
         let order = r.pick::<&str>(&["", ", ASC", ", DESC, DENSE", ", ASC, DENSE"]);
-        // (a rank by what goes back to the filters around is asked pair by pair: G1094, what is left)
-        let v = if v.contains("ALLSELECTED") { "[Units]" } else { v };
         return format!("RANKX({of}, {v}, {value}{order})");
     }
     let t = some(r, key);
@@ -238,6 +240,9 @@ pub(in super::super) fn pairs(r: &mut Draw) -> String {
         "CROSSJOIN(VALUES(Prod[Id]), VALUES(Sales[Qty]))",
         "FILTER(CROSSJOIN(VALUES(Prod[Id]), VALUES(Sales[Qty])), MOD(Prod[Id] + Sales[Qty], 2) = 0)",
         "FILTER(CROSSJOIN(ALL(Prod[Name]), ALL(Cal[Date])), [Units] > 1)",
+        "TOPN(3, SUMMARIZE(Sales, Prod[Cat], Cal[Month]), [Units])",
+        "TOPN(4, SUMMARIZE(Sales, Prod[Name], Sales[Tag], Cal[Year]), [Amt], ASC)",
+        "FILTER(CROSSJOIN(VALUES(Prod[Cat]), VALUES(Cal[Year])), [Units] > 2)",
         "SUMMARIZE(Sales, Prod[Id], Cal[Date])",
         "FILTER(SUMMARIZE(Sales, Prod[Id], Sales[Tag]), [Units] > 2)",
         "FILTER(Sales, [Units] > 1)",
@@ -253,9 +258,10 @@ pub(in super::super) fn pairs(r: &mut Draw) -> String {
         0 => format!("KEEPFILTERS({t})"),
         _ => t.to_string(),
     };
-    let x = match r.below(4) {
+    let x = match r.below(5) {
         0 => format!("CALCULATE({v}, {t}, Sales[Qty] > 0)"),
         1 => format!("CALCULATE({v}, {t}) - [Units]"),
+        2 => format!("CALCULATE(DIVIDE([Amt], [Units]) + MEDIAN(Sales[Qty]), {t})"),
         _ => format!("CALCULATE({v}, {t})"),
     };
     let g = r.pick::<&str>(&[

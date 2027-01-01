@@ -37,6 +37,7 @@ pub(crate) const FILES: &[(&str, &str)] = &[
     ("landing.ts", include_str!("visual_runtime/landing.ts")),
     ("legend.ts", include_str!("visual_runtime/legend.ts")),
     ("marks.ts", include_str!("visual_runtime/marks.ts")),
+    ("motifs.ts", include_str!("visual_runtime/motifs.ts")),
     ("paint.ts", include_str!("visual_runtime/paint.ts")),
     ("pictures.ts", include_str!("visual_runtime/pictures.ts")),
     ("readable.ts", include_str!("visual_runtime/readable.ts")),

@@ -1825,7 +1825,7 @@ impl Engine<'_, '_> {
     }
 
     /// [`Engine::grouping_top_blocks`] when the grouped scans' states for every group do not fit
-    /// in what the query may use (`docs/dev/beyond-ram.md`, "Groupings by ranges"): the group numbers
+    /// in what the query may use (`docs/dev/memory-and-files.md`, "Groupings by ranges"): the group numbers
     /// are cut into ranges whose states (every item's, plus one scan's working memory) fit in half
     /// of it; per range, one grouped scan per item restricted to the range's groups, then every
     /// combination whose group falls in the range is offered to the heap, by its position. Each

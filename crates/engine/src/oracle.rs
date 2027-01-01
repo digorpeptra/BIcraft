@@ -81,10 +81,8 @@ pub(crate) fn connector(s: &Session) -> Result<Arc<OracleConnector>, String> {
         None => Settings::from_env()?,
     };
     let store = s.oracle_credentials.clone();
-    Ok(Arc::new(OracleConnector::new(
-        Arc::new(move |server: &str| credential(&store, server)),
-        settings,
-    )))
+    let c = OracleConnector::new(Arc::new(move |server: &str| credential(&store, server)), settings);
+    Ok(Arc::new(c.with_told(crate::call_scope::told_now())))
 }
 
 /// `source.credentials {kind: oracle, server, user, password?, authentication?, clear?}`.

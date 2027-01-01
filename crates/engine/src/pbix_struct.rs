@@ -48,7 +48,9 @@ use crate::edit::{check_name, new_guid};
 use crate::params::{allow, opt_bool, opt_str, str_param};
 use crate::preview::StructEval;
 use crate::preview::store::{StoredPart, model_table};
+use crate::query_diagnostics::{Diagnostics, For};
 use crate::read_rows::Reading;
+use crate::storage_mode::DIRECT;
 use crate::write_memory::{Loading, WriteMemory};
 
 /// Largest CSV file `table.import {csv}` reads: its data becomes an M `#table` literal in the
@@ -124,6 +126,9 @@ pub(crate) fn written_part(
         counted.map_err(unwritten)
     };
     let editor = editor.with_count(&count);
+    // a calculated table that only follows a rename is not another one
+    let restated = crate::recalc::restated(editor.base(), model, &editor.changes(model));
+    let editor = editor.with_restated(restated);
     let edited = editor.changes(model);
     // the import tables that take the rows a project keeps from its last refresh
     let kept = ld.kept.as_ref();
@@ -330,6 +335,8 @@ pub(crate) struct Load<'a> {
     pub recalc: Recalc,
     /// Where a save says which of [`Load::recalc`] it could not compute and left as stored.
     pub left: Option<&'a Mutex<Vec<Left>>>,
+    /// Where a refresh records the queries it runs, while query diagnostics run.
+    pub diagnostics: Option<&'a Diagnostics>,
     /// Told what is loaded and written, table after table.
     pub told: Option<crate::Teller>,
     /// What ends a refresh's loads before the last table; `None`: every table is tried.
@@ -431,6 +438,19 @@ impl<'a> Load<'a> {
         o
     }
 
+    /// Runs `load`, the query of `partition` of `table`, recorded while query diagnostics run.
+    fn recorded(
+        &self,
+        of: (&str, Option<&str>),
+        opts: &bicraft_data::SourceOptions,
+        load: impl FnOnce(&bicraft_data::SourceOptions) -> Result<(usize, Cols), LoadError>,
+    ) -> Result<(usize, Cols), LoadError> {
+        match self.diagnostics {
+            Some(d) => d.load(For::Refresh, of, opts, |(rows, _)| *rows, load),
+            None => load(opts),
+        }
+    }
+
     /// Notes a failed query for [`Load::halt`].
     fn note(&self, e: &LoadError) {
         if let (Some(h), LoadError::Source(e)) = (self.halt, e) {
@@ -496,6 +516,7 @@ impl<'a> Load<'a> {
             left: None,
             halt: None,
             read: None,
+            diagnostics: self.diagnostics,
             told: self.told.clone(),
         }
     }
@@ -566,9 +587,6 @@ pub(crate) struct Gathered {
 pub(crate) fn millis_since(t: std::time::Instant) -> u64 {
     u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
-
-/// The origin of a DirectQuery table, which stores no rows.
-const DIRECT: &str = "directQuery";
 
 /// A table being given data.
 struct Pending {
@@ -1246,8 +1264,29 @@ fn cell_key(v: &CellValue, keys: &bicraft_vertipaq::system::TextStorage, whole: 
 /// (bicraft's Power Query evaluator), then every row the query returns is matched to a stored
 /// row through the columns the table already stores, so the new values land on the right rows
 /// whatever order the engine stored them in. Refused when the query no longer returns exactly
-/// the stored rows.
+/// the stored rows; but the ranges of a refresh policy hold rows their source may no longer have: a
+/// column whose type alone changed then converts its stored values.
 fn added_data_columns(
+    m: &SemanticModel,
+    editor: &DataModelEditor<'_>,
+    table: &str,
+    columns: &[String],
+    ld: &Load<'_>,
+) -> Result<Vec<NewColumnValues>, String> {
+    let read = columns_read_again(m, editor, table, columns, ld);
+    match read {
+        Err(e) if model_table(m, table).is_some_and(crate::refresh_ranges::ranged) => {
+            match retyped_columns(m, editor, table, columns) {
+                Some(Ok(values)) => Ok(values),
+                _ => Err(e),
+            }
+        }
+        read => read,
+    }
+}
+
+/// [`added_data_columns`] from the source alone, when it can run.
+fn columns_read_again(
     m: &SemanticModel,
     editor: &DataModelEditor<'_>,
     table: &str,
@@ -1603,7 +1642,7 @@ fn load_table(
         )));
     }
     if let Some(r) = ld.ranges_of(&t.name) {
-        let (rows, cols, parts) = ranges_data(t, m, editor, ld, &r.job)?;
+        let (rows, cols, parts) = ranges_data(t, m, Some(editor), ld, &r.job)?;
         return Ok(Some((rows, cols, parts, "m")));
     }
     if let Some((rows, cols, partitions)) = kept_rows(t, m, ld)? {
@@ -1674,6 +1713,10 @@ fn literal_data(
         let held = held?;
         return Ok(Some((held.rows, stored_cols(m, true, held.columns)?, held.parts)));
     }
+    if crate::refresh_ranges::ranged(t) {
+        let job = crate::refresh_ranges::Job::whole(t)?;
+        return ranges_data(t, m, None, ld, &job).map(Some);
+    }
     if t.partitions.len() > 1 {
         return partitioned_data(t, m, ld).map(Some);
     }
@@ -1706,12 +1749,13 @@ fn literal_data(
             && let Some(read) = read.take((m, t), privacy, root, MAX_ROWS)
         {
             let rows = read.rows;
-            let mut cols = finished(read.into_columns())?;
+            let (columns, _held, pool) = read.into_counted();
+            let mut cols = finished(columns, pool)?;
             cols.iter_mut().for_each(|(_, c)| c.shrink_to_fit());
             return Ok(Some((rows, stored_cols(m, true, cols)?, Vec::new())));
         }
         let opts = ld.options(m, &t.name, expr, limits);
-        let (rows, cols) = load_m_or_empty(t, m, expr, &opts, ld).map_err(|e| match e {
+        let (rows, cols) = load_m_or_empty((t, None), m, expr, &opts, ld).map_err(|e| match e {
             LoadError::Source(
                 e @ (bicraft_data::Error::UnsupportedSource(_) | bicraft_data::Error::ExternalSource(_)),
             ) => format!(
@@ -1788,17 +1832,30 @@ pub(crate) enum LoadError {
     Rows(String),
 }
 
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoadError::Source(e) => e.fmt(f),
+            LoadError::Rows(e) => f.write_str(e),
+        }
+    }
+}
+
 /// [`load_m_coded`]; a source bicraft cannot run (an unsupported step or an external source),
 /// when [`Load::emptied`] asks for it, gives `t`'s empty typed table instead and names `t` there.
 fn load_m_or_empty(
-    t: &Table,
+    (t, partition): (&Table, Option<&str>),
     m: &mut SemanticModel,
     expr: &str,
     opts: &bicraft_data::SourceOptions,
     ld: &Load<'_>,
 ) -> Result<(usize, Cols), LoadError> {
     let loading = Loading::new(ld.memory.map_or_else(bicraft_mem::global, WriteMemory::pool));
-    let loaded = load_m_coded(t, m, expr, opts, loading).inspect_err(|e| ld.note(e));
+    let loaded = ld
+        .recorded((&t.name, partition), opts, |opts| {
+            load_m_coded(t, m, expr, opts, loading)
+        })
+        .inspect_err(|e| ld.note(e));
     let (
         Some(emptied),
         Err(LoadError::Source(
@@ -1827,10 +1884,11 @@ fn load_m_coded(
     m: &mut SemanticModel,
     expr: &str,
     opts: &bicraft_data::SourceOptions,
-    loading: Loading,
+    mut loading: Loading,
 ) -> Result<(usize, Cols), LoadError> {
-    let (rows, all) = load_m_growing(t, m, expr, opts, loading, false)?;
-    let mut all = finished(all).map_err(LoadError::Rows)?;
+    // (the rows stay counted while they are numbered)
+    let (rows, all) = load_m_growing(t, m, expr, opts, &mut loading, false)?;
+    let mut all = finished(all, loading.pool()).map_err(LoadError::Rows)?;
     for (_, c) in &mut all {
         c.shrink_to_fit();
     }
@@ -1843,10 +1901,11 @@ pub(crate) fn load_m_growing(
     m: &mut SemanticModel,
     expr: &str,
     opts: &bicraft_data::SourceOptions,
-    mut loading: Loading,
+    loading: &mut Loading,
     later: bool,
 ) -> Result<(usize, GrowingCols), LoadError> {
     let name = t.name.clone();
+    let pool = loading.pool();
     let mut chunk_of = |m: &mut SemanticModel, data: Chunk, all: &mut GrowingCols, rows: &mut usize| {
         let read = data.read();
         let (n, cols) = chunk_at(m, &name, data, *rows)?;
@@ -1854,7 +1913,7 @@ pub(crate) fn load_m_growing(
         if total > MAX_ROWS {
             return Err(format!("more than {MAX_ROWS} rows"));
         }
-        append_rows(all, cols, later)?;
+        append_rows(all, cols, later, pool)?;
         *rows = total;
         loading.grown(total, all, read)
     };
@@ -1959,8 +2018,12 @@ fn chunk_at(
 
 /// Appends `more` (the next rows of the same columns) to `all` (empty: the columns of `more`),
 /// the columns on several threads when the cells are many.
-pub(crate) fn append_values(all: &mut GrowingCols, more: Vec<(String, Values)>) -> Result<(), String> {
-    append_rows(all, more, false)
+pub(crate) fn append_values(
+    all: &mut GrowingCols,
+    more: Vec<(String, Values)>,
+    pool: &'static bicraft_mem::Pool,
+) -> Result<(), String> {
+    append_rows(all, more, false, pool)
 }
 
 /// [`append_values`]; `later`: of columns that may never be read ([`GrowingColumn::append_later`]).
@@ -1968,6 +2031,7 @@ pub(crate) fn append_rows(
     all: &mut GrowingCols,
     more: Vec<(String, Values)>,
     later: bool,
+    pool: &'static bicraft_mem::Pool,
 ) -> Result<(), String> {
     if all.is_empty() {
         *all = more
@@ -2003,10 +2067,18 @@ pub(crate) fn append_rows(
     }
     let waiting = all.iter().map(|(_, c)| c.waiting_bytes());
     if waiting.fold(0, usize::saturating_add) > most_waiting() {
-        let columns = all.iter_mut().map(|(_, column)| column).collect();
-        each_column(columns, |column: &mut GrowingColumn| {
-            column.settle(&on_pool).map_err(|e| e.to_string())
-        })?;
+        let work: Vec<usize> = all.iter().map(|(_, c)| c.numbering_bytes()).collect();
+        let mut columns: Vec<Option<&mut GrowingColumn>> = all.iter_mut().map(|(_, c)| Some(c)).collect();
+        for turn in turns(&work, at_once(pool)) {
+            let _beside = numbering(&turn, &work, pool);
+            let some = turn
+                .iter()
+                .filter_map(|i| columns.get_mut(*i).and_then(Option::take))
+                .collect();
+            each_column(some, |column: &mut GrowingColumn| {
+                column.settle(&on_pool).map_err(|e| e.to_string())
+            })?;
+        }
     }
     Ok(())
 }
@@ -2022,6 +2094,24 @@ fn most_waiting() -> usize {
 /// The bytes of the rows of columns numbered at once, those of the largest when it has more: a column being numbered is
 /// held twice, as it was read and with its codes.
 const NUMBERED_AT_ONCE: usize = 256 << 20;
+
+/// [`NUMBERED_AT_ONCE`], less when `pool` has less left.
+fn at_once(pool: &bicraft_mem::Pool) -> usize {
+    NUMBERED_AT_ONCE.min(pool.left())
+}
+
+/// Counts in `pool`, while it is held, what numbering the columns at the places `turn` takes beside their rows (`work` of each
+/// column): what is kept elsewhere gives way to it. It is counted when it does not fit too, since the rows are there already:
+/// nothing else is then admitted.
+fn numbering(turn: &[usize], work: &[usize], pool: &'static bicraft_mem::Pool) -> bicraft_mem::Reservation {
+    let bytes = turn.iter().filter_map(|i| work.get(*i)).copied();
+    let bytes = bytes.fold(0, usize::saturating_add);
+    let mut held = pool.empty(bicraft_mem::Class::Io);
+    if held.grow(bytes, None, &mut |_| 0).is_err() {
+        held.set(bytes);
+    }
+    held
+}
 
 /// The places of columns of these `bytes`, by turns that take no more than `room` together, or than the largest.
 fn turns(bytes: &[usize], room: usize) -> Vec<Vec<usize>> {
@@ -2044,13 +2134,15 @@ fn turns(bytes: &[usize], room: usize) -> Vec<Vec<usize>> {
 }
 
 /// The columns once every row was read, those that waited numbered: many at once when they are small, a large one by
-/// itself, on every thread.
-pub(crate) fn finished(all: GrowingCols) -> Result<Cols, String> {
+/// itself, on every thread. What that takes is counted in `pool`.
+pub(crate) fn finished(all: GrowingCols, pool: &'static bicraft_mem::Pool) -> Result<Cols, String> {
     let made: Vec<std::sync::Mutex<CodedColumn>> = all.iter().map(|_| std::sync::Mutex::default()).collect();
     let (names, columns): (Vec<String>, Vec<GrowingColumn>) = all.into_iter().unzip();
     let bytes: Vec<usize> = columns.iter().map(GrowingColumn::heap_bytes).collect();
+    let work: Vec<usize> = columns.iter().map(GrowingColumn::numbering_bytes).collect();
     let mut columns: Vec<Option<GrowingColumn>> = columns.into_iter().map(Some).collect();
-    for turn in turns(&bytes, NUMBERED_AT_ONCE) {
+    for turn in turns(&bytes, at_once(pool)) {
+        let _beside = numbering(&turn, &work, pool);
         let mut some = Vec::with_capacity(turn.len());
         for i in turn {
             if let (Some(column), Some(made)) = (columns.get_mut(i).and_then(Option::take), made.get(i)) {
@@ -2126,8 +2218,7 @@ fn partitioned_data(
         if !p.source_type.eq_ignore_ascii_case("m") {
             return Err(format!(
                 "partition `{}`: source type `{}` cannot be given data (a table of several partitions is \
-                 written from its `m` partitions; the ranges of an incremental refresh policy are given \
-                 theirs by model.refresh)",
+                 written from its `m` partitions)",
                 p.name, p.source_type
             ));
         }
@@ -2139,7 +2230,7 @@ fn partitioned_data(
         }
         let expr = p.expression.as_deref().unwrap_or_default();
         let opts = ld.options(m, &t.name, expr, limits);
-        let (rows, cols) = load_m_or_empty(t, m, expr, &opts, ld).map_err(|e| match e {
+        let (rows, cols) = load_m_or_empty((t, Some(&p.name)), m, expr, &opts, ld).map_err(|e| match e {
             LoadError::Source(
                 e @ (bicraft_data::Error::UnsupportedSource(_) | bicraft_data::Error::ExternalSource(_)),
             ) => format!(
@@ -2166,11 +2257,11 @@ fn partitioned_data(
 }
 
 /// The rows of a table read by the ranges of its refresh policy: each partition's, those stored
-/// already and those its query gives for the days left.
+/// already (in `editor`) and those its query gives for the days left.
 fn ranges_data(
     t: &Table,
     m: &mut SemanticModel,
-    editor: &DataModelEditor<'_>,
+    editor: Option<&DataModelEditor<'_>>,
     ld: &Load<'_>,
     job: &crate::refresh_ranges::Job,
 ) -> Result<(usize, Cols, Vec<u64>), String> {
@@ -2188,7 +2279,9 @@ fn ranges_data(
     let (mut stored_held, mut all_held) = (loading(), loading());
     let mut stored: Cols = Vec::new();
     let holds = |p: &Piece| matches!(p, Piece::Held(_, n) if *n > 0);
-    if job.pieces().any(|(_, pieces)| pieces.iter().any(holds)) {
+    if let Some(editor) = editor
+        && job.pieces().any(|(_, pieces)| pieces.iter().any(holds))
+    {
         for c in &columns {
             let values = editor
                 .column_coded(&t.name, &c.name)
@@ -2223,8 +2316,7 @@ fn ranges_data(
                     }
                     let mut opts = base.clone();
                     crate::refresh_ranges::bind(&mut opts, *start, *end);
-                    load_m_coded(t, m, &job.source, &opts, loading()).map_err(|e| {
-                        ld.note(&e);
+                    load_m_or_empty((t, Some(name)), m, &job.source, &opts, ld).map_err(|e| {
                         let why = match e {
                             LoadError::Source(e) => {
                                 crate::m_error_context::load_failure(&e, &job.source, &opts, ld.root)
@@ -2713,9 +2805,13 @@ fn import_source(
                     bicraft_data::m::Chunked::Streamed { columns, rows } => Ok((columns, rows)),
                     bicraft_data::m::Chunked::Whole(data) => {
                         // (evaluated whole: what came before is void)
-                        *reading = None;
                         let rows = data.row_count();
-                        Ok((data.into_table()?, rows))
+                        let columns = data.without_rows()?;
+                        if let Some(reading) = reading.as_mut() {
+                            reading.again();
+                            reading.take(data);
+                        }
+                        Ok((columns, rows))
                     }
                 })
             } else {

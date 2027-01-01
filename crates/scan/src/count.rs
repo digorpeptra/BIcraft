@@ -1,5 +1,5 @@
 //! What the scans read, counted: the scans, the blocks and values taken out of the columns and the
-//! passes over them (`docs/dev/ci.md`, "The engine's work, counted"). A test compares the counts of some
+//! passes over them (`docs/dev/checks.md`, "The engine's work, counted"). A test compares the counts of some
 //! sixty questions with a reviewed file, since a machine shared with others times nothing well.
 //!
 //! Role: measure column

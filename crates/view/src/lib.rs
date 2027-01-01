@@ -1,13 +1,13 @@
 //! L5: the live viewer page and its loopback server (no engine dependency: `bicraft-cli serve`
 //! serves the same page from the MCP HTTP endpoint, [`server_page`]). Serves an embedded web page
 //! on localhost and pushes session
-//! snapshots (docs/dev/view-snapshot.md) to it as they are published.
+//! snapshots (docs/dev/interface.md, "The viewer server") to it as they are published.
 //!
 //! The server is plain `std`: a loopback-only [`TcpListener`], one short-lived thread per
 //! connection (capped), and a tiny HTTP/1.1 `GET`-only handler. Routes:
 //!
 //! - `GET /`: the embedded single-page viewer (`page.html`, compiled in).
-//! - `GET /app/`: the browser build of the egui app (docs/dev/webui.md, [`webui`]), with its files
+//! - `GET /app/`: the browser build of the egui app (docs/dev/interface.md, "Serving", [`webui`]), with its files
 //!   `/app/boot.js`, `/app/bicraft_web.js` and `/app/bicraft_web_bg.wasm` (gzip when accepted,
 //!   revalidated by entity tag); 404 in a build without it.
 //! - `GET /api/state`: the latest snapshot JSON (`null` before the first publish).
@@ -101,7 +101,7 @@ const VIEW_ID_SLOT: &str = r#"<meta name="bicraft-view-id" content="">"#;
 /// The page's slot for server mode's download link (empty: no link).
 const DOWNLOAD_SLOT: &str = r#"<meta name="bicraft-download" content="">"#;
 
-/// The page as `bicraft-cli serve` serves it under `/w/<id>/view/` (docs/dev/kubernetes.md, "Viewer"):
+/// The page as `bicraft-cli serve` serves it under `/w/<id>/view/` (docs/dev/web-deployment.md, "The pages on a server"):
 /// the interaction token (`None`: read-only page), the page's private view id, and a download
 /// link of the saved file instead of the "Open in Power BI Desktop" button. Both values must be
 /// 32 lowercase hex digits ([`random_token`]); anything else leaves its slot empty.
@@ -260,6 +260,17 @@ pub fn snapshot_event(snapshot: Option<&str>, revision: u64, seq: u64) -> Vec<u8
             .into_bytes(),
     }
 }
+
+/// [`snapshot_event`] for a page that shows one of several documents: `behind` names the views of the
+/// others that have something new to read (a page holds one stream, the shown document's).
+pub fn snapshot_event_with(behind: &[String], revision: u64, seq: u64) -> Vec<u8> {
+    if behind.is_empty() {
+        return snapshot_event(None, revision, seq);
+    }
+    let data = serde_json::json!({"revision": revision, "seq": seq, "behind": behind});
+    format!("event: snapshot\nid: {seq}\ndata: {data}\n\n").into_bytes()
+}
+
 /// How long a request waits for the front end's answer.
 const INTERACT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Interactions queued for the front end at most (others get 503).
@@ -309,6 +320,8 @@ impl Interaction {
 struct InteractQueue {
     tx: std::sync::mpsc::SyncSender<Interaction>,
     rx: Mutex<std::sync::mpsc::Receiver<Interaction>>,
+    /// Raised as an interaction is queued ([`ViewHandle::asked`]).
+    asked: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The open-in-Desktop action: its token, opener and current target.
@@ -393,7 +406,7 @@ type Assets = Arc<HashMap<String, (&'static str, Arc<[u8]>)>>;
 struct Shared {
     /// The page as served (with the token when the open action or interactions are enabled).
     page: Arc<str>,
-    /// The browser app's page (`/app/`, docs/dev/webui.md), with the same tokens.
+    /// The browser app's page (`/app/`, docs/dev/interface.md, "Serving"), with the same tokens.
     app_page: Arc<str>,
     /// `/` serves the HTML page, not a redirect to the app ([`ViewOptions::html`]).
     html: bool,
@@ -511,6 +524,13 @@ impl ViewHandle {
         } else {
             rx.recv_timeout(timeout).ok()
         }
+    }
+
+    /// The flag raised when the page asks for something ([`ViewHandle::next_interaction`]): the front end that
+    /// computes meanwhile what nobody waits for lowers it, stops when it is raised and answers first.
+    pub fn asked(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        let queue = self.shared.interact.as_ref();
+        queue.map_or_else(Arc::default, |q| Arc::clone(&q.asked))
     }
 
     /// The per-run token `POST /api/interact` requires (also embedded in the page); `None` when
@@ -767,6 +787,7 @@ pub fn start_with(addr: SocketAddr, options: ViewOptions) -> io::Result<ViewHand
             Some(InteractQueue {
                 tx,
                 rx: Mutex::new(rx),
+                asked: Arc::default(),
             })
         }
         _ => None,
@@ -1192,6 +1213,7 @@ fn interact(stream: &mut TcpStream, shared: &Shared, request: &Request, rest: Ve
         );
         return;
     }
+    queue.asked.store(true, std::sync::atomic::Ordering::SeqCst);
     match rx.recv_timeout(INTERACT_TIMEOUT) {
         Ok(Ok(v)) => reply(stream, Status::Ok, json!({"ok": true, "result": v})),
         Ok(Err(e)) => reply(stream, Status::BadRequest, json!({"ok": false, "error": e})),
