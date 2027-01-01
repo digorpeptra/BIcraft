@@ -1,4 +1,4 @@
-//! The models of the unseen-data bench (docs/benchmarks.md, "Data nobody tuned for"): seventeen
+//! The models of the unseen-data bench (docs/dev/benches.md, "Data nobody tuned for"): seventeen
 //! kinds of business data, each drawn from a seed. The seed draws the names, the order of the
 //! rows, how many distinct values a column has, its blanks, its numbers, texts and dates, the
 //! sizes of the tables and what their keys look like; the kind says how the tables are related.

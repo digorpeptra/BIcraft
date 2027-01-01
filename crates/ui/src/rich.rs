@@ -1,4 +1,4 @@
-//! Rich report content in the Report view (ROADMAP M11.20, docs/desktop.md "Insert"): the Insert
+//! Rich report content in the Report view (ROADMAP M11.20, docs/dev/interface.md "Editing on the canvas"): the Insert
 //! tab's Text box, Buttons and Image, the text box editor in place on the canvas with its rich
 //! text toolbar, the action editor of buttons, images and shapes (with the button states), the
 //! image options and the page's Format window. Every committed change is one engine command
@@ -67,6 +67,12 @@ pub enum ImageTarget {
     Replace(VisualSel),
     /// `page.format`'s background (`true`) or wallpaper image of this page.
     Page { page: String, background: bool },
+    /// `visual.format`: an image of one's own as this setting of this visual.
+    Pattern {
+        sel: VisualSel,
+        object: String,
+        prop: String,
+    },
 }
 
 /// The text box being edited in place.
@@ -776,6 +782,26 @@ pub fn send_image(
             }
             run(app, "page.format", p, Step::Committed);
         }
+        ImageTarget::Pattern { sel, object, prop } => {
+            // (the command names an image as its file, or as the report does)
+            let value = if crate::motif_ui::is(&object, &prop) {
+                let section = if object == "idFills" { "fills" } else { "ground" };
+                let drawing = snap_visual(app, &sel.page, &sel.visual);
+                let cur = drawing.and_then(|v| v.get("identity")?.get(section)?.get(&prop).cloned());
+                crate::motif_ui::with_image(&cur.unwrap_or_default(), name)
+            } else {
+                json!(name)
+            };
+            let mut p = json!({"page": sel.page, "visual": sel.visual,
+                "objects": [{"object": object, "property": prop, "value": value}]});
+            if let Some(d) = data {
+                p["image_data"] = json!([{"name": name, "data": d}]);
+            }
+            if let Some(f) = path {
+                p["images"] = json!([f]);
+            }
+            run(app, "visual.format", p, Step::Committed);
+        }
     }
 }
 
@@ -821,9 +847,11 @@ pub fn click_needs_ctrl(app: &App, action: &Value, ctrl: bool) -> bool {
         action.get("action").and_then(Value::as_str),
         Some("page" | "bookmark" | "bookmark_deselect")
     ) && action.get("visual").is_some();
-    (action.get("action").and_then(Value::as_str) == Some("button") || from_navigator)
-        && !ctrl
-        && app.access.as_deref() != Some("reader")
+    let acts = matches!(
+        action.get("action").and_then(Value::as_str),
+        Some("button" | crate::point_keys::OPEN_LINK)
+    );
+    (acts || from_navigator) && !ctrl && app.access.as_deref() != Some("reader")
 }
 
 /// Where the pointer is for Desktop's button states (`bicraft_render::states`): the topmost
@@ -1218,9 +1246,9 @@ fn toolbar(ui: &mut Ui, ed: &mut Editor, l: Lang, measures: &[String], done: &mu
             .map_or(Color32::from_rgb(0x25, 0x25, 0x25), |c| {
                 Color32::from_rgb(c[0], c[1], c[2])
             });
-        if ui
-            .color_edit_button_srgba(&mut c)
-            .on_hover_text(l.t("Font colour", "Couleur de police"))
+        let name = l.t("Font colour", "Couleur de police");
+        if crate::colour_picker::button(ui, &mut c, name, l)
+            .on_hover_text(name)
             .changed()
         {
             let v = Some(hex([c.r(), c.g(), c.b()]));
@@ -1554,11 +1582,11 @@ fn pages(app: &App, kind: Option<&str>) -> Vec<(String, String)> {
         .collect()
 }
 
-fn color_row(ui: &mut Ui, label: &str, c: &mut [u8; 3]) {
-    let name = ui.label(label).id;
+fn color_row(ui: &mut Ui, label: &str, c: &mut [u8; 3], l: Lang) {
+    ui.label(label);
     ui.horizontal(|ui| {
         let mut col = Color32::from_rgb(c[0], c[1], c[2]);
-        if ui.color_edit_button_srgba(&mut col).labelled_by(name).changed() {
+        if crate::colour_picker::button(ui, &mut col, label, l).changed() {
             *c = [col.r(), col.g(), col.b()];
         }
         ui.label(hex(*c));
@@ -1759,8 +1787,8 @@ fn action_window(app: &mut App, ctx: &egui::Context) {
                             ui.add(crate::text_box::TextEdit::singleline(&mut f.text))
                                 .labelled_by(name);
                             ui.end_row();
-                            color_row(ui, l.t("Font colour", "Couleur de police"), &mut f.font_color);
-                            color_row(ui, l.t("Fill", "Remplissage"), &mut f.fill);
+                            color_row(ui, l.t("Font colour", "Couleur de police"), &mut f.font_color, l);
+                            color_row(ui, l.t("Fill", "Remplissage"), &mut f.fill, l);
                             let name = ui
                                 .label(l.t("Fill transparency", "Transparence du remplissage"))
                                 .id;
@@ -1779,6 +1807,7 @@ fn action_window(app: &mut App, ctx: &egui::Context) {
                                     ui,
                                     l.t("Border colour", "Couleur de la bordure"),
                                     &mut f.outline_color,
+                                    l,
                                 );
                                 let name = ui.label(l.t("Border width", "Épaisseur de la bordure")).id;
                                 ui.add(
@@ -1903,11 +1932,12 @@ fn page_window(app: &mut App, ctx: &egui::Context) {
                         egui::Grid::new(("bicraft-page-layer", background))
                             .num_columns(2)
                             .show(ui, |ui| {
-                                let name = ui.label(l.t("Colour", "Couleur")).id;
+                                let name = l.t("Colour", "Couleur");
+                                ui.label(name);
                                 ui.horizontal(|ui| {
                                     let mut c =
                                         color.map_or(Color32::WHITE, |c| Color32::from_rgb(c[0], c[1], c[2]));
-                                    if ui.color_edit_button_srgba(&mut c).labelled_by(name).changed() {
+                                    if crate::colour_picker::button(ui, &mut c, name, l).changed() {
                                         *color = Some([c.r(), c.g(), c.b()]);
                                     }
                                     ui.label(

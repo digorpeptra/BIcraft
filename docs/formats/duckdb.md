@@ -370,13 +370,13 @@ Every compression it holds is one the reader decodes: no column of this table is
 | DECIMAL(w, s) | `Decimal` (stored as 16, 32, 64 or 128-bit integers by width) | `Decimal.Type` (a value past 28 digits as a double) |
 | VARCHAR, BLOB | `Text`, `Blob` | `text`, `binary` |
 | DATE | days since 1970-01-01 | `date` |
-| TIME | microseconds since midnight | `time` (to the millisecond) |
-| TIME_NS | `TimeNs`, nanoseconds since midnight | `time` (to the millisecond, rounded down) |
+| TIME | microseconds since midnight | `time` |
+| TIME_NS | `TimeNs`, nanoseconds since midnight | `time` (to 100 ns, rounded down) |
 | TIME WITH TIME ZONE | `TimeTz`: one 64-bit word, the microseconds since midnight in its top 40 bits and, in its low 24, 15:59:59 minus the offset from UTC in seconds (`dtime_tz_t`), so that the offset is `57599 - low` | `time`, the time as written; the offset is dropped (M times have none) |
-| TIMESTAMP, TIMESTAMP_S, TIMESTAMP_MS | microseconds since 1970-01-01 | `datetime` (to the millisecond) |
+| TIMESTAMP, TIMESTAMP_S, TIMESTAMP_MS | microseconds since 1970-01-01 | `datetime` |
 | TIMESTAMPTZ | microseconds since 1970-01-01 UTC | `datetimezone` at +00:00 |
-| TIMESTAMPTZ_NS (DuckDB 2.0) | `TimestampTzNs`, nanoseconds since 1970-01-01 UTC | `datetimezone` at +00:00 (to the millisecond, rounded down) |
-| TIMESTAMP_NS | `TimestampNs`, nanoseconds since 1970-01-01 | `datetime` (to the millisecond, rounded down) |
+| TIMESTAMPTZ_NS (DuckDB 2.0) | `TimestampTzNs`, nanoseconds since 1970-01-01 UTC | `datetimezone` at +00:00 (to 100 ns, rounded down) |
+| TIMESTAMP_NS | `TimestampNs`, nanoseconds since 1970-01-01 | `datetime` (to 100 ns, rounded down) |
 | INTERVAL | `Interval`: months (`i32`), days (`i32`), microseconds (`i64`), 16 bytes in that order | `duration`, a month counted as 30 days as DuckDB counts one (`Interval::DAYS_PER_MONTH`), to the millisecond |
 | BIT | `Bit`, stored as a string: a first byte counting the padding bits (0 to 7) at the top of the next byte, then the bits, most significant first (`bit.cpp`); read as its bits, `0` and `1`, as DuckDB prints them | `text` |
 | BIGNUM | `BigNum`, stored as a string: a three-byte big-endian header holding the magnitude's length in bytes with its top bit set, then the magnitude, most significant byte first; a negative number has the header and the magnitude bitwise inverted (`bignum.cpp`) | `number`: exact while it fits 128 bits (as HUGEINT), else the nearest double; an error cell past a double's range |
@@ -619,4 +619,4 @@ The Navigator's shape and the M follow Learn's ODBC page; they were not compared
   reads are bounded by the file's size and checked for loops.
 - Every block's checksum is checked when the block is read; a damaged or cut file is an error,
   never a crash (fuzz targets `duckdb_database` and `duckdb_wal` and their smoke tests,
-  [fuzzing.md](../fuzzing.md)).
+  [checks.md](../dev/checks.md#fuzzing)).

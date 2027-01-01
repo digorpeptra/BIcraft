@@ -1,5 +1,4 @@
-//! The combinations of a grouping that a value can be in (`docs/storage-engine.md`, "Groupings by
-//! the combinations the rows hold").
+//! The combinations of a grouping that a value can be in (`docs/dev/engine.md`, "Combinations that rows hold").
 //! Role: filter column row (fast-path)
 //!
 //! `SUMMARIZECOLUMNS(Customer[Name], Product[Name], …, "x", [Sales])` crosses the customers with
@@ -122,6 +121,12 @@ type Known = (Option<Empty>, Vec<TabId>);
 /// The variables in scope, those of the expression first.
 type Names = Vec<(String, Empty)>;
 
+/// Whether some filter of `fc` is on the rows of a fact table, or by a relationship.
+fn on_rows(fc: &FCtx) -> bool {
+    let rows = |f: &super::Filter| matches!(f.kind, FKind::Fact(..) | FKind::Link(_));
+    fc.filters.iter().any(rows)
+}
+
 impl Engine<'_, '_> {
     pub(super) fn list_key(&mut self, of: Of, fc: &FCtx, cols: &[ColId]) -> Result<ListKey, Fail> {
         let (mut fps, rels) = self.context_fps(fc)?;
@@ -183,16 +188,14 @@ impl Engine<'_, '_> {
         fc: &FCtx,
         groups: &[ColId],
     ) -> Option<Vec<TabId>> {
-        // (a calculation group changes any measure; a source's tables are read by statements)
-        if self.store.is_none() || !self.groups.is_empty() || self.reads_a_source() {
+        // (a calculation group changes any measure; a source's tables are read by statements, but for an export, whose
+        // columns are read anyway: every day crossed with every sale took minutes, G1114)
+        let sent = self.reads_a_source() && (!self.ctx.limits.top_rows || super::chosen::every_row());
+        if self.store.is_none() || !self.groups.is_empty() || sent {
             return None;
         }
         let mut tabs = Vec::new();
-        let at = At {
-            fc,
-            groups,
-            known: RefCell::default(),
-        };
+        let at = At::new(fc, groups);
         for item in items {
             let empty = match item {
                 CellItem::Agg(agg, c) => self.empty_agg(agg, c, &mut tabs),
@@ -204,6 +207,132 @@ impl Engine<'_, '_> {
             }
         }
         (!tabs.is_empty()).then_some(tabs)
+    }
+
+    /// The table whose rows every one of `items` needs, among those of a cell or of the days a cell's are shifted to
+    /// ([`Shift`]): each is blank in a cell of `groups` where it shows no row under any of these filters; and whether some value
+    /// reads the rows of the cell itself. `None`: not known.
+    pub(super) fn rows_shifted<'e>(
+        &mut self,
+        items: impl Iterator<Item = CellItem<'e>>,
+        fc: &FCtx,
+        groups: &[ColId],
+    ) -> Option<(TabId, Vec<Shift>, bool)> {
+        let sent = self.reads_a_source() && (!self.ctx.limits.top_rows || super::chosen::every_row());
+        if self.store.is_none() || !self.groups.is_empty() || sent || super::chosen::every_row() {
+            return None;
+        }
+        let mut tabs = Vec::new();
+        let at = At {
+            shifts: Some(RefCell::default()),
+            ..At::new(fc, groups)
+        };
+        for item in items {
+            let empty = match item {
+                CellItem::Agg(agg, c) => self.empty_agg(agg, c, &mut tabs),
+                CellItem::Expr(e) => self.empty(e, &mut Vec::new(), &Env::new(), &at, &mut tabs, 0),
+                CellItem::Measure(def) => self.empty_measure(def, &at, &mut tabs, 0),
+            };
+            if !empty?.blank() {
+                return None;
+            }
+        }
+        let own = !tabs.is_empty();
+        for t in at.moved.into_inner() {
+            if !tabs.contains(&t) {
+                tabs.push(t);
+            }
+        }
+        let [t] = tabs.as_slice() else {
+            return None;
+        };
+        let shifts = at.shifts?.into_inner();
+        // (days that the rows of the table filter are not those of the cell alone)
+        for of in shifts.iter().flat_map(|s| s.args.iter().skip(1)) {
+            let Some(Expr::Call { name, args, .. }) = of else {
+                continue;
+            };
+            if !SHIFTS.iter().any(|s| name.eq_ignore_ascii_case(s)) {
+                continue;
+            }
+            let days = self.named_in(args.first()?.as_ref()?)?;
+            if days == *t || self.reach(fc, days).ok()?.get(*t).copied().unwrap_or(true) {
+                return None;
+            }
+        }
+        Some((*t, shifts, own))
+    }
+
+    /// The columns whose filters the arguments `all` of a `CALCULATE` replace by constants, when each is a shift of the
+    /// cell's days, a comparison of columns with constants, or takes away the filters of columns.
+    fn replaced(&self, all: &[Option<Expr>], at: &At<'_>) -> Option<Vec<ColId>> {
+        // (a filter on the rows of a fact table is on every table it reaches)
+        if on_rows(at.fc) {
+            return None;
+        }
+        let mut out = Vec::new();
+        for a in all {
+            let a = a.as_ref()?;
+            if self.shifts_days(Some(a), at) {
+                continue;
+            }
+            match a {
+                Expr::Call { name, args, .. }
+                    if !args.is_empty()
+                        && ["ALL", "REMOVEFILTERS"]
+                            .iter()
+                            .any(|n| name.eq_ignore_ascii_case(n)) =>
+                {
+                    for c in args {
+                        out.push(self.plain_column_id(c.as_ref()?)?);
+                    }
+                }
+                Expr::Binary { .. } | Expr::Unary { .. } => {
+                    compared(a, &mut Vec::new(), 0).then_some(())?;
+                    let mut columns = Vec::new();
+                    columns_in(a, &mut columns, 0);
+                    for c in columns {
+                        out.push(self.plain_column_id(c)?);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
+    /// A column named with its table.
+    pub(super) fn plain_column_id(&self, e: &Expr) -> Option<ColId> {
+        match e {
+            Expr::Column {
+                table: Some(table),
+                name,
+                variation: None,
+                ..
+            } => self.col_id(table, name),
+            _ => None,
+        }
+    }
+
+    /// The table of a column named with it.
+    fn named_in(&self, e: &Expr) -> Option<TabId> {
+        self.col_table(self.plain_column_id(e)?).ok()
+    }
+
+    /// Whether `a` shifts the days of a cell ([`SHIFTS`]): those of a table the grouping has a column of.
+    fn shifts_days(&self, a: Option<&Expr>, at: &At<'_>) -> bool {
+        let Some(Expr::Call { name, args, .. }) = a else {
+            return false;
+        };
+        let known = SHIFTS.iter().any(|s| name.eq_ignore_ascii_case(s));
+        let days = args.first().and_then(|d| self.named_in(d.as_ref()?));
+        let grouped = |t: TabId| at.groups.iter().any(|g| self.col_table(*g).ok() == Some(t));
+        let constant = |a: &Option<Expr>| match a {
+            Some(Expr::Number { .. } | Expr::Name { .. }) => true,
+            Some(Expr::Unary { operand, .. }) => matches!(**operand, Expr::Number { .. }),
+            _ => false,
+        };
+        known && days.is_some_and(grouped) && args.iter().skip(1).all(constant)
     }
 
     fn empty_agg(&mut self, agg: Agg, c: ColId, tabs: &mut Vec<TabId>) -> Option<Empty> {
@@ -436,6 +565,19 @@ impl Engine<'_, '_> {
                     } if name.eq_ignore_ascii_case("FILTER") => arg(inner, 0)?,
                     x => x,
                 };
+                if let Some(c) = matches!(up, "SUMX" | "AVERAGEX" | "MINX" | "MAXX")
+                    .then(|| self.listed_column(src, at))
+                    .flatten()
+                {
+                    // (a value for each member, and blank for each: each member is one more filter)
+                    let groups: Vec<ColId> = at.groups.iter().copied().chain([c]).collect();
+                    let each = At {
+                        compared: at.compared.clone(),
+                        ..At::new(at.fc, &groups)
+                    };
+                    let of = self.empty(arg(args, 1)?, names, env, &each, tabs, d)?;
+                    return Some(if of.blank() { of } else { Empty::Any });
+                }
                 let Expr::Name { name, .. } = src else {
                     return None;
                 };
@@ -461,12 +603,48 @@ impl Engine<'_, '_> {
                 if inside {
                     return arg(args, 0).and_then(|x| self.empty(x, names, env, at, tabs, d));
                 }
+                if let Some(shifts) = &at.shifts
+                    && let Some(replaced) = self.replaced(args.get(1..)?, at)
+                {
+                    let tables = replaced.iter().map(|c| self.col_table(*c).ok());
+                    let inside = At {
+                        compared: tables.collect::<Option<Vec<TabId>>>()?,
+                        ..At::new(at.fc, at.groups)
+                    };
+                    let of = self.empty(arg(args, 0)?, names, env, &inside, &mut at.moved.borrow_mut(), d)?;
+                    if of.blank() {
+                        shifts.borrow_mut().push(Shift {
+                            args: args.clone(),
+                            replaced,
+                        });
+                    }
+                    return Some(if of.blank() { of } else { Empty::Any });
+                }
                 // (other rows than the cell's: any value, of an expression this follows)
                 let mut others = Vec::new();
                 self.empty(arg(args, 0)?, names, env, at, &mut others, d)?;
                 Some(Empty::Any)
             }
             "TOTALYTD" | "TOTALQTD" | "TOTALMTD" => {
+                if let (Some(shifts), [Some(x), Some(days)]) = (&at.shifts, args.as_slice()) {
+                    let days = Some(Expr::Call {
+                        name: up.replace("TOTAL", "DATES"),
+                        name_span: e.span(),
+                        args: vec![Some(days.clone())],
+                        span: e.span(),
+                    });
+                    if self.shifts_days(days.as_ref(), at) {
+                        let inside = At::new(at.fc, at.groups);
+                        let of = self.empty(x, names, env, &inside, &mut at.moved.borrow_mut(), d)?;
+                        if of.blank() {
+                            shifts.borrow_mut().push(Shift {
+                                args: vec![None, days],
+                                replaced: Vec::new(),
+                            });
+                        }
+                        return Some(if of.blank() { of } else { Empty::Any });
+                    }
+                }
                 let mut others = Vec::new();
                 self.empty(arg(args, 0)?, names, env, at, &mut others, d)?;
                 Some(Empty::Any)
@@ -517,16 +695,19 @@ impl Engine<'_, '_> {
     /// beside the filters there are, or compares a column of a table that has none and that no
     /// column of the grouping is of.
     fn filter_adds(&mut self, a: &Expr, at: &At<'_>) -> Option<bool> {
-        if let Expr::Call { name, .. } = a {
-            return Some(name.eq_ignore_ascii_case("KEEPFILTERS"));
+        if let Expr::Call { name, args, .. } = a {
+            if name.eq_ignore_ascii_case("KEEPFILTERS") {
+                return Some(true);
+            }
+            // (nothing to remove: the cells' rows are the same)
+            let removes = ["ALL", "REMOVEFILTERS"]
+                .iter()
+                .any(|n| name.eq_ignore_ascii_case(n));
+            let mut all = args.iter().flatten();
+            return Some(removes && !args.is_empty() && all.all(|x| self.unfiltered(x, at) == Some(true)));
         }
         // (a filter on the rows of a fact table is on every table it reaches)
-        if at
-            .fc
-            .filters
-            .iter()
-            .any(|f| matches!(f.kind, FKind::Fact(..) | FKind::Link(_)))
-        {
+        if on_rows(at.fc) {
             return Some(false);
         }
         let mut tables = Vec::new();
@@ -534,11 +715,64 @@ impl Engine<'_, '_> {
         for tn in tables {
             let t = self.table_id(tn)?;
             let grouped = at.groups.iter().any(|g| self.col_table(*g).ok() == Some(t));
-            if grouped || at.fc.filters.iter().any(|f| f.table == t) {
+            if grouped || at.compared.contains(&t) || at.fc.filters.iter().any(|f| f.table == t) {
                 return Some(false);
             }
         }
         Some(true)
+    }
+
+    /// Whether no filter of the cells is on what `e` names: a column, or a table and those its rows lead to.
+    fn unfiltered(&self, e: &Expr, at: &At<'_>) -> Option<bool> {
+        if super::chosen::every_row() {
+            return None;
+        }
+        let mut tables = match e {
+            Expr::Column { table, name, .. } => {
+                vec![self.col_table(self.col_id(table.as_deref()?, name)?).ok()?]
+            }
+            Expr::Name { name, .. } => {
+                let mut met = vec![self.table_id(name)?];
+                let mut i = 0usize;
+                while let Some(t) = met.get(i).copied() {
+                    i = i.saturating_add(1);
+                    for r in self.rels.iter().filter(|r| r.from_t == t || r.to_t == t) {
+                        let other = if r.from_t == t { r.to_t } else { r.from_t };
+                        // (either way of a relationship whose two sides are of one row, or of many)
+                        if (r.from_t == t || r.from_one || !r.to_one) && !met.contains(&other) {
+                            met.push(other);
+                        }
+                    }
+                }
+                met
+            }
+            _ => return None,
+        };
+        let filtered = |t: TabId| {
+            at.groups.iter().any(|g| self.col_table(*g).ok() == Some(t))
+                || at.compared.contains(&t)
+                || at.fc.filters.iter().any(|f| f.table == t)
+        };
+        tables.retain(|t| filtered(*t));
+        Some(tables.is_empty() && !on_rows(at.fc))
+    }
+
+    /// The column whose members `e` lists, each a member of the cell: `VALUES(T[c])`, or `ALL(T[c])` where nothing filters `T`.
+    fn listed_column(&self, e: &Expr, at: &At<'_>) -> Option<ColId> {
+        if super::chosen::every_row() {
+            return None;
+        }
+        let Expr::Call { name, args, .. } = e else {
+            return None;
+        };
+        let [Some(of)] = args.as_slice() else {
+            return None;
+        };
+        let own = ["VALUES", "DISTINCT"]
+            .iter()
+            .any(|n| name.eq_ignore_ascii_case(n));
+        let every = name.eq_ignore_ascii_case("ALL") && self.unfiltered(of, at) == Some(true);
+        (own || every).then(|| self.plain_column_id(of)).flatten()
     }
 
     /// How the rows of `t` give the codes of `groups`, and the filters of `fc` that reach them;
@@ -596,24 +830,8 @@ impl Engine<'_, '_> {
         let Some((_, by)) = self.numbered((t, n), &base, p.as_ref(), &keys, (0, true))? else {
             return Ok(None);
         };
-        let _rows = self.charge_bytes(&|| format!("the first rows of {n}"), n.saturating_mul(4))?;
-        self.tick_scan(n)?;
-        let Some(first) = by.first_rows(n, p.as_ref()) else {
-            return super::internal();
-        };
-        let (count, width) = (first.len(), groups.len());
-        let charge = self.charge_bytes(
-            &|| format!("the {count} combinations of {width} grouping columns"),
-            Combos::bytes_for(width, count),
-        )?;
-        let mut out = Combos::with_capacity(width, count).charged(charge);
-        let mut codes = vec![0u32; width];
-        let mut w = Work::default();
-        self.tick(count)?;
-        for g in first {
-            by.codes(g as usize, &mut w, &mut codes);
-            out.push(&codes);
-        }
+        self.tick(by.groups())?;
+        let mut out = self.combos_numbered(&by, (n, p.as_ref()))?;
         self.keep_listed(key, &mut out, n)?;
         Ok(Some(out))
     }
@@ -838,6 +1056,72 @@ struct At<'a> {
     /// What each measure met is there, by its lower-cased name, with the tables it reads: one that reads two
     /// others, which read two others, would be followed once for every path to it.
     known: RefCell<HashMap<String, Known>>,
+    /// Each `CALCULATE` met whose rows are not the cell's ([`Shift`]); `None`: one is not followed.
+    shifts: Option<RefCell<Vec<Shift>>>,
+    /// The tables whose rows under these filters alone a value reads, not those of the cell.
+    moved: RefCell<Vec<TabId>>,
+    /// The tables a `CALCULATE` around compares a column of: a condition further in may take the place of its own.
+    compared: Vec<TabId>,
+}
+
+impl<'a> At<'a> {
+    fn new(fc: &'a FCtx, groups: &'a [ColId]) -> At<'a> {
+        At {
+            fc,
+            groups,
+            known: RefCell::default(),
+            shifts: None,
+            moved: RefCell::default(),
+            compared: Vec::new(),
+        }
+    }
+}
+
+/// The filters of a `CALCULATE` that a cell gives and constants change: its days shifted, a column compared.
+#[derive(Debug)]
+pub(super) struct Shift {
+    /// Its arguments; the first, its expression, is not read.
+    pub(super) args: Vec<Option<Expr>>,
+    /// The columns whose filters it replaces by constants.
+    pub(super) replaced: Vec<ColId>,
+}
+
+/// The functions whose days depend on nothing but those of the cell and on constants.
+const SHIFTS: &[&str] = &[
+    "SAMEPERIODLASTYEAR",
+    "DATEADD",
+    "PARALLELPERIOD",
+    "PREVIOUSDAY",
+    "PREVIOUSMONTH",
+    "PREVIOUSQUARTER",
+    "PREVIOUSYEAR",
+    "NEXTDAY",
+    "NEXTMONTH",
+    "NEXTQUARTER",
+    "NEXTYEAR",
+    "DATESMTD",
+    "DATESQTD",
+    "DATESYTD",
+];
+
+/// The columns `e`, a comparison of columns with constants ([`compared`]), reads.
+fn columns_in<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>, depth: usize) {
+    if depth > MAX_EXPR_DEPTH {
+        return;
+    }
+    let d = depth.saturating_add(1);
+    match e {
+        Expr::Column { .. } => out.push(e),
+        Expr::Binary { lhs, rhs, .. } => {
+            columns_in(lhs, out, d);
+            columns_in(rhs, out, d);
+        }
+        Expr::Unary { operand, .. } => columns_in(operand, out, d),
+        Expr::TableCtor { rows: items, .. } | Expr::Tuple { items, .. } => {
+            items.iter().for_each(|x| columns_in(x, out, d));
+        }
+        _ => {}
+    }
 }
 
 /// Whether `a` compares columns with constants, their tables added to `tables`.

@@ -3185,8 +3185,14 @@ pub(crate) fn visual_rename_group(s: &mut Session, p: &Value) -> Result<Value, S
 
 /// `visual.tab_order`: the keyboard (tab) order of the visuals listed, in that order.
 pub(crate) fn visual_tab_order(s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["page", "visuals"])?;
+    allow(p, &["page", "visuals", "layout"])?;
     let key = str_param(p, "page")?;
+    let phone = match p.get("layout") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(l)) if l == "desktop" => false,
+        Some(Value::String(l)) if l == "mobile" => true,
+        Some(_) => return Err("`layout` must be \"desktop\" or \"mobile\"".into()),
+    };
     let Some(Value::Array(list)) = p.get("visuals") else {
         return Err("missing `visuals`: the visual names in tab order".into());
     };
@@ -3203,7 +3209,9 @@ pub(crate) fn visual_tab_order(s: &mut Session, p: &Value) -> Result<Value, Stri
     }
     let (_, r) = parts(s)?;
     let pi = page_index(r, key)?;
-    let (page_name, changed, out) = {
+    let (page_name, changed, out) = if phone {
+        mobile::tab_order(r, pi, &names)?
+    } else {
         let page = page_at_mut(r, pi)?;
         let page_name = page.name.clone();
         let mut idx = Vec::with_capacity(names.len());
@@ -3237,8 +3245,8 @@ mod mobile;
 #[cfg(test)]
 pub(crate) use mobile::mobile_position;
 pub(crate) use mobile::{
-    clip_mobile, clip_mobile_docs, merged_visual, mobile_doc, mobile_snapshot, place_pasted, visual_mobile,
-    visual_mobile_auto, visual_mobile_format, visual_mobile_remove_all,
+    clip_mobile, clip_mobile_docs, conditional_on_phone, merged_visual, mobile_doc, mobile_snapshot,
+    place_pasted, visual_mobile, visual_mobile_auto, visual_mobile_format, visual_mobile_remove_all,
 };
 
 #[path = "visual_extras_bars.rs"]

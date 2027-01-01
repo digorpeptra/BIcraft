@@ -29,6 +29,7 @@
 //! parallel ([`CompressionMode::Balanced`], [`CompressionMode::Fast`], the default).
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 use bicraft_env::deadline::Ends;
@@ -68,6 +69,13 @@ pub const DEFAULT_CHUNK_SIZE: usize = 2 << 20;
 /// a chunk envelope of more than 2 MiB (2 MiB + 1 byte already fails, G17,
 /// `docs/formats/xpress9.md` §6), so [`compress_with_plan`] refuses larger chunk sizes.
 pub const MAX_CHUNK_SIZE: usize = 2 << 20;
+
+/// Uncompressed bytes of the chunks that [`FramingPlan::fine`] asks for: the least that Power BI Desktop was seen to
+/// open, refresh and save beside chunks of 2 MiB (docs/formats/xpress9.md §6.1.2).
+pub const FINE_CHUNK_SIZE: usize = 256 << 10;
+
+/// Uncompressed bytes whose chunks are listed together ([`Appended`]).
+pub(crate) const GROUP: usize = 32 << 20;
 
 /// Chunk sizes taken from a sample are accepted in this range; anything else falls back to
 /// [`DEFAULT_CHUNK_SIZE`].
@@ -592,6 +600,13 @@ pub struct FramingPlan {
     /// Worker threads of the parallel modes; 0 = automatic (see [`MAX_AUTO_THREADS`]). The
     /// output does not depend on it.
     pub threads: usize,
+    /// Ranges of the input read a few bytes at a time: the chunks of [`DEFAULT_CHUNK_SIZE`] that hold some of them are
+    /// cut in chunks of [`FINE_CHUNK_SIZE`], and the blocks say where the others are ([`Appended`]). [`CompressionMode::Exact`]
+    /// and other chunk sizes know none.
+    ///
+    /// `None`, the default: no chunk is cut and no block says a length. Power BI Desktop was seen to open such parts, and
+    /// not yet one of the others (docs/formats/xpress9.md §6.1.2).
+    pub fine: Option<Vec<Range<usize>>>,
 }
 
 impl FramingPlan {
@@ -603,7 +618,8 @@ impl FramingPlan {
     ///   minimum match lengths of the sample's first block header (the lookup depth and the
     ///   lazy evaluation are not recorded in a stream);
     /// - chunk size: the first chunk's size of a single-threaded sample with several chunks, the
-    ///   `chunk_uncompressed_size` of a multithreaded sample, else [`DEFAULT_CHUNK_SIZE`];
+    ///   `chunk_uncompressed_size` of a multithreaded sample, else [`DEFAULT_CHUNK_SIZE`]
+    ///   ([`FINE_CHUNK_SIZE`] is that of a chunk of [`FramingPlan::fine`], whose others have the default);
     /// - mode: [`CompressionMode::Fast`], with an automatic thread count.
     pub fn new(like: Option<&DataModelInfo>) -> FramingPlan {
         let (mut params, encoder_flags) = EncoderParams::power_bi_desktop();
@@ -637,7 +653,8 @@ impl FramingPlan {
                 (Layout::MultiThreaded, Some(h)) => Some(h.chunk_uncompressed_size),
                 _ => None,
             };
-            if let Some(size) = sampled.filter(|s| CHUNK_SIZE_RANGE.contains(s)) {
+            let own = |s: &u64| CHUNK_SIZE_RANGE.contains(s) && *s != FINE_CHUNK_SIZE as u64;
+            if let Some(size) = sampled.filter(own) {
                 chunk_size = usize::try_from(size).unwrap_or(DEFAULT_CHUNK_SIZE);
             }
         }
@@ -648,7 +665,49 @@ impl FramingPlan {
             chunk_size,
             mode: CompressionMode::default(),
             threads: 0,
+            fine: None,
         }
+    }
+
+    /// The same plan with these [`FramingPlan::fine`].
+    pub fn with_fine(mut self, fine: Option<Vec<Range<usize>>>) -> FramingPlan {
+        self.fine = fine;
+        self
+    }
+
+    /// The numbers of the chunks of [`DEFAULT_CHUNK_SIZE`] that are cut, for `len` bytes: those of [`FramingPlan::fine`], and
+    /// the first of each [`GROUP`].
+    pub(crate) fn fine_cells(&self, len: usize) -> BTreeSet<usize> {
+        let Some(fine) = self
+            .fine
+            .as_ref()
+            .filter(|_| self.chunk_size == DEFAULT_CHUNK_SIZE)
+        else {
+            return BTreeSet::new();
+        };
+        let cells = |r: &Range<usize>| {
+            r.start.min(len) / DEFAULT_CHUNK_SIZE..r.end.min(len).div_ceil(DEFAULT_CHUNK_SIZE)
+        };
+        let fine = fine.iter().filter(|r| !r.is_empty()).flat_map(cells);
+        // (the first of each group too: a small chunk has no match as far as the distances that say its length, so
+        // it always says it)
+        let groups = (0..len).step_by(GROUP).filter(|_| len > GROUP);
+        fine.chain(groups.map(|at| at / DEFAULT_CHUNK_SIZE)).collect()
+    }
+
+    /// Where each chunk of an input of `len` bytes ends, the chunks `fine` ([`FramingPlan::fine_cells`]) being cut.
+    pub(crate) fn ends(&self, len: usize, fine: &BTreeSet<usize>) -> Vec<usize> {
+        let size = self.chunk_size.max(1);
+        let mut ends = Vec::with_capacity(len.div_ceil(size));
+        for cell in 0..len.div_ceil(size) {
+            let start = cell.saturating_mul(size);
+            let end = start.saturating_add(size).min(len);
+            if fine.contains(&cell) {
+                ends.extend((start..end).step_by(FINE_CHUNK_SIZE).skip(1));
+            }
+            ends.push(end);
+        }
+        ends
     }
 
     /// An error when nothing can be written with these settings.
@@ -686,6 +745,11 @@ impl FramingPlan {
         self.history() == 0
             && self.params.mtf_entry_count == 4
             && self.params.window_size_log2 == WINDOW_SIZE_LOG2_MAX
+    }
+
+    /// Whether some of them also say how many bytes the next ones take ([`Appended`]).
+    pub(crate) fn says_lengths(&self) -> bool {
+        self.fine.is_some() && self.says_sums() && self.chunk_size == DEFAULT_CHUNK_SIZE
     }
 
     /// The same plan with another [`CompressionMode`].
@@ -772,13 +836,14 @@ pub fn compress_datamodel(abf: &[u8], like: Option<&DataModelInfo>) -> Result<Ve
     compress_with_plan(abf, &FramingPlan::new(like))
 }
 
-/// [`compress_datamodel`] that gives up when `ends` say so ([`Error::OutOfTime`]).
+/// [`compress_datamodel`] with [`FramingPlan::fine`], that gives up when `ends` say so ([`Error::OutOfTime`]).
 pub fn compress_datamodel_until(
     abf: &[u8],
     like: Option<&DataModelInfo>,
+    fine: Option<Vec<Range<usize>>>,
     ends: &Ends,
 ) -> Result<Vec<u8>, Error> {
-    compress_until(abf, &FramingPlan::new(like), ends)
+    compress_until(abf, &FramingPlan::new(like).with_fine(fine), ends)
 }
 
 /// [`compress_datamodel`] with explicit settings.
@@ -808,22 +873,17 @@ fn compress_until(abf: &[u8], plan: &FramingPlan, ends: &Ends) -> Result<Vec<u8>
             }
         }
         CompressionMode::Balanced | CompressionMode::Fast => {
-            let chunks = abf.len().div_ceil(plan.chunk_size);
             let work = ChunkWork {
                 input,
+                chunk_ends: plan.ends(abf.len(), &plan.fine_cells(abf.len())),
                 plan: plan.parallel(),
                 seed,
                 ends,
                 verified: false,
             };
-            let mut blocks = 0;
-            work.append(
-                0..chunks,
-                &mut Appended {
-                    out: &mut out,
-                    blocks: &mut blocks,
-                },
-            )?;
+            let mut to = Appended::new(&mut out, &work.plan);
+            work.append(0..work.chunk_ends.len(), &mut to)?;
+            to.finish()?;
         }
     }
     Ok(out)
@@ -831,13 +891,16 @@ fn compress_until(abf: &[u8], plan: &FramingPlan, ends: &Ends) -> Result<Vec<u8>
 
 /// Appends one chunk envelope and its payload.
 fn push_chunk(out: &mut dyn PartSink, uncompressed: usize, payload: &[u8]) -> Result<(), Error> {
+    out.reserve(CHUNK_HEADER_SIZE.saturating_add(payload.len()))?;
+    out.put(&envelope(uncompressed, payload.len())?)?;
+    out.put(payload)
+}
+
+fn envelope(uncompressed: usize, compressed: usize) -> Result<[u8; CHUNK_HEADER_SIZE], Error> {
     let uncompressed = u32::try_from(uncompressed).map_err(|_| Error::Internal("chunk size"))?;
     let compressed =
-        u32::try_from(payload.len()).map_err(|_| Error::Framing("a compressed chunk exceeds 4 GiB"))?;
-    out.reserve(CHUNK_HEADER_SIZE.saturating_add(payload.len()))?;
-    out.put(&uncompressed.to_le_bytes())?;
-    out.put(&compressed.to_le_bytes())?;
-    out.put(payload)
+        u32::try_from(compressed).map_err(|_| Error::Framing("a compressed chunk exceeds 4 GiB"))?;
+    Ok((u64::from(compressed) << 32 | u64::from(uncompressed)).to_le_bytes())
 }
 
 /// Rewrites the block index (header word 6) of every block in `payload` so they continue the
@@ -884,9 +947,7 @@ pub(crate) fn renumber_blocks(
 /// The worker count for `chunks` chunks.
 fn worker_count(plan: &FramingPlan, chunks: usize) -> usize {
     let wanted = if plan.threads == 0 {
-        std::thread::available_parallelism()
-            .map_or(1, std::num::NonZero::get)
-            .min(MAX_AUTO_THREADS)
+        bicraft_env::threads::processors().min(MAX_AUTO_THREADS)
     } else {
         plan.threads
     };
@@ -899,6 +960,8 @@ pub(crate) struct ChunkWork<'a> {
     pub input: Input<'a>,
     /// [`FramingPlan::parallel`].
     pub plan: FramingPlan,
+    /// Where each chunk ends in the input.
+    pub chunk_ends: Vec<usize>,
     pub seed: u64,
     pub ends: &'a Ends,
     /// Each chunk is decoded again and compared before it is kept.
@@ -927,16 +990,92 @@ impl PartSink for Vec<u8> {
 }
 
 /// A part being written: where its bytes go, and how many blocks they hold.
+///
+/// Where the plan says lengths ([`FramingPlan::fine`]), the chunks of [`GROUP`] bytes of input are held
+/// until the last of them is there: the first says how many bytes they all take, for a reader to go from one group to the next
+/// ([`crate::dec_cells`]), and the first of a chunk that was cut says how many that one takes.
 pub(crate) struct Appended<'o> {
-    pub out: &'o mut dyn PartSink,
-    pub blocks: &'o mut u32,
+    out: &'o mut dyn PartSink,
+    blocks: u32,
+    says: bool,
+    /// Bytes of input appended.
+    at: usize,
+    held: Vec<u8>,
+    /// Where the chunks of [`DEFAULT_CHUNK_SIZE`] start in `held`, and whether each was cut.
+    cells: Vec<(usize, bool)>,
+}
+
+impl<'o> Appended<'o> {
+    pub fn new(out: &'o mut dyn PartSink, plan: &FramingPlan) -> Self {
+        Appended {
+            out,
+            blocks: 0,
+            says: plan.says_lengths(),
+            at: 0,
+            held: Vec::new(),
+            cells: Vec::new(),
+        }
+    }
+
+    /// Appends the chunk of `payload`, which decodes to `len` bytes, its blocks numbered on; of another session, they
+    /// take this one's `signature`.
+    pub fn chunk(&mut self, len: usize, payload: &mut [u8], signature: Option<u32>) -> Result<(), Error> {
+        renumber_blocks(payload, &mut self.blocks, signature)?;
+        if !self.says {
+            return push_chunk(self.out, len, payload);
+        }
+        if self.at.is_multiple_of(GROUP) {
+            self.finish()?;
+        }
+        if self.at.is_multiple_of(DEFAULT_CHUNK_SIZE) {
+            self.cells.push((self.held.len(), len <= FINE_CHUNK_SIZE));
+        }
+        let more = CHUNK_HEADER_SIZE.saturating_add(payload.len());
+        let failed = |_| Error::LimitExceeded(more);
+        self.held.try_reserve(more).map_err(failed)?;
+        self.held.extend_from_slice(&envelope(len, payload.len())?);
+        self.held.extend_from_slice(payload);
+        self.at = self.at.saturating_add(len);
+        Ok(())
+    }
+
+    /// Gives the chunks held to the part.
+    pub fn finish(&mut self) -> Result<(), Error> {
+        let end = self.held.len();
+        let ends: Vec<usize> = (self.cells.iter().skip(1).map(|c| c.0)).chain([end]).collect();
+        for (i, ((start, cut), next)) in self.cells.iter().zip(ends).enumerate() {
+            let takes = match (i, cut) {
+                (0, _) => end,
+                (_, true) => next.saturating_sub(*start),
+                (_, false) => continue,
+            };
+            let chunk = self
+                .held
+                .get_mut(*start..)
+                .and_then(|c| c.split_at_mut_checked(CHUNK_HEADER_SIZE));
+            let (sizes, blocks) = chunk.ok_or(Error::Internal("chunk range"))?;
+            let sizes = sizes.first_chunk().ok_or(Error::Internal("chunk range"))?;
+            let sizes = u64::from_le_bytes(*sizes);
+            let payload = blocks.get_mut(..(sizes >> 32) as usize);
+            sums::say_length(
+                payload.ok_or(Error::Internal("chunk range"))?,
+                sizes as u32,
+                takes,
+            );
+        }
+        self.cells.clear();
+        self.out.put(&self.held)?;
+        self.held.clear();
+        Ok(())
+    }
 }
 
 impl ChunkWork<'_> {
     /// The bytes of chunk `index` in the input.
     pub(crate) fn chunk(&self, index: usize) -> Range<usize> {
-        let start = index.saturating_mul(self.plan.chunk_size);
-        start..start.saturating_add(self.plan.chunk_size).min(self.input.len())
+        let len = self.input.len();
+        let end = |i: usize| self.chunk_ends.get(i).copied().unwrap_or(len);
+        index.checked_sub(1).map_or(0, end)..end(index)
     }
 
     /// The chunks before `next` are compressed: tells the input so.
@@ -965,7 +1104,7 @@ impl ChunkWork<'_> {
             encoder.prime(history)?;
         }
         if self.plan.says_sums() {
-            encoder.start_with(sums::distances(sums::of(chunk)))?;
+            encoder.start_with(sums::distances(sums::of(chunk), self.plan.says_lengths()))?;
         }
         let payload = encoder.compress(chunk, true)?;
         if self.verified && !dec_par::verify_after(&payload, &bytes, history.len(), WINDOW_SIZE_LOG2_MAX) {
@@ -1065,8 +1204,7 @@ impl Ordered<'_, '_, '_> {
         {
             let at = self.next;
             let len = self.work.chunk(at).len();
-            let done = renumber_blocks(&mut payload, self.to.blocks, None)
-                .and_then(|()| push_chunk(self.to.out, len, &payload));
+            let done = self.to.chunk(len, &mut payload, None);
             if let Err(e) = done {
                 self.fail(at, e);
             }

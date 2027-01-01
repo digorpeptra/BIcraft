@@ -1,4 +1,5 @@
-//! Many rows put in the order of one key each (`docs/batch-evaluation.md`, "One order"): dealt out by every thread to ranges of
+//! Many rows put in the order of one key each (`docs/dev/engine.md`, "One order for every question of place"): dealt
+//! out by every thread to ranges of
 //! keys that follow one another, each then put in order inside a processor's cache, by the digits of its keys where these are
 //! spread and by comparing them where they are not. What is asked of the order, a rank for each row, is written back from there:
 //! no row is looked for again.

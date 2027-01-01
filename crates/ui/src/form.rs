@@ -1,4 +1,4 @@
-//! The parameters form of a command (ROADMAP M11.2, docs/method.md decision 7), built from its
+//! The parameters form of a command (ROADMAP M11.2, docs/dev/method.md decision 7), built from its
 //! `form` ([`crate::registry::Param`]): object names get a picker filled from the snapshot's model
 //! and report, fields a `Table[Column]` / `[Measure]` picker, enums a dropdown, booleans a
 //! checkbox, numbers a checked input, paths the desktop's file dialogs or the browser's workspace
@@ -77,6 +77,8 @@ pub struct Form {
     pub lookups: Vec<Lookup>,
     /// What the map of the Add a map type form can be matched by.
     pub map_keys: crate::map_keys::MapKeys,
+    /// What the object it changes holds ([`crate::form_current`]).
+    pub now: Option<crate::form_current::Now>,
     serial: u64,
 }
 
@@ -191,6 +193,7 @@ pub fn open(app: &mut App, cmd_id: &str, prefill: Value) {
         prefill,
         lookups: Vec::new(),
         map_keys: crate::map_keys::MapKeys::default(),
+        now: None,
         serial: SERIAL.fetch_add(1, Ordering::Relaxed),
     });
     if spec.form.iter().any(|f| f.kind == Kind::Name(Obj::Profile)) {
@@ -401,6 +404,7 @@ pub fn params(form: &Form, lang: Lang) -> Result<Value, Vec<(usize, String)>> {
         }
     }
     if errs.is_empty() {
+        crate::form_current::changes(form, &mut out);
         Ok(Value::Object(out))
     } else {
         Err(errs)
@@ -721,6 +725,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         return;
     };
     let Some(spec) = form.spec() else { return };
+    crate::form_current::follow(&mut form, app.loaded.as_ref().map(|l| l.snap.as_ref()));
     let l = app.lang;
     let t = Tokens::of(app.prefs.theme);
     let state = crate::ribbon::state(app, form.id);
@@ -1057,16 +1062,16 @@ fn widget(
                         None => l.t("(not set)", "(non défini)"),
                     };
                     ui.label(RichText::new(note).small().weak());
-                } else if !f.required
-                    && ui
-                        .small_button(l.t("Reset", "Réinitialiser"))
-                        .on_hover_text(l.t(
-                            "Leave it out: the command's default",
-                            "Ne pas l'envoyer : la valeur par défaut de la commande",
-                        ))
-                        .clicked()
-                {
-                    input.flag = None;
+                } else if !f.required {
+                    let r = ui.small_button(l.t("Reset", "Réinitialiser")).on_hover_text(l.t(
+                        "Leave it out: the command's default",
+                        "Ne pas l'envoyer : la valeur par défaut de la commande",
+                    ));
+                    // several options of a form have one each
+                    widgets::about(&r, &field_label(id, f.name, l));
+                    if r.clicked() {
+                        input.flag = None;
+                    }
                 }
             });
         }

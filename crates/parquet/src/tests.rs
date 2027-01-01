@@ -176,9 +176,9 @@ fn types_follow_the_mapping_and_values_convert() {
         }
     );
     assert_eq!(at("date", 0), V::Date(19_000));
-    assert_eq!(at("ts", 0), V::Timestamp(1500));
-    assert_eq!(at("tsz", 2), V::Timestamp(2 * 86_400_000));
-    assert_eq!(at("t", 0), V::Time(3_600_000));
+    assert_eq!(at("ts", 0), V::Timestamp(15_001_230));
+    assert_eq!(at("tsz", 2), V::Timestamp(2 * 864_000_000_000));
+    assert_eq!(at("t", 0), V::Time(36_000_000_000));
     assert_eq!(at("u8", 0), V::Int(200));
     assert_eq!(
         at("u64", 0),
@@ -192,7 +192,7 @@ fn types_follow_the_mapping_and_values_convert() {
         V::Text("00010203-0405-0607-0809-0a0b0c0d0e0f".into())
     );
     assert_eq!(at("bin", 4), V::Bytes(vec![4; 4]));
-    assert_eq!(at("i96", 0), V::Timestamp(86_400_000 + 1000));
+    assert_eq!(at("i96", 0), V::Timestamp(864_000_000_000 + 10_000_000));
     assert_eq!(at("unk", 0), V::Null);
     assert_eq!(at("i16", 0), V::Int(-150));
     for (row, (_, value)) in HALVES.iter().enumerate() {
@@ -423,6 +423,24 @@ fn typed_read(f: &[u8], caps: &Caps) -> crate::Result<Vec<Vec<crate::ColumnValue
         typed.push(r.read_group_typed(i, n, &mut budget)?);
     }
     Ok(typed)
+}
+
+/// Columns read side by side charge a budget that others share as they charge one of their own.
+#[test]
+fn columns_read_at_once_charge_a_shared_budget() {
+    let texts: Vec<String> = (0..30_000).map(|i| format!("text {i:06}")).collect();
+    let column = |name| C::text(name, texts.iter().map(|t| Some(t.as_str())).collect());
+    let f = File::new().column(column("A")).column(column("B")).to_bytes();
+    let mut r = crate::Reader::open(&f[..], &Caps::default()).unwrap();
+    let mut read = |total| {
+        let whole = crate::Budget::shared(1 << 10, total);
+        r.read_group_typed(0, texts.len(), &mut whole.share())
+            .map(|_| whole.share().charge(400_000).is_ok())
+    };
+    // (11 bytes each, twice: 660,000)
+    assert!(read(1 << 20).is_ok_and(|room| !room));
+    assert!(read(1 << 21).is_ok_and(|room| room));
+    assert!(read(600_000).is_err());
 }
 
 /// A file's row groups: their values as `Value`s, and as typed buffers.

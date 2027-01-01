@@ -11,7 +11,7 @@
 //!
 //! Role: parse value type
 
-use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue, ValueWriter};
+use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue, ValueWriter, ticks_below};
 
 use crate::ccsid;
 
@@ -717,6 +717,11 @@ fn millis_of(p: &[&str]) -> Option<u32> {
     Some(h * 3_600_000 + m * 60_000 + s * 1000 + ms)
 }
 
+/// The digits below the millisecond of the time whose parts are `p`.
+fn below(p: &[&str]) -> u16 {
+    ticks_below(&format!(".{}", p.get(3).copied().unwrap_or_default()))
+}
+
 /// The text of fixed or varying characters in `ccsid`, trailing blanks kept.
 fn text_of(ccsid: u16, b: &[u8]) -> Result<String, Short> {
     ccsid::decode(ccsid, b).map_err(Short::Bad)
@@ -778,17 +783,19 @@ pub fn value(r: &mut Fd<'_>, k: Kind, max_value: usize, out: &mut dyn ValueWrite
                 }
                 Kind::Time(_) => RemoteValue::Time {
                     millis: millis_of(&p).ok_or_else(|| bad("TIME", b))?,
-                },
+                }
+                .finer(below(&p)),
                 _ => {
                     let (year, month, day) = date_of(&p).ok_or_else(|| bad("TIMESTAMP", b))?;
-                    let millis =
-                        millis_of(p.get(3..).unwrap_or_default()).ok_or_else(|| bad("TIMESTAMP", b))?;
+                    let time = p.get(3..).unwrap_or_default();
+                    let millis = millis_of(time).ok_or_else(|| bad("TIMESTAMP", b))?;
                     RemoteValue::DateTime {
                         year,
                         month,
                         day,
                         millis,
                     }
+                    .finer(below(time))
                 }
             }
         }
@@ -968,7 +975,8 @@ mod tests {
                 month: 12,
                 day: 11,
                 millis: 49_530_123
-            }]
+            }
+            .finer(4560)]
         );
         assert!(read(Kind::Date(10), "2026-13-11").is_err() && read(Kind::Time(8), "24.00.00").is_err());
         assert_eq!(read(Kind::Date(10), "2026-12"), Err(Short::More));

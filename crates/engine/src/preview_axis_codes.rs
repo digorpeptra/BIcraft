@@ -1,5 +1,5 @@
 //! A chart's whole range over a continuous axis, its points chosen straight from the column
-//! store's codes (G212, docs/render.md "Continuous axes past their points"): each row of the
+//! store's codes (G212, docs/dev/render.md "Continuous axes past their points"): each row of the
 //! aggregated tables reaches its axis code (and legend code), its values are accumulated in a
 //! slot per code instead of a group found by key, and the axis' values, sorted once each, cut
 //! into the stretches `bicraft_render::keep_points` cuts the evaluated rows into; only the rows
@@ -73,13 +73,11 @@ fn place(v: &CellValue) -> Result<(f64, bool), &'static str> {
         CellValue::Int(n) => Ok((*n as f64, false)),
         CellValue::Real(x) if x.is_finite() => Ok((*x, false)),
         CellValue::Decimal(n) => Ok((*n as f64 / 10_000.0, false)),
-        // `ole_to_iso`: the milliseconds rounded, then the second written
-        CellValue::DateTime(x) if x.is_finite() && x.abs() <= 3_000_000.0 => {
-            let days = x.floor();
-            let ms = ((x - days) * 86_400_000.0).round();
-            Ok((days * 86_400.0 + (ms / 1000.0).floor(), true))
-        }
-        CellValue::DateTime(_) | CellValue::Real(_) => Err("a value the axis cannot place"),
+        // (as `ole_to_iso` writes it)
+        CellValue::DateTime(x) => bicraft_locale::calendar::moment_of_serial(*x)
+            .map(|(day, us)| (day as f64 * 86_400.0 + us as f64 / 1e6, true))
+            .ok_or("a value the axis cannot place"),
+        CellValue::Real(_) => Err("a value the axis cannot place"),
         CellValue::Text(_) | CellValue::Bool(_) => Err("a text or logical value on the axis"),
         CellValue::Null => Err("a blank"),
     }
@@ -683,7 +681,7 @@ pub(super) fn reduce(ev: &mut Eval<'_, '_>, v: &Visual, shape: Shape<'_>) -> Res
 
     // the analysis lines, from every row (once reduced, the caller sees the points kept only)
     let asked = reduced
-        .then(|| super::analytics::asked(v, Some(ev.ctx.model)))
+        .then(|| super::analytics::asked(v, Some(ev.ctx.model), &ev.ctx.st.axis_ends))
         .flatten();
     let lines = asked.and_then(|asked| {
         let at = |c: usize, s: usize| Some((u32::try_from(c).ok()?, u32::try_from(s).ok()?));

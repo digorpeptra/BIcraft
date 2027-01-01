@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 use crate::params::{opt_bool, opt_str};
 use crate::pbix_struct::{Cols, GrowingCols, LoadError};
 use crate::preview::store::{LiteralTable, WaitingColumn};
+use crate::query_diagnostics::For;
 use crate::refresh_parallel::{Halt, Within};
 use crate::server_limits::stoppable;
 use crate::write_memory::Loading;
@@ -97,6 +98,12 @@ impl Fetched {
         self.version.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// How many rows of the table `t` is read again from are held.
+    fn rows(&self, t: &Rows) -> usize {
+        let same = |h: &&Rows| h.name == t.name || same_tag(&t.of, &h.of);
+        self.with(|held| held.iter().find(same).map_or(0, |h| h.rows))
+    }
+
     /// Holds `tables` instead of the rows of theirs there were.
     fn put(&self, tables: Vec<Rows>) {
         let gone = self.with(|held| {
@@ -140,12 +147,7 @@ impl Fetched {
                 .iter()
                 .find(named)
                 .or_else(|| held.iter().find(|h| same(&h.of, t)))?;
-            // (what the rows depend on has the name the table had)
-            let then = Table {
-                name: h.name.clone(),
-                ..t.clone()
-            };
-            let (names, _) = crate::kept_rows::columns_of(&h.of, model, &then)?;
+            let (names, _) = crate::kept_rows::columns_of(&h.of, &h.name, model, t)?;
             let columns = names.into_iter().map(|(name, from)| {
                 let (_, c) = h.columns.iter().find(|(n, _)| *n == from)?;
                 Some((name, Arc::clone(c)))
@@ -236,10 +238,20 @@ pub(crate) fn follow(s: &Session, id: &str, answer: &Value) {
     held.retain(|name, of| tables.iter().any(|t| t.name == name || same(of, t)));
 }
 
-/// Whether the rows the refresh `p` reads are held in memory: no file is there to take them, or a project is asked to
-/// `hold` those of tables it has none of, from which nothing it keeps was computed.
+/// Whether the rows the refresh `p` reads are held in memory: no file is there to take them, or a project or a PBIX is
+/// asked to `hold` those of tables it has none of, from which nothing it keeps was computed.
 pub(crate) fn holds(s: &Session, p: &Value) -> Result<bool, String> {
     let hold = opt_bool(p, "hold")?.unwrap_or(false);
+    if let (Some(model), Some(Source::Package { .. }), true, None) = (&s.model, &s.source, hold, &s.server) {
+        // a PBIX: the tables its `DataModel` has no rows of, until a save writes them there
+        let wanted = crate::refresh::string_list(p, "tables")?.unwrap_or_default();
+        let new = |n: &String| {
+            let mut named = model.tables.iter().filter(|t| t.name.eq_ignore_ascii_case(n));
+            named.any(|t| !t.extra.contains_key("refreshPolicy") && left_out(s, t).is_none())
+                && !crate::preview::in_file(s, n)
+        };
+        return Ok(!wanted.is_empty() && crate::partition::pbix_with_data(s) && wanted.iter().all(new));
+    }
     let (Some(model), Some(Source::Project { .. }), true, None) = (&s.model, &s.source, hold, &s.server)
     else {
         return Ok(in_no_file(s));
@@ -391,8 +403,15 @@ fn read(
         crate::clock::set_on(&mut opts, asked.clock, asked.offset_minutes);
         opts.cancel = Some(halt.cancel());
         opts.trace = Some(trace.clone());
-        let loading = Loading::to_be_asked(pool);
-        let part = crate::pbix_struct::load_m_growing(t, &mut m, query, &opts, loading, true);
+        let mut loading = Loading::to_be_asked(pool);
+        let named = (t.partitions.len() > 1).then_some(p.name.as_str());
+        let part = s.query_diagnostics.load(
+            For::Page,
+            (&t.name, named),
+            &opts,
+            |(rows, _): &(usize, GrowingCols)| *rows,
+            |opts| crate::pbix_struct::load_m_growing(t, &mut m, query, opts, &mut loading, true),
+        );
         parts.push(part.map_err(|e| match e {
             LoadError::Source(e) => {
                 halt.note(&e);
@@ -411,7 +430,7 @@ fn read(
     if rows > crate::pbix_struct::MAX_ROWS {
         return Err(format!("more than {} rows", crate::pbix_struct::MAX_ROWS));
     }
-    let columns = stoppable(|| together(parts))?;
+    let columns = stoppable(|| together(parts, pool))?;
     if let Some((name, _)) = columns.iter().find(|(_, c)| c.len() != rows) {
         return Err(format!("partitions disagree on column '{name}'"));
     }
@@ -454,13 +473,16 @@ fn read(
 }
 
 /// The rows of the partitions one after the other: those of one are as they were read.
-fn together(mut parts: Vec<(usize, GrowingCols)>) -> Result<GrowingCols, String> {
+fn together(
+    mut parts: Vec<(usize, GrowingCols)>,
+    pool: &'static bicraft_mem::Pool,
+) -> Result<GrowingCols, String> {
     if parts.len() == 1 {
         return Ok(parts.pop().map(|(_, columns)| columns).unwrap_or_default());
     }
     let mut all: GrowingCols = Vec::new();
     for (_, columns) in parts {
-        let numbered = crate::pbix_struct::finished(columns)?;
+        let numbered = crate::pbix_struct::finished(columns, pool)?;
         for (name, column) in numbered {
             let at = match all.iter().position(|(n, _)| *n == name) {
                 Some(at) => at,
@@ -567,6 +589,12 @@ fn hold(s: &Session, done: Vec<Read>) -> (Vec<Value>, Vec<String>) {
             "partitions": r.table.parts.len().max(1), "ms": r.millis,
         }));
         warnings.extend(r.remarks);
+        let before = s.read_rows.fetched.rows(&r.table);
+        warnings.extend(crate::refresh_cache::emptied_remark(
+            &r.table.name,
+            before,
+            r.table.rows,
+        ));
         tables.push(r.table);
     }
     if let Some(model) = &s.model {
@@ -590,7 +618,7 @@ pub(crate) fn refresh(s: &mut Session, p: &Value, offset_minutes: Option<i32>) -
     let started = Instant::now();
     let wanted = crate::refresh::string_list(p, "tables")?;
     let allowed = crate::refresh::string_list(p, "allow_connectors")?.unwrap_or_default();
-    let links = opt_bool(p, "external_links")?.unwrap_or(false);
+    let links = opt_bool(p, "external_links")?;
     let given_root = crate::datasrc::data_root_param(p)?;
     let root = crate::datasrc::effective_root(&given_root, s.data_root.as_deref());
     let (connectors, _) = crate::refresh::connectors(s, &allowed, links)?;
@@ -651,7 +679,7 @@ pub(crate) fn refresh(s: &mut Session, p: &Value, offset_minutes: Option<i32>) -
 pub(crate) fn load(s: &mut Session, p: &Value, out: &mut Value) -> Result<(), String> {
     let name = opt_str(p, "name")?.unwrap_or_default();
     let allowed = crate::refresh::string_list(p, "allow_connectors")?.unwrap_or_default();
-    let (connectors, _) = crate::refresh::connectors(s, &allowed, false)?;
+    let (connectors, _) = crate::refresh::connectors(s, &allowed, opt_bool(p, "external_links")?)?;
     let (clock, at) = crate::refresh::now();
     let model = crate::commands::model(s)?;
     let table = model.tables.iter().find(|t| t.name.eq_ignore_ascii_case(name));

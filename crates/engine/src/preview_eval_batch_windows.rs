@@ -1,4 +1,5 @@
-//! The window functions in the plan by blocks (`docs/batch-evaluation.md`, "Windows"): `RANK` and `ROWNUMBER` are values, `OFFSET`,
+//! The window functions in the plan by blocks (`docs/dev/engine.md`, "Windows"): `RANK` and `ROWNUMBER` are values,
+//! `OFFSET`,
 //! `INDEX` and `WINDOW` tables, all of them made of a relation put in order within its partitions, and of what tells the
 //! current row of each row that asks.
 //!

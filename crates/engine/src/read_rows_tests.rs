@@ -356,6 +356,64 @@ fn a_relationship_gives_no_code_to_the_keys_of_a_parquet_file() {
     }
 }
 
+/// The rows of a query evaluated whole (a sort, a pivot) are kept for the first question as those read by columns are.
+#[test]
+fn rows_an_import_was_given_whole_are_kept() {
+    let sorted = |a: &Imported| {
+        let file = a.file().display().to_string().replace('\\', "/");
+        format!(
+            "let S = Csv.Document(File.Contents(\"{file}\"), [Delimiter=\",\", Encoding=65001]), H = \
+             Table.PromoteHeaders(S), T = Table.TransformColumnTypes(H, {{{{\"Id\", Int64.Type}}, {{\"Name\", type \
+             text}}}}), O = Table.Buffer(Table.Sort(T, {{{{\"Id\", Order.Ascending}}}})) in O"
+        )
+    };
+    let mut a = Imported::new(60);
+    let expected = a.rows().0;
+    let m = sorted(&a);
+    run(
+        &mut a.s,
+        "table.import",
+        json!({"name": "Whole", "m": m, "data_root": a.dir.path()}),
+    );
+    a.name = "Whole".into();
+    let (rows, ran) = a.rows();
+    assert_eq!(ran, 0, "the file was read again");
+    assert_eq!(
+        rows.to_string().replace("Whole[", "A["),
+        expected.to_string(),
+        "the rows are those of the other table"
+    );
+}
+
+/// Importing a table, or changing the query of one, leaves the loaded rows of the others: their queries are not run again.
+/// Those of a query that reads the one changed are.
+#[test]
+fn another_import_leaves_the_rows_a_question_loaded() {
+    let mut a = Imported::new(60);
+    let (rows, _) = a.rows();
+    std::fs::remove_file(a.file()).unwrap();
+    let import = |s: &mut Session, name: &str, m: &str| {
+        run(s, "table.import", json!({"name": name, "m": m}));
+    };
+    import(&mut a.s, "B", "#table(type table [N = Int64.Type], {{1}, {2}})");
+    assert_eq!(a.rows(), (rows.clone(), 0));
+    // (a table read from another's query follows it)
+    import(
+        &mut a.s,
+        "C",
+        "Table.AddColumn(B, \"Two\", each [N] * 2, Int64.Type)",
+    );
+    let c = |s: &mut Session| {
+        let out = run(s, "dax.evaluate", json!({"query": "EVALUATE C ORDER BY C[N]"}));
+        out["results"][0]["rows"].to_string()
+    };
+    assert!(c(&mut a.s).contains("4"));
+    let other = json!({"name": "B", "m": "#table(type table [N = Int64.Type], {{7}})"});
+    run(&mut a.s, "table.set_data", other);
+    assert_eq!(c(&mut a.s), r#"[{"C[N]":7,"C[Two]":14}]"#);
+    assert_eq!(a.rows(), (rows, 0));
+}
+
 /// Rows read before something they depend on changed are not given: the file, its time alone, the query's
 /// options, the columns.
 #[test]
@@ -474,36 +532,61 @@ fn import_numbers(s: &mut Session, dir: &Path, name: &str, rows: usize) {
     run(s, "table.import", json!({"name": name, "m": m, "data_root": dir}));
 }
 
-/// G838: while a save writes the largest table it holds the rows of no other large one, and it writes them all.
+/// G838: a save takes the rows of every table the imports read; with little memory left it holds, while it
+/// writes the largest, those of no other large one, and reads that one again.
 #[test]
-fn a_save_holds_no_large_table_beside_the_largest() {
-    let dir = TempDir::new("read-rows-spare");
-    let mut s = Session::new();
-    run(&mut s, "model.new", json!({"name": "m", "culture": "en-US"}));
-    run(&mut s, "report.new", json!({}));
-    let sizes = [("Few", 300), ("Most", 9_000), ("Many", 6_000), ("Least", 9)];
-    for (name, rows) in sizes {
-        import_numbers(&mut s, dir.path(), name, rows);
-    }
-    let names = |s: &Session| {
-        s.read_rows
-            .with(|kept| kept.iter().map(|r| r.table.clone()).collect::<Vec<_>>())
-    };
-    assert_eq!(names(&s), ["Few", "Most", "Many", "Least"]);
-    s.read_rows.spare(s.model.as_ref());
-    assert_eq!(names(&s), ["Few", "Most", "Least"]);
-    let path = dir.path().join("a.pbix");
-    run(
-        &mut s,
-        "file.save_as",
-        json!({"path": path, "data_root": dir.path()}),
-    );
-    let mut s = Session::new();
-    run(&mut s, "file.open", json!({"path": path}));
-    for (name, rows) in sizes {
-        let query = json!({"query": format!("EVALUATE ROW(\"n\", COUNTROWS('{name}'))")});
-        let out = run(&mut s, "dax.evaluate", query);
-        assert_eq!(out["results"][0]["rows"][0], json!({"[n]": rows}), "{name}");
+fn a_save_holds_no_large_table_beside_the_largest_without_the_memory() {
+    for tight in [false, true] {
+        let dir = TempDir::new("read-rows-spare");
+        let pool: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
+        pool.set_limit(Some(64 << 20));
+        let mut s = Session::new();
+        s.preview.set_memory_pool(pool);
+        run(&mut s, "model.new", json!({"name": "m", "culture": "en-US"}));
+        run(&mut s, "report.new", json!({}));
+        let sizes = [("Few", 300), ("Most", 9_000), ("Many", 6_000), ("Least", 9)];
+        for (name, rows) in sizes {
+            import_numbers(&mut s, dir.path(), name, rows);
+        }
+        let names = |s: &Session| {
+            s.read_rows
+                .with(|kept| kept.iter().map(|r| r.table.clone()).collect::<Vec<_>>())
+        };
+        assert_eq!(names(&s), ["Few", "Most", "Many", "Least"]);
+        // (all but a little of the memory taken by something else)
+        let mut taken = pool.empty(bicraft_mem::Class::Query);
+        if tight {
+            taken.try_grow(pool.left() - 1000).unwrap();
+        }
+        s.read_rows.spare(s.model.as_ref(), pool);
+        drop(taken);
+        let many: &[&str] = if tight { &[] } else { &["Many"] };
+        assert_eq!(names(&s), [&["Few", "Most"], many, &["Least"]].concat());
+        // (another first row under the size and the time each file had: only a second read would see it)
+        for (name, _) in sizes {
+            let file = dir.path().join(format!("{name}.csv"));
+            let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+            let text = std::fs::read_to_string(&file).unwrap().replacen("\n0", "\n5", 1);
+            std::fs::write(&file, text).unwrap();
+            let f = std::fs::File::options().append(true).open(&file).unwrap();
+            f.set_modified(modified).unwrap();
+        }
+        let path = dir.path().join("a.pbix");
+        let save = json!({"path": path, "data_root": dir.path()});
+        run(&mut s, "file.save_as", save);
+        let mut s = Session::new();
+        run(&mut s, "file.open", json!({"path": path}));
+        for (name, rows) in sizes {
+            let query = json!({"query": format!("EVALUATE ROW(\"n\", SUM('{name}'[Id]))")});
+            let out = run(&mut s, "dax.evaluate", query);
+            let again = if tight && name == "Many" { 5 } else { 0 };
+            let sum = rows * (rows - 1) / 2 + again;
+            assert_eq!(
+                out["results"][0]["rows"][0],
+                json!({"[n]": sum}),
+                "{name}, tight: {tight}"
+            );
+        }
     }
 }
 

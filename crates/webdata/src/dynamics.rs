@@ -124,6 +124,8 @@ fn feed_options(url: String, headers: Vec<(String, String)>, timeout: Option<Dur
         query: Vec::new(),
         timeout,
         more_columns: false,
+        function_overloads: None,
+        omit_nulls: false,
     }
 }
 

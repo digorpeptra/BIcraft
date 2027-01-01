@@ -56,7 +56,8 @@ numbers, floats numbers (`NaN` and R's `NA` are null), booleans logicals, date-t
 objects dates and times, anything else text (its `str()` or `as.character()`). A column the
 script returns under the name of an input column gets that column's type back when every value
 fits it: whole numbers that became floats (pandas makes a whole-number column with a missing
-value float), dates that became date-times at midnight. Date-times keep the millisecond.
+value float), dates that became date-times at midnight. Date-times keep 100 ns to a script and from pandas, the microsecond a double holds from R, whose `format`
+cuts digits and does not round them: half a microsecond is added before. A `time` keeps the microsecond, all Python's has.
 
 ## Exchange
 
@@ -88,7 +89,7 @@ in
     sales
 ```
 
-Previews and Load pass the same `allow_connectors`, so each runs the script again. Without the
+Previews and Load pass the same `allow_connectors`, so each runs the script again, once (*Running*). Without the
 allowance `source.navigate` refuses before anything runs; readers and server mode are refused too.
 The step names are BIcraft's choice, not compared with Desktop.
 
@@ -107,9 +108,25 @@ The step names are BIcraft's choice, not compared with Desktop.
   else `python` (Windows) or `python3`, and `Rscript`, as the PATH finds them. Python needs
   pandas (Learn); matplotlib's backend is set to `Agg` so no window opens. A home without an
   interpreter, or none on the PATH, is an error saying so.
+- **Once.** A command starts a script once for the same text and the same input tables, however
+  many of its evaluations read it (a preview reads the rows, then the rows with their nested values
+  named, then the reasons of an error; a refresh reads each table), and two tables whose queries hold
+  the same script share the run. What it left is read again from its folder, which stays until the
+  command ends; a script that failed or was stopped is not started again either. The clock functions
+  read one time for a whole preview, so the tables a script is given do not change between its
+  evaluations. The next command starts the script again.
 - **Limits.** A script runs at most 30 minutes (Learn's limit), and never past the evaluation's
-  own deadline (`timeout_ms`); past it the process is stopped (not the processes the script started itself) and the step fails with a limit
-  error. The data frames read back are capped by the evaluation's row and byte limits. The
+  own deadline (`timeout_ms`) nor the command's end (a cancelled preview or refresh); then it is
+  stopped with the programs it started and the step fails with a limit error.
+- **Stopping** (`crates/scripts/src/process.rs`). On Linux and macOS the interpreter leads a process
+  group of its own, killed whole. As that group no longer hears the Ctrl+C typed at `bicraft-cli`,
+  a small `/bin/sh` waits beside it and kills it when BIcraft ends, however it ends. On Windows
+  `taskkill /T` kills the interpreter and what is below it. A program that left the group
+  (`setsid`), or on Windows one whose starter has already ended, is not found (G1240).
+- **Output.** Nobody waits for the output to close: a program the script left may hold it. A script that
+  ended is answered at once and the program it left goes on; only the error output of a failed
+  script is waited for, half a second at most.
+- **Caps.** The data frames read back are capped by the evaluation's row and byte limits. The
   script's standard output is read and dropped (its first megabyte), its error output kept (its
   first 16 KB).
 - **Privacy.** The tables a script gets are not checked by the privacy firewall (Learn asks for

@@ -92,7 +92,7 @@ BIcraft wrote before 2026-11-23 used 1, 2 and 3 for years, months and days, stil
 ### Reading a group back
 
 `column.group` with `replace: true` rewrites an existing group column (Edit groups). The snapshot
-gives a group column's definition as `group` (`docs/view-snapshot.md`): the grouped column and
+gives a group column's definition as `group` (`docs/dev/interface.md`): the grouped column and
 kind; for a list, the groups and `other` read back from a `SWITCH(TRUE, …)` of the form above;
 for bins, the size and unit from `binningMetadata`, a number of bins from the design state's
 `Discretize` (or the `binCount` older BIcraft files carry). A list group whose expression has
@@ -102,7 +102,7 @@ another form gives its column and kind only.
 
 The column is an ordinary calculated column: the evaluator computes calculated columns that the
 data does not hold (literal partitions, or added after the data was stored) once per row, kept
-until the model or data changes (`docs/view-snapshot.md`). A structural PBIX save stores the
+until the model or data changes (`docs/dev/interface.md`). A structural PBIX save stores the
 computed values like any calculated column.
 
 ## Desktop answers (2026-11-23, Power BI Desktop 2.159.1231.0, Store edition)

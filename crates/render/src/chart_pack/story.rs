@@ -150,7 +150,7 @@ pub(crate) fn write_notes(
         }
         let s = stem(&b);
         if s[3] - s[1] > 2.0 {
-            p.push(line(n.x, s[1], n.x, s[3], k.text, 1.0));
+            p.push(line(n.x, s[1], n.x, s[3], &k.text, 1.0));
         }
         let mut dot = circle(n.x, n.y, 3.0, &k.surface, 1.0);
         if let Prim::Circle { deco, .. } = &mut dot {
@@ -165,7 +165,7 @@ pub(crate) fn write_notes(
                 y,
                 l.clone(),
                 size,
-                k.label,
+                &k.label,
                 "middle",
                 0.0,
                 400,

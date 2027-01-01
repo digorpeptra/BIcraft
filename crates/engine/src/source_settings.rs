@@ -33,8 +33,36 @@ pub use bicraft_data::privacy::Level as PrivacyLevel;
 const MAX_SECRET: usize = 16 * 1024;
 /// Longest data source name accepted, in bytes.
 const MAX_SOURCE: usize = 8 * 1024;
+/// Largest file of certificate authorities read, in bytes.
+const MAX_AUTHORITY: u64 = 4 * 1024 * 1024;
 /// Most privacy levels a session keeps.
 const MAX_LEVELS: usize = 1000;
+
+/// The certificate authorities of the file `ca_file` names, for the connector to trust beside the
+/// system's: a server's certificate and name stay checked.
+pub(crate) fn authority(p: &Value) -> Result<Option<Vec<Vec<u8>>>, String> {
+    use std::io::Read as _;
+    let Some(path) = opt_str(p, "ca_file")?.map(str::trim).filter(|x| !x.is_empty()) else {
+        return Ok(None);
+    };
+    let fail = |why: String| format!("the authority's file {path}: {why}");
+    let mut text = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_AUTHORITY).read_to_end(&mut text))
+        .map_err(|e| fail(bicraft_env::files::plain(&e.to_string()).into_owned()))?;
+    bicraft_data::wire::tls::pem_certificates(&text)
+        .map(Some)
+        .map_err(fail)
+}
+
+/// Adds `more` to the authorities a connector trusts, each once.
+pub(crate) fn trust(roots: &mut Vec<Vec<u8>>, more: Vec<Vec<u8>>) {
+    for c in more {
+        if !roots.contains(&c) {
+            roots.push(c);
+        }
+    }
+}
 
 /// The user's privacy settings in a session (`Session::privacy`): never read from or saved with a
 /// file. The desktop app keeps the levels in its settings and sets them again in each session.
@@ -195,18 +223,27 @@ pub(crate) fn web_credentials(s: &mut Session, p: &Value) -> Result<Value, Strin
         .to_ascii_lowercase();
     let c = match method.as_str() {
         "anonymous" => Credential::Anonymous,
-        "basic" => {
-            let user = str_param(p, "user")?;
+        "basic" | "windows" => {
+            let basic = method == "basic";
+            let user = opt_str(p, "user")?.unwrap_or_default();
+            if user.is_empty() && !basic {
+                return Err(
+                    "a web source is signed in on with a Windows account's name and password: give `user` \
+                     (DOMAIN\\user or user@domain) and `password`"
+                        .into(),
+                );
+            }
             if user.is_empty()
                 || user.len() > 1024
-                || user.contains(':')
+                || (basic && user.contains(':'))
                 || user.chars().any(char::is_control)
             {
                 return Err("`user` must be a user name of 1 to 1024 bytes, without `:`".into());
             }
-            Credential::Basic {
-                user: user.to_string(),
-                password: Secret::new(secret(p, "password")?),
+            let (user, password) = (user.to_string(), Secret::new(secret(p, "password")?));
+            match basic {
+                true => Credential::Basic { user, password },
+                false => Credential::Windows { user, password },
             }
         }
         "key" => {
@@ -239,16 +276,9 @@ pub(crate) fn web_credentials(s: &mut Session, p: &Value) -> Result<Value, Strin
                 token: Secret::new(token),
             }
         }
-        "windows" => {
-            return Err(
-                "Windows authentication is not supported by bicraft's web connectors: use basic, a Web API key \
-                 or a bearer token"
-                    .into(),
-            );
-        }
         other => {
             return Err(format!(
-                "unknown `authentication` `{other}` (expected anonymous, basic, key or bearer)"
+                "unknown `authentication` `{other}` (expected anonymous, basic, windows, key or bearer)"
             ));
         }
     };
@@ -856,6 +886,10 @@ pub(crate) fn source_settings(s: &Session, p: &Value) -> Result<Value, String> {
             if let Some(si) = sign_in {
                 v["sign_in"] = si;
             }
+            if kind == "databricks" {
+                let own = s.cloud_tokens.links(&shown);
+                v["external_links"] = json!(own.unwrap_or_else(|| crate::cloud_tokens::links_by_default(s)));
+            }
             v
         })
         .collect();
@@ -890,6 +924,41 @@ mod tests {
         assert!(e.contains("opensearch"), "{e}");
     }
 
+    /// A server whose certificate a company signed: its authority's file is read with the login, for
+    /// that connector alone; a file that holds no certificate is refused and stores no login.
+    #[test]
+    fn an_authority_is_trusted_by_its_connector_only() {
+        let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/../postgres/testdata/ca.pem");
+        for kind in ["postgresql", "mysql", "mariadb", "sqlserver"] {
+            let mut s = Session::new();
+            let login = |ca: &str| json!({"kind": kind, "server": "db.example.com", "user": "u", "password": "p", "ca_file": ca});
+            for bad in [
+                concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
+                "no/such/file.pem",
+            ] {
+                let e = s.execute("source.credentials", &login(bad)).unwrap_err();
+                assert!(e.contains("authority"), "{kind}: {e}");
+            }
+            let trusted = |s: &Session| {
+                [
+                    s.pg_settings.as_ref().map_or(0, |x| x.extra_roots.len()),
+                    s.mysql_settings.as_ref().map_or(0, |x| x.extra_roots.len()),
+                    s.sql_settings.as_ref().map_or(0, |x| x.extra_roots.len()),
+                ]
+            };
+            assert_eq!(trusted(&s), [0, 0, 0], "{kind}");
+            for _ in 0..2 {
+                s.execute("source.credentials", &login(ca)).unwrap();
+            }
+            let want = match kind {
+                "postgresql" => [1, 0, 0],
+                "sqlserver" => [0, 0, 1],
+                _ => [0, 1, 0],
+            };
+            assert_eq!(trusted(&s), want, "{kind}");
+        }
+    }
+
     #[test]
     fn credentials_privacy_and_listing() {
         let mut s = Session::new();
@@ -918,6 +987,14 @@ mod tests {
         .unwrap();
         assert_eq!(r["url"], "https://contoso.example.com/sites/a");
         assert!(!r.to_string().contains("tok-secret"));
+        let account = json!({"kind": "web", "url": "https://h/", "authentication": "windows", "user": "NET\\jane", "password": "tok-secret"});
+        let r = web_credentials(&mut s, &account).unwrap();
+        assert!(r["authentication"] == "windows" && !r.to_string().contains("tok-secret"));
+        web_credentials(
+            &mut s,
+            &json!({"kind": "web", "url": "https://h/", "clear": true}),
+        )
+        .unwrap();
         for p in [
             json!({"source": "https://h/"}),
             json!({"source": "https://h/", "level": "secret"}),

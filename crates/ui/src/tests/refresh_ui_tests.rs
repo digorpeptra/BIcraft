@@ -63,11 +63,17 @@ fn press(h: &mut Harness<'_, App>, key: Key) {
     steps(h, 2);
 }
 
-/// The answer the window holds once the refresh is done.
+/// The answer of the refresh once it is done: the status bar says it, and its window is gone.
 fn answer(h: &mut Harness<'_, App>) -> Value {
     for _ in 0..400 {
         if let Some(("model.refresh", Some(r))) = &h.state().cmd.result {
-            return r.clone().unwrap_or_else(|e| panic!("the refresh failed: {e}"));
+            panic!("the refresh has something to tell: {r:?}");
+        }
+        if let Some((line, v)) = h.state_mut().cmd.told.take() {
+            assert!(h.state().cmd.result.is_none());
+            assert_eq!(h.state().status, line);
+            h.state_mut().cmd.told = Some((line, v.clone()));
+            return v;
         }
         h.step();
     }
@@ -95,10 +101,13 @@ fn f5_refreshes_an_open_pbix_and_shows_the_tables() {
     assert_eq!(a["tables"][0]["table"], "Sales", "{a}");
     assert_eq!(a["tables"][0]["rows"], 3, "{a}");
     steps(&mut h, 3);
-    // the window: the summary line and the grid's table column
+    // Details: the window, its summary line and the grid's table column
+    h.get_by_label("Details").click();
+    steps(&mut h, 3);
+    assert!(h.state().cmd.result.is_some());
     let line = crate::ribbon::refresh_summary(&a, crate::i18n::Lang::En);
     assert!(line.starts_with("✓ 1 tables refreshed, 0 kept"), "{line}");
-    h.get_by_label(&line);
+    assert!(h.query_all_by_label(&line).count() > 0);
     // Escape closes it
     press(&mut h, Key::Escape);
     assert!(h.state().cmd.result.is_none());
@@ -169,9 +178,7 @@ fn a_second_refresh_reuses_the_unchanged_query_and_the_full_box_runs_it_again() 
     let mut h = open(Caps::DESKTOP, &path);
     press(&mut h, Key::F5);
     answer(&mut h);
-    // closed: the next frame no longer has the window, whose keys are its own
-    h.state_mut().cmd.result = None;
-    steps(&mut h, 1);
+    h.state_mut().cmd.told = None;
     press(&mut h, Key::F5);
     let a = answer(&mut h);
     assert_eq!(a["reused"], json!(["Sales"]), "{a}");
@@ -185,7 +192,7 @@ fn a_second_refresh_reuses_the_unchanged_query_and_the_full_box_runs_it_again() 
     // the form (palette, Shift+Enter): its `full` box
     crate::form::open(h.state_mut(), "model.refresh", json!({}));
     steps(&mut h, 2);
-    h.get_by_label("full").click();
+    h.get_by_label("All of it").click();
     steps(&mut h, 2);
     crate::form::run(h.state_mut());
     let mut sent = None;
@@ -200,5 +207,33 @@ fn a_second_refresh_reuses_the_unchanged_query_and_the_full_box_runs_it_again() 
         sent.as_ref().and_then(|p| p.get("full")),
         Some(&json!(true)),
         "{sent:?}"
+    );
+}
+
+/// A refresh that left an incremental refresh policy aside says so, and its button applies it (G590).
+#[test]
+fn a_policy_not_applied_is_told_with_a_button_that_applies_it() {
+    let path = pbix("policy");
+    let mut h = open(Caps::DESKTOP, &path);
+    h.state_mut().cmd.refreshed = json!({"allow_connectors": ["web"]});
+    h.state_mut().cmd.result = Some((
+        "model.refresh",
+        Some(Ok(json!({
+            "tables": [{"table": "Sales", "rows": 3}],
+            "warnings": ["table 'Sales' has a policy: apply_refresh_policy: true applies it", "another thing"],
+            "policy_not_applied": ["Sales"],
+        }))),
+    ));
+    steps(&mut h, 3);
+    assert!(
+        h.query_by_label_contains("Sales: its incremental refresh policy")
+            .is_some()
+    );
+    assert!(h.query_by_label("⚠ another thing").is_some());
+    h.get_by_label("Apply the refresh policy").click();
+    steps(&mut h, 2);
+    assert_eq!(
+        last_refresh(&h),
+        Some(json!({"allow_connectors": ["web"], "tables": ["Sales"], "apply_refresh_policy": true}))
     );
 }

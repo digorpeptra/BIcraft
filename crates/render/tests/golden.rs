@@ -179,7 +179,7 @@ fn drill_visuals() -> Value {
     json!([v("d1", "clusteredColumnChart", 10, 10, 450, 250, both), d2, m])
 }
 
-/// Charts on a date category (docs/render.md "Continuous date axes"): columns at irregular
+/// Charts on a date category (docs/dev/render.md "Continuous date and number axes"): columns at irregular
 /// `General Date` days on a continuous axis and the same set `Categorical`, a line whose rows
 /// come out of time order, an area over hours, horizontal bars over quarters, a combo.
 fn date_visuals() -> Value {
@@ -264,7 +264,7 @@ fn date_visuals() -> Value {
 }
 
 /// Continuous numeric axes and the `start` / `end` of continuous category axes
-/// (docs/render.md "Continuous numeric axes"): columns on irregular whole numbers and the same
+/// (docs/dev/render.md "Continuous date and number axes"): columns on irregular whole numbers and the same
 /// set `Categorical`, a line on decimals with a format string from unsorted rows, an area
 /// widened by `start` / `end` (the last value dropped), horizontal bars on years, a date line cut
 /// to January.

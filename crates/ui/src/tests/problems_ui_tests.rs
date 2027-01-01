@@ -167,6 +167,23 @@ fn an_edit_runs_the_checks_again_once_the_edits_settle() {
     assert!(rules(&h).len() > 1, "{:?}", rules(&h));
 }
 
+/// The status bar counts what the pane found; once the report changed with the pane closed, that count is of another
+/// report, and goes (gap G510).
+#[test]
+fn a_count_of_problems_does_not_outlive_the_report_it_is_of() {
+    let mut h = app("en-US");
+    open(&mut h, "Problems");
+    wait(&mut h, "the checks", |h| !rules(h).is_empty());
+    crate::problems_pane::toggle(h.state_mut());
+    steps(&mut h, 3);
+    let said = |h: &Harness<'_, App>| crate::problems_pane::status_text(h.state());
+    assert!(said(&h).contains("warnings"), "{}", said(&h));
+    let p = json!({"table": "Sales", "name": "Total", "description": "All of it"});
+    crate::panes::exec(h.state_mut(), "measure.set", p);
+    steps(&mut h, 6);
+    assert_eq!(said(&h), "Problems");
+}
+
 #[test]
 fn the_pane_speaks_french() {
     let mut h = app("fr-FR");

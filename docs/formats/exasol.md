@@ -94,7 +94,7 @@ written; parameters and `EnableFolding = true` are refused (`execute` binds none
 6. **Errors.** `{"status":"error","exception":{"text","sqlCode"}}` becomes `DataSource.Error`
    "Exasol: SQL error 42000: …"; `08004` and class `28` are credentials errors.
 
-**Bounds** ([fuzzing.md](../fuzzing.md#servers-that-never-stop-database-clients)): each message
+**Bounds** ([checks.md](../dev/checks.md#servers-that-never-stop)): each message
 at most 256 MiB over all its fragments (a frame announcing more is refused before any read), a
 text value at most 64 MiB, at most 100 000 control frames while one message is awaited, the
 whole statement (every fetch included) within the command timeout (10 minutes) however slowly
@@ -115,7 +115,7 @@ the reader accepts a number as a JSON number or as text):
 | `BOOLEAN` | `Logical.Type` | `true`/`false` |
 | `CHAR`, `VARCHAR` | `Text.Type` | as sent |
 | `DATE` | `Date.Type` | `yyyy-mm-dd`, checked against the calendar |
-| `TIMESTAMP`, `TIMESTAMP WITH LOCAL TIME ZONE` | `DateTime.Type` | `yyyy-mm-dd hh:mm:ss[.f…]` (up to 9 digits), cut to the millisecond; the local-time-zone type in the session's zone, without an offset |
+| `TIMESTAMP`, `TIMESTAMP WITH LOCAL TIME ZONE` | `DateTime.Type` | `yyyy-mm-dd hh:mm:ss[.f…]` (up to 9 digits), cut to 100 ns; the local-time-zone type in the session's zone, without an offset |
 | `INTERVAL YEAR TO MONTH`, `INTERVAL DAY TO SECOND`, `HASHTYPE`, `GEOMETRY`, any other | `Text.Type` | the text Exasol sends (`+01-02`, `+04 03:02:01.000`, hexadecimal, WKT) |
 
 ## SQL and folding

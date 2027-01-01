@@ -1,5 +1,6 @@
-//! The DAX formula bar under the ribbon, as Power BI Desktop has it (docs/design.md §13,
-//! docs/desktop.md "Formula bar"): it appears when a measure, a calculated column or a
+//! The DAX formula bar under the ribbon, as Power BI Desktop has it (docs/dev/interface.md, "Formula bar and code
+//! editors",
+//! docs/dev/interface.md "Formula bar and code editors"): it appears when a measure, a calculated column or a
 //! calculated table is selected (the Data pane, a Build pane well, the model diagram), shows
 //! `Name = <DAX>` in a monospace editor with the DAX colours of the theme, one line or expanded
 //! (the chevron), and commits through the engine's commands: `measure.set` (expression and
@@ -141,11 +142,13 @@ pub struct FormulaBar {
     functions: Option<Arc<(Vec<Func>, Vec<String>)>>,
     functions_asked: bool,
     last_sel: Option<Option<Sel>>,
-    galley: Option<(u64, LayoutJob)>,
+    galley: Option<crate::laid_text::LaidText>,
     /// The time the last frame took to lay the text out (tests of large expressions).
     pub layout_ms: f64,
     /// Find and replace over the text, when open (view state: the text changes as typing does).
     pub find: Option<Find>,
+    /// The blocks folded (view state).
+    pub folding: crate::folding::Folding,
     /// (edit, cursor byte) and the bracket pair there, worked out once per change.
     brackets: Option<((u64, usize), Option<Pair>)>,
 }
@@ -220,7 +223,7 @@ impl FormulaBar {
     /// The laid-out text's sections: (text, background, underline colour) (tests).
     #[cfg(test)]
     pub(crate) fn sections(&self) -> Vec<(String, Color32, Color32)> {
-        let Some((_, job)) = &self.galley else {
+        let Some(job) = self.galley.as_ref().map(crate::laid_text::LaidText::job) else {
             return Vec::new();
         };
         job.sections
@@ -891,11 +894,15 @@ pub fn commit(app: &mut App) -> bool {
         .map(|e| e.trim().to_string());
     let renamed = name != t.name;
     let changed = old_expression.as_deref() != Some(expression.as_str());
+    let format = app.prefs.format_on_commit;
     // the formula goes only when it changed, with the one it was written from
     let formula = |p: &mut Value| {
         if changed {
             p["expression"] = json!(expression);
             p["force"] = json!(true);
+            if format {
+                p["format_dax"] = json!(true);
+            }
         }
         if let (true, false, Some(old)) = (changed, app.formula.clash, &old_expression) {
             p["expected_expression"] = json!(old);
@@ -907,6 +914,9 @@ pub fn commit(app: &mut App) -> bool {
             let mut p = json!({"table": t.table, "name": name, "expression": expression, "force": true});
             if let Some(f) = &app.formula.folder {
                 p["display_folder"] = json!(f);
+            }
+            if format {
+                p["format_dax"] = json!(true);
             }
             calls.push(Call {
                 id: "measure.add",
@@ -926,10 +936,16 @@ pub fn commit(app: &mut App) -> bool {
             });
         }
         // a new calculated column: its data type is the expression's
-        (Kind::Column, true) => calls.push(Call {
-            id: "column.add",
-            params: json!({"table": t.table, "name": name, "expression": expression, "force": true}),
-        }),
+        (Kind::Column, true) => {
+            let mut p = json!({"table": t.table, "name": name, "expression": expression, "force": true});
+            if format {
+                p["format_dax"] = json!(true);
+            }
+            calls.push(Call {
+                id: "column.add",
+                params: p,
+            });
+        }
         (Kind::Column, _) if changed || renamed => {
             let mut p = json!({"table": t.table, "name": t.name});
             formula(&mut p);
@@ -1450,7 +1466,7 @@ fn find_ui(app: &mut App, ui: &mut Ui, read_only: bool, t: &Tokens) {
     } else {
         nothing
     };
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.add_space(56.0);
         let label = ui.label(RichText::new(l.t("Find", "Rechercher")).size(12.0).color(t.text));
         let r = ui.add(
@@ -1555,7 +1571,13 @@ fn find_ui(app: &mut App, ui: &mut Ui, read_only: bool, t: &Tokens) {
     }
 }
 
-/// The bar, under the ribbon (nothing when no object with a formula is selected).
+/// The width under which the bar has two rows, the formula over its table, format and buttons: it stands
+/// between the panes.
+const NARROW: f32 = 800.0;
+/// Height of a row of controls of the bar.
+const CONTROLS: f32 = 26.0;
+
+/// The bar, under the ribbon and beside the panes (nothing when no object with a formula is selected).
 pub fn show(app: &mut App, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     follow(app, &ctx);
@@ -1576,8 +1598,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     };
     let note = !app.formula.diagnostics.is_empty() || app.formula.error.is_some();
     let editor_h = row * shown as f32 + 8.0;
-    let find = if app.formula.find.is_some() { 26.0 } else { 0.0 };
-    let h = editor_h + 10.0 + if note { 20.0 } else { 0.0 } + find;
+    let narrow = ui.available_width() < NARROW;
+    let rows = if narrow { 2.0 } else { 1.0 };
+    let find = if app.formula.find.is_some() {
+        CONTROLS * rows
+    } else {
+        0.0
+    };
+    let h = editor_h + 10.0 + if note { 20.0 } else { 0.0 } + find + CONTROLS * (rows - 1.0);
     let r = egui::Panel::top("bicraft-formula-bar")
         .exact_size(h)
         .frame(
@@ -1585,11 +1613,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 .fill(t.chrome)
                 .inner_margin(egui::Margin::symmetric(8, 5)),
         )
-        .show(ui, |ui| bar_ui(app, ui, editor_h, &t));
+        .show(ui, |ui| bar_ui(app, ui, editor_h, narrow, &t));
     crate::keyboard::section(app, ui, crate::keyboard::Section::Formula, r.response.rect);
 }
 
-fn bar_ui(app: &mut App, ui: &mut Ui, editor_h: f32, t: &Tokens) {
+fn bar_ui(app: &mut App, ui: &mut Ui, editor_h: f32, narrow: bool, t: &Tokens) {
     let l = app.lang;
     let Some(target) = app.formula.target.clone() else {
         return;
@@ -1605,36 +1633,13 @@ fn bar_ui(app: &mut App, ui: &mut Ui, editor_h: f32, t: &Tokens) {
     let mut act_find = false;
     // the bar's own area: a click there (its buttons) does not commit on focus loss
     let bar_rect = ui.max_rect().expand(6.0);
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let cancel_tip = l.t("Cancel (Esc)", "Annuler (Échap)");
-        if icon_button(ui, Icon::Close, cancel_tip, true).clicked() {
-            act_cancel = true;
-        }
-        let commit_tip = l.t("Commit (Enter)", "Valider (Entrée)");
-        // what a greyed button of the bar waits for
-        let locked = match &editable {
-            Err(why) => crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why),
-            Ok(()) => l.t("Loading…", "Chargement…").to_string(),
-        };
-        let can = !read_only && dirty;
-        let r = icon_button(ui, Icon::Check, commit_tip, can);
-        let why = if read_only {
-            locked.clone()
-        } else {
-            l.t("The formula has not changed.", "La formule n'a pas changé.")
-                .to_string()
-        };
-        if r.why(can, why).clicked() {
-            act_commit = true;
-        }
-        // the right side: home table and format, the properties, the chevron
-        let side = 296.0;
-        let w = (ui.available_width() - side).max(120.0);
-        let (c, p) = editor(app, ui, w, editor_h, read_only, t, bar_rect);
-        act_commit |= c;
-        act_cancel |= p;
-        ui.add_space(4.0);
+    // what a greyed button of the bar waits for
+    let locked = match &editable {
+        Err(why) => crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why),
+        Ok(()) => l.t("Loading…", "Chargement…").to_string(),
+    };
+    // home table and format, the properties, the chevron: at the right, else under the formula
+    let mut side = |app: &mut App, ui: &mut Ui| {
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
                 icons::paint(
@@ -1666,17 +1671,28 @@ fn bar_ui(app: &mut App, ui: &mut Ui, editor_h: f32, t: &Tokens) {
                 if target.kind == Kind::Measure {
                     set_format = format_picker(ui, app.formula.format.as_deref(), target.new, &editable, l);
                 }
-                if icon_button(
+                let r = icon_button(
                     ui,
                     Icon::Format,
                     l.t("Format DAX", "Mettre en forme le DAX"),
                     !read_only,
                 )
-                .why(!read_only, locked)
-                .clicked()
-                {
+                .why(!read_only, locked.clone());
+                if r.clicked() {
                     act_format = true;
                 }
+                crate::keyboard::context_menu(&r, |ui| {
+                    let mut on = app.prefs.format_on_commit;
+                    let text = l.t(
+                        "Format each formula when it is saved",
+                        "Mettre en forme chaque formule à l'enregistrement",
+                    );
+                    if ui.checkbox(&mut on, text).clicked() {
+                        app.prefs.format_on_commit = on;
+                        app.save_prefs();
+                        ui.close();
+                    }
+                });
                 if icon_button(
                     ui,
                     Icon::Search,
@@ -1723,7 +1739,42 @@ fn bar_ui(app: &mut App, ui: &mut Ui, editor_h: f32, t: &Tokens) {
                 );
             }
         });
+    };
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let cancel_tip = l.t("Cancel (Esc)", "Annuler (Échap)");
+        if icon_button(ui, Icon::Close, cancel_tip, true).clicked() {
+            act_cancel = true;
+        }
+        let commit_tip = l.t("Commit (Enter)", "Valider (Entrée)");
+        let can = !read_only && dirty;
+        let r = icon_button(ui, Icon::Check, commit_tip, can);
+        let why = if read_only {
+            locked.clone()
+        } else {
+            l.t("The formula has not changed.", "La formule n'a pas changé.")
+                .to_string()
+        };
+        if r.why(can, why).clicked() {
+            act_commit = true;
+        }
+        let taken = if narrow { 12.0 } else { 296.0 };
+        let w = (ui.available_width() - taken).max(120.0);
+        let (c, p) = editor(app, ui, w, editor_h, read_only, t, bar_rect);
+        act_commit |= c;
+        act_cancel |= p;
+        if !narrow {
+            ui.add_space(4.0);
+            side(app, ui);
+        }
     });
+    if narrow {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.add_space(56.0);
+            side(app, ui);
+        });
+    }
     if app.formula.find.is_some() {
         find_ui(app, ui, read_only, t);
     }
@@ -1927,6 +1978,28 @@ fn editor(
         if take_key(ui, Key::H, |m| m.command && !m.shift && !m.alt) {
             open_find(&ctx, &mut app.formula);
         }
+        let bar = &mut app.formula;
+        let state = egui::text_edit::TextEditState::load(&ctx, id);
+        if let Some(r) = state.and_then(|s| s.cursor.char_range()) {
+            let at = dax_text::byte_of_char(&bar.text, r.primary.index.0);
+            if let Some(out) = bar.folding.keys(ui, &bar.text, at) {
+                bar.cursor_to = Some(dax_text::char_of_byte(&bar.text, out));
+            }
+        }
+    }
+    let bar = &mut app.formula;
+    bar.folding
+        .shows(&bar.target.as_ref().map(|t| (t.kind, &t.table, &t.name)));
+    bar.folding.follow(&bar.text);
+    // a match found or an error gone to is not left folded away
+    if let Some(c) = bar.cursor_to {
+        let at = dax_text::byte_of_char(&bar.text, c);
+        bar.folding.show(&bar.text, at);
+    }
+    let chevrons = h > 40.0 && !bar.folding.regions().is_empty();
+    if !chevrons {
+        // one line in sight: nothing says that lines are folded
+        bar.folding = crate::folding::Folding::default();
     }
     let theme_key = t.dark;
     let underline = underline_of(&app.formula.text, &app.formula.diagnostics);
@@ -1968,6 +2041,7 @@ fn editor(
             bar.focus = false;
         }
     }
+    let folding = std::cell::RefCell::new(std::mem::take(&mut bar.folding));
     let cache = &mut bar.galley;
     let layout_ms = &mut bar.layout_ms;
     let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| -> Arc<Galley> {
@@ -1978,20 +2052,21 @@ fn editor(
         theme_key.hash(&mut hs);
         find.hash(&mut hs);
         pair.hash(&mut hs);
+        let hidden = crate::folding::hidden_in(&folding, s);
+        hidden.hash(&mut hs);
         let key = hs.finish();
-        // the colours are worked out once per change; the job goes to egui every frame, which
-        // keeps its layout of each line cached (an edit lays out the lines it changed only)
         let t0 = web_time_now();
-        if cache.as_ref().is_none_or(|(k, _)| *k != key) {
+        let g = crate::laid_text::layout(ui, cache, key, || {
             let t = Tokens::get(ui.ctx());
             // the error's wavy line is painted over the text ([`paint_wave`])
-            *cache = Some((key, job_marked(s, &t, None, wrap, &marks_of(s, &t))));
-        }
-        let laid = cache.as_ref().map(|(_, j)| j.clone()).unwrap_or_default();
-        let g = ui.fonts_mut(|f| f.layout_job(laid));
+            let mut job = job_marked(s, &t, None, wrap, &marks_of(s, &t));
+            crate::folding::hide(&mut job, &hidden);
+            job
+        });
         *layout_ms = (web_time_now() - t0) * 1000.0;
         g
     };
+    let mut fold: Option<usize> = None;
     let out = egui::Frame::NONE
         .fill(t.field_bg)
         .stroke(Stroke::new(1.0, if focused { t.ring } else { t.border }))
@@ -2006,14 +2081,38 @@ fn editor(
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     let hint = l.t("Formula", "Formule");
-                    let out = if read_only {
-                        let mut ro = bar.text.as_str();
-                        text_edit(&mut ro, &mut layouter, id, hint).show(ui)
-                    } else {
-                        text_edit(&mut bar.text, &mut layouter, id, hint).show(ui)
+                    let left = if chevrons { crate::folding::GUTTER } else { 0.0 };
+                    let inner = egui::Margin {
+                        left: left as i8,
+                        ..egui::Margin::ZERO
                     };
+                    let out = egui::Frame::NONE.inner_margin(inner).show(ui, |ui| {
+                        if read_only {
+                            let mut ro = bar.text.as_str();
+                            text_edit(&mut ro, &mut layouter, id, hint).show(ui)
+                        } else {
+                            text_edit(&mut bar.text, &mut layouter, id, hint).show(ui)
+                        }
+                    });
+                    let out = out.inner;
+                    if chevrons {
+                        let (g, at) = (&out.galley, out.galley_pos);
+                        fold = crate::folding::gutter(ui, id, &folding, &bar.text, g, at, l);
+                    }
                     ui.ctx().accesskit_node_builder(id, |n| n.set_label(hint));
-                    if let Some(u) = &underline {
+                    // where the cursor goes, a match found or what was inserted: brought in sight
+                    if let Some(c) = bar.cursor_to {
+                        let r = out.galley.pos_from_cursor(CCursor::new(c));
+                        let r = r.translate(out.galley_pos.to_vec2());
+                        ui.scroll_to_rect(r.expand2(vec2(24.0, r.height())), None);
+                    }
+                    let text = bar.text.as_str();
+                    let folded = |u: &Range<usize>| {
+                        crate::folding::hidden_in(&folding, text)
+                            .iter()
+                            .any(|h| h.contains(&u.start))
+                    };
+                    if let Some(u) = underline.as_ref().filter(|u| !folded(u)) {
                         paint_wave(ui.painter(), &out.galley, out.galley_pos, &bar.text, u, t.err);
                     }
                     out
@@ -2021,6 +2120,7 @@ fn editor(
                 .inner
         })
         .inner;
+    bar.folding = folding.into_inner();
     // Esc, Tab and the arrows stay with the editor (the bar handles Esc itself)
     if out.response.response.has_focus() {
         ctx.memory_mut(|m| {
@@ -2055,6 +2155,19 @@ fn editor(
         }
     }
     let mut cursor_char = out.cursor_range.map(|r| r.primary.index.0);
+    let at = cursor_char.map(|c| dax_text::byte_of_char(&bar.text, c));
+    if let Some(head) = fold {
+        // the cursor does not stay in what is folded away
+        bar.folding.toggle(head);
+        let to = at.and_then(|at| bar.folding.out_of(&bar.text, at));
+        bar.cursor_to = to.map(|b| dax_text::char_of_byte(&bar.text, b)).or(bar.cursor_to);
+        ctx.request_repaint();
+    } else if bar.cursor_to.is_none()
+        && let Some(at) = at
+        && bar.folding.show(&bar.text, at)
+    {
+        ctx.request_repaint();
+    }
     if changed
         && let Some(t) = bar.target.as_ref().filter(|t| t.new)
         && let Some(drop) = named_again(&bar.text, &t.name)
@@ -2079,6 +2192,7 @@ fn editor(
     // the name part (before the first =) gets no suggestions
     let in_name = |cb: usize| bar.expr_at().is_none_or(|at| cb < at);
     if (changed || explicit)
+        && !read_only
         && let Some(cb) = cursor_byte
     {
         let cx = if in_name(cb) {

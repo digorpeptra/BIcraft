@@ -1,6 +1,6 @@
 //! `report.export_pdf`: report pages to one PDF file, as Power BI Desktop's File > Export >
 //! Export to PDF does, through the same snapshot and renderer as `report.render`
-//! (`docs/render.md`, "PDF"): one PDF page per report page at its size, shapes and charts as
+//! (`docs/dev/render.md`, "PDF and printing"): one PDF page per report page at its size, shapes and charts as
 //! vector paths, text as real text with embedded font subsets (selectable and searchable).
 //!
 //! Role: export pdf page
@@ -255,19 +255,26 @@ pub(crate) fn pdf_on(
         data_budget_ms: DATA_BUDGET_MS,
         ..SnapshotLimits::default()
     };
+    // the words of a document nobody chose a language for are in the document's own, which its numbers and its tags have
+    let culture = s.model.as_ref().and_then(|m| m.culture.as_deref());
+    let own = || s.ui_language_now().or_of(format_culture.as_deref().or(culture));
+    let ui_language = ui_language.or_else(own);
     // the view's own state (snapshot_view also applies its View as)
     // the windows below are read under the same overrides as the snapshot
     let _view = crate::call_scope::view(ui_language, None, as_of);
-    let snap = s.snapshot_view_with(view, &limits);
+    let (snap, picked) = s.snapshot_picked(view, &limits, |undrawn| {
+        let pages = snapshot_pages(undrawn);
+        let picked = pick(&pages, p.get("pages"), hidden, active.as_deref())?;
+        if picked.is_empty() {
+            return Err(if pages.is_empty() {
+                "the report has no page".into()
+            } else {
+                "no page to export (every page picked is hidden: pass `hidden: true` to include them)".into()
+            });
+        }
+        Ok(picked)
+    })?;
     let pages = snapshot_pages(&snap);
-    let picked = pick(&pages, p.get("pages"), hidden, active.as_deref())?;
-    if picked.is_empty() {
-        return Err(if pages.is_empty() {
-            "the report has no page".into()
-        } else {
-            "no page to export (every page picked is hidden: pass `hidden: true` to include them)".into()
-        });
-    }
     let assets: HashMap<String, Arc<[u8]>> =
         s.snapshot_assets().into_iter().map(|a| (a.id, a.bytes)).collect();
     let fonts = FontBook::with(dirs, system);
@@ -385,10 +392,17 @@ fn safe_stem(title: &str) -> String {
 
 /// The folder of the printed PDFs. It stays, and so does each PDF for a day: the application that
 /// prints it reads it after the command has answered, and after BIcraft has closed.
-fn print_dir(s: &Session) -> PathBuf {
-    s.print_dir
-        .clone()
-        .unwrap_or_else(|| std::env::temp_dir().join("bicraft-print"))
+///
+/// It is this user's alone: on a Linux machine of several users, the pages one prints are not for the others.
+fn print_dir(s: &Session) -> Result<PathBuf, String> {
+    if let Some(d) = &s.print_dir {
+        return Ok(d.clone());
+    }
+    let base = std::env::temp_dir();
+    // (where versions up to 0.16.1 left theirs)
+    remove_old_prints(&base.join("bicraft-print"), SystemTime::now());
+    bicraft_env::scratch::users_own(&base, "print")
+        .map_err(|e| format!("cannot create a folder for the print in {}: {e}", base.display()))
 }
 
 /// Removes the PDFs of `dir` (the print folder) not written for a day at `now`; one still open
@@ -461,6 +475,7 @@ pub(crate) fn report_print(s: &Session, p: &Value) -> Result<Value, String> {
         }
     }
     let title_for_name = opt_str(p, "title")?.map(str::to_string);
+    let mut made = None;
     let out = match opt_str(p, "out")? {
         Some(o) if !o.trim().is_empty() => PathBuf::from(o),
         Some(_) => return Err("`out` is empty: give the .pdf file to write, or leave it out".into()),
@@ -480,13 +495,20 @@ pub(crate) fn report_print(s: &Session, p: &Value) -> Result<Value, String> {
                     .to_string(),
                 None => "report".into(),
             });
-            print_path(&print_dir(s), &stem)?
+            {
+                let dir = print_dir(s)?;
+                let path = print_path(&dir, &stem)?;
+                made = Some(dir);
+                path
+            }
         }
     };
     q.insert("out".into(), json!(out.display().to_string()));
     let mut r = report_export_pdf(s, &Value::Object(q)).inspect_err(|_| {
         // nothing printed: an empty print folder does not stay (one with files is not removed)
-        let _ = std::fs::remove_dir(print_dir(s));
+        if let Some(dir) = &made {
+            let _ = std::fs::remove_dir(dir);
+        }
     })?;
     let path = PathBuf::from(r.get("path").and_then(Value::as_str).unwrap_or_default());
     let open = !dry_run && !server;

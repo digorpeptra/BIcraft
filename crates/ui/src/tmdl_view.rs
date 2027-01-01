@@ -208,7 +208,7 @@ pub struct TmdlView {
     seen: Option<u64>,
     changed_at: f64,
     /// The editor's coloured text, by the hash of what it was laid out from.
-    job: Option<(u64, egui::text::LayoutJob)>,
+    job: Option<crate::laid_text::LaidText>,
 }
 
 /// The view's tree of the model ([`crate::model_explorer`]), on its Model tab at first.
@@ -1336,13 +1336,11 @@ fn editor_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
                         under.hash(&mut hs);
                         find.hash(&mut hs);
                         let key = hs.finish();
-                        if job.as_ref().is_none_or(|(k, _)| *k != key) {
+                        crate::laid_text::layout(ui, job, key, || {
                             let tk = Tokens::get(ui.ctx());
                             let marks = crate::dax_query_tools::marks(find.as_ref(), s, &tk);
-                            *job = Some((key, tmdl_job(s, &tk, under, wrap, &marks)));
-                        }
-                        let laid = job.as_ref().map(|(_, j)| j.clone()).unwrap_or_default();
-                        ui.fonts_mut(|f| f.layout_job(laid))
+                            tmdl_job(s, &tk, under, wrap, &marks)
+                        })
                     };
                     let o = crate::text_box::TextEdit::multiline(&mut tab.text)
                         .id(id)

@@ -334,6 +334,132 @@ fn the_partitions_are_those_of_the_documented_example() {
     assert_eq!(names(&v), ["2019", "2020", "2021", "2022Q10101"]);
 }
 
+/// A policy with the latest data in real time (G590): complete periods in their partitions, and every row after them
+/// in a last one that each refresh reads again, said in its warnings.
+#[test]
+fn the_latest_rows_of_a_real_time_policy_are_read_at_each_refresh() {
+    for file in ["Shop.pbip", "Shop.pbix"] {
+        let dir = TempDir::new("ranges-latest");
+        let source = Source::start();
+        let row = |id: i64, day: Day| Row {
+            id,
+            day,
+            amount: 10 * id,
+            changed: 0,
+        };
+        source.rows.lock().unwrap().extend([
+            row(1, Day(2026, 5, 5)),
+            row(2, Day(2027, 1, 2)),
+            row(3, Day(2027, 1, 3)),
+            row(4, Day(2027, 1, 20)),
+        ]);
+        let mut s = build(&dir, file, &source, &policy((1, YEAR), (1, DAY)));
+        let mut p = policy((1, YEAR), (1, DAY)).params();
+        p["realtime"] = json!(true);
+        p["only_complete_periods"] = json!(true);
+        run(&mut s, "table.set_refresh_policy", p);
+        run(&mut s, "file.save", json!({}));
+        let v = refresh(&mut s, Day(2027, 1, 3), json!({})).unwrap();
+        assert!(
+            v["warnings"].to_string().contains("from 2027-01-03 on"),
+            "{file}: {v}"
+        );
+        let (parts, rows) = seen(&mut s);
+        assert_eq!(rows, [(1, 10), (2, 20), (3, 30), (4, 40)], "{file}: {parts:?}");
+        let last = parts.last().unwrap();
+        assert_eq!(
+            (last.0.as_str(), last.1.as_str()),
+            ("2027Q10103", "2027-01-03"),
+            "{file}"
+        );
+
+        // the next day: the complete day and what comes after it, nothing else
+        source.rows.lock().unwrap().push(row(5, Day(2027, 1, 4)));
+        source.taken();
+        refresh(&mut s, Day(2027, 1, 4), json!({})).unwrap();
+        let read = source.taken();
+        assert_eq!(read.len(), 2, "{file}: {read:?}");
+        assert_eq!(read[0], (Day(2027, 1, 3), Day(2027, 1, 4)), "{file}");
+        assert_eq!(read[1].0, Day(2027, 1, 4), "{file}");
+        assert_eq!(seen(&mut s).1.len(), 5, "{file}");
+        // read back from the file, the ranges and the rows are the same
+        let before = seen(&mut s);
+        let mut s = Session::new();
+        run(&mut s, "file.open", json!({"path": dir.path().join(file)}));
+        assert_eq!(seen(&mut s), before, "{file}");
+        // the policy stays the one Power BI applies
+        let t = &s.model.as_ref().unwrap().tables[0];
+        assert_eq!(t.extra["refreshPolicy"]["mode"], "hybrid", "{file}");
+    }
+}
+
+/// A project saved as a PBIX, and that PBIX as a project, keep the ranges their rows were read by (G590): the next
+/// refresh reads the refresh period alone.
+#[test]
+fn a_converted_file_keeps_its_ranges() {
+    let dir = TempDir::new("ranges-converted");
+    let source = Source::start();
+    source.rows.lock().unwrap().extend([2, 3].map(|id| Row {
+        id: i64::from(id),
+        day: Day(2027, 1, id),
+        amount: 10,
+        changed: 0,
+    }));
+    let mut s = build(&dir, "Shop.pbip", &source, &policy((1, YEAR), (1, DAY)));
+    refresh(&mut s, Day(2027, 1, 3), json!({})).unwrap();
+    let want = seen(&mut s);
+    assert!(want.0.len() > 1, "{want:?}");
+    for file in ["Other.pbix", "Again.pbip"] {
+        let path = dir.path().join(file);
+        run(&mut s, "file.save_as", json!({"path": path}));
+        s = Session::new();
+        run(&mut s, "file.open", json!({"path": path}));
+        assert_eq!(seen(&mut s), want, "{file}");
+        source.taken();
+        refresh(&mut s, Day(2027, 1, 3), json!({})).unwrap();
+        assert_eq!(source.taken(), [(Day(2027, 1, 3), Day(2027, 1, 4))], "{file}");
+    }
+}
+
+/// `schema: true` reads the columns of a table whose partitions are ranges too (G590): a new one is there with its
+/// values in every range, those not refreshed any more included.
+#[test]
+fn a_new_column_reaches_every_range() {
+    for file in ["Shop.pbip", "Shop.pbix"] {
+        let dir = TempDir::new("ranges-schema");
+        let source = Source::start();
+        let day = |id: i64, day: Day| Row {
+            id,
+            day,
+            amount: 10 * id,
+            changed: 0,
+        };
+        let days = [day(1, Day(2026, 5, 5)), day(2, Day(2027, 1, 3))];
+        source.rows.lock().unwrap().extend(days);
+        let mut s = build(&dir, file, &source, &policy((1, YEAR), (1, DAY)));
+        refresh(&mut s, Day(2027, 1, 3), json!({})).unwrap();
+        let more = format!(
+            "let Q = {} in Table.AddColumn(Q, \"Twice\", each [Amount] * 2, Int64.Type)",
+            source.query()
+        );
+        run(
+            &mut s,
+            "query.apply",
+            json!({"queries": [{"name": "Sales", "expression": more}], "refresh": false}),
+        );
+        run(&mut s, "file.save", json!({}));
+        let v = refresh(&mut s, Day(2027, 1, 3), json!({"schema": true})).unwrap();
+        assert_eq!(v["schema"]["tables"][0]["added"], json!(["Twice"]), "{file}: {v}");
+        let v = run(
+            &mut s,
+            "dax.evaluate",
+            json!({"query": "EVALUATE ROW(\"t\", SUM(Sales[Twice]))"}),
+        );
+        assert_eq!(v["results"][0]["rows"][0]["[t]"], 60, "{file}: {v}");
+        assert!(seen(&mut s).0.len() > 1, "{file}");
+    }
+}
+
 /// A refresh that is not asked to apply a policy never applied loads what Desktop loads, and says so;
 /// once applied, the next ones follow it, a changed query included.
 #[test]

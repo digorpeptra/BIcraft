@@ -158,15 +158,13 @@ fn deflate_piece(piece: &[u8], last: bool) -> Result<Vec<u8>> {
 }
 
 /// [`WriteOptions::parallel`]: `data` deflated in pieces of [`PIECE`] bytes on up to as many
-/// threads as the machine runs, concatenated in order. A worker's panic is an error.
+/// threads as BIcraft may keep at work, concatenated in order. A worker's panic is an error.
 fn deflate_pieces(data: &[u8]) -> Result<Vec<u8>> {
     let pieces: Vec<&[u8]> = data.chunks(PIECE).collect();
     if pieces.len() < 2 {
         return deflate(data);
     }
-    let threads = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(pieces.len());
+    let threads = bicraft_env::threads::processors().min(pieces.len());
     let last = pieces.len().saturating_sub(1);
     let pieces = &pieces;
     let ends = &bicraft_env::deadline::here();

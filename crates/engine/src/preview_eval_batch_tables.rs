@@ -1,4 +1,4 @@
-//! Tables of the plan by blocks (`docs/batch-evaluation.md`): each made once for all the rows of a frame, its
+//! Tables of the plan by blocks (`docs/dev/engine.md`, "Operators"): each made once for all the rows of a frame, its
 //! rows numbered by the one they are for.
 //!
 //! Role: evaluate dax-expression table
@@ -15,8 +15,29 @@ const FEW_PAIRS: Seam = crate::preview::seam("batch::tables::FEW_PAIRS", 1 << 20
 const OWN_VALUES: Seam = Seam::new("batch::tables::OWN_VALUES", 2);
 
 impl Run<'_, '_, '_> {
+    /// Whether `x`, in the rows of `under`, is a column that is there or the same value for all, none that they have computed.
+    fn is_read(&self, under: &T, x: &X) -> bool {
+        match (x, under) {
+            (X::Row(_, i), T::Select(t, _, keeps, made)) => {
+                let kept = match (keeps, t.as_ref()) {
+                    (false, _) => 0,
+                    (true, T::Model(t, _)) => self.eng.value_cols(*t).len(),
+                    // (not known: as if it were)
+                    _ => return true,
+                };
+                let made = i.checked_sub(kept).and_then(|i| made.get(i));
+                made.is_none_or(|x| matches!(x, X::Const(_) | X::Row(..) | X::Related(..)))
+            }
+            (X::Const(_) | X::Row(..) | X::Related(..), _) => true,
+            _ => false,
+        }
+    }
+
     /// The table `t` for each row of `f`, made once for those that have the same.
     pub(super) fn table(&mut self, t: &T, f: &Rc<Frame>) -> Out<Tables> {
+        if let Some(met) = self.met_by_cells(f)? {
+            return self.table(t, &met);
+        }
         if self.goes_by_regions(f) && self.has_regions(t, 0) {
             return self.table_by_regions(t, f);
         }
@@ -66,6 +87,7 @@ impl Run<'_, '_, '_> {
                     return Ok(made.clone());
                 }
                 let made = self.table_once(t, f)?;
+                self.remembers(f);
                 remember(&mut self.lists, (Rc::clone(f), *c, *blank, made.clone()));
                 return Ok(made);
             }
@@ -202,8 +224,90 @@ impl Run<'_, '_, '_> {
         Ok((small, Some(Arc::new(g.of))))
     }
 
+    /// The rows of `f` without the filters across a bridge that each of them is a row of: where a cell has one value of every column
+    /// such a filter is on, and the filter holds these together, what the cell sees meets it. So the cells of a visual that a measure
+    /// filters, its groups being the filter, go together. `None`: there is no such filter, or some row of `f` is not one of its rows.
+    pub(super) fn met_by_cells(&mut self, f: &Rc<Frame>) -> Out<Option<Rc<Frame>>> {
+        let ctx = Rc::clone(&f.ctx);
+        let together = |x: &Filter| matches!(x.kind, FKind::Together(_));
+        if f.single || ctx.by.is_empty() || !ctx.base.filters.iter().any(together) {
+            return Ok(None);
+        }
+        if let Some((_, met)) = self.met.iter().find(|(at, _)| Rc::ptr_eq(at, f)) {
+            return Ok(met.clone());
+        }
+        let mut gone = Vec::new();
+        for (i, filter) in ctx.base.filters.iter().enumerate() {
+            let FKind::Together(k) = &filter.kind else {
+                continue;
+            };
+            if self.eng.bridged_by(&ctx.base, filter)?.is_none() {
+                continue;
+            }
+            let mut codes = Vec::with_capacity(k.columns().len());
+            for c in k.columns() {
+                let own = |b: &&By| b.col == *c && b.cols.is_none() && b.none.is_none();
+                let Some(b) = ctx.by.iter().find(own) else { break };
+                let map = self.map(f, &b.at)?;
+                codes.push(self.moved(&b.codes, &map)?);
+            }
+            if codes.len() < k.columns().len() {
+                continue;
+            }
+            self.step(f.n.saturating_mul(codes.len()), 0)?;
+            let mut row = Vec::with_capacity(codes.len());
+            let held = (0..f.n).looking().all(|r| {
+                row.clear();
+                row.extend(codes.iter().filter_map(|c| c.get(r).copied()));
+                k.holds(&row)
+            });
+            if held {
+                gone.push(i);
+            }
+        }
+        let met = (!gone.is_empty()).then(|| {
+            let mut ctx = ctx.child();
+            let mut base = ctx.base.child();
+            let mut at = 0usize;
+            base.filters.retain(|_| {
+                at = at.saturating_add(1);
+                !gone.contains(&at.saturating_sub(1))
+            });
+            ctx.base = base;
+            Frame::new(f.n, Some((Rc::clone(f), None)), Rc::new(ctx))
+        });
+        remember(&mut self.met, (Rc::clone(f), met.clone()));
+        Ok(met)
+    }
+
+    /// Refuses the rows of `f` together where a filter of `t` across a bridge is under filters of theirs that come through a bridge too:
+    /// which rows it shows is told with these (Power BI Desktop 2.161.851.0, G986), and each row of `f` is then asked alone. A filter on a
+    /// table that a row of `t` leads to one row of changes nothing of it.
+    pub(super) fn not_across(&mut self, f: &Rc<Frame>, t: TabId) -> Out<()> {
+        let ctx = Rc::clone(&f.ctx);
+        let common = ctx.by.is_empty() && ctx.when.is_empty() && ctx.among.is_empty() && ctx.rowed.is_empty();
+        if common || self.eng.across(&ctx.base, t)?.is_empty() {
+            return Ok(());
+        }
+        let led = self.eng.expanded_in(&ctx.base, t);
+        let cols = (ctx.by.iter().map(|b| b.col))
+            .chain(ctx.when.iter().map(|w| w.col))
+            .chain(ctx.among.iter().map(|a| a.col));
+        let mut on: Vec<TabId> = ctx.rowed.iter().map(|r| r.table).collect();
+        for c in cols {
+            on.push(self.eng.col_table(c)?);
+        }
+        let reach = self.eng.reach(&ctx.base, t)?;
+        let bridged = |x: &TabId| reach.get(*x) == Some(&true) && !led.iter().any(|(d, _)| d == x);
+        match on.iter().any(bridged) {
+            true => refuse(TOO_MANY),
+            false => Ok(()),
+        }
+    }
+
     /// The rows of `t` that each row of `f` sees: which of `t`'s, and whose.
     pub(super) fn seen(&mut self, f: &Rc<Frame>, t: TabId, most: usize) -> Out<(usize, Map, Map)> {
+        self.not_across(f, t)?;
         if let Some(led) = self.led_by_rows(f, t)? {
             return self.seen(&led, t, most);
         }
@@ -298,10 +402,8 @@ impl Run<'_, '_, '_> {
             }
             T::Distinct(src) => {
                 // (the different values of expressions of a table's rows, by the cells of one pass)
-                if let T::Select(_, _, false, xs) = src.as_ref()
-                    && !xs
-                        .iter()
-                        .all(|x| matches!(x, X::Const(_) | X::Row(..) | X::Related(..)))
+                if let T::Select(under, _, false, xs) = src.as_ref()
+                    && !xs.iter().all(|x| self.is_read(under, x))
                 {
                     let by: Vec<usize> = (0..xs.len()).collect();
                     if let Some(made) = self.grouped_at_once(src, &by, Slot::MAX, &[], f)? {
@@ -432,6 +534,14 @@ impl Run<'_, '_, '_> {
             }
             T::Window(w, pick) => self.window_rows(w, pick, f),
             T::Top(k, src, own, keys) => {
+                if let Some(b) = self.between(t, f)? {
+                    let (made, rows) = self.written_out(&b, f)?;
+                    let desc = keys.first().is_some_and(|(_, desc)| *desc);
+                    return Ok(Tables {
+                        order: b.by_its_keys(desc, &made.order, &rows),
+                        ..made
+                    });
+                }
                 let t = match self.first_held(k, src, *own, keys, f)? {
                     Some(t) => t,
                     None => match self.first_values(k, src, *own, keys, f)? {
@@ -495,7 +605,7 @@ impl Run<'_, '_, '_> {
             T::Each(src, own, more, outer) => {
                 let t = self.table(src, f)?;
                 let needs = self.outer(*own, |r, n| r.needs_t(more, &HashSet::new(), n));
-                let (inner, t) = self.opened(t, *own, f, &needs)?;
+                let (inner, t) = self.opened_alike(t, *own, f, &needs)?;
                 let u = self.table(more, &inner)?;
                 let err = t.with_rows(u.failing(inner.n));
                 let (left, right) = self.spread(&u, inner.n)?;
@@ -534,6 +644,9 @@ impl Run<'_, '_, '_> {
             }
             T::Cells(c) => {
                 if let Some(made) = self.cells_in_cells(c, f)? {
+                    return Ok(made);
+                }
+                if let Some(made) = self.cells_by_rows(c, f)? {
                     return Ok(made);
                 }
                 let (rel, err) = self.cells(c, None, f)?;
@@ -724,7 +837,7 @@ impl Run<'_, '_, '_> {
         let needs = self.outer(own, |r, n| {
             xs.iter().for_each(|x| r.needs_x(x, &HashSet::new(), n));
         });
-        let (inner, t) = self.opened(t, own, f, &needs)?;
+        let (inner, t) = self.opened_alike(t, own, f, &needs)?;
         let mut cols = Vec::new();
         let model = t.rel.model.clone().filter(|_| keeps);
         if model.is_some() {
@@ -803,6 +916,7 @@ impl Run<'_, '_, '_> {
                 if matches!(v.data, Data::Vals(_) | Data::Texts(_)) =>
             {
                 self.step(len.saturating_mul(4), codes.len().saturating_mul(4))?;
+                let _keys = self.keyed(*len, v, v)?;
                 Ok(match spelled(v, *len, codes, &keys) {
                     None => Column {
                         data: Data::Coded(
@@ -822,6 +936,7 @@ impl Run<'_, '_, '_> {
             }
             Data::Vals(_) => {
                 self.step(n.saturating_mul(4), n.saturating_mul(4))?;
+                let _keys = self.keyed(n, &c, &c)?;
                 let g = grouped::<_, std::hash::DefaultHasher>(n, |i| spelling(&c.get(i), &keys));
                 let values = Column::of(c.data.clone()).at(&g.first);
                 let alone = only_texts(&values, g.first.len());
@@ -1036,18 +1151,39 @@ impl Run<'_, '_, '_> {
             Some((v, facts)) if truth(&v).is_ok_and(|t| !t) => self.met(src, &facts, f)?,
             _ => None,
         }
-        .map_or_else(|| self.table(src, &g), Ok)?;
+        .map_or_else(
+            || {
+                // (the cells that a condition on their values leaves out are not written)
+                if let T::Cells(c) = src {
+                    self.sieve = super::plain::Sieve::of(c, own, tests);
+                }
+                let made = self.table(src, &g);
+                self.sieve = None;
+                made
+            },
+            Ok,
+        )?;
         let needs = self.outer(own, |r, n| {
             tests.iter().for_each(|x| r.needs_x(x, &HashSet::new(), n));
         });
-        let mut left = tests;
-        let (mut inner, mut t) = if needs.none() || needs.shown {
-            self.opened(t, own, f, &needs)?
+        // (rows between limits of the row that asks: these alone are paired with it)
+        if !needs.none()
+            && !needs.shown
+            && g.n > 1
+            && let Some((b, rest)) = self.within_limits(&t, own, tests, &g)?
+        {
+            let (joined, _) = self.written_out(&b, &g)?;
+            let opened = self.opened(joined, own, &g, &Needs::default())?;
+            return self.judged_in(opened, own, rest, &g);
+        }
+        let mut left: Vec<&X> = tests.iter().collect();
+        let (inner, t) = if needs.none() || needs.shown {
+            self.opened_alike(t, own, f, &needs)?
         } else {
             let (inner, same) = self.opened(t.clone(), own, f, &Needs::default())?;
             match self.matched(&same, own, &inner, tests, f)? {
                 Some(((cell, rows), rest)) => {
-                    left = rest;
+                    left = rest.iter().collect();
                     let rows = Some(Arc::new(rows));
                     let joined = Tables {
                         rel: self.rel_at(&same.rel, &rows)?,
@@ -1059,9 +1195,20 @@ impl Run<'_, '_, '_> {
                     };
                     self.opened(joined, own, f, &Needs::default())?
                 }
-                None => self.opened(t, own, f, &needs)?,
+                None => self.opened_alike(t, own, f, &needs)?,
             }
         };
+        self.judged_in((inner, t), own, left, f)
+    }
+
+    /// The rows `t`, which the frame `inner` is, that the conditions `left` keep, one after the other.
+    fn judged_in(
+        &mut self,
+        (mut inner, mut t): (Rc<Frame>, Tables),
+        own: Rows,
+        left: Vec<&X>,
+        f: &Rc<Frame>,
+    ) -> Out<Tables> {
         // the errors of the conditions, of all the rows there are at first
         let (all, cells, order) = (t.rel.n, t.cell.clone(), t.order.clone());
         let mut from: Map = None;

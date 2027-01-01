@@ -13,6 +13,7 @@ use crate::Session;
 use crate::refresh::snowflake_tests::fake_snowflake::{self, Account};
 use crate::refresh::tests::fake_databricks::{self, Warehouse};
 use crate::refresh::{SnowflakeTokenSource, TestEndpoint, TokenSource};
+use crate::tempdir::TempDir;
 
 const SF_HOST: &str = "nav-acct.snowflakecomputing.com";
 const SF_TOKEN: &str = "nav-snowflake-pat-0000";
@@ -176,6 +177,104 @@ fn warehouse() -> Warehouse {
         tables,
         ..Warehouse::default()
     }
+}
+
+/// A result over what the workspace sends in its own answers (G1308): read through its cloud storage on the
+/// user's computer unless turned off, by the command or for the workspace; on a server only when asked.
+#[test]
+fn databricks_results_past_the_limit_come_through_cloud_storage_unless_turned_off() {
+    let mut wh = warehouse();
+    wh.inline_fails = true;
+    let server = fake_databricks::FakeServer::start(wh);
+    let mut s = {
+        let mut s = Session::new();
+        s.fake_databricks_endpoint(DB_HOST, &server.base);
+        run(&mut s, "model.new", json!({"name": "Large"}));
+        run(
+            &mut s,
+            "source.credentials",
+            json!({"kind": "databricks", "server": DB_HOST, "token": DB_TOKEN}),
+        );
+        s
+    };
+    let m = format!(
+        "let S = DatabricksMultiCloud.Catalogs(\"{DB_HOST}\", \"/sql/1.0/warehouses/0123abcd\"), \
+         T = S{{[Name=\"main\",Kind=\"Database\"]}}[Data]{{[Name=\"shop\",Kind=\"Schema\"]}}[Data]\
+         {{[Name=\"orders\",Kind=\"Table\"]}}[Data] in T"
+    );
+    let ways = |links: Option<bool>| {
+        let allow = json!(["databricks"]);
+        let mut all = vec![
+            (
+                "query.preview",
+                json!({"expression": m, "allow_connectors": allow}),
+            ),
+            (
+                "source.load",
+                json!({"tables": [{"name": "Orders", "m": m}], "allow_connectors": allow}),
+            ),
+            (
+                "table.import",
+                json!({"name": "Orders", "m": m, "allow_connectors": allow, "load": true, "replace": true}),
+            ),
+            ("model.refresh", json!({"allow_connectors": allow, "hold": true})),
+        ];
+        for (_, p) in &mut all {
+            if let Some(on) = links {
+                p["external_links"] = json!(on);
+            }
+        }
+        all
+    };
+    for (id, p) in ways(None) {
+        run(&mut s, id, p);
+    }
+    // turned off by the command: only those that read more than a few rows meet the limit
+    for (id, p) in ways(Some(false)) {
+        if id == "source.load" {
+            continue;
+        }
+        let e = s.execute(id, &p).unwrap_err();
+        assert!(e.contains("external_links") && e.contains(DB_HOST), "{id}: {e}");
+    }
+    // or for the workspace, which the command overrides; no token is needed for it
+    let set = |s: &mut Session, on: bool| {
+        run(
+            s,
+            "source.credentials",
+            json!({"kind": "databricks", "server": DB_HOST, "external_links": on}),
+        )
+    };
+    assert_eq!(set(&mut s, false)["stored"], true);
+    let shown = run(&mut s, "source.settings", json!({}));
+    let row = shown["sources"].as_array().unwrap();
+    let row = row.iter().find(|r| r["kind"] == "databricks").unwrap();
+    assert_eq!(
+        (&row["external_links"], &row["credential"]),
+        (&json!(false), &json!("token"))
+    );
+    let refresh = |s: &mut Session, links| {
+        let (id, p) = ways(links).pop().unwrap();
+        s.execute(id, &p)
+    };
+    assert!(refresh(&mut s, None).is_err());
+    refresh(&mut s, Some(true)).unwrap();
+    set(&mut s, true);
+    refresh(&mut s, None).unwrap();
+
+    // a server, whose users give no credentials nor choices: not by itself
+    let dir = TempDir::new("databricks-links");
+    let config = crate::ServerConfig::new(dir.path()).unwrap().allow_network(true);
+    let mut s = Session::server(config);
+    s.fake_databricks_endpoint(DB_HOST, &server.base);
+    s.token_source = Some(TokenSource(Arc::new(|| {
+        bicraft_databricks::Token::new(DB_TOKEN).ok_or_else(|| "none".to_string())
+    })));
+    run(&mut s, "model.new", json!({"name": "Large"}));
+    let (id, p) = ways(None).remove(0);
+    assert!(s.execute(id, &p).unwrap_err().contains("external_links"));
+    let (id, p) = ways(Some(true)).remove(0);
+    run(&mut s, id, p);
 }
 
 #[test]

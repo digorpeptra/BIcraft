@@ -1,0 +1,12 @@
+SELECT p.name AS n, o.id AS o FROM people p RIGHT JOIN orders o ON o.person = p.id AND p.age > 18 ORDER BY o;
+SELECT p.name AS n, o.id AS o FROM people p FULL OUTER JOIN orders o ON o.person = p.id ORDER BY o, n;
+SELECT * FROM (SELECT id, name FROM people) p FULL JOIN (SELECT id, person FROM orders) o USING (id) ORDER BY id;
+SELECT id, name, o.person AS w FROM people p RIGHT OUTER JOIN orders o USING (id) ORDER BY id;
+SELECT * FROM (SELECT 1 AS a, 2 AS b UNION ALL SELECT 3, 4) x NATURAL JOIN (SELECT 2 AS b, 9 AS c, 1 AS a) y;
+SELECT * FROM (SELECT 1 AS a, 2 AS b UNION ALL SELECT 3, 4) x NATURAL FULL JOIN (SELECT 2 AS b, 9 AS c UNION ALL SELECT 7, 7) y ORDER BY b;
+SELECT * FROM (SELECT 1 AS a) x NATURAL JOIN (SELECT 2 AS b) y;
+SELECT id, sum(id) OVER w AS s, rank() OVER w AS r FROM people WINDOW w AS (PARTITION BY city ORDER BY age, id) ORDER BY id;
+SELECT id, sum(id) OVER (w ORDER BY id DESC) AS s, count(*) OVER w AS n FROM people WINDOW w AS (PARTITION BY city) ORDER BY id;
+SELECT id, sum(id) OVER w AS s FROM people WINDOW w AS (ORDER BY id ROWS 1 PRECEDING EXCLUDE CURRENT ROW) ORDER BY id;
+SELECT id, count(*) OVER (ORDER BY city GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES) AS c, sum(id) OVER (ORDER BY city GROUPS 1 PRECEDING EXCLUDE GROUP) AS s FROM people ORDER BY id;
+SELECT id FROM people WINDOW w AS (ORDER BY id) QUALIFY row_number() OVER w < 3 ORDER BY id;

@@ -131,7 +131,7 @@ place of the 1,251 of the 1:50m list, all of them among these, which left `ne_50
   with South America.
 
 The browser app asks its server for these files and for the 1:50m layers when a map first needs
-them ([webui.md](../webui.md#parts-loaded-when-asked-for)); until then the map says that it is loading.
+them ([interface.md](../dev/interface.md#parts-loaded-when-asked-for)); until then the map says that it is loading.
 
 ### The open basemap's detailed layers (2026-11-24)
 

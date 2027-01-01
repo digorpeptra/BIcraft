@@ -1,7 +1,7 @@
 //! A table read by row groups, each decoded by itself into typed columns, so that several threads
 //! may read one table: whole numbers, doubles, dates and decimals as one machine number per row, a
 //! text column as its distinct strings and one code per row, any other as its values
-//! (docs/formats/duckdb.md, *Table data*). The rows a `.wal` added come after the file's.
+//! (docs/formats/duckdb.md, *Serialization*). The rows a `.wal` added come after the file's.
 //!
 //! Role: parse duckdb table column
 

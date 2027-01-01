@@ -1,4 +1,4 @@
-//! Where a sign-in is remembered between sessions (docs/sign-in.md, *Where sign-ins are kept*):
+//! Where a sign-in is remembered between sessions (docs/dev/sign-in.md, *Where sign-ins are kept*):
 //! the refresh token, the provider's endpoints, the client id, the scopes and the account name of
 //! one data source.
 //!
@@ -99,7 +99,7 @@ pub fn record_name(kind: &str, source: &str) -> String {
 pub trait TokenStore: Send + Sync {
     /// What it is, for messages (`Windows Credential Manager`, a folder, `memory`).
     fn describe(&self) -> String;
-    /// The bytes of a record, of whatever kind (the network's proxy is one: docs/proxy.md).
+    /// The bytes of a record, of whatever kind (the network's proxy is one: docs/dev/proxy.md).
     fn load_bytes(&self, name: &str) -> Result<Option<Vec<u8>>, String>;
     /// Keeps a record, [`MAX_RECORD`] bytes at most.
     fn save_bytes(&self, name: &str, bytes: &[u8]) -> Result<(), String>;

@@ -1348,3 +1348,58 @@ fn a_cut_level_of_a_decomposition_tree_is_said() {
         assert_eq!(d["total_rows"], members + 1);
     }
 }
+
+/// A calculated column or table that no save has written is computed again when an edit changes what it reads, through a
+/// measure, another column or a relationship, and by no other edit (G1124). What it shows is always what a session that
+/// had never computed it shows.
+#[test]
+fn an_edit_computes_again_what_reads_it_alone() {
+    let mut s = shop();
+    let column = |name: &str, dax: &str| json!({"table": "Sales", "name": name, "expression": dax});
+    for (name, dax) in [
+        ("Twice", "Sales[Amount] * 2"),
+        ("Four", "Sales[Twice] * 2"),
+        ("Share", "DIVIDE(Sales[Amount], CALCULATE([Total], ALL(Sales)))"),
+        ("Of", "RELATED(Product[Category])"),
+    ] {
+        run(&mut s, "column.add", column(name, dax));
+    }
+    let rows = "SELECTCOLUMNS(FILTER(Sales, Sales[Amount] > 40), \"P\", Sales[Product])";
+    let big = json!({"name": "Big", "partition": {"source_type": "calculated", "expression": rows}});
+    run(&mut s, "table.add", big);
+    let q = "EVALUATE ROW(\"four\", SUM(Sales[Four]), \"share\", SUM(Sales[Share]), \"of\", COUNTA(Sales[Of]), \"big\", COUNTROWS(Big))";
+    let ask = |s: &mut Session| {
+        let before = super::COLUMNS_COMPUTED.with(std::cell::Cell::get);
+        let got = run(s, "dax.evaluate", json!({"query": q}))["results"].clone();
+        let computed = super::COLUMNS_COMPUTED.with(std::cell::Cell::get) - before;
+        let mut other = Session::new();
+        other.model = s.model.clone();
+        assert_eq!(
+            run(&mut other, "dax.evaluate", json!({"query": q}))["results"],
+            got
+        );
+        computed
+    };
+    // (the columns of the text, and those they read)
+    assert_eq!(ask(&mut s), 4);
+    let measure = |name: &str, dax: &str| json!({"table": "Sales", "name": name, "expression": dax});
+    for (id, params, computed) in [
+        ("measure.set", measure("Lines", "COUNTROWS(Sales) + 1"), 0),
+        ("measure.add", measure("New", "1"), 0),
+        // read by [Share]
+        ("measure.set", measure("Total", "SUM(Sales[Amount]) * 2"), 1),
+        // read by [Four], and by [Share], whose row turned into filters holds every column
+        (
+            "column.set",
+            json!({"table": "Sales", "name": "Twice", "expression": "Sales[Amount] * 3"}),
+            3,
+        ),
+    ] {
+        run(&mut s, id, params);
+        assert_eq!(ask(&mut s), computed, "{id}");
+    }
+    let r = s.model.as_ref().unwrap().relationships[0].name.clone();
+    run(&mut s, "relationship.remove", json!({"name": r}));
+    // (without it, no category is related)
+    assert!(s.execute("dax.evaluate", &json!({"query": q})).is_err());
+}

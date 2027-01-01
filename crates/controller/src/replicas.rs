@@ -1,4 +1,4 @@
-//! Which read replica of a workspace serves a reader (docs/web-deployment.md, "Read replicas of a
+//! Which read replica of a workspace serves a reader (docs/dev/kubernetes.md, "Read replicas of a
 //! workspace"): a browser view lives in the pod that made it, so a reader stays on one pod.
 //!
 //! Role: find connection (server)

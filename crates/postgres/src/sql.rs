@@ -94,9 +94,22 @@ fn literal(v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
         Literal::Int(n) => n.to_string(),
+        Literal::DateTime {
+            year,
+            month,
+            day,
+            millis,
+            offset_minutes: None,
+        } => {
+            let (s, ms) = (millis / 1000, millis % 1000);
+            let (h, mi, s) = (s / 3600, s / 60 % 60, s % 60);
+            format!("make_timestamp({year}, {month}, {day}, {h}, {mi}, {s}.{ms:03})")
+        }
         Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) => {
             return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into());
         }
+        Literal::Fraction { digits, float: true } => format!("'{digits}'::float8"),
+        Literal::Fraction { digits, .. } => digits.clone(),
         Literal::Text(t) => text_literal(t)?,
         Literal::Date { year, month, day } => format!("make_date({year}, {month}, {day})"),
     })
@@ -160,6 +173,18 @@ impl Dialect for Pg {
         self.may_be_nan = columns.iter().filter(may).map(|c| c.name.clone()).collect();
     }
 
+    fn scoped(
+        &mut self,
+        columns: &[RemoteColumn],
+        write: &mut dyn FnMut(&mut dyn Dialect) -> Result<String, String>,
+    ) -> Option<Result<String, String>> {
+        let before = std::mem::take(&mut self.may_be_nan);
+        self.scope(columns);
+        let written = write(self);
+        self.may_be_nan = before;
+        Some(written)
+    }
+
     fn ordered(&self, column: &str, op: CmpOp, comparison: String) -> String {
         if matches!(op, CmpOp::Gt | CmpOp::Ge) && self.may_be_nan.iter().any(|c| c == column) {
             format!("({comparison} AND {} <> 'NaN')", ident(column))
@@ -185,6 +210,11 @@ impl Dialect for Pg {
     /// database's locale.
     fn upper(&self, operand: &str) -> String {
         format!("UPPER({operand} COLLATE \"C\")")
+    }
+
+    /// (`operand` is under `COLLATE "C"`, whose ranges are of code points)
+    fn beyond_ascii(&self, operand: &str) -> Option<String> {
+        Some(format!("({operand}) ~ '[^ -~]'"))
     }
 }
 
@@ -479,11 +509,19 @@ fn grouped<D: Dialect>(
                     function: &|f| f,
                     text: &text,
                     text_column: &text_column,
+                    nan: match texts {
+                        // (Vertica compares NaN as M does; Redshift has not been asked)
+                        Texts::Pg => "'NaN'",
+                        Texts::Redshift | Texts::Vertica => "",
+                    },
+                    wide_int: "",
                 };
                 let e = e.sql_typed(kind, columns, &w, &int)?;
                 let e = match f {
                     // of doubles: the middle value, or the mean of the middle two
                     ListFn::Median => format!("percentile_cont(0.5) WITHIN GROUP (ORDER BY {e})"),
+                    // (of numbers of any kind, in double precision, as M's)
+                    ListFn::Average => format!("avg(CAST({e} AS double precision))"),
                     f => format!("{}({e})", f.sql()),
                 };
                 if kind == RowKind::Whole && *f == ListFn::Sum {
@@ -603,7 +641,9 @@ pub const FOREIGN_KEYS: &str = "SELECT c.conname, n.nspname, t.relname, a.attnam
 mod tests {
     use super::*;
     use crate::types::{column, oid};
-    use bicraft_data::connect::{Aggregate, Branch, Join, JoinKey, JoinKind, JoinRule, SortKey};
+    use bicraft_data::connect::{
+        Aggregate, Branch, Join, JoinKey, JoinKind, JoinRule, RowCond, RowExpr, SortKey,
+    };
 
     fn cols() -> Vec<RemoteColumn> {
         vec![
@@ -682,6 +722,57 @@ mod tests {
     }
 
     /// Two nulls match, each kind of join is written, and the rows of a query are read as a table.
+    /// A text in any case, whatever is beyond ASCII with it, and the rows a condition does not keep.
+    #[test]
+    fn texts_in_any_case_and_contraries() {
+        let p = Pred::Not(Box::new(Pred::AnyCase {
+            column: "c".into(),
+            values: vec!["O'Neil".into()],
+            collation: None,
+        }));
+        assert_eq!(
+            sql_text::predicate(&mut Pg::default(), &p).unwrap(),
+            "CASE WHEN (UPPER(RTRIM(\"c\") COLLATE \"C\") IN ('O''NEIL') OR (\"c\" COLLATE \"C\") ~ '[^ -~]') THEN 0 ELSE 1 END = 1"
+        );
+    }
+
+    /// The key of a row that a condition keeps of another table, a number that is not whole, a moment.
+    #[test]
+    fn keys_of_another_table_fractions_and_moments() {
+        let at = |column: &str, value| Pred::Compare {
+            column: column.into(),
+            op: CmpOp::Ge,
+            value,
+        };
+        let fraction = |digits: &str, float| Literal::Fraction {
+            digits: digits.into(),
+            float,
+        };
+        let among = Pred::Among {
+            column: "k".into(),
+            table: "T".into(),
+            key: "id".into(),
+            columns: Vec::new(),
+            filter: vec![Pred::NotNull("id".into()), at("w", fraction("2.5", true))],
+        };
+        let moment = Literal::DateTime {
+            year: 2024,
+            month: 2,
+            day: 29,
+            millis: 45_296_007,
+            offset_minutes: None,
+        };
+        let sql = sql_text::predicate(&mut Pg::default(), &among).unwrap();
+        assert_eq!(
+            sql,
+            "\"k\" IN (SELECT \"id\" FROM T WHERE \"id\" IS NOT NULL AND \"w\" >= '2.5'::float8)"
+        );
+        let sql = sql_text::predicate(&mut Pg::default(), &at("a", fraction("2.5", false))).unwrap();
+        assert_eq!(sql, "\"a\" >= 2.5");
+        let sql = sql_text::predicate(&mut Pg::default(), &at("m", moment)).unwrap();
+        assert_eq!(sql, "\"m\" >= make_timestamp(2024, 2, 29, 12, 34, 56.007)");
+    }
+
     #[test]
     fn rows_of_a_query_and_the_kinds_of_a_join() {
         let key = JoinKey {
@@ -793,6 +884,48 @@ mod tests {
             "SELECT CAST(SUM(\"id\") AS bigint) AS \"s\" FROM t HAVING COUNT(*) > 0"
         );
         assert!(select(&q, "t", &cols(), &[]).is_err());
+    }
+
+    /// The same within a row expression: `SUMX(FILTER(t, t[x] > 5), 1)`, and between two columns.
+    #[test]
+    fn a_condition_of_a_row_leaves_nan_out_as_m_does() {
+        let columns = vec![
+            column("x", oid::FLOAT8),
+            column("w", oid::FLOAT8),
+            column("id", oid::INT4),
+        ];
+        let c = |n: &str| RowExpr::Coalesce(Box::new(RowExpr::Column(n.into())), Box::new(RowExpr::Int(0)));
+        let sent = |a: RowExpr, op, b: RowExpr| {
+            let row = RowExpr::Where(Box::new(RowCond::Compare(a, op, b)), Box::new(RowExpr::Int(1)));
+            let q = RemoteQuery {
+                group: Some(Grouping {
+                    keys: vec![],
+                    aggregates: vec![Aggregate {
+                        name: "s".into(),
+                        function: AggFn::Row(ListFn::Sum, row),
+                    }],
+                }),
+                ..Default::default()
+            };
+            select(&q, "t", &columns, &[]).unwrap()
+        };
+        let nan = |n: &str, op: &str| {
+            format!("(COALESCE(CAST(\"{n}\" AS double precision), CAST(0 AS bigint))) {op} 'NaN')")
+        };
+        let five = || RowExpr::Int(5);
+        for (sql, want) in [
+            (sent(c("x"), CmpOp::Gt, five()), Some(nan("x", "<>"))),
+            (sent(five(), CmpOp::Le, c("x")), Some(nan("x", "<>"))),
+            (sent(c("x"), CmpOp::Ge, c("w")), Some(nan("x", "<>"))),
+            (sent(c("x"), CmpOp::Eq, c("w")), Some(nan("x", "<>"))),
+            (sent(c("x"), CmpOp::Ne, c("w")), Some(nan("x", "="))),
+            (sent(c("x"), CmpOp::Lt, five()), None),
+            (sent(c("x"), CmpOp::Eq, five()), None),
+            (sent(c("id"), CmpOp::Gt, five()), None),
+        ] {
+            assert_eq!(sql.contains("'NaN'"), want.is_some(), "{sql}");
+            assert!(want.is_none_or(|w| sql.contains(&w)), "{sql}");
+        }
     }
 
     /// `NaN` is above every number in PostgreSQL, in M above none: a condition that would keep it
@@ -911,6 +1044,27 @@ mod tests {
             select(&q, "t", &cols(), &[]).unwrap(),
             "SELECT SUM(\"big\") AS \"sbig\", CAST(SUM(\"id\") AS bigint) AS \"sid\", SUM(CAST(\"big\" AS \
              double precision) * CAST(\"id\" AS double precision)) AS \"p\" FROM t HAVING COUNT(*) > 0"
+        );
+    }
+
+    /// M's average is a double: the server's own of whole numbers is a decimal.
+    #[test]
+    fn an_average_is_made_in_double_precision() {
+        use bicraft_data::connect::{ListFn, RowExpr};
+        let q = RemoteQuery {
+            group: Some(Grouping {
+                keys: vec![],
+                aggregates: vec![Aggregate {
+                    name: "a".into(),
+                    function: AggFn::Row(ListFn::Average, RowExpr::Column("big".into())),
+                }],
+            }),
+            ..Default::default()
+        };
+        let sql = select(&q, "t", &cols(), &[]).unwrap();
+        assert!(
+            sql.contains("avg(CAST(") && sql.contains(" AS double precision))"),
+            "{sql}"
         );
     }
 

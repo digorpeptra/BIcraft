@@ -24,6 +24,8 @@ mod save;
 
 use std::path::{Path, PathBuf};
 
+use bicraft_env::changes::{self, Recovered};
+use bicraft_env::files::{Lock, WAIT, lock_shared};
 use bicraft_model::SemanticModel;
 use serde::Serialize;
 
@@ -32,8 +34,8 @@ pub use create::{
 };
 pub use dax_queries::{
     DAX_QUERIES, DAX_QUERIES_JSON, DaxQueries, DaxQuery, MAX_QUERY_BYTES, MAX_QUERY_NAME, MAX_QUERY_TABS,
-    TMDL_SCRIPTS, TMDL_SCRIPTS_JSON, TmdlScripts, check_query_name, read_dax_queries, read_tmdl_scripts,
-    same_tab, write_dax_queries, write_tmdl_scripts,
+    TMDL_SCRIPTS, TMDL_SCRIPTS_JSON, TmdlScripts, check_query_name, keeps_tmdl_scripts, read_dax_queries,
+    read_tmdl_scripts, same_tab, write_dax_queries, write_tmdl_scripts,
 };
 pub use editor_settings::{
     EDITOR_SETTINGS, EDITOR_SETTINGS_SCHEMA, RELATIONSHIP_OPTIONS, read_editor_settings,
@@ -45,7 +47,10 @@ pub use extras::{
     read_report_files, write_cache_abf, write_copilot_files, write_diagram_layout, write_legacy_report,
 };
 pub use report::{read_report, save_report};
-pub use save::{Beside, Save, create_files, create_whole, finish_interrupted_save, replace_files, save};
+pub use save::{
+    Beside, Save, copy_whole, create_files, create_whole, finish_interrupted_save, finished_meanwhile,
+    replace_files, save,
+};
 
 /// Largest JSON file read from a project. Input is hostile.
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
@@ -152,10 +157,56 @@ pub struct Project {
 /// same name (`Sales.pbip` → `Sales.SemanticModel`, `Sales.Report`); otherwise the first item of
 /// each kind in name order is used.
 ///
-/// A save that was interrupted in the folder is finished first ([`finish_interrupted_save`]), so
+/// A save that was interrupted in the folder is finished first ([`finished_meanwhile`] tells it), so
 /// what is read is a whole project.
 pub fn locate(path: &Path) -> Result<Project, Error> {
-    finish_interrupted_save(path)?;
+    save::finish_to_tell(path)?;
+    find(path)
+}
+
+/// A project held while it is read, so that no other BIcraft process saves in the middle of the reading.
+#[derive(Debug)]
+pub struct Reading {
+    pub project: Project,
+    /// What became of a save that was interrupted there.
+    pub finished: Option<Recovered>,
+    _held: Option<Lock>,
+}
+
+impl Reading {
+    /// What became of an interrupted save is told by [`finished_meanwhile`]: for a reader with no place to say it.
+    pub fn telling(mut self) -> Reading {
+        if let Some(done) = self.finished.take() {
+            save::untold(self.project.root.clone(), done);
+        }
+        self
+    }
+}
+
+/// [`locate`], and the project held until the answer is dropped: its items and formats are those of the save
+/// that is read. Not for a thread that saves it meanwhile.
+pub fn locate_to_read(path: &Path) -> Result<Reading, Error> {
+    let mut finished = None;
+    let mut tries = 0u8;
+    loop {
+        finished = finish_interrupted_save(path)?.or(finished);
+        let root = root_of(path);
+        // (one that cannot be held is read all the same)
+        let held = lock_shared(&root, WAIT).ok();
+        // the process waited for was stopped in the middle of its save
+        if tries < 3 && changes::is_unfinished(&root) {
+            tries = tries.saturating_add(1);
+            continue;
+        }
+        return Ok(Reading {
+            project: find(path)?,
+            finished,
+            _held: held,
+        });
+    }
+}
+
+fn find(path: &Path) -> Result<Project, Error> {
     let root = root_of(path);
     let stem = if root == path { None } else { project_stem(path) };
     let entries = std::fs::read_dir(&root).map_err(|e| Error::Io(root.clone(), e))?;

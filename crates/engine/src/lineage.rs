@@ -1,5 +1,5 @@
 //! `model.lineage` (G123): where a visual's field, a measure or a column comes from, as a tree
-//! back to the data source (docs/mcp.md "Column lineage").
+//! back to the data source (docs/dev/mcp.md "Column lineage").
 //!
 //! Role: find column measure visual connector
 //!
@@ -32,7 +32,6 @@ use serde_json::{Map, Value, json};
 
 use crate::Session;
 use crate::edit::{dax_column, dax_measure};
-use crate::mquery::is_m;
 use crate::params::{allow, opt_str};
 use crate::refs::{field_text, parse_field, resolve_field};
 use crate::report::binding_matches;
@@ -398,12 +397,7 @@ impl<'m> Builder<'m> {
 
     /// The M query of import table `table`.
     fn table_m(&self, table: &str) -> Option<String> {
-        self.m.table(table).and_then(|t| {
-            t.partitions
-                .iter()
-                .find(|x| is_m(&x.source_type))
-                .and_then(|x| x.expression.clone())
-        })
+        self.m.table(table).and_then(crate::refresh_policy::table_query)
     }
 
     /// The M of query `name`: a shared expression, else a table's partition.

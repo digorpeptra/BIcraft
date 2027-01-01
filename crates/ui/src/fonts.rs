@@ -10,7 +10,8 @@
 //! embeds (Ubuntu Light, Hack, Noto Emoji, the emoji icon font; listed in
 //! `THIRD_PARTY_CRATES.md`): no font is read from the system for the characters these have. The
 //! browser app holds Hack only, to keep its download small, and has its server send the glyphs of
-//! the others (docs/webui.md, "Size"). Any other character comes from [`crate::faces`].
+//! the others (docs/dev/interface.md, "Characters the bundled faces lack"). Any other character comes from
+//! [`crate::faces`].
 //!
 //! [`install`] runs on the first frame of [`crate::App`], whichever shell drives it.
 

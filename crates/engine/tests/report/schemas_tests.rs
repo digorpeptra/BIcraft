@@ -39,6 +39,33 @@ fn theme_schema() -> &'static JsonSchema {
     SCHEMA.get_or_init(|| JsonSchema::new(serde_json::from_str(bicraft_visuals::THEME_SCHEMA).unwrap()))
 }
 
+/// The published schema `url` names, for the files of a project outside its report's definition.
+fn project_schema(url: &str) -> Option<&'static JsonSchema> {
+    macro_rules! held {
+        ($($key:literal),* $(,)?) => {
+            [$(($key, include_str!(concat!("../../../pbip/schemas/", $key, "/schema.json")))),*]
+        };
+    }
+    static SCHEMAS: OnceLock<Vec<(&str, JsonSchema)>> = OnceLock::new();
+    let schemas = SCHEMAS.get_or_init(|| {
+        held![
+            "pbip/pbipProperties/1.0.0",
+            "item/report/definitionProperties/1.0.0",
+            "item/report/definitionProperties/2.0.0",
+            "item/semanticModel/definitionProperties/1.0.0",
+            "gitIntegration/platformProperties/2.0.0",
+            "gitIntegration/platformProperties/2.1.0",
+        ]
+        .into_iter()
+        .map(|(key, text)| (key, JsonSchema::new(serde_json::from_str(text).unwrap())))
+        .collect()
+    });
+    let key = url
+        .strip_prefix(bicraft_versions::SCHEMA_BASE)?
+        .strip_suffix("/schema.json")?;
+    schemas.iter().find(|(k, _)| *k == key).map(|(_, s)| s)
+}
+
 /// What was checked and what was found.
 #[derive(Default)]
 struct Checked {
@@ -149,8 +176,8 @@ impl Checked {
         self.documents(what, &bicraft_pbir::write_documents(r));
     }
 
-    /// Every file of a saved project: the report's documents, and the other JSON files, which
-    /// must at least name a schema Microsoft publishes.
+    /// Every file of a saved project: the report's documents, and the other JSON files, against the schema
+    /// they name when it is held here ([`project_schema`]); it must at least be one Microsoft publishes.
     fn project(&mut self, what: &str, dir: &Path) {
         let mut files = Vec::new();
         walk(dir, dir, &mut files);
@@ -195,6 +222,13 @@ impl Checked {
             return;
         }
         let url = doc["$schema"].as_str().unwrap_or_default();
+        if let Some(schema) = project_schema(url) {
+            self.count(&doc);
+            for (pointer, message) in schema.validate(&doc) {
+                self.problem(what, path, &pointer, &message);
+            }
+            return;
+        }
         match bicraft_versions::WRITTEN
             .iter()
             .chain(bicraft_versions::KNOWN)
@@ -314,7 +348,7 @@ fn sample_on(legacy: Option<&Path>, older: bool) -> (Session, String) {
     run(
         &mut s,
         "table.import",
-        json!({"name": "Sales", "csv": "Product,Region,Amount,Date\nA,North,1.5,2025-01-01\nB,South,2,2025-01-02\nA,South,-3,2025-01-03\n,North,0,2025-01-04\n"}),
+        json!({"name": "Sales", "csv": "Product,Region,Amount,Date,Sign\nA,North,1.5,2025-01-01,snowflake\nB,South,2,2025-01-02,sun\nA,South,-3,2025-01-03,sun\n,North,0,2025-01-04,snowflake\n"}),
     );
     run(
         &mut s,
@@ -371,6 +405,12 @@ fn sample_on(legacy: Option<&Path>, older: bool) -> (Session, String) {
         declare_older(&mut s);
     }
     let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let date = |n: &str| json!({"name": n, "type": "date"});
+    run(
+        &mut s,
+        "table.enter_data",
+        json!({"name": "Fairs", "columns": [date("Date"), date("End"), "Title", "Kind"], "rows": [["2025-01-01", "2025-01-02", "Fair", "Shop"]]}),
+    );
     let region = json!({"role": "Category", "field": "Sales[Region]"});
     let total = json!({"role": "Y", "field": "[Total]"});
     let amount = json!({"role": "Y", "field": "Sum(Sales[Amount])"});
@@ -391,11 +431,20 @@ fn sample_on(legacy: Option<&Path>, older: bool) -> (Session, String) {
         ("shape-map", "shapeMap", json!([region, {"role": "Value", "field": "[Total]"}])),
         ("member-1", "card", json!([value("[Total]")])),
         ("member-2", "card", json!([value("[Total]")])),
-        ("bullet", bicraft_engine::bvis::def("bullet").unwrap().guid, json!([])),
+        (
+            "bullet",
+            bicraft_engine::bvis::def("bullet").unwrap().guid,
+            json!([{"role": "category", "field": "Sales[Region]"}, {"role": "value", "field": "[Total]"}]),
+        ),
         ("org", bicraft_engine::chart_pack::find("org").unwrap().guid, json!([])),
+        (
+            "curve",
+            bicraft_engine::chart_pack::find("linearea").unwrap().guid,
+            json!([{"role": "axis", "field": "Sales[Date]"}, {"role": "value", "field": "[Total]"}]),
+        ),
     ]
     .into_iter()
-    .filter(|(key, ..)| legacy.is_none() || !matches!(*key, "bullet" | "org"))
+    .filter(|(key, ..)| legacy.is_none() || !matches!(*key, "bullet" | "org" | "curve"))
     .enumerate()
     {
         let (x, y) = ((i % 4) * 310, (i / 4) * 230);
@@ -517,8 +566,8 @@ fn sample_on(legacy: Option<&Path>, older: bool) -> (Session, String) {
 /// Parameters a command takes together, and values of the parameters whose form says only "text",
 /// "list" or "JSON", as JSON over the required parameters: `(command, params)`, where `*.filter`
 /// is every command whose id ends so. The `$…` texts stand for the sample's names and files
-/// ([`names`]), `$absent` for a required parameter this use leaves out; the other names come from
-/// [`candidates`]. The rows of `view.interact` are the views of
+/// ([`names`]); the other names come from [`candidates`]. A required parameter that a use of the command
+/// refuses is a fault of its form. The rows of `view.interact` are the views of
 /// [`the_bookmarks_of_every_view_follow_the_schemas`]; their `after` is the action run before.
 const OVERLAYS: &str = include_str!("schemas_params.json");
 
@@ -596,6 +645,19 @@ fn names(s: &mut Session, page: &str, dir: &Path) -> Names {
         json!({"page": page, "visuals": [of("clusteredColumnChart"), of("actionButton")]}),
     );
     let spec = run(s, "visual.spec_template", json!({}));
+    run(
+        s,
+        "identity.save",
+        json!({"name": "Kept", "settings": {"bars": {"shape": "rounded"}}}),
+    );
+    let org = of(bicraft_engine::chart_pack::find("org").unwrap().guid);
+    if !org.is_empty() {
+        run(
+            s,
+            "identity.apply",
+            json!({"settings": {"title": {"weight": 700}}, "page": page, "visual": org}),
+        );
+    };
     // the filter card of the column chart that has a condition
     let card = p
         .visuals
@@ -625,6 +687,13 @@ fn names(s: &mut Session, page: &str, dir: &Path) -> Names {
             "$theme_path",
             file("theme.json", br##"{"name": "File", "dataColors": ["#102030"]}"##),
         ),
+        (
+            "$identity_path",
+            file(
+                "identity.json",
+                br##"{"bicraft_identity": 1, "name": "File", "settings": {"bars": {"shape": "rounded"}}}"##,
+            ),
+        ),
         ("$pbiviz_path", file("histogram.pbiviz", &pbiviz)),
         ("$pbiviz", json!(crate::rich_tests::b64(&pbiviz))),
         ("$page", json!(page)),
@@ -635,9 +704,22 @@ fn names(s: &mut Session, page: &str, dir: &Path) -> Names {
         ("$tree", json!(of("decompositionTreeVisual"))),
         ("$influencers", json!(of("keyDriversVisual"))),
         ("$gantt", json!(of("ganttChart"))),
+        ("$scatter", json!(of("scatterChart"))),
+        (
+            "$curve",
+            json!(of(bicraft_engine::chart_pack::find("linearea").unwrap().guid)),
+        ),
         (
             "$org",
             json!(of(bicraft_engine::chart_pack::find("org").unwrap().guid)),
+        ),
+        (
+            "$bullet",
+            json!(of(bicraft_engine::bvis::def("bullet").unwrap().guid)),
+        ),
+        (
+            "$bullets",
+            json!([of(bicraft_engine::bvis::def("bullet").unwrap().guid)]),
         ),
         ("$charts", json!([of("clusteredColumnChart"), of("lineChart")])),
         ("$second", json!(r.pages[1].visuals[0].name)),
@@ -760,10 +842,6 @@ impl Sweep {
 
     /// Runs `c` on the sample as it was; what it wrote is checked.
     fn try_one(&mut self, c: &Command, params: &Value) -> Result<(), String> {
-        // a parameter the form requires and this use of the command leaves out
-        let mut params = params.clone();
-        params.as_object_mut().unwrap().retain(|_, v| *v != "$absent");
-        let params = &params;
         let r = self.s.execute(c.id, params);
         if r.is_ok() {
             let shown: String = params.to_string().chars().take(400).collect();
@@ -895,7 +973,7 @@ impl Sweep {
                     for p in l {
                         let Value::Object(p) = p else { continue };
                         for f in c.form {
-                            if p.get(f.name).is_some_and(|v| v != "$absent") {
+                            if p.contains_key(f.name) {
                                 shown.insert(f.name);
                             }
                         }
@@ -1411,6 +1489,10 @@ fn custom_of(package: &Value) -> (Checked, Vec<String>) {
         json!({"page": page, "visual_type": guid, "x": 0, "y": 0, "width": 300, "height": 200}),
     );
     let visual = added["visual"].as_str().unwrap().to_string();
+    // the image some of its properties name
+    let image = json!([{"name": "dot", "data": crate::rich_tests::b64(SVG.as_bytes())}]);
+    let p = json!({"page": page, "visual": visual, "border": true, "image_data": image});
+    run(&mut s, "visual.format", p);
     for k in 0..64 {
         let mut entries = Vec::new();
         for (object, o) in package["capabilities"]["objects"].as_object().unwrap() {
@@ -1426,6 +1508,7 @@ fn custom_of(package: &Value) -> (Checked, Vec<String>) {
                         .iter()
                         .map(|e| e["value"].clone())
                         .collect(),
+                    _ if matches!(object.as_str(), "idFills" | "idGround") => vec![json!("dot")],
                     _ => vec![json!("text 'x'")],
                 };
                 if let Some(v) = values.get(k) {

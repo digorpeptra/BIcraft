@@ -6,7 +6,7 @@
 //! format every value is a JSON string or `null` (Databricks, "Statement Execution API",
 //! *Result data format*).
 
-use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue};
+use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue, ticks_below};
 use bicraft_locale::calendar::{civil_from_days, days_from_civil};
 use serde_json::Value;
 
@@ -174,7 +174,7 @@ fn date(s: &str) -> Option<(i32, u8, u8)> {
 const MS_PER_DAY: i64 = 86_400_000;
 
 /// `YYYY-MM-DD[T| ]HH:MM[:SS[.fff…]][Z|±HH[:MM]]`: an offset is converted to UTC, fractions
-/// beyond milliseconds are truncated.
+/// beyond 100 ns are truncated.
 fn timestamp(s: &str) -> Option<RemoteValue> {
     let (d, rest) = match s.find(['T', ' ']) {
         Some(i) => (s.get(..i)?, s.get(i + 1..)?),
@@ -229,12 +229,13 @@ fn timestamp(s: &str) -> Option<RemoteValue> {
         .checked_add(ms_of_day)?
         .checked_sub(offset_min.checked_mul(60_000)?)?;
     let (y, mo, da) = civil_from_days(total.div_euclid(MS_PER_DAY));
-    Some(RemoteValue::DateTime {
+    let whole = RemoteValue::DateTime {
         year: i32::try_from(y).ok()?,
         month: u8::try_from(mo).ok()?,
         day: u8::try_from(da).ok()?,
         millis: u32::try_from(total.rem_euclid(MS_PER_DAY)).ok()?,
-    })
+    };
+    Some(whole.finer(ticks_below(clock)))
 }
 
 /// Standard base64 (with or without padding).
@@ -357,7 +358,7 @@ mod tests {
         );
         assert_eq!(
             v(json!("2026-01-05T13:45:10.123456Z"), RemoteType::DateTime),
-            dt(2026, 1, 5, 49_510_123)
+            dt(2026, 1, 5, 49_510_123).finer(4560)
         );
         assert_eq!(
             v(json!("2026-01-05 13:45:10"), RemoteType::DateTime),

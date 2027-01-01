@@ -13,7 +13,7 @@
 //!
 //! Role: convert value connector
 
-use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue};
+use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue, ticks_below};
 use serde_json::Value;
 
 /// The M type of a Salesforce field type (case ignored).
@@ -104,6 +104,7 @@ fn value_at(v: &Value, ty: RemoteType, depth: usize) -> Result<RemoteValue, Stri
             RemoteValue::Time {
                 millis: time(s).ok_or_else(bad)?,
             }
+            .finer(ticks_below(s))
         }
         RemoteType::Record => match v {
             Value::Object(o) if depth < MAX_DEPTH => {
@@ -203,13 +204,14 @@ pub fn datetime(s: &str) -> Option<RemoteValue> {
         }
         (c, sign * (h * 60 + m))
     };
-    Some(RemoteValue::DateTimeZone {
+    let whole = RemoteValue::DateTimeZone {
         year,
         month,
         day,
         millis: time(clock)?,
         offset_minutes,
-    })
+    };
+    Some(whole.finer(ticks_below(clock)))
 }
 
 #[cfg(test)]
@@ -234,19 +236,23 @@ mod tests {
             })
         );
         assert_eq!(
-            v(json!("2024-01-01T00:00:00-05:30"), RemoteType::DateTimeZone),
+            v(
+                json!("2024-01-01T00:00:00.0001234-05:30"),
+                RemoteType::DateTimeZone
+            ),
             Ok(RemoteValue::DateTimeZone {
                 year: 2024,
                 month: 1,
                 day: 1,
                 millis: 0,
                 offset_minutes: -330
-            })
+            }
+            .finer(1234))
         );
         assert!(v(json!("2023-02-29"), RemoteType::Date).is_err());
         assert_eq!(
-            v(json!("10:20:30.500Z"), RemoteType::Time),
-            Ok(RemoteValue::Time { millis: 37_230_500 })
+            v(json!("10:20:30.5001Z"), RemoteType::Time),
+            Ok(RemoteValue::Time { millis: 37_230_500 }.finer(1000))
         );
         assert_eq!(
             v(json!({"amount": 12.5, "currency": "USD"}), RemoteType::Double),
